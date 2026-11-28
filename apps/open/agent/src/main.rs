@@ -447,7 +447,7 @@ impl Agent {
         self.status = format!("Connected to {}", self.mac_name());
         let listening = !self.muted;
         let device = if self.emulator { "VioletOS emulator" } else { "Moto G Pure" };
-        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python()}));
+        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_arch": true}));
         self.update_mic();
         self.direct_fails = 0;
         self.start_direct();
@@ -592,7 +592,7 @@ impl Agent {
                         _ => {}
                     }
                 }
-                self.send_json(json!({"t": "apps", "apps": apps, "free": free, "python": has_python()}));
+                self.send_json(json!({"t": "apps", "apps": apps, "free": free, "python": has_python(), "python_arch": true}));
             }
             "uninstall" => {
                 let name = text("name");
@@ -695,7 +695,11 @@ impl Agent {
         println!("agent: install {} -> {r} in {ms} ms", i.name);
         // A package (Python) has nothing to open.
         let package = data.starts_with(b"VGZ1");
-        if ok && package {
+        // The runtime stored a package that replaces one but unpacks it at the next start.
+        let restart = ok && r.contains("after-restart");
+        if restart {
+            self.status = format!("{} is installed: restart the phone to use it", i.title);
+        } else if ok && package {
             self.status = format!("{} is installed", i.title);
         } else if ok {
             self.built = Some((i.name.clone(), i.title.clone()));
@@ -705,7 +709,7 @@ impl Agent {
         }
         self.activity = Activity::Listening;
         let error = r.strip_prefix("error ").unwrap_or("").to_string();
-        self.send_json(json!({"t": "installed", "name": i.name, "ok": ok, "error": error, "ms": ms}));
+        self.send_json(json!({"t": "installed", "name": i.name, "ok": ok, "error": error, "ms": ms, "restart": restart}));
     }
 
     fn stop_speaking(&mut self, tell: bool) {
@@ -840,8 +844,18 @@ impl Agent {
 }
 
 /// Python apps need /bin/python3, which the handset gets as an installed package.
+/// One built for the other architecture (a 32-bit package kept across the move to
+/// the 64-bit system) cannot run, so it does not count: the Mac installs this one's.
 fn has_python() -> bool {
-    std::path::Path::new("/bin/python3").exists()
+    let mut head = [0u8; 5];
+    let read = std::fs::File::open("/bin/python3").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
+    read.is_ok() && python_runs_here(&head)
+}
+
+/// An ELF header (its first five bytes) for this architecture's word size.
+fn python_runs_here(head: &[u8; 5]) -> bool {
+    let class = if cfg!(target_pointer_width = "64") { 2 } else { 1 };
+    &head[..4] == b"\x7fELF" && head[4] == class
 }
 
 fn secure_name(n: &str) -> bool {
@@ -1213,6 +1227,15 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// A Python of the other word size (the 32-bit package left on a 64-bit phone) is not Python here.
+    #[test]
+    fn python_of_the_other_architecture_does_not_count() {
+        let (here, other) = if cfg!(target_pointer_width = "64") { (2, 1) } else { (1, 2) };
+        assert!(super::python_runs_here(&[0x7f, b'E', b'L', b'F', here]));
+        assert!(!super::python_runs_here(&[0x7f, b'E', b'L', b'F', other]));
+        assert!(!super::python_runs_here(b"#!/bi"));
+    }
+
     /// The pairing screen's code, drawn as on the phone, for the Mac's decoder
     /// (companion/mac/Tests/decode_qr.swift reads it back).
     #[test]

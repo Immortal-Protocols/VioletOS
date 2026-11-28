@@ -301,8 +301,11 @@ impl Store {
         (at + sectors <= self.sectors).then_some(at)
     }
 
-    /// Commit the agent's staged program, then publish it at /apps/NAME.
-    pub fn install(&mut self, fs: &mut Fs, name: &str, title: &str, time: u32) -> Result<usize, &'static str> {
+    /// Commit the agent's staged program, then publish it at /apps/NAME. The
+    /// flag is set when a package replacing an installed one is stored but its
+    /// files come only after a restart: the heap could not hold it unpacked
+    /// next to the package it replaces, whose files stay until then.
+    pub fn install(&mut self, fs: &mut Fs, name: &str, title: &str, time: u32) -> Result<(usize, bool), &'static str> {
         if self.sectors == 0 {
             return Err("no app storage");
         }
@@ -313,7 +316,9 @@ impl Store {
         if fs.stat(&path).is_some_and(|stat| stat.mode & super::fs::S_IFMT != super::fs::S_IFREG) {
             return Err("app path is not a file");
         }
-        let data = fs.contents(STAGED).ok_or("no staged program")?.to_vec();
+        // Taken from the staged file, not copied: a package is megabytes, and
+        // unpacking it needs most of the heap that is left (the agent removes the file).
+        let data = fs.writable(STAGED, false, false, time).map(core::mem::take).ok_or("no staged program")?;
         if data.is_empty() || data.len() > MAX_PROGRAM {
             return Err("program too large or empty");
         }
@@ -325,9 +330,17 @@ impl Store {
         // The previous directory still references the old program until commit.
         let first = self.place(&self.entries, sectors).ok_or("no room to stage the program")?;
         let package = is_package(&data);
+        let replaces_package = existing.is_some_and(|i| self.entries[i].package);
+        let mut after_restart = false;
         let program = if package {
-            // Unpacked first: a package that does not unpack is never stored.
-            unpack(fs, &data)?;
+            // Unpacked first: a package that does not unpack is never stored. One
+            // that replaces a package but finds no room to unpack is stored if its
+            // gzip is whole; the restart unpacks it into a fresh heap.
+            match unpack(fs, &data) {
+                Ok(_) => {}
+                Err(NO_MEMORY) if replaces_package && package_whole(&data) => after_restart = true,
+                Err(why) => return Err(why),
+            }
             None
         } else if is_compressed(&data) {
             Some(expand(data.clone())?)
@@ -361,7 +374,7 @@ impl Store {
             *file = program;
         }
         self.titles(fs, None);
-        Ok(bytes)
+        Ok((bytes, after_restart))
     }
 
     /// Forget an installed program and remove it from /apps.
@@ -431,6 +444,17 @@ pub fn package_path(path: &str) -> bool {
 
 /// Unpack a package's archive into the file system. The unpacked bytes stay
 /// for the rest of the boot (the file system refers to them in place).
+const NO_MEMORY: &str = "not enough memory to unpack the package";
+
+/// A package's gzip as far as can be checked without unpacking it: its header,
+/// and a recorded size the boot will take.
+fn package_whole(data: &[u8]) -> bool {
+    let len = word(data, 4) as usize;
+    data.get(8..8 + len).is_some_and(|p| {
+        p.len() >= 18 && p[..3] == [0x1f, 0x8b, 8] && super::inflate::gzip_size(p).is_some_and(|n| n > 0 && n <= 64 << 20)
+    })
+}
+
 fn unpack(fs: &mut Fs, data: &[u8]) -> Result<usize, &'static str> {
     let len = word(data, 4) as usize;
     let packed = data.get(8..8 + len).ok_or("package truncated")?;
@@ -438,7 +462,12 @@ fn unpack(fs: &mut Fs, data: &[u8]) -> Result<usize, &'static str> {
     if size > 64 << 20 {
         return Err("package too large");
     }
-    let mut dest = alloc::vec![0u8; size];
+    // The unpacked archive is one block the size of every file in it (Python's
+    // is 14 MB): asked for, so a heap without that much room in one piece is an
+    // answer to the agent, not the runtime aborting.
+    let mut dest = Vec::new();
+    dest.try_reserve_exact(size).map_err(|_| NO_MEMORY)?;
+    dest.resize(size, 0);
     let n = super::inflate::gunzip(packed, &mut dest)?;
     dest.truncate(n);
     let image: &'static [u8] = alloc::boxed::Box::leak(dest.into_boxed_slice());

@@ -451,17 +451,22 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
                 Err(_) => break,
             }
         }
+        // Only a 200 delivered the batch: a Chariot's front end answers 503 now
+        // and then, and a batch taken as sent then (an install's answer) is lost.
         let mut tries = 0;
         let sent = loop {
-            match http(&mut up, url, Duration::from_secs(6), "POST", &send_path, &batch) {
-                Ok(_) => break Ok(()),
-                Err(e) if tries < 3 => {
-                    tries += 1;
-                    up = None;
-                    println!("agent: relay: {e}; again");
-                }
-                Err(e) => break Err(e),
+            let e = match http(&mut up, url, Duration::from_secs(6), "POST", &send_path, &batch) {
+                Ok((200, _)) => break Ok(()),
+                Ok((code, _)) => io::Error::other(format!("relay answered {code}")),
+                Err(e) => e,
+            };
+            if tries >= 5 {
+                break Err(e);
             }
+            tries += 1;
+            up = None;
+            println!("agent: relay: {e}; again");
+            std::thread::sleep(Duration::from_millis(300 * tries));
         };
         if let Err(e) = sent {
             break Err(e);
