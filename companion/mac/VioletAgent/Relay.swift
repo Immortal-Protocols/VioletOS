@@ -129,14 +129,25 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    private func post(_ body: Data, _ gen: Int, _ done: @escaping (Bool) -> Void) {
+    private func post(_ body: Data, _ gen: Int, attempt: Int = 0, _ done: @escaping (Bool) -> Void) {
         var req = URLRequest(url: http("/v1/send/\(room)?role=\(role)&id=\(pollID)"))
         req.httpMethod = "POST"
         req.httpBody = body
         req.timeoutInterval = 15
-        session.dataTask(with: req) { _, resp, _ in
-            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-            DispatchQueue.main.async { done(ok) }
+        session.dataTask(with: req) { [weak self] _, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            DispatchQueue.main.async {
+                guard let self, gen == self.generation else { return }
+                // A Chariot's front end answers 503 now and then (and a request can fail
+                // outright): ask again a few times, as poll does, before giving the link up.
+                if (code == 0 || (code >= 500 && code != 501)) && attempt < 5 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 * Double(attempt + 1)) {
+                        self.post(body, gen, attempt: attempt + 1, done)
+                    }
+                    return
+                }
+                done(code == 200)
+            }
         }.resume()
     }
 
@@ -172,8 +183,17 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
     private func flush() {
         guard polling, !sending, !outbox.isEmpty else { return }
         let gen = generation
-        let body = outbox
-        outbox = Data()
+        // At most about 512 KB of whole frames a request: the relay refuses a request
+        // over 2 MiB (tools/chariot-relay/relay.py), and an app or Python is bigger.
+        let b = [UInt8](outbox)
+        var end = 0
+        while end + 5 <= b.count {
+            let n = Int(b[end + 1]) << 24 | Int(b[end + 2]) << 16 | Int(b[end + 3]) << 8 | Int(b[end + 4])
+            if end > 0 && end + 5 + n > RelayLink.maxPost { break }
+            end += 5 + n
+        }
+        let body = outbox.prefix(end)
+        outbox = Data(outbox.dropFirst(end))
         sending = true
         post(body, gen) { [weak self] ok in
             guard let self, gen == self.generation else { return }
@@ -198,6 +218,8 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
         wait = min(wait * 2, 30)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.connect() }
     }
+
+    static let maxPost = 512 * 1024
 
     func send(_ d: Data) {
         if polling {

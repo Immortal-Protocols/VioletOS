@@ -1314,14 +1314,14 @@ impl Runtime {
                 let _lowered = sys::Lowered::new();
                 let running = self.apps.iter().position(|app| app.as_ref().is_some_and(|a| a.path == installed));
                 let r = if verb == "install" {
-                    self.store.install(&mut self.fs, name, &title.join(" "), now).map(|bytes| {
+                    self.store.install(&mut self.fs, name, &title.join(" "), now).map(|(bytes, after_restart)| {
                         // A successful install invalidates only this app's old process.
                         if let Some(n) = running {
                             self.reap(n);
                         }
                         // A new program under this name is asked afresh (its /data stays).
                         self.forget_consent(name);
-                        alloc::format!("ok {}\n", bytes)
+                        alloc::format!("ok {}{}\n", bytes, if after_restart { " after-restart" } else { "" })
                     })
                 } else {
                     // A running copy ends first.

@@ -74,6 +74,12 @@ final class AgentModel: ObservableObject {
     private var builderReply = ""
     /// Whether the phone has Python (its hello says); nil until it says.
     private var phonePython: Bool?
+    /// Python was installed but the phone unpacks it only at its next start
+    /// (its heap still held the Python it replaced): don't send it again meanwhile.
+    private var pythonAfterRestart = false
+    /// The phone counts Python only when it runs there ("python_arch" in its hello):
+    /// its answer is then enough, without this Mac's record of what it sent.
+    private var phoneChecksPython = false
     let support: URL
     let repo: URL
     let workspace: URL
@@ -752,7 +758,11 @@ final class AgentModel: ObservableObject {
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
         case "hello":
-            if let py = o["python"] as? Bool { phonePython = py }
+            phoneChecksPython = o["python_arch"] as? Bool == true
+            if let py = o["python"] as? Bool {
+                phonePython = py
+                if py { pythonAfterRestart = false }
+            }
             // A phone paired by reading our code is named once it says hello.
             if let name = o["name"] as? String, !name.isEmpty, var p = phone, p.name != name {
                 p.name = name
@@ -943,33 +953,71 @@ final class AgentModel: ObservableObject {
         }
         if python && phonePython == nil {
             // Not known yet (the phone's hello may still be on its way): ask it.
-            appLists.append { [weak self] o in
-                self?.phonePython = o["python"] as? Bool
-                self?.install(args, fromBuilder: fromBuilder, done)
+            // Go on once, with the answer or after 15 s: the answer can be lost with the
+            // link, and the phone's hello on reconnecting may say it first.
+            var answered = false
+            let proceed = { [weak self] (python: Bool?) in
+                guard let self, !answered else { return }
+                answered = true
+                if let python { self.phonePython = python }
+                if self.phonePython == nil { self.phonePython = false }
+                self.install(args, fromBuilder: fromBuilder, done)
             }
+            appLists.append { o in proceed(o["python"] as? Bool) }
             link.send(["t": "apps"])
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-                guard let self, self.phonePython == nil, !self.appLists.isEmpty else { return }
-                self.appLists.removeFirst()(["python": false])
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { proceed(nil) }
             return
         }
-        if python && phonePython != true {
-            installPython { ok, error in
-                ok ? app() : finish(false, "Python could not be installed on the phone: \(error)" +
-                                    (error.contains("no room") ? ". The phone's app space is full: say so; the voice agent can offer to remove apps." : ""))
+        // Installed, but in use only after a restart: the app still goes, and the answer says so.
+        let afterRestart = { (ok: Bool, error: String) in
+            finish(ok, ok ? "Installed \(title) on the phone, but Python on the phone is new: ask the user to restart the phone (hold the power button) before opening \(title)." : error)
+        }
+        if python && pythonAfterRestart {
+            send(name: name, title: title, data: data, timeout: 90) { ok, error in afterRestart(ok, error) }
+        } else if python && (phonePython != true || (!phoneChecksPython && !pythonCurrent())) {
+            installPython { [weak self] ok, error in
+                guard ok else {
+                    return finish(false, "Python could not be installed on the phone: \(error)" +
+                                  (error.contains("no room") ? ". The phone's app space is full: say so; the voice agent can offer to remove apps." : ""))
+                }
+                if error == "after-restart" {
+                    self?.send(name: name, title: title, data: data, timeout: 90) { ok, error in afterRestart(ok, error) }
+                } else {
+                    app()
+                }
             }
         } else {
             app()
         }
     }
 
-    /// Python for the phone (tools/build_python_package.py), installed once as the "python" package.
-    private func installPython(_ done: @escaping (Bool, String) -> Void) {
-        // One package per architecture (tools/build_python_package.py default_out): AArch64 unless VIOLET_ARCH says otherwise.
+    /// The Python package for the phone's architecture (tools/build_python_package.py default_out):
+    /// AArch64 unless VIOLET_ARCH says otherwise.
+    private var pythonPackage: URL {
         let arch = ProcessInfo.processInfo.environment["VIOLET_ARCH"] ?? "aarch64"
-        let package = repo.appendingPathComponent(arch == "aarch32" ? "build/python-package.vgz" : "build/python-package-\(arch).vgz")
-        log("the phone has no Python yet: installing it first")
+        return repo.appendingPathComponent(arch == "aarch32" ? "build/python-package.vgz" : "build/python-package-\(arch).vgz")
+    }
+
+    /// Which Python package (its SHA-256) this Mac last installed on each phone, by the phone's key.
+    private var pythonSentFile: URL { support.appendingPathComponent("python-sent.json") }
+
+    private func pythonSent() -> [String: String] {
+        (try? Data(contentsOf: pythonSentFile)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] } ?? [:]
+    }
+
+    /// Whether the phone's Python is the package this Mac has now, for a phone that
+    /// counts any /bin/python3 as Python: one that had another architecture's gets this one.
+    private func pythonCurrent() -> Bool {
+        guard let key = phone?.key, let sent = pythonSent()[key],
+              let data = try? Data(contentsOf: pythonPackage) else { return false }
+        return sent == sha256(data).hex
+    }
+
+    /// Python for the phone (tools/build_python_package.py), installed as the "python" package.
+    private func installPython(_ done: @escaping (Bool, String) -> Void) {
+        let package = pythonPackage
+        log(phonePython == true ? "the phone's Python is not this Mac's package (another architecture or build): installing it again"
+                                : "the phone has no Python yet: installing it first")
         DispatchQueue.global().async {
             if !FileManager.default.fileExists(atPath: package.path) {
                 let p = Process()
@@ -984,8 +1032,15 @@ final class AgentModel: ObservableObject {
                 guard let data, !data.isEmpty else { return done(false, "the Python package is missing on the Mac (tools/build_python_package.py)") }
                 let started = Date()
                 self.send(name: "python", title: "Python", data: data, timeout: 600) { ok, error in
-                    self.log("python package: \(ok ? "installed" : "failed \(error)") in \(Int(Date().timeIntervalSince(started))) s")
-                    if ok { self.phonePython = true }
+                    self.log("python package: \(ok ? (error == "after-restart" ? "installed; the phone unpacks it at its next start" : "installed") : "failed \(error)") in \(Int(Date().timeIntervalSince(started))) s")
+                    if ok {
+                        if error == "after-restart" { self.pythonAfterRestart = true } else { self.phonePython = true }
+                        if let key = self.phone?.key {
+                            var sent = self.pythonSent()
+                            sent[key] = sha256(data).hex
+                            if let json = try? JSONSerialization.data(withJSONObject: sent) { try? json.write(to: self.pythonSentFile) }
+                        }
+                    }
                     done(ok, error)
                 }
             }
@@ -1012,7 +1067,8 @@ final class AgentModel: ObservableObject {
         link.send(["t": "install_end"])
         log("sent \(name) (\(data.count) bytes, \(wire.count) on the wire)")
         installs[name] = (Date(), { o in
-            done(o["ok"] as? Bool ?? false, o["error"] as? String ?? "unknown error")
+            let ok = o["ok"] as? Bool ?? false
+            done(ok, ok && o["restart"] as? Bool == true ? "after-restart" : o["error"] as? String ?? "unknown error")
         })
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             if let (_, d) = self?.installs.removeValue(forKey: name) { d(["ok": false, "error": "the phone did not answer"]) }
