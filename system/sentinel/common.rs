@@ -69,7 +69,7 @@ pub enum Cap {
     Camera = 4,
     /// /dev/violet/hci (Bluetooth).
     Hci = 5,
-    /// `wifi join|leave`, `relay on|off|...`.
+    /// `wifi join|leave|forget`, `relay on|off|...`.
     WifiAdmin = 6,
     /// Home, Settings and the Agent: `open`, `launch`, `install`, `uninstall`,
     /// Shield settings and link, the Agent's staging file, listening to the

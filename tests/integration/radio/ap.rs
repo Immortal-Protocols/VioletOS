@@ -13,7 +13,12 @@
 //!   station sent (its RSN and RSN Extension elements).
 //! - EAP over EAPOL as an authenticator with its own RADIUS-like server:
 //!   PEAPv0 with MSCHAPv2 and EAP-TLS, its TLS on BearSSL's server engine
-//!   (eap_server.c), fragmenting and reassembling as hostapd does.
+//!   (eap_server.c), fragmenting and reassembling as hostapd does. A client
+//!   certificate it does not trust gets a fatal unknown_ca alert and then
+//!   EAP-Failure, as FreeRADIUS answers.
+//!
+//! `Many` puts several access points on the air, each answering frames to
+//! its own address.
 //!
 //! It keeps the keys it derived (the SAE PMK and PMKID, the EAP MSK) for the
 //! test to compare with what the station hands to its 4-way handshake.
@@ -314,6 +319,9 @@ impl Server {
         if p.len() < 5 || p[0] != 2 || p[1] != self.id {
             return Vec::new();
         }
+        if self.refused {
+            return vec![vec![4, self.id, 0, 4]];
+        }
         let (kind, data) = (p[4], &p[5..]);
         if kind == 1 && !self.open {
             self.outer = data.to_vec();
@@ -357,9 +365,12 @@ impl Server {
         let whole = std::mem::take(&mut self.rx);
         if !whole.is_empty() {
             if unsafe { eap_srv_input(self.mem(), whole.as_ptr(), whole.len()) } != 1 {
-                // The handshake failed here (a client certificate it does not trust).
+                // The handshake failed here (a client certificate it does not
+                // trust): a fatal unknown_ca alert in the clear (BearSSL sends
+                // none of its own), then EAP-Failure to the station's answer.
                 self.refused = true;
-                return vec![vec![4, self.id, 0, 4]];
+                self.id = self.id.wrapping_add(1);
+                return vec![request(self.id, self.method, &[0, 21, 3, 3, 0, 2, 2, 48])];
             }
             self.collect();
         }
@@ -486,6 +497,21 @@ impl Server {
 
 /// The access point as the register model's `Air`.
 pub struct Plug(pub Rc<RefCell<Ap>>);
+
+/// Several access points on the air: a frame goes to the one it is
+/// addressed to (none: nobody answers).
+pub struct Many(pub Vec<Rc<RefCell<Ap>>>);
+
+impl super::radio_io::Air for Many {
+    fn management(&mut self, frame: &[u8]) -> Vec<Vec<u8>> {
+        let to = self.0.iter().find(|ap| ap.borrow().bssid[..] == frame[4..10]);
+        to.map_or(Vec::new(), |ap| ap.borrow_mut().management(frame))
+    }
+    fn eapol(&mut self, ethernet: &[u8]) -> Vec<Vec<u8>> {
+        let to = self.0.iter().find(|ap| ap.borrow().bssid[..] == ethernet[..6]);
+        to.map_or(Vec::new(), |ap| ap.borrow_mut().eapol(ethernet))
+    }
+}
 
 impl super::radio_io::Air for Plug {
     fn management(&mut self, frame: &[u8]) -> Vec<Vec<u8>> {

@@ -120,26 +120,29 @@ def key_frame(info, replay, nonce, data=b"", kck=None, akm=2):
     return bytes(packet)
 
 
-def handshake(lib, akm, mfp, pmk=PMK, pmkid=None, h2e=False, transition_disable=False):
+def handshake(lib, akm, mfp, pmk=PMK, pmkid=None, h2e=False, transition_disable=False, beacon_rsnxe=b""):
     """The four-way exchange with key management `akm` (2 PSK, 6 PSK-SHA256,
     8 SAE, 1 or 5 802.1X) and management frame protection `mfp` (0 off, 1
     optional, 2 required). SAE and 802.1X keep the PMK as a PMKSA (`pmkid`:
     SAE's, else the one derived from the PMK) and message 1 names it. `h2e`:
     SAE by hash-to-element, with RSN Extension elements. `transition_disable`:
-    message 3 carries Transition Disable for WPA3-Personal."""
+    message 3 carries Transition Disable for WPA3-Personal. `beacon_rsnxe`:
+    the access point's beacon has this RSN Extension element (and message 3
+    carries it, as hostapd's does) although the station sends none."""
     # Key descriptor: AES-128-CMAC, HMAC-SHA1, or AKM-defined (0) for SAE.
     version = 0 if akm == 8 else 3 if akm in SHA256_AKMS else 2
     caps = {0: 0, 1: 0x80, 2: 0xc0}[mfp]
     ap_rsne = rsne(akm, caps)
     ours = rsne(akm, caps, group_management=mfp != 0)
     rsnxe = bytes([244, 1, 0x20]) if h2e else b""
+    ap_rsnxe = rsnxe or beacon_rsnxe
     pmksa = akm in (1, 5, 8)
     if pmksa and pmkid is None:
         pmkid = pmkid_of(akm, pmk)
     lib.reset_observed()
     assert lib.eloop_init() == 0
     assert lib.station_wpa_open(1, MAC, AP, b"fixture", 7, ap_rsne, len(ap_rsne), ours, len(ours), pmk, akm, mfp,
-                                *open_args(pmkid if akm == 8 else None, int(pmksa), rsnxe, rsnxe)) == 0
+                                *open_args(pmkid if akm == 8 else None, int(pmksa), ap_rsnxe, rsnxe)) == 0
     first = key_frame(0x0088 | version, 1, NONCE, bytes.fromhex("dd14000fac04") + pmkid if pmksa else b"")
     assert lib.station_wpa_rx(first, len(first)) == 0
     out = c.create_string_buffer(2048)
@@ -150,7 +153,7 @@ def handshake(lib, akm, mfp, pmk=PMK, pmkid=None, h2e=False, transition_disable=
     kck, kek, tk = ptk(akm, snonce, pmk)
     sent, second[81:97] = bytes(second[81:97]), bytes(16)
     assert sent == mic(akm, kck, bytes(second))
-    plain = ap_rsne + rsnxe + bytes.fromhex("dd16000fac010100") + GTK
+    plain = ap_rsne + ap_rsnxe + bytes.fromhex("dd16000fac010100") + GTK
     if mfp:
         plain += bytes.fromhex("dd1c000fac090400") + IPN + IGTK
     if transition_disable:
@@ -239,6 +242,26 @@ def handshake(lib, akm, mfp, pmk=PMK, pmkid=None, h2e=False, transition_disable=
     lib.eloop_destroy()
 
 
+def beacon_rsnxe_needed(lib):
+    """hostap given no beacon RSN Extension element refuses a message 3 that
+    carries one (what Radio did before it passed the beacon's on)."""
+    ap_rsne = rsne(2, 0)
+    lib.reset_observed()
+    assert lib.eloop_init() == 0
+    assert lib.station_wpa_open(1, MAC, AP, b"fixture", 7, ap_rsne, len(ap_rsne), ap_rsne, len(ap_rsne), PMK, 2, 0,
+                                *open_args()) == 0
+    first = key_frame(0x008a, 1, NONCE)
+    assert lib.station_wpa_rx(first, len(first)) == 0
+    out = c.create_string_buffer(2048)
+    n = lib.sent_frame(out)
+    kck, kek, _ = ptk(2, bytes(out.raw[17:49]))
+    plain = ap_rsne + bytes([244, 1, 0x10]) + bytes.fromhex("dd16000fac010100") + GTK
+    plain += b"\xdd" + bytes(-(len(plain) + 1) % 8)
+    third = key_frame(0x13ca, 2, NONCE, wrap(kek, plain), kck, 2)
+    assert lib.station_wpa_rx(third, len(third)) == -1
+    assert all(lib.observed_key(pair, out) == 0 for pair in (0, 1))
+
+
 def refused(lib):
     """Parameters the glue must not accept: unknown key managements, SAE
     without frame protection, a PMKID or PMKSA for PSK."""
@@ -298,6 +321,12 @@ def test(lib):
     msk_pmk = bytes(range(0x80, 0xa0))
     for akm, mfp in [(1, 0), (1, 1), (5, 2)]:
         handshake(lib, akm, mfp, msk_pmk)
+    # An access point whose beacon has an RSN Extension element (here
+    # protected TWT, not hash-to-element) puts it in message 3 for every
+    # station: Radio hands hostap the beacon's for PSK, SAE and 802.1X alike.
+    for akm, mfp, pmk, pmkid in [(2, 0, PMK, None), (8, 1, sae_pmk, sae_pmkid), (5, 2, msk_pmk, None)]:
+        handshake(lib, akm, mfp, pmk, pmkid, beacon_rsnxe=bytes([244, 1, 0x10]))
+    beacon_rsnxe_needed(lib)
     refused(lib)
     protected_frame_vectors(lib)
 

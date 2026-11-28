@@ -4,8 +4,9 @@
 //! Settings builds it (apps/lib/violet/src/wifi.rs includes this file) and
 //! keeps it in /data/networks with the network; the Open Runtime hands it to
 //! Radio in pieces (WIFI_SECRET in runtime/protocol.rs) before the join;
-//! Radio assembles it in a `Store`, keeps it for the boot (to join again after
-//! a link failure) and wipes it when another one starts.
+//! Radio assembles it in a `Store` and keeps it (to join again after a link
+//! failure) until another one starts or the Open Runtime drops it; only the
+//! join that comes right after the upload takes it (`take_fresh`).
 //!
 //! The record is a run of fields, each a tag, a 16-bit little-endian length
 //! and the bytes. Unknown tags are skipped, so an older Radio reads a newer
@@ -188,6 +189,8 @@ pub struct Store {
     /// The whole length the upload announced, and how much of it has come.
     total: usize,
     filled: usize,
+    /// Whole, and not yet taken by a join request.
+    fresh: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -202,7 +205,7 @@ pub enum Piece {
 
 impl Store {
     pub const fn new() -> Store {
-        Store { bytes: [0; MAX], total: 0, filled: 0 }
+        Store { bytes: [0; MAX], total: 0, filled: 0, fresh: false }
     }
 
     /// Drop the credential (and every byte of it).
@@ -210,6 +213,13 @@ impl Store {
         wipe(&mut self.bytes[..self.filled.max(self.total).min(MAX)]);
         self.total = 0;
         self.filled = 0;
+        self.fresh = false;
+    }
+
+    /// For a join request: whether the credential was uploaded whole since the
+    /// last join request (it then counts for this join), and from now on not.
+    pub fn take_fresh(&mut self) -> bool {
+        core::mem::take(&mut self.fresh)
     }
 
     /// One WIFI_SECRET piece: `offset` (value), `total` (arg), 40 bytes.
@@ -236,6 +246,7 @@ impl Store {
             self.clear();
             return Piece::Refused;
         }
+        self.fresh = true;
         Piece::Complete
     }
 
@@ -334,6 +345,13 @@ mod tests {
         assert_eq!(upload(&mut store, &out[..n]), Piece::Complete);
         assert_eq!(store.get(b"Office"), Some(peap()));
         assert_eq!(store.get(b"Other"), None);
+        // One join takes it; the next (with no upload before it) does not,
+        // though the record stays for a rejoin.
+        assert!(store.take_fresh() && !store.take_fresh());
+        assert_eq!(store.get(b"Office"), Some(peap()));
+        assert_eq!(upload(&mut store, &out[..n]), Piece::Complete);
+        store.clear();
+        assert!(!store.take_fresh() && store.get(b"Office").is_none());
         // A piece out of order empties the store.
         let mut s2 = Store::new();
         let mut piece = [0u8; PIECE];

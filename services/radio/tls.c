@@ -139,8 +139,11 @@ static int read_body(br_sslio_context *io, size_t n, unsigned char *body,
 // The TLS client, with only what its two cipher suites and TLS 1.2 use. This
 // is br_ssl_client_init_full without the algorithms those never reach (3DES,
 // CBC and CCM records, ChaCha20-Poly1305, MD5 and the TLS 1.0 and SHA-384
-// PRFs), so that code is not linked into Radio. Certificate checking is the
-// same: RSA and ECDSA signatures over SHA-1 to SHA-512.
+// PRFs). On the handset Radio also links the 802.1X profile
+// (targets/moto-g-pure/eap_tls_bearssl.c), which brings in CBC records,
+// AES-256-GCM, RSA key exchange and the SHA-384 PRF; this client never uses
+// them. Certificate checking is the same: RSA and ECDSA signatures over
+// SHA-1 to SHA-512.
 static void profile(void) {
   static const br_hash_class *const hashes[] = {
       &br_sha1_vtable, &br_sha224_vtable, &br_sha256_vtable, &br_sha384_vtable,

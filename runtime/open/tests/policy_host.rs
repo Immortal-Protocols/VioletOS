@@ -208,6 +208,7 @@ fn devices_and_commands() {
     }
     assert_eq!(sys_cap("wifi join 3 abcd"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("wifi leave"), Some(Cap::WifiAdmin));
+    assert_eq!(sys_cap("wifi forget"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("relay on 1234"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("relay off"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("mic record"), Some(Cap::Mic));

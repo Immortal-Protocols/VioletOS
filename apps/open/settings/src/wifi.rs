@@ -57,8 +57,13 @@ struct Saved(Vec<(Vec<u8>, Secret)>);
 
 impl Saved {
     fn load() -> Saved {
+        Saved::parse(&std::fs::read_to_string(SAVED).unwrap_or_default())
+    }
+    /// The file's lines; a line that cannot be read is skipped, and only the
+    /// first line for an SSID counts.
+    fn parse(text: &str) -> Saved {
         let mut s = Saved::default();
-        for line in std::fs::read_to_string(SAVED).unwrap_or_default().lines() {
+        for line in text.lines() {
             let mut w = line.split_whitespace();
             let Some(ssid) = w.next().and_then(unhex) else { continue };
             let key32 = |k: &str| unhex(k).and_then(|k| <[u8; 32]>::try_from(k).ok());
@@ -88,8 +93,12 @@ impl Saved {
         s
     }
     fn store(&self) {
-        let text: String = self
-            .0
+        if let Err(e) = std::fs::write(SAVED, self.text()) {
+            println!("wifi: could not save networks: {e}");
+        }
+    }
+    fn text(&self) -> String {
+        self.0
             .iter()
             .map(|(ssid, key)| match key {
                 Secret::Psk(k) => format!("{} {}\n", wifi::hex(ssid), wifi::hex(k)),
@@ -97,10 +106,7 @@ impl Saved {
                 Secret::Sae(k, c) => format!("{} sae {} {}\n", wifi::hex(ssid), k.map_or("-".to_string(), |k| wifi::hex(&k)), wifi::hex(c)),
                 Secret::Eap(c) => format!("{} eap {}\n", wifi::hex(ssid), wifi::hex(c)),
             })
-            .collect();
-        if let Err(e) = std::fs::write(SAVED, text) {
-            println!("wifi: could not save networks: {e}");
-        }
+            .collect()
     }
     fn get(&self, ssid: &[u8]) -> Option<&Secret> {
         self.0.iter().find(|(s, _)| s == ssid).map(|(_, k)| k)
@@ -123,6 +129,49 @@ impl Saved {
 fn unhex(s: &str) -> Option<Vec<u8>> {
     (s.len() % 2 == 0).then_some(())?;
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// What a tap on a network joins with, without asking: its saved secret if
+/// that fits the network's security, or nothing for an open one.
+fn one_tap(security: Security, saved: Option<Secret>) -> Option<Secret> {
+    match (security, saved) {
+        (Security::Open, _) => Some(Secret::Open),
+        (Security::Wpa2, Some(key @ Secret::Psk(_))) => Some(key),
+        // A WPA2 key also joins a transition-mode network: Radio is told to
+        // drop any WPA3 password it holds and joins with WPA2.
+        (Security::Wpa2Wpa3, Some(key @ Secret::Psk(_))) => Some(key),
+        (Security::Wpa3 | Security::Wpa2Wpa3 | Security::Wpa2, Some(key @ Secret::Sae(..))) => Some(key),
+        (Security::Enterprise, Some(key @ Secret::Eap(_))) => Some(key),
+        _ => None,
+    }
+}
+
+/// The secret a typed password makes for `net`, or the error to show (None:
+/// nothing to say, the record could not be made). WPA2 needs the key;
+/// transition mode the key and the password (Radio tries WPA3, then WPA2 on
+/// the same access point); WPA3 only the password.
+fn typed_key(net: &Network, text: &str) -> Result<Secret, Option<String>> {
+    let wpa3_only = net.security == Security::Wpa3;
+    if !(if wpa3_only { wifi::valid_sae_password(text) } else { wifi::valid_passphrase(text) }) {
+        return Err(Some(format!("{} passwords have {} to 63 characters", net.security.label(), if wpa3_only { 1 } else { 8 })));
+    }
+    let pmk = (!wpa3_only).then(|| wifi::pmk(&net.ssid, text));
+    match net.security {
+        Security::Wpa2 => Ok(Secret::Psk(pmk.unwrap())),
+        _ => wifi::sae_credential(&net.ssid, text, 0).map(|c| Secret::Sae(pmk, c)).ok_or(None),
+    }
+}
+
+/// The secret to save after a join with `key` that Radio reports as key
+/// management `keys` with Transition Disable bits `td`: joined with SAE, or
+/// told to use WPA3 only, the network is marked as taking WPA3
+/// (FLAG_SAE_ONLY), so its password is never offered to a WPA2-only access
+/// point again.
+fn joined_key(key: Secret, keys: u32, td: u32) -> Secret {
+    match key {
+        Secret::Sae(pmk, c) if keys == 8 || td & 1 != 0 => Secret::Sae(pmk, wifi::with_flags(&c, credential::FLAG_SAE_ONLY).unwrap_or(c)),
+        key => key,
+    }
 }
 
 /// A join this app asked for.
@@ -303,16 +352,12 @@ impl App {
             return;
         }
         let saved = self.saved.get(&net.ssid).cloned();
-        match (net.security, saved) {
-            (Security::Open, _) => self.join(net, Secret::Open, None, None),
-            (Security::Wpa2, Some(key @ Secret::Psk(_))) => self.join(net, key, None, None),
-            // A WPA2 key also joins a transition-mode network (Radio uses
-            // WPA2 there until it has the password).
-            (Security::Wpa2Wpa3, Some(key @ Secret::Psk(_))) => self.join(net, key, None, None),
-            (Security::Wpa3 | Security::Wpa2Wpa3 | Security::Wpa2, Some(key @ Secret::Sae(..))) => self.join(net, key, None, None),
-            (Security::Enterprise, Some(key @ Secret::Eap(_))) => self.join(net, key, None, None),
-            (s, _) if s.personal() => self.ask_password(net, String::new(), None),
-            (Security::Enterprise, _) => self.ask_sign_in(net, None, None),
+        if let Some(key) = one_tap(net.security, saved) {
+            return self.join(net, key, None, None);
+        }
+        match net.security {
+            s if s.personal() => self.ask_password(net, String::new(), None),
+            Security::Enterprise => self.ask_sign_in(net, None, None),
             _ => {
                 self.message = Some(format!("{} uses security this phone can't join", net.name()));
             }
@@ -400,13 +445,7 @@ impl App {
                 && matches!(&self.state.last, Some((what, true, _)) if what == "join");
             if ok {
                 println!("wifi: joined {}", j.net.name());
-                // Joined with SAE, or told to use WPA3 only: never offer this
-                // network's password to a WPA2-only access point again.
-                let wpa3 = self.state.keys == 8 || self.state.transition_disable & 1 != 0;
-                let key = match j.key {
-                    Secret::Sae(pmk, c) if wpa3 => Secret::Sae(pmk, wifi::with_flags(&c, credential::FLAG_SAE_ONLY).unwrap_or(c)),
-                    key => key,
-                };
+                let key = joined_key(j.key, self.state.keys, self.state.transition_disable);
                 self.saved.put_first(&j.net.ssid, key);
                 self.saved.store();
                 self.message = None;
@@ -511,23 +550,15 @@ impl App {
                     return;
                 }
                 let Page::Password { net, text, error, .. } = &mut self.page else { return };
-                let wpa3_only = net.security == Security::Wpa3;
-                if !(if wpa3_only { wifi::valid_sae_password(text) } else { wifi::valid_passphrase(text) }) {
-                    *error = Some(format!("{} passwords have {} to 63 characters", net.security.label(), if wpa3_only { 1 } else { 8 }));
-                    return;
-                }
+                let key = match typed_key(net, text) {
+                    Ok(key) => key,
+                    Err(e) => {
+                        *error = e;
+                        return;
+                    }
+                };
                 *error = None;
                 let (net, text) = (net.clone(), text.clone());
-                // WPA2 needs the key; transition mode the key and the password
-                // (Radio chooses); WPA3 only the password.
-                let pmk = (net.security != Security::Wpa3).then(|| wifi::pmk(&net.ssid, &text));
-                let key = match net.security {
-                    Security::Wpa2 => Secret::Psk(pmk.unwrap()),
-                    _ => match wifi::sae_credential(&net.ssid, &text, 0) {
-                        Some(c) => Secret::Sae(pmk, c),
-                        None => return,
-                    },
-                };
                 self.join(net, key, Some(text), None);
             }
             Hit::Field(i) => {
@@ -574,6 +605,10 @@ impl App {
                     self.leaving = true;
                     self.state.busy = Some("leaving".into());
                 } else {
+                    // Radio may still hold its password from a join that failed.
+                    if !self.busy() {
+                        let _ = wifi::forget();
+                    }
                     self.page = Page::List;
                 }
             }
@@ -659,6 +694,82 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(security: Security) -> Network {
+        Network { id: 7, channel: 6, security, ssid: b"Home".to_vec() }
+    }
+
+    #[test]
+    fn saved_networks_read_back_as_written() {
+        let sae = wifi::sae_credential(b"Loft", "pw", 0).unwrap();
+        let eap = wifi::sae_credential(b"Office", "not really eap", 0).unwrap();
+        let mut s = Saved::default();
+        s.put_first(b"Home", Secret::Psk([1; 32]));
+        s.put_first(b"Cafe", Secret::Open);
+        s.put_first(b"Loft", Secret::Sae(None, sae.clone()));
+        s.put_first(b"Both", Secret::Sae(Some([2; 32]), sae.clone()));
+        s.put_first(b"Office", Secret::Eap(eap.clone()));
+        let text = s.text();
+        assert!(text.contains(&format!("{} sae - {}\n", wifi::hex(b"Loft"), wifi::hex(&sae))));
+        assert!(text.starts_with(&format!("{} eap ", wifi::hex(b"Office"))), "most recent first");
+        let back = Saved::parse(&text);
+        assert_eq!(back.0, s.0);
+        // Lines that cannot be read are skipped; the first line for a name counts.
+        let messy = format!("zz 00\n{h} sae\n{h} {k}\n{h} open\n", h = wifi::hex(b"Home"), k = wifi::hex(&[3; 32]));
+        assert_eq!(Saved::parse(&messy).0, vec![(b"Home".to_vec(), Secret::Psk([3; 32]))]);
+    }
+
+    #[test]
+    fn a_tap_joins_with_what_fits_the_networks_security() {
+        let sae = Secret::Sae(Some([2; 32]), vec![1]);
+        assert_eq!(one_tap(Security::Open, None), Some(Secret::Open));
+        assert_eq!(one_tap(Security::Wpa2, Some(Secret::Psk([1; 32]))), Some(Secret::Psk([1; 32])));
+        assert_eq!(one_tap(Security::Wpa2Wpa3, Some(Secret::Psk([1; 32]))), Some(Secret::Psk([1; 32])));
+        assert_eq!(one_tap(Security::Wpa2Wpa3, Some(sae.clone())), Some(sae.clone()));
+        assert_eq!(one_tap(Security::Wpa3, Some(Secret::Psk([1; 32]))), None, "a WPA2 key cannot join WPA3");
+        assert_eq!(one_tap(Security::Enterprise, Some(sae)), None);
+        assert_eq!(one_tap(Security::Wpa2, None), None);
+    }
+
+    #[test]
+    fn a_typed_password_makes_the_key_the_security_needs() {
+        // WPA2: the key alone, 8 to 63 characters.
+        assert_eq!(typed_key(&net(Security::Wpa2), "hunter22"), Ok(Secret::Psk(wifi::pmk(b"Home", "hunter22"))));
+        assert!(matches!(typed_key(&net(Security::Wpa2), "short"), Err(Some(_))));
+        // Transition mode: the key and the password, 8 to 63.
+        let Ok(Secret::Sae(Some(pmk), c)) = typed_key(&net(Security::Wpa2Wpa3), "hunter22") else { panic!() };
+        assert_eq!(pmk, wifi::pmk(b"Home", "hunter22"));
+        let parsed = credential::parse(&c).unwrap();
+        assert_eq!((parsed.ssid, parsed.password, parsed.flags), (&b"Home"[..], &b"hunter22"[..], 0));
+        assert!(typed_key(&net(Security::Wpa2Wpa3), "pw").is_err());
+        // WPA3 alone: the password only, 1 to 63.
+        assert!(matches!(typed_key(&net(Security::Wpa3), "pw"), Ok(Secret::Sae(None, _))));
+        assert!(matches!(typed_key(&net(Security::Wpa3), ""), Err(Some(_))));
+        assert!(typed_key(&net(Security::Wpa3), &"x".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn a_network_joined_with_wpa3_is_marked_as_taking_it() {
+        let c = wifi::sae_credential(b"Home", "hunter22", 0).unwrap();
+        let flags = |s: &Secret| match s {
+            Secret::Sae(_, c) => credential::parse(c).unwrap().flags,
+            _ => panic!(),
+        };
+        let key = Secret::Sae(Some([2; 32]), c);
+        // WPA2 on a transition-mode access point (Radio's fallback): not marked.
+        assert_eq!(flags(&joined_key(key.clone(), 2, 0)), 0);
+        // SAE, or Transition Disable: marked, the key kept.
+        assert_eq!(flags(&joined_key(key.clone(), 8, 0)), credential::FLAG_SAE_ONLY);
+        assert_eq!(flags(&joined_key(key.clone(), 2, 1)), credential::FLAG_SAE_ONLY);
+        assert!(matches!(joined_key(key, 8, 0), Secret::Sae(Some(k), _) if k == [2; 32]));
+        // Anything else is saved as it was.
+        assert_eq!(joined_key(Secret::Psk([1; 32]), 8, 1), Secret::Psk([1; 32]));
     }
 }
 

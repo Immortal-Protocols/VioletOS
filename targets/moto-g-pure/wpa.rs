@@ -158,12 +158,14 @@ fn handshake(axi: &mut Axi, ap: &AccessPoint, pmk: &[u8; 32], akm: u8, pmkid: Op
     // The same element as in the association request (station::request).
     let mut rsn = [0; station::RSN_MAX];
     let rsn_len = station::rsne(ap, &mut rsn);
-    // Only an SAE link by hash-to-element names RSN Extension elements.
+    // The access point's RSN Extension element from its beacon, whatever the
+    // key management: message 3 carries it whenever the beacon does, and
+    // hostap refuses a message 3 that differs from what it was given (an
+    // access point without one is as before). Ours exists only on an SAE
+    // link by hash-to-element (station::rsnxe, as in the association).
     let own = station::rsnxe(ap);
-    let (ap_x, own_x): (&[u8], &[u8]) = match &own {
-        Some(x) => (&ap.rsnxe[..ap.rsnxe_len], x),
-        None => (&[], &[]),
-    };
+    let ap_x = &ap.rsnxe[..ap.rsnxe_len];
+    let own_x: &[u8] = own.as_ref().map_or(&[], |x| &x[..]);
     let rc = unsafe {
         station_wpa_open(
             (axi as *mut Axi).cast(),

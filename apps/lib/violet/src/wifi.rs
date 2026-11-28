@@ -295,6 +295,12 @@ pub fn leave() -> Result<(), String> {
     answer(sys("wifi leave"))
 }
 
+/// Have Radio drop the WPA3 password or Enterprise sign-in it holds (after
+/// Forget; a leave does it too).
+pub fn forget() -> Result<(), String> {
+    answer(sys("wifi forget"))
+}
+
 fn answer(a: String) -> Result<(), String> {
     if a == "ok" { Ok(()) } else { Err(a.trim_start_matches("error ").to_string()) }
 }

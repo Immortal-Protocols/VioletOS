@@ -1,8 +1,8 @@
 //! Joining a WPA3-Personal (SAE) or 802.1X (WPA2/WPA3-Enterprise) network:
 //! the method from the scan's RSN element and the network's credential
 //! (`plan`), then authentication on the air and the keys for the 4-way
-//! handshake (`run`). WPA2-Personal and open networks never come here: radio.rs
-//! joins them as it always did.
+//! handshake (`run`). WPA2-Personal and open networks joined without a
+//! credential never come here: radio.rs joins them as it always did.
 //!
 //! - SAE: the password element (hunting-and-pecking, or hash-to-element when
 //!   the access point has it) is computed before the channel is asked for;
@@ -15,10 +15,21 @@
 //!   the PMK. The server is always checked against the credential's authority
 //!   and server name.
 //!
+//! - Transition mode (an access point offering PSK and SAE): SAE first, and
+//!   WPA2 with the PSK on the same access point if SAE fails there, unless
+//!   the network is known to take WPA3 (FLAG_SAE_ONLY). SAE has not been
+//!   seen working on the handset's firmware, and a network that joins with
+//!   WPA2 today must keep joining.
+//!
+//! `secure` is the whole join radio.rs runs for a network with a credential
+//! (every access point with its name, 2.4 GHz first), `join_one` one access
+//! point of it, which radio.rs's rejoin after a link failure also uses.
+//! `secret` is Radio's answer to a WIFI_SECRET piece.
+//!
 //! The hardware is reached only through wlan_axi.rs (`Axi`) and `Env`, so the
 //! host tests (tests/integration/radio) run this file unchanged against a
 //! register model of the firmware and a software access point.
-use super::credential::{Credential, FLAG_BINDING, FLAG_SAE_ONLY, METHOD_PEAP, METHOD_TLS};
+use super::credential::{self, Credential, Store, FLAG_BINDING, FLAG_SAE_ONLY, METHOD_PEAP, METHOD_TLS};
 use super::passive_scan::{self, AccessPoint, OFFER_8021X, OFFER_8021X_SHA256};
 use super::radio_io::{expired, now};
 use super::wlan_axi::{Axi, MANAGEMENT_MAX};
@@ -90,6 +101,95 @@ pub trait Env {
     /// The 4-way handshake on the associated link: the Transition Disable
     /// bits message 3 carried, or a JOIN_* reason (wpa.rs on the handset).
     fn handshake(&mut self, axi: &mut Axi, link: &AccessPoint, pmk: &[u8; 32], pmkid: Option<&[u8; 16]>) -> Result<u8, u32>;
+    /// The WPA2-Personal handshake on the associated link with the network's
+    /// PSK, as radio.rs's own WPA2 path runs it (wpa.rs `authorize`).
+    fn psk_handshake(&mut self, axi: &mut Axi, link: &AccessPoint) -> Result<(), u32>;
+    /// The channels tried so far, the last in the low byte (moto-debug's
+    /// "wlan_result" on the handset).
+    fn tried(&mut self, _channels: u32) {}
+}
+
+/// Radio's answer to a WIFI_SECRET piece (runtime/protocol.rs): 0 taken,
+/// 1 the credential is whole, INVALID refused (the store is then empty);
+/// arg 0 drops the credential.
+pub fn secret(store: &mut Store, m: &Message) -> Message {
+    if m.arg == 0 {
+        store.clear();
+        return Message::result(0);
+    }
+    let mut piece = [0u8; credential::PIECE];
+    piece[..32].copy_from_slice(&m.data);
+    piece[32..].copy_from_slice(&m.tail);
+    let answer = match store.piece(m.value, m.arg, &piece) {
+        credential::Piece::More => Message::result(0),
+        credential::Piece::Complete => Message::result(1),
+        credential::Piece::Refused => Message::error(INVALID),
+    };
+    wipe(&mut piece);
+    answer
+}
+
+/// Join the network `target` names with its credential: each access point
+/// with its name, 2.4 GHz first (`join_one`). A refused password, sign-in or
+/// certificate ends the join; an access point that does not answer leaves
+/// the next one to try. `psk`: the network's PSK is at hand. The link
+/// joined and its Transition Disable bits.
+pub fn secure(axi: &mut Axi, aps: &[AccessPoint], target: &AccessPoint, c: &Credential, psk: bool, env: &mut dyn Env) -> Result<Joined, u32> {
+    let ssid = &target.ssid[..target.ssid_len];
+    let mut last = JOIN_NOT_FOUND;
+    let mut tried = 0u32;
+    for pass in 0..2 {
+        for ap in aps {
+            if ap.open || !ap.joinable() || ap.ssid[..ap.ssid_len] != *ssid || (ap.channel <= 14) != (pass == 0) {
+                continue;
+            }
+            tried = tried << 8 | u32::from(ap.channel);
+            env.tried(tried);
+            match join_one(axi, ap, c, psk, env) {
+                Ok(joined) => return Ok(joined),
+                Err(e) => {
+                    axi.leave();
+                    last = e;
+                    if matches!(e, JOIN_AUTH | JOIN_SERVER_REFUSED | JOIN_SIGN_IN_REFUSED) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Whether a failed SAE attempt on `ap` may be followed by WPA2 there: a
+/// transition-mode access point, the PSK at hand, and the network not known
+/// to take WPA3.
+pub fn psk_fallback(ap: &AccessPoint, c: &Credential, psk: bool) -> bool {
+    ap.wpa2_psk_ccmp && psk && c.flags & FLAG_SAE_ONLY == 0
+}
+
+/// Join one access point with the network's credential: the method `plan`
+/// picks, and on a transition-mode access point where SAE fails, WPA2 with
+/// the PSK (`psk_fallback`), whose outcome is then the answer.
+pub fn join_one(axi: &mut Axi, ap: &AccessPoint, c: &Credential, psk: bool, env: &mut dyn Env) -> Result<Joined, u32> {
+    let (link, method) = plan(ap, Some(c), psk)?;
+    if method == Method::Psk {
+        return psk_join(axi, &link, env);
+    }
+    match run(axi, &link, method, c, env) {
+        Err(_) if matches!(method, Method::Sae { .. }) && psk_fallback(ap, c, psk) => {
+            axi.leave();
+            let (link, _) = plan(ap, None, psk)?;
+            psk_join(axi, &link, env)
+        }
+        result => result,
+    }
+}
+
+/// WPA2-Personal on `link`: association, then the handshake with the PSK.
+fn psk_join(axi: &mut Axi, link: &AccessPoint, env: &mut dyn Env) -> Result<Joined, u32> {
+    let aid = axi.associate(link)?;
+    env.psk_handshake(axi, link)?;
+    Ok(Joined { link: *link, aid, transition_disable: 0 })
 }
 
 /// A link that authenticated and has its keys.
@@ -336,13 +436,26 @@ pub fn eap_authenticate(axi: &mut Axi, c: &Credential, env: &mut dyn Env) -> Res
     wipe(&mut challenge);
     let slot = env.eap_slot();
     *slot = Some(state.ok_or(JOIN_SIGN_IN_REFUSED)?);
-    let result = exchange(axi, slot.as_mut().unwrap(), &mut tls);
+    let result = exchange(axi, slot.as_mut().unwrap(), &mut tls, c.method == METHOD_TLS);
     *env.eap_slot() = None;
     drop(tls);
     result
 }
 
-fn exchange(axi: &mut Axi, state: &mut eap::Eap, tls: &mut BearTls) -> Result<[u8; 32], u32> {
+/// BearSSL's error for a fatal alert the server sent (BR_ERR_RECV_FATAL_ALERT
+/// plus the alert).
+const RECEIVED_ALERT: i32 = 256;
+
+/// Whether a TLS error is the server refusing the client's certificate: a
+/// fatal bad_certificate, unsupported_certificate, certificate_revoked,
+/// certificate_expired, certificate_unknown, unknown_ca or access_denied
+/// alert from it (RFC 5246 7.2.2). Radio's own refusal of the server's
+/// certificate is a BR_ERR_X509_* error, never a received alert.
+pub fn client_certificate_refused(error: i32) -> bool {
+    matches!(error - RECEIVED_ALERT, 42..=46 | 48 | 49)
+}
+
+fn exchange(axi: &mut Axi, state: &mut eap::Eap, tls: &mut BearTls, client_certificate: bool) -> Result<[u8; 32], u32> {
     let mut frame = [0u8; 1536];
     let mut out = [0u8; 4 + eap::PACKET_MAX];
     let start_frame = eap::eapol_header(true, 0);
@@ -366,10 +479,15 @@ fn exchange(axi: &mut Axi, state: &mut eap::Eap, tls: &mut BearTls) -> Result<[u
                     return Ok(pmk);
                 }
                 // The server said no after the tunnel was up (identity,
-                // password, client certificate), or the tunnel never came up
-                // (its certificate, name or dates, or no suite in common).
+                // password), or refused the client certificate with a TLS
+                // alert (EAP-TLS: RADIUS servers send one before their
+                // EAP-Failure), or the tunnel never came up (the server's
+                // certificate, name or dates, or no suite in common).
                 eap::Step::Failure => {
-                    return Err(if from_server_failure && (eap::Tls::established(tls) || tls.error() == 0) {
+                    let error = tls.error();
+                    return Err(if (from_server_failure && (eap::Tls::established(tls) || error == 0))
+                        || (client_certificate && client_certificate_refused(error))
+                    {
                         JOIN_SIGN_IN_REFUSED
                     } else {
                         JOIN_SERVER_REFUSED

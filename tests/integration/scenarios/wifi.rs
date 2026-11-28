@@ -6,7 +6,7 @@
 use crate::kernel;
 use crate::open::{fs::Fs, wifi::Wifi};
 use crate::protocol::*;
-use crate::radio::ap::{self, beacon, hex, Ap, Plug, Server};
+use crate::radio::ap::{self, beacon, hex, Ap, Many, Plug, Server};
 use crate::radio::credential::{self, Credential};
 use crate::radio::join::{self, Env, Method};
 use crate::radio::passive_scan::{AccessPoint, Results};
@@ -51,12 +51,28 @@ struct TestEnv {
     eap: Option<eap::Eap>,
     handed: Option<([u8; 32], Option<[u8; 16]>, AccessPoint)>,
     transition_disable: u8,
+    /// WPA2 handshakes run (the links), and what they answer.
+    psk: Vec<AccessPoint>,
+    psk_result: Result<(), u32>,
+    /// The channels tried, as Radio records them.
+    tried: Vec<u32>,
 }
 
 impl TestEnv {
     fn new() -> TestEnv {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        TestEnv { randoms: VecDeque::new(), counter: 0, tls: vec![0u64; 8192], unix: now, eap: None, handed: None, transition_disable: 0 }
+        TestEnv {
+            randoms: VecDeque::new(),
+            counter: 0,
+            tls: vec![0u64; 8192],
+            unix: now,
+            eap: None,
+            handed: None,
+            transition_disable: 0,
+            psk: Vec::new(),
+            psk_result: Ok(()),
+            tried: Vec::new(),
+        }
     }
 }
 
@@ -87,6 +103,13 @@ impl Env for TestEnv {
     fn handshake(&mut self, _: &mut Axi, link: &AccessPoint, pmk: &[u8; 32], pmkid: Option<&[u8; 16]>) -> Result<u8, u32> {
         self.handed = Some((*pmk, pmkid.copied(), *link));
         Ok(self.transition_disable)
+    }
+    fn psk_handshake(&mut self, _: &mut Axi, link: &AccessPoint) -> Result<(), u32> {
+        self.psk.push(*link);
+        self.psk_result
+    }
+    fn tried(&mut self, channels: u32) {
+        self.tried.push(channels);
     }
 }
 
@@ -259,6 +282,140 @@ fn the_scan_keeps_wpa3_and_enterprise_networks() {
     assert!(!bad.sae && !bad.joinable());
 }
 
+// ------------------------------------------- the whole join (radio.rs)
+
+/// A scan of access points named SSID: (address, channel, RSN body).
+fn scan_of(aps: &[([u8; 6], u8, &[u8])]) -> Results {
+    let mut r = Results::default();
+    for (bssid, channel, rsn) in aps {
+        r.frame(&beacon(*bssid, SSID, *channel, rsn, &[]));
+    }
+    assert_eq!(r.ap_count, aps.len(), "the scan keeps each");
+    r
+}
+
+fn peer(password: &[u8]) -> ap::Sae {
+    ap::Sae::Peer { password: password.to_vec(), h2e: false, token: false, state: None, tokens_sent: 0 }
+}
+
+/// Several access points on the air, and the station started.
+fn all_on_air(aps: &[&Rc<RefCell<Ap>>]) -> Axi {
+    radio_io::reset();
+    let many = Many(aps.iter().map(|a| (*a).clone()).collect());
+    radio_io::with(|m| m.air = Some(Box::new(many)));
+    Axi::started(STATION)
+}
+
+#[test]
+fn transition_mode_falls_back_to_wpa2_on_the_same_access_point() {
+    let r = scan_of(&[(BSSID, 6, TRANSITION)]);
+    let record = sae_credential(b"correct horse", 0);
+    let c = credential::parse(&record).unwrap();
+    // SAE goes unanswered (the firmware passing no SAE frames) or is
+    // refused: WPA2 with the PSK on the same access point, as a network
+    // without a credential joins.
+    for sae in [ap::Sae::Silent, peer(b"other horse")] {
+        let air = Ap::new(BSSID, STATION, sae, None);
+        let mut axi = on_air(&air, STATION);
+        let mut env = TestEnv::new();
+        let j = join::secure(&mut axi, &r.aps[..r.ap_count], &r.aps[0], &c, true, &mut env).expect("joined with WPA2");
+        assert_eq!((j.link.akm, j.link.mfp, j.transition_disable), (2, 0, 0), "the link the scan agreed for WPA2");
+        assert_eq!(env.psk.len(), 1);
+        assert!(env.handed.is_none(), "no SAE key");
+        assert!(!air.borrow().sae_frames.is_empty(), "SAE was tried first");
+        assert_eq!(sent_rsn(&air).0, 2, "associated for PSK");
+    }
+    // Without the PSK, or for a network known to take WPA3: no fallback.
+    let only = sae_credential(b"correct horse", credential::FLAG_SAE_ONLY);
+    let known = credential::parse(&only).unwrap();
+    for (c, psk) in [(&c, false), (&known, true)] {
+        let air = Ap::new(BSSID, STATION, ap::Sae::Silent, None);
+        let mut axi = on_air(&air, STATION);
+        let mut env = TestEnv::new();
+        assert_eq!(join::secure(&mut axi, &r.aps[..r.ap_count], &r.aps[0], c, psk, &mut env).err(), Some(JOIN_NO_ANSWER));
+        assert!(env.psk.is_empty() && air.borrow().association.is_none());
+    }
+    // WPA2 refuses the key as well: a wrong password, and the join ends.
+    let air = Ap::new(BSSID, STATION, peer(b"other horse"), None);
+    let mut axi = on_air(&air, STATION);
+    let mut env = TestEnv::new();
+    env.psk_result = Err(JOIN_AUTH);
+    assert_eq!(join::secure(&mut axi, &r.aps[..r.ap_count], &r.aps[0], &c, true, &mut env).err(), Some(JOIN_AUTH));
+    // A WPA2-only access point with the name is joined with the PSK straight away.
+    let r = scan_of(&[(BSSID, 6, PSK_ONLY)]);
+    let air = Ap::new(BSSID, STATION, ap::Sae::Silent, None);
+    let mut axi = on_air(&air, STATION);
+    let mut env = TestEnv::new();
+    join::secure(&mut axi, &r.aps[..r.ap_count], &r.aps[0], &c, true, &mut env).expect("joined");
+    assert!(air.borrow().sae_frames.is_empty() && env.psk.len() == 1);
+}
+
+#[test]
+fn every_access_point_with_the_name_is_tried_2_4_ghz_first() {
+    const B2: [u8; 6] = [2, 5, 6, 7, 8, 10];
+    const B3: [u8; 6] = [2, 5, 6, 7, 8, 11];
+    let record = sae_credential(b"correct horse", 0);
+    let c = credential::parse(&record).unwrap();
+    // The 5 GHz one comes first in the scan, but the two on 2.4 GHz are
+    // tried first; they do not answer, and the 5 GHz one joins.
+    let r = scan_of(&[(B3, 36, SAE_ONLY), (BSSID, 6, SAE_ONLY), (B2, 11, SAE_ONLY)]);
+    let good = Ap::new(B3, STATION, peer(b"correct horse"), None);
+    let (quiet, quieter) = (Ap::new(BSSID, STATION, ap::Sae::Silent, None), Ap::new(B2, STATION, ap::Sae::Silent, None));
+    let mut axi = all_on_air(&[&good, &quiet, &quieter]);
+    let mut env = TestEnv::new();
+    let j = join::secure(&mut axi, &r.aps[..r.ap_count], &r.aps[0], &c, false, &mut env).expect("joined");
+    assert_eq!((j.link.bssid, j.link.channel, j.link.akm), (B3, 36, 8));
+    assert_eq!(env.tried, vec![6, 6 << 8 | 11, 6 << 16 | 11 << 8 | 36], "channels tried, last in the low byte");
+    assert_eq!(Some(env.handed.unwrap().0), good.borrow().pmk);
+    // A refused password on the first ends the join: the next never hears
+    // from the station.
+    let r = scan_of(&[(B3, 36, SAE_ONLY), (BSSID, 6, SAE_ONLY)]);
+    let wrong = Ap::new(BSSID, STATION, peer(b"other horse"), None);
+    let good = Ap::new(B3, STATION, peer(b"correct horse"), None);
+    let mut axi = all_on_air(&[&wrong, &good]);
+    let mut env = TestEnv::new();
+    assert_eq!(join::secure(&mut axi, &r.aps[..r.ap_count], &r.aps[0], &c, false, &mut env).err(), Some(JOIN_AUTH));
+    assert!(good.borrow().sae_frames.is_empty());
+    assert_eq!(env.tried, vec![6]);
+    // No access point with the name.
+    let other = Results::default();
+    let mut env = TestEnv::new();
+    assert_eq!(join::secure(&mut axi, &other.aps[..0], &r.aps[0], &c, false, &mut env).err(), Some(JOIN_NOT_FOUND));
+}
+
+#[test]
+fn a_dropped_wpa3_or_enterprise_link_joins_again_with_its_credential() {
+    // radio.rs relink: join_one on the link that was joined.
+    let r = scan_of(&[(BSSID, 6, TRANSITION)]);
+    let air = Ap::new(BSSID, STATION, peer(b"correct horse"), None);
+    let mut axi = on_air(&air, STATION);
+    let record = sae_credential(b"correct horse", 0);
+    let c = credential::parse(&record).unwrap();
+    let mut env = TestEnv::new();
+    let j = join::secure(&mut axi, &r.aps[..r.ap_count], &r.aps[0], &c, true, &mut env).expect("joined");
+    assert_eq!(j.link.akm, 8);
+    let first = air.borrow().pmk;
+    air.borrow_mut().sae = peer(b"correct horse");
+    let again = join::join_one(&mut axi, &j.link, &c, true, &mut env).expect("joined again");
+    assert_eq!(again.link.akm, 8);
+    assert!(air.borrow().pmk.is_some() && air.borrow().pmk != first, "a new exchange, a new key");
+    assert_eq!(Some(env.handed.unwrap().0), air.borrow().pmk);
+    assert!(env.psk.is_empty());
+    // Enterprise: EAP again with a fresh server conversation.
+    let air = radius(eap::TYPE_PEAP, 1000);
+    let mut axi = on_air(&air, STATION);
+    let e = Enterprise::peap();
+    let record = e.record();
+    let c = credential::parse(&record).unwrap();
+    let link = scanned(BSSID, ENTERPRISE, &[]);
+    let mut env = TestEnv::new();
+    let j = join::join_one(&mut axi, &link, &c, false, &mut env).expect("joined");
+    air.borrow_mut().server = Some(radius_server(eap::TYPE_PEAP, 1000));
+    let again = join::join_one(&mut axi, &j.link, &c, false, &mut env).expect("joined again");
+    assert_eq!(again.link.akm, 5);
+    assert_eq!(env.handed.unwrap().0[..], air.borrow().server.as_ref().unwrap().msk.unwrap()[..32]);
+}
+
 // ---------------------------------------------------------------- 802.1X
 
 fn pki(name: &str) -> Vec<u8> {
@@ -302,8 +459,8 @@ impl Enterprise {
     }
 }
 
-/// An Enterprise access point whose server runs `method` with the test PKI.
-fn radius(method: u8, fragment: usize) -> Rc<RefCell<Ap>> {
+/// A server running `method` with the test PKI.
+fn radius_server(method: u8, fragment: usize) -> Server {
     let mut server = Server::new(method, pki("server.der"), pki("server.key.der"));
     server.user = b"rose@violet.test".to_vec();
     server.password = b"hunter22".to_vec();
@@ -311,7 +468,12 @@ fn radius(method: u8, fragment: usize) -> Rc<RefCell<Ap>> {
     if method == eap::TYPE_TLS {
         server.client_ca = Some(pki("ca.der"));
     }
-    Ap::new(BSSID, STATION, ap::Sae::Silent, Some(server))
+    server
+}
+
+/// An Enterprise access point whose server runs `method` with the test PKI.
+fn radius(method: u8, fragment: usize) -> Rc<RefCell<Ap>> {
+    Ap::new(BSSID, STATION, ap::Sae::Silent, Some(radius_server(method, fragment)))
 }
 
 fn enterprise_join(air: &Rc<RefCell<Ap>>, e: &Enterprise, env: &mut TestEnv) -> Result<join::Joined, u32> {
@@ -381,46 +543,69 @@ fn eap_tls_joins_with_a_client_certificate() {
     // A client certificate from an authority the server does not trust.
     let air = radius(eap::TYPE_TLS, 1000);
     let e = Enterprise { cert: pki("stranger.der"), key: pki("stranger.key.der"), ..Enterprise::tls() };
-    let refused = enterprise_join(&air, &e, &mut TestEnv::new()).err();
-    assert!(matches!(refused, Some(JOIN_SIGN_IN_REFUSED | JOIN_SERVER_REFUSED)), "{refused:?}");
+    // The server's unknown_ca alert says the sign-in (the client
+    // certificate) was refused, not the server.
+    assert_eq!(enterprise_join(&air, &e, &mut TestEnv::new()).err(), Some(JOIN_SIGN_IN_REFUSED));
     assert!(air.borrow().server.as_ref().unwrap().refused);
+    // Received alerts about certificates are the client's; anything else
+    // (and Radio's own X.509 errors) is not.
+    assert!(join::client_certificate_refused(256 + 48) && join::client_certificate_refused(256 + 42));
+    assert!(!join::client_certificate_refused(256 + 40) && !join::client_certificate_refused(48) && !join::client_certificate_refused(0));
 }
 
 // ------------------------------------------------- Settings to Radio
 
-/// Radio's side of WIFI_SECRET and PROFILE, as radio.rs serves them: the
-/// pieces go into the shipped credential store; a join is recorded.
+/// Radio's side of WIFI_SECRET and PROFILE: the pieces go through Radio's
+/// own answer (join.rs `secret`) into the shipped credential store, and a
+/// join takes the credential only if it came right before it (`take_fresh`,
+/// as radio.rs does). The join answer's key management stands in for what
+/// radio.rs reports: 8 for a join with a credential, 2 without.
 struct FakeRadio {
     store: credential::Store,
     joins: Vec<Message>,
-    order: Vec<u32>,
+    /// For each join: whether it had a credential.
+    fresh: Vec<bool>,
+    /// Every EXECUTE: its key and arg.
+    order: Vec<(u32, u32)>,
+    /// Profile IDs whose join fails (with JOIN_SIGN_IN_REFUSED).
+    fail: Vec<u32>,
+    /// Answer the drop of the credential with an error.
+    refuse_forget: bool,
 }
 
 fn fake_radio(scan: Vec<(u32, &'static [u8], u32)>) -> Rc<RefCell<FakeRadio>> {
-    let radio = Rc::new(RefCell::new(FakeRadio { store: credential::Store::new(), joins: Vec::new(), order: Vec::new() }));
+    let radio = Rc::new(RefCell::new(FakeRadio {
+        store: credential::Store::new(),
+        joins: Vec::new(),
+        fresh: Vec::new(),
+        order: Vec::new(),
+        fail: Vec::new(),
+        refuse_forget: false,
+    }));
     let r = radio.clone();
     serve_through_runtime(move |m: Message| {
         let mut radio = r.borrow_mut();
         if m.op == EXECUTE {
-            radio.order.push(m.key);
+            radio.order.push((m.key, m.arg));
         }
         match (m.op, m.key) {
-            (EXECUTE, WIFI_SECRET) => {
-                let mut piece = [0u8; credential::PIECE];
-                piece[..32].copy_from_slice(&m.data);
-                piece[32..].copy_from_slice(&m.tail);
-                match radio.store.piece(m.value, m.arg, &piece) {
-                    credential::Piece::Refused => Message::error(INVALID),
-                    _ => Message::result(0),
-                }
-            }
+            (EXECUTE, WIFI_SECRET) if m.arg == 0 && radio.refuse_forget => Message::error(OFFLINE),
+            (EXECUTE, WIFI_SECRET) => join::secret(&mut radio.store, &m),
+            (EXECUTE, PROFILE) if m.value == 0 => Message::result(0),
             (EXECUTE, PROFILE) => {
+                let fresh = radio.store.take_fresh();
                 radio.joins.push(m);
+                radio.fresh.push(fresh);
+                if radio.fail.contains(&m.value) {
+                    let mut e = Message::error(OFFLINE);
+                    e.value = JOIN_SIGN_IN_REFUSED;
+                    return e;
+                }
                 let mut r = Message::result(m.value);
-                r.data[0] = 8;
+                r.data[0] = if fresh { 8 } else { 2 };
                 r
             }
-            (GET, PROFILE) => Message::result(radio.joins.last().map_or(0, |j| j.value)),
+            (GET, PROFILE) => Message::result(radio.joins.last().filter(|j| !radio.fail.contains(&j.value)).map_or(0, |j| j.value)),
             (EXECUTE, RADIO) => Message::result(0),
             (GET, SCAN) => match scan.get(m.value as usize) {
                 Some((id, ssid, flags)) => {
@@ -437,6 +622,18 @@ fn fake_radio(scan: Vec<(u32, &'static [u8], u32)>) -> Rc<RefCell<FakeRadio>> {
     radio
 }
 
+/// The Enterprise test record for `ssid`, with an authority of `ca_len` bytes.
+fn enterprise_for(ssid: &[u8], ca: Vec<u8>) -> Vec<u8> {
+    let e = Enterprise { ca, ..Enterprise::peap() };
+    let base = e.record();
+    let mut r = credential::parse(&base).unwrap();
+    r.ssid = ssid;
+    let mut out = vec![0u8; credential::MAX];
+    let n = credential::build(&r, &mut out).unwrap();
+    out.truncate(n);
+    out
+}
+
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -447,26 +644,20 @@ fn settings_hands_radio_the_credential_in_pieces_before_the_join() {
     let mut wifi = Wifi::default();
     let fs = Fs::new(&[]);
     wifi.tick(&fs, 1_000, 1_800_000_000);
-    let e = Enterprise { ca: vec![0x30; 1500], ..Enterprise::peap() };
-    let base = e.record();
-    let record = {
-        let mut r = credential::parse(&base).unwrap();
-        r.ssid = b"Office";
-        let mut out = vec![0u8; credential::MAX];
-        let n = credential::build(&r, &mut out).unwrap();
-        out.truncate(n);
-        out
-    };
+    let record = enterprise_for(b"Office", vec![0x30; 1500]);
     let line = format!("join 7 - {}", hexs(&record));
     assert_eq!(wifi.command(true, &mut line.split_whitespace()), "ok\n");
     for _ in 0..200 {
         wifi.tick(&fs, 2_000, 1_800_000_000);
     }
     let r = radio.borrow();
-    // Every piece, in order, then the join; Radio has the whole record.
-    let pieces = r.order.iter().filter(|&&k| k == WIFI_SECRET).count();
+    // Every piece, in order, then the join; Radio has the whole record, and
+    // the join took it.
+    let pieces = r.order.iter().filter(|o| **o == (WIFI_SECRET, record.len() as u32)).count();
     assert_eq!(pieces, record.len().div_ceil(credential::PIECE));
-    assert_eq!(r.order.iter().rposition(|&k| k == WIFI_SECRET).unwrap() + 1, r.order.iter().position(|&k| k == PROFILE && true).unwrap());
+    assert!(!r.order.contains(&(WIFI_SECRET, 0)), "nothing dropped");
+    assert_eq!(r.order.iter().rposition(|o| o.0 == WIFI_SECRET).unwrap() + 1, r.order.iter().position(|o| o.0 == PROFILE).unwrap());
+    assert_eq!(r.fresh, vec![true]);
     let kept = r.store.get(b"Office").unwrap();
     assert_eq!((kept.server, kept.ca.len()), (&b"radius.violet.test"[..], 1500));
     let join = r.joins.last().unwrap();
@@ -482,22 +673,119 @@ fn settings_hands_radio_the_credential_in_pieces_before_the_join() {
     assert!(wifi.command(true, &mut long.split_whitespace()).starts_with("error"));
 }
 
+/// The runtime's loop for `seconds`: a tick every 50 ms on the clock the
+/// shipped code reads.
+fn run_for(wifi: &mut Wifi, fs: &Fs, seconds: u64) {
+    for _ in 0..seconds * 20 {
+        kernel::clock::advance_ns(50_000_000);
+        wifi.tick(fs, kernel::clock::now_ns(), 1_800_000_000);
+    }
+}
+
 #[test]
 fn saved_wpa3_and_enterprise_networks_rejoin_with_their_credentials() {
-    let radio = fake_radio(vec![(9, b"Other", SCAN_WPA2), (8, SSID, SCAN_SAE | SCAN_WPA2)]);
+    // Two saved networks in range: Enterprise (most recent, but its join is
+    // refused) and WPA3. Each goes with its own credential.
+    let radio = fake_radio(vec![(9, b"Other", SCAN_WPA2), (7, b"Office", SCAN_EAP), (8, SSID, SCAN_SAE | SCAN_WPA2)]);
+    radio.borrow_mut().fail.push(7);
     let mut wifi = Wifi::default();
     let mut fs = Fs::new(&[]);
+    let office = enterprise_for(b"Office", pki("ca.der"));
     let record = sae_credential(b"correct horse", credential::FLAG_SAE_ONLY);
     let pmk = [0x42u8; 32];
-    let saved = format!("{} eap {}\n{} sae {} {}\n", hexs(b"Gone"), hexs(&Enterprise::peap().record()), hexs(SSID), hexs(&pmk), hexs(&record));
+    let saved = format!(
+        "{} eap {}\n{} {}\n{} sae {} {}\n",
+        hexs(b"Office"),
+        hexs(&office),
+        hexs(b"Other"),
+        hexs(&[7u8; 32]),
+        hexs(SSID),
+        hexs(&pmk),
+        hexs(&record)
+    );
     *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = saved.into_bytes();
     // The auto-connector's first look comes a few seconds after boot.
-    for t in 0..400u64 {
-        wifi.tick(&fs, 9_000_000_000 + t * 50_000_000, 1_800_000_000);
-    }
+    run_for(&mut wifi, &fs, 20);
+    let r = radio.borrow();
+    let ids: Vec<u32> = r.joins.iter().map(|j| j.value).collect();
+    assert_eq!(&ids[..2], &[7, 9], "Enterprise first, then the next saved network in range (WPA2)");
+    // Enterprise: its pieces, then a join with no PSK that took them.
+    let first = r.order.iter().position(|o| o.0 == PROFILE).unwrap();
+    let pieces = r.order[..first].iter().filter(|o| **o == (WIFI_SECRET, office.len() as u32)).count();
+    assert_eq!(pieces, office.len().div_ceil(credential::PIECE));
+    assert_eq!((r.joins[0].data, r.fresh[0]), ([0; 32], true));
+    // WPA2: the Enterprise sign-in dropped first, and nothing taken.
+    assert_eq!(r.order[first + 1..].iter().position(|o| o.0 == PROFILE).map(|k| r.order[first + k]), Some((WIFI_SECRET, 0)));
+    assert_eq!((r.joins[1].data, r.fresh[1]), ([7; 32], false));
+    assert!(r.store.get(b"Office").is_none(), "the sign-in left Radio");
+    drop(r);
+    assert!(kernel::serial::lines().iter().any(|l| l.contains("auto-join")));
+    // Without the WPA2 network in range: the WPA3 one, with its credential and PMK.
+    let radio = fake_radio(vec![(7, b"Office", SCAN_EAP), (8, SSID, SCAN_SAE | SCAN_WPA2)]);
+    radio.borrow_mut().fail.push(7);
+    let mut wifi = Wifi::default();
+    run_for(&mut wifi, &fs, 20);
     let r = radio.borrow();
     let join = r.joins.last().expect("an auto-join");
-    assert_eq!((join.value, join.data), (8, pmk), "the WPA3 network in range, with its PMK for transition mode");
+    assert_eq!((join.value, join.data, *r.fresh.last().unwrap()), (8, pmk, true), "the WPA3 network, with its PMK for transition mode");
     assert_eq!(r.store.get(SSID).unwrap().flags, credential::FLAG_SAE_ONLY);
-    assert!(kernel::serial::lines().iter().any(|l| l.contains("auto-join")));
+}
+
+#[test]
+fn a_join_without_a_credential_drops_the_one_radio_holds() {
+    let radio = fake_radio(vec![(8, SSID, SCAN_SAE | SCAN_WPA2)]);
+    let mut wifi = Wifi::default();
+    let fs = Fs::new(&[]);
+    let settle = |wifi: &mut Wifi| {
+        for _ in 0..50 {
+            wifi.tick(&fs, 2_000, 1_800_000_000);
+        }
+    };
+    settle(&mut wifi);
+    let record = sae_credential(b"correct horse", credential::FLAG_SAE_ONLY);
+    let pmk = [0x42u8; 32];
+    let with = format!("join 8 {} {}", hexs(&pmk), hexs(&record));
+    assert_eq!(wifi.command(true, &mut with.split_whitespace()), "ok\n");
+    settle(&mut wifi);
+    assert!(wifi.command(true, &mut "state".split_whitespace()).contains(" keys=8 "));
+    assert!(radio.borrow().store.get(SSID).is_some());
+    // The same network with its WPA2 key alone (a saved key, one tap): Radio
+    // drops the WPA3 password first, and the join takes no credential.
+    let plain = format!("join 8 {}", hexs(&pmk));
+    assert_eq!(wifi.command(true, &mut plain.split_whitespace()), "ok\n");
+    settle(&mut wifi);
+    {
+        let r = radio.borrow();
+        let join = r.order.iter().rposition(|o| o.0 == PROFILE).unwrap();
+        assert_eq!(r.order[join - 1], (WIFI_SECRET, 0), "dropped right before the join");
+        assert!(r.store.get(SSID).is_none());
+        assert_eq!(r.fresh, vec![true, false]);
+    }
+    assert!(wifi.command(true, &mut "state".split_whitespace()).contains(" keys=2 "));
+    // A drop that fails (an older Radio) does not stop the WPA2 join.
+    radio.borrow_mut().refuse_forget = true;
+    assert_eq!(wifi.command(true, &mut plain.split_whitespace()), "ok\n");
+    settle(&mut wifi);
+    assert_eq!(radio.borrow().joins.len(), 3);
+    assert!(wifi.command(true, &mut "state".split_whitespace()).contains(" result=ok "));
+    radio.borrow_mut().refuse_forget = false;
+    // A leave drops it, before leaving.
+    assert_eq!(wifi.command(true, &mut with.split_whitespace()), "ok\n");
+    settle(&mut wifi);
+    assert!(radio.borrow().store.get(SSID).is_some());
+    assert_eq!(wifi.command(true, &mut "leave".split_whitespace()), "ok\n");
+    settle(&mut wifi);
+    {
+        let r = radio.borrow();
+        assert_eq!(&r.order[r.order.len() - 2..], &[(WIFI_SECRET, 0), (PROFILE, 0)]);
+        assert!(r.store.get(SSID).is_none());
+    }
+    // So does Settings' Forget; only Settings may.
+    assert_eq!(wifi.command(true, &mut with.split_whitespace()), "ok\n");
+    settle(&mut wifi);
+    assert!(wifi.command(false, &mut "forget".split_whitespace()).starts_with("error denied"));
+    assert!(radio.borrow().store.get(SSID).is_some());
+    assert_eq!(wifi.command(true, &mut "forget".split_whitespace()), "ok\n");
+    settle(&mut wifi);
+    assert!(radio.borrow().store.get(SSID).is_none());
 }

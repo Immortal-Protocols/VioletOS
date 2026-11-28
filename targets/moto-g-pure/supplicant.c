@@ -122,10 +122,10 @@ void station_wpa_close(void) {
 // `pmkid`: SAE's PMKID (sae.rs), which message 1 may name; `pmksa`: keep
 // the PMK as a PMKSA for the access point (SAE and 802.1X, whose message 1
 // names the PMKID the access point derived); 0 for PSK, as always. The RSN
-// Extension elements (the access point's from its beacon, ours from the
-// association request) are given only for SAE with hash-to-element: hostap
-// then sends ours in message 2 and checks that message 3 carries the
-// beacon's.
+// RSN Extension elements: the access point's from its beacon (whenever it
+// has one: message 3 must carry the same) and ours from the association
+// request (only SAE with hash-to-element sends one; hostap then repeats it
+// in message 2).
 int station_wpa_open(void *radio, const u8 *mac, const u8 *ap, const u8 *ssid,
                      size_t ssid_len, const u8 *ap_ie, size_t ie_len,
                      const u8 *assoc_ie, size_t assoc_len, const u8 *pmk,
