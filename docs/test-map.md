@@ -120,12 +120,12 @@ sysui.rs (every rule: the passcode, its back-off, consent, the pad, the band's r
 | `consent mic`, `consent hci` and opening the camera are refused at once to an image app with no manifest, and no prompt comes up | Host `trusted_ui::consent_is_policys_answer_for_an_image_app_and_no_prompt_comes_up` |
 | Touches reach the app; none from the band | Stand-in only `trusted_ui::an_app_gets_its_own_touches_and_none_from_the_band`: the band-row filter is `World::finger`'s copy of device.rs's. Not in QEMU now |
 | A passcode set in Settings on the runtime's keypad; the pad's touches are not the app's | **QEMU** boot 1 (Settings, the real pad); Host (stand-in) `trusted_ui::a_passcode_locks_the_next_boot_with_a_back_off` |
-| Second boot: locked at once, a tap on the lock screen opens nothing | **QEMU** boot 2 (the real trusted_ui.rs, `ui_save`'s fsync and Storage's write-back); Host (stand-in), same test: the restart keeps what writeback.rs `key` keeps |
+| Second boot: locked at once, a tap on the lock screen opens nothing | **QEMU** boot 2 (the real trusted_ui.rs and Storage's key block; `/data` closed and no app running until the passcode); Host (stand-in), same test, over the shipped Storage (mount.rs, crypt/) |
 | A wrong passcode is counted; the right one unlocks | **QEMU** boot 2 (one wrong, then the right one); Host (stand-in), same test |
-| Five wrong passcodes counted; the right one not checked during the back-off; unlocks after it | Host (stand-in), same test (sysui.rs's back-off unchanged; the 30 s pass on the fake clock; the real 100,000-iteration PBKDF2 runs). The real back-off: not in QEMU (30 s of waiting) |
+| Five wrong passcodes counted; the right one not checked during the back-off; unlocks after it | Host (stand-in), same test and `encryption::wrong_passcodes_back_off_in_storage_across_a_reboot` (the count in the shipped key block, Storage refusing on its own; the 30 s pass on the fake clock; PBKDF2 at the key block's least count, 1,000, since the fake clock cannot time it). The real back-off: not in QEMU (30 s of waiting) |
 | Home's Lock locks; the passcode unlocks | Host (stand-in), same test. Not in QEMU now |
 | A notification shows on the lock screen only as a count | sysui.rs `summary`: Host. On screen: stand-in only (`ui_draw` paints a block when the summary is not empty). Not in QEMU now |
-| New on the host: a prompt takes every touch and the whole screen, an app cannot answer it, a prompt for an app that is not in front is never raised; an unreadable `/data` stays locked; the idle lock; the failure count survives a restart | Host (stand-in) `trusted_ui::a_prompt_takes_the_touches_and_the_screen_and_only_the_user_answers_it`, `a_data_volume_that_cannot_be_read_stays_locked`, `the_phone_locks_itself_when_left_alone`. The failure count across a restart rests on the real `ui_save` waiting for `data::fsync`, which no test in the loop checks (QEMU boot 2 checks the record itself survives) |
+| New on the host: a prompt takes every touch and the whole screen, an app cannot answer it, a prompt for an app that is not in front is never raised; a volume Storage cannot open stays locked; the idle lock; the failure count survives a restart | Host (stand-in) `trusted_ui::a_prompt_takes_the_touches_and_the_screen_and_only_the_user_answers_it`, `the_phone_locks_itself_when_left_alone`, `encryption::a_volume_that_does_not_open_stays_closed_and_is_not_touched`, `encryption::wrong_passcodes_back_off_in_storage_across_a_reboot` (the count is in the key block, written by Storage before the check) |
 
 ## test_ota.py (`make test-ota`)
 
@@ -157,12 +157,12 @@ Main's app-drawn lock was replaced by the trusted UI's when the branches merged;
 | --- | --- |
 | A short press of the power key turns the screen off; the next turns it on | **QEMU** `make test-system32` trial boot (`power key: screen off locks, the next press turns it on`); Host `lock::short_press_acts_on_release_while_on`, `press_wakes_at_once_while_off`, `counted_press_between_samples`, `key_held_since_start_is_ignored` |
 | The screen is black while off; a tap does not wake it | **Dropped** (QEMU): power.rs fills the frame black and the viewer drops touches while paused; not asserted |
-| Without a passcode nothing locks | Host `sysui::record_round_trip_and_damage` (`Pass::lock` is false with no record) |
+| Without a passcode nothing locks | Host `sysui::a_volume_storage_cannot_open_keeps_the_phone_locked` (`Pass::lock` is false with no passcode) |
 | A passcode set in Settings; a mismatched second entry starts over | The trusted UI's own keypad: Host sysui tests (`set_lock_unlock_with_backoff`); **QEMU** `make test-system32` boot 1 sets one |
 | With a passcode the power key locks; the lock screen refuses a wrong passcode and an app icon, opens with the right one | **QEMU** `make test-system32` trial boot (screen off locks); locked-at-boot, a refused tap and wrong/right passcodes are already there; Host sysui tests |
 | The phone starts locked on the next boot | **QEMU** `make test-system32` trial boot |
 | Holding the key shows the power sheet; Cancel closes it; Power off stops the machine | Host `lock::hold_is_long_once` and Home's `sheet::tests::sheet_buttons`. **Dropped** (QEMU): the sheet and an actual power off, which would end the consolidated run's boot |
-| New: a passcode saved by main's lock (`1 SALT HASH [WRONG]`) still unlocks and is rewritten as a VPL1 record | Host `sysui::an_earlier_locks_passcode_still_unlocks_and_is_upgraded` |
+| Dropped: a passcode saved by main's lock (`1 SALT HASH [WRONG]`) or the trusted UI's own record (`VPL1` in `/data/.lock`) | The passcode is in Storage's key block now; an earlier build's `/data` is erased on the first boot (docs/encryption-at-rest.md), so no such record is read |
 
 ## Kept as they were
 
@@ -186,3 +186,15 @@ What `test_system.py` checks on AArch32 and has **no AArch64 counterpart yet**:
 | Verified boot | `test_system.py --arch aarch64`: the image starts; a changed kernel or root task byte and a floor above its version are refused. |
 | The timekeeper | Present (the per-thread timer grant): an app's reads and writes of the timer trap and its sleep ends on time. A kernel without the grant is printed as an absent layer from `differences.json`, never as a pass. |
 | The trusted UI's lock kept across a restart (boot 2) | Not run on AArch64. |
+
+## Encryption at rest (new, no QEMU suite)
+
+| Property | Where |
+| --- | --- |
+| `/data` is ciphertext on the raw disk: an app's file and its name are not there | **QEMU** `make test-system` (abi64's marker, `encrypted_at_rest`); Host Storage `mount_tests::files_and_installed_apps_are_ciphertext_on_the_disk_and_closed_until_unlocked` |
+| The installed apps' extent is ciphertext and closed until the volume opens | Host Storage, same test |
+| Boot unlock: locked with `/data` closed, a wrong passcode counted, the right one opens `/data` and starts Home | **QEMU** `make test-system32` boot 2; Host `encryption::the_first_boot_makes_an_encrypted_volume_and_the_passcode_opens_it_at_the_next` |
+| Rewrap on a passcode change (to a keyboard passcode), no data sector rewritten, the old passcode refused | Host `encryption::changing_the_passcode_rewraps_the_key_and_rewrites_no_data`, Storage `mount_tests::a_passcode_set_through_storage_is_needed_counted_and_changed_without_rewriting_data`, crypt `tests/host.rs` |
+| Fail closed: damaged key block, another root key, no root key | Host `encryption::a_volume_that_does_not_open_stays_closed_and_is_not_touched`; crypt `tests/host.rs` |
+| An earlier plaintext volume is erased and made again, never mounted | Host `encryption::an_earlier_plaintext_volume_is_erased_and_made_again_encrypted_never_mounted`, Storage `vfs_tests` (`DATA PLAINTEXT`) |
+| The handset's root key on the disk: made once, kept, damage refused, a lost one makes a new volume | Host `encryption::the_handsets_root_key_is_made_once_on_the_disk_and_a_lost_one_makes_a_new_volume`. Not on the handset yet |

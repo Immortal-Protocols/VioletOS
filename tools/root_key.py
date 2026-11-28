@@ -70,11 +70,12 @@ def cipher_key(volume_key, purpose):
     return b"".join(_mac(volume_key, b"violet volume v1", bytes([purpose, half])) for half in range(2))
 
 
-def key_block(root, volume_key, kek_salt, generation, failures=0, pin=None):
+def key_block(root, volume_key, kek_salt, generation, failures=0, pin=None, alnum=False):
     """One 512-byte key block sector. `pin`: None, or (secret, salt, iterations)
-    with secret = PBKDF2-HMAC-SHA-256(digits, salt, iterations, 32)."""
+    with secret = PBKDF2-HMAC-SHA-256(passcode, salt, iterations, 32).
+    `alnum`: the passcode is not digits only (flag bit 1)."""
     assert len(root) == 32 and len(volume_key) == 32 and len(kek_salt) == 16
-    flags = (1 if pin else 0).to_bytes(4, "little")
+    flags = ((1 | (2 if alnum else 0)) if pin else 0).to_bytes(4, "little")
     secret, pin_salt, iterations = pin or (bytes(32), bytes(16), 0)
     kek = _mac(root, b"violet kek v1", flags, kek_salt, secret)
     stream = _mac(kek, b"violet wrap enc v1")

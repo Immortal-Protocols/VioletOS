@@ -8,7 +8,7 @@ The handset runs the shared supervisor, Runtime, launcher, stopwatch, display an
 
 The storage image includes the same checkpoint and private-file implementation as QEMU. The [Moto driver](emmc.rs) uses MSDC0 to read or write one 512-byte eMMC sector and waits for the card to finish programming. If the inherited card cache is enabled, Flush also issues the eMMC cache-flush command. The [mount check](storage_volume.rs) verifies both GPT checksums, the exact factory boot B bounds (sectors 2,000,896 through 2,066,431), the Android boot header, and a VioletOS volume marker.
 
-The image builder puts the marker 16 MiB into boot B and initializes the following 1 MiB for VioletOS. Files and checkpoints survive a normal reboot; reinstalling this complete image initializes the volume again. A failed mount leaves applications in RAM-only mode with a diagnostic on Home when available.
+The image builder puts the marker 16 MiB into boot B and initializes the following 1 MiB for VioletOS. Sectors 1112 and 1113 of that megabyte hold the device root key of the encrypted `/data` once the first boot made it: a random secret on the eMMC, not bound to hardware ([encryption at rest](../../docs/encryption-at-rest.md)). Files and checkpoints survive a normal reboot; reinstalling this complete image initializes the volume again. A failed mount leaves applications in RAM-only mode with a diagnostic on Home when available.
 
 For hardware acceptance, check for **DISK READY**, then start and pause Stopwatch. Record the displayed time, reboot B without reflashing, and reopen Stopwatch to compare the restored time.
 

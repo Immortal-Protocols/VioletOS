@@ -194,7 +194,7 @@ def crates(target, out, with_open):
         if name == "sentinel" and target != "moto":
             flags += ["--cfg", "device_root_key"]
         if target == "moto" and name == "storage":
-            flags += ["--cfg", "boot_trace", "--cfg", "package_catalog"]
+            flags += ["--cfg", "boot_trace", "--cfg", "package_catalog", "--cfg", "disk_root_key"]
         result.append((name, item["id"], text, flags))
     return result
 

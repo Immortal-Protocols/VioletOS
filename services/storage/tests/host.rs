@@ -25,6 +25,8 @@ mod violetfs_tests;
 mod extent;
 #[path = "../vfsproto.rs"]
 mod vfsproto;
+#[path = "../crypt/mod.rs"]
+mod crypt;
 #[path = "../volume.rs"]
 mod volume;
 #[path = "../legacy.rs"]

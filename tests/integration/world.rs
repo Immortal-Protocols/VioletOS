@@ -125,8 +125,22 @@ pub struct Persisted {
     pub dirs: Vec<String>,
     pub data: Vec<(String, Vec<u8>)>,
     pub installed: Vec<(Entry, Vec<u8>)>,
-    /// Storage could not list every file at boot (data.rs `load` -> false).
-    pub unreadable: bool,
+    /// Storage's disk: the data volume's header and key block (the files
+    /// themselves are `data` above). None: a new disk.
+    pub disk: Option<crate::testdisk::TestDisk>,
+    /// Where Storage's root key comes from (None: the phone's usual blob).
+    pub root: Option<RootFrom>,
+}
+
+/// mount.rs `Root`, chosen by a test.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RootFrom {
+    /// QEMU without a provisioning blob.
+    Missing,
+    /// Another phone's blob.
+    Other,
+    /// The handset: kept on the disk.
+    Disk,
 }
 
 pub struct World {
@@ -135,6 +149,7 @@ pub struct World {
     pub touch: Touch,
     image: Image,
     installed: Vec<(Entry, Vec<u8>)>,
+    root: Option<RootFrom>,
 }
 
 /// Seeds differ per World so two phones never share a layout by accident.
@@ -176,13 +191,23 @@ impl World {
             open::policy::port::restart_unkeyed();
         }
         let mut fs = fs::Fs::new(image.cpio());
-        for dir in &kept.dirs {
-            let _ = fs.mkdir(dir);
-        }
-        for (path, data) in &kept.data {
-            if let Some(f) = fs.writable(path, true, true, 0) {
-                f.extend_from_slice(data);
-            }
+        let mut drbg = entropy::Drbg::new(open::sha256);
+        drbg.seed(&seed(boot_seed));
+        // storage.rs: Storage places the volume; mod.rs `Runtime::new`: the
+        // volume key first. A passcode keeps /data closed until it is typed.
+        let disk = kept.disk.clone().unwrap_or_else(|| crate::testdisk::TestDisk::new(crate::storage::SECTORS));
+        let root = match kept.root {
+            None => crate::storage::mount::Root::Given(crate::storage::root_key()),
+            Some(RootFrom::Missing) => crate::storage::mount::Root::Missing,
+            Some(RootFrom::Other) => crate::storage::mount::Root::Given(crate::storage::crypt::RootKey::new(&[0x77; 32])),
+            Some(RootFrom::Disk) => crate::storage::mount::Root::OnDisk,
+        };
+        crate::storage::start(disk, root);
+        trusted_ui::boot(trusted_ui::unlock(&mut drbg, None));
+        if trusted_ui::opened() {
+            trusted_ui::load(&mut fs, &kept.dirs, &kept.data);
+        } else {
+            trusted_ui::with(|s| s.pending = Some((kept.dirs.clone(), kept.data.clone())));
         }
         let mut store = Store::default();
         for (entry, program) in &kept.installed {
@@ -191,11 +216,7 @@ impl World {
             }
             store.entries.push(entry.clone());
         }
-        // mod.rs `Runtime::new`: the passcode first, then the policy's book.
-        trusted_ui::boot(&fs, !kept.unreadable);
         let book = manifest::Book::load(&mut fs);
-        let mut drbg = entropy::Drbg::new(open::sha256);
-        drbg.seed(&seed(boot_seed));
         let pool = pool::Pool::new();
         let rt = Runtime {
             k: pool::Kernel::new(),
@@ -217,8 +238,9 @@ impl World {
             names: names::Names::new(),
             pipes: open::loopback::Budget::new(),
         };
-        let mut w = World { rt, screen: Screen::default(), touch: Touch::default(), image, installed: kept.installed };
-        if w.rt.fs.stat(open::HOME_APP).is_some() {
+        let mut w = World { rt, screen: Screen::default(), touch: Touch::default(), image, installed: kept.installed, root: kept.root };
+        // Home starts once /data is open (mod.rs `poll_runtime`).
+        if w.rt.fs.stat(open::HOME_APP).is_some() && trusted_ui::opened() {
             let home = w.rt.launch(open::HOME_APP, None).expect("Home starts");
             w.rt.home = Some(home);
             w.rt.set_foreground(Some(home));
@@ -235,6 +257,10 @@ impl World {
     /// sudden power cut keeps (only what was committed, data.rs `fsync`) is
     /// Storage's own host tests (services/storage/tests/writeback_tests.rs).
     pub fn shutdown(self) -> (Image, Persisted) {
+        // /data never opened this boot: the disk still holds what it held.
+        if let Some((dirs, data)) = trusted_ui::with(|s| s.pending.take()) {
+            return (self.image, Persisted { dirs, data, installed: self.installed, disk: crate::storage::disk(), root: self.root });
+        }
         let (mut dirs, mut data) = (Vec::new(), Vec::new());
         let mut todo = vec![String::from("/data")];
         while let Some(dir) = todo.pop() {
@@ -252,7 +278,7 @@ impl World {
             }
         }
         dirs.sort_by_key(|d| d.matches('/').count());
-        (self.image, Persisted { dirs, data, installed: self.installed, unreadable: false })
+        (self.image, Persisted { dirs, data, installed: self.installed, disk: crate::storage::disk(), root: self.root })
     }
     /// Restart: a new boot on the same image and disk.
     pub fn reboot(self) -> World {
@@ -384,6 +410,36 @@ impl World {
             self.key(n);
         }
         self.key(11);
+        self.settle();
+    }
+    /// Type a passcode on the trusted UI: digits on the pad, anything else
+    /// on its keyboard (SWITCH, then SHIFT before a capital), then OK.
+    pub fn type_code(&mut self, code: &str) {
+        use open::sysui::{kb_key, pad_rect, KB_KEYS, OK, SHIFT, SWITCH};
+        let tap_rect = |w: &mut World, [x, y, rw, rh]: [u32; 4]| {
+            w.advance_ms(800);
+            w.tap((x + rw / 2) as i32, (y + rh / 2) as i32);
+        };
+        let kb = |k: u8| (0..KB_KEYS + 2).map(kb_key).find(|(c, _)| *c == k).unwrap().1;
+        for c in code.bytes() {
+            let keyboard = trusted_ui::with(|s| s.ui.pass.keyboard);
+            if c.is_ascii_digit() {
+                let n = if c == b'0' { 10 } else { (c - b'1') as usize };
+                if keyboard { tap_rect(self, kb(c - b'0')) } else { tap_rect(self, pad_rect(n)) }
+                continue;
+            }
+            if !keyboard {
+                tap_rect(self, pad_rect(13));
+                assert_eq!(trusted_ui::with(|s| s.ui.pass.keyboard), true, "SWITCH");
+            }
+            let _ = SWITCH;
+            if c.is_ascii_uppercase() {
+                tap_rect(self, kb(SHIFT));
+            }
+            tap_rect(self, kb(c.to_ascii_lowercase()));
+        }
+        let ok = if trusted_ui::with(|s| s.ui.pass.keyboard) { kb(OK) } else { pad_rect(11) };
+        tap_rect(self, ok);
         self.settle();
     }
     /// Tap key `n` of the pad (sysui.rs `pad_rect`: 0-8 are 1-9, 9 DEL, 10 is 0, 11 OK, 12 CANCEL).

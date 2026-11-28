@@ -67,3 +67,21 @@ pub fn file(d: &mut Disk, slot: u32, out: &mut [u8]) -> Result<Option<([u8; 16],
     }
     Ok(Some((name, len)))
 }
+
+/// Overwrite every open-app slot (both banks, headers and pages) with
+/// zeros: the old plaintext copies of /data's first files (saved Wi-Fi
+/// networks among them), once a new encrypted volume replaces the volume
+/// they were moved into (mount.rs). 576 sectors.
+pub fn erase(d: &mut Disk) -> Result<(), ()> {
+    for slot in 0..SLOTS as usize {
+        for bank in 0..2 {
+            let first = base(slot, bank);
+            for k in 0..PAGES + 1 {
+                if first + k < d.sectors {
+                    d.write(first + k, &mut [0u8; 512])?;
+                }
+            }
+        }
+    }
+    d.flush()
+}

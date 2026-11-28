@@ -23,8 +23,9 @@ The 32-bit system (--arch aarch32). Boot 1, from slot A of a model A/B bootloade
     slot B;
   - a passcode set in Settings on the runtime's keypad.
 Boot 2, from slot B as a trial: the phone is locked from the start (the
-  passcode record survived the restart), a tap where Settings is opens
-  nothing, a wrong passcode is counted and the right one unlocks; the system
+  passcode is in Storage's key block) with /data closed and no app running,
+  a tap where Settings is opens nothing, a wrong passcode is counted and the
+  right one opens /data and starts Home; the system
   comes up healthy and the supervisor has Storage mark the slot successful,
   read here from the disk.
 
@@ -34,7 +35,10 @@ verified boot first (four short boots to the entry stub's line: the image
 starts; a changed kernel byte, a changed root task byte and a rollback floor
 above its version are refused), then one boot, the layers it reaches in order
 (AARCH64_LAYERS below), then a 64-bit program's signals and posix_spawn
-(targets/qemu64/test-apps/abi64).
+(targets/qemu64/test-apps/abi64), which also writes a marker to its /data
+file; after the boot the raw disk must hold neither the marker nor the file's
+name, and /data's volume header must name the cipher with the key block after
+it (encryption at rest).
 
 The 32-bit image must be the one `make test-system32` builds: VIOLET_SYSTEM_VERSION=2,
 VIOLET_UPDATE_URL=https://updates.violet.test/latest.vota, the test CA of
@@ -123,29 +127,34 @@ def enter(pin):
     key("OK")
 
 until("Open Runtime ready", lambda: "[open] ready" in everything(), 90)
-until("Home", lambda: "home: ready" in everything(), 120)
 
 if STAGE == "trial":
     # Boot 2: the slot the update went to, running as a trial.
     slot = control().suffix()
     if slot != 1:
         fail(f"the trial is running from slot {slot}, not B")
-    # The passcode set in boot 1 was kept on /data (writeback.rs, data.rs
-    # fsync): the phone is locked from the start and a tap reaches no app.
+    # The passcode set in boot 1 is in Storage's key block (services/storage/
+    # mount.rs): the phone is locked from the start, /data stays closed and
+    # no app runs until it is typed, and a tap reaches nothing.
     until("locked at boot", lambda: "trusted ui: locked" in everything(), 60)
+    if "/data: closed until the passcode is typed" not in everything():
+        fail("/data was opened before the passcode")
     time.sleep(1)
     tap(*HOME_ICONS["settings"])
     time.sleep(2)
-    if "settings: ready" in everything():
-        fail("a tap on the lock screen opened Settings")
+    if "settings: ready" in everything() or "home: ready" in everything():
+        fail("an app ran behind the lock screen before the passcode")
     enter("0000")
     until("a wrong passcode is counted", lambda: "trusted ui: wrong passcode" in everything(), 60)
-    if "trusted ui: unlocked" in everything():
+    if "trusted ui: unlocked" in everything() or "trusted ui: volume open" in everything():
         fail("a wrong passcode unlocked the phone")
     time.sleep(1)
     enter("1357")
     until("the passcode unlocks", lambda: "trusted ui: unlocked" in everything(), 60)
-    print("lock: the passcode survived the restart; locked at boot, a tap opened nothing, the right passcode unlocked", file=sys.stderr)
+    until("the passcode opens /data", lambda: "trusted ui: volume open" in everything(), 10)
+    until("Home after the passcode", lambda: "home: ready" in everything(), 120)
+    print("lock: the passcode survived the restart in the key block; locked at boot with /data closed, a tap opened nothing, "
+          "a wrong passcode was counted, the right one opened /data and Home started", file=sys.stderr)
     until("the supervisor marks the slot successful", lambda: control().slot(slot)["successful"], 90)
     print("update: slot B marked successful after a healthy boot", file=sys.stderr)
     # The power key (runtime/open/power.rs; was targets/qemu/test_lock.py): a
@@ -169,6 +178,7 @@ if STAGE == "trial":
     print("power key: screen off locks, the next press turns it on", file=sys.stderr)
     sys.exit(0)
 
+until("Home", lambda: "home: ready" in everything(), 120)
 if "entropy: seeded" not in everything() and "too little timer jitter" in everything():
     fail("The random generator was not seeded")
 time.sleep(3)
@@ -559,6 +569,7 @@ AARCH64_ABI = [
     "abi64: physical timer refused 3 of 3, read 0x5a",
     "abi64: a 100 ms sleep took 100 to 1000 ms true",
     "abi64: missing program refused true",
+    "abi64: /data marker kept true read back true",
     "abi64 done",
 ]
 # targets/qemu64/test-apps/c64, a 64-bit C program, opened twice: fork
@@ -725,6 +736,28 @@ def aarch64_verified_boot(original):
             print(f"AArch64 layer: verified boot: {what}: ok ({line})", file=sys.stderr)
 
 
+MARKER = b"VIOLET-PLAINTEXT-MARKER-abi64-0123456789"
+DATA_FIRST = 28672  # services/storage/extent.rs QEMU_FIRST: /data's volume on a 16 MiB disk
+
+
+def encrypted_at_rest(disk):
+    """After the boot: abi64 wrote MARKER to /data and read it back, so the
+    volume held it; on the raw disk it must be nowhere (services/storage/
+    volume.rs: the filesystem is XTS-AES-256 under the key block). The
+    volume's header names the cipher and the key block follows it."""
+    raw = disk.read_bytes()
+    if MARKER in raw or MARKER[:16] in raw:
+        fail("the /data marker abi64 wrote is on the raw disk in the clear")
+    header = raw[DATA_FIRST * 512:DATA_FIRST * 512 + 512]
+    if not header.startswith(b"VioletOS data volume v1\n") or header[24:28] != (2).to_bytes(4, "little"):
+        fail(f"/data's volume header does not name the cipher: {header[:40]!r}")
+    if raw[(DATA_FIRST + 8) * 512:][:8] != b"VKB1\x01\0\0\0":
+        fail("no key block after /data's volume header")
+    if b"abi64" in raw[DATA_FIRST * 512:(DATA_FIRST + 4096) * 512]:
+        fail("a file name of /data is on the raw disk in the clear")
+    print("AArch64 layer: /data is encrypted at rest (no file name or data of it on the raw disk, the key block after the header): ok", file=sys.stderr)
+
+
 def aarch64_layers():
     original = run.IMAGES["aarch64"]
     if not (original / "qemu64.json").exists():
@@ -762,6 +795,7 @@ def aarch64_layers():
         viewer.chmod(0o755)
         if run.main(str(viewer)) != 0:
             fail("the AArch64 system test failed (above)")
+        encrypted_at_rest(image / "stopwatch.disk")
     print("AArch64 system checked: verified boot (a changed kernel or root task and an old version refused), kernel, "
           "supervisor and services, /data, the Open Runtime with its policy and "
           "Sentinel, the 720 x 1600 screen, Home as a 64-bit program, a 64-bit program's signal handlers and posix_spawn, "

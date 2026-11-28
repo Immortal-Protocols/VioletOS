@@ -8,12 +8,12 @@
 //!   screen own every touch while they are up; a tap counts only if the
 //!   finger came down after the overlay had been on screen for ARM_NS and
 //!   lifted on the same button (`Taps`).
-//! - The passcode: PBKDF2-HMAC-SHA-256 over the digits with a random salt,
-//!   the attempt counter saved before an attempt is checked, and a delay
-//!   that doubles after FREE_ATTEMPTS failures (`backoff_secs`).
-//! - A passcode saved by the earlier, app-drawn lock (`Legacy`, main's
-//!   runtime/open/lock.rs: "1 SALT HASH [WRONG]") still unlocks: the first
-//!   right entry rewrites it as a PBKDF2 record under the same salt.
+//! - The passcode: digits on the pad or a longer one on the keyboard,
+//!   stretched by PBKDF2-HMAC-SHA-256 (kdf.rs, about a second per guess on
+//!   the device) into the secret that opens Storage's key block. Storage
+//!   counts each attempt on the disk before it checks it and refuses for a
+//!   delay that doubles after FREE_ATTEMPTS failures (`backoff_secs`); the
+//!   trusted UI keeps no record of its own (`Pass`, `Vault`).
 //! - Which /dev/violet/sys commands an app may give (`may`).
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -134,36 +134,85 @@ impl Taps {
     }
 }
 
-// ---- the keypad ----
+// ---- the keypad and the keyboard ----
 
 pub const KEY_W: u32 = 200;
 pub const KEY_H: u32 = 140;
 const GAP: u32 = 20;
 const PAD_X: u32 = 40;
 pub const PAD_Y: u32 = 800;
+/// Key codes: 0-9 are digits; these are the others; a letter or sign of
+/// the keyboard is its own ASCII code (letters in lower case).
 pub const DEL: u8 = 10;
 pub const OK: u8 = 11;
 pub const CANCEL: u8 = 12;
-/// The keys in screen order: 1-9, then DEL 0 OK; CANCEL is a bar below.
-const ORDER: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, DEL, 0, OK, CANCEL];
+/// Between the digit pad and the keyboard.
+pub const SWITCH: u8 = 13;
+/// The next letter in upper case.
+pub const SHIFT: u8 = 14;
+/// The pad's keys in screen order: 1-9, then DEL 0 OK; CANCEL is a bar
+/// below, SWITCH a key above.
+const ORDER: [u8; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, DEL, 0, OK, CANCEL, SWITCH];
+const CANCEL_RECT: [u32; 4] = [PAD_X, PAD_Y + 4 * (KEY_H + GAP), WIDTH - 2 * PAD_X, 100];
+const SWITCH_RECT: [u32; 4] = [PAD_X + 2 * (KEY_W + GAP), 630, KEY_W, 110];
 
-/// x, y, width, height of the n-th key (ORDER).
+/// x, y, width, height of the n-th key of the pad (ORDER).
 pub fn pad_rect(n: usize) -> [u32; 4] {
-    if n == 12 {
-        return [PAD_X, PAD_Y + 4 * (KEY_H + GAP), WIDTH - 2 * PAD_X, 100];
+    match n {
+        12 => CANCEL_RECT,
+        13 => SWITCH_RECT,
+        _ => {
+            let (col, row) = ((n % 3) as u32, (n / 3) as u32);
+            [PAD_X + col * (KEY_W + GAP), PAD_Y + row * (KEY_H + GAP), KEY_W, KEY_H]
+        }
     }
-    let (col, row) = ((n % 3) as u32, (n / 3) as u32);
-    [PAD_X + col * (KEY_W + GAP), PAD_Y + row * (KEY_H + GAP), KEY_W, KEY_H]
 }
 pub fn pad_key(n: usize) -> u8 {
     ORDER[n]
 }
+/// The pad's keys there are (with CANCEL when `cancel`).
+fn pad_keys(cancel: bool) -> impl Iterator<Item = usize> {
+    (0..12).chain(cancel.then_some(12)).chain(core::iter::once(13))
+}
 pub fn pad_hit(x: i32, y: i32, cancel: bool) -> Option<u8> {
-    let keys = if cancel { 13 } else { 12 };
-    (0..keys).find(|&n| inside(pad_rect(n), x, y)).map(pad_key)
+    pad_keys(cancel).find(|&n| inside(pad_rect(n), x, y)).map(pad_key)
 }
 fn inside(r: [u32; 4], x: i32, y: i32) -> bool {
     x >= r[0] as i32 && y >= r[1] as i32 && x < (r[0] + r[2]) as i32 && y < (r[1] + r[3]) as i32
+}
+
+/// The keyboard: digits, letters and the signs the system font has (the
+/// trusted UI draws only its own font: capitals, digits, `-./:`). Letters
+/// are typed in lower case, in upper case after SHIFT.
+const KB_ROWS: [&[u8]; 5] = [b"1234567890", b"qwertyuiop", b"asdfghjkl", b"zxcvbnm", b"-./:"];
+const KB_Y: u32 = 760;
+const KB_H: u32 = 110;
+const KB_PITCH: u32 = 70;
+const KB_W: u32 = 64;
+/// Keys of the keyboard: 43, then CANCEL and SWITCH.
+pub const KB_KEYS: usize = 10 + 10 + 9 + 9 + 5;
+/// The n-th key of the keyboard and where it is.
+pub fn kb_key(n: usize) -> (u8, [u32; 4]) {
+    let row = |r: usize, x0: u32, i: usize| -> (u8, [u32; 4]) {
+        let c = KB_ROWS[r][i];
+        let code = if c.is_ascii_digit() { c - b'0' } else { c };
+        (code, [x0 + i as u32 * KB_PITCH, KB_Y + r as u32 * (KB_H + 10), KB_W, KB_H])
+    };
+    match n {
+        0..=9 => row(0, 10, n),
+        10..=19 => row(1, 10, n - 10),
+        20..=28 => row(2, 45, n - 20),
+        29 => (SHIFT, [10, KB_Y + 3 * (KB_H + 10), 99, KB_H]),
+        30..=36 => row(3, 115, n - 30),
+        37 => (DEL, [605, KB_Y + 3 * (KB_H + 10), 105, KB_H]),
+        38..=41 => row(4, 10, n - 38),
+        42 => (OK, [290, KB_Y + 4 * (KB_H + 10), 420, KB_H]),
+        43 => (CANCEL, CANCEL_RECT),
+        _ => (SWITCH, SWITCH_RECT),
+    }
+}
+pub fn kb_hit(x: i32, y: i32, cancel: bool) -> Option<u8> {
+    (0..KB_KEYS).chain(cancel.then_some(KB_KEYS)).chain(core::iter::once(KB_KEYS + 1)).map(kb_key).find(|(_, r)| inside(*r, x, y)).map(|(k, _)| k)
 }
 
 /// The prompt's buttons: Deny on the left, Allow on the right.
@@ -179,72 +228,21 @@ pub fn prompt_hit(x: i32, y: i32) -> Option<u8> {
 }
 
 // ---- the passcode ----
+//
+// The passcode is not kept by the trusted UI. Its PBKDF2 value (kdf.rs, in
+// slices) is the key block's passcode secret: Storage counts the attempt on
+// the disk, then unwraps the volume key with it (services/storage/mount.rs,
+// crypt/keys.rs). "Right" means "the key block opened". At boot that is what
+// opens /data; after a screen lock it is checked the same way.
 
-pub type Sha = fn(&[u8]) -> [u8; 32];
+/// SHA-256, PBKDF2 and the wipes of Storage's crypt module, unchanged.
+#[path = "../../services/storage/crypt/sha.rs"]
+#[allow(dead_code)]
+mod sha;
+#[path = "../../services/storage/crypt/kdf.rs"]
+pub mod kdf;
 
-/// HMAC-SHA-256 (RFC 2104) for a key of at most 64 bytes and a message of
-/// at most 64, which is all PBKDF2 over a passcode needs.
-pub fn hmac(sha: Sha, key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut inner = [0x36u8; 128];
-    let mut outer = [0x5cu8; 96];
-    for (i, k) in key.iter().take(64).enumerate() {
-        inner[i] ^= k;
-        outer[i] ^= k;
-    }
-    let n = msg.len().min(64);
-    inner[64..64 + n].copy_from_slice(&msg[..n]);
-    outer[64..].copy_from_slice(&sha(&inner[..64 + n]));
-    sha(&outer)
-}
-
-/// PBKDF2-HMAC-SHA-256 (RFC 8018), one 32-byte block, computed a slice at a
-/// time so the runtime's loop keeps running.
-pub struct Pbkdf2 {
-    key: [u8; 16],
-    key_len: usize,
-    u: [u8; 32],
-    t: [u8; 32],
-    left: u32,
-}
-impl Pbkdf2 {
-    pub fn start(sha: Sha, key: &[u8], salt: &[u8], iterations: u32) -> Pbkdf2 {
-        let mut msg = [0u8; 64];
-        let s = salt.len().min(60);
-        msg[..s].copy_from_slice(&salt[..s]);
-        msg[s..s + 4].copy_from_slice(&1u32.to_be_bytes());
-        let mut k = [0u8; 16];
-        let key_len = key.len().min(16);
-        k[..key_len].copy_from_slice(&key[..key_len]);
-        let u = hmac(sha, &k[..key_len], &msg[..s + 4]);
-        Pbkdf2 { key: k, key_len, u, t: u, left: iterations.max(1) - 1 }
-    }
-    /// Up to `n` more iterations; the key once all are done.
-    pub fn step(&mut self, sha: Sha, n: u32) -> Option<[u8; 32]> {
-        for _ in 0..n.min(self.left) {
-            self.u = hmac(sha, &self.key[..self.key_len], &self.u);
-            for (t, u) in self.t.iter_mut().zip(self.u) {
-                *t ^= u;
-            }
-            self.left -= 1;
-        }
-        (self.left == 0).then_some(self.t)
-    }
-}
-impl Drop for Pbkdf2 {
-    fn drop(&mut self) {
-        for b in self.key.iter_mut() {
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
-    }
-}
-
-pub fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
-}
-
-/// Iterations for a new passcode: about a quarter second on the handset.
-pub const ITERATIONS: u32 = 100_000;
-/// Failures before any delay.
+/// Failures before any delay (crypt/keys.rs has the same schedule).
 pub const FREE_ATTEMPTS: u32 = 5;
 /// A phone with a passcode locks after this long without a touch.
 pub const AUTO_LOCK_NS: u64 = 300_000_000_000;
@@ -257,137 +255,68 @@ pub fn backoff_secs(failures: u32) -> u64 {
         (30u64 << (failures - FREE_ATTEMPTS).min(7)).min(3600)
     }
 }
+/// The longest passcode the pad and the keyboard take, and the shortest.
+pub const MAX_LEN: usize = 32;
+pub const MIN_LEN: usize = 4;
 
-/// The record in the runtime's private file: "VPL1", iterations, failures,
-/// salt, PBKDF2 output.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Record {
+/// What Storage said about the key block.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum State {
+    /// The volume is open (and a passcode given was right).
+    #[default]
+    Open,
+    /// A passcode is set; none was given.
+    Locked,
+    Wrong,
+    /// Nothing is checked for `wait` seconds.
+    Wait,
+    /// Storage cannot open the volume at all (fail closed).
+    Closed,
+    /// A passcode change was cut short: either passcode may be in effect.
+    Unsure,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Info {
+    pub state: State,
+    pub pin_set: bool,
+    pub alnum: bool,
+    pub failures: u32,
     pub iterations: u32,
-    pub failures: u32,
+    pub wait: u64,
     pub salt: [u8; 16],
-    pub hash: [u8; 32],
 }
-pub const RECORD_LEN: usize = 60;
-impl Record {
-    pub fn encode(&self) -> [u8; RECORD_LEN] {
-        let mut b = [0u8; RECORD_LEN];
-        b[..4].copy_from_slice(b"VPL1");
-        b[4..8].copy_from_slice(&self.iterations.to_le_bytes());
-        b[8..12].copy_from_slice(&self.failures.to_le_bytes());
-        b[12..28].copy_from_slice(&self.salt);
-        b[28..].copy_from_slice(&self.hash);
-        b
-    }
-    pub fn decode(b: &[u8]) -> Option<Record> {
-        if b.len() != RECORD_LEN || &b[..4] != b"VPL1" {
-            return None;
-        }
-        let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-        let iterations = word(4);
-        // Fewer than this is not a record this runtime wrote.
-        if !(1000..=10_000_000).contains(&iterations) {
-            return None;
-        }
-        Some(Record { iterations, failures: word(8), salt: b[12..28].try_into().unwrap(), hash: b[28..].try_into().unwrap() })
+
+/// A new passcode for the key block.
+pub struct NewSecret {
+    pub secret: [u8; 32],
+    pub salt: [u8; 16],
+    pub iterations: u32,
+    pub alnum: bool,
+}
+impl Drop for NewSecret {
+    fn drop(&mut self) {
+        sha::wipe(&mut self.secret);
     }
 }
 
-/// A passcode record written by the earlier lock (before the trusted UI):
-/// text "1 SALTHEX HASHHEX [WRONG]\n", the hash a salted SHA-256 repeated
-/// LEGACY_ROUNDS times over salt | previous digest | digits. Only read: the
-/// first right entry replaces it with a `Record` (Job::Upgrade).
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Legacy {
-    pub salt: [u8; 16],
-    pub hash: [u8; 32],
-    pub failures: u32,
-}
-pub const LEGACY_ROUNDS: u32 = 4096;
-fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    let s = s.as_bytes();
-    if s.len() != 2 * N {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (i, pair) in s.chunks(2).enumerate() {
-        let digit = |c: u8| char::from(c).to_digit(16);
-        out[i] = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
-    }
-    Some(out)
-}
-fn hex(out: &mut String, bytes: &[u8]) {
-    for b in bytes {
-        out.push(char::from(b"0123456789abcdef"[(b >> 4) as usize]));
-        out.push(char::from(b"0123456789abcdef"[(b & 15) as usize]));
-    }
-}
-impl Legacy {
-    pub fn decode(b: &[u8]) -> Option<Legacy> {
-        let text = core::str::from_utf8(b).ok()?;
-        let mut words = text.split_whitespace();
-        let (Some("1"), Some(salt), Some(hash)) = (words.next(), words.next(), words.next()) else { return None };
-        let failures = match words.next() {
-            None => 0,
-            Some(w) => w.parse().ok()?,
-        };
-        if words.next().is_some() {
-            return None;
-        }
-        Some(Legacy { salt: unhex(salt)?, hash: unhex(hash)?, failures })
-    }
-    /// The same text, with the current count of wrong entries.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut s = String::from("1 ");
-        hex(&mut s, &self.salt);
-        s.push(' ');
-        hex(&mut s, &self.hash);
-        if self.failures != 0 {
-            s.push(' ');
-            s.push_str(&dec(self.failures as u64));
-        }
-        s.push('\n');
-        s.into_bytes()
-    }
-    /// The old lock took 4 to 8 digits.
-    pub fn matches(&self, code: &[u8], sha: Sha) -> bool {
-        if !(4..=8).contains(&code.len()) || !code.iter().all(u8::is_ascii_digit) {
-            return false;
-        }
-        let mut block = [0u8; 16 + 32 + 8];
-        block[..16].copy_from_slice(&self.salt);
-        block[48..48 + code.len()].copy_from_slice(code);
-        let n = 48 + code.len();
-        let mut h = sha(&block[..n]);
-        for _ in 1..LEGACY_ROUNDS {
-            block[16..48].copy_from_slice(&h);
-            h = sha(&block[..n]);
-        }
-        for b in block.iter_mut() {
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
-        same(&h, &self.hash)
-    }
-}
-
-/// data.rs `load`'s verdict, after retries: `failed` of Storage's `slots`
-/// files could not be listed or read, `offline` of them because Storage
-/// answered OFFLINE. Complete if none failed, or if every slot was OFFLINE:
-/// Storage has no disk this boot, so nothing can have been kept (a disk
-/// that cannot be read at all, or none, is the offline attacker's case,
-/// which the passcode does not cover: see runtime/open/README.md).
-pub fn listing_complete(failed: u32, offline: u32, slots: u32) -> bool {
-    failed == 0 || offline == slots
+/// Storage's key block, as the trusted UI reaches it (trusted_ui.rs over
+/// IPC; the host tests over the shipped Storage).
+pub trait Vault {
+    /// Open the volume with, or check, this passcode secret.
+    fn unlock(&mut self, secret: &[u8; 32]) -> Info;
+    /// Set or change (`new`) or remove (None) the passcode; `old` is the
+    /// current one's secret if one is set.
+    fn set(&mut self, old: Option<&[u8; 32]>, new: Option<&NewSecret>) -> Info;
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Stored {
     None,
-    /// A file that is not a record, or a /data that could not be read: the
-    /// phone stays locked (fail closed).
+    /// Storage could not open the volume: the phone stays locked (fail closed).
     Damaged,
-    Set(Record),
-    /// The earlier lock's record (`Legacy`), until the next right entry.
-    Legacy(Legacy),
+    /// A passcode is set: the key block's salt and count, and whether it
+    /// was typed on the keyboard.
+    Set { salt: [u8; 16], iterations: u32, alnum: bool },
 }
 
 /// What the pad is asking for.
@@ -400,15 +329,16 @@ pub enum Step {
     Confirm,
 }
 
+/// What has been typed, wiped when cleared.
 #[derive(Default)]
-pub struct Digits {
-    d: [u8; 12],
+pub struct Entry {
+    d: [u8; MAX_LEN],
     pub len: usize,
 }
-impl Digits {
-    pub fn push(&mut self, digit: u8) {
-        if self.len < 12 {
-            self.d[self.len] = b'0' + digit;
+impl Entry {
+    pub fn push(&mut self, c: u8) {
+        if self.len < MAX_LEN {
+            self.d[self.len] = c;
             self.len += 1;
         }
     }
@@ -416,42 +346,50 @@ impl Digits {
         &self.d[..self.len]
     }
     pub fn clear(&mut self) {
-        for b in self.d.iter_mut() {
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
+        sha::wipe(&mut self.d);
         self.len = 0;
     }
 }
 
 /// Things the caller must do after a key or a slice of work (bits).
-pub const SAVE: u8 = 1;
-pub const ERASE: u8 = 2;
+/// The passcode was set, changed or removed (`is_set` says which).
+pub const CHANGED: u8 = 1;
 pub const UNLOCKED: u8 = 4;
 pub const DONE: u8 = 8;
 pub const REDRAW: u8 = 16;
+/// The volume opened just now: /data can be loaded.
+pub const OPENED: u8 = 32;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Job {
     Verify,
     Derive,
-    /// A right entry of a Legacy passcode: the same digits under PBKDF2.
-    Upgrade,
 }
 
 pub struct Pass {
     pub stored: Stored,
     pub locked: bool,
+    /// The volume is open (its key unwrapped): /data is there.
+    pub opened: bool,
     /// No attempt is checked before this (monotonic ns).
     pub not_before: u64,
     pub step: Option<Step>,
-    pub digits: Digits,
-    first: Digits,
+    pub digits: Entry,
+    first: Entry,
+    /// The keyboard is on screen, not the digit pad.
+    pub keyboard: bool,
+    pub shift: bool,
     pub note: &'static str,
-    job: Option<(Pbkdf2, Job)>,
+    job: Option<(kdf::Pbkdf2, Job)>,
     /// A salt for a new passcode, drawn when a change starts.
     pub salt: Option<[u8; 16]>,
-    /// What to go back to if the last save fails.
-    backup: Option<Stored>,
+    /// The current passcode's secret while it is being changed.
+    old: Option<[u8; 32]>,
+    /// The new passcode is not digits only.
+    new_alnum: bool,
+    /// PBKDF2 iterations for a new passcode (kdf::iterations_for, timed on
+    /// this device when a change starts).
+    pub new_iterations: u32,
 }
 
 impl Pass {
@@ -459,41 +397,58 @@ impl Pass {
         Pass {
             stored: Stored::None,
             locked: false,
+            opened: false,
             not_before: 0,
             step: None,
-            digits: Digits::default(),
-            first: Digits::default(),
+            digits: Entry::default(),
+            first: Entry::default(),
+            keyboard: false,
+            shift: false,
             note: "",
             job: None,
             salt: None,
-            backup: None,
+            old: None,
+            new_alnum: false,
+            new_iterations: kdf::MIN_ITERATIONS,
         }
     }
 
-    /// At start: the saved file, if any. A set passcode locks the phone, and
-    /// a delay that was running starts again in full. `listed`: Storage
-    /// answered for every one of its files (data.rs `load`). Without that a
-    /// missing file proves nothing, so the phone stays locked (fail closed)
-    /// until a restart reads it.
-    pub fn boot(&mut self, file: Option<&[u8]>, listed: bool, now: u64) {
-        self.stored = match file {
-            None if listed => Stored::None,
-            None => Stored::Damaged,
-            Some(b) => match (Record::decode(b), Legacy::decode(b)) {
-                (Some(r), _) => Stored::Set(r),
-                (None, Some(l)) => Stored::Legacy(l),
-                _ => Stored::Damaged,
-            },
-        };
-        match self.stored {
-            Stored::Set(Record { failures, .. }) | Stored::Legacy(Legacy { failures, .. }) => {
-                self.not_before = now + backoff_secs(failures) * 1_000_000_000;
-            }
+    /// Follow what Storage said of the key block (any answer but Closed).
+    fn learn(&mut self, info: &Info, now: u64) {
+        match info.state {
+            State::Closed => return,
+            State::Wrong | State::Wait => self.not_before = now + info.wait * 1_000_000_000,
             _ => {}
         }
-        self.lock();
-        if file.is_none() && !listed {
-            self.note = "STORAGE UNREADABLE - RESTART";
+        self.stored = if info.pin_set { Stored::Set { salt: info.salt, iterations: info.iterations, alnum: info.alnum } } else { Stored::None };
+    }
+
+    /// At start, with Storage's answer to the first UNLOCK (None: Storage
+    /// has no disk at all, so nothing was ever kept). A set passcode locks
+    /// the phone before /data is opened; a volume Storage cannot open keeps
+    /// it locked for good (fail closed).
+    pub fn boot(&mut self, info: Option<Info>, now: u64) {
+        match info {
+            None => {
+                self.stored = Stored::None;
+                self.opened = true;
+            }
+            Some(i) if matches!(i.state, State::Closed | State::Unsure) => {
+                self.stored = Stored::Damaged;
+                self.lock();
+                self.note = "STORAGE UNREADABLE - RESTART";
+                return;
+            }
+            Some(i) => {
+                self.learn(&i, now);
+                self.opened = i.state == State::Open;
+                // A delay that was running starts again in full (Storage's
+                // own throttle does the same).
+                self.not_before = now + backoff_secs(i.failures) * 1_000_000_000;
+            }
+        }
+        if self.lock() {
+            self.keyboard = matches!(self.stored, Stored::Set { alnum: true, .. });
         }
     }
 
@@ -515,6 +470,7 @@ impl Pass {
             self.end();
             self.locked = true;
             self.step = Some(Step::Unlock);
+            self.keyboard = matches!(self.stored, Stored::Set { alnum: true, .. });
         }
         true
     }
@@ -523,8 +479,13 @@ impl Pass {
         self.step = None;
         self.job = None;
         self.salt = None;
+        if let Some(o) = self.old.as_mut() {
+            sha::wipe(o);
+        }
+        self.old = None;
         self.digits.clear();
         self.first.clear();
+        self.shift = false;
         self.note = "";
     }
 
@@ -539,33 +500,40 @@ impl Pass {
             return false;
         }
         self.step = Some(if self.is_set() { Step::Current(salt.is_some()) } else { Step::New });
+        self.keyboard = matches!(self.stored, Stored::Set { alnum: true, .. });
         self.salt = salt;
         true
     }
 
-    pub fn key(&mut self, k: u8, now: u64, sha: Sha) -> u8 {
+    pub fn key(&mut self, k: u8, now: u64) -> u8 {
         let Some(step) = self.step else { return 0 };
         if self.job.is_some() {
             return 0;
         }
         match k {
-            0..=9 => {
-                self.digits.push(k);
-                self.note = "";
-            }
+            0..=9 => self.digits.push(b'0' + k),
             DEL => self.digits.len = self.digits.len.saturating_sub(1),
+            SWITCH => self.keyboard = !self.keyboard,
+            SHIFT => self.shift = !self.shift,
             CANCEL if step != Step::Unlock => {
                 self.end();
                 return DONE | REDRAW;
             }
-            OK if self.digits.len < 4 => self.note = "AT LEAST 4 DIGITS",
-            OK => return self.submit(step, now, sha),
+            OK if self.digits.len < MIN_LEN => self.note = "AT LEAST 4",
+            OK => return self.submit(step, now),
+            c if c.is_ascii_lowercase() || b"-./:".contains(&c) => {
+                self.digits.push(if self.shift { c.to_ascii_uppercase() } else { c });
+                self.shift = false;
+            }
             _ => return 0,
+        }
+        if k != OK {
+            self.note = "";
         }
         REDRAW
     }
 
-    fn submit(&mut self, step: Step, now: u64, sha: Sha) -> u8 {
+    fn submit(&mut self, step: Step, now: u64) -> u8 {
         match step {
             Step::Unlock | Step::Current(_) => {
                 if now < self.not_before {
@@ -573,32 +541,15 @@ impl Pass {
                     self.note = "WAIT";
                     return REDRAW;
                 }
-                if let Stored::Legacy(ref mut l) = self.stored {
-                    // Checked here and now: the old hash is quick. A right
-                    // entry is then stretched again into a Record.
-                    l.failures = l.failures.saturating_add(1);
-                    if l.matches(self.digits.get(), sha) {
-                        self.job = Some((Pbkdf2::start(sha, self.digits.get(), &l.salt, ITERATIONS), Job::Upgrade));
-                        self.digits.clear();
-                        self.note = "CHECKING";
-                        return REDRAW;
-                    }
-                    self.not_before = now + backoff_secs(l.failures) * 1_000_000_000;
+                let Stored::Set { salt, iterations, .. } = self.stored else {
                     self.digits.clear();
-                    self.note = "WRONG PASSCODE";
-                    return SAVE | REDRAW;
-                }
-                let Stored::Set(ref mut r) = self.stored else {
-                    self.digits.clear();
-                    self.note = "PASSCODE FILE DAMAGED";
+                    self.note = "STORAGE UNREADABLE - RESTART";
                     return REDRAW;
                 };
-                // Counted, and saved, before it is checked.
-                r.failures = r.failures.saturating_add(1);
-                self.job = Some((Pbkdf2::start(sha, self.digits.get(), &r.salt, r.iterations), Job::Verify));
+                self.job = Some((kdf::Pbkdf2::start(self.digits.get(), &salt, iterations), Job::Verify));
                 self.digits.clear();
                 self.note = "CHECKING";
-                SAVE | REDRAW
+                REDRAW
             }
             Step::New => {
                 core::mem::swap(&mut self.first, &mut self.digits);
@@ -612,7 +563,8 @@ impl Pass {
                 let salt = self.salt.take();
                 match salt.filter(|_| matched) {
                     Some(s) => {
-                        self.job = Some((Pbkdf2::start(sha, self.digits.get(), &s, ITERATIONS), Job::Derive));
+                        self.new_alnum = !self.digits.get().iter().all(u8::is_ascii_digit);
+                        self.job = Some((kdf::Pbkdf2::start(self.digits.get(), &s, self.new_iterations), Job::Derive));
                         self.salt = Some(s);
                         self.note = "SAVING";
                     }
@@ -629,77 +581,81 @@ impl Pass {
         }
     }
 
-    /// Up to `n` PBKDF2 iterations of a running check.
-    pub fn work(&mut self, sha: Sha, n: u32, now: u64) -> u8 {
+    /// Up to `n` PBKDF2 iterations of a running check; when it is done,
+    /// Storage's key block decides (`vault`).
+    pub fn work(&mut self, n: u32, now: u64, vault: &mut dyn Vault) -> u8 {
         let Some((job, what)) = self.job.as_mut() else { return 0 };
-        let Some(out) = job.step(sha, n) else { return 0 };
+        let Some(mut secret) = job.step(n) else { return 0 };
         let what = *what;
         self.job = None;
-        if what == Job::Derive {
-            self.backup = Some(self.stored);
-            let salt = self.salt.take().unwrap_or([0; 16]);
-            self.stored = Stored::Set(Record { iterations: ITERATIONS, failures: 0, salt, hash: out });
-            self.end();
-            return SAVE | DONE | REDRAW;
+        let acts = if what == Job::Derive { self.derived(&secret, now, vault) } else { self.verified(&secret, now, vault) };
+        sha::wipe(&mut secret);
+        acts
+    }
+
+    /// A new passcode's secret: into the key block.
+    fn derived(&mut self, secret: &[u8; 32], now: u64, vault: &mut dyn Vault) -> u8 {
+        let new = NewSecret { secret: *secret, salt: self.salt.take().unwrap_or([0; 16]), iterations: self.new_iterations, alnum: self.new_alnum };
+        let info = vault.set(self.old.as_ref(), Some(&new));
+        self.learn(&info, now);
+        self.end();
+        match info.state {
+            State::Open => CHANGED | DONE | REDRAW,
+            State::Unsure => {
+                self.note = "CHANGE NOT SURE - TRY BOTH";
+                CHANGED | DONE | REDRAW
+            }
+            _ => {
+                self.note = "CANNOT SAVE - TRY AGAIN";
+                DONE | REDRAW
+            }
         }
-        if what == Job::Upgrade {
-            let Stored::Legacy(l) = self.stored else { return REDRAW };
-            self.stored = Stored::Set(Record { iterations: ITERATIONS, failures: 0, salt: l.salt, hash: out });
+    }
+
+    /// The passcode typed for the lock screen or before a change.
+    fn verified(&mut self, secret: &[u8; 32], now: u64, vault: &mut dyn Vault) -> u8 {
+        let info = vault.unlock(secret);
+        self.learn(&info, now);
+        match info.state {
+            State::Open => {}
+            State::Wrong => {
+                self.note = "WRONG PASSCODE";
+                return REDRAW;
+            }
+            State::Wait => {
+                self.note = "WAIT";
+                return REDRAW;
+            }
+            _ => {
+                self.note = "STORAGE UNREADABLE - RESTART";
+                return REDRAW;
+            }
         }
-        let Stored::Set(ref mut r) = self.stored else { return REDRAW };
-        if !same(&out, &r.hash) {
-            self.not_before = now + backoff_secs(r.failures) * 1_000_000_000;
-            self.note = "WRONG PASSCODE";
-            return REDRAW;
-        }
-        r.failures = 0;
         self.note = "";
         match self.step {
             Some(Step::Current(true)) => {
+                self.old = Some(*secret);
                 self.step = Some(Step::New);
-                SAVE | REDRAW
+                REDRAW
             }
             Some(Step::Current(false)) => {
-                self.backup = Some(self.stored);
-                self.stored = Stored::None;
+                let off = vault.set(Some(secret), None);
+                self.learn(&off, now);
                 self.end();
-                ERASE | DONE | REDRAW
+                if off.state == State::Open {
+                    CHANGED | DONE | REDRAW
+                } else {
+                    self.note = "CANNOT SAVE - TRY AGAIN";
+                    DONE | REDRAW
+                }
             }
             _ => {
                 self.end();
                 self.locked = false;
-                SAVE | UNLOCKED | REDRAW
+                let opened = !self.opened;
+                self.opened = true;
+                UNLOCKED | REDRAW | if opened { OPENED } else { 0 }
             }
-        }
-    }
-
-    /// The file could not be written: a check that was not counted is not
-    /// made, and a new or removed passcode is undone.
-    pub fn save_failed(&mut self) {
-        if self.job.as_ref().is_some_and(|j| j.1 == Job::Verify) {
-            self.job = None;
-            self.note = "CANNOT SAVE - TRY AGAIN";
-            // Nothing was checked, so it is not a failure either.
-            if let Stored::Set(ref mut r) = self.stored {
-                r.failures = r.failures.saturating_sub(1);
-            }
-        }
-        if let Some(b) = self.backup.take() {
-            self.stored = b;
-            self.note = "CANNOT SAVE - TRY AGAIN";
-        }
-    }
-    pub fn saved(&mut self) {
-        self.backup = None;
-    }
-
-    /// What LOCK_FILE should hold after SAVE or ERASE (`erase`): None removes it.
-    pub fn file(&self, erase: bool) -> Option<Vec<u8>> {
-        match self.stored {
-            _ if erase => None,
-            Stored::Set(r) => Some(r.encode().to_vec()),
-            Stored::Legacy(l) => Some(l.encode()),
-            _ => None,
         }
     }
 
@@ -946,9 +902,10 @@ impl Ui {
     }
     /// A real touch while an overlay is up. Returns the pass bits, with
     /// REDRAW also for a prompt answered.
-    pub fn touch(&mut self, x: i32, y: i32, down: bool, now: u64, sha: Sha) -> u8 {
+    pub fn touch(&mut self, x: i32, y: i32, down: bool, now: u64) -> u8 {
         let mode = self.mode();
         let target = match mode {
+            Mode::Lock | Mode::Entry if self.pass.keyboard => kb_hit(x, y, mode == Mode::Entry),
             Mode::Lock | Mode::Entry => pad_hit(x, y, mode == Mode::Entry),
             Mode::Prompt => prompt_hit(x, y),
             Mode::App => return 0,
@@ -965,7 +922,7 @@ impl Ui {
             self.consent.answer(hit == ALLOW);
             REDRAW | DONE
         } else {
-            self.pass.key(hit, now, sha)
+            self.pass.key(hit, now)
         };
         // Closed: whatever comes up next is armed afresh.
         if self.mode() != mode {

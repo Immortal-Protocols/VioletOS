@@ -17,7 +17,8 @@ The **shipped sources**, pulled in by `#[path]` and compiled unchanged for this 
 | The boot slot writer, its SHA-256, the slot metadata and the bootloader's choice | [services/storage/slotwrite.rs](../../services/storage/slotwrite.rs), [targets/moto-g-pure/slot.rs](../../targets/moto-g-pure/slot.rs) |
 | The update manifest check, with BearSSL's real P-256 verification | [system/package-manager/ota.rs](../../system/package-manager/ota.rs), [verify_crypto.c](../../system/package-manager/verify_crypto.c) |
 | The supervisor's own entry to it, `ota_verify` (built as the image builds it, not as a test, with `VIOLET_SYSTEM_VERSION=4` as its floor) | [system/package-manager/verify.rs](../../system/package-manager/verify.rs) |
-| What a restart keeps of `/data` (`writeback::key`: everything under `/data`, nested folders included, but not `*.ota-staging`) | [services/storage/writeback.rs](../../services/storage/writeback.rs) |
+| What a restart keeps of `/data` (`writeback::key`: everything under `/data`, nested folders included, but not `*.ota-staging`) and the volume key requests (`key_call`) | [services/storage/writeback.rs](../../services/storage/writeback.rs) |
+| The data volume's key and cipher: Storage's mount.rs (the root key, the key block, `UNLOCK` and `SETPIN`), volume.rs, crypt/ (XTS-AES-256, the key block, PBKDF2), VioletFS and the filesystem server, over Storage's own stand-in disk driver | [services/storage](../../services/storage), [tests/block.rs](../../services/storage/tests/block.rs) |
 | Home's, Settings' and the Agent's manifests | `apps/open/*/manifest.txt` |
 
 Compiling those modules with `--test` also runs the unit tests inside them, which is why `make test-unit` no longer builds `inflate.rs`, `slots.rs`, `names.rs`, `loopback.rs`, `sockaddr.rs`, `sntp.rs` and `lifecycle.rs` one by one.
@@ -39,11 +40,11 @@ A restart (`w.reboot()`, `w.shutdown()`) is a clean shutdown: it keeps what the 
 
 Ten files of the Open Runtime are **not** built here: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `net.rs`, `trusted_ui.rs`, `data.rs`, `appstore.rs`, `update.rs` and `guard.rs`. They reach memory at fixed 32-bit addresses (the pool at `0x2000_0000`, the framebuffer, the shared pages) or seL4 directly, and a 64-bit host cannot map those addresses (macOS reserves everything below 4 GiB).
 
-Stand-ins take their place: the same decisions called in the same order, each function naming the one it follows. Some of them are copies of shipped glue, not just calls (guard.rs `subject`, `gate_open`, `fd_write_error`; syscall.rs `fault_signal`'s classification; trusted_ui.rs `caller`, `ui_touch`, `LOCK_FILE` and its drawing; device.rs's band-row touch filter in `World::finger`), so a change to the shipped copy is not seen here. docs/test-map.md lists each property that rests on one.
+Stand-ins take their place: the same decisions called in the same order, each function naming the one it follows. Some of them are copies of shipped glue, not just calls (guard.rs `subject`, `gate_open`, `fd_write_error`; syscall.rs `fault_signal`'s classification; trusted_ui.rs `caller`, `ui_touch`, its drawing and data.rs's `unlock` and `set_pin`; device.rs's band-row touch filter in `World::finger`), so a change to the shipped copy is not seen here. docs/test-map.md lists each property that rests on one.
 
 - [open/mod.rs](open/mod.rs): `Runtime`, with the fields the shipped `impl Runtime` blocks use. `manifest.rs` is built unchanged against it.
 - [open/front.rs](open/front.rs): the system call dispatch. A scripted app issues real Linux ARM call numbers with pointers into its own memory (a real `procmgr::Space`).
-- [open/trusted_ui.rs](open/trusted_ui.rs) and [open/life.rs](open/life.rs): one `sysui::Ui` per phone joined to the screen, touch and `/data/.lock`; `lifecycle.rs` applied to running apps.
+- [open/trusted_ui.rs](open/trusted_ui.rs) and [open/life.rs](open/life.rs): one `sysui::Ui` per phone joined to the screen, touch and the shipped Storage's key block (each phone has a Storage on a 1 MiB disk that a reboot keeps; `/data`'s files are kept beside it, `Persisted`, and held back until the passcode opens the volume); `lifecycle.rs` applied to running apps.
 
 So a host test proves the decisions and how they combine. It cannot prove that `syscall.rs` calls them. That is what the one QEMU test is for: [targets/qemu/test_system.py](../../targets/qemu/test_system.py) (`make test-system32` on the 32-bit system; `make test-system` on AArch64) runs the real dispatch, real page tables, real signal delivery and one real slot switch across a reboot.
 
@@ -83,6 +84,7 @@ fn an_app_cannot_read_settings_networks() {
 | `w.rt` | The runtime itself, for anything else (`w.rt.shield`, `w.rt.fs`, `w.rt.pool`, ...). |
 | `serve_through_runtime(handler)` | Put a service's request handler behind Runtime's tickets, as an open app reaches one. |
 | `kernel::ipc::serve(slot, handler)`, `kernel::Link`, `kernel::Disk` | The fakes directly, for a component that has no `World` (see `scenarios/ota.rs` and `scenarios/time.rs`; no scenario uses `Disk` yet). |
+| `w.type_code("Violet-pass.2026")`, `Persisted { disk, root, .. }`, `crate::storage::disk()`, `crate::storage::diag()` | Type a passcode on the trusted UI's pad or keyboard; boot on a chosen Storage disk or root key (`RootFrom::Missing`, `Other`, `Disk` for the handset's); the disk and Storage's diagnostic now (`scenarios/encryption.rs`). |
 
 Rules for a new test:
 

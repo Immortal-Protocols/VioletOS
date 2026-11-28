@@ -14,20 +14,21 @@
 //!   screen: while one is up the app in front hears FOCUS_LOST, its presents
 //!   are dropped, every real touch goes here, and synthetic touches (`bench`)
 //!   stop.
-//! - The passcode, set in Settings on the runtime's own keypad (Settings never
-//!   sees the digits), kept in LOCK_FILE, asked for at boot, after
-//!   sysui::AUTO_LOCK_NS without a touch, after Home's Lock or `lock`, and
-//!   after the screen goes off.
+//! - The passcode, set in Settings on the runtime's own keypad or keyboard
+//!   (Settings never sees it), asked for at boot, after sysui::AUTO_LOCK_NS
+//!   without a touch, after Home's Lock or `lock`, and after the screen goes
+//!   off. It is kept nowhere: its PBKDF2 value opens Storage's key block
+//!   (`StorageVault`, data.rs), and at boot that is what opens /data.
 use super::device::{self, ACCENT, ALERT, BG, INK, OK_GREEN, PANEL};
 use super::policy::{Cap, Decision};
 use super::sys::{self, FRAMEBUFFER};
-use super::sysui::{self, Mode, Ui, BAND_H, DONE, ERASE, REDRAW, SAVE};
+use super::sysui::{self, Mode, Ui, BAND_H, CHANGED, OPENED, REDRAW};
 use super::Runtime;
 use alloc::string::String;
 use crate::protocol::*;
 
-/// The passcode record (sysui::Record). A dot name in /data: the runtime's,
-/// never an app's (syscall.rs `at`, and policy.rs path_rule).
+/// The passcode record of the builds before the key block held it, which
+/// the first VioletFS volume moved in from the flat files: never an app's.
 pub const LOCK_FILE: &str = "/data/.lock";
 const AMBER: u32 = 0xffeeb264;
 const BAND_BG: u32 = 0xff0c0a10;
@@ -79,11 +80,27 @@ fn st() -> &'static mut State {
     }
 }
 
-/// At start, before anything is shown: a saved passcode locks the phone.
-/// `listed`: data.rs `load` read every file Storage keeps; if not, a missing
-/// LOCK_FILE proves nothing and the phone stays locked (sysui.rs `boot`).
-pub fn boot(fs: &super::fs::Fs, listed: bool) {
-    st().ui.pass.boot(fs.contents(LOCK_FILE), listed, sys::now_ns());
+/// At start, before anything is shown, with Storage's answer to the first
+/// UNLOCK (data.rs `unlock`): a passcode locks the phone and /data
+/// stays closed until it is typed; a volume Storage cannot open keeps the
+/// phone locked (sysui.rs `boot`).
+pub fn boot(info: Option<sysui::Info>) {
+    st().ui.pass.boot(info, sys::now_ns());
+}
+/// /data is open: load it now (false while the passcode is awaited).
+pub fn opened() -> bool {
+    st().ui.pass.opened
+}
+
+/// The key block, through Storage (data.rs), with this boot's random bytes.
+struct StorageVault<'a>(&'a mut super::entropy::Drbg);
+impl sysui::Vault for StorageVault<'_> {
+    fn unlock(&mut self, secret: &[u8; 32]) -> sysui::Info {
+        super::data::unlock(self.0, Some(secret)).unwrap_or(sysui::Info { state: sysui::State::Closed, ..Default::default() })
+    }
+    fn set(&mut self, old: Option<&[u8; 32]>, new: Option<&sysui::NewSecret>) -> sysui::Info {
+        super::data::set_pin(self.0, old, new)
+    }
 }
 /// A prompt, the passcode pad or the lock screen owns the screen and touches.
 pub fn covers() -> bool {
@@ -233,8 +250,9 @@ impl Runtime {
         }
         if s.ui.pass.busy() {
             let mut acts = 0;
+            let mut vault = StorageVault(&mut self.entropy);
             while s.ui.pass.busy() && sys::now_ns() - now < 4_000_000 {
-                acts |= s.ui.pass.work(super::sentinel::sha256, 500, now);
+                acts |= s.ui.pass.work(500, now, &mut vault);
             }
             if acts != 0 && s.ui.pass.note == "WRONG PASSCODE" {
                 note("wrong passcode");
@@ -357,7 +375,7 @@ impl Runtime {
             s.touched_ns = sys::now_ns();
         }
         let (x, y) = if down { s.last_xy = (x, y); (x, y) } else { s.last_xy };
-        let acts = s.ui.touch(x, y, down, sys::now_ns(), super::sentinel::sha256);
+        let acts = s.ui.touch(x, y, down, sys::now_ns());
         if acts != 0 && s.ui.pass.note == "WAIT" {
             note("passcode not checked: waiting");
         }
@@ -372,49 +390,20 @@ impl Runtime {
         true
     }
 
-    /// Carry out what a key or a finished check asked for. The attempt
-    /// counter is written here, before the check it counts begins.
+    /// Carry out what a key or a finished check asked for: the key block
+    /// itself was written by Storage before the answer came.
     fn ui_apply(&mut self, acts: u8) {
         let s = st();
-        if acts & (SAVE | ERASE) != 0 {
-            let record = s.ui.pass.file(acts & ERASE != 0);
-            if self.ui_save(record.as_deref()) {
-                s.ui.pass.saved();
-                if acts & DONE != 0 {
-                    note(if s.ui.pass.is_set() { "passcode set" } else { "passcode off" });
-                }
-            } else {
-                note("could not save the passcode file");
-                s.ui.pass.save_failed();
-            }
+        if acts & CHANGED != 0 {
+            note(if s.ui.pass.is_set() { "passcode set" } else { "passcode off" });
+        }
+        if acts & OPENED != 0 {
+            note("volume open");
+            self.open_data();
         }
         if acts & REDRAW != 0 {
-            s.dirty = true;
+            st().dirty = true;
         }
-    }
-
-    /// Write (or, with None, remove) LOCK_FILE and wait until Storage has it.
-    fn ui_save(&mut self, data: Option<&[u8]>) -> bool {
-        match data {
-            Some(d) => match self.fs.writable(LOCK_FILE, true, true, 0) {
-                Some(f) => f.extend_from_slice(d),
-                None => return false,
-            },
-            None => {
-                if self.fs.unlink(LOCK_FILE, false).is_err() && self.fs.contents(LOCK_FILE).is_some() {
-                    return false;
-                }
-            }
-        }
-        // The limiter's last slot: no app's allowance is charged.
-        for _ in 0..256 {
-            match super::data::fsync(&mut self.fs, Some(LOCK_FILE), 15, sys::now_ns()).0 {
-                0 => return true,
-                super::syscall::EINTR => sys::pause(),
-                _ => return false,
-            }
-        }
-        false
     }
 
     /// The app's name for the band and prompts: the image's title for an
@@ -460,10 +449,12 @@ impl Runtime {
         centered(150, p.title(), 5, INK);
         let line = if s.wait > 0 { String::from("TRY AGAIN IN ") + &sysui::dec(s.wait) + " S" } else { String::from(p.note) };
         centered(250, &line, 3, ALERT);
+        // A dot per character: smaller ones for a long passcode.
         let n = p.digits.len as u32;
-        let x0 = 360 - (n * 48) / 2;
+        let pitch = if n > 14 { 20 } else { 48 };
+        let x0 = 360 - (n * pitch) / 2;
         for k in 0..n {
-            rect(x0 + k * 48 + 9, 330, 30, 30, ACCENT);
+            rect(x0 + k * pitch + pitch / 5, 330, pitch * 5 / 8, pitch * 5 / 8, ACCENT);
         }
         if mode == Mode::Lock {
             // Notifications only as a count: never who sent them or what they say.
@@ -473,22 +464,33 @@ impl Runtime {
             }
         } else {
             centered(440, "ON THE SYSTEM KEYPAD", 3, ACCENT);
-            centered(480, "NO APP SEES THESE DIGITS", 3, ACCENT);
+            centered(480, "NO APP SEES THESE KEYS", 3, ACCENT);
         }
-        let keys = if mode == Mode::Entry { 13 } else { 12 };
-        for k in 0..keys {
-            let [x, y, w, h] = sysui::pad_rect(k);
-            rect(x, y, w, h, PANEL);
-            let key = sysui::pad_key(k);
-            let digit = [b'0' + key];
+        let cancel = mode == Mode::Entry;
+        let keys: alloc::vec::Vec<(u8, [u32; 4])> = if p.keyboard {
+            (0..sysui::KB_KEYS).chain(cancel.then_some(sysui::KB_KEYS)).chain(core::iter::once(sysui::KB_KEYS + 1)).map(sysui::kb_key).collect()
+        } else {
+            (0..12).chain(cancel.then_some(12)).chain(core::iter::once(13)).map(|k| (sysui::pad_key(k), sysui::pad_rect(k))).collect()
+        };
+        let shift = p.shift;
+        for (key, [x, y, w, h]) in keys {
+            let lit = key == sysui::SHIFT && shift;
+            rect(x, y, w, h, if lit { ACCENT } else { PANEL });
+            let glyph = [if key < 10 { b'0' + key } else { key }];
             let (label, scale) = match key {
-                sysui::DEL => ("DEL", 4),
+                sysui::DEL => ("DEL", if p.keyboard { 3 } else { 4 }),
                 sysui::OK => ("OK", 5),
                 sysui::CANCEL => ("CANCEL", 4),
-                _ => (core::str::from_utf8(&digit).unwrap_or(""), 7),
+                sysui::SWITCH => (if p.keyboard { "123" } else { "ABC" }, 4),
+                sysui::SHIFT => ("SHIFT", 3),
+                _ => (core::str::from_utf8(&glyph).unwrap_or(""), if p.keyboard { 5 } else { 7 }),
             };
+            // Letters are drawn as capitals (the system font has no others);
+            // they type in lower case unless SHIFT is lit, and in the accent
+            // colour while it is.
+            let ink = if lit { BG } else if shift && key.is_ascii_lowercase() { ACCENT } else { INK };
             let tw = label.len() as u32 * 6 * scale - scale;
-            text(x + (w - tw) / 2, y + (h - 7 * scale) / 2, label, scale, INK);
+            text(x + w.saturating_sub(tw) / 2, y + h.saturating_sub(7 * scale) / 2, label, scale, ink);
         }
         shown(BAND_H, 1600);
     }
@@ -560,6 +562,12 @@ impl Runtime {
                 if !self.entropy.fill(&mut salt) {
                     return String::from("error no entropy\n");
                 }
+                // A second's worth of PBKDF2 on this device (sysui::kdf).
+                let t = sys::now_ns();
+                let _ = sysui::kdf::pbkdf2(b"calibrate", &salt, sysui::kdf::PROBE);
+                let n = sysui::kdf::iterations_for(sys::now_ns() - t);
+                s.ui.pass.new_iterations = n;
+                crate::log!("trusted ui: passcode KDF {} iterations ({} timed in {} us)", n, sysui::kdf::PROBE, (sys::now_ns() - t) / 1000);
                 ok(s.ui.pass.begin(Some(salt)))
             }
             ("passcode", Some("off")) => ok(s.ui.pass.begin(None)),

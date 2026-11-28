@@ -7,8 +7,9 @@
 //! keeps: it shows the mechanism, and protects nothing from someone who has
 //! the Mac's files.
 //!
-//! The handset has no such source yet (docs/encryption-at-rest.md says what
-//! it takes), so nothing here runs there.
+//! The handset has no such source: Storage keeps a root key on its own
+//! eMMC instead (mount.rs `disk_root`, not hardware-bound;
+//! docs/encryption-at-rest.md), so nothing here runs there.
 //!
 //! Blob, 64 bytes: "VRK1", version (1, little-endian), the 32-byte key, and
 //! the first 24 bytes of SHA-256 of those 40 bytes. The digest only tells a

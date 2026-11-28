@@ -4,7 +4,7 @@ VioletOS has no fingerprint or face unlock. The only way to unlock the phone is 
 
 ## What exists
 
-- **The passcode.** Set in Settings and entered on the trusted system keypad, which no app can draw over or read. It is stretched with PBKDF2-HMAC-SHA-256 and a random salt. The attempt counter is saved before an attempt is checked, and after five failures the wait doubles from 30 seconds up to an hour. See [Open Runtime](../runtime/open/README.md), Trusted system UI.
+- **The passcode.** Set in Settings and entered on the trusted system keypad, which no app can draw over or read. It is stretched with PBKDF2-HMAC-SHA-256 (about a second per guess on the device) and a random salt into the secret that opens the encrypted volume's key block ([encryption at rest](encryption-at-rest.md)). Storage saves the attempt counter before an attempt is checked, and after five failures the wait doubles from 30 seconds up to an hour. See [Open Runtime](../runtime/open/README.md), Trusted system UI.
 - **The rear camera** (Hi-1336, 1280 × 720) through the Camera service. No app ships for it.
 
 ## What does not exist

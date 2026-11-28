@@ -8,5 +8,6 @@ mod policy;
 mod power;
 mod restart;
 mod shield;
+mod encryption;
 mod time;
 mod trusted_ui;

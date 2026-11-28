@@ -201,12 +201,16 @@ impl<D: BlockDev + Clone> Vfs<D> {
     /// a volume that is not there is lost, not new, and is never formatted
     /// or filled with them again. On failure `diag` says why and every
     /// request is refused.
-    pub fn attach(&mut self, raw: D, key: &[u8; 32], legacy: Option<&mut dyn Legacy>) -> bool {
+    ///
+    /// `made`: the key block was made just now (mount.rs), so nothing can
+    /// have been kept under this key: the volume may be formatted even
+    /// without `legacy`, and a new one is marked as needing no move.
+    pub fn attach(&mut self, raw: D, key: &[u8; 32], legacy: Option<&mut dyn Legacy>, made: bool) -> bool {
         self.broken = false;
-        let fresh = legacy.is_some();
+        let fresh = legacy.is_some() || made;
         let why: &[u8] = match volume::open(&mut self.fs, raw, key, fresh) {
             Err(why) => why,
-            Ok(_) => match self.setup(legacy) {
+            Ok(formatted) => match self.setup(legacy, formatted && made) {
                 Ok(()) => b"",
                 Err(why) => why,
             },
@@ -238,7 +242,8 @@ impl<D: BlockDev + Clone> Vfs<D> {
     }
 
     /// After a mount: the system's own files, the mount count, and the move.
-    fn setup(&mut self, legacy: Option<&mut dyn Legacy>) -> Result<(), &'static [u8]> {
+    /// `new`: a volume made now under a new key, with nothing to move in.
+    fn setup(&mut self, legacy: Option<&mut dyn Legacy>, new: bool) -> Result<(), &'static [u8]> {
         self.put_active = false;
         (|| -> R<()> {
             self.sys = self.own(ROOT, SYS, S_DIR | 0o700)?;
@@ -268,8 +273,14 @@ impl<D: BlockDev + Clone> Vfs<D> {
         })()
         .map_err(|_| b"DATA SETUP" as &[u8])?;
         if matches!(self.fs.lookup(self.sys, b"migrated"), Err(Error::NotFound)) {
-            let Some(legacy) = legacy else { return Err(b"DATA NOT MIGRATED") };
-            self.migrate(legacy).map_err(|_| b"DATA MIGRATE" as &[u8])?;
+            match legacy {
+                Some(legacy) => self.migrate(legacy).map_err(|_| b"DATA MIGRATE" as &[u8])?,
+                // The old files went into an earlier volume, now erased.
+                None if new => {
+                    self.fs.create(self.sys, b"migrated", S_FILE | 0o600, 0).map_err(|_| b"DATA SETUP" as &[u8])?;
+                }
+                None => return Err(b"DATA NOT MIGRATED"),
+            }
         }
         self.fs.commit().map_err(|_| b"DATA COMMIT" as &[u8])
     }
@@ -470,7 +481,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
         }
         if self.broken {
             // Back to the last transaction that was made durable.
-            let again = self.fs.mount().is_ok() && self.setup(None).is_ok();
+            let again = self.fs.mount().is_ok() && self.setup(None, false).is_ok();
             self.broken = !again;
             if !again {
                 return reply(win, EIO, self.epoch, 0, 0, false);

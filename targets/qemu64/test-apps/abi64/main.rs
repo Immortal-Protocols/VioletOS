@@ -97,5 +97,15 @@ fn main() {
     let out = Command::new("/apps/abi64").arg("child").output();
     println!("abi64: child said {:?}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
     println!("abi64: missing program refused {}", Command::new("/apps/no-such-program").status().is_err());
+    // A file in its own /data, made durable: test_system.py then looks for
+    // these bytes on the raw disk, where the encrypted volume must not show them.
+    let marker = b"VIOLET-PLAINTEXT-MARKER-abi64-0123456789";
+    let kept = std::fs::File::create("/data/abi64").and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(marker)?;
+        f.sync_all()
+    });
+    let back = std::fs::read("/data/abi64").ok();
+    println!("abi64: /data marker kept {} read back {}", kept.is_ok(), back.as_deref() == Some(&marker[..]));
     println!("abi64 done");
 }

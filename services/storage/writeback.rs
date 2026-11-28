@@ -118,6 +118,21 @@ pub trait View {
     fn loaded(&mut self, path: &str, file: Option<Vec<u8>>, mtime: u32);
 }
 
+/// The volume key (vfsproto.rs UNLOCK, SETPIN; mount.rs answers): the
+/// state and what the lock screen needs, and for CLOSED Storage's reason.
+/// `data` starts with ENTROPY random bytes. `Err`: the request's status
+/// (`ENXIO`: Storage has no disk at all, nothing is kept).
+pub fn key_call(port: &mut dyn Port, op: u32, data: &[u8]) -> Result<(KeyInfo, Vec<u8>), i32> {
+    let r = Req { op, ..Req::default() };
+    let a = port.call(&r, b"", data);
+    if a.status != 0 {
+        return Err(a.status);
+    }
+    let reply = port.data();
+    let info = KeyInfo::decode(a.value, reply);
+    Ok((info, reply.get(KEYINFO..).unwrap_or(&[]).to_vec()))
+}
+
 /// The name under /data, if the path is one the volume keeps. Pieces of a
 /// full-system update (runtime/open/update.rs `staging`) are not: each is
 /// replaced by the next within the second, is worth nothing after a restart,

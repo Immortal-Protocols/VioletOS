@@ -29,10 +29,28 @@ impl Boot {
             d.offer = p;
         }
         let mut m = Box::new(Mount::new());
-        let why = String::from_utf8_lossy(m.open(&mut d)).into_owned();
+        m.set_root(mount::Root::Given(test_root()));
+        let mut why = String::from_utf8_lossy(m.open(&mut d)).into_owned();
         let mut b = Boot { m, d, win: vec![0; WINDOW], epoch: 0 };
+        if why.is_empty() {
+            // The runtime's first request: the volume key, with its random bytes.
+            let a = b.unlock(None);
+            if a.state != crate::vfsproto::OPEN {
+                why = String::from_utf8_lossy(&b.win[REPLY + KEYINFO..REPLY + answer(&b.win).len]).into_owned();
+            }
+        }
         b.epoch = b.call(HELLO, 0, "", b"").map_or(0, |_| b.epoch_seen());
         (b, why)
+    }
+    /// UNLOCK, as the runtime sends it (writeback.rs `key_call`).
+    fn unlock(&mut self, secret: Option<&[u8; 32]>) -> KeyInfo {
+        let mut data: Vec<u8> = (0..ENTROPY).map(|i| (i as u8).wrapping_mul(29).wrapping_add(3)).collect();
+        data.extend_from_slice(secret.map_or(&[][..], |s| &s[..]));
+        let r = Req { op: UNLOCK, ..Req::default() };
+        let n = encode(&mut self.win, &r, b"", b"", b"", &data).unwrap();
+        self.m.serve(&mut self.d, &mut self.win, n, 0);
+        let a = answer(&self.win);
+        KeyInfo::decode(a.value, &self.win[REPLY..REPLY + a.len])
     }
     fn epoch_seen(&self) -> u32 {
         answer(&self.win).epoch
@@ -40,7 +58,7 @@ impl Boot {
     fn call(&mut self, op: u32, flags: u32, path: &str, data: &[u8]) -> Result<Vec<u8>, i32> {
         let r = Req { op, flags, offset: 0, len: 0, mode: if op == READ { DATA_MAX as u32 } else { 0o644 }, time: 9, epoch: self.epoch };
         let n = encode(&mut self.win, &r, path.as_bytes(), b"", b"", data).unwrap();
-        self.m.serve(&mut self.d, &mut self.win, n);
+        self.m.serve(&mut self.d, &mut self.win, n, 0);
         let a = answer(&self.win);
         if a.status != 0 {
             return Err(a.status);
@@ -54,6 +72,9 @@ impl Boot {
     fn read(&mut self, path: &str) -> Result<Vec<u8>, i32> {
         self.call(READ, 0, path, b"")
     }
+}
+pub fn test_root() -> crate::crypt::RootKey {
+    crate::crypt::RootKey::new(&core::array::from_fn(|i| 0x40 + i as u8))
 }
 fn record(dev: &TestDisk) -> Option<(Place, bool)> {
     let image = dev.image();
@@ -244,4 +265,93 @@ fn the_old_slots_are_read_a_slot_at_a_time_as_files_rs_has_them() {
     let mut d = Disk::new(dev.clone());
     let failed = (0..32).filter(|&k| crate::legacy::file(&mut d, k, &mut out).is_err()).count();
     assert_eq!(failed, 1, "the slot holding that page");
+}
+
+#[test]
+fn files_and_installed_apps_are_ciphertext_on_the_disk_and_closed_until_unlocked() {
+    let dev = TestDisk::new(QEMU);
+    let marker = b"PLAINTEXT-MARKER-in-a-file-0123456789";
+    let (mut b, why) = Boot::new(&dev, None);
+    assert_eq!(why, "");
+    b.put("notes", marker);
+    // An installed app's sector through the APPS cipher.
+    let mut win = vec![0u8; 128 * 512];
+    win[..marker.len()].copy_from_slice(marker);
+    assert_eq!(b.m.apps(&mut b.d, true, 9, 1, &mut win), Ok(1));
+    assert_eq!(b.m.apps(&mut b.d, true, 0, 0, &mut win), Ok(0), "flush");
+    let image = dev.image();
+    assert!(!image.windows(16).any(|w| w == &marker[..16]), "neither the file nor the app is on the disk in the clear");
+    assert!(!image.windows(5).any(|w| w == b"notes"), "nor the file's name");
+    let mut back = vec![0u8; 128 * 512];
+    assert_eq!(b.m.apps(&mut b.d, false, 9, 1, &mut back), Ok(1));
+    assert_eq!(&back[..marker.len()], &marker[..]);
+    // A new boot before the UNLOCK: nothing is served, the apps are not readable.
+    let mut d = Disk::new(dev.clone());
+    let mut m = Box::new(Mount::new());
+    m.set_root(mount::Root::Given(test_root()));
+    assert!(m.open(&mut d).is_empty());
+    assert_eq!(m.apps(&mut d, false, 9, 1, &mut back), Err(mount::AppsError::Offline));
+    assert_eq!(m.apps(&mut d, false, 0, 0, &mut back), Ok(extent::QEMU_APP_SECTORS as u32), "its size is no secret");
+    let mut c = Boot { m, d, win: vec![0; WINDOW], epoch: 0 };
+    assert_eq!(c.call(HELLO, 0, "", b""), Err(ENODEV));
+    assert_eq!(c.unlock(None).state, crate::vfsproto::OPEN);
+    c.epoch = c.call(HELLO, 0, "", b"").map(|_| c.epoch_seen()).unwrap();
+    assert_eq!(c.read("notes"), Ok(marker.to_vec()));
+    // Another root key: closed, and the disk as it was.
+    let image = dev.image();
+    let mut d = Disk::new(dev.clone());
+    let mut m = Box::new(Mount::new());
+    m.set_root(mount::Root::Given(crate::crypt::RootKey::new(&[9; 32])));
+    m.open(&mut d);
+    let mut e = Boot { m, d, win: vec![0; WINDOW], epoch: 0 };
+    assert_eq!(e.unlock(None).state, crate::vfsproto::CLOSED);
+    assert_eq!(e.call(HELLO, 0, "", b""), Err(ENODEV));
+    assert_eq!(dev.image(), image);
+}
+
+#[test]
+fn a_passcode_set_through_storage_is_needed_counted_and_changed_without_rewriting_data() {
+    let dev = TestDisk::new(QEMU);
+    let (mut b, _) = Boot::new(&dev, None);
+    b.put("notes", b"kept");
+    let secret = |n: u8| [n; 32];
+    let setpin = |b: &mut Boot, old: Option<[u8; 32]>, new: Option<[u8; 32]>| -> KeyInfo {
+        let mut data = vec![7u8; ENTROPY];
+        let flags = old.map_or(0, |_| KEY_OLD) | new.map_or(0, |_| KEY_NEW | KEY_ALNUM);
+        data.extend_from_slice(&flags.to_le_bytes());
+        data.extend_from_slice(&1000u32.to_le_bytes());
+        data.extend_from_slice(&[3; 16]);
+        data.extend_from_slice(&old.unwrap_or([0; 32]));
+        data.extend_from_slice(&new.unwrap_or([0; 32]));
+        let r = Req { op: SETPIN, ..Req::default() };
+        let n = encode(&mut b.win, &r, b"", b"", b"", &data).unwrap();
+        b.m.serve(&mut b.d, &mut b.win, n, 0);
+        let a = answer(&b.win);
+        KeyInfo::decode(a.value, &b.win[REPLY..REPLY + a.len])
+    };
+    let k = setpin(&mut b, None, Some(secret(1)));
+    assert!(k.state == crate::vfsproto::OPEN && k.pin_set && k.alnum && k.iterations == 1000 && k.salt == [3; 16]);
+    assert!(!b.win[REPLY + KEYINFO..].windows(32).any(|w| w == secret(1)), "the secret is not left in the window");
+    let data = |dev: &TestDisk| dev.image()[(QEMU - 4096 + 16) * 512..].to_vec();
+    // The next boot: locked; the wrong secret counted; the right one opens it.
+    let (mut c, why) = Boot::new(&dev, None);
+    assert_eq!(why, "");
+    assert_eq!(c.call(HELLO, 0, "", b""), Err(ENODEV), "nothing served while locked");
+    assert_eq!(c.unlock(None).state, crate::vfsproto::LOCKED);
+    let w = c.unlock(Some(&secret(2)));
+    assert_eq!((w.state, w.failures), (crate::vfsproto::WRONG, 1));
+    assert_eq!(c.unlock(Some(&secret(1))).state, crate::vfsproto::OPEN);
+    c.epoch = c.call(HELLO, 0, "", b"").map(|_| c.epoch_seen()).unwrap();
+    assert_eq!(c.read("notes"), Ok(b"kept".to_vec()));
+    // Open: the lock screen's check is counted the same way.
+    assert_eq!(c.unlock(Some(&secret(2))).state, crate::vfsproto::WRONG);
+    assert_eq!(c.unlock(Some(&secret(1))).state, crate::vfsproto::OPEN);
+    // Changed: the old one no longer opens it; no data sector was rewritten.
+    let before = data(&dev);
+    assert_eq!(setpin(&mut c, Some(secret(2)), Some(secret(4))).state, crate::vfsproto::WRONG);
+    assert_eq!(setpin(&mut c, Some(secret(1)), Some(secret(4))).state, crate::vfsproto::OPEN);
+    assert_eq!(data(&dev), before);
+    let (mut e, _) = Boot::new(&dev, None);
+    assert_eq!(e.unlock(Some(&secret(1))).state, crate::vfsproto::WRONG);
+    assert_eq!(e.unlock(Some(&secret(4))).state, crate::vfsproto::OPEN);
 }

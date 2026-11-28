@@ -60,4 +60,20 @@ impl Disk {
         }
         self.write(self.data.first as usize + index, bytes)
     }
+    // The installed apps' extent, as block.rs has it.
+    pub fn app_sectors(&self) -> usize {
+        self.sectors.saturating_sub(extent::QEMU_APPS).min(extent::QEMU_APP_SECTORS)
+    }
+    pub fn app_read(&mut self, index: usize) -> Result<Sector, ()> {
+        if index >= self.app_sectors() {
+            return Err(());
+        }
+        self.read(extent::QEMU_APPS + index)
+    }
+    pub fn app_write(&mut self, index: usize, bytes: &mut Sector) -> Result<(), ()> {
+        if index >= self.app_sectors() {
+            return Err(());
+        }
+        self.write(extent::QEMU_APPS + index, bytes)
+    }
 }

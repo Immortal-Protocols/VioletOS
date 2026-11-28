@@ -69,7 +69,7 @@ pub type Out = Result<(u64, Vec<u8>, bool), i32>;
 impl Client {
     pub fn open(dev: &TestDisk) -> Result<Client, String> {
         let mut v = Box::new(Vfs::new());
-        if !v.attach(extent(dev), &KEY, Some(&mut Old(crate::block::Disk::new(dev.clone())))) {
+        if !v.attach(extent(dev), &KEY, Some(&mut Old(crate::block::Disk::new(dev.clone()))), false) {
             return Err(String::from_utf8_lossy(v.diag()).into_owned());
         }
         let mut c = Client { v, win: vec![0; WINDOW], epoch: 0, time: 1000 };
@@ -244,7 +244,8 @@ fn a_volume_is_formatted_once_and_never_when_it_fails_to_open() {
     drop(c);
     // Both superblocks gone (or a cipher with the wrong key under it): the
     // header says a filesystem was made, so nothing is formatted.
-    let fs = (OLD + 8) * 512;
+    // After the header and the key block (volume.rs).
+    let fs = (OLD + 16) * 512;
     let saved = dev.image();
     dev.0.borrow_mut().image[fs..fs + 8192].fill(0);
     let damaged = dev.image();
@@ -258,18 +259,22 @@ fn a_volume_is_formatted_once_and_never_when_it_fails_to_open() {
     torn.0.borrow_mut().image[OLD * 512..OLD * 512 + 100].fill(0xff);
     assert_eq!(Client::open(&torn).unwrap().read("keep"), Ok(b"me".to_vec()));
     // A header of another cipher (byte 24; the checksum made to match): refused.
-    let other = TestDisk::from_image(saved.clone());
-    for copy in 0..2 {
-        let at = (OLD + copy) * 512;
-        let mut h = other.image()[at..at + 512].to_vec();
-        h[24] = 2;
-        let sum = crate::violetfs::crc32(&h[..508]);
-        h[508..].copy_from_slice(&sum.to_le_bytes());
-        other.0.borrow_mut().image[at..at + 512].copy_from_slice(&h);
+    // Cipher 1 is the earlier builds' plaintext volume: never mounted, as it
+    // is or through the cipher (mount.rs erases it and makes a new one).
+    for (cipher, why) in [(3u8, "DATA CIPHER"), (1, "DATA PLAINTEXT")] {
+        let other = TestDisk::from_image(saved.clone());
+        for copy in 0..2 {
+            let at = (OLD + copy) * 512;
+            let mut h = other.image()[at..at + 512].to_vec();
+            h[24] = cipher;
+            let sum = crate::violetfs::crc32(&h[..508]);
+            h[508..].copy_from_slice(&sum.to_le_bytes());
+            other.0.borrow_mut().image[at..at + 512].copy_from_slice(&h);
+        }
+        let image = other.image();
+        assert_eq!(Client::open(&other).err().as_deref(), Some(why));
+        assert_eq!(other.image(), image);
     }
-    let image = other.image();
-    assert_eq!(Client::open(&other).err().as_deref(), Some("DATA CIPHER"));
-    assert_eq!(other.image(), image);
     // A format that was cut before the header was written is done again.
     let cut = TestDisk::from_image(saved);
     cut.0.borrow_mut().image[OLD * 512..(OLD + 2) * 512].fill(0);
@@ -434,7 +439,7 @@ fn an_old_file_that_cannot_be_read_stops_the_move_and_nothing_is_served() {
     let at = (0..OLD).find(|s| image[s * 512..(s + 1) * 512] == old["networks"][..512]).expect("the file's first sector");
     dev.0.borrow_mut().image[at * 512] ^= 1;
     let mut v: Box<Vfs<Extent>> = Box::new(Vfs::new());
-    assert!(!v.attach(extent(&dev), &KEY, Some(&mut Old(crate::block::Disk::new(dev.clone())))));
+    assert!(!v.attach(extent(&dev), &KEY, Some(&mut Old(crate::block::Disk::new(dev.clone()))), false));
     assert_eq!(v.diag(), b"DATA MIGRATE");
     let mut win = vec![0; WINDOW];
     let n = encode(&mut win, &Req::default(), b"", b"", b"", b"").unwrap();
@@ -688,7 +693,7 @@ fn the_first_megabyte_holds_the_old_files_and_the_volume_they_move_into() {
     assert!(slots[1111 * 512..].iter().any(|&b| b != 0), "the last slot ends just below the volume");
     let mut v = Box::new(Vfs::new());
     let raw = Extent { dev: dev.clone(), first: first as u64, count: count as u64 };
-    assert!(v.attach(raw, &KEY, Some(&mut Old(crate::block::Disk::new(dev.clone())))), "{}", String::from_utf8_lossy(v.diag()));
+    assert!(v.attach(raw, &KEY, Some(&mut Old(crate::block::Disk::new(dev.clone()))), false), "{}", String::from_utf8_lossy(v.diag()));
     let mut c = Client { v, win: vec![0; WINDOW], epoch: 0, time: 5 };
     c.hello();
     assert_eq!(c.tree(), old);
@@ -772,7 +777,7 @@ fn an_old_file_the_move_cannot_copy_whole_stops_it() {
         s.replace(OPEN, ".lock", b"passcode").unwrap();
         s.replace(OPEN, bad, b"x").unwrap();
         let mut v: Box<Vfs<Extent>> = Box::new(Vfs::new());
-        assert!(!v.attach(extent(&dev), &KEY, Some(&mut Old(crate::block::Disk::new(dev.clone())))), "{bad}");
+        assert!(!v.attach(extent(&dev), &KEY, Some(&mut Old(crate::block::Disk::new(dev.clone()))), false), "{bad}");
         assert_eq!(v.diag(), b"DATA MIGRATE", "{bad}: not served without it");
     }
 }

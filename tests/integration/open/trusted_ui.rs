@@ -2,10 +2,13 @@
 //! the framebuffer at its fixed address and keeps its state in a static.
 //! The rules are all in runtime/open/sysui.rs (`Ui`), built unchanged; this
 //! holds one `Ui` per machine and joins it to the screen, the touch
-//! controller and /data/.lock the way trusted_ui.rs does (each function
-//! names the one it stands in for).
+//! controller and Storage's key block the way trusted_ui.rs does (each
+//! function names the one it stands in for). The key block is the shipped
+//! Storage's (crate::storage, mount.rs over its disk); the requests to it
+//! are data.rs's `unlock` and `set_pin`, copied below.
 use super::policy::{Cap, Decision};
-use super::sysui::{self, Mode, Ui, BAND_H, DONE, ERASE, REDRAW, SAVE, UNLOCKED};
+use super::sysui::{self, Mode, Ui, BAND_H, CHANGED, OPENED, REDRAW, UNLOCKED};
+use crate::storage::{writeback, Port};
 use super::Runtime;
 use crate::kernel::{clock, Screen};
 use std::cell::RefCell;
@@ -29,10 +32,13 @@ pub struct State {
     pub shown: Mode,
     /// A finger is on the glass (device.rs `Shell` on the phone).
     pub down: bool,
+    /// What the disk keeps for /data (World::shutdown), held back while the
+    /// volume is closed and loaded when the passcode opens it (mod.rs `open_data`).
+    pub pending: Option<(Vec<String>, Vec<(String, Vec<u8>)>)>,
 }
 thread_local!(static STATE: RefCell<State> = RefCell::new(fresh()));
 fn fresh() -> State {
-    State { ui: Ui::new(), front: 0, usb: false, last_xy: (-1, -1), touched_ns: 0, shown: Mode::App, down: false }
+    State { ui: Ui::new(), front: 0, usb: false, last_xy: (-1, -1), touched_ns: 0, shown: Mode::App, down: false, pending: None }
 }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -42,9 +48,85 @@ pub fn reset() {
     with(|s| *s = fresh());
 }
 
-/// trusted_ui.rs `boot`: a saved passcode locks the phone before anything is shown.
-pub fn boot(fs: &super::fs::Fs, listed: bool) {
-    with(|s| s.ui.pass.boot(fs.contents(LOCK_FILE), listed, clock::now_ns()));
+/// trusted_ui.rs `boot`: a passcode locks the phone before anything is shown.
+pub fn boot(info: Option<sysui::Info>) {
+    with(|s| s.ui.pass.boot(info, clock::now_ns()));
+}
+/// trusted_ui.rs `opened`.
+pub fn opened() -> bool {
+    with(|s| s.ui.pass.opened)
+}
+
+// ---- data.rs's volume key requests, as written there ----
+
+fn info(k: &writeback::proto::KeyInfo) -> sysui::Info {
+    use sysui::State;
+    let state = match k.state {
+        writeback::proto::OPEN => State::Open,
+        writeback::proto::LOCKED => State::Locked,
+        writeback::proto::WRONG => State::Wrong,
+        writeback::proto::WAIT => State::Wait,
+        writeback::proto::UNSURE => State::Unsure,
+        _ => State::Closed,
+    };
+    sysui::Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt }
+}
+fn key_call(op: u32, data: &[u8]) -> Option<sysui::Info> {
+    match writeback::key_call(&mut Port, op, data) {
+        Ok((k, why)) => {
+            if k.formatted {
+                crate::log!("/data: volume made");
+            } else if k.state == writeback::proto::CLOSED {
+                crate::log!("/data: volume closed ({})", String::from_utf8_lossy(&why));
+            }
+            Some(info(&k))
+        }
+        Err(writeback::ENXIO) => None,
+        Err(_) => Some(sysui::Info { state: sysui::State::Closed, ..Default::default() }),
+    }
+}
+/// data.rs `unlock`.
+pub fn unlock(entropy: &mut super::entropy::Drbg, secret: Option<&[u8; 32]>) -> Option<sysui::Info> {
+    use writeback::proto::ENTROPY;
+    let mut data = [0u8; ENTROPY + 32];
+    let _ = entropy.fill(&mut data[..ENTROPY]);
+    let n = match secret {
+        Some(s) => {
+            data[ENTROPY..].copy_from_slice(s);
+            ENTROPY + 32
+        }
+        None => ENTROPY,
+    };
+    key_call(writeback::proto::UNLOCK, &data[..n])
+}
+/// data.rs `set_pin`.
+pub fn set_pin(entropy: &mut super::entropy::Drbg, old: Option<&[u8; 32]>, new: Option<&sysui::NewSecret>) -> sysui::Info {
+    use writeback::proto::*;
+    let mut data = [0u8; SETPIN_LEN];
+    let _ = entropy.fill(&mut data[..ENTROPY]);
+    let mut flags = 0;
+    if let Some(o) = old {
+        flags |= KEY_OLD;
+        data[ENTROPY + 24..ENTROPY + 56].copy_from_slice(o);
+    }
+    if let Some(n) = new {
+        flags |= KEY_NEW | if n.alnum { KEY_ALNUM } else { 0 };
+        data[ENTROPY + 4..ENTROPY + 8].copy_from_slice(&n.iterations.to_le_bytes());
+        data[ENTROPY + 8..ENTROPY + 24].copy_from_slice(&n.salt);
+        data[ENTROPY + 56..ENTROPY + 88].copy_from_slice(&n.secret);
+    }
+    data[ENTROPY..ENTROPY + 4].copy_from_slice(&flags.to_le_bytes());
+    key_call(SETPIN, &data).unwrap_or(sysui::Info { state: sysui::State::Closed, ..Default::default() })
+}
+/// trusted_ui.rs `StorageVault`.
+struct StorageVault<'a>(&'a mut super::entropy::Drbg);
+impl sysui::Vault for StorageVault<'_> {
+    fn unlock(&mut self, secret: &[u8; 32]) -> sysui::Info {
+        unlock(self.0, Some(secret)).unwrap_or(sysui::Info { state: sysui::State::Closed, ..Default::default() })
+    }
+    fn set(&mut self, old: Option<&[u8; 32]>, new: Option<&sysui::NewSecret>) -> sysui::Info {
+        set_pin(self.0, old, new)
+    }
 }
 pub fn covers() -> bool {
     with(|s| s.ui.mode() != Mode::App)
@@ -119,7 +201,12 @@ impl Runtime {
                 if !self.entropy.fill(&mut salt) {
                     return String::from("error no entropy\n");
                 }
-                ok(with(|s| s.ui.pass.begin(Some(salt))))
+                // trusted_ui.rs times kdf::PROBE iterations on the real clock;
+                // this clock stands still, so the key block's least count.
+                ok(with(|s| {
+                    s.ui.pass.new_iterations = 1000;
+                    s.ui.pass.begin(Some(salt))
+                }))
             }
             ("passcode", Some("off")) => ok(with(|s| s.ui.pass.begin(None))),
             ("lock", _) => ok(with(|s| s.ui.pass.lock())),
@@ -156,7 +243,7 @@ impl Runtime {
                 s.last_xy = (x, y);
             }
             let (x, y) = s.last_xy;
-            let acts = s.ui.touch(x, y, down, now, super::sha256);
+            let acts = s.ui.touch(x, y, down, now);
             if acts != 0 && s.ui.pass.note == "WAIT" {
                 crate::log!("trusted ui: passcode not checked: waiting");
             }
@@ -172,28 +259,32 @@ impl Runtime {
         self.ui_apply(acts);
         true
     }
-    /// trusted_ui.rs `ui_apply` and `ui_save`: the attempt counter is
-    /// written before the check it counts begins.
+    /// trusted_ui.rs `ui_apply`: the key block was written by Storage
+    /// before the answer came.
     pub fn ui_apply(&mut self, acts: u8) {
-        if acts & (SAVE | ERASE) != 0 {
-            let record = with(|s| s.ui.pass.file(acts & ERASE != 0));
-            let saved = match record {
-                Some(r) => self.fs.writable(LOCK_FILE, true, true, 0).map(|f| *f = r).is_some(),
-                None => self.fs.unlink(LOCK_FILE, false).is_ok() || self.fs.stat(LOCK_FILE).is_none(),
-            };
-            with(|s| {
-                if saved {
-                    s.ui.pass.saved();
-                    if acts & DONE != 0 {
-                        crate::log!("trusted ui: {}", if s.ui.pass.is_set() { "passcode set" } else { "passcode off" });
-                    }
-                } else {
-                    crate::log!("trusted ui: could not save the passcode file");
-                    s.ui.pass.save_failed();
-                }
-            });
+        if acts & CHANGED != 0 {
+            let set = with(|s| s.ui.pass.is_set());
+            crate::log!("trusted ui: {}", if set { "passcode set" } else { "passcode off" });
+        }
+        if acts & OPENED != 0 {
+            crate::log!("trusted ui: volume open");
+            self.open_data();
         }
         let _ = (REDRAW, UNLOCKED);
+    }
+    /// mod.rs `open_data`: /data comes in now, then Home starts (mod.rs
+    /// `poll_runtime` starts it once /data is open).
+    pub fn open_data(&mut self) {
+        if let Some((dirs, data)) = with(|s| s.pending.take()) {
+            load(&mut self.fs, &dirs, &data);
+        }
+        self.book = super::manifest::Book::load(&mut self.fs);
+        if self.home.is_none() && self.fs.stat(super::HOME_APP).is_some() {
+            if let Ok(home) = self.launch(super::HOME_APP, None) {
+                self.home = Some(home);
+                self.set_foreground(Some(home));
+            }
+        }
     }
     /// trusted_ui.rs `ui_tick` and `ui_switch`: the passcode check's next
     /// slice, the idle lock, overlays coming and going (armed when drawn).
@@ -208,8 +299,9 @@ impl Runtime {
                 s.ui.consent.cancel(pid);
             }
             let mut acts = 0;
+            let mut vault = StorageVault(&mut self.entropy);
             while s.ui.pass.busy() {
-                acts |= s.ui.pass.work(super::sha256, 4096, now);
+                acts |= s.ui.pass.work(4096, now, &mut vault);
             }
             if acts != 0 && s.ui.pass.note == "WRONG PASSCODE" {
                 crate::log!("trusted ui: wrong passcode");
@@ -258,4 +350,18 @@ impl Runtime {
             screen.fill(0, sysui::PROMPT_Y as usize, crate::kernel::WIDTH, sysui::PROMPT_H as usize, PANEL);
         }
     }
+}
+
+/// Put what the disk kept into /data (World::boot_with, mod.rs `open_data`).
+pub fn load(fs: &mut super::fs::Fs, dirs: &[String], data: &[(String, Vec<u8>)]) {
+    for dir in dirs {
+        let _ = fs.mkdir(dir);
+    }
+    for (path, bytes) in data {
+        if let Some(f) = fs.writable(path, true, true, 0) {
+            f.clear();
+            f.extend_from_slice(bytes);
+        }
+    }
+    fs.changed.clear();
 }

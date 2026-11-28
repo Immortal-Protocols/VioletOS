@@ -11,8 +11,8 @@
 //!           HMAC(volume key, "violet volume v1" | purpose | 0), (.. | 1)
 //!
 //! The passcode secret is the trusted UI's PBKDF2-HMAC-SHA-256 value of the
-//! digits (runtime/open/sysui.rs), computed with the salt and iteration
-//! count kept here in the key block; with no passcode it is 32 zero bytes
+//! passcode (kdf.rs, run by runtime/open/sysui.rs), computed with the salt
+//! and iteration count kept here in the key block; with no passcode it is 32 zero bytes
 //! and the flag says so. Changing the passcode wraps the same volume key
 //! again: no sector of the volume is re-encrypted.
 //!
@@ -22,7 +22,8 @@
 //! the new one. Layout, little-endian:
 //!     0  "VKB1"            4  version (1)
 //!     8  generation (u64)  16 failed attempts since the last good one
-//!    20  flags (bit 0: a passcode is set)
+//!    20  flags (bit 0: a passcode is set; bit 1: it is not digits only,
+//!        so the lock screen opens on the keyboard)
 //!    24  PBKDF2 iterations 28 zero
 //!    32  PBKDF2 salt[16]   48 kek salt[16]
 //!    64  wrapped volume key[32]
@@ -110,6 +111,8 @@ pub enum Error {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Params {
     pub pin_set: bool,
+    /// The passcode has letters or signs: the lock screen shows the keyboard.
+    pub alnum: bool,
     pub failures: u32,
     pub pin_salt: [u8; 16],
     pub pin_iterations: u32,
@@ -120,6 +123,8 @@ pub struct NewPin<'a> {
     pub secret: &'a PinSecret,
     pub salt: [u8; 16],
     pub iterations: u32,
+    /// Not digits only (`Params::alnum`).
+    pub alnum: bool,
 }
 
 /// Wrong passcodes before any delay, and the delay after: the trusted UI's
@@ -150,6 +155,7 @@ impl Throttle {
 }
 
 const FLAG_PIN: u32 = 1;
+const FLAG_ALNUM: u32 = 2;
 const SEALED: usize = 128;
 
 #[derive(Clone, Copy)]
@@ -231,11 +237,15 @@ impl Block {
         })
     }
     fn params(&self) -> Params {
-        Params { pin_set: self.flags & FLAG_PIN != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations }
+        Params { pin_set: self.flags & FLAG_PIN != 0, alnum: self.flags & FLAG_ALNUM != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations }
     }
     /// Wrap `key` under the root key and, if given, a passcode.
     fn wrap(&mut self, root: &RootKey, key: &VolumeKey, pin: Option<&NewPin>, kek_salt: &[u8; 16]) {
-        self.flags = if pin.is_some() { FLAG_PIN } else { 0 };
+        self.flags = match pin {
+            Some(p) if p.alnum => FLAG_PIN | FLAG_ALNUM,
+            Some(_) => FLAG_PIN,
+            None => 0,
+        };
         self.pin_iterations = pin.map_or(0, |p| p.iterations);
         self.pin_salt = pin.map_or([0; 16], |p| p.salt);
         self.kek_salt = *kek_salt;

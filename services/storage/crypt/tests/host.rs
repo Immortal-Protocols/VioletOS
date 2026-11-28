@@ -37,7 +37,7 @@ fn pin(digit: u8) -> PinSecret {
     PinSecret::new(&[digit; 32])
 }
 fn new_pin(secret: &PinSecret) -> NewPin<'_> {
-    NewPin { secret, salt: *b"SSSSSSSSSSSSSSSS", iterations: 1000 }
+    NewPin { secret, salt: *b"SSSSSSSSSSSSSSSS", iterations: 1000, alnum: false }
 }
 /// A formatted disk and its volume key.
 fn formatted() -> (TestDisk, VolumeKey) {
@@ -160,6 +160,50 @@ fn a_passcode_is_needed_counted_and_matches_the_reference() {
     assert_eq!(crypt::params(&mut disk, &root()).unwrap().failures, 0);
     assert_eq!(disk.image()[4096..], before[..], "setting a passcode writes only the header");
 }
+#[test]
+fn an_alphanumeric_passcode_is_flagged_and_matches_the_reference() {
+    let (mut disk, key) = formatted();
+    let pin_salt = *b"SSSSSSSSSSSSSSSS";
+    let made = crypt::kdf::pbkdf2(b"Violet-pass.2026", &pin_salt, 1000);
+    assert_eq!(hex(&made), "25ebb656d507ce815e3a576063a6d6a85c7d5dae5dc05e1169dcce40e9579b79");
+    let secret = PinSecret::new(&made);
+    let salt: [u8; 16] = core::array::from_fn(|i| 0xa0 + i as u8);
+    let new = NewPin { secret: &secret, salt: pin_salt, iterations: 1000, alnum: true };
+    crypt::set_pin(&mut disk, &root(), None, Some(&new), &salt, &mut Throttle::new(), 0).unwrap();
+    assert_eq!(digest(&sector(&disk, 0)), "3b2a84aaf7f2921dfaf031b78fc2abecd7679866ed880df6a0b2cf85beb08e19");
+    assert_eq!(digest(&sector(&disk, 1)), "6a4c01909840b55bdf43ea53a0fc55a8174c1442430c81854903ae573eff6c3c");
+    let p = crypt::params(&mut disk, &root()).unwrap();
+    assert!(p.pin_set && p.alnum);
+    assert_eq!(key_of(unlock(&disk, Some(&secret))), Ok(*key.expose()));
+}
+
+#[test]
+fn the_passcode_kdf_is_pbkdf2_hmac_sha256() {
+    use crypt::kdf::{iterations_for, pbkdf2, Pbkdf2, MAX_ITERATIONS, MIN_ITERATIONS, PROBE};
+    // RFC 7914 section 11, the first 32 bytes; then Python's hashlib.
+    assert_eq!(hex(&pbkdf2(b"passwd", b"salt", 1)), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc");
+    assert_eq!(hex(&pbkdf2(b"Password", b"NaCl", 80000)), "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56");
+    assert_eq!(hex(&pbkdf2(&[b'x'; 70], &[b'S'; 16], 1000)), "be34b1cc8ed54681b9b68ff9e94e01838629aa80818129f4687542a21aae1e6b", "a passcode over 64 bytes");
+    assert_eq!(hex(&pbkdf2(b"1357", &core::array::from_fn::<u8, 16, _>(|i| i as u8), 1000)), "67dcb00c7b1232cb6dbf35a6c47f4b735d33c541e792a1cf1136fddd063ac0a7");
+    // In slices, as the trusted UI runs it: the same answer.
+    let salt: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let mut k = Pbkdf2::start(b"correct horse battery staple 42", &salt, 1000);
+    let mut out = None;
+    for _ in 0..1000 {
+        out = out.or(k.step(7));
+    }
+    assert_eq!(hex(&out.unwrap()), "2d934bc2eace84f0c96089ea8c1bdcfbca3b41dcbeba22d1a78497796c1de5e7");
+    // Calibration: a second's worth from a timing of PROBE iterations, within bounds.
+    assert_eq!(iterations_for(10_000_000), PROBE * 100);
+    assert_eq!(iterations_for(1), MAX_ITERATIONS);
+    assert_eq!(iterations_for(u64::MAX), MIN_ITERATIONS);
+    assert_eq!(iterations_for(0), MAX_ITERATIONS);
+    // This machine's speed, for the record (docs/encryption-at-rest.md).
+    let t = std::time::Instant::now();
+    let _ = pbkdf2(b"1357", &salt, 200_000);
+    let per_sec = 200_000.0 / t.elapsed().as_secs_f64();
+    println!("kdf: {per_sec:.0} PBKDF2-HMAC-SHA-256 iterations a second on this machine");
+}
 fn hex_bytes(s: &str) -> [u8; 32] {
     core::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
 }
@@ -253,7 +297,7 @@ fn changing_the_passcode_rewraps_and_never_reencrypts() {
     assert_eq!(crypt::set_pin(&mut disk, &root, None, Some(&new_pin(&pin(5))), &[7; 16], &mut Throttle::new(), 0), Err(Error::PinNeeded));
     for bad in [999, 10_000_001] {
         let p = pin(5);
-        let new = NewPin { secret: &p, salt: [1; 16], iterations: bad };
+        let new = NewPin { secret: &p, salt: [1; 16], iterations: bad, alnum: false };
         assert_eq!(crypt::set_pin(&mut disk, &root, Some(&pin(4)), Some(&new), &[7; 16], &mut Throttle::new(), 0), Err(Error::Invalid));
     }
     crypt::set_pin(dev.inner(), &root, Some(&pin(4)), Some(&new_pin(&pin(5))), &[7; 16], &mut Throttle::new(), 0).unwrap();

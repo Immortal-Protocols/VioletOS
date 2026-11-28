@@ -17,6 +17,7 @@ use crate::blockdev::{BlockDev, SECTOR};
 mod aes;
 #[cfg(test)]
 mod kat;
+pub mod kdf;
 mod keys;
 pub mod provision;
 mod sha;
@@ -24,6 +25,8 @@ mod xts;
 
 #[allow(unused_imports)]
 pub use keys::{backoff_secs, format, params, set_pin, unlock, unlock_or_format, Error, NewPin, Params, PinSecret, RootKey, Secret, Throttle, VolumeKey, APPS, DATA, HEADER_SECTORS};
+#[allow(unused_imports)]
+pub use sha::same;
 #[allow(unused_imports)]
 pub use sha::wipe;
 

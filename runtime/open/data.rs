@@ -20,7 +20,7 @@ use super::fs::Fs;
 
 #[path = "../../services/storage/writeback.rs"]
 mod writeback;
-use writeback::proto::{answer_raw, encode_raw, Req, REPLY, VFS};
+use writeback::proto::{answer_raw, encode_raw, KeyInfo, Req, ENTROPY, KEY_ALNUM, KEY_NEW, KEY_OLD, REPLY, SETPIN, SETPIN_LEN, UNLOCK, VFS};
 use writeback::{Limiter, Port, Reply, Saver, View, Why};
 
 pub const DIR: &str = "/data";
@@ -189,4 +189,96 @@ pub fn busy() -> bool {
 /// long, and the commit when the last has gone.
 pub fn flush(fs: &mut Fs) {
     saver().pass(fs, &mut Storage(0));
+}
+
+// ---- the volume key (services/storage/mount.rs) ----
+
+fn info(k: &KeyInfo) -> super::sysui::Info {
+    use super::sysui::State;
+    let state = match k.state {
+        writeback::proto::OPEN => State::Open,
+        writeback::proto::LOCKED => State::Locked,
+        writeback::proto::WRONG => State::Wrong,
+        writeback::proto::WAIT => State::Wait,
+        writeback::proto::UNSURE => State::Unsure,
+        _ => State::Closed,
+    };
+    super::sysui::Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt }
+}
+fn closed() -> super::sysui::Info {
+    super::sysui::Info { state: super::sysui::State::Closed, ..Default::default() }
+}
+fn key_call(op: u32, data: &[u8]) -> Option<super::sysui::Info> {
+    let mut last = Err(0);
+    // Tried again while Storage may be starting, as `load` does.
+    for _ in 0..3 {
+        last = writeback::key_call(&mut Storage(0), op, data);
+        if !matches!(last, Err(e) if e != writeback::ENXIO) {
+            break;
+        }
+        super::sys::pause();
+    }
+    match last {
+        Ok((k, why)) => {
+            if k.formatted {
+                log!("/data: volume made");
+            } else if k.state == writeback::proto::CLOSED {
+                log!("/data: volume closed ({})", core::str::from_utf8(&why).unwrap_or("?"));
+            }
+            Some(info(&k))
+        }
+        // Storage has no disk at all: nothing was ever kept.
+        Err(writeback::ENXIO) => None,
+        Err(e) => {
+            log!("/data: volume key request failed ({})", e);
+            Some(closed())
+        }
+    }
+}
+
+/// Open the volume (`secret` None: with the root key alone, the first call
+/// at boot), or check a passcode's secret once it is open. None: Storage has
+/// no disk. Random bytes go with every request (Storage has no generator):
+/// without a seeded generator they are zeros, and Storage makes no new
+/// volume with them.
+pub fn unlock(entropy: &mut super::entropy::Drbg, secret: Option<&[u8; 32]>) -> Option<super::sysui::Info> {
+    let mut data = [0u8; ENTROPY + 32];
+    let _ = entropy.fill(&mut data[..ENTROPY]);
+    let n = match secret {
+        Some(s) => {
+            data[ENTROPY..].copy_from_slice(s);
+            ENTROPY + 32
+        }
+        None => ENTROPY,
+    };
+    let r = key_call(UNLOCK, &data[..n]);
+    wipe(&mut data);
+    r
+}
+
+/// Set, change or remove the passcode in the key block.
+pub fn set_pin(entropy: &mut super::entropy::Drbg, old: Option<&[u8; 32]>, new: Option<&super::sysui::NewSecret>) -> super::sysui::Info {
+    let mut data = [0u8; SETPIN_LEN];
+    let _ = entropy.fill(&mut data[..ENTROPY]);
+    let mut flags = 0;
+    if let Some(o) = old {
+        flags |= KEY_OLD;
+        data[ENTROPY + 24..ENTROPY + 56].copy_from_slice(o);
+    }
+    if let Some(n) = new {
+        flags |= KEY_NEW | if n.alnum { KEY_ALNUM } else { 0 };
+        data[ENTROPY + 4..ENTROPY + 8].copy_from_slice(&n.iterations.to_le_bytes());
+        data[ENTROPY + 8..ENTROPY + 24].copy_from_slice(&n.salt);
+        data[ENTROPY + 56..ENTROPY + 88].copy_from_slice(&n.secret);
+    }
+    data[ENTROPY..ENTROPY + 4].copy_from_slice(&flags.to_le_bytes());
+    let r = key_call(SETPIN, &data).unwrap_or_else(closed);
+    wipe(&mut data);
+    r
+}
+
+fn wipe(b: &mut [u8]) {
+    for x in b.iter_mut() {
+        unsafe { core::ptr::write_volatile(x, 0) };
+    }
 }

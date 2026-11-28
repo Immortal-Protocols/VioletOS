@@ -53,6 +53,12 @@ def main():
     pin = (secret, pin_salt, 1000)
     assert digest(root_key.key_block(root, volume_key, kek_salt, 3, 0, pin)) == "6ed939bdfd30ce9803adbab1119fe176a88983c1fd56e1d45ee7214145d3c853"
     assert digest(root_key.key_block(root, volume_key, kek_salt, 4, 0, pin)) == "2d76f529aaf8eee2bdab9bf632becaac56711dab6814a97bb8822167af6930e9"
+    # An alphanumeric passcode (flag bit 1), its secret made by crypt/kdf.rs too.
+    alnum = hashlib.pbkdf2_hmac("sha256", b"Violet-pass.2026", pin_salt, 1000, 32)
+    assert alnum.hex() == "25ebb656d507ce815e3a576063a6d6a85c7d5dae5dc05e1169dcce40e9579b79"
+    alnum_pin = (alnum, pin_salt, 1000)
+    assert digest(root_key.key_block(root, volume_key, kek_salt, 3, 0, alnum_pin, alnum=True)) == "3b2a84aaf7f2921dfaf031b78fc2abecd7679866ed880df6a0b2cf85beb08e19"
+    assert digest(root_key.key_block(root, volume_key, kek_salt, 4, 0, alnum_pin, alnum=True)) == "6a4c01909840b55bdf43ea53a0fc55a8174c1442430c81854903ae573eff6c3c"
     assert digest(root_key.cipher_key(volume_key, root_key.DATA)) == "11da99417eeb48773122bfed484af8775aecd6f5f468d3b568f5ee10427a987d"
     assert digest(root_key.cipher_key(volume_key, root_key.APPS)) == "24a0b324be6eeb9974830feb146fed65b5cf4cd80c2d10467b3c93e9b0ed1441"
     # The volume key is not in the block, and the passcode changes the wrap.

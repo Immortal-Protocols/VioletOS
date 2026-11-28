@@ -21,6 +21,14 @@ pub mod protocol;
 pub mod testdisk;
 #[path = "../../services/storage/blockdev.rs"]
 pub mod blockdev;
+/// Storage's crate-level modules, as storage.rs's crate has them: the
+/// checksum, where the data volume lies, and its own stand-in disk driver.
+#[path = "../../services/storage/journal.rs"]
+pub mod journal;
+#[path = "../../services/storage/extent.rs"]
+pub mod extent;
+#[path = "../../services/storage/tests/block.rs"]
+pub mod block;
 
 pub mod storage;
 /// Power's policy: wake locks and the thermal and frequency governors.

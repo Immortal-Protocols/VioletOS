@@ -366,11 +366,18 @@ impl Runtime {
         // the heap below and the unpacked image above. Until this, none.
         procmgr::ledger().limit(HEAP_PAGES as u32, (HEAP_PAGES + pool.app_pages) as u32);
         let mut fs = fs::Fs::new(image);
-        let listed = data::load(&mut fs);
-        let store = appstore::Store::load(&mut fs);
-        // A saved passcode locks the phone before anything is shown (and so
-        // does a /data that could not be read: it may hold one).
-        trusted_ui::boot(&fs, listed);
+        // The volume is encrypted (services/storage/mount.rs): its key first.
+        // A passcode locks the phone before anything is shown, and /data and
+        // the installed apps stay closed until it is typed (`open_data`).
+        let mut entropy = sys::entropy_boot();
+        trusted_ui::boot(data::unlock(&mut entropy, None));
+        let store = if trusted_ui::opened() {
+            data::load(&mut fs);
+            appstore::Store::load(&mut fs)
+        } else {
+            log!("/data: closed until the passcode is typed");
+            appstore::Store::default()
+        };
         let book = manifest::Book::load(&mut fs);
         let app_limit = lifecycle::app_limit(MAX_APPS, untypeds.len(), pool.app_pages, RESERVE_PAGES, PER_APP_PAGES).max(1);
         log!("apps: up to {} at once ({} kernel slices, {} MiB of pool for apps)", app_limit, untypeds.len(), pool.app_pages / sys::MIB_PAGES);
@@ -390,7 +397,7 @@ impl Runtime {
             foreground: None,
             shell: device::Shell::default(),
             next_pid: 100,
-            entropy: sys::entropy_boot(),
+            entropy,
             contact: None,
             last_poll: 0,
             stats: Stats::default(),
@@ -420,6 +427,19 @@ impl Runtime {
             // Requests made before this boot are not repeated.
             usb_serial: if cfg!(moto_board) { unsafe { (0x0900_1000 as *const u32).read_volatile() } } else { 0 },
         })
+    }
+
+    /// The passcode opened the volume after boot: /data, the installed apps
+    /// and the answers kept in /data come in now, before Home starts.
+    pub fn open_data(&mut self) {
+        let listed = data::load(&mut self.fs);
+        self.store = appstore::Store::load(&mut self.fs);
+        self.book = manifest::Book::load(&mut self.fs);
+        // The Shield's mode is read from /data again (guard.rs).
+        self.shield.loaded = false;
+        if !listed {
+            log!("/data: not read whole; nothing is written back this run");
+        }
     }
 
     pub fn next_pid_bump(&mut self) -> u32 {
@@ -1166,7 +1186,8 @@ impl Runtime {
         if focused != self.focused {
             log!("in front: {} (focus {} op {})", focused, focus.value, focus.op);
         }
-        if focused && !self.focused && !self.home_tried {
+        // Not before /data is open: Home and every app see it whole.
+        if focused && !self.home_tried && trusted_ui::opened() {
             // Home starts the first time the open apps come to the front, so it
             // costs nothing on a system that never shows them.
             self.home_tried = true;
