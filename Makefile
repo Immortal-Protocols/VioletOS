@@ -440,7 +440,7 @@ moto-shield: setup
 # Retrain the on-device scorer (standard library only, seconds) and regenerate
 # runtime/open/scorer_model.rs and the fixtures; commit what changes.
 shield-train-tiny:
-	python3 tools/shield-trainer/train_tiny.py
+	python3 tools/shield-trainer/train_tiny.py --real targets/qemu/shield-traces/handset
 # False-positive report: replay benign traces through the real policy and scorer.
 # TRACES="a.log b.log", REPLAY="--mode strict --added" to change what is measured.
 TRACES ?= $(wildcard targets/qemu/shield-traces/benign/*.log)

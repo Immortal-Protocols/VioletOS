@@ -10,13 +10,17 @@ measured by themselves so a synthetic figure is never quoted as a field one.
 Standard library only: no torch, no download, about two minutes. It
 
 1. generates randomized windows with scenarios.py (the same synthetic
-   generator the companion's model is trained on: there is no real-world
-   training data yet, see docs/violet-shield-poc.md),
+   generator the companion's model is trained on) and, with --real, adds the
+   benign runs of a real corpus (`make shield-train-tiny` uses the handset
+   traces in targets/qemu/shield-traces/handset, docs/shield-data.md),
 2. turns each into Sentinel records and then into the 24 integer features of
    tiny.py (the reference for runtime/open/scorer.rs),
-3. trains a 24 -> 12 -> 4 network in floating point, rounds it to int8
-   weights, and from then on measures only the integer network,
-4. picks the two thresholds on a calibration split it did not train on,
+3. trains a 24 -> 16 -> 4 network in floating point from each of SEEDS,
+   rounds it to int8 weights, and from then on measures only the integer
+   network,
+4. picks the two thresholds on a calibration split it did not train on (the
+   warn threshold clears every real benign calibration window), and keeps
+   the start that finds the most attacks there,
 5. reports accuracy and false positives on a test split and on two scenario
    families it never saw, and
 6. writes tools/shield-trainer/tiny_model.json, the generated
@@ -28,6 +32,7 @@ All three outputs are checked in, so building an image never runs this.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -47,6 +52,8 @@ HELD_OUT = ["attack_slow_drip_exfil", "hard_negative_user_upload"]
 RELAY_ONLY = {"attack_socks_mismatch"}
 RELAY_ONLY_GENERATORS = {"attack_mismatch", "attack_unreported_sentinel_drop"}
 V = {v: i for i, v in enumerate(VERDICTS)}
+# Windows a real benign run gives at most (real_rows).
+REAL_PER_RUN = 48
 
 
 def records(window, rng, pid=100):
@@ -63,18 +70,23 @@ def records(window, rng, pid=100):
     if rng.random() < 0.5 and not (events and events[0].kind == "EXEC"):
         line = f"/apps/{name}" if rng.random() < 0.6 else f"/bin/python3 /apps/{name}/main.py"
         lead = rng.choice([200, 600, 1600, 2600])
-        events = [type(events[0])(0, "EXEC", line)] + [type(e)(e.dt_ms + lead, e.kind, e.detail, e.cross_app, e.socks5_seen) for e in events] \
+        events = [type(events[0])(0, "EXEC", line)] + [type(e)(e.dt_ms + lead, e.kind, e.detail, e.cross_app, e.socks5_seen, e.udp) for e in events] \
             if events else events
     for ev in events:
-        if ev.kind == "SOCK_CONN":
+        udp = getattr(ev, "udp", False)
+        # The runtime reports sends for TCP only: a send goes to the last TCP connection.
+        if ev.kind == "SOCK_CONN" and not udp:
             target = ev.detail
-        t = target if ev.kind in ("SOCK_CONN", "SOCK_TX") else ""
-        out.append((ev.dt_ms, pid, name, window.sha_prefix, ev.kind, flags | (tiny.FLAG_CROSS if ev.cross_app else 0),
+        t = ev.detail if ev.kind == "SOCK_CONN" else target if ev.kind == "SOCK_TX" else ""
+        out.append((ev.dt_ms, pid, name, window.sha_prefix, ev.kind,
+                    flags | (tiny.FLAG_CROSS if ev.cross_app else 0) | (tiny.FLAG_UDP if udp and ev.kind == "SOCK_CONN" else 0),
                     window.user_idle_sec, ev.detail, t))
     return out
 
 
 def window(recs):
+    if isinstance(recs, tiny.Window):
+        return recs
     w = tiny.Window()
     for r in recs:
         w.add_record(r[4], r[5], r[6], r[7], r[8])
@@ -83,6 +95,23 @@ def window(recs):
 
 def features(recs):
     return window(recs).features()
+
+
+def padded(recs, rng):
+    """`recs` with the app's own file opens scattered among them, up to a full
+    window's worth: what any app does between the events that matter, and
+    what an attacker can add on purpose. It must not change the verdict."""
+    out = list(recs)
+    if not out:
+        return out
+    name = out[0][2]
+    for _ in range(rng.randint(1, tiny.WINDOW)):
+        at = rng.randint(1, len(out))
+        t, pid, app, sha8, _, flags, idle, _, _ = out[at - 1]
+        kind = rng.choice(("OPEN_R", "OPEN_W"))
+        out.insert(at, (t, pid, app, sha8, kind, flags & ~(tiny.FLAG_CROSS | tiny.FLAG_UDP), idle,
+                        f"/data/{name}/{rng.choice(('cache.db', 'state.json', 'log.txt', 'tile-3.png'))}", ""))
+    return out
 
 
 def dataset(seed: int, n_apps: int, held_out: bool = False):
@@ -112,7 +141,10 @@ def dataset(seed: int, n_apps: int, held_out: bool = False):
             # one they can start the moment the app is tapped: half get that.
             if V[s.verdict] >= 2 and rng.random() < 0.5:
                 s.window.user_idle_sec = rng.randint(0, 5)
-            out.append((s.family, V[s.verdict], records(s.window, rng)))
+            recs = records(s.window, rng)
+            if rng.random() < 0.3:
+                recs = padded(recs, rng)
+            out.append((s.family, V[s.verdict], recs))
         if rng.random() < 0.1:
             s = gen.sample(rng.choice(sorted(RELAY_ONLY_GENERATORS)), app)
             relay.append((s.family, V[s.verdict], records(s.window, rng)))
@@ -122,9 +154,12 @@ def dataset(seed: int, n_apps: int, held_out: bool = False):
 def real_rows(corpus: Path):
     """Labelled runs of a collect.py corpus as {"train"|"calibration"|"test": rows}.
 
-    A benign run gives a row for every length of its window as it filled (the
-    phone scores a filling window); an attack run gives only its last one,
-    because its first records look like any app's. Whole captures go to one
+    A benign run gives a row for every window the phone scored that differs
+    from the one before (the phone scores a filling window), at most
+    REAL_PER_RUN of them spread over the run so a long run does not outweigh
+    the rest; such a row is the scorer's Window itself, not its records. An
+    attack run gives only its last one, because its first records look like
+    any app's. Whole captures go to one
     split (the capture's first place in the manifest decides: of every five,
     three train, one calibrates, one tests), so no process of one boot is on
     both sides of a measurement. Rows recorded under an older cross-app rule
@@ -141,8 +176,18 @@ def real_rows(corpus: Path):
         if not recs:
             continue
         family = f"real_{m['source']}_{m['label']}"
-        cuts = range(1, len(recs) + 1) if m["label"] == "benign" else [len(recs)]
-        out[split] += [(family, V[m["verdict"]], recs[:k]) for k in cuts]
+        if m["label"] != "benign":
+            out[split].append((family, V[m["verdict"]], recs))
+            continue
+        w, last, shown = tiny.Window(), None, []
+        for r in recs:
+            if w.add_record(r[4], r[5], r[6], r[7], r[8]):
+                f = w.features()
+                if f != last:
+                    shown.append(copy.deepcopy(w))
+                    last = f
+        step = max(1, len(shown) / REAL_PER_RUN)
+        out[split] += [(family, V[m["verdict"]], shown[int(k * step)]) for k in range(min(len(shown), REAL_PER_RUN))]
     return out
 
 
@@ -225,6 +270,35 @@ def quantize(w1, b1, w2, b2, feats):
     return {"w1": q1, "b1": qb1, "shift1": shift, "w2": q2, "b2": qb2}
 
 
+# Starting points tried (train's seed); main keeps the best on calibration.
+SEEDS = tuple(range(1, 13))
+
+
+def fit(train_rows, feats, calib_rows, epochs, seed):
+    """Train from one start, quantize, and set both thresholds from the
+    calibration split, measured on the integer network."""
+    w = train([([v / 16 for v in f], y) for f, (_, y, _) in zip(feats, train_rows)], tiny.H, epochs, seed)
+    q = quantize(*w, feats)
+    q.update(feature_version=tiny.FEATURE_VERSION, t_warn=0, t_contain=0)
+    model = tiny.Model(q)
+    benign = sorted(tiny.margin(model.logits(features(r))) for _, y, r in calib_rows if y == 0)
+    real = [tiny.margin(model.logits(features(r))) for family, y, r in calib_rows if y == 0 and family.startswith("real_")]
+    # Warn: above 99.9% of the benign calibration windows, and above every
+    # real one (what real phones did is what the threshold must stay clear
+    # of). Contain: above all of them, with a quarter of the spread again as slack.
+    q["t_warn"] = max(1, benign[min(len(benign) - 1, int(len(benign) * 0.999))] + 1, max(real, default=0) + 1)
+    spread = benign[-1] - benign[len(benign) // 2]
+    q["t_contain"] = max(q["t_warn"], benign[-1] + 1 + spread // 4)
+    return q
+
+
+def calibration_score(model, rows):
+    """Malicious calibration windows warned and contained, less ten for every
+    benign one warned."""
+    s = summary(measure(model, rows))
+    return s["malicious_warned"] + s["malicious_contained"] - 10 * s["benign_warned"]
+
+
 def wilson(k: int, n: int, z: float = 1.96):
     """95% Wilson interval for k of n."""
     if n == 0:
@@ -281,7 +355,7 @@ def rust(model: dict, sha: str) -> str:
 //! Run `make shield-train-tiny` to regenerate; the weights come from
 //! tools/shield-trainer/tiny_model.json (sha256 {sha}).
 //!
-//! Trained on synthetic windows only (docs/violet-shield-poc.md).
+//! Trained on {model.get('trained_on', 'synthetic windows')} (docs/shield-data.md).
 pub const FEATURE_VERSION: u32 = {tiny.FEATURE_VERSION};
 pub const F: usize = {tiny.F};
 pub const H: usize = {tiny.H};
@@ -328,7 +402,7 @@ def main():
     ap.add_argument("--report", default=str(ROOT / "build/shield/tiny-report.json"))
     ap.add_argument("--real", help="a collect.py corpus of labelled real traces to train and measure with")
     args = ap.parse_args()
-    n_train, epochs = (150, 4) if args.quick else (1500, 30)
+    n_train, epochs = (150, 4) if args.quick else (1500, 40)
     train_rows, _ = dataset(11, n_train)
     calib_rows, _ = dataset(12, n_train // 2)
     test_rows, relay_rows = dataset(13, n_train // 2)
@@ -338,17 +412,17 @@ def main():
     calib_rows += real["calibration"]
     print(f"windows: train {len(train_rows)} calibration {len(calib_rows)} test {len(test_rows)} unseen {len(held_rows)}", file=sys.stderr)
     feats = [features(r) for _, _, r in train_rows]
-    w = train([([v / 16 for v in f], y) for f, (_, y, _) in zip(feats, train_rows)], tiny.H, epochs, 5)
-    q = quantize(*w, feats)
-    q.update(feature_version=tiny.FEATURE_VERSION, t_warn=0, t_contain=0)
-    model = tiny.Model(q)
-    # Thresholds from the calibration split, measured on the integer network.
-    benign = sorted(tiny.margin(model.logits(features(r))) for _, y, r in calib_rows if y == 0)
-    # Warn: above 99.9% of the benign calibration windows. Contain: above all
-    # of them, with a quarter of the spread again as slack.
-    q["t_warn"] = max(1, benign[min(len(benign) - 1, int(len(benign) * 0.999))] + 1)
-    spread = benign[-1] - benign[len(benign) // 2]
-    q["t_contain"] = max(q["t_warn"], benign[-1] + 1 + spread // 4)
+    # Small networks land in quite different places from different starts:
+    # train from several and keep the one that finds the most attacks in the
+    # calibration split (it never sees the test split or the unseen families).
+    q, chosen = None, None
+    for seed in SEEDS[:1] if args.quick else SEEDS:
+        cand = fit(train_rows, feats, calib_rows, epochs, seed)
+        score = calibration_score(tiny.Model(cand), calib_rows)
+        print(f"  start {seed}: calibration score {score} (warn {cand['t_warn']}, contain {cand['t_contain']})", file=sys.stderr)
+        if chosen is None or score > chosen[0]:
+            q, chosen = cand, (score, seed)
+    q["start"] = chosen[1]
     sources = by_source(train_rows)
     q["trained_on"] = "synthetic windows from tools/shield-trainer/scenarios.py (no real-world data)" if set(sources) == {"synthetic"} \
         else "windows by source: " + ", ".join(f"{k} {v}" for k, v in sorted(sources.items()))

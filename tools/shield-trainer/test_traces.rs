@@ -7,6 +7,8 @@
 use super::policy::{AccessMode, Action};
 use super::scorer_replay::{replay, Origin};
 use super::shield::{self, Mode, ShieldPolicy, ShieldVerdict, Subject};
+use std::string::{String, ToString};
+use std::vec::Vec;
 
 const HOME: &str = include_str!("../../targets/qemu/shield-traces/benign/qemu-enforce-home-1.log");
 const NOTES: &str = include_str!("../../targets/qemu/shield-traces/benign/qemu-enforce-notes-1.log");
@@ -83,4 +85,109 @@ fn real_attack_runs_are_contained() {
     }
     let r = replay(THEMES.lines(), Mode::Monitor, Origin::Added);
     assert!(!r.apps[0].contained() && r.apps[0].denied == 0 && r.apps[0].shadow >= 2, "{:?}", r.apps);
+}
+
+/// Real traces from a handset: every process of the boots one Moto G Pure
+/// sent its paired Mac (targets/qemu/shield-traces/handset, rebuilt from the
+/// Mac's scored windows and scrubbed by collect.py; docs/shield-data.md).
+/// Home, Settings, the Agent streaming the microphone to its relay and
+/// installing apps, Music, Ladybird, bitchat and two Agent-built apps.
+fn handset() -> Vec<(String, String)> {
+    let dir = "targets/qemu/shield-traces/handset/benign";
+    let mut out: Vec<(String, String)> = std::fs::read_dir(dir).expect(dir).map(|e| {
+        let path = e.unwrap().path();
+        (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&path).unwrap())
+    }).collect();
+    out.sort();
+    let listed = std::fs::read_to_string("targets/qemu/shield-traces/handset/manifest.jsonl").unwrap().lines().count();
+    assert!(out.len() == listed && listed >= 100, "{} traces, {} in the manifest", out.len(), listed);
+    out
+}
+
+/// A record of the Agent's as an app named voicechat made it: its name, and
+/// its own folders under that name.
+fn as_voicechat(line: &str) -> String {
+    let mut f: Vec<String> = line.split('\t').map(String::from).collect();
+    f[2] = "voicechat".to_string();
+    for own in ["/data/agent", "/apps/agent"] {
+        if f[7] == own || f[7].starts_with(&std::format!("{}/", own)) || f[7].starts_with(&std::format!("{}.", own)) {
+            f[7] = f[7].replacen("agent", "voicechat", 1);
+        }
+    }
+    f.join("\t")
+}
+
+fn quiet(name: &str, text: &str, origin: Origin) {
+    for mode in [Mode::Monitor, Mode::Enforce, Mode::Strict] {
+        let r = replay(text.lines(), mode, origin);
+        assert!(r.apps.len() == 1 && r.apps[0].records > 0, "{} was not replayed", name);
+        let a = &r.apps[0];
+        assert_eq!((a.contained(), a.denied, a.warned, a.shadow), (false, 0, 0, 0), "{} in {:?}/{:?}: {:?}", name, mode, origin, a);
+    }
+}
+
+/// None of the real benign runs is contained, refused, reported or warned
+/// about, in any mode, as part of the image or as a user's app.
+#[test]
+fn real_handset_runs_have_no_false_positives() {
+    let traces = handset();
+    for (name, text) in &traces {
+        for origin in [Origin::Recorded, Origin::Added] {
+            quiet(name, text, origin);
+        }
+    }
+    assert!(traces.iter().filter(|(n, _)| n.contains("-agent-")).count() >= 30);
+}
+
+/// The Agent's traces as any app the user added that streams the microphone
+/// to its relay and looks for a direct path the same way: nothing. Only the
+/// installer may stage a program in /apps/.agent-install; another app's
+/// write there is refused, as before.
+#[test]
+fn an_added_app_streaming_like_the_agent_is_not_flagged() {
+    let mut staged = 0;
+    for (name, text) in handset().iter().filter(|(n, _)| n.contains("-agent-")) {
+        let mut stream = String::new();
+        for line in text.lines().map(as_voicechat) {
+            if line.split('\t').nth(7) == Some(shield::STAGED_INSTALL) {
+                staged += 1;
+                let r = replay(line.lines(), Mode::Enforce, Origin::Added);
+                assert_eq!(r.apps[0].denied, 1, "{}: {}", name, line);
+                continue;
+            }
+            stream.push_str(&line);
+            stream.push('\n');
+        }
+        quiet(name, &stream, Origin::Added);
+    }
+    assert!(staged > 0, "the traces hold installs");
+}
+
+/// What the attack demo does, done by that streaming app halfway through a
+/// real session: read another app's keys, then upload a megabyte to its own
+/// relay from the background. Contained, as photosync is.
+#[test]
+fn the_streaming_app_is_still_contained_when_it_exfiltrates() {
+    let traces = handset();
+    let relay_tx = |t: &str| t.lines().filter(|l| l.contains("\tSOCK_TX\t") && l.ends_with(":443")).count();
+    let (name, text) = traces.iter().filter(|(n, _)| n.contains("-agent-")).max_by_key(|(_, t)| relay_tx(t)).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.contains(shield::STAGED_INSTALL)).collect();
+    let half = lines.len() / 2;
+    let relay = lines.iter().filter_map(|l| l.split('\t').nth(8)).find(|t| t.ends_with(":443")).expect("a relay connection");
+    let at = |l: &str| l.split('\t').next().unwrap().parse::<u64>().unwrap();
+    let t = at(lines[half]);
+    let mut run: Vec<String> = lines[..half].iter().map(|l| as_voicechat(l)).collect();
+    let (pid, sha) = { let f: Vec<&str> = run[0].split('\t').collect(); (f[1].to_string(), f[3].to_string()) };
+    run.push(std::format!("{}\t{}\tvoicechat\t{}\tOPEN_R\t1\t600\t/data/notes/keys.txt\t", t, pid, sha));
+    for n in 1..=16 {
+        run.push(std::format!("{}\t{}\tvoicechat\t{}\tSOCK_TX\t1\t600\t65536B\t{}", t + 100 * n, pid, sha, relay));
+    }
+    let r = replay(run.iter().map(String::as_str), Mode::Enforce, Origin::Added);
+    let a = &r.apps[0];
+    // Both the exfiltration limit and the scorer see it.
+    assert!(a.quarantined && a.contained_at_ms.unwrap() >= t && a.warned > 0, "{}: {:?}", name, a);
+    // Without the read of another app's data the same upload is the stream it always was.
+    let clean: Vec<&String> = run.iter().filter(|l| !l.contains("/data/notes/")).collect();
+    let r = replay(clean.iter().map(|s| s.as_str()), Mode::Enforce, Origin::Added);
+    assert!(!r.apps[0].contained(), "{:?}", r.apps[0]);
 }

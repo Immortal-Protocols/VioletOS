@@ -3,7 +3,7 @@
 //!
 //! For every process it keeps 16 recent security events the Open Runtime
 //! recorded (shield.rs), turns them into 24 small integers, and runs a
-//! 24 -> 12 -> 4 integer network over them. When a window is full, plain
+//! 24 -> 16 -> 4 integer network over them. When a window is full, plain
 //! opens of the app's own files go first, so an app cannot push the events
 //! that matter out with filler; and a few facts (`Facts`) are kept for as
 //! long as the process is watched, whatever leaves the window. The weights and both thresholds
@@ -11,8 +11,9 @@
 //! and checked in; tools/shield-trainer/tiny.py is the reference this file
 //! must match bit for bit (`make test-unit` replays its fixtures).
 //!
-//! The network was trained on synthetic windows only, so its word alone
-//! never contains an app. `decide` asks for a second, deterministic sign
+//! The network was trained mostly on synthetic windows, with the benign runs
+//! of one handset (docs/shield-data.md), so its word alone never contains an
+//! app. `decide` asks for a second, deterministic sign
 //! (`corroborated`), and the program must be one the phone may contain
 //! (`ShieldPolicy::eligible`). Otherwise the most it does is warn.
 //!
@@ -217,9 +218,11 @@ impl Window {
     }
 
     /// Add an event; a send to the destination of the send before it adds to
-    /// that one. A full window gives up its oldest plain open; if it holds
-    /// none, a new plain open is not kept, and anything else replaces the
-    /// oldest event.
+    /// that one, also when only plain opens lie between: filler neither
+    /// pushes evidence out nor makes more of it (a stream of sends with the
+    /// app's own file writes in between is one send, not many small ones). A
+    /// full window gives up its oldest plain open; if it holds none, a new
+    /// plain open is not kept, and anything else replaces the oldest event.
     pub fn add(&mut self, ev: Ev, idle_s: u32) {
         self.flags = ev.flags;
         self.idle_s = idle_s;
@@ -234,11 +237,14 @@ impl Window {
             self.facts.tx_after = self.facts.tx_after.saturating_add(ev.bytes);
         }
         let mut n = self.len as usize;
-        if ev.kind == TX && n > 0 && self.events[n - 1].kind == TX && self.events[n - 1].dest == ev.dest {
-            let last = &mut self.events[n - 1];
-            last.bytes = last.bytes.saturating_add(ev.bytes);
-            last.flags = ev.flags;
-            return;
+        if ev.kind == TX {
+            if let Some(last) = self.events[..n].iter_mut().rev().find(|e| !e.plain()) {
+                if last.kind == TX && last.dest == ev.dest {
+                    last.bytes = last.bytes.saturating_add(ev.bytes);
+                    last.flags = ev.flags;
+                    return;
+                }
+            }
         }
         if n == WINDOW {
             let out = match self.events.iter().position(Ev::plain) {
@@ -431,7 +437,7 @@ impl Enforcer for ShieldPolicy {
     }
 }
 
-/// "quarantine v=2 m=17 model=55fedf7e": the LocalScore record's text.
+/// "quarantine v=2 m=17 model=b569bb45": the LocalScore record's text.
 /// (Written out by hand: the Sentinel carries no formatting code.)
 pub fn score_text(action: u8, verdict: u8, margin: i32) -> alloc::string::String {
     let mut s = alloc::string::String::from(["", "warn", "quarantine", "freeze"][(action as usize).min(3)]);

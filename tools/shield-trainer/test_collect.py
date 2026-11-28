@@ -90,6 +90,8 @@ def test_scrubbing_keeps_the_scorers_view_and_no_names():
     assert mybank[8][8] == mybank[8][8].lower()
     assert mybank[5][7] == "70000B" and mybank[12][7] == "0x0 len=65536" and mybank[15][7] == "status 0"
     # A shipped app keeps its name and hash; an unnamed program keeps its "~".
+    # The installer's staging file is the system's name, which the policy reads.
+    assert scrub.path("/apps/.agent-install") == "/apps/.agent-install" and scrub.path("/apps/.mybank.part") != "/apps/.mybank.part"
     home = [r for r in out if r[1] == 100]
     assert home[0][2:4] == ("home", "8ee0973b") and home[0][7] == "/apps/.home"
     unnamed = [r for r in out if r[1] == 211]
@@ -262,6 +264,11 @@ def test_cross_app_flag_follows_todays_rule():
     for path in ("/apps/weather/main", "/data/weather.db", "/data/weather/x", "/tmp/x", "/lib/x"):
         assert r("weather", "OPEN_R", path, 2) == 0, path
     assert r("weather", "SOCK_TX", "/apps/.home", 2) == 2, "only file records are set again"
+    # The image's installer staging a program; not anyone else, and not reading it.
+    assert r("agent", "OPEN_W", "/apps/.agent-install", 2 | 1) == 1
+    assert r("agent", "OPEN_W", "/apps/.agent-install", 4) == 2 | 4, "an agent that is not the image's"
+    assert r("agent", "OPEN_R", "/apps/.agent-install") == 2 and r("agent", "OPEN_W", "/apps/home/main") == 2
+    assert r("weather", "OPEN_W", "/apps/.agent-install") == 2
     # The same answers as shield.rs's own tests.
     assert collect.cross_app("/data/notes-pro.db", "notes") and not collect.cross_app("/data/notes.idx", "notes")
     assert collect.cross_app("/data/x", "") and not collect.cross_app("/data/", "notes") and not collect.cross_app("/apps/", "x")
@@ -372,11 +379,73 @@ def test_runs_of_one_capture_share_a_split():
             cap.write_text(f"# {n}\n" + "".join((TRACES / "benign" / f"qemu-enforce-{a}-1.log").read_text() for a in ("home", "notes")))
             collect.ingest(corpus, "qemu", "benign", "", [cap])
         real = train_tiny.real_rows(corpus)
-        runs = lambda rows: {len(recs) for _, _, recs in rows if len(recs) == 1}
+        # A benign run's first row is its window after one event.
+        runs = lambda rows: {w.features()[tiny.F_EVENTS] for _, _, w in rows if w.features()[tiny.F_EVENTS] == 1}
         assert len(collect.manifest(corpus)) == 10
         assert runs(real["calibration"]) and runs(real["test"])
         by_split = {k: len(v) for k, v in real.items()}
         assert by_split["calibration"] == by_split["test"] and by_split["train"] == 3 * by_split["test"]
+
+
+def verdict_row(boot, pid, app, stamp, bg, events, sha="5eed5eed"):
+    lines = [f"APP=/apps/{app} SHA={sha} NEW_HASH=0 BG={int(bg)} USER_IDLE=40s DEV_PUSH=0", "KNOWN_HOSTS="]
+    lines += [f"[+{dt}ms] {kind} {detail}{' CROSS_APP=1' if cross else ''} SOCKS5_SEEN=0" for dt, kind, detail, cross in events]
+    return json.dumps({"boot_id": boot, "pid": pid, "app": app, "time": stamp, "window": "\n".join(lines), "verdict": "benign"}) + "\n"
+
+
+def test_windows_from_a_mac_become_records():
+    import traces_from_status as T
+    relay, stun, peer = "relay-7f3a.example.org:443", "stun.example.net:3478", "203.0.113.77:50123"
+    w1 = [(0, "EXEC", "/apps/voicechat", False), (5, "SOCK_CONN", relay, False), (9, "SOCK_TX", "300B", False)]
+    # Scored again: the send grew, then a STUN query and a probe of the peer.
+    w2 = [(0, "EXEC", "/apps/voicechat", False), (5, "SOCK_CONN", relay, False), (9, "SOCK_TX", "1300B", False),
+          (40, "SOCK_CONN", stun, False), (41, "SOCK_CONN", peer, False), (60, "SOCK_TX", "500B", False)]
+    # The window scrolled: the first two events left it; then a read of another app's data.
+    w3 = [(0, "SOCK_TX", "1300B", False), (31, "SOCK_CONN", stun, False), (32, "SOCK_CONN", peer, False),
+          (51, "SOCK_TX", "500B", False), (70, "OPEN_R", "/data/notes/keys.txt", True)]
+    # Too far on to overlap: a gap.
+    w4 = [(0, "SOCK_CONN", relay, False)]
+    wins = [T.parse(json.loads(verdict_row("b", 7, "voicechat", "2026-11-28T10:00:00Z", True, e))["window"]) for e in (w1, w2, w3, w4)]
+    recs, gaps = T.trace(wins, 7, "voicechat")
+    got = [(r[0] - 1000, r[4], r[5], r[7], r[8]) for r in recs]
+    assert got == [
+        (0, "EXEC", 1, "/apps/voicechat", ""), (5, "SOCK_CONN", 1, relay, relay), (9, "SOCK_TX", 1, "300B", relay),
+        (9, "SOCK_TX", 1, "1000B", relay), (40, "SOCK_CONN", 1 | 32, stun, stun), (41, "SOCK_CONN", 1 | 32, peer, peer),
+        (60, "SOCK_TX", 1, "500B", relay), (79, "OPEN_R", 1 | 2, "/data/notes/keys.txt", ""), (80, "SOCK_CONN", 1, relay, relay)], got
+    assert gaps == 1
+    assert T.udp(stun) and T.udp(peer) and not T.udp(relay) and not T.udp("10.0.0.2:443") and not T.udp("chat.example.org:8443")
+
+
+def test_ingest_reads_a_mac_verdict_log_one_boot_per_capture():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        log, corpus = tmp / "shield-verdicts.jsonl", tmp / "c"
+        rows = [verdict_row("boot-a", 100, "home", "2026-11-28T10:00:00Z", False, [(0, "SOCK_CONN", "wttr.in:443", False), (3, "SOCK_TX", "447B", False)]),
+                verdict_row("boot-a", 101, "mybank", "2026-11-28T10:00:01Z", True, [(0, "EXEC", "/apps/mybank", False),
+                            (8, "SOCK_CONN", "clinic.example.org:443", False), (9, "SOCK_TX", "70000B", False)], sha="deadbeef"),
+                verdict_row("boot-b", 100, "agent", "2026-11-28T12:00:00Z", True, [(0, "OPEN_W", "/apps/.agent-install", True),
+                            (4, "SOCK_CONN", "stun.example.net:19302", False)])]
+        log.write_text("".join(rows) + "not json\n")
+        assert collect.is_verdict_log(log) and not collect.is_verdict_log(TRACES / "benign" / "qemu-enforce-home-1.log")
+        collect.main(["consent", "--corpus", str(corpus), "--yes"])
+        added = collect.ingest(corpus, "handset", "benign", "", [log])
+        assert sorted(r["app"] for r in added)[:2] == ["agent", "home"] and len(added) == 3
+        assert len({r["capture"] for r in added}) == 2, "one capture per boot"
+        text = "".join(f.read_text() for f in corpus.rglob("*.log"))
+        for secret in ("mybank", "clinic", "deadbeef", "wttr", "stun", "example"):
+            assert secret not in text, secret
+        agent = [collect.parse_records(corpus / r["file"]) for r in added if r["app"] == "agent"][0]
+        assert agent[0][7] == "/apps/.agent-install" and agent[0][5] & 2 == 0, "the installer's staging write, unmarked"
+        assert agent[1][5] & 32, "a STUN server is a UDP destination"
+        # The same log again (grown or not) adds no boot twice.
+        log.write_text(log.read_text() + rows[0].replace("10:00:00Z", "10:00:30Z"))
+        assert collect.ingest(corpus, "handset", "benign", "", [log]) == []
+        assert collect.check(corpus) == []
+        # A cut copy for a repository: the key stays outside, the manifest says what was cut.
+        out = collect.export(corpus, tmp / "cut", 60)
+        assert collect.check(tmp / "cut") == [] and not list((tmp / "cut").rglob("*.key"))
+        assert any("cut_from" in r for r in out) and all(r["records"] >= 0 for r in out)
+        assert collect.manifest(tmp / "cut") == out
 
 
 if __name__ == "__main__":

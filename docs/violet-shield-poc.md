@@ -2,7 +2,7 @@
 
 Violet Shield has two halves. The phone enforces a small set of rules by itself, with nothing linked: built-in rules that refuse writes to other apps' programs and to system files, rate limits and a quarantine for background apps, and a small on-device scorer. That half is described first, under [What the phone enforces by itself](#what-the-phone-enforces-by-itself). The second half is the companion: VioletOS sends security telemetry to [Violet Agent on the Mac](../companion/mac/README.md), where deterministic checks and the optional EmbeddingGemma 2 model score the activity and sign warnings that Home shows. [Violet Relay on iPhone](../companion/ios/README.md) provides Phone Internet over cellular.
 
-Every model here, on the phone and on the Mac, is trained on synthetic data from one scenario generator. No real-world attack or usage data exists yet. The numbers below say how the code behaves on that data and on a handful of recorded demo traces, not how it would do in the field.
+Every model here is trained on synthetic data from one scenario generator; the phone's small scorer is also trained and calibrated on the benign runs of one handset over two days ([Shield data](shield-data.md)). No real-world attack data exists. The numbers below say how the code behaves on that data and on a few recorded traces, not how it would do in the field.
 
 ## Try it
 
@@ -67,7 +67,7 @@ The constants are hand-picked, not measured on real traffic. An app in front is 
 
 **Who can be contained.** Built-in rules apply to everyone. Rate limits and the scorer contain only programs that are not part of the verified boot image. "Part of the image" means a program inside `/apps` whose file came with the boot image and was not written since. Nothing started from outside `/apps` is exempt, because files a package adds to `/bin` or `/lib` after boot look like the image's to the file system. Image apps that trip them are reported (`over-limit N`), because the one real false positive so far was Home. In `strict` mode image apps can be contained too, except Home, Settings and the Agent.
 
-**The on-device scorer** (id 8). A 24-feature, 24 to 12 to 4 integer network (about 400 bytes of int8 weights) over 16 recent events of each process, at most two windows per 100 ms, taking turns so a busy process cannot keep another's window from being scored. When a window is full, plain opens of the app's own files leave first, so filler cannot push the events that matter out; and three facts are kept about a process whatever leaves its window (it read another app's files, it tried to write a program or system file, bytes sent since that read). It is not the EmbeddingGemma model, which is 275 MB and cannot run on the handset; it is a separate small model trained by [train_tiny.py](../tools/shield-trainer/train_tiny.py) on the same synthetic generator, with the weights and both thresholds generated into the checked-in [scorer_model.rs](../runtime/open/scorer_model.rs). [tiny.py](../tools/shield-trainer/tiny.py) is the reference; the Rust scorer reproduces its features, logits and decisions exactly on 120 fixture windows, and a test fails if the generated file is edited by hand.
+**The on-device scorer** (id 8). A 24-feature, 24 to 16 to 4 integer network (about 450 bytes of int8 weights) over 16 recent events of each process, at most two windows per 100 ms, taking turns so a busy process cannot keep another's window from being scored. When a window is full, plain opens of the app's own files leave first, so filler cannot push the events that matter out; a send adds to the last send to the same place even with such opens between, so filler cannot make many small sends out of one stream either; and three facts are kept about a process whatever leaves its window (it read another app's files, it tried to write a program or system file, bytes sent since that read). It is not the EmbeddingGemma model, which is 275 MB and cannot run on the handset; it is a separate small model trained by [train_tiny.py](../tools/shield-trainer/train_tiny.py) on the same synthetic generator and the handset corpus, with the weights and both thresholds generated into the checked-in [scorer_model.rs](../runtime/open/scorer_model.rs). [tiny.py](../tools/shield-trainer/tiny.py) is the reference; the Rust scorer reproduces its features, logits and decisions exactly on 120 fixture windows, and a test fails if the generated file is edited by hand.
 
 What a score does:
 
@@ -81,16 +81,18 @@ Signed commands: while enforcing, a verified `VSH1` Install, Freeze, Kill or the
 
 ### Measured
 
-On-device scorer, integer network, synthetic windows (`tools/shield-trainer/fixtures/tiny_report.json`, model `55fedf7e`, retrained after the window rules above changed; contain threshold 305):
+On-device scorer, integer network (`tools/shield-trainer/fixtures/tiny_report.json`, model `b569bb45`, after the handset calibration in [Shield data](shield-data.md); warn threshold 193, contain threshold 588):
 
 | Split | Windows | Verdict accuracy | Benign warned | Benign contained | Malicious warned | Malicious contained |
 | --- | --- | --- | --- | --- | --- | --- |
-| Calibration (thresholds chosen here) | 3011 | 97.2% | 0 of 2268 | 0 of 2268 | 524 of 524 | 231 of 524 |
-| Test, families seen in training | 2997 | 97.0% | 0 of 2246 (at most 0.17%) | 0 of 2246 (at most 0.17%) | 492 of 494 | 229 of 494 |
-| Families never trained on | 300 | 96.3% | 11 of 157 (4.0% to 12%) | 0 of 157 (at most 2.4%) | 143 of 143 | 120 of 143 |
+| Calibration (thresholds and the starting point chosen here; synthetic and 403 handset windows) | 3332 | 95.8% | 2 of 2557 | 0 of 2557 | 583 of 583 | 273 of 583 |
+| Test, synthetic families seen in training | 2991 | 96.0% | 0 of 2229 (at most 0.17%) | 0 of 2229 (at most 0.17%) | 552 of 554 | 237 of 554 |
+| Synthetic families never trained on | 300 | 50.3% | 0 of 157 (at most 2.4%) | 0 of 157 (at most 2.4%) | 129 of 143 | 79 of 143 |
+| Handset, boots held out (15 processes) | 207 | 97.6% | 0 of 207 (at most 1.8%) | 0 of 207 | | |
 
-- "Contained" counts every window as if the program were user-added. Containment is lower than warning by design: C2 beacons, W+X maps and typosquats have no second sign and are only warned about (typosquats and "new host" windows are not even warned about: 0 of 132 and 0 of 125).
-- The unseen benign family is a large upload by the user in front. The scorer warns on 7% of those windows (11 of 157). None is contained, because containment needs the background and a cross-app read. This is the scorer's known false-warning shape.
+- "Contained" counts every window as if the program were user-added. Containment is lower than warning by design: C2 beacons, UDP C2, W+X maps and typosquats have no second sign and are only warned about (typosquats and "new host" windows are not even warned about: 0 of 104 and 0 of 104).
+- The unseen families are a large upload by the user in front (no warning now; the model before warned on 11 of 157) and a slow-drip exfiltration, which is warned about on 129 of 143 windows and would be contained on 79 (it was 143 and 120). The exfiltration limit still stops a slow drip from the background whatever the scorer says.
+- Verdict accuracy on the unseen families is low because the upload is mostly called "suspicious", which does nothing on the phone.
 - Relay mismatches (83 windows) are invisible to the phone and stay a companion check.
 
 Recorded traces ([targets/qemu/shield-traces](../targets/qemu/shield-traces), rebuilt from the scored windows of earlier QEMU and Moto demo runs by [traces_from_status.py](../tools/shield-trainer/traces_from_status.py)): 4 benign processes (Home, notes twice, Weather; 18 records) and 4 attack processes (photosync twice, themes twice).
@@ -99,7 +101,9 @@ Recorded traces ([targets/qemu/shield-traces](../targets/qemu/shield-traces), re
 - photosync: quarantined when user-added or in strict mode; reported only (`over-limit`) as recorded, because the demo builds it into the image.
 - themes: the recorded windows end at its W+X map, before its write to `/apps/home`, so the replay only warns. The write itself is covered by a constructed test (refused by rule 1 and, for a containable program, frozen).
 
-Real traces: four more processes (`qemu-enforce-*.log`) are the complete records of one emulator run of the shipped image. `make test-unit` replays them ([test_traces.rs](../tools/shield-trainer/test_traces.rs)): Home and notes get no warning, refusal or containment in any mode; photosync is quarantined as a user's app; both of themes' writes to `/apps/home` are refused and a user's themes is frozen. This run exposed the warning the scorer gave Home on every boot, which is fixed. The pipeline for collecting more, scrubbed and with consent, is in [Shield data](shield-data.md). The model is still trained on synthetic windows only.
+Real traces: four more processes (`qemu-enforce-*.log`) are the complete records of one emulator run of the shipped image. `make test-unit` replays them ([test_traces.rs](../tools/shield-trainer/test_traces.rs)): Home and notes get no warning, refusal or containment in any mode; photosync is quarantined as a user's app; both of themes' writes to `/apps/home` are refused and a user's themes is frozen. This run exposed the warning the scorer gave Home on every boot, which is fixed.
+
+Handset traces: 111 processes from 43 boots of one Moto G Pure, rebuilt from the windows its paired Mac scored and scrubbed ([Shield data](shield-data.md)). The scorer before warned on 16 of them, 14 the Agent streaming its microphone; now none warns, is reported, refused or contained in any mode, as recorded or as a user's app, and the Agent's traces under another app's name get nothing either. A read of another app's data followed by an upload, injected into a real Agent session, is still warned about and quarantined.
 
 `make shield-fp-report` prints the same for any trace files. A defensible false-positive rate needs complete traces from real use; there is no `make shield-capture` yet (`test_shield_enforce.py` saves the complete records of its run to `build/shield/qemu-traces/enforce-last.log`).
 

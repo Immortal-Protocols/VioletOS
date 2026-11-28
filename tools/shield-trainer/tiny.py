@@ -9,7 +9,7 @@ A window is 16 recent events of one process, built from Sentinel records
 (`t_ms pid app sha8 kind flags idle_s detail target`, services/sentinel).
 When it is full, plain opens of the app's own files leave first, and a few
 facts about the process are kept whatever leaves (`Window.facts`).
-From it come 24 small integer features; a 24 -> 12 -> 4 integer network
+From it come 24 small integer features; a 24 -> 16 -> 4 integer network
 turns them into four logits, one per verdict in schema.VERDICTS.
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ MODEL_JSON = HERE / "tiny_model.json"
 
 FEATURE_VERSION = 1
 F = 24
-H = 12
+H = 16
 CLASSES = 4
 WINDOW = 16
 
@@ -128,7 +128,10 @@ class Window:
             self.facts.system_write = True
         if ev.kind == 4 and self.facts.crossed:
             self.facts.tx_after = min(0xFFFFFFFF, self.facts.tx_after + ev.bytes)
-        last = self.events[-1] if self.events else None
+        # A send adds to the send before it to the same place, also across
+        # plain opens: filler neither pushes evidence out nor makes more of it
+        # (a stream of sends with the app's own file writes in between is one send).
+        last = next((e for e in reversed(self.events) if not plain(e)), None)
         if ev.kind == 4 and last is not None and last.kind == 4 and last.dest == ev.dest:
             last.bytes = min(0xFFFFFFFF, last.bytes + ev.bytes)
             last.flags = ev.flags
