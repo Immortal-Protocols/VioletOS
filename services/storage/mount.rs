@@ -5,12 +5,15 @@
 //! the device is the one the tests drive.
 //!
 //! The record. Two copies, in sectors `RECORD` and `RECORD + 1` of the
-//! first megabyte (after the flat files of files.rs and the small volume's
-//! header, and unused on a disk whose volume is elsewhere): "the data
+//! first megabyte (after the flat files of files.rs, inside the small
+//! volume's eight header sectors, which the header itself (sectors 0 and 1)
+//! does not use, and unused on a disk whose volume is elsewhere): "the data
 //! volume is at this place", and once the open apps' old files went into
 //! it, "done". It is written before the volume is first formatted, so a
-//! format that was cut short is done again in the same place, and it is
-//! never changed after "done". From then on (extent.rs `decide`):
+//! format that was cut short is done again in the same place. After "done"
+//! it changes only back to "not done", just before an old volume is erased
+//! and made again (below), so that a re-make cut short is a first boot
+//! again and is finished then. From then on (extent.rs `decide`):
 //!   - /data is served from that place only. A boot that cannot reach it
 //!     (a failed read of the claimed userdata, a smaller disk) serves
 //!     nothing: ENODEV, the phone stays locked, nothing is written.
@@ -43,7 +46,12 @@
 //!     The only volumes ever made over something are an earlier build's
 //!     unencrypted one (its header says so; it is erased, never mounted)
 //!     and, on the handset, one whose root key was made just now (nothing
-//!     under the old key can ever be read again).
+//!     under the old key can ever be read again). In this order, each step
+//!     flushed: the record back to "not done", the old slots zeroed, the
+//!     old volume's header and first megabyte zeroed, the new root key
+//!     written, the new volume made, the record "done". A cut anywhere
+//!     leaves either the old volume (and it is erased again) or nothing
+//!     (and it is a first boot), never "DATA LOST".
 //! The installed apps' extent goes through the same volume key's APPS
 //! cipher (`apps`): unreadable, as /data, until the volume is open.
 use super::crypt::{self, PinSecret, RootKey, Throttle, VolumeKey};
@@ -184,22 +192,25 @@ fn parse_root(s: &[u8; 512]) -> Option<RootKey> {
     let key: &[u8; 32] = s[32..64].try_into().unwrap();
     (&s[..ROOT_TAG.len()] == ROOT_TAG && crc32(&s[..508]) == sum && !key.iter().all(|b| *b == key[0])).then(|| RootKey::new(key))
 }
-/// The handset's root key, made from `random` the first time: (key, made now).
-/// Two sectors that hold one byte value throughout are "never made"; any
-/// other content that is not a copy is damage, and nothing is made over it.
+/// The handset's root key, made from `random` the first time: (key, made
+/// now). Two sectors that hold one byte value throughout are "never made";
+/// any other content that is not a copy is damage, and nothing is made over
+/// it. A key found is put back in a copy that differs; a key made now is
+/// not written here: `commit_root` writes it once the old volume (if any)
+/// is erased, so a cut before that makes a new one again.
 pub fn disk_root(d: &mut Disk, random: &[u8; 32]) -> Result<(RootKey, bool), &'static [u8]> {
     let mut copies = [[0u8; 512]; 2];
     for (k, c) in copies.iter_mut().enumerate() {
         *c = d.read(ROOT_SECTOR + k).map_err(|_| b"DATA ROOT READ" as &[u8])?;
     }
     let found = [parse_root(&copies[0]), parse_root(&copies[1])];
-    let (key, made) = match found {
-        [Some(k), _] | [None, Some(k)] => (k, false),
+    let key = match found {
+        [Some(k), _] | [None, Some(k)] => k,
         [None, None] if copies.iter().all(|c| c.iter().all(|b| *b == c[0])) => {
             if random.iter().all(|b| *b == random[0]) {
                 return Err(b"DATA NO ENTROPY");
             }
-            (RootKey::new(random), true)
+            return Ok((RootKey::new(random), true));
         }
         _ => return Err(b"DATA ROOT DAMAGED"),
     };
@@ -210,7 +221,14 @@ pub fn disk_root(d: &mut Disk, random: &[u8; 32]) -> Result<(RootKey, bool), &'s
         }
     }
     crypt::wipe(&mut want);
-    Ok((key, made))
+    Ok((key, false))
+}
+/// Write a root key `disk_root` made: both copies, each flushed.
+pub fn commit_root(d: &mut Disk, key: &RootKey) -> Result<(), &'static [u8]> {
+    let mut want = root_sector(key.expose());
+    let r = (0..2).try_for_each(|k| d.commit(ROOT_SECTOR + k, &mut want.clone()));
+    crypt::wipe(&mut want);
+    r.map_err(|_| b"DATA ROOT WRITE" as &[u8])
 }
 
 /// Where the device root key comes from.
@@ -348,8 +366,11 @@ impl Mount {
             Root::Missing => Err(b"DATA NO ROOT KEY"),
             Root::Given(k) => Ok((RootKey::new(k.expose()), false)),
             Root::OnDisk => {
+                // A key made now is kept once it is on the disk (unlock_lent).
                 let (k, made) = disk_root(d, random)?;
-                self.root = Root::Given(RootKey::new(k.expose()));
+                if !made {
+                    self.root = Root::Given(RootKey::new(k.expose()));
+                }
                 Ok((k, made))
             }
         }
@@ -379,7 +400,7 @@ impl Mount {
                 Err(e) => self.refused(e, &mut keyed, root),
             };
         }
-        let Some((_, fresh)) = self.place else { return closed(self.vfs.diag()) };
+        let Some((p, mut fresh)) = self.place else { return closed(self.vfs.diag()) };
         let mut raw = Extent(at);
         let head = match volume::head(&mut raw) {
             Ok(h) => h,
@@ -391,17 +412,35 @@ impl Mount {
         let key = if head == Head::Plain || (new_root && present) {
             // An earlier build's plaintext volume, or one under a root key
             // that is gone: erased, never mounted, and made again empty.
-            if volume::erase(&mut raw).is_err() || raw.disk().and_then(|d| legacy::erase(d)).is_err() {
+            // First the record goes back to "not done", so a re-make that
+            // is cut short (power, watchdog, a failed write) is a first boot
+            // next time and is simply done again; then the old files'
+            // slots, then the volume (a cut before its header is gone sees
+            // it again and starts over), then a new root key, then the new
+            // volume, and "done" once it is mounted.
+            if !fresh && raw.disk().and_then(|d| write_record(d, p, false)).is_err() {
+                return closed(b"DATA PLACE WRITE");
+            }
+            fresh = true;
+            self.place = Some((p, true));
+            if raw.disk().and_then(|d| legacy::erase(d)).is_err() || volume::erase(&mut raw).is_err() {
                 return closed(b"DATA ERASE");
+            }
+            if let Err(why) = self.keep_root(&mut raw, root, new_root) {
+                return closed(why);
             }
             made = true;
             let mut e: [u8; 48] = random[..48].try_into().unwrap();
             crypt::format(&mut keyed, root, &mut e)
         } else {
             match (head, params) {
-                (_, Ok(p)) => {
-                    if p.pin_set && secret.is_none() {
-                        return answer(proto::LOCKED, Some(p), b"");
+                (_, Ok(kb)) => {
+                    if kb.pin_set && secret.is_none() {
+                        // The delay the stored count asks starts now, as
+                        // the lock screen's does: the first passcode it
+                        // sends after it is not held a second time.
+                        self.throttle.prime(kb.failures, now);
+                        return answer(proto::LOCKED, Some(kb), b"");
                     }
                     crypt::unlock(&mut keyed, root, secret, &mut self.throttle, now)
                 }
@@ -411,6 +450,9 @@ impl Mount {
                 // first boot.
                 (_, Err(crypt::Error::Io)) => return closed(b"DATA KEY READ"),
                 (_, Err(_)) if fresh => {
+                    if let Err(why) = self.keep_root(&mut raw, root, new_root) {
+                        return closed(why);
+                    }
                     made = true;
                     let mut e: [u8; 48] = random[..48].try_into().unwrap();
                     crypt::format(&mut keyed, root, &mut e)
@@ -431,15 +473,24 @@ impl Mount {
         // The old files are in: they never go into another volume.
         // (If this write fails the next boot finds them moved anyway.)
         if fresh {
-            if let (Ok(d), Some((p, _))) = (raw.disk(), self.place) {
+            if let Ok(d) = raw.disk() {
                 let _ = write_record(d, p, true);
             }
-            self.place = self.place.map(|(p, _)| (p, false));
+            self.place = Some((p, false));
         }
         self.key = Some(key);
         let mut a = answer(proto::OPEN, crypt::params(&mut keyed, root).ok(), b"");
         a.info.formatted = made;
         a
+    }
+    /// A root key made this boot goes on the disk before anything is made
+    /// under it; from then on it is the one in use.
+    fn keep_root(&mut self, raw: &mut Extent, root: &RootKey, new_root: bool) -> Result<(), &'static [u8]> {
+        if new_root {
+            commit_root(raw.disk().map_err(|_| b"DATA ROOT WRITE" as &[u8])?, root)?;
+            self.root = Root::Given(RootKey::new(root.expose()));
+        }
+        Ok(())
     }
     /// The answer to a passcode that was not taken.
     fn refused(&mut self, e: crypt::Error, keyed: &mut volume::Part<Extent>, root: &RootKey) -> Answer {

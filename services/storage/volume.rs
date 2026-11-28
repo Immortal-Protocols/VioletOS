@@ -166,17 +166,22 @@ pub fn keyed<D: BlockDev>(raw: D) -> Part<D> {
 pub const ERASE: u64 = 2048;
 
 /// Before a new volume is made over an old one (an earlier build's
-/// plaintext volume, or one whose root key is gone): the header and the
-/// first ERASE sectors become zeros, and that is flushed before anything
-/// new is written. A larger extent's later blocks keep what they held
-/// (file data of the old volume, in the clear for a plaintext one) until
-/// they are reused: overwriting a gibibyte at the eMMC's speed would take
-/// hours. docs/encryption-at-rest.md says so.
+/// plaintext volume, or one whose root key is gone): the header's two
+/// copies and sectors HEADER..ERASE become zeros, and that is flushed
+/// before anything new is written. Sectors 2..HEADER are left as they are:
+/// the volume never uses them, and in the first megabyte's volume they hold
+/// mount.rs's record of where /data is. A larger extent's later blocks keep
+/// what they held (file data of the old volume, in the clear for a
+/// plaintext one) until they are reused: overwriting a gibibyte at the
+/// eMMC's speed would take hours. docs/encryption-at-rest.md says so.
 pub fn erase<D: BlockDev>(raw: &mut D) -> Result<(), &'static [u8]> {
     let end = raw.sectors().min(ERASE);
-    let _ = raw.discard(0, end);
     let zero = [0u8; 8 * 512];
-    let mut at = 0;
+    raw.write(0, &zero[..2 * 512]).map_err(|_| b"DATA ERASE" as &[u8])?;
+    if end > HEADER {
+        let _ = raw.discard(HEADER, end - HEADER);
+    }
+    let mut at = HEADER;
     while at < end {
         let n = (end - at).min(8);
         raw.write(at, &zero[..n as usize * 512]).map_err(|_| b"DATA ERASE" as &[u8])?;

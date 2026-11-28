@@ -152,6 +152,16 @@ impl Throttle {
     pub const fn new() -> Self {
         Throttle { primed: false, not_before: 0 }
     }
+    /// Start the stored count's delay now, if it has not started: the boot
+    /// UNLOCK that finds a passcode set, so the first attempt after it
+    /// waits the delay once, counted from the same moment as the lock
+    /// screen's.
+    pub fn prime(&mut self, failures: u32, now: u64) {
+        if !self.primed {
+            self.primed = true;
+            self.not_before = now.saturating_add(backoff_secs(failures));
+        }
+    }
 }
 
 const FLAG_PIN: u32 = 1;

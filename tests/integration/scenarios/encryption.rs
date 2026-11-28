@@ -99,6 +99,22 @@ fn wrong_passcodes_back_off_in_storage_across_a_reboot() {
 }
 
 #[test]
+fn after_a_reboot_the_back_off_is_waited_once_from_boot() {
+    let mut w = phone();
+    set_passcode(&mut w, "1357");
+    let mut w = w.reboot();
+    for _ in 0..5 {
+        w.enter("0000");
+    }
+    // The lock screen and Storage both count the 30 s from boot (Storage
+    // from the boot's first UNLOCK), so the first passcode after it opens.
+    let mut w = w.reboot();
+    w.advance_secs(31);
+    w.enter("1357");
+    assert!(!w.locked(), "{}", w.log());
+}
+
+#[test]
 fn changing_the_passcode_rewraps_the_key_and_rewrites_no_data() {
     let mut w = phone();
     set_passcode(&mut w, "1357");
