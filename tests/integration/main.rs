@@ -36,6 +36,8 @@ extern crate violet_verify;
 
 pub mod kernel;
 pub mod open;
+/// Radio's handset Wi-Fi station (targets/moto-g-pure) and a software access point.
+pub mod radio;
 pub mod world;
 
 mod scenarios;

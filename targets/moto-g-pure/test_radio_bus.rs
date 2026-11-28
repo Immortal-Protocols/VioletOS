@@ -34,6 +34,17 @@ pub struct Model {
     pub comeback_units: u32,
     /// Model time of each association request.
     pub association_requests: Vec<u32>,
+    pub air: Option<Box<dyn Air>>,
+}
+/// A software access point in place of the model's own answers to
+/// authentication and association (tests/integration/radio/ap.rs): it gets
+/// every management frame the station sends (from the 802.11 header on) and
+/// every EAPOL frame (as Ethernet: destination, source, 888E, body), and
+/// answers with frames to deliver: management frames from their header on,
+/// EAPOL ones as Ethernet.
+pub trait Air {
+    fn management(&mut self, frame: &[u8]) -> Vec<Vec<u8>>;
+    fn eapol(&mut self, ethernet: &[u8]) -> Vec<Vec<u8>>;
 }
 thread_local! {static STATE:RefCell<Model>=RefCell::new(Model::default());}
 pub fn reset() {
@@ -49,7 +60,8 @@ impl Model {
     /// Deliver an 802.11 management frame from the air (RX ring 0, as beacons arrive).
     pub fn receive_management(&mut self, frame: &[u8]) {
         let mut packet = vec![0u8; 16];
-        packet[..4].copy_from_slice(&[(16 + frame.len()) as u8, 0, 1, 224]);
+        packet[..2].copy_from_slice(&((16 + frame.len()) as u16).to_le_bytes());
+        packet[2..4].copy_from_slice(&[1, 224]);
         packet.extend_from_slice(frame);
         self.inject(0, &packet);
     }
@@ -60,6 +72,18 @@ impl Model {
     /// Deliver a received frame with its RX descriptor, as the firmware hands it over.
     pub fn receive_packet(&mut self, packet: &[u8]) {
         self.inject(0, packet);
+    }
+    /// Deliver an EAPOL frame from the air, as the firmware hands one over
+    /// before the link has keys: Ethernet format, not decrypted.
+    pub fn receive_ethernet(&mut self, ethernet: &[u8]) {
+        let mut packet = vec![0u8; 16];
+        packet[..2].copy_from_slice(&((16 + ethernet.len()) as u16).to_le_bytes());
+        packet[3] = 0x40;
+        packet[6] = 0x80;
+        packet[8] = 1;
+        packet[10] = 0x04;
+        packet.extend_from_slice(ethernet);
+        self.inject(0, &packet);
     }
     fn inject(&mut self, r: usize, bytes: &[u8]) {
         let reg = REG + 0x400 + r * 16;
@@ -106,6 +130,16 @@ impl Model {
             }
             if bytes[36] == 2 {
                 self.regs.insert(0x09013140, 6);
+            }
+        } else if bytes[5] == 0xcc && bytes[32] != 0xd0 && self.air.is_some() {
+            let replies = self.air.as_mut().unwrap().management(&bytes[32..]);
+            for frame in replies {
+                self.receive_management(&frame);
+            }
+        } else if bytes[5] == 0x90 && self.air.is_some() && bytes.get(44..46) == Some(&[0x88, 0x8e]) {
+            let replies = self.air.as_mut().unwrap().eapol(&bytes[32..]);
+            for frame in replies {
+                self.receive_ethernet(&frame);
             }
         } else if bytes[5] == 0xcc && bytes[32] == 0xd0 {
             // An action frame to the access point's WTBL entry at the basic rate.

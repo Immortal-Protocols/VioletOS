@@ -1,6 +1,6 @@
 # Host integration tests
 
-`make test-integration` (also the first step of `make test-unit`, so CI runs it). It builds the test binary twice in parallel, with the 4 KiB pages `runtime/open/sys.rs` ships and with 64 KiB pages (`--cfg page64`, the other configuration `procmgr.rs` supports), and runs each (209 and 207 tests, in parallel): about 6 seconds on an Apple Silicon Mac including both compiles, 1.2 seconds per run.
+`make test-integration` (also the first step of `make test-unit`, so CI runs it). It builds the test binary twice in parallel, with the 4 KiB pages `runtime/open/sys.rs` ships and with 64 KiB pages (`--cfg page64`, the other configuration `procmgr.rs` supports), and runs each (246 and 244 tests, in parallel): about 6 seconds on an Apple Silicon Mac including both compiles, 1.2 seconds per run.
 
 These tests replace the QEMU suites that waves 1 and 2 of the security work added. [docs/test-map.md](../../docs/test-map.md) says where each of their assertions went.
 
@@ -19,6 +19,8 @@ The **shipped sources**, pulled in by `#[path]` and compiled unchanged for this 
 | The supervisor's own entry to it, `ota_verify` (built as the image builds it, not as a test, with `VIOLET_SYSTEM_VERSION=4` as its floor) | [system/package-manager/verify.rs](../../system/package-manager/verify.rs) |
 | What a restart keeps of `/data` (`writeback::key`: everything under `/data`, nested folders included, but not `*.ota-staging`) | [services/storage/writeback.rs](../../services/storage/writeback.rs) |
 | Home's, Settings' and the Agent's manifests | `apps/open/*/manifest.txt` |
+| The Open Runtime's Wi-Fi commands and auto-connector (`wifi`) | [runtime/open/wifi.rs](../../runtime/open/wifi.rs) |
+| Radio's handset Wi-Fi station: the scan, station frames, driver, frame protection, SAE, EAP with its BearSSL TLS client, the credential record and join.rs, against the firmware's register model (`test_radio_bus.rs`) | [targets/moto-g-pure](../../targets/moto-g-pure) (list: [radio/mod.rs](radio/mod.rs)) |
 
 Compiling those modules with `--test` also runs the unit tests inside them, which is why `make test-unit` no longer builds `inflate.rs`, `slots.rs`, `names.rs`, `loopback.rs`, `sockaddr.rs`, `sntp.rs` and `lifecycle.rs` one by one.
 
@@ -30,6 +32,7 @@ Compiling those modules with `--test` also runs the unit tests inside them, whic
 | `Disk` | A block device that can lose power (Storage's own `tests/testdisk.rs`). |
 | `Screen`, `Touch`, `Link` | The 720 × 1600 framebuffer, the touch controller's report queue, the network link with a scripted peer. |
 | `serial` | The log page: every `log!` line the shipped code writes. |
+| `radio::ap` ([radio/ap.rs](radio/ap.rs)) | A Wi-Fi access point on the register model's air: SAE (IEEE 802.11-2020 Annex J.10's peer, or a second sae.rs), association, and an EAP server for PEAP/MSCHAPv2 and EAP-TLS on BearSSL's server engine ([radio/eap_server.c](radio/eap_server.c)). hostap's 4-way handshake is the one piece of Radio's join not here: the tests check the PMK join.rs hands it against the access point's (`make test-wpa` runs hostap's handshake). |
 
 Every fake is a `thread_local!`. The test runner gives each test its own thread, so each test has its own phone and they all run in parallel. Nothing is a file or a port. Two shipped pieces keep state of their own: `procmgr.rs`'s frame ledger is per thread on the host and `World::boot_with` empties it, so a new boot starts with every page free; `powerctl.rs` keeps a process-wide static of wake-lock holders, so only one scenario may use it (below).
 
@@ -98,4 +101,4 @@ tests/integration/run.sh trusted_ui            # a filter on the test name
 tests/integration/run.sh --nocapture           # any option of the test binary
 ```
 
-`run.sh` needs BearSSL's sources (`make setup` or any image build fetches them), `cc`, `python3` and `openssl`, the same as `system/package-manager/test_ota.sh`.
+`run.sh` needs BearSSL's sources (`make setup` or any image build fetches them), `cc`, `python3` and `openssl`, the same as `system/package-manager/test_ota.sh`. It builds all of BearSSL for the host once (for the Wi-Fi scenarios' TLS client and server; again only when a source changes) and makes a throwaway PKI with `openssl` for them, renewed weekly (`WIFI_PKI`).

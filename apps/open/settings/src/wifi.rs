@@ -1,37 +1,85 @@
-//! Settings › Wi-Fi: scan for networks, choose one, type its password and join it.
+//! Settings › Wi-Fi: scan for networks, choose one, type its password (or,
+//! for an Enterprise network, its sign-in) and join it.
 //!
-//! The password is turned into the network's WPA2 key here (violet::wifi::pmk)
-//! and only the key goes to Radio. Keys of joined networks are kept in
-//! /data/networks, so a known network joins with one tap.
+//! WPA2: the password is turned into the network's key here
+//! (violet::wifi::pmk) and only the key goes to Radio. WPA3 (SAE) needs the
+//! password itself, so for those Radio gets it too, in the network's
+//! credential (violet::wifi::credential), with the key for transition mode.
+//! Enterprise (802.1X): the credential carries the identity, the password or
+//! client certificate, the authority the server's certificate must chain to
+//! and the name it must carry; there is no way to skip that check.
+//! Keys and credentials of joined networks are kept in /data/networks, so a
+//! known network joins with one tap.
 use std::time::{Duration, Instant};
 
 use violet::keyboard::{self, Key, Keyboard};
-use crate::wifi_ui::{self as ui, Hit, Page};
+use crate::wifi_ui::{self as ui, Field, Form, Hit, Page};
 use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
-use violet::wifi::{self, Network, Security};
+use violet::wifi::{self, credential, Network, Security};
 use violet::{Canvas, Fonts};
 
 const SAVED: &str = "/data/networks";
 
-/// Known networks, most recently joined first: SSID and its WPA2 key (None for an
-/// open network). Stored one per line as "SSID KEY" in hex, or "SSID open"; the
-/// Open Runtime reads the same file to rejoin them on its own after a restart.
+/// What a saved network joins with.
+#[derive(Clone, Debug, PartialEq)]
+enum Secret {
+    Open,
+    /// WPA2: its PMK.
+    Psk([u8; 32]),
+    /// WPA3-Personal: the PMK (transition mode) and the credential record.
+    Sae(Option<[u8; 32]>, Vec<u8>),
+    /// 802.1X: the credential record.
+    Eap(Vec<u8>),
+}
+
+impl Secret {
+    fn pmk(&self) -> Option<[u8; 32]> {
+        match self {
+            Secret::Psk(k) => Some(*k),
+            Secret::Sae(k, _) => *k,
+            _ => None,
+        }
+    }
+    fn credential(&self) -> Option<&[u8]> {
+        match self {
+            Secret::Sae(_, c) | Secret::Eap(c) => Some(c),
+            _ => None,
+        }
+    }
+}
+
+/// Known networks, most recently joined first. Stored one per line, the SSID
+/// in hex and then "KEY" (WPA2), "open", "sae PMK|- CRED" or "eap CRED", all
+/// in hex; the Open Runtime reads the same file (runtime/open/wifi.rs SAVED)
+/// to rejoin them on its own after a restart.
 #[derive(Default)]
-struct Saved(Vec<(Vec<u8>, Option<[u8; 32]>)>);
+struct Saved(Vec<(Vec<u8>, Secret)>);
 
 impl Saved {
     fn load() -> Saved {
         let mut s = Saved::default();
         for line in std::fs::read_to_string(SAVED).unwrap_or_default().lines() {
             let mut w = line.split_whitespace();
-            let (Some(ssid), Some(key)) = (w.next().and_then(unhex), w.next()) else { continue };
-            let key = if key == "open" {
-                None
-            } else {
-                match unhex(key).and_then(|k| <[u8; 32]>::try_from(k).ok()) {
-                    Some(k) => Some(k),
-                    None => continue,
+            let Some(ssid) = w.next().and_then(unhex) else { continue };
+            let key32 = |k: &str| unhex(k).and_then(|k| <[u8; 32]>::try_from(k).ok());
+            let key = match w.next() {
+                Some("open") => Secret::Open,
+                Some("sae") => {
+                    let pmk = w.next().and_then(key32);
+                    match w.next().and_then(unhex) {
+                        Some(c) => Secret::Sae(pmk, c),
+                        None => continue,
+                    }
                 }
+                Some("eap") => match w.next().and_then(unhex) {
+                    Some(c) => Secret::Eap(c),
+                    None => continue,
+                },
+                Some(k) => match key32(k) {
+                    Some(k) => Secret::Psk(k),
+                    None => continue,
+                },
+                None => continue,
             };
             if s.get(&ssid).is_none() {
                 s.0.push((ssid, key));
@@ -44,22 +92,24 @@ impl Saved {
             .0
             .iter()
             .map(|(ssid, key)| match key {
-                Some(k) => format!("{} {}\n", wifi::hex(ssid), wifi::hex(k)),
-                None => format!("{} open\n", wifi::hex(ssid)),
+                Secret::Psk(k) => format!("{} {}\n", wifi::hex(ssid), wifi::hex(k)),
+                Secret::Open => format!("{} open\n", wifi::hex(ssid)),
+                Secret::Sae(k, c) => format!("{} sae {} {}\n", wifi::hex(ssid), k.map_or("-".to_string(), |k| wifi::hex(&k)), wifi::hex(c)),
+                Secret::Eap(c) => format!("{} eap {}\n", wifi::hex(ssid), wifi::hex(c)),
             })
             .collect();
         if let Err(e) = std::fs::write(SAVED, text) {
             println!("wifi: could not save networks: {e}");
         }
     }
-    fn get(&self, ssid: &[u8]) -> Option<&Option<[u8; 32]>> {
+    fn get(&self, ssid: &[u8]) -> Option<&Secret> {
         self.0.iter().find(|(s, _)| s == ssid).map(|(_, k)| k)
     }
     fn contains(&self, ssid: &[u8]) -> bool {
         self.get(ssid).is_some()
     }
     /// Keep `ssid` (with its key) as the most recently joined network.
-    fn put_first(&mut self, ssid: &[u8], key: Option<[u8; 32]>) {
+    fn put_first(&mut self, ssid: &[u8], key: Secret) {
         self.remove(ssid);
         self.0.insert(0, (ssid.to_vec(), key));
     }
@@ -78,9 +128,11 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// A join this app asked for.
 struct Joining {
     net: Network,
-    key: Option<[u8; 32]>,
+    key: Secret,
     /// The password typed for it (None: a saved key or an open network).
     typed: Option<String>,
+    /// The Enterprise page it came from, to show again if it fails.
+    form: Option<Form>,
 }
 
 struct Touch {
@@ -224,16 +276,16 @@ impl App {
         }
     }
 
-    fn join(&mut self, net: Network, key: Option<[u8; 32]>, typed: Option<String>) {
+    fn join(&mut self, net: Network, key: Secret, typed: Option<String>, form: Option<Form>) {
         if self.busy() {
             return;
         }
         println!("wifi: joining {}", net.name());
-        match wifi::join(net.id, key.as_ref()) {
+        match wifi::join(net.id, key.pmk().as_ref(), key.credential()) {
             Ok(()) => {
                 self.message = None;
                 self.state.busy = Some("joining".into());
-                self.joining = Some(Joining { net, key, typed });
+                self.joining = Some(Joining { net, key, typed, form });
             }
             Err(e) if e == "busy" => self.message = Some("Wi-Fi is busy. Try again in a moment.".into()),
             Err(e) => self.message = Some(format!("Couldn't connect: {e}")),
@@ -250,14 +302,19 @@ impl App {
             self.page = Page::Details { net };
             return;
         }
-        match net.security {
-            Security::Open => self.join(net, None, None),
-            Security::Wpa2 => match self.saved.get(&net.ssid).copied().flatten() {
-                Some(key) => self.join(net, Some(key), None),
-                None => self.ask_password(net, String::new(), None),
-            },
-            Security::Other => {
-                self.message = Some(format!("{} uses security this phone can't join yet", net.name()));
+        let saved = self.saved.get(&net.ssid).cloned();
+        match (net.security, saved) {
+            (Security::Open, _) => self.join(net, Secret::Open, None, None),
+            (Security::Wpa2, Some(key @ Secret::Psk(_))) => self.join(net, key, None, None),
+            // A WPA2 key also joins a transition-mode network (Radio uses
+            // WPA2 there until it has the password).
+            (Security::Wpa2Wpa3, Some(key @ Secret::Psk(_))) => self.join(net, key, None, None),
+            (Security::Wpa3 | Security::Wpa2Wpa3 | Security::Wpa2, Some(key @ Secret::Sae(..))) => self.join(net, key, None, None),
+            (Security::Enterprise, Some(key @ Secret::Eap(_))) => self.join(net, key, None, None),
+            (s, _) if s.personal() => self.ask_password(net, String::new(), None),
+            (Security::Enterprise, _) => self.ask_sign_in(net, None, None),
+            _ => {
+                self.message = Some(format!("{} uses security this phone can't join", net.name()));
             }
         }
     }
@@ -265,6 +322,43 @@ impl App {
     fn ask_password(&mut self, net: Network, text: String, error: Option<String>) {
         self.keyboard = Keyboard::default();
         self.page = Page::Password { net, text, show: false, error };
+    }
+
+    /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
+    fn ask_sign_in(&mut self, net: Network, form: Option<Form>, error: Option<String>) {
+        self.keyboard = Keyboard::default();
+        let mut form = form.unwrap_or_default();
+        form.certs = wifi::certificates();
+        let authorities: Vec<usize> = (0..form.certs.len()).collect();
+        if form.authority.is_none_or(|i| i >= form.certs.len()) {
+            form.authority = authorities.first().copied();
+        }
+        if form.client.is_none_or(|i| form.certs.get(i).is_none_or(|c| c.key.is_none())) {
+            form.client = form.clients().first().copied();
+        }
+        form.focus = Some(Field::Identity);
+        self.page = Page::Enterprise { net, form, error };
+    }
+
+    /// The credential the Enterprise page describes.
+    fn sign_in(net: &Network, form: &Form) -> Option<Vec<u8>> {
+        let ca = &form.certs.get(form.authority?)?.der;
+        let identity = form.identity.trim();
+        let outer = if form.tls { identity.to_string() } else { wifi::anonymous(identity) };
+        let client = form.client.and_then(|i| form.certs.get(i));
+        let c = credential::Credential {
+            ssid: &net.ssid,
+            method: if form.tls { credential::METHOD_TLS } else { credential::METHOD_PEAP },
+            password: if form.tls { b"" } else { form.password.as_bytes() },
+            identity: identity.as_bytes(),
+            outer: outer.as_bytes(),
+            ca,
+            server: form.server.trim().as_bytes(),
+            cert: if form.tls { client.map_or(&[][..], |c| &c.der[..]) } else { b"" },
+            key: if form.tls { client.and_then(|c| c.key.as_deref()).unwrap_or(b"") } else { b"" },
+            flags: 0,
+        };
+        wifi::record(&c)
     }
 
     /// Follow the runtime's Wi-Fi state; true when something on screen changed.
@@ -306,11 +400,15 @@ impl App {
                 && matches!(&self.state.last, Some((what, true, _)) if what == "join");
             if ok {
                 println!("wifi: joined {}", j.net.name());
-                let key = if j.net.security == Security::Open { None } else { j.key };
-                if j.net.security == Security::Open || key.is_some() {
-                    self.saved.put_first(&j.net.ssid, key);
-                    self.saved.store();
-                }
+                // Joined with SAE, or told to use WPA3 only: never offer this
+                // network's password to a WPA2-only access point again.
+                let wpa3 = self.state.keys == 8 || self.state.transition_disable & 1 != 0;
+                let key = match j.key {
+                    Secret::Sae(pmk, c) if wpa3 => Secret::Sae(pmk, wifi::with_flags(&c, credential::FLAG_SAE_ONLY).unwrap_or(c)),
+                    key => key,
+                };
+                self.saved.put_first(&j.net.ssid, key);
+                self.saved.store();
                 self.message = None;
                 self.page = Page::List;
             } else {
@@ -320,7 +418,9 @@ impl App {
                 // Only a refused handshake (52) means the password may be wrong. The
                 // saved key stays saved either way: a timeout or a weak signal must
                 // not lose it, and a new password replaces it only once it works.
-                if code == 52 && j.typed.is_none() && self.saved.contains(&j.net.ssid) {
+                if let Some(form) = j.form {
+                    self.ask_sign_in(j.net, Some(form), Some(why));
+                } else if code == 52 && j.typed.is_none() && self.saved.contains(&j.net.ssid) {
                     self.ask_password(j.net, String::new(), Some("The saved password didn't work. Enter it again.".into()));
                 } else if let Some(text) = j.typed {
                     if let Page::Password { error, text: t, .. } = &mut self.page {
@@ -349,6 +449,12 @@ impl App {
                     return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(Hit::Row);
                 }
                 None
+            }
+            Page::Enterprise { .. } => {
+                if ui::FORM_CONNECT.contains(x, y) {
+                    return Some(Hit::Connect);
+                }
+                (0..ui::FIELDS.len()).find(|&i| ui::field_rect(i).contains(x, y)).map(Hit::Field)
             }
             Page::Password { .. } => {
                 if ui::SHOW.contains(x, y) {
@@ -392,15 +498,59 @@ impl App {
                 if self.busy() {
                     return;
                 }
+                if let Page::Enterprise { net, form, error } = &mut self.page {
+                    if !form.ready() {
+                        return;
+                    }
+                    let Some(record) = Self::sign_in(net, form) else {
+                        *error = Some("Those details don't fit: a name has at most 64 characters".into());
+                        return;
+                    };
+                    let (net, form) = (net.clone(), form.clone());
+                    self.join(net, Secret::Eap(record), None, Some(form));
+                    return;
+                }
                 let Page::Password { net, text, error, .. } = &mut self.page else { return };
-                if !wifi::valid_passphrase(text) {
-                    *error = Some("WPA2 passwords have 8 to 63 characters".into());
+                let wpa3_only = net.security == Security::Wpa3;
+                if !(if wpa3_only { wifi::valid_sae_password(text) } else { wifi::valid_passphrase(text) }) {
+                    *error = Some(format!("{} passwords have {} to 63 characters", net.security.label(), if wpa3_only { 1 } else { 8 }));
                     return;
                 }
                 *error = None;
                 let (net, text) = (net.clone(), text.clone());
-                let key = wifi::pmk(&net.ssid, &text);
-                self.join(net, Some(key), Some(text));
+                // WPA2 needs the key; transition mode the key and the password
+                // (Radio chooses); WPA3 only the password.
+                let pmk = (net.security != Security::Wpa3).then(|| wifi::pmk(&net.ssid, &text));
+                let key = match net.security {
+                    Security::Wpa2 => Secret::Psk(pmk.unwrap()),
+                    _ => match wifi::sae_credential(&net.ssid, &text, 0) {
+                        Some(c) => Secret::Sae(pmk, c),
+                        None => return,
+                    },
+                };
+                self.join(net, key, Some(text), None);
+            }
+            Hit::Field(i) => {
+                let Page::Enterprise { form, error, .. } = &mut self.page else { return };
+                *error = None;
+                match ui::FIELDS[i] {
+                    Field::Method => {
+                        form.tls = !form.tls;
+                        if form.focus == Some(Field::Secret) && form.tls {
+                            form.focus = None;
+                        }
+                    }
+                    Field::Authority if !form.certs.is_empty() => {
+                        form.authority = Some(form.authority.map_or(0, |a| (a + 1) % form.certs.len()));
+                    }
+                    Field::Secret if form.tls => {
+                        let clients = form.clients();
+                        let at = clients.iter().position(|&c| Some(c) == form.client).map_or(0, |p| (p + 1) % clients.len().max(1));
+                        form.client = clients.get(at).copied();
+                    }
+                    Field::Authority => {}
+                    field => form.focus = Some(field),
+                }
             }
             Hit::Disconnect => {
                 if self.busy() {
@@ -434,6 +584,18 @@ impl App {
         if self.joining.is_some() {
             return;
         }
+        if let Page::Enterprise { form, error, .. } = &mut self.page {
+            let (text, max) = match form.focus {
+                Some(Field::Identity) => (&mut form.identity, credential::NAME_MAX),
+                Some(Field::Secret) if !form.tls => (&mut form.password, credential::PASSWORD_MAX),
+                Some(Field::Server) => (&mut form.server, credential::NAME_MAX),
+                _ => return,
+            };
+            if self.keyboard.press(key, text, max) && key != Key::Shift && !matches!(key, Key::Page(_)) {
+                *error = None;
+            }
+            return;
+        }
         if let Page::Password { text, error, .. } = &mut self.page {
             if self.keyboard.press(key, text, 63) && key != Key::Shift && !matches!(key, Key::Page(_)) {
                 *error = None;
@@ -442,7 +604,8 @@ impl App {
     }
 
     pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
-        let on_keys = matches!(self.page, Page::Password { .. }) && y >= keyboard::TOP;
+        let typing = matches!(self.page, Page::Password { .. }) || matches!(&self.page, Page::Enterprise { form, .. } if form.focus.is_some());
+        let on_keys = typing && y >= keyboard::TOP;
         match kind {
             TOUCH_DOWN => {
                 self.touch = Some(Touch { start: (x, y), last: (x, y), scroll0: self.scroll, dragging: false });
@@ -460,8 +623,7 @@ impl App {
                 if let Some(t) = &mut self.touch {
                     t.last = (x, y);
                 }
-                let from_keys = matches!(self.page, Page::Password { .. })
-                    && self.touch.as_ref().is_some_and(|t| t.start.1 >= keyboard::TOP);
+                let from_keys = typing && self.touch.as_ref().is_some_and(|t| t.start.1 >= keyboard::TOP);
                 if from_keys {
                     let k = self.keyboard.key_at(x, y);
                     if k != self.keyboard.pressed {
@@ -518,7 +680,10 @@ mod preview {
             net(7, "LouieDog", 6, Security::Wpa2),
             net(8, "Corner Cafe Guest", 1, Security::Open),
             net(9, "NETGEAR-5G", 149, Security::Wpa2),
-            net(10, "Office", 36, Security::Other),
+            net(10, "Office", 36, Security::Enterprise),
+            net(11, "Loft", 44, Security::Wpa3),
+            net(12, "Cafe 2", 11, Security::Wpa2Wpa3),
+            net(13, "Old router", 6, Security::Other),
         ];
         let kb = Keyboard::default();
         let joined = wifi::State { connected: 7, ssid: b"LouieDog".to_vec(), ..Default::default() };
@@ -532,11 +697,27 @@ mod preview {
             net: nets[2].clone(), text: "hunter2!".into(), show: false, error: Some(wifi::reason(52).into()),
         }));
         let details: &'static Page = Box::leak(Box::new(Page::Details { net: nets[0].clone() }));
+        let certs = vec![
+            wifi::Certificate { name: "corp-root".into(), der: vec![0x30], key: None },
+            wifi::Certificate { name: "phone".into(), der: vec![0x30], key: Some(vec![0x30]) },
+        ];
+        let form = Form {
+            identity: "rose@violet.test".into(),
+            password: "hunter22".into(),
+            server: "radius.violet.test".into(),
+            certs,
+            authority: Some(0),
+            client: Some(1),
+            focus: Some(Field::Server),
+            ..Default::default()
+        };
+        let enterprise: &'static Page = Box::leak(Box::new(Page::Enterprise { net: nets[3].clone(), form, error: None }));
+        let wpa3: &'static Page = Box::leak(Box::new(Page::Password { net: nets[4].clone(), text: "pw".into(), show: false, error: None }));
         let mut joining = base(list);
         joining.state = &idle;
         joining.joining = Some(9);
         let mut c = violet::Canvas::new(violet::W, violet::H);
-        for (name, v) in [("list", base(list)), ("joining", joining), ("password", base(pw)), ("details", base(details))] {
+        for (name, v) in [("list", base(list)), ("joining", joining), ("password", base(pw)), ("details", base(details)), ("enterprise", base(enterprise)), ("wpa3", base(wpa3))] {
             ui::draw(&mut c, &fonts, &v);
             let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
             std::fs::write(format!("{dir}/{name}.rgba"), bytes).unwrap();

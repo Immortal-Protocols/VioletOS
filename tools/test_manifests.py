@@ -30,7 +30,7 @@ class Manifests(unittest.TestCase):
             for a in apps:
                 self.assertEqual(f"@{a.name}\n" in text, (a / "manifest.txt").exists(), a)
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])
-        self.assertIn("@settings\ncaps: net wifi-admin system audio-out\ndata: networks relay\n", text)
+        self.assertIn("@settings\ncaps: net wifi-admin system audio-out\ndata: networks relay certificates\n", text)
         self.assertIn("@home\ncaps: net system\n", text)
 
     def test_agent_build_rejects_misnamed_capabilities_before_compiling(self):
@@ -72,7 +72,7 @@ class Manifests(unittest.TestCase):
 
     def test_reserved_tmp_names_are_declared_by_both_ends(self):
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])
-        self.assertIn("@settings\ncaps: net wifi-admin system audio-out\ndata: networks relay\ntmp: .ota-chunk\n", text)
+        self.assertIn("@settings\ncaps: net wifi-admin system audio-out\ndata: networks relay certificates\ntmp: .ota-chunk\n", text)
         for app in ("agent", "music"):
             self.assertIn("tmp: .locomo\n", text.split(f"@{app}\n", 1)[1].split("@", 1)[0], app)
         for app in ("agent", "music"):

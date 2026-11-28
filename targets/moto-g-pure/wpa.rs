@@ -17,7 +17,14 @@ extern "C" {
         pmk: *const u8,
         akm: i32,
         mfp: i32,
+        pmkid: *const u8,
+        pmksa: i32,
+        ap_rsnxe: *const u8,
+        ap_rsnxe_len: usize,
+        own_rsnxe: *const u8,
+        own_rsnxe_len: usize,
     ) -> i32;
+    fn station_wpa_transition_disable() -> u8;
     fn station_wpa_rx(frame: *const u8, n: usize) -> i32;
     fn station_wpa_close();
     fn station_wpa_poll();
@@ -109,6 +116,13 @@ fn app_key(ssid: &[u8]) -> Option<[u8; 32]> {
     (key.1 != 0 && key.1 == ssid.len() && key.0[..key.1] == *ssid).then_some(key.2)
 }
 
+/// Whether a PSK for `ssid` is at hand (from an app or provisioned over USB),
+/// for choosing between SAE and PSK on a transition-mode access point.
+pub fn have_key(ssid: &[u8]) -> bool {
+    app_key(ssid).is_some() || profile_key(ssid).is_some()
+}
+
+/// The WPA2-Personal handshake with the network's PSK.
 pub fn authorize(axi: &mut Axi, ap: &AccessPoint) -> Result<(), u32> {
     let mut profile = Message::result(0);
     if let Some(pmk) = app_key(&ap.ssid[..ap.ssid_len]) {
@@ -121,10 +135,35 @@ pub fn authorize(axi: &mut Axi, ap: &AccessPoint) -> Result<(), u32> {
             return Err(50);
         }
     }
+    let akm = if ap.akm == 6 { 6 } else { 2 };
+    let result = handshake(axi, ap, &profile.data, akm, None, false);
+    for byte in &mut profile.data {
+        unsafe {
+            core::ptr::write_volatile(byte, 0);
+        }
+    }
+    result
+}
+
+/// The 4-way handshake after SAE (with its PMKID) or 802.1X (the PMK from
+/// the EAP method), on the link `ap` describes (its `akm` and `mfp` as
+/// join.rs chose them). Answers the Transition Disable bits message 3 carried.
+pub fn authorize_with(axi: &mut Axi, ap: &AccessPoint, pmk: &[u8; 32], pmkid: Option<&[u8; 16]>) -> Result<u8, u32> {
+    handshake(axi, ap, pmk, ap.akm, pmkid, true)?;
+    Ok(unsafe { station_wpa_transition_disable() })
+}
+
+fn handshake(axi: &mut Axi, ap: &AccessPoint, pmk: &[u8; 32], akm: u8, pmkid: Option<&[u8; 16]>, pmksa: bool) -> Result<(), u32> {
     let mac = axi.station;
     // The same element as in the association request (station::request).
     let mut rsn = [0; station::RSN_MAX];
     let rsn_len = station::rsne(ap, &mut rsn);
+    // Only an SAE link by hash-to-element names RSN Extension elements.
+    let own = station::rsnxe(ap);
+    let (ap_x, own_x): (&[u8], &[u8]) = match &own {
+        Some(x) => (&ap.rsnxe[..ap.rsnxe_len], x),
+        None => (&[], &[]),
+    };
     let rc = unsafe {
         station_wpa_open(
             (axi as *mut Axi).cast(),
@@ -136,16 +175,17 @@ pub fn authorize(axi: &mut Axi, ap: &AccessPoint) -> Result<(), u32> {
             ap.rsne_len,
             rsn.as_ptr(),
             rsn_len,
-            profile.data.as_ptr(),
-            if ap.akm == 6 { 6 } else { 2 },
+            pmk.as_ptr(),
+            i32::from(akm),
             i32::from(ap.mfp),
+            pmkid.map_or(core::ptr::null(), |p| p.as_ptr()),
+            i32::from(pmksa),
+            ap_x.as_ptr(),
+            ap_x.len(),
+            own_x.as_ptr(),
+            own_x.len(),
         )
     };
-    for byte in &mut profile.data {
-        unsafe {
-            core::ptr::write_volatile(byte, 0);
-        }
-    }
     radio_io::trace(4, u32::from(rc == 0));
     if rc != 0 {
         return Err(JOIN_HANDSHAKE_TIMEOUT);
@@ -323,6 +363,10 @@ pub unsafe fn phone_time() -> bool {
     }
     PHONE_CLOCK = Some((secs, radio_io::now()));
     true
+}
+/// The best Unix time Radio has (0: none): `radio_unix_time`.
+pub fn unix_time() -> u32 {
+    radio_unix_time()
 }
 #[no_mangle]
 extern "C" fn radio_unix_time() -> u32 {

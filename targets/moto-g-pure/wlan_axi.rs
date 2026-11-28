@@ -13,6 +13,9 @@ const GLO: usize = PDMA + 0x208;
 const RINGS: [usize; 4] = [PDMA + 0x330, PDMA + 0x3f0, PDMA + 0x400, PDMA + 0x410];
 const SLOTS: usize = 16;
 const BUF: usize = 4096;
+/// The largest management frame `send_management` takes (an SAE commit with
+/// an anti-clogging token, sae.rs BODY_MAX, and its header).
+pub const MANAGEMENT_MAX: usize = 400;
 fn await_bits(addr: usize, mask: u32, want: u32, ms: u32) -> bool {
     let start = now();
     loop {
@@ -818,8 +821,10 @@ impl Axi {
         }
         Ok((0, 0))
     }
+    /// Open System authentication, then association: WPA2-Personal, 802.1X
+    /// (whose EAP exchange follows on the associated link) and open networks.
     pub fn associate(&mut self, ap: &passive_scan::AccessPoint) -> Result<u16, u32> {
-        if !(ap.wpa2_psk_ccmp || ap.open) || ap.rate_count == 0 {
+        if !(ap.wpa2_psk_ccmp || ap.open || ap.eap) || ap.rate_count == 0 {
             return Err(49);
         }
         // A rejoin starts unkeyed. The keys of the last link are gone on the access
@@ -842,6 +847,66 @@ impl Axi {
             self.pairwise_ready = true;
         }
         result
+    }
+    /// Authenticate with `authenticate` in place of Open System (WPA3's SAE,
+    /// join.rs), then associate, inside one channel grant of `interval` ms.
+    /// `authenticate` sends with `send_management` and reads what arrives with
+    /// `next_management`. The rest is `associate`'s: the link starts unkeyed,
+    /// with frame protection reset for `ap`.
+    pub fn associate_with(
+        &mut self,
+        ap: &passive_scan::AccessPoint,
+        interval: u32,
+        authenticate: &mut dyn FnMut(&mut Axi) -> Result<(), u32>,
+    ) -> Result<u16, u32> {
+        if !ap.joinable() || ap.open || ap.rate_count == 0 {
+            return Err(49);
+        }
+        self.pairwise_ready = false;
+        self.open_link = false;
+        self.pmf.reset(ap.mfp != 0);
+        let token = self.sequence.wrapping_add(1);
+        let result = self
+            .channel_for(0, ap.channel, token, false, 0, interval)
+            .and_then(|()| authenticate(self))
+            .and_then(|()| self.management_exchange(ap, true))
+            .and_then(|aid| self.commit_peer(ap, aid));
+        self.channel(ap.channel, token, true)?;
+        result
+    }
+    /// Send one management frame (built whole, from its 24-octet header) to
+    /// the access point being joined, at its basic rate.
+    pub fn send_management(&mut self, ap: &passive_scan::AccessPoint, frame: &[u8]) -> Result<(), u32> {
+        let n = frame.len();
+        let mut tx = [0; 32 + MANAGEMENT_MAX];
+        if !(24..=MANAGEMENT_MAX).contains(&n) {
+            return Err(52);
+        }
+        tx[..2].copy_from_slice(&((32 + n) as u16).to_le_bytes());
+        tx[2] = 12;
+        tx[3] = 0x84; // MCU management queue 1
+        tx[5] = 0xcc; // long descriptor, native 802.11, 24-byte MAC header
+        tx[7] = 2;
+        tx[8] = frame[0] >> 4;
+        tx[11] = 0x80;
+        tx[26] = super::station::basic_rate(ap);
+        tx[12..14].copy_from_slice(&(7u16 << 11).to_le_bytes());
+        tx[32..32 + n].copy_from_slice(frame);
+        self.send(1, &tx[..32 + n])
+    }
+    /// The next management frame received (copied to `out`), or 0 when none
+    /// is waiting. Other frames are dropped, as `management_request` does.
+    pub fn next_management(&mut self, out: &mut [u8]) -> Result<usize, u32> {
+        for ring in [2, 3] {
+            let Some(n) = self.take(ring)? else { continue };
+            if let Some(frame) = passive_scan::management_frame(&self.rx[..n]) {
+                if frame.len() <= out.len() {
+                    out[..frame.len()].copy_from_slice(frame);
+                    return Ok(frame.len());
+                }
+            }
+        }
+        Ok(0)
     }
     /// Upload and start the WLAN firmware, then read the station address.
     /// Returns the last command sequence number used.

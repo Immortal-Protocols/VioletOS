@@ -10,3 +10,4 @@ mod restart;
 mod shield;
 mod time;
 mod trusted_ui;
+mod wifi;

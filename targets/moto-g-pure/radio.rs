@@ -23,6 +23,93 @@ mod wmt;
 #[path = "bt.rs"]
 mod bt;
 mod wpa;
+// WPA3-Personal and 802.1X (join.rs), with the credential Settings uploads.
+mod credential;
+mod eap;
+mod join;
+mod sae;
+/// The network credential the Open Runtime uploaded (WIFI_SECRET), kept for
+/// the boot so that a link failure can join again, and wiped by the next.
+static mut CREDENTIAL: credential::Store = credential::Store::new();
+/// The wall clock the last join request carried (PROFILE's tail), Unix seconds.
+static mut JOIN_TIME: u64 = 0;
+/// The joined link's key management and Transition Disable bits, for the reply.
+static mut JOINED_KEYS: (u8, u8) = (0, 0);
+extern "C" {
+    fn radio_tls_memory(size: *mut usize) -> *mut u8;
+}
+/// What join.rs needs from Radio.
+struct RadioEnv;
+impl join::Env for RadioEnv {
+    fn random(&mut self, out: &mut [u8]) -> bool {
+        unsafe { wpa::radio_random(out.as_mut_ptr(), out.len()) == 0 }
+    }
+    fn tls_memory(&mut self) -> (*mut u8, usize) {
+        let mut n = 0;
+        let p = unsafe { radio_tls_memory(&mut n) };
+        (p, n)
+    }
+    fn unix_time(&mut self) -> u64 {
+        unsafe { JOIN_TIME }.max(u64::from(wpa::unix_time()))
+    }
+    fn eap_slot(&mut self) -> &mut Option<eap::Eap> {
+        static mut EAP: Option<eap::Eap> = None;
+        unsafe { &mut *core::ptr::addr_of_mut!(EAP) }
+    }
+    fn handshake(
+        &mut self,
+        axi: &mut wlan_axi::Axi,
+        link: &passive_scan::AccessPoint,
+        pmk: &[u8; 32],
+        pmkid: Option<&[u8; 16]>,
+    ) -> Result<u8, u32> {
+        wpa::authorize_with(axi, link, pmk, pmkid)
+    }
+}
+/// Join the network `target` names with its credential (WPA3 or 802.1X),
+/// trying each access point with its name, 2.4 GHz first. An access point
+/// that chooses PSK (transition mode without frame protection) is joined as a
+/// WPA2 one. A refused password, sign-in or certificate ends the join; an
+/// access point that does not answer leaves the next one to try.
+fn secure_join(
+    axi: &mut wlan_axi::Axi,
+    scan: &passive_scan::Results,
+    target: &passive_scan::AccessPoint,
+    c: &credential::Credential,
+) -> Result<(passive_scan::AccessPoint, u8), u32> {
+    let ssid = &target.ssid[..target.ssid_len];
+    let psk = wpa::have_key(ssid);
+    let mut last = JOIN_NOT_FOUND;
+    let mut tried = 0u32;
+    for pass in 0..2 {
+        for ap in scan.aps[..scan.ap_count].iter() {
+            if ap.open || !ap.joinable() || ap.ssid[..ap.ssid_len] != *ssid || (ap.channel <= 14) != (pass == 0) {
+                continue;
+            }
+            tried = tried << 8 | u32::from(ap.channel);
+            record(42, tried);
+            let result = match join::plan(ap, Some(c), psk) {
+                Ok((link, join::Method::Psk)) => axi
+                    .associate(&link)
+                    .and_then(|_| wpa::authorize(axi, &link))
+                    .map(|()| (link, 0)),
+                Ok((link, method)) => join::run(axi, &link, method, c, &mut RadioEnv).map(|j| (j.link, j.transition_disable)),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(joined) => return Ok(joined),
+                Err(e) => {
+                    axi.leave();
+                    last = e;
+                    if matches!(e, JOIN_AUTH | JOIN_SERVER_REFUSED | JOIN_SIGN_IN_REFUSED) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    Err(last)
+}
 fn record(index: usize, word: u32) {
     unsafe {
         (0x09200000 as *mut u32).add(index).write_volatile(word);
@@ -132,6 +219,23 @@ pub fn run() -> ! {
     // must never end a reconnect.
     let reconnecting = core::cell::Cell::new(false);
     let mut dispatch = |m: Message| {
+        if (m.op, m.key) == (EXECUTE, WIFI_SECRET) {
+            let store = unsafe { &mut *core::ptr::addr_of_mut!(CREDENTIAL) };
+            if m.arg == 0 {
+                store.clear();
+                return Message::result(0);
+            }
+            let mut piece = [0u8; credential::PIECE];
+            piece[..32].copy_from_slice(&m.data);
+            piece[32..].copy_from_slice(&m.tail);
+            let answer = match store.piece(m.value, m.arg, &piece) {
+                credential::Piece::More => Message::result(0),
+                credential::Piece::Complete => Message::result(1),
+                credential::Piece::Refused => Message::error(INVALID),
+            };
+            piece.fill(0);
+            return answer;
+        }
         if (m.op, m.key, m.value) == (EXECUTE, RELAY, 2) {
             let mut bytes = [0u8; RELAY_CODE_LEN / 2];
             if unsafe { wpa::radio_random(bytes.as_mut_ptr(), bytes.len()) } != 0 {
@@ -293,9 +397,10 @@ pub fn run() -> ! {
             let Some(ap) = matches.next().copied() else {
                 return Message::error(INVALID);
             };
-            if matches.next().is_some() || !(ap.wpa2_psk_ccmp || ap.open) {
+            if matches.next().is_some() || !ap.joinable() {
                 return Message::error(INVALID);
             }
+            unsafe { JOIN_TIME = u64::from_le_bytes(m.tail) };
             // A key from the app (Settings derives it from the password) is kept for
             // this boot, for this join and for rejoining after a link failure.
             if m.data != [0; 32] && ap.wpa2_psk_ccmp {
@@ -468,7 +573,25 @@ pub fn run() -> ! {
                                 return Err(49);
                             }
                         }
-                        if let Some(target) = join_target.take() {
+                        let credential = join_target.and_then(|t| unsafe {
+                            (*core::ptr::addr_of!(CREDENTIAL)).get(&t.ssid[..t.ssid_len])
+                        });
+                        if let (Some(target), Some(c)) = (join_target, credential) {
+                            // WPA3 or 802.1X: join.rs, with the uploaded credential.
+                            join_target = None;
+                            stage(46);
+                            let (ap, transition_disable) = secure_join(axi, scan, &target, &c)?;
+                            stage(53);
+                            if !unsafe { wpa::join_ip(dev) } {
+                                unsafe { wpa::close() };
+                                return Err(53);
+                            }
+                            unsafe { JOINED_KEYS = (ap.akm, transition_disable) };
+                            connected = ap.profile_id();
+                            joined.set(Some(ap));
+                            reconnecting.set(false);
+                            active.set(true);
+                        } else if let Some(target) = join_target.take() {
                             // Every access point with this name is a candidate, 2.4 GHz first:
                             // one that does not answer authentication should not end the join.
                             let mut order = [0usize; passive_scan::MAX_APS];
@@ -514,6 +637,7 @@ pub fn run() -> ! {
                                 unsafe { wpa::close() };
                                 return Err(53);
                             }
+                            unsafe { JOINED_KEYS = (if ap.open { 0 } else if ap.akm == 6 { 6 } else { 2 }, 0) };
                             connected = ap.profile_id();
                             joined.set(Some(*ap));
                             reconnecting.set(false);
@@ -540,6 +664,7 @@ pub fn run() -> ! {
                     record(3, 54);
                     let mut r = Message::result(connected);
                     r.arg = RADIO_RETAIN_POWER;
+                    (r.data[0], r.data[1]) = unsafe { JOINED_KEYS };
                     return r;
                 }
                 bt::power_off();
@@ -772,6 +897,17 @@ pub fn run() -> ! {
 unsafe fn relink(dev: *mut wlan_axi::Axi, ap: &passive_scan::AccessPoint) -> bool {
     wpa::close();
     let axi = &mut *dev;
+    if matches!(ap.akm, 1 | 5 | 8) {
+        // WPA3 or 802.1X: SAE or EAP again, with the credential kept for the boot.
+        let ssid = &ap.ssid[..ap.ssid_len];
+        let Some(c) = (*core::ptr::addr_of!(CREDENTIAL)).get(ssid) else { return false };
+        return match join::plan(ap, Some(&c), wpa::have_key(ssid)) {
+            Ok((link, method)) if method != join::Method::Psk && link.akm == ap.akm => {
+                join::run(axi, &link, method, &c, &mut RadioEnv).is_ok() && wpa::join_ip(dev)
+            }
+            _ => false,
+        };
+    }
     // associate() drops the old link's key state, so the handshake starts clean.
     axi.associate(ap).is_ok() && (ap.open || wpa::authorize(axi, ap).is_ok()) && wpa::join_ip(dev)
 }
@@ -899,7 +1035,9 @@ fn scan_entry(scan: &passive_scan::Results, index: u32) -> Message {
         reply.value = ap.profile_id();
         reply.arg = ap.channel as u32
             | if ap.wpa2_psk_ccmp { SCAN_WPA2 } else { 0 }
-            | if ap.open { SCAN_OPEN } else { 0 };
+            | if ap.open { SCAN_OPEN } else { 0 }
+            | if ap.sae { SCAN_SAE } else { 0 }
+            | if ap.eap { SCAN_EAP } else { 0 };
         reply.put_text(&ap.ssid[..ap.ssid_len]);
     }
     reply

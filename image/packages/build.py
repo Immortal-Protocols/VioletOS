@@ -361,6 +361,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             tls_objects.extend(supplicant_objects(repo, out, common))
             tls_objects.extend(ip_objects(repo, out, common))
             tls_objects.extend(build(repo, out, common))
+            # 802.1X's TLS session (targets/moto-g-pure/join.rs), on the same BearSSL.
+            eap_tls = dest / "eap-tls.o"
+            run([*common, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                 "-c", board / "eap_tls_bearssl.c", "-o", eap_tls])
+            tls_objects.append(eap_tls)
         moto_radio = target == "moto" and name == "radio"
         link_script = script
         if moto_radio:

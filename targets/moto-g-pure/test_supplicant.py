@@ -1,9 +1,12 @@
-"""Exercise the Moto WPA2 client against an independent WPA2-Personal authenticator.
+"""Exercise the Moto station's 4-way handshake against an independent authenticator.
 
 The authenticator here is written from IEEE 802.11 with Python's hashlib/hmac
 and the host's AES (openssl), so it shares no code with the client under test.
 It covers PSK and PSK-SHA256 key management, with and without management frame
-protection (802.11w: the IGTK in message 3). It also recomputes the two
+protection (802.11w: the IGTK in message 3), and the key managements join.rs
+hands a PMK to: SAE (00-0F-AC:8, with the PMKID message 1 names, its RSN
+Extension element for hash-to-element, and Transition Disable) and 802.1X
+(:1 and :5, with the PMKID the authenticator derives from the MSK's PMK). It also recomputes the two
 protected-frame vectors that pmf.rs's host tests embed, with hostap's own
 AES-CMAC and AES-CCM, and runs test_pmf.rs on hostap's AES (the handset's
 cipher) instead of the test-only one.
@@ -78,20 +81,34 @@ def wrap(kek, plain):
     return iv + b"".join(blocks)
 
 
-def ptk(akm, snonce):
+SHA256_AKMS = (5, 6, 8)
+
+
+def ptk(akm, snonce, pmk=PMK):
     context = b"".join(sorted([MAC, AP]) + sorted([snonce, NONCE]))
     label = b"Pairwise key expansion"
-    if akm == 6:
+    if akm in SHA256_AKMS:
         # IEEE 802.11 KDF-SHA-256-384: counter, label, context, length in bits.
-        out = b"".join(hmac.digest(PMK, struct.pack("<H", i) + label + context + struct.pack("<H", 384), "sha256")
+        out = b"".join(hmac.digest(pmk, struct.pack("<H", i) + label + context + struct.pack("<H", 384), "sha256")
                        for i in (1, 2))
     else:
-        out = b"".join(hmac.digest(PMK, label + b"\0" + context + bytes([i]), "sha1") for i in range(3))
+        out = b"".join(hmac.digest(pmk, label + b"\0" + context + bytes([i]), "sha1") for i in range(3))
     return out[:16], out[16:32], out[32:48]
 
 
 def mic(akm, kck, packet):
-    return cmac(kck, packet) if akm == 6 else hmac.digest(kck, packet, "sha1")[:16]
+    # AES-128-CMAC for the SHA-256 key managements (SAE's is "AKM-defined", the same).
+    return cmac(kck, packet) if akm in SHA256_AKMS else hmac.digest(kck, packet, "sha1")[:16]
+
+
+def pmkid_of(akm, pmk):
+    """The PMKID an authenticator derives for a PMK (IEEE 802.11-2020 12.7.1.3)."""
+    data = b"PMK Name" + AP + MAC
+    return hmac.digest(pmk, data, "sha256" if akm in SHA256_AKMS else "sha1")[:16]
+
+
+def open_args(pmkid=None, pmksa=0, ap_rsnxe=b"", own_rsnxe=b""):
+    return (pmkid, pmksa, ap_rsnxe or None, len(ap_rsnxe), own_rsnxe or None, len(own_rsnxe))
 
 
 def key_frame(info, replay, nonce, data=b"", kck=None, akm=2):
@@ -103,37 +120,68 @@ def key_frame(info, replay, nonce, data=b"", kck=None, akm=2):
     return bytes(packet)
 
 
-def handshake(lib, akm, mfp):
-    """The four-way exchange with key management `akm` (2 PSK, 6 PSK-SHA256) and
-    management frame protection `mfp` (0 off, 1 optional, 2 required)."""
-    version = 3 if akm == 6 else 2  # key descriptor: AES-128-CMAC or HMAC-SHA1
+def handshake(lib, akm, mfp, pmk=PMK, pmkid=None, h2e=False, transition_disable=False):
+    """The four-way exchange with key management `akm` (2 PSK, 6 PSK-SHA256,
+    8 SAE, 1 or 5 802.1X) and management frame protection `mfp` (0 off, 1
+    optional, 2 required). SAE and 802.1X keep the PMK as a PMKSA (`pmkid`:
+    SAE's, else the one derived from the PMK) and message 1 names it. `h2e`:
+    SAE by hash-to-element, with RSN Extension elements. `transition_disable`:
+    message 3 carries Transition Disable for WPA3-Personal."""
+    # Key descriptor: AES-128-CMAC, HMAC-SHA1, or AKM-defined (0) for SAE.
+    version = 0 if akm == 8 else 3 if akm in SHA256_AKMS else 2
     caps = {0: 0, 1: 0x80, 2: 0xc0}[mfp]
     ap_rsne = rsne(akm, caps)
     ours = rsne(akm, caps, group_management=mfp != 0)
+    rsnxe = bytes([244, 1, 0x20]) if h2e else b""
+    pmksa = akm in (1, 5, 8)
+    if pmksa and pmkid is None:
+        pmkid = pmkid_of(akm, pmk)
     lib.reset_observed()
     assert lib.eloop_init() == 0
-    assert lib.station_wpa_open(1, MAC, AP, b"fixture", 7, ap_rsne, len(ap_rsne), ours, len(ours), PMK, akm, mfp) == 0
-    first = key_frame(0x0088 | version, 1, NONCE)
+    assert lib.station_wpa_open(1, MAC, AP, b"fixture", 7, ap_rsne, len(ap_rsne), ours, len(ours), pmk, akm, mfp,
+                                *open_args(pmkid if akm == 8 else None, int(pmksa), rsnxe, rsnxe)) == 0
+    first = key_frame(0x0088 | version, 1, NONCE, bytes.fromhex("dd14000fac04") + pmkid if pmksa else b"")
     assert lib.station_wpa_rx(first, len(first)) == 0
     out = c.create_string_buffer(2048)
     n = lib.sent_frame(out)
     second = bytearray(out.raw[:n])
-    assert second[5:7] == bytes([1, 8 | version]) and second[99:] == ours
+    assert second[5:7] == bytes([1, 8 | version]) and second[99:] == ours + rsnxe, second[99:].hex()
     snonce = bytes(second[17:49])
-    kck, kek, tk = ptk(akm, snonce)
+    kck, kek, tk = ptk(akm, snonce, pmk)
     sent, second[81:97] = bytes(second[81:97]), bytes(16)
     assert sent == mic(akm, kck, bytes(second))
-    plain = ap_rsne + bytes.fromhex("dd16000fac010100") + GTK
+    plain = ap_rsne + rsnxe + bytes.fromhex("dd16000fac010100") + GTK
     if mfp:
         plain += bytes.fromhex("dd1c000fac090400") + IPN + IGTK
+    if transition_disable:
+        plain += bytes.fromhex("dd05506f9a2001")  # the Wi-Fi Alliance's KDE
     plain += b"\xdd" + bytes(-(len(plain) + 1) % 8)
     third = key_frame(0x13c8 | version, 2, NONCE, wrap(kek, plain), kck, akm)
+    if h2e:
+        # A message 3 without the beacon's RSN Extension element is a
+        # downgrade: hostap ends the link (it is reopened below).
+        bare = (ap_rsne + bytes.fromhex("dd16000fac010100") + GTK +
+                (bytes.fromhex("dd1c000fac090400") + IPN + IGTK if mfp else b""))
+        bare += b"\xdd" + bytes(-(len(bare) + 1) % 8)
+        downgrade = key_frame(0x13c8 | version, 2, NONCE, wrap(kek, bare), kck, akm)
+        assert lib.station_wpa_rx(downgrade, len(downgrade)) == -1
+        assert all(lib.observed_key(pair, out) == 0 for pair in (0, 1))
+        lib.reset_observed()
+        assert lib.station_wpa_open(1, MAC, AP, b"fixture", 7, ap_rsne, len(ap_rsne), ours, len(ours), pmk, akm, mfp,
+                                    *open_args(pmkid, 1, rsnxe, rsnxe)) == 0
+        assert lib.station_wpa_rx(first, len(first)) == 0
+        n = lib.sent_frame(out)
+        second = bytearray(out.raw[:n])
+        snonce = bytes(second[17:49])
+        kck, kek, tk = ptk(akm, snonce, pmk)
+        third = key_frame(0x13c8 | version, 2, NONCE, wrap(kek, plain), kck, akm)
     bad = bytearray(third)
     bad[81] ^= 1
     lib.station_wpa_rx(bytes(bad), len(bad))
     assert all(lib.observed_key(pair, out) == 0 for pair in (0, 1))
     assert lib.observed_igtk(4, out) == 0
     assert lib.station_wpa_rx(third, len(third)) == 1
+    assert lib.station_wpa_transition_disable() == (1 if transition_disable else 0)
     for pair, key in [(0, GTK), (1, tk)]:
         assert lib.observed_key(pair, out) == 1 and out.raw[:16] == key
     if mfp:
@@ -192,11 +240,13 @@ def handshake(lib, akm, mfp):
 
 
 def refused(lib):
-    """Parameters the glue must not accept."""
+    """Parameters the glue must not accept: unknown key managements, SAE
+    without frame protection, a PMKID or PMKSA for PSK."""
     plain = rsne(2, 0)
     assert lib.eloop_init() == 0
-    for akm, mfp in [(1, 0), (8, 1), (2, 3), (6, -1)]:
-        assert lib.station_wpa_open(1, MAC, AP, b"fixture", 7, plain, len(plain), plain, len(plain), PMK, akm, mfp) == -1
+    for akm, mfp, extra in [(3, 0, ()), (8, 0, (None, 1)), (2, 3, ()), (6, -1, ()), (2, 0, (bytes(16), 0)), (6, 0, (None, 1))]:
+        args = open_args(*extra)
+        assert lib.station_wpa_open(1, MAC, AP, b"fixture", 7, plain, len(plain), plain, len(plain), PMK, akm, mfp, *args) == -1
     lib.eloop_destroy()
 
 
@@ -230,13 +280,24 @@ SA_QUERY = "c9d7367a93b7955b0c12e982"
 def test(lib):
     lib.station_wpa_open.argtypes = [c.c_void_p, c.c_char_p, c.c_char_p, c.c_char_p, c.c_size_t,
                                      c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t, c.c_char_p,
-                                     c.c_int, c.c_int]
+                                     c.c_int, c.c_int, c.c_char_p, c.c_int,
+                                     c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t]
+    lib.station_wpa_transition_disable.restype = c.c_ubyte
     lib.station_wpa_rx.argtypes = [c.c_char_p, c.c_size_t]
     lib.omac1_aes_128.argtypes = [c.c_char_p, c.c_char_p, c.c_size_t, c.c_char_p]
     lib.aes_ccm_ae.argtypes = [c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t,
                                c.c_char_p, c.c_size_t, c.c_char_p, c.c_char_p]
     for akm, mfp in [(2, 0), (2, 1), (2, 2), (6, 0), (6, 1), (6, 2)]:
         handshake(lib, akm, mfp)
+    # WPA3-Personal: SAE's PMK and PMKID (IEEE 802.11-2020 Annex J.10's).
+    sae_pmk = bytes.fromhex("4e4dfab1a2dd8ac1a91790f953faaa452ae5c6873ab75b63605ba663f8a7fe59")
+    sae_pmkid = bytes.fromhex("8747a600eea3f9f22475df58ca1e5498")
+    for mfp, h2e, td in [(1, False, False), (2, False, True), (2, True, False)]:
+        handshake(lib, 8, mfp, sae_pmk, sae_pmkid, h2e, td)
+    # 802.1X: the first half of an MSK as the PMK.
+    msk_pmk = bytes(range(0x80, 0xa0))
+    for akm, mfp in [(1, 0), (1, 1), (5, 2)]:
+        handshake(lib, akm, mfp, msk_pmk)
     refused(lib)
     protected_frame_vectors(lib)
 
@@ -270,10 +331,11 @@ if __name__ == "__main__":
         subprocess.run([os.environ.get("CC", "cc"), "-shared", "-fPIC", "-O1", "-I", SRC,
                         "-I", SRC / "utils", "-DCONFIG_NO_STDOUT_DEBUG", "-DCONFIG_NO_RANDOM_POOL",
                         "-DCONFIG_CRYPTO_INTERNAL", "-DCONFIG_NO_RC4", "-DCONFIG_INTERNAL_AES", "-DCONFIG_INTERNAL_SHA1", "-DCONFIG_INTERNAL_SHA256",
-                        "-DCONFIG_INTERNAL_MD5", "-DCONFIG_NO_WPA_MSG", "-DCONFIG_NO_WPA_TRACE",
+                        "-DCONFIG_INTERNAL_MD5", "-DCONFIG_NO_WPA_MSG", "-DCONFIG_NO_WPA_TRACE", "-DCONFIG_SAE",
                         *sources, HERE / "supplicant.c", HERE / "test_supplicant.c", "-o", so], check=True)
         test(c.CDLL(str(so)))
-        print("Moto WPA2 four-way exchange (PSK and PSK-SHA256, with and without 802.11w), "
-              "IGTK install and group rekey, invalid MIC, key contents, replay checks, "
-              "and forged key frames on an established link passed")
+        print("Moto four-way exchange (PSK and PSK-SHA256 with and without 802.11w; SAE with its "
+              "PMKID, hash-to-element's RSN Extension check and Transition Disable; 802.1X and "
+              "802.1X-SHA256), IGTK install and group rekey, invalid MIC, key contents, replay "
+              "checks, and forged key frames on an established link passed")
         pmf_on_hostap_aes(Path(tmp))

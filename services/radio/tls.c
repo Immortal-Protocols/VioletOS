@@ -6,10 +6,29 @@ extern int radio_entropy(unsigned char seed[32]);
 extern unsigned radio_unix_time(void);
 extern int tunnel_read(void *, unsigned char *, size_t);
 extern int tunnel_write(void *, const unsigned char *, size_t);
-static br_ssl_client_context client;
-static br_x509_minimal_context verifier;
-static unsigned char buffer[BR_SSL_BUFSIZE_MONO];
-static unsigned char headers[16384];
+// One TLS session at a time: this HTTPS test's, or, on the handset, an
+// 802.1X join's (targets/moto-g-pure/eap_tls_bearssl.c), which borrows this
+// memory through radio_tls_memory. Radio runs one thing at a time and the
+// test needs the link a join makes, so the two never overlap, and Radio's
+// private memory need not hold both. Every request starts its state afresh.
+static union {
+  struct {
+    br_ssl_client_context client;
+    br_x509_minimal_context verifier;
+    unsigned char buffer[BR_SSL_BUFSIZE_MONO];
+    unsigned char headers[16384];
+  } https;
+  unsigned long long align;
+} memory;
+#define client memory.https.client
+#define verifier memory.https.verifier
+#define buffer memory.https.buffer
+#define headers memory.https.headers
+void *radio_tls_memory(size_t *size) {
+  memset(&memory, 0, sizeof memory);
+  *size = sizeof memory;
+  return &memory;
+}
 static int hex(unsigned char c) {
   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
          (c >= 'A' && c <= 'F');

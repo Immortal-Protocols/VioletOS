@@ -30,7 +30,7 @@ fn service(key: u32) -> u32 {
     match key {
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => 6,
         PRESENT => 5,
-        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY => 7,
+        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY | WIFI_SECRET => 7,
         POWER | POWER_KEY => 8,
         CATALOG | INBOX | INSTALL | REMOVE => 9,
         _ => 0,
@@ -44,7 +44,7 @@ const STREAM_KEYS: [u32; STREAMS] = [CONTACT, RADIO, POWER, VOLUME, PLAYBACK, MI
 /// The component whose inventory bit gates a key.
 fn component(key: u32) -> u32 {
     match key {
-        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY => 7,
+        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY | WIFI_SECRET => 7,
         POWER | POWER_KEY => 8,
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => 6,
         VOLUME | PLAYBACK | MICROPHONE => AUDIO_COMPONENT,
@@ -293,6 +293,8 @@ impl Runtime {
             // The Open Runtime's Wi-Fi settings (the "wifi" commands in
             // /dev/violet/sys, which only /apps/wifi may use to join or leave).
             (GET, SCAN | PROFILE) | (EXECUTE, PROFILE) if who == OPEN_APPS => self.forward(who, 7, m),
+            // A network's credential (WPA3 password, 802.1X sign-in) for its next join.
+            (EXECUTE, WIFI_SECRET) if who == OPEN_APPS => self.forward(who, 7, m),
             (EXECUTE, RADIO) if who == OPEN_APPS && m.value == 1 => self.forward(who, 7, m),
             (GET, RADIO) => self.forward(who, 7, m),
             (EXECUTE, RADIO) if who == LAUNCHER => self.forward(who, 7, m),
@@ -662,7 +664,7 @@ mod tests {
             assert!(denied(&mut rt, who, EXECUTE, POWER, POWER_LOCK + 0x100));
             // Wi-Fi: scanning and profiles through the Open Runtime only;
             // the radio switch for the launcher, and "on" for the Open Runtime.
-            for (op, key) in [(GET, SCAN), (GET, PROFILE), (EXECUTE, PROFILE)] {
+            for (op, key) in [(GET, SCAN), (GET, PROFILE), (EXECUTE, PROFILE), (EXECUTE, WIFI_SECRET)] {
                 assert_eq!(lane_of(&mut rt, who, op, key, 0) == Some(7), who == OPEN_APPS, "op {op} key {key} by {who}");
             }
             assert_eq!(lane_of(&mut rt, who, EXECUTE, RADIO, 1) == Some(7), who == LAUNCHER || who == OPEN_APPS);
@@ -673,6 +675,7 @@ mod tests {
                 assert_eq!(lane_of(&mut rt, who, op, APPSTORE, 0) == Some(6), who == OPEN_APPS);
             }
             assert!(denied(&mut rt, who, EXECUTE, SCAN, 0));
+            assert!(denied(&mut rt, who, GET, WIFI_SECRET, 0));
             assert!(denied(&mut rt, who, GET, NETWORK, 0) && denied(&mut rt, who, EXECUTE, NETWORK, 0));
             assert!(denied(&mut rt, who, GET, RADIO_TEST, 0) && denied(&mut rt, who, EXECUTE, RADIO_TEST, 0));
         }

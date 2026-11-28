@@ -6,9 +6,16 @@
  * "accept any certificate" mode, because a supplicant that skips this check
  * hands the user's password hash to any access point with the right name.
  *
- * No allocation: the caller supplies eap_tls_size() bytes. Not linked into
- * Radio yet (targets/moto-g-pure/README.md, "Enterprise Wi-Fi"); the host
- * test against hostap's EAP server runs exactly this file.
+ * TLS 1.2 only, with the suites RADIUS servers commonly speak (ECDHE or RSA
+ * key exchange, AES-GCM or AES-CBC records) and RSA or ECDSA certificates:
+ * `profile` below, a narrower br_ssl_client_init_full, so Radio links less.
+ *
+ * No allocation: the caller supplies eap_tls_size() bytes. In Radio that is
+ * the memory the HTTPS test's TLS client uses between its requests
+ * (services/radio/tls.c radio_tls_memory): one join never runs during that
+ * test. The record buffer is the one-direction kind (BR_SSL_BUFSIZE_MONO),
+ * as EAP takes turns. Radio links this file (targets/moto-g-pure/join.rs);
+ * the host tests (tests/integration and test_eap.sh hostap) run exactly it.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -41,8 +48,13 @@ struct eap_tls {
 	size_t recs;
 	int up;
 	int dead;
-	unsigned char io[BR_SSL_BUFSIZE_BIDI];
+	unsigned char io[BR_SSL_BUFSIZE_MONO];
 };
+
+/* Radio lends this session the HTTPS test's memory (services/radio/tls.c),
+ * whose size is at least this. */
+_Static_assert(sizeof(struct eap_tls) <= sizeof(br_ssl_client_context) + sizeof(br_x509_minimal_context) +
+	       BR_SSL_BUFSIZE_MONO + 16384, "the 802.1X session must fit in radio_tls_memory");
 
 size_t eap_tls_size(void)
 {
@@ -96,6 +108,53 @@ static int anchor_from(struct eap_tls *t, const unsigned char *der, size_t len)
 		return -1;
 	}
 	return 0;
+}
+
+/* The client: TLS 1.2, these suites, RSA and ECDSA (certificates signed
+ * with SHA-1 to SHA-512), and the one trust anchor. */
+static void profile(struct eap_tls *t)
+{
+	static const uint16_t suites[] = {
+		BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+		BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		BR_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		BR_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+		BR_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+		BR_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+		BR_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+		BR_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+		BR_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+		BR_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+		BR_TLS_RSA_WITH_AES_128_GCM_SHA256,
+		BR_TLS_RSA_WITH_AES_256_GCM_SHA384,
+		BR_TLS_RSA_WITH_AES_128_CBC_SHA256,
+		BR_TLS_RSA_WITH_AES_128_CBC_SHA,
+		BR_TLS_RSA_WITH_AES_256_CBC_SHA,
+	};
+	static const br_hash_class *const hashes[] = {
+		&br_sha1_vtable, &br_sha224_vtable, &br_sha256_vtable, &br_sha384_vtable, &br_sha512_vtable
+	};
+	br_ssl_client_context *cc = &t->sc;
+	int id;
+
+	br_ssl_client_zero(cc);
+	br_ssl_engine_set_versions(&cc->eng, BR_TLS12, BR_TLS12);
+	br_x509_minimal_init(&t->xc, &br_sha256_vtable, &t->anchor, 1);
+	br_ssl_engine_set_suites(&cc->eng, suites, sizeof suites / sizeof suites[0]);
+	br_ssl_client_set_default_rsapub(cc);
+	br_ssl_engine_set_default_rsavrfy(&cc->eng);
+	br_ssl_engine_set_default_ecdsa(&cc->eng);
+	br_x509_minimal_set_rsa(&t->xc, br_ssl_engine_get_rsavrfy(&cc->eng));
+	br_x509_minimal_set_ecdsa(&t->xc, br_ssl_engine_get_ec(&cc->eng), br_ssl_engine_get_ecdsa(&cc->eng));
+	for (id = br_sha1_ID; id <= br_sha512_ID; id++) {
+		br_ssl_engine_set_hash(&cc->eng, id, hashes[id - br_sha1_ID]);
+		br_x509_minimal_set_hash(&t->xc, id, hashes[id - br_sha1_ID]);
+	}
+	br_ssl_engine_set_x509(&cc->eng, &t->xc.vtable);
+	br_ssl_engine_set_prf_sha256(&cc->eng, &br_tls12_sha256_prf);
+	br_ssl_engine_set_prf_sha384(&cc->eng, &br_tls12_sha384_prf);
+	br_ssl_engine_set_default_aes_gcm(&cc->eng);
+	br_ssl_engine_set_default_aes_cbc(&cc->eng);
 }
 
 /* Move whatever the engine has ready into our two queues. */
@@ -160,10 +219,9 @@ int eap_tls_open(void *mem, const unsigned char *ca, size_t ca_len, const char *
 		return -1;
 	if (anchor_from(t, ca, ca_len) < 0)
 		return -1;
-	br_ssl_client_init_full(&t->sc, &t->xc, &t->anchor, 1);
-	br_ssl_engine_set_versions(&t->sc.eng, BR_TLS12, BR_TLS12);
+	profile(t);
 	br_x509_minimal_set_time(&t->xc, days, seconds);
-	br_ssl_engine_set_buffer(&t->sc.eng, t->io, sizeof(t->io), 1);
+	br_ssl_engine_set_buffer(&t->sc.eng, t->io, sizeof(t->io), 0);
 	br_ssl_engine_inject_entropy(&t->sc.eng, entropy, entropy_len);
 	if (cert) {
 		int kind;

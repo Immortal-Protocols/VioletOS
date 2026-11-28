@@ -1,5 +1,6 @@
-//! Infrastructure station management frames for a WPA2-Personal CCMP network
-//! or an open one, and the frames that carry WPA3-Personal SAE (sae.rs).
+//! Infrastructure station management frames for a CCMP network (WPA2 or
+//! WPA3, Personal or Enterprise) or an open one, and the frames that carry
+//! WPA3-Personal SAE (sae.rs).
 use super::passive_scan::AccessPoint;
 
 /// The RSN element for an access point without management frame protection:
@@ -17,8 +18,9 @@ pub const RSN_MAX: usize = 28;
 /// point refuses SAE without it.
 pub fn rsne(ap: &AccessPoint, out: &mut [u8; RSN_MAX]) -> usize {
     out[..RSN.len()].copy_from_slice(RSN);
-    if ap.akm == 6 || ap.akm == 8 {
-        out[19] = ap.akm; // PSK with SHA-256 (00-0F-AC:6) or SAE (00-0F-AC:8)
+    if matches!(ap.akm, 1 | 5 | 6 | 8) {
+        // PSK with SHA-256 (00-0F-AC:6), SAE (:8), 802.1X (:1) or 802.1X with SHA-256 (:5).
+        out[19] = ap.akm;
     }
     let mfp = if ap.akm == 8 { ap.mfp.max(1) } else { ap.mfp };
     if mfp == 0 {
@@ -63,7 +65,19 @@ pub fn request(ap: &AccessPoint, station: [u8; 6], associate: bool, out: &mut [u
     let mut rsn = [0; RSN_MAX];
     let n = rsne(ap, &mut rsn);
     out[pos..pos + n].copy_from_slice(&rsn[..n]);
-    pos + n
+    pos += n;
+    if let Some(x) = rsnxe(ap) {
+        out[pos..pos + x.len()].copy_from_slice(&x);
+        pos += x.len();
+    }
+    pos
+}
+
+/// The RSN Extension element this station sends: with SAE by hash-to-element
+/// (which `sae::choose` picks when the access point has it) it says so
+/// (bit 5), in the association request and again in message 2. None otherwise.
+pub fn rsnxe(ap: &AccessPoint) -> Option<[u8; 3]> {
+    (ap.akm == 8 && (ap.h2e || ap.h2e_only)).then_some([244, 1, 1 << 5])
 }
 
 /// An SAE authentication frame (algorithm 3) to `ap`: `body` is what sae.rs
@@ -210,7 +224,15 @@ pub fn firmware_peer(ap: &AccessPoint, aid: u16) -> ([u8; 116], [u8; 168]) {
     bss[50] = basic_rate(ap);
     // Basic PHY type, then gen4m's auth mode and encryption status:
     // WPA2-PSK (7) with AES (6), or open (0) with encryption disabled (1).
-    let (auth, enc) = if ap.open { (0, 1) } else { (7, 6) };
+    // SAE is gen4m's AUTH_MODE_WPA3_SAE (11) and 802.1X its AUTH_MODE_WPA2
+    // (6), both with AES: values from the vendor driver's enum, not yet seen
+    // accepted by this firmware.
+    let (auth, enc) = match ap.akm {
+        _ if ap.open => (0, 1),
+        8 => (11, 6),
+        1 | 5 => (6, 6),
+        _ => (7, 6),
+    };
     bss[52..56].copy_from_slice(&[phy, auth, enc, 1 << phy]);
     bss[58] = 2;
     bss[69..71].copy_from_slice(&[if ap.channel > 14 { 2 } else { 1 }, ap.channel]);
