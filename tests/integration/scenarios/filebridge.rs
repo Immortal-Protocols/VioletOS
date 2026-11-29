@@ -224,3 +224,32 @@ fn the_open_runtime_holds_no_storage_capability() {
     assert!(fs.contents("/data/notes").is_none() && fs.writable("/data/notes", true, true, 0).is_none());
     assert!(fs.local_mut().replace("/tmp/t", b"t", 0) && fs.contents("/tmp/t").is_some());
 }
+
+#[test]
+fn the_bridge_writes_an_update_itself() {
+    // update.rs on AArch64: the inactive boot slot is reached only through
+    // the bridge's UPDATE, which writes the staged piece it holds; the
+    // runtime's SECTORS never names the slot.
+    let (mut rt, _b) = fb::phone(vec![notes()]);
+    for bit in [proto::SLOT, proto::HASH] {
+        assert_eq!(fb::data::app_call(crate::protocol::GET, bit, 0).op, crate::protocol::OFFLINE);
+    }
+    let piece = "/data/agent.ota-staging";
+    // Only an updater's staging file, and only one that is there.
+    assert!(rt.fs.replace("/data/notes", b"x", 1));
+    assert_eq!(fb::data::update(proto::UPDATE_WRITE, "/data/notes", &[0, 0]).err(), Some(proto::EINVAL));
+    assert_eq!(fb::data::update(proto::UPDATE_WRITE, piece, &[0, 0]).err(), Some(proto::ENOENT));
+    assert_eq!(fb::data::update(proto::UPDATE_WRITE, piece, &[proto::HASH, 0]).err(), Some(proto::EINVAL));
+    // A piece of the wrong exact size stays staged; a good one is read,
+    // removed and written by the bridge (2 sectors; the host disk has no slot).
+    assert!(rt.fs.replace(piece, &[7u8; 700], 1));
+    assert_eq!(fb::data::update(proto::UPDATE_WRITE, piece, &[0, 512]).err(), Some(proto::EINVAL));
+    assert!(rt.fs.stat(piece).is_some());
+    let (_, n) = fb::data::update(proto::UPDATE_WRITE, piece, &[0, 0]).expect("written");
+    assert_eq!(n, 2);
+    assert!(rt.fs.absent(piece));
+    // The slot's facts and hash are asked of the bridge too.
+    assert!(fb::data::update(proto::UPDATE_INFO, "", &[]).is_ok());
+    assert!(fb::data::update(proto::UPDATE_HASH, "", &[0, 1]).is_ok());
+    assert_eq!(fb::data::update(7, "", &[]).err(), Some(proto::EINVAL));
+}

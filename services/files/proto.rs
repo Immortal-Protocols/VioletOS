@@ -92,11 +92,29 @@ pub const STORED: u32 = 19;
 /// APPS_CHECK only, with no path: its answer (vfsproto `REPLY` onwards) in
 /// the window, words [status, epoch, value low, high, more, length].
 pub const RELAY: u32 = 30;
-/// Sectors of the installed apps' extent, or of the inactive boot slot
-/// (update.rs): Runtime's APPSTORE request words [op (GET or EXECUTE)],
-/// `value` (never with vfsproto's VFS bit) and `arg`, the sectors through
-/// the window. words [Runtime's answer: op, value, arg].
+/// Sectors of the installed apps' extent: Runtime's APPSTORE request words
+/// [op (GET or EXECUTE)], `value` (never with vfsproto's VFS bit nor the
+/// boot slot's SLOT or HASH bits: updates are `UPDATE`'s) and `arg`, the
+/// sectors through the window. words [Runtime's answer: op, value, arg].
 pub const SECTORS: u32 = 31;
+/// A full-system update's step into the inactive boot slot (runtime/open/
+/// update.rs), which the bridge does itself with the staged piece it holds
+/// under /data: `value` UPDATE_INFO (words [Runtime's answer: op, value,
+/// arg]), UPDATE_HASH (words [first, count]: the answer's words likewise)
+/// or UPDATE_WRITE (the path: one of `UPDATERS`' staging files; words
+/// [sector, exact length or 0]): the piece is read, removed and written at
+/// `sector`, `value` the sectors written. The runtime's own request only.
+pub const UPDATE: u32 = 32;
+pub const UPDATE_INFO: u32 = 0;
+pub const UPDATE_HASH: u32 = 1;
+pub const UPDATE_WRITE: u32 = 2;
+/// The staging files an update is written from (update.rs `staging` of
+/// wifi.rs SETTINGS_APP and appstore.rs INSTALLER).
+pub const UPDATERS: [&str; 2] = ["/data/settings.ota-staging", "/data/agent.ota-staging"];
+/// In APPSTORE's value: the inactive boot slot, and its read-back hash
+/// (services/storage/storage.rs).
+pub const SLOT: u32 = 1 << 31;
+pub const HASH: u32 = 1 << 30;
 /// Emulator test images only (cfg files_fault_probe, never the handset nor
 /// a release): the bridge panics while serving it, to show the supervisor
 /// restarts it alone and the Open Runtime gets EIO (runtime/open/mod.rs).
@@ -114,6 +132,7 @@ pub const WANTED: u32 = 8;
 /// /data is loaded (LOAD answered) since the bridge last started.
 pub const LOADED: u32 = 16;
 
+pub const EPERM: i32 = -1;
 pub const ENOENT: i32 = -2;
 /// The bridge faulted while it served this request and the supervisor
 /// started it again (services/files/process.rs), or Storage failed.
