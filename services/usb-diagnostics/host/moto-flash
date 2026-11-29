@@ -16,6 +16,7 @@ puts the image in boot_a too, so the phone never boots Android and a bad
 image in B falls back to a working VioletOS in A. --slot-a refreshes A later.
 """
 import argparse
+import fcntl
 import json
 import struct
 import subprocess
@@ -49,7 +50,11 @@ def violet():
 
 def in_fastboot():
     result = ok("fastboot", "devices", timeout=10)
-    return bool(result and result.stdout.strip())
+    devices = result.stdout.split() if result else []
+    if len(devices) > 2:
+        # fastboot names no device, so with two in fastboot it could flash the wrong one.
+        raise SystemExit("More than one phone is in fastboot; flash them one at a time")
+    return bool(devices)
 
 
 def moto_serial():
@@ -241,6 +246,14 @@ def main():
     parser.add_argument("--slot-a", action="store_true",
                         help="also flash the image to slot A, VioletOS's fallback")
     args = parser.parse_args()
+    # fastboot and adb name no device, so two flashes at once (two phones, or two
+    # worktrees) could cross. Every moto-flash on this computer takes turns.
+    held = open("/tmp/violet-moto-flash.lock", "w")
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("Another moto-flash is running on this computer; waiting for it")
+        fcntl.flock(held, fcntl.LOCK_EX)
     if not args.fastboot_only and not args.image.is_file():
         raise SystemExit(f"{args.image} not found")
     sparse = None
