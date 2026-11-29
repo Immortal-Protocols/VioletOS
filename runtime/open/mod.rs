@@ -1536,7 +1536,7 @@ impl Runtime {
         }
         let next_frame = self.beam.frame_ns + u64::from(self.beam.period_us()) * 1000 + 200_000;
         for app in self.apps.iter().flatten().filter(|a| a.life.state != lifecycle::State::Frozen) {
-            if let Some(([_, y0, _, y1], _)) = app.surface.as_ref().and_then(|s| s.pending) {
+            if let Some(([_, y0, _, y1], _, _)) = app.surface.as_ref().and_then(|s| s.pending) {
                 // Just as the beam leaves the rows.
                 wake = wake.min(now + self.beam.wait_ns(y0, y1).max(50_000));
             }

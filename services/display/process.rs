@@ -31,14 +31,26 @@ const SURFACE_STEP: usize = 0x10_0000;
 const OPEN_SURFACE: usize = 0x0a20_0000;
 const RING: usize = 0x0980_7000;
 const KEY_WINDOW: usize = 0x0981_0000;
-/// Capability slots (supervisor.c `display_caps`): Touch's endpoint,
-/// Storage's, and this process's own VSpace (to clean scanout on AArch32).
+/// Capability slots (supervisor.c, Display's block in `wire` and the
+/// handset's touch wiring): Touch's endpoint, Storage's, this process's own
+/// VSpace (to clean scanout on AArch32), and the Open Runtime's notification
+/// (to wake it for a touch on its rows, handset).
 const SLOT_TOUCH: u32 = 4;
 const SLOT_STORAGE: u32 = 5;
 const SLOT_VSPACE: u32 = 6;
+const SLOT_OPEN_WAKE: u32 = 7;
+/// What wakes this thread besides a request, on the notification the
+/// supervisor binds to it: its timekeeper deadline, and Touch's signal that
+/// a report is in the ring (handset).
+const TOUCH_SIGNAL: u32 = 1 << 26;
 
 extern "C" {
     fn vspace_clean(cap: u32, start: usize, end: usize) -> i32;
+    /// The supervisor's timekeeper (runtime/transport.c): whether it serves
+    /// this process, and a signal `ms` from now on the bound notification.
+    fn timekeeper_live() -> u32;
+    fn timekeeper_arm_ms(ms: u32);
+    fn worker_signal(cap: u32);
 }
 
 mod font {
@@ -227,10 +239,37 @@ impl server::Board for Board {
 }
 
 pub fn run() -> ! {
+    use server::Board as _;
     let mut d = server::Display::new();
     let mut board = Board { read: None };
+    let timer = unsafe { timekeeper_live() } != 0;
+    // The deadline asked for last (a later one need not be asked for again:
+    // an early pass costs nothing).
+    let mut armed: Option<u64> = None;
     loop {
+        if timer {
+            let now = board.now_ns();
+            if let Some(ms) = d.next_tick_ms(now, board.ring_live()) {
+                let at = now + ms as u64 * 1_000_000;
+                if armed.map_or(true, |a| at < a || a <= now) {
+                    unsafe { timekeeper_arm_ms(ms) };
+                    armed = Some(at);
+                }
+            }
+        }
         let (badge, m) = Message::receive(SERVER);
+        if badge & (TIMER_BADGE | TOUCH_SIGNAL) != 0 {
+            // A signal, not a message: nobody waits for a reply. Touch's,
+            // while nothing covers the Open Runtime's rows, is passed on to
+            // it (it asks for its touches); otherwise the reports are read here.
+            if badge & TOUCH_SIGNAL != 0 && d.touch_arrived(&mut board) {
+                unsafe { worker_signal(SLOT_OPEN_WAKE) };
+            }
+            if badge & TIMER_BADGE != 0 {
+                d.tick(&mut board);
+            }
+            continue;
+        }
         d.call(&mut board, badge, m).reply();
     }
 }

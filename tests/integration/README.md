@@ -80,7 +80,7 @@ fn an_app_cannot_read_settings_networks() {
 | `w.app(i).touch(address, Access::Write)` | The app reads, writes or runs memory: `Ok`, a signal to its handler, or the status it was ended with. |
 | `w.advance_secs(n)`, `w.advance_ms(n)` | Time passes; the runtime's loop runs throughout. |
 | `w.tap(x, y)`, `w.finger(x, y, down)`, `w.enter("1357")`, `w.answer_prompt(true)` | The touch controller, read by Display first. `tap` returns the app that got the touch. |
-| `w.present(i, colour)`, `w.screen.pixel(x, y)`, `crate::display::with(\|d, board\| ...)` | What the app draws (into the Open Runtime's surface, then `SCREEN_SHOW`; Display's answer code), what the panel shows, and Display itself. |
+| `w.present(i, colour)`, `w.screen.pixel(x, y)`, `crate::display::with(\|d, board\| ...)` | What the app draws (into the Open Runtime's surface, then `SCREEN_SHOW`; Display's answer code), what the panel shows, and Display itself (`d.tick(board)` is a pass of Display's own timer, with no call from the Open Runtime). |
 | `w.log()`, `w.logged("text")`, `w.mark()` + `w.since(mark)` | The log. |
 | `w.rt` | The runtime itself, for anything else (`w.rt.shield`, `w.rt.fs`, `w.rt.pool`, ...). |
 | `serve_through_runtime(handler)` | Put a service's request handler behind Runtime's tickets, as an open app reaches one. |

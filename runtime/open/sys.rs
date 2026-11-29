@@ -44,7 +44,8 @@ pub const SLOT_WAKE: u32 = 11;
 const SLOT_PROBE: u32 = 12;
 /// The badge a timer expiry arrives with (fault badges are below 0x8000).
 pub const TIMER_BADGE: u32 = 1 << 27;
-/// The badge Touch signals with when it has put a report in the ring (handset).
+/// The badge Display signals with when Touch has put a report in the ring
+/// that may be this process's (handset).
 pub const TOUCH_BADGE: u32 = 1 << 26;
 pub const NOTIFY_BADGES: u32 = TIMER_BADGE | TOUCH_BADGE;
 /// Above the 100 every process runs at, while the timer works: the Open

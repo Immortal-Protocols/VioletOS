@@ -89,8 +89,14 @@ enum { SENTINEL_ROOT_KEY = 0x09320000 };
 // The services (own_stack) keep their stacks out of the image too, so they get
 // the same SERVICE_WINDOW.
 enum { OPEN_WINDOW = 0x80000, SERVICE_WINDOW = 0x80000 };
-// Display's capabilities beside its endpoint (services/display/process.rs).
-enum { DISPLAY_SLOT_TOUCH = 4, DISPLAY_SLOT_STORAGE = 5, DISPLAY_SLOT_VSPACE = 6 };
+// Display's capabilities beside its endpoint (services/display/process.rs),
+// and the badge Touch's signal reaches it with (handset). Display's thread
+// has a notification of its own bound to it: the timekeeper's deadlines and
+// Touch's signal end its receive, so the trusted UI's idle lock, passcode
+// check and touches under an overlay do not wait for the Open Runtime.
+enum { DISPLAY_SLOT_TOUCH = 4, DISPLAY_SLOT_STORAGE = 5, DISPLAY_SLOT_VSPACE = 6, DISPLAY_SLOT_OPEN_WAKE = 7,
+       DISPLAY_TOUCH_BADGE = 1u << 26 };
+static seL4_CPtr display_note;
 // The Open Runtime's CSpace and the capabilities the supervisor places in it.
 // Runtime knows it as client 9, an identity no catalog app uses.
 // OPEN_BITS: a slot for each 4 KiB page of its pool and one more for each
@@ -977,7 +983,11 @@ static void open_runtime(void) {
   // reaches GIC interrupt 203, bound to Touch's thread. Touch reads each
   // report as it arrives into a ring Display maps read-only at 0x09807000
   // (Display routes every touch, system/compositor/server.rs), then signals
-  // the Open Runtime's notification, which asks Display for its touches.
+  // Display's notification. While nothing covers the Open Runtime's rows
+  // Display passes the signal on to the Open Runtime's, which asks Display
+  // for its touches; while the lock screen, the pad or a prompt is up it
+  // reads them itself and the Open Runtime is not woken. (Without Display's
+  // notification Touch signals the Open Runtime, as before.)
   // The mark in word 0 tells Touch its capabilities are in place.
   if (procs[TOUCH].package) {
     unsigned ring = create(ram, seL4_ARM_SmallPageObject);
@@ -994,7 +1004,12 @@ static void open_runtime(void) {
           !seL4_TCB_BindNotification(procs[TOUCH].task.thread, notification)) {
         check(seL4_CNode_Copy(procs[TOUCH].task.caps, TOUCH_SLOT_IRQ, CAP_BITS, seL4_CapInitThreadCNode,
                               irq, SEL4_DEPTH, seL4_AllRights));
-        grant(&procs[TOUCH].task, TOUCH_SLOT_OPEN, wake, OPEN_TOUCH_BADGE, false);
+        if (display_note) {
+          grant(&procs[TOUCH].task, TOUCH_SLOT_OPEN, display_note, DISPLAY_TOUCH_BADGE, false);
+          grant(&procs[DISPLAY].task, DISPLAY_SLOT_OPEN_WAKE, wake, OPEN_TOUCH_BADGE, false);
+        } else {
+          grant(&procs[TOUCH].task, TOUCH_SLOT_OPEN, wake, OPEN_TOUCH_BADGE, false);
+        }
         // Its own thread: it rises to the Open Runtime's priority once its
         // firmware is loaded, so a report is read as soon as it arrives.
         check(seL4_TCB_SetMCPriority(procs[TOUCH].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
@@ -1352,9 +1367,10 @@ static void wire(void) {
   // samples Touch itself (it routes every touch before the Open Runtime sees
   // one), checks the passcode with Storage's key block through a page only
   // the two share (Storage at 0x0d320000, Display at 0x09810000), and cleans
-  // its cached scanout (its own VSpace, on AArch32). It runs only when called,
-  // and at the Open Runtime's priority, so a present or a touch is not held
-  // behind the services that poll at 100.
+  // its cached scanout (its own VSpace, on AArch32). It runs when called, on
+  // its own timer and on Touch's signal (the notification bound to its thread,
+  // display_note), at the Open Runtime's priority, so a present or a touch is
+  // not held behind the services that poll at 100.
   if (procs[DISPLAY].task.pd) {
     struct task *d = &procs[DISPLAY].task;
     grant(d, DISPLAY_SLOT_TOUCH, procs[TOUCH].ep, DISPLAY, false);
@@ -1367,6 +1383,8 @@ static void wire(void) {
       map_shared(window, d, 0x09810000, seL4_AllRights);
     }
     check(seL4_TCB_SetPriority(d->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    seL4_CPtr note = create(ram, seL4_NotificationObject);
+    if (!seL4_TCB_BindNotification(d->thread, note)) display_note = note;
 #ifndef VIOLET_MOTO
     // QEMU's Touch has no interrupt and only answers Display's samples: at
     // the same priority, a sample is not held behind the polling services.
@@ -1626,6 +1644,7 @@ static void wire(void) {
 }
 static void dismantle(void) {
   timekeeper_stop();
+  display_note = 0;
   for (unsigned i = 1; i < TOTAL; i++)
     if (procs[i].task.thread)
       check(seL4_TCB_Suspend(procs[i].task.thread));

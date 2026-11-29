@@ -59,7 +59,7 @@ impl Boot {
         data.extend_from_slice(secret.map_or(&[][..], |s| &s[..]));
         let r = Req { op: UNLOCK, ..Req::default() };
         let n = encode(&mut self.win, &r, b"", b"", b"", &data).unwrap();
-        self.m.serve(&mut self.d, &mut self.win, n, 0);
+        self.m.serve(&mut self.d, &mut self.win, n, 0, mount::Caller::Display);
         let a = answer(&self.win);
         KeyInfo::decode(a.value, &self.win[REPLY..REPLY + a.len])
     }
@@ -69,7 +69,7 @@ impl Boot {
     fn call(&mut self, op: u32, flags: u32, path: &str, data: &[u8]) -> Result<Vec<u8>, i32> {
         let r = Req { op, flags, offset: 0, len: 0, mode: if op == READ { DATA_MAX as u32 } else { 0o644 }, time: 9, epoch: self.epoch };
         let n = encode(&mut self.win, &r, path.as_bytes(), b"", b"", data).unwrap();
-        self.m.serve(&mut self.d, &mut self.win, n, 0);
+        self.m.serve(&mut self.d, &mut self.win, n, 0, mount::Caller::Runtime);
         let a = answer(&self.win);
         if a.status != 0 {
             return Err(a.status);
@@ -336,7 +336,7 @@ fn a_passcode_set_through_storage_is_needed_counted_and_changed_without_rewritin
         data.extend_from_slice(&new.unwrap_or([0; 32]));
         let r = Req { op: SETPIN, ..Req::default() };
         let n = encode(&mut b.win, &r, b"", b"", b"", &data).unwrap();
-        b.m.serve(&mut b.d, &mut b.win, n, 0);
+        b.m.serve(&mut b.d, &mut b.win, n, 0, mount::Caller::Display);
         let a = answer(&b.win);
         KeyInfo::decode(a.value, &b.win[REPLY..REPLY + a.len])
     };
@@ -365,6 +365,42 @@ fn a_passcode_set_through_storage_is_needed_counted_and_changed_without_rewritin
     let (mut e, _) = Boot::new(&dev, None);
     assert_eq!(e.unlock(Some(&secret(1))).state, crate::vfsproto::WRONG);
     assert_eq!(e.unlock(Some(&secret(4))).state, crate::vfsproto::OPEN);
+}
+
+#[test]
+fn the_passcodes_requests_are_judged_on_the_request_served() {
+    // storage.rs serves the Open Runtime from a window it can rewrite at any
+    // time: Mount::serve decodes once and judges that (mount.rs `may`).
+    let dev = TestDisk::new(QEMU);
+    let (mut b, _) = Boot::new(&dev, None);
+    let send = |b: &mut Boot, op: u32, data: &[u8], who: mount::Caller| -> (bool, Vec<u8>) {
+        let r = Req { op, ..Req::default() };
+        let n = encode(&mut b.win, &r, b"", b"", b"", data).unwrap();
+        let before = b.win.clone();
+        let served = b.m.serve(&mut b.d, &mut b.win, n, 0, who);
+        assert!(served || b.win == before, "a refused request is not answered");
+        (served, b.win.clone())
+    };
+    let mut with_secret = vec![1u8; ENTROPY];
+    with_secret.extend_from_slice(&[5; 32]);
+    let setpin = vec![2u8; SETPIN_LEN];
+    // The Open Runtime: the boot's UNLOCK, and files; never a secret or SETPIN.
+    assert!(send(&mut b, UNLOCK, &vec![1u8; ENTROPY], mount::Caller::Runtime).0);
+    assert!(!send(&mut b, UNLOCK, &with_secret, mount::Caller::Runtime).0);
+    assert!(!send(&mut b, SETPIN, &setpin, mount::Caller::Runtime).0);
+    assert!(send(&mut b, HELLO, b"", mount::Caller::Runtime).0);
+    // Display: the key block's requests and nothing else, not even a malformed one.
+    assert!(send(&mut b, UNLOCK, &with_secret, mount::Caller::Display).0);
+    assert!(!send(&mut b, HELLO, b"", mount::Caller::Display).0);
+    assert!(!b.m.serve(&mut b.d, &mut b.win, 3, 0, mount::Caller::Display));
+    // A file request rewritten into a key request after it was judged reaches
+    // the filesystem, which serves none (EINVAL), and the key block is untouched.
+    for op in [UNLOCK, SETPIN] {
+        let r = Req { op, epoch: b.epoch, ..Req::default() };
+        let n = encode(&mut b.win, &r, b"", b"", b"", &setpin).unwrap();
+        b.m.vfs.serve(&mut b.win, n);
+        assert_eq!(answer(&b.win).status, EINVAL);
+    }
 }
 
 /// An earlier build's unencrypted volume at `p` (cipher 1, a filesystem in

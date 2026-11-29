@@ -2,9 +2,12 @@
 //! interrupt ring on the handset, which only Display maps; Touch itself when
 //! asked to sample) and routes every report (system/compositor/server.rs):
 //! the lock screen, the passcode pad, the prompts and the band keep theirs,
-//! and this process is handed only those on its own rows. Touch still
-//! signals this process's notification (sys::TOUCH_BADGE) for each report it
-//! puts in the ring, so a touch reaches the app in front without a poll.
+//! and this process is handed only those on its own rows. Touch signals
+//! Display for each report it puts in the ring, and Display passes the
+//! signal on to this process's notification (sys::TOUCH_BADGE) while nothing
+//! of the system covers its rows, so a touch reaches the app in front
+//! without a poll. Under the lock screen, the pad or a prompt it is not
+//! woken, and `down` stays false.
 use super::sys;
 use crate::protocol::*;
 

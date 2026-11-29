@@ -376,3 +376,93 @@ fn no_disk_means_nothing_was_kept() {
     assert!(st & ST_OPENED != 0 && st & ST_LOCKED == 0);
     let _ = server::key_call(&mut p, vfsproto::UNLOCK, &[0; vfsproto::ENTROPY]);
 }
+
+/// A key of the pad pressed and lifted through Touch's ring, with nothing
+/// from the Open Runtime: Display reads it on Touch's signal.
+fn ring_key(d: &mut Display, p: &mut Phone, n: usize) {
+    let [x, y, w, h] = trusted::pad_rect(n);
+    let (x, y) = ((x + w / 2) as i32, (y + h / 2) as i32);
+    p.now += 800_000_000;
+    p.ring.push_back((x, y, true));
+    assert!(!d.touch_arrived(p), "the Open Runtime was woken for a key of the lock screen");
+    assert_eq!(d.state(p) & ST_DOWN, 0, "the Open Runtime was told a key is held");
+    p.now += 100_000_000;
+    p.ring.push_back((x, y, false));
+    assert!(!d.touch_arrived(p));
+}
+
+#[test]
+fn the_lock_screen_works_with_no_call_from_the_open_runtime() {
+    let (mut d, mut p) = phone(Some("2468"));
+    p.ring_live = true;
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    // Display passes on its own while the lock screen is up.
+    assert_eq!(d.next_tick_ms(p.now, true), Some(250));
+    assert_eq!(d.next_tick_ms(p.now, false), Some(16));
+    for c in "2468".bytes() {
+        ring_key(&mut d, &mut p, (c - b'1') as usize);
+    }
+    ring_key(&mut d, &mut p, 11);
+    // The check runs in slices on Display's own passes (this clock stands
+    // still within one, so the first may finish it).
+    for _ in 0..100 {
+        if d.state(&mut p) & ST_CHECKING == 0 {
+            break;
+        }
+        assert_eq!(d.next_tick_ms(p.now, true), Some(8));
+        p.now += 8_000_000;
+        d.tick(&mut p);
+    }
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    // Open, a report is the Open Runtime's to ask for: it is woken, and
+    // while its finger is down it is told so.
+    p.ring.push_back((360, 800, true));
+    assert!(d.touch_arrived(&mut p));
+    assert_eq!(p.ring.len(), 1, "Display read the Open Runtime's touch itself");
+    let r = d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_TOUCH, 0));
+    assert_eq!(r.arg, 1);
+    assert!(r.value & ST_DOWN != 0);
+}
+
+#[test]
+fn the_open_runtime_never_sees_a_finger_on_the_lock_screen() {
+    let (mut d, mut p) = phone(Some("1357"));
+    // Sampled the way QEMU's Touch is, and through the Open Runtime's own calls.
+    p.finger = Some((140, 870));
+    let r = d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_TOUCH, TOUCH_SAMPLE));
+    assert_eq!(r.arg, 0);
+    assert_eq!(r.value & ST_DOWN, 0, "a key held on the lock screen showed in the state word");
+    assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").value & ST_DOWN, 0);
+    p.finger = None;
+    d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_TOUCH, TOUCH_SAMPLE));
+    // Display's own pass samples too, and says nothing either.
+    p.now += 1_000_000_000;
+    p.finger = Some((140, 870));
+    d.tick(&mut p);
+    assert_eq!(d.state(&mut p) & ST_DOWN, 0);
+}
+
+#[test]
+fn the_idle_lock_does_not_wait_for_the_open_runtime() {
+    let (mut d, mut p) = phone(Some("1357"));
+    assert_eq!(enter(&mut d, &mut p, "1357") & EV_OPENED, EV_OPENED);
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    // Unlocked, Display's timer is set for the idle lock (a minute at most
+    // at a time), and for just after it once it is near.
+    assert_eq!(d.next_tick_ms(p.now, true), Some(60_001));
+    let at = d.touched_ns + trusted::AUTO_LOCK_NS;
+    assert_eq!(d.next_tick_ms(at - 2_000_000_000, true), Some(2_001));
+    // A client that only presents, and never syncs, still meets it.
+    p.now += trusted::AUTO_LOCK_NS + 1;
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 600, W, 700)).op, BUSY);
+    assert!(d.state(&mut p) & ST_LOCKED != 0 && mode(&mut d, &mut p) == Mode::Lock);
+    // And one that calls nothing at all: Display's own pass locks.
+    let (mut d, mut p) = phone(Some("1357"));
+    enter(&mut d, &mut p, "1357");
+    assert!(d.state(&mut p) & ST_LOCKED == 0);
+    p.now += trusted::AUTO_LOCK_NS + 1;
+    d.tick(&mut p);
+    assert!(d.state(&mut p) & ST_LOCKED != 0);
+    assert_eq!(p.pixel(45, 805), ui::PANEL, "the lock screen is drawn");
+    assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_IDLE, EV_IDLE, "the Open Runtime is told why");
+}

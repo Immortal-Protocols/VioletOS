@@ -9,9 +9,10 @@ static seL4_MessageInfo_t message(unsigned words) {
 }
 /* Interrupt-driven touch (docs/8ms-frame-pipeline-rfc.md). On the handset
    the supervisor binds the controller's interrupt to this thread, maps a
-   ring shared read-only with the Open Runtime, and gives a capability that
-   signals the Open Runtime: each report is read once, as it arrives, and
-   the Open Runtime wakes for it. Runtime's polled samples still work. */
+   ring shared read-only with Display, and gives a capability that signals
+   Display (supervisor.c): each report is read once, as it arrives, and
+   Display routes it (system/compositor/server.rs), waking the Open Runtime
+   only for touches on its rows. Display's samples still work. */
 enum { IRQ_SLOT = 9, OPEN_SLOT = 10, TCB_SLOT = 11, EVENT_PRIORITY = 150, IRQ_BADGE = 1u << 20, RING_CAP = 64,
        RING_GIVEN = 0x31515249 /* "IRQ1" */, RING_LIVE = 0x4556494c /* "LIVE" */ };
 #define ring ((volatile unsigned *)0x09007000)

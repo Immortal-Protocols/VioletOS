@@ -79,12 +79,12 @@ impl writeback::Port for Port {
             let Some(st) = s.as_mut() else { return writeback::Reply { status: writeback::ENXIO, epoch: 0, value: 0, more: false } };
             let n = writeback::proto::encode(&mut st.win, r, path, b"", b"", data).unwrap();
             let now = clock::now_ns() / 1_000_000_000;
-            // storage.rs: the Open Runtime's requests come with Runtime's badge.
-            if !mount::may(mount::Caller::Runtime, &st.win, n) {
+            // storage.rs: the Open Runtime's requests come with Runtime's
+            // badge, and mount.rs refuses it the passcode's (DENIED).
+            if !st.mount.serve(&mut st.d, &mut st.win, n, now, mount::Caller::Runtime) {
                 st.len = 0;
                 return writeback::Reply { status: vfsproto::EACCES, epoch: 0, value: 0, more: false };
             }
-            st.mount.serve(&mut st.d, &mut st.win, n, now);
             let a = writeback::proto::answer(&st.win);
             st.len = a.len;
             writeback::Reply { status: a.status, epoch: a.epoch, value: a.value, more: a.more }
@@ -102,18 +102,14 @@ impl writeback::Port for Port {
 
 /// Display's requests to the key block (storage.rs, Display's badge): the
 /// request in the first `len` bytes of Display's own page, served by mount.rs
-/// in that page if `may` lets Display send it. The answer's code, as the
+/// in that page if `may` lets Display send it (Mount::serve judges it). The answer's code, as the
 /// phone's Message carries it.
 pub fn serve_display(win: &mut [u8], len: usize) -> u32 {
     use crate::protocol::{DENIED, OFFLINE, OK};
     STORAGE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(st) = s.as_mut() else { return OFFLINE };
-        if !mount::may(mount::Caller::Display, win, len) {
-            return DENIED;
-        }
         let now = clock::now_ns() / 1_000_000_000;
-        st.mount.serve(&mut st.d, win, len, now);
-        OK
+        if st.mount.serve(&mut st.d, win, len, now, mount::Caller::Display) { OK } else { DENIED }
     })
 }

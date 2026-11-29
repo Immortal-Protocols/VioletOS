@@ -1,15 +1,20 @@
 //! Tear-free presents and VSync (docs/8ms-frame-pipeline-rfc.md, phase 1),
 //! and how the rows drawn reach the screen.
 //!
-//! This process draws into its own surface (sys.rs FRAMEBUFFER); Display
-//! composes the rows it names into scanout (`show`, system/compositor). On
-//! the handset the panel scans the framebuffer top to bottom 60 times a
-//! second, and DISP_RDMA0 reports the line it is reading (display.rs). A
-//! present's rows are copied to the surface and then by Display to scanout,
-//! faster than the panel reads them: a show that starts below the beam, or
-//! above it, finishes before the beam reaches anything it changed. Only one
-//! that would start inside the damaged rows waits, and the presenting thread
-//! waits for it (Wait::Present), not the Open Runtime.
+//! This process draws into its own surface (sys.rs FRAMEBUFFER), which the
+//! panel never reads; Display composes the rows it names into scanout
+//! (`show`, system/compositor). An app's present is copied into the surface
+//! at once (device.rs `present`), and only the `show` waits for the beam.
+//! On the handset the panel scans scanout top to bottom 60 times a second,
+//! and DISP_RDMA0 reports the line it is reading (display.rs). Display
+//! copies the rows at about 500 lines a millisecond, cleaning each band of
+//! 16 to memory as it goes, while the panel reads about 96: a `show` asked
+//! for while the beam is below the rows, or above them, finishes before the
+//! beam reaches anything it changed. Only one that would start inside the
+//! damaged rows waits, and the presenting thread waits for it
+//! (Wait::Present), not the Open Runtime. The call to Display adds a few
+//! microseconds between the check and the first row written, well inside
+//! MARGIN.
 //!
 //! In QEMU there is no beam: presents never wait and VSync is a 60 Hz clock
 //! (Display tells the Mac viewer which rows changed).
@@ -76,10 +81,12 @@ impl Beam {
         self.read(now);
     }
 
-    /// Whether rows y0..y1 can be replaced now without the panel showing
-    /// half of the change: the beam is above them (the copy, top down, stays
-    /// ahead of it), or near enough their end that it leaves them before the
-    /// copy, at about five times its speed, reaches the rows it has left.
+    /// Whether Display may replace rows y0..y1 of scanout now without the
+    /// panel showing half of the change: the beam is above them (Display's
+    /// copy, top down, stays ahead of it), or near enough their end that it
+    /// leaves them before the copy, at about five times its speed, reaches
+    /// the rows it has left. Call it just before `show`, with nothing slow
+    /// in between (the copy to the surface comes first).
     pub fn clear_of(&mut self, y0: u32, y1: u32) -> bool {
         match self.read(sys::now_ns()) {
             Some(line) => line >= Self::leave_line(y0, y1) || line + MARGIN < y0,

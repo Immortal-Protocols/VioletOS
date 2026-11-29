@@ -51,6 +51,11 @@ pub trait Hardware {
     }
 }
 
+/// The Open Runtime's rows are copied and cleaned to memory this many at a
+/// time: it checked the beam just before it asked (runtime/open/scanout.rs),
+/// and each band must reach DRAM well ahead of the panel.
+pub const OPEN_BAND: u32 = 16;
+
 pub struct Compositor {
     pub scene: Scene,
     pub budget: Budget,
@@ -125,13 +130,20 @@ impl Compositor {
             if r.is_empty() {
                 continue;
             }
-            hw.open_rows(r);
+            let mut y = r.y0;
+            while y < r.y1 {
+                let end = (y + OPEN_BAND).min(r.y1);
+                hw.open_rows(Rect::new(r.x0, y, r.x1, end));
+                hw.clean(y, end);
+                y = end;
+            }
             pixels += r.area();
             lo = lo.min(r.y0);
             hi = hi.max(r.y1);
         }
         self.scene.damage.clear();
-        self.finish(hw, t0, pixels, lo, hi);
+        // Cleaned band by band above.
+        self.record(hw, t0, pixels, lo, hi, false);
     }
 
     /// The system's own drawing: `r` filled with `color`, where it is the
@@ -164,8 +176,14 @@ impl Compositor {
     /// A composition that began at counter reading t0 wrote `pixels` of
     /// rows y0..y1: clean them, tell the viewer, and record the cost.
     pub fn finish(&mut self, hw: &mut impl Hardware, t0: u32, pixels: u64, y0: u32, y1: u32) {
+        self.record(hw, t0, pixels, y0, y1, true);
+    }
+
+    fn record(&mut self, hw: &mut impl Hardware, t0: u32, pixels: u64, y0: u32, y1: u32, clean: bool) {
         if y0 < y1 {
-            hw.clean(y0, y1.min(H));
+            if clean {
+                hw.clean(y0, y1.min(H));
+            }
             if let Some(tail) = hw.scanout().get_mut(PIXELS..) {
                 mark_dirty(tail, y0, y1);
             }

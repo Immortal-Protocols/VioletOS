@@ -301,19 +301,19 @@ pub enum Caller {
     Display,
 }
 
-/// May `who` send the request in the first `len` bytes of `win`? The
-/// passcode's requests (UNLOCK with a secret, SETPIN) are Display's alone:
-/// the passcode is typed there, and the Open Runtime never has it, so it
-/// cannot guess one either. The Open Runtime keeps the boot's UNLOCK with no
-/// secret (it opens a volume that has no passcode, and makes a new one with
-/// its random bytes); Display may ask that too (it learns the key block's
-/// state), and nothing else.
-pub fn may(who: Caller, win: &[u8], len: usize) -> bool {
-    let key = proto::decode(win, len).filter(|(r, _)| r.op == proto::UNLOCK || r.op == proto::SETPIN);
-    match (who, key) {
-        (Caller::Display, key) => key.is_some(),
-        (Caller::Runtime, None) => true,
-        (Caller::Runtime, Some((r, parts))) => r.op == proto::UNLOCK && parts[3].1 - parts[3].0 == proto::ENTROPY,
+/// May `who` send request `r`, with `data` bytes of data? The passcode's
+/// requests (UNLOCK with a secret, SETPIN) are Display's alone: the passcode
+/// is typed there, and the Open Runtime never has it, so it cannot guess one
+/// either. The Open Runtime keeps the boot's UNLOCK with no secret (it opens
+/// a volume that has no passcode, and makes a new one with its random
+/// bytes); Display may ask that too (it learns the key block's state), and
+/// nothing else. `Mount::serve` asks this of the request as it decoded it,
+/// once.
+pub fn may(who: Caller, r: &proto::Req, data: usize) -> bool {
+    let key = r.op == proto::UNLOCK || r.op == proto::SETPIN;
+    match who {
+        Caller::Display => key,
+        Caller::Runtime => !key || (r.op == proto::UNLOCK && data == proto::ENTROPY),
     }
 }
 
@@ -358,14 +358,32 @@ impl Mount {
         }
         self.vfs.diag()
     }
-    /// Answer the request in the first `len` bytes of `win`, in `win`.
+    /// Answer the request `who` sent in the first `len` bytes of `win`, in
+    /// `win`. False: `who` may not send it (`may`), and nothing was done.
     /// `now`: seconds since boot (the passcode's back-off).
-    pub fn serve(&mut self, d: &mut Disk, win: &mut [u8], len: usize, now: u64) {
-        let key_op = proto::decode(win, len).filter(|(r, _)| r.op == proto::UNLOCK || r.op == proto::SETPIN);
-        let Some((r, parts)) = key_op else {
-            return self.lend(d, |m, _| m.vfs.serve(win, len));
+    ///
+    /// The window is shared with the caller, which can change it while this
+    /// runs (the Open Runtime has threads of its own). So the request is
+    /// decoded once, `may` judges that copy, and a key request's data is
+    /// copied out before it is used; nothing is read from the window again.
+    /// A file request is decoded again by vfs.rs, which serves no key request
+    /// (one rewritten into one in between is refused there, EINVAL).
+    pub fn serve(&mut self, d: &mut Disk, win: &mut [u8], len: usize, now: u64, who: Caller) -> bool {
+        let Some((r, parts)) = proto::decode(win, len) else {
+            if who == Caller::Display {
+                return false;
+            }
+            self.lend(d, |m, _| m.vfs.serve(win, len));
+            return true;
         };
         let (a, b) = parts[3];
+        if !may(who, &r, b - a) {
+            return false;
+        }
+        if r.op != proto::UNLOCK && r.op != proto::SETPIN {
+            self.lend(d, |m, _| m.vfs.serve(win, len));
+            return true;
+        }
         let a = if b - a < proto::ENTROPY {
             closed(b"DATA BAD REQUEST")
         } else {
@@ -382,6 +400,7 @@ impl Mount {
         let why = a.why();
         win[proto::REPLY + proto::KEYINFO..][..why.len()].copy_from_slice(why);
         proto::reply(win, 0, 0, a.info.state, proto::KEYINFO + why.len(), false);
+        true
     }
 
     /// The device root key, the first time from where `root` says.

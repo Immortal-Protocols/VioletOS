@@ -13,6 +13,14 @@
 //! scene.rs; the Open Runtime is handed only those that land on its rows
 //! while nothing covers them. The passcode is checked here, against
 //! Storage's key block, through a window only Display and Storage share.
+//!
+//! What the trusted UI needs does not wait for the Open Runtime to call:
+//! Display has a timer and Touch's signal of its own (process.rs), and on
+//! each (`tick`, `touch_arrived`) it runs the idle lock, a slice of a
+//! passcode check, and, while an overlay is up, reads the touches itself.
+//! While one is up the Open Runtime is not woken for a touch and its state
+//! word says no finger is down, so it learns neither where nor when a key
+//! of the lock screen or the pad was pressed.
 use super::display::{Compositor, Hardware};
 use super::scene::{Rect, Refusal, Route, H, W};
 use super::trusted::{self, Ask, Info, Mode, State, Ui, Vault, BAND_H, TITLE};
@@ -30,6 +38,12 @@ pub const RUNTIME_BADGE: u32 = 3;
 const SLICE_NS: u64 = 4_000_000;
 /// A press on the band held this long goes Home.
 const HOLD_NS: u64 = 1_000_000_000;
+/// Display's own passes (`next_tick_ms`): while an overlay is up and touches
+/// must be sampled (QEMU), while it is up with Touch's ring (its countdown,
+/// its taps' arming), and while a passcode is being checked.
+const COVERED_SAMPLE_MS: u32 = 16;
+const COVERED_RING_MS: u32 = 250;
+const CHECKING_MS: u32 = 8;
 
 pub trait Board: Hardware {
     /// A monotonic clock.
@@ -138,13 +152,16 @@ impl Display {
     /// from the app in front, runtime/process.rs), and EXECUTE POWER 1, the
     /// blank before the screen goes off.
     fn runtime(&mut self, hw: &mut impl Board, m: Message) -> Message {
+        let now = hw.now_ns();
+        if self.idle(now) {
+            self.settle(hw, now);
+        }
         if m.op == EXECUTE && m.key == POWER {
             self.comp.clear(hw);
             self.comp.scene.set_power(false);
             self.off = true;
             // The screen going off locks the phone, if there is a passcode.
             self.ui.pass.lock();
-            let now = hw.now_ns();
             self.settle(hw, now);
             return Message::result(0);
         }
@@ -172,6 +189,11 @@ impl Display {
     fn open(&mut self, hw: &mut impl Board, m: Message) -> Message {
         let now = hw.now_ns();
         self.start(hw, now);
+        // Whatever it calls (a client that only presents still meets it),
+        // and the lock screen covers its rows before the request is served.
+        if self.idle(now) {
+            self.settle(hw, now);
+        }
         let mut r = match m.key {
             SCREEN_SYNC => self.sync(hw, &m, now),
             SCREEN_SHOW => self.show(hw, &m),
@@ -212,10 +234,105 @@ impl Display {
             | (p.is_set() as u32) * ST_PIN_SET
             | (p.step.is_some() as u32) * ST_ENTRY
             | (hw.ring_live() as u32) * ST_RING
-            | (self.down as u32) * ST_DOWN
+            | (self.client_down() as u32) * ST_DOWN
             | (self.events != 0) as u32 * ST_EVENTS
             | (self.started as u32) * ST_STARTED
             | (p.busy() as u32) * ST_CHECKING
+    }
+
+    /// A finger is down, as the Open Runtime may know it: only while nothing
+    /// of the system covers its rows (not a key of the lock screen or the
+    /// pad). Held when an overlay goes, it is told so in that answer.
+    fn client_down(&self) -> bool {
+        self.down && self.focused && self.ui.mode() == Mode::App
+    }
+
+    /// The idle lock: no touch for trusted::AUTO_LOCK_NS. Run on every
+    /// request and on Display's own timer, not only when the Open Runtime
+    /// syncs.
+    fn idle(&mut self, now: u64) -> bool {
+        let locked = self.started && self.ui.pass.idle(now, self.touched_ns);
+        if locked {
+            self.events |= EV_IDLE;
+        }
+        locked
+    }
+
+    /// Display's own pass (its timer, process.rs): the idle lock, a slice of
+    /// a passcode check, and while an overlay is up its touches, read here,
+    /// so neither waits for the Open Runtime's calls.
+    pub fn tick(&mut self, hw: &mut impl Board) {
+        let now = hw.now_ns();
+        if !self.started {
+            return;
+        }
+        let _ = self.idle(now);
+        if self.ui.mode() != Mode::App {
+            self.system_touches(hw, now);
+        }
+        self.work(hw, now);
+        self.settle(hw, now);
+    }
+
+    /// Touch signalled a report in its ring (handset). True: the Open
+    /// Runtime is to be woken for it (nothing covers its rows, and it asks
+    /// for its touches, TOUCH; before its first call, its TOUCH is what
+    /// starts Display, which then routes them). Otherwise Display reads
+    /// them itself.
+    pub fn touch_arrived(&mut self, hw: &mut impl Board) -> bool {
+        if !self.started || self.ui.mode() == Mode::App {
+            return true;
+        }
+        self.tick(hw);
+        false
+    }
+
+    /// When Display's next pass is due, in milliseconds from `now` (None:
+    /// only when called). `ring`: touches arrive by Touch's signal.
+    pub fn next_tick_ms(&self, now: u64, ring: bool) -> Option<u32> {
+        if !self.started {
+            return None;
+        }
+        let covered = self.ui.mode() != Mode::App && self.focused && !self.off;
+        let mut ms = None;
+        let mut at = |m: u32| ms = Some(ms.map_or(m, |n: u32| n.min(m)));
+        if self.ui.pass.busy() {
+            at(CHECKING_MS);
+        }
+        if covered {
+            at(if ring { COVERED_RING_MS } else { COVERED_SAMPLE_MS });
+        }
+        if self.ui.pass.is_set() && !self.ui.pass.locked {
+            let left = (self.touched_ns + trusted::AUTO_LOCK_NS).saturating_sub(now);
+            at((left / 1_000_000).clamp(10, 60_000) as u32 + 1);
+        }
+        ms
+    }
+
+    /// Every report Touch has for Display while an overlay is up: they are
+    /// all the system's (the scene routes nothing to a covered client).
+    fn system_touches(&mut self, hw: &mut impl Board, now: u64) {
+        for _ in 0..4 * TOUCH_REPORTS {
+            let Some((x, y, down)) = hw.ring_next() else { break };
+            let _ = self.panel(x, y, down, now);
+        }
+        if !hw.ring_live() {
+            if let Some((x, y, down)) = self.sample(hw) {
+                let _ = self.panel(x, y, down, now);
+            }
+        }
+    }
+
+    /// Touch's state now, if it changed since the last sample: a press, a
+    /// finger that moved, a release.
+    fn sample(&mut self, hw: &mut impl Board) -> Option<(i32, i32, bool)> {
+        let s = hw.sample()?;
+        let changed = match self.sampled {
+            Some((x, y, d)) => d != s.2 || (s.2 && (x, y) != (s.0, s.1)),
+            None => s.2,
+        };
+        self.sampled = Some(s);
+        changed.then_some(s)
     }
 
     /// The first call: what Storage says of the key block (a passcode locks
@@ -249,9 +366,7 @@ impl Display {
         }
         self.focus(m.value & SYNC_FOCUSED != 0 && !asleep);
         self.work(hw, now);
-        if self.ui.pass.idle(now, self.touched_ns) {
-            self.events |= EV_IDLE;
-        }
+        let _ = self.idle(now);
         Message::result(0)
     }
 
@@ -329,17 +444,9 @@ impl Display {
             }
         }
         if m.value & TOUCH_SAMPLE != 0 && n < TOUCH_REPORTS {
-            if let Some(s) = hw.sample() {
-                // Only changes: a press, a finger that moved, a release.
-                let changed = match self.sampled {
-                    Some((x, y, d)) => d != s.2 || (s.2 && (x, y) != (s.0, s.1)),
-                    None => s.2,
-                };
-                self.sampled = Some(s);
-                if changed {
-                    if let Some((x, y, down)) = self.panel(s.0, s.1, s.2, now) {
-                        push(x, y, down, &mut n);
-                    }
+            if let Some(s) = self.sample(hw) {
+                if let Some((x, y, down)) = self.panel(s.0, s.1, s.2, now) {
+                    push(x, y, down, &mut n);
                 }
             }
         }

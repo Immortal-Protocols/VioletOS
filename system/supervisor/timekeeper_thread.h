@@ -194,7 +194,8 @@ static bool tk_attach(unsigned id, seL4_CPtr notify) {
     return false;
   seL4_CPtr own = 0;
   if (!notify) {
-    own = tk_make(seL4_NotificationObject);
+    // Display's is the one bound to its thread already (supervisor.c).
+    own = id == DISPLAY && display_note ? display_note : tk_make(seL4_NotificationObject);
     notify = own ? tk_mint(own, seL4_AllRights, TK_BADGE) : 0;
     if (!notify) return false;
     if (seL4_CNode_Mint(t->caps, TK_WAIT_SLOT, bits, seL4_CapInitThreadCNode, own, SEL4_DEPTH,

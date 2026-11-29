@@ -99,9 +99,10 @@ pub struct Surface {
     /// Pool pages: buffer 0 then buffer 1.
     pub pages: Vec<u32>,
     pub shown: u32,
-    /// Rows and columns presented but not yet copied, because the panel was
-    /// reading them (scanout.rs): x0, y0, x1, y1, and when it was first asked.
-    pub pending: Option<([u32; 4], u64)>,
+    /// Rows and columns presented and copied to the surface but not yet
+    /// shown, because the panel was reading them (scanout.rs): x0, y0, x1,
+    /// y1, when it was first asked, and how long the copies took.
+    pub pending: Option<([u32; 4], u64, u64)>,
 }
 impl Surface {
     fn byte(&self, offset: usize) -> *mut u8 {
@@ -641,9 +642,6 @@ impl Runtime {
         if r.buffer_index > 1 {
             return;
         }
-        if s.shown != r.buffer_index {
-            s.pending = None; // rows of the other buffer no longer matter
-        }
         s.shown = r.buffer_index;
         if !on_screen {
             s.pending = None;
@@ -656,25 +654,47 @@ impl Runtime {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        // Into the surface now, row by row, page by page of the app's
+        // buffer. The panel never reads the surface, so this copy need not
+        // wait for the beam; only Display's copy to scanout does (`flush_present`).
+        // Rows staged from a buffer the app has since left were presented
+        // too: they are shown with the rest.
         let now = sys::now_ns();
+        let base = s.shown as usize * BUFFER_BYTES;
+        for y in y0 as usize..y1 as usize {
+            let mut off = base + y * STRIDE + x0 as usize * 4;
+            let end = base + y * STRIDE + x1 as usize * 4;
+            let mut dst = FRAMEBUFFER + y * STRIDE + x0 as usize * 4;
+            while off < end {
+                let n = (PAGE - off % PAGE).min(end - off);
+                sys::copy_words(dst as *mut u8, s.byte(off), n);
+                off += n;
+                dst += n;
+            }
+        }
+        let copied = sys::now_ns() - now;
         s.pending = Some(match s.pending {
-            Some((p, since)) => ([p[0].min(x0), p[1].min(y0), p[2].max(x1), p[3].max(y1)], since),
-            None => ([x0, y0, x1, y1], now),
+            Some((p, since, took)) => ([p[0].min(x0), p[1].min(y0), p[2].max(x1), p[3].max(y1)], since, took + copied),
+            None => ([x0, y0, x1, y1], now, copied),
         });
         self.flush_present(i);
     }
 
-    /// Copy app i's pending rows to scanout if the panel is clear of them
-    /// (or has waited long enough). True when nothing is left pending.
+    /// Ask Display to compose app i's staged rows into scanout if the panel
+    /// is clear of them (or has waited long enough). Display's copy is the
+    /// only one the panel can see, so the beam is checked just before it, and
+    /// Display cleans each band of rows to memory as it copies (the model in
+    /// scanout.rs). True when nothing is left pending.
     pub fn flush_present(&mut self, i: usize) -> bool {
         let on_screen = self.focused && self.foreground == Some(i);
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return true };
-        let Some(([x0, y0, x1, y1], since)) = s.pending else { return true };
+        let Some(([x0, y0, x1, y1], since, copied)) = s.pending else { return true };
         if !on_screen {
             s.pending = None;
             return true;
         }
-        // Never the band's rows, and nothing while system UI is up (sysui.rs).
+        // Never the band's rows, and nothing while system UI is up (Display
+        // composes the surface itself when it goes).
         let Some((y0, y1)) = super::sysui::app_rows(y0, y1, super::trusted_ui::covers()) else {
             s.pending = None;
             return true;
@@ -684,28 +704,14 @@ impl Runtime {
             return false;
         }
         s.pending = None;
-        let (x0, x1, y0, y1) = (x0 as usize, x1 as usize, y0 as usize, y1 as usize);
-        let base = s.shown as usize * BUFFER_BYTES;
-        // Into the surface, row by row, page by page of the app's buffer...
-        for y in y0..y1 {
-            let mut off = base + y * STRIDE + x0 * 4;
-            let end = base + y * STRIDE + x1 * 4;
-            let mut dst = FRAMEBUFFER + y * STRIDE + x0 * 4;
-            while off < end {
-                let n = (PAGE - off % PAGE).min(end - off);
-                sys::copy_words(dst as *mut u8, s.byte(off), n);
-                off += n;
-                dst += n;
-            }
-        }
-        // ...then Display composes it into scanout (and cleans it to memory).
-        let shown = super::scanout::show(x0 as u32, y0 as u32, x1 as u32, y1 as u32);
+        let shown = super::scanout::show(x0, y0, x1, y1);
         let end = sys::now_ns();
         if let Some(us) = shown {
             self.frames.compose.add(us as u64 * 1000);
         }
         self.frames.waited.add(start - since);
-        self.frames.presented(start, end, ((x1 - x0) * (y1 - y0)) as u64);
+        // The present's cost: the copies to the surface and Display's composition.
+        self.frames.presented(start.saturating_sub(copied), end, ((x1 - x0) * (y1 - y0)) as u64);
         true
     }
 

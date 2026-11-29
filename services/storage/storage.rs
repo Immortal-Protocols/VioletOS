@@ -352,10 +352,9 @@ pub extern "C" fn storage_task() {
             let window = unsafe { core::slice::from_raw_parts_mut(KEY_WINDOW, 4096) };
             let response = match disk.as_mut() {
                 _ if m.op != STORAGE_APPS + 1 || m.value != vfsproto::VFS => Message::error(DENIED),
-                _ if !mount::may(mount::Caller::Display, window, m.arg as usize) => Message::error(DENIED),
+                // Only the key block's requests (mount.rs `may`, judged as served).
                 Some(d) => {
-                    data().serve(d, window, m.arg as usize, seconds());
-                    Message::result(0)
+                    if data().serve(d, window, m.arg as usize, seconds(), mount::Caller::Display) { Message::result(0) } else { Message::error(DENIED) }
                 }
                 None if had_disk => Message::error(INVALID),
                 None => Message::error(OFFLINE),
@@ -369,10 +368,10 @@ pub extern "C" fn storage_task() {
             let window = unsafe { core::slice::from_raw_parts_mut(APP_WINDOW, vfsproto::WINDOW) };
             let response = match disk.as_mut() {
                 _ if badge != 3 || m.op != STORAGE_APPS + 1 || m.value != vfsproto::VFS => Message::error(DENIED),
-                _ if !mount::may(mount::Caller::Runtime, window, m.arg as usize) => Message::error(DENIED),
+                // Not the passcode's requests (mount.rs `may`, judged on the
+                // one decode it serves: this window is the Open Runtime's too).
                 Some(d) => {
-                    data().serve(d, window, m.arg as usize, seconds());
-                    Message::result(0)
+                    if data().serve(d, window, m.arg as usize, seconds(), mount::Caller::Runtime) { Message::result(0) } else { Message::error(DENIED) }
                 }
                 // OFFLINE says there never was a disk (nothing was kept); a
                 // disk that was there and is lost now is a failure (EIO).

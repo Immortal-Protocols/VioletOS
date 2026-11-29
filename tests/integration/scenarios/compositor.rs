@@ -151,3 +151,24 @@ fn the_screen_going_off_locks_in_display() {
     w.settle();
     assert_eq!(w.screen.pixel(45, 805), ui::PANEL, "the lock screen is what comes back");
 }
+
+#[test]
+fn the_idle_lock_runs_on_displays_own_timer() {
+    let mut w = phone();
+    set_passcode(&mut w, "1357");
+    let probe = w.open_app("probe");
+    assert!(!w.locked());
+    // Five minutes with no touch, and nothing from the Open Runtime at all:
+    // Display's timer (services/display/process.rs) locks.
+    crate::kernel::clock::advance_ns(display::trusted::AUTO_LOCK_NS + 1);
+    let calls = kernel::ipc::calls().len();
+    display::with(|d, b| d.tick(b));
+    assert_eq!(kernel::ipc::calls().len(), calls, "the Open Runtime was asked for nothing");
+    assert!(display::with(|d, b| d.state(b) & ST_LOCKED != 0));
+    assert_eq!(w.screen.pixel(45, 805), ui::PANEL, "the lock screen is drawn");
+    assert_eq!(w.present(probe, RED), BUSY);
+    // The Open Runtime hears of it on its next pass, and why.
+    w.settle();
+    assert!(w.locked());
+    assert_eq!(w.logged("trusted ui: idle"), 1, "{}", w.log());
+}

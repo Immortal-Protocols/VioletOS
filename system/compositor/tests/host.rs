@@ -57,6 +57,8 @@ struct Fake {
     open: Vec<u32>,
     /// Rows cleaned to memory.
     cleaned: Vec<(u32, u32)>,
+    /// The Open Runtime's rows copied (true) and cleaned (false), in order.
+    log: Vec<(bool, u32, u32)>,
     clock: u32,
     step: u32,
     rows_read: usize,
@@ -68,7 +70,7 @@ impl Fake {
         let surfaces = (0..16)
             .map(|_| (0..CLASSIC_W * CLASSIC_H).map(|_| next(&mut seed)).collect())
             .collect();
-        Fake { screen: vec![0xdead_0000; PIXELS + TAIL_WORDS], surfaces, open: vec![0; PIXELS], cleaned: Vec::new(), clock: 0, step: 500, rows_read: 0 }
+        Fake { screen: vec![0xdead_0000; PIXELS + TAIL_WORDS], surfaces, open: vec![0; PIXELS], cleaned: Vec::new(), log: Vec::new(), clock: 0, step: 500, rows_read: 0 }
     }
     fn tail(&self) -> &[u32] {
         &self.screen[PIXELS..]
@@ -91,6 +93,7 @@ impl Hardware for Fake {
         1000
     }
     fn open_rows(&mut self, r: Rect) {
+        self.log.push((true, r.y0, r.y1));
         for y in r.y0..r.y1 {
             let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
             self.screen[a..b].copy_from_slice(&self.open[a..b]);
@@ -98,6 +101,7 @@ impl Hardware for Fake {
     }
     fn clean(&mut self, y0: u32, y1: u32) {
         self.cleaned.push((y0, y1));
+        self.log.push((false, y0, y1));
     }
 }
 
@@ -385,6 +389,32 @@ fn only_the_client_in_front_is_shown() {
     c.scene.set_power(false);
     assert_eq!(present(&mut c, &mut hw, 9, &surface, SCREEN), Err(Refusal::Off));
     assert!(c.scene.client_region().is_empty());
+}
+
+#[test]
+fn the_open_runtimes_rows_reach_memory_band_by_band() {
+    // The Open Runtime checked the beam just before it asked
+    // (runtime/open/scanout.rs): each band of rows is cleaned to memory as
+    // soon as it is copied, top down, so the copy stays ahead of the panel.
+    let mut seed = 11u32;
+    let mut hw = Fake::new();
+    let mut c = Compositor::new();
+    let surface = full_surface(&mut seed);
+    c.scene.set_front(9, 1, 1).unwrap();
+    c.scene.damage.take();
+    present(&mut c, &mut hw, 9, &surface, Rect::new(40, 500, 680, 1337)).unwrap();
+    let mut want = Vec::new();
+    let mut y = 500;
+    while y < 1337 {
+        let end = (y + crate::display::OPEN_BAND).min(1337);
+        want.push((true, y, end));
+        want.push((false, y, end));
+        y = end;
+    }
+    assert_eq!(hw.log, want);
+    assert!(hw.screen[(500 * W + 40) as usize..(500 * W + 680) as usize] == surface[(500 * W + 40) as usize..(500 * W + 680) as usize]);
+    // Nothing is cleaned twice (`finish` does not clean the rows again).
+    assert_eq!(hw.cleaned.iter().map(|(a, b)| b - a).sum::<u32>(), 1337 - 500);
 }
 
 // ---- touches ----
