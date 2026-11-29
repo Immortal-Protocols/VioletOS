@@ -535,6 +535,11 @@ fn the_load_meter() {
     // Never consistent: the fifth read is taken.
     let mut n = 0;
     assert_eq!(meter_snapshot(|| { n += 1; (1, c(n, 0, 0), 1) }), c(5, 0, 0));
+    // Two cores metered (the services' and the app in front's): the busier.
+    assert_eq!(sensors::busier(Some(20), Some(90)), Some(90));
+    assert_eq!(sensors::busier(None, Some(30)), Some(30));
+    assert_eq!(sensors::busier(Some(30), None), Some(30));
+    assert_eq!(sensors::busier(None, None), None);
 }
 
 #[test]

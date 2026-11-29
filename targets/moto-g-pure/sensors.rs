@@ -80,6 +80,15 @@ pub fn meter_snapshot(mut read: impl FnMut() -> MeterRead) -> MeterCount {
     }
     r.1
 }
+/// The load the governor follows with a meter on each of two cores (core 0:
+/// the Open Runtime and the services; core 1: the app in front): the busier
+/// one, or the one there is.
+pub fn busier(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, None) | (None, a) => a,
+    }
+}
 /// Kicks the meter gets a second (the supervisor's LM_KICK_MS).
 pub const METER_KICK_MS: u64 = 100;
 /// No new window for this long reads as full load: the meter runs below

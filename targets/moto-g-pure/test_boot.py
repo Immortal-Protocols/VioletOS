@@ -134,13 +134,20 @@ def run_aarch64():
 
             assert "QMP" in receive()
             command("qmp_capabilities", {})
-            wait("the supervisor's four stages", lambda: word(pa("boot_stages")) == 15)
+            try:
+                wait("the supervisor's four stages", lambda: word(pa("boot_stages")) == 15)
+            except RuntimeError:
+                # How far each core got (loader64.S SMP notes: CPU_ON answers, then "UP", then steps).
+                for name, block in (("CPU_ON", 0x000), ("up", 0x040), ("step", 0x060)):
+                    print(f"{name}: " + " ".join(f"{word(0x43fffc00 + block + 4 * n):#x}" for n in range(cores)), file=sys.stderr)
+                raise
             el = word(0x43ffffd0)
             assert el == 0x454c0002, f"loader entry level word {el:#x}, not EL2"
-            # Every secondary core: PSCI CPU_ON answered 0 and it ran the loader's entry ("UP").
+            # Every secondary core (the SMP notes at 0x43fffc00, loader64.S): PSCI
+            # CPU_ON answered 0 and it reached EL1 ("UP") through the loader's entry.
             for n in range(1, cores):
-                assert word(0x43ffff80 + 4 * n) == 0, f"core {n}: CPU_ON answered {word(0x43ffff80 + 4 * n):#x}"
-                assert word(0x43ffff60 + 4 * n) == 0x5055, f"core {n} did not reach the loader's secondary entry"
+                assert word(0x43fffc00 + 4 * n) == 0, f"core {n}: CPU_ON answered {word(0x43fffc00 + 4 * n):#x}"
+                assert word(0x43fffc40 + 4 * n) == 0x5055, f"core {n} did not reach EL1 through the loader's secondary entry"
             for x, y, color in [(0, 0, 0xff0c0a10), (160 * 3, 55 * 4, 0xff2b2a27)]:
                 wait(f"Home at ({x}, {y})", lambda: word(0x79450000 + 4 * (720 * y + x)) == color)
             wait("Radio's Wi-Fi memory IPC", lambda: word(pa("wifi_memory_checks")) > 0)

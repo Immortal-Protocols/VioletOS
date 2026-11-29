@@ -196,10 +196,9 @@ def enforce_configuration(cache_text, archive):
 
 def cores(target):
     """The cores the kernel is built for (KernelMaxNumNodes): the board's
-    (targets/board: QEMU's 4; the handset's 1 until its secondaries reach
-    EL1, targets/moto-g-pure/README.md "SMP"), or VIOLET_CORES. The loader
-    or entry stub starts exactly these: the kernel's boot core waits for
-    every one of them."""
+    (targets/board: QEMU's 4, the handset's 8, both MT6762 clusters), or
+    VIOLET_CORES. The loader or entry stub starts exactly these: the kernel's
+    boot core waits for every one of them."""
     sys.path.insert(0, str(ROOT / "targets/board"))
     import board as boards
     return os.environ.get("VIOLET_CORES") or str(boards.load("xt2163dl" if target == "moto" else "qemu64")["cores"])

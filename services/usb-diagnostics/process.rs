@@ -429,7 +429,7 @@ pub fn run() -> ! {
                 send(&out, len);
             }
             // SMP (AArch64 loader): each core's PSCI CPU_ON answer, its "UP" mark
-            // and the exception level it came up at (supervisor.c words 96-119).
+            // and how far its entry got (supervisor.c words 96-127).
             (0xc0, 0x5b, 0, 0) => {
                 // One EP0 packet (64 bytes): the eight answers, then a bit per
                 // core that came up and two bits per core for its level.
@@ -447,6 +447,19 @@ pub fn run() -> ! {
                 // A probe image's exceptions: each core's EC << 8 | level, two bytes.
                 for n in 0..8 {
                     out[44 + 2 * n..46 + 2 * n].copy_from_slice(&(w(120 + n) as u16).to_le_bytes());
+                }
+                send(&out, len);
+            }
+            // SMP notes, raw (supervisor.c words 128-255): page p is "VCR" and p,
+            // then fourteen words from note 14p (ten pages hold all 128).
+            (0xc0, 0x5c, 0, page) if page < 10 => {
+                let mut out = [0; 60];
+                out[..3].copy_from_slice(b"VCR");
+                out[3] = page as u8;
+                for (i, dest) in out[4..].chunks_exact_mut(4).enumerate() {
+                    let n = 14 * usize::from(page) + i;
+                    let v = if n < 128 { unsafe { (0x09202000 as *const u32).add(128 + n).read_volatile() } } else { 0 };
+                    dest.copy_from_slice(&v.to_le_bytes());
                 }
                 send(&out, len);
             }
