@@ -355,6 +355,8 @@ CHECKS = {
         "charden: hidden interpreter ENOENT, missing ENOENT",
         "charden: refused image ENOEXEC, caller lived 1",
         "charden: fault endpoint receive refused 1",
+        "charden: a forged message for a waiting thread closed the app 1",
+        r"re:charden \(pid \d+\): a message of its own on its fault endpoint, as a thread waiting in a call: closed",
         "charden done",
         r"re:charden \(pid \d+\) exited with status 0",
     ],
@@ -558,7 +560,9 @@ def main():
 # and a setting kept across a restart, and test_ladybird.py --arch aarch64 the browser.
 AARCH64_LAYERS = [
     ("the process manager (component 27) holds the apps' memory", "[open] memory: the process manager holds the pool"),
-    ("the network bridge (component 28) holds the socket pages and the resolver", "[open] net: the network bridge (component 28) holds the socket pages"),
+    ("the network bridge (component 28) answers the Open Runtime", "[open] net: the network bridge (component 28) answers (online 3)"),
+    ("a fault in the network bridge restarts it alone: the request it served gets EIO, the next is answered",
+     "[open] net: a fault in the network bridge (probe) restarted it alone: the request got -5, then online 3"),
     ("Storage serves /data to the Open Runtime", "[open] /data: "),
     ("/data's metadata gets its integrity record (services/storage/violetfs/seal.rs)", "[open] /data: integrity record made"),
     ("the Open Runtime reads the installed apps", "[open] installed apps: "),

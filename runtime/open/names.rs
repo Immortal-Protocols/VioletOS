@@ -14,8 +14,11 @@
 //!   name for as long as anything uses it;
 //! - an address with no name behind it is `Stale`: callers refuse it and
 //!   never treat it as a real address.
+//! - its memory is fixed: an entry keeps its name inline (`Entry`), the
+//!   table never holds more than `CAP` entries' room, and the network
+//!   bridge (services/net), whose heap is small, reserves all of it at
+//!   start (`reserve_all`, `BYTES`), so no question can make it allocate.
 //! Pure: tested on the host (make test-unit).
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -57,8 +60,17 @@ struct Entry {
     owner: u32,
     addr: u32,
     used: u64,
-    name: Box<str>,
+    len: u8,
+    name: [u8; MAX_NAME],
 }
+impl Entry {
+    fn name(&self) -> &str {
+        // normalise keeps ASCII only.
+        core::str::from_utf8(&self.name[..self.len as usize]).unwrap_or("")
+    }
+}
+/// The most the table's entries take, whatever is asked of it.
+pub const BYTES: usize = CAP * core::mem::size_of::<Entry>();
 
 pub enum Lookup<'a> {
     /// The name this owner resolved to the address.
@@ -97,6 +109,12 @@ fn numeric(label: &str) -> bool {
 /// takes for the address itself ends in one. Such a "name" would be checked
 /// by the Shield as a name and then dialled as an address.
 pub fn normalise(name: &str) -> Option<String> {
+    let mut out = [0u8; MAX_NAME];
+    let n = normal_into(name, &mut out)?;
+    Some(String::from(core::str::from_utf8(&out[..n]).ok()?))
+}
+/// `normalise` into `out`, allocating nothing: the length.
+fn normal_into(name: &str, out: &mut [u8; MAX_NAME]) -> Option<usize> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if name.is_empty() || name.len() > MAX_NAME {
         return None;
@@ -111,7 +129,10 @@ pub fn normalise(name: &str) -> Option<String> {
     if numeric(last) {
         return None;
     }
-    Some(name.to_ascii_lowercase())
+    for (o, b) in out.iter_mut().zip(name.bytes()) {
+        *o = b.to_ascii_lowercase();
+    }
+    Some(name.len())
 }
 
 impl Names {
@@ -120,6 +141,22 @@ impl Names {
     }
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+    /// Room for every entry the table can hold, taken now (`BYTES`): from
+    /// then on no question allocates. False if the heap has not that much.
+    pub fn reserve_all(&mut self) -> bool {
+        self.entries.try_reserve_exact(CAP - self.entries.len()).is_ok()
+    }
+    /// A table started afresh while sockets may still hold addresses an
+    /// earlier one handed out (the network bridge after a fault): every
+    /// address is checked against `live` before it is given, as once the
+    /// rotation has wrapped.
+    pub fn after_restart(&mut self) {
+        self.wrapped = true;
+    }
+    /// Entries there is room for.
+    pub fn capacity(&self) -> usize {
+        self.entries.capacity()
     }
     pub fn count(&self, owner: u32) -> usize {
         self.entries.iter().filter(|e| e.owner == owner).count()
@@ -168,9 +205,11 @@ impl Names {
     /// answer code: NXDOMAIN for a name that cannot be one, SERVFAIL when
     /// the table is full of names in use.
     pub fn resolve(&mut self, owner: u32, name: &str, live: &mut dyn FnMut(u32) -> bool) -> Result<u32, u8> {
-        let name = normalise(name).ok_or(NXDOMAIN)?;
+        let mut normal = [0u8; MAX_NAME];
+        let len = normal_into(name, &mut normal).ok_or(NXDOMAIN)?;
+        let name = &normal[..len];
         let now = self.tick();
-        if let Some(e) = self.entries.iter_mut().find(|e| e.owner == owner && *e.name == *name) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.owner == owner && &e.name[..e.len as usize] == name) {
             e.used = now;
             return Ok(e.addr);
         }
@@ -182,10 +221,17 @@ impl Names {
             return Err(SERVFAIL);
         }
         let addr = self.fresh(live).ok_or(SERVFAIL)?;
-        if self.entries.try_reserve(1).is_err() {
-            return Err(SERVFAIL);
+        // Grow by doubling, never past CAP entries' room; a heap without
+        // room is SERVFAIL, never a panic.
+        if self.entries.len() == self.entries.capacity() {
+            let want = (self.entries.capacity() * 2).clamp(8, CAP);
+            if self.entries.try_reserve_exact(want - self.entries.len()).is_err() {
+                return Err(SERVFAIL);
+            }
         }
-        self.entries.push(Entry { owner, addr, used: now, name: name.into_boxed_str() });
+        let mut e = Entry { owner, addr, used: now, len: len as u8, name: [0; MAX_NAME] };
+        e.name[..len].copy_from_slice(name);
+        self.entries.push(e);
         Ok(addr)
     }
     /// What `ip` is to `owner`. Using a name keeps it from being evicted next.
@@ -197,7 +243,7 @@ impl Names {
         match self.entries.iter_mut().find(|e| e.addr == ip && e.owner == owner) {
             Some(e) => {
                 e.used = now;
-                Lookup::Name(&e.name)
+                Lookup::Name(e.name())
             }
             None => Lookup::Stale,
         }
@@ -212,13 +258,17 @@ impl Names {
 /// address, every other type no records (so programs fall back from AAAA:
 /// there is no IPv6 route; sockaddr.rs takes IPv4-mapped addresses), and
 /// localhost its loopback addresses (127.0.0.1, ::1).
-/// None for anything that is not one well-formed question.
+/// None for anything that is not one well-formed question, and when the
+/// heap has no room for the answer (the question is dropped; the program
+/// asks again).
 pub fn answer(names: &mut Names, owner: u32, query: &[u8], live: &mut dyn FnMut(u32) -> bool) -> Option<Vec<u8>> {
     if query.len() < 12 || query.len() > MAX_QUERY || query[2] & 0x80 != 0 || u16::from_be_bytes([query[4], query[5]]) != 1 {
         return None;
     }
     let mut at = 12;
-    let mut name = String::new();
+    // The name, dotted, in a buffer of the question's size: nothing allocated.
+    let mut buf = [0u8; MAX_QUERY];
+    let mut n = 0;
     loop {
         let len = *query.get(at)? as usize;
         at += 1;
@@ -229,24 +279,32 @@ pub fn answer(names: &mut Names, owner: u32, query: &[u8], live: &mut dyn FnMut(
         if len > 63 {
             return None;
         }
-        if !name.is_empty() {
-            name.push('.');
+        let label = query.get(at..at + len)?;
+        core::str::from_utf8(label).ok()?;
+        if n > 0 {
+            buf[n] = b'.';
+            n += 1;
         }
-        name.push_str(core::str::from_utf8(query.get(at..at + len)?).ok()?);
+        buf.get_mut(n..n + len)?.copy_from_slice(label);
+        n += len;
         at += len;
     }
+    let name = core::str::from_utf8(&buf[..n]).ok()?;
     let qtype = u16::from_be_bytes([*query.get(at)?, *query.get(at + 1)?]);
     let question_end = at + 4;
     let question = query.get(12..question_end)?;
-    let mut r = Vec::with_capacity(question_end + 16);
+    let mut r = Vec::new();
+    // The longest answer: the question and one AAAA record (28 bytes).
+    r.try_reserve_exact(question_end + 28).ok()?;
     r.extend_from_slice(&query[..2]);
     // A response, recursion desired and available, one question.
     r.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
     r.extend_from_slice(question);
     // "localhost" and names under it (RFC 6761) are this phone: the loopback
     // addresses, never a stand-in, never a question for Radio or a relay.
-    let normal = normalise(&name);
-    let local = normal.as_deref().is_some_and(|n| n == "localhost" || n.ends_with(".localhost"));
+    let mut normal_buf = [0u8; MAX_NAME];
+    let normal = normal_into(name, &mut normal_buf).map(|len| &normal_buf[..len]);
+    let local = normal.is_some_and(|n| n == b"localhost" || n.ends_with(b".localhost"));
     if local && (qtype == 1 || qtype == 28) {
         r[7] = 1;
         let v4 = qtype == 1;
@@ -262,7 +320,7 @@ pub fn answer(names: &mut Names, owner: u32, query: &[u8], live: &mut dyn FnMut(
         // but a name that cannot be one is NXDOMAIN, as its A question is.
         r[3] |= NXDOMAIN;
     } else if qtype == 1 && !name.is_empty() {
-        match names.resolve(owner, &name, live) {
+        match names.resolve(owner, name, live) {
             Ok(ip) => {
                 r[7] = 1;
                 r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);

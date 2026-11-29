@@ -55,12 +55,19 @@ pub const HOST_OF: u32 = 14;
 pub const FORGET: u32 = 15;
 /// Close every slot the owner holds (its app ended).
 pub const RELEASE: u32 = 16;
+/// Emulator test images only (cfg net_fault_probe, never the handset nor a
+/// release): the bridge panics while serving it, to show the supervisor
+/// restarts it alone and the Open Runtime gets EIO (runtime/open/mod.rs).
+pub const PROBE_FAULT: u32 = 0x7f;
 
 /// Where a DNS request's live addresses start in the window.
 pub const QUERY_MAX: usize = 512;
 /// The most live addresses one request carries.
 pub const LIVE_MAX: usize = (WINDOW - QUERY_MAX) / 4;
 
+/// The bridge faulted while it served this request, and the supervisor
+/// started it again (services/net/process.rs): nothing else answers EIO.
+pub const EIO: i32 = -5;
 pub const EBADF: i32 = -9;
 pub const EAGAIN: i32 = -11;
 pub const EINVAL: i32 = -22;

@@ -31,9 +31,26 @@ fn put(window: &mut [u8], bytes: &[u8]) -> u32 {
     n as u32
 }
 
+/// The answer to the request the bridge was serving when it faulted, sent
+/// first when the supervisor has started it again (process.rs).
+pub fn after_fault() -> Message {
+    answer(Err(EIO))
+}
+
 impl Server {
+    /// A bridge whose resolver has taken all the room it will ever need
+    /// (names.rs `reserve_all`): the rest of its heap is for one request at a time.
     pub fn new() -> Server {
-        Server { net: Net::new(true), served: 0, refused: 0 }
+        let mut net = Net::new(true);
+        net.names.reserve_all();
+        Server { net, served: 0, refused: 0 }
+    }
+    /// The bridge started again after a fault (process.rs): an empty
+    /// resolver that never hands out an address a socket still holds.
+    pub fn after_fault() -> Server {
+        let mut s = Server::new();
+        s.net.names.after_restart();
+        s
     }
 
     pub fn handle(&mut self, m: &Message, window: &mut [u8]) -> Message {
@@ -79,19 +96,15 @@ impl Server {
                 Err(e) => answer(Err(e)),
             },
             SEND => answer(held(m).map(|slot| self.net.send(slot, &window[..len]) as u32)),
-            RECV => answer(held(m).map(|slot| {
-                let got = self.net.recv(slot, len);
-                put(window, &got)
-            })),
+            // Bytes go between the rings and the window directly: no request
+            // allocates more than a few hundred bytes (process.rs, the heap).
+            RECV => answer(held(m).map(|slot| self.net.recv_into(slot, &mut window[..len]) as u32)),
             SEND_DATAGRAM => match held(m) {
-                Ok(slot) => {
-                    let data: Vec<u8> = window[..len].to_vec();
-                    answer(self.net.send_datagram(slot, word(m, 2), word(m, 0), word(m, 1) as u16, &data).map(u32::from))
-                }
+                Ok(slot) => answer(self.net.send_datagram(slot, word(m, 2), word(m, 0), word(m, 1) as u16, &window[..len]).map(u32::from)),
                 Err(e) => answer(Err(e)),
             },
-            RECV_DATAGRAM => match held(m).and_then(|slot| self.net.recv_datagram(slot).ok_or(EAGAIN)) {
-                Ok(((ip, port), data)) => with_words(answer(Ok(put(window, &data))), &[ip, u32::from(port)]),
+            RECV_DATAGRAM => match held(m).and_then(|slot| self.net.recv_datagram_into(slot, window).ok_or(EAGAIN)) {
+                Ok(((ip, port), n)) => with_words(answer(Ok(n as u32)), &[ip, u32::from(port)]),
                 Err(e) => answer(Err(e)),
             },
             SHUTDOWN => answer(held(m).map(|slot| {
@@ -114,23 +127,21 @@ impl Server {
                 }
             }
             DNS => {
-                let query: Vec<u8> = window[..len.min(QUERY_MAX)].to_vec();
                 let count = (m.value as usize).min(LIVE_MAX);
-                let addresses = window[QUERY_MAX..QUERY_MAX + 4 * count]
-                    .chunks_exact(4)
-                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
-                let live = Live { addresses, all: word(m, 0) != 0 };
-                match self.net.answer_dns(owner, &query, &live) {
+                // No room for the list: every address counts as held (fails closed).
+                let mut addresses = Vec::new();
+                let all = word(m, 0) != 0 || addresses.try_reserve_exact(count).is_err();
+                if !all {
+                    addresses.extend(window[QUERY_MAX..QUERY_MAX + 4 * count].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+                }
+                let live = Live { addresses, all };
+                match self.net.answer_dns(owner, &window[..len.min(QUERY_MAX)], &live) {
                     Some(a) => answer(Ok(put(window, &a))),
                     None => answer(Ok(0)),
                 }
             }
             RESOLVE => match core::str::from_utf8(&window[..len.min(super::names::MAX_NAME)]) {
-                Ok(name) => {
-                    let name = alloc::string::String::from(name);
-                    answer(Ok(self.net.address_for(&name)))
-                }
+                Ok(name) => answer(Ok(self.net.address_for(name))),
                 Err(_) => answer(Ok(0)),
             },
             HOST_OF => match self.net.host_of(owner, word(m, 0)) {
@@ -145,6 +156,8 @@ impl Server {
                 net::release(owner);
                 answer(Ok(0))
             }
+            #[cfg(net_fault_probe)]
+            PROBE_FAULT => panic!("network bridge fault probe"),
             _ => answer(Err(EINVAL)),
         }
     }

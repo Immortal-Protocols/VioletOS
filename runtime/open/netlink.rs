@@ -92,8 +92,10 @@ struct State {
     online: Option<u32>,
     /// Some closed slot was still delivering at the last answer.
     lingering: bool,
+    /// The bridge's restarts after a fault (EIO answers).
+    restarts: u32,
 }
-const FRESH: State = State { owners: [None; SLOTS], status: [None; SLOTS], online: None, lingering: false };
+const FRESH: State = State { owners: [None; SLOTS], status: [None; SLOTS], online: None, lingering: false, restarts: 0 };
 #[cfg(target_os = "none")]
 struct Shared(core::cell::UnsafeCell<State>);
 #[cfg(target_os = "none")]
@@ -116,7 +118,37 @@ fn forget_state() {
 }
 
 fn call(m: Message) -> Message {
-    with(|l| l.call(m))
+    let r = with(|l| l.call(m));
+    // The bridge faulted on this request and the supervisor started it
+    // again (services/net/process.rs): its resolver is empty, its slots
+    // are kept. Nothing cached here is trusted for the rest of the pass.
+    if r.op == EIO as u32 {
+        let s = state();
+        s.status = [None; SLOTS];
+        s.online = None;
+        s.restarts = s.restarts.wrapping_add(1);
+        note_restart(s.restarts);
+    }
+    r
+}
+#[cfg(target_os = "none")]
+fn note_restart(n: u32) {
+    crate::process::Log::line(format_args!("net: the network bridge faulted and was started again ({} since boot): that request failed (EIO); open sockets go on, names are asked again", n));
+}
+#[cfg(not(target_os = "none"))]
+fn note_restart(n: u32) {
+    crate::log!("net: the network bridge faulted and was started again ({} since boot): that request failed (EIO); open sockets go on, names are asked again", n);
+}
+/// Times the bridge was started again after a fault (EIO answers seen).
+pub fn restarts() -> u32 {
+    state().restarts
+}
+/// Emulator test images only: make the bridge fault on a request (proto.rs
+/// PROBE_FAULT). What that request got, and what the next one did.
+#[cfg(net_fault_probe)]
+pub fn probe_fault() -> (i32, u32) {
+    let got = call(request(PROBE_FAULT, slots::SYSTEM, 0, 0, &[])).op as i32;
+    (got, Net::new(true).online())
 }
 /// A request about `slot`, under the owner it was opened for.
 fn about(op: u32, slot: usize, arg: u32, w: &[u32]) -> Result<Message, i32> {

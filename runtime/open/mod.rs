@@ -353,7 +353,15 @@ impl Runtime {
         let mut pool = Pool { total: boot.total, app_pages: boot.app_pages };
         log!("memory: the process manager holds the pool ({} MiB for apps, {} app slots); this process sees its heap and the screen surfaces only", boot.app_pages / sys::MIB_PAGES, boot.slots);
         #[cfg(target_arch = "aarch64")]
-        log!("net: the network bridge (component 28) holds the socket pages and the resolver (online {}); this process maps neither", net::Net::new(true).online());
+        log!("net: the network bridge (component 28) answers (online {}); it holds the socket pages and the resolver, this process maps neither", net::Net::new(true).online());
+        // Emulator test images only (cfg net_fault_probe): the bridge faults
+        // on a request, the supervisor starts it alone again, this call gets
+        // EIO and the next is answered (services/net/process.rs).
+        #[cfg(all(target_arch = "aarch64", net_fault_probe))]
+        {
+            let (got, online) = net::probe_fault();
+            log!("net: a fault in the network bridge (probe) restarted it alone: the request got {}, then online {}", got, online);
+        }
         // 64 KiB of this process's own kernel memory for Reply objects (MCS).
         k.replies = k.object(sys::SLOT_KERNEL, Object::Untyped, 16).unwrap_or(0);
         let untypeds: Vec<u32> = (0..boot.slots.min(MAX_APPS) as u32).collect();

@@ -36,12 +36,20 @@ use std::rc::Rc;
 pub struct Bridge {
     pub server: server::Server,
     pub window: Vec<u8>,
+    /// The next request faults the bridge: as the supervisor and
+    /// services/net/process.rs do then, a fresh server (heap and resolver;
+    /// net.rs's slot table is static and stays) answers it with EIO.
+    pub fault_next: bool,
 }
 struct Wire(Rc<RefCell<Bridge>>);
 impl netlink::Link for Wire {
     fn call(&mut self, m: Message) -> Message {
         let mut b = self.0.borrow_mut();
-        let Bridge { server, window } = &mut *b;
+        if std::mem::take(&mut b.fault_next) {
+            b.server = server::Server::after_fault();
+            return server::after_fault();
+        }
+        let Bridge { server, window, .. } = &mut *b;
         server.handle(&m, window)
     }
     fn window(&mut self) -> &mut [u8] {
@@ -55,7 +63,7 @@ impl netlink::Link for Wire {
 /// `slots` slots online (`online`: net.rs `online`'s 1, a joined network).
 pub fn bridge(online: u32, slots: u32) -> Rc<RefCell<Bridge>> {
     net::host::serve(online, slots);
-    let b = Rc::new(RefCell::new(Bridge { server: server::Server::new(), window: vec![0; proto::WINDOW] }));
+    let b = Rc::new(RefCell::new(Bridge { server: server::Server::new(), window: vec![0; proto::WINDOW], fault_next: false }));
     netlink::host::set(Box::new(Wire(b.clone())));
     b
 }

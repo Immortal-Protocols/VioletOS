@@ -8,7 +8,7 @@
 //! for the owner the slot was opened for, so one app's calls are confined
 //! to its own sockets; and the sockets and names work as they did.
 use crate::kernel::clock;
-use crate::netbridge::{ask, bridge, names, net, netlink, proto, radio};
+use crate::netbridge::{ask, bridge, names, net, netlink, proto, radio, server};
 
 const A: u32 = 101;
 const B: u32 = 102;
@@ -156,4 +156,117 @@ fn the_open_runtime_maps_no_socket_page_on_aarch64() {
     assert!(supervisor.contains("map_shared(frame, net_task(t), 0x09400000 + off, seL4_AllRights);"));
     assert!(supervisor.contains("if (d.id == OPEN_RT && net_page(d.va)) t = net_task(t);"));
     assert!(supervisor.contains("if (VM_AARCH64 && found[OPEN_RT] && !found[NET])"));
+}
+
+/// A number in C or Rust source: `NAME = 0x...` or `NAME: usize = 0x...`.
+fn constant(source: &str, name: &str) -> usize {
+    let at = source.find(name).unwrap_or_else(|| panic!("{name} is not in the source"));
+    let rest = &source[at + name.len()..];
+    let value = rest.split('=').nth(1).unwrap().trim_start();
+    let digits: String = value.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').filter(|c| *c != '_').collect();
+    usize::from_str_radix(digits.trim_start_matches("0x"), if digits.starts_with("0x") { 16 } else { 10 }).unwrap()
+}
+
+#[test]
+fn the_bridge_fits_its_heap_whatever_its_apps_ask() {
+    // The heap the supervisor maps the bridge, and the one it hands its allocator.
+    let heap = constant(include_str!("../../../services/net/process.rs"), "const HEAP_BYTES: usize");
+    assert_eq!(heap, constant(include_str!("../../../system/supervisor/supervisor.c"), "NET_HEAP_BYTES"));
+    net::host::serve(1, 32);
+    let mut window = vec![0u8; proto::WINDOW];
+    crate::heapcount::reset();
+    // Counted from here: only what the bridge itself allocates.
+    let mut s = server::Server::new();
+    let table = crate::heapcount::live();
+    assert!(table >= names::BYTES && s.net.names.capacity() == names::CAP, "the resolver did not take its room at start");
+    // Every owner the table can hold asks for its whole share of the
+    // longest names, each question carrying the most live addresses a
+    // request can (none of them stand-ins, so nothing is refused).
+    let longest = |owner: u32, k: usize| format!("{}.{}.{}.{:0>61}", "a".repeat(63), "b".repeat(63), "c".repeat(63), format!("{owner}x{k}"));
+    let mut ask_dns = |s: &mut server::Server, window: &mut Vec<u8>, owner: u32, name: &str| {
+        let q = question(name);
+        window[..q.len()].copy_from_slice(&q);
+        for k in 0..proto::LIVE_MAX {
+            window[proto::QUERY_MAX + 4 * k..][..4].copy_from_slice(&(0x0a00_0000 + k as u32).to_le_bytes());
+        }
+        let r = s.handle(&proto::request(proto::DNS, owner, proto::LIVE_MAX as u32, q.len() as u32, &[0]), window);
+        assert!(r.op == 0 && r.value > 0, "no answer");
+        window[3] & 0xf
+    };
+    assert_eq!(longest(1, 1).len(), names::MAX_NAME);
+    let owners = (names::CAP / names::PER_OWNER) as u32;
+    for owner in 1..=owners {
+        for k in 0..names::PER_OWNER {
+            assert_eq!(ask_dns(&mut s, &mut window, owner, &longest(owner, k)), 0, "owner {owner} name {k} refused");
+        }
+    }
+    assert_eq!(s.net.names.len(), names::CAP);
+    // A full table evicts for the next owner; it never grows.
+    assert_eq!(ask_dns(&mut s, &mut window, owners + 1, &longest(owners + 1, 0)), 0);
+    assert_eq!(s.net.names.len(), names::CAP);
+    // The largest reads and writes a request can make, on sockets of
+    // owner 1's: a stream with a full ring to read, and a datagram socket.
+    let open = |s: &mut server::Server, window: &mut Vec<u8>, cmd: u32| {
+        let r = s.handle(&proto::request(proto::OPEN, 1, cmd, 12, &[0x0a00_0001, 0, 7]), window);
+        assert_eq!(r.op, 0);
+        r.value
+    };
+    let stream = open(&mut s, &mut window, net::CMD_CONNECT);
+    let datagrams = open(&mut s, &mut window, net::CMD_UDP);
+    radio::pass();
+    assert_eq!(s.handle(&proto::request(proto::SEND, 1, stream, proto::WINDOW as u32, &[]), &mut window).value, 8192);
+    radio::pass(); // echoed into the receive ring
+    for (op, slot, arg, w) in [
+        (proto::RECV, stream, proto::WINDOW as u32, [0u32; 3]),
+        (proto::SEND_DATAGRAM, datagrams, proto::WINDOW as u32, [0x0a00_0001, 53, 1]),
+        (proto::RECV_DATAGRAM, datagrams, 0, [0; 3]),
+        (proto::HOST_OF, 0, 0, [names::BASE + 1, 0, 0]),
+        (proto::RESOLVE, 0, names::MAX_NAME as u32, [0; 3]),
+    ] {
+        s.handle(&proto::request(op, 1, slot, arg, &w), &mut window);
+    }
+    assert_eq!(crate::heapcount::live(), table, "a request left memory behind in the bridge");
+    let peak = crate::heapcount::peak();
+    assert!(peak <= heap, "the bridge took {peak} bytes of its {heap}-byte heap");
+}
+
+#[test]
+fn a_fault_in_the_bridge_fails_one_request_and_keeps_the_sockets() {
+    let b = bridge(1, 32);
+    let mut n = netlink::Net::new(true);
+    let ip = address_of(&n.answer_dns(A, &question("kept.example"), &none()).unwrap());
+    let s = n.connect_for(A, 12, ip, 443).unwrap();
+    radio::pass();
+    netlink::linger_tick(clock::now_ns());
+    assert_eq!(n.state(s).0, net::OPEN);
+    // The bridge faults while it serves a send: the supervisor starts it
+    // again (supervisor.c net_warm_restart) and it answers that send EIO.
+    b.borrow_mut().fault_next = true;
+    assert_eq!(n.send(s, b"lost"), 0);
+    assert_eq!(netlink::restarts(), 1);
+    assert!(crate::kernel::serial::lines().iter().any(|l| l.contains("net: the network bridge faulted and was started again (1 since boot)")));
+    // The socket goes on: its slot was kept, under its owner.
+    assert!(net::in_use(s) && net::owner(s) == Some(A));
+    assert_eq!(n.state(s).0, net::OPEN);
+    assert_eq!(n.send(s, b"again"), 5);
+    radio::pass();
+    netlink::linger_tick(clock::now_ns());
+    assert_eq!(n.recv(s, 64), b"again");
+    // The resolver started empty: the old address names nothing now, and
+    // asking again never hands out the address the socket still holds.
+    assert_eq!(n.host_of(A, ip), None);
+    let live = names::Live { addresses: vec![ip], all: false };
+    let again = address_of(&n.answer_dns(A, &question("kept.example"), &live).unwrap());
+    assert_ne!(again, ip);
+    assert_eq!(n.host_of(A, again).as_deref(), Some("kept.example"));
+    // What the phone runs: the bridge answers EIO first when started again,
+    // with a fresh heap; the supervisor restarts it alone, before any
+    // other fault handling, within open_recover.h's limits.
+    let process = include_str!("../../../services/net/process.rs");
+    let order = ["heap::HEAP.reset();", "heap::HEAP.add(HEAP, HEAP_BYTES)", "server::after_fault().reply();", "server::Server::after_fault()"];
+    let at: Vec<usize> = order.iter().map(|o| process.find(o).unwrap_or_else(|| panic!("process.rs lacks {o}"))).collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "process.rs starts again in the wrong order");
+    let supervisor = include_str!("../../../system/supervisor/supervisor.c");
+    assert!(supervisor.contains("if (badge == 16 + NET && net_warm_restart()) continue;"));
+    assert!(supervisor.contains("open_warm_allowed(&net_warm,"));
 }

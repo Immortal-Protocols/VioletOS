@@ -420,15 +420,22 @@ impl Net {
         n
     }
     pub fn recv(&mut self, slot: usize, max: usize) -> Vec<u8> {
-        let n = (self.rx_ready(slot) as usize).min(max);
+        let mut out = alloc::vec![0; (self.rx_ready(slot) as usize).min(max)];
+        let n = self.recv_into(slot, &mut out);
+        out.truncate(n);
+        out
+    }
+    /// At most `out.len()` received bytes into `out`, allocating nothing
+    /// (the network bridge reads into its window): how many.
+    pub fn recv_into(&mut self, slot: usize, out: &mut [u8]) -> usize {
+        let n = (self.rx_ready(slot) as usize).min(out.len());
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         let tail = get(slot, 10);
-        let mut out = Vec::with_capacity(n);
-        for k in 0..n {
-            out.push(unsafe { rx(slot).add((tail.wrapping_add(k as u32) % RX) as usize).read_volatile() });
+        for (k, o) in out[..n].iter_mut().enumerate() {
+            *o = unsafe { rx(slot).add((tail.wrapping_add(k as u32) % RX) as usize).read_volatile() };
         }
         set(slot, 10, tail.wrapping_add(n as u32));
-        out
+        n
     }
     /// A UDP or listening socket's local address: (the phone's address on the
     /// network, port); an accepted connection's peer.
@@ -464,6 +471,14 @@ impl Net {
     }
     /// The next datagram a UDP slot received: its source and payload.
     pub fn recv_datagram(&mut self, slot: usize) -> Option<((u32, u16), Vec<u8>)> {
+        let mut out = alloc::vec![0; self.rx_ready(slot) as usize];
+        let (from, n) = self.recv_datagram_into(slot, &mut out)?;
+        out.truncate(n);
+        Some((from, out))
+    }
+    /// The next datagram's source, and its payload into `out` (cut to fit),
+    /// allocating nothing: how many bytes of it.
+    pub fn recv_datagram_into(&mut self, slot: usize, out: &mut [u8]) -> Option<((u32, u16), usize)> {
         let ready = self.rx_ready(slot) as usize;
         if ready < 2 {
             return None;
@@ -475,11 +490,16 @@ impl Net {
         if ready < body + 2 || body < 7 {
             return None;
         }
-        let frame = self.recv(slot, body + 2);
-        let ip = u32::from_le_bytes(frame[2..6].try_into().unwrap());
-        let port = u16::from_le_bytes([frame[6], frame[7]]);
-        let skip = 9 + frame[8] as usize;
-        Some(((ip, port), frame.get(skip..).unwrap_or(&[]).to_vec()))
+        let head: [u8; 9] = core::array::from_fn(|k| at(k as u32));
+        let ip = u32::from_le_bytes(head[2..6].try_into().unwrap());
+        let port = u16::from_le_bytes([head[6], head[7]]);
+        let skip = (9 + head[8] as usize).min(body + 2);
+        let n = (body + 2 - skip).min(out.len());
+        for (k, o) in out[..n].iter_mut().enumerate() {
+            *o = at((skip + k) as u32);
+        }
+        set(slot, 10, tail.wrapping_add((body + 2) as u32));
+        Some(((ip, port), n))
     }
     pub fn shutdown_send(&mut self, slot: usize) {
         if get(slot, 11) == 0 {

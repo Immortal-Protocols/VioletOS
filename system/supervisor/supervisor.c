@@ -105,11 +105,12 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
 // host relay) serves sockets through, at 0x09400000 as the Open Runtime did,
 // and the Open Runtime, which forwards its apps' calls over one endpoint
 // (its slot OPEN_SLOT_NET) and a 64 KiB window, no longer maps them: only
-// the Bluetooth pages between them stay the Open Runtime's. It gets 128 KiB
-// of private heap and no other capability. An AArch64 catalog with an Open
-// Runtime and no bridge is refused (parse); the 32-bit Open Runtime keeps
-// its sockets itself and its catalog has no bridge.
-enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BYTES = 0x20000,
+// the Bluetooth pages between them stay the Open Runtime's. It gets 1 MiB of
+// private heap (the resolver's whole table and one request; process.rs) and
+// no other capability. A fault in it restarts it alone (net_warm_restart).
+// An AArch64 catalog with an Open Runtime and no bridge is refused (parse);
+// the 32-bit Open Runtime keeps its sockets itself and its catalog has no bridge.
+enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BYTES = 0x100000,
        NET_WINDOW = 0x09300000, OPEN_NET_WINDOW = 0x09190000, NET_WINDOW_PAGES = 16,
        NET_PAGES = 0x09400000, NET_PAGES_END = 0x094d0000, NET_BT = 0x09440000, NET_BT_END = 0x09443000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
@@ -1877,6 +1878,21 @@ static bool open_warm_restart(void) {
   seL4_UserContext regs = {.pc = BASE, .sp = OPEN_STACK_TOP, .VM_ARG0 = OPEN_RT};
   return !seL4_TCB_WriteRegisters(procs[OPEN_RT].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
+// Fault containment for the network bridge (services/net/process.rs): a
+// fault in it starts its thread again at the package entry on a fresh stack,
+// as for the Open Runtime and under the same limits (open_recover.h). The
+// bridge then answers the request it was serving with EIO (the Open Runtime
+// is waiting in that call), starts its heap and resolver afresh and keeps
+// its slot table, so open sockets go on. Past the limits a bridge fault is
+// handled as any component's: the system is wired again.
+static struct open_warm net_warm;
+static bool net_warm_restart(void) {
+  if (!procs[NET].task.thread ||
+      !open_warm_allowed(&net_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
+    return false;
+  seL4_UserContext regs = {.pc = BASE, .sp = stack_top(NET), .VM_ARG0 = NET};
+  return !seL4_TCB_WriteRegisters(procs[NET].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
 static unsigned stalled(unsigned timeout) {
   unsigned now = ticks();
   for (unsigned lane = TOUCH; lane <= PACKAGES; lane++) {
@@ -2476,6 +2492,8 @@ void root_main(seL4_BootInfo *bi) {
         for (unsigned i = 0; i < 6; i++) ((volatile unsigned *)0x09202000)[55 + i] = last_fault[i];
 #endif
 #endif
+        // The network bridge alone starts again; nothing else is touched.
+        if (badge == 16 + NET && net_warm_restart()) continue;
 #ifdef VIOLET_TEST_ISOLATION
         if (seL4_MessageInfo_get_label(msg) == seL4_Fault_VMFault &&
             seL4_GetMR(1) == report[0])

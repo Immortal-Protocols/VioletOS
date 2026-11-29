@@ -335,6 +335,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # show the fault ends one app (runtime/open/contain.rs). Never in a release.
                 *(["--cfg", "open_fault_probe"] if name == "open" and os.environ.get("VIOLET_TEST_FAULT") == "1"
                   and os.environ.get("VIOLET_RELEASE") != "1" else []),
+                # Emulator test images only, never the handset nor a release: the
+                # Open Runtime makes the network bridge fault once at boot, to show
+                # the supervisor restarts it alone (services/net/process.rs).
+                *(["--cfg", "net_fault_probe"] if name in ("open", "net") and target != "moto" and arch == "aarch64"
+                  and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
                 # The handset has no root key from hardware: Storage keeps one on
                 # the eMMC (services/storage/mount.rs disk_root). QEMU's comes
