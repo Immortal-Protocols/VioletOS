@@ -104,6 +104,46 @@ fn spm_interrupt_active_low() {
     }
 }
 
+/// The SSPM (the power co-processor): the factory kernel tells it of a
+/// suspend and of the resume (spm_suspend_pre_process / post_process:
+/// spm_to_sspm_command, IPI 6, eight words, command 0 SPM_SUSPEND and 1
+/// SPM_RESUME, then a one-word answer). IPI 6 is mailbox 1's pin 1 (its pins
+/// start at 5; the factory kernel's send table puts it at word 2, eight
+/// words): its words in the mailbox's shared memory, a pin bit written to
+/// the control word to raise the SSPM's interrupt, the answer flagged in the
+/// control's second word, which the sender clears.
+const SSPM_MBOX1: usize = 0x09007000;
+const SSPM_CTRL1: usize = 0x09008000;
+const SSPM_SPM_PIN: u32 = 1 << 1;
+const SSPM_SPM_SLOT: usize = 2;
+/// The last command's answer (or 0xffff_ffff: none in 20 ms) for each of
+/// suspend and resume, for `power spm 15`.
+static mut SSPM_ANSWERS: [u32; 4] = [0; 4];
+fn sspm_spm_command(cmd: u32) -> u32 {
+    let ctrl = SSPM_CTRL1 as *mut u32;
+    let words = (SSPM_MBOX1 + 4 * SSPM_SPM_SLOT) as *mut u32;
+    unsafe {
+        // A stale answer from a command no one waited for: cleared first.
+        if ctrl.add(1).read_volatile() & SSPM_SPM_PIN != 0 {
+            ctrl.add(1).write_volatile(SSPM_SPM_PIN);
+        }
+        for i in 0..8 {
+            words.add(i).write_volatile(if i == 0 { cmd } else { 0 });
+        }
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        ctrl.write_volatile(SSPM_SPM_PIN);
+        let start = crate::process::counter();
+        while crate::process::counter().wrapping_sub(start) < 20 * 13_000 {
+            if ctrl.add(1).read_volatile() & SSPM_SPM_PIN != 0 {
+                let answer = words.read_volatile();
+                ctrl.add(1).write_volatile(SSPM_SPM_PIN);
+                return answer;
+            }
+        }
+    }
+    0xffff_ffff
+}
+
 struct Board;
 impl Parts for Board {
     // The SPM gates the SoC's clocks itself. No PMIC rail is switched here
@@ -126,7 +166,19 @@ impl Parts for Board {
         }
         let _ = super::pmic_write(PSC_INT_STATUS, PWRKEY_INT);
         let enabled = saved[PSC];
-        let (result, w) = platform_with(EXECUTE, seconds, unsafe { *core::ptr::addr_of!(HOW) });
+        let how = unsafe { *core::ptr::addr_of!(HOW) };
+        // The SSPM is told, as the factory kernel does, but for the
+        // core-only test (how 2), which is no system suspend.
+        let tell = how != 2;
+        if tell {
+            let a = sspm_spm_command(0);
+            unsafe { (*core::ptr::addr_of_mut!(SSPM_ANSWERS))[0] = a };
+        }
+        let (result, w) = platform_with(EXECUTE, seconds, how);
+        if tell {
+            let a = sspm_spm_command(1);
+            unsafe { (*core::ptr::addr_of_mut!(SSPM_ANSWERS))[1] = a };
+        }
         let key = super::pmic_read(PSC_INT_STATUS).map_or(0, u32::from) & u32::from(PWRKEY_INT);
         let _ = super::pmic_write(PSC_INT_STATUS, PWRKEY_INT);
         let _ = enabled;
@@ -250,6 +302,16 @@ pub fn page(n: u32) -> Message {
             }
             words_message(&w[..5])
         }
+        // Bring-up: the resume path's breadcrumbs (0x43fffa00, kept across a
+        // watchdog reset) and the watchdog's registers (its status says why
+        // the last reset happened).
+        14 => {
+            let c = |i: usize| unsafe { ((0x09fff000 + 0xa00 + 4 * i) as *const u32).read_volatile() };
+            let (_, w) = platform(GET, 0x300);
+            words_message(&[c(0), c(1), c(2), c(3), w[0], w[1], w[2], w[3], w[4], w[5]])
+        }
+        // The SSPM's answers to the last suspend's two commands.
+        15 => words_message(&unsafe { *core::ptr::addr_of!(SSPM_ANSWERS) }),
         // The last sleep's ten words from the supervisor (suspend.h).
         13 => words_message(&unsafe { *core::ptr::addr_of!(LAST) }),
         16..=47 => match log().recent((n - 16) as usize) {
@@ -277,6 +339,6 @@ pub fn execute(value: u32, arg: u32, now: u64) -> Message {
         let (result, w) = platform(EXECUTE, SUSPEND_FIRMWARE | (value & 0xff));
         return if result == 0 { Message::result(w[0]) } else { Message::error(INVALID) };
     }
-    unsafe { *core::ptr::addr_of_mut!(HOW) = arg >> 31 };
-    if run().start(arg & 0x7fff_ffff, value & 0xff, now) { Message::result(value & 0xff) } else { Message::error(INVALID) }
+    unsafe { *core::ptr::addr_of_mut!(HOW) = arg >> 28 };
+    if run().start(arg & 0x0fff_ffff, value & 0xff, now) { Message::result(value & 0xff) } else { Message::error(INVALID) }
 }

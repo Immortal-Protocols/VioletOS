@@ -89,7 +89,7 @@ static unsigned suspend_sleep(volatile unsigned *wdt, volatile unsigned *eint, u
   suspend_eint(eint, true);
   __asm__ volatile("dsb sy" ::: "memory");
   unsigned long long before = ticks64();
-  int n = how ? ellis_smc(ELLIS_POWER_SLEEP, 2, seconds, 1, words) : ellis_smc(ELLIS_POWER_SLEEP, 1, seconds, 0, words);
+  int n = how ? ellis_smc(ELLIS_POWER_SLEEP, 2, seconds, how, words) : ellis_smc(ELLIS_POWER_SLEEP, 1, seconds, 0, words);
   unsigned long long after = ticks64();
   suspend_eint(eint, false);
   if (n != 4) words[0] = words[1] = words[2] = words[3] = ELLIS_SMC_UNKNOWN;
@@ -122,9 +122,16 @@ static unsigned suspend_request(volatile unsigned *wdt, volatile unsigned *eint,
     words[3] = eint[(0x300 + 4 * k) / 4], words[4] = eint[(EINT_DOM_EN + 4 * k) / 4];
     return 0;
   }
+  // The watchdog's registers (GET 0x300): mode, length, status (why the
+  // last reset), interval, and the two that keep their value across a reset.
+  if (op == 2 && val == 0x300) {
+    static const unsigned at[6] = {0x00, 0x04, 0x0c, 0x10, 0x20, 0x24};
+    for (unsigned i = 0; i < 6; ++i) words[i] = wdt[at[i] / 4];
+    return 0;
+  }
   if (op == 3 /* EXECUTE */ && val >= SUSPEND_FIRMWARE && val < SUSPEND_FIRMWARE + ELLIS_SPM_FIRMWARES)
     return ellis_smc(ELLIS_POWER_FIRMWARE, 1, val - SUSPEND_FIRMWARE, 0, words) == 4 ? 0 : 1;
   if (op == 3 && val >= 1 && val <= ELLIS_SLEEP_MAX_S)
-    return suspend_sleep(wdt, eint, val, arg & 1, words);
+    return suspend_sleep(wdt, eint, val, arg & 7, words);
   return 1;
 }

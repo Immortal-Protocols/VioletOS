@@ -271,10 +271,13 @@ static struct gic_rdist_sgi_ppi_map *gic_rdist_sgi_ppi_map[1] = {&rdist_model};
 static uint32_t dist_enabled[32], rdist_enabled;
 static uint64_t timer_model[4];
 #define ELLIS_TIMER_CONTROLS
+#define ELLIS_CRUMBS
+static void ellis_crumbs(unsigned step) { (void)step; }
 #define ELLIS_PTR(p) ((uint64_t)(uintptr_t)(p))
 static void ellis_timers_read(uint64_t t[4]) { memcpy(t, timer_model, sizeof timer_model); }
 static void ellis_timers_write(const uint64_t t[4]) { memcpy(timer_model, t, sizeof timer_model); }
 static unsigned pending_model = 1023;
+static uint64_t ellis_counter(void) { return 1000; }
 static unsigned ellis_pending_irq(void) { return pending_model; }
 static uint64_t ellis_kernel_pa(const void *p) { return (uint64_t)(uintptr_t)p - 0x1000; }
 // The enable registers: set and clear write-one, and a set register reads
@@ -323,7 +326,10 @@ static unsigned long power_down(unsigned fid, unsigned state, uint64_t *ctx, uin
   // Asleep: nothing but the SPM's interrupt is enabled, both timers masked.
   for (unsigned w = 0; w < 32; ++w)
     assert(dist_enabled[w] == (w == ELLIS_SPM_INTID / 32 ? 1u << (ELLIS_SPM_INTID % 32) : 0));
-  assert(rdist_enabled == 0 && (timer_model[0] & 2) && (timer_model[1] & 2));
+  if (state == ELLIS_CORE_DOWN_STATE)
+    assert(rdist_enabled == 1u << 27 && timer_model[0] == 1 && timer_model[2] == 1000 + 65000 && (timer_model[1] & 2));
+  else
+    assert(rdist_enabled == 0 && (timer_model[0] & 2) && (timer_model[1] & 2));
   if (stay_up) return 0xfffffffeu; // PSCI DENIED: no power-down
   memset(&dist_model, 0, sizeof dist_model);
   dist_model.typer = 9;
@@ -379,10 +385,10 @@ static void power_operations(void) {
   for (unsigned label = ELLIS_POWER_QUERY - 2; label < ELLIS_POWER_SLEEP + 3; ++label)
     for (unsigned length = 0; length < 4; ++length)
       for (unsigned i = 0; i < N; ++i)
-        for (unsigned j = 0; j < 3; ++j) {
+        for (unsigned j = 0; j < 6; ++j) {
           unsigned a = values[i], b = j;
           int sleep = label == ELLIS_POWER_SLEEP && a >= 1 && a <= ELLIS_SLEEP_MAX_S &&
-                      (length == 1 || (length == 2 && b <= 1));
+                      (length == 1 || (length == 2 && b <= 4));
           int ok = sleep || (length == 1 && ((label == ELLIS_POWER_QUERY && a < ELLIS_POWER_QUERIES) ||
                                              (label == ELLIS_POWER_FIRMWARE && a < ELLIS_SPM_FIRMWARES)));
           power_calls = 0;
@@ -395,6 +401,8 @@ static void power_operations(void) {
             assert(power_trace[0].fid == 0xc200022au && power_trace[0].x[0] == 0 && power_trace[0].x[1] == a);
           if (sleep)
             assert(power_trace[2].fid == (length == 2 && b == 1 ? ELLIS_PSCI_SYSTEM_SUSPEND : ELLIS_PSCI_CPU_SUSPEND));
+          if (sleep && length == 2 && b == 2)
+            assert(power_trace[2].x[0] == ELLIS_CORE_DOWN_STATE && power_trace[1].fid == ELLIS_SIP(0x221));
           power_calls = 0;
           assert(power_invoke(label, length, a, b, reply, 0) == -1 && power_calls == 0);
         }

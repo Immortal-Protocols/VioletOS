@@ -1649,6 +1649,11 @@ static void wire(void) {
   // MCUCFG: the CPU clusters' clock dividers and muxes, for Power's frequency
   // scaling. (Device windows are made in ascending physical order, memory.h.)
   device(POWER, 0x10200000, 0x09002000, 12);
+  // The SSPM's mailbox 1 (its shared words and its control): Power tells the
+  // SSPM of a suspend to RAM and the resume, as the factory kernel does
+  // (spm_to_sspm_command, targets/moto-g-pure/suspend.rs).
+  device(POWER, 0x10460000, 0x09007000, 12);
+  device(POWER, 0x10461000, 0x09008000, 12);
   if (procs[AUDIO].package) {
     mapping = &procs[AUDIO].task;
     map_device(0x11007000, 0x09004000, 12); // I2C0: FS1603 speaker amplifier

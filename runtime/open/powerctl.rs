@@ -215,7 +215,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             use core::fmt::Write;
             // One page, or the monitor's answers, the registers and the totals
             // (0-10) and every recorded sleep (16 on).
-            let pages: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+            let pages: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
             let one;
             let list: &mut dyn Iterator<Item = u32> = match n {
                 Some(n) => {
@@ -269,7 +269,12 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
                 // `system`: PSCI SYSTEM_SUSPEND instead of the factory kernel's CPU_SUSPEND.
                 let how = match words.next() {
                     None => 0,
-                    Some("system") => 1u32 << 31,
+                    Some("system") => 1u32 << 28,
+                    // Bring-up of the resume path: the core alone powered down
+                    // for a few ms; or a reset at the resume's EL2 entry or eret.
+                    Some("core") => 2u32 << 28,
+                    Some("reset-entry") => 3u32 << 28,
+                    Some("reset-eret") => 4u32 << 28,
                     Some(_) => return String::from("error\n"),
                 };
                 (seconds | how, count)

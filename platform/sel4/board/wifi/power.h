@@ -42,6 +42,7 @@ enum {
 // The factory tree's "suspend" idle state (arm,psci-suspend-param): a power
 // down of the cluster, MediaTek's state 5 (system suspend through the SPM).
 #define ELLIS_SUSPEND_STATE 0x01010005u
+#define ELLIS_CORE_DOWN_STATE 0x00010001u
 #define ELLIS_PSCI_CPU_SUSPEND 0xc4000001u
 #define ELLIS_PSCI_SYSTEM_SUSPEND 0xc400000eu
 // The SPM's interrupt ("mediatek,sleep", SPI 181 in the factory tree): the
@@ -84,13 +85,21 @@ static inline unsigned ellis_power_calls(unsigned label, unsigned length, unsign
     }
     if (label == ELLIS_POWER_SLEEP) {
         // (seconds, how): how 0 is the factory kernel's CPU_SUSPEND of its
-        // suspend state, 1 PSCI SYSTEM_SUSPEND. The CPU loses its state and
+        // suspend state, 1 PSCI SYSTEM_SUSPEND, 2 below. The CPU loses its state and
         // comes back at the kernel's resume entry (power_invoke.h).
-        if (a < 1 || a > ELLIS_SLEEP_MAX_S || b > 1) return 0;
+        // how 2: the core alone powered down (the factory tree's MCDI_CPU
+        // state), woken by the kernel's own timer after a few milliseconds,
+        // no SPM sleep: a test of the resume path by itself.
+        // how 3 and 4: as 0, but the resume path resets the SoC at its
+        // EL2 entry (3) or just before its return to EL1 (4): bring-up of
+        // the resume path, told apart by when the phone comes back.
+        if (a < 1 || a > ELLIS_SLEEP_MAX_S || b > 4) return 0;
         c[0] = (struct ellis_call){ELLIS_SIP(0x22a), {8, 1, 30, 0}};                    // PCM watchdog: timer + 30 s
-        c[1] = (struct ellis_call){ELLIS_SIP(0x220), {ELLIS_PCM_FLAGS, 0, a << 15, 0}}; // suspend arguments
-        c[2] = b ? (struct ellis_call){ELLIS_PSCI_SYSTEM_SUSPEND, {0, 0, 0, 0}}
-                 : (struct ellis_call){ELLIS_PSCI_CPU_SUSPEND, {ELLIS_SUSPEND_STATE, 0, 0, 0}};
+        c[1] = b == 2 ? ellis_power_query_calls[7]                                     // (only the firmware status)
+                      : (struct ellis_call){ELLIS_SIP(0x220), {ELLIS_PCM_FLAGS, 0, a << 15, 0}}; // suspend arguments
+        c[2] = b == 1   ? (struct ellis_call){ELLIS_PSCI_SYSTEM_SUSPEND, {0, 0, 0, 0}}
+               : b == 2 ? (struct ellis_call){ELLIS_PSCI_CPU_SUSPEND, {ELLIS_CORE_DOWN_STATE, 0, 0, 0}}
+                        : (struct ellis_call){ELLIS_PSCI_CPU_SUSPEND, {ELLIS_SUSPEND_STATE, 0, 0, 0}};
         c[3] = (struct ellis_call){ELLIS_SIP(0x22a), {8, 0, 0, 0}};                    // PCM watchdog off
         return ELLIS_POWER_CALLS;
     }

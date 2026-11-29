@@ -218,6 +218,20 @@ moto_power_suspend:
 moto_power_resume:
     msr     daifset, #0xf
     mov     x20, x0
+    // Breadcrumbs (bring-up): 0x43fffa00, the loader's last page, which
+    // survives a watchdog reset and Power reads (`power spm 14`): word 1 the
+    // step, word 2 the level entered at, word 3 x0.
+    ldr     x10, =0x43fffa00
+    mov     w11, #2
+    str     w11, [x10, #4]
+    mrs     x11, CurrentEL
+    str     w11, [x10, #8]
+    str     w20, [x10, #12]
+    dc      civac, x10
+    dsb     sy
+    ldr     x9, [x20, #312]         // bring-up: reset here (word 39 = 2)
+    cmp     x9, #2
+    b.eq    8f
     mrs     x9, CurrentEL
     lsr     x9, x9, #2
     cmp     x9, #2
@@ -265,9 +279,20 @@ moto_power_resume:
     ldr     x9, [x20, #288]         // moto_power_resume_el1 (word 36)
     msr     elr_el2, x9
     ldr     x0, [x20, #296]         // the context, virtual (word 37)
+    ldr     x10, =0x43fffa00
+    mov     w11, #3
+    str     w11, [x10, #4]
+    dc      civac, x10
     dsb     sy
+    ldr     x9, [x20, #312]         // bring-up: reset here (word 39 = 3)
+    cmp     x9, #3
+    b.eq    8f
     isb
     eret
+8:  ldr     x10, =0x10007014        // TOPRGU SWRST
+    mov     w11, #0x1209
+    str     w11, [x10]
+    dsb     sy
 9:  wfe
     b       9b
 
@@ -333,6 +358,9 @@ moto_power_resume_el1:
     isb
     mov     x9, #1
     str     x9, [x0, #280]          // resumed (word 35)
+    ldr     x9, [x0, #304]          // the breadcrumbs' kernel address (word 38)
+    mov     w10, #4
+    str     w10, [x9, #4]
     ldp     x19, x20, [x0, #0]
     ldp     x21, x22, [x0, #16]
     ldp     x23, x24, [x0, #32]

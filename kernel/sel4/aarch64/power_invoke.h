@@ -40,6 +40,8 @@ enum {
     ELLIS_CTX_RESUMED = 35,
     ELLIS_CTX_RESUME_VA = 36,
     ELLIS_CTX_SELF_VA = 37,
+    ELLIS_CTX_CRUMBS_VA = 38,
+    ELLIS_CTX_RESET_AT = 39,
     ELLIS_CTX_WORDS = 104,
 };
 #ifdef CONFIG_ELLIS_WIFI_FIXTURE
@@ -74,6 +76,12 @@ static inline void ellis_timers_write(const uint64_t t[4])
     __asm__ volatile("msr cntv_ctl_el0, %0" :: "r"(t[0]));
     __asm__ volatile("msr cntp_ctl_el0, %0" :: "r"(t[1]));
     __asm__ volatile("isb" ::: "memory");
+}
+static inline uint64_t ellis_counter(void)
+{
+    uint64_t v;
+    __asm__ volatile("isb\n mrs %0, cntvct_el0" : "=r"(v));
+    return v;
 }
 // ICC_HPPIR1_EL1: the highest-priority interrupt pending at this CPU (1023: none).
 static inline unsigned ellis_pending_irq(void)
@@ -158,7 +166,21 @@ static void ellis_gic_restore(unsigned words)
     ellis_gic_settle();
 }
 
-static void ellis_sleep(const struct ellis_call c[ELLIS_POWER_CALLS], unsigned reply[4])
+// Bring-up breadcrumbs at 0x43fffa00 (monitor.S moto_power_resume): word 0
+// "SUSP", word 1 the step: 1 entering the monitor, 2 the resume entry, 3 its
+// eret to EL1, 4 back at EL1, 5 returned here.
+#ifndef ELLIS_CRUMBS
+static void ellis_crumbs(unsigned step)
+{
+    volatile uint32_t *c = (volatile uint32_t *)paddr_to_pptr(0x43fffa00);
+    ellis_ctx[ELLIS_CTX_CRUMBS_VA] = ELLIS_PTR(c);
+    c[0] = 0x50535553u;
+    c[1] = step;
+    __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(c) : "memory");
+}
+#endif
+
+static void ellis_sleep(const struct ellis_call c[ELLIS_POWER_CALLS], unsigned how, unsigned reply[4])
 {
     uint64_t timers[4], masked[4];
     unsigned words = (gic_dist->typer & 0x1f) + 1, out[4];
@@ -174,6 +196,16 @@ static void ellis_sleep(const struct ellis_call c[ELLIS_POWER_CALLS], unsigned r
     own->icenabler0 = 0xffffffffu;
     for (unsigned w = 1; w < words; ++w) gic_dist->icenablern[w] = 0xffffffffu;
     gic_dist->isenablern[ELLIS_SPM_INTID / 32] = 1u << (ELLIS_SPM_INTID % 32);
+    if (c[2].x[0] == ELLIS_CORE_DOWN_STATE) {
+        // The resume path's test: the kernel's tick (PPI 27) wakes the core
+        // about 5 ms from now.
+        uint64_t t[4];
+        for (unsigned i = 0; i < 4; ++i) t[i] = masked[i];
+        t[0] = 1;
+        t[2] = ellis_counter() + 65000;
+        ellis_timers_write(t);
+        own->isenabler0 = 1u << 27;
+    }
     ellis_gic_settle();
 
     reply[ELLIS_SLEEP_REPLY_ARGS] = reply[ELLIS_SLEEP_REPLY_SLEEP] = ELLIS_SMC_UNKNOWN;
@@ -191,10 +223,13 @@ static void ellis_sleep(const struct ellis_call c[ELLIS_POWER_CALLS], unsigned r
             ellis_ctx[ELLIS_CTX_RESUMED] = 0;
             ellis_ctx[ELLIS_CTX_RESUME_VA] = ELLIS_PTR(moto_power_resume_el1);
             ellis_ctx[ELLIS_CTX_SELF_VA] = ELLIS_PTR(ellis_ctx);
+            ellis_ctx[ELLIS_CTX_RESET_AT] = how == 3 ? 2 : how == 4 ? 3 : 0;
+            ellis_crumbs(1);
             unsigned long r = moto_power_suspend(c[i].fid, c[i].x[0], ellis_ctx, ellis_kernel_pa(ellis_ctx),
                                                  ellis_kernel_pa(moto_power_resume));
             out[0] = (unsigned)r;
             if (ellis_ctx[ELLIS_CTX_RESUMED]) reply[ELLIS_SLEEP_REPLY_FAILED] |= 1u << 9;
+            ellis_crumbs(5);
             reply[ELLIS_SLEEP_REPLY_PENDING] |= ellis_pending_irq() << 16;
         } else {
             moto_power_smc(c[i].fid, c[i].x[0], c[i].x[1], c[i].x[2], c[i].x[3], out);
@@ -218,7 +253,7 @@ static exception_t ellisPowerInvocation(word_t label, word_t length, bool_t call
         return EXCEPTION_SYSCALL_ERROR;
     }
     if (label == ELLIS_POWER_SLEEP) {
-        ellis_sleep(c, reply);
+        ellis_sleep(c, b, reply);
     } else {
         moto_power_smc(c[0].fid, c[0].x[0], c[0].x[1], c[0].x[2], c[0].x[3], reply);
     }
