@@ -32,7 +32,7 @@ const SUSPEND_FIRMWARE: u32 = 0x100;
 const SPM: usize = 0x09004000;
 /// The loader's DRAM hand-off (boot/loader/loader.c dram_handoff), in the
 /// loader's last page.
-const DRAM_HANDOFF: usize = 0x09fff000 + 0xd00;
+const DRAM_HANDOFF: usize = 0x09fff000 + 0xb00;
 
 fn spm(offset: usize) -> u32 {
     unsafe { ((SPM + offset) as *const u32).read_volatile() }
@@ -40,7 +40,10 @@ fn spm(offset: usize) -> u32 {
 
 /// One request to the supervisor: its result and its ten words.
 fn platform(op: u32, value: u32) -> (u32, [u32; 10]) {
-    let m = Message::new(op, SUSPEND_PLATFORM, value).call(LIFE_SLOT);
+    platform_with(op, value, 0)
+}
+fn platform_with(op: u32, value: u32, arg: u32) -> (u32, [u32; 10]) {
+    let m = Message::new(op, SUSPEND_PLATFORM, value).with_arg(arg).call(LIFE_SLOT);
     let mut w = [0u32; 10];
     for (i, v) in w.iter_mut().enumerate() {
         let b = if i < 8 { &m.data[i * 4..i * 4 + 4] } else { &m.tail[(i - 8) * 4..(i - 8) * 4 + 4] };
@@ -66,15 +69,39 @@ fn wake_registers() -> [u32; 12] {
 /// mtk-pmic-keys enables the same bit). Enabled for a sleep, so a press
 /// raises the PMIC's line (EINT 144, which the supervisor unmasks while
 /// asleep); its status read and cleared after.
-const PSC_INT_EN: u16 = 0x090e;
 const PSC_INT_STATUS: u16 = 0x091a;
 const PWRKEY_INT: u16 = 1;
+/// The MT6357's interrupt groups (the same table): enable and status
+/// registers, BUCK, LDO (two), PSC, SCK, BM (two), HK, AUD, MISC.
+const PMIC_INT_EN: [u16; 10] = [0x141a, 0x18c4, 0x18ca, 0x090e, 0x0528, 0x0c20, 0x0c26, 0x0f92, 0x20a2, 0x0188];
+const PMIC_INT_STATUS: [u16; 10] = [0x1426, 0x18dc, 0x18de, 0x091a, 0x0534, 0x0c38, 0x0c3a, 0x0f9e, 0x20ae, 0x0194];
+const PSC: usize = 3;
 
 /// Key wakes since boot, for GET POWER_KEY's press count (the Open Runtime
 /// turns the screen on for a press it counts but did not see held).
 static mut KEY_WAKES: u32 = 0;
 pub fn key_wakes() -> u32 {
     unsafe { *core::ptr::addr_of!(KEY_WAKES) }
+}
+
+/// The SPM's interrupt is active low ("mediatek,sleep": SPI 181, type 8) and
+/// reaches the GIC through MediaTek's polarity inverter (the factory tree's
+/// "mediatek,mt6577-sysirq" at MCUCFG 0xa80, one bit per SPI; set: invert).
+/// Without the bit the idle line reads as pending, and the monitor's WFI
+/// ends at once (measured: ICC_HPPIR1_EL1 213 before the sleep call). Power
+/// maps MCUCFG for its clocks; nothing else in VioletOS uses the inverter's
+/// bit for SPI 181.
+const MCUCFG_SYSIRQ: usize = 0x09002000 + 0xa80;
+const SPM_SPI: usize = 181;
+fn spm_interrupt_active_low() {
+    let word = (MCUCFG_SYSIRQ + 4 * (SPM_SPI / 32)) as *mut u32;
+    unsafe {
+        let v = word.read_volatile();
+        if v & (1 << (SPM_SPI % 32)) == 0 {
+            word.write_volatile(v | 1 << (SPM_SPI % 32));
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
+    }
 }
 
 struct Board;
@@ -88,16 +115,25 @@ impl Parts for Board {
         false
     }
     fn sleep(&mut self, seconds: u32) -> Option<Outcome> {
-        let _ = super::pmic_write(PSC_INT_STATUS, PWRKEY_INT);
-        let enabled = super::pmic_read(PSC_INT_EN);
-        if let Some(e) = enabled {
-            let _ = super::pmic_write(PSC_INT_EN, e | PWRKEY_INT);
+        spm_interrupt_active_low();
+        // Nothing services the PMIC's other interrupts, so a status any of
+        // them left set would hold its line (EINT 144) up: while asleep only
+        // the power key's is enabled.
+        let mut saved = [None; 10];
+        for (i, (&en, s)) in PMIC_INT_EN.iter().zip(saved.iter_mut()).enumerate() {
+            *s = super::pmic_read(en);
+            let _ = super::pmic_write(en, if i == PSC { PWRKEY_INT } else { 0 });
         }
-        let (result, w) = platform(EXECUTE, seconds);
+        let _ = super::pmic_write(PSC_INT_STATUS, PWRKEY_INT);
+        let enabled = saved[PSC];
+        let (result, w) = platform_with(EXECUTE, seconds, unsafe { *core::ptr::addr_of!(HOW) });
         let key = super::pmic_read(PSC_INT_STATUS).map_or(0, u32::from) & u32::from(PWRKEY_INT);
         let _ = super::pmic_write(PSC_INT_STATUS, PWRKEY_INT);
-        if let Some(e) = enabled {
-            let _ = super::pmic_write(PSC_INT_EN, e);
+        let _ = enabled;
+        for (&en, s) in PMIC_INT_EN.iter().zip(saved.iter()) {
+            if let Some(v) = *s {
+                let _ = super::pmic_write(en, v);
+            }
         }
         if key != 0 {
             unsafe { *core::ptr::addr_of_mut!(KEY_WAKES) += 1 };
@@ -114,6 +150,9 @@ impl Parts for Board {
 static mut LOG: Log = Log::new();
 static mut RUN: Run = Run::idle();
 static mut AUTO: Auto = Auto::new();
+/// How a sleep is made: 0 PSCI CPU_SUSPEND with MediaTek's suspend state (the
+/// factory kernel's), 1 PSCI SYSTEM_SUSPEND (`power suspend S N system`).
+static mut HOW: u32 = 0;
 fn auto() -> &'static mut Auto {
     unsafe { &mut *core::ptr::addr_of_mut!(AUTO) }
 }
@@ -193,6 +232,26 @@ pub fn page(n: u32) -> Message {
             let mode = match auto().mode { Mode::Off => 0, Mode::On => 1, Mode::Force => 2 };
             words_message(&[d(0), d(1), d(2), d(3), l.count, l.failures, l.asleep_ms as u32, l.woke_by[0], l.woke_by[1], l.woke_by[2], l.woke_by[3], last[9] | mode << 24 | u32::from(cable()) << 28])
         }
+        // Bring-up of the power key's wake: the PMIC's interrupt statuses
+        // and enables, and the EINT controller's words (status, mask,
+        // sensitivity, polarity, domain).
+        11 | 12 => {
+            let regs = if n == 11 { &PMIC_INT_STATUS } else { &PMIC_INT_EN };
+            let mut w = [0u32; 12];
+            for (v, &r) in w.iter_mut().zip(regs.iter()) {
+                *v = super::pmic_read(r).map_or(0xdead_0000, u32::from);
+            }
+            words_message(&w)
+        }
+        48..=55 => {
+            let (result, w) = platform(GET, 0x200 + n - 48);
+            if result != 0 {
+                return Message::error(OFFLINE);
+            }
+            words_message(&w[..5])
+        }
+        // The last sleep's ten words from the supervisor (suspend.h).
+        13 => words_message(&unsafe { *core::ptr::addr_of!(LAST) }),
         16..=47 => match log().recent((n - 16) as usize) {
             Some(r) => words_message(&[r.seconds, r.outcome.refused, r.outcome.slept_ms, r.outcome.r12, r.outcome.raw, r.at, r.gated, r.outcome.key]),
             None => Message::error(EMPTY),
@@ -218,5 +277,6 @@ pub fn execute(value: u32, arg: u32, now: u64) -> Message {
         let (result, w) = platform(EXECUTE, SUSPEND_FIRMWARE | (value & 0xff));
         return if result == 0 { Message::result(w[0]) } else { Message::error(INVALID) };
     }
-    if run().start(arg, value & 0xff, now) { Message::result(value & 0xff) } else { Message::error(INVALID) }
+    unsafe { *core::ptr::addr_of_mut!(HOW) = arg >> 31 };
+    if run().start(arg & 0x7fff_ffff, value & 0xff, now) { Message::result(value & 0xff) } else { Message::error(INVALID) }
 }

@@ -155,7 +155,7 @@
     },
     "include/arch/arm/arch/object/ellis_wifi/power_invoke.h": {
       "from": "kernel/sel4/aarch64/power_invoke.h",
-      "why": "ellisPowerInvocation: makes power.h's calls. For a sleep, every interrupt but the SPM's is disabled at the GIC and both generic timers are masked around the monitor calls, then all of it is put back. On QEMU the stub answers SMC_UNK and no sleep is made."
+      "why": "ellisPowerInvocation: makes power.h's calls. For a sleep (PSCI CPU_SUSPEND with MediaTek's suspend state, the CPU powered down): every interrupt but the SPM's disabled at the GIC and both generic timers masked; the GIC's configuration, the timers and the CPU's state (monitor.S moto_power_suspend) saved, and all of it restored after the resume (moto_power_resume, moto_power_resume_el1). On QEMU the stubs answer SMC_UNK and no sleep is made."
     }
   },
   "sources": {
@@ -166,13 +166,13 @@
     "platform/sel4/board/qemu.dts": "shared",
     "platform/sel4/board/gic-single-core.py": "shared",
     "kernel/sel4/aarch64/ellis-wifi.patch": "87d17dadba89c77c92afb2d6d6832328363eeb35088d970b79ca87180f5b7010",
-    "kernel/sel4/aarch64/monitor.S": "17335153a86d5767da34eddfbb1c4ede7d6bd2b1c5e6867e88dc334dec41b190",
+    "kernel/sel4/aarch64/monitor.S": "e47e3a817ec0d9921f54f6268b738affc546bf80b36c429a871f816a93938a6a",
     "platform/sel4/board/wifi/invoke.h": "shared",
     "platform/sel4/board/wifi/table.h": "shared",
     "kernel/sel4/aarch64/ellis-timer.patch": "0600b277fd245c44c15259f7bf46a3ff405be67ce60e1ac9abd8e68ca7795358",
     "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358",
-    "kernel/sel4/aarch64/power_invoke.h": "8db0494ed047261fb8d88bd4e014b6cf0dd4ea961bed9a9ab9604e31d087ed5d",
-    "platform/sel4/board/wifi/power.h": "65917a21a04b656761977c3985a4186e82912b33857a4d5240106836cb22600f"
+    "kernel/sel4/aarch64/power_invoke.h": "f84447e513b959cbbda6fa2ff68a16c395efa75a5e821d7ae22de93731c0e41e",
+    "platform/sel4/board/wifi/power.h": "acef9d5d3abb60bdc0c176e839aa673d6146e310cd23ff14bd4b1f5ca4d5040a"
   },
   "options": {
     "CMAKE_TOOLCHAIN_FILE": {
@@ -246,8 +246,9 @@
       "moto_emi_read_offset",
       "moto_emi_set_window",
       "moto_random_words",
-      "moto_power_smc"
+      "moto_power_smc",
+      "moto_power_suspend"
     ],
-    "why": "The only SMC instructions in the AArch64 kernels: the stubs in monitor.S (the four Wi-Fi calls and moto_power_smc, which only power_invoke.h calls, with power.h's fixed values), handset only. The QEMU kernel has none (the build checks both)."
+    "why": "The only SMC instructions in the AArch64 kernels: the stubs in monitor.S (the four Wi-Fi calls, moto_power_smc and moto_power_suspend, which only power_invoke.h calls, with power.h's fixed values), handset only. The QEMU kernel has none (the build checks both)."
   }
 }

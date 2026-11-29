@@ -2509,7 +2509,8 @@ void root_main(seL4_BootInfo *bi) {
       if (badge == POWER && key == SUSPEND_PLATFORM && seL4_MessageInfo_get_length(msg) == 14 &&
           (op == GET || op == EXECUTE)) {
         unsigned words[10];
-        result = suspend_request((volatile unsigned *)0x09703000, (volatile unsigned *)0x0970b000, op, val, words);
+        result = suspend_request((volatile unsigned *)0x09703000, (volatile unsigned *)0x0970b000, op, val,
+                                 seL4_GetMR(3), words);
         for (unsigned i = 0; i < 10; i++) seL4_SetMR(4 + i, words[i]);
         seL4_SetMR(0, 0);
         seL4_SetMR(2, result);

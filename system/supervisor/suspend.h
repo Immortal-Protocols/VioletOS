@@ -72,7 +72,8 @@ static unsigned suspend_since(unsigned since) {
 // the watchdog's mode and length before, [7] the kernel's reply length (or
 // -1 refused), [8] what the watchdog was set to while asleep (1 on at 31 s,
 // 2 off, 0 left alone), [9] the number of sleeps so far.
-static unsigned suspend_sleep(volatile unsigned *wdt, volatile unsigned *eint, unsigned seconds, unsigned words[10]) {
+static unsigned suspend_sleep(volatile unsigned *wdt, volatile unsigned *eint, unsigned seconds, unsigned how,
+                              unsigned words[10]) {
   unsigned mode = wdt[WDT_MODE], length = wdt[WDT_LENGTH], armed = 0;
   words[5] = mode, words[6] = length;
   if (seconds <= SUSPEND_WATCHDOG_S) {
@@ -88,7 +89,7 @@ static unsigned suspend_sleep(volatile unsigned *wdt, volatile unsigned *eint, u
   suspend_eint(eint, true);
   __asm__ volatile("dsb sy" ::: "memory");
   unsigned long long before = ticks64();
-  int n = ellis_smc(ELLIS_POWER_SLEEP, 1, seconds, 0, words);
+  int n = how ? ellis_smc(ELLIS_POWER_SLEEP, 2, seconds, 1, words) : ellis_smc(ELLIS_POWER_SLEEP, 1, seconds, 0, words);
   unsigned long long after = ticks64();
   suspend_eint(eint, false);
   if (n != 4) words[0] = words[1] = words[2] = words[3] = ELLIS_SMC_UNKNOWN;
@@ -105,16 +106,25 @@ static unsigned suspend_sleep(volatile unsigned *wdt, volatile unsigned *eint, u
   return n == 4 ? 0 : 1;
 }
 
-// Power's request (op GET or EXECUTE, val): 0 done, 1 refused; words[] as
-// above for a sleep, the monitor's four reply words for a query or a firmware
-// choice.
-static unsigned suspend_request(volatile unsigned *wdt, volatile unsigned *eint, unsigned op, unsigned val, unsigned words[10]) {
+// Power's request (op GET or EXECUTE, val, arg): 0 done, 1 refused; words[] as
+// above for a sleep (arg 1: PSCI SYSTEM_SUSPEND instead of CPU_SUSPEND),
+// the monitor's four reply words for a query or a firmware choice.
+static unsigned suspend_request(volatile unsigned *wdt, volatile unsigned *eint, unsigned op, unsigned val,
+                                unsigned arg, unsigned words[10]) {
   for (unsigned i = 0; i < 10; ++i) words[i] = 0;
   if (op == 2 /* GET */ && val < ELLIS_POWER_QUERIES)
     return ellis_smc(ELLIS_POWER_QUERY, 1, val, 0, words) == 4 ? 0 : 1;
+  // The EINT controller's word k (GET 0x200|k): status, mask, sensitivity,
+  // polarity, domain (bring-up of the power key's wake).
+  if (op == 2 && eint && val >= 0x200 && val < 0x208) {
+    unsigned k = val - 0x200;
+    words[0] = eint[k], words[1] = eint[(0x080 + 4 * k) / 4], words[2] = eint[(0x140 + 4 * k) / 4];
+    words[3] = eint[(0x300 + 4 * k) / 4], words[4] = eint[(EINT_DOM_EN + 4 * k) / 4];
+    return 0;
+  }
   if (op == 3 /* EXECUTE */ && val >= SUSPEND_FIRMWARE && val < SUSPEND_FIRMWARE + ELLIS_SPM_FIRMWARES)
     return ellis_smc(ELLIS_POWER_FIRMWARE, 1, val - SUSPEND_FIRMWARE, 0, words) == 4 ? 0 : 1;
   if (op == 3 && val >= 1 && val <= ELLIS_SLEEP_MAX_S)
-    return suspend_sleep(wdt, eint, val, words);
+    return suspend_sleep(wdt, eint, val, arg & 1, words);
   return 1;
 }

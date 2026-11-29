@@ -1,12 +1,25 @@
 // The Ellis kernel extension's power operations, the kernel's half (the
 // AArch64 kernels; reached from ellis-wifi.patch's dispatch for labels from
 // ELLIS_POWER_QUERY). wifi/power.h fixes the monitor calls; this file makes
-// them. A sleep is made with the kernel's interrupts as the factory kernel
-// leaves them for its suspend (mtk_spm_irq_backup): every interrupt disabled
-// at the GIC but the SPM's, and both generic timers masked, so the CPU waits
-// in the monitor's WFI until the SPM has woken the system; then everything is
-// put back as it was. The CPU is not powered down (ELLIS_PCM_FLAGS), so it
-// returns from the monitor call with its state.
+// them.
+//
+// A sleep is the factory kernel's suspend: the SPM's arguments, then PSCI
+// CPU_SUSPEND of the cluster with MediaTek's suspend state, from which the
+// CPU comes back at a resume entry with its state lost. Around it:
+//  - the interrupts as the factory kernel leaves them for its suspend
+//    (mtk_spm_irq_backup): every one disabled at the GIC but the SPM's, and
+//    both generic timers masked; the distributor's and this core's
+//    redistributor's configuration saved, and all of it put back after;
+//  - the CPU's state (monitor.S moto_power_suspend): the callee-saved
+//    registers, the stack, EL1's system registers, the GIC CPU interface's
+//    and the FP/SIMD registers (a thread's may be live in them), cleaned to
+//    memory. The monitor resumes the core at EL2 with its MMU off;
+//    moto_power_resume sets EL2 up as the loader does for a core (HCR_EL2,
+//    the timers, the GIC's system registers for EL1) and, from EL2, EL1's
+//    MMU with the kernel's own tables (a core entered at EL1 with its MMU off
+//    does not run there on this phone: targets/moto-g-pure/README.md, SMP),
+//    then returns to EL1 at the kernel's virtual address, restores the rest
+//    and returns from moto_power_suspend.
 //
 // The host test (targets/moto-g-pure/test_ellis_smc.c) compiles this file
 // against a model of the GIC, the timers and the monitor.
@@ -15,6 +28,20 @@
 #endif
 
 extern void moto_power_smc(unsigned fid, unsigned x1, unsigned x2, unsigned x3, unsigned x4, unsigned out[4]);
+// The CPU's state into ctx (ELLIS_CTX_WORDS words, at physical ctx_pa),
+// then the PSCI call: CPU_SUSPEND(state, entry, ctx_pa) or
+// SYSTEM_SUSPEND(entry, ctx_pa). PSCI's answer if it returned; 0 after a
+// resume (ctx[ELLIS_CTX_RESUMED] is then 1).
+extern unsigned long moto_power_suspend(unsigned fid, unsigned state, uint64_t *ctx, uint64_t ctx_pa,
+                                        uint64_t entry_pa);
+extern char moto_power_resume[], moto_power_resume_el1[];
+// The context's layout, as monitor.S uses it (words).
+enum {
+    ELLIS_CTX_RESUMED = 35,
+    ELLIS_CTX_RESUME_VA = 36,
+    ELLIS_CTX_SELF_VA = 37,
+    ELLIS_CTX_WORDS = 104,
+};
 #ifdef CONFIG_ELLIS_WIFI_FIXTURE
 // QEMU: no MediaTek monitor. Every call answers SMC_UNK, so no sleep is made.
 void moto_power_smc(unsigned fid, unsigned x1, unsigned x2, unsigned x3, unsigned x4, unsigned out[4])
@@ -22,86 +49,171 @@ void moto_power_smc(unsigned fid, unsigned x1, unsigned x2, unsigned x3, unsigne
     (void)fid; (void)x1; (void)x2; (void)x3; (void)x4;
     for (unsigned i = 0; i < 4; ++i) out[i] = ELLIS_SMC_UNKNOWN;
 }
+unsigned long moto_power_suspend(unsigned fid, unsigned state, uint64_t *ctx, uint64_t ctx_pa, uint64_t entry_pa)
+{
+    (void)fid; (void)state; (void)ctx; (void)ctx_pa; (void)entry_pa;
+    return ELLIS_SMC_UNKNOWN;
+}
+char moto_power_resume[1], moto_power_resume_el1[1];
 #endif
 
 #ifndef ELLIS_TIMER_CONTROLS
-// CNTV_CTL_EL0 (the kernel's tick) and CNTP_CTL_EL0 (the supervisor's
-// timekeeper): bit 1 is IMASK.
-static inline void ellis_timers_read(uint64_t t[2])
+// CNTV (the kernel's tick) and CNTP (the supervisor's timekeeper): control
+// (bit 1 IMASK) and compare value, which a power-down loses.
+static inline void ellis_timers_read(uint64_t t[4])
 {
     __asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(t[0]));
     __asm__ volatile("mrs %0, cntp_ctl_el0" : "=r"(t[1]));
+    __asm__ volatile("mrs %0, cntv_cval_el0" : "=r"(t[2]));
+    __asm__ volatile("mrs %0, cntp_cval_el0" : "=r"(t[3]));
 }
-static inline void ellis_timers_write(const uint64_t t[2])
+static inline void ellis_timers_write(const uint64_t t[4])
 {
+    __asm__ volatile("msr cntv_cval_el0, %0" :: "r"(t[2]));
+    __asm__ volatile("msr cntp_cval_el0, %0" :: "r"(t[3]));
     __asm__ volatile("msr cntv_ctl_el0, %0" :: "r"(t[0]));
     __asm__ volatile("msr cntp_ctl_el0, %0" :: "r"(t[1]));
     __asm__ volatile("isb" ::: "memory");
 }
+// ICC_HPPIR1_EL1: the highest-priority interrupt pending at this CPU (1023: none).
+static inline unsigned ellis_pending_irq(void)
+{
+    uint64_t v;
+    __asm__ volatile("mrs %0, S3_0_C12_C12_2" : "=r"(v));
+    return (unsigned)v & 0xffffff;
+}
+static inline uint64_t ellis_kernel_pa(const void *p)
+{
+    return addrFromKPPtr(p);
+}
+#endif
+
+#ifndef ELLIS_PTR
+#define ELLIS_PTR(p) ((uint64_t)(word_t)(p))
 #endif
 
 enum { ELLIS_GIC_WORDS = 32 };
 
 static inline void ellis_gic_settle(void)
 {
-    // GICD_CTLR.RWP: the distributor has taken the enable changes.
+    // GICD_CTLR.RWP: the distributor has taken the changes.
     for (unsigned i = 0; i < 100000 && (gic_dist->ctlr & (1u << 31)); ++i) {
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+// What a power-down may lose of the GIC: the distributor's configuration
+// of every shared interrupt and this core's redistributor's of its own.
+struct ellis_gic_saved {
+    uint32_t ctlr, group[ELLIS_GIC_WORDS], enable[ELLIS_GIC_WORDS], config[2 * ELLIS_GIC_WORDS],
+        priority[8 * ELLIS_GIC_WORDS];
+    uint64_t route[32 * ELLIS_GIC_WORDS];
+    uint32_t r_group, r_enable, r_config[2], r_priority[8];
+};
+static struct ellis_gic_saved ellis_gic;
+static uint64_t ellis_ctx[ELLIS_CTX_WORDS] __attribute__((aligned(64)));
+
+static void ellis_gic_save(unsigned words)
+{
+    volatile struct gic_rdist_sgi_ppi_map *own = gic_rdist_sgi_ppi_map[0];
+    ellis_gic.ctlr = gic_dist->ctlr;
+    for (unsigned w = 1; w < words; ++w) {
+        ellis_gic.group[w] = gic_dist->igrouprn[w];
+        ellis_gic.enable[w] = gic_dist->isenablern[w];
+        for (unsigned k = 0; k < 2; ++k) ellis_gic.config[2 * w + k] = gic_dist->icfgrn[2 * w + k];
+        for (unsigned k = 0; k < 8; ++k) ellis_gic.priority[8 * w + k] = gic_dist->ipriorityrn[8 * w + k];
+        for (unsigned k = 0; k < 32; ++k) ellis_gic.route[32 * w + k - 32] = gic_dist->iroutern[32 * w + k - 32];
+    }
+    ellis_gic.r_group = own->igroupr0;
+    ellis_gic.r_enable = own->isenabler0;
+    ellis_gic.r_config[0] = own->icfgr0;
+    ellis_gic.r_config[1] = own->icfgr1;
+    for (unsigned k = 0; k < 8; ++k) ellis_gic.r_priority[k] = own->ipriorityrn[k];
+}
+
+// Everything back, the enables last.
+static void ellis_gic_restore(unsigned words)
+{
+    volatile struct gic_rdist_sgi_ppi_map *own = gic_rdist_sgi_ppi_map[0];
+    own->icenabler0 = 0xffffffffu;
+    for (unsigned w = 1; w < words; ++w) gic_dist->icenablern[w] = 0xffffffffu;
+    ellis_gic_settle();
+    if (gic_dist->ctlr != ellis_gic.ctlr) {
+        gic_dist->ctlr = ellis_gic.ctlr;
+        ellis_gic_settle();
+    }
+    for (unsigned w = 1; w < words; ++w) {
+        gic_dist->igrouprn[w] = ellis_gic.group[w];
+        for (unsigned k = 0; k < 2; ++k) gic_dist->icfgrn[2 * w + k] = ellis_gic.config[2 * w + k];
+        for (unsigned k = 0; k < 8; ++k) gic_dist->ipriorityrn[8 * w + k] = ellis_gic.priority[8 * w + k];
+        for (unsigned k = 0; k < 32; ++k) gic_dist->iroutern[32 * w + k - 32] = ellis_gic.route[32 * w + k - 32];
+    }
+    own->igroupr0 = ellis_gic.r_group;
+    own->icfgr0 = ellis_gic.r_config[0];
+    own->icfgr1 = ellis_gic.r_config[1];
+    for (unsigned k = 0; k < 8; ++k) own->ipriorityrn[k] = ellis_gic.r_priority[k];
+    ellis_gic_settle();
+    for (unsigned w = 1; w < words; ++w) gic_dist->isenablern[w] = ellis_gic.enable[w];
+    own->isenabler0 = ellis_gic.r_enable;
+    ellis_gic_settle();
+}
+
 static void ellis_sleep(const struct ellis_call c[ELLIS_POWER_CALLS], unsigned reply[4])
 {
-    uint64_t timers[2], masked[2];
-    uint32_t spis[ELLIS_GIC_WORDS] = {0}, private_irqs;
+    uint64_t timers[4], masked[4];
     unsigned words = (gic_dist->typer & 0x1f) + 1, out[4];
-    if (words > ELLIS_GIC_WORDS) words = ELLIS_GIC_WORDS;
+    if (words > ELLIS_GIC_WORDS - 1) words = ELLIS_GIC_WORDS - 1;
     volatile struct gic_rdist_sgi_ppi_map *own = gic_rdist_sgi_ppi_map[0];
 
     ellis_timers_read(timers);
-    masked[0] = timers[0] | 2;
-    masked[1] = timers[1] | 2;
+    for (unsigned i = 0; i < 4; ++i) masked[i] = timers[i];
+    masked[0] |= 2;
+    masked[1] |= 2;
     ellis_timers_write(masked);
-    private_irqs = own->isenabler0;
+    ellis_gic_save(words);
     own->icenabler0 = 0xffffffffu;
-    for (unsigned w = 1; w < words; ++w) {
-        spis[w] = gic_dist->isenablern[w];
-        gic_dist->icenablern[w] = 0xffffffffu;
-    }
+    for (unsigned w = 1; w < words; ++w) gic_dist->icenablern[w] = 0xffffffffu;
     gic_dist->isenablern[ELLIS_SPM_INTID / 32] = 1u << (ELLIS_SPM_INTID % 32);
     ellis_gic_settle();
 
     reply[ELLIS_SLEEP_REPLY_ARGS] = reply[ELLIS_SLEEP_REPLY_SLEEP] = ELLIS_SMC_UNKNOWN;
+    reply[ELLIS_SLEEP_REPLY_PENDING] = 0xffffffffu;
     reply[ELLIS_SLEEP_REPLY_FAILED] = 0;
     for (unsigned i = 0; i < ELLIS_POWER_CALLS; ++i) {
         // Without the watchdog and the arguments the monitor accepted, no
-        // sleep (and no finish): straight to the watchdog's off.
-        if ((i == ELLIS_SLEEP_CALL || i == ELLIS_SLEEP_CALL + 1) && (reply[ELLIS_SLEEP_REPLY_FAILED] & 7)) {
+        // sleep: straight to the watchdog's off.
+        if (i == ELLIS_SLEEP_CALL && (reply[ELLIS_SLEEP_REPLY_FAILED] & 3)) {
             reply[ELLIS_SLEEP_REPLY_FAILED] |= 1u << 8;
             continue;
         }
-        moto_power_smc(c[i].fid, c[i].x[0], c[i].x[1], c[i].x[2], c[i].x[3], out);
+        if (i == ELLIS_SLEEP_CALL) {
+            reply[ELLIS_SLEEP_REPLY_PENDING] = ellis_pending_irq() & 0xffff;
+            ellis_ctx[ELLIS_CTX_RESUMED] = 0;
+            ellis_ctx[ELLIS_CTX_RESUME_VA] = ELLIS_PTR(moto_power_resume_el1);
+            ellis_ctx[ELLIS_CTX_SELF_VA] = ELLIS_PTR(ellis_ctx);
+            unsigned long r = moto_power_suspend(c[i].fid, c[i].x[0], ellis_ctx, ellis_kernel_pa(ellis_ctx),
+                                                 ellis_kernel_pa(moto_power_resume));
+            out[0] = (unsigned)r;
+            if (ellis_ctx[ELLIS_CTX_RESUMED]) reply[ELLIS_SLEEP_REPLY_FAILED] |= 1u << 9;
+            reply[ELLIS_SLEEP_REPLY_PENDING] |= ellis_pending_irq() << 16;
+        } else {
+            moto_power_smc(c[i].fid, c[i].x[0], c[i].x[1], c[i].x[2], c[i].x[3], out);
+        }
         if (out[0] == ELLIS_SMC_UNKNOWN) reply[ELLIS_SLEEP_REPLY_FAILED] |= 1u << i;
         if (i == 1) reply[ELLIS_SLEEP_REPLY_ARGS] = out[0];
         if (i == ELLIS_SLEEP_CALL) reply[ELLIS_SLEEP_REPLY_SLEEP] = out[0];
     }
 
-    reply[ELLIS_SLEEP_REPLY_PENDING] = gic_dist->ispendrn[ELLIS_SPM_INTID / 32];
-    gic_dist->icenablern[ELLIS_SPM_INTID / 32] = 1u << (ELLIS_SPM_INTID % 32);
-    ellis_gic_settle();
-    for (unsigned w = 1; w < words; ++w)
-        gic_dist->isenablern[w] = spis[w];
-    own->isenabler0 = private_irqs;
-    ellis_gic_settle();
+    ellis_gic_restore(words);
     ellis_timers_write(timers);
 }
 
 static exception_t ellisPowerInvocation(word_t label, word_t length, bool_t call)
 {
     tcb_t *thread = NODE_STATE(ksCurThread);
-    unsigned a = getSyscallArg(0, NULL), reply[4] = {0, 0, 0, 0};
+    unsigned a = getSyscallArg(0, NULL), b = length > 1 ? getSyscallArg(1, NULL) : 0, reply[4] = {0, 0, 0, 0};
     struct ellis_call c[ELLIS_POWER_CALLS];
-    if (!call || !ellis_power_calls(label, length, a, c)) {
+    if (!call || !ellis_power_calls(label, length, a, b, c)) {
         current_syscall_error.type = seL4_IllegalOperation;
         return EXCEPTION_SYSCALL_ERROR;
     }

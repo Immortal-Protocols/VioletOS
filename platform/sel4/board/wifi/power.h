@@ -1,6 +1,6 @@
 // The Ellis kernel extension's power operations (the AArch64 handset kernel
 // only): read-only questions to the secure monitor, and MediaTek's SPM system
-// sleep with the CPU left powered. Behind the same root capability as the
+// suspend, the CPU powered down and resumed. Behind the same root capability as the
 // Wi-Fi operations (table.h). Like table.h, every monitor call is fixed here:
 // a caller picks a query by number, an SPM firmware by number, or a sleep's
 // length in seconds; no other value it supplies reaches the monitor.
@@ -11,17 +11,20 @@
 // Where the calls come from: the factory kernel's SPM driver (Linux 4.19,
 // drivers/misc/mediatek/base/power/spm/mt6765, read from the factory boot
 // image's code; services/power/README.md, Suspend to RAM): spm_go_to_sleep
-// makes 0x22a(8, 1, 30), 0x220(flags, flags1, timer, resources) and, when
-// the flags keep the CPU powered (SPM_FLAG_DIS_CPU_PDN), 0x22a(2), 0x225 and
-// 0x22a(3), then 0x22a(8, 0). As a 64-bit caller VioletOS uses MediaTek's
-// SMC64 IDs (bit 30), as for the Wi-Fi calls.
+// makes 0x22a(8, 1, 30), 0x220(flags, flags1, timer, resources), PSCI
+// CPU_SUSPEND with its "suspend" idle state (mtk_enter_idle_state(7),
+// arm_cpuidle_suspend), then 0x22a(8, 0). (With SPM_FLAG_DIS_CPU_PDN it makes
+// MediaTek's LEGACY_SLEEP, 0x225, instead, which keeps the CPU powered: on
+// the XT2163DL's monitor that call returns at once, without a sleep.) As a
+// 64-bit caller VioletOS uses MediaTek's SMC64 IDs (bit 30), as for the
+// Wi-Fi calls.
 #ifndef ELLIS_POWER_H
 #define ELLIS_POWER_H
 
 enum {
     ELLIS_POWER_QUERY = 0x4d5, // (query 0..ELLIS_POWER_QUERIES-1): the monitor's four reply words
     ELLIS_POWER_FIRMWARE,      // (index 0-4): which SPM firmware image the monitor runs
-    ELLIS_POWER_SLEEP,         // (seconds 1..ELLIS_SLEEP_MAX_S): SPM system sleep; replies below
+    ELLIS_POWER_SLEEP,         // (seconds 1..ELLIS_SLEEP_MAX_S[, how]): SPM system suspend; replies below
 };
 #define ELLIS_SIP(n) (0xc2000000u | (n))
 enum {
@@ -29,17 +32,20 @@ enum {
     // The SPM's wake timer counts at 32768 Hz. An hour bounds a request.
     ELLIS_SLEEP_MAX_S = 3600,
     ELLIS_SPM_FIRMWARES = 5,
-    ELLIS_POWER_CALLS = 6,
-    // The call the CPU sleeps in (LEGACY_SLEEP).
-    ELLIS_SLEEP_CALL = 3,
+    ELLIS_POWER_CALLS = 4,
+    // The call the CPU powers down in (PSCI CPU_SUSPEND or SYSTEM_SUSPEND).
+    ELLIS_SLEEP_CALL = 2,
 };
-// SPM_FLAG_DIS_CPU_PDN | the factory kernel's suspend flags (0x80098): the
-// CPU is not powered down, so it comes back from the monitor call with its
-// state, and no resume entry point is needed.
-#define ELLIS_PCM_FLAGS 0x00080099u
+// The factory kernel's suspend flags (spm_go_to_sleep: 0x80098; the CPU is
+// powered down, SPM_FLAG_DIS_CPU_PDN clear).
+#define ELLIS_PCM_FLAGS 0x00080098u
+// The factory tree's "suspend" idle state (arm,psci-suspend-param): a power
+// down of the cluster, MediaTek's state 5 (system suspend through the SPM).
+#define ELLIS_SUSPEND_STATE 0x01010005u
+#define ELLIS_PSCI_CPU_SUSPEND 0xc4000001u
+#define ELLIS_PSCI_SYSTEM_SUSPEND 0xc400000eu
 // The SPM's interrupt ("mediatek,sleep", SPI 181 in the factory tree): the
-// only interrupt the kernel leaves enabled while asleep, so the CPU leaves
-// WFI only when the SPM has woken the system.
+// only shared interrupt the kernel leaves enabled while asleep.
 #define ELLIS_SPM_INTID (32u + 181u)
 
 struct ellis_call { unsigned fid, x[4]; };
@@ -59,11 +65,12 @@ static const struct ellis_call ellis_power_query_calls[ELLIS_POWER_QUERIES] = {
 
 // The monitor calls an operation makes, in order, into c[]; how many (0 if
 // the request is not permitted, and then the kernel makes none).
-static inline unsigned ellis_power_calls(unsigned label, unsigned length, unsigned a,
+static inline unsigned ellis_power_calls(unsigned label, unsigned length, unsigned a, unsigned b,
                                          struct ellis_call c[ELLIS_POWER_CALLS])
 {
     for (unsigned i = 0; i < ELLIS_POWER_CALLS; ++i) c[i] = (struct ellis_call){0, {0, 0, 0, 0}};
-    if (length != 1) return 0;
+    if (length != 1 && !(label == ELLIS_POWER_SLEEP && length == 2)) return 0;
+    if (length == 1) b = 0;
     if (label == ELLIS_POWER_QUERY) {
         if (a >= ELLIS_POWER_QUERIES) return 0;
         c[0] = ellis_power_query_calls[a];
@@ -76,13 +83,15 @@ static inline unsigned ellis_power_calls(unsigned label, unsigned length, unsign
         return 1;
     }
     if (label == ELLIS_POWER_SLEEP) {
-        if (a < 1 || a > ELLIS_SLEEP_MAX_S) return 0;
+        // (seconds, how): how 0 is the factory kernel's CPU_SUSPEND of its
+        // suspend state, 1 PSCI SYSTEM_SUSPEND. The CPU loses its state and
+        // comes back at the kernel's resume entry (power_invoke.h).
+        if (a < 1 || a > ELLIS_SLEEP_MAX_S || b > 1) return 0;
         c[0] = (struct ellis_call){ELLIS_SIP(0x22a), {8, 1, 30, 0}};                    // PCM watchdog: timer + 30 s
         c[1] = (struct ellis_call){ELLIS_SIP(0x220), {ELLIS_PCM_FLAGS, 0, a << 15, 0}}; // suspend arguments
-        c[2] = (struct ellis_call){ELLIS_SIP(0x22a), {2, 0, 0, 0}};                    // SPM_ARGS_SUSPEND
-        c[3] = (struct ellis_call){ELLIS_SIP(0x225), {0, 0, 0, 0}};                    // LEGACY_SLEEP: WFI in the monitor
-        c[4] = (struct ellis_call){ELLIS_SIP(0x22a), {3, 0, 0, 0}};                    // SPM_ARGS_SUSPEND_FINISH
-        c[5] = (struct ellis_call){ELLIS_SIP(0x22a), {8, 0, 0, 0}};                    // PCM watchdog off
+        c[2] = b ? (struct ellis_call){ELLIS_PSCI_SYSTEM_SUSPEND, {0, 0, 0, 0}}
+                 : (struct ellis_call){ELLIS_PSCI_CPU_SUSPEND, {ELLIS_SUSPEND_STATE, 0, 0, 0}};
+        c[3] = (struct ellis_call){ELLIS_SIP(0x22a), {8, 0, 0, 0}};                    // PCM watchdog off
         return ELLIS_POWER_CALLS;
     }
     return 0;
@@ -91,9 +100,9 @@ static inline unsigned ellis_power_calls(unsigned label, unsigned length, unsign
 // A sleep's four reply words.
 enum {
     ELLIS_SLEEP_REPLY_ARGS,    // the suspend-arguments call's x0
-    ELLIS_SLEEP_REPLY_SLEEP,   // LEGACY_SLEEP's x0, or ELLIS_SMC_UNKNOWN when it was not made
-    ELLIS_SLEEP_REPLY_PENDING, // GICD_ISPENDR's word for the SPM's interrupt, read on return
-    ELLIS_SLEEP_REPLY_FAILED,  // bit i: call i answered SMC_UNK (all ones); bit 8: the sleep was skipped
+    ELLIS_SLEEP_REPLY_SLEEP,   // the PSCI call's x0 if it returned (it did not power down), 0 after a resume, or ELLIS_SMC_UNKNOWN when it was not made
+    ELLIS_SLEEP_REPLY_PENDING, // ICC_HPPIR1_EL1 (the pending interrupt ID) before the sleep call, and after it above bit 16
+    ELLIS_SLEEP_REPLY_FAILED,  // bit i: call i answered SMC_UNK (all ones); bit 8: the sleep was skipped; bit 9: resumed
 };
 #define ELLIS_SMC_UNKNOWN 0xffffffffu
 #endif

@@ -179,9 +179,9 @@ static void devinfo_handoff(const void *dt) {
 // targets/moto-g-pure/suspend.rs): LK writes emi_info,dram_type (low four
 // bits: 1 LPDDR3, 2 LPDDR4, 3 LPDDR4X, as the factory kernel's get_dram_type),
 // emi_info,ch_num and emi_info,rk_num into the "mediatek,emi" node. Left at
-// 0x43fffd00: "SPM" and 1 if the node has the type, then the three values.
+// 0x43fffb00: "SPM" and 1 if the node has the type, then the three values.
 static void dram_handoff(const void *dt) {
-    volatile uint32_t *out = (volatile uint32_t *)0x43fffd00;
+    volatile uint32_t *out = (volatile uint32_t *)0x43fffb00;
     for (unsigned i = 0; i < 4; i++) out[i] = 0;
     out[0] = 0x53504d00u;
     int emi = fdt_node_offset_by_compatible(dt, -1, "mediatek,emi"), len;

@@ -15,7 +15,8 @@
 //!   power spm [n]  suspend to RAM's raw words (the handset): the secure
 //!                monitor's answers, the SPM's wake registers, the totals,
 //!                and from 16 the sleeps, the last first (developer).
-//!   power suspend S N  N sleeps of S seconds to RAM, eight seconds apart;
+//!   power suspend S N [system]  N sleeps of S seconds to RAM, eight seconds
+//!                apart (system: PSCI SYSTEM_SUSPEND);
 //!                `power suspend stop` ends a run; `power suspend auto on|off|force`
 //!                sleeps whenever the screen is off, no lock is held and (but
 //!                for force) no cable is in (developer).
@@ -214,7 +215,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             use core::fmt::Write;
             // One page, or the monitor's answers, the registers and the totals
             // (0-10) and every recorded sleep (16 on).
-            let pages: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+            let pages: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
             let one;
             let list: &mut dyn Iterator<Item = u32> = match n {
                 Some(n) => {
@@ -265,7 +266,13 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
                 let Ok(seconds) = s.parse::<u32>() else { return String::from("error\n") };
                 let count = words.next().map_or(Some(1), |c| c.parse::<u32>().ok());
                 let Some(count) = count.filter(|&c| c <= 255) else { return String::from("error\n") };
-                (seconds, count)
+                // `system`: PSCI SYSTEM_SUSPEND instead of the factory kernel's CPU_SUSPEND.
+                let how = match words.next() {
+                    None => 0,
+                    Some("system") => 1u32 << 31,
+                    Some(_) => return String::from("error\n"),
+                };
+                (seconds | how, count)
             };
             let r = request_with(EXECUTE, POWER, POWER_SUSPEND | count, seconds);
             if r.op == OK { alloc::format!("ok runs={}\n", r.value) } else { String::from("error\n") }
