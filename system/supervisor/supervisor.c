@@ -1134,6 +1134,8 @@ static void open_runtime(void) {
   for (unsigned i = 0; i < 8; i++) {
     ((volatile unsigned *)0x09202000)[96 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff80 / 4 + i] : 0;
     ((volatile unsigned *)0x09202000)[104 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff60 / 4 + i] : 0;
+    ((volatile unsigned *)0x09202000)[112 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff40 / 4 + i] : 0;
+    ((volatile unsigned *)0x09202000)[120 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff00 / 4 + i] : 0;
   }
 #endif
   if (((volatile unsigned *)0x09f00000)[0xfffec / 4] == 0x4e45504f) {

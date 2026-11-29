@@ -204,9 +204,9 @@
       "why": "As the default 32-bit kernel."
     },
     "KernelMaxNumNodes": {
-      "value": "the board's cores: 4 (QEMU), 8 (handset)",
+      "value": "the board's cores: 4 (QEMU), 1 (handset, for now)",
       "expression": "cores(target)",
-      "why": "SMP: QEMU runs with four cores; the handset with all eight of the MT6762 (cluster 0's four and cluster 1's), started by the loader with PSCI CPU_ON. No multicore configuration is verified."
+      "why": "SMP: QEMU runs with four cores. The handset's loader can start all eight of the MT6762 (both clusters answer PSCI CPU_ON and run its code at EL2), but its secondaries' drop to EL1 does not complete yet, so the handset kernel is built for one (VIOLET_CORES to change). No multicore configuration is verified."
     },
     "KernelArmExportVCNTUser": {
       "value": "ON",

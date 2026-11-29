@@ -53,9 +53,16 @@ def run_aarch64():
     spec.loader.exec_module(build64)
     with TemporaryDirectory() as tmp:
         out = Path(tmp)
-        # The loader starts as many cores as QEMU's kernel is built for (the
-        # handset's eight are both clusters; QEMU's are cluster 0's MPIDRs).
+        # The handset's supervisor and packages are built against its kernel's
+        # configuration, so QEMU's kernel must have as many cores (seL4's
+        # object sizes and SMP calls differ). VIOLET_CORES=4 make moto with
+        # make qemu-image runs the handset loader's SMP path on four.
         cores = json.loads((qemu64 / "qemu64.json").read_text()).get("cores", 1)
+        saved = json.loads((moto64 / "loader.json").read_text())["defines"]
+        handset = int(next((d.split("=")[1] for d in saved if d.startswith("-DVIOLET_CORES=")), "1"))
+        if handset != cores:
+            raise SystemExit(f"the handset image is built for {handset} core(s), QEMU's kernel for {cores}: "
+                             f"VIOLET_CORES={cores} make moto, or VIOLET_CORES={handset} make qemu-image")
         build64.link_loader(moto64, out, qemu64 / "kernel/kernel.elf", cores=cores)
         cc = Path(json.loads((moto64 / "loader.json").read_text())["cc"])
         # The handset's firmware routes every core's private interrupts (the

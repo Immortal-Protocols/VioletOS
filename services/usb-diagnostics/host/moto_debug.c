@@ -94,6 +94,22 @@ int main(void) {
           for (unsigned j = 56; j < 64; j++) printf("%02x", mark[j]);
           printf("\"}");
         }
+        // The AArch64 loader's cores: CPU_ON answers, which came up, their entry levels (core n at n).
+        unsigned char cores[60];
+        int cores_len = libusb_control_transfer(h, 0xc0, 0x5b, 0, 0, cores, sizeof cores, 1000);
+        if (cores_len == sizeof cores && !memcmp(cores, "VCO1", 4)) {
+          printf(",\"cores\":{\"cpu_on\":[");
+          for (unsigned n = 0; n < 8; n++) printf("%s%d", n ? "," : "", (int)word(cores + 4 + 4 * n));
+          printf("],\"up\":[");
+          for (unsigned n = 0; n < 8; n++) printf("%s%u", n ? "," : "", (word(cores + 36) >> n) & 1);
+          printf("],\"mmu\":[");
+          for (unsigned n = 0; n < 8; n++) printf("%s%u", n ? "," : "", (word(cores + 36) >> (8 + n)) & 1);
+          printf("],\"el\":[");
+          for (unsigned n = 0; n < 8; n++) printf("%s%u", n ? "," : "", (word(cores + 40) >> (4 * n)) & 15);
+          printf("],\"exception\":[");
+          for (unsigned n = 0; n < 8; n++) printf("%s%u", n ? "," : "", cores[44 + 2 * n] | cores[45 + 2 * n] << 8);
+          printf("]}");
+        }
         unsigned char radio[52];
         count = libusb_control_transfer(h, 0xc0, 0x53, 0, 0, radio,
                                         sizeof radio, 1000);

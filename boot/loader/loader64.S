@@ -229,6 +229,40 @@ trampoline64:
     b.lt    1b
     dsb     sy
 #endif
+#if defined(VIOLET_PROBE_CORES) && VIOLET_PROBE_CORES > VIOLET_CORES
+    // Probe image only (VIOLET_PROBE_CORES): start the cores the kernel is
+    // not built for as well, into `park64`, which marks them up and holds
+    // them; their answers and marks reach USB as the others' do.
+    mov     x19, #VIOLET_CORES
+6:  cmp     x19, #4
+    b.lt    7f
+    sub     x1, x19, #4
+    orr     x1, x1, #0x100
+    b       8f
+7:  mov     x1, x19
+8:
+#ifdef VIOLET_PROBE_MMU
+    ldr     x9, =0x43ffff00
+    str     wzr, [x9, x19, lsl #2]
+    ldr     x9, =0x43ffff40
+    str     wzr, [x9, x19, lsl #2]
+    dsb     sy
+#endif
+    ldr     x0, =0xc4000003
+#ifdef VIOLET_PROBE_MMU
+    adr     x2, secondary64
+#else
+    adr     x2, park64
+#endif
+    mov     x3, x19
+    smc     #0
+    ldr     x9, =0x43ffff80
+    str     w0, [x9, x19, lsl #2]
+    add     x19, x19, #1
+    cmp     x19, #VIOLET_PROBE_CORES
+    b.lt    6b
+    dsb     sy
+#endif
     msr     tpidr_el1, xzr          // this core is the kernel's core 0
     // As targets/qemu64/entry.S: memory attributes, 48-bit halves with
     // 4 KiB granules, the boot page tables, then MMU and caches on.
@@ -258,7 +292,7 @@ trampoline64:
     ldr     x9, =KERNEL_ENTRY
     br      x9
 
-#if VIOLET_CORES > 1
+#if VIOLET_CORES > 1 || defined(VIOLET_PROBE_MMU)
 // A secondary core as the firmware starts it: EL2 (or EL1), MMU and caches
 // off, x0 its logical number. From EL2 it drops to EL1 as the boot core did
 // (loader64.S `placed`), marks itself up (word n of 0x43ffff60, "UP"), turns
@@ -267,10 +301,32 @@ trampoline64:
 secondary64:
     msr     daifset, #0xf
     mov     x19, x0
+#ifdef VIOLET_PROBE_MMU
+    // How many times this core came in at the entry point (0x43ffff00 + 4n).
+    ldr     x11, =0x43ffff00
+    ldr     w12, [x11, x19, lsl #2]
+    add     w12, w12, #1
+    str     w12, [x11, x19, lsl #2]
+    dsb     sy
+    adr     x9, probe_vectors
+    mrs     x10, CurrentEL
+    cmp     x10, #8
+    b.ne    11f
+    msr     vbar_el2, x9
+11: msr     vbar_el1, x9
+    isb
+#endif
     mrs     x9, CurrentEL
     lsr     x9, x9, #2
     cmp     x9, #2
     b.ne    4f
+#ifdef VIOLET_PROBE_MMU
+    ldr     x11, =0x43ffff40
+    mov     w12, #1
+    str     w12, [x11, x19, lsl #2]
+    dsb     sy
+#endif
+
     mov     x9, #(1 << 31)          // HCR_EL2: EL1 is AArch64; no traps, no stage 2
     msr     hcr_el2, x9
     msr     vttbr_el2, xzr
@@ -279,9 +335,23 @@ secondary64:
     msr     cntvoff_el2, xzr
     mov     x9, #0x33ff             // CPTR_EL2: no FP/SIMD trap
     msr     cptr_el2, x9
+#ifdef VIOLET_PROBE_MMU
+    ldr     x11, =0x43ffff40
+    mov     w12, #2
+    str     w12, [x11, x19, lsl #2]
+    dsb     sy
+#endif
+
     mrs     x9, pmcr_el0
     ubfx    x9, x9, #11, #5
     msr     mdcr_el2, x9
+#ifdef VIOLET_PROBE_MMU
+    ldr     x11, =0x43ffff40
+    mov     w12, #3
+    str     w12, [x11, x19, lsl #2]
+    dsb     sy
+#endif
+
     mrs     x9, midr_el1
     msr     vpidr_el2, x9
     mrs     x9, mpidr_el1
@@ -289,11 +359,25 @@ secondary64:
     mrs     x9, id_aa64pfr0_el1     // GICv3 system registers for EL1
     ubfx    x9, x9, #24, #4
     cbz     x9, 5f
+#ifdef VIOLET_PROBE_MMU
+    ldr     x11, =0x43ffff40
+    mov     w12, #4
+    str     w12, [x11, x19, lsl #2]
+    dsb     sy
+#endif
+
     mrs     x9, S3_4_C12_C9_5       // ICC_SRE_EL2
     orr     x9, x9, #1              // SRE
     orr     x9, x9, #8              // Enable (lower levels may use the system registers)
     msr     S3_4_C12_C9_5, x9
     isb
+#ifdef VIOLET_PROBE_MMU
+    ldr     x11, =0x43ffff40
+    mov     w12, #5
+    str     w12, [x11, x19, lsl #2]
+    dsb     sy
+#endif
+
     msr     S3_4_C12_C11_0, xzr     // ICH_HCR_EL2
 5:  ldr     x9, =0x30d00800         // SCTLR_EL1: MMU, caches off
     msr     sctlr_el1, x9
@@ -302,8 +386,22 @@ secondary64:
     adr     x9, 4f
     msr     elr_el2, x9
     isb
+#ifdef VIOLET_PROBE_MMU
+    ldr     x11, =0x43ffff40
+    mov     w12, #6
+    str     w12, [x11, x19, lsl #2]
+    dsb     sy
+#endif
+
     eret
-4:  ldr     x9, =0x43ffff60
+4:
+#ifdef VIOLET_PROBE_MMU
+    ldr     x11, =0x43ffff40
+    mov     w12, #7
+    str     w12, [x11, x19, lsl #2]
+    dsb     sy
+#endif
+    ldr     x9, =0x43ffff60
     mov     w10, #0x5055            // "UP"
     str     w10, [x9, x19, lsl #2]
     dsb     sy
@@ -328,6 +426,24 @@ secondary64:
     orr     x9, x9, #(1 << 12)
     msr     sctlr_el1, x9
     isb
+#ifdef VIOLET_PROBE_MMU
+    // Probe image: this far (EL1, MMU and caches on with the boot tables)
+    // is marked "MM" and the core is held; the kernel is built for one.
+    ldr     x9, =0x43ffff60
+    add     x9, x9, x19, lsl #2
+    mov     w10, #0x4d4d
+    str     w10, [x9]
+    dc      civac, x9
+    dsb     sy
+    mov     w10, #8
+    ldr     x9, =0x43ffff40
+    add     x9, x9, x19, lsl #2
+    str     w10, [x9]
+    dc      civac, x9
+    dsb     sy
+10: wfe
+    b       10b
+#endif
     msr     tpidr_el1, x19
     ldr     x0, =ROOT_PA_START
     ldr     x1, =ROOT_PA_END
@@ -338,5 +454,50 @@ secondary64:
     ldr     x9, =KERNEL_ENTRY
     br      x9
 #endif
+#if defined(VIOLET_PROBE_CORES) && VIOLET_PROBE_CORES > VIOLET_CORES
+park64:
+    msr     daifset, #0xf
+    ldr     x9, =0x43ffff60
+    mov     w10, #0x5055            // "UP"
+    str     w10, [x9, x0, lsl #2]
+    mrs     x10, CurrentEL
+    ldr     x9, =0x43ffff40          // and the level it came up at
+    str     w10, [x9, x0, lsl #2]
+    dsb     sy
+9:  wfe
+    b       9b
+#endif
 .ltorg
+#ifdef VIOLET_PROBE_MMU
+// Probe image: any exception a secondary takes records its syndrome's
+// class and the level it was taken at (0x43ffff00 + 4n: EC << 8 | EL),
+// marks step 9 and holds the core.
+.macro probe_vector
+    mrs     x10, CurrentEL
+    cmp     x10, #8
+    b.ne    12f
+    mrs     x12, esr_el2
+    b       13f
+12: mrs     x12, esr_el1
+13: lsr     x12, x12, #26
+    lsl     x12, x12, #8
+    orr     x12, x12, x10, lsr #2
+    orr     x12, x12, #0x8000
+    ldr     x11, =0x43ffff00
+    str     w12, [x11, x19, lsl #2]
+    ldr     x11, =0x43ffff40
+    mov     w12, #9
+    str     w12, [x11, x19, lsl #2]
+    dsb     sy
+14: wfe
+    b       14b
+.ltorg
+.endm
+.balign 2048
+probe_vectors:
+    .rept   16
+    .balign 128
+    probe_vector
+    .endr
+#endif
 trampoline64_end:

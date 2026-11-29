@@ -202,6 +202,13 @@ def build(out, stock_path, probe_stage=None):
     loader_dir = REPO / "platform/sel4/loader"
     # The cores the kernel is built for (kernel/sel4/aarch64 cores()): the loader starts every one.
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=" + kernel_build.cores("moto"), "-DVIOLET_MOTO"]
+    # A probe image (targets/moto-g-pure/README.md, "SMP"): the loader also
+    # starts the cores up to VIOLET_PROBE_CORES and parks them at EL2, or with
+    # VIOLET_PROBE_MMU runs them through the EL1 entry, marking each step.
+    if os.environ.get("VIOLET_PROBE_CORES"):
+        defines.append("-DVIOLET_PROBE_CORES=" + os.environ["VIOLET_PROBE_CORES"])
+        if os.environ.get("VIOLET_PROBE_MMU"):
+            defines.append("-DVIOLET_PROBE_MMU")
 
     def run(command, **kwargs):
         subprocess.run([str(c) for c in command], cwd=out, check=True, **kwargs)

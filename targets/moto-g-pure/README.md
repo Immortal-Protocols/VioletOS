@@ -203,6 +203,38 @@ Every image flashed, all to `boot_b` with `moto-flash` (sparse, saved data kept)
 
 The boot history now tells which loader got how far: the AArch64 loader records 21, 22 and 23 for the 32-bit loader's 1-3 (the supervisor and Storage add 4-6 in both), and a handoff it refuses as 40 + the check that failed (60 + it when the device tree was not in x0), so a 32-bit boot after a failed 64-bit one reports it as `previous_boot_stage`. USB request 0x59 (`moto-debug`: `word_bits`, `entry_el`, `last_fault`, `boot_disk`) says which architecture answered. `make moto64` builds with `targets/moto-g-pure/build64.py --probe-stage N` for the fast-boot-flag probes (1 C entered, 2 handoff checked, 3 history opened, 4 before the kernel). `python3 targets/moto-g-pure/test_boot.py --arch aarch64` (after `make moto64` and `make qemu64-image QEMU64_STACK=1`, about 5 s) boots the same loader and supervisor on QEMU's AArch64 kernel, entered at EL2 away from its link address, and checks the entry level, the four supervisor stages, Home on the scanout and Radio's memory IPC through the kernel extension.
 
+### SMP
+
+**All eight cores of the MT6762 power on from the 64-bit loader, but their drop to EL1 does not complete yet, so the handset kernel is built for one core** (measured November 28, 2026, 19:39-20:18, unit ZY22HWZ4M5, with images from `claude/gaps-runtime-split`). The QEMU system runs on four cores ([targets/qemu64](../qemu64/README.md)).
+
+With `VIOLET_CORES` above 1 (`VIOLET_CORES=8 make moto`), the AArch64 kernel is built for that many cores (one 128 KiB GICv3 redistributor frame each) and the loader's trampoline ([loader64.S](../../boot/loader/loader64.S)) starts logical cores 1-3 as cluster 0's MPIDR 0x1-0x3 and 4-7 as cluster 1's 0x100-0x103 with PSCI `CPU_ON` (SMC64, through the secure monitor LK leaves), each entering `secondary64` with its logical number: from EL2 it drops to EL1 as the boot core does, turns the MMU on with the boot page tables and enters the kernel with its number in TPIDR_EL1. Each core's `CPU_ON` answer goes to the boot notes (0x43ffff80 + 4n) and the supervisor copies them to USB (words 96-127; `moto-debug` prints them as `cores` from vendor request 0x5b). `targets/moto-g-pure/test_boot.py --arch aarch64` runs this loader on four QEMU cores with `VIOLET_CORES=4 make moto` (QEMU's kernel must have the same count: the handset's packages are built against its kernel's configuration).
+
+What the phone showed:
+
+| Image (sha256) | Cores | Result |
+| --- | --- | --- |
+| `a6481762…` (`claude/gaps-wave1`) | 1 | Boots (the baseline below). |
+| `ce66cde2…` | 8 | Nothing on USB after the flash; B's tries ran out (about 2.5 minutes) and slot A answered with `previous_boot_stage` 23: the loader entered the kernel, which waits for every core it is built for. |
+| `0ac925ab…` | 4 (cluster 0) | The same. |
+| `f2b5e5ce…` | 1, with the process manager and the asynchronous write-back | Boots: `memory: the process manager holds the pool (200 MiB for apps, 12 app slots)`, `scheduling: static priorities, 1 core`, Home shown, Wi-Fi rejoined (`auto-join ... result 0`, `time: synced=1`). Left installed. |
+| `16a09d7a…` (probe: `VIOLET_CORES=1 VIOLET_PROBE_CORES=8`, the cores parked at entry) | 1 | `cores: cpu_on [0,0,0,0,0,0,0,0], up [0,1,1,1,1,1,1,1], el [0,2,2,2,2,2,2,2]`: every `CPU_ON` (both clusters) answered `PSCI_SUCCESS`, and every core ran the loader's code, at EL2. |
+| `d24af5f8…` and four variants (`VIOLET_PROBE_MMU`: each step marked, an exception vector at EL2 and EL1 recording the syndrome) | 1 | Every secondary reaches step 6, the `eret` to EL1, and never step 7, its first instruction at EL1; no exception is taken at EL2 or EL1 (an `hvc` there records nothing), and the core entered the entry point once. With only HCR_EL2, SCTLR_EL1, SPSR_EL2 and ELR_EL2 set, and with HCR_EL2.SWIO, the same. |
+
+So cluster 1 needs no SPM or MCUCFG sequence of ours: MediaTek's secure monitor powers both clusters on for `CPU_ON` and starts each core at EL2 in AArch64. What blocks SMP is the secondaries' `eret` from EL2 to EL1, which the boot core makes with the same instructions (the boot core is entered by LK; the secondaries by the secure monitor's warm boot). Not yet tried: an EL3-routed abort (`SCR_EL3.EA`) after the `eret`, the secondaries' SCTLR_EL2 and caches as the monitor leaves them, and a kernel built to run at EL2 (`KernelArmHypervisorSupport`), which would need no drop at all. The 32-bit kernel's four cores (HYP to SVC from the same monitor) worked in November ([docs/8ms-frame-pipeline-rfc.md](../../docs/8ms-frame-pipeline-rfc.md)).
+
+Measured on the phone (bench taps: `@sys bench tap 360 1500 20` on Home, then `@sys frames`; Settings started over USB, `open-run=/apps/settings`, until its first log line):
+
+| | `claude/gaps-wave1` (1 core) | process manager, 1 core |
+| --- | --- | --- |
+| Present (copy and Display's composition) | 5,109 us average, 2,602 us of it Display's | 5,064 us, 2,573 us |
+| Wait for the panel | 10,884 us | 17,334 us (the beam's phase; varies run to run) |
+| Touch to the next present | 177 ms average | 209 ms |
+| Home's redraw after the press | 27 ms | 61 ms |
+| Settings, USB request to its first log line (host polling) | 0.99 s | 1.08 s; the runtime's part (file, SHA-256, the load through the process manager, the first thread): 62 ms (`started /apps/settings as pid 103 in 62 ms`) |
+| Idle | | `asleep 96%`, `flush 1058 us` |
+
+The present path is unchanged; touch to frame and Home's redraw were slower in this one run (each fault of Home's now goes through the process manager, and the runs were taken while Wi-Fi was still joining), which has not been measured again.
+
 ### How LK was found to start AArch64 kernels
 
 **LK starts an AArch64 kernel when the boot image asks for one (measured November 27, 2026, 22:23-22:31, unit ZY22HWZ4M5, MBM-2.1-ellis_vzw-4a0a80aa68-231214).** MediaTek's LK reads `bootopt=` in the boot image command line; its last field is the kernel's execution state. The stock image says `bootopt=64S3,32S1,32S1` (ATF 64-bit at EL3, LK and kernel 32-bit), which is why every earlier probe below was entered in AArch32. `probe64/build.py --bootopt 64S3,32N2,64N2 --gzip --kernel-addr 0x40080000` (the layout 64-bit MediaTek phones ship) gives:
