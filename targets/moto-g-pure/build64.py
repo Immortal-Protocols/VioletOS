@@ -83,7 +83,7 @@ def kernel_image(elf):
     return data, span, entry, vbase
 
 
-def link_loader(out, work, kernel_elf, probe_stage=None):
+def link_loader(out, work, kernel_elf, probe_stage=None, cores=None):
     """Link the loader (loader64.S, loader.c, libfdt, the boot history) in `work`
     around `kernel_elf` and the root task, firmware and flags the build left in
     `out`: (Image bytes, the addresses it was linked with). The handset build
@@ -94,6 +94,9 @@ def link_loader(out, work, kernel_elf, probe_stage=None):
     qemu64 = module("qemu64_image_build", REPO / "targets/qemu64/build.py")
     saved = json.loads((out / "loader.json").read_text())
     cc, defines = Path(saved["cc"]), saved["defines"]
+    # The cores to start: the kernel's (test_boot.py links QEMU's, which has fewer).
+    if cores is not None:
+        defines = [d for d in defines if not d.startswith("-DVIOLET_CORES=")] + [f"-DVIOLET_CORES={cores}"]
     ld, objcopy, nm = (cc.with_name(n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
     work.mkdir(parents=True, exist_ok=True)
 
@@ -197,7 +200,8 @@ def build(out, stock_path, probe_stage=None):
               "-ffunction-sections", "-fdata-sections"]
     platform_include = REPO / "platform/sel4/include"
     loader_dir = REPO / "platform/sel4/loader"
-    defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=1", "-DVIOLET_MOTO"]
+    # The cores the kernel is built for (kernel/sel4/aarch64 cores()): the loader starts every one.
+    defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=" + kernel_build.cores("moto"), "-DVIOLET_MOTO"]
 
     def run(command, **kwargs):
         subprocess.run([str(c) for c in command], cwd=out, check=True, **kwargs)

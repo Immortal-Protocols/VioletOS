@@ -136,7 +136,7 @@
     "platform/sel4/board/kernel-overlay.dts": "c628fbc4f774ff42e27342e712c113d2d2258ff14caa5eb8e156731b677aea4a",
     "platform/sel4/board/moto-radio-memory.dts": "fe0698553abf41566b9f186408025a9b12b1929868ccc965bc5187e2c575d1f3",
     "platform/sel4/board/qemu.dts": "fb6cf6a27ccc662c056d895531c623103ea1bd5d9754ea5e4a1d1660c9c07b28",
-    "platform/sel4/board/gic-single-core.py": "2adce3e4929d2ab85eb45e57eda0b582e2c3fcfb8d8778cd618e278b695208b9",
+    "platform/sel4/board/gic-single-core.py": "4a1407cc427f12c6bbce0d516694e3dfe994495f2bf583e28dee5853125bf1a4",
     "platform/sel4/board/wifi/aarch32.patch": "95c2d1cb9793250e17b825b3616ab77c5ea7401a3c6d3f856244560266be505e",
     "platform/sel4/board/wifi/invoke.h": "e687b436a50c115ce786a76b73505dc38d1a140d18c24892671d24e10b0815b2",
     "platform/sel4/board/wifi/monitor.S": "4a3467c6eb81e40bcf34b957f95075aab7162528e7fce97446fdd5584cb1c20b",

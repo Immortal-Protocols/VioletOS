@@ -53,7 +53,7 @@ Like the 32-bit kernels, this is seL4's code and **not a verified seL4 configura
 | `KernelDebugBuild` | OFF | No debug syscalls. |
 | `KernelPrinting` | OFF | No kernel console. |
 | `KernelIsMCS` | OFF | As the default 32-bit kernel. |
-| `KernelMaxNumNodes` | 1 | One core. |
+| `KernelMaxNumNodes` | the board's cores: 4 (QEMU), 8 (handset) | SMP. On the handset both MT6762 clusters: the loader starts cores 1-3 and 0x100-0x103 with PSCI `CPU_ON` ([loader64.S](../../../boot/loader/loader64.S)); in QEMU the entry stub starts cores 1-3 ([entry.S](../../../targets/qemu64/entry.S)). The kernel maps one GICv3 redistributor frame per core (eight: `VIOLET_GIC_FRAMES`). Not a verified configuration (`build_variants`). |
 | `KernelArmExportVCNTUser` | ON | User level reads the virtual counter. |
 | `KernelArmExportPTMRUser` | OFF | The EL0 physical timer is not exported to every thread (it is not switched between threads); [ellis-timer.patch](ellis-timer.patch) gives it to flagged threads only. |
 | `KernelArmHypervisorSupport` | OFF | The kernel runs at EL1 (on the handset the 64-bit loader drops from EL2 to EL1 first). |

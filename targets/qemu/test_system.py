@@ -552,10 +552,12 @@ def main():
 # ends on time. targets/qemu/test_open_apps.py --arch aarch64 then drives Settings, Music
 # and a setting kept across a restart, and test_ladybird.py --arch aarch64 the browser.
 AARCH64_LAYERS = [
+    ("the process manager (component 27) holds the apps' memory", "[open] memory: the process manager holds the pool"),
     ("Storage serves /data to the Open Runtime", "[open] /data: "),
     ("the Open Runtime reads the installed apps", "[open] installed apps: "),
     ("the policy reads the app manifests", "[open] policy: "),
     ("the Open Runtime unpacks /apps", "[open] ready: "),
+    ("SMP: the kernel runs all four cores, apps placed on cores 1-3", "[open] scheduling: static priorities, 4 cores online"),
     ("the Open Runtime starts Home, an AArch64 program", "[open] started /apps/home as pid "),
     ("Home is ready", "home: ready"),
     ("Home shows", "home: shown"),

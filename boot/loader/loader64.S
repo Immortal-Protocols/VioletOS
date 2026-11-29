@@ -17,7 +17,9 @@
 //   moves the kernel into place, invalidates the caches, turns the MMU on
 //   with the boot page tables (targets/qemu64/image.py boot_tables, the
 //   same as qemu64's entry.S) and enters seL4 at its virtual entry with the
-//   arguments seL4's elfloader would pass.
+//   arguments seL4's elfloader would pass;
+// - with VIOLET_CORES above 1, starts the other cores (both MT6762 clusters)
+//   with PSCI CPU_ON from the trampoline, each entering the kernel there.
 .section .head,"ax"
 .global _start
 _start:
@@ -200,6 +202,34 @@ trampoline64:
     tlbi    vmalle1
     dsb     sy
     isb
+#if VIOLET_CORES > 1
+    // SMP: the other cores, with PSCI CPU_ON through the secure monitor LK
+    // leaves (MediaTek's ATF powers a core and its cluster on: Linux starts
+    // the MT6762's cores the same way). Logical cores 1-3 are cluster 0's
+    // MPIDR 0x1-0x3, 4-7 cluster 1's 0x100-0x103. Each enters `secondary64`
+    // below with its logical number, which is the kernel's core ID; the
+    // kernel holds it until this core has initialised. Before this core's
+    // MMU is on, so the answers go straight to memory: word n of 0x43ffff80
+    // is core n's (PSCI_SUCCESS 0), for USB Diagnostics.
+    mov     x19, #1
+1:  cmp     x19, #4
+    b.lt    2f
+    sub     x1, x19, #4
+    orr     x1, x1, #0x100
+    b       3f
+2:  mov     x1, x19
+3:  ldr     x0, =0xc4000003         // CPU_ON (SMC64)
+    adr     x2, secondary64
+    mov     x3, x19
+    smc     #0
+    ldr     x9, =0x43ffff80
+    str     w0, [x9, x19, lsl #2]
+    add     x19, x19, #1
+    cmp     x19, #VIOLET_CORES
+    b.lt    1b
+    dsb     sy
+#endif
+    msr     tpidr_el1, xzr          // this core is the kernel's core 0
     // As targets/qemu64/entry.S: memory attributes, 48-bit halves with
     // 4 KiB granules, the boot page tables, then MMU and caches on.
     ldr     x9, =0x0000aaff440c0400
@@ -227,5 +257,86 @@ trampoline64:
     mov     x5, #0
     ldr     x9, =KERNEL_ENTRY
     br      x9
+
+#if VIOLET_CORES > 1
+// A secondary core as the firmware starts it: EL2 (or EL1), MMU and caches
+// off, x0 its logical number. From EL2 it drops to EL1 as the boot core did
+// (loader64.S `placed`), marks itself up (word n of 0x43ffff60, "UP"), turns
+// the MMU on with the same boot page tables and enters the kernel with the
+// boot core's arguments. Everything it uses is in the trampoline's copy.
+secondary64:
+    msr     daifset, #0xf
+    mov     x19, x0
+    mrs     x9, CurrentEL
+    lsr     x9, x9, #2
+    cmp     x9, #2
+    b.ne    4f
+    mov     x9, #(1 << 31)          // HCR_EL2: EL1 is AArch64; no traps, no stage 2
+    msr     hcr_el2, x9
+    msr     vttbr_el2, xzr
+    mov     x9, #3                  // CNTHCTL_EL2: EL1 physical counter and timer
+    msr     cnthctl_el2, x9
+    msr     cntvoff_el2, xzr
+    mov     x9, #0x33ff             // CPTR_EL2: no FP/SIMD trap
+    msr     cptr_el2, x9
+    mrs     x9, pmcr_el0
+    ubfx    x9, x9, #11, #5
+    msr     mdcr_el2, x9
+    mrs     x9, midr_el1
+    msr     vpidr_el2, x9
+    mrs     x9, mpidr_el1
+    msr     vmpidr_el2, x9
+    mrs     x9, id_aa64pfr0_el1     // GICv3 system registers for EL1
+    ubfx    x9, x9, #24, #4
+    cbz     x9, 5f
+    mrs     x9, S3_4_C12_C9_5       // ICC_SRE_EL2
+    orr     x9, x9, #1              // SRE
+    orr     x9, x9, #8              // Enable (lower levels may use the system registers)
+    msr     S3_4_C12_C9_5, x9
+    isb
+    msr     S3_4_C12_C11_0, xzr     // ICH_HCR_EL2
+5:  ldr     x9, =0x30d00800         // SCTLR_EL1: MMU, caches off
+    msr     sctlr_el1, x9
+    mov     x9, #0x3c5              // EL1h, DAIF masked
+    msr     spsr_el2, x9
+    adr     x9, 4f
+    msr     elr_el2, x9
+    isb
+    eret
+4:  ldr     x9, =0x43ffff60
+    mov     w10, #0x5055            // "UP"
+    str     w10, [x9, x19, lsl #2]
+    dsb     sy
+    ic      iallu
+    tlbi    vmalle1
+    dsb     sy
+    isb
+    ldr     x9, =0x0000aaff440c0400
+    msr     mair_el1, x9
+    ldr     x9, =((16) | (1 << 8) | (1 << 10) | (3 << 12) | (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30) | (1 << 36))
+    mrs     x10, id_aa64mmfr0_el1
+    bfi     x9, x10, #32, #3
+    msr     tcr_el1, x9
+    ldr     x9, =TABLE_LOWER
+    msr     ttbr0_el1, x9
+    ldr     x9, =TABLE_UPPER
+    msr     ttbr1_el1, x9
+    isb
+    mrs     x9, sctlr_el1
+    orr     x9, x9, #(1 << 0)
+    orr     x9, x9, #(1 << 2)
+    orr     x9, x9, #(1 << 12)
+    msr     sctlr_el1, x9
+    isb
+    msr     tpidr_el1, x19
+    ldr     x0, =ROOT_PA_START
+    ldr     x1, =ROOT_PA_END
+    ldr     x2, =ROOT_PV_OFFSET
+    ldr     x3, =ROOT_ENTRY
+    mov     x4, #0
+    mov     x5, #0
+    ldr     x9, =KERNEL_ENTRY
+    br      x9
+#endif
 .ltorg
 trampoline64_end:

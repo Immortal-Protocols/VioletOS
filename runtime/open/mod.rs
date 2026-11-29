@@ -336,6 +336,7 @@ impl Runtime {
         let boot = memory::boot().map_err(|e| { log!("no process manager (error {})", e); e })?;
         unsafe { heap::HEAP.add(sys::POOL_VA, boot.heap_pages * sys::PAGE) };
         let mut pool = Pool { total: boot.total, app_pages: boot.app_pages };
+        log!("memory: the process manager holds the pool ({} MiB for apps, {} app slots); this process sees its heap and the screen surfaces only", boot.app_pages / sys::MIB_PAGES, boot.slots);
         // 64 KiB of this process's own kernel memory for Reply objects (MCS).
         k.replies = k.object(sys::SLOT_KERNEL, Object::Untyped, 16).unwrap_or(0);
         let untypeds: Vec<u32> = (0..boot.slots.min(MAX_APPS) as u32).collect();
@@ -1941,12 +1942,14 @@ pub fn run() -> ! {
     } else {
         log!("no timer: polling at priority {}", sys::PRIORITY);
     }
-    log!(
-        "scheduling: {}, {} {}",
-        if sys::mcs() { "MCS budgets" } else { "static priorities" },
-        sys::cores(),
-        if sys::cores() > 1 { "cores (the app in front on core 1, others on 2-3)" } else { "core" }
-    );
+    // The cores online: the kernel's boot core waits for every core it is
+    // built for, so all of these started (kernel/sel4/aarch64 KernelMaxNumNodes).
+    let n = sys::cores();
+    match n {
+        1 => log!("scheduling: {}, 1 core", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
+        2 => log!("scheduling: {}, 2 cores online (the app in front on core 1, others share both)", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
+        _ => log!("scheduling: {}, {} cores online (this process and the services on core 0, the app in front on core 1, others on 2-{})", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n, n - 1),
+    }
     // On the heap for good, so a restart after a fault finds it (contain.rs).
     let rt = alloc::boxed::Box::leak(alloc::boxed::Box::new(rt));
     contain::STATE.settle(rt as *mut Runtime as usize);

@@ -49,6 +49,9 @@
       "KernelIsMCS": "OFF",
       "KernelDebugBuild": "OFF",
       "KernelRootCNodeSizeBits": "16"
+    },
+    "build_variants": {
+      "KernelMaxNumNodes": "More than one core: none of the proofs' concurrency assumptions hold (the verified configuration is single core)."
     }
   },
   "changed": {
@@ -66,7 +69,7 @@
     },
     "tools/hardware.yml": {
       "from": "platform/sel4/board/gic-single-core.py",
-      "why": "Adds the violet,ellis-boot-gic device rule: the kernel maps the distributor and four redistributor frames."
+      "why": "Adds the violet,ellis-boot-gic device rule: the kernel maps the distributor and one redistributor frame per core, eight on AArch64 (VIOLET_GIC_FRAMES=0x100000, build.py GIC_FRAMES)."
     },
     "include/arch/arm/arch/64/mode/object/structures.bf": {
       "from": "kernel/sel4/aarch64/ellis-wifi.patch",
@@ -201,8 +204,9 @@
       "why": "As the default 32-bit kernel."
     },
     "KernelMaxNumNodes": {
-      "value": "1",
-      "why": "One core."
+      "value": "the board's cores: 4 (QEMU), 8 (handset)",
+      "expression": "cores(target)",
+      "why": "SMP: QEMU runs with four cores; the handset with all eight of the MT6762 (cluster 0's four and cluster 1's), started by the loader with PSCI CPU_ON. No multicore configuration is verified."
     },
     "KernelArmExportVCNTUser": {
       "value": "ON",

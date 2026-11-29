@@ -1127,6 +1127,14 @@ static void open_runtime(void) {
   ((volatile unsigned *)0x09202000)[65] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfffbc / 4] : 0;
   // And its "SL" word: the boot slot LK started (word 66; mark_running_slot).
   ((volatile unsigned *)0x09202000)[66] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfffb8 / 4] : 0;
+  // SMP (AArch64 loader): each core's PSCI CPU_ON answer (words 96-103, 0 is
+  // success) and its "UP" mark once it ran the loader's secondary entry
+  // (words 104-111), core n at n. The kernel waited for every core it is
+  // built for, so a boot that gets here had them all.
+  for (unsigned i = 0; i < 8; i++) {
+    ((volatile unsigned *)0x09202000)[96 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff80 / 4 + i] : 0;
+    ((volatile unsigned *)0x09202000)[104 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff60 / 4 + i] : 0;
+  }
 #endif
   if (((volatile unsigned *)0x09f00000)[0xfffec / 4] == 0x4e45504f) {
     open_setup[0] = 4;
