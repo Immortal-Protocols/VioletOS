@@ -77,6 +77,7 @@ struct suspend_io {
   volatile unsigned *wdt, *eint, *mbox, *ctrl;
   volatile unsigned *spm, *dramc, *ddrphy, *dram;
   volatile unsigned *mcdi; // the SSPM's mailbox 3 (MCDI's words)
+  volatile unsigned *sram; // MCDI's SRAM (0x110000's page; the factory tree's mcdi@110100, 0x800 bytes)
 };
 // MCDI's words in the SSPM's mailbox 3, as Linux's MCDI driver writes them
 // (mcdi_avail_cpu_mask: slot 7, the CPUs online; mcdi_set_cpu_iso_mbox:
@@ -205,6 +206,7 @@ static unsigned suspend_sspm(const struct suspend_io *io, unsigned cmd) {
   }
   return SSPM_NO_ANSWER;
 }
+static unsigned suspend_sram_seen[10];
 // A busy wait of ms milliseconds by the counter (bring-up probes only).
 static void suspend_spin_ms(unsigned ms) {
   unsigned long long start = ticks64(), wait = (unsigned long long)ms * ticks_per_ms;
@@ -417,6 +419,20 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
   }
   // Bring-up: the other cores parked and straight back, under the watchdog
   // (words: the park's four, then the unpark's four).
+  // MCDI's SRAM's first ten words as the last `spm-park sram` found them.
+  if (op == 2 && val == SUSPEND_MCDI + 7) {
+    for (unsigned i = 0; i < 10; ++i) words[i] = suspend_sram_seen[i];
+    return SUSPEND_DONE;
+  }
+  // +3: as +2, after MCDI's SRAM is zeroed as Linux's MCDI driver does at
+  // its start (its first ten words kept for GET SUSPEND_MCDI + 7).
+  if (op == 3 && val == SUSPEND_PARK_PROBE + 3) {
+    if (!io->sram || !io->mcdi || suspend_lost) return SUSPEND_REFUSED;
+    for (unsigned i = 0; i < 10; ++i) suspend_sram_seen[i] = io->sram[0x100 / 4 + i];
+    for (unsigned i = 0; i < 0x800 / 4; ++i) io->sram[0x100 / 4 + i] = 0;
+    SUSPEND_BARRIER();
+    val = SUSPEND_PARK_PROBE + 2;
+  }
   if (op == 3 && val >= SUSPEND_PARK_PROBE && val <= SUSPEND_PARK_PROBE + 2) {
     // +1: MCDI told, as Linux's hotplug does, which cores are online: the
     // boot core alone while the others are off, every core after.

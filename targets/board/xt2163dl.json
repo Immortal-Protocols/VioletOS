@@ -193,6 +193,14 @@
   "supervisor_windows": [
     {
       "owner": "supervisor",
+      "pa": "0x00110000",
+      "va": "0x0971a000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
       "pa": "0x10000000",
       "va": "0x09708000",
       "bits": 12,

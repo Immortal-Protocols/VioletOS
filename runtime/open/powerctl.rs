@@ -25,7 +25,9 @@
 //!   power spm-firmware N  the SPM firmware image the monitor runs (developer).
 //!   power spm-start  start the SPM's firmware as the factory kernel does at
 //!                boot: the image for the DRAM, then its run (developer).
-//!   power spm-park  park the other cores and bring them straight back (bring-up).
+//!   power spm-park [mcdi|linux|sram]  park the other cores and bring them
+//!                straight back (bring-up; MCDI's masks, in Linux's order, or after
+//!                MCDI's SRAM is zeroed).
 //!
 //! The accounting lives in the Power service (services/power/policy.rs),
 //! which knows an app by its pid; the log says which program that was when
@@ -344,11 +346,13 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
         }
         // Bring-up: the other cores parked and straight back (suspend.h).
         (Some("power"), Some("spm-park"), mcdi) => {
-            // "mcdi": the masks around it; "linux": in Linux's hotplug order.
+            // "mcdi": the masks around it; "linux": in Linux's hotplug order;
+            // "sram": that after MCDI's SRAM is zeroed.
             let op = match mcdi {
                 None => 0x81,
                 Some("mcdi") => 0x82,
                 Some("linux") => 0x83,
+                Some("sram") => 0x84,
                 Some(_) => return String::from("error\n"),
             };
             let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | op, 0);

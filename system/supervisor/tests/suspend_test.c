@@ -28,7 +28,7 @@ static unsigned long long suspend_deadline(unsigned *who) {
 static unsigned wdt[16], eint[0x500 / 4], mbox[16], ctrl[4];
 // The SPM's registers, channel A's DRAM controller and DDR PHY, the loader's
 // DRAM hand-off.
-static unsigned spm[0x1000 / 4], dramc[0x1000 / 4], ddrphy[0x2000 / 4], dram[4], mcdi_box[64];
+static unsigned spm[0x1000 / 4], dramc[0x1000 / 4], ddrphy[0x2000 / 4], dram[4], mcdi_box[64], sram[0x1000 / 4];
 // Every kernel call's label and first argument, in order.
 static unsigned trace_label[16], trace_a[16];
 // The SSPM: answers each command it is raised for (or not), recording it.
@@ -87,7 +87,7 @@ static int ellis_smc(unsigned label, unsigned length, unsigned a, unsigned b, un
 }
 #include "../suspend.h"
 
-static const struct suspend_io io = {wdt, eint, mbox, ctrl, spm, dramc, ddrphy, dram, mcdi_box};
+static const struct suspend_io io = {wdt, eint, mbox, ctrl, spm, dramc, ddrphy, dram, mcdi_box, sram};
 static unsigned words[10];
 static void fresh(void) {
   memset(wdt, 0, sizeof wdt), memset(eint, 0, sizeof eint), memset(mbox, 0, sizeof mbox), memset(ctrl, 0, sizeof ctrl);
@@ -390,7 +390,11 @@ static void the_mcdi_masks_are_written_as_linux_does(void) {
   spm[0x180 / 4] = 0x1234, spm[0x2a4 / 4] = 0x5678;
   EXPECT(request(3, SUSPEND_PARK_PROBE + 2, 0) == SUSPEND_DONE && kernel.calls == 2);
   EXPECT(mcdi_box[MCDI_AVAIL] == 0xff && mcdi_box[MCDI_ISO] == 0 && words[1] == 0x1234 && words[2] == 0x5678);
-  EXPECT(request(3, SUSPEND_PARK_PROBE + 3, 0) == SUSPEND_REFUSED);
+  // The same after MCDI's SRAM is zeroed, its first words kept.
+  sram[0x100 / 4] = 0xabcd, sram[0x8fc / 4] = 7, sram[0x900 / 4] = 9;
+  EXPECT(request(3, SUSPEND_PARK_PROBE + 3, 0) == SUSPEND_DONE && kernel.calls == 4 && sram[0x100 / 4] == 0);
+  EXPECT(sram[0x8fc / 4] == 0 && sram[0x900 / 4] == 9 && request(2, SUSPEND_MCDI + 7, 0) == SUSPEND_DONE && words[0] == 0xabcd);
+  EXPECT(request(3, SUSPEND_PARK_PROBE + 4, 0) == SUSPEND_REFUSED);
   suspend_cores = 1;
 }
 

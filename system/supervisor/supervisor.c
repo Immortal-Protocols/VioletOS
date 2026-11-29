@@ -2122,6 +2122,9 @@ static void wire(void) {
   // available-CPU and isolation masks Linux's MCDI driver writes there
   // (suspend.h suspend_mcdi).
   device(0, 0x10480000, 0x09719000, 12);
+  // MCDI's SRAM (the factory tree's mcdi@110100), which Linux's MCDI driver
+  // zeroes at its start (suspend.h, `spm-park sram`).
+  device(0, 0x00110000, 0x0971a000, 12);
 #endif
   if (procs[AUDIO].package) {
     mapping = &procs[AUDIO].task;
@@ -3149,7 +3152,7 @@ void root_main(seL4_BootInfo *bi) {
                                              (volatile unsigned *)0x09714000, (volatile unsigned *)0x09715000,
                                              (volatile unsigned *)0x09700000, (volatile unsigned *)0x09718000,
                                              (volatile unsigned *)0x09716000, (volatile unsigned *)0x09fffb00,
-                                             (volatile unsigned *)0x09719000};
+                                             (volatile unsigned *)0x09719000, (volatile unsigned *)0x0971a000};
         result = suspend_request(&io, op, val, seL4_GetMR(3), words);
         for (unsigned i = 0; i < 10; i++) seL4_SetMR(4 + i, words[i]);
         seL4_SetMR(0, 0);

@@ -149,7 +149,7 @@ fn wake_locks_and_governors() {
     assert_eq!(w.app(app).sys("power dvfs 1"), "error not allowed");
     assert_eq!(w.app(app).sys("power hw"), "error not allowed", "the raw hardware too");
     // Suspend to RAM's commands (the handset): each can put the SoC down.
-    for line in ["power suspend 5 1", "power suspend auto on", "power suspend stop", "power spm", "power spm 9", "power spm-firmware 1", "power spm-start", "power spm-park", "power spm-park mcdi", "power spm-park linux", "power spm-mcdi 0"] {
+    for line in ["power suspend 5 1", "power suspend auto on", "power suspend stop", "power spm", "power spm 9", "power spm-firmware 1", "power spm-start", "power spm-park", "power spm-park mcdi", "power spm-park linux", "power spm-park sram", "power spm-mcdi 0"] {
         assert_eq!(w.app(app).sys(line), "error not allowed", "{line}");
     }
     let home = w.open_app("home");
