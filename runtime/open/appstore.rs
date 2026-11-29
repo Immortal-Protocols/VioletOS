@@ -76,6 +76,7 @@ pub fn crc32(data: &[u8]) -> u32 {
 
 /// One request to Storage through Runtime, waiting for its answer.
 fn call(op: u32, first: u32, count: u32) -> Message {
+    super::data::settle();
     let m = Message::new(op, APPSTORE, first).with_arg(count);
     let r = m.call(super::sys::SLOT_RUNTIME);
     if r.op != OK {
@@ -105,6 +106,8 @@ fn read(first: u32, count: u32, out: &mut Vec<u8>) -> bool {
 }
 
 fn write(first: u32, data: &[u8]) -> bool {
+    // The window is free of the background write-back's request first (data.rs).
+    super::data::settle();
     for (k, chunk) in data.chunks(WINDOW_SECTORS as usize * 512).enumerate() {
         let n = ((chunk.len() + 511) / 512) as u32;
         unsafe {

@@ -1470,6 +1470,11 @@ impl Runtime {
             // Before the waiters: an app back in front runs again this pass.
             self.lifecycle_tick(now);
             net::linger_tick(now);
+            // The write-back's request with Storage: heard as soon as it is
+            // answered, so the next piece goes (data.rs), between app calls.
+            if data::waiting() {
+                data::flush(&mut self.fs);
+            }
             self.check_waiters();
             if now.wrapping_sub(self.last_sentinel) >= 100_000_000 {
                 self.last_sentinel = now;
@@ -1552,6 +1557,9 @@ impl Runtime {
         }
         if let Some(t) = self.signal_wake(now) {
             wake = wake.min(t); // signal timers (syscall.rs)
+        }
+        if data::waiting() {
+            wake = wake.min(now + 1_000_000); // Storage's answer to the write-back
         }
         wake.min(now + 50_000_000)
     }

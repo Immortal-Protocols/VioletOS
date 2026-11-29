@@ -574,3 +574,110 @@ fn a_file_too_large_for_memory_is_left_unseen_or_fails_the_load() {
     assert!(f.now.is_empty());
     assert_eq!(Saver::new().load(&mut f, &mut Huge(".lock", vec![])), Err(ENOMEM), "the system's: fails closed");
 }
+
+/// Storage reached the way runtime/open/data.rs reaches it from the
+/// background pass: a request is handed over at once (`send`) and its answer
+/// heard `delay` polls later (`answer`); meanwhile the runtime's loop goes on.
+/// Storage does the work when it gets the request, as the real one does.
+struct Late {
+    w: Wire,
+    delay: usize,
+    held: Option<(Reply, usize)>,
+    sends: usize,
+    polls: usize,
+}
+impl Port for Late {
+    fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply {
+        assert!(self.held.is_none(), "a request while another is on its way");
+        self.w.call(r, path, data)
+    }
+    fn data(&self) -> &[u8] {
+        self.w.data()
+    }
+    fn send(&mut self, r: &Req, path: &[u8], data: &[u8]) -> bool {
+        assert!(self.held.is_none(), "two requests on their way");
+        self.sends += 1;
+        let reply = self.w.call(r, path, data);
+        self.held = Some((reply, self.delay));
+        true
+    }
+    fn answer(&mut self) -> Option<Reply> {
+        self.polls += 1;
+        let (reply, left) = self.held.take().expect("an answer asked for with nothing on its way");
+        if left > 0 {
+            self.held = Some((reply, left - 1));
+            return None;
+        }
+        Some(reply)
+    }
+    fn finish(&mut self) -> Reply {
+        self.held.take().expect("nothing on its way").0
+    }
+}
+fn late(dev: &TestDisk, delay: usize) -> (Saver, Files, Late) {
+    let (s, f, w) = start(dev);
+    (s, f, Late { w, delay, held: None, sends: 0, polls: 0 })
+}
+
+#[test]
+fn the_background_pass_never_waits_for_storage() {
+    let dev = disk(512);
+    let (mut s, mut f, mut p) = late(&dev, 3);
+    let v1 = bytes(7, 3 * PIECE + 5);
+    f.write("/data/.a", &v1);
+    let mut passes = 0;
+    while (!f.changed.is_empty() || s.busy()) && passes < 100 {
+        // Whether Storage's answer is still not there for this pass.
+        let unanswered = p.held.as_ref().is_some_and(|h| h.1 > 0);
+        let used = s.pass(&mut f, &mut p);
+        // A pass sends one request or none: none while the answer is not
+        // there yet, and the pass that hears it may send the next.
+        assert!(used <= 1, "pass {passes} sent {used}");
+        if unanswered {
+            assert_eq!(used, 0, "pass {passes} sent while a request was on its way");
+            assert!(s.waiting());
+        }
+        passes += 1;
+    }
+    // Four pieces and the commit, each heard on the fourth pass after it went.
+    assert_eq!(p.sends, 5);
+    assert_eq!(passes, 5 * 4 + 1);
+    assert_eq!(p.polls, 5 * 4);
+    assert_eq!(p.w.tree()[".a"], Some(v1.clone()));
+    assert!(!s.busy());
+}
+
+#[test]
+fn a_file_written_while_its_piece_is_on_its_way_is_sent_again() {
+    let dev = disk(512);
+    let (mut s, mut f, mut p) = late(&dev, 2);
+    f.write("/data/.a", b"one");
+    assert_eq!(s.pass(&mut f, &mut p), 1);
+    assert!(s.waiting());
+    // The app writes again before Storage's answer is heard.
+    f.write("/data/.a", b"two");
+    for _ in 0..40 {
+        s.pass(&mut f, &mut p);
+    }
+    assert!(f.changed.is_empty() && !s.busy());
+    assert_eq!(p.w.tree()[".a"], Some(b"two".to_vec()), "the second write is on the volume");
+    assert_eq!(f.stored.get("/data/.a").map(Vec::as_slice), Some(&b"two"[..]));
+}
+
+#[test]
+fn sync_takes_the_answer_on_its_way_first() {
+    let dev = disk(512);
+    let (mut s, mut f, mut p) = late(&dev, 50);
+    f.write("/data/.a", &bytes(3, 2 * PIECE));
+    f.write("/data/.b", b"b");
+    assert_eq!(s.pass(&mut f, &mut p), 1);
+    assert!(s.waiting());
+    // fsync of .b: the piece of .a on its way is finished before anything else is sent.
+    let (r, _) = s.sync(&mut f, &mut p, Some("/data/.b"));
+    assert_eq!(r, Ok(()));
+    assert!(!s.waiting());
+    assert_eq!(p.w.tree()[".b"], Some(b"b".to_vec()));
+    let (r, _) = s.sync(&mut f, &mut p, None);
+    assert_eq!(r, Ok(()));
+    assert_eq!(p.w.tree()[".a"], Some(bytes(3, 2 * PIECE)));
+}

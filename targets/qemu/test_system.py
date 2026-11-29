@@ -572,6 +572,7 @@ AARCH64_ABI = [
     "abi64: a 100 ms sleep took 100 to 1000 ms true",
     "abi64: missing program refused true",
     "abi64: /data marker kept true read back true",
+    "abi64: 300 file calls answered while another app was blocked in a socket read true",
     "abi64 done",
 ]
 # targets/qemu64/test-apps/c64, a 64-bit C program, opened twice: fork

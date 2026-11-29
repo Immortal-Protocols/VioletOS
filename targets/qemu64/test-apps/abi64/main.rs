@@ -60,6 +60,14 @@ fn main() {
         println!("from the child");
         std::process::exit(7);
     }
+    // Another process that blocks in a socket read nobody will answer.
+    if std::env::args().nth(1).as_deref() == Some("blocker") {
+        use std::io::Read;
+        let (mut a, _b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        println!("abi64 blocker: reading");
+        let _ = a.read(&mut [0u8; 1]);
+        std::process::exit(0);
+    }
     unsafe {
         signal(10, on_usr1 as *const () as usize);
         raise(10);
@@ -107,5 +115,24 @@ fn main() {
     });
     let back = std::fs::read("/data/abi64").ok();
     println!("abi64: /data marker kept {} read back {}", kept.is_ok(), back.as_deref() == Some(&marker[..]));
+    // Concurrent dispatch: while another process is blocked in a socket read
+    // (the Open Runtime keeps its call waiting), this one's file calls are
+    // answered at once, one after the other.
+    let blocker = Command::new("/apps/abi64").arg("blocker").stdout(Stdio::null()).spawn();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let start = std::time::Instant::now();
+    let mut ok = blocker.is_ok();
+    for n in 0..100u32 {
+        let path = format!("/tmp/abi64-busy-{}", n % 4);
+        ok &= std::fs::write(&path, n.to_le_bytes()).is_ok();
+        ok &= std::fs::read(&path).ok().as_deref() == Some(&n.to_le_bytes()[..]);
+        ok &= std::fs::metadata(&path).is_ok();
+    }
+    let took = start.elapsed().as_millis();
+    if let Ok(mut b) = blocker {
+        let _ = b.kill();
+        let _ = b.wait();
+    }
+    println!("abi64: 300 file calls answered while another app was blocked in a socket read {} ({} ms)", ok && took < 5000, took);
     println!("abi64 done");
 }

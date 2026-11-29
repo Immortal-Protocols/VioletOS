@@ -37,6 +37,12 @@
 //!     has no memory for is left on the volume unseen if it is an app's,
 //!     and fails the load if it is the system's (a dot name).
 //!   - `sync` says what happened: an error for a file that is not stored.
+//!   - The background pass never waits for Storage when the port can send a
+//!     request and hear its answer later (`Port::send`, `answer`): it sends
+//!     one request and returns, and the pass that finds the answer finishes
+//!     it, so the runtime's loop goes on serving apps while Storage writes
+//!     (runtime/open/data.rs). One request is on its way at a time; `sync`
+//!     and everything else first wait for it (`finish`).
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -94,6 +100,20 @@ pub trait Port {
     fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply;
     /// The data of the last answer.
     fn data(&self) -> &[u8];
+    /// Send a request and return at once: its answer comes from `answer`
+    /// on a later pass. False: this port answers only at once (`call`).
+    fn send(&mut self, _r: &Req, _path: &[u8], _data: &[u8]) -> bool {
+        false
+    }
+    /// The answer to what `send` sent, once Storage has given it (None:
+    /// not yet). Only after a `send` that said true.
+    fn answer(&mut self) -> Option<Reply> {
+        None
+    }
+    /// Wait for that answer.
+    fn finish(&mut self) -> Reply {
+        Reply { status: EIO, epoch: 0, value: 0, more: false }
+    }
 }
 
 /// The files, as the client sees them. Paths are absolute ("/data/...").
@@ -164,6 +184,18 @@ struct Stage {
     at: usize,
     time: u32,
 }
+/// What to do with the answer to a request on its way (`Port::send`).
+enum Then {
+    Dir(String),
+    Gone(String),
+    /// A piece of `stage` up to `end`; `keep`: what the file is once it is the last.
+    Piece { st: Stage, end: usize, last: bool, keep: Option<Vec<u8>> },
+    Commit,
+}
+struct Flight {
+    op: u32,
+    then: Then,
+}
 struct Bad {
     path: String,
     why: Why,
@@ -187,6 +219,8 @@ pub struct Saver {
     dirty: bool,
     /// Passes since something was sent that is not committed yet.
     age: u16,
+    /// The request on its way (the background pass with a port that sends).
+    flight: Option<Flight>,
 }
 
 fn within(path: &str, scope: Option<&str>) -> bool {
@@ -198,11 +232,15 @@ fn within(path: &str, scope: Option<&str>) -> bool {
 
 impl Saver {
     pub const fn new() -> Self {
-        Saver { stage: None, bad: Vec::new(), epoch: 0, ready: false, dirty: false, age: 0 }
+        Saver { stage: None, bad: Vec::new(), epoch: 0, ready: false, dirty: false, age: 0, flight: None }
     }
     /// Is something on its way to Storage? (The loop should come round soon.)
     pub fn busy(&self) -> bool {
-        self.ready && (self.stage.is_some() || self.dirty)
+        self.flight.is_some() || (self.ready && (self.stage.is_some() || self.dirty))
+    }
+    /// A request is on its way to Storage (`Port::send`).
+    pub fn waiting(&self) -> bool {
+        self.flight.is_some()
     }
     /// Is what changes written back? (/data was loaded whole, Storage is well.)
     pub fn ready(&self) -> bool {
@@ -273,17 +311,69 @@ impl Saver {
     /// One pass of the runtime's loop: at most `PASS` requests, and a commit
     /// when due.
     pub fn pass(&mut self, v: &mut dyn View, port: &mut dyn Port) -> u32 {
+        // A request on its way: nothing more until Storage has answered it.
+        if let Some(f) = self.flight.take() {
+            match port.answer() {
+                None => {
+                    self.flight = Some(f);
+                    return 0;
+                }
+                Some(r) => self.land(v, f, r),
+            }
+        }
         for b in &mut self.bad {
             b.wait = b.wait.saturating_sub(1);
         }
-        let mut used = self.run(v, port, PASS, None);
+        let mut used = self.run_sending(v, port, PASS, None, true);
+        if self.flight.is_some() {
+            return used;
+        }
         self.age = if self.dirty { self.age.saturating_add(1) } else { 0 };
         // Between files, not in the middle of one: when nothing is left to
         // send, or `LINGER` passes after the first change not committed.
         if self.dirty && self.ready && self.stage.is_none() && (self.age >= LINGER || v.changed().is_empty()) {
+            if self.sent(port, true, COMMIT, 0, 0, 0, DIR, &[], Then::Commit, &mut used) {
+                return used;
+            }
             self.commit(port, &mut used);
         }
         used
+    }
+    /// The answer to the request that was on its way, as `run` would have
+    /// taken it had it waited.
+    fn land(&mut self, v: &mut dyn View, f: Flight, r: Reply) {
+        let r = self.answered(f.op, r);
+        match f.then {
+            Then::Dir(path) => self.done(v, path, r.err()),
+            Then::Gone(path) => {
+                let e = r.err().filter(|&e| e != ENOENT);
+                if e.is_none() {
+                    self.gone(v, &path);
+                }
+                self.done(v, path, e)
+            }
+            Then::Piece { mut st, end, last, keep } => {
+                let e = r.err();
+                if e.is_none() && !last {
+                    st.at = end;
+                    self.stage = Some(st);
+                    return;
+                }
+                if e.is_none() {
+                    v.set_stored(&st.path, keep);
+                }
+                self.done(v, st.path, e)
+            }
+            Then::Commit => self.dirty = r.is_err(),
+        }
+    }
+    /// Wait for the request on its way, if there is one (`sync`, before
+    /// anything else uses the port).
+    pub fn settle(&mut self, v: &mut dyn View, port: &mut dyn Port) {
+        if let Some(f) = self.flight.take() {
+            let r = port.finish();
+            self.land(v, f, r);
+        }
     }
     /// Write back now what is in `scope` (a file, a folder and all under
     /// it, or everything) and commit: what fsync, fdatasync and sync wait
@@ -291,6 +381,7 @@ impl Saver {
     /// only if every file in scope is on the volume as it is now (or gone
     /// from it, if it was removed) and would survive a power cut.
     pub fn sync(&mut self, v: &mut dyn View, port: &mut dyn Port, scope: Option<&str>) -> (Result<(), Why>, u32) {
+        self.settle(v, port);
         // What the caller waits for is tried now, however long it had to wait.
         for b in &mut self.bad {
             if within(&b.path, scope) {
@@ -327,13 +418,30 @@ impl Saver {
     /// One request. `Err`: its status, when that is not 0.
     fn ask(&mut self, port: &mut dyn Port, op: u32, flags: u32, offset: u64, time: u32, path: &str, data: &[u8], used: &mut u32) -> Result<Reply, i32> {
         *used += 1;
+        let r = port.call(&self.req(op, flags, offset, time), rel(path), data);
+        self.answered(op, r)
+    }
+    fn req(&self, op: u32, flags: u32, offset: u64, time: u32) -> Req {
         // `mode`: a file's or folder's permission bits; for READ, how much.
         let mode = match op {
             READ => DATA_MAX as u32,
             MKDIR => 0o755,
             _ => 0o644,
         };
-        let r = port.call(&Req { op, flags, offset, len: 0, mode, time, epoch: self.epoch }, rel(path), data);
+        Req { op, flags, offset, len: 0, mode, time, epoch: self.epoch }
+    }
+    /// The request `op` was sent with `send`, if `sending` and the port can:
+    /// the pass ends there, and `then` takes the answer (`land`).
+    fn sent(&mut self, port: &mut dyn Port, sending: bool, op: u32, flags: u32, offset: u64, time: u32, path: &str, data: &[u8], then: Then, used: &mut u32) -> bool {
+        if !sending || !port.send(&self.req(op, flags, offset, time), rel(path), data) {
+            return false;
+        }
+        *used += 1;
+        self.flight = Some(Flight { op, then });
+        true
+    }
+    /// An answer to request `op`: `Err` its status, when that is not 0.
+    fn answered(&mut self, op: u32, r: Reply) -> Result<Reply, i32> {
         if op == HELLO {
             self.epoch = r.epoch;
         }
@@ -360,8 +468,13 @@ impl Saver {
         self.stage.as_ref().is_some_and(|st| within(&st.path, scope)) || v.changed().iter().any(|p| within(p, scope))
     }
     fn run(&mut self, v: &mut dyn View, port: &mut dyn Port, budget: u32, scope: Option<&str>) -> u32 {
+        self.run_sending(v, port, budget, scope, false)
+    }
+    /// `run`; with `sending`, the first request the port can send without
+    /// waiting ends the run, its answer due on a later pass.
+    fn run_sending(&mut self, v: &mut dyn View, port: &mut dyn Port, budget: u32, scope: Option<&str>, sending: bool) -> u32 {
         let mut used = 0;
-        while self.ready && used < budget && self.pending(v, scope) {
+        while self.ready && used < budget && self.pending(v, scope) && self.flight.is_none() {
             let Some(mut st) = self.stage.take() else {
                 let Some(path) = self.pick(v, scope) else { break };
                 v.set_changed(&path, false);
@@ -369,6 +482,9 @@ impl Saver {
                     continue; // never kept: nothing to send, nothing to remove
                 }
                 let r = if v.is_dir(&path) {
+                    if self.sent(port, sending, MKDIR, FORCE, 0, 0, &path, &[], Then::Dir(path.clone()), &mut used) {
+                        break;
+                    }
                     self.ask(port, MKDIR, FORCE, 0, 0, &path, &[], &mut used).err()
                 } else if let Some(data) = v.contents(&path) {
                     if v.stored(&path) == Some(data) {
@@ -378,17 +494,13 @@ impl Saver {
                     }
                     continue;
                 } else {
+                    if self.sent(port, sending, REMOVE, 0, 0, 0, &path, &[], Then::Gone(path.clone()), &mut used) {
+                        break;
+                    }
                     // ENOENT: the volume has no such name, which is what was wanted.
                     let r = self.ask(port, REMOVE, 0, 0, 0, &path, &[], &mut used).err().filter(|&e| e != ENOENT);
                     if r.is_none() {
-                        v.set_stored(&path, None);
-                        v.removed(&path);
-                        // There is room again: saves that found none need not wait.
-                        for b in &mut self.bad {
-                            if b.why != Why::Io {
-                                b.wait = 0;
-                            }
-                        }
+                        self.gone(v, &path);
                     }
                     r
                 };
@@ -401,6 +513,13 @@ impl Saver {
             let end = (st.at + PIECE).min(data.len());
             let last = end == data.len();
             let flags = FORCE | if st.at == 0 { FIRST } else { 0 } | if last { LAST } else { 0 };
+            if sending && port.send(&self.req(PUT, flags, st.at as u64, st.time), rel(&st.path), &data[st.at..end]) {
+                // What the volume holds once this is the last piece: the file as it was sent.
+                let keep = (last && data.len() <= KEEP).then(|| data.to_vec());
+                used += 1;
+                self.flight = Some(Flight { op: PUT, then: Then::Piece { st, end, last, keep } });
+                break;
+            }
             let r = self.ask(port, PUT, flags, st.at as u64, st.time, &st.path, &data[st.at..end], &mut used).err();
             if r.is_none() && !last {
                 st.at = end;
@@ -414,6 +533,17 @@ impl Saver {
             self.done(v, st.path, r);
         }
         used
+    }
+    /// `path`'s removal is on the volume.
+    fn gone(&mut self, v: &mut dyn View, path: &str) {
+        v.set_stored(path, None);
+        v.removed(path);
+        // There is room again: saves that found none need not wait.
+        for b in &mut self.bad {
+            if b.why != Why::Io {
+                b.wait = 0;
+            }
+        }
     }
     /// A request for `path` was answered `r`. A failure keeps the path
     /// queued: nothing of a replacement shows on the volume.

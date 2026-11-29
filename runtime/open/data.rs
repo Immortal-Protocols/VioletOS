@@ -34,10 +34,49 @@ fn saver() -> &'static mut Saver {
     unsafe { &mut *core::ptr::addr_of_mut!(SAVER) }
 }
 
+/// The background write-back's request on its way to Storage (its
+/// Runtime ticket: Runtime's Storage lane makes the call while this
+/// process's loop goes on serving apps), and its answer once Storage gave
+/// it, kept until the write-back takes it. The window is that request's
+/// until then: every other user of it waits first (`settle`).
+static mut TICKET: Option<u32> = None;
+static mut LANDED: Option<Reply> = None;
+
+/// The answer to a request through the window, from Runtime's answer `p`.
+fn reply_of(p: &Message, len: &mut usize) -> Reply {
+    let mut a = unsafe { answer_raw(WINDOW) };
+    match p.op {
+        OK => *len = a.len,
+        // Storage has no disk at all (a disk with no room for a data
+        // volume, or whose volume is not where it was made, is ENODEV).
+        OFFLINE => a.status = writeback::ENXIO,
+        _ => a.status = super::syscall::EIO,
+    }
+    Reply { status: a.status, epoch: a.epoch, value: a.value, more: a.more }
+}
+
+/// Wait for the background write-back's request on its way, if there is
+/// one, and keep its answer for the write-back: the window is free after.
+/// Everything else that uses the window calls this first (appstore.rs,
+/// update.rs, the synchronous requests here).
+pub fn settle() {
+    let Some(ticket) = (unsafe { TICKET.take() }) else { return };
+    let p = loop {
+        let p = Message::new(POLL, 0, ticket).call(super::sys::SLOT_RUNTIME);
+        if p.op != BUSY {
+            break p;
+        }
+        super::sys::pause();
+    };
+    let r = reply_of(&p, &mut 0);
+    unsafe { LANDED = Some(r) };
+}
+
 /// Storage's filesystem server, through Runtime and the window.
 struct Storage(usize);
 impl Port for Storage {
     fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply {
+        settle();
         self.0 = 0;
         let n = unsafe { encode_raw(WINDOW, r, path, data) };
         let mut p = Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32).call(super::sys::SLOT_RUNTIME);
@@ -51,15 +90,41 @@ impl Port for Storage {
                 super::sys::pause();
             }
         }
-        let mut a = unsafe { answer_raw(WINDOW) };
-        match p.op {
-            OK => self.0 = a.len,
-            // Storage has no disk at all (a disk with no room for a data
-            // volume, or whose volume is not where it was made, is ENODEV).
-            OFFLINE => a.status = writeback::ENXIO,
-            _ => a.status = super::syscall::EIO,
+        reply_of(&p, &mut self.0)
+    }
+    /// The background pass: hand the request to Runtime and return; the
+    /// answer is polled once per pass (`answer`).
+    fn send(&mut self, r: &Req, path: &[u8], data: &[u8]) -> bool {
+        settle();
+        if unsafe { LANDED.is_some() } {
+            return false; // an answer the write-back has not taken: it asks synchronously
         }
-        Reply { status: a.status, epoch: a.epoch, value: a.value, more: a.more }
+        self.0 = 0;
+        let n = unsafe { encode_raw(WINDOW, r, path, data) };
+        let p = Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32).call(super::sys::SLOT_RUNTIME);
+        if p.op == OK {
+            unsafe { TICKET = Some(p.value) };
+        } else {
+            let r = reply_of(&p, &mut 0);
+            unsafe { LANDED = Some(r) };
+        }
+        true
+    }
+    fn answer(&mut self) -> Option<Reply> {
+        if let Some(r) = unsafe { LANDED.take() } {
+            return Some(r);
+        }
+        let ticket = unsafe { TICKET }?;
+        let p = Message::new(POLL, 0, ticket).call(super::sys::SLOT_RUNTIME);
+        if p.op == BUSY {
+            return None;
+        }
+        unsafe { TICKET = None };
+        Some(reply_of(&p, &mut 0))
+    }
+    fn finish(&mut self) -> Reply {
+        settle();
+        unsafe { LANDED.take() }.unwrap_or(Reply { status: super::syscall::EIO, epoch: 0, value: 0, more: false })
     }
     fn data(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(WINDOW.add(REPLY), self.0) }
@@ -183,10 +248,18 @@ pub fn fsync(fs: &mut Fs, scope: Option<&str>, app: usize, now_ns: u64) -> (i32,
 pub fn busy() -> bool {
     saver().busy()
 }
+/// Is a write-back request with Storage now, its answer not yet heard? The
+/// loop then asks for it every pass and wakes within a millisecond.
+pub fn waiting() -> bool {
+    saver().waiting()
+}
 
 /// One pass of the runtime's loop: one piece of the file being written
 /// back (or a folder, or a removal), so a save never holds the runtime for
-/// long, and the commit when the last has gone.
+/// long, and the commit when the last has gone. The request goes to
+/// Runtime's Storage lane and this returns at once; a later pass hears the
+/// answer (writeback.rs `Port::send`), so apps' calls are served while
+/// Storage writes.
 pub fn flush(fs: &mut Fs) {
     saver().pass(fs, &mut Storage(0));
 }
