@@ -27,7 +27,7 @@
     "id": 6,
     "name": "storage",
     "required": false,
-    "version": 1
+    "version": 2
   },
   {
     "id": 7,

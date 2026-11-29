@@ -180,6 +180,10 @@ for n, line in enumerate(sup.splitlines(), 1):
     if ("== PROCMGR" in line or "!= PROCMGR" in line) and ("== NET" in line or "!= NET" in line) and not line.lstrip().startswith("//"):
         for other in ("BT", "FILES"):
             check(f"== {other}" in line or f"!= {other}" in line, f"supervisor.c:{n}: a component list names NET but not {other}")
+# Storage still starting (the userdata copy) is neither called by the
+# health loop nor taken for a stall (supervisor.c stalled, storage_call).
+stall_body = body(sup, "static unsigned stalled(")
+check("lane == STORAGE && !storage_serving()" in stall_body, "supervisor.c: stalled() takes a Storage that is still starting for a stall")
 if failures:
     print("\n".join("FAIL " + f for f in failures))
     sys.exit(1)

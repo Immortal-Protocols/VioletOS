@@ -2368,6 +2368,12 @@ static unsigned stalled(unsigned timeout) {
   for (unsigned lane = TOUCH; lane <= PACKAGES; lane++) {
     if (!procs[lane].package)
       continue;
+    // A Storage that has not started serving (storage_serving: on a first
+    // boot after --take-userdata it copies the installed apps for about two
+    // minutes first) is not stalled: Runtime's call to it waits, and a
+    // restart would only start that copy again from its first sector.
+    if (lane == STORAGE && !storage_serving())
+      continue;
     volatile unsigned *box = (void *)(uintptr_t)(LANE_BASE + (lane - TOUCH) * PAGE);
     unsigned since = SUSPEND_SINCE(box[1020]);
     unsigned deadline=timeout;
