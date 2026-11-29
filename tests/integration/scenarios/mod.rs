@@ -10,6 +10,7 @@ mod net;
 mod ota;
 mod policy;
 mod power;
+mod suspend;
 mod restart;
 mod shield;
 mod encryption;

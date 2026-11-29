@@ -85,7 +85,7 @@
     },
     "src/arch/arm/64/object/objecttype.c": {
       "from": "kernel/sel4/aarch64/ellis-wifi.patch",
-      "why": "Derivation gives a null cap (no copies), and an invocation goes to ellisWifiInvocation (invoke.h)."
+      "why": "Derivation gives a null cap (no copies), and an invocation goes to ellisWifiInvocation (invoke.h), or for the power labels to ellisPowerInvocation (power_invoke.h)."
     },
     "libsel4/include/sel4/constants.h": {
       "from": "kernel/sel4/aarch64/ellis-timer.patch",
@@ -148,6 +148,14 @@
     "include/arch/arm/arch/object/ellis_timer.h": {
       "from": "kernel/sel4/aarch64/ellis_timer.h",
       "why": "ellisTimerAccess: CNTKCTL_EL1.EL0PTEN from the TCB's seL4_TCBFlag_ellisTimer (the EL0 physical timer, PPI 30; the kernel's tick is the virtual timer, PPI 27)."
+    },
+    "include/arch/arm/arch/object/ellis_wifi/power.h": {
+      "from": "platform/sel4/board/wifi/power.h",
+      "why": "The power operations' fixed monitor calls: nine read-only questions (PSCI version and features, SMCCC version, the SPM's firmware status and wake sources), which SPM firmware image to run, and the SPM's system sleep with the CPU left powered (MediaTek's legacy sleep), its length in seconds the only value a caller chooses."
+    },
+    "include/arch/arm/arch/object/ellis_wifi/power_invoke.h": {
+      "from": "kernel/sel4/aarch64/power_invoke.h",
+      "why": "ellisPowerInvocation: makes power.h's calls. For a sleep, every interrupt but the SPM's is disabled at the GIC and both generic timers are masked around the monitor calls, then all of it is put back. On QEMU the stub answers SMC_UNK and no sleep is made."
     }
   },
   "sources": {
@@ -157,12 +165,14 @@
     "platform/sel4/board/moto-radio-memory.dts": "shared",
     "platform/sel4/board/qemu.dts": "shared",
     "platform/sel4/board/gic-single-core.py": "shared",
-    "kernel/sel4/aarch64/ellis-wifi.patch": "679a0fe0ff378764a3ba5257b3e39ea71068c4e6ef01b458d4d15137145df73e",
-    "kernel/sel4/aarch64/monitor.S": "14407163fd43ab87db5bae7631dbb0a862dec0874ec68d9769a486b5298446e5",
+    "kernel/sel4/aarch64/ellis-wifi.patch": "87d17dadba89c77c92afb2d6d6832328363eeb35088d970b79ca87180f5b7010",
+    "kernel/sel4/aarch64/monitor.S": "17335153a86d5767da34eddfbb1c4ede7d6bd2b1c5e6867e88dc334dec41b190",
     "platform/sel4/board/wifi/invoke.h": "shared",
     "platform/sel4/board/wifi/table.h": "shared",
     "kernel/sel4/aarch64/ellis-timer.patch": "0600b277fd245c44c15259f7bf46a3ff405be67ce60e1ac9abd8e68ca7795358",
-    "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358"
+    "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358",
+    "kernel/sel4/aarch64/power_invoke.h": "8db0494ed047261fb8d88bd4e014b6cf0dd4ea961bed9a9ab9604e31d087ed5d",
+    "platform/sel4/board/wifi/power.h": "65917a21a04b656761977c3985a4186e82912b33857a4d5240106836cb22600f"
   },
   "options": {
     "CMAKE_TOOLCHAIN_FILE": {
@@ -235,8 +245,9 @@
       "moto_emi_call",
       "moto_emi_read_offset",
       "moto_emi_set_window",
-      "moto_random_words"
+      "moto_random_words",
+      "moto_power_smc"
     ],
-    "why": "The only SMC instructions in the AArch64 kernels: the stubs in monitor.S, handset only. The QEMU kernel has none (the build checks both)."
+    "why": "The only SMC instructions in the AArch64 kernels: the stubs in monitor.S (the four Wi-Fi calls and moto_power_smc, which only power_invoke.h calls, with power.h's fixed values), handset only. The QEMU kernel has none (the build checks both)."
   }
 }

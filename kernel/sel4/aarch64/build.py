@@ -135,8 +135,10 @@ def prepare(src, base=None):
     parent.update(wifi / "monitor.S", (HERE / "monitor.S").read_bytes())
     includes = src / "include/arch/arm/arch/object/ellis_wifi"
     includes.mkdir(parents=True, exist_ok=True)
-    for name in ("table.h", "invoke.h"):
+    for name in ("table.h", "invoke.h", "power.h"):
         parent.update(includes / name, (BOARD / "wifi" / name).read_bytes())
+    # The power operations (secure-monitor questions, the SPM's system sleep).
+    parent.update(includes / "power_invoke.h", (HERE / "power_invoke.h").read_bytes())
     # The EL0 physical timer for flagged threads only (ellis-timer.patch,
     # ellis_timer.h): CNTKCTL_EL1.EL0PTEN follows the running thread's TCB flag.
     parent.update(src / "include/arch/arm/arch/object/ellis_timer.h", (HERE / "ellis_timer.h").read_bytes())

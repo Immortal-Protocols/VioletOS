@@ -60,18 +60,20 @@
  
 --- a/src/arch/arm/64/object/objecttype.c
 +++ b/src/arch/arm/64/object/objecttype.c
-@@ -13,6 +13,10 @@
+@@ -13,6 +13,12 @@
  #include <arch/model/statedata.h>
  #include <arch/object/objecttype.h>
  
 +#ifdef CONFIG_PLAT_ELLIS
++#include <arch/machine/gic_v3.h>
 +#include <arch/object/ellis_wifi/invoke.h>
++#include <arch/object/ellis_wifi/power_invoke.h>
 +#endif
 +
  bool_t Arch_isFrameType(word_t type)
  {
      switch (type) {
-@@ -61,6 +65,12 @@
+@@ -61,6 +67,12 @@
          ret.status = EXCEPTION_NONE;
          return ret;
  
@@ -84,7 +86,7 @@
      case cap_asid_control_cap:
      case cap_asid_pool_cap:
          ret.cap = cap;
-@@ -242,6 +252,10 @@
+@@ -242,6 +254,10 @@
          }
          break;
  
@@ -95,12 +97,15 @@
      case cap_asid_control_cap:
          if (cap_get_capType(cap_b) == cap_asid_control_cap) {
              return true;
-@@ -497,6 +511,11 @@
+@@ -497,6 +513,14 @@
                                    cte_t *slot, cap_t cap,
                                    bool_t call, word_t *buffer)
  {
 +#ifdef CONFIG_PLAT_ELLIS
 +    if (cap_get_capType(cap) == cap_ellis_wifi_cap) {
++        if (label >= ELLIS_POWER_QUERY) {
++            return ellisPowerInvocation(label, length, call);
++        }
 +        return ellisWifiInvocation(label, length, call);
 +    }
 +#endif

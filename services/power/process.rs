@@ -4,6 +4,9 @@
 //! targets/*/power.rs.
 #[path = "policy.rs"]
 pub mod policy;
+/// Suspend to RAM's decisions (the handset's sleeps; host-tested).
+#[path = "suspend.rs"]
+pub mod suspend;
 
 use crate::{power_backend, protocol::*};
 use policy::{Edge, LockError, Manager};
@@ -135,7 +138,10 @@ fn lock(m: &mut Manager, board: &mut power_backend::Hardware, owner: u32, reques
 // tests): they must be protocol.rs's. A refusal is never BUSY, which a
 // client of Runtime reads as "still running, ask again".
 const _: () = assert!(
-    policy::REPLY_DENIED == DENIED
+    suspend::WAKE_KEY == policy::WAKE_KEY
+        && suspend::WAKE_TIMER == policy::WAKE_TIMER
+        && suspend::WAKE_NETWORK == policy::WAKE_NETWORK
+        && policy::REPLY_DENIED == DENIED
         && policy::REPLY_INVALID == INVALID
         && policy::REPLY_EMPTY == EMPTY
         && policy::REPLY_PENDING == BUSY
@@ -166,7 +172,14 @@ pub fn run() -> ! {
         // something is pending (policy `next_tick`). Without it they run when
         // a request arrives, as before.
         if unsafe { timekeeper_live() } != 0 {
-            if let Some(ms) = manager.next_tick(&board, now_ms()) {
+            let next = manager.next_tick(&board, now_ms());
+            // A run of sleeps to RAM the cable asked for (the handset).
+            #[cfg(moto_board)]
+            let next = match (next, power_backend::suspend_tick(now_ms(), now_ms)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(ms) = next {
                 unsafe { timekeeper_arm_ms(ms.min(60_000) as u32) };
             }
         }
@@ -199,6 +212,11 @@ pub fn run() -> ! {
                     _ => Message::error(INVALID),
                 }
             }
+            #[cfg(moto_board)]
+            (3,POWER,GET) if m.value & !0xff == POWER_SUSPEND => power_backend::suspend_page(m.value & 0xff),
+            #[cfg(moto_board)]
+            (3,POWER,EXECUTE) if m.value & !0xff == POWER_SUSPEND || m.value & !0xff == POWER_SUSPEND_FIRMWARE =>
+                power_backend::suspend_execute(m.value, m.arg, now),
             (3,POWER,GET) => power_backend::read(),
             (3,POWER_KEY,GET) => power_backend::key(),
             // Runtime has blanked the screen. With a wake lock held the
