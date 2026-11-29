@@ -53,7 +53,7 @@ Bluetooth is part of the MT6765 connectivity subsystem that Radio already starts
 
 ## The host on top (November 28, 2026)
 
-The system's Bluetooth host ([services/bluetooth](../../services/bluetooth/README.md)) now runs on this controller, in the Open Runtime as a client of the HCI multiplexer. What the phone showed, AArch64 image:
+The system's Bluetooth host ([services/bluetooth](../../services/bluetooth/README.md)) now runs on this controller as a client of the HCI multiplexer: in the Bluetooth service (component 23) on AArch64 since November 29, 2026, in the Open Runtime before that and on AArch32. What the phone showed, AArch64 image:
 
 - `bluetooth: host ready 00:00:46:76:63:01/p acl=251 br/edr=supported bonds=0`: LE Read Buffer Size gives 251-byte ACL, and the LMP features (`bf3e8dfedbff5b87`) say BR/EDR is supported.
 - Connections the phone makes often end at once with 0x3e ("failed to be established": nothing heard from the peer) and hold on the next attempt; the host tries twice more by itself. One link also ended with a supervision timeout (0x08). Wi-Fi was joined throughout; whether coexistence causes it has not been measured.

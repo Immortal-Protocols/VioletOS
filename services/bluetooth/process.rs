@@ -6,7 +6,7 @@
 //! supervisor maps this process the two HCI pages Radio serves the
 //! controller through (targets/moto-g-pure/bt.rs; in QEMU plain memory: no
 //! controller) at 0x0944_0000, a 64 KiB window shared with the Open
-//! Runtime, 1 MiB of private heap, and a Display capability of its own for
+//! Runtime, 960 KiB of private heap, and a Display capability of its own for
 //! the pairing prompt; nothing else. server.rs answers.
 #[path = "../../runtime/open/heap.rs"]
 pub mod heap;
@@ -34,9 +34,10 @@ const OPEN_RUNTIME: u32 = 9;
 /// Capability slots (supervisor.c BT): the endpoint (server side), Display's.
 const SLOT_SERVER: u32 = 1;
 const SLOT_DISPLAY: u32 = 2;
-/// supervisor.c BT_HEAP, BT_HEAP_BYTES, BT_WINDOW.
+/// supervisor.c BT_HEAP, BT_HEAP_BYTES, BT_WINDOW (the 1 MiB section's
+/// last 64 KiB are the stack).
 const HEAP: usize = 0x0280_0000;
-const HEAP_BYTES: usize = 0x10_0000;
+const HEAP_BYTES: usize = 0xf_0000;
 const WINDOW_VA: usize = 0x0930_0000;
 
 /// Starts of this thread: the supervisor starts it again at its entry after

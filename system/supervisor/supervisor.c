@@ -121,13 +121,14 @@ enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BY
 // which forwards its apps' /dev/violet/hci and /dev/violet/bluetooth calls
 // over one endpoint (its slot OPEN_SLOT_BT) and a 64 KiB window, maps
 // neither. It holds a Display capability of its own, badged BT, for the
-// pairing prompt (Display answers it and not the Open Runtime), 1 MiB of
-// private heap (on the handset from a spare untyped, spare_heap_pages) and
-// a 64 KiB stack (BearSSL's P-256), and no other capability. A fault in it
+// pairing prompt (Display answers it and not the Open Runtime), 960 KiB of
+// private heap and a 64 KiB stack (BearSSL's P-256): one 1 MiB section, on
+// the handset from a spare untyped (spare_heap_pages), so nothing of it
+// comes from the shared one; and no other capability. A fault in it
 // restarts it alone (bt_warm_restart). An AArch64 catalog with an Open
 // Runtime and no Bluetooth service is refused (parse); the 32-bit Open
 // Runtime keeps the host itself and its catalog has no such package.
-enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0x100000,
+enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0xf0000,
        BT_WINDOW = 0x09300000, OPEN_BT_WINDOW = 0x091a0000, BT_WINDOW_PAGES = 16, BT_STACK_PAGES = 16,
        BT_HCI = 0x09440000, BT_HCI_END = 0x09442000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
@@ -455,22 +456,26 @@ static void prepare_process(unsigned id) {
   if (id == SENTINEL)
     for (unsigned off = 0; off < SENTINEL_HEAP_BYTES; off += PAGE) private_page(p, SENTINEL_HEAP + off, 0, 0, false);
   // The network bridge's heap (the resolver's table, a datagram at a time).
-  // And the Bluetooth service's (the host, the multiplexer, their queues).
+  // And the Bluetooth service's (the host, the multiplexer, their queues),
+  // with its stack in the same section's last 64 KiB.
   if (id == NET || id == BT) {
-    _Static_assert(NET_HEAP == BT_HEAP && NET_HEAP_BYTES == BT_HEAP_BYTES, "one heap shape");
+    unsigned heap = id == BT ? BT_HEAP_BYTES : NET_HEAP_BYTES;
+    _Static_assert(NET_HEAP == BT_HEAP && BT_HEAP_BYTES + BT_STACK_PAGES * PAGE == NET_HEAP_BYTES, "one section each");
 #if defined(VIOLET_MOTO) && VM_AARCH64
     // The handset's shared untyped is 8 MiB for every component's private
-    // pages: each 1 MiB heap comes from a spare untyped (spare_heap_pages).
+    // pages: each 1 MiB comes from a spare untyped (spare_heap_pages).
     seL4_CPtr first = spare_heap_pages();
     if (first)
       for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE) {
-        ensure_table(t, NET_HEAP + off);
-        check(seL4_ARM_Page_Map(first + off / PAGE, t->pd, NET_HEAP + off, seL4_CapRights_new(0, 0, 1, 1),
+        seL4_Word va = off < heap ? NET_HEAP + off : stack_top(id) - (NET_HEAP_BYTES - off);
+        ensure_table(t, va);
+        check(seL4_ARM_Page_Map(first + off / PAGE, t->pd, va, seL4_CapRights_new(0, 0, 1, 1),
                                 seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));
       }
     else
 #endif
-      for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE) private_page(p, NET_HEAP + off, 0, 0, false);
+      for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE)
+        private_page(p, off < heap ? NET_HEAP + off : stack_top(id) - (NET_HEAP_BYTES - off), 0, 0, false);
   }
 #ifdef VIOLET_MOTO
   if (pkg->id==RADIO && (pkg->abi==(3|ABI_ARCH) || pkg->abi==(4|ABI_ARCH)))
@@ -486,8 +491,7 @@ static void prepare_process(unsigned id) {
     for (unsigned i = 1; i <= OPEN_STACK_PAGES; i++)
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
   } else if (id == BT) {
-    for (unsigned i = 1; i <= BT_STACK_PAGES; i++)
-      private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
+    // Its stack is the heap section's last 64 KiB (above).
   } else {
     private_page(p, stack_top(id) - 2 * PAGE, 0, 0, false);
     private_page(p, stack_top(id) - PAGE, 0, 0, false);
