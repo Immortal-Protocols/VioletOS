@@ -12,6 +12,7 @@ mod policy;
 mod power;
 mod restart;
 mod shield;
+mod swap;
 mod encryption;
 mod integrity;
 mod time;

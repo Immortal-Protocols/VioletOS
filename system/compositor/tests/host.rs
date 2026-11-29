@@ -94,7 +94,7 @@ impl Hardware for Fake {
     fn ticks_per_ms(&mut self) -> u32 {
         1000
     }
-    fn open_rows(&mut self, r: Rect) {
+    fn open_rows(&mut self, _buf: usize, r: Rect) {
         self.log.push((true, r.y0, r.y1));
         for y in r.y0..r.y1 {
             let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
@@ -110,10 +110,12 @@ impl Hardware for Fake {
 /// The Open Runtime's surface is `surface` and it names `r` of it.
 fn present(c: &mut Compositor, hw: &mut Fake, client: u32, surface: &[u32], r: Rect) -> Result<Rect, Refusal> {
     hw.open.copy_from_slice(surface);
-    c.present_open(hw, client, r)
+    c.present_open(hw, client, r, 0)
 }
 fn compose(c: &mut Compositor, hw: &mut Fake, surface: &[u32]) {
     hw.open.copy_from_slice(surface);
+    // The client handed this frame over (its surface 0).
+    c.front.get_or_insert(0);
     c.compose_open(hw);
 }
 
@@ -646,6 +648,20 @@ fn bootloader_engine() -> planes::Engine {
         fifo0: 0x00c0_0000,
         addr: [0x7945_0000, 0x798c_e000, 0, 0],
     }
+}
+
+#[test]
+fn without_the_m4u_confining_the_engine_display_never_writes_disp_ovl0() {
+    // As set up on the phone: a table, a protect page, all four display ports translated.
+    let (record, ports) = ([0x40ce_0000, 0x40cf_0000, 0xf], [1, 1, 1, 1]);
+    assert!(planes::confined(record, ports));
+    // The supervisor could not build or enable the table (it then maps
+    // DISP_OVL0 read-only): no layer, the copy path.
+    assert!(!planes::confined([0, 0, 0], ports), "no table");
+    assert!(!planes::confined([0x40ce_0000, 0x40cf_0000, 0x7], ports), "a display port did not switch");
+    assert!(!planes::confined([0x40ce_0000, 0, 0xf], ports), "no protect page");
+    // Its record says so, but a port reads physical: still no layer.
+    assert!(!planes::confined(record, [1, 1, 0, 1]));
 }
 
 #[test]

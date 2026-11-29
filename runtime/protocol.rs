@@ -357,9 +357,14 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// idle lock and any drawing. Reply arg: the EV_* events since the last
 /// SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER).
 pub const SCREEN_SYNC: u32 = 0x5c01;
-/// Rows of the surface changed: value x0 | y0 << 16, arg x1 | y1 << 16.
-/// Reply arg: what the composition took, in microseconds. DENIED: not in
-/// front; BUSY: system UI covers the screen (nothing of the surface is shown).
+/// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
+/// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1
+/// << 16. Reply arg: what the composition took, in microseconds. DENIED:
+/// not in front; BUSY: system UI covers the screen (nothing of the surface
+/// is shown). Every reply, refusals too, says where to draw next: data[0]
+/// the surface, data[1] 1 if it may be written now (0: Display still shows
+/// it until the panel's frame ends; ask SCREEN_BACK), data[2] 1 if the front
+/// surface is the hardware layer.
 pub const SCREEN_SHOW: u32 = 0x5c02;
 /// Touch reports for the Open Runtime (value TOUCH_SAMPLE: also ask the
 /// controller now). Reply arg: how many (0..=6); data: 6 bytes each, x and y
@@ -377,6 +382,8 @@ pub const SCREEN_PASSCODE: u32 = 0x5c04;
 pub const SCREEN_PROMPT: u32 = 0x5c05;
 /// Lock now (Home's Lock, "lock"). Reply arg 1 if it locked (a passcode is set).
 pub const SCREEN_LOCK: u32 = 0x5c06;
+/// Where to draw next: the reply's data[0..3] as SHOW's.
+pub const SCREEN_BACK: u32 = 0x5c07;
 pub const SYNC_FOCUSED: u32 = 1;
 pub const SYNC_APP: u32 = 2;
 pub const SYNC_INSTALLED: u32 = 4;

@@ -197,6 +197,12 @@ impl Display {
         let mut r = match m.key {
             SCREEN_SYNC => self.sync(hw, &m, now),
             SCREEN_SHOW => self.show(hw, &m),
+            SCREEN_BACK => {
+                // A surface that waited too long for the end of the panel's
+                // frame goes on the layer now (no interrupt came).
+                self.comp.frame_done(hw, true);
+                Message::result(0)
+            }
             SCREEN_TOUCH => self.touches(hw, &m, now),
             SCREEN_PASSCODE => self.passcode(hw, &m),
             SCREEN_PROMPT => {
@@ -222,6 +228,15 @@ impl Display {
             _ => Message::error(INVALID),
         };
         self.settle(hw, now);
+        if m.key == SCREEN_SHOW || m.key == SCREEN_BACK {
+            // The surface to draw next, after the layer is settled.
+            let b = self.comp.back();
+            r.data[0] = b.buf as u8;
+            r.data[1] = b.ready as u8;
+            r.data[2] = b.layer as u8;
+            // The mark that these say where to draw (runtime/open/scanout.rs).
+            r.data[3] = 0x5f;
+        }
         if m.key == SCREEN_SYNC {
             r.arg = core::mem::take(&mut self.events);
             r.data[..4].copy_from_slice(&core::mem::take(&mut self.answered).to_le_bytes());
@@ -276,6 +291,7 @@ impl Display {
             self.system_touches(hw, now);
         }
         self.work(hw, now);
+        self.comp.frame_done(hw, true);
         self.settle(hw, now);
     }
 
@@ -303,6 +319,9 @@ impl Display {
         let mut at = |m: u32| ms = Some(ms.map_or(m, |n: u32| n.min(m)));
         if self.ui.pass.busy() {
             at(CHECKING_MS);
+        }
+        if self.comp.pending.is_some() {
+            at(super::display::FLIP_LATE_MS);
         }
         if covered {
             at(if ring { COVERED_RING_MS } else { COVERED_SAMPLE_MS });
@@ -401,12 +420,17 @@ impl Display {
     }
 
     fn show(&mut self, hw: &mut impl Board, m: &Message) -> Message {
+        // data[0]: the surface the frame is in (runtime/open/flip.rs).
+        let buf = m.data[0] as usize;
         if !self.focused {
+            if buf <= 1 && self.comp.layer.is_none() {
+                self.comp.front = Some(buf);
+            }
             return Message::error(DENIED);
         }
         let r = Rect::new(m.value & 0xffff, m.value >> 16, m.arg & 0xffff, m.arg >> 16);
         let before = self.comp.budget.frames;
-        match self.comp.present_open(hw, OPEN, r) {
+        match self.comp.present_open(hw, OPEN, r, buf) {
             Ok(_) => {
                 let mut a = Message::result(0);
                 if self.comp.budget.frames != before {

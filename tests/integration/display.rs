@@ -36,8 +36,18 @@ pub const SLOT_DISPLAY: u32 = 14;
 pub struct Board {
     /// Scanout: the frame, then the tail words.
     pub screen: Vec<u32>,
-    /// The Open Runtime's surface (sys.rs FRAMEBUFFER on the phone).
+    /// The Open Runtime's surfaces (sys.rs FRAMEBUFFER and FRAMEBUFFER1 on
+    /// the phone). The World's present draws into `surface` alone and hands
+    /// it over as surface 0; scenarios/swap.rs draws into both.
     pub surface: Vec<u32>,
+    pub surface1: Vec<u32>,
+    /// The handset's hardware layer (planes.rs), when a scenario gives the
+    /// board one: the rows and the surface it shows, and whether Display
+    /// asked for the end of the panel's frame.
+    pub layer_capable: bool,
+    pub layer: Option<Rect>,
+    pub layer_buf: usize,
+    pub frame_wanted: bool,
     /// Where a finger is on the glass now.
     pub finger: Option<(i32, i32)>,
     /// Touch's interrupt ring (the handset's): reports not yet read.
@@ -59,11 +69,25 @@ impl Hardware for Board {
     fn ticks_per_ms(&mut self) -> u32 {
         1000
     }
-    fn open_rows(&mut self, r: Rect) {
+    fn open_rows(&mut self, buf: usize, r: Rect) {
         for y in r.y0..r.y1 {
             let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
-            self.screen[a..b].copy_from_slice(&self.surface[a..b]);
+            let src = if buf == 1 { &self.surface1 } else { &self.surface };
+            self.screen[a..b].copy_from_slice(&src[a..b]);
         }
+    }
+    fn has_open_layer(&mut self) -> bool {
+        self.layer_capable
+    }
+    fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
+        assert!(self.layer_capable);
+        assert!(rows.is_none() || self.layer.is_none() || self.frame_wanted, "the layer changed surfaces mid-frame");
+        self.layer = rows;
+        self.layer_buf = buf;
+        true
+    }
+    fn want_frame_done(&mut self, on: bool) {
+        self.frame_wanted = on;
     }
     fn glyph(&self, c: u8) -> Option<[u8; 5]> {
         font().iter().find(|(a, _)| *a == c).map(|(_, g)| *g)
@@ -125,7 +149,19 @@ thread_local!(static DISPLAY: RefCell<Option<(server::Display, Board)>> = const 
 /// Display starts with the phone (a boot: nothing of the last one is kept),
 /// behind the Open Runtime's capability.
 pub fn start() {
-    let board = Board { screen: vec![0; PIXELS + TAIL_WORDS], surface: vec![0; PIXELS], finger: None, ring: VecDeque::new(), ring_live: false, window: vec![0; 4096] };
+    let board = Board {
+        screen: vec![0; PIXELS + TAIL_WORDS],
+        surface: vec![0; PIXELS],
+        surface1: vec![0; PIXELS],
+        layer_capable: false,
+        layer: None,
+        layer_buf: 0,
+        frame_wanted: false,
+        finger: None,
+        ring: VecDeque::new(),
+        ring_live: false,
+        window: vec![0; 4096],
+    };
     DISPLAY.with(|d| *d.borrow_mut() = Some((server::Display::new(), board)));
     crate::kernel::ipc::serve(SLOT_DISPLAY, |m| with(|d, b| d.call(b, server::OPEN, m)));
 }
@@ -140,7 +176,11 @@ pub fn with<R>(f: impl FnOnce(&mut server::Display, &mut Board) -> R) -> R {
 pub fn blank() {
     with(|d, b| d.call(b, server::RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)));
 }
-/// What the panel shows at (x, y).
+/// What the panel shows at (x, y): scanout, or a surface where the hardware
+/// layer is on.
 pub fn pixel(x: usize, y: usize) -> u32 {
-    with(|_, b| b.screen[y * W as usize + x])
+    with(|_, b| match b.layer {
+        Some(r) if r.contains(x as i32, y as i32) => if b.layer_buf == 1 { b.surface1[y * W as usize + x] } else { b.surface[y * W as usize + x] },
+        _ => b.screen[y * W as usize + x],
+    })
 }

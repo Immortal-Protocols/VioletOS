@@ -8,8 +8,19 @@
 //! for the display engine, the changed rows are published for the QEMU
 //! viewer, and the time it took is recorded against the frame budget. The
 //! clients are the built-in apps (240 x 400, scaled) and the Open Runtime
-//! (a full 720 x 1600 surface, `present_open`); the system's own drawing
+//! (two full 720 x 1600 surfaces, `present_open`); the system's own drawing
 //! (the band and the trusted UI, ui.rs) goes through `finish` too.
+//!
+//! The Open Runtime's two surfaces. It draws a frame into one (its back
+//! surface) and hands it over with SHOW; that one becomes the front surface,
+//! which Display copies into scanout or shows as the hardware layer
+//! (planes.rs), and the runtime draws its next frame into the other. With the
+//! layer on, the handed-over surface waits (`pending`) until the display
+//! engine has finished reading the frame (`frame_done`, the end-of-frame
+//! interrupt), and only then is the layer pointed at it and the old front
+//! given back: the panel never reads a surface the runtime is drawing into.
+//! `back` says which surface the runtime may draw into and whether it may
+//! now (runtime/open/flip.rs keeps its side).
 use super::blit;
 use super::planes;
 use super::scene::{Budget, Rect, Refusal, Scene, H, SCREEN, STATS_WORDS, W};
@@ -40,9 +51,9 @@ pub trait Hardware {
     /// A wrapping counter and its rate.
     fn ticks(&mut self) -> u32;
     fn ticks_per_ms(&mut self) -> u32;
-    /// Copy rectangle `r` of the Open Runtime's surface (720 x 1600, the
-    /// same coordinates) to scanout.
-    fn open_rows(&mut self, _r: Rect) {}
+    /// Copy rectangle `r` of the Open Runtime's surface `buf` (0 or 1;
+    /// 720 x 1600, the same coordinates) to scanout.
+    fn open_rows(&mut self, _buf: usize, _r: Rect) {}
     /// Rows y0..y1 of scanout were written: write them back to memory, where
     /// the display engine reads them (scanout is mapped cached).
     fn clean(&mut self, _y0: u32, _y1: u32) {}
@@ -55,15 +66,36 @@ pub trait Hardware {
     fn has_open_layer(&mut self) -> bool {
         false
     }
-    /// Show the Open Runtime's surface on rows `rows` of the screen as that
-    /// layer (Some), or stop showing it (None). False: it did not happen.
-    fn open_layer(&mut self, _rows: Option<Rect>) -> bool {
+    /// Show the Open Runtime's surface `buf` on rows `rows` of the screen as
+    /// that layer (Some), or stop showing it (None). With the layer on
+    /// already, only its surface changes: called at the end of a frame.
+    /// False: it did not happen.
+    fn open_layer(&mut self, _rows: Option<Rect>, _buf: usize) -> bool {
         false
     }
-    /// Rectangle `r` of the Open Runtime's surface (mapped cached) back to
-    /// memory, where the layer reads it.
-    fn clean_open(&mut self, _r: Rect) {}
+    /// Rectangle `r` of the Open Runtime's surface `buf` (mapped cached) back
+    /// to memory, where the layer reads it.
+    fn clean_open(&mut self, _buf: usize, _r: Rect) {}
+    /// Signal the end of the display engine's next frame (`frame_done`), or
+    /// stop: asked for only while a surface waits to be shown.
+    fn want_frame_done(&mut self, _on: bool) {}
 }
+
+/// What the Open Runtime may draw into: its back surface, and whether
+/// Display reads it in no way now (false: the frame before waits for the
+/// end of the panel's frame; ask again). `layer`: the front surface is the
+/// hardware layer (the runtime need not wait for the beam before SHOW).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Back {
+    pub buf: usize,
+    pub ready: bool,
+    pub layer: bool,
+}
+
+/// A surface handed over with the layer on waits this many counter ticks
+/// per millisecond (two frames) at most for the end of the panel's frame:
+/// without it (no interrupt), it is shown at the next request anyway.
+pub const FLIP_LATE_MS: u32 = 34;
 
 /// The Open Runtime's rows are copied and cleaned to memory this many at a
 /// time: it checked the beam just before it asked (runtime/open/scanout.rs),
@@ -80,11 +112,79 @@ pub struct Compositor {
     /// Compositions that cleaned the surface for the layer instead of
     /// copying it.
     pub layer_frames: u32,
+    /// The Open Runtime's surface with its latest frame shown (copied, or on
+    /// the layer); None until it hands one over.
+    pub front: Option<usize>,
+    /// A surface handed over while the layer shows `front`, and the counter
+    /// when it was: shown at the end of the panel's frame.
+    pub pending: Option<(usize, u32)>,
+    /// Surfaces put on the layer at the end of a frame, and those put on it
+    /// late, without the end-of-frame signal (FLIP_LATE_MS).
+    pub flips: u32,
+    pub late_flips: u32,
 }
 
 impl Compositor {
     pub const fn new() -> Compositor {
-        Compositor { scene: Scene::new(), budget: Budget::new(), layer: None, layer_client: 0, layer_frames: 0 }
+        Compositor {
+            scene: Scene::new(),
+            budget: Budget::new(),
+            layer: None,
+            layer_client: 0,
+            layer_frames: 0,
+            front: None,
+            pending: None,
+            flips: 0,
+            late_flips: 0,
+        }
+    }
+
+    /// The surface the Open Runtime may draw into (the one Display neither
+    /// copies from nor shows), and whether it may now.
+    pub fn back(&self) -> Back {
+        let shown = self.pending.map(|(b, _)| b).or(self.front).unwrap_or(1);
+        Back { buf: 1 - shown, ready: self.pending.is_none(), layer: self.layer.is_some() }
+    }
+
+    /// The Open Runtime handed over surface `buf` with its next frame.
+    fn hand_over(&mut self, hw: &mut impl Hardware, buf: usize) {
+        match self.layer {
+            // On the layer at the end of the panel's frame; the layer reads
+            // the front surface until then.
+            Some(_) if self.front != Some(buf) => {
+                self.pending = Some((buf, hw.ticks()));
+                hw.want_frame_done(true);
+            }
+            // Copied (or a client that drew into the surface on the layer).
+            _ => {
+                self.front = Some(buf);
+                if self.pending.take().is_some() {
+                    hw.want_frame_done(false);
+                }
+            }
+        }
+    }
+
+    /// The display engine finished reading a frame (its interrupt), or
+    /// `late`: a surface waited FLIP_LATE_MS without one. The surface handed
+    /// over goes on the layer now and the old front is the runtime's again.
+    /// True if one did.
+    pub fn frame_done(&mut self, hw: &mut impl Hardware, late: bool) -> bool {
+        let Some((buf, since)) = self.pending else { return false };
+        if late && hw.ticks().wrapping_sub(since) < FLIP_LATE_MS * hw.ticks_per_ms() {
+            return false;
+        }
+        self.pending = None;
+        if let Some(r) = self.layer {
+            hw.open_layer(Some(r), buf);
+        }
+        hw.want_frame_done(false);
+        self.front = Some(buf);
+        self.flips = self.flips.wrapping_add(1);
+        if late {
+            self.late_flips = self.late_flips.wrapping_add(1);
+        }
+        true
     }
 
     /// Turn the hardware layer on or off as the scene now allows
@@ -94,12 +194,19 @@ impl Compositor {
     /// the lock screen or the pad is drawn in scanout under it, and on only
     /// once what the panel will read of the surface is in memory.
     pub fn sync_layer(&mut self, hw: &mut impl Hardware, open: u32) {
-        let want = if hw.has_open_layer() { planes::open_layer_rows(&self.scene, open) } else { None };
+        let shown = self.front.is_some() || self.pending.is_some();
+        let want = if hw.has_open_layer() && shown { planes::open_layer_rows(&self.scene, open) } else { None };
         if want == self.layer {
             return;
         }
         if let Some(old) = self.layer.take() {
-            hw.open_layer(None);
+            hw.open_layer(None, 0);
+            // A surface waiting for the end of the frame is the latest: it is
+            // what is copied now, and the runtime may draw into the other.
+            if let Some((buf, _)) = self.pending.take() {
+                hw.want_frame_done(false);
+                self.front = Some(buf);
+            }
             // Scanout under the layer was not kept up: it holds whatever was
             // drawn there before (the lock screen, another app). While the
             // client is still in front and the screen on, its rows get what
@@ -108,15 +215,16 @@ impl Compositor {
             // to cover them: a prompt over an app draws only its box, and
             // around it the panel shows scanout.
             let rows = old.intersect(&self.scene.client_rows());
-            if want.is_none() && self.scene.front() == self.layer_client && self.scene.is_on() && !rows.is_empty() {
+            let still = want.is_none() && self.scene.front() == self.layer_client && self.scene.is_on() && !rows.is_empty();
+            if let (true, Some(buf)) = (still, self.front) {
                 let t0 = hw.ticks();
-                copy_open(hw, rows);
+                copy_open(hw, buf, rows);
                 self.record(hw, t0, rows.area(), rows.y0, rows.y1, false);
             }
         }
-        if let Some(r) = want {
-            hw.clean_open(r);
-            if hw.open_layer(Some(r)) {
+        if let (Some(r), Some(buf)) = (want, self.front) {
+            hw.clean_open(buf, r);
+            if hw.open_layer(Some(r), buf) {
                 self.layer = Some(r);
                 self.layer_client = open;
                 // What was damaged in the client's rows is now read from the
@@ -137,9 +245,12 @@ impl Compositor {
             self.scene.damage.clear();
         }
         // The Open Runtime's layer goes before the app's rows are drawn under it.
-        if let Some(_) = self.layer {
-            hw.open_layer(None);
-            self.layer = None;
+        if self.layer.take().is_some() {
+            hw.open_layer(None, 0);
+            if let Some((buf, _)) = self.pending.take() {
+                hw.want_frame_done(false);
+                self.front = Some(buf);
+            }
         }
         let shown = self.scene.submit(client, Rect::new(0, first, CLASSIC_W as u32, end))?;
         let t0 = hw.ticks();
@@ -170,25 +281,40 @@ impl Compositor {
         Ok(shown)
     }
 
-    /// The Open Runtime (`client`, with its full-size surface) changed `r`
-    /// of it. Who is in front is not the client's to say: `scene.set_front`
-    /// is called for it when Runtime has put it there (server.rs).
-    pub fn present_open(&mut self, hw: &mut impl Hardware, client: u32, r: Rect) -> Result<Rect, Refusal> {
+    /// The Open Runtime (`client`, with its full-size surfaces) drew a frame
+    /// into surface `buf`, of which `r` changed, and hands it over (whether
+    /// or not anything of it may be shown now: it is the latest, and the
+    /// rows come from it when they may). Who is in front is not the client's
+    /// to say: `scene.set_front` is called for it when Runtime has put it
+    /// there (server.rs).
+    pub fn present_open(&mut self, hw: &mut impl Hardware, client: u32, r: Rect, buf: usize) -> Result<Rect, Refusal> {
+        if buf > 1 {
+            return Err(Refusal::Invalid);
+        }
         if client == 0 || self.scene.front() != client {
+            self.hand_over(hw, buf);
             return Err(Refusal::NotFront);
         }
         if self.scene.scale() != (1, 1) {
             return Err(Refusal::Invalid);
         }
+        self.hand_over(hw, buf);
         let shown = self.scene.submit(client, r)?;
         self.sync_layer(hw, client);
         self.compose_open(hw);
         Ok(shown)
     }
 
-    /// Draw every damaged client row from the Open Runtime's surface (never
-    /// a system row: each rectangle is cut to the client's region first).
+    /// Draw every damaged client row from the Open Runtime's front surface
+    /// (never a system row: each rectangle is cut to the client's region
+    /// first). With the layer on, the rows of the surface waiting to go on
+    /// it are cleaned to memory instead.
     pub fn compose_open(&mut self, hw: &mut impl Hardware) {
+        let Some(buf) = self.pending.map(|(b, _)| b).or(self.front) else {
+            // Nothing handed over yet: scanout keeps what it shows.
+            self.scene.damage.clear();
+            return;
+        };
         let t0 = hw.ticks();
         let allowed = self.scene.client_region();
         let (mut pixels, mut lo, mut hi) = (0, H, 0);
@@ -201,11 +327,11 @@ impl Compositor {
                 continue;
             }
             if layer.is_some() {
-                hw.clean_open(r);
+                hw.clean_open(buf, r);
                 pixels += r.area();
                 continue;
             }
-            copy_open(hw, r);
+            copy_open(hw, buf, r);
             pixels += r.area();
             lo = lo.min(r.y0);
             hi = hi.max(r.y1);
@@ -238,7 +364,11 @@ impl Compositor {
     /// draws again when it is shown).
     pub fn clear(&mut self, hw: &mut impl Hardware) {
         if self.layer.take().is_some() {
-            hw.open_layer(None);
+            hw.open_layer(None, 0);
+            if let Some((buf, _)) = self.pending.take() {
+                hw.want_frame_done(false);
+                self.front = Some(buf);
+            }
         }
         let t0 = hw.ticks();
         if let Some(d) = hw.scanout().get_mut(..PIXELS) {
@@ -278,13 +408,13 @@ impl Compositor {
     }
 }
 
-/// Rectangle `r` of the Open Runtime's surface into scanout and to memory,
-/// OPEN_BAND rows at a time.
-fn copy_open(hw: &mut impl Hardware, r: Rect) {
+/// Rectangle `r` of the Open Runtime's surface `buf` into scanout and to
+/// memory, OPEN_BAND rows at a time.
+fn copy_open(hw: &mut impl Hardware, buf: usize, r: Rect) {
     let mut y = r.y0;
     while y < r.y1 {
         let end = (y + OPEN_BAND).min(r.y1);
-        hw.open_rows(Rect::new(r.x0, y, r.x1, end));
+        hw.open_rows(buf, Rect::new(r.x0, y, r.x1, end));
         hw.clean(y, end);
         y = end;
     }

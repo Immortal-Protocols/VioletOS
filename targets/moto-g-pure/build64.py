@@ -219,9 +219,12 @@ def build(out, stock_path, probe_stage=None):
         if kernel_build.cores("moto") != "1":
             sys.exit("VIOLET_PROBE_SMP needs a one-core kernel")
         defines.append("-DVIOLET_PROBE_SMP=" + str(int(os.environ["VIOLET_PROBE_SMP"])))
-    # The display-overlay experiment (system/compositor/planes.rs): DISP_OVL0
-    # writable for Display. Never in a release (image/packages/build.py).
-    if os.environ.get("VIOLET_DISPLAY_OVERLAY") == "1" and os.environ.get("VIOLET_RELEASE") != "1":
+    # The display engine's hardware layer for the Open Runtime (system/compositor/
+    # planes.rs): the M4U confines the display's reads, DISP_OVL0 is writable for
+    # Display and its end-of-frame interrupt is Display's. VIOLET_DISPLAY_OVERLAY=0
+    # leaves all three as the bootloader has them and Display copies
+    # (image/packages/build.py).
+    if os.environ.get("VIOLET_DISPLAY_OVERLAY") != "0":
         defines.append("-DVIOLET_DISPLAY_OVERLAY")
 
     def run(command, **kwargs):
@@ -258,6 +261,8 @@ def build(out, stock_path, probe_stage=None):
     board = {"arch": ARCH, "cpu": "cortex-a53"}
     rust = stack.rust_flags(rustc, board)
     run(rust + ["--crate-type=lib", "--emit=obj", REPO / "system/package-manager/verify.rs", "-o", "package-verify.o"])
+    # The display engine's IOMMU table (supervisor.c display_iommu).
+    run(rust + ["--crate-type=lib", "--emit=obj", REPO / "system/supervisor/m4u.rs", "-o", "m4u.o"])
     if DEVELOPER_KEY_ID in signer.keys:
         (out / "developer-key.h").write_text("static unsigned char developer_key[] = {" +
                                              ",".join(map(str, signer.keys[DEVELOPER_KEY_ID])) + "};\n")
@@ -275,7 +280,7 @@ def build(out, stock_path, probe_stage=None):
                                  ". = ALIGN(4096); writable_start = .; *(.data*) *(.got*) *(.bss*) *(COMMON) image_end = .; } "
                                  "/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }")
     run([ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld", "supervisor-entry.o", "supervisor.o", "strings.o",
-         "board-map.o", "catalog.o", "root-history.a", "package-verify.o", "verify-crypto.o", build_crypto(REPO, out, common)[1],
+         "board-map.o", "catalog.o", "root-history.a", "package-verify.o", "m4u.o", "verify-crypto.o", build_crypto(REPO, out, common)[1],
          "-o", "root.elf"])
     run([objcopy, "-O", "binary", "root.elf", "root.bin"])
     root = (out / "root.bin").read_bytes()

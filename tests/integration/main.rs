@@ -48,6 +48,9 @@ pub mod bluetooth;
 #[path = "../../services/bluetooth/classic/mod.rs"]
 pub mod classic;
 pub mod display;
+/// The supervisor's M4U table for the display engine (scenarios/swap.rs).
+#[path = "../../system/supervisor/m4u.rs"]
+pub mod m4u;
 pub mod kernel;
 pub mod open;
 /// Radio's handset Wi-Fi station (targets/moto-g-pure) and a software access point.

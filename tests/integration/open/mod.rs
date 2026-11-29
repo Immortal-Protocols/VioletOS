@@ -64,6 +64,8 @@ shipped! {
     // The Bluetooth host (services/bluetooth) and the runtime's side of it.
     bluetooth = "../../../runtime/open/bluetooth.rs";
     frames = "../../../runtime/open/frames.rs";
+    // The two screen surfaces: which one the runtime draws into (scenarios/swap.rs).
+    flip = "../../../runtime/open/flip.rs";
     powerctl = "../../../runtime/open/powerctl.rs";
     wifi = "../../../runtime/open/wifi.rs";
     // The installed apps' directory and its integrity checks, over a

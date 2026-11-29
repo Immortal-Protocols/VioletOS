@@ -25,7 +25,10 @@ struct KeyBlock {
 
 struct Phone {
     screen: Vec<u32>,
+    /// What the Open Runtime draws (its next frame), and its two surfaces:
+    /// `show` draws the frame into the one Display gives it and hands it over.
     surface: Vec<u32>,
+    surfaces: [Vec<u32>; 2],
     now: u64,
     ring: VecDeque<(i32, i32, bool)>,
     ring_live: bool,
@@ -39,19 +42,40 @@ struct Phone {
     /// the surface on now; the surface's rows cleaned for it.
     layer_capable: bool,
     layer: Option<Rect>,
+    /// The surface the layer reads, and whether the end of the panel's frame
+    /// is asked for (a surface waits for it).
+    layer_buf: usize,
+    frame_wanted: bool,
     cleaned_open: Vec<Rect>,
     layer_switches: u32,
 }
 
 impl Phone {
     fn new() -> Phone {
-        Phone { screen: vec![0; PIXELS + TAIL_WORDS], surface: vec![0; PIXELS], now: 1_000_000_000, ring: VecDeque::new(), ring_live: false, finger: None, window: vec![0; 4096], keys: KeyBlock::default(), no_disk: false, layer_capable: false, layer: None, cleaned_open: Vec::new(), layer_switches: 0 }
+        Phone {
+            screen: vec![0; PIXELS + TAIL_WORDS],
+            surface: vec![0; PIXELS],
+            surfaces: [vec![0; PIXELS], vec![0; PIXELS]],
+            now: 1_000_000_000,
+            ring: VecDeque::new(),
+            ring_live: false,
+            finger: None,
+            window: vec![0; 4096],
+            keys: KeyBlock::default(),
+            no_disk: false,
+            layer_capable: false,
+            layer: None,
+            layer_buf: 0,
+            frame_wanted: false,
+            cleaned_open: Vec::new(),
+            layer_switches: 0,
+        }
     }
     /// What the panel shows at (x, y): scanout, or the surface where the
     /// hardware layer is on.
     fn pixel(&self, x: u32, y: u32) -> u32 {
         match self.layer {
-            Some(r) if r.contains(x as i32, y as i32) => self.surface[(y * W + x) as usize],
+            Some(r) if r.contains(x as i32, y as i32) => self.surfaces[self.layer_buf][(y * W + x) as usize],
             _ => self.screen[(y * W + x) as usize],
         }
     }
@@ -74,10 +98,10 @@ impl Hardware for Phone {
     fn ticks_per_ms(&mut self) -> u32 {
         1000
     }
-    fn open_rows(&mut self, r: Rect) {
+    fn open_rows(&mut self, buf: usize, r: Rect) {
         for y in r.y0..r.y1 {
             let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
-            self.screen[a..b].copy_from_slice(&self.surface[a..b]);
+            self.screen[a..b].copy_from_slice(&self.surfaces[buf][a..b]);
         }
     }
     fn glyph(&self, c: u8) -> Option<[u8; 5]> {
@@ -87,14 +111,22 @@ impl Hardware for Phone {
     fn has_open_layer(&mut self) -> bool {
         self.layer_capable
     }
-    fn open_layer(&mut self, rows: Option<Rect>) -> bool {
+    fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
         assert!(self.layer_capable, "a layer asked of a board without one");
+        if rows.is_some() && self.layer.is_some() {
+            // Only its surface changes, between two of the panel's frames.
+            assert!(self.frame_wanted, "the layer's surface changed outside the end of a frame");
+        }
         self.layer = rows;
+        self.layer_buf = buf;
         self.layer_switches += 1;
         true
     }
-    fn clean_open(&mut self, r: Rect) {
+    fn clean_open(&mut self, _buf: usize, r: Rect) {
         self.cleaned_open.push(r);
+    }
+    fn want_frame_done(&mut self, on: bool) {
+        self.frame_wanted = on;
     }
 }
 
@@ -174,9 +206,25 @@ fn sync(d: &mut Display, p: &mut Phone, flags: u32, title: &str) -> Message {
     m.put_text(title.as_bytes());
     d.call(p, OPEN, m)
 }
+/// The Open Runtime's present: its frame (`p.surface`) drawn into the back
+/// surface Display gave it, handed over with `r` named; then the panel's
+/// frame ends (the interrupt that puts a waiting surface on the layer).
 fn show(d: &mut Display, p: &mut Phone, r: Rect) -> Message {
+    let a = show_only(d, p, r);
+    if p.frame_wanted {
+        assert!(d.comp.frame_done(p, false));
+    }
+    a
+}
+/// The same, without the end of the panel's frame.
+fn show_only(d: &mut Display, p: &mut Phone, r: Rect) -> Message {
+    let back = d.comp.back();
+    assert!(back.ready, "the Open Runtime would draw into a surface Display still shows");
+    assert!(p.layer.is_none() || p.layer_buf != back.buf, "the back surface is the one on the layer");
+    p.surfaces[back.buf] = p.surface.clone();
     let mut m = Message::new(EXECUTE, SCREEN_SHOW, r.x0 | r.y0 << 16);
     m.arg = r.x1 | r.y1 << 16;
+    m.data[0] = back.buf as u8;
     d.call(p, OPEN, m)
 }
 /// The touches Display hands the Open Runtime after the controller says (x, y, down).
@@ -231,6 +279,8 @@ fn phone_with(pin: Option<&str>, layer: bool) -> (Display, Phone) {
     p.surface.iter_mut().enumerate().for_each(|(i, px)| *px = 0xff10_0000 | i as u32 & 0xffff);
     let mut d = Display::new();
     sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "NOTES");
+    // In front, it draws its first frame.
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
     (d, p)
 }
 
@@ -552,6 +602,8 @@ fn the_hardware_layer_goes_before_system_ui_is_shown_and_comes_back_after() {
     let (mut d, mut p) = phone_with(Some("1357"), true);
     let secret_px = 0xffe0_1020;
     p.surface.fill(secret_px);
+    // Drawn and handed over while locked: kept, not shown.
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, BUSY);
     assert_eq!(mode(&mut d, &mut p), Mode::Lock);
     assert_eq!(p.layer, None, "the layer is on over the lock screen");
     for (x, y) in [(360, 10), (700, 1590)] {
@@ -610,8 +662,10 @@ fn the_idle_lock_hides_the_app_with_the_hardware_layer() {
     let (mut d, mut p) = phone_with(Some("1357"), true);
     let secret_px = 0xffe0_1020;
     p.surface.fill(secret_px);
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, BUSY);
     enter(&mut d, &mut p, "1357");
     assert!(p.layer.is_some());
+    assert_eq!(p.pixel(360, 800), secret_px);
     p.now += trusted::AUTO_LOCK_NS + 1;
     d.tick(&mut p);
     assert_eq!(mode(&mut d, &mut p), Mode::Lock);
@@ -631,9 +685,122 @@ fn a_built_in_app_turns_the_hardware_layer_off_before_it_is_drawn() {
     // The Open Runtime no longer in front: its live surface is not shown either.
     let (mut d, mut p) = phone_with(None, true);
     p.surface.fill(0xff12_3456);
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK);
     sync(&mut d, &mut p, 0, "");
     assert_eq!(p.layer, None);
     p.surface.fill(0xff65_4321);
     assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, DENIED);
     assert_eq!(p.pixel(5, 800), 0xff12_3456, "what it showed last stays, as without the layer");
+}
+
+/// Display's answer to SHOW or BACK: (surface to draw next, may draw now, layer on).
+fn answer(a: &Message) -> (usize, bool, bool) {
+    (a.data[0] as usize, a.data[1] != 0, a.data[2] != 0)
+}
+fn back(d: &mut Display, p: &mut Phone) -> (usize, bool, bool) {
+    answer(&d.call(p, OPEN, Message::new(EXECUTE, SCREEN_BACK, 0)))
+}
+
+#[test]
+fn with_the_hardware_layer_the_panel_never_reads_the_surface_being_drawn() {
+    let (mut d, mut p) = phone_with(None, true);
+    assert!(p.layer.is_some());
+    let mut shown = p.surface.clone();
+    for (n, r) in [Rect::new(0, 0, W, H), Rect::new(100, 600, 300, 700), Rect::new(0, BAND_H, W, 64), Rect::new(0, 0, W, H)].into_iter().enumerate() {
+        let (to, ready, layer) = back(&mut d, &mut p);
+        assert!(ready && layer);
+        assert_ne!(to, p.layer_buf, "frame {n}: the runtime is told to draw into the surface the panel reads");
+        let front = p.layer_buf;
+        p.surface.fill(0xff00_0100 * (n as u32 + 1));
+        let a = show_only(&mut d, &mut p, r);
+        assert_eq!(a.op, OK);
+        // Handed over: it waits for the end of the panel's frame; until then
+        // the panel reads the old front, and the runtime may draw nowhere.
+        assert_eq!(answer(&a), (front, false, true));
+        assert_eq!(back(&mut d, &mut p), (front, false, true));
+        assert!(p.frame_wanted, "the end of the frame is not asked for");
+        assert_eq!(p.layer_buf, front);
+        assert_eq!(p.pixel(360, 800), shown[(800 * W + 360) as usize], "frame {n} reached the panel mid-frame");
+        // The frame ends: the new surface is on the layer, the old one is the runtime's.
+        assert!(d.comp.frame_done(&mut p, false));
+        assert!(!p.frame_wanted);
+        assert_eq!(p.layer_buf, to);
+        assert_eq!(back(&mut d, &mut p), (front, true, true));
+        shown = p.surface.clone();
+        assert_eq!(p.pixel(360, 800), shown[(800 * W + 360) as usize]);
+    }
+    assert_eq!(d.comp.flips, 4);
+    assert!(!d.comp.frame_done(&mut p, false), "a flip with nothing handed over");
+}
+
+#[test]
+fn without_the_hardware_layer_the_runtime_draws_into_each_surface_in_turn() {
+    let (mut d, mut p) = phone(None);
+    let first = back(&mut d, &mut p);
+    assert!(first.1 && !first.2);
+    p.surface.fill(0xff44_5566);
+    let a = show_only(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(answer(&a), (1 - first.0, true, false), "copied at once: the other surface is free");
+    assert_eq!(p.pixel(360, 800), 0xff44_5566);
+    assert!(!p.frame_wanted);
+}
+
+#[test]
+fn a_prompt_over_the_app_shows_the_frame_that_waited_for_the_panel() {
+    let (mut d, mut p) = phone_with(None, true);
+    p.surface.fill(0xff11_2233);
+    let a = show_only(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert!(!answer(&a).1);
+    // A prompt before the panel's frame ends: the layer goes, and around the
+    // box the panel shows the frame just handed over, not the one before.
+    let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(9);
+    m.put_text(b"RECORDER");
+    assert_eq!(d.call(&mut p, OPEN, m).op, OK);
+    assert_eq!(p.layer, None);
+    assert!(!p.frame_wanted);
+    for y in [BAND_H, trusted::PROMPT_Y - 40, H - 1] {
+        assert_eq!(p.pixel(360, y), 0xff11_2233, "row {y} around the prompt");
+    }
+    // The runtime may draw into the other surface now; covered, its frames are kept, not shown.
+    let (to, ready, layer) = back(&mut d, &mut p);
+    assert!(ready && !layer);
+    assert_eq!(Some(1 - to), d.comp.front);
+    p.surface.fill(0xff99_8877);
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, BUSY);
+    assert_eq!(p.pixel(360, H - 1), 0xff11_2233);
+    // Answered: the layer comes back with the latest frame.
+    let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+    p.now += 2_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    assert!(p.layer.is_some());
+    assert_eq!(p.layer_buf, to);
+    assert_eq!(p.pixel(360, 800), 0xff99_8877);
+}
+
+#[test]
+fn a_surface_waiting_without_the_end_of_frame_signal_goes_on_the_layer_late() {
+    let (mut d, mut p) = phone_with(None, true);
+    let front = p.layer_buf;
+    p.surface.fill(0xff22_2222);
+    show_only(&mut d, &mut p, Rect::new(0, 0, W, H));
+    p.now += 10_000_000;
+    assert_eq!(back(&mut d, &mut p), (front, false, true), "flipped early, mid-frame");
+    assert_eq!(d.next_tick_ms(p.now, false), Some(crate::display::FLIP_LATE_MS), "Display does not come back for it");
+    p.now += 30_000_000;
+    assert_eq!(back(&mut d, &mut p), (front, true, true));
+    assert_eq!(p.layer_buf, 1 - front);
+    assert_eq!((d.comp.flips, d.comp.late_flips), (1, 1));
+}
+
+#[test]
+fn nothing_of_the_runtimes_surfaces_is_shown_before_it_hands_a_frame_over() {
+    let mut p = Phone::new();
+    p.layer_capable = true;
+    p.surfaces = [vec![0xff12_0000; PIXELS], vec![0xff34_0000; PIXELS]];
+    let mut d = Display::new();
+    sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "NOTES");
+    assert_eq!(p.layer, None, "a surface on the layer before the runtime drew one");
+    assert!(!p.panel().contains(&0xff12_0000) && !p.panel().contains(&0xff34_0000));
+    assert_eq!(back(&mut d, &mut p), (0, true, false));
 }
