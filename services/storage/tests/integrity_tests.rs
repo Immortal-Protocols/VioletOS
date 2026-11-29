@@ -313,3 +313,24 @@ fn every_power_cut_leaves_a_volume_whose_record_and_tag_agree() {
     });
     assert!(images > 100 && seen[0] > 0 && seen[1] > 0, "{images} images, {seen:?}");
 }
+
+#[test]
+fn a_mount_reads_the_inode_table_only_as_far_as_it_was_used() {
+    // 32 MiB: 4096 inodes, 133 inode table blocks (a 1 GiB volume has 265).
+    let dev = disk(8192);
+    let mut c = Client::open(&dev).unwrap();
+    for k in 0..20 {
+        c.put(&format!(".f{k}"), b"x").unwrap();
+    }
+    c.commit().unwrap();
+    let (state, data_start, _) = c.v.fs().layout();
+    drop(c);
+    dev.0.borrow_mut().reads = 0;
+    let mut c = Client::open(&dev).unwrap();
+    assert_eq!(c.v.fs().seal.event, SealEvent::Checked);
+    let read = dev.0.borrow().reads / 8;
+    drop(c);
+    // The metadata region alone is more than this; the mount read a few of
+    // its inode table blocks, the bitmap and the directories.
+    assert!(read < (data_start - state) as u64 / 2, "{read} blocks read, the inode table and bitmap are {}", data_start - state);
+}
