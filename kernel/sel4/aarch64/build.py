@@ -109,7 +109,11 @@ def handset_tree(stock):
     with __import__("tempfile").TemporaryDirectory() as scratch:
         dtb = Path(scratch) / "base.dtb"
         dtb.write_bytes(factory_dtb(Path(stock).read_bytes()))
-        return subprocess.check_output(["dtc", "-q", "-I", "dtb", "-O", "dts", dtb])
+        dts = subprocess.check_output(["dtc", "-q", "-I", "dtb", "-O", "dts", dtb])
+        controller = b"\n\tinterrupt-controller@0c000000 {"
+        if dts.count(controller) == 1:
+            dts = dts.replace(controller, b"\n\tgic: " + controller.lstrip())
+        return dts
 
 
 def prepare(src, base=None):
