@@ -36,6 +36,8 @@ TRAILER = 80
 
 # Services whose stack is outside their image (supervisor.c own_stack) and the
 # Open Runtime may fill 0x80000 bytes; Runtime (3) 0x38000; the rest 0x3E000.
+# supervisor.c TOTAL - 1: the most records a catalog may hold (parse).
+MAX_RECORDS = 29
 OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28, 29)
 
 
@@ -170,6 +172,10 @@ def pack(packages, floors=None, limit=LIMIT, arch=None):
         if identity in records:
             raise ValueError("duplicate package identity")
         records[identity] = blob
+    # supervisor.c parse() takes at most TOTAL - 1 records (identities 1-29);
+    # the AArch64 handset's catalog has 16, more than the 15 services.
+    if len(records) > MAX_RECORDS:
+        raise ValueError("more packages than the supervisor takes")
     if not {1, 3, 4, 5} <= records.keys():
         raise ValueError("required component missing")
     for identity, floor in (floors or {}).items():

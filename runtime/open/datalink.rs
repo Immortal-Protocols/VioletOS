@@ -178,6 +178,11 @@ fn wide(m: &Message, i: usize) -> u64 {
 
 // ---- files under /data (vfs.rs) ----
 
+/// The bridge answered that `path` does not exist (ENOENT), as opposed to
+/// any other failure (EIO after a fault in the bridge, say).
+pub fn absent(who: &Who, path: &str) -> bool {
+    about(STAT, who, path, "", &[], 0, &[]).op == ENOENT as u32
+}
 pub fn stat(who: &Who, path: &str) -> Option<Stat> {
     let r = about(STAT, who, path, "", &[], 0, &[]);
     (r.op == 0).then(|| Stat { mode: word(&r, 0), size: wide(&r, 1), mtime: word(&r, 3), inode: wide(&r, 4) })

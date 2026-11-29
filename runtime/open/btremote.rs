@@ -443,18 +443,51 @@ pub mod btlink {
     pub fn tick(rt: &mut super::super::Runtime) {
         use super::super::{abi, sys, trusted_ui, vfs};
         // /data is the file bridge's on AArch64 (vfs.rs): `with` and
-        // `replace` carry the store there under the runtime's own name.
+        // `replace` carry the store there under the runtime's own name. The
+        // bridge can fail a call (EIO for the one in flight when it faults),
+        // so "no store yet" is only a clean ENOENT: on any other failure the
+        // service is not answered and asks again on a later pass. A store
+        // the service handed over (STORE_TAKE, its copy gone) that could not
+        // be written is kept here and written again each pass until it is.
+        static mut UNSAVED: Option<Vec<u8>> = None;
+        fn unsaved() -> &'static mut Option<Vec<u8>> {
+            unsafe { &mut *core::ptr::addr_of_mut!(UNSAVED) }
+        }
         struct Files<'a>(&'a mut vfs::Files);
+        impl Files<'_> {
+            fn write(&mut self, bytes: &[u8]) -> bool {
+                let now = (sys::now_ns() / 1_000_000_000) as u32;
+                self.0.replace(BONDS_FILE, bytes, now)
+            }
+        }
         impl Bonds for Files<'_> {
             fn load(&mut self) -> Option<Vec<u8>> {
-                Some(self.0.with(BONDS_FILE, |b| b.to_vec()).unwrap_or_default())
+                if let Some(pending) = unsaved().as_ref() {
+                    return Some(pending.clone());
+                }
+                match self.0.with(BONDS_FILE, |b| b.to_vec()) {
+                    Some(b) => Some(b),
+                    None if self.0.absent(BONDS_FILE) => Some(Vec::new()),
+                    None => None,
+                }
             }
             fn save(&mut self, bytes: &[u8]) {
-                let now = (sys::now_ns() / 1_000_000_000) as u32;
-                let _ = self.0.replace(BONDS_FILE, bytes, now);
+                if !self.write(bytes) {
+                    *unsaved() = Some(bytes.to_vec());
+                } else {
+                    *unsaved() = None;
+                }
             }
         }
         let data = state().data && trusted_ui::opened();
+        if data {
+            if let Some(pending) = unsaved().take() {
+                let mut files = Files(&mut rt.fs);
+                if !files.write(&pending) {
+                    *unsaved() = Some(pending);
+                }
+            }
+        }
         let events = pass(&mut Files(&mut rt.fs), data, sys::now_ns());
         if events.is_empty() {
             return;

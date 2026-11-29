@@ -180,6 +180,11 @@ mod bridged {
         pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
             self.rename_as(&Who::RUNTIME, from, to)
         }
+        /// `path` is not there (for /data: the bridge answered ENOENT, not
+        /// some other failure such as EIO after a fault in it).
+        pub fn absent(&self, path: &str) -> bool {
+            if bridged(path) { data::absent(&Who::RUNTIME, path) } else { self.local.stat(path).is_none() }
+        }
         /// Does the volume hold exactly `bytes` for the runtime's file `path`?
         pub fn saved(&self, path: &str, bytes: &[u8]) -> bool {
             if bridged(path) { data::stored(path, bytes) } else { self.local.saved(path, bytes) }

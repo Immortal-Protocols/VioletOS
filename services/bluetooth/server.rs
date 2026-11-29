@@ -14,7 +14,7 @@
 //!   answer back to this service alone. Nothing the Open Runtime sends
 //!   answers a pairing.
 //! - The bond store (link keys and IRKs) lives here. It is read and written
-//!   through the Open Runtime's file system for now (STORE_GIVE and
+//!   through the Open Runtime to the file bridge (services/files) (STORE_GIVE and
 //!   STORE_TAKE, behind `Edge::load` and `Edge::store`), so it leaves only
 //!   sealed (`Seal`: encrypted and authenticated with a key Storage derives
 //!   from the device root key, which the Open Runtime never holds), and a
@@ -102,7 +102,7 @@ pub fn seal(key: &[u8; 32], g: u32, store: &[u8]) -> Vec<u8> {
     super::seal::Sealer::new(*key).seal(SEAL_LABEL, &plain).into_bytes()
 }
 
-/// The bond store as it travels through the Open Runtime.
+/// The bond store as it travels through the Open Runtime and the file bridge.
 #[derive(Default)]
 struct Store {
     /// What the Open Runtime gave (STORE_GIVE), until the host reads it.

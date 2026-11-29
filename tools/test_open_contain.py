@@ -172,6 +172,14 @@ check("LM_OFFSET = 0xf00," in meter and "pub const METER_OFFSET: usize = 0xf00;"
 check(re.search(r"struct load_meter_page \{\s*volatile unsigned seq;[^}]*volatile unsigned runs;[^}]*volatile unsigned long long window, busy;", meter),
       "loadmeter.h: the page is seq, runs, window, busy (sensors.rs meter_read)")
 
+# Every list of the supervisor's extra components (those naming the process
+# manager and the network bridge) also names the Bluetooth service and the
+# file bridge: a merge once dropped FILES from the catalog rebuild in
+# update_catalog.
+for n, line in enumerate(sup.splitlines(), 1):
+    if ("== PROCMGR" in line or "!= PROCMGR" in line) and ("== NET" in line or "!= NET" in line) and not line.lstrip().startswith("//"):
+        for other in ("BT", "FILES"):
+            check(f"== {other}" in line or f"!= {other}" in line, f"supervisor.c:{n}: a component list names NET but not {other}")
 if failures:
     print("\n".join("FAIL " + f for f in failures))
     sys.exit(1)

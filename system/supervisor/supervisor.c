@@ -319,7 +319,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
 }
 static bool parse(const struct archive *a, unsigned limit) {
   if (a->magic != 0x31544356 || limit < 16 || a->size > limit - 16 ||
-      a->count > COUNT || crc32(a->bytes, a->size) != a->crc)
+      a->count >= TOTAL || crc32(a->bytes, a->size) != a->crc)
     return false;
   const struct package *found[TOTAL] = {0};
   unsigned pos = 0;
@@ -991,7 +991,7 @@ static bool update_catalog(unsigned id, bool remove) {
     return false;
   unsigned count = 0, length = 0;
   for (unsigned i = 1; i < TOTAL; i++) {
-    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR && i != NET && i != BT) continue;
+    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR && i != NET && i != BT && i != FILES) continue;
     const struct package *p = i == id ? (remove ? 0 : inbox) : procs[i].package;
     if (!p || i == PACKAGES)
       continue;
@@ -1742,7 +1742,7 @@ static void wire(void) {
   }
 #if VM_AARCH64
   // The Bluetooth service's sealing key for its bond store, which travels
-  // through the Open Runtime's file system: Storage derives it from the
+  // through the Open Runtime and the file bridge: Storage derives it from the
   // device root key once /data is open and writes it here (storage.rs
   // publish_bluetooth_key); the service only reads it. Never the Open
   // Runtime's. Storage has the page whether or not the service runs.
