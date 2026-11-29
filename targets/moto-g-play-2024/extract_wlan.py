@@ -1,5 +1,6 @@
 """Stage modem and WLAN firmware from the XT2413-2 RETUS -21 factory ZIP."""
 import argparse
+import gzip
 import hashlib
 import io
 from pathlib import Path
@@ -12,6 +13,9 @@ from zipfile import ZipFile
 DEST = Path(__file__).resolve().parents[2] / "build/moto-fogona/wlan-firmware.tar"
 RADIO_SHA256 = "0030f0def1307c2b9c831f6ad907b2ed79269341aca48dba2d9cd9fb35218e5f"
 WLAN_FILES = ("bdwlan_fogona_epa.bin", "regdb.bin", "wlanmdsp.mbn", "modemuw.jsn")
+FSG_RECORD = 0x4bf7500
+RETAIL_EFS_BYTES = 89000
+RETAIL_EFS_SHA256 = "4446010d0523c15434071da3f47c74c816e464e23e910490f506da81fa10de4f"
 
 
 def expand_modem(radio, out):
@@ -40,7 +44,7 @@ def expand_modem(radio, out):
     out.seek(0)
 
 
-def inputs(fs):
+def inputs(fs, efs):
     def read(name):
         return fs.get("/image/" + name).open().read()
 
@@ -71,6 +75,25 @@ def inputs(fs):
             yield name, data
     for name in WLAN_FILES:
         yield name, read(name)
+    yield "modem_fsg", efs
+
+
+def retail_efs(radio):
+    from dissect.extfs import ExtFS
+
+    if radio[FSG_RECORD:FSG_RECORD + 8] != b"fsg.mbn\0":
+        raise ValueError("missing fsg.mbn")
+    size, = struct.unpack_from("<Q", radio, FSG_RECORD + 0xf8)
+    start = FSG_RECORD + 0x100
+    if size == 0 or size > len(radio) - start:
+        raise ValueError("invalid fsg.mbn extent")
+
+    fs = ExtFS(io.BytesIO(radio[start:start + size]))
+    with gzip.GzipFile(fileobj=fs.get("/fogona_ret.img.gz").open()) as stream:
+        image = stream.read(RETAIL_EFS_BYTES + 1)
+    if len(image) != RETAIL_EFS_BYTES or hashlib.sha256(image).hexdigest() != RETAIL_EFS_SHA256:
+        raise ValueError("unexpected Fogona retail EFS seed")
+    return image
 
 
 def extract(factory, output):
@@ -88,7 +111,7 @@ def extract(factory, output):
         expand_modem(radio, raw)
         staged = Path(work) / "firmware.tar"
         with tarfile.open(staged, "w") as tar:
-            for name, data in inputs(ExtFS(raw)):
+            for name, data in inputs(ExtFS(raw), retail_efs(radio)):
                 item = tarfile.TarInfo(name)
                 item.size = len(data)
                 tar.addfile(item, io.BytesIO(data))

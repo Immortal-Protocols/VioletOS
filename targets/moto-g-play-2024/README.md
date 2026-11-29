@@ -116,10 +116,22 @@ also records its modem storage and process-domain prerequisites on Khaje.
 The Moto’s stock Android log shows reads of `modem_fs1` and `modem_fs2`
 before the WLAN process domain comes up.
 
+In later temporary handset probes, matching Android's AP, modem and NAV memory
+permissions let the modem read both EFS headers and request the factory seed.
+The probe served the seed, granted the 5 MiB MEMSHARE allocation, answered
+process-domain lookups and transferred all 3,820,116 bytes of `wlanmdsp.mbn`
+over QRTR TFTP. The modem reported the WLAN domain up and advertised WLFW
+service `0x45`. Board-data negotiation and the WLAN data path are required
+before the handset can scan or join a network.
+
 To stage these files for native radio development, run the extractor against
 the same local RETUS ZIP used for touch. It checks the factory radio image
 digest, compares the metadata to its header and authentication segment and bounds each loadable segment
-against the modem reservation. The resulting archive stays under `build/`.
+against the modem reservation. It also extracts the 89,000-byte retail modem
+EFS seed from `fogona_ret.img.gz` inside `fsg.mbn`. The modem's RMTFS
+`/boot/modem_fsg` read expects the decompressed seed. In handset trials,
+serving that seed let the modem advertise additional services. The resulting
+archive stays under `build/`.
 
 ```sh
 build/sel4/venv/bin/python -m pip install dissect.extfs
