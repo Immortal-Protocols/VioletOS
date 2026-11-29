@@ -10,6 +10,7 @@ const BROWSE: &str = "/tmp/.locomo.browse";
 const LIBRARY: &str = "/tmp/.locomo.library";
 const STATUS: &str = "/tmp/.locomo.status";
 const TRACK: &str = "/tmp/.locomo.track";
+const ENDPOINT: &str = "/tmp/.locomo.endpoint";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
@@ -30,6 +31,15 @@ struct Transfer {
 }
 
 impl Locomo {
+    pub fn set_endpoint(&self, v: &Value) {
+        let Some(token) = v["locomo_token"].as_str() else { return; };
+        let Some(urls) = v["locomo_lan"].as_array() else { return; };
+        let payload = json!({"urls": urls, "token": token}).to_string();
+        if fs::write("/tmp/.locomo.endpoint.next", payload).is_ok() {
+            let _ = fs::rename("/tmp/.locomo.endpoint.next", ENDPOINT);
+        }
+    }
+
     pub fn set_available(&mut self, available: bool) {
         if self.available == available {
             return;

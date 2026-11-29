@@ -284,6 +284,9 @@ impl Canvas {
             (r.x1 as f32 - radius, r.y1 as f32 - radius, r.x1 - ri, r.y1 - ri),
         ] {
             let corner = Rect::new(xs, ys, xs + ri, ys + ri).intersect(self.clip);
+            if corner.x0 >= corner.x1 || corner.y0 >= corner.y1 {
+                continue;
+            }
             for y in corner.y0..corner.y1 {
                 let dy = y as f32 + 0.5 - cy;
                 let (in0, in1) = span(cx, inner_half(radius, dy));

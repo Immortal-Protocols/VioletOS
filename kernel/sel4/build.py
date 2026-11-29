@@ -123,7 +123,11 @@ def build_target(target,out):
     else:
         from phone_image import factory_dtb
         update(out/"base.dtb",factory_dtb(stock.read_bytes()))
-        update(plat/"factory-base.dts",subprocess.check_output(["dtc","-q","-I","dtb","-O","dts",out/"base.dtb"]))
+        factory_dts = subprocess.check_output(["dtc","-q","-I","dtb","-O","dts",out/"base.dtb"])
+        controller = b"\n\tinterrupt-controller@0c000000 {"
+        if factory_dts.count(controller) != 1:
+            sys.exit("Expected one Ellis GIC node in the factory device tree.")
+        update(plat/"factory-base.dts", factory_dts.replace(controller, b"\n\tgic: " + controller.lstrip()))
     # Every difference from the pinned upstream source is listed in delta.json
     # (delta.py, README.md); an unlisted one stops the build here.
     sys.path.insert(0,str(Path(__file__).resolve().parent))
