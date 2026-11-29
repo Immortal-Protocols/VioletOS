@@ -70,5 +70,11 @@
     "name": "procmgr",
     "required": false,
     "version": 1
+  },
+  {
+    "id": 28,
+    "name": "net",
+    "required": false,
+    "version": 1
   }
 ]

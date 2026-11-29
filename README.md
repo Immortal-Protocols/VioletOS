@@ -95,6 +95,7 @@ Each component is a package in the [catalog](image/catalog/components.json); its
 | 25 | [Camera](services/camera/README.md) | The rear camera's sensor, receiver and frames, for open apps' `/dev/violet/camera` (no app uses it now). |
 | 26 | [Sentinel](system/sentinel/README.md) | Decides the Open Runtime's capability policy and paths, keeps the user's consent answers (sealed on disk) and runs the Shield's on-device scorer, in its own address space. The Open Runtime asks it and refuses without a clear yes; it does not constrain a compromised Open Runtime, which supplies every input. |
 | 27 | [Process manager](system/procmgr/README.md) | Every open app's memory: the app pool's pages, the apps' page directories, CNodes, threads and kernel memory, the frame ledger and the ELF loader. The Open Runtime asks it to map a fault, copy into or out of an app (checked against that app's own regions), load a program or fork; it holds none of those capabilities and sees no app page but the screen surfaces it shares. |
+| 28 | [Network bridge](services/net/README.md) | AArch64: open apps' TCP and UDP sockets and the phone's resolver, over the pages Radio (in QEMU the emulator's relay) serves them through. The Open Runtime forwards each socket call and maps none of those pages; a request about a slot is served only for the owner it was opened for. The 32-bit Open Runtime keeps them itself. |
 
 Slot 23 is reserved for a Bluetooth service. Today Radio carries the controller's HCI on the handset, since the controller shares the connectivity chip and its BTIF port with Wi-Fi ([bring-up notes](targets/moto-g-pure/bluetooth-bringup.md)), and the [Bluetooth host](services/bluetooth/README.md) (L2CAP, LE Secure Connections pairing and bonds, GATT, HID over GATT, `/dev/violet/bluetooth`) runs in the Open Runtime beside the HCI multiplexer; its README says why it is not in slot 23 yet.
 
@@ -126,7 +127,7 @@ apps/                 Built-in apps (no_std Rust) and open apps
 runtime/              Runtime: protocol.rs (wire format and keys), process.rs, lanes.rs (workers), sdk.rs (app side)
   open/               Open Runtime: syscalls, devices, sockets, file system, memory pool
   arch/               What differs between AArch32 and AArch64 (the qemu64 bootstrap task and the Open Runtime's AArch64 calls)
-services/             One folder per service: touch, display, storage, radio, power, audio, camera, usb-diagnostics
+services/             One folder per service: touch, display, storage, radio, power, audio, camera, usb-diagnostics, net (the network bridge)
 system/
   supervisor/         The first task (supervisor.c)
   procmgr/            The process manager (component 27): open apps' memory, the frame ledger, the ELF loader
@@ -159,7 +160,7 @@ Code that differs between QEMU and the handset lives under `targets/` behind a c
 | --- | --- | --- |
 | Home, Settings or another app's screen | Its folder under [apps/open](apps/open); the shared look (paper, icons, buttons) is [paper.rs](apps/lib/violet/src/paper.rs). `HOME_PREVIEW=out.raw cargo test -p home` and `SETTINGS_PREVIEW=dir cargo test -p settings` draw previews on the Mac. | Moto and QEMU |
 | What built-in apps can ask for | [protocol.rs](runtime/protocol.rs) defines the keys; [process.rs](runtime/process.rs) decides who may use them and routes them. | Moto and QEMU |
-| Which Linux calls open apps get | [syscall.rs](runtime/open/syscall.rs), with [sockets.rs](runtime/open/sockets.rs), [device.rs](runtime/open/device.rs) for `/dev/violet` and the app list, and [fs.rs](runtime/open/fs.rs) for files. | Moto and QEMU |
+| Which Linux calls open apps get | [syscall.rs](runtime/open/syscall.rs), with [sockets.rs](runtime/open/sockets.rs) (its sockets and resolver: [net.rs](runtime/open/net.rs), in the [network bridge](services/net/README.md) on AArch64), [device.rs](runtime/open/device.rs) for `/dev/violet` and the app list, and [fs.rs](runtime/open/fs.rs) for files. | Moto and QEMU |
 | How open apps are loaded and paged | The [process manager](system/procmgr/README.md): [procmgr.rs](system/procmgr/procmgr.rs), [server.rs](system/procmgr/server.rs) and [pool.rs](runtime/open/pool.rs); the Open Runtime's side is [memory.rs](runtime/open/memory.rs). | Moto and QEMU |
 | What goes into `/apps` | [build_initfs.py](tools/build_initfs.py); Python itself comes from [build_python.py](tools/build_python.py). | Build host |
 | Which process gets which device, memory or endpoint | [supervisor.c](system/supervisor/supervisor.c) and [platform.h](platform/sel4/include/platform.h). | Moto and QEMU |

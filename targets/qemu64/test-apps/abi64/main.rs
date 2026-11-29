@@ -165,6 +165,22 @@ fn main() {
     };
     println!("abi64: fault endpoint receive refused {}", refused("fault-recv", "received"));
     println!("abi64: a forged message for a waiting thread closed the app {}", refused("fault-forge", "survived"));
+    // The network bridge (component 28, services/net): a name answered by
+    // the phone's resolver there, and a TCP echo through the socket pages
+    // it alone maps (the emulator's host relay serves them: test_system.py
+    // maps the name to an echo server on the Mac).
+    let echo = std::net::TcpStream::connect("bridge-echo.test:7").and_then(|mut s| {
+        use std::io::{Read, Write};
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        s.write_all(b"through the bridge")?;
+        let mut back = [0u8; 18];
+        s.read_exact(&mut back)?;
+        Ok(back)
+    });
+    println!("abi64: a TCP echo through the network bridge {}", echo.as_ref().is_ok_and(|b| b == b"through the bridge"));
+    if let Err(e) = &echo {
+        println!("abi64: the echo failed: {e}");
+    }
     println!("abi64 done");
 }
 

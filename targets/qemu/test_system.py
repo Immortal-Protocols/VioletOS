@@ -53,6 +53,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import os
+import socket
 import ssl
 import subprocess
 import sys
@@ -557,6 +558,7 @@ def main():
 # and a setting kept across a restart, and test_ladybird.py --arch aarch64 the browser.
 AARCH64_LAYERS = [
     ("the process manager (component 27) holds the apps' memory", "[open] memory: the process manager holds the pool"),
+    ("the network bridge (component 28) holds the socket pages and the resolver", "[open] net: the network bridge (component 28) holds the socket pages"),
     ("Storage serves /data to the Open Runtime", "[open] /data: "),
     ("/data's metadata gets its integrity record (services/storage/violetfs/seal.rs)", "[open] /data: integrity record made"),
     ("the Open Runtime reads the installed apps", "[open] installed apps: "),
@@ -583,6 +585,7 @@ AARCH64_ABI = [
     "abi64: fault endpoint receive refused true",
     r"re:abi64 \(pid \d+\): fault 1 at pc",
     "abi64: a forged message for a waiting thread closed the app true",
+    "abi64: a TCP echo through the network bridge true",
     "a message of its own on its fault endpoint, as a thread waiting in a call: closed",
     "abi64 done",
 ]
@@ -668,7 +671,7 @@ for line in ABI:
         fail(f"abi64 did not print {line!r}")
 for found in re.finditer(r"abi64: (a thread spinning|fork while|another app's fsync).*", out):
     print(f"AArch64 SMP: {found.group(0)}", file=sys.stderr)
-for found in re.finditer(r".*(fault endpoint|a forged message|fault 1 at pc).*", out):
+for found in re.finditer(r".*(fault endpoint|a forged message|fault 1 at pc|network bridge|the echo failed).*", out):
     print(f"AArch64 fault endpoint: {found.group(0).strip()}", file=sys.stderr)
 until("abi64 exits", lambda: "exited with status 0" in everything()[start:], 15)
 print("AArch64 layer: signals (handler, siginfo, a fault's handler) and posix_spawn in a 64-bit program: ok", file=sys.stderr)
@@ -905,8 +908,31 @@ def aarch64_layers():
         viewer = Path(tmp) / "input.py"
         viewer.write_text(home_grid.viewer(AARCH64_SCRIPT, cpio))
         viewer.chmod(0o755)
-        if run.main(str(viewer)) != 0:
-            fail("the AArch64 system test failed (above)")
+        # abi64's echo through the network bridge: the relay dials this for its name.
+        echo = socket.socket()
+        echo.bind(("127.0.0.1", 0))
+        echo.listen(4)
+        def serve_echo():
+            while True:
+                try:
+                    c, _ = echo.accept()
+                except OSError:
+                    return
+                with c:
+                    c.settimeout(10)
+                    try:
+                        while data := c.recv(4096):
+                            c.sendall(data)
+                    except OSError:
+                        pass
+        threading.Thread(target=serve_echo, daemon=True).start()
+        os.environ["VIOLET_NET_HOSTS"] = json.dumps({"bridge-echo.test": f"127.0.0.1:{echo.getsockname()[1]}"})
+        try:
+            if run.main(str(viewer)) != 0:
+                fail("the AArch64 system test failed (above)")
+        finally:
+            echo.close()
+            os.environ.pop("VIOLET_NET_HOSTS", None)
         encrypted_at_rest(image / "stopwatch.disk")
     print("AArch64 system checked: verified boot (a changed kernel or root task and an old version refused), kernel, "
           "supervisor and services, /data, the Open Runtime with its policy and "

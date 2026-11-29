@@ -170,6 +170,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         "open": repo / "runtime/open/mod.rs",
         "sentinel": repo / "system/sentinel/process.rs",
         "procmgr": repo / "system/procmgr/process.rs",
+        "net": repo / "services/net/process.rs",
     }
     board = repo / "targets" / ("moto-g-pure" if target == "moto" else "qemu")
     if target == "moto":
@@ -199,6 +200,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             scripts[item["name"]] = item["entry"]
     if target == "moto":
         manifest.append({"id": 21, "name": "usb-diagnostics", "required": True})
+    # The network bridge (services/net) is AArch64's: the 32-bit Open Runtime
+    # keeps its sockets itself (runtime/open/net.rs), as its catalog window
+    # has no room for another package.
+    if arch == "aarch32":
+        manifest = [item for item in manifest if item["name"] != "net"]
     if selected is not None:
         manifest = [item for item in manifest if item["name"] in selected]
     names = [item["name"] for item in manifest]
@@ -278,7 +284,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             body = "storage::storage_task()"
         crate = dest / (name + ".rs")
         # The Open Runtime keeps its tables on a heap.
-        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr") else ""
+        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net") else ""
         crate.write_text(
             "#![no_std]\n#![allow(dead_code)]\n" + prelude
             + "".join(
@@ -298,11 +304,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "--target=" + violet_arch.rust_target(),
                 "-Cpanic=abort",
                 # The Open Runtime (with the Sentinel) is optimised for size; its window is 0x80000 bytes.
-                "-Copt-level=z" if name in ("open", "sentinel", "procmgr") else "-Copt-level=s",
+                "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net") else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
-                *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr") else []),
+                *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr", "net") else []),
                 # The Open Runtime's CSpace is its own small one (pages.rs
                 # RUNTIME_CNODE_BITS); the process manager's holds the pool.
                 *(["--cfg", "open_runtime"] if name == "open" else []),

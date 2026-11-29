@@ -7,6 +7,7 @@ mod lifecycle;
 mod memory;
 mod procmgr;
 mod net;
+mod netbridge;
 mod ota;
 mod policy;
 mod power;

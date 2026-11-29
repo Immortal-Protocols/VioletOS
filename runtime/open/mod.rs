@@ -26,6 +26,9 @@ pub mod heap;
 pub mod inflate;
 pub mod iov;
 pub mod names;
+// Open apps' sockets and the resolver: on AArch64 in the network bridge
+// (component 28, services/net), which netlink.rs asks; on AArch32 here.
+#[cfg_attr(target_arch = "aarch64", path = "netlink.rs")]
 pub mod net;
 pub mod loopback;
 pub mod sockaddr;
@@ -349,6 +352,8 @@ impl Runtime {
         unsafe { heap::HEAP.add(sys::POOL_VA, boot.heap_pages * sys::PAGE) };
         let mut pool = Pool { total: boot.total, app_pages: boot.app_pages };
         log!("memory: the process manager holds the pool ({} MiB for apps, {} app slots); this process sees its heap and the screen surfaces only", boot.app_pages / sys::MIB_PAGES, boot.slots);
+        #[cfg(target_arch = "aarch64")]
+        log!("net: the network bridge (component 28) holds the socket pages and the resolver (online {}); this process maps neither", net::Net::new(true).online());
         // 64 KiB of this process's own kernel memory for Reply objects (MCS).
         k.replies = k.object(sys::SLOT_KERNEL, Object::Untyped, 16).unwrap_or(0);
         let untypeds: Vec<u32> = (0..boot.slots.min(MAX_APPS) as u32).collect();
@@ -433,7 +438,8 @@ impl Runtime {
             stats: Stats::default(),
             audio: false,
             camera: false,
-            // Radio (handset) or the emulator's host relay serves the socket pages.
+            // Radio (handset) or the emulator's host relay serves the socket
+            // pages (on AArch64 to the network bridge, which this asks).
             net: net::Net::new(true),
             shield: ShieldPolicy::new(),
             scorer: guard::ScoreLink::default(),

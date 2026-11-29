@@ -39,6 +39,20 @@ pub fn is_stand_in(ip: u32) -> bool {
     ip & MASK == BASE
 }
 
+/// The stand-in addresses live sockets hold, as the Open Runtime saw them
+/// when it asked (it alone knows its apps' sockets; on AArch64 the
+/// resolver is in another process, services/net). `all`: some socket could
+/// not be looked at, so every address counts as held.
+pub struct Live {
+    pub addresses: Vec<u32>,
+    pub all: bool,
+}
+impl Live {
+    pub fn holds(&self, ip: u32) -> bool {
+        self.all || self.addresses.contains(&ip)
+    }
+}
+
 struct Entry {
     owner: u32,
     addr: u32,
