@@ -66,7 +66,7 @@ struct gic_dist_map {
   uint32_t ctlr, typer, igrouprn[32], isenablern[32], icenablern[32], ispendrn[32], icfgrn[64], ipriorityrn[255];
   uint64_t iroutern[960];
 };
-struct gic_rdist_sgi_ppi_map { uint32_t igroupr0, isenabler0, icenabler0, icfgr0, icfgr1, ipriorityrn[8]; };
+struct gic_rdist_sgi_ppi_map { uint32_t igroupr0, isenabler0, icenabler0, icpendr0, isactiver0, icactiver0, icfgr0, icfgr1, ipriorityrn[8]; };
 static struct gic_dist_map dist_model;
 static struct gic_rdist_sgi_ppi_map rdist_model[CORES];
 static struct gic_dist_map *const gic_dist = &dist_model;
@@ -104,6 +104,7 @@ static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static struct { int run, settled, woken; } core[CORES];
 static unsigned affinity[CORES]; // PSCI AFFINITY_INFO: 0 on, 1 off, 2 on pending
 static word_t refuse_off, never_off, never_on; // the monitor's misbehaviour, per core
+static word_t powered_down_cores, powered_down_clusters;
 static unsigned remote_calls, cpu_on_calls;
 
 static void *core_main(void *arg) {
@@ -140,8 +141,7 @@ static unsigned long park_down(unsigned fid, unsigned state, uint64_t *ctx, uint
   (void)state;
   word_t c = cpu_now;
   if (c == 0) return 0xfffffffeu;
-  assert(fid == ELLIS_PSCI_CPU_OFF && ctx == ellis_park_ctx[c] && ctx_pa == ellis_kernel_pa(ctx) &&
-         entry_pa == ellis_kernel_pa(moto_power_resume_core));
+  assert(fid == ELLIS_PSCI_CPU_OFF && ctx == ellis_park_ctx[c] && ctx_pa == ellis_kernel_pa(ctx) && entry_pa == 0);
   assert(big_kernel_lock.node[c].ipi == 0 && ctx[ELLIS_CTX_RESUMED] == 0); // the barrier met first
   if (refuse_off & BIT(c)) return 0xfffffffeu;
   pthread_mutex_lock(&mu);
@@ -164,6 +164,14 @@ static void park_monitor(unsigned fid, unsigned x1, unsigned x2, unsigned x3, un
   if (fid == ELLIS_PSCI_AFFINITY_INFO) {
     assert(x2 == 0);
     out[0] = affinity[core_of(x1)];
+  } else if (fid == ELLIS_SIP_POWER_DOWN_CORE) {
+    assert(x1 >= 1 && x1 < CORES && affinity[x1] == 1);
+    powered_down_cores |= BIT(x1);
+    out[0] = 0;
+  } else if (fid == ELLIS_SIP_POWER_DOWN_CLUSTER) {
+    assert(x1 == 1); // cluster 0 still has core 0 online
+    powered_down_clusters |= BIT(x1);
+    out[0] = 0;
   } else if (fid == ELLIS_PSCI_CPU_ON) {
     word_t c = core_of(x1);
     cpu_on_calls++;
@@ -199,7 +207,7 @@ static int invoke(unsigned label, unsigned length, unsigned a, unsigned b, unsig
 }
 static void cores_configured(void) {
   for (word_t i = 0; i < CORES; ++i) {
-    rdist_model[i] = (struct gic_rdist_sgi_ppi_map){0xffffffffu, 0x08000001u | (uint32_t)i << 8, 0, 0, 0x2000, {0x80}};
+    rdist_model[i] = (struct gic_rdist_sgi_ppi_map){0xffffffffu, 0x08000001u | (uint32_t)i << 8, 0, 0, 1u, 0, 0, 0x2000, {0x80}};
     rdist_model[i].ipriorityrn[6] = 0xa0 + (uint32_t)i;
     for (unsigned k = 0; k < 4; ++k) timer_model[i][k] = 1000 * i + k;
   }
@@ -216,6 +224,7 @@ static void cores_as_configured(word_t which) {
 }
 static void fresh(void) {
   waiting_for_lock = refuse_off = never_off = never_on = 0;
+  powered_down_cores = powered_down_clusters = 0;
   remote_calls = cpu_on_calls = 0;
   cores_configured();
 }
@@ -236,6 +245,7 @@ int main(void) {
   assert(r[ELLIS_PARK_REPLY_PARKED] == others && !r[ELLIS_PARK_REPLY_BUSY] && !r[ELLIS_PARK_REPLY_STUCK] &&
          !r[ELLIS_PARK_REPLY_LOST]);
   for (word_t i = 1; i < CORES; ++i) assert(affinity[i] == 1 && ellis_park_mpidr[i] == mpidr_of(i));
+  assert(powered_down_cores == others && powered_down_clusters == BIT(1));
   assert(invoke(ELLIS_POWER_SLEEP, 1, 5, 0, r) == 4);
   // A second park asks no one: they are parked already.
   assert(invoke(ELLIS_POWER_PARK, 1, 0, 0, r) == 4 && remote_calls == 1 && r[ELLIS_PARK_REPLY_PARKED] == others);

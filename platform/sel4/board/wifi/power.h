@@ -36,6 +36,12 @@ enum {
 #define ELLIS_PSCI_CPU_OFF 0x84000002u
 #define ELLIS_PSCI_CPU_ON 0xc4000003u
 #define ELLIS_PSCI_AFFINITY_INFO 0xc4000004u
+// MediaTek MT6765 CPU hotplug SiP calls (drivers/misc/mediatek/base/power/
+// cpuhotplug/mtk_cpuhp_private.h): ATF's PSCI CPU_OFF leaves a core in WFI;
+// the boot core powers down each dead core (and an emptied cluster) with these
+// after AFFINITY_INFO reports OFF, so a later PSCI CPU_ON resets it cleanly.
+#define ELLIS_SIP_POWER_DOWN_CLUSTER 0xc2000210u
+#define ELLIS_SIP_POWER_DOWN_CORE 0xc2000212u
 // A park's and an unpark's four reply words: the cores (a bit each) parked
 // now, those that did not park because they were waiting for the kernel
 // (they run on) or did not answer (CPU_OFF refused, no OFF within a
@@ -52,8 +58,12 @@ enum {
     ELLIS_SLEEP_CALL = 2,
 };
 // The factory kernel's suspend flags (spm_go_to_sleep: 0x80098; the CPU is
-// powered down, SPM_FLAG_DIS_CPU_PDN clear).
-#define ELLIS_PCM_FLAGS 0x00080098u
+// powered down, SPM_FLAG_DIS_CPU_PDN clear), plus SPM_FLAG_DIS_INFRA_PDN (1<<1)
+// and SPM_FLAG_DIS_VPROC_VSRAM_DVS (1<<9): VioletOS does not suspend/restore
+// INFRA peripherals (USB, I2C, Audio) or run Linux's SPM VPROC/VSRAM DVS
+// handshake, so powering INFRA down under live peripherals wedged ~1 in 10
+// sleeps. All 8 CPUs, both clusters, and DDRPHY self-refresh still power down.
+#define ELLIS_PCM_FLAGS 0x0008029au
 // The flags Linux's mtk_spmfw_init starts the SPM's firmware with when
 // Vcore DVFS is off (spm_dvfs_flag_init: SPM_FLAG_RUN_COMMON_SCENARIO,
 // SPM_FLAG_DIS_VCORE_DVS, SPM_FLAG_DIS_VCORE_DFS): the firmware runs, the

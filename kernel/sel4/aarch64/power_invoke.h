@@ -311,7 +311,7 @@ static uint32_t ellis_park_scratch[CONFIG_MAX_NUM_NODES][16] __attribute__((alig
 static uint32_t ellis_park_state[CONFIG_MAX_NUM_NODES];
 static uint64_t ellis_park_mpidr[CONFIG_MAX_NUM_NODES];
 static word_t ellis_parked, ellis_lost;
-struct ellis_rdist_saved { uint32_t group, enable, config[2], priority[8]; };
+struct ellis_rdist_saved { uint32_t group, enable, active, config[2], priority[8]; };
 static struct ellis_rdist_saved ellis_park_rdist[CONFIG_MAX_NUM_NODES];
 static uint64_t ellis_park_timers[CONFIG_MAX_NUM_NODES][4];
 #ifndef ELLIS_PARK_HOST
@@ -326,16 +326,19 @@ static inline uint64_t ellis_mpidr(void)
 static void ellis_rdist_save(word_t cpu, struct ellis_rdist_saved *r)
 {
     volatile struct gic_rdist_sgi_ppi_map *g = gic_rdist_sgi_ppi_map[cpu];
-    r->group = g->igroupr0, r->enable = g->isenabler0, r->config[0] = g->icfgr0, r->config[1] = g->icfgr1;
+    r->group = g->igroupr0, r->enable = g->isenabler0, r->active = g->isactiver0;
+    r->config[0] = g->icfgr0, r->config[1] = g->icfgr1;
     for (unsigned k = 0; k < 8; ++k) r->priority[k] = g->ipriorityrn[k];
 }
 static void ellis_rdist_restore(word_t cpu, const struct ellis_rdist_saved *r)
 {
     volatile struct gic_rdist_sgi_ppi_map *g = gic_rdist_sgi_ppi_map[cpu];
     g->icenabler0 = 0xffffffffu;
+    g->icactiver0 = 0xffffffffu;
     g->igroupr0 = r->group, g->icfgr0 = r->config[0], g->icfgr1 = r->config[1];
     for (unsigned k = 0; k < 8; ++k) g->ipriorityrn[k] = r->priority[k];
     ELLIS_DSB();
+    if (r->active) g->isactiver0 = r->active;
     g->isenabler0 = r->enable;
     ELLIS_DSB();
 }
@@ -356,22 +359,36 @@ void ellisParkLocal(void)
     uint64_t *ctx = ellis_park_ctx[cpu];
     ellis_timers_read(ellis_park_timers[cpu]);
     ellis_rdist_save(cpu, &ellis_park_rdist[cpu]);
+    // Quiesce local timers and redistributor before PSCI CPU_OFF.
+    uint64_t masked[4];
+    for (unsigned i = 0; i < 4; ++i) masked[i] = ellis_park_timers[cpu][i];
+    masked[0] |= 2;
+    masked[1] |= 2;
+    ellis_timers_write(masked);
+    volatile struct gic_rdist_sgi_ppi_map *g = gic_rdist_sgi_ppi_map[cpu];
+    g->icenabler0 = 0xffffffffu;
+    g->icpendr0 = 0xffffffffu;
+    g->icactiver0 = 0xffffffffu;
+    ELLIS_DSB();
     ctx[ELLIS_CTX_RESUMED] = 0;
     ctx[ELLIS_CTX_RESUME_VA] = ELLIS_PTR(moto_power_resume_el1);
     ctx[ELLIS_CTX_SELF_VA] = ELLIS_PTR(ctx);
     ctx[ELLIS_CTX_CRUMBS_VA] = ELLIS_PTR(ellis_park_scratch[cpu]);
     ctx[ELLIS_CTX_RESET_AT] = 0;
     ellis_crumb_word(16 + (cpu & 7), 0x10000u | (uint32_t)cpu);
-    // The caller goes on from here, and waits for this core to be OFF.
+    // The caller goes on from here and waits on AFFINITY_INFO for this core.
     node->ipi = 0;
     ipi_wait();
-    moto_power_suspend(ELLIS_PSCI_CPU_OFF, 0, ctx, ellis_kernel_pa(ctx), ellis_kernel_pa(moto_power_resume_core));
-    // Back through CPU_ON (ctx[RESUMED] is 1), or CPU_OFF refused.
+    // On CPU_OFF this does not return until the caller's CPU_ON resumes the
+    // core at moto_power_resume_core, which returns here with r = 0 and
+    // ctx[ELLIS_CTX_RESUMED] = 1.
+    unsigned long r = moto_power_suspend(ELLIS_PSCI_CPU_OFF, 0, ctx, ellis_kernel_pa(ctx), 0);
     ellis_rdist_restore(cpu, &ellis_park_rdist[cpu]);
     ellis_timers_write(ellis_park_timers[cpu]);
     __atomic_store_n(&ellis_park_state[cpu], ctx[ELLIS_CTX_RESUMED] ? ELLIS_PARK_BACK : ELLIS_PARK_OFF_REFUSED,
                      __ATOMIC_RELEASE);
-    ellis_crumb_word(16 + (cpu & 7), (ctx[ELLIS_CTX_RESUMED] ? 0x20000u : 0x30000u) | (uint32_t)cpu);
+    ellis_crumb_word(16 + (cpu & 7),
+                     ((ctx[ELLIS_CTX_RESUMED] ? 0x20000u : 0x30000u) | ((uint32_t)r & 0xffffu)));
 }
 
 static unsigned ellis_psci(unsigned fid, unsigned a, unsigned b, unsigned c)
@@ -385,7 +402,7 @@ static unsigned ellis_psci(unsigned fid, unsigned a, unsigned b, unsigned c)
 #define ELLIS_TICKS_MS 13000u
 #endif
 
-// CPU_ON of every parked core, and each waited for (a second at most).
+// Every parked core back with PSCI CPU_ON, waiting up to a second for each.
 static void ellis_unpark(unsigned reply[4])
 {
     word_t back = 0;
@@ -393,16 +410,10 @@ static void ellis_unpark(unsigned reply[4])
     ellis_crumb_word(11, 0x554e0001u); // "UN", step 1: CPU_ON
     for (word_t i = 0; i < ksNumCPUs; ++i) {
         if (!(ellis_parked & BIT(i))) continue;
-        __atomic_store_n(&ellis_park_state[i], ELLIS_PARK_ASKED, __ATOMIC_RELEASE);
-        ELLIS_DSB();
         unsigned r = ellis_psci(ELLIS_PSCI_CPU_ON, (unsigned)ellis_park_mpidr[i],
                                 (unsigned)ellis_kernel_pa(moto_power_resume_core), (unsigned)ellis_kernel_pa(ellis_park_ctx[i]));
         answers |= ((0u - r) & 0xfu) << (4 * (i & 7));
-    }
-    ellis_crumb_word(9, answers);
-    ellis_crumb_word(11, 0x554e0002u); // step 2: waiting for them
-    for (word_t i = 0; i < ksNumCPUs; ++i) {
-        if (!(ellis_parked & BIT(i))) continue;
+        if (r != 0) continue;
         uint64_t start = ellis_counter();
         while (__atomic_load_n(&ellis_park_state[i], __ATOMIC_ACQUIRE) != ELLIS_PARK_BACK &&
                ellis_counter() - start < 1000ull * ELLIS_TICKS_MS) {
@@ -411,6 +422,7 @@ static void ellis_unpark(unsigned reply[4])
         states |= (__atomic_load_n(&ellis_park_state[i], __ATOMIC_ACQUIRE) & 0xfu) << (4 * (i & 7));
         affinity |= (ellis_psci(ELLIS_PSCI_AFFINITY_INFO, (unsigned)ellis_park_mpidr[i], 0, 0) & 0xfu) << (4 * (i & 7));
     }
+    ellis_crumb_word(9, answers);
     ellis_crumb_word(10, (uint32_t)back | (uint32_t)(ellis_parked & ~back) << 8);
     ellis_crumb_word(12, states);
     ellis_crumb_word(13, affinity);
@@ -421,10 +433,8 @@ static void ellis_unpark(unsigned reply[4])
     reply[ELLIS_PARK_REPLY_PARKED] = (unsigned)ellis_parked;
 }
 
-// Every other core off, or none: a core that did not park leaves the
-// others unparked again. reply[] as power.h's ELLIS_PARK_REPLY_*; a core that
-// gave no answer within a second is stuck and lost (it may still turn off).
-// None is asked once a core is lost: the remote call would wait for it.
+// Every other core off at once, then power down each dead core (and any
+// emptied cluster) via MediaTek's hotplug SiP calls as Linux's mtk_cpuhp does.
 static bool_t ellis_park(unsigned reply[4])
 {
     word_t self = getCurrentCPUIndex(), mask = 0, busy = 0, stuck = 0, silent = 0;
@@ -440,28 +450,43 @@ static bool_t ellis_park(unsigned reply[4])
         __atomic_store_n(&ellis_park_state[i], ELLIS_PARK_ASKED, __ATOMIC_RELEASE);
     }
     if (mask) doRemoteMaskOp(IpiRemoteCall_EllisPark, 0, 0, 0, mask);
+    unsigned cluster_online[4] = {0, 0, 0, 0};
+    unsigned cluster_parked[4] = {0, 0, 0, 0};
+    unsigned self_cluster = (unsigned)((ellis_mpidr() >> 8) & 0xffu);
+    if (self_cluster < 4) cluster_online[self_cluster]++;
     for (word_t i = 0; i < ksNumCPUs; ++i) {
         if (!(mask & BIT(i))) continue;
+        unsigned c = (unsigned)((ellis_park_mpidr[i] >> 8) & 0xffu);
         uint64_t start = ellis_counter();
         for (;;) {
             unsigned state = __atomic_load_n(&ellis_park_state[i], __ATOMIC_ACQUIRE);
             if (state == ELLIS_PARK_DECLINED) {
                 busy |= BIT(i);
+                if (c < 4) cluster_online[c]++;
                 break;
             }
             if (state == ELLIS_PARK_OFF_REFUSED) {
                 stuck |= BIT(i);
+                if (c < 4) cluster_online[c]++;
                 break;
             }
             if (ellis_psci(ELLIS_PSCI_AFFINITY_INFO, (unsigned)ellis_park_mpidr[i], 0, 0) == 1) {
+                ellis_psci(ELLIS_SIP_POWER_DOWN_CORE, (unsigned)i, 0, 0);
                 ellis_parked |= BIT(i);
+                if (c < 4) cluster_parked[c]++;
                 break;
             }
-            if (ellis_counter() - start > 1000ull * ELLIS_TICKS_MS) {
+            if (ellis_counter() - start >= 1000ull * ELLIS_TICKS_MS) {
                 stuck |= BIT(i);
                 silent |= BIT(i);
+                if (c < 4) cluster_online[c]++;
                 break;
             }
+        }
+    }
+    for (unsigned c = 0; c < 4; ++c) {
+        if (cluster_parked[c] && !cluster_online[c]) {
+            ellis_psci(ELLIS_SIP_POWER_DOWN_CLUSTER, c, 0, 0);
         }
     }
     ellis_crumb_word(8, (uint32_t)ellis_parked | (uint32_t)busy << 8 | (uint32_t)stuck << 16);
