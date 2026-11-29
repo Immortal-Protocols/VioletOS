@@ -79,6 +79,10 @@ extern const u8 initfs_cpio[], initfs_cpio_end[];
 extern const u8 vrk_blob[], vrk_blob_end[];
 extern const u8 touch_fw_blob[], touch_fw_blob_end[];
 extern const u8 modem_blob[], modem_blob_end[];
+#ifdef FOGONA_WLAN_LOADER
+#include "memory.h"
+int fg_wlan_prepare(u8 *fdt, void (*log_value)(const char *, u64));
+#endif
 void fogona_modem_boot(const u8 *image, u64 size, void (*log_value)(const char *, u64));
 
 
@@ -516,11 +520,23 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     logx("loader: image     ", img0);
     logx("loader: image_end ", img1);
 
+#ifdef FOGONA_WLAN_LOADER
+    volatile struct FgWlanHandoff *wlan = (void *)(uintptr_t)FG_WLAN_HANDOFF;
+    wlan->ready = wlan->stage = wlan->detail = 0;
+    wlan->last_event[0] = 0;
+#endif
     fogona_probe_touch_spi();
     if (fdt >= img0 && fdt < img1) {
         logx("modem: boot image overlaps FDT ", fdt);
     } else {
+#ifdef FOGONA_WLAN_LOADER
+        if (img0 == 0x40000000ul && fg_wlan_prepare((u8 *)fdt, logx))
+            fogona_modem_boot(modem_blob, modem_blob_end - modem_blob, logx);
+        else
+            log("wlan: loader preparation failed\n");
+#else
         fogona_modem_boot(modem_blob, modem_blob_end - modem_blob, logx);
+#endif
     }
 
     /* Clear live MDSS framebuffer (720x1600 BGRA8888) with a visible Violet boot banner. */

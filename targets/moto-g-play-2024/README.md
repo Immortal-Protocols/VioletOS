@@ -187,9 +187,12 @@ an image rebuilt from the checked-in probe using the existing VioletOS
 station parser and hostap supplicant.
 
 The standalone probe exercises the hardware before the seL4 Radio service
-owns it. The daily-boot driver still needs the modem services, WLAN DMA and
-copy engines mapped into Radio, with Settings and the IP service using the
-standard Radio interface. [Fogona WLAN probe](../../spikes/fogona-wlan/README.md)
+owns it. The seL4 build with WLAN firmware adds the Settings scan and WPA2
+join path. The loader snapshots modem EFS, authenticates the modem firmware,
+and installs the WLAN DMA mapping. The Radio process serves the modem and
+drives the WLAN queues, and reports a connection after lwIP acquires a DHCP
+lease. This path requires WPA2-Personal with CCMP and without mandatory
+management frame protection. [Fogona WLAN probe](../../spikes/fogona-wlan/README.md)
 
 To stage these files for native radio development, run the extractor against
 the same local RETUS ZIP used for touch. It checks the factory radio image
@@ -207,11 +210,19 @@ python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-wlan --timeout
     --wlan-firmware build/moto-fogona/wlan-firmware.tar
 ```
 
-Use `fastboot boot build/sel4/fogona-wlan/boot.img` and collect the loader log
-with `fogona-host log`. The last modem line identifies the PAS or GLINK
-stage reached. The loader currently includes PAS and GLINK discovery. The
-later firmware and DMA milestones were measured with standalone, temporary
-probes, including WPA2 and DHCP.
+Use `fastboot boot build/sel4/fogona-wlan/boot.img` and collect loader and
+Radio status with `fogona-host all`. Check the reported device before
+booting when multiple handsets are connected. `wifi_stage` reports Radio
+startup (1), GLINK connected (2), scan complete (3), joining (4), WPA2
+authorized (5), and a DHCP lease (6). The later firmware and DMA milestones
+have been measured with standalone probes. The full Settings path still
+needs handset verification.
+
+The first seL4 WLAN trial reached Home, brought up GLINK and received the
+first scan-frequency event. The USB interface stopped responding before
+the trial rebooted. Timed WLAN builds now arm the independent AP watchdog,
+and RF scanning starts when Settings or the saved-network connector requests
+a scan.
 
 ## Boot slots and handset acceptance
 

@@ -1,0 +1,50 @@
+#pragma once
+
+/* Physical addresses, mapped identically within the Radio process where
+ * applicable. SMMU programming and secure assignments stay in the loader. */
+#define FG_WLAN_SMEM           0x46000000u
+#define FG_WLAN_LOCK           0x00343000u
+#define FG_WLAN_RPM            0x045f0000u
+#define FG_WLAN_DOORBELL       0x0f111000u
+#define FG_WLAN_CE             0x0ca40000u
+#define FG_WLAN_RMTFS          0xc5c01000u
+#define FG_WLAN_RMTFS_BYTES    0x200000u
+#define FG_WLAN_DMA            0xc6600000u
+#define FG_WLAN_HANDOFF        0xc6802000u
+#define FG_WLAN_EFS            0xc6a00000u
+#define FG_WLAN_FS_BYTES       0x280000u
+#define FG_WLAN_FSC_BYTES      0x20000u
+#define FG_WLAN_EFS_BYTES      (2 * FG_WLAN_FS_BYTES + FG_WLAN_FSC_BYTES)
+#define FG_WLAN_FIRMWARE       0xc7000000u
+#define FG_WLAN_FW_BYTES       0x800000u
+#define FG_WLAN_READY          0x574c414eu
+
+#ifndef __ASSEMBLER__
+#include <stdint.h>
+
+struct FgWlanBlob {
+    uint32_t offset, size;
+};
+
+enum { FG_WLAN_FSG, FG_WLAN_DSP, FG_WLAN_BOARD, FG_WLAN_REGDB, FG_WLAN_BLOBS };
+
+struct FgWlanHandoff {
+    uint32_t ready, stage, detail;
+    struct FgWlanBlob blobs[FG_WLAN_BLOBS];
+    uint32_t efs_bytes[3];
+    uint8_t seed[64];
+    char last_event[64];
+};
+
+static inline const uint8_t *fg_wlan_blob(unsigned id)
+{
+    const struct FgWlanHandoff *handoff = (void *)(uintptr_t)FG_WLAN_HANDOFF;
+    return (const uint8_t *)(uintptr_t)(FG_WLAN_FIRMWARE + handoff->blobs[id].offset);
+}
+
+static inline unsigned fg_wlan_blob_size(unsigned id)
+{
+    const struct FgWlanHandoff *handoff = (void *)(uintptr_t)FG_WLAN_HANDOFF;
+    return handoff->blobs[id].size;
+}
+#endif

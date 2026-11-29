@@ -1,4 +1,7 @@
 #pragma once
+#ifdef FOGONA_WLAN_LOADER
+#include "wlan/memory.h"
+#endif
 /* Moto G Play 2024 (fogona / Qualcomm SM6225) board wiring and live EL0 DWC3 USB
  * diagnostics for the VioletOS AArch64 supervisor.
  *
@@ -47,7 +50,10 @@ enum {
   FG_VA_FB_TOP      = 0x0e030000u,
 };
 
-static seL4_CPtr fg_modem_toc, fg_fb_first;
+#ifndef FOGONA_WLAN_LOADER
+static seL4_CPtr fg_modem_toc;
+#endif
+static seL4_CPtr fg_fb_first;
 static unsigned fg_fb_count, fg_fb_step;
 static volatile unsigned fg_fb_top_mapped;
 
@@ -124,6 +130,13 @@ struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
 
 static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
 static volatile unsigned fg_wire_stage, fg_tk_ticks, fg_started_mask;
+#ifdef FOGONA_WLAN_LOADER
+static volatile const struct FgWlanHandoff *fg_wlan_status;
+#if VIOLET_FOGONA_TIMEOUT_SEC > 0
+static volatile unsigned *fg_wlan_trial_watchdog;
+static unsigned long long fg_wlan_trial_pet;
+#endif
+#endif
 static seL4_CPtr fg_usb_thread;
 static char fg_usb_stack[4096] __attribute__((aligned(16)));
 static unsigned long fg_pa_evt, fg_pa_ep0;
@@ -245,6 +258,20 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   p = fg_append_kv(dst, p, cap, "open_fault1  ", open_fault[1]);
   p = fg_append_kv(dst, p, cap, "open_fault2  ", open_fault[2]);
   p = fg_append_kv(dst, p, cap, "open_fault3  ", open_fault[3]);
+#ifdef FOGONA_WLAN_LOADER
+  if (fg_wlan_status) {
+    p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
+    p = fg_append_kv(dst, p, cap, "wifi_stage   ", fg_wlan_status->stage);
+    p = fg_append_kv(dst, p, cap, "wifi_detail  ", fg_wlan_status->detail);
+    p = fg_append_str(dst, p, cap, "wifi_event    ");
+    for (unsigned i = 0; i < sizeof(fg_wlan_status->last_event) && p < cap; i++) {
+      unsigned char c = fg_wlan_status->last_event[i];
+      if (!c) break;
+      dst[p++] = c;
+    }
+    if (p < cap) dst[p++] = '\n';
+  }
+#endif
   if (fg_touch_mbox_mapped) {
     volatile unsigned *tm = (volatile unsigned *)(FG_VA_TOUCH_MBOX + 0x40ul);
     p = fg_append_kv(dst, p, cap, "touch_fwid   ", tm[0]);
@@ -477,7 +504,14 @@ void fogona_usb_tick(void) {
   if (fg_boot_start) {
     unsigned long long hz = vm_counter_frequency();
     if (!hz) hz = 19200000ull;
-    if (vm_counter() - fg_boot_start > (unsigned long long)VIOLET_FOGONA_TIMEOUT_SEC * hz) {
+    unsigned long long now = vm_counter();
+#ifdef FOGONA_WLAN_LOADER
+    if (fg_wlan_trial_pet && now - fg_wlan_trial_pet >= hz) {
+      fg_wlan_trial_watchdog[1] = 1;
+      fg_wlan_trial_pet = now;
+    }
+#endif
+    if (now - fg_boot_start > (unsigned long long)VIOLET_FOGONA_TIMEOUT_SEC * hz) {
       fg_do_reset(1);
     }
   }
@@ -508,6 +542,34 @@ void fogona_on_stop(void) {
 }
 
 /* --- Supervisor wiring hooks ---------------------------------------------- */
+#ifdef FOGONA_WLAN_LOADER
+/* Keep the windows in the bootstrap task until Radio's VSpace exists. */
+static struct {
+  unsigned pa, count, bits;
+  seL4_CPtr first;
+  seL4_CapRights_t rights;
+} fg_radio_windows[48];
+static unsigned fg_radio_count;
+
+static void fg_radio_window(unsigned pa, unsigned bytes, seL4_CapRights_t rights) {
+  mapping = &bootstrap;
+  while (bytes) {
+    unsigned bits = 21;
+    while ((1u << bits) > bytes || (pa & ((1u << bits) - 1))) --bits;
+    if (fg_radio_count == sizeof(fg_radio_windows) / sizeof(fg_radio_windows[0])) stop();
+    map_device_rights(pa, pa, bits, rights);
+    unsigned i = fg_radio_count++;
+    fg_radio_windows[i].pa = pa;
+    fg_radio_windows[i].first = WINDOW_FIRST;
+    fg_radio_windows[i].count = WINDOW_COUNT;
+    fg_radio_windows[i].bits = window_bits;
+    fg_radio_windows[i].rights = rights;
+    pa += 1u << bits;
+    bytes -= 1u << bits;
+  }
+}
+#endif
+
 static void fogona_wire_devices(void) {
   fg_usb_ready = 0;
   fg_log_mapped = 0;
@@ -516,9 +578,13 @@ static void fogona_wire_devices(void) {
   fg_fb_top_mapped = 0;
   fg_wire_stage = 1;
 
+#ifdef FOGONA_WLAN_LOADER
+  fg_radio_window(FG_WLAN_SMEM, 0x200000u, seL4_AllRights);
+#else
   /* The last page of Qualcomm SMEM holds its immutable partition table. */
   device(0, 0x461ff000u, 0x0e040000u, 12);
   fg_modem_toc = WINDOW_FIRST;
+#endif
 
   /* 0. Map first 64 KiB of framebuffer (0x5c000000) early for visual stage blocks. */
   device(0, FG_PA_FB, FG_VA_FB_TOP, 16);
@@ -530,7 +596,14 @@ static void fogona_wire_devices(void) {
 
   /* 1. Low MMIO untyped [0x00000000, 0x0f200000), strictly ascending PA:
    *    TLMM GPIO80 -> QUPv3 SPI0 -> DWC3 -> QSCRATCH -> IMEM. */
+#ifdef FOGONA_WLAN_LOADER
+  fg_radio_window(FG_WLAN_LOCK, PAGE, seL4_AllRights);
+#endif
   for (unsigned i = 0; i < sizeof(fg_low_devices) / sizeof(*fg_low_devices); i++) {
+#ifdef FOGONA_WLAN_LOADER
+    if (fg_low_devices[i].pa == 0x04804000u)
+      fg_radio_window(FG_WLAN_RPM, 0x7000u, seL4_AllRights);
+#endif
     device(0, fg_low_devices[i].pa, 0x0c000000u + i * PAGE, 12);
     fg_low_devices[i].frame = WINDOW_FIRST;
     fg_low_devices[i].pieces = WINDOW_COUNT;
@@ -540,6 +613,13 @@ static void fogona_wire_devices(void) {
   device(0, FG_PA_DWC3_D000, FG_VA_DWC3_D000, 12);
   device(0, FG_PA_QSCRATCH,  FG_VA_QSCRATCH,  12);
   device(0, FG_PA_IMEM,      FG_VA_IMEM,      12);
+#ifdef FOGONA_WLAN_LOADER
+  fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
+#if VIOLET_FOGONA_TIMEOUT_SEC > 0
+  fg_wlan_trial_watchdog = device(0, 0x0f017000u, 0x0e060000u, 12);
+#endif
+  fg_radio_window(FG_WLAN_DOORBELL, PAGE, seL4_AllRights);
+#endif
 
   /* Allocate 2 uncached RAM pages for DWC3 DMA and start USB immediately! */
   seL4_CPtr p_evt = create(ram, seL4_ARM_SmallPageObject);
@@ -566,6 +646,10 @@ static void fogona_wire_devices(void) {
     fg_ram_devices[i].frame = WINDOW_FIRST;
     fg_ram_devices[i].pieces = WINDOW_COUNT;
     fg_ram_devices[i].piece_bits = window_bits;
+#ifdef FOGONA_WLAN_LOADER
+    if (fg_ram_devices[i].id == OPEN_RT && fg_ram_devices[i].va == 0x09400000u)
+      ((volatile unsigned *)0x0c0f0000u)[5] = 0xd0000u;
+#endif
     if (bits == 16)
       for (unsigned k = 0; k < fg_ram_devices[i].pieces; k++)
         check(seL4_ARM_Page_Unmap(fg_ram_devices[i].frame + k));
@@ -586,6 +670,19 @@ static void fogona_wire_devices(void) {
   if (volume_bank && parse(local_catalog, 1 << 20))
     source = 3;
   fg_wire_stage = 3;
+#ifdef FOGONA_WLAN_LOADER
+  fg_radio_window(FG_WLAN_RMTFS, FG_WLAN_RMTFS_BYTES, seL4_AllRights);
+  fg_radio_window(FG_WLAN_DMA, 0x200000u, seL4_AllRights);
+  fg_radio_window(FG_WLAN_HANDOFF, PAGE, seL4_AllRights);
+  seL4_CPtr handoff_copy = next_slot++;
+  check(seL4_CNode_Copy(seL4_CapInitThreadCNode, handoff_copy, SEL4_DEPTH,
+                        seL4_CapInitThreadCNode, WINDOW_FIRST, SEL4_DEPTH, seL4_CanRead));
+  check(seL4_ARM_Page_Map(handoff_copy, bootstrap.pd, 0x0e050000u, seL4_CanRead,
+                          seL4_ARM_ExecuteNever));
+  fg_wlan_status = (const void *)0x0e050000u;
+  fg_radio_window(FG_WLAN_EFS, FG_WLAN_EFS_BYTES, seL4_AllRights);
+  fg_radio_window(FG_WLAN_FIRMWARE, FG_WLAN_FW_BYTES, seL4_CanRead);
+#endif
   fg_bar(2, 0xff38df82u);
 }
 
@@ -595,9 +692,22 @@ static void fogona_map_devices(void) {
                         seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0x84000008u));
   fg_wire_stage = 4;
   fg_bar(3, 0xff38df82u);
+#ifndef FOGONA_WLAN_LOADER
   check(seL4_ARM_Page_Unmap(fg_modem_toc));
   check(seL4_ARM_Page_Map(fg_modem_toc, procs[RADIO].task.pd, 0x09000000u,
                           seL4_CanRead, seL4_ARM_ExecuteNever));
+#endif
+#ifdef FOGONA_WLAN_LOADER
+  for (unsigned i = 0; i < fg_radio_count; ++i) {
+    for (unsigned j = 0; j < fg_radio_windows[i].count; ++j) {
+      seL4_CPtr frame = fg_radio_windows[i].first + j;
+      unsigned address = fg_radio_windows[i].pa + (j << fg_radio_windows[i].bits);
+      check(seL4_ARM_Page_Unmap(frame));
+      check(seL4_ARM_Page_Map(frame, procs[RADIO].task.pd, address,
+                              fg_radio_windows[i].rights, seL4_ARM_ExecuteNever));
+    }
+  }
+#endif
   /* Map each peripheral into the service that owns it. */
   for (unsigned i = 0; i < sizeof(fg_low_devices) / sizeof(*fg_low_devices); i++) {
     struct device_page d = fg_low_devices[i];
@@ -623,6 +733,18 @@ static void fogona_map_devices(void) {
       check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),
                               rights, attrs));
     }
+#ifdef FOGONA_WLAN_LOADER
+    if (d.id == OPEN_RT && d.va >= 0x09400000u && d.va < 0x094d0000u) {
+      for (unsigned k = 0; k < d.pieces; ++k) {
+        seL4_CPtr copy = next_slot++;
+        check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                              seL4_CapInitThreadCNode, d.frame + k, SEL4_DEPTH, seL4_AllRights));
+        check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd,
+                                0x0b000000u + d.va - 0x09400000u + (k << d.piece_bits),
+                                seL4_AllRights, ram_attrs));
+      }
+    }
+#endif
     if (d.pa == FG_PA_OPEN_LOG) {
       seL4_CPtr copy = next_slot++;
       check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
@@ -701,6 +823,17 @@ static void fogona_display_map(void) {
 
 static void fogona_usb_start(void) {
   fg_boot_start = vm_counter();
+#if defined(FOGONA_WLAN_LOADER) && VIOLET_FOGONA_TIMEOUT_SEC > 0
+  /* A stalled WLAN bus can stop the CPU timer as well. Arm the independent
+     AP watchdog for timed boots and pet it from the trusted timer thread. */
+  if (!fg_wlan_trial_watchdog[2]) {
+    fg_wlan_trial_watchdog[1] = 1;
+    fg_wlan_trial_watchdog[4] = 8 * 32765;
+    fg_wlan_trial_watchdog[5] = 12 * 32765;
+    fg_wlan_trial_watchdog[2] = 1;
+    if (fg_wlan_trial_watchdog[2] & 1) fg_wlan_trial_pet = fg_boot_start;
+  }
+#endif
   fg_wire_stage = 10;
   fg_bar(8, 0xff38df82u);
 }

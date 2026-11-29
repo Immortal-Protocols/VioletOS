@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -225,6 +226,25 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
     os.environ["VIOLET_FIRMWARE_RS"] = str(out / "firmware.rs")
     os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(REPO / "system/package-manager/catalog_volume.rs")
 
+    wlan = HERE / "wlan"
+    radio_objects = []
+    if wlan_firmware is not None:
+        defines.append("-DFOGONA_WLAN_LOADER")
+        sys.path.insert(0, str(REPO / "targets/moto-g-pure"))
+        from build_supplicant import objects as supplicant_objects
+        from build_ip import objects as ip_objects
+        for source in ("modem_smem.c", "firmware_services.c", "radio_platform.c"):
+            obj = out / (source + ".o")
+            run(common + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
+                          "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
+                          "-I", wlan, "-c", wlan / source, "-o", obj])
+            radio_objects.append(obj)
+        radio_objects.extend(supplicant_objects(REPO, out, common))
+        radio_objects.extend(ip_objects(REPO, out, common))
+        sys.path.insert(0, str(REPO / "services/radio"))
+        from build_tls import build as radio_tls
+        radio_objects.extend(radio_tls(REPO, out, common))
+
     shims = []
     for source in [
         HERE / "poweroff.c",
@@ -244,7 +264,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
         REPO, out, cc, common, incs, rustc, shims,
         storage_backend=HERE / "storage.rs", target="qemu",
         touch_backend=HERE / "touch.rs", power_backend=HERE / "power.rs",
-        radio_backend=HERE / "radio.rs",
+        radio_backend=HERE / "radio.rs", radio_objects=radio_objects,
     )
 
     # 2. Build the Supervisor root task with built-in catalog and Fogona board wiring.
@@ -323,6 +343,28 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
         modem_blob = out / "modem.bin"
         modem.pack(wlan_firmware, modem_blob)
         modem_inc = f'modem_blob: .incbin "{modem_blob}"\nmodem_blob_end:\n'
+        with tarfile.open(wlan_firmware) as archive:
+            for symbol, name, size, digest in (
+                ("rfs_fsg_blob", "modem_fsg", 89000,
+                 "4446010d0523c15434071da3f47c74c816e464e23e910490f506da81fa10de4f"),
+                ("wlan_dsp_blob", "wlanmdsp.mbn", 3820116,
+                 "8b0c00b5c14725c8a51f737dc0bdbdae221b4ab040baf12f2d9f0ba275a7910e"),
+                ("wlan_board_blob", "bdwlan_fogona_epa.bin", 26328,
+                 "411677bd19a34eb9baba36ee5a70ac4b2192cad422defeb912bfae5422c87b8d"),
+                ("wlan_regdb_blob", "regdb.bin", 19348,
+                 "cb0eb41653dea5dd3766bc6766e666dfd3c15653ab596b8a5324056b36327b8e"),
+            ):
+                member = archive.getmember(name)
+                if not member.isfile() or member.size != size:
+                    raise SystemExit(f"Invalid Fogona firmware member {name}")
+                blob = out / name
+                with archive.extractfile(member) as source:
+                    content = source.read()
+                if hashlib.sha256(content).hexdigest() != digest:
+                    raise SystemExit(f"Unexpected Fogona RETUS firmware digest for {name}")
+                blob.write_bytes(content)
+                modem_inc += (f'.balign 16\n.global {symbol},{symbol}_end\n'
+                              f'{symbol}: .incbin "{blob}"\n{symbol}_end:\n')
     (out / "loader-payload.S").write_text(
         '.section .payload,"a"\n'
         '.balign 16\n.global kernel_elf,kernel_elf_end\n'
@@ -344,14 +386,24 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
         f"-DROOT_PA={ROOT_PA:#x}ul", f"-DROOT_BYTES={ROOT_BYTES:#x}ul", f"-DROOT_ENTRY={root_entry:#x}ul",
     ]
+    if wlan_firmware is not None:
+        loader_flags += ["-DFOGONA_WLAN_LOADER", "-I", wlan]
     run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
     run(loader_flags + ["-c", HERE / "loader/loader.c", "-o", "loader-main.o"])
-    run(loader_flags + ["-c", HERE / "loader/modem.c", "-o", "loader-modem.o"])
-    run(loader_flags + ["-c", HERE / "loader/modem_smem.c", "-o", "loader-modem-smem.o"])
+    loader_objects = ["loader-modem.o", "loader-modem-smem.o"]
+    if wlan_firmware is not None:
+        run(loader_flags + ["-c", wlan / "modem_boot.c", "-o", "loader-modem.o"])
+        run(loader_flags + ["-c", wlan / "bootstrap.c", "-o", "loader-wlan.o"])
+        run(loader_flags + ["-c", loader_dir / "strings.c", "-o", "loader-strings.o"])
+        loader_objects = ["loader-modem.o", "loader-wlan.o", "loader-strings.o"]
+    else:
+        run(loader_flags + ["-c", HERE / "loader/modem.c", "-o", "loader-modem.o"])
+        run(loader_flags + ["-c", HERE / "loader/modem_smem.c", "-o", "loader-modem-smem.o"])
     run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
     run([
         ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
-        "loader-head.o", "loader-main.o", "loader-modem.o", "loader-modem-smem.o", "loader-payload.o", "-o", "loader.elf",
+        *(["--defsym=fogona_loader_base=0x40000000"] if wlan_firmware is not None else []),
+        "loader-head.o", "loader-main.o", *loader_objects, "loader-payload.o", "-o", "loader.elf",
     ])
     run([objcopy, "-O", "binary", "loader.elf", "Image"])
     image_bytes = (out / "Image").read_bytes()

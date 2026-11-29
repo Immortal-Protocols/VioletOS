@@ -70,9 +70,9 @@ def package_abi(identity, arch="aarch32"):
 
 
 def radio_abi(revision, arch="aarch32"):
-    """Radio's private-RAM ABIs (3: 128 KiB, 4: 192 KiB; supervisor.c), for `arch`."""
-    if revision not in (3, 4):
-        raise ValueError("Radio's ABI is 3 or 4")
+    """Radio's private-RAM ABIs, as mapped by the matching supervisor."""
+    if revision not in (3, 4, 5):
+        raise ValueError("Radio's ABI is 3, 4 or 5")
     return revision | ARCH_ABI[arch]
 
 
@@ -109,7 +109,9 @@ def inspect(blob, keys=None, target=None, arch=None):
         raise ValueError(f"unsupported package or ABI: built for {other}, not {arch}")
     if (
         magic != b"VPK2"
-        or (abi != package_abi(identity, arch) and (identity, abi) not in ((7, radio_abi(3, arch)), (7, radio_abi(4, arch))))
+        or (abi != package_abi(identity, arch)
+            and not (identity == 7 and abi in (radio_abi(3, arch), radio_abi(4, arch)))
+            and not (identity == 7 and arch == "aarch64" and abi == radio_abi(5, arch)))
         or not (1 <= identity <= 8 or 10 <= identity <= 14 or identity in (21, 22, 24, 25, 26, 27)
                 # The network bridge (services/net), the Bluetooth service
                 # (services/bluetooth) and the file bridge (services/files) are

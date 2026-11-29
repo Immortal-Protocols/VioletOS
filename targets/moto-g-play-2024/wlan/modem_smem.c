@@ -3,6 +3,7 @@ void live_usb_poll(void);
  * allocations stay in the AP/modem partition selected by firmware.
  */
 #include <stdint.h>
+#include "memory.h"
 
 #define SMEM_BASE 0x46000000ul
 #define SMEM_TOC 0x1ff000u
@@ -423,8 +424,15 @@ static enum WlfwStage wlfw_stage;
 static unsigned wlfw_txn, wlfw_segment, wlfw_seen_msa;
 static unsigned wlfw_file; /* Motorola's daemon sends regulatory data before board data. */
 static unsigned wlfw_board_id=0xff; /* Motorola ICNSS default when CAP omits board-info. */
+#ifdef FOGONA_RADIO
+#define wlan_board_blob fg_wlan_blob(FG_WLAN_BOARD)
+#define wlan_board_blob_end (wlan_board_blob + fg_wlan_blob_size(FG_WLAN_BOARD))
+#define wlan_regdb_blob fg_wlan_blob(FG_WLAN_REGDB)
+#define wlan_regdb_blob_end (wlan_regdb_blob + fg_wlan_blob_size(FG_WLAN_REGDB))
+#else
 extern __attribute__((visibility("hidden"))) const uint8_t wlan_board_blob[], wlan_board_blob_end[];
 extern __attribute__((visibility("hidden"))) const uint8_t wlan_regdb_blob[], wlan_regdb_blob_end[];
+#endif
 extern int wlfw_map_region(unsigned base, unsigned size, unsigned secure,
                            void (*log_value)(const char *, unsigned long));
 
@@ -512,6 +520,7 @@ extern int wlan_ce_grant(void (*log_value)(const char *, unsigned long));
 
 static void dma_write(unsigned long address, unsigned value) { *word(address)=value; fence(); }
 
+#ifndef FOGONA_RADIO
 static void wlan_word64(unsigned long address, unsigned long value)
 {
     *(volatile unsigned long *)address=value;
@@ -520,110 +529,15 @@ static void wlan_word64(unsigned long address, unsigned long value)
 
 static unsigned wlan_context_base;
 
-static int wlan_dma_context(void (*log_value)(const char *, unsigned long))
-{
-    unsigned id0=*word(WLAN_SMMU+0x20), id1=*word(WLAN_SMMU+0x24), control=*word(WLAN_SMMU);
-    if (id0 != 0x4c017e32 || id1 != 0x50000030 || !(control&1024) || (control&9)) {
-        log_value("wlan DMA: incompatible SMMU control ", control);
-        return 0;
-    }
-    unsigned slot=50;
-    unsigned long used=0;
-    for (unsigned i=0; i<50; ++i) {
-        unsigned match=*word(WLAN_SMMU+0x800+4*i);
-        unsigned route=*word(WLAN_SMMU+0xc00+4*i);
-        if (!(match&0x80000000u)) {
-            if (slot==50) slot=i;
-            continue;
-        }
-        unsigned id=match&0x7fff, mask=(match>>16)&0x7fff;
-        if (!((id^0x1a0)&~mask) || !((id^0x1a1)&~mask)) {
-            log_value("wlan DMA: stream already assigned ", ((unsigned long)match<<32)|route);
-            return 0;
-        }
-        unsigned cb=route&255;
-        if (((route>>16)&3)==0 && cb<48) used |= 1ul<<cb;
-    }
-    if (slot==50) {
-        log_value("wlan DMA: no free stream entry ", slot);
-        return 0;
-    }
-    log_value("wlan DMA: existing SMMU contexts ", used);
-    unsigned context=48;
-    while (context) {
-        --context;
-        if (!(used&(1ul<<context)) && (*word(WLAN_SMMU+0x40000+context*4096)&1)==0) break;
-    }
-    if (!context) {
-        log_value("wlan DMA: no inactive SMMU context ", 0);
-        return 0;
-    }
-    log_value("wlan DMA: inactive SMMU context ", context);
-
-    /* Like the Android driver's DMA API, keep the CE buffer AP-owned.
-       The SMMU route restricts both WLAN stream IDs to this range. */
-    volatile unsigned long *l1=(volatile unsigned long *)WLAN_DMA_L1;
-    volatile unsigned long *l2=(volatile unsigned long *)WLAN_DMA_L2;
-    for (unsigned i=0; i<512; ++i) { l1[i]=0; l2[i]=0; }
-    l1[WLAN_DMA_IOVA>>30]=WLAN_DMA_L2 | 3;
-    l2[(WLAN_DMA_IOVA>>21)&511]=WLAN_DMA_PA | (1ul<<6) | (3ul<<8) | (1ul<<10) | (1ul<<53) | (1ul<<54) | 1;
-    fence();
-
-    const unsigned cb = WLAN_SMMU+0x40000+context*4096;
-    const unsigned gr1 = WLAN_SMMU+4096;
-    dma_write(gr1+0x800+context*4,1); /* VA64 */
-    dma_write(gr1+context*4,0x1f300); /* Stage 1 translates, no stage-2 context. */
-    dma_write(cb+0x10,0x38010);       /* 16-bit ASID, 32-bit physical addresses. */
-    dma_write(cb+0x30,0x803020);      /* TTBR0 only, 4 KiB granule, 32-bit input. */
-    wlan_word64(cb+0x20,((0x100ul+context)<<48)|WLAN_DMA_L1);
-    wlan_word64(cb+0x28,0);
-    dma_write(cb+0x38,0x44);       /* Normal noncacheable DMA buffer. */
-    dma_write(cb+0x3c,0);
-    dma_write(cb,0x1027);         /* Translate, report faults. */
-    if (!(*word(cb)&1)) return 0;
-    unsigned actual_cbar=*word(gr1+context*4);
-    unsigned actual_cba2r=*word(gr1+0x800+context*4);
-    unsigned actual_tcr=*word(cb+0x30);
-    unsigned actual_tcr2=*word(cb+0x10);
-    unsigned long actual_ttbr=*(volatile const unsigned long *)(unsigned long)(cb+0x20);
-    log_value("wlan DMA: context type and width ", ((unsigned long)actual_cbar<<32)|actual_cba2r);
-    log_value("wlan DMA: TCR and TCR2 ", ((unsigned long)actual_tcr<<32)|actual_tcr2);
-    log_value("wlan DMA: TTBR0 ", actual_ttbr);
-    if ((actual_cbar&0x30000)!=0x10000 || !(actual_cba2r&1) || actual_tcr!=0x803020 ||
-        (actual_ttbr&0x0000fffffffff000ul)!=WLAN_DMA_L1) {
-        dma_write(cb,0);
-        return 0;
-    }
-    if (!(id0&(1u<<26))) {
-        const unsigned long expected[] = {WLAN_DMA_PA, 1};
-        for (unsigned i=0; i<2; ++i) {
-            wlan_word64(cb+0x800, WLAN_DMA_IOVA+i*WLAN_DMA_BYTES);
-            unsigned long stop=read_counter()+read_cntfrq()/10;
-            while ((*word(cb+0x8f0)&1) && read_counter()<stop) {}
-            unsigned long result=*(volatile const unsigned long *)(unsigned long)(cb+0x50);
-            log_value("wlan DMA: SMMU translation result ", result);
-            int valid = i ? (result&1)!=0 : (result&0x000000fffffff001ul)==expected[i];
-            if (!valid || (*word(cb+0x8f0)&1)) {
-                dma_write(cb,0);
-                return 0;
-            }
-        }
-    } else {
-        log_value("wlan DMA: nonsecure translation queries unavailable ",1);
-    }
-    dma_write(WLAN_SMMU+0xc00+slot*4,context);
-    dma_write(WLAN_SMMU+0x800+slot*4,0x800101a0);  /* IDs 0x1a0 and 0x1a1. */
-    if (*word(WLAN_SMMU+0x800+slot*4)!=0x800101a0) return 0;
-    wlan_context_base=cb;
-    log_value("wlan DMA: SMMU context ", context);
-    log_value("wlan DMA: SMMU stream entry ", slot);
-    return 1;
-}
+#include "wlan_dma.inc"
+#endif
 
 struct WlanCeSlot { unsigned long address; unsigned short bytes, flags; unsigned hash; };
 static unsigned ce_receive;
+#ifndef FOGONA_RADIO
 static unsigned long next_ce_report;
 static unsigned ce_reports;
+#endif
 
 static void wlan_config_rri(void)
 {
@@ -637,6 +551,7 @@ static void wlan_config_rri(void)
     }
 }
 
+#ifndef FOGONA_RADIO
 static void wlan_report_dma(void (*log_value)(const char *, unsigned long))
 {
     unsigned long now=read_counter();
@@ -653,6 +568,8 @@ static void wlan_report_dma(void (*log_value)(const char *, unsigned long))
         log_value("wlan DMA: CE misc interrupts ",*word(base+0x38));
     }
 }
+
+#endif
 
 static int wlan_ce_config_rx(unsigned index)
 {
@@ -676,10 +593,14 @@ static int wlan_ce_config_rx(unsigned index)
 static unsigned htc_tx_next[5], htc_state, wmi_endpoint, htt_endpoint;
 static unsigned extscan_available, extscan_done;
 static unsigned htc_credit, htt_version_sent, htt_version_seen, htt_rx_posted, wmi_chain_mask;
+static unsigned wmi_scan_id=0xa001;
+#ifdef FOGONA_RADIO
+static unsigned wlan_vdev_created, wlan_scan_requested, wlan_scan_failed, station_stopped;
+#endif
 static unsigned wmi_service_ready, wmi_init_sent, wmi_scan_stage, wmi_beacons, htt_beacons;
 static unsigned long wmi_scan_due;
 static unsigned wmi_abi[6], wmi_scan_stats_pending;
-#ifdef FOGONA_WPA
+#if defined(FOGONA_WPA) && !defined(FOGONA_RADIO)
 extern void pet_ap_watchdog(void);
 static unsigned station_watchdog;
 #endif
@@ -829,6 +750,9 @@ static int wlan_wmi_request_pdev_stats(void)
 
 static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long))
 {
+#ifdef FOGONA_RADIO
+    if (!wlan_scan_requested) return;
+#endif
     if (wmi_scan_stage<1 || wmi_scan_stage>3 || read_counter()<wmi_scan_due || !htt_aggregation_sent) return;
     static const unsigned channels[]={
         2412,2417,2422,2427,2432,2437,2442,2447,2452,2457,2462,
@@ -867,7 +791,7 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
         words[0]=0x3001;
         words[1]=(0x4du<<16)|sizeof(fields);
         count=2;
-        for (unsigned i=0;i<sizeof(fields)/sizeof(fields[0]);++i) words[count++]=fields[i];
+        for (unsigned i=0;i<sizeof(fields)/sizeof(fields[0]);++i) words[count++]=i<2?wmi_scan_id:fields[i];
         words[count++]=(0x10u<<16)|(4*count_channels);
         for (unsigned i=0;i<count_channels;++i) words[count++]=channels[i];
         words[count++]=0x13u<<16;
@@ -880,6 +804,9 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
     if (wlan_htc_send(wmi_endpoint,packet,count*4)) {
         log_value("wlan WMI: passive scan command sent ",words[0]);
         ++wmi_scan_stage;
+#ifdef FOGONA_RADIO
+        if (wmi_scan_stage == 3) wlan_vdev_created = 1;
+#endif
         wmi_scan_due=read_counter()+read_cntfrq()/10;
     }
 }
@@ -1040,6 +967,10 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                 }
             }
 #ifdef FOGONA_JOIN
+#ifdef FOGONA_RADIO
+            if (message == 0x5002 && tag == 41 && size >= 8 && !wlan_dma_load32(p + i + 4))
+                station_stopped = 1;
+#endif
             if (message==0x5001 && tag==40 && size>=16 && station_stage==JOIN_WAIT_VDEV) {
                 unsigned status=wlan_dma_load32(p+i+12);
                 log_value("wlan join: station start status ",status);
@@ -1047,6 +978,16 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
             }
 #endif
 #ifdef FOGONA_WPA
+#ifdef FOGONA_RADIO
+            if (message == 0x6001 && tag == 43 && size >= 12 && peer_authorized) {
+                unsigned mac = 0;
+                while (mac < 6 && p[i + 4 + mac] == station_bssid[mac]) ++mac;
+                if (mac == 6) {
+                    peer_authorized = 0;
+                    station_stage = JOIN_FAILED;
+                }
+            }
+#endif
             if (message==0x5003 && tag==42 && size>=24 && key_installed<key_head) {
                 unsigned result=wlan_dma_load32(p+i+20);
                 log_value("wlan WPA2: key install status ",result);
@@ -1082,7 +1023,7 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
             if (message==0x3001 && tag==36 && size>=24) {
                 unsigned kind=wlan_dma_load32(p+i), reason=wlan_dma_load32(p+i+4);
                 unsigned request=wlan_dma_load32(p+i+12), scan=wlan_dma_load32(p+i+16);
-                if (request==0xa001 && scan==0xa001) {
+                if (request==wmi_scan_id && scan==wmi_scan_id) {
                     log_value("wlan RF: scan event and reason ",((unsigned long)kind<<32)|reason);
                     if (kind==8) log_value("wlan RF: scanned frequency ",wlan_dma_load32(p+i+8));
                     if (kind&0x42) {
@@ -1091,6 +1032,9 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
 #endif
 #ifdef FOGONA_JOIN
                         if (kind==2 && !reason) station_scan_done=1;
+#ifdef FOGONA_RADIO
+                        else wlan_scan_failed=1;
+#endif
 #endif
                         log_value("wlan RF: beacon frames received ",wmi_beacons);
                         log_value("wlan RF: unique access points ",wmi_aps);
@@ -1110,7 +1054,10 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
 static void wlan_receive_once(void (*log_value)(const char *, unsigned long))
 {
     if (!ce_receive) return;
+
+#ifndef FOGONA_RADIO
     wlan_report_dma(log_value);
+#endif
     if (wmi_scan_stage && htt_endpoint && !htt_version_sent) {
         const uint8_t version[4]={0};
         htt_version_sent=wlan_htc_send(htt_endpoint,version,sizeof(version));
@@ -1164,6 +1111,7 @@ static void wlan_receive_once(void (*log_value)(const char *, unsigned long))
     }
 }
 
+#ifndef FOGONA_RADIO
 static void audit_wlan_bus(void (*log_value)(const char *, unsigned long))
 {
     enum { WLAN = 0x0c800000, CE = 0x0ca40000, SMMU = 0x0c600000 };
@@ -1189,6 +1137,8 @@ static void audit_wlan_bus(void (*log_value)(const char *, unsigned long))
     log_value("wlan bus: CE2 dst ring size ", *word(CE+0x2000+0x14));
 
 }
+
+#endif
 
 static unsigned wlfw_request(enum WlfwStage stage, uint8_t *out, unsigned txn)
 {
@@ -1341,11 +1291,16 @@ static void wlfw_receive(const uint8_t *in, unsigned bytes,
     if (opcode == 0x22) {
         log_value("modem: WLAN mission mode accepted ", 1);
         wlfw_stage = WLFW_MISSION;
+#ifndef FOGONA_RADIO
         if (arm_ap_watchdog()) {
             log_value("wlan bus: protected audit started ", 1);
             audit_wlan_bus(log_value);
             if (wlan_dma_context(log_value)) {
-                log_value("wlan DMA: initializing read index buffer ",1);
+#else
+        {
+            {
+#endif
+            log_value("wlan DMA: initializing read index buffer ",1);
                 wlan_config_rri();
                 log_value("wlan DMA: read index buffer ",*word(WLAN_CE_BASE+0xc004));
                 if (wlan_ce_config_tx(0) && wlan_ce_config_tx(3) && wlan_ce_config_tx(4) && wlan_ce_config_rx(1) && wlan_ce_config_rx(2)) {
@@ -1357,12 +1312,14 @@ static void wlfw_receive(const uint8_t *in, unsigned bytes,
                     log_value("wlan DMA: RX ring mask ",ce_receive);
                 }
             }
+#ifndef FOGONA_RADIO
 #ifdef FOGONA_WPA
             station_watchdog=1;
 #else
             disarm_ap_watchdog();
 #endif
             log_value("wlan bus: protected audit completed ", 1);
+#endif
         }
     }
     if (opcode == 0x26 && wlfw_stage < WLFW_READY) wlfw_stage = WLFW_WAIT_READY;
@@ -1451,6 +1408,7 @@ static int rfs_request(struct Item rx, unsigned start, unsigned frame_bytes,
 
 void live_reason_text(const volatile uint8_t *reason, unsigned bytes);
 
+#ifndef FOGONA_RADIO
 static void live_crash_reason(void)
 {
     static int reported;
@@ -1487,19 +1445,169 @@ static void live_crash_reason(void)
     }
 }
 
-static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct Item tx,
-                     unsigned remote, void (*log_value)(const char *, unsigned long))
+#endif
+
+struct Discovery {
+    volatile uint32_t *partition, *control;
+    struct Item tx;
+    struct RemoteIntents intents;
+    unsigned remote;
+    int said_hello, said_rfs, said_mem, said_tftp, wlan_listener, said_pdm, intent_requested;
+    int running;
+};
+
+static struct Discovery discovery;
+
+static int discover_once(void (*log_value)(const char *, unsigned long))
 {
+    volatile uint32_t *part = discovery.partition;
+    volatile uint32_t *ctrl = discovery.control;
+    struct Item tx = discovery.tx;
+    unsigned remote = discovery.remote;
     const uint32_t hello[] = {QRTR_HELLO,0,0,0,0};
     const uint32_t fs_ad[] = {QRTR_NEW_SERVER,14,1,1,14};
     const uint32_t mem_ad[] = {QRTR_NEW_SERVER,52,0x101,1,52};
     const uint32_t tftp_ad[] = {QRTR_NEW_SERVER,4096,1,1,4096};
     const unsigned ns=0xfffffffeu;
+    wlan_receive_once(log_value);
+    if (!discovery.said_hello) {
+        discovery.said_hello=qrtr_send(ctrl,tx,&discovery.intents,QRTR_HELLO,ns,ns,(const uint8_t *)hello,sizeof(hello));
+        if (discovery.said_hello) log_value("modem: QRTR hello sent ",1);
+    }
+    if (wlfw_service_port) {
+        static int attempted;
+        if (!attempted) {
+            attempted = 1;
+            if (!wlan_power_rails()) wlfw_stage = WLFW_FAILED;
+        }
+        static uint8_t request[6200];
+        static unsigned sent_key = ~0u;
+        unsigned key = ((unsigned)wlfw_stage << 16) | (wlfw_file << 8) | wlfw_segment;
+        if (sent_key != key) {
+            unsigned bytes = wlfw_request(wlfw_stage, request, wlfw_txn+1);
+            unsigned client=wlfw_stage>=WLFW_DAEMON_REGISTER && wlfw_stage<=WLFW_CAL_REPORT ?
+                            WLFW_DAEMON : WLFW_CLIENT;
+            if (bytes && qrtr_send(ctrl, tx, &discovery.intents, 1, client, wlfw_service_port, request, bytes)) {
+                sent_key = key;
+                ++wlfw_txn;
+                log_value("modem: WLFW client/opcode ", ((unsigned long)client<<32)|request[3]);
+            } else if (bytes > 1024 && !discovery.intent_requested) {
+                unsigned extent = 32 + ((bytes+3) & ~3u);
+                unsigned i = 0;
+                for (; i < 32 && discovery.intents.sizes[i] < extent; ++i) {}
+                if (i == 32) discovery.intent_requested = send(ctrl, tx, GLINK_INTENT_REQUEST, QRTR_CHANNEL, extent);
+            }
+        }
+    }
+    if (discovery.said_mem && discovery.said_rfs && wlan_notifier_port && !discovery.wlan_listener) {
+        uint8_t request[40];
+        unsigned bytes = pdr_register(request);
+        discovery.wlan_listener = qrtr_send(ctrl, tx, &discovery.intents, 1, PDR_CLIENT, wlan_notifier_port, request, bytes);
+        if (discovery.wlan_listener) log_value("modem: WLAN PDR listener requested ", wlan_notifier_port);
+    }
+    if (discovery.said_hello && !discovery.said_pdm) {
+        const uint32_t pdm_ad[] = {QRTR_NEW_SERVER,64,0x101,1,PD_MAPPER_PORT};
+        discovery.said_pdm = qrtr_send(ctrl,tx,&discovery.intents,QRTR_NEW_SERVER,ns,ns,(const uint8_t *)pdm_ad,sizeof(pdm_ad));
+        if (discovery.said_pdm) log_value("modem: PD mapper advertised ", 64);
+    }
+    if (discovery.said_hello && !discovery.said_tftp) {
+        discovery.said_tftp = qrtr_send(ctrl,tx,&discovery.intents,QRTR_NEW_SERVER,ns,ns,(const uint8_t *)tftp_ad,sizeof(tftp_ad));
+        if (discovery.said_tftp) log_value("modem: TFTP advertised ", 4096);
+    }
+    if (!pending_tftp.bytes)
+        pending_tftp.bytes = tftp_next(pending_tftp.payload, &pending_tftp.source,
+                                       &pending_tftp.dest, log_value);
+    if (pending_tftp.bytes) {
+        if (qrtr_send(ctrl,tx,&discovery.intents,1,pending_tftp.source,pending_tftp.dest,pending_tftp.payload,pending_tftp.bytes)) {
+            if (pending_tftp.payload[1] == 6)
+                log_value("modem: TFTP sent OACK to modem port ", pending_tftp.dest);
+            pending_tftp.bytes = 0;
+            discovery.intent_requested = 0;
+        } else if (!discovery.intent_requested) {
+            unsigned extent = 32 + ((pending_tftp.bytes + 3) & ~3u);
+            unsigned i = 0;
+            for (; i < 32 && discovery.intents.sizes[i] < extent; ++i) {}
+            if (i == 32)
+                discovery.intent_requested = send(ctrl, tx, GLINK_INTENT_REQUEST, QRTR_CHANNEL, extent);
+        }
+    }
+    if (discovery.said_hello && !discovery.said_mem && memshare_enabled) {
+        discovery.said_mem = qrtr_send(ctrl,tx,&discovery.intents,QRTR_NEW_SERVER,ns,ns,(const uint8_t *)mem_ad,sizeof(mem_ad));
+        if (discovery.said_mem) log_value("modem: MEMSHARE advertised ", 52);
+    }
+    if (discovery.said_hello && !discovery.said_rfs && rfs_enabled) {
+        discovery.said_rfs=qrtr_send(ctrl,tx,&discovery.intents,QRTR_NEW_SERVER,ns,ns,(const uint8_t *)fs_ad,sizeof(fs_ad));
+        if (discovery.said_rfs) log_value("modem: RMTFS advertised ",14);
+    }
+
+    struct Item rx=get_item(part,GLINK_RX,0);
+    if (rx.size<16 || rx.size&7u) return 1;
+    unsigned head=ctrl[RX_HEAD], tail=ctrl[RX_TAIL];
+    if ((head|tail)&7u || head>=rx.size || tail>=rx.size || head==tail) return 1;
+    unsigned used=(head+rx.size-tail)%rx.size, length=8;
+    fence();
+    unsigned hdr=peek(rx,tail), value=peek(rx,tail+4);
+    unsigned command=hdr&65535u, channel=hdr>>16;
+    if (command==GLINK_INTENT) {
+        if (value>256) return 0;
+        length+=8*value;
+        if (used<length) return 1;
+        if (channel==remote) {
+            for (unsigned i=0;i<value;i++)
+                offer(&discovery.intents,peek(rx,tail+12+8*i),peek(rx,tail+8+8*i));
+            discovery.intent_requested = 0;
+        }
+    } else if (command==GLINK_DATA || command==GLINK_DATA_CONT) {
+        if (used<16) return 1;
+        unsigned bytes=peek(rx,tail+8), left=peek(rx,tail+12);
+        if (bytes>rx.size-16) return 0;
+        length=16+((bytes+7)&~7u);
+        if(used<length)return 1;
+        if (channel==remote && value>=1 && value<=8 && left==0) {
+            if (command==GLINK_DATA && bytes<=QRTR_INTENT_BYTES) {
+                if (!rfs_enabled || !rfs_request(rx,tail+16,bytes,ctrl,tx,&discovery.intents,log_value))
+                    qrtr_server(rx,tail+16,bytes,log_value);
+            }
+            if (!send(ctrl,tx,GLINK_RX_DONE,QRTR_CHANNEL,value) || !advertise(ctrl,tx,value)) return 0;
+        }
+    } else if (command==GLINK_INTENT_REQUEST && channel==remote) {
+        if (!send(ctrl,tx,GLINK_INTENT_REQUEST_ACK,QRTR_CHANNEL,0)) return 0;
+    } else if (command==GLINK_INTENT_REQUEST_ACK && channel==remote) {
+        if (!value) {
+            log_value("modem: TFTP receive intent rejected, bytes ", pending_tftp.bytes);
+            pending_tftp.bytes = 0;
+            discovery.intent_requested = 0;
+        }
+    } else if (command==GLINK_OPEN) {
+        unsigned name=value&65535u;
+        if (name==0 || name>32) return 0;
+        length+=(name+7)&~7u;
+        if (used<length) return 1;
+    } else if (command==GLINK_RX_DONE_REUSE) {
+        // Stock modem's default receive intent is 2048 bytes.
+        if (channel == remote)
+            for (unsigned i = 0; i < 32; ++i)
+                if (discovery.intents.ids[i] == value) discovery.intents.sizes[i] = discovery.intents.assigned[i];
+    } else if (command!=GLINK_READ_NOTIF && command!=GLINK_RX_DONE && command!=GLINK_SIGNALS) {
+        log_value("modem: QRTR paused at GLINK command ",hdr);
+        return 0;
+    }
+    ctrl[RX_TAIL]=(tail+length)%rx.size;
+    if(command==GLINK_READ_NOTIF) kick(12);
+    return 1;
+}
+
+static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct Item tx,
+                     unsigned remote, void (*log_value)(const char *, unsigned long))
+{
     for (unsigned id=1;id<=8;id++) if (!advertise(ctrl,tx,id)) return;
-    struct RemoteIntents intents={0};
-    int said_hello=0, said_rfs=0, said_mem=0, said_tftp=0;
+    discovery.partition = part;
+    discovery.control = ctrl;
+    discovery.tx = tx;
+    discovery.remote = remote;
+    discovery.running = 1;
+#ifndef FOGONA_RADIO
     unsigned rounds = 0;
-    int wlan_listener = 0, said_pdm = 0, intent_requested = 0;
 #ifdef FOGONA_WPA
     unsigned long deadline=read_counter()+read_cntfrq()*90;
 #else
@@ -1518,136 +1626,15 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
             }
         }
 #endif
-        wlan_receive_once(log_value);
-        if (!said_hello) {
-            said_hello=qrtr_send(ctrl,tx,&intents,QRTR_HELLO,ns,ns,(const uint8_t *)hello,sizeof(hello));
-            if (said_hello) log_value("modem: QRTR hello sent ",1);
-        }
-        if (wlfw_service_port) {
-            static int attempted;
-            if (!attempted) {
-                attempted = 1;
-                if (!wlan_power_rails()) wlfw_stage = WLFW_FAILED;
-            }
-            static uint8_t request[6200];
-            static unsigned sent_key = ~0u;
-            unsigned key = ((unsigned)wlfw_stage << 16) | (wlfw_file << 8) | wlfw_segment;
-            if (sent_key != key) {
-                unsigned bytes = wlfw_request(wlfw_stage, request, wlfw_txn+1);
-                unsigned client=wlfw_stage>=WLFW_DAEMON_REGISTER && wlfw_stage<=WLFW_CAL_REPORT ?
-                                WLFW_DAEMON : WLFW_CLIENT;
-                if (bytes && qrtr_send(ctrl, tx, &intents, 1, client, wlfw_service_port, request, bytes)) {
-                    sent_key = key;
-                    ++wlfw_txn;
-                    log_value("modem: WLFW client/opcode ", ((unsigned long)client<<32)|request[3]);
-                } else if (bytes > 1024 && !intent_requested) {
-                    unsigned extent = 32 + ((bytes+3) & ~3u);
-                    unsigned i = 0;
-                    for (; i < 32 && intents.sizes[i] < extent; ++i) {}
-                    if (i == 32) intent_requested = send(ctrl, tx, GLINK_INTENT_REQUEST, QRTR_CHANNEL, extent);
-                }
-            }
-        }
-        if (said_mem && said_rfs && wlan_notifier_port && !wlan_listener) {
-            uint8_t request[40];
-            unsigned bytes = pdr_register(request);
-            wlan_listener = qrtr_send(ctrl, tx, &intents, 1, PDR_CLIENT, wlan_notifier_port, request, bytes);
-            if (wlan_listener) log_value("modem: WLAN PDR listener requested ", wlan_notifier_port);
-        }
-        if (said_hello && !said_pdm) {
-            const uint32_t pdm_ad[] = {QRTR_NEW_SERVER,64,0x101,1,PD_MAPPER_PORT};
-            said_pdm = qrtr_send(ctrl,tx,&intents,QRTR_NEW_SERVER,ns,ns,(const uint8_t *)pdm_ad,sizeof(pdm_ad));
-            if (said_pdm) log_value("modem: PD mapper advertised ", 64);
-        }
-        if (said_hello && !said_tftp) {
-            said_tftp = qrtr_send(ctrl,tx,&intents,QRTR_NEW_SERVER,ns,ns,(const uint8_t *)tftp_ad,sizeof(tftp_ad));
-            if (said_tftp) log_value("modem: TFTP advertised ", 4096);
-        }
-        if (!pending_tftp.bytes)
-            pending_tftp.bytes = tftp_next(pending_tftp.payload, &pending_tftp.source,
-                                           &pending_tftp.dest, log_value);
-        if (pending_tftp.bytes) {
-            if (qrtr_send(ctrl,tx,&intents,1,pending_tftp.source,pending_tftp.dest,pending_tftp.payload,pending_tftp.bytes)) {
-                if (pending_tftp.payload[1] == 6)
-                    log_value("modem: TFTP sent OACK to modem port ", pending_tftp.dest);
-                pending_tftp.bytes = 0;
-                intent_requested = 0;
-            } else if (!intent_requested) {
-                unsigned extent = 32 + ((pending_tftp.bytes + 3) & ~3u);
-                unsigned i = 0;
-                for (; i < 32 && intents.sizes[i] < extent; ++i) {}
-                if (i == 32)
-                    intent_requested = send(ctrl, tx, GLINK_INTENT_REQUEST, QRTR_CHANNEL, extent);
-            }
-        }
-        if (said_hello && !said_mem && memshare_enabled) {
-            said_mem = qrtr_send(ctrl,tx,&intents,QRTR_NEW_SERVER,ns,ns,(const uint8_t *)mem_ad,sizeof(mem_ad));
-            if (said_mem) log_value("modem: MEMSHARE advertised ", 52);
-        }
-        if (said_hello && !said_rfs && rfs_enabled) {
-            said_rfs=qrtr_send(ctrl,tx,&intents,QRTR_NEW_SERVER,ns,ns,(const uint8_t *)fs_ad,sizeof(fs_ad));
-            if (said_rfs) log_value("modem: RMTFS advertised ",14);
-        }
-
-        struct Item rx=get_item(part,GLINK_RX,0);
-        if (rx.size<16 || rx.size&7u) continue;
-        unsigned head=ctrl[RX_HEAD], tail=ctrl[RX_TAIL];
-        if ((head|tail)&7u || head>=rx.size || tail>=rx.size || head==tail) continue;
-        unsigned used=(head+rx.size-tail)%rx.size, length=8;
-        fence();
-        unsigned hdr=peek(rx,tail), value=peek(rx,tail+4);
-        unsigned command=hdr&65535u, channel=hdr>>16;
-        if (command==GLINK_INTENT) {
-            if (value>256) break;
-            length+=8*value;
-            if (used<length) continue;
-            if (channel==remote) {
-                for (unsigned i=0;i<value;i++)
-                    offer(&intents,peek(rx,tail+12+8*i),peek(rx,tail+8+8*i));
-                intent_requested = 0;
-            }
-        } else if (command==GLINK_DATA || command==GLINK_DATA_CONT) {
-            if (used<16) continue;
-            unsigned bytes=peek(rx,tail+8), left=peek(rx,tail+12);
-            if (bytes>rx.size-16) break;
-            length=16+((bytes+7)&~7u);
-            if(used<length)continue;
-            if (channel==remote && value>=1 && value<=8 && left==0) {
-                if (command==GLINK_DATA && bytes<=QRTR_INTENT_BYTES) {
-                    if (!rfs_enabled || !rfs_request(rx,tail+16,bytes,ctrl,tx,&intents,log_value))
-                        qrtr_server(rx,tail+16,bytes,log_value);
-                }
-                if (!send(ctrl,tx,GLINK_RX_DONE,QRTR_CHANNEL,value) || !advertise(ctrl,tx,value)) break;
-            }
-        } else if (command==GLINK_INTENT_REQUEST && channel==remote) {
-            if (!send(ctrl,tx,GLINK_INTENT_REQUEST_ACK,QRTR_CHANNEL,0)) break;
-        } else if (command==GLINK_INTENT_REQUEST_ACK && channel==remote) {
-            if (!value) {
-                log_value("modem: TFTP receive intent rejected, bytes ", pending_tftp.bytes);
-                pending_tftp.bytes = 0;
-                intent_requested = 0;
-            }
-        } else if (command==GLINK_OPEN) {
-            unsigned name=value&65535u;
-            if (name==0 || name>32) break;
-            length+=(name+7)&~7u;
-            if (used<length) continue;
-        } else if (command==GLINK_RX_DONE_REUSE) {
-            // Stock modem's default receive intent is 2048 bytes.
-            if (channel == remote)
-                for (unsigned i = 0; i < 32; ++i)
-                    if (intents.ids[i] == value) intents.sizes[i] = intents.assigned[i];
-        } else if (command!=GLINK_READ_NOTIF && command!=GLINK_RX_DONE && command!=GLINK_SIGNALS) {
-            log_value("modem: QRTR paused at GLINK command ",hdr);
-            return;
-        }
-        ctrl[RX_TAIL]=(tail+length)%rx.size;
-        if(command==GLINK_READ_NOTIF) kick(12);
+        if (!discover_once(log_value)) break;
     }
 #ifdef FOGONA_WPA
     if (station_watchdog) disarm_ap_watchdog();
 #endif
-    log_value("modem: QRTR discovery ended, hello sent ",said_hello);
+    log_value("modem: QRTR discovery ended, hello sent ",discovery.said_hello);
+#else
+    (void)log_value;
+#endif
 }
 
 static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Item tx,
@@ -1743,3 +1730,124 @@ void fogona_modem_glink(void (*log_value)(const char *, unsigned long))
     kick(14);
     connect(part, control.words, tx, log_value);
 }
+
+#ifdef FOGONA_RADIO
+extern void fg_radio_log(const char *, unsigned long);
+extern void fg_station_clear(void);
+extern unsigned fg_station_pick(unsigned, uint8_t *, unsigned *, uint8_t *);
+extern void station_wpa_close(void);
+
+int fg_driver_start(void)
+{
+    const struct FgWlanHandoff *handoff = (void *)(uintptr_t)FG_WLAN_HANDOFF;
+    if (handoff->ready != FG_WLAN_READY) return 0;
+    fogona_modem_glink(fg_radio_log);
+    return discovery.running;
+}
+
+void fg_driver_poll(void)
+{
+    if (!discovery.running) return;
+    /* One service step processes at most one modem control frame and one
+     * completion per receive pipe. Keep the caller responsive while polling. */
+    if (!discover_once(fg_radio_log)) discovery.running = 0;
+}
+
+int fg_driver_scan(int start)
+{
+    if (!discovery.running || wlfw_stage == WLFW_FAILED) return -1;
+    if (start) wlan_scan_requested = 1;
+    if (start && (station_scan_done || wlan_scan_failed) && station_stage == JOIN_IDLE) {
+        fg_station_clear();
+        security_count = wmi_aps = wmi_beacons = station_scan_done = wlan_scan_failed = 0;
+        wmi_scan_id = 0xa000u | ((wmi_scan_id + 1) & 0xfffu);
+        wmi_scan_stage = wlan_vdev_created ? 3 : 1;
+        wmi_scan_due = read_counter();
+    }
+    return wlan_scan_failed ? -1 : station_scan_done;
+}
+
+int fg_driver_join(unsigned id, const uint8_t pmk[32])
+{
+    if (!station_scan_done || station_stage != JOIN_IDLE || !discovery.running) return 0;
+    station_ssid_len = fg_station_pick(id, station_bssid, &station_freq, station_ssid);
+    if (!station_ssid_len) return 0;
+    for (unsigned i = 0; i < 32; ++i) station_secret[i] = pmk[i];
+    secret_ready = station_selected = 1;
+    station_stage = JOIN_VDEV;
+    return 1;
+}
+
+int fg_driver_link(void)
+{
+    if (peer_authorized) return 1;
+    if (supplicant_state == 3) return -2;
+    if (!discovery.running || station_stage == JOIN_FAILED) return -1;
+    return 0;
+}
+
+static int fg_station_command(unsigned cmd, unsigned tag, unsigned count)
+{
+    unsigned long until = read_counter() + read_cntfrq() / 4;
+    uint8_t packet[20] = {0};
+    wlfw_put(packet, cmd, 4);
+    wlfw_put(packet+4, tag << 16 | count, 4);
+    if (count == 12)
+        for (unsigned i = 0; i < 6; ++i) packet[12+i] = station_bssid[i];
+    do {
+        if (wlan_htc_send(wmi_endpoint, packet, 8+count)) return 1;
+        fg_driver_poll();
+        live_usb_poll();
+    } while (read_counter() < until && discovery.running);
+    return 0;
+}
+
+int fg_driver_leave(void)
+{
+    if (!station_selected) return 1;
+    peer_authorized = 0;
+    supplicant_state = 3;
+    station_stage = JOIN_FAILED;
+    station_wpa_close();
+    station_wipe(station_secret, sizeof(station_secret));
+    station_wipe(driver_key, sizeof(driver_key));
+    station_wipe(eapol_out, sizeof(eapol_out));
+    key_head = key_tail = key_installed = eapol_length = secret_ready = 0;
+    ethernet_head = ethernet_tail = 0;
+    station_stopped = 0;
+    if (!fg_station_command(0x5007, 0x5e, 4) || !fg_station_command(0x6002, 0x62, 12) ||
+        !fg_station_command(0x5006, 0x5d, 4)) return 0;
+    unsigned long until = read_counter() + read_cntfrq();
+    while (!station_stopped && read_counter() < until && discovery.running) {
+        fg_driver_poll();
+        live_usb_poll();
+    }
+    if (!station_stopped) return 0;
+    station_selected = supplicant_state = station_tries = offered_assoc_len = station_descriptor = 0;
+    station_stage = JOIN_IDLE;
+    return 1;
+}
+
+int radio_l2_send(const uint8_t *data, size_t size)
+{
+    if (!peer_authorized || size < 14 || size > 1518) return -1;
+    return station_send_data(data, (unsigned)data[12] << 8 | data[13], data+14, size-14, 0) ? 0 : -1;
+}
+
+int radio_l2_recv(uint8_t *out, size_t capacity)
+{
+    fg_driver_poll();
+    if (!peer_authorized) return -1;
+    if (ethernet_head == ethernet_tail) return 0;
+    unsigned slot = ethernet_head++ % FG_RX_DEPTH;
+    unsigned length = ethernet_rx[slot].len;
+    if (length > capacity) return -1;
+    for (unsigned i = 0; i < length; ++i) out[i] = ethernet_rx[slot].data[i];
+    return length;
+}
+
+void fg_driver_mac(uint8_t mac[6])
+{
+    for (unsigned i = 0; i < 6; ++i) mac[i] = wmi_mac[i];
+}
+#endif

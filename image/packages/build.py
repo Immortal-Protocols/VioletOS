@@ -129,7 +129,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=()):
     from package_format import package_abi, radio_abi
     # The architecture comes from VIOLET_ARCH (violet_arch.py): aarch32 unless set.
     # It decides the Rust target, the link, and the architecture recorded in
@@ -335,6 +335,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
+                *(["--cfg", "fogona_wlan"] if radio_objects and name == "radio" else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 # The AArch64 handset: Display shows the Open Runtime's surfaces
                 # as a DISP_OVL0 layer instead of copying them (system/compositor/
@@ -445,16 +446,18 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             run([*common, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                  "-c", board / "eap_tls_bearssl.c", "-o", eap_tls])
             tls_objects.append(eap_tls)
-        moto_radio = target == "moto" and name == "radio"
+        fogona_radio = bool(radio_objects) and name == "radio"
+        moto_radio = (target == "moto" and name == "radio") or fogona_radio
+        if name == "radio":
+            tls_objects.extend(radio_objects)
         link_script = script
         if moto_radio:
-            # ABI 4 has 192 KiB of zeroed private RAM outside the package/stack
-            # (ABI 3 had 128 KiB; 32 socket slots' lwIP tables no longer fit it).
-            # A supervisor from before ABI 4 refuses the package instead of
-            # letting Radio fault past the memory it mapped.
+            # ABI 4 reserves 192 KiB for Ellis. Fogona's ABI 5 also holds its
+            # firmware transport and station queues in 256 KiB of private RAM.
             link_script = dest / "radio.ld"
+            private_bytes = 0x40000 if fogona_radio else 0x30000
             link_script.write_text(script.read_text().replace(".bss (NOLOAD)", ". = 0x02800000; .bss (NOLOAD)")
-                                   + "\nASSERT(SIZEOF(.bss) <= 0x30000, \"Radio private RAM exceeded\")\n")
+                                   + f'\nASSERT(SIZEOF(.bss) <= {private_bytes:#x}, "Radio private RAM exceeded")\n')
         elf = dest / (name + ".elf")
         run(
             [
@@ -487,7 +490,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         header = struct.pack(
             "<4s5I",
             b"VPK2",
-            radio_abi(4, arch) if moto_radio else package_abi(item["id"], arch),
+            radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch),
             item["id"],
             code_size,
             len(image),

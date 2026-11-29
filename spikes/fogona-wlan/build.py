@@ -76,9 +76,12 @@ def build(repo, firmware, out, station=False, wpa2=False):
         flags.append("-DFOGONA_WPA")
         objects.extend(obj for obj in build_supplicant.objects(repo, out, [cc, *flags])
                        if obj.name != "ap_wpa.o")
-    sources = ("head.S", "probe_usb.c", "modem_smem.c", "modem_boot.c", "firmware_services.c")
+    wlan = repo / "targets/moto-g-play-2024/wlan"
+    flags.extend(["-I", wlan, "-I", HERE])
+    sources = [HERE / "head.S", HERE / "probe_usb.c",
+               *(wlan / name for name in ("modem_smem.c", "modem_boot.c", "firmware_services.c"))]
     strings = repo / "platform/sel4/loader/strings.c"
-    for source in [*(HERE / name for name in sources), strings, assembly]:
+    for source in [*sources, strings, assembly]:
         obj = out / f"{source.stem}.o"
         subprocess.run([cc, *flags, "-Wall", "-Wextra", "-Werror", "-c", source, "-o", obj], check=True)
         objects.append(obj)

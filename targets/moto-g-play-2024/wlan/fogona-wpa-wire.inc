@@ -7,17 +7,26 @@ extern int station_wpa_rx(const uint8_t *,size_t);
 extern void station_wpa_poll(void);
 
 enum { STATION_PMK_BYTES=32, STATION_ENTROPY_BYTES=96 };
+#ifdef FOGONA_RADIO
+static uint8_t station_secret[STATION_PMK_BYTES];
+static unsigned secret_ready;
+#else
 static uint8_t station_secret[STATION_PMK_BYTES+STATION_ENTROPY_BYTES];
 static unsigned secret_n, secret_ready, entropy_pos;
+#endif
 static unsigned supplicant_state, key_head, key_tail, key_installed, peer_authorized;
 static unsigned station_rx_producer=HTT_RX_COUNT-1, station_tx_in_use;
 static uint8_t driver_key[4][120];
 static uint8_t eapol_out[768];
 static unsigned eapol_length;
 static unsigned long eapol_deadline;
+#ifdef FOGONA_RADIO
+extern unsigned ticks_per_ms;
+#else
 unsigned ticks_per_ms=19200;
 
 unsigned ticks(void) { return (unsigned)read_counter(); }
+#endif
 
 static void station_wipe(void *p, unsigned length)
 {
@@ -25,6 +34,7 @@ static void station_wipe(void *p, unsigned length)
     for (unsigned i=0;i<length;++i) bytes[i]=0;
 }
 
+#ifndef FOGONA_RADIO
 int fogona_usb_secret_word(unsigned offset, unsigned data)
 {
     if (secret_ready || offset!=secret_n || offset+1>=sizeof(station_secret)) return 0;
@@ -50,6 +60,8 @@ int radio_random(uint8_t *bytes, size_t length)
     entropy_pos+=length;
     return 0;
 }
+
+#endif
 
 int radio_send_eapol(void *ctx, const uint8_t *data, size_t count)
 {
@@ -127,7 +139,33 @@ static int station_send_data(const uint8_t *destination, unsigned ether_type,
     return 1;
 }
 
+#ifdef FOGONA_RADIO
+#define FG_RX_DEPTH 8
+static struct { unsigned len; uint8_t data[1518]; } ethernet_rx[FG_RX_DEPTH];
+static unsigned ethernet_head, ethernet_tail;
+
+static void station_ether_rx(const volatile uint8_t *frame, unsigned hdr, unsigned n)
+{
+    if (ethernet_tail - ethernet_head >= FG_RX_DEPTH || (frame[4] & 1) == 0) {
+        unsigned i = 0;
+        while (i < 6 && frame[4 + i] == wmi_mac[i]) ++i;
+        if (i < 6 || ethernet_tail - ethernet_head >= FG_RX_DEPTH) return;
+    }
+    unsigned len = 14 + n - hdr - 8;
+    if (len > sizeof(ethernet_rx[0].data)) return;
+    unsigned slot = ethernet_tail % FG_RX_DEPTH;
+    uint8_t *out = ethernet_rx[slot].data;
+    for (unsigned i = 0; i < 6; ++i) {
+        out[i] = frame[4 + i];
+        out[6 + i] = frame[16 + i];
+    }
+    for (unsigned i = 12; i < len; ++i) out[i] = frame[hdr + i - 6];
+    ethernet_rx[slot].len = len;
+    ++ethernet_tail;
+}
+#else
 #include "fogona-dhcp.inc"
+#endif
 
 static void station_data_rx(const volatile uint8_t *p, unsigned n,
                             void (*log_value)(const char *, unsigned long))
@@ -140,8 +178,12 @@ static void station_data_rx(const volatile uint8_t *p, unsigned n,
         p[hdr+3] || p[hdr+4] || p[hdr+5]) return;
     unsigned type=(unsigned)p[hdr+6]<<8|p[hdr+7];
     if (type!=0x888e) {
+#ifdef FOGONA_RADIO
+        if (peer_authorized) station_ether_rx(p, hdr, n);
+#else
         if (peer_authorized && (p[4]&1 || net_match(p+4,wmi_mac,6)))
             dhcp_receive(type,p+hdr+8,n-hdr-8,log_value);
+#endif
         return;
     }
     for (unsigned i=0;i<6;++i)
@@ -187,7 +229,9 @@ static void station_htt_event(const volatile uint8_t *p, unsigned n,
         const volatile uint8_t *frame=(const volatile uint8_t *)(unsigned long)(WLAN_DMA_PA+HTT_FRAME+index);
         if (station_stage==JOIN_ASSOCIATED && length>=32 && length<=HTT_FRAME_SIZE-360) {
             if (logged++<4) log_value("wlan WPA2: HTT data candidate bytes ",length);
-            station_data_rx(frame+360,length,log_value);
+            unsigned attention = *word(WLAN_DMA_PA+HTT_FRAME+index+4);
+            if (!(attention & 0x60010000u))
+                station_data_rx(frame+360,length,log_value);
         }
         dma_write(WLAN_DMA_PA+HTT_FRAME+index+4,0);
         ring[station_rx_producer]=addr;
@@ -202,7 +246,12 @@ static void station_wpa_tick(void (*log_value)(const char *, unsigned long))
     if (station_stage!=JOIN_ASSOCIATED || !secret_ready || supplicant_state==3) return;
     if (!supplicant_state) {
         unsigned idx=0;
-        while (idx<security_count && !net_match(security[idx].bssid,station_bssid,6)) ++idx;
+        while (idx<security_count) {
+            unsigned i = 0;
+            while (i < 6 && security[idx].bssid[i] == station_bssid[i]) ++i;
+            if (i == 6) break;
+            ++idx;
+        }
         if (idx==security_count || !offered_assoc_len) {
             log_value("wlan WPA2: missing selected network security information ",1);
             supplicant_state=3;
@@ -246,5 +295,7 @@ static void station_wpa_tick(void (*log_value)(const char *, unsigned long))
         peer_authorized=wlan_htc_send(wmi_endpoint,p,sizeof(p));
         if (peer_authorized) log_value("wlan WPA2: key exchange complete and peer authorized ",1);
     }
+#ifndef FOGONA_RADIO
     dhcp_poll(log_value);
+#endif
 }

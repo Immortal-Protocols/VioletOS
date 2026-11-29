@@ -181,9 +181,9 @@ static int snapshot_modem_efs(Logger log_value)
     efs_fence();
 
     struct EfsPartition parts[]={
-        {.name="modemst1",.data=fs1,.capacity=sizeof(fs1)},
-        {.name="modemst2",.data=fs2,.capacity=sizeof(fs2)},
-        {.name="fsc",.data=fsc,.capacity=sizeof(fsc)},
+        {.name="modemst1",.data=fs1,.capacity=FG_WLAN_FS_BYTES},
+        {.name="modemst2",.data=fs2,.capacity=FG_WLAN_FS_BYTES},
+        {.name="fsc",.data=fsc,.capacity=FG_WLAN_FSC_BYTES},
     };
     unsigned count=sizeof(parts)/sizeof(parts[0]);
     int ok=1;

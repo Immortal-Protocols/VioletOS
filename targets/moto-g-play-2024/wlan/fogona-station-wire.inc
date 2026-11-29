@@ -1,6 +1,8 @@
-/* Temporary station state for the USB-attached Fogona probe. */
+/* Fogona station management over the WLAN firmware's WMI transport. */
 extern void fogona_station_beacon(const uint8_t *, unsigned long);
+#ifndef FOGONA_RADIO
 extern unsigned fogona_station_select(const uint8_t *, unsigned long, uint8_t *, unsigned *);
+#endif
 extern unsigned long fogona_station_request(const uint8_t *, unsigned, uint8_t *);
 extern unsigned fogona_station_response(const uint8_t *, unsigned long, const uint8_t *, unsigned);
 extern unsigned long fogona_station_rates(uint8_t *);
@@ -12,9 +14,13 @@ enum JoinStage {
 
 static enum JoinStage station_stage;
 static unsigned station_scan_done, station_freq, station_aid, station_caps, station_tries, station_descriptor;
-static unsigned station_ssid_len, station_written;
+static unsigned station_ssid_len;
 static unsigned long station_due;
 static uint8_t station_ssid[32], station_bssid[6];
+#ifdef FOGONA_RADIO
+static unsigned station_selected;
+#else
+static unsigned station_written;
 
 int fogona_usb_join_word(unsigned offset, unsigned data)
 {
@@ -33,13 +39,18 @@ int fogona_usb_join_commit(unsigned len)
     station_ssid_len=len;
     return 1;
 }
+#endif
 
 #ifdef FOGONA_WPA
 struct BeaconSecurity {
     uint8_t bssid[6], rsn[257], rsnxe[16];
     unsigned rsn_len, rsnxe_len;
 };
+#ifdef FOGONA_RADIO
+static struct BeaconSecurity security[32];
+#else
 static struct BeaconSecurity security[8];
+#endif
 static unsigned security_count, offered_assoc_len;
 static uint8_t offered_assoc[32];
 
@@ -56,8 +67,11 @@ static void station_save_beacon_ies(const uint8_t *frame, unsigned count)
         if (tag==244 && size+2<=16) { rsnxe=frame+i; rsnxe_len=size+2; }
         i+=2+size;
     }
-    if (!SSID || ssid_len!=station_ssid_len || !rsn) return;
+    if (!SSID || !ssid_len || !rsn) return;
+#ifndef FOGONA_RADIO
+    if (ssid_len != station_ssid_len) return;
     for (unsigned i=0;i<ssid_len;++i) if (SSID[i]!=station_ssid[i]) return;
+#endif
     unsigned slot=0;
     for (;slot<security_count;++slot) {
         unsigned i=0;
@@ -93,7 +107,11 @@ static void station_accept_management(const uint8_t *f, unsigned count,
                                       void (*log_value)(const char *, unsigned long))
 {
     if (f[0]==0x80 || f[0]==0x50) {
+#ifdef FOGONA_RADIO
+        if (station_stage==JOIN_IDLE && wmi_scan_stage >= 3 && !station_scan_done) {
+#else
         if (station_ssid_len && station_stage==JOIN_IDLE) {
+#endif
             fogona_station_beacon(f,count);
 #ifdef FOGONA_WPA
             station_save_beacon_ies(f,count);
@@ -171,11 +189,13 @@ static int station_mgmt_tx(unsigned association, void (*log_value)(const char *,
 static void station_poll(void (*log_value)(const char *, unsigned long))
 {
     unsigned long now=read_counter(), hz=read_cntfrq();
+#ifndef FOGONA_RADIO
     if (station_stage==JOIN_IDLE && station_ssid_len && station_scan_done) {
         unsigned selected=fogona_station_select(station_ssid,station_ssid_len,station_bssid,&station_freq);
         log_value("wlan join: saved network match (0 absent, 1 WPA2, 2 other) ",selected);
         station_stage=selected==1?JOIN_VDEV:JOIN_FAILED;
     }
+#endif
     if (station_stage==JOIN_WAIT_VDEV || station_stage==JOIN_WAIT_AUTH || station_stage==JOIN_WAIT_ASSOC) {
         if (now<station_due) return;
         if (station_stage==JOIN_WAIT_VDEV || station_tries>=3) {

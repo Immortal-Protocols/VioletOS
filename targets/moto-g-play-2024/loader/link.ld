@@ -1,6 +1,6 @@
 ENTRY(_start)
 SECTIONS {
-    . = 0x0;
+    . = DEFINED(fogona_loader_base) ? fogona_loader_base : 0;
     .text : {
         KEEP(*(.text.head))
         *(.text*)

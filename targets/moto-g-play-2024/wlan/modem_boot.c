@@ -3,6 +3,7 @@
  * copies firmware into the stock modem reservation and private metadata RAM.
  */
 #include <stdint.h>
+#include "memory.h"
 
 #define MODEM_BASE 0x4ab00000ul
 #define MODEM_END 0x51400000ul
@@ -115,6 +116,7 @@ static int rfs_memory_probe(void (*log_value)(const char *, unsigned long))
     log_value("modem: RMTFS assignment result ", value);
     return !status && !value;
 }
+#ifndef FOGONA_WLAN_LOADER
 int wlfw_map_region(unsigned base, unsigned size, unsigned secure,
                     void (*log_value)(const char *, unsigned long))
 {
@@ -156,6 +158,7 @@ int wlan_ce_grant(void (*log_value)(const char *, unsigned long))
     return !ret && !result;
 }
 extern __attribute__((visibility("hidden"))) unsigned memshare_enabled;
+#endif
 
 static int memshare_memory_probe(void (*log_value)(const char *, unsigned long))
 {
@@ -250,10 +253,18 @@ void fogona_modem_boot(const unsigned char *image, unsigned long size,
     if (error || result) log_value("modem: authentication failed ", error ? error : result);
     else {
         log_value("modem: PAS accepted the image ", MODEM_PERIPHERAL);
+#ifdef FOGONA_WLAN_LOADER
+        if (rfs_memory_probe(log_value) && memshare_memory_probe(log_value)) {
+            volatile struct FgWlanHandoff *handoff = (void *)(uintptr_t)FG_WLAN_HANDOFF;
+            __asm__ volatile("dsb sy" ::: "memory");
+            handoff->ready = FG_WLAN_READY;
+        }
+#else
         extern __attribute__((visibility("hidden"))) unsigned rfs_enabled;
         extern int rfs_prepare(void (*log_value)(const char *, unsigned long));
         rfs_enabled = rfs_memory_probe(log_value) && rfs_prepare(log_value);
         memshare_enabled = rfs_enabled && memshare_memory_probe(log_value);
         fogona_modem_glink(log_value);
+#endif
     }
 }

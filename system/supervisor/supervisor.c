@@ -364,6 +364,9 @@ static bool valid_package(const struct package *p, unsigned limit) {
   // The handset's Radio: ABI 3 has 128 KiB of private RAM, ABI 4 has 192 KiB.
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
 #endif
+#ifdef FOGONA_WLAN_LOADER
+  if (p->id == RADIO && p->abi == (5 | ABI_ARCH)) abi_ok = true;
+#endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
   allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT || p->id == FILES));
 #ifdef VIOLET_MOTO
@@ -591,6 +594,10 @@ static void prepare_process(unsigned id) {
 #ifdef VIOLET_MOTO
   if (pkg->id==RADIO && (pkg->abi==(3|ABI_ARCH) || pkg->abi==(4|ABI_ARCH)))
     for (unsigned off=0;off<(pkg->abi==(4|ABI_ARCH) ? 0x30000u : 0x20000u);off+=PAGE) private_page(p,0x02800000+off,0,0,false);
+#endif
+#ifdef FOGONA_WLAN_LOADER
+  if (pkg->id == RADIO && pkg->abi == (5 | ABI_ARCH))
+    for (unsigned off = 0; off < 0x40000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
 #endif
   if (id == STORAGE) {
     for (unsigned i = 1; i <= STORAGE_STACK_PAGES; i++)
@@ -2548,7 +2555,7 @@ static unsigned stalled(unsigned timeout) {
     volatile unsigned *box = (void *)(uintptr_t)(LANE_BASE + (lane - TOUCH) * PAGE);
     unsigned since = SUSPEND_SINCE(box[1020]);
     unsigned deadline=timeout;
-#ifdef VIOLET_MOTO
+#if defined(VIOLET_MOTO) || defined(FOGONA_WLAN_LOADER)
     // Firmware start, scan, WPA2 and DHCP run on one worker with individual deadlines.
     if (lane==RADIO) deadline=ticks_per_ms*60000u;
 #endif

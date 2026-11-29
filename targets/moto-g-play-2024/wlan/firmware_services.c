@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdint.h>
+#include "memory.h"
 
 #define RMTFS_BASE 0xc5c01000ul
 #define RMTFS_MAX  0x200000u
@@ -9,12 +10,25 @@ extern __attribute__((visibility("hidden"))) const uint8_t rfs_fsg_blob[], rfs_f
 
 typedef void (*Logger)(const char *, unsigned long);
 
+__attribute__((visibility("hidden"))) unsigned memshare_enabled;
 unsigned rfs_enabled;
 static unsigned handles_seen;
-static uint8_t fs1[0x280000], fs2[0x280000], fsc[0x20000];
-static unsigned rfs_sizes[] = {sizeof(fs1), sizeof(fs2), sizeof(fsc), 0x4000000u};
+#ifdef FOGONA_RADIO
+#define fs1 ((uint8_t *)(uintptr_t)FG_WLAN_EFS)
+#define fs2 (fs1 + FG_WLAN_FS_BYTES)
+#define fsc (fs2 + FG_WLAN_FS_BYTES)
+#define rfs_fsg_blob fg_wlan_blob(FG_WLAN_FSG)
+#define rfs_fsg_blob_end (rfs_fsg_blob + fg_wlan_blob_size(FG_WLAN_FSG))
+#define wlan_dsp_blob fg_wlan_blob(FG_WLAN_DSP)
+#define wlan_dsp_blob_end (wlan_dsp_blob + fg_wlan_blob_size(FG_WLAN_DSP))
+#else
+static uint8_t fs1[FG_WLAN_FS_BYTES], fs2[FG_WLAN_FS_BYTES], fsc[FG_WLAN_FSC_BYTES];
+#endif
+static unsigned rfs_sizes[] = {FG_WLAN_FS_BYTES, FG_WLAN_FS_BYTES, FG_WLAN_FSC_BYTES, 0x4000000u};
 
+#ifndef FOGONA_RADIO
 #include "efs-stock-ufs.inc"
+#endif
 
 static uint32_t read_le(const uint8_t *data, unsigned n)
 {
@@ -28,6 +42,7 @@ static void write_le(uint8_t *data, uint64_t value, unsigned n)
     for (unsigned i = 0; i < n; i++) data[i] = (uint8_t)(value >> (8 * i));
 }
 
+#ifndef FOGONA_RADIO
 int rfs_prepare(Logger log_value)
 {
     static int attempted, valid;
@@ -37,6 +52,15 @@ int rfs_prepare(Logger log_value)
     valid = snapshot_modem_efs(log_value);
     return valid;
 }
+
+#else
+void fg_firmware_servers(const struct FgWlanHandoff *handoff)
+{
+    for (unsigned i = 0; i < 3; ++i) rfs_sizes[i] = handoff->efs_bytes[i];
+    rfs_enabled = 1;
+    memshare_enabled = 1;
+}
+#endif
 
 struct Tlv { const uint8_t *bytes; unsigned len; };
 
@@ -153,7 +177,6 @@ unsigned rfs_handle(const uint8_t *request, unsigned bytes, uint8_t response[32]
 #define MEMSHARE_BASE 0xc6000000ul
 #define MEMSHARE_SIZE 0x500000u
 
-__attribute__((visibility("hidden"))) unsigned memshare_enabled;
 
 unsigned memshare_handle(const uint8_t *req, unsigned bytes, uint8_t *response, Logger log_value)
 {
@@ -221,7 +244,9 @@ enum { TFTP_SERVICE_PORT = 4096, TFTP_TRANSFER_PORT = 4097, TFTP_MAX_BLOCK = 768
 static uint8_t server_check[4096];
 static unsigned check_bytes;
 
+#ifndef FOGONA_RADIO
 extern __attribute__((visibility("hidden"))) const uint8_t wlan_dsp_blob[], wlan_dsp_blob_end[];
+#endif
 
 
 static struct {
