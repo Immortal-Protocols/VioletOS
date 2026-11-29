@@ -201,7 +201,7 @@ impl Runtime {
             }
             ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),
             ("consent", Some(word)) => {
-                let Some(cap) = Cap::parse(word) else { return String::from("error usage: consent net|mic|camera|hci\n") };
+                let Some(cap) = Cap::parse(word) else { return String::from("error usage: consent net|mic|camera|bluetooth\n") };
                 String::from(match self.consent_verb(i, cap) {
                     Decision::Allow => "allow\n",
                     Decision::Deny => "deny\n",

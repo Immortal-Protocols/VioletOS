@@ -85,7 +85,7 @@ Each component is a package in the [catalog](image/catalog/components.json); its
 | 4 | [Touch](services/touch/README.md) | Novatek touch controller over SPI. |
 | 5 | [Display](services/display/README.md) | The [compositor](system/compositor/README.md) and the trusted UI: the only process that maps scanout. Composes built-in apps' surfaces and the Open Runtime's (below the band, never under system UI), with damage tracking and a measured frame budget; draws the band, the lock screen, the passcode pad and the prompts, routes every touch, and checks the passcode with Storage. |
 | 6 | [Storage](services/storage/README.md) | Checkpoints, per-app files and the package catalog on disk (virtio in QEMU, eMMC on the handset). |
-| 7 | [Radio](services/radio/README.md) | Wi-Fi: scan, WPA2, WPA3 and 802.1X, DHCP, DNS, TCP and TLS; hosts the Phone Internet network; serves open apps' TCP sockets and, on the handset, Bluetooth HCI. |
+| 7 | [Radio](services/radio/README.md) | Wi-Fi: scan, WPA2, WPA3 and 802.1X, DHCP, DNS, TCP and TLS; hosts the Phone Internet network; serves open apps' TCP sockets and, on the handset, the Bluetooth controller's HCI. |
 | 8 | [Power](services/power/README.md) | Battery, the power key, sleep and shutdown, wake locks, the thermal and frequency governors (emulator only so far); brokers the PMIC for Audio and Camera. |
 | 9 | [Package manager](system/package-manager/README.md) | Installs, removes and rolls back components. Always loaded from the factory image. |
 | 15–20 | Runtime workers | Runtime's per-service request threads. |
@@ -95,7 +95,7 @@ Each component is a package in the [catalog](image/catalog/components.json); its
 | 25 | [Camera](services/camera/README.md) | The rear camera's sensor, receiver and frames, for open apps' `/dev/violet/camera` (no app uses it now). |
 | 26 | [Sentinel](system/sentinel/README.md) | Decides the Open Runtime's capability policy and paths, keeps the user's consent answers (sealed on disk) and runs the Shield's on-device scorer, in its own address space. The Open Runtime asks it and refuses without a clear yes; it does not constrain a compromised Open Runtime, which supplies every input. |
 
-Slot 23 is reserved for a Bluetooth service. Today Radio carries Bluetooth on the handset, since the controller shares the connectivity chip and its BTIF port with Wi-Fi ([bring-up notes](targets/moto-g-pure/bluetooth-bringup.md)).
+Slot 23 is reserved for a Bluetooth service. Today Radio carries the controller's HCI on the handset, since the controller shares the connectivity chip and its BTIF port with Wi-Fi ([bring-up notes](targets/moto-g-pure/bluetooth-bringup.md)), and the [Bluetooth host](services/bluetooth/README.md) (L2CAP, LE Secure Connections pairing and bonds, GATT, HID over GATT, `/dev/violet/bluetooth`) runs in the Open Runtime beside the HCI multiplexer; its README says why it is not in slot 23 yet.
 
 ### What runs today
 
@@ -107,7 +107,7 @@ Slot 23 is reserved for a Bluetooth service. Today Radio carries Bluetooth on th
 | Wi-Fi | Virtual access points, open and WPA2; HTTPS through the Mac | Scan, choose and type the password in Settings › Wi-Fi (WPA2-Personal; WPA3-Personal and Enterprise are host-tested only, never tried on a real access point), or provision over USB; HTTPS UUID |
 | Phone Internet | — | Hosts a Wi-Fi network for the iPhone relay; traffic leaves over cellular |
 | Audio | Mac speakers and microphone | Speaker, headphones, jack, Volume Down and microphone (Volume Up not yet) |
-| Bluetooth LE | — (the app reports the controller off) | Raw HCI for open apps through `/dev/violet/hci` while Wi-Fi is joined; [bitchat](apps/open/bitchat/README.md) chats with the iOS app |
+| Bluetooth LE | — (no controller) | While Wi-Fi is joined: the [Bluetooth host](services/bluetooth/README.md) for apps (`/dev/violet/bluetooth`: scan, connect, GATT client and server) and Settings › Bluetooth (pair on the trusted UI, forget); pairing with a Mac, an encrypted GATT read and the bond across a restart checked on the phone; BLE keyboards and mice host-tested only. Raw HCI (`/dev/violet/hci`) for the image's apps: [bitchat](apps/open/bitchat/README.md) chats with the iOS app. Classic audio (A2DP, HFP) host-tested only |
 | Camera | A synthetic sensor (colour bars) | Rear Hi-1336 at 1280 × 720, 30 frames per second (the service; no app ships for it now) |
 | Open apps | Rust, C, Go and Python, with screen, touch, audio and TCP | Rust, C, Go and Python; PCM audio; TCP over Wi-Fi |
 
@@ -164,6 +164,7 @@ Code that differs between QEMU and the handset lives under `targets/` behind a c
 | Durable app data | [storage.rs](services/storage/storage.rs), [files.rs](services/storage/files.rs), [journal.rs](services/storage/journal.rs); [block.rs](services/storage/block.rs) (virtio) or [emmc.rs](targets/moto-g-pure/emmc.rs). | Moto and QEMU |
 | Wi-Fi, TCP and TLS on the handset | [radio.rs](targets/moto-g-pure/radio.rs) (Radio's event loop), [wlan_axi.rs](targets/moto-g-pure/wlan_axi.rs) (the chip), [wpa.rs](targets/moto-g-pure/wpa.rs), [join.rs](targets/moto-g-pure/join.rs) (WPA3 and 802.1X), and lwIP glue in [ip/](targets/moto-g-pure/ip/) ([sockets.c](targets/moto-g-pure/ip/sockets.c) serves open apps). | Moto |
 | Bluetooth on the handset | [bt.rs](targets/moto-g-pure/bt.rs) (the controller and the HCI pages) and [wmt.rs](targets/moto-g-pure/wmt.rs) (STP and WMT); [hci.rs](runtime/open/hci.rs) is `/dev/violet/hci`. | Moto |
+| The Bluetooth host: pairing, GATT, HID, `/dev/violet/bluetooth` | [services/bluetooth](services/bluetooth/README.md) (host.rs, smp.rs, gatt.rs, hid.rs); the runtime's side is [bluetooth.rs](runtime/open/bluetooth.rs) and [btlink.rs](runtime/open/btlink.rs); Settings' page is [bluetooth.rs](apps/open/settings/src/bluetooth.rs). | Moto (QEMU has no controller) |
 | Networking in QEMU | [services/radio](services/radio/README.md) with the Mac-side [emulator_endpoint.py](tools/emulator_endpoint.py) and, for open apps' sockets, [net_relay.py](tools/net_relay.py). | QEMU and the Mac |
 | The power key, the screen lock and power off | [power.rs](runtime/open/power.rs) and its rules in [lock.rs](runtime/open/lock.rs); Home's lock screen is [lock.rs](apps/open/home/src/lock.rs); the key itself comes from [Power](services/power/README.md). | Moto and QEMU |
 | The band, the passcode pad, the lock screen and the prompts | Display's: [server.rs](system/compositor/server.rs), [trusted.rs](system/compositor/trusted.rs) (the rules) and [ui.rs](system/compositor/ui.rs) (the drawing); the Open Runtime's side is [trusted_ui.rs](runtime/open/trusted_ui.rs). | Moto and QEMU |

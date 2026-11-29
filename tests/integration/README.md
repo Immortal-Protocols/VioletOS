@@ -10,7 +10,8 @@ The **shipped sources**, pulled in by `#[path]` and compiled unchanged for this 
 
 | Shipped, unchanged | From |
 | --- | --- |
-| `policy`, `manifest`, `fs`, `shield`, `scorer`, `sysui`, `lifecycle`, `signal`, `vma`, `elf`, `entropy`, `loopback`, `sockaddr`, `slots`, `names`, `sntp`, `inflate`, `hcimux`, `frames`, `powerctl`, `abi` | [runtime/open](../../runtime/open) (list: [open/mod.rs](open/mod.rs)) |
+| `policy`, `manifest`, `fs`, `shield`, `scorer`, `sysui`, `lifecycle`, `signal`, `vma`, `elf`, `entropy`, `loopback`, `sockaddr`, `slots`, `names`, `sntp`, `inflate`, `hcimux`, `frames`, `powerctl`, `abi`, `bluetooth` (with the whole Bluetooth host, [services/bluetooth](../../services/bluetooth/README.md), and its BearSSL crypto, `crypto.c`) | [runtime/open](../../runtime/open) (list: [open/mod.rs](open/mod.rs)) |
+| The classic Bluetooth profiles (L2CAP signalling, AVDTP/A2DP with SBC, RFCOMM, HFP), host-only | [services/bluetooth/classic](../../services/bluetooth/classic/mod.rs) |
 | `procmgr` (address spaces, the ELF loader, copies to and from app memory) | [system/supervisor/procmgr.rs](../../system/supervisor/procmgr.rs) |
 | `protocol` (the IPC message) | [runtime/protocol.rs](../../runtime/protocol.rs) |
 | Power's wake locks and governors | [services/power/policy.rs](../../services/power/policy.rs) |
@@ -34,6 +35,7 @@ Compiling those modules with `--test` also runs the unit tests inside them, whic
 | `Disk` | A block device that can lose power (Storage's own `tests/testdisk.rs`). |
 | `Screen`, `Link` | The panel (a view of Display's scanout, which only Display writes), the network link with a scripted peer. Display's board ([display.rs](display.rs)) holds scanout, the Open Runtime's surface, the touch controller's state as Touch would sample it, and the system font from src/glyphs.h. |
 | `serial` | The log page: every `log!` line the shipped code writes. |
+| `bluetooth::Air` ([bluetooth/mod.rs](bluetooth/mod.rs)) | The phone's Bluetooth controller under the shipped multiplexer, and remote devices on its air, each the shipped `Host` over a controller of its own: advertising and reports, connections in both roles, the LTK handshake of encryption, disconnection, ACL in 27-byte fragments, connections that fail to be established (0x3e). `Bench` is a phone's Bluetooth service on it without the rest of the runtime. |
 | `radio::ap` ([radio/ap.rs](radio/ap.rs)) | A Wi-Fi access point on the register model's air: SAE (IEEE 802.11-2020 Annex J.10's peer, or a second sae.rs), Open System authentication and association, and an EAP server for PEAP/MSCHAPv2 and EAP-TLS on BearSSL's server engine ([radio/eap_server.c](radio/eap_server.c)), which refuses an untrusted client certificate with an unknown_ca alert as FreeRADIUS does; `Many` puts several on the air. The WPA2 handshake after association is the test's stand-in (`Env::psk_handshake`). hostap's 4-way handshake is the one piece of Radio's join not here: the tests check the PMK join.rs hands it against the access point's (`make test-wpa` runs hostap's handshake). |
 
 Every fake is a `thread_local!`. The test runner gives each test its own thread, so each test has its own phone and they all run in parallel. Nothing is a file or a port. Two shipped pieces keep state of their own: `procmgr.rs`'s frame ledger is per thread on the host and `World::boot_with` empties it, so a new boot starts with every page free; `powerctl.rs` keeps a process-wide static of wake-lock holders, so only one scenario may use it (below).

@@ -8,7 +8,7 @@ The compositor decides what reaches the screen and who gets a touch, and it is t
 | [blit.rs](blit.rs) | The software blits: copy, fill and the 3x widening of a built-in app's row. NEON on 32-bit Arm, plain loops elsewhere. |
 | [display.rs](display.rs) | Composition: a present becomes damage, damage becomes blits into scanout, the rows written are cleaned to memory, and the cost is measured. Hardware sits behind the `Hardware` trait. |
 | [server.rs](server.rs) | The Display process's requests: built-in apps' presents and the blank before sleep from Runtime's workers, and the Open Runtime's calls (`SCREEN_SYNC`, `SCREEN_SHOW`, `SCREEN_TOUCH`, `SCREEN_PASSCODE`, `SCREEN_PROMPT`, `SCREEN_LOCK` in [protocol.rs](../../runtime/protocol.rs)). Touch routing, the passcode check against Storage's key block, the lock's events. The board is behind the `Board` trait. |
-| [trusted.rs](trusted.rs) | The trusted UI's rules: the keypad and keyboard, the anti-tapjacking taps, the passcode (PBKDF2, the back-off, set, change, off), the prompt, the lock screen's modes. |
+| [trusted.rs](trusted.rs) | The trusted UI's rules: the keypad and keyboard, the anti-tapjacking taps, the passcode (PBKDF2, the back-off, set, change, off), the prompts (consent, and Bluetooth pairing: `CAP_PAIR`, the device's name and six digits), the lock screen's modes. |
 | [ui.rs](ui.rs) | What Display draws itself: the band, the lock screen, the pad, the prompts, clipped to the system's rows. |
 | [gate.rs](gate.rs) | What Runtime refuses while the phone is locked. |
 | [tests/host.rs](tests/host.rs), [tests/server.rs](tests/server.rs) | Host tests, part of `make test-unit` (under a second). tests/integration runs server.rs against the shipped Storage too. |

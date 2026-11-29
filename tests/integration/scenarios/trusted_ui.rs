@@ -90,7 +90,7 @@ fn consent_is_policys_answer_for_an_image_app_and_no_prompt_comes_up() {
     assert_eq!(w.app(probe).sys("consent mic"), "deny");
     assert_eq!(w.app(probe).sys("consent hci"), "deny");
     assert_eq!(w.app(probe).open("/dev/violet/camera", O_RDONLY), Err(EACCES));
-    assert_eq!(w.app(probe).sys("consent everything"), "error usage: consent net|mic|camera|hci");
+    assert_eq!(w.app(probe).sys("consent everything"), "error usage: consent net|mic|camera|bluetooth");
     assert_eq!(w.logged("trusted ui: prompt"), 0);
     assert_eq!(w.mode(), Mode::App);
 }
