@@ -195,28 +195,9 @@ fn tcs_read_2cs(cmd: u16, out: &mut [u8]) -> bool {
     true
 }
 
-fn tcs_read_touch_1cs(out: &mut [u8; TOUCH_INFO_SIZE]) -> bool {
-    const TOTAL: usize = TOUCH_INFO_SIZE + TCS_TAIL_SIZE;
-    let hdr = pack_tcs_read(CMD_TP_DATA_COORDINATES_RO, TOUCH_INFO_SIZE as u16);
-    let mut tx = [0u8; TOTAL];
-    let mut rx = [0u8; TOTAL];
-    tx[..7].copy_from_slice(&hdr);
-    if !geni_spi_xfer(&tx, &mut rx) {
-        return false;
-    }
-    let crc_got = u16::from_le_bytes([rx[TOTAL - 2], rx[TOTAL - 1]]);
-    let crc_exp = cts_crc16(&rx[..TOTAL - 2]);
-    if crc_got != crc_exp || rx[TOTAL - 5] != 0 {
-        return false;
-    }
-    out.copy_from_slice(&rx[..TOUCH_INFO_SIZE]);
-    true
-}
-
 fn read_touch_packet() -> bool {
     let mut info = [0u8; TOUCH_INFO_SIZE];
-    let ok = tcs_read_touch_1cs(&mut info) || tcs_read_2cs(CMD_TP_DATA_COORDINATES_RO, &mut info);
-    if !ok {
+    if !tcs_read_2cs(CMD_TP_DATA_COORDINATES_RO, &mut info) {
         unsafe {
             ERR_READS = ERR_READS.wrapping_add(1);
             telem_set(3, ERR_READS);

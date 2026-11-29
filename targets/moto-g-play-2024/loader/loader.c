@@ -431,12 +431,11 @@ static void fogona_probe_touch_spi(void) {
     mmio_w32(spi + 0x278ul, 0u);
     mmio_w32(spi + 0x614ul, 0u);
 
-    /* 5. Auto-calibrate MISO sampling edge keeping r2b0=0xc0033f default intact!
-     *    Probe 3 showed Mode 3 + r2b0=0xc0033f + r2b4=0 gave 0x003283c5 = 0x0099c162 << 1;
-     *    flipping r2b4 or using Mode 0 shifts MISO by 1 bit to align 0x0099c162 cleanly! */
-    const u32 cpha_cfg[4] = { 1u, 0u, 0u, 1u };
-    const u32 cpol_cfg[4] = { 4u, 0u, 0u, 4u };
-    const u32 r2b4_cfg[4] = { 1u, 0u, 1u, 0u };
+    /* 5. Calibrate MISO sampling edge keeping r2b0=0xc0033f default intact.
+     *    Mode 0 (CPHA=0, CPOL=0, r2b4=0) reads exact 0x0099c162 on the first try. */
+    const u32 cpha_cfg[4] = { 0u, 1u, 0u, 1u };
+    const u32 cpol_cfg[4] = { 0u, 4u, 0u, 4u };
+    const u32 r2b4_cfg[4] = { 0u, 1u, 1u, 0u };
     int matched = -1;
     for (int m = 0; m < 4; m++) {
         mmio_w32(spi + 0x224ul, cpha_cfg[m]);
@@ -450,7 +449,7 @@ static void fogona_probe_touch_spi(void) {
         u8 hb[4] = {0};
         cts_prog_read(spi, 0x030000u, hb, 4);
         u32 hwid = (u32)hb[0] | ((u32)hb[1] << 8) | ((u32)hb[2] << 16) | ((u32)hb[3] << 24);
-        logx(m == 0 ? "touch: hwid_m3_1  " : m == 1 ? "touch: hwid_m0_0  "
+        logx(m == 0 ? "touch: hwid_m0_0  " : m == 1 ? "touch: hwid_m3_1  "
              : m == 2 ? "touch: hwid_m0_1  " : "touch: hwid_m3_0  ", hwid);
         if ((hwid & 0x00fffff0u) == 0x0099c160u) {
             matched = m;
