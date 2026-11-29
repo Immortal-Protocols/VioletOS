@@ -295,8 +295,11 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
         }
         // Bring-up: the other cores parked and straight back (suspend.h).
-        (Some("power"), Some("spm-park"), None) => {
-            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | 0x81, 0);
+        (Some("power"), Some("spm-park"), mcdi) => {
+            if mcdi.is_some_and(|m| m != "mcdi") {
+                return String::from("error\n");
+            }
+            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | if mcdi.is_some() { 0x82 } else { 0x81 }, 0);
             if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
         }
         // Bring-up: the MCDI masks (suspend.h suspend_mcdi): 0 Linux's start,

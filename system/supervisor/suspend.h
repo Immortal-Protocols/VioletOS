@@ -382,14 +382,25 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
   }
   // Bring-up: the other cores parked and straight back, under the watchdog
   // (words: the park's four, then the unpark's four).
-  if (op == 3 && val == SUSPEND_PARK_PROBE) {
+  if (op == 3 && (val == SUSPEND_PARK_PROBE || val == SUSPEND_PARK_PROBE + 1)) {
+    // +1: MCDI told, as Linux's hotplug does, which cores are online: the
+    // boot core alone while the others are off, every core after.
+    bool tell_mcdi = val == SUSPEND_PARK_PROBE + 1 && io->mcdi;
+    unsigned all = suspend_cores >= 32 ? 0xffffffffu : (1u << suspend_cores) - 1;
     volatile unsigned *wdt = io->wdt;
     unsigned mode = wdt[WDT_MODE], length = wdt[WDT_LENGTH];
     wdt[WDT_LENGTH] = WDT_LENGTH_31S;
     wdt[WDT_MODE] = WDT_MODE_KEY | ((mode | WDT_ENABLE) & ~WDT_IRQ_ONLY & 0x00ffffffu);
     wdt[WDT_RESTART] = WDT_RESTART_KEY;
     SUSPEND_BARRIER();
+    if (tell_mcdi) io->mcdi[MCDI_ISO] = 0;
     int n = ellis_smc(ELLIS_POWER_PARK, 1, 0, 0, words);
+    if (tell_mcdi) {
+      io->mcdi[MCDI_AVAIL] = 1;
+      SUSPEND_BARRIER();
+      io->mcdi[MCDI_AVAIL] = all;
+      SUSPEND_BARRIER();
+    }
     int m = ellis_smc(ELLIS_POWER_UNPARK, 1, 0, 0, words + 4);
     wdt[WDT_LENGTH] = (length & 0xffe0u) | WDT_LENGTH_KEY;
     wdt[WDT_MODE] = WDT_MODE_KEY | (mode & 0x00ffffffu);
