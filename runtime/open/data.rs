@@ -215,8 +215,10 @@ pub fn sync(fs: &mut Fs) -> bool {
 }
 
 /// fsync and fdatasync of the file or directory at `scope`, or sync (None),
-/// for app `app`: write back what is in scope and changed, and commit, now.
-/// Returns the call's result and for how long to hold the answer back.
+/// for app `app`: write back what is in scope and changed, and commit.
+/// `Now(result)` is the call's answer at once; `Later(id)`: the thread waits
+/// (mod.rs Wait::Sync) and `answer(id, app)` has its result after a pass of
+/// the loop heard Storage commit it, while the loop serves every other call.
 ///   0        every file in scope is on the volume as it is now, durably
 ///   EIO      Storage failed, or /data could not be read at startup
 ///   ENOSPC   the volume is full; EDQUOT: the file's owner is at its quota.
@@ -225,23 +227,54 @@ pub fn sync(fs: &mut Fs) -> bool {
 ///   EINTR    not finished: one call sends a bounded number of requests, and
 ///            an app that has used up its allowance is not served until it is
 ///            back within it. Call again.
-/// The wait is what keeps one app's syncs from holding the runtime for
-/// more than a part of the time (writeback::Limiter).
-pub fn fsync(fs: &mut Fs, scope: Option<&str>, app: usize, now_ns: u64) -> (i32, u64) {
+/// The allowance (writeback::Limiter) keeps one app's syncs from taking
+/// more than a part of Storage's time.
+pub enum Sync {
+    Now(i32),
+    Later(u32),
+}
+static mut NEXT_WANT: u32 = 0;
+pub fn fsync(fs: &mut Fs, scope: Option<&str>, app: usize, now_ns: u64) -> Sync {
     if scope.is_some_and(|s| s != DIR && !s.starts_with("/data/")) {
-        return (0, 0); // nothing outside /data is ever stored
+        return Sync::Now(0); // nothing outside /data is ever stored
     }
     let limit = unsafe { &mut *core::ptr::addr_of_mut!(LIMIT) };
     if !limit.ready(app, now_ns) {
-        return (Why::Later as i32, 0);
+        return Sync::Now(Why::Later as i32);
     }
-    let (r, used) = saver().sync(fs, &mut Storage(0), scope);
-    let wait = limit.charge(app, used);
+    let id = unsafe {
+        NEXT_WANT = NEXT_WANT.wrapping_add(1);
+        NEXT_WANT
+    };
+    match saver().want(fs, id, scope) {
+        Some(a) => Sync::Now(result(a, app, limit)),
+        None => Sync::Later(id),
+    }
+}
+/// The answer to the sync `id` of app `app`, once the write-back has it.
+pub fn answer(id: u32, app: usize) -> Option<i32> {
+    let a = saver().take_answer(id)?;
+    let limit = unsafe { &mut *core::ptr::addr_of_mut!(LIMIT) };
+    Some(result(a, app, limit))
+}
+fn result((r, used): writeback::Synced, app: usize, limit: &mut Limiter) -> i32 {
+    limit.charge(app, used);
     // Why's numbers are the errors: EIO, ENOSPC, EDQUOT and EINTR.
     match r {
-        Ok(()) => (0, wait),
-        Err(why) => (why as i32, 0),
+        Ok(()) => 0,
+        Err(why) => why as i32,
     }
+}
+/// A sync waits for its answer: the loop runs the write-back every pass
+/// and wakes soon.
+pub fn wanted() -> bool {
+    saver().wanted()
+}
+
+/// Is what changes in /data written back? (It was loaded whole and
+/// Storage is well; false with no data volume.)
+pub fn kept() -> bool {
+    saver().ready()
 }
 
 /// Is something on its way to Storage? The loop should come round again soon.

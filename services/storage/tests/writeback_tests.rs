@@ -87,7 +87,7 @@ pub struct Wire {
     pub c: Client,
     /// Every request sent: (op, path).
     sent: Vec<(u32, String)>,
-    /// Answer the next `n` requests with this op with EIO; `lost`: after
+    /// Synced the next `n` requests with this op with EIO; `lost`: after
     /// Storage has done them (only the reply is lost).
     fail: Option<(u32, usize, bool)>,
     /// The status those failures answer.
@@ -585,10 +585,13 @@ struct Late {
     held: Option<(Reply, usize)>,
     sends: usize,
     polls: usize,
+    /// Requests the client waited for (`call`).
+    calls: usize,
 }
 impl Port for Late {
     fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply {
         assert!(self.held.is_none(), "a request while another is on its way");
+        self.calls += 1;
         self.w.call(r, path, data)
     }
     fn data(&self) -> &[u8] {
@@ -616,7 +619,7 @@ impl Port for Late {
 }
 fn late(dev: &TestDisk, delay: usize) -> (Saver, Files, Late) {
     let (s, f, w) = start(dev);
-    (s, f, Late { w, delay, held: None, sends: 0, polls: 0 })
+    (s, f, Late { w, delay, held: None, sends: 0, polls: 0, calls: 0 })
 }
 
 #[test]
@@ -680,4 +683,95 @@ fn sync_takes_the_answer_on_its_way_first() {
     let (r, _) = s.sync(&mut f, &mut p, None);
     assert_eq!(r, Ok(()));
     assert_eq!(p.w.tree()[".a"], Some(bytes(3, 2 * PIECE)));
+}
+
+/// An app's fsync (Saver::want, data.rs `fsync`): the runtime's loop goes on
+/// between its requests, and the answer comes in the pass that hears the
+/// commit. Runs `passes` passes at most; returns the answer and the pass.
+fn wait_for(s: &mut Saver, f: &mut Files, p: &mut Late, id: u32, passes: usize) -> Option<(Synced, usize)> {
+    for n in 0..passes {
+        let unanswered = p.held.as_ref().is_some_and(|h| h.1 > 0);
+        let used = s.pass(f, p);
+        assert!(used <= 1, "pass {n} sent {used}");
+        if unanswered {
+            assert_eq!(used, 0, "pass {n} sent while a request was on its way");
+        }
+        if let Some(a) = s.take_answer(id) {
+            return Some((a, n));
+        }
+        assert!(s.wanted() && s.busy());
+    }
+    None
+}
+
+#[test]
+fn an_apps_sync_never_holds_the_loop() {
+    let dev = disk(512);
+    let (mut s, mut f, mut p) = late(&dev, 3);
+    let a = bytes(5, 3 * PIECE + 9);
+    f.write("/data/.a", &a);
+    f.write("/data/.b", b"not asked for");
+    assert!(s.want(&mut f, 1, Some("/data/.a")).is_none(), "the call waits");
+    let ((r, used), n) = wait_for(&mut s, &mut f, &mut p, 1, 200).expect("answered");
+    assert_eq!(r, Ok(()));
+    // Four pieces and the commit, each heard four passes after it went: no
+    // pass waited for Storage, so every other call was served meanwhile.
+    // (The pass that heard the commit went on to the background's next piece.)
+    assert_eq!((used, p.calls), (5, 0));
+    assert_eq!(n + 1, 5 * 4 + 1);
+    let sent: Vec<(u32, &str)> = p.w.sent.iter().map(|m| (m.0, m.1.as_str())).collect();
+    assert_eq!(sent[..5], [(PUT, ".a"), (PUT, ".a"), (PUT, ".a"), (PUT, ".a"), (COMMIT, "")], "its scope first, then the commit");
+    assert!(sent[5..].iter().all(|m| m.1 == ".b"));
+    assert_eq!(p.w.tree()[".a"], Some(a));
+    for _ in 0..40 {
+        s.pass(&mut f, &mut p);
+    }
+    assert!(!s.busy() && f.changed.is_empty() && p.calls == 0);
+}
+
+#[test]
+fn an_apps_sync_says_what_a_sync_would() {
+    let dev = disk(512);
+    let (mut s, mut f, mut p) = late(&dev, 1);
+    // Nothing to do: answered at once.
+    assert_eq!(s.want(&mut f, 1, Some("/data/none")), Some((Ok(()), 0)));
+    // Storage fails the piece: EIO, and the save is tried again later.
+    f.write("/data/x", b"x");
+    p.w.fail = Some((PUT, 1, false));
+    assert!(s.want(&mut f, 2, Some("/data/x")).is_none());
+    assert_eq!(wait_for(&mut s, &mut f, &mut p, 2, 50).map(|a| a.0 .0), Some(Err(Why::Io)));
+    assert!(f.changed.contains("/data/x"));
+    // The next sync tries it at once, and it goes.
+    assert!(s.want(&mut f, 3, Some("/data/x")).is_none());
+    assert_eq!(wait_for(&mut s, &mut f, &mut p, 3, 50).map(|a| a.0 .0), Some(Ok(())));
+    assert_eq!(p.w.tree()["x"], Some(b"x".to_vec()));
+    // Over the owner's quota: EDQUOT, as sync says.
+    let share = p.w.c.call(STATFS, 0, 0, 0, "", "", "app", &[]).map(|r| le32(&r.1, 20)).unwrap() as usize * 4096;
+    f.write("/data/app", &bytes(1, share + 4096));
+    assert!(s.want(&mut f, 4, Some("/data/app")).is_none());
+    assert_eq!(wait_for(&mut s, &mut f, &mut p, 4, 400).map(|a| a.0 .0), Some(Err(Why::Quota)));
+    // Asked again with nothing changed: not sent again for nothing.
+    assert_eq!(s.want(&mut f, 5, Some("/data/app")).map(|a| a.0).or_else(|| wait_for(&mut s, &mut f, &mut p, 5, 400).map(|a| a.0 .0)), Some(Err(Why::Quota)));
+    assert_eq!(p.calls, 0);
+    // A /data that was not loaded whole is never written: EIO at once.
+    assert_eq!(Saver::new().want(&mut f, 6, None).map(|a| a.0), Some(Err(Why::Io)));
+}
+
+#[test]
+fn syncs_of_several_apps_are_all_answered() {
+    let dev = disk(512);
+    let (mut s, mut f, mut p) = late(&dev, 2);
+    f.write("/data/one", &bytes(1, 2 * PIECE));
+    f.write("/data/two", b"2");
+    assert!(s.want(&mut f, 1, Some("/data/one")).is_none());
+    assert!(s.want(&mut f, 2, Some("/data/two")).is_none());
+    let (mut one, mut two) = (None, None);
+    for _ in 0..100 {
+        s.pass(&mut f, &mut p);
+        one = one.or_else(|| s.take_answer(1));
+        two = two.or_else(|| s.take_answer(2));
+    }
+    assert_eq!((one.map(|a| a.0), two.map(|a| a.0)), (Some(Ok(())), Some(Ok(()))));
+    assert!(!s.wanted() && p.calls == 0);
+    assert_eq!(p.w.tree(), f.kept());
 }

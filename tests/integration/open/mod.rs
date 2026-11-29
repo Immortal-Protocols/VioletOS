@@ -52,6 +52,8 @@ shipped! {
     proto = "../../../system/procmgr/proto.rs";
     server = "../../../system/procmgr/server.rs";
     memory = "../../../runtime/open/memory.rs";
+    // What a fault in the Open Runtime closes, and what it gives back (mod.rs `recover`).
+    contain = "../../../runtime/open/contain.rs";
     loopback = "../../../runtime/open/loopback.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
     slots = "../../../runtime/open/slots.rs";

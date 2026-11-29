@@ -184,35 +184,40 @@ pub fn decode_layout(b: &[u8]) -> Option<Layout> {
     })
 }
 
-/// Regions: the break's start and the break, the layout, a count, then
-/// each region as start, end and prot (u64 each).
+/// Regions: the break's start and the break, the layout, how many regions
+/// there are, then as many of them from `from` on as the window holds, each
+/// as start, end and prot (u64 each). An app may have more than one window
+/// holds (up to vma.rs MAX_REGIONS): REGIONS is asked again from where the
+/// last answer ended (memory.rs `refresh`).
 pub const fn max_regions() -> usize {
     (WINDOW - 16 - LAYOUT_BYTES - 8) / 24
 }
-pub fn encode_regions(brk_start: u64, brk: u64, layout: &Layout, vmas: &[Vma], out: &mut [u8]) -> bool {
-    if vmas.len() > max_regions() || out.len() < WINDOW {
-        return false;
-    }
+/// Returns how many regions went into `out`.
+pub fn encode_regions(brk_start: u64, brk: u64, layout: &Layout, vmas: &[Vma], from: usize, out: &mut [u8]) -> usize {
     out[..8].copy_from_slice(&brk_start.to_le_bytes());
     out[8..16].copy_from_slice(&brk.to_le_bytes());
     encode_layout(layout, &mut out[16..16 + LAYOUT_BYTES]);
     let mut at = 16 + LAYOUT_BYTES;
     out[at..at + 8].copy_from_slice(&(vmas.len() as u64).to_le_bytes());
     at += 8;
-    for v in vmas {
+    let page = vmas.get(from..).unwrap_or(&[]);
+    let page = &page[..page.len().min(max_regions()).min((out.len() - at) / 24)];
+    for v in page {
         out[at..at + 8].copy_from_slice(&v.start.to_le_bytes());
         out[at + 8..at + 16].copy_from_slice(&v.end.to_le_bytes());
         out[at + 16..at + 24].copy_from_slice(&u64::from(v.prot).to_le_bytes());
         at += 24;
     }
-    true
+    page.len()
 }
-pub fn decode_regions(b: &[u8]) -> Option<(u64, u64, Layout, Vec<Vma>)> {
+/// One answer to REGIONS holding `n` regions: the break's start, the
+/// break, the layout, the app's whole count, and those `n`.
+pub fn decode_regions(b: &[u8], n: usize) -> Option<(u64, u64, Layout, usize, Vec<Vma>)> {
     let layout = decode_layout(b.get(16..16 + LAYOUT_BYTES)?)?;
     let mut at = 16 + LAYOUT_BYTES;
-    let n = word_at(b, at)? as usize;
+    let total = word_at(b, at)? as usize;
     at += 8;
-    if n > max_regions() {
+    if n > max_regions() || total > super::vma::MAX_REGIONS + 64 {
         return None;
     }
     let mut vmas = Vec::with_capacity(n);
@@ -220,7 +225,7 @@ pub fn decode_regions(b: &[u8]) -> Option<(u64, u64, Layout, Vec<Vma>)> {
         vmas.push(Vma { start: word_at(b, at)?, end: word_at(b, at + 8)?, prot: word_at(b, at + 16)? as u32 });
         at += 24;
     }
-    Some((word_at(b, 0)?, word_at(b, 8)?, layout, vmas))
+    Some((word_at(b, 0)?, word_at(b, 8)?, layout, total, vmas))
 }
 
 /// argv and envp for LOAD_ARGS: the 16 random bytes, a u32 count of argv

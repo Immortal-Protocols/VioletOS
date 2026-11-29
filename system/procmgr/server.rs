@@ -55,6 +55,10 @@ pub struct Server {
     /// Each slot's screen surface: pool pages the Open Runtime sees too.
     pub surfaces: Vec<Vec<u32>>,
     load: Option<Load>,
+    /// Each slot's space is new (NEW) and no program was loaded into it
+    /// yet: LOAD is taken only then, so a running app never gets code or a
+    /// layout from it, and the trampoline region only after it.
+    loadable: Vec<bool>,
     /// One app's most pages (procmgr.rs `Space::cap`).
     pub app_cap: u32,
     pub served: u32,
@@ -74,6 +78,7 @@ impl Server {
             slices,
             surfaces: (0..n).map(|_| Vec::new()).collect(),
             load: None,
+            loadable: alloc::vec![false; n],
             app_cap: (app_pages - app_pages / 8) as u32,
             served: 0,
             denied: 0,
@@ -166,12 +171,31 @@ impl Server {
             READ | WRITE | POKE => self.copy(j, m.op, w, window).map(|()| none),
             READ_STRING => self.read_string(j, w[0], w[1] as usize, window).map(|(n, ended)| Ans { value: n as u32, arg: ended as u32, word: 0 }),
             ADD => self.add(j, w[0], w[1], m.value).map(|()| none),
+            // Each app's regions are bounded (vma.rs MAX_REGIONS), so this
+            // process's heap holds every app's at once: a split that would
+            // pass the bound is ENOMEM, as Linux's vm.max_map_count.
             REMOVE if w[0] <= w[1] => {
-                s.ok_or(EINVAL)?.remove(k, pool, w[0], w[1]);
+                let s = s.ok_or(EINVAL)?;
+                if !vma::room(&s.vmas, w[0], w[1], 0) {
+                    return Err(ENOMEM);
+                }
+                s.remove(k, pool, w[0], w[1]);
                 Ok(none)
             }
-            PROTECT => s.ok_or(EINVAL)?.protect(w[0], w[1], m.value & 7).map(|()| none),
-            BRK => Ok(word(s.ok_or(EINVAL)?.set_brk(k, pool, w[0]))),
+            PROTECT => {
+                let s = s.ok_or(EINVAL)?;
+                if !vma::room(&s.vmas, w[0], w[1], 0) {
+                    return Err(ENOMEM);
+                }
+                s.protect(w[0], w[1], m.value & 7).map(|()| none)
+            }
+            BRK => {
+                let s = s.ok_or(EINVAL)?;
+                if w[0] > s.brk && !vma::room(&s.vmas, s.brk, w[0], 1) {
+                    return Ok(word(s.brk));
+                }
+                Ok(word(s.set_brk(k, pool, w[0])))
+            }
             SYNC_CODE => {
                 s.ok_or(EINVAL)?.sync_code(w[0], w[1]);
                 Ok(none)
@@ -184,7 +208,11 @@ impl Server {
             MAP => self.map(j, m.value, w[0]).map(|()| none),
             REGIONS => {
                 let s = s.ok_or(EINVAL)?;
-                if encode_regions(s.brk_start, s.brk, &s.layout, &s.vmas, window) { Ok(none) } else { Err(ENOMEM) }
+                let from = usize::try_from(w[0]).map_err(|_| EINVAL)?;
+                if from > s.vmas.len() {
+                    return Err(EINVAL);
+                }
+                Ok(value(encode_regions(s.brk_start, s.brk, &s.layout, &s.vmas, from, window) as u32))
             }
             _ => Err(EINVAL),
         }
@@ -204,6 +232,7 @@ impl Server {
             }
         }
         self.spaces[j] = Some(s);
+        self.loadable[j] = true;
         Ok(())
     }
 
@@ -221,10 +250,14 @@ impl Server {
         if self.load.as_ref().is_some_and(|l| l.slot == j) {
             self.load = None;
         }
+        self.loadable[j] = false;
         match self.spaces[j].take() {
             Some(mut s) => {
                 s.destroy(&mut self.k, &mut self.pool);
                 self.release(j, &mut s);
+                // Kept for its family's count only (JOIN): no regions, no pages.
+                s.vmas = Vec::new();
+                s.object_slots = Vec::new();
                 self.retired[j] = Some(s);
             }
             // A slot half built when the Open Runtime faulted (contain.rs):
@@ -297,12 +330,17 @@ impl Server {
     /// (procmgr.rs `refuses`), except the trampoline region itself, which
     /// only the runtime maps (once a program is loaded).
     fn add(&mut self, j: usize, start: Va, end: Va, prot: u32) -> Result<(), i32> {
+        let loaded = !self.loadable[j];
         let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
         if start >= end || end > s.layout.user_top {
             return Err(EINVAL);
         }
+        if !vma::room(&s.vmas, start, end, 1) {
+            return Err(ENOMEM);
+        }
+        // The trampoline region: once, where the loaded program's layout put it.
         let stubs = s.layout.stubs;
-        let trampoline = start == stubs && end == stubs + REGION_WINDOW && prot == PROT_READ | PROT_EXEC && s.find(stubs).is_none();
+        let trampoline = loaded && start == stubs && end == stubs + REGION_WINDOW && prot == PROT_READ | PROT_EXEC && s.find(stubs).is_none();
         if !trampoline && s.refuses(start, end, prot & 7) {
             return Err(-13); // EACCES
         }
@@ -314,9 +352,14 @@ impl Server {
         if parent == child || child >= self.spaces.len() || self.spaces[parent].is_none() {
             return Err(EINVAL);
         }
+        // Only into a new space: the child's memory is the copy and nothing else.
+        if !self.loadable[child] || !self.spaces[child].as_ref().is_some_and(|c| c.vmas.is_empty()) {
+            return Err(EINVAL);
+        }
         let mut c = self.spaces[child].take().ok_or(EINVAL)?;
         let r = self.spaces[parent].as_ref().unwrap().fork_into(&mut c, &mut self.k, &mut self.pool);
         self.spaces[child] = Some(c);
+        self.loadable[child] = false;
         r
     }
 
@@ -339,7 +382,9 @@ impl Server {
 
     fn load(&mut self, j: usize, step: u32, arg: u32, w: [u64; 4], window: &mut [u8]) -> Message {
         let refused = |code: u32| Message::new(EINVAL as u32, 0, code);
-        if self.spaces[j].is_none() {
+        // Into a new space only (NEW, nothing loaded or added since): a
+        // running app's regions and layout are never the loader's to change.
+        if !self.loadable[j] || !self.spaces[j].as_ref().is_some_and(|s| s.vmas.is_empty() || self.load.as_ref().is_some_and(|l| l.slot == j && l.plan.is_some())) {
             return refused(0);
         }
         if step == LOAD_HEAD {
@@ -348,7 +393,10 @@ impl Server {
                 return refused(0);
             }
             let l = self.load.get_or_insert_with(|| Load { slot: j, heads: [None, None], plan: None, args: Vec::new() });
-            if l.slot != j || l.plan.is_some() {
+            if l.slot == j && l.plan.is_some() {
+                return refused(0); // its plan is made: no new headers
+            }
+            if l.slot != j {
                 *l = Load { slot: j, heads: [None, None], plan: None, args: Vec::new() };
             }
             // Copied out of the window before anything reads it.
@@ -359,6 +407,8 @@ impl Server {
         let (k, pool) = (&mut self.k, &mut self.pool);
         let s = self.spaces[j].as_mut().unwrap();
         let r: Result<Option<Message>, u32> = match step {
+            // One plan per load: the layout is set once.
+            LOAD_BEGIN if l.plan.is_some() || !s.vmas.is_empty() => Err(0),
             LOAD_BEGIN => (|| {
                 let layout = decode_layout(&window[..LAYOUT_BYTES]).ok_or(0u32)?;
                 let (head, len) = l.heads[0].as_ref().ok_or(0u32)?;
@@ -385,7 +435,10 @@ impl Server {
             }
             LOAD_FINISH => match (l.plan.take(), decode_args(&l.args)) {
                 (Some(p), Some((argv, envp, random))) => match procmgr::load_finish(s, k, pool, p, &argv, &envp, random) {
-                    Ok(loaded) => Ok(Some(with_words(Message::new(0, 0, 0), &[loaded.entry, loaded.sp]))),
+                    Ok(loaded) => {
+                        self.loadable[j] = false;
+                        Ok(Some(with_words(Message::new(0, 0, 0), &[loaded.entry, loaded.sp])))
+                    }
                     Err(_) => Err(2),
                 },
                 _ => Err(0),

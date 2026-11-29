@@ -771,6 +771,7 @@ impl Runtime {
                 (!super::trusted_ui::pending(pid, *cap)).then_some(super::trusted_ui::RESTART)
             }
             Wait::Present { result } => (!self.present_pending(i)).then_some(*result),
+            Wait::Sync { id } => super::data::answer(*id, i),
             Wait::Vsync { after, ptr } => {
                 if self.beam.frame <= *after {
                     return None;

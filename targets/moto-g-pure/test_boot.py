@@ -7,6 +7,7 @@ This exercises boot through app launch. Peripheral responses require a phone.
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import argparse
+import os
 import binascii
 import json
 import struct
@@ -55,15 +56,27 @@ def run_aarch64():
         out = Path(tmp)
         # The handset's supervisor and packages are built against its kernel's
         # configuration, so QEMU's kernel must have as many cores (seL4's
-        # object sizes and SMP calls differ). VIOLET_CORES=4 make moto with
-        # make qemu-image runs the handset loader's SMP path on four.
-        cores = json.loads((qemu64 / "qemu64.json").read_text()).get("cores", 1)
+        # object sizes and SMP calls differ). make qemu-image builds QEMU's
+        # for its board (4); when the handset's count differs (1 by default:
+        # targets/moto-g-pure/README.md "SMP"), a QEMU kernel for that many is
+        # built here once, beside it, and the handset loader linked to it.
         saved = json.loads((moto64 / "loader.json").read_text())["defines"]
-        handset = int(next((d.split("=")[1] for d in saved if d.startswith("-DVIOLET_CORES=")), "1"))
-        if handset != cores:
-            raise SystemExit(f"the handset image is built for {handset} core(s), QEMU's kernel for {cores}: "
-                             f"VIOLET_CORES={cores} make moto, or VIOLET_CORES={handset} make qemu-image")
-        build64.link_loader(moto64, out, qemu64 / "kernel/kernel.elf", cores=cores)
+        cores = int(next((d.split("=")[1] for d in saved if d.startswith("-DVIOLET_CORES=")), "1"))
+        kernel = qemu64 / "kernel/kernel.elf"
+        if json.loads((qemu64 / "qemu64.json").read_text()).get("cores", 1) != cores:
+            kspec = importlib.util.spec_from_file_location("violet_kernel64", repo / "kernel/sel4/aarch64/build.py")
+            kbuild = importlib.util.module_from_spec(kspec)
+            kspec.loader.exec_module(kbuild)
+            before = os.environ.get("VIOLET_CORES")
+            os.environ["VIOLET_CORES"] = str(cores)
+            try:
+                kernel = kbuild.build(repo / f"build/sel4/qemu-aarch64-{cores}core") / "kernel.elf"
+            finally:
+                if before is None:
+                    del os.environ["VIOLET_CORES"]
+                else:
+                    os.environ["VIOLET_CORES"] = before
+        build64.link_loader(moto64, out, kernel, cores=cores)
         cc = Path(json.loads((moto64 / "loader.json").read_text())["cc"])
         # The handset's firmware routes every core's private interrupts (the
         # virtual timer's PPI, the SGIs the kernel's cores signal each other
@@ -132,7 +145,7 @@ def run_aarch64():
                 wait(f"Home at ({x}, {y})", lambda: word(0x79450000 + 4 * (720 * y + x)) == color)
             wait("Radio's Wi-Fi memory IPC", lambda: word(pa("wifi_memory_checks")) > 0)
             assert word(pa("check_failed")) == 0, f"a supervisor check failed at line {word(pa('check_failed'))}"
-            print(f"AArch64 Moto loader entered at EL2, started {cores} cores, dropped to EL1 and started seL4; the supervisor wired every "
+            print(f"AArch64 Moto loader entered at EL2, started {cores} core{'s' if cores > 1 else ''}, dropped to EL1 and started seL4; the supervisor wired every "
                   "process and the Open Runtime presented Home; Radio's memory IPC reached the kernel extension.")
         finally:
             finish(guest)

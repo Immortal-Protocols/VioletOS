@@ -306,11 +306,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # The Open Runtime's CSpace is its own small one (pages.rs
                 # RUNTIME_CNODE_BITS); the process manager's holds the pool.
                 *(["--cfg", "open_runtime"] if name == "open" else []),
-                # On AArch32 the process manager, the Sentinel and Runtime are
-                # Thumb-2 (a page or two smaller each): the 32-bit handset's
-                # catalog has to hold the process manager within its 1.25 MiB
-                # beside everything it held before.
-                *(["-Ctarget-feature=+thumb-mode"] if name in ("procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
+                # On AArch32 the Open Runtime, the process manager, the
+                # Sentinel and Runtime are Thumb-2 (a quarter smaller): the
+                # 32-bit handset's catalog has to hold the process manager
+                # within its 1.25 MiB beside everything it held before.
+                *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr") else []),

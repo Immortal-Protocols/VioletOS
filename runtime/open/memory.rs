@@ -186,19 +186,31 @@ impl Space {
         status(&call(request(NEW, slot as usize, 0, 0, &[])))?;
         Ok(Space { index: slot as usize, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new() })
     }
-    /// Read the process manager's regions, break and layout (after a load or fork).
+    /// Read the process manager's regions, break and layout (after a load
+    /// or fork): as many requests as the regions take windows.
     pub fn refresh(&mut self) -> bool {
-        let r = call(request(REGIONS, self.index, 0, 0, &[]));
-        if status(&r).is_err() {
-            return false;
-        }
-        match with(|l| decode_regions(l.window())) {
-            Some((bs, b, layout, vmas)) => {
-                (self.brk_start, self.brk, self.layout, self.vmas) = (bs, b, layout, vmas);
-                true
+        let mut vmas = Vec::new();
+        loop {
+            let r = call(request(REGIONS, self.index, 0, 0, &[vmas.len() as u64]));
+            if status(&r).is_err() {
+                return false;
             }
-            None => false,
+            let Some((bs, b, layout, total, page)) = with(|l| decode_regions(l.window(), r.value as usize)) else { return false };
+            vmas.extend(page);
+            if vmas.len() > total || (r.value == 0 && vmas.len() < total) {
+                return false;
+            }
+            if vmas.len() == total {
+                (self.brk_start, self.brk, self.layout, self.vmas) = (bs, b, layout, vmas);
+                return true;
+            }
         }
+    }
+    /// Whether [start, end) may change with `adds` new regions within the
+    /// bound on an app's regions (vma.rs MAX_REGIONS): mmap, munmap and
+    /// mprotect answer ENOMEM otherwise, as the process manager would.
+    pub fn room(&self, start: Va, end: Va, adds: usize) -> bool {
+        vma::room(&self.vmas, start, end, adds)
     }
     /// A thread: its TCB (and with MCS its scheduling context) made in the
     /// app's kernel memory and copied into slots of this process, with
@@ -358,8 +370,10 @@ impl Space {
         if start >= end {
             return;
         }
-        call(request(REMOVE, self.index, 0, 0, &[start, end]));
-        self.carve(start, end);
+        // Refused only past the bound on regions (`room`), which callers check first.
+        if status(&call(request(REMOVE, self.index, 0, 0, &[start, end]))).is_ok() {
+            self.carve(start, end);
+        }
     }
     /// The regions `remove` leaves (procmgr.rs `remove`: the trampoline stays).
     fn carve(&mut self, start: Va, end: Va) {

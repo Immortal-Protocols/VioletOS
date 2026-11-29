@@ -149,6 +149,10 @@ pub enum Wait {
     /// A call that finished while its app was frozen (lifecycle or Shield):
     /// answered with `result` once the app runs again (`wake`).
     Held { result: i32 },
+    /// fsync, fdatasync or sync: until the write-back has its scope on the
+    /// volume and committed (data.rs `fsync`), which the loop carries on
+    /// between other calls.
+    Sync { id: u32 },
     /// A present waiting for the panel to scan past its rows (scanout.rs);
     /// answers the write with `result`.
     Present { result: i32 },
@@ -961,6 +965,7 @@ impl Runtime {
                         Wait::Present { result } | Wait::Held { result } => result,
                         Wait::Vsync { .. } => 0,
                         Wait::Signal => syscall::EAGAIN,
+                        Wait::Sync { .. } => syscall::EIO,
                     };
                     self.wake(index, slot, result);
                 }
@@ -1161,8 +1166,10 @@ impl Runtime {
     fn usb_installs(&mut self) {}
 
     fn poll_runtime(&mut self) {
-        let t0 = sys::now_ns();
+        let w = sys::now_ns();
         data::flush(&mut self.fs);
+        let t0 = sys::now_ns();
+        self.stats.step(3, t0.wrapping_sub(w));
         self.wifi.tick(&self.fs, t0, timesync::wall_ns(t0) / 1_000_000_000);
         // Bluetooth sharing (hci.rs): its own clean-up after an app closed.
         hci::tick();
@@ -1433,9 +1440,9 @@ impl Runtime {
                     c.1 = 0;
                 }
                 log!(
-                    "stats: {} loops/s, asleep {}%, {} faults/s [{}], slowest poll {} us (flush {} focus {} touch {}), slowest pass {} us, {} threads ({} waiting), heap {} free blocks {} KiB",
+                    "stats: {} loops/s, asleep {}%, {} faults/s [{}], slowest poll {} us (ticks {} focus {} touch {} write-back {}), slowest pass {} us, {} threads ({} waiting), heap {} free blocks {} KiB",
                     self.stats.loops / secs, self.stats.slept_ns / 10_000_000 / secs, self.stats.faults / secs, top.trim_end(), self.stats.slowest_poll / 1000,
-                    self.stats.slowest_step[0] / 1000, self.stats.slowest_step[1] / 1000, self.stats.slowest_step[2] / 1000,
+                    self.stats.slowest_step[0] / 1000, self.stats.slowest_step[1] / 1000, self.stats.slowest_step[2] / 1000, self.stats.slowest_step[3] / 1000,
                     self.stats.slowest_pass / 1000, threads, waiting, blocks, free / 1024
                 );
                 self.stats = Stats { since: now, ..Stats::default() };
@@ -1473,8 +1480,17 @@ impl Runtime {
             net::linger_tick(now);
             // The write-back's request with Storage: heard as soon as it is
             // answered, so the next piece goes (data.rs), between app calls.
-            if data::waiting() {
+            if data::waiting() || data::wanted() {
+                let t = sys::now_ns();
                 data::flush(&mut self.fs);
+                self.stats.step(3, sys::now_ns().wrapping_sub(t));
+                // Runtime's Storage lane makes the request below this loop's
+                // priority: while apps keep the loop busy it steps aside once
+                // a pass, or the lane (and the sync waiting on it) would
+                // wait for the next relief (cores.rs RELIEF_NS).
+                if handled > 0 && data::waiting() {
+                    sys::relieve();
+                }
             }
             self.check_waiters();
             if now.wrapping_sub(self.last_sentinel) >= 100_000_000 {
@@ -1549,7 +1565,7 @@ impl Runtime {
                     wake = wake.min(d);
                 }
                 match w {
-                    Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } => {}
+                    Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } => {}
                     Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
                     w if !polled(app, w) => {}
                     _ => wake = wake.min(now + 2_000_000),
@@ -1559,7 +1575,9 @@ impl Runtime {
         if let Some(t) = self.signal_wake(now) {
             wake = wake.min(t); // signal timers (syscall.rs)
         }
-        if data::waiting() {
+        if data::wanted() {
+            wake = wake.min(now + 100_000); // a sync waits on the write-back's passes
+        } else if data::waiting() {
             wake = wake.min(now + 1_000_000); // Storage's answer to the write-back
         }
         wake.min(now + 50_000_000)
@@ -1836,8 +1854,10 @@ pub struct Stats {
     since: u64,
     /// The busiest system calls: (number, count).
     calls: Vec<(u32, u32)>,
-    /// The slowest step of a Runtime poll: flush, focus, touch.
-    slowest_step: [u64; 3],
+    /// The slowest step of a Runtime poll: its ticks (Wi-Fi, Bluetooth,
+    /// network time, USB requests: a program USB starts is loaded here),
+    /// focus, touch; and the slowest write-back pass (data.rs `flush`).
+    slowest_step: [u64; 4],
     loops: u64,
     faults: u64,
     slowest_poll: u64,

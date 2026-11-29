@@ -43,6 +43,11 @@
 //!     it, so the runtime's loop goes on serving apps while Storage writes
 //!     (runtime/open/data.rs). One request is on its way at a time; `sync`
 //!     and everything else first wait for it (`finish`).
+//!   - An app's fsync, fdatasync or sync does not wait either (`want`): its
+//!     scope goes first in the passes that follow, then a commit, and the
+//!     pass that hears the commit (or a failure in scope) gives its answer
+//!     (`take_answer`), which `sync` would have given. Meanwhile the runtime
+//!     serves every other call. The runtime's own saves still `sync`.
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -196,6 +201,18 @@ struct Flight {
     op: u32,
     then: Then,
 }
+/// An fsync, fdatasync or sync waiting for its scope (`want`).
+struct Want {
+    id: u32,
+    scope: Option<String>,
+    /// Requests sent while it was first.
+    used: u32,
+}
+/// What a want is answered: `sync`'s result and the requests it took.
+pub type Synced = (Result<(), Why>, u32);
+/// Answers kept for the runtime to take (one per waiting call; a call
+/// whose thread is gone leaves one, and the oldest go first).
+const ANSWERS: usize = 32;
 struct Bad {
     path: String,
     why: Why,
@@ -221,6 +238,9 @@ pub struct Saver {
     age: u16,
     /// The request on its way (the background pass with a port that sends).
     flight: Option<Flight>,
+    /// Syncs waiting, the first being served.
+    wants: Vec<Want>,
+    answers: Vec<(u32, Synced)>,
 }
 
 fn within(path: &str, scope: Option<&str>) -> bool {
@@ -232,11 +252,120 @@ fn within(path: &str, scope: Option<&str>) -> bool {
 
 impl Saver {
     pub const fn new() -> Self {
-        Saver { stage: None, bad: Vec::new(), epoch: 0, ready: false, dirty: false, age: 0, flight: None }
+        Saver { stage: None, bad: Vec::new(), epoch: 0, ready: false, dirty: false, age: 0, flight: None, wants: Vec::new(), answers: Vec::new() }
     }
     /// Is something on its way to Storage? (The loop should come round soon.)
     pub fn busy(&self) -> bool {
-        self.flight.is_some() || (self.ready && (self.stage.is_some() || self.dirty))
+        self.flight.is_some() || !self.wants.is_empty() || (self.ready && (self.stage.is_some() || self.dirty))
+    }
+    /// A sync waits for its answer (`want`): every pass should run now.
+    pub fn wanted(&self) -> bool {
+        !self.wants.is_empty()
+    }
+
+    /// fsync, fdatasync or sync of `scope` (as `sync`), answered later:
+    /// `Some` is the answer now (nothing to wait for, or /data is not
+    /// written back), `None` that `take_answer(id)` will have it after some
+    /// pass. A failed save in scope is tried at once, as `sync` does.
+    pub fn want(&mut self, v: &mut dyn View, id: u32, scope: Option<&str>) -> Option<Synced> {
+        if !self.ready {
+            return Some((Err(Why::Io), 0));
+        }
+        if let Some(why) = self.bad.iter().find(|b| within(&b.path, scope) && !v.changed().contains(b.path.as_str())).map(|b| b.why) {
+            return Some((Err(why), 0)); // not queued: nothing will try it again
+        }
+        for b in &mut self.bad {
+            if within(&b.path, scope) {
+                b.wait = 0;
+            }
+        }
+        if self.flight.is_none() && !self.dirty && !self.pending(v, scope) {
+            return Some((Ok(()), 0));
+        }
+        self.wants.push(Want { id, scope: scope.map(String::from), used: 0 });
+        None
+    }
+    /// The answer to want `id`, once a pass gave it.
+    pub fn take_answer(&mut self, id: u32) -> Option<Synced> {
+        let at = self.answers.iter().position(|a| a.0 == id)?;
+        Some(self.answers.remove(at).1)
+    }
+    fn give(&mut self, at: usize, r: Result<(), Why>) {
+        let w = self.wants.remove(at);
+        if self.answers.len() >= ANSWERS {
+            let _ = self.answers.remove(0);
+        }
+        self.answers.push((w.id, (r, w.used)));
+    }
+    /// Synced every want whose scope is on the volume and committed, or
+    /// that cannot be: a save in scope failed since it asked, or /data is
+    /// no longer written back.
+    fn settle_wants(&mut self, v: &dyn View) {
+        let mut at = 0;
+        while at < self.wants.len() {
+            let scope = self.wants[at].scope.clone();
+            let scope = scope.as_deref();
+            let failed = self.bad.iter().find(|b| within(&b.path, scope) && b.wait > 0).map(|b| b.why);
+            let r = match failed {
+                _ if !self.ready => Some(Err(Why::Io)),
+                Some(why) => Some(Err(why)),
+                None if self.flight.is_none() && !self.dirty && !self.pending(v, scope) => Some(Ok(())),
+                None if self.wants[at].used >= SYNC => Some(Err(Why::Later)),
+                None => None,
+            };
+            match r {
+                Some(r) => self.give(at, r),
+                None => at += 1,
+            }
+        }
+    }
+    /// The pass while a sync waits: its scope first (the first want's),
+    /// then the commit, without waiting for Storage when the port can send.
+    fn pass_wanted(&mut self, v: &mut dyn View, port: &mut dyn Port) -> u32 {
+        let scope = self.wants[0].scope.clone();
+        let scope = scope.as_deref();
+        // A replacement of a file nobody waits for starts over later (as `sync`).
+        if let Some(st) = &self.stage {
+            if !within(&st.path, scope) && self.pending(v, scope) {
+                v.set_changed(&st.path, true);
+                self.stage = None;
+            }
+        }
+        let mut used = self.run_sending(v, port, PASS, scope, true);
+        self.wants[0].used += used;
+        if self.flight.is_some() {
+            return used;
+        }
+        self.settle_wants(v);
+        if self.wants.is_empty() {
+            return used;
+        }
+        let scope = self.wants[0].scope.clone();
+        let scope = scope.as_deref();
+        if self.pending(v, scope) {
+            // Nothing could be sent: a removal held back by a save that failed.
+            if used == 0 {
+                self.give(0, Err(Why::Io));
+            }
+            return used;
+        }
+        // Its scope is all sent: the commit.
+        if self.dirty {
+            let before = used;
+            if !self.sent(port, true, COMMIT, 0, 0, 0, DIR, &[], Then::Commit, &mut used) && !self.commit(port, &mut used) {
+                // Storage would not commit: what was sent may not survive a cut.
+                self.wants[0].used += used - before;
+                while !self.wants.is_empty() {
+                    self.give(0, Err(Why::Io));
+                }
+                return used;
+            }
+            self.wants[0].used += used - before;
+        }
+        if self.flight.is_none() {
+            self.settle_wants(v);
+        }
+        used
     }
     /// A request is on its way to Storage (`Port::send`).
     pub fn waiting(&self) -> bool {
@@ -324,6 +453,9 @@ impl Saver {
         for b in &mut self.bad {
             b.wait = b.wait.saturating_sub(1);
         }
+        if !self.wants.is_empty() {
+            return self.pass_wanted(v, port);
+        }
         let mut used = self.run_sending(v, port, PASS, None, true);
         if self.flight.is_some() {
             return used;
@@ -364,7 +496,18 @@ impl Saver {
                 }
                 self.done(v, st.path, e)
             }
-            Then::Commit => self.dirty = r.is_err(),
+            Then::Commit => {
+                self.dirty = r.is_err();
+                if r.is_err() {
+                    // A sync waiting on it is not durable: EIO, as `sync` says.
+                    let waiting: Vec<usize> = (0..self.wants.len()).filter(|&i| !self.pending(v, self.wants[i].scope.as_deref())).collect();
+                    for i in waiting.into_iter().rev() {
+                        self.give(i, Err(Why::Io));
+                    }
+                } else {
+                    self.settle_wants(v);
+                }
+            }
         }
     }
     /// Wait for the request on its way, if there is one (`sync`, before
@@ -408,6 +551,10 @@ impl Saver {
             None if self.dirty && !self.commit(port, &mut used) => Err(Why::Io),
             None => Ok(()),
         };
+        // What this committed answers the syncs waiting for it too.
+        if r.is_ok() && scope.is_none() {
+            self.settle_wants(v);
+        }
         (r, used)
     }
     /// Why the path is not stored as it is now, if a save found that out.
