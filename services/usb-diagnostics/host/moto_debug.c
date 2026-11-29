@@ -120,7 +120,8 @@ int main(void) {
           for (unsigned j = 56; j < 64; j++) printf("%02x", mark[j]);
           printf("\"}");
         }
-        // The AArch64 loader's cores: CPU_ON answers, which came up, their entry levels (core n at n).
+        // The AArch64 loader's cores: CPU_ON answers, which came up, their steps (core n at n;
+        // four bits each: a probe image's larger steps are in smp_notes).
         unsigned char cores[60];
         int cores_len = libusb_control_transfer(h, 0xc0, 0x5b, 0, 0, cores, sizeof cores, 1000);
         if (cores_len == sizeof cores && !memcmp(cores, "VCO1", 4)) {

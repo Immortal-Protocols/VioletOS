@@ -210,8 +210,12 @@ def build(out, stock_path, probe_stage=None):
     # A probe image (targets/moto-g-pure/README.md, "SMP"): with a one-core
     # kernel, the loader starts cores 1 to VIOLET_PROBE_SMP-1 into its probe
     # entry, each trying one variant of the drop to EL1, and records how far
-    # each got (USB requests 0x5b and 0x5c).
+    # each got (USB requests 0x5b and 0x5c). Never in a release: the probing
+    # cores stay held in the trampoline's page, which the kernel then hands
+    # out as ordinary memory.
     if os.environ.get("VIOLET_PROBE_SMP"):
+        if os.environ.get("VIOLET_RELEASE") == "1":
+            sys.exit("VIOLET_PROBE_SMP is a bring-up image, never a release")
         if kernel_build.cores("moto") != "1":
             sys.exit("VIOLET_PROBE_SMP needs a one-core kernel")
         defines.append("-DVIOLET_PROBE_SMP=" + str(int(os.environ["VIOLET_PROBE_SMP"])))

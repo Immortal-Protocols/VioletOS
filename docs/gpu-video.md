@@ -8,7 +8,7 @@ Motorola sells the XT2163DL with a MediaTek Helio G25 (MT6762G). The kernel and 
 
 | Block | Where | What it is | Used by VioletOS |
 |---|---|---|---|
-| CPU | 8 x Cortex-A53 in two clusters | ARMv8-A with NEON (Advanced SIMD) | One core by default (`VIOLET_CORES=1`); four with `VIOLET_CORES=4` ([frame pipeline RFC](8ms-frame-pipeline-rfc.md)) |
+| CPU | 8 x Cortex-A53 in two clusters | ARMv8-A with NEON (Advanced SIMD) | All eight on the AArch64 image ([SMP](../targets/moto-g-pure/README.md#smp)); the 32-bit image runs one (`VIOLET_CORES`) |
 | GPU | `mfg_doma@13000000` (512 KiB, interrupt `RGX`, 570 MHz), `mfg_cfg@13ffe000`, `gpufreq` | Imagination PowerVR GE8320 (Rogue, Series8XE), with its power domains (MFG, MFG_ASYNC, MFG_CORE0) and clock mux | No |
 | Display engine | MMSYS `0x14000000`-`0x14015000`: DISP_MUTEX `0x14001000`, DISP_OVL0 `0x1400b000`, DISP_OVL0_2L `0x1400c000`, DISP_RDMA0 `0x1400d000`, DISP_WDMA0, colour, CCORR, AAL, gamma, dither, DSI0 `0x14014000`, DISP_RSZ0 | Layers blended in hardware (OVL0: four layers; OVL0_2L: two), read from memory through SMI larb0 | RDMA0's line counter (read-only, the Open Runtime's beam); OVL0's registers (read-only, Display's status page); one OVL0 layer in the `VIOLET_DISPLAY_OVERLAY=1` experiment (below) |
 | MDP | `mdp_rdma0@14004000`, `mdp_rsz0/1`, `mdp_wdma0`, `mdp_wrot0`, `mdp_tdshp0`, `mdp_ccorr0` | MediaTek's 2D engine: read, scale, rotate, convert colour (YUV to RGB), write back | No |
@@ -59,7 +59,7 @@ The `frames:` lines as logged: default build `present=20 present_avg_us=5076 ...
 5. **An open user-space driver** with a shader compiler for this core. This does not exist, and without it the kernel half has nothing to run.
 6. **Testing on the phone only.** QEMU has no model of the GPU; a wrong power sequence can hang the SoC, which on this phone means the watchdog and a fallback to slot A.
 
-**GPU compute for AI.** Nothing the Agent does on the phone is a neural network: speech recognition and the model run on the Mac ([the agent](../apps/open/agent/README.md)); the phone encodes the microphone as µ-law with a noise gate and decodes QR codes from camera frames, neither of which is heavy enough to need NEON code of its own. The MT6765 has no AI accelerator, and GPU compute here would need the whole stack above plus an OpenCL or Vulkan compute driver, which Imagination ships only closed. A model run on the phone would run on the CPU, with NEON, on up to eight A53 cores (VioletOS uses one, or four).
+**GPU compute for AI.** Nothing the Agent does on the phone is a neural network: speech recognition and the model run on the Mac ([the agent](../apps/open/agent/README.md)); the phone encodes the microphone as µ-law with a noise gate and decodes QR codes from camera frames, neither of which is heavy enough to need NEON code of its own. The MT6765 has no AI accelerator, and GPU compute here would need the whole stack above plus an OpenCL or Vulkan compute driver, which Imagination ships only closed. A model run on the phone would run on the CPU, with NEON, on up to eight A53 cores (the AArch64 image runs all eight).
 
 ## Video
 
@@ -76,5 +76,5 @@ What is realistic, in order:
 1. Make the Open Runtime's layer tear-free: two surfaces, swapped by Display at the Open Runtime's request (a change to the Open Runtime and the supervisor's surface mapping), then turn the layer on by default once someone has looked at the panel through a lock, a prompt, a power-off and a scroll in Ladybird.
 2. Confine the display port with M4U: a page table that maps scanout and the surfaces only, so a writable DISP_OVL0 cannot show other memory.
 3. Software video in an open app (dav1d or libvpx), measured on the phone, with a NEON YUV-to-RGB blit.
-4. More cores for apps (`VIOLET_CORES=4` by default needs the Wi-Fi rail start fixed without MCS, [the RFC](8ms-frame-pipeline-rfc.md#not-done-yet)).
+4. More cores on the 32-bit image (`VIOLET_CORES=4` there needs the Wi-Fi rail start fixed without MCS, [the RFC](8ms-frame-pipeline-rfc.md#not-done-yet)); the AArch64 image runs all eight.
 5. The GPU only if an open user-space driver for GE8320 appears; until then, nothing here depends on it.

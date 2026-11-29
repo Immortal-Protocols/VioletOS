@@ -207,9 +207,15 @@ trampoline64:
     isb
 // SMP notes (USB requests 0x5b and 0x5c, through supervisor.c): sixteen
 // blocks of eight words at 0x43fffc00, word n of each block core n's. The
-// first cache line (the first two blocks) is written only by the boot core
-// with its data cache off, the rest only by the secondaries, so a
-// secondary's cache line written back never overwrites the boot core's.
+// boot core writes the first cache line (the CPU_ON answers; a probe's
+// N_SEEN) and word 0 of N_TIME, with its data cache off; the secondaries
+// write the rest. A secondary at EL2 (MMU off) writes straight to memory;
+// one at EL1 (MMU on) writes through its cache and cleans each line at
+// once. Those lines are shared: a secondary's non-cacheable step written in
+// the few instructions between another core's cached store to the same
+// line and its clean is rolled back by that clean. The cached marks (step 7,
+// UP) are coherent and cannot be lost; an EL2 step can, so a core that
+// stops at EL2 may show an earlier step than the one it reached.
 #define SMP_NOTES 0x43fffc00
 #define N_CPU_ON  0x000             // the PSCI CPU_ON answer (0 is success)
 #define N_SEEN    0x020             // probe: its step as the boot core saw it (word 0: ticks waited)
@@ -227,7 +233,6 @@ trampoline64:
 #define N_ACTLR2  0x1a0             // probe: ACTLR_EL2 as the monitor left it
 #define N_TIME    0x1c0             // probe: the counter at entry (word 0: at the first CPU_ON)
 #define N_GICR    0x1e0             // probe: GICR_TYPER[63:32] of redistributor frame n, read at EL1
-#define PROBE_STAGE2 0x43010000     // probe: a zeroed page
 #if defined(VIOLET_PROBE_SMP)
 #define START_CORES VIOLET_PROBE_SMP
 #define SECONDARY_ENTRY probe64
@@ -245,15 +250,6 @@ trampoline64:
     // initialised. Before this core's MMU is on, so the notes go straight
     // to memory.
     ldr     x20, =SMP_NOTES
-#ifdef VIOLET_PROBE_SMP
-    // An empty stage-2 table for the probe's trap variants (every entry invalid).
-    ldr     x9, =PROBE_STAGE2
-    mov     x10, #4096
-27: str     xzr, [x9], #8
-    subs    x10, x10, #8
-    b.gt    27b
-    dsb     sy
-#endif
     // Every note cleared before any secondary runs.
     mov     x9, x20
     mov     x10, #0x200
@@ -264,7 +260,7 @@ trampoline64:
     str     w9, [x20, #N_TIME]
     dsb     sy
     mov     x19, #1
-20:     cmp     x19, #4
+20: cmp     x19, #4
     b.lt    21f
     sub     x1, x19, #4
     orr     x1, x1, #0x100
@@ -292,6 +288,38 @@ trampoline64:
     cmp     x19, #START_CORES
     b.lt    20b
     dsb     sy
+#ifndef VIOLET_PROBE_SMP
+    // The kernel's boot core waits, with no limit, for every core it is
+    // built for. Each marks "UP" (cleaned to memory) before it enters the
+    // kernel; one that has not within a second (refused by the monitor,
+    // stopped at EL2) ends the try now with a TOPRGU reset, as `fault`
+    // does, instead of a kernel that waits until the watchdog. The counter
+    // frequency is CNTFRQ_EL0, or the handset's 13 MHz if that is unset.
+    mrs     x21, cntpct_el0
+    mrs     x22, cntfrq_el0
+    ldr     x9, =1000000
+    cmp     x22, x9
+    b.hs    28f
+    ldr     x22, =13000000
+28: mov     x19, #1
+    ldr     w12, =0x5055            // "UP"
+29: add     x10, x20, x19, lsl #2
+    ldr     w11, [x10, #N_UP]
+    cmp     w11, w12
+    b.eq    17f
+    mrs     x9, cntpct_el0
+    sub     x9, x9, x21
+    cmp     x9, x22
+    b.lo    29b
+    ldr     x1, =0x10007000
+    mov     w2, #0x1209
+16: str     w2, [x1, #0x14]
+    dsb     sy
+    b       16b
+17: add     x19, x19, #1
+    cmp     x19, #START_CORES
+    b.lt    29b
+#endif
 #endif
 #ifdef VIOLET_PROBE_SMP
     // Probe image: wait (at most half a second, the data cache still off,

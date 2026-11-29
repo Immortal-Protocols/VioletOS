@@ -57,8 +57,8 @@ def run_aarch64():
         # The handset's supervisor and packages are built against its kernel's
         # configuration, so QEMU's kernel must have as many cores (seL4's
         # object sizes and SMP calls differ). make qemu-image builds QEMU's
-        # for its board (4); when the handset's count differs (1 by default:
-        # targets/moto-g-pure/README.md "SMP"), a QEMU kernel for that many is
+        # for its board (4); when the handset's count differs (8, both MT6762
+        # clusters: targets/moto-g-pure/README.md "SMP"), a QEMU kernel for that many is
         # built here once, beside it, and the handset loader linked to it.
         saved = json.loads((moto64 / "loader.json").read_text())["defines"]
         cores = int(next((d.split("=")[1] for d in saved if d.startswith("-DVIOLET_CORES=")), "1"))

@@ -540,6 +540,20 @@ fn the_load_meter() {
     assert_eq!(sensors::busier(None, Some(30)), Some(30));
     assert_eq!(sensors::busier(Some(30), None), Some(30));
     assert_eq!(sensors::busier(None, None), None);
+    // Power's status page as loadmeter.h's struct load_meter_page lays it out,
+    // core n's at 0xf00 + 0x20 n: core 1's is read from 0xf20, not core 0's.
+    let mut page = [0u32; 1024];
+    for (core, (seq, runs, window, busy)) in [(2u32, 7u32, 0x1_0000_0010u64, 0x5u64), (4, 9, 0x20, 0x2_0000_0003)].into_iter().enumerate() {
+        let at = (0xf00 + 0x20 * core) / 4;
+        page[at..at + 6].copy_from_slice(&[seq, runs, window as u32, (window >> 32) as u32, busy as u32, (busy >> 32) as u32]);
+    }
+    assert_eq!(sensors::meter_read(0, |w| page[w]), (2, c(7, 0x1_0000_0010, 5), 2));
+    assert_eq!(sensors::meter_read(1, |w| page[w]), (4, c(9, 0x20, 0x2_0000_0003), 4));
+    // With one core, core 1's meter never runs: no figure from it, core 0's is followed.
+    let (mut m0, mut m1) = (Meter::new(), Meter::new());
+    m0.load(100, c(1, 26_000, 0));
+    let one = sensors::meter_read(1, |w| if w >= 0xf20 / 4 { 0 } else { page[w] }).1;
+    assert_eq!(sensors::busier(m0.load(200, c(2, 52_000, 13_000)), m1.load(200, one)), Some(50));
 }
 
 #[test]

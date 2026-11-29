@@ -309,14 +309,7 @@ impl Hardware {
         let now = crate::process::now_ms();
         let mut load = [None; 2];
         for (i, meter) in self.meter.iter_mut().enumerate() {
-            let m = (STATUS_PAGE + 0xf00 + 0x20 * i) as *const u32;
-            let count = sensors::meter_snapshot(|| unsafe {
-                let seq = m.read_volatile();
-                let runs = m.add(1).read_volatile();
-                let window = m.add(2).read_volatile() as u64 | (m.add(3).read_volatile() as u64) << 32;
-                let busy = m.add(4).read_volatile() as u64 | (m.add(5).read_volatile() as u64) << 32;
-                (seq, sensors::MeterCount { runs, window, busy }, m.read_volatile())
-            });
+            let count = sensors::meter_snapshot(|| sensors::meter_read(i, |w| unsafe { (STATUS_PAGE as *const u32).add(w).read_volatile() }));
             load[i] = meter.load(now, count);
         }
         sensors::busier(load[0], load[1])
@@ -537,7 +530,7 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
         6 => {
             // The supervisor's load meters (system/supervisor/loadmeter.h): core
             // 0's six words, the time, core 1's first five (seq, runs, window, busy low).
-            let m = (STATUS_PAGE + 0xf00) as *const u32;
+            let m = (STATUS_PAGE + sensors::METER_OFFSET) as *const u32;
             let mut w = [0; 12];
             for (i, v) in w.iter_mut().take(6).enumerate() {
                 *v = unsafe { m.add(i).read_volatile() };

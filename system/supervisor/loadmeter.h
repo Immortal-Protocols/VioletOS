@@ -17,6 +17,12 @@
 // load. It never delays anyone (everything else preempts it); its cost is
 // the spin, LM_WINDOW_US in every 100 ms, which keeps the core out of WFI for
 // that long when it would otherwise idle.
+//
+// The threads share the supervisor's address space but have no IPC buffer
+// (libsel4 keeps one buffer pointer per program, the root thread's): like
+// the timekeeper they make register-only calls (tk_wait). A plain seL4_Wait
+// would store the message registers into the root thread's buffer, and the
+// meter on core 1 runs while the supervisor does.
 #pragma once
 
 enum {
@@ -49,7 +55,7 @@ static void lm_run(unsigned core) {
   if (!per_us) per_us = 1;
   unsigned long long window = LM_WINDOW_US * per_us, gap = LM_GAP_US * per_us;
   for (;;) {
-    seL4_Wait(lm_ntfn[core], 0);
+    tk_wait(lm_ntfn[core]);
     unsigned long long start = vm_counter(), last = start, now = start, busy = 0;
     while ((now = vm_counter()) - start < window) {
       if (now - last > gap) busy += now - last;
