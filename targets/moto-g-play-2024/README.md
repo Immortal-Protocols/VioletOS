@@ -91,10 +91,13 @@ is unavailable until the Richtek RT9426A gauge on GENI I²C is supported.
 
 The radio service inspects the Qualcomm SMEM partition table for the
 application processor’s shared region with modem host 1. It reports Wi-Fi
-offline. The stock device tree and Android boot log identify the next
-dependency. Boot the signed `modem.mdt` on the Khaje modem remote processor
-and establish the `IPCRTR` GLINK channel. Android then discovers WLFW in
-`msm/modem/wlan_pd`, supplies `bdwlan_fogona_epa.bin`, and brings up the
+offline. The optional modem bring-up image stages the signed Khaje modem
+firmware in RAM, calls Qualcomm PAS for authentication and startup, and
+tries a GLINK version exchange and opens `IPCRTR` through the AP/modem SMEM
+partition. These stages report to the loader log. The stock device tree and Android boot log
+identify the remaining transport and radio work. After opening the
+`IPCRTR` GLINK channel, Android serves modem storage over QRTR and
+discovers WLFW in `msm/modem/wlan_pd`. It supplies `bdwlan_fogona_epa.bin`, and brings up the
 ICNSS copy engines at `0x0c800000` (SMMU stream ID `0x1a0`). The RETUS
 `-21` factory radio bundle contains `NON-HLOS.bin`, an Android sparse ext4
 image. Its `/image` directory contains the 9,100-byte modem metadata, split
@@ -102,11 +105,13 @@ modem segments, `wlanmdsp.mbn`, board data and `regdb.bin`. The modem’s
 loadable segments fit the device tree’s 105 MiB reservation starting at
 `0x4ab00000`. The WLAN board file is 26,328 bytes with SHA-256
 `411677bd19a34eb9baba36ee5a70ac4b2192cad422defeb912bfae5422c87b8d`.
-A Wi-Fi
-acceptance run needs a real scan, association, DHCP lease and packet
+A Wi-Fi acceptance run needs a real scan, association, DHCP lease and packet
 exchange. [Linux GLINK over SMEM](https://github.com/torvalds/linux/blob/v6.12/drivers/rpmsg/qcom_glink_smem.c)
 and [ath10k SNOC](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/ath/ath10k/snoc.c)
-describe the transports.
+describe the transports. The [AuPad SM6225 port](https://github.com/sleeply4cat/aupad-linux/blob/main/docs/PORT.md#remoteprocs-2026-10-30)
+also records its modem storage and process-domain prerequisites on Khaje.
+The Moto’s stock Android log shows reads of `modem_fs1` and `modem_fs2`
+before the WLAN process domain comes up.
 
 To stage these files for native radio development, run the extractor against
 the same local RETUS ZIP used for touch. It checks the factory radio image
@@ -116,7 +121,14 @@ against the modem reservation. The resulting archive stays under `build/`.
 ```sh
 build/sel4/venv/bin/python -m pip install dissect.extfs
 build/sel4/venv/bin/python targets/moto-g-play-2024/extract_wlan.py /path/to/factory.zip
+python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-wlan --timeout-sec 90 \
+    --wlan-firmware build/moto-fogona/wlan-firmware.tar
 ```
+
+Use `fastboot boot build/sel4/fogona-wlan/boot.img` and collect the loader log
+with `fogona-host log`. The last modem line identifies the PAS or GLINK
+stage reached. The modem variant is experimental and DHCP, association,
+and the on-device handshake are still unverified.
 
 ## Boot slots and handset acceptance
 

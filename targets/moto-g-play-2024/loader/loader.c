@@ -78,6 +78,9 @@ extern const u8 root_bin[], root_bin_end[];
 extern const u8 initfs_cpio[], initfs_cpio_end[];
 extern const u8 vrk_blob[], vrk_blob_end[];
 extern const u8 touch_fw_blob[], touch_fw_blob_end[];
+extern const u8 modem_blob[], modem_blob_end[];
+void fogona_modem_boot(const u8 *image, u64 size, void (*log_value)(const char *, u64));
+
 
 static void log(const char *s) { pstore_puts(s); }
 static void logx(const char *s, u64 v) { pstore_puts(s); pstore_hex(v); pstore_puts("\n"); }
@@ -514,6 +517,11 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     logx("loader: image_end ", img1);
 
     fogona_probe_touch_spi();
+    if (fdt >= img0 && fdt < img1) {
+        logx("modem: boot image overlaps FDT ", fdt);
+    } else {
+        fogona_modem_boot(modem_blob, modem_blob_end - modem_blob, logx);
+    }
 
     /* Clear live MDSS framebuffer (720x1600 BGRA8888) with a visible Violet boot banner. */
     volatile u32 *fb32 = (volatile u32 *)0x5c000000ul;

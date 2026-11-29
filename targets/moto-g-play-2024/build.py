@@ -1,6 +1,6 @@
 """Build a bootable VioletOS AArch64 boot.img (Android boot v4) for Moto G Play 2024 (fogona).
 
-    python3 targets/moto-g-play-2024/build.py [--out DIR] [--timeout-sec N]
+    python3 targets/moto-g-play-2024/build.py [--out DIR] [--timeout-sec N] [--wlan-firmware TAR]
 
 Default output: build/sel4/fogona/boot.img. The handset trials used a temporary
 `fastboot boot`. See README.md in this directory for the slot B handoff.
@@ -169,7 +169,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -317,6 +317,12 @@ def build(out, timeout_sec=0, skip_initfs=False):
         print("Building without physical touch firmware. See targets/moto-g-play-2024/README.md.",
               file=sys.stderr)
         touch_fw_inc = 'touch_fw_blob:\ntouch_fw_blob_end:\n'
+    modem_inc = 'modem_blob:\nmodem_blob_end:\n'
+    if wlan_firmware is not None:
+        modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
+        modem_blob = out / "modem.bin"
+        modem.pack(wlan_firmware, modem_blob)
+        modem_inc = f'modem_blob: .incbin "{modem_blob}"\nmodem_blob_end:\n'
     (out / "loader-payload.S").write_text(
         '.section .payload,"a"\n'
         '.balign 16\n.global kernel_elf,kernel_elf_end\n'
@@ -329,6 +335,8 @@ def build(out, timeout_sec=0, skip_initfs=False):
         f'vrk_blob: .incbin "{vrk_path}"\nvrk_blob_end:\n'
         '.balign 16\n.global touch_fw_blob,touch_fw_blob_end\n'
         f'{touch_fw_inc}'
+        '.balign 16\n.global modem_blob,modem_blob_end\n'
+        f'{modem_inc}'
     )
     loader_flags = [
         cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
@@ -338,10 +346,12 @@ def build(out, timeout_sec=0, skip_initfs=False):
     ]
     run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
     run(loader_flags + ["-c", HERE / "loader/loader.c", "-o", "loader-main.o"])
+    run(loader_flags + ["-c", HERE / "loader/modem.c", "-o", "loader-modem.o"])
+    run(loader_flags + ["-c", HERE / "loader/modem_smem.c", "-o", "loader-modem-smem.o"])
     run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
     run([
         ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
-        "loader-head.o", "loader-main.o", "loader-payload.o", "-o", "loader.elf",
+        "loader-head.o", "loader-main.o", "loader-modem.o", "loader-modem-smem.o", "loader-payload.o", "-o", "loader.elf",
     ])
     run([objcopy, "-O", "binary", "loader.elf", "Image"])
     image_bytes = (out / "Image").read_bytes()
@@ -360,8 +370,9 @@ def main():
                    help="Auto-reboot timeout in seconds (0 = disable the timeout)")
     p.add_argument("--skip-initfs", action="store_true",
                    help="Reuse existing build/sel4/fogona/initfs.cpio if present")
+    p.add_argument("--wlan-firmware", type=Path, help="Experimental PAS boot using the extracted WLAN firmware tar")
     args = p.parse_args()
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware)
 
 
 if __name__ == "__main__":
