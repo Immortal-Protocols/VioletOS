@@ -139,8 +139,9 @@ on CE2. A subsequent probe connected the HTT endpoint and received its
 version response. The firmware completed a passive sweep of 20 channels
 across 2.4 GHz and non-DFS 5 GHz, and returned channel clear counters. The
 probe received no beacon frames, while stock Android found networks on
-both bands. Access-point discovery still requires the receive path for
-management frames.
+both bands. A firmware-managed extended scan also completed and its
+result cache contained zero access points. Access-point discovery still
+needs a comparison with the stock driver's RF initialization.
 
 To stage these files for native radio development, run the extractor against
 the same local RETUS ZIP used for touch. It checks the factory radio image
