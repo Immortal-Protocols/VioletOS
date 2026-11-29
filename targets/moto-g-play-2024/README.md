@@ -135,7 +135,12 @@ mapping needs unprivileged read/write permission for the radio's DMA
 requests. The stock SMMU reports nonsecure address translation queries
 unavailable, so use copy-engine traffic and context fault registers to verify
 the mapping. WMI INIT sent through CE3 returned WMI READY with status zero
-on CE2.
+on CE2. A subsequent probe connected the HTT endpoint and received its
+version response. The firmware completed a passive sweep of 20 channels
+across 2.4 GHz and non-DFS 5 GHz, and returned channel clear counters. The
+probe received no beacon frames, while stock Android found networks on
+both bands. Access-point discovery still requires the receive path for
+management frames.
 
 To stage these files for native radio development, run the extractor against
 the same local RETUS ZIP used for touch. It checks the factory radio image
@@ -157,7 +162,8 @@ Use `fastboot boot build/sel4/fogona-wlan/boot.img` and collect the loader log
 with `fogona-host log`. The last modem line identifies the PAS or GLINK
 stage reached. The loader currently includes PAS and GLINK discovery. The
 later firmware and DMA milestones were measured with standalone, temporary
-probes. Wi-Fi scan, association and DHCP are still pending.
+probes. A scan with access-point results, association and DHCP are still
+pending.
 
 ## Boot slots and handset acceptance
 
