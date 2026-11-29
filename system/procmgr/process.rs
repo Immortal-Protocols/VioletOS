@@ -1,0 +1,163 @@
+//! The process manager (component 27): every open app's memory, outside the
+//! Open Runtime. See README.md beside this file.
+//!
+//! One thread, one endpoint, which only the Open Runtime holds. The
+//! supervisor gives this process the app pool's untypeds, the ASID pool,
+//! the kernel memory the apps' objects are made from, the Open Runtime's
+//! fault endpoint (each app thread faults to a badged copy), the Open
+//! Runtime's CSpace (to place its copies of app threads) and VSpace (to map
+//! its heap, its image and the screen surfaces), a window shared with the
+//! Open Runtime and a status page only this process writes.
+//!
+//! At its first request (BOOT) it cuts the pool into pages: the first
+//! HEAP_PAGES are mapped into the Open Runtime as its heap, the next
+//! MANAGER_HEAP_PAGES are this process's heap, and every other page is
+//! mapped here only, at POOL_VA + index * PAGE. server.rs answers the rest.
+#[path = "../../runtime/open/vma.rs"]
+pub mod vma;
+#[path = "../../runtime/open/signal.rs"]
+pub mod signal;
+#[path = "../../runtime/arch/signal64.rs"]
+pub mod signal64;
+#[path = "../../runtime/open/lifecycle.rs"]
+pub mod lifecycle;
+#[path = "../../runtime/open/heap.rs"]
+pub mod heap;
+#[path = "../../runtime/open/pool.rs"]
+pub mod pool;
+#[path = "sys.rs"]
+pub mod sys;
+#[path = "procmgr.rs"]
+pub mod procmgr;
+#[path = "proto.rs"]
+pub mod proto;
+#[path = "server.rs"]
+pub mod server;
+/// The errno values procmgr.rs answers with.
+pub mod syscall {
+    pub const EACCES: i32 = -13;
+    pub const EEXIST: i32 = -17;
+    pub const ENOMEM: i32 = -12;
+}
+
+use crate::protocol::Message;
+#[allow(unused_imports)]
+use vma::{Layout, Vma};
+use pool::{page_va, Kernel, Pool};
+use proto::*;
+use sys::{Object, PAGE, PAGE_OBJECT, POOL_BITS, POOL_PAGES};
+
+pub const HEAP_PAGES: usize = sys::HEAP_PAGES;
+/// The Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).
+const OPEN_RUNTIME: u32 = 9;
+/// 512 KiB of kernel objects per app (the slices the Open Runtime made before).
+const APP_KERNEL_BITS: u32 = 19;
+/// Its own boot heap, before the pool is cut.
+static mut BOOT_HEAP: [u64; 1024] = [0; 1024];
+
+/// The log line the shipped code writes: none here (this process has no log page).
+#[macro_export]
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        let _ = format_args!($($arg)*);
+    }};
+}
+
+fn status_page() -> &'static mut [u32] {
+    unsafe { core::slice::from_raw_parts_mut(sys::STATUS_VA as *mut u32, ST_WORDS) }
+}
+fn window() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(sys::WINDOW_VA as *mut u8, WINDOW) }
+}
+
+/// Cut the pool into pages and map them: the runtime's heap into the
+/// runtime, this process's heap and every app page here.
+fn cut(k: &mut Kernel) -> Result<Pool, i32> {
+    let first = k.slot_run(POOL_PAGES as u32);
+    // Page tables for the runtime's view (heap, image, surfaces), apart
+    // from the apps' slices: 1 MiB covers the whole pool on either ABI.
+    let views = k.object(sys::SLOT_KERNEL, Object::Untyped, 20)?;
+    sys::set_view_tables(views);
+    let kept = HEAP_PAGES + sys::MANAGER_HEAP_PAGES;
+    let mut index = 0u32;
+    for (u, &bits) in POOL_BITS.iter().enumerate() {
+        for _ in 0..1u32 << (bits - sys::PAGE_BITS) {
+            let cap = first + index;
+            sys::retype(sys::SLOT_POOL + u as u32, PAGE_OBJECT, sys::PAGE_BITS, cap)?;
+            let va = page_va(index) as u64;
+            if (index as usize) < HEAP_PAGES {
+                sys::map_making_tables(k, views, cap, sys::SLOT_RT_PD, va)?;
+            } else {
+                sys::map_making_tables(k, sys::SLOT_KERNEL, cap, sys::SLOT_PD, va)?;
+            }
+            index += 1;
+        }
+    }
+    unsafe { heap::HEAP.add(page_va(HEAP_PAGES as u32), sys::MANAGER_HEAP_PAGES * PAGE) };
+    Ok(Pool::from_cut(first, kept))
+}
+
+pub fn run() -> ! {
+    unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 1024 * 8) };
+    let mut k = Kernel::new();
+    let mut server: Option<server::Server> = None;
+    let mut sealed = false;
+    let mut image_va = 0usize;
+    loop {
+        let (badge, m) = Message::receive(sys::SLOT_SERVER);
+        if badge != OPEN_RUNTIME {
+            continue;
+        }
+        let reply = match (m.op, server.as_mut()) {
+            (BOOT, None) => match cut(&mut k) {
+                Ok(pool) => {
+                    // The apps' kernel memory, as many 512 KiB slices as it holds.
+                    let mut slices = alloc::vec::Vec::new();
+                    while slices.len() < SLOTS {
+                        match k.object(sys::SLOT_KERNEL, Object::Untyped, APP_KERNEL_BITS) {
+                            Ok(u) => slices.push(u),
+                            Err(_) => break,
+                        }
+                    }
+                    let n = slices.len() as u32;
+                    let app_pages = pool.app_pages;
+                    let s = server::Server::new(core::mem::replace(&mut k, Kernel::new()), pool, slices, app_pages);
+                    let r = with_words(Message::new(0, 0, n), &[HEAP_PAGES as u64, app_pages as u64, POOL_PAGES as u64]);
+                    server = Some(s);
+                    r
+                }
+                Err(e) => answer(Err(-(e.abs()))),
+            },
+            // The unpacked /apps image: the pool's top pages, the runtime's to read.
+            (IMAGE, Some(s)) if !sealed && image_va == 0 => match s.pool.take_top_index(m.value as usize) {
+                Some(first) => {
+                    let mut ok = true;
+                    for i in first..first + m.value {
+                        ok &= sys::runtime_show(&mut s.k, &s.pool, i);
+                    }
+                    image_va = page_va(first);
+                    if ok { with_words(Message::new(0, 0, 0), &[image_va as u64]) } else { answer(Err(ENOMEM)) }
+                }
+                None => answer(Err(ENOMEM)),
+            },
+            (SEAL, Some(s)) => {
+                sealed = true;
+                // The pages apps may map (frames.rs): the pool less the heaps
+                // below and the image above.
+                let lo = (HEAP_PAGES + sys::MANAGER_HEAP_PAGES) as u32;
+                procmgr::ledger().limit(lo, lo + s.pool.app_pages as u32);
+                answer(Ok(()))
+            }
+            (_, Some(s)) if sealed && m.op > SEAL => s.handle(&m, window()),
+            _ => answer(Err(EINVAL)),
+        };
+        if let Some(s) = server.as_ref() {
+            let st = status_page();
+            s.status(st);
+            st[ST_TOTAL] = POOL_PAGES as u32;
+            st[ST_APP_PAGES] = s.pool.app_pages as u32;
+            st[ST_REFUSED] = s.pool.refused;
+        }
+        reply.reply();
+    }
+}

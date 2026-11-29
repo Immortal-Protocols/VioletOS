@@ -39,7 +39,7 @@ pub struct Kernel {
 /// may hold (each is held by one address space and mapped once there, so
 /// repeated mappings of a screen cannot use slots up), and the kernel
 /// objects (pages.rs `slots_needed`, sys::CNODE_BITS, supervisor.c OPEN_BITS).
-const _: () = assert!(slots_needed(POOL_PAGES, super::HEAP_PAGES) <= SLOTS as usize);
+const _: () = assert!(slots_needed(POOL_PAGES, super::HEAP_PAGES) <= 1 << POOL_CNODE_BITS);
 
 /// The last slot: handed out when every other is in use, to every caller
 /// that asks then. The first finds it empty; the rest find it taken and
@@ -61,6 +61,12 @@ impl Kernel {
         }
         self.next_slot += 1;
         self.next_slot - 1
+    }
+    /// `n` slots in one run (the pool's pages: a page's index finds its cap).
+    pub fn slot_run(&mut self, n: u32) -> u32 {
+        let first = self.next_slot;
+        self.next_slot += n;
+        first
     }
     /// MCS: after save_caller moved the pending Reply object out, put an idle
     /// one (or a new one) where the next receive expects it.
@@ -159,6 +165,14 @@ impl Pool {
         let app_pages = POOL_PAGES - heap_pages;
         Ok((Pool { first_slot, free, total: POOL_PAGES, map, app_pages, refused: 0 }, heap_pages * PAGE))
     }
+    /// The process manager's pool (system/procmgr/process.rs): the pages
+    /// are cut and mapped already, their capabilities from `first_slot` on;
+    /// the first `kept` are not the apps' (the heaps).
+    pub fn from_cut(first_slot: u32, kept: usize) -> Pool {
+        let free = (kept as u32..POOL_PAGES as u32).rev().collect();
+        let map = super::lifecycle::PageMap::new(kept..POOL_PAGES);
+        Pool { first_slot, free, total: POOL_PAGES, map, app_pages: POOL_PAGES - kept, refused: 0 }
+    }
     pub fn cap(&self, index: u32) -> u32 {
         self.first_slot + index
     }
@@ -186,6 +200,11 @@ impl Pool {
     /// The `count` highest pages, which the linear map makes one contiguous
     /// range; they are never returned. For the unpacked file system image.
     pub fn take_top(&mut self, count: usize) -> Option<usize> {
+        self.take_top_index(count).map(page_va)
+    }
+    /// `take_top`, as the first page's index (the process manager maps
+    /// them into the Open Runtime, system/procmgr/process.rs).
+    pub fn take_top_index(&mut self, count: usize) -> Option<u32> {
         if count == 0 || count > self.free.len() || self.free[0] as usize != POOL_PAGES - 1 {
             return None;
         }
@@ -199,7 +218,7 @@ impl Pool {
         }
         self.map.retire_top(count);
         self.app_pages -= count;
-        Some(page_va(first))
+        Some(first)
     }
     pub fn give_back(&mut self, index: u32) {
         if self.map.give(index) {

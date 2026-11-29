@@ -1,0 +1,174 @@
+//! The process manager's seL4 calls (sel4.c beside this file), the
+//! capability layout the supervisor hands it (supervisor.c `procmgr`) and
+//! its memory map. procmgr.rs and pool.rs call these by the names
+//! runtime/open/sys.rs gives the Open Runtime's.
+extern "C" {
+    fn pm_retype(untyped: u32, kind: u32, bits: u32, root: u32, slot: u32) -> i32;
+    fn pm_object_type(which: u32) -> u32;
+    fn pm_page_map(frame: u32, pd: u32, va: usize, writable: i32, cached: i32, exec: i32) -> i32;
+    fn pm_page_unmap(frame: u32) -> i32;
+    fn pm_page_unify(frame: u32, bytes: u32) -> i32;
+    fn pm_pt_map(pt: u32, pd: u32, va: usize) -> i32;
+    fn pm_asid_assign(pool: u32, pd: u32) -> i32;
+    fn pm_cnode_copy(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32) -> i32;
+    fn pm_cnode_mint(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32, badge: u32) -> i32;
+    fn pm_cnode_delete(root: u32, slot: u32, bits: u32) -> i32;
+    fn pm_cnode_revoke(root: u32, slot: u32, bits: u32) -> i32;
+    fn pm_cnode_move(root: u32, dest: u32, bits: u32, src: u32, src_bits: u32) -> i32;
+    fn pm_is_mcs() -> i32;
+    fn pm_tcb_configure(tcb: u32, fault_ep: u32, cspace: u32, cspace_bits: u32, vspace: u32, authority: u32, priority: u32) -> i32;
+    fn pm_yield();
+}
+
+/// Capability slots the supervisor fills (supervisor.c, PM_SLOT_*).
+pub const SLOT_SERVER: u32 = 1;
+pub const SLOT_CNODE: u32 = 3;
+pub const SLOT_PD: u32 = 4;
+pub const SLOT_ASID: u32 = 5;
+pub const SLOT_KERNEL: u32 = 6;
+pub const SLOT_AUTHORITY: u32 = 7;
+/// The Open Runtime's fault endpoint: each app thread's fault endpoint is
+/// a badged copy of it, in the app's CNode.
+pub const SLOT_FAULT_EP: u32 = 8;
+/// The Open Runtime's CSpace and VSpace: copies of app threads go into the
+/// one, its heap, image and the screen surfaces are mapped in the other.
+pub const SLOT_RT_CNODE: u32 = 9;
+pub const SLOT_RT_PD: u32 = 10;
+pub const SLOT_POOL: u32 = 16;
+pub const SLOT_REPLY: u32 = 31;
+#[path = "../../runtime/open/pages.rs"]
+mod pages;
+pub use pages::*;
+
+/// The pool's pages, at POOL_VA + index * PAGE in this process (the apps'
+/// pages and this process's heap) and, for its heap, image and screen
+/// surfaces, at the same address in the Open Runtime.
+pub const POOL_VA: usize = 0x2000_0000;
+#[inline(always)]
+pub fn pool_base() -> usize {
+    POOL_VA
+}
+/// The window shared with the Open Runtime, and the status page only this
+/// process writes.
+pub const WINDOW_VA: usize = 0x0930_0000;
+pub const STATUS_VA: usize = 0x0931_0000;
+pub const PRIORITY: u32 = 100;
+pub const SCHED_CONTEXT_BITS: u32 = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Object {
+    Untyped,
+    Tcb,
+    Endpoint,
+    CNode,
+    PageDirectory,
+    PageTable,
+    LargePage,
+    SmallPage,
+    Notification,
+    Reply,
+    SchedContext,
+}
+pub fn object_type(o: Object) -> u32 {
+    unsafe { pm_object_type(o as u32) }
+}
+pub const FAILED_LOOKUP: i32 = 6;
+pub const RANGE_ERROR: i32 = 4;
+fn check(e: i32) -> Result<(), i32> {
+    if e == 0 { Ok(()) } else { Err(e) }
+}
+fn word(va: u64) -> Result<usize, i32> {
+    usize::try_from(va).map_err(|_| RANGE_ERROR)
+}
+pub fn retype(untyped: u32, o: Object, bits: u32, slot: u32) -> Result<(), i32> {
+    check(unsafe { pm_retype(untyped, object_type(o), bits, SLOT_CNODE, slot) })
+}
+pub fn page_map(frame: u32, pd: u32, va: u64, writable: bool, exec: bool) -> Result<(), i32> {
+    check(unsafe { pm_page_map(frame, pd, word(va)?, writable as i32, 1, exec as i32) })
+}
+pub fn page_unmap(frame: u32) {
+    unsafe { pm_page_unmap(frame) };
+}
+pub fn page_unify(frame: u32) {
+    unsafe { pm_page_unify(frame, PAGE as u32) };
+}
+pub fn pt_map(pt: u32, pd: u32, va: u64) -> Result<(), i32> {
+    check(unsafe { pm_pt_map(pt, pd, word(va)?) })
+}
+pub fn asid_assign(pd: u32) -> Result<(), i32> {
+    check(unsafe { pm_asid_assign(SLOT_ASID, pd) })
+}
+pub fn copy(dest: u32, src: u32) -> Result<(), i32> {
+    check(unsafe { pm_cnode_copy(SLOT_CNODE, dest, CNODE_BITS, SLOT_CNODE, src, CNODE_BITS) })
+}
+pub fn delete(slot: u32) {
+    unsafe { pm_cnode_delete(SLOT_CNODE, slot, CNODE_BITS) };
+}
+pub fn revoke(slot: u32) {
+    unsafe { pm_cnode_revoke(SLOT_CNODE, slot, CNODE_BITS) };
+}
+pub fn move_cap(dest: u32, src: u32) -> Result<(), i32> {
+    check(unsafe { pm_cnode_move(SLOT_CNODE, dest, CNODE_BITS, src, CNODE_BITS) })
+}
+pub fn mcs() -> bool {
+    unsafe { pm_is_mcs() != 0 }
+}
+pub fn yield_now() {
+    unsafe { pm_yield() };
+}
+/// The app thread's fault endpoint: the Open Runtime's, badged, at `slot` of the app's CNode.
+pub fn mint_fault_ep(cnode: u32, slot: u32, bits: u32, badge: u32) -> Result<(), i32> {
+    check(unsafe { pm_cnode_mint(cnode, slot, bits, SLOT_CNODE, SLOT_FAULT_EP, CNODE_BITS, badge) })
+}
+pub fn tcb_configure(tcb: u32, fault_ep: u32, cspace: u32, cspace_bits: u32, vspace: u32) -> Result<(), i32> {
+    check(unsafe { pm_tcb_configure(tcb, fault_ep, cspace, cspace_bits, vspace, SLOT_AUTHORITY, PRIORITY) })
+}
+/// A copy of `src` (a thread of an app) into the Open Runtime's CSpace at `dest`.
+pub fn give_runtime(dest: u32, src: u32) -> Result<(), i32> {
+    if dest < SLOT_DYNAMIC || dest >= 1 << RUNTIME_CNODE_BITS {
+        return Err(RANGE_ERROR);
+    }
+    check(unsafe { pm_cnode_copy(SLOT_RT_CNODE, dest, RUNTIME_CNODE_BITS, SLOT_CNODE, src, CNODE_BITS) })
+}
+
+/// Map page `cap` at `va` in address space `pd`, making the page tables
+/// it needs from `tables` (AArch64: up to three levels; AArch32: one per MiB).
+pub fn map_making_tables(k: &mut super::pool::Kernel, tables: u32, cap: u32, pd: u32, va: u64) -> Result<(), i32> {
+    let mut levels = 0;
+    loop {
+        match page_map(cap, pd, va, true, false) {
+            Err(e) if e == FAILED_LOOKUP && levels < 3 => {
+                let pt = k.object(tables, Object::PageTable, 0)?;
+                pt_map(pt, pd, va)?;
+                levels += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Untyped memory for the Open Runtime's page tables (its heap, image and
+/// the screen surfaces it sees), set once at boot (process.rs).
+static mut VIEW_TABLES: u32 = 0;
+pub fn set_view_tables(u: u32) {
+    unsafe { VIEW_TABLES = u };
+}
+/// Show pool page `index` to the Open Runtime at its pool address (the
+/// screen surfaces; process.rs maps its heap and image the same way):
+/// it leaves this process's view, since a page capability maps once.
+pub fn runtime_show(k: &mut super::pool::Kernel, pool: &super::pool::Pool, index: u32) -> bool {
+    let cap = pool.cap(index);
+    let va = (POOL_VA + index as usize * PAGE) as u64;
+    page_unmap(cap);
+    if map_making_tables(k, unsafe { VIEW_TABLES }, cap, SLOT_RT_PD, va).is_ok() {
+        return true;
+    }
+    let _ = page_map(cap, SLOT_PD, va, true, false);
+    false
+}
+/// Take pool page `index` back from the Open Runtime into this process's view.
+pub fn runtime_hide(pool: &super::pool::Pool, index: u32) {
+    let cap = pool.cap(index);
+    page_unmap(cap);
+    let _ = page_map(cap, SLOT_PD, (POOL_VA + index as usize * PAGE) as u64, true, false);
+}

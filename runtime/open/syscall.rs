@@ -2868,9 +2868,8 @@ impl Runtime {
             }
         };
         let k = &mut self.k;
-        let made = space.object(k, sys::Object::CNode, super::APP_CNODE_BITS).map_err(|_| ENOMEM).and_then(|cnode| {
-            self.apps[i].as_ref().unwrap().space.fork_into(&mut space, k, &mut self.pool).map(|()| cnode)
-        });
+        // The process manager copies every page the parent owns (procmgr.rs `fork_into`).
+        let made = self.apps[i].as_ref().unwrap().space.fork_into(&mut space, k, &mut self.pool).map(|()| 0);
         let cnode = match made {
             Ok(c) => c,
             Err(e) => {
@@ -3241,9 +3240,9 @@ impl Runtime {
                 return Err("no kernel memory");
             }
         };
-        space.cap = self.pool.app_cap(); // one app's share of the pool (pool.rs)
         let k = &mut self.k;
-        let cnode = space.object(k, sys::Object::CNode, super::APP_CNODE_BITS).map_err(|_| "no kernel memory");
+        // (The space comes with its CNode and its share of the pool.)
+        let cnode: Result<u32, &'static str> = Ok(0);
         let loaded = cnode.and_then(|_| super::procmgr::load(&mut space, k, &mut self.pool, image, ld, argv, envp, random, layout));
         let stubs = loaded.and_then(|l| {
             space.add(layout.stubs, layout.stubs + super::procmgr::WINDOW, super::procmgr::PROT_READ | super::procmgr::PROT_EXEC);
@@ -3277,11 +3276,8 @@ impl Runtime {
             }
             t.alive = false;
         }
-        if let Some(surface) = app.surface.take() {
-            for p in surface.pages {
-                self.pool.give_back(p);
-            }
-        }
+        // (Its screen pages go back with the slot: release_objects.)
+        app.surface = None;
         app.space.destroy(&mut self.k, &mut self.pool);
         self.release_objects(i, core::mem::take(&mut app.space.object_slots));
         app

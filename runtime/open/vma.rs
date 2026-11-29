@@ -281,6 +281,23 @@ pub fn insert(vmas: &mut Vec<Vma>, start: Va, end: Va, prot: u32) {
     vmas.insert(at, Vma { start, end, prot });
 }
 
+/// Join neighbouring regions with the same protection (procmgr.rs, after
+/// mprotect and brk; the Open Runtime's copy of an app's regions does the
+/// same, runtime/open/memory.rs).
+pub fn merge(vmas: &mut Vec<Vma>) {
+    let mut out: Vec<Vma> = Vec::with_capacity(vmas.len());
+    for v in vmas.drain(..) {
+        if let Some(last) = out.last_mut() {
+            if last.end == v.start && last.prot == v.prot {
+                last.end = v.end;
+                continue;
+            }
+        }
+        out.push(v);
+    }
+    *vmas = out;
+}
+
 /// Remove [start, end) from the regions, splitting any that straddle it.
 pub fn carve(vmas: &mut Vec<Vma>, start: Va, end: Va) {
     let mut out = Vec::with_capacity(vmas.len() + 1);

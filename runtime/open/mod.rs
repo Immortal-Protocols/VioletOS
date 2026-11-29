@@ -45,8 +45,12 @@ pub mod lifecycle;
 pub mod vma;
 pub mod signal;
 pub mod entropy;
-#[path = "../../system/supervisor/procmgr.rs"]
-pub mod procmgr;
+/// App memory is the process manager's (component 27, system/procmgr):
+/// memory.rs asks it, under the names procmgr.rs gave the same calls.
+#[path = "memory.rs"]
+pub mod memory;
+pub mod elf;
+pub use memory as procmgr;
 pub mod syscall;
 pub mod sys;
 pub mod wifi;
@@ -64,7 +68,8 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use policy::{Action, AppId};
 use shield::{EventKind, ShieldPolicy, TelemetryEvent};
-use pool::{Kernel, Pool};
+use memory::Pool;
+use pool::Kernel;
 use procmgr::Space;
 use sys::Object;
 
@@ -78,7 +83,7 @@ pub const MAX_APPS: usize = 12;
 const PER_APP_PAGES: usize = 2 * device::BUFFER_BYTES / sys::PAGE + 2 * sys::MIB_PAGES;
 /// The Home app: started at boot and shown whenever no other app is in front.
 pub const HOME_APP: &str = "/apps/home";
-const APP_KERNEL_BITS: u32 = 19; // 512 KiB of kernel objects per app
+
 const APP_CNODE_BITS: u32 = 8;
 /// Pages of the pool kept for the runtime's own heap.
 const HEAP_PAGES: usize = sys::HEAP_PAGES; // 48 MiB: the runtime, pushed apps and file data (pages.rs)
@@ -322,20 +327,21 @@ fn badge(app: usize, thread: usize) -> u32 {
 impl Runtime {
     fn new() -> Result<Runtime, i32> {
         let mut k = Kernel::new();
-        // Each step fails cleanly if the supervisor could not provide its part.
-        sys::retype(sys::SLOT_KERNEL, Object::Endpoint, 0, sys::SLOT_FAULT_EP).map_err(|e| { log!("no kernel memory"); e })?;
-        let (mut pool, _) = Pool::new(&mut k, HEAP_PAGES).map_err(|e| { log!("no app memory pool"); e })?;
-        // 64 KiB for Reply objects first, then as many 512 KiB app slices as
-        // kernel memory holds, up to the table: the supervisor's 8 MiB (4 MiB
-        // on an older one) less the pool's page tables.
+        // The process manager holds the pool, the apps' page directories and
+        // kernel memory (system/procmgr). Its first answer maps this
+        // process's heap (the pool's first pages, at POOL_VA) and says how
+        // many app slots its kernel memory holds; app slots are named by
+        // number from here on (`untypeds`). The fault endpoint app threads
+        // report to is the supervisor's, in SLOT_FAULT_EP.
+        let boot = memory::boot().map_err(|e| { log!("no process manager (error {})", e); e })?;
+        unsafe { heap::HEAP.add(sys::POOL_VA, boot.heap_pages * sys::PAGE) };
+        let mut pool = Pool { total: boot.total, app_pages: boot.app_pages };
+        // 64 KiB of this process's own kernel memory for Reply objects (MCS).
         k.replies = k.object(sys::SLOT_KERNEL, Object::Untyped, 16).unwrap_or(0);
-        let mut untypeds = Vec::new();
-        while untypeds.len() < MAX_APPS {
-            match k.object(sys::SLOT_KERNEL, Object::Untyped, APP_KERNEL_BITS) {
-                Ok(u) => untypeds.push(u),
-                Err(e) if untypeds.is_empty() => return Err(e),
-                Err(_) => break,
-            }
+        let untypeds: Vec<u32> = (0..boot.slots.min(MAX_APPS) as u32).collect();
+        if untypeds.is_empty() {
+            log!("no kernel memory for apps");
+            return Err(-1);
         }
         let mut image: &'static [u8] =
             unsafe { core::slice::from_raw_parts(sys::INITFS as *const u8, sys::INITFS_BYTES) };
@@ -344,7 +350,11 @@ impl Runtime {
             let packed_len = u32::from_le_bytes(image[4..8].try_into().unwrap()) as usize;
             let packed = &image[8..(8 + packed_len).min(image.len())];
             let size = inflate::gzip_size(packed).unwrap_or(0);
-            let base = pool.take_top((size + sys::PAGE - 1) / sys::PAGE);
+            let pages = (size + sys::PAGE - 1) / sys::PAGE;
+            let base = memory::image(pages);
+            if base.is_some() {
+                pool.app_pages -= pages;
+            }
             let Some(base) = base else {
                 log!("no room to unpack the {} byte file system image", size);
                 return Err(-1);
@@ -362,9 +372,9 @@ impl Runtime {
                 }
             }
         }
-        // The pages apps may map (system/supervisor/frames.rs): the pool less
-        // the heap below and the unpacked image above. Until this, none.
-        procmgr::ledger().limit(HEAP_PAGES as u32, (HEAP_PAGES + pool.app_pages) as u32);
+        // The pages apps may map (system/procmgr/frames.rs): the pool less
+        // the heaps below and the unpacked image above. Until this, none.
+        memory::seal();
         let mut fs = fs::Fs::new(image);
         // The volume is encrypted (services/storage/mount.rs): its key first.
         // A passcode locks the phone before anything is shown, and /data and
@@ -522,15 +532,10 @@ impl Runtime {
         let layout = procmgr::Layout::native_random(&drawn[16..]);
         let untyped = self.untypeds[index];
         let k = &mut self.k;
+        // A new address space with its CNode, one app's share of the pool at
+        // most (the process manager's `Space::cap`).
         let mut space = Space::new(k, untyped).map_err(|e| alloc::format!("address space: {}", e))?;
-        space.cap = self.pool.app_cap(); // one app's share of the pool (pool.rs)
-        let cnode = match space.object(k, Object::CNode, APP_CNODE_BITS) {
-            Ok(c) => c,
-            Err(e) => {
-                self.release_objects(index, core::mem::take(&mut space.object_slots));
-                return Err(alloc::format!("cnode: {}", e));
-            }
-        };
+        let cnode = 0;
         let name = String::from(path.rsplit('/').next().unwrap_or(path));
         let cwd = String::from(match path.rfind('/') {
             Some(0) | None => "/",
@@ -662,15 +667,11 @@ impl Runtime {
             sys::tcb_write(tcb, true, &regs)?;
             return Ok(slot);
         }
-        let tcb = app.space.object(k, Object::Tcb, 0)?;
-        let ep_slot = slot as u32 + 1;
-        sys::mint_into(app.cnode, ep_slot, APP_CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot))?;
-        sys::tcb_configure(tcb, ep_slot, app.cnode, APP_CNODE_BITS, app.space.pd)?;
-        // MCS: its own scheduling context, from the app's kernel memory, and
-        // the fault endpoint named in this CSpace.
-        let mut sc = 0;
+        // The process manager makes the thread in the app's kernel memory,
+        // its fault endpoint badged in the app's CNode, and gives this
+        // process a copy (MCS: and of its scheduling context).
+        let (tcb, sc) = app.space.thread(k, slot, badge(index, slot), sys::mcs())?;
         if sys::mcs() {
-            sc = app.space.object(k, Object::SchedContext, sys::SCHED_CONTEXT_BITS)?;
             let fault = k.slot();
             sys::mint_into(sys::SLOT_CNODE, fault, sys::CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot))?;
             let tier = if self.tiered == Some(index) { sys::tier_foreground() } else { sys::tier_background(index) };
@@ -729,10 +730,7 @@ impl Runtime {
             t.sig = signal::Thread::new(0);
             tcb
         } else {
-            let tcb = app.space.object(k, Object::Tcb, 0)?;
-            let ep_slot = slot as u32 + 1;
-            sys::mint_into(app.cnode, ep_slot, APP_CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot))?;
-            sys::tcb_configure(tcb, ep_slot, app.cnode, APP_CNODE_BITS, app.space.pd)?;
+            let (tcb, _) = app.space.thread(k, slot, badge(index, slot), false)?;
             // (The AArch64 kernel is built without MCS: kernel/sel4/aarch64.)
             if sys::cores() > 1 {
                 sys::tcb_schedule(tcb, 0, 0, tier)?;
@@ -760,8 +758,10 @@ impl Runtime {
     }
 
     fn release_objects(&mut self, index: usize, slots: Vec<u32>) {
-        // Revoking the app's kernel memory deletes every object made from it.
-        sys::revoke(self.untypeds[index]);
+        // The process manager revokes the app's kernel memory, which deletes
+        // every object made from it (this process's copies of its threads
+        // too), and takes back its pages and screen surface.
+        memory::drop_slot(index);
         for slot in slots {
             self.k.release(slot);
         }
@@ -799,12 +799,8 @@ impl Runtime {
         // back each page costs no page-table walk or TLB flush of its own.
         self.release_objects(index, core::mem::take(&mut app.space.object_slots));
         app.space.destroy(&mut self.k, &mut self.pool);
-        // Screen pages only now, when no mapping holds them (frames.rs).
-        if let Some(surface) = app.surface.take() {
-            for p in surface.pages {
-                self.pool.give_back(p);
-            }
-        }
+        // (Its screen pages went back with the slot: release_objects.)
+        app.surface = None;
         log!("{} (pid {}) exited with status {}", app.name, app.pid, app.exit_code.unwrap_or(-1));
         if self.home == Some(index) {
             self.home = None;
@@ -1809,7 +1805,7 @@ impl Runtime {
         let mut out = alloc::format!(
             "free={} total={} apps_pool={} heap_free={} heap={} apps={}/{} refused={}",
             self.pool.available() * sys::PAGE_KIB, self.pool.total * sys::PAGE_KIB, self.pool.app_pages * sys::PAGE_KIB, heap_free / 1024,
-            heap::HEAP.total() / 1024, running, self.app_limit, self.pool.refused
+            heap::HEAP.total() / 1024, running, self.app_limit, self.pool.refused()
         );
         for (i, a) in self.apps.iter().enumerate() {
             let Some(a) = a.as_ref().filter(|_| only.map_or(true, |o| o == i)) else { continue };
@@ -1876,7 +1872,7 @@ impl contain::Host for Runtime {
         self.reap(i);
     }
     fn revoke(&mut self, i: usize) {
-        sys::revoke(self.untypeds[i]);
+        memory::drop_slot(i);
     }
     fn home(&mut self) -> &mut Option<usize> {
         &mut self.home

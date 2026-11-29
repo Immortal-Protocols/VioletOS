@@ -169,6 +169,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         "camera": repo / "services/camera/process.rs",
         "open": repo / "runtime/open/mod.rs",
         "sentinel": repo / "system/sentinel/process.rs",
+        "procmgr": repo / "system/procmgr/process.rs",
     }
     board = repo / "targets" / ("moto-g-pure" if target == "moto" else "qemu")
     if target == "moto":
@@ -277,7 +278,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             body = "storage::storage_task()"
         crate = dest / (name + ".rs")
         # The Open Runtime keeps its tables on a heap.
-        prelude = "extern crate alloc;\n" if name in ("open", "sentinel") else ""
+        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr") else ""
         crate.write_text(
             "#![no_std]\n#![allow(dead_code)]\n" + prelude
             + "".join(
@@ -297,14 +298,17 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "--target=" + violet_arch.rust_target(),
                 "-Cpanic=abort",
                 # The Open Runtime (with the Sentinel) is optimised for size; its window is 0x80000 bytes.
-                "-Copt-level=z" if name in ("open", "sentinel") else "-Copt-level=s",
+                "-Copt-level=z" if name in ("open", "sentinel", "procmgr") else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
-                *(["-Clto=fat"] if name in ("open", "sentinel") else []),
+                *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr") else []),
+                # The Open Runtime's CSpace is its own small one (pages.rs
+                # RUNTIME_CNODE_BITS); the process manager's holds the pool.
+                *(["--cfg", "open_runtime"] if name == "open" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
-                *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display") else []),
+                *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr") else []),
                 # Test images only: the Open Runtime damages its own requests about
                 # paths ending in "sentinel-fault-probe" (runtime/open/policy.rs).
                 *(["--cfg", "sentinel_fault"] if name == "open" and os.environ.get("VIOLET_SENTINEL_FAULT") == "1" else []),
@@ -344,6 +348,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             run([*common, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                  "-c", repo / "services/sentinel/crypto.c", "-o", crypto])
             tls_objects += [crypto, bearssl]
+        if name == "procmgr":
+            shim = dest / "procmgr-sel4.o"
+            run([*common, *incs, "-DNDEBUG", "-std=gnu11", "-I", platform_include, "-c", repo / "system/procmgr/sel4.c", "-o", shim])
+            tls_objects.append(shim)
         if name == "radio" and target == "qemu":
             import sys
 

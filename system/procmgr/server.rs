@@ -1,0 +1,487 @@
+//! The process manager's answers (proto.rs): every open app's address
+//! space, its pages and its kernel memory, outside the Open Runtime.
+//!
+//! The Open Runtime asks; this decides and does. It holds the capabilities
+//! to every pool page, the apps' page directories, CNodes and kernel memory
+//! slices; the Open Runtime holds none of them, so it cannot map a page into
+//! an app, join two apps' memory, or read an app's pages except by asking
+//! here, where every copy is checked against that app's own regions and
+//! rights (procmgr.rs `read`, `write`) and every mapping against the frame
+//! ledger (frames.rs). What the Open Runtime sees of the pool is its own
+//! heap, its /apps image and each app's screen surface, which it shares
+//! with that app on purpose (`SURFACE`, `MAP`).
+//!
+//! Plain logic over `sys` and `pool`: on the phone they are seL4 and the
+//! pool's frames (process.rs), on the host the fakes tests/integration
+//! builds this file against.
+use super::pool::{page_va, Kernel, Pool};
+use super::procmgr::{self, Access, Layout, Loading, Space, Va, Vma, PROT_EXEC, PROT_READ, PROT_WRITE, WINDOW as REGION_WINDOW};
+use super::proto::{self, *};
+use super::sys::{self, Object};
+use super::vma;
+use crate::protocol::Message;
+use alloc::vec::Vec;
+
+/// Kernel objects: each app's CNode holds one badged fault endpoint per thread.
+pub const APP_CNODE_BITS: u32 = 8;
+
+/// A program part way through LOAD.
+struct Load {
+    slot: usize,
+    heads: [Option<(Vec<u8>, u64)>; 2],
+    plan: Option<Loading>,
+    args: Vec<u8>,
+}
+
+pub struct Server {
+    pub k: Kernel,
+    pub pool: Pool,
+    pub spaces: Vec<Option<Space>>,
+    /// The space that last ended in each slot: an in-place execve's new
+    /// space joins its family (JOIN with key == value).
+    retired: Vec<Option<Space>>,
+    /// Each slot's CNode (0: none).
+    cnodes: Vec<u32>,
+    /// Each slot's kernel memory.
+    pub slices: Vec<u32>,
+    /// Each slot's screen surface: pool pages the Open Runtime sees too.
+    pub surfaces: Vec<Vec<u32>>,
+    load: Option<Load>,
+    /// One app's most pages (procmgr.rs `Space::cap`).
+    pub app_cap: u32,
+    pub served: u32,
+    pub denied: u32,
+}
+
+impl Server {
+    /// A process manager over `pool` with one kernel memory slice per app slot.
+    pub fn new(k: Kernel, pool: Pool, slices: Vec<u32>, app_pages: usize) -> Server {
+        let n = slices.len().min(SLOTS);
+        Server {
+            k,
+            pool,
+            spaces: (0..n).map(|_| None).collect(),
+            retired: (0..n).map(|_| None).collect(),
+            cnodes: alloc::vec![0; n],
+            slices,
+            surfaces: (0..n).map(|_| Vec::new()).collect(),
+            load: None,
+            app_cap: (app_pages - app_pages / 8) as u32,
+            served: 0,
+            denied: 0,
+        }
+    }
+
+    /// The status page's words (proto.rs ST_*).
+    pub fn status(&self, out: &mut [u32]) {
+        out[ST_MAGIC] = STATUS_MAGIC;
+        out[ST_AVAILABLE] = self.pool.available() as u32;
+        out[ST_CAP] = self.app_cap;
+        out[ST_SERVED] = self.served;
+        out[ST_DENIED] = self.denied;
+        for j in 0..SLOTS {
+            let at = ST_SLOTS + 4 * j;
+            let (owned, tables, family, present) = match self.spaces.get(j).and_then(|s| s.as_ref()) {
+                Some(s) => {
+                    let (o, t) = s.usage();
+                    (o as u32, t as u32, s.family() as u32, 1)
+                }
+                None => (0, 0, 0, 0),
+            };
+            out[at..at + 4].copy_from_slice(&[owned, tables, family, present]);
+        }
+    }
+
+    /// Answer one request. `window` is the shared data window.
+    pub fn handle(&mut self, m: &Message, window: &mut [u8]) -> Message {
+        let r = self.serve(m, window);
+        self.served = self.served.wrapping_add(1);
+        if r.op != 0 {
+            self.denied = self.denied.wrapping_add(1);
+        }
+        r
+    }
+
+    fn space(&mut self, j: usize) -> Result<&mut Space, i32> {
+        self.spaces.get_mut(j).and_then(|s| s.as_mut()).ok_or(EINVAL)
+    }
+
+    fn serve(&mut self, m: &Message, window: &mut [u8]) -> Message {
+        let j = m.key as usize;
+        let w = words(m);
+        if j >= self.spaces.len() {
+            return answer(Err(EINVAL));
+        }
+        let ok = Message::new(0, 0, 0);
+        match m.op {
+            NEW => answer(self.new_space(j)),
+            DROP => {
+                self.drop_slot(j);
+                ok
+            }
+            DESTROY => {
+                if let Some(s) = self.spaces[j].as_mut() {
+                    s.destroy(&mut self.k, &mut self.pool);
+                }
+                ok
+            }
+            THREAD => answer(self.thread(j, m.value, m.arg, w[0] as u32, w[1] as u32)),
+            STUB => {
+                let (k, pool) = (&mut self.k, &mut self.pool);
+                match self.spaces[j].as_mut() {
+                    Some(s) => match u32::try_from(w[0]).ok().and_then(|t| s.stub(k, pool, m.value as usize, t)) {
+                        Some(va) => with_words(ok, &[va]),
+                        None => answer(Err(ENOMEM)),
+                    },
+                    None => answer(Err(EINVAL)),
+                }
+            }
+            FAULT => {
+                let access = match m.value {
+                    0 => Access::Read,
+                    1 => Access::Write,
+                    _ => Access::Exec,
+                };
+                let (k, pool) = (&mut self.k, &mut self.pool);
+                match self.spaces[j].as_mut() {
+                    Some(s) => Message::new(0, 0, s.fault(k, pool, w[0], access) as u32),
+                    None => answer(Err(EINVAL)),
+                }
+            }
+            HOLDS => match self.spaces[j].as_ref() {
+                Some(s) => Message::new(0, 0, s.holds(w[0]) as u32),
+                None => answer(Err(EINVAL)),
+            },
+            READ | WRITE | POKE => answer(self.copy(j, m.op, w, window)),
+            READ_STRING => match self.read_string(j, w[0], w[1] as usize, window) {
+                Ok((n, ended)) => Message::new(0, 0, n as u32).with_arg(ended as u32),
+                Err(e) => answer(Err(e)),
+            },
+            ADD => answer(self.add(j, w[0], w[1], m.value)),
+            REMOVE => {
+                let (k, pool) = (&mut self.k, &mut self.pool);
+                match self.spaces[j].as_mut() {
+                    Some(s) if w[0] <= w[1] => {
+                        s.remove(k, pool, w[0], w[1]);
+                        ok
+                    }
+                    _ => answer(Err(EINVAL)),
+                }
+            }
+            PROTECT => match self.space(j) {
+                Ok(s) => answer(s.protect(w[0], w[1], m.value & 7)),
+                Err(e) => answer(Err(e)),
+            },
+            BRK => {
+                let (k, pool) = (&mut self.k, &mut self.pool);
+                match self.spaces[j].as_mut() {
+                    Some(s) => with_words(ok, &[s.set_brk(k, pool, w[0])]),
+                    None => answer(Err(EINVAL)),
+                }
+            }
+            SYNC_CODE => match self.space(j) {
+                Ok(s) => {
+                    s.sync_code(w[0], w[1]);
+                    ok
+                }
+                Err(e) => answer(Err(e)),
+            },
+            FORK => answer(self.fork(j, m.value as usize)),
+            JOIN => answer(self.join(j, m.value as usize)),
+            LOAD => self.load(j, m.value, m.arg, w, window),
+            GATE64 => answer(self.gate64(j)),
+            RESOLVE => {
+                let (k, pool) = (&mut self.k, &mut self.pool);
+                match self.spaces[j].as_mut() {
+                    Some(s) => Message::new(0, 0, s.resolve(k, pool, w[0]).is_some() as u32),
+                    None => answer(Err(EINVAL)),
+                }
+            }
+            SURFACE => answer(self.surface(j, m.value as usize, window)),
+            MAP => answer(self.map(j, m.value, w[0])),
+            REGIONS => match self.spaces[j].as_ref() {
+                Some(s) if encode_regions(s.brk_start, s.brk, &s.layout, &s.vmas, window) => ok,
+                Some(_) => answer(Err(ENOMEM)),
+                None => answer(Err(EINVAL)),
+            },
+            _ => answer(Err(EINVAL)),
+        }
+    }
+
+    fn new_space(&mut self, j: usize) -> Result<(), i32> {
+        if self.spaces[j].is_some() {
+            return Err(EBUSY);
+        }
+        let mut s = Space::new(&mut self.k, self.slices[j])?;
+        s.cap = self.app_cap;
+        match s.object(&mut self.k, Object::CNode, APP_CNODE_BITS) {
+            Ok(c) => self.cnodes[j] = c,
+            Err(e) => {
+                self.release(j, &mut s);
+                return Err(e);
+            }
+        }
+        self.spaces[j] = Some(s);
+        Ok(())
+    }
+
+    /// Revoke slot `j`'s kernel memory: every object made from it goes, the
+    /// Open Runtime's copies of its threads included.
+    fn release(&mut self, j: usize, s: &mut Space) {
+        sys::revoke(self.slices[j]);
+        for slot in core::mem::take(&mut s.object_slots) {
+            self.k.release(slot);
+        }
+        self.cnodes[j] = 0;
+    }
+
+    fn drop_slot(&mut self, j: usize) {
+        if self.load.as_ref().is_some_and(|l| l.slot == j) {
+            self.load = None;
+        }
+        match self.spaces[j].take() {
+            Some(mut s) => {
+                s.destroy(&mut self.k, &mut self.pool);
+                self.release(j, &mut s);
+                self.retired[j] = Some(s);
+            }
+            // A slot half built when the Open Runtime faulted (contain.rs):
+            // its kernel memory may still hold objects.
+            None => sys::revoke(self.slices[j]),
+        }
+        // Screen pages only now, when no mapping holds them (frames.rs).
+        for p in core::mem::take(&mut self.surfaces[j]) {
+            sys::runtime_hide(&self.pool, p);
+            self.pool.give_back(p);
+        }
+    }
+
+    fn thread(&mut self, j: usize, slot: u32, badge: u32, rt_tcb: u32, rt_sc: u32) -> Result<(), i32> {
+        if slot >= (1 << APP_CNODE_BITS) - 2 {
+            return Err(proto::EINVAL);
+        }
+        let cnode = self.cnodes[j];
+        let k = &mut self.k;
+        let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
+        let tcb = s.object(k, Object::Tcb, 0)?;
+        let ep_slot = slot + 1;
+        sys::mint_fault_ep(cnode, ep_slot, APP_CNODE_BITS, badge)?;
+        sys::tcb_configure(tcb, ep_slot, cnode, APP_CNODE_BITS, s.pd)?;
+        sys::give_runtime(rt_tcb, tcb)?;
+        if sys::mcs() && rt_sc != 0 {
+            let sc = s.object(k, Object::SchedContext, sys::SCHED_CONTEXT_BITS)?;
+            sys::give_runtime(rt_sc, sc)?;
+        }
+        Ok(())
+    }
+
+    /// READ, WRITE and POKE: piece [off, off + n) of the range [start,
+    /// start + len), all of which must be the app's to read (or write).
+    fn copy(&mut self, j: usize, op: u32, w: [u64; 4], window: &mut [u8]) -> Result<(), i32> {
+        let (start, len, off, n) = (w[0], w[1], w[2], w[3] as usize);
+        if n > WINDOW || off.checked_add(n as u64).map_or(true, |e| e > len) || start.checked_add(len).is_none() {
+            return Err(EINVAL);
+        }
+        let (k, pool) = (&mut self.k, &mut self.pool);
+        let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
+        let whole = usize::try_from(len).map_err(|_| EFAULT)?;
+        let at = start + off;
+        let done = match op {
+            READ => vma::permits(&s.vmas, start, whole, 7) && s.read(k, pool, at, &mut window[..n]),
+            WRITE => vma::permits(&s.vmas, start, whole, PROT_WRITE) && s.write(k, pool, at, &window[..n]),
+            _ => !vma::near_code(&s.vmas, start, start + len) && s.poke(k, pool, at, &window[..n]),
+        };
+        if done { Ok(()) } else { Err(EFAULT) }
+    }
+
+    fn read_string(&mut self, j: usize, va: Va, max: usize, window: &mut [u8]) -> Result<(usize, bool), i32> {
+        let (k, pool) = (&mut self.k, &mut self.pool);
+        let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
+        let max = max.min(WINDOW);
+        for n in 0..max {
+            let mut b = [0u8];
+            if !s.read(k, pool, va.wrapping_add(n as Va), &mut b) {
+                return Err(EFAULT);
+            }
+            if b[0] == 0 {
+                return Ok((n, true));
+            }
+            window[n] = b[0];
+        }
+        Ok((max, false))
+    }
+
+    /// A region the Open Runtime adds: by the W^X policy, as mmap must
+    /// (procmgr.rs `refuses`), except the trampoline region itself, which
+    /// only the runtime maps (once a program is loaded).
+    fn add(&mut self, j: usize, start: Va, end: Va, prot: u32) -> Result<(), i32> {
+        let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
+        if start >= end || end > s.layout.user_top {
+            return Err(EINVAL);
+        }
+        let stubs = s.layout.stubs;
+        let trampoline = start == stubs && end == stubs + REGION_WINDOW && prot == PROT_READ | PROT_EXEC && s.find(stubs).is_none();
+        if !trampoline && s.refuses(start, end, prot & 7) {
+            return Err(-13); // EACCES
+        }
+        s.add(start, end, prot & 7);
+        Ok(())
+    }
+
+    fn fork(&mut self, parent: usize, child: usize) -> Result<(), i32> {
+        if parent == child || child >= self.spaces.len() || self.spaces[parent].is_none() {
+            return Err(EINVAL);
+        }
+        let mut c = self.spaces[child].take().ok_or(EINVAL)?;
+        let r = self.spaces[parent].as_ref().unwrap().fork_into(&mut c, &mut self.k, &mut self.pool);
+        self.spaces[child] = Some(c);
+        r
+    }
+
+    fn join(&mut self, j: usize, old: usize) -> Result<(), i32> {
+        if old >= self.spaces.len() {
+            return Err(EINVAL);
+        }
+        let mut s = self.spaces[j].take().ok_or(EINVAL)?;
+        let from = if old == j { self.retired[j].as_ref() } else { self.spaces[old].as_ref() };
+        let r = match from {
+            Some(o) => {
+                s.join(o);
+                Ok(())
+            }
+            None => Err(EINVAL),
+        };
+        self.spaces[j] = Some(s);
+        r
+    }
+
+    fn load(&mut self, j: usize, step: u32, arg: u32, w: [u64; 4], window: &mut [u8]) -> Message {
+        let refused = |code: u32| Message::new(EINVAL as u32, 0, code);
+        if self.spaces[j].is_none() {
+            return refused(0);
+        }
+        if step == LOAD_HEAD {
+            let n = w[1] as usize;
+            if arg > 1 || n > WINDOW || n as u64 > w[0] {
+                return refused(0);
+            }
+            let l = self.load.get_or_insert_with(|| Load { slot: j, heads: [None, None], plan: None, args: Vec::new() });
+            if l.slot != j || l.plan.is_some() {
+                *l = Load { slot: j, heads: [None, None], plan: None, args: Vec::new() };
+            }
+            // Copied out of the window before anything reads it.
+            l.heads[arg as usize] = Some((window[..n].to_vec(), w[0]));
+            return Message::new(0, 0, 0);
+        }
+        let Some(mut l) = self.load.take().filter(|l| l.slot == j) else { return refused(0) };
+        let (k, pool) = (&mut self.k, &mut self.pool);
+        let s = self.spaces[j].as_mut().unwrap();
+        let r: Result<Option<Message>, u32> = match step {
+            LOAD_BEGIN => (|| {
+                let layout = decode_layout(&window[..LAYOUT_BYTES]).ok_or(0u32)?;
+                let (head, len) = l.heads[0].as_ref().ok_or(0u32)?;
+                let plan = super::procmgr::elf::plan_head(head, *len).map_err(|_| 0u32)?;
+                let ld = match (&l.heads[1], plan.interp) {
+                    (Some((h, n)), true) => Some(super::procmgr::elf::plan_head(h, *n).map_err(|_| 3u32)?),
+                    _ => None,
+                };
+                l.plan = Some(procmgr::load_begin(s, plan, ld, layout).map_err(|_| 0u32)?);
+                Ok(None)
+            })(),
+            LOAD_DATA => match l.plan.as_ref() {
+                Some(p) if (w[1] as usize) <= WINDOW => procmgr::load_place(s, k, pool, p, arg as usize, w[0], &window[..w[1] as usize]).map(|()| None).map_err(|_| 1),
+                _ => Err(0),
+            },
+            LOAD_ARGS => {
+                let n = w[1] as usize;
+                if n > WINDOW || w[0] != l.args.len() as u64 || l.args.len() + n > super::signal::ARG_BYTES * 2 + 64 * 1024 {
+                    Err(0)
+                } else {
+                    l.args.extend_from_slice(&window[..n]);
+                    Ok(None)
+                }
+            }
+            LOAD_FINISH => match (l.plan.take(), decode_args(&l.args)) {
+                (Some(p), Some((argv, envp, random))) => match procmgr::load_finish(s, k, pool, p, &argv, &envp, random) {
+                    Ok(loaded) => Ok(Some(with_words(Message::new(0, 0, 0), &[loaded.entry, loaded.sp]))),
+                    Err(_) => Err(2),
+                },
+                _ => Err(0),
+            },
+            _ => Err(0),
+        };
+        match r {
+            Ok(Some(done)) => done,
+            Ok(None) => {
+                self.load = Some(l);
+                Message::new(0, 0, 0)
+            }
+            Err(code) => refused(code),
+        }
+    }
+
+    /// The AArch64 signal gate (and fork helper) in the trampoline page,
+    /// which the app has read-execute and cannot change (abi64.rs).
+    fn gate64(&mut self, j: usize) -> Result<(), i32> {
+        let (k, pool) = (&mut self.k, &mut self.pool);
+        let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
+        let stubs = s.layout.stubs;
+        let at = s.resolve(k, pool, stubs + super::signal64::GATE_OFFSET).ok_or(ENOMEM)?;
+        for (n, word) in super::signal64::GATE.iter().enumerate() {
+            unsafe { ((at + 4 * n) as *mut u32).write_volatile(*word) };
+        }
+        s.sync_code(stubs, stubs + REGION_WINDOW);
+        Ok(())
+    }
+
+    /// The screen surface: `n` pool pages that slot `j`'s app and the Open
+    /// Runtime both see (at their pool addresses in the runtime). The only
+    /// pool pages besides its own heap and image that the runtime sees.
+    fn surface(&mut self, j: usize, n: usize, window: &mut [u8]) -> Result<(), i32> {
+        if self.spaces[j].is_none() || !self.surfaces[j].is_empty() || n == 0 || 4 * n > WINDOW || n > self.pool.available() {
+            return Err(if self.spaces[j].is_none() || n == 0 || 4 * n > WINDOW { EINVAL } else { ENOMEM });
+        }
+        let mut pages = Vec::with_capacity(n);
+        for _ in 0..n {
+            match self.pool.take() {
+                Some(p) if super::procmgr::ledger().owner(p) == 0 && sys::runtime_show(&mut self.k, &self.pool, p) => pages.push(p),
+                Some(p) => {
+                    self.pool.give_back(p);
+                    for q in pages {
+                        sys::runtime_hide(&self.pool, q);
+                        self.pool.give_back(q);
+                    }
+                    return Err(ENOMEM);
+                }
+                None => {
+                    for q in pages {
+                        sys::runtime_hide(&self.pool, q);
+                        self.pool.give_back(q);
+                    }
+                    return Err(ENOMEM);
+                }
+            }
+        }
+        for (i, p) in pages.iter().enumerate() {
+            window[4 * i..4 * i + 4].copy_from_slice(&p.to_le_bytes());
+        }
+        self.surfaces[j] = pages;
+        Ok(())
+    }
+
+    /// mmap of /dev/violet/screen: one of slot `j`'s own surface pages, and
+    /// no other page, mapped into it.
+    fn map(&mut self, j: usize, index: u32, va: Va) -> Result<(), i32> {
+        if !self.surfaces[j].contains(&index) {
+            return Err(-13); // EACCES: not this app's window
+        }
+        let (k, pool) = (&mut self.k, &self.pool);
+        let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
+        s.map(k, pool, va, index, false)
+    }
+}
+
+#[allow(dead_code)]
+fn _uses(_: Vma, _: Layout) -> usize {
+    page_va(0)
+}

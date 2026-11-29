@@ -123,6 +123,7 @@ def crates(target, out, with_open):
         "camera": REPO / "services/camera/process.rs",
         "open": REPO / "runtime/open/mod.rs",
         "sentinel": REPO / "system/sentinel/process.rs",
+        "procmgr": REPO / "system/procmgr/process.rs",
         "package_manager": REPO / "system/package-manager/process.rs",
     }
     if target == "moto":
@@ -135,7 +136,7 @@ def crates(target, out, with_open):
     if target == "moto":
         manifest.append({"id": 21, "name": "usb-diagnostics"})
         keep = {"launcher", "runtime", "touch", "display", "storage", "power", "radio", "usb-diagnostics",
-                "audio", "open", "camera", "sentinel"}
+                "audio", "open", "camera", "sentinel", "procmgr"}
         manifest = [item for item in manifest if item["name"] in keep]
     manifest.append({"id": 9, "name": "package_manager"})
     result = []
@@ -182,15 +183,17 @@ def crates(target, out, with_open):
                            journal=REPO / "services/storage/journal.rs",
                            blockdev=REPO / "services/storage/blockdev.rs")
             body = "storage::storage_task()"
-        prelude = "extern crate alloc;\n" if name in ("open", "sentinel") else ""
+        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr") else ""
         text = ("#![no_std]\n#![allow(dead_code)]\n" + prelude
                 + "".join(f"#[path={json.dumps(str(v))}] mod {k};\n" for k, v in modules.items())
                 + '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n'
                 + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;' + body + "}\n")
-        small = name in ("open", "sentinel")
+        small = name in ("open", "sentinel", "procmgr")
         flags = ["-Copt-level=z" if small else "-Copt-level=s", *(["-Clto=fat"] if small else []), "-Ccodegen-units=1"]
-        if target == "moto" and name in ("power", "open", "launcher", "display"):
+        if target == "moto" and name in ("power", "open", "launcher", "display", "procmgr"):
             flags += ["--cfg", "moto_board"]
+        if name == "open":
+            flags += ["--cfg", "open_runtime"]
         if name == "sentinel" and target != "moto":
             flags += ["--cfg", "device_root_key"]
         if target == "moto" and name == "storage":
@@ -274,7 +277,9 @@ def compile_c(common, incs, out, with_open):
         verify = cc(REPO / "system/package-manager/verify_crypto.c", ["-I", bearssl / "inc", *free])
         # verify_crypto.c is compiled to prove it builds; the supervisor links it, not a package.
         del verify
-        extras = {"radio": [*tls, platform]}
+        extras = {"radio": [*tls, platform],
+                  # The process manager's own seL4 shim (system/procmgr/sel4.c).
+                  "procmgr": [cc(REPO / "system/procmgr/sel4.c", [*incs, "-DNDEBUG", "-std=gnu11", "-I", include], "procmgr-sel4.c")]}
         if with_open:
             shim = cc(REPO / "runtime/open/sel4.c", [*incs, "-DNDEBUG", "-std=gnu11", "-I", include])
             extras["open"] = [shim, crypto, *tls[1:]]

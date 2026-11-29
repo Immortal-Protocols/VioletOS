@@ -733,21 +733,11 @@ impl Runtime {
         if self.apps[i].as_ref().unwrap().surface.is_some() {
             return Ok(());
         }
-        let mut pages = Vec::new();
-        for _ in 0..2 * BUFFER_BYTES / PAGE {
-            if self.pool.available() == 0 && self.foreground == Some(i) {
-                self.reclaim(None);
-            }
-            match self.pool.take() {
-                Some(p) => pages.push(p),
-                None => {
-                    for p in pages {
-                        self.pool.give_back(p);
-                    }
-                    return Err(super::syscall::ENOMEM);
-                }
-            }
-        }
+        // Pool pages the process manager shows this process at their pool
+        // addresses, and the app may map: the only app pages this process sees.
+        let n = 2 * BUFFER_BYTES / PAGE;
+        while self.pool.available() < n && self.foreground == Some(i) && self.reclaim(None) {}
+        let pages = super::memory::surface(i, n).map_err(|_| super::syscall::ENOMEM)?;
         self.apps[i].as_mut().unwrap().surface = Some(Surface { pages, shown: 0, pending: None });
         Ok(())
     }

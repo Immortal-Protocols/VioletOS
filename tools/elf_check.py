@@ -1,4 +1,4 @@
-"""What the Open Runtime's loader will make of a program (system/supervisor/procmgr.rs).
+"""What the Open Runtime's loader will make of a program (system/procmgr/procmgr.rs).
 
 `inspect` reads an ARM ELF's program headers and dynamic relocations: a
 32-bit AArch32 program, or a 64-bit AArch64 one (VIOLET_ARCH=aarch64,
