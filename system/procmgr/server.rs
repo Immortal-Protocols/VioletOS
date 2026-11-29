@@ -25,6 +25,14 @@ use alloc::vec::Vec;
 /// Kernel objects: each app's CNode holds one badged fault endpoint per thread.
 pub const APP_CNODE_BITS: u32 = 8;
 
+/// What a request answers besides OK: a value, an argument and a word.
+#[derive(Default, Clone, Copy)]
+struct Ans {
+    value: u32,
+    arg: u32,
+    word: u64,
+}
+
 /// A program part way through LOAD.
 struct Load {
     slot: usize,
@@ -94,117 +102,91 @@ impl Server {
 
     /// Answer one request. `window` is the shared data window.
     pub fn handle(&mut self, m: &Message, window: &mut [u8]) -> Message {
-        let r = self.serve(m, window);
         self.served = self.served.wrapping_add(1);
-        if r.op != 0 {
-            self.denied = self.denied.wrapping_add(1);
+        // LOAD answers with a reason for a refusal (proto.rs LOAD_ERRORS).
+        if m.op == LOAD && (m.key as usize) < self.spaces.len() {
+            let r = self.load(m.key as usize, m.value, m.arg, words(m), window);
+            if r.op != 0 {
+                self.denied = self.denied.wrapping_add(1);
+            }
+            return r;
         }
-        r
+        match self.serve(m, window) {
+            Ok(a) => with_words(Message::new(0, 0, a.value).with_arg(a.arg), &[a.word]),
+            Err(e) => {
+                self.denied = self.denied.wrapping_add(1);
+                answer(Err(e))
+            }
+        }
     }
 
     fn space(&mut self, j: usize) -> Result<&mut Space, i32> {
         self.spaces.get_mut(j).and_then(|s| s.as_mut()).ok_or(EINVAL)
     }
 
-    fn serve(&mut self, m: &Message, window: &mut [u8]) -> Message {
+    fn serve(&mut self, m: &Message, window: &mut [u8]) -> Result<Ans, i32> {
         let j = m.key as usize;
         let w = words(m);
         if j >= self.spaces.len() {
-            return answer(Err(EINVAL));
+            return Err(EINVAL);
         }
-        let ok = Message::new(0, 0, 0);
+        let none = Ans::default();
+        let value = |v: u32| Ans { value: v, ..Ans::default() };
+        let word = |v: u64| Ans { word: v, ..Ans::default() };
+        // Requests about an address space need one in the slot.
+        let present = self.spaces[j].is_some();
+        if !present && !matches!(m.op, NEW | DROP | DESTROY) {
+            return Err(EINVAL);
+        }
+        let (k, pool) = (&mut self.k, &mut self.pool);
+        let s = self.spaces[j].as_mut();
         match m.op {
-            NEW => answer(self.new_space(j)),
+            NEW => self.new_space(j).map(|()| none),
             DROP => {
                 self.drop_slot(j);
-                ok
+                Ok(none)
             }
             DESTROY => {
-                if let Some(s) = self.spaces[j].as_mut() {
-                    s.destroy(&mut self.k, &mut self.pool);
+                if let Some(s) = s {
+                    s.destroy(k, pool);
                 }
-                ok
+                Ok(none)
             }
-            THREAD => answer(self.thread(j, m.value, m.arg, w[0] as u32, w[1] as u32)),
-            STUB => {
-                let (k, pool) = (&mut self.k, &mut self.pool);
-                match self.spaces[j].as_mut() {
-                    Some(s) => match u32::try_from(w[0]).ok().and_then(|t| s.stub(k, pool, m.value as usize, t)) {
-                        Some(va) => with_words(ok, &[va]),
-                        None => answer(Err(ENOMEM)),
-                    },
-                    None => answer(Err(EINVAL)),
-                }
-            }
+            THREAD => self.thread(j, m.value, m.arg, w[0] as u32, w[1] as u32).map(|()| none),
+            STUB => u32::try_from(w[0]).ok().and_then(|t| s?.stub(k, pool, m.value as usize, t)).map(word).ok_or(ENOMEM),
             FAULT => {
                 let access = match m.value {
                     0 => Access::Read,
                     1 => Access::Write,
                     _ => Access::Exec,
                 };
-                let (k, pool) = (&mut self.k, &mut self.pool);
-                match self.spaces[j].as_mut() {
-                    Some(s) => Message::new(0, 0, s.fault(k, pool, w[0], access) as u32),
-                    None => answer(Err(EINVAL)),
-                }
+                Ok(value(s.ok_or(EINVAL)?.fault(k, pool, w[0], access) as u32))
             }
-            HOLDS => match self.spaces[j].as_ref() {
-                Some(s) => Message::new(0, 0, s.holds(w[0]) as u32),
-                None => answer(Err(EINVAL)),
-            },
-            READ | WRITE | POKE => answer(self.copy(j, m.op, w, window)),
-            READ_STRING => match self.read_string(j, w[0], w[1] as usize, window) {
-                Ok((n, ended)) => Message::new(0, 0, n as u32).with_arg(ended as u32),
-                Err(e) => answer(Err(e)),
-            },
-            ADD => answer(self.add(j, w[0], w[1], m.value)),
-            REMOVE => {
-                let (k, pool) = (&mut self.k, &mut self.pool);
-                match self.spaces[j].as_mut() {
-                    Some(s) if w[0] <= w[1] => {
-                        s.remove(k, pool, w[0], w[1]);
-                        ok
-                    }
-                    _ => answer(Err(EINVAL)),
-                }
+            HOLDS => Ok(value(s.ok_or(EINVAL)?.holds(w[0]) as u32)),
+            READ | WRITE | POKE => self.copy(j, m.op, w, window).map(|()| none),
+            READ_STRING => self.read_string(j, w[0], w[1] as usize, window).map(|(n, ended)| Ans { value: n as u32, arg: ended as u32, word: 0 }),
+            ADD => self.add(j, w[0], w[1], m.value).map(|()| none),
+            REMOVE if w[0] <= w[1] => {
+                s.ok_or(EINVAL)?.remove(k, pool, w[0], w[1]);
+                Ok(none)
             }
-            PROTECT => match self.space(j) {
-                Ok(s) => answer(s.protect(w[0], w[1], m.value & 7)),
-                Err(e) => answer(Err(e)),
-            },
-            BRK => {
-                let (k, pool) = (&mut self.k, &mut self.pool);
-                match self.spaces[j].as_mut() {
-                    Some(s) => with_words(ok, &[s.set_brk(k, pool, w[0])]),
-                    None => answer(Err(EINVAL)),
-                }
+            PROTECT => s.ok_or(EINVAL)?.protect(w[0], w[1], m.value & 7).map(|()| none),
+            BRK => Ok(word(s.ok_or(EINVAL)?.set_brk(k, pool, w[0]))),
+            SYNC_CODE => {
+                s.ok_or(EINVAL)?.sync_code(w[0], w[1]);
+                Ok(none)
             }
-            SYNC_CODE => match self.space(j) {
-                Ok(s) => {
-                    s.sync_code(w[0], w[1]);
-                    ok
-                }
-                Err(e) => answer(Err(e)),
-            },
-            FORK => answer(self.fork(j, m.value as usize)),
-            JOIN => answer(self.join(j, m.value as usize)),
-            LOAD => self.load(j, m.value, m.arg, w, window),
-            GATE64 => answer(self.gate64(j)),
-            RESOLVE => {
-                let (k, pool) = (&mut self.k, &mut self.pool);
-                match self.spaces[j].as_mut() {
-                    Some(s) => Message::new(0, 0, s.resolve(k, pool, w[0]).is_some() as u32),
-                    None => answer(Err(EINVAL)),
-                }
+            FORK => self.fork(j, m.value as usize).map(|()| none),
+            JOIN => self.join(j, m.value as usize).map(|()| none),
+            GATE64 => self.gate64(j).map(|()| none),
+            RESOLVE => Ok(value(s.ok_or(EINVAL)?.resolve(k, pool, w[0]).is_some() as u32)),
+            SURFACE => self.surface(j, m.value as usize, window).map(|()| none),
+            MAP => self.map(j, m.value, w[0]).map(|()| none),
+            REGIONS => {
+                let s = s.ok_or(EINVAL)?;
+                if encode_regions(s.brk_start, s.brk, &s.layout, &s.vmas, window) { Ok(none) } else { Err(ENOMEM) }
             }
-            SURFACE => answer(self.surface(j, m.value as usize, window)),
-            MAP => answer(self.map(j, m.value, w[0])),
-            REGIONS => match self.spaces[j].as_ref() {
-                Some(s) if encode_regions(s.brk_start, s.brk, &s.layout, &s.vmas, window) => ok,
-                Some(_) => answer(Err(ENOMEM)),
-                None => answer(Err(EINVAL)),
-            },
-            _ => answer(Err(EINVAL)),
+            _ => Err(EINVAL),
         }
     }
 

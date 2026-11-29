@@ -52,8 +52,9 @@ pub const HEAP_PAGES: usize = sys::HEAP_PAGES;
 const OPEN_RUNTIME: u32 = 9;
 /// 512 KiB of kernel objects per app (the slices the Open Runtime made before).
 const APP_KERNEL_BITS: u32 = 19;
-/// Its own boot heap, before the pool is cut.
-static mut BOOT_HEAP: [u64; 1024] = [0; 1024];
+/// Its own boot heap, before the pool is cut: nothing is allocated until
+/// its pool heap is there, but a failed step may log or free a slot.
+static mut BOOT_HEAP: [u64; 128] = [0; 128];
 
 /// The log line the shipped code writes: none here (this process has no log page).
 #[macro_export]
@@ -98,7 +99,7 @@ fn cut(k: &mut Kernel) -> Result<Pool, i32> {
 }
 
 pub fn run() -> ! {
-    unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 1024 * 8) };
+    unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 128 * 8) };
     let mut k = Kernel::new();
     let mut server: Option<server::Server> = None;
     let mut sealed = false;

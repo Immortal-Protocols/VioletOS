@@ -91,7 +91,7 @@ The Open Runtime is component 24. Unmodified Rust `std`, C (musl), Go and CPytho
 
 Decisions made while implementing:
 
-- **The Open Runtime builds app processes itself.** Rather than asking the supervisor to map each page, it receives its own CSpace, the ASID pool, kernel memory and the page pool, and is the fault handler of every app thread. The procmgr code lives in `system/procmgr/procmgr.rs` as the skeleton placed it, but is compiled into the Open Runtime.
+- **App processes are built by a process manager of their own** ([system/procmgr](../system/procmgr/README.md), component 27, since November 28, 2026). It receives the ASID pool, the apps' kernel memory and the page pool, makes each app's page directory, CNode and threads, and runs procmgr.rs's loader and fault handling; the Open Runtime is the fault handler of every app thread and asks it for each mapping, copy and load. Until then the procmgr code was compiled into the Open Runtime, which held all of it.
 - **Pages are 64 KiB.** Every pool page stays mapped in the Open Runtime too, which makes copying to and from apps a plain memory access and keeps the capability count manageable. (Since changed: pages are 4 KiB, at the cost of a larger capability table; see `runtime/open/README.md`, Memory.)
 - **AArch32 stays** (open question 1). The kernel now uses `TPIDRURO` as its TLS register, which is what Linux ARM programs read.
 - **The handset's image rides in the boot image's ramdisk** (open question 2), compressed, so no new eMMC partition is needed yet; the 16 MiB boot payload limit leaves about 7 MiB for more programs.

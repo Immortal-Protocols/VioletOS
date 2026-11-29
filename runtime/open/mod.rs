@@ -1860,11 +1860,11 @@ impl Stats {
     }
 }
 
-/// Enough heap to report a failed start before the pool exists (the pool
-/// then adds HEAP_PAGES of its own; see pool.rs).
-/// 7.9 KiB: with the other statics, the package (code and zeroed data) must
-/// stay within its 0x80000-byte window.
-static mut BOOT_HEAP: [u64; 1008] = [0; 1008];
+/// Enough heap to report a failed start before the process manager has
+/// mapped this process's heap (memory::boot, HEAP_PAGES): 1 KiB, nothing
+/// else is allocated before it. Zeroed data counts in the package, and the
+/// 32-bit handset's catalog is full.
+static mut BOOT_HEAP: [u64; 128] = [0; 128];
 
 /// Recovery's view of the runtime (contain.rs `recover`).
 impl contain::Host for Runtime {
@@ -1926,7 +1926,7 @@ pub fn run() -> ! {
         }
     }
     Log::init();
-    unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 1008 * 8) };
+    unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 128 * 8) };
     let mut rt = match Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
