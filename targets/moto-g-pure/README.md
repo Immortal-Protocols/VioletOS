@@ -216,24 +216,26 @@ What the phone showed:
 | `a6481762…` (`claude/gaps-wave1`) | 1 | Boots (the baseline below). |
 | `ce66cde2…` | 8 | Nothing on USB after the flash; B's tries ran out (about 2.5 minutes) and slot A answered with `previous_boot_stage` 23: the loader entered the kernel, which waits for every core it is built for. |
 | `0ac925ab…` | 4 (cluster 0) | The same. |
-| `f2b5e5ce…` | 1, with the process manager and the asynchronous write-back | Boots: `memory: the process manager holds the pool (200 MiB for apps, 12 app slots)`, `scheduling: static priorities, 1 core`, Home shown, Wi-Fi rejoined (`auto-join ... result 0`, `time: synced=1`). Left installed. |
+| `f2b5e5ce…` | 1, with the process manager and the asynchronous write-back | Boots: `memory: the process manager holds the pool (200 MiB for apps, 12 app slots)`, `scheduling: static priorities, 1 core`, Home shown, Wi-Fi rejoined (`auto-join ... result 0`, `time: synced=1`). |
+| `78ba22e3…` (commit 1a59d43: the review fixes) | 1 | Boots: `memory: the process manager holds the pool (200 MiB for apps, 12 app slots); this process sees its heap and the screen surfaces only`, `/data: 4 saved files, status 0`, `scheduling: static priorities, 1 core`, `started /apps/home as pid 100 in 67 ms`, `wifi: auto-join ... result 0`, `time: synced=1`. Left installed. |
 | `16a09d7a…` (probe: `VIOLET_CORES=1 VIOLET_PROBE_CORES=8`, the cores parked at entry) | 1 | `cores: cpu_on [0,0,0,0,0,0,0,0], up [0,1,1,1,1,1,1,1], el [0,2,2,2,2,2,2,2]`: every `CPU_ON` (both clusters) answered `PSCI_SUCCESS`, and every core ran the loader's code, at EL2. |
 | `d24af5f8…` and four variants (`VIOLET_PROBE_MMU`: each step marked, an exception vector at EL2 and EL1 recording the syndrome) | 1 | Every secondary reaches step 6, the `eret` to EL1, and never step 7, its first instruction at EL1; no exception is taken at EL2 or EL1 (an `hvc` there records nothing), and the core entered the entry point once. With only HCR_EL2, SCTLR_EL1, SPSR_EL2 and ELR_EL2 set, and with HCR_EL2.SWIO, the same. |
 
 So cluster 1 needs no SPM or MCUCFG sequence of ours: MediaTek's secure monitor powers both clusters on for `CPU_ON` and starts each core at EL2 in AArch64. What blocks SMP is the secondaries' `eret` from EL2 to EL1, which the boot core makes with the same instructions (the boot core is entered by LK; the secondaries by the secure monitor's warm boot). Not yet tried: an EL3-routed abort (`SCR_EL3.EA`) after the `eret`, the secondaries' SCTLR_EL2 and caches as the monitor leaves them, and a kernel built to run at EL2 (`KernelArmHypervisorSupport`), which would need no drop at all. The 32-bit kernel's four cores (HYP to SVC from the same monitor) worked in November ([docs/8ms-frame-pipeline-rfc.md](../../docs/8ms-frame-pipeline-rfc.md)).
 
-Measured on the phone (bench taps: `@sys bench tap 360 1500 20` on Home, then `@sys frames`; Settings started over USB, `open-run=/apps/settings`, until its first log line):
+Measured on the phone (November 28, 2026, 21:17-21:27; each image flashed to `boot_b`, measured after Wi-Fi had joined and network time was set; three runs of `@sys bench tap 360 1500 20` on Home, each reported by the bench itself or `@sys frames`; two Settings starts over USB, `open-run=/apps/settings`; the Open Runtime's `stats` lines, every 30 s):
 
-| | `claude/gaps-wave1` (1 core) | process manager, 1 core |
+| | `claude/gaps-wave1` (`a6481762…`, 1 core) | process manager, asynchronous `/data` (`78ba22e3…`, commit 1a59d43, 1 core) |
 | --- | --- | --- |
-| Present (copy and Display's composition) | 5,109 us average, 2,602 us of it Display's | 5,064 us, 2,573 us |
-| Wait for the panel | 10,884 us | 17,334 us (the beam's phase; varies run to run) |
-| Touch to the next present | 177 ms average | 209 ms |
-| Home's redraw after the press | 27 ms | 61 ms |
-| Settings, USB request to its first log line (host polling) | 0.99 s | 1.08 s; the runtime's part (file, SHA-256, the load through the process manager, the first thread): 62 ms (`started /apps/settings as pid 103 in 62 ms`) |
-| Idle | | `asleep 96%`, `flush 1058 us` |
+| Present (copy and Display's composition) | 5,098 / 5,117 / 5,107 us | 5,095 / 5,073 / 5,123 us |
+| Wait for the panel | 8,807 / 8,771 / 10,887 us | 8,407 / 12,551 / 7,608 us (the beam's phase) |
+| Touch to the next present | 175 / 174 / 178 ms (p95 under 180 / 180 / 206 ms) | 175 / 184 / 182 ms (p95 under 185 / 240 / 237 ms) |
+| Home's redraw after the press | 25.7 / 25.4 / 27.5 ms (p95 under 33 ms) | 25.6 / 33.6 / 30.7 ms (p95 under 66 / 66 / 75 ms) |
+| Settings started over USB | first log line within about 1 s of the request (the log is polled every 1.5 s) | the same; the runtime's part (file, SHA-256, the load through the process manager, the first thread) 48 and 54 ms (`started /apps/settings as pid 104 in 48 ms`) |
+| Idle at Home (`asleep`) | 96%, 95%, 95% | 96%, 95%, 95% (99% after a longer idle on the earlier `f2b5e5ce…`) |
+| Slowest Runtime poll | 73 and 95 ms, in the windows with a USB start of Settings | 78 ms in the same window, all of it the poll's ticks (the USB start); the write-back pass at most 14 us |
 
-The present path is unchanged; touch to frame and Home's redraw were slower in this one run (each fault of Home's now goes through the process manager, and the runs were taken while Wi-Fi was still joining), which has not been measured again.
+The present path and idle are unchanged. Home's redraw is about 4 ms slower on average and its slowest presses are slower (p95 under 66 to 75 ms against 33 ms), and touch to frame a few ms: each page fault and each copy into or out of Home is now a request to the process manager. How many of them a redraw makes has not been counted.
 
 ### How LK was found to start AArch64 kernels
 
