@@ -160,25 +160,17 @@ pub const ALERT: u32 = 0xffff5a5f;
 pub const OK_GREEN: u32 = 0xff6ee7a8;
 
 pub(super) fn fill(x: usize, y: usize, w: usize, h: usize, color: u32) {
-    // Scanout is mapped cached, so plain stores (written back by the clean
-    // below or by the caller) are as visible as volatile ones, and a row is
-    // one fill instead of a store per pixel: the app list used to take long
-    // enough to draw that a short tap during it went unseen.
-    // While system UI is up nothing else draws (trusted_ui.rs); the band is
-    // redrawn after anything else drew on its rows.
+    // Into the surface (sys.rs FRAMEBUFFER), cached ordinary memory: a row
+    // is one fill. Display shows the rows drawn once a pass (scanout.rs
+    // `show_drawn`), below the band, which is Display's. While system UI is
+    // up nothing of ours is shown, so nothing is drawn.
     if super::trusted_ui::covers() {
         return;
-    }
-    if y < super::sysui::BAND_H as usize {
-        super::trusted_ui::band_damaged();
     }
     let (x0, x1) = (x.min(WIDTH), (x + w).min(WIDTH));
     for row in y..(y + h).min(HEIGHT) {
         let line = unsafe { core::slice::from_raw_parts_mut((FRAMEBUFFER as *mut u32).add(row * WIDTH + x0), x1 - x0) };
         line.fill(color);
-    }
-    if w == WIDTH && h == HEIGHT {
-        sys::clean_framebuffer(0, HEIGHT); // a screen cleared outside draw_shell
     }
     super::scanout::mark_dirty(y as u32, (y + h).min(HEIGHT) as u32);
 }
@@ -446,7 +438,7 @@ impl Runtime {
         fill(42, HOME_Y, WIDTH - 84, 150, PANEL);
         text(78, HOME_Y + 54, "HOME", 7, INK);
         self.draw_shield_status();
-        sys::clean_framebuffer(0, HEIGHT);
+        super::scanout::show_drawn();
     }
 
     /// One line under the title: the companion link and the live Shields.
@@ -503,12 +495,9 @@ impl Runtime {
 
     /// A touch change from Runtime or the interrupt ring, in screen pixels.
     pub fn touch(&mut self, x: i32, y: i32, down: bool) {
-        // A prompt, the passcode pad or the lock screen takes every touch.
-        // Not a touch of the app under it, for Violet Shield's in_front, so
-        // this comes before last_touch_ns (the idle lock counts it itself).
-        if self.ui_touch(x, y, down) {
-            return;
-        }
+        // Display keeps every touch of a prompt, the passcode pad, the lock
+        // screen and the band (system/compositor/server.rs): this is one of
+        // the app's or the app list's.
         // A finger on the glass (the idle samples between touches do not count).
         if down {
             self.last_touch_ns = sys::now_ns();
@@ -697,29 +686,24 @@ impl Runtime {
         s.pending = None;
         let (x0, x1, y0, y1) = (x0 as usize, x1 as usize, y0 as usize, y1 as usize);
         let base = s.shown as usize * BUFFER_BYTES;
-        let mut clean_ns = 0;
-        // Bands of rows, each written back to memory before the next, so the
-        // copy reaches DRAM well ahead of the panel.
-        for band in (y0..y1).step_by(16) {
-            let end_row = (band + 16).min(y1);
-            for y in band..end_row {
-                let mut off = base + y * STRIDE + x0 * 4;
-                let end = base + y * STRIDE + x1 * 4;
-                let mut dst = FRAMEBUFFER + y * STRIDE + x0 * 4;
-                while off < end {
-                    let n = (PAGE - off % PAGE).min(end - off);
-                    sys::copy_words(dst as *mut u8, s.byte(off), n);
-                    off += n;
-                    dst += n;
-                }
+        // Into the surface, row by row, page by page of the app's buffer...
+        for y in y0..y1 {
+            let mut off = base + y * STRIDE + x0 * 4;
+            let end = base + y * STRIDE + x1 * 4;
+            let mut dst = FRAMEBUFFER + y * STRIDE + x0 * 4;
+            while off < end {
+                let n = (PAGE - off % PAGE).min(end - off);
+                sys::copy_words(dst as *mut u8, s.byte(off), n);
+                off += n;
+                dst += n;
             }
-            let t = sys::now_ns();
-            sys::clean_framebuffer(band, end_row);
-            clean_ns += sys::now_ns() - t;
         }
-        super::scanout::mark_dirty(y0 as u32, y1 as u32);
+        // ...then Display composes it into scanout (and cleans it to memory).
+        let shown = super::scanout::show(x0 as u32, y0 as u32, x1 as u32, y1 as u32);
         let end = sys::now_ns();
-        self.frames.clean_ns += clean_ns;
+        if let Some(us) = shown {
+            self.frames.compose.add(us as u64 * 1000);
+        }
         self.frames.waited.add(start - since);
         self.frames.presented(start, end, ((x1 - x0) * (y1 - y0)) as u64);
         true
@@ -1235,7 +1219,7 @@ impl Runtime {
                 None => String::from("error usage: open PATH\n"),
             },
             // Frame-pipeline measurements since the last `frames` (frames.rs).
-            Some("frames") => alloc::format!("{} {}", super::touch::describe(), self.frames.report(sys::now_ns())),
+            Some("frames") => alloc::format!("{} {}", super::touch::describe(&self.ring), self.frames.report(sys::now_ns())),
             // `bench tap X Y N`: N synthetic presses on the app in front;
             // `bench drag X Y DY N`: N drags of DY pixels over 250 ms each.
             // The agent's eyes and finger, for the owner's requests ("open my timer and start it"):

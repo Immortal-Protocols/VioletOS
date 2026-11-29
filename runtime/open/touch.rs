@@ -1,75 +1,61 @@
-//! Touch reports Touch reads on the controller's interrupt (handset): a ring
-//! Touch writes (services/touch/events.c) and the supervisor maps here
-//! read-only at 0x09807000. Word 1 is "LIVE" once Touch's interrupt runs,
-//! word 2 counts samples written; from word 4, four words a sample: x, y,
-//! down, and the counter's low word when Touch read it. Each report signals
-//! this process's notification (sys::TOUCH_BADGE), so a touch reaches the
-//! app in front without waiting for a poll. In QEMU there is no ring.
+//! Touches, from Display. Display reads the touch controller first (Touch's
+//! interrupt ring on the handset, which only Display maps; Touch itself when
+//! asked to sample) and routes every report (system/compositor/server.rs):
+//! the lock screen, the passcode pad, the prompts and the band keep theirs,
+//! and this process is handed only those on its own rows. Touch still
+//! signals this process's notification (sys::TOUCH_BADGE) for each report it
+//! puts in the ring, so a touch reaches the app in front without a poll.
 use super::sys;
-
-const CAP: u32 = 64;
-const LIVE: u32 = 0x4556_494c;
+use crate::protocol::*;
 
 #[derive(Default)]
 pub struct Ring {
-    read: u32,
-    started: bool,
-    /// The last report: a finger is on the glass.
+    /// Display says Touch's interrupt ring runs (handset).
+    live: bool,
+    /// A finger is on the glass (as Display last said).
     pub down: bool,
     /// When the last report arrived.
     pub last_ns: u64,
-    /// When Runtime was last polled for touch (the watchdog's liveness poll).
+    /// When Touch was last asked to sample (the watchdog's liveness poll).
     pub polled_ns: u64,
+    /// Touch signalled since the reports were last asked for.
+    pub signalled: bool,
 }
 
 impl Ring {
-    #[cfg(moto_board)]
-    fn word(i: usize) -> u32 {
-        unsafe { (0x0980_7000 as *const u32).add(i).read_volatile() }
-    }
-    #[cfg(not(moto_board))]
-    fn word(_: usize) -> u32 {
-        0
-    }
-
     pub fn live(&self) -> bool {
-        Self::word(1) == LIVE
+        self.live
     }
 
-    /// The next report: x, y, down, and how long ago Touch read it.
-    pub fn next(&mut self) -> Option<(i32, i32, bool, u64)> {
-        if !self.live() {
-            return None;
+    /// The reports Display has for this process (`sample`: and the
+    /// controller's state now), in order: x, y, down.
+    pub fn take(&mut self, sample: bool) -> ([(i32, i32, bool); TOUCH_REPORTS], usize) {
+        let mut out = [(0, 0, false); TOUCH_REPORTS];
+        let r = Message::new(EXECUTE, SCREEN_TOUCH, sample as u32 * TOUCH_SAMPLE).call(sys::SLOT_DISPLAY);
+        super::trusted_ui::note_word(r.value);
+        self.signalled = false;
+        self.live = r.value & ST_RING != 0;
+        self.down = r.value & ST_DOWN != 0;
+        if sample {
+            self.polled_ns = sys::now_ns();
         }
-        let written = Self::word(2);
-        if !self.started {
-            // Reports from before this process looked are stale.
-            self.started = true;
-            self.read = written;
+        if r.op != OK {
+            return (out, 0);
         }
-        if written.wrapping_sub(self.read) > CAP {
-            self.read = written.wrapping_sub(CAP); // fell behind: the newest CAP
+        let text = r.text();
+        let n = (r.arg as usize).min(TOUCH_REPORTS);
+        for (k, o) in out.iter_mut().enumerate().take(n) {
+            let b = &text[k * 6..k * 6 + 6];
+            *o = (u16::from_le_bytes([b[0], b[1]]) as i32, u16::from_le_bytes([b[2], b[3]]) as i32, b[4] != 0);
         }
-        if self.read == written {
-            return None;
+        if n > 0 {
+            self.last_ns = sys::now_ns();
         }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        let at = 4 + 4 * (self.read % CAP) as usize;
-        let (x, y, down, stamp) = (Self::word(at), Self::word(at + 1), Self::word(at + 2) != 0, Self::word(at + 3));
-        self.read = self.read.wrapping_add(1);
-        let now = sys::now_ns();
-        self.down = down;
-        self.last_ns = now;
-        let ticks = (sys::counter() as u32).wrapping_sub(stamp) as u64;
-        Some((x as i32, y as i32, down, ticks * 1_000_000_000 / sys::counter_hz()))
+        (out, n)
     }
 }
 
-/// "ring=live irqs=N" (or "ring=off"), for the frames report.
-pub fn describe() -> alloc::string::String {
-    if Ring::word(1) == LIVE {
-        alloc::format!("ring=live irqs={} reports={}", Ring::word(3), Ring::word(2))
-    } else {
-        alloc::format!("ring=off mark={:x} irqs={}", Ring::word(0), Ring::word(3))
-    }
+/// "ring=live" (or "ring=off"), for the frames report.
+pub fn describe(ring: &Ring) -> alloc::string::String {
+    alloc::string::String::from(if ring.live() { "ring=live" } else { "ring=off" })
 }

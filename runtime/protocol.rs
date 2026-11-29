@@ -297,6 +297,76 @@ pub const CAMERA_PLATFORM: u32 = 0x4043;
 
 // Open Runtime. It hosts Linux-ABI apps (see runtime/open) and is Runtime's
 // client 9, an identity no catalog app uses. The launcher brings it to the
-// front with EXECUTE OPEN OPEN_APPS; it draws the screen itself while in front.
+// front with EXECUTE OPEN OPEN_APPS; while in front its frames reach the
+// screen through Display (below).
 pub const OPEN_APPS: u32 = 9;
 pub const OPEN_COMPONENT: u32 = 24;
+
+// The Open Runtime and Display (system/compositor/server.rs). The Open
+// Runtime draws into a surface of its own (it has no mapping of scanout) and
+// calls Display directly, on an endpoint capability badged OPEN_COMPONENT;
+// Display composes the surface below the band, draws the band, the lock
+// screen, the passcode pad and the prompts itself, and reads the touch
+// controller first. Every reply's `value` is Display's state word:
+// SCREEN_MODE (0 app, 1 lock, 2 passcode pad, 3 prompt) and the ST_* bits.
+pub const DISPLAY_COMPONENT: u32 = 5;
+/// What the Open Runtime shows (value: the SYNC_* bits; arg: notifications
+/// in the low 16 bits and Shield warnings in the high 16; data: the title of
+/// the app in front). Display does a slice of a running passcode check, the
+/// idle lock and any drawing. Reply arg: the EV_* events since the last
+/// SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER).
+pub const SCREEN_SYNC: u32 = 0x5c01;
+/// Rows of the surface changed: value x0 | y0 << 16, arg x1 | y1 << 16.
+/// Reply arg: what the composition took, in microseconds. DENIED: not in
+/// front; BUSY: system UI covers the screen (nothing of the surface is shown).
+pub const SCREEN_SHOW: u32 = 0x5c02;
+/// Touch reports for the Open Runtime (value TOUCH_SAMPLE: also ask the
+/// controller now). Reply arg: how many (0..=6); data: 6 bytes each, x and y
+/// (u16 little-endian), down (0 or 1), 0. Only touches routed to the Open
+/// Runtime's surface are in it; system UI keeps its own.
+pub const SCREEN_TOUCH: u32 = 0x5c03;
+pub const TOUCH_SAMPLE: u32 = 1;
+pub const TOUCH_REPORTS: usize = 6;
+/// Settings asked to set (value 1) or turn off (0) the passcode: data[0..16]
+/// a salt for it, data[16..32] the key block's wrapping salt (random bytes:
+/// Display has no generator). Reply arg: the PBKDF2 iterations a new one gets.
+pub const SCREEN_PASSCODE: u32 = 0x5c04;
+/// A prompt for the app in front: value the capability (one bit, 0 to
+/// withdraw), arg its pid, data[0..24] its title, tail[0] 1 if installed.
+pub const SCREEN_PROMPT: u32 = 0x5c05;
+/// Lock now (Home's Lock, "lock"). Reply arg 1 if it locked (a passcode is set).
+pub const SCREEN_LOCK: u32 = 0x5c06;
+pub const SYNC_FOCUSED: u32 = 1;
+pub const SYNC_APP: u32 = 2;
+pub const SYNC_INSTALLED: u32 = 4;
+pub const SYNC_MIC: u32 = 8;
+pub const SYNC_CAM: u32 = 16;
+pub const SYNC_ASLEEP: u32 = 32;
+pub const SCREEN_MODE: u32 = 3;
+pub const ST_LOCKED: u32 = 1 << 8;
+pub const ST_OPENED: u32 = 1 << 9;
+pub const ST_PIN_SET: u32 = 1 << 10;
+pub const ST_ENTRY: u32 = 1 << 11;
+/// Touch's interrupt ring is running (handset).
+pub const ST_RING: u32 = 1 << 12;
+/// A finger is on the glass.
+pub const ST_DOWN: u32 = 1 << 13;
+/// Events wait for the next SYNC.
+pub const ST_EVENTS: u32 = 1 << 14;
+/// The key block's state has been read (the first SYNC asks Storage).
+pub const ST_STARTED: u32 = 1 << 15;
+/// A passcode is being checked or derived: SYNC again soon, each call does a slice.
+pub const ST_CHECKING: u32 = 1 << 16;
+/// The passcode was set, changed or removed (ST_PIN_SET says which).
+pub const EV_CHANGED: u32 = 1;
+/// The passcode opened the volume just now: load /data.
+pub const EV_OPENED: u32 = 2;
+pub const EV_WRONG: u32 = 4;
+/// A passcode typed during the back-off was not checked.
+pub const EV_WAITED: u32 = 8;
+/// The phone locked itself after AUTO_LOCK_NS without a touch.
+pub const EV_IDLE: u32 = 16;
+pub const EV_ANSWER: u32 = 32;
+pub const EV_ALLOW: u32 = 64;
+/// The band was held for a second: go Home.
+pub const EV_HOME: u32 = 128;

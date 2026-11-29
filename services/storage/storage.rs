@@ -176,6 +176,8 @@ const MARK_SLOT: u32 = 0x4f54_414b;
 
 /// The 64 KiB window shared with the Open Runtime for the app extent.
 const APP_WINDOW: *mut u8 = 0x0d30_0000 as *mut u8;
+/// The page shared with Display for the passcode's requests (supervisor.c).
+const KEY_WINDOW: *mut u8 = 0x0d32_0000 as *mut u8;
 const APP_WINDOW_SECTORS: usize = 128;
 
 /// /data: the filesystem server (vfs.rs) on the volume mount.rs places.
@@ -343,12 +345,32 @@ pub extern "C" fn storage_task() {
             (if bank != 0 { Message::result(bank) } else { Message::error(OFFLINE) }).reply();
             continue;
         }
-        // /data, by path (vfsproto.rs): the Open Runtime's requests only.
+        // The passcode's requests to the key block, from the trusted UI in
+        // Display (system/compositor/server.rs), in the page only the two
+        // share; nothing else (mount.rs `may`).
+        if badge == DISPLAY_COMPONENT && (STORAGE_APPS..STORAGE_APPS + 2).contains(&m.op) {
+            let window = unsafe { core::slice::from_raw_parts_mut(KEY_WINDOW, 4096) };
+            let response = match disk.as_mut() {
+                _ if m.op != STORAGE_APPS + 1 || m.value != vfsproto::VFS => Message::error(DENIED),
+                _ if !mount::may(mount::Caller::Display, window, m.arg as usize) => Message::error(DENIED),
+                Some(d) => {
+                    data().serve(d, window, m.arg as usize, seconds());
+                    Message::result(0)
+                }
+                None if had_disk => Message::error(INVALID),
+                None => Message::error(OFFLINE),
+            };
+            response.reply();
+            continue;
+        }
+        // /data, by path (vfsproto.rs): the Open Runtime's requests only,
+        // and of the key block's only the boot's open with no passcode.
         if (STORAGE_APPS..STORAGE_APPS + 2).contains(&m.op) && m.value & vfsproto::VFS != 0 {
+            let window = unsafe { core::slice::from_raw_parts_mut(APP_WINDOW, vfsproto::WINDOW) };
             let response = match disk.as_mut() {
                 _ if badge != 3 || m.op != STORAGE_APPS + 1 || m.value != vfsproto::VFS => Message::error(DENIED),
+                _ if !mount::may(mount::Caller::Runtime, window, m.arg as usize) => Message::error(DENIED),
                 Some(d) => {
-                    let window = unsafe { core::slice::from_raw_parts_mut(APP_WINDOW, vfsproto::WINDOW) };
                     data().serve(d, window, m.arg as usize, seconds());
                     Message::result(0)
                 }

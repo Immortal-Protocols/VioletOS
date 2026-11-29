@@ -304,7 +304,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["-Clto=fat"] if name in ("open", "sentinel") else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
-                *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher") else []),
+                *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display") else []),
                 # Test images only: the Open Runtime damages its own requests about
                 # paths ending in "sentinel-fault-probe" (runtime/open/policy.rs).
                 *(["--cfg", "sentinel_fault"] if name == "open" and os.environ.get("VIOLET_SENTINEL_FAULT") == "1" else []),

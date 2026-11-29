@@ -12,6 +12,10 @@ struct task {
 };
 static struct task bootstrap;
 static struct task *mapping;
+// The attributes map_device gives its frames: device memory, never
+// executable. The supervisor sets it to cached for scanout, which Display
+// writes and cleans to memory itself (system/compositor), then back.
+static seL4_ARM_VMAttributes device_attrs = seL4_ARM_ExecuteNever;
 // The frames the last map_device call made: WINDOW_COUNT of them in
 // consecutive slots from WINDOW_FIRST, each WINDOW_STEP bytes, mapped at
 // consecutive addresses. On AArch32 every window the supervisor maps is a
@@ -115,7 +119,7 @@ static void *map_device_rights(seL4_Word pa,seL4_Word va,unsigned bits,seL4_CapR
         seL4_Word offset=(seL4_Word)j<<piece;
         seL4_ARM_Page_GetAddress_t a=seL4_ARM_Page_GetAddress(first+j);
         if(a.error || a.paddr!=pa+offset ||
-           seL4_ARM_Page_Map(first+j,mapping->pd,va+offset,rights,seL4_ARM_ExecuteNever)) stop();
+           seL4_ARM_Page_Map(first+j,mapping->pd,va+offset,rights,device_attrs)) stop();
     }
     window_first=first;
     window_count=count;
@@ -157,7 +161,7 @@ static void *map_device_rights(uint32_t pa,uint32_t va,unsigned bits,seL4_CapRig
         seL4_CPtr cap=create(boot->untyped.start+i,bits==24?types[0]:bits==20?types[1]:bits==16?types[2]:types[3]);
         cursor[i]+=size;
         seL4_ARM_Page_GetAddress_t a=seL4_ARM_Page_GetAddress(cap);
-        if(a.error || a.paddr!=pa || seL4_ARM_Page_Map(cap,mapping->pd,va,rights,seL4_ARM_ExecuteNever)) stop();
+        if(a.error || a.paddr!=pa || seL4_ARM_Page_Map(cap,mapping->pd,va,rights,device_attrs)) stop();
         return (void *)va;
     }
     stop(); return 0;

@@ -165,7 +165,10 @@ impl Runtime {
         }
     }
     fn contact(&mut self, who: u32) -> Message {
-        if who != self.focus {
+        // The Open Runtime's touches come from Display, which reads the
+        // controller first and keeps those of the lock screen, the passcode
+        // pad and the prompts (system/compositor/server.rs): none from here.
+        if who != self.focus || who == OPEN_APPS {
             return Message::error(EMPTY);
         }
         let event = crate::lanes::sample(4, 16, who, Message::new(GET, CONTACT, 0));
@@ -173,11 +176,6 @@ impl Runtime {
             return Message::error(EMPTY);
         }
         let down = event.key != 0;
-        // The Open Runtime passes every touch change on to its apps.
-        if who == OPEN_APPS {
-            self.held = down;
-            return event;
-        }
         let pressed = down && !self.held;
         self.held = down;
         if !pressed {
@@ -819,6 +817,26 @@ mod tests {
         rt.clients[who as usize].jobs = [Job::default(); 7];
         let mic = ask(rt, who, EXECUTE, MICROPHONE, 1).1.iter().any(|s| matches!(s, Sent::Call { key: MICROPHONE, value: 1, .. }));
         present || mic || press(rt, who).op == OK
+    }
+
+    /// Display reads the touch controller first and hands the Open Runtime
+    /// only touches on its own rows (system/compositor/server.rs): Runtime's
+    /// touch stream gives it none, so the lock screen's keys never pass here.
+    #[test]
+    fn the_open_runtime_gets_no_touch_from_runtime() {
+        for locked in [false, true] {
+            let mut rt = runtime(ALL, OPEN_APPS);
+            rt.locked = locked;
+            let mut down = Message::result(0);
+            down.key = 1;
+            crate::lanes::TOUCH.with(|t| t.set(Some(down)));
+            assert_eq!(rt.contact(OPEN_APPS).op, EMPTY);
+            // A built-in app in front still gets its own.
+            rt.focus = 11;
+            rt.locked = false;
+            assert_eq!(rt.contact(11).op, OK);
+            crate::lanes::TOUCH.with(|t| t.set(None));
+        }
     }
 
     /// Both wakes (the launcher's POWER 0 and a touch on the built-in screen

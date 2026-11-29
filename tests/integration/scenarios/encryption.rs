@@ -87,10 +87,13 @@ fn wrong_passcodes_back_off_in_storage_across_a_reboot() {
     assert_eq!(params(&crate::storage::disk().unwrap()).failures, 5);
     w.enter("1357");
     assert!(w.locked(), "the back-off holds after a reboot");
-    // Storage refuses on its own, even a request that skips the lock screen's wait.
+    // Storage refuses on its own, even a request from Display that skips the
+    // lock screen's wait (server.rs `key_call`, through Display's window).
     let secret = crate::open::sysui::kdf::pbkdf2(b"1357", &params(&crate::storage::disk().unwrap()).pin_salt, 1000);
-    let answer = crate::open::trusted_ui::unlock(&mut w.rt.entropy, Some(&secret)).unwrap();
-    assert_eq!(answer.state, crate::open::sysui::State::Wait);
+    let mut data = [0u8; 96 + 32];
+    data[96..].copy_from_slice(&secret);
+    let answer = crate::display::with(|_, b| crate::display::server::key_call(b, crate::display::server::vfsproto::UNLOCK, &data)).unwrap();
+    assert_eq!(answer.state, crate::display::trusted::State::Wait);
     assert!(answer.wait > 0 && answer.wait <= 30);
     assert_eq!(params(&crate::storage::disk().unwrap()).failures, 5, "a refused attempt is not counted");
     w.advance_secs(31);
@@ -135,7 +138,7 @@ fn changing_the_passcode_rewraps_the_key_and_rewrites_no_data() {
     assert!(params(&disk).alnum, "the lock screen will open on the keyboard");
     // The old passcode opens nothing now; the new one opens the volume.
     let mut w = w.reboot();
-    assert!(crate::open::trusted_ui::with(|s| s.ui.pass.keyboard));
+    assert!(crate::display::with(|d, _| d.ui.pass.keyboard));
     w.type_code("1357");
     assert!(w.locked());
     w.type_code("Violet-pass.2026");

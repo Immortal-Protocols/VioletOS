@@ -29,7 +29,6 @@ extern "C" {
     fn open_reply(mrs: *const u32, length: u32);
     fn open_send(cap: u32, mrs: *const u32, length: u32);
     fn open_yield();
-    fn open_clean(pd: u32, start: u32, end: u32) -> i32;
     fn open_copy(dst: *mut u8, src: *const u8, n: u32);
     fn open_timer_arm(ticks: u32);
     fn open_timer_stop();
@@ -150,18 +149,6 @@ pub fn copy_words(dst: *mut u8, src: *const u8, n: usize) {
     unsafe { open_copy(dst, src, n as u32) }
 }
 
-/// Write the rows y0..y1 of scanout (mapped cached) back to memory, so the
-/// display engine sees them. Cleaned one 64 KiB frame at a time.
-pub fn clean_framebuffer(y0: usize, y1: usize) {
-    let stride = 720 * 4;
-    let (mut a, end) = (FRAMEBUFFER + y0 * stride, FRAMEBUFFER + y1.min(1600) * stride);
-    while a < end {
-        let next = ((a & !0xffff) + 0x10000).min(end);
-        unsafe { open_clean(SLOT_PD, a as u32, next as u32) };
-        a = next;
-    }
-}
-
 /// Capability slots the supervisor fills (see open_runtime() in supervisor.c).
 pub const SLOT_RUNTIME: u32 = 2;
 pub const SLOT_CNODE: u32 = 3;
@@ -170,6 +157,9 @@ pub const SLOT_ASID: u32 = 5;
 pub const SLOT_KERNEL: u32 = 6;
 pub const SLOT_AUTHORITY: u32 = 7;
 pub const SLOT_POOL: u32 = 16;
+/// Display's endpoint (system/compositor/server.rs): presents, touches and
+/// the trusted UI (trusted_ui.rs).
+pub const SLOT_DISPLAY: u32 = 14;
 /// Slots this process fills itself.
 pub const SLOT_FAULT_EP: u32 = 8;
 // The CSpace's size (CNODE_BITS, SLOTS: one capability for every pool
@@ -181,7 +171,9 @@ pub const SLOT_FAULT_EP: u32 = 8;
 mod pages;
 pub use pages::*;
 
-/// Virtual memory map of the Open Runtime itself.
+/// Virtual memory map of the Open Runtime itself. FRAMEBUFFER is its screen
+/// surface (720 x 1600, then a page): ordinary memory Display reads and
+/// composes into scanout, which this process does not map.
 pub const FRAMEBUFFER: usize = 0x0800_0000;
 pub const LOG_PAGE: usize = 0x0900_0000;
 pub const INITFS: usize = 0x1000_0000;

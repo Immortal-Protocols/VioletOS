@@ -159,3 +159,13 @@ int page_invalidate(unsigned cap, unsigned start, unsigned end) {
   return seL4_ARM_Page_Invalidate_Data(cap, start, end);
 }
 void worker_wait(unsigned cap) { seL4_Wait(cap, 0); }
+// Display: write part of its scanout (mapped cached) back to memory, where
+// the display engine reads it. `cap` is its own VSpace; the kernel refuses a
+// range across a frame, so the caller cleans one frame at a time.
+int vspace_clean(unsigned cap, unsigned long start, unsigned long end) {
+#if defined(__aarch64__)
+  return seL4_ARM_VSpace_Clean_Data(cap, start, end);
+#else
+  return seL4_ARM_PageDirectory_Clean_Data(cap, start, end);
+#endif
+}

@@ -20,7 +20,7 @@ use super::fs::Fs;
 
 #[path = "../../services/storage/writeback.rs"]
 mod writeback;
-use writeback::proto::{answer_raw, encode_raw, KeyInfo, Req, ENTROPY, KEY_ALNUM, KEY_NEW, KEY_OLD, REPLY, SETPIN, SETPIN_LEN, UNLOCK, VFS};
+use writeback::proto::{answer_raw, encode_raw, KeyInfo, Req, ENTROPY, REPLY, UNLOCK, VFS};
 use writeback::{Limiter, Port, Reply, Saver, View, Why};
 
 pub const DIR: &str = "/data";
@@ -236,43 +236,17 @@ fn key_call(op: u32, data: &[u8]) -> Option<super::sysui::Info> {
     }
 }
 
-/// Open the volume (`secret` None: with the root key alone, the first call
-/// at boot), or check a passcode's secret once it is open. None: Storage has
-/// no disk. Random bytes go with every request (Storage has no generator):
-/// without a seeded generator they are zeros, and Storage makes no new
-/// volume with them.
-pub fn unlock(entropy: &mut super::entropy::Drbg, secret: Option<&[u8; 32]>) -> Option<super::sysui::Info> {
-    let mut data = [0u8; ENTROPY + 32];
-    let _ = entropy.fill(&mut data[..ENTROPY]);
-    let n = match secret {
-        Some(s) => {
-            data[ENTROPY..].copy_from_slice(s);
-            ENTROPY + 32
-        }
-        None => ENTROPY,
-    };
-    let r = key_call(UNLOCK, &data[..n]);
-    wipe(&mut data);
-    r
-}
-
-/// Set, change or remove the passcode in the key block.
-pub fn set_pin(entropy: &mut super::entropy::Drbg, old: Option<&[u8; 32]>, new: Option<&super::sysui::NewSecret>) -> super::sysui::Info {
-    let mut data = [0u8; SETPIN_LEN];
-    let _ = entropy.fill(&mut data[..ENTROPY]);
-    let mut flags = 0;
-    if let Some(o) = old {
-        flags |= KEY_OLD;
-        data[ENTROPY + 24..ENTROPY + 56].copy_from_slice(o);
-    }
-    if let Some(n) = new {
-        flags |= KEY_NEW | if n.alnum { KEY_ALNUM } else { 0 };
-        data[ENTROPY + 4..ENTROPY + 8].copy_from_slice(&n.iterations.to_le_bytes());
-        data[ENTROPY + 8..ENTROPY + 24].copy_from_slice(&n.salt);
-        data[ENTROPY + 56..ENTROPY + 88].copy_from_slice(&n.secret);
-    }
-    data[ENTROPY..ENTROPY + 4].copy_from_slice(&flags.to_le_bytes());
-    let r = key_call(SETPIN, &data).unwrap_or_else(closed);
+/// Open the volume with the root key alone (the first call at boot): a
+/// volume with no passcode opens, and a first boot makes one with these
+/// random bytes (Storage has no generator: without a seeded one they are
+/// zeros, and Storage makes no new volume with them). None: Storage has no
+/// disk. The passcode's own requests (UNLOCK with a secret, SETPIN) are
+/// Display's, where the passcode is typed; Storage refuses them from here
+/// (services/storage/mount.rs `may`).
+pub fn unlock(entropy: &mut super::entropy::Drbg) -> Option<super::sysui::Info> {
+    let mut data = [0u8; ENTROPY];
+    let _ = entropy.fill(&mut data);
+    let r = key_call(UNLOCK, &data);
     wipe(&mut data);
     r
 }

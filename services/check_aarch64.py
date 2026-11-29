@@ -189,7 +189,7 @@ def crates(target, out, with_open):
                 + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;' + body + "}\n")
         small = name in ("open", "sentinel")
         flags = ["-Copt-level=z" if small else "-Copt-level=s", *(["-Clto=fat"] if small else []), "-Ccodegen-units=1"]
-        if target == "moto" and name in ("power", "open", "launcher"):
+        if target == "moto" and name in ("power", "open", "launcher", "display"):
             flags += ["--cfg", "moto_board"]
         if name == "sentinel" and target != "moto":
             flags += ["--cfg", "device_root_key"]

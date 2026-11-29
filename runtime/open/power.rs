@@ -68,6 +68,7 @@ impl Runtime {
     /// the app in front, or the lock screen over it.
     fn screen_on(&mut self) {
         self.power.asleep = false;
+        trusted_ui::screen_on();
         log!("screen on");
         request(EXECUTE, POWER, 0);
     }

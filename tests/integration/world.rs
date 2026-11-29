@@ -183,6 +183,7 @@ impl World {
         // as the phone's does (the old boot's spaces are gone with it).
         *open::procmgr::ledger() = open::procmgr::frames::Frames::new(0, u32::MAX);
         trusted_ui::reset();
+        crate::display::start();
         // The Sentinel is a process of the phone: a boot starts it empty (it
         // is per test thread here), so only what /data kept sealed comes back.
         if keyed {
@@ -203,7 +204,10 @@ impl World {
             Some(RootFrom::Disk) => crate::storage::mount::Root::OnDisk,
         };
         crate::storage::start(disk, root);
-        trusted_ui::boot(trusted_ui::unlock(&mut drbg, None));
+        // data.rs: this boot's open with the root key; then Display, which
+        // owns the passcode, reads the key block too (trusted_ui.rs `boot`).
+        let _ = trusted_ui::unlock(&mut drbg);
+        trusted_ui::boot();
         if trusted_ui::opened() {
             trusted_ui::load(&mut fs, &kept.dirs, &kept.data);
         } else {
@@ -238,7 +242,7 @@ impl World {
             names: names::Names::new(),
             pipes: open::loopback::Budget::new(),
         };
-        let mut w = World { rt, screen: Screen::default(), touch: Touch::default(), image, installed: kept.installed, root: kept.root };
+        let mut w = World { rt, screen: Screen, touch: Touch::default(), image, installed: kept.installed, root: kept.root };
         // Home starts once /data is open (mod.rs `poll_runtime`).
         if w.rt.fs.stat(open::HOME_APP).is_some() && trusted_ui::opened() {
             let home = w.rt.launch(open::HOME_APP, None).expect("Home starts");
@@ -348,7 +352,6 @@ impl World {
     pub fn settle(&mut self) {
         self.rt.ui_tick();
         self.rt.lifecycle_tick();
-        self.rt.ui_draw(&mut self.screen);
     }
     /// Time passes, a tenth of a second at a time, the loop running throughout.
     pub fn advance_ms(&mut self, ms: u64) {
@@ -373,35 +376,26 @@ impl World {
         self.advance_ms(50);
         got
     }
+    /// The finger is on the glass at (x, y), or lifts. Display reads the
+    /// controller first (system/compositor/server.rs) and hands the Open
+    /// Runtime only the touches on its rows: the app that got one, if any.
     pub fn finger(&mut self, x: i32, y: i32, down: bool) -> Option<usize> {
-        if down { self.touch.press(x, y) } else { self.touch.release(x, y) }
-        let mut got = None;
-        while let Some(r) = self.touch.reports.pop_front() {
-            trusted_ui::with(|s| s.down = r.down);
-            if self.rt.ui_touch(r.x, r.y, r.down) {
-                continue;
-            }
-            if (r.y as u32) < open::sysui::BAND_H {
-                continue;
-            }
-            if r.down {
-                self.rt.last_touch_ns = clock::now_ns();
-            }
-            got = self.rt.foreground.filter(|_| self.rt.focused);
-        }
+        crate::display::with(|_, b| b.finger = down.then_some((x, y)));
+        let got = self.rt.display_touch();
         self.settle();
         got
     }
-    /// The app in front presents `color` over its whole surface. The
-    /// runtime copies only the rows that are the app's (sysui.rs `app_rows`).
-    pub fn present(&mut self, i: usize, color: u32) {
+    /// The app in front presents `color` over its whole surface: the Open
+    /// Runtime copies it into its surface and names the rows (device.rs
+    /// `flush_present`); Display shows only those that are the app's.
+    pub fn present(&mut self, i: usize, color: u32) -> u32 {
         if self.rt.foreground != Some(i) || !self.rt.focused {
-            return;
+            return crate::protocol::INVALID;
         }
-        if let Some((y0, y1)) = open::sysui::app_rows(0, open::sysui::HEIGHT, trusted_ui::covers()) {
-            self.screen.fill(0, y0 as usize, kernel::WIDTH, (y1 - y0) as usize, color);
-        }
-        self.rt.ui_draw(&mut self.screen);
+        crate::display::with(|_, b| b.surface.fill(color));
+        let mut m = crate::protocol::Message::new(crate::protocol::EXECUTE, crate::protocol::SCREEN_SHOW, 0);
+        m.arg = kernel::WIDTH as u32 | (kernel::HEIGHT as u32) << 16;
+        trusted_ui::call(m).op
     }
     /// Type on the runtime's keypad: digits, then OK.
     pub fn enter(&mut self, pin: &str) {
@@ -422,7 +416,7 @@ impl World {
         };
         let kb = |k: u8| (0..KB_KEYS + 2).map(kb_key).find(|(c, _)| *c == k).unwrap().1;
         for c in code.bytes() {
-            let keyboard = trusted_ui::with(|s| s.ui.pass.keyboard);
+            let keyboard = crate::display::with(|d, _| d.ui.pass.keyboard);
             if c.is_ascii_digit() {
                 let n = if c == b'0' { 10 } else { (c - b'1') as usize };
                 if keyboard { tap_rect(self, kb(c - b'0')) } else { tap_rect(self, pad_rect(n)) }
@@ -430,7 +424,7 @@ impl World {
             }
             if !keyboard {
                 tap_rect(self, pad_rect(13));
-                assert_eq!(trusted_ui::with(|s| s.ui.pass.keyboard), true, "SWITCH");
+                assert_eq!(crate::display::with(|d, _| d.ui.pass.keyboard), true, "SWITCH");
             }
             let _ = SWITCH;
             if c.is_ascii_uppercase() {
@@ -438,7 +432,7 @@ impl World {
             }
             tap_rect(self, kb(c.to_ascii_lowercase()));
         }
-        let ok = if trusted_ui::with(|s| s.ui.pass.keyboard) { kb(OK) } else { pad_rect(11) };
+        let ok = if crate::display::with(|d, _| d.ui.pass.keyboard) { kb(OK) } else { pad_rect(11) };
         tap_rect(self, ok);
         self.settle();
     }

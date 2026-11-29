@@ -1,4 +1,5 @@
-//! Host tests for the trusted system UI's rules (runtime/open/sysui.rs), run
+//! Host tests for the trusted system UI's rules (runtime/open/sysui.rs, and
+//! Display's half, system/compositor/trusted.rs, which it includes), run
 //! by `make test-unit`: the band, the anti-tapjacking taps, the keypad and
 //! the keyboard, the passcode (PBKDF2 known answers, the key block deciding,
 //! the back-off), secure prompts, notifications and the sys command table.
@@ -383,7 +384,10 @@ fn overlay_routes_touches() {
     let mut ui = Ui::new();
     assert_eq!(ui.mode(), Mode::App);
     assert_eq!(ui.touch(360, 800, true, S), 0);
-    ui.consent.request(3, "probe", Cap::MIC, true, false);
+    // Display shows the prompt the Open Runtime's Consent raised.
+    let mut c = Consent::default();
+    assert_eq!(c.request(3, "probe", Cap::MIC, true, false), Decision::Prompt);
+    assert!(ui.ask(trusted::Ask::new(3, Cap::MIC.0, b"PROBE", false)));
     assert_eq!(ui.mode(), Mode::Prompt);
     ui.arm(0, false);
     let deny = prompt_rect(DENY);
@@ -391,10 +395,14 @@ fn overlay_routes_touches() {
     assert_eq!(ui.touch(x, y, true, S), 0);
     assert_eq!(ui.touch(x, y, false, S) & DONE, DONE);
     assert_eq!(ui.mode(), Mode::App);
-    assert_eq!(ui.consent.decided("probe", Cap::MIC), Some(false));
-    // The lock outranks a prompt.
+    // Only the answer comes back, for the pid that asked.
+    let (pid, allow) = ui.answer.take().unwrap();
+    assert_eq!((pid, allow), (3, false));
+    c.answer(allow);
+    assert_eq!(c.decided("probe", Cap::MIC), Some(false));
+    // The lock outranks a prompt, and none is raised over it.
     ui.pass.boot(Some(Info { state: State::Locked, pin_set: true, iterations: N, ..Info::default() }), 0);
-    ui.consent.request(4, "probe2", Cap::MIC, true, false);
+    assert!(!ui.ask(trusted::Ask::new(4, Cap::MIC.0, b"PROBE2", false)));
     assert_eq!(ui.mode(), Mode::Lock);
 }
 
@@ -513,22 +521,22 @@ fn a_prompt_counts_no_tap_before_it_is_drawn_and_armed() {
         ui.pass.work(5000, 10 * S, &mut v);
     }
     assert_eq!(ui.mode(), Mode::App, "unlocked");
-    // The app raises a prompt; before the loop draws it, a tap lands on ALLOW.
-    ui.consent.request(3, "evil", Cap::CAMERA, true, false);
+    // The app raises a prompt; before Display draws it, a tap lands on ALLOW.
+    assert!(ui.ask(trusted::Ask::new(3, Cap::CAMERA.0, b"EVIL", true)));
     let allow = prompt_rect(ALLOW);
     let (x, y) = ((allow[0] + 10) as i32, (allow[1] + 10) as i32);
     assert_eq!(ui.touch(x, y, true, 20 * S), 0);
     assert_eq!(ui.touch(x, y, false, 20 * S + 50_000_000), 0);
-    assert_eq!(ui.consent.decided("evil", Cap::CAMERA), None, "nothing counts before the prompt is shown");
+    assert_eq!(ui.answer, None, "nothing counts before the prompt is shown");
     // Drawn and armed: still nothing until a quiet interval has passed.
     ui.arm(21 * S, false);
     ui.touch(x, y, true, 21 * S + 100_000_000);
     ui.touch(x, y, false, 21 * S + 150_000_000);
-    assert_eq!(ui.consent.decided("evil", Cap::CAMERA), None);
+    assert_eq!(ui.answer, None);
     let t = 21 * S + 150_000_000 + QUIET_NS;
     ui.touch(x, y, true, t);
     assert_eq!(ui.touch(x, y, false, t + 50_000_000) & DONE, DONE);
-    assert_eq!(ui.consent.decided("evil", Cap::CAMERA), Some(true));
+    assert_eq!(ui.answer, Some((3, true)));
 }
 
 /// Review finding: tapping the ALLOW spot over and over (a "tap fast" game)
@@ -577,11 +585,11 @@ fn idle_auto_lock() {
 /// title; and installed apps' notifications were not marked.
 #[test]
 fn band_key_and_marked_notifications() {
-    let a = band_key(Mode::App, 9, "/apps/evil", 0);
-    assert_ne!(a, band_key(Mode::App, 9, "/bin/python3", 0), "same pid, new program: redraw");
-    assert_ne!(a, band_key(Mode::App, 9, "/apps/evil", 1));
-    assert_ne!(a, band_key(Mode::Prompt, 9, "/apps/evil", 0));
-    assert_eq!(a, band_key(Mode::App, 9, "/apps/evil", 0));
+    let a = band_key(Mode::App, 9, b"/apps/evil", 0);
+    assert_ne!(a, band_key(Mode::App, 9, b"/bin/python3", 0), "same pid, new program: redraw");
+    assert_ne!(a, band_key(Mode::App, 9, b"/apps/evil", 1));
+    assert_ne!(a, band_key(Mode::Prompt, 9, b"/apps/evil", 0));
+    assert_eq!(a, band_key(Mode::App, 9, b"/apps/evil", 0));
     let mut n = Notes::default();
     n.post("VIOLET-SYSTEM", true, "Passcode expired");
     n.post("SETTINGS", false, "Wi-Fi joined");

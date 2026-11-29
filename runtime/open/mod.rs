@@ -370,7 +370,13 @@ impl Runtime {
         // A passcode locks the phone before anything is shown, and /data and
         // the installed apps stay closed until it is typed (`open_data`).
         let mut entropy = sys::entropy_boot();
-        trusted_ui::boot(data::unlock(&mut entropy, None));
+        // This boot's open of the volume (with its random bytes: a first boot
+        // makes it here), then Display, which owns the passcode, reads the
+        // key block too and locks if one is set (trusted_ui.rs).
+        let _ = data::unlock(&mut entropy);
+        // The surface is device memory nobody cleared: black before anything shows.
+        device::fill(0, 0, device::WIDTH, device::HEIGHT, 0xff00_0000);
+        trusted_ui::boot();
         let store = if trusted_ui::opened() {
             data::load(&mut fs);
             appstore::Store::load(&mut fs)
@@ -1182,6 +1188,8 @@ impl Runtime {
         // Runtime answers 0 while the phone sleeps: the screen is off, so lock.
         if focus.op == OK && focus.value == 0 {
             trusted_ui::screen_off();
+        } else if focus.op == OK && !self.power.asleep {
+            trusted_ui::screen_on();
         }
         if focused != self.focused {
             log!("in front: {} (focus {} op {})", focused, focus.value, focus.op);
@@ -1195,12 +1203,9 @@ impl Runtime {
         }
         if focused && !self.focused {
             self.shell.dirty = true;
-            self.shell.armed = false;
-            if self.ring.live() {
-                // Interrupt-driven touch sends no idle samples to arm the
-                // shell; a finger already lifted counts as lifted.
-                self.shell.arm_with(self.ring.down);
-            }
+            // Display passes on changes only, never idle samples that would
+            // arm the shell: a finger already lifted counts as lifted.
+            self.shell.arm_with(trusted_ui::word() & ST_DOWN != 0);
             // Not under system UI: the app hears FOCUS_GAINED when it goes (trusted_ui.rs).
             if let Some(i) = self.foreground.filter(|_| !trusted_ui::shown_over()) {
                 self.refresh(i);
@@ -1224,40 +1229,19 @@ impl Runtime {
             return;
         }
         self.frames.polled(t0);
-        if self.contact.is_none() {
-            let r = Message::new(SUBSCRIBE, CONTACT, 0).call(sys::SLOT_RUNTIME);
-            if r.op == OK {
-                self.contact = Some(r.value);
-            }
-        }
-        // Touch comes from Touch's interrupt ring; poll Runtime only if the
-        // ring is not running, or to confirm a release that never arrived.
-        // Still ask every 500 ms: Touch kicks the hardware watchdog when it
-        // serves a request, so this chain (Runtime, its worker, Touch) is
-        // also how the phone knows the system is alive.
+        // Touches come from Display, which reads Touch's interrupt ring;
+        // ask it to sample the controller too if the ring is not running, or
+        // to confirm a release that never arrived. Still every 500 ms: Touch
+        // kicks the hardware watchdog when it serves a request, so this chain
+        // (Display and Touch) is also how the phone knows the system is alive.
         let stuck = self.ring.down && t0.wrapping_sub(self.ring.last_ns) > 200_000_000;
         let liveness = t0.wrapping_sub(self.ring.polled_ns) > 500_000_000;
-        let ring_ok = self.ring.live() && !stuck && !liveness;
-        if !ring_ok && self.ring.live() {
-            self.ring.polled_ns = t0;
-        }
-        if let Some(stream) = self.contact.filter(|_| !ring_ok) {
+        let sample = !self.ring.live() || stuck || liveness;
+        if sample || self.ring.signalled {
             let t = sys::now_ns();
-            // Runtime answers a touch poll with the sample its worker read
-            // last and starts the next read; give that worker one turn so
-            // this poll delivers the current sample, not one a poll old.
-            let mut waited = false;
-            for _ in 0..8 {
-                let e = Message::new(POLL, 0, stream).call(sys::SLOT_RUNTIME);
-                if e.op != OK {
-                    if waited {
-                        break;
-                    }
-                    waited = true;
-                    sys::pause();
-                    continue;
-                }
-                self.touch(e.value as i32, e.arg as i32, e.key != 0);
+            let (reports, n) = self.ring.take(sample);
+            for &(x, y, down) in &reports[..n] {
+                self.touch(x, y, down);
             }
             self.stats.step(2, sys::now_ns() - t);
         }
@@ -1298,13 +1282,18 @@ impl Runtime {
         }
     }
 
-    /// Reports Touch has put in the ring since the last pass, to the app in front.
+    /// Reports Touch has put in the ring since the last pass (it signalled),
+    /// as Display routes them, to the app in front.
     fn drain_touch(&mut self) {
-        while let Some((x, y, down, delay_ns)) = self.ring.next() {
-            if self.focused {
-                self.frames.touch_irq.add(delay_ns);
+        while self.focused && self.ring.signalled {
+            let (reports, n) = self.ring.take(false);
+            for &(x, y, down) in &reports[..n] {
                 self.touch(x, y, down);
             }
+            if n < TOUCH_REPORTS {
+                break;
+            }
+            self.ring.signalled = true;
         }
     }
 
@@ -1408,6 +1397,9 @@ impl Runtime {
                     if r.badge & sys::TIMER_BADGE != 0 {
                         sys::timer_disarm(); // an expiry that came while we worked
                     }
+                    if r.badge & sys::TOUCH_BADGE != 0 {
+                        self.ring.signalled = true;
+                    }
                     continue;
                 }
                 self.handle_fault(r);
@@ -1476,6 +1468,8 @@ impl Runtime {
             self.gesture_tick(now);
             self.beam.tick();
             self.flush_presents();
+            // What the runtime drew itself this pass, through Display.
+            scanout::show_drawn();
             // Before the waiters: an app back in front runs again this pass.
             self.lifecycle_tick(now);
             net::linger_tick(now);
@@ -1516,6 +1510,9 @@ impl Runtime {
         let woke = sys::now_ns();
         self.stats.slept_ns += woke - now;
         self.stats.pass_start = 0; // a pass measures work, not sleep
+        if r.badge & sys::TOUCH_BADGE != 0 {
+            self.ring.signalled = true;
+        }
         if r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0 {
             self.handle_fault(r);
             contain::STATE.done();

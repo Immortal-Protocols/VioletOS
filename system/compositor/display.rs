@@ -4,8 +4,12 @@
 //!
 //! A client's present goes scene.rs `submit` (which rows may change), then
 //! one composition: every damaged rectangle is drawn from the client's
-//! surface with the blits in blit.rs, the changed rows are published for the
-//! QEMU viewer, and the time it took is recorded against the frame budget.
+//! surface with the blits in blit.rs, the rows written are cleaned to memory
+//! for the display engine, the changed rows are published for the QEMU
+//! viewer, and the time it took is recorded against the frame budget. The
+//! clients are the built-in apps (240 x 400, scaled) and the Open Runtime
+//! (a full 720 x 1600 surface, `present_open`); the system's own drawing
+//! (the band and the trusted UI, ui.rs) goes through `finish` too.
 use super::blit;
 use super::scene::{Budget, Rect, Refusal, Scene, H, SCREEN, STATS_WORDS, W};
 
@@ -35,6 +39,16 @@ pub trait Hardware {
     /// A wrapping counter and its rate.
     fn ticks(&mut self) -> u32;
     fn ticks_per_ms(&mut self) -> u32;
+    /// Copy rectangle `r` of the Open Runtime's surface (720 x 1600, the
+    /// same coordinates) to scanout.
+    fn open_rows(&mut self, _r: Rect) {}
+    /// Rows y0..y1 of scanout were written: write them back to memory, where
+    /// the display engine reads them (scanout is mapped cached).
+    fn clean(&mut self, _y0: u32, _y1: u32) {}
+    /// The system font's columns for a character (src/glyphs.h), if it has one.
+    fn glyph(&self, _c: u8) -> Option<[u8; 5]> {
+        None
+    }
 }
 
 pub struct Compositor {
@@ -85,24 +99,24 @@ impl Compositor {
         Ok(shown)
     }
 
-    /// A client with a full-size surface (720 x 1600, as the Open Runtime's
-    /// would be once it submits instead of writing scanout: README.md)
-    /// changed `r` of it. Who is in front is not the client's to say:
-    /// `scene.set_front` is called for whoever Runtime puts there.
-    pub fn present_surface(&mut self, hw: &mut impl Hardware, client: u32, surface: &[u32], r: Rect) -> Result<Rect, Refusal> {
+    /// The Open Runtime (`client`, with its full-size surface) changed `r`
+    /// of it. Who is in front is not the client's to say: `scene.set_front`
+    /// is called for it when Runtime has put it there (server.rs).
+    pub fn present_open(&mut self, hw: &mut impl Hardware, client: u32, r: Rect) -> Result<Rect, Refusal> {
         if client == 0 || self.scene.front() != client {
             return Err(Refusal::NotFront);
         }
-        if surface.len() < PIXELS || self.scene.scale() != (1, 1) {
+        if self.scene.scale() != (1, 1) {
             return Err(Refusal::Invalid);
         }
         let shown = self.scene.submit(client, r)?;
-        self.compose_surface(hw, surface);
+        self.compose_open(hw);
         Ok(shown)
     }
 
-    /// Draw every damaged client row from `surface` (the front client's).
-    pub fn compose_surface(&mut self, hw: &mut impl Hardware, surface: &[u32]) {
+    /// Draw every damaged client row from the Open Runtime's surface (never
+    /// a system row: each rectangle is cut to the client's region first).
+    pub fn compose_open(&mut self, hw: &mut impl Hardware) {
         let t0 = hw.ticks();
         let allowed = self.scene.client_region();
         let (mut pixels, mut lo, mut hi) = (0, H, 0);
@@ -111,11 +125,7 @@ impl Compositor {
             if r.is_empty() {
                 continue;
             }
-            for y in r.y0..r.y1 {
-                if let Some(row) = surface.get((y * W) as usize..((y + 1) * W) as usize) {
-                    draw(hw, y, r.x0, r.x1, row);
-                }
-            }
+            hw.open_rows(r);
             pixels += r.area();
             lo = lo.min(r.y0);
             hi = hi.max(r.y1);
@@ -151,8 +161,11 @@ impl Compositor {
         self.finish(hw, t0, SCREEN.area(), 0, H);
     }
 
-    fn finish(&mut self, hw: &mut impl Hardware, t0: u32, pixels: u64, y0: u32, y1: u32) {
+    /// A composition that began at counter reading t0 wrote `pixels` of
+    /// rows y0..y1: clean them, tell the viewer, and record the cost.
+    pub fn finish(&mut self, hw: &mut impl Hardware, t0: u32, pixels: u64, y0: u32, y1: u32) {
         if y0 < y1 {
+            hw.clean(y0, y1.min(H));
             if let Some(tail) = hw.scanout().get_mut(PIXELS..) {
                 mark_dirty(tail, y0, y1);
             }

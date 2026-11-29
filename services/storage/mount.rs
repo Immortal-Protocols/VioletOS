@@ -292,6 +292,31 @@ pub enum AppsError {
     Offline,
 }
 
+/// Who sent a request to the filesystem server (storage.rs, by badge).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Caller {
+    /// The Open Runtime, through Runtime's worker and the 64 KiB window.
+    Runtime,
+    /// Display, the trusted UI (system/compositor/server.rs), through its own page.
+    Display,
+}
+
+/// May `who` send the request in the first `len` bytes of `win`? The
+/// passcode's requests (UNLOCK with a secret, SETPIN) are Display's alone:
+/// the passcode is typed there, and the Open Runtime never has it, so it
+/// cannot guess one either. The Open Runtime keeps the boot's UNLOCK with no
+/// secret (it opens a volume that has no passcode, and makes a new one with
+/// its random bytes); Display may ask that too (it learns the key block's
+/// state), and nothing else.
+pub fn may(who: Caller, win: &[u8], len: usize) -> bool {
+    let key = proto::decode(win, len).filter(|(r, _)| r.op == proto::UNLOCK || r.op == proto::SETPIN);
+    match (who, key) {
+        (Caller::Display, key) => key.is_some(),
+        (Caller::Runtime, None) => true,
+        (Caller::Runtime, Some((r, parts))) => r.op == proto::UNLOCK && parts[3].1 - parts[3].0 == proto::ENTROPY,
+    }
+}
+
 impl Mount {
     pub const fn new() -> Self {
         Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: None, root: Root::Missing, key: None, throttle: Throttle::new() }

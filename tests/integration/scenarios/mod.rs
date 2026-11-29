@@ -1,5 +1,6 @@
 //! One file per area. docs/test-map.md says which QEMU assertion each test replaced.
 mod abi;
+mod compositor;
 mod lifecycle;
 mod memory;
 mod net;

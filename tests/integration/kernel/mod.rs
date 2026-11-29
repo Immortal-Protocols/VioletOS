@@ -310,29 +310,17 @@ pub use crate::testdisk::TestDisk as Disk;
 pub const WIDTH: usize = 720;
 pub const HEIGHT: usize = 1600;
 
-/// The panel's framebuffer: what the viewer of the emulator would show.
-pub struct Screen {
-    pub pixels: Vec<u32>,
-}
-impl Default for Screen {
-    fn default() -> Self {
-        Screen { pixels: vec![0; WIDTH * HEIGHT] }
-    }
-}
+/// The panel's framebuffer: what the viewer of the emulator would show,
+/// which is Display's scanout (crate::display): only Display writes it.
+#[derive(Default)]
+pub struct Screen;
 impl Screen {
     pub fn pixel(&self, x: usize, y: usize) -> u32 {
-        self.pixels[y * WIDTH + x]
-    }
-    pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
-        for row in y..(y + h).min(HEIGHT) {
-            for p in &mut self.pixels[row * WIDTH + x..row * WIDTH + (x + w).min(WIDTH)] {
-                *p = color;
-            }
-        }
+        crate::display::pixel(x, y)
     }
     /// Rows [y0, y1) that hold `color` anywhere.
     pub fn any(&self, y0: usize, y1: usize, color: u32) -> bool {
-        self.pixels[y0 * WIDTH..y1 * WIDTH].contains(&color)
+        crate::display::with(|_, b| b.screen[y0 * WIDTH..y1 * WIDTH].contains(&color))
     }
 }
 

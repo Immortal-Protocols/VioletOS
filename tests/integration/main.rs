@@ -42,6 +42,7 @@ pub mod ota;
 /// VIOLET_SYSTEM_VERSION=4).
 extern crate violet_verify;
 
+pub mod display;
 pub mod kernel;
 pub mod open;
 pub mod world;

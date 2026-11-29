@@ -12,6 +12,38 @@ mod display;
 mod gate;
 #[path = "../scene.rs"]
 mod scene;
+#[path = "../trusted.rs"]
+mod trusted;
+#[path = "../ui.rs"]
+mod ui;
+#[path = "../server.rs"]
+mod server;
+#[path = "../../../runtime/protocol.rs"]
+mod protocol;
+/// Display's requests (server.rs) over a fake board.
+#[path = "server.rs"]
+mod server_tests;
+
+// protocol.rs's IPC and clock, which nothing here calls.
+#[no_mangle]
+extern "C" fn ipc_call(_slot: u32, _m: &mut protocol::Message) {}
+#[no_mangle]
+extern "C" fn ipc_receive(_slot: u32, _m: &mut protocol::Message) -> u32 {
+    0
+}
+#[no_mangle]
+extern "C" fn ipc_reply(_m: &mut protocol::Message) {}
+#[no_mangle]
+extern "C" fn ticks() -> u32 {
+    0
+}
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+static ticks_per_ms: u32 = 1000;
+#[no_mangle]
+extern "C" fn delay_ms(_ms: u32) {}
+#[no_mangle]
+extern "C" fn hold_cpu(_on: u32) {}
 
 use display::{Compositor, Hardware, CLASSIC_H, CLASSIC_W, PIXELS, STATS_AT, TAIL_WORDS};
 use scene::*;
@@ -21,6 +53,10 @@ use scene::*;
 struct Fake {
     screen: Vec<u32>,
     surfaces: Vec<Vec<u32>>,
+    /// The Open Runtime's surface.
+    open: Vec<u32>,
+    /// Rows cleaned to memory.
+    cleaned: Vec<(u32, u32)>,
     clock: u32,
     step: u32,
     rows_read: usize,
@@ -32,7 +68,7 @@ impl Fake {
         let surfaces = (0..16)
             .map(|_| (0..CLASSIC_W * CLASSIC_H).map(|_| next(&mut seed)).collect())
             .collect();
-        Fake { screen: vec![0xdead_0000; PIXELS + TAIL_WORDS], surfaces, clock: 0, step: 500, rows_read: 0 }
+        Fake { screen: vec![0xdead_0000; PIXELS + TAIL_WORDS], surfaces, open: vec![0; PIXELS], cleaned: Vec::new(), clock: 0, step: 500, rows_read: 0 }
     }
     fn tail(&self) -> &[u32] {
         &self.screen[PIXELS..]
@@ -54,6 +90,25 @@ impl Hardware for Fake {
     fn ticks_per_ms(&mut self) -> u32 {
         1000
     }
+    fn open_rows(&mut self, r: Rect) {
+        for y in r.y0..r.y1 {
+            let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
+            self.screen[a..b].copy_from_slice(&self.open[a..b]);
+        }
+    }
+    fn clean(&mut self, y0: u32, y1: u32) {
+        self.cleaned.push((y0, y1));
+    }
+}
+
+/// The Open Runtime's surface is `surface` and it names `r` of it.
+fn present(c: &mut Compositor, hw: &mut Fake, client: u32, surface: &[u32], r: Rect) -> Result<Rect, Refusal> {
+    hw.open.copy_from_slice(surface);
+    c.present_open(hw, client, r)
+}
+fn compose(c: &mut Compositor, hw: &mut Fake, surface: &[u32]) {
+    hw.open.copy_from_slice(surface);
+    c.compose_open(hw);
 }
 
 fn next(seed: &mut u32) -> u32 {
@@ -240,7 +295,7 @@ fn no_submission_changes_a_band_row() {
         let x0 = next(&mut seed) % W;
         let y0 = next(&mut seed) % 120; // often inside or across the band
         let r = Rect::new(x0, y0, x0 + 1 + next(&mut seed) % (W - x0), y0 + 1 + next(&mut seed) % 200);
-        match c.present_surface(&mut hw, 9, &surface, r) {
+        match present(&mut c, &mut hw, 9, &surface, r) {
             Ok(shown) => {
                 assert!(shown.y0 >= BAND && shown == r.intersect(&Rect::new(0, BAND, W, H)));
                 for y in shown.y0..shown.y1 {
@@ -275,24 +330,24 @@ fn nothing_is_shown_from_a_client_while_system_ui_covers_the_screen() {
     c.scene.set_band(32);
     c.scene.set_front(9, 1, 1).unwrap();
     let surface = full_surface(&mut seed);
-    c.compose_surface(&mut hw, &surface);
+    compose(&mut c, &mut hw, &surface);
     assert!(hw.screen[(32 * W) as usize..PIXELS] == surface[(32 * W) as usize..]);
 
     // A prompt comes up: the system may draw anywhere, the client nowhere.
     c.scene.set_cover(true);
-    c.compose_surface(&mut hw, &surface);
+    compose(&mut c, &mut hw, &surface);
     assert_eq!(c.system_fill(&mut hw, Rect::new(40, 500, 680, 1100), 0xff22_2222), Rect::new(40, 500, 680, 1100));
     let covered = hw.screen[..PIXELS].to_vec();
     let other = full_surface(&mut seed);
-    assert_eq!(c.present_surface(&mut hw, 9, &other, SCREEN), Err(Refusal::Covered));
-    assert_eq!(c.present_surface(&mut hw, 9, &other, Rect::new(100, 600, 200, 700)), Err(Refusal::Covered));
-    c.compose_surface(&mut hw, &other);
+    assert_eq!(present(&mut c, &mut hw, 9, &other, SCREEN), Err(Refusal::Covered));
+    assert_eq!(present(&mut c, &mut hw, 9, &other, Rect::new(100, 600, 200, 700)), Err(Refusal::Covered));
+    compose(&mut c, &mut hw, &other);
     assert!(hw.screen[..PIXELS] == covered[..], "a client drew over system UI");
 
     // It goes: the client's rows are damaged and drawn again from its surface.
     c.scene.set_cover(false);
     assert!(!c.scene.damage.is_empty());
-    c.compose_surface(&mut hw, &other);
+    compose(&mut c, &mut hw, &other);
     assert!(hw.screen[(32 * W) as usize..PIXELS] == other[(32 * W) as usize..]);
     // Uncovered, the system has only its band again.
     assert_eq!(c.system_fill(&mut hw, Rect::new(40, 500, 680, 1100), 0xff22_2222), Rect::default());
@@ -308,28 +363,27 @@ fn only_the_client_in_front_is_shown() {
     let surface = full_surface(&mut seed);
     let before = hw.screen.clone();
     // No one is in front; then client 9 is, and client 3 is not.
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, SCREEN), Err(Refusal::NotFront));
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, SCREEN), Err(Refusal::NotFront));
     c.scene.set_front(9, 1, 1).unwrap();
     c.scene.damage.take();
-    assert_eq!(c.present_surface(&mut hw, 3, &surface, SCREEN), Err(Refusal::NotFront));
-    assert_eq!(c.present_surface(&mut hw, 0, &surface, SCREEN), Err(Refusal::NotFront));
+    assert_eq!(present(&mut c, &mut hw, 3, &surface, SCREEN), Err(Refusal::NotFront));
+    assert_eq!(present(&mut c, &mut hw, 0, &surface, SCREEN), Err(Refusal::NotFront));
     assert!(hw.screen == before);
-    // A rectangle outside its surface, or a surface too short to read, is refused whole.
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, Rect::new(0, 0, 721, 10)), Err(Refusal::Invalid));
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, Rect::new(0, 1590, 10, 1601)), Err(Refusal::Invalid));
-    assert_eq!(c.present_surface(&mut hw, 9, &surface[..PIXELS - 1], SCREEN), Err(Refusal::Invalid));
+    // A rectangle outside its surface is refused whole.
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, Rect::new(0, 0, 721, 10)), Err(Refusal::Invalid));
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, Rect::new(0, 1590, 10, 1601)), Err(Refusal::Invalid));
     assert!(hw.screen == before);
-    assert!(c.present_surface(&mut hw, 9, &surface, SCREEN).is_ok());
+    assert!(present(&mut c, &mut hw, 9, &surface, SCREEN).is_ok());
     // A scale of nothing, or beyond MAX_SCALE, is no surface.
     assert_eq!(c.scene.set_front(4, 0, 4), Err(Refusal::Invalid));
     assert_eq!(c.scene.set_front(4, 3, 9), Err(Refusal::Invalid));
     // Coordinates chosen to overflow the bounds arithmetic are refused too.
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, Rect::new(0, 0, u32::MAX, 10)), Err(Refusal::Invalid));
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, Rect::new(0, 0, 10, 0x8000_0001)), Err(Refusal::Invalid));
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, Rect::new(0, 0, u32::MAX, 10)), Err(Refusal::Invalid));
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, Rect::new(0, 0, 10, 0x8000_0001)), Err(Refusal::Invalid));
     assert_eq!(c.scene.front(), 9);
     // With the screen off nothing is shown either.
     c.scene.set_power(false);
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, SCREEN), Err(Refusal::Off));
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, SCREEN), Err(Refusal::Off));
     assert!(c.scene.client_region().is_empty());
 }
 

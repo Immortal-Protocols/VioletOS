@@ -89,6 +89,8 @@ enum { SENTINEL_ROOT_KEY = 0x09320000 };
 // The services (own_stack) keep their stacks out of the image too, so they get
 // the same SERVICE_WINDOW.
 enum { OPEN_WINDOW = 0x80000, SERVICE_WINDOW = 0x80000 };
+// Display's capabilities beside its endpoint (services/display/process.rs).
+enum { DISPLAY_SLOT_TOUCH = 4, DISPLAY_SLOT_STORAGE = 5, DISPLAY_SLOT_VSPACE = 6 };
 // The Open Runtime's CSpace and the capabilities the supervisor places in it.
 // Runtime knows it as client 9, an identity no catalog app uses.
 // OPEN_BITS: a slot for each 4 KiB page of its pool and one more for each
@@ -105,6 +107,8 @@ enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 1
        OPEN_SLOT_KERNEL = 6, OPEN_SLOT_AUTHORITY = 7, OPEN_SLOT_TIMER = 10, OPEN_SLOT_WAKE = 11,
        OPEN_SLOT_SCHED_CONTROL = 13, OPEN_SLOT_SCHED_CORES = 20,
        OPEN_SLOT_POOL = 16,
+       // Display's endpoint (system/compositor/server.rs), badged OPEN_RT.
+       OPEN_SLOT_DISPLAY = 14,
        // The Open Runtime's priority while it waits for events (it starts at the
        // 100 every process runs at), and the badge its timer signals with.
        OPEN_EVENT_PRIORITY = 150, OPEN_TIMER_BADGE = 1u << 27, OPEN_TIMER_IRQ = 30 };
@@ -805,12 +809,6 @@ static void share_with_open_attrs(seL4_CPtr frame, unsigned va, seL4_ARM_VMAttri
 static void share_with_open(seL4_CPtr frame, unsigned va) {
   share_with_open_attrs(frame, va, seL4_ARM_ExecuteNever);
 }
-// Scanout, cached for the Open Runtime: it copies whole frames there and
-// cleans the data cache over the rows it wrote (uncached, every store went to
-// memory on its own, about 27 MB/s on the handset).
-static void share_scanout_with_open(seL4_CPtr frame, unsigned va) {
-  share_with_open_attrs(frame, va, seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever);
-}
 // Kernel memory for the Open Runtime from any RAM untyped except the one the
 // other processes share, so its app objects never crowd them out; with
 // `shared`, the shared untyped last.
@@ -888,6 +886,37 @@ static seL4_CPtr spare_section(void) {
 #endif
 }
 #endif
+// The Open Runtime's screen surface (system/compositor/README.md): it draws
+// there, at the address scanout used to have in it, and Display, which maps
+// it read-only, composes the rows it names into scanout. Display alone maps
+// scanout. 8 MiB of device memory that nothing else maps (QEMU 0x58000000,
+// between the open-app pool's two blocks; the handset 0xc6000000, after the
+// /apps image inside the window the loader found free), of which the frame
+// and its tail words are mapped: three 2 MiB frames on AArch64, five 1 MiB
+// sections on AArch32. Device memory is not cleared: the Open Runtime
+// clears the surface before it shows anything.
+enum { OPEN_SURFACE_VA = 0x08000000, DISPLAY_SURFACE_VA = 0x0a200000,
+       SURFACE_BYTES = 720 * 1600 * 4 + 4096 };
+static void open_surface(unsigned pa) {
+  struct task *t = &procs[OPEN_RT].task, *d = &procs[DISPLAY].task;
+  if (!t->pd || !d->pd) return;
+  seL4_CPtr u = device_untyped(pa, 23);
+#if VM_AARCH64
+  enum { FRAME_BITS = 21, FRAME_TYPE = seL4_ARM_LargePageObject };
+#else
+  enum { FRAME_BITS = 20, FRAME_TYPE = seL4_ARM_SectionObject };
+#endif
+  for (unsigned off = 0; off < SURFACE_BYTES; off += 1u << FRAME_BITS) {
+    seL4_CPtr frame = create(u, FRAME_TYPE);
+    unsigned copy = next_slot++;
+    check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH, seL4_CapInitThreadCNode, frame, SEL4_DEPTH,
+                          seL4_AllRights));
+    check(seL4_ARM_Page_Map(frame, t->pd, OPEN_SURFACE_VA + off, seL4_AllRights,
+                            seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+    check(seL4_ARM_Page_Map(copy, d->pd, DISPLAY_SURFACE_VA + off, seL4_CanRead,
+                            seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+  }
+}
 // How far Open Runtime setup got, and the root CNode's use, for the boot harness.
 volatile unsigned open_setup[4], open_fault[6];
 #if VM_AARCH64
@@ -946,13 +975,14 @@ static void open_runtime(void) {
 #ifdef VIOLET_MOTO
   // Touch interrupts (services/touch/events.c): the controller's EINT 10
   // reaches GIC interrupt 203, bound to Touch's thread. Touch reads each
-  // report as it arrives into a ring the Open Runtime maps read-only at
-  // 0x09807000, then signals the Open Runtime's notification. The mark in
-  // word 0 tells Touch its capabilities are in place.
+  // report as it arrives into a ring Display maps read-only at 0x09807000
+  // (Display routes every touch, system/compositor/server.rs), then signals
+  // the Open Runtime's notification, which asks Display for its touches.
+  // The mark in word 0 tells Touch its capabilities are in place.
   if (procs[TOUCH].package) {
     unsigned ring = create(ram, seL4_ARM_SmallPageObject);
     map_shared(ring, &procs[TOUCH].task, 0x09007000, seL4_AllRights);
-    map_shared(ring, t, 0x09807000, seL4_CanRead);
+    map_shared(ring, &procs[DISPLAY].task, 0x09807000, seL4_CanRead);
     map_shared(ring, &bootstrap, 0x0970a000, seL4_AllRights);
     seL4_CPtr notification = create(ram, seL4_NotificationObject);
     seL4_CPtr badged_touch = next_slot++, irq = next_slot++;
@@ -994,6 +1024,7 @@ static void open_runtime(void) {
   // 128 MiB at 0x50000000 (the block ends at a hole at 0x5f000000) and 256 MiB
   // at 0x60000000, below the framebuffer. The Open Runtime cuts them into pages.
   give_open(OPEN_SLOT_POOL, device_untyped(0x50000000, 27));
+  open_surface(0x58000000);
   give_open(OPEN_SLOT_POOL + 1, device_untyped(0x60000000, 28));
 #else
   // The loader leaves "OPEN" at 0x43ffffec after staging the image at
@@ -1022,6 +1053,7 @@ static void open_runtime(void) {
     mapping = t;
     for (unsigned off = 0; off < 0x06000000; off += 0x01000000)
       map_device_rights(0xc0000000 + off, 0x10000000 + off, 24, seL4_CanRead);
+    open_surface(0xc6000000);
     open_setup[0] = 5;
     give_open(OPEN_SLOT_POOL, device_untyped(0xd0000000, 28));
     open_setup[0] = 6;
@@ -1078,6 +1110,7 @@ static void open_runtime(void) {
       map_shared(frame, t, 0x09130000 + i * PAGE, seL4_AllRights);
     }
   grant(t, OPEN_SLOT_RUNTIME, procs[RUNTIME].ep, OPEN_RUNTIME_BADGE, false);
+  grant(t, OPEN_SLOT_DISPLAY, procs[DISPLAY].ep, OPEN_RT, false);
   open_setup[0] = 9;
   open_setup[1] = next_slot;
 #ifdef VIOLET_MOTO
@@ -1315,6 +1348,32 @@ static void wire(void) {
     if (procs[OPEN_RT].task.pd)
       map_shared(state_frame, &procs[OPEN_RT].task, 0x09120000, seL4_AllRights);
   }
+  // Display is the compositor and the trusted UI (system/compositor): it
+  // samples Touch itself (it routes every touch before the Open Runtime sees
+  // one), checks the passcode with Storage's key block through a page only
+  // the two share (Storage at 0x0d320000, Display at 0x09810000), and cleans
+  // its cached scanout (its own VSpace, on AArch32). It runs only when called,
+  // and at the Open Runtime's priority, so a present or a touch is not held
+  // behind the services that poll at 100.
+  if (procs[DISPLAY].task.pd) {
+    struct task *d = &procs[DISPLAY].task;
+    grant(d, DISPLAY_SLOT_TOUCH, procs[TOUCH].ep, DISPLAY, false);
+    check(seL4_CNode_Copy(d->caps, DISPLAY_SLOT_VSPACE, CAP_BITS, seL4_CapInitThreadCNode, d->pd, SEL4_DEPTH,
+                          seL4_AllRights));
+    if (procs[STORAGE].package) {
+      grant(d, DISPLAY_SLOT_STORAGE, procs[STORAGE].ep, DISPLAY, false);
+      unsigned window = create(ram, seL4_ARM_SmallPageObject);
+      map_shared(window, &procs[STORAGE].task, 0x0d320000, seL4_AllRights);
+      map_shared(window, d, 0x09810000, seL4_AllRights);
+    }
+    check(seL4_TCB_SetPriority(d->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+#ifndef VIOLET_MOTO
+    // QEMU's Touch has no interrupt and only answers Display's samples: at
+    // the same priority, a sample is not held behind the polling services.
+    // (The handset's raises itself once its firmware is loaded.)
+    check(seL4_TCB_SetPriority(procs[TOUCH].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+#endif
+  }
   for (unsigned id = 1; id < COUNT; id++)
     if ((id == LAUNCHER || id == WATCH || id >= WIFI) && procs[id].package)
       grant(&procs[id].task, 1, procs[RUNTIME].ep, id, false);
@@ -1545,6 +1604,8 @@ static void wire(void) {
   open_runtime();
   camera_frames();
   unsigned first = 0;
+  // Scanout is Display's alone (system/compositor/README.md), mapped cached:
+  // it copies the clients' rows there and cleans them to memory itself.
 #ifdef VIOLET_MOTO
   struct task *display = &procs[DISPLAY].task;
   ensure_table(display, 0x08000000);
@@ -1552,18 +1613,15 @@ static void wire(void) {
     unsigned copy = next_slot++;
     check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH, seL4_CapInitThreadCNode,
                           boot_display_frame + k, SEL4_DEPTH, seL4_AllRights));
-    check(seL4_ARM_Page_Map(copy, display->pd, 0x08000000 + k * VM_64K_STEP, seL4_AllRights, seL4_ARM_ExecuteNever));
-    share_scanout_with_open(boot_display_frame + k, 0x08000000 + k * VM_64K_STEP);
+    check(seL4_ARM_Page_Map(copy, display->pd, 0x08000000 + k * VM_64K_STEP, seL4_AllRights,
+                            seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
   }
   first = 65536;
 #endif
-  for (unsigned off = first; off < 720 * 1600 * 4; off += 65536) {
+  device_attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
+  for (unsigned off = first; off < 720 * 1600 * 4; off += 65536)
     device(DISPLAY, 0x79450000 + off, 0x08000000 + off, 16);
-    // The Open Runtime draws the app in front straight to scanout (on
-    // AArch64 the 64 KiB is sixteen pages).
-    for (unsigned k = 0; k < WINDOW_COUNT; k++)
-      share_scanout_with_open(WINDOW_FIRST + k, 0x08000000 + off + k * WINDOW_STEP);
-  }
+  device_attrs = seL4_ARM_ExecuteNever;
   timekeeper_attach_all();
 }
 static void dismantle(void) {
