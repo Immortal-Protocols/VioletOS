@@ -26,7 +26,21 @@ enum {
     ELLIS_POWER_FIRMWARE,      // (index 0-4): which SPM firmware image the monitor runs
     ELLIS_POWER_SLEEP,         // (seconds 1..ELLIS_SLEEP_MAX_S[, how]): SPM system suspend; replies below
     ELLIS_POWER_SPM_START,     // (step 0 or 1): start the SPM's resident firmware, as Linux's mtk_spmfw_init
+    ELLIS_POWER_PARK,          // (0): every other core powered off (PSCI CPU_OFF) for a sleep; replies below
+    ELLIS_POWER_UNPARK,        // (0): the parked cores back (PSCI CPU_ON into their saved state)
 };
+// The PSCI calls of a park and an unpark (power_invoke.h): each other core
+// makes CPU_OFF itself, the caller asks AFFINITY_INFO(core, 0) until it
+// answers OFF and later makes CPU_ON(core, the kernel's resume entry, the
+// core's saved state). No caller supplies any of their arguments.
+#define ELLIS_PSCI_CPU_OFF 0x84000002u
+#define ELLIS_PSCI_CPU_ON 0xc4000003u
+#define ELLIS_PSCI_AFFINITY_INFO 0xc4000004u
+// A park's and an unpark's four reply words: the cores (a bit each) parked
+// now, those that did not park because they were waiting for the kernel
+// (they run on) or did not answer (CPU_OFF refused, no OFF within a
+// second), and those an unpark did not get back.
+enum { ELLIS_PARK_REPLY_PARKED, ELLIS_PARK_REPLY_BUSY, ELLIS_PARK_REPLY_STUCK, ELLIS_PARK_REPLY_LOST };
 #define ELLIS_SIP(n) (0xc2000000u | (n))
 enum {
     ELLIS_POWER_QUERIES = 9,
@@ -129,7 +143,7 @@ enum {
     ELLIS_SLEEP_REPLY_ARGS,    // the suspend-arguments call's x0
     ELLIS_SLEEP_REPLY_SLEEP,   // the PSCI call's x0 if it returned (it did not power down), 0 after a resume, or ELLIS_SMC_UNKNOWN when it was not made
     ELLIS_SLEEP_REPLY_PENDING, // ICC_HPPIR1_EL1 (the pending interrupt ID) before the sleep call, and after it above bit 16
-    ELLIS_SLEEP_REPLY_FAILED,  // bit i: call i answered SMC_UNK (all ones); bit 8: the sleep was skipped; bit 9: resumed
+    ELLIS_SLEEP_REPLY_FAILED,  // bit i: call i answered SMC_UNK (all ones); bit 8: the sleep was skipped; bit 9: resumed; bit 10: the counter went back
 };
 #define ELLIS_SMC_UNKNOWN 0xffffffffu
 #endif

@@ -45,6 +45,8 @@ enum {
   SUSPEND_SSPM = 0x200,       // EXECUTE: the SSPM's two commands alone, no sleep (bring-up)
   SUSPEND_SPM_START = 0x300,  // EXECUTE: start the SPM's firmware (suspend_spm_start)
   SUSPEND_DRAM = 0x400,       // GET: the DRAM's data rate and the SPM firmware it takes
+  SUSPEND_PARKED = 0x500,     // GET: how the last park of the other cores went
+  SUSPEND_PARK_PROBE = 0x600, // EXECUTE: park and unpark the other cores, no sleep (bring-up)
   // The longest sleep: the watchdog's 31 s less time to resume and kick it.
   SUSPEND_MAX_S = 25,
   SUSPEND_HOW_MAX = 4,        // power.h's sleeps: 0-4, the request's arg
@@ -70,7 +72,12 @@ enum {
 struct suspend_io {
   volatile unsigned *wdt, *eint, *mbox, *ctrl;
   volatile unsigned *spm, *dramc, *ddrphy, *dram;
+  volatile unsigned *mcdi; // the SSPM's mailbox 3 (MCDI's words)
 };
+// MCDI's words in the SSPM's mailbox 3, as Linux's MCDI driver writes them
+// (mcdi_avail_cpu_mask: slot 7, the CPUs online; mcdi_set_cpu_iso_mbox:
+// slot 12, the CPUs isolated, 0 at its start).
+enum { MCDI_AVAIL = 7, MCDI_ISO = 12, SUSPEND_MCDI = 0x700 };
 // The SPM's register Linux's is_spm_enabled reads: not zero once its
 // firmware runs.
 enum { SPM_RUNNING = 0x13c };
@@ -169,13 +176,19 @@ static void suspend_eint(volatile unsigned *eint, bool wake) {
   SUSPEND_BARRIER();
 }
 // One command to the SSPM: its one-word answer, or SSPM_NO_ANSWER after
-// SSPM_WAIT_MS.
+// SSPM_WAIT_MS. Its words as the factory kernel's spm_suspend_pre_process
+// and post_process fill them: the command, the time since boot in ns
+// (sspm_timesync_ts_get, sched_clock) and the counter (sspm_timesync_clk_get),
+// each low word first.
 static unsigned suspend_sspm(const struct suspend_io *io, unsigned cmd) {
   if (!io->mbox || !io->ctrl) return SSPM_NO_ANSWER;
   volatile unsigned *words = io->mbox + SSPM_SPM_SLOT;
   // A stale answer to a command no one waited for: cleared first.
   if (io->ctrl[1] & SSPM_SPM_PIN) io->ctrl[1] = SSPM_SPM_PIN;
-  for (unsigned i = 0; i < 8; ++i) words[i] = i == 0 ? cmd : 0;
+  unsigned long long count = ticks64(), per = ticks_per_ms ? ticks_per_ms : 1;
+  unsigned long long ns = count / per * 1000000ull + count % per * 1000000ull / per;
+  const unsigned fill[8] = {cmd, (unsigned)ns, (unsigned)(ns >> 32), (unsigned)count, (unsigned)(count >> 32), 0, 0, 0};
+  for (unsigned i = 0; i < 8; ++i) words[i] = fill[i];
   SUSPEND_BARRIER();
   io->ctrl[0] = SSPM_SPM_PIN;
   unsigned long long start = ticks64(), wait = (unsigned long long)SSPM_WAIT_MS * ticks_per_ms;
@@ -198,11 +211,17 @@ static unsigned long long suspend_slept[SUSPEND_KEPT][2];
 static unsigned suspend_count;
 // The cores the kernel started (seL4_BootInfo numNodes, set in root_main). A
 // sleep powers the cluster down with every shared interrupt disabled, so with
-// other cores online it is refused here, before the watchdog, the SSPM or the
-// EINT controller is touched: telling the SSPM of a suspend with eight cores
-// running hung the phone until the watchdog reset it, although the kernel
-// then refused the sleep itself (power_invoke.h).
+// other cores online the kernel parks them first (power.h ELLIS_POWER_PARK:
+// each powered off, its state kept), as Linux takes its non-boot CPUs offline
+// before it tells the SSPM: telling the SSPM of a suspend with eight cores
+// running hung the phone until the watchdog reset it. A kernel that cannot
+// park refuses ELLIS_POWER_PARK, and then the sleep is refused with the SSPM
+// and the EINT controller untouched. Between the park and the unpark the
+// supervisor makes nothing but the sleep's own steps.
 static unsigned suspend_cores = 1;
+// How the last park went: the kernel's four words (power.h
+// ELLIS_PARK_REPLY_*) and the unpark's lost cores, for GET SUSPEND_PARKED.
+static unsigned suspend_park_words[5];
 
 // A busy-since stamp (the low 32 bits of the counter) as the stall checks at
 // `now` should see it: moved on by the length of every sleep since it, and
@@ -254,6 +273,29 @@ static unsigned suspend_sleep(const struct suspend_io *io, unsigned seconds, uns
   wdt[WDT_MODE] = WDT_MODE_KEY | ((mode | WDT_ENABLE) & ~WDT_IRQ_ONLY & 0x00ffffffu);
   wdt[WDT_RESTART] = WDT_RESTART_KEY;
   SUSPEND_BARRIER();
+  // The other cores off first (with one core there is nothing to park). A
+  // core that was itself in the kernel just then defers the sleep (no
+  // failure: the next one parks it); one that did not answer refuses it.
+  bool park = suspend_cores > 1;
+  if (park) {
+    unsigned p[4] = {0, 0, 0, 0};
+    int n = ellis_smc(ELLIS_POWER_PARK, 1, 0, 0, p);
+    for (unsigned i = 0; i < 4; ++i) suspend_park_words[i] = p[i];
+    suspend_park_words[4] = 0;
+    if (n != 4 || (p[ELLIS_PARK_REPLY_BUSY] & 0x80000000u)) {
+      wdt[WDT_LENGTH] = (length & 0xffe0u) | WDT_LENGTH_KEY;
+      wdt[WDT_MODE] = WDT_MODE_KEY | (mode & 0x00ffffffu);
+      wdt[WDT_RESTART] = WDT_RESTART_KEY;
+      SUSPEND_BARRIER();
+      for (unsigned i = 0; i < 4; ++i) words[i] = p[i];
+      words[7] = (unsigned)n;
+      if (n == 4 && !p[ELLIS_PARK_REPLY_STUCK] && !p[ELLIS_PARK_REPLY_LOST]) {
+        words[4] = 0, words[8] = 0;
+        return SUSPEND_DEFERRED;
+      }
+      return SUSPEND_REFUSED;
+    }
+  }
   bool tell = how != 2;
   words[5] = words[6] = SSPM_NO_ANSWER;
   if (tell) words[5] = suspend_sspm(io, SSPM_SPM_SUSPEND);
@@ -263,6 +305,11 @@ static unsigned suspend_sleep(const struct suspend_io *io, unsigned seconds, uns
   unsigned long long after = ticks64();
   suspend_eint(io->eint, false);
   if (tell) words[6] = suspend_sspm(io, SSPM_SPM_RESUME);
+  if (park) {
+    unsigned u[4] = {0, 0, 0, 0};
+    if (ellis_smc(ELLIS_POWER_UNPARK, 1, 0, 0, u) != 4) u[ELLIS_PARK_REPLY_LOST] = 0xffffffffu;
+    suspend_park_words[4] = u[ELLIS_PARK_REPLY_LOST];
+  }
   if (n != 4) words[0] = words[1] = words[2] = words[3] = ELLIS_SMC_UNKNOWN;
   wdt[WDT_LENGTH] = (length & 0xffe0u) | WDT_LENGTH_KEY;
   wdt[WDT_MODE] = WDT_MODE_KEY | (mode & 0x00ffffffu);
@@ -308,8 +355,51 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
   if (op == 3 && val == SUSPEND_SPM_START) return suspend_spm_start(io, words);
   if (op == 3 /* EXECUTE */ && val >= SUSPEND_FIRMWARE && val < SUSPEND_FIRMWARE + ELLIS_SPM_FIRMWARES)
     return ellis_smc(ELLIS_POWER_FIRMWARE, 1, val - SUSPEND_FIRMWARE, 0, words) == 4 ? SUSPEND_DONE : SUSPEND_REFUSED;
-  if (op == 3 && suspend_cores > 1 && (val == SUSPEND_SSPM || (val >= 1 && val <= SUSPEND_MAX_S)))
-    return SUSPEND_REFUSED;
+  // Bring-up of the CPUs' power controller (MCDI, in the SSPM): its
+  // mailbox's words (GET 0x700|k: ten from 10k), and the two masks Linux's
+  // MCDI driver writes (EXECUTE 0x700: isolation 0 and every started core
+  // available; 0x701: only this one available; 0x702: every one available).
+  if (op == 2 && io->mcdi && val >= SUSPEND_MCDI && val < SUSPEND_MCDI + 7) {
+    for (unsigned i = 0; i < 10; ++i) {
+      unsigned k = 10 * (val - SUSPEND_MCDI) + i;
+      words[i] = k < 64 ? io->mcdi[k] : 0;
+    }
+    return SUSPEND_DONE;
+  }
+  if (op == 3 && io->mcdi && val >= SUSPEND_MCDI && val <= SUSPEND_MCDI + 2) {
+    unsigned all = suspend_cores >= 32 ? 0xffffffffu : (1u << suspend_cores) - 1;
+    if (val == SUSPEND_MCDI) io->mcdi[MCDI_ISO] = 0;
+    io->mcdi[MCDI_AVAIL] = val == SUSPEND_MCDI + 1 ? 1u : all;
+    SUSPEND_BARRIER();
+    words[0] = io->mcdi[MCDI_AVAIL], words[1] = io->mcdi[MCDI_ISO];
+    return SUSPEND_DONE;
+  }
+  // The last park's words (GET SUSPEND_PARKED).
+  if (op == 2 && val == SUSPEND_PARKED) {
+    for (unsigned i = 0; i < 5; ++i) words[i] = suspend_park_words[i];
+    words[5] = suspend_cores;
+    return SUSPEND_DONE;
+  }
+  // Bring-up: the other cores parked and straight back, under the watchdog
+  // (words: the park's four, then the unpark's four).
+  if (op == 3 && val == SUSPEND_PARK_PROBE) {
+    volatile unsigned *wdt = io->wdt;
+    unsigned mode = wdt[WDT_MODE], length = wdt[WDT_LENGTH];
+    wdt[WDT_LENGTH] = WDT_LENGTH_31S;
+    wdt[WDT_MODE] = WDT_MODE_KEY | ((mode | WDT_ENABLE) & ~WDT_IRQ_ONLY & 0x00ffffffu);
+    wdt[WDT_RESTART] = WDT_RESTART_KEY;
+    SUSPEND_BARRIER();
+    int n = ellis_smc(ELLIS_POWER_PARK, 1, 0, 0, words);
+    int m = ellis_smc(ELLIS_POWER_UNPARK, 1, 0, 0, words + 4);
+    wdt[WDT_LENGTH] = (length & 0xffe0u) | WDT_LENGTH_KEY;
+    wdt[WDT_MODE] = WDT_MODE_KEY | (mode & 0x00ffffffu);
+    wdt[WDT_RESTART] = WDT_RESTART_KEY;
+    SUSPEND_BARRIER();
+    words[8] = (unsigned)n, words[9] = (unsigned)m;
+    return n == 4 && m == 4 ? SUSPEND_DONE : SUSPEND_REFUSED;
+  }
+  // The SSPM's commands alone are no sleep: nothing would park the cores.
+  if (op == 3 && suspend_cores > 1 && val == SUSPEND_SSPM) return SUSPEND_REFUSED;
   if (op == 3 && val == SUSPEND_SSPM) {
     words[0] = suspend_sspm(io, SSPM_SPM_SUSPEND);
     words[1] = suspend_sspm(io, SSPM_SPM_RESUME);

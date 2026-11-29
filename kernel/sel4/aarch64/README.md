@@ -25,6 +25,8 @@ Like the 32-bit kernels, this is seL4's code and **not a verified seL4 configura
 | `src/arch/arm/64/kernel/thread.c` | [ellis-timer.patch](ellis-timer.patch) | `Arch_switchToThread` sets `CNTKCTL_EL1.EL0PTEN` for a flagged thread and clears it for any other. |
 | `include/arch/arm/arch/64/mode/fastpath/fastpath.h` | [ellis-timer.patch](ellis-timer.patch) | The same in the IPC fastpath's switch (`switchToThread_fp`). |
 | `src/kernel/boot.c` | [ellis-timer.patch](ellis-timer.patch) | The root task (the supervisor) starts with the flag. |
+| `include/arch/arm/arch/smp/ipi.h` | [ellis-park.patch](ellis-park.patch) | Adds the remote call `IpiRemoteCall_EllisPark` (ellis only) and its handler's prototype. |
+| `src/arch/arm/smp/ipi.c` | [ellis-park.patch](ellis-park.patch) | `handleRemoteCall` runs `ellisParkLocal` (power_invoke.h) for it and returns: the core meets the caller's barrier itself, then powers off. |
 
 ### Files added
 

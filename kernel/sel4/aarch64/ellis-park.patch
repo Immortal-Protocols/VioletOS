@@ -1,0 +1,37 @@
+--- a/include/arch/arm/arch/smp/ipi.h
++++ b/include/arch/arm/arch/smp/ipi.h
+@@ -22,9 +22,17 @@
+ #ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
+     IpiRemoteCall_VCPUInjectInterrupt,
+ #endif
++#ifdef CONFIG_PLAT_ELLIS
++    /* VioletOS (ellis): park the core for a sleep to RAM (power_invoke.h). */
++    IpiRemoteCall_EllisPark,
++#endif
+     /* Add relevant calls here upon required */
+     IpiNumArchRemoteCall
+ } IpiRemoteCall_t;
++
++#ifdef CONFIG_PLAT_ELLIS
++void ellisParkLocal(void);
++#endif
+ 
+ #endif /* ENABLE_SMP_SUPPORT */
+ 
+--- a/src/arch/arm/smp/ipi.c
++++ b/src/arch/arm/smp/ipi.c
+@@ -58,6 +58,14 @@
+         }
+ #endif
+ 
++#ifdef CONFIG_PLAT_ELLIS
++        case IpiRemoteCall_EllisPark:
++            /* It meets the caller's barrier itself before it powers off,
++             * and returns here only once it is back (power_invoke.h). */
++            ellisParkLocal();
++            return;
++#endif
++
+         default:
+             fail("Invalid remote call");
+             break;

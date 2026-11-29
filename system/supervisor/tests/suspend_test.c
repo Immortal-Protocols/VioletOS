@@ -28,16 +28,19 @@ static unsigned long long suspend_deadline(unsigned *who) {
 static unsigned wdt[16], eint[0x500 / 4], mbox[16], ctrl[4];
 // The SPM's registers, channel A's DRAM controller and DDR PHY, the loader's
 // DRAM hand-off.
-static unsigned spm[0x1000 / 4], dramc[0x1000 / 4], ddrphy[0x2000 / 4], dram[4];
+static unsigned spm[0x1000 / 4], dramc[0x1000 / 4], ddrphy[0x2000 / 4], dram[4], mcdi_box[64];
 // Every kernel call's label and first argument, in order.
 static unsigned trace_label[16], trace_a[16];
 // The SSPM: answers each command it is raised for (or not), recording it.
 static bool sspm_answers = true;
-static unsigned sspm_seen[8], sspm_count;
+static unsigned sspm_seen[8], sspm_count, sspm_words[8][8];
 static unsigned long long ticks64(void) {
   if (ctrl[0] & (1u << 1)) {
     ctrl[0] = 0;
-    if (sspm_count < 8) sspm_seen[sspm_count] = mbox[2];
+    if (sspm_count < 8) {
+      sspm_seen[sspm_count] = mbox[2];
+      for (unsigned i = 0; i < 8; ++i) sspm_words[sspm_count][i] = mbox[2 + i];
+    }
     sspm_count++;
     mbox[2] = 0; // its answer
     ctrl[1] = sspm_answers ? 1u << 1 : 0;
@@ -48,14 +51,31 @@ static unsigned long long ticks64(void) {
 static struct {
   unsigned calls, label, length, a, b, wdt_mode, wdt_length, eint_unmasked, sspm_before;
 } kernel;
+// The kernel's park: refused (a kernel that cannot park), a core busy in
+// the kernel, a core that does not answer; what each call saw of the SSPM.
+static int park_refused;
+static unsigned park_busy, park_stuck, park_lost, trace_sspm[16], trace_wdt[16];
 static int ellis_smc(unsigned label, unsigned length, unsigned a, unsigned b, unsigned out[4]) {
-  if (kernel.calls < 16) trace_label[kernel.calls] = label, trace_a[kernel.calls] = a;
+  if (kernel.calls < 16)
+    trace_label[kernel.calls] = label, trace_a[kernel.calls] = a, trace_sspm[kernel.calls] = sspm_count,
+    trace_wdt[kernel.calls] = wdt[0];
   kernel.calls++;
   kernel.label = label, kernel.length = length, kernel.a = a, kernel.b = b;
   kernel.wdt_mode = wdt[0], kernel.wdt_length = wdt[1];
   kernel.eint_unmasked = eint[(0x100 + 16) / 4];
   kernel.sspm_before = sspm_count;
   out[0] = 0x220, out[1] = 0, out[2] = 0x3ff, out[3] = 0;
+  if (label == ELLIS_POWER_PARK || label == ELLIS_POWER_UNPARK) {
+    if (park_refused) {
+      kernel.calls--;
+      return -1;
+    }
+    out[0] = label == ELLIS_POWER_PARK && !park_busy && !park_stuck ? 0xfe : 0;
+    out[1] = label == ELLIS_POWER_PARK && (park_busy || park_stuck) ? park_busy | 0x80000000u : 0;
+    out[2] = label == ELLIS_POWER_PARK ? park_stuck : 0;
+    out[3] = label == ELLIS_POWER_UNPARK ? park_lost : 0;
+    return 4;
+  }
   // The firmware's run sets the word Linux's is_spm_enabled reads.
   if (label == ELLIS_POWER_SPM_START) out[0] = 0, spm[0x13c / 4] = a ? 0x1d : 0; // SPM_RUNNING
   if (label == ELLIS_POWER_FIRMWARE) out[0] = 0;
@@ -67,13 +87,14 @@ static int ellis_smc(unsigned label, unsigned length, unsigned a, unsigned b, un
 }
 #include "../suspend.h"
 
-static const struct suspend_io io = {wdt, eint, mbox, ctrl, spm, dramc, ddrphy, dram};
+static const struct suspend_io io = {wdt, eint, mbox, ctrl, spm, dramc, ddrphy, dram, mcdi_box};
 static unsigned words[10];
 static void fresh(void) {
   memset(wdt, 0, sizeof wdt), memset(eint, 0, sizeof eint), memset(mbox, 0, sizeof mbox), memset(ctrl, 0, sizeof ctrl);
   memset(&kernel, 0, sizeof kernel), memset(sspm_seen, 0, sizeof sspm_seen);
   memset(spm, 0, sizeof spm), memset(dramc, 0, sizeof dramc), memset(ddrphy, 0, sizeof ddrphy), memset(dram, 0, sizeof dram);
   sspm_count = 0, sspm_answers = true, due_at = 0;
+  park_refused = 0, park_busy = park_stuck = park_lost = 0;
   // As LK leaves it: on, in reset mode, about 15 s.
   wdt[0] = 0x5d, wdt[1] = (15u * 64u) << 5;
 }
@@ -139,6 +160,16 @@ static void the_sspm_is_told_around_the_sleep(void) {
   EXPECT(kernel.sspm_before == 1 && sspm_count == 2);
   EXPECT(sspm_seen[0] == SSPM_SPM_SUSPEND && sspm_seen[1] == SSPM_SPM_RESUME);
   EXPECT(words[5] == 0 && words[6] == 0);
+  // With the time as the factory kernel sends it: ns since boot and the
+  // counter, low words first (the counter read just before raising the pin).
+  for (unsigned k = 0; k < 2; ++k) {
+    unsigned long long count = sspm_words[k][3] | (unsigned long long)sspm_words[k][4] << 32;
+    unsigned long long ns = sspm_words[k][1] | (unsigned long long)sspm_words[k][2] << 32;
+    EXPECT(count > 1000 && ns == count * 1000000ull / 13000);
+    EXPECT(sspm_words[k][5] == 0 && sspm_words[k][7] == 0);
+  }
+  EXPECT((sspm_words[1][3] | (unsigned long long)sspm_words[1][4] << 32) >
+         (sspm_words[0][3] | (unsigned long long)sspm_words[0][4] << 32) + 5000ull * 13000);
   // Not for the core alone (how 2).
   fresh();
   EXPECT(request(3, 5, 2) == SUSPEND_DONE && sspm_count == 0 && words[5] == SSPM_NO_ANSWER && words[6] == SSPM_NO_ANSWER);
@@ -206,14 +237,44 @@ static void the_other_requests(void) {
   EXPECT(request(1, 5, 0) == SUSPEND_REFUSED);
 }
 
-static void no_sleep_while_other_cores_are_online(void) {
+static void the_other_cores_are_parked_around_a_sleep(void) {
+  // Eight cores: the kernel parks the other seven before the SSPM hears of
+  // the suspend, and unparks them after it heard of the resume, all under
+  // the watchdog.
   fresh();
   suspend_cores = 8;
-  EXPECT(request(3, 5, 0) == SUSPEND_REFUSED && request(3, SUSPEND_SSPM, 0) == SUSPEND_REFUSED);
-  EXPECT(kernel.calls == 0 && wdt[0] == 0x5d && sspm_count == 0);
+  EXPECT(request(3, 5, 0) == SUSPEND_DONE && kernel.calls == 3);
+  EXPECT(trace_label[0] == ELLIS_POWER_PARK && trace_sspm[0] == 0 && (trace_wdt[0] & WDT_ENABLE));
+  EXPECT(trace_label[1] == ELLIS_POWER_SLEEP && trace_sspm[1] == 1);
+  EXPECT(trace_label[2] == ELLIS_POWER_UNPARK && trace_sspm[2] == 2 && (trace_wdt[2] & WDT_ENABLE));
+  EXPECT(wdt[0] == (WDT_MODE_KEY | 0x5d) && words[3] == 1u << 9);
+  EXPECT(request(2, SUSPEND_PARKED, 0) == SUSPEND_DONE && words[0] == 0xfe && words[4] == 0 && words[5] == 8);
+  // A core that does not come back is told.
+  fresh();
+  park_lost = 0x10;
+  EXPECT(request(3, 5, 0) == SUSPEND_DONE && request(2, SUSPEND_PARKED, 0) == SUSPEND_DONE && words[4] == 0x10);
+  // A kernel that cannot park: refused, the SSPM and the EINT line untouched,
+  // the watchdog put back.
+  fresh();
+  park_refused = 1;
+  EXPECT(request(3, 5, 0) == SUSPEND_REFUSED && kernel.calls == 0 && sspm_count == 0);
+  EXPECT(eint[(EINT_MASK_CLR + 16) / 4] == 0 && wdt[0] == (WDT_MODE_KEY | 0x5d));
+  // A core busy in the kernel just then: deferred, no failure; one that did
+  // not answer: refused. Neither tells the SSPM.
+  fresh();
+  park_busy = 0x8;
+  EXPECT(request(3, 5, 0) == SUSPEND_DEFERRED && kernel.calls == 1 && sspm_count == 0);
+  fresh();
+  park_stuck = 0x4;
+  EXPECT(request(3, 5, 0) == SUSPEND_REFUSED && kernel.calls == 1 && sspm_count == 0 && words[2] == 0x4);
+  // The SSPM's commands alone park nothing, so they stay refused.
+  fresh();
+  EXPECT(request(3, SUSPEND_SSPM, 0) == SUSPEND_REFUSED && sspm_count == 0);
   EXPECT(request(2, 0x300, 0) == SUSPEND_DONE); // the questions still answer
+  // One core: no park.
   suspend_cores = 1;
-  EXPECT(request(3, 5, 0) == SUSPEND_DONE);
+  fresh();
+  EXPECT(request(3, 5, 0) == SUSPEND_DONE && kernel.calls == 1 && trace_label[0] == ELLIS_POWER_SLEEP);
 }
 
 // Channel A's registers for a data rate: PLL multiplier `n` (bits 31:24 of
@@ -287,6 +348,22 @@ static void the_spm_firmware_is_started_as_the_factory_kernel_does(void) {
   suspend_cores = 1;
 }
 
+static void the_mcdi_masks_are_written_as_linux_does(void) {
+  fresh();
+  memset(mcdi_box, 0, sizeof mcdi_box);
+  mcdi_box[MCDI_ISO] = 0xfe, mcdi_box[33] = 0x1234;
+  suspend_cores = 8;
+  // Its start: nothing isolated, every core available; then the boot core alone.
+  EXPECT(request(3, SUSPEND_MCDI, 0) == SUSPEND_DONE && mcdi_box[MCDI_ISO] == 0 && mcdi_box[MCDI_AVAIL] == 0xff);
+  EXPECT(request(3, SUSPEND_MCDI + 1, 0) == SUSPEND_DONE && mcdi_box[MCDI_AVAIL] == 1 && words[0] == 1);
+  EXPECT(request(3, SUSPEND_MCDI + 2, 0) == SUSPEND_DONE && mcdi_box[MCDI_AVAIL] == 0xff);
+  EXPECT(request(3, SUSPEND_MCDI + 3, 0) == SUSPEND_REFUSED);
+  // Its words, ten a page; no kernel call.
+  EXPECT(request(2, SUSPEND_MCDI + 3, 0) == SUSPEND_DONE && words[3] == 0x1234 && kernel.calls == 0);
+  EXPECT(request(2, SUSPEND_MCDI + 6, 0) == SUSPEND_DONE && words[4] == 0);
+  suspend_cores = 1;
+}
+
 int main(void) {
   every_sleep_is_covered_by_the_watchdog();
   a_sleep_longer_than_the_watchdog_or_an_unknown_one_is_refused();
@@ -295,10 +372,11 @@ int main(void) {
   the_power_key_line_is_unmasked_only_while_asleep();
   the_stall_checks_do_not_count_a_sleep();
   the_other_requests();
-  no_sleep_while_other_cores_are_online();
+  the_other_cores_are_parked_around_a_sleep();
   the_dram_rate_picks_the_spm_firmware();
   the_spm_firmware_is_started_as_the_factory_kernel_does();
+  the_mcdi_masks_are_written_as_linux_does();
   if (failures) return 1;
-  puts("supervisor suspend to RAM: 10 tests passed");
+  puts("supervisor suspend to RAM: 11 tests passed");
   return 0;
 }

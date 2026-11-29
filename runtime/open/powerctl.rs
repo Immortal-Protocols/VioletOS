@@ -25,6 +25,7 @@
 //!   power spm-firmware N  the SPM firmware image the monitor runs (developer).
 //!   power spm-start  start the SPM's firmware as the factory kernel does at
 //!                boot: the image for the DRAM, then its run (developer).
+//!   power spm-park  park the other cores and bring them straight back (bring-up).
 //!
 //! The accounting lives in the Power service (services/power/policy.rs),
 //! which knows an app by its pid; the log says which program that was when
@@ -291,6 +292,18 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
         // (system/supervisor/suspend.h suspend_spm_start).
         (Some("power"), Some("spm-start"), None) => {
             let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | 0x80, 0);
+            if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
+        }
+        // Bring-up: the other cores parked and straight back (suspend.h).
+        (Some("power"), Some("spm-park"), None) => {
+            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | 0x81, 0);
+            if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
+        }
+        // Bring-up: the MCDI masks (suspend.h suspend_mcdi): 0 Linux's start,
+        // 1 only the boot core available, 2 every core available.
+        (Some("power"), Some("spm-mcdi"), Some(n)) => {
+            let Some(n) = n.parse::<u32>().ok().filter(|&n| n < 3) else { return String::from("error\n") };
+            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | (0x90 + n), 0);
             if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
         }
         (Some("power"), Some("spm-firmware"), Some(n)) => {

@@ -40,6 +40,15 @@ const SUSPEND_SSPM: u32 = 0x200;
 /// the DRAM's rate and the firmware it takes.
 const SUSPEND_SPM_START: u32 = 0x300;
 const SUSPEND_DRAM: u32 = 0x400;
+/// suspend.h SUSPEND_PARKED: how the last park of the other cores went.
+const SUSPEND_PARKED: u32 = 0x500;
+/// suspend.h SUSPEND_PARK_PROBE: the other cores parked and straight back.
+const SUSPEND_PARK_PROBE: u32 = 0x600;
+/// EXECUTE POWER_SUSPEND_FIRMWARE|PARK_PROBE: the supervisor's SUSPEND_PARK_PROBE.
+pub const PARK_PROBE: u32 = 0x81;
+/// suspend.h SUSPEND_MCDI: the CPUs' power controller's mailbox words and masks
+/// (POWER_SUSPEND_FIRMWARE|0x90+n for EXECUTE SUSPEND_MCDI+n).
+const SUSPEND_MCDI: u32 = 0x700;
 /// EXECUTE POWER_SUSPEND_FIRMWARE|SPM_START: the supervisor's SUSPEND_SPM_START.
 pub const SPM_START: u32 = 0x80;
 /// suspend.h SUSPEND_BY_DEADLINES: an automatic sleep, which the supervisor
@@ -298,7 +307,17 @@ pub fn page(n: u32) -> Message {
             }
             words_message(&w)
         }
-        // The last `spm-start`: its result and the supervisor's words.
+        // The last park of the other cores for a sleep: parked, busy,
+        // stuck, lost (power.h ELLIS_PARK_REPLY_*), the unpark's lost, the
+        // cores the kernel started.
+        58 => {
+            let (result, w) = platform(GET, SUSPEND_PARKED);
+            if result != 0 {
+                return Message::error(OFFLINE);
+            }
+            words_message(&w[..6])
+        }
+        // The last `spm-start` or `spm-park`: its result and the supervisor's words.
         57 => words_message(&unsafe { *core::ptr::addr_of!(STARTED) }),
         // The SPM's registers, read only: twelve words from (n - 64) * 48.
         64..=127 => {
@@ -306,6 +325,23 @@ pub fn page(n: u32) -> Message {
             let mut w = [0u32; 12];
             for (i, v) in w.iter_mut().enumerate() {
                 *v = spm(at + 4 * i);
+            }
+            words_message(&w)
+        }
+        // The SSPM's mailbox 3 (MCDI's words), ten at a time.
+        61..=67 => {
+            let (result, w) = platform(GET, SUSPEND_MCDI + n - 61);
+            if result != 0 {
+                return Message::error(OFFLINE);
+            }
+            words_message(&w)
+        }
+        // The breadcrumbs' words 8-19 and 20-31 (the last park and unpark).
+        59 | 60 => {
+            let first = if n == 59 { 8 } else { 20 };
+            let mut w = [0u32; 12];
+            for (i, v) in w.iter_mut().enumerate() {
+                *v = unsafe { ((0x09fff000 + 0xa00 + 4 * (first + i)) as *const u32).read_volatile() };
             }
             words_message(&w)
         }
@@ -336,6 +372,17 @@ pub fn execute(value: u32, arg: u32, now: u64) -> Message {
             return Message::error(DENIED);
         }
         return Message::result(value & 0xff);
+    }
+    if value & !0xff == POWER_SUSPEND_FIRMWARE && (0x90..=0x92).contains(&(value & 0xff)) {
+        let (result, w) = platform(EXECUTE, SUSPEND_MCDI + (value & 0xff) - 0x90);
+        return if result == 0 { Message::result(w[0]) } else { Message::error(INVALID) };
+    }
+    if value == POWER_SUSPEND_FIRMWARE | PARK_PROBE {
+        let (result, w) = platform(EXECUTE, SUSPEND_PARK_PROBE);
+        let mut kept = [result; 11];
+        kept[1..].copy_from_slice(&w);
+        unsafe { *core::ptr::addr_of_mut!(STARTED) = kept };
+        return if result == 0 { Message::result(w[4]) } else { Message::error(INVALID) };
     }
     if value == POWER_SUSPEND_FIRMWARE | SPM_START {
         let (result, w) = platform(EXECUTE, SUSPEND_SPM_START);

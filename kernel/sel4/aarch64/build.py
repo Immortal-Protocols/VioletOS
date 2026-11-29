@@ -142,7 +142,8 @@ def prepare(src, base=None):
     # The EL0 physical timer for flagged threads only (ellis-timer.patch,
     # ellis_timer.h): CNTKCTL_EL1.EL0PTEN follows the running thread's TCB flag.
     parent.update(src / "include/arch/arm/arch/object/ellis_timer.h", (HERE / "ellis_timer.h").read_bytes())
-    for patch in (HERE / "linux-svc.patch", HERE / "ellis-wifi.patch", HERE / "ellis-timer.patch"):
+    # The remote call that parks a core for a sleep (ellis-park.patch, power_invoke.h).
+    for patch in (HERE / "linux-svc.patch", HERE / "ellis-wifi.patch", HERE / "ellis-timer.patch", HERE / "ellis-park.patch"):
         if subprocess.run(["git", "apply", "--reverse", "--check", patch], cwd=src,
                           stderr=subprocess.DEVNULL, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)}).returncode:
             subprocess.run(["git", "apply", patch], cwd=src, check=True,

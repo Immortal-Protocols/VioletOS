@@ -99,9 +99,11 @@ moto_power_smc:
 // physical address, x4 moto_power_resume's physical address). The context
 // (words; power_invoke.h ELLIS_CTX_*): 0-11 x19-x30, 12 sp, 13-34 the system
 // registers below, 35 resumed, 36 moto_power_resume_el1's virtual address,
-// 37 the context's own, 40-103 q0-q31. It is cleaned to memory, since the
-// resume entry reads it with the MMU off. If the monitor returns, x0 is its
-// answer (no power-down happened); after a resume this returns 0.
+// 37 the context's own, 40-103 q0-q31, 104 ICC_AP1R0_EL1. It is cleaned to
+// memory, since the resume entry reads it with the MMU off. If the monitor
+// returns, x0 is its answer (no power-down happened); after a resume this
+// returns 0. With PSCI CPU_OFF (a core parked for a sleep, power_invoke.h)
+// the core comes back through CPU_ON at moto_power_resume_core.
 .arch armv8-a+fp+simd  // the kernel builds with -mgeneral-regs-only; these save and restore the FP/SIMD registers
 .global moto_power_suspend
 moto_power_suspend:
@@ -153,6 +155,8 @@ moto_power_suspend:
     str     x9, [x2, #248]
     mrs     x9, S3_0_C12_C12_7      // ICC_IGRPEN1_EL1
     str     x9, [x2, #256]
+    mrs     x9, S3_0_C12_C9_0       // ICC_AP1R0_EL1: a parked core is mid-interrupt (word 104)
+    str     x9, [x2, #832]
     // The FP/SIMD registers, with EL1's access to them on for the copy.
     mrs     x10, cpacr_el1
     orr     x11, x10, #(3 << 20)
@@ -183,7 +187,7 @@ moto_power_suspend:
     isb
     // To memory: the resume entry reads it with the MMU and caches off.
     mov     x9, x2
-    add     x10, x2, #832
+    add     x10, x2, #896
 1:  dc      civac, x9
     add     x9, x9, #64
     cmp     x9, x10
@@ -214,10 +218,19 @@ moto_power_suspend:
 // MMU with the kernel's own registers, from EL2, and an eret to EL1 at the
 // kernel's virtual address. Entered at EL1 it cannot turn its MMU on here
 // and waits for the watchdog.
+// A parked core's way back (PSCI CPU_ON with its context as the context
+// ID): the same, without the breadcrumbs, which are the sleeping core's.
+.global moto_power_resume_core
+moto_power_resume_core:
+    msr     daifset, #0xf
+    mov     x20, x0
+    mov     x21, #0
+    b       7f
 .global moto_power_resume
 moto_power_resume:
     msr     daifset, #0xf
     mov     x20, x0
+    mov     x21, #1
     // Breadcrumbs (bring-up): 0x43fffa00, the loader's last page, which
     // survives a watchdog reset and Power reads (`power spm 14`): word 1 the
     // step, word 2 the level entered at, word 3 x0.
@@ -232,7 +245,7 @@ moto_power_resume:
     ldr     w9, [x10, #16]          // bring-up: reset here (0x43fffa10 = 2)
     cmp     w9, #2
     b.eq    8f
-    mrs     x9, CurrentEL
+7:  mrs     x9, CurrentEL
     lsr     x9, x9, #2
     cmp     x9, #2
     b.ne    9f
@@ -279,6 +292,7 @@ moto_power_resume:
     ldr     x9, [x20, #288]         // moto_power_resume_el1 (word 36)
     msr     elr_el2, x9
     ldr     x0, [x20, #296]         // the context, virtual (word 37)
+    cbz     x21, 6f
     ldr     x10, =0x43fffa00
     mov     w11, #3
     str     w11, [x10, #4]
@@ -287,7 +301,7 @@ moto_power_resume:
     ldr     w9, [x10, #16]          // bring-up: reset here (0x43fffa10 = 3)
     cmp     w9, #3
     b.eq    8f
-    isb
+6:  isb
     eret
 8:  ldr     x10, =0x10007014        // TOPRGU SWRST
     mov     w11, #0x1209
@@ -325,6 +339,8 @@ moto_power_resume_el1:
     msr     S3_0_C12_C12_3, x9      // ICC_BPR1_EL1
     ldr     x9, [x0, #248]
     msr     S3_0_C12_C12_4, x9      // ICC_CTLR_EL1
+    ldr     x9, [x0, #832]
+    msr     S3_0_C12_C9_0, x9       // ICC_AP1R0_EL1
     ldr     x9, [x0, #256]
     msr     S3_0_C12_C12_7, x9      // ICC_IGRPEN1_EL1
     isb

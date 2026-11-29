@@ -1906,6 +1906,12 @@ static void wire(void) {
   // with two fixed commands, as the factory kernel does (suspend.h).
   device(0, 0x10460000, 0x09714000, 12);
   device(0, 0x10461000, 0x09715000, 12);
+#if VM_AARCH64
+  // The SSPM's mailbox 3, its MCDI's (the CPUs' power controller): the
+  // available-CPU and isolation masks Linux's MCDI driver writes there
+  // (suspend.h suspend_mcdi).
+  device(0, 0x10480000, 0x09719000, 12);
+#endif
   if (procs[AUDIO].package) {
     mapping = &procs[AUDIO].task;
     map_device(0x11007000, 0x09004000, 12); // I2C0: FS1603 speaker amplifier
@@ -2832,7 +2838,8 @@ void root_main(seL4_BootInfo *bi) {
         static const struct suspend_io io = {(volatile unsigned *)0x09703000, (volatile unsigned *)0x09713000,
                                              (volatile unsigned *)0x09714000, (volatile unsigned *)0x09715000,
                                              (volatile unsigned *)0x09700000, (volatile unsigned *)0x09718000,
-                                             (volatile unsigned *)0x09716000, (volatile unsigned *)0x09fffb00};
+                                             (volatile unsigned *)0x09716000, (volatile unsigned *)0x09fffb00,
+                                             (volatile unsigned *)0x09719000};
         result = suspend_request(&io, op, val, seL4_GetMR(3), words);
         for (unsigned i = 0; i < 10; i++) seL4_SetMR(4 + i, words[i]);
         seL4_SetMR(0, 0);

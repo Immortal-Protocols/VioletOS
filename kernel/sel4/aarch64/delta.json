@@ -106,6 +106,14 @@
     "src/kernel/boot.c": {
       "from": "kernel/sel4/aarch64/ellis-timer.patch",
       "why": "The root task (the supervisor) starts with seL4_TCBFlag_ellisTimer and EL0PTEN set: it is the only thread that may hand the flag on."
+    },
+    "include/arch/arm/arch/smp/ipi.h": {
+      "from": "kernel/sel4/aarch64/ellis-park.patch",
+      "why": "Adds IpiRemoteCall_EllisPark (ellis only) and the prototype of its handler, ellisParkLocal (power_invoke.h)."
+    },
+    "src/arch/arm/smp/ipi.c": {
+      "from": "kernel/sel4/aarch64/ellis-park.patch",
+      "why": "handleRemoteCall runs ellisParkLocal for IpiRemoteCall_EllisPark and returns: the parked core meets the caller's barrier itself before PSCI CPU_OFF, and comes back here after CPU_ON."
     }
   },
   "added": {
@@ -155,24 +163,25 @@
     },
     "include/arch/arm/arch/object/ellis_wifi/power_invoke.h": {
       "from": "kernel/sel4/aarch64/power_invoke.h",
-      "why": "ellisPowerInvocation: makes power.h's calls (a sleep only on a kernel built for one core; with CONFIG_MAX_NUM_NODES > 1 it is refused). For a sleep (PSCI CPU_SUSPEND with MediaTek's suspend state, the CPU powered down): every interrupt but the SPM's disabled at the GIC and both generic timers masked; the GIC's configuration, the timers and the CPU's state (monitor.S moto_power_suspend) saved, and all of it restored after the resume (moto_power_resume, moto_power_resume_el1). On QEMU the stubs answer SMC_UNK and no sleep is made."
+      "why": "ellisPowerInvocation: makes power.h's calls. For a sleep (PSCI CPU_SUSPEND with MediaTek's suspend state, the CPU powered down): every interrupt but the SPM's disabled at the GIC and both generic timers masked; the GIC's configuration, the timers and the CPU's state (monitor.S moto_power_suspend) saved, and all of it restored after the resume (moto_power_resume, moto_power_resume_el1). On a kernel built for more than one core a sleep is refused unless every other core is parked: ELLIS_POWER_PARK sends each the EllisPark remote call (ellis-park.patch), and a core not waiting for the kernel lock saves its redistributor, timers and CPU state and makes PSCI CPU_OFF, the caller waiting for AFFINITY_INFO to answer OFF; ELLIS_POWER_UNPARK makes CPU_ON of each into moto_power_resume_core with its saved state. On QEMU the stubs answer SMC_UNK and no sleep is made."
     }
   },
   "sources": {
     "kernel/sel4/aarch64/config.cmake": "72536b1fb95c4f81fca465a1f31b956e9a3332f9a563ada3bbdf9313de59d7c4",
     "kernel/sel4/aarch64/linux-svc.patch": "0e8fc3de8d2fc133d482fbb9e276804532f5bd7413bdcd99566d068cccaa4f6d",
-    "platform/sel4/board/kernel-overlay.dts": "shared",
-    "platform/sel4/board/moto-radio-memory.dts": "shared",
-    "platform/sel4/board/qemu.dts": "shared",
-    "platform/sel4/board/gic-single-core.py": "shared",
+    "platform/sel4/board/kernel-overlay.dts": "c628fbc4f774ff42e27342e712c113d2d2258ff14caa5eb8e156731b677aea4a",
+    "platform/sel4/board/moto-radio-memory.dts": "fe0698553abf41566b9f186408025a9b12b1929868ccc965bc5187e2c575d1f3",
+    "platform/sel4/board/qemu.dts": "fb6cf6a27ccc662c056d895531c623103ea1bd5d9754ea5e4a1d1660c9c07b28",
+    "platform/sel4/board/gic-single-core.py": "4a1407cc427f12c6bbce0d516694e3dfe994495f2bf583e28dee5853125bf1a4",
     "kernel/sel4/aarch64/ellis-wifi.patch": "87d17dadba89c77c92afb2d6d6832328363eeb35088d970b79ca87180f5b7010",
-    "kernel/sel4/aarch64/monitor.S": "a5c2efb92731eb937fbd92a92e86a7b6091200de83c1197687a3339cbfcb4582",
-    "platform/sel4/board/wifi/invoke.h": "shared",
-    "platform/sel4/board/wifi/table.h": "shared",
+    "kernel/sel4/aarch64/monitor.S": "26977c5bfb132dac481dd4773723e8d9d931fea0224e38048d7c645cd64237ae",
+    "platform/sel4/board/wifi/invoke.h": "e687b436a50c115ce786a76b73505dc38d1a140d18c24892671d24e10b0815b2",
+    "platform/sel4/board/wifi/table.h": "cf983b0fbd432ab5b16ff93fc060e7f167c23b11ab86b99ec1e3f53610afce31",
     "kernel/sel4/aarch64/ellis-timer.patch": "0600b277fd245c44c15259f7bf46a3ff405be67ce60e1ac9abd8e68ca7795358",
     "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358",
-    "kernel/sel4/aarch64/power_invoke.h": "4e4181457baee2bf05589cdd67a099aaf644b561e64d13b6919051483f4bb7dc",
-    "platform/sel4/board/wifi/power.h": "80a1ed638bea27106f8d46428d873044d1995bea48eb56917583dfaa4b88d573"
+    "kernel/sel4/aarch64/power_invoke.h": "397d51bafe5eef0d6b03e9b73dffc09023de5477e1710f17642c752145c79540",
+    "platform/sel4/board/wifi/power.h": "9d7df5fce1078035b34ebed62b3f7b64f3dc7e3fbace8a7fb3abe691843a97ff",
+    "kernel/sel4/aarch64/ellis-park.patch": "e9756990d1af1335f8b17d8f418d88134bc72b773a33a5a2711e2b825d45d011"
   },
   "options": {
     "CMAKE_TOOLCHAIN_FILE": {
