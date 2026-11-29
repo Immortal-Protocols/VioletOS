@@ -141,7 +141,45 @@ across 2.4 GHz and non-DFS 5 GHz, and returned channel clear counters. The
 probe received no beacon frames, while stock Android found networks on
 both bands. A firmware-managed extended scan also completed and its
 result cache contained zero access points. Access-point discovery still
-needs a comparison with the stock driver's RF initialization.
+needs working RF reception. The corrected factory copy-engine table uses
+CE5 for outbound IPA service `0x500` and has no CE5 receive ring. Applying
+that configuration preserved WMI and HTT traffic and left the scan cache
+empty.
+
+A read-only UFS probe copied `modemst1`, `modemst2` and `fsc` into private
+RAM before starting the modem. The probe validated the GPT and restored
+the inherited transfer queue. During the trial, RMTFS writes went to the
+RAM copies. The handset completed a 20-channel passive scan and a separate
+2.4 GHz active scan with zero beacons or probe responses reported. The
+successful slot A Android boot saw access points on both bands. An earlier
+attempt to take the UFS snapshot after PAS startup hit the AP watchdog and
+returned to slot A.
+
+The factory Android log shows that `cnss-daemon` sends `regdb.bin` and
+`bdwlan_fogona_epa.bin`. The probe gave the daemon and kernel separate QRTR
+ports, subscribed the daemon to calibration indications and sent both
+typed files and an empty calibration report. WLFW accepted the requests
+and announced firmware ready to both ports. It issued no calibration file
+request, and the subsequent passive scan still reported zero beacons. A
+port on a different board with the same Qualcomm WLAN chip ID, `0x150`,
+reports passive scan results. Its handshake was a reference for the Fogona
+probe. [Redmi Sapphire port](https://github.com/nosqd/ios-sapphire/tree/sapphire#what-works-on-sapphire)
+
+WMI INIT using the firmware's advertised ABI (`0x01000000`, `0x432`)
+returned status zero. The firmware still delivered no beacons during a
+full passive sweep. Its physical device stats returned a nonzero RX
+counter. Decoded 802.11 reception still needs verification.
+
+A fixed-channel receive test reached WMI monitor start status zero at
+2457 MHz, where stock Android saw two access points. The first capture
+yielded zero completed HTT buffers. After configuring the HTT fragment
+descriptor bank, 256-entry RX ring and aggregation, the same five-second
+capture received 100 WMI beacons and seven HTT beacons across 64 completed
+HTT buffers. Read-only PM6125 observer checks confirmed L8, L16, L17 and
+L23 were enabled at 704, 1800, 1304 and 3200 mV during the successful probe.
+A subsequent 20-channel passive scan received 13 beacons from 11 distinct
+access points. Station association, key negotiation and IP are separate
+acceptance steps still in progress.
 
 To stage these files for native radio development, run the extractor against
 the same local RETUS ZIP used for touch. It checks the factory radio image
