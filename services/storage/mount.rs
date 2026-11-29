@@ -55,7 +55,7 @@
 //! The installed apps' extent goes through the same volume key's APPS
 //! cipher (`apps`): unreadable, as /data, until the volume is open.
 use super::crypt::{self, PinSecret, RootKey, Throttle, VolumeKey};
-use super::violetfs::crc32;
+use super::violetfs::{crc32, SealEvent};
 use super::vfsproto::{self as proto, KeyInfo};
 use super::volume::{self, Head};
 use super::{legacy, vfs};
@@ -311,10 +311,17 @@ pub enum Caller {
 /// once.
 pub fn may(who: Caller, r: &proto::Req, data: usize) -> bool {
     let key = r.op == proto::UNLOCK || r.op == proto::SETPIN;
+    let apps = r.op == proto::APPS_SEAL || r.op == proto::APPS_CHECK || r.op == proto::DISK_INFO;
     match who {
         Caller::Display => key,
-        Caller::Runtime => !key || (r.op == proto::UNLOCK && data == proto::ENTROPY),
+        Caller::Runtime => !key || (r.op == proto::UNLOCK && data == proto::ENTROPY) || apps,
     }
+}
+
+/// The app store directory's tag: over its generation and digest, under
+/// the volume's integrity key.
+fn apps_mac(fs: &super::violetfs::Fs<volume::Stack<Extent>>, generation: u32, digest: &[u8]) -> Option<[u8; 32]> {
+    fs.mac(crate::blockdev::MAC_APPS, &[b"VioletOS app store v1", &generation.to_le_bytes(), digest])
 }
 
 impl Mount {
@@ -379,6 +386,19 @@ impl Mount {
         let (a, b) = parts[3];
         if !may(who, &r, b - a) {
             return false;
+        }
+        if r.op == proto::DISK_INFO {
+            win[proto::REPLY..proto::REPLY + 16].copy_from_slice(&d.card_info());
+            proto::reply(win, 0, 0, 0, 16, false);
+            return true;
+        }
+        if r.op == proto::APPS_SEAL || r.op == proto::APPS_CHECK {
+            let mut data = [0u8; proto::APPS_DATA + 32];
+            let n = (b - a).min(data.len());
+            data[..n].copy_from_slice(&win[a..a + n]);
+            // The record's write goes through the filesystem's device: the disk is lent for it.
+            self.lend(d, |m, _| m.apps_tag(r.op, &data[..n], win));
+            return true;
         }
         if r.op != proto::UNLOCK && r.op != proto::SETPIN {
             self.lend(d, |m, _| m.vfs.serve(win, len));
@@ -525,6 +545,12 @@ impl Mount {
         self.key = Some(key);
         let mut a = answer(proto::OPEN, crypt::params(&mut keyed, root).ok(), b"");
         a.info.formatted = made;
+        a.info.seal = match self.vfs.fs().seal.event {
+            SealEvent::Off => 0,
+            SealEvent::Checked => 1,
+            SealEvent::First => 2,
+            SealEvent::Reanchored => 3,
+        };
         a
     }
     /// A root key made this boot goes on the disk before anything is made
@@ -584,6 +610,55 @@ impl Mount {
                 Err(e) => m.refused(e, &mut keyed, &root),
             }
         })
+    }
+
+    /// APPS_SEAL and APPS_CHECK (vfsproto.rs): the installed apps'
+    /// directory tag and its generation in /data's integrity record. The
+    /// answer goes into `win`.
+    fn apps_tag(&mut self, op: u32, data: &[u8], win: &mut [u8]) {
+        let fail = |win: &mut [u8], e: i32| proto::reply(win, e, 0, 0, 0, false);
+        // The digest alone (a seal, an untagged copy) or with its tag.
+        if !self.vfs.ready() || (data.len() != proto::APPS_DATA && data.len() != proto::APPS_DATA + 32) {
+            return fail(win, if self.vfs.ready() { proto::EINVAL } else { proto::ENODEV });
+        }
+        let generation = proto::le32(data, 0);
+        let digest = &data[4..36];
+        let fs = self.vfs.fs();
+        let Some(a) = fs.anchor() else { return fail(win, proto::ENODEV) };
+        if op == proto::APPS_SEAL {
+            if (a.apps_on && generation <= a.apps_gen) || data.len() != proto::APPS_DATA {
+                return fail(win, proto::EINVAL);
+            }
+            let Some(tag) = apps_mac(fs, generation, digest) else { return fail(win, proto::ENODEV) };
+            win[proto::REPLY..proto::REPLY + 32].copy_from_slice(&tag);
+            return proto::reply(win, 0, 0, 0, 32, false);
+        }
+        let verdict = match data.get(36..68) {
+            None if !a.apps_on => proto::APPS_FIRST,
+            None if generation > a.apps_gen => proto::APPS_NEWER,
+            None => proto::APPS_STALE,
+            Some(tag) => match apps_mac(fs, generation, digest) {
+                Some(want) if crypt::same(&want, tag) => {
+                    if a.apps_on && generation < a.apps_gen {
+                        proto::APPS_STALE
+                    } else if !a.apps_on || generation > a.apps_gen {
+                        // Its write was cut before it was checked, or this is
+                        // the check that follows it: the record moves up.
+                        if fs.seal_apps(generation).is_err() {
+                            return fail(win, proto::EIO);
+                        }
+                        proto::APPS_OK
+                    } else {
+                        proto::APPS_OK
+                    }
+                }
+                _ => proto::APPS_BAD,
+            },
+        };
+        let now = fs.anchor().unwrap_or(a);
+        proto::put32(win, proto::REPLY, now.apps_gen);
+        proto::put32(win, proto::REPLY + 4, now.apps_on as u32);
+        proto::reply(win, 0, 0, verdict, 8, false);
     }
 
     /// Read or write `count` sectors of the installed apps' extent at

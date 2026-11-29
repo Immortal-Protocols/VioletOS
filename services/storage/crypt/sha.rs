@@ -124,6 +124,10 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 /// HMAC-SHA-256 of the parts, one after another. The caller owns the result
 /// and wipes it if it is a key.
 pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    hmac_with(key, &[], parts)
+}
+/// HMAC-SHA-256 of `first`, then the parts.
+pub fn hmac_with(key: &[u8], first: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut pad = [0u8; 64];
     if key.len() > 64 {
         pad[..32].copy_from_slice(&sha256(&[key]));
@@ -135,6 +139,7 @@ pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     }
     let mut inner = Sha256::new();
     inner.update(&pad);
+    inner.update(first);
     for p in parts {
         inner.update(p);
     }

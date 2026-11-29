@@ -29,6 +29,8 @@ pub struct State {
     pub ops: usize,
     pub fail_at: Option<usize>,
     pub discarded: u64,
+    /// Sectors read so far.
+    pub reads: u64,
 }
 
 #[derive(Clone)]
@@ -73,12 +75,13 @@ impl BlockDev for TestDisk {
         (self.0.borrow().image.len() / 512) as u64
     }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), ()> {
-        let s = self.0.borrow();
+        let mut s = self.0.borrow_mut();
         let at = lba as usize * 512;
         if buf.len() % 512 != 0 || at + buf.len() > s.image.len() || s.fail_at.is_some_and(|f| s.ops >= f) {
             return Err(());
         }
         buf.copy_from_slice(&s.image[at..at + buf.len()]);
+        s.reads += (buf.len() / 512) as u64;
         Ok(())
     }
     fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), ()> {

@@ -103,6 +103,12 @@ pub fn unlock(entropy: &mut super::entropy::Drbg) -> Option<sysui::Info> {
             } else if k.state == writeback::proto::CLOSED {
                 crate::log!("/data: volume closed ({})", String::from_utf8_lossy(&why));
             }
+            match k.seal {
+                1 => crate::log!("/data: metadata checked against the integrity record"),
+                2 => crate::log!("/data: integrity record made (none was there)"),
+                3 => crate::log!("/data: integrity record made again: a build without integrity wrote /data since"),
+                _ => {}
+            }
             Some(sysui::Info { pin_set: k.pin_set, ..Default::default() })
         }
         Err(writeback::ENXIO) => None,

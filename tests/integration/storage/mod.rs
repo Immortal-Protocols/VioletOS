@@ -100,6 +100,31 @@ impl writeback::Port for Port {
     }
 }
 
+/// What /data's metadata check found when the volume was opened
+/// (violetfs/seal.rs), while it is open.
+pub fn seal_event() -> Option<violetfs::SealEvent> {
+    STORAGE.with(|s| s.borrow_mut().as_mut().filter(|st| st.mount.is_open()).map(|st| st.mount.vfs.fs().seal.event))
+}
+
+/// storage.rs `apps`: `count` sectors of the installed apps' extent at
+/// `first` through the window (mount.rs `apps`, under the APPS cipher); a
+/// count of 0 asks the size (read) or flushes (write).
+pub fn apps(write: bool, first: usize, count: usize, buf: &mut [u8]) -> Result<u32, mount::AppsError> {
+    STORAGE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(st) = s.as_mut() else { return Err(mount::AppsError::Offline) };
+        let n = count * 512;
+        if write {
+            st.win[..n].copy_from_slice(&buf[..n]);
+        }
+        let r = st.mount.apps(&mut st.d, write, first, count, &mut st.win);
+        if !write && r.is_ok() {
+            buf[..n].copy_from_slice(&st.win[..n]);
+        }
+        r
+    })
+}
+
 /// Display's requests to the key block (storage.rs, Display's badge): the
 /// request in the first `len` bytes of Display's own page, served by mount.rs
 /// in that page if `may` lets Display send it (Mount::serve judges it). The answer's code, as the

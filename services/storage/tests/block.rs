@@ -22,6 +22,10 @@ impl Disk {
         let (first, count) = extent::qemu(sectors);
         Disk { dev, sectors, offer: Place { first: first as u32, count: count as u32, raw: false }, data: extent::NOWHERE, reads: 0 }
     }
+    /// The eMMC's EXT_CSD facts (emmc.rs); none on a test disk.
+    pub fn card_info(&self) -> [u8; 16] {
+        [0; 16]
+    }
     pub fn read(&mut self, index: usize) -> Result<Sector, ()> {
         let mut s = [0; 512];
         self.reads += 1;

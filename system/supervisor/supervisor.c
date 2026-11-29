@@ -343,11 +343,13 @@ static void private_page(struct process *p, unsigned va,
     p->frames[(va - BASE) / PAGE] = frame;
 }
 // Storage uses nested 512-byte sector buffers. Keep its stack separate from
-// the package image, with an unmapped guard page below it. Radio's stack is
+// the package image, with an unmapped guard page below it. 48 KiB: the
+// first mount of /data (format, the metadata tag's pass and the integrity
+// record, violetfs/seal.rs) went past 32 KiB on AArch64. Radio's stack is
 // separate too, and so is every other own_stack service's (two pages at
 // SERVICE_STACK_TOP, clear of the private RAM at 0x02800000), so their
 // packages may use the whole SERVICE_WINDOW.
-enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 8 };
+enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 12 };
 enum { RADIO_STACK_TOP = 0x02600000, RADIO_STACK_PAGES = 8 };
 enum { SERVICE_STACK_TOP = 0x02a00000 };
 static unsigned stack_top(unsigned id) {

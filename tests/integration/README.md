@@ -19,7 +19,8 @@ The **shipped sources**, pulled in by `#[path]` and compiled unchanged for this 
 | The update manifest check, with BearSSL's real P-256 verification | [system/package-manager/ota.rs](../../system/package-manager/ota.rs), [verify_crypto.c](../../system/package-manager/verify_crypto.c) |
 | The supervisor's own entry to it, `ota_verify` (built as the image builds it, not as a test, with `VIOLET_SYSTEM_VERSION=4` as its floor) | [system/package-manager/verify.rs](../../system/package-manager/verify.rs) |
 | What a restart keeps of `/data` (`writeback::key`: everything under `/data`, nested folders included, but not `*.ota-staging`) and the volume key requests (`key_call`) | [services/storage/writeback.rs](../../services/storage/writeback.rs) |
-| The data volume's key and cipher: Storage's mount.rs (the root key, the key block, `UNLOCK` and `SETPIN`), volume.rs, crypt/ (XTS-AES-256, the key block, PBKDF2), VioletFS and the filesystem server, over Storage's own stand-in disk driver | [services/storage](../../services/storage), [tests/block.rs](../../services/storage/tests/block.rs) |
+| The data volume's key and cipher: Storage's mount.rs (the root key, the key block, `UNLOCK` and `SETPIN`, the app store's `APPS_SEAL` and `APPS_CHECK`), volume.rs, crypt/ (XTS-AES-256, the key block, PBKDF2, the integrity key), VioletFS with its metadata tag and integrity record (violetfs/seal.rs) and the filesystem server, over Storage's own stand-in disk driver | [services/storage](../../services/storage), [tests/block.rs](../../services/storage/tests/block.rs) |
+| The installed apps' directory, its hash table and Storage's tag (`appstore.rs`, through its `Medium`; the World keeps its own stand-in `Store` for the policy's tests) | [runtime/open/appstore.rs](../../runtime/open/appstore.rs) |
 | Home's, Settings' and the Agent's manifests | `apps/open/*/manifest.txt` |
 | Display: the compositor and the trusted UI (`server.rs`: presents, touch routing, the band, the lock screen, the pad, the prompts, the passcode against the shipped Storage through Display's own page; `trusted.rs`, `ui.rs`, `scene.rs`, `display.rs`, `blit.rs`), reached by the Open Runtime's stand-in through its Display capability as on the phone | [system/compositor](../../system/compositor), [display.rs](display.rs) |
 | The Open Runtime's Wi-Fi commands and auto-connector (`wifi`) | [runtime/open/wifi.rs](../../runtime/open/wifi.rs) |
@@ -44,7 +45,7 @@ A restart (`w.reboot()`, `w.shutdown()`) is a clean shutdown: it keeps what the 
 
 ## What they are not
 
-Ten files of the Open Runtime are **not** built here: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `net.rs`, `trusted_ui.rs`, `data.rs`, `appstore.rs`, `update.rs` and `guard.rs`. They reach memory at fixed 32-bit addresses (the pool at `0x2000_0000`, the framebuffer, the shared pages) or seL4 directly, and a 64-bit host cannot map those addresses (macOS reserves everything below 4 GiB).
+Nine files of the Open Runtime are **not** built here: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `net.rs`, `trusted_ui.rs`, `data.rs`, `update.rs` and `guard.rs` (data.rs's `AppWindow`, the app store's window and calls, is among them). They reach memory at fixed 32-bit addresses (the pool at `0x2000_0000`, the framebuffer, the shared pages) or seL4 directly, and a 64-bit host cannot map those addresses (macOS reserves everything below 4 GiB).
 
 Stand-ins take their place: the same decisions called in the same order, each function naming the one it follows. Some of them are copies of shipped glue, not just calls (guard.rs `subject`, `gate_open`, `fd_write_error`; syscall.rs `fault_signal`'s classification; trusted_ui.rs `caller`, `ui_tick` with its SYNC, prompt and events, `bt_prompt` and its EV_ANSWER branch (the gate itself is bluetooth.rs `prompt_gate`, shipped), `ui_sys`, and data.rs's boot `unlock`; mod.rs's touch poll in `display_touch`), so a change to the shipped copy is not seen here. docs/test-map.md lists each property that rests on one.
 
@@ -91,6 +92,7 @@ fn an_app_cannot_read_settings_networks() {
 | `serve_through_runtime(handler)` | Put a service's request handler behind Runtime's tickets, as an open app reaches one. |
 | `kernel::ipc::serve(slot, handler)`, `kernel::Link`, `kernel::Disk` | The fakes directly, for a component that has no `World` (see `scenarios/ota.rs` and `scenarios/time.rs`; no scenario uses `Disk` yet). |
 | `w.type_code("Violet-pass.2026")`, `Persisted { disk, root, .. }`, `crate::storage::disk()`, `crate::storage::diag()` | Type a passcode on the trusted UI's pad or keyboard; boot on a chosen Storage disk or root key (`RootFrom::Missing`, `Other`, `Disk` for the handset's); the disk and Storage's diagnostic now (`scenarios/encryption.rs`). |
+| `crate::storage::apps(write, first, count, buf)`, `crate::storage::seal_event()`, `crate::open::appstore::Store::load(fs, medium)` | Storage's app extent through the window; what /data's metadata check found; the shipped app store over a `Medium` (`scenarios/integrity.rs` has one on the shipped Storage, on a 16 MiB disk so there is an app extent). |
 
 Rules for a new test:
 

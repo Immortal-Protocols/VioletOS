@@ -21,6 +21,7 @@ use super::fs::Fs;
 #[path = "../../services/storage/writeback.rs"]
 mod writeback;
 use writeback::proto::{answer_raw, encode_raw, KeyInfo, Req, ENTROPY, REPLY, UNLOCK, VFS};
+use writeback::proto::{APPS_CHECK, APPS_SEAL, DISK_INFO};
 use writeback::{Limiter, Port, Reply, Saver, View, Why};
 
 pub const DIR: &str = "/data";
@@ -65,6 +66,86 @@ impl Port for Storage {
         unsafe { core::slice::from_raw_parts(WINDOW.add(REPLY), self.0) }
     }
 }
+/// The installed apps' extent (appstore.rs `Medium`): its sectors through
+/// the same window, moved by Storage (mount.rs `apps`), and the directory's
+/// tag (APPS_SEAL, APPS_CHECK) as filesystem requests.
+pub struct AppWindow;
+const APP_WINDOW_SECTORS: u32 = super::appstore::WINDOW_SECTORS;
+/// One request to Storage through Runtime, waiting for its answer.
+fn app_call(op: u32, first: u32, count: u32) -> Message {
+    let m = Message::new(op, APPSTORE, first).with_arg(count);
+    let r = m.call(super::sys::SLOT_RUNTIME);
+    if r.op != OK {
+        return r;
+    }
+    loop {
+        let p = Message::new(POLL, 0, r.value).call(super::sys::SLOT_RUNTIME);
+        if p.op != BUSY {
+            return p;
+        }
+        super::sys::pause();
+    }
+}
+impl super::appstore::Medium for AppWindow {
+    fn sectors(&mut self) -> u32 {
+        let r = app_call(GET, 0, 0);
+        if r.op == OK { r.value } else { 0 }
+    }
+    fn read(&mut self, first: u32, count: u32, out: &mut Vec<u8>) -> bool {
+        let mut at = 0;
+        while at < count {
+            let n = (count - at).min(APP_WINDOW_SECTORS);
+            if app_call(GET, first + at, n).op != OK {
+                return false;
+            }
+            let bytes = unsafe { core::slice::from_raw_parts(WINDOW, n as usize * 512) };
+            out.extend_from_slice(bytes);
+            at += n;
+        }
+        true
+    }
+    fn write(&mut self, first: u32, data: &[u8]) -> bool {
+        for (k, chunk) in data.chunks(APP_WINDOW_SECTORS as usize * 512).enumerate() {
+            let n = ((chunk.len() + 511) / 512) as u32;
+            unsafe {
+                core::ptr::copy_nonoverlapping(chunk.as_ptr(), WINDOW, chunk.len());
+                core::ptr::write_bytes(WINDOW.add(chunk.len()), 0, n as usize * 512 - chunk.len());
+            }
+            if app_call(EXECUTE, first + k as u32 * APP_WINDOW_SECTORS, n).op != OK {
+                return false;
+            }
+        }
+        true
+    }
+    fn flush(&mut self) -> bool {
+        app_call(EXECUTE, 0, 0).op == OK
+    }
+    fn seal(&mut self, generation: u32, digest: &[u8; 32]) -> Option<[u8; 32]> {
+        let mut d = [0u8; 36];
+        d[..4].copy_from_slice(&generation.to_le_bytes());
+        d[4..].copy_from_slice(digest);
+        let mut port = Storage(0);
+        let a = port.call(&Req { op: APPS_SEAL, ..Req::default() }, b"", &d);
+        (a.status == 0).then(|| port.data().get(..32).and_then(|t| t.try_into().ok())).flatten()
+    }
+    fn check(&mut self, generation: u32, digest: &[u8; 32], tag: Option<&[u8; 32]>) -> Option<(u64, u32, bool)> {
+        let mut d = [0u8; 68];
+        d[..4].copy_from_slice(&generation.to_le_bytes());
+        d[4..36].copy_from_slice(digest);
+        let n = match tag {
+            Some(t) => {
+                d[36..].copy_from_slice(t);
+                68
+            }
+            None => 36,
+        };
+        let mut port = Storage(0);
+        let a = port.call(&Req { op: APPS_CHECK, ..Req::default() }, b"", &d[..n]);
+        let r = port.data();
+        (a.status == 0 && r.len() >= 8).then(|| (a.value, u32::from_le_bytes(r[..4].try_into().unwrap()), r[4] != 0))
+    }
+}
+
 impl View for Fs {
     fn changed(&self) -> &BTreeSet<String> {
         &self.changed
@@ -225,6 +306,13 @@ fn key_call(op: u32, data: &[u8]) -> Option<super::sysui::Info> {
             } else if k.state == writeback::proto::CLOSED {
                 log!("/data: volume closed ({})", core::str::from_utf8(&why).unwrap_or("?"));
             }
+            // The metadata check (services/storage/violetfs/seal.rs) when this opened it.
+            match k.seal {
+                1 => log!("/data: metadata checked against the integrity record"),
+                2 => log!("/data: integrity record made (none was there)"),
+                3 => log!("/data: integrity record made again: a build without integrity wrote /data since"),
+                _ => {}
+            }
             Some(info(&k))
         }
         // Storage has no disk at all: nothing was ever kept.
@@ -248,7 +336,24 @@ pub fn unlock(entropy: &mut super::entropy::Drbg) -> Option<super::sysui::Info> 
     let _ = entropy.fill(&mut data);
     let r = key_call(UNLOCK, &data);
     wipe(&mut data);
+    log_card();
     r
+}
+
+/// The eMMC's RPMB and boot partition facts, as the driver read them from
+/// EXT_CSD at start (Storage's DISK_INFO; nothing on QEMU).
+/// docs/hardware-root-of-trust.md reads this line.
+fn log_card() {
+    let mut port = Storage(0);
+    let a = port.call(&Req { op: DISK_INFO, ..Req::default() }, b"", &[]);
+    let c = port.data();
+    if a.status != 0 || c.len() < 16 || c.iter().all(|b| *b == 0) {
+        return;
+    }
+    log!(
+        "storage: eMMC EXT_CSD rev {}, RPMB {} KiB (RPMB_SIZE_MULT {}), REL_WR_SEC_C {}, WR_REL_PARAM {:#04x}, PARTITION_SUPPORT {:#04x}, PARTITION_CONFIG {:#04x}, BOOT_SIZE_MULT {}, BOOT_WP {:#04x}, BOOT_WP_STATUS {:#04x}, PARTITION_SETTING_COMPLETED {}, USER_WP {:#04x}, PRE_EOL {}, life {}/{}",
+        c[0], c[1] as u32 * 128, c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13]
+    );
 }
 
 fn wipe(b: &mut [u8]) {

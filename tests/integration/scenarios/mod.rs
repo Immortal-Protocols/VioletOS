@@ -12,6 +12,7 @@ mod power;
 mod restart;
 mod shield;
 mod encryption;
+mod integrity;
 mod time;
 mod trusted_ui;
 mod wifi;

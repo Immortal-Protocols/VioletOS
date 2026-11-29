@@ -37,8 +37,9 @@ above its version are refused), then one boot, the layers it reaches in order
 (AARCH64_LAYERS below), then a 64-bit program's signals and posix_spawn
 (targets/qemu64/test-apps/abi64), which also writes a marker to its /data
 file; after the boot the raw disk must hold neither the marker nor the file's
-name, and /data's volume header must name the cipher with the key block after
-it (encryption at rest).
+name, /data's volume header must name the cipher with the key block after
+it (encryption at rest), and the key block's sectors 2 and 3 must both hold
+the integrity record of /data's metadata, written again since the first mount.
 
 The 32-bit image must be the one `make test-system32` builds: VIOLET_SYSTEM_VERSION=2,
 VIOLET_UPDATE_URL=https://updates.violet.test/latest.vota, the test CA of
@@ -553,6 +554,7 @@ def main():
 # and a setting kept across a restart, and test_ladybird.py --arch aarch64 the browser.
 AARCH64_LAYERS = [
     ("Storage serves /data to the Open Runtime", "[open] /data: "),
+    ("/data's metadata gets its integrity record (services/storage/violetfs/seal.rs)", "[open] /data: integrity record made"),
     ("the Open Runtime reads the installed apps", "[open] installed apps: "),
     ("the policy reads the app manifests", "[open] policy: "),
     ("the Open Runtime unpacks /apps", "[open] ready: "),
@@ -840,7 +842,16 @@ def encrypted_at_rest(disk):
         fail("no key block after /data's volume header")
     if b"abi64" in raw[DATA_FIRST * 512:(DATA_FIRST + 4096) * 512]:
         fail("a file name of /data is on the raw disk in the clear")
-    print("AArch64 layer: /data is encrypted at rest (no file name or data of it on the raw disk, the key block after the header): ok", file=sys.stderr)
+    # The integrity record (violetfs/seal.rs) in the key block's sectors 2
+    # and 3: written at the first mount and at every commit since, to both
+    # copies (copy 0 first, so it is at most one ahead if QEMU stopped
+    # between the two).
+    records = [raw[(DATA_FIRST + 8 + k) * 512:][:512] for k in (2, 3)]
+    counts = [int.from_bytes(r[8:16], "little") for r in records if r.startswith(b"VANCHOR1")]
+    if len(counts) != 2 or max(counts) < 2 or counts[0] - counts[1] not in (0, 1) or (counts[0] == counts[1] and records[0] != records[1]):
+        fail(f"no integrity record for /data's metadata in both copies, or none written since the first: {[r[:16] for r in records]!r}")
+    print(f"AArch64 layer: /data is encrypted at rest (no file name or data of it on the raw disk, the key block after the header) "
+          f"and its metadata under an integrity record (written {max(counts)} times): ok", file=sys.stderr)
 
 
 def aarch64_layers():
