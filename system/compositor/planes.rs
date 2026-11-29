@@ -71,8 +71,8 @@ pub mod ovl {
     pub const CON_AEN: u32 = 1 << 8;
 }
 
-/// The engine as the bootloader left it, read back: the ROI, which layers
-/// are on, and layer 0, which shows scanout.
+/// The engine as Display finds it at start, read back: the ROI, which layers
+/// are on, layer 0 (which shows scanout) and every layer's address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Engine {
     pub en: u32,
@@ -86,7 +86,8 @@ pub struct Engine {
     pub rdma0: u32,
     pub gmc0: u32,
     pub fifo0: u32,
-    pub addr0: u32,
+    /// Each layer's ADDR: layer 0's is scanout.
+    pub addr: [u32; ovl::LAYERS],
 }
 
 impl Engine {
@@ -104,20 +105,48 @@ impl Engine {
             rdma0: r(rdma_ctrl(0)),
             gmc0: r(rdma_gmc(0)),
             fifo0: r(rdma_fifo(0)),
-            addr0: r(addr(0)),
+            addr: [r(addr(0)), r(addr(1)), r(addr(2)), r(addr(3))],
         }
+    }
+
+    /// The layers (a mask; never layer 0) that are on and read memory in
+    /// `pa..pa + bytes`: ones an earlier Display turned on for the Open
+    /// Runtime's surface. The supervisor restarts every process after a
+    /// fault or a catalog update and leaves the engine as it was, so such a
+    /// layer would go on showing the surface over the lock screen and the
+    /// prompts the new Display draws in scanout.
+    pub fn left_on(&self, pa: u32, bytes: u32) -> u32 {
+        (1..ovl::LAYERS)
+            .filter(|&n| self.src_con & (1 << n) != 0 && self.addr[n].wrapping_sub(pa) < bytes)
+            .fold(0, |m, n| m | 1 << n)
+    }
+
+    /// The writes that turn off every layer `left_on` names (SRC_CON first,
+    /// then their readers), and the engine as it reads after them.
+    pub fn reclaim(&self, pa: u32, bytes: u32) -> (Engine, Program) {
+        let stale = self.left_on(pa, bytes);
+        let mut p = Program::default();
+        if stale != 0 {
+            p.push(ovl::SRC_CON, self.src_con & !stale);
+            for n in (1..ovl::LAYERS).filter(|&n| stale & (1 << n) != 0) {
+                p.push(ovl::rdma_ctrl(n), 0);
+            }
+        }
+        (Engine { src_con: self.src_con & !stale, ..*self }, p)
     }
 
     /// The layer for the Open Runtime, if the engine is as expected: running,
     /// a w x h ROI, layer 0 on and showing scanout (`scanout_pa`) whole, w
     /// pixels of 4 bytes a row. The highest layer that is off, so it goes
-    /// over scanout and over whatever else the bootloader left on.
+    /// over scanout and over whatever else the bootloader left on. Display
+    /// asks this of the engine after `reclaim`, so a layer an earlier
+    /// Display left on is free again (layer 3, on the handset).
     pub fn free_layer(&self, scanout_pa: u32, w: u32, h: u32) -> Option<usize> {
         let ok = self.en & 1 != 0
             && self.roi == (h << 16 | w)
             && self.src_con & 1 != 0
             && self.rdma0 & 1 != 0
-            && self.addr0 == scanout_pa
+            && self.addr[0] == scanout_pa
             && self.size0 == (h << 16 | w)
             && self.offset0 == 0
             && self.pitch0 & 0xffff == w * 4;

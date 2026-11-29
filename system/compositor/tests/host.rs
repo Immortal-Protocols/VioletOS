@@ -644,8 +644,37 @@ fn bootloader_engine() -> planes::Engine {
         rdma0: 0x006d_0001,
         gmc0: 0x03ff_03ff,
         fifo0: 0x00c0_0000,
-        addr0: 0x7945_0000,
+        addr: [0x7945_0000, 0x798c_e000, 0, 0],
     }
+}
+
+#[test]
+fn a_layer_an_earlier_display_left_on_over_the_surface_is_turned_off_at_start() {
+    use planes::ovl;
+    let (pa, bytes) = (0xc600_0000, 720 * 1600 * 4 + 4096);
+    // As the bootloader leaves it: nothing to turn off, layer 3 is free.
+    let e = bootloader_engine();
+    assert_eq!(e.left_on(pa, bytes), 0);
+    let (same, writes) = e.reclaim(pa, bytes);
+    assert_eq!((same, writes.len), (e, 0));
+    // After a restart of every process: layer 3 still shows the surface
+    // (as read on the phone with the layer on), and would sit over the new
+    // Display's lock screen. It goes, and is the one chosen again.
+    let restarted = planes::Engine { src_con: 0b1011, addr: [0x7945_0000, 0x798c_e000, 0, 0xc601_6800], ..e };
+    assert_eq!(restarted.left_on(pa, bytes), 0b1000);
+    let (after, writes) = restarted.reclaim(pa, bytes);
+    let w: Vec<_> = writes.iter().copied().collect();
+    assert_eq!(w, vec![(ovl::SRC_CON, 0b0011), (ovl::rdma_ctrl(3), 0)], "SRC_CON first, the bootloader's layers kept");
+    assert_eq!(after.free_layer(0x7945_0000, 720, 1600), Some(3));
+    // Any layer on over the surface, the last byte included; never layer 0,
+    // never the bootloader's own buffer or memory past the surface.
+    let both = planes::Engine { src_con: 0b1111, addr: [pa, 0x798c_e000, pa + bytes - 4, pa], ..e };
+    assert_eq!(both.left_on(pa, bytes), 0b1100);
+    assert_eq!(both.reclaim(pa, bytes).0.src_con, 0b0011);
+    let elsewhere = planes::Engine { src_con: 0b1111, addr: [0x7945_0000, 0x798c_e000, pa + bytes, pa - 4], ..e };
+    assert_eq!(elsewhere.left_on(pa, bytes), 0);
+    // A layer off is left alone, wherever its address points.
+    assert_eq!(planes::Engine { addr: [0x7945_0000, 0x798c_e000, pa, pa], ..e }.left_on(pa, bytes), 0);
 }
 
 #[test]
@@ -657,7 +686,7 @@ fn the_layer_for_the_open_runtime_is_the_highest_free_one_and_never_layer_0() {
     assert_eq!(planes::Engine { src_con: 0b1111, ..e }.free_layer(0x7945_0000, 720, 1600), None);
     // Anything unexpected: no layer, the copy as before.
     for bad in [
-        planes::Engine { addr0: 0x7946_0000, ..e },
+        planes::Engine { addr: [0x7946_0000, 0x798c_e000, 0, 0], ..e },
         planes::Engine { en: 0, ..e },
         planes::Engine { roi: 1280 << 16 | 720, ..e },
         planes::Engine { pitch0: 2944, ..e },

@@ -198,6 +198,7 @@ int main(int argc,char **argv) {
                 unsigned flags=W(2), rate=W(6)?W(6):1, frames=W(7);
                 printf("sequence %u\noverlay build %s, engine as expected %s, layer %s",W(1),flags&1?"yes":"no",flags&2?"yes":"no",flags&4?"on":"off");
                 if (flags&4) printf(" (OVL0 layer %u, rows %u-%u)",(flags>>8)&15,W(3)>>16,W(3)&0xffff);
+                if ((flags>>16)&15) printf("; at start, turned off layer mask %x left on over the Open Runtime's surface",(flags>>16)&15);
                 printf("\ncompositions %u (%u by the layer, no copy), over %u ms budget %u\n",frames,W(4),8u,W(8));
                 printf("last %u us, worst %u us, average %u us, %u kpixels\n",W(9)*1000/rate,W(10)*1000/rate,
                        frames?(unsigned)((unsigned long long)W(11)*1000/rate/frames):0,W(12));

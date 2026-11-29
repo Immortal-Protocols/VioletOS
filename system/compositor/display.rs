@@ -100,12 +100,18 @@ impl Compositor {
         }
         if let Some(old) = self.layer.take() {
             hw.open_layer(None);
-            // Scanout under the layer was not kept. Rows the client still
-            // owns get what the layer showed an instant ago, from its surface.
-            let still = self.scene.client_region().intersect(&old);
-            if want.is_none() && self.scene.front() == self.layer_client && !still.is_empty() {
-                self.scene.damage.add(still);
-                self.compose_open(hw);
+            // Scanout under the layer was not kept up: it holds whatever was
+            // drawn there before (the lock screen, another app). While the
+            // client is still in front and the screen on, its rows get what
+            // the layer showed an instant ago, from its surface, so scanout
+            // is what the copy would have left. Also when system UI is about
+            // to cover them: a prompt over an app draws only its box, and
+            // around it the panel shows scanout.
+            let rows = old.intersect(&self.scene.client_rows());
+            if want.is_none() && self.scene.front() == self.layer_client && self.scene.is_on() && !rows.is_empty() {
+                let t0 = hw.ticks();
+                copy_open(hw, rows);
+                self.record(hw, t0, rows.area(), rows.y0, rows.y1, false);
             }
         }
         if let Some(r) = want {
@@ -199,13 +205,7 @@ impl Compositor {
                 pixels += r.area();
                 continue;
             }
-            let mut y = r.y0;
-            while y < r.y1 {
-                let end = (y + OPEN_BAND).min(r.y1);
-                hw.open_rows(Rect::new(r.x0, y, r.x1, end));
-                hw.clean(y, end);
-                y = end;
-            }
+            copy_open(hw, r);
             pixels += r.area();
             lo = lo.min(r.y0);
             hi = hi.max(r.y1);
@@ -275,6 +275,18 @@ impl Compositor {
                 unsafe { core::ptr::write_volatile(d, words[0]) };
             }
         }
+    }
+}
+
+/// Rectangle `r` of the Open Runtime's surface into scanout and to memory,
+/// OPEN_BAND rows at a time.
+fn copy_open(hw: &mut impl Hardware, r: Rect) {
+    let mut y = r.y0;
+    while y < r.y1 {
+        let end = (y + OPEN_BAND).min(r.y1);
+        hw.open_rows(Rect::new(r.x0, y, r.x1, end));
+        hw.clean(y, end);
+        y = end;
     }
 }
 

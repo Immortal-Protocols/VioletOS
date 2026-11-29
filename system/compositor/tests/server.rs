@@ -569,6 +569,11 @@ fn the_hardware_layer_goes_before_system_ui_is_shown_and_comes_back_after() {
     assert_eq!(d.call(&mut p, OPEN, m).op, OK);
     assert_eq!(p.layer, None);
     assert_eq!(p.pixel(50, trusted::PROMPT_Y + 20), ui::PANEL);
+    // Around the box, the app's last frame, as without the layer: not what
+    // scanout held from before the layer came on (the lock screen).
+    for y in [BAND_H, trusted::PROMPT_Y - 40, trusted::PROMPT_Y + trusted::PROMPT_H + 10, H - 1] {
+        assert_eq!(p.pixel(360, y), secret_px, "row {y} around the prompt");
+    }
     let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
     p.now += 2_000_000_000;
     tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
@@ -579,6 +584,39 @@ fn the_hardware_layer_goes_before_system_ui_is_shown_and_comes_back_after() {
     assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
     assert_eq!(p.layer, None);
     assert!(p.panel().iter().all(|&px| px == 0));
+}
+
+#[test]
+fn around_a_prompt_the_panel_shows_the_same_with_the_hardware_layer_as_without() {
+    let panel = |layer: bool| {
+        let (mut d, mut p) = phone_with(Some("1357"), layer);
+        enter(&mut d, &mut p, "1357");
+        p.surface.fill(0xff11_2233);
+        assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK);
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(9);
+        m.put_text(b"RECORDER");
+        assert_eq!(d.call(&mut p, OPEN, m).op, OK);
+        assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+        assert_eq!(p.layer, None);
+        p.panel()
+    };
+    let (copied, layered) = (panel(false), panel(true));
+    assert_eq!(copied[(800 * W + 10) as usize], 0xff11_2233);
+    assert!(copied == layered, "the prompt over an app looks different with the layer");
+}
+
+#[test]
+fn the_idle_lock_hides_the_app_with_the_hardware_layer() {
+    let (mut d, mut p) = phone_with(Some("1357"), true);
+    let secret_px = 0xffe0_1020;
+    p.surface.fill(secret_px);
+    enter(&mut d, &mut p, "1357");
+    assert!(p.layer.is_some());
+    p.now += trusted::AUTO_LOCK_NS + 1;
+    d.tick(&mut p);
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    assert_eq!(p.layer, None);
+    assert!(!p.panel().contains(&secret_px), "the app shows through the lock screen");
 }
 
 #[test]

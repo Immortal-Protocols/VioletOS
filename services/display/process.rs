@@ -43,6 +43,7 @@ const LARB0: usize = 0x0982_1000;
 /// Where scanout and the Open Runtime's surface are (supervisor.c).
 const SCANOUT_PA: u32 = 0x7945_0000;
 const OPEN_SURFACE_PA: u32 = 0xc600_0000;
+const OPEN_SURFACE_BYTES: u32 = 720 * 1600 * 4 + 4096;
 /// The status page: "VDS1" (written last), then what `publish` says.
 const STATUS_MAGIC: u32 = 0x3153_4456;
 const PUBLISH_NS: u64 = 100_000_000;
@@ -88,6 +89,9 @@ struct Board {
     /// where the engine is as expected; None: its rows are copied.
     engine: Option<(planes::Engine, usize)>,
     layer: Option<Rect>,
+    /// The layers `probe` found left on over the Open Runtime's surface and
+    /// turned off (a mask, for the status page).
+    reclaimed: u32,
     /// The status page: when it was written last, and how often.
     published_ns: u64,
     sequence: u32,
@@ -104,12 +108,26 @@ fn ovl(reg: usize) -> u32 {
 impl Board {
     /// The engine, read once at start; a layer for the Open Runtime only in
     /// a `display_overlay` build on the AArch64 handset.
+    /// A layer an earlier Display left on over the Open Runtime's surface (the
+    /// supervisor restarts every process and leaves the engine as it was) is
+    /// turned off first, before anything is drawn: it would show the surface
+    /// over the lock screen and the prompts.
     fn probe(&mut self) {
         if !cfg!(moto_board) {
             return;
         }
-        let e = planes::Engine::read(&mut |r| ovl(r));
+        let mut e = planes::Engine::read(&mut |r| ovl(r));
         if cfg!(all(display_overlay, target_arch = "aarch64")) {
+            let (after, writes) = e.reclaim(OPEN_SURFACE_PA, OPEN_SURFACE_BYTES);
+            self.reclaimed = e.left_on(OPEN_SURFACE_PA, OPEN_SURFACE_BYTES);
+            for &(reg, value) in writes.iter() {
+                unsafe { ((OVL + reg) as *mut u32).write_volatile(value) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                core::arch::asm!("dsb sy");
+            }
+            e = after;
             self.engine = e.free_layer(SCANOUT_PA, W, scene::H).map(|n| (e, n));
         }
     }
@@ -128,7 +146,7 @@ impl Board {
         put(0, 0);
         put(1, self.sequence);
         let n = self.engine.map_or(0, |(_, n)| n as u32);
-        put(2, cfg!(display_overlay) as u32 | (self.engine.is_some() as u32) << 1 | (self.layer.is_some() as u32) << 2 | n << 8);
+        put(2, cfg!(display_overlay) as u32 | (self.engine.is_some() as u32) << 1 | (self.layer.is_some() as u32) << 2 | n << 8 | self.reclaimed << 16);
         put(3, self.layer.map_or(0, |r| r.y0 << 16 | r.y1));
         put(4, d.comp.layer_frames);
         for (i, w) in d.comp.budget.words().iter().enumerate() {
@@ -367,7 +385,7 @@ impl server::Board for Board {
 pub fn run() -> ! {
     use server::Board as _;
     let mut d = server::Display::new();
-    let mut board = Board { read: None, engine: None, layer: None, published_ns: 0, sequence: 0 };
+    let mut board = Board { read: None, engine: None, layer: None, reclaimed: 0, published_ns: 0, sequence: 0 };
     board.probe();
     let timer = unsafe { timekeeper_live() } != 0;
     // The deadline asked for last (a later one need not be asked for again:

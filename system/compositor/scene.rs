@@ -221,6 +221,10 @@ impl Scene {
             Rect::new(0, self.band.min(H), W, H)
         }
     }
+    /// The rows below the band, the client's when nothing covers them.
+    pub fn client_rows(&self) -> Rect {
+        Rect::new(0, self.band.min(H), W, H)
+    }
     /// The rows only the system draws.
     pub fn system_region(&self) -> Rect {
         if self.covered {
