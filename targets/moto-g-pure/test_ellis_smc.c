@@ -383,7 +383,7 @@ static void power_operations(void) {
   static const unsigned values[] = {0, 1, 2, 4, 5, 8, 9, 3599, 3600, 3601, 0x7fffffff, 0xffffffff};
   enum { N = sizeof values / sizeof values[0] };
   stay_up = 1;
-  for (unsigned label = ELLIS_POWER_QUERY - 2; label < ELLIS_POWER_SLEEP + 3; ++label)
+  for (unsigned label = ELLIS_POWER_QUERY - 2; label < ELLIS_POWER_SPM_START + 3; ++label)
     for (unsigned length = 0; length < 4; ++length)
       for (unsigned i = 0; i < N; ++i)
         for (unsigned j = 0; j < 6; ++j) {
@@ -391,7 +391,8 @@ static void power_operations(void) {
           int sleep = label == ELLIS_POWER_SLEEP && a >= 1 && a <= ELLIS_SLEEP_MAX_S &&
                       (length == 1 || (length == 2 && b <= 4));
           int ok = sleep || (length == 1 && ((label == ELLIS_POWER_QUERY && a < ELLIS_POWER_QUERIES) ||
-                                             (label == ELLIS_POWER_FIRMWARE && a < ELLIS_SPM_FIRMWARES)));
+                                             (label == ELLIS_POWER_FIRMWARE && a < ELLIS_SPM_FIRMWARES) ||
+                                             (label == ELLIS_POWER_SPM_START && a < 2)));
           power_calls = 0;
           int n = power_invoke(label, length, a, b, reply, 1);
           assert((n == 4) == ok && (n == -1) == !ok);
@@ -400,6 +401,11 @@ static void power_operations(void) {
             assert(!memcmp(&power_trace[0], &ellis_power_query_calls[a], sizeof power_trace[0]));
           if (ok && label == ELLIS_POWER_FIRMWARE)
             assert(power_trace[0].fid == 0xc200022au && power_trace[0].x[0] == 0 && power_trace[0].x[1] == a);
+          // The SPM firmware's start: 0x226 with command 0, then 1 with
+          // the flags that keep Vcore DVFS off.
+          if (ok && label == ELLIS_POWER_SPM_START)
+            assert(power_trace[0].fid == 0xc2000226u && power_trace[0].x[0] == a &&
+                   power_trace[0].x[1] == (a ? 0x418u : 0) && power_trace[0].x[2] == 0 && power_trace[0].x[3] == 0);
           if (sleep)
             assert(power_trace[2].fid == (length == 2 && b == 1 ? ELLIS_PSCI_SYSTEM_SUSPEND : ELLIS_PSCI_CPU_SUSPEND));
           if (sleep && length == 2 && b == 2)

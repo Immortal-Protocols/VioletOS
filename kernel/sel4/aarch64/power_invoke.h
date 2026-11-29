@@ -170,10 +170,15 @@ static void ellis_gic_restore(unsigned words)
     ellis_gic_settle();
 }
 
-// Bring-up breadcrumbs at 0x43fffa00 (monitor.S moto_power_resume): word 0
-// "SUSP", word 1 the step: 1 entering the monitor, 2 the resume entry, 3 its
-// eret to EL1, 4 back at EL1, 5 returned here; word 4 where the resume
-// path resets the SoC instead (bring-up: 2 its entry, 3 its eret).
+// Bring-up breadcrumbs at 0x43fffa00 (monitor.S moto_power_resume), kept
+// across a watchdog reset: word 0 "SUSP", word 1 the step: 0x10 a sleep
+// begun (before the monitor's SPM calls), 1 entering the monitor's
+// CPU_SUSPEND, 2 the resume entry, 3 its eret to EL1, 4 back at EL1, 5
+// returned here, 6 the sleep done (the SPM's watchdog off); word 4 where the
+// resume path resets the SoC instead (bring-up: 2 its entry, 3 its eret);
+// word 5 the sleeps this boot, the last one's number; word 6 the counter's
+// low word at step 1.
+static unsigned ellis_sleeps;
 #ifndef ELLIS_CRUMBS
 static void ellis_crumbs(unsigned step)
 {
@@ -182,6 +187,8 @@ static void ellis_crumbs(unsigned step)
     c[0] = 0x50535553u;
     c[1] = step;
     c[4] = (unsigned)ellis_ctx[ELLIS_CTX_RESET_AT];
+    c[5] = ellis_sleeps;
+    if (step == 1) c[6] = (uint32_t)ellis_counter();
     __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(c) : "memory");
 }
 #endif
@@ -214,6 +221,8 @@ static void ellis_sleep(const struct ellis_call c[ELLIS_POWER_CALLS], unsigned h
     }
     ellis_gic_settle();
 
+    ++ellis_sleeps;
+    ellis_crumbs(0x10);
     reply[ELLIS_SLEEP_REPLY_ARGS] = reply[ELLIS_SLEEP_REPLY_SLEEP] = ELLIS_SMC_UNKNOWN;
     reply[ELLIS_SLEEP_REPLY_PENDING] = 0xffffffffu;
     reply[ELLIS_SLEEP_REPLY_FAILED] = 0;
@@ -245,6 +254,7 @@ static void ellis_sleep(const struct ellis_call c[ELLIS_POWER_CALLS], unsigned h
         if (i == ELLIS_SLEEP_CALL) reply[ELLIS_SLEEP_REPLY_SLEEP] = out[0];
     }
 
+    ellis_crumbs(6);
     ellis_gic_restore(words);
     ellis_timers_write(timers);
 }

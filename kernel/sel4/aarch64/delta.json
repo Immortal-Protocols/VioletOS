@@ -151,7 +151,7 @@
     },
     "include/arch/arm/arch/object/ellis_wifi/power.h": {
       "from": "platform/sel4/board/wifi/power.h",
-      "why": "The power operations' fixed monitor calls: nine read-only questions (PSCI version and features, SMCCC version, the SPM's firmware status and wake sources), which SPM firmware image to run (0-4), and a sleep: the SPM's watchdog and suspend arguments, then PSCI CPU_SUSPEND with MediaTek's suspend state (the cluster powered down), then the SPM's watchdog off. A caller chooses the length in seconds and `how` 0-4: 0 that sleep, 1 PSCI SYSTEM_SUSPEND instead, 2 the core alone powered down and woken by the kernel's tick (no SPM sleep), 3 and 4 as 0 but the resume path resets the SoC on purpose (TOPRGU SWRST) at its EL2 entry or before its return to EL1 (bring-up of the resume path)."
+      "why": "The power operations' fixed monitor calls: nine read-only questions (PSCI version and features, SMCCC version, the SPM's firmware status and wake sources), which SPM firmware image to run (0-4), the start of the SPM's resident firmware (MTK_SIP_KERNEL_SPM_VCOREFS_ARGS 0x226: command 0, then command 1 with flags that keep Vcore DVFS off, as Linux's mtk_spmfw_init), and a sleep: the SPM's watchdog and suspend arguments, then PSCI CPU_SUSPEND with MediaTek's suspend state (the cluster powered down), then the SPM's watchdog off. A caller chooses the length in seconds and `how` 0-4: 0 that sleep, 1 PSCI SYSTEM_SUSPEND instead, 2 the core alone powered down and woken by the kernel's tick (no SPM sleep), 3 and 4 as 0 but the resume path resets the SoC on purpose (TOPRGU SWRST) at its EL2 entry or before its return to EL1 (bring-up of the resume path)."
     },
     "include/arch/arm/arch/object/ellis_wifi/power_invoke.h": {
       "from": "kernel/sel4/aarch64/power_invoke.h",
@@ -171,8 +171,8 @@
     "platform/sel4/board/wifi/table.h": "shared",
     "kernel/sel4/aarch64/ellis-timer.patch": "0600b277fd245c44c15259f7bf46a3ff405be67ce60e1ac9abd8e68ca7795358",
     "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358",
-    "kernel/sel4/aarch64/power_invoke.h": "80a644a2472ff390002d95721ce437edddc29cd8854d068db6251ad32baef343",
-    "platform/sel4/board/wifi/power.h": "70676b18ed1cc5167378d4b93cd38beb387ac60ed6544177ae0613a8cf8abf1f"
+    "kernel/sel4/aarch64/power_invoke.h": "4e4181457baee2bf05589cdd67a099aaf644b561e64d13b6919051483f4bb7dc",
+    "platform/sel4/board/wifi/power.h": "80a1ed638bea27106f8d46428d873044d1995bea48eb56917583dfaa4b88d573"
   },
   "options": {
     "CMAKE_TOOLCHAIN_FILE": {

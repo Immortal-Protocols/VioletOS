@@ -1894,6 +1894,13 @@ static void wire(void) {
     map_device_rights(0x10205000, 0x09822000, 12, seL4_CanRead);
     root_device(0x10205000, 0x09709000);
   }
+#if VM_AARCH64
+  // Channel A's DDR PHY and DRAM controller, the supervisor's, read only: the
+  // DRAM's data rate, which picks the SPM's firmware (suspend.h suspend_dram).
+  device(0, 0x10228000, 0x09716000, 12);
+  device(0, 0x10229000, 0x09717000, 12);
+  device(0, 0x1022a000, 0x09718000, 12);
+#endif
   // The SSPM's mailbox 1 (its shared words and its control), the
   // supervisor's alone: it tells the SSPM of a suspend to RAM and the resume
   // with two fixed commands, as the factory kernel does (suspend.h).
@@ -2823,7 +2830,9 @@ void root_main(seL4_BootInfo *bi) {
           (op == GET || op == EXECUTE)) {
         unsigned words[10];
         static const struct suspend_io io = {(volatile unsigned *)0x09703000, (volatile unsigned *)0x09713000,
-                                             (volatile unsigned *)0x09714000, (volatile unsigned *)0x09715000};
+                                             (volatile unsigned *)0x09714000, (volatile unsigned *)0x09715000,
+                                             (volatile unsigned *)0x09700000, (volatile unsigned *)0x09718000,
+                                             (volatile unsigned *)0x09716000, (volatile unsigned *)0x09fffb00};
         result = suspend_request(&io, op, val, seL4_GetMR(3), words);
         for (unsigned i = 0; i < 10; i++) seL4_SetMR(4 + i, words[i]);
         seL4_SetMR(0, 0);

@@ -337,6 +337,30 @@
     },
     {
       "owner": "supervisor",
+      "pa": "0x10228000",
+      "va": "0x09716000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x10229000",
+      "va": "0x09717000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x1022a000",
+      "va": "0x09718000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
       "pa": "0x10460000",
       "va": "0x09714000",
       "bits": 12,

@@ -25,6 +25,7 @@ enum {
     ELLIS_POWER_QUERY = 0x4d5, // (query 0..ELLIS_POWER_QUERIES-1): the monitor's four reply words
     ELLIS_POWER_FIRMWARE,      // (index 0-4): which SPM firmware image the monitor runs
     ELLIS_POWER_SLEEP,         // (seconds 1..ELLIS_SLEEP_MAX_S[, how]): SPM system suspend; replies below
+    ELLIS_POWER_SPM_START,     // (step 0 or 1): start the SPM's resident firmware, as Linux's mtk_spmfw_init
 };
 #define ELLIS_SIP(n) (0xc2000000u | (n))
 enum {
@@ -39,6 +40,11 @@ enum {
 // The factory kernel's suspend flags (spm_go_to_sleep: 0x80098; the CPU is
 // powered down, SPM_FLAG_DIS_CPU_PDN clear).
 #define ELLIS_PCM_FLAGS 0x00080098u
+// The flags Linux's mtk_spmfw_init starts the SPM's firmware with when
+// Vcore DVFS is off (spm_dvfs_flag_init: SPM_FLAG_RUN_COMMON_SCENARIO,
+// SPM_FLAG_DIS_VCORE_DVS, SPM_FLAG_DIS_VCORE_DFS): the firmware runs, the
+// Vcore voltage and the DRAM's rate stay as LK left them.
+#define ELLIS_SPM_RUN_FLAGS 0x00000418u
 // The factory tree's "suspend" idle state (arm,psci-suspend-param): a power
 // down of the cluster, MediaTek's state 5 (system suspend through the SPM).
 #define ELLIS_SUSPEND_STATE 0x01010005u
@@ -81,6 +87,18 @@ static inline unsigned ellis_power_calls(unsigned label, unsigned length, unsign
         // SPM_ARGS_SPMFW_IDX: the image for the DRAM type and rate (mtk_spm_init).
         if (a >= ELLIS_SPM_FIRMWARES) return 0;
         c[0] = (struct ellis_call){ELLIS_SIP(0x22a), {0, a, 0, 0}};
+        return 1;
+    }
+    if (label == ELLIS_POWER_SPM_START) {
+        // The factory kernel's mtk_spmfw_init (an export its Vcore DVFS
+        // module calls at boot; it skips both when SPM+0x13c is already
+        // set): MTK_SIP_KERNEL_SPM_VCOREFS_ARGS (0x226) with command 0 (the
+        // firmware's set-up: spm_dvfsfw_init), then command 1 with the run
+        // flags (spm_go_to_vcorefs: the SPM's PCM kicked to run). Without it
+        // the PCM is not running, and a suspend has nothing to power the SoC
+        // down or wake it (services/power/README.md).
+        if (a > 1) return 0;
+        c[0] = (struct ellis_call){ELLIS_SIP(0x226), {a, a ? ELLIS_SPM_RUN_FLAGS : 0, 0, 0}};
         return 1;
     }
     if (label == ELLIS_POWER_SLEEP) {

@@ -26,6 +26,11 @@ static unsigned long long suspend_deadline(unsigned *who) {
 }
 
 static unsigned wdt[16], eint[0x500 / 4], mbox[16], ctrl[4];
+// The SPM's registers, channel A's DRAM controller and DDR PHY, the loader's
+// DRAM hand-off.
+static unsigned spm[0x1000 / 4], dramc[0x1000 / 4], ddrphy[0x2000 / 4], dram[4];
+// Every kernel call's label and first argument, in order.
+static unsigned trace_label[16], trace_a[16];
 // The SSPM: answers each command it is raised for (or not), recording it.
 static bool sspm_answers = true;
 static unsigned sspm_seen[8], sspm_count;
@@ -44,12 +49,16 @@ static struct {
   unsigned calls, label, length, a, b, wdt_mode, wdt_length, eint_unmasked, sspm_before;
 } kernel;
 static int ellis_smc(unsigned label, unsigned length, unsigned a, unsigned b, unsigned out[4]) {
+  if (kernel.calls < 16) trace_label[kernel.calls] = label, trace_a[kernel.calls] = a;
   kernel.calls++;
   kernel.label = label, kernel.length = length, kernel.a = a, kernel.b = b;
   kernel.wdt_mode = wdt[0], kernel.wdt_length = wdt[1];
   kernel.eint_unmasked = eint[(0x100 + 16) / 4];
   kernel.sspm_before = sspm_count;
   out[0] = 0x220, out[1] = 0, out[2] = 0x3ff, out[3] = 0;
+  // The firmware's run sets the word Linux's is_spm_enabled reads.
+  if (label == ELLIS_POWER_SPM_START) out[0] = 0, spm[0x13c / 4] = a ? 0x1d : 0; // SPM_RUNNING
+  if (label == ELLIS_POWER_FIRMWARE) out[0] = 0;
   if (label == ELLIS_POWER_SLEEP) {
     out[3] = 1u << 9; // resumed
     clock_now += (unsigned long long)a * 1000 * ticks_per_ms;
@@ -58,11 +67,12 @@ static int ellis_smc(unsigned label, unsigned length, unsigned a, unsigned b, un
 }
 #include "../suspend.h"
 
-static const struct suspend_io io = {wdt, eint, mbox, ctrl};
+static const struct suspend_io io = {wdt, eint, mbox, ctrl, spm, dramc, ddrphy, dram};
 static unsigned words[10];
 static void fresh(void) {
   memset(wdt, 0, sizeof wdt), memset(eint, 0, sizeof eint), memset(mbox, 0, sizeof mbox), memset(ctrl, 0, sizeof ctrl);
   memset(&kernel, 0, sizeof kernel), memset(sspm_seen, 0, sizeof sspm_seen);
+  memset(spm, 0, sizeof spm), memset(dramc, 0, sizeof dramc), memset(ddrphy, 0, sizeof ddrphy), memset(dram, 0, sizeof dram);
   sspm_count = 0, sspm_answers = true, due_at = 0;
   // As LK leaves it: on, in reset mode, about 15 s.
   wdt[0] = 0x5d, wdt[1] = (15u * 64u) << 5;
@@ -206,6 +216,77 @@ static void no_sleep_while_other_cores_are_online(void) {
   EXPECT(request(3, 5, 0) == SUSPEND_DONE);
 }
 
+// Channel A's registers for a data rate: PLL multiplier `n` (bits 31:24 of
+// the PLL word), post divider bits 19:18 `p` and divider bits 2:0 `d` at the
+// shuffle level `shu` and the register bank `bank` (0x510 bit 31), and the
+// half-rate bit (0xd18 bit 27).
+static void dram_at(unsigned shu, unsigned bank, unsigned n, unsigned p, unsigned d, unsigned half) {
+  dramc[0xe4 / 4] = shu << 1 | 0x100;
+  ddrphy[0x510 / 4] = bank << 31 | 0x1234;
+  unsigned base = 0x500 * shu;
+  ddrphy[((bank ? 0xd94 : 0xd9c) + base) / 4] = n << 24 | 0x5a5a;
+  ddrphy[((bank ? 0xda0 : 0xda8) + base) / 4] = p << 18 | d | 0x40;
+  ddrphy[(0xd18 + base) / 4] = half << 27;
+}
+
+static void the_dram_rate_picks_the_spm_firmware(void) {
+  // The factory kernel's names: 52 MHz x n / 2^p >> d >> half.
+  fresh();
+  dram_at(0, 0, 123, 0, 1, 0); // 52 x 123 / 2 = 3198
+  EXPECT(suspend_dram_rate(dramc, ddrphy, 3, (unsigned[4]){0}) == 3200);
+  EXPECT(suspend_dram_rate(dramc, ddrphy, 2, (unsigned[4]){0}) == 3200);
+  EXPECT(suspend_dram_rate(dramc, ddrphy, 1, (unsigned[4]){0}) == 0);
+  dram_at(2, 1, 92, 0, 1, 0); // 2392, another level and bank
+  EXPECT(suspend_dram_rate(dramc, ddrphy, 3, (unsigned[4]){0}) == 2400);
+  dram_at(1, 0, 236, 1, 2, 0); // 26 x 236 >> 2 = 1534
+  EXPECT(suspend_dram_rate(dramc, ddrphy, 3, (unsigned[4]){0}) == 1534);
+  EXPECT(suspend_dram_rate(dramc, ddrphy, 1, (unsigned[4]){0}) == 1534);
+  dram_at(0, 0, 123, 0, 0, 1); // the half-rate bit: 6396 / 2
+  EXPECT(suspend_dram_rate(dramc, ddrphy, 3, (unsigned[4]){0}) == 3200);
+  dram_at(0, 0, 124, 0, 1, 0); // 3224: not a rate it names
+  EXPECT(suspend_dram_rate(dramc, ddrphy, 3, (unsigned[4]){0}) == 0);
+  EXPECT(suspend_dram_rate(dramc, ddrphy, 0, (unsigned[4]){0}) == 0);
+  // spm_get_spmfw_idx's table; nothing for what it does not name.
+  EXPECT(suspend_spmfw_index(2, 3200) == 0 && suspend_spmfw_index(3, 3200) == 1);
+  EXPECT(suspend_spmfw_index(1, 1866) == 2 && suspend_spmfw_index(2, 2400) == 3 && suspend_spmfw_index(3, 2400) == 4);
+  EXPECT(suspend_spmfw_index(3, 1534) == -1 && suspend_spmfw_index(3, 0) == -1 && suspend_spmfw_index(0, 3200) == -1);
+  // The request: the loader's type, the rate, the index, the registers.
+  fresh();
+  dram_at(0, 0, 123, 0, 1, 0);
+  dram[0] = 0x53504d01u, dram[1] = 0x103; // LPDDR4X (the low four bits)
+  EXPECT(request(2, SUSPEND_DRAM, 0) == SUSPEND_DONE && kernel.calls == 0);
+  EXPECT(words[0] == 3 && words[1] == 3200 && words[2] == 1 && words[3] == 0x100 && words[4] == (123u << 24 | 0x5a5a));
+  dram[0] = 0x53504d00u; // the loader found no type
+  EXPECT(request(2, SUSPEND_DRAM, 0) == SUSPEND_DONE && words[0] == 0 && words[2] == 0xffffffffu);
+}
+
+static void the_spm_firmware_is_started_as_the_factory_kernel_does(void) {
+  fresh();
+  dram_at(0, 0, 123, 0, 1, 0);
+  dram[0] = 0x53504d01u, dram[1] = 3;
+  EXPECT(request(3, SUSPEND_SPM_START, 0) == SUSPEND_DONE && kernel.calls == 3);
+  // The image for LPDDR4X at 3200, then mtk_spmfw_init's two calls.
+  EXPECT(trace_label[0] == ELLIS_POWER_FIRMWARE && trace_a[0] == 1);
+  EXPECT(trace_label[1] == ELLIS_POWER_SPM_START && trace_a[1] == 0);
+  EXPECT(trace_label[2] == ELLIS_POWER_SPM_START && trace_a[2] == 1);
+  EXPECT(words[7] == 0 && words[8] == 0 && words[9] == 0x1d);
+  // Running already: nothing made.
+  memset(&kernel, 0, sizeof kernel);
+  EXPECT(request(3, SUSPEND_SPM_START, 0) == SUSPEND_DONE && kernel.calls == 0 && words[8] == 1u << 8);
+  // A DRAM it cannot name: refused, nothing made; no watchdog, SSPM or EINT touched.
+  fresh();
+  dram_at(0, 0, 124, 0, 1, 0);
+  dram[0] = 0x53504d01u, dram[1] = 3;
+  EXPECT(request(3, SUSPEND_SPM_START, 0) == SUSPEND_REFUSED && kernel.calls == 0 && wdt[0] == 0x5d && sspm_count == 0);
+  // It is no sleep: made with other cores online too.
+  fresh();
+  dram_at(0, 0, 123, 0, 1, 0);
+  dram[0] = 0x53504d01u, dram[1] = 3;
+  suspend_cores = 8;
+  EXPECT(request(3, SUSPEND_SPM_START, 0) == SUSPEND_DONE && kernel.calls == 3);
+  suspend_cores = 1;
+}
+
 int main(void) {
   every_sleep_is_covered_by_the_watchdog();
   a_sleep_longer_than_the_watchdog_or_an_unknown_one_is_refused();
@@ -215,7 +296,9 @@ int main(void) {
   the_stall_checks_do_not_count_a_sleep();
   the_other_requests();
   no_sleep_while_other_cores_are_online();
+  the_dram_rate_picks_the_spm_firmware();
+  the_spm_firmware_is_started_as_the_factory_kernel_does();
   if (failures) return 1;
-  puts("supervisor suspend to RAM: 8 tests passed");
+  puts("supervisor suspend to RAM: 10 tests passed");
   return 0;
 }

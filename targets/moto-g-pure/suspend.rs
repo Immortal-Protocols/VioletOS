@@ -36,6 +36,12 @@ const LIFE_SLOT: u32 = 7;
 const SUSPEND_PLATFORM: u32 = 0x4072;
 const SUSPEND_FIRMWARE: u32 = 0x100;
 const SUSPEND_SSPM: u32 = 0x200;
+/// suspend.h SUSPEND_SPM_START and SUSPEND_DRAM: start the SPM's firmware;
+/// the DRAM's rate and the firmware it takes.
+const SUSPEND_SPM_START: u32 = 0x300;
+const SUSPEND_DRAM: u32 = 0x400;
+/// EXECUTE POWER_SUSPEND_FIRMWARE|SPM_START: the supervisor's SUSPEND_SPM_START.
+pub const SPM_START: u32 = 0x80;
 /// suspend.h SUSPEND_BY_DEADLINES: an automatic sleep, which the supervisor
 /// ends by every other process's next deadline (the cable's are made as asked).
 const SUSPEND_BY_DEADLINES: u32 = 0x100;
@@ -185,6 +191,9 @@ pub fn cable() -> bool {
 }
 /// The last sleep's ten supervisor words, for page 9.
 static mut LAST: [u32; 10] = [0; 10];
+/// The supervisor's words from the last start of the SPM's firmware
+/// (SUSPEND_SPM_START), with its result first, for page 57.
+static mut STARTED: [u32; 11] = [0xff; 11];
 
 fn log() -> &'static mut Log {
     unsafe { &mut *core::ptr::addr_of_mut!(LOG) }
@@ -278,7 +287,27 @@ pub fn page(n: u32) -> Message {
         14 => {
             let c = |i: usize| unsafe { ((0x09fff000 + 0xa00 + 4 * i) as *const u32).read_volatile() };
             let (_, w) = platform(GET, 0x300);
-            words_message(&[c(0), c(1), c(2), c(3), w[0], w[1], w[2], w[3], w[4], w[5]])
+            words_message(&[c(0), c(1), c(2), c(3), w[0], w[1], w[2], w[3], w[4], w[5], c(5), c(6)])
+        }
+        // The DRAM's type, rate, the SPM firmware it takes, channel A's
+        // registers and the SPM's running word (suspend.h suspend_dram).
+        56 => {
+            let (result, w) = platform(GET, SUSPEND_DRAM);
+            if result != 0 {
+                return Message::error(OFFLINE);
+            }
+            words_message(&w)
+        }
+        // The last `spm-start`: its result and the supervisor's words.
+        57 => words_message(&unsafe { *core::ptr::addr_of!(STARTED) }),
+        // The SPM's registers, read only: twelve words from (n - 64) * 48.
+        64..=127 => {
+            let at = (n as usize - 64) * 48;
+            let mut w = [0u32; 12];
+            for (i, v) in w.iter_mut().enumerate() {
+                *v = spm(at + 4 * i);
+            }
+            words_message(&w)
         }
         // The SSPM's answers to the last suspend's two commands.
         15 => words_message(&unsafe { *core::ptr::addr_of!(SSPM_ANSWERS) }),
@@ -307,6 +336,13 @@ pub fn execute(value: u32, arg: u32, now: u64) -> Message {
             return Message::error(DENIED);
         }
         return Message::result(value & 0xff);
+    }
+    if value == POWER_SUSPEND_FIRMWARE | SPM_START {
+        let (result, w) = platform(EXECUTE, SUSPEND_SPM_START);
+        let mut kept = [result; 11];
+        kept[1..].copy_from_slice(&w);
+        unsafe { *core::ptr::addr_of_mut!(STARTED) = kept };
+        return if result == 0 { Message::result(w[9]) } else { Message::error(INVALID) };
     }
     if value & !0xff == POWER_SUSPEND_FIRMWARE {
         let (result, w) = platform(EXECUTE, SUSPEND_FIRMWARE | (value & 0xff));

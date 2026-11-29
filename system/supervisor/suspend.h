@@ -43,6 +43,8 @@ enum {
   SUSPEND_PLATFORM = 0x4072,  // Power's requests (badge POWER on the life endpoint)
   SUSPEND_FIRMWARE = 0x100,   // EXECUTE 0x100|index: which SPM firmware image
   SUSPEND_SSPM = 0x200,       // EXECUTE: the SSPM's two commands alone, no sleep (bring-up)
+  SUSPEND_SPM_START = 0x300,  // EXECUTE: start the SPM's firmware (suspend_spm_start)
+  SUSPEND_DRAM = 0x400,       // GET: the DRAM's data rate and the SPM firmware it takes
   // The longest sleep: the watchdog's 31 s less time to resume and kick it.
   SUSPEND_MAX_S = 25,
   SUSPEND_HOW_MAX = 4,        // power.h's sleeps: 0-4, the request's arg
@@ -62,10 +64,91 @@ enum {
   EINT_POL_SET = 0x340, EINT_DOM_EN = 0x400,
 };
 // The supervisor's windows: TOPRGU, the EINT controller, the SSPM's mailbox
-// 1 (its words) and its control.
+// 1 (its words) and its control; the SPM's registers, channel A's DRAM
+// controller and DDR PHY (read only), and the loader's DRAM hand-off
+// (boot/loader/loader.c dram_handoff: "SPM\x01", the type, channels, ranks).
 struct suspend_io {
   volatile unsigned *wdt, *eint, *mbox, *ctrl;
+  volatile unsigned *spm, *dramc, *ddrphy, *dram;
 };
+// The SPM's register Linux's is_spm_enabled reads: not zero once its
+// firmware runs.
+enum { SPM_RUNNING = 0x13c };
+
+// The DRAM's data rate as the factory kernel's get_dram_data_rate computes
+// it from channel A's registers (the DRAM controller's shuffle level, DRAMC
+// 0xe4 bits 2:1; the DDR PHY's PLL of that level, 0x500 apart, whose
+// registers 0x510 bit 31 chooses), rounded to the rates it names for the
+// type (1 LPDDR3, 2 LPDDR4, 3 LPDDR4X); 0 for one it does not.
+static unsigned suspend_dram_rate(volatile unsigned *dramc, volatile unsigned *ddrphy, unsigned type,
+                                  unsigned raw[4]) {
+  static const unsigned pll[2] = {0xd9c, 0xd94}, div[2] = {0xda8, 0xda0};
+  unsigned shu = 0x500 * ((dramc[0xe4 / 4] >> 1) & 3), which = ddrphy[0x510 / 4] >> 31;
+  unsigned a = ddrphy[(pll[which] + shu) / 4], d = ddrphy[(div[which] + shu) / 4], e = ddrphy[(0xd18 + shu) / 4];
+  raw[0] = dramc[0xe4 / 4], raw[1] = a, raw[2] = d, raw[3] = e;
+  unsigned r = ((52u >> ((d >> 18) & 3)) * (a >> 24)) >> (d & 7) >> ((e >> 27) & 1);
+  if (type == 1) {
+    if (r == 1859) return 1866;
+    if (r == 1196) return 1200;
+    if (r == 1534) return 1534;
+    return r == 1599 ? 1600 : 0;
+  }
+  if (type != 2 && type != 3) return 0;
+  if (r == 2392) return 2400;
+  if (r == 3198) return 3200;
+  if (r == 3068 || r == 1534) return r;
+  return r == 1599 ? 1600 : 0;
+}
+// The SPM firmware for that DRAM, as the factory kernel's spm_get_spmfw_idx
+// chooses (the image LK loaded for each); -1 for none (the factory kernel
+// would take 0; the supervisor starts no firmware then).
+static int suspend_spmfw_index(unsigned type, unsigned rate) {
+  if (type == 2 && rate == 3200) return 0;
+  if (type == 3 && rate == 3200) return 1;
+  if (type == 1) return 2;
+  if (type == 2 && rate == 2400) return 3;
+  if (type == 3 && rate == 2400) return 4;
+  return -1;
+}
+// words[]: the DRAM's type (the loader's word, 0 without one), the rate,
+// the firmware index (or -1), channel A's four registers, SPM_RUNNING.
+static int suspend_dram(const struct suspend_io *io, unsigned words[10]) {
+  unsigned type = io->dram && io->dram[0] == 0x53504d01u ? io->dram[1] & 0xf : 0, raw[4] = {0, 0, 0, 0};
+  unsigned rate = io->dramc && io->ddrphy ? suspend_dram_rate(io->dramc, io->ddrphy, type, raw) : 0;
+  int index = suspend_spmfw_index(type, rate);
+  words[0] = type, words[1] = rate, words[2] = (unsigned)index;
+  for (unsigned i = 0; i < 4; ++i) words[3 + i] = raw[i];
+  words[7] = io->spm ? io->spm[SPM_RUNNING / 4] : 0;
+  return index;
+}
+// Start the SPM's firmware as the factory kernel does at boot: its index
+// for the DRAM (mtk_spm_init: SPM_ARGS_SPMFW_IDX), then mtk_spmfw_init's
+// two calls (power.h ELLIS_POWER_SPM_START), unless it runs already.
+// words[] as suspend_dram's, then [8] bit i: call i's x0 was not 0, bit 8
+// already running, bit 9 the kernel refused one; [9] SPM_RUNNING after.
+static unsigned suspend_spm_start(const struct suspend_io *io, unsigned words[10]) {
+  int index = suspend_dram(io, words);
+  if (!io->spm) return SUSPEND_REFUSED;
+  if (words[7]) {
+    words[8] = 1u << 8, words[9] = words[7];
+    return SUSPEND_DONE;
+  }
+  if (index < 0) return SUSPEND_REFUSED;
+  unsigned out[4];
+  const unsigned label[3] = {ELLIS_POWER_FIRMWARE, ELLIS_POWER_SPM_START, ELLIS_POWER_SPM_START};
+  const unsigned arg[3] = {(unsigned)index, 0, 1};
+  for (unsigned i = 0; i < 3; ++i) {
+    out[0] = 0;
+    if (ellis_smc(label[i], 1, arg[i], 0, out) != 4) {
+      words[8] |= 1u << 9;
+      break;
+    }
+    if (out[0]) words[8] |= 1u << i;
+  }
+  SUSPEND_BARRIER();
+  words[9] = io->spm[SPM_RUNNING / 4];
+  return words[8] & (1u << 9) ? SUSPEND_REFUSED : SUSPEND_DONE;
+}
 
 static void eint_write(volatile unsigned *eint, unsigned reg, unsigned line) {
   eint[(reg + 4 * (line / 32)) / 4] = 1u << (line % 32);
@@ -218,6 +301,11 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
     for (unsigned i = 0; i < 6; ++i) words[i] = io->wdt[at[i] / 4];
     return SUSPEND_DONE;
   }
+  if (op == 2 && val == SUSPEND_DRAM) {
+    suspend_dram(io, words);
+    return SUSPEND_DONE;
+  }
+  if (op == 3 && val == SUSPEND_SPM_START) return suspend_spm_start(io, words);
   if (op == 3 /* EXECUTE */ && val >= SUSPEND_FIRMWARE && val < SUSPEND_FIRMWARE + ELLIS_SPM_FIRMWARES)
     return ellis_smc(ELLIS_POWER_FIRMWARE, 1, val - SUSPEND_FIRMWARE, 0, words) == 4 ? SUSPEND_DONE : SUSPEND_REFUSED;
   if (op == 3 && suspend_cores > 1 && (val == SUSPEND_SSPM || (val >= 1 && val <= SUSPEND_MAX_S)))

@@ -23,6 +23,8 @@
 //!                for force) no cable is in, once a sleep has come back in this
 //!                boot (developer).
 //!   power spm-firmware N  the SPM firmware image the monitor runs (developer).
+//!   power spm-start  start the SPM's firmware as the factory kernel does at
+//!                boot: the image for the DRAM, then its run (developer).
 //!
 //! The accounting lives in the Power service (services/power/policy.rs),
 //! which knows an app by its pid; the log says which program that was when
@@ -284,6 +286,12 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             };
             let r = request_with(EXECUTE, POWER, POWER_SUSPEND | count, seconds);
             if r.op == OK { alloc::format!("ok runs={}\n", r.value) } else { String::from("error\n") }
+        }
+        // Start the SPM's firmware as the factory kernel does at boot
+        // (system/supervisor/suspend.h suspend_spm_start).
+        (Some("power"), Some("spm-start"), None) => {
+            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | 0x80, 0);
+            if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
         }
         (Some("power"), Some("spm-firmware"), Some(n)) => {
             let Some(n) = n.parse::<u32>().ok().filter(|&n| n < 5) else { return String::from("error\n") };
