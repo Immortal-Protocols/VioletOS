@@ -98,8 +98,9 @@ impl Runtime {
 
 use super::arch::{signal64, Context};
 use super::signal::{self, Info};
-use super::procmgr::{Space, WINDOW};
-use super::pool::{Kernel, Pool};
+use super::procmgr::Space;
+use super::pool::Kernel;
+use super::memory::Pool;
 
 /// seL4_UserContext (runtime/arch Context) as the frame's registers.
 pub fn regs_of(c: &Context) -> signal64::Regs {
@@ -122,14 +123,9 @@ pub fn put_regs(c: &mut Context, r: &signal64::Regs) {
 
 /// Write the A64 signal gate (and fork helper after it) into the app's
 /// trampoline page, which the app has read-execute and cannot change.
+/// The process manager writes it (system/procmgr/server.rs `gate64`).
 pub fn install_gate(space: &mut Space, k: &mut Kernel, pool: &mut Pool) -> bool {
-    let stubs = space.layout.stubs;
-    let Some(at) = space.resolve(k, pool, stubs + signal64::GATE_OFFSET) else { return false };
-    for (n, word) in signal64::GATE.iter().enumerate() {
-        unsafe { ((at + 4 * n) as *mut u32).write_volatile(*word) };
-    }
-    space.sync_code(stubs, stubs + WINDOW);
-    true
+    super::memory::install_gate(space, k, pool)
 }
 
 /// A 64-bit siginfo for `info` (the union at 16, not AArch32's 12).

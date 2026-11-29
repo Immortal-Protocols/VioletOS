@@ -310,11 +310,11 @@ static bool timekeeper_open(struct task *t, seL4_CPtr wake, seL4_CPtr badged) {
 }
 
 // After everything else is wired: every other process that sleeps. Not the
-// Open Runtime (timekeeper_open), and not the Sentinel, which never sleeps
+// Open Runtime (timekeeper_open), and not the Sentinel or the process manager, which never sleep
 // and is meant to hold one endpoint and its two windows only.
 static void timekeeper_attach_all(void) {
   for (unsigned id = 1; id < TOTAL && tk_ready; id++)
-    if (tk_serves(id, TOTAL, 1u << OPEN_RT | 1u << SENTINEL)) tk_attach(id, 0);
+    if (tk_serves(id, TOTAL, 1u << OPEN_RT | 1u << SENTINEL | 1u << PROCMGR)) tk_attach(id, 0);
 }
 
 // What a process is started with in r1: TK_LIVE if it may sleep on the timekeeper.

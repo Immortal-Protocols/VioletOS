@@ -1,5 +1,5 @@
 //! Host tests for the Open Runtime's fault containment (contain.rs) and the
-//! process manager's frame ledger (system/supervisor/frames.rs); part of
+//! process manager's frame ledger (system/procmgr/frames.rs); part of
 //! `make test-unit`. Both are plain data with no kernel calls. The ledger
 //! inside the real process manager, against stand-in hardware, is tested in
 //! memprot_host.rs ("the frame ledger"); the supervisor's side of containment
@@ -11,7 +11,7 @@ extern crate alloc;
 
 #[path = "../contain.rs"]
 mod contain;
-#[path = "../../../system/supervisor/frames.rs"]
+#[path = "../../../system/procmgr/frames.rs"]
 mod frames;
 
 use contain::{verdict, Entry, State, Verdict};

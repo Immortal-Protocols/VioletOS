@@ -550,14 +550,18 @@ def main():
 # posix_spawn (clone with CLONE_VM|CLONE_VFORK, execve, pipes, wait4), and
 # that the app cannot read or program the supervisor's timer (the EL0
 # physical timer, kernel/sel4/aarch64/ellis-timer.patch) while a sleep still
-# ends on time. targets/qemu/test_open_apps.py --arch aarch64 then drives Settings, Music
+# ends on time. On the four cores: a thread spinning in user code takes its
+# signal, fork while another thread writes copies one instant, and another
+# app's fsync with Storage does not hold this app's calls (Wait::Sync). targets/qemu/test_open_apps.py --arch aarch64 then drives Settings, Music
 # and a setting kept across a restart, and test_ladybird.py --arch aarch64 the browser.
 AARCH64_LAYERS = [
+    ("the process manager (component 27) holds the apps' memory", "[open] memory: the process manager holds the pool"),
     ("Storage serves /data to the Open Runtime", "[open] /data: "),
     ("/data's metadata gets its integrity record (services/storage/violetfs/seal.rs)", "[open] /data: integrity record made"),
     ("the Open Runtime reads the installed apps", "[open] installed apps: "),
     ("the policy reads the app manifests", "[open] policy: "),
     ("the Open Runtime unpacks /apps", "[open] ready: "),
+    ("SMP: the kernel was built for four cores and started them (its boot core waits for every one)", "[open] scheduling: static priorities, 4 cores online"),
     ("the Open Runtime starts Home, an AArch64 program", "[open] started /apps/home as pid "),
     ("Home is ready", "home: ready"),
     ("Home shows", "home: shown"),
@@ -572,6 +576,9 @@ AARCH64_ABI = [
     "abi64: a 100 ms sleep took 100 to 1000 ms true",
     "abi64: missing program refused true",
     "abi64: /data marker kept true read back true",
+    "abi64: a thread spinning in user code took its signal true",
+    "abi64: fork while another thread writes: 5 of 5 children saw one instant",
+    "re:abi64: another app's fsync took \\d+ ms, this app's slowest call \\d+ ms meanwhile: answered beside it true",
     "abi64 done",
 ]
 # targets/qemu64/test-apps/c64, a 64-bit C program, opened twice: fork
@@ -652,8 +659,10 @@ open_icon("abi64")
 until("abi64 finishes", lambda: "abi64 done" in everything()[start:], 60)
 out = everything()[start:]
 for line in ABI:
-    if line not in out:
+    if not (re.search(line[3:], out) if line.startswith("re:") else line in out):
         fail(f"abi64 did not print {line!r}")
+for found in re.finditer(r"abi64: (a thread spinning|fork while|another app's fsync).*", out):
+    print(f"AArch64 SMP: {found.group(0)}", file=sys.stderr)
 until("abi64 exits", lambda: "exited with status 0" in everything()[start:], 15)
 print("AArch64 layer: signals (handler, siginfo, a fault's handler) and posix_spawn in a 64-bit program: ok", file=sys.stderr)
 layouts = []

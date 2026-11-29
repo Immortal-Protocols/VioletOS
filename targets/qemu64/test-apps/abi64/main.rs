@@ -8,8 +8,13 @@
 //! AArch64 kernel gives only to the timekeeper: kernel/sel4/aarch64
 //! ellis-timer.patch): a read and two writes must each trap (SIGILL, skipped
 //! by its handler), and a sleep afterwards must still end on time.
+//! On more than one core: a thread spinning in user code takes a signal sent
+//! to it, fork copies while another thread writes as from one instant, and
+//! another app's fsync does not hold this app's calls.
+use std::os::unix::thread::{JoinHandleExt, RawPthread};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// musl's struct sigaction on AArch64.
 #[repr(C)]
@@ -26,6 +31,10 @@ extern "C" {
     fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
     fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> usize;
     fn mprotect(addr: usize, len: usize, prot: i32) -> i32;
+    fn pthread_kill(t: RawPthread, sig: i32) -> i32;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn _exit(code: i32) -> !;
 }
 static HITS: AtomicU64 = AtomicU64::new(0);
 static INFO: AtomicU64 = AtomicU64::new(0);
@@ -59,6 +68,17 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("child") {
         println!("from the child");
         std::process::exit(7);
+    }
+    // Another process with 192 KiB for /data (within its quota, a quarter
+    // of the test volume): whether its fsync worked and how long it took, in µs.
+    if std::env::args().nth(1).as_deref() == Some("syncer") {
+        use std::io::Write;
+        let mut f = std::fs::File::create("/data/abi64.sync").expect("create");
+        f.write_all(&vec![0x5a; 192 * 1024]).expect("write");
+        let start = Instant::now();
+        let synced = f.sync_all();
+        println!("{} {} {:?}", synced.is_ok(), start.elapsed().as_micros(), synced.err());
+        std::process::exit(0);
     }
     unsafe {
         signal(10, on_usr1 as *const () as usize);
@@ -107,5 +127,105 @@ fn main() {
     });
     let back = std::fs::read("/data/abi64").ok();
     println!("abi64: /data marker kept {} read back {}", kept.is_ok(), back.as_deref() == Some(&marker[..]));
+    spinner();
+    fork_while_writing();
+    sync_beside();
     println!("abi64 done");
+}
+
+/// A thread that never makes a system call takes a signal sent to it: the
+/// Open Runtime stops it on its core and runs the handler (syscall.rs
+/// `preempt`), as Linux does, rather than waiting for its next call.
+fn spinner() {
+    let before = HITS.load(Ordering::SeqCst);
+    let t = std::thread::spawn(move || {
+        while HITS.load(Ordering::SeqCst) == before {
+            std::hint::spin_loop();
+        }
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    unsafe { pthread_kill(t.as_pthread_t(), 10) };
+    let start = Instant::now();
+    while !t.is_finished() && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let took = start.elapsed().as_millis();
+    println!("abi64: a thread spinning in user code took its signal {} ({} ms)", t.is_finished(), took);
+}
+
+/// fork while another thread writes two words a megabyte apart, the first
+/// then the second: in every child the second is the first or one behind.
+/// A copy taken while the writer ran would show them from different moments.
+fn fork_while_writing() {
+    const SPAN: usize = 4 << 20;
+    let region = unsafe { mmap(0, SPAN, 3, 0x22, -1, 0) };
+    // Every page resident, so the copy takes a while between the two words.
+    for at in (0..SPAN).step_by(4096) {
+        unsafe { std::ptr::write_volatile((region + at) as *mut u8, 1) };
+    }
+    let (a, b) = (region as u64, (region + (SPAN - 4096)) as u64);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    let writer = std::thread::spawn(move || {
+        let (a, b) = (a as *mut u64, b as *mut u64);
+        let mut n = 0u64;
+        while !STOP.load(Ordering::Relaxed) {
+            n += 1;
+            unsafe {
+                std::ptr::write_volatile(a, n);
+                std::ptr::write_volatile(b, n);
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    let mut same = 0;
+    for _ in 0..5 {
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            let (x, y) = unsafe { (std::ptr::read_volatile(a as *const u64), std::ptr::read_volatile(b as *const u64)) };
+            unsafe { _exit(if x == y || x == y + 1 { 0 } else { 1 }) };
+        }
+        let mut status = -1;
+        if pid > 0 && unsafe { waitpid(pid, &mut status, 0) } == pid && status == 0 {
+            same += 1;
+        }
+    }
+    STOP.store(true, Ordering::Relaxed);
+    let _ = writer.join();
+    println!("abi64: fork while another thread writes: {} of 5 children saw one instant", same);
+}
+
+/// Another app's fsync is with Storage: this app's calls are answered
+/// meanwhile, not after it (data.rs `fsync`, Wait::Sync).
+fn sync_beside() {
+    let _ = std::fs::write("/tmp/abi64-probe", b"x");
+    let child = Command::new("/apps/abi64").arg("syncer").stdout(Stdio::piped()).spawn();
+    let start = Instant::now();
+    let mut slowest = Duration::ZERO;
+    // Calls one after the other from before its fsync until it has ended.
+    let out = match child {
+        Ok(mut c) => {
+            loop {
+                // Both calls of a round are timed: either may be the one held.
+                let t = Instant::now();
+                let ended = c.try_wait().ok().flatten().is_some();
+                let _ = std::fs::metadata("/tmp/abi64-probe");
+                slowest = slowest.max(t.elapsed());
+                if ended || start.elapsed() > Duration::from_secs(20) {
+                    break;
+                }
+            }
+            c.wait_with_output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+        }
+        Err(_) => String::new(),
+    };
+    let mut words = out.split_whitespace();
+    let synced = words.next() == Some("true");
+    let took_us: u128 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    let slowest_us = slowest.as_micros();
+    // Its fsync took long enough to tell, and no call of this app waited half of it.
+    let ok = synced && took_us >= 20_000 && slowest_us * 2 < took_us;
+    println!("abi64: another app's fsync took {} ms, this app's slowest call {} ms meanwhile: answered beside it {}", took_us / 1000, slowest_us / 1000, ok);
+    if !synced {
+        println!("abi64: the other app's fsync said {:?}", out);
+    }
 }

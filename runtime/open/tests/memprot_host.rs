@@ -13,7 +13,7 @@ extern crate alloc;
 mod vma;
 #[path = "../entropy.rs"]
 mod entropy;
-#[path = "../../../system/supervisor/procmgr.rs"]
+#[path = "../../../system/procmgr/procmgr.rs"]
 mod procmgr;
 // The signal gate's words, which procmgr writes into the trampoline page.
 #[path = "../signal.rs"]
@@ -1369,7 +1369,7 @@ fn the_trampoline_page_holds_the_signal_gate() {
     w.no_app_bytes_in_executable_pages();
 }
 
-// ---- the frame ledger (system/supervisor/frames.rs): one address space per pool page ----
+// ---- the frame ledger (system/procmgr/frames.rs): one address space per pool page ----
 
 /// How many app mappings the stand-in hardware has of pool page `index`.
 fn mappings_of(index: u32) -> usize {

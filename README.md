@@ -94,6 +94,7 @@ Each component is a package in the [catalog](image/catalog/components.json); its
 | 24 | [Open Runtime](runtime/open/README.md) | Runs Linux ARM programs from `/apps`. |
 | 25 | [Camera](services/camera/README.md) | The rear camera's sensor, receiver and frames, for open apps' `/dev/violet/camera` (no app uses it now). |
 | 26 | [Sentinel](system/sentinel/README.md) | Decides the Open Runtime's capability policy and paths, keeps the user's consent answers (sealed on disk) and runs the Shield's on-device scorer, in its own address space. The Open Runtime asks it and refuses without a clear yes; it does not constrain a compromised Open Runtime, which supplies every input. |
+| 27 | [Process manager](system/procmgr/README.md) | Every open app's memory: the app pool's pages, the apps' page directories, CNodes, threads and kernel memory, the frame ledger and the ELF loader. The Open Runtime asks it to map a fault, copy into or out of an app (checked against that app's own regions), load a program or fork; it holds none of those capabilities and sees no app page but the screen surfaces it shares. |
 
 Slot 23 is reserved for a Bluetooth service. Today Radio carries the controller's HCI on the handset, since the controller shares the connectivity chip and its BTIF port with Wi-Fi ([bring-up notes](targets/moto-g-pure/bluetooth-bringup.md)), and the [Bluetooth host](services/bluetooth/README.md) (L2CAP, LE Secure Connections pairing and bonds, GATT, HID over GATT, `/dev/violet/bluetooth`) runs in the Open Runtime beside the HCI multiplexer; its README says why it is not in slot 23 yet.
 
@@ -110,6 +111,7 @@ Slot 23 is reserved for a Bluetooth service. Today Radio carries the controller'
 | Bluetooth LE | — (no controller) | While Wi-Fi is joined: the [Bluetooth host](services/bluetooth/README.md) for apps (`/dev/violet/bluetooth`: scan, connect, GATT client and server) and Settings › Bluetooth (pair on the trusted UI, forget); pairing with a Mac, an encrypted GATT read and the bond across a restart checked on the phone; BLE keyboards and mice host-tested only. Raw HCI (`/dev/violet/hci`) for the image's apps: [bitchat](apps/open/bitchat/README.md) chats with the iOS app. Classic audio (A2DP, HFP) host-tested only |
 | Camera | A synthetic sensor (colour bars) | Rear Hi-1336 at 1280 × 720, 30 frames per second (the service; no app ships for it now) |
 | Open apps | Rust, C, Go and Python, with screen, touch, audio and TCP | Rust, C, Go and Python; PCM audio; TCP over Wi-Fi |
+| Cores | Four (AArch64; the apps on cores 1-3) | One: all eight power on from the loader, but their drop to EL1 does not complete yet ([SMP](targets/moto-g-pure/README.md#smp)) |
 
 On the handset, apps are started from Home by touch, or from the Mac over USB (for example `build/moto-package open-run=/apps/hello` and `build/moto-package open-log`).
 
@@ -126,7 +128,8 @@ runtime/              Runtime: protocol.rs (wire format and keys), process.rs, l
   arch/               What differs between AArch32 and AArch64 (the qemu64 bootstrap task and the Open Runtime's AArch64 calls)
 services/             One folder per service: touch, display, storage, radio, power, audio, camera, usb-diagnostics
 system/
-  supervisor/         The first task (supervisor.c) and the open apps' process manager (procmgr.rs)
+  supervisor/         The first task (supervisor.c)
+  procmgr/            The process manager (component 27): open apps' memory, the frame ledger, the ELF loader
   compositor/         Who owns which rows and touches, damage, software blits, the frame budget, the trusted UI (run by Display)
   package-manager/    Catalog transactions on the device and manage.py on the Mac
 image/                Component catalog and the package format and builder
@@ -157,7 +160,7 @@ Code that differs between QEMU and the handset lives under `targets/` behind a c
 | Home, Settings or another app's screen | Its folder under [apps/open](apps/open); the shared look (paper, icons, buttons) is [paper.rs](apps/lib/violet/src/paper.rs). `HOME_PREVIEW=out.raw cargo test -p home` and `SETTINGS_PREVIEW=dir cargo test -p settings` draw previews on the Mac. | Moto and QEMU |
 | What built-in apps can ask for | [protocol.rs](runtime/protocol.rs) defines the keys; [process.rs](runtime/process.rs) decides who may use them and routes them. | Moto and QEMU |
 | Which Linux calls open apps get | [syscall.rs](runtime/open/syscall.rs), with [sockets.rs](runtime/open/sockets.rs), [device.rs](runtime/open/device.rs) for `/dev/violet` and the app list, and [fs.rs](runtime/open/fs.rs) for files. | Moto and QEMU |
-| How open apps are loaded and paged | [procmgr.rs](system/supervisor/procmgr.rs) and [pool.rs](runtime/open/pool.rs). | Moto and QEMU |
+| How open apps are loaded and paged | The [process manager](system/procmgr/README.md): [procmgr.rs](system/procmgr/procmgr.rs), [server.rs](system/procmgr/server.rs) and [pool.rs](runtime/open/pool.rs); the Open Runtime's side is [memory.rs](runtime/open/memory.rs). | Moto and QEMU |
 | What goes into `/apps` | [build_initfs.py](tools/build_initfs.py); Python itself comes from [build_python.py](tools/build_python.py). | Build host |
 | Which process gets which device, memory or endpoint | [supervisor.c](system/supervisor/supervisor.c) and [platform.h](platform/sel4/include/platform.h). | Moto and QEMU |
 | How a touch becomes a tap | [touch.rs](services/touch/touch.rs) and [spi.rs](services/touch/spi.rs); [spi_mmio.c](targets/moto-g-pure/spi_mmio.c) accesses real registers, [fixture.c](targets/qemu/fixture.c) models them, and [events.c](services/touch/events.c) carries events to Runtime. | Shared driver, one backend per target |
@@ -224,7 +227,7 @@ The [handset README](targets/moto-g-pure/README.md) records the bring-up and eac
 | `make test-ci` | The two QEMU tests CI runs, on the AArch64 image `test-system` built. |
 | `make test-system32` | The 32-bit end-to-end test: one image, two boots, for what needs the real kernel, MMU, boot path or the real system call dispatch; it rebuilds the normal 32-bit image afterwards. |
 
-The target is the whole loop in under 10 minutes. `make test-local` as one command took 292 s (4 min 52 s) on November 28, 2026, on an Apple Silicon Mac with the images already built once (the builds are incremental).
+The target is the whole loop in under 10 minutes. `make test-local` as one command took 292 s (4 min 52 s) on November 28, 2026, on an Apple Silicon Mac with the images already built once (the builds are incremental), with the AArch64 system on four QEMU cores and other agents' builds running beside it (261 s before, on one core and an idle Mac).
 
 **Write a host integration test, not a QEMU suite.** A new QEMU suite builds its own image and boots it, serially, and eleven of them had grown to about 15 minutes. A test in `tests/integration` builds its own phone in memory, runs in milliseconds beside the others and runs in CI. Use QEMU only for what a host cannot show (real page tables, real signal delivery, the boot path), and add it to [test_system.py](targets/qemu/test_system.py) within its two boots. [docs/test-map.md](docs/test-map.md) lists where every assertion of the old suites went, including the few that were dropped and why.
 

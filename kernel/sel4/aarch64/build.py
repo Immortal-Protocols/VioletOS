@@ -117,7 +117,7 @@ def prepare(src, base=None):
     `base`: the handset's base device tree (handset_tree); QEMU's otherwise."""
     plat = src / "src/plat/ellis"
     plat.mkdir(exist_ok=True)
-    subprocess.run([sys.executable, BOARD / "gic-single-core.py", src], check=True)
+    subprocess.run([sys.executable, BOARD / "gic-single-core.py", src], check=True, env={**os.environ, **GIC_FRAMES})
     parent = _module("violet_kernel_build", HERE.parent / "build.py")
     parent.update(plat / "config.cmake", (HERE / "config.cmake").read_bytes())
     for name in ("kernel-overlay.dts", "moto-radio-memory.dts"):
@@ -164,8 +164,14 @@ def enforce_tree(src, archive, derived=None):
     manifest = load()
     if hashlib.sha256(archive.read_bytes()).hexdigest() != manifest["upstream"]["sha256"]:
         sys.exit(f"{archive} is not the upstream archive kernel/sel4/aarch64/delta.json pins")
-    errors = source_errors(manifest) + delta.tree_errors(
-        manifest, delta.archive_hashes(archive), delta.tree_hashes(src), delta.expected_hashes(manifest, archive, derived=derived))
+    saved = os.environ.copy()
+    os.environ.update(GIC_FRAMES)
+    try:
+        expected = delta.expected_hashes(manifest, archive, derived=derived)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+    errors = source_errors(manifest) + delta.tree_errors(manifest, delta.archive_hashes(archive), delta.tree_hashes(src), expected)
     if errors:
         sys.exit("Kernel delta check failed (kernel/sel4/aarch64/delta.json):\n  " + "\n  ".join(errors)
                  + f"\n  (a stale tree? delete {src} and build again)")
@@ -186,6 +192,22 @@ def enforce_configuration(cache_text, archive):
     errors = configuration_errors(cache_text, verified_settings(archive))
     if errors:
         sys.exit("Kernel delta check failed (kernel/sel4/aarch64/delta.json):\n  " + "\n  ".join(errors))
+
+
+def cores(target):
+    """The cores the kernel is built for (KernelMaxNumNodes): the board's
+    (targets/board: QEMU's 4; the handset's 1 until its secondaries reach
+    EL1, targets/moto-g-pure/README.md "SMP"), or VIOLET_CORES. The loader
+    or entry stub starts exactly these: the kernel's boot core waits for
+    every one of them."""
+    sys.path.insert(0, str(ROOT / "targets/board"))
+    import board as boards
+    return os.environ.get("VIOLET_CORES") or str(boards.load("xt2163dl" if target == "moto" else "qemu64")["cores"])
+
+
+# One 128 KiB GICv3 redistributor frame for each of up to eight cores
+# (platform/sel4/board/gic-single-core.py; the 32-bit kernel maps four).
+GIC_FRAMES = {"VIOLET_GIC_FRAMES": "0x100000"}
 
 
 def build(out, target="qemu", stock=None):
@@ -223,7 +245,8 @@ def build(out, target="qemu", stock=None):
             # not exported to every thread (any app could cancel or move
             # another's wake-up): ellis-timer.patch gives it to flagged threads only.
             "-DKernelArmExportVCNTUser=ON", "-DKernelArmExportPTMRUser=OFF",
-            "-DKernelMaxNumNodes=1",
+            # SMP: every core of the board (cores()); the loader starts them.
+            "-DKernelMaxNumNodes=" + cores(target),
             # The VioletOS supervisor maps every device window in 4 KiB or
             # 2 MiB frames (AArch64 has no 64 KiB or 1 MiB pages), about 6000
             # capabilities on QEMU: a 2^16-slot root CNode (2 MiB) holds them.

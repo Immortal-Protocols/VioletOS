@@ -3,7 +3,7 @@
   "title": "QEMU virt, AArch64 kernel (bring-up)",
   "arch": "aarch64",
   "cpu": "cortex-a53",
-  "cores": 1,
+  "cores": 4,
   "kernel": {
     "platform": "ellis",
     "build": "kernel/sel4/aarch64/build.py",

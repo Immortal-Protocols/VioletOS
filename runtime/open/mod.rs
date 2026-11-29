@@ -52,8 +52,12 @@ pub mod lifecycle;
 pub mod vma;
 pub mod signal;
 pub mod entropy;
-#[path = "../../system/supervisor/procmgr.rs"]
-pub mod procmgr;
+/// App memory is the process manager's (component 27, system/procmgr):
+/// memory.rs asks it, under the names procmgr.rs gave the same calls.
+#[path = "memory.rs"]
+pub mod memory;
+pub mod elf;
+pub use memory as procmgr;
 pub mod syscall;
 pub mod sys;
 pub mod wifi;
@@ -71,7 +75,8 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use policy::{Action, AppId};
 use shield::{EventKind, ShieldPolicy, TelemetryEvent};
-use pool::{Kernel, Pool};
+use memory::Pool;
+use pool::Kernel;
 use procmgr::Space;
 use sys::Object;
 
@@ -85,7 +90,7 @@ pub const MAX_APPS: usize = 12;
 const PER_APP_PAGES: usize = 2 * device::BUFFER_BYTES / sys::PAGE + 2 * sys::MIB_PAGES;
 /// The Home app: started at boot and shown whenever no other app is in front.
 pub const HOME_APP: &str = "/apps/home";
-const APP_KERNEL_BITS: u32 = 19; // 512 KiB of kernel objects per app
+
 const APP_CNODE_BITS: u32 = 8;
 /// Pages of the pool kept for the runtime's own heap.
 const HEAP_PAGES: usize = sys::HEAP_PAGES; // 48 MiB: the runtime, pushed apps and file data (pages.rs)
@@ -151,6 +156,10 @@ pub enum Wait {
     /// A call that finished while its app was frozen (lifecycle or Shield):
     /// answered with `result` once the app runs again (`wake`).
     Held { result: i32 },
+    /// fsync, fdatasync or sync: until the write-back has its scope on the
+    /// volume and committed (data.rs `fsync`), which the loop carries on
+    /// between other calls.
+    Sync { id: u32 },
     /// A present waiting for the panel to scan past its rows (scanout.rs);
     /// answers the write with `result`.
     Present { result: i32 },
@@ -329,20 +338,22 @@ fn badge(app: usize, thread: usize) -> u32 {
 impl Runtime {
     fn new() -> Result<Runtime, i32> {
         let mut k = Kernel::new();
-        // Each step fails cleanly if the supervisor could not provide its part.
-        sys::retype(sys::SLOT_KERNEL, Object::Endpoint, 0, sys::SLOT_FAULT_EP).map_err(|e| { log!("no kernel memory"); e })?;
-        let (mut pool, _) = Pool::new(&mut k, HEAP_PAGES).map_err(|e| { log!("no app memory pool"); e })?;
-        // 64 KiB for Reply objects first, then as many 512 KiB app slices as
-        // kernel memory holds, up to the table: the supervisor's 8 MiB (4 MiB
-        // on an older one) less the pool's page tables.
+        // The process manager holds the pool, the apps' page directories and
+        // kernel memory (system/procmgr). Its first answer maps this
+        // process's heap (the pool's first pages, at POOL_VA) and says how
+        // many app slots its kernel memory holds; app slots are named by
+        // number from here on (`untypeds`). The fault endpoint app threads
+        // report to is the supervisor's, in SLOT_FAULT_EP.
+        let boot = memory::boot().map_err(|e| { log!("no process manager (error {})", e); e })?;
+        unsafe { heap::HEAP.add(sys::POOL_VA, boot.heap_pages * sys::PAGE) };
+        let mut pool = Pool { total: boot.total, app_pages: boot.app_pages };
+        log!("memory: the process manager holds the pool ({} MiB for apps, {} app slots); this process sees its heap and the screen surfaces only", boot.app_pages / sys::MIB_PAGES, boot.slots);
+        // 64 KiB of this process's own kernel memory for Reply objects (MCS).
         k.replies = k.object(sys::SLOT_KERNEL, Object::Untyped, 16).unwrap_or(0);
-        let mut untypeds = Vec::new();
-        while untypeds.len() < MAX_APPS {
-            match k.object(sys::SLOT_KERNEL, Object::Untyped, APP_KERNEL_BITS) {
-                Ok(u) => untypeds.push(u),
-                Err(e) if untypeds.is_empty() => return Err(e),
-                Err(_) => break,
-            }
+        let untypeds: Vec<u32> = (0..boot.slots.min(MAX_APPS) as u32).collect();
+        if untypeds.is_empty() {
+            log!("no kernel memory for apps");
+            return Err(-1);
         }
         let mut image: &'static [u8] =
             unsafe { core::slice::from_raw_parts(sys::INITFS as *const u8, sys::INITFS_BYTES) };
@@ -351,7 +362,11 @@ impl Runtime {
             let packed_len = u32::from_le_bytes(image[4..8].try_into().unwrap()) as usize;
             let packed = &image[8..(8 + packed_len).min(image.len())];
             let size = inflate::gzip_size(packed).unwrap_or(0);
-            let base = pool.take_top((size + sys::PAGE - 1) / sys::PAGE);
+            let pages = (size + sys::PAGE - 1) / sys::PAGE;
+            let base = memory::image(pages);
+            if base.is_some() {
+                pool.app_pages -= pages;
+            }
             let Some(base) = base else {
                 log!("no room to unpack the {} byte file system image", size);
                 return Err(-1);
@@ -369,9 +384,9 @@ impl Runtime {
                 }
             }
         }
-        // The pages apps may map (system/supervisor/frames.rs): the pool less
-        // the heap below and the unpacked image above. Until this, none.
-        procmgr::ledger().limit(HEAP_PAGES as u32, (HEAP_PAGES + pool.app_pages) as u32);
+        // The pages apps may map (system/procmgr/frames.rs): the pool less
+        // the heaps below and the unpacked image above. Until this, none.
+        memory::seal();
         let mut fs = fs::Fs::new(image);
         // The volume is encrypted (services/storage/mount.rs): its key first.
         // A passcode locks the phone before anything is shown, and /data and
@@ -475,6 +490,7 @@ impl Runtime {
     pub fn launch(&mut self, path: &str, args: &[String], caller: Option<usize>) -> Result<usize, String> {
         // Loading a program can take a while; Audio and Radio keep running.
         let _lowered = sys::Lowered::new();
+        let began = sys::now_ns();
         let st = self.fs.stat(path).ok_or_else(|| alloc::format!("{} not found", path))?;
         let mut program = String::from(path);
         let mut argv: Vec<String> = Vec::new();
@@ -531,15 +547,10 @@ impl Runtime {
         let layout = procmgr::Layout::native_random(&drawn[16..]);
         let untyped = self.untypeds[index];
         let k = &mut self.k;
+        // A new address space with its CNode, one app's share of the pool at
+        // most (the process manager's `Space::cap`).
         let mut space = Space::new(k, untyped).map_err(|e| alloc::format!("address space: {}", e))?;
-        space.cap = self.pool.app_cap(); // one app's share of the pool (pool.rs)
-        let cnode = match space.object(k, Object::CNode, APP_CNODE_BITS) {
-            Ok(c) => c,
-            Err(e) => {
-                self.release_objects(index, core::mem::take(&mut space.object_slots));
-                return Err(alloc::format!("cnode: {}", e));
-            }
-        };
+        let cnode = 0;
         let name = String::from(path.rsplit('/').next().unwrap_or(path));
         let cwd = String::from(match path.rfind('/') {
             Some(0) | None => "/",
@@ -621,7 +632,7 @@ impl Runtime {
             self.reap(index);
             return Err(alloc::format!("thread: {}", e));
         }
-        log!("started {} as pid {} ({} KiB free)", program, pid, self.pool.available() * sys::PAGE_KIB);
+        log!("started {} as pid {} in {} ms ({} KiB free)", program, pid, (sys::now_ns() - began) / 1_000_000, self.pool.available() * sys::PAGE_KIB);
         let app_name = self.apps[index].as_ref().unwrap().name.clone();
         self.sentinel.note_exec(pid, &app_name, &digest);
         let _ = measured;
@@ -671,15 +682,11 @@ impl Runtime {
             sys::tcb_write(tcb, true, &regs)?;
             return Ok(slot);
         }
-        let tcb = app.space.object(k, Object::Tcb, 0)?;
-        let ep_slot = slot as u32 + 1;
-        sys::mint_into(app.cnode, ep_slot, APP_CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot))?;
-        sys::tcb_configure(tcb, ep_slot, app.cnode, APP_CNODE_BITS, app.space.pd)?;
-        // MCS: its own scheduling context, from the app's kernel memory, and
-        // the fault endpoint named in this CSpace.
-        let mut sc = 0;
+        // The process manager makes the thread in the app's kernel memory,
+        // its fault endpoint badged in the app's CNode, and gives this
+        // process a copy (MCS: and of its scheduling context).
+        let (tcb, sc) = app.space.thread(k, slot, badge(index, slot), sys::mcs())?;
         if sys::mcs() {
-            sc = app.space.object(k, Object::SchedContext, sys::SCHED_CONTEXT_BITS)?;
             let fault = k.slot();
             sys::mint_into(sys::SLOT_CNODE, fault, sys::CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot))?;
             let tier = if self.tiered == Some(index) { sys::tier_foreground() } else { sys::tier_background(index) };
@@ -738,10 +745,7 @@ impl Runtime {
             t.sig = signal::Thread::new(0);
             tcb
         } else {
-            let tcb = app.space.object(k, Object::Tcb, 0)?;
-            let ep_slot = slot as u32 + 1;
-            sys::mint_into(app.cnode, ep_slot, APP_CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot))?;
-            sys::tcb_configure(tcb, ep_slot, app.cnode, APP_CNODE_BITS, app.space.pd)?;
+            let (tcb, _) = app.space.thread(k, slot, badge(index, slot), false)?;
             // (The AArch64 kernel is built without MCS: kernel/sel4/aarch64.)
             if sys::cores() > 1 {
                 sys::tcb_schedule(tcb, 0, 0, tier)?;
@@ -769,8 +773,10 @@ impl Runtime {
     }
 
     fn release_objects(&mut self, index: usize, slots: Vec<u32>) {
-        // Revoking the app's kernel memory deletes every object made from it.
-        sys::revoke(self.untypeds[index]);
+        // The process manager revokes the app's kernel memory, which deletes
+        // every object made from it (this process's copies of its threads
+        // too), and takes back its pages and screen surface.
+        memory::drop_slot(index);
         for slot in slots {
             self.k.release(slot);
         }
@@ -808,12 +814,8 @@ impl Runtime {
         // back each page costs no page-table walk or TLB flush of its own.
         self.release_objects(index, core::mem::take(&mut app.space.object_slots));
         app.space.destroy(&mut self.k, &mut self.pool);
-        // Screen pages only now, when no mapping holds them (frames.rs).
-        if let Some(surface) = app.surface.take() {
-            for p in surface.pages {
-                self.pool.give_back(p);
-            }
-        }
+        // (Its screen pages went back with the slot: release_objects.)
+        app.surface = None;
         log!("{} (pid {}) exited with status {}", app.name, app.pid, app.exit_code.unwrap_or(-1));
         if self.home == Some(index) {
             self.home = None;
@@ -972,6 +974,7 @@ impl Runtime {
                         Wait::Present { result } | Wait::Held { result } => result,
                         Wait::Vsync { .. } => 0,
                         Wait::Signal => syscall::EAGAIN,
+                        Wait::Sync { .. } => syscall::EIO,
                     };
                     self.wake(index, slot, result);
                 }
@@ -1183,8 +1186,10 @@ impl Runtime {
     fn usb_installs(&mut self) {}
 
     fn poll_runtime(&mut self) {
-        let t0 = sys::now_ns();
+        let w = sys::now_ns();
         data::flush(&mut self.fs);
+        let t0 = sys::now_ns();
+        self.stats.step(3, t0.wrapping_sub(w));
         self.wifi.tick(&self.fs, t0, timesync::wall_ns(t0) / 1_000_000_000);
         // Bluetooth sharing (hci.rs): its own clean-up after an app closed.
         hci::tick();
@@ -1457,9 +1462,9 @@ impl Runtime {
                     c.1 = 0;
                 }
                 log!(
-                    "stats: {} loops/s, asleep {}%, {} faults/s [{}], slowest poll {} us (flush {} focus {} touch {}), slowest pass {} us, {} threads ({} waiting), heap {} free blocks {} KiB",
+                    "stats: {} loops/s, asleep {}%, {} faults/s [{}], slowest poll {} us (ticks {} focus {} touch {} write-back {}), slowest pass {} us, {} threads ({} waiting), heap {} free blocks {} KiB",
                     self.stats.loops / secs, self.stats.slept_ns / 10_000_000 / secs, self.stats.faults / secs, top.trim_end(), self.stats.slowest_poll / 1000,
-                    self.stats.slowest_step[0] / 1000, self.stats.slowest_step[1] / 1000, self.stats.slowest_step[2] / 1000,
+                    self.stats.slowest_step[0] / 1000, self.stats.slowest_step[1] / 1000, self.stats.slowest_step[2] / 1000, self.stats.slowest_step[3] / 1000,
                     self.stats.slowest_pass / 1000, threads, waiting, blocks, free / 1024
                 );
                 self.stats = Stats { since: now, ..Stats::default() };
@@ -1495,6 +1500,20 @@ impl Runtime {
             // Before the waiters: an app back in front runs again this pass.
             self.lifecycle_tick(now);
             net::linger_tick(now);
+            // The write-back's request with Storage: heard as soon as it is
+            // answered, so the next piece goes (data.rs), between app calls.
+            if data::waiting() || data::wanted() {
+                let t = sys::now_ns();
+                data::flush(&mut self.fs);
+                self.stats.step(3, sys::now_ns().wrapping_sub(t));
+                // Runtime's Storage lane makes the request below this loop's
+                // priority: while apps keep the loop busy it steps aside once
+                // a pass, or the lane (and the sync waiting on it) would
+                // wait for the next relief (cores.rs RELIEF_NS).
+                if handled > 0 && data::waiting() {
+                    sys::relieve();
+                }
+            }
             self.check_waiters();
             if now.wrapping_sub(self.last_sentinel) >= 100_000_000 {
                 self.last_sentinel = now;
@@ -1568,7 +1587,7 @@ impl Runtime {
                     wake = wake.min(d);
                 }
                 match w {
-                    Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } => {}
+                    Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } => {}
                     Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
                     w if !polled(app, w) => {}
                     _ => wake = wake.min(now + 2_000_000),
@@ -1577,6 +1596,11 @@ impl Runtime {
         }
         if let Some(t) = self.signal_wake(now) {
             wake = wake.min(t); // signal timers (syscall.rs)
+        }
+        if data::wanted() {
+            wake = wake.min(now + 100_000); // a sync waits on the write-back's passes
+        } else if data::waiting() {
+            wake = wake.min(now + 1_000_000); // Storage's answer to the write-back
         }
         wake.min(now + 50_000_000)
     }
@@ -1831,7 +1855,7 @@ impl Runtime {
         let mut out = alloc::format!(
             "free={} total={} apps_pool={} heap_free={} heap={} apps={}/{} refused={}",
             self.pool.available() * sys::PAGE_KIB, self.pool.total * sys::PAGE_KIB, self.pool.app_pages * sys::PAGE_KIB, heap_free / 1024,
-            heap::HEAP.total() / 1024, running, self.app_limit, self.pool.refused
+            heap::HEAP.total() / 1024, running, self.app_limit, self.pool.refused()
         );
         for (i, a) in self.apps.iter().enumerate() {
             let Some(a) = a.as_ref().filter(|_| only.map_or(true, |o| o == i)) else { continue };
@@ -1852,8 +1876,10 @@ pub struct Stats {
     since: u64,
     /// The busiest system calls: (number, count).
     calls: Vec<(u32, u32)>,
-    /// The slowest step of a Runtime poll: flush, focus, touch.
-    slowest_step: [u64; 3],
+    /// The slowest step of a Runtime poll: its ticks (Wi-Fi, Bluetooth,
+    /// network time, USB requests: a program USB starts is loaded here),
+    /// focus, touch; and the slowest write-back pass (data.rs `flush`).
+    slowest_step: [u64; 4],
     loops: u64,
     faults: u64,
     slowest_poll: u64,
@@ -1876,11 +1902,11 @@ impl Stats {
     }
 }
 
-/// Enough heap to report a failed start before the pool exists (the pool
-/// then adds HEAP_PAGES of its own; see pool.rs).
-/// 7.9 KiB: with the other statics, the package (code and zeroed data) must
-/// stay within its 0x80000-byte window.
-static mut BOOT_HEAP: [u64; 1008] = [0; 1008];
+/// Enough heap to report a failed start before the process manager has
+/// mapped this process's heap (memory::boot, HEAP_PAGES): 1 KiB, nothing
+/// else is allocated before it. Zeroed data counts in the package, and the
+/// 32-bit handset's catalog is full.
+static mut BOOT_HEAP: [u64; 128] = [0; 128];
 
 /// Recovery's view of the runtime (contain.rs `recover`).
 impl contain::Host for Runtime {
@@ -1898,7 +1924,7 @@ impl contain::Host for Runtime {
         self.reap(i);
     }
     fn revoke(&mut self, i: usize) {
-        sys::revoke(self.untypeds[i]);
+        memory::drop_slot(i);
     }
     fn home(&mut self) -> &mut Option<usize> {
         &mut self.home
@@ -1942,7 +1968,7 @@ pub fn run() -> ! {
         }
     }
     Log::init();
-    unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 1008 * 8) };
+    unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 128 * 8) };
     let mut rt = match Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
@@ -1967,12 +1993,14 @@ pub fn run() -> ! {
     } else {
         log!("no timer: polling at priority {}", sys::PRIORITY);
     }
-    log!(
-        "scheduling: {}, {} {}",
-        if sys::mcs() { "MCS budgets" } else { "static priorities" },
-        sys::cores(),
-        if sys::cores() > 1 { "cores (the app in front on core 1, others on 2-3)" } else { "core" }
-    );
+    // The cores online: the kernel's boot core waits for every core it is
+    // built for, so all of these started (kernel/sel4/aarch64 KernelMaxNumNodes).
+    let n = sys::cores();
+    match n {
+        1 => log!("scheduling: {}, 1 core", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
+        2 => log!("scheduling: {}, 2 cores online (the app in front on core 1, others share both)", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
+        _ => log!("scheduling: {}, {} cores online (this process and the services on core 0, the app in front on core 1, others on 2-{})", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n, n - 1),
+    }
     // On the heap for good, so a restart after a fault finds it (contain.rs).
     let rt = alloc::boxed::Box::leak(alloc::boxed::Box::new(rt));
     contain::STATE.settle(rt as *mut Runtime as usize);

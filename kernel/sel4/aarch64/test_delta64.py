@@ -109,7 +109,7 @@ class Manifest(unittest.TestCase):
             text = script.read_text()
             script.write_text(text.replace('"-DKernelDebugBuild=OFF"', '"-DKernelDebugBuild=ON"'))
             self.assertTrue(any("KernelDebugBuild" in e for e in build.source_errors(manifest, repo, script)))
-            script.write_text(text.replace('"-DKernelMaxNumNodes=1",', '"-DKernelMaxNumNodes=1", "-DKernelAllowSMCCalls=ON",'))
+            script.write_text(text.replace('"-DKernelArmHypervisorSupport=OFF",', '"-DKernelArmHypervisorSupport=OFF", "-DKernelAllowSMCCalls=ON",'))
             self.assertTrue(any("KernelAllowSMCCalls" in e for e in build.source_errors(manifest, repo, script)))
             script.write_text(text)
             wrong = copy.deepcopy(manifest)

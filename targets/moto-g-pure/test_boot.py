@@ -7,6 +7,7 @@ This exercises boot through app launch. Peripheral responses require a phone.
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import argparse
+import os
 import binascii
 import json
 import struct
@@ -53,12 +54,38 @@ def run_aarch64():
     spec.loader.exec_module(build64)
     with TemporaryDirectory() as tmp:
         out = Path(tmp)
-        build64.link_loader(moto64, out, qemu64 / "kernel/kernel.elf")
+        # The handset's supervisor and packages are built against its kernel's
+        # configuration, so QEMU's kernel must have as many cores (seL4's
+        # object sizes and SMP calls differ). make qemu-image builds QEMU's
+        # for its board (4); when the handset's count differs (1 by default:
+        # targets/moto-g-pure/README.md "SMP"), a QEMU kernel for that many is
+        # built here once, beside it, and the handset loader linked to it.
+        saved = json.loads((moto64 / "loader.json").read_text())["defines"]
+        cores = int(next((d.split("=")[1] for d in saved if d.startswith("-DVIOLET_CORES=")), "1"))
+        kernel = qemu64 / "kernel/kernel.elf"
+        if json.loads((qemu64 / "qemu64.json").read_text()).get("cores", 1) != cores:
+            kspec = importlib.util.spec_from_file_location("violet_kernel64", repo / "kernel/sel4/aarch64/build.py")
+            kbuild = importlib.util.module_from_spec(kspec)
+            kspec.loader.exec_module(kbuild)
+            before = os.environ.get("VIOLET_CORES")
+            os.environ["VIOLET_CORES"] = str(cores)
+            try:
+                kernel = kbuild.build(repo / f"build/sel4/qemu-aarch64-{cores}core") / "kernel.elf"
+            finally:
+                if before is None:
+                    del os.environ["VIOLET_CORES"]
+                else:
+                    os.environ["VIOLET_CORES"] = before
+        build64.link_loader(moto64, out, kernel, cores=cores)
         cc = Path(json.loads((moto64 / "loader.json").read_text())["cc"])
-        # The handset's firmware routes the virtual timer's PPI to nonsecure
-        # Group 1; QEMU's does not. Then x0 is the device tree, as LK passes it.
-        (out / "entry.S").write_text(".text\n.global _start\n_start:\n  ldr x9, =0x080b0080\n  mov w10, #0xffffffff\n"
-                                     "  str w10, [x9]\n  dsb sy\n  ldr x0, =0x47880000\n  ldr x9, =0x45000000\n  br x9\n.ltorg\n")
+        # The handset's firmware routes every core's private interrupts (the
+        # virtual timer's PPI, the SGIs the kernel's cores signal each other
+        # with) to nonsecure Group 1, as it powers the core on; QEMU's does
+        # not: each core's redistributor (128 KiB apart) is set here. Then x0
+        # is the device tree, as LK passes it.
+        groups = "".join(f"  ldr x9, ={0x080b0080 + n * 0x20000:#x}\n  str w10, [x9]\n" for n in range(cores))
+        (out / "entry.S").write_text(".text\n.global _start\n_start:\n  mov w10, #0xffffffff\n" + groups +
+                                     "  dsb sy\n  ldr x0, =0x47880000\n  ldr x9, =0x45000000\n  br x9\n.ltorg\n")
         subprocess.run([cc, "--target=aarch64-none-elf", "-c", out / "entry.S", "-o", out / "entry.o"], check=True)
         subprocess.run([cc.with_name("llvm-objcopy"), "-O", "binary", "-j", ".text", out / "entry.o", out / "entry.bin"], check=True)
         dts = (repo / "platform/sel4/board/qemu.dts").read_text()
@@ -69,7 +96,7 @@ def run_aarch64():
         symbols = subprocess.check_output([cc.with_name("llvm-nm"), moto64 / "root.elf"], text=True)
         def pa(name):
             return build64.ROOT_PA + int(next(l.split()[0] for l in symbols.splitlines() if l.endswith(" " + name)), 16) - 0x100000
-        cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a53", "-m", "3G",
+        cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a53", "-m", "3G", "-smp", str(cores),
                "-accel", "tcg", "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot",
                "-device", f"loader,file={out}/Image,addr=0x45000000,force-raw=on",
                "-device", f"loader,file={out}/handoff.dtb,addr=0x47880000,force-raw=on",
@@ -110,11 +137,15 @@ def run_aarch64():
             wait("the supervisor's four stages", lambda: word(pa("boot_stages")) == 15)
             el = word(0x43ffffd0)
             assert el == 0x454c0002, f"loader entry level word {el:#x}, not EL2"
+            # Every secondary core: PSCI CPU_ON answered 0 and it ran the loader's entry ("UP").
+            for n in range(1, cores):
+                assert word(0x43ffff80 + 4 * n) == 0, f"core {n}: CPU_ON answered {word(0x43ffff80 + 4 * n):#x}"
+                assert word(0x43ffff60 + 4 * n) == 0x5055, f"core {n} did not reach the loader's secondary entry"
             for x, y, color in [(0, 0, 0xff0c0a10), (160 * 3, 55 * 4, 0xff2b2a27)]:
                 wait(f"Home at ({x}, {y})", lambda: word(0x79450000 + 4 * (720 * y + x)) == color)
             wait("Radio's Wi-Fi memory IPC", lambda: word(pa("wifi_memory_checks")) > 0)
             assert word(pa("check_failed")) == 0, f"a supervisor check failed at line {word(pa('check_failed'))}"
-            print("AArch64 Moto loader entered at EL2, dropped to EL1 and started seL4; the supervisor wired every "
+            print(f"AArch64 Moto loader entered at EL2, started {cores} core{'s' if cores > 1 else ''}, dropped to EL1 and started seL4; the supervisor wired every "
                   "process and the Open Runtime presented Home; Radio's memory IPC reached the kernel extension.")
         finally:
             finish(guest)

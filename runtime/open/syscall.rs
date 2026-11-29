@@ -192,7 +192,7 @@ impl Runtime {
         let vfork_child = app.threads.get(slot).is_some_and(|t| t.sig.vfork.is_some());
         let outcome = match outcome {
             // A vfork child's descriptors are only its own while it calls: it may not wait on one.
-            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Futex { .. } | Wait::Signal | Wait::Frozen) => Done(EAGAIN),
+            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
             o => o,
         };
         match outcome {
@@ -520,6 +520,10 @@ impl Runtime {
                 if app.space.pinned(v[0], end) {
                     return Done(EINVAL);
                 }
+                // A split past the bound on an app's regions (vma.rs MAX_REGIONS).
+                if !app.space.room(v[0], end, 0) {
+                    return Done(ENOMEM);
+                }
                 app.space.remove(&mut self.k, &mut self.pool, v[0], end);
                 Done(0)
             }
@@ -536,6 +540,9 @@ impl Runtime {
                 // executable memory, and no data turned into code.
                 let Some(end) = round_up(v[1], 4096).and_then(|l| v[0].checked_add(l)) else { return Done(ENOMEM) };
                 let app = self.apps[i].as_mut().unwrap();
+                if !app.space.room(v[0], end, 0) {
+                    return Done(ENOMEM);
+                }
                 match app.space.protect(v[0], end, a[2] & 7) {
                     Ok(()) => Done(0),
                     Err(e) => Done(e),
@@ -917,11 +924,10 @@ impl Runtime {
                     let f = f.borrow();
                     match &f.kind { Kind::File { path } | Kind::Dir { path, .. } => Some(path.clone()), _ => return Done(0) }
                 };
-                let now = sys::now_ns();
-                match super::data::fsync(&mut self.fs, scope.as_deref(), i, now) {
-                    // Stored, but the app has used more than its share: answer late.
-                    (0, wait) if wait > 0 => Block(Wait::Sleep, Some(now + wait)),
-                    (r, _) => Done(r),
+                // The write-back carries it on while other calls are served (Wait::Sync).
+                match super::data::fsync(&mut self.fs, scope.as_deref(), i, sys::now_ns()) {
+                    super::data::Sync::Now(r) => Done(r),
+                    super::data::Sync::Later(id) => Block(Wait::Sync { id }, None),
                 }
             }
             373 | 15 | 94 | 333 | 325 | 95 | 207 | 212 | 269 | 348 | 412 | 143 | 352 => Done(0),
@@ -1580,6 +1586,10 @@ impl Runtime {
         if app.space.refuses(start, start + len, prot & 7) {
             return Done(EACCES);
         }
+        // No more regions than an app may have (vma.rs MAX_REGIONS).
+        if !app.space.room(start, start + len, 1) {
+            return Done(ENOMEM);
+        }
         if fixed {
             app.space.remove(&mut self.k, &mut self.pool, start, start + len);
         }
@@ -1805,6 +1815,18 @@ enum Via {
 
 /// Pages fork keeps free in the pool beyond the copy (4 MiB).
 const FORK_SPARE: usize = 64;
+
+/// Whether a running thread may be stopped for an asynchronous signal (a
+/// timer, kill, Go's preemption) rather than wait for its next call: the
+/// runtime's timer works and no MCS budget can run out under it. With one
+/// core nothing of an app runs while the runtime does. With more (AArch64
+/// only) a thread may be entering the kernel as it is suspended; seL4 then
+/// restarts it at its svc, which the handler returns to, so the call is
+/// made after it. An A32 or Thumb restart would not land on its svc, which
+/// is why 32-bit systems keep to one core.
+fn async_signals() -> bool {
+    !sys::mcs() && sys::timer_ready() && (sys::cores() == 1 || super::vma::WIDE)
+}
 
 fn ctx_of(r: &sys::Regs) -> signal::Context {
     signal::Context {
@@ -2236,7 +2258,7 @@ impl Runtime {
     /// connect under way, a vfork parent).
     fn interruptible(&self, i: usize, slot: usize, w: &Wait) -> bool {
         let vfork_parent = self.apps[i].as_ref().is_some_and(|a| matches!(a.threads[slot].sig.waiting, signal::WaitFor::Vfork { .. }));
-        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. })
+        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. })
     }
 
     /// Resume a stopped thread at `ctx`, through the handler of the next
@@ -2420,6 +2442,36 @@ impl Runtime {
         let app = self.apps[i].as_ref().unwrap();
         let (tcb, stubs) = (app.threads[slot].tcb, app.space.layout.stubs);
         sys::tcb_suspend(tcb);
+        // AArch64: its whole A64 context, and the handler through the A64
+        // gate (abi64.rs `deliver64`, which writes it and resumes the thread).
+        // Not inside the trampoline page (the gate, the fork helper, a
+        // thread's start): it takes the signal a moment later.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let regs = match sys::tcb_read_context(tcb) {
+                Ok(c) => super::abi64::regs_of(&c),
+                Err(_) => return sys::tcb_resume(tcb),
+            };
+            if regs.pc.wrapping_sub(stubs) < super::procmgr::WINDOW {
+                return sys::tcb_resume(tcb);
+            }
+            let Some(info) = self.next_handled(i, slot) else {
+                if self.apps[i].as_ref().is_some_and(|a| a.threads[slot].alive) {
+                    sys::tcb_resume(tcb);
+                }
+                return;
+            };
+            let app = self.apps[i].as_mut().unwrap();
+            let bit = signal::bit(info.signo);
+            if signal::take(&mut app.threads[slot].sig.pending, bit).is_none() {
+                signal::take(&mut app.sig.pending, bit);
+            }
+            if self.deliver64(i, slot, &regs, &info, None).is_none() {
+                self.terminate(i, slot, signal::SIGSEGV, true);
+            }
+            return;
+        }
+        #[allow(unreachable_code)]
         // Not on its way out of a trampoline either: a Thumb resume rewrites it.
         let regs = match sys::tcb_read(tcb) {
             Ok(r) if signal::async_ok(r.cpsr) && Va::from(r.pc).wrapping_sub(stubs) >= Va::from(signal::GATE_OFFSET) => r,
@@ -2437,9 +2489,9 @@ impl Runtime {
     /// The run loop's turn (mod.rs): timers that expired raise their
     /// signals, and threads with a signal take it. Running threads are only
     /// interrupted when `drained` (no fault waits in the queue, so none is
-    /// lost by suspending its thread), on one core, with the runtime above
-    /// every app (the timer works; no MCS budget to run out); otherwise they
-    /// take it at their next system call.
+    /// lost by suspending its thread) and the timer works with no MCS budget
+    /// to run out (`async_signals`); otherwise they take it at their next
+    /// system call.
     pub fn signal_pass(&mut self, drained: bool) {
         let now = sys::now_ns();
         for i in 0..super::MAX_APPS {
@@ -2456,7 +2508,7 @@ impl Runtime {
                 self.raise(i, slot, Info { signo: t.sig, code, a: t.id, b: t.overrun, c: t.value });
             }
         }
-        let preempt = drained && !sys::mcs() && sys::cores() == 1 && sys::timer_ready();
+        let preempt = drained && async_signals();
         for i in 0..super::MAX_APPS {
             let threads = match self.apps[i].as_ref() {
                 Some(app) if !self.held(i) => app.threads.len(),
@@ -2513,7 +2565,7 @@ impl Runtime {
     /// When the run loop must look again: the next timer, or soon if a
     /// running thread still has a signal to take.
     pub fn signal_wake(&self, now: u64) -> Option<u64> {
-        let preempt = !sys::mcs() && sys::cores() == 1 && sys::timer_ready();
+        let preempt = async_signals();
         let mut wake = u64::MAX;
         for (i, app) in self.apps.iter().enumerate() {
             let Some(app) = app else { continue };
@@ -2814,6 +2866,32 @@ impl Runtime {
 
     // ---- processes ----
 
+    /// The running threads of app `i` other than `slot`, suspended (with
+    /// more than one core only; see `fork`). A thread in a call is blocked
+    /// in it already; one that was entering the kernel when it was
+    /// suspended makes its call again when resumed (seL4 restarts it at its
+    /// svc), which only AArch64, the one system with more than one core,
+    /// relies on: an A32 or Thumb restart would not.
+    fn stop_siblings(&mut self, i: usize, slot: usize) -> Vec<usize> {
+        if sys::cores() == 1 {
+            return Vec::new();
+        }
+        let app = self.apps[i].as_ref().unwrap();
+        let stopped: Vec<usize> = (0..app.threads.len()).filter(|&s| s != slot && app.threads[s].alive && app.threads[s].reply.is_none()).collect();
+        for &s in &stopped {
+            sys::tcb_suspend(app.threads[s].tcb);
+        }
+        stopped
+    }
+    fn start_siblings(&mut self, i: usize, stopped: &[usize]) {
+        let Some(app) = self.apps[i].as_ref() else { return };
+        for &s in stopped {
+            if app.threads[s].alive {
+                sys::tcb_resume(app.threads[s].tcb);
+            }
+        }
+    }
+
     /// fork, and clone without CLONE_VM: a new app slot with a copy of the
     /// caller's memory (procmgr.rs `fork_into`), its descriptors (shared open
     /// files, as on Linux), signal actions and mask, and one thread: the
@@ -2881,10 +2959,17 @@ impl Runtime {
                 return Done(ENOMEM);
             }
         };
+        // With more than one core the caller's other threads would run on
+        // during the copy, and the child would get pages from different
+        // moments (a lock half taken, an allocator half updated): they are
+        // stopped for it, as Linux's fork copies from one instant. (With one
+        // core nothing of the app runs while this process and the process
+        // manager, above every app, copy.)
+        let stopped = self.stop_siblings(i, slot);
         let k = &mut self.k;
-        let made = space.object(k, sys::Object::CNode, super::APP_CNODE_BITS).map_err(|_| ENOMEM).and_then(|cnode| {
-            self.apps[i].as_ref().unwrap().space.fork_into(&mut space, k, &mut self.pool).map(|()| cnode)
-        });
+        // The process manager copies every page the parent owns (procmgr.rs `fork_into`).
+        let made = self.apps[i].as_ref().unwrap().space.fork_into(&mut space, k, &mut self.pool).map(|()| 0);
+        self.start_siblings(i, &stopped);
         let cnode = match made {
             Ok(c) => c,
             Err(e) => {
@@ -3255,9 +3340,9 @@ impl Runtime {
                 return Err("no kernel memory");
             }
         };
-        space.cap = self.pool.app_cap(); // one app's share of the pool (pool.rs)
         let k = &mut self.k;
-        let cnode = space.object(k, sys::Object::CNode, super::APP_CNODE_BITS).map_err(|_| "no kernel memory");
+        // (The space comes with its CNode and its share of the pool.)
+        let cnode: Result<u32, &'static str> = Ok(0);
         let loaded = cnode.and_then(|_| super::procmgr::load(&mut space, k, &mut self.pool, image, ld, argv, envp, random, layout));
         let stubs = loaded.and_then(|l| {
             space.add(layout.stubs, layout.stubs + super::procmgr::WINDOW, super::procmgr::PROT_READ | super::procmgr::PROT_EXEC);
@@ -3291,11 +3376,8 @@ impl Runtime {
             }
             t.alive = false;
         }
-        if let Some(surface) = app.surface.take() {
-            for p in surface.pages {
-                self.pool.give_back(p);
-            }
-        }
+        // (Its screen pages go back with the slot: release_objects.)
+        app.surface = None;
         app.space.destroy(&mut self.k, &mut self.pool);
         self.release_objects(i, core::mem::take(&mut app.space.object_slots));
         app

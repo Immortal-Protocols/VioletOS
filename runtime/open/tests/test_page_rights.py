@@ -51,9 +51,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 SHIM = ROOT / "runtime/open/sel4.c"
 SYS = ROOT / "runtime/open/sys.rs"
-# Everything compiled into the Open Runtime that could map a page: its own
-# sources and the ones it takes by #[path] (runtime/open/mod.rs).
-SOURCES = ["runtime/open", "runtime/arch", "system/supervisor", "system/sentinel", "services/sentinel"]
+# The process manager (system/procmgr), which maps app pages since the
+# split, has its own shim and wrappers with the same shapes (pm_page_map).
+PM_SHIM = ROOT / "system/procmgr/sel4.c"
+PM_SYS = ROOT / "system/procmgr/sys.rs"
+# Everything compiled into the Open Runtime or the process manager that could
+# map a page: their own sources and the ones they take by #[path].
+SOURCES = ["runtime/open", "runtime/arch", "system/supervisor", "system/sentinel", "services/sentinel", "system/procmgr"]
 # The supervisor's C, which maps pages into every process (link 4).
 SUPERVISOR_C = ["system/supervisor", "platform/sel4/board"]
 
@@ -96,7 +100,7 @@ static int seL4_ARM_Page_Map(unsigned frame, unsigned pd, unsigned va, seL4_CapR
 
 def mapping_functions():
     """[(name, [parameter names], source text)] for every function in sel4.c that maps a page."""
-    text = SHIM.read_text()
+    text = SHIM.read_text() + PM_SHIM.read_text()
     found = []
     for m in re.finditer(r"^(?:int|unsigned|void) (\w+)\(([^)]*)\) \{\n.*?^\}\n", text, re.S | re.M):
         if "seL4_ARM_Page_Map" in m.group(0):
@@ -196,6 +200,11 @@ class PageRights(unittest.TestCase):
         self.assertEqual(len(re.findall(r"seL4_ARM_Page_Map\(", self.shim_text)), len(self.functions),
                          "sel4.c maps a page somewhere this test does not run")
         self.assertIn("open_page_map", [name for name, _, _ in self.functions])
+        self.assertIn("pm_page_map", [name for name, _, _ in self.functions])
+        # The process manager's maps exactly as the runtime's did.
+        for key, entry in self.table.items():
+            if key[0] == "open_page_map":
+                self.assertEqual(self.table[("pm_page_map", *key[1:])], entry, key)
         for name, names, _ in self.functions:
             self.assertEqual(names[:3], ["frame", "pd", "va"], f"{name}: unexpected parameters {names}")
         for key, (ap, xn, _) in self.table.items():
@@ -222,6 +231,13 @@ class PageRights(unittest.TestCase):
         self.assertEqual(self.table[("open_page_map", 0, 1, 1, 3)][:2], (2, 0), "read-only, executable")
 
     def test_link_2_sys_rs_passes_the_flags_through(self):
+        for sys_rs, shim_fn in ((PM_SYS, "pm_page_map"),):
+            text = sys_rs.read_text()
+            seen = calls(text, shim_fn)
+            self.assertTrue(seen, f"{sys_rs.name} no longer calls {shim_fn}")
+            for line, args in seen:
+                self.assertRegex(enclosing_fn(text, line), r"pub fn page_map\(frame: u32, pd: u32, va: u64, writable: bool, exec: bool\)")
+                self.assertEqual(args[3:], ["writable as i32", "1", "exec as i32"])
         text = SYS.read_text()
         seen = calls(text, "open_page_map")
         self.assertTrue(seen, "sys.rs no longer calls open_page_map: audit the new path")
@@ -238,7 +254,7 @@ class PageRights(unittest.TestCase):
                 self.assertEqual(execute, "0", f"sys.rs:{line}: an executable mapping this test does not know")
         # No other Rust file reaches the shim's mapping functions.
         for path in runtime_sources():
-            if path != SYS:
+            if path not in (SYS, PM_SYS):
                 for name, _, _ in self.functions:
                     self.assertEqual(calls(path.read_text(), name), [], f"{path.relative_to(ROOT)} calls {name} directly")
 
@@ -261,7 +277,7 @@ class PageRights(unittest.TestCase):
                     executable.append(rel)
                     # The one caller that can ask for code: procmgr.rs `set`,
                     # where one value cannot equal both HW_RW and HW_RX.
-                    self.assertEqual(rel, "system/supervisor/procmgr.rs", f"{rel}:{line}: a new caller that can map executable pages")
+                    self.assertEqual(rel, "system/procmgr/procmgr.rs", f"{rel}:{line}: a new caller that can map executable pages")
                     self.assertEqual((writable, execute), ("w", "x"), f"{rel}:{line}")
                     self.assertIn("let (w, x) = (hw == HW_RW, hw == HW_RX);", enclosing_fn(text, line), f"{rel}:{line}")
                     self.assertNotIn("SLOT_PD", enclosing_fn(text, line))
@@ -269,9 +285,13 @@ class PageRights(unittest.TestCase):
                 self.assertEqual(len(args), 3, f"{rel}:{line}")
         # The view of the pool is there, writable and not executable; app code has one source.
         self.assertIn(("runtime/open/pool.rs", "true", "false"), own)
-        self.assertEqual(executable, ["system/supervisor/procmgr.rs"])
+        self.assertEqual(executable, ["system/procmgr/procmgr.rs"])
+        # And procmgr.rs is compiled into the process manager only, not the
+        # Open Runtime (runtime/open/mod.rs takes memory.rs, its client).
+        mod = (ROOT / "runtime/open/mod.rs").read_text()
+        self.assertNotIn("procmgr/procmgr.rs", mod)
         # procmgr.rs never names the runtime's page directory at all.
-        self.assertNotIn("SLOT_PD", (ROOT / "system/supervisor/procmgr.rs").read_text())
+        self.assertNotIn("SLOT_PD", (ROOT / "system/procmgr/procmgr.rs").read_text())
 
 
     def test_link_4_the_supervisors_mappings_are_execute_never(self):

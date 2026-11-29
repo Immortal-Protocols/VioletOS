@@ -64,7 +64,7 @@ struct process {
 // Camera (25) serves the image sensors to the Open Runtime.
 enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = COUNT + 9,
        CAMERA = COUNT + 10,
-       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 2, LANE_BASE = 0x07400000,
+       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 3, LANE_BASE = 0x07400000,
        RUNTIME_AUDIO_SLOT = 2, AUDIO_POWER_SLOT = 6, CAMERA_POWER_SLOT = 6,
        // Badges 16 and up mean faults, so Audio's and Camera's supervisor
        // requests use app identities that never hold the lifecycle endpoint.
@@ -83,6 +83,23 @@ enum { SENTINEL = CAMERA + 1, OPEN_SLOT_SENTINEL = 9, SENTINEL_HEAP = 0x02800000
        SENTINEL_REQUEST = 0x09300000, SENTINEL_REPLY = 0x09310000,
        OPEN_SENTINEL_REQUEST = 0x09140000, OPEN_SENTINEL_REPLY = 0x09148000 };
 enum { SENTINEL_ROOT_KEY = 0x09320000 };
+// The process manager (27, system/procmgr/) holds open apps' memory: the
+// pool, the ASID pool and the kernel memory their page directories, CNodes
+// and threads are made from. The Open Runtime holds none of it and asks over
+// one endpoint (its slot OPEN_SLOT_PROCMGR), with a 64 KiB window both map and
+// a status page only the process manager writes. The process manager also
+// gets the Open Runtime's fault endpoint (app threads fault to badged copies),
+// its CSpace (for the runtime's copies of app threads) and its VSpace (where
+// it maps the runtime's heap, image and the apps' screen surfaces). A catalog
+// with an Open Runtime and no process manager is refused (parse).
+enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
+       PM_SLOT_CNODE = 3, PM_SLOT_PD = 4, PM_SLOT_ASID = 5, PM_SLOT_KERNEL = 6, PM_SLOT_AUTHORITY = 7,
+       PM_SLOT_FAULT_EP = 8, PM_SLOT_RT_CNODE = 9, PM_SLOT_RT_PD = 10, PM_SLOT_POOL = 16,
+       PM_WINDOW = 0x09300000, PM_STATUS = 0x09310000, OPEN_PM_WINDOW = 0x09180000,
+       OPEN_PM_STATUS = 0x09170000, PM_WINDOW_PAGES = 16,
+       // The Open Runtime's own kernel objects: its endpoints, Reply objects
+       // and threads (the apps' are the process manager's).
+       OPEN_OWN_KERNEL_BITS = 20 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
 // its image may run on up to 0x180000, well below its IPC buffer at 0x200000.
@@ -99,15 +116,18 @@ enum { DISPLAY_SLOT_TOUCH = 4, DISPLAY_SLOT_STORAGE = 5, DISPLAY_SLOT_VSPACE = 6
 static seL4_CPtr display_note;
 // The Open Runtime's CSpace and the capabilities the supervisor places in it.
 // Runtime knows it as client 9, an identity no catalog app uses.
-// OPEN_BITS: a slot for each 4 KiB page of its pool and one more for each
-// page an app has mapped (runtime/open/sys.rs CNODE_BITS, which must agree):
-// 2^18 for the emulator's 384 MiB pool (a 4 MiB table, 8 MiB on AArch64,
-// whose slots are 32 bytes), 2^17 for the handset's 256 MiB (2 MiB).
+// PROCMGR_BITS, the process manager's CSpace: a slot for each 4 KiB page of
+// the pool and one more for each page an app has mapped
+// (runtime/open/pages.rs POOL_CNODE_BITS, which must agree): 2^18 for the
+// emulator's 384 MiB pool (a 4 MiB table, 8 MiB on AArch64, whose slots are
+// 32 bytes), 2^17 for the handset's 256 MiB (2 MiB). OPEN_BITS, the Open
+// Runtime's own: 2^14 (pages.rs RUNTIME_CNODE_BITS), no pool page in it.
 #ifdef VIOLET_QEMU
-enum { OPEN_BITS = 18 };
+enum { PROCMGR_BITS = 18 };
 #else
-enum { OPEN_BITS = 17 };
+enum { PROCMGR_BITS = 17 };
 #endif
+enum { OPEN_BITS = 14 };
 enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 16,
        OPEN_SLOT_RUNTIME = 2, OPEN_SLOT_CNODE = 3, OPEN_SLOT_PD = 4, OPEN_SLOT_ASID = 5,
        OPEN_SLOT_KERNEL = 6, OPEN_SLOT_AUTHORITY = 7, OPEN_SLOT_TIMER = 10, OPEN_SLOT_WAKE = 11,
@@ -201,7 +221,7 @@ static unsigned package_version(const struct package *p) {
 // below the stack at 0x13e000 (Runtime: 0x38000, under its larger stack).
 static bool own_stack(unsigned id) {
   return id == TOUCH || id == DISPLAY || id == STORAGE || id == RADIO || id == POWER ||
-         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL;
+         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR;
 }
 static unsigned package_window(unsigned id) {
   return id == RUNTIME ? 0x38000 : id == OPEN_RT ? OPEN_WINDOW : own_stack(id) ? SERVICE_WINDOW : 0x3e000;
@@ -218,7 +238,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
-  allowed_id |= p->id == SENTINEL;
+  allowed_id |= p->id == SENTINEL || p->id == PROCMGR;
 #ifdef VIOLET_MOTO
   allowed_id |= p->id == USB_DIAG;
 #endif
@@ -295,6 +315,9 @@ static bool parse(const struct archive *a, unsigned limit) {
   // the factory's) instead of starting with no open apps.
   if (found[OPEN_RT] && !found[SENTINEL])
     return false;
+  // Nor without the process manager, which holds its apps' memory (system/procmgr).
+  if (found[OPEN_RT] && !found[PROCMGR])
+    return false;
   catalog_floors = floor_bytes ? floors : 0;
   catalog_floor_bytes = floor_bytes;
   for (unsigned i = 1; i < COUNT; i++)
@@ -307,6 +330,7 @@ static bool parse(const struct archive *a, unsigned limit) {
   procs[OPEN_RT].package = found[OPEN_RT];
   procs[CAMERA].package = found[CAMERA];
   procs[SENTINEL].package = found[SENTINEL];
+  procs[PROCMGR].package = found[PROCMGR];
   return true;
 }
 static void grant(struct task *t, unsigned slot, seL4_CPtr ep, unsigned badge,
@@ -354,7 +378,7 @@ enum { RADIO_STACK_TOP = 0x02600000, RADIO_STACK_PAGES = 8 };
 enum { SERVICE_STACK_TOP = 0x02a00000 };
 static unsigned stack_top(unsigned id) {
   return id == STORAGE ? STORAGE_STACK_TOP : id == RADIO ? RADIO_STACK_TOP
-         : id == OPEN_RT ? OPEN_STACK_TOP : own_stack(id) ? SERVICE_STACK_TOP : STACK_TOP;
+         : id == OPEN_RT || id == PROCMGR ? OPEN_STACK_TOP : own_stack(id) ? SERVICE_STACK_TOP : STACK_TOP;
 }
 static seL4_CPtr spare_ram(unsigned type, unsigned bits);
 static void prepare_process(unsigned id) {
@@ -365,8 +389,8 @@ static void prepare_process(unsigned id) {
   struct task *t = &p->task;
   t->pd = create(ram, VM_VSPACE_OBJECT);
   check(seL4_ARM_ASIDPool_Assign(seL4_CapInitThreadASIDPool, t->pd));
-  t->cap_bits = id == OPEN_RT ? OPEN_BITS : CAP_BITS;
-  t->caps = id == OPEN_RT ? spare_ram(seL4_CapTableObject, t->cap_bits) : 0;
+  t->cap_bits = id == OPEN_RT ? OPEN_BITS : id == PROCMGR ? PROCMGR_BITS : CAP_BITS;
+  t->caps = id == OPEN_RT || id == PROCMGR ? spare_ram(seL4_CapTableObject, t->cap_bits) : 0;
   if (!t->caps) {
     // Without room for its table the Open Runtime starts with a minimal one and reports it.
     t->cap_bits = CAP_BITS;
@@ -399,7 +423,7 @@ static void prepare_process(unsigned id) {
   } else if (id == RADIO) {
     for (unsigned i = 1; i <= RADIO_STACK_PAGES; i++)
       private_page(p, RADIO_STACK_TOP - i * PAGE, 0, 0, false);
-  } else if (id == OPEN_RT) {
+  } else if (id == OPEN_RT || id == PROCMGR) {
     for (unsigned i = 1; i <= OPEN_STACK_PAGES; i++)
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
   } else {
@@ -686,6 +710,7 @@ static const char *title(const struct package *p) {
   if (p->id == USB_DIAG) return diag_name;
   if (p->id == CAMERA) return camera_name;
   if (p->id == SENTINEL) return "SENTINEL\0\0\0\0\0\0\0";
+  if (p->id == PROCMGR) return "PROCESS MANAGER";
   if (p->id == AUDIO) return audio_name;
   if (p->id == OPEN_RT) return open_name;
   return p->id >= 11 ? (const char *)p->bytes + p->size - 16 : names[p->id];
@@ -704,9 +729,9 @@ static bool update_catalog(unsigned id, bool remove) {
   if (remove && id >= STORAGE && id <= POWER) return false;
 #endif
   bool known = (id > 0 && id < COUNT && id != PACKAGES) || id == AUDIO || id == OPEN_RT || id == CAMERA;
-  known |= id == SENTINEL;
-  // The Open Runtime does not run without the Sentinel (parse): it stays.
-  if (remove && id == SENTINEL && procs[OPEN_RT].package) return false;
+  known |= id == SENTINEL || id == PROCMGR;
+  // The Open Runtime does not run without the Sentinel and the process manager (parse): they stay.
+  if (remove && (id == SENTINEL || id == PROCMGR) && procs[OPEN_RT].package) return false;
 #ifdef VIOLET_MOTO
   if (usb_trial_bytes && id != USB_DIAG) return false;
   if (id == USB_DIAG) known = !remove && usb_trial_bytes && usb_trial_generation == generation;
@@ -724,7 +749,7 @@ static bool update_catalog(unsigned id, bool remove) {
     return false;
   unsigned count = 0, length = 0;
   for (unsigned i = 1; i < TOTAL; i++) {
-    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL) continue;
+    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR) continue;
     const struct package *p = i == id ? (remove ? 0 : inbox) : procs[i].package;
     if (!p || i == PACKAGES)
       continue;
@@ -934,6 +959,40 @@ static void give_open(unsigned slot, seL4_CPtr cap) {
   check(seL4_CNode_Copy(procs[OPEN_RT].task.caps, slot, OPEN_BITS, seL4_CapInitThreadCNode, cap, SEL4_DEPTH,
                         seL4_AllRights));
 }
+static void give_pm(unsigned slot, seL4_CPtr cap) {
+  check(seL4_CNode_Copy(procs[PROCMGR].task.caps, slot, PROCMGR_BITS, seL4_CapInitThreadCNode, cap, SEL4_DEPTH,
+                        seL4_AllRights));
+}
+// The process manager's capabilities and the pages it shares with the Open
+// Runtime (the pool and the apps' kernel memory follow in open_runtime).
+static void procmgr_setup(struct task *t, struct task *pm) {
+  give_pm(PM_SLOT_CNODE, pm->caps);
+  give_pm(PM_SLOT_PD, pm->pd);
+  give_pm(PM_SLOT_ASID, seL4_CapInitThreadASIDPool);
+  // Its thread may give app threads the priority every process runs at.
+  check(seL4_TCB_SetMCPriority(pm->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+  give_pm(PM_SLOT_AUTHORITY, pm->thread);
+  // It runs while the Open Runtime waits for its answer: at the runtime's priority.
+  check(seL4_TCB_SetPriority(pm->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+  // The endpoint app threads fault to: the Open Runtime receives on it, the
+  // process manager mints a badged copy into each app's CNode.
+  seL4_CPtr fault_ep = create(ram, seL4_EndpointObject);
+  give_open(OPEN_SLOT_FAULT_EP, fault_ep);
+  give_pm(PM_SLOT_FAULT_EP, fault_ep);
+  give_pm(PM_SLOT_RT_CNODE, t->caps);
+  give_pm(PM_SLOT_RT_PD, t->pd);
+  procs[PROCMGR].ep = create(ram, seL4_EndpointObject);
+  grant(pm, 1, procs[PROCMGR].ep, 0, true);
+  grant(t, OPEN_SLOT_PROCMGR, procs[PROCMGR].ep, OPEN_RUNTIME_BADGE, false);
+  for (unsigned i = 0; i < PM_WINDOW_PAGES; i++) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, pm, PM_WINDOW + i * PAGE, seL4_AllRights);
+    map_shared(frame, t, OPEN_PM_WINDOW + i * PAGE, seL4_AllRights);
+  }
+  unsigned status = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(status, pm, PM_STATUS, seL4_AllRights);
+  map_shared(status, t, OPEN_PM_STATUS, seL4_CanRead);
+}
 // The Open Runtime builds app processes itself: it gets its own CSpace and
 // VSpace, the ASID pool, kernel memory for app objects, a pool of physical
 // memory for app pages and, in QEMU, the read-only /apps image.
@@ -947,7 +1006,9 @@ static void open_runtime(void) {
   if (t->cap_bits != OPEN_BITS) return;
   give_open(OPEN_SLOT_CNODE, t->caps);
   give_open(OPEN_SLOT_PD, t->pd);
-  give_open(OPEN_SLOT_ASID, seL4_CapInitThreadASIDPool);
+  struct task *pm = &procs[PROCMGR].task;
+  if (!pm->pd || pm->cap_bits != PROCMGR_BITS) return;
+  procmgr_setup(t, pm);
   // Its own thread, allowed to give app threads the priority every process
   // runs at and to raise itself above it while it waits for events.
   check(seL4_TCB_SetMCPriority(t->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
@@ -1032,7 +1093,11 @@ static void open_runtime(void) {
   seL4_CPtr kernel_memory = spare_ram_in(seL4_UntypedObject, OPEN_KERNEL_BITS, false);
   if (!kernel_memory) kernel_memory = spare_ram(seL4_UntypedObject, OPEN_KERNEL_BITS - 1);
 #endif
-  if (kernel_memory) give_open(OPEN_SLOT_KERNEL, kernel_memory);
+  // The apps' kernel memory is the process manager's; the Open Runtime keeps
+  // a little for its own objects.
+  if (kernel_memory) give_pm(PM_SLOT_KERNEL, kernel_memory);
+  seL4_CPtr own_kernel = spare_ram(seL4_UntypedObject, OPEN_OWN_KERNEL_BITS);
+  if (own_kernel) give_open(OPEN_SLOT_KERNEL, own_kernel);
 #ifdef VIOLET_QEMU
   // The image QEMU loads at 0x4a000000, read-only at 0x10000000, then the pool.
   mapping = t;
@@ -1040,9 +1105,9 @@ static void open_runtime(void) {
     map_device_rights(0x4a000000 + off, 0x10000000 + off, 24, seL4_CanRead);
   // 128 MiB at 0x50000000 (the block ends at a hole at 0x5f000000) and 256 MiB
   // at 0x60000000, below the framebuffer. The Open Runtime cuts them into pages.
-  give_open(OPEN_SLOT_POOL, device_untyped(0x50000000, 27));
+  give_pm(PM_SLOT_POOL, device_untyped(0x50000000, 27));
   open_surface(0x58000000);
-  give_open(OPEN_SLOT_POOL + 1, device_untyped(0x60000000, 28));
+  give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
 #else
   // The loader leaves "OPEN" at 0x43ffffec after staging the image at
   // 0xc0000000, when no live reservation touches 0xc0000000-0xdfffffff.
@@ -1064,6 +1129,16 @@ static void open_runtime(void) {
   ((volatile unsigned *)0x09202000)[65] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfffbc / 4] : 0;
   // And its "SL" word: the boot slot LK started (word 66; mark_running_slot).
   ((volatile unsigned *)0x09202000)[66] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfffb8 / 4] : 0;
+  // SMP (AArch64 loader): each core's PSCI CPU_ON answer (words 96-103, 0 is
+  // success) and its "UP" mark once it ran the loader's secondary entry
+  // (words 104-111), core n at n. The kernel waited for every core it is
+  // built for, so a boot that gets here had them all.
+  for (unsigned i = 0; i < 8; i++) {
+    ((volatile unsigned *)0x09202000)[96 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff80 / 4 + i] : 0;
+    ((volatile unsigned *)0x09202000)[104 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff60 / 4 + i] : 0;
+    ((volatile unsigned *)0x09202000)[112 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff40 / 4 + i] : 0;
+    ((volatile unsigned *)0x09202000)[120 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff00 / 4 + i] : 0;
+  }
 #endif
   if (((volatile unsigned *)0x09f00000)[0xfffec / 4] == 0x4e45504f) {
     open_setup[0] = 4;
@@ -1072,7 +1147,7 @@ static void open_runtime(void) {
       map_device_rights(0xc0000000 + off, 0x10000000 + off, 24, seL4_CanRead);
     open_surface(0xc6000000);
     open_setup[0] = 5;
-    give_open(OPEN_SLOT_POOL, device_untyped(0xd0000000, 28));
+    give_pm(PM_SLOT_POOL, device_untyped(0xd0000000, 28));
     open_setup[0] = 6;
   }
   // Open apps' sockets ("NET2", runtime/open/net.rs): a control page, 32 slot
@@ -1291,7 +1366,7 @@ static void wire(void) {
   // and become permanent (until power-off) once this one has run healthy.
   package_floor_begin();
   for (unsigned id = 1; id < TOTAL; id++)
-    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL) &&
+    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR) &&
         id != PACKAGES && procs[id].package)
       package_floor_ran(id, package_version(procs[id].package));
   if (source && catalog_floors)
@@ -1312,6 +1387,8 @@ static void wire(void) {
   }
   // Before Audio, which shares its PCM ring with the Open Runtime.
   prepare_process(OPEN_RT);
+  // Its apps' memory (open_runtime gives it the pool).
+  prepare_process(PROCMGR);
   if (procs[SENTINEL].package) {
     // Only the Open Runtime calls the Sentinel, and the Sentinel calls nobody.
     prepare_process(SENTINEL);
@@ -2665,6 +2742,8 @@ void root_main(seL4_BootInfo *bi) {
           result |= 1u << CAMERA;
         if (procs[SENTINEL].package)
           result |= 1u << SENTINEL;
+        if (procs[PROCMGR].package)
+          result |= 1u << PROCMGR;
       } else if (badge == PACKAGES && op == GET && key == 9 && val < COUNT) {
         error = 0;
         if (procs[val].package && val != PACKAGES) {

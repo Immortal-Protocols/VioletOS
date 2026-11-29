@@ -47,7 +47,13 @@ shipped! {
     vma = "../../../runtime/open/vma.rs";
     elf = "../../../runtime/open/elf.rs";
     entropy = "../../../runtime/open/entropy.rs";
-    procmgr = "../../../system/supervisor/procmgr.rs";
+    procmgr = "../../../system/procmgr/procmgr.rs";
+    // The process manager's requests (component 27) and the Open Runtime's side of them.
+    proto = "../../../system/procmgr/proto.rs";
+    server = "../../../system/procmgr/server.rs";
+    memory = "../../../runtime/open/memory.rs";
+    // What a fault in the Open Runtime closes, and what it gives back (mod.rs `recover`).
+    contain = "../../../runtime/open/contain.rs";
     loopback = "../../../runtime/open/loopback.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
     slots = "../../../runtime/open/slots.rs";
@@ -67,6 +73,10 @@ shipped! {
     // runtime/open/mod.rs includes it the same way: the AArch64 call translation.
     arch = "../../../runtime/arch/mod.rs";
 }
+
+/// What server.rs and proto.rs name beside them.
+pub use arch::signal64;
+use vma::{Layout, Vma};
 
 pub mod front;
 pub mod life;

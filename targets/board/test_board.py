@@ -77,7 +77,7 @@ class Descriptions(unittest.TestCase):
 
     def test_emulator_command_comes_from_the_board(self):
         command = boards.emulator(boards.load("qemu64"), [("a,b.bin", 0x48000000)], 0x48000000)
-        self.assertEqual(command[:7], ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", "-smp", "1"])
+        self.assertEqual(command[:7], ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", "-smp", "4"])
         self.assertIn("loader,file=a,,b.bin,addr=0x48000000,force-raw=on", command)
         self.assertIn("loader,addr=0x48000000,cpu-num=0", command)
         with self.assertRaises(boards.BoardError):

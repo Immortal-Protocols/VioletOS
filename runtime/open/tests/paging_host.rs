@@ -39,7 +39,7 @@ mod lifecycle;
 mod pool;
 #[path = "../signal.rs"]
 mod signal;
-#[path = "../../../system/supervisor/procmgr.rs"]
+#[path = "../../../system/procmgr/procmgr.rs"]
 mod procmgr;
 
 mod syscall {
@@ -64,7 +64,7 @@ mod sys {
 
     // The shipped page size and CSpace size (sys.rs takes them from pages.rs
     // too); only the pool is smaller here.
-    pub use super::pages::{slots_needed, PAGE, PAGE_BITS, PAGE_KIB, PAGE_OBJECT, SLOTS, SLOT_DYNAMIC};
+    pub use super::pages::{slots_needed, PAGE, PAGE_BITS, PAGE_KIB, PAGE_OBJECT, POOL_CNODE_BITS, SLOTS, SLOT_DYNAMIC};
     /// A 4 MiB and an 8 MiB pool untyped (the boards have 128 + 256 or 256 MiB);
     /// `--cfg bigpool`: 128 MiB, for measure_real_programs_at_load.
     #[cfg(not(bigpool))]
@@ -908,14 +908,17 @@ fn the_shipped_cspaces_hold_every_page_one_mapping_of_each_and_the_objects() {
         let need = sys::slots_needed(pages::pool_pages(pool), pages::HEAP_PAGES);
         assert!(need <= 1 << bits, "board {board}: {need} slots needed, 2^{bits} made");
     }
-    // The supervisor makes the CSpace those sizes (OPEN_BITS: emulator, then handset).
+    // The supervisor makes the process manager's CSpace those sizes
+    // (PROCMGR_BITS: emulator, then handset), and the Open Runtime's its own
+    // small one (OPEN_BITS, pages.rs RUNTIME_CNODE_BITS).
     let c = include_str!("../../../system/supervisor/supervisor.c");
-    let open_bits: Vec<u32> = c
-        .match_indices("enum { OPEN_BITS = ")
-        .map(|(at, m)| c[at + m.len()..].split(' ').next().unwrap().parse().unwrap())
-        .collect();
-    assert!(c.contains("#ifdef VIOLET_QEMU\nenum { OPEN_BITS = "), "the emulator's OPEN_BITS comes first");
-    assert_eq!(open_bits, pages::BOARD_CNODE_BITS, "supervisor.c OPEN_BITS and pages.rs CNODE_BITS disagree");
+    let bits = |name: &str| -> Vec<u32> {
+        let at = format!("enum {{ {name} = ");
+        c.match_indices(at.as_str()).map(|(i, m)| c[i + m.len()..].split(' ').next().unwrap().parse().unwrap()).collect()
+    };
+    assert!(c.contains("#ifdef VIOLET_QEMU\nenum { PROCMGR_BITS = "), "the emulator's PROCMGR_BITS comes first");
+    assert_eq!(bits("PROCMGR_BITS"), pages::BOARD_CNODE_BITS, "supervisor.c PROCMGR_BITS and pages.rs disagree");
+    assert_eq!(bits("OPEN_BITS"), [pages::RUNTIME_CNODE_BITS], "supervisor.c OPEN_BITS and pages.rs RUNTIME_CNODE_BITS disagree");
     // 4 KiB pages, unless built for the earlier 64 KiB setting.
     assert_eq!(sys::PAGE_BITS, if cfg!(page64) { 16 } else { 12 });
 }

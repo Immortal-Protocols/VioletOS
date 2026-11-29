@@ -5,6 +5,7 @@ mod classic;
 mod compositor;
 mod lifecycle;
 mod memory;
+mod procmgr;
 mod net;
 mod ota;
 mod policy;
