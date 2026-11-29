@@ -143,6 +143,10 @@ fn note_restart(n: u32, again: Option<(u32, i32)>) {
 fn note_restart(n: u32, again: Option<(u32, i32)>) {
     crate::log!("files: the file bridge faulted and was started again ({} since boot): that request failed (EIO); /data read again: {:?}", n, again);
 }
+/// The bridge's start count in its last answer (0 before any answer).
+pub fn starts() -> u32 {
+    state().starts
+}
 /// Times the bridge was started again after a fault.
 pub fn restarts() -> u32 {
     state().restarts
@@ -281,6 +285,9 @@ pub enum Sync {
 /// fsync and fdatasync of `scope`, or sync (None), for app slot `app`
 /// (data.rs `fsync`; the bridge runs that one).
 pub fn fsync(_fs: &mut Files, who: &Who, scope: Option<&str>, app: usize, now_ns: u64) -> Sync {
+    if scope.is_some_and(|s| s != DIR && !s.starts_with("/data/")) {
+        return Sync::Now(0); // nothing outside /data is ever stored (as data.rs)
+    }
     let r = about(FSYNC, who, scope.unwrap_or(""), "", &[], 0, &[lo(now_ns), hi(now_ns), app as u32]);
     match r.op {
         0 if r.value == 1 => Sync::Later(word(&r, 0)),

@@ -45,7 +45,7 @@ fn limit() -> &'static mut Limiter {
 fn next_want() -> &'static mut u32 {
     unsafe { &mut *core::ptr::addr_of_mut!(NEXT_WANT) }
 }
-/// On a host, one of each per thread (each test is a phone).
+// On a host, one of each per thread (each test is a phone).
 #[cfg(not(target_os = "none"))]
 std::thread_local!(static HERE: core::cell::UnsafeCell<(Saver, Limiter, u32)> = const { core::cell::UnsafeCell::new((Saver::new(), Limiter::new(), 0)) });
 #[cfg(not(target_os = "none"))]

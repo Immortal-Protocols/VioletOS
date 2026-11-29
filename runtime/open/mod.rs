@@ -418,8 +418,17 @@ impl Runtime {
         // makes it here), then Display, which owns the passcode, reads the
         // key block too and locks if one is set (trusted_ui.rs).
         let _ = data::unlock(&mut entropy);
+        // What the bridge and Runtime answer, not what they should: the
+        // bridge's start count (0 if it never answered the unlock), and
+        // Runtime's answer to this process for Storage's lane and its
+        // private files (DENIED, 1, while the bridge runs).
         #[cfg(target_arch = "aarch64")]
-        log!("files: the file bridge (component 29) answers; it holds /data, its write-back and Storage's window, this process none of them");
+        log!(
+            "files: the file bridge (component 29) answers (start {}); Runtime refuses this process Storage's lane ({}) and files ({})",
+            data::starts(),
+            request(GET, APPSTORE, 0).op,
+            request(GET, FILE_LIST, 0).op
+        );
         // The surfaces are device memory nobody cleared: black before
         // anything shows, drawn into the one Display does not show (after a
         // restart of this process it may still show the other).

@@ -118,6 +118,11 @@ fn files_go_through_the_bridge_and_come_back_after_a_restart() {
         }
     };
     assert_eq!(answer.take(), Some(0));
+    // An fsync of a file or folder outside /data has nothing to store and
+    // answers 0 at once, as on 32-bit (data.rs), without asking the bridge.
+    for p in ["/tmp/out", "/tmp", "/apps/home", "/", "/datax"] {
+        assert!(matches!(fb::data::fsync(&mut rt.fs, &me, Some(p), 0, 1), fb::data::Sync::Now(0)), "{p}");
+    }
     // The runtime's own small files: whether the volume holds them as they are.
     assert!(rt.fs.replace("/data/.shield-mode", b"sealed", 9) && !rt.fs.saved("/data/.shield-mode", b"sealed"));
     assert!(fb::data::sync(&mut rt.fs) && rt.fs.saved("/data/.shield-mode", b"sealed"));
