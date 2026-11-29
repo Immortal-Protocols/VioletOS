@@ -65,6 +65,9 @@ pub struct Outcome {
     /// The SPM's wake bits and raw wake status.
     pub r12: u32,
     pub raw: u32,
+    /// The PMIC's power key interrupt status after the sleep (bit 0 set: the
+    /// key was pressed while asleep).
+    pub key: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,7 +93,7 @@ pub struct Log {
 
 impl Log {
     pub const fn new() -> Self {
-        Self { records: [Record { seconds: 0, outcome: Outcome { refused: 0, slept_ms: 0, r12: 0, raw: 0 }, at: 0, gated: 0 }; RECORDS], count: 0, failures: 0, asleep_ms: 0, woke_by: [0; 4] }
+        Self { records: [Record { seconds: 0, outcome: Outcome { refused: 0, slept_ms: 0, r12: 0, raw: 0, key: 0 }, at: 0, gated: 0 }; RECORDS], count: 0, failures: 0, asleep_ms: 0, woke_by: [0; 4] }
     }
     pub fn push(&mut self, r: Record) {
         self.records[self.count as usize % RECORDS] = r;
@@ -100,7 +103,7 @@ impl Log {
             return;
         }
         self.asleep_ms += u64::from(r.outcome.slept_ms);
-        let w = wake_bits(r.outcome.r12);
+        let w = wake_bits(r.outcome.r12) | if r.outcome.key & 1 != 0 { WAKE_KEY } else { 0 };
         let slot = if w & WAKE_KEY != 0 { 1 } else if w & WAKE_NETWORK != 0 { 2 } else if r.outcome.r12 & R12_PCM_TIMER != 0 { 0 } else { 3 };
         self.woke_by[slot] += 1;
     }

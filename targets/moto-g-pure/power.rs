@@ -146,6 +146,11 @@ pub use suspend::{execute as suspend_execute, page as suspend_page, tick as susp
 pub fn suspend_page(_: u32) -> Message { Message::error(EMPTY) }
 #[cfg(not(target_arch = "aarch64"))]
 pub fn suspend_execute(_: u32, _: u32, _: u64) -> Message { Message::error(OFFLINE) }
+/// Presses the board latched: key wakes from suspend to RAM.
+#[cfg(target_arch = "aarch64")]
+fn key_presses() -> u32 { suspend::key_wakes() }
+#[cfg(not(target_arch = "aarch64"))]
+fn key_presses() -> u32 { 0 }
 #[cfg(not(target_arch = "aarch64"))]
 pub fn suspend_tick(_: u64, _: fn() -> u64) -> Option<u64> { None }
 /// The factory tree's tables (tools/power_tables.py): its idle states. Its
@@ -600,7 +605,7 @@ pub fn key() -> Message {
         return Message::error(OFFLINE);
     }
     match pmic_read(TOPSTATUS) {
-        Some(top) => Message::result(u32::from(top & (1 << 1) == 0)),
+        Some(top) => Message::result(u32::from(top & (1 << 1) == 0)).with_arg(key_presses()),
         None => Message::error(OFFLINE),
     }
 }

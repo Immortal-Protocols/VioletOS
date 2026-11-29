@@ -57,6 +57,22 @@ fn wake_registers() -> [u32; 12] {
     w
 }
 
+/// The MT6357's power key interrupt (the factory kernel's mt6357 interrupt
+/// table: the PSC group's enable register and its status, the key bit 0;
+/// mtk-pmic-keys enables the same bit). Enabled for a sleep, so a press
+/// raises the PMIC's line (EINT 144, which the supervisor unmasks while
+/// asleep); its status read and cleared after.
+const PSC_INT_EN: u16 = 0x090e;
+const PSC_INT_STATUS: u16 = 0x091a;
+const PWRKEY_INT: u16 = 1;
+
+/// Key wakes since boot, for GET POWER_KEY's press count (the Open Runtime
+/// turns the screen on for a press it counts but did not see held).
+static mut KEY_WAKES: u32 = 0;
+pub fn key_wakes() -> u32 {
+    unsafe { *core::ptr::addr_of!(KEY_WAKES) }
+}
+
 struct Board;
 impl Parts for Board {
     // The SPM gates the SoC's clocks itself. No PMIC rail is switched here
@@ -68,13 +84,26 @@ impl Parts for Board {
         false
     }
     fn sleep(&mut self, seconds: u32) -> Option<Outcome> {
+        let _ = super::pmic_write(PSC_INT_STATUS, PWRKEY_INT);
+        let enabled = super::pmic_read(PSC_INT_EN);
+        if let Some(e) = enabled {
+            let _ = super::pmic_write(PSC_INT_EN, e | PWRKEY_INT);
+        }
         let (result, w) = platform(EXECUTE, seconds);
+        let key = super::pmic_read(PSC_INT_STATUS).map_or(0, u32::from) & u32::from(PWRKEY_INT);
+        let _ = super::pmic_write(PSC_INT_STATUS, PWRKEY_INT);
+        if let Some(e) = enabled {
+            let _ = super::pmic_write(PSC_INT_EN, e);
+        }
+        if key != 0 {
+            unsafe { *core::ptr::addr_of_mut!(KEY_WAKES) += 1 };
+        }
         unsafe { *core::ptr::addr_of_mut!(LAST) = w };
         let regs = wake_registers();
         // Refused: the supervisor or the kernel said no (result), the monitor
         // answered SMC_UNK to a call (w[3]), or LEGACY_SLEEP returned an error.
         let refused = if result != 0 { 0x100 | result } else { w[3] | if w[1] != 0 { 0x200 } else { 0 } };
-        Some(Outcome { refused, slept_ms: w[4], r12: regs[0], raw: regs[1] })
+        Some(Outcome { refused, slept_ms: w[4], r12: regs[0], raw: regs[1], key })
     }
 }
 
@@ -141,7 +170,7 @@ pub fn page(n: u32) -> Message {
             words_message(&[d(0), d(1), d(2), d(3), l.count, l.failures, l.asleep_ms as u32, l.woke_by[0], l.woke_by[1], l.woke_by[2], l.woke_by[3], last[9]])
         }
         16..=47 => match log().recent((n - 16) as usize) {
-            Some(r) => words_message(&[r.seconds, r.outcome.refused, r.outcome.slept_ms, r.outcome.r12, r.outcome.raw, r.at, r.gated]),
+            Some(r) => words_message(&[r.seconds, r.outcome.refused, r.outcome.slept_ms, r.outcome.r12, r.outcome.raw, r.at, r.gated, r.outcome.key]),
             None => Message::error(EMPTY),
         },
         _ => Message::error(EMPTY),

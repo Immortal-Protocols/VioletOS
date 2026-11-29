@@ -1633,7 +1633,10 @@ static void wire(void) {
   // Power asks the supervisor for suspend to RAM (suspend.h) on the life endpoint.
   grant(&procs[POWER].task, 7, life, POWER, false);
 #endif
-  device(TOUCH, 0x1000b000, 0x09006000, 12); // EINT: the touch controller's interrupt line
+  // EINT: the touch controller's interrupt line (Touch's), and the PMIC's
+  // (EINT 144), which the supervisor unmasks while asleep so the power key
+  // wakes the SoC (suspend.h).
+  board_device(TOUCH, 0x1000b000, 0x09006000, 0x0970b000);
   // APMIXED: the MIPI receivers' 26 MHz gates (the supervisor's) and the CPU
   // PLLs (Power's, services/power/README.md).
   board_device(POWER, 0x1000c000, 0x09001000, 0x0970d000);
@@ -2506,7 +2509,7 @@ void root_main(seL4_BootInfo *bi) {
       if (badge == POWER && key == SUSPEND_PLATFORM && seL4_MessageInfo_get_length(msg) == 14 &&
           (op == GET || op == EXECUTE)) {
         unsigned words[10];
-        result = suspend_request((volatile unsigned *)0x09703000, op, val, words);
+        result = suspend_request((volatile unsigned *)0x09703000, (volatile unsigned *)0x0970b000, op, val, words);
         for (unsigned i = 0; i < 10; i++) seL4_SetMR(4 + i, words[i]);
         seL4_SetMR(0, 0);
         seL4_SetMR(2, result);

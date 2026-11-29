@@ -42,7 +42,7 @@ impl Parts for Fake {
         if self.refuse {
             return Some(Outcome { refused: 2, ..Outcome::default() });
         }
-        Some(Outcome { refused: 0, slept_ms: seconds * 1000, r12: self.r12, raw: self.r12 })
+        Some(Outcome { refused: 0, slept_ms: seconds * 1000, r12: self.r12, raw: self.r12, key: 0 })
     }
 }
 
@@ -107,7 +107,7 @@ fn the_record_keeps_the_last_sleeps() {
     for i in 0..(RECORDS as u32 + 5) {
         let refused = if i % 10 == 9 { 0x200 } else { 0 };
         let r12 = if i % 3 == 0 { R12_EINT } else { R12_PCM_TIMER };
-        log.push(Record { seconds: i + 1, outcome: Outcome { refused, slept_ms: 1000, r12, raw: 0 }, at: i, gated: 0 });
+        log.push(Record { seconds: i + 1, outcome: Outcome { refused, slept_ms: 1000, r12, raw: 0, key: 0 }, at: i, gated: 0 });
     }
     assert_eq!(log.count, RECORDS as u32 + 5);
     assert_eq!(log.failures, 3);
