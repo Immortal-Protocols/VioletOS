@@ -812,6 +812,9 @@ pub struct Snapshot {
     /// WAKE_* bits of the last wake, and how often the board was suspended.
     pub last_wake: u32,
     pub suspends: u32,
+    /// The battery charger's two report words (services/power/charger.rs
+    /// `Report::words`), 0 on a board that drives none.
+    pub charge: [u32; 2],
 }
 
 /// The hardware side of the decisions (targets/*/power.rs).
@@ -854,6 +857,12 @@ pub trait Board {
     fn take_alarm(&mut self) -> Option<u64> {
         None
     }
+    /// Run the battery charger once a sample (charger.rs `Charger::tick`)
+    /// with the battery's temperature, None without a good reading; its
+    /// report words, or 0 where the board drives no charger.
+    fn charge(&mut self, _battery_mc: Option<i32>, _now: u64) -> [u32; 2] {
+        [0, 0]
+    }
 }
 
 /// Thermal samples are taken at most this often.
@@ -877,6 +886,7 @@ pub struct Manager {
     last_wake: u32,
     suspends: u32,
     pub dvfs_mode: DvfsMode,
+    charge: [u32; 2],
 }
 
 impl Manager {
@@ -898,6 +908,7 @@ impl Manager {
             last_wake: 0,
             suspends: 0,
             dvfs_mode: DvfsMode::Auto,
+            charge: [0, 0],
         }
     }
 
@@ -1007,7 +1018,9 @@ impl Manager {
         }
         // u64::MAX: nothing.
         let mut next = u64::MAX;
-        if self.sensor || self.locks.count() != 0 {
+        // A driven charger needs its watchdog kicked (charger.rs: every
+        // sample, inside the chip's 40 s).
+        if self.sensor || self.locks.count() != 0 || self.charge[0] != 0 {
             next = HOUSEKEEPING_MS;
         }
         // The governor follows the load while anyone may want the CPU.
@@ -1049,6 +1062,10 @@ impl Manager {
                     self.thermal.sample(Some(mc), now);
                 }
             }
+            // The charger by the battery's temperature: the last good reading
+            // while the sensor is trusted (three failures in a row are not).
+            let mc = if self.sensor && !self.thermal.sensor_failed() { self.thermal.last_mc } else { None };
+            self.charge = board.charge(mc, now);
         }
         let table = board.opps();
         // Where the clocks really are (after `off`, the board's boot point).
@@ -1121,6 +1138,7 @@ impl Manager {
             want: self.want,
             last_wake: self.last_wake,
             suspends: self.suspends,
+            charge: self.charge,
         }
     }
 

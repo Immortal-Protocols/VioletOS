@@ -71,6 +71,23 @@ static int activate_signed(libusb_device_handle *h, const char *signature) {
         transfer(h,0x40,0x67,0,der+40,(uint16_t)(n-40))) return 1;
     return transfer(h,0x40,0x68,0,NULL,0);
 }
+// VIOLET_USB_PORT=BUS-PORT.PORT... picks one handset when several are attached
+// (moto-debug lists them with VIOLET_USB_PORT=list); unset, any handset is used.
+static void usb_port(libusb_device *dev, char *out, size_t size) {
+  uint8_t ports[8];
+  int n = libusb_get_port_numbers(dev, ports, 8);
+  int at = snprintf(out, size, "%u", libusb_get_bus_number(dev));
+  for (int i = 0; i < n && at > 0 && (size_t)at < size; i++)
+    at += snprintf(out + at, size - at, i ? ".%u" : "-%u", ports[i]);
+}
+static int usb_port_wanted(libusb_device *dev) {
+  const char *want = getenv("VIOLET_USB_PORT");
+  if (!want || !*want || !strcmp(want, "list"))
+    return 1;
+  char path[64];
+  usb_port(dev, path, sizeof path);
+  return !strcmp(path, want);
+}
 int main(int argc,char **argv) {
     int radio = argc == 3 && !strcmp(argv[1], "activate-radio");
     int diagnostics = argc == 3 && !strcmp(argv[1], "activate-diagnostics");
@@ -85,7 +102,7 @@ int main(int argc,char **argv) {
     for(ssize_t i=0;i<count;i++) {
         struct libusb_device_descriptor d;
         libusb_device_handle *h=NULL;
-        if(libusb_get_device_descriptor(devices[i],&d)||d.idVendor!=0x1209||d.idProduct!=1||
+        if(libusb_get_device_descriptor(devices[i],&d)||d.idVendor!=0x1209||d.idProduct!=1||!usb_port_wanted(devices[i])||
            libusb_open(devices[i],&h)<0)continue;
         unsigned char name[64];
         if(libusb_get_string_descriptor_ascii(h,d.iProduct,name,sizeof name)>0 &&

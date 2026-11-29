@@ -1,5 +1,5 @@
 //! Full-speed, endpoint-zero-only status device for the developer handset.
-use crate::protocol::{delay_ms, ticks, ticks_per_ms, Message, EXECUTE, OK};
+use crate::protocol::{delay_ms, ticks, ticks_per_ms, Message, EXECUTE, OK, POWER_USB_HOST};
 const USB: usize = 0x09000000;
 const PHY: usize = 0x09001800;
 const CSR: usize = 0x12;
@@ -196,6 +196,10 @@ pub fn run() -> ! {
             pending_out=None;
             install_out=None;
             address = None;
+            if configuration != 0 {
+                // The charger's input limit: no host has the phone now.
+                Message::new(EXECUTE, POWER_USB_HOST, 0).call(6);
+            }
             configuration = 0;
             action_after_status = None;
             put(0, 0);
@@ -341,6 +345,9 @@ pub fn run() -> ! {
                 configuration = c as u8;
                 progress(7,u32::from(byte(0x60)));
                 put_half(CSR, 0x48);
+                // A USB host has configured the phone: Power holds the charger
+                // to the host's 500 mA (services/power/charger.rs).
+                Message::new(EXECUTE, POWER_USB_HOST, u32::from(c)).call(6);
             }
             (0x80, 8, 0, 0) => send(&[configuration], len),
             (0x80 | 0x81 | 0x82, 0, 0, 0) => send(&[0, 0], len),

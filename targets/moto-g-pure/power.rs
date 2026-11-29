@@ -1,4 +1,5 @@
 //! MT6765 WACS2 and MT6357 channel 0 (battery voltage).
+use crate::process::charger::{self, Charger};
 use crate::process::policy::{percent_from_millivolts, Board, DvfsStep, Field, Opp, Reading, Regs, Sequence, Snapshot, Zone};
 use crate::protocol::*;
 
@@ -232,6 +233,8 @@ pub struct Hardware {
     residency: [u32; 16],
     changes: u32,
     entered: u64,
+    /// The battery charger on I2C5 (charger.rs).
+    pub charger: Charger,
 }
 
 /// The two eFuse words the speed bin comes from, from the devinfo words the
@@ -248,7 +251,7 @@ impl Hardware {
     /// Read what the bootloader left, and if it all checks out, take the
     /// clocks and supply to the slowest point; the governor goes from there.
     pub fn start() -> Self {
-        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: sensors::Meter::new(), last_temp_sample: 0, residency: [0; 16], changes: 0, entered: 0 };
+        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: sensors::Meter::new(), last_temp_sample: 0, residency: [0; 16], changes: 0, entered: 0, charger: Charger::new() };
         // The 32-bit image does not scale: its catalog has no room for the
         // tables (and it has not been run with them).
         if cfg!(target_arch = "arm") {
@@ -378,6 +381,111 @@ impl Board for Hardware {
     // Touch's; nothing here is known to be safe to switch off with them.
     fn screen_peripherals(&mut self, _: bool) {}
     fn publish(&mut self, _: &Snapshot) {}
+    fn charge(&mut self, battery_mc: Option<i32>, now: u64) -> [u32; 2] {
+        self.charger.tick(&mut ChargerBus, battery_mc, now).words()
+    }
+}
+
+// ------------------------------------------------------------ charger
+
+/// I2C5, which carries the charger (Motorola's ellis overlay: `&i2c5`,
+/// `bq25601@6B`), mapped by the supervisor at 0x09005000. LK left its pins
+/// in I2C mode; the supervisor ungates its clock (ifr_i2c_ap).
+const I2C: usize = 0x09005000;
+const CHARGER_ADDR: u32 = 0x6b;
+// i2c-mtk.c, register map version 2 (the same block as Audio's I2C0).
+const I2C_DATA: usize = 0x00;
+const I2C_SLAVE_ADDR: usize = 0x04;
+const I2C_INTR_MASK: usize = 0x08;
+const I2C_INTR_STAT: usize = 0x0c;
+const I2C_CONTROL: usize = 0x10;
+const I2C_TRANSFER_LEN: usize = 0x14;
+const I2C_TRANSAC_LEN: usize = 0x18;
+const I2C_DELAY_LEN: usize = 0x1c;
+const I2C_TIMING: usize = 0x20;
+const I2C_START: usize = 0x24;
+const I2C_EXT_CONF: usize = 0x28;
+const I2C_LTIMING: usize = 0x2c;
+const I2C_HS: usize = 0x30;
+const I2C_IO_CONFIG: usize = 0x34;
+const I2C_FIFO_ADDR_CLR: usize = 0x38;
+const I2C_MCU_INTR: usize = 0x40;
+const I2C_TRANSFER_LEN_AUX: usize = 0x44;
+const I2C_CLOCK_DIV: usize = 0x48;
+const I2C_DEBUGCTRL: usize = 0xe8;
+// Transfers that worked and failed, and the last failure's INTR_STAT (`power hw 18`).
+static mut I2C_OK: u32 = 0;
+static mut I2C_FAIL: u32 = 0;
+fn i2c_w(reg: usize, v: u32) {
+    unsafe {
+        ((I2C + reg) as *mut u32).write_volatile(v);
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+fn i2c_r(reg: usize) -> u32 {
+    unsafe { ((I2C + reg) as *const u32).read_volatile() }
+}
+/// One transaction, FIFO mode and polled, as Audio's: write `out`, then
+/// (with a repeated start) read `input.len()` bytes.
+fn i2c_transfer(addr: u32, out: &[u8], input: &mut [u8]) -> bool {
+    let read = !input.is_empty();
+    i2c_w(I2C_DEBUGCTRL, 0x28);
+    i2c_w(I2C_CLOCK_DIV, 0x0404); // clock-div 5 from the device tree
+    // The slowest divider pair (8 x 64): under 30 kHz for any i2c_ck up to 136 MHz.
+    i2c_w(I2C_CONTROL, 0x20 | 0x08 | if read { 0x10 | 0x02 } else { 0 });
+    i2c_w(I2C_EXT_CONF, 0x8001);
+    i2c_w(I2C_DELAY_LEN, 0x0a);
+    i2c_w(I2C_IO_CONFIG, 0x0003); // open drain
+    i2c_w(I2C_TIMING, (7 << 8) | 63);
+    i2c_w(I2C_LTIMING, (7 << 6) | 63);
+    i2c_w(I2C_HS, 0);
+    i2c_w(I2C_SLAVE_ADDR, addr << 1);
+    i2c_w(I2C_INTR_STAT, 0x1ff);
+    i2c_w(I2C_FIFO_ADDR_CLR, 1);
+    i2c_w(I2C_INTR_MASK, 0x2f | 0x100 | 0x20);
+    i2c_w(I2C_TRANSFER_LEN, out.len() as u32);
+    if read {
+        i2c_w(I2C_TRANSFER_LEN_AUX, input.len() as u32);
+        i2c_w(I2C_TRANSAC_LEN, 2);
+    } else {
+        i2c_w(I2C_TRANSAC_LEN, 1);
+    }
+    for &b in out {
+        unsafe { ((I2C + I2C_DATA) as *mut u8).write_volatile(b) };
+    }
+    i2c_w(I2C_MCU_INTR, 1);
+    i2c_w(I2C_START, 1);
+    let start = unsafe { ticks() };
+    let mut stat;
+    loop {
+        stat = i2c_r(I2C_INTR_STAT) & 0x1ff;
+        if stat != 0 || unsafe { ticks().wrapping_sub(start) >= ticks_per_ms * 20 } {
+            break;
+        }
+    }
+    i2c_w(I2C_INTR_STAT, 0x1ff);
+    // Completion alone; any of ACKERR, HS NACK, arbitration, timeout or bus error fails.
+    if stat & 0x16e != 0 || stat & 1 == 0 {
+        i2c_w(I2C_FIFO_ADDR_CLR, 1);
+        unsafe { I2C_FAIL = I2C_FAIL.wrapping_add(1) & 0xffff | (stat | 0x8000) << 16 };
+        return false;
+    }
+    for b in input.iter_mut() {
+        *b = unsafe { ((I2C + I2C_DATA) as *const u8).read_volatile() };
+    }
+    unsafe { I2C_OK = I2C_OK.wrapping_add(1) };
+    true
+}
+/// The charger's registers, for charger.rs.
+struct ChargerBus;
+impl charger::Bus for ChargerBus {
+    fn read(&mut self, reg: u8) -> Option<u8> {
+        let mut b = [0];
+        i2c_transfer(CHARGER_ADDR, &[reg], &mut b).then_some(b[0])
+    }
+    fn write(&mut self, reg: u8, value: u8) -> Option<()> {
+        i2c_transfer(CHARGER_ADDR, &[reg, value], &mut []).then_some(())
+    }
 }
 
 /// cpu0's clock in kHz, measured: a chain of 64 dependent adds per pass (one
@@ -449,7 +557,10 @@ fn gauge_raw() -> [u32; 3] {
 /// governor (bin, why not, point, supplies, boot clocks, load, battery
 /// temperature); 6 the load meter; 7 the charger; 8-9 the time at each
 /// point and the changes made; 10-11 the loader's devinfo; 12-16 the I2C
-/// devices LK's device tree names (the first fifteen).
+/// devices LK's device tree names (the first fifteen); 17 the battery
+/// charger's registers; 18 its last report, the I2C counts, the battery's
+/// voltage and the fuel gauge (which latches it); 19 the charger's
+/// registers 0x00-0x07 as Power found them at start (the bootloader's).
 pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
     let words: [u32; 12] = match page {
         // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
@@ -556,6 +667,38 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             let base = HANDOFF + 0xe00 + (page as usize - 12) * 48;
             for (i, v) in w.iter_mut().enumerate() {
                 *v = unsafe { ((base + 4 * i) as *const u32).read_volatile() };
+            }
+            w
+        }
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
+        17 => {
+            // The charger's registers 0x00-0x0b (0xdead00nn where a read failed).
+            let mut w = [0; 12];
+            for (i, v) in w.iter_mut().enumerate() {
+                *v = charger::Bus::read(&mut ChargerBus, i as u8).map_or(0xdead_0000 | i as u32, u32::from);
+            }
+            w
+        }
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
+        18 if ready() => {
+            // The charger's last report, the I2C counts, and the battery: mV
+            // and the fuel gauge's latched current (raw, page 3's word 7).
+            let c = &board.charger;
+            let [a, b] = c.last.words();
+            let g = gauge_raw();
+            [a, b, u32::from(c.last.status2), c.last.rewrites, c.id.map_or(0xffff_ffff, u32::from),
+             unsafe { I2C_OK }, unsafe { I2C_FAIL }, millivolts().unwrap_or(0), g[0], g[1], g[2], crate::process::now_ms() as u32]
+        }
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
+        19 => {
+            // The charger's registers 0x00-0x07 as Power found them (LK's).
+            let f = board.charger.found;
+            let mut w = [0; 12];
+            for (v, b) in w.iter_mut().zip(f) {
+                *v = u32::from(b);
             }
             w
         }

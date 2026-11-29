@@ -1650,6 +1650,12 @@ static void wire(void) {
     device(CAMERA, 0x11009000, 0x09002000, 12); // I2C2: the rear camera's control bus
   device(RADIO, 0x1100c000, 0x09010000, 12);
   device(TOUCH, 0x11013000, 0x09003000, 12);
+  // I2C5: the battery charger, for Power (services/power/charger.rs). LK
+  // leaves its pins in I2C mode; the AP I2C clock (ifr_i2c_ap, which I2C0
+  // shares) may be gated, so ungate it.
+  device(POWER, 0x11016000, 0x09005000, 12);
+  *((volatile unsigned *)0x09701000 + 0x84 / 4) = 1u << 11;
+  __asm__ volatile("dsb sy" ::: "memory");
   device(USB_DIAG, 0x11200000, 0x09000000, 12);
   if (procs[AUDIO].package) {
     // AFE registers, then its 36 KiB SRAM (the playback buffer).

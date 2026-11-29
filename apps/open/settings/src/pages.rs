@@ -86,6 +86,9 @@ pub struct Status {
     pub relay: String,
     pub relay_failure: u32,
     pub battery: i32,
+    /// The charger's state, as `power` in /dev/violet/sys prints it
+    /// ("charging", "full", "too-hot", ...; empty or "none" without one).
+    pub charge: String,
     pub volume: i32,
     pub city: usize,
     /// The system clock was set from the network ("time" in /dev/violet/sys).
@@ -394,7 +397,11 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
             header(c, f, v, "‹ Settings", "Power");
             let card = Rect::new(40, 230, W as i32 - 40, 500);
             slab(c, card, 30.0, PAPER_RAISED);
-            f.medium(36.0).draw(c, if s.battery >= 0 { format!("Battery {}%", s.battery) } else { "Power button".into() }.as_str(), 80, 300, CREAM);
+            let end = f.medium(36.0).draw(c, if s.battery >= 0 { format!("Battery {}%", s.battery) } else { "Power button".into() }.as_str(), 80, 300, CREAM);
+            if let Some(label) = charge_label(&s.charge) {
+                // Beside the battery, smaller: "Battery 82%  Charging".
+                f.regular(28.0).draw(c, label, end + 24, 300, MUTED);
+            }
             paragraph(c, &f.regular(28.0), "Press the power button to turn the screen off, and again to turn it on. Hold it on any screen to power off.", 80, 360, card.width() - 80, MUTED);
             let confirm = v.confirm == Some(CONFIRM_POWER);
             let bg = if v.pressed == Some(Hit::PowerOff) { PAPER_PRESSED } else if confirm { ALERT } else { PAPER_RAISED };
@@ -411,7 +418,12 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
             let rows = [
                 ("System", "VioletOS".to_string()),
                 ("Kernel", "seL4 microkernel".to_string()),
-                ("Battery", if s.battery >= 0 { format!("{}%", s.battery) } else { "—".into() }),
+                ("Battery", match (s.battery >= 0, charge_label(&s.charge)) {
+                    (true, Some(label)) => format!("{}% · {}", s.battery, label),
+                    (true, None) => format!("{}%", s.battery),
+                    (false, Some(label)) => label.into(),
+                    (false, None) => "—".into(),
+                }),
                 ("Volume", if s.volume >= 0 { s.volume.to_string() } else { "—".into() }),
                 ("Agent apps", s.installed.len().to_string()),
                 ("Wi-Fi", s.wifi.clone()),
@@ -422,5 +434,17 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
                 value.draw(c, &value.fit(v, card.x1 - 40 - 300), 300, y, CREAM);
             }
         }
+    }
+}
+
+/// What the Power page and About say about the charger (`charge=` of `power`).
+pub fn charge_label(state: &str) -> Option<&'static str> {
+    match state {
+        "charging" => Some("Charging"),
+        "full" => Some("Charged"),
+        "too-hot" => Some("Not charging: too hot"),
+        "too-cold" => Some("Not charging: too cold"),
+        "not-charging" | "no-temperature" | "fault" => Some("Plugged in, not charging"),
+        _ => None,
     }
 }

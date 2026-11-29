@@ -34,6 +34,9 @@ pub mod storage;
 /// Power's policy: wake locks and the thermal and frequency governors.
 #[path = "../../services/power/policy.rs"]
 pub mod power;
+/// Power's battery charger (the BQ25601 family's registers and decisions).
+#[path = "../../services/power/charger.rs"]
+pub mod charger;
 /// The supervisor's check of full-system update manifests.
 #[path = "../../system/package-manager/ota.rs"]
 pub mod ota;
