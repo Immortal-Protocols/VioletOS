@@ -221,6 +221,36 @@ impl VsramRule {
     }
 }
 
+/// How far VSRAM_PROC may be above VPROC while the two move, and how far
+/// VPROC stays below it on the way: Linux's mediatek-cpufreq voltage
+/// tracking (max_volt_shift, min_volt_shift). One jump of each rail broke
+/// that on the phone: from the slowest point (VPROC 0.6 V, VSRAM_PROC
+/// 0.9 V) to the fastest, VSRAM_PROC went to 1.125 V with VPROC still at
+/// 0.6 V, and the SoC stopped in the settle that followed (the watch words,
+/// November 29, 2026), most often under Bluetooth and Wi-Fi load, which
+/// moves the governor most. Each step is now at most this far apart; the
+/// rule's own resting gap (0.3 V at the slowest point) is kept as it was.
+pub const MAX_SHIFT_UV: u32 = 200_000;
+pub const MIN_SHIFT_UV: u32 = 100_000;
+
+/// The next (VPROC, VSRAM_PROC) on the way from `now` to `to`, both on the
+/// regulators' grid: VSRAM_PROC first and at most MAX_SHIFT_UV above VPROC
+/// going up, VPROC first and at most MAX_SHIFT_UV below VSRAM_PROC going
+/// down; where the rule rests wider apart than that (its floor), as the rule
+/// says. Pure, so the host tests walk it.
+pub fn track_step(rule: &VsramRule, now: (u32, u32), to: (u32, u32)) -> (u32, u32) {
+    let ((p, s), (tp, ts)) = (now, to);
+    if tp >= p && ts >= s {
+        let s_next = ts.min((p + MAX_SHIFT_UV).max(rule.for_vproc(p))).max(s);
+        let p_next = if s_next >= ts { tp } else { tp.min(s_next.saturating_sub(MIN_SHIFT_UV)).max(p) };
+        (p_next, s_next)
+    } else {
+        let p_next = if s <= ts { tp } else { tp.max(s.saturating_sub(MAX_SHIFT_UV)).min(p) };
+        let s_next = ts.max(rule.for_vproc(p_next)).min(s);
+        (p_next, s_next)
+    }
+}
+
 /// The hardware edge: the two register windows, the PMIC, a delay.
 pub trait Hw {
     fn apmixed(&mut self, offset: usize) -> u32;
@@ -383,6 +413,9 @@ impl Cpufreq {
     }
     fn restore_supply(&mut self, hw: &mut impl Hw) -> bool {
         let b = self.boot;
+        if let Some(rule) = self.vsram {
+            return self.track(hw, &rule, b.vproc_uv, b.vsram_uv);
+        }
         if b.vsram_uv > self.vsram_uv && !self.set_rail(hw, VSRAM_PROC, self.vsram_uv, b.vsram_uv) {
             return false;
         }
@@ -421,13 +454,7 @@ impl Cpufreq {
         let Some(sel) = vosel(uv) else { return false };
         let target = vosel_uv(sel);
         if let Some(rule) = self.vsram {
-            let vsram = rule.for_vproc(target);
-            if vsram > self.vsram_uv && !self.set_rail(hw, VSRAM_PROC, self.vsram_uv, vsram) {
-                return false;
-            }
-            if vsram > self.vsram_uv {
-                self.vsram_uv = vsram;
-            }
+            return self.track(hw, &rule, target, rule.for_vproc(target));
         } else if target > self.boot.vsram_uv {
             return false;
         }
@@ -438,13 +465,46 @@ impl Cpufreq {
             return false;
         }
         self.vproc_uv = target;
-        if let Some(rule) = self.vsram {
-            let vsram = rule.for_vproc(target);
-            if vsram < self.vsram_uv && self.set_rail(hw, VSRAM_PROC, self.vsram_uv, vsram) {
-                self.vsram_uv = vsram;
+        true
+    }
+
+    /// Both rails to (`vproc`, `vsram`) in `track_step`'s steps. False if a
+    /// write or a read-back failed: VPROC is then counted at the lower of
+    /// where it was and where it was going (nothing faster runs on it), and
+    /// VSRAM_PROC is left where it last read back (at or above VPROC).
+    fn track(&mut self, hw: &mut impl Hw, rule: &VsramRule, vproc: u32, vsram: u32) -> bool {
+        for _ in 0..32 {
+            let now = (self.vproc_uv, self.vsram_uv);
+            if now == (vproc, vsram) {
+                return true;
+            }
+            let (p, s) = track_step(rule, now, (vproc, vsram));
+            if (p, s) == now {
+                return false;
+            }
+            // Going up VSRAM_PROC moves first; going down VPROC does.
+            let up = p >= now.0 && s >= now.1;
+            if up && s != now.1 {
+                if !self.set_rail(hw, VSRAM_PROC, now.1, s) {
+                    return false;
+                }
+                self.vsram_uv = s;
+            }
+            if p != now.0 {
+                if !self.set_rail(hw, VPROC, now.0, p) {
+                    self.vproc_uv = now.0.min(p);
+                    return false;
+                }
+                self.vproc_uv = p;
+            }
+            if !up && s != now.1 {
+                if !self.set_rail(hw, VSRAM_PROC, now.1, s) {
+                    return false;
+                }
+                self.vsram_uv = s;
             }
         }
-        true
+        false
     }
 
     fn set_rail(&mut self, hw: &mut impl Hw, rail: Rail, from: u32, to: u32) -> bool {

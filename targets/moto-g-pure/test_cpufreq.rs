@@ -52,6 +52,7 @@ struct Model {
     written: Option<u16>,
     writes: usize,
     pll_writes: usize,
+    vproc_writes: usize,
     clock_us: u64,
 }
 impl Model {
@@ -81,6 +82,10 @@ impl Model {
             assert!(v >= need, "{name} at {khz} kHz on {v} uV (needs {need})");
         }
         assert!(self.vsram_uv() >= v, "VSRAM {} below VPROC {v}", self.vsram_uv());
+        // Never further above VPROC than the tracking allows (or the rule
+        // rests at): the jump that stopped the phone broke this.
+        let limit = (v + MAX_SHIFT_UV).max(VSRAM.for_vproc(v));
+        assert!(self.vsram_uv() <= limit, "VSRAM {} is {} uV above VPROC {v}", self.vsram_uv(), self.vsram_uv() - v);
     }
 }
 impl Hw for Model {
@@ -125,7 +130,9 @@ impl Hw for Model {
         let uv = vosel_uv(value);
         if addr == VPROC.vosel {
             let table = &tables::L[self.level];
-            assert!(table.iter().any(|p| vosel(p.uv) == Some(value & 0x7f)) || uv == 800_000, "VPROC {uv} uV is no point's");
+            // A point's supply, the boot's, or a step of the tracking between them.
+            assert!((table[0].uv..=table[15].uv).contains(&uv) || uv == 800_000, "VPROC {uv} uV is outside the table");
+            self.vproc_writes += 1;
         } else {
             assert!((900_000..=1_125_000).contains(&uv), "VSRAM {uv} uV");
         }
@@ -554,6 +561,55 @@ fn the_load_meter() {
     m0.load(100, c(1, 26_000, 0));
     let one = sensors::meter_read(1, |w| if w >= 0xf20 / 4 { 0 } else { page[w] }).1;
     assert_eq!(sensors::busier(m0.load(200, c(2, 52_000, 13_000)), m1.load(200, one)), Some(50));
+}
+
+/// The hang on the phone (November 29, 2026): the governor's climb from the
+/// slowest point to the fastest set VSRAM_PROC to 1.125 V while VPROC was
+/// still at 0.6 V, and the SoC stopped. Both ways now go in steps that keep
+/// the two within MAX_SHIFT_UV (Model::check, after every write), and end
+/// where they ended before.
+#[test]
+fn the_rails_climb_and_fall_together() {
+    let mut p = Phone::boot();
+    let mut g = Manager::new(ZONE, 0);
+    let before = p.m.vproc_writes;
+    assert!(g.set_dvfs(&mut p, DvfsMode::Pinned(15), 0));
+    assert_eq!((p.m.vproc_uv(), p.m.vsram_uv()), (1_118_750, 1_125_000));
+    assert!(p.m.vproc_writes - before >= 3, "VPROC climbed in steps");
+    assert!(g.set_dvfs(&mut p, DvfsMode::Pinned(0), 100));
+    assert_eq!((p.m.vproc_uv(), p.m.vsram_uv()), (600_000, 900_000));
+    assert!(g.set_dvfs(&mut p, DvfsMode::Pinned(15), 200));
+    assert!(g.set_dvfs(&mut p, DvfsMode::Off, 300));
+    assert_eq!((p.m.vproc_uv(), p.m.vsram_uv()), (800_000, 900_000));
+    // Every pair of points, both ways.
+    for a in 0..16 {
+        for b in 0..16 {
+            assert!(g.set_dvfs(&mut p, DvfsMode::Pinned(a), 1_000 + 200 * (16 * a + b) as u64));
+            assert!(g.set_dvfs(&mut p, DvfsMode::Pinned(b), 1_100 + 200 * (16 * a + b) as u64));
+            let uv = p.c.l_table()[b].uv;
+            assert_eq!((p.m.vproc_uv(), p.m.vsram_uv()), (vosel_uv(vosel(uv).unwrap()), VSRAM.for_vproc(vosel_uv(vosel(uv).unwrap()))));
+        }
+    }
+}
+
+#[test]
+fn a_tracking_step_always_moves() {
+    // From anywhere the rule allows to anywhere it allows, in a few steps.
+    for p in (600_000..=1_118_750).step_by(6_250 * 4) {
+        for tp in (600_000..=1_118_750).step_by(6_250 * 4) {
+            let mut now = (p, VSRAM.for_vproc(p));
+            let to = (tp, VSRAM.for_vproc(tp));
+            let mut steps = 0;
+            while now != to {
+                let next = track_step(&VSRAM, now, to);
+                assert_ne!(next, now, "stuck at {now:?} on the way to {to:?}");
+                assert!(next.1 >= next.0 && next.1 <= (next.0 + MAX_SHIFT_UV).max(VSRAM.for_vproc(next.0)), "{next:?}");
+                now = next;
+                steps += 1;
+                assert!(steps < 16);
+            }
+        }
+    }
 }
 
 #[test]
