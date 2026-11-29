@@ -44,6 +44,9 @@ extern crate violet_verify;
 
 /// The air around the phone's Bluetooth controller: a fake controller and remote hosts.
 pub mod bluetooth;
+/// Classic Bluetooth profiles (host-tested only; not in the image).
+#[path = "../../services/bluetooth/classic/mod.rs"]
+pub mod classic;
 pub mod display;
 pub mod kernel;
 pub mod open;
