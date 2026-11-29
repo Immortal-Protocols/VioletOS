@@ -129,7 +129,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None):
     from package_format import package_abi, radio_abi
     # The architecture comes from VIOLET_ARCH (violet_arch.py): aarch32 unless set.
     # It decides the Rust target, the link, and the architecture recorded in
@@ -163,7 +163,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         "launcher": repo / "apps/launcher/process.rs",
         "runtime": repo / "runtime/process.rs",
         "display": repo / "services/display/process.rs",
-        "radio": repo / "services/radio/process.rs",
+        "radio": radio_backend or repo / "services/radio/process.rs",
         "power": repo / "services/power/process.rs",
         "audio": repo / "services/audio/process.rs",
         "camera": repo / "services/camera/process.rs",
@@ -245,7 +245,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             continue
         modules = {"protocol": repo / "runtime/protocol.rs"}
         if name == "power":
-            modules["power_backend"] = board / "power.rs"
+            modules["power_backend"] = power_backend or board / "power.rs"
         if name == "audio":
             modules["audio_backend"] = board / "audio.rs"
         if name == "camera":
@@ -419,7 +419,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             shim = dest / "procmgr-sel4.o"
             run([*common, *incs, "-DNDEBUG", "-std=gnu11", "-I", platform_include, "-c", repo / "system/procmgr/sel4.c", "-o", shim])
             tls_objects.append(shim)
-        if name == "radio" and target == "qemu":
+        if name == "radio" and target == "qemu" and radio_backend is None:
             import sys
 
             sys.path.insert(0, str(repo / "services/radio"))

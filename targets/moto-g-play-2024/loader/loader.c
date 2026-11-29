@@ -1,7 +1,7 @@
 /* VioletOS AArch64 seL4 loader for Moto G Play 2024 (fogona).
  *
  * Entered at EL1 with MMU/D-cache off. Prepares clean DRAM regions for:
- *   - Virtual device + catalog scratch (0xc5000000..0xc5900000), battery + VRK1
+ *   - Virtual device + catalog scratch (0xc5000000..0xc5900000), VRK1
  *   - /apps initfs.cpio (0xd0000000)
  *   - seL4 kernel ELF (0xc0000000)
  *   - VioletOS Supervisor root task binary (0xc0400000, ROOT_BYTES window)
@@ -32,7 +32,6 @@ typedef unsigned char u8;
 
 #define SCRATCH_PA   0xc5000000ul
 #define SCRATCH_SIZE 0x00900000ul
-#define POWER_PA     0xc5012000ul
 #define ROOT_KEY_PA  0xc5013000ul
 #define APPS_PA      0xd0000000ul
 
@@ -524,11 +523,8 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 
     if (!check_elf(kernel_elf)) die("bad kernel ELF");
 
-    /* 1. Zero virtual device + catalog scratch region and pre-seed Power + VRK1. */
+    /* 1. Zero virtual device + catalog scratch region and install the developer VRK1. */
     fast_zero(SCRATCH_PA, SCRATCH_SIZE);
-    volatile u32 *pwr = (volatile u32 *)POWER_PA;
-    pwr[0] = 85u;     /* 85% battery */
-    pwr[2] = 28000u;  /* 28 C */
     u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);
     if (vrk_len <= 4096ul) fast_copy(ROOT_KEY_PA, vrk_blob, vrk_len);
 

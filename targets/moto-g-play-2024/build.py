@@ -120,6 +120,7 @@ def build_kernel(out, timeout_sec=0):
             "-DKernelVerificationBuild=OFF",
             "-DKernelArmExportVCNTUser=ON",
             "-DKernelArmExportPTMRUser=OFF",
+            "-DKernelAllowSMCCalls=ON",
             "-DKernelMaxNumNodes=1",
             "-DKernelRootCNodeSizeBits=16",
             "-DKernelArmHypervisorSupport=OFF",
@@ -226,6 +227,7 @@ def build(out, timeout_sec=0, skip_initfs=False):
 
     shims = []
     for source in [
+        HERE / "poweroff.c",
         REPO / "services/touch/events.c",
         REPO / "services/storage/storage_ipc.c",
         REPO / "platform/sel4/board/watchdog.c",
@@ -240,7 +242,9 @@ def build(out, timeout_sec=0, skip_initfs=False):
 
     packages.components(
         REPO, out, cc, common, incs, rustc, shims,
-        None, None, None, "qemu", touch_backend=HERE / "touch.rs",
+        storage_backend=HERE / "storage.rs", target="qemu",
+        touch_backend=HERE / "touch.rs", power_backend=HERE / "power.rs",
+        radio_backend=HERE / "radio.rs",
     )
 
     # 2. Build the Supervisor root task with built-in catalog and Fogona board wiring.

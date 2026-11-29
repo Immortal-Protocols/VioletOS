@@ -47,7 +47,7 @@ enum {
   FG_VA_FB_TOP      = 0x0e030000u,
 };
 
-static seL4_CPtr fg_fb_first;
+static seL4_CPtr fg_modem_toc, fg_fb_first;
 static unsigned fg_fb_count, fg_fb_step;
 static volatile unsigned fg_fb_top_mapped;
 
@@ -63,28 +63,25 @@ static void fg_bar(unsigned slot, unsigned color) {
 static struct device_page fg_low_devices[] = {
     /* Touch hardware: TLMM GPIO 80 (IRQ) and QUPv3 SE0 SPI0 (4 pages). */
     {TOUCH, FG_PA_TLMM_GPIO80,        0x09003000u, 0},
+    /* SPMI v5 observer, EE0. PON (SID 0, peripheral 8) is APID 0x8e. */
+    {POWER, 0x03e04000u,             0x09000000u, 0},
+    {STORAGE, 0x04804000u,           0x0a004000u, 0}, /* UFSHCI */
     {TOUCH, FG_PA_QUP_SPI0,           0x09008000u, 0},
     {TOUCH, FG_PA_QUP_SPI0 + 0x1000u, 0x09009000u, 0},
     {TOUCH, FG_PA_QUP_SPI0 + 0x2000u, 0x0900a000u, 0},
     {TOUCH, FG_PA_QUP_SPI0 + 0x3000u, 0x0900b000u, 0},
 };
 
-/* Virtual RAM-backed device pages (mirroring QEMU's devices[], mapped Normal Cacheable
- * on real ARMv8 silicon so AtomicU32::swap / LDXR / STXR in Power never faults). */
+/* Virtual RAM-backed device pages (mirroring QEMU's devices[], mapped as Normal Cacheable
+ * except the two UFS DMA pages). */
 static struct device_page fg_ram_devices[] = {
-    {RADIO,   0xc5001000u, 0x09004000u, 0},
-    {STORAGE, 0xc5002000u, 0x0a000000u, 0},
-    {RADIO,   0xc5003000u, 0x09001000u, 0},
-    {RADIO,   0xc5004000u, 0x09003000u, 0},
     {0,       0xc5005000u, 0x0a003000u, 0},
     {TOUCH,   FG_PA_TOUCH_MBOX, 0x09006000u, 0}, /* Touch inject/debug mailbox */
+    {STORAGE, 0xc5008000u, 0x0a008000u, 0}, /* UFS transfer and command descriptors */
+    {STORAGE, 0xc5009000u, 0x0a009000u, 0}, /* UFS 4 KiB native block */
     {TOUCH,   0xc5010000u, 0x09005000u, 0},
-    {RADIO,   0xc5011000u, 0x09000000u, 0},
-    {POWER,   0xc5012000u, 0x09000000u, 0},
     {STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},   /* Device root key blob (RO) */
     {STORAGE, 0xc5200000u, 0x0b000000u, 0},
-    {RADIO,   0xc5201000u, 0x09002000u, 0},
-    {RADIO,   0xc5202000u, 0x09005000u, 0},
     {0,       0xc5203000u, 0x0b003000u, 0},
     {AUDIO,   0xc5204000u, 0x09000000u, 0}, {AUDIO, 0xc5205000u, 0x09001000u, 0},
     {AUDIO,   0xc5206000u, 0x09002000u, 0}, {AUDIO, 0xc5207000u, 0x09003000u, 0},
@@ -519,6 +516,10 @@ static void fogona_wire_devices(void) {
   fg_fb_top_mapped = 0;
   fg_wire_stage = 1;
 
+  /* The last page of Qualcomm SMEM holds its immutable partition table. */
+  device(0, 0x461ff000u, 0x0e040000u, 12);
+  fg_modem_toc = WINDOW_FIRST;
+
   /* 0. Map first 64 KiB of framebuffer (0x5c000000) early for visual stage blocks. */
   device(0, FG_PA_FB, FG_VA_FB_TOP, 16);
   fg_fb_first = WINDOW_FIRST;
@@ -589,9 +590,15 @@ static void fogona_wire_devices(void) {
 }
 
 static void fogona_map_devices(void) {
+  /* seL4 checks a nonzero SMC badge against the requested function ID. */
+  check(seL4_CNode_Mint(procs[POWER].task.caps, 14, CAP_BITS, seL4_CapInitThreadCNode,
+                        seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0x84000008u));
   fg_wire_stage = 4;
   fg_bar(3, 0xff38df82u);
-  /* Real MMIO (uncached Device) into TOUCH. */
+  check(seL4_ARM_Page_Unmap(fg_modem_toc));
+  check(seL4_ARM_Page_Map(fg_modem_toc, procs[RADIO].task.pd, 0x09000000u,
+                          seL4_CanRead, seL4_ARM_ExecuteNever));
+  /* Map each peripheral into the service that owns it. */
   for (unsigned i = 0; i < sizeof(fg_low_devices) / sizeof(*fg_low_devices); i++) {
     struct device_page d = fg_low_devices[i];
     struct task *t = &procs[d.id].task;
@@ -609,10 +616,12 @@ static void fogona_map_devices(void) {
     struct task *t = &procs[d.id].task;
     if (!t->pd) continue;
     seL4_CapRights_t rights = d.pa == FG_PA_ROOT_KEY ? seL4_CanRead : seL4_AllRights;
+    seL4_ARM_VMAttributes attrs = d.id == STORAGE && (d.pa == 0xc5008000u || d.pa == 0xc5009000u)
+                                   ? seL4_ARM_ExecuteNever : ram_attrs;
     for (unsigned k = 0; k < d.pieces; k++) {
       check(seL4_ARM_Page_Unmap(d.frame + k));
       check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),
-                              rights, ram_attrs));
+                              rights, attrs));
     }
     if (d.pa == FG_PA_OPEN_LOG) {
       seL4_CPtr copy = next_slot++;

@@ -1,0 +1,80 @@
+//! PM6125 PON, read through the AP's SPMI v5 observer channel.
+use crate::process::policy::{Board, DvfsStep, Opp, Reading, Snapshot, Zone};
+use crate::protocol::*;
+
+const PON: usize = 0x0900_0700;
+const SUBTYPE: u8 = 0x05;
+const RT_STS: u8 = 0x10;
+
+fn pon_read(register: u8) -> Option<u8> {
+    unsafe {
+        let base = PON as *mut u32;
+        base.write_volatile((1 << 27) | (u32::from(register) << 4)); // EXT_READL, one byte
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        for _ in 0..2048 {
+            let status = base.add(2).read_volatile();
+            if status & 0xf != 0 {
+                return (status & 0xf == 1).then(|| base.add(6).read_volatile() as u8);
+            }
+        }
+        None
+    }
+}
+
+pub fn key() -> Message {
+    match (pon_read(SUBTYPE), pon_read(RT_STS)) {
+        (Some(4), Some(keys)) => Message::result(u32::from(keys & 1)),
+        _ => Message::error(OFFLINE),
+    }
+}
+
+pub fn command(value: u32) -> Message {
+    match value {
+        0 | 1 => Message::result(value), // The Open Runtime handles scanout and the lock screen.
+        2 => {
+            extern "C" {
+                fn fogona_power_off();
+            }
+            unsafe { fogona_power_off() };
+            Message::error(OFFLINE) // A successful PSCI SYSTEM_OFF never returns.
+        }
+        _ => Message::error(INVALID),
+    }
+}
+
+pub fn battery_percent() -> i32 {
+    -1
+}
+pub fn read() -> Message {
+    Message::error(OFFLINE)
+}
+pub fn radio_rails(_: bool) -> Message {
+    Message::error(OFFLINE)
+}
+
+pub const ZONE: Zone = Zone {
+    warm: 60_000,
+    hot: 75_000,
+    critical: 95_000,
+    hysteresis: 5_000,
+};
+pub struct Hardware;
+impl Board for Hardware {
+    fn temperature(&mut self) -> Reading {
+        Reading::Absent
+    }
+    fn load_percent(&mut self) -> Option<u32> {
+        None
+    }
+    fn opps(&self) -> &'static [Opp] {
+        &[]
+    }
+    fn apply(&mut self, _: DvfsStep) -> bool {
+        false
+    }
+    fn power(&mut self, value: u32) -> bool {
+        command(value).op == OK
+    }
+    fn screen_peripherals(&mut self, _: bool) {}
+    fn publish(&mut self, _: &Snapshot) {}
+}

@@ -136,3 +136,5 @@ pub mod heapcount {
 }
 #[global_allocator]
 static COUNTING: heapcount::Counting = heapcount::Counting;
+#[path = "../../targets/moto-g-play-2024/storage_layout.rs"]
+mod fogona_layout;

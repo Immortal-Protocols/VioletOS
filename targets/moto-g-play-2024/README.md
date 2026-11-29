@@ -4,8 +4,9 @@ VioletOS reached Home and accepted finger input on an unlocked XT2413-2
 (`fogona`, RETUS) during a temporary fastboot boot. The loader uses the
 bootloader's 720 × 1600 scanout, uploads firmware to the Chipone ICNL9916C
 over QUP SPI, and starts AArch64 seL4. The Touch service reads the panel and
-the supervisor exposes bring-up logs over USB. Storage, radio, power, audio
-and camera still use RAM-backed fixtures. The image uses developer keys.
+the supervisor exposes bring-up logs over USB. Storage mounted a 500 MiB
+UFS volume on the handset. Power reads the PM6125 power button. Audio and
+camera use RAM fixtures. The developer image currently boots from USB.
 
 ## Reproduce the image
 
@@ -45,24 +46,76 @@ build/sel4/fogona/fogona-host status
 | `1d79499`, 60-second boot | The operator confirmed live finger input. An idle status sample also recorded failed reads. The saved logs do not pair a physical press and release with an app transition. |
 | `905d648`, latest driver | Reads coordinates while the interrupt line is low and uses the status command when polling. The image built and was written to `boot_b`. This driver revision still needs its own physical tap test. |
 
-## Next handset session
+## Storage
 
-1. **Establish the recovery path first.** On November 28, 2026, fastboot
-   reported slot A active, seven retries, and the successful flag clear.
-   Slot B was marked unbootable with zero retries. The prior session wrote
-   `vendor_boot_b`, `dtbo_b`, `vbmeta_b` and `boot_b`. Motorola rejected
-   activation of B even after accepting a factory bootloader bundle. The
-   original Android build ended in `-14`, while the factory bundle ended in
-   `-21`. Verify that stock Android boots on A and marks it successful.
-   A persistent B trial depends on identifying which signed boot-chain
-   components B actually contains and resolving Motorola's validation failure.
-2. **Verify the saved driver from RAM.** Temporarily boot the timed image,
-   capture USB status while a finger presses and releases the Settings icon,
-   and check that Settings opens. Record `touch_ok`, `touch_err`,
-   `touch_irq_lo`, `touch_xy`, `touch_down` and the Open Runtime launch log.
-   The host's `touch` command injects input and would mask the panel for the
-   rest of that boot.
-3. **Bring up persistent storage.** The stock device reports UFS at
-   `4804000.ufshc`. Begin with a read-only probe and compare its partition
-   map to the stock layout. Home currently starts from the embedded apps
-   archive and reports that it has no app extent for saved data.
+The test phone has a 500 MiB logical partition named `violetdata`. On the
+first temporary boot with UFS enabled, the Open Runtime mounted `/data` with
+status 0 and reported 131,068 KiB free for installed apps. UFS LUN 4 uses
+4 KiB native blocks. Storage finds `super` in its GPT, validates Android’s
+logical partition metadata, then translates reads and writes through the
+live extent list. On this handset the allocation occupies five extents.
+The first MiB holds checkpoints and private files, the next 128 MiB holds
+installed apps, and VioletFS uses the remaining 371 MiB for `/data`.
+
+Provisioning on a different handset changes Android’s dynamic partition
+metadata. Inspect both slot layouts with Android’s `lpdump --slot=0` and
+`lpdump --slot=1`, check for sufficient free space and a successful Android
+slot A, then enter userspace fastboot with `adb reboot fastboot`. On the
+tested device, `fastboot getvar is-userspace` returned `yes` and
+`fastboot getvar snapshot-update-status` returned `none`. With the volume
+absent and the handset owner’s approval, the following command allocated it.
+
+```sh
+fastboot create-logical-partition violetdata 524288000
+fastboot getvar partition-size:violetdata
+fastboot reboot
+```
+
+The expected size is `0x1f400000`. Check the resulting extents in Android
+before the first VioletOS boot. A future Android OTA or factory restore may
+reclaim this space. Host integration tests exercise fragmented allocations,
+conflicting slot maps, missing backup metadata and damaged checksums.
+
+## Power and Wi-Fi
+
+Power reads the PM6125 PON real-time key status on the application
+processor’s SPMI observer channel (APID 0x8e). The Open Runtime handles
+short presses and the long-press power menu. The Power service can request
+PSCI SYSTEM_OFF through a capability restricted to that function. Physical
+sleep/wake and shutdown still need handset acceptance. Battery percentage
+is unavailable until the Richtek RT9426A gauge on GENI I²C is supported.
+
+The radio service inspects the Qualcomm SMEM partition table for the
+application processor’s shared region with modem host 1. It reports Wi-Fi
+offline. The stock device tree and Android boot log identify the next
+dependency. Boot the signed `modem.mdt` on the Khaje modem remote processor
+and establish the `IPCRTR` GLINK channel. Android then discovers WLFW in
+`msm/modem/wlan_pd`, supplies `bdwlan_fogona_epa.bin`, and brings up the
+ICNSS copy engines at `0x0c800000` (SMMU stream ID `0x1a0`). The RETUS
+`-21` factory radio bundle contains `NON-HLOS.bin`, an Android sparse ext4
+image. Its `/image` directory contains the 9,100-byte modem metadata, split
+modem segments, `wlanmdsp.mbn`, board data and `regdb.bin`. The modem’s
+loadable segments fit the device tree’s 105 MiB reservation starting at
+`0x4ab00000`. The WLAN board file is 26,328 bytes with SHA-256
+`411677bd19a34eb9baba36ee5a70ac4b2192cad422defeb912bfae5422c87b8d`.
+A Wi-Fi
+acceptance run needs a real scan, association, DHCP lease and packet
+exchange. [Linux GLINK over SMEM](https://github.com/torvalds/linux/blob/v6.12/drivers/rpmsg/qcom_glink_smem.c)
+and [ath10k SNOC](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/ath/ath10k/snoc.c)
+describe the transports.
+
+## Boot slots and handset acceptance
+
+On November 28, 2026, stock Android completed boot on slot A and the
+bootloader marked A successful. B remained unbootable. The earlier work
+had written `vendor_boot_b`, `dtbo_b`, `vbmeta_b` and `boot_b`. Motorola
+rejected activation of B. The factory bootloader bundle used previously
+ends in `-21`, while Android on A ends in `-14`. The bundle’s embedded
+recipe names unsuffixed firmware partitions. Inspect the signed early-boot
+components on B before choosing a recovery or installation procedure.
+
+Use a temporary timed boot for handset testing. Capture USB status around a
+physical press and release on Settings, then confirm the Settings launch in
+the Open Runtime log. The host’s `touch` command injects input and masks the
+physical panel for the rest of that boot. Write and sync a file in `/data`,
+reboot, and verify its contents before relying on the volume for daily use.

@@ -144,3 +144,4 @@ pub fn serve_display(win: &mut [u8], len: usize) -> u32 {
         if st.mount.serve(&mut st.d, win, len, now, mount::Caller::Display) { OK } else { DENIED }
     })
 }
+mod fogona;
