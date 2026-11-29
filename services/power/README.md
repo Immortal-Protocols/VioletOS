@@ -80,7 +80,7 @@ Tested as pure code; functional in QEMU against an emulated sensor; on the hands
 
 ### Measured on the phone
 
-XT2163DL on USB, November 28, 2026, image `810ea492…` (`build/moto-package "open-run=@sys power hw 5"` and the other pages; the screen and its backlight on unless said).
+XT2163DL on USB, November 28, 2026, images `810ea492…` and (the committed tree, checked again) `2a1f28ae…` (`build/moto-package "open-run=@sys power hw 5"` and the other pages; the screen and its backlight on unless said).
 
 | What | Result |
 | --- | --- |
@@ -93,6 +93,7 @@ XT2163DL on USB, November 28, 2026, image `810ea492…` (`build/moto-package "op
 | `power dvfs off` | LK's own words back (`hw0`: ARMPLL_L `011cd89d`, CCIPLL `021713b1`), VPROC 0.8 V, CPU 0 measured 1500967 kHz; `auto` returns to point 0 |
 | Pinned 15, 0, 8, 15, 3, 12, 0, 15, 0, off, auto in a row | every change took; 19 changes this boot, no reset (uptime 173 s, then 209 s) |
 | Screen off (`@sys screen off`), then starting Home | Power `screen=0`, held at point 0, no change made; screen on: `screen=1` |
+| The committed image | first boot after the flash without a restart (uptime 64 s and on), point 0 at idle, `screen=0` and back; `join-wifi` fetched a UUID over HTTPS with scaling on |
 | Battery temperature | 29.6 to 29.7 °C idle and pinned at 2 GHz (raw `0x8551`-`0x8557`); thermal level normal throughout |
 | Battery drain | **not measurable on USB**: the charger (an external one with a power path; LK's tree says `power_path_support`, the MT6357's own charger is off, `CHR_CON1` `0x0504`) carries the phone and the battery idles: the fuel gauge's current reads 0 to −2 LSB (0 to −0.6 mA at 314 µA a step) at point 0 and at point 15 alike, and the battery stays at 4.26-4.27 V. A drain figure needs the phone off USB for an hour, or the charger put in high-impedance mode for the measurement (it is on the I2C bus at 0x1100f000 or 0x11011000 by LK's tree, `hw12`-`16`; not done). |
 
