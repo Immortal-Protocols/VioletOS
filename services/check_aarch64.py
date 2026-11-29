@@ -192,7 +192,8 @@ def crates(target, out, with_open):
                 + '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n'
                 + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;' + body + "}\n")
         small = name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
-        flags = ["-Copt-level=z" if small else "-Copt-level=s", *(["-Clto=fat"] if small else []), "-Ccodegen-units=1"]
+        # build.py links every AArch64 package with fat LTO.
+        flags = ["-Copt-level=z" if small else "-Copt-level=s", "-Clto=fat", "-Ccodegen-units=1"]
         if target == "moto" and name in ("power", "open", "launcher", "display", "procmgr"):
             flags += ["--cfg", "moto_board"]
         if name == "open":

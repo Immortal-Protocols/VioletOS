@@ -313,7 +313,13 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
-                *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else []),
+                # On AArch64 every package is: the handset's catalog holds the
+                # Bluetooth service and the file bridge beside everything else
+                # within its fixed 1.4375 MiB (package_format.HANDSET_LIMIT),
+                # and LTO takes 4 to 12 KiB from nine of its drivers (56 KiB in all).
+                # AArch32's packages stay as they were.
+                *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
+                  or arch == "aarch64" else []),
                 # The file bridge runs data.rs as /data's holder (services/files).
                 *(["--cfg", "files_bridge"] if name == "files" else []),
                 # The Open Runtime's CSpace is its own small one (pages.rs
