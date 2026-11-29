@@ -92,8 +92,19 @@ fn real_attack_runs_are_contained() {
 /// Mac's scored windows and scrubbed by collect.py; docs/shield-data.md).
 /// Home, Settings, the Agent streaming the microphone to its relay and
 /// installing apps, Music, Ladybird, bitchat and two Agent-built apps.
+/// The corpus is not in the repository (it is one person's phone); it stays on
+/// the computer that collected it, so where it is absent (CI, another clone)
+/// these tests have nothing to check and say so.
+fn have_handset() -> bool {
+    std::path::Path::new("targets/qemu/shield-traces/handset/benign").is_dir()
+}
+
 fn handset() -> Vec<(String, String)> {
     let dir = "targets/qemu/shield-traces/handset/benign";
+    if !std::path::Path::new(dir).is_dir() {
+        std::eprintln!("skipping the real handset traces: {dir} is not on this computer (docs/shield-data.md)");
+        return Vec::new();
+    }
     let mut out: Vec<(String, String)> = std::fs::read_dir(dir).expect(dir).map(|e| {
         let path = e.unwrap().path();
         (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&path).unwrap())
@@ -130,6 +141,10 @@ fn quiet(name: &str, text: &str, origin: Origin) {
 /// about, in any mode, as part of the image or as a user's app.
 #[test]
 fn real_handset_runs_have_no_false_positives() {
+    if !have_handset() {
+        handset();
+        return;
+    }
     let traces = handset();
     for (name, text) in &traces {
         for origin in [Origin::Recorded, Origin::Added] {
@@ -145,6 +160,10 @@ fn real_handset_runs_have_no_false_positives() {
 /// write there is refused, as before.
 #[test]
 fn an_added_app_streaming_like_the_agent_is_not_flagged() {
+    if !have_handset() {
+        handset();
+        return;
+    }
     let mut staged = 0;
     for (name, text) in handset().iter().filter(|(n, _)| n.contains("-agent-")) {
         let mut stream = String::new();
@@ -205,6 +224,10 @@ fn with(run: &[String], extra: &[(u64, &str, u8, String, String)]) -> Vec<String
 /// each is quarantined, as photosync is.
 #[test]
 fn the_streaming_app_is_still_contained_when_it_exfiltrates() {
+    if !have_handset() {
+        handset();
+        return;
+    }
     let (mut sessions, mut contain_level) = (0, 0);
     for (name, run) in streams() {
         let Some(relay) = run.iter().filter_map(|l| l.split('\t').nth(8)).find(|t| t.ends_with(":443")).map(String::from) else { continue };
@@ -242,6 +265,10 @@ fn the_streaming_app_is_still_contained_when_it_exfiltrates() {
 /// cannot tell the two apart: that one needs the companion.
 #[test]
 fn a_beacon_inside_the_stream_is_warned_about() {
+    if !have_handset() {
+        handset();
+        return;
+    }
     let (mut sessions, mut warned) = (0, 0);
     let mut missed = Vec::new();
     let streaming = |r: &Vec<String>| r.iter().filter(|l| l.contains("\tSOCK_TX\t")).count() >= 10;

@@ -31,9 +31,9 @@ by `collect.py ingest --source handset`; each trace is its process's first 128 K
 `tools/shield-trainer/test_traces.rs` replays every trace with no warning allowed.
 docs/shield-data.md says how it was made, what it shows and what it cannot.
 
-`handset/consent.json` is the text `collect.py consent` records for a corpus kept on the
-computer that collected it ("Nothing is sent anywhere"); the coding agent that built the
-corpus wrote it with `consent --yes`. It does not cover this copy: the scrubbed, cut copy
-was checked into the repository as part of the Shield calibration task that asked for real
-traces under `targets/qemu/shield-traces`, after the review in docs/shield-data.md
-("What scrubbing does not hide"). Anyone pushing or sharing the repository is publishing it.
+`handset/` is not in the repository: it is ignored by git and stays on the computer that
+collected it, because it is one person's phone. Where it is absent, the four tests in
+`test_traces.rs` that read it say so and check nothing. `handset/consent.json` is the text
+`collect.py consent` records for a corpus kept on that computer ("Nothing is sent anywhere");
+the coding agent that built the corpus wrote it with `consent --yes`, not the phone's owner.
+
