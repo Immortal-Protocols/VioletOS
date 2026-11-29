@@ -17,7 +17,18 @@ What a hardware root of trust would add to VioletOS's storage and boot, what sta
 
 The eMMC driver ([emmc.rs](../targets/moto-g-pure/emmc.rs)) has always read the card's EXT_CSD once when Storage starts (CMD8, a read). It now keeps the RPMB and boot partition fields of that same read (`card_fields`), and the Open Runtime logs them at boot (`DISK_INFO`, [data.rs](../runtime/open/data.rs) `log_card`). No command was added: nothing else was asked of the card.
 
-PHONE_EXT_CSD
+The line on the XT2163DL in use (November 28, 2026, image from this branch, `build/moto-package open-log`):
+
+```
+[open] storage: eMMC EXT_CSD rev 8, RPMB 4096 KiB (RPMB_SIZE_MULT 32), REL_WR_SEC_C 1, WR_REL_PARAM 0x14, PARTITION_SUPPORT 0x07, PARTITION_CONFIG 0x50, BOOT_SIZE_MULT 32, BOOT_WP 0x00, BOOT_WP_STATUS 0x00, PARTITION_SETTING_COMPLETED 0, USER_WP 0x00, PRE_EOL 1, life 1/1
+```
+
+What it says (JEDEC JESD84-B51 field meanings):
+
+- **eMMC 5.1** (EXT_CSD_REV 8), with **a 4 MiB RPMB partition** (RPMB_SIZE_MULT 32 × 128 KiB). WR_REL_PARAM 0x14: EN_RPMB_REL_WR (bit 4) is set, so RPMB takes writes of up to 8 KiB as one reliable write, and the host may choose reliable writes for the user area (HS_CTRL_REL, bit 2), which is not set by default (WR_DATA_REL, bit 0, is 0).
+- **Two 4 MiB boot partitions** (BOOT_SIZE_MULT 32), the boot ROM reading boot partition 2 with acknowledge (PARTITION_CONFIG 0x50: BOOT_ACK, BOOT_PARTITION_ENABLE 2, and the user area selected for access). **Neither is write-protected** (BOOT_WP and BOOT_WP_STATUS 0: no power-on or permanent protection). That is where the preloader lives; the boot ROM checks it against the manufacturer's fused key, so writing it would not run new code, but nothing in the card stops the write. VioletOS never writes there.
+- No general-purpose or enhanced partitions (PARTITION_SETTING_COMPLETED 0), no user area write protection, the card's wear estimates at 0-10 % (life 1/1) with normal reserve blocks (PRE_EOL 1).
+- **Not in EXT_CSD: whether RPMB's key is programmed.** See below.
 
 ### In the factory files
 
