@@ -198,6 +198,10 @@ def build(out, stock_path, probe_stage=None):
     platform_include = REPO / "platform/sel4/include"
     loader_dir = REPO / "platform/sel4/loader"
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=1", "-DVIOLET_MOTO"]
+    # The display-overlay experiment (system/compositor/planes.rs): DISP_OVL0
+    # writable for Display. Never in a release (image/packages/build.py).
+    if os.environ.get("VIOLET_DISPLAY_OVERLAY") == "1" and os.environ.get("VIOLET_RELEASE") != "1":
+        defines.append("-DVIOLET_DISPLAY_OVERLAY")
 
     def run(command, **kwargs):
         subprocess.run([str(c) for c in command], cwd=out, check=True, **kwargs)

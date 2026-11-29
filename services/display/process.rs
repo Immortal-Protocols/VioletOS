@@ -11,6 +11,8 @@ use crate::protocol::*;
 mod blit;
 #[path = "../../system/compositor/display.rs"]
 mod display;
+#[path = "../../system/compositor/planes.rs"]
+mod planes;
 #[path = "../../system/compositor/scene.rs"]
 mod scene;
 #[path = "../../system/compositor/server.rs"]
@@ -31,6 +33,20 @@ const SURFACE_STEP: usize = 0x10_0000;
 const OPEN_SURFACE: usize = 0x0a20_0000;
 const RING: usize = 0x0980_7000;
 const KEY_WINDOW: usize = 0x0981_0000;
+/// Handset: Display's status page, which USB Diagnostics reads
+/// (`moto-package display-status`), and the display engine's registers:
+/// DISP_OVL0 (0x1400b000; writable only in a `display_overlay` build) and
+/// SMI larb0 (0x14003000, read-only), the display's port to memory.
+const STATUS: usize = 0x0981_1000;
+const OVL: usize = 0x0982_0000;
+const LARB0: usize = 0x0982_1000;
+/// Where scanout and the Open Runtime's surface are (supervisor.c).
+const SCANOUT_PA: u32 = 0x7945_0000;
+const OPEN_SURFACE_PA: u32 = 0xc600_0000;
+const OPEN_SURFACE_BYTES: u32 = 720 * 1600 * 4 + 4096;
+/// The status page: "VDS1" (written last), then what `publish` says.
+const STATUS_MAGIC: u32 = 0x3153_4456;
+const PUBLISH_NS: u64 = 100_000_000;
 /// Capability slots (supervisor.c, Display's block in `wire` and the
 /// handset's touch wiring): Touch's endpoint, Storage's, this process's own
 /// VSpace (to clean scanout on AArch32), and the Open Runtime's notification
@@ -68,6 +84,94 @@ const RING_CAP: u32 = 64;
 struct Board {
     /// Reports of the ring read so far (None: not looked at yet).
     read: Option<u32>,
+    /// DISP_OVL0 as the bootloader left it, and the layer the Open
+    /// Runtime's surface may use (planes.rs), in a `display_overlay` build
+    /// where the engine is as expected; None: its rows are copied.
+    engine: Option<(planes::Engine, usize)>,
+    layer: Option<Rect>,
+    /// The layers `probe` found left on over the Open Runtime's surface and
+    /// turned off (a mask, for the status page).
+    reclaimed: u32,
+    /// The status page: when it was written last, and how often.
+    published_ns: u64,
+    sequence: u32,
+}
+
+fn ovl(reg: usize) -> u32 {
+    if cfg!(moto_board) {
+        unsafe { ((OVL + reg) as *const u32).read_volatile() }
+    } else {
+        0
+    }
+}
+
+impl Board {
+    /// The engine, read once at start; a layer for the Open Runtime only in
+    /// a `display_overlay` build on the AArch64 handset.
+    /// A layer an earlier Display left on over the Open Runtime's surface (the
+    /// supervisor restarts every process and leaves the engine as it was) is
+    /// turned off first, before anything is drawn: it would show the surface
+    /// over the lock screen and the prompts.
+    fn probe(&mut self) {
+        if !cfg!(moto_board) {
+            return;
+        }
+        let mut e = planes::Engine::read(&mut |r| ovl(r));
+        if cfg!(all(display_overlay, target_arch = "aarch64")) {
+            let (after, writes) = e.reclaim(OPEN_SURFACE_PA, OPEN_SURFACE_BYTES);
+            self.reclaimed = e.left_on(OPEN_SURFACE_PA, OPEN_SURFACE_BYTES);
+            for &(reg, value) in writes.iter() {
+                unsafe { ((OVL + reg) as *mut u32).write_volatile(value) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                core::arch::asm!("dsb sy");
+            }
+            e = after;
+            self.engine = e.free_layer(SCANOUT_PA, W, scene::H).map(|n| (e, n));
+        }
+    }
+
+    /// The status page for USB Diagnostics, at most every PUBLISH_NS:
+    /// the frame budget record, the layer, and the display engine's
+    /// registers as they read now.
+    fn publish(&mut self, d: &server::Display, now: u64) {
+        if !cfg!(moto_board) || (self.published_ns != 0 && now.wrapping_sub(self.published_ns) < PUBLISH_NS) {
+            return;
+        }
+        self.published_ns = now;
+        self.sequence = self.sequence.wrapping_add(1);
+        let page = STATUS as *mut u32;
+        let put = |i: usize, v: u32| unsafe { page.add(i).write_volatile(v) };
+        put(0, 0);
+        put(1, self.sequence);
+        let n = self.engine.map_or(0, |(_, n)| n as u32);
+        put(2, cfg!(display_overlay) as u32 | (self.engine.is_some() as u32) << 1 | (self.layer.is_some() as u32) << 2 | n << 8 | self.reclaimed << 16);
+        put(3, self.layer.map_or(0, |r| r.y0 << 16 | r.y1));
+        put(4, d.comp.layer_frames);
+        for (i, w) in d.comp.budget.words().iter().enumerate() {
+            put(5 + i, *w);
+        }
+        let larb = |r: usize| unsafe { ((LARB0 + r) as *const u32).read_volatile() };
+        // Words 16-143 DISP_OVL0 0x000-0x1ff, 144-175 0xf40-0xfbf (the
+        // layers' addresses), 176-239 0x200-0x2ff (its debug state), 240-255
+        // larb0 0x000-0x03f, 256-271 larb0 0x380-0x3bf (its ports' IOMMU bits).
+        for i in 0..128 {
+            put(16 + i, ovl(4 * i));
+        }
+        for i in 0..32 {
+            put(144 + i, ovl(0xf40 + 4 * i));
+        }
+        for i in 0..64 {
+            put(176 + i, ovl(0x200 + 4 * i));
+        }
+        for i in 0..16 {
+            put(240 + i, larb(4 * i));
+            put(256 + i, larb(0x380 + 4 * i));
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        put(0, STATUS_MAGIC);
+    }
 }
 
 fn ring(i: usize) -> u32 {
@@ -191,6 +295,46 @@ impl Hardware for Board {
         let (alphabet, glyphs) = font::tables();
         alphabet.iter().position(|&a| a == c).and_then(|i| glyphs.get(i)).copied()
     }
+    fn has_open_layer(&mut self) -> bool {
+        self.engine.is_some()
+    }
+    fn open_layer(&mut self, rows: Option<Rect>) -> bool {
+        let Some((e, n)) = self.engine else { return false };
+        // Only a display_overlay build maps DISP_OVL0 writable (supervisor.c).
+        if !cfg!(all(moto_board, display_overlay)) {
+            return false;
+        }
+        for &(reg, value) in e.program(n, rows, OPEN_SURFACE_PA, ovl(planes::ovl::SRC_CON)).iter() {
+            unsafe { ((OVL + reg) as *mut u32).write_volatile(value) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("dsb sy");
+        }
+        self.layer = rows;
+        true
+    }
+    fn clean_open(&mut self, r: Rect) {
+        // The Open Runtime writes its surface cached; the layer reads memory.
+        // Display maps it read-only, which a clean by address needs (EL0, as
+        // for scanout in `clean`). Whole rows: one contiguous range.
+        #[cfg(target_arch = "aarch64")]
+        if cfg!(moto_board) && self.engine.is_some() && r.y0 < r.y1 {
+            let (mut a, end) = (OPEN_SURFACE + (r.y0 * W) as usize * 4, OPEN_SURFACE + (r.y1 * W) as usize * 4);
+            unsafe {
+                let ctr: u64;
+                core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
+                let line = 4usize << ((ctr >> 16) & 0xf);
+                a &= !(line - 1);
+                while a < end {
+                    core::arch::asm!("dc cvac, {0}", in(reg) a);
+                    a += line;
+                }
+                core::arch::asm!("dsb sy");
+            }
+        }
+        let _ = r;
+    }
 }
 
 impl server::Board for Board {
@@ -241,7 +385,8 @@ impl server::Board for Board {
 pub fn run() -> ! {
     use server::Board as _;
     let mut d = server::Display::new();
-    let mut board = Board { read: None };
+    let mut board = Board { read: None, engine: None, layer: None, reclaimed: 0, published_ns: 0, sequence: 0 };
+    board.probe();
     let timer = unsafe { timekeeper_live() } != 0;
     // The deadline asked for last (a later one need not be asked for again:
     // an early pass costs nothing).
@@ -268,8 +413,13 @@ pub fn run() -> ! {
             if badge & TIMER_BADGE != 0 {
                 d.tick(&mut board);
             }
+            let now = board.now_ns();
+            board.publish(&d, now);
             continue;
         }
         d.call(&mut board, badge, m).reply();
+        // After the answer: the caller does not wait for the status page.
+        let now = board.now_ns();
+        board.publish(&d, now);
     }
 }

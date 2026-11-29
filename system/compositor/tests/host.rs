@@ -10,6 +10,8 @@ mod blit;
 mod display;
 #[path = "../gate.rs"]
 mod gate;
+#[path = "../planes.rs"]
+mod planes;
 #[path = "../scene.rs"]
 mod scene;
 #[path = "../trusted.rs"]
@@ -600,5 +602,124 @@ fn locked_nothing_else_comes_to_the_front_or_changes_the_system() {
     for key in [PRESENT, VOLUME, PLAYBACK, MICROPHONE, INSTALL, REMOVE, RELAY] {
         assert!(locked_refuses(EXECUTE, key, false), "key {key}");
         assert!(!locked_refuses(EXECUTE, key, true), "key {key}");
+    }
+}
+
+#[test]
+fn the_hardware_layer_is_allowed_only_on_the_clients_rows_while_nothing_covers_them() {
+    use planes::open_layer_rows;
+    let mut s = Scene::new();
+    assert_eq!(open_layer_rows(&s, 7), None, "no one in front");
+    s.set_front(7, 1, 1).unwrap();
+    s.set_band(32);
+    assert_eq!(open_layer_rows(&s, 7), Some(Rect::new(0, 32, W, H)));
+    assert_eq!(open_layer_rows(&s, 0), None);
+    assert_eq!(open_layer_rows(&s, 8), None, "another client's layer");
+    s.set_cover(true);
+    assert_eq!(open_layer_rows(&s, 7), None, "under system UI");
+    s.set_cover(false);
+    s.set_power(false);
+    assert_eq!(open_layer_rows(&s, 7), None, "screen off");
+    s.set_power(true);
+    s.set_front(7, 3, 4).unwrap();
+    assert_eq!(open_layer_rows(&s, 7), None, "a scaled client is copied");
+    s.set_front(7, 1, 1).unwrap();
+    s.set_band(H);
+    assert_eq!(open_layer_rows(&s, 7), None, "no rows of its own");
+}
+
+/// DISP_OVL0 as the bootloader leaves it on the handset (read back over
+/// USB, `moto-package display-status`, November 28, 2026): layer 0 showing
+/// scanout, layer 1 on (the bootloader's own buffer, transparent), 2 and 3 off.
+fn bootloader_engine() -> planes::Engine {
+    planes::Engine {
+        en: 1,
+        roi: 1600 << 16 | 720,
+        src_con: 0b0011,
+        con0: 0x0000_21ff,
+        srckey0: 0,
+        size0: 1600 << 16 | 720,
+        offset0: 0,
+        pitch0: 2880,
+        rdma0: 0x006d_0001,
+        gmc0: 0x03ff_03ff,
+        fifo0: 0x00c0_0000,
+        addr: [0x7945_0000, 0x798c_e000, 0, 0],
+    }
+}
+
+#[test]
+fn a_layer_an_earlier_display_left_on_over_the_surface_is_turned_off_at_start() {
+    use planes::ovl;
+    let (pa, bytes) = (0xc600_0000, 720 * 1600 * 4 + 4096);
+    // As the bootloader leaves it: nothing to turn off, layer 3 is free.
+    let e = bootloader_engine();
+    assert_eq!(e.left_on(pa, bytes), 0);
+    let (same, writes) = e.reclaim(pa, bytes);
+    assert_eq!((same, writes.len), (e, 0));
+    // After a restart of every process: layer 3 still shows the surface
+    // (as read on the phone with the layer on), and would sit over the new
+    // Display's lock screen. It goes, and is the one chosen again.
+    let restarted = planes::Engine { src_con: 0b1011, addr: [0x7945_0000, 0x798c_e000, 0, 0xc601_6800], ..e };
+    assert_eq!(restarted.left_on(pa, bytes), 0b1000);
+    let (after, writes) = restarted.reclaim(pa, bytes);
+    let w: Vec<_> = writes.iter().copied().collect();
+    assert_eq!(w, vec![(ovl::SRC_CON, 0b0011), (ovl::rdma_ctrl(3), 0)], "SRC_CON first, the bootloader's layers kept");
+    assert_eq!(after.free_layer(0x7945_0000, 720, 1600), Some(3));
+    // Any layer on over the surface, the last byte included; never layer 0,
+    // never the bootloader's own buffer or memory past the surface.
+    let both = planes::Engine { src_con: 0b1111, addr: [pa, 0x798c_e000, pa + bytes - 4, pa], ..e };
+    assert_eq!(both.left_on(pa, bytes), 0b1100);
+    assert_eq!(both.reclaim(pa, bytes).0.src_con, 0b0011);
+    let elsewhere = planes::Engine { src_con: 0b1111, addr: [0x7945_0000, 0x798c_e000, pa + bytes, pa - 4], ..e };
+    assert_eq!(elsewhere.left_on(pa, bytes), 0);
+    // A layer off is left alone, wherever its address points.
+    assert_eq!(planes::Engine { addr: [0x7945_0000, 0x798c_e000, pa, pa], ..e }.left_on(pa, bytes), 0);
+}
+
+#[test]
+fn the_layer_for_the_open_runtime_is_the_highest_free_one_and_never_layer_0() {
+    use planes::ovl;
+    let e = bootloader_engine();
+    assert_eq!(e.free_layer(0x7945_0000, 720, 1600), Some(3));
+    assert_eq!(planes::Engine { src_con: 0b1011, ..e }.free_layer(0x7945_0000, 720, 1600), Some(2));
+    assert_eq!(planes::Engine { src_con: 0b1111, ..e }.free_layer(0x7945_0000, 720, 1600), None);
+    // Anything unexpected: no layer, the copy as before.
+    for bad in [
+        planes::Engine { addr: [0x7946_0000, 0x798c_e000, 0, 0], ..e },
+        planes::Engine { en: 0, ..e },
+        planes::Engine { roi: 1280 << 16 | 720, ..e },
+        planes::Engine { pitch0: 2944, ..e },
+        planes::Engine { offset0: 4, ..e },
+        planes::Engine { rdma0: 0, ..e },
+    ] {
+        assert_eq!(bad.free_layer(0x7945_0000, 720, 1600), None, "{bad:?}");
+    }
+    // On: layer 3 reads the surface from the band's end, opaque, in layer 0's format.
+    let rows = Rect::new(0, 32, 720, 1600);
+    let on = e.program(3, Some(rows), 0xc600_0000, e.src_con);
+    let w: Vec<_> = on.iter().copied().collect();
+    assert!(w.contains(&(ovl::addr(3), 0xc600_0000 + 32 * 2880)));
+    assert!(w.contains(&(ovl::src_size(3), 1568 << 16 | 720)));
+    assert!(w.contains(&(ovl::offset(3), 32 << 16)));
+    assert!(w.contains(&(ovl::pitch(3), 2880)));
+    assert!(w.contains(&(ovl::con(3), 0x20ff)), "not layer 0's format, or blended");
+    assert!(w.contains(&(ovl::rdma_fifo(3), 0x00c0_0000)) && w.contains(&(ovl::rdma_ctrl(3), 0x006d_0001)));
+    assert_eq!(*w.last().unwrap(), (ovl::SRC_CON, 0b1011), "enabled last, the other layers kept");
+    let aen = planes::Engine { con0: 0x2000 | ovl::CON_AEN | 0xff, ..e }.program(3, Some(rows), 0xc600_0000, e.src_con);
+    assert!(aen.iter().any(|&(r, v)| r == ovl::con(3) && v & ovl::CON_AEN == 0), "the layer must be opaque");
+    // Off: disabled first, the other layers kept.
+    let off: Vec<_> = e.program(3, None, 0, 0b1011).iter().copied().collect();
+    assert_eq!(off, vec![(ovl::SRC_CON, 0b0011), (ovl::rdma_ctrl(3), 0)]);
+    // Layer 0 (scanout) and layers past the fourth are never written.
+    for n in [0, 4] {
+        assert_eq!(e.program(n, Some(rows), 0xc600_0000, e.src_con).len, 0);
+        assert_eq!(e.program(n, None, 0, e.src_con).len, 0);
+    }
+    for n in 1..4 {
+        let regs: Vec<_> = e.program(n, Some(rows), 0xc600_0000, e.src_con).iter().map(|&(r, _)| r).collect();
+        for r in regs {
+            assert!(r == ovl::SRC_CON || !(r == ovl::con(0) || r == ovl::addr(0) || r == ovl::pitch(0) || r == ovl::rdma_ctrl(0) || r == ovl::src_size(0) || r == ovl::offset(0)));
+        }
     }
 }

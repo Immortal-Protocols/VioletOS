@@ -11,6 +11,7 @@
 //! (a full 720 x 1600 surface, `present_open`); the system's own drawing
 //! (the band and the trusted UI, ui.rs) goes through `finish` too.
 use super::blit;
+use super::planes;
 use super::scene::{Budget, Rect, Refusal, Scene, H, SCREEN, STATS_WORDS, W};
 
 /// Visible pixels, and the words after them that the panel never shows (the
@@ -49,6 +50,19 @@ pub trait Hardware {
     fn glyph(&self, _c: u8) -> Option<[u8; 5]> {
         None
     }
+    /// The board can show the Open Runtime's surface as a hardware layer
+    /// over scanout (planes.rs). Without one, its rows are copied.
+    fn has_open_layer(&mut self) -> bool {
+        false
+    }
+    /// Show the Open Runtime's surface on rows `rows` of the screen as that
+    /// layer (Some), or stop showing it (None). False: it did not happen.
+    fn open_layer(&mut self, _rows: Option<Rect>) -> bool {
+        false
+    }
+    /// Rectangle `r` of the Open Runtime's surface (mapped cached) back to
+    /// memory, where the layer reads it.
+    fn clean_open(&mut self, _r: Rect) {}
 }
 
 /// The Open Runtime's rows are copied and cleaned to memory this many at a
@@ -59,11 +73,58 @@ pub const OPEN_BAND: u32 = 16;
 pub struct Compositor {
     pub scene: Scene,
     pub budget: Budget,
+    /// The rows the Open Runtime's surface is shown on as a hardware layer
+    /// (planes.rs), or None: its rows are copied into scanout.
+    pub layer: Option<Rect>,
+    layer_client: u32,
+    /// Compositions that cleaned the surface for the layer instead of
+    /// copying it.
+    pub layer_frames: u32,
 }
 
 impl Compositor {
     pub const fn new() -> Compositor {
-        Compositor { scene: Scene::new(), budget: Budget::new() }
+        Compositor { scene: Scene::new(), budget: Budget::new(), layer: None, layer_client: 0, layer_frames: 0 }
+    }
+
+    /// Turn the hardware layer on or off as the scene now allows
+    /// (planes::open_layer_rows for the Open Runtime, `open`; 0 when the
+    /// caller knows it is not in front: the layer goes). Before
+    /// anything is drawn for a change of scene: off before a built-in app,
+    /// the lock screen or the pad is drawn in scanout under it, and on only
+    /// once what the panel will read of the surface is in memory.
+    pub fn sync_layer(&mut self, hw: &mut impl Hardware, open: u32) {
+        let want = if hw.has_open_layer() { planes::open_layer_rows(&self.scene, open) } else { None };
+        if want == self.layer {
+            return;
+        }
+        if let Some(old) = self.layer.take() {
+            hw.open_layer(None);
+            // Scanout under the layer was not kept up: it holds whatever was
+            // drawn there before (the lock screen, another app). While the
+            // client is still in front and the screen on, its rows get what
+            // the layer showed an instant ago, from its surface, so scanout
+            // is what the copy would have left. Also when system UI is about
+            // to cover them: a prompt over an app draws only its box, and
+            // around it the panel shows scanout.
+            let rows = old.intersect(&self.scene.client_rows());
+            if want.is_none() && self.scene.front() == self.layer_client && self.scene.is_on() && !rows.is_empty() {
+                let t0 = hw.ticks();
+                copy_open(hw, rows);
+                self.record(hw, t0, rows.area(), rows.y0, rows.y1, false);
+            }
+        }
+        if let Some(r) = want {
+            hw.clean_open(r);
+            if hw.open_layer(Some(r)) {
+                self.layer = Some(r);
+                self.layer_client = open;
+                // What was damaged in the client's rows is now read from the
+                // surface itself; nothing else in `damage` is the client's to
+                // compose.
+                self.scene.damage.clear();
+            }
+        }
     }
 
     /// Built-in app `client` (in front: Runtime forwards a present from no
@@ -74,6 +135,11 @@ impl Compositor {
         if self.scene.front() != client || self.scene.scale() != (CLASSIC_SX, CLASSIC_SY) {
             self.scene.set_front(client, CLASSIC_SX, CLASSIC_SY)?;
             self.scene.damage.clear();
+        }
+        // The Open Runtime's layer goes before the app's rows are drawn under it.
+        if let Some(_) = self.layer {
+            hw.open_layer(None);
+            self.layer = None;
         }
         let shown = self.scene.submit(client, Rect::new(0, first, CLASSIC_W as u32, end))?;
         let t0 = hw.ticks();
@@ -115,6 +181,7 @@ impl Compositor {
             return Err(Refusal::Invalid);
         }
         let shown = self.scene.submit(client, r)?;
+        self.sync_layer(hw, client);
         self.compose_open(hw);
         Ok(shown)
     }
@@ -125,23 +192,28 @@ impl Compositor {
         let t0 = hw.ticks();
         let allowed = self.scene.client_region();
         let (mut pixels, mut lo, mut hi) = (0, H, 0);
+        // The layer shows the surface itself: its changed rows need only
+        // reach memory (Display's clean), and scanout is not written.
+        let layer = self.layer.filter(|l| *l == allowed);
         for i in 0..self.scene.damage.len() {
             let r = self.scene.damage.rect(i).intersect(&allowed);
             if r.is_empty() {
                 continue;
             }
-            let mut y = r.y0;
-            while y < r.y1 {
-                let end = (y + OPEN_BAND).min(r.y1);
-                hw.open_rows(Rect::new(r.x0, y, r.x1, end));
-                hw.clean(y, end);
-                y = end;
+            if layer.is_some() {
+                hw.clean_open(r);
+                pixels += r.area();
+                continue;
             }
+            copy_open(hw, r);
             pixels += r.area();
             lo = lo.min(r.y0);
             hi = hi.max(r.y1);
         }
         self.scene.damage.clear();
+        if layer.is_some() {
+            self.layer_frames = self.layer_frames.wrapping_add(1);
+        }
         // Cleaned band by band above.
         self.record(hw, t0, pixels, lo, hi, false);
     }
@@ -165,6 +237,9 @@ impl Compositor {
     /// The screen goes dark (the phone sleeps or wakes: the app in front
     /// draws again when it is shown).
     pub fn clear(&mut self, hw: &mut impl Hardware) {
+        if self.layer.take().is_some() {
+            hw.open_layer(None);
+        }
         let t0 = hw.ticks();
         if let Some(d) = hw.scanout().get_mut(..PIXELS) {
             blit::fill(d, 0);
@@ -200,6 +275,18 @@ impl Compositor {
                 unsafe { core::ptr::write_volatile(d, words[0]) };
             }
         }
+    }
+}
+
+/// Rectangle `r` of the Open Runtime's surface into scanout and to memory,
+/// OPEN_BAND rows at a time.
+fn copy_open(hw: &mut impl Hardware, r: Rect) {
+    let mut y = r.y0;
+    while y < r.y1 {
+        let end = (y + OPEN_BAND).min(r.y1);
+        hw.open_rows(Rect::new(r.x0, y, r.x1, end));
+        hw.clean(y, end);
+        y = end;
     }
 }
 

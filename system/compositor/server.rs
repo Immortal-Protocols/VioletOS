@@ -576,6 +576,10 @@ impl Display {
             self.wait = wait;
             self.dirty |= mode != Mode::App;
         }
+        // The hardware layer (planes.rs) off before system UI is drawn under
+        // it, and while the Open Runtime is not in front or the screen is
+        // off; on again once the client's rows are its own.
+        self.comp.sync_layer(hw, if self.focused && !self.off { OPEN } else { 0 });
         self.draw(hw, mode);
     }
 

@@ -244,7 +244,7 @@ The handset image and handset tests need the factory files and run locally. The 
 
 - [Open app model RFC](docs/open-app-model-rfc.md), with its implementation status.
 - [Cellular relay plan](docs/cellular-relay-plan.md) for Phone Internet.
-- [Cellular](docs/cellular.md) and [Biometrics](docs/biometrics.md): what the device does not have, and why.
+- [Cellular](docs/cellular.md), [Biometrics](docs/biometrics.md) and [GPU, video and the display engine](docs/gpu-video.md): what the device has, what VioletOS drives of it, and why the rest is not done.
 - [Shield data](docs/shield-data.md) and [Shield pairing](docs/shield-pairing.md): collecting real traces, and enrolling a companion's key.
 - [Verified boot](docs/verified-boot.md): what the loader checks on QEMU, and why the handset stays unlocked and unverified.
 - [Encryption at rest](docs/encryption-at-rest.md): `/data` and the installed apps under the passcode, and what the handset's root key is not.

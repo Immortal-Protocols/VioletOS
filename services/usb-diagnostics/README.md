@@ -4,6 +4,8 @@ The Moto supervisor starts [USB Diagnostics](process.rs) as a separate Rust proc
 
 The [host clients](host/) run on the Mac. Build them with `make build/moto-debug build/moto-package`. Run `build/moto-debug` for a JSON snapshot and `build/moto-package diagnostics-status` for the running package checksum and trial generation. Images that answer vendor request 0x59 add `word_bits` (32 or 64: which architecture's VioletOS answered), `entry_el` (the level LK entered the AArch64 loader at), `last_fault` (the supervisor's last fault record on AArch64: process, label, four message words) and `boot_disk` (why the AArch64 loader could not open the boot history, when it could not); older images stall the request and the fields are absent.
 
+`build/moto-package display-status` reads Display's status page (vendor request 0x46, 64 bytes per index, a page Display writes and USB Diagnostics maps read-only at 0x09209000): Display's frame budget record (compositions, over budget, last, worst and average time), whether the hardware layer is on (and which layers Display turned off at start because an earlier Display had left them on), and DISP_OVL0's and SMI larb0's registers as they read now ([services/display](../display/README.md)). An image without it answers zeros, and the command says the page was not written.
+
 Run `build/moto-package reboot-bootloader` to restart the handset into fastboot, or `host/moto-flash IMAGE` to flash slot B and wait for VioletOS to return. See [hands-free image flashing](../../targets/moto-g-pure/README.md#hands-free-image-flashing).
 
 ## Replace Diagnostics over USB
