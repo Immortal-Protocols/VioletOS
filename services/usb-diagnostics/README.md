@@ -6,6 +6,8 @@ The [host clients](host/) run on the Mac. Build them with `make build/moto-debug
 
 `build/moto-package display-status` reads Display's status page (vendor request 0x46, 64 bytes per index, a page Display writes and USB Diagnostics maps read-only at 0x09209000): Display's frame budget record (compositions, over budget, last, worst and average time), whether the hardware layer is on (and which layers Display turned off at start because an earlier Display had left them on), and DISP_OVL0's and SMI larb0's registers as they read now ([services/display](../display/README.md)). An image without it answers zeros, and the command says the page was not written.
 
+With more than one handset attached, set `VIOLET_USB_PORT` to the USB port of the one to use, for `moto-debug`, `moto-package` and `moto-flash` alike. `VIOLET_USB_PORT=list build/moto-debug` prints the port of each attached VioletOS handset, for example `3-1.2`. Unset, the tools take the only handset; `moto-package` refuses to choose between two.
+
 Run `build/moto-package reboot-bootloader` to restart the handset into fastboot, or `host/moto-flash IMAGE` to flash slot B and wait for VioletOS to return. See [hands-free image flashing](../../targets/moto-g-pure/README.md#hands-free-image-flashing).
 
 ## Replace Diagnostics over USB
