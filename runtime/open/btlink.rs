@@ -102,7 +102,7 @@ static mut USB: Option<u8> = None;
 pub fn usb(line: &str) -> bool {
     let c = match unsafe { USB } {
         Some(c) => c,
-        None => match open(true, b"usb") {
+        None => match open(0, true, b"usb") {
             Some(c) => {
                 unsafe { USB = Some(c) };
                 c
@@ -165,10 +165,17 @@ fn usb_log() {
 
 // ---- /dev/violet/bluetooth ----
 
+/// The host is ready, and how many bonds it keeps.
+pub fn status() -> (bool, usize) {
+    let host = &service().host;
+    (host.state == bluetooth::bt::host::State::Ready, host.bonds.len())
+}
+
 /// A client for app `app` (`system`: it holds the system capability). None
 /// before /data is read, or when the host has no place for it (host.rs `open`:
-/// at most PER_APP per app, and places kept for the system's clients).
-pub fn open(system: bool, app: &[u8]) -> Option<u8> {
+/// at most PER_APP per app, and places kept for the system's clients). `pid`
+/// is the process (btremote.rs, AArch64, names it to the Bluetooth service).
+pub fn open(_pid: u32, system: bool, app: &[u8]) -> Option<u8> {
     let s = service();
     if !s.loaded() {
         return None;

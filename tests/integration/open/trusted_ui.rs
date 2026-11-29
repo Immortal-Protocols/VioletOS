@@ -42,10 +42,13 @@ pub struct State {
     /// The pid a pairing prompt is up over (trusted_ui.rs asks the host's
     /// `PairPrompt::up`; the host here lives in the test's Bench).
     pub bt_up: Option<u32>,
+    /// Every answer Display handed this process (EV_ANSWER), for the tests
+    /// that check one never reaches it (the Bluetooth service's).
+    pub answers: u32,
 }
 thread_local!(static STATE: RefCell<State> = RefCell::new(fresh()));
 fn fresh() -> State {
-    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None }
+    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0 }
 }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -323,6 +326,8 @@ impl Runtime {
         let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
         m.arg = with(|s| s.notes.list.len() as u32);
         put_title(&mut m, &title);
+        // The app in front, which a pairing prompt is shown over (Display's rule).
+        m.tail[..4].copy_from_slice(&front.to_le_bytes());
         let r = call(m);
         if r.op == OK {
             self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]));
@@ -353,6 +358,9 @@ impl Runtime {
         if events & EV_CHANGED != 0 {
             let set = with(|s| s.word & ST_PIN_SET != 0);
             crate::log!("trusted ui: {}", if set { "passcode set" } else { "passcode off" });
+        }
+        if events & EV_ANSWER != 0 {
+            with(|s| s.answers += 1);
         }
         if events & EV_ANSWER != 0 && with(|s| s.bt_up == Some(answered)) {
             // trusted_ui.rs: the pairing prompt's answer goes to the host (`bt_prompt` here).

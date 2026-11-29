@@ -48,6 +48,12 @@
     "version": 1
   },
   {
+    "id": 23,
+    "name": "bluetooth",
+    "required": false,
+    "version": 1
+  },
+  {
     "id": 24,
     "name": "open",
     "required": false,

@@ -19,10 +19,20 @@ pub mod device;
 pub mod flip;
 pub mod frames;
 pub mod fs;
+// The Bluetooth controller's HCI and the host: on AArch64 in the Bluetooth
+// service (component 23, services/bluetooth), which btremote.rs asks under
+// hci.rs's and btlink.rs's names; on AArch32 here.
+#[cfg(not(target_arch = "aarch64"))]
 pub mod hci;
 /// The Bluetooth host (services/bluetooth) and its place in the runtime.
+#[cfg(not(target_arch = "aarch64"))]
 pub mod bluetooth;
+#[cfg(not(target_arch = "aarch64"))]
 pub mod btlink;
+#[cfg(target_arch = "aarch64")]
+pub mod btremote;
+#[cfg(target_arch = "aarch64")]
+pub use btremote::{btlink, hci};
 pub mod heap;
 pub mod inflate;
 pub mod iov;
@@ -362,6 +372,18 @@ impl Runtime {
         {
             let (got, online) = net::probe_fault();
             log!("net: a fault in the network bridge (probe) restarted it alone: the request got {}, then online {}", got, online);
+        }
+        #[cfg(target_arch = "aarch64")]
+        match btlink::boot() {
+            Some(on) => log!("bluetooth: the Bluetooth service (component 23) answers (controller {}); it holds the HCI pages, the host and the bonds, this process maps none of them", if on { "on" } else { "off" }),
+            None => log!("bluetooth: the Bluetooth service (component 23) does not answer"),
+        }
+        // Emulator test images only (cfg bt_fault_probe): the same for the
+        // Bluetooth service (services/bluetooth/process.rs).
+        #[cfg(all(target_arch = "aarch64", bt_fault_probe))]
+        {
+            let (got, answered) = btlink::probe_fault();
+            log!("bluetooth: a fault in the Bluetooth service (probe) restarted it alone: the request got {}, then {}", got, if answered { "answered" } else { "silent" });
         }
         // 64 KiB of this process's own kernel memory for Reply objects (MCS).
         k.replies = k.object(sys::SLOT_KERNEL, Object::Untyped, 16).unwrap_or(0);

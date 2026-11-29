@@ -180,6 +180,26 @@ const APP_WINDOW: *mut u8 = 0x0d30_0000 as *mut u8;
 const KEY_WINDOW: *mut u8 = 0x0d32_0000 as *mut u8;
 const APP_WINDOW_SECTORS: usize = 128;
 
+/// AArch64: the page Storage shares with the Bluetooth service alone
+/// (supervisor.c STORAGE_BT_KEY; the service maps it read-only), for that
+/// service's sealing key: HMAC(device root key, mount.rs BLUETOOTH_SEAL),
+/// written once the volume is open. The Open Runtime, which carries the
+/// sealed bond store to /data, never sees it.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+fn publish_bluetooth_key() {
+    static mut DONE: bool = false;
+    if unsafe { DONE } {
+        return;
+    }
+    if let Some(mut key) = data().derived(mount::BLUETOOTH_SEAL) {
+        for (i, b) in key.iter().enumerate() {
+            unsafe { ((0x0d33_0000 + i) as *mut u8).write_volatile(*b) };
+        }
+        crypt::wipe(&mut key);
+        unsafe { DONE = true };
+    }
+}
+
 /// /data: the filesystem server (vfs.rs) on the volume mount.rs places.
 /// The server is a static that outlives every borrow of the disk, so the
 /// disk is lent to it for the length of one call.
@@ -285,6 +305,9 @@ pub extern "C" fn storage_task() {
     #[cfg(any(slot_ota, not(package_catalog)))]
     let mut updater = ota::open(disk.as_mut());
     loop {
+        // Before each request: the volume may have opened in the last one.
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        publish_bluetooth_key();
         let (badge, m) = Message::receive(2);
         #[cfg(any(slot_ota, not(package_catalog)))]
         if badge == 0 {

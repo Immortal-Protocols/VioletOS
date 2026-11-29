@@ -176,6 +176,10 @@ fn note(what: &str) {
 /// of Display over the app on screen, only while no consent prompt is up
 /// (it waits), never while the phone is locked, asleep or the passcode pad
 /// is up (then the pairing is refused at once: bluetooth.rs `prompt_gate`).
+/// AArch32 only: on AArch64 the Bluetooth service (component 23) asks
+/// Display itself and hears the answer itself; Display takes no pairing
+/// prompt from this process there.
+#[cfg(not(target_arch = "aarch64"))]
 fn bt_prompt() {
     let s = st();
     let (blocked, busy) = super::bluetooth::prompt_gate(s.word, s.asleep, s.consent.prompt.is_some(), s.asked.is_some());
@@ -220,6 +224,7 @@ impl Runtime {
             s.consent.cancel(pid);
         }
         self.ui_prompt();
+        #[cfg(not(target_arch = "aarch64"))]
         bt_prompt();
         let app = self.foreground.filter(|&f| self.apps[f].is_some());
         let indicators = (device::mic::active() as u32) * SYNC_MIC | ((self.camera && device::camera::wanted()) as u32) * SYNC_CAM;
@@ -246,6 +251,8 @@ impl Runtime {
             let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
             m.arg = counts;
             put_title(&mut m, &title);
+            // The app in front, which a pairing prompt is shown over (Display's rule).
+            m.tail[..4].copy_from_slice(&st().front.to_le_bytes());
             let r = call(m);
             if r.op == OK {
                 self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]));
@@ -295,12 +302,22 @@ impl Runtime {
         if events & EV_CHANGED != 0 {
             note(if st().word & ST_PIN_SET != 0 { "passcode set" } else { "passcode off" });
         }
-        // A Bluetooth pairing prompt's answer goes to the host (bluetooth.rs `PairPrompt`).
-        let bt = super::btlink::service();
-        if events & EV_ANSWER != 0 && bt.prompt.up(answered) {
-            let allow = events & EV_ALLOW != 0;
-            bt.prompt.answer(&mut bt.host, answered, allow);
-            note(if allow { "pairing confirmed" } else { "pairing refused" });
+        // A Bluetooth pairing prompt's answer goes to the host (bluetooth.rs
+        // `PairPrompt`; AArch32: on AArch64 it is the Bluetooth service's).
+        #[cfg(not(target_arch = "aarch64"))]
+        let bt_answered = {
+            let bt = super::btlink::service();
+            let up = events & EV_ANSWER != 0 && bt.prompt.up(answered);
+            if up {
+                let allow = events & EV_ALLOW != 0;
+                bt.prompt.answer(&mut bt.host, answered, allow);
+                note(if allow { "pairing confirmed" } else { "pairing refused" });
+            }
+            up
+        };
+        #[cfg(target_arch = "aarch64")]
+        let bt_answered = false;
+        if bt_answered {
         } else if events & EV_ANSWER != 0 {
             let s = st();
             let asked = s.consent.prompt.as_ref().filter(|p| p.pid == answered).map(|p| (String::from(p.owner.as_str()), p.cap));

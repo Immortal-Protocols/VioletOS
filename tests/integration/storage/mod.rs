@@ -106,6 +106,12 @@ pub fn seal_event() -> Option<violetfs::SealEvent> {
     STORAGE.with(|s| s.borrow_mut().as_mut().filter(|st| st.mount.is_open()).map(|st| st.mount.vfs.fs().seal.event))
 }
 
+/// storage.rs `publish_bluetooth_key`: the Bluetooth service's sealing key
+/// (mount.rs `derived`), once the volume is open.
+pub fn bluetooth_key() -> Option<[u8; 32]> {
+    STORAGE.with(|s| s.borrow().as_ref().and_then(|st| st.mount.derived(mount::BLUETOOTH_SEAL)))
+}
+
 /// storage.rs `apps`: `count` sectors of the installed apps' extent at
 /// `first` through the window (mount.rs `apps`, under the APPS cipher); a
 /// count of 0 asks the size (read) or flushes (write).

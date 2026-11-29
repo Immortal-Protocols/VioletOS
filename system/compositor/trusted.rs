@@ -682,6 +682,10 @@ pub struct Ask {
     /// CAP_PAIR: the six digits (ASCII; zeros for none) and which prompt (PAIR_*).
     pub code: [u8; 6],
     pub kind: u8,
+    /// Who asked: 0 the Open Runtime, or the badge of the component that
+    /// did (the Bluetooth service's pairing prompt). Only the asker may
+    /// withdraw it, and its answer goes to the asker alone.
+    pub by: u32,
 }
 impl Ask {
     /// The app's name as it may be drawn: the system font's letters only.
@@ -692,7 +696,7 @@ impl Ask {
             title[len] = clean(b);
             len += 1;
         }
-        Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0 }
+        Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0, by: 0 }
     }
     /// A pairing prompt: the device's name, the digits and which prompt.
     pub fn pair(pid: u32, name: &[u8], code: &[u8], kind: u8) -> Ask {
@@ -741,8 +745,10 @@ pub struct Ui {
     pub pass: Pass,
     /// The prompt up, if any.
     pub prompt: Option<Ask>,
-    /// The user's last answer (pid, allowed), until the Open Runtime takes it.
+    /// The user's last answer (pid, allowed), until the Open Runtime takes it,
+    /// and who asked for that prompt (Ask `by`).
     pub answer: Option<(u32, bool)>,
+    pub answer_by: u32,
     pub taps: Taps,
     /// The overlay `taps` was armed for (`arm`, when it is drawn).
     armed: Mode,
@@ -758,7 +764,7 @@ pub fn band_key(mode: Mode, pid: u32, path: &[u8], indicators: u32) -> [u32; 4] 
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { pass: Pass::new(), prompt: None, answer: None, taps: Taps::default(), armed: Mode::App }
+        Ui { pass: Pass::new(), prompt: None, answer: None, answer_by: 0, taps: Taps::default(), armed: Mode::App }
     }
     /// The overlay now up has just been drawn: its buttons arm from `now`.
     /// `held`: a finger is on the glass.
@@ -786,7 +792,7 @@ impl Ui {
             return false;
         }
         match &self.prompt {
-            Some(p) if p.pid != a.pid || p.cap != a.cap => false,
+            Some(p) if p.pid != a.pid || p.cap != a.cap || p.by != a.by => false,
             _ => {
                 self.prompt = Some(a);
                 true
@@ -794,9 +800,18 @@ impl Ui {
         }
     }
     /// The asking app went away or left the front (pid 0: whoever asked):
-    /// no answer is kept.
+    /// no answer is kept. Only the Open Runtime's prompts (Ask `by` 0); the
+    /// Bluetooth service's goes with `withdraw_by`.
     pub fn withdraw(&mut self, pid: u32) -> bool {
-        let gone = self.prompt.as_ref().is_some_and(|p| p.pid == pid || pid == 0);
+        let gone = self.prompt.as_ref().is_some_and(|p| p.by == 0 && (p.pid == pid || pid == 0));
+        if gone {
+            self.prompt = None;
+        }
+        gone
+    }
+    /// The prompt `by` asked for, if it is up, goes.
+    pub fn withdraw_by(&mut self, by: u32) -> bool {
+        let gone = self.prompt.as_ref().is_some_and(|p| p.by == by);
         if gone {
             self.prompt = None;
         }
@@ -823,6 +838,7 @@ impl Ui {
         let acts = if mode == Mode::Prompt {
             if let Some(p) = self.prompt.take() {
                 self.answer = Some((p.pid, hit == ALLOW));
+                self.answer_by = p.by;
             }
             REDRAW | DONE
         } else {

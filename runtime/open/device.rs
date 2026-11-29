@@ -1229,9 +1229,8 @@ impl Runtime {
             // Bluetooth: whether the controller is on, and whether an app has its HCI open.
             // The host (btlink.rs): ready, and how many bonds it keeps.
             Some("bluetooth") => {
-                let host = &super::btlink::service().host;
-                let ready = host.state == super::bluetooth::bt::host::State::Ready;
-                alloc::format!("on={} open={} host={} bonds={}\n", super::hci::up() as u32, super::hci::is_open() as u32, ready as u32, host.bonds.len())
+                let (ready, bonds) = super::btlink::status();
+                alloc::format!("on={} open={} host={} bonds={}\n", super::hci::up() as u32, super::hci::is_open() as u32, ready as u32, bonds)
             }
             // Phone Internet (runtime/open/wifi.rs).
             Some("relay") => {

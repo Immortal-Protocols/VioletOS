@@ -6,7 +6,7 @@ Component 28, AArch64 only: open apps' TCP and UDP sockets and the phone's resol
 
 The supervisor ([supervisor.c](../../system/supervisor/supervisor.c) `NET`) gives this process:
 
-- the socket pages ("NET2", the layout in [net.rs](../../runtime/open/net.rs)) at 0x09400000: on the handset the pages Radio maps at 0x0b000000 ([sockets.c](../../targets/moto-g-pure/ip/sockets.c)), in QEMU the guest memory the emulator's host relay serves ([net_relay.py](../../tools/net_relay.py)). The Bluetooth HCI pages between the two runs of slots stay the Open Runtime's ([hci.rs](../../runtime/open/hci.rs));
+- the socket pages ("NET2", the layout in [net.rs](../../runtime/open/net.rs)) at 0x09400000: on the handset the pages Radio maps at 0x0b000000 ([sockets.c](../../targets/moto-g-pure/ip/sockets.c)), in QEMU the guest memory the emulator's host relay serves ([net_relay.py](../../tools/net_relay.py)). The Bluetooth HCI pages between the two runs of slots are the [Bluetooth service](../bluetooth/README.md)'s (component 23);
 - the receive side of one endpoint, which only the Open Runtime holds (its slot 17, badge 9), and a 64 KiB window both map (0x09300000 here, 0x09190000 in the Open Runtime);
 - 1 MiB of private heap at 0x02800000: the resolver's whole table (612 KiB, taken at start) and one request at a time (at most 64 KiB, a DNS question's live addresses). [process.rs](process.rs) checks the sum at compile time; a host test measures 692,968 bytes at the worst. On the handset the pages come from a spare 1 MiB untyped (supervisor.c `net_heap_pages`), not from the 8 MiB untyped every component's private pages share: taken from that one, the image stopped at boot stage 4.
 

@@ -167,7 +167,7 @@ impl Air {
         self.settle_remote(i);
     }
     /// The remote's own controller answers what its host sent.
-    fn settle_remote(&mut self, i: usize) {
+    pub fn settle_remote(&mut self, i: usize) {
         for _ in 0..64 {
             let Some(p) = self.remotes[i].host.out.pop_front() else { break };
             self.remote_packet(i, &p);
@@ -341,6 +341,21 @@ impl Air {
         self.up.push_back(ev(0x05, &e));
         self.to_remote(l.remote, ev(0x05, &e));
     }
+    /// The phone's controller is reset with its multiplexer gone (the
+    /// Bluetooth service started again after a fault, hci.rs `restart`): its
+    /// links end at the remotes, it neither scans nor advertises, and a new
+    /// multiplexer starts; nothing of the old one's packets comes up.
+    pub fn reset(&mut self) {
+        let hs: Vec<u16> = self.links.iter().map(|l| l.handle).collect();
+        for h in hs {
+            self.disconnect(h, 0x16);
+        }
+        self.phone_adv = Adv::default();
+        self.phone_scan = false;
+        self.phone_connecting = None;
+        self.up.clear();
+        self.mux = Mux::new(self.now_ms);
+    }
     /// The remote walks out of range: the link drops (supervision timeout).
     pub fn out_of_range(&mut self, i: usize) {
         let hs: Vec<u16> = self.links.iter().filter(|l| l.remote == i).map(|l| l.handle).collect();
@@ -513,7 +528,7 @@ impl Air {
         }
         self.air_tick();
     }
-    fn rand(&mut self) -> u8 {
+    pub fn rand(&mut self) -> u8 {
         self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (self.seed >> 33) as u8
     }
