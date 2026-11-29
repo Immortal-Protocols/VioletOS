@@ -1,0 +1,88 @@
+--- a/src/arch/arm/64/idle.c
++++ b/src/arch/arm/64/idle.c
+@@ -11,15 +11,12 @@
+ /** DONT_TRANSLATE */
+ void NORETURN NO_INLINE VISIBLE halt(void)
+ {
+-    /* halt is actually, idle thread without the interrupts */
+     MSR("daif", (DAIF_DEBUG | DAIF_SERROR | DAIF_IRQ | DAIF_FIRQ));
+-
+ #ifdef CONFIG_PRINTING
+-    printf("halting...");
+-#ifdef CONFIG_DEBUG_BUILD
+-    debug_printKernelEntryReason();
++    printf("halting -> PSCI reset...\n");
+ #endif
+-#endif
++    register unsigned long x0 __asm__("x0") = 0x84000009ul;
++    __asm__ volatile("dsb sy; smc #0" :: "r"(x0) : "memory");
+     idle_thread();
+     UNREACHABLE();
+ }
+--- a/src/kernel/faulthandler.c
++++ b/src/kernel/faulthandler.c
+@@ -170,4 +170,6 @@
+ #endif
+ 
+     setThreadState(tptr, ThreadState_Inactive);
++    /* VioletOS fogona: auto-reset on unhandled double fault so bring-up stays hands-free. */
++    halt();
+ }
+--- a/src/drivers/serial/config.cmake
++++ b/src/drivers/serial/config.cmake
+@@ -19,5 +19,6 @@
+ register_driver(compatibility_strings "xlnx,xuartps" PREFIX src/drivers/serial CFILES "xuartps.c")
+ register_driver(compatibility_strings "amlogic,meson-gx-uart" PREFIX src/drivers/serial
+                 CFILES "meson-gx-uart.c")
+ register_driver(compatibility_strings "st,stm32h7-uart" PREFIX src/drivers/serial
+                 CFILES "stm32h7-uart.c")
++register_driver(compatibility_strings "violet,pstore-console" PREFIX src/drivers/serial CFILES "violet-pstore.c")
+--- a/tools/hardware.yml
++++ b/tools/hardware.yml
+@@ -20,7 +20,7 @@
+       # distributor
+       - index: 0
+         kernel: GIC_V2_DISTRIBUTOR_PPTR
+-        kernel_size: 0x1000
++        kernel_size: 0x10000
+       # controller
+       - index: 1
+         kernel: GIC_V2_CONTROLLER_PPTR
+@@ -164,6 +164,7 @@
+   - compatible:
+       - amlogic,meson-gx-uart
+       - arm,pl011
++      - violet,pstore-console
+       - brcm,bcm2835-aux-uart
+       - fsl,imx6q-uart
+       - fsl,imx8qxp-lpuart
+--- a/src/arch/arm/machine/gic_v3.c
++++ b/src/arch/arm/machine/gic_v3.c
+@@ -197,7 +197,7 @@
+         }
+     }
+ 
+-    gic_dist->ctlr = GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1NS;
++    gic_dist->ctlr = GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1NS | BIT(0);
+     gicv3_dist_wait_for_rwp();
+ 
+     /* Route all global IRQs to this CPU */
+--- a/include/drivers/timer/arm_generic.h
++++ b/include/drivers/timer/arm_generic.h
+@@ -41,6 +41,16 @@
+ #include <arch/machine/timer.h>
+ static inline void resetTimer(void)
+ {
++#ifdef CONFIG_PLAT_FOGONA
++    extern void halt(void);
++#include <fogona_timeout.h>
++    static unsigned long fg_el1_ticks = 0;
++    fg_el1_ticks++;
++#if VIOLET_FOGONA_EL1_TIMEOUT_TICKS > 0
++    if (fg_el1_ticks >= (unsigned long)VIOLET_FOGONA_EL1_TIMEOUT_TICKS)
++        halt();
++#endif
++#endif
+     SYSTEM_WRITE_WORD(CNT_TVAL, TIMER_RELOAD);
+     /* Ensure that the timer deasserts the IRQ before GIC EOIR/DIR.
+      * This is sufficient to remove the pending state from the GICR

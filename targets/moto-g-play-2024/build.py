@@ -1,0 +1,362 @@
+"""Build a bootable VioletOS AArch64 boot.img (Android boot v4) for Moto G Play 2024 (fogona).
+
+    python3 targets/moto-g-play-2024/build.py [--out DIR] [--timeout-sec N]
+
+Default output: build/sel4/fogona/boot.img (fits inside the 96 MiB boot_a/boot_b
+partitions and boots directly via `fastboot boot` or from flash).
+"""
+import argparse
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+ARCH = "aarch64"
+ROOT_PA = 0xc0400000
+ROOT_BYTES = 0x200000
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded
+
+
+def find_rustc(target):
+    """Find a rustc with `target` installed (supports rustup even when ~/.cargo/bin isn't in PATH)."""
+    candidates = [os.environ.get("RUSTC"), os.environ.get("VIOLET_HOST_RUSTC"), shutil.which("rustc")]
+    if shutil.which("rustup"):
+        r = subprocess.run(["rustup", "which", "rustc"], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            candidates.insert(0, r.stdout.strip())
+    home_cargo = Path.home() / ".cargo/bin/rustc"
+    if home_cargo.exists():
+        candidates.append(str(home_cargo))
+    for rustc in filter(None, candidates):
+        if not Path(rustc).exists():
+            continue
+        sysroot = subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
+        if sysroot and (Path(sysroot) / "lib/rustlib" / target).is_dir():
+            return rustc
+    sys.exit(f"No rustc with target {target}: run `rustup target add {target}`")
+
+
+def build_kernel(out, timeout_sec=0):
+    """Build seL4 17.0.0 AArch64 for fogona with linux-svc + ellis-timer + fogona-reset patches."""
+    parent = module("violet_kernel_build", REPO / "kernel/sel4/build.py")
+    ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
+    bins = list(ndk.glob("toolchains/llvm/prebuilt/*/bin/clang"))
+    if not bins:
+        sys.exit("Set ANDROID_NDK_HOME to the Android NDK directory.")
+    py = REPO / "build/sel4/venv/bin/python3"
+    if not py.exists():
+        sys.exit("Run `make setup` once to install the seL4 Python venv.")
+    env = os.environ.copy()
+    env.update(
+        PATH=os.pathsep.join([str(py.parent), str(bins[0].parent), env["PATH"]]),
+        CMAKE_POLICY_VERSION_MINIMUM="3.5",
+    )
+    src = out / "upstream"
+    parent.source(parent.KERNEL, src)
+
+    plat = src / "src/plat/fogona"
+    plat.mkdir(parents=True, exist_ok=True)
+    parent.update(plat / "board.dts", (HERE / "board.dts").read_bytes())
+    parent.update(plat / "config.cmake", (HERE / "config.cmake").read_bytes())
+    parent.update(src / "src/drivers/serial/violet-pstore.c", (HERE / "violet-pstore.c").read_bytes())
+    parent.update(
+        src / "include/arch/arm/arch/object/ellis_timer.h",
+        (REPO / "kernel/sel4/aarch64/ellis_timer.h").read_bytes(),
+    )
+    constants = Path("sel4/plat/api/constants.h")
+    headers = src / "libsel4/sel4_plat_include"
+    (headers / "fogona" / constants).parent.mkdir(parents=True, exist_ok=True)
+    parent.update(headers / "fogona" / constants, (headers / "imx8mm-evk" / constants).read_bytes())
+
+    for patch in (
+        REPO / "kernel/sel4/aarch64/linux-svc.patch",
+        REPO / "kernel/sel4/aarch64/ellis-timer.patch",
+        HERE / "fogona-reset.patch",
+    ):
+        chk = subprocess.run(
+            ["git", "apply", "--reverse", "--check", patch],
+            cwd=src,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)},
+        )
+        if chk.returncode != 0:
+            subprocess.run(
+                ["git", "apply", patch],
+                cwd=src,
+                check=True,
+                env={**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)},
+            )
+
+    # seL4's default tick period is 2 ms (500 Hz).
+    el1_ticks = timeout_sec * 500 if timeout_sec > 0 else 0
+    parent.update(
+        src / "include/fogona_timeout.h",
+        f"#pragma once\n#undef VIOLET_FOGONA_EL1_TIMEOUT_TICKS\n#define VIOLET_FOGONA_EL1_TIMEOUT_TICKS {el1_ticks}\n".encode(),
+    )
+    kernel = out / "kernel"
+    subprocess.run(
+        [
+            "cmake", "-GNinja", "-S", src, "-B", kernel,
+            "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
+            "-DTRIPLE=aarch64-none-elf",
+            "-DPYTHON3=" + str(py),
+            "-DKernelPlatform=fogona",
+            "-DKernelSel4Arch=aarch64",
+            "-DKernelIsMCS=OFF",
+            "-DKernelPrinting=ON",
+            "-DKernelDebugBuild=ON",
+            "-DKernelVerificationBuild=OFF",
+            "-DKernelArmExportVCNTUser=ON",
+            "-DKernelArmExportPTMRUser=OFF",
+            "-DKernelMaxNumNodes=1",
+            "-DKernelRootCNodeSizeBits=16",
+            "-DKernelArmHypervisorSupport=OFF",
+        ],
+        env=env,
+        check=True,
+    )
+    generated = [
+        "include/sel4/" + f for f in ("shared_types_gen.h", "syscall.h", "invocation.h")
+    ] + [
+        "include/interfaces/sel4_client.h",
+        "arch_include/arm/sel4/arch/invocation.h",
+        "sel4_arch_include/aarch64/sel4/sel4_arch/invocation.h",
+        "sel4_arch_include/aarch64/sel4/sel4_arch/types_gen.h",
+    ]
+    subprocess.run(
+        ["ninja", "-C", kernel, "kernel.elf", *["libsel4/" + f for f in generated]],
+        env=env,
+        check=True,
+    )
+    return kernel
+
+
+def pack_boot_v4(image_bytes, out_path):
+    """Pack an uncompressed AArch64 Image into an unsigned Android boot header v4 boot.img."""
+    page = 4096
+    hdr_size = 1584
+    hdr = bytearray(page)
+    hdr[0:8] = b"ANDROID!"
+    struct.pack_into("<I", hdr, 8, len(image_bytes))   # kernel_size
+    struct.pack_into("<I", hdr, 12, 0)                 # ramdisk_size
+    struct.pack_into("<I", hdr, 16, 0)                 # os_version
+    struct.pack_into("<I", hdr, 20, hdr_size)          # header_size
+    struct.pack_into("<I", hdr, 40, 4)                 # header_version = 4
+    struct.pack_into("<I", hdr, 1580, 0)               # signature_size = 0
+    pad = (-len(image_bytes)) % page
+    out_path.write_bytes(bytes(hdr) + image_bytes + bytes(pad))
+
+
+def make_vrk(path):
+    """Create a deterministic valid VRK1 64-byte device root key blob if missing."""
+    if path.exists() and len(path.read_bytes()) == 64:
+        return
+    head = b"VRK1\x01\x00\x00\x00" + hashlib.sha256(b"violetos-fogona-dev-root-key").digest()
+    blob = head + hashlib.sha256(head).digest()[:24]
+    path.write_bytes(blob)
+
+
+def build(out, timeout_sec=0, skip_initfs=False):
+    os.environ["VIOLET_ARCH"] = ARCH
+    sys.path.insert(0, str(REPO / "targets/board"))
+    sys.path.insert(0, str(REPO / "image/packages"))
+    sys.path.insert(0, str(REPO / "tools"))
+    sys.path.insert(0, str(REPO / "targets/qemu64"))
+    import violet_arch
+    violet_arch.require_components()
+
+    out.mkdir(parents=True, exist_ok=True)
+    out = out.resolve()
+
+    rustc = find_rustc("aarch64-unknown-none")
+    host_rustc = find_rustc("aarch64-unknown-linux-musl")
+    os.environ["RUSTC"] = rustc
+    os.environ["VIOLET_HOST_RUSTC"] = host_rustc
+
+    bearssl = REPO / "build/sel4/bearssl-0.6"
+    if not bearssl.is_dir():
+        sys.exit(f"{bearssl} is missing: run `make qemu-image` once to fetch BearSSL")
+
+    kernel = build_kernel(out, timeout_sec=timeout_sec)
+    qemu64 = module("qemu64_image_build", REPO / "targets/qemu64/build.py")
+    packages = module("violet_package_build", REPO / "image/packages/build.py")
+    stack = module("qemu64_stack_build", REPO / "targets/qemu64/stack.py")
+
+    cc, incs = qemu64.kernel_tools(kernel)
+    ld, objcopy, nm = (cc.with_name(n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
+
+    common = [
+        cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz",
+        "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+        "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
+        "-fno-pic", "-ffunction-sections", "-fdata-sections",
+    ]
+    platform_include = REPO / "platform/sel4/include"
+    loader_dir = REPO / "platform/sel4/loader"
+    defines = [
+        "-DNDEBUG",
+        f"-DROOT_BYTES={ROOT_BYTES:#x}",
+        "-DVIOLET_CORES=1",
+        "-DVIOLET_QEMU",
+        "-DVIOLET_FOGONA",
+        f"-DVIOLET_FOGONA_TIMEOUT_SEC={timeout_sec}",
+    ]
+
+    def run(cmd, **kwargs):
+        subprocess.run([str(c) for c in cmd], cwd=out, check=True, **kwargs)
+
+    # 1. Build all AArch64 VioletOS components (with Fogona's Rust Touch backend).
+    sys.path.insert(0, str(REPO / "services/touch"))
+    from firmware import prepare
+    prepare(out, "qemu", None)
+    os.environ["VIOLET_FIRMWARE_RS"] = str(out / "firmware.rs")
+    os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(REPO / "system/package-manager/catalog_volume.rs")
+
+    shims = []
+    for source in [
+        REPO / "services/touch/events.c",
+        REPO / "services/storage/storage_ipc.c",
+        REPO / "platform/sel4/board/watchdog.c",
+        loader_dir / "strings.c",
+    ]:
+        obj = out / ("component-" + source.name + ".o")
+        run(common + incs + defines + [
+            "-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-I", HERE,
+            "-std=gnu11", "-c", source, "-o", obj,
+        ])
+        shims.append(obj)
+
+    packages.components(
+        REPO, out, cc, common, incs, rustc, shims,
+        None, None, None, "qemu", touch_backend=HERE / "touch.rs",
+    )
+
+    # 2. Build the Supervisor root task with built-in catalog and Fogona board wiring.
+    (out / "catalog.S").write_text(
+        '.section .rodata.catalog,"a"\n.balign 4\n'
+        '.global builtin_catalog,builtin_catalog_end\n'
+        'builtin_catalog: .incbin "catalog.bin"\nbuiltin_catalog_end:\n.balign 4\n'
+        '.global recovery_manager\nrecovery_manager: .incbin "packages/package_manager.vpk"\n'
+    )
+    run(common + ["-c", out / "catalog.S", "-o", "catalog.o"])
+
+    from sign import config as signing_config, write_keys, summary as sign_summary
+    signer = signing_config(REPO, "qemu")
+    os.environ["VIOLET_PACKAGE_KEYS_RS"] = str(write_keys(signer, out))
+    sys.path.insert(0, str(REPO / "services/radio"))
+    from build_tls import build as build_crypto
+    run(common + [
+        "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
+        "-c", REPO / "system/package-manager/verify_crypto.c", "-o", "verify-crypto.o",
+    ])
+    rust = stack.rust_flags(rustc, {"arch": ARCH, "cpu": "cortex-a53"})
+    run(rust + ["--crate-type=lib", "--emit=obj", REPO / "system/package-manager/verify.rs", "-o", "package-verify.o"])
+    run(rust + ["--crate-type=staticlib", "--cfg", "package_volume", REPO / "system/package-manager/volume.rs", "-o", "volume.a"])
+    run(common + [f"-DROOT_BYTES={ROOT_BYTES:#x}", "-c", loader_dir / "root64.S", "-o", "supervisor-entry.o"])
+    for source in (loader_dir / "strings.c", REPO / "system/supervisor/supervisor.c"):
+        run(common + incs + defines + [
+            "-I", out, "-I", platform_include, "-I", HERE,
+            "-std=gnu11", "-c", source, "-o", source.stem + ".o",
+        ])
+    (out / "root.ld").write_text(
+        "ENTRY(_start)\nSECTIONS { . = 0x100000; .image : { KEEP(*(.entry)) *(.text*) *(.rodata*) "
+        ". = ALIGN(4096); writable_start = .; *(.data*) *(.got*) *(.bss*) *(COMMON) image_end = .; } "
+        "/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }\n"
+    )
+    run([
+        ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld",
+        "supervisor-entry.o", "supervisor.o", "strings.o", "volume.a",
+        "catalog.o", "package-verify.o", "verify-crypto.o", build_crypto(REPO, out, common)[1],
+        "-o", "root.elf",
+    ])
+    run([objcopy, "-O", "binary", "root.elf", "root.bin"])
+    root = (out / "root.bin").read_bytes()
+    root_entry = qemu64.symbols(nm, out / "root.elf")["_start"]
+    print(f"fogona root.bin: {len(root)} bytes (entry {root_entry:#x}, {ROOT_BYTES - len(root)} stack headroom)")
+    if len(root) > ROOT_BYTES - 8192:
+        sys.exit(f"root.bin ({len(root)}) exceeds ROOT_BYTES ({ROOT_BYTES:#x})")
+    print(sign_summary(signer))
+
+    # 3. Build /apps initfs.cpio (reuse existing if --skip-initfs and present).
+    initfs_path = out / "initfs.cpio"
+    if not (skip_initfs and initfs_path.exists()):
+        saved_skip = os.environ.get("VIOLET_OPEN_SKIP")
+        if saved_skip is None:
+            os.environ["VIOLET_OPEN_SKIP"] = "ladybird,python"
+        try:
+            from build_initfs import main as build_initfs
+            build_initfs(initfs_path, arch=ARCH)
+        finally:
+            if saved_skip is None:
+                os.environ.pop("VIOLET_OPEN_SKIP", None)
+
+    # 4. Link the fogona ARM64 Image loader embedding kernel.elf, root.bin, initfs.cpio, vrk.bin,
+    #    and (when extracted from stock firmware) the Chipone ICNL9916C SRAM touch firmware.
+    vrk_path = out / "vrk.bin"
+    make_vrk(vrk_path)
+    touch_fw_path = REPO / "build/moto-fogona/touch-ref/fw/chipone_firmware.bin"
+    if touch_fw_path.exists():
+        touch_fw_inc = f'touch_fw_blob: .incbin "{touch_fw_path}"\ntouch_fw_blob_end:\n'
+    else:
+        touch_fw_inc = 'touch_fw_blob:\ntouch_fw_blob_end:\n'
+    (out / "loader-payload.S").write_text(
+        '.section .payload,"a"\n'
+        '.balign 16\n.global kernel_elf,kernel_elf_end\n'
+        f'kernel_elf: .incbin "{kernel / "kernel.elf"}"\nkernel_elf_end:\n'
+        '.balign 16\n.global root_bin,root_bin_end\n'
+        f'root_bin: .incbin "{out / "root.bin"}"\nroot_bin_end:\n'
+        '.balign 16\n.global initfs_cpio,initfs_cpio_end\n'
+        f'initfs_cpio: .incbin "{initfs_path}"\ninitfs_cpio_end:\n'
+        '.balign 16\n.global vrk_blob,vrk_blob_end\n'
+        f'vrk_blob: .incbin "{vrk_path}"\nvrk_blob_end:\n'
+        '.balign 16\n.global touch_fw_blob,touch_fw_blob_end\n'
+        f'{touch_fw_inc}'
+    )
+    loader_flags = [
+        cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
+        "-mstrict-align", "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+        "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
+        f"-DROOT_PA={ROOT_PA:#x}ul", f"-DROOT_BYTES={ROOT_BYTES:#x}ul", f"-DROOT_ENTRY={root_entry:#x}ul",
+    ]
+    run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
+    run(loader_flags + ["-c", HERE / "loader/loader.c", "-o", "loader-main.o"])
+    run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
+    run([
+        ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
+        "loader-head.o", "loader-main.o", "loader-payload.o", "-o", "loader.elf",
+    ])
+    run([objcopy, "-O", "binary", "loader.elf", "Image"])
+    image_bytes = (out / "Image").read_bytes()
+    if image_bytes[0x38:0x3c] != b"ARM\x64":
+        sys.exit("fogona loader Image missing ARM64 magic")
+    boot_img = out / "boot.img"
+    pack_boot_v4(image_bytes, boot_img)
+    print(f"fogona: built {boot_img} ({len(boot_img.read_bytes()):,} bytes, timeout={timeout_sec}s)")
+    return boot_img
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out", type=Path, default=REPO / "build/sel4/fogona")
+    p.add_argument("--timeout-sec", type=int, default=0,
+                   help="Auto-reboot timeout in seconds (0 = stay running for real slot flash)")
+    p.add_argument("--skip-initfs", action="store_true",
+                   help="Reuse existing build/sel4/fogona/initfs.cpio if present")
+    args = p.parse_args()
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs)
+
+
+if __name__ == "__main__":
+    main()

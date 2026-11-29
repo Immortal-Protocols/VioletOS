@@ -129,7 +129,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu"):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None):
     from package_format import package_abi, radio_abi
     # The architecture comes from VIOLET_ARCH (violet_arch.py): aarch32 unless set.
     # It decides the Rust target, the link, and the architecture recorded in
@@ -273,10 +273,13 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             modules["lanes"] = repo / "runtime/lanes.rs"
             body = "if identity>=15 {lanes::work(identity-15+4)} else {process::run()}"
         if name == "touch":
-            modules.update(
-                touch=repo / "services/touch/touch.rs",
-                spi=repo / "services/touch/spi.rs",
-            )
+            if touch_backend is not None:
+                modules["touch"] = touch_backend
+            else:
+                modules.update(
+                    touch=repo / "services/touch/touch.rs",
+                    spi=repo / "services/touch/spi.rs",
+                )
             body = 'unsafe { extern "C" {fn touch_task();} touch_task(); }'
         if name == "storage":
             modules.update(

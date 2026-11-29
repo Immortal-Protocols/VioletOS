@@ -1,0 +1,576 @@
+/* VioletOS AArch64 seL4 loader for Moto G Play 2024 (fogona).
+ *
+ * Entered at EL1 with MMU/D-cache off. Prepares clean DRAM regions for:
+ *   - Virtual device + catalog scratch (0xc5000000..0xc5900000), battery + VRK1
+ *   - /apps initfs.cpio (0xd0000000)
+ *   - seL4 kernel ELF (0xc0000000)
+ *   - VioletOS Supervisor root task binary (0xc0400000, ROOT_BYTES window)
+ * Builds 4 KiB-granule boot page tables matching seL4's MAIR/kernel window,
+ * turns on the MMU, and enters seL4.
+ */
+
+#pragma GCC visibility push(hidden)
+
+typedef unsigned long u64;
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+#define PSTORE_CONSOLE      0xaf000000ul
+#define PSTORE_CONSOLE_SIZE 0x10000ul
+#define PSTORE_SIG          0x43474244u
+
+#ifndef ROOT_PA
+#define ROOT_PA    0xc0400000ul
+#endif
+#ifndef ROOT_BYTES
+#define ROOT_BYTES 0x00200000ul
+#endif
+#ifndef ROOT_ENTRY
+#define ROOT_ENTRY 0x00100000ul
+#endif
+
+#define SCRATCH_PA   0xc5000000ul
+#define SCRATCH_SIZE 0x00900000ul
+#define POWER_PA     0xc5012000ul
+#define ROOT_KEY_PA  0xc5013000ul
+#define APPS_PA      0xd0000000ul
+
+struct pstore_buf { volatile u32 sig, start, size; volatile u8 data[]; };
+static u32 pstore_len;
+static struct pstore_buf *pstore_zone;
+
+static inline void pstore_sync(void) {
+    pstore_zone->start = pstore_len;
+    pstore_zone->size = pstore_len;
+    pstore_zone->sig = PSTORE_SIG;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static inline void pstore_init(u64 base) {
+    pstore_zone = (struct pstore_buf *)base;
+    pstore_len = 0;
+    pstore_sync();
+}
+static inline void pstore_putc(char c) {
+    if (pstore_len < PSTORE_CONSOLE_SIZE - 16)
+        pstore_zone->data[pstore_len++] = (u8)c;
+}
+static inline void pstore_puts(const char *s) { while (*s) pstore_putc(*s++); pstore_sync(); }
+static inline void pstore_hex(u64 v) {
+    static const char d[] = "0123456789abcdef";
+    pstore_putc('0'); pstore_putc('x');
+    int st = 0;
+    for (int sh = 60; sh >= 0; sh -= 4) {
+        u32 x = (u32)((v >> sh) & 15u);
+        if (x || st || sh == 0) { pstore_putc(d[x]); st = 1; }
+    }
+    pstore_sync();
+}
+
+u64 read_counter(void);
+u64 read_cntfrq(void);
+void psci_reset(void);
+u64 current_el(void);
+void drop_to_el1(void (*entry)(u64), u64 arg);
+void enter_kernel(u64, u64, u64, u64, u64, u64, u64 entry);
+
+extern const u8 kernel_elf[], kernel_elf_end[];
+extern const u8 root_bin[], root_bin_end[];
+extern const u8 initfs_cpio[], initfs_cpio_end[];
+extern const u8 vrk_blob[], vrk_blob_end[];
+extern const u8 touch_fw_blob[], touch_fw_blob_end[];
+
+static void log(const char *s) { pstore_puts(s); }
+static void logx(const char *s, u64 v) { pstore_puts(s); pstore_hex(v); pstore_puts("\n"); }
+
+static void die(const char *why) {
+    log("loader: FATAL "); log(why); log("\n");
+    u64 hz = read_cntfrq(), until = read_counter() + 2 * hz;
+    while (read_counter() < until) {}
+    psci_reset();
+    for (;;) __asm__ volatile("wfe");
+}
+
+void loader_fault(u64 el, u64 esr, u64 elr, u64 far) {
+    log("loader: EXCEPTION\n");
+    logx("  EL  ", el);
+    logx("  ESR ", esr);
+    logx("  ELR ", elr);
+    logx("  FAR ", far);
+    die("exception");
+}
+
+static u64 rd(const u8 *p, int n) {
+    u64 v = 0;
+    for (int i = n - 1; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+
+static void fast_copy(u64 dst, const u8 *src, u64 n) {
+    if (((dst | (u64)src) & 7ul) == 0) {
+        volatile u64 *d64 = (volatile u64 *)dst;
+        const u64 *s64 = (const u64 *)src;
+        u64 words = n >> 3;
+        for (u64 i = 0; i < words; i++) d64[i] = s64[i];
+        dst += words << 3;
+        src += words << 3;
+        n &= 7ul;
+    }
+    volatile u8 *d = (volatile u8 *)dst;
+    for (u64 i = 0; i < n; i++) d[i] = src[i];
+}
+
+static void fast_zero(u64 dst, u64 n) {
+    if ((dst & 7ul) == 0) {
+        volatile u64 *d64 = (volatile u64 *)dst;
+        u64 words = n >> 3;
+        for (u64 i = 0; i < words; i++) d64[i] = 0;
+        dst += words << 3;
+        n &= 7ul;
+    }
+    volatile u8 *d = (volatile u8 *)dst;
+    for (u64 i = 0; i < n; i++) d[i] = 0;
+}
+
+static void inv_range(u64 start, u64 end) {
+    for (u64 a = start & ~63ul; a < end; a += 64)
+        __asm__ volatile("dc ivac, %0" ::"r"(a) : "memory");
+}
+
+struct phdr { u32 type, flags; u64 offset, vaddr, paddr, filesz, memsz, align; };
+
+static int phdr_at(const u8 *elf, int i, struct phdr *ph) {
+    u64 phoff = rd(elf + 32, 8);
+    u16 phentsize = (u16)rd(elf + 54, 2), phnum = (u16)rd(elf + 56, 2);
+    if (i >= phnum) return 0;
+    const u8 *p = elf + phoff + (u64)i * phentsize;
+    ph->type = (u32)rd(p, 4);
+    ph->offset = rd(p + 8, 8);
+    ph->vaddr = rd(p + 16, 8);
+    ph->paddr = rd(p + 24, 8);
+    ph->filesz = rd(p + 32, 8);
+    ph->memsz = rd(p + 40, 8);
+    return 1;
+}
+
+static int check_elf(const u8 *elf) {
+    return elf[0] == 0x7f && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F' &&
+           elf[4] == 2 && rd(elf + 18, 2) == 183;
+}
+
+static u64 k_entry, k_vbase, k_pbase, ui_p, ui_end, pv_off, ui_entry, loader_base, apps_end;
+
+static u64 lo_l0[512] __attribute__((aligned(4096)));
+static u64 lo_l1[512] __attribute__((aligned(4096)));
+static u64 hi_l0[512] __attribute__((aligned(4096)));
+static u64 hi_l1[512] __attribute__((aligned(4096)));
+static u64 hi_l2[512] __attribute__((aligned(4096)));
+
+#define PTE_TABLE    3ul
+#define PTE_BLOCK    1ul
+#define PTE_AF       (1ul << 10)
+#define PTE_SH_INNER (3ul << 8)
+#define PTE_ATTR(i)  ((u64)(i) << 2)
+#define PTE_PXN      (1ul << 53)
+#define PTE_UXN      (1ul << 54)
+#define MAIR_VALUE   0x0000bbff440c0400ul
+
+static void el1_main(u64 unused) {
+    (void)unused;
+    for (u64 i = 0; i < 512; i++) {
+        u64 pa = i << 30, attr;
+        if (pa == (loader_base & ~((1ul << 30) - 1)))
+            attr = PTE_ATTR(3) | PTE_SH_INNER;
+        else if (pa < 0x40000000ul)
+            attr = PTE_ATTR(0) | PTE_PXN | PTE_UXN;
+        else if (pa < 0xc0000000ul)
+            attr = PTE_ATTR(3) | PTE_SH_INNER;
+        else
+            attr = PTE_ATTR(4) | PTE_SH_INNER;
+        lo_l1[i] = pa | attr | PTE_AF | PTE_BLOCK;
+    }
+    lo_l0[0] = (u64)lo_l1 | PTE_TABLE;
+
+    u64 vgb = k_vbase & ~((1ul << 30) - 1), pgb = k_pbase & ~((1ul << 30) - 1);
+    hi_l0[(vgb >> 39) & 511] = (u64)hi_l1 | PTE_TABLE;
+    hi_l1[(vgb >> 30) & 511] = (u64)hi_l2 | PTE_TABLE;
+    for (u64 i = 0; i < 512; i++)
+        hi_l2[i] = (pgb + (i << 21)) | PTE_ATTR(4) | PTE_AF | PTE_BLOCK;
+
+    u64 mmfr0;
+    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
+    u64 ips = mmfr0 & 0xf;
+    if (ips > 5) ips = 5;
+    u64 tcr = 16ul | (1ul << 8) | (1ul << 10) | (3ul << 12) | (0ul << 14) |
+              (16ul << 16) | (1ul << 24) | (1ul << 26) | (3ul << 28) | (2ul << 30) |
+              (ips << 32) | ((((mmfr0 >> 4) & 0xf) == 2) ? (1ul << 36) : 0);
+
+    inv_range(k_pbase, ui_end);
+    inv_range(SCRATCH_PA, SCRATCH_PA + SCRATCH_SIZE);
+    inv_range(APPS_PA, apps_end);
+    inv_range((u64)lo_l0, (u64)hi_l2 + 4096);
+
+    __asm__ volatile(
+        "dsb sy\n"
+        "msr mair_el1, %0\n"
+        "msr tcr_el1, %1\n"
+        "msr ttbr0_el1, %2\n"
+        "msr ttbr1_el1, %3\n"
+        "isb\n"
+        "tlbi vmalle1\n"
+        "dsb sy\n"
+        "ic iallu\n"
+        "dsb sy\n"
+        "isb\n"
+        "mrs x9, sctlr_el1\n"
+        "orr x9, x9, #(1 << 0)\n"
+        "orr x9, x9, #(1 << 2)\n"
+        "orr x9, x9, #(1 << 12)\n"
+        "msr sctlr_el1, x9\n"
+        "isb\n" ::"r"(MAIR_VALUE),
+        "r"(tcr), "r"((u64)lo_l0), "r"((u64)hi_l0)
+        : "x9", "memory");
+    log("loader: MMU on -> entering VioletOS seL4\n");
+    enter_kernel(ui_p, ui_end, pv_off, ui_entry, 0, 0, k_entry);
+    die("kernel returned");
+}
+
+static void delay_us(u64 us) {
+    u64 ticks = (read_cntfrq() * us) / 1000000ul;
+    u64 until = read_counter() + (ticks ? ticks : 1ul);
+    while (read_counter() < until) {}
+}
+
+static inline u32 mmio_r32(u64 a) {
+    u32 v = *(volatile u32 *)a;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return v;
+}
+static inline void mmio_w32(u64 a, u32 v) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    *(volatile u32 *)a = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static u16 cts_crc16(const u8 *data, u32 len) {
+    u16 crc = 0;
+    for (u32 i = 0; i < len; i++) {
+        crc ^= (u16)data[i] << 8;
+        for (int b = 0; b < 8; b++)
+            crc = (crc & 0x8000u) ? (u16)((crc << 1) ^ 0x8005u) : (u16)(crc << 1);
+    }
+    return crc;
+}
+
+static int geni_spi_xfer(u64 base, u32 cs, const u8 *tx, u32 txlen, u8 *rx, u32 rxlen) {
+    mmio_w32(base + 0x250ul, cs); /* SE_SPI_DEMUX_SEL */
+    mmio_w32(base + 0x618ul, 0xffffffffu); /* SE_GENI_M_IRQ_CLEAR */
+    u32 op = 0;
+    if (txlen && rxlen) {
+        op = 3u; /* SPI_TX_RX on Khaje GENI FW 0x102 (spi-msm-geni.ko bfi #27,#2) */
+        mmio_w32(base + 0x26cul, txlen);
+        mmio_w32(base + 0x270ul, rxlen);
+    } else if (txlen) {
+        op = 1u; /* SPI_TX_ONLY */
+        mmio_w32(base + 0x26cul, txlen);
+    } else if (rxlen) {
+        op = 2u; /* SPI_RX_ONLY */
+        mmio_w32(base + 0x270ul, rxlen);
+    } else {
+        return 0;
+    }
+    mmio_w32(base + 0x25cul, 0u);          /* SE_SPI_TRANS_CFG: CS_TOGGLE=0 */
+    mmio_w32(base + 0x600ul, op << 27);    /* SE_GENI_M_CMD0 */
+    u32 ti = 0, ri = 0;
+    for (u32 spin = 0; spin < 200000u; spin++) {
+        while (ti < txlen) {
+            u32 tx_cnt = mmio_r32(base + 0x800ul) & 0x0fffffffu;
+            if (tx_cnt >= 14u) break;
+            mmio_w32(base + 0x700ul, tx[ti++]);
+        }
+        while (ri < rxlen) {
+            u32 rx_cnt = mmio_r32(base + 0x804ul) & 0x01ffffffu;
+            if (!rx_cnt) break;
+            rx[ri++] = (u8)(mmio_r32(base + 0x780ul) & 0xffu);
+        }
+        u32 irq = mmio_r32(base + 0x610ul);
+        if ((irq & 1u) && ti == txlen && ri == rxlen) {
+            mmio_w32(base + 0x618ul, irq);
+            return 0;
+        }
+        if ((irq & 1u) && ti == txlen && rxlen) {
+            while (ri < rxlen && (mmio_r32(base + 0x804ul) & 0x01ffffffu))
+                rx[ri++] = (u8)(mmio_r32(base + 0x780ul) & 0xffu);
+            if (ri == rxlen) {
+                mmio_w32(base + 0x618ul, irq);
+                return 0;
+            }
+        }
+    }
+    mmio_w32(base + 0x604ul, 1u);
+    delay_us(500);
+    mmio_w32(base + 0x618ul, 0xffffffffu);
+    return -1;
+}
+
+static u32 cts_crc32(const u8 *data, u32 len) {
+    u32 crc = 0;
+    for (u32 i = 0; i < len; i++) {
+        crc ^= (u32)data[i] << 24;
+        for (int b = 0; b < 8; b++)
+            crc = (crc & 0x80000000u) ? ((crc << 1) ^ 0x04c11db7u) : (crc << 1);
+    }
+    return crc;
+}
+
+static int cts_prog_read(u64 spi, u32 addr, u8 *dst, u32 len) {
+    u8 tx[16] = {0}, rx[16] = {0};
+    if (len > 8) return -1;
+    tx[0] = 0x61u;
+    tx[1] = (u8)((addr >> 16) & 0xffu);
+    tx[2] = (u8)((addr >> 8) & 0xffu);
+    tx[3] = (u8)(addr & 0xffu);
+    int r = geni_spi_xfer(spi, 0, tx, len + 5u, rx, len + 5u);
+    if (r == 0) {
+        for (u32 i = 0; i < len; i++) dst[i] = rx[5 + i];
+    }
+    return r;
+}
+
+static int cts_prog_write(u64 spi, u32 addr, const u8 *src, u32 len) {
+    static u8 tx[260];
+    if (len > 256) return -1;
+    tx[0] = 0x60u;
+    tx[1] = (u8)((addr >> 16) & 0xffu);
+    tx[2] = (u8)((addr >> 8) & 0xffu);
+    tx[3] = (u8)(addr & 0xffu);
+    for (u32 i = 0; i < len; i++) tx[4 + i] = src[i];
+    return geni_spi_xfer(spi, 0, tx, len + 4u, 0, 0);
+}
+
+static int cts_prog_write_u32(u64 spi, u32 addr, u32 v) {
+    u8 b[4] = { (u8)v, (u8)(v >> 8), (u8)(v >> 16), (u8)(v >> 24) };
+    return cts_prog_write(spi, addr, b, 4);
+}
+
+static int cts_tcs_read(u64 spi, u16 cmd, u8 *dst, u32 rlen) {
+    u8 tx[7], rx[32] = {0};
+    if (rlen + 5u > sizeof(rx)) return -1;
+    tx[0] = 0xf1u;
+    tx[1] = (u8)(cmd & 0xffu);
+    tx[2] = (u8)(cmd >> 8);
+    tx[3] = (u8)(rlen & 0xffu);
+    tx[4] = (u8)(rlen >> 8);
+    u16 crc = cts_crc16(tx, 5);
+    tx[5] = (u8)(crc & 0xffu);
+    tx[6] = (u8)(crc >> 8);
+    if (geni_spi_xfer(spi, 0, tx, 7, 0, 0) != 0) return -1;
+    delay_us(150);
+    if (geni_spi_xfer(spi, 0, 0, 0, rx, rlen + 5u) != 0) return -2;
+    u16 got_crc = (u16)rx[rlen + 3] | ((u16)rx[rlen + 4] << 8);
+    u16 exp_crc = cts_crc16(rx, rlen + 3u);
+    for (u32 i = 0; i < rlen; i++) dst[i] = rx[i];
+    return (got_crc == exp_crc && rx[rlen] == 0) ? 0 : -3;
+}
+
+static void fogona_probe_touch_spi(void) {
+    /* 1. Enable all 5 QUPv3 wrap0 + se0 SPI0 GCC clocks (voter 0x0147900c |= 0x7c0). */
+    u32 vote = mmio_r32(0x0147900cul);
+    mmio_w32(0x0147900cul, vote | 0x7c0u);
+    mmio_w32(0x0141f14cul, 0u); /* XO 19.2 MHz */
+    mmio_w32(0x0141f148ul, 1u);
+    for (u32 i = 0; i < 100000u && (mmio_r32(0x0141f148ul) & 1u); i++) {}
+    const u64 cbcrs[5] = { 0x0141f004ul, 0x0141f008ul, 0x0141f00cul, 0x0141f014ul, 0x0141f144ul };
+    for (int c = 0; c < 5; c++) {
+        for (u32 i = 0; i < 100000u && (mmio_r32(cbcrs[c]) & 0x80000000u); i++) {}
+    }
+
+    /* 2. Mux GPIO 0..3 to func 1 (qup0, 6mA, no pull = 0x84) and GPIO 80 input pull-up (0x03). */
+    mmio_w32(0x00500000ul, 0x84u);
+    mmio_w32(0x00501000ul, 0x84u);
+    mmio_w32(0x00502000ul, 0x84u);
+    mmio_w32(0x00503000ul, 0x84u);
+    mmio_w32(0x00550000ul, 0x03u);
+
+    /* 3. Reset Chipone ICNL9916C on GPIO 86 (0x00556000): 1(1ms) -> 0(10ms) -> 1(50ms). */
+    mmio_w32(0x00556000ul, 0x2c0u);
+    mmio_w32(0x00556004ul, 2u);
+    delay_us(1000);
+    mmio_w32(0x00556004ul, 0u);
+    delay_us(10000);
+    mmio_w32(0x00556004ul, 2u);
+    delay_us(50000);
+
+    /* 4. Initialize QUPv3 SE0 SPI0 (0x04a80000) in FIFO mode, 8-bit, 4.8 MHz. */
+    u64 spi = 0x04a80000ul;
+    u32 fwrev = mmio_r32(spi + 0x068ul);
+    logx("touch: geni_fwrev ", fwrev);
+    if (((fwrev >> 8) & 0xffu) != 1u) return;
+
+    u32 r2b0 = mmio_r32(spi + 0x2b0ul);
+    u32 r2b4 = mmio_r32(spi + 0x2b4ul);
+    logx("touch: r2b0_init  ", r2b0);
+    logx("touch: r2b4_init  ", r2b4);
+
+    mmio_w32(spi + 0x028ul, mmio_r32(spi + 0x028ul) | 0x7fu);
+    mmio_w32(spi + 0x024ul, 0x7fu);
+    mmio_w32(spi + 0x020ul, 1u);
+    mmio_w32(spi + 0xe18ul, 0u);
+    mmio_w32(spi + 0x258ul, 0u);
+    mmio_w32(spi + 0x07cul, 0u);
+    mmio_w32(spi + 0x048ul, 1u | (8u << 4)); /* 2.4 MHz (proven clean on Probe 3) */
+    mmio_w32(spi + 0x22cul, 0u);
+    mmio_w32(spi + 0x24cul, 0u);
+    mmio_w32(spi + 0x254ul, 0u);
+    mmio_w32(spi + 0x268ul, 4u);
+    mmio_w32(spi + 0x260ul, 0x000000ffu);
+    mmio_w32(spi + 0x264ul, 0u);
+    mmio_w32(spi + 0x284ul, 0x000000ffu);
+    mmio_w32(spi + 0x288ul, 0u);
+    mmio_w32(spi + 0x274ul, 0u);
+    mmio_w32(spi + 0x278ul, 0u);
+    mmio_w32(spi + 0x614ul, 0u);
+
+    /* 5. Auto-calibrate MISO sampling edge keeping r2b0=0xc0033f default intact!
+     *    Probe 3 showed Mode 3 + r2b0=0xc0033f + r2b4=0 gave 0x003283c5 = 0x0099c162 << 1;
+     *    flipping r2b4 or using Mode 0 shifts MISO by 1 bit to align 0x0099c162 cleanly! */
+    const u32 cpha_cfg[4] = { 1u, 0u, 0u, 1u };
+    const u32 cpol_cfg[4] = { 4u, 0u, 0u, 4u };
+    const u32 r2b4_cfg[4] = { 1u, 0u, 1u, 0u };
+    int matched = -1;
+    for (int m = 0; m < 4; m++) {
+        mmio_w32(spi + 0x224ul, cpha_cfg[m]);
+        mmio_w32(spi + 0x230ul, cpol_cfg[m]);
+        mmio_w32(spi + 0x2b0ul, r2b0);
+        mmio_w32(spi + 0x2b4ul, r2b4_cfg[m]);
+        if (m == 0) mmio_w32(spi + 0x084ul, 1u);
+        const u8 magic[4] = { 0xccu, 0x33u, 0x55u, 0x5au };
+        geni_spi_xfer(spi, 0, magic, 4, 0, 0);
+        delay_us(5000);
+        u8 hb[4] = {0};
+        cts_prog_read(spi, 0x030000u, hb, 4);
+        u32 hwid = (u32)hb[0] | ((u32)hb[1] << 8) | ((u32)hb[2] << 16) | ((u32)hb[3] << 24);
+        logx(m == 0 ? "touch: hwid_m3_1  " : m == 1 ? "touch: hwid_m0_0  "
+             : m == 2 ? "touch: hwid_m0_1  " : "touch: hwid_m3_0  ", hwid);
+        if ((hwid & 0x00fffff0u) == 0x0099c160u) {
+            matched = m;
+            break;
+        }
+    }
+    if (matched < 0) {
+        log("touch: HWID not matched cleanly\n");
+        return;
+    }
+
+    /* 6. Upload Chipone ICNL9916C firmware into SRAM (0x000000) and switch to normal SRAM boot. */
+    u64 fw_len = (u64)(touch_fw_blob_end - touch_fw_blob);
+    logx("touch: fw_len     ", fw_len);
+    if (fw_len < 0x200ul || fw_len > 96ul * 1024ul) return;
+
+    for (u32 off = 0; off < (u32)fw_len; off += 256u) {
+        u32 chunk = ((u32)fw_len - off > 256u) ? 256u : ((u32)fw_len - off);
+        if (cts_prog_write(spi, off, touch_fw_blob + off, chunk) != 0) {
+            logx("touch: sram_err   ", off);
+            return;
+        }
+        delay_us(40);
+    }
+    u8 vfy[4] = {0};
+    cts_prog_read(spi, 0x000000u, vfy, 4);
+    u32 sram0 = (u32)vfy[0] | ((u32)vfy[1] << 8) | ((u32)vfy[2] << 16) | ((u32)vfy[3] << 24);
+    logx("touch: sram0_vfy  ", sram0);
+
+    u32 fwcrc = cts_crc32(touch_fw_blob, (u32)fw_len);
+    logx("touch: fw_crc32   ", fwcrc);
+    cts_prog_write_u32(spi, 0x01fff0u, 0xcc33555au);
+    cts_prog_write_u32(spi, 0x01fff8u, fwcrc);
+    cts_prog_write_u32(spi, 0x01fffcu, (u32)fw_len);
+
+    u8 bm = 3u; /* CTS_DEV_BOOT_MODE_SRAM */
+    cts_prog_write(spi, 0x030010u, &bm, 1);
+    delay_us(50000);
+
+    /* 7. Verify Normal TCS mode is alive! */
+    u8 idb[2] = {0}, verb[2] = {0}, xyb[4] = {0};
+    int rid  = cts_tcs_read(spi, 0x4003u, idb, 2);
+    int rver = cts_tcs_read(spi, 0x4005u, verb, 2);
+    int rxy  = cts_tcs_read(spi, 0x4007u, xyb, 4);
+    u32 fwid  = (u32)idb[0] | ((u32)idb[1] << 8);
+    u32 fwver = (u32)verb[0] | ((u32)verb[1] << 8);
+    u32 rx_res = (u32)xyb[0] | ((u32)xyb[1] << 8);
+    u32 ry_res = (u32)xyb[2] | ((u32)xyb[3] << 8);
+    logx("touch: tcs_fwid   ", ((u64)(rid == 0) << 32) | fwid);
+    logx("touch: tcs_fwver  ", ((u64)(rver == 0) << 32) | fwver);
+    logx("touch: tcs_res    ", ((u64)(rxy == 0) << 32) | ((u64)rx_res << 16) | ry_res);
+    logx("touch: gpio80_run ", mmio_r32(0x00550004ul));
+}
+
+void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
+    (void)entry_ticks;
+    loader_base = img0;
+    pstore_init(PSTORE_CONSOLE);
+    log("\n=== VioletOS AArch64 loader (fogona) ===\n");
+    logx("loader: EL        ", current_el());
+    logx("loader: FDT       ", fdt);
+    logx("loader: image     ", img0);
+    logx("loader: image_end ", img1);
+
+    fogona_probe_touch_spi();
+
+    /* Clear live MDSS framebuffer (720x1600 BGRA8888) with a visible Violet boot banner. */
+    volatile u32 *fb32 = (volatile u32 *)0x5c000000ul;
+    for (u64 i = 0; i < 720ul * 1600ul; i++) {
+        fb32[i] = (i < 720ul * 64ul) ? 0xff7b4bc4u : (i < 720ul * 72ul) ? 0xfff5eedcu : 0xff1e1828u;
+    }
+
+    if (!check_elf(kernel_elf)) die("bad kernel ELF");
+
+    /* 1. Zero virtual device + catalog scratch region and pre-seed Power + VRK1. */
+    fast_zero(SCRATCH_PA, SCRATCH_SIZE);
+    volatile u32 *pwr = (volatile u32 *)POWER_PA;
+    pwr[0] = 85u;     /* 85% battery */
+    pwr[2] = 28000u;  /* 28 C */
+    u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);
+    if (vrk_len <= 4096ul) fast_copy(ROOT_KEY_PA, vrk_blob, vrk_len);
+
+    /* 2. Copy /apps initfs.cpio to 0xd0000000. */
+    u64 initfs_len = (u64)(initfs_cpio_end - initfs_cpio);
+    logx("loader: initfs    ", initfs_len);
+    fast_copy(APPS_PA, initfs_cpio, initfs_len);
+    fast_zero(APPS_PA + initfs_len, 4096ul);
+    apps_end = (APPS_PA + initfs_len + 4096ul + 63ul) & ~63ul;
+
+    /* 3. Load seL4 kernel ELF PT_LOAD segments at 0xc0000000. */
+    struct phdr ph;
+    u64 kend = 0;
+    k_pbase = ~0ul;
+    for (int i = 0; phdr_at(kernel_elf, i, &ph); i++) {
+        if (ph.type != 1) continue;
+        fast_copy(ph.paddr, kernel_elf + ph.offset, ph.filesz);
+        fast_zero(ph.paddr + ph.filesz, ph.memsz - ph.filesz);
+        if (ph.paddr < k_pbase) k_pbase = ph.paddr, k_vbase = ph.vaddr;
+        if (ph.paddr + ph.memsz > kend) kend = ph.paddr + ph.memsz;
+    }
+    k_entry = rd(kernel_elf + 24, 8);
+    logx("loader: k_pbase   ", k_pbase);
+    logx("loader: kend      ", kend);
+    logx("loader: k_entry   ", k_entry);
+    if (kend > ROOT_PA) die("kernel overlaps ROOT_PA");
+
+    /* 4. Load Supervisor root.bin at ROOT_PA (0xc0400000) with full ROOT_BYTES window. */
+    u64 root_len = (u64)(root_bin_end - root_bin);
+    logx("loader: root_len  ", root_len);
+    if (root_len > ROOT_BYTES - 8192ul) die("root.bin exceeds ROOT_BYTES");
+    fast_zero(ROOT_PA, ROOT_BYTES);
+    fast_copy(ROOT_PA, root_bin, root_len);
+
+    ui_p = ROOT_PA;
+    ui_end = ROOT_PA + ROOT_BYTES;
+    pv_off = ROOT_PA - 0x100000ul;
+    ui_entry = ROOT_ENTRY;
+    logx("loader: ui_p      ", ui_p);
+    logx("loader: ui_entry  ", ui_entry);
+
+    drop_to_el1(el1_main, 0);
+    die("drop_to_el1 returned");
+}

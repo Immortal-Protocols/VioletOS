@@ -1,0 +1,704 @@
+#pragma once
+/* Moto G Play 2024 (fogona / Qualcomm SM6225) board wiring and live EL0 DWC3 USB
+ * diagnostics for the VioletOS AArch64 supervisor.
+ *
+ * Included by system/supervisor/supervisor.c only when -DVIOLET_FOGONA is defined.
+ * All physical addresses are consumed in strictly ascending order within each seL4
+ * device-untyped range:
+ *   Low MMIO  [0x00000000, 0x0f200000): TLMM GPIO80, QUPv3 SPI0, DWC3, QSCRATCH, IMEM
+ *   Mid       [0x0f400000, 0xc0000000): MDSS Display FB (0x5c000000), pstore log (0xaf000000)
+ *   High DRAM [0xc4000000, 0x100000000): virtual devices + catalogs (0xc5000000..0xc58fffff),
+ *                                        /apps initfs (0xd0000000..0xd5ffffff),
+ *                                        Open Runtime pools (0xd8000000 128M, 0xe0000000 256M),
+ *                                        Camera frames (0xf0000000 4M).
+ */
+
+#ifndef VIOLET_FOGONA_TIMEOUT_SEC
+#define VIOLET_FOGONA_TIMEOUT_SEC 0
+#endif
+
+enum {
+  FG_PA_TLMM_GPIO80 = 0x00550000u,
+  FG_PA_QUP_SPI0    = 0x04a80000u,
+  FG_PA_DWC3_C000   = 0x04e0c000u,
+  FG_PA_DWC3_D000   = 0x04e0d000u,
+  FG_PA_QSCRATCH    = 0x04ef8000u,
+  FG_PA_IMEM        = 0x0c125000u,
+  FG_PA_FB          = 0x5c000000u,
+  FG_PA_LOG         = 0xaf000000u,
+  FG_PA_TOUCH_MBOX  = 0xc5006000u,
+  FG_PA_ROOT_KEY    = 0xc5013000u,
+  FG_PA_OPEN_LOG    = 0xc5220000u,
+  FG_PA_APPS        = 0xd0000000u,
+  FG_PA_POOL0       = 0xd8000000u,
+  FG_PA_POOL1       = 0xe0000000u,
+  FG_PA_CAMERA      = 0xf0000000u,
+
+  /* Supervisor-private VAs (clear of 0x00100000..0x0c100000). */
+  FG_VA_DWC3_C000   = 0x0e000000u,
+  FG_VA_DWC3_D000   = 0x0e001000u,
+  FG_VA_QSCRATCH    = 0x0e002000u,
+  FG_VA_IMEM        = 0x0e003000u,
+  FG_VA_DMA_EVT     = 0x0e004000u,
+  FG_VA_DMA_EP0     = 0x0e005000u,
+  FG_VA_OPEN_LOG    = 0x0e010000u,
+  FG_VA_TOUCH_MBOX  = 0x0e011000u,
+  FG_VA_LOG         = 0x0e020000u,
+  FG_VA_FB_TOP      = 0x0e030000u,
+};
+
+static seL4_CPtr fg_fb_first;
+static unsigned fg_fb_count, fg_fb_step;
+static volatile unsigned fg_fb_top_mapped;
+
+static void fg_bar(unsigned slot, unsigned color) {
+  if (!fg_fb_top_mapped || slot >= 16u) return;
+  volatile unsigned *px = (volatile unsigned *)FG_VA_FB_TOP;
+  for (unsigned y = 16u; y < 22u; y++)
+    for (unsigned x = 16u + slot * 40u; x < 16u + slot * 40u + 28u; x++)
+      px[y * 720u + x] = color;
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static struct device_page fg_low_devices[] = {
+    /* Touch hardware: TLMM GPIO 80 (IRQ) and QUPv3 SE0 SPI0 (4 pages). */
+    {TOUCH, FG_PA_TLMM_GPIO80,        0x09003000u, 0},
+    {TOUCH, FG_PA_QUP_SPI0,           0x09008000u, 0},
+    {TOUCH, FG_PA_QUP_SPI0 + 0x1000u, 0x09009000u, 0},
+    {TOUCH, FG_PA_QUP_SPI0 + 0x2000u, 0x0900a000u, 0},
+    {TOUCH, FG_PA_QUP_SPI0 + 0x3000u, 0x0900b000u, 0},
+};
+
+/* Virtual RAM-backed device pages (mirroring QEMU's devices[], mapped Normal Cacheable
+ * on real ARMv8 silicon so AtomicU32::swap / LDXR / STXR in Power never faults). */
+static struct device_page fg_ram_devices[] = {
+    {RADIO,   0xc5001000u, 0x09004000u, 0},
+    {STORAGE, 0xc5002000u, 0x0a000000u, 0},
+    {RADIO,   0xc5003000u, 0x09001000u, 0},
+    {RADIO,   0xc5004000u, 0x09003000u, 0},
+    {0,       0xc5005000u, 0x0a003000u, 0},
+    {TOUCH,   FG_PA_TOUCH_MBOX, 0x09006000u, 0}, /* Touch inject/debug mailbox */
+    {TOUCH,   0xc5010000u, 0x09005000u, 0},
+    {RADIO,   0xc5011000u, 0x09000000u, 0},
+    {POWER,   0xc5012000u, 0x09000000u, 0},
+    {STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},   /* Device root key blob (RO) */
+    {STORAGE, 0xc5200000u, 0x0b000000u, 0},
+    {RADIO,   0xc5201000u, 0x09002000u, 0},
+    {RADIO,   0xc5202000u, 0x09005000u, 0},
+    {0,       0xc5203000u, 0x0b003000u, 0},
+    {AUDIO,   0xc5204000u, 0x09000000u, 0}, {AUDIO, 0xc5205000u, 0x09001000u, 0},
+    {AUDIO,   0xc5206000u, 0x09002000u, 0}, {AUDIO, 0xc5207000u, 0x09003000u, 0},
+    {AUDIO,   0xc5208000u, 0x09004000u, 0}, {AUDIO, 0xc5209000u, 0x09005000u, 0},
+    {AUDIO,   0xc520a000u, 0x09006000u, 0}, {AUDIO, 0xc520b000u, 0x09007000u, 0},
+    {AUDIO,   0xc520c000u, 0x09008000u, 0},
+    {AUDIO,   0xc520d000u, 0x09009000u, 0}, {AUDIO, 0xc520e000u, 0x0900a000u, 0},
+    {OPEN_RT, FG_PA_OPEN_LOG, 0x09000000u, 0},   /* Open Runtime log ring */
+    {OPEN_RT, 0xc5230000u, 0x09400000u, 0, 16},
+    {OPEN_RT, 0xc5240000u, 0x09410000u, 0, 16},
+    {OPEN_RT, 0xc5250000u, 0x09420000u, 0, 16},
+    {OPEN_RT, 0xc5260000u, 0x09430000u, 0, 16},
+    {OPEN_RT, 0xc5270000u, 0x09440000u, 0},
+    {OPEN_RT, 0xc5271000u, 0x09441000u, 0},
+    {OPEN_RT, 0xc5273000u, 0x09443000u, 0},
+    {OPEN_RT, 0xc5274000u, 0x09444000u, 0},
+    {OPEN_RT, 0xc5275000u, 0x09445000u, 0},
+    {OPEN_RT, 0xc5276000u, 0x09446000u, 0},
+    {OPEN_RT, 0xc5277000u, 0x09447000u, 0},
+    {OPEN_RT, 0xc5278000u, 0x09448000u, 0},
+    {OPEN_RT, 0xc5279000u, 0x09449000u, 0},
+    {OPEN_RT, 0xc527a000u, 0x0944a000u, 0},
+    {OPEN_RT, 0xc527b000u, 0x0944b000u, 0},
+    {OPEN_RT, 0xc527c000u, 0x0944c000u, 0},
+    {OPEN_RT, 0xc527d000u, 0x0944d000u, 0},
+    {OPEN_RT, 0xc527e000u, 0x0944e000u, 0},
+    {OPEN_RT, 0xc527f000u, 0x0944f000u, 0},
+    {OPEN_RT, 0xc5280000u, 0x09450000u, 0, 16},
+    {OPEN_RT, 0xc5290000u, 0x09460000u, 0, 16},
+    {OPEN_RT, 0xc52a0000u, 0x09470000u, 0, 16},
+    {OPEN_RT, 0xc52b0000u, 0x09480000u, 0, 16},
+    {OPEN_RT, 0xc52c0000u, 0x09490000u, 0, 16},
+    {OPEN_RT, 0xc52d0000u, 0x094a0000u, 0, 16},
+    {OPEN_RT, 0xc52e0000u, 0x094b0000u, 0, 16},
+    {OPEN_RT, 0xc52f0000u, 0x094c0000u, 0, 16},
+};
+
+/* --- EL0 DWC3 USB Diagnostics (1209:0001) ---------------------------------- */
+struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
+
+static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
+static volatile unsigned fg_wire_stage, fg_tk_ticks, fg_started_mask;
+static seL4_CPtr fg_usb_thread;
+static char fg_usb_stack[4096] __attribute__((aligned(16)));
+static unsigned long fg_pa_evt, fg_pa_ep0;
+static volatile unsigned *fg_evt_buf;
+static volatile struct fg_dwc3_trb *fg_ep0_trbs;
+static volatile unsigned char *fg_setup_buf, *fg_ep0_data_buf;
+static unsigned fg_evt_pos, fg_ep0_state, fg_ep0_tx_len;
+static unsigned fg_ep0_rsc[2], fg_ep0_active[2];
+static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
+
+static inline unsigned fg_rd32(unsigned long a) {
+  unsigned v = *(volatile unsigned *)a;
+  __asm__ volatile("dsb sy" ::: "memory");
+  return v;
+}
+static inline void fg_wr32(unsigned long a, unsigned v) {
+  __asm__ volatile("dsb sy" ::: "memory");
+  *(volatile unsigned *)a = v;
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+#define FG_R_GCTL          (FG_VA_DWC3_C000 + 0x110ul)
+#define FG_R_GUSB2PHYCFG   (FG_VA_DWC3_C000 + 0x200ul)
+#define FG_R_GUSB3PIPECTL  (FG_VA_DWC3_C000 + 0x2c0ul)
+#define FG_R_GEVNTADRLO    (FG_VA_DWC3_C000 + 0x400ul)
+#define FG_R_GEVNTADRHI    (FG_VA_DWC3_C000 + 0x404ul)
+#define FG_R_GEVNTSIZ      (FG_VA_DWC3_C000 + 0x408ul)
+#define FG_R_GEVNTCOUNT    (FG_VA_DWC3_C000 + 0x40cul)
+#define FG_R_DCFG          (FG_VA_DWC3_C000 + 0x700ul)
+#define FG_R_DCTL          (FG_VA_DWC3_C000 + 0x704ul)
+#define FG_R_DEVTEN        (FG_VA_DWC3_C000 + 0x708ul)
+#define FG_R_DSTS          (FG_VA_DWC3_C000 + 0x70cul)
+#define FG_R_DALEPENA      (FG_VA_DWC3_C000 + 0x720ul)
+#define FG_R_DEPCMDPAR2(n) (FG_VA_DWC3_C000 + 0x800ul + (unsigned long)(n) * 0x10ul)
+#define FG_R_DEPCMDPAR1(n) (FG_VA_DWC3_C000 + 0x804ul + (unsigned long)(n) * 0x10ul)
+#define FG_R_DEPCMDPAR0(n) (FG_VA_DWC3_C000 + 0x808ul + (unsigned long)(n) * 0x10ul)
+#define FG_R_DEPCMD(n)     (FG_VA_DWC3_C000 + 0x80cul + (unsigned long)(n) * 0x10ul)
+#define FG_R_QSCRATCH_HS   (FG_VA_QSCRATCH  + 0x810ul)
+#define FG_R_QSCRATCH_SS   (FG_VA_QSCRATCH  + 0x830ul)
+
+static unsigned fg_depcmd(unsigned ep, unsigned cmd, unsigned p0, unsigned p1, unsigned p2) {
+  fg_wr32(FG_R_DEPCMDPAR2(ep), p2);
+  fg_wr32(FG_R_DEPCMDPAR1(ep), p1);
+  fg_wr32(FG_R_DEPCMDPAR0(ep), p0);
+  fg_wr32(FG_R_DEPCMD(ep), cmd | (1u << 10));
+  for (unsigned i = 0; i < 200000u; i++) {
+    unsigned v = fg_rd32(FG_R_DEPCMD(ep));
+    if (!(v & (1u << 10))) return v;
+  }
+  return fg_rd32(FG_R_DEPCMD(ep));
+}
+static void fg_ep0_cfg(unsigned mps, unsigned action) {
+  unsigned p0 = (mps << 3) | (action << 30);
+  fg_depcmd(0, 1, p0, (0u << 25) | (1u << 8) | (1u << 10), 0);
+  fg_depcmd(1, 1, p0, (1u << 25) | (1u << 8) | (1u << 10), 0);
+}
+static void fg_ep0_end(unsigned ep) {
+  if (!fg_ep0_active[ep]) return;
+  if (fg_ep0_rsc[ep]) fg_depcmd(ep, 8 | (1u << 11) | (fg_ep0_rsc[ep] << 16), 0, 0, 0);
+  fg_ep0_active[ep] = 0;
+  fg_ep0_rsc[ep] = 0;
+}
+static void fg_ep0_trb(unsigned ep, unsigned long buf_pa, unsigned len, unsigned type) {
+  volatile struct fg_dwc3_trb *t = &fg_ep0_trbs[ep];
+  t->bpl = (unsigned)buf_pa;
+  t->bph = (unsigned)(buf_pa >> 32);
+  t->status = len & 0xffffffu;
+  t->ctrl = (type << 4) | (1u << 11) | (1u << 10) | (1u << 1) | 1u;
+  __asm__ volatile("dsb sy" ::: "memory");
+  unsigned long trb_pa = fg_pa_ep0 + (unsigned long)ep * sizeof(struct fg_dwc3_trb);
+  unsigned r = fg_depcmd(ep, 6, (unsigned)(trb_pa >> 32), (unsigned)trb_pa, 0);
+  fg_ep0_rsc[ep] = (r >> 16) & 0x7fu;
+  fg_ep0_active[ep] = 1;
+}
+static void fg_ep0_arm_setup(void) {
+  fg_ep0_state = 0;
+  fg_ep0_trb(0, fg_pa_ep0 + 128, 8, 2);
+}
+
+static unsigned fg_append_str(unsigned char *dst, unsigned pos, unsigned cap, const char *s) {
+  while (*s && pos < cap) dst[pos++] = (unsigned char)*s++;
+  return pos;
+}
+static unsigned fg_append_hex(unsigned char *dst, unsigned pos, unsigned cap, unsigned long v) {
+  static const char d[] = "0123456789abcdef";
+  pos = fg_append_str(dst, pos, cap, "0x");
+  int started = 0;
+  for (int sh = 60; sh >= 0 && pos < cap; sh -= 4) {
+    unsigned x = (unsigned)((v >> sh) & 15u);
+    if (x || started || sh == 0) { dst[pos++] = (unsigned char)d[x]; started = 1; }
+  }
+  return pos;
+}
+static unsigned fg_append_kv(unsigned char *dst, unsigned pos, unsigned cap, const char *k, unsigned long v) {
+  pos = fg_append_str(dst, pos, cap, k);
+  pos = fg_append_hex(dst, pos, cap, v);
+  if (pos < cap) dst[pos++] = '\n';
+  return pos;
+}
+
+static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
+  unsigned p = 0;
+  p = fg_append_str(dst, p, cap, "=== VioletOS AArch64 (fogona) ===\n");
+  p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
+  p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
+  p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
+  p = fg_append_kv(dst, p, cap, "started_mask ", fg_started_mask);
+  p = fg_append_kv(dst, p, cap, "generation   ", generation);
+  p = fg_append_kv(dst, p, cap, "source       ", source);
+  p = fg_append_kv(dst, p, cap, "next_slot    ", next_slot);
+  p = fg_append_kv(dst, p, cap, "check_line   ", check_failed[0]);
+  p = fg_append_kv(dst, p, cap, "check_err    ", check_failed[1]);
+  p = fg_append_kv(dst, p, cap, "stop_caller  ", stop_caller);
+  p = fg_append_kv(dst, p, cap, "last_fault0  ", last_fault[0]);
+  p = fg_append_kv(dst, p, cap, "last_fault1  ", last_fault[1]);
+  p = fg_append_kv(dst, p, cap, "last_fault2  ", last_fault[2]);
+  p = fg_append_kv(dst, p, cap, "last_fault3  ", last_fault[3]);
+  p = fg_append_kv(dst, p, cap, "open_fault0  ", open_fault[0]);
+  p = fg_append_kv(dst, p, cap, "open_fault1  ", open_fault[1]);
+  p = fg_append_kv(dst, p, cap, "open_fault2  ", open_fault[2]);
+  p = fg_append_kv(dst, p, cap, "open_fault3  ", open_fault[3]);
+  if (fg_touch_mbox_mapped) {
+    volatile unsigned *tm = (volatile unsigned *)(FG_VA_TOUCH_MBOX + 0x40ul);
+    p = fg_append_kv(dst, p, cap, "touch_fwid   ", tm[0]);
+    p = fg_append_kv(dst, p, cap, "touch_fwver  ", tm[1]);
+    p = fg_append_kv(dst, p, cap, "touch_ok     ", tm[2]);
+    p = fg_append_kv(dst, p, cap, "touch_err    ", tm[3]);
+    p = fg_append_kv(dst, p, cap, "touch_irq_lo ", tm[4]);
+    p = fg_append_kv(dst, p, cap, "touch_xy     ", ((unsigned long)tm[5] << 16) | (tm[6] & 0xffffu));
+    p = fg_append_kv(dst, p, cap, "touch_down   ", tm[7]);
+  }
+  if (report) {
+    p = fg_append_kv(dst, p, cap, "report[0]    ", report[0]);
+    p = fg_append_kv(dst, p, cap, "report[1]    ", report[1]);
+    p = fg_append_kv(dst, p, cap, "report[4]    ", report[4]);
+  }
+  p = fg_append_kv(dst, p, cap, "cntvct       ", vm_counter());
+  if (fg_open_log_mapped) {
+    volatile unsigned *ring = (volatile unsigned *)FG_VA_OPEN_LOG;
+    volatile unsigned char *txt = (volatile unsigned char *)(FG_VA_OPEN_LOG + 8);
+    unsigned magic = ring[0], wr = ring[1];
+    p = fg_append_kv(dst, p, cap, "open_log_mag ", magic);
+    p = fg_append_kv(dst, p, cap, "open_log_wr  ", wr);
+    if (magic == 0x474f4c4fu && wr > 0) {
+      p = fg_append_str(dst, p, cap, "--- open log ---\n");
+      unsigned ring_sz = 4096u - 8u;
+      unsigned avail = wr < ring_sz ? wr : ring_sz;
+      unsigned start = wr > avail ? wr - avail : 0;
+      for (unsigned i = 0; i < avail && p < cap; i++) {
+        unsigned char c = txt[(start + i) % ring_sz];
+        dst[p++] = (c >= 0x20 && c < 0x7f) || c == '\n' ? c : '.';
+      }
+      if (p < cap) dst[p++] = '\n';
+    }
+  }
+  return p;
+}
+
+static const unsigned char fg_dev_desc[18] = {
+    18, 1, 0x00, 0x02, 0xff, 0, 0, 64,
+    0x09, 0x12, 0x01, 0x00, 0x00, 0x02, 1, 2, 3, 1
+};
+static const unsigned char fg_cfg_desc[18] = {
+    9, 2, 18, 0, 1, 1, 0, 0xc0, 50,
+    9, 4, 0, 0, 0, 0xff, 0, 0, 0
+};
+static const unsigned char fg_qual_desc[10] = { 10, 6, 0x00, 0x02, 0xff, 0, 0, 64, 1, 0 };
+static const unsigned char fg_str0[4] = { 4, 3, 0x09, 0x04 };
+static unsigned fg_make_str(const char *s, volatile unsigned char *dst) {
+  unsigned n = 0;
+  while (s[n]) { dst[2 + 2 * n] = (unsigned char)s[n]; dst[3 + 2 * n] = 0; n++; }
+  dst[0] = (unsigned char)(2 + 2 * n); dst[1] = 3;
+  return 2 + 2 * n;
+}
+
+static void fg_handle_setup(void) {
+  unsigned char bmReq = fg_setup_buf[0], bReq = fg_setup_buf[1];
+  unsigned short wVal = (unsigned short)(fg_setup_buf[2] | (fg_setup_buf[3] << 8));
+  unsigned short wIdx = (unsigned short)(fg_setup_buf[4] | (fg_setup_buf[5] << 8));
+  unsigned short wLen = (unsigned short)(fg_setup_buf[6] | (fg_setup_buf[7] << 8));
+
+  if ((bmReq & 0x60) == 0) {
+    if (bReq == 5) {
+      fg_wr32(FG_R_DCFG, (fg_rd32(FG_R_DCFG) & ~(0x7fu << 3)) | (((unsigned)wVal & 0x7fu) << 3));
+      fg_ep0_state = 2; return;
+    }
+    if (bReq == 9 || bReq == 11) { fg_ep0_state = 2; return; }
+    if (bReq == 6) {
+      unsigned dt = wVal >> 8, di = wVal & 0xff, len = 0;
+      if (dt == 1) { len = sizeof(fg_dev_desc); for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = fg_dev_desc[i]; }
+      else if (dt == 2) { len = sizeof(fg_cfg_desc); for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = fg_cfg_desc[i]; }
+      else if (dt == 6) { len = sizeof(fg_qual_desc); for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = fg_qual_desc[i]; }
+      else if (dt == 3) {
+        if (di == 0) { len = sizeof(fg_str0); for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = fg_str0[i]; }
+        else if (di == 1) len = fg_make_str("VioletOS", fg_ep0_data_buf);
+        else if (di == 2) len = fg_make_str("VioletOS Fogona", fg_ep0_data_buf);
+        else if (di == 3) len = fg_make_str("VIOLETFOGONA", fg_ep0_data_buf);
+      }
+      if (len > 0) {
+        if (len > wLen) len = wLen;
+        fg_ep0_tx_len = len; fg_ep0_state = 1;
+        fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+        return;
+      }
+    }
+    if (bReq == 0 && wLen == 2) {
+      fg_ep0_data_buf[0] = 1; fg_ep0_data_buf[1] = 0;
+      fg_ep0_tx_len = 2; fg_ep0_state = 1;
+      fg_ep0_trb(1, fg_pa_ep0 + 256, 2, 5);
+      return;
+    }
+  } else if ((bmReq & 0x60) == 0x40) {
+    if (bReq == 0x51) {
+      /* Status + Open Runtime log summary (chunked by wVal * 256). */
+      static unsigned char status_buf[3584];
+      unsigned total = fg_build_status(status_buf, sizeof(status_buf));
+      unsigned off = (unsigned)wVal * 256u;
+      unsigned len = off < total ? total - off : 0;
+      if (len > wLen) len = wLen;
+      if (len > 3584u) len = 3584u;
+      for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = status_buf[off + i];
+      fg_ep0_tx_len = len; fg_ep0_state = 1;
+      fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+      return;
+    }
+    if (bReq == 0x52) {
+      /* Loader + seL4 pstore console log (0xaf000000). */
+      unsigned len = 0;
+      if (fg_log_mapped) {
+        volatile unsigned *hdr = (volatile unsigned *)FG_VA_LOG;
+        volatile unsigned char *data = (volatile unsigned char *)(FG_VA_LOG + 12);
+        unsigned total = (hdr[0] == 0x43474244u && hdr[2] < 0x10000u - 16u) ? hdr[2] : 0;
+        unsigned off = (unsigned)wVal * 256u;
+        len = off < total ? total - off : 0;
+        if (len > wLen) len = wLen;
+        if (len > 3584u) len = 3584u;
+        for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = data[off + i];
+      }
+      fg_ep0_tx_len = len; fg_ep0_state = 1;
+      fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+      return;
+    }
+    if (bReq == 0x54) {
+      /* Synthetic touch inject: wVal = x | (down<<15), wIdx = y. */
+      if (fg_touch_mbox_mapped) {
+        volatile unsigned *m = (volatile unsigned *)FG_VA_TOUCH_MBOX;
+        m[1] = wVal & 0x7fffu;
+        m[2] = wIdx;
+        m[3] = (wVal >> 15) & 1u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        m[0] = 0x54434831u; /* "TCH1" */
+      }
+      fg_ep0_state = 2; return;
+    }
+    if (bReq == 0x5e) { fg_reset_mode = 2; fg_ep0_state = 2; return; }
+    if (bReq == 0x5f) { fg_reset_mode = 1; fg_ep0_state = 2; return; }
+  }
+  fg_depcmd(0, 4, 0, 0, 0);
+  fg_ep0_arm_setup();
+}
+
+static void fg_do_reset(unsigned mode) {
+  fg_wr32(FG_R_DCTL, fg_rd32(FG_R_DCTL) & ~(1u << 31));
+  for (volatile unsigned d = 0; d < 2000000u; d++) {}
+  if (mode == 2) {
+    /* Qualcomm IMEM restart_reason@65c = 0x77665500 -> reboot into fastboot! */
+    fg_wr32(FG_VA_IMEM + 0x65cul, 0x77665500u);
+  }
+  seL4_DebugPutChar(0x04);
+}
+
+static void fg_dwc3_init(void) {
+  fg_wr32(FG_R_DCTL, fg_rd32(FG_R_DCTL) & ~(1u << 31));
+  for (unsigned i = 0; i < 100000u; i++) if (fg_rd32(FG_R_DSTS) & (1u << 22)) break;
+  fg_wr32(FG_R_DCTL, 1u << 30);
+  for (unsigned i = 0; i < 1000000u; i++) if (!(fg_rd32(FG_R_DCTL) & (1u << 30))) break;
+
+  fg_wr32(FG_R_GCTL, (fg_rd32(FG_R_GCTL) & ~(3u << 12)) | (2u << 12) | 1u);
+  fg_wr32(FG_R_GUSB2PHYCFG, fg_rd32(FG_R_GUSB2PHYCFG) & ~(1u << 6));
+  fg_wr32(FG_R_GUSB3PIPECTL, fg_rd32(FG_R_GUSB3PIPECTL) & ~(1u << 17));
+  fg_wr32(FG_R_QSCRATCH_HS, fg_rd32(FG_R_QSCRATCH_HS) | (1u << 20) | (1u << 28));
+  fg_wr32(FG_R_QSCRATCH_SS, fg_rd32(FG_R_QSCRATCH_SS) | (1u << 24));
+
+  fg_wr32(FG_R_GEVNTADRLO, (unsigned)fg_pa_evt);
+  fg_wr32(FG_R_GEVNTADRHI, (unsigned)(fg_pa_evt >> 32));
+  fg_wr32(FG_R_GEVNTSIZ, 4096u);
+  unsigned cnt = fg_rd32(FG_R_GEVNTCOUNT) & 0xffffu;
+  if (cnt) fg_wr32(FG_R_GEVNTCOUNT, cnt);
+  fg_evt_pos = 0;
+
+  fg_wr32(FG_R_DCFG, (1u << 17) | 0u);
+  fg_wr32(FG_R_DEVTEN, 0x07u);
+  fg_depcmd(0, 9, 0, 0, 0);
+  fg_ep0_cfg(64, 0);
+  fg_depcmd(0, 2, 1, 0, 0);
+  fg_depcmd(1, 2, 1, 0, 0);
+  fg_wr32(FG_R_DALEPENA, 0x3u);
+  fg_ep0_arm_setup();
+  fg_wr32(FG_R_DCTL, fg_rd32(FG_R_DCTL) | (1u << 31));
+  fg_usb_ready = 1;
+}
+
+static void fg_dwc3_poll(void) {
+  if (!fg_usb_ready) return;
+  unsigned cnt = fg_rd32(FG_R_GEVNTCOUNT) & 0xfffcu;
+  while (cnt >= 4u) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    unsigned ev = fg_evt_buf[fg_evt_pos >> 2];
+    fg_evt_pos = (fg_evt_pos + 4u) & 4095u;
+    fg_wr32(FG_R_GEVNTCOUNT, 4u);
+    cnt -= 4u;
+    if (ev & 1u) {
+      unsigned type = (ev >> 8) & 0xfu;
+      if (type == 1u) {
+        fg_ep0_end(1);
+        if (fg_ep0_state != 0) fg_ep0_end(0);
+        fg_wr32(FG_R_DCFG, fg_rd32(FG_R_DCFG) & ~(0x7fu << 3));
+        fg_depcmd(0, 5, 0, 0, 0);
+        if (!fg_ep0_active[0]) fg_ep0_arm_setup();
+      } else if (type == 2u) {
+        unsigned spd = fg_rd32(FG_R_DSTS) & 7u;
+        fg_ep0_cfg(spd == 4u ? 512u : 64u, 2u);
+      }
+    } else {
+      unsigned ep = (ev >> 1) & 0x1fu, type = (ev >> 6) & 0xfu, st = (ev >> 12) & 0x3u;
+      if (type == 1u) {
+        if (ep < 2u) fg_ep0_active[ep] = 0;
+        if (ep == 0u && fg_ep0_state == 0u) fg_handle_setup();
+        else if (ep == 1u && fg_ep0_state == 1u) fg_ep0_state = 3u;
+        else if ((ep == 1u && fg_ep0_state == 2u) || (ep == 0u && fg_ep0_state == 3u)) {
+          if (fg_reset_mode) fg_do_reset(fg_reset_mode);
+          fg_ep0_arm_setup();
+        }
+      } else if (type == 3u) {
+        if (ep == 1u && fg_ep0_state == 2u && st == 2u)
+          fg_ep0_trb(1, fg_pa_ep0 + 256, 0, 3);
+        else if (ep == 0u && fg_ep0_state == 3u && st == 2u)
+          fg_ep0_trb(0, fg_pa_ep0 + 256, 0, 4);
+      }
+    }
+  }
+}
+
+static volatile unsigned long long fg_boot_start;
+
+void fogona_usb_tick(void) {
+  fg_tk_ticks++;
+  if (!fg_usb_ready) return;
+  fg_dwc3_poll();
+#if VIOLET_FOGONA_TIMEOUT_SEC > 0
+  if (fg_boot_start) {
+    unsigned long long hz = vm_counter_frequency();
+    if (!hz) hz = 19200000ull;
+    if (vm_counter() - fg_boot_start > (unsigned long long)VIOLET_FOGONA_TIMEOUT_SEC * hz) {
+      fg_do_reset(1);
+    }
+  }
+#endif
+}
+
+static void fg_usb_main(void) {
+  for (;;) {
+    fogona_usb_tick();
+    seL4_Yield();
+  }
+}
+
+void fogona_on_stop(void) {
+  fg_bar(9, 0xffff3030u); /* bright red = stop() hit */
+  unsigned long long start = vm_counter();
+  unsigned long long hz = vm_counter_frequency();
+  if (!hz) hz = 19200000ull;
+  /* Keep USB alive for 20s so host diagnostics can inspect check_failed/stop_caller, then auto-reset. */
+  for (;;) {
+    fg_dwc3_poll();
+    if (vm_counter() - start > 20ull * hz) {
+      if (fg_usb_ready) fg_do_reset(1);
+      else seL4_DebugPutChar(0x04);
+    }
+    seL4_Yield();
+  }
+}
+
+/* --- Supervisor wiring hooks ---------------------------------------------- */
+static void fogona_wire_devices(void) {
+  fg_usb_ready = 0;
+  fg_log_mapped = 0;
+  fg_open_log_mapped = 0;
+  fg_touch_mbox_mapped = 0;
+  fg_fb_top_mapped = 0;
+  fg_wire_stage = 1;
+
+  /* 0. Map first 64 KiB of framebuffer (0x5c000000) early for visual stage blocks. */
+  device(0, FG_PA_FB, FG_VA_FB_TOP, 16);
+  fg_fb_first = WINDOW_FIRST;
+  fg_fb_count = WINDOW_COUNT;
+  fg_fb_step  = WINDOW_STEP;
+  fg_fb_top_mapped = 1;
+  fg_bar(0, 0xff38df82u);
+
+  /* 1. Low MMIO untyped [0x00000000, 0x0f200000), strictly ascending PA:
+   *    TLMM GPIO80 -> QUPv3 SPI0 -> DWC3 -> QSCRATCH -> IMEM. */
+  for (unsigned i = 0; i < sizeof(fg_low_devices) / sizeof(*fg_low_devices); i++) {
+    device(0, fg_low_devices[i].pa, 0x0c000000u + i * PAGE, 12);
+    fg_low_devices[i].frame = WINDOW_FIRST;
+    fg_low_devices[i].pieces = WINDOW_COUNT;
+    fg_low_devices[i].piece_bits = window_bits;
+  }
+  device(0, FG_PA_DWC3_C000, FG_VA_DWC3_C000, 12);
+  device(0, FG_PA_DWC3_D000, FG_VA_DWC3_D000, 12);
+  device(0, FG_PA_QSCRATCH,  FG_VA_QSCRATCH,  12);
+  device(0, FG_PA_IMEM,      FG_VA_IMEM,      12);
+
+  /* Allocate 2 uncached RAM pages for DWC3 DMA and start USB immediately! */
+  seL4_CPtr p_evt = create(ram, seL4_ARM_SmallPageObject);
+  seL4_CPtr p_ep0 = create(ram, seL4_ARM_SmallPageObject);
+  check(seL4_ARM_Page_Map(p_evt, bootstrap.pd, FG_VA_DMA_EVT, seL4_AllRights, seL4_ARM_ExecuteNever));
+  check(seL4_ARM_Page_Map(p_ep0, bootstrap.pd, FG_VA_DMA_EP0, seL4_AllRights, seL4_ARM_ExecuteNever));
+  fg_pa_evt = seL4_ARM_Page_GetAddress(p_evt).paddr;
+  fg_pa_ep0 = seL4_ARM_Page_GetAddress(p_ep0).paddr;
+  fg_evt_buf = (volatile unsigned *)FG_VA_DMA_EVT;
+  fg_ep0_trbs = (volatile struct fg_dwc3_trb *)FG_VA_DMA_EP0;
+  fg_setup_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 128);
+  fg_ep0_data_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 256);
+  memset((void *)FG_VA_DMA_EVT, 0, PAGE);
+  memset((void *)FG_VA_DMA_EP0, 0, PAGE);
+  fg_dwc3_init();
+  fg_wire_stage = 2;
+  fg_bar(1, 0xff38df82u);
+
+  /* 2. High RAM device untyped [0xc4000000, 0x100000000): virtual devices + catalogs. */
+  for (unsigned i = 0; i < sizeof(fg_ram_devices) / sizeof(*fg_ram_devices); i++) {
+    unsigned bits = fg_ram_devices[i].bits ? fg_ram_devices[i].bits : 12;
+    device(0, fg_ram_devices[i].pa,
+           bits == 16 ? 0x0c0f0000u : fg_ram_devices[i].id ? 0x0c010000u + i * PAGE : fg_ram_devices[i].va, bits);
+    fg_ram_devices[i].frame = WINDOW_FIRST;
+    fg_ram_devices[i].pieces = WINDOW_COUNT;
+    fg_ram_devices[i].piece_bits = window_bits;
+    if (bits == 16)
+      for (unsigned k = 0; k < fg_ram_devices[i].pieces; k++)
+        check(seL4_ARM_Page_Unmap(fg_ram_devices[i].frame + k));
+  }
+  report        = device(0, 0xc5300000u, 0x09100000u, 12);
+  const struct archive *staged   = device(0, 0xc5400000u, 0x09400000u, 20);
+  const struct archive *previous = device(0, 0xc5500000u, 0x09500000u, 20);
+  inbox         = device(0, 0xc5600000u, 0x09600000u, 20);
+  local_catalog = device(0, 0xc5700000u, 0x09700000u, 20);
+  new_catalog   = device(0, 0xc5800000u, 0x09800000u, 20);
+  if (!generation || source == 3)
+    source = staged->magic ? 1 : 0;
+  if (source == 1 && !parse(staged, 1 << 20))
+    source = 2;
+  if (source == 2 && !parse(previous, 1 << 20))
+    source = 0;
+  volume_bank = volume_load(local_catalog);
+  if (volume_bank && parse(local_catalog, 1 << 20))
+    source = 3;
+  fg_wire_stage = 3;
+  fg_bar(2, 0xff38df82u);
+}
+
+static void fogona_map_devices(void) {
+  fg_wire_stage = 4;
+  fg_bar(3, 0xff38df82u);
+  /* Real MMIO (uncached Device) into TOUCH. */
+  for (unsigned i = 0; i < sizeof(fg_low_devices) / sizeof(*fg_low_devices); i++) {
+    struct device_page d = fg_low_devices[i];
+    struct task *t = &procs[d.id].task;
+    if (!t->pd) continue;
+    for (unsigned k = 0; k < d.pieces; k++) {
+      check(seL4_ARM_Page_Unmap(d.frame + k));
+      check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),
+                              seL4_AllRights, seL4_ARM_ExecuteNever));
+    }
+  }
+  /* RAM-backed virtual devices (Normal Cacheable, non-exec so atomics work on Kryo silicon). */
+  seL4_ARM_VMAttributes ram_attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
+  for (unsigned i = 0; i < sizeof(fg_ram_devices) / sizeof(*fg_ram_devices); i++) {
+    struct device_page d = fg_ram_devices[i];
+    struct task *t = &procs[d.id].task;
+    if (!t->pd) continue;
+    seL4_CapRights_t rights = d.pa == FG_PA_ROOT_KEY ? seL4_CanRead : seL4_AllRights;
+    for (unsigned k = 0; k < d.pieces; k++) {
+      check(seL4_ARM_Page_Unmap(d.frame + k));
+      check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),
+                              rights, ram_attrs));
+    }
+    if (d.pa == FG_PA_OPEN_LOG) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_OPEN_LOG, seL4_CanRead, ram_attrs));
+      fg_open_log_mapped = 1;
+    }
+    if (d.pa == FG_PA_TOUCH_MBOX) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_TOUCH_MBOX, seL4_AllRights, ram_attrs));
+      fg_touch_mbox_mapped = 1;
+    }
+    if (d.pa == FG_PA_ROOT_KEY && procs[SENTINEL].task.pd) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(copy, procs[SENTINEL].task.pd, SENTINEL_ROOT_KEY,
+                              seL4_CanRead, ram_attrs));
+    }
+  }
+  fg_wire_stage = 5;
+}
+
+static void fogona_open_memory(struct task *t) {
+  fg_bar(4, tk_ready ? 0xff38df82u : 0xffffd030u); /* green if tk_ready=1, yellow if tk_ready=0 */
+  fg_wire_stage = 6;
+  mapping = t;
+  /* Map /apps (initfs.cpio) at 0x10000000 RO + Cacheable (6 x 16 MiB = 96 MiB). */
+  for (unsigned off = 0; off < 0x06000000u; off += 0x01000000u) {
+    map_device_rights(FG_PA_APPS + off, 0x10000000u + off, 24, seL4_CanRead);
+    for (unsigned k = 0; k < WINDOW_COUNT; k++) {
+      check(seL4_ARM_Page_Unmap(WINDOW_FIRST + k));
+      check(seL4_ARM_Page_Map(WINDOW_FIRST + k, t->pd,
+                              0x10000000u + off + ((seL4_Word)k << window_bits),
+                              seL4_CanRead, seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+    }
+  }
+  /* 128 MiB + 256 MiB app RAM pool = 384 MiB (matches OPEN_BITS=18). */
+  give_open(OPEN_SLOT_POOL,     device_untyped(FG_PA_POOL0, 27));
+  give_open(OPEN_SLOT_POOL + 1, device_untyped(FG_PA_POOL1, 28));
+  fg_wire_stage = 7;
+  fg_bar(5, 0xff38df82u);
+}
+
+static void fogona_camera_frame(unsigned off, seL4_Word frame_va, unsigned frame_bits, seL4_CPtr *frame_out) {
+  device(CAMERA, FG_PA_CAMERA + off, frame_va, frame_bits);
+  *frame_out = WINDOW_FIRST;
+}
+
+static void fogona_display_map(void) {
+  fg_wire_stage = 8;
+  /* Share first 64 KiB of framebuffer already mapped at FG_VA_FB_TOP into DISPLAY + OPEN_RT (uncached). */
+  struct task *disp = &procs[DISPLAY].task;
+  for (unsigned k = 0; k < fg_fb_count; k++) {
+    seL4_CPtr copy = next_slot++;
+    check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                          seL4_CapInitThreadCNode, fg_fb_first + k, SEL4_DEPTH, seL4_AllRights));
+    check(seL4_ARM_Page_Map(copy, disp->pd, 0x08000000u + k * fg_fb_step,
+                            seL4_AllRights, seL4_ARM_ExecuteNever));
+    share_with_open(fg_fb_first + k, 0x08000000u + k * fg_fb_step);
+  }
+  /* Remaining MDSS scanout framebuffer at 0x5c010000.. (720x1600x4 BGRA8888, uncached). */
+  for (unsigned off = 65536u; off < 720u * 1600u * 4u; off += 65536u) {
+    device(DISPLAY, FG_PA_FB + off, 0x08000000u + off, 16);
+    for (unsigned k = 0; k < WINDOW_COUNT; k++)
+      share_with_open(WINDOW_FIRST + k, 0x08000000u + off + k * WINDOW_STEP);
+  }
+  /* Map 64 KiB pstore/seL4 console log AFTER 0x5c000000 (strictly ascending PA). */
+  device(0, FG_PA_LOG, FG_VA_LOG, 16);
+  fg_log_mapped = 1;
+  fg_wire_stage = 9;
+  fg_bar(6, 0xff38df82u);
+}
+
+static void fogona_usb_start(void) {
+  fg_boot_start = vm_counter();
+  fg_wire_stage = 10;
+  fg_bar(8, 0xff38df82u);
+}
+
+static void fogona_usb_stop(void) {
+  if (fg_usb_thread) {
+    seL4_TCB_Suspend(fg_usb_thread);
+    fg_usb_thread = 0;
+  }
+}

@@ -1,0 +1,15 @@
+# VioletOS: Moto G Play 2024 (fogona, Qualcomm SM6225 / Khaje)
+declare_platform(fogona KernelPlatformFogona PLAT_FOGONA KernelArchARM)
+if(KernelPlatformFogona)
+    declare_seL4_arch(aarch64)
+    set(KernelArmCortexA53 ON)
+    set(KernelArchArmV8a ON)
+    set(KernelArmGicV3 ON)
+    config_set(KernelARMPlatform ARM_PLAT fogona)
+    list(APPEND KernelDTSList "src/plat/fogona/board.dts")
+    # EL0 physical timer granted only to supervisor-flagged threads (timekeeper).
+    config_set(KernelEllisTimerGrant ELLIS_TIMER_GRANT ON)
+    declare_default_headers(TIMER_FREQUENCY 19200000 MAX_IRQ 1019 NUM_PPI 32
+        TIMER drivers/timer/arm_generic.h INTERRUPT_CONTROLLER arch/machine/gic_v3.h)
+endif()
+add_sources(DEP "KernelPlatformFogona" CFILES src/arch/arm/machine/gic_v3.c src/arch/arm/machine/l2c_nop.c)

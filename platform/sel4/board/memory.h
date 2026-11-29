@@ -34,8 +34,14 @@ static unsigned window_count, window_bits;
 #if VM_AARCH64
 // Where the supervisor stopped (the caller of stop), for the same readers.
 volatile unsigned long stop_caller;
+#ifdef VIOLET_FOGONA
+extern void fogona_on_stop(void);
+#endif
 __attribute__((noinline)) static void stop(void) {
     if(!stop_caller) stop_caller=(unsigned long)__builtin_return_address(0);
+#ifdef VIOLET_FOGONA
+    fogona_on_stop();
+#endif
     for (;;) seL4_Yield();
 }
 #else
