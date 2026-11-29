@@ -2,7 +2,7 @@
 
 The XT2163DL target boots seL4 on the physical handset and drives its display and touchscreen. The tested Rust build opened, started, paused and reset the stopwatch on slot B. Run `make moto` using the [factory inputs documented in the main README](../../README.md#handset-build-and-validation) to produce a local boot image.
 
-The handset runs the shared supervisor, Runtime, launcher, stopwatch, display and catalog manager. The touch process owns the MT6765 SPI3, pin, clock and watchdog registers. The earlier RAM-only image passed the physical Start → Home → Stopwatch check.
+The handset runs the shared supervisor, Runtime, launcher, stopwatch, display and catalog manager. The touch process owns the MT6765 SPI3, pin, clock and watchdog registers. It kicks TOPRGU (LK leaves it at 30 s) only while the supervisor's heartbeat has moved in the last 30 s ([system/supervisor/README.md](../../system/supervisor/README.md)), so a stopped supervisor loop ends in a reset. The earlier RAM-only image passed the physical Start → Home → Stopwatch check.
 
 ## Handset storage
 

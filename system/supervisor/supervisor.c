@@ -221,6 +221,27 @@ static unsigned heartbeat;
 enum { TOUCH_GIC_IRQ = 203, TOUCH_IRQ_BADGE = 1u << 20, OPEN_TOUCH_BADGE = 1u << 26,
        TOUCH_SLOT_IRQ = 9, TOUCH_SLOT_OPEN = 10, TOUCH_SLOT_TCB = 11 };
 static struct process procs[TOTAL];
+// Whether Storage takes requests yet: a page Storage writes STORAGE_SERVING
+// into when it reaches its request loop (services/storage/storage.rs
+// READY_PAGE, at STORAGE_READY there), mapped read-only here at
+// STORAGE_READY_VA. Before that loop Storage can be busy for minutes: on
+// the handset's first boot after userdata is claimed (moto-flash
+// --take-userdata) it copies the installed apps from boot_b to userdata,
+// 12 MiB at single-sector speed, and makes the data volume. A call from this
+// loop then would wait all that time, the heartbeat would stop and the
+// watchdog's gate would reset the phone before the copy ends, every boot.
+// So every call here goes through storage_call, which makes none until
+// Storage serves.
+enum { STORAGE_READY = 0x0d340000, STORAGE_READY_VA = 0x07480000, STORAGE_SERVING = 0x56524553 /* "SERV" */ };
+static volatile const unsigned *storage_ready;
+static bool storage_serving(void) { return storage_ready && *storage_ready == STORAGE_SERVING; }
+// seL4_Call to Storage with `words` message registers (set by the caller),
+// or, while Storage does not serve yet, an empty answer (length 0) at once,
+// which every caller takes as a failure.
+static seL4_MessageInfo_t storage_call(unsigned words) {
+  if (!storage_serving()) return seL4_MessageInfo_new(0, 0, 0, 0);
+  return seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0, 0, 0, words));
+}
 static seL4_CPtr life, scratch_slot;
 static volatile unsigned *report;
 static unsigned generation, source;
@@ -1031,7 +1052,7 @@ static bool update_catalog(unsigned id, bool remove) {
   seL4_SetMR(1,0);
   seL4_SetMR(2,length+16);
   seL4_SetMR(3,volume_bank);
-  seL4_MessageInfo_t response=seL4_Call(procs[STORAGE].ep,seL4_MessageInfo_new(0,0,0,14));
+  seL4_MessageInfo_t response=storage_call(14);
   if (seL4_MessageInfo_get_length(response)!=14 || seL4_GetMR(0)!=0) return false;
   volume_bank = seL4_GetMR(2);
   if (volume_bank < 1 || volume_bank > 2) return false;
@@ -1759,6 +1780,12 @@ static void wire(void) {
       }
     }
   }
+  if (procs[STORAGE].task.pd) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, &procs[STORAGE].task, STORAGE_READY, seL4_AllRights);
+    map_shared(frame, &bootstrap, STORAGE_READY_VA, seL4_CanRead);
+    storage_ready = (volatile const unsigned *)STORAGE_READY_VA;
+  }
 #if VM_AARCH64
   // The Bluetooth service's sealing key for its bond store, which travels
   // through the Open Runtime and the file bridge: Storage derives it from the
@@ -2237,6 +2264,7 @@ static void wire(void) {
 }
 static void dismantle(void) {
   timekeeper_stop();
+  storage_ready = 0; // its page goes with the revoke below
 #ifdef VIOLET_MOTO
   touch_heartbeat = 0; // its page goes with the revoke below
   loadmeter_stop();
@@ -2770,7 +2798,7 @@ static bool ota_storage(unsigned op, unsigned value, const unsigned in[8], unsig
   seL4_SetMR(0, op);
   seL4_SetMR(2, value);
   for (unsigned i = 0; in && i < 8; i++) seL4_SetMR(4 + i, in[i]);
-  seL4_MessageInfo_t reply = seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0, 0, 0, 14));
+  seL4_MessageInfo_t reply = storage_call(14);
   if (seL4_MessageInfo_get_length(reply) != 14 || seL4_GetMR(0) != 0) return false;
   // out: value, arg, then the 40 bytes of data and tail.
   for (unsigned i = 0; out && i < 12; i++) out[i] = seL4_GetMR(2 + i);
@@ -2788,7 +2816,7 @@ static bool mark_running_slot(void) {
   for (unsigned i = 0; i < 14; i++) seL4_SetMR(i, 0);
   seL4_SetMR(0, 0x4f54414b);
   seL4_SetMR(2, diag[66]);
-  seL4_MessageInfo_t reply = seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0, 0, 0, 14));
+  seL4_MessageInfo_t reply = storage_call(14);
   unsigned status = seL4_MessageInfo_get_length(reply) == 14 ? (unsigned)seL4_GetMR(0) : 0xffffffffu;
   diag[68] += 1;
   if (status == 0)
@@ -2913,12 +2941,14 @@ void root_main(seL4_BootInfo *bi) {
             }
             // And the boot slot: the bootloader stops spending its tries on
             // it (Storage writes nothing if it is already marked). A request
-            // Storage could not carry out is sent again a little later.
+            // Storage could not carry out is sent again a little later. Not
+            // before Storage serves (storage_call): its start can take
+            // minutes, and this loop must not wait in it.
 #if defined(VIOLET_MOTO) && VM_AARCH64
-            if (procs[STORAGE].package && ota_mark_due(settled, ticks()))
+            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks()))
               ota_mark_result(mark_running_slot(), ticks(), freq);
 #else
-            if (procs[STORAGE].package && ota_mark_due(settled, ticks()))
+            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks()))
               ota_mark_result(ota_storage(0x4f54414b, 0, 0, 0), ticks(), freq);
 #endif
           }
@@ -3119,19 +3149,20 @@ void root_main(seL4_BootInfo *bi) {
           // Read just the stopwatch checkpoint through the storage owner.
           seL4_SetMR(0, 0);
           seL4_SetMR(1, 0);
-          seL4_MessageInfo_t reply = seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0,0,0,2));
+          seL4_MessageInfo_t reply = storage_call(2);
           unsigned saved = seL4_GetMR(1);
           ok = seL4_MessageInfo_get_length(reply) == 2 && seL4_GetMR(0);
           seL4_SetMR(0, ok ? 0 : 3);
           seL4_SetMR(2, saved);
           IPC_REPLY(root_reply, seL4_MessageInfo_new(0,0,0,14));
           continue;
-        } else if (key == 0x65) {
+        } else if (key == 0x65 && storage_serving()) {
           // Stop new writes and serialize the final flush with Storage's outstanding work.
+          // (Not before Storage serves: refused, nothing is suspended.)
           for (unsigned id = 1; id < TOTAL; id++)
             if (id != STORAGE && procs[id].running) check(seL4_TCB_Suspend(procs[id].task.thread));
           seL4_SetMR(0, 0x56464c53);
-          seL4_MessageInfo_t reply = seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0,0,0,14));
+          seL4_MessageInfo_t reply = storage_call(14);
           if (seL4_MessageInfo_get_length(reply) == 14 && seL4_GetMR(0) == 0) {
             // A warm reset with the connectivity domain still powered (for example
             // while hosting the relay access point) can stop the next boot of slot B.

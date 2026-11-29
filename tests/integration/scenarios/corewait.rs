@@ -17,9 +17,13 @@
 //! - The watchdog's gate (platform/sel4/include/watchdog_gate.h) against a
 //!   model of the watchdog chain: with the supervisor's loop stopped, the
 //!   chain alone kept the phone from resetting; the supervisor's heartbeat
-//!   gate turns that into a reset.
+//!   gate turns that into a reset. And the first boot after userdata is
+//!   claimed, when Storage takes minutes before it serves: the supervisor's
+//!   loop no longer waits in a call to it (supervisor.c storage_call), so
+//!   the gate never closes on a healthy start.
 use crate::btservice::seed::{self, Cpu, Seeder};
 use crate::open::entropy::{self, Drbg};
+use crate::ota::Mark;
 
 /// The handset kernel's scheduler (build/sel4/moto-aarch64/kernel
 /// gen_config.h): not MCS, a 2 ms timer tick, timeslices of 5 ticks.
@@ -313,15 +317,23 @@ enum Sup {
     Asleep,
 }
 
+/// TOPRGU's length as LK leaves it: 0xf000 in WDT_LENGTH, bits 15:5 in
+/// 1/64 s, 30 s (the handset's tries that hung reset about 34 s in,
+/// targets/moto-g-pure/README.md). In dual mode the first timeout only
+/// raises an interrupt and the second resets: 60 s. Both are checked.
+const LK_TOPRGU_MS: u64 = (0xf000 >> 5) * 1000 / 64;
+const DUAL_TOPRGU_MS: u64 = 2 * LK_TOPRGU_MS;
+const TOPRGU: [u64; 2] = [LK_TOPRGU_MS, DUAL_TOPRGU_MS];
+
 /// The handset's chain, in 10 ms steps: the supervisor counts its
 /// heartbeat (supervisor.c TOUCH_HEARTBEAT); the Open Runtime's loop asks
 /// Display, which asks Touch, every 500 ms (runtime/open/mod.rs
 /// `liveness`); Touch kicks TOPRGU at most every 100 ms (watchdog.c),
-/// through the gate when `gated`; TOPRGU resets the phone 15 s after its
-/// last kick (LK's setting). USB Diagnostics hands request 0x6c to the
+/// through the gate when `gated`; TOPRGU resets the phone `toprgu_ms`
+/// after its last kick. USB Diagnostics hands request 0x6c to the
 /// supervisor at `usb_ms` and waits for its answer. Returns when the phone
 /// reset (ms), if it did, and whether 0x6c was answered.
-fn chain(total_ms: u64, sup: &dyn Fn(u64) -> Sup, gated: bool, usb_ms: u64) -> (Option<u64>, bool) {
+fn chain(total_ms: u64, sup: &dyn Fn(u64) -> Sup, gated: bool, usb_ms: u64, toprgu_ms: u64) -> (Option<u64>, bool) {
     const TICKS_PER_MS: u32 = 13_000;
     let ticks = |ms: u64| (ms * TICKS_PER_MS as u64) as u32; // the 32-bit counter, wrapping
     let limit = unsafe { violet_watchdog_gate_ms() } * TICKS_PER_MS;
@@ -363,7 +375,7 @@ fn chain(total_ms: u64, sup: &dyn Fn(u64) -> Sup, gated: bool, usb_ms: u64) -> (
                 last_kick = ms;
             }
         }
-        if ms - last_kick > 15_000 {
+        if ms - last_kick > toprgu_ms {
             return (Some(ms), answered);
         }
     }
@@ -376,16 +388,19 @@ fn a_stopped_supervisor_loop_ends_in_a_reset_not_an_hour_of_silence() {
     // Wi-Fi profile sent), then the loop stops; the host's 0x6c at 45 s.
     let sup = |ms: u64| if ms < 40_000 { Sup::Running { tick_ms: 100 } } else { Sup::Stopped };
     let hour = 3_600_000;
-    // Before: the chain alone kept the watchdog fed. An hour later the
-    // phone had neither answered nor reset.
-    assert_eq!(chain(hour, &sup, false, 45_000), (None, false));
-    // Now: Touch stops kicking once the heartbeat has not moved for
-    // WATCHDOG_GATE_MS, and the watchdog resets the phone.
-    let gate = unsafe { violet_watchdog_gate_ms() } as u64;
-    let (reset, answered) = chain(hour, &sup, true, 45_000);
-    let reset = reset.expect("the phone resets");
-    assert!(!answered);
-    assert!(reset > 40_000 + gate && reset <= 40_000 + gate + 15_000 + 600, "reset at {reset} ms");
+    assert_eq!(LK_TOPRGU_MS, 30_000);
+    for toprgu in TOPRGU {
+        // Before: the chain alone kept the watchdog fed. An hour later the
+        // phone had neither answered nor reset.
+        assert_eq!(chain(hour, &sup, false, 45_000, toprgu), (None, false));
+        // Now: Touch stops kicking once the heartbeat has not moved for
+        // WATCHDOG_GATE_MS, and the watchdog resets the phone.
+        let gate = unsafe { violet_watchdog_gate_ms() } as u64;
+        let (reset, answered) = chain(hour, &sup, true, 45_000, toprgu);
+        let reset = reset.expect("the phone resets");
+        assert!(!answered);
+        assert!(reset > 40_000 + gate && reset <= 40_000 + gate + toprgu + 600, "reset at {reset} ms ({toprgu} ms watchdog)");
+    }
 }
 
 #[test]
@@ -401,7 +416,80 @@ fn a_healthy_supervisor_is_never_reset_by_its_gate() {
         _ => Sup::Running { tick_ms: 100 },
     };
     assert!(gate > 20_000);
-    assert_eq!(chain(7_200_000, &sup, true, 0), (None, true));
-    // A supervisor that never counted (its boot, an older image) is kicked as before.
-    assert_eq!(chain(600_000, &|_| Sup::Stopped, true, 0), (None, false));
+    for toprgu in TOPRGU {
+        assert_eq!(chain(7_200_000, &sup, true, 0, toprgu), (None, true));
+        // A supervisor that never counted (its boot, an older image) is kicked as before.
+        assert_eq!(chain(600_000, &|_| Sup::Stopped, true, 0, toprgu), (None, false));
+    }
+}
+
+/// The supervisor's loop on a boot whose Storage serves from `serves_ms`
+/// (storage.rs: after adopt_userdata and the volume's open): its health
+/// tick every 100 ms, and once it has run healthy for 20 s (supervisor.c
+/// `limit`), the running slot's mark (the shipped ota.rs `Mark`) asked of
+/// Storage, a read and a write once it serves. `checks`: the loop calls
+/// only once Storage serves (supervisor.c storage_serving); before, it
+/// called as soon as the mark was due and waited in seL4_Call until
+/// Storage read the request. The spans it was stopped in that call (ms).
+fn first_boot(serves_ms: u64, checks: bool) -> Vec<(u64, u64)> {
+    let ticks = |ms: u64| (ms * 13_000) as u32;
+    let mut mark = Mark::new();
+    mark.restart();
+    let mut stopped = Vec::new();
+    let mut ms = 0;
+    while ms < 600_000 {
+        let settled = ms > 20_000;
+        if settled && (!checks || ms >= serves_ms) && mark.due(settled, ticks(ms)) {
+            let back = ms.max(serves_ms) + 50;
+            stopped.push((ms, back));
+            mark.result(true, ticks(back), 13_000_000);
+            ms = back;
+        }
+        ms += 100;
+    }
+    stopped
+}
+fn timeline(stopped: Vec<(u64, u64)>) -> impl Fn(u64) -> Sup {
+    move |ms| if stopped.iter().any(|&(a, b)| ms >= a && ms < b) { Sup::Stopped } else { Sup::Running { tick_ms: 100 } }
+}
+
+#[test]
+fn a_storage_still_starting_never_stops_the_supervisors_heartbeat() {
+    // The first boot after moto-flash --take-userdata: Storage copies the
+    // installed apps from boot_b to userdata (12 MiB at about 100 KiB/s,
+    // emmc.rs adopt_userdata) and makes the volume before it reads its
+    // first request, and serves 20 s to 140 s after the supervisor's loop
+    // starts. Before: at 20 s the loop asked Storage to mark the slot and
+    // waited in that call; its heartbeat stopped, the gate closed 30 s
+    // later and TOPRGU reset the phone before the copy ended, which the
+    // next boot starts again from nothing: a reset loop.
+    let (reset, _) = chain(600_000, &timeline(first_boot(140_000, false)), true, 0, DUAL_TOPRGU_MS);
+    assert!(reset.is_some_and(|r| r < 140_000), "before: reset at {reset:?}, ahead of the copy's end");
+    for serves in [20_000, 45_000, 80_000, 140_000, 400_000] {
+        let stopped = first_boot(serves, true);
+        // The slot is still marked, once Storage serves, in one short call.
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert!(stopped[0].0 >= serves && stopped[0].1 - stopped[0].0 < 1_000, "{stopped:?}");
+        for toprgu in TOPRGU {
+            assert_eq!(chain(600_000, &timeline(stopped.clone()), true, 0, toprgu), (None, true), "Storage serving at {serves} ms");
+        }
+    }
+    // The shipped sources: Storage says it serves only once everything
+    // before its first request is done, and the supervisor makes no call
+    // to Storage but through storage_call, which makes none before that.
+    let storage = std::fs::read_to_string("services/storage/storage.rs").unwrap();
+    let task = &storage[storage.find("pub extern \"C\" fn storage_task()").unwrap()..];
+    let ready = task.find("READY_PAGE.write_volatile(SERVING)").expect("Storage writes its serving word");
+    assert!(task.find("adopt_userdata()").unwrap() < ready && task.find("data().open(device)").unwrap() < ready);
+    assert!(ready < task.find("Message::receive(2)").unwrap());
+    let sup = std::fs::read_to_string("system/supervisor/supervisor.c").unwrap();
+    assert_eq!(sup.matches("seL4_Call(procs[STORAGE].ep").count(), 1, "one call site, in storage_call");
+    let call = &sup[sup.find("static seL4_MessageInfo_t storage_call(unsigned words) {").unwrap()..];
+    let guard = call.find("if (!storage_serving()) return seL4_MessageInfo_new(0, 0, 0, 0);").unwrap();
+    assert!(guard < call.find("seL4_Call(procs[STORAGE].ep").unwrap());
+    // The mark is not even counted as a try before Storage serves.
+    assert_eq!(sup.matches("procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks())").count(), 2);
+    // Every other call of the loop's that a start-up can make long: the
+    // flush before a reset is refused (nothing suspended) until Storage serves.
+    assert!(sup.contains("} else if (key == 0x65 && storage_serving()) {"));
 }
