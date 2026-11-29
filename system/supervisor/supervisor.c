@@ -2992,8 +2992,8 @@ void root_main(seL4_BootInfo *bi) {
       // Blocks until a message or the next health check when the timekeeper runs.
       watch_self(WATCH_WAIT, 0, 0);
       seL4_MessageInfo_t msg = timekeeper_receive(life, &badge);
-      watch_self(WATCH_SERVE, (unsigned)badge, badge ? seL4_GetMR(0) << 24 | (seL4_GetMR(1) & 0xffff) << 8 | (seL4_GetMR(2) & 0xff) : 0);
       open_faulted = badge == 16 + OPEN_RT; // a fault message, not the stall check below
+      watch_self(WATCH_SERVE, (unsigned)badge, badge ? seL4_GetMR(0) << 24 | (seL4_GetMR(1) & 0xffff) << 8 | (seL4_GetMR(2) & 0xff) : 0);
 #ifdef VIOLET_MOTO
       if (usb_trial_bytes && ticks64() >= usb_deadline) {
         usb_last_failure = USB_TIMEOUT;
