@@ -394,7 +394,7 @@ pub fn execute(value: u32, arg: u32, now: u64) -> Message {
         let (result, w) = platform(EXECUTE, SUSPEND_MCDI + (value & 0xff) - 0x90);
         return if result == 0 { Message::result(w[0]) } else { Message::error(INVALID) };
     }
-    if value == POWER_SUSPEND_FIRMWARE | PARK_PROBE || value == POWER_SUSPEND_FIRMWARE | (PARK_PROBE + 1) {
+    if value & !0xff == POWER_SUSPEND_FIRMWARE && (PARK_PROBE..=PARK_PROBE + 2).contains(&(value & 0xff)) {
         let (result, w) = platform(EXECUTE, SUSPEND_PARK_PROBE + (value & 0xff) - PARK_PROBE);
         let mut kept = [result; 11];
         kept[1..].copy_from_slice(&w);

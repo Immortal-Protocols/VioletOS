@@ -205,6 +205,12 @@ static unsigned suspend_sspm(const struct suspend_io *io, unsigned cmd) {
   }
   return SSPM_NO_ANSWER;
 }
+// A busy wait of ms milliseconds by the counter (bring-up probes only).
+static void suspend_spin_ms(unsigned ms) {
+  unsigned long long start = ticks64(), wait = (unsigned long long)ms * ticks_per_ms;
+  while (ticks64() - start < wait) {
+  }
+}
 // The watchdog's length: 31 s in its 1/64 s units (bits 15:5).
 #define WDT_LENGTH_31S ((31u * 64u) << 5 | WDT_LENGTH_KEY)
 
@@ -411,18 +417,39 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
   }
   // Bring-up: the other cores parked and straight back, under the watchdog
   // (words: the park's four, then the unpark's four).
-  if (op == 3 && (val == SUSPEND_PARK_PROBE || val == SUSPEND_PARK_PROBE + 1)) {
+  if (op == 3 && val >= SUSPEND_PARK_PROBE && val <= SUSPEND_PARK_PROBE + 2) {
     // +1: MCDI told, as Linux's hotplug does, which cores are online: the
     // boot core alone while the others are off, every core after.
-    bool tell_mcdi = val == SUSPEND_PARK_PROBE + 1 && io->mcdi;
+    // +2: in Linux's order: every core available (MCDI's start) 10 ms
+    // before, the boot core alone before the others' CPU_OFF (a core leaves
+    // the mask before it dies), 50 ms off, every core again before CPU_ON;
+    // the SPM's power status (0x180) and core 1's power control (0x2a4)
+    // while they are off replace the park's busy and stuck words when those
+    // are 0.
+    bool tell_mcdi = val != SUSPEND_PARK_PROBE && io->mcdi, linux_order = val == SUSPEND_PARK_PROBE + 2;
     unsigned all = suspend_cores >= 32 ? 0xffffffffu : (1u << suspend_cores) - 1;
     if (suspend_lost) return SUSPEND_REFUSED;
     volatile unsigned *wdt = io->wdt;
     unsigned mode = wdt[WDT_MODE], length = wdt[WDT_LENGTH];
     suspend_watchdog_arm(wdt, mode);
     if (tell_mcdi) io->mcdi[MCDI_ISO] = 0;
+    if (tell_mcdi && linux_order) {
+      io->mcdi[MCDI_AVAIL] = all;
+      SUSPEND_BARRIER();
+      suspend_spin_ms(10);
+      io->mcdi[MCDI_AVAIL] = 1;
+      SUSPEND_BARRIER();
+      suspend_spin_ms(1);
+    }
     int n = ellis_smc(ELLIS_POWER_PARK, 1, 0, 0, words);
-    if (tell_mcdi) {
+    if (tell_mcdi && linux_order) {
+      suspend_spin_ms(50);
+      if (n == 4 && io->spm && words[1] == 0 && words[2] == 0)
+        words[1] = io->spm[0x180 / 4], words[2] = io->spm[0x2a4 / 4];
+      io->mcdi[MCDI_AVAIL] = all;
+      SUSPEND_BARRIER();
+      suspend_spin_ms(1);
+    } else if (tell_mcdi) {
       io->mcdi[MCDI_AVAIL] = 1;
       SUSPEND_BARRIER();
       io->mcdi[MCDI_AVAIL] = all;

@@ -384,6 +384,13 @@ static void the_mcdi_masks_are_written_as_linux_does(void) {
   // Its words, ten a page; no kernel call.
   EXPECT(request(2, SUSPEND_MCDI + 3, 0) == SUSPEND_DONE && words[3] == 0x1234 && kernel.calls == 0);
   EXPECT(request(2, SUSPEND_MCDI + 6, 0) == SUSPEND_DONE && words[4] == 0);
+  // The probe in Linux's order: every core available before the park, the
+  // power status read while they are off, every core available after.
+  memset(mcdi_box, 0, sizeof mcdi_box);
+  spm[0x180 / 4] = 0x1234, spm[0x2a4 / 4] = 0x5678;
+  EXPECT(request(3, SUSPEND_PARK_PROBE + 2, 0) == SUSPEND_DONE && kernel.calls == 2);
+  EXPECT(mcdi_box[MCDI_AVAIL] == 0xff && mcdi_box[MCDI_ISO] == 0 && words[1] == 0x1234 && words[2] == 0x5678);
+  EXPECT(request(3, SUSPEND_PARK_PROBE + 3, 0) == SUSPEND_REFUSED);
   suspend_cores = 1;
 }
 
