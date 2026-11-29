@@ -145,6 +145,7 @@
   "not_in_kernel": {
     "platform/sel4/board/memory.h": "The board memory map for the loader and the supervisor (user level).",
     "platform/sel4/board/watchdog.c": "The watchdog driver linked into user-level processes.",
+    "platform/sel4/board/watch.c": "The watch words (platform/sel4/include/watch.h) linked into the AArch64 handset's user-level processes.",
     "platform/sel4/board/wifi/windows.h": "The connectivity window policy: when the window may be programmed and what the monitor's replies mean. Runs in the supervisor (user level) since the kernel extension was reduced to table.h.",
     "platform/sel4/board/wifi/user.h": "The supervisor's side of the kernel extension: carries each monitor call windows.h makes to the kernel as one permitted operation, and filters the random words.",
     "platform/sel4/board/wifi/power.h": "The power operations' fixed monitor calls. Only the AArch64 handset kernel builds them (kernel/sel4/aarch64/delta.json lists it there); the 32-bit kernels refuse those labels. The supervisor and the host test include it too."

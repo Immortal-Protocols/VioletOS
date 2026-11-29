@@ -245,7 +245,7 @@ static bool storage_serving(void) { return storage_ready && *storage_ready == ST
 // with WATCH_MAGIC in x2. The supervisor's own notes are slot 0's.
 #if defined(VIOLET_MOTO) && VM_AARCH64
 #include "watch.h"
-static seL4_CPtr watch_frame, watch_observer_tcb;
+static seL4_CPtr watch_frame;
 static volatile unsigned *watch_root;
 static unsigned watch_mask;
 static unsigned watch_ms(void) {
@@ -2301,7 +2301,6 @@ static void dismantle(void) {
   watch_root = 0; // its page goes with the revoke below
   watch_mask = 0;
   watch_frame = 0;
-  if (watch_observer_tcb) seL4_TCB_Suspend(watch_observer_tcb);
 #endif
   storage_ready = 0; // its page goes with the revoke below
 #ifdef VIOLET_MOTO
@@ -2892,35 +2891,6 @@ static unsigned ota_request(bool apply, unsigned *why) {
   return ota_storage(0x4f544153, sectors, digest, 0) ? version : 0;
 }
 #if defined(VIOLET_MOTO) && VM_AARCH64
-// The observer (watch.h slot 13): a thread of this supervisor's on core
-// WATCH_OBSERVER_CORE at the lowest priority, which waits for an interrupt
-// (the kernel's tick wakes it every few milliseconds), notes the time and
-// waits again. It needs the kernel only to be woken: if it stops with the
-// rest, the kernel stopped (its lock held for good, a core lost); if it goes
-// on, the threads on core 0 were stopped by something there. No IPC buffer:
-// it makes no system call.
-static char watch_observer_stack[1024] __attribute__((aligned(16)));
-static void watch_observer_main(void) {
-  for (;;) {
-    volatile unsigned *w = watch_root;
-    if (w) watch_store(w, WATCH_OBSERVER, WATCH_ALIVE, WATCH_OBSERVER_CORE, watch_ms(), w[4 * WATCH_HEADER + 3]);
-    vm_wait_for_interrupt();
-  }
-}
-static void watch_observer_start(void) {
-  if (CONFIG_MAX_NUM_NODES <= WATCH_OBSERVER_CORE || boot->empty.end - next_slot < 64) return;
-  if (!watch_observer_tcb) {
-    if (seL4_Untyped_Retype(ram, seL4_TCBObject, 0, seL4_CapInitThreadCNode, 0, 0, next_slot, 1)) return;
-    seL4_CPtr tcb = next_slot++;
-    if (seL4_TCB_Configure(tcb, 0, seL4_CapInitThreadCNode, 0, seL4_CapInitThreadVSpace, 0, 0, 0) ||
-        seL4_TCB_SetPriority(tcb, seL4_CapInitThreadTCB, 1) || seL4_TCB_SetAffinity(tcb, WATCH_OBSERVER_CORE))
-      return;
-    watch_observer_tcb = tcb;
-  }
-  seL4_UserContext regs = {.pc = (seL4_Word)watch_observer_main,
-                           .sp = (seL4_Word)(watch_observer_stack + sizeof(watch_observer_stack))};
-  seL4_TCB_WriteRegisters(watch_observer_tcb, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
-}
 // The watch page (watch.h) into this supervisor and every process of the
 // group, once wire() has made them all. A process it cannot be mapped into
 // (no page, the address taken) just gets no WATCH_MAGIC and writes nothing;
@@ -2961,7 +2931,6 @@ static void watch_map(void) {
       h[2] = watch_ms();
       h[3] = 0;
     }
-    watch_observer_start();
   }
 }
 #endif

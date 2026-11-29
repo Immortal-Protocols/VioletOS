@@ -35,11 +35,6 @@
 // Slot 10: Power's PMIC wrapper accesses (targets/moto-g-pure/power.rs):
 // WATCH_STEP, phase << 16 | the PMIC address, the wrapper's status.
 // Slot 11: Audio's loop (services/audio/process.rs): WATCH_STEP, its phase.
-// Slot 13: the observer (supervisor.c watch_observer), a thread of the
-// supervisor's on core WATCH_OBSERVER_CORE that notes the time each time an
-// interrupt wakes it: it stops only if that core's kernel entry does (the
-// kernel lock held for good) or the core stops. Its detail is the
-// timekeeper's passes.
 // Slot 14: the timekeeper thread: its passes, WATCH_TICK << 24 | the
 // badge it woke with, the time.
 // Slot 30: Touch's watchdog kicks: kicks, WATCH_KICK << 24 | gate closed
@@ -63,7 +58,6 @@ enum {
   WATCH_PREVIOUS = 0x200,
   // The second copy of every slot (live and previous), a byte offset.
   WATCH_MIRROR = 0x400,
-  WATCH_OBSERVER_CORE = 3,
   WATCH_MAGIC = 0x48435457, // "WTCH"
 };
 enum {
@@ -77,10 +71,9 @@ enum {
   WATCH_STEP = 8,     // a step of the component's own (slot 31: Radio's)
   WATCH_KICK = 9,     // slot 30: Touch kicked the watchdog
   WATCH_REPLY = 10,   // answered and about to receive again
-  WATCH_ALIVE = 11,   // slot 13: the observer woke (argument: its core)
   WATCH_TICK = 12,    // slot 14: the timekeeper woke (argument: the badge)
 };
-enum { WATCH_HEADER = 2, WATCH_POWER_PMIC = 10, WATCH_AUDIO_LOOP = 11, WATCH_OBSERVER = 13, WATCH_TIMEKEEPER = 14,
+enum { WATCH_HEADER = 2, WATCH_POWER_PMIC = 10, WATCH_AUDIO_LOOP = 11, WATCH_TIMEKEEPER = 14,
        WATCH_TOUCH = 30, WATCH_RADIO = 31 };
 // One note into slot `slot` of the live words at `page`, both copies.
 static inline void watch_store(volatile unsigned *page, unsigned slot, unsigned kind, unsigned arg, unsigned ms,
