@@ -543,6 +543,13 @@ static void *device(unsigned id, unsigned pa, unsigned va, unsigned bits) {
   mapping = id ? &procs[id].task : &bootstrap;
   return map_device(pa, va, bits);
 }
+#if VM_AARCH64
+// The same with chosen rights (targets/board/board.py reads them here).
+static void *device_rights(unsigned id, unsigned pa, unsigned va, unsigned bits, seL4_CapRights_t rights) {
+  mapping = id ? &procs[id].task : &bootstrap;
+  return map_device_rights(pa, va, bits, rights);
+}
+#endif
 #ifdef VIOLET_MOTO
 // Share an already allocated device frame with the supervisor without
 // allocating the same physical address from its untyped a second time.
@@ -1897,9 +1904,9 @@ static void wire(void) {
 #if VM_AARCH64
   // Channel A's DDR PHY and DRAM controller, the supervisor's, read only: the
   // DRAM's data rate, which picks the SPM's firmware (suspend.h suspend_dram).
-  device(0, 0x10228000, 0x09716000, 12);
-  device(0, 0x10229000, 0x09717000, 12);
-  device(0, 0x1022a000, 0x09718000, 12);
+  device_rights(0, 0x10228000, 0x09716000, 12, seL4_CanRead);
+  device_rights(0, 0x10229000, 0x09717000, 12, seL4_CanRead);
+  device_rights(0, 0x1022a000, 0x09718000, 12, seL4_CanRead);
 #endif
   // The SSPM's mailbox 1 (its shared words and its control), the
   // supervisor's alone: it tells the SSPM of a suspend to RAM and the resume

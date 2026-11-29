@@ -197,9 +197,10 @@ def emulator(board, loads=(), entry=None):
 
 SUPERVISOR = REPO / "system/supervisor/supervisor.c"
 _QEMU_ROW = re.compile(r"\{\s*(\w+)\s*,\s*(0x[0-9a-fA-F]+)\s*,\s*(0x[0-9a-fA-F]+)\s*,\s*0\s*(?:,\s*(\d+)\s*)?\}")
-# device(owner, pa, va, bits), board_device(owner, pa, va, root_va), map_device(pa, va, bits),
-# map_device_rights(pa, va, bits, rights); pa and va may be "base + off" inside an `off` loop.
-_CALL = re.compile(r"\b(device|board_device|map_device|map_device_rights)\(\s*(?:([A-Z_][A-Z0-9_]*|0)\s*,\s*)?"
+# device(owner, pa, va, bits), device_rights(owner, pa, va, bits, rights), board_device(owner, pa, va,
+# root_va), map_device(pa, va, bits), map_device_rights(pa, va, bits, rights); pa and va may be
+# "base + off" inside an `off` loop.
+_CALL = re.compile(r"\b(device|device_rights|board_device|map_device|map_device_rights)\(\s*(?:([A-Z_][A-Z0-9_]*|0)\s*,\s*)?"
                    r"(0x[0-9a-fA-F]+)\s*(\+\s*off\s*)?,\s*(0x[0-9a-fA-F]+)\s*(\+\s*off\s*)?,\s*(0x[0-9a-fA-F]+|\d+)\s*"
                    r"(?:,\s*(\w+)\s*)?\)")
 # root_device(pa, root_va): the frame the call before it made, also the supervisor's, writable.
@@ -319,7 +320,7 @@ def supervisor_windows(text):
     """Device windows the supervisor source maps, per board: {"qemu": [...], "xt2163dl": [...]}.
 
     For each board, every line that board's build compiles (board_lines):
-    each device(), board_device(), map_device(), map_device_rights() and
+    each device(), device_rights(), board_device(), map_device(), map_device_rights() and
     root_device() call with a literal physical address, and for QEMU also the rows of the
     `devices[]` table. A window is {"owner", "pa", "va", "bits", "frames",
     "rights"}: `frames` is how many consecutive frames of 2^bits a loop over

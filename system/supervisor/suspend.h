@@ -13,7 +13,8 @@
 //  - TOPRGU, the SoC watchdog (LK leaves it on; Touch kicks it): for every
 //    sleep it is set to 31 s, on, in reset mode, so a sleep that does not
 //    come back resets the phone. Afterwards it is put back as it was and
-//    kicked.
+//    kicked, unless the kernel lost a parked core (suspend_lost): then it
+//    stays in reset mode.
 //  - The SSPM, the power co-processor: told SPM_SUSPEND before the sleep and
 //    SPM_RESUME after it, as the factory kernel does (spm_suspend_pre_process
 //    and post_process: spm_to_sspm_command, IPI 6, which is mailbox 1's pin 1
@@ -51,7 +52,9 @@ enum {
   SUSPEND_MAX_S = 25,
   SUSPEND_HOW_MAX = 4,        // power.h's sleeps: 0-4, the request's arg
   SUSPEND_BY_DEADLINES = 0x100, // in arg: an automatic sleep, ended by the deadlines
-  SUSPEND_DONE = 0, SUSPEND_REFUSED = 1, SUSPEND_DEFERRED = 2,
+  // _LOST: a core the kernel parked did not come back (or never answered
+  // the park); it counts as a failure, and every later sleep is refused.
+  SUSPEND_DONE = 0, SUSPEND_REFUSED = 1, SUSPEND_DEFERRED = 2, SUSPEND_LOST = 3,
   WDT_MODE = 0, WDT_LENGTH = 1, WDT_RESTART = 2,
   WDT_MODE_KEY = 0x22000000u, WDT_LENGTH_KEY = 0x8u, WDT_RESTART_KEY = 0x1971u,
   WDT_ENABLE = 1u, WDT_IRQ_ONLY = 1u << 3,
@@ -222,6 +225,32 @@ static unsigned suspend_cores = 1;
 // How the last park went: the kernel's four words (power.h
 // ELLIS_PARK_REPLY_*) and the unpark's lost cores, for GET SUSPEND_PARKED.
 static unsigned suspend_park_words[5];
+// The cores lost so far (a park or an unpark said LOST, or the unpark gave
+// no answer). The kernel still counts a lost core as online, and its next
+// blocking remote call (a page unmapped, say) waits for that core forever,
+// with the kernel lock held. So the watchdog is not put back to LK's mode
+// (interrupt only): it stays on in reset mode at 31 s, the last sleep's
+// setting, and kicked as usual it resets the phone once the system hangs.
+// From then on every park and every sleep is refused.
+static unsigned suspend_lost;
+
+// The watchdog back as it was before a sleep, unless cores are lost: then
+// it stays in reset mode (above). Kicked either way.
+static void suspend_watchdog_back(volatile unsigned *wdt, unsigned mode, unsigned length) {
+  if (!suspend_lost) {
+    wdt[WDT_LENGTH] = (length & 0xffe0u) | WDT_LENGTH_KEY;
+    wdt[WDT_MODE] = WDT_MODE_KEY | (mode & 0x00ffffffu);
+  }
+  wdt[WDT_RESTART] = WDT_RESTART_KEY;
+  SUSPEND_BARRIER();
+}
+// The watchdog on, in reset mode, 31 s from now (for every sleep and park).
+static void suspend_watchdog_arm(volatile unsigned *wdt, unsigned mode) {
+  wdt[WDT_LENGTH] = WDT_LENGTH_31S;
+  wdt[WDT_MODE] = WDT_MODE_KEY | ((mode | WDT_ENABLE) & ~WDT_IRQ_ONLY & 0x00ffffffu);
+  wdt[WDT_RESTART] = WDT_RESTART_KEY;
+  SUSPEND_BARRIER();
+}
 
 // A busy-since stamp (the low 32 bits of the counter) as the stall checks at
 // `now` should see it: moved on by the length of every sleep since it, and
@@ -266,30 +295,28 @@ static unsigned suspend_sleep(const struct suspend_io *io, unsigned seconds, uns
     }
     if ((due - now) / second < seconds) seconds = (unsigned)((due - now) / second);
   }
+  bool park = suspend_cores > 1;
+  if (park && suspend_lost) return SUSPEND_REFUSED;
   volatile unsigned *wdt = io->wdt;
   unsigned mode = wdt[WDT_MODE], length = wdt[WDT_LENGTH];
   // On with a reset (not only an interrupt), 31 s from now.
-  wdt[WDT_LENGTH] = WDT_LENGTH_31S;
-  wdt[WDT_MODE] = WDT_MODE_KEY | ((mode | WDT_ENABLE) & ~WDT_IRQ_ONLY & 0x00ffffffu);
-  wdt[WDT_RESTART] = WDT_RESTART_KEY;
-  SUSPEND_BARRIER();
+  suspend_watchdog_arm(wdt, mode);
   // The other cores off first (with one core there is nothing to park). A
   // core that was itself in the kernel just then defers the sleep (no
-  // failure: the next one parks it); one that did not answer refuses it.
-  bool park = suspend_cores > 1;
+  // failure: the next one parks it); one that did not answer refuses it,
+  // and one the kernel lost on the way leaves the watchdog in reset mode.
   if (park) {
     unsigned p[4] = {0, 0, 0, 0};
     int n = ellis_smc(ELLIS_POWER_PARK, 1, 0, 0, p);
     for (unsigned i = 0; i < 4; ++i) suspend_park_words[i] = p[i];
     suspend_park_words[4] = 0;
     if (n != 4 || (p[ELLIS_PARK_REPLY_BUSY] & 0x80000000u)) {
-      wdt[WDT_LENGTH] = (length & 0xffe0u) | WDT_LENGTH_KEY;
-      wdt[WDT_MODE] = WDT_MODE_KEY | (mode & 0x00ffffffu);
-      wdt[WDT_RESTART] = WDT_RESTART_KEY;
-      SUSPEND_BARRIER();
+      if (n == 4) suspend_lost |= p[ELLIS_PARK_REPLY_LOST];
+      suspend_watchdog_back(wdt, mode, length);
       for (unsigned i = 0; i < 4; ++i) words[i] = p[i];
       words[7] = (unsigned)n;
-      if (n == 4 && !p[ELLIS_PARK_REPLY_STUCK] && !p[ELLIS_PARK_REPLY_LOST]) {
+      if (n == 4 && p[ELLIS_PARK_REPLY_LOST]) return SUSPEND_LOST;
+      if (n == 4 && !p[ELLIS_PARK_REPLY_STUCK]) {
         words[4] = 0, words[8] = 0;
         return SUSPEND_DEFERRED;
       }
@@ -305,23 +332,23 @@ static unsigned suspend_sleep(const struct suspend_io *io, unsigned seconds, uns
   unsigned long long after = ticks64();
   suspend_eint(io->eint, false);
   if (tell) words[6] = suspend_sspm(io, SSPM_SPM_RESUME);
+  unsigned lost = 0;
   if (park) {
     unsigned u[4] = {0, 0, 0, 0};
     if (ellis_smc(ELLIS_POWER_UNPARK, 1, 0, 0, u) != 4) u[ELLIS_PARK_REPLY_LOST] = 0xffffffffu;
-    suspend_park_words[4] = u[ELLIS_PARK_REPLY_LOST];
+    suspend_park_words[4] = lost = u[ELLIS_PARK_REPLY_LOST];
+    suspend_lost |= lost;
   }
   if (n != 4) words[0] = words[1] = words[2] = words[3] = ELLIS_SMC_UNKNOWN;
-  wdt[WDT_LENGTH] = (length & 0xffe0u) | WDT_LENGTH_KEY;
-  wdt[WDT_MODE] = WDT_MODE_KEY | (mode & 0x00ffffffu);
-  wdt[WDT_RESTART] = WDT_RESTART_KEY;
-  SUSPEND_BARRIER();
+  suspend_watchdog_back(wdt, mode, length);
   suspend_slept[suspend_count % SUSPEND_KEPT][0] = before;
   suspend_slept[suspend_count % SUSPEND_KEPT][1] = after;
   words[4] = (unsigned)((after - before) / (ticks_per_ms ? ticks_per_ms : 1));
   words[7] = (unsigned)n;
   words[8] = seconds;
   words[9] = ++suspend_count;
-  return n == 4 ? SUSPEND_DONE : SUSPEND_REFUSED;
+  // A sleep that came back without every core is no sleep that came back.
+  return lost ? SUSPEND_LOST : n == 4 ? SUSPEND_DONE : SUSPEND_REFUSED;
 }
 
 // Power's request (op GET or EXECUTE, val, arg): SUSPEND_DONE, _REFUSED or
@@ -378,6 +405,7 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
   if (op == 2 && val == SUSPEND_PARKED) {
     for (unsigned i = 0; i < 5; ++i) words[i] = suspend_park_words[i];
     words[5] = suspend_cores;
+    words[6] = suspend_lost;
     return SUSPEND_DONE;
   }
   // Bring-up: the other cores parked and straight back, under the watchdog
@@ -387,12 +415,10 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
     // boot core alone while the others are off, every core after.
     bool tell_mcdi = val == SUSPEND_PARK_PROBE + 1 && io->mcdi;
     unsigned all = suspend_cores >= 32 ? 0xffffffffu : (1u << suspend_cores) - 1;
+    if (suspend_lost) return SUSPEND_REFUSED;
     volatile unsigned *wdt = io->wdt;
     unsigned mode = wdt[WDT_MODE], length = wdt[WDT_LENGTH];
-    wdt[WDT_LENGTH] = WDT_LENGTH_31S;
-    wdt[WDT_MODE] = WDT_MODE_KEY | ((mode | WDT_ENABLE) & ~WDT_IRQ_ONLY & 0x00ffffffu);
-    wdt[WDT_RESTART] = WDT_RESTART_KEY;
-    SUSPEND_BARRIER();
+    suspend_watchdog_arm(wdt, mode);
     if (tell_mcdi) io->mcdi[MCDI_ISO] = 0;
     int n = ellis_smc(ELLIS_POWER_PARK, 1, 0, 0, words);
     if (tell_mcdi) {
@@ -402,12 +428,11 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
       SUSPEND_BARRIER();
     }
     int m = ellis_smc(ELLIS_POWER_UNPARK, 1, 0, 0, words + 4);
-    wdt[WDT_LENGTH] = (length & 0xffe0u) | WDT_LENGTH_KEY;
-    wdt[WDT_MODE] = WDT_MODE_KEY | (mode & 0x00ffffffu);
-    wdt[WDT_RESTART] = WDT_RESTART_KEY;
-    SUSPEND_BARRIER();
+    if (n == 4) suspend_lost |= words[ELLIS_PARK_REPLY_LOST];
+    suspend_lost |= m == 4 ? words[4 + ELLIS_PARK_REPLY_LOST] : 0xffffffffu;
+    suspend_watchdog_back(wdt, mode, length);
     words[8] = (unsigned)n, words[9] = (unsigned)m;
-    return n == 4 && m == 4 ? SUSPEND_DONE : SUSPEND_REFUSED;
+    return suspend_lost ? SUSPEND_LOST : n == 4 && m == 4 ? SUSPEND_DONE : SUSPEND_REFUSED;
   }
   // The SSPM's commands alone are no sleep: nothing would park the cores.
   if (op == 3 && suspend_cores > 1 && val == SUSPEND_SSPM) return SUSPEND_REFUSED;

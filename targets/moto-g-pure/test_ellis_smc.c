@@ -273,6 +273,7 @@ static uint64_t timer_model[4];
 #define CURRENT_CPU_INDEX() 0u
 #define ELLIS_TIMER_CONTROLS
 #define ELLIS_CRUMBS
+#define ELLIS_DSB() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 static void ellis_crumbs(unsigned step) { (void)step; }
 #define ELLIS_PTR(p) ((uint64_t)(uintptr_t)(p))
 static void ellis_timers_read(uint64_t t[4]) { memcpy(t, timer_model, sizeof timer_model); }

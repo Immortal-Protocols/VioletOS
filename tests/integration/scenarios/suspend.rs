@@ -173,15 +173,50 @@ fn what_the_supervisor_said_about_a_sleep() {
     log.push(record(outcome(0, &words(0, 1), 0, 0, 0)));
     assert_eq!((log.count, log.resumed, log.skipped, log.failures), (5, 2, 2, 1));
     assert_eq!((log.asleep_ms, log.woke_by), (7_000, [1, 1, 0, 0]));
+
+    // Eight cores: the kernel's core resumed, but a core it parked did not
+    // come back (suspend.h SUSPEND_LOST). That is a failure, not a sleep that
+    // came back, and it ends any streak.
+    let lost = outcome(3, &words(KERNEL_RESUMED, 5_000), R12_PCM_TIMER, 0, 0);
+    assert_eq!((lost.refused, lost.slept_ms), (CORES_LOST, 0));
+    let mut log = Log::new();
+    log.push(record(outcome(0, &words(KERNEL_RESUMED, 5_000), R12_PCM_TIMER, 0, 0)));
+    log.push(record(lost));
+    assert_eq!((log.resumed, log.failures, log.streak), (1, 1, 0));
+    // The board's "cannot sleep" is not the kernel's bit 10 (the counter
+    // went back), which outcome() passes on.
+    assert_eq!(outcome(0, &words(KERNEL_RESUMED | 1 << 10, 5), 0, 0, 0).refused, 1 << 10);
+    assert_eq!(CANNOT_SLEEP & (0x7ff | NO_SLEEP), 0);
 }
 
 #[test]
-fn automatic_sleeps_wait_for_a_sleep_that_came_back() {
+fn automatic_sleeps_wait_for_twenty_sleeps_in_a_row() {
     let mut a = Auto::new();
     assert!(!a.set(Mode::On, 0, false) && !a.set(Mode::Force, 0, false));
     assert_eq!(a.due(60_000, true, false, None), None);
-    // Once one has: on, never on the cable, each sleep by the alarm.
-    assert!(a.set(Mode::On, 0, true));
+    // One sleep that came back is not enough, nor 19, nor 20 with a failure
+    // between them (a deferral or the SSPM probe is neither).
+    let back = Record { seconds: 5, outcome: outcome(0, &words(KERNEL_RESUMED, 5_000), R12_PCM_TIMER, 0, 0), at: 0, gated: 0 };
+    let failed = Record { outcome: outcome(0, &words(0, 1), 0, 0, 0), ..back };
+    let deferred = Record { outcome: outcome(2, &words(0, 0), 0, 0, 0), ..back };
+    let mut log = Log::new();
+    log.push(back);
+    assert!(!log.proven());
+    for _ in 0..18 {
+        log.push(back);
+    }
+    log.push(failed);
+    log.push(back);
+    assert_eq!((log.resumed, log.streak), (20, 1));
+    assert!(!log.proven() && !a.set(Mode::On, 0, log.proven()));
+    for i in 0..AUTO_AFTER - 1 {
+        log.push(if i == 5 { deferred } else { back });
+    }
+    assert_eq!(log.streak, AUTO_AFTER - 1);
+    log.push(back);
+    assert!(log.proven());
+    // Then: on, never on the cable, each sleep by the alarm.
+    assert!(a.set(Mode::On, 0, log.proven()));
     assert_eq!(a.due(60_000, true, false, Some(70_400)), Some(10));
     assert_eq!(a.due(60_000, true, true, None), None);
     assert_eq!(a.due(60_000, true, false, None), Some(MAX_SECONDS));

@@ -105,6 +105,10 @@ static inline uint64_t ellis_kernel_pa(const void *p)
 #ifndef ELLIS_PTR
 #define ELLIS_PTR(p) ((uint64_t)(word_t)(p))
 #endif
+// A full barrier (the host tests define their own: they also build on x86).
+#ifndef ELLIS_DSB
+#define ELLIS_DSB() __asm__ volatile("dsb sy" ::: "memory")
+#endif
 
 enum { ELLIS_GIC_WORDS = 32 };
 
@@ -113,7 +117,7 @@ static inline void ellis_gic_settle(void)
     // GICD_CTLR.RWP: the distributor has taken the changes.
     for (unsigned i = 0; i < 100000 && (gic_dist->ctlr & (1u << 31)); ++i) {
     }
-    __asm__ volatile("dsb sy" ::: "memory");
+    ELLIS_DSB();
 }
 
 // What a power-down may lose of the GIC: the distributor's configuration
@@ -277,9 +281,11 @@ static void ellis_sleep(const struct ellis_call c[ELLIS_POWER_CALLS], unsigned h
     ellis_timers_write(timers);
 }
 
-#if defined(CONFIG_MAX_NUM_NODES) && CONFIG_MAX_NUM_NODES > 1 && !defined(ELLIS_NO_PARK)
+#if defined(CONFIG_MAX_NUM_NODES) && CONFIG_MAX_NUM_NODES > 1
+#ifndef ELLIS_PARK_HOST
 #include <smp/lock.h>
 #include <smp/ipi.h>
+#endif
 // Parking the other cores for a sleep, as Linux's suspend takes the non-boot
 // CPUs offline first (disable_nonboot_cpus). The caller (the supervisor,
 // holding the kernel lock) sends each other core the EllisPark remote call
@@ -293,15 +299,29 @@ static void ellis_sleep(const struct ellis_call c[ELLIS_POWER_CALLS], unsigned h
 // handling. Between a park and an unpark only the caller's core runs the
 // kernel, and nothing may send a blocking remote call: the supervisor makes
 // only the sleep in between (system/supervisor/suspend.h).
+// A core that is lost (an unpark did not get it back, or it never answered
+// a park) still counts as online to the rest of the kernel, whose next
+// blocking remote call waits for it forever; from then on every park and
+// every sleep is refused (ellis_lost), and the supervisor leaves the
+// watchdog in reset mode so that wait ends in a reset.
+// Host-tested: targets/moto-g-pure/test_ellis_park.c.
 enum { ELLIS_PARK_IDLE, ELLIS_PARK_ASKED, ELLIS_PARK_DECLINED, ELLIS_PARK_OFF_REFUSED, ELLIS_PARK_BACK };
 static uint64_t ellis_park_ctx[CONFIG_MAX_NUM_NODES][ELLIS_CTX_WORDS] __attribute__((aligned(64)));
 static uint32_t ellis_park_scratch[CONFIG_MAX_NUM_NODES][16] __attribute__((aligned(64)));
 static uint32_t ellis_park_state[CONFIG_MAX_NUM_NODES];
 static uint64_t ellis_park_mpidr[CONFIG_MAX_NUM_NODES];
-static word_t ellis_parked;
+static word_t ellis_parked, ellis_lost;
 struct ellis_rdist_saved { uint32_t group, enable, config[2], priority[8]; };
 static struct ellis_rdist_saved ellis_park_rdist[CONFIG_MAX_NUM_NODES];
 static uint64_t ellis_park_timers[CONFIG_MAX_NUM_NODES][4];
+#ifndef ELLIS_PARK_HOST
+static inline uint64_t ellis_mpidr(void)
+{
+    uint64_t v;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(v));
+    return v;
+}
+#endif
 
 static void ellis_rdist_save(word_t cpu, struct ellis_rdist_saved *r)
 {
@@ -315,9 +335,9 @@ static void ellis_rdist_restore(word_t cpu, const struct ellis_rdist_saved *r)
     g->icenabler0 = 0xffffffffu;
     g->igroupr0 = r->group, g->icfgr0 = r->config[0], g->icfgr1 = r->config[1];
     for (unsigned k = 0; k < 8; ++k) g->ipriorityrn[k] = r->priority[k];
-    __asm__ volatile("dsb sy" ::: "memory");
+    ELLIS_DSB();
     g->isenabler0 = r->enable;
-    __asm__ volatile("dsb sy" ::: "memory");
+    ELLIS_DSB();
 }
 
 // The other core's half (the remote call). Interrupts are masked: it is in
@@ -326,9 +346,7 @@ void ellisParkLocal(void)
 {
     word_t cpu = getCurrentCPUIndex();
     clh_node_t *node = &big_kernel_lock.node[cpu];
-    uint64_t mpidr;
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-    ellis_park_mpidr[cpu] = mpidr & 0xff00ffffffull;
+    ellis_park_mpidr[cpu] = ellis_mpidr() & 0xff00ffffffull;
     if (clh_is_self_in_queue()) {
         __atomic_store_n(&ellis_park_state[cpu], ELLIS_PARK_DECLINED, __ATOMIC_RELEASE);
         node->ipi = 0;
@@ -376,7 +394,7 @@ static void ellis_unpark(unsigned reply[4])
     for (word_t i = 0; i < ksNumCPUs; ++i) {
         if (!(ellis_parked & BIT(i))) continue;
         __atomic_store_n(&ellis_park_state[i], ELLIS_PARK_ASKED, __ATOMIC_RELEASE);
-        __asm__ volatile("dsb sy" ::: "memory");
+        ELLIS_DSB();
         unsigned r = ellis_psci(ELLIS_PSCI_CPU_ON, (unsigned)ellis_park_mpidr[i],
                                 (unsigned)ellis_kernel_pa(moto_power_resume_core), (unsigned)ellis_kernel_pa(ellis_park_ctx[i]));
         answers |= ((0u - r) & 0xfu) << (4 * (i & 7));
@@ -398,15 +416,24 @@ static void ellis_unpark(unsigned reply[4])
     ellis_crumb_word(13, affinity);
     ellis_crumb_word(11, 0x554e0003u); // step 3: done
     reply[ELLIS_PARK_REPLY_LOST] = (unsigned)(ellis_parked & ~back);
+    ellis_lost |= ellis_parked & ~back;
     ellis_parked &= ~back;
     reply[ELLIS_PARK_REPLY_PARKED] = (unsigned)ellis_parked;
 }
 
 // Every other core off, or none: a core that did not park leaves the
-// others unparked again. reply[] as power.h's ELLIS_PARK_REPLY_*.
+// others unparked again. reply[] as power.h's ELLIS_PARK_REPLY_*; a core that
+// gave no answer within a second is stuck and lost (it may still turn off).
+// None is asked once a core is lost: the remote call would wait for it.
 static bool_t ellis_park(unsigned reply[4])
 {
-    word_t self = getCurrentCPUIndex(), mask = 0, busy = 0, stuck = 0;
+    word_t self = getCurrentCPUIndex(), mask = 0, busy = 0, stuck = 0, silent = 0;
+    if (ellis_lost) {
+        reply[ELLIS_PARK_REPLY_PARKED] = (unsigned)ellis_parked;
+        reply[ELLIS_PARK_REPLY_BUSY] = reply[ELLIS_PARK_REPLY_STUCK] = 0;
+        reply[ELLIS_PARK_REPLY_LOST] = (unsigned)ellis_lost;
+        return false;
+    }
     for (word_t i = 0; i < ksNumCPUs; ++i) {
         if (i == self || (ellis_parked & BIT(i))) continue;
         mask |= BIT(i);
@@ -432,6 +459,7 @@ static bool_t ellis_park(unsigned reply[4])
             }
             if (ellis_counter() - start > 1000ull * ELLIS_TICKS_MS) {
                 stuck |= BIT(i);
+                silent |= BIT(i);
                 break;
             }
         }
@@ -446,14 +474,15 @@ static bool_t ellis_park(unsigned reply[4])
     if (!busy && !stuck) return true;
     unsigned again[4];
     ellis_unpark(again);
+    ellis_lost |= silent;
     reply[ELLIS_PARK_REPLY_PARKED] = again[ELLIS_PARK_REPLY_PARKED];
-    reply[ELLIS_PARK_REPLY_LOST] = again[ELLIS_PARK_REPLY_LOST];
+    reply[ELLIS_PARK_REPLY_LOST] = again[ELLIS_PARK_REPLY_LOST] | (unsigned)silent;
     return false;
 }
-// Every other core is parked (a sleep may be made).
+// Every other core is parked and none is lost (a sleep may be made).
 static bool_t ellis_all_parked(void)
 {
-    return (ellis_parked | BIT(getCurrentCPUIndex())) == BIT(ksNumCPUs) - 1;
+    return !ellis_lost && (ellis_parked | BIT(getCurrentCPUIndex())) == BIT(ksNumCPUs) - 1;
 }
 #endif
 
@@ -464,7 +493,7 @@ static exception_t ellisPowerInvocation(word_t label, word_t length, bool_t call
     struct ellis_call c[ELLIS_POWER_CALLS];
     if (call && (label == ELLIS_POWER_PARK || label == ELLIS_POWER_UNPARK) && length == 1 && a == 0) {
         // On a kernel built for one core there is nothing to park.
-#if defined(CONFIG_MAX_NUM_NODES) && CONFIG_MAX_NUM_NODES > 1 && !defined(ELLIS_NO_PARK)
+#if defined(CONFIG_MAX_NUM_NODES) && CONFIG_MAX_NUM_NODES > 1
         if (label == ELLIS_POWER_PARK) {
             if (!ellis_park(reply)) reply[ELLIS_PARK_REPLY_BUSY] |= 0x80000000u;
         } else {
@@ -482,11 +511,7 @@ static exception_t ellisPowerInvocation(word_t label, word_t length, bool_t call
     // A sleep powers the cluster down with every shared interrupt disabled
     // at the distributor, so every other core must be parked first
     // (ELLIS_POWER_PARK: PSCI CPU_OFF, then CPU_ON after).
-#if defined(ELLIS_NO_PARK)
-    if (label == ELLIS_POWER_SLEEP) {
-#else
     if (label == ELLIS_POWER_SLEEP && !ellis_all_parked()) {
-#endif
         current_syscall_error.type = seL4_IllegalOperation;
         return EXCEPTION_SYSCALL_ERROR;
     }

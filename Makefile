@@ -240,6 +240,8 @@ test-unit:
 	build/tests/test-history
 	$(CC) -std=gnu11 -O1 -Wall -Wextra -Werror targets/moto-g-pure/test_ellis_smc.c targets/moto-g-pure/test_ellis_reference.c -o build/tests/bootchain/ellis-smc
 	build/tests/bootchain/ellis-smc
+	$(CC) -std=gnu11 -O1 -Wall -Wextra -Werror -pthread targets/moto-g-pure/test_ellis_park.c -o build/tests/bootchain/ellis-park
+	build/tests/bootchain/ellis-park
 	$(CC) -std=c11 -Wall -Wextra -Werror targets/moto-g-pure/test_radio_memory.c -o build/tests/bootchain/radio-memory
 	build/tests/bootchain/radio-memory
 	@mkdir -p build/tests/storage

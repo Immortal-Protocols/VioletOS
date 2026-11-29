@@ -341,7 +341,7 @@
       "va": "0x09716000",
       "bits": 12,
       "frames": 1,
-      "rights": "rw"
+      "rights": "r"
     },
     {
       "owner": "supervisor",
@@ -349,7 +349,7 @@
       "va": "0x09717000",
       "bits": 12,
       "frames": 1,
-      "rights": "rw"
+      "rights": "r"
     },
     {
       "owner": "supervisor",
@@ -357,7 +357,7 @@
       "va": "0x09718000",
       "bits": 12,
       "frames": 1,
-      "rights": "rw"
+      "rights": "r"
     },
     {
       "owner": "supervisor",

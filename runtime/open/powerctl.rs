@@ -20,8 +20,8 @@
 //!                PSCI SYSTEM_SUSPEND; the rest bring-up, services/power/README.md);
 //!                `power suspend stop` ends a run; `power suspend auto on|off|force`
 //!                sleeps whenever the screen is off, no lock is held and (but
-//!                for force) no cable is in, once a sleep has come back in this
-//!                boot (developer).
+//!                for force) no cable is in, once 20 sleeps in a row have come
+//!                back in this boot (developer).
 //!   power spm-firmware N  the SPM firmware image the monitor runs (developer).
 //!   power spm-start  start the SPM's firmware as the factory kernel does at
 //!                boot: the image for the DRAM, then its run (developer).

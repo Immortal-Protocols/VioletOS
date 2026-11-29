@@ -19,7 +19,7 @@
 //!   nth most recent sleep.
 //! - EXECUTE POWER_SUSPEND_AUTO|mode: automatic sleeps off, on, or forced
 //!   on the cable (services/power/suspend.rs Auto); on and forced are refused
-//!   until a sleep has come back in this boot.
+//!   until 20 sleeps in a row have come back in this boot (Log::proven).
 //! - EXECUTE POWER_SUSPEND|count with the seconds in arg's low 28 bits and
 //!   the kind in its top four (0 the factory kernel's sleep, 1 PSCI
 //!   SYSTEM_SUSPEND, 2-4 bring-up of the resume path: power.h; 5 the SSPM's
@@ -27,7 +27,7 @@
 //!   0 stops one.
 //! - EXECUTE POWER_SUSPEND_FIRMWARE|index: which SPM firmware the monitor
 //!   runs (the factory kernel's mtk_spm_init does this once at boot).
-use crate::process::suspend::{outcome, sleep_once, Auto, Log, Mode, Outcome, Parts, Record, Run, HOW_SSPM, NO_SLEEP};
+use crate::process::suspend::{outcome, sleep_once, Auto, Log, Mode, Outcome, Parts, Record, Run, CANNOT_SLEEP, HOW_SSPM, NO_SLEEP};
 use crate::protocol::*;
 
 /// The supervisor's life endpoint (supervisor.c grants it to Power in slot 7).
@@ -214,7 +214,7 @@ fn run() -> &'static mut Run {
 /// One sleep now, recorded.
 fn sleep_now(seconds: u32, how: u32, automatic: bool, now_after: impl FnOnce() -> u64) -> Outcome {
     let (outcome, gated) = sleep_once(&mut Board { how, automatic }, seconds);
-    let outcome = outcome.unwrap_or(Outcome { refused: 0x400, ..Outcome::default() });
+    let outcome = outcome.unwrap_or(Outcome { refused: CANNOT_SLEEP, ..Outcome::default() });
     let at = now_after() as u32;
     log().push(Record { seconds, outcome, at, gated });
     outcome
@@ -309,13 +309,13 @@ pub fn page(n: u32) -> Message {
         }
         // The last park of the other cores for a sleep: parked, busy,
         // stuck, lost (power.h ELLIS_PARK_REPLY_*), the unpark's lost, the
-        // cores the kernel started.
+        // cores the kernel started, every core lost so far.
         58 => {
             let (result, w) = platform(GET, SUSPEND_PARKED);
             if result != 0 {
                 return Message::error(OFFLINE);
             }
-            words_message(&w[..6])
+            words_message(&w[..7])
         }
         // The last `spm-start` or `spm-park`: its result and the supervisor's words.
         57 => words_message(&unsafe { *core::ptr::addr_of!(STARTED) }),
@@ -328,9 +328,10 @@ pub fn page(n: u32) -> Message {
             }
             words_message(&w)
         }
-        // The SSPM's mailbox 3 (MCDI's words), ten at a time.
-        61..=67 => {
-            let (result, w) = platform(GET, SUSPEND_MCDI + n - 61);
+        // The SSPM's mailbox 3 (MCDI's words), ten at a time (past the
+        // SPM's registers' pages).
+        128..=134 => {
+            let (result, w) = platform(GET, SUSPEND_MCDI + n - 128);
             if result != 0 {
                 return Message::error(OFFLINE);
             }
@@ -367,8 +368,8 @@ pub fn execute(value: u32, arg: u32, now: u64) -> Message {
             2 => Mode::Force,
             _ => return Message::error(INVALID),
         };
-        // On or forced only once a sleep has come back in this boot.
-        if !auto().set(mode, now, log().resumed > 0) {
+        // On or forced only once 20 sleeps in a row have come back in this boot.
+        if !auto().set(mode, now, log().proven()) {
             return Message::error(DENIED);
         }
         return Message::result(value & 0xff);

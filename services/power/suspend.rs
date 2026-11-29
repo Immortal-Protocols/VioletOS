@@ -10,9 +10,10 @@
 //!   it and given back in reverse after it; a part that would not gate is left
 //!   as it was and not restored, and a refused sleep restores at once.
 //! - What the supervisor's ten words say about a sleep (`outcome`).
-//! - Automatic sleeps: refused until a sleep has come back in this boot, and
-//!   each one ends by Power's next deadline and within MAX_SECONDS, which the
-//!   SoC watchdog covers.
+//! - Automatic sleeps: refused until AUTO_AFTER sleeps in a row have come
+//!   back in this boot (none has a failure between them), and each one ends
+//!   by Power's next deadline and within MAX_SECONDS, which the SoC watchdog
+//!   covers.
 
 /// policy.rs's WAKE_* bits (process.rs checks they are the same); this file
 /// is built alone for the host tests.
@@ -94,10 +95,18 @@ pub const RECORDS: usize = 32;
 pub const REFUSED: u32 = 0x100;
 /// A deadline was due within a second (suspend.h SUSPEND_DEFERRED): no sleep.
 pub const DEFERRED: u32 = REFUSED | 2;
+/// A core the kernel parked for the sleep did not come back, or never
+/// answered the park (suspend.h SUSPEND_LOST): a failure even when the
+/// kernel's core resumed, and the supervisor refuses every later sleep.
+pub const CORES_LOST: u32 = REFUSED | 3;
 /// The PSCI call returned instead of the core resuming at the kernel's entry.
 pub const NOT_RESUMED: u32 = 0x200;
 /// A bring-up request that makes no sleep (the SSPM's commands alone).
 pub const NO_SLEEP: u32 = 0x800;
+/// The board has no sleep to make (Parts::sleep answered None). Bits 0-10
+/// are the kernel's (power.h ELLIS_SLEEP_REPLY_FAILED; bit 10 the counter
+/// went back) and 0x100, 0x200 and 0x800 the ones above.
+pub const CANNOT_SLEEP: u32 = 0x1000;
 /// power.h ELLIS_SLEEP_REPLY_FAILED's bit 9: the core resumed.
 pub const KERNEL_RESUMED: u32 = 1 << 9;
 
@@ -123,6 +132,8 @@ pub struct Log {
     pub failures: u32,
     /// Sleeps that came back.
     pub resumed: u32,
+    /// Sleeps that came back since the last failure.
+    pub streak: u32,
     /// Requests that made no sleep and are no failure: DEFERRED, NO_SLEEP.
     pub skipped: u32,
     pub asleep_ms: u64,
@@ -131,7 +142,7 @@ pub struct Log {
 
 impl Log {
     pub const fn new() -> Self {
-        Self { records: [Record { seconds: 0, outcome: Outcome { refused: 0, slept_ms: 0, r12: 0, raw: 0, key: 0 }, at: 0, gated: 0 }; RECORDS], count: 0, failures: 0, resumed: 0, skipped: 0, asleep_ms: 0, woke_by: [0; 4] }
+        Self { records: [Record { seconds: 0, outcome: Outcome { refused: 0, slept_ms: 0, r12: 0, raw: 0, key: 0 }, at: 0, gated: 0 }; RECORDS], count: 0, failures: 0, resumed: 0, streak: 0, skipped: 0, asleep_ms: 0, woke_by: [0; 4] }
     }
     pub fn push(&mut self, r: Record) {
         self.records[self.count as usize % RECORDS] = r;
@@ -142,13 +153,19 @@ impl Log {
         }
         if r.outcome.refused != 0 {
             self.failures += 1;
+            self.streak = 0;
             return;
         }
         self.resumed += 1;
+        self.streak = self.streak.saturating_add(1);
         self.asleep_ms += u64::from(r.outcome.slept_ms);
         let w = wake_bits(r.outcome.r12) | if r.outcome.key & 1 != 0 { WAKE_KEY } else { 0 };
         let slot = if w & WAKE_KEY != 0 { 1 } else if w & WAKE_NETWORK != 0 { 2 } else if r.outcome.r12 & R12_PCM_TIMER != 0 { 0 } else { 3 };
         self.woke_by[slot] += 1;
+    }
+    /// Enough sleeps in a row have come back for automatic ones (AUTO_AFTER).
+    pub fn proven(&self) -> bool {
+        self.streak >= AUTO_AFTER
     }
     /// The nth most recent sleep (0 the last).
     pub fn recent(&self, n: usize) -> Option<Record> {
@@ -242,6 +259,10 @@ pub enum Mode {
 }
 
 pub const LINGER_MS: u64 = 5_000;
+/// Sleeps in a row that must come back in this boot before automatic sleeps
+/// are accepted: the 20 cycles the bring-up asks of a kernel before sleeps
+/// are made unasked. None has passed on the phone yet.
+pub const AUTO_AFTER: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Auto {
@@ -253,11 +274,11 @@ impl Auto {
     pub const fn new() -> Self {
         Self { mode: Mode::Off, linger_until: 0 }
     }
-    /// `resumed`: a sleep has come back in this boot. Until one has, only
-    /// Off is accepted (false): no sleep has yet come back on the phone, and
-    /// each one that does not costs a watchdog reset.
-    pub fn set(&mut self, mode: Mode, now: u64, resumed: bool) -> bool {
-        if mode != Mode::Off && !resumed {
+    /// `proven`: AUTO_AFTER sleeps in a row have come back in this boot
+    /// (Log::proven). Until then only Off is accepted (false): each sleep
+    /// that does not come back costs a watchdog reset.
+    pub fn set(&mut self, mode: Mode, now: u64, proven: bool) -> bool {
+        if mode != Mode::Off && !proven {
             return false;
         }
         self.mode = mode;
@@ -335,7 +356,7 @@ mod tests {
     fn automatic_sleeps() {
         let mut a = Auto::new();
         assert_eq!(a.due(10_000, true, false, None), None, "off by default");
-        assert!(!a.set(Mode::On, 0, false) && !a.set(Mode::Force, 0, false), "not before a sleep came back");
+        assert!(!a.set(Mode::On, 0, false) && !a.set(Mode::Force, 0, false), "not before the sleeps came back");
         assert_eq!(a.mode, Mode::Off);
         assert!(a.set(Mode::Off, 0, false));
         assert!(a.set(Mode::On, 0, true));

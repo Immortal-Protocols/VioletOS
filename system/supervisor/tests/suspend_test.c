@@ -54,7 +54,7 @@ static struct {
 // The kernel's park: refused (a kernel that cannot park), a core busy in
 // the kernel, a core that does not answer; what each call saw of the SSPM.
 static int park_refused;
-static unsigned park_busy, park_stuck, park_lost, trace_sspm[16], trace_wdt[16];
+static unsigned park_busy, park_stuck, park_silent, park_lost, trace_sspm[16], trace_wdt[16];
 static int ellis_smc(unsigned label, unsigned length, unsigned a, unsigned b, unsigned out[4]) {
   if (kernel.calls < 16)
     trace_label[kernel.calls] = label, trace_a[kernel.calls] = a, trace_sspm[kernel.calls] = sspm_count,
@@ -73,7 +73,7 @@ static int ellis_smc(unsigned label, unsigned length, unsigned a, unsigned b, un
     out[0] = label == ELLIS_POWER_PARK && !park_busy && !park_stuck ? 0xfe : 0;
     out[1] = label == ELLIS_POWER_PARK && (park_busy || park_stuck) ? park_busy | 0x80000000u : 0;
     out[2] = label == ELLIS_POWER_PARK ? park_stuck : 0;
-    out[3] = label == ELLIS_POWER_UNPARK ? park_lost : 0;
+    out[3] = label == ELLIS_POWER_UNPARK ? park_lost : park_silent; // a stuck core that never answered
     return 4;
   }
   // The firmware's run sets the word Linux's is_spm_enabled reads.
@@ -94,7 +94,8 @@ static void fresh(void) {
   memset(&kernel, 0, sizeof kernel), memset(sspm_seen, 0, sizeof sspm_seen);
   memset(spm, 0, sizeof spm), memset(dramc, 0, sizeof dramc), memset(ddrphy, 0, sizeof ddrphy), memset(dram, 0, sizeof dram);
   sspm_count = 0, sspm_answers = true, due_at = 0;
-  park_refused = 0, park_busy = park_stuck = park_lost = 0;
+  park_refused = 0, park_busy = park_stuck = park_silent = park_lost = 0;
+  suspend_lost = 0;
   // As LK leaves it: on, in reset mode, about 15 s.
   wdt[0] = 0x5d, wdt[1] = (15u * 64u) << 5;
 }
@@ -249,10 +250,32 @@ static void the_other_cores_are_parked_around_a_sleep(void) {
   EXPECT(trace_label[2] == ELLIS_POWER_UNPARK && trace_sspm[2] == 2 && (trace_wdt[2] & WDT_ENABLE));
   EXPECT(wdt[0] == (WDT_MODE_KEY | 0x5d) && words[3] == 1u << 9);
   EXPECT(request(2, SUSPEND_PARKED, 0) == SUSPEND_DONE && words[0] == 0xfe && words[4] == 0 && words[5] == 8);
-  // A core that does not come back is told.
+  // A core that does not come back: no sleep that came back, though the
+  // kernel resumed; the watchdog stays on in reset mode at 31 s (the kernel
+  // would wait for that core at its next remote call), and every later
+  // sleep and park is refused without a call.
   fresh();
   park_lost = 0x10;
-  EXPECT(request(3, 5, 0) == SUSPEND_DONE && request(2, SUSPEND_PARKED, 0) == SUSPEND_DONE && words[4] == 0x10);
+  EXPECT(request(3, 5, 0) == SUSPEND_LOST && kernel.calls == 3 && words[3] == 1u << 9);
+  EXPECT(wdt[0] == (WDT_MODE_KEY | 0x55) && wdt[1] == WDT_LENGTH_31S && wdt[2] == WDT_RESTART_KEY);
+  EXPECT(request(2, SUSPEND_PARKED, 0) == SUSPEND_DONE && words[4] == 0x10 && words[6] == 0x10);
+  kernel.calls = 0;
+  EXPECT(request(3, 5, 0) == SUSPEND_REFUSED && request(3, SUSPEND_PARK_PROBE, 0) == SUSPEND_REFUSED);
+  EXPECT(kernel.calls == 0 && wdt[0] == (WDT_MODE_KEY | 0x55));
+  // A core that never answered the park may still turn off: lost too.
+  fresh();
+  park_stuck = park_silent = 0x4;
+  EXPECT(request(3, 5, 0) == SUSPEND_LOST && kernel.calls == 1 && sspm_count == 0 && wdt[0] == (WDT_MODE_KEY | 0x55));
+  EXPECT(request(3, 5, 0) == SUSPEND_REFUSED && kernel.calls == 1);
+  // The probe (park and straight back): the watchdog put back, or left on
+  // when a core is lost.
+  fresh();
+  EXPECT(request(3, SUSPEND_PARK_PROBE, 0) == SUSPEND_DONE && kernel.calls == 2 && trace_label[0] == ELLIS_POWER_PARK);
+  EXPECT(trace_label[1] == ELLIS_POWER_UNPARK && (trace_wdt[1] & WDT_ENABLE) && wdt[0] == (WDT_MODE_KEY | 0x5d));
+  fresh();
+  park_lost = 0x80;
+  EXPECT(request(3, SUSPEND_PARK_PROBE, 0) == SUSPEND_LOST && words[4 + ELLIS_PARK_REPLY_LOST] == 0x80);
+  EXPECT(wdt[0] == (WDT_MODE_KEY | 0x55) && request(3, 5, 0) == SUSPEND_REFUSED && kernel.calls == 2);
   // A kernel that cannot park: refused, the SSPM and the EINT line untouched,
   // the watchdog put back.
   fresh();
