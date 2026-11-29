@@ -32,13 +32,15 @@ The register layout matches MT8183's in Linux's drm/mediatek driver (`mtk_disp_o
 
 The realistic hardware help on this phone is the display engine, not the GPU. [system/compositor/planes.rs](../system/compositor/planes.rs) gives the Open Runtime's surface a layer of its own: OVL0's highest free layer (3 on this phone) reads the surface (physical `0xc6000000`) from the band's last row down, over scanout, and Display stops copying the client's rows into scanout. Display still owns the band (the layer starts below it), turns off at start a layer an earlier Display left on over the surface (the supervisor's restart of every process leaves the engine as it was), and turns the layer off before it draws the lock screen, the passcode pad or a prompt (copying the app's rows back into scanout first, so a prompt shows the app around its box), when a built-in app comes to the front, when the Open Runtime is not in front and when the screen goes off ([the compositor](../system/compositor/README.md#the-hardware-layer-experimental)). The layer copies layer 0's pixel format and reader settings and is opaque.
 
-Measured on the phone (November 28, 2026), twenty presses on Home's Music tile, each a full redraw of Home (`build/moto-package "open-run=@sys bench tap 140 860 20"`, then `"open-run=@sys frames"`):
+Measured on the phone (November 28, 2026, images built from commit f9a3ba4), twenty presses on Home's Music tile, each a full redraw of Home (`build/moto-package "open-run=@sys bench tap 140 860 20"`, then, 14 s later, `"open-run=@sys frames"` and `open-log`):
 
 | | Display copies (default build) | Hardware layer (`VIOLET_DISPLAY_OVERLAY=1`) |
 |---|---|---|
-| Display's composition (`compose_avg_us`, about 1.1 Mpixel each) | 2597 us (max 2615) | 238 us (max 245): only the clean of the surface's rows |
-| A present (`present_avg_us`: the Open Runtime's copy into its surface and Display's composition) | 5108 us (max 5151) | 2941 us (max 2992) |
+| Display's composition (`compose_avg_us`, about 1.1 Mpixel each) | 2576 us (max 2608) | 240 us (max 247): only the clean of the surface's rows |
+| A present (`present_avg_us`: the Open Runtime's copy into its surface and Display's composition) | 5076 us (max 5145) | 2901 us (max 2971) |
 | Compositions over the 8 ms budget | 0 of 20 | 0 of 20 |
+
+The `frames:` lines as logged: default build `present=20 present_avg_us=5076 ... present_max_us=5145 ... compose=20 compose_avg_us=2576 ... compose_max_us=2608`; layer build `present=20 present_avg_us=2901 ... present_max_us=2971 ... compose=20 compose_avg_us=240 ... compose_max_us=247`. Display's own record after each run (`display-status`): `compositions 26 (0 by the layer, no copy), over 8 ms budget 0`, `last 2594 us, worst 2612 us, average 2481 us` (default, counting the start's smaller compositions); `compositions 65 (64 by the layer, no copy), over 8 ms budget 0`, `last 238 us, worst 248 us, average 237 us` (layer). The raw output is kept in `build/hw-phone/` of the worktree it was measured from, not in the repository.
 
 `display-status` on the layer build: `layer on (OVL0 layer 3, rows 32-1600)`, layer 3 `ADDR c6016800 SIZE 062002d0 OFFSET 00200000 PITCH 00000b40 CON 000020ff`, and its reader's status bits change between reads as those of layers 0 and 1 do. What the panel showed was not seen: no one looked at the phone during the run, and USB's screenshot reads the Open Runtime's surface, not the panel. Why it is not the default:
 
