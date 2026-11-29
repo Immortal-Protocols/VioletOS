@@ -178,8 +178,18 @@ capture received 100 WMI beacons and seven HTT beacons across 64 completed
 HTT buffers. Read-only PM6125 observer checks confirmed L8, L16, L17 and
 L23 were enabled at 704, 1800, 1304 and 3200 mV during the successful probe.
 A subsequent 20-channel passive scan received 13 beacons from 11 distinct
-access points. Station association, key negotiation and IP are separate
-acceptance steps still in progress.
+access points. A station trial matched the profile supplied over USB and
+received successful 802.11 authentication and association responses from
+the access point. In later runs, the WPA2 exchange completed, the firmware
+acknowledged both key installs, DHCP issued an IPv4 lease, and the router
+replied to ARP over the WLAN link. The packet test passed twice, including
+an image rebuilt from the checked-in probe using the existing VioletOS
+station parser and hostap supplicant.
+
+The standalone probe exercises the hardware before the seL4 Radio service
+owns it. The daily-boot driver still needs the modem services, WLAN DMA and
+copy engines mapped into Radio, with Settings and the IP service using the
+standard Radio interface. [Fogona WLAN probe](../../spikes/fogona-wlan/README.md)
 
 To stage these files for native radio development, run the extractor against
 the same local RETUS ZIP used for touch. It checks the factory radio image
@@ -201,8 +211,7 @@ Use `fastboot boot build/sel4/fogona-wlan/boot.img` and collect the loader log
 with `fogona-host log`. The last modem line identifies the PAS or GLINK
 stage reached. The loader currently includes PAS and GLINK discovery. The
 later firmware and DMA milestones were measured with standalone, temporary
-probes. A scan with access-point results, association and DHCP are still
-pending.
+probes, including WPA2 and DHCP.
 
 ## Boot slots and handset acceptance
 
