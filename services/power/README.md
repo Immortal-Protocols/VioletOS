@@ -45,7 +45,7 @@ What the CPU does when idle is seL4's idle thread: WFI on CPU 0, at whatever poi
 
 ## Suspend to RAM (the handset)
 
-Bring-up: built and host-tested; on the phone the secure monitor's answers are read and the SSPM answers, but **no sleep has yet come back: each one ends in a watchdog reset** (below). Automatic sleeps are off by default and refused (`power suspend auto on` answers `error`) until a sleep has come back in the same boot, and only `power suspend` from the cable or a system app starts one, so nothing changes for a user.
+Bring-up: built and host-tested; on the phone the secure monitor's answers are read and the SSPM answers, but **no sleep has yet come back: each one ends in a watchdog reset** (below). Automatic sleeps are off by default and refused (`power suspend auto on` answers `error`) until a sleep has come back in the same boot, and only `power suspend` from the cable or a system app starts one, so nothing changes for a user. With more than one core online, as on the handset's eight-core image, the supervisor refuses every sleep and the `sspm` probe before it touches anything (`power suspend` answers `error`); the phone results below are from one-core images.
 
 [targets/moto-g-pure/suspend.rs](../../targets/moto-g-pure/suspend.rs) is Power's side, [suspend.rs](suspend.rs) its decisions (host-tested), [system/supervisor/suspend.h](../../system/supervisor/suspend.h) the supervisor's, and the kernel's power operations ([platform/sel4/board/wifi/power.h](../../platform/sel4/board/wifi/power.h), [kernel/sel4/aarch64/power_invoke.h](../../kernel/sel4/aarch64/power_invoke.h), [monitor.S](../../kernel/sel4/aarch64/monitor.S)) make the secure-monitor calls, behind the same root capability as the Wi-Fi window's.
 

@@ -113,6 +113,13 @@ static unsigned suspend_sspm(const struct suspend_io *io, unsigned cmd) {
 enum { SUSPEND_KEPT = 8, SUSPEND_WINDOW_S = 90 };
 static unsigned long long suspend_slept[SUSPEND_KEPT][2];
 static unsigned suspend_count;
+// The cores the kernel started (seL4_BootInfo numNodes, set in root_main). A
+// sleep powers the cluster down with every shared interrupt disabled, so with
+// other cores online it is refused here, before the watchdog, the SSPM or the
+// EINT controller is touched: telling the SSPM of a suspend with eight cores
+// running hung the phone until the watchdog reset it, although the kernel
+// then refused the sleep itself (power_invoke.h).
+static unsigned suspend_cores = 1;
 
 // A busy-since stamp (the low 32 bits of the counter) as the stall checks at
 // `now` should see it: moved on by the length of every sleep since it, and
@@ -213,6 +220,8 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
   }
   if (op == 3 /* EXECUTE */ && val >= SUSPEND_FIRMWARE && val < SUSPEND_FIRMWARE + ELLIS_SPM_FIRMWARES)
     return ellis_smc(ELLIS_POWER_FIRMWARE, 1, val - SUSPEND_FIRMWARE, 0, words) == 4 ? SUSPEND_DONE : SUSPEND_REFUSED;
+  if (op == 3 && suspend_cores > 1 && (val == SUSPEND_SSPM || (val >= 1 && val <= SUSPEND_MAX_S)))
+    return SUSPEND_REFUSED;
   if (op == 3 && val == SUSPEND_SSPM) {
     words[0] = suspend_sspm(io, SSPM_SPM_SUSPEND);
     words[1] = suspend_sspm(io, SSPM_SPM_RESUME);

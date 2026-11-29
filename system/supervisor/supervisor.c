@@ -2629,6 +2629,9 @@ void root_main(seL4_BootInfo *bi) {
   unsigned faults = 0;
   boot = bi;
   seL4_SetIPCBuffer(bi->ipcBuffer);
+#if defined(VIOLET_MOTO) && VM_AARCH64
+  suspend_cores = (unsigned)bi->numNodes;
+#endif
   for (;;) {
     wire();
 #ifdef VIOLET_MOTO

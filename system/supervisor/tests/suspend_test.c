@@ -196,6 +196,16 @@ static void the_other_requests(void) {
   EXPECT(request(1, 5, 0) == SUSPEND_REFUSED);
 }
 
+static void no_sleep_while_other_cores_are_online(void) {
+  fresh();
+  suspend_cores = 8;
+  EXPECT(request(3, 5, 0) == SUSPEND_REFUSED && request(3, SUSPEND_SSPM, 0) == SUSPEND_REFUSED);
+  EXPECT(kernel.calls == 0 && wdt[0] == 0x5d && sspm_count == 0);
+  EXPECT(request(2, 0x300, 0) == SUSPEND_DONE); // the questions still answer
+  suspend_cores = 1;
+  EXPECT(request(3, 5, 0) == SUSPEND_DONE);
+}
+
 int main(void) {
   every_sleep_is_covered_by_the_watchdog();
   a_sleep_longer_than_the_watchdog_or_an_unknown_one_is_refused();
@@ -204,7 +214,8 @@ int main(void) {
   the_power_key_line_is_unmasked_only_while_asleep();
   the_stall_checks_do_not_count_a_sleep();
   the_other_requests();
+  no_sleep_while_other_cores_are_online();
   if (failures) return 1;
-  puts("supervisor suspend to RAM: 7 tests passed");
+  puts("supervisor suspend to RAM: 8 tests passed");
   return 0;
 }
