@@ -566,8 +566,6 @@ AARCH64_LAYERS = [
     # That the Open Runtime maps no HCI page is read from the sources (tests/integration scenarios/btservice.rs), not probed here.
     ("the Bluetooth service (component 23) answers the Open Runtime",
      "[open] bluetooth: the Bluetooth service (component 23) answers (controller off)"),
-    ("the Bluetooth service seals its bond store with the key Storage derives from the root key (a page the Open Runtime does not map)",
-     "[open] bluetooth: no bond store yet; it is sealed with Storage's key"),
     ("a fault in the Bluetooth service restarts it alone: the request it served gets EIO, the next is answered",
      "[open] bluetooth: a fault in the Bluetooth service (probe) restarted it alone: the request got -5, then answered"),
     ("Storage serves /data to the Open Runtime", "[open] /data: "),
@@ -672,6 +670,10 @@ if polling != (os.environ["AARCH64_USER_TIMER"] == "0"):
     fail("the Open Runtime's timer is not what differences.json says (user timer %s, polling %s)" % (os.environ["AARCH64_USER_TIMER"], polling))
 until("the Sentinel answers", lambda: "[open] shield: mode enforce" in everything(), 30)
 print("AArch64 layer: the Sentinel answers (Violet Shield): ok", file=sys.stderr)
+# Once /data is open, at the Open Runtime's next tick of it (a quarter second apart).
+until("the Bluetooth service has Storage's sealing key for its bond store",
+      lambda: "[open] bluetooth: no bond store yet; it is sealed with Storage's key" in everything(), 10)
+print("AArch64 layer: the Bluetooth service seals its bond store with the key Storage derives from the root key (a page the Open Runtime does not map): ok", file=sys.stderr)
 time.sleep(1)
 start = len(everything())
 open_icon("abi64")
