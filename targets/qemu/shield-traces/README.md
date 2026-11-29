@@ -20,7 +20,20 @@ the cross-app mark the phone used to put on its reads of `/apps/.home`; the repl
 again through today's policy, which no longer does. `tools/shield-trainer/test_traces.rs`
 holds these four to a budget (docs/shield-data.md).
 
-This is a small regression corpus (6 benign processes), not a measurement: no false positive
-in 6 still allows a true rate up to 39% at 95% confidence. Add complete traces from real runs
-(`build/shield/qemu-traces/enforce-last.log` after `make test-shield-enforce`, or
-`companion_sim.py --record`, converted to tab-separated lines) before quoting a rate.
+`benign/` and `attack/` are a small regression corpus (6 benign processes), not a
+measurement: no false positive in 6 still allows a true rate up to 39% at 95% confidence.
+
+`handset/` is a collect.py corpus (manifest, consent, corpus id; the scrubbing key is not
+here) of 111 processes from 43 boots of one Moto G Pure, November 27 and 28, 2026, rebuilt
+from the windows the paired Mac's Violet Agent scored (`shield-verdicts.jsonl`) and scrubbed
+by `collect.py ingest --source handset`; each trace is its process's first 128 KiB of records
+(`collect.py export`). `make shield-train-tiny` trains and calibrates on it, and
+`tools/shield-trainer/test_traces.rs` replays every trace with no warning allowed.
+docs/shield-data.md says how it was made, what it shows and what it cannot.
+
+`handset/` is not in the repository: it is ignored by git and stays on the computer that
+collected it, because it is one person's phone. Where it is absent, the four tests in
+`test_traces.rs` that read it say so and check nothing. `handset/consent.json` is the text
+`collect.py consent` records for a corpus kept on that computer ("Nothing is sent anywhere");
+the coding agent that built the corpus wrote it with `consent --yes`, not the phone's owner.
+

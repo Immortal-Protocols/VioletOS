@@ -32,7 +32,7 @@ const DIR_SECTORS: u32 = 4;
 const FIRST_DATA: u32 = 2 * DIR_SECTORS;
 const ENTRIES: usize = 31;
 const MAGIC: &[u8; 8] = b"VAPPS1\0\0";
-const STAGED: &str = "/apps/.agent-install";
+use super::policy::STAGED;
 /// Programs larger than this are refused (the extent is 12 MiB).
 pub const MAX_PROGRAM: usize = 8 << 20;
 pub const TITLES: &str = "/apps/.home";

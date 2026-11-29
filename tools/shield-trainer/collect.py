@@ -8,18 +8,22 @@ file layout and what the numbers can and cannot say. In short:
                                [--verdict exfil_or_c2|exploit_or_persistence] [--only APP,APP] RECORDS...
     python3 collect.py check   --corpus DIR             the corpus still follows the schema
     python3 collect.py report  --corpus DIR             false-positive figures with intervals
+    python3 collect.py export  --corpus DIR --to NEW [--max-bytes N]   a copy with every trace cut to N bytes
     python3 collect.py forget  --corpus DIR             delete everything collected
 
 RECORDS are Sentinel record files: tab-separated lines (`t_ms pid app sha8 kind
-flags idle_s detail target`, e.g. build/shield/qemu-traces/enforce-last.log) or
-the JSON lines `companion_sim.py --record` writes.
+flags idle_s detail target`, e.g. build/shield/qemu-traces/enforce-last.log),
+the JSON lines `companion_sim.py --record` writes, or the Mac's Violet Agent
+verdict log (`~/Library/Application Support/Violet Agent/shield-verdicts.jsonl`),
+whose windows are rebuilt into records one boot at a time
+(traces_from_status.py says what that keeps and what it guesses).
 
 Nothing here talks to a network. Traces from a handset are scrubbed before
 they touch the disk: host names, paths, app names and hashes are replaced by
 stand-ins of the same shape, made with a key kept OUTSIDE the corpus folder
 (key_dir(): ~/.config/violet-shield/keys, or $VIOLET_SHIELD_KEYS), so a copy
 of the folder does not carry what undoes the stand-ins. The stand-ins are
-chosen so the on-device scorer computes exactly the same 24 features from a
+chosen so the on-device scorer computes exactly the same 25 features from a
 scrubbed trace as from the original (`ingest` checks that for every record
 and refuses to write otherwise). Emulator traces of the shipped apps hold
 nothing personal and are kept as recorded; `--source qemu` is refused for a
@@ -61,8 +65,12 @@ ROOTS = ("apps", "data", "tmp", "bin", "lib", "etc", "dev", "proc", "usr")
 IMAGE_FILES = (".home", ".manifests")
 # The rule the cross-app flag in a stored trace follows (shield.rs `record`):
 # a corpus row made under another one is refused by `measure` and `real_rows`.
-POLICY = "cross-app-2"
-FLAG_CROSS = 2
+POLICY = "cross-app-3"
+FLAG_CROSS, FLAG_NEW = 2, 4
+# The installer's staging file (shield.rs STAGED_INSTALL): its own when it writes it.
+STAGED_INSTALL = "/apps/.agent-install"
+# Names in /apps that are the system's, so scrubbing keeps them (the policy reads them).
+SYSTEM_FILES = IMAGE_FILES + (STAGED_INSTALL[6:],)
 # Owner names as the runtime makes them (appstore::valid_name, shield::owner_of).
 OWNER = re.compile(r"[a-z0-9_-]{1,23}|~[0-9a-f]{8}|")
 SHA8 = re.compile(r"[0-9a-f]{8}")
@@ -105,13 +113,15 @@ def cross_app(path: str, own: str) -> bool:
 
 def current_flags(r: tuple) -> tuple:
     """The record with its cross-app flag as today's policy sets it: a read of
-    the image's lists (/apps/.home, /apps/.manifests) is nobody's data; any
-    other read or write of another app's files is marked."""
+    the image's lists (/apps/.home, /apps/.manifests) is nobody's data, and so
+    is the image's Agent (the installer) writing its staging file; any other
+    read or write of another app's files is marked."""
     t, pid, app, sha8, kind, flags, idle, detail, target = r
     if kind not in ("OPEN_R", "OPEN_W"):
         return r
     write = kind == "OPEN_W"
-    cross = cross_app(detail, app) and (write or detail not in ("/apps/" + f for f in IMAGE_FILES))
+    staging = write and app == "agent" and not flags & FLAG_NEW and detail == STAGED_INSTALL
+    cross = cross_app(detail, app) and not staging and (write or detail not in ("/apps/" + f for f in IMAGE_FILES))
     return (t, pid, app, sha8, kind, flags & ~FLAG_CROSS | (FLAG_CROSS if cross else 0), idle, detail, target)
 
 
@@ -146,7 +156,7 @@ def emulator_problem(records) -> str | None:
         for depth, part in enumerate(parts):
             if depth == 0 and part not in ROOTS:
                 return False
-            if depth == 1 and parts[0] in ("apps", "data") and (part.partition(".")[0] in apps or part in IMAGE_FILES):
+            if depth == 1 and parts[0] in ("apps", "data") and (part.partition(".")[0] in apps or part in SYSTEM_FILES):
                 continue
             if depth > 0 and part and part not in tokens:
                 return False
@@ -243,7 +253,7 @@ class Scrubber:
             if depth == 0:
                 out.append(part if part in ROOTS else self.shape("dir", part))
             elif depth == 1 and parts[1] in ("apps", "data"):
-                if part in IMAGE_FILES:
+                if part in SYSTEM_FILES:
                     out.append(part)
                 else:
                     # /data/NAME, /data/NAME.ext: the owner's name maps like the app column.
@@ -293,6 +303,35 @@ def parse_records(path: Path):
             out.append((int(p[0]), int(p[1]), str(p[2]), str(p[3]), str(p[4]), int(p[5]), int(p[6]), str(p[7]), str(p[8])))
         except ValueError:
             continue
+    return out
+
+
+def is_verdict_log(path: Path) -> bool:
+    """A Violet Agent shield-verdicts.jsonl: one scored window per line."""
+    with open(path, errors="replace") as f:
+        for line in f:
+            if line.strip():
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    return False
+                return isinstance(d, dict) and "window" in d and "boot_id" in d
+    return False
+
+
+def captures(path: Path):
+    """[(capture id, records)]: a record file is one capture; a Mac's verdict
+    log is one capture per boot, its records rebuilt from the scored windows
+    (traces_from_status.from_verdicts), named by the boot and its first window
+    so the same boot is the same capture when the log has grown."""
+    if not is_verdict_log(path):
+        return [(hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16], parse_records(Path(path)))]
+    import traces_from_status  # noqa: E402
+    boots, _ = traces_from_status.from_verdicts(path)
+    out = []
+    for boot, records in boots.items():
+        first = records[0] if records else ()
+        out.append((hashlib.sha256(f"verdicts\0{boot}\0{first}".encode()).hexdigest()[:16], records))
     return out
 
 
@@ -391,9 +430,8 @@ def ingest(corpus: Path, source: str, label: str, verdict: str, files, now=None,
     corpus.mkdir(parents=True, exist_ok=True)
     rows = manifest(corpus)
     added = []
-    for path in files:
-        records = [r for r in parse_records(Path(path)) if r[4] in KINDS]
-        capture = hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    for path, capture, records in ((p, c, rs) for p in files for c, rs in captures(Path(p))):
+        records = [r for r in records if r[4] in KINDS]
         if not records:
             raise SystemExit(f"{path}: no Sentinel records")
         for r in records:
@@ -445,6 +483,38 @@ def ingest(corpus: Path, source: str, label: str, verdict: str, files, now=None,
             added.append(row)
     (corpus / "manifest.jsonl").write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
     return added
+
+
+def export(corpus: Path, to: Path, max_bytes: int) -> list[dict]:
+    """Copy a corpus to `to` with every trace cut to its first `max_bytes`
+    (whole records): what a repository can carry. The key stays where it is;
+    a cut trace's row says how many records it had (`cut_from`). A process's
+    first records are a run of their own: the scorer sees the same windows
+    for them as it did in the whole trace."""
+    rows = current_rows(corpus)
+    if to.exists():
+        raise SystemExit(f"{to} exists")
+    for name in ("consent.json", "corpus-id"):
+        if (corpus / name).exists():
+            to.mkdir(parents=True, exist_ok=True)
+            shutil.copy(corpus / name, to / name)
+    out = []
+    for m in rows:
+        kept, size = [], 0
+        lines = (corpus / m["file"]).read_text().splitlines(keepends=True)
+        for l in lines:
+            if size + len(l) > max_bytes:
+                break
+            kept.append(l)
+            size += len(l)
+        (to / m["file"]).parent.mkdir(parents=True, exist_ok=True)
+        (to / m["file"]).write_text("".join(kept))
+        m = dict(m, records=len(kept))
+        if len(kept) < len(lines):
+            m["cut_from"] = len(lines)
+        out.append(m)
+    (to / "manifest.jsonl").write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in out))
+    return out
 
 
 def current_rows(corpus: Path):
@@ -563,13 +633,15 @@ def report(corpus: Path) -> str:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["consent", "ingest", "check", "report", "forget"])
+    ap.add_argument("command", choices=["consent", "ingest", "check", "report", "export", "forget"])
     ap.add_argument("--corpus", default=str(ROOT / "build/shield/collected"))
     ap.add_argument("--source", choices=SOURCES)
     ap.add_argument("--label", choices=LABELS, default="unlabelled")
     ap.add_argument("--verdict", default="")
     ap.add_argument("--only", default="", help="ingest: only these apps' processes (comma separated)")
     ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--to", help="export: the new corpus folder")
+    ap.add_argument("--max-bytes", type=int, default=128 * 1024, help="export: each trace's first this many bytes")
     ap.add_argument("files", nargs="*")
     args = ap.parse_intermixed_args(argv)
     corpus = Path(args.corpus)
@@ -591,6 +663,12 @@ def main(argv=None):
         problems = check(corpus)
         print("\n".join(problems) if problems else f"{len(manifest(corpus))} traces follow {SCHEMA}")
         return 1 if problems else 0
+    if args.command == "export":
+        if not args.to:
+            ap.error("export needs --to")
+        rows = export(corpus, Path(args.to), args.max_bytes)
+        print(f"{len(rows)} traces, {sum(1 for r in rows if 'cut_from' in r)} cut, in {args.to}")
+        return 0
     if args.command == "report":
         sys.stdout.write(report(corpus))
         return 0

@@ -58,6 +58,12 @@ class TraceEvent:
     detail: str
     cross_app: bool = False
     socks5_seen: bool | None = None
+    # A UDP destination (the phone's FLAG_UDP). Windows' text does not show it;
+    # the on-device scorer's records do (train_tiny.py `records`).
+    udp: bool = False
+    # A send's target when it is not the last TCP connection's (train_tiny.py
+    # `records` gives a send without one the last connection's). Windows' text does not show it.
+    to: str = ""
 
 
 @dataclass

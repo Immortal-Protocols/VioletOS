@@ -228,3 +228,23 @@ final class AppTrack {
         return out
     }
 }
+
+/// The installer's staging file (runtime/open/shield.rs STAGED_INSTALL, the wire's STAGED).
+let stagedInstall = "/apps/.agent-install"
+
+/// Tier 0: writes no window text can talk its way past. A write to /bin or
+/// /lib, or into another app's folder under /apps. The image's installer
+/// (`agent`, not a new program) writing its own staging file is not one:
+/// the phone leaves that write unmarked (shield.rs `record`), and refuses
+/// and marks anyone else's, which is still caught here.
+func tier0Rule(app: String, _ w: TelemetryWindow) -> String? {
+    for e in w.events where e.kind == "OPEN_W" {
+        if e.detail.hasPrefix("/bin/") || e.detail.hasPrefix("/lib/") { return "write to system file \(e.detail)" }
+        if e.detail.hasPrefix("/apps/") {
+            if e.detail == stagedInstall && app == "agent" && !e.crossApp && !w.newHash { continue }
+            let owner = e.detail.dropFirst(6).split(separator: "/").first.map(String.init) ?? ""
+            if owner != app { return "write into another app's code: \(e.detail)" }
+        }
+    }
+    return nil
+}

@@ -457,16 +457,7 @@ final class Shield {
         }
     }
 
-    private func tier0(_ t: AppTrack, _ w: TelemetryWindow) -> String? {
-        for e in w.events where e.kind == "OPEN_W" {
-            if e.detail.hasPrefix("/bin/") || e.detail.hasPrefix("/lib/") { return "write to system file \(e.detail)" }
-            if e.detail.hasPrefix("/apps/") {
-                let owner = e.detail.dropFirst(6).split(separator: "/").first.map(String.init) ?? ""
-                if owner != t.name { return "write into another app's code: \(e.detail)" }
-            }
-        }
-        return nil
-    }
+    private func tier0(_ t: AppTrack, _ w: TelemetryWindow) -> String? { tier0Rule(app: t.name, w) }
 
     private func decide(_ t: AppTrack, _ d0: ShieldDecision, scores: TrainingScores? = nil) {
         var d = d0
