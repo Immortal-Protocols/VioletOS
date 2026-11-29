@@ -617,7 +617,8 @@ impl Mount {
     /// answer goes into `win`.
     fn apps_tag(&mut self, op: u32, data: &[u8], win: &mut [u8]) {
         let fail = |win: &mut [u8], e: i32| proto::reply(win, e, 0, 0, 0, false);
-        if !self.vfs.ready() || data.len() < proto::APPS_DATA {
+        // The digest alone (a seal, an untagged copy) or with its tag.
+        if !self.vfs.ready() || (data.len() != proto::APPS_DATA && data.len() != proto::APPS_DATA + 32) {
             return fail(win, if self.vfs.ready() { proto::EINVAL } else { proto::ENODEV });
         }
         let generation = proto::le32(data, 0);
