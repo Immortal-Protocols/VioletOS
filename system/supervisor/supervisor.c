@@ -609,7 +609,7 @@ static unsigned uploaded, upload_size, upload_crc;
 // The composed catalog Storage commits (two sections, read-only in Storage
 // at 0x0d100000), and the USB trial's copy of a candidate package, which must
 // outlive a group teardown: in the device section after the installed
-// catalog's 1.25 MiB, below the loader's bank word at its last word.
+// catalog's 1.4375 MiB, below the loader's bank word at its last word.
 static seL4_CPtr catalog_candidate_frame[2];
 static unsigned char *usb_scratch;
 static const struct package *factory_usb;
@@ -627,10 +627,10 @@ extern bool volume_commit(const void *data, unsigned length, unsigned active);
 extern bool volume_reject(unsigned active);
 static unsigned volume_bank;
 // The largest catalog this supervisor boots or composes: 1 MiB on QEMU (its
-// staged and installed windows are single 1 MiB frames), 1.25 MiB on the
+// staged and installed windows are single 1 MiB frames), 1.4375 MiB on the
 // handset (image/packages/package_format.py HANDSET_LIMIT, catalog_volume.rs).
 #ifdef VIOLET_MOTO
-enum { CATALOG_LIMIT = 0x140000 };
+enum { CATALOG_LIMIT = 0x170000 };
 #else
 enum { CATALOG_LIMIT = 1 << 20 };
 #endif

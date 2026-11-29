@@ -192,7 +192,7 @@ if variant=="moto":
     assert hashlib.sha256(stock).hexdigest()=="36adc5df15662da6140e14b81dbd2de4b0701164c2198f99608bee710d4dac0a"
     # The bootloader loads the ramdisk; VioletOS's loader copies it to the open apps' window.
     image=rebuild_v2(stock,(out/"initfs.cpio").read_bytes(),kernel=z)
-    # The storage marker, volume, boot history and catalog banks (1.25 MiB of
+    # The storage marker, volume, boot history and catalog banks (1.4375 MiB of
     # catalog each) after it, as the AArch64 build lays them out too.
     from phone_image import handset_storage
     import package_format

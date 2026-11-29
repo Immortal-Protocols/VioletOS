@@ -445,8 +445,8 @@ pub struct PackageDisk { disk: Disk, pub sectors: usize }
 #[cfg(package_catalog)]
 impl PackageDisk {
     const HEADER: u32 = volume::MARKER + volume::SECTORS as u32 + 4;
-    /// Two banks of system/package-manager/catalog_volume.rs BANK (1 + 2560) sectors.
-    const COUNT: usize = 2 * (1 + 0x140000 / 512);
+    /// Two banks of system/package-manager/catalog_volume.rs BANK (1 + 2944) sectors.
+    const COUNT: usize = 2 * (1 + 0x170000 / 512);
     pub fn open() -> Option<Self> {
         let disk = Disk::open_checked().ok()?;
         let h = read_card(17, Self::HEADER).ok()?;

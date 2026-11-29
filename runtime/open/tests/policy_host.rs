@@ -48,8 +48,8 @@ fn manifests_parse_and_never_widen() {
     let p = image("caps: root net everything # mic\ncapz: camera\ncaps mic\nnet\n");
     assert_eq!(p.caps, Cap::Net.bit());
     // Privileged powers and shared files count only from the image.
-    let p = installed("caps: net system wifi-admin mic hci\ndata: agent networks\n");
-    assert_eq!(p.caps, Cap::Net.bit() | Cap::Mic.bit() | Cap::Hci.bit());
+    let p = installed("caps: net system wifi-admin mic hci bluetooth\ndata: agent networks\n");
+    assert_eq!(p.caps, Cap::Net.bit() | Cap::Mic.bit() | Cap::Bluetooth.bit());
     assert!(p.shared.is_empty());
     assert_eq!(Profile::parse("caps: net system\ndata: x", Origin::Other), Profile::minimal(Origin::Other));
     // Shared names are names directly in /data, never hidden ones or paths.
@@ -63,8 +63,8 @@ fn manifests_parse_and_never_widen() {
 
 #[test]
 fn cap_bits_match_the_trusted_ui() {
-    // sysui.rs Cap: NET 1<<0, MIC 1<<2, CAMERA 1<<4, HCI 1<<5.
-    assert_eq!((Cap::Net.bit(), Cap::Mic.bit(), Cap::Camera.bit(), Cap::Hci.bit()), (1, 4, 16, 32));
+    // sysui.rs Cap: NET 1<<0, MIC 1<<2, BLUETOOTH 1<<3, CAMERA 1<<4, HCI 1<<5.
+    assert_eq!((Cap::Net.bit(), Cap::Mic.bit(), Cap::Bluetooth.bit(), Cap::Camera.bit(), Cap::Hci.bit()), (1, 4, 8, 16, 32));
     let all: u8 = CAPS.iter().map(|(c, _)| c.bit()).fold(0, |a, b| { assert_eq!(a & b, 0); a | b });
     assert_eq!(all & PRIVILEGED, PRIVILEGED);
 }
@@ -93,11 +93,13 @@ fn decisions_by_origin() {
     assert_eq!(ask(&home, &g, "home", Cap::Net), Decision::Allow);
     assert_eq!(ask(&home, &g, "home", Cap::System), Decision::Allow);
     assert_eq!(ask(&home, &g, "home", Cap::Mic), Decision::Deny);
-    let app = installed("caps: net mic camera hci audio-out");
-    // Bluetooth too: raw HCI can scan for and track nearby devices.
-    for c in [Cap::Net, Cap::Mic, Cap::Camera, Cap::Hci] {
+    let app = installed("caps: net mic camera bluetooth hci audio-out");
+    // Bluetooth too: scanning can find and track nearby devices.
+    for c in [Cap::Net, Cap::Mic, Cap::Camera, Cap::Bluetooth] {
         assert_eq!(ask(&app, &g, "scorer", c), Decision::Ask, "{:?}", c);
     }
+    // Raw HCI is the image's apps' alone: it could pair, read and spoof any link.
+    assert_eq!(ask(&app, &g, "scorer", Cap::Hci), Decision::Deny);
     assert_eq!(ask(&image("caps: hci"), &g, "bitchat", Cap::Hci), Decision::Allow);
     assert_eq!(ask(&app, &g, "scorer", Cap::AudioOut), Decision::Allow);
     assert_eq!(ask(&app, &g, "scorer", Cap::WifiAdmin), Decision::Deny);
@@ -124,10 +126,12 @@ fn consent_answers_are_kept_per_app() {
     assert_eq!(ask(&installed("caps: mic"), &g, "scorer", Cap::Net), Decision::Deny);
     g.record("scorer", Cap::System, true);
     g.record("scorer", Cap::Hci, true);
+    g.record("scorer", Cap::Bluetooth, true);
     let back = Grants::parse(&g.format());
     assert_eq!(back, g);
     assert_eq!(back.answer("scorer", Cap::System), None);
-    assert_eq!(back.answer("scorer", Cap::Hci), Some(true));
+    assert_eq!(back.answer("scorer", Cap::Hci), None);
+    assert_eq!(back.answer("scorer", Cap::Bluetooth), Some(true));
     // Changing an answer.
     g.record("scorer", Cap::Mic, true);
     assert_eq!(g.answer("scorer", Cap::Mic), Some(true));
@@ -200,6 +204,7 @@ fn devices_and_commands() {
     assert_eq!(device_cap("/dev/violet/mic"), Ok(Some(Cap::Mic)));
     assert_eq!(device_cap("/dev/violet/camera"), Ok(Some(Cap::Camera)));
     assert_eq!(device_cap("/dev/violet/hci"), Ok(Some(Cap::Hci)));
+    assert_eq!(device_cap("/dev/violet/bluetooth"), Ok(Some(Cap::Bluetooth)));
     assert_eq!(device_cap("/dev/violet/mic2"), Err(()));
     assert_eq!(device_cap("/dev/null"), Ok(None));
     assert_eq!(device_cap("/data/mic"), Ok(None));

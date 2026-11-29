@@ -75,6 +75,7 @@ pub fn tick(rt: &mut Runtime) {
     let s = service();
     let mut e = OrEdge { fs: &mut rt.fs, entropy: &mut rt.entropy };
     s.poll(&mut e, now_ms());
+    usb_log();
     if s.host.keys.is_empty() && s.host.motion.is_empty() {
         return;
     }
@@ -85,6 +86,38 @@ pub fn tick(rt: &mut Runtime) {
     if let Some(f) = bluetooth::recipient(rt.focused, super::trusted_ui::covers(), rt.foreground) {
         for ev in bluetooth::input_events(&keys, &motion, sys::now_ns() / 1000) {
             rt.event(f, ev);
+        }
+    }
+}
+
+// ---- the developer's client over USB ("@sys bt LINE") ----
+
+static mut USB: Option<u8> = None;
+/// A line from the Mac (sysui.rs lets only USB give `bt`): a system client
+/// of its own, opened on first use; what it hears is logged (`usb_log`).
+pub fn usb(line: &str) -> bool {
+    let c = match unsafe { USB } {
+        Some(c) => c,
+        None => match open(true) {
+            Some(c) => {
+                unsafe { USB = Some(c) };
+                c
+            }
+            None => return false,
+        },
+    };
+    if line == "close" {
+        close(c);
+        unsafe { USB = None };
+        return true;
+    }
+    write(c, line.as_bytes());
+    true
+}
+fn usb_log() {
+    if let Some(c) = unsafe { USB } {
+        while let Some(l) = service().host.take(c) {
+            crate::log!("bt-usb: {}", l);
         }
     }
 }

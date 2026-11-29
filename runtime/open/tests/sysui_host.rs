@@ -479,16 +479,17 @@ fn sys_command_table() {
 
 #[test]
 fn capability_names() {
-    for (n, c) in [("mic", Cap::MIC), ("camera", Cap::CAMERA), ("bluetooth", Cap::HCI), ("net", Cap::NET)] {
+    for (n, c) in [("mic", Cap::MIC), ("camera", Cap::CAMERA), ("bluetooth", Cap::BLUETOOTH), ("net", Cap::NET)] {
         assert_eq!(Cap::named(n), Some(c));
         assert!(c.words().is_some());
     }
     assert_eq!(Cap::named("root"), None);
-    // Only policy.rs's CONSENT capabilities (net 0, mic 2, camera 4, hci 5)
-    // are ever prompted for: for audio out (1), wifi-admin (6), system (7) or
-    // the old "mic-background" (3) policy decides from the manifest alone, so a
-    // user's DENY there would be shown but not enforced.
-    for bit in [1u32, 3, 6, 7] {
+    // Only policy.rs's CONSENT capabilities (net 0, mic 2, bluetooth 3,
+    // camera 4) are ever prompted for: for audio out (1), raw HCI (5, the
+    // image's apps only), wifi-admin (6) or system (7) policy decides from
+    // the manifest alone, so a user's DENY there would be shown but not
+    // enforced. The pairing prompt (8) is the Bluetooth host's, never an app's.
+    for bit in [1u32, 5, 6, 7, 8] {
         assert_eq!(Cap(1 << bit).words(), None, "bit {bit}");
         let mut c = Consent::default();
         assert_eq!(c.request(7, "app", Cap(1 << bit), true, false), Decision::Deny);
@@ -496,8 +497,8 @@ fn capability_names() {
     }
     assert_eq!(Cap::named("mic-background"), None);
     // policy.rs's CONSENT, as the bits a prompt may ask (kept in step by hand: policy_host.rs checks policy's side).
-    let consent: u32 = [Cap::NET, Cap::MIC, Cap::CAMERA, Cap::HCI].iter().map(|c| c.0).sum();
-    assert_eq!(consent, 1 | 1 << 2 | 1 << 4 | 1 << 5);
+    let consent: u32 = [Cap::NET, Cap::MIC, Cap::BLUETOOTH, Cap::CAMERA].iter().map(|c| c.0).sum();
+    assert_eq!(consent, 1 | 1 << 2 | 1 << 3 | 1 << 4);
 }
 
 /// Review finding: a prompt raised and answered between two passes of the

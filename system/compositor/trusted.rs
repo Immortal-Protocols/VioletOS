@@ -49,8 +49,6 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
         CAP_MIC => "USE THE MICROPHONE",
         CAP_CAMERA => "USE THE CAMERA",
         CAP_BLUETOOTH => "USE BLUETOOTH",
-        CAP_HCI => "USE BLUETOOTH",
-        CAP_PAIR => "PAIR",
         _ => return None,
     })
 }
@@ -783,7 +781,8 @@ impl Ui {
     /// while the phone is locked or the passcode pad is up, for a
     /// capability no prompt asks for, and while another app's is up.
     pub fn ask(&mut self, a: Ask) -> bool {
-        if self.pass.locked || self.pass.step.is_some() || cap_words(a.cap).is_none() || a.pid == 0 {
+        let known = cap_words(a.cap).is_some() || a.cap == CAP_PAIR;
+        if self.pass.locked || self.pass.step.is_some() || !known || a.pid == 0 {
             return false;
         }
         match &self.prompt {

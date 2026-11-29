@@ -1282,6 +1282,12 @@ impl Runtime {
                     _ => String::from("error usage: gesture X1 Y1 X2 Y2 MS\n"),
                 }
             }
+            // A line for the Bluetooth host from the Mac's USB client; its
+            // answers go to the open log as "bt-usb: ..." (btlink.rs).
+            Some("bt") => {
+                let rest = line.trim_start().strip_prefix("bt").unwrap_or("").trim();
+                String::from(if super::btlink::usb(rest) { "ok\n" } else { "error not ready\n" })
+            }
             Some("bench") => {
                 let verb = words.next();
                 let (drag, release) = (verb == Some("drag"), verb == Some("press"));
