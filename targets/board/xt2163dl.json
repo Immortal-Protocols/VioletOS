@@ -272,6 +272,14 @@
       "rights": "rw"
     },
     {
+      "owner": "power",
+      "pa": "0x1000c000",
+      "va": "0x09001000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
       "owner": "supervisor",
       "pa": "0x1000c000",
       "va": "0x0970d000",
@@ -286,6 +294,14 @@
       "bits": 12,
       "frames": 1,
       "rights": "r"
+    },
+    {
+      "owner": "power",
+      "pa": "0x10200000",
+      "va": "0x09002000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
     },
     {
       "owner": "context",
@@ -317,6 +333,14 @@
       "va": "0x09020000",
       "bits": 12,
       "frames": 6,
+      "rights": "rw"
+    },
+    {
+      "owner": "power",
+      "pa": "0x11c50000",
+      "va": "0x09003000",
+      "bits": 12,
+      "frames": 1,
       "rights": "rw"
     },
     {

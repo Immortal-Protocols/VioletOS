@@ -70,10 +70,20 @@ fn wake_locks_and_governors() {
     // services/power/process.rs `lock` answers it (LockError::reply).
     let served = service.clone();
     serve_through_runtime(move |m: Message| {
+        let now = clock::now_ns() / 1_000_000;
+        // The governor's mode, as services/power/process.rs answers POWER_DVFS.
+        if (m.op, m.key) == (EXECUTE, POWER) && m.value & !0xff == POWER_DVFS {
+            let (manager, board) = &mut *served.borrow_mut();
+            let mode = match m.value & 0xff {
+                0 => power::DvfsMode::Auto,
+                1 => power::DvfsMode::Off,
+                n => power::DvfsMode::Pinned((n & 0xf) as usize),
+            };
+            return if manager.set_dvfs(board, mode, now) { Message::result(manager.dvfs.current as u32) } else { Message::error(INVALID) };
+        }
         if (m.op, m.key) != (EXECUTE, POWER) || m.value & !0xff != POWER_LOCK {
             return Message::error(DENIED);
         }
-        let now = clock::now_ns() / 1_000_000;
         let (manager, board) = &mut *served.borrow_mut();
         let owner = power::APP_OWNER.saturating_add(m.arg);
         let (action, kind) = ((m.value >> 4) & 0xf, (m.value & 0xf) as u8);
@@ -136,6 +146,17 @@ fn wake_locks_and_governors() {
     let s = tick(&mut w, 2000);
     assert_eq!((s.opp, s.uv), (3, 950_000), "full load");
     assert_eq!((hw.borrow().khz, hw.borrow().uv), (2_000_000, 950_000), "the board is where Power says");
+
+    // ---- the governor's mode: only the cable or a system app may set it ----
+    assert_eq!(w.app(app).sys("power dvfs 1"), "error not allowed");
+    assert_eq!(w.app(app).sys("power hw"), "error not allowed", "the raw hardware too");
+    let home = w.open_app("home");
+    assert_eq!(w.app(home).sys("power dvfs 1"), "ok opp=1", "Home has the system capability");
+    hw.borrow_mut().load = Some(100);
+    assert_eq!(tick(&mut w, 1000).opp, 1, "pinned, whatever the load");
+    assert_eq!(w.app(home).sys("power dvfs 9"), "error", "no such point");
+    assert_eq!(w.app(home).sys("power dvfs auto"), "ok opp=3");
+    w.front(Some(app));
 
     // ---- heat caps it at once and lets go slowly ----
     hw.borrow_mut().temperature = Some(Reading::Ok(40_000));

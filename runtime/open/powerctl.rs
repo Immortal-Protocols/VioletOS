@@ -9,6 +9,9 @@
 //!   wakelock 0   release it.
 //!   wakelocks    who holds locks now and each holder's totals.
 //!   power        the thermal level, operating point and battery estimate.
+//!   power hw [n] the board's power hardware as raw words (bring-up).
+//!   power dvfs auto|off|N  the frequency governor by the load, off (the
+//!                board's boot point) or held at point N (developer).
 //!
 //! The accounting lives in the Power service (services/power/policy.rs),
 //! which knows an app by its pid; the log says which program that was when
@@ -145,6 +148,59 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
                 word(&r, 5) as i32, word(&r, 4), word(&r, 3),
                 (r.arg & POWER_INFO_SCREEN_OFF == 0) as u32, (r.arg & POWER_INFO_SLEEP_DEFERRED != 0) as u32
             )
+        }
+        (Some("power"), Some("dvfs"), Some(mode)) => {
+            // The frequency governor: by the load, off (the boot point), or one point.
+            let code = match mode {
+                "auto" => Some(0),
+                "off" => Some(1),
+                n => n.parse::<u32>().ok().filter(|&n| n < 16).map(|n| 0x10 | n),
+            };
+            let Some(code) = code else { return String::from("error\n") };
+            let r = request_with(EXECUTE, POWER, POWER_DVFS | code, 0);
+            if r.op == OK { alloc::format!("ok opp={}\n", r.value) } else { String::from("error\n") }
+        }
+        (Some("power"), Some("hw"), Some(n)) => {
+            use core::fmt::Write;
+            // One page, which may act (the board's bring-up experiments).
+            let Ok(page) = n.parse::<u32>() else { return String::from("error\n") };
+            let r = request_with(GET, POWER, POWER_HW | (page & 0xff), 0);
+            if r.op != OK {
+                return String::from("error\n");
+            }
+            let mut out = String::new();
+            let _ = write!(out, "hw{} {:08x} {:08x}", page, r.value, r.arg);
+            for i in 0..8 {
+                let _ = write!(out, " {:08x}", word(&r, i));
+            }
+            for t in r.tail.chunks_exact(4) {
+                let _ = write!(out, " {:08x}", u32::from_le_bytes([t[0], t[1], t[2], t[3]]));
+            }
+            out.push('\n');
+            out
+        }
+        (Some("power"), Some("hw"), None) => {
+            use core::fmt::Write;
+            // The board's power hardware, raw (POWER_HW), a line a page.
+            let mut out = String::new();
+            for page in 0..7 {
+                let r = request_with(GET, POWER, POWER_HW | page, 0);
+                if r.op != OK {
+                    break;
+                }
+                let _ = write!(out, "hw{} {:08x} {:08x}", page, r.value, r.arg);
+                for i in 0..8 {
+                    let _ = write!(out, " {:08x}", word(&r, i));
+                }
+                for t in r.tail.chunks_exact(4) {
+                    let _ = write!(out, " {:08x}", u32::from_le_bytes([t[0], t[1], t[2], t[3]]));
+                }
+                out.push('\n');
+            }
+            if out.is_empty() {
+                out += "none\n";
+            }
+            out
         }
         _ => String::from("error\n"),
     }

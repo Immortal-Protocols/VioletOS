@@ -105,6 +105,12 @@ pub const POWER_MILLIVOLTS: u32 = 1 << 31;
 pub const POWER_INFO: u32 = 0x100;
 pub const POWER_LOCKS: u32 = 0x200;
 pub const POWER_LOCK: u32 = 0x300;
+// GET POWER_HW|page: twelve words of the board's power hardware (value, arg,
+// data, tail), for `power hw` in /dev/violet/sys; EMPTY past the last page.
+pub const POWER_HW: u32 = 0x400;
+// EXECUTE POWER_DVFS|mode: the frequency governor by the load (0), off (1,
+// back to the board's boot point) or pinned at point n (0x10|n).
+pub const POWER_DVFS: u32 = 0x500;
 pub const POWER_INFO_SENSOR: u32 = 1;
 pub const POWER_INFO_SENSOR_FAILED: u32 = 2;
 pub const POWER_INFO_DVFS: u32 = 4;

@@ -1203,6 +1203,9 @@ static void camera_frames(void) {
 #endif
   }
 }
+#ifdef VIOLET_MOTO
+#include "loadmeter.h"
+#endif
 static void wire(void) {
   build_group();
 #ifdef CONFIG_KERNEL_MCS
@@ -1509,6 +1512,8 @@ static void wire(void) {
     unsigned va = 0x09200000 + (id - RADIO) * PAGE;
     map_shared(frame, &procs[id].task, va, seL4_AllRights);
     map_shared(frame, &procs[USB_DIAG].task, va, seL4_CanRead);
+    // The load meter writes its counters at the end of Power's (loadmeter.h).
+    if (id == POWER) lm_power_page = frame;
   }
   board_device(TOUCH, 0x10000000, 0x09000000, 0x09708000); // topckgen: audio clock muxes
   board_device(TOUCH, 0x10001000, 0x09001000, 0x09701000);
@@ -1522,6 +1527,13 @@ static void wire(void) {
                         spm_frame, SEL4_DEPTH, seL4_CanRead));
   check(seL4_ARM_Page_Map(spm_copy, procs[RADIO].task.pd, 0x09000000,
                           seL4_CanRead, seL4_ARM_ExecuteNever));
+  // Power reads the SPM's power status (which CPU clusters are up).
+  ensure_table(&procs[POWER].task, 0x09004000);
+  unsigned spm_power = next_slot++;
+  check(seL4_CNode_Copy(seL4_CapInitThreadCNode, spm_power, SEL4_DEPTH, seL4_CapInitThreadCNode,
+                        spm_frame, SEL4_DEPTH, seL4_CanRead));
+  check(seL4_ARM_Page_Map(spm_power, procs[POWER].task.pd, 0x09004000,
+                          seL4_CanRead, seL4_ARM_ExecuteNever));
   grant(&procs[RADIO].task, 7, life, RADIO, false);
   // Radio's own thread, allowed up to 160, for its WMT handshake (transport.c, hold_cpu).
   check(seL4_TCB_SetMCPriority(procs[RADIO].task.thread, seL4_CapInitThreadTCB, 160));
@@ -1529,12 +1541,20 @@ static void wire(void) {
                         procs[RADIO].task.thread, SEL4_DEPTH, seL4_AllRights));
   board_device(TOUCH, 0x10007000, 0x09005000, 0x09703000);
   device(TOUCH, 0x1000b000, 0x09006000, 12); // EINT: the touch controller's interrupt line
-  device(0, 0x1000c000, 0x0970d000, 12); // APMIXED: the MIPI receivers' 26 MHz gates
+  // APMIXED: the MIPI receivers' 26 MHz gates (the supervisor's) and the CPU
+  // PLLs (Power's, services/power/README.md).
+  board_device(POWER, 0x1000c000, 0x09001000, 0x0970d000);
   device(POWER, 0x1000d000, 0x09000000, 12);
   if (procs[AUDIO].package) {
     // Keypad (Volume Down), read-only: Audio cannot reconfigure the scan.
     mapping = &procs[AUDIO].task;
     map_device_rights(0x10010000, 0x09000000, 12, seL4_CanRead);
+  }
+  // MCUCFG: the CPU clusters' clock dividers and muxes, for Power's frequency
+  // scaling. (Device windows are made in ascending physical order, memory.h.)
+  device(POWER, 0x10200000, 0x09002000, 12);
+  if (procs[AUDIO].package) {
+    mapping = &procs[AUDIO].task;
     map_device(0x11007000, 0x09004000, 12); // I2C0: FS1603 speaker amplifier
   }
   if (procs[CAMERA].package)
@@ -1556,6 +1576,8 @@ static void wire(void) {
     for (unsigned off = 0; off < 0x6000; off += PAGE)
       map_device(0x11c10000 + off, 0x09020000 + off, 12);
   }
+  // The eFuse shadow: the chip's speed bin, for Power's operating points.
+  device(POWER, 0x11c50000, 0x09003000, 12);
   device(USB_DIAG, 0x11cc0000, 0x09001000, 12);
   if (procs[CAMERA].package) {
     // MMSYS config (the camera's bridge to the MM bus is one of its clock
@@ -1608,6 +1630,13 @@ static void wire(void) {
   check(seL4_CNode_Copy(seL4_CapInitThreadCNode,touch_boot,SEL4_DEPTH,seL4_CapInitThreadCNode,
                         policy_cap,SEL4_DEPTH,seL4_CanRead));
   check(seL4_ARM_Page_Map(touch_boot,procs[TOUCH].task.pd,HANDOFF_VA,seL4_CanRead,seL4_ARM_ExecuteNever));
+  // Power reads the chip's speed bin there (the loader's devinfo words).
+  unsigned power_boot=next_slot++;
+  check(seL4_CNode_Copy(seL4_CapInitThreadCNode,power_boot,SEL4_DEPTH,seL4_CapInitThreadCNode,
+                        policy_cap,SEL4_DEPTH,seL4_CanRead));
+  // A 4 KiB frame needs Power's page table on AArch64; AArch32 maps the section.
+  if (VM_AARCH64) ensure_table(&procs[POWER].task, HANDOFF_VA);
+  check(seL4_ARM_Page_Map(power_boot,procs[POWER].task.pd,HANDOFF_VA,seL4_CanRead,seL4_ARM_ExecuteNever));
 #endif
   workers();
 #ifdef VIOLET_MOTO
@@ -1641,9 +1670,15 @@ static void wire(void) {
     device(DISPLAY, 0x79450000 + off, 0x08000000 + off, 16);
   device_attrs = 0;
   timekeeper_attach_all();
+#ifdef VIOLET_MOTO
+  loadmeter_start();
+#endif
 }
 static void dismantle(void) {
   timekeeper_stop();
+#ifdef VIOLET_MOTO
+  loadmeter_stop();
+#endif
   display_note = 0;
   for (unsigned i = 1; i < TOTAL; i++)
     if (procs[i].task.thread)
@@ -2213,6 +2248,7 @@ void root_main(seL4_BootInfo *bi) {
 #endif
       if (!badge) {
 #ifdef VIOLET_MOTO
+        loadmeter_kick();
         volatile unsigned *diag = (void *)0x09202000;
         volatile unsigned *ready = (void *)(LANE_BASE + 0xf80);
         diag[0] = generation;

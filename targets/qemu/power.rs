@@ -110,6 +110,15 @@ static OPPS: [Opp; 4] = [
 ];
 
 pub struct Hardware;
+impl Hardware {
+    pub fn start() -> Self {
+        Hardware
+    }
+    /// The point the governor starts at.
+    pub fn start_point(&self) -> usize {
+        0
+    }
+}
 impl Board for Hardware {
     fn temperature(&mut self) -> Reading {
         match get(2) {

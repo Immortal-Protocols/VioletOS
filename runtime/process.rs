@@ -317,6 +317,8 @@ impl Runtime {
             }
             // Wake locks for open apps (the Open Runtime names the app in arg).
             (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_LOCK => self.forward(who, 8, m),
+            // The governor's mode, from the Open Runtime (only for the cable or a system app, sysui.rs).
+            (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_DVFS => self.forward(who, 8, m),
             _ => Message::error(DENIED),
         }
     }
@@ -660,6 +662,12 @@ mod tests {
                 assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, value) == Some(8), who == OPEN_APPS, "wake lock by {who}");
             }
             assert!(denied(&mut rt, who, EXECUTE, POWER, POWER_LOCK + 0x100));
+            // The governor's mode: the Open Runtime only (it allows the cable
+            // and system apps, runtime/open/sysui.rs).
+            for value in [POWER_DVFS, POWER_DVFS | 1, POWER_DVFS | 0x13] {
+                assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, value) == Some(8), who == OPEN_APPS, "governor mode by {who}");
+            }
+            assert!(denied(&mut rt, who, EXECUTE, POWER, POWER_DVFS + 0x100));
             // Wi-Fi: scanning and profiles through the Open Runtime only;
             // the radio switch for the launcher, and "on" for the Open Runtime.
             for (op, key) in [(GET, SCAN), (GET, PROFILE), (EXECUTE, PROFILE), (EXECUTE, WIFI_SECRET)] {

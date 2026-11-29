@@ -509,6 +509,20 @@ pub fn dvfs_plan(table: &[Opp], from: usize, to: usize) -> [Option<DvfsStep>; 2]
 
 /// How long the load must stay low before the frequency follows it down.
 pub const DOWN_HOLD_MS: u64 = 500;
+/// How often the frequency governor looks at the load while it matters (the
+/// screen on, or a wake lock held).
+pub const GOVERNOR_MS: u64 = 100;
+
+/// The governor's mode (`power dvfs` in /dev/violet/sys, Manager::set_dvfs).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DvfsMode {
+    /// By the load, under the thermal cap.
+    Auto,
+    /// At this point (or the thermal cap, if lower), whatever the load.
+    Pinned(usize),
+    /// Not scaling: the board is back at the point it booted at.
+    Off,
+}
 
 pub struct Dvfs {
     pub current: usize,
@@ -788,6 +802,11 @@ pub trait Board {
     fn opps(&self) -> &'static [Opp];
     /// Apply one step of a frequency change; false if it did not take.
     fn apply(&mut self, step: DvfsStep) -> bool;
+    /// Scaling is turned off: put the clocks and supply back as the board
+    /// booted (false if it could not). Then the governor leaves them alone.
+    fn dvfs_off(&mut self) -> bool {
+        true
+    }
     /// 0 awake, 1 suspend, 2 power off; false if the board refused.
     fn power(&mut self, command: u32) -> bool;
     /// Peripherals that are only needed while the screen is on.
@@ -829,6 +848,7 @@ pub struct Manager {
     want: u8,
     last_wake: u32,
     suspends: u32,
+    pub dvfs_mode: DvfsMode,
 }
 
 impl Manager {
@@ -849,7 +869,34 @@ impl Manager {
             want: WANT_NOTHING,
             last_wake: 0,
             suspends: 0,
+            dvfs_mode: DvfsMode::Auto,
         }
+    }
+
+    /// The highest point the governor may use now: the thermal cap, and with
+    /// the screen off and no wake lock held, the slowest point (nobody is
+    /// waiting for the CPU).
+    pub fn opp_cap(&self, points: usize, now: u64) -> usize {
+        let thermal = if self.sensor { self.thermal.opp_cap(points) } else { points.saturating_sub(1) };
+        let _ = now;
+        if !self.screen_on && self.locks.count() == 0 { 0 } else { thermal }
+    }
+
+    /// Change the governor's mode. Turning scaling off asks the board to go
+    /// back to its boot point first; false if it could not (the mode is then
+    /// unchanged).
+    pub fn set_dvfs(&mut self, board: &mut impl Board, mode: DvfsMode, now: u64) -> bool {
+        if mode == DvfsMode::Off && self.dvfs_mode != DvfsMode::Off && !board.dvfs_off() {
+            return false;
+        }
+        if let DvfsMode::Pinned(i) = mode {
+            if i >= board.opps().len() {
+                return false;
+            }
+        }
+        self.dvfs_mode = mode;
+        self.tick(board, now);
+        true
     }
 
     fn settle(&mut self, board: &mut impl Board, now: u64) {
@@ -932,6 +979,10 @@ impl Manager {
         if self.sensor || self.locks.count() != 0 {
             next = HOUSEKEEPING_MS;
         }
+        // The governor follows the load while anyone may want the CPU.
+        if self.dvfs_mode == DvfsMode::Auto && opps_valid(_board.opps()) && (self.screen_on || self.locks.count() != 0) {
+            next = next.min(GOVERNOR_MS);
+        }
         if B::SUSPENDS {
             if self.sleep.suspended {
                 next = WAKE_POLL_MS;
@@ -969,11 +1020,15 @@ impl Manager {
             }
         }
         let table = board.opps();
-        if opps_valid(table) {
-            let cap = if self.sensor { self.thermal.opp_cap(table.len()) } else { table.len() - 1 };
+        if opps_valid(table) && self.dvfs_mode != DvfsMode::Off {
+            let cap = self.opp_cap(table.len(), now);
             // Without a load figure, run as fast as the temperature allows.
             let load = board.load_percent().unwrap_or(100);
-            if let Some(to) = self.dvfs.decide(table, load, cap, now) {
+            let decision = match self.dvfs_mode {
+                DvfsMode::Pinned(i) => Some(i.min(cap)).filter(|&to| to != self.dvfs.current),
+                _ => self.dvfs.decide(table, load, cap, now),
+            };
+            if let Some(to) = decision {
                 let from = self.dvfs.current.min(table.len() - 1);
                 let mut frequency_changed = false;
                 let mut ok = true;
@@ -1704,6 +1759,69 @@ mod tests {
         assert_eq!(m.next_tick(&b, 100), Some(HOUSEKEEPING_MS));
     }
     static TABLE: [Opp; 4] = OPPS;
+
+    #[test]
+    fn screen_off_without_locks_takes_the_slowest_point_at_once() {
+        let mut b = Fake::new(&TABLE);
+        b.load = Some(100);
+        let mut m = Manager::new(ZONE, 0);
+        m.tick(&mut b, 0);
+        assert_eq!(m.dvfs.current, 3);
+        // The governor looks ten times a second while the screen is on.
+        assert_eq!(m.next_tick(&b, 0), Some(GOVERNOR_MS));
+        assert_eq!(m.sleep(&mut b, 10), Ok(0));
+        m.tick(&mut b, 20);
+        assert_eq!(m.dvfs.current, 0, "no hold: nobody is waiting");
+        assert!(m.wake(&mut b));
+        m.tick(&mut b, 30);
+        assert_eq!(m.dvfs.current, 3);
+    }
+
+    #[test]
+    fn a_pinned_point_ignores_the_load_but_not_the_heat() {
+        let mut b = Fake::new(&TABLE);
+        b.load = Some(0);
+        b.reading = Reading::Ok(20_000);
+        let mut m = Manager::new(ZONE, 0);
+        assert!(m.set_dvfs(&mut b, DvfsMode::Pinned(2), 0));
+        assert_eq!(m.dvfs.current, 2);
+        assert!(!m.set_dvfs(&mut b, DvfsMode::Pinned(4), 10), "past the table");
+        // Hot: the cap wins over the pin.
+        b.reading = Reading::Ok(80_000);
+        m.tick(&mut b, 2_000);
+        assert_eq!(m.dvfs.current, 1);
+        assert_eq!(m.next_tick(&b, 2_000), Some(HOUSEKEEPING_MS), "pinned: no governor ticks");
+    }
+
+    #[test]
+    fn scaling_off_asks_the_board_and_then_leaves_it() {
+        struct Off(Fake, bool);
+        impl Board for Off {
+            fn temperature(&mut self) -> Reading { self.0.temperature() }
+            fn load_percent(&mut self) -> Option<u32> { self.0.load_percent() }
+            fn opps(&self) -> &'static [Opp] { self.0.opps() }
+            fn apply(&mut self, step: DvfsStep) -> bool { self.0.apply(step) }
+            fn dvfs_off(&mut self) -> bool { self.0.log.push(std::string::String::from("off")); self.1 }
+            fn power(&mut self, c: u32) -> bool { self.0.power(c) }
+            fn screen_peripherals(&mut self, on: bool) { self.0.screen_peripherals(on) }
+            fn publish(&mut self, s: &Snapshot) { self.0.publish(s) }
+        }
+        let mut b = Off(Fake::new(&TABLE), false);
+        b.0.load = Some(100);
+        let mut m = Manager::new(ZONE, 0);
+        // A board that cannot go back keeps scaling.
+        assert!(!m.set_dvfs(&mut b, DvfsMode::Off, 0));
+        assert_eq!(m.dvfs_mode, DvfsMode::Auto);
+        b.1 = true;
+        b.0.take();
+        assert!(m.set_dvfs(&mut b, DvfsMode::Off, 10));
+        assert_eq!(b.0.take(), ["off"]);
+        b.0.load = Some(0);
+        for t in 0..10 {
+            m.tick(&mut b, 1_000 + t * 1_000);
+        }
+        assert!(b.0.take().is_empty(), "off: no steps");
+    }
 
     #[test]
     fn manager_without_sensor_or_table_only_reports_unsupported() {

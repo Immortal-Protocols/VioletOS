@@ -114,33 +114,403 @@ pub fn battery_percent() -> i32 {
     percent_from_millivolts(reply.value).map_or(-1, |p| p as i32)
 }
 
-// The governors on the handset. Untested on hardware. Nothing in this
-// repository documents the MT6765 thermal controller or its calibration, the
-// CPU PLLs, the per-point supply voltages or the SoC's suspend entry, and none
-// of it is guessed here: the board reports no sensor and no operating points,
-// so Power neither throttles nor scales and says so in its status
-// (POWER_INFO without the SENSOR and DVFS flags). Trip points are a
-// placeholder that nothing reads until a sensor exists.
-pub const ZONE: Zone = Zone { warm: 60_000, hot: 75_000, critical: 95_000, hysteresis: 5_000 };
-/// The phone's operating points and idle states as its factory device tree
-/// gives them (tools/power_tables.py; checked by `make test-unit`). Data
-/// only, and in no package: `opps()` below stays empty, because switching a
-/// point needs the PLL and VPROC sequence, which is not written, and an idle
-/// state needs PSCI calls the kernel does not pass on. The tree has no
-/// thermal trip points, so ZONE above is still a placeholder.
+// ------------------------------------------------------------ governors
+
+// The SoC windows the supervisor maps for Power (system/supervisor/supervisor.c).
+const APMIXED: usize = 0x09001000;
+const MCUCFG: usize = 0x09002000;
+const EFUSE: usize = 0x09003000;
+const SPM: usize = 0x09004000;
+/// The loader's last page (0x43fff000; the supervisor's HANDOFF_VA).
+const HANDOFF: usize = 0x09fff000;
+/// Power's status page; the supervisor's load meter writes at 0xf00 in it.
+const STATUS_PAGE: usize = 0x09201000;
+fn mmio(base: usize, offset: usize) -> u32 {
+    unsafe { ((base + offset) as *const u32).read_volatile() }
+}
+
+/// The CPU's clocks and supply (cpufreq.rs: the vendor's tables and
+/// sequence; tested on the host by targets/moto-g-pure/test_cpufreq.rs).
+#[path = "cpufreq.rs"]
+pub mod cpufreq;
+/// The battery thermistor's conversion.
+#[path = "sensors.rs"]
+pub mod sensors;
+/// The factory tree's tables (tools/power_tables.py): its idle states. Its
+/// operating points are the MT6765's (bin 3), not this phone's; cpufreq.rs
+/// uses the vendor kernel's for the bin the eFuse names.
 #[allow(dead_code)]
 #[path = "power_tables.rs"]
 pub mod tables;
-pub struct Hardware;
+use cpufreq::{Cpufreq, Hw, VsramRule};
+
+/// The registers cpufreq.rs drives, through the windows above and the PMIC wrapper.
+struct Soc;
+impl Hw for Soc {
+    fn apmixed(&mut self, offset: usize) -> u32 {
+        mmio(APMIXED, offset)
+    }
+    fn set_apmixed(&mut self, offset: usize, value: u32) {
+        unsafe {
+            ((APMIXED + offset) as *mut u32).write_volatile(value);
+            core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
+        }
+    }
+    fn mcucfg(&mut self, offset: usize) -> u32 {
+        mmio(MCUCFG, offset)
+    }
+    fn set_mcucfg(&mut self, offset: usize, value: u32) {
+        unsafe {
+            ((MCUCFG + offset) as *mut u32).write_volatile(value);
+            core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
+        }
+    }
+    fn pmic(&mut self, addr: u16) -> Option<u16> {
+        pmic_read(addr)
+    }
+    fn set_pmic(&mut self, addr: u16, value: u16) -> Option<()> {
+        pmic_write(addr, value)
+    }
+    fn delay_us(&mut self, us: u32) {
+        // The 13 MHz counter, whatever the CPU's clock (it may be on the crystal).
+        let start = crate::process::counter();
+        let ticks = u64::from(us) * 13 + 1;
+        while crate::process::counter().wrapping_sub(start) < ticks {}
+    }
+}
+
+/// VSRAM_PROC follows VPROC 100 mV above it, never below where the
+/// bootloader keeps it (0.9 V with VPROC at 0.8 V, read on this phone) and
+/// never above 1.125 V.
+pub const VSRAM: VsramRule = VsramRule { above_uv: 100_000, min_uv: 900_000, max_uv: 1_125_000 };
+
+/// The battery's trip points, milli-degrees C: throttle from 42 C, hard
+/// from 47 C, power off at 60 C (where MediaTek's battery driver stops). The
+/// SoC's own sensors are not read (README: Thermal).
+pub const ZONE: Zone = Zone { warm: 42_000, hot: 47_000, critical: 60_000, hysteresis: 3_000 };
+
+/// Why the handset has no frequency scaling this boot, for `power hw 5`.
+pub const NO_DEVINFO: u32 = 1;
+pub const REFUSED: u32 = 0x10; // + cpufreq::Refusal as u32
+pub const LL_NOT_PARKED: u32 = 2;
+pub const START_FAILED: u32 = 3;
+
+// Only the service thread touches the governor's state.
+static mut OPPS: [Opp; 16] = [Opp { khz: 0, uv: 0 }; 16];
+static mut USABLE: usize = 0;
+
+pub struct Hardware {
+    pub dvfs: Option<Cpufreq>,
+    /// 0, or why there is no scaling (NO_DEVINFO, REFUSED + reason, ...).
+    pub why: u32,
+    pub level: u32,
+    /// The load meter's counters at the last look: runs, window, busy, when.
+    meter: (u32, u64, u64, u64),
+    load: Option<u32>,
+    pub last_temp_sample: u32,
+}
+
+/// The vendor kernel's speed bin from the devinfo words the loader keeps
+/// (boot/loader/loader.c devinfo_handoff: data word i is the property's
+/// word 1 + i, so the segment is word 31 and "ly" word 133).
+fn speed_bin() -> Option<usize> {
+    let w = |i: usize| unsafe { ((HANDOFF + 0xf60 + 4 * i) as *const u32).read_volatile() };
+    (w(0) == 0x4445_5601 && w(1) >= 138).then(|| cpufreq::cpu_level(w(5), w(10)))
+}
+
+impl Hardware {
+    /// Read what the bootloader left, and if it all checks out, take the
+    /// clocks and supply to the slowest point; the governor goes from there.
+    pub fn start() -> Self {
+        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: (0, 0, 0, 0), load: None, last_temp_sample: 0 };
+        let Some(level) = speed_bin() else {
+            hw.why = NO_DEVINFO;
+            return hw;
+        };
+        hw.level = level as u32;
+        let mut regs = Soc;
+        let mut c = match Cpufreq::start(&mut regs, level, Some(VSRAM)) {
+            Ok(c) => c,
+            Err(e) => {
+                hw.why = REFUSED + e as u32;
+                return hw;
+            }
+        };
+        if !c.park_ll(&mut regs) {
+            hw.why = LL_NOT_PARKED;
+            return hw;
+        }
+        let slowest = c.l_table()[0];
+        if !c.set_point(&mut regs, 0) || !c.set_supply(&mut regs, slowest.uv) {
+            // Wherever it stopped, the supply carries the clocks; leave it there.
+            hw.why = START_FAILED;
+            return hw;
+        }
+        unsafe {
+            let opps = &mut *core::ptr::addr_of_mut!(OPPS);
+            for (o, p) in opps.iter_mut().zip(c.l_table()) {
+                *o = Opp { khz: p.khz, uv: p.uv };
+            }
+            USABLE = c.top() + 1;
+        }
+        hw.dvfs = Some(c);
+        hw
+    }
+
+    /// The point the governor starts at (the slowest, set by `start`).
+    pub fn start_point(&self) -> usize {
+        0
+    }
+
+    /// CPU load from the supervisor's meter (system/supervisor/loadmeter.h):
+    /// the busy share of its windows since the last look, raised by the
+    /// share of kicks it missed (it misses them when the CPU is busy). No
+    /// new window for 350 ms reads as full load; no meter at all as None.
+    fn meter_load(&mut self) -> Option<u32> {
+        let now = crate::process::now_ms();
+        let m = (STATUS_PAGE + 0xf00) as *const u32;
+        let read = || unsafe {
+            let seq = m.read_volatile();
+            let runs = m.add(1).read_volatile();
+            let window = m.add(2).read_volatile() as u64 | (m.add(3).read_volatile() as u64) << 32;
+            let busy = m.add(4).read_volatile() as u64 | (m.add(5).read_volatile() as u64) << 32;
+            (seq, runs, window, busy, m.read_volatile())
+        };
+        let mut snapshot = read();
+        for _ in 0..4 {
+            if snapshot.0 & 1 == 0 && snapshot.0 == snapshot.4 {
+                break;
+            }
+            snapshot = read();
+        }
+        let (_, runs, window, busy, _) = snapshot;
+        if runs == 0 {
+            return None;
+        }
+        let (last_runs, last_window, last_busy, at) = self.meter;
+        if runs == last_runs {
+            if now.saturating_sub(at) >= 350 {
+                self.load = Some(100);
+            }
+            return self.load;
+        }
+        let measured = (busy.wrapping_sub(last_busy) * 100 / window.wrapping_sub(last_window).max(1)) as u32;
+        let expected = (now.saturating_sub(at) / 100).max(1) as u32;
+        let got = runs.wrapping_sub(last_runs);
+        let missed = if at != 0 && expected > got { (expected - got) * 100 / expected } else { 0 };
+        self.meter = (runs, window, busy, now);
+        self.load = Some(measured.max(missed).min(100));
+        self.load
+    }
+}
+
 impl Board for Hardware {
-    fn temperature(&mut self) -> Reading { Reading::Absent }
-    fn load_percent(&mut self) -> Option<u32> { None }
-    fn opps(&self) -> &'static [Opp] { &[] }
-    fn apply(&mut self, _: DvfsStep) -> bool { false }
+    fn temperature(&mut self) -> Reading {
+        if !ready() {
+            return Reading::Failed;
+        }
+        let sample = auxadc(3);
+        self.last_temp_sample = sample;
+        match sensors::battery_mc(sample as u16) {
+            Some(mc) => Reading::Ok(mc),
+            None => Reading::Failed,
+        }
+    }
+    fn load_percent(&mut self) -> Option<u32> {
+        self.meter_load()
+    }
+    fn opps(&self) -> &'static [Opp] {
+        if self.dvfs.is_none() {
+            return &[];
+        }
+        unsafe {
+            let opps: &'static [Opp; 16] = &*core::ptr::addr_of!(OPPS);
+            &opps[..USABLE]
+        }
+    }
+    fn apply(&mut self, step: DvfsStep) -> bool {
+        let Some(c) = self.dvfs.as_mut() else { return false };
+        match step {
+            DvfsStep::Voltage(uv) => c.set_supply(&mut Soc, uv),
+            DvfsStep::Frequency(khz) => match c.l_table().iter().position(|p| p.khz == khz) {
+                Some(i) => c.set_point(&mut Soc, i),
+                None => false,
+            },
+        }
+    }
+    fn dvfs_off(&mut self) -> bool {
+        match self.dvfs.as_mut() {
+            Some(c) => c.restore(&mut Soc),
+            None => true,
+        }
+    }
     fn power(&mut self, value: u32) -> bool { command(value).op == OK }
-    // No clock or supply is known to be safe to gate with the screen off.
+    // The panel, its backlight and the touch controller are Display's and
+    // Touch's; nothing here is known to be safe to switch off with them.
     fn screen_peripherals(&mut self, _: bool) {}
     fn publish(&mut self, _: &Snapshot) {}
+}
+
+/// cpu0's clock in kHz, measured: a chain of 64 dependent adds per pass (one
+/// cycle each on a Cortex-A53) timed against the 13 MHz counter; the fastest
+/// of `runs`, so a preemption only costs a run.
+pub fn measure_khz(runs: u32) -> u32 {
+    let mut best = u64::MAX;
+    for _ in 0..runs {
+        let start = crate::process::counter();
+        let mut x: usize = 0;
+        for _ in 0..1024 {
+            unsafe {
+                core::arch::asm!(".rept 64", "add {x}, {x}, #1", ".endr", x = inout(reg) x, options(nomem, nostack));
+            }
+        }
+        core::hint::black_box(x);
+        best = best.min(crate::process::counter().wrapping_sub(start));
+    }
+    (64 * 1024 * 13_000u64 / best.max(1)) as u32
+}
+fn auxadc(channel: u16) -> u32 {
+    if pmic_write(REQUEST0, 1 << channel).is_none() {
+        return 0;
+    }
+    for _ in 0..20 {
+        unsafe { delay_ms(1) };
+        if let Some(v) = pmic_read(ADC0 + 2 * channel) {
+            if v & 0x8000 != 0 {
+                return u32::from(v);
+            }
+        }
+    }
+    0
+}
+/// The fuel gauge's latched current and charge (MT6357 FGADC, as Linux's
+/// mt6357_gauge.c reads them): raw words.
+fn gauge_raw() -> [u32; 3] {
+    let mut out = [0; 3];
+    if pmic_write(0xd0a, 1).is_none() {
+        return out;
+    }
+    for _ in 0..1000 {
+        if pmic_read(0xd0a).is_some_and(|v| v & 0x8000 != 0) {
+            break;
+        }
+    }
+    out[0] = pmic_read(0xd8a).map_or(0, u32::from);
+    out[1] = pmic_read(0xd12).map_or(0, u32::from);
+    out[2] = pmic_read(0xd14).map_or(0, u32::from);
+    let _ = pmic_write(0xd0a, 8);
+    for _ in 0..1000 {
+        if pmic_read(0xd0a).is_some_and(|v| v & 0x8000 == 0) {
+            break;
+        }
+    }
+    let _ = pmic_write(0xd0a, 0);
+    out
+}
+/// GET POWER POWER_HW|page: twelve raw words of the power hardware (value,
+/// arg, data, tail), read only, for `power hw` in /dev/violet/sys. Pages:
+/// 0 the PLLs and dividers (L, LL, CCI); 1 VPROC and VSRAM_PROC; 2 eFuse,
+/// MAINPLL, SPM power status and cpu0's measured clock; 3 the AUXADC
+/// channels, the fuel gauge and the battery; 4 which supplies are on; 5 the
+/// governor (bin, why not, point, supplies, boot clocks, load, battery
+/// temperature); 6 the load meter; 7 the charger; 10-11 the loader's
+/// devinfo; 12-16 the I2C devices LK's device tree names.
+pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
+    let words: [u32; 12] = match page {
+        0 => [
+            mmio(APMIXED, 0x21c), mmio(APMIXED, 0x220), mmio(APMIXED, 0x228),
+            mmio(APMIXED, 0x20c), mmio(APMIXED, 0x210), mmio(APMIXED, 0x218),
+            mmio(APMIXED, 0x22c), mmio(APMIXED, 0x230), mmio(APMIXED, 0x238),
+            mmio(MCUCFG, 0x7a0), mmio(MCUCFG, 0x7a4), mmio(MCUCFG, 0x7c0),
+        ],
+        1 if ready() => {
+            let mut w = [0; 12];
+            for (i, a) in [0x1488u16, 0x14aa, 0x14a2, 0x14a4, 0x1490, 0x1496, 0x19b2, 0x19fa, 0x19cc, 0x19ce, 0x19ba, 0x19c0].into_iter().enumerate() {
+                w[i] = pmic_read(a).map_or(0, u32::from);
+            }
+            w
+        }
+        2 => [
+            mmio(EFUSE, 0x78), mmio(EFUSE, 0x210), mmio(EFUSE, 0x1c), mmio(EFUSE, 0x190),
+            mmio(EFUSE, 0x194), mmio(EFUSE, 0x198), mmio(APMIXED, 0x23c), mmio(APMIXED, 0x240),
+            mmio(APMIXED, 0x44), mmio(SPM, 0x180), mmio(SPM, 0x184), measure_khz(8),
+        ],
+        3 if ready() => {
+            let g = gauge_raw();
+            [
+                auxadc(3), auxadc(4), auxadc(5), auxadc(6), auxadc(7), auxadc(11),
+                pmic_read(0xd08).map_or(0, u32::from), g[0], g[1], g[2],
+                pmic_read(0x0008).map_or(0, u32::from), millivolts().unwrap_or(0),
+            ]
+        }
+        4 if ready() => {
+            // Which supplies are on: bit 15 of each LDO's status word, bit 0 of each buck's.
+            const LDOS: [u16; 24] = [0x1a16, 0x1916, 0x1a2a, 0x1a3e, 0x1a52, 0x1b2c, 0x1b96, 0x1a66, 0x1a7a, 0x1a96, 0x1aaa, 0x1b42, 0x192a,
+                0x193e, 0x1952, 0x1966, 0x197a, 0x1abe, 0x1ad2, 0x1996, 0x1ae6, 0x1afa, 0x1b16, 0x19ac];
+            const BUCKS: [u16; 5] = [0x1624, 0x15a4, 0x1524, 0x14a4, 0x1694];
+            let mut on = 0u32;
+            for (i, a) in LDOS.iter().enumerate() {
+                on |= u32::from(pmic_read(*a).is_some_and(|v| v & 0x8000 != 0)) << i;
+            }
+            let mut bucks = 0u32;
+            for (i, a) in BUCKS.iter().enumerate() {
+                bucks |= u32::from(pmic_read(*a).is_some_and(|v| v & 1 != 0)) << i;
+            }
+            [on, bucks, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        }
+        5 => {
+            let (index, vproc, vsram, b) = board.dvfs.as_ref().map_or((0, 0, 0, Default::default()), |c| (c.index as u32, c.vproc_uv, c.vsram_uv, c.boot));
+            let b: cpufreq::Boot = b;
+            [board.level, board.why, index, vproc, vsram, b.l_khz, b.cci_khz, b.ll_khz, b.vproc_uv, measure_khz(4),
+             board.load.unwrap_or(u32::MAX), board.last_temp_sample]
+        }
+        6 => {
+            // The supervisor's load meter (system/supervisor/loadmeter.h).
+            let m = (STATUS_PAGE + 0xf00) as *const u32;
+            let mut w = [0; 12];
+            for (i, v) in w.iter_mut().take(6).enumerate() {
+                *v = unsafe { m.add(i).read_volatile() };
+            }
+            w[6] = crate::process::now_ms() as u32;
+            w
+        }
+        7 if ready() => {
+            // The charger's control words, ISENSE and BATSNS.
+            let mut w = [0; 12];
+            for (i, a) in [0xb88u16, 0xb8a, 0xb8c, 0xb9a, 0xa88].into_iter().enumerate() {
+                w[i] = pmic_read(a).map_or(0, u32::from);
+            }
+            w[5] = auxadc(1);
+            w[6] = auxadc(0);
+            w
+        }
+        12..=16 => {
+            // The loader's list of LK's I2C devices (boot/loader/loader.c i2c_handoff).
+            let mut w = [0; 12];
+            let base = HANDOFF + 0xe00 + (page as usize - 12) * 48;
+            for (i, v) in w.iter_mut().enumerate() {
+                *v = unsafe { ((base + 4 * i) as *const u32).read_volatile() };
+            }
+            w
+        }
+        10 | 11 => {
+            // The loader's devinfo words, in two pages of twelve and four.
+            let mut w = [0; 12];
+            let base = HANDOFF + 0xf60 + if page == 10 { 0 } else { 48 };
+            for (i, v) in w.iter_mut().enumerate().take(if page == 10 { 12 } else { 4 }) {
+                *v = unsafe { ((base + 4 * i) as *const u32).read_volatile() };
+            }
+            w
+        }
+        _ => return Message::error(EMPTY),
+    };
+    let mut r = Message::result(words[0]).with_arg(words[1]);
+    for (i, w) in words[2..10].iter().enumerate() {
+        r.data[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    r.tail[..4].copy_from_slice(&words[10].to_le_bytes());
+    r.tail[4..].copy_from_slice(&words[11].to_le_bytes());
+    r
 }
 /// The power key: MT6357 TOPSTATUS bit 1 (PWRKEY_DEB), 0 while pressed, as in
 /// Linux's mtk-pmic-keys. One wrapper read, so the Open Runtime can poll it.
