@@ -32,6 +32,8 @@ fn status() -> Status {
     let sh = violet::fields(&violet::sys("shield"));
     let bt = violet::fields(&violet::sys("bluetooth"));
     let st = violet::fields(&violet::sys("status"));
+    let pw = violet::fields(&violet::sys("power"));
+    let percent = |v: Option<&String>| v.and_then(|v| v.parse().ok()).filter(|b| (0..=100).contains(b));
     Status {
         wifi: wifi::App::summary(),
         bt_on: bt.get("on").is_some_and(|v| v == "1"),
@@ -43,8 +45,10 @@ fn status() -> Status {
         frozen: sh.get("frozen").filter(|v| *v != "-").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default(),
         relay: String::new(),
         relay_failure: 0,
-        // A percentage; the handset's Power reports millivolts for now, so hide anything else.
-        battery: st.get("battery").and_then(|v| v.parse().ok()).filter(|b| (0..=100).contains(b)).unwrap_or(-1),
+        // A percentage; the handset's `status` reports millivolts, so take
+        // `power`'s estimate there, and hide anything else.
+        battery: percent(st.get("battery")).or_else(|| percent(pw.get("battery"))).unwrap_or(-1),
+        charge: pw.get("charge").cloned().unwrap_or_default(),
         volume: st.get("volume").and_then(|v| v.parse().ok()).unwrap_or(-1),
         city: violet::sys("get time.city").parse().ok().filter(|&n: &usize| n < CITIES.len()).unwrap_or(0),
         clock_set: violet::time::network_time().is_some(),
@@ -337,7 +341,7 @@ mod preview {
     fn status() -> Status {
         Status {
             wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_linked: true, shield_rules: 3,
-            frozen: vec![], relay: "off".into(), relay_failure: 0, battery: 82, volume: 8, city: 1,
+            frozen: vec![], relay: "off".into(), relay_failure: 0, battery: 82, charge: "charging".into(), volume: 8, city: 1,
             clock_set: true, minute: 29_924_807, // 2026-11-24 02:47 UTC
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
             passcode: true,

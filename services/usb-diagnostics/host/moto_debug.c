@@ -2,10 +2,28 @@
 #include <libusb.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 static uint32_t word(const unsigned char *p) {
   return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
          (uint32_t)p[3] << 24;
+}
+// VIOLET_USB_PORT=BUS-PORT.PORT... picks one handset when several are attached
+// (moto-debug lists them with VIOLET_USB_PORT=list); unset, any handset is used.
+static void usb_port(libusb_device *dev, char *out, size_t size) {
+  uint8_t ports[8];
+  int n = libusb_get_port_numbers(dev, ports, 8);
+  int at = snprintf(out, size, "%u", libusb_get_bus_number(dev));
+  for (int i = 0; i < n && at > 0 && (size_t)at < size; i++)
+    at += snprintf(out + at, size - at, i ? ".%u" : "-%u", ports[i]);
+}
+static int usb_port_wanted(libusb_device *dev) {
+  const char *want = getenv("VIOLET_USB_PORT");
+  if (!want || !*want || !strcmp(want, "list"))
+    return 1;
+  char path[64];
+  usb_port(dev, path, sizeof path);
+  return !strcmp(path, want);
 }
 int main(void) {
   libusb_context *ctx = NULL;
@@ -20,8 +38,16 @@ int main(void) {
   for (ssize_t i = 0; i < n; i++) {
     struct libusb_device_descriptor d;
     if (libusb_get_device_descriptor(list[i], &d) || d.idVendor != 0x1209 ||
-        d.idProduct != 1)
+        d.idProduct != 1 || !usb_port_wanted(list[i]))
       continue;
+    const char *mode = getenv("VIOLET_USB_PORT");
+    if (mode && !strcmp(mode, "list")) {
+      char path[64];
+      usb_port(list[i], path, sizeof path);
+      printf("%s\n", path);
+      found = 1;
+      continue;
+    }
     libusb_device_handle *h;
     rc = libusb_open(list[i], &h);
     if (rc < 0) {

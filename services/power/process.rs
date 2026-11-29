@@ -4,6 +4,9 @@
 //! targets/*/power.rs.
 #[path = "policy.rs"]
 pub mod policy;
+#[cfg_attr(not(moto_board), allow(dead_code))]
+#[path = "charger.rs"]
+pub mod charger;
 
 use crate::{power_backend, protocol::*};
 use policy::{Edge, LockError, Manager};
@@ -80,6 +83,8 @@ fn info(m: &mut Manager, board: &power_backend::Hardware, now: u64) -> Message {
     for (i, w) in words.into_iter().enumerate() {
         put(&mut r, i, w);
     }
+    r.tail[..4].copy_from_slice(&s.charge[0].to_le_bytes());
+    r.tail[4..].copy_from_slice(&s.charge[1].to_le_bytes());
     r
 }
 
@@ -141,6 +146,15 @@ const _: () = assert!(
         && policy::REPLY_PENDING == BUSY
         && policy::REFUSED_FULL == POWER_LOCK_FULL
         && policy::REFUSED_SCREEN_OFF == POWER_LOCK_SCREEN_OFF
+        && charger::STATE_NONE == POWER_CHARGE_NONE
+        && charger::STATE_UNPLUGGED == POWER_CHARGE_UNPLUGGED
+        && charger::STATE_CHARGING == POWER_CHARGE_CHARGING
+        && charger::STATE_FULL == POWER_CHARGE_FULL
+        && charger::STATE_HOT == POWER_CHARGE_HOT
+        && charger::STATE_COLD == POWER_CHARGE_COLD
+        && charger::STATE_NO_TEMPERATURE == POWER_CHARGE_NO_TEMPERATURE
+        && charger::STATE_FAULT == POWER_CHARGE_FAULT
+        && charger::STATE_IDLE == POWER_CHARGE_IDLE
 );
 
 static mut MANAGER: Manager = Manager::new(power_backend::ZONE, 0);
@@ -182,6 +196,12 @@ pub fn run() -> ! {
             (21,0x4057,EXECUTE) => power_backend::usb_supply(),
             #[cfg(moto_board)]
             (21,0x4062,EXECUTE) if m.value <= 1 => power_backend::fastboot_mark(m.value != 0),
+            // USB Diagnostics: a host configured the phone, or the bus was reset.
+            #[cfg(moto_board)]
+            (21,POWER_USB_HOST,EXECUTE) if m.value <= 1 => {
+                board.charger.usb_host(m.value != 0);
+                Message::result(m.value)
+            }
             #[cfg(moto_board)]
             (AUDIO_COMPONENT,PMIC_ACCESS,GET|EXECUTE) => power_backend::audio_pmic(m.op,m.value,m.arg),
             #[cfg(moto_board)]
