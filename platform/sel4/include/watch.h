@@ -10,6 +10,10 @@
 // a watchdog reset Power's `power watch` (runtime/open/powerctl.rs) prints
 // where every thread stood when the phone stopped.
 //
+// The DRAM loses a few bits across the reset (measured: about three in 512
+// bytes, single bits), so every slot is written twice, at its place and
+// WATCH_MIRROR bytes on, and the reader shows where the two disagree.
+//
 // The live words are WATCH_SLOTS slots of four words. Slot n is component
 // n's (its identity, process_entry's first argument), written by
 // runtime/transport.c around every IPC it makes (ipc_call, ipc_receive,
@@ -28,6 +32,16 @@
 // 2 near the same time.
 // Slot 2 (no component has it): "WTCH", the supervisor's group generation,
 // the time the group was wired, and the timekeeper thread's passes.
+// Slot 10: Power's PMIC wrapper accesses (targets/moto-g-pure/power.rs):
+// WATCH_STEP, phase << 16 | the PMIC address, the wrapper's status.
+// Slot 11: Audio's loop (services/audio/process.rs): WATCH_STEP, its phase.
+// Slot 13: the observer (supervisor.c watch_observer), a thread of the
+// supervisor's on core WATCH_OBSERVER_CORE that notes the time each time an
+// interrupt wakes it: it stops only if that core's kernel entry does (the
+// kernel lock held for good) or the core stops. Its detail is the
+// timekeeper's passes.
+// Slot 14: the timekeeper thread: its passes, WATCH_TICK << 24 | the
+// badge it woke with, the time.
 // Slot 30: Touch's watchdog kicks: kicks, WATCH_KICK << 24 | gate closed
 // (bit 23) | the heartbeat's low 16 bits, the time of the last kick, the
 // heartbeat. Slot 31: Radio's steps (radio.rs, bt.rs): WATCH_STEP with the
@@ -47,6 +61,9 @@ enum {
   WATCH_WORDS = 4 * WATCH_SLOTS,
   // The previous boot's words, a byte offset into the page.
   WATCH_PREVIOUS = 0x200,
+  // The second copy of every slot (live and previous), a byte offset.
+  WATCH_MIRROR = 0x400,
+  WATCH_OBSERVER_CORE = 3,
   WATCH_MAGIC = 0x48435457, // "WTCH"
 };
 enum {
@@ -60,8 +77,19 @@ enum {
   WATCH_STEP = 8,     // a step of the component's own (slot 31: Radio's)
   WATCH_KICK = 9,     // slot 30: Touch kicked the watchdog
   WATCH_REPLY = 10,   // answered and about to receive again
+  WATCH_ALIVE = 11,   // slot 13: the observer woke (argument: its core)
+  WATCH_TICK = 12,    // slot 14: the timekeeper woke (argument: the badge)
 };
-enum { WATCH_HEADER = 2, WATCH_TOUCH = 30, WATCH_RADIO = 31 };
+enum { WATCH_HEADER = 2, WATCH_POWER_PMIC = 10, WATCH_AUDIO_LOOP = 11, WATCH_OBSERVER = 13, WATCH_TIMEKEEPER = 14,
+       WATCH_TOUCH = 30, WATCH_RADIO = 31 };
+// One note into slot `slot` of the live words at `page`, both copies.
+static inline void watch_store(volatile unsigned *page, unsigned slot, unsigned kind, unsigned arg, unsigned ms,
+                               unsigned detail) {
+  volatile unsigned *a = page + 4 * (slot % WATCH_SLOTS), *b = a + WATCH_MIRROR / 4;
+  unsigned n = a[0] + 1, w1 = kind << 24 | (arg & 0xffffffu);
+  a[0] = n; a[1] = w1; a[2] = ms; a[3] = detail;
+  b[0] = n; b[1] = w1; b[2] = ms; b[3] = detail;
+}
 // transport.c (weak, does nothing) or platform/sel4/board/watch.c (the
 // AArch64 handset): a note in this thread's slot, or in slot `slot`.
 void watch_note(unsigned kind, unsigned arg, unsigned detail);

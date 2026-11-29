@@ -501,12 +501,19 @@ pub fn run() -> ! {
             audio.snapshot();
             r.reply();
         }
+        // The watch words (platform/sel4/include/watch.h), slot 11: the loop's phase.
+        let phase = |n: u32| crate::protocol::watch(11, crate::protocol::WATCH_STEP, n, 0);
+        phase(1);
         if let Some(request) = board::request() {
             audio.developer(request);
         }
+        phase(2);
         audio.poll_inputs();
+        phase(3);
         audio.poll_mic();
+        phase(4);
         audio.pump();
+        phase(5);
         let playing = audio.playing();
         board::publish(
             audio.level,
@@ -521,6 +528,7 @@ pub fn run() -> ! {
         // playing and the microphone off, the buttons, the jack and a new
         // stream are looked at every IDLE_MS (a command waits that long at
         // most), so an idle phone is not woken a thousand times a second.
+        phase(6);
         unsafe { delay_ms(if playing == 0 && audio.mic_mode == MIC_OFF { IDLE_MS } else { 1 }) };
     }
 }

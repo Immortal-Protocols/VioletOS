@@ -44,17 +44,37 @@ fn wait(state: u32) -> Option<u32> {
         }
     }
 }
+/// The watch words (platform/sel4/include/watch.h), slot 10: each access's
+/// phase (1 a read asked, 2 answered, 3 a write asked, 4 done, 5 failed)
+/// and address, and the wrapper's status.
+fn note(phase: u32, addr: u16, status: u32) {
+    watch(10, WATCH_STEP, phase << 16 | u32::from(addr), status);
+}
 fn pmic_read(addr: u16) -> Option<u16> {
-    wait(0)?;
+    note(1, addr, 0);
+    let Some(_) = wait(0) else {
+        note(5, addr, read_reg(STATUS));
+        return None;
+    };
     write_reg(COMMAND, (addr as u32) << 15);
-    let value = wait(VALID)? as u16;
+    let Some(value) = wait(VALID) else {
+        note(5, addr, read_reg(STATUS));
+        return None;
+    };
     write_reg(CLEAR, 1);
-    Some(value)
+    note(2, addr, value);
+    Some(value as u16)
 }
 fn pmic_write(addr: u16, value: u16) -> Option<()> {
-    wait(0)?;
+    note(3, addr, u32::from(value));
+    let Some(_) = wait(0) else {
+        note(5, addr, read_reg(STATUS));
+        return None;
+    };
     write_reg(COMMAND, 1 << 31 | (addr as u32) << 15 | value as u32);
-    wait(0).map(|_| ())
+    let done = wait(0);
+    note(if done.is_some() { 4 } else { 5 }, addr, done.unwrap_or(0));
+    done.map(|_| ())
 }
 fn ready() -> bool {
     read_reg(0xa0) & 1 != 0

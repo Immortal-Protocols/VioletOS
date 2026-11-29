@@ -220,32 +220,44 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
         // stood when the last boot ended (a watchdog reset), or now ("live"),
         // one line a slot that has notes: its notes, kind, argument, the time
         // in ms and the message.
+        // The watch words (platform/sel4/include/watch.h): where each thread
+        // stood when the last boot ended (a watchdog reset), or now ("live"),
+        // one line a slot that has notes: its notes, kind, argument, the time
+        // in ms and the message; "?" and the copy's words where the slot's
+        // two copies differ (a bit the DRAM lost across the reset).
         (Some("power"), Some("watch"), which) => {
             use core::fmt::Write;
-            let first = if which == Some("live") { 160 } else { 140 };
-            let mut w = [0u32; 132];
-            for page in 0..11u32 {
-                let r = request_with(GET, POWER, POWER_SUSPEND | (first + page), 0);
+            let mut w = alloc::vec![0u32; 43 * 12];
+            for page in 0..43u32 {
+                let r = request_with(GET, POWER, POWER_SUSPEND | (140 + page), 0);
                 if r.op != OK {
                     return String::from("watch: none\n");
                 }
-                let mut words = [r.value, r.arg, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                let at = page as usize * 12;
+                w[at] = r.value;
+                w[at + 1] = r.arg;
                 for i in 0..8 {
-                    words[2 + i] = word(&r, i);
+                    w[at + 2 + i] = word(&r, i);
                 }
                 for (i, t) in r.tail.chunks_exact(4).enumerate() {
-                    words[10 + i] = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+                    w[at + 10 + i] = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
                 }
-                w[page as usize * 12..page as usize * 12 + 12].copy_from_slice(&words);
             }
+            let live = which == Some("live");
+            let base = if live { 0 } else { 128 };
             let mut out = String::new();
             for slot in 0..32 {
-                let s = &w[slot * 4..slot * 4 + 4];
-                if s[0] == 0 && s[1] == 0 {
+                let a = &w[base + slot * 4..base + slot * 4 + 4];
+                let b = &w[256 + base + slot * 4..256 + base + slot * 4 + 4];
+                if a.iter().all(|&v| v == 0) && b.iter().all(|&v| v == 0) {
                     continue;
                 }
-                let _ = write!(out, "watch{} {:02} n={} k={} a={:x} t={} d={:08x}\n", if first == 160 { "-live" } else { "" },
-                               slot, s[0], s[1] >> 24, s[1] & 0xff_ffff, s[2], s[3]);
+                let _ = write!(out, "watch{} {:02} n={} k={} a={:x} t={} d={:08x}", if live { "-live" } else { "" },
+                               slot, a[0], a[1] >> 24, a[1] & 0xff_ffff, a[2], a[3]);
+                if a != b {
+                    let _ = write!(out, " ? n={} k={} a={:x} t={} d={:08x}", b[0], b[1] >> 24, b[1] & 0xff_ffff, b[2], b[3]);
+                }
+                out.push('\n');
             }
             if out.is_empty() {
                 out += "watch: empty\n";

@@ -346,17 +346,18 @@ pub fn page(n: u32) -> Message {
             }
             words_message(&w)
         }
-        // The watch words (platform/sel4/include/watch.h): the previous
-        // boot's (140-150) and this boot's (160-170), twelve words a page.
-        140..=150 | 160..=170 => {
+        // The watch words (platform/sel4/include/watch.h): their 512 words
+        // (this boot's, the previous boot's, and the copies of both), twelve
+        // a page.
+        140..=182 => {
             if !crate::protocol::watch_mapped() {
                 return Message::error(OFFLINE);
             }
-            let (base, first) = if n >= 160 { (0, (n - 160) as usize * 12) } else { (0x200 / 4, (n - 140) as usize * 12) };
+            let first = (n - 140) as usize * 12;
             let mut w = [0u32; 12];
             for (i, v) in w.iter_mut().enumerate() {
-                if first + i < 128 {
-                    *v = unsafe { ((0x003f_f000 + 4 * (base + first + i)) as *const u32).read_volatile() };
+                if first + i < 512 {
+                    *v = unsafe { ((0x003f_f000 + 4 * (first + i)) as *const u32).read_volatile() };
                 }
             }
             words_message(&w)

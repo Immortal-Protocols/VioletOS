@@ -21,11 +21,7 @@ static unsigned watch_ms(void) {
 
 void watch_slot(unsigned slot, unsigned kind, unsigned arg, unsigned detail) {
     if (watch_on != WATCH_MAGIC) return;
-    volatile uint32_t *w = (volatile uint32_t *)WATCH_VA + 4 * (slot % WATCH_SLOTS);
-    w[0] = w[0] + 1;
-    w[1] = kind << 24 | (arg & 0xffffffu);
-    w[2] = watch_ms();
-    w[3] = detail;
+    watch_store((volatile unsigned *)WATCH_VA, slot, kind, arg, watch_ms(), detail);
 }
 
 void watch_note(unsigned kind, unsigned arg, unsigned detail) {

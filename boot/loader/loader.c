@@ -473,10 +473,12 @@ void prepare(const void *dt)
     uint32_t crumbs[32];
     for (unsigned i = 0; i < 32; i++) crumbs[i] = ((volatile uint32_t *)0x43fffa00)[i];
     // And the watch words (platform/sel4/include/watch.h, 128 at
-    // 0x43ffe000): where every thread stood when the last boot ended. They
-    // become the previous boot's (at +0x200) and the live ones start empty.
-    uint32_t watch[128];
+    // 0x43ffe000 and their copy at 0x43ffe400): where every thread stood
+    // when the last boot ended. They become the previous boot's (at +0x200
+    // and +0x600) and the live ones start empty.
+    uint32_t watch[256];
     for (unsigned i = 0; i < 128; i++) watch[i] = ((volatile uint32_t *)0x43ffe000)[i];
+    for (unsigned i = 0; i < 128; i++) watch[128 + i] = ((volatile uint32_t *)0x43ffe400)[i];
 #endif
     stage_ram((void *)0x43e00000, 0, 0x200000);
     stage_ram((void *)0x43e00000, (const void *)radio_firmware, length);
@@ -484,6 +486,7 @@ void prepare(const void *dt)
     // (Not if the firmware reaches that far.)
     for (unsigned i = 0; length <= 0x1ffa00 && i < 32; i++) ((volatile uint32_t *)0x43fffa00)[i] = crumbs[i];
     for (unsigned i = 0; length <= 0x1fe000 && i < 128; i++) ((volatile uint32_t *)0x43ffe200)[i] = watch[i];
+    for (unsigned i = 0; length <= 0x1fe000 && i < 128; i++) ((volatile uint32_t *)0x43ffe600)[i] = watch[128 + i];
 #endif
     devinfo_handoff(dt);
     i2c_handoff(dt);
