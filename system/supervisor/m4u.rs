@@ -22,7 +22,7 @@
 //! MT6765's; as read on the phone they are at their reset values.
 //!
 //! No hardware here but `enable`'s writes through `Regs`: the host tests
-//! (tests/integration, scenarios/m4u.rs) build tables and walk them.
+//! (tests/integration, scenarios/swap.rs) build tables and walk them.
 #![cfg_attr(not(test), no_std)]
 
 pub const PAGE: u32 = 4096;
@@ -166,6 +166,26 @@ pub fn enable(m4u: &mut impl Regs, larb: &mut impl Regs, pt_base: u32, protect: 
     on
 }
 
+/// Put larb0's display ports back on physical addresses and the M4U's
+/// PT_BASE back to 0, as the bootloader leaves them: before the supervisor
+/// frees the table's memory to rebuild the system (supervisor.c
+/// `display_engine_release`), so the M4U never walks freed memory. The
+/// ports first, then the table, then a full TLB invalidate. Returns the
+/// display ports still translated (a mask, 0 when it worked).
+pub fn disable(m4u: &mut impl Regs, larb: &mut impl Regs) -> u32 {
+    use reg::*;
+    let mut on = 0;
+    for n in DISPLAY_PORTS {
+        let v = larb.read(larb_port(n));
+        larb.write(larb_port(n), v & !PORT_MMU);
+        on |= ((larb.read(larb_port(n)) & PORT_MMU) as u32) << n;
+    }
+    m4u.write(PT_BASE, 0);
+    m4u.write(INV_SEL, 3);
+    m4u.write(INVALIDATE, INVALIDATE_ALL);
+    on
+}
+
 /// The supervisor's entries (supervisor.c `display_iommu`).
 #[cfg(not(test))]
 mod root {
@@ -193,6 +213,10 @@ mod root {
     #[no_mangle]
     pub extern "C" fn m4u_enable(m4u: *mut u32, larb: *mut u32, pt_base: u32, protect: u32) -> u32 {
         enable(&mut Mmio(m4u), &mut Mmio(larb), pt_base, protect)
+    }
+    #[no_mangle]
+    pub extern "C" fn m4u_disable(m4u: *mut u32, larb: *mut u32) -> u32 {
+        disable(&mut Mmio(m4u), &mut Mmio(larb))
     }
     // The panic handler is root-history.a's (boot_trace.rs), as for verify.rs.
 }

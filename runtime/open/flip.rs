@@ -72,10 +72,13 @@ pub struct Flip {
     /// The front surface is the hardware layer: a SHOW need not wait for
     /// the beam (Display changes surfaces between the panel's frames).
     pub layer: bool,
-    /// A frame is open in `back` (what it lacked carried over), and
-    /// everything written into it since.
+    /// A frame is open in `back` (what it lacked carried over), everything
+    /// written into it since (carried rows included, for Display to clean
+    /// and copy), and what of that was drawn rather than carried (what the
+    /// other surface then lacks).
     open: bool,
     written: Area,
+    drawn: Area,
     /// What each surface lacks of the latest frame.
     stale: [Area; 2],
     /// The surface with the latest frame handed over (screenshots read it).
@@ -84,7 +87,16 @@ pub struct Flip {
 
 impl Flip {
     pub const fn new() -> Flip {
-        Flip { back: 0, ready: true, layer: false, open: false, written: Area::EMPTY, stale: [Area::EMPTY; 2], latest: None }
+        Flip {
+            back: 0,
+            ready: true,
+            layer: false,
+            open: false,
+            written: Area::EMPTY,
+            drawn: Area::EMPTY,
+            stale: [Area::EMPTY; 2],
+            latest: None,
+        }
     }
 
     /// Before writing `about` (and perhaps more) into the back surface:
@@ -113,6 +125,7 @@ impl Flip {
     pub fn wrote(&mut self, a: Area) {
         if self.open {
             self.written = self.written.union(a);
+            self.drawn = self.drawn.union(a);
         }
     }
 
@@ -123,14 +136,17 @@ impl Flip {
 
     /// The frame to hand over (SCREEN_SHOW): its surface and every area of
     /// it written this frame, carried rows included. None: no frame is open.
+    /// The other surface now lacks only what was drawn: the carried rows it
+    /// already holds.
     pub fn commit(&mut self) -> Option<(usize, Area)> {
         if !self.open {
             return None;
         }
         self.open = false;
         let w = core::mem::replace(&mut self.written, Area::EMPTY);
+        let drawn = core::mem::replace(&mut self.drawn, Area::EMPTY);
         let other = 1 - self.back;
-        self.stale[other] = self.stale[other].union(w);
+        self.stale[other] = self.stale[other].union(drawn);
         self.latest = Some(self.back);
         Some((self.back, w))
     }
@@ -248,6 +264,47 @@ mod tests {
         f.begin(Area::new(0, 100, W, 200), |_, _, a| carried.push(a)).unwrap();
         assert_eq!(carried, vec![Area::new(0, 0, W, 100), Area::new(0, 200, W, H)]);
         assert_eq!(f.written(), Area::new(0, 0, W, H), "carried rows are handed over too, to be cleaned for the panel");
+    }
+
+    #[test]
+    fn once_both_surfaces_agree_a_small_frame_carries_and_hands_over_only_its_own_rows() {
+        for layer in [false, true] {
+            let mut sc = Screen::new(layer);
+            assert!(sc.frame(0, H, 1));
+            sc.frame_done();
+            let mut carried = Vec::new();
+            for n in 0..6u32 {
+                let s = &mut sc.s;
+                let about = Area::new(0, 100, W, 110);
+                let b = sc.f.begin(about, |from, to, a| {
+                    carried.push((n, a));
+                    for y in a.y0..a.y1 {
+                        s[to][y as usize] = s[from][y as usize];
+                    }
+                });
+                let b = b.expect("ready");
+                for y in 100..110 {
+                    sc.s[b][y] = n + 2;
+                }
+                sc.f.wrote(about);
+                let (buf, shown) = sc.f.commit().unwrap();
+                if n >= 1 {
+                    assert_eq!(shown, about, "layer {layer}: frame {n} hands over more than it drew");
+                }
+                if layer && sc.front.is_some() && sc.front != Some(buf) {
+                    sc.waiting = Some(buf);
+                } else {
+                    sc.front = Some(buf);
+                }
+                sc.answer();
+                sc.frame_done();
+                assert_eq!(sc.shown()[0], 1, "layer {layer}: frame {n} lost the full frame's rows");
+                assert_eq!(sc.shown()[105], n + 2);
+            }
+            // Only the first small frame, into the surface that missed the full one.
+            assert!(carried.iter().all(|&(n, _)| n == 0), "layer {layer}: {carried:?}");
+            assert!(!carried.is_empty());
+        }
     }
 
     #[test]

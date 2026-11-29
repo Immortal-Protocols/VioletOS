@@ -522,7 +522,9 @@ pub fn run() -> ! {
             // Display's status page (services/display/process.rs `publish`):
             // the frame budget, the hardware layer and the display engine's
             // registers, 16 words per request selected by the index.
-            (0xc0, 0x46, 0, page) if page < 32 => {
+            // Index 64: the supervisor's record of the M4U, on the page after
+            // it (supervisor.c m4u_state, 0x0920a000).
+            (0xc0, 0x46, 0, page) if page < 32 || page == 64 => {
                 let mut out = [0; 64];
                 let src = (0x09209000 + usize::from(page) * 64) as *const u32;
                 for (i, dest) in out.chunks_exact_mut(4).enumerate() {

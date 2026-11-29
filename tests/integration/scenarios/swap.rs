@@ -214,3 +214,31 @@ fn the_m4u_is_turned_on_before_the_display_ports_are_switched_to_it() {
     }
     assert_eq!(larb.writes.len(), 4, "only the display's ports are written");
 }
+
+#[test]
+fn before_a_rebuild_the_display_ports_go_back_to_physical_and_the_table_is_dropped() {
+    use m4u::reg::*;
+    use m4u::Regs as _;
+    let mut mmu = Regs::default();
+    let mut larb = Regs::default();
+    for n in 4..8 {
+        larb.values.insert(m4u::larb_port(n), 1);
+    }
+    assert_eq!(m4u::enable(&mut mmu, &mut larb, TABLE_PA, 0x40cf_0000), 0xf);
+    (mmu.writes.clear(), larb.writes.clear());
+    // The supervisor then frees the table's memory (supervisor.c dismantle):
+    // the M4U must not walk it.
+    assert_eq!(m4u::disable(&mut mmu, &mut larb), 0, "a display port still translates");
+    assert_eq!(larb.writes.len(), 4, "only the display's ports are written");
+    for n in 0..4 {
+        assert_eq!(larb.read(m4u::larb_port(n)) & m4u::PORT_MMU, 0, "port {n}");
+    }
+    for n in 4..8 {
+        assert_eq!(larb.read(m4u::larb_port(n)), 1, "port {n}, the MDP's, as the bootloader left it");
+    }
+    let regs: Vec<usize> = mmu.writes.iter().map(|&(r, _)| r).collect();
+    assert_eq!(regs, vec![PT_BASE, INV_SEL, INVALIDATE], "the ports off the table before it goes");
+    assert_eq!(mmu.values[&PT_BASE], 0);
+    // The next build turns it on again.
+    assert_eq!(m4u::enable(&mut mmu, &mut larb, TABLE_PA + 0x10000, 0x40cf_0000), 0xf);
+}

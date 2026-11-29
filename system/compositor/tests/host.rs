@@ -651,6 +651,20 @@ fn bootloader_engine() -> planes::Engine {
 }
 
 #[test]
+fn without_the_m4u_confining_the_engine_display_never_writes_disp_ovl0() {
+    // As set up on the phone: a table, a protect page, all four display ports translated.
+    let (record, ports) = ([0x40ce_0000, 0x40cf_0000, 0xf], [1, 1, 1, 1]);
+    assert!(planes::confined(record, ports));
+    // The supervisor could not build or enable the table (it then maps
+    // DISP_OVL0 read-only): no layer, the copy path.
+    assert!(!planes::confined([0, 0, 0], ports), "no table");
+    assert!(!planes::confined([0x40ce_0000, 0x40cf_0000, 0x7], ports), "a display port did not switch");
+    assert!(!planes::confined([0x40ce_0000, 0, 0xf], ports), "no protect page");
+    // Its record says so, but a port reads physical: still no layer.
+    assert!(!planes::confined(record, [1, 1, 0, 1]));
+}
+
+#[test]
 fn a_layer_an_earlier_display_left_on_over_the_surface_is_turned_off_at_start() {
     use planes::ovl;
     let (pa, bytes) = (0xc600_0000, 720 * 1600 * 4 + 4096);

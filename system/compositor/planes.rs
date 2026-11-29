@@ -22,6 +22,18 @@ pub fn open_layer_rows(scene: &Scene, client: u32) -> Option<Rect> {
     (!r.is_empty() && r.x0 == 0 && r.x1 == W).then_some(r)
 }
 
+/// Whether DISP_OVL0 is Display's to write (services/display/process.rs
+/// `probe`): from the supervisor's record of the M4U, on a page Display maps
+/// read-only (supervisor.c `m4u_state`: PT_BASE, the protect page, the
+/// display ports translated), and larb0's four display ports as Display
+/// reads them. The supervisor maps DISP_OVL0 writable only when all four
+/// translate through its table (0xf); anything less and Display never
+/// writes it and copies the Open Runtime's rows instead, so a layer address
+/// can never read memory outside the table.
+pub fn confined(record: [u32; 3], larb_ports: [u32; 4]) -> bool {
+    record[0] != 0 && record[1] != 0 && record[2] == 0xf && larb_ports.iter().all(|p| p & 1 == 1)
+}
+
 /// DISP_OVL0's registers (MT6765: four layers, layer 0 at the bottom; the
 /// layout of MT8183's in Linux's drm/mediatek mtk_disp_ovl.c).
 pub mod ovl {

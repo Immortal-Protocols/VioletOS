@@ -35,14 +35,19 @@ const RING: usize = 0x0980_7000;
 const KEY_WINDOW: usize = 0x0981_0000;
 /// Handset: Display's status page, which USB Diagnostics reads
 /// (`moto-package display-status`), and the display engine's registers:
-/// DISP_OVL0 (0x1400b000; writable only in a `display_overlay` build) and
-/// SMI larb0 (0x14003000, read-only), the display's port to memory.
+/// DISP_OVL0 (0x1400b000; writable only in a `display_overlay` build on
+/// the AArch64 handset, and only once the M4U confines it: `M4U_RECORD`)
+/// and SMI larb0 (0x14003000, read-only), the display's port to memory.
 const STATUS: usize = 0x0981_1000;
 const OVL: usize = 0x0982_0000;
 const LARB0: usize = 0x0982_1000;
 /// The M4U (0x10205000, read-only): the IOMMU on larb0's way to memory,
 /// which the supervisor programs (system/supervisor/m4u.rs).
 const M4U: usize = 0x0982_2000;
+/// The supervisor's record of the M4U, read-only (supervisor.c `m4u_state`):
+/// PT_BASE, the protect page, the display ports translated, then the faults
+/// since boot.
+const M4U_RECORD: usize = 0x0981_2000;
 /// Where scanout and the Open Runtime's surfaces are (supervisor.c): 8 MiB
 /// each, one after the other.
 const SCANOUT_PA: u32 = 0x7945_0000;
@@ -116,6 +121,10 @@ struct Board {
     /// before and after `probe` had a transparent pixel read an address
     /// outside its table, and that address.
     confined: [u32; 9],
+    /// DISP_OVL0 is this process's to write: the supervisor says the M4U
+    /// confines the display engine and larb0's display ports read so
+    /// (planes::confined). Otherwise it is mapped read-only and never written.
+    writable: bool,
     /// The status page: when it was written last, and how often.
     published_ns: u64,
     sequence: u32,
@@ -142,6 +151,13 @@ impl Board {
         }
         let mut e = planes::Engine::read(&mut |r| ovl(r));
         if cfg!(all(display_overlay, target_arch = "aarch64")) {
+            let record = |i: usize| unsafe { ((M4U_RECORD + 4 * i) as *const u32).read_volatile() };
+            let larb = |n: usize| unsafe { ((LARB0 + 0x380 + 4 * n) as *const u32).read_volatile() };
+            self.writable = planes::confined([record(0), record(1), record(2)], [larb(0), larb(1), larb(2), larb(3)]);
+            // Not confined: DISP_OVL0 is read-only here, and the rows are copied.
+            if !self.writable {
+                return;
+            }
             let (after, writes) = e.reclaim(OPEN_SURFACE_PA[0], OPEN_SURFACES_BYTES);
             self.reclaimed = e.left_on(OPEN_SURFACE_PA[0], OPEN_SURFACES_BYTES);
             for &(reg, value) in writes.iter() {
@@ -212,7 +228,15 @@ impl Board {
         put(0, 0);
         put(1, self.sequence);
         let n = self.engine.map_or(0, |(_, n)| n as u32);
-        put(2, cfg!(display_overlay) as u32 | (self.engine.is_some() as u32) << 1 | (self.layer.is_some() as u32) << 2 | n << 8 | self.reclaimed << 16);
+        put(
+            2,
+            cfg!(display_overlay) as u32
+                | (self.engine.is_some() as u32) << 1
+                | (self.layer.is_some() as u32) << 2
+                | (self.writable as u32) << 3
+                | n << 8
+                | self.reclaimed << 16,
+        );
         put(3, self.layer.map_or(0, |r| r.y0 << 16 | r.y1));
         put(4, d.comp.layer_frames);
         // Words 13-15 (after the budget record's eight): flips at the end of a
@@ -384,8 +408,9 @@ impl Hardware for Board {
     }
     fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
         let Some((e, n)) = self.engine else { return false };
-        // Only a display_overlay build maps DISP_OVL0 writable (supervisor.c).
-        if !cfg!(all(moto_board, display_overlay)) {
+        // DISP_OVL0 is writable only in a display_overlay build, once the M4U
+        // confines it (supervisor.c); `probe` leaves `engine` None otherwise.
+        if !cfg!(all(moto_board, display_overlay)) || !self.writable {
             return false;
         }
         for &(reg, value) in e.program(n, rows, OPEN_SURFACE_PA[buf & 1], ovl(planes::ovl::SRC_CON)).iter() {
@@ -421,7 +446,7 @@ impl Hardware for Board {
         let _ = (buf, r);
     }
     fn want_frame_done(&mut self, on: bool) {
-        if !cfg!(all(moto_board, display_overlay)) || on == self.frame_wanted {
+        if !cfg!(all(moto_board, display_overlay)) || !self.writable || on == self.frame_wanted {
             return;
         }
         self.frame_wanted = on;
@@ -449,7 +474,7 @@ impl Board {
         self.frame_masked = true;
         self.frame_irqs = self.frame_irqs.wrapping_add(1);
         let status = ovl(OVL_INTSTA);
-        if cfg!(all(moto_board, display_overlay)) {
+        if cfg!(all(moto_board, display_overlay)) && self.writable {
             unsafe { ((OVL + OVL_INTSTA) as *mut u32).write_volatile(0) };
         }
         let done = status & OVL_FRAME_DONE != 0;
@@ -528,6 +553,7 @@ pub fn run() -> ! {
         frame_irqs: 0,
         frame_strays: 0,
         confined: [0; 9],
+        writable: false,
         published_ns: 0,
         sequence: 0,
     };
