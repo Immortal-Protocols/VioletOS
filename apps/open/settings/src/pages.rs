@@ -76,6 +76,8 @@ pub struct Status {
     pub wifi: String,
     pub bt_on: bool,
     pub bt_open: bool,
+    /// Devices the phone is bonded with (the host's `bonds=`).
+    pub bt_bonds: usize,
     pub shield_known: bool,
     pub shield_linked: bool,
     pub shield_rules: u32,
@@ -222,7 +224,11 @@ pub fn time_lines(s: &Status) -> (String, &'static str) {
 pub fn menu_value(s: &Status, section: Section) -> (String, bool) {
     match section {
         Section::Wifi => (s.wifi.clone(), s.wifi != "Not connected"),
-        Section::Bluetooth => ((if s.bt_on { "On" } else { "Off" }).into(), s.bt_on),
+        Section::Bluetooth => match (s.bt_on, s.bt_bonds) {
+            (false, _) => ("Off".into(), false),
+            (true, 0) => ("On".into(), true),
+            (true, n) => (format!("On · {n} paired"), true),
+        },
         Section::PhoneLink => {
             let shield = if !s.shield_known { "" } else if s.shield_linked { "Shield linked" } else { "Shield waiting" };
             let relay = match s.relay.as_str() {
@@ -261,16 +267,7 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
                 chevron(c, (r.x1 - 34) as f32, (r.y0 + r.height() / 2) as f32);
             }
         }
-        Section::Wifi | Section::Updates => {}
-        Section::Bluetooth => {
-            header(c, f, v, "‹ Settings", "Bluetooth");
-            let card = Rect::new(40, 230, W as i32 - 40, 390);
-            slab(c, card, 30.0, PAPER_RAISED);
-            f.medium(36.0).draw(c, if s.bt_on { "On" } else { "Off" }, 80, 300, if s.bt_on { VIOLET } else { CREAM });
-            let line = if s.bt_open { "In use by Bitchat" } else if s.bt_on { "Ready for nearby chat" } else { "The radio is not running" };
-            f.regular(27.0).draw(c, line, 80, 346, MUTED);
-            paragraph(c, &f.regular(28.0), "Bluetooth shares the phone's connectivity chip with Wi-Fi, so it runs while Wi-Fi is on. Bitchat uses it to chat with phones nearby, with no internet needed.", 44, 460, W as i32 - 88, MUTED);
-        }
+        Section::Wifi | Section::Updates | Section::Bluetooth => {}
         Section::PhoneLink => {
             header(c, f, v, "‹ Settings", "Phone Link");
             // Violet Shield.

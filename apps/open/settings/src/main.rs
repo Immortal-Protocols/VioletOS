@@ -1,6 +1,7 @@
 //! Settings: Wi-Fi, Bluetooth, the phone link (Violet Shield and Phone
 //! Internet), the clock's city, the apps Violet Agent built, the passcode,
 //! power off, and About.
+mod bluetooth;
 mod pages;
 mod wifi;
 mod wifi_ui;
@@ -35,6 +36,7 @@ fn status() -> Status {
         wifi: wifi::App::summary(),
         bt_on: bt.get("on").is_some_and(|v| v == "1"),
         bt_open: bt.get("open").is_some_and(|v| v == "1"),
+        bt_bonds: bt.get("bonds").and_then(|v| v.parse().ok()).unwrap_or(0),
         shield_known: sh.contains_key("linked"),
         shield_linked: sh.get("linked").is_some_and(|v| v == "1"),
         shield_rules: sh.get("rules").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -62,6 +64,7 @@ struct App {
     section: Section,
     status: Status,
     wifi: wifi::App,
+    bt: bluetooth::App,
     updates: updates::App,
     code: String,
     relay_on: bool,
@@ -99,6 +102,11 @@ impl App {
         self.refresh();
         if section == Section::Wifi {
             self.wifi.enter();
+        }
+        if section == Section::Bluetooth {
+            self.bt.enter();
+        } else {
+            self.bt.leave();
         }
         if section == Section::Updates {
             self.updates.enter();
@@ -202,6 +210,13 @@ impl App {
             }
             return true;
         }
+        if self.section == Section::Bluetooth {
+            self.bt.touch(kind, x, y);
+            if self.bt.exit {
+                self.go(Section::Menu);
+            }
+            return true;
+        }
         match kind {
             TOUCH_DOWN => {
                 self.down = Some((x, y));
@@ -240,6 +255,7 @@ fn main() {
         section: Section::Menu,
         status: status(),
         wifi: wifi::App::new(),
+        bt: bluetooth::App::new(),
         updates: updates::App::new(),
         code,
         relay_on,
@@ -256,6 +272,8 @@ fn main() {
     let draw = |c: &mut Canvas, app: &App| {
         if app.section == Section::Wifi {
             app.wifi.draw(c, &fonts);
+        } else if app.section == Section::Bluetooth {
+            app.bt.draw(c, &fonts);
         } else if app.section == Section::Updates {
             app.updates.draw(c, &fonts);
         } else {
@@ -272,6 +290,7 @@ fn main() {
             dirty = false;
         }
         let animating = (app.section == Section::Wifi && app.wifi.animating())
+            || app.section == Section::Bluetooth
             || (app.section == Section::Updates && app.updates.animating());
         let timeout = if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
         let mut next = match events.recv_timeout(timeout) {
@@ -288,6 +307,10 @@ fn main() {
                 dirty = true;
             } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
                 dirty |= app.touch(e.kind, e.x, e.y);
+            } else if let (Section::Wifi, Some(k)) = (app.section, violet::keyboard::from_event(&e)) {
+                // A Bluetooth keyboard types the password too.
+                app.wifi.hardware_key(k);
+                dirty = true;
             }
             next = events.try_recv().ok();
         }
@@ -296,6 +319,8 @@ fn main() {
             dirty = true;
         } else if app.section == Section::Wifi {
             dirty |= app.wifi.tick(&mut wifi_poll);
+        } else if app.section == Section::Bluetooth {
+            dirty |= app.bt.tick();
         } else if last_poll.elapsed() >= Duration::from_secs(if app.section == Section::PhoneLink { 1 } else { 3 }) {
             last_poll = Instant::now();
             let before = app.status.clone();
@@ -311,7 +336,7 @@ mod preview {
 
     fn status() -> Status {
         Status {
-            wifi: "LouieDog".into(), bt_on: true, bt_open: false, shield_known: true, shield_linked: true, shield_rules: 3,
+            wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_linked: true, shield_rules: 3,
             frozen: vec![], relay: "off".into(), relay_failure: 0, battery: 82, volume: 8, city: 1,
             clock_set: true, minute: 29_924_807, // 2026-11-24 02:47 UTC
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
@@ -349,7 +374,7 @@ mod preview {
         let fonts = Fonts::load();
         let s = status();
         let mut c = Canvas::new(violet::W, violet::H);
-        for (name, section) in [("menu", Section::Menu), ("bluetooth", Section::Bluetooth), ("phone", Section::PhoneLink),
+        for (name, section) in [("menu", Section::Menu), ("phone", Section::PhoneLink),
                                 ("time", Section::Time), ("apps", Section::AgentApps), ("passcode", Section::Passcode), ("about", Section::About), ("power", Section::Power)] {
             let v = pages::View { section, status: &s, code: "3FA94C0B17DE", relay_on: false, pressed: None, confirm: Some(1), note: "" };
             pages::draw(&mut c, &fonts, &v);

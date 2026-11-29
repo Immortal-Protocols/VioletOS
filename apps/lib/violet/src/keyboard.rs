@@ -5,6 +5,8 @@ use crate::{colors::*, rgb, Canvas, Color, Face, Fonts, Rect, W};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
     Char(char),
+    /// A character from a Bluetooth keyboard, as typed (its case is its own).
+    Typed(char),
     Shift,
     Back,
     Space,
@@ -134,6 +136,12 @@ impl Keyboard {
                 }
                 text.push(' ');
             }
+            Key::Typed(c) => {
+                if text.len() + c.len_utf8() > max {
+                    return false;
+                }
+                text.push(c);
+            }
             Key::Back => return text.pop().is_some(),
             Key::Go => return false,
             Key::Shift => {
@@ -168,7 +176,7 @@ impl Keyboard {
                     let shown = if self.page == Page::Letters && self.shift != Shift::Off { ch.to_ascii_uppercase() } else { ch };
                     label(c, &big, &shown.to_string());
                 }
-                Key::Space => label(c, &small, "space"),
+                Key::Space | Key::Typed(_) => label(c, &small, "space"),
                 Key::Go => label(c, &small, "Go"),
                 Key::Page(Page::Letters) => label(c, &small, "ABC"),
                 Key::Page(Page::Numbers) => label(c, &small, "123"),
@@ -247,5 +255,37 @@ mod tests {
         assert_eq!(s, "AbCD");
         k.press(Key::Back, &mut s, 63);
         assert_eq!(s, "AbC");
+    }
+}
+
+/// A Bluetooth keyboard's event as a key of this keyboard, for the same
+/// text field: a typed character (EVENT_TEXT), Backspace and Enter. Its
+/// other keys and every touch are None.
+pub fn from_event(e: &crate::Event) -> Option<Key> {
+    use crate::device::{KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, TEXT};
+    match (e.kind, e.code) {
+        (TEXT, _) => char::from_u32(e.value as u32).filter(|c| !c.is_control()).map(Key::Typed),
+        (KEY_DOWN, KEY_BACKSPACE) => Some(Key::Back),
+        (KEY_DOWN, KEY_ENTER) => Some(Key::Go),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod hardware {
+    use super::*;
+    #[test]
+    fn a_bluetooth_keyboard_types_into_the_same_field() {
+        let ev = |kind, code, value| crate::Event { kind, code, x: 0, y: 0, value };
+        let mut k = Keyboard::default();
+        let mut text = String::new();
+        for e in [ev(8, 0, 'H' as i32), ev(8, 0, 'i' as i32), ev(4, 0x12a, 0), ev(8, 0, '!' as i32), ev(8, 0, 9)] {
+            if let Some(key) = from_event(&e) {
+                k.press(key, &mut text, 63);
+            }
+        }
+        assert_eq!(text, "H!");
+        assert_eq!(from_event(&ev(4, 0x128, 0)), Some(Key::Go));
+        assert_eq!(from_event(&ev(1, 0, 0)), None);
     }
 }
