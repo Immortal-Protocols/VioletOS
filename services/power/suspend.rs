@@ -171,6 +171,58 @@ pub fn sleep_seconds(now: u64, alarm: Option<u64>) -> u32 {
     }
 }
 
+/// Automatic sleeps (`power suspend auto on|off|force`): off by default.
+/// On, the handset sleeps whenever policy.rs has decided to suspend (the
+/// screen is off and no wake lock is held) and no cable is in: on USB the
+/// phone stays awake, so the Mac's tools keep reaching USB Diagnostics.
+/// Force sleeps on the cable too (a test: USB goes and comes back with each
+/// sleep). After a wake that is not the user's the system stays up
+/// LINGER_MS, then sleeps again; the user's key turns the screen on (the
+/// Open Runtime counts the press), which ends policy's suspend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Off,
+    On,
+    Force,
+}
+
+pub const LINGER_MS: u64 = 5_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Auto {
+    pub mode: Mode,
+    linger_until: u64,
+}
+
+impl Auto {
+    pub const fn new() -> Self {
+        Self { mode: Mode::Off, linger_until: 0 }
+    }
+    pub fn set(&mut self, mode: Mode, now: u64) {
+        self.mode = mode;
+        // A change of mode waits like a wake, so its reply leaves first.
+        self.linger_until = now + LINGER_MS;
+    }
+    /// The length of the sleep to make now, if one is due: `suspend` is
+    /// policy's decision (Snapshot::suspended), `cable` whether VBUS is in.
+    pub fn due(&self, now: u64, suspend: bool, cable: bool, alarm: Option<u64>) -> Option<u32> {
+        let allowed = match self.mode {
+            Mode::Off => false,
+            Mode::On => !cable,
+            Mode::Force => true,
+        };
+        (allowed && suspend && now >= self.linger_until).then(|| sleep_seconds(now, alarm))
+    }
+    /// A sleep ended at `now`.
+    pub fn woke(&mut self, now: u64) {
+        self.linger_until = now + LINGER_MS;
+    }
+    /// Milliseconds until Power must look again, while sleeps may be due.
+    pub fn next_ms(&self, now: u64, suspend: bool) -> Option<u64> {
+        (self.mode != Mode::Off && suspend).then(|| self.linger_until.saturating_sub(now).clamp(1, 1_000))
+    }
+}
+
 /// The hardware around a sleep.
 pub trait Parts {
     /// How many parts the board gates while asleep (at most 32).
@@ -212,6 +264,25 @@ mod tests {
         assert_eq!(wake_bits(R12_CONN2AP), WAKE_NETWORK);
         assert_eq!(wake_bits(R12_USB_CDSC), WAKE_TIMER);
         assert_eq!(wake_bits(0), 0);
+    }
+
+    #[test]
+    fn automatic_sleeps() {
+        let mut a = Auto::new();
+        assert_eq!(a.due(10_000, true, false, None), None, "off by default");
+        a.set(Mode::On, 0);
+        assert_eq!(a.due(1_000, true, false, None), None, "the reply leaves first");
+        assert_eq!(a.due(LINGER_MS, true, false, None), Some(HOUSEKEEPING_S));
+        assert_eq!(a.due(LINGER_MS, true, true, None), None, "never on the cable");
+        assert_eq!(a.due(LINGER_MS, false, false, None), None, "only when policy suspends");
+        a.woke(100_000);
+        assert_eq!(a.due(100_000 + LINGER_MS - 1, true, false, None), None);
+        assert_eq!(a.next_ms(100_000, true), Some(1_000));
+        assert_eq!(a.due(100_000 + LINGER_MS, true, false, Some(100_000 + LINGER_MS + 2_500)), Some(3));
+        a.set(Mode::Force, 0);
+        assert_eq!(a.due(LINGER_MS, true, true, None), Some(HOUSEKEEPING_S));
+        a.set(Mode::Off, 0);
+        assert_eq!(a.next_ms(LINGER_MS, true), None);
     }
 
     #[test]

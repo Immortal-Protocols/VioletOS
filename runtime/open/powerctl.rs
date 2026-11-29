@@ -16,7 +16,9 @@
 //!                monitor's answers, the SPM's wake registers, the totals,
 //!                and from 16 the sleeps, the last first (developer).
 //!   power suspend S N  N sleeps of S seconds to RAM, eight seconds apart;
-//!                `power suspend stop` ends a run (developer).
+//!                `power suspend stop` ends a run; `power suspend auto on|off|force`
+//!                sleeps whenever the screen is off, no lock is held and (but
+//!                for force) no cable is in (developer).
 //!   power spm-firmware N  the SPM firmware image the monitor runs (developer).
 //!
 //! The accounting lives in the Power service (services/power/policy.rs),
@@ -244,6 +246,16 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
                 out += "none\n";
             }
             out
+        }
+        (Some("power"), Some("suspend"), Some("auto")) => {
+            let mode = match words.next() {
+                Some("off") => 0,
+                Some("on") => 1,
+                Some("force") => 2,
+                _ => return String::from("error\n"),
+            };
+            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_AUTO | mode, 0);
+            if r.op == OK { alloc::format!("ok auto={}\n", r.value) } else { String::from("error\n") }
         }
         (Some("power"), Some("suspend"), Some(s)) => {
             // `power suspend S N` or `power suspend stop`.

@@ -272,6 +272,14 @@
       "rights": "rw"
     },
     {
+      "owner": "supervisor",
+      "pa": "0x1000b000",
+      "va": "0x0970b000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
       "owner": "power",
       "pa": "0x1000c000",
       "va": "0x09001000",

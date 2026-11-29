@@ -11,12 +11,16 @@
 //! - GET POWER_SUSPEND|page: 0-8 the monitor's answers to power.h's nine
 //!   questions (PSCI version and features, SMCCC version, the SPM's firmware
 //!   status and wake sources); 9 the SPM's wake registers; 10 the DRAM the
-//!   loader saw and the totals; 16+n the nth most recent sleep.
+//!   loader saw, the totals, and in its last word the sleeps the supervisor
+//!   made, the automatic mode (bits 24-25) and the cable (bit 28); 16+n the
+//!   nth most recent sleep.
+//! - EXECUTE POWER_SUSPEND_AUTO|mode: automatic sleeps off, on, or forced
+//!   on the cable (services/power/suspend.rs Auto).
 //! - EXECUTE POWER_SUSPEND|count with the seconds in arg: a run of sleeps
 //!   (services/power/suspend.rs Run); count 0 stops one.
 //! - EXECUTE POWER_SUSPEND_FIRMWARE|index: which SPM firmware the monitor
 //!   runs (the factory kernel's mtk_spm_init does this once at boot).
-use crate::process::suspend::{sleep_once, Log, Outcome, Parts, Record, Run};
+use crate::process::suspend::{sleep_once, Auto, Log, Mode, Outcome, Parts, Record, Run};
 use crate::protocol::*;
 
 /// The supervisor's life endpoint (supervisor.c grants it to Power in slot 7).
@@ -109,6 +113,15 @@ impl Parts for Board {
 
 static mut LOG: Log = Log::new();
 static mut RUN: Run = Run::idle();
+static mut AUTO: Auto = Auto::new();
+fn auto() -> &'static mut Auto {
+    unsafe { &mut *core::ptr::addr_of_mut!(AUTO) }
+}
+/// MT6357 CHR_CON0 bit 4 (RGS_CHRDET, the factory kernel's chrdet_int_handler):
+/// VBUS is in.
+pub fn cable() -> bool {
+    super::pmic_read(0x0a88).is_some_and(|v| v & 0x10 != 0)
+}
 /// The last sleep's ten supervisor words, for page 9.
 static mut LAST: [u32; 10] = [0; 10];
 
@@ -128,14 +141,24 @@ pub fn sleep_now(seconds: u32, now_after: impl FnOnce() -> u64) -> Outcome {
     outcome
 }
 
-/// Power's loop: a sleep of the cable's run if one is due. Milliseconds
-/// until the run needs Power again.
-pub fn tick(now: u64, clock: fn() -> u64) -> Option<u64> {
+/// Power's loop: a sleep of the cable's run if one is due, else an
+/// automatic one (`asleep`: policy has decided to suspend). Milliseconds
+/// until Power must look again.
+pub fn tick(now: u64, clock: fn() -> u64, asleep: bool) -> Option<u64> {
     if let Some(seconds) = run().due(now) {
         sleep_now(seconds, clock);
         run().done(clock());
+    } else if run().left == 0 {
+        if let Some(seconds) = auto().due(now, asleep, cable(), None) {
+            sleep_now(seconds, clock);
+            auto().woke(clock());
+        }
     }
-    run().next_ms(clock())
+    let now = clock();
+    match (run().next_ms(now), auto().next_ms(now, asleep)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 fn words_message(words: &[u32]) -> Message {
@@ -167,7 +190,8 @@ pub fn page(n: u32) -> Message {
             let d = |i: usize| unsafe { ((DRAM_HANDOFF + 4 * i) as *const u32).read_volatile() };
             let l = log();
             let last = unsafe { *core::ptr::addr_of!(LAST) };
-            words_message(&[d(0), d(1), d(2), d(3), l.count, l.failures, l.asleep_ms as u32, l.woke_by[0], l.woke_by[1], l.woke_by[2], l.woke_by[3], last[9]])
+            let mode = match auto().mode { Mode::Off => 0, Mode::On => 1, Mode::Force => 2 };
+            words_message(&[d(0), d(1), d(2), d(3), l.count, l.failures, l.asleep_ms as u32, l.woke_by[0], l.woke_by[1], l.woke_by[2], l.woke_by[3], last[9] | mode << 24 | u32::from(cable()) << 28])
         }
         16..=47 => match log().recent((n - 16) as usize) {
             Some(r) => words_message(&[r.seconds, r.outcome.refused, r.outcome.slept_ms, r.outcome.r12, r.outcome.raw, r.at, r.gated, r.outcome.key]),
@@ -177,8 +201,19 @@ pub fn page(n: u32) -> Message {
     }
 }
 
-/// EXECUTE POWER_SUSPEND|count (arg seconds) or POWER_SUSPEND_FIRMWARE|index.
+/// EXECUTE POWER_SUSPEND|count (arg seconds), POWER_SUSPEND_FIRMWARE|index
+/// or POWER_SUSPEND_AUTO|mode.
 pub fn execute(value: u32, arg: u32, now: u64) -> Message {
+    if value & !0xff == POWER_SUSPEND_AUTO {
+        let mode = match value & 0xff {
+            0 => Mode::Off,
+            1 => Mode::On,
+            2 => Mode::Force,
+            _ => return Message::error(INVALID),
+        };
+        auto().set(mode, now);
+        return Message::result(value & 0xff);
+    }
     if value & !0xff == POWER_SUSPEND_FIRMWARE {
         let (result, w) = platform(EXECUTE, SUSPEND_FIRMWARE | (value & 0xff));
         return if result == 0 { Message::result(w[0]) } else { Message::error(INVALID) };

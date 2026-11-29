@@ -175,7 +175,11 @@ pub fn run() -> ! {
             let next = manager.next_tick(&board, now_ms());
             // A run of sleeps to RAM the cable asked for (the handset).
             #[cfg(moto_board)]
-            let next = match (next, power_backend::suspend_tick(now_ms(), now_ms)) {
+            // Policy's decision to suspend: the screen off and no lock held.
+            #[cfg(moto_board)]
+            let asleep = manager.snapshot(&board, now_ms()).suspended;
+            #[cfg(moto_board)]
+            let next = match (next, power_backend::suspend_tick(now_ms(), now_ms, asleep)) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
@@ -215,7 +219,7 @@ pub fn run() -> ! {
             #[cfg(moto_board)]
             (3,POWER,GET) if m.value & !0xff == POWER_SUSPEND => power_backend::suspend_page(m.value & 0xff),
             #[cfg(moto_board)]
-            (3,POWER,EXECUTE) if m.value & !0xff == POWER_SUSPEND || m.value & !0xff == POWER_SUSPEND_FIRMWARE =>
+            (3,POWER,EXECUTE) if matches!(m.value & !0xff, POWER_SUSPEND | POWER_SUSPEND_FIRMWARE | POWER_SUSPEND_AUTO) =>
                 power_backend::suspend_execute(m.value, m.arg, now),
             (3,POWER,GET) => power_backend::read(),
             (3,POWER_KEY,GET) => power_backend::key(),

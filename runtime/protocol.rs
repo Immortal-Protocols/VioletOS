@@ -118,6 +118,9 @@ pub const POWER_DVFS: u32 = 0x500;
 // SPM firmware image the monitor runs.
 pub const POWER_SUSPEND: u32 = 0x600;
 pub const POWER_SUSPEND_FIRMWARE: u32 = 0x700;
+// EXECUTE POWER_SUSPEND_AUTO|mode: automatic sleeps off (0), on (1: with the
+// screen off, no wake lock and no cable), or forced on the cable too (2, a test).
+pub const POWER_SUSPEND_AUTO: u32 = 0x800;
 pub const POWER_INFO_SENSOR: u32 = 1;
 pub const POWER_INFO_SENSOR_FAILED: u32 = 2;
 pub const POWER_INFO_DVFS: u32 = 4;
