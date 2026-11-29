@@ -336,12 +336,12 @@
       "rights": "rw"
     },
     {
-      "owner": "power",
+      "owner": "context",
       "pa": "0x11c50000",
       "va": "0x09003000",
       "bits": 12,
       "frames": 1,
-      "rights": "rw"
+      "rights": "r"
     },
     {
       "owner": "usb_diag",

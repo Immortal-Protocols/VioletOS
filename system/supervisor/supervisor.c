@@ -1586,8 +1586,11 @@ static void wire(void) {
     for (unsigned off = 0; off < 0x6000; off += PAGE)
       map_device(0x11c10000 + off, 0x09020000 + off, 12);
   }
-  // The eFuse shadow: the chip's speed bin, for Power's operating points.
-  device(POWER, 0x11c50000, 0x09003000, 12);
+  // The eFuse controller, read-only: Power shows a few of its words (`power
+  // hw 2`) and never programs a fuse (the speed bin comes from LK's devinfo
+  // copy, which the loader leaves).
+  mapping = &procs[POWER].task;
+  map_device_rights(0x11c50000, 0x09003000, 12, seL4_CanRead);
   device(USB_DIAG, 0x11cc0000, 0x09001000, 12);
   if (procs[CAMERA].package) {
     // MMSYS config (the camera's bridge to the MM bus is one of its clock

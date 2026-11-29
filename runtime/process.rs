@@ -298,6 +298,10 @@ impl Runtime {
             (EXECUTE, RADIO) if who == LAUNCHER => self.forward(who, 7, m),
             // Phone Internet: the Open Runtime asks for Settings (runtime/open/wifi.rs).
             (GET | EXECUTE, RELAY) if who == LAUNCHER || who == OPEN_APPS => self.forward(who, 7, m),
+            // The raw power hardware (`power hw`): the Open Runtime only, which
+            // allows the cable and system apps (sysui.rs). Its pages start
+            // ADC conversions and busy loops at Power's priority.
+            (GET, POWER) if m.value & !0xff == POWER_HW && who != OPEN_APPS => Message::error(DENIED),
             (GET, POWER) => self.forward(who, 8, m),
             (GET, VOLUME | PLAYBACK | MICROPHONE) => audio(m),
             // Volume is shared. Only the app on screen may change it, make sound
@@ -668,6 +672,14 @@ mod tests {
                 assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, value) == Some(8), who == OPEN_APPS, "governor mode by {who}");
             }
             assert!(denied(&mut rt, who, EXECUTE, POWER, POWER_DVFS + 0x100));
+            // The raw power hardware pages: the Open Runtime only; the rest of
+            // GET POWER (the battery, POWER_INFO, the lock table) for anyone.
+            for page in [0, 3, 5, 0xff] {
+                assert_eq!(lane_of(&mut rt, who, GET, POWER, POWER_HW | page) == Some(8), who == OPEN_APPS, "power hw {page} by {who}");
+            }
+            for value in [0, POWER_INFO, POWER_LOCKS] {
+                assert_eq!(lane_of(&mut rt, who, GET, POWER, value), Some(8), "GET POWER {value:#x} by {who}");
+            }
             // Wi-Fi: scanning and profiles through the Open Runtime only;
             // the radio switch for the launcher, and "on" for the Open Runtime.
             for (op, key) in [(GET, SCAN), (GET, PROFILE), (EXECUTE, PROFILE), (EXECUTE, WIFI_SECRET)] {

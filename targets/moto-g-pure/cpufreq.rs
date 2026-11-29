@@ -24,9 +24,11 @@
 //!   (valid at any supply), as the vendor does when it cannot hop.
 //! - A domain this file does not drive (the LL cluster, which VioletOS never
 //!   starts) sets a floor: the supply never goes below what its clock needs.
+//! - Only a bin the vendor names explicitly and that has run on hardware
+//!   (`checked_level`: bin 4); for any other the caller does not start.
 //! - Before driving anything, `start` checks what the bootloader left against
-//!   the table: an unknown bin, a mux not on its PLL, a clock above the table
-//!   or a supply below what the clocks need, and it refuses (no scaling).
+//!   the table: a mux not on its PLL, a clock above the table or a supply
+//!   below what the clocks need, and it refuses (no scaling).
 //!
 //! All hardware access is through `Hw`, so this is pure logic.
 
@@ -45,8 +47,11 @@ pub struct Point {
 pub mod tables;
 
 /// The vendor kernel's speed bin (`_mt_cpufreq_get_cpu_level`): `segment` is
-/// the eFuse word at 0x11c50078, `ly` the word at 0x11c50210 (bit 1 used).
-pub fn cpu_level(segment: u32, ly: u32) -> usize {
+/// eFuse data word 30, `ly` data word 132 (bit 1 used). None where the vendor
+/// falls back to its default (bin 3, the MT6765's 2.3 GHz table) for a
+/// segment it does not name: 0, above 32, or a bit outside its list. A
+/// misread word must not choose a table, so that is no bin at all here.
+pub fn cpu_level(segment: u32, ly: u32) -> Option<usize> {
     let by_segment = match segment {
         2 | 5 => 2,
         3 | 4 => 3,
@@ -59,18 +64,39 @@ pub fn cpu_level(segment: u32, ly: u32) -> usize {
             } else if bit == 31 {
                 7
             } else {
-                3
+                return None;
             }
         }
-        _ => 3,
+        _ => return None,
     };
-    if ly >> 1 & 1 == 0 {
+    Some(if ly >> 1 & 1 == 0 {
         by_segment
     } else if segment == 32 {
         8
     } else {
         5
-    }
+    })
+}
+
+/// The bins whose tables have run on hardware: bin 4 (the MT6762, Helio
+/// G25), this phone's. Another bin is refused rather than run untried.
+pub const CHECKED_LEVELS: [usize; 1] = [4];
+
+/// The bin to scale with, from the two eFuse words: one the vendor names
+/// explicitly and that has run on hardware, or None (no scaling).
+pub fn checked_level(segment: u32, ly: u32) -> Option<usize> {
+    cpu_level(segment, ly).filter(|l| CHECKED_LEVELS.contains(l))
+}
+
+/// The loader's devinfo hand-off (boot/loader/loader.c `devinfo_handoff`, at
+/// 0x43ffff60): "DEV" and 1 when LK passed `atag,devinfo`, the property's
+/// length in words, then its words 0-2, 31-35, 133-137 and 3. The vendor's
+/// data word i is the property's word i + 1, so the segment (data word 30)
+/// is hand-off word 5 and "ly" (data word 132) hand-off word 10. None
+/// without the magic or with a property too short to hold both.
+pub const DEVINFO_MAGIC: u32 = 0x4445_5601;
+pub fn devinfo_bin_words(handoff: &[u32; 16]) -> Option<(u32, u32)> {
+    (handoff[0] == DEVINFO_MAGIC && handoff[1] >= 138).then_some((handoff[5], handoff[10]))
 }
 
 // APMIXED: each PLL's CON0 (bit 0 enables it) and CON1.
@@ -337,8 +363,11 @@ impl Cpufreq {
         ok
     }
 
-    /// Back to what the bootloader left: the supply first if that is higher,
-    /// the clocks first if they were faster. False if a step failed.
+    /// Back to what the bootloader left for the L cluster and the CCI: the
+    /// supply first if that is higher, the clocks first if they were faster.
+    /// The LL cluster stays parked at its slowest point (it is not running).
+    /// False if a step failed; `index` is then still a point the supply
+    /// carries the clocks at.
     pub fn restore(&mut self, hw: &mut impl Hw) -> bool {
         let b = self.boot;
         let up = b.vproc_uv >= self.vproc_uv;
@@ -346,8 +375,10 @@ impl Cpufreq {
             return false;
         }
         let ok = program_raw(hw, &L, b.l_con1, b.l_div) && program_raw(hw, &CCI, b.cci_con1, b.cci_div);
-        // The point whose clocks are at or above the boot clocks.
-        self.index = (0..16).find(|&i| self.l_table()[i].khz + 2_000 >= b.l_khz && self.cci_table()[i].khz + 2_000 >= b.cci_khz).unwrap_or(15);
+        // The point whose clocks are at or above the boot clocks; if a domain
+        // did not take, it may still be at the old point, so the faster.
+        let boot = (0..16).find(|&i| self.l_table()[i].khz + 2_000 >= b.l_khz && self.cci_table()[i].khz + 2_000 >= b.cci_khz).unwrap_or(15);
+        self.index = if ok { boot } else { self.index.max(boot) };
         ok && (up || self.restore_supply(hw))
     }
     fn restore_supply(&mut self, hw: &mut impl Hw) -> bool {
@@ -355,14 +386,22 @@ impl Cpufreq {
         if b.vsram_uv > self.vsram_uv && !self.set_rail(hw, VSRAM_PROC, self.vsram_uv, b.vsram_uv) {
             return false;
         }
-        let ok = self.set_rail(hw, VPROC, self.vproc_uv, b.vproc_uv);
-        self.vproc_uv = if ok { b.vproc_uv } else { self.vproc_uv.min(b.vproc_uv) };
-        if b.vsram_uv < self.vsram_uv && self.set_rail(hw, VSRAM_PROC, self.vsram_uv, b.vsram_uv) {
-            self.vsram_uv = b.vsram_uv;
-        } else if b.vsram_uv > self.vsram_uv {
+        if b.vsram_uv > self.vsram_uv {
             self.vsram_uv = b.vsram_uv;
         }
-        ok
+        if !self.set_rail(hw, VPROC, self.vproc_uv, b.vproc_uv) {
+            // VPROC may be at either value: count on the lower for the
+            // clocks, and leave VSRAM_PROC where it is (above both), as
+            // set_supply does.
+            self.vproc_uv = self.vproc_uv.min(b.vproc_uv);
+            return false;
+        }
+        self.vproc_uv = b.vproc_uv;
+        // VSRAM_PROC comes down only after VPROC did.
+        if b.vsram_uv < self.vsram_uv && self.set_rail(hw, VSRAM_PROC, self.vsram_uv, b.vsram_uv) {
+            self.vsram_uv = b.vsram_uv;
+        }
+        true
     }
 
     /// The highest point index usable (the VSRAM limit without a rule).
@@ -428,7 +467,8 @@ impl Cpufreq {
 
     /// Move the L cluster and the CCI to point `to`. The supply must already
     /// carry it (going up, `set_supply` first). False if a domain did not
-    /// take; the point is then the slower of the two, which the supply carries.
+    /// take; the point is then counted as the faster of the two, which the
+    /// supply carries (so no later step lowers the supply under it).
     pub fn set_point(&mut self, hw: &mut impl Hw, to: usize) -> bool {
         if to > 15 || to < self.floor || to > self.top() || self.l_table()[to].uv > self.vproc_uv {
             return false;

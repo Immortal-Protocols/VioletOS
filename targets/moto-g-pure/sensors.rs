@@ -1,5 +1,5 @@
-//! The handset's temperature readings, as pure conversions (host-tested in
-//! test_cpufreq.rs).
+//! The handset's temperature readings and the load meter's arithmetic, as
+//! pure functions (host-tested in test_cpufreq.rs).
 //!
 //! The battery's thermistor: MT6357 AUXADC channel 3 (BAT_TEMP), 12 bits of
 //! 1.8 V, read straight (the factory tree's resistance-ratio 1:1). The
@@ -55,4 +55,70 @@ pub fn battery_mc(sample: u16) -> Option<i32> {
 /// here reads.
 pub fn chip_temp_mv(sample: u16) -> u32 {
     u32::from(sample & 0xfff) * PULL_UP_MV / 4096
+}
+
+/// The supervisor's load meter (system/supervisor/loadmeter.h): cumulative
+/// counts of its windows, their length and the time others took in them.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct MeterCount {
+    pub runs: u32,
+    pub window: u64,
+    pub busy: u64,
+}
+/// One read of the meter's page: its sequence number before, the counts,
+/// the sequence number after.
+pub type MeterRead = (u32, MeterCount, u32);
+/// A consistent read under the meter's sequence number (odd while it
+/// writes, changed if it wrote meanwhile): up to five tries, then the last.
+pub fn meter_snapshot(mut read: impl FnMut() -> MeterRead) -> MeterCount {
+    let mut r = read();
+    for _ in 0..4 {
+        if r.0 & 1 == 0 && r.0 == r.2 {
+            break;
+        }
+        r = read();
+    }
+    r.1
+}
+/// Kicks the meter gets a second (the supervisor's LM_KICK_MS).
+pub const METER_KICK_MS: u64 = 100;
+/// No new window for this long reads as full load: the meter runs below
+/// every other thread, so a saturated CPU starves it.
+pub const METER_STARVED_MS: u64 = 350;
+/// The load from the meter's counts since the last look.
+pub struct Meter {
+    last: MeterCount,
+    at: u64,
+    load: Option<u32>,
+}
+impl Meter {
+    pub const fn new() -> Self {
+        Self { last: MeterCount { runs: 0, window: 0, busy: 0 }, at: 0, load: None }
+    }
+    /// The busy share of the windows since the last look, raised by the
+    /// share of kicks missed (the meter misses them when the CPU is busy;
+    /// one missing is only the kick's phase). No meter (no window ever): None.
+    pub fn load(&mut self, now: u64, c: MeterCount) -> Option<u32> {
+        if c.runs == 0 {
+            return None;
+        }
+        if c.runs == self.last.runs {
+            if now.saturating_sub(self.at) >= METER_STARVED_MS {
+                self.load = Some(100);
+            }
+            return self.load;
+        }
+        let measured = (c.busy.wrapping_sub(self.last.busy) * 100 / c.window.wrapping_sub(self.last.window).max(1)).min(100) as u32;
+        let expected = (now.saturating_sub(self.at) / METER_KICK_MS).max(1) as u32;
+        let got = c.runs.wrapping_sub(self.last.runs);
+        let missed = if self.at != 0 && expected > got + 1 { (expected - got - 1) * 100 / expected } else { 0 };
+        self.last = c;
+        self.at = now;
+        self.load = Some(measured.max(missed).min(100));
+        self.load
+    }
+    /// The last figure, for `power hw 5`.
+    pub fn last(&self) -> Option<u32> {
+        self.load
+    }
 }

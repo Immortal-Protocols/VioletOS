@@ -46,6 +46,10 @@ struct Model {
     level: usize,
     /// The regulators stop following their selectors (a failed read-back).
     stuck: bool,
+    /// Only VPROC stops following its selector.
+    vproc_stuck: bool,
+    /// VPROC's setting while it is stuck (the regulator does not follow).
+    written: Option<u16>,
     writes: usize,
     pll_writes: usize,
     clock_us: u64,
@@ -106,6 +110,11 @@ impl Hw for Model {
         if addr == VPROC.da {
             return Some(if self.stuck { 0x3b2d } else { 0x3b00 | self.pmic[&VPROC.vosel] });
         }
+        if addr == VPROC.vosel && self.vproc_stuck {
+            // What was written reads back from the setting register; the
+            // regulator itself (above) stays where it was.
+            return self.written.or(self.pmic.get(&addr).copied());
+        }
         if addr == VSRAM_PROC.da {
             return Some(if self.stuck { 0x3d23 } else { self.pmic[&VSRAM_PROC.vosel] << 8 | 0x23 });
         }
@@ -120,7 +129,9 @@ impl Hw for Model {
         } else {
             assert!((900_000..=1_125_000).contains(&uv), "VSRAM {uv} uV");
         }
-        if !self.stuck {
+        if addr == VPROC.vosel && self.vproc_stuck {
+            self.written = Some(value & 0x7f);
+        } else if !self.stuck {
             self.pmic.insert(addr, value & 0x7f);
         }
         self.writes += 1;
@@ -135,15 +146,70 @@ impl Hw for Model {
 #[test]
 fn the_vendor_speed_bins() {
     // This phone: segment 1, "ly" 1 (bit 1 clear): the MT6762's 2.0 GHz bin.
-    assert_eq!(cpu_level(1, 1), 4);
-    for (segment, ly, level) in [(0, 0, 3), (2, 0, 2), (5, 0, 2), (3, 0, 3), (4, 0, 3), (7, 0, 4), (8, 0, 4), (9, 0, 4), (15, 0, 4), (25, 0, 4),
-                                 (20, 0, 6), (32, 0, 7), (6, 0, 3), (33, 0, 3), (1, 2, 5), (0, 2, 5), (32, 2, 8)] {
-        assert_eq!(cpu_level(segment, ly), level, "segment {segment} ly {ly}");
+    assert_eq!(cpu_level(1, 1), Some(4));
+    for (segment, ly, level) in [(2, 0, 2), (5, 0, 2), (3, 0, 3), (4, 0, 3), (7, 0, 4), (8, 0, 4), (9, 0, 4), (15, 0, 4), (25, 0, 4),
+                                 (20, 0, 6), (32, 0, 7), (1, 2, 5), (32, 2, 8)] {
+        assert_eq!(cpu_level(segment, ly), Some(level), "segment {segment} ly {ly}");
+    }
+    // Where the vendor falls back to bin 3 (the MT6765's 2.3 GHz) for a
+    // segment it does not name, there is no bin: a misread word picks nothing.
+    for (segment, ly) in [(0, 0), (6, 0), (10, 0), (33, 0), (0xffff_ffff, 0), (0, 2), (6, 2), (0x8000_0001, 2)] {
+        assert_eq!(cpu_level(segment, ly), None, "segment {segment:#x} ly {ly}");
+    }
+    // Only bin 4 has run on hardware: the others are refused.
+    assert_eq!(checked_level(1, 1), Some(4));
+    for (segment, ly) in [(2, 0), (3, 0), (20, 0), (32, 0), (1, 2), (32, 2), (0, 0)] {
+        assert_eq!(checked_level(segment, ly), None, "segment {segment} ly {ly}");
     }
     // Bin 4 tops out at the G25's 2.0 GHz, its LL cluster at 1.5 GHz.
     assert_eq!(tables::L[4][15].khz, 2_001_000);
     assert_eq!(tables::LL[4][15].khz, 1_500_000);
     assert_eq!(tables::L[4][0], Point { khz: 900_000, uv: 600_000, postdiv: 2, clkdiv: 1 });
+}
+
+/// The loader's hand-off as boot/loader/loader.c builds it, read from that
+/// file: which property words it copies, in order.
+fn loader_devinfo_words() -> Vec<usize> {
+    let src = include_str!("../../boot/loader/loader.c");
+    let at = src.find("static void devinfo_handoff").expect("devinfo_handoff in loader.c");
+    let list = &src[at..];
+    let open = list.find("words[").unwrap();
+    let body = &list[list[open..].find('{').unwrap() + open + 1..];
+    let body = &body[..body.find('}').unwrap()];
+    body.split(',').map(|w| w.trim().parse().unwrap()).collect()
+}
+
+#[test]
+fn the_bin_words_come_from_the_loaders_hand_off() {
+    let words = loader_devinfo_words();
+    assert_eq!(words.len(), 14);
+    // A property of 201 words (this phone's length, `hw10` 0xc9) whose
+    // word i is i, except the two the vendor reads: data word 30 (the
+    // segment) is the property's word 31, data word 132 ("ly") its word 133.
+    let mut prop: Vec<u32> = (0..201).collect();
+    prop[31] = 1;
+    prop[133] = 1;
+    let mut out = [0u32; 16];
+    out[0] = DEVINFO_MAGIC;
+    out[1] = prop.len() as u32;
+    for (i, &w) in words.iter().enumerate() {
+        out[2 + i] = prop[w];
+    }
+    assert_eq!(devinfo_bin_words(&out), Some((1, 1)));
+    assert_eq!(devinfo_bin_words(&out).and_then(|(s, l)| checked_level(s, l)), Some(4));
+    // A segment one word off would be the neighbours' (30 or 32): never these.
+    prop[31] = 31;
+    for (i, &w) in words.iter().enumerate() {
+        out[2 + i] = prop[w];
+    }
+    assert_eq!(devinfo_bin_words(&out), Some((31, 1)));
+    // No property ("DEV" and 0), or one too short: no words.
+    let mut none = out;
+    none[0] = 0x4445_5600;
+    assert_eq!(devinfo_bin_words(&none), None);
+    let mut short = out;
+    short[1] = 137;
+    assert_eq!(devinfo_bin_words(&short), None);
 }
 
 #[test]
@@ -208,6 +274,8 @@ struct Phone {
     c: Cpufreq,
     opps: &'static [Opp],
     load: u32,
+    /// The battery thermistor's sample (sensors.rs), or None: no sensor.
+    temp: Option<u16>,
 }
 impl Phone {
     fn boot() -> Phone {
@@ -217,15 +285,22 @@ impl Phone {
         assert_eq!(mhz(m.khz(&LL)), 400);
         assert!(c.set_point(&mut m, 0) && c.set_supply(&mut m, 600_000));
         let opps: Vec<Opp> = c.l_table().iter().map(|p| Opp { khz: p.khz, uv: p.uv }).collect();
-        Phone { m, c, opps: Box::leak(opps.into_boxed_slice()), load: 0 }
+        Phone { m, c, opps: Box::leak(opps.into_boxed_slice()), load: 0, temp: None }
     }
 }
 impl Board for Phone {
     fn temperature(&mut self) -> Reading {
-        Reading::Absent
+        // As targets/moto-g-pure/power.rs reads it.
+        match self.temp {
+            None => Reading::Absent,
+            Some(sample) => sensors::battery_mc(sample).map_or(Reading::Failed, Reading::Ok),
+        }
     }
     fn load_percent(&mut self) -> Option<u32> {
         Some(self.load)
+    }
+    fn dvfs_point(&self) -> Option<usize> {
+        Some(self.c.index)
     }
     fn opps(&self) -> &'static [Opp] {
         self.opps
@@ -333,7 +408,133 @@ fn pinned_and_off() {
         g.tick(&mut p, 400 + t * 100);
     }
     assert_eq!(p.m.writes, writes, "off: the governor leaves it alone");
+    // Power reports where the clocks are: LK's 1.5 GHz point.
+    assert_eq!((g.dvfs.current, mhz(p.c.l_table()[g.dvfs.current].khz)), (6, 1617));
     assert!(g.set_dvfs(&mut p, DvfsMode::Auto, 3_000));
+    for t in 0..10 {
+        g.tick(&mut p, 3_100 + t * 100);
+    }
+    assert_eq!((p.c.index, g.dvfs.current, mhz(p.m.khz(&L)), p.m.vproc_uv()), (0, 0, 900, 600_000), "auto at idle: back to the slowest point");
+}
+
+/// Off from point 0 (the usual idle case), then auto or a pin below LK's
+/// point: the governor counts from where the clocks really are.
+#[test]
+fn leaving_off_starts_from_the_boot_point() {
+    for next in [DvfsMode::Auto, DvfsMode::Pinned(0), DvfsMode::Pinned(3), DvfsMode::Pinned(5), DvfsMode::Pinned(9)] {
+        let mut p = Phone::boot();
+        let mut g = Manager::new(ZONE, 0);
+        g.tick(&mut p, 0);
+        assert_eq!((p.c.index, g.dvfs.current), (0, 0));
+        assert!(g.set_dvfs(&mut p, DvfsMode::Off, 100));
+        assert_eq!((p.c.index, g.dvfs.current, mhz(p.m.khz(&L))), (6, 6, 1500));
+        assert!(g.set_dvfs(&mut p, next, 200));
+        for t in 0..10 {
+            g.tick(&mut p, 300 + t * 100);
+        }
+        let want = match next { DvfsMode::Pinned(k) => k, _ => 0 };
+        assert_eq!((p.c.index, g.dvfs.current), (want, want), "{next:?}");
+        assert!(p.m.khz(&L).abs_diff(p.c.l_table()[want].khz) < 1_000, "{next:?}");
+        assert_eq!(p.m.vproc_uv(), p.c.l_table()[want].uv, "{next:?}");
+        // Screen off holds the slowest point.
+        assert_eq!(g.set_dvfs(&mut p, DvfsMode::Auto, 1_400), true);
+        assert_eq!(g.sleep(&mut p, 1_500), Ok(0));
+        g.tick(&mut p, 1_600);
+        assert_eq!((p.c.index, mhz(p.m.khz(&L)), p.m.vproc_uv()), (0, 900, 600_000), "{next:?}");
+    }
+}
+
+/// `off` from the top point with VPROC stuck there: the clocks fall to LK's
+/// point, but VSRAM_PROC stays above VPROC (the model checks every write).
+#[test]
+fn off_with_vproc_stuck_keeps_vsram_above_it() {
+    let mut p = Phone::boot();
+    let mut g = Manager::new(ZONE, 0);
+    assert!(g.set_dvfs(&mut p, DvfsMode::Pinned(15), 0));
+    assert_eq!((p.m.vproc_uv(), p.m.vsram_uv()), (1_118_750, 1_125_000));
+    p.m.vproc_stuck = true;
+    assert!(!g.set_dvfs(&mut p, DvfsMode::Off, 100), "the supply did not follow");
+    assert_eq!(g.dvfs_mode, DvfsMode::Pinned(15));
+    assert_eq!(mhz(p.m.khz(&L)), 1500, "the clocks went first");
+    assert_eq!((p.m.vproc_uv(), p.m.vsram_uv()), (1_118_750, 1_125_000));
+    // The governor counts from where the clocks are, and a regulator that
+    // follows again takes the supply down with VSRAM_PROC after it.
+    g.tick(&mut p, 200);
+    assert_eq!(g.dvfs.current, p.c.index);
+    p.m.vproc_stuck = false;
+    assert!(g.set_dvfs(&mut p, DvfsMode::Auto, 300));
+    for t in 0..10 {
+        g.tick(&mut p, 400 + t * 100);
+    }
+    assert_eq!((p.c.index, p.m.vproc_uv(), p.m.vsram_uv()), (0, 600_000, 900_000));
+}
+
+/// The battery's heat throttles the real table: warm caps at point 10,
+/// hot at point 5; `off` gives way to the cap.
+#[test]
+fn the_battery_temperature_throttles_the_phone() {
+    // A sample for a temperature, by the thermistor's conversion.
+    let sample = |c: i32| (200u16..3800).map(|r| 0x8000 | r).min_by_key(|&s| sensors::battery_mc(s).map_or(i32::MAX, |mc| (mc - c * 1000).abs())).unwrap();
+    let mut p = Phone::boot();
+    let mut g = Manager::new(ZONE, 0);
+    p.temp = Some(sample(30));
+    p.load = 100;
+    g.tick(&mut p, 0);
+    assert_eq!(p.c.index, 15, "30 C: the top point");
+    p.temp = Some(sample(44));
+    g.tick(&mut p, 1_000);
+    assert_eq!((p.c.index, mhz(p.m.khz(&L))), (10, 1838), "warm");
+    p.temp = Some(sample(50));
+    g.tick(&mut p, 2_000);
+    assert_eq!(p.c.index, 5, "hot");
+    assert!(p.m.vproc_uv() <= p.c.l_table()[5].uv);
+    // Cool again: back up one level at a time (dwell and hysteresis).
+    p.temp = Some(sample(30));
+    for t in 0..30 {
+        g.tick(&mut p, 3_000 + t * 1_000);
+    }
+    assert_eq!(p.c.index, 15);
+    // Off at LK's point, then hot: the cap ends `off`.
+    assert!(g.set_dvfs(&mut p, DvfsMode::Off, 40_000));
+    assert_eq!(p.c.index, 6);
+    p.temp = Some(sample(44));
+    g.tick(&mut p, 41_000);
+    assert_eq!((g.dvfs_mode, p.c.index), (DvfsMode::Off, 6), "warm allows LK's point");
+    p.temp = Some(sample(50));
+    g.tick(&mut p, 42_000);
+    assert_eq!((g.dvfs_mode, p.c.index), (DvfsMode::Auto, 5), "hot: back to the governor, capped");
+}
+
+#[test]
+fn the_load_meter() {
+    use sensors::{meter_snapshot, Meter, MeterCount};
+    let c = |runs, window, busy| MeterCount { runs, window, busy };
+    let mut m = Meter::new();
+    assert_eq!(m.load(100, c(0, 0, 0)), None, "no meter");
+    // First look: the share of the windows others took.
+    assert_eq!(m.load(100, c(1, 26_000, 0)), Some(0));
+    assert_eq!(m.load(200, c(2, 52_000, 13_000)), Some(50));
+    // Every kick taken, idle.
+    assert_eq!(m.load(1_200, c(12, 312_000, 13_000)), Some(0));
+    // One kick missing is the kick's phase, not load.
+    assert_eq!(m.load(2_200, c(21, 546_000, 13_000)), Some(0));
+    // Half the kicks missing: half load, though the windows ran idle.
+    assert_eq!(m.load(3_200, c(26, 676_000, 13_000)), Some(40));
+    // No new window: the last figure, until 350 ms; then full load.
+    assert_eq!(m.load(3_500, c(26, 676_000, 13_000)), Some(40));
+    assert_eq!(m.load(3_550, c(26, 676_000, 13_000)), Some(100));
+    assert_eq!(m.last(), Some(100));
+    // The time counters wrap without a false figure.
+    let mut m = Meter::new();
+    m.load(100, c(5, u64::MAX - 999, u64::MAX - 499));
+    assert_eq!(m.load(200, c(6, 25_000 - 1_000, 0)), Some(2));
+    // The seqlock: an odd or changed sequence number is read again.
+    let reads = [(3, c(1, 1, 1), 3), (4, c(2, 2, 2), 6), (6, c(3, 3, 3), 6), (8, c(4, 4, 4), 8)];
+    let mut i = 0;
+    assert_eq!(meter_snapshot(|| { i += 1; reads[i - 1] }), c(3, 3, 3));
+    // Never consistent: the fifth read is taken.
+    let mut n = 0;
+    assert_eq!(meter_snapshot(|| { n += 1; (1, c(n, 0, 0), 1) }), c(5, 0, 0));
 }
 
 #[test]

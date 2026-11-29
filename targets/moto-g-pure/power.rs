@@ -212,6 +212,8 @@ pub const REFUSED: u32 = 0x10; // + cpufreq::Refusal as u32
 pub const LL_NOT_PARKED: u32 = 2;
 pub const START_FAILED: u32 = 3;
 pub const NOT_IN_THIS_IMAGE: u32 = 4;
+/// The eFuse words name no bin, or one whose tables have not run on hardware.
+pub const UNCHECKED_BIN: u32 = 5;
 
 // Only the service thread touches the governor's state.
 static mut OPPS: [Opp; 16] = [Opp { khz: 0, uv: 0 }; 16];
@@ -222,9 +224,8 @@ pub struct Hardware {
     /// 0, or why there is no scaling (NO_DEVINFO, REFUSED + reason, ...).
     pub why: u32,
     pub level: u32,
-    /// The load meter's counters at the last look: runs, window, busy, when.
-    meter: (u32, u64, u64, u64),
-    load: Option<u32>,
+    /// The load meter's counts at the last look (sensors.rs `Meter`).
+    meter: sensors::Meter,
     pub last_temp_sample: u32,
     /// Milliseconds spent at each point, frequency changes made, and when
     /// the current point was entered (`power hw 8`, `9`).
@@ -233,27 +234,34 @@ pub struct Hardware {
     entered: u64,
 }
 
-/// The vendor kernel's speed bin from the devinfo words the loader keeps
-/// (boot/loader/loader.c devinfo_handoff: data word i is the property's
-/// word 1 + i, so the segment is word 31 and "ly" word 133).
-fn speed_bin() -> Option<usize> {
-    let w = |i: usize| unsafe { ((HANDOFF + 0xf60 + 4 * i) as *const u32).read_volatile() };
-    (w(0) == 0x4445_5601 && w(1) >= 138).then(|| cpufreq::cpu_level(w(5), w(10)))
+/// The two eFuse words the speed bin comes from, from the devinfo words the
+/// loader keeps (cpufreq.rs `devinfo_bin_words`), or None without them.
+fn bin_words() -> Option<(u32, u32)> {
+    let mut w = [0u32; 16];
+    for (i, v) in w.iter_mut().enumerate() {
+        *v = unsafe { ((HANDOFF + 0xf60 + 4 * i) as *const u32).read_volatile() };
+    }
+    cpufreq::devinfo_bin_words(&w)
 }
 
 impl Hardware {
     /// Read what the bootloader left, and if it all checks out, take the
     /// clocks and supply to the slowest point; the governor goes from there.
     pub fn start() -> Self {
-        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: (0, 0, 0, 0), load: None, last_temp_sample: 0, residency: [0; 16], changes: 0, entered: 0 };
+        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: sensors::Meter::new(), last_temp_sample: 0, residency: [0; 16], changes: 0, entered: 0 };
         // The 32-bit image does not scale: its catalog has no room for the
         // tables (and it has not been run with them).
         if cfg!(target_arch = "arm") {
             hw.why = NOT_IN_THIS_IMAGE;
             return hw;
         }
-        let Some(level) = speed_bin() else {
+        let Some((segment, ly)) = bin_words() else {
             hw.why = NO_DEVINFO;
+            return hw;
+        };
+        let Some(level) = cpufreq::checked_level(segment, ly) else {
+            hw.why = UNCHECKED_BIN;
+            hw.level = cpufreq::cpu_level(segment, ly).map_or(0xff, |l| l as u32);
             return hw;
         };
         hw.level = level as u32;
@@ -291,46 +299,19 @@ impl Hardware {
         0
     }
 
-    /// CPU load from the supervisor's meter (system/supervisor/loadmeter.h):
-    /// the busy share of its windows since the last look, raised by the
-    /// share of kicks it missed (it misses them when the CPU is busy). No
-    /// new window for 350 ms reads as full load; no meter at all as None.
+    /// CPU load from the supervisor's meter (system/supervisor/loadmeter.h),
+    /// read under its sequence number; the arithmetic is sensors.rs `Meter`.
     fn meter_load(&mut self) -> Option<u32> {
         let now = crate::process::now_ms();
         let m = (STATUS_PAGE + 0xf00) as *const u32;
-        let read = || unsafe {
+        let count = sensors::meter_snapshot(|| unsafe {
             let seq = m.read_volatile();
             let runs = m.add(1).read_volatile();
             let window = m.add(2).read_volatile() as u64 | (m.add(3).read_volatile() as u64) << 32;
             let busy = m.add(4).read_volatile() as u64 | (m.add(5).read_volatile() as u64) << 32;
-            (seq, runs, window, busy, m.read_volatile())
-        };
-        let mut snapshot = read();
-        for _ in 0..4 {
-            if snapshot.0 & 1 == 0 && snapshot.0 == snapshot.4 {
-                break;
-            }
-            snapshot = read();
-        }
-        let (_, runs, window, busy, _) = snapshot;
-        if runs == 0 {
-            return None;
-        }
-        let (last_runs, last_window, last_busy, at) = self.meter;
-        if runs == last_runs {
-            if now.saturating_sub(at) >= 350 {
-                self.load = Some(100);
-            }
-            return self.load;
-        }
-        let measured = (busy.wrapping_sub(last_busy) * 100 / window.wrapping_sub(last_window).max(1)) as u32;
-        let expected = (now.saturating_sub(at) / 100).max(1) as u32;
-        let got = runs.wrapping_sub(last_runs);
-        // One kick's phase is no evidence: only more than one missing counts.
-        let missed = if at != 0 && expected > got + 1 { (expected - got - 1) * 100 / expected } else { 0 };
-        self.meter = (runs, window, busy, now);
-        self.load = Some(measured.max(missed).min(100));
-        self.load
+            (seq, sensors::MeterCount { runs, window, busy }, m.read_volatile())
+        });
+        self.meter.load(now, count)
     }
 }
 
@@ -387,6 +368,10 @@ impl Board for Hardware {
             Some(c) => held(|| c.restore(&mut Soc)),
             None => true,
         }
+    }
+    // cpufreq.rs's count of where the clocks are (after `off`, LK's point).
+    fn dvfs_point(&self) -> Option<usize> {
+        self.dvfs.as_ref().map(|c| c.index)
     }
     fn power(&mut self, value: u32) -> bool { command(value).op == OK }
     // The panel, its backlight and the touch controller are Display's and
@@ -453,7 +438,11 @@ fn gauge_raw() -> [u32; 3] {
     out
 }
 /// GET POWER POWER_HW|page: twelve raw words of the power hardware (value,
-/// arg, data, tail), read only, for `power hw` in /dev/violet/sys. Pages:
+/// arg, data, tail), for `power hw` in /dev/violet/sys (Runtime passes it
+/// from the Open Runtime only, which allows the cable and system apps). It
+/// changes no clock or supply, but it is not free of writes: pages 3 and 7
+/// start AUXADC conversions and page 3 latches the fuel gauge (PMIC
+/// writes); pages 2 and 5 time the CPU in a busy loop. Pages:
 /// 0 the PLLs and dividers (L, LL, CCI); 1 VPROC and VSRAM_PROC; 2 eFuse,
 /// MAINPLL, SPM power status and cpu0's measured clock; 3 the AUXADC
 /// channels, the fuel gauge and the battery; 4 which supplies are on; 5 the
@@ -518,7 +507,7 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             let (index, vproc, vsram, b) = board.dvfs.as_ref().map_or((0, 0, 0, Default::default()), |c| (c.index as u32, c.vproc_uv, c.vsram_uv, c.boot));
             let b: cpufreq::Boot = b;
             [board.level, board.why, index, vproc, vsram, b.l_khz, b.cci_khz, b.ll_khz, b.vproc_uv, measure_khz(4),
-             board.load.unwrap_or(u32::MAX), board.last_temp_sample]
+             board.meter.last().unwrap_or(u32::MAX), board.last_temp_sample]
         }
         #[cfg(target_arch = "aarch64")]
         8 | 9 => {

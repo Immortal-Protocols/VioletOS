@@ -74,12 +74,10 @@ fn wake_locks_and_governors() {
         // The governor's mode, as services/power/process.rs answers POWER_DVFS.
         if (m.op, m.key) == (EXECUTE, POWER) && m.value & !0xff == POWER_DVFS {
             let (manager, board) = &mut *served.borrow_mut();
-            let mode = match m.value & 0xff {
-                0 => power::DvfsMode::Auto,
-                1 => power::DvfsMode::Off,
-                n => power::DvfsMode::Pinned((n & 0xf) as usize),
+            return match power::DvfsMode::from_code(m.value & 0xff) {
+                Some(mode) if manager.set_dvfs(board, mode, now) => Message::result(manager.dvfs.current as u32),
+                _ => Message::error(INVALID),
             };
-            return if manager.set_dvfs(board, mode, now) { Message::result(manager.dvfs.current as u32) } else { Message::error(INVALID) };
         }
         if (m.op, m.key) != (EXECUTE, POWER) || m.value & !0xff != POWER_LOCK {
             return Message::error(DENIED);

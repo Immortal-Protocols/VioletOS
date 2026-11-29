@@ -520,8 +520,21 @@ pub enum DvfsMode {
     Auto,
     /// At this point (or the thermal cap, if lower), whatever the load.
     Pinned(usize),
-    /// Not scaling: the board is back at the point it booted at.
+    /// Not scaling: the board is back at the point it booted at. A thermal
+    /// cap below that point ends it (back to Auto), so heat still throttles.
     Off,
+}
+
+impl DvfsMode {
+    /// POWER_DVFS's low byte: 0 by the load, 1 off, 0x10|n pinned at point n.
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(DvfsMode::Auto),
+            1 => Some(DvfsMode::Off),
+            n if n & !0xf == 0x10 => Some(DvfsMode::Pinned((n & 0xf) as usize)),
+            _ => None,
+        }
+    }
 }
 
 pub struct Dvfs {
@@ -566,6 +579,15 @@ impl Dvfs {
             return None;
         }
         Some(target)
+    }
+
+    /// The board says it is at `point` (after `power dvfs off`, or a step
+    /// that half took): count from there, and start any hold again.
+    pub fn sync(&mut self, point: usize) {
+        if point != self.current {
+            self.current = point;
+            self.low_since = None;
+        }
     }
 }
 
@@ -807,6 +829,12 @@ pub trait Board {
     fn dvfs_off(&mut self) -> bool {
         true
     }
+    /// The operating point the clocks are at now, if the board knows it
+    /// better than the governor (it went back to its boot point, or a step
+    /// did not take). None: the governor's own count is right.
+    fn dvfs_point(&self) -> Option<usize> {
+        None
+    }
     /// 0 awake, 1 suspend, 2 power off; false if the board refused.
     fn power(&mut self, command: u32) -> bool;
     /// Peripherals that are only needed while the screen is on.
@@ -873,13 +901,16 @@ impl Manager {
         }
     }
 
+    /// The highest point the temperature allows (all of them without a sensor).
+    pub fn thermal_cap(&self, points: usize) -> usize {
+        if self.sensor { self.thermal.opp_cap(points) } else { points.saturating_sub(1) }
+    }
+
     /// The highest point the governor may use now: the thermal cap, and with
     /// the screen off and no wake lock held, the slowest point (nobody is
     /// waiting for the CPU).
-    pub fn opp_cap(&self, points: usize, now: u64) -> usize {
-        let thermal = if self.sensor { self.thermal.opp_cap(points) } else { points.saturating_sub(1) };
-        let _ = now;
-        if !self.screen_on && self.locks.count() == 0 { 0 } else { thermal }
+    pub fn opp_cap(&self, points: usize) -> usize {
+        if !self.screen_on && self.locks.count() == 0 { 0 } else { self.thermal_cap(points) }
     }
 
     /// Change the governor's mode. Turning scaling off asks the board to go
@@ -1020,8 +1051,16 @@ impl Manager {
             }
         }
         let table = board.opps();
+        // Where the clocks really are (after `off`, the board's boot point).
+        if let Some(point) = board.dvfs_point() {
+            self.dvfs.sync(point);
+        }
+        // Off keeps the boot point only while the temperature allows it.
+        if self.dvfs_mode == DvfsMode::Off && opps_valid(table) && self.thermal_cap(table.len()) < self.dvfs.current {
+            self.dvfs_mode = DvfsMode::Auto;
+        }
         if opps_valid(table) && self.dvfs_mode != DvfsMode::Off {
-            let cap = self.opp_cap(table.len(), now);
+            let cap = self.opp_cap(table.len());
             // Without a load figure, run as fast as the temperature allows.
             let load = board.load_percent().unwrap_or(100);
             let decision = match self.dvfs_mode {
@@ -1794,6 +1833,17 @@ mod tests {
     }
 
     #[test]
+    fn the_governor_modes_on_the_wire() {
+        assert_eq!(DvfsMode::from_code(0), Some(DvfsMode::Auto));
+        assert_eq!(DvfsMode::from_code(1), Some(DvfsMode::Off));
+        assert_eq!(DvfsMode::from_code(0x10), Some(DvfsMode::Pinned(0)));
+        assert_eq!(DvfsMode::from_code(0x1f), Some(DvfsMode::Pinned(15)));
+        for code in [2, 0xf, 0x20, 0x2f, 0xff, 0x110] {
+            assert_eq!(DvfsMode::from_code(code), None, "{code:#x}");
+        }
+    }
+
+    #[test]
     fn scaling_off_asks_the_board_and_then_leaves_it() {
         struct Off(Fake, bool);
         impl Board for Off {
@@ -1825,7 +1875,8 @@ mod tests {
 
     #[test]
     fn manager_without_sensor_or_table_only_reports_unsupported() {
-        // The handset today: no readable sensor, no operating points.
+        // A board with no readable sensor and no operating points (the
+        // 32-bit handset image has the sensor but no table).
         let mut b = Fake::new(&[]);
         let mut m = Manager::new(ZONE, 0);
         for now in 0..20 {

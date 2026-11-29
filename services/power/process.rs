@@ -194,13 +194,7 @@ pub fn run() -> ! {
             // The governor's mode (`power dvfs` in /dev/violet/sys): 0 by the
             // load, 1 off (back to the boot point), 0x10|n pinned at point n.
             (3,POWER,EXECUTE) if m.value & !0xff == POWER_DVFS => {
-                let mode = match m.value & 0xff {
-                    0 => Some(policy::DvfsMode::Auto),
-                    1 => Some(policy::DvfsMode::Off),
-                    n if n & 0xf0 == 0x10 => Some(policy::DvfsMode::Pinned((n & 0xf) as usize)),
-                    _ => None,
-                };
-                match mode {
+                match policy::DvfsMode::from_code(m.value & 0xff) {
                     Some(mode) if manager.set_dvfs(&mut board, mode, now) => Message::result(manager.dvfs.current as u32),
                     _ => Message::error(INVALID),
                 }
