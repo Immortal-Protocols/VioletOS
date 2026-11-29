@@ -314,12 +314,14 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr") else []),
-                # Experiment, handset only, never in a release: Display shows the
-                # Open Runtime's surface as a DISP_OVL0 layer instead of copying it
-                # (system/compositor/planes.rs; the supervisor maps DISP_OVL0
-                # writable with the same variable, targets/moto-g-pure/build64.py).
-                *(["--cfg", "display_overlay"] if target == "moto" and name == "display"
-                  and os.environ.get("VIOLET_DISPLAY_OVERLAY") == "1" and os.environ.get("VIOLET_RELEASE") != "1" else []),
+                # The AArch64 handset: Display shows the Open Runtime's surfaces
+                # as a DISP_OVL0 layer instead of copying them (system/compositor/
+                # planes.rs), with the supervisor confining the display engine's
+                # reads with the M4U and mapping DISP_OVL0 writable (the same
+                # variable, targets/moto-g-pure/build64.py). VIOLET_DISPLAY_OVERLAY=0
+                # builds the copy instead.
+                *(["--cfg", "display_overlay"] if target == "moto" and name == "display" and arch == "aarch64"
+                  and os.environ.get("VIOLET_DISPLAY_OVERLAY") != "0" else []),
                 # Test images only: the Open Runtime damages its own requests about
                 # paths ending in "sentinel-fault-probe" (runtime/open/policy.rs).
                 *(["--cfg", "sentinel_fault"] if name == "open" and os.environ.get("VIOLET_SENTINEL_FAULT") == "1" else []),

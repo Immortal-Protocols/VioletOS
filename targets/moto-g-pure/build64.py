@@ -209,9 +209,12 @@ def build(out, stock_path, probe_stage=None):
         defines.append("-DVIOLET_PROBE_CORES=" + os.environ["VIOLET_PROBE_CORES"])
         if os.environ.get("VIOLET_PROBE_MMU"):
             defines.append("-DVIOLET_PROBE_MMU")
-    # The display-overlay experiment (system/compositor/planes.rs): DISP_OVL0
-    # writable for Display. Never in a release (image/packages/build.py).
-    if os.environ.get("VIOLET_DISPLAY_OVERLAY") == "1" and os.environ.get("VIOLET_RELEASE") != "1":
+    # The display engine's hardware layer for the Open Runtime (system/compositor/
+    # planes.rs): the M4U confines the display's reads, DISP_OVL0 is writable for
+    # Display and its end-of-frame interrupt is Display's. VIOLET_DISPLAY_OVERLAY=0
+    # leaves all three as the bootloader has them and Display copies
+    # (image/packages/build.py).
+    if os.environ.get("VIOLET_DISPLAY_OVERLAY") != "0":
         defines.append("-DVIOLET_DISPLAY_OVERLAY")
 
     def run(command, **kwargs):
