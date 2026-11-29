@@ -1,18 +1,24 @@
 //! One file per area. docs/test-map.md says which QEMU assertion each test replaced.
 mod abi;
 mod bluetooth;
+mod btservice;
 mod classic;
 mod compositor;
+mod corewait;
 mod lifecycle;
 mod memory;
 mod procmgr;
 mod net;
+mod netbridge;
 mod ota;
 mod policy;
 mod power;
+mod suspend;
 mod restart;
 mod shield;
+mod swap;
 mod encryption;
+mod filebridge;
 mod integrity;
 mod time;
 mod trusted_ui;

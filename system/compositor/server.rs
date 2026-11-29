@@ -34,6 +34,9 @@ pub mod vfsproto;
 pub const OPEN: u32 = OPEN_COMPONENT;
 /// Runtime's workers call with this badge (supervisor.c `workers`).
 pub const RUNTIME_BADGE: u32 = 3;
+/// The Bluetooth service (component 23, AArch64): it asks for the pairing
+/// prompt itself (runtime/protocol.rs BLUETOOTH_COMPONENT).
+pub const BLUETOOTH: u32 = BLUETOOTH_COMPONENT;
 /// What one slice of a passcode check may take, per call.
 const SLICE_NS: u64 = 4_000_000;
 /// A press on the band held this long goes Home.
@@ -110,6 +113,15 @@ pub struct Display {
     band_press: Option<u64>,
     /// The key block's wrapping salt for the next passcode change.
     kek: [u8; 16],
+    /// Who may ask for the pairing prompt (CAP_PAIR): the Bluetooth service
+    /// where it runs (AArch64, cfg bt_service), else the Open Runtime, which
+    /// runs the Bluetooth host itself (AArch32).
+    pub pair_by: u32,
+    /// The pid of the app in front, as the Open Runtime's last SYNC said.
+    front_pid: u32,
+    /// What became of the Bluetooth service's pairing prompt (PROMPT_*),
+    /// until the service's next SYNC.
+    bt_state: u32,
 }
 
 impl Display {
@@ -136,6 +148,9 @@ impl Display {
             touched_ns: 0,
             band_press: None,
             kek: [0; 16],
+            pair_by: if cfg!(bt_service) { BLUETOOTH } else { OPEN },
+            front_pid: 0,
+            bt_state: 0,
         }
     }
 
@@ -144,6 +159,7 @@ impl Display {
         match badge {
             RUNTIME_BADGE => self.runtime(hw, m),
             OPEN => self.open(hw, m),
+            BLUETOOTH if self.pair_by == BLUETOOTH => self.bluetooth(hw, m),
             _ => Message::error(DENIED),
         }
     }
@@ -197,12 +213,22 @@ impl Display {
         let mut r = match m.key {
             SCREEN_SYNC => self.sync(hw, &m, now),
             SCREEN_SHOW => self.show(hw, &m),
+            SCREEN_BACK => {
+                // A surface that waited too long for the end of the panel's
+                // frame goes on the layer now (no interrupt came).
+                self.comp.frame_done(hw, true);
+                Message::result(0)
+            }
             SCREEN_TOUCH => self.touches(hw, &m, now),
             SCREEN_PASSCODE => self.passcode(hw, &m),
             SCREEN_PROMPT => {
                 let ok = if m.value == 0 {
                     self.ui.withdraw(m.arg);
                     true
+                } else if m.value == trusted::CAP_PAIR && self.pair_by != OPEN {
+                    // The Bluetooth service asks for its own pairings: a
+                    // pairing prompt from the Open Runtime is a forgery.
+                    false
                 } else {
                     let name = m.text();
                     let ask = if m.value == trusted::CAP_PAIR {
@@ -222,6 +248,15 @@ impl Display {
             _ => Message::error(INVALID),
         };
         self.settle(hw, now);
+        if m.key == SCREEN_SHOW || m.key == SCREEN_BACK {
+            // The surface to draw next, after the layer is settled.
+            let b = self.comp.back();
+            r.data[0] = b.buf as u8;
+            r.data[1] = b.ready as u8;
+            r.data[2] = b.layer as u8;
+            // The mark that these say where to draw (runtime/open/scanout.rs).
+            r.data[3] = 0x5f;
+        }
         if m.key == SCREEN_SYNC {
             r.arg = core::mem::take(&mut self.events);
             r.data[..4].copy_from_slice(&core::mem::take(&mut self.answered).to_le_bytes());
@@ -276,6 +311,7 @@ impl Display {
             self.system_touches(hw, now);
         }
         self.work(hw, now);
+        self.comp.frame_done(hw, true);
         self.settle(hw, now);
     }
 
@@ -303,6 +339,9 @@ impl Display {
         let mut at = |m: u32| ms = Some(ms.map_or(m, |n: u32| n.min(m)));
         if self.ui.pass.busy() {
             at(CHECKING_MS);
+        }
+        if self.comp.pending.is_some() {
+            at(super::display::FLIP_LATE_MS);
         }
         if covered {
             at(if ring { COVERED_RING_MS } else { COVERED_SAMPLE_MS });
@@ -351,6 +390,61 @@ impl Display {
         self.ui.pass.boot(info, now);
     }
 
+    /// Whether the Bluetooth service's pairing prompt may be up: the phone
+    /// unlocked, no passcode pad, the screen on, the open apps in front with
+    /// an app on screen, and that app the one it was shown over.
+    fn pairing_allowed(&self) -> bool {
+        let p = &self.ui.pass;
+        let over = self.ui.prompt.filter(|a| a.by == BLUETOOTH).map_or(self.front_pid, |a| a.pid);
+        !p.locked && p.step.is_none() && self.focused && !self.off && self.band.app && self.front_pid != 0 && over == self.front_pid
+    }
+
+    /// The Bluetooth service's calls (runtime/protocol.rs BLUETOOTH_COMPONENT):
+    /// its pairing prompt, shown over the app in front, and the answer.
+    fn bluetooth(&mut self, hw: &mut impl Board, m: Message) -> Message {
+        let now = hw.now_ns();
+        self.start(hw, now);
+        if self.idle(now) {
+            self.settle(hw, now);
+        }
+        let r = match m.key {
+            SCREEN_PROMPT if m.value == 0 => {
+                self.ui.withdraw_by(BLUETOOTH);
+                self.bt_state = 0;
+                Message::result(0)
+            }
+            SCREEN_PROMPT if m.value == trusted::CAP_PAIR => {
+                let name = m.text();
+                let mut ask = Ask::pair(self.front_pid, &name[..TITLE], &name[24..30], name[30]);
+                ask.by = BLUETOOTH;
+                if !self.pairing_allowed() {
+                    Message::error(DENIED)
+                } else if self.ui.prompt.is_some_and(|p| p.by != BLUETOOTH) {
+                    // A consent prompt is up: the pairing waits for it.
+                    Message::error(BUSY)
+                } else if self.ui.ask(ask) {
+                    self.bt_state = PROMPT_UP;
+                    Message::result(0)
+                } else {
+                    Message::error(DENIED)
+                }
+            }
+            SCREEN_SYNC => {
+                // What the last touches and the Open Runtime's last SYNC changed.
+                self.settle(hw, now);
+                let mut r = Message::result(0);
+                r.arg = self.bt_state;
+                if self.bt_state != PROMPT_UP {
+                    self.bt_state = 0;
+                }
+                r
+            }
+            _ => Message::error(INVALID),
+        };
+        self.settle(hw, now);
+        r
+    }
+
     fn sync(&mut self, hw: &mut impl Board, m: &Message, now: u64) -> Message {
         let asleep = m.value & SYNC_ASLEEP != 0;
         if asleep {
@@ -370,6 +464,7 @@ impl Display {
             self.dirty = true;
         }
         self.focus(m.value & SYNC_FOCUSED != 0 && !asleep);
+        self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
         self.work(hw, now);
         let _ = self.idle(now);
         Message::result(0)
@@ -401,12 +496,17 @@ impl Display {
     }
 
     fn show(&mut self, hw: &mut impl Board, m: &Message) -> Message {
+        // data[0]: the surface the frame is in (runtime/open/flip.rs).
+        let buf = m.data[0] as usize;
         if !self.focused {
+            if buf <= 1 && self.comp.layer.is_none() {
+                self.comp.front = Some(buf);
+            }
             return Message::error(DENIED);
         }
         let r = Rect::new(m.value & 0xffff, m.value >> 16, m.arg & 0xffff, m.arg >> 16);
         let before = self.comp.budget.frames;
-        match self.comp.present_open(hw, OPEN, r) {
+        match self.comp.present_open(hw, OPEN, r, buf) {
             Ok(_) => {
                 let mut a = Message::result(0);
                 if self.comp.budget.frames != before {
@@ -555,8 +655,19 @@ impl Display {
     /// or giving its rows back), an answered prompt, and the drawing.
     fn settle(&mut self, hw: &mut impl Board, now: u64) {
         if let Some((pid, allow)) = self.ui.answer.take() {
-            self.events |= EV_ANSWER | if allow { EV_ALLOW } else { 0 };
-            self.answered = pid;
+            if self.ui.answer_by == BLUETOOTH {
+                // The Bluetooth service's: its next SYNC hears it, the Open Runtime never.
+                self.bt_state = if allow { PROMPT_ALLOWED } else { PROMPT_REFUSED };
+            } else {
+                self.events |= EV_ANSWER | if allow { EV_ALLOW } else { 0 };
+                self.answered = pid;
+            }
+        }
+        // The Bluetooth service's prompt goes when its app leaves the front,
+        // the phone locks, the pad comes up or the screen goes off.
+        if self.ui.prompt.is_some_and(|p| p.by == BLUETOOTH) && !self.pairing_allowed() {
+            self.ui.withdraw_by(BLUETOOTH);
+            self.bt_state = PROMPT_GONE;
         }
         let mode = self.ui.mode();
         if mode != self.shown {

@@ -3,7 +3,7 @@
   "title": "Motorola Moto G Pure (XT2163DL, MediaTek MT6765)",
   "arch": "aarch32",
   "cpu": "cortex-a53",
-  "cores": 1,
+  "cores": 8,
   "kernel": {
     "platform": "ellis",
     "build": "kernel/sel4/build.py",
@@ -193,6 +193,14 @@
   "supervisor_windows": [
     {
       "owner": "supervisor",
+      "pa": "0x00110000",
+      "va": "0x0971a000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
       "pa": "0x10000000",
       "va": "0x09708000",
       "bits": 12,
@@ -264,6 +272,14 @@
       "rights": "rw"
     },
     {
+      "owner": "supervisor",
+      "pa": "0x1000b000",
+      "va": "0x09713000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
       "owner": "touch",
       "pa": "0x1000b000",
       "va": "0x09006000",
@@ -299,6 +315,78 @@
       "owner": "power",
       "pa": "0x10200000",
       "va": "0x09002000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x10200000",
+      "va": "0x0970c000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "context",
+      "pa": "0x10205000",
+      "va": "0x09822000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "r"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x10205000",
+      "va": "0x09709000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x10228000",
+      "va": "0x09716000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "r"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x10229000",
+      "va": "0x09717000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "r"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x1022a000",
+      "va": "0x09718000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "r"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x10460000",
+      "va": "0x09714000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x10461000",
+      "va": "0x09715000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x10480000",
+      "va": "0x09719000",
       "bits": 12,
       "frames": 1,
       "rights": "rw"
@@ -369,11 +457,19 @@
     },
     {
       "owner": "context",
-      "pa": "0x1400d000",
-      "va": "0x09804000",
+      "pa": "0x14003000",
+      "va": "0x09821000",
       "bits": 12,
       "frames": 1,
       "rights": "r"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x14003000",
+      "va": "0x0970b000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
     },
     {
       "owner": "context",
@@ -392,9 +488,17 @@
       "rights": "rw"
     },
     {
+      "owner": "supervisor",
+      "pa": "0x1400b000",
+      "va": "0x09712000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
       "owner": "context",
-      "pa": "0x14003000",
-      "va": "0x09821000",
+      "pa": "0x1400d000",
+      "va": "0x09804000",
       "bits": 12,
       "frames": 1,
       "rights": "r"

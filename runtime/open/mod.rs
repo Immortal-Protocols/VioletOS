@@ -12,25 +12,47 @@ pub mod abi64;
 pub mod arch;
 pub mod contain;
 pub mod appstore;
+// /data and its write-back to Storage: on AArch64 in the file bridge
+// (component 29, services/files), which datalink.rs asks; on AArch32 here.
+#[cfg_attr(target_arch = "aarch64", path = "datalink.rs")]
 pub mod data;
 #[cfg(moto_board)]
 pub mod display;
 pub mod device;
+pub mod flip;
 pub mod frames;
 pub mod fs;
+pub mod fileops;
+/// The files apps see by path (fs.rs here, /data in the file bridge on AArch64).
+pub mod vfs;
+pub use vfs::{Files, Who};
+// The Bluetooth controller's HCI and the host: on AArch64 in the Bluetooth
+// service (component 23, services/bluetooth), which btremote.rs asks under
+// hci.rs's and btlink.rs's names; on AArch32 here.
+#[cfg(not(target_arch = "aarch64"))]
 pub mod hci;
 /// The Bluetooth host (services/bluetooth) and its place in the runtime.
+#[cfg(not(target_arch = "aarch64"))]
 pub mod bluetooth;
+#[cfg(not(target_arch = "aarch64"))]
 pub mod btlink;
+#[cfg(target_arch = "aarch64")]
+pub mod btremote;
+#[cfg(target_arch = "aarch64")]
+pub use btremote::{btlink, hci};
 pub mod heap;
 pub mod inflate;
 pub mod iov;
 pub mod names;
+// Open apps' sockets and the resolver: on AArch64 in the network bridge
+// (component 28, services/net), which netlink.rs asks; on AArch32 here.
+#[cfg_attr(target_arch = "aarch64", path = "netlink.rs")]
 pub mod net;
 pub mod loopback;
 pub mod sockaddr;
 pub mod slots;
 pub mod scanout;
+pub mod sender;
 pub mod sockets;
 pub mod touch;
 pub mod sysui;
@@ -258,7 +280,7 @@ const RESERVE_PAGES: usize = 32 * sys::MIB_PAGES;
 pub struct Runtime {
     pub k: Kernel,
     pub pool: Pool,
-    pub fs: fs::Fs,
+    pub fs: Files,
     /// Installed apps kept on disk (appstore.rs).
     pub store: appstore::Store,
     pub apps: [Option<App>; MAX_APPS],
@@ -332,7 +354,7 @@ pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
 }
 
 fn badge(app: usize, thread: usize) -> u32 {
-    ((app as u32) << 12) | (thread as u32 + 1)
+    sender::fault_badge(app, thread)
 }
 
 impl Runtime {
@@ -348,6 +370,28 @@ impl Runtime {
         unsafe { heap::HEAP.add(sys::POOL_VA, boot.heap_pages * sys::PAGE) };
         let mut pool = Pool { total: boot.total, app_pages: boot.app_pages };
         log!("memory: the process manager holds the pool ({} MiB for apps, {} app slots); this process sees its heap and the screen surfaces only", boot.app_pages / sys::MIB_PAGES, boot.slots);
+        #[cfg(target_arch = "aarch64")]
+        log!("net: the network bridge (component 28) answers (online {}); it holds the socket pages and the resolver, this process maps neither", net::Net::new(true).online());
+        // Emulator test images only (cfg net_fault_probe): the bridge faults
+        // on a request, the supervisor starts it alone again, this call gets
+        // EIO and the next is answered (services/net/process.rs).
+        #[cfg(all(target_arch = "aarch64", net_fault_probe))]
+        {
+            let (got, online) = net::probe_fault();
+            log!("net: a fault in the network bridge (probe) restarted it alone: the request got {}, then online {}", got, online);
+        }
+        #[cfg(target_arch = "aarch64")]
+        match btlink::boot() {
+            Some(on) => log!("bluetooth: the Bluetooth service (component 23) answers (controller {}); it holds the HCI pages, the host and the bonds, this process maps none of them", if on { "on" } else { "off" }),
+            None => log!("bluetooth: the Bluetooth service (component 23) does not answer"),
+        }
+        // Emulator test images only (cfg bt_fault_probe): the same for the
+        // Bluetooth service (services/bluetooth/process.rs).
+        #[cfg(all(target_arch = "aarch64", bt_fault_probe))]
+        {
+            let (got, answered) = btlink::probe_fault();
+            log!("bluetooth: a fault in the Bluetooth service (probe) restarted it alone: the request got {}, then {}", got, if answered { "answered" } else { "silent" });
+        }
         // 64 KiB of this process's own kernel memory for Reply objects (MCS).
         k.replies = k.object(sys::SLOT_KERNEL, Object::Untyped, 16).unwrap_or(0);
         let untypeds: Vec<u32> = (0..boot.slots.min(MAX_APPS) as u32).collect();
@@ -387,7 +431,7 @@ impl Runtime {
         // The pages apps may map (system/procmgr/frames.rs): the pool less
         // the heaps below and the unpacked image above. Until this, none.
         memory::seal();
-        let mut fs = fs::Fs::new(image);
+        let mut fs = Files::new(image);
         // The volume is encrypted (services/storage/mount.rs): its key first.
         // A passcode locks the phone before anything is shown, and /data and
         // the installed apps stay closed until it is typed (`open_data`).
@@ -396,13 +440,35 @@ impl Runtime {
         // makes it here), then Display, which owns the passcode, reads the
         // key block too and locks if one is set (trusted_ui.rs).
         let _ = data::unlock(&mut entropy);
-        // The surface is device memory nobody cleared: black before anything shows.
+        // What the bridge and Runtime answer, not what they should: the
+        // bridge's start count (0 if it never answered the unlock), and
+        // Runtime's answer to this process for Storage's lane and its
+        // private files (DENIED, 1, while the bridge runs).
+        #[cfg(target_arch = "aarch64")]
+        log!(
+            "files: the file bridge (component 29) answers (start {}); Runtime refuses this process Storage's lane ({}) and files ({})",
+            data::starts(),
+            request(GET, APPSTORE, 0).op,
+            request(GET, FILE_LIST, 0).op
+        );
+        // The surfaces are device memory nobody cleared: black before
+        // anything shows, drawn into the one Display does not show (after a
+        // restart of this process it may still show the other).
+        scanout::ask();
         device::fill(0, 0, device::WIDTH, device::HEIGHT, 0xff00_0000);
         trusted_ui::boot();
         let store = if trusted_ui::opened() {
             data::load(&mut fs);
+            // Emulator test images only (cfg files_fault_probe): the file
+            // bridge faults on a request, the supervisor starts it alone
+            // again, this call gets EIO and /data is read into it again.
+            #[cfg(all(target_arch = "aarch64", files_fault_probe))]
+            {
+                let got = data::probe_fault();
+                log!("files: a fault in the file bridge (probe) restarted it alone: the request got {}, then {} restart, /data kept {}", got, data::restarts(), data::kept());
+            }
             btlink::data_ready();
-            appstore::Store::load(&mut fs, &mut data::AppWindow)
+            appstore::Store::load(fs.local_mut(), &mut data::AppWindow)
         } else {
             log!("/data: closed until the passcode is typed");
             appstore::Store::default()
@@ -432,7 +498,8 @@ impl Runtime {
             stats: Stats::default(),
             audio: false,
             camera: false,
-            // Radio (handset) or the emulator's host relay serves the socket pages.
+            // Radio (handset) or the emulator's host relay serves the socket
+            // pages (on AArch64 to the network bridge, which this asks).
             net: net::Net::new(true),
             shield: ShieldPolicy::new(),
             scorer: guard::ScoreLink::default(),
@@ -463,7 +530,7 @@ impl Runtime {
     pub fn open_data(&mut self) {
         let listed = data::load(&mut self.fs);
         btlink::data_ready();
-        self.store = appstore::Store::load(&mut self.fs, &mut data::AppWindow);
+        self.store = appstore::Store::load(self.fs.local_mut(), &mut data::AppWindow);
         self.book = manifest::Book::load(&mut self.fs);
         // The Shield's mode is read from /data again (guard.rs).
         self.shield.loaded = false;
@@ -688,7 +755,7 @@ impl Runtime {
         let (tcb, sc) = app.space.thread(k, slot, badge(index, slot), sys::mcs())?;
         if sys::mcs() {
             let fault = k.slot();
-            sys::mint_into(sys::SLOT_CNODE, fault, sys::CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot))?;
+            sys::mint_into(sys::SLOT_CNODE, fault, sys::CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot), memory::proto::FAULT_EP_RIGHTS)?;
             let tier = if self.tiered == Some(index) { sys::tier_foreground() } else { sys::tier_background(index) };
             let r = sys::tcb_schedule(tcb, sc, fault, tier);
             sys::delete(fault);
@@ -860,14 +927,22 @@ impl Runtime {
     }
 
     fn handle_fault(&mut self, r: sys::Received) {
-        let index = (r.badge >> 12) as usize;
-        let slot = ((r.badge & 0xfff) - 1) as usize;
+        let Some((index, slot)) = sender::fault_sender(r.badge) else { return };
         if index >= MAX_APPS || self.apps[index].as_ref().map_or(true, |a| slot >= a.threads.len()) {
             return;
         }
         // A fault in the runtime from here on closes this app only (contain.rs);
         // the callers say when the work is over.
         contain::STATE.serve(index);
+        // A message the kernel cannot have sent (sender.rs): the app sent it
+        // itself, naming a thread that ended or waits in a saved call.
+        let t = &self.apps[index].as_ref().unwrap().threads[slot];
+        if let Some(why) = sender::forged(t.alive, t.reply.is_some()) {
+            let app = self.apps[index].as_mut().unwrap();
+            log!("{} (pid {}): a message of its own on its fault endpoint, as {}: closed", app.name, app.pid, why);
+            app.exit_code = Some(132);
+            return self.reap(index);
+        }
         // Test images only (built with VIOLET_TEST_FAULT=1, never a release):
         // system call 0xffa17 makes the runtime fault while it serves the
         // caller, by a panic (r0 = 0) or a write to the unmapped page at 0.
@@ -1091,7 +1166,7 @@ impl Runtime {
         let window = 0x0950_1000 as *mut u8;
         let mut at = 32;
         for y in y0..y1 {
-            let row = (sys::FRAMEBUFFER + y * scale * device::STRIDE) as *const u32;
+            let row = (scanout::latest() + y * scale * device::STRIDE) as *const u32;
             for x in 0..w {
                 let p = unsafe { row.add(x * scale).read_volatile() };
                 let v = (((p >> 19) & 0x1f) << 11 | ((p >> 10) & 0x3f) << 5 | ((p >> 3) & 0x1f)) as u16;
@@ -1578,8 +1653,11 @@ impl Runtime {
         let next_frame = self.beam.frame_ns + u64::from(self.beam.period_us()) * 1000 + 200_000;
         for app in self.apps.iter().flatten().filter(|a| a.life.state != lifecycle::State::Frozen) {
             if let Some(([_, y0, _, y1], _, _)) = app.surface.as_ref().and_then(|s| s.pending) {
-                // Just as the beam leaves the rows.
-                wake = wake.min(now + self.beam.wait_ns(y0, y1).max(50_000));
+                // Just as the beam leaves the rows; or soon, while Display
+                // still shows the back surface (it wakes this loop too when
+                // it gives it back).
+                let wait = if scanout::ready() { self.beam.wait_ns(y0, y1).max(50_000) } else { 2_000_000 };
+                wake = wake.min(now + wait);
             }
             for t in app.threads.iter().filter(|t| t.alive) {
                 let Some(w) = &t.wait else { continue };

@@ -2,6 +2,7 @@
 // Every call returns the seL4 error code (0 on success) unless noted.
 #include "tasks.h"
 #include "mcs.h"
+#include "watch.h"
 
 int open_retype(unsigned untyped, unsigned type, unsigned bits, unsigned root, unsigned slot) {
   return seL4_Untyped_Retype(untyped, type, bits, root, 0, 0, slot, 1);
@@ -56,9 +57,11 @@ int open_cnode_copy(unsigned root, unsigned dest, unsigned bits, unsigned src_ro
                     unsigned src, unsigned src_bits) {
   return seL4_CNode_Copy(root, dest, bits, src_root, src, src_bits, seL4_AllRights);
 }
+/* `rights` is seL4_CapRights_t's word: write 1, read 2, grant 4, grant-reply 8. */
 int open_cnode_mint(unsigned root, unsigned dest, unsigned bits, unsigned src_root,
-                    unsigned src, unsigned src_bits, unsigned badge) {
-  return seL4_CNode_Mint(root, dest, bits, src_root, src, src_bits, seL4_AllRights, badge);
+                    unsigned src, unsigned src_bits, unsigned rights, unsigned badge) {
+  seL4_CapRights_t r = seL4_CapRights_new(rights >> 3 & 1, rights >> 2 & 1, rights >> 1 & 1, rights & 1);
+  return seL4_CNode_Mint(root, dest, bits, src_root, src, src_bits, r, badge);
 }
 int open_cnode_delete(unsigned root, unsigned slot, unsigned bits) {
   return seL4_CNode_Delete(root, slot, bits);
@@ -177,8 +180,12 @@ int open_tcb_resume(unsigned tcb) { return seL4_TCB_Resume(tcb); }
 // and up to 16 message registers.
 unsigned open_receive(unsigned ep, int block, unsigned *badge, unsigned *mrs) {
   seL4_Word b = 0;
+  if (block) watch_note(WATCH_WAIT, ep, 0);
   seL4_MessageInfo_t info = block ? IPC_RECV(ep, &b, REPLY_SLOT) : IPC_NBRECV(ep, &b, REPLY_SLOT);
   unsigned length = seL4_MessageInfo_get_length(info);
+  // The watch words (watch.h): a fault's label, or a message's first word.
+  watch_note(length || seL4_MessageInfo_get_label(info) || block ? WATCH_SERVE : WATCH_POLL, (unsigned)b,
+             (unsigned)seL4_MessageInfo_get_label(info) << 24 | (length ? (unsigned)seL4_GetMR(0) & 0xffffff : 0));
   for (unsigned i = 0; i < length && i < 16; i++) mrs[i] = seL4_GetMR(i);
   *badge = b;
   return (seL4_MessageInfo_get_label(info) << 16) | length;
@@ -199,8 +206,12 @@ void open_yield(void) { seL4_Yield(); }
    move whole words (the 32-bit forms above would cut them). */
 unsigned open_receive64(unsigned ep, int block, seL4_Word *badge, seL4_Word *mrs) {
   seL4_Word b = 0;
+  if (block) watch_note(WATCH_WAIT, ep, 0);
   seL4_MessageInfo_t info = block ? IPC_RECV(ep, &b, REPLY_SLOT) : IPC_NBRECV(ep, &b, REPLY_SLOT);
   unsigned length = seL4_MessageInfo_get_length(info);
+  // The watch words (watch.h): a fault's label, or a message's first word.
+  watch_note(length || seL4_MessageInfo_get_label(info) || block ? WATCH_SERVE : WATCH_POLL, (unsigned)b,
+             (unsigned)seL4_MessageInfo_get_label(info) << 24 | (length ? (unsigned)seL4_GetMR(0) & 0xffffff : 0));
   for (unsigned i = 0; i < length && i < 16; i++) mrs[i] = seL4_GetMR(i);
   *badge = b;
   return (seL4_MessageInfo_get_label(info) << 16) | length;

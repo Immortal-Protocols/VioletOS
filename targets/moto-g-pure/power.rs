@@ -44,17 +44,37 @@ fn wait(state: u32) -> Option<u32> {
         }
     }
 }
+/// The watch words (platform/sel4/include/watch.h), slot 10: each access's
+/// phase (1 a read asked, 2 answered, 3 a write asked, 4 done, 5 failed)
+/// and address, and the wrapper's status.
+fn note(phase: u32, addr: u16, status: u32) {
+    watch(10, WATCH_STEP, phase << 16 | u32::from(addr), status);
+}
 fn pmic_read(addr: u16) -> Option<u16> {
-    wait(0)?;
+    note(1, addr, 0);
+    let Some(_) = wait(0) else {
+        note(5, addr, read_reg(STATUS));
+        return None;
+    };
     write_reg(COMMAND, (addr as u32) << 15);
-    let value = wait(VALID)? as u16;
+    let Some(value) = wait(VALID) else {
+        note(5, addr, read_reg(STATUS));
+        return None;
+    };
     write_reg(CLEAR, 1);
-    Some(value)
+    note(2, addr, value);
+    Some(value as u16)
 }
 fn pmic_write(addr: u16, value: u16) -> Option<()> {
-    wait(0)?;
+    note(3, addr, u32::from(value));
+    let Some(_) = wait(0) else {
+        note(5, addr, read_reg(STATUS));
+        return None;
+    };
     write_reg(COMMAND, 1 << 31 | (addr as u32) << 15 | value as u32);
-    wait(0).map(|_| ())
+    let done = wait(0);
+    note(if done.is_some() { 4 } else { 5 }, addr, done.unwrap_or(0));
+    done.map(|_| ())
 }
 fn ready() -> bool {
     read_reg(0xa0) & 1 != 0
@@ -123,7 +143,8 @@ const EFUSE: usize = 0x09003000;
 const SPM: usize = 0x09004000;
 /// The loader's last page (0x43fff000; the supervisor's HANDOFF_VA).
 const HANDOFF: usize = 0x09fff000;
-/// Power's status page; the supervisor's load meter writes at 0xf00 in it.
+/// Power's status page; the supervisor's load meters write at 0xf00 (core 0)
+/// and 0xf20 (core 1, with more than one core) in it.
 const STATUS_PAGE: usize = 0x09201000;
 fn mmio(base: usize, offset: usize) -> u32 {
     unsafe { ((base + offset) as *const u32).read_volatile() }
@@ -136,6 +157,23 @@ pub mod cpufreq;
 /// The battery thermistor's conversion.
 #[path = "sensors.rs"]
 pub mod sensors;
+/// Suspend to RAM (the 64-bit image; the 32-bit catalog has no room).
+#[cfg(target_arch = "aarch64")]
+#[path = "suspend.rs"]
+pub mod suspend;
+#[cfg(target_arch = "aarch64")]
+pub use suspend::{execute as suspend_execute, page as suspend_page, tick as suspend_tick};
+#[cfg(not(target_arch = "aarch64"))]
+pub fn suspend_page(_: u32) -> Message { Message::error(EMPTY) }
+#[cfg(not(target_arch = "aarch64"))]
+pub fn suspend_execute(_: u32, _: u32, _: u64) -> Message { Message::error(OFFLINE) }
+/// Presses the board latched: key wakes from suspend to RAM.
+#[cfg(target_arch = "aarch64")]
+fn key_presses() -> u32 { suspend::key_wakes() }
+#[cfg(not(target_arch = "aarch64"))]
+fn key_presses() -> u32 { 0 }
+#[cfg(not(target_arch = "aarch64"))]
+pub fn suspend_tick(_: u64, _: fn() -> u64, _: bool, _: Option<u64>) -> Option<u64> { None }
 /// The factory tree's tables (tools/power_tables.py): its idle states. Its
 /// operating points are the MT6765's (bin 3), not this phone's; cpufreq.rs
 /// uses the vendor kernel's for the bin the eFuse names.
@@ -224,8 +262,9 @@ pub struct Hardware {
     /// 0, or why there is no scaling (NO_DEVINFO, REFUSED + reason, ...).
     pub why: u32,
     pub level: u32,
-    /// The load meter's counts at the last look (sensors.rs `Meter`).
-    meter: sensors::Meter,
+    /// The load meters' counts at the last look (sensors.rs `Meter`): core 0's
+    /// and core 1's (the app in front's; none with one core).
+    meter: [sensors::Meter; 2],
     pub last_temp_sample: u32,
     /// Milliseconds spent at each point, frequency changes made, and when
     /// the current point was entered (`power hw 8`, `9`).
@@ -248,7 +287,7 @@ impl Hardware {
     /// Read what the bootloader left, and if it all checks out, take the
     /// clocks and supply to the slowest point; the governor goes from there.
     pub fn start() -> Self {
-        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: sensors::Meter::new(), last_temp_sample: 0, residency: [0; 16], changes: 0, entered: 0 };
+        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: [sensors::Meter::new(), sensors::Meter::new()], last_temp_sample: 0, residency: [0; 16], changes: 0, entered: 0 };
         // The 32-bit image does not scale: its catalog has no room for the
         // tables (and it has not been run with them).
         if cfg!(target_arch = "arm") {
@@ -299,19 +338,18 @@ impl Hardware {
         0
     }
 
-    /// CPU load from the supervisor's meter (system/supervisor/loadmeter.h),
-    /// read under its sequence number; the arithmetic is sensors.rs `Meter`.
+    /// CPU load from the supervisor's meters (system/supervisor/loadmeter.h),
+    /// each read under its sequence number; the arithmetic is sensors.rs
+    /// `Meter`. The governor follows the busier of core 0 (the services and
+    /// the Open Runtime) and core 1 (the app in front).
     fn meter_load(&mut self) -> Option<u32> {
         let now = crate::process::now_ms();
-        let m = (STATUS_PAGE + 0xf00) as *const u32;
-        let count = sensors::meter_snapshot(|| unsafe {
-            let seq = m.read_volatile();
-            let runs = m.add(1).read_volatile();
-            let window = m.add(2).read_volatile() as u64 | (m.add(3).read_volatile() as u64) << 32;
-            let busy = m.add(4).read_volatile() as u64 | (m.add(5).read_volatile() as u64) << 32;
-            (seq, sensors::MeterCount { runs, window, busy }, m.read_volatile())
-        });
-        self.meter.load(now, count)
+        let mut load = [None; 2];
+        for (i, meter) in self.meter.iter_mut().enumerate() {
+            let count = sensors::meter_snapshot(|| sensors::meter_read(i, |w| unsafe { (STATUS_PAGE as *const u32).add(w).read_volatile() }));
+            load[i] = meter.load(now, count);
+        }
+        sensors::busier(load[0], load[1])
     }
 }
 
@@ -507,7 +545,7 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             let (index, vproc, vsram, b) = board.dvfs.as_ref().map_or((0, 0, 0, Default::default()), |c| (c.index as u32, c.vproc_uv, c.vsram_uv, c.boot));
             let b: cpufreq::Boot = b;
             [board.level, board.why, index, vproc, vsram, b.l_khz, b.cci_khz, b.ll_khz, b.vproc_uv, measure_khz(4),
-             board.meter.last().unwrap_or(u32::MAX), board.last_temp_sample]
+             sensors::busier(board.meter[0].last(), board.meter[1].last()).unwrap_or(u32::MAX), board.last_temp_sample]
         }
         #[cfg(target_arch = "aarch64")]
         8 | 9 => {
@@ -527,13 +565,17 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             w
         }
         6 => {
-            // The supervisor's load meter (system/supervisor/loadmeter.h).
-            let m = (STATUS_PAGE + 0xf00) as *const u32;
+            // The supervisor's load meters (system/supervisor/loadmeter.h): core
+            // 0's six words, the time, core 1's first five (seq, runs, window, busy low).
+            let m = (STATUS_PAGE + sensors::METER_OFFSET) as *const u32;
             let mut w = [0; 12];
             for (i, v) in w.iter_mut().take(6).enumerate() {
                 *v = unsafe { m.add(i).read_volatile() };
             }
             w[6] = crate::process::now_ms() as u32;
+            for i in 0..5 {
+                w[7 + i] = unsafe { m.add(8 + i).read_volatile() };
+            }
             w
         }
         // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
@@ -588,7 +630,7 @@ pub fn key() -> Message {
         return Message::error(OFFLINE);
     }
     match pmic_read(TOPSTATUS) {
-        Some(top) => Message::result(u32::from(top & (1 << 1) == 0)),
+        Some(top) => Message::result(u32::from(top & (1 << 1) == 0)).with_arg(key_presses()),
         None => Message::error(OFFLINE),
     }
 }

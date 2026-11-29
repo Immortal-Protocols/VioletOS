@@ -32,6 +32,7 @@
 /* Arguments a thread is started with (runtime/transport.c process_entry). */
 #define VM_ARG0 x0
 #define VM_ARG1 x1
+#define VM_ARG2 x2
 /* AArch64 has no 64 KiB frame: a window the AArch32 code maps as one 64 KiB
    frame is sixteen 4 KiB pages. seL4_ARM_LargePageObject is 2 MiB here. */
 #define VM_64K_OBJECT seL4_ARM_SmallPageObject
@@ -101,6 +102,7 @@ static inline seL4_Error vm_page_map(seL4_CPtr frame, seL4_CPtr vspace, seL4_Wor
 #define VM_VSPACE_OBJECT seL4_ARM_PageDirectoryObject
 #define VM_ARG0 r0
 #define VM_ARG1 r1
+#define VM_ARG2 r2
 #define VM_64K_OBJECT seL4_ARM_LargePageObject
 #define VM_64K_STEP 65536u
 

@@ -27,7 +27,7 @@
     "id": 6,
     "name": "storage",
     "required": false,
-    "version": 1
+    "version": 2
   },
   {
     "id": 7,
@@ -44,6 +44,12 @@
   {
     "id": 22,
     "name": "audio",
+    "required": false,
+    "version": 1
+  },
+  {
+    "id": 23,
+    "name": "bluetooth",
     "required": false,
     "version": 1
   },
@@ -68,6 +74,18 @@
   {
     "id": 27,
     "name": "procmgr",
+    "required": false,
+    "version": 1
+  },
+  {
+    "id": 28,
+    "name": "net",
+    "required": false,
+    "version": 1
+  },
+  {
+    "id": 29,
+    "name": "files",
     "required": false,
     "version": 1
   }

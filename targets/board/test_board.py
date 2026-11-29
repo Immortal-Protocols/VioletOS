@@ -106,6 +106,7 @@ struct device_page devices[] = {
   for (unsigned off = 0; off < 0x2000; off += PAGE)
       map_device(0x11220000 + off, 0x09010000 + off, 12);
   map_device_rights(0x10010000, 0x09000000, 12, seL4_CanRead);
+  root_device(0x10010000, 0x0970b000);
 #endif
 #ifdef VIOLET_MOTO
   device(0, 0x79450000, 0x07900000, 16);
@@ -137,11 +138,12 @@ class Supervisor(unittest.TestCase):
             key(0x09000000, "touch", 0x09003000), key(0x09010000, "radio", 0x09004000),
             key(0x0a003000, "supervisor", 0x0a003000), key(0x49230000, "open_rt", 0x09400000, 16)])
         # The handset: board_device() is two windows (the process's and the
-        # supervisor's), a loop is its whole extent, read-only stays read-only.
+        # supervisor's), a loop is its whole extent, read-only stays read-only;
+        # root_device() makes the frame before it the supervisor's too, writable.
         self.assertEqual([boards.window_key(w) for w in windows["xt2163dl"]], [
             key(0x10007000, "touch", 0x09005000), key(0x10007000, "supervisor", 0x09703000),
             key(0x18006000, "radio", 0x09014000), key(0x11220000, "context", 0x09010000, frames=2),
-            key(0x10010000, "context", 0x09000000, rights="r"),
+            key(0x10010000, "context", 0x09000000, rights="r"), key(0x10010000, "supervisor", 0x0970b000),
             key(0x79450000, "supervisor", 0x07900000, 16), key(0x12345000, "supervisor", 0x09000000)])
 
     def test_preprocessor_conditions_and_loop_bounds_are_followed(self):
@@ -192,12 +194,16 @@ class Supervisor(unittest.TestCase):
                                    {"owner": "radio", "pa": "0x18006000", "va": "0x09014000", "bits": 12, "rights": "rw"},
                                    {"owner": "context", "pa": "0x11220000", "va": "0x09010000", "bits": 12, "frames": 2, "rights": "rw"},
                                    {"owner": "context", "pa": "0x10010000", "va": "0x09000000", "bits": 12, "rights": "r"},
+                                   {"owner": "supervisor", "pa": "0x10010000", "va": "0x0970b000", "bits": 12, "rights": "rw"},
                                    {"owner": "supervisor", "pa": "0x79450000", "va": "0x07900000", "bits": 16, "rights": "rw"},
                                    {"owner": "supervisor", "pa": "0x12345000", "va": "0x09000000", "bits": 12, "rights": "rw"}]}
         self.assertEqual(boards.drift(board, SOURCE), [])
         more = SOURCE.replace("#ifdef VIOLET_MOTO\n", "#ifdef VIOLET_MOTO\n  device(RADIO, 0x18009000, 0x09016000, 12);\n")
         self.assertEqual(len(boards.drift(board, more)), 1)
         self.assertIn("0x18009000", boards.drift(board, more)[0])
+        # The supervisor's own writable view of a frame it gave a process read-only.
+        unlisted = SOURCE.replace("root_device(0x10010000, 0x0970b000)", "root_device(0x10010000, 0x0970a000)")
+        self.assertEqual(len(boards.drift(board, unlisted)), 2, boards.drift(board, unlisted))
         moved = SOURCE.replace("0x09014000", "0x09019000")
         self.assertEqual(len(boards.drift(board, moved)), 2, "the new address and the stale one")
         # A read-only window made writable, a loop made longer, an unconditional window moved.

@@ -53,12 +53,12 @@ KERNEL_PA = 0x40000000
 KERNEL_REGION = 0x00400000      # two 2 MiB blocks in the boot tables
 KERNEL_STAGE = 0x43100000       # up to 1 MiB (the kernel's file part)
 TRAMPOLINE = 0x43000000
-TABLES_PA = 0x43001000          # five pages of boot page tables
+TABLES_PA = 0x43004000          # five pages of boot page tables, after up to 16 KiB of trampoline
 ROOT_PA = 0x42800000            # kernel RAM 0x42700000-0x43c00000, clear of the loader image
 ROOT_BYTES = 0x200000           # the supervisor with its built-in catalog, then its stack
 # The handset's packages (platform/sel4/loader/build.py).
 SELECTED = {"launcher", "runtime", "touch", "display", "storage", "power", "radio", "usb-diagnostics", "audio",
-            "open", "camera", "sentinel", "procmgr"}
+            "open", "camera", "sentinel", "procmgr", "net", "bluetooth", "files"}
 
 sys.path.insert(0, str(REPO / "targets/board"))
 sys.path.insert(0, str(REPO / "image/packages"))
@@ -171,6 +171,11 @@ def link_loader(out, work, kernel_elf, probe_stage=None, cores=None):
             loader_symbols["_start"] != 0x40080000:
         sys.exit("loader: the Image header or link address is not what LK's 64-bit path takes")
     # A loader that dropped the check, or carries another manifest, fails the build.
+    # The trampoline is copied to TRAMPOLINE and must end before the boot tables.
+    if loader_symbols["trampoline64_end"] - loader_symbols["trampoline64"] > TABLES_PA - TRAMPOLINE:
+        sys.exit("loader: the trampoline runs into the boot page tables")
+    if "probe_vectors" in loader_symbols and (loader_symbols["probe_vectors"] - loader_symbols["trampoline64"]) % 2048:
+        sys.exit("loader: the probe's vectors are not 2 KiB aligned in the trampoline's copy")
     if manifest is not None and (image.count(manifest) != 1 or "verified_boot" not in loader_symbols):
         sys.exit("verified boot: the AArch64 handset loader does not carry its manifest once and the check")
     return image, places
@@ -202,16 +207,24 @@ def build(out, stock_path, probe_stage=None):
     loader_dir = REPO / "platform/sel4/loader"
     # The cores the kernel is built for (kernel/sel4/aarch64 cores()): the loader starts every one.
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=" + kernel_build.cores("moto"), "-DVIOLET_MOTO"]
-    # A probe image (targets/moto-g-pure/README.md, "SMP"): the loader also
-    # starts the cores up to VIOLET_PROBE_CORES and parks them at EL2, or with
-    # VIOLET_PROBE_MMU runs them through the EL1 entry, marking each step.
-    if os.environ.get("VIOLET_PROBE_CORES"):
-        defines.append("-DVIOLET_PROBE_CORES=" + os.environ["VIOLET_PROBE_CORES"])
-        if os.environ.get("VIOLET_PROBE_MMU"):
-            defines.append("-DVIOLET_PROBE_MMU")
-    # The display-overlay experiment (system/compositor/planes.rs): DISP_OVL0
-    # writable for Display. Never in a release (image/packages/build.py).
-    if os.environ.get("VIOLET_DISPLAY_OVERLAY") == "1" and os.environ.get("VIOLET_RELEASE") != "1":
+    # A probe image (targets/moto-g-pure/README.md, "SMP"): with a one-core
+    # kernel, the loader starts cores 1 to VIOLET_PROBE_SMP-1 into its probe
+    # entry, each trying one variant of the drop to EL1, and records how far
+    # each got (USB requests 0x5b and 0x5c). Never in a release: the probing
+    # cores stay held in the trampoline's page, which the kernel then hands
+    # out as ordinary memory.
+    if os.environ.get("VIOLET_PROBE_SMP"):
+        if os.environ.get("VIOLET_RELEASE") == "1":
+            sys.exit("VIOLET_PROBE_SMP is a bring-up image, never a release")
+        if kernel_build.cores("moto") != "1":
+            sys.exit("VIOLET_PROBE_SMP needs a one-core kernel")
+        defines.append("-DVIOLET_PROBE_SMP=" + str(int(os.environ["VIOLET_PROBE_SMP"])))
+    # The display engine's hardware layer for the Open Runtime (system/compositor/
+    # planes.rs): the M4U confines the display's reads, DISP_OVL0 is writable for
+    # Display and its end-of-frame interrupt is Display's. VIOLET_DISPLAY_OVERLAY=0
+    # leaves all three as the bootloader has them and Display copies
+    # (image/packages/build.py).
+    if os.environ.get("VIOLET_DISPLAY_OVERLAY") != "0":
         defines.append("-DVIOLET_DISPLAY_OVERLAY")
 
     def run(command, **kwargs):
@@ -226,7 +239,8 @@ def build(out, stock_path, probe_stage=None):
     board_spi = HERE / "spi_mmio.c"
     shims = []
     for source in [REPO / "services/touch/events.c", REPO / "services/storage/storage_ipc.c",
-                   REPO / "platform/sel4/board/watchdog.c", board_spi, loader_dir / "strings.c"]:
+                   REPO / "platform/sel4/board/watchdog.c", REPO / "platform/sel4/board/watch.c", board_spi,
+                   loader_dir / "strings.c"]:
         obj = out / ("component-" + source.name + ".o")
         run(common + incs + defines + ["-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", obj])
         shims.append(obj)
@@ -248,6 +262,8 @@ def build(out, stock_path, probe_stage=None):
     board = {"arch": ARCH, "cpu": "cortex-a53"}
     rust = stack.rust_flags(rustc, board)
     run(rust + ["--crate-type=lib", "--emit=obj", REPO / "system/package-manager/verify.rs", "-o", "package-verify.o"])
+    # The display engine's IOMMU table (supervisor.c display_iommu).
+    run(rust + ["--crate-type=lib", "--emit=obj", REPO / "system/supervisor/m4u.rs", "-o", "m4u.o"])
     if DEVELOPER_KEY_ID in signer.keys:
         (out / "developer-key.h").write_text("static unsigned char developer_key[] = {" +
                                              ",".join(map(str, signer.keys[DEVELOPER_KEY_ID])) + "};\n")
@@ -265,7 +281,7 @@ def build(out, stock_path, probe_stage=None):
                                  ". = ALIGN(4096); writable_start = .; *(.data*) *(.got*) *(.bss*) *(COMMON) image_end = .; } "
                                  "/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }")
     run([ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld", "supervisor-entry.o", "supervisor.o", "strings.o",
-         "board-map.o", "catalog.o", "root-history.a", "package-verify.o", "verify-crypto.o", build_crypto(REPO, out, common)[1],
+         "board-map.o", "catalog.o", "root-history.a", "package-verify.o", "m4u.o", "verify-crypto.o", build_crypto(REPO, out, common)[1],
          "-o", "root.elf"])
     run([objcopy, "-O", "binary", "root.elf", "root.bin"])
     root = (out / "root.bin").read_bytes()

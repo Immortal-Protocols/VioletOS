@@ -2,6 +2,7 @@
 #include "tasks.h"
 #include "spi.h"
 #include "mcs.h"
+#include "watch.h"
 
 enum { STATUS, SAMPLE, STATUS_BYTES = 40 };
 static seL4_MessageInfo_t message(unsigned words) {
@@ -13,8 +14,11 @@ static seL4_MessageInfo_t message(unsigned words) {
    Display (supervisor.c): each report is read once, as it arrives, and
    Display routes it (system/compositor/server.rs), waking the Open Runtime
    only for touches on its rows. Display's samples still work. */
+/* HEARTBEAT: the ring page's last word, the supervisor's heartbeat
+   (supervisor.c TOUCH_HEARTBEAT), which gates the watchdog's kicks
+   (platform/sel4/include/watchdog_gate.h). */
 enum { IRQ_SLOT = 9, OPEN_SLOT = 10, TCB_SLOT = 11, EVENT_PRIORITY = 150, IRQ_BADGE = 1u << 20, RING_CAP = 64,
-       RING_GIVEN = 0x31515249 /* "IRQ1" */, RING_LIVE = 0x4556494c /* "LIVE" */ };
+       RING_GIVEN = 0x31515249 /* "IRQ1" */, RING_LIVE = 0x4556494c /* "LIVE" */, HEARTBEAT = 1023 };
 #define ring ((volatile unsigned *)0x09007000)
 static void push(unsigned x, unsigned y, bool down) {
     /* Word 0: the supervisor's mark, 1: LIVE, 2: samples written; then
@@ -33,6 +37,10 @@ void touch_task(void) {
     unsigned idle_irqs = 0, window_irqs = 0, window_start = ticks();
     unsigned last_x = ~0u, last_y = ~0u;
 #ifdef VIOLET_MOTO
+    /* The supervisor's mark says the ring's page is there, and with it the
+       heartbeat: from now on the watchdog is kicked only while it moves. */
+    if (!error[0] && ring[0] == RING_GIVEN)
+        watchdog_heartbeat(&ring[HEARTBEAT]);
     irq = !error[0] && ring[0] == RING_GIVEN && touch_irq_start() && !seL4_IRQHandler_Ack(IRQ_SLOT);
     if (irq) {
         ring[2] = 0;
@@ -43,7 +51,9 @@ void touch_task(void) {
 #endif
     for (;;) {
         seL4_Word badge = 0;
+        watch_note(WATCH_WAIT, TOUCH_EP, 0);
         IPC_RECV(TOUCH_EP, &badge, REPLY_SLOT);
+        watch_note(WATCH_SERVE, (unsigned)badge, seL4_GetMR(0) << 24);
         watchdog_progress();
         if (irq && (badge & IRQ_BADGE)) {
             bool pushed = false;

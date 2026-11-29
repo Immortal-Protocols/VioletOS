@@ -202,6 +202,50 @@ static void exec_checks(void) {
     printf("charden: refused image ENOEXEC, caller lived %d\n", WIFEXITED(st) && WEXITSTATUS(st) == 42);
 }
 
+/* The fault endpoint (runtime/open/sender.rs) is a forked child's only
+ * capability, at CNode slot 1. seL4's NBRecv on it (r7 = -8) must fault:
+ * the app may send there, never receive. */
+static int fault_endpoint_refused(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        register long r0 __asm__("r0") = 1;
+        register long r1 __asm__("r1") = 0;
+        __asm__ volatile("push {r7}\n\tmvn r7, #7\n\tsvc 0\n\tpop {r7}" : "+r"(r0), "+r"(r1) : : "r2", "r3", "r4", "r5", "r6", "memory");
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return pid > 0 && !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+/* And a message of its own there, as a sibling thread (CNode slot 2) that
+ * waits in a call (it sleeps): the runtime must close the app, logging
+ * "a message of its own on its fault endpoint" (test_system.py looks for it).
+ * The send reaching the runtime is the positive control the receive check
+ * above lacks: slot 1 and slot 2 resolve to the fault endpoint. seL4_Send
+ * (r7 = -3) with an unknown-syscall label (2) and no words. */
+static void *forge_sleeper(void *arg) {
+    (void)arg;
+    sleep(20);
+    return 0;
+}
+static int forged_message_closed(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        pthread_t t;
+        pthread_create(&t, 0, forge_sleeper, 0);
+        usleep(300000);
+        register long r0 __asm__("r0") = 2;
+        register long r1 __asm__("r1") = 2 << 12;
+        __asm__ volatile("push {r7}\n\tmvn r7, #2\n\tsvc 0\n\tpop {r7}" : "+r"(r0), "+r"(r1) : : "r2", "r3", "r4", "r5", "r6", "memory");
+        usleep(300000);
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return pid > 0 && !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
 int main(void) {
     vfp_fork();
     timer_floor();
@@ -210,6 +254,8 @@ int main(void) {
     zombies();
     spawn_loop();
     exec_checks();
+    printf("charden: fault endpoint receive refused %d\n", fault_endpoint_refused());
+    printf("charden: a forged message for a waiting thread closed the app %d\n", forged_message_closed());
     printf("charden done\n");
     return 0;
 }

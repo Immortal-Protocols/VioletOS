@@ -84,6 +84,8 @@ pub struct Remote {
     pub accept: bool,
     /// A keyboard: type the digits the phone shows.
     pub types: bool,
+    /// Random bytes its generator has given so far.
+    drawn: u32,
     /// Its controller's pending scan and connection.
     scanning: bool,
     connecting: Option<Addr>,
@@ -118,6 +120,9 @@ pub struct Air {
     /// Connections the phone makes that fail to be established (0x3e), as
     /// the handset's controller's first attempts often do.
     pub fail_next: u8,
+    /// The phone's generator is not seeded yet: its random bytes are refused
+    /// (services/bluetooth/process.rs `random` before seed.rs has seeded it).
+    pub unseeded: bool,
 }
 
 impl Air {
@@ -137,6 +142,7 @@ impl Air {
             seed: 7,
             last_adv: 0,
             fail_next: 0,
+            unseeded: false,
         }
     }
 
@@ -145,14 +151,10 @@ impl Air {
         let mut host = Host::new();
         // Its own address type (the phone's is public: Read BD_ADDR).
         host.address.kind = addr.kind;
-        let mut random = Vec::new();
-        for i in 0..512u32 {
-            random.push((i.wrapping_mul(2_654_435_761).rotate_left(addr.b[0] as u32 % 31) >> 13) as u8 ^ addr.b[1]);
-        }
-        host.feed(&random);
+        host.feed(&remote_random(addr, 0, 512));
         let api = host.open(true, b"remote").unwrap();
         host.up(self.now_ms);
-        self.remotes.push(Remote { addr, host, adv: Adv::default(), api, heard: Vec::new(), accept: true, types: false, scanning: false, connecting: None });
+        self.remotes.push(Remote { addr, host, adv: Adv::default(), api, heard: Vec::new(), accept: true, types: false, drawn: 512, scanning: false, connecting: None });
         let i = self.remotes.len() - 1;
         self.settle_remote(i);
         for l in setup {
@@ -167,7 +169,14 @@ impl Air {
         self.settle_remote(i);
     }
     /// The remote's own controller answers what its host sent.
-    fn settle_remote(&mut self, i: usize) {
+    pub fn settle_remote(&mut self, i: usize) {
+        // A device's own generator never runs out (the phone's refuses until
+        // it is seeded: `unseeded`); the host takes no zeros in its place.
+        while self.remotes[i].host.wants_random() {
+            let r = &mut self.remotes[i];
+            r.host.feed(&remote_random(r.addr, r.drawn, 64));
+            r.drawn += 64;
+        }
         for _ in 0..64 {
             let Some(p) = self.remotes[i].host.out.pop_front() else { break };
             self.remote_packet(i, &p);
@@ -341,6 +350,21 @@ impl Air {
         self.up.push_back(ev(0x05, &e));
         self.to_remote(l.remote, ev(0x05, &e));
     }
+    /// The phone's controller is reset with its multiplexer gone (the
+    /// Bluetooth service started again after a fault, hci.rs `restart`): its
+    /// links end at the remotes, it neither scans nor advertises, and a new
+    /// multiplexer starts; nothing of the old one's packets comes up.
+    pub fn reset(&mut self) {
+        let hs: Vec<u16> = self.links.iter().map(|l| l.handle).collect();
+        for h in hs {
+            self.disconnect(h, 0x16);
+        }
+        self.phone_adv = Adv::default();
+        self.phone_scan = false;
+        self.phone_connecting = None;
+        self.up.clear();
+        self.mux = Mux::new(self.now_ms);
+    }
     /// The remote walks out of range: the link drops (supervision timeout).
     pub fn out_of_range(&mut self, i: usize) {
         let hs: Vec<u16> = self.links.iter().filter(|l| l.remote == i).map(|l| l.handle).collect();
@@ -513,7 +537,7 @@ impl Air {
         }
         self.air_tick();
     }
-    fn rand(&mut self) -> u8 {
+    pub fn rand(&mut self) -> u8 {
         self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (self.seed >> 33) as u8
     }
@@ -551,6 +575,9 @@ impl Edge for Phone<'_> {
         self.air.mux.take(c)
     }
     fn random(&mut self, out: &mut [u8]) -> bool {
+        if self.air.unseeded {
+            return false;
+        }
         for b in out.iter_mut() {
             *b = self.air.rand();
         }
@@ -622,4 +649,9 @@ impl Bench {
     pub fn logged(&self, what: &str) -> bool {
         self.log.iter().any(|l| l.contains(what))
     }
+}
+
+/// A remote device's random bytes `from`.. (`from` + `n`), the same for the same address.
+fn remote_random(addr: Addr, from: u32, n: u32) -> Vec<u8> {
+    (from..from + n).map(|i| (i.wrapping_mul(2_654_435_761).rotate_left(addr.b[0] as u32 % 31) >> 13) as u8 ^ addr.b[1]).collect()
 }

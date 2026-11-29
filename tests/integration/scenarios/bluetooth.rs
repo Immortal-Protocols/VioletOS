@@ -425,6 +425,43 @@ fn a_no_on_the_trusted_ui_fails_pairing_and_keeps_no_bond() {
     assert!(b.svc.host.bonds.is_empty() && b.svc.host.ask.is_none());
 }
 
+#[test]
+fn pairing_waits_for_the_seed_and_never_makes_a_key_of_zeros() {
+    // The Bluetooth service gathers its seed between requests (seed.rs):
+    // until it has, its generator refuses random bytes. Settings' pairing
+    // is refused (pair-failed, unspecified), and no identity key is made
+    // or saved: before, the host took zeros for its IRK (and saved it) and
+    // for the pairing's key pair and nonces.
+    let mut b = Bench::new(None);
+    let mac = computer(&mut b);
+    b.air.unseeded = true;
+    b.open(true);
+    b.say("scan on");
+    b.run_ms(300);
+    b.say("pair d0:01:02:03:04:05/p");
+    b.run_ms(300);
+    let store = String::from_utf8_lossy(b.store.as_deref().unwrap_or_default()).into_owned();
+    assert!(!store.contains("irk "), "no identity key saved: {store}");
+    assert_eq!(b.heard("pair-failed"), Some(format!("pair-failed d0:01:02:03:04:05/p {:02x}", smp::UNSPECIFIED)), "{:?}", b.heard);
+    assert!(b.logged("bluetooth: pairing refused: no random bytes yet"), "{:?}", b.log);
+    assert_eq!(b.log.iter().filter(|l| l.contains("pair-failed")).count(), 1, "reported once: {:?}", b.log);
+    assert!(b.svc.host.ask.is_none() && b.svc.host.bonds.is_empty());
+    // Seeded: the same pairing goes ahead, under a key that is not zeros.
+    b.air.unseeded = false;
+    b.heard.clear();
+    b.air.remote_line(mac, "advertise Mac");
+    b.run_ms(100);
+    b.say("pair d0:01:02:03:04:05/p");
+    b.run_ms(300);
+    let ask = b.svc.host.ask.clone().unwrap_or_else(|| panic!("the phone asks once seeded: {:?} {:?}", b.heard, b.log));
+    b.svc.host.answer(ask.link, true);
+    b.run_ms(300);
+    assert!(b.heard("paired").is_some(), "{:?}", b.heard);
+    let store = String::from_utf8_lossy(b.store.as_deref().unwrap()).into_owned();
+    let irk = store.lines().find_map(|l| l.strip_prefix("irk ")).expect("an identity key saved");
+    assert!(irk.chars().any(|c| c != '0'), "the identity key is not zeros: {irk}");
+}
+
 // ---- HID over GATT ----
 
 /// A keyboard: the HID service with the boot keyboard's report map, one

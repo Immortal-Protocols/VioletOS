@@ -42,6 +42,27 @@ pub const DESTROY: u32 = 6;
 /// scheduling context (MCS; 0 none)]. The process manager makes them from
 /// the slot's kernel memory and copies them into the Open Runtime's CSpace.
 pub const THREAD: u32 = 7;
+/// The badge of thread `thread`'s fault endpoint in app slot `slot`: the
+/// only badge THREAD mints there (another is EINVAL).
+pub fn fault_badge(slot: usize, thread: usize) -> u32 {
+    ((slot as u32) << 12) | (thread as u32 + 1)
+}
+/// The app slot and thread a fault endpoint badge names; None for a badge
+/// no app thread has (0, the notification bits).
+pub fn fault_sender(badge: u32) -> Option<(usize, usize)> {
+    let (slot, thread) = ((badge >> 12) as usize, (badge & 0xfff) as usize);
+    (slot < SLOTS && thread != 0).then(|| (slot, thread - 1))
+}
+/// The rights of an app thread's fault endpoint (the word of
+/// seL4_CapRights_t: write 1, read 2, grant 4, grant-reply 8). The kernel
+/// delivers a fault only through a capability that may send and
+/// grant-reply, and the thread holds it in its app's CNode, so the app can
+/// send messages of its own there (runtime/open/sender.rs says what the
+/// Open Runtime does with them). It may not receive on it, which would
+/// take other apps' faults and calls off the Open Runtime's endpoint and
+/// answer them, and may not grant, which would hand the Open Runtime
+/// capabilities.
+pub const FAULT_EP_RIGHTS: u32 = 1 | 8;
 /// Thread `value`'s trampoline to words[0]: answered with words [address].
 pub const STUB: u32 = 8;
 /// A page fault: `value` the access (0 read, 1 write, 2 execute), words

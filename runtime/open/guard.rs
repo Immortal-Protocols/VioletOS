@@ -353,9 +353,10 @@ impl Runtime {
     /// (system/sentinel/README.md). The mode goes into the measurement chain
     /// on every start.
     fn load_shield_mode(&mut self) {
-        let saved = self.fs.contents(MODE_FILE).and_then(|d| policy::unseal_state(MODE_LABEL, d));
+        let stored = self.fs.with(MODE_FILE, |d| policy::unseal_state(MODE_LABEL, d));
+        let saved = stored.clone().flatten();
         let saved = saved.as_deref().and_then(|d| core::str::from_utf8(d).ok()).and_then(Mode::parse);
-        if saved.is_none() && self.fs.contents(MODE_FILE).is_some() {
+        if saved.is_none() && stored.is_some() {
             crate::log!("shield: .shield-mode not opened");
         }
         let mode = Mode::at_boot(self.shield.mode, saved);
@@ -391,12 +392,12 @@ impl Runtime {
                 Some(mode) => {
                     // Sealed by the Sentinel; without its seal nothing is saved.
                     let sealed = policy::seal_state(MODE_LABEL, mode.name().as_bytes());
-                    if let (Some(text), Some(f)) = (sealed.as_ref(), self.fs.writable(MODE_FILE, true, true, 0)) {
-                        f.extend_from_slice(text.as_bytes());
+                    if let Some(text) = sealed.as_ref() {
+                        let _ = self.fs.replace(MODE_FILE, text.as_bytes(), 0);
                     }
                     // Saved means Storage holds it now, not that it was queued.
                     super::data::sync(&mut self.fs);
-                    let saved = sealed.is_some_and(|text| self.fs.stored.get(MODE_FILE).map_or(false, |d| d.as_slice() == text.as_bytes()));
+                    let saved = sealed.is_some_and(|text| self.fs.saved(MODE_FILE, text.as_bytes()));
                     self.shield.set_mode(now, mode);
                     if mode == Mode::Monitor {
                         // Monitoring blocks nothing: what was frozen runs again.

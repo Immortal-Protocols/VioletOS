@@ -38,6 +38,8 @@ shipped! {
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
     fs = "../../../runtime/open/fs.rs";
+    // What the system calls do to a file by path (the file bridge runs it too).
+    fileops = "../../../runtime/open/fileops.rs";
     shield = "../../../runtime/open/shield.rs";
     scorer_model = "../../../runtime/open/scorer_model.rs";
     scorer = "../../../runtime/open/scorer.rs";
@@ -54,6 +56,8 @@ shipped! {
     memory = "../../../runtime/open/memory.rs";
     // What a fault in the Open Runtime closes, and what it gives back (mod.rs `recover`).
     contain = "../../../runtime/open/contain.rs";
+    // Whether a message on the fault endpoint can be the kernel's (mod.rs `handle_fault`).
+    sender = "../../../runtime/open/sender.rs";
     loopback = "../../../runtime/open/loopback.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
     slots = "../../../runtime/open/slots.rs";
@@ -64,6 +68,8 @@ shipped! {
     // The Bluetooth host (services/bluetooth) and the runtime's side of it.
     bluetooth = "../../../runtime/open/bluetooth.rs";
     frames = "../../../runtime/open/frames.rs";
+    // The two screen surfaces: which one the runtime draws into (scenarios/swap.rs).
+    flip = "../../../runtime/open/flip.rs";
     powerctl = "../../../runtime/open/powerctl.rs";
     wifi = "../../../runtime/open/wifi.rs";
     // The installed apps' directory and its integrity checks, over a
@@ -73,6 +79,11 @@ shipped! {
     // runtime/open/mod.rs includes it the same way: the AArch64 call translation.
     arch = "../../../runtime/arch/mod.rs";
 }
+
+/// The files the shipped code names (runtime/open/vfs.rs): here the
+/// in-memory file system itself, /data included (the AArch32 form; the
+/// file bridge's is tested in tests/integration/filebridge).
+pub type Files = fs::Fs;
 
 /// What server.rs and proto.rs name beside them.
 pub use arch::signal64;

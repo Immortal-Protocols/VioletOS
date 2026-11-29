@@ -60,11 +60,11 @@ struct process {
 };
 // Audio follows USB Diagnostics so app and service identities keep their values.
 // QEMU has no USB Diagnostics process; its slot stays empty there.
-// The Open Runtime (24) hosts Linux-ABI apps from /apps. Slot 23 is left for Bluetooth.
+// The Open Runtime (24) hosts Linux-ABI apps from /apps. 23 is the Bluetooth service (BT).
 // Camera (25) serves the image sensors to the Open Runtime.
 enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = COUNT + 9,
        CAMERA = COUNT + 10,
-       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 3, LANE_BASE = 0x07400000,
+       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 5, LANE_BASE = 0x07400000,
        RUNTIME_AUDIO_SLOT = 2, AUDIO_POWER_SLOT = 6, CAMERA_POWER_SLOT = 6,
        // Badges 16 and up mean faults, so Audio's and Camera's supervisor
        // requests use app identities that never hold the lifecycle endpoint.
@@ -94,12 +94,61 @@ enum { SENTINEL_ROOT_KEY = 0x09320000 };
 // with an Open Runtime and no process manager is refused (parse).
 enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
        PM_SLOT_CNODE = 3, PM_SLOT_PD = 4, PM_SLOT_ASID = 5, PM_SLOT_KERNEL = 6, PM_SLOT_AUTHORITY = 7,
-       PM_SLOT_FAULT_EP = 8, PM_SLOT_RT_CNODE = 9, PM_SLOT_RT_PD = 10, PM_SLOT_POOL = 16,
+       PM_SLOT_FAULT_EP = 8, PM_SLOT_RT_CNODE = 9, PM_SLOT_RT_PD = 10, PM_SLOT_FILES_PD = 11, PM_SLOT_POOL = 16,
        PM_WINDOW = 0x09300000, PM_STATUS = 0x09310000, OPEN_PM_WINDOW = 0x09180000,
        OPEN_PM_STATUS = 0x09170000, PM_WINDOW_PAGES = 16,
        // The Open Runtime's own kernel objects: its endpoints, Reply objects
        // and threads (the apps' are the process manager's).
        OPEN_OWN_KERNEL_BITS = 20 };
+// The network bridge (28, services/net/), AArch64 only: open apps' sockets
+// and the phone's resolver. It maps the pages Radio (on QEMU the emulator's
+// host relay) serves sockets through, at 0x09400000 as the Open Runtime did,
+// and the Open Runtime, which forwards its apps' calls over one endpoint
+// (its slot OPEN_SLOT_NET) and a 64 KiB window, no longer maps them: only
+// the Bluetooth pages between them stay the Open Runtime's. It gets 1 MiB of
+// private heap (the resolver's whole table and one request; process.rs; on
+// the handset from a spare untyped, spare_heap_pages) and
+// no other capability. A fault in it restarts it alone (net_warm_restart).
+// An AArch64 catalog with an Open Runtime and no bridge is refused (parse);
+// the 32-bit Open Runtime keeps its sockets itself and its catalog has no bridge.
+enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BYTES = 0x100000,
+       NET_WINDOW = 0x09300000, OPEN_NET_WINDOW = 0x09190000, NET_WINDOW_PAGES = 16,
+       NET_PAGES = 0x09400000, NET_PAGES_END = 0x094d0000, NET_BT = 0x09440000, NET_BT_END = 0x09443000 };
+// The Bluetooth service (23, services/bluetooth/process.rs), AArch64 only:
+// the HCI multiplexer and the Bluetooth host. It maps the two HCI pages
+// Radio serves the controller through (on QEMU plain memory: no
+// controller), at BT_HCI as the Open Runtime did, and the Open Runtime,
+// which forwards its apps' /dev/violet/hci and /dev/violet/bluetooth calls
+// over one endpoint (its slot OPEN_SLOT_BT) and a 64 KiB window, maps
+// neither. It holds a Display capability of its own, badged BT, for the
+// pairing prompt (Display answers it and not the Open Runtime), 960 KiB of
+// private heap and a 64 KiB stack (BearSSL's P-256): one 1 MiB section, on
+// the handset from a spare untyped (spare_heap_pages), so nothing of it
+// comes from the shared one; a page Storage writes its bond store's
+// sealing key into (BT_SEAL_KEY, read-only); and no other capability. A fault in it
+// restarts it alone (bt_warm_restart). An AArch64 catalog with an Open
+// Runtime and no Bluetooth service is refused (parse); the 32-bit Open
+// Runtime keeps the host itself and its catalog has no such package.
+enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_SLOT_TCB = 12, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0xf0000,
+       BT_WINDOW = 0x09300000, OPEN_BT_WINDOW = 0x091a0000, BT_WINDOW_PAGES = 16, BT_STACK_PAGES = 16,
+       BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000 };
+// The file bridge (29, services/files/), AArch64 only: open apps' /data and
+// its write-back to Storage. It maps Storage's 64 KiB window (the installed
+// apps' extent and /data's requests: at 0x0d300000 in Storage, here at
+// FILES_STORAGE_WINDOW) instead of the Open Runtime, and holds a Runtime
+// endpoint under its own badge (FILES_RUNTIME_BADGE), on which Runtime
+// serves Storage's lane (APPSTORE) and nothing else, and refuses that lane
+// to the Open Runtime when the bridge runs. The Open Runtime forwards its
+// apps' file calls under /data over one endpoint (its slot OPEN_SLOT_FILES)
+// and a 64 KiB window, and holds no Storage capability. The process manager
+// maps the bridge's heap from the pool (runtime/open/pages.rs
+// FILES_HEAP_PAGES), so it gets the bridge's VSpace (PM_SLOT_FILES_PD). A
+// fault in it restarts it alone (files_warm_restart). An AArch64 catalog
+// with an Open Runtime and no file bridge is refused (parse); the 32-bit
+// Open Runtime keeps /data itself and its catalog has no bridge.
+enum { FILES = NET + 1, OPEN_SLOT_FILES = 27, FILES_SLOT_RUNTIME = 2, FILES_SLOT_TCB = 12, FILES_RUNTIME_BADGE = 3,
+       FILES_WINDOW = 0x09300000, FILES_STORAGE_WINDOW = 0x09310000, OPEN_FILES_WINDOW = 0x091b0000,
+       FILES_WINDOW_PAGES = 16 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
 // its image may run on up to 0x180000, well below its IPC buffer at 0x200000.
@@ -159,9 +208,65 @@ static void give_time(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep) {
 // The Open Runtime's timer interrupt handler and Touch's (handset), deleted
 // before the system is rebuilt.
 static seL4_CPtr open_timer_handler, touch_irq_handler;
+// The supervisor's heartbeat, in the last word of Touch's ring page (mapped
+// here at 0x0970a000 while it exists): counted on every health tick, and
+// Touch kicks the SoC watchdog only while it moves (platform/sel4/include/
+// watchdog_gate.h). A loop that stops (blocked in a call, in stop(), or kept
+// off core 0) then ends in a reset, not a phone that answers nothing.
+#ifdef VIOLET_MOTO
+enum { TOUCH_RING_VA = 0x0970a000, TOUCH_HEARTBEAT = 1023 };
+static volatile unsigned *touch_heartbeat;
+static unsigned heartbeat;
+#endif
 enum { TOUCH_GIC_IRQ = 203, TOUCH_IRQ_BADGE = 1u << 20, OPEN_TOUCH_BADGE = 1u << 26,
        TOUCH_SLOT_IRQ = 9, TOUCH_SLOT_OPEN = 10, TOUCH_SLOT_TCB = 11 };
 static struct process procs[TOTAL];
+// Whether Storage takes requests yet: a page Storage writes STORAGE_SERVING
+// into when it reaches its request loop (services/storage/storage.rs
+// READY_PAGE, at STORAGE_READY there), mapped read-only here at
+// STORAGE_READY_VA. Before that loop Storage can be busy for minutes: on
+// the handset's first boot after userdata is claimed (moto-flash
+// --take-userdata) it copies the installed apps from boot_b to userdata,
+// 12 MiB at single-sector speed, and makes the data volume. A call from this
+// loop then would wait all that time, the heartbeat would stop and the
+// watchdog's gate would reset the phone before the copy ends, every boot.
+// So every call here goes through storage_call, which makes none until
+// Storage serves.
+enum { STORAGE_READY = 0x0d340000, STORAGE_READY_VA = 0x07480000, STORAGE_SERVING = 0x56524553 /* "SERV" */ };
+static volatile const unsigned *storage_ready;
+static bool storage_serving(void) { return storage_ready && *storage_ready == STORAGE_SERVING; }
+// seL4_Call to Storage with `words` message registers (set by the caller),
+// or, while Storage does not serve yet, an empty answer (length 0) at once,
+// which every caller takes as a failure.
+// The watch words (platform/sel4/include/watch.h), AArch64 handset only:
+// the page at WATCH_PA (one frame of Radio's firmware window, watch_frame),
+// mapped here at WATCH_ROOT_VA (watch_root) and into every process
+// watch_map could map it into (watch_mask, by identity), which are started
+// with WATCH_MAGIC in x2. The supervisor's own notes are slot 0's.
+#if defined(VIOLET_MOTO) && VM_AARCH64
+#include "watch.h"
+static seL4_CPtr watch_frame;
+static volatile unsigned *watch_root;
+static unsigned watch_mask;
+static unsigned watch_ms(void) {
+  unsigned per_ms = vm_counter_frequency() / 1000;
+  return per_ms ? (unsigned)(vm_counter() / per_ms) : 0;
+}
+static void watch_self(unsigned kind, unsigned arg, unsigned detail) {
+  volatile unsigned *w = watch_root;
+  if (w) watch_store(w, 0, kind, arg, watch_ms(), detail);
+}
+#else
+static void watch_self(unsigned kind, unsigned arg, unsigned detail) { (void)kind; (void)arg; (void)detail; }
+enum { WATCH_WAIT = 1, WATCH_SERVE = 2, WATCH_CALL = 3, WATCH_BACK = 4 };
+#endif
+static seL4_MessageInfo_t storage_call(unsigned words) {
+  if (!storage_serving()) return seL4_MessageInfo_new(0, 0, 0, 0);
+  watch_self(WATCH_CALL, STORAGE, seL4_GetMR(0) << 24 | (seL4_GetMR(1) & 0xffff) << 8);
+  seL4_MessageInfo_t answer = seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0, 0, 0, words));
+  watch_self(WATCH_BACK, STORAGE, 0);
+  return answer;
+}
 static seL4_CPtr life, scratch_slot;
 static volatile unsigned *report;
 static unsigned generation, source;
@@ -221,7 +326,7 @@ static unsigned package_version(const struct package *p) {
 // below the stack at 0x13e000 (Runtime: 0x38000, under its larger stack).
 static bool own_stack(unsigned id) {
   return id == TOUCH || id == DISPLAY || id == STORAGE || id == RADIO || id == POWER ||
-         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR;
+         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES;
 }
 static unsigned package_window(unsigned id) {
   return id == RUNTIME ? 0x38000 : id == OPEN_RT ? OPEN_WINDOW : own_stack(id) ? SERVICE_WINDOW : 0x3e000;
@@ -238,7 +343,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
-  allowed_id |= p->id == SENTINEL || p->id == PROCMGR;
+  allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT || p->id == FILES));
 #ifdef VIOLET_MOTO
   allowed_id |= p->id == USB_DIAG;
 #endif
@@ -270,7 +375,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
 }
 static bool parse(const struct archive *a, unsigned limit) {
   if (a->magic != 0x31544356 || limit < 16 || a->size > limit - 16 ||
-      a->count > COUNT || crc32(a->bytes, a->size) != a->crc)
+      a->count >= TOTAL || crc32(a->bytes, a->size) != a->crc)
     return false;
   const struct package *found[TOTAL] = {0};
   unsigned pos = 0;
@@ -318,6 +423,15 @@ static bool parse(const struct archive *a, unsigned limit) {
   // Nor without the process manager, which holds its apps' memory (system/procmgr).
   if (found[OPEN_RT] && !found[PROCMGR])
     return false;
+  // On AArch64 nor without the network bridge, which holds its sockets (services/net).
+  if (VM_AARCH64 && found[OPEN_RT] && !found[NET])
+    return false;
+  // Nor without the Bluetooth service, which holds its HCI and the host (services/bluetooth).
+  if (VM_AARCH64 && found[OPEN_RT] && !found[BT])
+    return false;
+  // Nor without the file bridge, which holds its /data (services/files).
+  if (VM_AARCH64 && found[OPEN_RT] && !found[FILES])
+    return false;
   catalog_floors = floor_bytes ? floors : 0;
   catalog_floor_bytes = floor_bytes;
   for (unsigned i = 1; i < COUNT; i++)
@@ -331,6 +445,9 @@ static bool parse(const struct archive *a, unsigned limit) {
   procs[CAMERA].package = found[CAMERA];
   procs[SENTINEL].package = found[SENTINEL];
   procs[PROCMGR].package = found[PROCMGR];
+  procs[NET].package = found[NET];
+  procs[BT].package = found[BT];
+  procs[FILES].package = found[FILES];
   return true;
 }
 static void grant(struct task *t, unsigned slot, seL4_CPtr ep, unsigned badge,
@@ -381,6 +498,9 @@ static unsigned stack_top(unsigned id) {
          : id == OPEN_RT || id == PROCMGR ? OPEN_STACK_TOP : own_stack(id) ? SERVICE_STACK_TOP : STACK_TOP;
 }
 static seL4_CPtr spare_ram(unsigned type, unsigned bits);
+#if defined(VIOLET_MOTO) && VM_AARCH64
+static seL4_CPtr spare_heap_pages(void);
+#endif
 static void prepare_process(unsigned id) {
   struct process *p = &procs[id];
   const struct package *pkg = p->package;
@@ -413,6 +533,28 @@ static void prepare_process(unsigned id) {
   // The Sentinel's heap: zeroed, private.
   if (id == SENTINEL)
     for (unsigned off = 0; off < SENTINEL_HEAP_BYTES; off += PAGE) private_page(p, SENTINEL_HEAP + off, 0, 0, false);
+  // The network bridge's heap (the resolver's table, a datagram at a time).
+  // And the Bluetooth service's (the host, the multiplexer, their queues),
+  // with its stack in the same section's last 64 KiB.
+  if (id == NET || id == BT) {
+    unsigned heap = id == BT ? BT_HEAP_BYTES : NET_HEAP_BYTES;
+    _Static_assert(NET_HEAP == BT_HEAP && BT_HEAP_BYTES + BT_STACK_PAGES * PAGE == NET_HEAP_BYTES, "one section each");
+#if defined(VIOLET_MOTO) && VM_AARCH64
+    // The handset's shared untyped is 8 MiB for every component's private
+    // pages: each 1 MiB comes from a spare untyped (spare_heap_pages).
+    seL4_CPtr first = spare_heap_pages();
+    if (first)
+      for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE) {
+        seL4_Word va = off < heap ? NET_HEAP + off : stack_top(id) - (NET_HEAP_BYTES - off);
+        ensure_table(t, va);
+        check(seL4_ARM_Page_Map(first + off / PAGE, t->pd, va, seL4_CapRights_new(0, 0, 1, 1),
+                                seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));
+      }
+    else
+#endif
+      for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE)
+        private_page(p, off < heap ? NET_HEAP + off : stack_top(id) - (NET_HEAP_BYTES - off), 0, 0, false);
+  }
 #ifdef VIOLET_MOTO
   if (pkg->id==RADIO && (pkg->abi==(3|ABI_ARCH) || pkg->abi==(4|ABI_ARCH)))
     for (unsigned off=0;off<(pkg->abi==(4|ABI_ARCH) ? 0x30000u : 0x20000u);off+=PAGE) private_page(p,0x02800000+off,0,0,false);
@@ -426,6 +568,8 @@ static void prepare_process(unsigned id) {
   } else if (id == OPEN_RT || id == PROCMGR) {
     for (unsigned i = 1; i <= OPEN_STACK_PAGES; i++)
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
+  } else if (id == BT) {
+    // Its stack is the heap section's last 64 KiB (above).
   } else {
     private_page(p, stack_top(id) - 2 * PAGE, 0, 0, false);
     private_page(p, stack_top(id) - PAGE, 0, 0, false);
@@ -457,6 +601,10 @@ static void start(unsigned id) {
     return;
   // r1 (x1): TK_LIVE if the process may sleep on the timekeeper (runtime/transport.c).
   seL4_UserContext regs = {.pc = BASE, .sp = stack_top(id), .VM_ARG0 = id, .VM_ARG1 = timekeeper_token(id)};
+#if defined(VIOLET_MOTO) && VM_AARCH64
+  // x2: WATCH_MAGIC if the watch page is mapped in this process (watch_map).
+  if (watch_mask >> id & 1) regs.VM_ARG2 = WATCH_MAGIC;
+#endif
   check(seL4_TCB_WriteRegisters(p->task.thread, 1, 0,
                                 sizeof(regs) / sizeof(seL4_Word), &regs));
   p->running = true;
@@ -506,11 +654,22 @@ static void *device(unsigned id, unsigned pa, unsigned va, unsigned bits) {
   mapping = id ? &procs[id].task : &bootstrap;
   return map_device(pa, va, bits);
 }
+#if VM_AARCH64
+// The same with chosen rights (targets/board/board.py reads them here).
+static void *device_rights(unsigned id, unsigned pa, unsigned va, unsigned bits, seL4_CapRights_t rights) {
+  mapping = id ? &procs[id].task : &bootstrap;
+  return map_device_rights(pa, va, bits, rights);
+}
+#endif
 #ifdef VIOLET_MOTO
 // Share an already allocated device frame with the supervisor without
 // allocating the same physical address from its untyped a second time.
-static void board_device(unsigned id, unsigned pa, unsigned va, unsigned root_va) {
-  device(id, pa, va, 12);
+// The device frame the last mapping made (LAST_FRAME), also mapped writable
+// and uncached into the supervisor at root_va, whatever rights the process got.
+// `pa` is that frame's physical address, for the board's inventory of the
+// supervisor's windows (targets/board/board.py reads it here).
+static void root_device(unsigned pa, unsigned root_va) {
+  (void)pa;
   unsigned frame = LAST_FRAME;
   ensure_table(&bootstrap, root_va);
   unsigned copy = next_slot++;
@@ -518,6 +677,145 @@ static void board_device(unsigned id, unsigned pa, unsigned va, unsigned root_va
                         seL4_CapInitThreadCNode, frame, SEL4_DEPTH, seL4_AllRights));
   check(seL4_ARM_Page_Map(copy, bootstrap.pd, root_va, seL4_AllRights, seL4_ARM_ExecuteNever));
 }
+static void board_device(unsigned id, unsigned pa, unsigned va, unsigned root_va) {
+  device(id, pa, va, 12);
+  root_device(pa, root_va);
+}
+// The display engine's way to memory before Display starts: words 368-427
+// of Display's status page (moto-package display-status) get what the
+// bootloader left in the M4U (0x000-0x07f), the interrupt polarity
+// (sysirq, MCUCFG 0xa80-0xacf) and SMI larb0's ports (0x380-0x39f).
+static void display_engine(volatile unsigned *status) {
+  volatile unsigned *m4u = (void *)0x09709000, *mcucfg = (void *)0x0970c000, *larb = (void *)0x0970b000;
+  for (unsigned i = 0; i < 32; i++) status[368 + i] = m4u[i];
+  for (unsigned i = 0; i < 20; i++) status[400 + i] = mcucfg[0xa80 / 4 + i];
+  for (unsigned i = 0; i < 8; i++) status[420 + i] = larb[0x380 / 4 + i];
+}
+// The supervisor's record of the M4U (m4u_state), copied to a page that
+// Display and USB Diagnostics map read-only (0x09812000 in Display, 0x0920a000
+// in USB Diagnostics, M4U_PAGE_VA here; `moto-package display-status`):
+// words 0-2 PT_BASE (0: no table), the protect page and the display ports
+// translated (a mask: 0xf, confined); 3-6 the faults the M4U recorded since
+// boot (a display read outside its table), the last one's FAULT_ST1,
+// FAULT_VA and INT_ID. Kept here, not on a page Display can write: Display
+// is the party the M4U confines.
+enum { M4U_PAGE_VA = 0x09711000, OVL_ROOT_VA = 0x09712000, M4U_CONFINED = 0xf };
+#if VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
+static unsigned m4u_state[7];
+static void m4u_publish(void) {
+  volatile unsigned *page = (volatile unsigned *)M4U_PAGE_VA;
+  for (unsigned i = 0; i < 7; i++) page[i] = m4u_state[i];
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+// The M4U confines the display engine's reads (system/supervisor/m4u.rs): a
+// table, in 64 KiB of the supervisor's own memory, that maps only the
+// bootloader's framebuffer (scanout and its second buffer) and the Open
+// Runtime's two surfaces, each page to itself; a zeroed page that a read
+// of any other address gets instead; then larb0's display ports switched to
+// it. Before DISP_OVL0 is mapped into Display: wire() maps it writable only
+// when this returns M4U_CONFINED, and read-only otherwise (Display then
+// copies, services/display/process.rs). Built again on every wire(): the
+// memory is the build's, freed by dismantle(), which first puts the display
+// ports back on physical addresses (display_engine_release).
+static void map_shared(seL4_CPtr frame, struct task *t, unsigned va, seL4_CapRights_t rights);
+extern unsigned m4u_build(unsigned *table, unsigned pa, const unsigned *ranges, unsigned n);
+extern unsigned m4u_enable(volatile unsigned *m4u, volatile unsigned *larb, unsigned pt_base, unsigned protect);
+extern unsigned m4u_disable(volatile unsigned *m4u, volatile unsigned *larb);
+enum { M4U_TABLE_VA = 0x09720000, M4U_PROTECT_VA = 0x09730000 };
+static void clean_to_memory(unsigned long a, unsigned long end) {
+  for (a &= ~63ul; a < end; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+static unsigned display_iommu(void) {
+  static const unsigned ranges[] = {0x79450000, 0x00fb0000, 0xc6000000, 720 * 1600 * 4 + 4096,
+                                    0xc6800000, 720 * 1600 * 4 + 4096};
+  m4u_state[0] = m4u_state[1] = m4u_state[2] = 0;
+  seL4_CPtr memory = allocate(ram, seL4_UntypedObject, 16), first = next_slot;
+  if (boot->empty.end - next_slot < 16) stop();
+  check(seL4_Untyped_Retype(memory, seL4_ARM_SmallPageObject, 0, seL4_CapInitThreadCNode, 0, 0, next_slot, 16));
+  next_slot += 16;
+  for (unsigned i = 0; i < 16; i++) map_shared(first + i, &bootstrap, M4U_TABLE_VA + i * PAGE, seL4_AllRights);
+  seL4_CPtr protect = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(protect, &bootstrap, M4U_PROTECT_VA, seL4_AllRights);
+  seL4_ARM_Page_GetAddress_t table = seL4_ARM_Page_GetAddress(first), zero = seL4_ARM_Page_GetAddress(protect);
+  if (table.error || zero.error) return 0;
+  unsigned pt = m4u_build((unsigned *)M4U_TABLE_VA, (unsigned)table.paddr, ranges, 3);
+  // The M4U walks memory, not the cache.
+  clean_to_memory(M4U_TABLE_VA, M4U_TABLE_VA + 16 * PAGE);
+  clean_to_memory(M4U_PROTECT_VA, M4U_PROTECT_VA + PAGE);
+  if (!pt) return 0;
+  m4u_state[0] = pt;
+  m4u_state[1] = (unsigned)zero.paddr;
+  m4u_state[2] = m4u_enable((volatile unsigned *)0x09709000, (volatile unsigned *)0x0970b000, pt, (unsigned)zero.paddr);
+  // Some display ports did not switch: none translate, as the bootloader left them.
+  if (m4u_state[2] != M4U_CONFINED) m4u_state[2] = m4u_disable((volatile unsigned *)0x09709000, (volatile unsigned *)0x0970b000);
+  return m4u_state[2];
+}
+// On every health check: a fault the M4U recorded (a display read outside
+// its table) is counted (m4u_state 3-6), then cleared so the next one is
+// seen. Display's probe at start makes the first.
+static void display_iommu_watch(void) {
+  volatile unsigned *m4u = (volatile unsigned *)0x09709000;
+  if (m4u_state[2] != M4U_CONFINED) return;
+  unsigned faults = m4u[0x134 / 4];
+  if (!faults) return;
+  m4u_state[4] = faults;
+  m4u_state[5] = m4u[0x13c / 4];
+  m4u_state[6] = m4u[0x150 / 4];
+  m4u_state[3]++;
+  unsigned control = m4u[0x120 / 4];
+  m4u[0x120 / 4] = control | 1u << 12; // INT_CONTROL0: clear
+  m4u[0x120 / 4] = control;
+  __asm__ volatile("dsb sy" ::: "memory");
+  m4u_publish();
+}
+// DISP_OVL0's end-of-frame interrupt for Display (services/display/process.rs):
+// GIC 249, level-low in the device tree, so the interrupt polarity
+// controller (sysirq, MCUCFG 0xa80) inverts it for the GIC, as Linux's
+// mtk-sysirq does; bound to Display's notification with its own badge. The
+// handler is kept (ovl_irq_handler) and deleted by dismantle(), as Touch's is.
+enum { OVL0_SPI = 217, DISPLAY_SLOT_FRAME_IRQ = 8, DISPLAY_FRAME_BADGE = 1u << 25 };
+static seL4_CPtr ovl_irq_handler;
+static void display_frame_irq(void) {
+  if (!display_note) return;
+  volatile unsigned *intpol = (volatile unsigned *)(0x0970c000 + 0xa80) + OVL0_SPI / 32;
+  *intpol |= 1u << (OVL0_SPI % 32);
+  __asm__ volatile("dsb sy" ::: "memory");
+  seL4_CPtr badged = next_slot++, irq = next_slot++;
+  check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged, SEL4_DEPTH, seL4_CapInitThreadCNode, display_note, SEL4_DEPTH,
+                        seL4_AllRights, DISPLAY_FRAME_BADGE));
+  if (seL4_IRQControl_GetTrigger(seL4_CapIRQControl, OVL0_SPI + 32, 0, seL4_CapInitThreadCNode, irq, SEL4_DEPTH))
+    return;
+  ovl_irq_handler = irq;
+  if (!seL4_IRQHandler_SetNotification(irq, badged))
+    check(seL4_CNode_Copy(procs[DISPLAY].task.caps, DISPLAY_SLOT_FRAME_IRQ, CAP_BITS, seL4_CapInitThreadCNode, irq,
+                          SEL4_DEPTH, seL4_AllRights));
+}
+// Before the system is rebuilt (dismantle, every process suspended): every
+// layer of DISP_OVL0 that reads outside the bootloader's framebuffer (the Open
+// Runtime's surface, the confinement probe: Display's) off, its interrupt
+// off, and larb0's display ports back on physical addresses with PT_BASE 0,
+// as the bootloader left them. So no layer an old Display set shows over the
+// new lock screen, and the M4U walks nothing in the memory about to be freed
+// (its table among it) until wire() sets it up again; meanwhile the engine
+// reads only the framebuffer, and only the supervisor can write DISP_OVL0.
+static bool ovl_root_mapped;
+static void display_engine_release(void) {
+  if (!ovl_root_mapped) return;
+  ovl_root_mapped = false;
+  volatile unsigned *ovl = (volatile unsigned *)OVL_ROOT_VA;
+  ovl[0x004 / 4] = 0; // INTEN
+  unsigned src_con = ovl[0x02c / 4], off = 0;
+  for (unsigned n = 1; n < 4; n++)
+    if (src_con & 1u << n && ovl[(0xf40 + 0x20 * n) / 4] - 0x79450000u >= 0x00fb0000u) off |= 1u << n;
+  ovl[0x02c / 4] = src_con & ~off; // SRC_CON first, then those layers' readers
+  for (unsigned n = 1; n < 4; n++)
+    if (off & 1u << n) ovl[(0x0c0 + 0x20 * n) / 4] = 0;
+  __asm__ volatile("dsb sy" ::: "memory");
+  if (m4u_state[0]) m4u_disable((volatile unsigned *)0x09709000, (volatile unsigned *)0x0970b000);
+  m4u_state[0] = m4u_state[1] = m4u_state[2] = 0;
+}
+#endif
 #endif
 static void reset_allocator(void) {
   memset(&bootstrap, 0, sizeof(bootstrap));
@@ -603,8 +901,8 @@ static struct device_page devices[] = {
     {OPEN_RT, 0x49240000, 0x09410000, 0, 16},
     {OPEN_RT, 0x49250000, 0x09420000, 0, 16},
     {OPEN_RT, 0x49260000, 0x09430000, 0, 16},
-    // Bluetooth HCI (runtime/open/hci.rs), served by the emulator's virtual
-    // controller (tools/bluetooth_controller.py).
+    // Bluetooth HCI (runtime/open/hci.rs): plain memory, no controller
+    // serves it in QEMU; the Bluetooth service's on AArch64 (bt_task).
     {OPEN_RT, 0x49270000, 0x09440000, 0},
     {OPEN_RT, 0x49271000, 0x09441000, 0},
     // The other 23 slots' rings, from 0x49273000.
@@ -711,6 +1009,9 @@ static const char *title(const struct package *p) {
   if (p->id == CAMERA) return camera_name;
   if (p->id == SENTINEL) return "SENTINEL\0\0\0\0\0\0\0";
   if (p->id == PROCMGR) return "PROCESS MANAGER";
+  if (p->id == NET) return "NETWORK BRIDGE\0";
+  if (p->id == BT) return "BLUETOOTH\0\0\0\0\0\0";
+  if (p->id == FILES) return "FILE BRIDGE\0\0\0\0";
   if (p->id == AUDIO) return audio_name;
   if (p->id == OPEN_RT) return open_name;
   return p->id >= 11 ? (const char *)p->bytes + p->size - 16 : names[p->id];
@@ -729,9 +1030,10 @@ static bool update_catalog(unsigned id, bool remove) {
   if (remove && id >= STORAGE && id <= POWER) return false;
 #endif
   bool known = (id > 0 && id < COUNT && id != PACKAGES) || id == AUDIO || id == OPEN_RT || id == CAMERA;
-  known |= id == SENTINEL || id == PROCMGR;
-  // The Open Runtime does not run without the Sentinel and the process manager (parse): they stay.
-  if (remove && (id == SENTINEL || id == PROCMGR) && procs[OPEN_RT].package) return false;
+  known |= id == SENTINEL || id == PROCMGR || (VM_AARCH64 && (id == NET || id == BT || id == FILES));
+  // The Open Runtime does not run without the Sentinel, the process manager
+  // and (AArch64) the network bridge, the Bluetooth service and the file bridge (parse): they stay.
+  if (remove && (id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES) && procs[OPEN_RT].package) return false;
 #ifdef VIOLET_MOTO
   if (usb_trial_bytes && id != USB_DIAG) return false;
   if (id == USB_DIAG) known = !remove && usb_trial_bytes && usb_trial_generation == generation;
@@ -749,7 +1051,7 @@ static bool update_catalog(unsigned id, bool remove) {
     return false;
   unsigned count = 0, length = 0;
   for (unsigned i = 1; i < TOTAL; i++) {
-    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR) continue;
+    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR && i != NET && i != BT && i != FILES) continue;
     const struct package *p = i == id ? (remove ? 0 : inbox) : procs[i].package;
     if (!p || i == PACKAGES)
       continue;
@@ -779,7 +1081,7 @@ static bool update_catalog(unsigned id, bool remove) {
   seL4_SetMR(1,0);
   seL4_SetMR(2,length+16);
   seL4_SetMR(3,volume_bank);
-  seL4_MessageInfo_t response=seL4_Call(procs[STORAGE].ep,seL4_MessageInfo_new(0,0,0,14));
+  seL4_MessageInfo_t response=storage_call(14);
   if (seL4_MessageInfo_get_length(response)!=14 || seL4_GetMR(0)!=0) return false;
   volume_bank = seL4_GetMR(2);
   if (volume_bank < 1 || volume_bank > 2) return false;
@@ -873,6 +1175,25 @@ static seL4_CPtr section_pages(seL4_CPtr untyped) {
   next_slot += SECTION_PAGES;
   return first;
 }
+// The network bridge's and the Bluetooth service's heaps (NET_HEAP_BYTES,
+// 1 MiB each): 256 fresh, zeroed pages from a spare untyped of exactly that
+// size (a used one refuses the retype, so each call takes the next), else
+// from a larger spare one (never the shared one); 0 when there is none.
+_Static_assert(NET_HEAP_BYTES == SECTION_PAGES * PAGE, "the bridge's heap is one section");
+static seL4_CPtr spare_heap_pages(void) {
+  for (unsigned i = 0; i < boot->untyped.end - boot->untyped.start; i++) {
+    seL4_CPtr u = boot->untyped.start + i;
+    if (boot->untypedList[i].isDevice || u == ram || boot->untypedList[i].sizeBits != 20) continue;
+    if (boot->empty.end - next_slot < SECTION_PAGES) stop();
+    if (!seL4_Untyped_Retype(u, seL4_ARM_SmallPageObject, 0, seL4_CapInitThreadCNode, 0, 0, next_slot, SECTION_PAGES)) {
+      seL4_CPtr first = next_slot;
+      next_slot += SECTION_PAGES;
+      return first;
+    }
+  }
+  seL4_CPtr untyped = spare_ram_in(seL4_UntypedObject, 20, false);
+  return untyped ? section_pages(untyped) : 0;
+}
 // Map a section's pages at `va`: copies of them when `copy` (the originals stay where they are).
 static void map_section(seL4_CPtr first, struct task *t, seL4_Word va, seL4_CapRights_t rights,
                         seL4_ARM_VMAttributes attrs, bool copy) {
@@ -919,18 +1240,21 @@ static seL4_CPtr spare_section(void) {
 #endif
 }
 #endif
-// The Open Runtime's screen surface (system/compositor/README.md): it draws
-// there, at the address scanout used to have in it, and Display, which maps
-// it read-only, composes the rows it names into scanout. Display alone maps
-// scanout. 8 MiB of device memory that nothing else maps (QEMU 0x58000000,
-// between the open-app pool's two blocks; the handset 0xc6000000, after the
-// /apps image inside the window the loader found free), of which the frame
-// and its tail words are mapped: three 2 MiB frames on AArch64, five 1 MiB
-// sections on AArch32. Device memory is not cleared: the Open Runtime
-// clears the surface before it shows anything.
-enum { OPEN_SURFACE_VA = 0x08000000, DISPLAY_SURFACE_VA = 0x0a200000,
+// The Open Runtime's two screen surfaces (system/compositor/README.md,
+// runtime/open/flip.rs): it draws a frame into one and hands it over, and
+// Display, which maps both read-only, copies its rows into scanout or shows
+// it as the display engine's hardware layer; the next frame goes into the
+// other. Display alone maps scanout. 8 MiB of device memory each that
+// nothing else maps (QEMU 0x58000000 and 0x58800000, between the open-app
+// pool's two blocks; the handset 0xc6000000 and 0xc6800000, after the /apps
+// image inside the window the loader found free), of which the frame and
+// its tail words are mapped: three 2 MiB frames on AArch64, five 1 MiB
+// sections on AArch32; at 0x08000000 and 0x08800000 in the Open Runtime,
+// 0x0a200000 and 0x0aa00000 in Display. Device memory is not cleared: the
+// Open Runtime clears its first frame before it shows anything.
+enum { OPEN_SURFACE_VA = 0x08000000, DISPLAY_SURFACE_VA = 0x0a200000, SURFACE_STEP = 0x00800000,
        SURFACE_BYTES = 720 * 1600 * 4 + 4096 };
-static void open_surface(unsigned pa) {
+static void open_surface(unsigned pa, unsigned n) {
   struct task *t = &procs[OPEN_RT].task, *d = &procs[DISPLAY].task;
   if (!t->pd || !d->pd) return;
   seL4_CPtr u = device_untyped(pa, 23);
@@ -944,9 +1268,9 @@ static void open_surface(unsigned pa) {
     unsigned copy = next_slot++;
     check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH, seL4_CapInitThreadCNode, frame, SEL4_DEPTH,
                           seL4_AllRights));
-    check(seL4_ARM_Page_Map(frame, t->pd, OPEN_SURFACE_VA + off, seL4_AllRights,
+    check(seL4_ARM_Page_Map(frame, t->pd, OPEN_SURFACE_VA + n * SURFACE_STEP + off, seL4_AllRights,
                             seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
-    check(seL4_ARM_Page_Map(copy, d->pd, DISPLAY_SURFACE_VA + off, seL4_CanRead,
+    check(seL4_ARM_Page_Map(copy, d->pd, DISPLAY_SURFACE_VA + n * SURFACE_STEP + off, seL4_CanRead,
                             seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
   }
 }
@@ -955,6 +1279,24 @@ volatile unsigned open_setup[4], open_fault[6];
 #if VM_AARCH64
 volatile unsigned last_fault[6];
 #endif
+// Who maps the socket pages (NET_PAGES, less the Bluetooth pages): the
+// network bridge when it runs, otherwise the Open Runtime (`open`).
+static inline bool net_page(seL4_Word va) {
+  return va >= NET_PAGES && va < NET_PAGES_END && !(va >= NET_BT && va < NET_BT_END);
+}
+static inline struct task *net_task(struct task *open) {
+  return procs[NET].task.pd ? &procs[NET].task : open;
+}
+// Who maps the HCI pages (BT_HCI): the Bluetooth service when it runs
+// (AArch64), otherwise the Open Runtime (AArch32, which runs the host itself).
+static inline bool bt_page(seL4_Word va) {
+  return va >= BT_HCI && va < BT_HCI_END;
+}
+static inline struct task *bt_task(struct task *open) {
+  return procs[BT].task.pd ? &procs[BT].task : VM_AARCH64 ? 0 : open;
+}
+// Who maps Storage's window: the file bridge when it runs, else the Open Runtime.
+static inline bool files_run(void) { return procs[FILES].task.pd != 0; }
 static void give_open(unsigned slot, seL4_CPtr cap) {
   check(seL4_CNode_Copy(procs[OPEN_RT].task.caps, slot, OPEN_BITS, seL4_CapInitThreadCNode, cap, SEL4_DEPTH,
                         seL4_AllRights));
@@ -981,6 +1323,8 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   give_pm(PM_SLOT_FAULT_EP, fault_ep);
   give_pm(PM_SLOT_RT_CNODE, t->caps);
   give_pm(PM_SLOT_RT_PD, t->pd);
+  // The file bridge's heap is the process manager's to map (pages.rs FILES_HEAP_PAGES).
+  if (files_run()) give_pm(PM_SLOT_FILES_PD, procs[FILES].task.pd);
   procs[PROCMGR].ep = create(ram, seL4_EndpointObject);
   grant(pm, 1, procs[PROCMGR].ep, 0, true);
   grant(t, OPEN_SLOT_PROCMGR, procs[PROCMGR].ep, OPEN_RUNTIME_BADGE, false);
@@ -1056,7 +1400,8 @@ static void open_runtime(void) {
     unsigned ring = create(ram, seL4_ARM_SmallPageObject);
     map_shared(ring, &procs[TOUCH].task, 0x09007000, seL4_AllRights);
     map_shared(ring, &procs[DISPLAY].task, 0x09807000, seL4_CanRead);
-    map_shared(ring, &bootstrap, 0x0970a000, seL4_AllRights);
+    map_shared(ring, &bootstrap, TOUCH_RING_VA, seL4_AllRights);
+    touch_heartbeat = (volatile unsigned *)TOUCH_RING_VA + TOUCH_HEARTBEAT;
     seL4_CPtr notification = create(ram, seL4_NotificationObject);
     seL4_CPtr badged_touch = next_slot++, irq = next_slot++;
     check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged_touch, SEL4_DEPTH, seL4_CapInitThreadCNode,
@@ -1078,7 +1423,7 @@ static void open_runtime(void) {
         check(seL4_TCB_SetMCPriority(procs[TOUCH].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
         check(seL4_CNode_Copy(procs[TOUCH].task.caps, TOUCH_SLOT_TCB, CAP_BITS, seL4_CapInitThreadCNode,
                               procs[TOUCH].task.thread, SEL4_DEPTH, seL4_AllRights));
-        ((volatile unsigned *)0x0970a000)[0] = 0x31515249; // "IRQ1"
+        ((volatile unsigned *)TOUCH_RING_VA)[0] = 0x31515249; // "IRQ1"
       }
     }
   }
@@ -1106,7 +1451,8 @@ static void open_runtime(void) {
   // 128 MiB at 0x50000000 (the block ends at a hole at 0x5f000000) and 256 MiB
   // at 0x60000000, below the framebuffer. The Open Runtime cuts them into pages.
   give_pm(PM_SLOT_POOL, device_untyped(0x50000000, 27));
-  open_surface(0x58000000);
+  open_surface(0x58000000, 0);
+  open_surface(0x58800000, 1);
   give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
 #else
   // The loader leaves "OPEN" at 0x43ffffec after staging the image at
@@ -1129,15 +1475,18 @@ static void open_runtime(void) {
   ((volatile unsigned *)0x09202000)[65] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfffbc / 4] : 0;
   // And its "SL" word: the boot slot LK started (word 66; mark_running_slot).
   ((volatile unsigned *)0x09202000)[66] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfffb8 / 4] : 0;
-  // SMP (AArch64 loader): each core's PSCI CPU_ON answer (words 96-103, 0 is
-  // success) and its "UP" mark once it ran the loader's secondary entry
-  // (words 104-111), core n at n. The kernel waited for every core it is
-  // built for, so a boot that gets here had them all.
-  for (unsigned i = 0; i < 8; i++) {
-    ((volatile unsigned *)0x09202000)[96 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff80 / 4 + i] : 0;
-    ((volatile unsigned *)0x09202000)[104 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff60 / 4 + i] : 0;
-    ((volatile unsigned *)0x09202000)[112 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff40 / 4 + i] : 0;
-    ((volatile unsigned *)0x09202000)[120 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff00 / 4 + i] : 0;
+  // SMP (AArch64 loader): its notes at 0x43fffc00 (loader64.S SMP_NOTES),
+  // sixteen blocks of eight words, core n at n: each core's PSCI CPU_ON
+  // answer (0 is success), its "UP" mark once it reached EL1 ("MM" with its
+  // MMU on), how far its entry got and, in a probe image, its first
+  // exception (words 96-127, USB request 0x5b), then all 128 words (words
+  // 128-255, request 0x5c). The kernel waited for every core it is built
+  // for, so a boot that gets here had them all.
+  for (unsigned i = 0; i < 128; i++) {
+    unsigned note = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xffc00 / 4 + i] : 0;
+    if (i < 8) ((volatile unsigned *)0x09202000)[96 + i] = note;            // block 0: CPU_ON
+    else if (i >= 16 && i < 40) ((volatile unsigned *)0x09202000)[88 + i] = note; // blocks 2-4: up, step, exception
+    ((volatile unsigned *)0x09202000)[128 + i] = note;
   }
 #endif
   if (((volatile unsigned *)0x09f00000)[0xfffec / 4] == 0x4e45504f) {
@@ -1145,7 +1494,8 @@ static void open_runtime(void) {
     mapping = t;
     for (unsigned off = 0; off < 0x06000000; off += 0x01000000)
       map_device_rights(0xc0000000 + off, 0x10000000 + off, 24, seL4_CanRead);
-    open_surface(0xc6000000);
+    open_surface(0xc6000000, 0);
+    open_surface(0xc6800000, 1);
     open_setup[0] = 5;
     give_pm(PM_SLOT_POOL, device_untyped(0xd0000000, 28));
     open_setup[0] = 6;
@@ -1165,17 +1515,20 @@ static void open_runtime(void) {
     unsigned frame = create(ram, large ? seL4_ARM_LargePageObject : seL4_ARM_SmallPageObject);
     if (!off) fill_frame(frame, (const unsigned char *)net_mapped, sizeof net_mapped);
     map_shared(frame, &procs[RADIO].task, 0x0b000000 + off, seL4_AllRights);
-    map_shared(frame, t, 0x09400000 + off, seL4_AllRights);
+    // The network bridge's when it runs (AArch64), else the Open Runtime's.
+    map_shared(frame, net_task(t), 0x09400000 + off, seL4_AllRights);
     off += large ? 0x10000 : PAGE;
   }
   // Bluetooth HCI for open apps (runtime/open/hci.rs): a control page with the
   // command ring and an event ring, served by Radio at 0x0b040000 (bt.rs) and
-  // used by the Open Runtime at 0x09440000. A third page, Radio's alone, holds
-  // the STP frame being received.
+  // used at 0x09440000 by the Bluetooth service (AArch64; the 32-bit Open
+  // Runtime runs the host itself and maps them). A third page, Radio's
+  // alone, holds the STP frame being received.
+  struct task *hci = bt_task(t);
   for (unsigned i = 0; i < 3; i++) {
     unsigned frame = create(ram, seL4_ARM_SmallPageObject);
     map_shared(frame, &procs[RADIO].task, 0x0b040000 + i * PAGE, seL4_AllRights);
-    if (i < 2) map_shared(frame, t, 0x09440000 + i * PAGE, seL4_AllRights);
+    if (i < 2 && hci) map_shared(frame, hci, BT_HCI + i * PAGE, seL4_AllRights);
   }
   // Installs over USB: a control page and a 64 KiB data window, written by USB
   // Diagnostics at 0x09210000 and appended to /apps by the Open Runtime at 0x09500000.
@@ -1192,14 +1545,19 @@ static void open_runtime(void) {
   map_shared(request_frame, &procs[USB_DIAG].task, 0x09206000, seL4_AllRights);
   map_shared(request_frame, t, 0x09001000, seL4_CanRead);
 #endif
-  // Installed apps (runtime/open/appstore.rs): a 64 KiB window through which
-  // Storage reads and writes the app extent, at 0x0d300000 in Storage and
-  // 0x09130000 in the Open Runtime.
+  // Installed apps (runtime/open/appstore.rs) and /data (Storage's
+  // filesystem server): a 64 KiB window through which Storage reads and
+  // writes, at 0x0d300000 in Storage and, when it runs (AArch64), at
+  // FILES_STORAGE_WINDOW in the file bridge only; else at 0x09130000 in the
+  // Open Runtime.
   if (procs[STORAGE].task.pd)
     for (unsigned i = 0; i < 16; i++) {
       unsigned frame = create(ram, seL4_ARM_SmallPageObject);
       map_shared(frame, &procs[STORAGE].task, 0x0d300000 + i * PAGE, seL4_AllRights);
-      map_shared(frame, t, 0x09130000 + i * PAGE, seL4_AllRights);
+      if (files_run())
+        map_shared(frame, &procs[FILES].task, FILES_STORAGE_WINDOW + i * PAGE, seL4_AllRights);
+      else
+        map_shared(frame, t, 0x09130000 + i * PAGE, seL4_AllRights);
     }
   grant(t, OPEN_SLOT_RUNTIME, procs[RUNTIME].ep, OPEN_RUNTIME_BADGE, false);
   grant(t, OPEN_SLOT_DISPLAY, procs[DISPLAY].ep, OPEN_RT, false);
@@ -1366,7 +1724,7 @@ static void wire(void) {
   // and become permanent (until power-off) once this one has run healthy.
   package_floor_begin();
   for (unsigned id = 1; id < TOTAL; id++)
-    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR) &&
+    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES) &&
         id != PACKAGES && procs[id].package)
       package_floor_ran(id, package_version(procs[id].package));
   if (source && catalog_floors)
@@ -1406,6 +1764,90 @@ static void wire(void) {
         unsigned reply = create(ram, seL4_ARM_SmallPageObject);
         map_shared(reply, &procs[SENTINEL].task, SENTINEL_REPLY + i * PAGE, seL4_AllRights);
         map_shared(reply, &procs[OPEN_RT].task, OPEN_SENTINEL_REPLY + i * PAGE, seL4_CanRead);
+      }
+    }
+  }
+  if (procs[NET].package && procs[OPEN_RT].package) {
+    // Only the Open Runtime calls the network bridge, and the bridge calls
+    // nobody. It runs while the Open Runtime waits for its answer: at its priority.
+    prepare_process(NET);
+    procs[NET].ep = create(ram, seL4_EndpointObject);
+    grant(&procs[NET].task, 1, procs[NET].ep, 0, true);
+    check(seL4_TCB_SetPriority(procs[NET].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    if (procs[OPEN_RT].task.pd) {
+      grant(&procs[OPEN_RT].task, OPEN_SLOT_NET, procs[NET].ep, OPEN_RUNTIME_BADGE, false);
+      for (unsigned i = 0; i < NET_WINDOW_PAGES; i++) {
+        unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+        map_shared(frame, &procs[NET].task, NET_WINDOW + i * PAGE, seL4_AllRights);
+        map_shared(frame, &procs[OPEN_RT].task, OPEN_NET_WINDOW + i * PAGE, seL4_AllRights);
+      }
+    }
+  }
+  if (procs[BT].package && procs[OPEN_RT].package) {
+    // Only the Open Runtime calls the Bluetooth service, and the service
+    // calls only Display (the pairing prompt). It runs while the Open
+    // Runtime waits for its answer: at its priority.
+    prepare_process(BT);
+    procs[BT].ep = create(ram, seL4_EndpointObject);
+    grant(&procs[BT].task, 1, procs[BT].ep, 0, true);
+    grant(&procs[BT].task, BT_SLOT_DISPLAY, procs[DISPLAY].ep, BT, false);
+    check(seL4_TCB_SetPriority(procs[BT].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    // Its own thread (slot BT_SLOT_TCB), allowed up to that priority: it
+    // gathers its random seed's timer jitter at the services' priority (100),
+    // where a yield lets Storage, Radio, USB Diagnostics and this supervisor
+    // run, never at 150, where it would hold them all off core 0
+    // (services/bluetooth/seed.rs).
+    check(seL4_TCB_SetMCPriority(procs[BT].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    check(seL4_CNode_Copy(procs[BT].task.caps, BT_SLOT_TCB, CAP_BITS, seL4_CapInitThreadCNode,
+                          procs[BT].task.thread, SEL4_DEPTH, seL4_AllRights));
+    if (procs[OPEN_RT].task.pd) {
+      grant(&procs[OPEN_RT].task, OPEN_SLOT_BT, procs[BT].ep, OPEN_RUNTIME_BADGE, false);
+      for (unsigned i = 0; i < BT_WINDOW_PAGES; i++) {
+        unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+        map_shared(frame, &procs[BT].task, BT_WINDOW + i * PAGE, seL4_AllRights);
+        map_shared(frame, &procs[OPEN_RT].task, OPEN_BT_WINDOW + i * PAGE, seL4_AllRights);
+      }
+    }
+  }
+  if (procs[STORAGE].task.pd) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, &procs[STORAGE].task, STORAGE_READY, seL4_AllRights);
+    map_shared(frame, &bootstrap, STORAGE_READY_VA, seL4_CanRead);
+    storage_ready = (volatile const unsigned *)STORAGE_READY_VA;
+  }
+#if VM_AARCH64
+  // The Bluetooth service's sealing key for its bond store, which travels
+  // through the Open Runtime and the file bridge: Storage derives it from the
+  // device root key once /data is open and writes it here (storage.rs
+  // publish_bluetooth_key); the service only reads it. Never the Open
+  // Runtime's. Storage has the page whether or not the service runs.
+  if (procs[STORAGE].task.pd) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, &procs[STORAGE].task, STORAGE_BT_KEY, seL4_AllRights);
+    if (procs[BT].task.pd) map_shared(frame, &procs[BT].task, BT_SEAL_KEY, seL4_CanRead);
+  }
+#endif
+  if (procs[FILES].package && procs[OPEN_RT].package) {
+    // Only the Open Runtime calls the file bridge, and the bridge calls only
+    // Runtime (Storage's lane). It runs while the Open Runtime waits for its
+    // answer: at its priority.
+    prepare_process(FILES);
+    procs[FILES].ep = create(ram, seL4_EndpointObject);
+    grant(&procs[FILES].task, 1, procs[FILES].ep, 0, true);
+    grant(&procs[FILES].task, FILES_SLOT_RUNTIME, procs[RUNTIME].ep, FILES_RUNTIME_BADGE, false);
+    check(seL4_TCB_SetPriority(procs[FILES].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    // Its own thread (slot FILES_SLOT_TCB), allowed up to that priority: while
+    // it waits for Storage's lane it steps below Storage and Runtime's lanes
+    // (100), which run the request, and comes back up (services/files/process.rs).
+    check(seL4_TCB_SetMCPriority(procs[FILES].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    check(seL4_CNode_Copy(procs[FILES].task.caps, FILES_SLOT_TCB, CAP_BITS, seL4_CapInitThreadCNode,
+                          procs[FILES].task.thread, SEL4_DEPTH, seL4_AllRights));
+    if (procs[OPEN_RT].task.pd) {
+      grant(&procs[OPEN_RT].task, OPEN_SLOT_FILES, procs[FILES].ep, OPEN_RUNTIME_BADGE, false);
+      for (unsigned i = 0; i < FILES_WINDOW_PAGES; i++) {
+        unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+        map_shared(frame, &procs[FILES].task, FILES_WINDOW + i * PAGE, seL4_AllRights);
+        map_shared(frame, &procs[OPEN_RT].task, OPEN_FILES_WINDOW + i * PAGE, seL4_AllRights);
       }
     }
   }
@@ -1483,7 +1925,12 @@ static void wire(void) {
   for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
     struct device_page d = devices[i];
     struct task *t = &procs[d.id].task;
-    if (!t->pd)
+    // The socket pages are the network bridge's when it runs (the rows say
+    // OPEN_RT, the 32-bit system's owner); the Bluetooth pages stay.
+    if (d.id == OPEN_RT && net_page(d.va)) t = net_task(t);
+    // The HCI pages are the Bluetooth service's (AArch64): never the Open Runtime's there.
+    if (d.id == OPEN_RT && bt_page(d.va)) t = bt_task(t);
+    if (!t || !t->pd)
       continue;
     // The root key blob (crypt cluster) is read-only to Storage, so a
     // stray write there cannot destroy the only copy of the key.
@@ -1629,7 +2076,14 @@ static void wire(void) {
   check(seL4_CNode_Copy(procs[POWER].task.caps, 12, CAP_BITS, seL4_CapInitThreadCNode,
                         procs[POWER].task.thread, SEL4_DEPTH, seL4_AllRights));
   board_device(TOUCH, 0x10007000, 0x09005000, 0x09703000);
-  device(TOUCH, 0x1000b000, 0x09006000, 12); // EINT: the touch controller's interrupt line
+#if VM_AARCH64
+  // Power asks the supervisor for suspend to RAM (suspend.h) on the life endpoint.
+  grant(&procs[POWER].task, 7, life, POWER, false);
+#endif
+  // EINT: the touch controller's interrupt line (Touch's), and the PMIC's
+  // (EINT 144), which the supervisor unmasks while asleep so the power key
+  // wakes the SoC (suspend.h).
+  board_device(TOUCH, 0x1000b000, 0x09006000, 0x09713000);
   // APMIXED: the MIPI receivers' 26 MHz gates (the supervisor's) and the CPU
   // PLLs (Power's, services/power/README.md).
   board_device(POWER, 0x1000c000, 0x09001000, 0x0970d000);
@@ -1642,6 +2096,36 @@ static void wire(void) {
   // MCUCFG: the CPU clusters' clock dividers and muxes, for Power's frequency
   // scaling. (Device windows are made in ascending physical order, memory.h.)
   device(POWER, 0x10200000, 0x09002000, 12);
+  root_device(0x10200000, 0x0970c000); // and the interrupt polarity (sysirq, +0xa80) for display_engine
+  if (procs[DISPLAY].task.pd) {
+    // The M4U, the IOMMU between the display engine's memory port (SMI larb0)
+    // and memory (m4u.rs): read-only for Display, which reports it
+    // (moto-package display-status); the supervisor's to program, at 0x09709000.
+    mapping = &procs[DISPLAY].task;
+    map_device_rights(0x10205000, 0x09822000, 12, seL4_CanRead);
+    root_device(0x10205000, 0x09709000);
+  }
+#if VM_AARCH64
+  // Channel A's DDR PHY and DRAM controller, the supervisor's, read only: the
+  // DRAM's data rate, which picks the SPM's firmware (suspend.h suspend_dram).
+  device_rights(0, 0x10228000, 0x09716000, 12, seL4_CanRead);
+  device_rights(0, 0x10229000, 0x09717000, 12, seL4_CanRead);
+  device_rights(0, 0x1022a000, 0x09718000, 12, seL4_CanRead);
+#endif
+  // The SSPM's mailbox 1 (its shared words and its control), the
+  // supervisor's alone: it tells the SSPM of a suspend to RAM and the resume
+  // with two fixed commands, as the factory kernel does (suspend.h).
+  device(0, 0x10460000, 0x09714000, 12);
+  device(0, 0x10461000, 0x09715000, 12);
+#if VM_AARCH64
+  // The SSPM's mailbox 3, its MCDI's (the CPUs' power controller): the
+  // available-CPU and isolation masks Linux's MCDI driver writes there
+  // (suspend.h suspend_mcdi).
+  device(0, 0x10480000, 0x09719000, 12);
+  // MCDI's SRAM (the factory tree's mcdi@110100), which Linux's MCDI driver
+  // zeroes at its start (suspend.h, `spm-park sram`).
+  device(0, 0x00110000, 0x0971a000, 12);
+#endif
   if (procs[AUDIO].package) {
     mapping = &procs[AUDIO].task;
     map_device(0x11007000, 0x09004000, 12); // I2C0: FS1603 speaker amplifier
@@ -1679,25 +2163,47 @@ static void wire(void) {
   }
   if (procs[DISPLAY].task.pd) {
     // The display engine for Display (system/compositor/planes.rs): SMI larb0,
-    // its port to memory, read-only, and DISP_OVL0, read-only unless the image
-    // is built with VIOLET_DISPLAY_OVERLAY=1 (then Display gives the Open
-    // Runtime's surface a hardware layer). Here, between SMI common and
-    // DISP_RDMA0: device frames come from their untyped in ascending order.
+    // its port to memory, read-only, and DISP_OVL0. DISP_OVL0 is writable on
+    // the AArch64 handset only once the M4U confines what the engine reads
+    // (display_iommu returned M4U_CONFINED; Display then gives the Open
+    // Runtime's surfaces a hardware layer), and read-only otherwise and with
+    // VIOLET_DISPLAY_OVERLAY=0 (Display copies). The supervisor keeps its own
+    // writable view of DISP_OVL0 to turn the layers off before a rebuild
+    // (display_engine_release). Here, between SMI common and DISP_RDMA0:
+    // device frames come from their untyped in ascending order.
     mapping = &procs[DISPLAY].task;
     map_device_rights(0x14003000, 0x09821000, 12, seL4_CanRead);
-#ifdef VIOLET_DISPLAY_OVERLAY
-    map_device_rights(0x1400b000, 0x09820000, 12, seL4_AllRights);
-#else
-    map_device_rights(0x1400b000, 0x09820000, 12, seL4_CanRead);
-#endif
+    root_device(0x14003000, 0x0970b000); // larb0's ports, the supervisor's to switch to the M4U
     // Display reports them and its frame budget in a page USB Diagnostics
-    // reads (moto-package display-status).
-    unsigned display_status = create(ram, seL4_ARM_SmallPageObject);
+    // reads (moto-package display-status); the supervisor's record of the
+    // M4U is on a page of its own that both map read-only (m4u_state).
+    unsigned display_status = create(ram, seL4_ARM_SmallPageObject), m4u_page = create(ram, seL4_ARM_SmallPageObject);
     map_shared(display_status, &procs[DISPLAY].task, 0x09811000, seL4_AllRights);
     map_shared(display_status, &procs[USB_DIAG].task, 0x09209000, seL4_CanRead);
+    map_shared(display_status, &bootstrap, 0x09710000, seL4_AllRights);
+    map_shared(m4u_page, &procs[DISPLAY].task, 0x09812000, seL4_CanRead);
+    map_shared(m4u_page, &procs[USB_DIAG].task, 0x0920a000, seL4_CanRead);
+    map_shared(m4u_page, &bootstrap, M4U_PAGE_VA, seL4_AllRights);
+    display_engine((volatile unsigned *)0x09710000);
+    bool confined = false;
+#if VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
+    confined = display_iommu() == M4U_CONFINED;
+    m4u_publish();
+#endif
+    mapping = &procs[DISPLAY].task;
+    if (confined)
+      map_device_rights(0x1400b000, 0x09820000, 12, seL4_AllRights);
+    else
+      map_device_rights(0x1400b000, 0x09820000, 12, seL4_CanRead);
+    root_device(0x1400b000, 0x09712000); // OVL_ROOT_VA, for display_engine_release
+#if VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
+    ovl_root_mapped = true;
+    if (confined) display_frame_irq();
+#endif
   } else {
-    // No Display: USB Diagnostics still reads the page (display-status).
+    // No Display: USB Diagnostics still reads the pages (display-status).
     map_shared(create(ram, seL4_ARM_SmallPageObject), &procs[USB_DIAG].task, 0x09209000, seL4_CanRead);
+    map_shared(create(ram, seL4_ARM_SmallPageObject), &procs[USB_DIAG].task, 0x0920a000, seL4_CanRead);
   }
   if (procs[OPEN_RT].package) {
     // DISP_RDMA0, read-only: the Open Runtime reads the panel's scan line
@@ -1731,6 +2237,10 @@ static void wire(void) {
     map_device(0x42000000 + off, 0x09800000 + off, 20);
   for (unsigned off = 0; off < 0x200000; off += 0x100000)
     map_device_rights(0x43e00000 + off, 0x09400000 + off, 20, seL4_CanRead);
+#if VM_AARCH64
+  // The page before the handoff page: the watch words (watch_map).
+  watch_frame = WINDOW_COUNT >= 2 ? WINDOW_FIRST + WINDOW_COUNT - 2 : 0;
+#endif
   // The loader's handoff words sit in the last page of 0x43f00000-0x44000000,
   // read at 0x09ffffxx: the whole section on AArch32, its last page (the
   // last frame made) on AArch64, at the same address.
@@ -1790,13 +2300,23 @@ static void wire(void) {
 }
 static void dismantle(void) {
   timekeeper_stop();
+#if defined(VIOLET_MOTO) && VM_AARCH64
+  watch_root = 0; // its page goes with the revoke below
+  watch_mask = 0;
+  watch_frame = 0;
+#endif
+  storage_ready = 0; // its page goes with the revoke below
 #ifdef VIOLET_MOTO
+  touch_heartbeat = 0; // its page goes with the revoke below
   loadmeter_stop();
 #endif
   display_note = 0;
   for (unsigned i = 1; i < TOTAL; i++)
     if (procs[i].task.thread)
       check(seL4_TCB_Suspend(procs[i].task.thread));
+#if defined(VIOLET_MOTO) && VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
+  display_engine_release();
+#endif
   for (unsigned i = boot->untyped.start; i < boot->untyped.end; i++)
     check(seL4_CNode_Revoke(seL4_CapInitThreadCNode, i, SEL4_DEPTH));
   // The last handler capability: the interrupt is free for the next build.
@@ -1808,6 +2328,12 @@ static void dismantle(void) {
     seL4_CNode_Delete(seL4_CapInitThreadCNode, touch_irq_handler, SEL4_DEPTH);
     touch_irq_handler = 0;
   }
+#if defined(VIOLET_MOTO) && VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
+  if (ovl_irq_handler) {
+    seL4_CNode_Delete(seL4_CapInitThreadCNode, ovl_irq_handler, SEL4_DEPTH);
+    ovl_irq_handler = 0;
+  }
+#endif
 }
 unsigned ticks_per_ms;
 static unsigned long long ticks64(void) { return vm_counter(); }
@@ -1828,13 +2354,69 @@ static bool open_warm_restart(void) {
   seL4_UserContext regs = {.pc = BASE, .sp = OPEN_STACK_TOP, .VM_ARG0 = OPEN_RT};
   return !seL4_TCB_WriteRegisters(procs[OPEN_RT].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
+// A sleep (suspend.h, the handset) does not count as time a lane was busy.
+#if defined(VIOLET_MOTO) && VM_AARCH64
+static unsigned suspend_since(unsigned since, unsigned long long now);
+#define SUSPEND_SINCE(t) suspend_since(t, now64)
+#else
+#define SUSPEND_SINCE(t) (t)
+#endif
+// Fault containment for the network bridge (services/net/process.rs): a
+// fault in it starts its thread again at the package entry on a fresh stack,
+// as for the Open Runtime and under the same limits (open_recover.h). The
+// bridge then answers the request it was serving with EIO (the Open Runtime
+// is waiting in that call), starts its heap and resolver afresh and keeps
+// its slot table, so open sockets go on. Past the limits a bridge fault is
+// handled as any component's: the system is wired again.
+static struct open_warm net_warm;
+static bool net_warm_restart(void) {
+  if (!procs[NET].task.thread ||
+      !open_warm_allowed(&net_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
+    return false;
+  seL4_UserContext regs = {.pc = BASE, .sp = stack_top(NET), .VM_ARG0 = NET};
+  return !seL4_TCB_WriteRegisters(procs[NET].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
+// The same for the Bluetooth service (services/bluetooth/process.rs): it
+// answers the request it was serving with EIO, starts its heap (the host,
+// the multiplexer) afresh, resets the controller before anything else is
+// sent and asks the Open Runtime for the bond store again. Open Bluetooth
+// devices end (the Open Runtime's handles for them read end of file).
+static struct open_warm bt_warm;
+static bool bt_warm_restart(void) {
+  if (!procs[BT].task.thread ||
+      !open_warm_allowed(&bt_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
+    return false;
+  seL4_UserContext regs = {.pc = BASE, .sp = stack_top(BT), .VM_ARG0 = BT};
+  return !seL4_TCB_WriteRegisters(procs[BT].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
+// Fault containment for the file bridge (services/files/process.rs), the
+// same way and under the same limits: the bridge answers the request it was
+// serving with EIO, starts its heap afresh with /data unloaded, and the Open
+// Runtime reads /data into it again (runtime/open/datalink.rs). What was
+// not written back when it faulted is lost; what fsync said was stored is not.
+static struct open_warm files_warm;
+static bool files_warm_restart(void) {
+  if (!procs[FILES].task.thread ||
+      !open_warm_allowed(&files_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
+    return false;
+  seL4_UserContext regs = {.pc = BASE, .sp = stack_top(FILES), .VM_ARG0 = FILES};
+  return !seL4_TCB_WriteRegisters(procs[FILES].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
 static unsigned stalled(unsigned timeout) {
-  unsigned now = ticks();
+  unsigned long long now64 = ticks64();
+  unsigned now = (unsigned)now64;
+  (void)now64;
   for (unsigned lane = TOUCH; lane <= PACKAGES; lane++) {
     if (!procs[lane].package)
       continue;
+    // A Storage that has not started serving (storage_serving: on a first
+    // boot after --take-userdata it copies the installed apps for about two
+    // minutes first) is not stalled: Runtime's call to it waits, and a
+    // restart would only start that copy again from its first sector.
+    if (lane == STORAGE && !storage_serving())
+      continue;
     volatile unsigned *box = (void *)(uintptr_t)(LANE_BASE + (lane - TOUCH) * PAGE);
-    unsigned since = box[1020];
+    unsigned since = SUSPEND_SINCE(box[1020]);
     unsigned deadline=timeout;
 #ifdef VIOLET_MOTO
     // Firmware start, scan, WPA2 and DHCP run on one worker with individual deadlines.
@@ -1844,11 +2426,11 @@ static unsigned stalled(unsigned timeout) {
       return lane;
   }
   volatile unsigned *health = (void *)LANE_BASE;
-  if ((int)(now - health[1021]) > (int)timeout)
+  if ((int)(now - SUSPEND_SINCE(health[1021])) > (int)timeout)
     return RUNTIME;
   unsigned focus = health[1022];
   // Runtime's client 9 is the Open Runtime.
-  if (focus && (int)(now - health[1023]) > (int)timeout)
+  if (focus && (int)(now - SUSPEND_SINCE(health[1023])) > (int)timeout)
     return focus == OPEN_RUNTIME_BADGE ? OPEN_RT : focus;
   return 0;
 }
@@ -1891,6 +2473,16 @@ static int ellis_smc(unsigned label, unsigned length, unsigned a, unsigned b, un
   return seL4_MessageInfo_get_length(info);
 }
 #include "../../platform/sel4/board/wifi/user.h"
+#if VM_AARCH64
+// How long an automatic sleep to RAM may last: until the earliest deadline a
+// process has asked the timekeeper for, but the supervisor's own health
+// check (client 0) and Power's (Power passes its own as the sleep's length);
+// in `who` whose it is.
+static unsigned long long suspend_deadline(unsigned *who) {
+  return tk_ready ? tk_earliest(&tk, 1u | (tk.power && tk.power < TK_CLIENTS ? 1u << tk.power : 0), who) : 0;
+}
+#include "suspend.h"
+#endif
 static unsigned wifi_memory_request(bool prepare, unsigned reader) {
   volatile unsigned *diag = (void *)0x09202000;
   volatile unsigned *spm = (void *)0x09700000;
@@ -2253,7 +2845,7 @@ static bool ota_storage(unsigned op, unsigned value, const unsigned in[8], unsig
   seL4_SetMR(0, op);
   seL4_SetMR(2, value);
   for (unsigned i = 0; in && i < 8; i++) seL4_SetMR(4 + i, in[i]);
-  seL4_MessageInfo_t reply = seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0, 0, 0, 14));
+  seL4_MessageInfo_t reply = storage_call(14);
   if (seL4_MessageInfo_get_length(reply) != 14 || seL4_GetMR(0) != 0) return false;
   // out: value, arg, then the 40 bytes of data and tail.
   for (unsigned i = 0; out && i < 12; i++) out[i] = seL4_GetMR(2 + i);
@@ -2271,7 +2863,7 @@ static bool mark_running_slot(void) {
   for (unsigned i = 0; i < 14; i++) seL4_SetMR(i, 0);
   seL4_SetMR(0, 0x4f54414b);
   seL4_SetMR(2, diag[66]);
-  seL4_MessageInfo_t reply = seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0, 0, 0, 14));
+  seL4_MessageInfo_t reply = storage_call(14);
   unsigned status = seL4_MessageInfo_get_length(reply) == 14 ? (unsigned)seL4_GetMR(0) : 0xffffffffu;
   diag[68] += 1;
   if (status == 0)
@@ -2301,14 +2893,64 @@ static unsigned ota_request(bool apply, unsigned *why) {
   *why = 9;
   return ota_storage(0x4f544153, sectors, digest, 0) ? version : 0;
 }
+#if defined(VIOLET_MOTO) && VM_AARCH64
+// The watch page (watch.h) into this supervisor and every process of the
+// group, once wire() has made them all. A process it cannot be mapped into
+// (no page, the address taken) just gets no WATCH_MAGIC and writes nothing;
+// nothing here stops the boot.
+static void watch_map(void) {
+  watch_root = 0;
+  watch_mask = 0;
+  if (!watch_frame) return;
+  seL4_ARM_Page_GetAddress_t a = seL4_ARM_Page_GetAddress(watch_frame);
+  if (a.error || a.paddr != WATCH_PA) return;
+  for (unsigned id = 0; id < TOTAL; id++) {
+    if (boot->empty.end - next_slot < 64) return;
+    // 2 is the header's slot (no catalog has the stopwatch on the handset).
+    if (id == WATCH || (id && (!procs[id].package || !procs[id].task.pd))) continue;
+    seL4_CPtr copy = next_slot++;
+    if (seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH, seL4_CapInitThreadCNode, watch_frame, SEL4_DEPTH,
+                        seL4_AllRights))
+      continue;
+    // Uncached (no seL4_ARM_PageCacheable): every store is in DRAM when the
+    // watchdog resets the SoC. A process's table for WATCH_VA is its IPC
+    // buffer's; the supervisor's is made here.
+    seL4_Error e = id ? seL4_ARM_Page_Map(copy, procs[id].task.pd, WATCH_VA, seL4_AllRights, seL4_ARM_ExecuteNever)
+                      : seL4_ARM_Page_Map(copy, bootstrap.pd, WATCH_ROOT_VA, seL4_AllRights, seL4_ARM_ExecuteNever);
+    if (e) {
+      seL4_CNode_Delete(seL4_CapInitThreadCNode, copy, SEL4_DEPTH);
+      continue;
+    }
+    if (id)
+      watch_mask |= 1u << id;
+    else
+      watch_root = (volatile unsigned *)WATCH_ROOT_VA;
+  }
+  if (watch_root) {
+    for (unsigned copy = 0; copy < 2; copy++) {
+      volatile unsigned *h = watch_root + copy * WATCH_MIRROR / 4 + 4 * WATCH_HEADER;
+      h[0] = WATCH_MAGIC;
+      h[1] = generation;
+      h[2] = watch_ms();
+      h[3] = 0;
+    }
+  }
+}
+#endif
 void root_main(seL4_BootInfo *bi) {
   unsigned freq = vm_counter_frequency();
   ticks_per_ms = freq / 1000;
   unsigned faults = 0;
   boot = bi;
   seL4_SetIPCBuffer(bi->ipcBuffer);
+#if defined(VIOLET_MOTO) && VM_AARCH64
+  suspend_cores = (unsigned)bi->numNodes;
+#endif
   for (;;) {
     wire();
+#if defined(VIOLET_MOTO) && VM_AARCH64
+    watch_map();
+#endif
 #ifdef VIOLET_MOTO
     record_boot_stage(5);
     ((volatile unsigned *)0x09202000)[16] = *(volatile unsigned *)0x09fffff4;
@@ -2351,8 +2993,10 @@ void root_main(seL4_BootInfo *bi) {
       seL4_MessageInfo_t msg = IPC_RECV(life, &badge, root_reply);
 #else
       // Blocks until a message or the next health check when the timekeeper runs.
+      watch_self(WATCH_WAIT, 0, 0);
       seL4_MessageInfo_t msg = timekeeper_receive(life, &badge);
       open_faulted = badge == 16 + OPEN_RT; // a fault message, not the stall check below
+      watch_self(WATCH_SERVE, (unsigned)badge, badge ? seL4_GetMR(0) << 24 | (seL4_GetMR(1) & 0xffff) << 8 | (seL4_GetMR(2) & 0xff) : 0);
 #ifdef VIOLET_MOTO
       if (usb_trial_bytes && ticks64() >= usb_deadline) {
         usb_last_failure = USB_TIMEOUT;
@@ -2362,7 +3006,12 @@ void root_main(seL4_BootInfo *bi) {
 #endif
       if (!badge) {
 #ifdef VIOLET_MOTO
+        // Never 0, which Touch reads as no heartbeat at all.
+        if (touch_heartbeat) *touch_heartbeat = ++heartbeat ? heartbeat : ++heartbeat;
         loadmeter_kick();
+#if VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
+        if (procs[DISPLAY].task.pd) display_iommu_watch();
+#endif
         volatile unsigned *diag = (void *)0x09202000;
         volatile unsigned *ready = (void *)(LANE_BASE + 0xf80);
         diag[0] = generation;
@@ -2388,12 +3037,14 @@ void root_main(seL4_BootInfo *bi) {
             }
             // And the boot slot: the bootloader stops spending its tries on
             // it (Storage writes nothing if it is already marked). A request
-            // Storage could not carry out is sent again a little later.
+            // Storage could not carry out is sent again a little later. Not
+            // before Storage serves (storage_call): its start can take
+            // minutes, and this loop must not wait in it.
 #if defined(VIOLET_MOTO) && VM_AARCH64
-            if (procs[STORAGE].package && ota_mark_due(settled, ticks()))
+            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks()))
               ota_mark_result(mark_running_slot(), ticks(), freq);
 #else
-            if (procs[STORAGE].package && ota_mark_due(settled, ticks()))
+            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks()))
               ota_mark_result(ota_storage(0x4f54414b, 0, 0, 0), ticks(), freq);
 #endif
           }
@@ -2427,6 +3078,11 @@ void root_main(seL4_BootInfo *bi) {
         for (unsigned i = 0; i < 6; i++) ((volatile unsigned *)0x09202000)[55 + i] = last_fault[i];
 #endif
 #endif
+        // The network bridge alone starts again; nothing else is touched.
+        if (badge == 16 + NET && net_warm_restart()) continue;
+        // So does the Bluetooth service.
+        if (badge == 16 + BT && bt_warm_restart()) continue;
+        if (badge == 16 + FILES && files_warm_restart()) continue;
 #ifdef VIOLET_TEST_ISOLATION
         if (seL4_MessageInfo_get_label(msg) == seL4_Fault_VMFault &&
             seL4_GetMR(1) == report[0])
@@ -2487,6 +3143,24 @@ void root_main(seL4_BootInfo *bi) {
         IPC_REPLY(root_reply, seL4_MessageInfo_new(0, 0, 0, 14));
         continue;
       }
+#if VM_AARCH64
+      // Power's suspend to RAM and its secure-monitor questions (suspend.h).
+      if (badge == POWER && key == SUSPEND_PLATFORM && seL4_MessageInfo_get_length(msg) == 14 &&
+          (op == GET || op == EXECUTE)) {
+        unsigned words[10];
+        static const struct suspend_io io = {(volatile unsigned *)0x09703000, (volatile unsigned *)0x09713000,
+                                             (volatile unsigned *)0x09714000, (volatile unsigned *)0x09715000,
+                                             (volatile unsigned *)0x09700000, (volatile unsigned *)0x09718000,
+                                             (volatile unsigned *)0x09716000, (volatile unsigned *)0x09fffb00,
+                                             (volatile unsigned *)0x09719000, (volatile unsigned *)0x0971a000};
+        result = suspend_request(&io, op, val, seL4_GetMR(3), words);
+        for (unsigned i = 0; i < 10; i++) seL4_SetMR(4 + i, words[i]);
+        seL4_SetMR(0, 0);
+        seL4_SetMR(2, result);
+        IPC_REPLY(root_reply, seL4_MessageInfo_new(0, 0, 0, 14));
+        continue;
+      }
+#endif
       if (badge == CAMERA_LIFE_BADGE && key == CAMERA_PLATFORM &&
           seL4_MessageInfo_get_length(msg) == 14 && (op == GET || (op == EXECUTE && val <= 0xffff))) {
         unsigned survey[10];
@@ -2571,19 +3245,20 @@ void root_main(seL4_BootInfo *bi) {
           // Read just the stopwatch checkpoint through the storage owner.
           seL4_SetMR(0, 0);
           seL4_SetMR(1, 0);
-          seL4_MessageInfo_t reply = seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0,0,0,2));
+          seL4_MessageInfo_t reply = storage_call(2);
           unsigned saved = seL4_GetMR(1);
           ok = seL4_MessageInfo_get_length(reply) == 2 && seL4_GetMR(0);
           seL4_SetMR(0, ok ? 0 : 3);
           seL4_SetMR(2, saved);
           IPC_REPLY(root_reply, seL4_MessageInfo_new(0,0,0,14));
           continue;
-        } else if (key == 0x65) {
+        } else if (key == 0x65 && storage_serving()) {
           // Stop new writes and serialize the final flush with Storage's outstanding work.
+          // (Not before Storage serves: refused, nothing is suspended.)
           for (unsigned id = 1; id < TOTAL; id++)
             if (id != STORAGE && procs[id].running) check(seL4_TCB_Suspend(procs[id].task.thread));
           seL4_SetMR(0, 0x56464c53);
-          seL4_MessageInfo_t reply = seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0,0,0,14));
+          seL4_MessageInfo_t reply = storage_call(14);
           if (seL4_MessageInfo_get_length(reply) == 14 && seL4_GetMR(0) == 0) {
             // A warm reset with the connectivity domain still powered (for example
             // while hosting the relay access point) can stop the next boot of slot B.
@@ -2744,6 +3419,9 @@ void root_main(seL4_BootInfo *bi) {
           result |= 1u << SENTINEL;
         if (procs[PROCMGR].package)
           result |= 1u << PROCMGR;
+        // Runtime serves Storage's lane to the bridge, not the Open Runtime, when it runs.
+        if (files_run())
+          result |= 1u << FILES;
       } else if (badge == PACKAGES && op == GET && key == 9 && val < COUNT) {
         error = 0;
         if (procs[val].package && val != PACKAGES) {

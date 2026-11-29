@@ -22,6 +22,18 @@ pub fn open_layer_rows(scene: &Scene, client: u32) -> Option<Rect> {
     (!r.is_empty() && r.x0 == 0 && r.x1 == W).then_some(r)
 }
 
+/// Whether DISP_OVL0 is Display's to write (services/display/process.rs
+/// `probe`): from the supervisor's record of the M4U, on a page Display maps
+/// read-only (supervisor.c `m4u_state`: PT_BASE, the protect page, the
+/// display ports translated), and larb0's four display ports as Display
+/// reads them. The supervisor maps DISP_OVL0 writable only when all four
+/// translate through its table (0xf); anything less and Display never
+/// writes it and copies the Open Runtime's rows instead, so a layer address
+/// can never read memory outside the table.
+pub fn confined(record: [u32; 3], larb_ports: [u32; 4]) -> bool {
+    record[0] != 0 && record[1] != 0 && record[2] == 0xf && larb_ports.iter().all(|p| p & 1 == 1)
+}
+
 /// DISP_OVL0's registers (MT6765: four layers, layer 0 at the bottom; the
 /// layout of MT8183's in Linux's drm/mediatek mtk_disp_ovl.c).
 pub mod ovl {
@@ -188,6 +200,33 @@ impl Engine {
                 p.push(rdma_ctrl(n), 0);
             }
         }
+        p
+    }
+}
+
+impl Engine {
+    /// The writes that make layer `n` read one pixel at `address`, fully
+    /// transparent, in the band's corner: a read the panel never shows, to
+    /// see what the M4U does with an address outside its table (a fault,
+    /// recorded in its registers). `program(n, None, ..)` turns it off.
+    pub fn probe(&self, n: usize, address: u32, src_con_now: u32) -> Program {
+        use ovl::*;
+        let mut p = Program::default();
+        if n == 0 || n >= LAYERS {
+            return p;
+        }
+        p.push(addr(n), address);
+        p.push(pitch(n), 4);
+        p.push(src_size(n), 1 << 16 | 1);
+        p.push(offset(n), 0);
+        p.push(clip(n), 0);
+        p.push(srckey(n), self.srckey0);
+        // Alpha blending on with a constant alpha of 0: nothing of it shows.
+        p.push(con(n), self.con0 & !0xff | CON_AEN);
+        p.push(rdma_gmc(n), self.gmc0);
+        p.push(rdma_fifo(n), self.fifo0);
+        p.push(rdma_ctrl(n), self.rdma0);
+        p.push(SRC_CON, src_con_now | 1 << n);
         p
     }
 }

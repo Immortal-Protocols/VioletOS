@@ -4,7 +4,7 @@
 //! Runtime draws when no app is in front.
 use super::abi::*;
 use super::policy::Cap;
-use super::sys::{self, FRAMEBUFFER, PAGE};
+use super::sys::{self, PAGE};
 use super::vma::Va;
 use super::{request, Runtime, Wait, MAX_APPS};
 use crate::protocol::*;
@@ -104,10 +104,12 @@ pub struct Surface {
     /// Pool pages: buffer 0 then buffer 1.
     pub pages: Vec<u32>,
     pub shown: u32,
-    /// Rows and columns presented and copied to the surface but not yet
-    /// shown, because the panel was reading them (scanout.rs): x0, y0, x1,
-    /// y1, when it was first asked, and how long the copies took.
+    /// Rows and columns presented but not yet shown, because the panel was
+    /// reading them or the back surface was not free yet (scanout.rs): x0,
+    /// y0, x1, y1, when it was first asked, and how long the copies took.
     pub pending: Option<([u32; 4], u64, u64)>,
+    /// Of those, the ones not yet copied into the back surface.
+    pub copy: Option<[u32; 4]>,
 }
 impl Surface {
     fn byte(&self, offset: usize) -> *mut u8 {
@@ -166,19 +168,30 @@ pub const ALERT: u32 = 0xffff5a5f;
 pub const OK_GREEN: u32 = 0xff6ee7a8;
 
 pub(super) fn fill(x: usize, y: usize, w: usize, h: usize, color: u32) {
-    // Into the surface (sys.rs FRAMEBUFFER), cached ordinary memory: a row
-    // is one fill. Display shows the rows drawn once a pass (scanout.rs
+    // Into the back surface (scanout.rs), cached ordinary memory: a row is
+    // one fill. Display shows the rows drawn once a pass (scanout.rs
     // `show_drawn`), below the band, which is Display's. While system UI is
     // up nothing of ours is shown, so nothing is drawn.
     if super::trusted_ui::covers() {
         return;
     }
-    let (x0, x1) = (x.min(WIDTH), (x + w).min(WIDTH));
-    for row in y..(y + h).min(HEIGHT) {
-        let line = unsafe { core::slice::from_raw_parts_mut((FRAMEBUFFER as *mut u32).add(row * WIDTH + x0), x1 - x0) };
+    let (x0, x1, y1) = (x.min(WIDTH), (x + w).min(WIDTH), (y + h).min(HEIGHT));
+    if x0 >= x1 || y >= y1 {
+        return;
+    }
+    // Display may still show the back surface for the rest of the panel's
+    // frame (at most a few milliseconds; `target` stops waiting after 100).
+    let fb = loop {
+        if let Some(fb) = super::scanout::target(x0 as u32, y as u32, x1 as u32, y1 as u32) {
+            break fb;
+        }
+        sys::pause();
+    };
+    for row in y..y1 {
+        let line = unsafe { core::slice::from_raw_parts_mut((fb as *mut u32).add(row * WIDTH + x0), x1 - x0) };
         line.fill(color);
     }
-    super::scanout::mark_dirty(y as u32, (y + h).min(HEIGHT) as u32);
+    super::scanout::mark_dirty(x0 as u32, y as u32, x1 as u32, y1 as u32);
 }
 fn text(x: usize, y: usize, s: &str, scale: usize, color: u32) {
     for (n, c) in s.bytes().enumerate() {
@@ -341,7 +354,7 @@ fn setting_key(k: &str) -> bool {
 
 impl Runtime {
     fn settings_text(&self) -> String {
-        self.fs.contents(SETTINGS).map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
+        self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
     fn setting(&self, key: &str) -> Option<String> {
         self.settings_text().lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| String::from(v)))
@@ -384,7 +397,7 @@ impl Runtime {
         }
         // A paired voice agent starts behind Home, so it hears the user without
         // being opened first (its state is /data/agent; "peer" once paired).
-        let paired = agent && self.fs.contents("/data/agent").is_some_and(|d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer ")));
+        let paired = agent && self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true);
         if paired && self.fs.stat(super::appstore::INSTALLER).is_some() {
             match self.launch(super::appstore::INSTALLER, &[], None) {
                 Ok(_) => crate::log!("started the agent in the background"),
@@ -650,6 +663,7 @@ impl Runtime {
         s.shown = r.buffer_index;
         if !on_screen {
             s.pending = None;
+            s.copy = None;
             return;
         }
         let x0 = r.x.min(WIDTH as u32);
@@ -659,57 +673,75 @@ impl Runtime {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        // Into the surface now, row by row, page by page of the app's
-        // buffer. The panel never reads the surface, so this copy need not
-        // wait for the beam; only Display's copy to scanout does (`flush_present`).
-        // Rows staged from a buffer the app has since left were presented
-        // too: they are shown with the rest.
-        let now = sys::now_ns();
-        let base = s.shown as usize * BUFFER_BYTES;
-        for y in y0 as usize..y1 as usize {
-            let mut off = base + y * STRIDE + x0 as usize * 4;
-            let end = base + y * STRIDE + x1 as usize * 4;
-            let mut dst = FRAMEBUFFER + y * STRIDE + x0 as usize * 4;
-            while off < end {
-                let n = (PAGE - off % PAGE).min(end - off);
-                sys::copy_words(dst as *mut u8, s.byte(off), n);
-                off += n;
-                dst += n;
-            }
-        }
-        let copied = sys::now_ns() - now;
+        let union = |p: [u32; 4]| [p[0].min(x0), p[1].min(y0), p[2].max(x1), p[3].max(y1)];
         s.pending = Some(match s.pending {
-            Some((p, since, took)) => ([p[0].min(x0), p[1].min(y0), p[2].max(x1), p[3].max(y1)], since, took + copied),
-            None => ([x0, y0, x1, y1], now, copied),
+            Some((p, since, took)) => (union(p), since, took),
+            None => ([x0, y0, x1, y1], sys::now_ns(), 0),
         });
+        s.copy = Some(s.copy.map_or([x0, y0, x1, y1], union));
         self.flush_present(i);
     }
 
-    /// Ask Display to compose app i's staged rows into scanout if the panel
-    /// is clear of them (or has waited long enough). Display's copy is the
-    /// only one the panel can see, so the beam is checked just before it, and
-    /// Display cleans each band of rows to memory as it copies (the model in
-    /// scanout.rs). True when nothing is left pending.
+    /// Copy app i's presented rows into the back surface once Display has
+    /// given it back, then hand the frame to Display if the panel is clear
+    /// of its rows (or has waited long enough). With Display copying the
+    /// surface into scanout, Display's copy is the only one the panel can
+    /// see, so the beam is checked just before it, and Display cleans each
+    /// band of rows to memory as it copies (the model above). With the
+    /// hardware layer Display changes surfaces between the panel's frames and
+    /// the beam does not matter. True when nothing is left pending.
     pub fn flush_present(&mut self, i: usize) -> bool {
         let on_screen = self.focused && self.foreground == Some(i);
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return true };
-        let Some(([x0, y0, x1, y1], since, copied)) = s.pending else { return true };
+        if s.pending.is_none() {
+            return true;
+        }
         if !on_screen {
             s.pending = None;
+            s.copy = None;
             return true;
         }
-        // Never the band's rows, and nothing while system UI is up (Display
-        // composes the surface itself when it goes).
-        let Some((y0, y1)) = super::sysui::app_rows(y0, y1, super::trusted_ui::covers()) else {
-            s.pending = None;
-            return true;
-        };
+        // Into the back surface, row by row, page by page of the app's
+        // buffer. Rows staged from a buffer the app has since left were
+        // presented too: they are shown with the rest.
+        if let Some([x0, y0, x1, y1]) = s.copy {
+            let t = sys::now_ns();
+            let Some(fb) = super::scanout::target(x0, y0, x1, y1) else { return false };
+            let base = s.shown as usize * BUFFER_BYTES;
+            for y in y0 as usize..y1 as usize {
+                let mut off = base + y * STRIDE + x0 as usize * 4;
+                let end = base + y * STRIDE + x1 as usize * 4;
+                let mut dst = fb + y * STRIDE + x0 as usize * 4;
+                while off < end {
+                    let n = (PAGE - off % PAGE).min(end - off);
+                    sys::copy_words(dst as *mut u8, s.byte(off), n);
+                    off += n;
+                    dst += n;
+                }
+            }
+            super::scanout::wrote(x0, y0, x1, y1);
+            s.copy = None;
+            if let Some(p) = s.pending.as_mut() {
+                p.2 += sys::now_ns() - t;
+            }
+        }
+        let Some(([x0, y0, x1, y1], since, copied)) = s.pending else { return true };
+        // Every row the frame changed, those carried over from the other
+        // surface included; never the band's, and none while system UI is
+        // up. Handed over all the same: Display keeps it, the latest frame.
+        let [_, wy0, _, wy1] = super::scanout::drawn().unwrap_or([x0, y0, x1, y1]);
+        let rows = super::sysui::app_rows(wy0, wy1, super::trusted_ui::covers());
         let start = sys::now_ns();
-        if !self.beam.clear_of(y0, y1) && start - since < super::scanout::MAX_WAIT_NS {
-            return false;
+        if let Some((ry0, ry1)) = rows {
+            if !super::scanout::layered() && !self.beam.clear_of(ry0, ry1) && start - since < super::scanout::MAX_WAIT_NS {
+                return false;
+            }
         }
         s.pending = None;
-        let shown = super::scanout::show(x0, y0, x1, y1);
+        let shown = super::scanout::show();
+        if rows.is_none() {
+            return true;
+        }
         let end = sys::now_ns();
         if let Some(us) = shown {
             self.frames.compose.add(us as u64 * 1000);
@@ -743,7 +775,7 @@ impl Runtime {
         let n = 2 * BUFFER_BYTES / PAGE;
         while self.pool.available() < n && self.foreground == Some(i) && self.reclaim(None) {}
         let pages = super::memory::surface(i, n).map_err(|_| super::syscall::ENOMEM)?;
-        self.apps[i].as_mut().unwrap().surface = Some(Surface { pages, shown: 0, pending: None });
+        self.apps[i].as_mut().unwrap().surface = Some(Surface { pages, shown: 0, pending: None, copy: None });
         Ok(())
     }
 
@@ -989,10 +1021,9 @@ impl Runtime {
         let data: Vec<u8> = match &mut f.kind {
             Kind::File { .. } if write_only => return EBADF,
             Kind::File { path } => {
-                let Some(c) = self.fs.contents(path) else { return EIO };
-                let start = (offset as usize).min(c.len());
-                let end = (start + len.min(RW_SLICE) as usize).min(c.len());
-                c[start..end].to_vec()
+                let who = self.who(i, path);
+                let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
+                c
             }
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),
@@ -1197,9 +1228,8 @@ impl Runtime {
             // Bluetooth: whether the controller is on, and whether an app has its HCI open.
             // The host (btlink.rs): ready, and how many bonds it keeps.
             Some("bluetooth") => {
-                let host = &super::btlink::service().host;
-                let ready = host.state == super::bluetooth::bt::host::State::Ready;
-                alloc::format!("on={} open={} host={} bonds={}\n", super::hci::up() as u32, super::hci::is_open() as u32, ready as u32, host.bonds.len())
+                let (ready, bonds) = super::btlink::status();
+                alloc::format!("on={} open={} host={} bonds={}\n", super::hci::up() as u32, super::hci::is_open() as u32, ready as u32, bonds)
             }
             // Phone Internet (runtime/open/wifi.rs).
             Some("relay") => {
@@ -1249,7 +1279,7 @@ impl Runtime {
                 if verb == "screenshot" {
                     let mut rgb = Vec::with_capacity(360 * 800 * 3);
                     for y in (0..HEIGHT).step_by(2) {
-                        let row = unsafe { core::slice::from_raw_parts((FRAMEBUFFER as *const u32).add(y * WIDTH), WIDTH) };
+                        let row = unsafe { core::slice::from_raw_parts((super::scanout::latest() as *const u32).add(y * WIDTH), WIDTH) };
                         for &p in row.iter().step_by(2) {
                             rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
                         }
@@ -1316,7 +1346,7 @@ impl Runtime {
                 let _lowered = sys::Lowered::new();
                 let running = self.apps.iter().position(|app| app.as_ref().is_some_and(|a| a.path == installed));
                 let r = if verb == "install" {
-                    self.store.install(&mut self.fs, &mut super::data::AppWindow, name, &title.join(" "), now).map(|(bytes, after_restart)| {
+                    self.store.install(self.fs.local_mut(), &mut super::data::AppWindow, name, &title.join(" "), now).map(|(bytes, after_restart)| {
                         // A successful install invalidates only this app's old process.
                         if let Some(n) = running {
                             self.reap(n);
@@ -1331,7 +1361,7 @@ impl Runtime {
                         self.reap(n);
                     }
                     // Its answers and /data go too, so a later app of that name starts afresh.
-                    self.store.remove(&mut self.fs, &mut super::data::AppWindow, name).map(|_| {
+                    self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name).map(|_| {
                         self.forget_app(name);
                         String::from("ok\n")
                     })
@@ -1371,12 +1401,10 @@ impl Runtime {
                         .filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();
                     lines.push(alloc::format!("{}={}", key, value));
                     let text = lines.join("\n") + "\n";
-                    match self.fs.writable(SETTINGS, true, true, 0) {
-                        Some(f) if text.len() <= 4096 => {
-                            f.extend_from_slice(text.as_bytes());
-                            String::from("ok\n")
-                        }
-                        _ => String::from("error\n"),
+                    if text.len() <= 4096 && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+                        String::from("ok\n")
+                    } else {
+                        String::from("error\n")
                     }
                 }
                 _ => String::from("error\n"),

@@ -254,11 +254,237 @@ static void random_words_are_filtered_at_user_level(void) {
   }
 }
 
+// --- The power operations: power_invoke.h against a model of the GIC, the
+// two generic timers and the monitor (which powers the core down and
+// resumes it, losing the GIC's configuration and the timers'). ---
+#include <stdint.h>
+#include "../../platform/sel4/board/wifi/power.h"
+struct gic_dist_map {
+  uint32_t ctlr, typer, igrouprn[32], isenablern[32], icenablern[32], ispendrn[32], icfgrn[64], ipriorityrn[255];
+  uint64_t iroutern[960];
+};
+struct gic_rdist_sgi_ppi_map { uint32_t igroupr0, isenabler0, icenabler0, icfgr0, icfgr1, ipriorityrn[8]; };
+static struct gic_dist_map dist_model;
+static struct gic_rdist_sgi_ppi_map rdist_model;
+static struct gic_dist_map *const gic_dist = &dist_model;
+static struct gic_rdist_sgi_ppi_map *gic_rdist_sgi_ppi_map[1] = {&rdist_model};
+static uint32_t dist_enabled[32], rdist_enabled;
+static uint64_t timer_model[4];
+#define CURRENT_CPU_INDEX() 0u
+#define ELLIS_TIMER_CONTROLS
+#define ELLIS_CRUMBS
+#define ELLIS_DSB() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+static void ellis_crumbs(unsigned step) { (void)step; }
+#define ELLIS_PTR(p) ((uint64_t)(uintptr_t)(p))
+static void ellis_timers_read(uint64_t t[4]) { memcpy(t, timer_model, sizeof timer_model); }
+static void ellis_timers_write(const uint64_t t[4]) { memcpy(timer_model, t, sizeof timer_model); }
+static unsigned pending_model = 1023;
+static uint64_t ellis_counter(void) { return 1000; }
+static unsigned ellis_pending_irq(void) { return pending_model; }
+static uint64_t ellis_kernel_pa(const void *p) { return (uint64_t)(uintptr_t)p - 0x1000; }
+// The enable registers: set and clear write-one, and a set register reads
+// back the state. A write since the last look is a value that differs from
+// what the register last read (a set of bits already set changes nothing);
+// taken together, a clear before a set (the order power_invoke.h uses).
+static void gic_sync(void) {
+  for (unsigned w = 0; w < 32; ++w) {
+    uint32_t set = dist_model.isenablern[w] != dist_enabled[w] ? dist_model.isenablern[w] : 0;
+    dist_enabled[w] = (dist_enabled[w] & ~dist_model.icenablern[w]) | set;
+    dist_model.isenablern[w] = dist_enabled[w];
+    dist_model.icenablern[w] = 0;
+  }
+  uint32_t set = rdist_model.isenabler0 != rdist_enabled ? rdist_model.isenabler0 : 0;
+  rdist_enabled = (rdist_enabled & ~rdist_model.icenabler0) | set;
+  rdist_model.isenabler0 = rdist_enabled;
+  rdist_model.icenabler0 = 0;
+}
+static struct ellis_call power_trace[16];
+static unsigned power_calls, sleeps_seen, refuse_args, stay_up;
+static void power_monitor(unsigned fid, unsigned x1, unsigned x2, unsigned x3, unsigned x4, unsigned out[4]);
+static unsigned long power_down(unsigned fid, unsigned state, uint64_t *ctx, uint64_t ctx_pa, uint64_t entry_pa);
+#define moto_power_smc power_monitor
+#define moto_power_suspend power_down
+char moto_power_resume[4], moto_power_resume_el1[4];
+#include "../../kernel/sel4/aarch64/power_invoke.h"
+#undef moto_power_smc
+#undef moto_power_suspend
+static void power_monitor(unsigned fid, unsigned x1, unsigned x2, unsigned x3, unsigned x4, unsigned out[4]) {
+  assert(power_calls < 16);
+  power_trace[power_calls++] = (struct ellis_call){fid, {x1, x2, x3, x4}};
+  gic_sync();
+  out[0] = fid == ELLIS_SIP(0x220) && refuse_args ? ELLIS_SMC_UNKNOWN : fid & 0xfff;
+  out[1] = out[2] = out[3] = 0;
+}
+// The monitor's power-down: the state the kernel left is checked, then the
+// GIC's configuration and the timers are lost, and the core resumes.
+static unsigned long power_down(unsigned fid, unsigned state, uint64_t *ctx, uint64_t ctx_pa, uint64_t entry_pa) {
+  assert(power_calls < 16);
+  power_trace[power_calls++] = (struct ellis_call){fid, {state, 0, 0, 0}};
+  gic_sync();
+  assert(ctx_pa == ellis_kernel_pa(ctx) && entry_pa == ellis_kernel_pa(moto_power_resume));
+  assert(ctx[ELLIS_CTX_RESUMED] == 0 && ctx[ELLIS_CTX_SELF_VA] == (uint64_t)(uintptr_t)ctx &&
+         ctx[ELLIS_CTX_RESUME_VA] == (uint64_t)(uintptr_t)moto_power_resume_el1);
+  sleeps_seen++;
+  // Asleep: nothing but the SPM's interrupt is enabled, both timers masked.
+  for (unsigned w = 0; w < 32; ++w)
+    assert(dist_enabled[w] == (w == ELLIS_SPM_INTID / 32 ? 1u << (ELLIS_SPM_INTID % 32) : 0));
+  if (state == ELLIS_CORE_DOWN_STATE)
+    assert(rdist_enabled == 1u << 27 && timer_model[0] == 1 && timer_model[2] == 1000 + 65000 && (timer_model[1] & 2));
+  else
+    assert(rdist_enabled == 0 && (timer_model[0] & 2) && (timer_model[1] & 2));
+  if (stay_up) return 0xfffffffeu; // PSCI DENIED: no power-down
+  memset(&dist_model, 0, sizeof dist_model);
+  dist_model.typer = 9;
+  memset(&rdist_model, 0, sizeof rdist_model);
+  memset(dist_enabled, 0, sizeof dist_enabled);
+  rdist_enabled = 0;
+  memset(timer_model, 0, sizeof timer_model);
+  ctx[ELLIS_CTX_RESUMED] = 1;
+  pending_model = ELLIS_SPM_INTID;
+  return 0;
+}
+static int power_invoke(unsigned label, unsigned length, unsigned a, unsigned b, unsigned reply[4], int call) {
+  current = (tcb_t){{a, b, 0xdead, 0xbeef, 0x77, 0}, 0};
+  current_syscall_error.type = 0;
+  exception_t e = ellisPowerInvocation(label, length, call);
+  gic_sync();
+  if (e != EXCEPTION_NONE) {
+    assert(current_syscall_error.type == seL4_IllegalOperation && !current.running);
+    return -1;
+  }
+  for (unsigned i = 0; i < 4; ++i) reply[i] = current.reg[i];
+  return (int)(current.reg[msgInfoRegister] & 0x7f);
+}
+
+static void gic_configure(void) {
+  memset(&dist_model, 0, sizeof dist_model);
+  memset(&rdist_model, 0, sizeof rdist_model);
+  dist_model.typer = 9; // 320 interrupt IDs
+  dist_model.ctlr = 0x13;
+  for (unsigned w = 1; w < 10; ++w) {
+    dist_model.igrouprn[w] = 0xffffffffu;
+    dist_enabled[w] = 0x01234567u * (w + 1);
+  }
+  // Word 0 (SGIs and PPIs) is the redistributor's under affinity routing (RAZ/WI here).
+  dist_enabled[0] = 0;
+  dist_enabled[ELLIS_SPM_INTID / 32] &= ~(1u << (ELLIS_SPM_INTID % 32));
+  for (unsigned i = 2; i < 20; ++i) dist_model.icfgrn[i] = 0x55550000u + i;
+  for (unsigned i = 8; i < 80; ++i) dist_model.ipriorityrn[i] = 0xa0a0a0a0u + i;
+  for (unsigned i = 0; i < 288; ++i) dist_model.iroutern[i] = i & 1;
+  rdist_model.igroupr0 = 0xffffffffu, rdist_model.icfgr1 = 0x2000, rdist_model.ipriorityrn[6] = 0x80;
+  rdist_enabled = 0x08000001u; // the kernel's tick (PPI 27) and an SGI
+  for (unsigned w = 0; w < 32; ++w) dist_model.isenablern[w] = dist_enabled[w];
+  rdist_model.isenabler0 = rdist_enabled;
+  timer_model[0] = 1, timer_model[1] = 5, timer_model[2] = 123456, timer_model[3] = 654321;
+}
+
+static void power_operations(void) {
+  unsigned reply[4];
+  // Exactly the listed requests are made, and nothing else reaches the monitor.
+  static const unsigned values[] = {0, 1, 2, 4, 5, 8, 9, 3599, 3600, 3601, 0x7fffffff, 0xffffffff};
+  enum { N = sizeof values / sizeof values[0] };
+  stay_up = 1;
+  for (unsigned label = ELLIS_POWER_QUERY - 2; label < ELLIS_POWER_UNPARK + 3; ++label)
+    for (unsigned length = 0; length < 4; ++length)
+      for (unsigned i = 0; i < N; ++i)
+        for (unsigned j = 0; j < 6; ++j) {
+          unsigned a = values[i], b = j;
+          int sleep = label == ELLIS_POWER_SLEEP && a >= 1 && a <= ELLIS_SLEEP_MAX_S &&
+                      (length == 1 || (length == 2 && b <= 4));
+          // Park and unpark: (0) only; nothing to park on a kernel built
+          // for one core (this one), so no monitor call.
+          int park = (label == ELLIS_POWER_PARK || label == ELLIS_POWER_UNPARK) && length == 1 && a == 0;
+          int ok = sleep || park || (length == 1 && ((label == ELLIS_POWER_QUERY && a < ELLIS_POWER_QUERIES) ||
+                                             (label == ELLIS_POWER_FIRMWARE && a < ELLIS_SPM_FIRMWARES) ||
+                                             (label == ELLIS_POWER_SPM_START && a < 2)));
+          power_calls = 0;
+          int n = power_invoke(label, length, a, b, reply, 1);
+          assert((n == 4) == ok && (n == -1) == !ok);
+          assert(ok ? power_calls == (sleep ? 4u : park ? 0u : 1u) : power_calls == 0);
+          if (park) assert(reply[0] == 0 && reply[1] == 0 && reply[2] == 0 && reply[3] == 0);
+          if (ok && label == ELLIS_POWER_QUERY)
+            assert(!memcmp(&power_trace[0], &ellis_power_query_calls[a], sizeof power_trace[0]));
+          if (ok && label == ELLIS_POWER_FIRMWARE)
+            assert(power_trace[0].fid == 0xc200022au && power_trace[0].x[0] == 0 && power_trace[0].x[1] == a);
+          // The SPM firmware's start: 0x226 with command 0, then 1 with
+          // the flags that keep Vcore DVFS off.
+          if (ok && label == ELLIS_POWER_SPM_START)
+            assert(power_trace[0].fid == 0xc2000226u && power_trace[0].x[0] == a &&
+                   power_trace[0].x[1] == (a ? 0x418u : 0) && power_trace[0].x[2] == 0 && power_trace[0].x[3] == 0);
+          if (sleep)
+            assert(power_trace[2].fid == (length == 2 && b == 1 ? ELLIS_PSCI_SYSTEM_SUSPEND : ELLIS_PSCI_CPU_SUSPEND));
+          if (sleep && length == 2 && b == 2)
+            assert(power_trace[2].x[0] == ELLIS_CORE_DOWN_STATE && power_trace[1].fid == ELLIS_SIP(0x221));
+          power_calls = 0;
+          assert(power_invoke(label, length, a, b, reply, 0) == -1 && power_calls == 0);
+        }
+  stay_up = 0;
+  // Every question is a query by its function ID: PSCI's version and feature
+  // calls, SMCCC_VERSION, and the SPM's two read-only getters.
+  for (unsigned q = 0; q < ELLIS_POWER_QUERIES; ++q) {
+    unsigned f = ellis_power_query_calls[q].fid;
+    assert(f == 0x84000000u || f == 0x8400000au || f == 0x80000000u || f == 0xc2000221u || f == 0xc200022bu);
+  }
+
+  // A sleep: the factory kernel's calls in its order; after the resume the
+  // GIC and the timers exactly as they were, though the power-down lost them.
+  gic_configure();
+  struct gic_dist_map dist_before = dist_model;
+  struct gic_rdist_sgi_ppi_map rdist_before = rdist_model;
+  uint32_t before[32];
+  memcpy(before, dist_enabled, sizeof before);
+  power_calls = sleeps_seen = 0;
+  pending_model = 1023;
+  assert(power_invoke(ELLIS_POWER_SLEEP, 1, 20, 0, reply, 1) == 4);
+  static const unsigned order[4][5] = {{ELLIS_SIP(0x22a), 8, 1, 30, 0},
+                                       {ELLIS_SIP(0x220), ELLIS_PCM_FLAGS, 0, 20u << 15, 0},
+                                       {ELLIS_PSCI_CPU_SUSPEND, ELLIS_SUSPEND_STATE, 0, 0, 0},
+                                       {ELLIS_SIP(0x22a), 8, 0, 0, 0}};
+  assert(power_calls == 4 && sleeps_seen == 1);
+  for (unsigned i = 0; i < 4; ++i) {
+    assert(power_trace[i].fid == order[i][0]);
+    for (unsigned k = 0; k < 4; ++k) assert(power_trace[i].x[k] == order[i][k + 1]);
+  }
+  assert(!memcmp(before, dist_enabled, sizeof before) && rdist_enabled == 0x08000001u);
+  assert(dist_model.ctlr == dist_before.ctlr && !memcmp(dist_model.igrouprn, dist_before.igrouprn, sizeof dist_model.igrouprn));
+  assert(!memcmp(dist_model.icfgrn, dist_before.icfgrn, sizeof dist_model.icfgrn));
+  assert(!memcmp(dist_model.ipriorityrn, dist_before.ipriorityrn, sizeof dist_model.ipriorityrn));
+  assert(!memcmp(dist_model.iroutern, dist_before.iroutern, sizeof dist_model.iroutern));
+  assert(rdist_model.igroupr0 == rdist_before.igroupr0 && rdist_model.icfgr1 == rdist_before.icfgr1 &&
+         !memcmp(rdist_model.ipriorityrn, rdist_before.ipriorityrn, sizeof rdist_model.ipriorityrn));
+  assert(timer_model[0] == 1 && timer_model[1] == 5 && timer_model[2] == 123456 && timer_model[3] == 654321);
+  assert(reply[ELLIS_SLEEP_REPLY_ARGS] == 0x220 && reply[ELLIS_SLEEP_REPLY_SLEEP] == 0 &&
+         reply[ELLIS_SLEEP_REPLY_FAILED] == 1u << 9 &&
+         reply[ELLIS_SLEEP_REPLY_PENDING] == (1023u | ELLIS_SPM_INTID << 16));
+  pending_model = 1023;
+  // A monitor that refuses the arguments gets no power-down, but the
+  // watchdog is turned off again; the interrupts come back all the same.
+  gic_configure();
+  memcpy(before, dist_enabled, sizeof before);
+  refuse_args = 1;
+  power_calls = sleeps_seen = 0;
+  assert(power_invoke(ELLIS_POWER_SLEEP, 1, 5, 0, reply, 1) == 4);
+  refuse_args = 0;
+  assert(power_calls == 3 && sleeps_seen == 0 && power_trace[2].fid == ELLIS_SIP(0x22a) && power_trace[2].x[0] == 8 &&
+         power_trace[2].x[1] == 0);
+  assert(reply[ELLIS_SLEEP_REPLY_FAILED] == (1u << 1 | 1u << 8) && reply[ELLIS_SLEEP_REPLY_SLEEP] == ELLIS_SMC_UNKNOWN);
+  assert(!memcmp(before, dist_enabled, sizeof before) && rdist_enabled == 0x08000001u && timer_model[1] == 5);
+  // A monitor that answers the power-down without one: its answer, no resume.
+  gic_configure();
+  stay_up = 1;
+  power_calls = 0;
+  assert(power_invoke(ELLIS_POWER_SLEEP, 2, 5, 1, reply, 1) == 4);
+  stay_up = 0;
+  assert(power_trace[2].fid == ELLIS_PSCI_SYSTEM_SUSPEND && reply[ELLIS_SLEEP_REPLY_SLEEP] == 0xfffffffeu &&
+         !(reply[ELLIS_SLEEP_REPLY_FAILED] & 1u << 9) && rdist_enabled == 0x08000001u);
+}
+
 int main(void) {
   kernel_accepts_exactly_the_table();
   same_monitor_calls_as_before();
   user_side_refuses_what_the_kernel_would_not_do();
   random_words_are_filtered_at_user_level();
-  puts("ellis kernel extension: table, 1536 monitor scenarios, user-level checks and entropy filter ok");
+  power_operations();
+  puts("ellis kernel extension: table, 1536 monitor scenarios, user-level checks, entropy filter and power operations ok");
   return 0;
 }

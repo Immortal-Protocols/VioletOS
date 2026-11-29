@@ -178,6 +178,8 @@ pub mod sys {
         pub runtime_caps: BTreeMap<u32, u32>,
         /// Threads made: (TCB, fault endpoint slot in the app's CNode, badge).
         pub threads: Vec<(u32, u32, u32)>,
+        /// The rights each fault endpoint was minted with (seL4_CapRights_t's word).
+        pub fault_rights: Vec<u32>,
     }
     thread_local!(pub static HW: RefCell<Hardware> = RefCell::new(Hardware::default()));
 
@@ -238,8 +240,12 @@ pub mod sys {
     pub fn mcs() -> bool {
         false
     }
-    pub fn mint_fault_ep(_cnode: u32, slot: u32, _bits: u32, badge: u32) -> Result<(), i32> {
-        HW.with(|h| h.borrow_mut().threads.push((0, slot, badge)));
+    pub fn mint_fault_ep(_cnode: u32, slot: u32, _bits: u32, badge: u32, rights: u32) -> Result<(), i32> {
+        HW.with(|h| {
+            let mut h = h.borrow_mut();
+            h.threads.push((0, slot, badge));
+            h.fault_rights.push(rights);
+        });
         Ok(())
     }
     pub fn tcb_configure(tcb: u32, _fault_ep: u32, _cspace: u32, _bits: u32, _vspace: u32) -> Result<(), i32> {

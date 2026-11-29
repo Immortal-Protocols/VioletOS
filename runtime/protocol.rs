@@ -66,6 +66,34 @@ extern "C" {
     /// Radio only: run above every other thread (1) or as before (0); see transport.c.
     pub fn hold_cpu(on: u32);
 }
+/// A note in the watch words (platform/sel4/include/watch.h): slot `slot`
+/// (31: Radio's steps), `kind` (WATCH_STEP is 8), an argument and a detail
+/// word. Kept across a SoC reset on the AArch64 handset, read after it with
+/// `power watch`; nothing elsewhere, and on a host.
+pub const WATCH_STEP: u32 = 8;
+pub const WATCH_RADIO: u32 = 31;
+#[cfg(target_os = "none")]
+pub fn watch(slot: u32, kind: u32, arg: u32, detail: u32) {
+    extern "C" {
+        fn watch_slot(slot: u32, kind: u32, arg: u32, detail: u32);
+    }
+    unsafe { watch_slot(slot, kind, arg, detail) }
+}
+#[cfg(not(target_os = "none"))]
+pub fn watch(_slot: u32, _kind: u32, _arg: u32, _detail: u32) {}
+/// Whether the supervisor mapped the watch page into this process (at
+/// 0x3ff000; transport.c `watch_on`).
+#[cfg(target_os = "none")]
+pub fn watch_mapped() -> bool {
+    extern "C" {
+        static watch_on: u32;
+    }
+    unsafe { core::ptr::addr_of!(watch_on).read_volatile() == 0x4843_5457 }
+}
+#[cfg(not(target_os = "none"))]
+pub fn watch_mapped() -> bool {
+    false
+}
 pub const SERVER: u32 = 1;
 pub const LAUNCHER: u32 = 1;
 pub const WATCH: u32 = 2;
@@ -111,6 +139,16 @@ pub const POWER_HW: u32 = 0x400;
 // EXECUTE POWER_DVFS|mode: the frequency governor by the load (0), off (1,
 // back to the board's boot point) or pinned at point n (0x10|n).
 pub const POWER_DVFS: u32 = 0x500;
+// Suspend to RAM (the handset, targets/moto-g-pure/suspend.rs). GET
+// POWER_SUSPEND|page: the secure monitor's answers, the SPM's wake registers,
+// the record of sleeps. EXECUTE POWER_SUSPEND|count with the seconds in arg:
+// a run of sleeps (0 stops one). EXECUTE POWER_SUSPEND_FIRMWARE|index: the
+// SPM firmware image the monitor runs.
+pub const POWER_SUSPEND: u32 = 0x600;
+pub const POWER_SUSPEND_FIRMWARE: u32 = 0x700;
+// EXECUTE POWER_SUSPEND_AUTO|mode: automatic sleeps off (0), on (1: with the
+// screen off, no wake lock and no cable), or forced on the cable too (2, a test).
+pub const POWER_SUSPEND_AUTO: u32 = 0x800;
 pub const POWER_INFO_SENSOR: u32 = 1;
 pub const POWER_INFO_SENSOR_FAILED: u32 = 2;
 pub const POWER_INFO_DVFS: u32 = 4;
@@ -166,8 +204,8 @@ pub const FILE_DELETE: u32 = 25;
 /// publishes them all in one commit (services/storage/files.rs).
 pub const FILE_STAGED: u32 = 0x100;
 pub const STORAGE_FILE: u32 = 0x200;
-/// APPSTORE: the installed apps' disk extent, for the Open Runtime only
-/// (runtime/open/appstore.rs). GET reads `arg` sectors (at most 128) from sector
+/// APPSTORE: the installed apps' disk extent and /data's requests, for the
+/// file bridge (or, with none, the Open Runtime) only (runtime/open/appstore.rs). GET reads `arg` sectors (at most 128) from sector
 /// `value` into the shared window; EXECUTE writes them from it; EXECUTE with
 /// `arg` 0 flushes. GET with `arg` 0 answers the extent's size in sectors.
 pub const APPSTORE: u32 = 33;
@@ -342,6 +380,12 @@ pub const CAMERA_PLATFORM: u32 = 0x4043;
 // screen through Display (below).
 pub const OPEN_APPS: u32 = 9;
 pub const OPEN_COMPONENT: u32 = 24;
+/// The file bridge (component 29, services/files, AArch64): Runtime's client
+/// under this badge (supervisor.c FILES_RUNTIME_BADGE; Runtime's own number,
+/// which no client of Runtime is), for Storage's lane (APPSTORE) and nothing
+/// else. While it runs (its inventory bit), the Open Runtime gets no APPSTORE.
+pub const FILES_BRIDGE: u32 = 3;
+pub const FILES_COMPONENT: u32 = 29;
 
 // The Open Runtime and Display (system/compositor/server.rs). The Open
 // Runtime draws into a surface of its own (it has no mapping of scanout) and
@@ -355,11 +399,18 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// in the low 16 bits and Shield warnings in the high 16; data: the title of
 /// the app in front). Display does a slice of a running passcode check, the
 /// idle lock and any drawing. Reply arg: the EV_* events since the last
-/// SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER).
+/// SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER). The
+/// request's tail[0..4] is the pid of the app in front (0: none), which a
+/// pairing prompt is shown over.
 pub const SCREEN_SYNC: u32 = 0x5c01;
-/// Rows of the surface changed: value x0 | y0 << 16, arg x1 | y1 << 16.
-/// Reply arg: what the composition took, in microseconds. DENIED: not in
-/// front; BUSY: system UI covers the screen (nothing of the surface is shown).
+/// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
+/// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1
+/// << 16. Reply arg: what the composition took, in microseconds. DENIED:
+/// not in front; BUSY: system UI covers the screen (nothing of the surface
+/// is shown). Every reply, refusals too, says where to draw next: data[0]
+/// the surface, data[1] 1 if it may be written now (0: Display still shows
+/// it until the panel's frame ends; ask SCREEN_BACK), data[2] 1 if the front
+/// surface is the hardware layer.
 pub const SCREEN_SHOW: u32 = 0x5c02;
 /// Touch reports for the Open Runtime (value TOUCH_SAMPLE: also ask the
 /// controller now). Reply arg: how many (0..=6); data: 6 bytes each, x and y
@@ -375,8 +426,26 @@ pub const SCREEN_PASSCODE: u32 = 0x5c04;
 /// A prompt for the app in front: value the capability (one bit, 0 to
 /// withdraw), arg its pid, data[0..24] its title, tail[0] 1 if installed.
 pub const SCREEN_PROMPT: u32 = 0x5c05;
+/// The Bluetooth service (component 23, AArch64; services/bluetooth/server.rs)
+/// asks Display for the pairing prompt itself, on its own capability badged
+/// BLUETOOTH_COMPONENT: SCREEN_PROMPT with value CAP_PAIR (trusted.rs) and
+/// the device's name, digits and kind in the text (OK shown; BUSY another
+/// prompt is up, ask again; DENIED not now: locked, asleep, the passcode pad
+/// up or no app in front), SCREEN_PROMPT 0 to withdraw it, and SCREEN_SYNC,
+/// whose reply's arg says what became of it: PROMPT_UP still shown,
+/// PROMPT_ALLOWED or PROMPT_REFUSED the user's answer (given once),
+/// PROMPT_GONE taken down by Display (the app left the front, the phone
+/// locked, the screen went off), 0 none asked. Display then takes no
+/// CAP_PAIR prompt from the Open Runtime.
+pub const BLUETOOTH_COMPONENT: u32 = 23;
+pub const PROMPT_UP: u32 = 1;
+pub const PROMPT_ALLOWED: u32 = 2;
+pub const PROMPT_REFUSED: u32 = 3;
+pub const PROMPT_GONE: u32 = 4;
 /// Lock now (Home's Lock, "lock"). Reply arg 1 if it locked (a passcode is set).
 pub const SCREEN_LOCK: u32 = 0x5c06;
+/// Where to draw next: the reply's data[0..3] as SHOW's.
+pub const SCREEN_BACK: u32 = 0x5c07;
 pub const SYNC_FOCUSED: u32 = 1;
 pub const SYNC_APP: u32 = 2;
 pub const SYNC_INSTALLED: u32 = 4;

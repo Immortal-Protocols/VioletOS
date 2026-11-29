@@ -85,7 +85,7 @@
     },
     "src/arch/arm/64/object/objecttype.c": {
       "from": "kernel/sel4/aarch64/ellis-wifi.patch",
-      "why": "Derivation gives a null cap (no copies), and an invocation goes to ellisWifiInvocation (invoke.h)."
+      "why": "Derivation gives a null cap (no copies), and an invocation goes to ellisWifiInvocation (invoke.h), or for the power labels to ellisPowerInvocation (power_invoke.h)."
     },
     "libsel4/include/sel4/constants.h": {
       "from": "kernel/sel4/aarch64/ellis-timer.patch",
@@ -106,6 +106,14 @@
     "src/kernel/boot.c": {
       "from": "kernel/sel4/aarch64/ellis-timer.patch",
       "why": "The root task (the supervisor) starts with seL4_TCBFlag_ellisTimer and EL0PTEN set: it is the only thread that may hand the flag on."
+    },
+    "include/arch/arm/arch/smp/ipi.h": {
+      "from": "kernel/sel4/aarch64/ellis-park.patch",
+      "why": "Adds IpiRemoteCall_EllisPark (ellis only) and the prototype of its handler, ellisParkLocal (power_invoke.h)."
+    },
+    "src/arch/arm/smp/ipi.c": {
+      "from": "kernel/sel4/aarch64/ellis-park.patch",
+      "why": "handleRemoteCall runs ellisParkLocal for IpiRemoteCall_EllisPark and returns: the parked core meets the caller's barrier itself before PSCI CPU_OFF, and comes back here after CPU_ON."
     }
   },
   "added": {
@@ -148,6 +156,14 @@
     "include/arch/arm/arch/object/ellis_timer.h": {
       "from": "kernel/sel4/aarch64/ellis_timer.h",
       "why": "ellisTimerAccess: CNTKCTL_EL1.EL0PTEN from the TCB's seL4_TCBFlag_ellisTimer (the EL0 physical timer, PPI 30; the kernel's tick is the virtual timer, PPI 27)."
+    },
+    "include/arch/arm/arch/object/ellis_wifi/power.h": {
+      "from": "platform/sel4/board/wifi/power.h",
+      "why": "The power operations' fixed monitor calls: nine read-only questions (PSCI version and features, SMCCC version, the SPM's firmware status and wake sources), which SPM firmware image to run (0-4), the start of the SPM's resident firmware (MTK_SIP_KERNEL_SPM_VCOREFS_ARGS 0x226: command 0, then command 1 with flags that keep Vcore DVFS off, as Linux's mtk_spmfw_init), and a sleep: the SPM's watchdog and suspend arguments, then PSCI CPU_SUSPEND with MediaTek's suspend state (the cluster powered down), then the SPM's watchdog off. A caller chooses the length in seconds and `how` 0-4: 0 that sleep, 1 PSCI SYSTEM_SUSPEND instead, 2 the core alone powered down and woken by the kernel's tick (no SPM sleep), 3 and 4 as 0 but the resume path resets the SoC on purpose (TOPRGU SWRST) at its EL2 entry or before its return to EL1 (bring-up of the resume path)."
+    },
+    "include/arch/arm/arch/object/ellis_wifi/power_invoke.h": {
+      "from": "kernel/sel4/aarch64/power_invoke.h",
+      "why": "ellisPowerInvocation: makes power.h's calls. For a sleep (PSCI CPU_SUSPEND with MediaTek's suspend state, the CPU powered down): every interrupt but the SPM's disabled at the GIC and both generic timers masked; the GIC's configuration, the timers and the CPU's state (monitor.S moto_power_suspend) saved, and all of it restored after the resume (moto_power_resume, moto_power_resume_el1). On a kernel built for more than one core a sleep is refused unless every other core is parked: ELLIS_POWER_PARK sends each the EllisPark remote call (ellis-park.patch), and a core not waiting for the kernel lock saves its redistributor, timers and CPU state and makes PSCI CPU_OFF, the caller waiting for AFFINITY_INFO to answer OFF; ELLIS_POWER_UNPARK makes CPU_ON of each into moto_power_resume_core with its saved state. A core that does not come back, or never answered a park, is lost: from then on every park and sleep is refused (the kernel's next blocking remote call would wait for it). On QEMU the stubs answer SMC_UNK and no sleep is made."
     }
   },
   "sources": {
@@ -157,12 +173,15 @@
     "platform/sel4/board/moto-radio-memory.dts": "shared",
     "platform/sel4/board/qemu.dts": "shared",
     "platform/sel4/board/gic-single-core.py": "shared",
-    "kernel/sel4/aarch64/ellis-wifi.patch": "679a0fe0ff378764a3ba5257b3e39ea71068c4e6ef01b458d4d15137145df73e",
-    "kernel/sel4/aarch64/monitor.S": "14407163fd43ab87db5bae7631dbb0a862dec0874ec68d9769a486b5298446e5",
+    "kernel/sel4/aarch64/ellis-wifi.patch": "87d17dadba89c77c92afb2d6d6832328363eeb35088d970b79ca87180f5b7010",
+    "kernel/sel4/aarch64/monitor.S": "26977c5bfb132dac481dd4773723e8d9d931fea0224e38048d7c645cd64237ae",
     "platform/sel4/board/wifi/invoke.h": "shared",
     "platform/sel4/board/wifi/table.h": "shared",
     "kernel/sel4/aarch64/ellis-timer.patch": "0600b277fd245c44c15259f7bf46a3ff405be67ce60e1ac9abd8e68ca7795358",
-    "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358"
+    "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358",
+    "kernel/sel4/aarch64/power_invoke.h": "99cb2ff7eb55988709065481ddf40a25b388870497447f324d9b045c741d1090",
+    "platform/sel4/board/wifi/power.h": "9d7df5fce1078035b34ebed62b3f7b64f3dc7e3fbace8a7fb3abe691843a97ff",
+    "kernel/sel4/aarch64/ellis-park.patch": "e9756990d1af1335f8b17d8f418d88134bc72b773a33a5a2711e2b825d45d011"
   },
   "options": {
     "CMAKE_TOOLCHAIN_FILE": {
@@ -204,9 +223,9 @@
       "why": "As the default 32-bit kernel."
     },
     "KernelMaxNumNodes": {
-      "value": "the board's cores: 4 (QEMU), 1 (handset, for now)",
+      "value": "the board's cores: 4 (QEMU), 8 (handset)",
       "expression": "cores(target)",
-      "why": "SMP: QEMU runs with four cores. The handset's loader can start all eight of the MT6762 (both clusters answer PSCI CPU_ON and run its code at EL2), but its secondaries' drop to EL1 does not complete yet, so the handset kernel is built for one (VIOLET_CORES to change). No multicore configuration is verified."
+      "why": "SMP: QEMU runs with four cores; the handset with all eight of the MT6762 (cluster 0's four and cluster 1's), started by the loader with PSCI CPU_ON. No multicore configuration is verified."
     },
     "KernelArmExportVCNTUser": {
       "value": "ON",
@@ -235,8 +254,10 @@
       "moto_emi_call",
       "moto_emi_read_offset",
       "moto_emi_set_window",
-      "moto_random_words"
+      "moto_random_words",
+      "moto_power_smc",
+      "moto_power_suspend"
     ],
-    "why": "The only SMC instructions in the AArch64 kernels: the stubs in monitor.S, handset only. The QEMU kernel has none (the build checks both)."
+    "why": "The only SMC instructions in the AArch64 kernels: the stubs in monitor.S (the four Wi-Fi calls, moto_power_smc and moto_power_suspend, which only power_invoke.h calls, with power.h's fixed values), handset only. The QEMU kernel has none (the build checks both)."
   }
 }

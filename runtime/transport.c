@@ -5,6 +5,7 @@
 #include "tasks.h"
 #include "mcs.h"
 #include "timekeeper.h"
+#include "watch.h"
 seL4_IPCBuffer *__sel4_ipc_buffer;
 char __sel4_print_error;
 enum { WORDS = 14 };
@@ -18,10 +19,27 @@ extern void component_main(unsigned);
 // they always did. Never cleared: when the supervisor starts the Open
 // Runtime's thread again after a fault, the memory is as it was.
 unsigned tk_on;
+// The watch words (platform/sel4/include/watch.h): this thread's slot, and
+// WATCH_MAGIC once the supervisor mapped the page (the third argument; a
+// restart after a fault passes 0 and keeps it, as tk_on). The notes here
+// are weak and do nothing; the AArch64 handset links
+// platform/sel4/board/watch.c's.
+unsigned watch_identity, watch_on;
+__attribute__((weak)) void watch_slot(unsigned slot, unsigned kind, unsigned arg, unsigned detail) {
+  (void)slot; (void)kind; (void)arg; (void)detail;
+}
+__attribute__((weak)) void watch_note(unsigned kind, unsigned arg, unsigned detail) {
+  (void)kind; (void)arg; (void)detail;
+}
+static unsigned watch_detail(const unsigned *words) {
+  return words[0] << 24 | (words[1] & 0xffff) << 8 | (words[2] & 0xff);
+}
 __attribute__((section(".entry"), noreturn)) void
-process_entry(unsigned identity, unsigned timekeeper) {
+process_entry(unsigned identity, unsigned timekeeper, unsigned watch) {
   seL4_SetIPCBuffer((void *)IPC_BUFFER);
   if (timekeeper) tk_on = timekeeper;
+  watch_identity = identity;
+  if (watch == WATCH_MAGIC) watch_on = watch;
   clock_init();
   component_main(identity);
   for (;;)
@@ -38,20 +56,28 @@ static void read_words(unsigned *words, seL4_MessageInfo_t tag) {
     words[i] = i < n ? seL4_GetMR(i) : 0;
 }
 void ipc_call(unsigned ep, unsigned *words) {
+  watch_note(WATCH_CALL, ep, watch_detail(words));
   read_words(words, seL4_Call(ep, send_words(words)));
+  watch_note(WATCH_BACK, ep, watch_detail(words));
 }
 // The kernel stores a whole seL4_Word badge: 8 bytes on AArch64. Badges are
 // the supervisor's small numbers, so the low 32 bits are the badge.
 unsigned ipc_receive(unsigned ep, unsigned *words) {
   seL4_Word badge = 0;
+  watch_note(WATCH_WAIT, ep, 0);
   read_words(words, IPC_RECV(ep, &badge, REPLY_SLOT));
+  watch_note(WATCH_SERVE, (unsigned)badge, watch_detail(words));
   return (unsigned)badge;
 }
 unsigned ipc_try_receive(unsigned ep,unsigned *words) {
   seL4_Word badge=0;
   seL4_MessageInfo_t tag=IPC_NBRECV(ep,&badge,REPLY_SLOT);
-  if (seL4_MessageInfo_get_length(tag)!=WORDS) return 0;
+  if (seL4_MessageInfo_get_length(tag)!=WORDS) {
+    watch_note(WATCH_POLL, ep, 0);
+    return 0;
+  }
   read_words(words,tag);
+  watch_note(WATCH_SERVE, (unsigned)badge, watch_detail(words));
   return 1;
 }
 void ipc_reply(unsigned *words) { IPC_REPLY(REPLY_SLOT, send_words(words)); }
@@ -149,14 +175,22 @@ void delay_ms(unsigned ms) {
    Slot 12 is Radio's own TCB (supervisor.c); no other process calls this. */
 enum { SELF_TCB_SLOT = 12 };
 void hold_cpu(unsigned on) {
+  watch_note(WATCH_HOLD, on, 0);
   if (tk_on) tk_on = TK_LIVE | (on != 0);
   seL4_TCB_SetPriority(SELF_TCB_SLOT, SELF_TCB_SLOT, on ? 160 : 100);
 }
 
 /* Power holds the CPU while a CPU clock changes (targets/moto-g-pure/power.rs);
    slot 12 is its own TCB too (supervisor.c). Nonzero: refused. */
-int set_own_priority(unsigned prio) { return seL4_TCB_SetPriority(SELF_TCB_SLOT, SELF_TCB_SLOT, prio); }
+int set_own_priority(unsigned prio) {
+  watch_note(WATCH_PRIORITY, prio, 0);
+  return seL4_TCB_SetPriority(SELF_TCB_SLOT, SELF_TCB_SLOT, prio);
+}
 void worker_signal(unsigned cap) { seL4_Signal(cap); }
+// The Bluetooth service's seed (services/bluetooth/process.rs): timer jitter across yields.
+void yield_cpu(void) { seL4_Yield(); }
+// Display: let an interrupt it was signalled for come again (the kernel masks it until then).
+int irq_ack(unsigned cap) { return seL4_IRQHandler_Ack(cap); }
 // Drop a mapped frame's cached lines in [start, end) after a device wrote it.
 int page_invalidate(unsigned cap, unsigned start, unsigned end) {
   return seL4_ARM_Page_Invalidate_Data(cap, start, end);

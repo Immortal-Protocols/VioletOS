@@ -179,6 +179,37 @@ const APP_WINDOW: *mut u8 = 0x0d30_0000 as *mut u8;
 /// The page shared with Display for the passcode's requests (supervisor.c).
 const KEY_WINDOW: *mut u8 = 0x0d32_0000 as *mut u8;
 const APP_WINDOW_SECTORS: usize = 128;
+/// The page Storage shares with the supervisor alone (supervisor.c
+/// STORAGE_READY; the supervisor maps it read-only): SERVING in its first
+/// word once Storage takes requests. Until then the supervisor's loop
+/// calls nothing here (supervisor.c storage_call): on the handset's first
+/// boot after userdata is claimed, the move of the installed apps and the
+/// volume's making take minutes before the first request is read, and a
+/// supervisor waiting in that call stops its heartbeat, and with it the
+/// watchdog's kicks (platform/sel4/include/watchdog_gate.h).
+const READY_PAGE: *mut u32 = 0x0d34_0000 as *mut u32;
+/// "SERV" (supervisor.c STORAGE_SERVING).
+const SERVING: u32 = 0x5652_4553;
+
+/// AArch64: the page Storage shares with the Bluetooth service alone
+/// (supervisor.c STORAGE_BT_KEY; the service maps it read-only), for that
+/// service's sealing key: HMAC(device root key, mount.rs BLUETOOTH_SEAL),
+/// written once the volume is open. The Open Runtime, which carries the
+/// sealed bond store to /data, never sees it.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+fn publish_bluetooth_key() {
+    static mut DONE: bool = false;
+    if unsafe { DONE } {
+        return;
+    }
+    if let Some(mut key) = data().derived(mount::BLUETOOTH_SEAL) {
+        for (i, b) in key.iter().enumerate() {
+            unsafe { ((0x0d33_0000 + i) as *mut u8).write_volatile(*b) };
+        }
+        crypt::wipe(&mut key);
+        unsafe { DONE = true };
+    }
+}
 
 /// /data: the filesystem server (vfs.rs) on the volume mount.rs places.
 /// The server is a static that outlives every borrow of the disk, so the
@@ -284,7 +315,12 @@ pub extern "C" fn storage_task() {
     }
     #[cfg(any(slot_ota, not(package_catalog)))]
     let mut updater = ota::open(disk.as_mut());
+    // Everything before the first request is done: the supervisor may call.
+    unsafe { READY_PAGE.write_volatile(SERVING) };
     loop {
+        // Before each request: the volume may have opened in the last one.
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        publish_bluetooth_key();
         let (badge, m) = Message::receive(2);
         #[cfg(any(slot_ota, not(package_catalog)))]
         if badge == 0 {

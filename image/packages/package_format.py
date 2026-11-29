@@ -36,7 +36,9 @@ TRAILER = 80
 
 # Services whose stack is outside their image (supervisor.c own_stack) and the
 # Open Runtime may fill 0x80000 bytes; Runtime (3) 0x38000; the rest 0x3E000.
-OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 24, 25, 26, 27)
+# supervisor.c TOTAL - 1: the most records a catalog may hold (parse).
+MAX_RECORDS = 29
+OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28, 29)
 
 
 def package_window(identity):
@@ -108,7 +110,11 @@ def inspect(blob, keys=None, target=None, arch=None):
     if (
         magic != b"VPK2"
         or (abi != package_abi(identity, arch) and (identity, abi) not in ((7, radio_abi(3, arch)), (7, radio_abi(4, arch))))
-        or not (1 <= identity <= 8 or 10 <= identity <= 14 or identity in (21, 22, 24, 25, 26, 27))
+        or not (1 <= identity <= 8 or 10 <= identity <= 14 or identity in (21, 22, 24, 25, 26, 27)
+                # The network bridge (services/net), the Bluetooth service
+                # (services/bluetooth) and the file bridge (services/files) are
+                # AArch64's alone.
+                or (identity in (23, 28, 29) and arch == "aarch64"))
     ):
         raise ValueError("unsupported package or ABI")
     window = package_window(identity)
@@ -166,6 +172,10 @@ def pack(packages, floors=None, limit=LIMIT, arch=None):
         if identity in records:
             raise ValueError("duplicate package identity")
         records[identity] = blob
+    # supervisor.c parse() takes at most TOTAL - 1 records (identities 1-29);
+    # the AArch64 handset's catalog has 16, more than the 15 services.
+    if len(records) > MAX_RECORDS:
+        raise ValueError("more packages than the supervisor takes")
     if not {1, 3, 4, 5} <= records.keys():
         raise ValueError("required component missing")
     for identity, floor in (floors or {}).items():

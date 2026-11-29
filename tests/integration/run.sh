@@ -90,6 +90,14 @@ if [[ ! -f "$bt" || -n "$(find services/bluetooth/crypto.c "$src/inc" -newer "$b
   rm -f "$bt"
   ar rcs "$bt" "$out/btcrypto.o"
 fi
+# The watchdog's gate on the supervisor's heartbeat (platform/sel4/include/
+# watchdog_gate.h), as Touch links it.
+gate="$out/libwatchdoggate.a"
+if [[ ! -f "$gate" || -n "$(find platform/sel4/include/watchdog_gate.h tests/integration/kernel/watchdog_gate.c -newer "$gate" -print -quit)" ]]; then
+  cc -O2 -Wall -Wextra -I platform/sel4/include -c tests/integration/kernel/watchdog_gate.c -o "$out/watchdog_gate.o"
+  rm -f "$gate"
+  ar rcs "$gate" "$out/watchdog_gate.o"
+fi
 rm -rf "$out/fixtures"
 python3 tools/test_ota_bundle.py --fixtures "$out/fixtures" >/dev/null
 # The supervisor's own update check (verify.rs `ota_verify`, the C entry
@@ -100,7 +108,7 @@ VIOLET_SYSTEM_VERSION=4 VIOLET_PACKAGE_KEYS_RS="$PWD/$out/fixtures/package_keys.
   -L "$out" -l static=packagecrypto  # its own link to BearSSL, so a linker that minds the order (GNU ld) finds it after the rlib
 build() {
   VIOLET_PACKAGE_KEYS_RS="$PWD/$out/fixtures/package_keys.rs" "$RUSTC" --edition=2021 --test -O \
-    "$@" tests/integration/main.rs -L "$out" -l static=packagecrypto -l static=btcrypto -l static=wifitls --extern violet_verify="$out/libviolet_verify.rlib"
+    "$@" tests/integration/main.rs -L "$out" -l static=packagecrypto -l static=btcrypto -l static=wifitls -l static=watchdoggate --extern violet_verify="$out/libviolet_verify.rlib"
 }
 build -o "$out/integration" &
 small=$!

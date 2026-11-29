@@ -197,11 +197,14 @@ def emulator(board, loads=(), entry=None):
 
 SUPERVISOR = REPO / "system/supervisor/supervisor.c"
 _QEMU_ROW = re.compile(r"\{\s*(\w+)\s*,\s*(0x[0-9a-fA-F]+)\s*,\s*(0x[0-9a-fA-F]+)\s*,\s*0\s*(?:,\s*(\d+)\s*)?\}")
-# device(owner, pa, va, bits), board_device(owner, pa, va, root_va), map_device(pa, va, bits),
-# map_device_rights(pa, va, bits, rights); pa and va may be "base + off" inside an `off` loop.
-_CALL = re.compile(r"\b(device|board_device|map_device|map_device_rights)\(\s*(?:([A-Z_][A-Z0-9_]*|0)\s*,\s*)?"
+# device(owner, pa, va, bits), device_rights(owner, pa, va, bits, rights), board_device(owner, pa, va,
+# root_va), map_device(pa, va, bits), map_device_rights(pa, va, bits, rights); pa and va may be
+# "base + off" inside an `off` loop.
+_CALL = re.compile(r"\b(device|device_rights|board_device|map_device|map_device_rights)\(\s*(?:([A-Z_][A-Z0-9_]*|0)\s*,\s*)?"
                    r"(0x[0-9a-fA-F]+)\s*(\+\s*off\s*)?,\s*(0x[0-9a-fA-F]+)\s*(\+\s*off\s*)?,\s*(0x[0-9a-fA-F]+|\d+)\s*"
                    r"(?:,\s*(\w+)\s*)?\)")
+# root_device(pa, root_va): the frame the call before it made, also the supervisor's, writable.
+_ROOT = re.compile(r"\broot_device\(\s*(0x[0-9a-fA-F]+)\s*,\s*(0x[0-9a-fA-F]+)\s*\)")
 _LOOP = re.compile(r"\bfor\s*\(\s*unsigned\s+off\s*=\s*([^;]+);\s*off\s*<\s*([^;]+);\s*off\s*\+=\s*([^)]+)\)")
 _ASSIGN = re.compile(r"^\s*(?:unsigned\s+)?([A-Za-z_]\w*)\s*=\s*([0-9a-fA-FxXu\s+*/()-]+);\s*$")
 _RIGHTS = {None: "rw", "seL4_AllRights": "rw", "seL4_CanRead": "r"}
@@ -317,8 +320,8 @@ def supervisor_windows(text):
     """Device windows the supervisor source maps, per board: {"qemu": [...], "xt2163dl": [...]}.
 
     For each board, every line that board's build compiles (board_lines):
-    each device(), board_device(), map_device() and map_device_rights() call
-    with a literal physical address, and for QEMU also the rows of the
+    each device(), device_rights(), board_device(), map_device(), map_device_rights() and
+    root_device() call with a literal physical address, and for QEMU also the rows of the
     `devices[]` table. A window is {"owner", "pa", "va", "bits", "frames",
     "rights"}: `frames` is how many consecutive frames of 2^bits a loop over
     `off` maps (its bounds evaluated with the constants the source assigns),
@@ -374,6 +377,8 @@ def supervisor_windows(text):
                               "frames": frames, "rights": _RIGHTS[rights or None]})
                 if call == "board_device":
                     found.append({"owner": "supervisor", "pa": int(pa, 16), "va": int(size, 16), "bits": 12, "frames": 1, "rights": "rw"})
+            for pa, va in _ROOT.findall(body):
+                found.append({"owner": "supervisor", "pa": int(pa, 16), "va": int(va, 16), "bits": 12, "frames": 1, "rights": "rw"})
             depth += body.count("{") - body.count("}") if not header else line.count("{") - line.count("}")
             loops = [(loop, scope) for loop, scope in loops if scope != "line" and depth >= scope]
         windows[board] = found

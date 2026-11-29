@@ -2,12 +2,14 @@
 //! runs the chip for Wi-Fi; WMT function control turns its Bluetooth core on,
 //! and HCI then travels in STP channel 0 beside WMT (wmt.rs).
 //!
-//! Open apps reach the controller through two pages shared with the Open
-//! Runtime (runtime/open/hci.rs has the same layout), at 0x0b040000 here:
+//! Open apps reach the controller through two pages shared with the
+//! process that runs the HCI multiplexer: the Bluetooth service on AArch64
+//! (services/bluetooth), the Open Runtime on AArch32 (runtime/open/hci.rs
+//! has the same layout; "the multiplexer" below). At 0x0b040000 here:
 //! word 0 magic "HCI1" (Radio), 1 state, 2 last error (Radio), 3 power
-//! request (Open Runtime: 1 on), 4 bytes queued for the controller in total
-//! (Open Runtime), 5 bytes of them sent (Radio), 6 bytes received in total
-//! (Radio), 7 bytes of them read (Open Runtime), 8 bytes dropped because the
+//! request (the multiplexer: 1 on), 4 bytes queued for the controller in total
+//! (the multiplexer), 5 bytes of them sent (Radio), 6 bytes received in total
+//! (Radio), 7 bytes of them read (the multiplexer), 8 bytes dropped because the
 //! event ring was full, 9-11 STP frames received, sent and rejected, 12-13
 //! the controller's address, 14-15 its Read Local Version reply. The command
 //! ring (H4 packets, type byte first) is bytes 2048-4095 of the first page,
@@ -66,7 +68,7 @@ fn sink(bytes: &[u8]) {
 fn tx_byte(at: u32) -> u8 {
     unsafe { ((TX + (at % TX_SIZE) as usize) as *const u8).read_volatile() }
 }
-/// Sends every complete H4 packet the Open Runtime has queued, one STP frame each.
+/// Sends every complete H4 packet the multiplexer has queued, one STP frame each.
 fn pump() {
     let head = get(4);
     let mut tail = get(5);
@@ -128,7 +130,7 @@ pub fn service() {
 
 /// Reads H4 events from the ring until one answers `opcode`, for up to `ms`.
 /// Returns the return parameters after the status byte. Used only while
-/// Radio starts the controller, before the Open Runtime may use the rings.
+/// Radio starts the controller, before the multiplexer may use the rings.
 fn wait_complete(opcode: u16, ms: u32, out: &mut [u8; 64]) -> Result<usize, u32> {
     use super::radio_io::{expired, now};
     let start = now();
@@ -173,6 +175,8 @@ fn command(opcode: u16, params: &[u8], out: &mut [u8; 64]) -> Result<usize, u32>
     let code = opcode.to_le_bytes();
     p[..4].copy_from_slice(&[1, code[0], code[1], params.len() as u8]);
     p[4..4 + params.len()].copy_from_slice(params);
+    // The watch words (watch.h), slot 31: the command Radio waits for.
+    crate::protocol::watch(crate::protocol::WATCH_RADIO, crate::protocol::WATCH_STEP, 0x1_0000 | u32::from(opcode), 0);
     wmt::send_bt(&p[..4 + params.len()])?;
     wait_complete(opcode, 2000, out)
 }
@@ -201,7 +205,7 @@ fn start() -> Result<(), u32> {
     Ok(())
 }
 /// Turns the Bluetooth core on once WMT has the chip running, resets the
-/// controller and opens the rings to the Open Runtime.
+/// controller and opens the rings to the multiplexer.
 pub fn power_on() {
     for i in 0..16 {
         set(i, 0);
@@ -212,7 +216,7 @@ pub fn power_on() {
     wmt::set_sink(sink);
     match start() {
         Ok(()) => {
-            // The Open Runtime starts reading from here: nothing of the start-up remains.
+            // The multiplexer starts reading from here: nothing of the start-up remains.
             set(7, get(6));
             set(1, ON);
         }

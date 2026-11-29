@@ -11,8 +11,10 @@
 //!
 //! At its first request (BOOT) it cuts the pool into pages: the first
 //! HEAP_PAGES are mapped into the Open Runtime as its heap, the next
-//! MANAGER_HEAP_PAGES are this process's heap, and every other page is
-//! mapped here only, at POOL_VA + index * PAGE. server.rs answers the rest.
+//! MANAGER_HEAP_PAGES are this process's heap, the next FILES_HEAP_PAGES
+//! (AArch64) are mapped into the file bridge (services/files) as its heap,
+//! and every other page is mapped here only, at POOL_VA + index * PAGE.
+//! server.rs answers the rest.
 #[path = "../../runtime/open/vma.rs"]
 pub mod vma;
 #[path = "../../runtime/open/signal.rs"]
@@ -79,7 +81,8 @@ fn cut(k: &mut Kernel) -> Result<Pool, i32> {
     // from the apps' slices: 1 MiB covers the whole pool on either ABI.
     let views = k.object(sys::SLOT_KERNEL, Object::Untyped, 20)?;
     sys::set_view_tables(views);
-    let kept = HEAP_PAGES + sys::MANAGER_HEAP_PAGES;
+    let kept = sys::KEPT_PAGES;
+    let files = HEAP_PAGES + sys::MANAGER_HEAP_PAGES..kept;
     let mut index = 0u32;
     for (u, &bits) in POOL_BITS.iter().enumerate() {
         for _ in 0..1u32 << (bits - sys::PAGE_BITS) {
@@ -88,6 +91,10 @@ fn cut(k: &mut Kernel) -> Result<Pool, i32> {
             let va = page_va(index) as u64;
             if (index as usize) < HEAP_PAGES {
                 sys::map_making_tables(k, views, cap, sys::SLOT_RT_PD, va)?;
+            } else if files.contains(&(index as usize)) && sys::map_making_tables(k, views, cap, sys::SLOT_FILES_PD, va).is_ok() {
+                // The file bridge's heap (services/files), at the same
+                // address there. Without a bridge to map it in, the pages
+                // stay here, unused.
             } else {
                 sys::map_making_tables(k, sys::SLOT_KERNEL, cap, sys::SLOT_PD, va)?;
             }
@@ -145,7 +152,7 @@ pub fn run() -> ! {
                 sealed = true;
                 // The pages apps may map (frames.rs): the pool less the heaps
                 // below and the image above.
-                let lo = (HEAP_PAGES + sys::MANAGER_HEAP_PAGES) as u32;
+                let lo = sys::KEPT_PAGES as u32;
                 procmgr::ledger().limit(lo, lo + s.pool.app_pages as u32);
                 answer(Ok(()))
             }

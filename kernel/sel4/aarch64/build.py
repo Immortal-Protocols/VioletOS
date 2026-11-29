@@ -135,12 +135,15 @@ def prepare(src, base=None):
     parent.update(wifi / "monitor.S", (HERE / "monitor.S").read_bytes())
     includes = src / "include/arch/arm/arch/object/ellis_wifi"
     includes.mkdir(parents=True, exist_ok=True)
-    for name in ("table.h", "invoke.h"):
+    for name in ("table.h", "invoke.h", "power.h"):
         parent.update(includes / name, (BOARD / "wifi" / name).read_bytes())
+    # The power operations (secure-monitor questions, the SPM's system sleep).
+    parent.update(includes / "power_invoke.h", (HERE / "power_invoke.h").read_bytes())
     # The EL0 physical timer for flagged threads only (ellis-timer.patch,
     # ellis_timer.h): CNTKCTL_EL1.EL0PTEN follows the running thread's TCB flag.
     parent.update(src / "include/arch/arm/arch/object/ellis_timer.h", (HERE / "ellis_timer.h").read_bytes())
-    for patch in (HERE / "linux-svc.patch", HERE / "ellis-wifi.patch", HERE / "ellis-timer.patch"):
+    # The remote call that parks a core for a sleep (ellis-park.patch, power_invoke.h).
+    for patch in (HERE / "linux-svc.patch", HERE / "ellis-wifi.patch", HERE / "ellis-timer.patch", HERE / "ellis-park.patch"):
         if subprocess.run(["git", "apply", "--reverse", "--check", patch], cwd=src,
                           stderr=subprocess.DEVNULL, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)}).returncode:
             subprocess.run(["git", "apply", patch], cwd=src, check=True,
@@ -196,10 +199,9 @@ def enforce_configuration(cache_text, archive):
 
 def cores(target):
     """The cores the kernel is built for (KernelMaxNumNodes): the board's
-    (targets/board: QEMU's 4; the handset's 1 until its secondaries reach
-    EL1, targets/moto-g-pure/README.md "SMP"), or VIOLET_CORES. The loader
-    or entry stub starts exactly these: the kernel's boot core waits for
-    every one of them."""
+    (targets/board: QEMU's 4, the handset's 8, both MT6762 clusters), or
+    VIOLET_CORES. The loader or entry stub starts exactly these: the kernel's
+    boot core waits for every one of them."""
     sys.path.insert(0, str(ROOT / "targets/board"))
     import board as boards
     return os.environ.get("VIOLET_CORES") or str(boards.load("xt2163dl" if target == "moto" else "qemu64")["cores"])

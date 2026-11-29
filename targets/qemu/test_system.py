@@ -53,6 +53,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import os
+import socket
 import ssl
 import subprocess
 import sys
@@ -353,6 +354,9 @@ CHECKS = {
         "charden: 400 vforks 1",
         "charden: hidden interpreter ENOENT, missing ENOENT",
         "charden: refused image ENOEXEC, caller lived 1",
+        "charden: fault endpoint receive refused 1",
+        "charden: a forged message for a waiting thread closed the app 1",
+        r"re:charden \(pid \d+\): a message of its own on its fault endpoint, as a thread waiting in a call: closed",
         "charden done",
         r"re:charden \(pid \d+\) exited with status 0",
     ],
@@ -541,7 +545,8 @@ def main():
 # The default (--arch aarch64): the system built for AArch64 (targets/qemu64/stack.py,
 # `make qemu-image`; make test-system, in test-local, not in CI). One boot, checked
 # layer by layer in the order the system comes up: the supervisor creates the
-# services, Storage serves /data, the Open Runtime unpacks /apps and draws on
+# services, Storage serves /data through the file bridge (component 29, which
+# faults once on purpose and is started again alone), the Open Runtime unpacks /apps and draws on
 # the 720 x 1600 screen, and Home, a 64-bit program the Open Runtime loads and
 # serves through its one dispatcher (runtime/arch/enter64.rs), shows. Then
 # Home opens targets/qemu64/test-apps/abi64, which needs the real kernel:
@@ -556,8 +561,20 @@ def main():
 # and a setting kept across a restart, and test_ladybird.py --arch aarch64 the browser.
 AARCH64_LAYERS = [
     ("the process manager (component 27) holds the apps' memory", "[open] memory: the process manager holds the pool"),
+    ("the network bridge (component 28) answers the Open Runtime", "[open] net: the network bridge (component 28) answers (online 3)"),
+    ("a fault in the network bridge restarts it alone: the request it served gets EIO, the next is answered",
+     "[open] net: a fault in the network bridge (probe) restarted it alone: the request got -5, then online 3"),
+    # That the Open Runtime maps no HCI page is read from the sources (tests/integration scenarios/btservice.rs), not probed here.
+    ("the Bluetooth service (component 23) answers the Open Runtime",
+     "[open] bluetooth: the Bluetooth service (component 23) answers (controller off)"),
+    ("a fault in the Bluetooth service restarts it alone: the request it served gets EIO, the next is answered",
+     "[open] bluetooth: a fault in the Bluetooth service (probe) restarted it alone: the request got -5, then answered"),
     ("Storage serves /data to the Open Runtime", "[open] /data: "),
     ("/data's metadata gets its integrity record (services/storage/violetfs/seal.rs)", "[open] /data: integrity record made"),
+    ("the file bridge (component 29) answers the Open Runtime, and Runtime refuses it Storage's lane and private files",
+     "[open] files: the file bridge (component 29) answers (start 1); Runtime refuses this process Storage's lane (1) and files (1)"),
+    ("a fault in the file bridge restarts it alone: the request it served gets EIO, /data is read into it again",
+     "[open] files: a fault in the file bridge (probe) restarted it alone: the request got -5, then 1 restart, /data kept true"),
     ("the Open Runtime reads the installed apps", "[open] installed apps: "),
     ("the policy reads the app manifests", "[open] policy: "),
     ("the Open Runtime unpacks /apps", "[open] ready: "),
@@ -579,6 +596,11 @@ AARCH64_ABI = [
     "abi64: a thread spinning in user code took its signal true",
     "abi64: fork while another thread writes: 5 of 5 children saw one instant",
     "re:abi64: another app's fsync took \\d+ ms, this app's slowest call \\d+ ms meanwhile: answered beside it true",
+    "abi64: fault endpoint receive refused true",
+    r"re:abi64 \(pid \d+\): fault 1 at pc",
+    "abi64: a forged message for a waiting thread closed the app true",
+    "abi64: a TCP echo through the network bridge true",
+    "a message of its own on its fault endpoint, as a thread waiting in a call: closed",
     "abi64 done",
 ]
 # targets/qemu64/test-apps/c64, a 64-bit C program, opened twice: fork
@@ -653,6 +675,10 @@ if polling != (os.environ["AARCH64_USER_TIMER"] == "0"):
     fail("the Open Runtime's timer is not what differences.json says (user timer %s, polling %s)" % (os.environ["AARCH64_USER_TIMER"], polling))
 until("the Sentinel answers", lambda: "[open] shield: mode enforce" in everything(), 30)
 print("AArch64 layer: the Sentinel answers (Violet Shield): ok", file=sys.stderr)
+# Once /data is open, at the Open Runtime's next tick of it (a quarter second apart).
+until("the Bluetooth service has Storage's sealing key for its bond store",
+      lambda: "[open] bluetooth: no bond store yet; it is sealed with Storage's key" in everything(), 10)
+print("AArch64 layer: the Bluetooth service seals its bond store with the key Storage derives from the root key (a page the Open Runtime does not map): ok", file=sys.stderr)
 time.sleep(1)
 start = len(everything())
 open_icon("abi64")
@@ -663,6 +689,8 @@ for line in ABI:
         fail(f"abi64 did not print {line!r}")
 for found in re.finditer(r"abi64: (a thread spinning|fork while|another app's fsync).*", out):
     print(f"AArch64 SMP: {found.group(0)}", file=sys.stderr)
+for found in re.finditer(r".*(fault endpoint|a forged message|fault 1 at pc|network bridge|the echo failed).*", out):
+    print(f"AArch64 fault endpoint: {found.group(0).strip()}", file=sys.stderr)
 until("abi64 exits", lambda: "exited with status 0" in everything()[start:], 15)
 print("AArch64 layer: signals (handler, siginfo, a fault's handler) and posix_spawn in a 64-bit program: ok", file=sys.stderr)
 layouts = []
@@ -898,8 +926,31 @@ def aarch64_layers():
         viewer = Path(tmp) / "input.py"
         viewer.write_text(home_grid.viewer(AARCH64_SCRIPT, cpio))
         viewer.chmod(0o755)
-        if run.main(str(viewer)) != 0:
-            fail("the AArch64 system test failed (above)")
+        # abi64's echo through the network bridge: the relay dials this for its name.
+        echo = socket.socket()
+        echo.bind(("127.0.0.1", 0))
+        echo.listen(4)
+        def serve_echo():
+            while True:
+                try:
+                    c, _ = echo.accept()
+                except OSError:
+                    return
+                with c:
+                    c.settimeout(10)
+                    try:
+                        while data := c.recv(4096):
+                            c.sendall(data)
+                    except OSError:
+                        pass
+        threading.Thread(target=serve_echo, daemon=True).start()
+        os.environ["VIOLET_NET_HOSTS"] = json.dumps({"bridge-echo.test": f"127.0.0.1:{echo.getsockname()[1]}"})
+        try:
+            if run.main(str(viewer)) != 0:
+                fail("the AArch64 system test failed (above)")
+        finally:
+            echo.close()
+            os.environ.pop("VIOLET_NET_HOSTS", None)
         encrypted_at_rest(image / "stopwatch.disk")
     print("AArch64 system checked: verified boot (a changed kernel or root task and an old version refused), kernel, "
           "supervisor and services, /data, the Open Runtime with its policy and "

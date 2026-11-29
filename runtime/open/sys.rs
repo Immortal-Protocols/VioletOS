@@ -10,7 +10,7 @@ extern "C" {
     fn open_pt_map(pt: u32, pd: u32, va: usize) -> i32;
     fn open_asid_assign(pool: u32, pd: u32) -> i32;
     fn open_cnode_copy(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32) -> i32;
-    fn open_cnode_mint(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32, badge: u32) -> i32;
+    fn open_cnode_mint(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32, rights: u32, badge: u32) -> i32;
     fn open_cnode_delete(root: u32, slot: u32, bits: u32) -> i32;
     fn open_cnode_revoke(root: u32, slot: u32, bits: u32) -> i32;
     fn open_save_caller(root: u32, slot: u32, bits: u32) -> i32;
@@ -172,11 +172,19 @@ pub const SLOT_FAULT_EP: u32 = 8;
 mod pages;
 pub use pages::*;
 
-/// Virtual memory map of the Open Runtime itself. FRAMEBUFFER is its screen
-/// surface (720 x 1600, then a page): ordinary memory Display reads and
-/// composes into scanout, which this process does not map.
+/// Virtual memory map of the Open Runtime itself. FRAMEBUFFER and
+/// FRAMEBUFFER1 are its two screen surfaces (720 x 1600, then a page, each;
+/// flip.rs): ordinary memory Display reads, copying it into scanout or
+/// showing it as the display engine's layer. This process does not map
+/// scanout.
 pub const FRAMEBUFFER: usize = 0x0800_0000;
+pub const FRAMEBUFFER1: usize = 0x0880_0000;
 pub const LOG_PAGE: usize = 0x0900_0000;
+/// The 64 KiB window shared with Storage (data.rs): AArch32 only. On
+/// AArch64 the file bridge (services/files) maps it, not this process, and
+/// its own window with this process is FILES_WINDOW (datalink.rs).
+pub const STORAGE_WINDOW: usize = 0x0913_0000;
+pub const FILES_WINDOW: usize = 0x091b_0000;
 pub const INITFS: usize = 0x1000_0000;
 pub const INITFS_BYTES: usize = 0x0600_0000;
 pub const POOL_VA: usize = 0x2000_0000;
@@ -249,8 +257,8 @@ pub fn copy(dest: u32, src: u32) -> Result<(), i32> {
     check(unsafe { open_cnode_copy(SLOT_CNODE, dest, CNODE_BITS, SLOT_CNODE, src, CNODE_BITS) })
 }
 /// Copy into another CNode (an app's), at `slot` of `bits` depth.
-pub fn mint_into(cnode: u32, slot: u32, bits: u32, src: u32, badge: u32) -> Result<(), i32> {
-    check(unsafe { open_cnode_mint(cnode, slot, bits, SLOT_CNODE, src, CNODE_BITS, badge) })
+pub fn mint_into(cnode: u32, slot: u32, bits: u32, src: u32, badge: u32, rights: u32) -> Result<(), i32> {
+    check(unsafe { open_cnode_mint(cnode, slot, bits, SLOT_CNODE, src, CNODE_BITS, rights, badge) })
 }
 pub fn delete(slot: u32) {
     unsafe { open_cnode_delete(SLOT_CNODE, slot, CNODE_BITS) };
