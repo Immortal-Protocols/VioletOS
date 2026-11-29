@@ -11,6 +11,9 @@ mod vfs;
 mod vfsproto;
 #[path = "violetfs/mod.rs"]
 mod violetfs;
+// Encryption at rest: the volume and the installed apps (docs/encryption-at-rest.md).
+#[path = "crypt/mod.rs"]
+mod crypt;
 #[path = "volume.rs"]
 mod volume;
 use crate::protocol::*;
@@ -173,6 +176,8 @@ const MARK_SLOT: u32 = 0x4f54_414b;
 
 /// The 64 KiB window shared with the Open Runtime for the app extent.
 const APP_WINDOW: *mut u8 = 0x0d30_0000 as *mut u8;
+/// The page shared with Display for the passcode's requests (supervisor.c).
+const KEY_WINDOW: *mut u8 = 0x0d32_0000 as *mut u8;
 const APP_WINDOW_SECTORS: usize = 128;
 
 /// /data: the filesystem server (vfs.rs) on the volume mount.rs places.
@@ -186,40 +191,47 @@ fn data() -> &'static mut mount::Mount {
 }
 
 /// Read or write `count` sectors of the installed apps' extent at `first`
-/// through the shared window. A count of 0 asks the size (read) or flushes (write).
+/// through the shared window, under the volume key (mount.rs `apps`). A
+/// count of 0 asks the size (read) or flushes (write).
 fn apps(d: &mut Disk, write: bool, first: usize, count: usize) -> Message {
-    if count == 0 {
-        return if !write {
-            Message::result(d.app_sectors() as u32)
-        } else if d.flush().is_ok() {
-            Message::result(0)
-        } else {
-            Message::error(OFFLINE)
-        };
+    let window = unsafe { core::slice::from_raw_parts_mut(APP_WINDOW, APP_WINDOW_SECTORS * 512) };
+    match data().apps(d, write, first, count, window) {
+        Ok(n) => Message::result(n),
+        Err(mount::AppsError::Denied) => Message::error(DENIED),
+        Err(mount::AppsError::Offline) => Message::error(OFFLINE),
     }
-    if count > APP_WINDOW_SECTORS || first.checked_add(count).map_or(true, |end| end > d.app_sectors()) {
-        return Message::error(DENIED);
+}
+
+/// Seconds since boot, from the generic timer (the passcode's back-off).
+fn seconds() -> u64 {
+    let (count, freq): (u64, u64);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("isb; mrs {0}, cntvct_el0", out(reg) count);
+        core::arch::asm!("mrs {0}, cntfrq_el0", out(reg) freq);
     }
-    for k in 0..count {
-        let at = unsafe { APP_WINDOW.add(k * 512) };
-        let ok = if write {
-            let mut s = [0u8; 512];
-            unsafe { core::ptr::copy_nonoverlapping(at, s.as_mut_ptr(), 512) };
-            d.app_write(first + k, &mut s).is_ok()
-        } else {
-            match d.app_read(first + k) {
-                Ok(s) => {
-                    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), at, 512) };
-                    true
-                }
-                Err(()) => false,
-            }
-        };
-        if !ok {
-            return Message::error(OFFLINE);
-        }
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        let (lo, hi, f): (u32, u32, u32);
+        core::arch::asm!("isb; mrrc p15, 1, {0}, {1}, c14", out(reg) lo, out(reg) hi);
+        core::arch::asm!("mrc p15, 0, {0}, c14, c0, 0", out(reg) f);
+        count = (hi as u64) << 32 | lo as u64;
+        freq = f as u64;
     }
-    Message::result(count as u32)
+    count / freq.max(1)
+}
+
+/// The device root key. QEMU: the provisioning blob's page (tools/root_key.py,
+/// tools/run.py), mapped read-only into Storage alone. The handset: kept on
+/// the eMMC itself (mount.rs `disk_root`), which no hardware binds.
+fn root() -> mount::Root {
+    #[cfg(disk_root_key)]
+    return mount::Root::OnDisk;
+    #[cfg(not(disk_root_key))]
+    match unsafe { crypt::provision::from_page(crypt::provision::QEMU_PAGE) } {
+        Some(k) => mount::Root::Given(k),
+        None => mount::Root::Missing,
+    }
 }
 
 #[no_mangle]
@@ -243,6 +255,7 @@ pub extern "C" fn storage_task() {
     // does not turn into "no disk, nothing kept" for /data (see below).
     let had_disk = disk.is_some();
     if let Some(device) = disk.as_mut() {
+        data().set_root(root());
         let wrong = data().open(device);
         if !wrong.is_empty() && diagnostic.is_empty() {
             diagnostic = wrong;
@@ -332,14 +345,33 @@ pub extern "C" fn storage_task() {
             (if bank != 0 { Message::result(bank) } else { Message::error(OFFLINE) }).reply();
             continue;
         }
-        // /data, by path (vfsproto.rs): the Open Runtime's requests only.
+        // The passcode's requests to the key block, from the trusted UI in
+        // Display (system/compositor/server.rs), in the page only the two
+        // share; nothing else (mount.rs `may`).
+        if badge == DISPLAY_COMPONENT && (STORAGE_APPS..STORAGE_APPS + 2).contains(&m.op) {
+            let window = unsafe { core::slice::from_raw_parts_mut(KEY_WINDOW, 4096) };
+            let response = match disk.as_mut() {
+                _ if m.op != STORAGE_APPS + 1 || m.value != vfsproto::VFS => Message::error(DENIED),
+                // Only the key block's requests (mount.rs `may`, judged as served).
+                Some(d) => {
+                    if data().serve(d, window, m.arg as usize, seconds(), mount::Caller::Display) { Message::result(0) } else { Message::error(DENIED) }
+                }
+                None if had_disk => Message::error(INVALID),
+                None => Message::error(OFFLINE),
+            };
+            response.reply();
+            continue;
+        }
+        // /data, by path (vfsproto.rs): the Open Runtime's requests only,
+        // and of the key block's only the boot's open with no passcode.
         if (STORAGE_APPS..STORAGE_APPS + 2).contains(&m.op) && m.value & vfsproto::VFS != 0 {
+            let window = unsafe { core::slice::from_raw_parts_mut(APP_WINDOW, vfsproto::WINDOW) };
             let response = match disk.as_mut() {
                 _ if badge != 3 || m.op != STORAGE_APPS + 1 || m.value != vfsproto::VFS => Message::error(DENIED),
+                // Not the passcode's requests (mount.rs `may`, judged on the
+                // one decode it serves: this window is the Open Runtime's too).
                 Some(d) => {
-                    let window = unsafe { core::slice::from_raw_parts_mut(APP_WINDOW, vfsproto::WINDOW) };
-                    data().serve(d, window, m.arg as usize);
-                    Message::result(0)
+                    if data().serve(d, window, m.arg as usize, seconds(), mount::Caller::Runtime) { Message::result(0) } else { Message::error(DENIED) }
                 }
                 // OFFLINE says there never was a disk (nothing was kept); a
                 // disk that was there and is lost now is a failure (EIO).
@@ -351,7 +383,7 @@ pub extern "C" fn storage_task() {
         }
         if m.op == STORAGE_DIAGNOSTIC && badge == 3 {
             let mut r = Message::result(0);
-            r.put_text(diagnostic);
+            r.put_text(if diagnostic.is_empty() { data().diag() } else { diagnostic });
             r.reply();
             continue;
         }

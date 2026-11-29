@@ -10,8 +10,42 @@ mod blit;
 mod display;
 #[path = "../gate.rs"]
 mod gate;
+#[path = "../planes.rs"]
+mod planes;
 #[path = "../scene.rs"]
 mod scene;
+#[path = "../trusted.rs"]
+mod trusted;
+#[path = "../ui.rs"]
+mod ui;
+#[path = "../server.rs"]
+mod server;
+#[path = "../../../runtime/protocol.rs"]
+mod protocol;
+/// Display's requests (server.rs) over a fake board.
+#[path = "server.rs"]
+mod server_tests;
+
+// protocol.rs's IPC and clock, which nothing here calls.
+#[no_mangle]
+extern "C" fn ipc_call(_slot: u32, _m: &mut protocol::Message) {}
+#[no_mangle]
+extern "C" fn ipc_receive(_slot: u32, _m: &mut protocol::Message) -> u32 {
+    0
+}
+#[no_mangle]
+extern "C" fn ipc_reply(_m: &mut protocol::Message) {}
+#[no_mangle]
+extern "C" fn ticks() -> u32 {
+    0
+}
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+static ticks_per_ms: u32 = 1000;
+#[no_mangle]
+extern "C" fn delay_ms(_ms: u32) {}
+#[no_mangle]
+extern "C" fn hold_cpu(_on: u32) {}
 
 use display::{Compositor, Hardware, CLASSIC_H, CLASSIC_W, PIXELS, STATS_AT, TAIL_WORDS};
 use scene::*;
@@ -21,6 +55,12 @@ use scene::*;
 struct Fake {
     screen: Vec<u32>,
     surfaces: Vec<Vec<u32>>,
+    /// The Open Runtime's surface.
+    open: Vec<u32>,
+    /// Rows cleaned to memory.
+    cleaned: Vec<(u32, u32)>,
+    /// The Open Runtime's rows copied (true) and cleaned (false), in order.
+    log: Vec<(bool, u32, u32)>,
     clock: u32,
     step: u32,
     rows_read: usize,
@@ -32,7 +72,7 @@ impl Fake {
         let surfaces = (0..16)
             .map(|_| (0..CLASSIC_W * CLASSIC_H).map(|_| next(&mut seed)).collect())
             .collect();
-        Fake { screen: vec![0xdead_0000; PIXELS + TAIL_WORDS], surfaces, clock: 0, step: 500, rows_read: 0 }
+        Fake { screen: vec![0xdead_0000; PIXELS + TAIL_WORDS], surfaces, open: vec![0; PIXELS], cleaned: Vec::new(), log: Vec::new(), clock: 0, step: 500, rows_read: 0 }
     }
     fn tail(&self) -> &[u32] {
         &self.screen[PIXELS..]
@@ -54,6 +94,27 @@ impl Hardware for Fake {
     fn ticks_per_ms(&mut self) -> u32 {
         1000
     }
+    fn open_rows(&mut self, r: Rect) {
+        self.log.push((true, r.y0, r.y1));
+        for y in r.y0..r.y1 {
+            let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
+            self.screen[a..b].copy_from_slice(&self.open[a..b]);
+        }
+    }
+    fn clean(&mut self, y0: u32, y1: u32) {
+        self.cleaned.push((y0, y1));
+        self.log.push((false, y0, y1));
+    }
+}
+
+/// The Open Runtime's surface is `surface` and it names `r` of it.
+fn present(c: &mut Compositor, hw: &mut Fake, client: u32, surface: &[u32], r: Rect) -> Result<Rect, Refusal> {
+    hw.open.copy_from_slice(surface);
+    c.present_open(hw, client, r)
+}
+fn compose(c: &mut Compositor, hw: &mut Fake, surface: &[u32]) {
+    hw.open.copy_from_slice(surface);
+    c.compose_open(hw);
 }
 
 fn next(seed: &mut u32) -> u32 {
@@ -240,7 +301,7 @@ fn no_submission_changes_a_band_row() {
         let x0 = next(&mut seed) % W;
         let y0 = next(&mut seed) % 120; // often inside or across the band
         let r = Rect::new(x0, y0, x0 + 1 + next(&mut seed) % (W - x0), y0 + 1 + next(&mut seed) % 200);
-        match c.present_surface(&mut hw, 9, &surface, r) {
+        match present(&mut c, &mut hw, 9, &surface, r) {
             Ok(shown) => {
                 assert!(shown.y0 >= BAND && shown == r.intersect(&Rect::new(0, BAND, W, H)));
                 for y in shown.y0..shown.y1 {
@@ -275,24 +336,24 @@ fn nothing_is_shown_from_a_client_while_system_ui_covers_the_screen() {
     c.scene.set_band(32);
     c.scene.set_front(9, 1, 1).unwrap();
     let surface = full_surface(&mut seed);
-    c.compose_surface(&mut hw, &surface);
+    compose(&mut c, &mut hw, &surface);
     assert!(hw.screen[(32 * W) as usize..PIXELS] == surface[(32 * W) as usize..]);
 
     // A prompt comes up: the system may draw anywhere, the client nowhere.
     c.scene.set_cover(true);
-    c.compose_surface(&mut hw, &surface);
+    compose(&mut c, &mut hw, &surface);
     assert_eq!(c.system_fill(&mut hw, Rect::new(40, 500, 680, 1100), 0xff22_2222), Rect::new(40, 500, 680, 1100));
     let covered = hw.screen[..PIXELS].to_vec();
     let other = full_surface(&mut seed);
-    assert_eq!(c.present_surface(&mut hw, 9, &other, SCREEN), Err(Refusal::Covered));
-    assert_eq!(c.present_surface(&mut hw, 9, &other, Rect::new(100, 600, 200, 700)), Err(Refusal::Covered));
-    c.compose_surface(&mut hw, &other);
+    assert_eq!(present(&mut c, &mut hw, 9, &other, SCREEN), Err(Refusal::Covered));
+    assert_eq!(present(&mut c, &mut hw, 9, &other, Rect::new(100, 600, 200, 700)), Err(Refusal::Covered));
+    compose(&mut c, &mut hw, &other);
     assert!(hw.screen[..PIXELS] == covered[..], "a client drew over system UI");
 
     // It goes: the client's rows are damaged and drawn again from its surface.
     c.scene.set_cover(false);
     assert!(!c.scene.damage.is_empty());
-    c.compose_surface(&mut hw, &other);
+    compose(&mut c, &mut hw, &other);
     assert!(hw.screen[(32 * W) as usize..PIXELS] == other[(32 * W) as usize..]);
     // Uncovered, the system has only its band again.
     assert_eq!(c.system_fill(&mut hw, Rect::new(40, 500, 680, 1100), 0xff22_2222), Rect::default());
@@ -308,29 +369,54 @@ fn only_the_client_in_front_is_shown() {
     let surface = full_surface(&mut seed);
     let before = hw.screen.clone();
     // No one is in front; then client 9 is, and client 3 is not.
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, SCREEN), Err(Refusal::NotFront));
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, SCREEN), Err(Refusal::NotFront));
     c.scene.set_front(9, 1, 1).unwrap();
     c.scene.damage.take();
-    assert_eq!(c.present_surface(&mut hw, 3, &surface, SCREEN), Err(Refusal::NotFront));
-    assert_eq!(c.present_surface(&mut hw, 0, &surface, SCREEN), Err(Refusal::NotFront));
+    assert_eq!(present(&mut c, &mut hw, 3, &surface, SCREEN), Err(Refusal::NotFront));
+    assert_eq!(present(&mut c, &mut hw, 0, &surface, SCREEN), Err(Refusal::NotFront));
     assert!(hw.screen == before);
-    // A rectangle outside its surface, or a surface too short to read, is refused whole.
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, Rect::new(0, 0, 721, 10)), Err(Refusal::Invalid));
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, Rect::new(0, 1590, 10, 1601)), Err(Refusal::Invalid));
-    assert_eq!(c.present_surface(&mut hw, 9, &surface[..PIXELS - 1], SCREEN), Err(Refusal::Invalid));
+    // A rectangle outside its surface is refused whole.
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, Rect::new(0, 0, 721, 10)), Err(Refusal::Invalid));
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, Rect::new(0, 1590, 10, 1601)), Err(Refusal::Invalid));
     assert!(hw.screen == before);
-    assert!(c.present_surface(&mut hw, 9, &surface, SCREEN).is_ok());
+    assert!(present(&mut c, &mut hw, 9, &surface, SCREEN).is_ok());
     // A scale of nothing, or beyond MAX_SCALE, is no surface.
     assert_eq!(c.scene.set_front(4, 0, 4), Err(Refusal::Invalid));
     assert_eq!(c.scene.set_front(4, 3, 9), Err(Refusal::Invalid));
     // Coordinates chosen to overflow the bounds arithmetic are refused too.
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, Rect::new(0, 0, u32::MAX, 10)), Err(Refusal::Invalid));
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, Rect::new(0, 0, 10, 0x8000_0001)), Err(Refusal::Invalid));
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, Rect::new(0, 0, u32::MAX, 10)), Err(Refusal::Invalid));
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, Rect::new(0, 0, 10, 0x8000_0001)), Err(Refusal::Invalid));
     assert_eq!(c.scene.front(), 9);
     // With the screen off nothing is shown either.
     c.scene.set_power(false);
-    assert_eq!(c.present_surface(&mut hw, 9, &surface, SCREEN), Err(Refusal::Off));
+    assert_eq!(present(&mut c, &mut hw, 9, &surface, SCREEN), Err(Refusal::Off));
     assert!(c.scene.client_region().is_empty());
+}
+
+#[test]
+fn the_open_runtimes_rows_reach_memory_band_by_band() {
+    // The Open Runtime checked the beam just before it asked
+    // (runtime/open/scanout.rs): each band of rows is cleaned to memory as
+    // soon as it is copied, top down, so the copy stays ahead of the panel.
+    let mut seed = 11u32;
+    let mut hw = Fake::new();
+    let mut c = Compositor::new();
+    let surface = full_surface(&mut seed);
+    c.scene.set_front(9, 1, 1).unwrap();
+    c.scene.damage.take();
+    present(&mut c, &mut hw, 9, &surface, Rect::new(40, 500, 680, 1337)).unwrap();
+    let mut want = Vec::new();
+    let mut y = 500;
+    while y < 1337 {
+        let end = (y + crate::display::OPEN_BAND).min(1337);
+        want.push((true, y, end));
+        want.push((false, y, end));
+        y = end;
+    }
+    assert_eq!(hw.log, want);
+    assert!(hw.screen[(500 * W + 40) as usize..(500 * W + 680) as usize] == surface[(500 * W + 40) as usize..(500 * W + 680) as usize]);
+    // Nothing is cleaned twice (`finish` does not clean the rows again).
+    assert_eq!(hw.cleaned.iter().map(|(a, b)| b - a).sum::<u32>(), 1337 - 500);
 }
 
 // ---- touches ----
@@ -516,5 +602,124 @@ fn locked_nothing_else_comes_to_the_front_or_changes_the_system() {
     for key in [PRESENT, VOLUME, PLAYBACK, MICROPHONE, INSTALL, REMOVE, RELAY] {
         assert!(locked_refuses(EXECUTE, key, false), "key {key}");
         assert!(!locked_refuses(EXECUTE, key, true), "key {key}");
+    }
+}
+
+#[test]
+fn the_hardware_layer_is_allowed_only_on_the_clients_rows_while_nothing_covers_them() {
+    use planes::open_layer_rows;
+    let mut s = Scene::new();
+    assert_eq!(open_layer_rows(&s, 7), None, "no one in front");
+    s.set_front(7, 1, 1).unwrap();
+    s.set_band(32);
+    assert_eq!(open_layer_rows(&s, 7), Some(Rect::new(0, 32, W, H)));
+    assert_eq!(open_layer_rows(&s, 0), None);
+    assert_eq!(open_layer_rows(&s, 8), None, "another client's layer");
+    s.set_cover(true);
+    assert_eq!(open_layer_rows(&s, 7), None, "under system UI");
+    s.set_cover(false);
+    s.set_power(false);
+    assert_eq!(open_layer_rows(&s, 7), None, "screen off");
+    s.set_power(true);
+    s.set_front(7, 3, 4).unwrap();
+    assert_eq!(open_layer_rows(&s, 7), None, "a scaled client is copied");
+    s.set_front(7, 1, 1).unwrap();
+    s.set_band(H);
+    assert_eq!(open_layer_rows(&s, 7), None, "no rows of its own");
+}
+
+/// DISP_OVL0 as the bootloader leaves it on the handset (read back over
+/// USB, `moto-package display-status`, November 28, 2026): layer 0 showing
+/// scanout, layer 1 on (the bootloader's own buffer, transparent), 2 and 3 off.
+fn bootloader_engine() -> planes::Engine {
+    planes::Engine {
+        en: 1,
+        roi: 1600 << 16 | 720,
+        src_con: 0b0011,
+        con0: 0x0000_21ff,
+        srckey0: 0,
+        size0: 1600 << 16 | 720,
+        offset0: 0,
+        pitch0: 2880,
+        rdma0: 0x006d_0001,
+        gmc0: 0x03ff_03ff,
+        fifo0: 0x00c0_0000,
+        addr: [0x7945_0000, 0x798c_e000, 0, 0],
+    }
+}
+
+#[test]
+fn a_layer_an_earlier_display_left_on_over_the_surface_is_turned_off_at_start() {
+    use planes::ovl;
+    let (pa, bytes) = (0xc600_0000, 720 * 1600 * 4 + 4096);
+    // As the bootloader leaves it: nothing to turn off, layer 3 is free.
+    let e = bootloader_engine();
+    assert_eq!(e.left_on(pa, bytes), 0);
+    let (same, writes) = e.reclaim(pa, bytes);
+    assert_eq!((same, writes.len), (e, 0));
+    // After a restart of every process: layer 3 still shows the surface
+    // (as read on the phone with the layer on), and would sit over the new
+    // Display's lock screen. It goes, and is the one chosen again.
+    let restarted = planes::Engine { src_con: 0b1011, addr: [0x7945_0000, 0x798c_e000, 0, 0xc601_6800], ..e };
+    assert_eq!(restarted.left_on(pa, bytes), 0b1000);
+    let (after, writes) = restarted.reclaim(pa, bytes);
+    let w: Vec<_> = writes.iter().copied().collect();
+    assert_eq!(w, vec![(ovl::SRC_CON, 0b0011), (ovl::rdma_ctrl(3), 0)], "SRC_CON first, the bootloader's layers kept");
+    assert_eq!(after.free_layer(0x7945_0000, 720, 1600), Some(3));
+    // Any layer on over the surface, the last byte included; never layer 0,
+    // never the bootloader's own buffer or memory past the surface.
+    let both = planes::Engine { src_con: 0b1111, addr: [pa, 0x798c_e000, pa + bytes - 4, pa], ..e };
+    assert_eq!(both.left_on(pa, bytes), 0b1100);
+    assert_eq!(both.reclaim(pa, bytes).0.src_con, 0b0011);
+    let elsewhere = planes::Engine { src_con: 0b1111, addr: [0x7945_0000, 0x798c_e000, pa + bytes, pa - 4], ..e };
+    assert_eq!(elsewhere.left_on(pa, bytes), 0);
+    // A layer off is left alone, wherever its address points.
+    assert_eq!(planes::Engine { addr: [0x7945_0000, 0x798c_e000, pa, pa], ..e }.left_on(pa, bytes), 0);
+}
+
+#[test]
+fn the_layer_for_the_open_runtime_is_the_highest_free_one_and_never_layer_0() {
+    use planes::ovl;
+    let e = bootloader_engine();
+    assert_eq!(e.free_layer(0x7945_0000, 720, 1600), Some(3));
+    assert_eq!(planes::Engine { src_con: 0b1011, ..e }.free_layer(0x7945_0000, 720, 1600), Some(2));
+    assert_eq!(planes::Engine { src_con: 0b1111, ..e }.free_layer(0x7945_0000, 720, 1600), None);
+    // Anything unexpected: no layer, the copy as before.
+    for bad in [
+        planes::Engine { addr: [0x7946_0000, 0x798c_e000, 0, 0], ..e },
+        planes::Engine { en: 0, ..e },
+        planes::Engine { roi: 1280 << 16 | 720, ..e },
+        planes::Engine { pitch0: 2944, ..e },
+        planes::Engine { offset0: 4, ..e },
+        planes::Engine { rdma0: 0, ..e },
+    ] {
+        assert_eq!(bad.free_layer(0x7945_0000, 720, 1600), None, "{bad:?}");
+    }
+    // On: layer 3 reads the surface from the band's end, opaque, in layer 0's format.
+    let rows = Rect::new(0, 32, 720, 1600);
+    let on = e.program(3, Some(rows), 0xc600_0000, e.src_con);
+    let w: Vec<_> = on.iter().copied().collect();
+    assert!(w.contains(&(ovl::addr(3), 0xc600_0000 + 32 * 2880)));
+    assert!(w.contains(&(ovl::src_size(3), 1568 << 16 | 720)));
+    assert!(w.contains(&(ovl::offset(3), 32 << 16)));
+    assert!(w.contains(&(ovl::pitch(3), 2880)));
+    assert!(w.contains(&(ovl::con(3), 0x20ff)), "not layer 0's format, or blended");
+    assert!(w.contains(&(ovl::rdma_fifo(3), 0x00c0_0000)) && w.contains(&(ovl::rdma_ctrl(3), 0x006d_0001)));
+    assert_eq!(*w.last().unwrap(), (ovl::SRC_CON, 0b1011), "enabled last, the other layers kept");
+    let aen = planes::Engine { con0: 0x2000 | ovl::CON_AEN | 0xff, ..e }.program(3, Some(rows), 0xc600_0000, e.src_con);
+    assert!(aen.iter().any(|&(r, v)| r == ovl::con(3) && v & ovl::CON_AEN == 0), "the layer must be opaque");
+    // Off: disabled first, the other layers kept.
+    let off: Vec<_> = e.program(3, None, 0, 0b1011).iter().copied().collect();
+    assert_eq!(off, vec![(ovl::SRC_CON, 0b0011), (ovl::rdma_ctrl(3), 0)]);
+    // Layer 0 (scanout) and layers past the fourth are never written.
+    for n in [0, 4] {
+        assert_eq!(e.program(n, Some(rows), 0xc600_0000, e.src_con).len, 0);
+        assert_eq!(e.program(n, None, 0, e.src_con).len, 0);
+    }
+    for n in 1..4 {
+        let regs: Vec<_> = e.program(n, Some(rows), 0xc600_0000, e.src_con).iter().map(|&(r, _)| r).collect();
+        for r in regs {
+            assert!(r == ovl::SRC_CON || !(r == ovl::con(0) || r == ovl::addr(0) || r == ovl::pitch(0) || r == ovl::rdma_ctrl(0) || r == ovl::src_size(0) || r == ovl::offset(0)));
+        }
     }
 }

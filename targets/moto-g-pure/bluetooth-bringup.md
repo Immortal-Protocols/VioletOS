@@ -51,6 +51,15 @@ Bluetooth is part of the MT6765 connectivity subsystem that Radio already starts
   - It subscribed and announced itself, and the two phones exchanged signed public messages both ways.
   - The Mac test peer ([tools/bitchat-peer](../../tools/bitchat-peer/main.swift)) checked the phone's announce with CryptoKit and found 80–120 ms of clock skew. The iPhone negotiated a 517-byte ATT MTU.
 
+## The host on top (November 28, 2026)
+
+The system's Bluetooth host ([services/bluetooth](../../services/bluetooth/README.md)) now runs on this controller, in the Open Runtime as a client of the HCI multiplexer. What the phone showed, AArch64 image:
+
+- `bluetooth: host ready 00:00:46:76:63:01/p acl=251 br/edr=supported bonds=0`: LE Read Buffer Size gives 251-byte ACL, and the LMP features (`bf3e8dfedbff5b87`) say BR/EDR is supported.
+- Connections the phone makes often end at once with 0x3e ("failed to be established": nothing heard from the peer) and hold on the next attempt; the host tries twice more by itself. One link also ended with a supervision timeout (0x08). Wi-Fi was joined throughout; whether coexistence causes it has not been measured.
+- GATT both ways and LE Secure Connections pairing with a Mac (the Mac as central; the user confirmed on Display's prompt and on the Mac), encryption with the stored LTK after a restart, and bitchat beside it (the services README lists what was checked).
+- A BR/EDR inquiry from VioletOS ran and found a device: the BR/EDR baseband works as Radio sets the chip up. The multiplexer and the host carry no BR/EDR links yet.
+
 ## Sources
 
 - MediaTek's connectivity driver as released for the MT6765: `modules/connectivity/common/common_main/` in `realme-kernel-opensource/realmeC12_realmeC15_AndroidR-kernel-source`. The relevant files are `core/wmt_ic_soc.c`, `core/wmt_func.c` and `platform/mt6765.c`.

@@ -169,6 +169,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         "camera": repo / "services/camera/process.rs",
         "open": repo / "runtime/open/mod.rs",
         "sentinel": repo / "system/sentinel/process.rs",
+        "procmgr": repo / "system/procmgr/process.rs",
     }
     board = repo / "targets" / ("moto-g-pure" if target == "moto" else "qemu")
     if target == "moto":
@@ -277,7 +278,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             body = "storage::storage_task()"
         crate = dest / (name + ".rs")
         # The Open Runtime keeps its tables on a heap.
-        prelude = "extern crate alloc;\n" if name in ("open", "sentinel") else ""
+        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr") else ""
         crate.write_text(
             "#![no_std]\n#![allow(dead_code)]\n" + prelude
             + "".join(
@@ -297,14 +298,28 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "--target=" + violet_arch.rust_target(),
                 "-Cpanic=abort",
                 # The Open Runtime (with the Sentinel) is optimised for size; its window is 0x80000 bytes.
-                "-Copt-level=z" if name in ("open", "sentinel") else "-Copt-level=s",
+                "-Copt-level=z" if name in ("open", "sentinel", "procmgr") else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
-                *(["-Clto=fat"] if name in ("open", "sentinel") else []),
+                *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr") else []),
+                # The Open Runtime's CSpace is its own small one (pages.rs
+                # RUNTIME_CNODE_BITS); the process manager's holds the pool.
+                *(["--cfg", "open_runtime"] if name == "open" else []),
+                # On AArch32 the Open Runtime, the process manager, the
+                # Sentinel and Runtime are Thumb-2 (a quarter smaller): the
+                # 32-bit handset's catalog has to hold the process manager
+                # within its 1.25 MiB beside everything it held before.
+                *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
-                *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher") else []),
+                *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr") else []),
+                # Experiment, handset only, never in a release: Display shows the
+                # Open Runtime's surface as a DISP_OVL0 layer instead of copying it
+                # (system/compositor/planes.rs; the supervisor maps DISP_OVL0
+                # writable with the same variable, targets/moto-g-pure/build64.py).
+                *(["--cfg", "display_overlay"] if target == "moto" and name == "display"
+                  and os.environ.get("VIOLET_DISPLAY_OVERLAY") == "1" and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 # Test images only: the Open Runtime damages its own requests about
                 # paths ending in "sentinel-fault-probe" (runtime/open/policy.rs).
                 *(["--cfg", "sentinel_fault"] if name == "open" and os.environ.get("VIOLET_SENTINEL_FAULT") == "1" else []),
@@ -315,6 +330,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "open_fault_probe"] if name == "open" and os.environ.get("VIOLET_TEST_FAULT") == "1"
                   and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
+                # The handset has no root key from hardware: Storage keeps one on
+                # the eMMC (services/storage/mount.rs disk_root). QEMU's comes
+                # from the provisioning blob's page.
+                *(["--cfg", "disk_root_key"] if target == "moto" and name == "storage" else []),
                 # The AArch64 handset marks its running boot slot successful
                 # (targets/moto-g-pure/emmc.rs mark_running_slot): only misc's
                 # bootloader_control record, after the supervisor's health signal.
@@ -339,7 +358,15 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             crypto = dest / "sentinel-crypto.o"
             run([*common, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                  "-c", repo / "services/sentinel/crypto.c", "-o", crypto])
-            tls_objects += [crypto, bearssl]
+            # The Bluetooth host's AES-128 and P-256 (services/bluetooth/crypto.c), the same BearSSL.
+            bt_crypto = dest / "bluetooth-crypto.o"
+            run([*common, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                 "-c", repo / "services/bluetooth/crypto.c", "-o", bt_crypto])
+            tls_objects += [crypto, bt_crypto, bearssl]
+        if name == "procmgr":
+            shim = dest / "procmgr-sel4.o"
+            run([*common, *incs, "-DNDEBUG", "-std=gnu11", "-I", platform_include, "-c", repo / "system/procmgr/sel4.c", "-o", shim])
+            tls_objects.append(shim)
         if name == "radio" and target == "qemu":
             import sys
 
@@ -361,6 +388,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             tls_objects.extend(supplicant_objects(repo, out, common))
             tls_objects.extend(ip_objects(repo, out, common))
             tls_objects.extend(build(repo, out, common))
+            # 802.1X's TLS session (targets/moto-g-pure/join.rs), on the same BearSSL.
+            eap_tls = dest / "eap-tls.o"
+            run([*common, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                 "-c", board / "eap_tls_bearssl.c", "-o", eap_tls])
+            tls_objects.append(eap_tls)
         moto_radio = target == "moto" and name == "radio"
         link_script = script
         if moto_radio:

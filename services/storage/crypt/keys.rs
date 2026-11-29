@@ -7,12 +7,15 @@
 //!           |-- wrap stream = HMAC(kek, "violet wrap enc v1")
 //!           `-- wrap tag key = HMAC(kek, "violet wrap mac v1")
 //!   volume key (32 random bytes, made once by `format`, stored only wrapped)
-//!     `-- cipher key of a region (64 bytes, XTS) =
-//!           HMAC(volume key, "violet volume v1" | purpose | 0), (.. | 1)
+//!     |-- cipher key of a region (64 bytes, XTS) =
+//!     |     HMAC(volume key, "violet volume v1" | purpose | 0), (.. | 1)
+//!     `-- integrity key = HMAC(volume key, "violet integrity v1")
+//!           (VioletFS's metadata tag, the integrity record, the app store's
+//!           directory tag: docs/encryption-at-rest.md "Integrity")
 //!
 //! The passcode secret is the trusted UI's PBKDF2-HMAC-SHA-256 value of the
-//! digits (runtime/open/sysui.rs), computed with the salt and iteration
-//! count kept here in the key block; with no passcode it is 32 zero bytes
+//! passcode (kdf.rs, run by runtime/open/sysui.rs), computed with the salt
+//! and iteration count kept here in the key block; with no passcode it is 32 zero bytes
 //! and the flag says so. Changing the passcode wraps the same volume key
 //! again: no sector of the volume is re-encrypted.
 //!
@@ -22,7 +25,8 @@
 //! the new one. Layout, little-endian:
 //!     0  "VKB1"            4  version (1)
 //!     8  generation (u64)  16 failed attempts since the last good one
-//!    20  flags (bit 0: a passcode is set)
+//!    20  flags (bit 0: a passcode is set; bit 1: it is not digits only,
+//!        so the lock screen opens on the keyboard)
 //!    24  PBKDF2 iterations 28 zero
 //!    32  PBKDF2 salt[16]   48 kek salt[16]
 //!    64  wrapped volume key[32]
@@ -32,10 +36,15 @@
 //!        root key only, so the attempt counter is counted, sealed and
 //!        flushed before a passcode is tried.
 //!
+//! Sectors 2 and 3 of the device hold the volume's integrity record
+//! (anchor.rs, under the integrity key, not the seal key); `format` zeroes
+//! them with the rest.
+//!
 //! Not protected: putting back an older copy of the block (and with it an
-//! older counter or passcode) by someone who can write the raw disk. That
-//! needs a counter the disk cannot roll back (RPMB), see
-//! docs/encryption-at-rest.md.
+//! older counter or passcode) by someone who can write the raw disk. The
+//! integrity record cannot help here: the counter is used before the volume
+//! key is known. That needs a counter the disk cannot roll back (RPMB), see
+//! docs/hardware-root-of-trust.md.
 use super::sha::{hmac, same, wipe};
 use crate::blockdev::{BlockDev, SECTOR};
 
@@ -71,6 +80,13 @@ pub type VolumeKey = Secret<32>;
 /// What a region's cipher key is for: regions never share a key.
 pub const DATA: u8 = 1;
 pub const APPS: u8 = 2;
+
+/// The integrity key of a volume: VioletFS's metadata terms, the integrity
+/// record (anchor.rs) and the app store's directory tag are HMACs under it.
+/// Derived like the cipher keys but under its own label, so it is never one.
+pub fn mac_key(volume_key: &[u8; 32]) -> Secret<32> {
+    Secret::take(&mut hmac(volume_key, &[b"violet integrity v1"]))
+}
 
 /// The XTS key (data key, tweak key) of one region of a volume.
 pub fn cipher_key(volume_key: &[u8; 32], purpose: u8) -> Secret<64> {
@@ -110,6 +126,8 @@ pub enum Error {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Params {
     pub pin_set: bool,
+    /// The passcode has letters or signs: the lock screen shows the keyboard.
+    pub alnum: bool,
     pub failures: u32,
     pub pin_salt: [u8; 16],
     pub pin_iterations: u32,
@@ -120,6 +138,8 @@ pub struct NewPin<'a> {
     pub secret: &'a PinSecret,
     pub salt: [u8; 16],
     pub iterations: u32,
+    /// Not digits only (`Params::alnum`).
+    pub alnum: bool,
 }
 
 /// Wrong passcodes before any delay, and the delay after: the trusted UI's
@@ -147,9 +167,20 @@ impl Throttle {
     pub const fn new() -> Self {
         Throttle { primed: false, not_before: 0 }
     }
+    /// Start the stored count's delay now, if it has not started: the boot
+    /// UNLOCK that finds a passcode set, so the first attempt after it
+    /// waits the delay once, counted from the same moment as the lock
+    /// screen's.
+    pub fn prime(&mut self, failures: u32, now: u64) {
+        if !self.primed {
+            self.primed = true;
+            self.not_before = now.saturating_add(backoff_secs(failures));
+        }
+    }
 }
 
 const FLAG_PIN: u32 = 1;
+const FLAG_ALNUM: u32 = 2;
 const SEALED: usize = 128;
 
 #[derive(Clone, Copy)]
@@ -231,11 +262,15 @@ impl Block {
         })
     }
     fn params(&self) -> Params {
-        Params { pin_set: self.flags & FLAG_PIN != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations }
+        Params { pin_set: self.flags & FLAG_PIN != 0, alnum: self.flags & FLAG_ALNUM != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations }
     }
     /// Wrap `key` under the root key and, if given, a passcode.
     fn wrap(&mut self, root: &RootKey, key: &VolumeKey, pin: Option<&NewPin>, kek_salt: &[u8; 16]) {
-        self.flags = if pin.is_some() { FLAG_PIN } else { 0 };
+        self.flags = match pin {
+            Some(p) if p.alnum => FLAG_PIN | FLAG_ALNUM,
+            Some(_) => FLAG_PIN,
+            None => 0,
+        };
         self.pin_iterations = pin.map_or(0, |p| p.iterations);
         self.pin_salt = pin.map_or([0; 16], |p| p.salt);
         self.kek_salt = *kek_salt;

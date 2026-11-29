@@ -48,6 +48,12 @@ def symbols(nm, elf):
     return table
 
 
+def cores(board):
+    """The cores the kernel is built for and the entry stub starts: the
+    board's, or VIOLET_CORES (kernel/sel4/aarch64/build.py `cores`)."""
+    return int(os.environ.get("VIOLET_CORES") or boards.number(board["cores"], "cores"))
+
+
 def build_kernel(board, out):
     """The board's AArch64 kernel (its delta-checked build); returns the CMake build directory."""
     spec = importlib.util.spec_from_file_location("violet_kernel64", REPO / board["kernel"]["build"])
@@ -102,6 +108,7 @@ def boot_image(out, board, kernel, root, root_entry, common, run, verify=None):
     tables, lower, upper = layout.boot_tables(tables_pa, kernel_va, address("kernel"), address("kernel", "size"))
     redistributor = boards.number(board["devices"]["gic_redistributor"]["pa"], "gic")
     defines = {"GICR_IGROUPR0": redistributor + 0x10080, "TABLE_LOWER": lower, "TABLE_UPPER": upper,
+               "CORES": cores(board),
                "ROOT_PA_START": address("root"), "ROOT_PA_END": address("root") + len(root),
                "ROOT_PV_OFFSET": address("root") - root_va, "ROOT_ENTRY": root_entry, "KERNEL_ENTRY": kernel_entry}
     verifier, verified = b"", None
@@ -156,7 +163,9 @@ def boot_image(out, board, kernel, root, root_entry, common, run, verify=None):
     if len(stage) != layout.PAGE or len(stage) + len(blob) > address("staging", "size"):
         sys.exit("the staged image does not fit its region")
     (out / "qemu64.bin").write_bytes(stage + blob)
-    plan = {"board": board["name"], "image": "qemu64.bin", "load": staging, "entry": staging}
+    # The cores the kernel and the stub start: QEMU must be given exactly these (tools/run.py).
+    plan = {"board": board["name"], "image": "qemu64.bin", "load": staging, "entry": staging,
+            "cores": cores(board)}
     if verified:
         import boot_manifest
         try:

@@ -15,6 +15,12 @@ const QEMU: usize = 32768;
 /// A handset's claimed userdata, in the stand-in's numbering.
 const USERDATA: Place = Place { first: 33000, count: 4096, raw: true };
 
+std::thread_local! {
+    /// What the runtime's random bytes are made from: the same every boot
+    /// unless a test changes it.
+    static ENTROPY_SEED: std::cell::Cell<u8> = const { std::cell::Cell::new(3) };
+}
+
 struct Boot {
     m: Box<Mount>,
     d: Disk,
@@ -24,15 +30,38 @@ struct Boot {
 impl Boot {
     /// Storage starting on `dev`, its driver offering `offer` (None: as QEMU's does).
     fn new(dev: &TestDisk, offer: Option<Place>) -> (Boot, String) {
+        Boot::start(dev, offer, mount::Root::Given(test_root()))
+    }
+    /// As `new`, with the root key from `root` (`OnDisk`: the handset's).
+    fn start(dev: &TestDisk, offer: Option<Place>, root: mount::Root) -> (Boot, String) {
         let mut d = Disk::new(dev.clone());
         if let Some(p) = offer {
             d.offer = p;
         }
         let mut m = Box::new(Mount::new());
-        let why = String::from_utf8_lossy(m.open(&mut d)).into_owned();
+        m.set_root(root);
+        let mut why = String::from_utf8_lossy(m.open(&mut d)).into_owned();
         let mut b = Boot { m, d, win: vec![0; WINDOW], epoch: 0 };
+        if why.is_empty() {
+            // The runtime's first request: the volume key, with its random bytes.
+            let a = b.unlock(None);
+            if a.state != crate::vfsproto::OPEN {
+                why = String::from_utf8_lossy(&b.win[REPLY + KEYINFO..REPLY + answer(&b.win).len]).into_owned();
+            }
+        }
         b.epoch = b.call(HELLO, 0, "", b"").map_or(0, |_| b.epoch_seen());
         (b, why)
+    }
+    /// UNLOCK, as the runtime sends it (writeback.rs `key_call`).
+    fn unlock(&mut self, secret: Option<&[u8; 32]>) -> KeyInfo {
+        let seed = ENTROPY_SEED.with(|s| s.get());
+        let mut data: Vec<u8> = (0..ENTROPY).map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed)).collect();
+        data.extend_from_slice(secret.map_or(&[][..], |s| &s[..]));
+        let r = Req { op: UNLOCK, ..Req::default() };
+        let n = encode(&mut self.win, &r, b"", b"", b"", &data).unwrap();
+        self.m.serve(&mut self.d, &mut self.win, n, 0, mount::Caller::Display);
+        let a = answer(&self.win);
+        KeyInfo::decode(a.value, &self.win[REPLY..REPLY + a.len])
     }
     fn epoch_seen(&self) -> u32 {
         answer(&self.win).epoch
@@ -40,7 +69,7 @@ impl Boot {
     fn call(&mut self, op: u32, flags: u32, path: &str, data: &[u8]) -> Result<Vec<u8>, i32> {
         let r = Req { op, flags, offset: 0, len: 0, mode: if op == READ { DATA_MAX as u32 } else { 0o644 }, time: 9, epoch: self.epoch };
         let n = encode(&mut self.win, &r, path.as_bytes(), b"", b"", data).unwrap();
-        self.m.serve(&mut self.d, &mut self.win, n);
+        self.m.serve(&mut self.d, &mut self.win, n, 0, mount::Caller::Runtime);
         let a = answer(&self.win);
         if a.status != 0 {
             return Err(a.status);
@@ -54,6 +83,9 @@ impl Boot {
     fn read(&mut self, path: &str) -> Result<Vec<u8>, i32> {
         self.call(READ, 0, path, b"")
     }
+}
+pub fn test_root() -> crate::crypt::RootKey {
+    crate::crypt::RootKey::new(&core::array::from_fn(|i| 0x40 + i as u8))
 }
 fn record(dev: &TestDisk) -> Option<(Place, bool)> {
     let image = dev.image();
@@ -244,4 +276,262 @@ fn the_old_slots_are_read_a_slot_at_a_time_as_files_rs_has_them() {
     let mut d = Disk::new(dev.clone());
     let failed = (0..32).filter(|&k| crate::legacy::file(&mut d, k, &mut out).is_err()).count();
     assert_eq!(failed, 1, "the slot holding that page");
+}
+
+#[test]
+fn files_and_installed_apps_are_ciphertext_on_the_disk_and_closed_until_unlocked() {
+    let dev = TestDisk::new(QEMU);
+    let marker = b"PLAINTEXT-MARKER-in-a-file-0123456789";
+    let (mut b, why) = Boot::new(&dev, None);
+    assert_eq!(why, "");
+    b.put("notes", marker);
+    // An installed app's sector through the APPS cipher.
+    let mut win = vec![0u8; 128 * 512];
+    win[..marker.len()].copy_from_slice(marker);
+    assert_eq!(b.m.apps(&mut b.d, true, 9, 1, &mut win), Ok(1));
+    assert_eq!(b.m.apps(&mut b.d, true, 0, 0, &mut win), Ok(0), "flush");
+    let image = dev.image();
+    assert!(!image.windows(16).any(|w| w == &marker[..16]), "neither the file nor the app is on the disk in the clear");
+    assert!(!image.windows(5).any(|w| w == b"notes"), "nor the file's name");
+    let mut back = vec![0u8; 128 * 512];
+    assert_eq!(b.m.apps(&mut b.d, false, 9, 1, &mut back), Ok(1));
+    assert_eq!(&back[..marker.len()], &marker[..]);
+    // A new boot before the UNLOCK: nothing is served, the apps are not readable.
+    let mut d = Disk::new(dev.clone());
+    let mut m = Box::new(Mount::new());
+    m.set_root(mount::Root::Given(test_root()));
+    assert!(m.open(&mut d).is_empty());
+    assert_eq!(m.apps(&mut d, false, 9, 1, &mut back), Err(mount::AppsError::Offline));
+    assert_eq!(m.apps(&mut d, false, 0, 0, &mut back), Ok(extent::QEMU_APP_SECTORS as u32), "its size is no secret");
+    let mut c = Boot { m, d, win: vec![0; WINDOW], epoch: 0 };
+    assert_eq!(c.call(HELLO, 0, "", b""), Err(ENODEV));
+    assert_eq!(c.unlock(None).state, crate::vfsproto::OPEN);
+    c.epoch = c.call(HELLO, 0, "", b"").map(|_| c.epoch_seen()).unwrap();
+    assert_eq!(c.read("notes"), Ok(marker.to_vec()));
+    // Another root key: closed, and the disk as it was.
+    let image = dev.image();
+    let mut d = Disk::new(dev.clone());
+    let mut m = Box::new(Mount::new());
+    m.set_root(mount::Root::Given(crate::crypt::RootKey::new(&[9; 32])));
+    m.open(&mut d);
+    let mut e = Boot { m, d, win: vec![0; WINDOW], epoch: 0 };
+    assert_eq!(e.unlock(None).state, crate::vfsproto::CLOSED);
+    assert_eq!(e.call(HELLO, 0, "", b""), Err(ENODEV));
+    assert_eq!(dev.image(), image);
+}
+
+#[test]
+fn a_passcode_set_through_storage_is_needed_counted_and_changed_without_rewriting_data() {
+    let dev = TestDisk::new(QEMU);
+    let (mut b, _) = Boot::new(&dev, None);
+    b.put("notes", b"kept");
+    let secret = |n: u8| [n; 32];
+    let setpin = |b: &mut Boot, old: Option<[u8; 32]>, new: Option<[u8; 32]>| -> KeyInfo {
+        let mut data = vec![7u8; ENTROPY];
+        let flags = old.map_or(0, |_| KEY_OLD) | new.map_or(0, |_| KEY_NEW | KEY_ALNUM);
+        data.extend_from_slice(&flags.to_le_bytes());
+        data.extend_from_slice(&1000u32.to_le_bytes());
+        data.extend_from_slice(&[3; 16]);
+        data.extend_from_slice(&old.unwrap_or([0; 32]));
+        data.extend_from_slice(&new.unwrap_or([0; 32]));
+        let r = Req { op: SETPIN, ..Req::default() };
+        let n = encode(&mut b.win, &r, b"", b"", b"", &data).unwrap();
+        b.m.serve(&mut b.d, &mut b.win, n, 0, mount::Caller::Display);
+        let a = answer(&b.win);
+        KeyInfo::decode(a.value, &b.win[REPLY..REPLY + a.len])
+    };
+    let k = setpin(&mut b, None, Some(secret(1)));
+    assert!(k.state == crate::vfsproto::OPEN && k.pin_set && k.alnum && k.iterations == 1000 && k.salt == [3; 16]);
+    assert!(!b.win[REPLY + KEYINFO..].windows(32).any(|w| w == secret(1)), "the secret is not left in the window");
+    let data = |dev: &TestDisk| dev.image()[(QEMU - 4096 + 16) * 512..].to_vec();
+    // The next boot: locked; the wrong secret counted; the right one opens it.
+    let (mut c, why) = Boot::new(&dev, None);
+    assert_eq!(why, "");
+    assert_eq!(c.call(HELLO, 0, "", b""), Err(ENODEV), "nothing served while locked");
+    assert_eq!(c.unlock(None).state, crate::vfsproto::LOCKED);
+    let w = c.unlock(Some(&secret(2)));
+    assert_eq!((w.state, w.failures), (crate::vfsproto::WRONG, 1));
+    assert_eq!(c.unlock(Some(&secret(1))).state, crate::vfsproto::OPEN);
+    c.epoch = c.call(HELLO, 0, "", b"").map(|_| c.epoch_seen()).unwrap();
+    assert_eq!(c.read("notes"), Ok(b"kept".to_vec()));
+    // Open: the lock screen's check is counted the same way.
+    assert_eq!(c.unlock(Some(&secret(2))).state, crate::vfsproto::WRONG);
+    assert_eq!(c.unlock(Some(&secret(1))).state, crate::vfsproto::OPEN);
+    // Changed: the old one no longer opens it; no data sector was rewritten.
+    let before = data(&dev);
+    assert_eq!(setpin(&mut c, Some(secret(2)), Some(secret(4))).state, crate::vfsproto::WRONG);
+    assert_eq!(setpin(&mut c, Some(secret(1)), Some(secret(4))).state, crate::vfsproto::OPEN);
+    assert_eq!(data(&dev), before);
+    let (mut e, _) = Boot::new(&dev, None);
+    assert_eq!(e.unlock(Some(&secret(1))).state, crate::vfsproto::WRONG);
+    assert_eq!(e.unlock(Some(&secret(4))).state, crate::vfsproto::OPEN);
+}
+
+#[test]
+fn the_passcodes_requests_are_judged_on_the_request_served() {
+    // storage.rs serves the Open Runtime from a window it can rewrite at any
+    // time: Mount::serve decodes once and judges that (mount.rs `may`).
+    let dev = TestDisk::new(QEMU);
+    let (mut b, _) = Boot::new(&dev, None);
+    let send = |b: &mut Boot, op: u32, data: &[u8], who: mount::Caller| -> (bool, Vec<u8>) {
+        let r = Req { op, ..Req::default() };
+        let n = encode(&mut b.win, &r, b"", b"", b"", data).unwrap();
+        let before = b.win.clone();
+        let served = b.m.serve(&mut b.d, &mut b.win, n, 0, who);
+        assert!(served || b.win == before, "a refused request is not answered");
+        (served, b.win.clone())
+    };
+    let mut with_secret = vec![1u8; ENTROPY];
+    with_secret.extend_from_slice(&[5; 32]);
+    let setpin = vec![2u8; SETPIN_LEN];
+    // The Open Runtime: the boot's UNLOCK, and files; never a secret or SETPIN.
+    assert!(send(&mut b, UNLOCK, &vec![1u8; ENTROPY], mount::Caller::Runtime).0);
+    assert!(!send(&mut b, UNLOCK, &with_secret, mount::Caller::Runtime).0);
+    assert!(!send(&mut b, SETPIN, &setpin, mount::Caller::Runtime).0);
+    assert!(send(&mut b, HELLO, b"", mount::Caller::Runtime).0);
+    // Display: the key block's requests and nothing else, not even a malformed one.
+    assert!(send(&mut b, UNLOCK, &with_secret, mount::Caller::Display).0);
+    assert!(!send(&mut b, HELLO, b"", mount::Caller::Display).0);
+    assert!(!b.m.serve(&mut b.d, &mut b.win, 3, 0, mount::Caller::Display));
+    // A file request rewritten into a key request after it was judged reaches
+    // the filesystem, which serves none (EINVAL), and the key block is untouched.
+    for op in [UNLOCK, SETPIN] {
+        let r = Req { op, epoch: b.epoch, ..Req::default() };
+        let n = encode(&mut b.win, &r, b"", b"", b"", &setpin).unwrap();
+        b.m.vfs.serve(&mut b.win, n);
+        assert_eq!(answer(&b.win).status, EINVAL);
+    }
+}
+
+/// An earlier build's unencrypted volume at `p` (cipher 1, a filesystem in
+/// the clear after the header), with `marker` in its first megabyte, the
+/// record saying it is done, and the old slots' files still there.
+fn plaintext_volume(dev: &TestDisk, p: Place, marker: &[u8]) {
+    old_lock(dev);
+    let mut h = [0u8; 512];
+    h[..24].copy_from_slice(b"VioletOS data volume v1\n");
+    h[24..28].copy_from_slice(&1u32.to_le_bytes());
+    h[28..36].copy_from_slice(&((p.count as u64 - 8) / 8 * 8).to_le_bytes());
+    let sum = crate::violetfs::crc32(&h[..508]);
+    h[508..].copy_from_slice(&sum.to_le_bytes());
+    let mut s = dev.0.borrow_mut();
+    let first = p.first as usize * 512;
+    s.image[first..first + 512].copy_from_slice(&h);
+    s.image[first + 512..first + 1024].copy_from_slice(&h);
+    s.image[first + 40 * 512..][..marker.len()].copy_from_slice(marker);
+    for copy in 0..2 {
+        s.image[(RECORD + copy) * 512..][..512].copy_from_slice(&mount::record(p, true));
+    }
+}
+/// After a boot that made /data over an old volume: a file kept across a
+/// reboot, the record done at `p`, the old secrets gone, and the volume
+/// still at `p` on the boot after (whatever the driver offers).
+fn remade_and_kept(dev: &TestDisk, offer: Option<Place>, p: Place, root: fn() -> mount::Root, what: &str) {
+    let (mut b, why) = Boot::start(dev, offer, root());
+    assert_eq!(why, "", "{what}");
+    assert_eq!(record(dev), Some((p, true)), "{what}");
+    assert_eq!(b.read(".lock"), Err(ENOENT), "{what}: the old slots' passcode record is not moved in");
+    b.put("kept", b"after the re-make");
+    drop(b);
+    let (mut b, why) = Boot::start(dev, offer, root());
+    assert_eq!(why, "", "{what}: the next boot");
+    assert_eq!(b.read("kept"), Ok(b"after the re-make".to_vec()), "{what}");
+    assert_eq!(record(dev), Some((p, true)), "{what}");
+}
+
+/// The operations of a boot recorded on `dev` at which to cut it: every one
+/// next to a flush (where one step of making the volume ends and the next
+/// begins), the first and last few, and every seventh in the long runs of
+/// writes between (the slots' and the old volume's erase, the format).
+fn cut_points(dev: &TestDisk) -> Vec<usize> {
+    let s = dev.0.borrow();
+    let flush = |k: usize| matches!(s.log.get(k), Some(Op::Flush));
+    let n = s.log.len();
+    (0..n).filter(|&k| k < 16 || k + 16 >= n || k % 7 == 0 || (k.saturating_sub(3)..k + 4).any(flush)).collect()
+}
+
+/// A handset's userdata extent, small enough to cut a boot at every
+/// operation in a test: the erase still covers the whole ERASE sectors.
+const PART: Place = Place { first: 2048, count: 2560, raw: true };
+
+#[test]
+fn an_earlier_plaintext_volume_is_made_again_from_any_cut_and_never_mounted() {
+    let marker = b"OLD-PLAINTEXT-VOLUME-MARKER";
+    let given = || mount::Root::Given(test_root());
+    let on_disk = || mount::Root::OnDisk;
+    let small = extent::small(2048);
+    // (what, offer, place, root): a place after the first megabyte as
+    // QEMU's (a smaller one, so every cut is tried); the handset's userdata with
+    // its root key never made (the phone this image first boots on); and
+    // the first megabyte's volume on a handset that claimed userdata since,
+    // where the record sits inside the volume's extent.
+    for (what, offer, p, root) in [
+        ("qemu", Some(Place { first: 2048, count: 2560, raw: false }), Place { first: 2048, count: 2560, raw: false }, given as fn() -> mount::Root),
+        ("handset userdata", Some(PART), PART, on_disk as fn() -> mount::Root),
+        ("first megabyte, userdata offered", Some(PART), small, on_disk as fn() -> mount::Root),
+    ] {
+        let dev = TestDisk::from_image(vec![0; (PART.first + PART.count) as usize * 512]);
+        plaintext_volume(&dev, p, marker);
+        let base = dev.image();
+        // A clean boot: erased, made again, the marker gone, kept.
+        let clean = TestDisk::from_image(base.clone());
+        clean.record();
+        let (b, why) = Boot::start(&clean, offer, root());
+        assert_eq!(why, "", "{what}");
+        let (ops, cuts) = (clean.log_len(), cut_points(&clean));
+        drop(b);
+        let image = clean.image();
+        let at = p.first as usize * 512;
+        assert!(!image[at..at + p.count as usize * 512].windows(marker.len()).any(|w| w == marker), "{what}: the old volume's start is erased");
+        assert!(!image.windows(12).any(|w| w == b"old passcode"), "{what}: the old slots are erased");
+        remade_and_kept(&clean, offer, p, root, what);
+        // Cut that boot anywhere: the next boot makes it again.
+        for cut in cuts {
+            let d = TestDisk::from_image(base.clone());
+            d.fail_at(Some(cut));
+            drop(Boot::start(&d, offer, root()));
+            d.fail_at(None);
+            let (mut b, why) = Boot::start(&d, offer, root());
+            assert_eq!(why, "", "{what}: cut at {cut} of {ops}");
+            assert_eq!(b.read(".lock"), Err(ENOENT), "{what}: cut at {cut}");
+            if cut % 97 == 0 {
+                drop(b);
+                remade_and_kept(&d, offer, p, root, what);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_volume_under_a_lost_root_key_is_made_again_from_any_cut() {
+    // The handset's root key sectors blank under a volume of ours (both
+    // copies lost): nothing under the old key can be read; a new key and
+    // an empty volume, and a cut anywhere in that is made good next boot.
+    // Every boot after the first brings other random bytes, as the
+    // runtime's do.
+    let dev = TestDisk::from_image(vec![0; (PART.first + PART.count) as usize * 512]);
+    let (mut b, why) = Boot::start(&dev, Some(PART), mount::Root::OnDisk);
+    assert_eq!(why, "");
+    b.put("old", b"under the lost key");
+    drop(b);
+    dev.0.borrow_mut().image[mount::ROOT_SECTOR * 512..(mount::ROOT_SECTOR + 2) * 512].fill(0);
+    let base = dev.image();
+    let clean = TestDisk::from_image(base.clone());
+    clean.record();
+    ENTROPY_SEED.with(|s| s.set(5));
+    drop(Boot::start(&clean, Some(PART), mount::Root::OnDisk));
+    let (ops, cuts) = (clean.log_len(), cut_points(&clean));
+    for cut in cuts {
+        let d = TestDisk::from_image(base.clone());
+        d.fail_at(Some(cut));
+        ENTROPY_SEED.with(|s| s.set(5));
+        drop(Boot::start(&d, Some(PART), mount::Root::OnDisk));
+        d.fail_at(None);
+        ENTROPY_SEED.with(|s| s.set(7));
+        let (mut b, why) = Boot::start(&d, Some(PART), mount::Root::OnDisk);
+        assert_eq!(why, "", "cut at {cut} of {ops}");
+        assert_eq!(b.read("old"), Err(ENOENT), "cut at {cut}");
+        assert!(d.image()[mount::ROOT_SECTOR * 512..].starts_with(b"VioletOS root key v1\n"), "cut at {cut}: a key kept");
+        assert_eq!(record(&d), Some((PART, true)), "cut at {cut}");
+    }
 }

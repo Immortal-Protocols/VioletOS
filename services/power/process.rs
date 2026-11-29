@@ -21,7 +21,7 @@ pub fn now_ms() -> u64 {
 
 /// The 64-bit virtual counter: CP15 on AArch32, CNTVCT_EL0 on AArch64.
 #[cfg(target_arch = "arm")]
-fn counter() -> u64 {
+pub fn counter() -> u64 {
     let (lo, hi): (u32, u32);
     unsafe {
         core::arch::asm!("isb", "mrrc p15, 1, {lo}, {hi}, c14", lo = out(reg) lo, hi = out(reg) hi,
@@ -30,7 +30,7 @@ fn counter() -> u64 {
     u64::from(hi) << 32 | u64::from(lo)
 }
 #[cfg(target_arch = "aarch64")]
-fn counter() -> u64 {
+pub fn counter() -> u64 {
     let count: u64;
     unsafe {
         core::arch::asm!("isb", "mrs {c}, cntvct_el0", c = out(reg) count, options(nomem, nostack, preserves_flags));
@@ -156,7 +156,10 @@ extern "C" {
 pub fn run() -> ! {
     // Only this thread uses the manager.
     let manager = unsafe { &mut *core::ptr::addr_of_mut!(MANAGER) };
-    let mut board = power_backend::Hardware;
+    // The handset reads what its bootloader left and may take the clocks to
+    // its slowest point here (targets/moto-g-pure/power.rs).
+    let mut board = power_backend::Hardware::start();
+    manager.dvfs.current = board.start_point();
     loop {
         // The governors, the lapse of locks and the wake sources run on every
         // request and, with the timekeeper, on Power's own deadlines while
@@ -186,6 +189,16 @@ pub fn run() -> ! {
             (RADIO_BADGE,RADIO_RAILS,EXECUTE) if m.value <= 1 => radio_rails(manager, m.value != 0),
             (3,POWER,GET) if m.value == POWER_INFO => info(manager, &board, now),
             (3,POWER,GET) if m.value & !0xff == POWER_LOCKS => locks(manager, (m.value & 0xff) as usize, m.arg != 0, now),
+            #[cfg(moto_board)]
+            (3,POWER,GET) if m.value & !0xff == POWER_HW => power_backend::hw_page(&mut board, m.value & 0xff),
+            // The governor's mode (`power dvfs` in /dev/violet/sys): 0 by the
+            // load, 1 off (back to the boot point), 0x10|n pinned at point n.
+            (3,POWER,EXECUTE) if m.value & !0xff == POWER_DVFS => {
+                match policy::DvfsMode::from_code(m.value & 0xff) {
+                    Some(mode) if manager.set_dvfs(&mut board, mode, now) => Message::result(manager.dvfs.current as u32),
+                    _ => Message::error(INVALID),
+                }
+            }
             (3,POWER,GET) => power_backend::read(),
             (3,POWER_KEY,GET) => power_backend::key(),
             // Runtime has blanked the screen. With a wake lock held the

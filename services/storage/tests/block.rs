@@ -22,6 +22,10 @@ impl Disk {
         let (first, count) = extent::qemu(sectors);
         Disk { dev, sectors, offer: Place { first: first as u32, count: count as u32, raw: false }, data: extent::NOWHERE, reads: 0 }
     }
+    /// The eMMC's EXT_CSD facts (emmc.rs); none on a test disk.
+    pub fn card_info(&self) -> [u8; 16] {
+        [0; 16]
+    }
     pub fn read(&mut self, index: usize) -> Result<Sector, ()> {
         let mut s = [0; 512];
         self.reads += 1;
@@ -59,5 +63,21 @@ impl Disk {
             return Err(());
         }
         self.write(self.data.first as usize + index, bytes)
+    }
+    // The installed apps' extent, as block.rs has it.
+    pub fn app_sectors(&self) -> usize {
+        self.sectors.saturating_sub(extent::QEMU_APPS).min(extent::QEMU_APP_SECTORS)
+    }
+    pub fn app_read(&mut self, index: usize) -> Result<Sector, ()> {
+        if index >= self.app_sectors() {
+            return Err(());
+        }
+        self.read(extent::QEMU_APPS + index)
+    }
+    pub fn app_write(&mut self, index: usize, bytes: &mut Sector) -> Result<(), ()> {
+        if index >= self.app_sectors() {
+            return Err(());
+        }
+        self.write(extent::QEMU_APPS + index, bytes)
     }
 }

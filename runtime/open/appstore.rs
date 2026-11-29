@@ -1,8 +1,9 @@
 //! Installed apps: programs added to /apps after the image was built (by the
 //! agent, from the paired Mac) that survive a restart. The Storage service
-//! keeps a disk extent for them (the last 12 MiB of boot_b on the handset, see
-//! targets/moto-g-pure/storage_volume.rs; sectors 4096 onward in QEMU) and
-//! moves its sectors through a 64 KiB window shared with this process.
+//! keeps a disk extent for them (the last 12 MiB of boot_b on the handset, or
+//! the first gibibyte of a claimed userdata; sectors 4096 onward in QEMU) and
+//! moves its sectors through a 64 KiB window shared with this process
+//! (data.rs `AppWindow`, behind `Medium`, so the host tests run this file).
 //!
 //! Layout, in 512-byte sectors: two copies of the directory (sectors 0-3 and
 //! 4-7), then the programs. A directory is 2048 bytes: "VAPPS1\0\0", its
@@ -12,6 +13,25 @@
 //! directory over the older copy and flushes again, so a power cut leaves
 //! either the old set of apps or the new one, never a torn program.
 //!
+//! Integrity. The directory also holds, where earlier builds left zeros (so
+//! they still read it), the place of a hash table (bytes 16-28: 2, its first
+//! sector, its length) with the SHA-256 of every program as stored, and at
+//! bytes 2016-2048 a tag Storage makes over the generation and the SHA-256 of
+//! the directory and the table (vfsproto.rs APPS_SEAL), under the volume's
+//! integrity key, which never leaves Storage. Storage keeps the generation in
+//! /data's integrity record (violetfs/seal.rs). At start each copy is judged
+//! by Storage (APPS_CHECK): one older than the record (put back from an
+//! older state), one whose tag does not verify, and every program whose
+//! SHA-256 is not the table's are refused before anything is put in /apps;
+//! nothing is run that was not installed by this system under this
+//! generation. A directory an earlier build wrote (no tag) is taken once if
+//! it is newer than the record, or if the record has no generation yet (the
+//! first boot of this build), and sealed at once. The hash table and a new
+//! program never go over a program the current directory names, so a cut
+//! before the new directory is durable leaves the apps as they were. Not
+//! covered: putting back an older /data record from a saved image of the
+//! disk with the app store of then (docs/encryption-at-rest.md, "Integrity").
+//!
 //! A package is an entry whose data is "VGZ1", the gzip length and the gzip of
 //! a cpio archive (Python: /bin/python3 and /lib). It is unpacked into /bin
 //! and /lib instead of becoming /apps/NAME, and gets no Home icon.
@@ -20,24 +40,46 @@
 //! raw DEFLATE (the form the agent receives it in). /apps/NAME gets the program
 //! itself; the store keeps the compressed bytes, about half the size.
 use crate::log;
-use crate::protocol::*;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::fs::Fs;
 
-const WINDOW: *mut u8 = 0x0913_0000 as *mut u8;
-const WINDOW_SECTORS: u32 = 128;
+pub const WINDOW_SECTORS: u32 = 128;
 const DIR_SECTORS: u32 = 4;
 const FIRST_DATA: u32 = 2 * DIR_SECTORS;
 const ENTRIES: usize = 31;
 const MAGIC: &[u8; 8] = b"VAPPS1\0\0";
-const STAGED: &str = "/apps/.agent-install";
+/// Bytes 16-20 of a directory that has a hash table and a tag.
+const SEALED: u32 = 2;
+const TAG_AT: usize = 2016;
+use super::policy::STAGED;
 /// Programs larger than this are refused (the extent is 12 MiB).
 pub const MAX_PROGRAM: usize = 8 << 20;
 pub const TITLES: &str = "/apps/.home";
 /// The only program that may install or remove apps.
 pub const INSTALLER: &str = "/apps/agent";
+
+/// Storage's answers to APPS_CHECK (services/storage/vfsproto.rs APPS_*).
+pub const CHECK_OK: u64 = 0;
+pub const CHECK_STALE: u64 = 1;
+pub const CHECK_BAD: u64 = 2;
+pub const CHECK_NEWER: u64 = 3;
+pub const CHECK_FIRST: u64 = 4;
+
+/// The app extent and Storage's tag, as this file reaches them.
+pub trait Medium {
+    /// Sectors in the extent; 0 when there is none.
+    fn sectors(&mut self) -> u32;
+    fn read(&mut self, first: u32, count: u32, out: &mut Vec<u8>) -> bool;
+    fn write(&mut self, first: u32, data: &[u8]) -> bool;
+    fn flush(&mut self) -> bool;
+    /// APPS_SEAL: the tag for a directory of `generation` and `digest`.
+    fn seal(&mut self, generation: u32, digest: &[u8; 32]) -> Option<[u8; 32]>;
+    /// APPS_CHECK: Storage's verdict (CHECK_*), and the record's generation
+    /// and whether it has one. None: Storage could not answer.
+    fn check(&mut self, generation: u32, digest: &[u8; 32], tag: Option<&[u8; 32]>) -> Option<(u64, u32, bool)>;
+}
 
 #[derive(Clone, Default)]
 pub struct Entry {
@@ -47,6 +89,8 @@ pub struct Entry {
     len: u32,
     crc: u32,
     pub time: u32,
+    /// SHA-256 of the program as stored (the hash table's).
+    hash: [u8; 32],
     /// Unpacked into /bin and /lib (not stored in the directory: read from the data).
     pub package: bool,
     /// The app's manifest (policy.rs `envelope`), from the data; empty if none.
@@ -60,6 +104,8 @@ pub struct Store {
     generation: u32,
     /// Which directory copy holds `generation` (0 or 1).
     copy: u32,
+    /// The current directory's hash table: first sector and sectors.
+    table: (u32, u32),
     pub entries: Vec<Entry>,
 }
 
@@ -72,54 +118,6 @@ pub fn crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
-}
-
-/// One request to Storage through Runtime, waiting for its answer.
-fn call(op: u32, first: u32, count: u32) -> Message {
-    let m = Message::new(op, APPSTORE, first).with_arg(count);
-    let r = m.call(super::sys::SLOT_RUNTIME);
-    if r.op != OK {
-        return r;
-    }
-    loop {
-        let p = Message::new(POLL, 0, r.value).call(super::sys::SLOT_RUNTIME);
-        if p.op != BUSY {
-            return p;
-        }
-        super::sys::pause();
-    }
-}
-
-fn read(first: u32, count: u32, out: &mut Vec<u8>) -> bool {
-    let mut at = 0;
-    while at < count {
-        let n = (count - at).min(WINDOW_SECTORS);
-        if call(GET, first + at, n).op != OK {
-            return false;
-        }
-        let bytes = unsafe { core::slice::from_raw_parts(WINDOW, n as usize * 512) };
-        out.extend_from_slice(bytes);
-        at += n;
-    }
-    true
-}
-
-fn write(first: u32, data: &[u8]) -> bool {
-    for (k, chunk) in data.chunks(WINDOW_SECTORS as usize * 512).enumerate() {
-        let n = ((chunk.len() + 511) / 512) as u32;
-        unsafe {
-            core::ptr::copy_nonoverlapping(chunk.as_ptr(), WINDOW, chunk.len());
-            core::ptr::write_bytes(WINDOW.add(chunk.len()), 0, n as usize * 512 - chunk.len());
-        }
-        if call(EXECUTE, first + k as u32 * WINDOW_SECTORS, n).op != OK {
-            return false;
-        }
-    }
-    true
-}
-
-fn flush() -> bool {
-    call(EXECUTE, 0, 0).op == OK
 }
 
 fn text(b: &[u8]) -> String {
@@ -141,7 +139,17 @@ pub fn valid_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
 }
 
-fn decode(raw: &[u8]) -> Option<(u32, Vec<Entry>)> {
+/// One directory copy as read.
+struct Dir {
+    generation: u32,
+    entries: Vec<Entry>,
+    /// The hash table (first sector, bytes) and the tag, if it has them.
+    table: Option<(u32, u32)>,
+    tag: Option<[u8; 32]>,
+    raw: Vec<u8>,
+}
+
+fn decode(raw: &[u8]) -> Option<Dir> {
     if raw.len() < 2048 || &raw[..8] != MAGIC || crc32(&raw[16..2048]) != word(raw, 12) {
         return None;
     }
@@ -151,15 +159,22 @@ fn decode(raw: &[u8]) -> Option<(u32, Vec<Entry>)> {
         if name.is_empty() {
             continue;
         }
-        entries.push(Entry { name, title: text(&e[24..48]), first: word(e, 48), len: word(e, 52), crc: word(e, 56), time: word(e, 60), package: false, manifest: String::new() });
+        entries.push(Entry { name, title: text(&e[24..48]), first: word(e, 48), len: word(e, 52), crc: word(e, 56), time: word(e, 60), ..Entry::default() });
     }
-    Some((word(raw, 8), entries))
+    let sealed = word(raw, 16) == SEALED;
+    let table = sealed.then(|| (word(raw, 20), word(raw, 24)));
+    let tag = sealed.then(|| raw[TAG_AT..TAG_AT + 32].try_into().unwrap());
+    Some(Dir { generation: word(raw, 8), entries, table, tag, raw: raw[..2048].to_vec() })
 }
 
-fn encode(generation: u32, entries: &[Entry]) -> Vec<u8> {
+/// A directory without its tag and CRC (`finish` adds them).
+fn encode(generation: u32, entries: &[Entry], table: (u32, u32)) -> Vec<u8> {
     let mut raw = alloc::vec![0u8; 2048];
     raw[..8].copy_from_slice(MAGIC);
     raw[8..12].copy_from_slice(&generation.to_le_bytes());
+    for (k, v) in [SEALED, table.0, table.1].iter().enumerate() {
+        raw[16 + 4 * k..20 + 4 * k].copy_from_slice(&v.to_le_bytes());
+    }
     for (e, slot) in entries.iter().zip(raw[32..32 + ENTRIES * 64].chunks_exact_mut(64)) {
         let n = e.name.len().min(23);
         slot[..n].copy_from_slice(&e.name.as_bytes()[..n]);
@@ -172,56 +187,125 @@ fn encode(generation: u32, entries: &[Entry]) -> Vec<u8> {
             slot[48 + 4 * k..52 + 4 * k].copy_from_slice(&v.to_le_bytes());
         }
     }
+    raw
+}
+fn finish(raw: &mut [u8], tag: &[u8; 32]) {
+    raw[TAG_AT..TAG_AT + 32].copy_from_slice(tag);
     let crc = crc32(&raw[16..2048]);
     raw[12..16].copy_from_slice(&crc.to_le_bytes());
-    raw
+}
+/// What the tag covers: the directory but its CRC and tag, then the table.
+fn digest(raw: &[u8], table: &[u8]) -> [u8; 32] {
+    let mut all = Vec::with_capacity(2048 + table.len());
+    all.extend_from_slice(&raw[..12]);
+    all.extend_from_slice(&raw[16..TAG_AT]);
+    all.extend_from_slice(table);
+    super::sha256(&all)
+}
+fn hashes(entries: &[Entry]) -> Vec<u8> {
+    let mut t = Vec::with_capacity(entries.len() * 32);
+    for e in entries {
+        t.extend_from_slice(&e.hash);
+    }
+    t
 }
 
 impl Store {
-    /// Read the directory and put every intact program into /apps.
-    pub fn load(fs: &mut Fs) -> Store {
-        let size = call(GET, 0, 0);
+    /// Read the directory, have Storage judge it, and put every intact
+    /// program into /apps.
+    pub fn load(fs: &mut Fs, m: &mut dyn Medium) -> Store {
+        let size = m.sectors();
         let mut store = Store::default();
-        if size.op != OK || size.value <= FIRST_DATA {
+        if size <= FIRST_DATA {
             log!("installed apps: no app extent");
             return store;
         }
-        store.sectors = size.value;
-        let mut best: Option<(u32, u32, Vec<Entry>)> = None;
+        store.sectors = size;
+        // (generation, copy, directory, tagged) of the copy to use.
+        let mut best: Option<(u32, u32, Dir, bool)> = None;
+        let mut refused: Option<(u32, u64)> = None;
+        let mut record = None;
         for copy in 0..2 {
             let mut raw = Vec::new();
-            if !read(copy * DIR_SECTORS, DIR_SECTORS, &mut raw) {
+            if !m.read(copy * DIR_SECTORS, DIR_SECTORS, &mut raw) {
                 continue;
             }
-            if let Some((generation, entries)) = decode(&raw) {
-                if best.as_ref().map_or(true, |b| generation.wrapping_sub(b.0) as i32 > 0) {
-                    best = Some((generation, copy, entries));
+            let Some(mut dir) = decode(&raw) else { continue };
+            let table = match dir.table {
+                Some((first, bytes)) => {
+                    let mut t = Vec::new();
+                    let sectors = bytes.div_ceil(512);
+                    if bytes as usize != dir.entries.len() * 32 || first < FIRST_DATA || first.saturating_add(sectors) > size || !m.read(first, sectors, &mut t) {
+                        refused = Some((dir.generation, CHECK_BAD));
+                        continue;
+                    }
+                    t.truncate(bytes as usize);
+                    for (e, h) in dir.entries.iter_mut().zip(t.chunks_exact(32)) {
+                        e.hash.copy_from_slice(h);
+                    }
+                    t
                 }
+                None => Vec::new(),
+            };
+            let d = digest(&dir.raw, &table);
+            let Some((verdict, gen, on)) = m.check(dir.generation, &d, dir.tag.as_ref()) else {
+                log!("installed apps: Storage could not check the directory; none loaded");
+                return store;
+            };
+            record = Some((gen, on));
+            match verdict {
+                CHECK_OK | CHECK_NEWER | CHECK_FIRST => {
+                    if best.as_ref().map_or(true, |b| dir.generation.wrapping_sub(b.0) as i32 > 0) {
+                        best = Some((dir.generation, copy, dir, verdict == CHECK_OK));
+                    }
+                }
+                v => refused = Some((dir.generation, v)),
             }
         }
-        let Some((generation, copy, entries)) = best else {
-            log!("installed apps: none yet ({} KiB free)", (store.sectors - FIRST_DATA) / 2);
+        let Some((generation, copy, dir, tagged)) = best else {
+            match (refused, record) {
+                (Some((g, v)), Some((want, true))) => {
+                    log!("installed apps: the directory was {} (generation {}, the record has {}); no app is loaded", if v == CHECK_STALE { "put back from an older state" } else { "changed outside VioletOS" }, g, want);
+                    // The next install is above the record, over copy 0.
+                    store.generation = want;
+                    store.copy = 1;
+                }
+                (Some((g, _)), _) => log!("installed apps: the directory (generation {}) does not verify; no app is loaded", g),
+                _ => log!("installed apps: none yet ({} KiB free)", (store.sectors - FIRST_DATA) / 2),
+            }
             return store;
         };
         store.generation = generation;
         store.copy = copy;
+        if let Some((first, bytes)) = dir.table {
+            store.table = (first, bytes.div_ceil(512));
+        }
         let start = super::sys::now_ns();
-        for e in entries {
+        // What stays in the directory when it is sealed again: every entry
+        // whose stored bytes were read whole.
+        let mut kept = Vec::new();
+        for e in dir.entries {
             let mut data = Vec::new();
             let sectors = (e.len + 511) / 512;
-            if e.first < FIRST_DATA
-                || e.first.saturating_add(sectors) > store.sectors
-                || !read(e.first, sectors, &mut data)
-            {
+            if e.first < FIRST_DATA || e.first.saturating_add(sectors) > store.sectors || !m.read(e.first, sectors, &mut data) {
                 log!("installed apps: cannot read {}", e.name);
                 continue;
             }
             data.truncate(e.len as usize);
-            if crc32(&data) != e.crc {
-                log!("installed apps: {} is damaged and was skipped", e.name);
-                continue;
-            }
             let mut e = e;
+            if tagged {
+                if super::sha256(&data) != e.hash {
+                    log!("installed apps: {} does not match the sealed directory and was refused", e.name);
+                    continue;
+                }
+            } else {
+                if crc32(&data) != e.crc {
+                    log!("installed apps: {} is damaged and was skipped", e.name);
+                    continue;
+                }
+                e.hash = super::sha256(&data);
+            }
+            kept.push(e.clone());
             if is_package(&data) {
                 match unpack(fs, &data) {
                     Ok(n) => log!("installed apps: package {} ({} files)", e.name, n),
@@ -249,7 +333,23 @@ impl Store {
             }
             store.entries.push(e);
         }
+        if !tagged {
+            // Written by an earlier build (or before this one ran): sealed
+            // now, so from here on it is checked like any other. What is in
+            // memory stays as loaded (as before, a program that did not load
+            // leaves the directory at the next install or removal).
+            let loaded = core::mem::take(&mut store.entries);
+            if store.commit(m, kept) {
+                log!("installed apps: directory sealed (generation {})", store.generation);
+            } else {
+                log!("installed apps: could not seal the directory (generation {})", generation);
+            }
+            store.entries = loaded;
+        }
         store.titles(fs, None);
+        if tagged {
+            log!("installed apps: directory generation {} checked", generation);
+        }
         log!("installed apps: {} loaded in {} ms", store.entries.len(), (super::sys::now_ns() - start) / 1_000_000);
         store
     }
@@ -275,21 +375,41 @@ impl Store {
         }
     }
 
-    fn commit(&mut self, entries: Vec<Entry>) -> bool {
+    /// Write `entries` as the next directory: its hash table into free
+    /// sectors, then the directory, tagged by Storage, over the older copy,
+    /// flushed, and Storage told (the record moves up to it).
+    fn commit(&mut self, m: &mut dyn Medium, entries: Vec<Entry>) -> bool {
         let generation = self.generation.wrapping_add(1);
         let target = 1 - self.copy;
-        if !write(target * DIR_SECTORS, &encode(generation, &entries)) || !flush() {
+        let table = hashes(&entries);
+        let sectors = (table.len() as u32).div_ceil(512).max(1);
+        // Not over the current table or any program the current directory
+        // names (one this replaces or removes included): that directory is
+        // the one in effect until this one is durable.
+        let mut other: Vec<(u32, u32)> = self.entries.iter().map(|e| (e.first, e.len.div_ceil(512))).collect();
+        other.push(self.table);
+        let Some(first) = self.place(&entries, &other, sectors) else { return false };
+        let mut raw = encode(generation, &entries, (first, table.len() as u32));
+        let d = digest(&raw, &table);
+        let Some(tag) = m.seal(generation, &d) else { return false };
+        finish(&mut raw, &tag);
+        if !m.write(first, &table) || !m.flush() || !m.write(target * DIR_SECTORS, &raw) || !m.flush() {
             return false;
         }
+        // The write is durable; if this answer is lost, the next start moves the record.
+        let _ = m.check(generation, &d, Some(&tag));
         self.generation = generation;
         self.copy = target;
+        self.table = (first, sectors);
         self.entries = entries;
         true
     }
 
-    /// First free run of `sectors` after the directories, between the programs kept.
-    fn place(&self, keep: &[Entry], sectors: u32) -> Option<u32> {
+    /// First free run of `sectors` after the directories, between the
+    /// programs kept and the `other` runs (first, sectors) in use.
+    fn place(&self, keep: &[Entry], other: &[(u32, u32)], sectors: u32) -> Option<u32> {
         let mut used: Vec<(u32, u32)> = keep.iter().map(|e| (e.first, e.first + (e.len + 511) / 512)).collect();
+        used.extend(other.iter().filter(|r| r.1 != 0).map(|r| (r.0, r.0 + r.1)));
         used.sort();
         let mut at = FIRST_DATA;
         for (a, b) in used {
@@ -305,7 +425,7 @@ impl Store {
     /// flag is set when a package replacing an installed one is stored but its
     /// files come only after a restart: the heap could not hold it unpacked
     /// next to the package it replaces, whose files stay until then.
-    pub fn install(&mut self, fs: &mut Fs, name: &str, title: &str, time: u32) -> Result<(usize, bool), &'static str> {
+    pub fn install(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, time: u32) -> Result<(usize, bool), &'static str> {
         if self.sectors == 0 {
             return Err("no app storage");
         }
@@ -327,8 +447,8 @@ impl Store {
             return Err("too many installed apps");
         }
         let sectors = ((data.len() + 511) / 512) as u32;
-        // The previous directory still references the old program until commit.
-        let first = self.place(&self.entries, sectors).ok_or("no room to stage the program")?;
+        // The previous directory still references the old program and table until commit.
+        let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
         let package = is_package(&data);
         let replaces_package = existing.is_some_and(|i| self.entries[i].package);
         let mut after_restart = false;
@@ -351,21 +471,21 @@ impl Store {
         if !package && super::policy::envelope(program.as_deref().unwrap_or(&data)) == (Some(""), &[][..]) {
             return Err("damaged manifest");
         }
-        if !write(first, &data) || !flush() {
+        if !m.write(first, &data) || !m.flush() {
             return Err("write failed");
         }
         let mut entries = self.entries.clone();
         let title: String = title.chars().filter(|c| *c != '\t' && *c != '\n').take(23).collect();
-        let (bytes, crc) = (data.len(), crc32(&data));
+        let (bytes, crc, hash) = (data.len(), crc32(&data), super::sha256(&data));
         // An Agent-built app's manifest travels at the end of its program (policy.rs `envelope`).
         let (manifest, program) = if package { (String::new(), Vec::new()) } else { unwrap_manifest(program.unwrap_or(data)) };
-        let entry = Entry { name: String::from(name), title, first, len: bytes as u32, crc, time, package, manifest };
+        let entry = Entry { name: String::from(name), title, first, len: bytes as u32, crc, time, hash, package, manifest };
         if let Some(index) = existing {
             entries[index] = entry;
         } else {
             entries.push(entry);
         }
-        if !self.commit(entries) {
+        if !self.commit(m, entries) {
             return Err("directory write failed");
         }
         if package {
@@ -378,12 +498,12 @@ impl Store {
     }
 
     /// Forget an installed program and remove it from /apps.
-    pub fn remove(&mut self, fs: &mut Fs, name: &str) -> Result<(), &'static str> {
+    pub fn remove(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str) -> Result<(), &'static str> {
         if !self.entries.iter().any(|e| e.name == name) {
             return Err("not installed");
         }
         let keep: Vec<Entry> = self.entries.iter().filter(|e| e.name != name).cloned().collect();
-        if !self.commit(keep) {
+        if !self.commit(m, keep) {
             return Err("directory write failed");
         }
         // A removed package's files stay until the next restart.
@@ -400,7 +520,7 @@ impl Store {
             // A package (Python) is marked, so Settings does not offer it as an app.
             s.push_str(&alloc::format!("{}\t{}\t{}{}\n", e.name, e.len, e.title, if e.package { "\tpackage" } else { "" }));
         }
-        let used: u32 = self.entries.iter().map(|e| (e.len + 511) / 512).sum();
+        let used: u32 = self.entries.iter().map(|e| (e.len + 511) / 512).sum::<u32>() + self.table.1;
         let free = self.sectors.saturating_sub(FIRST_DATA).saturating_sub(used);
         s.push_str(&alloc::format!(".free\t{}\t\n", u64::from(free) * 512));
         s
@@ -482,16 +602,25 @@ mod tests {
     use super::*;
     #[test]
     fn directory_round_trip() {
-        let e = Entry { name: "scorekeeper".into(), title: "Scorekeeper".into(), first: 8, len: 1000, crc: 7, time: 9, package: false, manifest: String::new() };
-        let raw = encode(3, &[e]);
-        let (g, entries) = decode(&raw).unwrap();
-        assert_eq!(g, 3);
-        assert_eq!(entries[0].name, "scorekeeper");
-        assert_eq!(entries[0].title, "Scorekeeper");
-        assert_eq!(entries[0].len, 1000);
+        let e = Entry { name: "scorekeeper".into(), title: "Scorekeeper".into(), first: 8, len: 1000, crc: 7, time: 9, ..Entry::default() };
+        let mut raw = encode(3, &[e], (20, 32));
+        finish(&mut raw, &[7; 32]);
+        let d = decode(&raw).unwrap();
+        assert_eq!(d.generation, 3);
+        assert_eq!(d.entries[0].name, "scorekeeper");
+        assert_eq!(d.entries[0].title, "Scorekeeper");
+        assert_eq!(d.entries[0].len, 1000);
+        assert_eq!((d.table, d.tag), (Some((20, 32)), Some([7; 32])));
         let mut bad = raw.clone();
         bad[100] ^= 1;
         assert!(decode(&bad).is_none());
+        // An earlier build's directory: no table, no tag, still read.
+        raw[16..32].fill(0);
+        raw[TAG_AT..].fill(0);
+        let crc = crc32(&raw[16..2048]);
+        raw[12..16].copy_from_slice(&crc.to_le_bytes());
+        let d = decode(&raw).unwrap();
+        assert_eq!((d.table, d.tag, d.entries.len()), (None, None, 1));
     }
     #[test]
     fn packages_stay_in_bin_and_lib() {

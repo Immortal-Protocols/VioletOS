@@ -158,6 +158,61 @@ static int boot_token(const char *s,int n,const char *token) {
     }
     return 0;
 }
+// The chip's speed bin, for Power's operating points (targets/moto-g-pure/
+// cpufreq.rs `cpu_level`): LK passes the eFuse words it read as /chosen
+// "atag,devinfo" (its own words, little-endian), and the vendor kernel takes
+// data words 30 (segment) and 132 ("ly"). Left at 0x43ffff60, sixteen words:
+// "DEV" and 1 if found, the property's length in words, then its words 0-2,
+// 31-35 and 133-137 (the data's first word is the property's word 1 or 2).
+static void devinfo_handoff(const void *dt) {
+    volatile uint32_t *out = (volatile uint32_t *)0x43ffff60;
+    for (unsigned i = 0; i < 16; i++) out[i] = 0;
+    int chosen = fdt_path_offset(dt, "/chosen"), len;
+    const uint32_t *p = fdt_getprop(dt, chosen, "atag,devinfo", &len);
+    if (!p || len < 4 * 138) { out[0] = 0x44455600u; return; }
+    out[1] = (unsigned)len / 4;
+    static const unsigned char words[14] = {0, 1, 2, 31, 32, 33, 34, 35, 133, 134, 135, 136, 137, 3};
+    for (unsigned i = 0; i < 14; i++) out[2 + i] = p[words[i]];
+    out[0] = 0x44455601u;
+}
+// Bring-up: the I2C devices LK's device tree lists (its overlay is not in
+// the factory image), at 0x43fffe00: up to 15 records of four words, the
+// bus's base address, the device's address and the first eight bytes of
+// its compatible string, after a count. Read by Power's `power hw 12-16`.
+// One pass over the tree, keeping the parent at each depth (a lookup of
+// each node's parent is quadratic, which a watchdog outlasts on this tree).
+static void i2c_handoff(const void *dt) {
+    volatile uint32_t *out = (volatile uint32_t *)0x43fffe00;
+    for (unsigned i = 0; i < 64; i++) out[i] = 0;
+    enum { DEPTH = 16 };
+    int parents[DEPTH];
+    unsigned bus[DEPTH], n = 0, visited = 0;
+    int depth = 0;
+    for (int node = fdt_next_node(dt, -1, &depth); node >= 0 && depth >= 0 && visited < 20000;
+         node = fdt_next_node(dt, node, &depth), visited++) {
+        if (depth >= DEPTH) continue;
+        parents[depth] = node;
+        int len;
+        const char *c = fdt_getprop(dt, node, "compatible", &len);
+        unsigned here = 0;
+        for (int i = 0; c && i + 3 <= len; i++) here |= c[i] == 'i' && c[i + 1] == '2' && c[i + 2] == 'c';
+        const uint32_t *reg = fdt_getprop(dt, node, "reg", &len);
+        unsigned base = here && reg && len >= 8 ? fdt32_to_cpu(reg[1]) : 0;
+        bus[depth] = base;
+        if (depth == 0 || !bus[depth - 1] || !reg || !c || n >= 15) continue;
+        volatile uint32_t *r = out + 4 + 4 * n++;
+        r[0] = bus[depth - 1];
+        r[1] = fdt32_to_cpu(reg[0]);
+        unsigned char name[8] = {0};
+        const char *cc = fdt_getprop(dt, node, "compatible", &len);
+        for (unsigned i = 0; i < 8 && (int)i < len && cc[i]; i++) name[i] = (unsigned char)cc[i];
+        r[2] = name[0] | name[1] << 8 | name[2] << 16 | (uint32_t)name[3] << 24;
+        r[3] = name[4] | name[5] << 8 | name[6] << 16 | (uint32_t)name[7] << 24;
+    }
+    (void)parents;
+    out[1] = visited;
+    out[0] = 0x49324300u | n;
+}
 static unsigned radio_profile(const void *dt) {
     int chosen=fdt_path_offset(dt,"/chosen"),len;
     const char *props[]={"mmi,bootconfig","bootargs"};
@@ -392,9 +447,11 @@ void prepare(const void *dt)
     }
     extern char radio_firmware[], radio_firmware_end[];
     unsigned length = radio_firmware_end - radio_firmware;
-    if (length > 0x1fffc0) return;
+    if (length > 0x1ffe00) return;
     stage_ram((void *)0x43e00000, 0, 0x200000);
     stage_ram((void *)0x43e00000, (const void *)radio_firmware, length);
+    devinfo_handoff(dt);
+    i2c_handoff(dt);
     unsigned profile=radio_profile(dt);
     *(volatile unsigned *)0x43fffff8 = profile;
     // "PAN" tag plus the panel index, so touch can tell a missing value from panel 0.

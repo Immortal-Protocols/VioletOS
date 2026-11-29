@@ -90,7 +90,7 @@ fn consent_is_policys_answer_for_an_image_app_and_no_prompt_comes_up() {
     assert_eq!(w.app(probe).sys("consent mic"), "deny");
     assert_eq!(w.app(probe).sys("consent hci"), "deny");
     assert_eq!(w.app(probe).open("/dev/violet/camera", O_RDONLY), Err(EACCES));
-    assert_eq!(w.app(probe).sys("consent everything"), "error usage: consent net|mic|camera|hci");
+    assert_eq!(w.app(probe).sys("consent everything"), "error usage: consent net|mic|camera|bluetooth");
     assert_eq!(w.logged("trusted ui: prompt"), 0);
     assert_eq!(w.mode(), Mode::App);
 }
@@ -152,21 +152,18 @@ fn a_passcode_locks_the_next_boot_with_a_back_off() {
     w.enter("1357");
     w.enter("1357");
     assert_eq!(w.logged("trusted ui: passcode set"), 1, "{}", w.log());
-    // The record is the runtime's file: no app can read or remove it.
-    assert!(w.rt.fs.contents("/data/.lock").is_some());
+    // No record of it in /data: it is in Storage's key block alone.
+    assert!(w.rt.fs.contents("/data/.lock").is_none());
     assert_eq!(w.app(settings).read_file("/data/.lock"), Err(ENOENT));
-    assert_eq!(w.app(settings).unlink("/data/.lock"), Err(ENOENT));
 
-    // Second boot on the same disk: locked from the start.
+    // Second boot on the same disk: locked from the start, /data closed, no app running.
     let mut w = w.reboot();
     assert!(w.locked());
     assert_eq!(w.logged("trusted ui: locked"), 1);
     assert!(band_is_system(&w) && w.screen.pixel(45, 805) == PANEL && w.screen.pixel(360, 700) == BG, "lock screen drawn");
     // A tap where Home's Settings icon is opens nothing.
     assert_eq!(w.tap(360, 400), None);
-    let home = w.rt.home.unwrap();
-    assert_eq!(w.app(home).sys("open /apps/settings"), "error locked");
-    assert_eq!(w.rt.apps.iter().flatten().count(), 1);
+    assert_eq!(w.rt.apps.iter().flatten().count(), 0, "nothing runs before the passcode opens /data");
     // Five wrong passcodes, each counted (and saved before it is checked).
     for n in 1..=5 {
         w.enter("0000");
@@ -182,6 +179,8 @@ fn a_passcode_locks_the_next_boot_with_a_back_off() {
     w.enter("1357");
     assert!(!w.locked());
     assert_eq!(w.logged("trusted ui: unlocked"), 1);
+    assert_eq!(w.logged("trusted ui: volume open"), 1);
+    let home = w.rt.home.expect("Home starts once /data is open");
     assert_eq!(w.screen.pixel(700, 2), BAND_BG);
 
     // Home's Lock locks the phone at once; the passcode unlocks it.
@@ -199,7 +198,7 @@ fn a_passcode_locks_the_next_boot_with_a_back_off() {
     w.settle();
     assert!(w.locked());
     assert!((200..520).step_by(2).any(|x| (440..462).any(|y| w.screen.pixel(x, y) == INK)), "the lock screen does not show the notification count");
-    crate::open::trusted_ui::with(|s| assert_eq!(s.ui.notes.summary(), "1 NOTIFICATION"));
+    crate::open::trusted_ui::with(|s| assert_eq!(s.notes.summary(), "1 NOTIFICATION"));
     assert_eq!(w.app(probe).sys("notifications"), "error locked", "its text is not shown or handed out while locked");
     w.enter("1357");
     assert!(!w.locked());
@@ -215,18 +214,6 @@ fn a_passcode_locks_the_next_boot_with_a_back_off() {
     w.enter("1357");
     assert!(w.locked(), "a restart cleared the back-off");
     assert_eq!(w.logged("trusted ui: passcode not checked: waiting"), 1);
-}
-
-#[test]
-fn a_data_volume_that_cannot_be_read_stays_locked() {
-    // Fail closed: a missing /data/.lock proves nothing if Storage could not list its files.
-    let (image, mut kept) = phone().shutdown();
-    kept.unreadable = true;
-    let mut w = World::boot_with(image, kept, 3);
-    assert!(w.locked());
-    w.enter("0000");
-    w.enter("1357");
-    assert!(w.locked(), "no passcode opens a phone whose passcode file could not be read");
 }
 
 #[test]

@@ -428,6 +428,28 @@ pub fn run() -> ! {
                 }
                 send(&out, len);
             }
+            // SMP (AArch64 loader): each core's PSCI CPU_ON answer, its "UP" mark
+            // and the exception level it came up at (supervisor.c words 96-119).
+            (0xc0, 0x5b, 0, 0) => {
+                // One EP0 packet (64 bytes): the eight answers, then a bit per
+                // core that came up and two bits per core for its level.
+                let w = |i: usize| unsafe { (0x09202000 as *const u32).add(i).read_volatile() };
+                let mut out = [0; 60];
+                out[..4].copy_from_slice(b"VCO1");
+                let (mut up, mut el) = (0u32, 0u32);
+                for n in 0..8 {
+                    out[4 + 4 * n..8 + 4 * n].copy_from_slice(&w(96 + n).to_le_bytes());
+                    up |= u32::from(w(104 + n) == 0x5055) << n | u32::from(w(104 + n) == 0x4d4d) << (8 + n);
+                    el |= (w(112 + n) & 15) << (4 * n);
+                }
+                out[36..40].copy_from_slice(&up.to_le_bytes());
+                out[40..44].copy_from_slice(&el.to_le_bytes());
+                // A probe image's exceptions: each core's EC << 8 | level, two bytes.
+                for n in 0..8 {
+                    out[44 + 2 * n..46 + 2 * n].copy_from_slice(&(w(120 + n) as u16).to_le_bytes());
+                }
+                send(&out, len);
+            }
             // The AArch64 handset's boot-slot mark (supervisor.c mark_running_slot):
             // the loader's "SL" word, Storage's status, the attempts, whether it
             // wrote, the slot, misc's record as read and its slot halfwords after.
@@ -494,6 +516,17 @@ pub fn run() -> ! {
                 let src = (0x09205000 + usize::from(chunk) * 64) as *const u8;
                 for (i, dest) in out.iter_mut().enumerate() {
                     *dest = unsafe { src.add(i).read_volatile() };
+                }
+                send(&out, len);
+            }
+            // Display's status page (services/display/process.rs `publish`):
+            // the frame budget, the hardware layer and the display engine's
+            // registers, 16 words per request selected by the index.
+            (0xc0, 0x46, 0, page) if page < 32 => {
+                let mut out = [0; 64];
+                let src = (0x09209000 + usize::from(page) * 64) as *const u32;
+                for (i, dest) in out.chunks_exact_mut(4).enumerate() {
+                    dest.copy_from_slice(&unsafe { src.add(i).read_volatile() }.to_le_bytes());
                 }
                 send(&out, len);
             }

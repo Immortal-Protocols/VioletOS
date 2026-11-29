@@ -4,9 +4,14 @@
 //!
 //! A client's present goes scene.rs `submit` (which rows may change), then
 //! one composition: every damaged rectangle is drawn from the client's
-//! surface with the blits in blit.rs, the changed rows are published for the
-//! QEMU viewer, and the time it took is recorded against the frame budget.
+//! surface with the blits in blit.rs, the rows written are cleaned to memory
+//! for the display engine, the changed rows are published for the QEMU
+//! viewer, and the time it took is recorded against the frame budget. The
+//! clients are the built-in apps (240 x 400, scaled) and the Open Runtime
+//! (a full 720 x 1600 surface, `present_open`); the system's own drawing
+//! (the band and the trusted UI, ui.rs) goes through `finish` too.
 use super::blit;
+use super::planes;
 use super::scene::{Budget, Rect, Refusal, Scene, H, SCREEN, STATS_WORDS, W};
 
 /// Visible pixels, and the words after them that the panel never shows (the
@@ -35,16 +40,91 @@ pub trait Hardware {
     /// A wrapping counter and its rate.
     fn ticks(&mut self) -> u32;
     fn ticks_per_ms(&mut self) -> u32;
+    /// Copy rectangle `r` of the Open Runtime's surface (720 x 1600, the
+    /// same coordinates) to scanout.
+    fn open_rows(&mut self, _r: Rect) {}
+    /// Rows y0..y1 of scanout were written: write them back to memory, where
+    /// the display engine reads them (scanout is mapped cached).
+    fn clean(&mut self, _y0: u32, _y1: u32) {}
+    /// The system font's columns for a character (src/glyphs.h), if it has one.
+    fn glyph(&self, _c: u8) -> Option<[u8; 5]> {
+        None
+    }
+    /// The board can show the Open Runtime's surface as a hardware layer
+    /// over scanout (planes.rs). Without one, its rows are copied.
+    fn has_open_layer(&mut self) -> bool {
+        false
+    }
+    /// Show the Open Runtime's surface on rows `rows` of the screen as that
+    /// layer (Some), or stop showing it (None). False: it did not happen.
+    fn open_layer(&mut self, _rows: Option<Rect>) -> bool {
+        false
+    }
+    /// Rectangle `r` of the Open Runtime's surface (mapped cached) back to
+    /// memory, where the layer reads it.
+    fn clean_open(&mut self, _r: Rect) {}
 }
+
+/// The Open Runtime's rows are copied and cleaned to memory this many at a
+/// time: it checked the beam just before it asked (runtime/open/scanout.rs),
+/// and each band must reach DRAM well ahead of the panel.
+pub const OPEN_BAND: u32 = 16;
 
 pub struct Compositor {
     pub scene: Scene,
     pub budget: Budget,
+    /// The rows the Open Runtime's surface is shown on as a hardware layer
+    /// (planes.rs), or None: its rows are copied into scanout.
+    pub layer: Option<Rect>,
+    layer_client: u32,
+    /// Compositions that cleaned the surface for the layer instead of
+    /// copying it.
+    pub layer_frames: u32,
 }
 
 impl Compositor {
     pub const fn new() -> Compositor {
-        Compositor { scene: Scene::new(), budget: Budget::new() }
+        Compositor { scene: Scene::new(), budget: Budget::new(), layer: None, layer_client: 0, layer_frames: 0 }
+    }
+
+    /// Turn the hardware layer on or off as the scene now allows
+    /// (planes::open_layer_rows for the Open Runtime, `open`; 0 when the
+    /// caller knows it is not in front: the layer goes). Before
+    /// anything is drawn for a change of scene: off before a built-in app,
+    /// the lock screen or the pad is drawn in scanout under it, and on only
+    /// once what the panel will read of the surface is in memory.
+    pub fn sync_layer(&mut self, hw: &mut impl Hardware, open: u32) {
+        let want = if hw.has_open_layer() { planes::open_layer_rows(&self.scene, open) } else { None };
+        if want == self.layer {
+            return;
+        }
+        if let Some(old) = self.layer.take() {
+            hw.open_layer(None);
+            // Scanout under the layer was not kept up: it holds whatever was
+            // drawn there before (the lock screen, another app). While the
+            // client is still in front and the screen on, its rows get what
+            // the layer showed an instant ago, from its surface, so scanout
+            // is what the copy would have left. Also when system UI is about
+            // to cover them: a prompt over an app draws only its box, and
+            // around it the panel shows scanout.
+            let rows = old.intersect(&self.scene.client_rows());
+            if want.is_none() && self.scene.front() == self.layer_client && self.scene.is_on() && !rows.is_empty() {
+                let t0 = hw.ticks();
+                copy_open(hw, rows);
+                self.record(hw, t0, rows.area(), rows.y0, rows.y1, false);
+            }
+        }
+        if let Some(r) = want {
+            hw.clean_open(r);
+            if hw.open_layer(Some(r)) {
+                self.layer = Some(r);
+                self.layer_client = open;
+                // What was damaged in the client's rows is now read from the
+                // surface itself; nothing else in `damage` is the client's to
+                // compose.
+                self.scene.damage.clear();
+            }
+        }
     }
 
     /// Built-in app `client` (in front: Runtime forwards a present from no
@@ -55,6 +135,11 @@ impl Compositor {
         if self.scene.front() != client || self.scene.scale() != (CLASSIC_SX, CLASSIC_SY) {
             self.scene.set_front(client, CLASSIC_SX, CLASSIC_SY)?;
             self.scene.damage.clear();
+        }
+        // The Open Runtime's layer goes before the app's rows are drawn under it.
+        if let Some(_) = self.layer {
+            hw.open_layer(None);
+            self.layer = None;
         }
         let shown = self.scene.submit(client, Rect::new(0, first, CLASSIC_W as u32, end))?;
         let t0 = hw.ticks();
@@ -85,43 +170,52 @@ impl Compositor {
         Ok(shown)
     }
 
-    /// A client with a full-size surface (720 x 1600, as the Open Runtime's
-    /// would be once it submits instead of writing scanout: README.md)
-    /// changed `r` of it. Who is in front is not the client's to say:
-    /// `scene.set_front` is called for whoever Runtime puts there.
-    pub fn present_surface(&mut self, hw: &mut impl Hardware, client: u32, surface: &[u32], r: Rect) -> Result<Rect, Refusal> {
+    /// The Open Runtime (`client`, with its full-size surface) changed `r`
+    /// of it. Who is in front is not the client's to say: `scene.set_front`
+    /// is called for it when Runtime has put it there (server.rs).
+    pub fn present_open(&mut self, hw: &mut impl Hardware, client: u32, r: Rect) -> Result<Rect, Refusal> {
         if client == 0 || self.scene.front() != client {
             return Err(Refusal::NotFront);
         }
-        if surface.len() < PIXELS || self.scene.scale() != (1, 1) {
+        if self.scene.scale() != (1, 1) {
             return Err(Refusal::Invalid);
         }
         let shown = self.scene.submit(client, r)?;
-        self.compose_surface(hw, surface);
+        self.sync_layer(hw, client);
+        self.compose_open(hw);
         Ok(shown)
     }
 
-    /// Draw every damaged client row from `surface` (the front client's).
-    pub fn compose_surface(&mut self, hw: &mut impl Hardware, surface: &[u32]) {
+    /// Draw every damaged client row from the Open Runtime's surface (never
+    /// a system row: each rectangle is cut to the client's region first).
+    pub fn compose_open(&mut self, hw: &mut impl Hardware) {
         let t0 = hw.ticks();
         let allowed = self.scene.client_region();
         let (mut pixels, mut lo, mut hi) = (0, H, 0);
+        // The layer shows the surface itself: its changed rows need only
+        // reach memory (Display's clean), and scanout is not written.
+        let layer = self.layer.filter(|l| *l == allowed);
         for i in 0..self.scene.damage.len() {
             let r = self.scene.damage.rect(i).intersect(&allowed);
             if r.is_empty() {
                 continue;
             }
-            for y in r.y0..r.y1 {
-                if let Some(row) = surface.get((y * W) as usize..((y + 1) * W) as usize) {
-                    draw(hw, y, r.x0, r.x1, row);
-                }
+            if layer.is_some() {
+                hw.clean_open(r);
+                pixels += r.area();
+                continue;
             }
+            copy_open(hw, r);
             pixels += r.area();
             lo = lo.min(r.y0);
             hi = hi.max(r.y1);
         }
         self.scene.damage.clear();
-        self.finish(hw, t0, pixels, lo, hi);
+        if layer.is_some() {
+            self.layer_frames = self.layer_frames.wrapping_add(1);
+        }
+        // Cleaned band by band above.
+        self.record(hw, t0, pixels, lo, hi, false);
     }
 
     /// The system's own drawing: `r` filled with `color`, where it is the
@@ -143,6 +237,9 @@ impl Compositor {
     /// The screen goes dark (the phone sleeps or wakes: the app in front
     /// draws again when it is shown).
     pub fn clear(&mut self, hw: &mut impl Hardware) {
+        if self.layer.take().is_some() {
+            hw.open_layer(None);
+        }
         let t0 = hw.ticks();
         if let Some(d) = hw.scanout().get_mut(..PIXELS) {
             blit::fill(d, 0);
@@ -151,8 +248,17 @@ impl Compositor {
         self.finish(hw, t0, SCREEN.area(), 0, H);
     }
 
-    fn finish(&mut self, hw: &mut impl Hardware, t0: u32, pixels: u64, y0: u32, y1: u32) {
+    /// A composition that began at counter reading t0 wrote `pixels` of
+    /// rows y0..y1: clean them, tell the viewer, and record the cost.
+    pub fn finish(&mut self, hw: &mut impl Hardware, t0: u32, pixels: u64, y0: u32, y1: u32) {
+        self.record(hw, t0, pixels, y0, y1, true);
+    }
+
+    fn record(&mut self, hw: &mut impl Hardware, t0: u32, pixels: u64, y0: u32, y1: u32, clean: bool) {
         if y0 < y1 {
+            if clean {
+                hw.clean(y0, y1.min(H));
+            }
             if let Some(tail) = hw.scanout().get_mut(PIXELS..) {
                 mark_dirty(tail, y0, y1);
             }
@@ -169,6 +275,18 @@ impl Compositor {
                 unsafe { core::ptr::write_volatile(d, words[0]) };
             }
         }
+    }
+}
+
+/// Rectangle `r` of the Open Runtime's surface into scanout and to memory,
+/// OPEN_BAND rows at a time.
+fn copy_open(hw: &mut impl Hardware, r: Rect) {
+    let mut y = r.y0;
+    while y < r.y1 {
+        let end = (y + OPEN_BAND).min(r.y1);
+        hw.open_rows(Rect::new(r.x0, y, r.x1, end));
+        hw.clean(y, end);
+        y = end;
     }
 }
 

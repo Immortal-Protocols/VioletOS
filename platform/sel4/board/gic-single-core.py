@@ -1,11 +1,16 @@
 """Add an Ellis-only GIC mapping to the disposable upstream source checkout:
 the distributor and one 128 KiB redistributor frame per core the kernel
-boots (KernelMaxNumNodes, at most 4: cluster 0 of the MT6765)."""
+boots (KernelMaxNumNodes). The 32-bit kernel maps four (cluster 0 of the
+MT6765: its 1 MiB device window holds no more); VIOLET_GIC_FRAMES gives
+the bytes to map, 0x100000 for the AArch64 kernel's eight (both clusters,
+kernel/sel4/aarch64/build.py)."""
 from pathlib import Path
+import os
 import re
 import sys
 src=Path(sys.argv[1])
-FRAMES=0x80000  # four cores' redistributors; the kernel uses the frames it has cores for
+# The redistributors' bytes; the kernel uses the frames it has cores for.
+FRAMES=int(os.environ.get("VIOLET_GIC_FRAMES","0x80000"),0)
 rules=src/"tools/hardware.yml"
 text=rules.read_text()
 anchor="  - compatible:\n      - arm,gic-v3"

@@ -57,7 +57,7 @@ for source in [repo/"services/touch/events.c", repo/"services/storage/storage_ip
     run(common+incs+defines+["-DVIOLET_COMPONENT","-I",out,"-I",platform_include,"-std=gnu11","-c",source,"-o",obj])
     shims.append(obj)
 only=os.environ.get("VIOLET_COMPONENT_ONLY")
-selected=None if variant=="qemu" else {"launcher","runtime","touch","display","storage","power","radio","usb-diagnostics","audio","open","camera","sentinel"}
+selected=None if variant=="qemu" else {"launcher","runtime","touch","display","storage","power","radio","usb-diagnostics","audio","open","camera","sentinel","procmgr"}
 storage_backend=repo/"targets/moto-g-pure/emmc.rs" if variant=="moto" else None
 components(repo,out,cc,common,incs,rustc,shims,only,selected,storage_backend,variant)
 if only or (variant=="qemu" and os.environ.get("VIOLET_APP_DIR")): sys.exit(0)
@@ -192,7 +192,7 @@ if variant=="moto":
     assert hashlib.sha256(stock).hexdigest()=="36adc5df15662da6140e14b81dbd2de4b0701164c2198f99608bee710d4dac0a"
     # The bootloader loads the ramdisk; VioletOS's loader copies it to the open apps' window.
     image=rebuild_v2(stock,(out/"initfs.cpio").read_bytes(),kernel=z)
-    # The storage marker, volume, boot history and catalog banks (1.25 MiB of
+    # The storage marker, volume, boot history and catalog banks (1.4375 MiB of
     # catalog each) after it, as the AArch64 build lays them out too.
     from phone_image import handset_storage
     import package_format

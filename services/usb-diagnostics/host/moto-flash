@@ -235,7 +235,7 @@ def main():
     parser.add_argument("--fastboot-only", action="store_true",
                         help="stop in fastboot without flashing")
     parser.add_argument("--wipe-storage", action="store_true",
-                        help="also erase the handset's saved app data and Wi-Fi networks")
+                        help="also erase the handset's saved app data and Wi-Fi networks (and the root key of /data)")
     parser.add_argument("--take-userdata", action="store_true",
                         help="ERASES ANDROID: claim its userdata partition for VioletOS's apps and put VioletOS in slot A too")
     parser.add_argument("--slot-a", action="store_true",

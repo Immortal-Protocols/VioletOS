@@ -11,25 +11,15 @@
 // On entry to the kernel: x0, x1 the bootstrap task image's physical range,
 // x2 its physical minus virtual offset, x3 its entry point, x4 and x5 the
 // device tree (none is passed).
-.section .text
-.global _start
-_start:
-    msr     daifset, #0xf
-    mrs     x9, CurrentEL
-    cmp     x9, #(1 << 2)
-    b.ne    stop                    // only EL1: the kernel is not built as a hypervisor
-    // As the handset's firmware does: every private interrupt of this core
-    // is non-secure Group 1, so the kernel's timer interrupt is delivered.
-    ldr     x9, =GICR_IGROUPR0
-    mov     w10, #0xffffffff
-    str     w10, [x9]
-    // Memory attributes by index, as the kernel's page tables use them:
-    // 0 device nGnRnE, 1 device nGnRE, 2 device GRE, 3 normal uncached,
-    // 4 normal, 5 normal write-through.
+// The boot page tables, memory attributes by index as the kernel's page
+// tables use them (0 device nGnRnE, 1 device nGnRE, 2 device GRE, 3 normal
+// uncached, 4 normal, 5 normal write-through), 48-bit addresses in both
+// halves, 4 KiB granule, cached inner-shareable table walks, 16-bit ASIDs,
+// the physical address size the CPU reports; then MMU and caches on. Every
+// core runs it (the secondaries below too).
+.macro boot_mmu
     ldr     x9, =0x0000aaff440c0400
     msr     mair_el1, x9
-    // 48-bit addresses in both halves, 4 KiB granule, cached inner-shareable
-    // table walks, 16-bit ASIDs; the physical address size the CPU reports.
     ldr     x9, =((16) | (1 << 8) | (1 << 10) | (3 << 12) | (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30) | (1 << 36))
     mrs     x10, id_aa64mmfr0_el1
     bfi     x9, x10, #32, #3
@@ -48,6 +38,21 @@ _start:
     orr     x9, x9, #(1 << 12)      // instruction cache
     msr     sctlr_el1, x9
     isb
+.endm
+
+.section .text
+.global _start
+_start:
+    msr     daifset, #0xf
+    mrs     x9, CurrentEL
+    cmp     x9, #(1 << 2)
+    b.ne    stop                    // only EL1: the kernel is not built as a hypervisor
+    // As the handset's firmware does: every private interrupt of this core
+    // is non-secure Group 1, so the kernel's timer interrupt is delivered.
+    ldr     x9, =GICR_IGROUPR0
+    mov     w10, #0xffffffff
+    str     w10, [x9]
+    boot_mmu
 #ifdef VERIFY_ENTRY
     // Verified boot (verify.c, the system image only): the kernel and the
     // root task, where stage.S put them, against the signed boot manifest.
@@ -63,6 +68,39 @@ _start:
     isb
     cbz     x0, stop
 #endif
+#if CORES > 1
+    // SMP: cores 1 to CORES-1 with PSCI CPU_ON, QEMU's own (by HVC: this
+    // machine has no EL2 or EL3). QEMU virt numbers its cores in MPIDR's
+    // Aff0. Each starts at `secondary` with its number, which is the
+    // kernel's logical core ID; the kernel holds it until this core is ready.
+    mov     x19, #1
+1:  ldr     x0, =0xc4000003         // CPU_ON (SMC64)
+    mov     x1, x19
+    adr     x2, secondary
+    mov     x3, x19
+    hvc     #0
+    add     x19, x19, #1
+    cmp     x19, #CORES
+    b.lt    1b
+#endif
+    msr     tpidr_el1, xzr          // this core is the kernel's core 0
+    b       enter
+
+#if CORES > 1
+// A secondary core: EL1, MMU off, x0 its number. Its private interrupts in
+// nonsecure Group 1 (its redistributor's SGI frame, 128 KiB apart), the boot
+// page tables, then the kernel entry with the boot core's arguments.
+secondary:
+    msr     daifset, #0xf
+    mov     x19, x0
+    ldr     x9, =GICR_IGROUPR0
+    add     x9, x9, x19, lsl #17
+    mov     w10, #0xffffffff
+    str     w10, [x9]
+    boot_mmu
+    msr     tpidr_el1, x19
+#endif
+enter:
     ldr     x0, =ROOT_PA_START
     ldr     x1, =ROOT_PA_END
     ldr     x2, =ROOT_PV_OFFSET

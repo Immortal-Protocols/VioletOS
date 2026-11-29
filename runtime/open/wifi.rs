@@ -6,9 +6,30 @@
 //!                           (hosting: Radio hosts Phone Internet, not a network)
 //!   wifi scan               start a scan (answers at once; poll "wifi")
 //!   wifi list               one line per network from the last scan:
-//!                           id=ID channel=N security=wpa2|open|other ssid=HEX
-//!   wifi join ID [PMK]      join a network; PMK is 64 hex digits for WPA2
+//!                           id=ID channel=N security=S ssid=HEX, S one of
+//!                           wpa2, wpa3 (SAE only), wpa2-wpa3 (transition),
+//!                           enterprise (802.1X), open, other
+//!   wifi join ID [PMK|-] [CRED]
+//!                           join a network; PMK is 64 hex digits (WPA2, and
+//!                           WPA3 transition mode), CRED the network's
+//!                           credential in hex (WPA3's password, or the
+//!                           802.1X sign-in: targets/moto-g-pure/credential.rs)
 //!   wifi leave              leave the joined network
+//!   wifi forget             drop the credential Radio holds (Settings'
+//!                           Forget; a leave and every join do it too)
+//!
+//! The state also says how the joined network was joined: keys=N (the key
+//! management: 0 open, 2 or 6 PSK, 8 SAE, 1 or 5 802.1X) and td=N (the
+//! Transition Disable bits the access point sent), so Settings can remember
+//! that a network takes WPA3.
+//!
+//! A credential goes to Radio before the join, in WIFI_SECRET pieces of 40
+//! bytes (runtime/protocol.rs). Radio answers them at once unless it is busy,
+//! so each piece is waited for briefly (`poll`). A join without one (WPA2,
+//! open) and a leave first drop the one Radio holds (WIFI_SECRET with arg 0),
+//! so a WPA2 join is never taken for an earlier WPA3 one and no password
+//! stays in Radio after the network is left. Radio also uses a credential
+//! only for the join request right after it.
 //!
 //! Saved networks rejoin on their own: the Wi-Fi app keeps them in
 //! /data/networks (most recently joined first), and the auto-connector here
@@ -42,6 +63,11 @@ enum Step {
     Check,
     /// Phone Internet (RELAY): turn it on or off, or ask how it is.
     Relay,
+    /// One piece of a network's credential (WIFI_SECRET), before its join.
+    Secret,
+    /// Drop the credential Radio holds (WIFI_SECRET, arg 0). Its failure
+    /// ends nothing: the join or leave after it goes on.
+    Forget,
 }
 
 impl Step {
@@ -52,6 +78,8 @@ impl Step {
             Step::Leave => "leave",
             Step::Check => "check",
             Step::Relay => "relay",
+            Step::Secret => "join",
+            Step::Forget => "forget",
         }
     }
 }
@@ -74,6 +102,11 @@ pub struct Wifi {
     /// whether the saved choice was restored after boot.
     relay: Option<(u32, u32, u32)>,
     relay_restored: bool,
+    /// How the joined network was joined (Radio's join answer): its key
+    /// management and Transition Disable bits.
+    keys: (u8, u8),
+    /// The wall clock at the last tick (Unix seconds), for 802.1X joins.
+    wall_s: u64,
 }
 
 /// The Phone Internet pairing Settings keeps: "on CODE" or "off CODE".
@@ -105,8 +138,13 @@ struct Auto {
 /// How many scan results Radio reports (targets/moto-g-pure/passive_scan.rs).
 const SCAN_ROWS: u32 = 32;
 
-/// Saved networks, as the Wi-Fi app writes them: one per line, "SSID KEY" in
-/// hex, or "SSID open". Most recently joined first.
+/// Saved networks, as the Wi-Fi app writes them: one per line, most recently
+/// joined first, the SSID in hex then
+///   KEY                 WPA2: the PMK in hex
+///   open                an open network
+///   sae PMK|- CRED      WPA3-Personal: the PMK (for transition mode) and the
+///                       credential with the password, in hex
+///   eap CRED            802.1X: the credential, in hex
 pub const SAVED: &str = "/data/networks";
 /// How long after boot before the first look: Home turns Phone Internet back
 /// on in its first seconds, and that wins over a saved network.
@@ -135,6 +173,56 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+fn bytes(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// The WIFI_SECRET pieces that hand `credential` to Radio.
+fn pieces(credential: &[u8]) -> Vec<(Step, Message)> {
+    credential
+        .chunks(40)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let mut m = Message::new(EXECUTE, WIFI_SECRET, (i * 40) as u32);
+            m.arg = credential.len() as u32;
+            let n = chunk.len().min(32);
+            m.data[..n].copy_from_slice(&chunk[..n]);
+            if chunk.len() > 32 {
+                m.tail[..chunk.len() - 32].copy_from_slice(&chunk[32..]);
+            }
+            (Step::Secret, m)
+        })
+        .collect()
+}
+
+/// Drop the credential Radio holds.
+fn forget() -> (Step, Message) {
+    (Step::Forget, Message::new(EXECUTE, WIFI_SECRET, 0))
+}
+
+/// What goes to Radio before a join: the credential's pieces, or the drop
+/// of whatever Radio holds.
+fn before_join(credential: Option<&[u8]>) -> Vec<(Step, Message)> {
+    match credential {
+        Some(c) => pieces(c),
+        None => alloc::vec![forget()],
+    }
+}
+
+/// The join request for `id`: its PMK (or none) and the wall clock.
+fn join_message(id: u32, pmk: Option<[u8; 32]>, wall_s: u64) -> Message {
+    let mut join = Message::new(EXECUTE, PROFILE, id);
+    join.data = pmk.unwrap_or([0; 32]);
+    join.tail = wall_s.to_le_bytes();
+    join
+}
+
+/// The largest credential (targets/moto-g-pure/credential.rs MAX).
+const CREDENTIAL_MAX: usize = 6144;
+
 fn unhex(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
@@ -151,16 +239,36 @@ impl Wifi {
     fn poll(&mut self) {
         loop {
             if let Some((step, ticket)) = self.job {
-                let p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+                let mut p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+                // A credential piece is answered at once unless Radio is busy
+                // (joining or rejoining): wait a little for it, not a loop turn.
+                let mut spins = 0;
+                while p.op == BUSY && matches!(step, Step::Secret | Step::Forget) && spins < 40 {
+                    sys::pause();
+                    spins += 1;
+                    p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+                }
                 if p.op == BUSY {
                     return;
                 }
                 self.job = None;
+                // Dropping the credential is housekeeping: go on with the
+                // chain whatever Radio said (none left: say nothing).
+                if step == Step::Forget && (p.op != OK || self.queue.is_empty()) {
+                    if self.queue.is_empty() && self.auto_job {
+                        self.auto_job = false;
+                        self.auto_done(step, p.op == OK, p.value);
+                    }
+                    continue;
+                }
                 if step == Step::Relay {
                     self.relay = Some((p.op, p.value, p.arg));
                     continue;
                 }
                 let ok = p.op == OK;
+                if step == Step::Join && ok {
+                    self.keys = (p.data[0], p.data[1]);
+                }
                 match step {
                     Step::Join | Step::Check if ok => self.connected = p.value,
                     Step::Leave if ok => self.connected = 0,
@@ -182,6 +290,7 @@ impl Wifi {
             let Some((step, m)) = self.queue.pop_front() else { return };
             match submit(m) {
                 Ok(ticket) => self.job = Some((step, ticket)),
+                Err(_) if step == Step::Forget && !self.queue.is_empty() => continue,
                 Err(code) => {
                     self.queue.clear();
                     if core::mem::take(&mut self.auto_job) {
@@ -209,7 +318,8 @@ impl Wifi {
     }
 
     /// The auto-connector's turn, from the runtime's poll (every 50 ms or so).
-    pub fn tick(&mut self, fs: &Fs, now: u64) {
+    pub fn tick(&mut self, fs: &Fs, now: u64, wall_s: u64) {
+        self.wall_s = wall_s;
         self.poll();
         if self.auto.next_ns == 0 {
             self.auto.next_ns = now + FIRST_LOOK_NS;
@@ -250,15 +360,21 @@ impl Wifi {
     }
 
     /// After an auto scan: join the first saved network in range. `saved` is
-    /// the Wi-Fi app's file, most recently joined first: "SSID KEY" in hex, or
-    /// "SSID open".
+    /// the Wi-Fi app's file (SAVED), most recently joined first.
     fn auto_join(&mut self, saved: &str, now: u64) {
         let pick = saved.lines().find_map(|line| {
             let mut w = line.split_whitespace();
-            let (ssid, key) = (w.next()?, w.next()?);
-            let key = if key == "open" { None } else { Some(unhex(key)?) };
-            let flag = if key.is_some() { SCAN_WPA2 } else { SCAN_OPEN };
-            if self.auto.skip.iter().any(|r| r == ssid) {
+            let ssid = w.next()?;
+            let (key, credential, flags) = match w.next()? {
+                "open" => (None, None, SCAN_OPEN),
+                "sae" => {
+                    let pmk = w.next().and_then(unhex);
+                    (pmk, Some(bytes(w.next()?)?), SCAN_SAE | if pmk.is_some() { SCAN_WPA2 } else { 0 })
+                }
+                "eap" => (None, Some(bytes(w.next()?)?), SCAN_EAP),
+                key => (Some(unhex(key)?), None, SCAN_WPA2),
+            };
+            if self.auto.skip.iter().any(|r| r == ssid) || credential.as_ref().is_some_and(|c| c.len() > CREDENTIAL_MAX) {
                 return None;
             }
             (0..SCAN_ROWS)
@@ -267,28 +383,26 @@ impl Wifi {
                 .find(|r| {
                     let text = r.text();
                     let n = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(32);
-                    r.arg & flag != 0 && hex(&text[..n]) == ssid
+                    r.arg & flags != 0 && hex(&text[..n]) == ssid
                 })
-                .map(|r| (r.value, ssid, key))
+                .map(|r| (r.value, ssid, key, credential))
         });
-        let Some((id, ssid, key)) = pick else {
+        let Some((id, ssid, key, credential)) = pick else {
             self.auto.skip.clear();
             self.auto.tries += 1;
             self.auto.next_ns = now + backoff_ns(self.auto.tries);
             return;
         };
-        let mut join = Message::new(EXECUTE, PROFILE, id);
-        join.data = key.unwrap_or([0; 32]);
         self.auto.target = String::from(ssid);
-        self.auto_start(Step::Join, join);
-        join.data = [0; 32];
+        self.queue.extend(before_join(credential.as_deref()));
+        self.auto_start(Step::Join, join_message(id, key, self.wall_s));
     }
 
     /// An auto-connector request finished.
     fn auto_done(&mut self, step: Step, ok: bool, reason: u32) {
         let now = sys::now_ns();
         let name = core::mem::take(&mut self.auto.target);
-        if step == Step::Join {
+        if matches!(step, Step::Join | Step::Secret) {
             log!("wifi: auto-join {} result {}", name, reason);
         }
         if step == Step::Check {
@@ -310,7 +424,7 @@ impl Wifi {
             self.auto.next_ns = if step == Step::Scan { now } else { now + WATCH_NS };
             return;
         }
-        if step == Step::Join {
+        if matches!(step, Step::Join | Step::Secret) {
             self.auto.skip.push(name);
             // Try the next saved network the last scan found.
             self.auto.scanned = true;
@@ -325,7 +439,7 @@ impl Wifi {
     /// wifi-admin capability (policy.rs; Settings).
     pub fn command(&mut self, admin: bool, words: &mut core::str::SplitWhitespace) -> String {
         let sub = words.next();
-        if matches!(sub, Some("join" | "leave")) && !admin {
+        if matches!(sub, Some("join" | "leave" | "forget")) && !admin {
             return String::from("error denied: only Settings changes the network\n");
         }
         match sub {
@@ -340,7 +454,10 @@ impl Wifi {
                 let state = match self.job.map(|j| j.0) {
                     None | Some(Step::Check) => "idle",
                     Some(Step::Scan) => "scanning",
-                    Some(Step::Join) => "joining",
+                    Some(Step::Join | Step::Secret) => "joining",
+                    Some(Step::Forget) if self.queue.iter().any(|q| q.0 == Step::Join) => "joining",
+                    Some(Step::Forget) if self.queue.iter().any(|q| q.0 == Step::Leave) => "leaving",
+                    Some(Step::Forget) => "idle",
                     Some(Step::Leave) => "leaving",
                     Some(Step::Relay) => "idle",
                 };
@@ -357,9 +474,10 @@ impl Wifi {
                     }
                 }
                 let ssid = if self.connected != 0 && self.name.0 == self.connected { hex(&self.name.1) } else { String::new() };
+                let (keys, td) = if self.connected != 0 { self.keys } else { (0, 0) };
                 format!(
-                    "state={} connected={} ssid={} hosting={} last={} result={} reason={}\n",
-                    state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason
+                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={}\n",
+                    state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td
                 )
             }
             Some("scan") => self.start(&[(Step::Scan, Message::new(EXECUTE, RADIO, 1))]),
@@ -376,12 +494,13 @@ impl Wifi {
                     }
                     let text = r.text();
                     let n = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(32);
-                    let security = if r.arg & SCAN_WPA2 != 0 {
-                        "wpa2"
-                    } else if r.arg & SCAN_OPEN != 0 {
-                        "open"
-                    } else {
-                        "other"
+                    let security = match (r.arg & SCAN_WPA2 != 0, r.arg & SCAN_SAE != 0) {
+                        (true, true) => "wpa2-wpa3",
+                        (true, false) => "wpa2",
+                        (false, true) => "wpa3",
+                        _ if r.arg & SCAN_EAP != 0 => "enterprise",
+                        _ if r.arg & SCAN_OPEN != 0 => "open",
+                        _ => "other",
                     };
                     out += &format!("id={} channel={} security={} ssid={}\n", r.value, r.arg & 0xff, security, hex(&text[..n]));
                 }
@@ -392,15 +511,22 @@ impl Wifi {
             }
             Some("join") => {
                 let Some(id) = words.next().and_then(|w| w.parse::<u32>().ok()).filter(|&id| id != 0) else {
-                    return String::from("error usage: wifi join ID [PMK]\n");
+                    return String::from("error usage: wifi join ID [PMK|-] [CRED]\n");
                 };
-                let mut join = Message::new(EXECUTE, PROFILE, id);
-                if let Some(k) = words.next() {
-                    match unhex(k) {
-                        Some(key) => join.data = key,
+                let pmk = match words.next() {
+                    None | Some("-") => None,
+                    Some(k) => match unhex(k) {
+                        Some(key) => Some(key),
                         None => return String::from("error the key is 64 hex digits\n"),
-                    }
-                }
+                    },
+                };
+                let credential = match words.next().map(bytes) {
+                    None => None,
+                    Some(Some(c)) if !c.is_empty() && c.len() <= CREDENTIAL_MAX => Some(c),
+                    Some(_) => return String::from("error the credential is hex, at most 6144 bytes\n"),
+                };
+                let mut join = join_message(id, pmk, self.wall_s);
+                let secret = before_join(credential.as_deref());
                 self.poll();
                 if self.job.is_none() {
                     let p = request(GET, PROFILE, 0);
@@ -410,15 +536,17 @@ impl Wifi {
                 }
                 // Radio joins one network at a time: leave the current one, scan
                 // again (the handset needs a fresh scan to join), then join.
-                let answer = if self.connected != 0 && self.connected != id {
-                    self.start(&[
-                        (Step::Leave, Message::new(EXECUTE, PROFILE, 0)),
-                        (Step::Scan, Message::new(EXECUTE, RADIO, 1)),
-                        (Step::Join, join),
-                    ])
-                } else {
-                    self.start(&[(Step::Join, join)])
-                };
+                let mut steps = Vec::new();
+                if self.connected != 0 && self.connected != id {
+                    steps.push((Step::Leave, Message::new(EXECUTE, PROFILE, 0)));
+                    steps.push((Step::Scan, Message::new(EXECUTE, RADIO, 1)));
+                }
+                steps.extend(secret);
+                steps.push((Step::Join, join));
+                let answer = self.start(&steps);
+                for step in &mut steps {
+                    (step.1.data, step.1.tail) = ([0; 32], [0; 8]);
+                }
                 join.data = [0; 32];
                 if answer == "ok\n" {
                     // The app chose a network: rejoin on its own again from now on.
@@ -429,13 +557,14 @@ impl Wifi {
                 answer
             }
             Some("leave") => {
-                let answer = self.start(&[(Step::Leave, Message::new(EXECUTE, PROFILE, 0))]);
+                let answer = self.start(&[forget(), (Step::Leave, Message::new(EXECUTE, PROFILE, 0))]);
                 if answer == "ok\n" {
                     self.auto.paused = true;
                 }
                 answer
             }
-            Some(_) => String::from("error usage: wifi [state|scan|list|join ID [PMK]|leave]\n"),
+            Some("forget") => self.start(&[forget()]),
+            Some(_) => String::from("error usage: wifi [state|scan|list|join ID [PMK|-] [CRED]|leave|forget]\n"),
         }
     }
 

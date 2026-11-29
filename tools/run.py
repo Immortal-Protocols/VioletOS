@@ -71,7 +71,10 @@ def machine(image=None, watchdog=False, scenario=0, disk=None, catalogs=(None,No
     image = IMAGES[arch] if image is None else image
     network="guestport" if peer is not None else "wifi"
     emulator, boot = boot_devices(Path(image), arch)
-    cmd = emulator + ["-accel", "tcg", "-m", "1G", "-smp", os.environ.get("VIOLET_CORES", "1"), "-display", "none",
+    # The cores the image's kernel is built for, exactly: its boot core waits
+    # for every one (qemu64.json "cores"; the 32-bit image has one unless VIOLET_CORES says).
+    cores = os.environ.get("VIOLET_CORES") or (str(json.loads((Path(image)/"qemu64.json").read_text()).get("cores", 1)) if arch == "aarch64" else "1")
+    cmd = emulator + ["-accel", "tcg", "-m", "1G", "-smp", cores, "-display", "none",
            "-monitor", "none", "-global","virtio-mmio.force-legacy=false",
            "-netdev","user,id=wifi,restrict=on","-device",
            f"virtio-net-device,netdev={network},bus=virtio-mmio-bus.8,mac=52:54:00:56:00:01", "-no-reboot"]

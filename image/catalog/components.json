@@ -64,5 +64,11 @@
     "name": "sentinel",
     "required": false,
     "version": 1
+  },
+  {
+    "id": 27,
+    "name": "procmgr",
+    "required": false,
+    "version": 1
   }
 ]

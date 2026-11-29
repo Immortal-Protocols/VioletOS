@@ -6,7 +6,7 @@
 //!   ipc        seL4 endpoints (`ipc_call`, the symbol runtime/protocol.rs
 //!              declares) and notification badges
 //!   sys, pool  the frame and page-table calls and the page pool that
-//!              system/supervisor/procmgr.rs maps app memory with
+//!              system/procmgr/procmgr.rs maps app memory with
 //!   Disk       a block device that can lose power (Storage's own test disk)
 //!   Screen     the 720 x 1600 framebuffer
 //!   Touch      the touch controller's report queue
@@ -150,7 +150,10 @@ pub mod sys {
         PageDirectory,
         PageTable,
         CNode,
+        Tcb,
+        SchedContext,
     }
+    pub const SCHED_CONTEXT_BITS: u32 = 8;
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub struct Mapping {
         pub pd: u32,
@@ -167,6 +170,14 @@ pub mod sys {
         pub frames: BTreeMap<u32, u32>,
         /// Cache flushes asked for (code pages made executable).
         pub unified: Vec<u32>,
+        /// Pool pages the Open Runtime sees (system/procmgr: its surfaces).
+        pub runtime_view: std::collections::BTreeSet<u32>,
+        /// Kernel memory slices revoked, and capabilities placed in the
+        /// Open Runtime's CSpace (slot -> the object copied there).
+        pub revoked: Vec<u32>,
+        pub runtime_caps: BTreeMap<u32, u32>,
+        /// Threads made: (TCB, fault endpoint slot in the app's CNode, badge).
+        pub threads: Vec<(u32, u32, u32)>,
     }
     thread_local!(pub static HW: RefCell<Hardware> = RefCell::new(Hardware::default()));
 
@@ -219,6 +230,46 @@ pub mod sys {
     }
     pub fn delete(slot: u32) {
         page_unmap(slot);
+    }
+    // ---- the process manager's own calls (system/procmgr/sys.rs) ----
+    pub fn revoke(slot: u32) {
+        HW.with(|h| h.borrow_mut().revoked.push(slot));
+    }
+    pub fn mcs() -> bool {
+        false
+    }
+    pub fn mint_fault_ep(_cnode: u32, slot: u32, _bits: u32, badge: u32) -> Result<(), i32> {
+        HW.with(|h| h.borrow_mut().threads.push((0, slot, badge)));
+        Ok(())
+    }
+    pub fn tcb_configure(tcb: u32, _fault_ep: u32, _cspace: u32, _bits: u32, _vspace: u32) -> Result<(), i32> {
+        HW.with(|h| {
+            if let Some(t) = h.borrow_mut().threads.last_mut() {
+                t.0 = tcb;
+            }
+        });
+        Ok(())
+    }
+    /// The Open Runtime's CSpace is 2^14 slots, the first 64 the supervisor's.
+    pub fn give_runtime(dest: u32, src: u32) -> Result<(), i32> {
+        if dest < 64 || dest >= 1 << 14 {
+            return Err(4);
+        }
+        HW.with(|h| {
+            let mut h = h.borrow_mut();
+            if h.runtime_caps.contains_key(&dest) {
+                return Err(8); // seL4_DeleteFirst
+            }
+            h.runtime_caps.insert(dest, src);
+            Ok(())
+        })
+    }
+    pub fn runtime_show(_k: &mut super::pool::Kernel, _pool: &super::pool::Pool, index: u32) -> bool {
+        HW.with(|h| h.borrow_mut().runtime_view.insert(index));
+        true
+    }
+    pub fn runtime_hide(_pool: &super::pool::Pool, index: u32) {
+        HW.with(|h| h.borrow_mut().runtime_view.remove(&index));
     }
     /// The hardware mapping of the page at `va` in address space
     /// `pd`: (writable, executable), or None if nothing is mapped there.
@@ -310,29 +361,17 @@ pub use crate::testdisk::TestDisk as Disk;
 pub const WIDTH: usize = 720;
 pub const HEIGHT: usize = 1600;
 
-/// The panel's framebuffer: what the viewer of the emulator would show.
-pub struct Screen {
-    pub pixels: Vec<u32>,
-}
-impl Default for Screen {
-    fn default() -> Self {
-        Screen { pixels: vec![0; WIDTH * HEIGHT] }
-    }
-}
+/// The panel's framebuffer: what the viewer of the emulator would show,
+/// which is Display's scanout (crate::display): only Display writes it.
+#[derive(Default)]
+pub struct Screen;
 impl Screen {
     pub fn pixel(&self, x: usize, y: usize) -> u32 {
-        self.pixels[y * WIDTH + x]
-    }
-    pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
-        for row in y..(y + h).min(HEIGHT) {
-            for p in &mut self.pixels[row * WIDTH + x..row * WIDTH + (x + w).min(WIDTH)] {
-                *p = color;
-            }
-        }
+        crate::display::pixel(x, y)
     }
     /// Rows [y0, y1) that hold `color` anywhere.
     pub fn any(&self, y0: usize, y1: usize, color: u32) -> bool {
-        self.pixels[y0 * WIDTH..y1 * WIDTH].contains(&color)
+        crate::display::with(|_, b| b.screen[y0 * WIDTH..y1 * WIDTH].contains(&color))
     }
 }
 

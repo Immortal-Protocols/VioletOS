@@ -41,6 +41,11 @@ pub struct Disk {
     data: extent::Place,
 }
 impl Disk {
+    /// The eMMC's EXT_CSD facts (targets/moto-g-pure/emmc.rs); none here.
+    #[allow(dead_code)]
+    pub fn card_info(&self) -> [u8; 16] {
+        [0; 16]
+    }
     #[cfg(not(package_volume))]
     pub fn open_checked() -> Result<Self, &'static [u8]> {
         Self::open().ok_or(b"")

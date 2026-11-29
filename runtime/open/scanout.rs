@@ -1,16 +1,25 @@
-//! Tear-free presents and VSync (docs/8ms-frame-pipeline-rfc.md, phase 1).
+//! Tear-free presents and VSync (docs/8ms-frame-pipeline-rfc.md, phase 1),
+//! and how the rows drawn reach the screen.
 //!
-//! On the handset the panel scans the framebuffer top to bottom 60 times a
-//! second, and DISP_RDMA0 reports the line it is reading (display.rs). A
-//! present copies rows at about 500 lines a millisecond, cleaning each band
-//! to memory as it goes, while the panel reads about 96: a copy that starts
-//! below the beam, or above it, finishes before the beam reaches anything it
-//! changed. Only a copy that would start inside the damaged rows waits, and
-//! the presenting thread waits for it (Wait::Present), not the Open Runtime.
+//! This process draws into its own surface (sys.rs FRAMEBUFFER), which the
+//! panel never reads; Display composes the rows it names into scanout
+//! (`show`, system/compositor). An app's present is copied into the surface
+//! at once (device.rs `present`), and only the `show` waits for the beam.
+//! On the handset the panel scans scanout top to bottom 60 times a second,
+//! and DISP_RDMA0 reports the line it is reading (display.rs). Display
+//! copies the rows at about 500 lines a millisecond, cleaning each band of
+//! 16 to memory as it goes, while the panel reads about 96: a `show` asked
+//! for while the beam is below the rows, or above them, finishes before the
+//! beam reaches anything it changed. Only one that would start inside the
+//! damaged rows waits, and the presenting thread waits for it
+//! (Wait::Present), not the Open Runtime. The call to Display adds a few
+//! microseconds between the check and the first row written, well inside
+//! MARGIN.
 //!
-//! In QEMU there is no beam: presents never wait, VSync is a 60 Hz clock,
-//! and a few words after the frame tell the Mac viewer which rows changed.
+//! In QEMU there is no beam: presents never wait and VSync is a 60 Hz clock
+//! (Display tells the Mac viewer which rows changed).
 use super::sys;
+use crate::protocol::*;
 
 /// Rows ahead of the scan line the display engine has already fetched.
 const MARGIN: u32 = 32;
@@ -72,10 +81,12 @@ impl Beam {
         self.read(now);
     }
 
-    /// Whether rows y0..y1 can be replaced now without the panel showing
-    /// half of the change: the beam is above them (the copy, top down, stays
-    /// ahead of it), or near enough their end that it leaves them before the
-    /// copy, at about five times its speed, reaches the rows it has left.
+    /// Whether Display may replace rows y0..y1 of scanout now without the
+    /// panel showing half of the change: the beam is above them (Display's
+    /// copy, top down, stays ahead of it), or near enough their end that it
+    /// leaves them before the copy, at about five times its speed, reaches
+    /// the rows it has left. Call it just before `show`, with nothing slow
+    /// in between (the copy to the surface comes first).
     pub fn clear_of(&mut self, y0: u32, y1: u32) -> bool {
         match self.read(sys::now_ns()) {
             Some(line) => line >= Self::leave_line(y0, y1) || line + MARGIN < y0,
@@ -106,29 +117,33 @@ impl Beam {
     }
 }
 
-/// Words just after the visible frame (in the last scanout page, which the
-/// panel never shows): magic, first and last changed row, a sequence number
-/// the Open Runtime bumps, and the sequence the viewer has copied.
-const DIRTY: *mut u32 = (sys::FRAMEBUFFER + 720 * 1600 * 4) as *mut u32;
-const DIRTY_MAGIC: u32 = 0x5452_4944; // "DIRT"
+/// Rows the runtime drew itself (the app list, a black screen) since they
+/// were last shown: y0..y1 (empty when y0 >= y1).
+static mut DRAWN: (u32, u32) = (LINES, 0);
 
-/// Tell the QEMU viewer rows y0..y1 changed (merged with any it has not copied yet).
+/// Rows y0..y1 of the surface were drawn: show them on the next `show_drawn`.
 pub fn mark_dirty(y0: u32, y1: u32) {
-    if cfg!(moto_board) || y0 >= y1 {
-        return;
+    let d = unsafe { &mut *core::ptr::addr_of_mut!(DRAWN) };
+    if y0 < y1 {
+        *d = (d.0.min(y0), d.1.max(y1.min(LINES)));
     }
-    unsafe {
-        let seq = DIRTY.add(3).read_volatile();
-        let seen = DIRTY.add(4).read_volatile();
-        let (mut a, mut b) = (y0, y1);
-        if DIRTY.read_volatile() == DIRTY_MAGIC && seen != seq {
-            a = a.min(DIRTY.add(1).read_volatile());
-            b = b.max(DIRTY.add(2).read_volatile());
-        }
-        DIRTY.add(1).write_volatile(a);
-        DIRTY.add(2).write_volatile(b.min(LINES));
-        DIRTY.write_volatile(DIRTY_MAGIC);
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        DIRTY.add(3).write_volatile(seq.wrapping_add(1));
+}
+
+/// Show what the runtime drew since the last call (once a pass of the loop).
+pub fn show_drawn() {
+    let (y0, y1) = core::mem::replace(unsafe { &mut *core::ptr::addr_of_mut!(DRAWN) }, (LINES, 0));
+    if y0 < y1 {
+        show(0, y0, 720, y1);
     }
+}
+
+/// Ask Display to compose x0..x1 of rows y0..y1 of the surface into
+/// scanout. Some(microseconds Display took) if it did; None if it showed
+/// nothing (system UI covers the screen, or the runtime is not in front).
+pub fn show(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<u32> {
+    let mut m = Message::new(EXECUTE, SCREEN_SHOW, x0 | y0 << 16);
+    m.arg = x1 | y1 << 16;
+    let r = m.call(sys::SLOT_DISPLAY);
+    super::trusted_ui::note_word(r.value);
+    (r.op == OK).then_some(r.arg)
 }

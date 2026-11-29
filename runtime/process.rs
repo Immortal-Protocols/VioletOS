@@ -30,7 +30,7 @@ fn service(key: u32) -> u32 {
     match key {
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => 6,
         PRESENT => 5,
-        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY => 7,
+        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY | WIFI_SECRET => 7,
         POWER | POWER_KEY => 8,
         CATALOG | INBOX | INSTALL | REMOVE => 9,
         _ => 0,
@@ -44,7 +44,7 @@ const STREAM_KEYS: [u32; STREAMS] = [CONTACT, RADIO, POWER, VOLUME, PLAYBACK, MI
 /// The component whose inventory bit gates a key.
 fn component(key: u32) -> u32 {
     match key {
-        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY => 7,
+        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY | WIFI_SECRET => 7,
         POWER | POWER_KEY => 8,
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => 6,
         VOLUME | PLAYBACK | MICROPHONE => AUDIO_COMPONENT,
@@ -165,7 +165,10 @@ impl Runtime {
         }
     }
     fn contact(&mut self, who: u32) -> Message {
-        if who != self.focus {
+        // The Open Runtime's touches come from Display, which reads the
+        // controller first and keeps those of the lock screen, the passcode
+        // pad and the prompts (system/compositor/server.rs): none from here.
+        if who != self.focus || who == OPEN_APPS {
             return Message::error(EMPTY);
         }
         let event = crate::lanes::sample(4, 16, who, Message::new(GET, CONTACT, 0));
@@ -173,11 +176,6 @@ impl Runtime {
             return Message::error(EMPTY);
         }
         let down = event.key != 0;
-        // The Open Runtime passes every touch change on to its apps.
-        if who == OPEN_APPS {
-            self.held = down;
-            return event;
-        }
         let pressed = down && !self.held;
         self.held = down;
         if !pressed {
@@ -293,11 +291,17 @@ impl Runtime {
             // The Open Runtime's Wi-Fi settings (the "wifi" commands in
             // /dev/violet/sys, which only /apps/wifi may use to join or leave).
             (GET, SCAN | PROFILE) | (EXECUTE, PROFILE) if who == OPEN_APPS => self.forward(who, 7, m),
+            // A network's credential (WPA3 password, 802.1X sign-in) for its next join.
+            (EXECUTE, WIFI_SECRET) if who == OPEN_APPS => self.forward(who, 7, m),
             (EXECUTE, RADIO) if who == OPEN_APPS && m.value == 1 => self.forward(who, 7, m),
             (GET, RADIO) => self.forward(who, 7, m),
             (EXECUTE, RADIO) if who == LAUNCHER => self.forward(who, 7, m),
             // Phone Internet: the Open Runtime asks for Settings (runtime/open/wifi.rs).
             (GET | EXECUTE, RELAY) if who == LAUNCHER || who == OPEN_APPS => self.forward(who, 7, m),
+            // The raw power hardware (`power hw`): the Open Runtime only, which
+            // allows the cable and system apps (sysui.rs). Its pages start
+            // ADC conversions and busy loops at Power's priority.
+            (GET, POWER) if m.value & !0xff == POWER_HW && who != OPEN_APPS => Message::error(DENIED),
             (GET, POWER) => self.forward(who, 8, m),
             (GET, VOLUME | PLAYBACK | MICROPHONE) => audio(m),
             // Volume is shared. Only the app on screen may change it, make sound
@@ -317,6 +321,8 @@ impl Runtime {
             }
             // Wake locks for open apps (the Open Runtime names the app in arg).
             (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_LOCK => self.forward(who, 8, m),
+            // The governor's mode, from the Open Runtime (only for the cable or a system app, sysui.rs).
+            (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_DVFS => self.forward(who, 8, m),
             _ => Message::error(DENIED),
         }
     }
@@ -660,9 +666,23 @@ mod tests {
                 assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, value) == Some(8), who == OPEN_APPS, "wake lock by {who}");
             }
             assert!(denied(&mut rt, who, EXECUTE, POWER, POWER_LOCK + 0x100));
+            // The governor's mode: the Open Runtime only (it allows the cable
+            // and system apps, runtime/open/sysui.rs).
+            for value in [POWER_DVFS, POWER_DVFS | 1, POWER_DVFS | 0x13] {
+                assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, value) == Some(8), who == OPEN_APPS, "governor mode by {who}");
+            }
+            assert!(denied(&mut rt, who, EXECUTE, POWER, POWER_DVFS + 0x100));
+            // The raw power hardware pages: the Open Runtime only; the rest of
+            // GET POWER (the battery, POWER_INFO, the lock table) for anyone.
+            for page in [0, 3, 5, 0xff] {
+                assert_eq!(lane_of(&mut rt, who, GET, POWER, POWER_HW | page) == Some(8), who == OPEN_APPS, "power hw {page} by {who}");
+            }
+            for value in [0, POWER_INFO, POWER_LOCKS] {
+                assert_eq!(lane_of(&mut rt, who, GET, POWER, value), Some(8), "GET POWER {value:#x} by {who}");
+            }
             // Wi-Fi: scanning and profiles through the Open Runtime only;
             // the radio switch for the launcher, and "on" for the Open Runtime.
-            for (op, key) in [(GET, SCAN), (GET, PROFILE), (EXECUTE, PROFILE)] {
+            for (op, key) in [(GET, SCAN), (GET, PROFILE), (EXECUTE, PROFILE), (EXECUTE, WIFI_SECRET)] {
                 assert_eq!(lane_of(&mut rt, who, op, key, 0) == Some(7), who == OPEN_APPS, "op {op} key {key} by {who}");
             }
             assert_eq!(lane_of(&mut rt, who, EXECUTE, RADIO, 1) == Some(7), who == LAUNCHER || who == OPEN_APPS);
@@ -673,6 +693,7 @@ mod tests {
                 assert_eq!(lane_of(&mut rt, who, op, APPSTORE, 0) == Some(6), who == OPEN_APPS);
             }
             assert!(denied(&mut rt, who, EXECUTE, SCAN, 0));
+            assert!(denied(&mut rt, who, GET, WIFI_SECRET, 0));
             assert!(denied(&mut rt, who, GET, NETWORK, 0) && denied(&mut rt, who, EXECUTE, NETWORK, 0));
             assert!(denied(&mut rt, who, GET, RADIO_TEST, 0) && denied(&mut rt, who, EXECUTE, RADIO_TEST, 0));
         }
@@ -819,6 +840,26 @@ mod tests {
         rt.clients[who as usize].jobs = [Job::default(); 7];
         let mic = ask(rt, who, EXECUTE, MICROPHONE, 1).1.iter().any(|s| matches!(s, Sent::Call { key: MICROPHONE, value: 1, .. }));
         present || mic || press(rt, who).op == OK
+    }
+
+    /// Display reads the touch controller first and hands the Open Runtime
+    /// only touches on its own rows (system/compositor/server.rs): Runtime's
+    /// touch stream gives it none, so the lock screen's keys never pass here.
+    #[test]
+    fn the_open_runtime_gets_no_touch_from_runtime() {
+        for locked in [false, true] {
+            let mut rt = runtime(ALL, OPEN_APPS);
+            rt.locked = locked;
+            let mut down = Message::result(0);
+            down.key = 1;
+            crate::lanes::TOUCH.with(|t| t.set(Some(down)));
+            assert_eq!(rt.contact(OPEN_APPS).op, EMPTY);
+            // A built-in app in front still gets its own.
+            rt.focus = 11;
+            rt.locked = false;
+            assert_eq!(rt.contact(11).op, OK);
+            crate::lanes::TOUCH.with(|t| t.set(None));
+        }
     }
 
     /// Both wakes (the launcher's POWER 0 and a touch on the built-in screen

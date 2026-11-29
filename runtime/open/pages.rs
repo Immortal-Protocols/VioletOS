@@ -15,14 +15,20 @@ pub const PAGE_OBJECT: Object = if PAGE_BITS == 12 { Object::SmallPage } else { 
 pub const PAGE_KIB: usize = PAGE >> 10;
 pub const MIB_PAGES: usize = (1 << 20) / PAGE;
 
-/// Per board, [emulator, handset]: the size of the Open Runtime's CSpace
-/// (supervisor.c OPEN_BITS; the two must agree) and the sizes, as bit
-/// counts, of the pool untypeds the supervisor places at SLOT_POOL onwards
-/// (384 MiB and 256 MiB).
+/// Per board, [emulator, handset]: the size of the process manager's
+/// CSpace (system/procmgr, which holds the pool; supervisor.c PROCMGR_BITS,
+/// the two must agree) and the sizes, as bit counts, of the pool untypeds
+/// the supervisor places at SLOT_POOL onwards (384 MiB and 256 MiB).
 pub const BOARD_CNODE_BITS: [u32; 2] = [18, 17];
 pub const BOARD_POOL_BITS: [&[u32]; 2] = [&[27, 28], &[28]];
 const BOARD: usize = cfg!(moto_board) as usize;
-pub const CNODE_BITS: u32 = BOARD_CNODE_BITS[BOARD];
+pub const POOL_CNODE_BITS: u32 = BOARD_CNODE_BITS[BOARD];
+/// The Open Runtime's own CSpace (supervisor.c OPEN_BITS): its endpoints,
+/// saved replies and its copies of the app threads, no pool page.
+pub const RUNTIME_CNODE_BITS: u32 = 14;
+/// This process's CSpace: the Open Runtime's (built with `--cfg
+/// open_runtime`), or the process manager's (and the host tests').
+pub const CNODE_BITS: u32 = if cfg!(open_runtime) { RUNTIME_CNODE_BITS } else { POOL_CNODE_BITS };
 pub const SLOTS: u32 = 1 << CNODE_BITS;
 pub const POOL_BITS: &[u32] = BOARD_POOL_BITS[BOARD];
 /// First slot handed out dynamically.
@@ -30,6 +36,10 @@ pub const SLOT_DYNAMIC: u32 = 64;
 /// The runtime's heap: the first pool pages (48 MiB: the runtime, pushed
 /// apps and file data). Never mapped into an app.
 pub const HEAP_PAGES: usize = 48 * MIB_PAGES;
+/// The process manager's own heap: the pool pages after the runtime's (its
+/// page records, the frame ledger, a program's headers while it loads).
+/// Never mapped into an app or the runtime.
+pub const MANAGER_HEAP_PAGES: usize = 8 * MIB_PAGES;
 /// Slots kept for kernel objects (the apps' page tables, threads and
 /// scheduling contexts, saved replies, the pool's own page tables). The
 /// apps' are bounded by their kernel memory and thread limits, not by this

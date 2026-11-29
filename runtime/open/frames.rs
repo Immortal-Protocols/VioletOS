@@ -86,7 +86,8 @@ pub struct Gesture {
 #[derive(Default)]
 pub struct Frames {
     pub since_ns: u64,
-    /// Time spent in present (copy and cache clean), per call.
+    /// Time spent in present (the copy into the surface and Display's
+    /// composition into scanout, with its cache clean), per call.
     pub present: Histogram,
     pub present_pixels: u64,
     /// Input delivered to the app in front until its next present ends.
@@ -99,8 +100,9 @@ pub struct Frames {
     pub bench: Option<Bench>,
     /// Frames the app in front presented since it last gained focus.
     pub flips: u64,
-    /// Of the present time, how much went to cleaning the data cache.
-    pub clean_ns: u64,
+    /// Of the present time, what Display's composition took (it says, in
+    /// each SHOW's answer: system/compositor/server.rs).
+    pub compose: Histogram,
     /// How long presents waited for the panel to scan past their rows.
     pub waited: Histogram,
     /// Focus handed to the app in front until its next present (a full redraw).
@@ -144,11 +146,11 @@ impl Frames {
     pub fn report(&mut self, now_ns: u64) -> String {
         let secs_x10 = now_ns.wrapping_sub(self.since_ns) / 100_000_000;
         let s = alloc::format!(
-            "window_ms={} {} present_mpix={} clean_ms={} {} {} {} {} {} {}\n",
+            "window_ms={} {} present_mpix={} {} {} {} {} {} {} {}\n",
             secs_x10 * 100,
             self.present.report("present"),
             self.present_pixels / 1_000_000,
-            self.clean_ns / 1_000_000,
+            self.compose.report("compose"),
             self.waited.report("wait"),
             self.input.report("input"),
             self.redraw.report("redraw"),

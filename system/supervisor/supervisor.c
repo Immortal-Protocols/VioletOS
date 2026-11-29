@@ -64,7 +64,7 @@ struct process {
 // Camera (25) serves the image sensors to the Open Runtime.
 enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = COUNT + 9,
        CAMERA = COUNT + 10,
-       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 2, LANE_BASE = 0x07400000,
+       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 3, LANE_BASE = 0x07400000,
        RUNTIME_AUDIO_SLOT = 2, AUDIO_POWER_SLOT = 6, CAMERA_POWER_SLOT = 6,
        // Badges 16 and up mean faults, so Audio's and Camera's supervisor
        // requests use app identities that never hold the lifecycle endpoint.
@@ -83,28 +83,58 @@ enum { SENTINEL = CAMERA + 1, OPEN_SLOT_SENTINEL = 9, SENTINEL_HEAP = 0x02800000
        SENTINEL_REQUEST = 0x09300000, SENTINEL_REPLY = 0x09310000,
        OPEN_SENTINEL_REQUEST = 0x09140000, OPEN_SENTINEL_REPLY = 0x09148000 };
 enum { SENTINEL_ROOT_KEY = 0x09320000 };
+// The process manager (27, system/procmgr/) holds open apps' memory: the
+// pool, the ASID pool and the kernel memory their page directories, CNodes
+// and threads are made from. The Open Runtime holds none of it and asks over
+// one endpoint (its slot OPEN_SLOT_PROCMGR), with a 64 KiB window both map and
+// a status page only the process manager writes. The process manager also
+// gets the Open Runtime's fault endpoint (app threads fault to badged copies),
+// its CSpace (for the runtime's copies of app threads) and its VSpace (where
+// it maps the runtime's heap, image and the apps' screen surfaces). A catalog
+// with an Open Runtime and no process manager is refused (parse).
+enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
+       PM_SLOT_CNODE = 3, PM_SLOT_PD = 4, PM_SLOT_ASID = 5, PM_SLOT_KERNEL = 6, PM_SLOT_AUTHORITY = 7,
+       PM_SLOT_FAULT_EP = 8, PM_SLOT_RT_CNODE = 9, PM_SLOT_RT_PD = 10, PM_SLOT_POOL = 16,
+       PM_WINDOW = 0x09300000, PM_STATUS = 0x09310000, OPEN_PM_WINDOW = 0x09180000,
+       OPEN_PM_STATUS = 0x09170000, PM_WINDOW_PAGES = 16,
+       // The Open Runtime's own kernel objects: its endpoints, Reply objects
+       // and threads (the apps' are the process manager's).
+       OPEN_OWN_KERNEL_BITS = 20 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
 // its image may run on up to 0x180000, well below its IPC buffer at 0x200000.
 // The services (own_stack) keep their stacks out of the image too, so they get
 // the same SERVICE_WINDOW.
 enum { OPEN_WINDOW = 0x80000, SERVICE_WINDOW = 0x80000 };
+// Display's capabilities beside its endpoint (services/display/process.rs),
+// and the badge Touch's signal reaches it with (handset). Display's thread
+// has a notification of its own bound to it: the timekeeper's deadlines and
+// Touch's signal end its receive, so the trusted UI's idle lock, passcode
+// check and touches under an overlay do not wait for the Open Runtime.
+enum { DISPLAY_SLOT_TOUCH = 4, DISPLAY_SLOT_STORAGE = 5, DISPLAY_SLOT_VSPACE = 6, DISPLAY_SLOT_OPEN_WAKE = 7,
+       DISPLAY_TOUCH_BADGE = 1u << 26 };
+static seL4_CPtr display_note;
 // The Open Runtime's CSpace and the capabilities the supervisor places in it.
 // Runtime knows it as client 9, an identity no catalog app uses.
-// OPEN_BITS: a slot for each 4 KiB page of its pool and one more for each
-// page an app has mapped (runtime/open/sys.rs CNODE_BITS, which must agree):
-// 2^18 for the emulator's 384 MiB pool (a 4 MiB table, 8 MiB on AArch64,
-// whose slots are 32 bytes), 2^17 for the handset's 256 MiB (2 MiB).
+// PROCMGR_BITS, the process manager's CSpace: a slot for each 4 KiB page of
+// the pool and one more for each page an app has mapped
+// (runtime/open/pages.rs POOL_CNODE_BITS, which must agree): 2^18 for the
+// emulator's 384 MiB pool (a 4 MiB table, 8 MiB on AArch64, whose slots are
+// 32 bytes), 2^17 for the handset's 256 MiB (2 MiB). OPEN_BITS, the Open
+// Runtime's own: 2^14 (pages.rs RUNTIME_CNODE_BITS), no pool page in it.
 #ifdef VIOLET_QEMU
-enum { OPEN_BITS = 18 };
+enum { PROCMGR_BITS = 18 };
 #else
-enum { OPEN_BITS = 17 };
+enum { PROCMGR_BITS = 17 };
 #endif
+enum { OPEN_BITS = 14 };
 enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 16,
        OPEN_SLOT_RUNTIME = 2, OPEN_SLOT_CNODE = 3, OPEN_SLOT_PD = 4, OPEN_SLOT_ASID = 5,
        OPEN_SLOT_KERNEL = 6, OPEN_SLOT_AUTHORITY = 7, OPEN_SLOT_TIMER = 10, OPEN_SLOT_WAKE = 11,
        OPEN_SLOT_SCHED_CONTROL = 13, OPEN_SLOT_SCHED_CORES = 20,
        OPEN_SLOT_POOL = 16,
+       // Display's endpoint (system/compositor/server.rs), badged OPEN_RT.
+       OPEN_SLOT_DISPLAY = 14,
        // The Open Runtime's priority while it waits for events (it starts at the
        // 100 every process runs at), and the badge its timer signals with.
        OPEN_EVENT_PRIORITY = 150, OPEN_TIMER_BADGE = 1u << 27, OPEN_TIMER_IRQ = 30 };
@@ -191,7 +221,7 @@ static unsigned package_version(const struct package *p) {
 // below the stack at 0x13e000 (Runtime: 0x38000, under its larger stack).
 static bool own_stack(unsigned id) {
   return id == TOUCH || id == DISPLAY || id == STORAGE || id == RADIO || id == POWER ||
-         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL;
+         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR;
 }
 static unsigned package_window(unsigned id) {
   return id == RUNTIME ? 0x38000 : id == OPEN_RT ? OPEN_WINDOW : own_stack(id) ? SERVICE_WINDOW : 0x3e000;
@@ -208,7 +238,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
-  allowed_id |= p->id == SENTINEL;
+  allowed_id |= p->id == SENTINEL || p->id == PROCMGR;
 #ifdef VIOLET_MOTO
   allowed_id |= p->id == USB_DIAG;
 #endif
@@ -285,6 +315,9 @@ static bool parse(const struct archive *a, unsigned limit) {
   // the factory's) instead of starting with no open apps.
   if (found[OPEN_RT] && !found[SENTINEL])
     return false;
+  // Nor without the process manager, which holds its apps' memory (system/procmgr).
+  if (found[OPEN_RT] && !found[PROCMGR])
+    return false;
   catalog_floors = floor_bytes ? floors : 0;
   catalog_floor_bytes = floor_bytes;
   for (unsigned i = 1; i < COUNT; i++)
@@ -297,6 +330,7 @@ static bool parse(const struct archive *a, unsigned limit) {
   procs[OPEN_RT].package = found[OPEN_RT];
   procs[CAMERA].package = found[CAMERA];
   procs[SENTINEL].package = found[SENTINEL];
+  procs[PROCMGR].package = found[PROCMGR];
   return true;
 }
 static void grant(struct task *t, unsigned slot, seL4_CPtr ep, unsigned badge,
@@ -333,16 +367,18 @@ static void private_page(struct process *p, unsigned va,
     p->frames[(va - BASE) / PAGE] = frame;
 }
 // Storage uses nested 512-byte sector buffers. Keep its stack separate from
-// the package image, with an unmapped guard page below it. Radio's stack is
+// the package image, with an unmapped guard page below it. 48 KiB: the
+// first mount of /data (format, the metadata tag's pass and the integrity
+// record, violetfs/seal.rs) went past 32 KiB on AArch64. Radio's stack is
 // separate too, and so is every other own_stack service's (two pages at
 // SERVICE_STACK_TOP, clear of the private RAM at 0x02800000), so their
 // packages may use the whole SERVICE_WINDOW.
-enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 8 };
+enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 12 };
 enum { RADIO_STACK_TOP = 0x02600000, RADIO_STACK_PAGES = 8 };
 enum { SERVICE_STACK_TOP = 0x02a00000 };
 static unsigned stack_top(unsigned id) {
   return id == STORAGE ? STORAGE_STACK_TOP : id == RADIO ? RADIO_STACK_TOP
-         : id == OPEN_RT ? OPEN_STACK_TOP : own_stack(id) ? SERVICE_STACK_TOP : STACK_TOP;
+         : id == OPEN_RT || id == PROCMGR ? OPEN_STACK_TOP : own_stack(id) ? SERVICE_STACK_TOP : STACK_TOP;
 }
 static seL4_CPtr spare_ram(unsigned type, unsigned bits);
 static void prepare_process(unsigned id) {
@@ -353,8 +389,8 @@ static void prepare_process(unsigned id) {
   struct task *t = &p->task;
   t->pd = create(ram, VM_VSPACE_OBJECT);
   check(seL4_ARM_ASIDPool_Assign(seL4_CapInitThreadASIDPool, t->pd));
-  t->cap_bits = id == OPEN_RT ? OPEN_BITS : CAP_BITS;
-  t->caps = id == OPEN_RT ? spare_ram(seL4_CapTableObject, t->cap_bits) : 0;
+  t->cap_bits = id == OPEN_RT ? OPEN_BITS : id == PROCMGR ? PROCMGR_BITS : CAP_BITS;
+  t->caps = id == OPEN_RT || id == PROCMGR ? spare_ram(seL4_CapTableObject, t->cap_bits) : 0;
   if (!t->caps) {
     // Without room for its table the Open Runtime starts with a minimal one and reports it.
     t->cap_bits = CAP_BITS;
@@ -387,7 +423,7 @@ static void prepare_process(unsigned id) {
   } else if (id == RADIO) {
     for (unsigned i = 1; i <= RADIO_STACK_PAGES; i++)
       private_page(p, RADIO_STACK_TOP - i * PAGE, 0, 0, false);
-  } else if (id == OPEN_RT) {
+  } else if (id == OPEN_RT || id == PROCMGR) {
     for (unsigned i = 1; i <= OPEN_STACK_PAGES; i++)
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
   } else {
@@ -599,7 +635,7 @@ static unsigned uploaded, upload_size, upload_crc;
 // The composed catalog Storage commits (two sections, read-only in Storage
 // at 0x0d100000), and the USB trial's copy of a candidate package, which must
 // outlive a group teardown: in the device section after the installed
-// catalog's 1.25 MiB, below the loader's bank word at its last word.
+// catalog's 1.4375 MiB, below the loader's bank word at its last word.
 static seL4_CPtr catalog_candidate_frame[2];
 static unsigned char *usb_scratch;
 static const struct package *factory_usb;
@@ -617,10 +653,10 @@ extern bool volume_commit(const void *data, unsigned length, unsigned active);
 extern bool volume_reject(unsigned active);
 static unsigned volume_bank;
 // The largest catalog this supervisor boots or composes: 1 MiB on QEMU (its
-// staged and installed windows are single 1 MiB frames), 1.25 MiB on the
+// staged and installed windows are single 1 MiB frames), 1.4375 MiB on the
 // handset (image/packages/package_format.py HANDSET_LIMIT, catalog_volume.rs).
 #ifdef VIOLET_MOTO
-enum { CATALOG_LIMIT = 0x140000 };
+enum { CATALOG_LIMIT = 0x170000 };
 #else
 enum { CATALOG_LIMIT = 1 << 20 };
 #endif
@@ -674,6 +710,7 @@ static const char *title(const struct package *p) {
   if (p->id == USB_DIAG) return diag_name;
   if (p->id == CAMERA) return camera_name;
   if (p->id == SENTINEL) return "SENTINEL\0\0\0\0\0\0\0";
+  if (p->id == PROCMGR) return "PROCESS MANAGER";
   if (p->id == AUDIO) return audio_name;
   if (p->id == OPEN_RT) return open_name;
   return p->id >= 11 ? (const char *)p->bytes + p->size - 16 : names[p->id];
@@ -692,9 +729,9 @@ static bool update_catalog(unsigned id, bool remove) {
   if (remove && id >= STORAGE && id <= POWER) return false;
 #endif
   bool known = (id > 0 && id < COUNT && id != PACKAGES) || id == AUDIO || id == OPEN_RT || id == CAMERA;
-  known |= id == SENTINEL;
-  // The Open Runtime does not run without the Sentinel (parse): it stays.
-  if (remove && id == SENTINEL && procs[OPEN_RT].package) return false;
+  known |= id == SENTINEL || id == PROCMGR;
+  // The Open Runtime does not run without the Sentinel and the process manager (parse): they stay.
+  if (remove && (id == SENTINEL || id == PROCMGR) && procs[OPEN_RT].package) return false;
 #ifdef VIOLET_MOTO
   if (usb_trial_bytes && id != USB_DIAG) return false;
   if (id == USB_DIAG) known = !remove && usb_trial_bytes && usb_trial_generation == generation;
@@ -712,7 +749,7 @@ static bool update_catalog(unsigned id, bool remove) {
     return false;
   unsigned count = 0, length = 0;
   for (unsigned i = 1; i < TOTAL; i++) {
-    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL) continue;
+    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR) continue;
     const struct package *p = i == id ? (remove ? 0 : inbox) : procs[i].package;
     if (!p || i == PACKAGES)
       continue;
@@ -805,12 +842,6 @@ static void share_with_open_attrs(seL4_CPtr frame, unsigned va, seL4_ARM_VMAttri
 static void share_with_open(seL4_CPtr frame, unsigned va) {
   share_with_open_attrs(frame, va, seL4_ARM_ExecuteNever);
 }
-// Scanout, cached for the Open Runtime: it copies whole frames there and
-// cleans the data cache over the rows it wrote (uncached, every store went to
-// memory on its own, about 27 MB/s on the handset).
-static void share_scanout_with_open(seL4_CPtr frame, unsigned va) {
-  share_with_open_attrs(frame, va, seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever);
-}
 // Kernel memory for the Open Runtime from any RAM untyped except the one the
 // other processes share, so its app objects never crowd them out; with
 // `shared`, the shared untyped last.
@@ -888,6 +919,37 @@ static seL4_CPtr spare_section(void) {
 #endif
 }
 #endif
+// The Open Runtime's screen surface (system/compositor/README.md): it draws
+// there, at the address scanout used to have in it, and Display, which maps
+// it read-only, composes the rows it names into scanout. Display alone maps
+// scanout. 8 MiB of device memory that nothing else maps (QEMU 0x58000000,
+// between the open-app pool's two blocks; the handset 0xc6000000, after the
+// /apps image inside the window the loader found free), of which the frame
+// and its tail words are mapped: three 2 MiB frames on AArch64, five 1 MiB
+// sections on AArch32. Device memory is not cleared: the Open Runtime
+// clears the surface before it shows anything.
+enum { OPEN_SURFACE_VA = 0x08000000, DISPLAY_SURFACE_VA = 0x0a200000,
+       SURFACE_BYTES = 720 * 1600 * 4 + 4096 };
+static void open_surface(unsigned pa) {
+  struct task *t = &procs[OPEN_RT].task, *d = &procs[DISPLAY].task;
+  if (!t->pd || !d->pd) return;
+  seL4_CPtr u = device_untyped(pa, 23);
+#if VM_AARCH64
+  enum { FRAME_BITS = 21, FRAME_TYPE = seL4_ARM_LargePageObject };
+#else
+  enum { FRAME_BITS = 20, FRAME_TYPE = seL4_ARM_SectionObject };
+#endif
+  for (unsigned off = 0; off < SURFACE_BYTES; off += 1u << FRAME_BITS) {
+    seL4_CPtr frame = create(u, FRAME_TYPE);
+    unsigned copy = next_slot++;
+    check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH, seL4_CapInitThreadCNode, frame, SEL4_DEPTH,
+                          seL4_AllRights));
+    check(seL4_ARM_Page_Map(frame, t->pd, OPEN_SURFACE_VA + off, seL4_AllRights,
+                            seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+    check(seL4_ARM_Page_Map(copy, d->pd, DISPLAY_SURFACE_VA + off, seL4_CanRead,
+                            seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+  }
+}
 // How far Open Runtime setup got, and the root CNode's use, for the boot harness.
 volatile unsigned open_setup[4], open_fault[6];
 #if VM_AARCH64
@@ -896,6 +958,40 @@ volatile unsigned last_fault[6];
 static void give_open(unsigned slot, seL4_CPtr cap) {
   check(seL4_CNode_Copy(procs[OPEN_RT].task.caps, slot, OPEN_BITS, seL4_CapInitThreadCNode, cap, SEL4_DEPTH,
                         seL4_AllRights));
+}
+static void give_pm(unsigned slot, seL4_CPtr cap) {
+  check(seL4_CNode_Copy(procs[PROCMGR].task.caps, slot, PROCMGR_BITS, seL4_CapInitThreadCNode, cap, SEL4_DEPTH,
+                        seL4_AllRights));
+}
+// The process manager's capabilities and the pages it shares with the Open
+// Runtime (the pool and the apps' kernel memory follow in open_runtime).
+static void procmgr_setup(struct task *t, struct task *pm) {
+  give_pm(PM_SLOT_CNODE, pm->caps);
+  give_pm(PM_SLOT_PD, pm->pd);
+  give_pm(PM_SLOT_ASID, seL4_CapInitThreadASIDPool);
+  // Its thread may give app threads the priority every process runs at.
+  check(seL4_TCB_SetMCPriority(pm->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+  give_pm(PM_SLOT_AUTHORITY, pm->thread);
+  // It runs while the Open Runtime waits for its answer: at the runtime's priority.
+  check(seL4_TCB_SetPriority(pm->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+  // The endpoint app threads fault to: the Open Runtime receives on it, the
+  // process manager mints a badged copy into each app's CNode.
+  seL4_CPtr fault_ep = create(ram, seL4_EndpointObject);
+  give_open(OPEN_SLOT_FAULT_EP, fault_ep);
+  give_pm(PM_SLOT_FAULT_EP, fault_ep);
+  give_pm(PM_SLOT_RT_CNODE, t->caps);
+  give_pm(PM_SLOT_RT_PD, t->pd);
+  procs[PROCMGR].ep = create(ram, seL4_EndpointObject);
+  grant(pm, 1, procs[PROCMGR].ep, 0, true);
+  grant(t, OPEN_SLOT_PROCMGR, procs[PROCMGR].ep, OPEN_RUNTIME_BADGE, false);
+  for (unsigned i = 0; i < PM_WINDOW_PAGES; i++) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, pm, PM_WINDOW + i * PAGE, seL4_AllRights);
+    map_shared(frame, t, OPEN_PM_WINDOW + i * PAGE, seL4_AllRights);
+  }
+  unsigned status = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(status, pm, PM_STATUS, seL4_AllRights);
+  map_shared(status, t, OPEN_PM_STATUS, seL4_CanRead);
 }
 // The Open Runtime builds app processes itself: it gets its own CSpace and
 // VSpace, the ASID pool, kernel memory for app objects, a pool of physical
@@ -910,7 +1006,9 @@ static void open_runtime(void) {
   if (t->cap_bits != OPEN_BITS) return;
   give_open(OPEN_SLOT_CNODE, t->caps);
   give_open(OPEN_SLOT_PD, t->pd);
-  give_open(OPEN_SLOT_ASID, seL4_CapInitThreadASIDPool);
+  struct task *pm = &procs[PROCMGR].task;
+  if (!pm->pd || pm->cap_bits != PROCMGR_BITS) return;
+  procmgr_setup(t, pm);
   // Its own thread, allowed to give app threads the priority every process
   // runs at and to raise itself above it while it waits for events.
   check(seL4_TCB_SetMCPriority(t->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
@@ -946,13 +1044,18 @@ static void open_runtime(void) {
 #ifdef VIOLET_MOTO
   // Touch interrupts (services/touch/events.c): the controller's EINT 10
   // reaches GIC interrupt 203, bound to Touch's thread. Touch reads each
-  // report as it arrives into a ring the Open Runtime maps read-only at
-  // 0x09807000, then signals the Open Runtime's notification. The mark in
-  // word 0 tells Touch its capabilities are in place.
+  // report as it arrives into a ring Display maps read-only at 0x09807000
+  // (Display routes every touch, system/compositor/server.rs), then signals
+  // Display's notification. While nothing covers the Open Runtime's rows
+  // Display passes the signal on to the Open Runtime's, which asks Display
+  // for its touches; while the lock screen, the pad or a prompt is up it
+  // reads them itself and the Open Runtime is not woken. (Without Display's
+  // notification Touch signals the Open Runtime, as before.)
+  // The mark in word 0 tells Touch its capabilities are in place.
   if (procs[TOUCH].package) {
     unsigned ring = create(ram, seL4_ARM_SmallPageObject);
     map_shared(ring, &procs[TOUCH].task, 0x09007000, seL4_AllRights);
-    map_shared(ring, t, 0x09807000, seL4_CanRead);
+    map_shared(ring, &procs[DISPLAY].task, 0x09807000, seL4_CanRead);
     map_shared(ring, &bootstrap, 0x0970a000, seL4_AllRights);
     seL4_CPtr notification = create(ram, seL4_NotificationObject);
     seL4_CPtr badged_touch = next_slot++, irq = next_slot++;
@@ -964,7 +1067,12 @@ static void open_runtime(void) {
           !seL4_TCB_BindNotification(procs[TOUCH].task.thread, notification)) {
         check(seL4_CNode_Copy(procs[TOUCH].task.caps, TOUCH_SLOT_IRQ, CAP_BITS, seL4_CapInitThreadCNode,
                               irq, SEL4_DEPTH, seL4_AllRights));
-        grant(&procs[TOUCH].task, TOUCH_SLOT_OPEN, wake, OPEN_TOUCH_BADGE, false);
+        if (display_note) {
+          grant(&procs[TOUCH].task, TOUCH_SLOT_OPEN, display_note, DISPLAY_TOUCH_BADGE, false);
+          grant(&procs[DISPLAY].task, DISPLAY_SLOT_OPEN_WAKE, wake, OPEN_TOUCH_BADGE, false);
+        } else {
+          grant(&procs[TOUCH].task, TOUCH_SLOT_OPEN, wake, OPEN_TOUCH_BADGE, false);
+        }
         // Its own thread: it rises to the Open Runtime's priority once its
         // firmware is loaded, so a report is read as soon as it arrives.
         check(seL4_TCB_SetMCPriority(procs[TOUCH].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
@@ -985,7 +1093,11 @@ static void open_runtime(void) {
   seL4_CPtr kernel_memory = spare_ram_in(seL4_UntypedObject, OPEN_KERNEL_BITS, false);
   if (!kernel_memory) kernel_memory = spare_ram(seL4_UntypedObject, OPEN_KERNEL_BITS - 1);
 #endif
-  if (kernel_memory) give_open(OPEN_SLOT_KERNEL, kernel_memory);
+  // The apps' kernel memory is the process manager's; the Open Runtime keeps
+  // a little for its own objects.
+  if (kernel_memory) give_pm(PM_SLOT_KERNEL, kernel_memory);
+  seL4_CPtr own_kernel = spare_ram(seL4_UntypedObject, OPEN_OWN_KERNEL_BITS);
+  if (own_kernel) give_open(OPEN_SLOT_KERNEL, own_kernel);
 #ifdef VIOLET_QEMU
   // The image QEMU loads at 0x4a000000, read-only at 0x10000000, then the pool.
   mapping = t;
@@ -993,8 +1105,9 @@ static void open_runtime(void) {
     map_device_rights(0x4a000000 + off, 0x10000000 + off, 24, seL4_CanRead);
   // 128 MiB at 0x50000000 (the block ends at a hole at 0x5f000000) and 256 MiB
   // at 0x60000000, below the framebuffer. The Open Runtime cuts them into pages.
-  give_open(OPEN_SLOT_POOL, device_untyped(0x50000000, 27));
-  give_open(OPEN_SLOT_POOL + 1, device_untyped(0x60000000, 28));
+  give_pm(PM_SLOT_POOL, device_untyped(0x50000000, 27));
+  open_surface(0x58000000);
+  give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
 #else
   // The loader leaves "OPEN" at 0x43ffffec after staging the image at
   // 0xc0000000, when no live reservation touches 0xc0000000-0xdfffffff.
@@ -1016,14 +1129,25 @@ static void open_runtime(void) {
   ((volatile unsigned *)0x09202000)[65] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfffbc / 4] : 0;
   // And its "SL" word: the boot slot LK started (word 66; mark_running_slot).
   ((volatile unsigned *)0x09202000)[66] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfffb8 / 4] : 0;
+  // SMP (AArch64 loader): each core's PSCI CPU_ON answer (words 96-103, 0 is
+  // success) and its "UP" mark once it ran the loader's secondary entry
+  // (words 104-111), core n at n. The kernel waited for every core it is
+  // built for, so a boot that gets here had them all.
+  for (unsigned i = 0; i < 8; i++) {
+    ((volatile unsigned *)0x09202000)[96 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff80 / 4 + i] : 0;
+    ((volatile unsigned *)0x09202000)[104 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff60 / 4 + i] : 0;
+    ((volatile unsigned *)0x09202000)[112 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff40 / 4 + i] : 0;
+    ((volatile unsigned *)0x09202000)[120 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff00 / 4 + i] : 0;
+  }
 #endif
   if (((volatile unsigned *)0x09f00000)[0xfffec / 4] == 0x4e45504f) {
     open_setup[0] = 4;
     mapping = t;
     for (unsigned off = 0; off < 0x06000000; off += 0x01000000)
       map_device_rights(0xc0000000 + off, 0x10000000 + off, 24, seL4_CanRead);
+    open_surface(0xc6000000);
     open_setup[0] = 5;
-    give_open(OPEN_SLOT_POOL, device_untyped(0xd0000000, 28));
+    give_pm(PM_SLOT_POOL, device_untyped(0xd0000000, 28));
     open_setup[0] = 6;
   }
   // Open apps' sockets ("NET2", runtime/open/net.rs): a control page, 32 slot
@@ -1078,6 +1202,7 @@ static void open_runtime(void) {
       map_shared(frame, t, 0x09130000 + i * PAGE, seL4_AllRights);
     }
   grant(t, OPEN_SLOT_RUNTIME, procs[RUNTIME].ep, OPEN_RUNTIME_BADGE, false);
+  grant(t, OPEN_SLOT_DISPLAY, procs[DISPLAY].ep, OPEN_RT, false);
   open_setup[0] = 9;
   open_setup[1] = next_slot;
 #ifdef VIOLET_MOTO
@@ -1155,6 +1280,9 @@ static void camera_frames(void) {
 #endif
   }
 }
+#ifdef VIOLET_MOTO
+#include "loadmeter.h"
+#endif
 static void wire(void) {
   build_group();
 #ifdef CONFIG_KERNEL_MCS
@@ -1238,7 +1366,7 @@ static void wire(void) {
   // and become permanent (until power-off) once this one has run healthy.
   package_floor_begin();
   for (unsigned id = 1; id < TOTAL; id++)
-    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL) &&
+    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR) &&
         id != PACKAGES && procs[id].package)
       package_floor_ran(id, package_version(procs[id].package));
   if (source && catalog_floors)
@@ -1259,6 +1387,8 @@ static void wire(void) {
   }
   // Before Audio, which shares its PCM ring with the Open Runtime.
   prepare_process(OPEN_RT);
+  // Its apps' memory (open_runtime gives it the pool).
+  prepare_process(PROCMGR);
   if (procs[SENTINEL].package) {
     // Only the Open Runtime calls the Sentinel, and the Sentinel calls nobody.
     prepare_process(SENTINEL);
@@ -1314,6 +1444,35 @@ static void wire(void) {
     map_shared(state_frame, &procs[CAMERA].task, 0x09320000, seL4_AllRights);
     if (procs[OPEN_RT].task.pd)
       map_shared(state_frame, &procs[OPEN_RT].task, 0x09120000, seL4_AllRights);
+  }
+  // Display is the compositor and the trusted UI (system/compositor): it
+  // samples Touch itself (it routes every touch before the Open Runtime sees
+  // one), checks the passcode with Storage's key block through a page only
+  // the two share (Storage at 0x0d320000, Display at 0x09810000), and cleans
+  // its cached scanout (its own VSpace, on AArch32). It runs when called, on
+  // its own timer and on Touch's signal (the notification bound to its thread,
+  // display_note), at the Open Runtime's priority, so a present or a touch is
+  // not held behind the services that poll at 100.
+  if (procs[DISPLAY].task.pd) {
+    struct task *d = &procs[DISPLAY].task;
+    grant(d, DISPLAY_SLOT_TOUCH, procs[TOUCH].ep, DISPLAY, false);
+    check(seL4_CNode_Copy(d->caps, DISPLAY_SLOT_VSPACE, CAP_BITS, seL4_CapInitThreadCNode, d->pd, SEL4_DEPTH,
+                          seL4_AllRights));
+    if (procs[STORAGE].package) {
+      grant(d, DISPLAY_SLOT_STORAGE, procs[STORAGE].ep, DISPLAY, false);
+      unsigned window = create(ram, seL4_ARM_SmallPageObject);
+      map_shared(window, &procs[STORAGE].task, 0x0d320000, seL4_AllRights);
+      map_shared(window, d, 0x09810000, seL4_AllRights);
+    }
+    check(seL4_TCB_SetPriority(d->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    seL4_CPtr note = create(ram, seL4_NotificationObject);
+    if (!seL4_TCB_BindNotification(d->thread, note)) display_note = note;
+#ifndef VIOLET_MOTO
+    // QEMU's Touch has no interrupt and only answers Display's samples: at
+    // the same priority, a sample is not held behind the polling services.
+    // (The handset's raises itself once its firmware is loaded.)
+    check(seL4_TCB_SetPriority(procs[TOUCH].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+#endif
   }
   for (unsigned id = 1; id < COUNT; id++)
     if ((id == LAUNCHER || id == WATCH || id >= WIFI) && procs[id].package)
@@ -1432,6 +1591,8 @@ static void wire(void) {
     unsigned va = 0x09200000 + (id - RADIO) * PAGE;
     map_shared(frame, &procs[id].task, va, seL4_AllRights);
     map_shared(frame, &procs[USB_DIAG].task, va, seL4_CanRead);
+    // The load meter writes its counters at the end of Power's (loadmeter.h).
+    if (id == POWER) lm_power_page = frame;
   }
   board_device(TOUCH, 0x10000000, 0x09000000, 0x09708000); // topckgen: audio clock muxes
   board_device(TOUCH, 0x10001000, 0x09001000, 0x09701000);
@@ -1445,19 +1606,44 @@ static void wire(void) {
                         spm_frame, SEL4_DEPTH, seL4_CanRead));
   check(seL4_ARM_Page_Map(spm_copy, procs[RADIO].task.pd, 0x09000000,
                           seL4_CanRead, seL4_ARM_ExecuteNever));
+  // Power reads the SPM's power status (which CPU clusters are up).
+  ensure_table(&procs[POWER].task, 0x09004000);
+  unsigned spm_power = next_slot++;
+  check(seL4_CNode_Copy(seL4_CapInitThreadCNode, spm_power, SEL4_DEPTH, seL4_CapInitThreadCNode,
+                        spm_frame, SEL4_DEPTH, seL4_CanRead));
+  check(seL4_ARM_Page_Map(spm_power, procs[POWER].task.pd, 0x09004000,
+                          seL4_CanRead, seL4_ARM_ExecuteNever));
   grant(&procs[RADIO].task, 7, life, RADIO, false);
   // Radio's own thread, allowed up to 160, for its WMT handshake (transport.c, hold_cpu).
   check(seL4_TCB_SetMCPriority(procs[RADIO].task.thread, seL4_CapInitThreadTCB, 160));
   check(seL4_CNode_Copy(procs[RADIO].task.caps, 12, CAP_BITS, seL4_CapInitThreadCNode,
                         procs[RADIO].task.thread, SEL4_DEPTH, seL4_AllRights));
+  // Power runs above the Open Runtime, Touch (150) and apps (120), below
+  // Radio's held CPU (160): its frequency governor must get to run while
+  // they keep the CPU busy, or the clock could not rise when it is needed.
+  // Its own thread, allowed up to 200, so a CPU clock change (the domain on
+  // the crystal for about 25 us) is not preempted midway
+  // (targets/moto-g-pure/power.rs, transport.c set_own_priority).
+  check(seL4_TCB_SetMCPriority(procs[POWER].task.thread, seL4_CapInitThreadTCB, 200));
+  check(seL4_TCB_SetPriority(procs[POWER].task.thread, seL4_CapInitThreadTCB, 155));
+  check(seL4_CNode_Copy(procs[POWER].task.caps, 12, CAP_BITS, seL4_CapInitThreadCNode,
+                        procs[POWER].task.thread, SEL4_DEPTH, seL4_AllRights));
   board_device(TOUCH, 0x10007000, 0x09005000, 0x09703000);
   device(TOUCH, 0x1000b000, 0x09006000, 12); // EINT: the touch controller's interrupt line
-  device(0, 0x1000c000, 0x0970d000, 12); // APMIXED: the MIPI receivers' 26 MHz gates
+  // APMIXED: the MIPI receivers' 26 MHz gates (the supervisor's) and the CPU
+  // PLLs (Power's, services/power/README.md).
+  board_device(POWER, 0x1000c000, 0x09001000, 0x0970d000);
   device(POWER, 0x1000d000, 0x09000000, 12);
   if (procs[AUDIO].package) {
     // Keypad (Volume Down), read-only: Audio cannot reconfigure the scan.
     mapping = &procs[AUDIO].task;
     map_device_rights(0x10010000, 0x09000000, 12, seL4_CanRead);
+  }
+  // MCUCFG: the CPU clusters' clock dividers and muxes, for Power's frequency
+  // scaling. (Device windows are made in ascending physical order, memory.h.)
+  device(POWER, 0x10200000, 0x09002000, 12);
+  if (procs[AUDIO].package) {
+    mapping = &procs[AUDIO].task;
     map_device(0x11007000, 0x09004000, 12); // I2C0: FS1603 speaker amplifier
   }
   if (procs[CAMERA].package)
@@ -1479,12 +1665,39 @@ static void wire(void) {
     for (unsigned off = 0; off < 0x6000; off += PAGE)
       map_device(0x11c10000 + off, 0x09020000 + off, 12);
   }
+  // The eFuse controller, read-only: Power shows a few of its words (`power
+  // hw 2`) and never programs a fuse (the speed bin comes from LK's devinfo
+  // copy, which the loader leaves).
+  mapping = &procs[POWER].task;
+  map_device_rights(0x11c50000, 0x09003000, 12, seL4_CanRead);
   device(USB_DIAG, 0x11cc0000, 0x09001000, 12);
   if (procs[CAMERA].package) {
     // MMSYS config (the camera's bridge to the MM bus is one of its clock
     // gates) and SMI common (the camera power domain's bus clamp).
     device(0, 0x14000000, 0x0970f000, 12);
     device(0, 0x14002000, 0x0970e000, 12);
+  }
+  if (procs[DISPLAY].task.pd) {
+    // The display engine for Display (system/compositor/planes.rs): SMI larb0,
+    // its port to memory, read-only, and DISP_OVL0, read-only unless the image
+    // is built with VIOLET_DISPLAY_OVERLAY=1 (then Display gives the Open
+    // Runtime's surface a hardware layer). Here, between SMI common and
+    // DISP_RDMA0: device frames come from their untyped in ascending order.
+    mapping = &procs[DISPLAY].task;
+    map_device_rights(0x14003000, 0x09821000, 12, seL4_CanRead);
+#ifdef VIOLET_DISPLAY_OVERLAY
+    map_device_rights(0x1400b000, 0x09820000, 12, seL4_AllRights);
+#else
+    map_device_rights(0x1400b000, 0x09820000, 12, seL4_CanRead);
+#endif
+    // Display reports them and its frame budget in a page USB Diagnostics
+    // reads (moto-package display-status).
+    unsigned display_status = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(display_status, &procs[DISPLAY].task, 0x09811000, seL4_AllRights);
+    map_shared(display_status, &procs[USB_DIAG].task, 0x09209000, seL4_CanRead);
+  } else {
+    // No Display: USB Diagnostics still reads the page (display-status).
+    map_shared(create(ram, seL4_ARM_SmallPageObject), &procs[USB_DIAG].task, 0x09209000, seL4_CanRead);
   }
   if (procs[OPEN_RT].package) {
     // DISP_RDMA0, read-only: the Open Runtime reads the panel's scan line
@@ -1531,6 +1744,13 @@ static void wire(void) {
   check(seL4_CNode_Copy(seL4_CapInitThreadCNode,touch_boot,SEL4_DEPTH,seL4_CapInitThreadCNode,
                         policy_cap,SEL4_DEPTH,seL4_CanRead));
   check(seL4_ARM_Page_Map(touch_boot,procs[TOUCH].task.pd,HANDOFF_VA,seL4_CanRead,seL4_ARM_ExecuteNever));
+  // Power reads the chip's speed bin there (the loader's devinfo words).
+  unsigned power_boot=next_slot++;
+  check(seL4_CNode_Copy(seL4_CapInitThreadCNode,power_boot,SEL4_DEPTH,seL4_CapInitThreadCNode,
+                        policy_cap,SEL4_DEPTH,seL4_CanRead));
+  // A 4 KiB frame needs Power's page table on AArch64; AArch32 maps the section.
+  if (VM_AARCH64) ensure_table(&procs[POWER].task, HANDOFF_VA);
+  check(seL4_ARM_Page_Map(power_boot,procs[POWER].task.pd,HANDOFF_VA,seL4_CanRead,seL4_ARM_ExecuteNever));
 #endif
   workers();
 #ifdef VIOLET_MOTO
@@ -1545,6 +1765,8 @@ static void wire(void) {
   open_runtime();
   camera_frames();
   unsigned first = 0;
+  // Scanout is Display's alone (system/compositor/README.md), mapped cached:
+  // it copies the clients' rows there and cleans them to memory itself.
 #ifdef VIOLET_MOTO
   struct task *display = &procs[DISPLAY].task;
   ensure_table(display, 0x08000000);
@@ -1552,22 +1774,26 @@ static void wire(void) {
     unsigned copy = next_slot++;
     check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH, seL4_CapInitThreadCNode,
                           boot_display_frame + k, SEL4_DEPTH, seL4_AllRights));
-    check(seL4_ARM_Page_Map(copy, display->pd, 0x08000000 + k * VM_64K_STEP, seL4_AllRights, seL4_ARM_ExecuteNever));
-    share_scanout_with_open(boot_display_frame + k, 0x08000000 + k * VM_64K_STEP);
+    check(seL4_ARM_Page_Map(copy, display->pd, 0x08000000 + k * VM_64K_STEP, seL4_AllRights,
+                            seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
   }
   first = 65536;
 #endif
-  for (unsigned off = first; off < 720 * 1600 * 4; off += 65536) {
+  device_attrs = seL4_ARM_PageCacheable;
+  for (unsigned off = first; off < 720 * 1600 * 4; off += 65536)
     device(DISPLAY, 0x79450000 + off, 0x08000000 + off, 16);
-    // The Open Runtime draws the app in front straight to scanout (on
-    // AArch64 the 64 KiB is sixteen pages).
-    for (unsigned k = 0; k < WINDOW_COUNT; k++)
-      share_scanout_with_open(WINDOW_FIRST + k, 0x08000000 + off + k * WINDOW_STEP);
-  }
+  device_attrs = 0;
   timekeeper_attach_all();
+#ifdef VIOLET_MOTO
+  loadmeter_start();
+#endif
 }
 static void dismantle(void) {
   timekeeper_stop();
+#ifdef VIOLET_MOTO
+  loadmeter_stop();
+#endif
+  display_note = 0;
   for (unsigned i = 1; i < TOTAL; i++)
     if (procs[i].task.thread)
       check(seL4_TCB_Suspend(procs[i].task.thread));
@@ -2136,6 +2362,7 @@ void root_main(seL4_BootInfo *bi) {
 #endif
       if (!badge) {
 #ifdef VIOLET_MOTO
+        loadmeter_kick();
         volatile unsigned *diag = (void *)0x09202000;
         volatile unsigned *ready = (void *)(LANE_BASE + 0xf80);
         diag[0] = generation;
@@ -2515,6 +2742,8 @@ void root_main(seL4_BootInfo *bi) {
           result |= 1u << CAMERA;
         if (procs[SENTINEL].package)
           result |= 1u << SENTINEL;
+        if (procs[PROCMGR].package)
+          result |= 1u << PROCMGR;
       } else if (badge == PACKAGES && op == GET && key == 9 && val < COUNT) {
         error = 0;
         if (procs[val].package && val != PACKAGES) {

@@ -281,6 +281,37 @@ pub fn insert(vmas: &mut Vec<Vma>, start: Va, end: Va, prot: u32) {
     vmas.insert(at, Vma { start, end, prot });
 }
 
+/// The most regions one app may have (as Linux's vm.max_map_count, which
+/// is 65530 there): the process manager keeps every app's regions in its
+/// own 8 MiB heap (system/procmgr/README.md), and twelve apps at this
+/// bound take about 2.4 MiB of it. A call that would go past it is ENOMEM.
+pub const MAX_REGIONS: usize = 8192;
+
+/// Whether [start, end) may change with `adds` new regions (mmap: 1;
+/// munmap, mprotect: 0) and the regions it splits at its ends, and stay
+/// within MAX_REGIONS.
+pub fn room(vmas: &[Vma], start: Va, end: Va, adds: usize) -> bool {
+    let splits = vmas.iter().filter(|v| (v.start < start && v.end > start) || (v.start < end && v.end > end)).count();
+    vmas.len() + adds + splits <= MAX_REGIONS
+}
+
+/// Join neighbouring regions with the same protection (procmgr.rs, after
+/// mprotect and brk; the Open Runtime's copy of an app's regions does the
+/// same, runtime/open/memory.rs).
+pub fn merge(vmas: &mut Vec<Vma>) {
+    let mut out: Vec<Vma> = Vec::with_capacity(vmas.len());
+    for v in vmas.drain(..) {
+        if let Some(last) = out.last_mut() {
+            if last.end == v.start && last.prot == v.prot {
+                last.end = v.end;
+                continue;
+            }
+        }
+        out.push(v);
+    }
+    *vmas = out;
+}
+
 /// Remove [start, end) from the regions, splitting any that straddle it.
 pub fn carve(vmas: &mut Vec<Vma>, start: Va, end: Va) {
     let mut out = Vec::with_capacity(vmas.len() + 1);

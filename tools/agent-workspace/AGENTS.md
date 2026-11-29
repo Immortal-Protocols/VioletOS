@@ -31,7 +31,20 @@ An app gets only its own `/data`, the screen and touch unless it says what else 
 caps: net audio-out
 ```
 
-The words: `net` (the internet: sockets, HTTP, name lookups), `audio-out` (`/dev/violet/audio`, sounds), `mic` (`/dev/violet/mic`), `camera` (`/dev/violet/camera`), `hci` (Bluetooth). List only what the app uses; an unknown word fails the build. The phone asks the user the first time the app uses `net`, `mic`, `camera` or `hci`; until the user allows it the call fails at once (a permission error, it does not wait), so ask first and wait for the answer (Python: `violet.ask("net")`, True if allowed; Rust: write `consent net` to `/dev/violet/sys` and read `allow`, `deny` or `pending` until it is not `pending`), and handle a no on screen instead of crashing. A new install of the same name is asked again. `./build` adds the manifest to the end of the program it writes.
+The words: `net` (the internet: sockets, HTTP, name lookups), `audio-out` (`/dev/violet/audio`, sounds), `mic` (`/dev/violet/mic`), `camera` (`/dev/violet/camera`), `bluetooth` (`/dev/violet/bluetooth`, Bluetooth LE: below). Raw HCI (`hci`) is only for the phone's own apps: an app you build cannot have it. List only what the app uses; an unknown word fails the build. The phone asks the user the first time the app uses `net`, `mic`, `camera` or `bluetooth`; until the user allows it the call fails at once (a permission error, it does not wait), so ask first and wait for the answer (Python: `violet.ask("net")`, True if allowed; Rust: write `consent net` to `/dev/violet/sys` and read `allow`, `deny` or `pending` until it is not `pending`), and handle a no on screen instead of crashing. A new install of the same name is asked again. `./build` adds the manifest to the end of the program it writes.
+
+### Bluetooth LE (`caps: bluetooth`)
+
+Open `/dev/violet/bluetooth` read-write and non-blocking. Each write is one or more command lines, each read one answer line (EAGAIN while none waits). Addresses are `aa:bb:cc:dd:ee:ff/p` (public) or `/r` (random); LINK and HANDLE are decimal; values are hex.
+
+- `scan on` / `scan off`: `adv ADDR RSSI KIND HEX` per advertisement (HEX: its AD structures; type 0x09 is the name).
+- `connect ADDR`: `connected LINK ADDR central`, or `error connect ADDR`. `disconnect LINK`: `disconnected LINK REASON`.
+- `discover LINK`: `service LINK START END UUID`, `char LINK VALUE PROPS UUID`, `desc LINK HANDLE UUID`, then `discovered LINK`. Discover before anything else on the link: `read`, `write` and `subscribe` take only handles discovery showed.
+- `read LINK HANDLE`: `value LINK HANDLE HEX`. `write LINK HANDLE HEX`: `written LINK HANDLE`. `subscribe LINK HANDLE notify|indicate|off`, then `notified LINK HANDLE HEX`.
+- `secure LINK`: pairs (the phone asks the user itself) or encrypts with an existing bond: `encrypted LINK 1`, `paired ADDR` or `pair-failed ADDR REASON`.
+- Serving: `service UUID`, `char UUID rwN` (r read, w write, n write without response, N notify, i indicate), `set HANDLE HEX`, `advertise NAME [UUID]`; a peer's writes come as `write LINK HANDLE HEX`, `notify LINK HANDLE HEX` sends.
+
+Keyboards, mice and the phone's bonds are the system's: an app cannot connect to a paired keyboard or see a HID service. Bluetooth needs Wi-Fi joined on this phone; `status` answers `status ready|starting|down ...`.
 
 ## Python recipe
 

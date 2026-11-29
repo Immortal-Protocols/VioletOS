@@ -17,6 +17,7 @@ use crate::blockdev::{BlockDev, SECTOR};
 mod aes;
 #[cfg(test)]
 mod kat;
+pub mod kdf;
 mod keys;
 pub mod provision;
 mod sha;
@@ -24,6 +25,10 @@ mod xts;
 
 #[allow(unused_imports)]
 pub use keys::{backoff_secs, format, params, set_pin, unlock, unlock_or_format, Error, NewPin, Params, PinSecret, RootKey, Secret, Throttle, VolumeKey, APPS, DATA, HEADER_SECTORS};
+#[allow(unused_imports)]
+pub use sha::{hmac, sha256};
+#[allow(unused_imports)]
+pub use sha::same;
 #[allow(unused_imports)]
 pub use sha::wipe;
 
@@ -38,7 +43,13 @@ pub struct CryptDev<B: BlockDev> {
     xts: xts::Xts,
     base: u64,
     buf: [u8; BATCH * SECTOR],
+    /// The volume's integrity key (`open` only; an extent has none).
+    auth: Option<Secret<32>>,
 }
+
+/// Where the volume's integrity record lies on the device below `open`'s:
+/// two sectors of the key block's 4 KiB that the key block does not use.
+pub const ANCHOR_SECTOR: u64 = 2;
 
 /// The name the volume code uses for the device.
 pub type Dev<B> = CryptDev<B>;
@@ -46,8 +57,15 @@ pub type Dev<B> = CryptDev<B>;
 /// The encrypted volume that holds the key block: everything after the
 /// header (the first `HEADER_SECTORS` of `dev`), under the volume's `DATA`
 /// key. `volume_key` is what `unlock` or `format` returned (`.expose()`).
+///
+/// The device also authenticates (`BlockDev::mac`, under the volume's
+/// integrity key) and lends VioletFS the two sectors of its integrity
+/// record (`side_read`, `side_write`), so /data's metadata is checked
+/// (violetfs `Seal`, anchor.rs).
 pub fn open<B: BlockDev>(dev: B, volume_key: &[u8; 32]) -> CryptDev<B> {
-    CryptDev::new(dev, volume_key, DATA, HEADER_SECTORS)
+    let mut d = CryptDev::new(dev, volume_key, DATA, HEADER_SECTORS);
+    d.auth = Some(keys::mac_key(volume_key));
+    d
 }
 
 /// Another device (or extent) encrypted under the same volume key, with no
@@ -64,7 +82,7 @@ pub const EXTENTS: [u8; 1] = [APPS];
 
 impl<B: BlockDev> CryptDev<B> {
     fn new(dev: B, key: &[u8; 32], purpose: u8, base: u64) -> Self {
-        CryptDev { dev, xts: xts::Xts::new(keys::cipher_key(key, purpose).expose()), base, buf: [0; BATCH * SECTOR] }
+        CryptDev { dev, xts: xts::Xts::new(keys::cipher_key(key, purpose).expose()), base, buf: [0; BATCH * SECTOR], auth: None }
     }
     /// The device below, for the key block (`params`, `set_pin`).
     pub fn inner(&mut self) -> &mut B {
@@ -119,5 +137,21 @@ impl<B: BlockDev> BlockDev for CryptDev<B> {
             return Err(());
         }
         self.dev.discard(lba + self.base, sectors)
+    }
+    fn mac(&self, kind: u8, parts: &[&[u8]]) -> Option<[u8; 32]> {
+        self.auth.as_ref().map(|k| sha::hmac_with(k.expose(), &[kind], parts))
+    }
+    // The record is not secret (an HMAC protects it), so it is not enciphered.
+    fn side_read(&mut self, k: u64, buf: &mut [u8]) -> Result<(), ()> {
+        if self.auth.is_none() || k > 1 || buf.len() != SECTOR || ANCHOR_SECTOR + k >= self.base {
+            return Err(());
+        }
+        self.dev.read(ANCHOR_SECTOR + k, buf)
+    }
+    fn side_write(&mut self, k: u64, buf: &[u8]) -> Result<(), ()> {
+        if self.auth.is_none() || k > 1 || buf.len() != SECTOR || ANCHOR_SECTOR + k >= self.base {
+            return Err(());
+        }
+        self.dev.write(ANCHOR_SECTOR + k, buf)
     }
 }

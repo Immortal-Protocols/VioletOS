@@ -57,9 +57,9 @@ for path in ["runtime/open/contain.rs"]:
     text = re.sub(r"#\[[^\]]*\]", "", code(source(path)))  # attributes are not indexing
     for bad in [".unwrap()", ".expect(", "panic!", "assert!", "assert_eq!", "unreachable!", "todo!", "unimplemented!", "["]:
         check(bad not in text, f"{path}: `{bad}` in code that runs while recovering from a fault")
-frames = code(source("system/supervisor/frames.rs"))
+frames = code(source("system/procmgr/frames.rs"))
 for bad in [".unwrap()", ".expect(", "panic!", "assert!", "assert_eq!", "unreachable!", "todo!", "unimplemented!"]:
-    check(bad not in frames, f"system/supervisor/frames.rs: `{bad}`")
+    check(bad not in frames, f"system/procmgr/frames.rs: `{bad}`")
 
 # 2. The runtime asks which start this is before it touches anything else,
 #    and puts itself where a warm start will find it.
@@ -88,8 +88,8 @@ nothing = recover[recover.index("contain::Verdict::Nothing"):] if "contain::Verd
 check("halt()" in nothing, "mod.rs recover(): a fault outside any app's call stops the runtime")
 check("self.k.replies" in recover, "mod.rs recover(): an empty MCS Reply slot is refilled from the reserved Reply untyped")
 host = body(mod, "impl contain::Host for Runtime {")
-check("self.reap(i)" in host and "sys::revoke(" in host and "Runtime::start_home(self, false)" in host,
-      "mod.rs contain::Host: close reaps, revoke revokes, and only Home is restarted (not the agent)")
+check("self.reap(i)" in host and "memory::drop_slot(" in host and "Runtime::start_home(self, false)" in host,
+      "mod.rs contain::Host: close reaps, revoke has the process manager drop the slot, and only Home is restarted (not the agent)")
 
 # 4. The supervisor restarts the runtime only on a real fault message, at the
 #    package entry on the runtime's own stack, and within the budget.
@@ -119,7 +119,7 @@ check(limit <= total <= 16 and "w->total >= OPEN_WARM_TOTAL" in header, "open_re
 #    into an app mapping, only after the ledger agreed, and only the runtime's
 #    boot says which pages are the apps'.
 open_dir = REPO / "runtime/open"
-procmgr = source("system/supervisor/procmgr.rs")
+procmgr = source("system/procmgr/procmgr.rs")
 for f in sorted(open_dir.glob("*.rs")):
     text = code(f.read_text())
     if f.name not in ("pool.rs", "sys.rs"):
@@ -141,11 +141,15 @@ check(len(re.findall(r"\bpool\.take\(", pm)) == 1 and "pool.take(" in body(procm
 fork = body(procmgr, "    pub fn fork_into(")
 check(before(fork, "fresh(pool)", "copy_nonoverlapping"), "procmgr.rs fork_into: the ledger is asked before the parent's page is copied")
 check("frames::Frames::new(0, 0)" in body(procmgr, "#[cfg(not(test))]\npub fn ledger()"), "procmgr.rs: the runtime's ledger starts closed")
-check(len(re.findall(r"ledger\(\)\.limit\(", code(mod))) == 1 and "ledger().limit(" in body(mod, "    fn new() -> Result<Runtime, i32> {"),
-      "mod.rs: the apps' page range is set once, at boot")
+# The ledger is the process manager's (system/procmgr): its range is set once,
+# when the Open Runtime says boot is over (SEAL), and after that no IMAGE.
+pm = source("system/procmgr/process.rs")
+check(len(re.findall(r"ledger\(\)\.limit\(", code(pm))) == 1 and "(SEAL, Some(s)) =>" in pm and "!sealed && image_va == 0" in pm,
+      "system/procmgr/process.rs: the apps' page range is set once, at SEAL, and no image is taken after it")
+check(len(re.findall(r"memory::seal\(\)", code(mod))) == 1 and "memory::seal()" in body(mod, "    fn new() -> Result<Runtime, i32> {"),
+      "mod.rs: boot is sealed once, at boot")
 for f in sorted(open_dir.glob("*.rs")):
-    if f.name != "mod.rs":
-        check("ledger().limit(" not in code(f.read_text()), f"runtime/open/{f.name}: changes which pages apps may map")
+    check("ledger().limit(" not in code(f.read_text()), f"runtime/open/{f.name}: changes which pages apps may map")
 
 if failures:
     print("\n".join("FAIL " + f for f in failures))

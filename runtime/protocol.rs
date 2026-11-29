@@ -105,6 +105,12 @@ pub const POWER_MILLIVOLTS: u32 = 1 << 31;
 pub const POWER_INFO: u32 = 0x100;
 pub const POWER_LOCKS: u32 = 0x200;
 pub const POWER_LOCK: u32 = 0x300;
+// GET POWER_HW|page: twelve words of the board's power hardware (value, arg,
+// data, tail), for `power hw` in /dev/violet/sys; EMPTY past the last page.
+pub const POWER_HW: u32 = 0x400;
+// EXECUTE POWER_DVFS|mode: the frequency governor by the load (0), off (1,
+// back to the board's boot point) or pinned at point n (0x10|n).
+pub const POWER_DVFS: u32 = 0x500;
 pub const POWER_INFO_SENSOR: u32 = 1;
 pub const POWER_INFO_SENSOR_FAILED: u32 = 2;
 pub const POWER_INFO_DVFS: u32 = 4;
@@ -184,12 +190,26 @@ pub const SCAN: u32 = 26;
 pub const SCAN_WPA2: u32 = 1 << 16;
 /// No security: join it without a key.
 pub const SCAN_OPEN: u32 = 1 << 17;
+/// WPA3-Personal: the access point offers SAE (with management frame
+/// protection), alone or beside PSK (SCAN_WPA2 too: transition mode). Join it
+/// with its password in a WIFI_SECRET credential.
+pub const SCAN_SAE: u32 = 1 << 18;
+/// WPA2/WPA3-Enterprise: 802.1X (key management 00-0F-AC:1 or :5) with CCMP.
+/// Join it with an EAP credential (WIFI_SECRET).
+pub const SCAN_EAP: u32 = 1 << 19;
 
 /// GET: value is the joined profile ID (0 for none). EXECUTE ID joins that
 /// network; for a WPA2 network data[..32] may carry its pairwise master key
 /// (PBKDF2-SHA1 of the passphrase and SSID), which Radio keeps for this boot.
-/// Without one, Radio uses the profile provisioned over USB. EXECUTE 0 leaves.
-/// A failed join answers OFFLINE or INVALID with one of the JOIN_* reasons in value.
+/// Without one, Radio uses the profile provisioned over USB. tail[..8] is the
+/// wall clock (Unix seconds, little-endian; 0 unknown), which an 802.1X join
+/// checks certificate dates against. A WPA3 or Enterprise join also takes the
+/// credential uploaded before it (WIFI_SECRET) when its SSID is the network's.
+/// EXECUTE 0 leaves. A failed join answers OFFLINE or INVALID with one of the
+/// JOIN_* reasons in value. A successful one answers the profile ID, with
+/// data[0] the key management used (0 open, 2 or 6 PSK, 8 SAE, 1 or 5 802.1X)
+/// and data[1] the Transition Disable bits the access point sent (bit 0: use
+/// WPA3-Personal only from now on).
 pub const PROFILE: u32 = 27;
 /// The network is no longer in range (or was not in the last scan).
 pub const JOIN_NOT_FOUND: u32 = 49;
@@ -206,6 +226,27 @@ pub const JOIN_HANDSHAKE_TIMEOUT: u32 = 57;
 pub const JOIN_NO_ADDRESS: u32 = 53;
 /// No key: neither one in the request nor a provisioned profile.
 pub const JOIN_NO_KEY: u32 = 50;
+/// 802.1X: the TLS session with the network's server failed. Its certificate
+/// did not chain to the chosen authority, did not carry the server name, was
+/// out of date for the phone's clock, or the server spoke no TLS 1.2 suite
+/// Radio has.
+pub const JOIN_SERVER_REFUSED: u32 = 61;
+/// 802.1X: the server refused the sign-in (EAP-Failure): the identity,
+/// password or client certificate.
+pub const JOIN_SIGN_IN_REFUSED: u32 = 62;
+/// The network is known to take WPA3 (joined with SAE before, or it sent
+/// Transition Disable), but this access point offered only WPA2: refused, as
+/// a same-named access point offering only WPA2 could be collecting
+/// handshakes to guess the password from.
+pub const JOIN_DOWNGRADE: u32 = 63;
+
+/// EXECUTE: one piece of a network's credential (targets/moto-g-pure/credential.rs),
+/// for the next join of that network: value the offset, arg the whole
+/// length (at most credential::MAX), data and then tail the next 40 bytes.
+/// Offset 0 starts a new credential and drops the last one; pieces must come
+/// in order. EXECUTE with arg 0 drops the credential. Only the Open Runtime
+/// sends it (for Settings).
+pub const WIFI_SECRET: u32 = 35;
 
 /// Phone internet: Radio hosts a Wi-Fi network for a phone running Violet Relay.
 /// GET: value is RELAY_OFF..=RELAY_ONLINE, arg the last failure code.
@@ -297,6 +338,76 @@ pub const CAMERA_PLATFORM: u32 = 0x4043;
 
 // Open Runtime. It hosts Linux-ABI apps (see runtime/open) and is Runtime's
 // client 9, an identity no catalog app uses. The launcher brings it to the
-// front with EXECUTE OPEN OPEN_APPS; it draws the screen itself while in front.
+// front with EXECUTE OPEN OPEN_APPS; while in front its frames reach the
+// screen through Display (below).
 pub const OPEN_APPS: u32 = 9;
 pub const OPEN_COMPONENT: u32 = 24;
+
+// The Open Runtime and Display (system/compositor/server.rs). The Open
+// Runtime draws into a surface of its own (it has no mapping of scanout) and
+// calls Display directly, on an endpoint capability badged OPEN_COMPONENT;
+// Display composes the surface below the band, draws the band, the lock
+// screen, the passcode pad and the prompts itself, and reads the touch
+// controller first. Every reply's `value` is Display's state word:
+// SCREEN_MODE (0 app, 1 lock, 2 passcode pad, 3 prompt) and the ST_* bits.
+pub const DISPLAY_COMPONENT: u32 = 5;
+/// What the Open Runtime shows (value: the SYNC_* bits; arg: notifications
+/// in the low 16 bits and Shield warnings in the high 16; data: the title of
+/// the app in front). Display does a slice of a running passcode check, the
+/// idle lock and any drawing. Reply arg: the EV_* events since the last
+/// SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER).
+pub const SCREEN_SYNC: u32 = 0x5c01;
+/// Rows of the surface changed: value x0 | y0 << 16, arg x1 | y1 << 16.
+/// Reply arg: what the composition took, in microseconds. DENIED: not in
+/// front; BUSY: system UI covers the screen (nothing of the surface is shown).
+pub const SCREEN_SHOW: u32 = 0x5c02;
+/// Touch reports for the Open Runtime (value TOUCH_SAMPLE: also ask the
+/// controller now). Reply arg: how many (0..=6); data: 6 bytes each, x and y
+/// (u16 little-endian), down (0 or 1), 0. Only touches routed to the Open
+/// Runtime's surface are in it; system UI keeps its own.
+pub const SCREEN_TOUCH: u32 = 0x5c03;
+pub const TOUCH_SAMPLE: u32 = 1;
+pub const TOUCH_REPORTS: usize = 6;
+/// Settings asked to set (value 1) or turn off (0) the passcode: data[0..16]
+/// a salt for it, data[16..32] the key block's wrapping salt (random bytes:
+/// Display has no generator). Reply arg: the PBKDF2 iterations a new one gets.
+pub const SCREEN_PASSCODE: u32 = 0x5c04;
+/// A prompt for the app in front: value the capability (one bit, 0 to
+/// withdraw), arg its pid, data[0..24] its title, tail[0] 1 if installed.
+pub const SCREEN_PROMPT: u32 = 0x5c05;
+/// Lock now (Home's Lock, "lock"). Reply arg 1 if it locked (a passcode is set).
+pub const SCREEN_LOCK: u32 = 0x5c06;
+pub const SYNC_FOCUSED: u32 = 1;
+pub const SYNC_APP: u32 = 2;
+pub const SYNC_INSTALLED: u32 = 4;
+pub const SYNC_MIC: u32 = 8;
+pub const SYNC_CAM: u32 = 16;
+pub const SYNC_ASLEEP: u32 = 32;
+pub const SCREEN_MODE: u32 = 3;
+pub const ST_LOCKED: u32 = 1 << 8;
+pub const ST_OPENED: u32 = 1 << 9;
+pub const ST_PIN_SET: u32 = 1 << 10;
+pub const ST_ENTRY: u32 = 1 << 11;
+/// Touch's interrupt ring is running (handset).
+pub const ST_RING: u32 = 1 << 12;
+/// A finger is on the glass.
+pub const ST_DOWN: u32 = 1 << 13;
+/// Events wait for the next SYNC.
+pub const ST_EVENTS: u32 = 1 << 14;
+/// The key block's state has been read (the first SYNC asks Storage).
+pub const ST_STARTED: u32 = 1 << 15;
+/// A passcode is being checked or derived: SYNC again soon, each call does a slice.
+pub const ST_CHECKING: u32 = 1 << 16;
+/// The passcode was set, changed or removed (ST_PIN_SET says which).
+pub const EV_CHANGED: u32 = 1;
+/// The passcode opened the volume just now: load /data.
+pub const EV_OPENED: u32 = 2;
+pub const EV_WRONG: u32 = 4;
+/// A passcode typed during the back-off was not checked.
+pub const EV_WAITED: u32 = 8;
+/// The phone locked itself after AUTO_LOCK_NS without a touch.
+pub const EV_IDLE: u32 = 16;
+pub const EV_ANSWER: u32 = 32;
+pub const EV_ALLOW: u32 = 64;
+/// The band was held for a second: go Home.
+pub const EV_HOME: u32 = 128;

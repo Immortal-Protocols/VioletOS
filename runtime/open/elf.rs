@@ -1,5 +1,5 @@
 //! Reading a program's ELF headers for the Open Runtime's loader
-//! (system/supervisor/procmgr.rs), with no kernel calls so tests/abi_host.rs
+//! (system/procmgr/procmgr.rs), with no kernel calls so tests/abi_host.rs
 //! runs it on the host. The file comes from an app, and the loader runs in the
 //! process that holds every app's memory: every offset is checked, nothing
 //! indexes past the file, nothing overflows.
@@ -55,15 +55,26 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 /// 32-bit ARM executable, or (vma::WIDE) a 64-bit AArch64 one checked by
 /// `plan64`, with its 64-bit addresses whole (vma::Layout64 places it).
 pub fn plan(image: &[u8]) -> Result<Plan, &'static str> {
+    plan_head(image, image.len() as u64)
+}
+
+/// `plan` from the start of a file of `len` bytes: `head` must hold the ELF
+/// header, the program headers and PT_INTERP's path; the segments are
+/// checked against `len`. The process manager (system/procmgr) plans from
+/// the first window of a program the Open Runtime streams to it.
+pub fn plan_head(head: &[u8], len: u64) -> Result<Plan, &'static str> {
     if vma::WIDE {
-        plan64(image, vma::USER_TOP64)
+        plan64_in(head, len, vma::USER_TOP64)
     } else {
-        plan32(image)
+        plan32_in(head, len)
     }
 }
 
 /// The program headers of a 32-bit little-endian ARM executable.
 pub fn plan32(image: &[u8]) -> Result<Plan, &'static str> {
+    plan32_in(image, image.len() as u64)
+}
+fn plan32_in(image: &[u8], len: u64) -> Result<Plan, &'static str> {
     if image.len() < 52 || &image[..4] != b"\x7fELF" || image[4] != 1 || image[5] != 1 {
         return Err("not a 32-bit little-endian ELF file");
     }
@@ -89,7 +100,7 @@ pub fn plan32(image: &[u8]) -> Result<Plan, &'static str> {
         let (ptype, offset, vaddr, filesz, memsz, flags) = (w(0)?, w(1)?, w(2)?, w(4)?, w(5)?, w(6)?);
         match ptype {
             1 if memsz != 0 => {
-                let in_file = offset.checked_add(filesz).is_some_and(|e| e as usize <= image.len());
+                let in_file = offset.checked_add(filesz).is_some_and(|e| u64::from(e) <= len);
                 if !in_file || filesz > memsz {
                     return Err("bad segment");
                 }
@@ -154,6 +165,9 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// LOADER64. A fixed-address (ET_EXEC) program must also lie below
 /// `user_top`; a PIE's segments are checked again where they are placed.
 pub fn plan64(image: &[u8], user_top: Va) -> Result<Plan, &'static str> {
+    plan64_in(image, image.len() as u64, user_top)
+}
+fn plan64_in(image: &[u8], len: u64, user_top: Va) -> Result<Plan, &'static str> {
     if image.len() < 64 || &image[..4] != b"\x7fELF" || image[4] != 2 || image[5] != 1 {
         return Err("not a 64-bit little-endian ELF file");
     }
@@ -180,7 +194,7 @@ pub fn plan64(image: &[u8], user_top: Va) -> Result<Plan, &'static str> {
         let (ptype, flags, offset, vaddr, filesz, memsz) = (w32(0)?, w32(4)?, w64(8)?, w64(16)?, w64(32)?, w64(40)?);
         match ptype {
             1 if memsz != 0 => {
-                let in_file = offset.checked_add(filesz).is_some_and(|e| e <= image.len() as u64);
+                let in_file = offset.checked_add(filesz).is_some_and(|e| e <= len);
                 if !in_file || filesz > memsz {
                     return Err("bad segment");
                 }

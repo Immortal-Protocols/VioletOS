@@ -1,6 +1,6 @@
 # Host integration tests
 
-`make test-integration` (also the first step of `make test-unit`, so CI runs it). It builds the test binary twice in parallel, with the 4 KiB pages `runtime/open/sys.rs` ships and with 64 KiB pages (`--cfg page64`, the other configuration `procmgr.rs` supports), and runs each (209 and 207 tests, in parallel): about 6 seconds on an Apple Silicon Mac including both compiles, 1.2 seconds per run.
+`make test-integration` (also the first step of `make test-unit`, so CI runs it). It builds the test binary twice in parallel, with the 4 KiB pages `runtime/open/sys.rs` ships and with 64 KiB pages (`--cfg page64`, the other configuration `procmgr.rs` supports), and runs each (323 and 321 tests, in parallel): about 6 seconds on an Apple Silicon Mac including both compiles, 1.2 seconds per run.
 
 These tests replace the QEMU suites that waves 1 and 2 of the security work added. [docs/test-map.md](../../docs/test-map.md) says where each of their assertions went.
 
@@ -10,15 +10,22 @@ The **shipped sources**, pulled in by `#[path]` and compiled unchanged for this 
 
 | Shipped, unchanged | From |
 | --- | --- |
-| `policy`, `manifest`, `fs`, `shield`, `scorer`, `sysui`, `lifecycle`, `signal`, `vma`, `elf`, `entropy`, `loopback`, `sockaddr`, `slots`, `names`, `sntp`, `inflate`, `hcimux`, `frames`, `powerctl`, `abi` | [runtime/open](../../runtime/open) (list: [open/mod.rs](open/mod.rs)) |
-| `procmgr` (address spaces, the ELF loader, copies to and from app memory) | [system/supervisor/procmgr.rs](../../system/supervisor/procmgr.rs) |
+| `policy`, `manifest`, `fs`, `shield`, `scorer`, `sysui`, `lifecycle`, `signal`, `vma`, `elf`, `entropy`, `loopback`, `sockaddr`, `slots`, `names`, `sntp`, `inflate`, `hcimux`, `frames`, `powerctl`, `abi`, `bluetooth` (with the whole Bluetooth host, [services/bluetooth](../../services/bluetooth/README.md), and its BearSSL crypto, `crypto.c`) | [runtime/open](../../runtime/open) (list: [open/mod.rs](open/mod.rs)) |
+| The classic Bluetooth profiles (L2CAP signalling, AVDTP/A2DP with SBC, RFCOMM, HFP), host-only | [services/bluetooth/classic](../../services/bluetooth/classic/mod.rs) |
+| `procmgr` (address spaces, the ELF loader, copies to and from app memory) | [system/procmgr/procmgr.rs](../../system/procmgr/procmgr.rs) |
+| `server`, `proto` (the process manager's requests) and `memory` (the Open Runtime's side of them), joined by an in-memory link in [scenarios/procmgr.rs](scenarios/procmgr.rs), with `contain` (what a warm start of the Open Runtime closes and gives back) | [system/procmgr](../../system/procmgr), [runtime/open/memory.rs](../../runtime/open/memory.rs), [runtime/open/contain.rs](../../runtime/open/contain.rs) |
 | `protocol` (the IPC message) | [runtime/protocol.rs](../../runtime/protocol.rs) |
 | Power's wake locks and governors | [services/power/policy.rs](../../services/power/policy.rs) |
 | The boot slot writer, its SHA-256, the slot metadata and the bootloader's choice | [services/storage/slotwrite.rs](../../services/storage/slotwrite.rs), [targets/moto-g-pure/slot.rs](../../targets/moto-g-pure/slot.rs) |
 | The update manifest check, with BearSSL's real P-256 verification | [system/package-manager/ota.rs](../../system/package-manager/ota.rs), [verify_crypto.c](../../system/package-manager/verify_crypto.c) |
 | The supervisor's own entry to it, `ota_verify` (built as the image builds it, not as a test, with `VIOLET_SYSTEM_VERSION=4` as its floor) | [system/package-manager/verify.rs](../../system/package-manager/verify.rs) |
-| What a restart keeps of `/data` (`writeback::key`: everything under `/data`, nested folders included, but not `*.ota-staging`) | [services/storage/writeback.rs](../../services/storage/writeback.rs) |
+| What a restart keeps of `/data` (`writeback::key`: everything under `/data`, nested folders included, but not `*.ota-staging`) and the volume key requests (`key_call`) | [services/storage/writeback.rs](../../services/storage/writeback.rs) |
+| The data volume's key and cipher: Storage's mount.rs (the root key, the key block, `UNLOCK` and `SETPIN`, the app store's `APPS_SEAL` and `APPS_CHECK`), volume.rs, crypt/ (XTS-AES-256, the key block, PBKDF2, the integrity key), VioletFS with its metadata tag and integrity record (violetfs/seal.rs) and the filesystem server, over Storage's own stand-in disk driver | [services/storage](../../services/storage), [tests/block.rs](../../services/storage/tests/block.rs) |
+| The installed apps' directory, its hash table and Storage's tag (`appstore.rs`, through its `Medium`; the World keeps its own stand-in `Store` for the policy's tests) | [runtime/open/appstore.rs](../../runtime/open/appstore.rs) |
 | Home's, Settings' and the Agent's manifests | `apps/open/*/manifest.txt` |
+| Display: the compositor and the trusted UI (`server.rs`: presents, touch routing, the band, the lock screen, the pad, the prompts, the passcode against the shipped Storage through Display's own page; `trusted.rs`, `ui.rs`, `scene.rs`, `display.rs`, `blit.rs`), reached by the Open Runtime's stand-in through its Display capability as on the phone | [system/compositor](../../system/compositor), [display.rs](display.rs) |
+| The Open Runtime's Wi-Fi commands and auto-connector (`wifi`) | [runtime/open/wifi.rs](../../runtime/open/wifi.rs) |
+| Radio's handset Wi-Fi station: the scan, station frames, driver, frame protection, SAE, EAP with its BearSSL TLS client, the credential record and join.rs (the whole join radio.rs runs for a network with a credential, its rejoin, and its answer to `WIFI_SECRET`), against the firmware's register model (`test_radio_bus.rs`); radio.rs's message loop itself is not built here | [targets/moto-g-pure](../../targets/moto-g-pure) (list: [radio/mod.rs](radio/mod.rs)) |
 
 Compiling those modules with `--test` also runs the unit tests inside them, which is why `make test-unit` no longer builds `inflate.rs`, `slots.rs`, `names.rs`, `loopback.rs`, `sockaddr.rs`, `sntp.rs` and `lifecycle.rs` one by one.
 
@@ -28,8 +35,10 @@ Compiling those modules with `--test` also runs the unit tests inside them, whic
 | `ipc` | seL4 endpoints (`ipc_call`, the symbol `runtime/protocol.rs` declares) and notification badges. A service is a closure behind a capability slot. |
 | `sys`, `pool` | The frame and page-table calls and the page pool `procmgr.rs` maps app memory with. The fake MMU records every mapping and panics on one that is writable and executable. |
 | `Disk` | A block device that can lose power (Storage's own `tests/testdisk.rs`). |
-| `Screen`, `Touch`, `Link` | The 720 × 1600 framebuffer, the touch controller's report queue, the network link with a scripted peer. |
+| `Screen`, `Link` | The panel (a view of Display's scanout, which only Display writes), the network link with a scripted peer. Display's board ([display.rs](display.rs)) holds scanout, the Open Runtime's surface, the touch controller's state as Touch would sample it, and the system font from src/glyphs.h. |
 | `serial` | The log page: every `log!` line the shipped code writes. |
+| `bluetooth::Air` ([bluetooth/mod.rs](bluetooth/mod.rs)) | The phone's Bluetooth controller under the shipped multiplexer, and remote devices on its air, each the shipped `Host` over a controller of its own: advertising and reports, connections in both roles, the LTK handshake of encryption, disconnection, ACL in 27-byte fragments, connections that fail to be established (0x3e). `Bench` is a phone's Bluetooth service on it without the rest of the runtime. |
+| `radio::ap` ([radio/ap.rs](radio/ap.rs)) | A Wi-Fi access point on the register model's air: SAE (IEEE 802.11-2020 Annex J.10's peer, or a second sae.rs), Open System authentication and association, and an EAP server for PEAP/MSCHAPv2 and EAP-TLS on BearSSL's server engine ([radio/eap_server.c](radio/eap_server.c)), which refuses an untrusted client certificate with an unknown_ca alert as FreeRADIUS does; `Many` puts several on the air. The WPA2 handshake after association is the test's stand-in (`Env::psk_handshake`). hostap's 4-way handshake is the one piece of Radio's join not here: the tests check the PMK join.rs hands it against the access point's (`make test-wpa` runs hostap's handshake). |
 
 Every fake is a `thread_local!`. The test runner gives each test its own thread, so each test has its own phone and they all run in parallel. Nothing is a file or a port. Two shipped pieces keep state of their own: `procmgr.rs`'s frame ledger is per thread on the host and `World::boot_with` empties it, so a new boot starts with every page free; `powerctl.rs` keeps a process-wide static of wake-lock holders, so only one scenario may use it (below).
 
@@ -37,13 +46,13 @@ A restart (`w.reboot()`, `w.shutdown()`) is a clean shutdown: it keeps what the 
 
 ## What they are not
 
-Ten files of the Open Runtime are **not** built here: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `net.rs`, `trusted_ui.rs`, `data.rs`, `appstore.rs`, `update.rs` and `guard.rs`. They reach memory at fixed 32-bit addresses (the pool at `0x2000_0000`, the framebuffer, the shared pages) or seL4 directly, and a 64-bit host cannot map those addresses (macOS reserves everything below 4 GiB).
+Nine files of the Open Runtime are **not** built here: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `net.rs`, `trusted_ui.rs`, `data.rs`, `update.rs` and `guard.rs` (data.rs's `AppWindow`, the app store's window and calls, is among them). They reach memory at fixed 32-bit addresses (the pool at `0x2000_0000`, the framebuffer, the shared pages) or seL4 directly, and a 64-bit host cannot map those addresses (macOS reserves everything below 4 GiB).
 
-Stand-ins take their place: the same decisions called in the same order, each function naming the one it follows. Some of them are copies of shipped glue, not just calls (guard.rs `subject`, `gate_open`, `fd_write_error`; syscall.rs `fault_signal`'s classification; trusted_ui.rs `caller`, `ui_touch`, `LOCK_FILE` and its drawing; device.rs's band-row touch filter in `World::finger`), so a change to the shipped copy is not seen here. docs/test-map.md lists each property that rests on one.
+Stand-ins take their place: the same decisions called in the same order, each function naming the one it follows. Some of them are copies of shipped glue, not just calls (guard.rs `subject`, `gate_open`, `fd_write_error`; syscall.rs `fault_signal`'s classification; trusted_ui.rs `caller`, `ui_tick` with its SYNC, prompt and events, `bt_prompt` and its EV_ANSWER branch (the gate itself is bluetooth.rs `prompt_gate`, shipped), `ui_sys`, and data.rs's boot `unlock`; mod.rs's touch poll in `display_touch`), so a change to the shipped copy is not seen here. docs/test-map.md lists each property that rests on one.
 
 - [open/mod.rs](open/mod.rs): `Runtime`, with the fields the shipped `impl Runtime` blocks use. `manifest.rs` is built unchanged against it.
 - [open/front.rs](open/front.rs): the system call dispatch. A scripted app issues real Linux ARM call numbers with pointers into its own memory (a real `procmgr::Space`).
-- [open/trusted_ui.rs](open/trusted_ui.rs) and [open/life.rs](open/life.rs): one `sysui::Ui` per phone joined to the screen, touch and `/data/.lock`; `lifecycle.rs` applied to running apps.
+- [open/trusted_ui.rs](open/trusted_ui.rs) and [open/life.rs](open/life.rs): the Open Runtime's side of the trusted UI, calling the shipped Display (each phone has a Storage on a 1 MiB disk that a reboot keeps; `/data`'s files are kept beside it, `Persisted`, and held back until the passcode opens the volume); `lifecycle.rs` applied to running apps. The band, the lock screen, the pad, the prompts and the touch routing are the shipped Display's, not a stand-in.
 
 So a host test proves the decisions and how they combine. It cannot prove that `syscall.rs` calls them. That is what the one QEMU test is for: [targets/qemu/test_system.py](../../targets/qemu/test_system.py) (`make test-system32` on the 32-bit system; `make test-system` on AArch64) runs the real dispatch, real page tables, real signal delivery and one real slot switch across a reboot.
 
@@ -77,12 +86,14 @@ fn an_app_cannot_read_settings_networks() {
 | `w.app(i).sys("consent mic")` | A `/dev/violet/sys` command and its answer. |
 | `w.app(i).touch(address, Access::Write)` | The app reads, writes or runs memory: `Ok`, a signal to its handler, or the status it was ended with. |
 | `w.advance_secs(n)`, `w.advance_ms(n)` | Time passes; the runtime's loop runs throughout. |
-| `w.tap(x, y)`, `w.finger(x, y, down)`, `w.enter("1357")`, `w.answer_prompt(true)` | The touch controller. `tap` returns the app that got the touch. |
-| `w.present(i, colour)`, `w.screen.pixel(x, y)` | What the app draws and what the panel shows. |
+| `w.tap(x, y)`, `w.finger(x, y, down)`, `w.enter("1357")`, `w.answer_prompt(true)` | The touch controller, read by Display first. `tap` returns the app that got the touch. |
+| `w.present(i, colour)`, `w.screen.pixel(x, y)`, `crate::display::with(\|d, board\| ...)` | What the app draws (into the Open Runtime's surface, then `SCREEN_SHOW`; Display's answer code), what the panel shows, and Display itself (`d.tick(board)` is a pass of Display's own timer, with no call from the Open Runtime). |
 | `w.log()`, `w.logged("text")`, `w.mark()` + `w.since(mark)` | The log. |
 | `w.rt` | The runtime itself, for anything else (`w.rt.shield`, `w.rt.fs`, `w.rt.pool`, ...). |
 | `serve_through_runtime(handler)` | Put a service's request handler behind Runtime's tickets, as an open app reaches one. |
 | `kernel::ipc::serve(slot, handler)`, `kernel::Link`, `kernel::Disk` | The fakes directly, for a component that has no `World` (see `scenarios/ota.rs` and `scenarios/time.rs`; no scenario uses `Disk` yet). |
+| `w.type_code("Violet-pass.2026")`, `Persisted { disk, root, .. }`, `crate::storage::disk()`, `crate::storage::diag()` | Type a passcode on the trusted UI's pad or keyboard; boot on a chosen Storage disk or root key (`RootFrom::Missing`, `Other`, `Disk` for the handset's); the disk and Storage's diagnostic now (`scenarios/encryption.rs`). |
+| `crate::storage::apps(write, first, count, buf)`, `crate::storage::seal_event()`, `crate::open::appstore::Store::load(fs, medium)` | Storage's app extent through the window; what /data's metadata check found; the shipped app store over a `Medium` (`scenarios/integrity.rs` has one on the shipped Storage, on a 16 MiB disk so there is an app extent). |
 
 Rules for a new test:
 
@@ -98,4 +109,4 @@ tests/integration/run.sh trusted_ui            # a filter on the test name
 tests/integration/run.sh --nocapture           # any option of the test binary
 ```
 
-`run.sh` needs BearSSL's sources (`make setup` or any image build fetches them), `cc`, `python3` and `openssl`, the same as `system/package-manager/test_ota.sh`.
+`run.sh` needs BearSSL's sources (`make setup` or any image build fetches them), `cc`, `python3` and `openssl`, the same as `system/package-manager/test_ota.sh`. It builds all of BearSSL for the host once (for the Wi-Fi scenarios' TLS client and server; again only when a source changes) and makes a throwaway PKI with `openssl` for them, renewed weekly (`WIFI_PKI`).

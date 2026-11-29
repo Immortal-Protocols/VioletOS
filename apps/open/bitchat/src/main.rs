@@ -302,6 +302,26 @@ impl App {
         self.text.clear();
     }
 
+    /// A Bluetooth keyboard: characters into the message, Backspace, and Enter sends.
+    fn hardware(&mut self, e: &violet::Event) -> bool {
+        use violet::device::{KEY_BACKSPACE, KEY_ENTER, TEXT};
+        match (e.kind, e.code) {
+            (TEXT, _) => {
+                if let Some(c) = char::from_u32(e.value as u32).filter(|c| !c.is_control()) {
+                    if self.text.len() + c.len_utf8() <= MAX_TEXT {
+                        self.text.push(c);
+                    }
+                }
+            }
+            (_, KEY_BACKSPACE) => {
+                self.text.pop();
+            }
+            (_, KEY_ENTER) if !self.text.is_empty() => self.say(),
+            _ => return false,
+        }
+        true
+    }
+
     fn touch(&mut self, kind: u16, x: i32, y: i32) -> bool {
         match kind {
             TOUCH_DOWN => {
@@ -590,6 +610,7 @@ fn main() {
         let peers = app.peers.len();
         while let Some(input) = next {
             match input {
+                Input::Touch(e) if e.kind == violet::device::TEXT || e.kind == violet::device::KEY_DOWN => dirty |= app.hardware(&e),
                 Input::Touch(e) => dirty |= app.touch(e.kind, e.x, e.y),
                 Input::Focus => dirty = true,
                 Input::Hci(p) => {

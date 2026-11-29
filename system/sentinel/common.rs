@@ -55,7 +55,7 @@ pub enum Decision {
 }
 
 /// A power an app's manifest can declare. The bit numbers are those the
-/// trusted UI's prompts use (sysui.rs `Cap`): Net 0, Mic 2, Camera 4, Hci 5.
+/// trusted UI's prompts use (sysui.rs `Cap`): Net 0, Mic 2, Bluetooth 3, Camera 4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Cap {
@@ -65,11 +65,15 @@ pub enum Cap {
     AudioOut = 1,
     /// /dev/violet/mic and `mic`.
     Mic = 2,
+    /// /dev/violet/bluetooth: the system's Bluetooth host (scan, connect,
+    /// GATT; services/bluetooth).
+    Bluetooth = 3,
     /// /dev/violet/camera.
     Camera = 4,
-    /// /dev/violet/hci (Bluetooth).
+    /// /dev/violet/hci: raw HCI, the controller itself (bitchat's own BLE
+    /// host). Privileged: the boot image's apps only.
     Hci = 5,
-    /// `wifi join|leave`, `relay on|off|...`.
+    /// `wifi join|leave|forget`, `relay on|off|...`.
     WifiAdmin = 6,
     /// Home, Settings and the Agent: `open`, `launch`, `install`, `uninstall`,
     /// Shield settings and link, the Agent's staging file, listening to the
@@ -78,10 +82,11 @@ pub enum Cap {
 }
 
 /// Each capability and its word in a manifest.
-pub const CAPS: [(Cap, &str); 7] = [
+pub const CAPS: [(Cap, &str); 8] = [
     (Cap::Net, "net"),
     (Cap::AudioOut, "audio-out"),
     (Cap::Mic, "mic"),
+    (Cap::Bluetooth, "bluetooth"),
     (Cap::Camera, "camera"),
     (Cap::Hci, "hci"),
     (Cap::WifiAdmin, "wifi-admin"),
@@ -104,11 +109,12 @@ impl Cap {
     }
 }
 
-/// Only the boot image's manifests can grant these.
-pub const PRIVILEGED: u8 = 1 << Cap::WifiAdmin as u8 | 1 << Cap::System as u8;
+/// Only the boot image's manifests can grant these. Raw HCI is one: an app
+/// with it could pair, read every link's traffic and spoof the system's.
+pub const PRIVILEGED: u8 = 1 << Cap::WifiAdmin as u8 | 1 << Cap::System as u8 | 1 << Cap::Hci as u8;
 /// An Agent-built app gets these only with the user's consent (the trusted
 /// UI has a prompt for each: sysui.rs `Cap::words`).
-pub const CONSENT: u8 = 1 << Cap::Net as u8 | 1 << Cap::Mic as u8 | 1 << Cap::Camera as u8 | 1 << Cap::Hci as u8;
+pub const CONSENT: u8 = 1 << Cap::Net as u8 | 1 << Cap::Mic as u8 | 1 << Cap::Camera as u8 | 1 << Cap::Bluetooth as u8;
 
 /// Where the running program's bytes came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

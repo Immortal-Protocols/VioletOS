@@ -192,6 +192,7 @@ pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
         "mic" => Ok(Some(Cap::Mic)),
         "camera" => Ok(Some(Cap::Camera)),
         "hci" => Ok(Some(Cap::Hci)),
+        "bluetooth" => Ok(Some(Cap::Bluetooth)),
         _ => Err(()),
     }
 }
@@ -202,7 +203,7 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
     match (w.next()?, w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-mode" | "shield-release" | "update", _) => Some(Cap::System),
-        ("wifi", Some("join" | "leave")) | ("relay", Some(_)) => Some(Cap::WifiAdmin),
+        ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) => Some(Cap::WifiAdmin),
         ("mic", _) => Some(Cap::Mic),
         ("sound" | "volume", _) => Some(Cap::AudioOut),
         _ => None,

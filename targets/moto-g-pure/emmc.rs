@@ -147,9 +147,30 @@ pub struct Disk {
     /// and sets `data`, the extent served, which is nothing until then.
     offer: extent::Place,
     data: extent::Place,
+    /// EXT_CSD fields about RPMB and the boot partitions, from the one read
+    /// `open_checked` makes anyway (`card_info`).
+    card: [u8; 16],
     /// The slot geometry once looked up (slot_geometry), for `slot_ota` builds.
     #[cfg(slot_ota)]
     slots: Option<Option<(u32, [u32; 2], u32)>>,
+}
+/// EXT_CSD bytes (JEDEC JESD84-B51 numbering), all read-only facts or the
+/// card's current settings, in this order: EXT_CSD_REV [192],
+/// RPMB_SIZE_MULT [168] (RPMB is that many 128 KiB), REL_WR_SEC_C [222],
+/// WR_REL_PARAM [166], PARTITION_SUPPORT [160], PARTITION_CONFIG [179],
+/// BOOT_SIZE_MULT [226], BOOT_WP [173], BOOT_WP_STATUS [174],
+/// PARTITION_SETTING_COMPLETED [155], USER_WP [171], PRE_EOL_INFO [267],
+/// DEVICE_LIFE_TIME_EST_TYP_A [268] and _B [269], 0, 0. Whether RPMB's
+/// authentication key is programmed is not among them: only an RPMB read
+/// request answers that, and this driver makes none (it would switch the
+/// card's partition access first, a write to PARTITION_CONFIG, the byte that
+/// also selects the boot partition): docs/hardware-root-of-trust.md.
+fn card_fields(ext: &[u8]) -> [u8; 16] {
+    let mut c = [0u8; 16];
+    for (k, at) in [192, 168, 222, 166, 160, 179, 226, 173, 174, 155, 171, 267, 268, 269].into_iter().enumerate() {
+        c[k] = ext[at];
+    }
+    c
 }
 impl Disk {
     pub fn open_checked() -> Result<Self, &'static [u8]> {
@@ -179,9 +200,16 @@ impl Disk {
             // the flat files never used (extent.rs).
             offer: extent::small(volume::SECTORS),
             data: extent::NOWHERE,
+            card: card_fields(&ext),
             #[cfg(slot_ota)]
             slots: None,
         })
+    }
+    /// What the card's EXT_CSD says about RPMB and the boot partitions
+    /// (`card_fields`), for the Open Runtime's log. Nothing is asked of the
+    /// card for it: these bytes are from the EXT_CSD read at open.
+    pub fn card_info(&self) -> [u8; 16] {
+        self.card
     }
     fn finish<T>(&mut self, r: Result<T, ()>) -> Result<T, ()> {
         if r.is_err() {
@@ -445,8 +473,8 @@ pub struct PackageDisk { disk: Disk, pub sectors: usize }
 #[cfg(package_catalog)]
 impl PackageDisk {
     const HEADER: u32 = volume::MARKER + volume::SECTORS as u32 + 4;
-    /// Two banks of system/package-manager/catalog_volume.rs BANK (1 + 2560) sectors.
-    const COUNT: usize = 2 * (1 + 0x140000 / 512);
+    /// Two banks of system/package-manager/catalog_volume.rs BANK (1 + 2944) sectors.
+    const COUNT: usize = 2 * (1 + 0x170000 / 512);
     pub fn open() -> Option<Self> {
         let disk = Disk::open_checked().ok()?;
         let h = read_card(17, Self::HEADER).ok()?;

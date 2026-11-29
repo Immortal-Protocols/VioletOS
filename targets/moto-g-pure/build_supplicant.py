@@ -26,7 +26,9 @@ def objects(repo, out, common):
     flags = [*common, android_target(common), "-I", src,
              "-I", src / "utils", "-Dos_snprintf=station_format_disabled", "-include", Path(__file__).with_name("supplicant_port.h"), "-DCONFIG_NO_STDOUT_DEBUG", "-DCONFIG_NO_RANDOM_POOL",
              "-DCONFIG_CRYPTO_INTERNAL", "-DCONFIG_NO_RC4", "-DCONFIG_INTERNAL_AES", "-DCONFIG_INTERNAL_SHA1", "-DCONFIG_INTERNAL_SHA256",
-             "-DCONFIG_INTERNAL_MD5", "-DCONFIG_NO_WPA_MSG", "-DCONFIG_NO_WPA_TRACE"]
+             "-DCONFIG_INTERNAL_MD5", "-DCONFIG_NO_WPA_MSG", "-DCONFIG_NO_WPA_TRACE",
+             # Key management 00-0F-AC:8 (SAE) in the 4-way handshake: its MIC and key data.
+             "-DCONFIG_SAE"]
     sources = [src / (name + ".c") for name in FILES]
     sources.append(Path(__file__).with_name("supplicant.c"))
     sources.append(Path(__file__).with_name("supplicant_os.c"))

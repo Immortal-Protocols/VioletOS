@@ -957,13 +957,15 @@ pub fn choose(akms: &[u8], mfpc: bool, h2e: bool, h2e_only: bool, password: bool
     }
 }
 
-/// Transition Disable (IEEE 802.11-2020 12.7.2, KDE 00-0F-AC:32): its bit
-/// for WPA3-Personal. Once set for a network, PSK is never used there again.
+/// Transition Disable (the Wi-Fi Alliance's KDE 50-6F-9A:32, WPA3
+/// specification 13): its bit for WPA3-Personal. Once set for a network, PSK
+/// is never used there again. Radio learns it from hostap's handshake
+/// (supplicant.c); this reads the same KDE for the tests.
 pub const TRANSITION_DISABLE_SAE: u8 = 1;
 
 /// The Transition Disable bitmap in the key data of message 3 (decrypted),
 /// if the access point sent one. Key data is a run of elements and KDEs
-/// (0xdd, length, OUI 00-0F-AC, type, data); padding (0xdd with length 0)
+/// (0xdd, length, OUI, type, data); padding (0xdd with length 0)
 /// ends it.
 pub fn transition_disable(key_data: &[u8]) -> Option<u8> {
     let mut rest = key_data;
@@ -972,7 +974,7 @@ pub fn transition_disable(key_data: &[u8]) -> Option<u8> {
         if more.len() < n || (*id == 0xdd && n == 0) {
             return None;
         }
-        if *id == 0xdd && n >= 5 && more[..4] == [0, 15, 172, 32] {
+        if *id == 0xdd && n >= 5 && more[..4] == [0x50, 0x6f, 0x9a, 0x20] {
             return Some(more[4]);
         }
         rest = &more[n..];

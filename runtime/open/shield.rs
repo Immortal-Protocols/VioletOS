@@ -386,6 +386,10 @@ pub const ROLE_CORE: u8 = 1 << 2;
 pub const CORE_HOME: &str = "/apps/home";
 pub const CORE_SETTINGS: &str = "/apps/settings";
 pub const CORE_INSTALLER: &str = "/apps/agent";
+/// Where the installer stages a program before the runtime installs it
+/// (`policy::STAGED`, which appstore.rs writes): its own working file, which
+/// its role writes.
+pub use super::policy::STAGED as STAGED_INSTALL;
 
 /// The NAME of /apps/NAME or /apps/NAME/..., if `path` is inside an app's folder.
 fn app_folder(path: &str) -> Option<&str> {
@@ -1023,7 +1027,12 @@ impl ShieldPolicy {
                 // private data: reading one is not a read of another app's files.
                 // Writing one still is, and so is reading any other /apps/.NAME
                 // (the Agent's /apps/.agent-install, a push's /apps/.NAME.part).
-                if cross_app(path, who.name()) && (write || !matches!(*path, "/apps/.home" | "/apps/.manifests")) {
+                // The installer writing its own staging file is its role, not a
+                // write into another app's program (every install used to look
+                // like one to the scorer and the companion); anyone else's write
+                // there is refused and marked.
+                let staging = write && who.role & ROLE_INSTALLER != 0 && *path == STAGED_INSTALL;
+                if cross_app(path, who.name()) && !staging && (write || !matches!(*path, "/apps/.home" | "/apps/.manifests")) {
                     flags |= FLAG_CROSS_APP;
                 }
                 (if write { EventKind::OpenWrite } else { EventKind::OpenRead }, path.as_bytes(), 0)
@@ -1442,6 +1451,21 @@ pub mod tests {
         for path in ["/apps/.agent-install", "/apps/.notes.part", "/apps/.home.part", "/apps/.homex", "/apps/.home/x", "/apps/.caps"] {
             assert_eq!(flags(&mut p, read(path)), FLAG_CROSS_APP, "reading {}", path);
         }
+        // The installer staging a program writes its own working file; writing
+        // anything else under /apps, or reading the staged program, still counts.
+        let agent = Subject::derive(152, CORE_INSTALLER, "agent", [9; 4], true, false);
+        assert_eq!(agent.role & ROLE_INSTALLER, ROLE_INSTALLER);
+        let flags_of = |p: &mut ShieldPolicy, who: &Subject, act: Action<'_>| {
+            p.evaluate(0, who, &act);
+            p.ring.drain().iter().filter(|e| e.kind != EventKind::ShieldTriggered as u8).map(|e| e.flags & FLAG_CROSS_APP).next().unwrap()
+        };
+        assert_eq!(flags_of(&mut p, &agent, write(STAGED_INSTALL)), 0);
+        assert_eq!(flags_of(&mut p, &agent, read(STAGED_INSTALL)), FLAG_CROSS_APP);
+        assert_eq!(flags_of(&mut p, &agent, write("/apps/home/main")), FLAG_CROSS_APP);
+        assert_eq!(flags_of(&mut p, &a, write(STAGED_INSTALL)), FLAG_CROSS_APP, "anyone else's write is refused and marked");
+        // A program named agent that is not the image's has no installer role.
+        let fake = Subject::derive(153, CORE_INSTALLER, "agent", [9; 4], false, false);
+        assert_eq!(flags_of(&mut p, &fake, write(STAGED_INSTALL)), FLAG_CROSS_APP);
     }
 
     #[test]

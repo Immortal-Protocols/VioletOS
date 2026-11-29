@@ -315,6 +315,10 @@ impl Space {
     /// At its cap (its family's pages, see `family`): it gets no new page
     /// (mmap and brk answer ENOMEM, a touch of memory it has no page for
     /// ends it as out of memory).
+    /// Pool pages its family (it, its forks and what they exec'd) owns.
+    pub fn family(&self) -> u32 {
+        self.family.get()
+    }
     pub fn capped(&self) -> bool {
         self.family.get() >= self.cap
     }
@@ -636,17 +640,7 @@ impl Space {
         want
     }
     fn merge(&mut self) {
-        let mut out: Vec<Vma> = Vec::with_capacity(self.vmas.len());
-        for v in self.vmas.drain(..) {
-            if let Some(last) = out.last_mut() {
-                if last.end == v.start && last.prot == v.prot {
-                    last.end = v.end;
-                    continue;
-                }
-            }
-            out.push(v);
-        }
-        self.vmas = out;
+        vma::merge(&mut self.vmas);
     }
 
     /// Release every page. Kernel objects go when the caller revokes `untyped`.
@@ -704,24 +698,17 @@ pub fn interp(image: &[u8]) -> Option<&'static str> {
     elf::plan(image).ok().filter(|p| p.interp).map(|_| elf::LOADER)
 }
 
-/// Place one ELF image's segments at `base` (all below `limit`). Each
-/// segment gets the protection its header asks for (text read-execute,
-/// constants read-only, data read-write); code sharing a 64 KiB page with
-/// anything else is refused. Returns the end of the highest segment.
-fn segments(space: &mut Space, k: &mut Kernel, pool: &mut Pool, image: &[u8], plan: &elf::Plan, base: Va, limit: Va, code: &mut Vec<(Va, Va)>) -> Result<Va, &'static str> {
+/// The regions of one ELF image's segments at `base` (all below `limit`),
+/// with no memory touched. Each segment gets the protection its header asks
+/// for (text read-execute, constants read-only, data read-write); code
+/// sharing a 64 KiB page with anything else is refused. Adds the code
+/// ranges to `code`; returns the end of the highest segment.
+fn regions(space: &mut Space, plan: &elf::Plan, base: Va, limit: Va, code: &mut Vec<(Va, Va)>) -> Result<Va, &'static str> {
     let mut end: Va = 0;
     for s in &plan.segs {
         // The regions by the W^X rules (elf.rs, shared with execve's dry run `elf::check`).
         let (va, seg_end, start, stop) = elf::region(&mut space.vmas, s, base, limit)?;
         space.sync(start, stop);
-        // elf::plan checked that the file holds [offset, offset + filesz).
-        // (On a 32-bit runtime the file is in memory, so its offsets fit usize.)
-        let from = usize::try_from(s.offset).map_err(|_| "bad segment")?;
-        let to = usize::try_from(s.offset + s.filesz).map_err(|_| "bad segment")?;
-        let data = image.get(from..to).ok_or("bad segment")?;
-        if !space.place(k, pool, va, data) {
-            return Err("out of memory loading the program");
-        }
         // The rest (bss) gets its pages when it is touched: pool pages come
         // zeroed, the tail of the last file page included.
         if s.flags & 1 != 0 {
@@ -730,6 +717,74 @@ fn segments(space: &mut Space, k: &mut Kernel, pool: &mut Pool, image: &[u8], pl
         end = end.max(seg_end);
     }
     Ok(end)
+}
+
+/// A program being loaded in pieces: the process manager (system/procmgr)
+/// plans it from its headers (`load_begin`), takes the file's bytes as the
+/// Open Runtime sends them (`load_place`) and builds the stack
+/// (`load_finish`). `load` does all three for a file in memory.
+pub struct Loading {
+    /// The program's plan and base, then its dynamic loader's, if any.
+    pub images: Vec<(elf::Plan, Va)>,
+    code: Vec<(Va, Va)>,
+    end: Va,
+    entry: Va,
+    main_entry: Va,
+    ld_base: Va,
+    base: Va,
+}
+
+/// Plan a program (and, dynamically linked, its loader `interp`) into
+/// `space` at `layout`: every region, no memory. Everything `load` refuses
+/// for the headers is refused here, before any byte of the file is placed.
+pub fn load_begin(space: &mut Space, plan: elf::Plan, interp: Option<elf::Plan>, layout: Layout) -> Result<Loading, &'static str> {
+    let base = if plan.pie { layout.pie_base } else { 0 };
+    space.layout = layout;
+    let mut code: Vec<(Va, Va)> = Vec::new();
+    let end = regions(space, &plan, base, layout.mmap_base, &mut code)?;
+    let main_entry = base.wrapping_add(plan.entry);
+    let (mut entry, mut ld_base) = (main_entry, 0);
+    let mut images = Vec::new();
+    let wants_loader = plan.interp;
+    images.push((plan, base));
+    if wants_loader {
+        let ld = interp.ok_or(elf::NO_LOADER)?;
+        if !ld.loader_ok() {
+            return Err(elf::NOT_LOADER);
+        }
+        let (lo, hi) = ld.span();
+        let lo = align_down(lo, WINDOW);
+        let at = space.free_range(hi - lo).ok_or("no room for the dynamic loader")?;
+        ld_base = at.wrapping_sub(lo);
+        regions(space, &ld, ld_base, layout.mmap_top, &mut code)?;
+        entry = ld_base.wrapping_add(ld.entry);
+        images.push((ld, ld_base));
+    }
+    if vma::mixed(&space.vmas) {
+        return Err("code shares a 64 KiB page with data");
+    }
+    Ok(Loading { images, code, end, entry, main_entry, ld_base, base })
+}
+
+/// Bytes `data` of image `which` (0 the program, 1 its loader), from file
+/// offset `at`: whatever of them a segment holds goes where it was planned,
+/// written with the loader's authority (code included). Bytes no segment
+/// holds are ignored.
+pub fn load_place(space: &mut Space, k: &mut Kernel, pool: &mut Pool, l: &Loading, which: usize, at: Va, data: &[u8]) -> Result<(), &'static str> {
+    let (plan, base) = l.images.get(which).ok_or("bad segment")?;
+    let end = at.checked_add(data.len() as Va).ok_or("bad segment")?;
+    for s in &plan.segs {
+        let (from, to) = (s.offset.max(at), s.offset.saturating_add(s.filesz).min(end));
+        if from >= to {
+            continue;
+        }
+        let va = base.checked_add(s.vaddr).and_then(|v| v.checked_add(from - s.offset)).ok_or("bad segment")?;
+        let bytes = &data[(from - at) as usize..(to - at) as usize];
+        if !space.place(k, pool, va, bytes) {
+            return Err("out of memory loading the program");
+        }
+    }
+    Ok(())
 }
 
 /// Load an ELF executable at `layout` and build its stack. `random` fills
@@ -752,28 +807,23 @@ pub fn load(
     layout: Layout,
 ) -> Result<Loaded, &'static str> {
     let plan = elf::plan(image)?;
-    let base = if plan.pie { layout.pie_base } else { 0 };
-    space.layout = layout;
-    let mut code: Vec<(Va, Va)> = Vec::new();
-    let end = segments(space, k, pool, image, &plan, base, layout.mmap_base, &mut code)?;
-    let main_entry = base.wrapping_add(plan.entry);
-    let (mut entry, mut ld_base) = (main_entry, 0);
-    if plan.interp {
-        let ld_image = interp.ok_or(elf::NO_LOADER)?;
-        let ld = elf::plan(ld_image)?;
-        if !ld.loader_ok() {
-            return Err(elf::NOT_LOADER);
-        }
-        let (lo, hi) = ld.span();
-        let lo = align_down(lo, WINDOW);
-        let at = space.free_range(hi - lo).ok_or("no room for the dynamic loader")?;
-        ld_base = at.wrapping_sub(lo);
-        segments(space, k, pool, ld_image, &ld, ld_base, layout.mmap_top, &mut code)?;
-        entry = ld_base.wrapping_add(ld.entry);
+    let ld = match (plan.interp, interp) {
+        (true, Some(i)) => Some(elf::plan(i)?),
+        _ => None,
+    };
+    let l = load_begin(space, plan, ld, layout)?;
+    for (which, file) in [image, interp.unwrap_or(&[])].iter().enumerate().take(l.images.len()) {
+        load_place(space, k, pool, &l, which, 0, file)?;
     }
-    if vma::mixed(&space.vmas) {
-        return Err("code shares a 64 KiB page with data");
-    }
+    load_finish(space, k, pool, l, argv, envp, random)
+}
+
+/// The last step of a load: the code made visible to the app's fetches, the
+/// heap's start and the stack with argv, envp and the auxiliary vector.
+pub fn load_finish(space: &mut Space, k: &mut Kernel, pool: &mut Pool, l: Loading, argv: &[String], envp: &[String], random: [u8; 16]) -> Result<Loaded, &'static str> {
+    let layout = space.layout;
+    let Loading { images, code, end, entry, main_entry, ld_base, base } = l;
+    let plan = &images[0].0;
     for (start, stop) in code {
         space.sync_code(start, stop);
     }

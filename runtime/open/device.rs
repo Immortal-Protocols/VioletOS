@@ -37,6 +37,8 @@ pub enum Kind {
     /// The Bluetooth controller's HCI (hci.rs): one H4 packet per read or
     /// write; `client` is this app's place in the multiplexer (hcimux.rs).
     Hci { client: u8 },
+    /// The system's Bluetooth host (btlink.rs): command lines in, event lines out.
+    Bluetooth { client: u8 },
     Events,
     Sys { pending: Vec<u8> },
     Log,
@@ -85,6 +87,9 @@ impl Drop for OpenFile {
         if let Kind::Hci { client } = self.kind {
             super::hci::close(client);
         }
+        if let Kind::Bluetooth { client } = self.kind {
+            super::btlink::close(client);
+        }
         if let Kind::Tcp { slot: Some(slot), .. } | Kind::Udp { slot: Some(slot), .. } = self.kind {
             super::net::close(slot);
         }
@@ -99,9 +104,10 @@ pub struct Surface {
     /// Pool pages: buffer 0 then buffer 1.
     pub pages: Vec<u32>,
     pub shown: u32,
-    /// Rows and columns presented but not yet copied, because the panel was
-    /// reading them (scanout.rs): x0, y0, x1, y1, and when it was first asked.
-    pub pending: Option<([u32; 4], u64)>,
+    /// Rows and columns presented and copied to the surface but not yet
+    /// shown, because the panel was reading them (scanout.rs): x0, y0, x1,
+    /// y1, when it was first asked, and how long the copies took.
+    pub pending: Option<([u32; 4], u64, u64)>,
 }
 impl Surface {
     fn byte(&self, offset: usize) -> *mut u8 {
@@ -160,25 +166,17 @@ pub const ALERT: u32 = 0xffff5a5f;
 pub const OK_GREEN: u32 = 0xff6ee7a8;
 
 pub(super) fn fill(x: usize, y: usize, w: usize, h: usize, color: u32) {
-    // Scanout is mapped cached, so plain stores (written back by the clean
-    // below or by the caller) are as visible as volatile ones, and a row is
-    // one fill instead of a store per pixel: the app list used to take long
-    // enough to draw that a short tap during it went unseen.
-    // While system UI is up nothing else draws (trusted_ui.rs); the band is
-    // redrawn after anything else drew on its rows.
+    // Into the surface (sys.rs FRAMEBUFFER), cached ordinary memory: a row
+    // is one fill. Display shows the rows drawn once a pass (scanout.rs
+    // `show_drawn`), below the band, which is Display's. While system UI is
+    // up nothing of ours is shown, so nothing is drawn.
     if super::trusted_ui::covers() {
         return;
-    }
-    if y < super::sysui::BAND_H as usize {
-        super::trusted_ui::band_damaged();
     }
     let (x0, x1) = (x.min(WIDTH), (x + w).min(WIDTH));
     for row in y..(y + h).min(HEIGHT) {
         let line = unsafe { core::slice::from_raw_parts_mut((FRAMEBUFFER as *mut u32).add(row * WIDTH + x0), x1 - x0) };
         line.fill(color);
-    }
-    if w == WIDTH && h == HEIGHT {
-        sys::clean_framebuffer(0, HEIGHT); // a screen cleared outside draw_shell
     }
     super::scanout::mark_dirty(y as u32, (y + h).min(HEIGHT) as u32);
 }
@@ -446,7 +444,7 @@ impl Runtime {
         fill(42, HOME_Y, WIDTH - 84, 150, PANEL);
         text(78, HOME_Y + 54, "HOME", 7, INK);
         self.draw_shield_status();
-        sys::clean_framebuffer(0, HEIGHT);
+        super::scanout::show_drawn();
     }
 
     /// One line under the title: the companion link and the live Shields.
@@ -503,12 +501,9 @@ impl Runtime {
 
     /// A touch change from Runtime or the interrupt ring, in screen pixels.
     pub fn touch(&mut self, x: i32, y: i32, down: bool) {
-        // A prompt, the passcode pad or the lock screen takes every touch.
-        // Not a touch of the app under it, for Violet Shield's in_front, so
-        // this comes before last_touch_ns (the idle lock counts it itself).
-        if self.ui_touch(x, y, down) {
-            return;
-        }
+        // Display keeps every touch of a prompt, the passcode pad, the lock
+        // screen and the band (system/compositor/server.rs): this is one of
+        // the app's or the app list's.
         // A finger on the glass (the idle samples between touches do not count).
         if down {
             self.last_touch_ns = sys::now_ns();
@@ -652,9 +647,6 @@ impl Runtime {
         if r.buffer_index > 1 {
             return;
         }
-        if s.shown != r.buffer_index {
-            s.pending = None; // rows of the other buffer no longer matter
-        }
         s.shown = r.buffer_index;
         if !on_screen {
             s.pending = None;
@@ -667,25 +659,47 @@ impl Runtime {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        // Into the surface now, row by row, page by page of the app's
+        // buffer. The panel never reads the surface, so this copy need not
+        // wait for the beam; only Display's copy to scanout does (`flush_present`).
+        // Rows staged from a buffer the app has since left were presented
+        // too: they are shown with the rest.
         let now = sys::now_ns();
+        let base = s.shown as usize * BUFFER_BYTES;
+        for y in y0 as usize..y1 as usize {
+            let mut off = base + y * STRIDE + x0 as usize * 4;
+            let end = base + y * STRIDE + x1 as usize * 4;
+            let mut dst = FRAMEBUFFER + y * STRIDE + x0 as usize * 4;
+            while off < end {
+                let n = (PAGE - off % PAGE).min(end - off);
+                sys::copy_words(dst as *mut u8, s.byte(off), n);
+                off += n;
+                dst += n;
+            }
+        }
+        let copied = sys::now_ns() - now;
         s.pending = Some(match s.pending {
-            Some((p, since)) => ([p[0].min(x0), p[1].min(y0), p[2].max(x1), p[3].max(y1)], since),
-            None => ([x0, y0, x1, y1], now),
+            Some((p, since, took)) => ([p[0].min(x0), p[1].min(y0), p[2].max(x1), p[3].max(y1)], since, took + copied),
+            None => ([x0, y0, x1, y1], now, copied),
         });
         self.flush_present(i);
     }
 
-    /// Copy app i's pending rows to scanout if the panel is clear of them
-    /// (or has waited long enough). True when nothing is left pending.
+    /// Ask Display to compose app i's staged rows into scanout if the panel
+    /// is clear of them (or has waited long enough). Display's copy is the
+    /// only one the panel can see, so the beam is checked just before it, and
+    /// Display cleans each band of rows to memory as it copies (the model in
+    /// scanout.rs). True when nothing is left pending.
     pub fn flush_present(&mut self, i: usize) -> bool {
         let on_screen = self.focused && self.foreground == Some(i);
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return true };
-        let Some(([x0, y0, x1, y1], since)) = s.pending else { return true };
+        let Some(([x0, y0, x1, y1], since, copied)) = s.pending else { return true };
         if !on_screen {
             s.pending = None;
             return true;
         }
-        // Never the band's rows, and nothing while system UI is up (sysui.rs).
+        // Never the band's rows, and nothing while system UI is up (Display
+        // composes the surface itself when it goes).
         let Some((y0, y1)) = super::sysui::app_rows(y0, y1, super::trusted_ui::covers()) else {
             s.pending = None;
             return true;
@@ -695,33 +709,14 @@ impl Runtime {
             return false;
         }
         s.pending = None;
-        let (x0, x1, y0, y1) = (x0 as usize, x1 as usize, y0 as usize, y1 as usize);
-        let base = s.shown as usize * BUFFER_BYTES;
-        let mut clean_ns = 0;
-        // Bands of rows, each written back to memory before the next, so the
-        // copy reaches DRAM well ahead of the panel.
-        for band in (y0..y1).step_by(16) {
-            let end_row = (band + 16).min(y1);
-            for y in band..end_row {
-                let mut off = base + y * STRIDE + x0 * 4;
-                let end = base + y * STRIDE + x1 * 4;
-                let mut dst = FRAMEBUFFER + y * STRIDE + x0 * 4;
-                while off < end {
-                    let n = (PAGE - off % PAGE).min(end - off);
-                    sys::copy_words(dst as *mut u8, s.byte(off), n);
-                    off += n;
-                    dst += n;
-                }
-            }
-            let t = sys::now_ns();
-            sys::clean_framebuffer(band, end_row);
-            clean_ns += sys::now_ns() - t;
-        }
-        super::scanout::mark_dirty(y0 as u32, y1 as u32);
+        let shown = super::scanout::show(x0, y0, x1, y1);
         let end = sys::now_ns();
-        self.frames.clean_ns += clean_ns;
+        if let Some(us) = shown {
+            self.frames.compose.add(us as u64 * 1000);
+        }
         self.frames.waited.add(start - since);
-        self.frames.presented(start, end, ((x1 - x0) * (y1 - y0)) as u64);
+        // The present's cost: the copies to the surface and Display's composition.
+        self.frames.presented(start.saturating_sub(copied), end, ((x1 - x0) * (y1 - y0)) as u64);
         true
     }
 
@@ -743,21 +738,11 @@ impl Runtime {
         if self.apps[i].as_ref().unwrap().surface.is_some() {
             return Ok(());
         }
-        let mut pages = Vec::new();
-        for _ in 0..2 * BUFFER_BYTES / PAGE {
-            if self.pool.available() == 0 && self.foreground == Some(i) {
-                self.reclaim(None);
-            }
-            match self.pool.take() {
-                Some(p) => pages.push(p),
-                None => {
-                    for p in pages {
-                        self.pool.give_back(p);
-                    }
-                    return Err(super::syscall::ENOMEM);
-                }
-            }
-        }
+        // Pool pages the process manager shows this process at their pool
+        // addresses, and the app may map: the only app pages this process sees.
+        let n = 2 * BUFFER_BYTES / PAGE;
+        while self.pool.available() < n && self.foreground == Some(i) && self.reclaim(None) {}
+        let pages = super::memory::surface(i, n).map_err(|_| super::syscall::ENOMEM)?;
         self.apps[i].as_mut().unwrap().surface = Some(Surface { pages, shown: 0, pending: None });
         Ok(())
     }
@@ -791,6 +776,7 @@ impl Runtime {
                 (!super::trusted_ui::pending(pid, *cap)).then_some(super::trusted_ui::RESTART)
             }
             Wait::Present { result } => (!self.present_pending(i)).then_some(*result),
+            Wait::Sync { id } => super::data::answer(*id, i),
             Wait::Vsync { after, ptr } => {
                 if self.beam.frame <= *after {
                     return None;
@@ -883,6 +869,7 @@ impl Runtime {
             Kind::Camera { seen } => (camera::frames() != *seen && self.focused && self.foreground == Some(i) && !super::trusted_ui::covers()) as u32,
             Kind::Mic { seen } => (mic::written() != *seen) as u32,
             Kind::Hci { client } => super::hci::readable(*client) as u32 | if super::hci::writable(*client) { 4 } else { 0 },
+            Kind::Bluetooth { client } => super::btlink::readable(*client) as u32 | 4,
             Kind::Udp { replies, slot, .. } => 4 | (!replies.is_empty() || slot.is_some_and(|s| self.net.rx_ready(s) > 0)) as u32,
             // A listener or a loopback connection (sockets.rs): a listener is
             // readable when a connection waits here or in Radio.
@@ -1091,6 +1078,10 @@ impl Runtime {
                     None => return EAGAIN,
                 }
             }
+            Kind::Bluetooth { client } => match super::btlink::read(*client, len as usize) {
+                Some(v) => v,
+                None => return EAGAIN,
+            },
             Kind::Mic { seen } => {
                 let v = mic::take(seen, len as usize / 2);
                 if v.is_empty() {
@@ -1204,7 +1195,12 @@ impl Runtime {
                 String::from("ok\n")
             }
             // Bluetooth: whether the controller is on, and whether an app has its HCI open.
-            Some("bluetooth") => alloc::format!("on={} open={}\n", super::hci::up() as u32, super::hci::is_open() as u32),
+            // The host (btlink.rs): ready, and how many bonds it keeps.
+            Some("bluetooth") => {
+                let host = &super::btlink::service().host;
+                let ready = host.state == super::bluetooth::bt::host::State::Ready;
+                alloc::format!("on={} open={} host={} bonds={}\n", super::hci::up() as u32, super::hci::is_open() as u32, ready as u32, host.bonds.len())
+            }
             // Phone Internet (runtime/open/wifi.rs).
             Some("relay") => {
                 let admin = self.holds(i, Cap::WifiAdmin);
@@ -1235,7 +1231,7 @@ impl Runtime {
                 None => String::from("error usage: open PATH\n"),
             },
             // Frame-pipeline measurements since the last `frames` (frames.rs).
-            Some("frames") => alloc::format!("{} {}", super::touch::describe(), self.frames.report(sys::now_ns())),
+            Some("frames") => alloc::format!("{} {}", super::touch::describe(&self.ring), self.frames.report(sys::now_ns())),
             // `bench tap X Y N`: N synthetic presses on the app in front;
             // `bench drag X Y DY N`: N drags of DY pixels over 250 ms each.
             // The agent's eyes and finger, for the owner's requests ("open my timer and start it"):
@@ -1277,6 +1273,12 @@ impl Runtime {
                     _ => String::from("error usage: gesture X1 Y1 X2 Y2 MS\n"),
                 }
             }
+            // A line for the Bluetooth host from the Mac's USB client; its
+            // answers go to the open log as "bt-usb: ..." (btlink.rs).
+            Some("bt") => {
+                let rest = line.trim_start().strip_prefix("bt").unwrap_or("").trim();
+                String::from(if super::btlink::usb(rest) { "ok\n" } else { "error not ready\n" })
+            }
             Some("bench") => {
                 let verb = words.next();
                 let (drag, release) = (verb == Some("drag"), verb == Some("press"));
@@ -1314,7 +1316,7 @@ impl Runtime {
                 let _lowered = sys::Lowered::new();
                 let running = self.apps.iter().position(|app| app.as_ref().is_some_and(|a| a.path == installed));
                 let r = if verb == "install" {
-                    self.store.install(&mut self.fs, name, &title.join(" "), now).map(|(bytes, after_restart)| {
+                    self.store.install(&mut self.fs, &mut super::data::AppWindow, name, &title.join(" "), now).map(|(bytes, after_restart)| {
                         // A successful install invalidates only this app's old process.
                         if let Some(n) = running {
                             self.reap(n);
@@ -1329,7 +1331,7 @@ impl Runtime {
                         self.reap(n);
                     }
                     // Its answers and /data go too, so a later app of that name starts afresh.
-                    self.store.remove(&mut self.fs, name).map(|_| {
+                    self.store.remove(&mut self.fs, &mut super::data::AppWindow, name).map(|_| {
                         self.forget_app(name);
                         String::from("ok\n")
                     })

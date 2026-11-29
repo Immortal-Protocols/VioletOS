@@ -167,6 +167,10 @@ test-unit:
 	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_power_tables.rs -o build/tests/power2/power_tables_test
 	build/tests/power2/power_tables_test
 	python3 tools/test_power_tables.py
+	@# The handset's CPU clocks and supply against a model of its PLLs and regulators.
+	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_cpufreq.rs -o build/tests/power2/cpufreq_test
+	build/tests/power2/cpufreq_test
+	python3 tools/test_cpu_dvfs_tables.py
 	@mkdir -p build/tests/memprot
 	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/memprot_host.rs -o build/tests/memprot/host
 	build/tests/memprot/host
@@ -215,6 +219,7 @@ test-unit:
 	python3 apps/lib/python/test_violet.py
 	HOST_RUSTC="$(HOST_RUSTC)" targets/qemu/test_shield_host.sh
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_shield_data.sh
+	companion/mac/Tests/shield_host.sh
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_pairing.sh
 	HOST_RUSTC="$(HOST_RUSTC)" targets/moto-g-pure/test_eap.sh
 	python3 image/packages/test_package_format.py
@@ -437,10 +442,10 @@ moto-shield: setup
 # The phone's own enforcement (docs/violet-shield-poc.md): host tests, all run by
 # `make test-unit` (targets/qemu/test_shield_host.sh, tests/integration/scenarios/shield.rs).
 .PHONY: shield-train-tiny shield-fp-report
-# Retrain the on-device scorer (standard library only, seconds) and regenerate
+# Retrain the on-device scorer (standard library only, about a minute) and regenerate
 # runtime/open/scorer_model.rs and the fixtures; commit what changes.
 shield-train-tiny:
-	python3 tools/shield-trainer/train_tiny.py
+	python3 tools/shield-trainer/train_tiny.py --real targets/qemu/shield-traces/handset
 # False-positive report: replay benign traces through the real policy and scorer.
 # TRACES="a.log b.log", REPLAY="--mode strict --added" to change what is measured.
 TRACES ?= $(wildcard targets/qemu/shield-traces/benign/*.log)

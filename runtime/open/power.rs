@@ -48,7 +48,7 @@ impl Runtime {
         }
     }
 
-    fn screen_off(&mut self) {
+    pub(super) fn screen_off(&mut self) {
         // With a passcode set, the trusted UI's lock screen is what comes back.
         trusted_ui::screen_off();
         if self.focused {
@@ -66,8 +66,9 @@ impl Runtime {
 
     /// The next poll of Runtime finds this process in front again and shows
     /// the app in front, or the lock screen over it.
-    fn screen_on(&mut self) {
+    pub(super) fn screen_on(&mut self) {
         self.power.asleep = false;
+        trusted_ui::screen_on();
         log!("screen on");
         request(EXECUTE, POWER, 0);
     }
@@ -106,12 +107,11 @@ impl Runtime {
         match (words.next(), words.next()) {
             (Some("off"), None) => {
                 log!("powering off");
-                // Everything apps saved goes to Storage first.
-                for _ in 0..64 {
-                    if self.fs.changed.is_empty() {
-                        break;
-                    }
-                    data::flush(&mut self.fs);
+                // Everything apps saved goes to Storage first, and is
+                // committed: the piece on its way is heard, the rest sent
+                // and the commit made before Power cuts (data.rs `sync`).
+                if !data::sync(&mut self.fs) && data::kept() {
+                    log!("/data: not every save reached the volume before power off");
                 }
                 self.focused = false;
                 super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xff00_0000);

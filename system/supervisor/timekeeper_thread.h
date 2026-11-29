@@ -194,7 +194,8 @@ static bool tk_attach(unsigned id, seL4_CPtr notify) {
     return false;
   seL4_CPtr own = 0;
   if (!notify) {
-    own = tk_make(seL4_NotificationObject);
+    // Display's is the one bound to its thread already (supervisor.c).
+    own = id == DISPLAY && display_note ? display_note : tk_make(seL4_NotificationObject);
     notify = own ? tk_mint(own, seL4_AllRights, TK_BADGE) : 0;
     if (!notify) return false;
     if (seL4_CNode_Mint(t->caps, TK_WAIT_SLOT, bits, seL4_CapInitThreadCNode, own, SEL4_DEPTH,
@@ -309,11 +310,11 @@ static bool timekeeper_open(struct task *t, seL4_CPtr wake, seL4_CPtr badged) {
 }
 
 // After everything else is wired: every other process that sleeps. Not the
-// Open Runtime (timekeeper_open), and not the Sentinel, which never sleeps
+// Open Runtime (timekeeper_open), and not the Sentinel or the process manager, which never sleep
 // and is meant to hold one endpoint and its two windows only.
 static void timekeeper_attach_all(void) {
   for (unsigned id = 1; id < TOTAL && tk_ready; id++)
-    if (tk_serves(id, TOTAL, 1u << OPEN_RT | 1u << SENTINEL)) tk_attach(id, 0);
+    if (tk_serves(id, TOTAL, 1u << OPEN_RT | 1u << SENTINEL | 1u << PROCMGR)) tk_attach(id, 0);
 }
 
 // What a process is started with in r1: TK_LIVE if it may sleep on the timekeeper.

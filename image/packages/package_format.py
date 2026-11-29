@@ -1,5 +1,5 @@
 """Wire formats shared with the supervisor. One MiB per boot catalog on QEMU,
-1.25 MiB on the handset (HANDSET_LIMIT).
+1.4375 MiB on the handset (HANDSET_LIMIT).
 
 A package is a VPK2 record: header[24] | image[size] | signature trailer[80]
 (sign.py). inspect() checks a record's shape; given the pinned keys it also
@@ -23,7 +23,7 @@ LIMIT = 1 << 20
 # The handset's built-in and installed catalogs: its catalog banks
 # (system/package-manager/catalog_volume.rs LIMIT under package_catalog) and
 # the supervisor's CATALOG_LIMIT. QEMU's staged and installed windows stay 1 MiB.
-HANDSET_LIMIT = 0x140000
+HANDSET_LIMIT = 0x170000
 
 
 def catalog_limit(target):
@@ -36,7 +36,7 @@ TRAILER = 80
 
 # Services whose stack is outside their image (supervisor.c own_stack) and the
 # Open Runtime may fill 0x80000 bytes; Runtime (3) 0x38000; the rest 0x3E000.
-OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 24, 25, 26)
+OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 24, 25, 26, 27)
 
 
 def package_window(identity):
@@ -108,7 +108,7 @@ def inspect(blob, keys=None, target=None, arch=None):
     if (
         magic != b"VPK2"
         or (abi != package_abi(identity, arch) and (identity, abi) not in ((7, radio_abi(3, arch)), (7, radio_abi(4, arch))))
-        or not (1 <= identity <= 8 or 10 <= identity <= 14 or identity in (21, 22, 24, 25, 26))
+        or not (1 <= identity <= 8 or 10 <= identity <= 14 or identity in (21, 22, 24, 25, 26, 27))
     ):
         raise ValueError("unsupported package or ABI")
     window = package_window(identity)

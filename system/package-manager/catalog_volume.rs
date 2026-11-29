@@ -1,10 +1,10 @@
 use super::Disk;
-/// The largest catalog a bank holds: 1 MiB on QEMU's catalog volume, 1.25 MiB
-/// on the handset (package_catalog), whose built-in catalog no longer fits in
-/// one MiB (image/packages/package_format.py HANDSET_LIMIT, supervisor.c
+/// The largest catalog a bank holds: 1 MiB on QEMU's catalog volume, 1.4375
+/// MiB on the handset (package_catalog), whose built-in catalog no longer fits
+/// in one MiB (image/packages/package_format.py HANDSET_LIMIT, supervisor.c
 /// CATALOG_LIMIT, emmc.rs PackageDisk::COUNT = 2 * BANK).
 #[cfg(package_catalog)]
-pub const LIMIT: usize = 0x140000;
+pub const LIMIT: usize = 0x170000;
 #[cfg(not(package_catalog))]
 pub const LIMIT: usize = 1024 * 1024;
 /// A bank: its descriptor sector, then LIMIT bytes of sectors.

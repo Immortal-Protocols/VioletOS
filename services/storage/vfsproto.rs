@@ -59,6 +59,126 @@ pub const STATFS: u32 = 12;
 /// Limit the owner of `path` to `offset` blocks and `mode` files (runtime only).
 pub const QUOTA: u32 = 13;
 
+// ---- the volume key (mount.rs) ----
+//
+// The volume is encrypted (crypt/), and nothing is served until Storage has
+// its key. These requests carry no path; `data` starts with ENTROPY bytes
+// from the runtime's random generator (Storage has none of its own: they
+// make a new volume key, the passcode wrap's salt and, on the handset, the
+// device root key). The answer's `value` is the volume's state (OPEN ...
+// UNSURE), its data a KeyInfo (KEYINFO bytes) and, for CLOSED, why.
+
+/// Open the volume, or (once it is open) check a passcode for the lock
+/// screen. After the random bytes, the passcode secret (32 bytes) or nothing.
+pub const UNLOCK: u32 = 20;
+/// Set, change or remove the passcode (the volume must be open). After the
+/// random bytes: flags (KEY_*), the new passcode's PBKDF2 iterations (u32),
+/// its salt (16), the current secret (32) and the new one (32).
+pub const SETPIN: u32 = 21;
+pub const ENTROPY: usize = 96;
+pub const SETPIN_LEN: usize = ENTROPY + 8 + 16 + 64;
+pub const KEY_OLD: u32 = 1;
+pub const KEY_NEW: u32 = 2;
+pub const KEY_ALNUM: u32 = 4;
+
+// ---- the installed apps' directory (mount.rs `apps_tag`) ----
+//
+// The app store's directory (runtime/open/appstore.rs) is tagged by
+// Storage under the volume's integrity key, and its generation is kept in
+// /data's integrity record (violetfs/seal.rs), so a directory put back from
+// an older state is refused, and the app store cannot be put back apart
+// from /data. The Open Runtime's requests only; nothing is served before
+// /data is.
+
+/// Tag a directory about to be written. Data: its generation (u32) and the
+/// SHA-256 of its bytes and its hash table (32). Refused (EINVAL) for a
+/// generation not above the record's. Reply data: the tag (32).
+pub const APPS_SEAL: u32 = 22;
+/// Judge a directory copy. Data: generation, digest, then its tag (32), or
+/// nothing for one written without a tag (an earlier build's). Reply value:
+/// one of APPS_*; data: the record's generation (u32) and 1 if it has one.
+/// A tagged copy above the record's generation moves the record up to it
+/// (its write was cut before this was asked, or this asks it now).
+pub const APPS_CHECK: u32 = 23;
+pub const APPS_DATA: usize = 36;
+/// The copy is the record's (or now is).
+pub const APPS_OK: u64 = 0;
+/// Older than the record: put back from an older state.
+pub const APPS_STALE: u64 = 1;
+/// The tag does not verify, or names a generation the record cannot have.
+pub const APPS_BAD: u64 = 2;
+/// Untagged and newer than the record: an earlier build wrote it since.
+pub const APPS_NEWER: u64 = 3;
+/// Untagged, and the record has no generation yet: the first boot of this
+/// build over an app store an earlier one made.
+pub const APPS_FIRST: u64 = 4;
+
+/// What the disk driver read of the card at start (emmc.rs `card_info`:
+/// EXT_CSD's RPMB and boot partition fields; zeros off the handset). The
+/// Open Runtime's, at any time. Reply data: 16 bytes.
+pub const DISK_INFO: u32 = 24;
+
+/// /data is open and served (and a passcode given was right).
+pub const OPEN: u64 = 0;
+/// A passcode is set and none was given: KeyInfo has its salt and count.
+pub const LOCKED: u64 = 1;
+pub const WRONG: u64 = 2;
+/// Too many wrong passcodes: nothing is checked for KeyInfo `wait` seconds.
+pub const WAIT: u64 = 3;
+/// The volume cannot be opened (no root key, a key block that does not
+/// verify, a disk error): nothing is served, and nothing was formatted.
+pub const CLOSED: u64 = 4;
+/// A passcode change failed while it was being written: either passcode
+/// may be the one in effect (crypt::set_pin `Err(Io)`).
+pub const UNSURE: u64 = 5;
+
+pub const KEYINFO: usize = 32;
+/// What the lock screen needs: whether a passcode is set and of which kind,
+/// the count of wrong ones, its PBKDF2 salt and iterations, how long to wait.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct KeyInfo {
+    pub state: u64,
+    pub pin_set: bool,
+    pub alnum: bool,
+    /// The volume was formatted by this request (a new, empty /data).
+    pub formatted: bool,
+    /// What the metadata check found when this request opened the volume
+    /// (violetfs `SealEvent`): 0 nothing, 1 checked, 2 a first integrity
+    /// record made, 3 made again after a build without integrity wrote /data.
+    pub seal: u8,
+    pub failures: u32,
+    pub iterations: u32,
+    pub wait: u32,
+    pub salt: [u8; 16],
+}
+impl KeyInfo {
+    pub fn encode(&self, out: &mut [u8]) {
+        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3;
+        put32(out, 0, flags);
+        put32(out, 4, self.failures);
+        put32(out, 8, self.iterations);
+        put32(out, 12, self.wait);
+        out[16..32].copy_from_slice(&self.salt);
+    }
+    pub fn decode(state: u64, b: &[u8]) -> KeyInfo {
+        if b.len() < KEYINFO {
+            return KeyInfo { state: CLOSED, ..KeyInfo::default() };
+        }
+        let flags = le32(b, 0);
+        KeyInfo {
+            state,
+            pin_set: flags & 1 != 0,
+            alnum: flags & 2 != 0,
+            formatted: flags & 4 != 0,
+            seal: (flags >> 3 & 3) as u8,
+            failures: le32(b, 4),
+            iterations: le32(b, 8),
+            wait: le32(b, 12),
+            salt: b[16..32].try_into().unwrap(),
+        }
+    }
+}
+
 pub const FIRST: u32 = 1;
 pub const LAST: u32 = 2;
 pub const CREATE: u32 = 4;

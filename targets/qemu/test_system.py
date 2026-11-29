@@ -23,8 +23,9 @@ The 32-bit system (--arch aarch32). Boot 1, from slot A of a model A/B bootloade
     slot B;
   - a passcode set in Settings on the runtime's keypad.
 Boot 2, from slot B as a trial: the phone is locked from the start (the
-  passcode record survived the restart), a tap where Settings is opens
-  nothing, a wrong passcode is counted and the right one unlocks; the system
+  passcode is in Storage's key block) with /data closed and no app running,
+  a tap where Settings is opens nothing, a wrong passcode is counted and the
+  right one opens /data and starts Home; the system
   comes up healthy and the supervisor has Storage mark the slot successful,
   read here from the disk.
 
@@ -34,7 +35,11 @@ verified boot first (four short boots to the entry stub's line: the image
 starts; a changed kernel byte, a changed root task byte and a rollback floor
 above its version are refused), then one boot, the layers it reaches in order
 (AARCH64_LAYERS below), then a 64-bit program's signals and posix_spawn
-(targets/qemu64/test-apps/abi64).
+(targets/qemu64/test-apps/abi64), which also writes a marker to its /data
+file; after the boot the raw disk must hold neither the marker nor the file's
+name, /data's volume header must name the cipher with the key block after
+it (encryption at rest), and the key block's sectors 2 and 3 must both hold
+the integrity record of /data's metadata, written again since the first mount.
 
 The 32-bit image must be the one `make test-system32` builds: VIOLET_SYSTEM_VERSION=2,
 VIOLET_UPDATE_URL=https://updates.violet.test/latest.vota, the test CA of
@@ -123,29 +128,34 @@ def enter(pin):
     key("OK")
 
 until("Open Runtime ready", lambda: "[open] ready" in everything(), 90)
-until("Home", lambda: "home: ready" in everything(), 120)
 
 if STAGE == "trial":
     # Boot 2: the slot the update went to, running as a trial.
     slot = control().suffix()
     if slot != 1:
         fail(f"the trial is running from slot {slot}, not B")
-    # The passcode set in boot 1 was kept on /data (writeback.rs, data.rs
-    # fsync): the phone is locked from the start and a tap reaches no app.
+    # The passcode set in boot 1 is in Storage's key block (services/storage/
+    # mount.rs): the phone is locked from the start, /data stays closed and
+    # no app runs until it is typed, and a tap reaches nothing.
     until("locked at boot", lambda: "trusted ui: locked" in everything(), 60)
+    if "/data: closed until the passcode is typed" not in everything():
+        fail("/data was opened before the passcode")
     time.sleep(1)
     tap(*HOME_ICONS["settings"])
     time.sleep(2)
-    if "settings: ready" in everything():
-        fail("a tap on the lock screen opened Settings")
+    if "settings: ready" in everything() or "home: ready" in everything():
+        fail("an app ran behind the lock screen before the passcode")
     enter("0000")
     until("a wrong passcode is counted", lambda: "trusted ui: wrong passcode" in everything(), 60)
-    if "trusted ui: unlocked" in everything():
+    if "trusted ui: unlocked" in everything() or "trusted ui: volume open" in everything():
         fail("a wrong passcode unlocked the phone")
     time.sleep(1)
     enter("1357")
     until("the passcode unlocks", lambda: "trusted ui: unlocked" in everything(), 60)
-    print("lock: the passcode survived the restart; locked at boot, a tap opened nothing, the right passcode unlocked", file=sys.stderr)
+    until("the passcode opens /data", lambda: "trusted ui: volume open" in everything(), 10)
+    until("Home after the passcode", lambda: "home: ready" in everything(), 120)
+    print("lock: the passcode survived the restart in the key block; locked at boot with /data closed, a tap opened nothing, "
+          "a wrong passcode was counted, the right one opened /data and Home started", file=sys.stderr)
     until("the supervisor marks the slot successful", lambda: control().slot(slot)["successful"], 90)
     print("update: slot B marked successful after a healthy boot", file=sys.stderr)
     # The power key (runtime/open/power.rs; was targets/qemu/test_lock.py): a
@@ -169,6 +179,7 @@ if STAGE == "trial":
     print("power key: screen off locks, the next press turns it on", file=sys.stderr)
     sys.exit(0)
 
+until("Home", lambda: "home: ready" in everything(), 120)
 if "entropy: seeded" not in everything() and "too little timer jitter" in everything():
     fail("The random generator was not seeded")
 time.sleep(3)
@@ -539,13 +550,18 @@ def main():
 # posix_spawn (clone with CLONE_VM|CLONE_VFORK, execve, pipes, wait4), and
 # that the app cannot read or program the supervisor's timer (the EL0
 # physical timer, kernel/sel4/aarch64/ellis-timer.patch) while a sleep still
-# ends on time. targets/qemu/test_open_apps.py --arch aarch64 then drives Settings, Music
+# ends on time. On the four cores: a thread spinning in user code takes its
+# signal, fork while another thread writes copies one instant, and another
+# app's fsync with Storage does not hold this app's calls (Wait::Sync). targets/qemu/test_open_apps.py --arch aarch64 then drives Settings, Music
 # and a setting kept across a restart, and test_ladybird.py --arch aarch64 the browser.
 AARCH64_LAYERS = [
+    ("the process manager (component 27) holds the apps' memory", "[open] memory: the process manager holds the pool"),
     ("Storage serves /data to the Open Runtime", "[open] /data: "),
+    ("/data's metadata gets its integrity record (services/storage/violetfs/seal.rs)", "[open] /data: integrity record made"),
     ("the Open Runtime reads the installed apps", "[open] installed apps: "),
     ("the policy reads the app manifests", "[open] policy: "),
     ("the Open Runtime unpacks /apps", "[open] ready: "),
+    ("SMP: the kernel was built for four cores and started them (its boot core waits for every one)", "[open] scheduling: static priorities, 4 cores online"),
     ("the Open Runtime starts Home, an AArch64 program", "[open] started /apps/home as pid "),
     ("Home is ready", "home: ready"),
     ("Home shows", "home: shown"),
@@ -559,6 +575,10 @@ AARCH64_ABI = [
     "abi64: physical timer refused 3 of 3, read 0x5a",
     "abi64: a 100 ms sleep took 100 to 1000 ms true",
     "abi64: missing program refused true",
+    "abi64: /data marker kept true read back true",
+    "abi64: a thread spinning in user code took its signal true",
+    "abi64: fork while another thread writes: 5 of 5 children saw one instant",
+    "re:abi64: another app's fsync took \\d+ ms, this app's slowest call \\d+ ms meanwhile: answered beside it true",
     "abi64 done",
 ]
 # targets/qemu64/test-apps/c64, a 64-bit C program, opened twice: fork
@@ -578,7 +598,7 @@ AARCH64_SCRIPT = r"""#!/usr/bin/env python3
 import json, mmap, os, re, struct, sys, time
 ram = open(sys.argv[1], "r+b")
 log = mmap.mmap(ram.fileno(), 0x10000, offset=0x49220000 - 0x40000000)
-screen = mmap.mmap(ram.fileno(), 720 * 1600 * 4, offset=0x79450000 - 0x40000000, prot=mmap.PROT_READ)
+screen = mmap.mmap(ram.fileno(), 720 * 1600 * 4 + 4096, offset=0x79450000 - 0x40000000, prot=mmap.PROT_READ)
 LAYERS = json.loads(os.environ["AARCH64_LAYERS"])
 ABI = json.loads(os.environ["AARCH64_ABI"])
 C64 = json.loads(os.environ["AARCH64_C64"])
@@ -639,8 +659,10 @@ open_icon("abi64")
 until("abi64 finishes", lambda: "abi64 done" in everything()[start:], 60)
 out = everything()[start:]
 for line in ABI:
-    if line not in out:
+    if not (re.search(line[3:], out) if line.startswith("re:") else line in out):
         fail(f"abi64 did not print {line!r}")
+for found in re.finditer(r"abi64: (a thread spinning|fork while|another app's fsync).*", out):
+    print(f"AArch64 SMP: {found.group(0)}", file=sys.stderr)
 until("abi64 exits", lambda: "exited with status 0" in everything()[start:], 15)
 print("AArch64 layer: signals (handler, siginfo, a fault's handler) and posix_spawn in a 64-bit program: ok", file=sys.stderr)
 layouts = []
@@ -666,6 +688,91 @@ print("AArch64 layer: fork without CLONE_VM in a 64-bit C program (copy of memor
 print("AArch64 layer: vma::Layout64 (program, stack, heap and mmap above 4 GiB and moved between launches, "
       "a 64 GiB reservation, no 32-bit alias of a high address, W^X): ok", file=sys.stderr)
 print("AArch64 layer: an app's reads and writes of the timekeeper's timer trap, and its sleep still ends on time: ok", file=sys.stderr)
+# The compositor (system/compositor): Display alone writes scanout. Its frame
+# budget record (scene.rs Budget: "CMPS", ticks a millisecond, compositions,
+# over budget, last, worst, total, kilopixels) follows the frame; the band's
+# rows are Display's colour whatever the app draws.
+def budget():
+    w = struct.unpack_from("<8I", screen, 720 * 1600 * 4 + 64)
+    if w[0] != 0x53504d43:
+        fail(f"no compositor record after the frame ({w[0]:#x}): Display did not compose")
+    return w
+def px(x, y):
+    return struct.unpack_from("<I", screen, (y * 720 + x) * 4)[0]
+BAND_BG, ACCENT, PANEL = 0xff0c0a10, 0xffd1b0fe, 0xff302a39
+low = mmap.mmap(ram.fileno(), 0x4000, offset=0x49000000 - 0x40000000)
+def power():
+    # targets/qemu/power.rs words 17 (held) and 18 (presses); 13 bit 0 the wake line.
+    struct.pack_into("<I", low, 0x2000 + 17 * 4, 1)
+    struct.pack_into("<I", low, 0x2000 + 18 * 4, struct.unpack_from("<I", low, 0x2000 + 18 * 4)[0] + 1)
+    struct.pack_into("<I", low, 0x2000 + 13 * 4, struct.unpack_from("<I", low, 0x2000 + 13 * 4)[0] | 1)
+    time.sleep(0.15)
+    struct.pack_into("<I", low, 0x2000 + 17 * 4, 0)
+def key(k):
+    # Display's keypad (system/compositor/trusted.rs pad_rect): 1-9, DEL 0 OK.
+    n = {"0": 10, "OK": 11}[k] if k in ("0", "OK") else int(k) - 1
+    tap(40 + n % 3 * 220 + 100, 800 + n // 3 * 160 + 70)
+    time.sleep(0.45)
+def enter(pin):
+    for d in pin:
+        key(d)
+    key("OK")
+time.sleep(1)
+before = budget()
+start = len(everything())
+open_icon("settings")
+until("Settings starts", lambda: "settings: ready" in everything()[start:], 60)
+time.sleep(1.5)
+after = budget()
+if after[2] <= before[2] or after[7] < before[7] + 700:
+    fail(f"Settings' frames were not composed by Display (compositions {before[2]} -> {after[2]}, kilopixels {before[7]} -> {after[7]})")
+if px(2, 2) != BAND_BG or px(360, 700) == BAND_BG:
+    fail(f"the band is not Display's over Settings ({px(2, 2):#x} at the band, {px(360, 700):#x} below)")
+per = max(after[1], 1)
+print(f"AArch64 layer: an open app's frames reach scanout only through Display ({after[2] - before[2]} compositions, "
+      f"last {after[4] * 1000 // per} us, worst {after[5] * 1000 // per} us, {after[3]} over the 8 ms budget), the band is Display's: ok", file=sys.stderr)
+# The lock screen is Display's: a passcode set on its pad, the power key
+# locks, the lock screen takes every touch, a wrong passcode is refused and
+# the right one unlocks.
+tap(360, 250 + 5 * 124 + 54)  # Passcode, the menu's sixth row
+until("the Passcode page", lambda: "settings: Passcode" in everything()[start:], 15)
+time.sleep(0.5)
+tap(360, 1060)  # Set passcode (settings pages.rs PASS_SET)
+until("Display's passcode pad", lambda: "trusted ui: passcode pad" in everything()[start:], 15)
+time.sleep(0.8)
+if px(2, 2) != ACCENT or px(45, 805) != PANEL:
+    fail(f"the passcode pad is not on screen ({px(2, 2):#x} at the band, {px(45, 805):#x} on a key)")
+enter("1357")
+time.sleep(0.6)
+enter("1357")
+until("the passcode is saved", lambda: "trusted ui: passcode set" in everything()[start:], 60)
+time.sleep(1)
+n = everything().count("screen off, locked")
+power()
+until("the power key turns the screen off and locks", lambda: everything().count("screen off, locked") > n, 15)
+time.sleep(0.5)
+power()
+until("the screen comes back locked", lambda: "trusted ui: locked" in everything()[start:], 15)
+time.sleep(1)
+if px(2, 2) != ACCENT or px(45, 805) != PANEL:
+    fail(f"the lock screen is not on screen ({px(2, 2):#x} at the band, {px(45, 805):#x} on a key)")
+mark = len(everything())
+tap(360, 400)
+time.sleep(1)
+if "settings:" in everything()[mark:] or "home:" in everything()[mark:]:
+    fail("a touch on the lock screen reached an app")
+enter("0000")
+until("a wrong passcode is counted", lambda: "trusted ui: wrong passcode" in everything()[start:], 60)
+if "trusted ui: unlocked" in everything()[start:]:
+    fail("a wrong passcode unlocked the phone")
+time.sleep(1)
+enter("1357")
+until("the passcode unlocks", lambda: "trusted ui: unlocked" in everything()[start:], 60)
+time.sleep(1)
+if px(2, 2) == ACCENT:
+    fail("the lock screen stayed after the passcode")
+print("AArch64 layer: the trusted UI is Display's: a passcode set on its pad, the power key locks, the lock screen "
+      "keeps its touches from the apps, a wrong passcode is refused and the right one unlocks: ok", file=sys.stderr)
 notes = sorted({l.strip() for l in everything().splitlines() if "unsupported AArch64 system call" in l})
 if notes:
     print("AArch64: note: " + "; ".join(notes), file=sys.stderr)
@@ -725,6 +832,37 @@ def aarch64_verified_boot(original):
             print(f"AArch64 layer: verified boot: {what}: ok ({line})", file=sys.stderr)
 
 
+MARKER = b"VIOLET-PLAINTEXT-MARKER-abi64-0123456789"
+DATA_FIRST = 28672  # services/storage/extent.rs QEMU_FIRST: /data's volume on a 16 MiB disk
+
+
+def encrypted_at_rest(disk):
+    """After the boot: abi64 wrote MARKER to /data and read it back, so the
+    volume held it; on the raw disk it must be nowhere (services/storage/
+    volume.rs: the filesystem is XTS-AES-256 under the key block). The
+    volume's header names the cipher and the key block follows it."""
+    raw = disk.read_bytes()
+    if MARKER in raw or MARKER[:16] in raw:
+        fail("the /data marker abi64 wrote is on the raw disk in the clear")
+    header = raw[DATA_FIRST * 512:DATA_FIRST * 512 + 512]
+    if not header.startswith(b"VioletOS data volume v1\n") or header[24:28] != (2).to_bytes(4, "little"):
+        fail(f"/data's volume header does not name the cipher: {header[:40]!r}")
+    if raw[(DATA_FIRST + 8) * 512:][:8] != b"VKB1\x01\0\0\0":
+        fail("no key block after /data's volume header")
+    if b"abi64" in raw[DATA_FIRST * 512:(DATA_FIRST + 4096) * 512]:
+        fail("a file name of /data is on the raw disk in the clear")
+    # The integrity record (violetfs/seal.rs) in the key block's sectors 2
+    # and 3: written at the first mount and at every commit since, to both
+    # copies (copy 0 first, so it is at most one ahead if QEMU stopped
+    # between the two).
+    records = [raw[(DATA_FIRST + 8 + k) * 512:][:512] for k in (2, 3)]
+    counts = [int.from_bytes(r[8:16], "little") for r in records if r.startswith(b"VANCHOR1")]
+    if len(counts) != 2 or max(counts) < 2 or counts[0] - counts[1] not in (0, 1) or (counts[0] == counts[1] and records[0] != records[1]):
+        fail(f"no integrity record for /data's metadata in both copies, or none written since the first: {[r[:16] for r in records]!r}")
+    print(f"AArch64 layer: /data is encrypted at rest (no file name or data of it on the raw disk, the key block after the header) "
+          f"and its metadata under an integrity record (written {max(counts)} times): ok", file=sys.stderr)
+
+
 def aarch64_layers():
     original = run.IMAGES["aarch64"]
     if not (original / "qemu64.json").exists():
@@ -762,6 +900,7 @@ def aarch64_layers():
         viewer.chmod(0o755)
         if run.main(str(viewer)) != 0:
             fail("the AArch64 system test failed (above)")
+        encrypted_at_rest(image / "stopwatch.disk")
     print("AArch64 system checked: verified boot (a changed kernel or root task and an old version refused), kernel, "
           "supervisor and services, /data, the Open Runtime with its policy and "
           "Sentinel, the 720 x 1600 screen, Home as a 64-bit program, a 64-bit program's signal handlers and posix_spawn, "

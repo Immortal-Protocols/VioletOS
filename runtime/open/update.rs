@@ -41,6 +41,7 @@ pub fn allowed(path: &str) -> bool {
 }
 
 fn storage(op: u32, value: u32, count: u32) -> Message {
+    super::data::settle();
     let r = Message::new(op, APPSTORE, value).with_arg(count).call(super::sys::SLOT_RUNTIME);
     if r.op != OK {
         return r;
@@ -65,6 +66,8 @@ fn write(fs: &mut Fs, chunk: &str, sector: u32, exact: Option<usize>) -> Result<
         return Err("bad piece size");
     }
     let n = data.len().div_ceil(512);
+    // The window is free of the background write-back's request first (data.rs).
+    super::data::settle();
     unsafe {
         core::ptr::copy_nonoverlapping(data.as_ptr(), WINDOW, data.len());
         core::ptr::write_bytes(WINDOW.add(data.len()), 0, n * 512 - data.len());
