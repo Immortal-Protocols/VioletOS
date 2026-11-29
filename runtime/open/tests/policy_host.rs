@@ -420,7 +420,7 @@ fn image_contents_ignore_what_was_written_over() {
 fn built_in_manifests_grant_what_the_apps_use() {
     let m = |text: &str| image(text);
     let settings = m(include_str!("../../../apps/open/settings/manifest.txt"));
-    assert_eq!(settings.caps, Cap::Net.bit() | Cap::WifiAdmin.bit() | Cap::System.bit() | Cap::AudioOut.bit());
+    assert_eq!(settings.caps, Cap::Net.bit() | Cap::WifiAdmin.bit() | Cap::System.bit() | Cap::AudioOut.bit() | Cap::Bluetooth.bit());
     assert_eq!(settings.shared, ["networks", "relay", "certificates"]);
     let home = m(include_str!("../../../apps/open/home/manifest.txt"));
     assert_eq!(home.caps, Cap::Net.bit() | Cap::System.bit());
