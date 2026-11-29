@@ -216,6 +216,42 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             }
             out
         }
+        // The watch words (platform/sel4/include/watch.h): where each thread
+        // stood when the last boot ended (a watchdog reset), or now ("live"),
+        // one line a slot that has notes: its notes, kind, argument, the time
+        // in ms and the message.
+        (Some("power"), Some("watch"), which) => {
+            use core::fmt::Write;
+            let first = if which == Some("live") { 160 } else { 140 };
+            let mut w = [0u32; 132];
+            for page in 0..11u32 {
+                let r = request_with(GET, POWER, POWER_SUSPEND | (first + page), 0);
+                if r.op != OK {
+                    return String::from("watch: none\n");
+                }
+                let mut words = [r.value, r.arg, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                for i in 0..8 {
+                    words[2 + i] = word(&r, i);
+                }
+                for (i, t) in r.tail.chunks_exact(4).enumerate() {
+                    words[10 + i] = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+                }
+                w[page as usize * 12..page as usize * 12 + 12].copy_from_slice(&words);
+            }
+            let mut out = String::new();
+            for slot in 0..32 {
+                let s = &w[slot * 4..slot * 4 + 4];
+                if s[0] == 0 && s[1] == 0 {
+                    continue;
+                }
+                let _ = write!(out, "watch{} {:02} n={} k={} a={:x} t={} d={:08x}\n", if first == 160 { "-live" } else { "" },
+                               slot, s[0], s[1] >> 24, s[1] & 0xff_ffff, s[2], s[3]);
+            }
+            if out.is_empty() {
+                out += "watch: empty\n";
+            }
+            out
+        }
         (Some("power"), Some("spm"), n) => {
             use core::fmt::Write;
             // One page, or the monitor's answers, the registers and the totals

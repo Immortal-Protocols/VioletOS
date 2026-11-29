@@ -238,9 +238,38 @@ static bool storage_serving(void) { return storage_ready && *storage_ready == ST
 // seL4_Call to Storage with `words` message registers (set by the caller),
 // or, while Storage does not serve yet, an empty answer (length 0) at once,
 // which every caller takes as a failure.
+// The watch words (platform/sel4/include/watch.h), AArch64 handset only:
+// the page at WATCH_PA (one frame of Radio's firmware window, watch_frame),
+// mapped here at WATCH_ROOT_VA (watch_root) and into every process
+// watch_map could map it into (watch_mask, by identity), which are started
+// with WATCH_MAGIC in x2. The supervisor's own notes are slot 0's.
+#if defined(VIOLET_MOTO) && VM_AARCH64
+#include "watch.h"
+static seL4_CPtr watch_frame;
+static volatile unsigned *watch_root;
+static unsigned watch_mask;
+static unsigned watch_ms(void) {
+  unsigned per_ms = vm_counter_frequency() / 1000;
+  return per_ms ? (unsigned)(vm_counter() / per_ms) : 0;
+}
+static void watch_self(unsigned kind, unsigned arg, unsigned detail) {
+  volatile unsigned *w = watch_root;
+  if (!w) return;
+  w[0] = w[0] + 1;
+  w[1] = kind << 24 | (arg & 0xffffffu);
+  w[2] = watch_ms();
+  w[3] = detail;
+}
+#else
+static void watch_self(unsigned kind, unsigned arg, unsigned detail) { (void)kind; (void)arg; (void)detail; }
+enum { WATCH_WAIT = 1, WATCH_SERVE = 2, WATCH_CALL = 3, WATCH_BACK = 4 };
+#endif
 static seL4_MessageInfo_t storage_call(unsigned words) {
   if (!storage_serving()) return seL4_MessageInfo_new(0, 0, 0, 0);
-  return seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0, 0, 0, words));
+  watch_self(WATCH_CALL, STORAGE, seL4_GetMR(0) << 24 | (seL4_GetMR(1) & 0xffff) << 8);
+  seL4_MessageInfo_t answer = seL4_Call(procs[STORAGE].ep, seL4_MessageInfo_new(0, 0, 0, words));
+  watch_self(WATCH_BACK, STORAGE, 0);
+  return answer;
 }
 static seL4_CPtr life, scratch_slot;
 static volatile unsigned *report;
@@ -576,6 +605,10 @@ static void start(unsigned id) {
     return;
   // r1 (x1): TK_LIVE if the process may sleep on the timekeeper (runtime/transport.c).
   seL4_UserContext regs = {.pc = BASE, .sp = stack_top(id), .VM_ARG0 = id, .VM_ARG1 = timekeeper_token(id)};
+#if defined(VIOLET_MOTO) && VM_AARCH64
+  // x2: WATCH_MAGIC if the watch page is mapped in this process (watch_map).
+  if (watch_mask >> id & 1) regs.VM_ARG2 = WATCH_MAGIC;
+#endif
   check(seL4_TCB_WriteRegisters(p->task.thread, 1, 0,
                                 sizeof(regs) / sizeof(seL4_Word), &regs));
   p->running = true;
@@ -2205,6 +2238,10 @@ static void wire(void) {
     map_device(0x42000000 + off, 0x09800000 + off, 20);
   for (unsigned off = 0; off < 0x200000; off += 0x100000)
     map_device_rights(0x43e00000 + off, 0x09400000 + off, 20, seL4_CanRead);
+#if VM_AARCH64
+  // The page before the handoff page: the watch words (watch_map).
+  watch_frame = WINDOW_COUNT >= 2 ? WINDOW_FIRST + WINDOW_COUNT - 2 : 0;
+#endif
   // The loader's handoff words sit in the last page of 0x43f00000-0x44000000,
   // read at 0x09ffffxx: the whole section on AArch32, its last page (the
   // last frame made) on AArch64, at the same address.
@@ -2264,6 +2301,11 @@ static void wire(void) {
 }
 static void dismantle(void) {
   timekeeper_stop();
+#if defined(VIOLET_MOTO) && VM_AARCH64
+  watch_root = 0; // its page goes with the revoke below
+  watch_mask = 0;
+  watch_frame = 0;
+#endif
   storage_ready = 0; // its page goes with the revoke below
 #ifdef VIOLET_MOTO
   touch_heartbeat = 0; // its page goes with the revoke below
@@ -2852,6 +2894,48 @@ static unsigned ota_request(bool apply, unsigned *why) {
   *why = 9;
   return ota_storage(0x4f544153, sectors, digest, 0) ? version : 0;
 }
+#if defined(VIOLET_MOTO) && VM_AARCH64
+// The watch page (watch.h) into this supervisor and every process of the
+// group, once wire() has made them all. A process it cannot be mapped into
+// (no page, the address taken) just gets no WATCH_MAGIC and writes nothing;
+// nothing here stops the boot.
+static void watch_map(void) {
+  watch_root = 0;
+  watch_mask = 0;
+  if (!watch_frame) return;
+  seL4_ARM_Page_GetAddress_t a = seL4_ARM_Page_GetAddress(watch_frame);
+  if (a.error || a.paddr != WATCH_PA) return;
+  for (unsigned id = 0; id < TOTAL; id++) {
+    if (boot->empty.end - next_slot < 64) return;
+    // 2 is the header's slot (no catalog has the stopwatch on the handset).
+    if (id == WATCH || (id && (!procs[id].package || !procs[id].task.pd))) continue;
+    seL4_CPtr copy = next_slot++;
+    if (seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH, seL4_CapInitThreadCNode, watch_frame, SEL4_DEPTH,
+                        seL4_AllRights))
+      continue;
+    // Uncached (no seL4_ARM_PageCacheable): every store is in DRAM when the
+    // watchdog resets the SoC. A process's table for WATCH_VA is its IPC
+    // buffer's; the supervisor's is made here.
+    seL4_Error e = id ? seL4_ARM_Page_Map(copy, procs[id].task.pd, WATCH_VA, seL4_AllRights, seL4_ARM_ExecuteNever)
+                      : seL4_ARM_Page_Map(copy, bootstrap.pd, WATCH_ROOT_VA, seL4_AllRights, seL4_ARM_ExecuteNever);
+    if (e) {
+      seL4_CNode_Delete(seL4_CapInitThreadCNode, copy, SEL4_DEPTH);
+      continue;
+    }
+    if (id)
+      watch_mask |= 1u << id;
+    else
+      watch_root = (volatile unsigned *)WATCH_ROOT_VA;
+  }
+  if (watch_root) {
+    volatile unsigned *h = watch_root + 4 * WATCH_HEADER;
+    h[0] = WATCH_MAGIC;
+    h[1] = generation;
+    h[2] = watch_ms();
+    h[3] = 0;
+  }
+}
+#endif
 void root_main(seL4_BootInfo *bi) {
   unsigned freq = vm_counter_frequency();
   ticks_per_ms = freq / 1000;
@@ -2863,6 +2947,9 @@ void root_main(seL4_BootInfo *bi) {
 #endif
   for (;;) {
     wire();
+#if defined(VIOLET_MOTO) && VM_AARCH64
+    watch_map();
+#endif
 #ifdef VIOLET_MOTO
     record_boot_stage(5);
     ((volatile unsigned *)0x09202000)[16] = *(volatile unsigned *)0x09fffff4;
@@ -2905,7 +2992,9 @@ void root_main(seL4_BootInfo *bi) {
       seL4_MessageInfo_t msg = IPC_RECV(life, &badge, root_reply);
 #else
       // Blocks until a message or the next health check when the timekeeper runs.
+      watch_self(WATCH_WAIT, 0, 0);
       seL4_MessageInfo_t msg = timekeeper_receive(life, &badge);
+      watch_self(WATCH_SERVE, (unsigned)badge, badge ? seL4_GetMR(0) << 24 | (seL4_GetMR(1) & 0xffff) << 8 | (seL4_GetMR(2) & 0xff) : 0);
       open_faulted = badge == 16 + OPEN_RT; // a fault message, not the stall check below
 #ifdef VIOLET_MOTO
       if (usb_trial_bytes && ticks64() >= usb_deadline) {

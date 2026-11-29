@@ -81,6 +81,8 @@ fn record(index: usize, word: u32) {
 }
 fn stage(value: u32) {
     record(10, value);
+    // The watch words (watch.h), slot 31: Radio's stage (0x200 | stage).
+    crate::protocol::watch(crate::protocol::WATCH_RADIO, crate::protocol::WATCH_STEP, 0x200 | (value & 0xff), value);
 }
 fn memory_request(op: u32) -> u32 {
     let response = Message::new(op, RADIO_MEMORY, 0).call(7);
@@ -1001,11 +1003,17 @@ fn scan_entry(scan: &passive_scan::Results, index: u32) -> Message {
 /// The WMT handshake, with Radio above every other thread while it runs:
 /// it polls a UART that loses bytes if Radio is preempted (transport.c, hold_cpu).
 fn wmt_enable(patch: &[u8], profile: u32, stage: fn(u32)) -> Result<(), u32> {
+    use crate::protocol::{watch, WATCH_RADIO, WATCH_STEP};
+    // The watch words (watch.h), slot 31: 0x100 the handshake, 0x101 the
+    // controller's start (bt.rs adds each HCI command), 0x102 done.
+    watch(WATCH_RADIO, WATCH_STEP, 0x100, profile);
     unsafe { crate::protocol::hold_cpu(1) };
     let result = wmt::enable(patch, profile, stage);
     if result.is_ok() {
+        watch(WATCH_RADIO, WATCH_STEP, 0x101, 0);
         bt::power_on();
     }
     unsafe { crate::protocol::hold_cpu(0) };
+    watch(WATCH_RADIO, WATCH_STEP, 0x102, result.err().unwrap_or(0));
     result
 }

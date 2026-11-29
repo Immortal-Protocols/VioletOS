@@ -66,6 +66,34 @@ extern "C" {
     /// Radio only: run above every other thread (1) or as before (0); see transport.c.
     pub fn hold_cpu(on: u32);
 }
+/// A note in the watch words (platform/sel4/include/watch.h): slot `slot`
+/// (31: Radio's steps), `kind` (WATCH_STEP is 8), an argument and a detail
+/// word. Kept across a SoC reset on the AArch64 handset, read after it with
+/// `power watch`; nothing elsewhere, and on a host.
+pub const WATCH_STEP: u32 = 8;
+pub const WATCH_RADIO: u32 = 31;
+#[cfg(target_os = "none")]
+pub fn watch(slot: u32, kind: u32, arg: u32, detail: u32) {
+    extern "C" {
+        fn watch_slot(slot: u32, kind: u32, arg: u32, detail: u32);
+    }
+    unsafe { watch_slot(slot, kind, arg, detail) }
+}
+#[cfg(not(target_os = "none"))]
+pub fn watch(_slot: u32, _kind: u32, _arg: u32, _detail: u32) {}
+/// Whether the supervisor mapped the watch page into this process (at
+/// 0x3ff000; transport.c `watch_on`).
+#[cfg(target_os = "none")]
+pub fn watch_mapped() -> bool {
+    extern "C" {
+        static watch_on: u32;
+    }
+    unsafe { core::ptr::addr_of!(watch_on).read_volatile() == 0x4843_5457 }
+}
+#[cfg(not(target_os = "none"))]
+pub fn watch_mapped() -> bool {
+    false
+}
 pub const SERVER: u32 = 1;
 pub const LAUNCHER: u32 = 1;
 pub const WATCH: u32 = 2;

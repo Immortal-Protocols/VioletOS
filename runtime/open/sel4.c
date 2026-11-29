@@ -2,6 +2,7 @@
 // Every call returns the seL4 error code (0 on success) unless noted.
 #include "tasks.h"
 #include "mcs.h"
+#include "watch.h"
 
 int open_retype(unsigned untyped, unsigned type, unsigned bits, unsigned root, unsigned slot) {
   return seL4_Untyped_Retype(untyped, type, bits, root, 0, 0, slot, 1);
@@ -179,8 +180,12 @@ int open_tcb_resume(unsigned tcb) { return seL4_TCB_Resume(tcb); }
 // and up to 16 message registers.
 unsigned open_receive(unsigned ep, int block, unsigned *badge, unsigned *mrs) {
   seL4_Word b = 0;
+  if (block) watch_note(WATCH_WAIT, ep, 0);
   seL4_MessageInfo_t info = block ? IPC_RECV(ep, &b, REPLY_SLOT) : IPC_NBRECV(ep, &b, REPLY_SLOT);
   unsigned length = seL4_MessageInfo_get_length(info);
+  // The watch words (watch.h): a fault's label, or a message's first word.
+  watch_note(length || seL4_MessageInfo_get_label(info) || block ? WATCH_SERVE : WATCH_POLL, (unsigned)b,
+             (unsigned)seL4_MessageInfo_get_label(info) << 24 | (length ? (unsigned)seL4_GetMR(0) & 0xffffff : 0));
   for (unsigned i = 0; i < length && i < 16; i++) mrs[i] = seL4_GetMR(i);
   *badge = b;
   return (seL4_MessageInfo_get_label(info) << 16) | length;
@@ -201,8 +206,12 @@ void open_yield(void) { seL4_Yield(); }
    move whole words (the 32-bit forms above would cut them). */
 unsigned open_receive64(unsigned ep, int block, seL4_Word *badge, seL4_Word *mrs) {
   seL4_Word b = 0;
+  if (block) watch_note(WATCH_WAIT, ep, 0);
   seL4_MessageInfo_t info = block ? IPC_RECV(ep, &b, REPLY_SLOT) : IPC_NBRECV(ep, &b, REPLY_SLOT);
   unsigned length = seL4_MessageInfo_get_length(info);
+  // The watch words (watch.h): a fault's label, or a message's first word.
+  watch_note(length || seL4_MessageInfo_get_label(info) || block ? WATCH_SERVE : WATCH_POLL, (unsigned)b,
+             (unsigned)seL4_MessageInfo_get_label(info) << 24 | (length ? (unsigned)seL4_GetMR(0) & 0xffffff : 0));
   for (unsigned i = 0; i < length && i < 16; i++) mrs[i] = seL4_GetMR(i);
   *badge = b;
   return (seL4_MessageInfo_get_label(info) << 16) | length;

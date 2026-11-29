@@ -88,6 +88,10 @@ static void tk_program(unsigned ticks) { vm_ptimer_program(ticks); }
 static void tk_main(void) {
   for (;;) {
     seL4_Word badge = tk_wait(tk_ntfn);
+#if defined(VIOLET_MOTO) && VM_AARCH64
+    // Its passes, in the watch words' header (supervisor.c watch_map).
+    if (watch_root) watch_root[4 * WATCH_HEADER + 3]++;
+#endif
     unsigned long long now = tk_now(), next = 0;
     unsigned fire = tk_scan(&tk, now, badge & ((1u << TK_CLIENTS) - 1), &next);
     for (unsigned i = 0; fire; i++, fire >>= 1)

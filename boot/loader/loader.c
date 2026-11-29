@@ -472,12 +472,18 @@ void prepare(const void *dt)
     // phone's DRAM keeps them through the watchdog's reset: measured).
     uint32_t crumbs[32];
     for (unsigned i = 0; i < 32; i++) crumbs[i] = ((volatile uint32_t *)0x43fffa00)[i];
+    // And the watch words (platform/sel4/include/watch.h, 128 at
+    // 0x43ffe000): where every thread stood when the last boot ended. They
+    // become the previous boot's (at +0x200) and the live ones start empty.
+    uint32_t watch[128];
+    for (unsigned i = 0; i < 128; i++) watch[i] = ((volatile uint32_t *)0x43ffe000)[i];
 #endif
     stage_ram((void *)0x43e00000, 0, 0x200000);
     stage_ram((void *)0x43e00000, (const void *)radio_firmware, length);
 #ifdef __aarch64__
     // (Not if the firmware reaches that far.)
     for (unsigned i = 0; length <= 0x1ffa00 && i < 32; i++) ((volatile uint32_t *)0x43fffa00)[i] = crumbs[i];
+    for (unsigned i = 0; length <= 0x1fe000 && i < 128; i++) ((volatile uint32_t *)0x43ffe200)[i] = watch[i];
 #endif
     devinfo_handoff(dt);
     i2c_handoff(dt);

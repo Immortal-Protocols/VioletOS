@@ -2,6 +2,7 @@
 #include "tasks.h"
 #include "spi.h"
 #include "mcs.h"
+#include "watch.h"
 
 enum { STATUS, SAMPLE, STATUS_BYTES = 40 };
 static seL4_MessageInfo_t message(unsigned words) {
@@ -50,7 +51,9 @@ void touch_task(void) {
 #endif
     for (;;) {
         seL4_Word badge = 0;
+        watch_note(WATCH_WAIT, TOUCH_EP, 0);
         IPC_RECV(TOUCH_EP, &badge, REPLY_SLOT);
+        watch_note(WATCH_SERVE, (unsigned)badge, seL4_GetMR(0) << 24);
         watchdog_progress();
         if (irq && (badge & IRQ_BADGE)) {
             bool pushed = false;

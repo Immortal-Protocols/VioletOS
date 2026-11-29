@@ -223,7 +223,7 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // Power off (power.rs): from the app on screen, never past the lock screen.
         ("power", Some("off")) => FRONT | NOT_LOCKED,
         // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.
-        ("power", Some("dvfs" | "hw" | "spm" | "suspend" | "spm-firmware" | "spm-start" | "spm-park" | "spm-mcdi")) => SYSTEM | USB,
+        ("power", Some("dvfs" | "hw" | "spm" | "watch" | "suspend" | "spm-firmware" | "spm-start" | "spm-park" | "spm-mcdi")) => SYSTEM | USB,
         // Anyone may ask whether a passcode is set; only Settings in front changes it.
         ("passcode", None) => return Ok(()),
         ("passcode", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },

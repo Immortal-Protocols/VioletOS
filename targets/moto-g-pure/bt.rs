@@ -175,6 +175,8 @@ fn command(opcode: u16, params: &[u8], out: &mut [u8; 64]) -> Result<usize, u32>
     let code = opcode.to_le_bytes();
     p[..4].copy_from_slice(&[1, code[0], code[1], params.len() as u8]);
     p[4..4 + params.len()].copy_from_slice(params);
+    // The watch words (watch.h), slot 31: the command Radio waits for.
+    crate::protocol::watch(crate::protocol::WATCH_RADIO, crate::protocol::WATCH_STEP, 0x1_0000 | u32::from(opcode), 0);
     wmt::send_bt(&p[..4 + params.len()])?;
     wait_complete(opcode, 2000, out)
 }
