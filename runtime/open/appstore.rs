@@ -26,9 +26,11 @@
 //! nothing is run that was not installed by this system under this
 //! generation. A directory an earlier build wrote (no tag) is taken once if
 //! it is newer than the record, or if the record has no generation yet (the
-//! first boot of this build), and sealed at once. Not covered: putting back
-//! the whole disk with /data's record, or erasing that record
-//! (docs/encryption-at-rest.md, "Integrity").
+//! first boot of this build), and sealed at once. The hash table and a new
+//! program never go over a program the current directory names, so a cut
+//! before the new directory is durable leaves the apps as they were. Not
+//! covered: putting back an older /data record from a saved image of the
+//! disk with the app store of then (docs/encryption-at-rest.md, "Integrity").
 //!
 //! A package is an entry whose data is "VGZ1", the gzip length and the gzip of
 //! a cpio archive (Python: /bin/python3 and /lib). It is unpacked into /bin
@@ -381,8 +383,12 @@ impl Store {
         let target = 1 - self.copy;
         let table = hashes(&entries);
         let sectors = (table.len() as u32).div_ceil(512).max(1);
-        // Not over the current table: the older directory keeps it until this one is durable.
-        let Some(first) = self.place(&entries, &[self.table], sectors) else { return false };
+        // Not over the current table or any program the current directory
+        // names (one this replaces or removes included): that directory is
+        // the one in effect until this one is durable.
+        let mut other: Vec<(u32, u32)> = self.entries.iter().map(|e| (e.first, e.len.div_ceil(512))).collect();
+        other.push(self.table);
+        let Some(first) = self.place(&entries, &other, sectors) else { return false };
         let mut raw = encode(generation, &entries, (first, table.len() as u32));
         let d = digest(&raw, &table);
         let Some(tag) = m.seal(generation, &d) else { return false };

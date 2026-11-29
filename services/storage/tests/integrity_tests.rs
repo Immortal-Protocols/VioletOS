@@ -26,6 +26,20 @@ fn anchor(img: &[u8]) -> &[u8] {
 fn opens(img: &[u8]) -> Result<Client, String> {
     Client::open(&TestDisk::from_image(img.to_vec()))
 }
+/// Sector `k` (0 or 1) of the record: one copy.
+fn copy_at(k: usize) -> usize {
+    (OLD + 10 + k) * 512
+}
+/// The directory and pointer blocks of the volume in `img` (what the tag
+/// covers past the inode table), as a mount of it finds them.
+fn meta_blocks(img: &[u8]) -> Vec<u32> {
+    let mut c = opens(img).unwrap();
+    let fs = c.v.fs();
+    let hw = fs.anchor().unwrap().hw;
+    let mut seen = Vec::new();
+    fs.audit_seen(hw, &mut |b| seen.push(b)).unwrap();
+    seen
+}
 
 /// Two states of one volume: a folder, a file large enough for a pointer
 /// block, a small file; then all of them changed, one removed, one added.
@@ -79,7 +93,10 @@ fn refused_or_newest(img: &[u8], b: u32) -> bool {
 fn every_metadata_block_put_back_from_an_older_state_is_refused() {
     let (old, new, (state, data_start, blocks)) = two_states();
     assert_eq!(opens(&new).unwrap().read("grants"), Ok(b"camera=yes".to_vec()));
-    let (mut refused, mut fixed, mut taken) = (0, 0, 0);
+    // The directory and pointer blocks of the newer state, among the data blocks.
+    let meta = meta_blocks(&new);
+    assert!(meta.iter().any(|&b| b >= data_start), "{meta:?}");
+    let (mut refused, mut fixed, mut taken, mut meta_refused) = (0, 0, 0, 0);
     for b in 0..blocks {
         if block(&old, b) == block(&new, b) {
             continue;
@@ -104,6 +121,18 @@ fn every_metadata_block_put_back_from_an_older_state_is_refused() {
         } else if b < state {
             // A journal slot: not replayed unless the record names it as it is.
             assert!(!refused_or_newest(&img, b), "slot {b}");
+        } else if meta.contains(&b) {
+            // A directory or pointer block: refused (an older block that was
+            // file data then fails its checksum before the tag is reached:
+            // refused all the same), or put right by the replay.
+            match opens(&img) {
+                Err(e) => {
+                    assert!(e == "DATA INTEGRITY" || e == "DATA MOUNT", "block {b}: {e}");
+                    refused += 1;
+                    meta_refused += 1;
+                }
+                Ok(_) => assert!(!refused_or_newest(&img, b), "block {b}"),
+            }
         } else {
             match opens(&img) {
                 // A directory or pointer block (an older block that was
@@ -122,7 +151,92 @@ fn every_metadata_block_put_back_from_an_older_state_is_refused() {
             }
         }
     }
-    assert!(refused >= 1 && taken > 0, "{fixed} fixed-region, {refused} refused, {taken} data blocks taken");
+    assert!(refused >= 1 && taken > 0 && meta_refused >= 1, "{fixed} fixed-region, {refused} refused ({meta_refused} directory or pointer blocks), {taken} data blocks taken");
+}
+
+#[test]
+fn one_damaged_record_copy_lets_no_older_metadata_in() {
+    let (old, new, (state, data_start, blocks)) = two_states();
+    // Both copies are the same record: there is no older one to fall back to.
+    assert_eq!(new[copy_at(0)..copy_at(0) + 512], new[copy_at(1)..copy_at(1) + 512]);
+    let meta = meta_blocks(&new);
+    let (mut refused, mut checked) = (0, 0);
+    for b in (0..blocks).filter(|&b| b >= state && (b < data_start || meta.contains(&b))) {
+        if block(&old, b) == block(&new, b) {
+            continue;
+        }
+        checked += 1;
+        for k in 0..2 {
+            let mut img = new.clone();
+            put_block(&mut img, b, block(&old, b));
+            img[copy_at(k)..copy_at(k) + 512].fill(0x5a);
+            match opens(&img) {
+                Err(e) => {
+                    assert!(e == "DATA INTEGRITY" || e == "DATA MOUNT", "block {b}, copy {k}: {e}");
+                    refused += 1;
+                }
+                Ok(_) => assert!(!refused_or_newest(&img, b), "block {b}, copy {k}"),
+            }
+            // And with the older journal record too.
+            put_block(&mut img, 2, block(&old, 2));
+            assert!(opens(&img).is_err(), "block {b}, copy {k}, with the older journal record");
+        }
+    }
+    // The others are named by the last journal record: its replay puts them right.
+    assert!(checked > 4 && refused >= 2, "{checked} blocks, {refused} refused");
+}
+
+#[test]
+fn a_commit_cut_in_the_record_rolls_back_and_lets_nothing_else_in() {
+    let dev = disk(256);
+    let mut c = Client::open(&dev).unwrap();
+    c.mkdir("app").unwrap();
+    c.put("app/big", &bytes(1, 70_000)).unwrap();
+    c.put("grants", b"camera=no").unwrap();
+    c.commit().unwrap();
+    drop(c);
+    let w = dev.image();
+    let mut c = Client::open(&dev).unwrap();
+    c.put("grants", b"camera=yes").unwrap();
+    c.put("app/big", &bytes(2, 30_000)).unwrap();
+    c.put("app/new", b"added").unwrap();
+    c.commit().unwrap();
+    let (state, data_start, blocks) = c.v.fs().layout();
+    drop(c);
+    let x = dev.image();
+    // One commit more (a mount's own: the epoch).
+    let mut c = Client::open(&dev).unwrap();
+    assert_eq!(c.v.fs().commits, 1);
+    drop(c);
+    let y = dev.image();
+    // Cut while copy 0 of its record was written: its journal record (and
+    // slots) are durable, nothing went home, copy 0 does not verify.
+    let mut z = x.clone();
+    for b in 2..state {
+        put_block(&mut z, b, block(&y, b));
+    }
+    assert_ne!(block(&z, 2), block(&x, 2));
+    z[copy_at(0)..copy_at(0) + 512].fill(0x5a);
+    let mut c = opens(&z).expect("the cut commit is rolled back");
+    assert_eq!(c.read("grants"), Ok(b"camera=yes".to_vec()));
+    assert_eq!(c.v.fs().seal.event, SealEvent::Checked);
+    c.fsck();
+    drop(c);
+    // With any metadata block put back from the state before: refused,
+    // never taken as what that journal record committed.
+    let meta = meta_blocks(&x);
+    let mut refused = 0;
+    for b in state..blocks {
+        if block(&w, b) == block(&x, b) || b >= data_start && !meta.contains(&b) {
+            continue;
+        }
+        let mut t = z.clone();
+        put_block(&mut t, b, block(&w, b));
+        let e = opens(&t).err().unwrap_or_else(|| panic!("block {b} taken"));
+        assert!(e == "DATA INTEGRITY" || e == "DATA MOUNT", "block {b}: {e}");
+        refused += 1;
+    }
+    assert!(refused > 3, "{refused}");
 }
 
 #[test]
@@ -142,28 +256,53 @@ fn a_rolled_back_volume_is_refused_unless_its_record_goes_back_with_it() {
 }
 
 #[test]
-fn an_erased_record_takes_the_metadata_as_it_is() {
-    // The other limit seal.rs states: no record is a first mount.
-    let (old, new, (state, data_start, _)) = two_states();
+fn an_erased_record_is_refused_once_the_volume_had_one() {
+    let (old, new, (state, _, _)) = two_states();
     // The state block put back, with the older journal record (so nothing
     // is replayed over it): refused.
     let mut img = new.clone();
     put_block(&mut img, state, block(&old, state));
     put_block(&mut img, 2, block(&old, 2));
     assert_eq!(opens(&img).err().as_deref(), Some("DATA INTEGRITY"));
-    let _ = data_start;
-    img[(OLD + 10) * 512..(OLD + 12) * 512].fill(0);
-    let mut c = opens(&img).unwrap();
-    assert_eq!(c.v.fs().seal.event, SealEvent::First);
+    // And with the record erased too: the state block says the volume had
+    // one (its mark, seal.rs), so it is not taken as a first mount.
+    img[copy_at(0)..copy_at(0) + 1024].fill(0);
+    assert_eq!(opens(&img).err().as_deref(), Some("DATA INTEGRITY"));
+    // Nor the newest metadata as it is.
+    let mut img = new.clone();
+    img[copy_at(0)..copy_at(0) + 1024].fill(0);
+    assert_eq!(opens(&img).err().as_deref(), Some("DATA INTEGRITY"));
+    // One copy blank, the other noise: the same.
+    img[copy_at(1)..copy_at(1) + 512].fill(0x5a);
+    assert_eq!(opens(&img).err().as_deref(), Some("DATA INTEGRITY"));
     // A record that is damaged rather than blank is refused.
     let mut img = new.clone();
-    img[(OLD + 10) * 512 + 40] ^= 1;
-    img[(OLD + 11) * 512 + 40] ^= 1;
+    img[copy_at(0) + 40] ^= 1;
+    img[copy_at(1) + 40] ^= 1;
     assert_eq!(opens(&img).err().as_deref(), Some("DATA INTEGRITY"));
-    // One copy damaged: the other is the record.
-    let mut img = new.clone();
-    img[(OLD + 10) * 512 + 40] ^= 1;
-    assert!(opens(&img).is_ok());
+    // One copy damaged or erased: the other is the same record.
+    for k in 0..2 {
+        for fill in [None, Some(0u8)] {
+            let mut img = new.clone();
+            match fill {
+                None => img[copy_at(k) + 40] ^= 1,
+                Some(v) => img[copy_at(k)..copy_at(k) + 512].fill(v),
+            }
+            let mut c = opens(&img).unwrap_or_else(|e| panic!("copy {k}: {e}"));
+            assert_eq!(c.v.fs().seal.event, SealEvent::Checked);
+            assert_eq!(c.read("grants"), Ok(b"camera=yes".to_vec()));
+        }
+    }
+    // One copy older, as the first build with integrity left them (it wrote
+    // over the older copy only): the newer is the record, in either copy.
+    for k in 0..2 {
+        let mut img = new.clone();
+        img[copy_at(k)..copy_at(k) + 512].copy_from_slice(&old[copy_at(k)..copy_at(k) + 512]);
+        let mut c = opens(&img).unwrap_or_else(|e| panic!("older copy {k}: {e}"));
+        assert_eq!(c.v.fs().seal.event, SealEvent::Checked);
+        assert_eq!(c.read("grants"), Ok(b"camera=yes".to_vec()));
+        drop(c);
+    }
 }
 
 /// The volume as a build without integrity sees it: the same cipher, no `mac`.

@@ -95,6 +95,10 @@ const S_ORPHAN: usize = 12;
 const S_CURSOR: usize = 16;
 const S_ICURSOR: usize = 20;
 const S_GEN: usize = 24;
+/// SEALED_MARK once this volume has had an integrity record (seal.rs); an
+/// earlier build leaves the word as it is.
+const S_SEALED: usize = 28;
+const SEALED_MARK: u32 = u32::from_le_bytes(*b"VSL1");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -534,6 +538,11 @@ impl<D: BlockDev> Fs<D> {
             bad!(self);
         }
         self.mounted = true;
+        // The mark goes in with the next commit (seal.rs: a record erased
+        // after it is refused).
+        if self.seal.on && self.st(S_SEALED)? != SEALED_MARK {
+            self.st_set(S_SEALED, SEALED_MARK)?;
+        }
         let orphan = self.st(S_ORPHAN)?;
         if orphan != 0 {
             self.reap(orphan)?;

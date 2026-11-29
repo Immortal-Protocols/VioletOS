@@ -288,3 +288,132 @@ fn data_metadata_put_back_from_an_earlier_boot_keeps_the_phone_locked() {
     }
     assert!(refused >= 2, "{refused}");
 }
+
+/// The app extent as `Io`, but writes from the `fail`th on fail (a cut, or
+/// the card refusing them), and with `quiet` Storage hears no APPS_CHECK
+/// (the answer lost, or the power cut before it was asked).
+struct Cut {
+    writes: usize,
+    fail: usize,
+    quiet: bool,
+}
+impl Cut {
+    fn new(fail: usize, quiet: bool) -> Cut {
+        Cut { writes: 0, fail, quiet }
+    }
+}
+impl Medium for Cut {
+    fn sectors(&mut self) -> u32 {
+        Io.sectors()
+    }
+    fn read(&mut self, first: u32, count: u32, out: &mut Vec<u8>) -> bool {
+        Io.read(first, count, out)
+    }
+    fn write(&mut self, first: u32, data: &[u8]) -> bool {
+        self.writes += 1;
+        self.writes <= self.fail && Io.write(first, data)
+    }
+    fn flush(&mut self) -> bool {
+        Io.flush()
+    }
+    fn seal(&mut self, generation: u32, digest: &[u8; 32]) -> Option<[u8; 32]> {
+        Io.seal(generation, digest)
+    }
+    fn check(&mut self, generation: u32, digest: &[u8; 32], tag: Option<&[u8; 32]>) -> Option<(u64, u32, bool)> {
+        if self.quiet {
+            return None;
+        }
+        Io.check(generation, digest, tag)
+    }
+}
+
+#[test]
+fn an_update_cut_before_its_directory_keeps_the_version_before() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    install(&mut w, &mut store, "keep", &program("keep"));
+    install(&mut w, &mut store, "notes", &program("notes v1"));
+    // An update writes the program, then the hash table, then the directory:
+    // the third write fails. The table must not have gone over v1.
+    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = program("notes v2");
+    assert_eq!(store.install(&mut w.rt.fs, &mut Cut::new(2, false), "notes", "notes", 7).err(), Some("directory write failed"));
+    // A removal writes the table, then the directory.
+    assert_eq!(store.remove(&mut w.rt.fs, &mut Cut::new(1, false), "keep").err(), Some("directory write failed"));
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 20);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("installed apps: directory generation 2 checked"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), Some(program("notes v1")), "{}", w.log());
+    assert_eq!(app(&w, "keep"), Some(program("keep")));
+}
+
+#[test]
+fn a_directory_written_but_not_yet_checked_is_taken_at_the_next_start() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    install(&mut w, &mut store, "notes", &program("notes v1"));
+    let disk = crate::storage::disk().unwrap();
+    let older = sectors(&disk, APPS, APP_SECTORS);
+    // The update's directory is durable; the power goes before Storage is told.
+    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = program("notes v2");
+    store.install(&mut w.rt.fs, &mut Cut::new(usize::MAX, true), "notes", "notes", 7).unwrap();
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 21);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("installed apps: directory generation 2 checked"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), Some(program("notes v2")));
+    // The record moved up: the directory of before is refused from now on.
+    let (image, kept, disk) = off(w);
+    put(&disk, APPS, &older);
+    let mut w = on(&image, &kept, 22);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("put back from an older state (generation 1, the record has 2)"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), None);
+}
+
+#[test]
+fn a_directory_whose_tag_does_not_verify_is_refused() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    install(&mut w, &mut store, "notes", &program("notes"));
+    // The first install went to copy 1. Its title changed, the CRC made
+    // right, as someone who could write the plaintext would: the tag is
+    // Storage's, under a key that never leaves it.
+    let mut raw = Vec::new();
+    assert!(Io.read(4, 4, &mut raw));
+    assert_eq!(&raw[32..37], b"notes");
+    raw[56] = b'N';
+    let crc = appstore::crc32(&raw[16..2048]);
+    raw[12..16].copy_from_slice(&crc.to_le_bytes());
+    assert!(Io.write(4, &raw) && Io.flush());
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 23);
+    let store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("installed apps: the directory was changed outside VioletOS (generation 1, the record has 1); no app is loaded"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), None);
+    assert!(store.entries.is_empty());
+}
+
+#[test]
+fn one_damaged_record_copy_does_not_let_the_app_store_go_back() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    install(&mut w, &mut store, "notes", &program("notes 1.0, with the bug"));
+    let disk = crate::storage::disk().unwrap();
+    let older = sectors(&disk, APPS, APP_SECTORS);
+    install(&mut w, &mut store, "notes", &program("notes 1.1, fixed"));
+    let (image, kept, disk) = off(w);
+    let newer = disk.image();
+    // The record's two copies are one record: no older one is left.
+    assert_eq!(sectors(&disk, RECORD, 1), sectors(&disk, RECORD + 1, 1));
+    for k in 0..2 {
+        let d = TestDisk::from_image(newer.clone());
+        put(&d, APPS, &older);
+        put(&d, RECORD + k, &[0x5a; 512]);
+        let mut w = on(&image, &Persisted { disk: Some(d), ..kept.clone() }, 24 + k as u64);
+        assert_eq!(crate::storage::seal_event(), Some(SealEvent::Checked));
+        Store::load(&mut w.rt.fs, &mut Io);
+        assert_eq!(w.logged("put back from an older state (generation 1, the record has 2)"), 1, "copy {k}: {}", w.log());
+        assert_eq!(app(&w, "notes"), None);
+    }
+}

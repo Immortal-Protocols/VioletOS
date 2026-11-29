@@ -49,12 +49,13 @@ What it says (JEDEC JESD84-B51 field meanings):
 
 | Someone who can write the eMMC can | Stopped? |
 |---|---|
-| change or put back any of `/data`'s metadata blocks (names, sizes, modes, owners, quotas, block maps) | Yes: `DATA INTEGRITY` (with a passcode; without one the volume key, and so the integrity key, comes from the disk) |
+| change or put back any of `/data`'s metadata blocks (names, sizes, modes, owners, quotas, block maps), with one copy of the record damaged or not | Yes: `DATA INTEGRITY` (with a passcode; without one the volume key, and so the integrity key, comes from the disk) |
 | put back the installed apps' directory or a program, or change a program | Yes: refused before it reaches `/apps` |
-| put back the app store from before an update, keeping `/data` as it is | Yes |
+| put back the app store from before an update, keeping `/data` as it is, with one copy of the record damaged or not | Yes: both copies hold the newest generation |
+| erase the record | Yes, once the volume has had one: its state block's mark says so |
 | put back a block of a file in `/data` | No: file data is not covered |
 | put back the whole disk (or `/data`, the app store and the record together) | No: needs RPMB |
-| erase the record | No: the next start takes what it finds and makes a record |
+| put back an older record from a saved image of the disk, with the newest journal record over metadata or an app store of their choosing; or erase the record and put back a state block from before this build first ran | No: needs RPMB |
 | put back the key block (an older passcode, the attempt count at zero) | No: needs RPMB |
 | read `/data` with no passcode set | No: needs a hardware-bound key |
 

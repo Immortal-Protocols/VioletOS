@@ -21,9 +21,13 @@
 //! (`side_read`, crypt's ANCHOR_SECTOR): a counter that every write raises,
 //! the journal sequence number of the last committed transaction and the tag
 //! after it, and the app store's directory generation (Storage's mount.rs
-//! keeps it here, so the app store and /data cannot be put back apart). Each
-//! write goes over the older copy and is flushed; the copy with the higher
-//! counter that verifies is the record. A transaction is committed when the
+//! keeps it here, so the app store and /data cannot be put back apart).
+//! Every write goes to both copies, copy 0 first, each flushed, so at rest
+//! the two are the same record and no older one is left on the disk to fall
+//! back to. The copy with the higher counter that verifies is the record;
+//! one that does not verify (a write cut short) leaves the other, which is
+//! the newest record or, if the cut was in copy 0, the one before the
+//! commit that was cut. A transaction is committed when the
 //! record naming its sequence number is durable: the journal record is
 //! written and flushed first, then the integrity record (the commit point),
 //! then the blocks are copied home. `mount`, with the record `A` and the
@@ -41,23 +45,33 @@
 //!     committed since. Its state is taken and the record made again
 //!     (`SealEvent::Reanchored`, logged). Only something that ran with the
 //!     volume key writes such a record: putting back old sectors cannot make
-//!     one newer than the last that was written.
+//!     one newer than the last that was written. When one copy did not
+//!     verify, the other may be the record before a commit that was cut in
+//!     copy 0, whose journal record is the next one: then R must be at
+//!     least two newer, so the one cut commit cannot be used to have other
+//!     metadata taken.
 //!   - Anything else: `Error::Integrity`. What may have been written
 //!     before the tag was compared is only what any mount writes: the
 //!     replay of the journal record (the bytes its transaction committed)
 //!     or the zeroing of one that never committed.
 //! No record at all (both copies blank, or one blank and one torn: the cut
 //! of the very first write) is a volume that never had one: its metadata is
-//! taken as it is and a record made (`SealEvent::First`).
+//! taken as it is and a record made (`SealEvent::First`), unless its state
+//! block carries the mark (`S_SEALED`) that the first transaction after a
+//! record puts there: the record of such a volume was erased, and it is
+//! refused. The mark is metadata (in the tag), and an earlier build keeps it
+//! (it changes the state block's fields in place); `format` makes a state
+//! block without it.
 //!
 //! What this does not stop, without a counter the disk cannot roll back
 //! (docs/hardware-root-of-trust.md): someone who puts back an older copy of
-//! the whole volume together with its record; someone who erases the record
-//! (both copies), so that the next mount takes the metadata it finds; and,
-//! with an older copy of the record, someone who also writes the newest
+//! the whole volume together with its record; someone with an older copy of
+//! the record (a saved image of the disk) who also writes the newest
 //! journal record back over metadata of their choosing (the "newer" case
-//! above). File data is not covered: a data block can be put back from an
-//! older state of the same block (XTS only stops it being moved).
+//! above); someone who erases the record and puts back a state block from
+//! before this build first ran (also from a saved image). File data is not
+//! covered: a data block can be put back from an older state of the same
+//! block (XTS only stops it being moved).
 use super::*;
 use crate::blockdev::{MAC_ANCHOR, MAC_TERM};
 
@@ -103,14 +117,12 @@ pub struct Seal {
     tag: [u8; 32],
     delta: [u8; 32],
     pub anchor: Anchor,
-    /// The copy that holds `anchor` (the next write goes to the other).
-    copy: u64,
     pub event: SealEvent,
 }
 
 impl Seal {
     pub const fn new() -> Self {
-        Seal { on: false, hw: 0, tag: [0; 32], delta: [0; 32], anchor: Anchor { count: 0, seq: 0, tag: [0; 32], apps_gen: 0, apps_on: false, hw: 0 }, copy: 1, event: SealEvent::Off }
+        Seal { on: false, hw: 0, tag: [0; 32], delta: [0; 32], anchor: Anchor { count: 0, seq: 0, tag: [0; 32], apps_gen: 0, apps_on: false, hw: 0 }, event: SealEvent::Off }
     }
     pub(super) fn reset(&mut self) {
         self.on = false;
@@ -213,16 +225,18 @@ impl<D: BlockDev> Fs<D> {
         Ok(tag)
     }
 
-    /// Write the record over the older copy and flush.
+    /// Write the record to copy 0 and flush (the commit point), then to
+    /// copy 1 and flush: no older record stays on the disk.
     fn anchor_write(&mut self, a: Anchor) -> Result<(), Error> {
         if a.encode(&self.dev, &mut self.tmp[..SECTOR_BYTES]).is_none() {
             return Err(Error::Io);
         }
-        let to = 1 - self.seal.copy;
-        self.dev.side_write(to, &self.tmp[..SECTOR_BYTES]).map_err(|_| Error::Io)?;
-        self.dflush()?;
-        self.seal.copy = to;
-        self.seal.anchor = a;
+        for to in 0..2 {
+            self.dev.side_write(to, &self.tmp[..SECTOR_BYTES]).map_err(|_| Error::Io)?;
+            self.dflush()?;
+            // Durable in copy 0: the record from here on, whatever happens to copy 1.
+            self.seal.anchor = a;
+        }
         Ok(())
     }
 
@@ -261,14 +275,20 @@ impl<D: BlockDev> Fs<D> {
     /// after, since a replay that follows writes blocks home.
     /// `hw`: inode table blocks to cover (the record's mark).
     fn audit(&mut self, hw: u32) -> Result<[u8; 32], Error> {
-        let r = self.audit_inner(hw);
+        self.audit_seen(hw, &mut |_| {})
+    }
+    /// `audit`, naming each directory and pointer block it covers to `seen`
+    /// (the host tests' map of the metadata). No transaction may be running.
+    #[allow(dead_code)]
+    pub fn audit_seen(&mut self, hw: u32, seen: &mut dyn FnMut(u32)) -> Result<[u8; 32], Error> {
+        let r = self.audit_inner(hw, seen);
         for b in &mut self.cache {
             b.blk = 0;
             b.dirty = false;
         }
         r
     }
-    fn audit_inner(&mut self, hw: u32) -> Result<[u8; 32], Error> {
+    fn audit_inner(&mut self, hw: u32, seen: &mut dyn FnMut(u32)) -> Result<[u8; 32], Error> {
         let g = self.g;
         let mut tag = [0u8; 32];
         for blk in 0..2 {
@@ -289,21 +309,22 @@ impl<D: BlockDev> Fs<D> {
             let dir = n.is_dir();
             for k in 0..12 {
                 if dir && n.ptr[k] != 0 {
-                    self.audit_block(&mut tag, n.ptr[k])?;
+                    self.audit_block(&mut tag, n.ptr[k], seen)?;
                 }
             }
             for k in 12..15 {
                 if n.ptr[k] != 0 {
-                    self.audit_tree(&mut tag, n.ptr[k], k - 11, dir)?;
+                    self.audit_tree(&mut tag, n.ptr[k], k - 11, dir, seen)?;
                 }
             }
         }
         Ok(tag)
     }
-    fn audit_block(&mut self, tag: &mut [u8; 32], blk: u32) -> Result<(), Error> {
+    fn audit_block(&mut self, tag: &mut [u8; 32], blk: u32, seen: &mut dyn FnMut(u32)) -> Result<(), Error> {
         if !self.okp(blk) {
             bad!(self);
         }
+        seen(blk);
         let i = self.load(blk, false)?;
         let t = self.term(blk, &self.cache[i].data);
         xor(tag, &t);
@@ -311,17 +332,17 @@ impl<D: BlockDev> Fs<D> {
     }
     /// A pointer block and what hangs from it that is metadata: its pointer
     /// blocks, and a directory's blocks.
-    fn audit_tree(&mut self, tag: &mut [u8; 32], blk: u32, level: usize, dir: bool) -> Result<(), Error> {
-        self.audit_block(tag, blk)?;
+    fn audit_tree(&mut self, tag: &mut [u8; 32], blk: u32, level: usize, dir: bool, seen: &mut dyn FnMut(u32)) -> Result<(), Error> {
+        self.audit_block(tag, blk, seen)?;
         for k in 0..P as usize {
             let child = self.rd(blk, k * 4)?;
             if child == 0 {
                 continue;
             }
             if level > 1 {
-                self.audit_tree(tag, child, level - 1, dir)?;
+                self.audit_tree(tag, child, level - 1, dir, seen)?;
             } else if dir {
-                self.audit_block(tag, child)?;
+                self.audit_block(tag, child, seen)?;
             }
         }
         Ok(())
@@ -375,24 +396,32 @@ impl<D: BlockDev> Fs<D> {
             found[k] = Anchor::decode(s, &self.dev);
             blank_copy |= blank(s);
         }
-        let best = match (found[0], found[1]) {
-            (Some(a), Some(b)) => Some(if b.count > a.count { 1 } else { 0 }),
-            (Some(_), None) => Some(0),
-            (None, Some(_)) => Some(1),
+        // `alone`: the other copy is not a record (a write cut short, or
+        // one that was never made).
+        let (best, alone) = match (found[0], found[1]) {
+            // Both written by one write: the same. (Records written over the
+            // older copy only, by the first build with integrity, differ by one.)
+            (Some(a), Some(b)) if a.count == b.count && a != b => return Err(Error::Integrity),
+            (Some(a), Some(b)) => (Some(if b.count > a.count { 1 } else { 0 }), false),
+            (Some(_), None) => (Some(0), true),
+            (None, Some(_)) => (Some(1), true),
             // Never written, or the very first write cut short.
-            (None, None) if blank_copy => None,
+            (None, None) if blank_copy => (None, false),
             (None, None) => return Err(Error::Integrity),
         };
         let rec = self.record_seq()?;
         let Some(k) = best else {
             self.replay()?;
+            // A volume that had a record has the mark: its record was erased.
+            let i = self.load(self.g.state, false)?;
+            if le32(&self.cache[i].data, S_SEALED) == SEALED_MARK {
+                return Err(Error::Integrity);
+            }
             // The mark: past the last inode table block that holds an inode
             // in use now (a block above it holds free inodes only).
             let hw = self.high_water()?;
             let tag = self.audit(hw)?;
             self.seal.tag = tag;
-            // The first write goes to copy 0, the next to copy 1.
-            self.seal.copy = 1;
             let first = Anchor { count: 1, seq: self.seq, tag, apps_gen: 0, apps_on: false, hw };
             self.anchor_write(first)?;
             self.seal.event = SealEvent::First;
@@ -400,7 +429,6 @@ impl<D: BlockDev> Fs<D> {
         };
         let a = found[k].unwrap();
         self.seal.anchor = a;
-        self.seal.copy = k as u64;
         self.seal.event = SealEvent::Checked;
         match rec {
             Some(seq) if seq < a.seq => return Err(Error::Integrity),
@@ -410,6 +438,10 @@ impl<D: BlockDev> Fs<D> {
                     // The commit that was cut before its record: rolled back.
                     self.wipe_record()?;
                     self.seal.tag = now;
+                } else if alone && seq == a.seq + 1 {
+                    // The record may be the one before a commit cut in copy
+                    // 0, and this its journal record over other metadata.
+                    return Err(Error::Integrity);
                 } else {
                     // Committed by a build without integrity since.
                     self.replay()?;
