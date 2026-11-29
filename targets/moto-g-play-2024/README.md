@@ -170,12 +170,13 @@ pending.
 On November 28, 2026, stock Android completed boot on slot A and the
 bootloader marked A successful. B remained unbootable. The earlier work
 had written `vendor_boot_b`, `dtbo_b`, `vbmeta_b` and `boot_b`. Motorola
-rejected activation of B. On November 29, a read-only UFS audit matched
-`xbl_a`, `xbl_config_a` and `abl_a` to the signed RETUS `-21` factory
-bootloader bundle. Their slot B counterparts differed from that bundle and
-the bootloader reported zero retries on B. The bundle's embedded recipe uses
-unsuffixed partition names. Installation needs a verified slot B repair
-that keeps the working slot A available for recovery.
+rejected activation of B. On November 29, a read-only UFS audit matched all
+12 slot A bootloader images to the signed RETUS `-21` factory bundle. The
+corresponding slot B image ranges were all zero, including `xbl_b`,
+`xbl_config_b` and `abl_b`. The bootloader reported zero retries on B. The
+bundle's embedded recipe uses unsuffixed partition names. Installation
+requires restoring the signed slot B images and verifying that slot A
+remains available for recovery.
 
 Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
