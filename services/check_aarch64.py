@@ -281,7 +281,9 @@ def compile_c(common, incs, out, with_open):
         del verify
         extras = {"radio": [*tls, platform],
                   # The process manager's own seL4 shim (system/procmgr/sel4.c).
-                  "procmgr": [cc(REPO / "system/procmgr/sel4.c", [*incs, "-DNDEBUG", "-std=gnu11", "-I", include], "procmgr-sel4.c")]}
+                  "procmgr": [cc(REPO / "system/procmgr/sel4.c", [*incs, "-DNDEBUG", "-std=gnu11", "-I", include], "procmgr-sel4.c")],
+                  # The Bluetooth service's AES-128 and P-256 (services/bluetooth/crypto.c) on BearSSL.
+                  "bluetooth": [cc(REPO / "services/bluetooth/crypto.c", ["-I", bearssl / "inc", *free], "bluetooth-crypto.c"), *tls[1:]]}
         if with_open:
             shim = cc(REPO / "runtime/open/sel4.c", [*incs, "-DNDEBUG", "-std=gnu11", "-I", include])
             extras["open"] = [shim, crypto, *tls[1:]]
