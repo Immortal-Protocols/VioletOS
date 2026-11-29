@@ -201,6 +201,8 @@ The handset runs it too: `make moto64` builds a boot image whose header asks Med
 
 ## Handset
 
+The [Moto G Play 2024 bring-up notes](targets/moto-g-play-2024/README.md) cover the experimental XT2413-2 port, its temporary boot image and the on-device touch trials.
+
 The supported handset is the **XT2163DL** (board **ellis**) with firmware **S3RHS32.20-42-13-2-3-2**, on either DJN NT36525B panel revision: the loader reads which panel the bootloader lit, and Touch loads the matching firmware. Supply the stock boot image and both panel firmware files. Next to the stock boot image, create a `wifi/` folder with the files listed in the [radio firmware manifest](targets/moto-g-pure/wifi_firmware.py), copied from the factory vendor image's firmware directory. The build checks each input against its pinned SHA-256 digest.
 
 ```sh

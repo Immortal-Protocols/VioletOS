@@ -2,8 +2,8 @@
 
     python3 targets/moto-g-play-2024/build.py [--out DIR] [--timeout-sec N]
 
-Default output: build/sel4/fogona/boot.img (fits inside the 96 MiB boot_a/boot_b
-partitions and boots directly via `fastboot boot` or from flash).
+Default output: build/sel4/fogona/boot.img. The handset trials used a temporary
+`fastboot boot`. See README.md in this directory for the slot B handoff.
 """
 import argparse
 import hashlib
@@ -310,6 +310,8 @@ def build(out, timeout_sec=0, skip_initfs=False):
     if touch_fw_path.exists():
         touch_fw_inc = f'touch_fw_blob: .incbin "{touch_fw_path}"\ntouch_fw_blob_end:\n'
     else:
+        print("Building without physical touch firmware. See targets/moto-g-play-2024/README.md.",
+              file=sys.stderr)
         touch_fw_inc = 'touch_fw_blob:\ntouch_fw_blob_end:\n'
     (out / "loader-payload.S").write_text(
         '.section .payload,"a"\n'
@@ -351,7 +353,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=REPO / "build/sel4/fogona")
     p.add_argument("--timeout-sec", type=int, default=0,
-                   help="Auto-reboot timeout in seconds (0 = stay running for real slot flash)")
+                   help="Auto-reboot timeout in seconds (0 = disable the timeout)")
     p.add_argument("--skip-initfs", action="store_true",
                    help="Reuse existing build/sel4/fogona/initfs.cpio if present")
     args = p.parse_args()

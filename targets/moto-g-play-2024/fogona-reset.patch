@@ -23,7 +23,7 @@
 +++ b/src/kernel/faulthandler.c
 @@ -170,4 +170,6 @@
  #endif
- 
+
      setThreadState(tptr, ThreadState_Inactive);
 +    /* VioletOS fogona: auto-reset on unhandled double fault so bring-up stays hands-free. */
 +    halt();
@@ -61,11 +61,11 @@
 @@ -197,7 +197,7 @@
          }
      }
- 
+
 -    gic_dist->ctlr = GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1NS;
 +    gic_dist->ctlr = GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1NS | BIT(0);
      gicv3_dist_wait_for_rwp();
- 
+
      /* Route all global IRQs to this CPU */
 --- a/include/drivers/timer/arm_generic.h
 +++ b/include/drivers/timer/arm_generic.h
