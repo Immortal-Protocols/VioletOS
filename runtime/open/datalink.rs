@@ -11,8 +11,9 @@
 //! app's fsync waits as before (Wait::Sync), its answer asked for each pass.
 //! What is still this process's goes through the bridge, which relays it to
 //! Storage: the volume key at boot (UNLOCK, DISK_INFO) and the installed
-//! apps' extent and its tag (volume.rs: SECTORS, APPS_SEAL, APPS_CHECK), the
-//! inactive boot slot (update.rs).
+//! apps' extent and its tag (volume.rs: SECTORS, APPS_SEAL, APPS_CHECK).
+//! Full-system updates (update.rs) are the bridge's own work: it writes the
+//! staged pieces it holds into the inactive boot slot (`update`).
 //!
 //! The names are data.rs's, so mod.rs, syscall.rs, device.rs, power.rs,
 //! guard.rs, appstore.rs and update.rs call them as they do on AArch32.
@@ -357,7 +358,7 @@ impl writeback::Port for Storage {
 }
 const WINDOW_BYTES: usize = proto::WINDOW;
 /// One request to Storage through Runtime (APPSTORE: the installed apps'
-/// extent, the inactive boot slot), which the bridge makes, with the
+/// extent; never the inactive boot slot), which the bridge makes, with the
 /// sectors through the window both ways: Runtime's answer.
 pub fn app_call(op: u32, first: u32, count: u32) -> Message {
     let r = call(request(SECTORS, first, count, &[op]));
@@ -367,6 +368,21 @@ pub fn app_call(op: u32, first: u32, count: u32) -> Message {
     let mut m = Message::new(word(&r, 0), 0, word(&r, 1));
     m.arg = word(&r, 2);
     m
+}
+
+/// A full-system update's step (proto.rs UPDATE: `step`, the staging file
+/// `path` for UPDATE_WRITE, words `w`), which the bridge does itself:
+/// Runtime's answer and the bridge's value (the sectors written), or Err
+/// with the bridge's refusal (ENOENT: nothing staged; EINVAL: a bad piece
+/// or number).
+pub fn update(step: u32, path: &str, w: &[u32]) -> Result<(Message, u32), i32> {
+    let r = about(UPDATE, &Who::RUNTIME, path, "", &[], step, w);
+    if r.op != 0 {
+        return Err(r.op as i32);
+    }
+    let mut m = Message::new(word(&r, 0), 0, word(&r, 1));
+    m.arg = word(&r, 2);
+    Ok((m, r.value))
 }
 
 #[cfg(target_os = "none")]

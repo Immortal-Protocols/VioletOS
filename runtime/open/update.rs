@@ -28,12 +28,76 @@ use super::Files;
 pub fn staging(app: &str) -> String {
     alloc::format!("/data/{}.ota-staging", app.trim_start_matches("/apps/"))
 }
-/// Where the pieces go to Storage: its window (data.rs; on AArch64 the file
-/// bridge's, which it copies there: datalink.rs).
-const WINDOW: *mut u8 = super::data::WINDOW;
-const WINDOW_BYTES: usize = 128 * 512;
-/// In APPSTORE's value: the inactive boot slot (services/storage/storage.rs).
-const SLOT: u32 = 1 << 31;
+/// The steps into the inactive boot slot. On AArch32 this process makes
+/// them: Runtime's APPSTORE requests to Storage, the pieces through its
+/// window (data.rs). On AArch64 the file bridge makes them itself, with the
+/// staged pieces it holds under /data (datalink.rs `update`, services/files
+/// proto.rs UPDATE): this process reaches no sector of the slot.
+#[cfg(not(target_arch = "aarch64"))]
+mod slot {
+    use super::*;
+    const WINDOW: *mut u8 = super::super::data::WINDOW;
+    const WINDOW_BYTES: usize = 128 * 512;
+    /// In APPSTORE's value: the inactive boot slot (services/storage/storage.rs).
+    const SLOT: u32 = 1 << 31;
+    /// Runtime's APPSTORE request to Storage, waited for (data.rs `app_call`).
+    fn storage(op: u32, value: u32, count: u32) -> Message {
+        super::super::data::app_call(op, value, count)
+    }
+    pub fn info() -> u32 {
+        let r = storage(GET, SLOT, 0);
+        if r.op == OK { r.value } else { 0 }
+    }
+    pub fn hash(first: u32, count: u32) -> Option<u32> {
+        let r = storage(EXECUTE, SLOT | HASH | first, count);
+        (r.op == OK).then_some(r.value)
+    }
+    /// Copy the staged piece into the window and write it at `sector`.
+    pub fn write(fs: &mut Files, chunk: &str, sector: u32, exact: Option<usize>) -> Result<u32, &'static str> {
+        let data = fs.with(chunk, |d| d.to_vec()).ok_or("nothing staged")?;
+        if data.is_empty() || data.len() > WINDOW_BYTES || exact.is_some_and(|n| n != data.len()) {
+            return Err("bad piece size");
+        }
+        let n = data.len().div_ceil(512);
+        let _ = fs.unlink(chunk, false);
+        // The window is free of the background write-back's request first (data.rs).
+        super::super::data::settle();
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), WINDOW, data.len());
+            core::ptr::write_bytes(WINDOW.add(data.len()), 0, n * 512 - data.len());
+        }
+        if storage(EXECUTE, SLOT | sector, n as u32).op != OK {
+            return Err("write failed");
+        }
+        Ok(n as u32)
+    }
+}
+#[cfg(target_arch = "aarch64")]
+mod slot {
+    use super::*;
+    use super::super::data::{proto, update};
+    pub fn info() -> u32 {
+        match update(proto::UPDATE_INFO, "", &[]) {
+            Ok((r, _)) if r.op == OK => r.value,
+            _ => 0,
+        }
+    }
+    pub fn hash(first: u32, count: u32) -> Option<u32> {
+        update(proto::UPDATE_HASH, "", &[first, count]).ok().filter(|(r, _)| r.op == OK).map(|(r, _)| r.value)
+    }
+    /// The bridge reads the staged piece, removes it and writes it at `sector`.
+    pub fn write(_: &mut Files, chunk: &str, sector: u32, exact: Option<usize>) -> Result<u32, &'static str> {
+        match update(proto::UPDATE_WRITE, chunk, &[sector, exact.unwrap_or(0) as u32]) {
+            Ok((r, n)) if r.op == OK => Ok(n),
+            Ok(_) => Err("write failed"),
+            Err(proto::ENOENT) => Err("nothing staged"),
+            Err(proto::EINVAL) => Err("bad piece size"),
+            Err(_) => Err("write failed"),
+        }
+    }
+}
+use slot::write;
+/// In APPSTORE's value: the slot's read-back hash; numbers stay below it.
 const HASH: u32 = 1 << 30;
 const CHECK: u32 = 0x3141_544f; // "OTA1"
 const APPLY: u32 = 0x3241_544f; // "OTA2"
@@ -42,44 +106,15 @@ pub fn allowed(path: &str) -> bool {
     path == super::wifi::SETTINGS_APP || path == super::appstore::INSTALLER
 }
 
-/// Runtime's APPSTORE request to Storage, waited for (data.rs `app_call`).
-fn storage(op: u32, value: u32, count: u32) -> Message {
-    super::data::app_call(op, value, count)
-}
-
 fn number(w: Option<&str>) -> Option<u32> {
     w.and_then(|w| w.parse::<u32>().ok()).filter(|&v| v < HASH)
-}
-
-/// Copy the staged piece into the window and write it at `sector`.
-fn write(fs: &mut Files, chunk: &str, sector: u32, exact: Option<usize>) -> Result<u32, &'static str> {
-    let data = fs.with(chunk, |d| d.to_vec()).ok_or("nothing staged")?;
-    if data.is_empty() || data.len() > WINDOW_BYTES || exact.is_some_and(|n| n != data.len()) {
-        return Err("bad piece size");
-    }
-    let n = data.len().div_ceil(512);
-    // Before the window is filled: on AArch64 the removal goes through it.
-    let _ = fs.unlink(chunk, false);
-    // The window is free of the background write-back's request first (data.rs).
-    super::data::settle();
-    unsafe {
-        core::ptr::copy_nonoverlapping(data.as_ptr(), WINDOW, data.len());
-        core::ptr::write_bytes(WINDOW.add(data.len()), 0, n * 512 - data.len());
-    }
-    if storage(EXECUTE, SLOT | sector, n as u32).op != OK {
-        return Err("write failed");
-    }
-    Ok(n as u32)
 }
 
 pub fn command<'a>(path: &str, fs: &mut Files, mut words: impl Iterator<Item = &'a str>) -> String {
     if !allowed(path) {
         return String::from("error only Settings and the agent update the system\n");
     }
-    let info = || {
-        let r = storage(GET, SLOT, 0);
-        if r.op == OK { r.value } else { 0 }
-    };
+    let info = slot::info;
     let chunk = staging(path);
     const SIZE: u32 = !(3 << 30);
     let r = match words.next() {
@@ -100,10 +135,7 @@ pub fn command<'a>(path: &str, fs: &mut Files, mut words: impl Iterator<Item = &
             None => Err("usage: update write SECTOR"),
         },
         Some("hash") => match (number(words.next()), number(words.next())) {
-            (Some(first), Some(count)) => {
-                let r = storage(EXECUTE, SLOT | HASH | first, count);
-                if r.op == OK { Ok(r.value) } else { Err("hash failed") }
-            }
+            (Some(first), Some(count)) => slot::hash(first, count).ok_or("hash failed"),
             _ => Err("usage: update hash FIRST COUNT"),
         },
         Some(verb @ ("check" | "apply")) => {

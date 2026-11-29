@@ -122,6 +122,7 @@ impl Server {
             STAT | READ | CREATE | WRITE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC => self.file(m, win),
             RELAY => self.relay(m, win),
             SECTORS => self.sectors(m, win),
+            UPDATE => self.update(m, win),
             #[cfg(files_fault_probe)]
             PROBE_FAULT => panic!("the file bridge's fault probe"),
             _ => answer(Err(EINVAL)),
@@ -215,17 +216,17 @@ impl Server {
         with_words(answer(Ok(0)), &[a.status as u32, a.epoch, a.value as u32, (a.value >> 32) as u32, a.more as u32, len as u32])
     }
 
-    /// Sectors of the installed apps' extent or the inactive boot slot
-    /// (Runtime's APPSTORE), through Storage's window and this one; never a
-    /// filesystem request (vfsproto's VFS bit).
+    /// Sectors of the installed apps' extent (Runtime's APPSTORE), through
+    /// Storage's window and this one; never a filesystem request (vfsproto's
+    /// VFS bit) nor the inactive boot slot (SLOT, HASH): updates are this
+    /// process's own work (`update`).
     fn sectors(&mut self, m: &Message, win: &mut [u8]) -> Message {
-        const HASH: u32 = 1 << 30;
         let op = word(m, 0);
-        if !matches!(op, crate::protocol::GET | crate::protocol::EXECUTE) || m.value & vfs::VFS != 0 {
+        if !matches!(op, crate::protocol::GET | crate::protocol::EXECUTE) || m.value & (vfs::VFS | SLOT | HASH) != 0 {
             return answer(Err(EINVAL));
         }
         let bytes = (m.arg.min(128) as usize * 512).min(win.len());
-        let moved = m.value & HASH == 0 && bytes > 0;
+        let moved = bytes > 0;
         super::data::settle();
         let storage = super::data::storage_window();
         if moved && op == crate::protocol::EXECUTE {
@@ -236,5 +237,41 @@ impl Server {
             win[..bytes].copy_from_slice(&storage[..bytes]);
         }
         with_words(answer(Ok(0)), &[r.op, r.value, r.arg])
+    }
+
+    /// A full-system update's step into the inactive boot slot (UPDATE),
+    /// asked by the runtime alone (no app named): the slot's facts, its
+    /// read-back hash, or a staged piece, which this process reads from its
+    /// own /data, removes and writes there itself. Runtime's answer.
+    fn update(&mut self, m: &Message, win: &mut [u8]) -> Message {
+        use crate::protocol::{EXECUTE, GET};
+        let Some((owner, path)) = take(win, m.arg as usize).map(|(p, _)| (!p.owner.is_empty(), String::from(p.path))) else {
+            return answer(Err(EINVAL));
+        };
+        if owner {
+            return answer(Err(EPERM));
+        }
+        let (first, count) = (word(m, 0), word(m, 1));
+        let mut sectors = 0;
+        let r = match m.value {
+            UPDATE_INFO => super::data::app_call(GET, SLOT, 0),
+            UPDATE_HASH if first < HASH => super::data::app_call(EXECUTE, SLOT | HASH | first, count),
+            UPDATE_WRITE if first < HASH && UPDATERS.contains(&path.as_str()) => {
+                let Some(data) = self.fs.with(&path, |d| d.to_vec()) else { return answer(Err(ENOENT)) };
+                if data.is_empty() || data.len() > 128 * 512 || (count != 0 && count as usize != data.len()) {
+                    return answer(Err(EINVAL));
+                }
+                let n = data.len().div_ceil(512);
+                sectors = n as u32;
+                let _ = self.fs.unlink(&path, false);
+                super::data::settle();
+                let storage = super::data::storage_window();
+                storage[..data.len()].copy_from_slice(&data);
+                storage[data.len()..n * 512].fill(0);
+                super::data::app_call(EXECUTE, SLOT | first, n as u32)
+            }
+            _ => return answer(Err(EINVAL)),
+        };
+        with_words(answer(Ok(sectors)), &[r.op, r.value, r.arg])
     }
 }
