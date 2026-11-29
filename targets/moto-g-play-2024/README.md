@@ -94,8 +94,11 @@ application processor’s shared region with modem host 1. It reports Wi-Fi
 offline. The optional modem bring-up image stages the signed Khaje modem
 firmware in RAM, calls Qualcomm PAS for authentication and startup, and
 tries a GLINK version exchange and opens `IPCRTR` through the AP/modem SMEM
-partition. These stages report to the loader log. The stock device tree and Android boot log
-identify the remaining transport and radio work. After opening the
+partition. In a temporary Moto boot, PAS accepted the 29 segments, GLINK
+opened `IPCRTR`, and QRTR returned service advertisements `0x2b` and
+`0x42`. Home and `/data` started after the probe. The WLAN firmware service
+`0x45` did not appear during the probe. The stock Android log identifies
+the next dependency. After opening the
 `IPCRTR` GLINK channel, Android serves modem storage over QRTR and
 discovers WLFW in `msm/modem/wlan_pd`. It supplies `bdwlan_fogona_epa.bin`, and brings up the
 ICNSS copy engines at `0x0c800000` (SMMU stream ID `0x1a0`). The RETUS
@@ -127,8 +130,9 @@ python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-wlan --timeout
 
 Use `fastboot boot build/sel4/fogona-wlan/boot.img` and collect the loader log
 with `fogona-host log`. The last modem line identifies the PAS or GLINK
-stage reached. The modem variant is experimental and DHCP, association,
-and the on-device handshake are still unverified.
+stage reached. The modem variant is experimental. The next step is serving
+the modem’s boot files through RMTFS and observing the WLAN process domain.
+Wi-Fi scan, association and DHCP are still pending.
 
 ## Boot slots and handset acceptance
 

@@ -19,8 +19,20 @@ enum {
     GLINK_VERSION_ACK = 1,
     GLINK_OPEN = 2,
     GLINK_OPEN_ACK = 4,
+    GLINK_INTENT = 5,
+    GLINK_RX_DONE = 6,
+    GLINK_INTENT_REQUEST = 7,
+    GLINK_INTENT_REQUEST_ACK = 8,
+    GLINK_DATA = 9,
+    GLINK_DATA_CONT = 12,
     GLINK_READ_NOTIF = 13,
+    GLINK_RX_DONE_REUSE = 14,
+    GLINK_SIGNALS = 15,
     QRTR_CHANNEL = 1,
+    QRTR_INTENT_BYTES = 2048,
+    QRTR_HELLO = 2,
+    QRTR_NEW_SERVER = 4,
+    WLFW_SERVICE = 0x45,
 };
 enum { TX_TAIL, TX_HEAD, RX_TAIL, RX_HEAD };
 
@@ -127,25 +139,145 @@ static void kick(unsigned bit)
     fence();
 }
 
-static int send(volatile uint32_t *control, struct Item tx, unsigned command,
-                unsigned parameter, unsigned value)
+static int send_frame(volatile uint32_t *control, struct Item tx, uint32_t header,
+                      unsigned value, const uint32_t *body, unsigned body_words)
 {
     unsigned head = control[TX_HEAD], tail = control[TX_TAIL];
     if ((head | tail) & 7u || head >= tx.size || tail >= tx.size) return 0;
-    unsigned length = command == GLINK_OPEN ? 16 : 8;
+    unsigned length = 8 + ((body_words + 1) & ~1u) * 4;
     unsigned free = head < tail ? tail - head : tx.size - head + tail;
     if (free < length + 16) return 0;  /* Leave room for the peer to request a read notification. */
-    tx.words[head / 4] = (parameter << 16) | command;
+    tx.words[head / 4] = header;
     tx.words[head / 4 + 1] = value;
-    if (command == GLINK_OPEN) {
-        unsigned body = (head + 8) % tx.size;
-        tx.words[body / 4] = 0x52435049u;  /* IPCR */
-        tx.words[body / 4 + 1] = 0x005254u; /* TR\0 */
-    }
+    for (unsigned i = 0; i < (length - 8) / 4; ++i)
+        tx.words[((head + 8 + 4 * i) % tx.size) / 4] = i < body_words ? body[i] : 0;
     fence();
     control[TX_HEAD] = (head + length) % tx.size;
     kick(12);
     return 1;
+}
+
+static int send(volatile uint32_t *ctrl, struct Item tx, unsigned command,
+                unsigned parameter, unsigned value)
+{
+    const uint32_t name[] = {0x52435049u, 0x005254u};  /* IPCRTR */
+    return send_frame(ctrl, tx, (parameter << 16) | command, value,
+                      name, command == GLINK_OPEN ? 2 : 0);
+}
+
+static uint32_t peek(struct Item rx, unsigned position)
+{
+    return rx.words[(position % rx.size) / 4];
+}
+
+static int advertise(volatile uint32_t *ctrl, struct Item tx, unsigned id)
+{
+    const uint32_t intent[] = {QRTR_INTENT_BYTES, id};
+    return send_frame(ctrl, tx, QRTR_CHANNEL << 16 | GLINK_INTENT, 1, intent, 2);
+}
+
+static void qrtr_server(struct Item rx, unsigned start, unsigned bytes,
+                        void (*log_value)(const char *, unsigned long))
+{
+    if (bytes < 16) return;
+    uint32_t first = peek(rx, start), type, header, source_port, dest_port, body;
+    if (first == 1 && bytes >= 32) {
+        type = peek(rx, start + 4);
+        source_port = peek(rx, start + 12);
+        dest_port = peek(rx, start + 28);
+        body = peek(rx, start + 20);
+        header = 32;
+    } else if ((first & 255u) == 3) {
+        type = (first >> 8) & 255u;
+        source_port = peek(rx, start + 8) >> 16;
+        dest_port = peek(rx, start + 12) >> 16;
+        body = peek(rx, start + 4);
+        header = 16 + (first >> 24);
+    } else return;
+
+    /* QRTR control port -2, or its old 16-bit representation. */
+    if ((source_port != 0xfffffffeu && source_port != 0xfffeu)
+        || (dest_port != 0xfffffffeu && dest_port != 0xfffeu && dest_port != 0xffffu)
+        || type != QRTR_NEW_SERVER || header & 3u || header > bytes
+        || body != 20 || bytes - header != body)
+        return;
+    start += header;
+    if (peek(rx, start) != QRTR_NEW_SERVER) return;
+    unsigned service = peek(rx, start + 4);
+    log_value("modem: QRTR service ", service);
+    if (service == WLFW_SERVICE) {
+        log_value("modem: WLFW instance ", peek(rx, start + 8));
+        log_value("modem: WLFW node ", peek(rx, start + 12));
+        log_value("modem: WLFW port ", peek(rx, start + 16));
+    }
+}
+
+static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct Item tx,
+                     unsigned remote, void (*log_value)(const char *, unsigned long))
+{
+    /* A QRTR v1 control packet, sent on a remote intent. Stock Android
+     * traces show the AP as QRTR node 1 and the modem as node 0.
+     */
+    const uint32_t hello[] = {
+        52, 0,                                  /* GLINK chunk bytes, bytes remaining */
+        1, QRTR_HELLO, 1, 0xfffffffeu, 0, 20, 0, 0xfffffffeu,
+        QRTR_HELLO, 0, 0, 0, 0,
+    };
+    for (unsigned id = 1; id <= 4; ++id)
+        if (!advertise(ctrl, tx, id)) return;
+    int said_hello = 0;
+    unsigned long deadline = read_counter() + read_cntfrq() * 4;
+    while (read_counter() < deadline) {
+        struct Item rx = get_item(part, GLINK_RX, 0);
+        if (rx.size < 16 || rx.size & 7u) continue;
+        unsigned head = ctrl[RX_HEAD], tail = ctrl[RX_TAIL];
+        if ((head | tail) & 7u || head >= rx.size || tail >= rx.size || head == tail) continue;
+        unsigned used = (head + rx.size - tail) % rx.size, length = 8;
+        fence();
+        unsigned hdr = peek(rx, tail), value = peek(rx, tail + 4);
+        unsigned command = hdr & 65535u, channel = hdr >> 16;
+        if (command == GLINK_INTENT) {
+            if (value > 256) break;
+            length += 8 * value;
+            if (used < length) continue;
+            if (channel == remote && !said_hello) {
+                for (unsigned i = 0; i < value; ++i) {
+                    if (peek(rx, tail + 8 + 8 * i) < 52) continue;
+                    unsigned id = peek(rx, tail + 12 + 8 * i);
+                    said_hello = send_frame(ctrl, tx, QRTR_CHANNEL << 16 | GLINK_DATA,
+                                            id, hello, sizeof(hello) / sizeof(hello[0]));
+                    if (said_hello) log_value("modem: QRTR hello sent ", id);
+                    break;
+                }
+            }
+        } else if (command == GLINK_DATA || command == GLINK_DATA_CONT) {
+            if (used < 16) continue;
+            unsigned bytes = peek(rx, tail + 8), left = peek(rx, tail + 12);
+            if (bytes > rx.size - 16) break;
+            length = 16 + ((bytes + 7) & ~7u);
+            if (used < length) continue;
+            if (channel == remote && value >= 1 && value <= 4 && left == 0) {
+                if (command == GLINK_DATA && bytes <= QRTR_INTENT_BYTES)
+                    qrtr_server(rx, tail + 16, bytes, log_value);
+                if (!send(ctrl, tx, GLINK_RX_DONE, QRTR_CHANNEL, value)
+                    || !advertise(ctrl, tx, value)) break;
+            }
+        } else if (command == GLINK_INTENT_REQUEST && channel == remote) {
+            if (!send(ctrl, tx, GLINK_INTENT_REQUEST_ACK, QRTR_CHANNEL, 0)) break;
+        } else if (command == GLINK_OPEN) {
+            unsigned name = value & 65535u;
+            if (name == 0 || name > 32) break;
+            length += (name + 7) & ~7u;
+            if (used < length) continue;
+        } else if (command != GLINK_READ_NOTIF && command != GLINK_RX_DONE
+                   && command != GLINK_RX_DONE_REUSE && command != GLINK_SIGNALS) {
+            log_value("modem: QRTR paused at GLINK command ", hdr);
+            return;
+        }
+        ctrl[RX_TAIL] = (tail + length) % rx.size;
+        if (command == GLINK_READ_NOTIF) kick(12);
+    }
+    log_value("modem: QRTR discovery ended, hello sent ", said_hello);
 }
 
 static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Item tx,
@@ -203,6 +335,7 @@ static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Ite
         if (command == GLINK_READ_NOTIF) kick(12);
         if (open_acked && remote) {
             log_value("modem: IPCRTR open, modem channel ", remote);
+            discover(part, ctrl, tx, remote, log_value);
             return;
         }
     }
