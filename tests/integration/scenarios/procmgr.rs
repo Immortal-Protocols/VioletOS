@@ -62,6 +62,11 @@ fn ask(op: u32, slot: usize, value: u32, w: &[u64]) -> Message {
     memory::host::with(|l| l.call(proto::request(op, slot, value, 0, w)))
 }
 
+/// THREAD for thread `n` of slot `j`, its TCB copied to the runtime's slot `rt`, with the badge it must have.
+fn thread(j: usize, n: u32, rt: u64) -> Message {
+    memory::host::with(|l| l.call(proto::request(proto::THREAD, j, n, proto::fault_badge(j, n as usize), &[rt, 0])))
+}
+
 /// A program loaded in slot `j` at the fixed layout, with one thread.
 fn started(j: usize, tag: &str) -> Space {
     let mut k = Kernel::new();
@@ -132,10 +137,10 @@ fn the_runtime_cannot_map_a_frame_it_was_not_given() {
     assert_eq!(ask(proto::MAP, 0, surface[0], &[mmap]).op, 0);
     assert_ne!(ask(proto::MAP, 0, surface[0], &[mmap + 0x1000]).op, 0, "a page mapped twice");
     // Threads go only into the runtime's own dynamic slots, never over one in use.
-    assert_ne!(ask(proto::THREAD, 0, 0, &[8, 0]).op, 0, "a TCB copied over a supervisor slot");
-    assert_eq!(ask(proto::THREAD, 0, 0, &[100, 0]).op, 0);
-    assert_ne!(ask(proto::THREAD, 0, 1, &[100, 0]).op, 0, "a TCB copied over another");
-    assert_ne!(ask(proto::THREAD, 0, 300, &[101, 0]).op, 0, "a thread past the app's CNode");
+    assert_ne!(thread(0, 0, 8).op, 0, "a TCB copied over a supervisor slot");
+    assert_eq!(thread(0, 0, 100).op, 0);
+    assert_ne!(thread(0, 1, 100).op, 0, "a TCB copied over another");
+    assert_ne!(thread(0, 300, 101).op, 0, "a thread past the app's CNode");
 }
 
 #[test]
@@ -369,4 +374,53 @@ fn an_apps_regions_are_bounded_and_all_reach_the_runtime() {
     assert!(a.fork_into(&mut child, &mut k, &mut p).is_ok());
     assert_eq!(child.vmas.len(), count - 1);
     assert!(!a.room(base + 0x2400, base + 0x2800, 1), "the runtime's own check agrees");
+}
+
+#[test]
+fn an_apps_fault_endpoint_cannot_receive_and_names_its_own_threads_only() {
+    use crate::open::sender;
+    let _phone = manager(PAGES);
+    let _a = started(0, "a");
+    let _b = started(1, "b");
+    // Each thread's fault endpoint may send (and grant-reply, for the
+    // kernel's fault) but neither receive nor grant: an app that held a
+    // receiving copy could take other apps' calls off the Open Runtime's
+    // endpoint and answer them with registers of its choosing.
+    assert_eq!(thread(0, 0, 100).op, 0);
+    assert_eq!(thread(1, 0, 101).op, 0);
+    assert_eq!(thread(1, 1, 102).op, 0);
+    let rights = HW.with(|h| h.borrow().fault_rights.clone());
+    assert_eq!(rights.len(), 3);
+    for r in rights {
+        assert_eq!(r & 1, 1, "a fault endpoint that cannot send");
+        assert_eq!(r & 8, 8, "a fault endpoint without grant-reply (the kernel would not deliver faults)");
+        assert_eq!(r & 2, 0, "an app may receive on the Open Runtime's fault endpoint");
+        assert_eq!(r & 4, 0, "an app may grant the Open Runtime capabilities");
+    }
+    // The badge minted is the slot's and the thread's: a runtime asking for
+    // another app's badge, or none, is refused.
+    let badges: Vec<u32> = HW.with(|h| h.borrow().threads.iter().map(|t| t.2).collect());
+    assert_eq!(badges, [proto::fault_badge(0, 0), proto::fault_badge(1, 0), proto::fault_badge(1, 1)]);
+    for (j, n, badge) in [(0, 1, proto::fault_badge(1, 1)), (0, 1, 0), (1, 2, proto::fault_badge(1, 3))] {
+        let r = memory::host::with(|l| l.call(proto::request(proto::THREAD, j, n, badge, &[110, 0])));
+        assert_ne!(r.op, 0, "slot {j} thread {n} minted badge {badge:#x}");
+    }
+    // Every badge decodes to the app and thread it was made for; the
+    // notification bits and 0 name no app.
+    for j in 0..proto::SLOTS {
+        for n in [0, 1, 200] {
+            assert_eq!(sender::fault_sender(proto::fault_badge(j, n)), Some((j, n)));
+        }
+    }
+    for badge in [0, 1 << 26, 1 << 27, (1 << 27) | (1 << 26), 5 << 12] {
+        assert_eq!(sender::fault_sender(badge), None, "badge {badge:#x}");
+    }
+    // A thread's own message on the endpoint is served like its call; one
+    // naming a sibling that ended or waits in a saved call cannot be the
+    // kernel's (it would overwrite the saved call, leaking a slot of the
+    // runtime's CSpace each time): mod.rs closes the app.
+    assert_eq!(sender::forged(true, false), None);
+    assert!(sender::forged(false, false).is_some());
+    assert!(sender::forged(true, true).is_some());
+    assert!(sender::forged(false, true).is_some());
 }

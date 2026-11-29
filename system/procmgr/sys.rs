@@ -11,7 +11,7 @@ extern "C" {
     fn pm_pt_map(pt: u32, pd: u32, va: usize) -> i32;
     fn pm_asid_assign(pool: u32, pd: u32) -> i32;
     fn pm_cnode_copy(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32) -> i32;
-    fn pm_cnode_mint(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32, badge: u32) -> i32;
+    fn pm_cnode_mint(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32, rights: u32, badge: u32) -> i32;
     fn pm_cnode_delete(root: u32, slot: u32, bits: u32) -> i32;
     fn pm_cnode_revoke(root: u32, slot: u32, bits: u32) -> i32;
     fn pm_cnode_move(root: u32, dest: u32, bits: u32, src: u32, src_bits: u32) -> i32;
@@ -116,9 +116,10 @@ pub fn mcs() -> bool {
 pub fn yield_now() {
     unsafe { pm_yield() };
 }
-/// The app thread's fault endpoint: the Open Runtime's, badged, at `slot` of the app's CNode.
-pub fn mint_fault_ep(cnode: u32, slot: u32, bits: u32, badge: u32) -> Result<(), i32> {
-    check(unsafe { pm_cnode_mint(cnode, slot, bits, SLOT_CNODE, SLOT_FAULT_EP, CNODE_BITS, badge) })
+/// The app thread's fault endpoint: the Open Runtime's, badged, at `slot`
+/// of the app's CNode, with `rights` (proto.rs FAULT_EP_RIGHTS).
+pub fn mint_fault_ep(cnode: u32, slot: u32, bits: u32, badge: u32, rights: u32) -> Result<(), i32> {
+    check(unsafe { pm_cnode_mint(cnode, slot, bits, SLOT_CNODE, SLOT_FAULT_EP, CNODE_BITS, rights, badge) })
 }
 pub fn tcb_configure(tcb: u32, fault_ep: u32, cspace: u32, cspace_bits: u32, vspace: u32) -> Result<(), i32> {
     check(unsafe { pm_tcb_configure(tcb, fault_ep, cspace, cspace_bits, vspace, SLOT_AUTHORITY, PRIORITY) })

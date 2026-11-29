@@ -37,6 +37,13 @@ impl Heap {
         TOTAL.fetch_add(len & !(ALIGN - 1), core::sync::atomic::Ordering::Relaxed);
         self.insert(block);
     }
+    /// Forget every block: the heap is empty until `add`. Only for a
+    /// process starting again after a fault (services/net/process.rs),
+    /// which never touches what it allocated before.
+    pub unsafe fn reset(&self) {
+        *self.head.get() = null_mut();
+        TOTAL.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
     pub fn total(&self) -> usize {
         TOTAL.load(core::sync::atomic::Ordering::Relaxed)
     }

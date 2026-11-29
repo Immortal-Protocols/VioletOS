@@ -1,0 +1,3 @@
+# What abi64 may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py):
+# the network, for its echo through the network bridge (component 28).
+caps: net

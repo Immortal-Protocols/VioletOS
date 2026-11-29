@@ -27,12 +27,62 @@
 //! UDP queries to port 53 itself, giving each name an address in 198.18.0.0/15,
 //! and a connect to such an address hands Radio the name instead. Radio then
 //! resolves it on a joined network, or lets the phone's relay resolve it.
+//!
+//! On AArch64 this file runs in the network bridge (component 28,
+//! services/net), which alone maps these pages beside Radio; the Open
+//! Runtime forwards its apps' calls there (netlink.rs). On AArch32 the Open
+//! Runtime still maps them and runs this file itself.
 use super::names::{self, Lookup, Names};
 use super::slots;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// Where the pages are: BASE in the process that serves them (the
+/// supervisor maps them there), a buffer of this thread's on a host.
 const BASE: usize = 0x0940_0000;
+#[cfg(target_os = "none")]
+fn base() -> usize {
+    BASE
+}
+#[cfg(not(target_os = "none"))]
+fn base() -> usize {
+    host::base()
+}
+/// The pages on a host (tests/integration): one buffer per thread, which a
+/// test's stand-in Radio serves through `host::word`.
+#[cfg(not(target_os = "none"))]
+pub mod host {
+    use std::cell::RefCell;
+    /// The bytes the supervisor maps.
+    pub const BYTES: usize = 0xd0000;
+    std::thread_local!(static PAGES: RefCell<Vec<u32>> = RefCell::new(Vec::new()));
+    pub fn base() -> usize {
+        PAGES.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.is_empty() {
+                *p = vec![0; BYTES / 4];
+            }
+            p.as_ptr() as usize
+        })
+    }
+    /// Slot `slot`'s header word `i`, as the server sees it.
+    pub fn word(slot: usize, i: usize) -> *mut u32 {
+        super::word(slot, i)
+    }
+    /// The server's side of slot `slot`'s rings: (send ring, receive ring).
+    pub fn rings(slot: usize) -> (*const u8, *mut u8) {
+        (super::tx(slot) as *const u8, super::rx(slot) as *mut u8)
+    }
+    /// Page 0: the server's magic, how it is online and what it serves.
+    pub fn serve(online: u32, slots: u32) {
+        let page = base() as *mut u32;
+        unsafe {
+            for (i, v) in [super::MAGIC, online, slots, super::TX, super::RX].iter().enumerate() {
+                page.add(i).write_volatile(*v);
+            }
+        }
+    }
+}
 pub const SLOTS: usize = slots::SLOTS;
 const TX: u32 = 8192;
 const RX: u32 = 16384;
@@ -78,7 +128,7 @@ const ENETUNREACH: i32 = -101;
 pub const EHOSTUNREACH: i32 = -113;
 
 fn word(slot: usize, i: usize) -> *mut u32 {
-    (BASE + HEADERS + slot * HEADER + i * 4) as *mut u32
+    (base() + HEADERS + slot * HEADER + i * 4) as *mut u32
 }
 fn get(slot: usize, i: usize) -> u32 {
     unsafe { word(slot, i).read_volatile() }
@@ -87,7 +137,7 @@ fn set(slot: usize, i: usize, v: u32) {
     unsafe { word(slot, i).write_volatile(v) }
 }
 fn tx(slot: usize) -> *mut u8 {
-    (BASE + if slot < FIRST { RINGS_A + slot * STRIDE } else { RINGS_B + (slot - FIRST) * STRIDE }) as *mut u8
+    (base() + if slot < FIRST { RINGS_A + slot * STRIDE } else { RINGS_B + (slot - FIRST) * STRIDE }) as *mut u8
 }
 fn rx(slot: usize) -> *const u8 {
     unsafe { tx(slot).add(TX as usize) }
@@ -97,12 +147,22 @@ fn taken(slot: usize) -> bool {
     get(slot, 0) == get(slot, 2)
 }
 
-/// Who holds each slot. The Open Runtime is single-threaded.
+/// Who holds each slot. The process serving the pages is single-threaded
+/// (a host test has a table per thread: each is a phone).
+#[cfg(target_os = "none")]
 struct Shared(core::cell::UnsafeCell<slots::Table>);
+#[cfg(target_os = "none")]
 unsafe impl Sync for Shared {}
+#[cfg(target_os = "none")]
 static TABLE: Shared = Shared(core::cell::UnsafeCell::new(slots::Table::new()));
+#[cfg(target_os = "none")]
 fn table() -> &'static mut slots::Table {
     unsafe { &mut *TABLE.0.get() }
+}
+#[cfg(not(target_os = "none"))]
+fn table() -> &'static mut slots::Table {
+    std::thread_local!(static TABLE: core::cell::UnsafeCell<slots::Table> = const { core::cell::UnsafeCell::new(slots::Table::new()) });
+    TABLE.with(|t| unsafe { &mut *t.get() })
 }
 
 /// The slot holds a connection that has not been closed.
@@ -154,14 +214,37 @@ pub fn close(slot: usize) {
     table().free(slot);
 }
 
+/// Close every slot `owner` holds (its app ended; the network bridge's
+/// RELEASE): what the Open Runtime's descriptors did not close.
+pub fn release(owner: u32) {
+    for slot in 0..SLOTS {
+        if table().owner(slot) == Some(owner) {
+            close(slot);
+        }
+    }
+}
+/// Some closed socket is still delivering what it sent (linger_tick has work).
+pub fn lingers() -> bool {
+    lingering().0 != 0
+}
+
 /// How long a closed stream may keep its slot to deliver what it sent.
 const LINGER_NS: u64 = 5_000_000_000;
 /// Closed streams still delivering (a bit per slot) and when each gives up.
+#[cfg(target_os = "none")]
 struct Linger(core::cell::UnsafeCell<(u32, [u64; SLOTS])>);
+#[cfg(target_os = "none")]
 unsafe impl Sync for Linger {}
+#[cfg(target_os = "none")]
 static LINGER: Linger = Linger(core::cell::UnsafeCell::new((0, [0; SLOTS])));
+#[cfg(target_os = "none")]
 fn lingering() -> &'static mut (u32, [u64; SLOTS]) {
     unsafe { &mut *LINGER.0.get() }
+}
+#[cfg(not(target_os = "none"))]
+fn lingering() -> &'static mut (u32, [u64; SLOTS]) {
+    std::thread_local!(static LINGER: core::cell::UnsafeCell<(u32, [u64; SLOTS])> = const { core::cell::UnsafeCell::new((0, [0; SLOTS])) });
+    LINGER.with(|l| unsafe { &mut *l.get() })
 }
 /// Finish the closes that were waiting: sent and answered with the peer's
 /// close, failed, or out of time. Run from the loop.
@@ -199,7 +282,7 @@ impl Net {
         if !self.present {
             return 0;
         }
-        let page = BASE as *const u32;
+        let page = base() as *const u32;
         unsafe {
             if page.read_volatile() != MAGIC || page.add(3).read_volatile() != TX || page.add(4).read_volatile() != RX {
                 return 0;
@@ -212,7 +295,7 @@ impl Net {
         if self.served() == 0 {
             return 0;
         }
-        unsafe { (BASE as *const u32).add(1).read_volatile() }
+        unsafe { (base() as *const u32).add(1).read_volatile() }
     }
     /// The Open Runtime's own stand-in address for a name (the Sentinel's
     /// endpoints); 0, which no connect accepts, if the table cannot hold it.
@@ -236,6 +319,11 @@ impl Net {
     /// Forget what an owner resolved (its app exited).
     pub fn forget(&mut self, owner: u32) {
         self.names.purge(owner);
+    }
+    /// Answer an owner's DNS question to the resolver (names::answer),
+    /// never giving a name an address `live` holds.
+    pub fn answer_dns(&mut self, owner: u32, query: &[u8], live: &names::Live) -> Option<Vec<u8>> {
+        names::answer(&mut self.names, owner, query, &mut |ip| live.holds(ip))
     }
     /// Start a connection of the Open Runtime's own; returns the slot.
     pub fn connect(&mut self, ip: u32, port: u16) -> Result<usize, i32> {
@@ -332,15 +420,22 @@ impl Net {
         n
     }
     pub fn recv(&mut self, slot: usize, max: usize) -> Vec<u8> {
-        let n = (self.rx_ready(slot) as usize).min(max);
+        let mut out = alloc::vec![0; (self.rx_ready(slot) as usize).min(max)];
+        let n = self.recv_into(slot, &mut out);
+        out.truncate(n);
+        out
+    }
+    /// At most `out.len()` received bytes into `out`, allocating nothing
+    /// (the network bridge reads into its window): how many.
+    pub fn recv_into(&mut self, slot: usize, out: &mut [u8]) -> usize {
+        let n = (self.rx_ready(slot) as usize).min(out.len());
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         let tail = get(slot, 10);
-        let mut out = Vec::with_capacity(n);
-        for k in 0..n {
-            out.push(unsafe { rx(slot).add((tail.wrapping_add(k as u32) % RX) as usize).read_volatile() });
+        for (k, o) in out[..n].iter_mut().enumerate() {
+            *o = unsafe { rx(slot).add((tail.wrapping_add(k as u32) % RX) as usize).read_volatile() };
         }
         set(slot, 10, tail.wrapping_add(n as u32));
-        out
+        n
     }
     /// A UDP or listening socket's local address: (the phone's address on the
     /// network, port); an accepted connection's peer.
@@ -376,6 +471,14 @@ impl Net {
     }
     /// The next datagram a UDP slot received: its source and payload.
     pub fn recv_datagram(&mut self, slot: usize) -> Option<((u32, u16), Vec<u8>)> {
+        let mut out = alloc::vec![0; self.rx_ready(slot) as usize];
+        let (from, n) = self.recv_datagram_into(slot, &mut out)?;
+        out.truncate(n);
+        Some((from, out))
+    }
+    /// The next datagram's source, and its payload into `out` (cut to fit),
+    /// allocating nothing: how many bytes of it.
+    pub fn recv_datagram_into(&mut self, slot: usize, out: &mut [u8]) -> Option<((u32, u16), usize)> {
         let ready = self.rx_ready(slot) as usize;
         if ready < 2 {
             return None;
@@ -387,11 +490,16 @@ impl Net {
         if ready < body + 2 || body < 7 {
             return None;
         }
-        let frame = self.recv(slot, body + 2);
-        let ip = u32::from_le_bytes(frame[2..6].try_into().unwrap());
-        let port = u16::from_le_bytes([frame[6], frame[7]]);
-        let skip = 9 + frame[8] as usize;
-        Some(((ip, port), frame.get(skip..).unwrap_or(&[]).to_vec()))
+        let head: [u8; 9] = core::array::from_fn(|k| at(k as u32));
+        let ip = u32::from_le_bytes(head[2..6].try_into().unwrap());
+        let port = u16::from_le_bytes([head[6], head[7]]);
+        let skip = (9 + head[8] as usize).min(body + 2);
+        let n = (body + 2 - skip).min(out.len());
+        for (k, o) in out[..n].iter_mut().enumerate() {
+            *o = at((skip + k) as u32);
+        }
+        set(slot, 10, tail.wrapping_add((body + 2) as u32));
+        Some(((ip, port), n))
     }
     pub fn shutdown_send(&mut self, slot: usize) {
         if get(slot, 11) == 0 {

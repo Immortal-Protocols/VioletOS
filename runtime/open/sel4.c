@@ -56,9 +56,11 @@ int open_cnode_copy(unsigned root, unsigned dest, unsigned bits, unsigned src_ro
                     unsigned src, unsigned src_bits) {
   return seL4_CNode_Copy(root, dest, bits, src_root, src, src_bits, seL4_AllRights);
 }
+/* `rights` is seL4_CapRights_t's word: write 1, read 2, grant 4, grant-reply 8. */
 int open_cnode_mint(unsigned root, unsigned dest, unsigned bits, unsigned src_root,
-                    unsigned src, unsigned src_bits, unsigned badge) {
-  return seL4_CNode_Mint(root, dest, bits, src_root, src, src_bits, seL4_AllRights, badge);
+                    unsigned src, unsigned src_bits, unsigned rights, unsigned badge) {
+  seL4_CapRights_t r = seL4_CapRights_new(rights >> 3 & 1, rights >> 2 & 1, rights >> 1 & 1, rights & 1);
+  return seL4_CNode_Mint(root, dest, bits, src_root, src, src_bits, r, badge);
 }
 int open_cnode_delete(unsigned root, unsigned slot, unsigned bits) {
   return seL4_CNode_Delete(root, slot, bits);

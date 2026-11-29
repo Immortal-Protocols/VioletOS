@@ -64,7 +64,7 @@ struct process {
 // Camera (25) serves the image sensors to the Open Runtime.
 enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = COUNT + 9,
        CAMERA = COUNT + 10,
-       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 3, LANE_BASE = 0x07400000,
+       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 4, LANE_BASE = 0x07400000,
        RUNTIME_AUDIO_SLOT = 2, AUDIO_POWER_SLOT = 6, CAMERA_POWER_SLOT = 6,
        // Badges 16 and up mean faults, so Audio's and Camera's supervisor
        // requests use app identities that never hold the lifecycle endpoint.
@@ -100,6 +100,20 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
        // The Open Runtime's own kernel objects: its endpoints, Reply objects
        // and threads (the apps' are the process manager's).
        OPEN_OWN_KERNEL_BITS = 20 };
+// The network bridge (28, services/net/), AArch64 only: open apps' sockets
+// and the phone's resolver. It maps the pages Radio (on QEMU the emulator's
+// host relay) serves sockets through, at 0x09400000 as the Open Runtime did,
+// and the Open Runtime, which forwards its apps' calls over one endpoint
+// (its slot OPEN_SLOT_NET) and a 64 KiB window, no longer maps them: only
+// the Bluetooth pages between them stay the Open Runtime's. It gets 1 MiB of
+// private heap (the resolver's whole table and one request; process.rs; on
+// the handset from a spare untyped, net_heap_pages) and
+// no other capability. A fault in it restarts it alone (net_warm_restart).
+// An AArch64 catalog with an Open Runtime and no bridge is refused (parse);
+// the 32-bit Open Runtime keeps its sockets itself and its catalog has no bridge.
+enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BYTES = 0x100000,
+       NET_WINDOW = 0x09300000, OPEN_NET_WINDOW = 0x09190000, NET_WINDOW_PAGES = 16,
+       NET_PAGES = 0x09400000, NET_PAGES_END = 0x094d0000, NET_BT = 0x09440000, NET_BT_END = 0x09443000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
 // its image may run on up to 0x180000, well below its IPC buffer at 0x200000.
@@ -221,7 +235,7 @@ static unsigned package_version(const struct package *p) {
 // below the stack at 0x13e000 (Runtime: 0x38000, under its larger stack).
 static bool own_stack(unsigned id) {
   return id == TOUCH || id == DISPLAY || id == STORAGE || id == RADIO || id == POWER ||
-         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR;
+         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET;
 }
 static unsigned package_window(unsigned id) {
   return id == RUNTIME ? 0x38000 : id == OPEN_RT ? OPEN_WINDOW : own_stack(id) ? SERVICE_WINDOW : 0x3e000;
@@ -238,7 +252,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
-  allowed_id |= p->id == SENTINEL || p->id == PROCMGR;
+  allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && p->id == NET);
 #ifdef VIOLET_MOTO
   allowed_id |= p->id == USB_DIAG;
 #endif
@@ -318,6 +332,9 @@ static bool parse(const struct archive *a, unsigned limit) {
   // Nor without the process manager, which holds its apps' memory (system/procmgr).
   if (found[OPEN_RT] && !found[PROCMGR])
     return false;
+  // On AArch64 nor without the network bridge, which holds its sockets (services/net).
+  if (VM_AARCH64 && found[OPEN_RT] && !found[NET])
+    return false;
   catalog_floors = floor_bytes ? floors : 0;
   catalog_floor_bytes = floor_bytes;
   for (unsigned i = 1; i < COUNT; i++)
@@ -331,6 +348,7 @@ static bool parse(const struct archive *a, unsigned limit) {
   procs[CAMERA].package = found[CAMERA];
   procs[SENTINEL].package = found[SENTINEL];
   procs[PROCMGR].package = found[PROCMGR];
+  procs[NET].package = found[NET];
   return true;
 }
 static void grant(struct task *t, unsigned slot, seL4_CPtr ep, unsigned badge,
@@ -381,6 +399,9 @@ static unsigned stack_top(unsigned id) {
          : id == OPEN_RT || id == PROCMGR ? OPEN_STACK_TOP : own_stack(id) ? SERVICE_STACK_TOP : STACK_TOP;
 }
 static seL4_CPtr spare_ram(unsigned type, unsigned bits);
+#if defined(VIOLET_MOTO) && VM_AARCH64
+static seL4_CPtr net_heap_pages(void);
+#endif
 static void prepare_process(unsigned id) {
   struct process *p = &procs[id];
   const struct package *pkg = p->package;
@@ -413,6 +434,22 @@ static void prepare_process(unsigned id) {
   // The Sentinel's heap: zeroed, private.
   if (id == SENTINEL)
     for (unsigned off = 0; off < SENTINEL_HEAP_BYTES; off += PAGE) private_page(p, SENTINEL_HEAP + off, 0, 0, false);
+  // The network bridge's heap (the resolver's table, a datagram at a time).
+  if (id == NET) {
+#if defined(VIOLET_MOTO) && VM_AARCH64
+    // The handset's shared untyped is 8 MiB for every component's private
+    // pages: the bridge's 1 MiB comes from a spare untyped (net_heap_pages).
+    seL4_CPtr first = net_heap_pages();
+    if (first)
+      for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE) {
+        ensure_table(t, NET_HEAP + off);
+        check(seL4_ARM_Page_Map(first + off / PAGE, t->pd, NET_HEAP + off, seL4_CapRights_new(0, 0, 1, 1),
+                                seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));
+      }
+    else
+#endif
+      for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE) private_page(p, NET_HEAP + off, 0, 0, false);
+  }
 #ifdef VIOLET_MOTO
   if (pkg->id==RADIO && (pkg->abi==(3|ABI_ARCH) || pkg->abi==(4|ABI_ARCH)))
     for (unsigned off=0;off<(pkg->abi==(4|ABI_ARCH) ? 0x30000u : 0x20000u);off+=PAGE) private_page(p,0x02800000+off,0,0,false);
@@ -854,6 +891,7 @@ static const char *title(const struct package *p) {
   if (p->id == CAMERA) return camera_name;
   if (p->id == SENTINEL) return "SENTINEL\0\0\0\0\0\0\0";
   if (p->id == PROCMGR) return "PROCESS MANAGER";
+  if (p->id == NET) return "NETWORK BRIDGE\0";
   if (p->id == AUDIO) return audio_name;
   if (p->id == OPEN_RT) return open_name;
   return p->id >= 11 ? (const char *)p->bytes + p->size - 16 : names[p->id];
@@ -872,9 +910,10 @@ static bool update_catalog(unsigned id, bool remove) {
   if (remove && id >= STORAGE && id <= POWER) return false;
 #endif
   bool known = (id > 0 && id < COUNT && id != PACKAGES) || id == AUDIO || id == OPEN_RT || id == CAMERA;
-  known |= id == SENTINEL || id == PROCMGR;
-  // The Open Runtime does not run without the Sentinel and the process manager (parse): they stay.
-  if (remove && (id == SENTINEL || id == PROCMGR) && procs[OPEN_RT].package) return false;
+  known |= id == SENTINEL || id == PROCMGR || (VM_AARCH64 && id == NET);
+  // The Open Runtime does not run without the Sentinel, the process manager
+  // and (AArch64) the network bridge (parse): they stay.
+  if (remove && (id == SENTINEL || id == PROCMGR || id == NET) && procs[OPEN_RT].package) return false;
 #ifdef VIOLET_MOTO
   if (usb_trial_bytes && id != USB_DIAG) return false;
   if (id == USB_DIAG) known = !remove && usb_trial_bytes && usb_trial_generation == generation;
@@ -892,7 +931,7 @@ static bool update_catalog(unsigned id, bool remove) {
     return false;
   unsigned count = 0, length = 0;
   for (unsigned i = 1; i < TOTAL; i++) {
-    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR) continue;
+    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR && i != NET) continue;
     const struct package *p = i == id ? (remove ? 0 : inbox) : procs[i].package;
     if (!p || i == PACKAGES)
       continue;
@@ -1016,6 +1055,24 @@ static seL4_CPtr section_pages(seL4_CPtr untyped) {
   next_slot += SECTION_PAGES;
   return first;
 }
+// The network bridge's heap (NET_HEAP_BYTES, 1 MiB): 256 fresh, zeroed pages
+// from a spare untyped of exactly that size, else from a larger spare one
+// (never the shared one); 0 when there is none.
+_Static_assert(NET_HEAP_BYTES == SECTION_PAGES * PAGE, "the bridge's heap is one section");
+static seL4_CPtr net_heap_pages(void) {
+  for (unsigned i = 0; i < boot->untyped.end - boot->untyped.start; i++) {
+    seL4_CPtr u = boot->untyped.start + i;
+    if (boot->untypedList[i].isDevice || u == ram || boot->untypedList[i].sizeBits != 20) continue;
+    if (boot->empty.end - next_slot < SECTION_PAGES) stop();
+    if (!seL4_Untyped_Retype(u, seL4_ARM_SmallPageObject, 0, seL4_CapInitThreadCNode, 0, 0, next_slot, SECTION_PAGES)) {
+      seL4_CPtr first = next_slot;
+      next_slot += SECTION_PAGES;
+      return first;
+    }
+  }
+  seL4_CPtr untyped = spare_ram_in(seL4_UntypedObject, 20, false);
+  return untyped ? section_pages(untyped) : 0;
+}
 // Map a section's pages at `va`: copies of them when `copy` (the originals stay where they are).
 static void map_section(seL4_CPtr first, struct task *t, seL4_Word va, seL4_CapRights_t rights,
                         seL4_ARM_VMAttributes attrs, bool copy) {
@@ -1101,6 +1158,14 @@ volatile unsigned open_setup[4], open_fault[6];
 #if VM_AARCH64
 volatile unsigned last_fault[6];
 #endif
+// Who maps the socket pages (NET_PAGES, less the Bluetooth pages): the
+// network bridge when it runs, otherwise the Open Runtime (`open`).
+static inline bool net_page(seL4_Word va) {
+  return va >= NET_PAGES && va < NET_PAGES_END && !(va >= NET_BT && va < NET_BT_END);
+}
+static inline struct task *net_task(struct task *open) {
+  return procs[NET].task.pd ? &procs[NET].task : open;
+}
 static void give_open(unsigned slot, seL4_CPtr cap) {
   check(seL4_CNode_Copy(procs[OPEN_RT].task.caps, slot, OPEN_BITS, seL4_CapInitThreadCNode, cap, SEL4_DEPTH,
                         seL4_AllRights));
@@ -1316,7 +1381,8 @@ static void open_runtime(void) {
     unsigned frame = create(ram, large ? seL4_ARM_LargePageObject : seL4_ARM_SmallPageObject);
     if (!off) fill_frame(frame, (const unsigned char *)net_mapped, sizeof net_mapped);
     map_shared(frame, &procs[RADIO].task, 0x0b000000 + off, seL4_AllRights);
-    map_shared(frame, t, 0x09400000 + off, seL4_AllRights);
+    // The network bridge's when it runs (AArch64), else the Open Runtime's.
+    map_shared(frame, net_task(t), 0x09400000 + off, seL4_AllRights);
     off += large ? 0x10000 : PAGE;
   }
   // Bluetooth HCI for open apps (runtime/open/hci.rs): a control page with the
@@ -1517,7 +1583,7 @@ static void wire(void) {
   // and become permanent (until power-off) once this one has run healthy.
   package_floor_begin();
   for (unsigned id = 1; id < TOTAL; id++)
-    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR) &&
+    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET) &&
         id != PACKAGES && procs[id].package)
       package_floor_ran(id, package_version(procs[id].package));
   if (source && catalog_floors)
@@ -1557,6 +1623,22 @@ static void wire(void) {
         unsigned reply = create(ram, seL4_ARM_SmallPageObject);
         map_shared(reply, &procs[SENTINEL].task, SENTINEL_REPLY + i * PAGE, seL4_AllRights);
         map_shared(reply, &procs[OPEN_RT].task, OPEN_SENTINEL_REPLY + i * PAGE, seL4_CanRead);
+      }
+    }
+  }
+  if (procs[NET].package && procs[OPEN_RT].package) {
+    // Only the Open Runtime calls the network bridge, and the bridge calls
+    // nobody. It runs while the Open Runtime waits for its answer: at its priority.
+    prepare_process(NET);
+    procs[NET].ep = create(ram, seL4_EndpointObject);
+    grant(&procs[NET].task, 1, procs[NET].ep, 0, true);
+    check(seL4_TCB_SetPriority(procs[NET].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    if (procs[OPEN_RT].task.pd) {
+      grant(&procs[OPEN_RT].task, OPEN_SLOT_NET, procs[NET].ep, OPEN_RUNTIME_BADGE, false);
+      for (unsigned i = 0; i < NET_WINDOW_PAGES; i++) {
+        unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+        map_shared(frame, &procs[NET].task, NET_WINDOW + i * PAGE, seL4_AllRights);
+        map_shared(frame, &procs[OPEN_RT].task, OPEN_NET_WINDOW + i * PAGE, seL4_AllRights);
       }
     }
   }
@@ -1634,6 +1716,9 @@ static void wire(void) {
   for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
     struct device_page d = devices[i];
     struct task *t = &procs[d.id].task;
+    // The socket pages are the network bridge's when it runs (the rows say
+    // OPEN_RT, the 32-bit system's owner); the Bluetooth pages stay.
+    if (d.id == OPEN_RT && net_page(d.va)) t = net_task(t);
     if (!t->pd)
       continue;
     // The root key blob (crypt cluster) is read-only to Storage, so a
@@ -2038,6 +2123,21 @@ static unsigned suspend_since(unsigned since, unsigned long long now);
 #else
 #define SUSPEND_SINCE(t) (t)
 #endif
+// Fault containment for the network bridge (services/net/process.rs): a
+// fault in it starts its thread again at the package entry on a fresh stack,
+// as for the Open Runtime and under the same limits (open_recover.h). The
+// bridge then answers the request it was serving with EIO (the Open Runtime
+// is waiting in that call), starts its heap and resolver afresh and keeps
+// its slot table, so open sockets go on. Past the limits a bridge fault is
+// handled as any component's: the system is wired again.
+static struct open_warm net_warm;
+static bool net_warm_restart(void) {
+  if (!procs[NET].task.thread ||
+      !open_warm_allowed(&net_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
+    return false;
+  seL4_UserContext regs = {.pc = BASE, .sp = stack_top(NET), .VM_ARG0 = NET};
+  return !seL4_TCB_WriteRegisters(procs[NET].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
 static unsigned stalled(unsigned timeout) {
   unsigned long long now64 = ticks64();
   unsigned now = (unsigned)now64;
@@ -2652,6 +2752,8 @@ void root_main(seL4_BootInfo *bi) {
         for (unsigned i = 0; i < 6; i++) ((volatile unsigned *)0x09202000)[55 + i] = last_fault[i];
 #endif
 #endif
+        // The network bridge alone starts again; nothing else is touched.
+        if (badge == 16 + NET && net_warm_restart()) continue;
 #ifdef VIOLET_TEST_ISOLATION
         if (seL4_MessageInfo_get_label(msg) == seL4_Fault_VMFault &&
             seL4_GetMR(1) == report[0])

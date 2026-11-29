@@ -1,7 +1,8 @@
-//! Socket system calls: IPv4 TCP and UDP through Radio (net.rs), loopback
+//! Socket system calls: IPv4 TCP and UDP through Radio (net.rs: on AArch64
+//! in the network bridge, component 28, which netlink.rs asks), loopback
 //! TCP and UDP inside the runtime (loopback.rs), and AF_INET6 sockets for the
-//! addresses those carry (sockaddr.rs). DNS questions to the runtime's
-//! resolver are answered here (names::answer).
+//! addresses those carry (sockaddr.rs). DNS questions to the phone's
+//! resolver go to `Net::answer_dns` (names::answer).
 //!
 //! Who may reach whom (loopback.rs `may_reach`, `serve_words`): a loopback
 //! connection or datagram reaches only a socket of the same app (App::owner)
@@ -48,18 +49,26 @@ const LOOP_DATAGRAMS: usize = 256;
 /// The resolver programs are told to ask (/etc/resolv.conf).
 pub const NAMESERVER: u32 = 0x0a00_0035; // 10.0.0.53
 
-/// A socket of some app still holds `ip` (as its peer, or as a destination the
-/// Shield allowed): the resolver must not give the address to another name.
-/// A file that is being changed right now counts as holding it.
-fn address_live(apps: &[Option<super::App>], ip: u32) -> bool {
-    apps.iter().flatten().flat_map(|a| a.fds.iter().flatten()).any(|f| match f.try_borrow() {
-        Ok(file) => match &file.kind {
-            Kind::Tcp { peer, .. } => peer.0 == ip,
-            Kind::Udp { peer, allowed, .. } => peer.is_some_and(|p| p.0 == ip) || allowed.iter().any(|a| a.0 == ip),
-            _ => false,
-        },
-        Err(_) => true,
-    })
+/// The stand-in addresses some app's socket still holds (as its peer, or as
+/// a destination the Shield allowed): the resolver must not give them to
+/// another name. A file that is being changed right now holds them all.
+fn live_addresses(apps: &[Option<super::App>]) -> names::Live {
+    let mut live = names::Live { addresses: Vec::new(), all: false };
+    for f in apps.iter().flatten().flat_map(|a| a.fds.iter().flatten()) {
+        match f.try_borrow() {
+            Ok(file) => match &file.kind {
+                Kind::Tcp { peer, .. } => live.addresses.push(peer.0),
+                Kind::Udp { peer, allowed, .. } => live.addresses.extend(peer.iter().chain(allowed.iter()).map(|a| a.0)),
+                _ => {}
+            },
+            Err(_) => live.all = true,
+        }
+    }
+    // Only the resolver's own addresses matter to it.
+    live.addresses.retain(|&ip| names::is_stand_in(ip));
+    live.addresses.sort_unstable();
+    live.addresses.dedup();
+    live
 }
 
 /// The TCP (or UDP) port a socket holds: a listener's, or one bound and
@@ -754,8 +763,8 @@ impl Runtime {
             _ => None,
         };
         if let Some(from) = question {
-            let apps = &self.apps;
-            let answer = names::answer(&mut self.net.names, pid, &data, &mut |ip| address_live(apps, ip));
+            let live = live_addresses(&self.apps);
+            let answer = self.net.answer_dns(pid, &data, &live);
             if let (Some(answer), Kind::Udp { replies, .. }) = (answer, &mut f.borrow_mut().kind) {
                 // A program that asks and never reads loses the oldest answers.
                 if replies.len() >= MAX_REPLIES {

@@ -272,7 +272,9 @@ impl Server {
     }
 
     fn thread(&mut self, j: usize, slot: u32, badge: u32, rt_tcb: u32, rt_sc: u32) -> Result<(), i32> {
-        if slot >= (1 << APP_CNODE_BITS) - 2 {
+        // The badge names this slot and thread and no other: a fault from
+        // here is never taken for another app's.
+        if slot >= (1 << APP_CNODE_BITS) - 2 || badge != proto::fault_badge(j, slot as usize) {
             return Err(proto::EINVAL);
         }
         let cnode = self.cnodes[j];
@@ -280,7 +282,7 @@ impl Server {
         let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
         let tcb = s.object(k, Object::Tcb, 0)?;
         let ep_slot = slot + 1;
-        sys::mint_fault_ep(cnode, ep_slot, APP_CNODE_BITS, badge)?;
+        sys::mint_fault_ep(cnode, ep_slot, APP_CNODE_BITS, badge, proto::FAULT_EP_RIGHTS)?;
         sys::tcb_configure(tcb, ep_slot, cnode, APP_CNODE_BITS, s.pd)?;
         sys::give_runtime(rt_tcb, tcb)?;
         if sys::mcs() && rt_sc != 0 {

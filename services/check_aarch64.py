@@ -124,6 +124,7 @@ def crates(target, out, with_open):
         "open": REPO / "runtime/open/mod.rs",
         "sentinel": REPO / "system/sentinel/process.rs",
         "procmgr": REPO / "system/procmgr/process.rs",
+        "net": REPO / "services/net/process.rs",
         "package_manager": REPO / "system/package-manager/process.rs",
     }
     if target == "moto":
@@ -136,7 +137,7 @@ def crates(target, out, with_open):
     if target == "moto":
         manifest.append({"id": 21, "name": "usb-diagnostics"})
         keep = {"launcher", "runtime", "touch", "display", "storage", "power", "radio", "usb-diagnostics",
-                "audio", "open", "camera", "sentinel", "procmgr"}
+                "audio", "open", "camera", "sentinel", "procmgr", "net"}
         manifest = [item for item in manifest if item["name"] in keep]
     manifest.append({"id": 9, "name": "package_manager"})
     result = []
@@ -183,12 +184,12 @@ def crates(target, out, with_open):
                            journal=REPO / "services/storage/journal.rs",
                            blockdev=REPO / "services/storage/blockdev.rs")
             body = "storage::storage_task()"
-        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr") else ""
+        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net") else ""
         text = ("#![no_std]\n#![allow(dead_code)]\n" + prelude
                 + "".join(f"#[path={json.dumps(str(v))}] mod {k};\n" for k, v in modules.items())
                 + '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n'
                 + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;' + body + "}\n")
-        small = name in ("open", "sentinel", "procmgr")
+        small = name in ("open", "sentinel", "procmgr", "net")
         flags = ["-Copt-level=z" if small else "-Copt-level=s", *(["-Clto=fat"] if small else []), "-Ccodegen-units=1"]
         if target == "moto" and name in ("power", "open", "launcher", "display", "procmgr"):
             flags += ["--cfg", "moto_board"]
