@@ -100,6 +100,7 @@ impl Host {
         }
         write(RESPONSE, 0);
         write(RESPONSE + 4, 0);
+        write(RESPONSE + 12, 0);
         write(DMA, (1 << 28) | (direction << 25) | (1 << 24));
         write(DMA + 8, 15);
         write(DMA + 16, DMA_PA + 1024);
@@ -134,6 +135,7 @@ impl Host {
         if (read(DMA + 8) & 15) != 0
             || read(RESPONSE) & 0xff != 0x21
             || read(RESPONSE + 4) & 0xffff0000 != 0
+            || read(RESPONSE + 12) != 0 // residual byte count
         {
             self.cached = None;
             return Err(());

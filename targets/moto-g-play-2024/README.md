@@ -50,7 +50,10 @@ build/sel4/fogona/fogona-host status
 
 The test phone has a 500 MiB logical partition named `violetdata`. On the
 first temporary boot with UFS enabled, the Open Runtime mounted `/data` with
-status 0 and reported 131,068 KiB free for installed apps. UFS LUN 4 uses
+status 0 and reported 131,068 KiB free for installed apps. A Home test
+program wrote and synced 9,049 bytes. The phone rebooted through stock
+Android. A second temporary VioletOS image reopened the file, compared
+every byte and removed the test file. UFS LUN 4 uses
 4 KiB native blocks. Storage finds `super` in its GPT, validates Android’s
 logical partition metadata, then translates reads and writes through the
 live extent list. On this handset the allocation occupies five extents.
@@ -81,8 +84,9 @@ conflicting slot maps, missing backup metadata and damaged checksums.
 Power reads the PM6125 PON real-time key status on the application
 processor’s SPMI observer channel (APID 0x8e). The Open Runtime handles
 short presses and the long-press power menu. The Power service can request
-PSCI SYSTEM_OFF through a capability restricted to that function. Physical
-sleep/wake and shutdown still need handset acceptance. Battery percentage
+PSCI SYSTEM_OFF through a capability restricted to that function. A handset trial
+logged `screen off` and `screen on` from two physical button presses and
+returned to the foreground. Full shutdown still needs handset acceptance. Battery percentage
 is unavailable until the Richtek RT9426A gauge on GENI I²C is supported.
 
 The radio service inspects the Qualcomm SMEM partition table for the
@@ -104,6 +108,16 @@ exchange. [Linux GLINK over SMEM](https://github.com/torvalds/linux/blob/v6.12/d
 and [ath10k SNOC](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/ath/ath10k/snoc.c)
 describe the transports.
 
+To stage these files for native radio development, run the extractor against
+the same local RETUS ZIP used for touch. It checks the factory radio image
+digest, compares the metadata to its header and authentication segment and bounds each loadable segment
+against the modem reservation. The resulting archive stays under `build/`.
+
+```sh
+build/sel4/venv/bin/python -m pip install dissect.extfs
+build/sel4/venv/bin/python targets/moto-g-play-2024/extract_wlan.py /path/to/factory.zip
+```
+
 ## Boot slots and handset acceptance
 
 On November 28, 2026, stock Android completed boot on slot A and the
@@ -117,5 +131,4 @@ components on B before choosing a recovery or installation procedure.
 Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
 the Open Runtime log. The host’s `touch` command injects input and masks the
-physical panel for the rest of that boot. Write and sync a file in `/data`,
-reboot, and verify its contents before relying on the volume for daily use.
+physical panel for the rest of that boot.
