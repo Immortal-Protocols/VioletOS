@@ -40,6 +40,9 @@ const KEY_WINDOW: usize = 0x0981_0000;
 const STATUS: usize = 0x0981_1000;
 const OVL: usize = 0x0982_0000;
 const LARB0: usize = 0x0982_1000;
+/// The M4U (0x10205000, read-only): the IOMMU on larb0's way to memory,
+/// which the supervisor programs (system/supervisor/m4u.rs).
+const M4U: usize = 0x0982_2000;
 /// Where scanout and the Open Runtime's surface are (supervisor.c).
 const SCANOUT_PA: u32 = 0x7945_0000;
 const OPEN_SURFACE_PA: u32 = 0xc600_0000;
@@ -168,6 +171,14 @@ impl Board {
         for i in 0..16 {
             put(240 + i, larb(4 * i));
             put(256 + i, larb(0x380 + 4 * i));
+        }
+        // Words 272-335 the M4U's 0x000-0x0ff, 336-367 its 0x100-0x17f.
+        let m4u = |r: usize| unsafe { ((M4U + r) as *const u32).read_volatile() };
+        for i in 0..64 {
+            put(272 + i, m4u(4 * i));
+        }
+        for i in 0..32 {
+            put(336 + i, m4u(0x100 + 4 * i));
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         put(0, STATUS_MAGIC);

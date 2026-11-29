@@ -208,7 +208,7 @@ int main(int argc,char **argv) {
             // registers as they read now.
             static unsigned char d[32*64];
             rc=0;
-            for (uint16_t p=0;p<17 && !rc;p++) rc=libusb_control_transfer(chosen,0xc0,0x46,0,p,d+64*p,64,3000)!=64;
+            for (uint16_t p=0;p<27 && !rc;p++) rc=libusb_control_transfer(chosen,0xc0,0x46,0,p,d+64*p,64,3000)!=64;
             #define W(i) word(d+4*(i))
             if (!rc && W(0)!=0x31534456) { fputs("Display has not written its status page (an older image?)\n",stderr); rc=1; }
             if (!rc) {
@@ -223,9 +223,12 @@ int main(int argc,char **argv) {
                 for (unsigned n=0;n<4;n++)
                     printf("  L%u CON %08x SIZE %08x OFFSET %08x PITCH %08x ADDR %08x RDMA %08x GMC %08x\n",n,
                            W(16+12+8*n),W(16+14+8*n),W(16+15+8*n),W(16+17+8*n),W(144+8*n),W(16+48+8*n),W(16+50+8*n));
-                const char *names[]={"OVL0 0x000","OVL0 0xf40","OVL0 0x200","larb0 0x000","larb0 0x380"};
-                const unsigned at[]={16,144,176,240,256}, count[]={128,32,64,16,16};
-                for (unsigned b=0;b<5;b++) {
+                printf("M4U PT_BASE %08x CTRL %08x IVRP %08x VLD_PA_RNG %08x INT %08x %08x FAULT %08x VA %08x PA %08x ID %08x\n",
+                       W(272),W(336+4),W(336+5),W(336+6),W(336+8),W(336+9),W(336+13),W(336+15),W(336+16),W(336+20));
+                const char *names[]={"OVL0 0x000","OVL0 0xf40","OVL0 0x200","larb0 0x000","larb0 0x380","M4U 0x000","M4U 0x100",
+                                     "at start: M4U 0x000","at start: sysirq 0xa80","at start: larb0 0x380"};
+                const unsigned at[]={16,144,176,240,256,272,336,368,400,420}, count[]={128,32,64,16,16,64,32,32,20,8};
+                for (unsigned b=0;b<10;b++) {
                     printf("%s:",names[b]);
                     for (unsigned i=0;i<count[b];i++) printf("%s%08x",i%8?" ":"\n  ",W(at[b]+i));
                     putchar('\n');

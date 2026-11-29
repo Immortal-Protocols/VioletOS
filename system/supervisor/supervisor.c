@@ -509,14 +509,29 @@ static void *device(unsigned id, unsigned pa, unsigned va, unsigned bits) {
 #ifdef VIOLET_MOTO
 // Share an already allocated device frame with the supervisor without
 // allocating the same physical address from its untyped a second time.
-static void board_device(unsigned id, unsigned pa, unsigned va, unsigned root_va) {
-  device(id, pa, va, 12);
+// The device frame the last mapping made (LAST_FRAME), also mapped writable
+// and uncached into the supervisor at root_va, whatever rights the process got.
+static void root_device(unsigned root_va) {
   unsigned frame = LAST_FRAME;
   ensure_table(&bootstrap, root_va);
   unsigned copy = next_slot++;
   check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
                         seL4_CapInitThreadCNode, frame, SEL4_DEPTH, seL4_AllRights));
   check(seL4_ARM_Page_Map(copy, bootstrap.pd, root_va, seL4_AllRights, seL4_ARM_ExecuteNever));
+}
+static void board_device(unsigned id, unsigned pa, unsigned va, unsigned root_va) {
+  device(id, pa, va, 12);
+  root_device(root_va);
+}
+// The display engine's way to memory before Display starts: words 368-427
+// of Display's status page (moto-package display-status) get what the
+// bootloader left in the M4U (0x000-0x07f), the interrupt polarity
+// (sysirq, MCUCFG 0xa80-0xacf) and SMI larb0's ports (0x380-0x39f).
+static void display_engine(volatile unsigned *status) {
+  volatile unsigned *m4u = (void *)0x09709000, *mcucfg = (void *)0x0970c000, *larb = (void *)0x0970b000;
+  for (unsigned i = 0; i < 32; i++) status[368 + i] = m4u[i];
+  for (unsigned i = 0; i < 20; i++) status[400 + i] = mcucfg[0xa80 / 4 + i];
+  for (unsigned i = 0; i < 8; i++) status[420 + i] = larb[0x380 / 4 + i];
 }
 #endif
 static void reset_allocator(void) {
@@ -1642,6 +1657,15 @@ static void wire(void) {
   // MCUCFG: the CPU clusters' clock dividers and muxes, for Power's frequency
   // scaling. (Device windows are made in ascending physical order, memory.h.)
   device(POWER, 0x10200000, 0x09002000, 12);
+  root_device(0x0970c000); // and the interrupt polarity (sysirq, +0xa80) for display_engine
+  if (procs[DISPLAY].task.pd) {
+    // The M4U, the IOMMU between the display engine's memory port (SMI larb0)
+    // and memory (m4u.rs): read-only for Display, which reports it
+    // (moto-package display-status); the supervisor's to program, at 0x09709000.
+    mapping = &procs[DISPLAY].task;
+    map_device_rights(0x10205000, 0x09822000, 12, seL4_CanRead);
+    root_device(0x09709000);
+  }
   if (procs[AUDIO].package) {
     mapping = &procs[AUDIO].task;
     map_device(0x11007000, 0x09004000, 12); // I2C0: FS1603 speaker amplifier
@@ -1685,6 +1709,7 @@ static void wire(void) {
     // DISP_RDMA0: device frames come from their untyped in ascending order.
     mapping = &procs[DISPLAY].task;
     map_device_rights(0x14003000, 0x09821000, 12, seL4_CanRead);
+    root_device(0x0970b000); // larb0's ports, the supervisor's to switch to the M4U
 #ifdef VIOLET_DISPLAY_OVERLAY
     map_device_rights(0x1400b000, 0x09820000, 12, seL4_AllRights);
 #else
@@ -1695,6 +1720,8 @@ static void wire(void) {
     unsigned display_status = create(ram, seL4_ARM_SmallPageObject);
     map_shared(display_status, &procs[DISPLAY].task, 0x09811000, seL4_AllRights);
     map_shared(display_status, &procs[USB_DIAG].task, 0x09209000, seL4_CanRead);
+    map_shared(display_status, &bootstrap, 0x09710000, seL4_AllRights);
+    display_engine((volatile unsigned *)0x09710000);
   } else {
     // No Display: USB Diagnostics still reads the page (display-status).
     map_shared(create(ram, seL4_ARM_SmallPageObject), &procs[USB_DIAG].task, 0x09209000, seL4_CanRead);
