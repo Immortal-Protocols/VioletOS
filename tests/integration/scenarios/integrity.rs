@@ -5,7 +5,7 @@
 //! metadata tag) over a disk the test can rewrite while the phone is off,
 //! as someone holding the eMMC can. docs/encryption-at-rest.md "Integrity".
 use crate::open::appstore::{self, Medium, Store};
-use crate::storage::{mount, writeback};
+use crate::storage::writeback;
 use crate::storage::writeback::proto;
 use crate::storage::violetfs::SealEvent;
 use crate::testdisk::TestDisk;
@@ -225,9 +225,9 @@ fn an_app_store_an_earlier_build_wrote_is_taken_once_and_sealed() {
     // taken too, and sealed: an install by the earlier build after this one.
     install(&mut w, &mut store, "mine", &program("mine"));
     let gen5 = sectors(&disk, APPS, 8);
-    let (image, kept, disk) = off(w);
+    let (image, kept, _) = off(w);
     let other = program("written by an earlier build since");
-    let mut copy1 = untagged(6, &[("old", 8, &old), ("later", 4000, &other)]);
+    let copy1 = untagged(6, &[("old", 8, &old), ("later", 4000, &other)]);
     let mut w = on(&image, &kept, 9);
     assert!(Io.write(4000, &other) && Io.write(4, &copy1) && Io.flush());
     Store::load(&mut w.rt.fs, &mut Io);
@@ -246,8 +246,6 @@ fn an_app_store_an_earlier_build_wrote_is_taken_once_and_sealed() {
     let mut w = on(&image, &kept, 11);
     Store::load(&mut w.rt.fs, &mut Io);
     assert_eq!(w.logged("put back from an older state"), 1, "{}", w.log());
-    copy1.clear();
-    let _ = disk;
 }
 
 #[test]
@@ -289,5 +287,4 @@ fn data_metadata_put_back_from_an_earlier_boot_keeps_the_phone_locked() {
         }
     }
     assert!(refused >= 2, "{refused}");
-    let _ = mount::RECORD;
 }
