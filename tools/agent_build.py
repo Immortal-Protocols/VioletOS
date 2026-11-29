@@ -14,7 +14,8 @@ offline and writes only inside DIR, so it runs inside Codex's workspace-write
 sandbox. It prints a JSON line: the program's path, size and build time.
 
 An app's manifest.txt (next to its app.txt) says what it may use on the
-phone ("caps: net mic camera audio-out hci"; runtime/open/policy.rs). The
+phone ("caps: net mic camera audio-out bluetooth"; runtime/open/policy.rs;
+raw "hci" is for the boot image's apps only). The
 program at `path` then ends with it (the manifest, its length, "VMF1"),
 which the phone splits off at install.
 

@@ -99,6 +99,14 @@ pub const KEY_DOWN: u16 = 4;
 pub const KEY_POWER: u16 = 4;
 pub const JACK: u16 = 6;
 pub const LIFECYCLE: u16 = 7;
+/// A Bluetooth keyboard typed a character: `value` is it (runtime/open/bluetooth.rs).
+pub const TEXT: u16 = 8;
+/// A Bluetooth mouse moved: x and y, `code` the wheel, `value` the buttons.
+pub const POINTER: u16 = 9;
+/// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
+pub const KEY_HID: u16 = 0x100;
+pub const KEY_ENTER: u16 = KEY_HID | 0x28;
+pub const KEY_BACKSPACE: u16 = KEY_HID | 0x2a;
 /// Lifecycle values.
 pub const FOCUS_GAINED: i32 = 1;
 pub const FOCUS_LOST: i32 = 2;

@@ -615,6 +615,17 @@ impl App {
         }
     }
 
+    /// A Bluetooth keyboard's key, into the field being typed (the same as a tap).
+    pub fn hardware_key(&mut self, key: Key) {
+        if key == Key::Go {
+            if matches!(self.page, Page::Password { .. }) {
+                self.activate(Hit::Connect);
+            }
+            return;
+        }
+        self.type_key(key);
+    }
+
     fn type_key(&mut self, key: Key) {
         if self.joining.is_some() {
             return;

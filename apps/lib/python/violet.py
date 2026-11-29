@@ -402,7 +402,7 @@ def home():
 
 
 def ask(cap, timeout=120):
-    """Ask the user for 'net', 'mic', 'camera' or 'hci' (the app must declare it
+    """Ask the user for 'net', 'mic', 'camera' or 'bluetooth' (the app must declare it
     in manifest.txt and be on screen), waiting for the answer; True if allowed.
     Call it before the first socket or open of the device: until the user
     answers, those fail with PermissionError rather than wait."""

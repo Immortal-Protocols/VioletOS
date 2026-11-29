@@ -343,7 +343,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             crypto = dest / "sentinel-crypto.o"
             run([*common, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                  "-c", repo / "services/sentinel/crypto.c", "-o", crypto])
-            tls_objects += [crypto, bearssl]
+            # The Bluetooth host's AES-128 and P-256 (services/bluetooth/crypto.c), the same BearSSL.
+            bt_crypto = dest / "bluetooth-crypto.o"
+            run([*common, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                 "-c", repo / "services/bluetooth/crypto.c", "-o", bt_crypto])
+            tls_objects += [crypto, bt_crypto, bearssl]
         if name == "radio" and target == "qemu":
             import sys
 

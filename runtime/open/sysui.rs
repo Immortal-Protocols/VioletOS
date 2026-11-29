@@ -29,6 +29,7 @@ impl Cap {
     pub const MIC: Cap = Cap(CAP_MIC);
     pub const CAMERA: Cap = Cap(CAP_CAMERA);
     pub const HCI: Cap = Cap(CAP_HCI);
+    pub const BLUETOOTH: Cap = Cap(CAP_BLUETOOTH);
     /// What the prompt says the app wants to do.
     pub fn words(self) -> Option<&'static str> {
         cap_words(self.0)
@@ -38,7 +39,8 @@ impl Cap {
             "net" => Cap::NET,
             "mic" => Cap::MIC,
             "camera" => Cap::CAMERA,
-            "bluetooth" | "hci" => Cap::HCI,
+            "bluetooth" => Cap::BLUETOOTH,
+            "hci" => Cap::HCI,
             _ => return None,
         })
     }
@@ -194,9 +196,13 @@ const USB: u8 = 8;
 const HOME: u8 = 16;
 const NOT_LOCKED: u8 = 32;
 const NOT_COVERED: u8 = 64;
-const RULES: [(&str, u8); 10] = [
+const RULES: [(&str, u8); 11] = [
     // Synthetic touches: never from an app, never onto system UI.
     ("bench", USB | NOT_COVERED),
+    // The Bluetooth host from the Mac (btlink.rs `usb`): a developer's client,
+    // a system one (bonds, pairing, connections encrypted with the bonds'
+    // keys), so never while the phone is locked.
+    ("bt", USB | NOT_LOCKED),
     ("open", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
     ("launch", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
     ("home", FRONT | NOT_LOCKED | NOT_COVERED),

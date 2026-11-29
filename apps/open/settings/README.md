@@ -3,7 +3,7 @@
 One app for the phone's settings, opened from its icon on Home:
 
 - **Wi-Fi** (below).
-- **Bluetooth**: whether the controller is on, and whether Bitchat is using it.
+- **Bluetooth** ([bluetooth.rs](src/bluetooth.rs), through `/dev/violet/bluetooth`, [services/bluetooth](../../../services/bluetooth/README.md)): **My devices** (the bonds; tap one, then **Forget** twice) and **Nearby** (devices that take connections and say their name, found by a 12-second scan when the page opens or on **Scan again**). Tap a nearby device to pair: the system's own prompt shows the six digits to compare, or to type on a keyboard, and Settings hears only whether it worked. A keyboard or mouse stays connected and reconnects by itself. A paired device that asks to pair again on its own (it lost its keys) is refused: forget it here, then pair it again. The menu row says how many devices are paired. Bluetooth runs while Wi-Fi is on.
 - **Phone Link**: Violet Shield's link to your iPhone, and Phone Internet: a pairing code to type into Violet Relay, **Turn on**/**Turn off** and **New code**. The choice and code are kept in `/data/relay`, and the Open Runtime turns Phone Internet back on after a restart.
 - **Date & Time**: the city whose date Home shows (the shared setting `time.city`), and the time there now. That time is the system clock, once the network has set it, shifted by the city's own rule ([violet::time](../../lib/violet/src/time.rs): a POSIX TZ string per city, daylight saving included, checked against tzdata 2026f for 2026 to 2031); nothing is fetched. Until the clock is set the page says so instead of showing the build time. Home still takes its own time from wttr.in.
 - **Agent Apps**: every app Violet Agent installed, with its size; **Delete** (tap twice to confirm) removes one, **Delete all** removes them all.
@@ -12,7 +12,7 @@ One app for the phone's settings, opened from its icon on Home:
 - **Power**: **Power off** (tap twice to confirm). Holding the power button offers the same from Home's power sheet.
 - **About**: the system, battery, volume and network.
 
-`SETTINGS_PREVIEW=dir cargo test -p settings` (in `apps/`) draws every page as raw 720 × 1600 RGBA, `WIFI_PREVIEW=dir` the Wi-Fi pages.
+`SETTINGS_PREVIEW=dir cargo test -p settings` (in `apps/`) draws every page as raw 720 × 1600 RGBA (the Bluetooth pages as `bluetooth-list` and `bluetooth-device`), `WIFI_PREVIEW=dir` the Wi-Fi pages. A Bluetooth keyboard types the Wi-Fi password too (Enter connects).
 
 ## Wi-Fi
 

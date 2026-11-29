@@ -1257,6 +1257,16 @@ impl Runtime {
                     None => return Done(EBUSY),
                 }
             }
+            "/dev/violet/bluetooth" => {
+                // The system's commands (pair, forget, bonds) for apps with the system capability.
+                // Places are counted per app, as the multiplexer's are.
+                let subject = self.subject(i);
+                let app = &subject.name[..(subject.name_len as usize).min(subject.name.len())];
+                match super::btlink::open(self.holds(i, super::policy::Cap::System), app) {
+                    Some(client) => Kind::Bluetooth { client },
+                    None => return Done(EBUSY),
+                }
+            }
             "/dev/null" => Kind::Null,
             "/dev/urandom" | "/dev/random" => Kind::Random,
             "/dev/tty" | "/dev/stdout" | "/dev/stderr" | "/dev/console" => Kind::Log,
@@ -1323,7 +1333,7 @@ impl Runtime {
             if self.quarantined(i) { return EACCES; }
             return self.socket_send(i, fd, buf, len, None);
         }
-        if matches!(f.borrow().kind, Kind::Hci { .. }) && self.quarantined(i) { return EACCES; }
+        if matches!(f.borrow().kind, Kind::Hci { .. } | Kind::Bluetooth { .. }) && self.quarantined(i) { return EACCES; }
         // A pipe keeps what its reader has not taken on the runtime heap:
         // bounded per pipe and per writer (lifecycle.rs `pipe_room`), and
         // only what fits is copied. No reader left: EPIPE.
@@ -1358,6 +1368,10 @@ impl Runtime {
                 len as i32
             }
             Kind::Null | Kind::Random => len as i32,
+            Kind::Bluetooth { client } => {
+                super::btlink::write(*client, &data);
+                len as i32
+            }
             Kind::Hci { client } => {
                 use super::hci::mux::Refusal;
                 if !super::hci::up() {

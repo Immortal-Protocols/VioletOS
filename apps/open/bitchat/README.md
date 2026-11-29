@@ -11,7 +11,7 @@ Tap the message box to type, then **Send**. Messages from others arrive with the
 
 ## How it works
 
-The app is a small Bluetooth LE host of its own, over `/dev/violet/hci` (one H4 packet per `read` or `write`; see [runtime/open/hci.rs](../../../runtime/open/hci.rs)).
+The app is a small Bluetooth LE host of its own, over `/dev/violet/hci` (one H4 packet per `read` or `write`; see [runtime/open/hci.rs](../../../runtime/open/hci.rs)). Raw HCI is a privileged capability (`hci`): only the boot image's apps get it. Other apps use the system's [Bluetooth host](../../../services/bluetooth/README.md) through `/dev/violet/bluetooth`.
 
 **[ble.rs](src/ble.rs): the Bluetooth side.**
 - Resets the controller, reads its buffer sizes and takes 16 random bytes (LE Rand). Those bytes, mixed with `/dev/urandom` and the time, seed a random static address and, on first start, the keys.
@@ -40,7 +40,8 @@ The app is a small Bluetooth LE host of its own, over `/dev/violet/hci` (one H4 
 - **Peripheral role only.** Peers connect to the phone; it doesn't connect to them, and it doesn't relay. It is a leaf of the mesh. Phones in range connect on their own, so chat works, but packets don't hop through VioletOS.
 - **Public channel only.** There are no private messages (Noise XX), favourites, files or location channels.
 - **Messages are at most 99 bytes.** iOS re-encodes a packet before checking its signature, and compresses payloads of 100 bytes or more. A longer message would have to match Apple's DEFLATE output byte for byte, so the app doesn't send one. Received messages of any length are fine.
-- Other apps may use Bluetooth at the same time (the runtime shares the controller), but only one app at a time can advertise: a second bitchat reports `command 2005 failed with 0c`.
+- Other apps and the system's Bluetooth host may use Bluetooth at the same time (the runtime shares the controller), but only one of them at a time can advertise: a second bitchat (or bitchat while an app advertises through `/dev/violet/bluetooth`) reports `command 2005 failed with 0c`.
+- A Bluetooth keyboard types into the message box (characters, Backspace; Enter sends).
 
 ## Testing
 

@@ -1,5 +1,5 @@
 """Wire formats shared with the supervisor. One MiB per boot catalog on QEMU,
-1.25 MiB on the handset (HANDSET_LIMIT).
+1.4375 MiB on the handset (HANDSET_LIMIT).
 
 A package is a VPK2 record: header[24] | image[size] | signature trailer[80]
 (sign.py). inspect() checks a record's shape; given the pinned keys it also
@@ -23,7 +23,7 @@ LIMIT = 1 << 20
 # The handset's built-in and installed catalogs: its catalog banks
 # (system/package-manager/catalog_volume.rs LIMIT under package_catalog) and
 # the supervisor's CATALOG_LIMIT. QEMU's staged and installed windows stay 1 MiB.
-HANDSET_LIMIT = 0x140000
+HANDSET_LIMIT = 0x170000
 
 
 def catalog_limit(target):

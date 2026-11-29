@@ -205,7 +205,12 @@ impl Display {
                     true
                 } else {
                     let name = m.text();
-                    self.ui.ask(Ask::new(m.arg, m.value, &name[..TITLE], m.tail[0] == 1))
+                    let ask = if m.value == trusted::CAP_PAIR {
+                        Ask::pair(m.arg, &name[..TITLE], &name[24..30], name[30])
+                    } else {
+                        Ask::new(m.arg, m.value, &name[..TITLE], m.tail[0] == 1)
+                    };
+                    self.ui.ask(ask)
                 };
                 if ok { Message::result(0) } else { Message::error(DENIED) }
             }

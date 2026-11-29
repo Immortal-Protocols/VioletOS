@@ -134,6 +134,12 @@ pub const EVENT_KEY_DOWN: u16 = 4;   // code = KEY_VOL_UP / KEY_VOL_DOWN / KEY_P
 pub const EVENT_KEY_UP: u16 = 5;
 pub const EVENT_JACK: u16 = 6;       // value = 0 unplugged, 1 headphones
 pub const EVENT_LIFECYCLE: u16 = 7;  // value = FOCUS_GAINED / FOCUS_LOST / SLEEP / QUIT
+/// A Bluetooth keyboard typed a character (value: its Unicode scalar). Its
+/// keys also come as EVENT_KEY_DOWN/UP with code 0x100 | the HID usage
+/// (keyboard page) or 0x1000 | usage (consumer page) (runtime/open/bluetooth.rs).
+pub const EVENT_TEXT: u16 = 8;
+/// A Bluetooth mouse moved: x and y the motion, code the wheel, value the buttons held.
+pub const EVENT_POINTER: u16 = 9;
 
 pub const KEY_VOL_UP: u16 = 1;
 pub const KEY_VOL_DOWN: u16 = 2;

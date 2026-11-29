@@ -19,6 +19,9 @@ pub mod device;
 pub mod frames;
 pub mod fs;
 pub mod hci;
+/// The Bluetooth host (services/bluetooth) and its place in the runtime.
+pub mod bluetooth;
+pub mod btlink;
 pub mod heap;
 pub mod inflate;
 pub mod iov;
@@ -379,6 +382,7 @@ impl Runtime {
         trusted_ui::boot();
         let store = if trusted_ui::opened() {
             data::load(&mut fs);
+            btlink::data_ready();
             appstore::Store::load(&mut fs)
         } else {
             log!("/data: closed until the passcode is typed");
@@ -439,6 +443,7 @@ impl Runtime {
     /// and the answers kept in /data come in now, before Home starts.
     pub fn open_data(&mut self) {
         let listed = data::load(&mut self.fs);
+        btlink::data_ready();
         self.store = appstore::Store::load(&mut self.fs);
         self.book = manifest::Book::load(&mut self.fs);
         // The Shield's mode is read from /data again (guard.rs).
@@ -1014,7 +1019,8 @@ impl Runtime {
             return;
         }
         // The panel's scan line, sampled for 200 ms (frames seen, period).
-        // "@sys frames" or "@sys bench tap X Y N": measurements, answered in the log.
+        // "@sys frames" or "@sys bench tap X Y N": measurements, answered in the log;
+        // "@sys bt LINE": a line for the Bluetooth host (btlink.rs), its answers logged as "bt-usb:".
         if let Some(line) = path.strip_prefix("@sys ") {
             // The power key's two short presses, from the cable (measuring
             // screen-off power without a hand on the phone).
@@ -1026,7 +1032,7 @@ impl Runtime {
                 return;
             }
             // Shared settings too ("@sys set relay 192.168.1.20:8787" points the agent at a relay).
-            if line.starts_with("frames") || line.starts_with("bench ") || line.starts_with("set ") || line.starts_with("get ") || line == "installed" || line == "memory"
+            if line.starts_with("frames") || line.starts_with("bench ") || line.starts_with("set ") || line.starts_with("get ") || line.starts_with("bt ") || line == "installed" || line == "memory"
                 || line.starts_with("power") || line == "wakelocks" {
                 // The trusted UI knows it is the cable, not the app in front.
                 trusted_ui::set_usb(true);
@@ -1178,6 +1184,8 @@ impl Runtime {
         self.wifi.tick(&self.fs, t0, timesync::wall_ns(t0) / 1_000_000_000);
         // Bluetooth sharing (hci.rs): its own clean-up after an app closed.
         hci::tick();
+        // The Bluetooth host (btlink.rs): HCI both ways, bonds, HID input.
+        btlink::tick(self);
         // Network time (timesync.rs).
         // Each request draws its own 64 bits; none if the generator is unseeded.
         let entropy = &mut self.entropy;
@@ -1623,7 +1631,7 @@ impl Runtime {
             .any(|t| t.index == i && t.pid == app.pid && (t.pending > 0 || now.wrapping_sub(t.last_ns) < lifecycle::GRACE_NS));
         let reason = app.path == appstore::INSTALLER || sending
             || app.fds.iter().flatten().any(|f| match f.borrow().kind {
-                Audio { .. } | Mic { .. } | Hci { .. } => true,
+                Audio { .. } | Mic { .. } | Hci { .. } | Bluetooth { .. } => true,
                 Tcp { slot: Some(s), .. } if self.net.state(s).0 == net::CONNECTING => true,
                 // A connection offered or bytes sent to it lately (sockets.rs), so a server's clients do not hang.
                 ref k => self.socket_wakes(k, now),

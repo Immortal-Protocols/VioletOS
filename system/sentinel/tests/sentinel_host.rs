@@ -30,9 +30,9 @@ use policy::port::{self, Fault};
 use policy::{Cap, Decision, Origin};
 
 const KEY: [u8; 32] = [7; 32];
-const INSTALLED: &str = "caps: net mic camera audio-out hci wifi-admin system\ndata: networks\n";
+const INSTALLED: &str = "caps: net mic camera audio-out bluetooth hci wifi-admin system\ndata: networks\n";
 const SETTINGS: &str = "caps: wifi-admin system audio-out\ndata: networks relay\ntmp: .ota-chunk\n";
-const CAPS: [Cap; 7] = [Cap::Net, Cap::AudioOut, Cap::Mic, Cap::Camera, Cap::Hci, Cap::WifiAdmin, Cap::System];
+const CAPS: [Cap; 8] = [Cap::Net, Cap::AudioOut, Cap::Mic, Cap::Bluetooth, Cap::Camera, Cap::Hci, Cap::WifiAdmin, Cap::System];
 const ORIGINS: [Origin; 3] = [Origin::Image, Origin::Installed, Origin::Other];
 const PATHS: [&str; 22] = [
     "/", "/apps", "/apps/notes/main.py", "/apps/.agent-install", "/bin/python3", "/lib/libc.so", "/etc/hosts", "/data", "/data/notes", "/data/notes/a.txt",
@@ -131,9 +131,9 @@ fn well_summed_nonsense_is_refused_not_obeyed() {
         let (words, out) = serve(e, 1, op, a, b, fields);
         assert_eq!((words[0], words[1], words[2], out.len()), (wire::REPLY_MAGIC, 1, wire::V_BAD, 0), "op {} a {} b {} {:?}", op, a, b, fields);
     };
-    // No such origin, no such capability (3 is a hole in the numbering), wrong field counts.
+    // No such origin, no such capability (8 is past the last), wrong field counts.
     bad(&mut e, wire::OP_ASK, 3, Cap::Net as u8, &[b"home", b"caps: net"]);
-    bad(&mut e, wire::OP_ASK, 0, 3, &[b"home", b"caps: net"]);
+    bad(&mut e, wire::OP_ASK, 0, 9, &[b"home", b"caps: net"]);
     bad(&mut e, wire::OP_ASK, 0, 8, &[b"home", b"caps: net"]);
     bad(&mut e, wire::OP_ASK, 0, 0, &[b"home"]);
     bad(&mut e, wire::OP_ASK, 0, 0, &[b"home", b"caps: net", b"extra"]);
@@ -147,7 +147,7 @@ fn well_summed_nonsense_is_refused_not_obeyed() {
     bad(&mut e, wire::OP_PATH, 0, 0, &[b"home", b"", &[b'/'; wire::PATH_MAX + 1]]);
     bad(&mut e, wire::OP_EXEC, 2, 0, &[b"notes", b"/apps/other/x"]);
     bad(&mut e, wire::OP_SYS, 0, 0, &[]);
-    bad(&mut e, wire::OP_RECORD, 3, 1, &[b"notes"]);
+    bad(&mut e, wire::OP_RECORD, 9, 1, &[b"notes"]);
     bad(&mut e, wire::OP_RECORD, 0, 2, &[b"notes"]);
     bad(&mut e, wire::OP_EXPORT, 0, 0, &[b"x"]);
     // Operations that do not exist, and the scorer's where there is none.

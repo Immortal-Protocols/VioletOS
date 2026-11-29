@@ -127,6 +127,8 @@ sysui.rs and Display's trusted.rs and server.rs (every rule: the passcode, its b
 | A notification shows on the lock screen only as a count | sysui.rs `summary`: Host. On screen: stand-in only (`ui_draw` paints a block when the summary is not empty). Not in QEMU now |
 | New on the host: a prompt takes every touch and the whole screen, an app cannot answer it, a prompt for an app that is not in front is never raised; a volume Storage cannot open stays locked; the idle lock; the failure count survives a restart | Host (stand-in) `trusted_ui::a_prompt_takes_the_touches_and_the_screen_and_only_the_user_answers_it`, `the_phone_locks_itself_when_left_alone`, `compositor::the_idle_lock_runs_on_displays_own_timer` (with no call from the Open Runtime), `encryption::a_volume_that_does_not_open_stays_closed_and_is_not_touched`, `encryption::wrong_passcodes_back_off_in_storage_across_a_reboot` (the count is in the key block, written by Storage before the check) |
 
+| New on the host: a Bluetooth pairing prompt over the app in front, answered only on Display's button, waiting behind a consent prompt, refused with the screen off, the pad up or the phone locked, withdrawn when the app leaves | Host (stand-in) `bluetooth::pairing_is_confirmed_on_the_trusted_ui_and_never_over_the_lock_screen` (the gate, bluetooth.rs `prompt_gate`, and `PairPrompt` are shipped; trusted_ui.rs `bt_prompt` and its EV_ANSWER branch are copied). No QEMU row (QEMU has no Bluetooth controller); seen on the handset |
+
 ## test_ota.py (`make test-ota`)
 
 | Assertion | Now |
