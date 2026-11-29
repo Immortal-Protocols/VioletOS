@@ -175,6 +175,23 @@ static void devinfo_handoff(const void *dt) {
     for (unsigned i = 0; i < 14; i++) out[2 + i] = p[words[i]];
     out[0] = 0x44455601u;
 }
+// The DRAM LK set up, for the SPM's firmware choice (Power's `power spm`,
+// targets/moto-g-pure/suspend.rs): LK writes emi_info,dram_type (low four
+// bits: 1 LPDDR3, 2 LPDDR4, 3 LPDDR4X, as the factory kernel's get_dram_type),
+// emi_info,ch_num and emi_info,rk_num into the "mediatek,emi" node. Left at
+// 0x43fffb00: "SPM" and 1 if the node has the type, then the three values.
+static void dram_handoff(const void *dt) {
+    volatile uint32_t *out = (volatile uint32_t *)0x43fffb00;
+    for (unsigned i = 0; i < 4; i++) out[i] = 0;
+    out[0] = 0x53504d00u;
+    int emi = fdt_node_offset_by_compatible(dt, -1, "mediatek,emi"), len;
+    static const char *const names[3] = {"emi_info,dram_type", "emi_info,ch_num", "emi_info,rk_num"};
+    for (unsigned i = 0; emi >= 0 && i < 3; i++) {
+        const uint32_t *p = fdt_getprop(dt, emi, names[i], &len);
+        if (p && len >= 4) out[1 + i] = fdt32_to_cpu(p[0]);
+        if (i == 0 && p && len >= 4) out[0] = 0x53504d01u;
+    }
+}
 // Bring-up: the I2C devices LK's device tree lists (its overlay is not in
 // the factory image), at 0x43fffe00: up to 15 records of four words, the
 // bus's base address, the device's address and the first eight bytes of
@@ -448,10 +465,23 @@ void prepare(const void *dt)
     extern char radio_firmware[], radio_firmware_end[];
     unsigned length = radio_firmware_end - radio_firmware;
     if (length > 0x1ffe00) return;
+#ifdef __aarch64__
+    // Suspend to RAM's breadcrumbs (kernel/sel4/aarch64/power_invoke.h,
+    // eight words at 0x43fffa00) are kept across the staging below, so after
+    // a sleep that ended in a reset `power spm 14` shows how far it got (the
+    // phone's DRAM keeps them through the watchdog's reset: measured).
+    uint32_t crumbs[8];
+    for (unsigned i = 0; i < 8; i++) crumbs[i] = ((volatile uint32_t *)0x43fffa00)[i];
+#endif
     stage_ram((void *)0x43e00000, 0, 0x200000);
     stage_ram((void *)0x43e00000, (const void *)radio_firmware, length);
+#ifdef __aarch64__
+    // (Not if the firmware reaches that far.)
+    for (unsigned i = 0; length <= 0x1ffa00 && i < 8; i++) ((volatile uint32_t *)0x43fffa00)[i] = crumbs[i];
+#endif
     devinfo_handoff(dt);
     i2c_handoff(dt);
+    dram_handoff(dt);
     unsigned profile=radio_profile(dt);
     *(volatile unsigned *)0x43fffff8 = profile;
     // "PAN" tag plus the panel index, so touch can tell a missing value from panel 0.

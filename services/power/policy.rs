@@ -959,6 +959,10 @@ impl Manager {
     pub fn set_alarm(&mut self, at: Option<u64>) {
         self.alarm = at;
     }
+    /// The wake alarm, if one is set (a sleep to RAM ends by it).
+    pub fn alarm(&self) -> Option<u64> {
+        self.alarm
+    }
 
     /// The wake sources. Suspended, any of them resumes the CPU; the screen
     /// stays off, and for a user's wake `want` asks its driver to turn it on.

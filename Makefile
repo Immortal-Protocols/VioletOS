@@ -160,6 +160,9 @@ test-unit:
 	@mkdir -p build/tests/power2
 	cc -std=gnu11 -O1 -Wall -Wextra -I platform/sel4/include system/supervisor/tests/timekeeper_test.c -o build/tests/power2/timekeeper_test
 	build/tests/power2/timekeeper_test
+	@# The supervisor's half of suspend to RAM on the handset (suspend.h).
+	cc -std=gnu11 -O1 -Wall -Wextra -Werror system/supervisor/tests/suspend_test.c -o build/tests/power2/suspend_test
+	build/tests/power2/suspend_test
 	@# The supervisor's AArch64 allocator (memory.h), against a model kernel.
 	@mkdir -p build/tests/aarch64-supervisor
 	cc -std=gnu11 -O1 -Wall -Wextra -I system/supervisor/tests/model -I platform/sel4/include system/supervisor/tests/memory_test.c -o build/tests/aarch64-supervisor/memory_test

@@ -75,7 +75,13 @@ static void the_earliest_deadline_is_next(void) {
   arm(TOUCH, 200);
   arm(APP, 250);
   EXPECT(scan(0) == 0 && next == 200);
+  // What a sleep to RAM may last until, without the clients it is told to skip.
+  unsigned who = 0;
+  EXPECT(tk_earliest(&k, 0, &who) == 200 && who == TOUCH);
+  EXPECT(tk_earliest(&k, bit(TOUCH), &who) == 250 && who == APP);
+  EXPECT(tk_earliest(&k, bit(TOUCH) | bit(APP) | bit(AUDIO), &who) == 0);
   EXPECT(scan(260) == (bit(TOUCH) | bit(APP)) && next == 300);
+  EXPECT(tk_earliest(&k, 0, &who) == 300 && who == AUDIO);
   // A cancelled request is neither signalled nor waited for.
   arm(AUDIO, 0);
   EXPECT(scan(400) == 0 && next == 0);

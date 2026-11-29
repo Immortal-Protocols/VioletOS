@@ -15,7 +15,7 @@ The **shipped sources**, pulled in by `#[path]` and compiled unchanged for this 
 | `procmgr` (address spaces, the ELF loader, copies to and from app memory) | [system/procmgr/procmgr.rs](../../system/procmgr/procmgr.rs) |
 | `server`, `proto` (the process manager's requests) and `memory` (the Open Runtime's side of them), joined by an in-memory link in [scenarios/procmgr.rs](scenarios/procmgr.rs), with `contain` (what a warm start of the Open Runtime closes and gives back) | [system/procmgr](../../system/procmgr), [runtime/open/memory.rs](../../runtime/open/memory.rs), [runtime/open/contain.rs](../../runtime/open/contain.rs) |
 | `protocol` (the IPC message) | [runtime/protocol.rs](../../runtime/protocol.rs) |
-| Power's wake locks and governors | [services/power/policy.rs](../../services/power/policy.rs) |
+| Power's wake locks and governors, and suspend to RAM's decisions | [services/power/policy.rs](../../services/power/policy.rs), [suspend.rs](../../services/power/suspend.rs) |
 | The boot slot writer, its SHA-256, the slot metadata and the bootloader's choice | [services/storage/slotwrite.rs](../../services/storage/slotwrite.rs), [targets/moto-g-pure/slot.rs](../../targets/moto-g-pure/slot.rs) |
 | The update manifest check, with BearSSL's real P-256 verification | [system/package-manager/ota.rs](../../system/package-manager/ota.rs), [verify_crypto.c](../../system/package-manager/verify_crypto.c) |
 | The supervisor's own entry to it, `ota_verify` (built as the image builds it, not as a test, with `VIOLET_SYSTEM_VERSION=4` as its floor) | [system/package-manager/verify.rs](../../system/package-manager/verify.rs) |

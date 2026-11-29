@@ -222,8 +222,8 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.
         ("power", Some("off")) => FRONT | NOT_LOCKED,
-        // The governor and the raw power hardware (powerctl.rs): the cable or a system app.
-        ("power", Some("dvfs" | "hw")) => SYSTEM | USB,
+        // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.
+        ("power", Some("dvfs" | "hw" | "spm" | "suspend" | "spm-firmware")) => SYSTEM | USB,
         // Anyone may ask whether a passcode is set; only Settings in front changes it.
         ("passcode", None) => return Ok(()),
         ("passcode", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },

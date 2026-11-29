@@ -111,6 +111,16 @@ pub const POWER_HW: u32 = 0x400;
 // EXECUTE POWER_DVFS|mode: the frequency governor by the load (0), off (1,
 // back to the board's boot point) or pinned at point n (0x10|n).
 pub const POWER_DVFS: u32 = 0x500;
+// Suspend to RAM (the handset, targets/moto-g-pure/suspend.rs). GET
+// POWER_SUSPEND|page: the secure monitor's answers, the SPM's wake registers,
+// the record of sleeps. EXECUTE POWER_SUSPEND|count with the seconds in arg:
+// a run of sleeps (0 stops one). EXECUTE POWER_SUSPEND_FIRMWARE|index: the
+// SPM firmware image the monitor runs.
+pub const POWER_SUSPEND: u32 = 0x600;
+pub const POWER_SUSPEND_FIRMWARE: u32 = 0x700;
+// EXECUTE POWER_SUSPEND_AUTO|mode: automatic sleeps off (0), on (1: with the
+// screen off, no wake lock and no cable), or forced on the cable too (2, a test).
+pub const POWER_SUSPEND_AUTO: u32 = 0x800;
 pub const POWER_INFO_SENSOR: u32 = 1;
 pub const POWER_INFO_SENSOR_FAILED: u32 = 2;
 pub const POWER_INFO_DVFS: u32 = 4;

@@ -1,0 +1,210 @@
+// Host test of the supervisor's half of suspend to RAM (system/supervisor/
+// suspend.h): make test-unit. The watchdog, the EINT controller and the
+// SSPM's mailbox are plain memory, the kernel's sleep a function that looks at
+// them, and time a number.
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+static int failures;
+#define EXPECT(what) \
+  do { \
+    if (!(what)) { \
+      printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #what); \
+      failures++; \
+    } \
+  } while (0)
+
+#include "../../../platform/sel4/board/wifi/power.h"
+#define SUSPEND_BARRIER() __sync_synchronize()
+static unsigned ticks_per_ms = 13000; // the handset's 13 MHz
+static unsigned long long clock_now = 1000;
+static unsigned long long due_at;     // suspend_deadline()
+static unsigned long long suspend_deadline(unsigned *who) {
+  *who = 22;
+  return due_at;
+}
+
+static unsigned wdt[16], eint[0x500 / 4], mbox[16], ctrl[4];
+// The SSPM: answers each command it is raised for (or not), recording it.
+static bool sspm_answers = true;
+static unsigned sspm_seen[8], sspm_count;
+static unsigned long long ticks64(void) {
+  if (ctrl[0] & (1u << 1)) {
+    ctrl[0] = 0;
+    if (sspm_count < 8) sspm_seen[sspm_count] = mbox[2];
+    sspm_count++;
+    mbox[2] = 0; // its answer
+    ctrl[1] = sspm_answers ? 1u << 1 : 0;
+  }
+  return ++clock_now;
+}
+// The kernel: what the supervisor had set up when the sleep was made.
+static struct {
+  unsigned calls, label, length, a, b, wdt_mode, wdt_length, eint_unmasked, sspm_before;
+} kernel;
+static int ellis_smc(unsigned label, unsigned length, unsigned a, unsigned b, unsigned out[4]) {
+  kernel.calls++;
+  kernel.label = label, kernel.length = length, kernel.a = a, kernel.b = b;
+  kernel.wdt_mode = wdt[0], kernel.wdt_length = wdt[1];
+  kernel.eint_unmasked = eint[(0x100 + 16) / 4];
+  kernel.sspm_before = sspm_count;
+  out[0] = 0x220, out[1] = 0, out[2] = 0x3ff, out[3] = 0;
+  if (label == ELLIS_POWER_SLEEP) {
+    out[3] = 1u << 9; // resumed
+    clock_now += (unsigned long long)a * 1000 * ticks_per_ms;
+  }
+  return 4;
+}
+#include "../suspend.h"
+
+static const struct suspend_io io = {wdt, eint, mbox, ctrl};
+static unsigned words[10];
+static void fresh(void) {
+  memset(wdt, 0, sizeof wdt), memset(eint, 0, sizeof eint), memset(mbox, 0, sizeof mbox), memset(ctrl, 0, sizeof ctrl);
+  memset(&kernel, 0, sizeof kernel), memset(sspm_seen, 0, sizeof sspm_seen);
+  sspm_count = 0, sspm_answers = true, due_at = 0;
+  // As LK leaves it: on, in reset mode, about 15 s.
+  wdt[0] = 0x5d, wdt[1] = (15u * 64u) << 5;
+}
+static unsigned request(unsigned op, unsigned val, unsigned arg) { return suspend_request(&io, op, val, arg, words); }
+
+static void every_sleep_is_covered_by_the_watchdog(void) {
+  fresh();
+  wdt[0] = 0x5d | WDT_IRQ_ONLY; // even if it was left raising only an interrupt
+  EXPECT(request(3, 20, 0) == SUSPEND_DONE && kernel.calls == 1);
+  EXPECT(kernel.label == ELLIS_POWER_SLEEP && kernel.length == 1 && kernel.a == 20);
+  EXPECT(kernel.wdt_mode == (WDT_MODE_KEY | ((0x5d | WDT_ENABLE) & ~WDT_IRQ_ONLY)));
+  EXPECT(kernel.wdt_length == WDT_LENGTH_31S);
+  // Put back as it was, and kicked.
+  EXPECT(wdt[0] == (WDT_MODE_KEY | 0x5d | WDT_IRQ_ONLY) && wdt[1] == (((15u * 64u) << 5) | WDT_LENGTH_KEY));
+  EXPECT(wdt[2] == WDT_RESTART_KEY);
+  EXPECT(words[3] == 1u << 9 && words[7] == 4 && words[8] == 20 && words[9] == suspend_count);
+  EXPECT(words[4] == 20000);
+  // A watchdog that was off is on while asleep too.
+  fresh();
+  wdt[0] = 0;
+  EXPECT(request(3, 1, 0) == SUSPEND_DONE && (kernel.wdt_mode & WDT_ENABLE) && wdt[0] == WDT_MODE_KEY);
+}
+
+static void a_sleep_longer_than_the_watchdog_or_an_unknown_one_is_refused(void) {
+  fresh();
+  EXPECT(request(3, SUSPEND_MAX_S + 1, 0) == SUSPEND_REFUSED);
+  EXPECT(request(3, 300, 0) == SUSPEND_REFUSED);
+  EXPECT(request(3, 0, 0) == SUSPEND_REFUSED);
+  EXPECT(request(3, 5, SUSPEND_HOW_MAX + 1) == SUSPEND_REFUSED);
+  EXPECT(request(3, 5, 8) == SUSPEND_REFUSED); // not taken as 0
+  EXPECT(request(3, 5, 0x10000001u) == SUSPEND_REFUSED);
+  EXPECT(kernel.calls == 0 && wdt[0] == 0x5d && sspm_count == 0);
+  // The bring-up sleeps pass their `how` on.
+  EXPECT(request(3, SUSPEND_MAX_S, 3) == SUSPEND_DONE && kernel.length == 2 && kernel.b == 3);
+}
+
+static void an_automatic_sleep_ends_by_the_next_deadline(void) {
+  const unsigned automatic = SUSPEND_BY_DEADLINES;
+  fresh();
+  due_at = clock_now + 7500ull * ticks_per_ms;
+  EXPECT(request(3, 20, automatic) == SUSPEND_DONE && kernel.a == 7 && kernel.length == 1 && words[8] == 7);
+  // One due within a second: no sleep, nothing touched; when and whose.
+  fresh();
+  due_at = clock_now + 500ull * ticks_per_ms;
+  EXPECT(request(3, 20, automatic) == SUSPEND_DEFERRED && kernel.calls == 0 && wdt[0] == 0x5d && sspm_count == 0);
+  EXPECT(words[4] == 499 && words[8] == 22);
+  due_at = clock_now - 1;
+  EXPECT(request(3, 20, automatic) == SUSPEND_DEFERRED && kernel.calls == 0 && words[4] == 0);
+  // Later than the sleep: the sleep as asked.
+  due_at = clock_now + 60000ull * ticks_per_ms;
+  EXPECT(request(3, 20, automatic) == SUSPEND_DONE && kernel.a == 20);
+  // The cable's sleeps are made as asked, deadlines served late.
+  fresh();
+  due_at = clock_now + 500ull * ticks_per_ms;
+  EXPECT(request(3, 5, 0) == SUSPEND_DONE && kernel.a == 5);
+  EXPECT(request(3, 5, automatic | 3) == SUSPEND_DEFERRED);
+  EXPECT(request(3, 5, 0x200) == SUSPEND_REFUSED);
+}
+
+static void the_sspm_is_told_around_the_sleep(void) {
+  fresh();
+  EXPECT(request(3, 5, 0) == SUSPEND_DONE);
+  EXPECT(kernel.sspm_before == 1 && sspm_count == 2);
+  EXPECT(sspm_seen[0] == SSPM_SPM_SUSPEND && sspm_seen[1] == SSPM_SPM_RESUME);
+  EXPECT(words[5] == 0 && words[6] == 0);
+  // Not for the core alone (how 2).
+  fresh();
+  EXPECT(request(3, 5, 2) == SUSPEND_DONE && sspm_count == 0 && words[5] == SSPM_NO_ANSWER && words[6] == SSPM_NO_ANSWER);
+  // An SSPM that does not answer is waited for 20 ms, and the sleep is made.
+  fresh();
+  sspm_answers = false;
+  unsigned long long start = clock_now;
+  EXPECT(request(3, 1, 0) == SUSPEND_DONE && kernel.calls == 1 && words[5] == SSPM_NO_ANSWER);
+  EXPECT(clock_now - start >= 2 * SSPM_WAIT_MS * 13000ull + 1000ull * 13000);
+  // The two commands alone (bring-up).
+  fresh();
+  EXPECT(request(3, SUSPEND_SSPM, 0) == SUSPEND_DONE && kernel.calls == 0 && sspm_count == 2 && words[0] == 0);
+}
+
+static void the_power_key_line_is_unmasked_only_while_asleep(void) {
+  fresh();
+  EXPECT(request(3, 5, 0) == SUSPEND_DONE);
+  EXPECT(kernel.eint_unmasked == 1u << (EINT_PMIC % 32));
+  EXPECT(eint[(EINT_MASK_SET + 16) / 4] == 1u << (EINT_PMIC % 32));
+  EXPECT(eint[(EINT_DOM_EN + 16) / 4] == 1u << (EINT_PMIC % 32));
+}
+
+static void the_stall_checks_do_not_count_a_sleep(void) {
+  fresh();
+  memset(suspend_slept, 0, sizeof suspend_slept);
+  suspend_count = 0;
+  unsigned long long s = 13000ull * 1000; // a second of ticks
+  // Near the 32-bit wrap, so the stamps wrap during the sleep.
+  clock_now = 0x100000000ull * 5 - 3 * s;
+  unsigned busy = (unsigned)clock_now;          // busy since before the sleep
+  EXPECT(suspend_since(busy, clock_now) == busy); // no sleep yet
+  EXPECT(request(3, 10, 0) == SUSPEND_DONE);
+  unsigned long long before = suspend_slept[0][0], after = suspend_slept[0][1], now = after + 2 * s;
+  unsigned length = (unsigned)(after - before);
+  EXPECT(length >= 10 * s && length < 11 * s);
+  EXPECT(suspend_since(busy, now) == busy + length);
+  // Busy for as long as it was awake: 2 s before the sleep and 2 s after it.
+  EXPECT((unsigned)now - suspend_since(busy, now) == (unsigned)(before - busy) + 2 * s);
+  EXPECT(suspend_since(0, now) == 0);
+  // Stamped during the sleep: its end; after it: as it is.
+  EXPECT(suspend_since((unsigned)before + 5, now) == (unsigned)after);
+  EXPECT(suspend_since((unsigned)after + 7, now) == (unsigned)after + 7);
+  // Long after the sleep, a fresh stamp is never taken for one before it
+  // (the old comparison did that 165 s on), and an old one is as it is.
+  now = after + 200 * s;
+  EXPECT(suspend_since((unsigned)now - 5, now) == (unsigned)now - 5);
+  EXPECT(suspend_since(busy, now) == busy);
+  // Two sleeps since a stamp: both lengths.
+  now = after + 8 * s;
+  clock_now = now;
+  EXPECT(request(3, 5, 0) == SUSPEND_DONE);
+  unsigned long long after2 = suspend_slept[1][1], before2 = suspend_slept[1][0];
+  EXPECT(suspend_since(busy, after2 + s) == busy + length + (unsigned)(after2 - before2));
+  EXPECT(suspend_since((unsigned)after + s, after2 + s) == (unsigned)after + s + (unsigned)(after2 - before2));
+}
+
+static void the_other_requests(void) {
+  fresh();
+  EXPECT(request(2, 0, 0) == SUSPEND_DONE && kernel.label == ELLIS_POWER_QUERY && kernel.a == 0);
+  EXPECT(request(2, ELLIS_POWER_QUERIES, 0) == SUSPEND_REFUSED);
+  EXPECT(request(3, SUSPEND_FIRMWARE + 2, 0) == SUSPEND_DONE && kernel.label == ELLIS_POWER_FIRMWARE && kernel.a == 2);
+  EXPECT(request(3, SUSPEND_FIRMWARE + ELLIS_SPM_FIRMWARES, 0) == SUSPEND_REFUSED);
+  wdt[3] = 0x55;
+  EXPECT(request(2, 0x300, 0) == SUSPEND_DONE && words[2] == 0x55);
+  EXPECT(request(1, 5, 0) == SUSPEND_REFUSED);
+}
+
+int main(void) {
+  every_sleep_is_covered_by_the_watchdog();
+  a_sleep_longer_than_the_watchdog_or_an_unknown_one_is_refused();
+  an_automatic_sleep_ends_by_the_next_deadline();
+  the_sspm_is_told_around_the_sleep();
+  the_power_key_line_is_unmasked_only_while_asleep();
+  the_stall_checks_do_not_count_a_sleep();
+  the_other_requests();
+  if (failures) return 1;
+  puts("supervisor suspend to RAM: 7 tests passed");
+  return 0;
+}

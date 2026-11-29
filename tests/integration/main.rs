@@ -34,6 +34,9 @@ pub mod storage;
 /// Power's policy: wake locks and the thermal and frequency governors.
 #[path = "../../services/power/policy.rs"]
 pub mod power;
+/// Power's suspend to RAM decisions (the handset's sleeps).
+#[path = "../../services/power/suspend.rs"]
+pub mod suspend;
 /// The supervisor's check of full-system update manifests.
 #[path = "../../system/package-manager/ota.rs"]
 pub mod ota;

@@ -205,6 +205,10 @@ Every image flashed, all to `boot_b` with `moto-flash` (sparse, saved data kept)
 
 The boot history now tells which loader got how far: the AArch64 loader records 21, 22 and 23 for the 32-bit loader's 1-3 (the supervisor and Storage add 4-6 in both), and a handoff it refuses as 40 + the check that failed (60 + it when the device tree was not in x0), so a 32-bit boot after a failed 64-bit one reports it as `previous_boot_stage`. USB request 0x59 (`moto-debug`: `word_bits`, `entry_el`, `last_fault`, `boot_disk`) says which architecture answered. `make moto64` builds with `targets/moto-g-pure/build64.py --probe-stage N` for the fast-boot-flag probes (1 C entered, 2 handoff checked, 3 history opened, 4 before the kernel). `python3 targets/moto-g-pure/test_boot.py --arch aarch64` (after `make moto` and `make qemu-image`, about 10 s) boots the same loader and supervisor on QEMU's AArch64 kernel with as many cores as the handset image is built for (one by default; QEMU's own image has four, so the script builds a QEMU kernel for the handset's count once, in `build/sel4/qemu-aarch64-1core`), entered at EL2 away from its link address, and checks the entry level, the four supervisor stages, Home on the scanout and Radio's memory IPC through the kernel extension.
 
+### Suspend to RAM
+
+Bring-up, off by default: [services/power/README.md](../../services/power/README.md#suspend-to-ram-the-handset) has what the secure monitor offers (PSCI 1.0 with `CPU_SUSPEND` and `SYSTEM_SUSPEND`, the SPM's firmware loaded by LK), how the factory kernel suspends, what VioletOS does ([suspend.rs](suspend.rs), the kernel's power operations) and what the phone showed: the SoC goes down, but no sleep has come back yet; each ends in a watchdog reset and a normal boot.
+
 ### SMP
 
 **All eight cores of the MT6762 run the kernel: `scheduling: static priorities, 8 cores online (this process and the services on core 0, the app in front on core 1, others on 2-7)`** (measured November 28, 2026, 22:17-23:10, on phone A, images from `claude/gaps2-smp`; the last, `a60c4e94…`, is this tree's). The QEMU system runs on four cores ([targets/qemu64](../qemu64/README.md)).

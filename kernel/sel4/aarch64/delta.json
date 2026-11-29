@@ -85,7 +85,7 @@
     },
     "src/arch/arm/64/object/objecttype.c": {
       "from": "kernel/sel4/aarch64/ellis-wifi.patch",
-      "why": "Derivation gives a null cap (no copies), and an invocation goes to ellisWifiInvocation (invoke.h)."
+      "why": "Derivation gives a null cap (no copies), and an invocation goes to ellisWifiInvocation (invoke.h), or for the power labels to ellisPowerInvocation (power_invoke.h)."
     },
     "libsel4/include/sel4/constants.h": {
       "from": "kernel/sel4/aarch64/ellis-timer.patch",
@@ -148,6 +148,14 @@
     "include/arch/arm/arch/object/ellis_timer.h": {
       "from": "kernel/sel4/aarch64/ellis_timer.h",
       "why": "ellisTimerAccess: CNTKCTL_EL1.EL0PTEN from the TCB's seL4_TCBFlag_ellisTimer (the EL0 physical timer, PPI 30; the kernel's tick is the virtual timer, PPI 27)."
+    },
+    "include/arch/arm/arch/object/ellis_wifi/power.h": {
+      "from": "platform/sel4/board/wifi/power.h",
+      "why": "The power operations' fixed monitor calls: nine read-only questions (PSCI version and features, SMCCC version, the SPM's firmware status and wake sources), which SPM firmware image to run (0-4), and a sleep: the SPM's watchdog and suspend arguments, then PSCI CPU_SUSPEND with MediaTek's suspend state (the cluster powered down), then the SPM's watchdog off. A caller chooses the length in seconds and `how` 0-4: 0 that sleep, 1 PSCI SYSTEM_SUSPEND instead, 2 the core alone powered down and woken by the kernel's tick (no SPM sleep), 3 and 4 as 0 but the resume path resets the SoC on purpose (TOPRGU SWRST) at its EL2 entry or before its return to EL1 (bring-up of the resume path)."
+    },
+    "include/arch/arm/arch/object/ellis_wifi/power_invoke.h": {
+      "from": "kernel/sel4/aarch64/power_invoke.h",
+      "why": "ellisPowerInvocation: makes power.h's calls (a sleep only on a kernel built for one core; with CONFIG_MAX_NUM_NODES > 1 it is refused). For a sleep (PSCI CPU_SUSPEND with MediaTek's suspend state, the CPU powered down): every interrupt but the SPM's disabled at the GIC and both generic timers masked; the GIC's configuration, the timers and the CPU's state (monitor.S moto_power_suspend) saved, and all of it restored after the resume (moto_power_resume, moto_power_resume_el1). On QEMU the stubs answer SMC_UNK and no sleep is made."
     }
   },
   "sources": {
@@ -157,12 +165,14 @@
     "platform/sel4/board/moto-radio-memory.dts": "shared",
     "platform/sel4/board/qemu.dts": "shared",
     "platform/sel4/board/gic-single-core.py": "shared",
-    "kernel/sel4/aarch64/ellis-wifi.patch": "679a0fe0ff378764a3ba5257b3e39ea71068c4e6ef01b458d4d15137145df73e",
-    "kernel/sel4/aarch64/monitor.S": "14407163fd43ab87db5bae7631dbb0a862dec0874ec68d9769a486b5298446e5",
+    "kernel/sel4/aarch64/ellis-wifi.patch": "87d17dadba89c77c92afb2d6d6832328363eeb35088d970b79ca87180f5b7010",
+    "kernel/sel4/aarch64/monitor.S": "a5c2efb92731eb937fbd92a92e86a7b6091200de83c1197687a3339cbfcb4582",
     "platform/sel4/board/wifi/invoke.h": "shared",
     "platform/sel4/board/wifi/table.h": "shared",
     "kernel/sel4/aarch64/ellis-timer.patch": "0600b277fd245c44c15259f7bf46a3ff405be67ce60e1ac9abd8e68ca7795358",
-    "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358"
+    "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358",
+    "kernel/sel4/aarch64/power_invoke.h": "80a644a2472ff390002d95721ce437edddc29cd8854d068db6251ad32baef343",
+    "platform/sel4/board/wifi/power.h": "70676b18ed1cc5167378d4b93cd38beb387ac60ed6544177ae0613a8cf8abf1f"
   },
   "options": {
     "CMAKE_TOOLCHAIN_FILE": {
@@ -235,8 +245,10 @@
       "moto_emi_call",
       "moto_emi_read_offset",
       "moto_emi_set_window",
-      "moto_random_words"
+      "moto_random_words",
+      "moto_power_smc",
+      "moto_power_suspend"
     ],
-    "why": "The only SMC instructions in the AArch64 kernels: the stubs in monitor.S, handset only. The QEMU kernel has none (the build checks both)."
+    "why": "The only SMC instructions in the AArch64 kernels: the stubs in monitor.S (the four Wi-Fi calls, moto_power_smc and moto_power_suspend, which only power_invoke.h calls, with power.h's fixed values), handset only. The QEMU kernel has none (the build checks both)."
   }
 }

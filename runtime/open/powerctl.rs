@@ -12,6 +12,17 @@
 //!   power hw [n] the board's power hardware as raw words (bring-up).
 //!   power dvfs auto|off|N  the frequency governor by the load, off (the
 //!                board's boot point) or held at point N (developer).
+//!   power spm [n]  suspend to RAM's raw words (the handset): the secure
+//!                monitor's answers, the SPM's wake registers, the totals,
+//!                and from 16 the sleeps, the last first (developer).
+//!   power suspend S N [system|core|reset-entry|reset-eret|sspm]  N sleeps
+//!                of S seconds (1-25) to RAM, eight seconds apart (system:
+//!                PSCI SYSTEM_SUSPEND; the rest bring-up, services/power/README.md);
+//!                `power suspend stop` ends a run; `power suspend auto on|off|force`
+//!                sleeps whenever the screen is off, no lock is held and (but
+//!                for force) no cable is in, once a sleep has come back in this
+//!                boot (developer).
+//!   power spm-firmware N  the SPM firmware image the monitor runs (developer).
 //!
 //! The accounting lives in the Power service (services/power/policy.rs),
 //! which knows an app by its pid; the log says which program that was when
@@ -201,6 +212,83 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
                 out += "none\n";
             }
             out
+        }
+        (Some("power"), Some("spm"), n) => {
+            use core::fmt::Write;
+            // One page, or the monitor's answers, the registers and the totals
+            // (0-10) and every recorded sleep (16 on).
+            let pages: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+            let one;
+            let list: &mut dyn Iterator<Item = u32> = match n {
+                Some(n) => {
+                    let Ok(p) = n.parse::<u32>() else { return String::from("error\n") };
+                    one = [p & 0xff];
+                    &mut one.iter().copied()
+                }
+                None => &mut pages.iter().copied().chain(16..48),
+            };
+            let mut out = String::new();
+            for page in list {
+                let r = request_with(GET, POWER, POWER_SUSPEND | page, 0);
+                if r.op != OK {
+                    if page < 16 && n.is_some() {
+                        return String::from("error\n");
+                    }
+                    continue;
+                }
+                let _ = write!(out, "spm{} {:08x} {:08x}", page, r.value, r.arg);
+                for i in 0..8 {
+                    let _ = write!(out, " {:08x}", word(&r, i));
+                }
+                for t in r.tail.chunks_exact(4) {
+                    let _ = write!(out, " {:08x}", u32::from_le_bytes([t[0], t[1], t[2], t[3]]));
+                }
+                out.push('\n');
+            }
+            if out.is_empty() {
+                out += "none\n";
+            }
+            out
+        }
+        (Some("power"), Some("suspend"), Some("auto")) => {
+            let mode = match words.next() {
+                Some("off") => 0,
+                Some("on") => 1,
+                Some("force") => 2,
+                _ => return String::from("error\n"),
+            };
+            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_AUTO | mode, 0);
+            if r.op == OK { alloc::format!("ok auto={}\n", r.value) } else { String::from("error\n") }
+        }
+        (Some("power"), Some("suspend"), Some(s)) => {
+            // `power suspend S N` or `power suspend stop`.
+            let (seconds, count) = if s == "stop" {
+                (0, 0)
+            } else {
+                let Ok(seconds) = s.parse::<u32>() else { return String::from("error\n") };
+                let count = words.next().map_or(Some(1), |c| c.parse::<u32>().ok());
+                let Some(count) = count.filter(|&c| c <= 255) else { return String::from("error\n") };
+                // `system`: PSCI SYSTEM_SUSPEND instead of the factory kernel's CPU_SUSPEND.
+                let how = match words.next() {
+                    None => 0,
+                    Some("system") => 1u32 << 28,
+                    // Bring-up of the resume path: the core alone powered down
+                    // for a few ms; or a reset at the resume's EL2 entry or eret.
+                    Some("core") => 2u32 << 28,
+                    Some("reset-entry") => 3u32 << 28,
+                    Some("reset-eret") => 4u32 << 28,
+                    Some("sspm") => 5u32 << 28,
+                    Some(_) => return String::from("error\n"),
+                };
+                (seconds | how, count)
+            };
+            let r = request_with(EXECUTE, POWER, POWER_SUSPEND | count, seconds);
+            if r.op == OK { alloc::format!("ok runs={}\n", r.value) } else { String::from("error\n") }
+        }
+        (Some("power"), Some("spm-firmware"), Some(n)) => {
+            let Some(n) = n.parse::<u32>().ok().filter(|&n| n < 5) else { return String::from("error\n") };
+            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | n, 0);
+            if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
         }
         _ => String::from("error\n"),
     }

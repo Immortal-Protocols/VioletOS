@@ -302,6 +302,8 @@ impl Runtime {
             // allows the cable and system apps (sysui.rs). Its pages start
             // ADC conversions and busy loops at Power's priority.
             (GET, POWER) if m.value & !0xff == POWER_HW && who != OPEN_APPS => Message::error(DENIED),
+            // Suspend to RAM's monitor questions and its record (`power spm`): the same.
+            (GET, POWER) if m.value & !0xff == POWER_SUSPEND && who != OPEN_APPS => Message::error(DENIED),
             (GET, POWER) => self.forward(who, 8, m),
             (GET, VOLUME | PLAYBACK | MICROPHONE) => audio(m),
             // Volume is shared. Only the app on screen may change it, make sound
@@ -323,6 +325,9 @@ impl Runtime {
             (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_LOCK => self.forward(who, 8, m),
             // The governor's mode, from the Open Runtime (only for the cable or a system app, sysui.rs).
             (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_DVFS => self.forward(who, 8, m),
+            // Sleeps to RAM, automatic ones and the SPM's firmware choice (`power suspend`, `power spm-firmware`): the same.
+            (EXECUTE, POWER) if who == OPEN_APPS && matches!(m.value & !0xff, POWER_SUSPEND | POWER_SUSPEND_FIRMWARE | POWER_SUSPEND_AUTO) =>
+                self.forward(who, 8, m),
             _ => Message::error(DENIED),
         }
     }
@@ -671,7 +676,12 @@ mod tests {
             for value in [POWER_DVFS, POWER_DVFS | 1, POWER_DVFS | 0x13] {
                 assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, value) == Some(8), who == OPEN_APPS, "governor mode by {who}");
             }
-            assert!(denied(&mut rt, who, EXECUTE, POWER, POWER_DVFS + 0x100));
+            // Suspend to RAM: the same.
+            for value in [POWER_SUSPEND, POWER_SUSPEND | 20, POWER_SUSPEND_FIRMWARE | 1, POWER_SUSPEND_AUTO | 1] {
+                assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, value) == Some(8), who == OPEN_APPS, "suspend {value:#x} by {who}");
+            }
+            assert_eq!(lane_of(&mut rt, who, GET, POWER, POWER_SUSPEND | 9) == Some(8), who == OPEN_APPS, "power spm by {who}");
+            assert!(denied(&mut rt, who, EXECUTE, POWER, POWER_SUSPEND_AUTO + 0x100));
             // The raw power hardware pages: the Open Runtime only; the rest of
             // GET POWER (the battery, POWER_INFO, the lock table) for anyone.
             for page in [0, 3, 5, 0xff] {

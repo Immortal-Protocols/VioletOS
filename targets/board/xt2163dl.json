@@ -264,6 +264,14 @@
       "rights": "rw"
     },
     {
+      "owner": "supervisor",
+      "pa": "0x1000b000",
+      "va": "0x09713000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
       "owner": "touch",
       "pa": "0x1000b000",
       "va": "0x09006000",
@@ -323,6 +331,22 @@
       "owner": "supervisor",
       "pa": "0x10205000",
       "va": "0x09709000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x10460000",
+      "va": "0x09714000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "supervisor",
+      "pa": "0x10461000",
+      "va": "0x09715000",
       "bits": 12,
       "frames": 1,
       "rights": "rw"

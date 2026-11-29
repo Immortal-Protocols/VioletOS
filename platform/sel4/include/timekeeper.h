@@ -166,6 +166,20 @@ static inline unsigned tk_timer_value(unsigned long long now, unsigned long long
   return d > 0x7fffffffu ? 0x7fffffffu : (unsigned)d;
 }
 
+// The earliest deadline any client but those in `skip` (one bit each) has
+// asked for, as the last look took it up (0: none), and in `who` whose.
+// Suspend to RAM on the handset (system/supervisor/suspend.h) ends an
+// automatic sleep by it.
+static inline unsigned long long tk_earliest(const struct timekeeper *k, unsigned skip, unsigned *who) {
+  unsigned long long soonest = 0;
+  for (unsigned i = 0; i < TK_CLIENTS; i++) {
+    unsigned long long at = k->c[i].deadline;
+    if (!k->c[i].page || (skip >> i & 1) || !at) continue;
+    if (!soonest || at < soonest) soonest = at, *who = i;
+  }
+  return soonest;
+}
+
 // A process's side: ask for a signal `ticks` from now (0: none). The caller
 // kicks afterwards (not needed to cancel).
 static inline void tk_page_arm(struct tk_page *p, unsigned ticks) {
