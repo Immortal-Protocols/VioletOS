@@ -477,6 +477,7 @@ impl Runtime {
     pub fn launch(&mut self, path: &str, args: &[String], caller: Option<usize>) -> Result<usize, String> {
         // Loading a program can take a while; Audio and Radio keep running.
         let _lowered = sys::Lowered::new();
+        let began = sys::now_ns();
         let st = self.fs.stat(path).ok_or_else(|| alloc::format!("{} not found", path))?;
         let mut program = String::from(path);
         let mut argv: Vec<String> = Vec::new();
@@ -618,7 +619,7 @@ impl Runtime {
             self.reap(index);
             return Err(alloc::format!("thread: {}", e));
         }
-        log!("started {} as pid {} ({} KiB free)", program, pid, self.pool.available() * sys::PAGE_KIB);
+        log!("started {} as pid {} in {} ms ({} KiB free)", program, pid, (sys::now_ns() - began) / 1_000_000, self.pool.available() * sys::PAGE_KIB);
         let app_name = self.apps[index].as_ref().unwrap().name.clone();
         self.sentinel.note_exec(pid, &app_name, &digest);
         let _ = measured;
