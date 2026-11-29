@@ -184,12 +184,26 @@ pub const SCAN: u32 = 26;
 pub const SCAN_WPA2: u32 = 1 << 16;
 /// No security: join it without a key.
 pub const SCAN_OPEN: u32 = 1 << 17;
+/// WPA3-Personal: the access point offers SAE (with management frame
+/// protection), alone or beside PSK (SCAN_WPA2 too: transition mode). Join it
+/// with its password in a WIFI_SECRET credential.
+pub const SCAN_SAE: u32 = 1 << 18;
+/// WPA2/WPA3-Enterprise: 802.1X (key management 00-0F-AC:1 or :5) with CCMP.
+/// Join it with an EAP credential (WIFI_SECRET).
+pub const SCAN_EAP: u32 = 1 << 19;
 
 /// GET: value is the joined profile ID (0 for none). EXECUTE ID joins that
 /// network; for a WPA2 network data[..32] may carry its pairwise master key
 /// (PBKDF2-SHA1 of the passphrase and SSID), which Radio keeps for this boot.
-/// Without one, Radio uses the profile provisioned over USB. EXECUTE 0 leaves.
-/// A failed join answers OFFLINE or INVALID with one of the JOIN_* reasons in value.
+/// Without one, Radio uses the profile provisioned over USB. tail[..8] is the
+/// wall clock (Unix seconds, little-endian; 0 unknown), which an 802.1X join
+/// checks certificate dates against. A WPA3 or Enterprise join also takes the
+/// credential uploaded before it (WIFI_SECRET) when its SSID is the network's.
+/// EXECUTE 0 leaves. A failed join answers OFFLINE or INVALID with one of the
+/// JOIN_* reasons in value. A successful one answers the profile ID, with
+/// data[0] the key management used (0 open, 2 or 6 PSK, 8 SAE, 1 or 5 802.1X)
+/// and data[1] the Transition Disable bits the access point sent (bit 0: use
+/// WPA3-Personal only from now on).
 pub const PROFILE: u32 = 27;
 /// The network is no longer in range (or was not in the last scan).
 pub const JOIN_NOT_FOUND: u32 = 49;
@@ -206,6 +220,27 @@ pub const JOIN_HANDSHAKE_TIMEOUT: u32 = 57;
 pub const JOIN_NO_ADDRESS: u32 = 53;
 /// No key: neither one in the request nor a provisioned profile.
 pub const JOIN_NO_KEY: u32 = 50;
+/// 802.1X: the TLS session with the network's server failed. Its certificate
+/// did not chain to the chosen authority, did not carry the server name, was
+/// out of date for the phone's clock, or the server spoke no TLS 1.2 suite
+/// Radio has.
+pub const JOIN_SERVER_REFUSED: u32 = 61;
+/// 802.1X: the server refused the sign-in (EAP-Failure): the identity,
+/// password or client certificate.
+pub const JOIN_SIGN_IN_REFUSED: u32 = 62;
+/// The network is known to take WPA3 (joined with SAE before, or it sent
+/// Transition Disable), but this access point offered only WPA2: refused, as
+/// a same-named access point offering only WPA2 could be collecting
+/// handshakes to guess the password from.
+pub const JOIN_DOWNGRADE: u32 = 63;
+
+/// EXECUTE: one piece of a network's credential (targets/moto-g-pure/credential.rs),
+/// for the next join of that network: value the offset, arg the whole
+/// length (at most credential::MAX), data and then tail the next 40 bytes.
+/// Offset 0 starts a new credential and drops the last one; pieces must come
+/// in order. EXECUTE with arg 0 drops the credential. Only the Open Runtime
+/// sends it (for Settings).
+pub const WIFI_SECRET: u32 = 35;
 
 /// Phone internet: Radio hosts a Wi-Fi network for a phone running Violet Relay.
 /// GET: value is RELAY_OFF..=RELAY_ONLINE, arg the last failure code.

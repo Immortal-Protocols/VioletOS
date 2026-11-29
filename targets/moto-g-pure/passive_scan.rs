@@ -40,7 +40,32 @@ pub struct AccessPoint {
     pub open: bool,
     pub rsne: [u8; 257],
     pub rsne_len: usize,
+    /// Joinable with WPA3-Personal: CCMP-128, SAE (00-0F-AC:8) and management
+    /// frame protection capable (`offer`). Transition mode sets this and
+    /// `wpa2_psk_ccmp`.
+    pub sae: bool,
+    /// Joinable with 802.1X: CCMP-128 and key management 00-0F-AC:1 or :5,
+    /// with any frame protection it requires (`offer`).
+    pub eap: bool,
+    /// The access point's RSN offer (`offer`): OFFER_* key managements and its
+    /// capabilities field, as advertised.
+    pub offers: u8,
+    pub rsn_caps: u16,
+    /// Its RSN Extension element (ID 244) as sent, if any, and whether it says
+    /// SAE Hash-to-Element (bit 5). `h2e_only`: BSS membership selector 123
+    /// in its rates (only stations using H2E may join).
+    pub rsnxe: [u8; 16],
+    pub rsnxe_len: usize,
+    pub h2e: bool,
+    pub h2e_only: bool,
 }
+
+/// Key managements in an RSN element (`AccessPoint::offers`).
+pub const OFFER_PSK: u8 = 1;
+pub const OFFER_PSK_SHA256: u8 = 2;
+pub const OFFER_SAE: u8 = 4;
+pub const OFFER_8021X: u8 = 8;
+pub const OFFER_8021X_SHA256: u8 = 16;
 
 impl Default for AccessPoint {
     fn default() -> Self {
@@ -57,6 +82,14 @@ impl Default for AccessPoint {
             open: false,
             rsne: [0; 257],
             rsne_len: 0,
+            sae: false,
+            eap: false,
+            offers: 0,
+            rsn_caps: 0,
+            rsnxe: [0; 16],
+            rsnxe_len: 0,
+            h2e: false,
+            h2e_only: false,
         }
     }
 }
@@ -67,6 +100,27 @@ impl AccessPoint {
             .iter()
             .fold(2166136261u32, |v, b| (v ^ *b as u32).wrapping_mul(16777619))
             .max(2)
+    }
+    /// Radio can join it with some key: a passphrase (WPA2 or WPA3), an
+    /// 802.1X sign-in, or none.
+    pub fn joinable(&self) -> bool {
+        self.wpa2_psk_ccmp || self.sae || self.eap || self.open
+    }
+    /// The key managements it offers, as the suite types (00-0F-AC:n) sae.rs
+    /// `choose` takes, and how many.
+    pub fn akms(&self) -> ([u8; 5], usize) {
+        let mut out = [0u8; 5];
+        let mut n = 0;
+        for (bit, akm) in [(OFFER_PSK, 2), (OFFER_PSK_SHA256, 6), (OFFER_SAE, 8), (OFFER_8021X, 1), (OFFER_8021X_SHA256, 5)] {
+            if self.offers & bit != 0 {
+                out[n] = akm;
+                n += 1;
+            }
+        }
+        (out, n)
+    }
+    pub fn mfp_capable(&self) -> bool {
+        self.rsn_caps & (1 << 7) != 0
     }
 }
 
@@ -134,6 +188,59 @@ pub fn personal(rsn: &[u8], when_offered: bool) -> Option<(bool, u8, u8)> {
     Some((ccmp, akm, if ccmp { mfp } else { 0 }))
 }
 
+/// What else than PSK an RSN element offers: (OFFER_* bits, its
+/// capabilities field, joinable with SAE, joinable with 802.1X and the frame
+/// protection that link takes, 0 to 2). Group and pairwise CCMP-128 are
+/// required as for PSK. SAE needs management frame protection capable
+/// (WPA3 requires it) and is protected on every link; 802.1X is protected
+/// where the access point requires it, or where it is capable and
+/// `when_offered`. None: the element is malformed.
+pub fn offer(rsn: &[u8], when_offered: bool) -> Option<(u8, u16, bool, bool, u8)> {
+    if rsn.get(..6)? != [1, 0, 0, 15, 172, 4] {
+        return Some((0, 0, false, false, 0));
+    }
+    let mut rest = &rsn[6..];
+    let ccmp = suites(&mut rest)?.chunks_exact(4).any(|s| s == [0, 15, 172, 4]);
+    let akms = suites(&mut rest)?;
+    let mut offers = 0;
+    for s in akms.chunks_exact(4) {
+        offers |= match s {
+            [0, 15, 172, 2] => OFFER_PSK,
+            [0, 15, 172, 6] => OFFER_PSK_SHA256,
+            [0, 15, 172, 8] => OFFER_SAE,
+            [0, 15, 172, 1] => OFFER_8021X,
+            [0, 15, 172, 5] => OFFER_8021X_SHA256,
+            _ => 0,
+        };
+    }
+    let mut caps = 0;
+    let mut bip = true;
+    if !rest.is_empty() {
+        caps = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?);
+        rest = &rest[2..];
+    }
+    if !rest.is_empty() {
+        let pmkids = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?) as usize;
+        rest = rest.get(2 + 16 * pmkids..)?;
+    }
+    if !rest.is_empty() {
+        bip = rest.get(..4)? == [0, 15, 172, 6];
+    }
+    let (capable, required) = (caps & (1 << 7) != 0, caps & (1 << 6) != 0);
+    let protectable = capable && bip;
+    // Required without capable (or with a cipher Radio lacks) leaves nothing.
+    let possible = ccmp && (!required || protectable);
+    let sae = possible && offers & OFFER_SAE != 0 && protectable;
+    let eap = possible && offers & (OFFER_8021X | OFFER_8021X_SHA256) != 0;
+    let mfp = match (required, protectable && when_offered) {
+        _ if !eap => 0,
+        (true, _) => 2,
+        (false, true) => 1,
+        _ => 0,
+    };
+    Some((offers, caps, sae, eap, mfp))
+}
+
 /// Access points one scan keeps. Busy buildings show dozens.
 pub const MAX_APS: usize = 32;
 
@@ -183,12 +290,23 @@ impl Results {
                 }
                 1 | 50 => {
                     for &rate in v {
+                        // BSS membership selector 123: SAE hash-to-element only.
+                        if rate == 0x80 | 123 {
+                            ap.h2e_only = true;
+                        }
                         if ap.rate_count == ap.rates.len() {
                             break;
                         }
                         ap.rates[ap.rate_count] = rate;
                         ap.rate_count += 1;
                     }
+                }
+                // RSN Extension: SAE Hash-to-Element is bit 5 of the first octet
+                // (after the 4-bit field length).
+                244 if len >= 1 && len + 2 <= ap.rsnxe.len() => {
+                    ap.rsnxe_len = len + 2;
+                    ap.rsnxe[..len + 2].copy_from_slice(&tags[..len + 2]);
+                    ap.h2e = v[0] & (1 << 5) != 0;
                 }
                 // Vendor element: Microsoft's WPA (00-50-f2 type 1).
                 221 if v.starts_with(&[0, 0x50, 0xf2, 1]) => wpa_element = true,
@@ -205,6 +323,12 @@ impl Results {
                     if ap.wpa2_psk_ccmp {
                         (ap.akm, ap.mfp) = (akm, mfp);
                     }
+                    // What WPA3 and 802.1X joins need (join.rs `plan` sets the
+                    // link's key management and protection for them).
+                    let Some((offers, caps, sae, eap, _)) = offer(v, PMF_WHEN_OFFERED) else { return };
+                    (ap.offers, ap.rsn_caps) = (offers, caps);
+                    ap.sae = sae && frame[34] & 0x10 != 0;
+                    ap.eap = eap && frame[34] & 0x10 != 0;
                 }
                 _ => {}
             }
@@ -236,12 +360,13 @@ impl Results {
         } else if self.ap_count < self.aps.len() {
             self.aps[self.ap_count] = ap;
             self.ap_count += 1;
-        } else if ap.wpa2_psk_ccmp
+        } else if ap.joinable()
+            && !ap.open
             && ap.ssid_len == self.preferred_len
             && ap.ssid[..ap.ssid_len] == self.preferred_ssid[..self.preferred_len]
         {
             if let Some(other) = self.aps.iter_mut().rev().find(|p| {
-                !p.wpa2_psk_ccmp
+                !(p.joinable() && !p.open)
                     || p.ssid_len != ap.ssid_len
                     || p.ssid[..p.ssid_len] != ap.ssid[..ap.ssid_len]
             }) {

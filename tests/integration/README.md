@@ -21,6 +21,8 @@ The **shipped sources**, pulled in by `#[path]` and compiled unchanged for this 
 | The data volume's key and cipher: Storage's mount.rs (the root key, the key block, `UNLOCK` and `SETPIN`), volume.rs, crypt/ (XTS-AES-256, the key block, PBKDF2), VioletFS and the filesystem server, over Storage's own stand-in disk driver | [services/storage](../../services/storage), [tests/block.rs](../../services/storage/tests/block.rs) |
 | Home's, Settings' and the Agent's manifests | `apps/open/*/manifest.txt` |
 | Display: the compositor and the trusted UI (`server.rs`: presents, touch routing, the band, the lock screen, the pad, the prompts, the passcode against the shipped Storage through Display's own page; `trusted.rs`, `ui.rs`, `scene.rs`, `display.rs`, `blit.rs`), reached by the Open Runtime's stand-in through its Display capability as on the phone | [system/compositor](../../system/compositor), [display.rs](display.rs) |
+| The Open Runtime's Wi-Fi commands and auto-connector (`wifi`) | [runtime/open/wifi.rs](../../runtime/open/wifi.rs) |
+| Radio's handset Wi-Fi station: the scan, station frames, driver, frame protection, SAE, EAP with its BearSSL TLS client, the credential record and join.rs (the whole join radio.rs runs for a network with a credential, its rejoin, and its answer to `WIFI_SECRET`), against the firmware's register model (`test_radio_bus.rs`); radio.rs's message loop itself is not built here | [targets/moto-g-pure](../../targets/moto-g-pure) (list: [radio/mod.rs](radio/mod.rs)) |
 
 Compiling those modules with `--test` also runs the unit tests inside them, which is why `make test-unit` no longer builds `inflate.rs`, `slots.rs`, `names.rs`, `loopback.rs`, `sockaddr.rs`, `sntp.rs` and `lifecycle.rs` one by one.
 
@@ -32,6 +34,7 @@ Compiling those modules with `--test` also runs the unit tests inside them, whic
 | `Disk` | A block device that can lose power (Storage's own `tests/testdisk.rs`). |
 | `Screen`, `Link` | The panel (a view of Display's scanout, which only Display writes), the network link with a scripted peer. Display's board ([display.rs](display.rs)) holds scanout, the Open Runtime's surface, the touch controller's state as Touch would sample it, and the system font from src/glyphs.h. |
 | `serial` | The log page: every `log!` line the shipped code writes. |
+| `radio::ap` ([radio/ap.rs](radio/ap.rs)) | A Wi-Fi access point on the register model's air: SAE (IEEE 802.11-2020 Annex J.10's peer, or a second sae.rs), Open System authentication and association, and an EAP server for PEAP/MSCHAPv2 and EAP-TLS on BearSSL's server engine ([radio/eap_server.c](radio/eap_server.c)), which refuses an untrusted client certificate with an unknown_ca alert as FreeRADIUS does; `Many` puts several on the air. The WPA2 handshake after association is the test's stand-in (`Env::psk_handshake`). hostap's 4-way handshake is the one piece of Radio's join not here: the tests check the PMK join.rs hands it against the access point's (`make test-wpa` runs hostap's handshake). |
 
 Every fake is a `thread_local!`. The test runner gives each test its own thread, so each test has its own phone and they all run in parallel. Nothing is a file or a port. Two shipped pieces keep state of their own: `procmgr.rs`'s frame ledger is per thread on the host and `World::boot_with` empties it, so a new boot starts with every page free; `powerctl.rs` keeps a process-wide static of wake-lock holders, so only one scenario may use it (below).
 
@@ -101,4 +104,4 @@ tests/integration/run.sh trusted_ui            # a filter on the test name
 tests/integration/run.sh --nocapture           # any option of the test binary
 ```
 
-`run.sh` needs BearSSL's sources (`make setup` or any image build fetches them), `cc`, `python3` and `openssl`, the same as `system/package-manager/test_ota.sh`.
+`run.sh` needs BearSSL's sources (`make setup` or any image build fetches them), `cc`, `python3` and `openssl`, the same as `system/package-manager/test_ota.sh`. It builds all of BearSSL for the host once (for the Wi-Fi scenarios' TLS client and server; again only when a source changes) and makes a throwaway PKI with `openssl` for them, renewed weekly (`WIFI_PKI`).

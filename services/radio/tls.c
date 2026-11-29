@@ -6,10 +6,29 @@ extern int radio_entropy(unsigned char seed[32]);
 extern unsigned radio_unix_time(void);
 extern int tunnel_read(void *, unsigned char *, size_t);
 extern int tunnel_write(void *, const unsigned char *, size_t);
-static br_ssl_client_context client;
-static br_x509_minimal_context verifier;
-static unsigned char buffer[BR_SSL_BUFSIZE_MONO];
-static unsigned char headers[16384];
+// One TLS session at a time: this HTTPS test's, or, on the handset, an
+// 802.1X join's (targets/moto-g-pure/eap_tls_bearssl.c), which borrows this
+// memory through radio_tls_memory. Radio runs one thing at a time and the
+// test needs the link a join makes, so the two never overlap, and Radio's
+// private memory need not hold both. Every request starts its state afresh.
+static union {
+  struct {
+    br_ssl_client_context client;
+    br_x509_minimal_context verifier;
+    unsigned char buffer[BR_SSL_BUFSIZE_MONO];
+    unsigned char headers[16384];
+  } https;
+  unsigned long long align;
+} memory;
+#define client memory.https.client
+#define verifier memory.https.verifier
+#define buffer memory.https.buffer
+#define headers memory.https.headers
+void *radio_tls_memory(size_t *size) {
+  memset(&memory, 0, sizeof memory);
+  *size = sizeof memory;
+  return &memory;
+}
 static int hex(unsigned char c) {
   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
          (c >= 'A' && c <= 'F');
@@ -120,8 +139,11 @@ static int read_body(br_sslio_context *io, size_t n, unsigned char *body,
 // The TLS client, with only what its two cipher suites and TLS 1.2 use. This
 // is br_ssl_client_init_full without the algorithms those never reach (3DES,
 // CBC and CCM records, ChaCha20-Poly1305, MD5 and the TLS 1.0 and SHA-384
-// PRFs), so that code is not linked into Radio. Certificate checking is the
-// same: RSA and ECDSA signatures over SHA-1 to SHA-512.
+// PRFs). On the handset Radio also links the 802.1X profile
+// (targets/moto-g-pure/eap_tls_bearssl.c), which brings in CBC records,
+// AES-256-GCM, RSA key exchange and the SHA-384 PRF; this client never uses
+// them. Certificate checking is the same: RSA and ECDSA signatures over
+// SHA-1 to SHA-512.
 static void profile(void) {
   static const br_hash_class *const hashes[] = {
       &br_sha1_vtable, &br_sha224_vtable, &br_sha256_vtable, &br_sha384_vtable,

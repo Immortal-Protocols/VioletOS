@@ -55,6 +55,9 @@ pub fn run() -> ! {
                 Message::result(m.value)
             }
             (GET, SCAN) if online => scan(m.value),
+            // A WPA3 or 802.1X credential: the virtual networks are WPA2 or
+            // open, so it is taken and never needed.
+            (EXECUTE, WIFI_SECRET) => Message::result(0),
             (GET, NETWORK | PROFILE) => {
                 let mut r = Message::result(if m.key == NETWORK {
                     (associated != 0) as u32

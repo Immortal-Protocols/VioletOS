@@ -12,3 +12,4 @@ mod shield;
 mod encryption;
 mod time;
 mod trusted_ui;
+mod wifi;

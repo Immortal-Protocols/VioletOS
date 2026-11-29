@@ -1165,7 +1165,7 @@ impl Runtime {
     fn poll_runtime(&mut self) {
         let t0 = sys::now_ns();
         data::flush(&mut self.fs);
-        self.wifi.tick(&self.fs, t0);
+        self.wifi.tick(&self.fs, t0, timesync::wall_ns(t0) / 1_000_000_000);
         // Bluetooth sharing (hci.rs): its own clean-up after an app closed.
         hci::tick();
         // Network time (timesync.rs).

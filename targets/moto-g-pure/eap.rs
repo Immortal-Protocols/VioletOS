@@ -3,8 +3,9 @@
 //!
 //! This is the protocol core only. It takes whole EAP packets (the body of an
 //! EAPOL-EAP frame) and writes the responses; TLS itself is behind the `Tls`
-//! trait (eap_tls_bearssl.c is the BearSSL one). It is NOT linked into Radio
-//! yet: see docs in targets/moto-g-pure/README.md, "Enterprise Wi-Fi".
+//! trait (eap_tls_bearssl.c is the BearSSL one). Radio runs it for 802.1X
+//! joins through join.rs (targets/moto-g-pure/README.md, "WPA3-Personal
+//! (SAE) and 802.1X").
 //!
 //! What the core guarantees, whatever the server or an attacker sends:
 //! - EAP-Success counts only after the method finished: for EAP-TLS, the TLS

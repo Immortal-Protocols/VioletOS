@@ -23,10 +23,66 @@ pub const CONNECT: Rect = Rect::new(40, 480, W as i32 - 40, 590);
 // The details page.
 pub const DISCONNECT: Rect = Rect::new(40, 620, W as i32 - 40, 730);
 pub const FORGET: Rect = Rect::new(40, 760, W as i32 - 40, 870);
+// The Enterprise page: one row per field, the Connect button, the keyboard below.
+pub const FORM_TOP: i32 = 214;
+pub const FORM_ROW: i32 = 112;
+pub const FORM_CONNECT: Rect = Rect::new(40, 920, W as i32 - 40, 1020);
+
+/// A row of the Enterprise page.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Field {
+    /// PEAP or EAP-TLS (a tap switches).
+    Method,
+    Identity,
+    /// PEAP's password, or EAP-TLS's client certificate (a tap picks the next).
+    Secret,
+    /// The name the server's certificate must carry.
+    Server,
+    /// The authority it must chain to (a tap picks the next one).
+    Authority,
+}
+pub const FIELDS: [Field; 5] = [Field::Method, Field::Identity, Field::Secret, Field::Server, Field::Authority];
+
+pub fn field_rect(i: usize) -> Rect {
+    let y = FORM_TOP + i as i32 * FORM_ROW;
+    Rect::new(40, y, W as i32 - 40, y + FORM_ROW - 14)
+}
+
+/// What the Enterprise page holds while it is filled in.
+#[derive(Clone, Debug, Default)]
+pub struct Form {
+    /// EAP-TLS instead of PEAP.
+    pub tls: bool,
+    pub identity: String,
+    pub password: String,
+    pub server: String,
+    /// The certificates in /data/certificates, and the chosen authority and
+    /// (EAP-TLS) client certificate, as indexes into it.
+    pub certs: Vec<violet::wifi::Certificate>,
+    pub authority: Option<usize>,
+    pub client: Option<usize>,
+    /// The text field being typed into.
+    pub focus: Option<Field>,
+}
+
+impl Form {
+    /// The client certificates: the ones with a key beside them.
+    pub fn clients(&self) -> Vec<usize> {
+        (0..self.certs.len()).filter(|&i| self.certs[i].key.is_some()).collect()
+    }
+    /// Everything a join needs is there (an authority and a server name always).
+    pub fn ready(&self) -> bool {
+        !self.identity.is_empty()
+            && !self.server.is_empty()
+            && self.authority.is_some()
+            && if self.tls { self.client.is_some() } else { !self.password.is_empty() }
+    }
+}
 
 pub enum Page {
     List,
     Password { net: Network, text: String, show: bool, error: Option<String> },
+    Enterprise { net: Network, form: Form, error: Option<String> },
     Details { net: Network },
 }
 
@@ -40,6 +96,7 @@ pub enum Hit {
     Connect,
     Disconnect,
     Forget,
+    Field(usize),
 }
 
 pub struct View<'a> {
@@ -83,6 +140,7 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
     match v.page {
         Page::List => list(c, f, v),
         Page::Password { net, text, show, error } => password(c, f, v, net, text, *show, error.as_deref()),
+        Page::Enterprise { net, form, error } => enterprise(c, f, v, net, form, error.as_deref()),
         Page::Details { net } => details(c, f, v, net),
     }
 }
@@ -155,11 +213,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         if !state.is_empty() {
             parts.push(state);
         }
-        parts.push(match n.security {
-            Security::Wpa2 => "WPA2",
-            Security::Open => "Open",
-            Security::Other => "Not supported",
-        });
+        parts.push(n.security.label());
         if !n.band().is_empty() {
             parts.push(n.band());
         }
@@ -246,15 +300,19 @@ fn password(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, text: &str, show
     violet::button(c, &f.medium(26.0), SHOW, if show { "Hide" } else { "Show" }, bg, INK);
 
     let n = text.len();
+    // WPA3-only networks take shorter passwords; WPA2 (and transition mode,
+    // which WPA2 devices join too) at least 8.
+    let least = if net.security == Security::Wpa3 { 1 } else { 8 };
     let (hint, tint) = match error {
         Some(e) => (e.to_string(), ALERT),
-        None if n > 0 && n < 8 => (format!("{} more character{} at least", 8 - n, if 8 - n == 1 { "" } else { "s" }), MUTED),
-        None => ("WPA2 passwords have 8 to 63 characters".to_string(), MUTED),
+        None if n > 0 && n < least => (format!("{} more character{} at least", least - n, if least - n == 1 { "" } else { "s" }), MUTED),
+        None if net.security == Security::Wpa3 => ("WPA3 network: up to 63 characters".to_string(), MUTED),
+        None => (format!("{} passwords have 8 to 63 characters", net.security.label()), MUTED),
     };
     let small = f.medium(25.0);
     small.draw(c, &small.fit(&hint, W as i32 - 90), 44, 440, tint);
 
-    let ready = violet::wifi::valid_passphrase(text);
+    let ready = if net.security == Security::Wpa3 { violet::wifi::valid_sae_password(text) } else { violet::wifi::valid_passphrase(text) };
     let joining = v.joining.is_some();
     let (bg, ink) = if joining || !ready {
         (PANEL, MUTED)
@@ -288,14 +346,11 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
         y += 64;
     };
     row(c, "Status", if here { "Connected" } else { "Not connected" });
-    row(c, "Security", match net.security {
-        Security::Wpa2 => "WPA2-Personal",
-        Security::Open => "None",
-        Security::Other => "Not supported",
-    });
+    row(c, "Security", net.security.name());
     let channel = if net.channel == 0 { "—".to_string() } else { format!("{} · {}", net.channel, net.band()) };
     row(c, "Channel", &channel);
-    row(c, "Password", if v.is_saved(&net.ssid) { "Saved on this phone" } else { "Not saved" });
+    let secret = if net.security == Security::Enterprise { "Sign-in" } else { "Password" };
+    row(c, secret, if v.is_saved(&net.ssid) { "Saved on this phone" } else { "Not saved" });
     let busy = v.busy.is_some();
     if here {
         let bg = if v.pressed == Some(Hit::Disconnect) { ROW_PRESSED } else { PANEL };
@@ -304,5 +359,60 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     if v.is_saved(&net.ssid) {
         let bg = if v.pressed == Some(Hit::Forget) { ROW_PRESSED } else { PANEL };
         violet::button(c, &f.bold(34.0), FORGET, "Forget network", bg, if busy { MUTED } else { ALERT });
+    }
+}
+
+fn enterprise(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, form: &Form, error: Option<&str>) {
+    back(c, f, v, "‹ Back");
+    let title = f.bold(44.0);
+    title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 168, INK);
+    let (label, value) = (f.medium(22.0), f.medium(32.0));
+    let name = |i: Option<usize>| i.and_then(|i| form.certs.get(i)).map_or("None installed".to_string(), |c| c.name.clone());
+    for (i, field) in FIELDS.iter().enumerate() {
+        let r = field_rect(i);
+        let focused = form.focus == Some(*field);
+        let pressed = v.pressed == Some(Hit::Field(i));
+        if focused {
+            c.round_rect(r, 22.0, ACCENT);
+            c.round_rect(r.inset(3), 20.0, PANEL);
+        } else {
+            violet::paper::slab(c, r, 22.0, if pressed { ROW_PRESSED } else { PANEL });
+        }
+        let (caption, text, typed) = match field {
+            Field::Method => ("METHOD · TAP TO CHANGE", if form.tls { "EAP-TLS (client certificate)".to_string() } else { "PEAP (identity and password)".to_string() }, false),
+            Field::Identity => ("IDENTITY", form.identity.clone(), true),
+            Field::Secret if form.tls => ("CLIENT CERTIFICATE · TAP FOR THE NEXT", name(form.client), false),
+            Field::Secret => ("PASSWORD", "•".repeat(form.password.chars().count()), true),
+            Field::Server => ("SERVER NAME (ON ITS CERTIFICATE)", form.server.clone(), true),
+            Field::Authority => ("CERTIFICATE AUTHORITY · TAP FOR THE NEXT", name(form.authority), false),
+        };
+        label.draw(c, caption, r.x0 + 24, r.y0 + 32, MUTED);
+        let shown = value.fit(&text, r.width() - 60);
+        let end = value.draw(c, &shown, r.x0 + 24, r.y0 + 78, INK);
+        if typed && focused && v.joining.is_none() {
+            c.fill(Rect::new(end + 3, r.y0 + 46, end + 6, r.y0 + 84), ACCENT);
+        }
+    }
+    let small = f.medium(24.0);
+    let hint = match error {
+        Some(e) => (e.to_string(), ALERT),
+        None if form.certs.is_empty() => ("Put the network's CA certificate in /data/certificates first".to_string(), ALERT),
+        None => ("The server must prove this name and authority".to_string(), MUTED),
+    };
+    small.draw(c, &small.fit(&hint.0, W as i32 - 90), 44, FORM_CONNECT.y0 - 22, hint.1);
+    let joining = v.joining.is_some();
+    let (bg, ink) = if joining || !form.ready() {
+        (PANEL, MUTED)
+    } else if v.pressed == Some(Hit::Connect) {
+        (mix(ACCENT, BACKGROUND, 0.25), BACKGROUND)
+    } else {
+        (ACCENT, BACKGROUND)
+    };
+    violet::button(c, &f.bold(36.0), FORM_CONNECT, if joining { "Connecting…" } else { "Connect" }, bg, ink);
+    if joining {
+        spinner(c, (FORM_CONNECT.x1 - 60) as f32, (FORM_CONNECT.y0 + FORM_CONNECT.height() / 2) as f32, 20.0, v.phase, INK);
+    }
+    if form.focus.is_some() {
+        v.keyboard.draw(c, f);
     }
 }

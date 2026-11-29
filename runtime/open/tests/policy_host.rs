@@ -208,6 +208,7 @@ fn devices_and_commands() {
     }
     assert_eq!(sys_cap("wifi join 3 abcd"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("wifi leave"), Some(Cap::WifiAdmin));
+    assert_eq!(sys_cap("wifi forget"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("relay on 1234"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("relay off"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("mic record"), Some(Cap::Mic));
@@ -415,7 +416,7 @@ fn built_in_manifests_grant_what_the_apps_use() {
     let m = |text: &str| image(text);
     let settings = m(include_str!("../../../apps/open/settings/manifest.txt"));
     assert_eq!(settings.caps, Cap::Net.bit() | Cap::WifiAdmin.bit() | Cap::System.bit() | Cap::AudioOut.bit());
-    assert_eq!(settings.shared, ["networks", "relay"]);
+    assert_eq!(settings.shared, ["networks", "relay", "certificates"]);
     let home = m(include_str!("../../../apps/open/home/manifest.txt"));
     assert_eq!(home.caps, Cap::Net.bit() | Cap::System.bit());
     let agent = m(include_str!("../../../apps/open/agent/manifest.txt"));
