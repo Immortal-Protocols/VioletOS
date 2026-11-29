@@ -3,9 +3,9 @@
 //! on AArch32, as requests (services/bluetooth/proto.rs) to the process
 //! that runs the HCI multiplexer and the host.
 //!
-//! This process maps none of the HCI pages Radio shares, holds no link key
-//! and never sees the pairing prompt's answer: Display hands that to the
-//! service. It forwards an app's /dev/violet/hci and /dev/violet/bluetooth
+//! This process maps none of the HCI pages Radio shares, cannot read or
+//! forge a link key and never sees the pairing prompt's answer: Display
+//! hands that to the service. It forwards an app's /dev/violet/hci and /dev/violet/bluetooth
 //! calls, naming the app (its pid) as the owner, and the service refuses a
 //! request about a client that owner did not open. What it keeps is what
 //! forwarding needs: its own handle for each client it opened (the app's
@@ -15,8 +15,9 @@
 //! and a few times a second otherwise; a tick's answer brings the service's
 //! log lines (logged here, as the host's always were), a HID device's
 //! input for the app in front, and the bond store's comings and goings
-//! (`Bonds`: /data/.bluetooth in this process's file system, until the
-//! file system has a process of its own).
+//! (`Bonds`: /data/.bluetooth-sealed in this process's file system, until
+//! the file system has a process of its own). The service seals the store
+//! with a key only Storage and it hold, and loads none it did not seal.
 //!
 //! The names and signatures are hci.rs's (module `hci`) and btlink.rs's
 //! (module `btlink`), so device.rs and syscall.rs call them unchanged.
@@ -76,7 +77,7 @@ use host::with;
 /// The bond store's way to /data (the one function the move of the file
 /// system out of this process changes).
 pub trait Bonds {
-    /// /data/.bluetooth (Some(empty) when there is none yet); None while /data is closed.
+    /// The sealed store's bytes (Some(empty) when there is none yet); None while /data is closed.
     fn load(&mut self) -> Option<Vec<u8>>;
     fn save(&mut self, bytes: &[u8]);
 }
@@ -467,7 +468,9 @@ pub mod btlink {
         }
     }
 
-    /// The bond store's file (a runtime dot file: no app can open, list or
-    /// rename it; Storage keeps /data encrypted). bluetooth.rs BONDS_FILE.
-    pub const BONDS_FILE: &str = "/data/.bluetooth";
+    /// The bond store's file, as the service sealed it (services/bluetooth/
+    /// server.rs `seal`). Not the in-runtime host's /data/.bluetooth
+    /// (bluetooth.rs BONDS_FILE: AArch32, and older images), which the
+    /// service never loads: an image of either kind keeps its own bonds.
+    pub const BONDS_FILE: &str = "/data/.bluetooth-sealed";
 }

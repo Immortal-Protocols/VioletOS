@@ -342,7 +342,7 @@ impl Air {
         self.to_remote(l.remote, ev(0x05, &e));
     }
     /// The phone's controller is reset with its multiplexer gone (the
-    /// Bluetooth service started again after a fault, hci.rs `forget`): its
+    /// Bluetooth service started again after a fault, hci.rs `restart`): its
     /// links end at the remotes, it neither scans nor advertises, and a new
     /// multiplexer starts; nothing of the old one's packets comes up.
     pub fn reset(&mut self) {

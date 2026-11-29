@@ -7,7 +7,10 @@
 //! nothing the Open Runtime sends answers it; apps' pairing, GATT and raw
 //! HCI traffic go through the forwarded calls, each client only for the
 //! app it was opened for; the bond store goes through the Open Runtime's
-//! file system and back; a fault restarts the service alone.
+//! file system and back only sealed with Storage's key, and a store the
+//! service did not seal (or an older one) is not loaded; a fault restarts
+//! the service alone, resets the controller at once and takes its prompt
+//! down.
 use crate::bluetooth::Air;
 use crate::btservice::btremote::{btlink, hci};
 use crate::btservice::{self, ask, lines, proto, run_ms, Disk, Svc};
@@ -50,6 +53,7 @@ fn phone() -> (World, usize, Rc<RefCell<Svc>>, Disk) {
     let mut disk = Disk::default();
     run_ms(&s, &mut disk, 50);
     assert!(s.borrow().server.svc.loaded(), "the service read the bond store through the Open Runtime");
+    assert_eq!(w.logged("bluetooth: no bond store yet; it is sealed with Storage's key"), 1);
     (w, settings, s, disk)
 }
 
@@ -144,8 +148,9 @@ fn a_pairing_is_asked_by_the_service_and_answered_to_it_alone() {
     let heard = lines(c);
     assert_eq!(first(&heard, "paired"), Some(format!("paired {MAC}")), "{heard:?}");
     assert_eq!(w.logged(&format!("bluetooth: paired {MAC}")), 1, "the host's log line, through the Open Runtime's log");
-    // The bond went to /data/.bluetooth through the Open Runtime, and Settings sees it.
-    assert!(disk.0.as_ref().is_some_and(|b| String::from_utf8_lossy(b).contains(MAC)));
+    // The bond went to /data through the Open Runtime, sealed, and Settings sees it.
+    assert!(disk.opened().is_some_and(|b| b.contains(MAC)));
+    assert!(!String::from_utf8_lossy(disk.0.as_ref().unwrap()).contains(MAC), "the Open Runtime holds no readable bond");
     assert_eq!(btlink::status(), (true, 1));
     // Another app's request about Settings' client: refused.
     let theirs = ask_raw(proto::BT_WRITE, pid(&w, settings) + 1, 0);
@@ -249,7 +254,7 @@ fn bitchat_style_gatt_and_raw_hci_go_through_the_forwarded_calls() {
     s.borrow_mut().server.b.air.remote_line(mac, &format!("read {theirs} {secret}"));
     run_ms(&s, &mut disk, 50);
     assert!(s.borrow().server.b.air.remotes[mac].heard.iter().any(|l| l == &format!("value {theirs} {secret} 64")));
-    assert!(disk.0.as_ref().is_some_and(|b| String::from_utf8_lossy(b).contains("5a:00:00:00:00:02/r")));
+    assert!(disk.opened().is_some_and(|b| b.contains("5a:00:00:00:00:02/r")));
 }
 
 #[test]
@@ -298,12 +303,23 @@ fn a_fault_in_the_bluetooth_service_restarts_it_alone() {
     assert_eq!(btlink::status(), (true, 1));
     let h = hci::open(pid(&w, settings), b"settings", true).unwrap();
     lines(c);
+    // A second computer's pairing is up on Display when the service faults.
+    s.borrow_mut().server.b.air.add(addr("d0:01:02:03:04:06/p"), &["advertise Mac2"]);
+    run_ms(&s, &mut disk, 300);
+    btlink::write(c, b"pair d0:01:02:03:04:06/p\n");
+    run_ms(&s, &mut disk, 200);
+    w.settle();
+    assert_eq!(w.mode(), Mode::Prompt);
 
     // The service faults on Settings' next request: that call fails, the
     // supervisor starts the service again, the Open Runtime says so.
     s.borrow_mut().fault_next = true;
     btlink::write(c, b"status\n");
     assert_eq!(w.logged("bluetooth: the Bluetooth service faulted and was started again (1 since boot)"), 1);
+    // The new start took the old one's prompt down (no pairing it could answer).
+    assert!(crate::display::with(|d, _| d.ui.prompt).is_none());
+    w.settle();
+    assert_eq!(w.mode(), Mode::App);
     // Its devices end: readable, and a read is the end of the file.
     assert!(btlink::readable(c) && hci::readable(h));
     assert_eq!(btlink::read(c, 100), Some(Vec::new()));
@@ -312,7 +328,8 @@ fn a_fault_in_the_bluetooth_service_restarts_it_alone() {
     // The next passes give the new host the bond store again.
     run_ms(&s, &mut disk, 100);
     assert!(s.borrow().server.svc.loaded());
-    assert_eq!(btlink::status().1, 1, "the bond came back from /data/.bluetooth");
+    assert_eq!(btlink::status().1, 1, "the bond came back, sealed, through the Open Runtime");
+    assert_eq!(w.logged("bluetooth: bond store opened with Storage's key (generation "), 1);
     // Settings opens it again and works; closing the old handle touches nothing of the new.
     let c2 = btlink::open(pid(&w, settings), true, b"settings").unwrap();
     btlink::close(c);
@@ -323,4 +340,117 @@ fn a_fault_in_the_bluetooth_service_restarts_it_alone() {
     // The rest of the phone went on: the Open Runtime's apps and Display.
     assert!(w.running(settings));
     assert_eq!(w.mode(), Mode::App);
+}
+
+/// The service's sealing key is Storage's (mount.rs `derived`): none before
+/// the volume opens, the same for the same root key, another for another.
+#[test]
+fn the_sealing_key_is_storages_and_not_before_data_opens() {
+    use crate::storage::{crypt, mount};
+    let mut m = mount::Mount::new();
+    m.set_root(mount::Root::Given(crate::storage::root_key()));
+    assert_eq!(m.derived(mount::BLUETOOTH_SEAL), None, "nothing before the volume opens");
+    let w = World::boot(Image::new());
+    let key = crate::storage::bluetooth_key().expect("the World's /data is open");
+    assert_eq!(key, crypt::hmac(crate::storage::root_key().expose(), &[mount::BLUETOOTH_SEAL]));
+    assert_ne!(key, crypt::hmac(crate::storage::root_key().expose(), &[b"violet sentinel seal v1"]));
+    drop(w);
+}
+
+#[test]
+fn the_bond_store_is_sealed_and_a_planted_or_older_one_is_not_loaded() {
+    let (mut w, settings, s, mut disk) = phone();
+    let c = settings_pairs(&mut w, settings, &s, &mut disk);
+    w.answer_prompt(true);
+    run_ms(&s, &mut disk, 300);
+    assert_eq!(btlink::status(), (true, 1));
+    let bonded = disk.clone();
+    let plain = bonded.opened().expect("sealed with Storage's key");
+    let store = plain.split_once('\n').unwrap().1.to_string();
+    assert!(plain.starts_with("g ") && store.starts_with("violet-bt 1\n") && store.contains(MAC));
+    // Settings forgets the computer: a newer store.
+    btlink::write(c, format!("forget {MAC}\n").as_bytes());
+    run_ms(&s, &mut disk, 50);
+    assert_eq!(btlink::status(), (true, 0));
+    let refused = "bluetooth: the bond store was not sealed by this phone's Bluetooth service, or is older than one it has seen: no bonds loaded";
+
+    // What a compromised Open Runtime could hand the next start (here after
+    // a fault): the older store that still had the bond, the host's own
+    // text with that bond, and the same sealed under another key. None is loaded.
+    let other = crate::btservice::server::seal(&[7; 32], 99, store.as_bytes());
+    for (n, planted) in [bonded.0.clone().unwrap(), store.clone().into_bytes(), other].into_iter().enumerate() {
+        disk.0 = Some(planted);
+        s.borrow_mut().fault_next = true;
+        assert_eq!(btlink::boot(), None, "the request it faulted on");
+        run_ms(&s, &mut disk, 100);
+        assert!(s.borrow().server.svc.loaded());
+        assert_eq!(w.logged(refused), n + 1);
+        assert_eq!(btlink::status().1, 0, "no bond planted ({n})");
+        assert!(s.borrow().server.svc.host.bonds.is_empty());
+    }
+    // The computer, which still holds the key of the old bond, comes back:
+    // the phone has no bond for it, so its link is not encrypted with that
+    // key and nothing is bonded without the user.
+    let c2 = btlink::open(pid(&w, settings), true, b"settings").unwrap();
+    btlink::close(c);
+    run_ms(&s, &mut disk, 50);
+    s.borrow_mut().server.b.air.remote_line(0, "advertise Mac");
+    btlink::write(c2, b"scan on\n");
+    run_ms(&s, &mut disk, 300);
+    btlink::write(c2, format!("pair {MAC}\n").as_bytes());
+    run_ms(&s, &mut disk, 300);
+    let heard = lines(c2);
+    assert!(first(&heard, "paired").is_none() && first(&heard, "encrypted").is_none(), "{heard:?}");
+    assert_eq!(btlink::status().1, 0);
+    assert!(disk.opened().is_some_and(|b| !b.contains(MAC)));
+}
+
+/// hci.rs itself, over its two pages: after a fault the service resets the
+/// controller at once (whatever the old multiplexer left running), drops
+/// the power request, and opens no multiplexer until the reset is answered.
+#[test]
+fn the_controller_is_reset_at_once_after_a_fault() {
+    use crate::btservice::{hci, sys};
+    let page = hci::pages::base() as *mut u32;
+    let word = |i: usize| unsafe { page.add(i).read() };
+    let set = |i: usize, v: u32| unsafe { page.add(i).write(v) };
+    let tx = |at: u32| unsafe { (page as *const u8).add(2048 + (at % 2048) as usize).read() };
+    let event = |bytes: &[u8]| {
+        let head = word(6);
+        for (k, b) in bytes.iter().enumerate() {
+            unsafe { (page as *mut u8).add(4096 + ((head as usize + k) % 4096)).write(*b) };
+        }
+        set(6, head + bytes.len() as u32);
+    };
+    // Radio has the controller on ("HCI1", ON).
+    set(0, 0x3149_4348);
+    set(1, 2);
+    let c = hci::open(7, b"bitchat", true).expect("a place");
+    assert_eq!(word(3), 1, "the power request");
+    // The app advertises (LE Set Advertising Enable), then the service faults.
+    let _ = hci::send(c, &[1, 0x0a, 0x20, 1, 1]);
+    sys::advance_ms(5);
+    hci::tick();
+    let before = word(4);
+    hci::restart();
+    assert_eq!(word(3), 0, "no power request without a multiplexer");
+    assert_eq!(word(4), before + 4, "HCI Reset written at once");
+    assert_eq!((0..4).map(|k| tx(before + k)).collect::<Vec<_>>(), [1, 0x03, 0x0c, 0]);
+    assert_eq!(hci::clients(), 0);
+    // Nothing opens while the reset is unanswered; an event for no one is dropped.
+    event(&[4, 0x0e, 4, 1, 0x0a, 0x20, 0]);
+    hci::tick();
+    assert!(hci::open(7, b"bitchat", true).is_none());
+    assert_eq!(word(4), before + 4, "nothing more was sent");
+    // The controller answers the reset: the next multiplexer opens.
+    event(&[4, 0x0e, 4, 1, 0x03, 0x0c, 0]);
+    hci::tick();
+    let c = hci::open(7, b"bitchat", true).expect("opens once the reset is answered");
+    assert_eq!(word(3), 1);
+    hci::close(c);
+    // A reset nobody answers holds the next one back for a second at most.
+    hci::restart();
+    assert!(hci::open(7, b"bitchat", true).is_none());
+    sys::advance_ms(1000);
+    assert!(hci::open(7, b"bitchat", true).is_some());
 }

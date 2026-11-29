@@ -6,16 +6,19 @@
 //! supervisor maps this process the two HCI pages Radio serves the
 //! controller through (targets/moto-g-pure/bt.rs; in QEMU plain memory: no
 //! controller) at 0x0944_0000, a 64 KiB window shared with the Open
-//! Runtime, 960 KiB of private heap, and a Display capability of its own for
-//! the pairing prompt; nothing else. server.rs answers.
+//! Runtime, 960 KiB of private heap, a Display capability of its own for
+//! the pairing prompt, and read-only the page Storage writes the bond
+//! store's sealing key into; nothing else. server.rs answers.
 #[path = "../../runtime/open/heap.rs"]
 pub mod heap;
 #[path = "../../runtime/open/abi.rs"]
 pub mod abi;
 #[path = "../../runtime/open/entropy.rs"]
 pub mod entropy;
-#[path = "../storage/sha256.rs"]
-pub mod sha256;
+/// The bond store's sealing (server.rs `seal`), as the Sentinel seals its own.
+#[path = "../../system/sentinel/seal.rs"]
+pub mod seal;
+pub use seal::sha256;
 /// The controller's pages and the multiplexer (runtime/open/hcimux.rs).
 #[path = "../../runtime/open/hci.rs"]
 pub mod hci;
@@ -39,6 +42,11 @@ const SLOT_DISPLAY: u32 = 2;
 const HEAP: usize = 0x0280_0000;
 const HEAP_BYTES: usize = 0xf_0000;
 const WINDOW_VA: usize = 0x0930_0000;
+/// supervisor.c BT_SEAL_KEY: the sealing key Storage derives from the
+/// device root key (storage.rs publish_bluetooth_key), zero until /data opens.
+const SEAL_KEY: usize = 0x0932_0000;
+/// server.rs `Board::generation`: static, so a restart after a fault keeps it.
+static mut GENERATION: u32 = 0;
 
 /// Starts of this thread: the supervisor starts it again at its entry after
 /// a fault (supervisor.c `bt_warm_restart`), with memory as the fault left it.
@@ -123,6 +131,19 @@ impl server::Board for Phone {
     fn display(&mut self, m: Message) -> Message {
         m.call(SLOT_DISPLAY)
     }
+    fn seal_key(&self) -> Option<[u8; 32]> {
+        let mut k = [0u8; 32];
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = unsafe { ((SEAL_KEY + i) as *const u8).read_volatile() };
+        }
+        k.iter().any(|b| *b != 0).then_some(k)
+    }
+    fn generation(&mut self) -> &mut u32 {
+        unsafe { &mut *core::ptr::addr_of_mut!(GENERATION) }
+    }
+    fn restart(&mut self) {
+        hci::restart()
+    }
 }
 
 /// Timer jitter across yields to the other threads, until entropy.rs's
@@ -142,17 +163,16 @@ fn window() -> &'static mut [u8] {
 pub fn run() -> ! {
     let warm = STARTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) > 0;
     // After a fault the heap starts afresh, and with it the host and the
-    // multiplexer (hci.rs `forget`: the controller is reset before the next
-    // one sends anything); the bond store is asked of the Open Runtime
-    // again. The request being served when it faulted is answered EIO
-    // first: the Open Runtime is waiting in that call.
+    // multiplexer (hci.rs `restart`: the controller is reset at once); a
+    // pairing prompt left on Display goes; the bond store is asked of the
+    // Open Runtime again. The request being served when it faulted is
+    // answered EIO first: the Open Runtime is waiting in that call.
     unsafe {
         heap::HEAP.reset();
         heap::HEAP.add(HEAP, HEAP_BYTES)
     };
     if warm {
-        hci::forget();
-        server::after_fault().reply();
+        server::after_fault(&mut Phone).reply();
     } else {
         // At start, while the other services run beside it.
         seed();

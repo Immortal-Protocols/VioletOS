@@ -563,8 +563,11 @@ AARCH64_LAYERS = [
     ("the network bridge (component 28) answers the Open Runtime", "[open] net: the network bridge (component 28) answers (online 3)"),
     ("a fault in the network bridge restarts it alone: the request it served gets EIO, the next is answered",
      "[open] net: a fault in the network bridge (probe) restarted it alone: the request got -5, then online 3"),
-    ("the Bluetooth service (component 23) answers the Open Runtime, which maps no HCI page",
+    # That the Open Runtime maps no HCI page is read from the sources (tests/integration scenarios/btservice.rs), not probed here.
+    ("the Bluetooth service (component 23) answers the Open Runtime",
      "[open] bluetooth: the Bluetooth service (component 23) answers (controller off)"),
+    ("the Bluetooth service seals its bond store with the key Storage derives from the root key (a page the Open Runtime does not map)",
+     "[open] bluetooth: no bond store yet; it is sealed with Storage's key"),
     ("a fault in the Bluetooth service restarts it alone: the request it served gets EIO, the next is answered",
      "[open] bluetooth: a fault in the Bluetooth service (probe) restarted it alone: the request got -5, then answered"),
     ("Storage serves /data to the Open Runtime", "[open] /data: "),

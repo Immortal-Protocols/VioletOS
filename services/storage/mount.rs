@@ -231,6 +231,10 @@ pub fn commit_root(d: &mut Disk, key: &RootKey) -> Result<(), &'static [u8]> {
     r.map_err(|_| b"DATA ROOT WRITE" as &[u8])
 }
 
+/// The label of the Bluetooth service's sealing key (services/bluetooth/
+/// server.rs: its bond store, which travels through the Open Runtime).
+pub const BLUETOOTH_SEAL: &[u8] = b"violet bluetooth seal v1";
+
 /// Where the device root key comes from.
 pub enum Root {
     /// None this boot (QEMU with no blob): the volume stays closed.
@@ -342,6 +346,16 @@ impl Mount {
     /// The volume is open (its key is known).
     pub fn is_open(&self) -> bool {
         self.key.is_some()
+    }
+    /// A key for another component's own sealing, HMAC(device root key,
+    /// `label`), once the volume is open (the root key is known then, on
+    /// the handset too); None before. storage.rs hands BLUETOOTH_SEAL's to
+    /// the Bluetooth service.
+    pub fn derived(&self, label: &[u8]) -> Option<[u8; 32]> {
+        match &self.root {
+            Root::Given(k) if self.is_open() => Some(crypt::hmac(k.expose(), &[label])),
+            _ => None,
+        }
     }
     fn lend<T>(&mut self, d: &mut Disk, work: impl FnOnce(&mut Self, *mut *mut Disk) -> T) -> T {
         self.lent = d;

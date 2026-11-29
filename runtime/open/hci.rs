@@ -15,22 +15,40 @@ use core::sync::atomic::{fence, Ordering};
 #[path = "hcimux.rs"]
 pub mod mux;
 
-const BASE: usize = 0x0944_0000;
-const TX: usize = BASE + 2048;
+#[cfg(target_os = "none")]
+fn base() -> usize {
+    0x0944_0000
+}
+/// On a host (tests/integration): the two pages in this thread's memory.
+#[cfg(not(target_os = "none"))]
+pub mod pages {
+    use core::cell::UnsafeCell;
+    std::thread_local!(static PAGES: UnsafeCell<[u32; 2048]> = const { UnsafeCell::new([0; 2048]) });
+    pub fn base() -> usize {
+        PAGES.with(|p| p.get() as usize)
+    }
+}
+#[cfg(not(target_os = "none"))]
+use pages::base;
+fn tx() -> usize {
+    base() + 2048
+}
+fn rx() -> usize {
+    base() + 4096
+}
 const TX_SIZE: u32 = 2048;
-const RX: usize = BASE + 4096;
 const RX_SIZE: u32 = 4096;
 const MAGIC: u32 = 0x3149_4348;
 const ON: u32 = 2;
 
 fn get(i: usize) -> u32 {
-    unsafe { (BASE as *const u32).add(i).read_volatile() }
+    unsafe { (base() as *const u32).add(i).read_volatile() }
 }
 fn set(i: usize, v: u32) {
-    unsafe { (BASE as *mut u32).add(i).write_volatile(v) }
+    unsafe { (base() as *mut u32).add(i).write_volatile(v) }
 }
 fn rx_byte(at: u32) -> u8 {
-    unsafe { ((RX + (at % RX_SIZE) as usize) as *const u8).read_volatile() }
+    unsafe { ((rx() + (at % RX_SIZE) as usize) as *const u8).read_volatile() }
 }
 fn now_ms() -> u64 {
     super::sys::now_ns() / 1_000_000
@@ -43,19 +61,82 @@ fn state() -> &'static mut Option<alloc::boxed::Box<(mux::Mux, bool)>> {
     unsafe { &mut *core::ptr::addr_of_mut!(STATE) }
 }
 
-/// The controller is to be reset before the next multiplexer sends anything (`forget`).
-static mut RESET: bool = false;
+/// The controller's reset after a fault (`restart`): none outstanding, to
+/// be written once the command ring has room, or written at RESET_AT (ms)
+/// and not answered yet.
+const IDLE: u8 = 0;
+const DUE: u8 = 1;
+const SENT: u8 = 2;
+static mut RESET: u8 = IDLE;
+static mut RESET_AT: u64 = 0;
+/// How long an unanswered reset holds back the next multiplexer.
+const RESET_WAIT_MS: u64 = 1000;
 
 /// The Bluetooth service started again after a fault with a fresh heap
 /// (services/bluetooth/process.rs): the multiplexer it had is gone (not
-/// dropped: its memory is), and the controller is reset before the next
-/// one sends anything, so none of the old one's links, scanning or
-/// advertising goes on behind it.
-pub fn forget() {
+/// dropped: its memory is), and so is its power request. The controller is
+/// reset now, not when something next opens it, so none of the old one's
+/// links, scanning or advertising goes on with no owner; and no new
+/// multiplexer opens until the reset is answered (`settle`).
+pub fn restart() {
     unsafe {
         core::ptr::write(core::ptr::addr_of_mut!(STATE), None);
-        RESET = true;
+        RESET = DUE;
     }
+    set(3, 0);
+    settle();
+}
+
+/// The reset `restart` asked for, one step: written once the command ring
+/// has room (what arrived before it has no reader and is dropped), then
+/// done when its Command Complete arrives, the controller goes off (Radio
+/// resets it when it starts it again, bt.rs `power_on`), or RESET_WAIT_MS
+/// passes. True when no reset is outstanding.
+fn settle() -> bool {
+    let (state, at) = unsafe { (RESET, RESET_AT) };
+    if state == IDLE {
+        return true;
+    }
+    if !up() {
+        unsafe { RESET = IDLE };
+        return true;
+    }
+    if state == DUE {
+        if space() < 4 {
+            return false;
+        }
+        set(7, get(6));
+        write(&[1, 0x03, 0x0c, 0]);
+        unsafe {
+            RESET = SENT;
+            RESET_AT = now_ms();
+        }
+        return false;
+    }
+    loop {
+        match next() {
+            Ok(Some(n)) => {
+                let tail = get(7);
+                // Command Complete (0x0e) for HCI Reset (0x0c03).
+                let done = n >= 6 && rx_byte(tail) == 4 && rx_byte(tail + 1) == 0x0e && rx_byte(tail + 4) == 0x03 && rx_byte(tail + 5) == 0x0c;
+                set(7, tail.wrapping_add(n));
+                if done {
+                    unsafe { RESET = IDLE };
+                    return true;
+                }
+            }
+            Ok(None) => break,
+            Err(()) => {
+                unsafe { RESET = IDLE };
+                return true;
+            }
+        }
+    }
+    if now_ms().wrapping_sub(at) >= RESET_WAIT_MS {
+        unsafe { RESET = IDLE };
+        return true;
+    }
+    false
 }
 
 pub fn up() -> bool {
@@ -77,14 +158,12 @@ pub fn is_open() -> bool {
 pub fn open(pid: u32, app: &[u8], system: bool) -> Option<u8> {
     let s = state();
     if s.is_none() {
+        // Not while a reset after a fault is outstanding (`restart`).
+        if !settle() {
+            return None;
+        }
         set(3, 1);
         set(7, get(6));
-        // HCI Reset first, ahead of the multiplexer's own commands; its
-        // answer matches no command of the multiplexer's and is dropped.
-        if unsafe { RESET } && up() && space() >= 4 {
-            write(&[1, 0x03, 0x0c, 0]);
-            unsafe { RESET = false };
-        }
         *s = Some(alloc::boxed::Box::new((mux::Mux::new(now_ms()), up())));
     }
     s.as_mut().unwrap().0.open(pid, app, system)
@@ -102,6 +181,7 @@ pub fn close(c: u8) {
 /// (or the controller is off, which ends everything anyway).
 pub fn tick() {
     if state().is_none() {
+        settle();
         return;
     }
     pump();
@@ -182,7 +262,7 @@ fn pump() {
 fn write(p: &[u8]) {
     let mut head = get(4);
     for &b in p {
-        unsafe { ((TX + (head % TX_SIZE) as usize) as *mut u8).write_volatile(b) };
+        unsafe { ((tx() + (head % TX_SIZE) as usize) as *mut u8).write_volatile(b) };
         head = head.wrapping_add(1);
     }
     fence(Ordering::Release);

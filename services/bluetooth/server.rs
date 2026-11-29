@@ -15,8 +15,12 @@
 //!   answers a pairing.
 //! - The bond store (link keys and IRKs) lives here. It is read and written
 //!   through the Open Runtime's file system for now (STORE_GIVE and
-//!   STORE_TAKE, behind `Edge::load` and `Edge::store`): /data/.bluetooth
-//!   is still there.
+//!   STORE_TAKE, behind `Edge::load` and `Edge::store`), so it leaves only
+//!   sealed (`Seal`: encrypted and authenticated with a key Storage derives
+//!   from the device root key, which the Open Runtime never holds), and a
+//!   store this phone's service did not seal, or one older than a store it
+//!   saw since boot, is not loaded: the Open Runtime can neither read the
+//!   keys nor plant a bond that skips the pairing prompt.
 //! - A HID device's input goes back to the Open Runtime in TICK's answer,
 //!   for the app in front (the Open Runtime drops it under system UI).
 use super::bluetooth::{self, Edge, Sent, Service};
@@ -49,6 +53,15 @@ pub trait Board {
     fn random(&mut self, out: &mut [u8]) -> bool;
     /// A call on this service's Display capability.
     fn display(&mut self, m: Message) -> Message;
+    /// The bond store's sealing key: Storage's, derived from the device
+    /// root key, once /data is open (None before).
+    fn seal_key(&self) -> Option<[u8; 32]>;
+    /// The newest store generation this service sealed or took since boot
+    /// (kept across a restart after a fault).
+    fn generation(&mut self) -> &mut u32;
+    /// After a fault (`after_fault`): the controller reset at once, the old
+    /// multiplexer's state gone (hci.rs `restart`).
+    fn restart(&mut self);
 }
 
 /// /dev/violet/hci clients (hcimux.rs CLIENTS), /dev/violet/bluetooth places (host.rs CLIENTS).
@@ -58,6 +71,33 @@ const BT_PLACES: usize = super::bluetooth::bt::host::CLIENTS as usize;
 const LOG_LIMIT: usize = 256;
 const INPUT_LIMIT: usize = 64;
 const LINE_MAX: usize = 1024;
+
+/// The bond store's sealing (system/sentinel/seal.rs, under this label):
+/// "g GENERATION" on a line, then the host's store (host.rs `save`).
+pub const SEAL_LABEL: &str = "bluetooth bonds";
+
+/// The store as the Open Runtime hands it, opened: Ok(None) for none yet
+/// (an empty file), Err for one this key did not seal, a damaged one, or
+/// one older than `floor`.
+fn unseal(key: &[u8; 32], text: &[u8], floor: u32) -> Result<Option<(u32, Vec<u8>)>, ()> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let text = core::str::from_utf8(text).map_err(|_| ())?;
+    let mut plain = super::seal::Sealer::new(*key).open(SEAL_LABEL, text).ok_or(())?;
+    let line = plain.iter().position(|&b| b == b'\n').ok_or(())?;
+    let g = core::str::from_utf8(&plain[..line]).ok().and_then(|l| l.strip_prefix("g ")).and_then(|n| n.parse().ok()).ok_or(())?;
+    if g < floor {
+        return Err(());
+    }
+    Ok(Some((g, plain.split_off(line + 1))))
+}
+/// The host's store sealed as generation `g`.
+pub fn seal(key: &[u8; 32], g: u32, store: &[u8]) -> Vec<u8> {
+    let mut plain = alloc::format!("g {}\n", g).into_bytes();
+    plain.extend_from_slice(store);
+    super::seal::Sealer::new(*key).seal(SEAL_LABEL, &plain).into_bytes()
+}
 
 /// The bond store as it travels through the Open Runtime.
 #[derive(Default)]
@@ -114,7 +154,12 @@ impl<B: Board> Edge for Wire<'_, B> {
         got
     }
     fn store(&mut self, bytes: &[u8]) {
-        self.store.save = Some(bytes.to_vec());
+        // The host saves only after it read a store, which needs the key.
+        let Some(key) = self.b.seal_key() else { return };
+        let g = self.b.generation();
+        *g = g.wrapping_add(1);
+        let g = *g;
+        self.store.save = Some(seal(&key, g, bytes));
     }
     fn log(&mut self, line: &str) {
         keep(self.log, String::from(line));
@@ -218,9 +263,13 @@ pub struct Server<B: Board> {
     pub refused: u32,
 }
 
-/// The answer to the request the service was serving when it faulted, sent
-/// first when the supervisor has started it again (process.rs).
-pub fn after_fault() -> Message {
+/// A start after a fault (process.rs), before anything is served: a
+/// pairing prompt the old start had up on Display goes, the controller is
+/// reset at once (`Board::restart`), and the answer to the request it was
+/// serving, sent first: EIO.
+pub fn after_fault<B: Board>(b: &mut B) -> Message {
+    b.display(Message::new(EXECUTE, SCREEN_PROMPT, 0));
+    b.restart();
     answer(Err(EIO))
 }
 
@@ -374,10 +423,29 @@ impl<B: Board> Server<B> {
             }
             STORE_GIVE => {
                 // Once: the store a running host has read is not replaced from outside.
-                if !self.svc.loaded() {
-                    self.store.given = Some(window[..len].to_vec());
-                    self.store.wanted = false;
+                if self.svc.loaded() {
+                    return answer(Ok(0));
                 }
+                // No key yet (Storage writes it as /data opens): asked again.
+                let Some(key) = self.b.seal_key() else { return answer(Err(EAGAIN)) };
+                let floor = *self.b.generation();
+                let store = match unseal(&key, &window[..len], floor) {
+                    Ok(Some((g, store))) => {
+                        *self.b.generation() = g;
+                        keep(&mut self.log, alloc::format!("bluetooth: bond store opened with Storage's key (generation {})", g));
+                        store
+                    }
+                    Ok(None) => {
+                        keep(&mut self.log, String::from("bluetooth: no bond store yet; it is sealed with Storage's key"));
+                        Vec::new()
+                    }
+                    Err(()) => {
+                        keep(&mut self.log, String::from("bluetooth: the bond store was not sealed by this phone's Bluetooth service, or is older than one it has seen: no bonds loaded"));
+                        Vec::new()
+                    }
+                };
+                self.store.given = Some(store);
+                self.store.wanted = false;
                 answer(Ok(0))
             }
             STORE_TAKE => match self.store.save.take() {

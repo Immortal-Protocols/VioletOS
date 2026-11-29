@@ -11,6 +11,21 @@ pub use crate::protocol::Message;
 
 #[path = "../../services/bluetooth/proto.rs"]
 pub mod proto;
+#[path = "../../system/sentinel/seal.rs"]
+pub mod seal;
+/// The service's hci.rs over two pages in memory (hci.rs `pages`), for what
+/// it does to the controller's rings itself; and its clock.
+#[path = "../../runtime/open/hci.rs"]
+pub mod hci;
+pub mod sys {
+    std::thread_local!(static NOW_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    pub fn now_ns() -> u64 {
+        NOW_NS.with(|n| n.get())
+    }
+    pub fn advance_ms(ms: u64) {
+        NOW_NS.with(|n| n.set(n.get() + ms * 1_000_000))
+    }
+}
 #[path = "../../services/bluetooth/server.rs"]
 pub mod server;
 /// The Open Runtime's side.
@@ -21,11 +36,15 @@ use crate::bluetooth::Air;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// The phone as the service sees it: the controller's air, and Display
-/// (when a World runs one) on the service's own capability.
+/// The phone as the service sees it: the controller's air, Display (when a
+/// World runs one) on the service's own capability, and the sealing key
+/// from that World's Storage (mount.rs `derived`, as storage.rs hands it);
+/// `key` set: that key instead.
 pub struct Phone {
     pub air: Air,
     pub display: bool,
+    pub key: Option<[u8; 32]>,
+    pub generation: u32,
 }
 impl server::Board for Phone {
     fn now_us(&self) -> u64 {
@@ -79,6 +98,17 @@ impl server::Board for Phone {
         }
         crate::display::with(|d, b| d.call(b, crate::display::server::BLUETOOTH, m))
     }
+    fn seal_key(&self) -> Option<[u8; 32]> {
+        self.key.or_else(crate::storage::bluetooth_key)
+    }
+    fn generation(&mut self) -> &mut u32 {
+        &mut self.generation
+    }
+    /// The fake controller is reset as hci.rs `restart` resets the real one
+    /// (the reset itself: the_controller_is_reset_at_once_after_a_fault).
+    fn restart(&mut self) {
+        self.air.reset();
+    }
 }
 
 pub struct Svc {
@@ -86,7 +116,9 @@ pub struct Svc {
     pub window: Vec<u8>,
     /// The next request faults the service: as the supervisor and
     /// process.rs do then, a fresh server (its heap: the host and the
-    /// multiplexer) answers it with EIO, after the controller is reset.
+    /// multiplexer) answers it (server.rs `after_fault`: EIO, after
+    /// Display's prompt is withdrawn and the controller reset). The
+    /// generation is static memory on the phone: it stays.
     pub fault_next: bool,
 }
 struct Wire(Rc<RefCell<Svc>>);
@@ -94,11 +126,10 @@ impl btremote::Link for Wire {
     fn call(&mut self, m: Message) -> Message {
         let mut s = self.0.borrow_mut();
         if std::mem::take(&mut s.fault_next) {
-            let display = s.server.b.display;
-            let mut air = std::mem::replace(&mut s.server.b.air, Air::new());
-            air.reset();
-            s.server = server::Server::new(Phone { air, display });
-            return server::after_fault();
+            let b = &mut s.server.b;
+            let phone = Phone { air: std::mem::replace(&mut b.air, Air::new()), display: b.display, key: b.key, generation: b.generation };
+            s.server = server::Server::new(phone);
+            return server::after_fault(&mut s.server.b);
         }
         let Svc { server, window, .. } = &mut *s;
         server.handle(&m, window)
@@ -112,7 +143,8 @@ impl btremote::Link for Wire {
 
 /// A Bluetooth service for this thread's Open Runtime side, its air given.
 pub fn service(air: Air, display: bool) -> Rc<RefCell<Svc>> {
-    let s = Rc::new(RefCell::new(Svc { server: server::Server::new(Phone { air, display }), window: vec![0; proto::WINDOW], fault_next: false }));
+    let phone = Phone { air, display, key: None, generation: 0 };
+    let s = Rc::new(RefCell::new(Svc { server: server::Server::new(phone), window: vec![0; proto::WINDOW], fault_next: false }));
     btremote::host::set(Box::new(Wire(s.clone())));
     s
 }
@@ -122,9 +154,18 @@ pub fn ask(op: u32, owner: u32, value: u32, arg: u32) -> Message {
     btremote::host::with(|l| l.call(proto::request(op, owner, value, arg)))
 }
 
-/// /data/.bluetooth as the Open Runtime's file system keeps it.
-#[derive(Default)]
+/// The bond store's file as the Open Runtime's file system keeps it.
+#[derive(Default, Clone)]
 pub struct Disk(pub Option<Vec<u8>>);
+impl Disk {
+    /// What it holds, opened with the World's sealing key (the generation
+    /// line, then the host's store); None if it does not open.
+    pub fn opened(&self) -> Option<String> {
+        let key = crate::storage::bluetooth_key()?;
+        let text = String::from_utf8(self.0.clone()?).ok()?;
+        seal::Sealer::new(key).open(server::SEAL_LABEL, &text).map(|p| String::from_utf8_lossy(&p).into_owned())
+    }
+}
 impl btremote::Bonds for Disk {
     fn load(&mut self) -> Option<Vec<u8>> {
         Some(self.0.clone().unwrap_or_default())

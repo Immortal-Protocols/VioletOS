@@ -124,13 +124,14 @@ enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BY
 // pairing prompt (Display answers it and not the Open Runtime), 960 KiB of
 // private heap and a 64 KiB stack (BearSSL's P-256): one 1 MiB section, on
 // the handset from a spare untyped (spare_heap_pages), so nothing of it
-// comes from the shared one; and no other capability. A fault in it
+// comes from the shared one; a page Storage writes its bond store's
+// sealing key into (BT_SEAL_KEY, read-only); and no other capability. A fault in it
 // restarts it alone (bt_warm_restart). An AArch64 catalog with an Open
 // Runtime and no Bluetooth service is refused (parse); the 32-bit Open
 // Runtime keeps the host itself and its catalog has no such package.
 enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0xf0000,
        BT_WINDOW = 0x09300000, OPEN_BT_WINDOW = 0x091a0000, BT_WINDOW_PAGES = 16, BT_STACK_PAGES = 16,
-       BT_HCI = 0x09440000, BT_HCI_END = 0x09442000 };
+       BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
 // its image may run on up to 0x180000, well below its IPC buffer at 0x200000.
@@ -1701,6 +1702,18 @@ static void wire(void) {
       }
     }
   }
+#if VM_AARCH64
+  // The Bluetooth service's sealing key for its bond store, which travels
+  // through the Open Runtime's file system: Storage derives it from the
+  // device root key once /data is open and writes it here (storage.rs
+  // publish_bluetooth_key); the service only reads it. Never the Open
+  // Runtime's. Storage has the page whether or not the service runs.
+  if (procs[STORAGE].task.pd) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, &procs[STORAGE].task, STORAGE_BT_KEY, seL4_AllRights);
+    if (procs[BT].task.pd) map_shared(frame, &procs[BT].task, BT_SEAL_KEY, seL4_CanRead);
+  }
+#endif
   if (procs[AUDIO].package) {
     // Only Runtime calls Audio. On the handset Audio reaches the PMIC through Power.
     prepare_process(AUDIO);
