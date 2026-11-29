@@ -192,6 +192,7 @@ pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
         "mic" => Ok(Some(Cap::Mic)),
         "camera" => Ok(Some(Cap::Camera)),
         "hci" => Ok(Some(Cap::Hci)),
+        "bluetooth" => Ok(Some(Cap::Bluetooth)),
         _ => Err(()),
     }
 }

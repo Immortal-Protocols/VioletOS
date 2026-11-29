@@ -34,13 +34,23 @@ pub fn app_rows(y0: u32, y1: u32, covered: bool) -> Option<(u32, u32)> {
 pub const CAP_NET: u32 = 1 << 0;
 pub const CAP_MIC: u32 = 1 << 2;
 pub const CAP_CAMERA: u32 = 1 << 4;
+pub const CAP_BLUETOOTH: u32 = 1 << 3;
 pub const CAP_HCI: u32 = 1 << 5;
+/// Not a capability: pairing a Bluetooth device (services/bluetooth). The
+/// prompt's title is the device's name, data[24..30] the six digits to
+/// compare or type (PAIR_*), data[30] which.
+pub const CAP_PAIR: u32 = 1 << 8;
+pub const PAIR_NUMERIC: u8 = 1;
+pub const PAIR_JUST_WORKS: u8 = 2;
+pub const PAIR_PASSKEY: u8 = 3;
 pub fn cap_words(cap: u32) -> Option<&'static str> {
     Some(match cap {
         CAP_NET => "USE THE INTERNET",
         CAP_MIC => "USE THE MICROPHONE",
         CAP_CAMERA => "USE THE CAMERA",
+        CAP_BLUETOOTH => "USE BLUETOOTH",
         CAP_HCI => "USE BLUETOOTH",
+        CAP_PAIR => "PAIR",
         _ => return None,
     })
 }
@@ -671,6 +681,9 @@ pub struct Ask {
     pub len: usize,
     /// Not from the boot image: whatever title it chose, it is marked.
     pub installed: bool,
+    /// CAP_PAIR: the six digits (ASCII; zeros for none) and which prompt (PAIR_*).
+    pub code: [u8; 6],
+    pub kind: u8,
 }
 impl Ask {
     /// The app's name as it may be drawn: the system font's letters only.
@@ -681,7 +694,16 @@ impl Ask {
             title[len] = clean(b);
             len += 1;
         }
-        Ask { pid, cap, title, len, installed }
+        Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0 }
+    }
+    /// A pairing prompt: the device's name, the digits and which prompt.
+    pub fn pair(pid: u32, name: &[u8], code: &[u8], kind: u8) -> Ask {
+        let mut a = Ask::new(pid, CAP_PAIR, name, false);
+        for (d, &c) in a.code.iter_mut().zip(code) {
+            *d = if c.is_ascii_digit() { c } else { 0 };
+        }
+        a.kind = if matches!(kind, PAIR_NUMERIC | PAIR_JUST_WORKS | PAIR_PASSKEY) { kind } else { PAIR_JUST_WORKS };
+        a
     }
     pub fn title(&self) -> &[u8] {
         &self.title[..self.len.min(TITLE)]

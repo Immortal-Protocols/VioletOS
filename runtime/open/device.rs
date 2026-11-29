@@ -37,6 +37,8 @@ pub enum Kind {
     /// The Bluetooth controller's HCI (hci.rs): one H4 packet per read or
     /// write; `client` is this app's place in the multiplexer (hcimux.rs).
     Hci { client: u8 },
+    /// The system's Bluetooth host (btlink.rs): command lines in, event lines out.
+    Bluetooth { client: u8 },
     Events,
     Sys { pending: Vec<u8> },
     Log,
@@ -84,6 +86,9 @@ impl Drop for OpenFile {
         }
         if let Kind::Hci { client } = self.kind {
             super::hci::close(client);
+        }
+        if let Kind::Bluetooth { client } = self.kind {
+            super::btlink::close(client);
         }
         if let Kind::Tcp { slot: Some(slot), .. } | Kind::Udp { slot: Some(slot), .. } = self.kind {
             super::net::close(slot);
@@ -873,6 +878,7 @@ impl Runtime {
             Kind::Camera { seen } => (camera::frames() != *seen && self.focused && self.foreground == Some(i) && !super::trusted_ui::covers()) as u32,
             Kind::Mic { seen } => (mic::written() != *seen) as u32,
             Kind::Hci { client } => super::hci::readable(*client) as u32 | if super::hci::writable(*client) { 4 } else { 0 },
+            Kind::Bluetooth { client } => super::btlink::readable(*client) as u32 | 4,
             Kind::Udp { replies, slot, .. } => 4 | (!replies.is_empty() || slot.is_some_and(|s| self.net.rx_ready(s) > 0)) as u32,
             // A listener or a loopback connection (sockets.rs): a listener is
             // readable when a connection waits here or in Radio.
@@ -1081,6 +1087,10 @@ impl Runtime {
                     None => return EAGAIN,
                 }
             }
+            Kind::Bluetooth { client } => match super::btlink::read(*client, len as usize) {
+                Some(v) => v,
+                None => return EAGAIN,
+            },
             Kind::Mic { seen } => {
                 let v = mic::take(seen, len as usize / 2);
                 if v.is_empty() {
@@ -1194,7 +1204,12 @@ impl Runtime {
                 String::from("ok\n")
             }
             // Bluetooth: whether the controller is on, and whether an app has its HCI open.
-            Some("bluetooth") => alloc::format!("on={} open={}\n", super::hci::up() as u32, super::hci::is_open() as u32),
+            // The host (btlink.rs): ready, and how many bonds it keeps.
+            Some("bluetooth") => {
+                let host = &super::btlink::service().host;
+                let ready = host.state == super::bluetooth::bt::host::State::Ready;
+                alloc::format!("on={} open={} host={} bonds={}\n", super::hci::up() as u32, super::hci::is_open() as u32, ready as u32, host.bonds.len())
+            }
             // Phone Internet (runtime/open/wifi.rs).
             Some("relay") => {
                 let admin = self.holds(i, Cap::WifiAdmin);

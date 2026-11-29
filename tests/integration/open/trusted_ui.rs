@@ -36,10 +36,13 @@ pub struct State {
     /// What the disk keeps for /data (World::shutdown), held back while the
     /// volume is closed and loaded when the passcode opens it (mod.rs `open_data`).
     pub pending: Option<(Vec<String>, Vec<(String, Vec<u8>)>)>,
+    /// An answer to a prompt that was not a consent prompt (a pairing
+    /// prompt: trusted_ui.rs hands it to the Bluetooth host).
+    pub other_answer: Option<(u32, bool)>,
 }
 thread_local!(static STATE: RefCell<State> = RefCell::new(fresh()));
 fn fresh() -> State {
-    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, usb: false, asleep: false, pending: None }
+    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, usb: false, asleep: false, pending: None, other_answer: None }
 }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -102,6 +105,17 @@ pub fn unlock(entropy: &mut super::entropy::Drbg) -> Option<sysui::Info> {
         Err(writeback::ENXIO) => None,
         Err(_) => Some(sysui::Info { state: sysui::State::Closed, ..Default::default() }),
     }
+}
+
+/// trusted_ui.rs `bt_prompt`'s call: a prompt of `cap` over `pid` with this text.
+pub fn prompt(pid: u32, cap: u32, text: &[u8; 40]) -> Message {
+    let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
+    m.put_text(text);
+    call(m)
+}
+/// The last answer to a prompt that was not a consent prompt.
+pub fn take_answer() -> Option<(u32, bool)> {
+    with(|s| s.other_answer.take())
 }
 
 /// trusted_ui.rs `request_consent`, as written there.
@@ -305,7 +319,10 @@ impl Runtime {
             let set = with(|s| s.word & ST_PIN_SET != 0);
             crate::log!("trusted ui: {}", if set { "passcode set" } else { "passcode off" });
         }
-        if events & EV_ANSWER != 0 {
+        if events & EV_ANSWER != 0 && with(|s| s.consent.prompt.as_ref().map_or(true, |p| p.pid != answered)) {
+            // trusted_ui.rs: not a consent prompt's answer: the pairing prompt's.
+            with(|s| s.other_answer = Some((answered, events & EV_ALLOW != 0)));
+        } else if events & EV_ANSWER != 0 {
             let asked = with(|s| {
                 s.asked = None;
                 s.consent.prompt.as_ref().filter(|p| p.pid == answered).map(|p| (p.owner.clone(), p.cap))

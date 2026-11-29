@@ -55,6 +55,8 @@ shipped! {
     sntp = "../../../runtime/open/sntp.rs";
     inflate = "../../../runtime/open/inflate.rs";
     hcimux = "../../../runtime/open/hcimux.rs";
+    // The Bluetooth host (services/bluetooth) and the runtime's side of it.
+    bluetooth = "../../../runtime/open/bluetooth.rs";
     frames = "../../../runtime/open/frames.rs";
     powerctl = "../../../runtime/open/powerctl.rs";
     wifi = "../../../runtime/open/wifi.rs";

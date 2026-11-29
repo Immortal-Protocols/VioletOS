@@ -42,6 +42,8 @@ pub mod ota;
 /// VIOLET_SYSTEM_VERSION=4).
 extern crate violet_verify;
 
+/// The air around the phone's Bluetooth controller: a fake controller and remote hosts.
+pub mod bluetooth;
 pub mod display;
 pub mod kernel;
 pub mod open;

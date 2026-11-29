@@ -19,6 +19,9 @@ pub mod device;
 pub mod frames;
 pub mod fs;
 pub mod hci;
+/// The Bluetooth host (services/bluetooth) and its place in the runtime.
+pub mod bluetooth;
+pub mod btlink;
 pub mod heap;
 pub mod inflate;
 pub mod iov;
@@ -379,6 +382,7 @@ impl Runtime {
         trusted_ui::boot();
         let store = if trusted_ui::opened() {
             data::load(&mut fs);
+            btlink::data_ready();
             appstore::Store::load(&mut fs)
         } else {
             log!("/data: closed until the passcode is typed");
@@ -439,6 +443,7 @@ impl Runtime {
     /// and the answers kept in /data come in now, before Home starts.
     pub fn open_data(&mut self) {
         let listed = data::load(&mut self.fs);
+        btlink::data_ready();
         self.store = appstore::Store::load(&mut self.fs);
         self.book = manifest::Book::load(&mut self.fs);
         // The Shield's mode is read from /data again (guard.rs).
@@ -1168,6 +1173,8 @@ impl Runtime {
         self.wifi.tick(&self.fs, t0, timesync::wall_ns(t0) / 1_000_000_000);
         // Bluetooth sharing (hci.rs): its own clean-up after an app closed.
         hci::tick();
+        // The Bluetooth host (btlink.rs): HCI both ways, bonds, HID input.
+        btlink::tick(self);
         // Network time (timesync.rs).
         // Each request draws its own 64 bits; none if the generator is unseeded.
         let entropy = &mut self.entropy;
@@ -1613,7 +1620,7 @@ impl Runtime {
             .any(|t| t.index == i && t.pid == app.pid && (t.pending > 0 || now.wrapping_sub(t.last_ns) < lifecycle::GRACE_NS));
         let reason = app.path == appstore::INSTALLER || sending
             || app.fds.iter().flatten().any(|f| match f.borrow().kind {
-                Audio { .. } | Mic { .. } | Hci { .. } => true,
+                Audio { .. } | Mic { .. } | Hci { .. } | Bluetooth { .. } => true,
                 Tcp { slot: Some(s), .. } if self.net.state(s).0 == net::CONNECTING => true,
                 // A connection offered or bytes sent to it lately (sockets.rs), so a server's clients do not hang.
                 ref k => self.socket_wakes(k, now),

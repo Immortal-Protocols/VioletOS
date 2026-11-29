@@ -434,7 +434,7 @@ impl Runtime {
             return if asking { EAGAIN } else { e };
         }
         if let Some(node) = path.strip_prefix("/dev/violet/") {
-            if matches!(node, "mic" | "camera" | "hci" | "audio") {
+            if matches!(node, "mic" | "camera" | "hci" | "bluetooth" | "audio") {
                 self.apps[i].as_mut().unwrap().reason = true;
             }
             return self.new_fd(i, File::Device { node: String::from(node), answer: Vec::new() });

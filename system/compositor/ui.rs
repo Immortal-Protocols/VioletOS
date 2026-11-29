@@ -177,6 +177,9 @@ pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool) {
     p.rect(40, y, 640, h, ACCENT);
     p.rect(46, y + 6, 628, h - 12, PANEL);
     p.centered(y + 40, b"VIOLET SYSTEM", 3, ACCENT);
+    if ask.cap == trusted::CAP_PAIR {
+        return pair_prompt(p, ask);
+    }
     let title: &[u8] = if ask.len == 0 { b"AN APP" } else { ask.title() };
     p.centered(y + 110, title, 5, INK);
     if ask.installed || ask.len == 0 {
@@ -185,6 +188,31 @@ pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool) {
     p.centered(y + 220, b"WANTS TO", 3, INK);
     p.centered(y + 260, trusted::cap_words(ask.cap).unwrap_or("").as_bytes(), 3, INK);
     for (b, label, bg, ink) in [(trusted::DENY, &b"DENY"[..], BG, INK), (trusted::ALLOW, &b"ALLOW"[..], ACCENT, BG)] {
+        let [x, by, w, bh] = trusted::prompt_rect(b);
+        p.rect(x, by, w, bh, bg);
+        let tw = label.len() as u32 * 24 - 4;
+        p.text(x + (w - tw) / 2, by + (bh - 28) / 2, label, 4, ink);
+    }
+}
+
+/// Pairing a Bluetooth device: its name, the six digits to compare (or to
+/// type on it), CANCEL and PAIR (trusted.rs DENY and ALLOW).
+fn pair_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
+    let y = PROMPT_Y;
+    p.centered(y + 100, b"PAIR WITH", 3, INK);
+    let title: &[u8] = if ask.len == 0 { b"A DEVICE" } else { ask.title() };
+    p.centered(y + 150, title, 5, INK);
+    let (one, two): (&[u8], &[u8]) = match ask.kind {
+        trusted::PAIR_NUMERIC => (b"PAIR ONLY IF THE OTHER", b"DEVICE SHOWS THIS CODE"),
+        trusted::PAIR_PASSKEY => (b"TYPE THIS CODE ON IT", b"THEN PRESS ITS ENTER KEY"),
+        _ => (b"IT SHOWS NO CODE: PAIR ONLY", b"IF YOU ARE PAIRING IT NOW"),
+    };
+    if ask.kind != trusted::PAIR_JUST_WORKS && ask.code.iter().all(|c| c.is_ascii_digit()) {
+        p.centered(y + 230, &ask.code, 8, ACCENT);
+    }
+    p.centered(y + 310, one, 2, INK);
+    p.centered(y + 340, two, 2, INK);
+    for (b, label, bg, ink) in [(trusted::DENY, &b"CANCEL"[..], BG, INK), (trusted::ALLOW, &b"PAIR"[..], ACCENT, BG)] {
         let [x, by, w, bh] = trusted::prompt_rect(b);
         p.rect(x, by, w, bh, bg);
         let tw = label.len() as u32 * 24 - 4;
