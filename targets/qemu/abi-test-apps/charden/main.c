@@ -202,6 +202,22 @@ static void exec_checks(void) {
     printf("charden: refused image ENOEXEC, caller lived %d\n", WIFEXITED(st) && WEXITSTATUS(st) == 42);
 }
 
+/* The fault endpoint (runtime/open/sender.rs) is a forked child's only
+ * capability, at CNode slot 1. seL4's NBRecv on it (r7 = -8) must fault:
+ * the app may send there, never receive. */
+static int fault_endpoint_refused(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        register long r0 __asm__("r0") = 1;
+        register long r1 __asm__("r1") = 0;
+        __asm__ volatile("push {r7}\n\tmvn r7, #7\n\tsvc 0\n\tpop {r7}" : "+r"(r0), "+r"(r1) : : "r2", "r3", "r4", "r5", "r6", "memory");
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return pid > 0 && !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
 int main(void) {
     vfp_fork();
     timer_floor();
@@ -210,6 +226,7 @@ int main(void) {
     zombies();
     spawn_loop();
     exec_checks();
+    printf("charden: fault endpoint receive refused %d\n", fault_endpoint_refused());
     printf("charden done\n");
     return 0;
 }

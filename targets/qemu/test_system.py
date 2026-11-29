@@ -353,6 +353,7 @@ CHECKS = {
         "charden: 400 vforks 1",
         "charden: hidden interpreter ENOENT, missing ENOENT",
         "charden: refused image ENOEXEC, caller lived 1",
+        "charden: fault endpoint receive refused 1",
         "charden done",
         r"re:charden \(pid \d+\) exited with status 0",
     ],
@@ -579,6 +580,10 @@ AARCH64_ABI = [
     "abi64: a thread spinning in user code took its signal true",
     "abi64: fork while another thread writes: 5 of 5 children saw one instant",
     "re:abi64: another app's fsync took \\d+ ms, this app's slowest call \\d+ ms meanwhile: answered beside it true",
+    "abi64: fault endpoint receive refused true",
+    r"re:abi64 \(pid \d+\): fault 1 at pc",
+    "abi64: a forged message for a waiting thread closed the app true",
+    "a message of its own on its fault endpoint, as a thread waiting in a call: closed",
     "abi64 done",
 ]
 # targets/qemu64/test-apps/c64, a 64-bit C program, opened twice: fork
@@ -663,6 +668,8 @@ for line in ABI:
         fail(f"abi64 did not print {line!r}")
 for found in re.finditer(r"abi64: (a thread spinning|fork while|another app's fsync).*", out):
     print(f"AArch64 SMP: {found.group(0)}", file=sys.stderr)
+for found in re.finditer(r".*(fault endpoint|a forged message|fault 1 at pc).*", out):
+    print(f"AArch64 fault endpoint: {found.group(0).strip()}", file=sys.stderr)
 until("abi64 exits", lambda: "exited with status 0" in everything()[start:], 15)
 print("AArch64 layer: signals (handler, siginfo, a fault's handler) and posix_spawn in a 64-bit program: ok", file=sys.stderr)
 layouts = []

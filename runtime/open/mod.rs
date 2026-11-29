@@ -31,6 +31,7 @@ pub mod loopback;
 pub mod sockaddr;
 pub mod slots;
 pub mod scanout;
+pub mod sender;
 pub mod sockets;
 pub mod touch;
 pub mod sysui;
@@ -332,7 +333,7 @@ pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
 }
 
 fn badge(app: usize, thread: usize) -> u32 {
-    ((app as u32) << 12) | (thread as u32 + 1)
+    sender::fault_badge(app, thread)
 }
 
 impl Runtime {
@@ -688,7 +689,7 @@ impl Runtime {
         let (tcb, sc) = app.space.thread(k, slot, badge(index, slot), sys::mcs())?;
         if sys::mcs() {
             let fault = k.slot();
-            sys::mint_into(sys::SLOT_CNODE, fault, sys::CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot))?;
+            sys::mint_into(sys::SLOT_CNODE, fault, sys::CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot), memory::proto::FAULT_EP_RIGHTS)?;
             let tier = if self.tiered == Some(index) { sys::tier_foreground() } else { sys::tier_background(index) };
             let r = sys::tcb_schedule(tcb, sc, fault, tier);
             sys::delete(fault);
@@ -860,14 +861,22 @@ impl Runtime {
     }
 
     fn handle_fault(&mut self, r: sys::Received) {
-        let index = (r.badge >> 12) as usize;
-        let slot = ((r.badge & 0xfff) - 1) as usize;
+        let Some((index, slot)) = sender::fault_sender(r.badge) else { return };
         if index >= MAX_APPS || self.apps[index].as_ref().map_or(true, |a| slot >= a.threads.len()) {
             return;
         }
         // A fault in the runtime from here on closes this app only (contain.rs);
         // the callers say when the work is over.
         contain::STATE.serve(index);
+        // A message the kernel cannot have sent (sender.rs): the app sent it
+        // itself, naming a thread that ended or waits in a saved call.
+        let t = &self.apps[index].as_ref().unwrap().threads[slot];
+        if let Some(why) = sender::forged(t.alive, t.reply.is_some()) {
+            let app = self.apps[index].as_mut().unwrap();
+            log!("{} (pid {}): a message of its own on its fault endpoint, as {}: closed", app.name, app.pid, why);
+            app.exit_code = Some(132);
+            return self.reap(index);
+        }
         // Test images only (built with VIOLET_TEST_FAULT=1, never a release):
         // system call 0xffa17 makes the runtime fault while it serves the
         // caller, by a panic (r0 = 0) or a write to the unmapped page at 0.

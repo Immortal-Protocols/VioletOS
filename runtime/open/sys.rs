@@ -10,7 +10,7 @@ extern "C" {
     fn open_pt_map(pt: u32, pd: u32, va: usize) -> i32;
     fn open_asid_assign(pool: u32, pd: u32) -> i32;
     fn open_cnode_copy(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32) -> i32;
-    fn open_cnode_mint(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32, badge: u32) -> i32;
+    fn open_cnode_mint(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32, rights: u32, badge: u32) -> i32;
     fn open_cnode_delete(root: u32, slot: u32, bits: u32) -> i32;
     fn open_cnode_revoke(root: u32, slot: u32, bits: u32) -> i32;
     fn open_save_caller(root: u32, slot: u32, bits: u32) -> i32;
@@ -249,8 +249,8 @@ pub fn copy(dest: u32, src: u32) -> Result<(), i32> {
     check(unsafe { open_cnode_copy(SLOT_CNODE, dest, CNODE_BITS, SLOT_CNODE, src, CNODE_BITS) })
 }
 /// Copy into another CNode (an app's), at `slot` of `bits` depth.
-pub fn mint_into(cnode: u32, slot: u32, bits: u32, src: u32, badge: u32) -> Result<(), i32> {
-    check(unsafe { open_cnode_mint(cnode, slot, bits, SLOT_CNODE, src, CNODE_BITS, badge) })
+pub fn mint_into(cnode: u32, slot: u32, bits: u32, src: u32, badge: u32, rights: u32) -> Result<(), i32> {
+    check(unsafe { open_cnode_mint(cnode, slot, bits, SLOT_CNODE, src, CNODE_BITS, rights, badge) })
 }
 pub fn delete(slot: u32) {
     unsafe { open_cnode_delete(SLOT_CNODE, slot, CNODE_BITS) };

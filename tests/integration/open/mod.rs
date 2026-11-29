@@ -54,6 +54,8 @@ shipped! {
     memory = "../../../runtime/open/memory.rs";
     // What a fault in the Open Runtime closes, and what it gives back (mod.rs `recover`).
     contain = "../../../runtime/open/contain.rs";
+    // Whether a message on the fault endpoint can be the kernel's (mod.rs `handle_fault`).
+    sender = "../../../runtime/open/sender.rs";
     loopback = "../../../runtime/open/loopback.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
     slots = "../../../runtime/open/slots.rs";

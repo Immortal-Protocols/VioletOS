@@ -64,6 +64,17 @@ fn handler(f: usize) -> SigAction {
     SigAction { handler: f, mask: [0; 16], flags: SA_SIGINFO, restorer: 0 }
 }
 
+/// seL4's own calls: `svc #1`, dispatched on x7 (kernel/sel4/aarch64 linux-svc.patch; `svc #0` is Linux's). NBRecv and Send.
+const SYS_NB_RECV: isize = -8;
+const SYS_SEND: isize = -3;
+unsafe fn sel4(call: isize, cptr: usize, info: usize) -> usize {
+    let badge: usize;
+    core::arch::asm!("svc #1", inout("x0") cptr => badge, inout("x1") info => _, inout("x2") 0usize => _,
+        inout("x3") 0usize => _, inout("x4") 0usize => _, inout("x5") 0usize => _, inout("x6") 0usize => _,
+        inout("x7") call => _, options(nostack));
+    badge
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("child") {
         println!("from the child");
@@ -78,6 +89,24 @@ fn main() {
         let start = Instant::now();
         let synced = f.sync_all();
         println!("{} {} {:?}", synced.is_ok(), start.elapsed().as_micros(), synced.err());
+        std::process::exit(0);
+    }
+    // The fault endpoint (runtime/open/sender.rs): this process's only
+    // capabilities, one per thread at CNode slot thread + 1. Receiving on
+    // one must fault (it may only send), and a message of its own naming a
+    // thread that waits in a call must close the app.
+    if std::env::args().nth(1).as_deref() == Some("fault-recv") {
+        let badge = unsafe { sel4(SYS_NB_RECV, 1, 0) };
+        println!("received {:#x}", badge);
+        std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("fault-forge") {
+        let _sleeper = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(20)));
+        std::thread::sleep(Duration::from_millis(300));
+        // The second thread's endpoint, an unknown-syscall label (2) and no words.
+        unsafe { sel4(SYS_SEND, 2, 2 << 12) };
+        std::thread::sleep(Duration::from_millis(300));
+        println!("survived");
         std::process::exit(0);
     }
     unsafe {
@@ -130,6 +159,12 @@ fn main() {
     spinner();
     fork_while_writing();
     sync_beside();
+    let refused = |mode: &str, alive: &str| {
+        let out = Command::new("/apps/abi64").arg(mode).output();
+        out.is_ok_and(|o| !o.status.success() && !String::from_utf8_lossy(&o.stdout).contains(alive))
+    };
+    println!("abi64: fault endpoint receive refused {}", refused("fault-recv", "received"));
+    println!("abi64: a forged message for a waiting thread closed the app {}", refused("fault-forge", "survived"));
     println!("abi64 done");
 }
 
