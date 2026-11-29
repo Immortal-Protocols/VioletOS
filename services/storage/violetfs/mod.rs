@@ -109,7 +109,8 @@ pub enum Error {
     NotFormatted,
     /// A metadata block, or the integrity record, is not what the volume's
     /// last commit left (seal.rs): changed, or put back from an older state.
-    /// Nothing was written. Mount again fails the same way.
+    /// Nothing was written but what any mount writes (the journal's
+    /// replay). Mount again fails the same way.
     Integrity,
     NoSpace,
     NoInodes,

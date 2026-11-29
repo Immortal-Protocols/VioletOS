@@ -32,7 +32,8 @@
 //!     metadata after it must be A's.
 //!   - R is not a whole record (torn, or zeroed): it never committed; the
 //!     metadata as it is must have A's tag.
-//!   - R is older than A: something was put back. Refused, nothing written.
+//!   - R is older than A: something was put back. Refused before anything
+//!     is written.
 //!   - R is the next one and the metadata as it is has A's tag: the commit
 //!     was cut before its record was durable; R is zeroed (rolled back).
 //!   - R is newer than that: a build without integrity (another branch's
@@ -41,7 +42,10 @@
 //!     (`SealEvent::Reanchored`, logged). Only something that ran with the
 //!     volume key writes such a record: putting back old sectors cannot make
 //!     one newer than the last that was written.
-//!   - Anything else: `Error::Integrity`, nothing written.
+//!   - Anything else: `Error::Integrity`. What may have been written
+//!     before the tag was compared is only what any mount writes: the
+//!     replay of the journal record (the bytes its transaction committed)
+//!     or the zeroing of one that never committed.
 //! No record at all (both copies blank, or one blank and one torn: the cut
 //! of the very first write) is a volume that never had one: its metadata is
 //! taken as it is and a record made (`SealEvent::First`).
