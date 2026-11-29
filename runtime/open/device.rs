@@ -1304,7 +1304,7 @@ impl Runtime {
                 let _lowered = sys::Lowered::new();
                 let running = self.apps.iter().position(|app| app.as_ref().is_some_and(|a| a.path == installed));
                 let r = if verb == "install" {
-                    self.store.install(&mut self.fs, name, &title.join(" "), now).map(|(bytes, after_restart)| {
+                    self.store.install(&mut self.fs, &mut super::data::AppWindow, name, &title.join(" "), now).map(|(bytes, after_restart)| {
                         // A successful install invalidates only this app's old process.
                         if let Some(n) = running {
                             self.reap(n);
@@ -1319,7 +1319,7 @@ impl Runtime {
                         self.reap(n);
                     }
                     // Its answers and /data go too, so a later app of that name starts afresh.
-                    self.store.remove(&mut self.fs, name).map(|_| {
+                    self.store.remove(&mut self.fs, &mut super::data::AppWindow, name).map(|_| {
                         self.forget_app(name);
                         String::from("ok\n")
                     })

@@ -39,6 +39,10 @@ pub mod shield;
 pub mod guard;
 #[path = "../../services/sentinel/mod.rs"]
 pub mod sentinel;
+/// SHA-256 (BearSSL's, through the Sentinel's binding), for appstore.rs.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    sentinel::sha256(data)
+}
 pub mod pool;
 pub mod cores;
 pub mod lifecycle;
@@ -379,7 +383,7 @@ impl Runtime {
         trusted_ui::boot();
         let store = if trusted_ui::opened() {
             data::load(&mut fs);
-            appstore::Store::load(&mut fs)
+            appstore::Store::load(&mut fs, &mut data::AppWindow)
         } else {
             log!("/data: closed until the passcode is typed");
             appstore::Store::default()
@@ -439,7 +443,7 @@ impl Runtime {
     /// and the answers kept in /data come in now, before Home starts.
     pub fn open_data(&mut self) {
         let listed = data::load(&mut self.fs);
-        self.store = appstore::Store::load(&mut self.fs);
+        self.store = appstore::Store::load(&mut self.fs, &mut data::AppWindow);
         self.book = manifest::Book::load(&mut self.fs);
         // The Shield's mode is read from /data again (guard.rs).
         self.shield.loaded = false;

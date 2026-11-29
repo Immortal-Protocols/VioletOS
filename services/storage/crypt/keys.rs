@@ -7,8 +7,11 @@
 //!           |-- wrap stream = HMAC(kek, "violet wrap enc v1")
 //!           `-- wrap tag key = HMAC(kek, "violet wrap mac v1")
 //!   volume key (32 random bytes, made once by `format`, stored only wrapped)
-//!     `-- cipher key of a region (64 bytes, XTS) =
-//!           HMAC(volume key, "violet volume v1" | purpose | 0), (.. | 1)
+//!     |-- cipher key of a region (64 bytes, XTS) =
+//!     |     HMAC(volume key, "violet volume v1" | purpose | 0), (.. | 1)
+//!     `-- integrity key = HMAC(volume key, "violet integrity v1")
+//!           (VioletFS's metadata tag, the integrity record, the app store's
+//!           directory tag: docs/encryption-at-rest.md "Integrity")
 //!
 //! The passcode secret is the trusted UI's PBKDF2-HMAC-SHA-256 value of the
 //! passcode (kdf.rs, run by runtime/open/sysui.rs), computed with the salt
@@ -33,10 +36,15 @@
 //!        root key only, so the attempt counter is counted, sealed and
 //!        flushed before a passcode is tried.
 //!
+//! Sectors 2 and 3 of the device hold the volume's integrity record
+//! (anchor.rs, under the integrity key, not the seal key); `format` zeroes
+//! them with the rest.
+//!
 //! Not protected: putting back an older copy of the block (and with it an
-//! older counter or passcode) by someone who can write the raw disk. That
-//! needs a counter the disk cannot roll back (RPMB), see
-//! docs/encryption-at-rest.md.
+//! older counter or passcode) by someone who can write the raw disk. The
+//! integrity record cannot help here: the counter is used before the volume
+//! key is known. That needs a counter the disk cannot roll back (RPMB), see
+//! docs/hardware-root-of-trust.md.
 use super::sha::{hmac, same, wipe};
 use crate::blockdev::{BlockDev, SECTOR};
 
@@ -72,6 +80,13 @@ pub type VolumeKey = Secret<32>;
 /// What a region's cipher key is for: regions never share a key.
 pub const DATA: u8 = 1;
 pub const APPS: u8 = 2;
+
+/// The integrity key of a volume: VioletFS's metadata terms, the integrity
+/// record (anchor.rs) and the app store's directory tag are HMACs under it.
+/// Derived like the cipher keys but under its own label, so it is never one.
+pub fn mac_key(volume_key: &[u8; 32]) -> Secret<32> {
+    Secret::take(&mut hmac(volume_key, &[b"violet integrity v1"]))
+}
 
 /// The XTS key (data key, tweak key) of one region of a volume.
 pub fn cipher_key(volume_key: &[u8; 32], purpose: u8) -> Secret<64> {

@@ -66,7 +66,7 @@ type R<T> = Result<T, i32>;
 
 fn errno(e: Error) -> i32 {
     match e {
-        Error::Io | Error::Corrupt | Error::Full | Error::Failed => EIO,
+        Error::Io | Error::Corrupt | Error::Full | Error::Failed | Error::Integrity => EIO,
         Error::NotFormatted => ENODEV,
         Error::NoSpace | Error::NoInodes => ENOSPC,
         Error::Quota => EDQUOT,

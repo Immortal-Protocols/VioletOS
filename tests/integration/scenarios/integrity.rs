@@ -1,0 +1,293 @@
+//! Integrity of the installed apps and of /data's metadata, on the host: the
+//! shipped app store (runtime/open/appstore.rs) and the shipped Storage
+//! (mount.rs: the app extent under the APPS cipher, the directory's tag and
+//! its generation in /data's integrity record; violetfs/seal.rs: the
+//! metadata tag) over a disk the test can rewrite while the phone is off,
+//! as someone holding the eMMC can. docs/encryption-at-rest.md "Integrity".
+use crate::open::appstore::{self, Medium, Store};
+use crate::storage::{mount, writeback};
+use crate::storage::writeback::proto;
+use crate::storage::violetfs::SealEvent;
+use crate::testdisk::TestDisk;
+use crate::world::*;
+
+/// QEMU's 16 MiB disk (extent.rs): the installed apps from sector 4096, /data's volume from 28672.
+const DISK: usize = 32768;
+const APPS: usize = 4096;
+const APP_SECTORS: usize = 24576;
+const DATA: usize = 28672;
+/// /data's integrity record: sectors 2 and 3 of the key block (crypt ANCHOR_SECTOR).
+const RECORD: usize = DATA + 8 + 2;
+
+/// The Open Runtime's `Medium` (data.rs `AppWindow`) on the shipped Storage.
+struct Io;
+impl Medium for Io {
+    fn sectors(&mut self) -> u32 {
+        crate::storage::apps(false, 0, 0, &mut []).unwrap_or(0)
+    }
+    fn read(&mut self, first: u32, count: u32, out: &mut Vec<u8>) -> bool {
+        for k in 0..count {
+            let mut s = [0u8; 512];
+            if crate::storage::apps(false, (first + k) as usize, 1, &mut s).is_err() {
+                return false;
+            }
+            out.extend_from_slice(&s);
+        }
+        true
+    }
+    fn write(&mut self, first: u32, data: &[u8]) -> bool {
+        for (k, chunk) in data.chunks(512).enumerate() {
+            let mut s = [0u8; 512];
+            s[..chunk.len()].copy_from_slice(chunk);
+            if crate::storage::apps(true, first as usize + k, 1, &mut s).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+    fn flush(&mut self) -> bool {
+        crate::storage::apps(true, 0, 0, &mut []).is_ok()
+    }
+    fn seal(&mut self, generation: u32, digest: &[u8; 32]) -> Option<[u8; 32]> {
+        let mut d = generation.to_le_bytes().to_vec();
+        d.extend_from_slice(digest);
+        let (status, _, data) = ask(proto::APPS_SEAL, &d);
+        (status == 0).then(|| data[..32].try_into().unwrap())
+    }
+    fn check(&mut self, generation: u32, digest: &[u8; 32], tag: Option<&[u8; 32]>) -> Option<(u64, u32, bool)> {
+        let mut d = generation.to_le_bytes().to_vec();
+        d.extend_from_slice(digest);
+        if let Some(t) = tag {
+            d.extend_from_slice(t);
+        }
+        let (status, value, data) = ask(proto::APPS_CHECK, &d);
+        (status == 0).then(|| (value, u32::from_le_bytes(data[..4].try_into().unwrap()), data[4] != 0))
+    }
+}
+/// A request through data.rs's port: status, value, data.
+fn ask(op: u32, data: &[u8]) -> (i32, u64, Vec<u8>) {
+    use writeback::Port;
+    let mut p = crate::storage::Port;
+    let a = p.call(&proto::Req { op, ..proto::Req::default() }, b"", data);
+    (a.status, a.value, p.data().to_vec())
+}
+
+fn phone() -> World {
+    World::boot_with(Image::new(), Persisted { disk: Some(TestDisk::new(DISK)), ..Persisted::default() }, 1)
+}
+fn off(w: World) -> (Image, Persisted, TestDisk) {
+    let (image, kept) = w.shutdown();
+    let disk = kept.disk.clone().unwrap();
+    (image, kept, disk)
+}
+fn on(image: &Image, kept: &Persisted, seed: u64) -> World {
+    World::boot_with(image.clone(), kept.clone(), seed)
+}
+fn install(w: &mut World, store: &mut Store, name: &str, program: &[u8]) {
+    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = program.to_vec();
+    store.install(&mut w.rt.fs, &mut Io, name, name, 7).unwrap_or_else(|e| panic!("{name}: {e}"));
+}
+fn app(w: &World, name: &str) -> Option<Vec<u8>> {
+    w.rt.fs.contents(&format!("/apps/{name}")).map(|b| b.to_vec())
+}
+fn sectors(disk: &TestDisk, first: usize, count: usize) -> Vec<u8> {
+    disk.image()[first * 512..(first + count) * 512].to_vec()
+}
+fn put(disk: &TestDisk, first: usize, bytes: &[u8]) {
+    disk.0.borrow_mut().image[first * 512..first * 512 + bytes.len()].copy_from_slice(bytes);
+}
+
+#[test]
+fn an_installed_app_comes_back_checked_against_its_sealed_directory() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("installed apps: none yet"), 1, "{}", w.log());
+    let notes = program("notes v1");
+    install(&mut w, &mut store, "notes", &notes);
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 2);
+    let store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("installed apps: directory generation 1 checked"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), Some(notes));
+    assert!(store.list().starts_with("notes\t"));
+    // Storage gives no tag for a generation that is not above its record.
+    assert_eq!(Io.seal(1, &[0; 32]), None);
+    assert!(Io.seal(2, &[0; 32]).is_some());
+}
+
+#[test]
+fn a_program_changed_on_the_disk_is_refused_and_the_others_still_load() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let disk = crate::storage::disk().unwrap();
+    let before = disk.image();
+    install(&mut w, &mut store, "notes", &program("notes"));
+    let after = disk.image();
+    install(&mut w, &mut store, "clock", &program("clock"));
+    // The longest run of sectors the first install wrote past the directory: its program.
+    let changed: Vec<usize> = (APPS + 8..APPS + APP_SECTORS).filter(|&s| before[s * 512..][..512] != after[s * 512..][..512]).collect();
+    let first = changed[0];
+    assert!(changed.len() > 40 && changed.windows(2).take(40).all(|p| p[1] == p[0] + 1), "{changed:?}");
+    let (image, kept, disk) = off(w);
+    // One byte of the program's ciphertext: 16 bytes of noise in its plaintext.
+    disk.0.borrow_mut().image[(first + 20) * 512 + 7] ^= 0x40;
+    let mut w = on(&image, &kept, 3);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("installed apps: notes does not match the sealed directory and was refused"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), None, "nothing of it is in /apps, so it cannot be run");
+    assert_eq!(app(&w, "clock"), Some(program("clock")));
+}
+
+#[test]
+fn an_app_store_put_back_from_an_older_state_is_refused() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    install(&mut w, &mut store, "notes", &program("notes 1.0, with the bug"));
+    let disk = crate::storage::disk().unwrap();
+    let older = sectors(&disk, APPS, APP_SECTORS);
+    install(&mut w, &mut store, "notes", &program("notes 1.1, fixed"));
+    let (image, kept, disk) = off(w);
+    let newer = disk.image();
+    // The directory's two copies from then: refused, and no app loads.
+    put(&disk, APPS, &older[..8 * 512]);
+    let mut w = on(&image, &kept, 4);
+    let store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("installed apps: the directory was put back from an older state (generation 1, the record has 2); no app is loaded"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), None);
+    assert!(store.entries.is_empty());
+    drop(w);
+    // The whole extent from then, programs too: the same.
+    let disk = TestDisk::from_image(newer.clone());
+    put(&disk, APPS, &older);
+    let mut w = on(&image, &Persisted { disk: Some(disk), ..kept.clone() }, 5);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("put back from an older state"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), None);
+    drop(w);
+    // As it is now: the fixed one.
+    let mut w = on(&image, &Persisted { disk: Some(TestDisk::from_image(newer)), ..kept }, 6);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(app(&w, "notes"), Some(program("notes 1.1, fixed")));
+}
+
+#[test]
+fn the_app_store_and_the_data_record_put_back_together_are_not_noticed() {
+    // The limit docs/encryption-at-rest.md states: the record is on the same
+    // eMMC. Put back with the app store, the older app store opens (the
+    // newer /data is taken as written by a build without integrity, seal.rs).
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    install(&mut w, &mut store, "notes", &program("notes 1.0"));
+    let (image, kept, disk) = off(w);
+    let (apps, record) = (sectors(&disk, APPS, APP_SECTORS), sectors(&disk, RECORD, 2));
+    let mut w = on(&image, &kept, 7);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    install(&mut w, &mut store, "notes", &program("notes 1.1"));
+    let (image, kept, disk) = off(w);
+    put(&disk, APPS, &apps);
+    put(&disk, RECORD, &record);
+    let mut w = on(&image, &kept, 8);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(crate::storage::seal_event(), Some(SealEvent::Reanchored));
+    assert_eq!(app(&w, "notes"), Some(program("notes 1.0")));
+}
+
+/// A directory as the builds before integrity wrote it (no table, no tag).
+fn untagged(generation: u32, entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut raw = vec![0u8; 2048];
+    raw[..8].copy_from_slice(b"VAPPS1\0\0");
+    raw[8..12].copy_from_slice(&generation.to_le_bytes());
+    for (k, (name, first, data)) in entries.iter().enumerate() {
+        let e = &mut raw[32 + 64 * k..96 + 64 * k];
+        e[..name.len()].copy_from_slice(name.as_bytes());
+        e[24..24 + name.len()].copy_from_slice(name.as_bytes());
+        for (j, v) in [*first, data.len() as u32, appstore::crc32(data), 0].iter().enumerate() {
+            e[48 + 4 * j..52 + 4 * j].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let crc = appstore::crc32(&raw[16..2048]);
+    raw[12..16].copy_from_slice(&crc.to_le_bytes());
+    raw
+}
+
+#[test]
+fn an_app_store_an_earlier_build_wrote_is_taken_once_and_sealed() {
+    let mut w = phone();
+    // What gaps-wave1's appstore.rs left: its program at sector 8, its directory in copy 0.
+    let old = program("from an earlier build");
+    assert!(Io.write(8, &old) && Io.write(0, &untagged(3, &[("old", 8, &old)])) && Io.flush());
+    let disk = crate::storage::disk().unwrap();
+    let as_left = sectors(&disk, APPS, 8);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("installed apps: directory sealed (generation 4)"), 1, "{}", w.log());
+    assert_eq!(app(&w, "old"), Some(old.clone()));
+    // A newer one it writes later (another branch's image on the phone) is
+    // taken too, and sealed: an install by the earlier build after this one.
+    install(&mut w, &mut store, "mine", &program("mine"));
+    let gen5 = sectors(&disk, APPS, 8);
+    let (image, kept, disk) = off(w);
+    let other = program("written by an earlier build since");
+    let mut copy1 = untagged(6, &[("old", 8, &old), ("later", 4000, &other)]);
+    let mut w = on(&image, &kept, 9);
+    assert!(Io.write(4000, &other) && Io.write(4, &copy1) && Io.flush());
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("installed apps: directory sealed (generation 7)"), 1, "{}", w.log());
+    assert_eq!(app(&w, "later"), Some(other));
+    let (image, kept, disk2) = off(w);
+    // An untagged directory put back from before the seal is not taken again.
+    put(&disk2, APPS, &as_left);
+    let mut w = on(&image, &kept, 10);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert!(w.logged("no app is loaded") == 1, "{}", w.log());
+    assert_eq!(app(&w, "old"), None);
+    drop(w);
+    // Nor the tagged one of generation 5.
+    put(&disk2, APPS, &gen5);
+    let mut w = on(&image, &kept, 11);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(w.logged("put back from an older state"), 1, "{}", w.log());
+    copy1.clear();
+    let _ = disk;
+}
+
+#[test]
+fn data_metadata_put_back_from_an_earlier_boot_keeps_the_phone_locked() {
+    let w = phone();
+    assert_eq!(crate::storage::seal_event(), Some(SealEvent::First));
+    let (image, kept, disk) = off(w);
+    let first = disk.image();
+    // Every boot's mount commits (vfs.rs counts mounts in /.vfs/epoch).
+    let w = on(&image, &kept, 12);
+    assert_eq!(crate::storage::seal_event(), Some(SealEvent::Checked));
+    let (image, kept, disk) = off(w);
+    let second = disk.image();
+    // /data's volume as the first boot left it, under today's record.
+    let fs = DATA + 16;
+    let end = DATA + 4096;
+    disk.0.borrow_mut().image[fs * 512..end * 512].copy_from_slice(&first[fs * 512..end * 512]);
+    let w = on(&image, &kept, 13);
+    assert_eq!(crate::storage::diag(), "DATA INTEGRITY");
+    assert!(w.locked() && w.rt.apps.iter().flatten().count() == 0, "nothing runs on it");
+    // And so does any one metadata block of then, with the journal record of then.
+    drop(w);
+    let mut refused = 0;
+    for b in 3..(4096 - 16) / 8 {
+        let at = (fs + b * 8) * 512;
+        if first[at..at + 4096] == second[at..at + 4096] {
+            continue;
+        }
+        let d = TestDisk::from_image(second.clone());
+        let rec = (fs + 2 * 8) * 512;
+        d.0.borrow_mut().image[at..at + 4096].copy_from_slice(&first[at..at + 4096]);
+        d.0.borrow_mut().image[rec..rec + 4096].copy_from_slice(&first[rec..rec + 4096]);
+        let w = on(&image, &Persisted { disk: Some(d), ..kept.clone() }, 14);
+        if crate::storage::diag() == "DATA INTEGRITY" {
+            refused += 1;
+        } else {
+            // File data (the mount count itself): not covered.
+            assert!(!w.locked(), "{}", w.log());
+        }
+    }
+    assert!(refused >= 2, "{refused}");
+    let _ = mount::RECORD;
+}

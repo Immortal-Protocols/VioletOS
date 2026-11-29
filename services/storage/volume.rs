@@ -84,6 +84,15 @@ impl<D: BlockDev> BlockDev for Slot<D> {
     fn discard(&mut self, lba: u64, sectors: u64) -> Result<(), ()> {
         self.0.as_mut().ok_or(())?.discard(lba, sectors)
     }
+    fn mac(&self, kind: u8, parts: &[&[u8]]) -> Option<[u8; 32]> {
+        self.0.as_ref()?.mac(kind, parts)
+    }
+    fn side_read(&mut self, k: u64, buf: &mut [u8]) -> Result<(), ()> {
+        self.0.as_mut().ok_or(())?.side_read(k, buf)
+    }
+    fn side_write(&mut self, k: u64, buf: &[u8]) -> Result<(), ()> {
+        self.0.as_mut().ok_or(())?.side_write(k, buf)
+    }
 }
 
 /// What the filesystem sits on.
@@ -242,6 +251,9 @@ pub fn open<D: BlockDev + Clone>(fs: &mut Fs<Stack<D>>, raw: D, key: &[u8; 32], 
             true
         }
         (Err(Error::Io), _) => return Err(b"DATA READ"),
+        // A metadata block or the integrity record is not what the last
+        // commit left (violetfs/seal.rs): nothing is served or written.
+        (Err(Error::Integrity), _) => return Err(b"DATA INTEGRITY"),
         (Err(_), _) => return Err(b"DATA MOUNT"),
     };
     if known.is_none() {

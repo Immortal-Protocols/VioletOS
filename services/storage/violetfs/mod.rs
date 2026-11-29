@@ -43,6 +43,15 @@
 //! owner takes a row of the table (`QUOTAS` rows) only while it holds
 //! something or has a limit set.
 //!
+//! Integrity (seal.rs). On a device that authenticates (`BlockDev::mac`:
+//! the encrypted volume, crypt/), every metadata block (the superblocks, the
+//! state block, the bitmap, the inode table, directory and pointer blocks)
+//! is covered by one running tag kept in an integrity record beside the
+//! volume, which is the commit point of each transaction; `mount` checks the
+//! whole of it and refuses a volume where any metadata block was changed or
+//! put back from an older state (`Error::Integrity`). File data is not
+//! covered. On any other device (the test disks) nothing of this runs.
+//!
 //! Not here: path walking, permission checks (the mode and owner are stored
 //! and returned; the caller enforces them), a limit on links per owner,
 //! open-file handles, checksums of file data, any repair of a block whose
@@ -52,6 +61,9 @@ use crate::blockdev::BlockDev;
 mod check;
 #[allow(unused_imports)]
 pub use check::Report;
+mod seal;
+#[allow(unused_imports)]
+pub use seal::{Anchor, Seal, SealEvent};
 
 pub const BLOCK: usize = 4096;
 const B: u64 = BLOCK as u64;
@@ -95,6 +107,10 @@ pub enum Error {
     /// An earlier `Io`, `Corrupt` or `Full`: mount again to go on.
     Failed,
     NotFormatted,
+    /// A metadata block, or the integrity record, is not what the volume's
+    /// last commit left (seal.rs): changed, or put back from an older state.
+    /// Nothing was written. Mount again fails the same way.
+    Integrity,
     NoSpace,
     NoInodes,
     Quota,
@@ -177,10 +193,12 @@ struct Geo {
 struct Buf {
     blk: u32,
     dirty: bool,
+    /// Made by `new_meta`: it was not metadata before (no term in the tag).
+    fresh: bool,
     used: u64,
     data: [u8; BLOCK],
 }
-const EMPTY: Buf = Buf { blk: 0, dirty: false, used: 0, data: [0; BLOCK] };
+const EMPTY: Buf = Buf { blk: 0, dirty: false, fresh: false, used: 0, data: [0; BLOCK] };
 
 pub struct Fs<D: BlockDev> {
     dev: D,
@@ -199,6 +217,8 @@ pub struct Fs<D: BlockDev> {
     data_dirty: bool,
     mounted: bool,
     failed: bool,
+    /// The running tag over the metadata and the integrity record (seal.rs).
+    pub seal: Seal,
     /// Stamped on what an operation changes; the caller keeps it current.
     pub now: u64,
     /// Transactions made durable since `mount`.
@@ -373,6 +393,7 @@ impl<D: BlockDev> Fs<D> {
             data_dirty: false,
             mounted: false,
             failed: false,
+            seal: Seal::new(),
             now: 0,
             commits: 0,
             why: 0,
@@ -383,11 +404,18 @@ impl<D: BlockDev> Fs<D> {
     pub fn device(&mut self) -> &mut D {
         &mut self.dev
     }
+    /// Where the metadata is, for the host tests: the state block, the
+    /// first data block and the block count.
+    pub fn layout(&self) -> (u32, u32, u32) {
+        (self.g.state, self.g.data_start, self.g.blocks)
+    }
     fn reset(&mut self) {
         for b in &mut self.cache {
             b.blk = 0;
             b.dirty = false;
+            b.fresh = false;
         }
+        self.seal.reset();
         self.n = 0;
         self.home_blk = 0;
         self.pending_free = 0;
@@ -455,6 +483,15 @@ impl<D: BlockDev> Fs<D> {
             seal(&mut self.tmp);
             Self::dwrite(&mut self.dev, g.itable_start + k, &self.tmp)?;
         }
+        // A new filesystem has no integrity record yet: the old one (of a
+        // format cut short, or of the volume made here before) goes, and
+        // `mount` makes the first (seal.rs).
+        if self.dev.mac(0, &[]).is_some() {
+            self.tmp[..512].fill(0);
+            for k in 0..2 {
+                self.dev.side_write(k, &self.tmp[..512]).map_err(|_| Error::Io)?;
+            }
+        }
         self.dflush()?;
         g.encode(&mut self.tmp);
         Self::dwrite(&mut self.dev, 0, &self.tmp)?;
@@ -485,7 +522,12 @@ impl<D: BlockDev> Fs<D> {
             }
         }
         self.g = found?;
-        self.replay()?;
+        if self.dev.mac(0, &[]).is_some() {
+            // The record and the tag decide what is replayed (seal.rs).
+            self.seal_mount()?;
+        } else {
+            self.replay()?;
+        }
         let i = self.load(self.g.state, false)?;
         if &self.cache[i].data[..4] != b"VST1" {
             bad!(self);
@@ -571,6 +613,7 @@ impl<D: BlockDev> Fs<D> {
                 self.cache[i].used = self.tick;
                 if fresh {
                     self.cache[i].data.fill(0);
+                    self.cache[i].fresh = true;
                 }
                 return Ok(i);
             }
@@ -595,6 +638,7 @@ impl<D: BlockDev> Fs<D> {
         }
         self.cache[v].blk = blk;
         self.cache[v].dirty = false;
+        self.cache[v].fresh = fresh;
         self.cache[v].used = self.tick;
         Ok(v)
     }
@@ -606,6 +650,12 @@ impl<D: BlockDev> Fs<D> {
         if self.slot_of(self.cache[i].blk).is_none() {
             if self.n >= self.g.slots as usize {
                 return Err(Error::Full);
+            }
+            // Its committed contents leave the tag; the new ones join it at
+            // commit. A block `new_meta` made was not in it.
+            if self.seal.on && !self.cache[i].fresh && self.seal_member(self.cache[i].blk) {
+                let t = self.term(self.cache[i].blk, &self.cache[i].data);
+                self.seal.toggle(&t);
             }
             put32(&mut self.rec, 16 + 8 * self.n, self.cache[i].blk);
             put32(&mut self.rec, 20 + 8 * self.n, 0);
@@ -625,8 +675,19 @@ impl<D: BlockDev> Fs<D> {
         self.cache[i].dirty = false;
         Ok(())
     }
-    /// A freed block is nobody's metadata any more.
-    fn forget(&mut self, blk: u32) {
+    /// A freed block is nobody's metadata any more. `meta`: it was a
+    /// directory or pointer block, so its term leaves the tag (if it is in
+    /// the running transaction, `dirty` took it out already).
+    fn forget(&mut self, blk: u32, meta: bool) -> Result<(), Error> {
+        if self.seal.on && meta && self.slot_of(blk).is_none() {
+            let i = self.load(blk, false)?;
+            let t = self.term(blk, &self.cache[i].data);
+            self.seal.toggle(&t);
+        }
+        self.drop_block(blk);
+        Ok(())
+    }
+    fn drop_block(&mut self, blk: u32) {
         for b in &mut self.cache {
             if b.blk == blk {
                 b.blk = 0;
@@ -691,8 +752,15 @@ impl<D: BlockDev> Fs<D> {
         put32(&mut self.rec, 4, self.n as u32);
         put64(&mut self.rec, 8, self.seq);
         seal(&mut self.rec);
+        // With integrity, the new blocks' terms join the tag first.
+        let tag = if self.seal.on { Some(self.seal_terms()?) } else { None };
         Self::dwrite(&mut self.dev, self.g.journal, &self.rec)?;
         self.dflush()?;
+        if let Some(tag) = tag {
+            // The commit point: the integrity record naming this record and
+            // the tag after it (seal.rs). A cut before it rolls back.
+            self.seal_commit(self.seq, &tag)?;
+        }
         self.commits += 1;
         // Durable. Copy the blocks home; mount repeats this if it is cut.
         for e in 0..self.n {
@@ -715,6 +783,10 @@ impl<D: BlockDev> Fs<D> {
         self.pending_free = 0;
         self.home_blk = 0;
         self.data_dirty = false;
+        // What `new_meta` made is metadata now, with its term in the tag.
+        for b in &mut self.cache {
+            b.fresh = false;
+        }
         Ok(())
     }
 
@@ -907,7 +979,8 @@ impl<D: BlockDev> Fs<D> {
         self.charge(owner, 1, 0)?;
         Ok(c)
     }
-    fn free_block(&mut self, b: u32, owner: u32) -> Result<(), Error> {
+    /// `meta`: a directory or pointer block, not file data.
+    fn free_block(&mut self, b: u32, owner: u32, meta: bool) -> Result<(), Error> {
         if !self.okp(b) {
             bad!(self);
         }
@@ -922,7 +995,7 @@ impl<D: BlockDev> Fs<D> {
         if was {
             self.pending_free += 1;
         }
-        self.forget(b);
+        self.forget(b, meta)?;
         let free = self.st(S_FREE)?;
         self.st_set(S_FREE, free + 1)?;
         self.charge(owner, -1, 0)
@@ -1240,7 +1313,7 @@ impl<D: BlockDev> Fs<D> {
                 }
                 self.set_ptr(&mut n, loc, new)?;
                 if old != 0 {
-                    self.free_block(old, n.owner)?;
+                    self.free_block(old, n.owner, false)?;
                 } else {
                     n.blocks += 1;
                 }
@@ -1292,7 +1365,7 @@ impl<D: BlockDev> Fs<D> {
         let new = self.alloc(n.owner)?;
         Self::dwrite(&mut self.dev, new, &self.tmp)?;
         self.set_ptr(n, loc, new)?;
-        self.free_block(old, n.owner)?;
+        self.free_block(old, n.owner, false)?;
         self.iput(ino, n)?;
         self.data_dirty = true;
         Ok(())
@@ -1350,7 +1423,7 @@ impl<D: BlockDev> Fs<D> {
                     bad!(self);
                 }
                 self.step()?;
-                self.free_block(n.ptr[k], n.owner)?;
+                self.free_block(n.ptr[k], n.owner, n.is_dir())?;
                 n.ptr[k] = 0;
                 n.blocks -= 1;
                 self.iput(ino, &n)?;
@@ -1370,7 +1443,7 @@ impl<D: BlockDev> Fs<D> {
                         bad!(self);
                     }
                     self.step()?;
-                    self.free_block(n.ptr[k], n.owner)?;
+                    self.free_block(n.ptr[k], n.owner, true)?;
                     n.ptr[k] = 0;
                     n.blocks -= 1;
                     self.iput(ino, &n)?;
@@ -1400,7 +1473,7 @@ impl<D: BlockDev> Fs<D> {
             }
             if first >= keep {
                 self.step()?;
-                self.free_block(child, n.owner)?;
+                self.free_block(child, n.owner, level > 1 || n.is_dir())?;
                 self.wr(blk, k * 4, 0)?;
                 n.blocks -= 1;
                 self.iput(ino, n)?;
