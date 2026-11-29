@@ -30,3 +30,10 @@ by `collect.py ingest --source handset`; each trace is its process's first 128 K
 (`collect.py export`). `make shield-train-tiny` trains and calibrates on it, and
 `tools/shield-trainer/test_traces.rs` replays every trace with no warning allowed.
 docs/shield-data.md says how it was made, what it shows and what it cannot.
+
+`handset/consent.json` is the text `collect.py consent` records for a corpus kept on the
+computer that collected it ("Nothing is sent anywhere"); the coding agent that built the
+corpus wrote it with `consent --yes`. It does not cover this copy: the scrubbed, cut copy
+was checked into the repository as part of the Shield calibration task that asked for real
+traces under `targets/qemu/shield-traces`, after the review in docs/shield-data.md
+("What scrubbing does not hide"). Anyone pushing or sharing the repository is publishing it.

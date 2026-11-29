@@ -9,7 +9,7 @@ A window is 16 recent events of one process, built from Sentinel records
 (`t_ms pid app sha8 kind flags idle_s detail target`, services/sentinel).
 When it is full, plain opens of the app's own files leave first, and a few
 facts about the process are kept whatever leaves (`Window.facts`).
-From it come 24 small integer features; a 24 -> 16 -> 4 integer network
+From it come 25 small integer features; a 25 -> 16 -> 4 integer network
 turns them into four logits, one per verdict in schema.VERDICTS.
 """
 from __future__ import annotations
@@ -20,8 +20,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 MODEL_JSON = HERE / "tiny_model.json"
 
-FEATURE_VERSION = 1
-F = 24
+FEATURE_VERSION = 2
+F = 25
 H = 16
 CLASSES = 4
 WINDOW = 16
@@ -36,11 +36,11 @@ FEATURES = [
     "background", "new_hash", "dev_push", "idle_bits", "events", "cross_reads", "cross_writes", "system_writes",
     "wx_maps", "execs", "tmp_execs", "connects", "destinations", "ip_connects", "odd_port_connects", "tx_bits",
     "tx_after_cross_read_bits", "host_digits", "host_hyphens", "host_labels", "repeat_connects", "small_sends",
-    "udp", "background_tx_bits",
+    "udp", "background_tx_bits", "tcp_destinations",
 ]
 assert len(FEATURES) == F
 (F_BG, F_NEW, F_DEV, F_IDLE, F_EVENTS, F_XREAD, F_XWRITE, F_SYSW, F_WX, F_EXEC, F_TMPEXEC, F_CONN, F_DEST, F_IP,
- F_ODD, F_TX, F_TX_AFTER, F_DIGITS, F_HYPHENS, F_LABELS, F_REPEAT, F_SMALL, F_UDP, F_BGTX) = range(F)
+ F_ODD, F_TX, F_TX_AFTER, F_DIGITS, F_HYPHENS, F_LABELS, F_REPEAT, F_SMALL, F_UDP, F_BGTX, F_TCP_DEST) = range(F)
 
 
 def fnv(data: bytes, h: int = 0x811C9DC5) -> int:
@@ -165,6 +165,7 @@ class Window:
         tx = tx_after = tx_bg = 0
         crossed = self.carried
         dests: list[int] = []
+        tcp_dests: list[int] = []
         for n, e in enumerate(ev):
             if e.kind == 2 and e.flags & FLAG_CROSS:
                 f[F_XREAD] += 1
@@ -195,9 +196,13 @@ class Window:
                 f[F_SMALL] += int(e.bytes < 512)
             if e.kind in (3, 4) and e.dest not in dests:
                 dests.append(e.dest)
+            # Places it talks to over TCP: connections that are not UDP, and sends.
+            if (e.kind == 4 or (e.kind == 3 and not e.flags & FLAG_UDP)) and e.dest not in tcp_dests:
+                tcp_dests.append(e.dest)
         f[F_DEST] = len(dests)
+        f[F_TCP_DEST] = len(tcp_dests)
         f[F_TX], f[F_TX_AFTER], f[F_BGTX] = tx.bit_length(), tx_after.bit_length(), tx_bg.bit_length()
-        for n in (F_XREAD, F_XWRITE, F_SYSW, F_WX, F_EXEC, F_TMPEXEC, F_CONN, F_DEST, F_IP, F_ODD, F_REPEAT, F_SMALL):
+        for n in (F_XREAD, F_XWRITE, F_SYSW, F_WX, F_EXEC, F_TMPEXEC, F_CONN, F_DEST, F_IP, F_ODD, F_REPEAT, F_SMALL, F_TCP_DEST):
             f[n] = min(15, f[n])
         return f
 

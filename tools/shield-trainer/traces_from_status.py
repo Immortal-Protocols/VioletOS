@@ -24,10 +24,14 @@ paths, hosts, byte counts and the cross-app mark. What is rebuilt:
 - A window shows consecutive sends as one running total. A send that grew
   between two windows becomes one more send of the difference.
 - An event's background flag is that of the first window that showed it.
-- A send's target is the TCP connection before it. A connection is taken to
-  be UDP (the runtime reports sends only for TCP, guard.rs `flush_tx`) when
-  its port is not 80 or 443 and its host is an address or a STUN server:
-  the Agent's direct path.
+- A send's target is the TCP connection before it (a send before any
+  connection, the first TCP connection's). A connection is taken to be UDP
+  (the runtime reports sends only for TCP, guard.rs `flush_tx`) when its
+  port is not 80 or 443 and its host is an address or a STUN server: the
+  Agent's direct path. A process none of whose windows shows a TCP
+  connection keeps an empty target on its sends, which the phone never
+  records: 715 of the 3,082 sends in targets/qemu/shield-traces/handset,
+  all in Agent traces whose windows show only their STUN and UDP probes.
 - Records a window never shows (EXIT, SHIELD_HIT, FROZEN, SCORE) are missing.
 
 Complete traces are better when you can run the emulator: `companion_sim.py

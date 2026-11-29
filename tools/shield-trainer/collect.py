@@ -23,7 +23,7 @@ they touch the disk: host names, paths, app names and hashes are replaced by
 stand-ins of the same shape, made with a key kept OUTSIDE the corpus folder
 (key_dir(): ~/.config/violet-shield/keys, or $VIOLET_SHIELD_KEYS), so a copy
 of the folder does not carry what undoes the stand-ins. The stand-ins are
-chosen so the on-device scorer computes exactly the same 24 features from a
+chosen so the on-device scorer computes exactly the same 25 features from a
 scrubbed trace as from the original (`ingest` checks that for every record
 and refuses to write otherwise). Emulator traces of the shipped apps hold
 nothing personal and are kept as recorded; `--source qemu` is refused for a

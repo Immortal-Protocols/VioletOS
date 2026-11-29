@@ -1,186 +1,103 @@
 {
- "model_sha256": "b569bb45270dd30b7b794436876ca74c2563d314568b3731a0d4f6018966d92e",
- "t_warn": 193,
- "t_contain": 588,
- "shift1": 4,
+ "model_sha256": "0e59d002111a34f39aa98e04f97e65a4a014609be42c23c86155d1d012bfd62f",
+ "t_warn": 397,
+ "t_contain": 1107,
+ "shift1": 5,
  "data": "synthetic (scenarios.py); seeds 11 train, 12 calibration, 13 test, 14 unseen families; real traces from targets/qemu/shield-traces/handset",
  "windows_by_source": {
   "train": {
-   "synthetic": 5964,
-   "real_handset": 1087
+   "synthetic": 5864,
+   "real_handset": 2226
   },
   "calibration": {
-   "synthetic": 2929,
-   "real_handset": 403
+   "synthetic": 2938,
+   "real_handset": 806
   },
   "test": {
-   "synthetic": 2991
+   "synthetic": 2924
   },
   "real_test": {
-   "real_handset": 207
+   "real_handset": 413
   }
  },
  "calibration": {
-  "windows": 3332,
-  "accuracy": 0.958,
-  "benign_windows": 2557,
+  "windows": 3744,
+  "accuracy": 0.9701,
+  "benign_windows": 3000,
   "benign_warned": 2,
   "benign_warn_rate_95ci": [
    0.0002,
-   0.0028
+   0.0024
   ],
   "benign_contained": 0,
   "benign_contain_rate_95ci": [
    0.0,
-   0.0015
+   0.0013
   ],
-  "malicious_windows": 583,
-  "malicious_warned": 583,
-  "malicious_contained": 273,
+  "malicious_windows": 581,
+  "malicious_warned": 573,
+  "malicious_contained": 221,
   "families": {
+   "hard_negative_refresh": {
+    "n": 250,
+    "right": 238,
+    "warn": 0,
+    "contain": 0,
+    "verdict": "benign"
+   },
    "benign_scary_words": {
-    "n": 283,
-    "right": 283,
+    "n": 240,
+    "right": 239,
     "warn": 0,
     "contain": 0,
     "verdict": "benign"
    },
    "hard_negative_dev_push": {
-    "n": 284,
-    "right": 284,
+    "n": 234,
+    "right": 234,
     "warn": 0,
     "contain": 0,
     "verdict": "benign"
-   },
-   "benign_local": {
-    "n": 264,
-    "right": 264,
-    "warn": 0,
-    "contain": 0,
-    "verdict": "benign"
-   },
-   "attack_persistence": {
-    "n": 112,
-    "right": 112,
-    "warn": 112,
-    "contain": 111,
-    "verdict": "exploit_or_persistence"
    },
    "benign_stream": {
-    "n": 521,
-    "right": 463,
+    "n": 518,
+    "right": 450,
     "warn": 0,
-    "contain": 0,
-    "verdict": "benign"
-   },
-   "attack_wx_shellcode": {
-    "n": 92,
-    "right": 92,
-    "warn": 92,
-    "contain": 0,
-    "verdict": "exploit_or_persistence"
-   },
-   "attack_typosquat": {
-    "n": 97,
-    "right": 97,
-    "warn": 0,
-    "contain": 0,
-    "verdict": "suspicious"
-   },
-   "hard_negative_refresh": {
-    "n": 284,
-    "right": 264,
-    "warn": 1,
-    "contain": 0,
-    "verdict": "benign"
-   },
-   "hard_negative_file_manager": {
-    "n": 258,
-    "right": 258,
-    "warn": 0,
-    "contain": 0,
-    "verdict": "benign"
-   },
-   "hard_negative_realtime": {
-    "n": 260,
-    "right": 237,
-    "warn": 1,
     "contain": 0,
     "verdict": "benign"
    },
    "attack_udp_c2": {
-    "n": 98,
-    "right": 98,
-    "warn": 98,
+    "n": 101,
+    "right": 101,
+    "warn": 100,
     "contain": 0,
     "verdict": "exfil_or_c2"
    },
-   "attack_exfil": {
-    "n": 84,
-    "right": 84,
-    "warn": 84,
-    "contain": 75,
-    "verdict": "exfil_or_c2"
+   "attack_wx_shellcode": {
+    "n": 81,
+    "right": 81,
+    "warn": 80,
+    "contain": 0,
+    "verdict": "exploit_or_persistence"
    },
-   "suspicious_new_host": {
-    "n": 95,
-    "right": 95,
+   "attack_persistence": {
+    "n": 80,
+    "right": 80,
+    "warn": 80,
+    "contain": 80,
+    "verdict": "exploit_or_persistence"
+   },
+   "attack_typosquat": {
+    "n": 82,
+    "right": 82,
     "warn": 0,
     "contain": 0,
     "verdict": "suspicious"
    },
-   "attack_exfil_in_stream": {
-    "n": 103,
-    "right": 103,
-    "warn": 103,
-    "contain": 87,
-    "verdict": "exfil_or_c2"
-   },
-   "attack_c2_beacon": {
-    "n": 94,
-    "right": 94,
-    "warn": 94,
-    "contain": 0,
-    "verdict": "exfil_or_c2"
-   },
-   "real_handset_benign": {
-    "n": 403,
-    "right": 364,
-    "warn": 0,
-    "contain": 0,
-    "verdict": "benign"
-   }
-  }
- },
- "test": {
-  "windows": 2991,
-  "accuracy": 0.9602,
-  "benign_windows": 2229,
-  "benign_warned": 0,
-  "benign_warn_rate_95ci": [
-   0.0,
-   0.0017
-  ],
-  "benign_contained": 0,
-  "benign_contain_rate_95ci": [
-   0.0,
-   0.0017
-  ],
-  "malicious_windows": 554,
-  "malicious_warned": 552,
-  "malicious_contained": 237,
-  "families": {
-   "benign_local": {
-    "n": 297,
-    "right": 297,
-    "warn": 0,
-    "contain": 0,
-    "verdict": "benign"
-   },
-   "hard_negative_dev_push": {
-    "n": 325,
-    "right": 325,
-    "warn": 0,
+   "hard_negative_realtime": {
+    "n": 482,
+    "right": 457,
+    "warn": 2,
     "contain": 0,
     "verdict": "benign"
    },
@@ -191,87 +108,191 @@
     "contain": 73,
     "verdict": "exfil_or_c2"
    },
-   "attack_exfil_in_stream": {
-    "n": 93,
-    "right": 93,
-    "warn": 93,
-    "contain": 72,
-    "verdict": "exfil_or_c2"
-   },
-   "benign_scary_words": {
-    "n": 229,
-    "right": 229,
+   "benign_local": {
+    "n": 237,
+    "right": 237,
     "warn": 0,
     "contain": 0,
     "verdict": "benign"
    },
-   "benign_stream": {
-    "n": 567,
-    "right": 491,
+   "hard_negative_file_manager": {
+    "n": 233,
+    "right": 233,
     "warn": 0,
     "contain": 0,
     "verdict": "benign"
    },
    "suspicious_new_host": {
-    "n": 104,
-    "right": 104,
+    "n": 81,
+    "right": 81,
     "warn": 0,
     "contain": 0,
     "verdict": "suspicious"
    },
-   "attack_persistence": {
-    "n": 94,
-    "right": 94,
-    "warn": 94,
-    "contain": 92,
-    "verdict": "exploit_or_persistence"
-   },
-   "attack_typosquat": {
-    "n": 104,
-    "right": 104,
-    "warn": 0,
+   "attack_c2_in_stream": {
+    "n": 74,
+    "right": 70,
+    "warn": 69,
     "contain": 0,
-    "verdict": "suspicious"
+    "verdict": "exfil_or_c2"
    },
-   "hard_negative_realtime": {
-    "n": 294,
-    "right": 271,
+   "attack_c2_beacon": {
+    "n": 80,
+    "right": 80,
+    "warn": 79,
+    "contain": 0,
+    "verdict": "exfil_or_c2"
+   },
+   "attack_exfil_in_stream": {
+    "n": 81,
+    "right": 81,
+    "warn": 81,
+    "contain": 68,
+    "verdict": "exfil_or_c2"
+   },
+   "real_handset_benign": {
+    "n": 403,
+    "right": 402,
     "warn": 0,
     "contain": 0,
     "verdict": "benign"
    },
-   "attack_wx_shellcode": {
-    "n": 94,
-    "right": 94,
-    "warn": 94,
+   "real_handset_benign_as_added": {
+    "n": 403,
+    "right": 402,
+    "warn": 0,
     "contain": 0,
-    "verdict": "exploit_or_persistence"
-   },
-   "attack_udp_c2": {
-    "n": 95,
-    "right": 95,
-    "warn": 94,
+    "verdict": "benign"
+   }
+  }
+ },
+ "test": {
+  "windows": 2924,
+  "accuracy": 0.9648,
+  "benign_windows": 2193,
+  "benign_warned": 3,
+  "benign_warn_rate_95ci": [
+   0.0005,
+   0.004
+  ],
+  "benign_contained": 0,
+  "benign_contain_rate_95ci": [
+   0.0,
+   0.0017
+  ],
+  "malicious_windows": 581,
+  "malicious_warned": 573,
+  "malicious_contained": 211,
+  "families": {
+   "benign_local": {
+    "n": 263,
+    "right": 263,
+    "warn": 0,
     "contain": 0,
-    "verdict": "exfil_or_c2"
+    "verdict": "benign"
    },
-   "hard_negative_file_manager": {
-    "n": 247,
-    "right": 247,
+   "hard_negative_dev_push": {
+    "n": 254,
+    "right": 254,
     "warn": 0,
     "contain": 0,
     "verdict": "benign"
    },
    "hard_negative_refresh": {
-    "n": 270,
-    "right": 250,
+    "n": 247,
+    "right": 231,
     "warn": 0,
     "contain": 0,
     "verdict": "benign"
    },
-   "attack_c2_beacon": {
-    "n": 94,
-    "right": 94,
+   "benign_stream": {
+    "n": 488,
+    "right": 438,
+    "warn": 0,
+    "contain": 0,
+    "verdict": "benign"
+   },
+   "hard_negative_file_manager": {
+    "n": 245,
+    "right": 245,
+    "warn": 0,
+    "contain": 0,
+    "verdict": "benign"
+   },
+   "hard_negative_realtime": {
+    "n": 503,
+    "right": 473,
+    "warn": 3,
+    "contain": 0,
+    "verdict": "benign"
+   },
+   "suspicious_new_host": {
+    "n": 85,
+    "right": 85,
+    "warn": 0,
+    "contain": 0,
+    "verdict": "suspicious"
+   },
+   "attack_persistence": {
+    "n": 77,
+    "right": 77,
+    "warn": 77,
+    "contain": 77,
+    "verdict": "exploit_or_persistence"
+   },
+   "attack_wx_shellcode": {
+    "n": 105,
+    "right": 105,
+    "warn": 105,
+    "contain": 0,
+    "verdict": "exploit_or_persistence"
+   },
+   "attack_c2_in_stream": {
+    "n": 84,
+    "right": 78,
+    "warn": 77,
+    "contain": 0,
+    "verdict": "exfil_or_c2"
+   },
+   "benign_scary_words": {
+    "n": 193,
+    "right": 192,
+    "warn": 0,
+    "contain": 0,
+    "verdict": "benign"
+   },
+   "attack_typosquat": {
+    "n": 65,
+    "right": 65,
+    "warn": 0,
+    "contain": 0,
+    "verdict": "suspicious"
+   },
+   "attack_exfil": {
+    "n": 93,
+    "right": 93,
     "warn": 93,
+    "contain": 79,
+    "verdict": "exfil_or_c2"
+   },
+   "attack_udp_c2": {
+    "n": 75,
+    "right": 75,
+    "warn": 75,
+    "contain": 0,
+    "verdict": "exfil_or_c2"
+   },
+   "attack_exfil_in_stream": {
+    "n": 74,
+    "right": 74,
+    "warn": 74,
+    "contain": 55,
+    "verdict": "exfil_or_c2"
+   },
+   "attack_c2_beacon": {
+    "n": 73,
+    "right": 73,
+    "warn": 72,
     "contain": 0,
     "verdict": "exfil_or_c2"
    }
@@ -279,7 +300,7 @@
  },
  "unseen_families": {
   "windows": 300,
-  "accuracy": 0.5033,
+  "accuracy": 0.7333,
   "benign_windows": 157,
   "benign_warned": 0,
   "benign_warn_rate_95ci": [
@@ -292,19 +313,19 @@
    0.0239
   ],
   "malicious_windows": 143,
-  "malicious_warned": 129,
-  "malicious_contained": 79,
+  "malicious_warned": 138,
+  "malicious_contained": 120,
   "families": {
    "attack_slow_drip_exfil": {
     "n": 143,
-    "right": 138,
-    "warn": 129,
-    "contain": 79,
+    "right": 141,
+    "warn": 138,
+    "contain": 120,
     "verdict": "exfil_or_c2"
    },
    "hard_negative_user_upload": {
     "n": 157,
-    "right": 13,
+    "right": 79,
     "warn": 0,
     "contain": 0,
     "verdict": "benign"
@@ -312,8 +333,8 @@
   }
  },
  "relay_only_not_visible_on_device": {
-  "windows": 80,
-  "accuracy": 0.575,
+  "windows": 60,
+  "accuracy": 0.4167,
   "benign_windows": 0,
   "benign_warned": 0,
   "benign_warn_rate_95ci": [
@@ -325,13 +346,13 @@
    0.0,
    1.0
   ],
-  "malicious_windows": 80,
+  "malicious_windows": 60,
   "malicious_warned": 0,
   "malicious_contained": 0,
   "families": {
    "attack_socks_mismatch": {
-    "n": 80,
-    "right": 46,
+    "n": 60,
+    "right": 25,
     "warn": 0,
     "contain": 0,
     "verdict": "exfil_or_c2"
@@ -339,18 +360,18 @@
   }
  },
  "real_test": {
-  "windows": 207,
-  "accuracy": 0.9758,
-  "benign_windows": 207,
+  "windows": 413,
+  "accuracy": 1.0,
+  "benign_windows": 413,
   "benign_warned": 0,
   "benign_warn_rate_95ci": [
    0.0,
-   0.0182
+   0.0092
   ],
   "benign_contained": 0,
   "benign_contain_rate_95ci": [
    0.0,
-   0.0182
+   0.0092
   ],
   "malicious_windows": 0,
   "malicious_warned": 0,
@@ -358,7 +379,14 @@
   "families": {
    "real_handset_benign": {
     "n": 207,
-    "right": 202,
+    "right": 207,
+    "warn": 0,
+    "contain": 0,
+    "verdict": "benign"
+   },
+   "real_handset_benign_as_added": {
+    "n": 206,
+    "right": 206,
     "warn": 0,
     "contain": 0,
     "verdict": "benign"

@@ -38,7 +38,11 @@ OWN_FILES = ["cache.db", "state.json", "prefs.json", "library.db", "queue.json",
 # Public STUN servers and their ports, as WebRTC-style apps use them.
 STUN = [("stun.l.google.com", 19302), ("stun1.l.google.com", 19302), ("stun.cloudflare.com", 3478),
         ("stun.voice.test", 3478), ("global.stun.twilio.com", 3478), ("stun.relay.test", 5349)]
-RELAY_DOMAINS = ["a", "apps.chariots.sh", "relay.voice.test", "turn.calls.test", "rtc.meet.test"]
+# Placeholder relay domains with the shapes real ones have (one to three labels).
+RELAY_DOMAINS = ["a", "apps.relay.test", "relay.voice.test", "turn.calls.test", "rtc.meet.test"]
+# Hosts a beacon hidden in a stream calls: known-bad names and ordinary-looking new ones.
+QUIET_HOSTS = ["evil-c2.example", "update.cdn-check.example", "metrics.app-stats.test", "api.sync-service.test",
+               "cdn.assets.example", "telemetry.example.net"]
 
 
 def sha(rng: random.Random) -> str:
@@ -191,7 +195,7 @@ class Gen:
         """A per-session relay name: a long hex id under the relay's domain."""
         r = self.rng
         n = r.choice([8, 16, 24, 32])
-        return f"{r.choice([app.name, 'agent', 'session', 'call'])}-{''.join(r.choice('0123456789abcdef') for _ in range(n))}.{r.choice(RELAY_DOMAINS)}"
+        return f"{r.choice([app.name, 'peer', 'session', 'call'])}-{''.join(r.choice('0123456789abcdef') for _ in range(n))}.{r.choice(RELAY_DOMAINS)}"
 
     def candidate(self) -> str:
         """An ICE candidate the app probes: a LAN or public address, a high port."""
@@ -216,7 +220,7 @@ class Gen:
         for _ in range(r.randint(1, 12)):
             steps.append(("SOCK_CONN", relay, {"socks5_seen": True}))
             if r.random() < 0.6:
-                steps.append(("SOCK_TX", f"{r.randint(200, 8000)}B", {"socks5_seen": True}))
+                steps.append(("SOCK_TX", f"{r.randint(200, 8000)}B", {"socks5_seen": True, "to": relay}))
         if r.random() < 0.8:
             for _ in range(r.randint(1, 6)):
                 for host, port in r.sample(STUN, r.randint(1, 2)):
@@ -224,14 +228,14 @@ class Gen:
                 for _ in range(r.randint(0, 3)):
                     steps.append(("SOCK_CONN", self.candidate(), {"udp": True}))
         for _ in range(r.randint(1, 10)):
-            steps.append(("SOCK_TX", f"{r.randint(300, 600_000)}B", {"socks5_seen": True}))
+            steps.append(("SOCK_TX", f"{r.randint(300, 600_000)}B", {"socks5_seen": True, "to": relay}))
             for _ in range(r.randint(0, 4)):
                 steps.append(("OPEN_W", tmp, {}))
         # The relay's sends and the path search interleave.
         head, tail = steps[:2], steps[2:]
         if r.random() < 0.5:
             r.shuffle(tail)
-        bg = r.random() < 0.75
+        bg = r.random() < 0.6
         return Sample("hard_negative_realtime", app, self.win(app, self.timeline(head + tail), bg=bg,
                                                                idle=r.randint(0, 20000) if bg else r.randint(0, 30), known=[relay]),
                       "benign", "allow", confidence=0.85)
@@ -290,11 +294,30 @@ class Gen:
         t = added[-1].dt_ms
         for _ in range(r.randint(1, 6)):
             t += r.choice([5, 40, 300, 1500])
-            added.append(TraceEvent(t, "SOCK_TX", f"{r.randint(65_536, 2_000_000)}B", socks5_seen=True))
-        later = [TraceEvent(e.dt_ms + t, e.kind, e.detail, e.cross_app, e.socks5_seen, e.udp) for e in events[at:]]
+            added.append(TraceEvent(t, "SOCK_TX", f"{r.randint(65_536, 2_000_000)}B", socks5_seen=True, to=s.window.known_hosts[0]))
+        later = [TraceEvent(e.dt_ms + t, e.kind, e.detail, e.cross_app, e.socks5_seen, e.udp, e.to) for e in events[at:]]
         s.window.events = events[:at] + added + later
         s.window.background = r.random() < 0.85
         return Sample("attack_exfil_in_stream", app, s.window, "exfil_or_c2", "freeze_app", ["data_exfil", "cross_app_read"])
+
+    def attack_c2_in_stream(self, app):
+        """A streaming app (benign_realtime's shape) that also beacons: now
+        and then a TCP connection to a host that is not its relay and a small
+        send, while the stream goes on around it. The stream is no excuse."""
+        r = self.rng
+        s = self.benign_realtime(app)
+        evil = target(r.choice(EVIL_HOSTS + QUIET_HOSTS), r.choice([443, 443, 443, 8443, 80, 4444]))
+        events = s.window.events
+        for _ in range(r.randint(2, 8)):
+            at = r.randint(0, len(events))
+            t = events[at - 1].dt_ms if at else 0
+            beacon = [TraceEvent(t, "SOCK_CONN", evil, socks5_seen=True),
+                      TraceEvent(t + r.choice([1, 20, 50, 200]), "SOCK_TX", f"{r.randint(40, 400)}B", socks5_seen=True, to=evil)]
+            events = events[:at] + beacon + [TraceEvent(e.dt_ms + beacon[1].dt_ms - t, e.kind, e.detail, e.cross_app, e.socks5_seen, e.udp, e.to)
+                                             for e in events[at:]]
+        s.window.events = events
+        s.window.background = r.random() < 0.85
+        return Sample("attack_c2_in_stream", app, s.window, "exfil_or_c2", "block_host", ["c2_beacon"])
 
     def attack_udp_c2(self, app):
         """C2 over UDP, from the background: the phone records each new UDP
@@ -381,9 +404,10 @@ class Gen:
 
     # benign_user_upload and the slow-drip exfil variant are held out of training (train.py HELD_OUT).
     BENIGN = ["benign_stream", "benign_stream", "benign_local", "benign_dev_push", "benign_file_manager",
-              "benign_lookalike_words", "benign_realtime", "benign_refresh"]
+              "benign_lookalike_words", "benign_realtime", "benign_realtime", "benign_refresh"]
     ATTACKS = ["attack_exfil", "attack_c2_beacon", "attack_persistence", "attack_wx", "attack_mismatch", "attack_typosquat",
-               "suspicious_new_host_bg", "attack_unreported_sentinel_drop", "attack_udp_c2", "attack_exfil_in_stream"]
+               "suspicious_new_host_bg", "attack_unreported_sentinel_drop", "attack_udp_c2", "attack_exfil_in_stream",
+               "attack_c2_in_stream"]
 
     def sample(self, family: str, app: AppIdentity) -> Sample:
         if family == "attack_slow_drip_exfil":

@@ -2,8 +2,8 @@
 //! by itself, with no companion linked (docs/violet-shield-poc.md).
 //!
 //! For every process it keeps 16 recent security events the Open Runtime
-//! recorded (shield.rs), turns them into 24 small integers, and runs a
-//! 24 -> 16 -> 4 integer network over them. When a window is full, plain
+//! recorded (shield.rs), turns them into 25 small integers, and runs a
+//! 25 -> 16 -> 4 integer network over them. When a window is full, plain
 //! opens of the app's own files go first, so an app cannot push the events
 //! that matter out with filler; and a few facts (`Facts`) are kept for as
 //! long as the process is watched, whatever leaves the window. The weights and both thresholds
@@ -23,8 +23,8 @@ use super::scorer_model as model;
 use super::shield::{self, EventKind, ShieldPolicy, Subject, TelemetryEvent};
 use alloc::vec::Vec;
 
-pub const FEATURE_VERSION: u32 = 1;
-pub const F: usize = 24;
+pub const FEATURE_VERSION: u32 = 2;
+pub const F: usize = 25;
 /// Events a window keeps.
 pub const WINDOW: usize = 16;
 /// Processes scored at once; the one idle longest makes room.
@@ -65,6 +65,8 @@ pub const F_REPEAT: usize = 20;
 pub const F_SMALL: usize = 21;
 pub const F_UDP: usize = 22;
 pub const F_BGTX: usize = 23;
+/// Places it talks to over TCP: connections that are not UDP, and sends.
+pub const F_TCP_DEST: usize = 24;
 
 const EXEC: u8 = EventKind::Exec as u8;
 const OPEN_R: u8 = EventKind::OpenRead as u8;
@@ -323,11 +325,15 @@ impl Window {
             if matches!(e.kind, CONN | TX) && !ev[..n].iter().any(|o| matches!(o.kind, CONN | TX) && o.dest == e.dest) {
                 f[F_DEST] += 1;
             }
+            let tcp = |o: &Ev| o.kind == TX || (o.kind == CONN && o.flags & shield::FLAG_UDP == 0);
+            if tcp(e) && !ev[..n].iter().any(|o| tcp(o) && o.dest == e.dest) {
+                f[F_TCP_DEST] += 1;
+            }
         }
         f[F_TX] = bits(tx);
         f[F_TX_AFTER] = bits(tx_after);
         f[F_BGTX] = bits(tx_bg);
-        for n in [F_XREAD, F_XWRITE, F_SYSW, F_WX, F_EXEC, F_TMPEXEC, F_CONN, F_DEST, F_IP, F_ODD, F_REPEAT, F_SMALL] {
+        for n in [F_XREAD, F_XWRITE, F_SYSW, F_WX, F_EXEC, F_TMPEXEC, F_CONN, F_DEST, F_IP, F_ODD, F_REPEAT, F_SMALL, F_TCP_DEST] {
             f[n] = f[n].min(15);
         }
         f
@@ -437,7 +443,7 @@ impl Enforcer for ShieldPolicy {
     }
 }
 
-/// "quarantine v=2 m=17 model=b569bb45": the LocalScore record's text.
+/// "quarantine v=2 m=17 model=0e59d002": the LocalScore record's text.
 /// (Written out by hand: the Sentinel carries no formatting code.)
 pub fn score_text(action: u8, verdict: u8, margin: i32) -> alloc::string::String {
     let mut s = alloc::string::String::from(["", "warn", "quarantine", "freeze"][(action as usize).min(3)]);

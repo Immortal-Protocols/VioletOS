@@ -215,6 +215,7 @@ test-unit:
 	python3 apps/lib/python/test_violet.py
 	HOST_RUSTC="$(HOST_RUSTC)" targets/qemu/test_shield_host.sh
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_shield_data.sh
+	companion/mac/Tests/shield_host.sh
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_pairing.sh
 	HOST_RUSTC="$(HOST_RUSTC)" targets/moto-g-pure/test_eap.sh
 	python3 image/packages/test_package_format.py
@@ -437,7 +438,7 @@ moto-shield: setup
 # The phone's own enforcement (docs/violet-shield-poc.md): host tests, all run by
 # `make test-unit` (targets/qemu/test_shield_host.sh, tests/integration/scenarios/shield.rs).
 .PHONY: shield-train-tiny shield-fp-report
-# Retrain the on-device scorer (standard library only, seconds) and regenerate
+# Retrain the on-device scorer (standard library only, about a minute) and regenerate
 # runtime/open/scorer_model.rs and the fixtures; commit what changes.
 shield-train-tiny:
 	python3 tools/shield-trainer/train_tiny.py --real targets/qemu/shield-traces/handset

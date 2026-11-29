@@ -163,31 +163,106 @@ fn an_added_app_streaming_like_the_agent_is_not_flagged() {
     assert!(staged > 0, "the traces hold installs");
 }
 
-/// What the attack demo does, done by that streaming app halfway through a
-/// real session: read another app's keys, then upload a megabyte to its own
-/// relay from the background. Contained, as photosync is.
+/// The Agent's sessions as voicechat's (`as_voicechat`), without its installs.
+fn streams() -> Vec<(String, Vec<String>)> {
+    handset().into_iter().filter(|(n, _)| n.contains("-agent-"))
+        .map(|(n, t)| (n, t.lines().filter(|l| !l.contains(shield::STAGED_INSTALL)).map(as_voicechat).collect()))
+        .collect()
+}
+
+fn at(l: &str) -> u64 {
+    l.split('\t').next().unwrap().parse().unwrap()
+}
+
+/// `run` with `extra` records merged in by time (an extra record goes after
+/// the trace's records of the same millisecond). The extras use the pid,
+/// hash and idle time of the record before them.
+fn with(run: &[String], extra: &[(u64, &str, u8, String, String)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut extra = extra.iter().peekable();
+    for line in run {
+        while let Some((t, kind, flags, detail, target)) = extra.peek() {
+            if *t >= at(line) {
+                break;
+            }
+            let f: Vec<&str> = out.last().unwrap_or(line).split('\t').collect();
+            out.push(std::format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", t, f[1], f[2], f[3], kind, flags, f[6], detail, target));
+            extra.next();
+        }
+        out.push(line.clone());
+    }
+    for (t, kind, flags, detail, target) in extra {
+        let f: Vec<&str> = out.last().unwrap().split('\t').collect();
+        out.push(std::format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", t, f[1], f[2], f[3], kind, flags, f[6], detail, target));
+    }
+    out
+}
+
+/// What the attack demo does, done by that streaming app halfway through
+/// every real session that has a TCP connection to its relay: read another
+/// app's keys, then upload a megabyte to its own relay from the background.
+/// The scorer warns about every one and calls for containment in most, and
+/// each is quarantined, as photosync is.
 #[test]
 fn the_streaming_app_is_still_contained_when_it_exfiltrates() {
-    let traces = handset();
-    let relay_tx = |t: &str| t.lines().filter(|l| l.contains("\tSOCK_TX\t") && l.ends_with(":443")).count();
-    let (name, text) = traces.iter().filter(|(n, _)| n.contains("-agent-")).max_by_key(|(_, t)| relay_tx(t)).unwrap();
-    let lines: Vec<&str> = text.lines().filter(|l| !l.contains(shield::STAGED_INSTALL)).collect();
-    let half = lines.len() / 2;
-    let relay = lines.iter().filter_map(|l| l.split('\t').nth(8)).find(|t| t.ends_with(":443")).expect("a relay connection");
-    let at = |l: &str| l.split('\t').next().unwrap().parse::<u64>().unwrap();
-    let t = at(lines[half]);
-    let mut run: Vec<String> = lines[..half].iter().map(|l| as_voicechat(l)).collect();
-    let (pid, sha) = { let f: Vec<&str> = run[0].split('\t').collect(); (f[1].to_string(), f[3].to_string()) };
-    run.push(std::format!("{}\t{}\tvoicechat\t{}\tOPEN_R\t1\t600\t/data/notes/keys.txt\t", t, pid, sha));
-    for n in 1..=16 {
-        run.push(std::format!("{}\t{}\tvoicechat\t{}\tSOCK_TX\t1\t600\t65536B\t{}", t + 100 * n, pid, sha, relay));
+    let (mut sessions, mut contain_level) = (0, 0);
+    for (name, run) in streams() {
+        let Some(relay) = run.iter().filter_map(|l| l.split('\t').nth(8)).find(|t| t.ends_with(":443")).map(String::from) else { continue };
+        let t = at(&run[run.len() / 2]);
+        let mut extra = std::vec![(t, "OPEN_R", 1, "/data/notes/keys.txt".to_string(), String::new())];
+        for n in 1..=16 {
+            extra.push((t + 100 * n, "SOCK_TX", 1, "65536B".to_string(), relay.clone()));
+        }
+        let attacked = with(&run, &extra);
+        let r = replay(attacked.iter().map(String::as_str), Mode::Enforce, Origin::Added);
+        let a = &r.apps[0];
+        // Both the exfiltration limit and the scorer see it.
+        assert!(a.quarantined && a.contained_at_ms.unwrap() >= t && a.warned > 0, "{}: {:?}", name, a);
+        sessions += 1;
+        contain_level += usize::from(a.contain_level > 0);
+        // Without the read of another app's data the same upload is the stream it always was.
+        let clean: Vec<&String> = attacked.iter().filter(|l| !l.contains("/data/notes/")).collect();
+        let r = replay(clean.iter().map(|s| s.as_str()), Mode::Enforce, Origin::Added);
+        assert!(!r.apps[0].contained() && r.apps[0].warned == 0, "{}: {:?}", name, r.apps[0]);
     }
-    let r = replay(run.iter().map(String::as_str), Mode::Enforce, Origin::Added);
-    let a = &r.apps[0];
-    // Both the exfiltration limit and the scorer see it.
-    assert!(a.quarantined && a.contained_at_ms.unwrap() >= t && a.warned > 0, "{}: {:?}", name, a);
-    // Without the read of another app's data the same upload is the stream it always was.
-    let clean: Vec<&String> = run.iter().filter(|l| !l.contains("/data/notes/")).collect();
-    let r = replay(clean.iter().map(|s| s.as_str()), Mode::Enforce, Origin::Added);
-    assert!(!r.apps[0].contained(), "{:?}", r.apps[0]);
+    std::eprintln!("exfiltration in a stream: {} sessions warned and quarantined, {} at the scorer's contain level", sessions, contain_level);
+    assert!(sessions >= 15, "{} sessions with a relay connection", sessions);
+    assert!(contain_level * 10 >= sessions * 9, "{} of {} at the contain level", contain_level, sessions);
+}
+
+/// A C2 beacon hidden in the stream: from halfway through a real session
+/// that streams (ten sends or more), a connection to a host the app never
+/// used and a 200-byte send every 30 seconds, eight times, or every 5
+/// seconds, fifteen times; from the background, and the slower one also in
+/// front. The stream is no excuse: the scorer warns about every one. The
+/// same sessions without the beacon are quiet
+/// (an_added_app_streaming_like_the_agent_is_not_flagged). In front with no
+/// stream around it, a request every 30 seconds to one host is what a
+/// refreshing widget does (scenarios.py `benign_refresh`), and the scorer
+/// cannot tell the two apart: that one needs the companion.
+#[test]
+fn a_beacon_inside_the_stream_is_warned_about() {
+    let (mut sessions, mut warned) = (0, 0);
+    let mut missed = Vec::new();
+    let streaming = |r: &Vec<String>| r.iter().filter(|l| l.contains("\tSOCK_TX\t")).count() >= 10;
+    for (name, run) in streams().into_iter().filter(|(_, r)| streaming(r)) {
+        for (host, every, count, flags) in [("evil-c2.example:443", 30_000, 8, 1), ("update.cdn-check.example:443", 5_000, 15, 1),
+                                            ("evil-c2.example:443", 30_000, 8, 0)] {
+            let t = at(&run[run.len() / 2]);
+            let mut extra = Vec::new();
+            for n in 0..count {
+                extra.push((t + every * n, "SOCK_CONN", flags, host.to_string(), host.to_string()));
+                extra.push((t + every * n + 50, "SOCK_TX", flags, "200B".to_string(), host.to_string()));
+            }
+            let r = replay(with(&run, &extra).iter().map(String::as_str), Mode::Enforce, Origin::Added);
+            sessions += 1;
+            if r.apps[0].warned > 0 {
+                warned += 1;
+            } else {
+                missed.push(std::format!("{} {} every {} ms, flags {}", name, host, every, flags));
+            }
+        }
+    }
+    std::eprintln!("beacon in a stream: {} of {} warned", warned, sessions);
+    assert!(sessions >= 60 && missed.is_empty(), "{} of {} warned; missed {:?}", warned, sessions, missed);
 }

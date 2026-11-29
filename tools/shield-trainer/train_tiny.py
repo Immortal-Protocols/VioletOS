@@ -7,15 +7,16 @@ real runs are split by capture into training, calibration and test, the report
 counts every split by where its windows came from, and real test runs are
 measured by themselves so a synthetic figure is never quoted as a field one.
 
-Standard library only: no torch, no download, about two minutes. It
+Standard library only: no torch, no download, about a minute on 12 cores
+(the starting points train side by side, --jobs). It
 
 1. generates randomized windows with scenarios.py (the same synthetic
    generator the companion's model is trained on) and, with --real, adds the
    benign runs of a real corpus (`make shield-train-tiny` uses the handset
    traces in targets/qemu/shield-traces/handset, docs/shield-data.md),
-2. turns each into Sentinel records and then into the 24 integer features of
+2. turns each into Sentinel records and then into the 25 integer features of
    tiny.py (the reference for runtime/open/scorer.rs),
-3. trains a 24 -> 16 -> 4 network in floating point from each of SEEDS,
+3. trains a 25 -> 16 -> 4 network in floating point (Adam) from each of SEEDS,
    rounds it to int8 weights, and from then on measures only the integer
    network,
 4. picks the two thresholds on a calibration split it did not train on (the
@@ -36,8 +37,10 @@ import copy
 import hashlib
 import json
 import math
+import os
 import random
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -53,7 +56,7 @@ RELAY_ONLY = {"attack_socks_mismatch"}
 RELAY_ONLY_GENERATORS = {"attack_mismatch", "attack_unreported_sentinel_drop"}
 V = {v: i for i, v in enumerate(VERDICTS)}
 # Windows a real benign run gives at most (real_rows).
-REAL_PER_RUN = 48
+REAL_PER_RUN = 128
 
 
 def records(window, rng, pid=100):
@@ -70,14 +73,14 @@ def records(window, rng, pid=100):
     if rng.random() < 0.5 and not (events and events[0].kind == "EXEC"):
         line = f"/apps/{name}" if rng.random() < 0.6 else f"/bin/python3 /apps/{name}/main.py"
         lead = rng.choice([200, 600, 1600, 2600])
-        events = [type(events[0])(0, "EXEC", line)] + [type(e)(e.dt_ms + lead, e.kind, e.detail, e.cross_app, e.socks5_seen, e.udp) for e in events] \
+        events = [type(events[0])(0, "EXEC", line)] + [type(e)(e.dt_ms + lead, e.kind, e.detail, e.cross_app, e.socks5_seen, e.udp, e.to) for e in events] \
             if events else events
     for ev in events:
         udp = getattr(ev, "udp", False)
         # The runtime reports sends for TCP only: a send goes to the last TCP connection.
         if ev.kind == "SOCK_CONN" and not udp:
             target = ev.detail
-        t = ev.detail if ev.kind == "SOCK_CONN" else target if ev.kind == "SOCK_TX" else ""
+        t = ev.detail if ev.kind == "SOCK_CONN" else (ev.to or target) if ev.kind == "SOCK_TX" else ""
         out.append((ev.dt_ms, pid, name, window.sha_prefix, ev.kind,
                     flags | (tiny.FLAG_CROSS if ev.cross_app else 0) | (tiny.FLAG_UDP if udp and ev.kind == "SOCK_CONN" else 0),
                     window.user_idle_sec, ev.detail, t))
@@ -157,7 +160,9 @@ def real_rows(corpus: Path):
     A benign run gives a row for every window the phone scored that differs
     from the one before (the phone scores a filling window), at most
     REAL_PER_RUN of them spread over the run so a long run does not outweigh
-    the rest; such a row is the scorer's Window itself, not its records. An
+    the rest; such a row is the scorer's Window itself, not its records. A
+    run of an image app gives as many again with the new-program flag set,
+    as the same behaviour by a user's app (family `..._as_added`). An
     attack run gives only its last one, because its first records look like
     any app's. Whole captures go to one
     split (the capture's first place in the manifest decides: of every five,
@@ -179,15 +184,22 @@ def real_rows(corpus: Path):
         if m["label"] != "benign":
             out[split].append((family, V[m["verdict"]], recs))
             continue
-        w, last, shown = tiny.Window(), None, []
-        for r in recs:
-            if w.add_record(r[4], r[5], r[6], r[7], r[8]):
-                f = w.features()
-                if f != last:
-                    shown.append(copy.deepcopy(w))
-                    last = f
-        step = max(1, len(shown) / REAL_PER_RUN)
-        out[split] += [(family, V[m["verdict"]], shown[int(k * step)]) for k in range(min(len(shown), REAL_PER_RUN))]
+        # The same run by an app the user added: every program not from the
+        # boot image carries the new-program flag, and doing what an image
+        # app does is no more suspicious for it.
+        runs = [(family, recs)]
+        if not all(r[5] & tiny.FLAG_NEW for r in recs):
+            runs.append((family + "_as_added", [r[:5] + (r[5] | tiny.FLAG_NEW,) + r[6:] for r in recs]))
+        for name, run in runs:
+            w, last, shown = tiny.Window(), None, []
+            for r in run:
+                if w.add_record(r[4], r[5], r[6], r[7], r[8]):
+                    f = w.features()
+                    if f != last:
+                        shown.append(copy.deepcopy(w))
+                        last = f
+            step = max(1, len(shown) / REAL_PER_RUN)
+            out[split] += [(name, V[m["verdict"]], shown[int(k * step)]) for k in range(min(len(shown), REAL_PER_RUN))]
     return out
 
 
@@ -201,56 +213,50 @@ def by_source(rows) -> dict:
 
 
 def train(rows, hidden, epochs, seed):
-    """Plain SGD with momentum on cross-entropy; inputs are features / 16."""
+    """Adam on class-weighted cross-entropy, one window at a time, with a
+    little weight decay; inputs are features / 16."""
     rng = random.Random(seed)
     F, C = tiny.F, tiny.CLASSES
     w1 = [[rng.gauss(0, 0.3) for _ in range(F)] for _ in range(hidden)]
     b1 = [0.0] * hidden
     w2 = [[rng.gauss(0, 0.3) for _ in range(hidden)] for _ in range(C)]
     b2 = [0.0] * C
+    params = w1 + [b1] + w2 + [b2]
+    m = [[0.0] * len(p) for p in params]
+    v = [[0.0] * len(p) for p in params]
     counts = [sum(1 for _, y in rows if y == c) for c in range(C)]
     weight = [len(rows) / (C * max(1, n)) for n in counts]
-    vw1 = [[0.0] * F for _ in range(hidden)]
-    vb1 = [0.0] * hidden
-    vw2 = [[0.0] * hidden for _ in range(C)]
-    vb2 = [0.0] * C
     order = list(range(len(rows)))
+    beta1, beta2, step = 0.9, 0.999, 0
     for epoch in range(epochs):
         rng.shuffle(order)
-        lr = 0.02 * (0.5 ** (epoch / max(1, epochs / 3)))
+        lr = 0.003 * (0.5 ** (epoch / max(1, epochs / 3)))
         loss = 0.0
         for n in order:
             x, y = rows[n]
-            pre = [b + sum(w * v for w, v in zip(row, x)) for row, b in zip(w1, b1)]
+            pre = [b + sum(w * xv for w, xv in zip(row, x)) for row, b in zip(w1, b1)]
             h = [p if p > 0 else 0.0 for p in pre]
-            z = [b + sum(w * v for w, v in zip(row, h)) for row, b in zip(w2, b2)]
-            m = max(z)
-            e = [math.exp(v - m) for v in z]
+            z = [b + sum(w * hv for w, hv in zip(row, h)) for row, b in zip(w2, b2)]
+            top = max(z)
+            e = [math.exp(zv - top) for zv in z]
             total = sum(e)
-            p = [v / total for v in e]
+            p = [ev / total for ev in e]
             loss -= math.log(max(p[y], 1e-12)) * weight[y]
             dz = [(p[c] - (1.0 if c == y else 0.0)) * weight[y] for c in range(C)]
-            dh = [0.0] * hidden
-            for c in range(C):
-                g = dz[c]
-                row, vrow = w2[c], vw2[c]
-                for j in range(hidden):
-                    dh[j] += g * row[j]
-                    vrow[j] = 0.9 * vrow[j] - lr * (g * h[j] + 1e-4 * row[j])
-                    row[j] += vrow[j]
-                vb2[c] = 0.9 * vb2[c] - lr * g
-                b2[c] += vb2[c]
-            for j in range(hidden):
-                if pre[j] <= 0:
-                    continue
-                g = dh[j]
-                row, vrow = w1[j], vw1[j]
-                for k in range(F):
-                    vrow[k] = 0.9 * vrow[k] - lr * (g * x[k] + 1e-4 * row[k])
-                    row[k] += vrow[k]
-                vb1[j] = 0.9 * vb1[j] - lr * g
-                b1[j] += vb1[j]
-        print(f"  epoch {epoch + 1:2d}/{epochs} loss {loss / len(rows):.4f}", file=sys.stderr)
+            dh = [sum(dz[c] * w2[c][j] for c in range(C)) if pre[j] > 0 else 0.0 for j in range(hidden)]
+            # Gradients in the order of `params`.
+            grads = [[dh[j] * xv + 1e-4 * w for xv, w in zip(x, w1[j])] for j in range(hidden)] + [dh] \
+                + [[dz[c] * hv + 1e-4 * w for hv, w in zip(h, w2[c])] for c in range(C)] + [dz]
+            step += 1
+            c1, c2 = 1 - beta1 ** step, 1 - beta2 ** step
+            for prow, mrow, vrow, grow in zip(params, m, v, grads):
+                for i, g in enumerate(grow):
+                    if g == 0.0 and mrow[i] == 0.0:
+                        continue
+                    mrow[i] = beta1 * mrow[i] + (1 - beta1) * g
+                    vrow[i] = beta2 * vrow[i] + (1 - beta2) * g * g
+                    prow[i] -= lr * (mrow[i] / c1) / (math.sqrt(vrow[i] / c2) + 1e-8)
+        print(f"  start {seed} epoch {epoch + 1:2d}/{epochs} loss {loss / len(rows):.4f}", file=sys.stderr)
     return w1, b1, w2, b2
 
 
@@ -401,8 +407,9 @@ def main():
     ap.add_argument("--quick", action="store_true", help="a small run to check the script (does not write the model)")
     ap.add_argument("--report", default=str(ROOT / "build/shield/tiny-report.json"))
     ap.add_argument("--real", help="a collect.py corpus of labelled real traces to train and measure with")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2), help="starts trained at once")
     args = ap.parse_args()
-    n_train, epochs = (150, 4) if args.quick else (1500, 40)
+    n_train, epochs = (150, 4) if args.quick else (1500, 30)
     train_rows, _ = dataset(11, n_train)
     calib_rows, _ = dataset(12, n_train // 2)
     test_rows, relay_rows = dataset(13, n_train // 2)
@@ -416,8 +423,11 @@ def main():
     # train from several and keep the one that finds the most attacks in the
     # calibration split (it never sees the test split or the unseen families).
     q, chosen = None, None
-    for seed in SEEDS[:1] if args.quick else SEEDS:
-        cand = fit(train_rows, feats, calib_rows, epochs, seed)
+    seeds = SEEDS[:1] if args.quick else SEEDS
+    # The starts are independent: train them side by side (the result is the same either way).
+    with ProcessPoolExecutor(max_workers=max(1, min(len(seeds), args.jobs))) as pool:
+        fits = list(pool.map(fit, *zip(*[(train_rows, feats, calib_rows, epochs, seed) for seed in seeds])))
+    for seed, cand in zip(seeds, fits):
         score = calibration_score(tiny.Model(cand), calib_rows)
         print(f"  start {seed}: calibration score {score} (warn {cand['t_warn']}, contain {cand['t_contain']})", file=sys.stderr)
         if chosen is None or score > chosen[0]:

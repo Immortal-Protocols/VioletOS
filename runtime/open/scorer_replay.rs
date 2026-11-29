@@ -137,6 +137,9 @@ pub struct AppReport {
     pub records: u32,
     /// Local warnings (the scorer said warn or more).
     pub warned: u32,
+    /// Of those, the ones whose score reached the contain level with a
+    /// second sign (scorer.rs `decide`: quarantine or freeze), enforced or not.
+    pub contain_level: u32,
     /// "would-..." and "over-limit" reports: things only reported.
     pub shadow: u32,
     /// Calls refused with EACCES.
@@ -205,6 +208,7 @@ impl Run {
         for local in self.scorer.step(&mut self.policy, &events, self.idle_s, now_ns, &subjects) {
             let a = self.app(local.pid);
             a.warned += 1;
+            a.contain_level += u32::from(local.action >= scorer::QUARANTINE);
             if local.enforced && local.action == scorer::FREEZE {
                 a.frozen = true;
                 a.contained_at_ms.get_or_insert(now_ns / 1_000_000);

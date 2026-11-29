@@ -387,8 +387,9 @@ pub const CORE_HOME: &str = "/apps/home";
 pub const CORE_SETTINGS: &str = "/apps/settings";
 pub const CORE_INSTALLER: &str = "/apps/agent";
 /// Where the installer stages a program before the runtime installs it
-/// (appstore.rs `STAGED`): its own working file, which its role writes.
-pub const STAGED_INSTALL: &str = "/apps/.agent-install";
+/// (`policy::STAGED`, which appstore.rs writes): its own working file, which
+/// its role writes.
+pub use super::policy::STAGED as STAGED_INSTALL;
 
 /// The NAME of /apps/NAME or /apps/NAME/..., if `path` is inside an app's folder.
 fn app_folder(path: &str) -> Option<&str> {

@@ -240,11 +240,15 @@ def test_training_takes_real_runs_and_says_where_windows_came_from():
         # Whole runs per split: of the two benign runs both train (the first two
         # of five); each attack run is one window, its last.
         families = sorted({f for rows in real.values() for f, _, _ in rows})
-        assert families == ["real_qemu_attack", "real_qemu_benign"]
+        assert families == ["real_qemu_attack", "real_qemu_benign", "real_qemu_benign_as_added"]
+        # The same benign run as a user's app: every window carries the new-program flag.
+        added = [w for f, _, w in real["train"] if f == "real_qemu_benign_as_added"]
+        plain = [w for f, _, w in real["train"] if f == "real_qemu_benign"]
+        assert len(added) == len(plain) and all(w.features()[tiny.F_NEW] == 1 for w in added)
         assert len([1 for f, _, _ in real["train"] if f == "real_qemu_attack"]) == 2
         verdicts = {y for f, y, _ in real["train"] if f == "real_qemu_attack"}
         assert verdicts == {train_tiny.V["exfil_or_c2"], train_tiny.V["exploit_or_persistence"]}
-        assert all(y == 0 for f, y, _ in real["train"] if f == "real_qemu_benign")
+        assert all(y == 0 for f, y, _ in real["train"] if f.startswith("real_qemu_benign"))
         assert real["calibration"] == [] and real["test"] == []
         synthetic, _ = train_tiny.dataset(3, 4)
         assert train_tiny.by_source(synthetic) == {"synthetic": len(synthetic)}
@@ -429,7 +433,8 @@ def test_ingest_reads_a_mac_verdict_log_one_boot_per_capture():
         assert collect.is_verdict_log(log) and not collect.is_verdict_log(TRACES / "benign" / "qemu-enforce-home-1.log")
         collect.main(["consent", "--corpus", str(corpus), "--yes"])
         added = collect.ingest(corpus, "handset", "benign", "", [log])
-        assert sorted(r["app"] for r in added)[:2] == ["agent", "home"] and len(added) == 3
+        # mybank gets a random stand-in, so only the two image apps are known by name.
+        assert {"agent", "home"} <= {r["app"] for r in added} and len(added) == 3 and "mybank" not in {r["app"] for r in added}
         assert len({r["capture"] for r in added}) == 2, "one capture per boot"
         text = "".join(f.read_text() for f in corpus.rglob("*.log"))
         for secret in ("mybank", "clinic", "deadbeef", "wttr", "stun", "example"):
@@ -446,6 +451,13 @@ def test_ingest_reads_a_mac_verdict_log_one_boot_per_capture():
         assert collect.check(tmp / "cut") == [] and not list((tmp / "cut").rglob("*.key"))
         assert any("cut_from" in r for r in out) and all(r["records"] >= 0 for r in out)
         assert collect.manifest(tmp / "cut") == out
+
+
+def test_staging_file_matches_the_runtimes():
+    # collect.py STAGED_INSTALL is shield.rs STAGED_INSTALL, which is the wire's STAGED.
+    common = (HERE.parents[1] / "system/sentinel/common.rs").read_text()
+    assert f'pub const STAGED: &str = "{collect.STAGED_INSTALL}";' in common
+    assert "pub use super::policy::STAGED as STAGED_INSTALL;" in (HERE.parents[1] / "runtime/open/shield.rs").read_text()
 
 
 if __name__ == "__main__":
