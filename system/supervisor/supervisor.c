@@ -533,6 +533,62 @@ static void display_engine(volatile unsigned *status) {
   for (unsigned i = 0; i < 20; i++) status[400 + i] = mcucfg[0xa80 / 4 + i];
   for (unsigned i = 0; i < 8; i++) status[420 + i] = larb[0x380 / 4 + i];
 }
+#if VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
+// The M4U confines the display engine's reads (system/supervisor/m4u.rs): a
+// table, in 64 KiB of the supervisor's own memory, that maps only the
+// bootloader's framebuffer (scanout and its second buffer) and the Open
+// Runtime's two surfaces, each page to itself; a zeroed page that a read
+// of any other address gets instead; then larb0's display ports switched to
+// it. Before Display starts, so DISP_OVL0, which Display may write, never
+// reads past them. Words 428-430 of the status page: PT_BASE (0: no table),
+// the protect page, the display ports translated (a mask).
+static void map_shared(seL4_CPtr frame, struct task *t, unsigned va, seL4_CapRights_t rights);
+extern unsigned m4u_build(unsigned *table, unsigned pa, const unsigned *ranges, unsigned n);
+extern unsigned m4u_enable(volatile unsigned *m4u, volatile unsigned *larb, unsigned pt_base, unsigned protect);
+enum { M4U_TABLE_VA = 0x09720000, M4U_PROTECT_VA = 0x09730000 };
+static void clean_to_memory(unsigned long a, unsigned long end) {
+  for (a &= ~63ul; a < end; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+static void display_iommu(volatile unsigned *status) {
+  static const unsigned ranges[] = {0x79450000, 0x00fb0000, 0xc6000000, 720 * 1600 * 4 + 4096,
+                                    0xc6800000, 720 * 1600 * 4 + 4096};
+  seL4_CPtr memory = allocate(ram, seL4_UntypedObject, 16), first = next_slot;
+  if (boot->empty.end - next_slot < 16) stop();
+  check(seL4_Untyped_Retype(memory, seL4_ARM_SmallPageObject, 0, seL4_CapInitThreadCNode, 0, 0, next_slot, 16));
+  next_slot += 16;
+  for (unsigned i = 0; i < 16; i++) map_shared(first + i, &bootstrap, M4U_TABLE_VA + i * PAGE, seL4_AllRights);
+  seL4_CPtr protect = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(protect, &bootstrap, M4U_PROTECT_VA, seL4_AllRights);
+  seL4_ARM_Page_GetAddress_t table = seL4_ARM_Page_GetAddress(first), zero = seL4_ARM_Page_GetAddress(protect);
+  if (table.error || zero.error) return;
+  unsigned pt = m4u_build((unsigned *)M4U_TABLE_VA, (unsigned)table.paddr, ranges, 3);
+  // The M4U walks memory, not the cache.
+  clean_to_memory(M4U_TABLE_VA, M4U_TABLE_VA + 16 * PAGE);
+  clean_to_memory(M4U_PROTECT_VA, M4U_PROTECT_VA + PAGE);
+  status[428] = pt;
+  status[429] = (unsigned)zero.paddr;
+  if (pt) status[430] = m4u_enable((volatile unsigned *)0x09709000, (volatile unsigned *)0x0970b000, pt, (unsigned)zero.paddr);
+}
+// DISP_OVL0's end-of-frame interrupt for Display (services/display/process.rs):
+// GIC 249, level-low in the device tree, so the interrupt polarity
+// controller (sysirq, MCUCFG 0xa80) inverts it for the GIC, as Linux's
+// mtk-sysirq does; bound to Display's notification with its own badge.
+enum { OVL0_SPI = 217, DISPLAY_SLOT_FRAME_IRQ = 8, DISPLAY_FRAME_BADGE = 1u << 25 };
+static void display_frame_irq(void) {
+  if (!display_note) return;
+  volatile unsigned *intpol = (volatile unsigned *)(0x0970c000 + 0xa80) + OVL0_SPI / 32;
+  *intpol |= 1u << (OVL0_SPI % 32);
+  __asm__ volatile("dsb sy" ::: "memory");
+  seL4_CPtr badged = next_slot++, irq = next_slot++;
+  check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged, SEL4_DEPTH, seL4_CapInitThreadCNode, display_note, SEL4_DEPTH,
+                        seL4_AllRights, DISPLAY_FRAME_BADGE));
+  if (!seL4_IRQControl_GetTrigger(seL4_CapIRQControl, OVL0_SPI + 32, 0, seL4_CapInitThreadCNode, irq, SEL4_DEPTH) &&
+      !seL4_IRQHandler_SetNotification(irq, badged))
+    check(seL4_CNode_Copy(procs[DISPLAY].task.caps, DISPLAY_SLOT_FRAME_IRQ, CAP_BITS, seL4_CapInitThreadCNode, irq,
+                          SEL4_DEPTH, seL4_AllRights));
+}
+#endif
 #endif
 static void reset_allocator(void) {
   memset(&bootstrap, 0, sizeof(bootstrap));
@@ -934,18 +990,21 @@ static seL4_CPtr spare_section(void) {
 #endif
 }
 #endif
-// The Open Runtime's screen surface (system/compositor/README.md): it draws
-// there, at the address scanout used to have in it, and Display, which maps
-// it read-only, composes the rows it names into scanout. Display alone maps
-// scanout. 8 MiB of device memory that nothing else maps (QEMU 0x58000000,
-// between the open-app pool's two blocks; the handset 0xc6000000, after the
-// /apps image inside the window the loader found free), of which the frame
-// and its tail words are mapped: three 2 MiB frames on AArch64, five 1 MiB
-// sections on AArch32. Device memory is not cleared: the Open Runtime
-// clears the surface before it shows anything.
-enum { OPEN_SURFACE_VA = 0x08000000, DISPLAY_SURFACE_VA = 0x0a200000,
+// The Open Runtime's two screen surfaces (system/compositor/README.md,
+// runtime/open/flip.rs): it draws a frame into one and hands it over, and
+// Display, which maps both read-only, copies its rows into scanout or shows
+// it as the display engine's hardware layer; the next frame goes into the
+// other. Display alone maps scanout. 8 MiB of device memory each that
+// nothing else maps (QEMU 0x58000000 and 0x58800000, between the open-app
+// pool's two blocks; the handset 0xc6000000 and 0xc6800000, after the /apps
+// image inside the window the loader found free), of which the frame and
+// its tail words are mapped: three 2 MiB frames on AArch64, five 1 MiB
+// sections on AArch32; at 0x08000000 and 0x08800000 in the Open Runtime,
+// 0x0a200000 and 0x0aa00000 in Display. Device memory is not cleared: the
+// Open Runtime clears its first frame before it shows anything.
+enum { OPEN_SURFACE_VA = 0x08000000, DISPLAY_SURFACE_VA = 0x0a200000, SURFACE_STEP = 0x00800000,
        SURFACE_BYTES = 720 * 1600 * 4 + 4096 };
-static void open_surface(unsigned pa) {
+static void open_surface(unsigned pa, unsigned n) {
   struct task *t = &procs[OPEN_RT].task, *d = &procs[DISPLAY].task;
   if (!t->pd || !d->pd) return;
   seL4_CPtr u = device_untyped(pa, 23);
@@ -959,9 +1018,9 @@ static void open_surface(unsigned pa) {
     unsigned copy = next_slot++;
     check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH, seL4_CapInitThreadCNode, frame, SEL4_DEPTH,
                           seL4_AllRights));
-    check(seL4_ARM_Page_Map(frame, t->pd, OPEN_SURFACE_VA + off, seL4_AllRights,
+    check(seL4_ARM_Page_Map(frame, t->pd, OPEN_SURFACE_VA + n * SURFACE_STEP + off, seL4_AllRights,
                             seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
-    check(seL4_ARM_Page_Map(copy, d->pd, DISPLAY_SURFACE_VA + off, seL4_CanRead,
+    check(seL4_ARM_Page_Map(copy, d->pd, DISPLAY_SURFACE_VA + n * SURFACE_STEP + off, seL4_CanRead,
                             seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
   }
 }
@@ -1121,7 +1180,8 @@ static void open_runtime(void) {
   // 128 MiB at 0x50000000 (the block ends at a hole at 0x5f000000) and 256 MiB
   // at 0x60000000, below the framebuffer. The Open Runtime cuts them into pages.
   give_pm(PM_SLOT_POOL, device_untyped(0x50000000, 27));
-  open_surface(0x58000000);
+  open_surface(0x58000000, 0);
+  open_surface(0x58800000, 1);
   give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
 #else
   // The loader leaves "OPEN" at 0x43ffffec after staging the image at
@@ -1160,7 +1220,8 @@ static void open_runtime(void) {
     mapping = t;
     for (unsigned off = 0; off < 0x06000000; off += 0x01000000)
       map_device_rights(0xc0000000 + off, 0x10000000 + off, 24, seL4_CanRead);
-    open_surface(0xc6000000);
+    open_surface(0xc6000000, 0);
+    open_surface(0xc6800000, 1);
     open_setup[0] = 5;
     give_pm(PM_SLOT_POOL, device_untyped(0xd0000000, 28));
     open_setup[0] = 6;
@@ -1722,6 +1783,10 @@ static void wire(void) {
     map_shared(display_status, &procs[USB_DIAG].task, 0x09209000, seL4_CanRead);
     map_shared(display_status, &bootstrap, 0x09710000, seL4_AllRights);
     display_engine((volatile unsigned *)0x09710000);
+#if VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
+    display_iommu((volatile unsigned *)0x09710000);
+    display_frame_irq();
+#endif
   } else {
     // No Display: USB Diagnostics still reads the page (display-status).
     map_shared(create(ram, seL4_ARM_SmallPageObject), &procs[USB_DIAG].task, 0x09209000, seL4_CanRead);

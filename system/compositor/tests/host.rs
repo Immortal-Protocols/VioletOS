@@ -94,7 +94,7 @@ impl Hardware for Fake {
     fn ticks_per_ms(&mut self) -> u32 {
         1000
     }
-    fn open_rows(&mut self, r: Rect) {
+    fn open_rows(&mut self, _buf: usize, r: Rect) {
         self.log.push((true, r.y0, r.y1));
         for y in r.y0..r.y1 {
             let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
@@ -110,10 +110,12 @@ impl Hardware for Fake {
 /// The Open Runtime's surface is `surface` and it names `r` of it.
 fn present(c: &mut Compositor, hw: &mut Fake, client: u32, surface: &[u32], r: Rect) -> Result<Rect, Refusal> {
     hw.open.copy_from_slice(surface);
-    c.present_open(hw, client, r)
+    c.present_open(hw, client, r, 0)
 }
 fn compose(c: &mut Compositor, hw: &mut Fake, surface: &[u32]) {
     hw.open.copy_from_slice(surface);
+    // The client handed this frame over (its surface 0).
+    c.front.get_or_insert(0);
     c.compose_open(hw);
 }
 

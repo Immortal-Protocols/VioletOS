@@ -24,13 +24,13 @@ mod ui;
 use display::{Hardware, CLASSIC_W, PIXELS, TAIL_WORDS};
 use scene::{Rect, W};
 
-/// Scanout (cached), each built-in app's surface, the Open Runtime's surface
-/// (read-only), Touch's interrupt ring (handset, read-only) and the page
-/// shared with Storage for the key block, where the supervisor maps them.
+/// Scanout (cached), each built-in app's surface, the Open Runtime's two
+/// surfaces (read-only), Touch's interrupt ring (handset, read-only) and the
+/// page shared with Storage for the key block, where the supervisor maps them.
 const SCANOUT: usize = 0x0800_0000;
 const SURFACES: usize = 0x0600_0000;
 const SURFACE_STEP: usize = 0x10_0000;
-const OPEN_SURFACE: usize = 0x0a20_0000;
+const OPEN_SURFACE: [usize; 2] = [0x0a20_0000, 0x0aa0_0000];
 const RING: usize = 0x0980_7000;
 const KEY_WINDOW: usize = 0x0981_0000;
 /// Handset: Display's status page, which USB Diagnostics reads
@@ -43,10 +43,11 @@ const LARB0: usize = 0x0982_1000;
 /// The M4U (0x10205000, read-only): the IOMMU on larb0's way to memory,
 /// which the supervisor programs (system/supervisor/m4u.rs).
 const M4U: usize = 0x0982_2000;
-/// Where scanout and the Open Runtime's surface are (supervisor.c).
+/// Where scanout and the Open Runtime's surfaces are (supervisor.c): 8 MiB
+/// each, one after the other.
 const SCANOUT_PA: u32 = 0x7945_0000;
-const OPEN_SURFACE_PA: u32 = 0xc600_0000;
-const OPEN_SURFACE_BYTES: u32 = 720 * 1600 * 4 + 4096;
+const OPEN_SURFACE_PA: [u32; 2] = [0xc600_0000, 0xc680_0000];
+const OPEN_SURFACES_BYTES: u32 = 0x0100_0000;
 /// The status page: "VDS1" (written last), then what `publish` says.
 const STATUS_MAGIC: u32 = 0x3153_4456;
 const PUBLISH_NS: u64 = 100_000_000;
@@ -58,10 +59,18 @@ const SLOT_TOUCH: u32 = 4;
 const SLOT_STORAGE: u32 = 5;
 const SLOT_VSPACE: u32 = 6;
 const SLOT_OPEN_WAKE: u32 = 7;
+/// Handset: the display engine's end-of-frame interrupt (DISP_OVL0's, GIC
+/// 249), for putting a surface on the hardware layer between frames.
+const SLOT_FRAME_IRQ: u32 = 8;
 /// What wakes this thread besides a request, on the notification the
-/// supervisor binds to it: its timekeeper deadline, and Touch's signal that
-/// a report is in the ring (handset).
+/// supervisor binds to it: its timekeeper deadline, Touch's signal that a
+/// report is in the ring, and the end of the display engine's frame (handset).
 const TOUCH_SIGNAL: u32 = 1 << 26;
+const FRAME_SIGNAL: u32 = 1 << 25;
+/// DISP_OVL0's interrupt enable and status: bit 1, a frame completed.
+const OVL_INTEN: usize = 0x004;
+const OVL_INTSTA: usize = 0x008;
+const OVL_FRAME_DONE: u32 = 1 << 1;
 
 extern "C" {
     fn vspace_clean(cap: u32, start: usize, end: usize) -> i32;
@@ -70,6 +79,7 @@ extern "C" {
     fn timekeeper_live() -> u32;
     fn timekeeper_arm_ms(ms: u32);
     fn worker_signal(cap: u32);
+    fn irq_ack(cap: u32) -> i32;
 }
 
 mod font {
@@ -95,6 +105,17 @@ struct Board {
     /// The layers `probe` found left on over the Open Runtime's surface and
     /// turned off (a mask, for the status page).
     reclaimed: u32,
+    /// The end-of-frame interrupt: asked for now; delivered and not yet
+    /// acknowledged (the kernel holds it masked); how many came, and how many
+    /// without a completed frame in OVL0's status.
+    frame_wanted: bool,
+    frame_masked: bool,
+    frame_irqs: u32,
+    frame_strays: u32,
+    /// The M4U's fault registers (FAULT_ST1, FAULT_VA, FAULT_PA, INT_ID)
+    /// before and after `probe` had a transparent pixel read an address
+    /// outside its table, and that address.
+    confined: [u32; 9],
     /// The status page: when it was written last, and how often.
     published_ns: u64,
     sequence: u32,
@@ -121,8 +142,8 @@ impl Board {
         }
         let mut e = planes::Engine::read(&mut |r| ovl(r));
         if cfg!(all(display_overlay, target_arch = "aarch64")) {
-            let (after, writes) = e.reclaim(OPEN_SURFACE_PA, OPEN_SURFACE_BYTES);
-            self.reclaimed = e.left_on(OPEN_SURFACE_PA, OPEN_SURFACE_BYTES);
+            let (after, writes) = e.reclaim(OPEN_SURFACE_PA[0], OPEN_SURFACES_BYTES);
+            self.reclaimed = e.left_on(OPEN_SURFACE_PA[0], OPEN_SURFACES_BYTES);
             for &(reg, value) in writes.iter() {
                 unsafe { ((OVL + reg) as *mut u32).write_volatile(value) };
             }
@@ -132,7 +153,49 @@ impl Board {
             }
             e = after;
             self.engine = e.free_layer(SCANOUT_PA, W, scene::H).map(|n| (e, n));
+            unsafe {
+                // The end-of-frame interrupt only when asked for (want_frame_done).
+                ((OVL + OVL_INTEN) as *mut u32).write_volatile(0);
+                ((OVL + OVL_INTSTA) as *mut u32).write_volatile(0);
+            }
+            if let Some((e, n)) = self.engine {
+                self.probe_confinement(&e, n);
+            }
         }
+    }
+
+    /// Have the free layer read one transparent pixel at PROBE_ADDRESS, the
+    /// first page of the kernel's memory, for two of the panel's frames: with
+    /// the M4U confining the display (supervisor.c display_iommu) that is a
+    /// translation fault and the pixel comes from its zeroed page; without,
+    /// it is read. The M4U's fault registers before and after go on the
+    /// status page.
+    fn probe_confinement(&mut self, e: &planes::Engine, n: usize) {
+        const PROBE_ADDRESS: u32 = 0x4000_0000;
+        let m4u = |r: usize| unsafe { ((M4U + r) as *const u32).read_volatile() };
+        let faults = |c: &mut [u32]| {
+            for (i, r) in [0x134, 0x13c, 0x140, 0x150].into_iter().enumerate() {
+                c[i] = m4u(r);
+            }
+        };
+        let mut c = [0u32; 9];
+        faults(&mut c[..4]);
+        let write = |p: planes::Program| {
+            for &(reg, value) in p.iter() {
+                unsafe { ((OVL + reg) as *mut u32).write_volatile(value) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                core::arch::asm!("dsb sy");
+            }
+        };
+        write(e.probe(n, PROBE_ADDRESS, ovl(planes::ovl::SRC_CON)));
+        let (start, freq) = counter();
+        while counter().0.wrapping_sub(start) < freq / 25 {}
+        write(e.program(n, None, 0, ovl(planes::ovl::SRC_CON)));
+        faults(&mut c[4..8]);
+        c[8] = PROBE_ADDRESS;
+        self.confined = c;
     }
 
     /// The status page for USB Diagnostics, at most every PUBLISH_NS:
@@ -152,6 +215,15 @@ impl Board {
         put(2, cfg!(display_overlay) as u32 | (self.engine.is_some() as u32) << 1 | (self.layer.is_some() as u32) << 2 | n << 8 | self.reclaimed << 16);
         put(3, self.layer.map_or(0, |r| r.y0 << 16 | r.y1));
         put(4, d.comp.layer_frames);
+        // Words 13-15 (after the budget record's eight): flips at the end of a
+        // frame and late ones, the interrupts and the stray ones, the front surface.
+        put(13, d.comp.flips & 0xffff | d.comp.late_flips << 16);
+        put(14, self.frame_irqs & 0xffff | self.frame_strays << 16);
+        put(15, d.comp.front.map_or(0xff, |b| b as u32) | d.comp.pending.map_or(0xff, |(b, _)| b as u32) << 8);
+        // Words 432-440: the confinement probe (`probe_confinement`).
+        for (i, w) in self.confined.iter().enumerate() {
+            put(432 + i, *w);
+        }
         for (i, w) in d.comp.budget.words().iter().enumerate() {
             put(5 + i, *w);
         }
@@ -257,11 +329,12 @@ impl Hardware for Board {
     fn ticks_per_ms(&mut self) -> u32 {
         unsafe { ticks_per_ms }
     }
-    fn open_rows(&mut self, r: Rect) {
+    fn open_rows(&mut self, buf: usize, r: Rect) {
         let n = (r.x1 - r.x0) as usize;
+        let surface = OPEN_SURFACE[buf & 1];
         for y in r.y0..r.y1 {
             let at = (y * W + r.x0) as usize * 4;
-            let (src, dst) = ((OPEN_SURFACE + at) as *const u32, (SCANOUT + at) as *mut u32);
+            let (src, dst) = ((surface + at) as *const u32, (SCANOUT + at) as *mut u32);
             // Both cached, ordinary memory: NEON on AArch32 (blit.rs), and
             // 32 bytes a pass with load/store pairs on AArch64.
             #[cfg(target_arch = "arm")]
@@ -309,13 +382,13 @@ impl Hardware for Board {
     fn has_open_layer(&mut self) -> bool {
         self.engine.is_some()
     }
-    fn open_layer(&mut self, rows: Option<Rect>) -> bool {
+    fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
         let Some((e, n)) = self.engine else { return false };
         // Only a display_overlay build maps DISP_OVL0 writable (supervisor.c).
         if !cfg!(all(moto_board, display_overlay)) {
             return false;
         }
-        for &(reg, value) in e.program(n, rows, OPEN_SURFACE_PA, ovl(planes::ovl::SRC_CON)).iter() {
+        for &(reg, value) in e.program(n, rows, OPEN_SURFACE_PA[buf & 1], ovl(planes::ovl::SRC_CON)).iter() {
             unsafe { ((OVL + reg) as *mut u32).write_volatile(value) };
         }
         #[cfg(target_arch = "aarch64")]
@@ -325,13 +398,14 @@ impl Hardware for Board {
         self.layer = rows;
         true
     }
-    fn clean_open(&mut self, r: Rect) {
-        // The Open Runtime writes its surface cached; the layer reads memory.
-        // Display maps it read-only, which a clean by address needs (EL0, as
+    fn clean_open(&mut self, buf: usize, r: Rect) {
+        // The Open Runtime writes its surfaces cached; the layer reads memory.
+        // Display maps them read-only, which a clean by address needs (EL0, as
         // for scanout in `clean`). Whole rows: one contiguous range.
         #[cfg(target_arch = "aarch64")]
         if cfg!(moto_board) && self.engine.is_some() && r.y0 < r.y1 {
-            let (mut a, end) = (OPEN_SURFACE + (r.y0 * W) as usize * 4, OPEN_SURFACE + (r.y1 * W) as usize * 4);
+            let surface = OPEN_SURFACE[buf & 1];
+            let (mut a, end) = (surface + (r.y0 * W) as usize * 4, surface + (r.y1 * W) as usize * 4);
             unsafe {
                 let ctr: u64;
                 core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
@@ -344,7 +418,55 @@ impl Hardware for Board {
                 core::arch::asm!("dsb sy");
             }
         }
-        let _ = r;
+        let _ = (buf, r);
+    }
+    fn want_frame_done(&mut self, on: bool) {
+        if !cfg!(all(moto_board, display_overlay)) || on == self.frame_wanted {
+            return;
+        }
+        self.frame_wanted = on;
+        let reg = |r: usize| (OVL + r) as *mut u32;
+        unsafe {
+            if on {
+                reg(OVL_INTSTA).write_volatile(0);
+                reg(OVL_INTEN).write_volatile(ovl(OVL_INTEN) | OVL_FRAME_DONE);
+            } else {
+                reg(OVL_INTEN).write_volatile(ovl(OVL_INTEN) & !OVL_FRAME_DONE);
+            }
+        }
+        // Delivered before and held masked by the kernel: the next one may come.
+        if on && self.frame_masked && self.frame_strays < 16 {
+            self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
+        }
+    }
+}
+
+impl Board {
+    /// The end-of-frame interrupt arrived (or a stray one: OVL0 says no frame
+    /// completed, as with the wrong polarity). True: a surface went on the
+    /// layer, and the Open Runtime may draw into the other.
+    fn frame_signal(&mut self, d: &mut server::Display) -> bool {
+        self.frame_masked = true;
+        self.frame_irqs = self.frame_irqs.wrapping_add(1);
+        let status = ovl(OVL_INTSTA);
+        if cfg!(all(moto_board, display_overlay)) {
+            unsafe { ((OVL + OVL_INTSTA) as *mut u32).write_volatile(0) };
+        }
+        let done = status & OVL_FRAME_DONE != 0;
+        if !done {
+            self.frame_strays = self.frame_strays.wrapping_add(1);
+        }
+        let flipped = done && d.comp.frame_done(self, false);
+        // Nothing waits for it (the check at start, `run`): no more.
+        if d.comp.pending.is_none() {
+            self.want_frame_done(false);
+        }
+        // Still waiting (a stray signal): the next end of frame. After many
+        // strays the interrupt stays masked and late flips take over.
+        if self.frame_wanted && self.frame_strays < 16 {
+            self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
+        }
+        flipped
     }
 }
 
@@ -396,8 +518,24 @@ impl server::Board for Board {
 pub fn run() -> ! {
     use server::Board as _;
     let mut d = server::Display::new();
-    let mut board = Board { read: None, engine: None, layer: None, reclaimed: 0, published_ns: 0, sequence: 0 };
+    let mut board = Board {
+        read: None,
+        engine: None,
+        layer: None,
+        reclaimed: 0,
+        frame_wanted: false,
+        frame_masked: true,
+        frame_irqs: 0,
+        frame_strays: 0,
+        confined: [0; 9],
+        published_ns: 0,
+        sequence: 0,
+    };
     board.probe();
+    // The end-of-frame interrupt once, to see it come (the status page's count).
+    if board.engine.is_some() {
+        board.want_frame_done(true);
+    }
     let timer = unsafe { timekeeper_live() } != 0;
     // The deadline asked for last (a later one need not be asked for again:
     // an early pass costs nothing).
@@ -414,11 +552,14 @@ pub fn run() -> ! {
             }
         }
         let (badge, m) = Message::receive(SERVER);
-        if badge & (TIMER_BADGE | TOUCH_SIGNAL) != 0 {
-            // A signal, not a message: nobody waits for a reply. Touch's,
+        if badge & (TIMER_BADGE | TOUCH_SIGNAL | FRAME_SIGNAL) != 0 {
+            // A signal, not a message: nobody waits for a reply. The end of
+            // a frame first: a surface waiting for it goes on the layer, and
+            // the Open Runtime is woken to draw into the other. Touch's,
             // while nothing covers the Open Runtime's rows, is passed on to
             // it (it asks for its touches); otherwise the reports are read here.
-            if badge & TOUCH_SIGNAL != 0 && d.touch_arrived(&mut board) {
+            let flipped = badge & FRAME_SIGNAL != 0 && board.frame_signal(&mut d);
+            if (badge & TOUCH_SIGNAL != 0 && d.touch_arrived(&mut board)) || flipped {
                 unsafe { worker_signal(SLOT_OPEN_WAKE) };
             }
             if badge & TIMER_BADGE != 0 {

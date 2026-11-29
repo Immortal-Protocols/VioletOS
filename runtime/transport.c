@@ -157,6 +157,8 @@ void hold_cpu(unsigned on) {
    slot 12 is its own TCB too (supervisor.c). Nonzero: refused. */
 int set_own_priority(unsigned prio) { return seL4_TCB_SetPriority(SELF_TCB_SLOT, SELF_TCB_SLOT, prio); }
 void worker_signal(unsigned cap) { seL4_Signal(cap); }
+// Display: let an interrupt it was signalled for come again (the kernel masks it until then).
+int irq_ack(unsigned cap) { return seL4_IRQHandler_Ack(cap); }
 // Drop a mapped frame's cached lines in [start, end) after a device wrote it.
 int page_invalidate(unsigned cap, unsigned start, unsigned end) {
   return seL4_ARM_Page_Invalidate_Data(cap, start, end);

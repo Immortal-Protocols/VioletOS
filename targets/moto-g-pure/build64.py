@@ -248,6 +248,8 @@ def build(out, stock_path, probe_stage=None):
     board = {"arch": ARCH, "cpu": "cortex-a53"}
     rust = stack.rust_flags(rustc, board)
     run(rust + ["--crate-type=lib", "--emit=obj", REPO / "system/package-manager/verify.rs", "-o", "package-verify.o"])
+    # The display engine's IOMMU table (supervisor.c display_iommu).
+    run(rust + ["--crate-type=lib", "--emit=obj", REPO / "system/supervisor/m4u.rs", "-o", "m4u.o"])
     if DEVELOPER_KEY_ID in signer.keys:
         (out / "developer-key.h").write_text("static unsigned char developer_key[] = {" +
                                              ",".join(map(str, signer.keys[DEVELOPER_KEY_ID])) + "};\n")
@@ -265,7 +267,7 @@ def build(out, stock_path, probe_stage=None):
                                  ". = ALIGN(4096); writable_start = .; *(.data*) *(.got*) *(.bss*) *(COMMON) image_end = .; } "
                                  "/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }")
     run([ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld", "supervisor-entry.o", "supervisor.o", "strings.o",
-         "board-map.o", "catalog.o", "root-history.a", "package-verify.o", "verify-crypto.o", build_crypto(REPO, out, common)[1],
+         "board-map.o", "catalog.o", "root-history.a", "package-verify.o", "m4u.o", "verify-crypto.o", build_crypto(REPO, out, common)[1],
          "-o", "root.elf"])
     run([objcopy, "-O", "binary", "root.elf", "root.bin"])
     root = (out / "root.bin").read_bytes()

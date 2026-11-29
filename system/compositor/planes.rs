@@ -192,6 +192,33 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// The writes that make layer `n` read one pixel at `address`, fully
+    /// transparent, in the band's corner: a read the panel never shows, to
+    /// see what the M4U does with an address outside its table (a fault,
+    /// recorded in its registers). `program(n, None, ..)` turns it off.
+    pub fn probe(&self, n: usize, address: u32, src_con_now: u32) -> Program {
+        use ovl::*;
+        let mut p = Program::default();
+        if n == 0 || n >= LAYERS {
+            return p;
+        }
+        p.push(addr(n), address);
+        p.push(pitch(n), 4);
+        p.push(src_size(n), 1 << 16 | 1);
+        p.push(offset(n), 0);
+        p.push(clip(n), 0);
+        p.push(srckey(n), self.srckey0);
+        // Alpha blending on with a constant alpha of 0: nothing of it shows.
+        p.push(con(n), self.con0 & !0xff | CON_AEN);
+        p.push(rdma_gmc(n), self.gmc0);
+        p.push(rdma_fifo(n), self.fifo0);
+        p.push(rdma_ctrl(n), self.rdma0);
+        p.push(SRC_CON, src_con_now | 1 << n);
+        p
+    }
+}
+
 /// Register writes: (offset in DISP_OVL0's page, value), in order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Program {
