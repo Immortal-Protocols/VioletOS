@@ -26,7 +26,7 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
     // Polling over HTTP.
     private var polling = false
     private var pollID = ""
-    private var outbox = Data()
+    private var outbox: [Data] = []
     private var sending = false
 
     init?(relay: String, room: Data, role: String, onEvent: @escaping (Event) -> Void) {
@@ -118,25 +118,25 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
 
     private func startPolling(_ gen: Int) {
         pollID = (0..<8).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
-        outbox = Data()
+        outbox = []
         sending = false
-        post(Data(), gen) { [weak self] ok in
+        post(Data(), gen) { [weak self] code in
             guard let self, gen == self.generation else { return }
-            guard ok else { return self.fail("relay unreachable") }
+            guard code == 200 else { return self.fail("relay unreachable (\(code))") }
             self.wait = 1
             self.onEvent(.connected)
             self.poll(gen)
         }
     }
 
-    private func post(_ body: Data, _ gen: Int, _ done: @escaping (Bool) -> Void) {
+    private func post(_ body: Data, _ gen: Int, _ done: @escaping (Int) -> Void) {
         var req = URLRequest(url: http("/v1/send/\(room)?role=\(role)&id=\(pollID)"))
         req.httpMethod = "POST"
         req.httpBody = body
         req.timeoutInterval = 15
         session.dataTask(with: req) { _, resp, _ in
-            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-            DispatchQueue.main.async { done(ok) }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            DispatchQueue.main.async { done(code) }
         }.resume()
     }
 
@@ -169,17 +169,38 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
         }.resume()
     }
 
+    private var postRetries = 0
+
     private func flush() {
         guard polling, !sending, !outbox.isEmpty else { return }
         let gen = generation
-        let body = outbox
-        outbox = Data()
+        let maxBatch = 64 * 1024
+        var body = Data()
+        var take = 0
+        for frame in outbox {
+            if !body.isEmpty && body.count + frame.count > maxBatch { break }
+            body.append(frame)
+            take += 1
+        }
+        let taken = Array(outbox.prefix(take))
+        outbox.removeFirst(take)
         sending = true
-        post(body, gen) { [weak self] ok in
+        post(body, gen) { [weak self] code in
             guard let self, gen == self.generation else { return }
             self.sending = false
-            if !ok { return self.fail("relay refused a message") }
-            self.flush()
+            if (code >= 500 && code != 501) || code == 429 {
+                self.postRetries += 1
+                if self.postRetries <= 30 {
+                    self.outbox.insert(contentsOf: taken, at: 0)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.flush() }
+                    return
+                }
+            }
+            if code != 200 { return self.fail("relay refused a message (\(code), \(body.count) B)") }
+            self.postRetries = 0
+            if !self.outbox.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.flush() }
+            }
         }
     }
 
@@ -202,9 +223,11 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
     func send(_ d: Data) {
         if polling {
             var n = UInt32(d.count).bigEndian
-            outbox.append(2)
-            outbox.append(Data(bytes: &n, count: 4))
-            outbox.append(d)
+            var frame = Data(capacity: 5 + d.count)
+            frame.append(2)
+            frame.append(Data(bytes: &n, count: 4))
+            frame.append(d)
+            outbox.append(frame)
             // Batch what arrives within 30 ms (40 ms microphone chunks, speech).
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in self?.flush() }
             return

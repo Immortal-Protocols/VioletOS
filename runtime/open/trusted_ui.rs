@@ -193,29 +193,35 @@ fn shown(y0: u32, y1: u32) {
 }
 
 /// The band while system UI is up: the accent colour no app can put there,
-/// and still MIC and CAM while an app holds them.
+/// laid out in the left and right ears around the center front camera notch.
 fn band_system(mode: Mode, indicators: u32) {
     rect(0, 0, 720, BAND_H, ACCENT);
-    text(16, 6, "VIOLET SYSTEM", 3, BG);
+    text(40, 26, "VIOLET SYS", 3, BG);
     let what = match mode {
         Mode::Lock => "LOCKED",
         Mode::Entry => "PASSCODE",
         _ => "PERMISSION",
     };
-    text(720 - 16 - what.len() as u32 * 18, 6, what, 3, BG);
+    text(720 - 40 - what.len() as u32 * 18, 26, what, 3, BG);
     if indicators != 0 {
-        rect(282, 2, 144, BAND_H - 4, BG);
+        rect(544, 50, 140, 18, BG);
+        if indicators & 1 != 0 {
+            text(644, 52, "MIC", 2, OK_GREEN);
+        }
+        if indicators & 2 != 0 {
+            text(552, 52, "CAM", 2, ALERT);
+        }
     }
-    lamps(indicators, 290, 362);
+    shown(0, BAND_H);
 }
 
-/// MIC and CAM in the band while an app holds them, then the band is shown.
+/// MIC and CAM in the band's right ear while an app holds them, then show.
 fn lamps(indicators: u32, mic_x: u32, cam_x: u32) {
     if indicators & 1 != 0 {
-        text(mic_x, 6, "MIC", 3, OK_GREEN);
+        text(mic_x, 26, "MIC", 3, OK_GREEN);
     }
     if indicators & 2 != 0 {
-        text(cam_x, 6, "CAM", 3, ALERT);
+        text(cam_x, 26, "CAM", 3, ALERT);
     }
     shown(0, BAND_H);
 }
@@ -437,11 +443,16 @@ impl Runtime {
         let Some(f) = front else { return };
         rect(0, 0, 720, BAND_H, BAND_BG);
         let (title, installed) = self.app_title(f);
-        text(16, 6, &title, 3, INK);
+        // Keep left-ear text inside x = 40..292 so it clears both the rounded
+        // top-left corner and the centered teardrop front-facing camera notch.
+        let left: String = title.chars().take(13).collect();
         if installed {
-            text(16 + (title.len() as u32 + 1) * 18, 9, "INSTALLED", 2, AMBER);
+            text(40, 20, &left, 3, INK);
+            text(40, 48, "INSTALLED", 2, AMBER);
+        } else {
+            text(40, 26, &left, 3, INK);
         }
-        lamps(indicators, 720 - 16 - 3 * 18, 720 - 16 - 7 * 18);
+        lamps(indicators, 720 - 40 - 3 * 18, 720 - 40 - 7 * 18);
     }
 
     fn ui_draw(&mut self, mode: Mode) {

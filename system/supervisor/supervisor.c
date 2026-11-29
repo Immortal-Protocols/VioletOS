@@ -83,11 +83,7 @@ enum { OPEN_WINDOW = 0x80000, SERVICE_WINDOW = 0x80000 };
 // page an app has mapped (runtime/open/sys.rs CNODE_BITS, which must agree):
 // 2^18 for the emulator's 384 MiB pool (a 4 MiB table), 2^17 for the
 // handset's 256 MiB (2 MiB).
-#ifdef VIOLET_QEMU
 enum { OPEN_BITS = 18 };
-#else
-enum { OPEN_BITS = 17 };
-#endif
 enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 16,
        OPEN_SLOT_RUNTIME = 2, OPEN_SLOT_CNODE = 3, OPEN_SLOT_PD = 4, OPEN_SLOT_ASID = 5,
        OPEN_SLOT_KERNEL = 6, OPEN_SLOT_AUTHORITY = 7, OPEN_SLOT_TIMER = 10, OPEN_SLOT_WAKE = 11,
@@ -942,7 +938,11 @@ static void open_runtime(void) {
     for (unsigned off = 0; off < 0x06000000; off += 0x01000000)
       map_device_rights(0xc0000000 + off, 0x10000000 + off, 24, seL4_CanRead);
     open_setup[0] = 5;
-    give_open(OPEN_SLOT_POOL, device_untyped(0xd0000000, 28));
+    // 128 MiB at 0xc8000000 (above the 96 MiB image at 0xc0000000-0xc5ffffff)
+    // plus 256 MiB at 0xd0000000 = 384 MiB total, all within the loader's
+    // verified reservation-free 0xc0000000-0xdfffffff span.
+    give_open(OPEN_SLOT_POOL, device_untyped(0xc8000000, 27));
+    give_open(OPEN_SLOT_POOL + 1, device_untyped(0xd0000000, 28));
     open_setup[0] = 6;
   }
   // Open apps' sockets ("NET2", runtime/open/net.rs): a control page, 32 slot

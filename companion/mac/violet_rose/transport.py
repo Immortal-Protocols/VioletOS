@@ -29,6 +29,8 @@ FRAME = 512  # 32 ms at 16 kHz, the listener's frame
 
 
 class PhoneTransport:
+    name = "VioletOS phone"
+
     def __init__(self) -> None:
         self.on_mic: Callable[[np.ndarray], None] | None = None
         self.on_client: Callable[[dict], None] | None = None

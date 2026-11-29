@@ -498,7 +498,10 @@ impl Agent {
         let t = v["t"].as_str().unwrap_or("");
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         match t {
-            "locomo_available" => self.locomo.set_available(v["enabled"].as_bool().unwrap_or(true)),
+            "locomo_available" => {
+                self.locomo.set_available(v["enabled"].as_bool().unwrap_or(true));
+                self.locomo.set_endpoint(&v);
+            }
             "locomo_library" => self.locomo.library(&v),
             "locomo_control_status" => {
                 if let Some(message) = v["message"].as_str() { self.locomo.status(message); }
@@ -506,6 +509,7 @@ impl Agent {
             "locomo_status" | "locomo_track" | "locomo_end" => self.locomo.record(&v),
             "hello" => {
                 self.locomo.set_available(v["locomo"] == true);
+                self.locomo.set_endpoint(&v);
                 if let Some(request) = self.locomo.resume() {
                     self.send_json(request);
                 }

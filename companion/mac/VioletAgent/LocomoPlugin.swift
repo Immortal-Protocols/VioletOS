@@ -1,6 +1,8 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
+import Network
 import Security
 
 /// Adapter for the signed 0.1.14 Mac release. Locomo owns its models, settings and library.
@@ -8,7 +10,9 @@ enum LocomoPlugin {
     static let maxBytes = 4 * 1024 * 1024
     private static let bundleID = "com.locomomusic.mac"
     static var encoder: String? {
-        ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Violet Agent/ffmpeg").path
+        return [support, "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
             .first(where: FileManager.default.isExecutableFile(atPath:))
     }
 
@@ -269,23 +273,89 @@ enum LocomoPlugin {
         let favorite: Bool
     }
 
+    struct FullTrack: Codable {
+        let id: String
+        let title: String
+        let station: String
+        let duration_ms: Int
+        let favorite: Bool
+        let played: Bool
+        let remake: Bool
+        let created_at: Int64
+    }
+
     private struct Row: Decodable {
         let id: String
         let title: String?
         let category_key: String?
         let duration: Double
         let is_favorite: Int
+        let is_played: Int?
+        let remake_source_track_id: String?
+        let created_at: Int64?
+
+        var stationName: String {
+            let slug = category_key?.split(separator: "/").last.map(String.init) ?? ""
+            return stations.first {
+                $0.lowercased().replacingOccurrences(of: " ", with: "-") == slug
+            } ?? "Locomo Music"
+        }
 
         var entry: LibraryEntry? {
             guard let uuid = UUID(uuidString: id), duration.isFinite, duration > 0, duration <= 600 else { return nil }
-            let slug = category_key?.split(separator: "/").last.map(String.init) ?? ""
-            let station = stations.first {
-                $0.lowercased().replacingOccurrences(of: " ", with: "-") == slug
-            } ?? "Locomo Music"
             return LibraryEntry(id: uuid.uuidString.lowercased(),
-                title: String((title ?? "Untitled song").prefix(100)), station: station,
+                title: String((title ?? "Untitled song").prefix(100)), station: stationName,
                 duration_ms: max(1, Int(duration * 1000)), favorite: is_favorite != 0)
         }
+
+        var full: FullTrack? {
+            guard let uuid = UUID(uuidString: id), duration.isFinite, duration > 0, duration <= 600 else { return nil }
+            return FullTrack(
+                id: uuid.uuidString.lowercased(),
+                title: String((title ?? "Untitled song").prefix(100)),
+                station: stationName,
+                duration_ms: max(1, Int(duration * 1000)),
+                favorite: is_favorite != 0,
+                played: (is_played ?? 0) != 0,
+                remake: !(remake_source_track_id ?? "").isEmpty,
+                created_at: created_at ?? 0
+            )
+        }
+    }
+
+    static func allTracks() throws -> [FullTrack] {
+        let result = try rows("WHERE duration > 0 AND duration <= 600 ORDER BY created_at DESC, id")
+        return result.compactMap(\.full)
+    }
+
+    static func toggleFavorite(_ id: UUID) throws -> Bool {
+        let db = library.appendingPathComponent("music.sqlite")
+        let key = literal(id.uuidString.lowercased())
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        child.arguments = ["-cmd", ".timeout 1500", db.path,
+                           "UPDATE generation SET is_favorite = CASE WHEN is_favorite != 0 THEN 0 ELSE 1 END WHERE lower(id) = \(key); SELECT is_favorite FROM generation WHERE lower(id) = \(key) LIMIT 1;"]
+        let pipe = Pipe()
+        child.standardOutput = pipe
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        child.waitUntilExit()
+        guard child.terminationStatus == 0 else { throw Failure.library }
+        return out == "1"
+    }
+
+    static func markPlayed(_ id: UUID) {
+        let db = library.appendingPathComponent("music.sqlite")
+        let key = literal(id.uuidString.lowercased())
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        child.arguments = ["-cmd", ".timeout 1000", db.path,
+                           "UPDATE generation SET is_played = 1 WHERE lower(id) = \(key);"]
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        try? child.run()
+        child.waitUntilExit()
     }
 
     static func browse(query: String, page: Int, favorites: Bool) throws -> ([LibraryEntry], Bool) {
@@ -303,6 +373,25 @@ enum LocomoPlugin {
         return song
     }
 
+    static func cachedMp3(_ id: UUID, bitrate: String = "96k") throws -> Data {
+        let key = id.uuidString.lowercased()
+        let source = library.appendingPathComponent("generations").appendingPathComponent(key + ".m4a")
+        guard FileManager.default.fileExists(atPath: source.path) else { throw Failure.library }
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("VioletAgent-Locomo", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let cached = cacheDir.appendingPathComponent("\(key)-\(bitrate).mp3")
+        if let data = try? Data(contentsOf: cached), !data.isEmpty {
+            return data
+        }
+        let data = try encode(source, bitrate: bitrate)
+        let tmp = cacheDir.appendingPathComponent("\(key)-\(bitrate).tmp")
+        if (try? data.write(to: tmp, options: .atomic)) != nil {
+            _ = try? FileManager.default.replaceItemAt(cached, withItemAt: tmp)
+        }
+        return data
+    }
+
     private static func literal(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "''").replacingOccurrences(of: "\0", with: "") + "'"
     }
@@ -312,7 +401,7 @@ enum LocomoPlugin {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
         child.arguments = ["-readonly", "-json", "-cmd", ".timeout 750", db.path,
-                           "SELECT id, title, category_key, duration, is_favorite FROM generation " + clause]
+                           "SELECT id, title, category_key, duration, is_favorite, is_played, remake_source_track_id, created_at FROM generation " + clause]
         let pipe = Pipe()
         child.standardOutput = pipe
         child.standardError = FileHandle.nullDevice
@@ -324,25 +413,306 @@ enum LocomoPlugin {
     }
 
     private static func audio(_ row: Row) throws -> Song? {
-        guard let entry = row.entry else { return nil }
-        let source = library.appendingPathComponent("generations").appendingPathComponent(entry.id + ".m4a")
-        guard FileManager.default.fileExists(atPath: source.path) else { return nil }
-        return Song(title: entry.title, durationMs: entry.duration_ms, audio: try encode(source), station: entry.station)
+        guard let entry = row.entry, let uuid = UUID(uuidString: entry.id) else { return nil }
+        return Song(title: entry.title, durationMs: entry.duration_ms, audio: try cachedMp3(uuid, bitrate: "48k"), station: entry.station)
     }
 
-    private static func encode(_ source: URL) throws -> Data {
+    private static func encode(_ source: URL, bitrate: String = "48k") throws -> Data {
         guard let ffmpeg = encoder else { throw Failure.encoder }
         let child = Process()
         child.executableURL = URL(fileURLWithPath: ffmpeg)
+        let limit = bitrate == "48k" ? maxBytes : 12 * 1024 * 1024
         child.arguments = ["-v", "error", "-nostdin", "-i", source.path, "-map", "0:a:0",
-                           "-t", "600", "-codec:a", "libmp3lame", "-b:a", "48k", "-f", "mp3", "-fs", String(maxBytes), "pipe:1"]
+                           "-t", "600", "-codec:a", "libmp3lame", "-b:a", bitrate, "-f", "mp3", "-fs", String(limit), "pipe:1"]
         let pipe = Pipe()
         child.standardOutput = pipe
         child.standardError = FileHandle.nullDevice
         try child.run()
         let audio = pipe.fileHandleForReading.readDataToEndOfFile()
         child.waitUntilExit()
-        guard child.terminationStatus == 0, !audio.isEmpty, audio.count < maxBytes else { throw Failure.encoder }
+        guard child.terminationStatus == 0, !audio.isEmpty, audio.count < limit else { throw Failure.encoder }
         return audio
+    }
+}
+
+/// Fast local LAN HTTP server so the VioletOS Locomo Music app can sync the full
+/// library in milliseconds and stream/cache MP3s at Wi-Fi speed.
+final class LocomoServer {
+    static let shared = LocomoServer()
+    let token: String = {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Violet Agent", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("locomo-token")
+        if let existing = try? String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           existing.count >= 16 {
+            return existing
+        }
+        let fresh = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+        try? fresh.write(to: file, atomically: true, encoding: .utf8)
+        return fresh
+    }()
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "com.immortal.violet.locomo-http", qos: .userInitiated)
+    private(set) var port: UInt16 = 0
+    private var logFn: ((String) -> Void)?
+    private var statusMessage = "Ready — Mac Locomo Music connected."
+    private var generating = false
+
+    var urls: [String] {
+        guard port > 0 else { return [] }
+        return Self.lanIPs().map { "http://\($0):\(port)" }
+    }
+
+    func start(log: @escaping (String) -> Void) {
+        self.logFn = log
+        if listener != nil { return }
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: 19470)!)
+            l.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                if case .ready = state, let p = l.port?.rawValue {
+                    self.port = p
+                    log("locomo-http: listening on \(self.urls.joined(separator: ", "))")
+                } else if case .failed(let e) = state {
+                    log("locomo-http: failed: \(e)")
+                }
+            }
+            l.newConnectionHandler = { [weak self] conn in
+                self?.handle(conn)
+            }
+            l.start(queue: queue)
+            listener = l
+            port = 19470
+        } catch {
+            log("locomo-http: could not start: \(error)")
+        }
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, _, error in
+            guard let self, let data, !data.isEmpty, error == nil else {
+                conn.cancel()
+                return
+            }
+            let reqStr = String(decoding: data, as: UTF8.self)
+            let lines = reqStr.split(separator: "\r\n", omittingEmptySubsequences: false)
+            guard let first = lines.first else { conn.cancel(); return }
+            let parts = first.split(separator: " ")
+            guard parts.count >= 2 else { conn.cancel(); return }
+            let method = String(parts[0])
+            let fullPath = String(parts[1])
+            let pathParts = fullPath.split(separator: "?", maxSplits: 1)
+            let path = String(pathParts[0])
+            let query = pathParts.count > 1 ? String(pathParts[1]) : ""
+
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if line.isEmpty { break }
+                if let idx = line.firstIndex(of: ":") {
+                    let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                    let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                    headers[k] = v
+                }
+            }
+
+            let authOk = headers["authorization"] == "Bearer \(self.token)"
+                || query.contains("token=\(self.token)")
+            guard authOk else {
+                self.reply(conn, status: "401 Unauthorized", contentType: "application/json", body: Data(#"{"error":"unauthorized"}"#.utf8))
+                return
+            }
+
+            let bodyData: Data
+            if let sep = data.range(of: Data("\r\n\r\n".utf8)) {
+                bodyData = Data(data[sep.upperBound...])
+            } else {
+                bodyData = Data()
+            }
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                self.dispatch(conn, method: method, path: path, query: query, range: headers["range"], bodyData: bodyData)
+            }
+        }
+    }
+
+    private func parseQuery(_ query: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for pair in query.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 {
+                let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+                let v = String(kv[1]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(kv[1])
+                out[k] = v
+            }
+        }
+        return out
+    }
+
+    private func dispatch(_ conn: NWConnection, method: String, path: String, query: String, range: String?, bodyData: Data) {
+        if method == "GET" && path == "/v1/ping" {
+            reply(conn, status: "200 OK", contentType: "application/json", body: Data(#"{"ok":true}"#.utf8))
+            return
+        }
+        if method == "GET" && path == "/v1/status" {
+            let obj: [String: Any] = ["status": statusMessage, "generating": generating]
+            let body = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+            reply(conn, status: "200 OK", contentType: "application/json", body: body)
+            return
+        }
+        if (method == "POST" || method == "GET") && path == "/v1/generate" {
+            var req = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            if req.isEmpty {
+                let q = parseQuery(query)
+                if let st = q["station"] { req["station"] = st }
+                if let l = q["length"].flatMap(Int.init) { req["length"] = l }
+                if let c = q["count"].flatMap(Int.init) { req["count"] = c }
+                if let o = q["overnight"] { req["overnight"] = (o == "1" || o == "true") }
+            }
+            guard let opts = LocomoPlugin.Options(req) else {
+                reply(conn, status: "400 Bad Request", contentType: "application/json", body: Data(#"{"error":"invalid options"}"#.utf8))
+                return
+            }
+            let app = [LocomoSetup.installedApp, URL(fileURLWithPath: "/Applications/Locomo Music.app")]
+                .first(where: { FileManager.default.fileExists(atPath: $0.path) })
+            guard let app else {
+                reply(conn, status: "500 Internal Server Error", contentType: "application/json", body: Data(#"{"error":"Locomo Music app not found"}"#.utf8))
+                return
+            }
+            if generating {
+                reply(conn, status: "200 OK", contentType: "application/json", body: Data(#"{"ok":true,"status":"Already generating on Mac…"}"#.utf8))
+                return
+            }
+            generating = true
+            statusMessage = "Starting \(opts.station) on Mac…"
+            Task { @MainActor in
+                defer { self.generating = false }
+                do {
+                    if let song = try await LocomoPlugin.run(app: app, options: opts, status: { msg in
+                        self.statusMessage = msg
+                    }) {
+                        self.statusMessage = "Finished \(song.title)!"
+                    }
+                } catch {
+                    self.statusMessage = error.localizedDescription
+                }
+            }
+            reply(conn, status: "200 OK", contentType: "application/json", body: Data(#"{"ok":true}"#.utf8))
+            return
+        }
+        if (method == "POST" || method == "GET") && path == "/v1/control" {
+            let req = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            let q = parseQuery(query)
+            let action = (req["control"] as? String) ?? q["action"] ?? "stop"
+            let app = [LocomoSetup.installedApp, URL(fileURLWithPath: "/Applications/Locomo Music.app")]
+                .first(where: { FileManager.default.fileExists(atPath: $0.path) })
+            if let app {
+                Task { @MainActor in
+                    let msg = (try? await LocomoPlugin.control(app: app, action: action)) ?? "Stopped."
+                    self.statusMessage = msg
+                    self.generating = false
+                }
+            }
+            reply(conn, status: "200 OK", contentType: "application/json", body: Data(#"{"ok":true}"#.utf8))
+            return
+        }
+        if method == "GET" && path == "/v1/library" {
+            do {
+                let tracks = try LocomoPlugin.allTracks()
+                let data = try JSONEncoder().encode(tracks)
+                reply(conn, status: "200 OK", contentType: "application/json", body: data)
+            } catch {
+                reply(conn, status: "500 Internal Server Error", contentType: "application/json", body: Data(#"{"error":"library"}"#.utf8))
+            }
+            return
+        }
+        if method == "GET" && path.hasPrefix("/v1/audio/") {
+            let raw = String(path.dropFirst("/v1/audio/".count)).replacingOccurrences(of: ".mp3", with: "")
+            guard let uuid = UUID(uuidString: raw) else {
+                reply(conn, status: "400 Bad Request", contentType: "text/plain", body: Data("bad id".utf8))
+                return
+            }
+            do {
+                let mp3 = try LocomoPlugin.cachedMp3(uuid, bitrate: "24k")
+                if let range, range.hasPrefix("bytes=") {
+                    let spec = range.dropFirst(6).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+                    let start = Int(spec[0]) ?? 0
+                    let end = spec.count > 1 && !spec[1].isEmpty ? min(mp3.count - 1, Int(spec[1]) ?? (mp3.count - 1)) : mp3.count - 1
+                    if start >= 0 && start <= end && start < mp3.count {
+                        let slice = mp3[start...end]
+                        reply(conn, status: "206 Partial Content", contentType: "audio/mpeg",
+                              extraHeaders: ["Content-Range": "bytes \(start)-\(end)/\(mp3.count)", "Accept-Ranges": "bytes"],
+                              body: Data(slice))
+                        return
+                    }
+                }
+                reply(conn, status: "200 OK", contentType: "audio/mpeg",
+                      extraHeaders: ["Accept-Ranges": "bytes"], body: mp3)
+            } catch {
+                reply(conn, status: "404 Not Found", contentType: "text/plain", body: Data("not found".utf8))
+            }
+            return
+        }
+        if (method == "POST" || method == "GET") && path.hasPrefix("/v1/favorite/") {
+            let raw = String(path.dropFirst("/v1/favorite/".count))
+            guard let uuid = UUID(uuidString: raw) else {
+                reply(conn, status: "400 Bad Request", contentType: "application/json", body: Data(#"{"error":"bad id"}"#.utf8))
+                return
+            }
+            do {
+                let fav = try LocomoPlugin.toggleFavorite(uuid)
+                let body = Data("{\"id\":\"\(uuid.uuidString.lowercased())\",\"favorite\":\(fav ? "true" : "false")}".utf8)
+                reply(conn, status: "200 OK", contentType: "application/json", body: body)
+            } catch {
+                reply(conn, status: "500 Internal Server Error", contentType: "application/json", body: Data(#"{"error":"db"}"#.utf8))
+            }
+            return
+        }
+        if (method == "POST" || method == "GET") && path.hasPrefix("/v1/played/") {
+            let raw = String(path.dropFirst("/v1/played/".count))
+            if let uuid = UUID(uuidString: raw) {
+                LocomoPlugin.markPlayed(uuid)
+            }
+            reply(conn, status: "200 OK", contentType: "application/json", body: Data(#"{"ok":true}"#.utf8))
+            return
+        }
+        reply(conn, status: "404 Not Found", contentType: "text/plain", body: Data("not found".utf8))
+    }
+
+    private func reply(_ conn: NWConnection, status: String, contentType: String, extraHeaders: [String: String] = [:], body: Data) {
+        var head = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n"
+        for (k, v) in extraHeaders { head += "\(k): \(v)\r\n" }
+        head += "\r\n"
+        var out = Data(head.utf8)
+        out.append(body)
+        conn.send(content: out, isComplete: true, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+
+    private static func lanIPs() -> [String] {
+        var result: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return result }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let flags = Int32(cur.pointee.ifa_flags)
+            if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0,
+               let addr = cur.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if ip.hasPrefix("192.168.") || ip.hasPrefix("10.") || ip.hasPrefix("172.") {
+                        if !result.contains(ip) { result.append(ip) }
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return result
     }
 }

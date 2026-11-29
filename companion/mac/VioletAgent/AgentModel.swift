@@ -154,8 +154,9 @@ final class AgentModel: ObservableObject {
         if let i = args.firstIndex(of: "--locomo-app"), i + 1 < args.count {
             enableLocomo(URL(fileURLWithPath: args[i + 1]))
         } else if FileManager.default.fileExists(atPath: locomoRegistration.path),
-                  FileManager.default.fileExists(atPath: LocomoSetup.installedApp.path) {
-            enableLocomo(LocomoSetup.installedApp)
+                  let app = [LocomoSetup.installedApp, URL(fileURLWithPath: "/Applications/Locomo Music.app")]
+                      .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            enableLocomo(app)
         }
         if args.contains("--no-speech") {
             speechState = "No agent (--no-speech)"
@@ -472,14 +473,28 @@ final class AgentModel: ObservableObject {
             }
             rose.phone(online: up)
             if up {
-                link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac",
-                           "agent_name": agentName, "shield": true, "locomo": locomoApp != nil])
+                var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
+                                            "agent_name": agentName, "shield": true, "locomo": locomoApp != nil]
+                if locomoApp != nil {
+                    hello["locomo_lan"] = LocomoServer.shared.urls
+                    hello["locomo_token"] = LocomoServer.shared.token
+                }
+                link.send(hello)
                 sayPending()
                 if CommandLine.arguments.contains("--unpair-remote") {
                     log("unpairing (--unpair-remote)")
                     unpair()
                 }
-                installPending(waited: 0)
+                if let ui = CommandLine.arguments.firstIndex(of: "--uninstall"), ui + 1 < CommandLine.arguments.count {
+                    let target = CommandLine.arguments[ui + 1]
+                    log("uninstalling \(target) (--uninstall)")
+                    link.send(["t": "uninstall", "name": target])
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                        self?.installPending(waited: 0)
+                    }
+                } else {
+                    installPending(waited: 0)
+                }
             }
         case .note(let s):
             log(s)
@@ -552,9 +567,16 @@ final class AgentModel: ObservableObject {
             try LocomoPlugin.verify(url)
             locomoApp = url
             locomoStatus = "Cool Jazz is ready to request from Locomo Music on the paired device."
-            link.send(["t": "locomo_available", "enabled": true])
+            LocomoServer.shared.start { [weak self] msg in
+                DispatchQueue.main.async { self?.log(msg) }
+            }
+            log("locomo: enabled \(url.path) (encoder: \(LocomoPlugin.encoder ?? "missing"))")
+            link.send(["t": "locomo_available", "enabled": true,
+                       "locomo_lan": LocomoServer.shared.urls,
+                       "locomo_token": LocomoServer.shared.token])
         } catch {
             locomoStatus = error.localizedDescription
+            log("locomo: failed to enable \(url.path): \(error.localizedDescription)")
         }
     }
 
@@ -615,8 +637,13 @@ final class AgentModel: ObservableObject {
     }
 
     private func receiveLocomoBrowse(_ message: [String: Any]) {
-        guard let request = message["request"] as? UInt32, let phone else { return }
+        guard let reqNum = message["request"] as? NSNumber, let phone else {
+            log("locomo: browse dropped (request=\(String(describing: message["request"])), phone=\(phone != nil))")
+            return
+        }
+        let request = reqNum.uint32Value
         guard let app = locomoApp else {
+            log("locomo: browse #\(request) rejected (locomoApp is nil)")
             link.send(["t": "locomo_library", "request": request, "tracks": [], "more": false,
                        "error": "Enable Locomo Music on the Mac."])
             return
@@ -624,6 +651,7 @@ final class AgentModel: ObservableObject {
         let query = message["query"] as? String ?? ""
         let page = message["page"] as? Int ?? 0
         let favorites = message["favorites"] as? Bool == true
+        log("locomo: browse #\(request) query='\(query)' page=\(page) favorites=\(favorites)")
         Task { @MainActor in
             do {
                 let (entries, more) = try await Task.detached(priority: .utility) {
@@ -633,8 +661,10 @@ final class AgentModel: ObservableObject {
                 let bytes = try JSONEncoder().encode(entries)
                 let tracks = try JSONSerialization.jsonObject(with: bytes)
                 guard self.phone?.key == phone.key, self.locomoApp == app else { return }
+                log("locomo: browse #\(request) replying with \(entries.count) tracks (more=\(more))")
                 link.send(["t": "locomo_library", "request": request, "tracks": tracks, "more": more])
             } catch {
+                log("locomo: browse #\(request) error: \(error.localizedDescription)")
                 guard self.phone?.key == phone.key else { return }
                 link.send(["t": "locomo_library", "request": request, "tracks": [], "more": false,
                            "error": error.localizedDescription])
@@ -683,6 +713,10 @@ final class AgentModel: ObservableObject {
             receiveLocomoBrowse(o)
         case "locomo_make":
             receiveLocomo(o)
+        case "locomo_favorite":
+            if let raw = o["id"] as? String, let uuid = UUID(uuidString: raw) {
+                Task.detached(priority: .utility) { _ = try? LocomoPlugin.toggleFavorite(uuid) }
+            }
         case "stop":
             log("tapped to interrupt")
             rose.interrupt()

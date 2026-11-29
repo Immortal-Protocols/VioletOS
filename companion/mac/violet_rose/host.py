@@ -117,6 +117,11 @@ def main() -> int:
     import rose.bus
     import rose.codex_conductor
     from rose import app as rose_app
+    if os.environ.get("VIOLET_BRO_SPEECH"):
+        from rose import speaker as speaker_module
+        from violet_rose.bro_voice import BroSpeaker
+
+        speaker_module.Speaker = BroSpeaker
 
     # Rose's conductor reports a failure in its event loop as a bare "Codex event handling failed": put each
     # distinct cause in rose.log (the emit runs inside the except block, so the exception is at hand).

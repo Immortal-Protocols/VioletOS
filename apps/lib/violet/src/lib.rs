@@ -36,8 +36,8 @@ pub const CITIES: [&str; 20] = [
     "Berlin", "Tokyo", "Sydney", "Mumbai", "Cairo",
 ];
 
-/// Where every app draws its "‹ Home" button.
-pub const HOME_BOX: Rect = Rect::new(28, 34, 188, 92);
+/// Where every app draws its "‹ Home" button (below the 72 px notch bar).
+pub const HOME_BOX: Rect = Rect::new(28, 84, 188, 142);
 
 /// A raised button with a centred label.
 pub fn button(c: &mut Canvas, face: &Face, r: Rect, label: &str, bg: Color, ink: Color) {
@@ -49,5 +49,5 @@ pub fn button(c: &mut Canvas, face: &Face, r: Rect, label: &str, bg: Color, ink:
 /// The "‹ Home" button and a title.
 pub fn header(c: &mut Canvas, fonts: &Fonts, title: &str) {
     button(c, &fonts.medium(24.0), HOME_BOX, "‹ Home", colors::PANEL, colors::INK);
-    fonts.regular(48.0).draw(c, title, 40, 180, colors::INK);
+    fonts.regular(48.0).draw(c, title, 40, 214, colors::INK);
 }

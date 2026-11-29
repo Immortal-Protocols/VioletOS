@@ -19,17 +19,17 @@ pub const MIB_PAGES: usize = (1 << 20) / PAGE;
 /// (supervisor.c OPEN_BITS; the two must agree) and the sizes, as bit
 /// counts, of the pool untypeds the supervisor places at SLOT_POOL onwards
 /// (384 MiB and 256 MiB).
-pub const BOARD_CNODE_BITS: [u32; 2] = [18, 17];
-pub const BOARD_POOL_BITS: [&[u32]; 2] = [&[27, 28], &[28]];
+pub const BOARD_CNODE_BITS: [u32; 2] = [18, 18];
+pub const BOARD_POOL_BITS: [&[u32]; 2] = [&[27, 28], &[27, 28]];
 const BOARD: usize = cfg!(moto_board) as usize;
 pub const CNODE_BITS: u32 = BOARD_CNODE_BITS[BOARD];
 pub const SLOTS: u32 = 1 << CNODE_BITS;
 pub const POOL_BITS: &[u32] = BOARD_POOL_BITS[BOARD];
 /// First slot handed out dynamically.
 pub const SLOT_DYNAMIC: u32 = 64;
-/// The runtime's heap: the first pool pages (48 MiB: the runtime, pushed
+/// The runtime's heap: the first pool pages (64 MiB: the runtime, pushed
 /// apps and file data). Never mapped into an app.
-pub const HEAP_PAGES: usize = 48 * MIB_PAGES;
+pub const HEAP_PAGES: usize = 64 * MIB_PAGES;
 /// Slots kept for kernel objects (the apps' page tables, threads and
 /// scheduling contexts, saved replies, the pool's own page tables). The
 /// apps' are bounded by their kernel memory and thread limits, not by this

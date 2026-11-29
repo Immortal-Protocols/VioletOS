@@ -649,6 +649,17 @@ fn i2c_r(reg: usize) -> u32 {
 }
 /// One transaction: write `out`, then (with a repeated start) read `input.len()` bytes.
 fn i2c_transfer(out: &[u8], input: &mut [u8]) -> bool {
+    for attempt in 0..3 {
+        if i2c_transfer_once(out, input) {
+            return true;
+        }
+        if attempt < 2 {
+            unsafe { delay_ms(2) };
+        }
+    }
+    false
+}
+fn i2c_transfer_once(out: &[u8], input: &mut [u8]) -> bool {
     let read = !input.is_empty();
     i2c_w(I2C_DEBUGCTRL, 0x28);
     i2c_w(I2C_CLOCK_DIV, 0x0404); // clock-div 5 from the device tree
@@ -736,7 +747,8 @@ fn amp_init() -> bool {
     unsafe { delay_ms(5) };
     ok &= amp_w(0x06, 0x0000)
         && amp_w(0x0b, AMP_KEY)
-        && amp_w(0xc0, 0x29c0)
+        // Motorola fs1603s.fsm preset BSTCTRL (0x3aae: higher boost voltage & current limit)
+        && amp_w(0xc0, 0x3aae)
         && amp_w(0xc4, 0x000f)
         && amp_w(0xae, 0x0210)
         && amp_w(0xb9, 0xffff)
@@ -895,7 +907,7 @@ static mut CLOCKS: bool = false;
 static mut I2C_ON: bool = false;
 static mut JACK_OK: bool = false;
 static mut AMP_OK: bool = false;
-static mut AMP_VOLUME: u16 = 0xe0; // About -12 dB: no preset means no speaker protection.
+static mut AMP_VOLUME: u16 = 0xff; // Full 0 dB digital gain for handset speaker.
 static mut AMP_DSP: u16 = 0x0092;
 static mut LAST: (u32, bool, bool) = (0, false, false);
 /// The output now running: 0 none, 1 speaker, 2 headphones.
@@ -950,6 +962,10 @@ pub fn init() -> u32 {
         I2C_ON = done & 4 != 0;
         if I2C_ON {
             AMP_OK = amp_init();
+            if !AMP_OK {
+                delay_ms(50);
+                AMP_OK = amp_init();
+            }
         }
         stage(5);
         if CLOCKS {
@@ -985,7 +1001,7 @@ pub fn inputs() -> Inputs {
     unsafe {
         if now.wrapping_sub(LAST.0) >= POLL_MS * ticks_per_ms || LAST.0 == 0 {
             let top = if PMIC_KEYS { pmic(0x0024) } else { None };
-            let up = top.is_some_and(|v| v & (1 << 3) == 0);
+            let up = (KEYPAD_OK && keypad(1) & (1 << 0) == 0) || top.is_some_and(|v| v & (1 << 3) == 0);
             let down = KEYPAD_OK && keypad(1) & (1 << 1) == 0;
             LAST = (now | 1, up, down);
             note(S_TOPSTATUS, top.map_or(0xdead_0000, u32::from));

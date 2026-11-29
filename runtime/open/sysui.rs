@@ -18,7 +18,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub const BAND_H: u32 = 32;
+pub const BAND_H: u32 = 72;
 pub const WIDTH: u32 = 720;
 pub const HEIGHT: u32 = 1600;
 
