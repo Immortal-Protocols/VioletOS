@@ -106,7 +106,8 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
 // and the Open Runtime, which forwards its apps' calls over one endpoint
 // (its slot OPEN_SLOT_NET) and a 64 KiB window, no longer maps them: only
 // the Bluetooth pages between them stay the Open Runtime's. It gets 1 MiB of
-// private heap (the resolver's whole table and one request; process.rs) and
+// private heap (the resolver's whole table and one request; process.rs; on
+// the handset from a spare untyped, net_heap_pages) and
 // no other capability. A fault in it restarts it alone (net_warm_restart).
 // An AArch64 catalog with an Open Runtime and no bridge is refused (parse);
 // the 32-bit Open Runtime keeps its sockets itself and its catalog has no bridge.
@@ -398,6 +399,9 @@ static unsigned stack_top(unsigned id) {
          : id == OPEN_RT || id == PROCMGR ? OPEN_STACK_TOP : own_stack(id) ? SERVICE_STACK_TOP : STACK_TOP;
 }
 static seL4_CPtr spare_ram(unsigned type, unsigned bits);
+#if defined(VIOLET_MOTO) && VM_AARCH64
+static seL4_CPtr net_heap_pages(void);
+#endif
 static void prepare_process(unsigned id) {
   struct process *p = &procs[id];
   const struct package *pkg = p->package;
@@ -431,8 +435,21 @@ static void prepare_process(unsigned id) {
   if (id == SENTINEL)
     for (unsigned off = 0; off < SENTINEL_HEAP_BYTES; off += PAGE) private_page(p, SENTINEL_HEAP + off, 0, 0, false);
   // The network bridge's heap (the resolver's table, a datagram at a time).
-  if (id == NET)
-    for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE) private_page(p, NET_HEAP + off, 0, 0, false);
+  if (id == NET) {
+#if defined(VIOLET_MOTO) && VM_AARCH64
+    // The handset's shared untyped is 8 MiB for every component's private
+    // pages: the bridge's 1 MiB comes from a spare untyped (net_heap_pages).
+    seL4_CPtr first = net_heap_pages();
+    if (first)
+      for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE) {
+        ensure_table(t, NET_HEAP + off);
+        check(seL4_ARM_Page_Map(first + off / PAGE, t->pd, NET_HEAP + off, seL4_CapRights_new(0, 0, 1, 1),
+                                seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));
+      }
+    else
+#endif
+      for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE) private_page(p, NET_HEAP + off, 0, 0, false);
+  }
 #ifdef VIOLET_MOTO
   if (pkg->id==RADIO && (pkg->abi==(3|ABI_ARCH) || pkg->abi==(4|ABI_ARCH)))
     for (unsigned off=0;off<(pkg->abi==(4|ABI_ARCH) ? 0x30000u : 0x20000u);off+=PAGE) private_page(p,0x02800000+off,0,0,false);
@@ -894,6 +911,24 @@ static seL4_CPtr section_pages(seL4_CPtr untyped) {
   check(seL4_Untyped_Retype(untyped, seL4_ARM_SmallPageObject, 0, seL4_CapInitThreadCNode, 0, 0, next_slot, SECTION_PAGES));
   next_slot += SECTION_PAGES;
   return first;
+}
+// The network bridge's heap (NET_HEAP_BYTES, 1 MiB): 256 fresh, zeroed pages
+// from a spare untyped of exactly that size, else from a larger spare one
+// (never the shared one); 0 when there is none.
+_Static_assert(NET_HEAP_BYTES == SECTION_PAGES * PAGE, "the bridge's heap is one section");
+static seL4_CPtr net_heap_pages(void) {
+  for (unsigned i = 0; i < boot->untyped.end - boot->untyped.start; i++) {
+    seL4_CPtr u = boot->untyped.start + i;
+    if (boot->untypedList[i].isDevice || u == ram || boot->untypedList[i].sizeBits != 20) continue;
+    if (boot->empty.end - next_slot < SECTION_PAGES) stop();
+    if (!seL4_Untyped_Retype(u, seL4_ARM_SmallPageObject, 0, seL4_CapInitThreadCNode, 0, 0, next_slot, SECTION_PAGES)) {
+      seL4_CPtr first = next_slot;
+      next_slot += SECTION_PAGES;
+      return first;
+    }
+  }
+  seL4_CPtr untyped = spare_ram_in(seL4_UntypedObject, 20, false);
+  return untyped ? section_pages(untyped) : 0;
 }
 // Map a section's pages at `va`: copies of them when `copy` (the originals stay where they are).
 static void map_section(seL4_CPtr first, struct task *t, seL4_Word va, seL4_CapRights_t rights,

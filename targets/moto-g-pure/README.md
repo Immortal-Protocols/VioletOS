@@ -189,6 +189,8 @@ Since November 28, 2026 the image also has **Camera** and **the user timer**, bu
 
 **A supervisor that stops at stage 4 (November 28, 2026, 17:59-18:03).** An image whose supervisor mapped two display engine pages (`0x14003000`, `0x1400b000`) after one above them in the same device untyped (`0x1400d000`) stopped at boot stage 4: device frames are taken from an untyped in ascending address order ([memory.h](../../platform/sel4/board/memory.h)). Nothing answered over USB for about three and a half minutes; then the bootloader started slot A, whose 32-bit VioletOS answered with `previous_boot_stage` 4 and the saved data intact (it cannot read the new `/data` and writes nothing). The fixed image, flashed from there with `moto-flash`, booted from B. `targets/board/test_board.py` now checks that the handset's device windows ascend within each MiB of the source.
 
+**A network bridge heap from the shared untyped (November 28, 2026, 23:26-23:34).** An image that gave the network bridge 1 MiB of heap (it was 128 KiB) as private pages from the supervisor's shared 8 MiB untyped stopped at boot stage 4 the same way: nothing answered for about five minutes, then slot A's 32-bit VioletOS answered with `previous_boot_stage` 4 and the saved data intact. The image whose bridge heap comes from a spare 1 MiB untyped (supervisor.c `net_heap_pages`), flashed from there, booted from B: `net: the network bridge (component 28) answers`, Home shown, Wi-Fi joined, `time: synced=1`, `sentinel: linked`, `last_fault_id` 0, slot B marked.
+
 Every image flashed, all to `boot_b` with `moto-flash` (sparse, saved data kept); the full log with each `moto-debug` reply is `build/moto64/run.log` (not committed):
 
 | Image (sha256) | What changed | Seen |
