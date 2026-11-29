@@ -19,6 +19,7 @@ On AArch64 (the default build, and the handset) in a process of its own, the **B
 | File | What it holds |
 | --- | --- |
 | [process.rs](process.rs) | The service's loop: one endpoint only the Open Runtime holds, the HCI pages, its heap, its own random generator (timer jitter, [entropy.rs](../../runtime/open/entropy.rs)), and its restart after a fault. |
+| [seed.rs](seed.rs) | The generator's seed: gathered at the services' priority (100), never at 150, where a yield reaches none of the services on core 0 and holds them all off it; tried again from a request at most every 5 s. Pure, behind a `Cpu` trait. |
 | [server.rs](server.rs) | Its answers: the Open Runtime's forwarded `/dev/violet/hci` and `/dev/violet/bluetooth` calls, the host's pass, the pairing prompt asked of Display, the bond store, HID input, the USB client. Pure, behind a `Board` trait, so the integration tests build it unchanged. |
 | [proto.rs](proto.rs) | The requests, shared with the Open Runtime's side. |
 
@@ -29,6 +30,7 @@ The supervisor ([supervisor.c](../../system/supervisor/supervisor.c) `BT`) gives
 - a Display capability of its own, badged 23, for the pairing prompt;
 - 960 KiB of private heap at 0x02800000 and a 64 KiB stack, one 1 MiB section (on the handset from a spare 1 MiB untyped, `spare_heap_pages`, as the network bridge's heap);
 - read-only at 0x09320000, a page Storage writes the bond store's sealing key into once `/data` is open (below);
+- its own thread (slot 12, `BT_SLOT_TCB`), allowed up to priority 150, so it can step down to 100 while it gathers its seed and back ([seed.rs](seed.rs));
 
 and nothing else. It runs at the Open Runtime's priority, since the Open Runtime waits for each answer. In it run [hci.rs](../../runtime/open/hci.rs) (the pages), [hcimux.rs](../../runtime/open/hcimux.rs) (the multiplexer) and [bluetooth.rs](../../runtime/open/bluetooth.rs) (the host's pass over the `Edge` trait), the same files the 32-bit Open Runtime builds into itself.
 

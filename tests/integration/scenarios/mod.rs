@@ -4,6 +4,7 @@ mod bluetooth;
 mod btservice;
 mod classic;
 mod compositor;
+mod corewait;
 mod lifecycle;
 mod memory;
 mod procmgr;

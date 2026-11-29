@@ -7,14 +7,19 @@
 //! controller through (targets/moto-g-pure/bt.rs; in QEMU plain memory: no
 //! controller) at 0x0944_0000, a 64 KiB window shared with the Open
 //! Runtime, 960 KiB of private heap, a Display capability of its own for
-//! the pairing prompt, and read-only the page Storage writes the bond
-//! store's sealing key into; nothing else. server.rs answers.
+//! the pairing prompt, read-only the page Storage writes the bond store's
+//! sealing key into, and its own thread (slot 12, up to priority 150) to
+//! step down while it gathers its seed (seed.rs); nothing else. server.rs
+//! answers.
 #[path = "../../runtime/open/heap.rs"]
 pub mod heap;
 #[path = "../../runtime/open/abi.rs"]
 pub mod abi;
 #[path = "../../runtime/open/entropy.rs"]
 pub mod entropy;
+/// The generator's seed, gathered at the services' priority, not above it (seed.rs).
+#[path = "seed.rs"]
+pub mod seed;
 /// The bond store's sealing (server.rs `seal`), as the Sentinel seals its own.
 #[path = "../../system/sentinel/seal.rs"]
 pub mod seal;
@@ -57,6 +62,9 @@ static STARTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::ne
 extern "C" {
     /// transport.c: give the core to another thread of the same priority.
     fn yield_cpu();
+    /// transport.c: this thread's priority (its TCB is slot 12,
+    /// supervisor.c BT_SLOT_TCB, allowed up to 150). Nonzero: refused.
+    fn set_own_priority(priority: u32) -> i32;
 }
 
 pub mod sys {
@@ -124,11 +132,9 @@ impl server::Board for Phone {
         hci::send(c, p)
     }
     fn random(&mut self, out: &mut [u8]) -> bool {
-        let d = drbg();
-        if !d.seeded() {
-            seed();
-        }
-        d.fill(out)
+        // Unseeded after start: tried again at most every seed::RETRY_MS,
+        // at the services' priority; otherwise refused (pairing fails).
+        seed() && drbg().fill(out)
     }
     fn display(&mut self, m: Message) -> Message {
         m.call(SLOT_DISPLAY)
@@ -151,14 +157,31 @@ impl server::Board for Phone {
     }
 }
 
-/// Timer jitter across yields to the other threads, until entropy.rs's
-/// estimate says the generator holds 256 bits (else it stays unseeded and
-/// pairing fails rather than use guessable keys).
-fn seed() {
-    let _ = entropy::gather(drbg(), &mut || {
-        unsafe { yield_cpu() };
+/// The core for seed.rs: this thread's priority, its yields and the timer.
+struct Core;
+impl seed::Cpu for Core {
+    fn set_priority(&mut self, priority: u32) -> bool {
+        unsafe { set_own_priority(priority) == 0 }
+    }
+    fn yield_now(&mut self) {
+        unsafe { yield_cpu() }
+    }
+    fn counter(&mut self) -> u32 {
         sys::counter() as u32
-    });
+    }
+    fn now_ms(&mut self) -> u64 {
+        sys::now_ns() / 1_000_000
+    }
+}
+/// When it last gathered; static, so a restart after a fault keeps it.
+static mut SEEDER: seed::Seeder = seed::Seeder::new();
+
+/// Timer jitter across yields to the services (seed.rs: at their priority,
+/// not at 150, where a yield reaches none of them), until entropy.rs's
+/// estimate says the generator holds 256 bits (else it stays unseeded and
+/// pairing fails rather than use guessable keys). Whether it is seeded.
+fn seed() -> bool {
+    unsafe { (*core::ptr::addr_of_mut!(SEEDER)).ensure(drbg(), &mut Core) }
 }
 
 fn window() -> &'static mut [u8] {
@@ -167,6 +190,9 @@ fn window() -> &'static mut [u8] {
 
 pub fn run() -> ! {
     let warm = STARTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) > 0;
+    // A fault in the middle of a gather left this thread at the services'
+    // priority: it serves at the Open Runtime's again.
+    unsafe { set_own_priority(seed::SERVING) };
     // After a fault the heap starts afresh, and with it the host and the
     // multiplexer (hci.rs `restart`: the controller is reset at once); a
     // pairing prompt left on Display goes; the bond store is asked of the
@@ -179,7 +205,7 @@ pub fn run() -> ! {
     if warm {
         server::after_fault(&mut Phone).reply();
     } else {
-        // At start, while the other services run beside it.
+        // At start, at the services' priority (seed.rs), while they run beside it.
         seed();
     }
     let mut server = server::Server::new(Phone);

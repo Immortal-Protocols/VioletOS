@@ -129,7 +129,7 @@ enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BY
 // restarts it alone (bt_warm_restart). An AArch64 catalog with an Open
 // Runtime and no Bluetooth service is refused (parse); the 32-bit Open
 // Runtime keeps the host itself and its catalog has no such package.
-enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0xf0000,
+enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_SLOT_TCB = 12, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0xf0000,
        BT_WINDOW = 0x09300000, OPEN_BT_WINDOW = 0x091a0000, BT_WINDOW_PAGES = 16, BT_STACK_PAGES = 16,
        BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000 };
 // The file bridge (29, services/files/), AArch64 only: open apps' /data and
@@ -208,6 +208,16 @@ static void give_time(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep) {
 // The Open Runtime's timer interrupt handler and Touch's (handset), deleted
 // before the system is rebuilt.
 static seL4_CPtr open_timer_handler, touch_irq_handler;
+// The supervisor's heartbeat, in the last word of Touch's ring page (mapped
+// here at 0x0970a000 while it exists): counted on every health tick, and
+// Touch kicks the SoC watchdog only while it moves (platform/sel4/include/
+// watchdog_gate.h). A loop that stops (blocked in a call, in stop(), or kept
+// off core 0) then ends in a reset, not a phone that answers nothing.
+#ifdef VIOLET_MOTO
+enum { TOUCH_RING_VA = 0x0970a000, TOUCH_HEARTBEAT = 1023 };
+static volatile unsigned *touch_heartbeat;
+static unsigned heartbeat;
+#endif
 enum { TOUCH_GIC_IRQ = 203, TOUCH_IRQ_BADGE = 1u << 20, OPEN_TOUCH_BADGE = 1u << 26,
        TOUCH_SLOT_IRQ = 9, TOUCH_SLOT_OPEN = 10, TOUCH_SLOT_TCB = 11 };
 static struct process procs[TOTAL];
@@ -1340,7 +1350,8 @@ static void open_runtime(void) {
     unsigned ring = create(ram, seL4_ARM_SmallPageObject);
     map_shared(ring, &procs[TOUCH].task, 0x09007000, seL4_AllRights);
     map_shared(ring, &procs[DISPLAY].task, 0x09807000, seL4_CanRead);
-    map_shared(ring, &bootstrap, 0x0970a000, seL4_AllRights);
+    map_shared(ring, &bootstrap, TOUCH_RING_VA, seL4_AllRights);
+    touch_heartbeat = (volatile unsigned *)TOUCH_RING_VA + TOUCH_HEARTBEAT;
     seL4_CPtr notification = create(ram, seL4_NotificationObject);
     seL4_CPtr badged_touch = next_slot++, irq = next_slot++;
     check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged_touch, SEL4_DEPTH, seL4_CapInitThreadCNode,
@@ -1362,7 +1373,7 @@ static void open_runtime(void) {
         check(seL4_TCB_SetMCPriority(procs[TOUCH].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
         check(seL4_CNode_Copy(procs[TOUCH].task.caps, TOUCH_SLOT_TCB, CAP_BITS, seL4_CapInitThreadCNode,
                               procs[TOUCH].task.thread, SEL4_DEPTH, seL4_AllRights));
-        ((volatile unsigned *)0x0970a000)[0] = 0x31515249; // "IRQ1"
+        ((volatile unsigned *)TOUCH_RING_VA)[0] = 0x31515249; // "IRQ1"
       }
     }
   }
@@ -1731,6 +1742,14 @@ static void wire(void) {
     grant(&procs[BT].task, 1, procs[BT].ep, 0, true);
     grant(&procs[BT].task, BT_SLOT_DISPLAY, procs[DISPLAY].ep, BT, false);
     check(seL4_TCB_SetPriority(procs[BT].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    // Its own thread (slot BT_SLOT_TCB), allowed up to that priority: it
+    // gathers its random seed's timer jitter at the services' priority (100),
+    // where a yield lets Storage, Radio, USB Diagnostics and this supervisor
+    // run, never at 150, where it would hold them all off core 0
+    // (services/bluetooth/seed.rs).
+    check(seL4_TCB_SetMCPriority(procs[BT].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    check(seL4_CNode_Copy(procs[BT].task.caps, BT_SLOT_TCB, CAP_BITS, seL4_CapInitThreadCNode,
+                          procs[BT].task.thread, SEL4_DEPTH, seL4_AllRights));
     if (procs[OPEN_RT].task.pd) {
       grant(&procs[OPEN_RT].task, OPEN_SLOT_BT, procs[BT].ep, OPEN_RUNTIME_BADGE, false);
       for (unsigned i = 0; i < BT_WINDOW_PAGES; i++) {
@@ -2219,6 +2238,7 @@ static void wire(void) {
 static void dismantle(void) {
   timekeeper_stop();
 #ifdef VIOLET_MOTO
+  touch_heartbeat = 0; // its page goes with the revoke below
   loadmeter_stop();
 #endif
   display_note = 0;
@@ -2862,6 +2882,8 @@ void root_main(seL4_BootInfo *bi) {
 #endif
       if (!badge) {
 #ifdef VIOLET_MOTO
+        // Never 0, which Touch reads as no heartbeat at all.
+        if (touch_heartbeat) *touch_heartbeat = ++heartbeat ? heartbeat : ++heartbeat;
         loadmeter_kick();
 #if VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
         if (procs[DISPLAY].task.pd) display_iommu_watch();

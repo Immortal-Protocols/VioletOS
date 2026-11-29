@@ -28,6 +28,11 @@ pub mod sys {
 }
 #[path = "../../services/bluetooth/server.rs"]
 pub mod server;
+/// The service's random seed (process.rs `seed`): gathered at the services'
+/// priority, never at the one it serves at (scenarios/corewait.rs).
+pub use crate::open::entropy;
+#[path = "../../services/bluetooth/seed.rs"]
+pub mod seed;
 /// The Open Runtime's side.
 #[path = "../../runtime/open/btremote.rs"]
 pub mod btremote;
