@@ -60,7 +60,7 @@ struct process {
 };
 // Audio follows USB Diagnostics so app and service identities keep their values.
 // QEMU has no USB Diagnostics process; its slot stays empty there.
-// The Open Runtime (24) hosts Linux-ABI apps from /apps. Slot 23 is left for Bluetooth.
+// The Open Runtime (24) hosts Linux-ABI apps from /apps. 23 is the Bluetooth service (BT).
 // Camera (25) serves the image sensors to the Open Runtime.
 enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = COUNT + 9,
        CAMERA = COUNT + 10,
@@ -107,13 +107,29 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
 // (its slot OPEN_SLOT_NET) and a 64 KiB window, no longer maps them: only
 // the Bluetooth pages between them stay the Open Runtime's. It gets 1 MiB of
 // private heap (the resolver's whole table and one request; process.rs; on
-// the handset from a spare untyped, net_heap_pages) and
+// the handset from a spare untyped, spare_heap_pages) and
 // no other capability. A fault in it restarts it alone (net_warm_restart).
 // An AArch64 catalog with an Open Runtime and no bridge is refused (parse);
 // the 32-bit Open Runtime keeps its sockets itself and its catalog has no bridge.
 enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BYTES = 0x100000,
        NET_WINDOW = 0x09300000, OPEN_NET_WINDOW = 0x09190000, NET_WINDOW_PAGES = 16,
        NET_PAGES = 0x09400000, NET_PAGES_END = 0x094d0000, NET_BT = 0x09440000, NET_BT_END = 0x09443000 };
+// The Bluetooth service (23, services/bluetooth/process.rs), AArch64 only:
+// the HCI multiplexer and the Bluetooth host. It maps the two HCI pages
+// Radio serves the controller through (on QEMU plain memory: no
+// controller), at BT_HCI as the Open Runtime did, and the Open Runtime,
+// which forwards its apps' /dev/violet/hci and /dev/violet/bluetooth calls
+// over one endpoint (its slot OPEN_SLOT_BT) and a 64 KiB window, maps
+// neither. It holds a Display capability of its own, badged BT, for the
+// pairing prompt (Display answers it and not the Open Runtime), 1 MiB of
+// private heap (on the handset from a spare untyped, spare_heap_pages) and
+// a 64 KiB stack (BearSSL's P-256), and no other capability. A fault in it
+// restarts it alone (bt_warm_restart). An AArch64 catalog with an Open
+// Runtime and no Bluetooth service is refused (parse); the 32-bit Open
+// Runtime keeps the host itself and its catalog has no such package.
+enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0x100000,
+       BT_WINDOW = 0x09300000, OPEN_BT_WINDOW = 0x091a0000, BT_WINDOW_PAGES = 16, BT_STACK_PAGES = 16,
+       BT_HCI = 0x09440000, BT_HCI_END = 0x09442000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
 // its image may run on up to 0x180000, well below its IPC buffer at 0x200000.
@@ -235,7 +251,7 @@ static unsigned package_version(const struct package *p) {
 // below the stack at 0x13e000 (Runtime: 0x38000, under its larger stack).
 static bool own_stack(unsigned id) {
   return id == TOUCH || id == DISPLAY || id == STORAGE || id == RADIO || id == POWER ||
-         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET;
+         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT;
 }
 static unsigned package_window(unsigned id) {
   return id == RUNTIME ? 0x38000 : id == OPEN_RT ? OPEN_WINDOW : own_stack(id) ? SERVICE_WINDOW : 0x3e000;
@@ -252,7 +268,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
-  allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && p->id == NET);
+  allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT));
 #ifdef VIOLET_MOTO
   allowed_id |= p->id == USB_DIAG;
 #endif
@@ -335,6 +351,9 @@ static bool parse(const struct archive *a, unsigned limit) {
   // On AArch64 nor without the network bridge, which holds its sockets (services/net).
   if (VM_AARCH64 && found[OPEN_RT] && !found[NET])
     return false;
+  // Nor without the Bluetooth service, which holds its HCI and the host (services/bluetooth).
+  if (VM_AARCH64 && found[OPEN_RT] && !found[BT])
+    return false;
   catalog_floors = floor_bytes ? floors : 0;
   catalog_floor_bytes = floor_bytes;
   for (unsigned i = 1; i < COUNT; i++)
@@ -349,6 +368,7 @@ static bool parse(const struct archive *a, unsigned limit) {
   procs[SENTINEL].package = found[SENTINEL];
   procs[PROCMGR].package = found[PROCMGR];
   procs[NET].package = found[NET];
+  procs[BT].package = found[BT];
   return true;
 }
 static void grant(struct task *t, unsigned slot, seL4_CPtr ep, unsigned badge,
@@ -400,7 +420,7 @@ static unsigned stack_top(unsigned id) {
 }
 static seL4_CPtr spare_ram(unsigned type, unsigned bits);
 #if defined(VIOLET_MOTO) && VM_AARCH64
-static seL4_CPtr net_heap_pages(void);
+static seL4_CPtr spare_heap_pages(void);
 #endif
 static void prepare_process(unsigned id) {
   struct process *p = &procs[id];
@@ -435,11 +455,13 @@ static void prepare_process(unsigned id) {
   if (id == SENTINEL)
     for (unsigned off = 0; off < SENTINEL_HEAP_BYTES; off += PAGE) private_page(p, SENTINEL_HEAP + off, 0, 0, false);
   // The network bridge's heap (the resolver's table, a datagram at a time).
-  if (id == NET) {
+  // And the Bluetooth service's (the host, the multiplexer, their queues).
+  if (id == NET || id == BT) {
+    _Static_assert(NET_HEAP == BT_HEAP && NET_HEAP_BYTES == BT_HEAP_BYTES, "one heap shape");
 #if defined(VIOLET_MOTO) && VM_AARCH64
     // The handset's shared untyped is 8 MiB for every component's private
-    // pages: the bridge's 1 MiB comes from a spare untyped (net_heap_pages).
-    seL4_CPtr first = net_heap_pages();
+    // pages: each 1 MiB heap comes from a spare untyped (spare_heap_pages).
+    seL4_CPtr first = spare_heap_pages();
     if (first)
       for (unsigned off = 0; off < NET_HEAP_BYTES; off += PAGE) {
         ensure_table(t, NET_HEAP + off);
@@ -463,6 +485,9 @@ static void prepare_process(unsigned id) {
   } else if (id == OPEN_RT || id == PROCMGR) {
     for (unsigned i = 1; i <= OPEN_STACK_PAGES; i++)
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
+  } else if (id == BT) {
+    for (unsigned i = 1; i <= BT_STACK_PAGES; i++)
+      private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
   } else {
     private_page(p, stack_top(id) - 2 * PAGE, 0, 0, false);
     private_page(p, stack_top(id) - PAGE, 0, 0, false);
@@ -783,8 +808,8 @@ static struct device_page devices[] = {
     {OPEN_RT, 0x49240000, 0x09410000, 0, 16},
     {OPEN_RT, 0x49250000, 0x09420000, 0, 16},
     {OPEN_RT, 0x49260000, 0x09430000, 0, 16},
-    // Bluetooth HCI (runtime/open/hci.rs), served by the emulator's virtual
-    // controller (tools/bluetooth_controller.py).
+    // Bluetooth HCI (runtime/open/hci.rs): plain memory, no controller
+    // serves it in QEMU; the Bluetooth service's on AArch64 (bt_task).
     {OPEN_RT, 0x49270000, 0x09440000, 0},
     {OPEN_RT, 0x49271000, 0x09441000, 0},
     // The other 23 slots' rings, from 0x49273000.
@@ -892,6 +917,7 @@ static const char *title(const struct package *p) {
   if (p->id == SENTINEL) return "SENTINEL\0\0\0\0\0\0\0";
   if (p->id == PROCMGR) return "PROCESS MANAGER";
   if (p->id == NET) return "NETWORK BRIDGE\0";
+  if (p->id == BT) return "BLUETOOTH\0\0\0\0\0\0";
   if (p->id == AUDIO) return audio_name;
   if (p->id == OPEN_RT) return open_name;
   return p->id >= 11 ? (const char *)p->bytes + p->size - 16 : names[p->id];
@@ -910,10 +936,10 @@ static bool update_catalog(unsigned id, bool remove) {
   if (remove && id >= STORAGE && id <= POWER) return false;
 #endif
   bool known = (id > 0 && id < COUNT && id != PACKAGES) || id == AUDIO || id == OPEN_RT || id == CAMERA;
-  known |= id == SENTINEL || id == PROCMGR || (VM_AARCH64 && id == NET);
+  known |= id == SENTINEL || id == PROCMGR || (VM_AARCH64 && (id == NET || id == BT));
   // The Open Runtime does not run without the Sentinel, the process manager
-  // and (AArch64) the network bridge (parse): they stay.
-  if (remove && (id == SENTINEL || id == PROCMGR || id == NET) && procs[OPEN_RT].package) return false;
+  // and (AArch64) the network bridge and the Bluetooth service (parse): they stay.
+  if (remove && (id == SENTINEL || id == PROCMGR || id == NET || id == BT) && procs[OPEN_RT].package) return false;
 #ifdef VIOLET_MOTO
   if (usb_trial_bytes && id != USB_DIAG) return false;
   if (id == USB_DIAG) known = !remove && usb_trial_bytes && usb_trial_generation == generation;
@@ -931,7 +957,7 @@ static bool update_catalog(unsigned id, bool remove) {
     return false;
   unsigned count = 0, length = 0;
   for (unsigned i = 1; i < TOTAL; i++) {
-    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR && i != NET) continue;
+    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR && i != NET && i != BT) continue;
     const struct package *p = i == id ? (remove ? 0 : inbox) : procs[i].package;
     if (!p || i == PACKAGES)
       continue;
@@ -1055,11 +1081,12 @@ static seL4_CPtr section_pages(seL4_CPtr untyped) {
   next_slot += SECTION_PAGES;
   return first;
 }
-// The network bridge's heap (NET_HEAP_BYTES, 1 MiB): 256 fresh, zeroed pages
-// from a spare untyped of exactly that size, else from a larger spare one
-// (never the shared one); 0 when there is none.
+// The network bridge's and the Bluetooth service's heaps (NET_HEAP_BYTES,
+// 1 MiB each): 256 fresh, zeroed pages from a spare untyped of exactly that
+// size (a used one refuses the retype, so each call takes the next), else
+// from a larger spare one (never the shared one); 0 when there is none.
 _Static_assert(NET_HEAP_BYTES == SECTION_PAGES * PAGE, "the bridge's heap is one section");
-static seL4_CPtr net_heap_pages(void) {
+static seL4_CPtr spare_heap_pages(void) {
   for (unsigned i = 0; i < boot->untyped.end - boot->untyped.start; i++) {
     seL4_CPtr u = boot->untyped.start + i;
     if (boot->untypedList[i].isDevice || u == ram || boot->untypedList[i].sizeBits != 20) continue;
@@ -1165,6 +1192,14 @@ static inline bool net_page(seL4_Word va) {
 }
 static inline struct task *net_task(struct task *open) {
   return procs[NET].task.pd ? &procs[NET].task : open;
+}
+// Who maps the HCI pages (BT_HCI): the Bluetooth service when it runs
+// (AArch64), otherwise the Open Runtime (AArch32, which runs the host itself).
+static inline bool bt_page(seL4_Word va) {
+  return va >= BT_HCI && va < BT_HCI_END;
+}
+static inline struct task *bt_task(struct task *open) {
+  return procs[BT].task.pd ? &procs[BT].task : VM_AARCH64 ? 0 : open;
 }
 static void give_open(unsigned slot, seL4_CPtr cap) {
   check(seL4_CNode_Copy(procs[OPEN_RT].task.caps, slot, OPEN_BITS, seL4_CapInitThreadCNode, cap, SEL4_DEPTH,
@@ -1387,12 +1422,14 @@ static void open_runtime(void) {
   }
   // Bluetooth HCI for open apps (runtime/open/hci.rs): a control page with the
   // command ring and an event ring, served by Radio at 0x0b040000 (bt.rs) and
-  // used by the Open Runtime at 0x09440000. A third page, Radio's alone, holds
-  // the STP frame being received.
+  // used at 0x09440000 by the Bluetooth service (AArch64; the 32-bit Open
+  // Runtime runs the host itself and maps them). A third page, Radio's
+  // alone, holds the STP frame being received.
+  struct task *hci = bt_task(t);
   for (unsigned i = 0; i < 3; i++) {
     unsigned frame = create(ram, seL4_ARM_SmallPageObject);
     map_shared(frame, &procs[RADIO].task, 0x0b040000 + i * PAGE, seL4_AllRights);
-    if (i < 2) map_shared(frame, t, 0x09440000 + i * PAGE, seL4_AllRights);
+    if (i < 2 && hci) map_shared(frame, hci, BT_HCI + i * PAGE, seL4_AllRights);
   }
   // Installs over USB: a control page and a 64 KiB data window, written by USB
   // Diagnostics at 0x09210000 and appended to /apps by the Open Runtime at 0x09500000.
@@ -1583,7 +1620,7 @@ static void wire(void) {
   // and become permanent (until power-off) once this one has run healthy.
   package_floor_begin();
   for (unsigned id = 1; id < TOTAL; id++)
-    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET) &&
+    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT) &&
         id != PACKAGES && procs[id].package)
       package_floor_ran(id, package_version(procs[id].package));
   if (source && catalog_floors)
@@ -1639,6 +1676,24 @@ static void wire(void) {
         unsigned frame = create(ram, seL4_ARM_SmallPageObject);
         map_shared(frame, &procs[NET].task, NET_WINDOW + i * PAGE, seL4_AllRights);
         map_shared(frame, &procs[OPEN_RT].task, OPEN_NET_WINDOW + i * PAGE, seL4_AllRights);
+      }
+    }
+  }
+  if (procs[BT].package && procs[OPEN_RT].package) {
+    // Only the Open Runtime calls the Bluetooth service, and the service
+    // calls only Display (the pairing prompt). It runs while the Open
+    // Runtime waits for its answer: at its priority.
+    prepare_process(BT);
+    procs[BT].ep = create(ram, seL4_EndpointObject);
+    grant(&procs[BT].task, 1, procs[BT].ep, 0, true);
+    grant(&procs[BT].task, BT_SLOT_DISPLAY, procs[DISPLAY].ep, BT, false);
+    check(seL4_TCB_SetPriority(procs[BT].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    if (procs[OPEN_RT].task.pd) {
+      grant(&procs[OPEN_RT].task, OPEN_SLOT_BT, procs[BT].ep, OPEN_RUNTIME_BADGE, false);
+      for (unsigned i = 0; i < BT_WINDOW_PAGES; i++) {
+        unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+        map_shared(frame, &procs[BT].task, BT_WINDOW + i * PAGE, seL4_AllRights);
+        map_shared(frame, &procs[OPEN_RT].task, OPEN_BT_WINDOW + i * PAGE, seL4_AllRights);
       }
     }
   }
@@ -1719,7 +1774,9 @@ static void wire(void) {
     // The socket pages are the network bridge's when it runs (the rows say
     // OPEN_RT, the 32-bit system's owner); the Bluetooth pages stay.
     if (d.id == OPEN_RT && net_page(d.va)) t = net_task(t);
-    if (!t->pd)
+    // The HCI pages are the Bluetooth service's (AArch64): never the Open Runtime's there.
+    if (d.id == OPEN_RT && bt_page(d.va)) t = bt_task(t);
+    if (!t || !t->pd)
       continue;
     // The root key blob (crypt cluster) is read-only to Storage, so a
     // stray write there cannot destroy the only copy of the key.
@@ -2137,6 +2194,19 @@ static bool net_warm_restart(void) {
     return false;
   seL4_UserContext regs = {.pc = BASE, .sp = stack_top(NET), .VM_ARG0 = NET};
   return !seL4_TCB_WriteRegisters(procs[NET].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
+// The same for the Bluetooth service (services/bluetooth/process.rs): it
+// answers the request it was serving with EIO, starts its heap (the host,
+// the multiplexer) afresh, resets the controller before anything else is
+// sent and asks the Open Runtime for the bond store again. Open Bluetooth
+// devices end (the Open Runtime's handles for them read end of file).
+static struct open_warm bt_warm;
+static bool bt_warm_restart(void) {
+  if (!procs[BT].task.thread ||
+      !open_warm_allowed(&bt_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
+    return false;
+  seL4_UserContext regs = {.pc = BASE, .sp = stack_top(BT), .VM_ARG0 = BT};
+  return !seL4_TCB_WriteRegisters(procs[BT].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
 static unsigned stalled(unsigned timeout) {
   unsigned long long now64 = ticks64();
@@ -2757,6 +2827,8 @@ void root_main(seL4_BootInfo *bi) {
 #endif
         // The network bridge alone starts again; nothing else is touched.
         if (badge == 16 + NET && net_warm_restart()) continue;
+        // So does the Bluetooth service.
+        if (badge == 16 + BT && bt_warm_restart()) continue;
 #ifdef VIOLET_TEST_ISOLATION
         if (seL4_MessageInfo_get_label(msg) == seL4_Fault_VMFault &&
             seL4_GetMR(1) == report[0])

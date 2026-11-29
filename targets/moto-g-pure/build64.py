@@ -58,7 +58,7 @@ ROOT_PA = 0x42800000            # kernel RAM 0x42700000-0x43c00000, clear of the
 ROOT_BYTES = 0x200000           # the supervisor with its built-in catalog, then its stack
 # The handset's packages (platform/sel4/loader/build.py).
 SELECTED = {"launcher", "runtime", "touch", "display", "storage", "power", "radio", "usb-diagnostics", "audio",
-            "open", "camera", "sentinel", "procmgr", "net"}
+            "open", "camera", "sentinel", "procmgr", "net", "bluetooth"}
 
 sys.path.insert(0, str(REPO / "targets/board"))
 sys.path.insert(0, str(REPO / "image/packages"))

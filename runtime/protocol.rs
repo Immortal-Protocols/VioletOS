@@ -365,7 +365,9 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// in the low 16 bits and Shield warnings in the high 16; data: the title of
 /// the app in front). Display does a slice of a running passcode check, the
 /// idle lock and any drawing. Reply arg: the EV_* events since the last
-/// SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER).
+/// SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER). The
+/// request's tail[0..4] is the pid of the app in front (0: none), which a
+/// pairing prompt is shown over.
 pub const SCREEN_SYNC: u32 = 0x5c01;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
 /// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1
@@ -390,6 +392,22 @@ pub const SCREEN_PASSCODE: u32 = 0x5c04;
 /// A prompt for the app in front: value the capability (one bit, 0 to
 /// withdraw), arg its pid, data[0..24] its title, tail[0] 1 if installed.
 pub const SCREEN_PROMPT: u32 = 0x5c05;
+/// The Bluetooth service (component 23, AArch64; services/bluetooth/server.rs)
+/// asks Display for the pairing prompt itself, on its own capability badged
+/// BLUETOOTH_COMPONENT: SCREEN_PROMPT with value CAP_PAIR (trusted.rs) and
+/// the device's name, digits and kind in the text (OK shown; BUSY another
+/// prompt is up, ask again; DENIED not now: locked, asleep, the passcode pad
+/// up or no app in front), SCREEN_PROMPT 0 to withdraw it, and SCREEN_SYNC,
+/// whose reply's arg says what became of it: PROMPT_UP still shown,
+/// PROMPT_ALLOWED or PROMPT_REFUSED the user's answer (given once),
+/// PROMPT_GONE taken down by Display (the app left the front, the phone
+/// locked, the screen went off), 0 none asked. Display then takes no
+/// CAP_PAIR prompt from the Open Runtime.
+pub const BLUETOOTH_COMPONENT: u32 = 23;
+pub const PROMPT_UP: u32 = 1;
+pub const PROMPT_ALLOWED: u32 = 2;
+pub const PROMPT_REFUSED: u32 = 3;
+pub const PROMPT_GONE: u32 = 4;
 /// Lock now (Home's Lock, "lock"). Reply arg 1 if it locked (a passcode is set).
 pub const SCREEN_LOCK: u32 = 0x5c06;
 /// Where to draw next: the reply's data[0..3] as SHOW's.

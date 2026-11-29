@@ -1,8 +1,10 @@
 //! /dev/violet/hci: the Bluetooth controller's HCI, shared by up to four open
 //! apps at once (hcimux.rs decides who sees and may do what), through two
-//! pages shared with Radio on the handset (targets/moto-g-pure/bt.rs) or with
-//! the emulator's virtual controller in QEMU (tools/bluetooth_controller.py).
-//! The layout is described in bt.rs.
+//! pages shared with Radio on the handset (targets/moto-g-pure/bt.rs); in
+//! QEMU the pages are plain guest memory and the controller is never on.
+//! The layout is described in bt.rs. On AArch64 this runs in the Bluetooth
+//! service (component 23, services/bluetooth/process.rs), which maps the
+//! pages; on AArch32 in the Open Runtime.
 //!
 //! Each write is one H4 packet, type byte first: a command (0x01) or ACL
 //! data (0x02). Each read returns one H4 packet for this app: an event
@@ -41,8 +43,27 @@ fn state() -> &'static mut Option<alloc::boxed::Box<(mux::Mux, bool)>> {
     unsafe { &mut *core::ptr::addr_of_mut!(STATE) }
 }
 
+/// The controller is to be reset before the next multiplexer sends anything (`forget`).
+static mut RESET: bool = false;
+
+/// The Bluetooth service started again after a fault with a fresh heap
+/// (services/bluetooth/process.rs): the multiplexer it had is gone (not
+/// dropped: its memory is), and the controller is reset before the next
+/// one sends anything, so none of the old one's links, scanning or
+/// advertising goes on behind it.
+pub fn forget() {
+    unsafe {
+        core::ptr::write(core::ptr::addr_of_mut!(STATE), None);
+        RESET = true;
+    }
+}
+
 pub fn up() -> bool {
     get(0) == MAGIC && get(1) == ON
+}
+/// The multiplexer's clients (the Bluetooth host's own place among them).
+pub fn clients() -> usize {
+    state().as_ref().map_or(0, |b| b.0.clients())
 }
 /// Whether any app has /dev/violet/hci open.
 pub fn is_open() -> bool {
@@ -58,6 +79,12 @@ pub fn open(pid: u32, app: &[u8], system: bool) -> Option<u8> {
     if s.is_none() {
         set(3, 1);
         set(7, get(6));
+        // HCI Reset first, ahead of the multiplexer's own commands; its
+        // answer matches no command of the multiplexer's and is dropped.
+        if unsafe { RESET } && up() && space() >= 4 {
+            write(&[1, 0x03, 0x0c, 0]);
+            unsafe { RESET = false };
+        }
         *s = Some(alloc::boxed::Box::new((mux::Mux::new(now_ms()), up())));
     }
     s.as_mut().unwrap().0.open(pid, app, system)
@@ -147,15 +174,19 @@ fn pump() {
         if space() < p.len() as u32 {
             break;
         }
-        let mut head = get(4);
-        for &b in p {
-            unsafe { ((TX + (head % TX_SIZE) as usize) as *mut u8).write_volatile(b) };
-            head = head.wrapping_add(1);
-        }
-        fence(Ordering::Release);
-        set(4, head);
+        write(p);
         m.out.remove(0);
     }
+}
+/// One packet into the command ring (the caller checked there is room).
+fn write(p: &[u8]) {
+    let mut head = get(4);
+    for &b in p {
+        unsafe { ((TX + (head % TX_SIZE) as usize) as *mut u8).write_volatile(b) };
+        head = head.wrapping_add(1);
+    }
+    fence(Ordering::Release);
+    set(4, head);
 }
 
 pub fn readable(c: u8) -> bool {

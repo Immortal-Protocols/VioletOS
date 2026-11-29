@@ -1268,7 +1268,8 @@ impl Runtime {
                 // Places are counted per app, as the multiplexer's are.
                 let subject = self.subject(i);
                 let app = &subject.name[..(subject.name_len as usize).min(subject.name.len())];
-                match super::btlink::open(self.holds(i, super::policy::Cap::System), app) {
+                let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
+                match super::btlink::open(pid, self.holds(i, super::policy::Cap::System), app) {
                     Some(client) => Kind::Bluetooth { client },
                     None => return Done(EBUSY),
                 }
