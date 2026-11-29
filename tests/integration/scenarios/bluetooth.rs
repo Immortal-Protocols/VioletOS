@@ -242,6 +242,30 @@ fn an_app_scans_connects_discovers_reads_writes_and_is_notified() {
     assert!(b.air.remotes[r].heard.iter().any(|l| l.starts_with("disconnected")), "{:?}", b.air.remotes[r].heard);
 }
 
+/// The handset's controller often fails a first connection ("failed to be
+/// established", 0x3e): the host tries again, up to twice, by itself.
+#[test]
+fn a_connection_that_fails_to_be_established_is_tried_again() {
+    let mut b = Bench::new(None);
+    b.air.add(addr("c4:11:22:33:44:55/r"), &["advertise Peer"]);
+    b.open(false);
+    b.air.fail_next = 2;
+    b.say("connect c4:11:22:33:44:55/r");
+    b.run_ms(300);
+    assert_eq!(b.heard.iter().filter(|l| l.starts_with("disconnected") && l.ends_with(" 3e")).count(), 2, "{:?} {:?} {:x?}", b.heard, b.log, b.air.commands);
+    assert!(b.heard.iter().filter(|l| l.starts_with("connected")).count() == 3);
+    assert!(b.heard("mtu").is_some(), "the third attempt holds: {:?}", b.heard);
+    // A third failure in a row is the app's to handle.
+    let mut b = Bench::new(None);
+    b.air.add(addr("c4:11:22:33:44:55/r"), &["advertise Peer"]);
+    b.open(false);
+    b.air.fail_next = 3;
+    b.say("connect c4:11:22:33:44:55/r");
+    b.run_ms(300);
+    assert_eq!(b.heard.iter().filter(|l| l.starts_with("connected")).count(), 3);
+    assert!(b.heard("mtu").is_none());
+}
+
 #[test]
 fn the_phone_serves_gatt_to_a_central_and_refuses_unencrypted_reads() {
     let mut b = Bench::new(None);

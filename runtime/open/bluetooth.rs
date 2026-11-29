@@ -33,14 +33,24 @@ pub trait Edge {
     /// A multiplexer client for the host (a system one: hci.rs `open`).
     fn open(&mut self) -> Option<u8>;
     fn close(&mut self, c: u8);
-    /// One H4 packet; false when the multiplexer has no room now.
-    fn send(&mut self, c: u8, p: &[u8]) -> bool;
+    /// One H4 packet to the multiplexer.
+    fn send(&mut self, c: u8, p: &[u8]) -> Sent;
     fn take(&mut self, c: u8) -> Option<Vec<u8>>;
     fn random(&mut self, out: &mut [u8]) -> bool;
     /// The bond store, once /data is open (Some(empty) when there is none yet).
     fn load(&mut self) -> Option<Vec<u8>>;
     fn store(&mut self, bytes: &[u8]);
     fn log(&mut self, line: &str);
+}
+
+/// What became of a packet handed to the multiplexer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sent {
+    Taken,
+    /// No room now: hand it again later.
+    Full,
+    /// Refused (ACL for a link that is already gone): dropped.
+    Refused,
 }
 
 pub struct Service {
@@ -93,7 +103,7 @@ impl Service {
                     moved = true;
                 }
                 while let Some(p) = self.host.out.front() {
-                    if !e.send(c, p) {
+                    if e.send(c, p) == Sent::Full {
                         break;
                     }
                     self.host.out.pop_front();

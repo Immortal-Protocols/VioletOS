@@ -139,6 +139,8 @@ struct Link {
     /// Connected only to pair (Settings): let go when that is done.
     pair_only: bool,
     name: String,
+    /// Which attempt made it (this side central), until the peer is heard.
+    tries: Option<u8>,
 }
 
 struct Api {
@@ -190,6 +192,12 @@ pub struct Host {
     now: u64,
     /// The IO capability pairing offers (the phone: DisplayYesNo).
     pub io: u8,
+    /// Log every L2CAP PDU and HCI event in both directions (a system client's `trace on`).
+    trace: bool,
+    /// Attempts at the connection being made, and one to make again (the
+    /// MediaTek controller often fails a first connection with 0x3e).
+    tries: u8,
+    retry: Option<(Addr, u8, bool, u8)>,
 }
 
 fn put(s: &mut String, parts: &[&str]) {
@@ -243,6 +251,9 @@ impl Host {
             inquiry: None,
             now: 0,
             io: smp::OUR_IO,
+            trace: false,
+            tries: 0,
+            retry: None,
         }
     }
 
@@ -296,6 +307,7 @@ impl Host {
         self.flight = None;
         self.out.clear();
         self.connecting = None;
+        self.retry = None;
         self.scan_on = false;
         self.adv_owner = None;
         self.inquiry = None;
@@ -378,8 +390,16 @@ impl Host {
             self.out.push_back(p);
         }
     }
+    fn trace(&mut self, dir: &str, h: u16, cid: u16, p: &[u8]) {
+        if self.trace {
+            let mut s = String::from("bluetooth: ");
+            put(&mut s, &[dir, &dec(h as u64), &dec(cid as u64), &text::hex(&p[..p.len().min(40)])]);
+            self.note(s);
+        }
+    }
     /// One ACL PDU on L2CAP channel `cid` of link `h`, cut to the controller's buffers.
     fn send(&mut self, h: u16, cid: u16, payload: &[u8]) {
+        self.trace(">", h, cid, payload);
         let mut pdu = Vec::with_capacity(4 + payload.len());
         pdu.extend_from_slice(&(payload.len() as u16).to_le_bytes());
         pdu.extend_from_slice(&cid.to_le_bytes());
@@ -416,6 +436,9 @@ impl Host {
     }
 
     fn event(&mut self, code: u8, e: &[u8]) {
+        if self.trace && !(code == 0x3e && e.first() == Some(&2)) && code != 0x13 {
+            self.note(String::from("bluetooth: event ") + &text::hex(&[code]) + " " + &text::hex(&e[..e.len().min(24)]));
+        }
         match code {
             0x0e if e.len() >= 4 => {
                 let (op, status) = (le16(e, 1), e[3]);
@@ -691,6 +714,7 @@ impl Host {
             pair_for: pair.then_some(owner),
             pair_only: pair,
             name,
+            tries: central.then_some(self.tries),
         });
         let mut s = String::from("bluetooth: connected ");
         text::dec_into(&mut s, h as u64);
@@ -734,6 +758,10 @@ impl Host {
         let Some(i) = self.at(h) else { return };
         let l = self.links.remove(i);
         self.server.link_gone(h);
+        // Failed to be established (nothing heard from the peer): try again, twice.
+        if reason == 0x3e && l.tries.is_some_and(|t| t < 2) && self.state == State::Ready {
+            self.retry = Some((l.peer, l.owner, l.pair_only, l.tries.unwrap_or(0) + 1));
+        }
         if let Some(hl) = l.hid.as_ref() {
             let mut kb = hl.keyboard.clone_held();
             self.keys.extend(kb.release());
@@ -791,6 +819,7 @@ impl Host {
         }
         let Some(i) = self.at(h) else { return };
         let l = &mut self.links[i];
+        l.tries = None;
         if pb == 1 {
             if l.need == 0 {
                 return;
@@ -814,6 +843,7 @@ impl Host {
         }
         let cid = le16(&pdu, 2);
         let payload = &pdu[4..];
+        self.trace("<", h, cid, payload);
         match cid {
             gatt::CID => self.att(h, payload),
             5 => self.signalling(h, payload),
@@ -1289,6 +1319,10 @@ impl Host {
         self.command(DISCONNECT, &p, NOBODY);
     }
     fn connect(&mut self, a: Addr, owner: u8, pair: bool) {
+        self.connect_try(a, owner, pair, 0);
+    }
+    fn connect_try(&mut self, a: Addr, owner: u8, pair: bool, tries: u8) {
+        self.tries = tries;
         self.connecting = Some((a, owner, self.now, pair));
         let mut p = Vec::from([0x60, 0, 0x30, 0, 0, a.kind]);
         p.extend_from_slice(&a.b);
@@ -1403,10 +1437,11 @@ impl Host {
                     _ => 9,
                 };
                 match (link(0).and_then(|h| self.owned(c, h)), handle(1)) {
-                    (Some(i), Some(v)) if bits != 9 => {
-                        let cccd = self.links[i].client.cccd_of(v).unwrap_or(v + 1);
-                        self.links[i].client.write(c, cccd, &bits.to_le_bytes(), true);
-                    }
+                    (Some(i), Some(v)) if bits != 9 => match self.links[i].client.cccd_of(v) {
+                        Some(cccd) => self.links[i].client.write(c, cccd, &bits.to_le_bytes(), true),
+                        // Its client configuration is found by `discover`.
+                        None => err(self, "no client configuration: discover first"),
+                    },
                     _ => err(self, "usage: subscribe LINK HANDLE notify|indicate|off"),
                 }
             }
@@ -1569,6 +1604,10 @@ impl Host {
                 }
                 None => err(self, "usage: forget aa:bb:cc:dd:ee:ff/p|r"),
             },
+            ("trace", 1) if system => {
+                self.trace = args[0] == "on";
+                self.line(c, String::from("trace ") + args[0]);
+            }
             ("inquiry", 0) if system => {
                 if self.inquiry.is_none() {
                     self.inquiry = Some((c, 0));
@@ -1594,6 +1633,14 @@ impl Host {
     /// Time passes: connection, ATT and SMP timeouts.
     pub fn tick(&mut self, now: u64) {
         self.now = now;
+        if self.connecting.is_none() && self.state == State::Ready {
+            if let Some((a, owner, pair, tries)) = self.retry.take() {
+                let mut s = String::from("bluetooth: connecting again to ");
+                a.text_into(&mut s);
+                self.note(s);
+                self.connect_try(a, owner, pair, tries);
+            }
+        }
         if let Some((_, _, since, _)) = self.connecting {
             if now.saturating_sub(since) > CONNECT_MS && !self.cancelled {
                 self.cancel_connect();

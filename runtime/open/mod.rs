@@ -1019,10 +1019,11 @@ impl Runtime {
             return;
         }
         // The panel's scan line, sampled for 200 ms (frames seen, period).
-        // "@sys frames" or "@sys bench tap X Y N": measurements, answered in the log.
+        // "@sys frames" or "@sys bench tap X Y N": measurements, answered in the log;
+        // "@sys bt LINE": a line for the Bluetooth host (btlink.rs), its answers logged as "bt-usb:".
         if let Some(line) = path.strip_prefix("@sys ") {
             // Shared settings too ("@sys set relay 192.168.1.20:8787" points the agent at a relay).
-            if line.starts_with("frames") || line.starts_with("bench ") || line.starts_with("set ") || line.starts_with("get ") || line == "installed" || line == "memory" {
+            if line.starts_with("frames") || line.starts_with("bench ") || line.starts_with("set ") || line.starts_with("get ") || line.starts_with("bt ") || line == "installed" || line == "memory" {
                 // The trusted UI knows it is the cable, not the app in front.
                 trusted_ui::set_usb(true);
                 // "memory" over the cable is every app's, whatever app is in front.

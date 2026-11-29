@@ -17,7 +17,7 @@
 //! ACL carried in 27-byte fragments.
 use crate::open::bluetooth::bt::host::Host;
 use crate::open::bluetooth::bt::text::Addr;
-use crate::open::bluetooth::{Edge, Service};
+use crate::open::bluetooth::{Edge, Sent, Service};
 use crate::open::hcimux::Mux;
 use std::collections::VecDeque;
 
@@ -115,6 +115,9 @@ pub struct Air {
     pub on: bool,
     seed: u64,
     last_adv: u64,
+    /// Connections the phone makes that fail to be established (0x3e), as
+    /// the handset's controller's first attempts often do.
+    pub fail_next: u8,
 }
 
 impl Air {
@@ -133,6 +136,7 @@ impl Air {
             on: true,
             seed: 7,
             last_adv: 0,
+            fail_next: 0,
         }
     }
 
@@ -452,9 +456,19 @@ impl Air {
         if let Some(a) = self.phone_connecting {
             if let Some(i) = self.remotes.iter().position(|r| r.addr == a && r.adv.on) {
                 self.phone_connecting = None;
-                self.remotes[i].adv.on = false;
                 let h = self.next_handle;
                 self.next_handle += 1;
+                if self.fail_next > 0 {
+                    // Connected, then nothing heard from the peer: 0x3e, and it keeps advertising.
+                    self.fail_next -= 1;
+                    self.up.push_back(conn_complete(h, true, a));
+                    let mut e = vec![0];
+                    e.extend_from_slice(&h.to_le_bytes());
+                    e.push(0x3e);
+                    self.up.push_back(ev(0x05, &e));
+                    return;
+                }
+                self.remotes[i].adv.on = false;
                 self.links.push(Link { handle: h, remote: i, phone_central: true, ltk: None });
                 self.up.push_back(conn_complete(h, true, a));
                 self.to_remote(i, conn_complete(h, false, Addr { kind: 0, b: PHONE }));
@@ -522,11 +536,15 @@ impl Edge for Phone<'_> {
         let now = self.air.now_ms;
         self.air.mux.close(c, now);
     }
-    fn send(&mut self, c: u8, p: &[u8]) -> bool {
+    fn send(&mut self, c: u8, p: &[u8]) -> Sent {
         let now = self.air.now_ms;
-        let ok = self.air.mux.write(c, p, now).is_ok();
+        let r = match self.air.mux.write(c, p, now) {
+            Ok(()) => Sent::Taken,
+            Err(crate::open::hcimux::Refusal::Full) => Sent::Full,
+            Err(_) => Sent::Refused,
+        };
         self.air.exchange();
-        ok
+        r
     }
     fn take(&mut self, c: u8) -> Option<Vec<u8>> {
         self.air.exchange();

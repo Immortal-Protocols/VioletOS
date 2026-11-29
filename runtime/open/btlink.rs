@@ -8,7 +8,7 @@
 //! /dev/violet/bluetooth: each write is one or more command lines, each
 //! read one event line (services/bluetooth/README.md lists both). Reads
 //! give EAGAIN while nothing waits; poll says when something does.
-use super::bluetooth::{self, Edge, Service, BONDS_FILE};
+use super::bluetooth::{self, Edge, Sent, Service, BONDS_FILE};
 use super::{hci, sys, Runtime};
 use alloc::vec::Vec;
 
@@ -43,8 +43,12 @@ impl Edge for OrEdge<'_> {
     fn close(&mut self, c: u8) {
         hci::close(c);
     }
-    fn send(&mut self, c: u8, p: &[u8]) -> bool {
-        hci::send(c, p).is_ok()
+    fn send(&mut self, c: u8, p: &[u8]) -> Sent {
+        match hci::send(c, p) {
+            Ok(()) => Sent::Taken,
+            Err(hci::mux::Refusal::Full) => Sent::Full,
+            Err(_) => Sent::Refused,
+        }
     }
     fn take(&mut self, c: u8) -> Option<Vec<u8>> {
         hci::take(c, 1100)
@@ -111,13 +115,50 @@ pub fn usb(line: &str) -> bool {
         unsafe { USB = None };
         return true;
     }
+    // "then LINE": a line to give once the next link holds (its MTU exchange answered), with
+    // "$" standing for its number (the cable is slower than a peer that
+    // drops an idle link).
+    // "after LINE": the same, once that link's discovery is done.
+    if let Some(rest) = line.strip_prefix("then ").or(line.strip_prefix("after ")) {
+        // One line each (USB's open-run carries 40 bytes): they queue up.
+        let then = unsafe { &mut *if line.starts_with("then") { core::ptr::addr_of_mut!(THEN) } else { core::ptr::addr_of_mut!(AFTER) } };
+        if then.len() < 16 {
+            then.extend(rest.split(';').map(|l| alloc::string::String::from(l.trim())));
+        }
+        return true;
+    }
+    if line.starts_with("scan") {
+        // A new scan logs every address again.
+        unsafe { (*core::ptr::addr_of_mut!(HEARD)).clear() };
+    }
     write(c, line.as_bytes());
     true
 }
+/// Addresses whose advertising was logged already: the log is short, and a
+/// busy room advertises many times a second.
+static mut HEARD: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+static mut THEN: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+static mut AFTER: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
 fn usb_log() {
-    if let Some(c) = unsafe { USB } {
-        while let Some(l) = service().host.take(c) {
-            crate::log!("bt-usb: {}", l);
+    let Some(c) = (unsafe { USB }) else { return };
+    while let Some(l) = service().host.take(c) {
+        if let Some(rest) = l.strip_prefix("adv ") {
+            let addr = rest.split(' ').next().unwrap_or("");
+            let heard = unsafe { &mut *core::ptr::addr_of_mut!(HEARD) };
+            if heard.iter().any(|h| h == addr) || heard.len() >= 64 {
+                continue;
+            }
+            heard.push(alloc::string::String::from(addr));
+        }
+        crate::log!("bt-usb: {}", l);
+        // The peer answered the MTU exchange: the link holds.
+        let queue = if l.starts_with("mtu ") { Some(core::ptr::addr_of_mut!(THEN)) } else if l.starts_with("discovered ") { Some(core::ptr::addr_of_mut!(AFTER)) } else { None };
+        if let Some(q) = queue {
+            let link = l.split(' ').nth(1).unwrap_or("");
+            let lines = core::mem::take(unsafe { &mut *q });
+            for t in lines {
+                write(c, t.replace('$', link).as_bytes());
+            }
         }
     }
 }

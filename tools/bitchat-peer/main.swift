@@ -21,6 +21,12 @@
 // characteristic ...0002 reads "hello violet", takes writes (printed) and
 // notifies "notify from mac" when subscribed, and whose ...0003 can only be
 // read encrypted (so reading it makes the phone pair). It runs --seconds.
+//
+// With --central it connects to a phone serving the 16-bit service FFF0
+// (Settings-free: `moto-package "open-run=@sys bt service fff0"`, then
+// `char fff1 rwN encrypted`, then `advertise VioletOS fff0`), reads FFF1
+// (which makes macOS pair, numeric comparison on both screens), subscribes
+// and writes.
 import CoreBluetooth
 import CryptoKit
 import Foundation
@@ -35,6 +41,7 @@ var seconds = 60.0
 var name: String? = "VioletOS"
 var scanOnly = false
 var gatt = false
+var central16 = false
 while let a = args.next() {
     switch a {
     case "--say": say = args.next() ?? say
@@ -42,6 +49,7 @@ while let a = args.next() {
     case "--name": name = args.next(); if name == "any" { name = nil }
     case "--scan": scanOnly = true
     case "--gatt": gatt = true
+    case "--central": central16 = true
     case "--seconds": seconds = Double(args.next() ?? "60") ?? 60
     default: print("unknown argument \(a)"); exit(2)
     }
@@ -290,6 +298,48 @@ final class Peripheral: NSObject, CBPeripheralManagerDelegate {
     }
 }
 
+final class TestCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    var manager: CBCentralManager!
+    var peer: CBPeripheral?
+    let svc = CBUUID(string: "FFF0"), chr = CBUUID(string: "FFF1")
+    override init() { super.init(); manager = CBCentralManager(delegate: self, queue: nil) }
+    func centralManagerDidUpdateState(_ c: CBCentralManager) {
+        print("bluetooth state \(c.state.rawValue)")
+        if c.state == .poweredOn { c.scanForPeripherals(withServices: [svc]) }
+    }
+    func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
+        guard peer == nil else { return }
+        print("found \(advertisementData[CBAdvertisementDataLocalNameKey] ?? "?") rssi \(rssi)")
+        peer = p; p.delegate = self; c.stopScan(); c.connect(p)
+    }
+    func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) { print("connected"); p.discoverServices([svc]) }
+    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) { print("disconnected \(String(describing: error))"); exit(1) }
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        guard let s = p.services?.first(where: { $0.uuid == svc }) else { print("no service"); exit(1) }
+        p.discoverCharacteristics([chr], for: s)
+    }
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        guard let ch = s.characteristics?.first(where: { $0.uuid == chr }) else { print("no characteristic"); exit(1) }
+        print("characteristic properties \(ch.properties.rawValue); reading (encrypted)")
+        p.readValue(for: ch)
+    }
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
+        print("value \(ch.value.map(hex) ?? "") error \(String(describing: error))")
+        if error == nil && !ch.isNotifying {
+            p.setNotifyValue(true, for: ch)
+            p.writeValue(Data("from mac".utf8), for: ch, type: .withResponse)
+        }
+    }
+    func peripheral(_ p: CBPeripheral, didWriteValueFor ch: CBCharacteristic, error: Error?) { print("written \(String(describing: error))") }
+    func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor ch: CBCharacteristic, error: Error?) { print("notifying \(ch.isNotifying) \(String(describing: error))") }
+}
+
+if central16 {
+    let c = TestCentral()
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { print("done"); exit(0) }
+    _ = c
+    RunLoop.main.run()
+}
 if gatt {
     let peripheral = Peripheral()
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { print("done"); exit(0) }
