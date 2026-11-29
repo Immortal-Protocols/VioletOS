@@ -48,7 +48,7 @@ impl Runtime {
         }
     }
 
-    fn screen_off(&mut self) {
+    pub(super) fn screen_off(&mut self) {
         // With a passcode set, the trusted UI's lock screen is what comes back.
         trusted_ui::screen_off();
         if self.focused {
@@ -66,7 +66,7 @@ impl Runtime {
 
     /// The next poll of Runtime finds this process in front again and shows
     /// the app in front, or the lock screen over it.
-    fn screen_on(&mut self) {
+    pub(super) fn screen_on(&mut self) {
         self.power.asleep = false;
         trusted_ui::screen_on();
         log!("screen on");

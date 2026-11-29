@@ -1539,6 +1539,16 @@ static void wire(void) {
   check(seL4_TCB_SetMCPriority(procs[RADIO].task.thread, seL4_CapInitThreadTCB, 160));
   check(seL4_CNode_Copy(procs[RADIO].task.caps, 12, CAP_BITS, seL4_CapInitThreadCNode,
                         procs[RADIO].task.thread, SEL4_DEPTH, seL4_AllRights));
+  // Power runs above the Open Runtime, Touch (150) and apps (120), below
+  // Radio's held CPU (160): its frequency governor must get to run while
+  // they keep the CPU busy, or the clock could not rise when it is needed.
+  // Its own thread, allowed up to 200, so a CPU clock change (the domain on
+  // the crystal for about 25 us) is not preempted midway
+  // (targets/moto-g-pure/power.rs, transport.c set_own_priority).
+  check(seL4_TCB_SetMCPriority(procs[POWER].task.thread, seL4_CapInitThreadTCB, 200));
+  check(seL4_TCB_SetPriority(procs[POWER].task.thread, seL4_CapInitThreadTCB, 155));
+  check(seL4_CNode_Copy(procs[POWER].task.caps, 12, CAP_BITS, seL4_CapInitThreadCNode,
+                        procs[POWER].task.thread, SEL4_DEPTH, seL4_AllRights));
   board_device(TOUCH, 0x10007000, 0x09005000, 0x09703000);
   device(TOUCH, 0x1000b000, 0x09006000, 12); // EINT: the touch controller's interrupt line
   // APMIXED: the MIPI receivers' 26 MHz gates (the supervisor's) and the CPU

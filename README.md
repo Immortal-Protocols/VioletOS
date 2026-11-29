@@ -86,7 +86,7 @@ Each component is a package in the [catalog](image/catalog/components.json); its
 | 5 | [Display](services/display/README.md) | The [compositor](system/compositor/README.md) and the trusted UI: the only process that maps scanout. Composes built-in apps' surfaces and the Open Runtime's (below the band, never under system UI), with damage tracking and a measured frame budget; draws the band, the lock screen, the passcode pad and the prompts, routes every touch, and checks the passcode with Storage. |
 | 6 | [Storage](services/storage/README.md) | Checkpoints, per-app files and the package catalog on disk (virtio in QEMU, eMMC on the handset). |
 | 7 | [Radio](services/radio/README.md) | Wi-Fi: scan, WPA2, WPA3 and 802.1X, DHCP, DNS, TCP and TLS; hosts the Phone Internet network; serves open apps' TCP sockets and, on the handset, Bluetooth HCI. |
-| 8 | [Power](services/power/README.md) | Battery, the power key, sleep and shutdown, wake locks, the thermal and frequency governors (emulator only so far); brokers the PMIC for Audio and Camera. |
+| 8 | [Power](services/power/README.md) | Battery, the power key, sleep and shutdown, wake locks, the thermal and frequency governors (on the handset: the CPU's clock and supply by the load, throttled by the battery's temperature); brokers the PMIC for Audio and Camera. |
 | 9 | [Package manager](system/package-manager/README.md) | Installs, removes and rolls back components. Always loaded from the factory image. |
 | 15–20 | Runtime workers | Runtime's per-service request threads. |
 | 21 | [USB Diagnostics](services/usb-diagnostics/README.md) | Handset only: status, package staging, flashing and test requests from the Mac. |

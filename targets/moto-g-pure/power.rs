@@ -179,6 +179,23 @@ impl Hw for Soc {
     }
 }
 
+extern "C" {
+    /// runtime/transport.c: Power's own priority (it may go up to 200).
+    fn set_own_priority(prio: u32) -> i32;
+}
+/// Run `f` above every other thread (the Open Runtime and Touch wake at 150,
+/// Radio holds the CPU at 160): a clock change runs a domain from the
+/// crystal for about 25 us and must not be preempted there, where whatever
+/// ran next would crawl at 13 MHz. Back to 155, Power's priority (above the
+/// Open Runtime and apps, so the governor runs while they are busy;
+/// supervisor.c), after.
+fn held<T>(f: impl FnOnce() -> T) -> T {
+    unsafe { set_own_priority(200) };
+    let r = f();
+    unsafe { set_own_priority(155) };
+    r
+}
+
 /// VSRAM_PROC follows VPROC 100 mV above it, never below where the
 /// bootloader keeps it (0.9 V with VPROC at 0.8 V, read on this phone) and
 /// never above 1.125 V.
@@ -194,6 +211,7 @@ pub const NO_DEVINFO: u32 = 1;
 pub const REFUSED: u32 = 0x10; // + cpufreq::Refusal as u32
 pub const LL_NOT_PARKED: u32 = 2;
 pub const START_FAILED: u32 = 3;
+pub const NOT_IN_THIS_IMAGE: u32 = 4;
 
 // Only the service thread touches the governor's state.
 static mut OPPS: [Opp; 16] = [Opp { khz: 0, uv: 0 }; 16];
@@ -208,6 +226,11 @@ pub struct Hardware {
     meter: (u32, u64, u64, u64),
     load: Option<u32>,
     pub last_temp_sample: u32,
+    /// Milliseconds spent at each point, frequency changes made, and when
+    /// the current point was entered (`power hw 8`, `9`).
+    residency: [u32; 16],
+    changes: u32,
+    entered: u64,
 }
 
 /// The vendor kernel's speed bin from the devinfo words the loader keeps
@@ -222,7 +245,13 @@ impl Hardware {
     /// Read what the bootloader left, and if it all checks out, take the
     /// clocks and supply to the slowest point; the governor goes from there.
     pub fn start() -> Self {
-        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: (0, 0, 0, 0), load: None, last_temp_sample: 0 };
+        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: (0, 0, 0, 0), load: None, last_temp_sample: 0, residency: [0; 16], changes: 0, entered: 0 };
+        // The 32-bit image does not scale: its catalog has no room for the
+        // tables (and it has not been run with them).
+        if cfg!(target_arch = "arm") {
+            hw.why = NOT_IN_THIS_IMAGE;
+            return hw;
+        }
         let Some(level) = speed_bin() else {
             hw.why = NO_DEVINFO;
             return hw;
@@ -236,12 +265,12 @@ impl Hardware {
                 return hw;
             }
         };
-        if !c.park_ll(&mut regs) {
+        if !held(|| c.park_ll(&mut regs)) {
             hw.why = LL_NOT_PARKED;
             return hw;
         }
         let slowest = c.l_table()[0];
-        if !c.set_point(&mut regs, 0) || !c.set_supply(&mut regs, slowest.uv) {
+        if !held(|| c.set_point(&mut regs, 0)) || !c.set_supply(&mut regs, slowest.uv) {
             // Wherever it stopped, the supply carries the clocks; leave it there.
             hw.why = START_FAILED;
             return hw;
@@ -297,7 +326,8 @@ impl Hardware {
         let measured = (busy.wrapping_sub(last_busy) * 100 / window.wrapping_sub(last_window).max(1)) as u32;
         let expected = (now.saturating_sub(at) / 100).max(1) as u32;
         let got = runs.wrapping_sub(last_runs);
-        let missed = if at != 0 && expected > got { (expected - got) * 100 / expected } else { 0 };
+        // One kick's phase is no evidence: only more than one missing counts.
+        let missed = if at != 0 && expected > got + 1 { (expected - got - 1) * 100 / expected } else { 0 };
         self.meter = (runs, window, busy, now);
         self.load = Some(measured.max(missed).min(100));
         self.load
@@ -329,18 +359,32 @@ impl Board for Hardware {
         }
     }
     fn apply(&mut self, step: DvfsStep) -> bool {
+        if cfg!(target_arch = "arm") {
+            return false;
+        }
         let Some(c) = self.dvfs.as_mut() else { return false };
         match step {
             DvfsStep::Voltage(uv) => c.set_supply(&mut Soc, uv),
             DvfsStep::Frequency(khz) => match c.l_table().iter().position(|p| p.khz == khz) {
-                Some(i) => c.set_point(&mut Soc, i),
+                Some(i) => {
+                    let from = c.index;
+                    let ok = held(|| c.set_point(&mut Soc, i));
+                    let now = crate::process::now_ms();
+                    self.residency[from] = self.residency[from].wrapping_add(now.saturating_sub(self.entered) as u32);
+                    self.entered = now;
+                    self.changes = self.changes.wrapping_add(1);
+                    ok
+                }
                 None => false,
             },
         }
     }
     fn dvfs_off(&mut self) -> bool {
+        if cfg!(target_arch = "arm") {
+            return true;
+        }
         match self.dvfs.as_mut() {
-            Some(c) => c.restore(&mut Soc),
+            Some(c) => held(|| c.restore(&mut Soc)),
             None => true,
         }
     }
@@ -385,6 +429,7 @@ fn auxadc(channel: u16) -> u32 {
 }
 /// The fuel gauge's latched current and charge (MT6357 FGADC, as Linux's
 /// mt6357_gauge.c reads them): raw words.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn gauge_raw() -> [u32; 3] {
     let mut out = [0; 3];
     if pmic_write(0xd0a, 1).is_none() {
@@ -413,16 +458,21 @@ fn gauge_raw() -> [u32; 3] {
 /// MAINPLL, SPM power status and cpu0's measured clock; 3 the AUXADC
 /// channels, the fuel gauge and the battery; 4 which supplies are on; 5 the
 /// governor (bin, why not, point, supplies, boot clocks, load, battery
-/// temperature); 6 the load meter; 7 the charger; 10-11 the loader's
-/// devinfo; 12-16 the I2C devices LK's device tree names.
+/// temperature); 6 the load meter; 7 the charger; 8-9 the time at each
+/// point and the changes made; 10-11 the loader's devinfo; 12-16 the I2C
+/// devices LK's device tree names (the first fifteen).
 pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
     let words: [u32; 12] = match page {
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
         0 => [
             mmio(APMIXED, 0x21c), mmio(APMIXED, 0x220), mmio(APMIXED, 0x228),
             mmio(APMIXED, 0x20c), mmio(APMIXED, 0x210), mmio(APMIXED, 0x218),
             mmio(APMIXED, 0x22c), mmio(APMIXED, 0x230), mmio(APMIXED, 0x238),
             mmio(MCUCFG, 0x7a0), mmio(MCUCFG, 0x7a4), mmio(MCUCFG, 0x7c0),
         ],
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
         1 if ready() => {
             let mut w = [0; 12];
             for (i, a) in [0x1488u16, 0x14aa, 0x14a2, 0x14a4, 0x1490, 0x1496, 0x19b2, 0x19fa, 0x19cc, 0x19ce, 0x19ba, 0x19c0].into_iter().enumerate() {
@@ -430,11 +480,15 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             }
             w
         }
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
         2 => [
             mmio(EFUSE, 0x78), mmio(EFUSE, 0x210), mmio(EFUSE, 0x1c), mmio(EFUSE, 0x190),
             mmio(EFUSE, 0x194), mmio(EFUSE, 0x198), mmio(APMIXED, 0x23c), mmio(APMIXED, 0x240),
             mmio(APMIXED, 0x44), mmio(SPM, 0x180), mmio(SPM, 0x184), measure_khz(8),
         ],
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
         3 if ready() => {
             let g = gauge_raw();
             [
@@ -443,6 +497,8 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
                 pmic_read(0x0008).map_or(0, u32::from), millivolts().unwrap_or(0),
             ]
         }
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
         4 if ready() => {
             // Which supplies are on: bit 15 of each LDO's status word, bit 0 of each buck's.
             const LDOS: [u16; 24] = [0x1a16, 0x1916, 0x1a2a, 0x1a3e, 0x1a52, 0x1b2c, 0x1b96, 0x1a66, 0x1a7a, 0x1a96, 0x1aaa, 0x1b42, 0x192a,
@@ -464,6 +520,23 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             [board.level, board.why, index, vproc, vsram, b.l_khz, b.cci_khz, b.ll_khz, b.vproc_uv, measure_khz(4),
              board.load.unwrap_or(u32::MAX), board.last_temp_sample]
         }
+        #[cfg(target_arch = "aarch64")]
+        8 | 9 => {
+            // Time at each point (ms; the current one up to now) and the changes made.
+            let mut r = board.residency;
+            if let Some(c) = board.dvfs.as_ref() {
+                r[c.index] = r[c.index].wrapping_add(crate::process::now_ms().saturating_sub(board.entered) as u32);
+            }
+            let mut w = [0; 12];
+            if page == 8 {
+                w[0] = board.changes;
+                w[1..12].copy_from_slice(&r[..11]);
+            } else {
+                w[..5].copy_from_slice(&r[11..]);
+                w[5] = board.dvfs.as_ref().map_or(0, |c| c.index as u32);
+            }
+            w
+        }
         6 => {
             // The supervisor's load meter (system/supervisor/loadmeter.h).
             let m = (STATUS_PAGE + 0xf00) as *const u32;
@@ -474,6 +547,8 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             w[6] = crate::process::now_ms() as u32;
             w
         }
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
         7 if ready() => {
             // The charger's control words, ISENSE and BATSNS.
             let mut w = [0; 12];
@@ -484,6 +559,8 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             w[6] = auxadc(0);
             w
         }
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
         12..=16 => {
             // The loader's list of LK's I2C devices (boot/loader/loader.c i2c_handoff).
             let mut w = [0; 12];
@@ -493,6 +570,8 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             }
             w
         }
+        // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
+        #[cfg(target_arch = "aarch64")]
         10 | 11 => {
             // The loader's devinfo words, in two pages of twelve and four.
             let mut w = [0; 12];

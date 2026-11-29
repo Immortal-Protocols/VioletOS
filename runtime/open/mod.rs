@@ -1016,6 +1016,15 @@ impl Runtime {
         // The panel's scan line, sampled for 200 ms (frames seen, period).
         // "@sys frames" or "@sys bench tap X Y N": measurements, answered in the log.
         if let Some(line) = path.strip_prefix("@sys ") {
+            // The power key's two short presses, from the cable (measuring
+            // screen-off power without a hand on the phone).
+            if line == "screen off" || line == "screen on" {
+                if (line == "screen off") != self.power.asleep {
+                    if line == "screen off" { self.screen_off() } else { self.screen_on() }
+                }
+                log!("{}: ok", line);
+                return;
+            }
             // Shared settings too ("@sys set relay 192.168.1.20:8787" points the agent at a relay).
             if line.starts_with("frames") || line.starts_with("bench ") || line.starts_with("set ") || line.starts_with("get ") || line == "installed" || line == "memory"
                 || line.starts_with("power") || line == "wakelocks" {

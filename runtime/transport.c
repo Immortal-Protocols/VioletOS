@@ -153,6 +153,9 @@ void hold_cpu(unsigned on) {
   seL4_TCB_SetPriority(SELF_TCB_SLOT, SELF_TCB_SLOT, on ? 160 : 100);
 }
 
+/* Power holds the CPU while a CPU clock changes (targets/moto-g-pure/power.rs);
+   slot 12 is its own TCB too (supervisor.c). Nonzero: refused. */
+int set_own_priority(unsigned prio) { return seL4_TCB_SetPriority(SELF_TCB_SLOT, SELF_TCB_SLOT, prio); }
 void worker_signal(unsigned cap) { seL4_Signal(cap); }
 // Drop a mapped frame's cached lines in [start, end) after a device wrote it.
 int page_invalidate(unsigned cap, unsigned start, unsigned end) {
