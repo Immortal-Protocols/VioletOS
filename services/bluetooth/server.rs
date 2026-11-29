@@ -59,6 +59,9 @@ pub trait Board {
     /// The newest store generation this service sealed or took since boot
     /// (kept across a restart after a fault).
     fn generation(&mut self) -> &mut u32;
+    /// A pairing prompt of this service's is up on Display (kept across a
+    /// restart after a fault, so the next start takes it down).
+    fn prompt_up(&mut self) -> &mut bool;
     /// After a fault (`after_fault`): the controller reset at once, the old
     /// multiplexer's state gone (hci.rs `restart`).
     fn restart(&mut self);
@@ -187,6 +190,7 @@ impl Prompt {
             if want != Some(s) {
                 // The pairing ended otherwise (SMP's timeout, the link went).
                 self.shown = None;
+                *b.prompt_up() = false;
                 b.display(Message::new(EXECUTE, SCREEN_PROMPT, 0));
                 return;
             }
@@ -196,6 +200,7 @@ impl Prompt {
                 state @ (PROMPT_ALLOWED | PROMPT_REFUSED) => {
                     let allow = state == PROMPT_ALLOWED;
                     self.shown = None;
+                    *b.prompt_up() = false;
                     self.answered = Some(s);
                     self.answers = self.answers.wrapping_add(1);
                     host.answer(s.0, allow);
@@ -205,6 +210,7 @@ impl Prompt {
                     // Display took it down (the app left the front, the phone
                     // locked, the screen went off): no pairing without the user.
                     self.shown = None;
+                    *b.prompt_up() = false;
                     host.answer(s.0, false);
                     keep(log, String::from("bluetooth: pairing prompt withdrawn by Display"));
                 }
@@ -223,6 +229,7 @@ impl Prompt {
         let r = b.display(m);
         if r.op == OK {
             self.shown = Some((a.link, a.digits));
+            *b.prompt_up() = true;
             self.asked = self.asked.wrapping_add(1);
             keep(log, String::from("bluetooth: pairing prompt on the trusted UI"));
         } else if r.op != BUSY {
@@ -264,11 +271,15 @@ pub struct Server<B: Board> {
 }
 
 /// A start after a fault (process.rs), before anything is served: a
-/// pairing prompt the old start had up on Display goes, the controller is
-/// reset at once (`Board::restart`), and the answer to the request it was
-/// serving, sent first: EIO.
+/// pairing prompt the old start had up on Display goes (Display is called
+/// only then: a call before the Open Runtime's first would start Display
+/// before /data is open), the controller is reset at once
+/// (`Board::restart`), and the answer to the request it was serving, sent
+/// first: EIO.
 pub fn after_fault<B: Board>(b: &mut B) -> Message {
-    b.display(Message::new(EXECUTE, SCREEN_PROMPT, 0));
+    if core::mem::take(b.prompt_up()) {
+        b.display(Message::new(EXECUTE, SCREEN_PROMPT, 0));
+    }
     b.restart();
     answer(Err(EIO))
 }

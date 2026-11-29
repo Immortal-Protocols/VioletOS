@@ -382,6 +382,7 @@ fn the_bond_store_is_sealed_and_a_planted_or_older_one_is_not_loaded() {
         disk.0 = Some(planted);
         s.borrow_mut().fault_next = true;
         assert_eq!(btlink::boot(), None, "the request it faulted on");
+        assert!(!s.borrow().server.b.prompt_up, "no prompt up, so Display was not called");
         run_ms(&s, &mut disk, 100);
         assert!(s.borrow().server.svc.loaded());
         assert_eq!(w.logged(refused), n + 1);

@@ -45,6 +45,7 @@ pub struct Phone {
     pub display: bool,
     pub key: Option<[u8; 32]>,
     pub generation: u32,
+    pub prompt_up: bool,
 }
 impl server::Board for Phone {
     fn now_us(&self) -> u64 {
@@ -104,6 +105,9 @@ impl server::Board for Phone {
     fn generation(&mut self) -> &mut u32 {
         &mut self.generation
     }
+    fn prompt_up(&mut self) -> &mut bool {
+        &mut self.prompt_up
+    }
     /// The fake controller is reset as hci.rs `restart` resets the real one
     /// (the reset itself: the_controller_is_reset_at_once_after_a_fault).
     fn restart(&mut self) {
@@ -118,7 +122,8 @@ pub struct Svc {
     /// process.rs do then, a fresh server (its heap: the host and the
     /// multiplexer) answers it (server.rs `after_fault`: EIO, after
     /// Display's prompt is withdrawn and the controller reset). The
-    /// generation is static memory on the phone: it stays.
+    /// generation and whether a prompt is up are static memory on the
+    /// phone: they stay.
     pub fault_next: bool,
 }
 struct Wire(Rc<RefCell<Svc>>);
@@ -127,7 +132,7 @@ impl btremote::Link for Wire {
         let mut s = self.0.borrow_mut();
         if std::mem::take(&mut s.fault_next) {
             let b = &mut s.server.b;
-            let phone = Phone { air: std::mem::replace(&mut b.air, Air::new()), display: b.display, key: b.key, generation: b.generation };
+            let phone = Phone { air: std::mem::replace(&mut b.air, Air::new()), display: b.display, key: b.key, generation: b.generation, prompt_up: b.prompt_up };
             s.server = server::Server::new(phone);
             return server::after_fault(&mut s.server.b);
         }
@@ -143,7 +148,7 @@ impl btremote::Link for Wire {
 
 /// A Bluetooth service for this thread's Open Runtime side, its air given.
 pub fn service(air: Air, display: bool) -> Rc<RefCell<Svc>> {
-    let phone = Phone { air, display, key: None, generation: 0 };
+    let phone = Phone { air, display, key: None, generation: 0, prompt_up: false };
     let s = Rc::new(RefCell::new(Svc { server: server::Server::new(phone), window: vec![0; proto::WINDOW], fault_next: false }));
     btremote::host::set(Box::new(Wire(s.clone())));
     s

@@ -47,6 +47,8 @@ const WINDOW_VA: usize = 0x0930_0000;
 const SEAL_KEY: usize = 0x0932_0000;
 /// server.rs `Board::generation`: static, so a restart after a fault keeps it.
 static mut GENERATION: u32 = 0;
+/// server.rs `Board::prompt_up`, static for the same reason.
+static mut PROMPT_UP: bool = false;
 
 /// Starts of this thread: the supervisor starts it again at its entry after
 /// a fault (supervisor.c `bt_warm_restart`), with memory as the fault left it.
@@ -140,6 +142,9 @@ impl server::Board for Phone {
     }
     fn generation(&mut self) -> &mut u32 {
         unsafe { &mut *core::ptr::addr_of_mut!(GENERATION) }
+    }
+    fn prompt_up(&mut self) -> &mut bool {
+        unsafe { &mut *core::ptr::addr_of_mut!(PROMPT_UP) }
     }
     fn restart(&mut self) {
         hci::restart()
