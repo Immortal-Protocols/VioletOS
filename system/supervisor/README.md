@@ -10,6 +10,8 @@ The open apps' process manager is its own component now ([system/procmgr](../pro
 
 Before it runs any package the supervisor checks the package's publisher signature against the keys pinned in the boot image, and its security version against the version floors ([signatures and versions](../package-manager/README.md#signatures-and-versions)). A catalog with a package that fails either check is not booted.
 
+On the AArch64 handset the supervisor also confines what the display engine reads before Display starts ([m4u.rs](m4u.rs), `display_iommu`): it builds an M4U table in 64 KiB of its own memory that maps only the bootloader's framebuffer and the Open Runtime's two surfaces, each page to itself, points faulting reads at a zeroed page, and switches SMI larb0's display ports to the M4U. Only it maps the M4U and larb0 writable, so Display, which programs DISP_OVL0's layers, cannot repoint them. Each health check counts and clears a fault the M4U recorded, for `moto-package display-status`. It also inverts DISP_OVL0's interrupt for the GIC (the sysirq polarity controller, as Linux does for a level-low interrupt) and binds it to Display's notification. `VIOLET_DISPLAY_OVERLAY=0` leaves the M4U, larb0 and the interrupt as the bootloader has them. The table is host-tested in tests/integration (`scenarios/swap.rs`).
+
 The [Sentinel](../sentinel/README.md) gets one endpoint that only the Open Runtime can call, a private heap and two shared windows (requests it can only read, replies only it can write), and nothing else. A catalog without a Sentinel does not start the Open Runtime, and the Sentinel cannot be removed while the Open Runtime is installed. A Sentinel fault rebuilds the system like any other.
 
 ## The timekeeper

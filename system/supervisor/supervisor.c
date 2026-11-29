@@ -1782,10 +1782,11 @@ static void wire(void) {
   }
   if (procs[DISPLAY].task.pd) {
     // The display engine for Display (system/compositor/planes.rs): SMI larb0,
-    // its port to memory, read-only, and DISP_OVL0, read-only unless the image
-    // is built with VIOLET_DISPLAY_OVERLAY=1 (then Display gives the Open
-    // Runtime's surface a hardware layer). Here, between SMI common and
-    // DISP_RDMA0: device frames come from their untyped in ascending order.
+    // its port to memory, read-only, and DISP_OVL0, writable on the AArch64
+    // handset (Display gives the Open Runtime's surfaces a hardware layer, the
+    // M4U confining what it reads: display_iommu) and read-only with
+    // VIOLET_DISPLAY_OVERLAY=0. Here, between SMI common and DISP_RDMA0:
+    // device frames come from their untyped in ascending order.
     mapping = &procs[DISPLAY].task;
     map_device_rights(0x14003000, 0x09821000, 12, seL4_CanRead);
     root_device(0x0970b000); // larb0's ports, the supervisor's to switch to the M4U
