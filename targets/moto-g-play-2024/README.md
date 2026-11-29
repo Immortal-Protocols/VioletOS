@@ -121,8 +121,21 @@ permissions let the modem read both EFS headers and request the factory seed.
 The probe served the seed, granted the 5 MiB MEMSHARE allocation, answered
 process-domain lookups and transferred all 3,820,116 bytes of `wlanmdsp.mbn`
 over QRTR TFTP. The modem reported the WLAN domain up and advertised WLFW
-service `0x45`. Board-data negotiation and the WLAN data path are required
-before the handset can scan or join a network.
+service `0x45`. It accepted `regdb.bin` and `bdwlan_fogona_epa.bin`,
+reported firmware ready, and accepted the copy-engine configuration and
+normal operating mode. Vote for the four stock WLAN rails over RPM GLINK
+before WLFW initialization and wait for the mode acknowledgement before
+accessing the copy engines. A register read before that acknowledgement
+froze the handset. A separate AP watchdog test recovered to slot A.
+
+An isolated SMMU mapping for streams `0x1a0` and `0x1a1` allowed the
+copy engines to deliver HTC ready, acknowledge the WMI control endpoint,
+and deliver the WMI service-ready and extended service-ready events. The
+mapping needs unprivileged read/write permission for the radio's DMA
+requests. The stock SMMU reports nonsecure address translation queries
+unavailable, so use copy-engine traffic and context fault registers to verify
+the mapping. WMI INIT sent through CE3 returned WMI READY with status zero
+on CE2.
 
 To stage these files for native radio development, run the extractor against
 the same local RETUS ZIP used for touch. It checks the factory radio image
@@ -142,19 +155,21 @@ python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-wlan --timeout
 
 Use `fastboot boot build/sel4/fogona-wlan/boot.img` and collect the loader log
 with `fogona-host log`. The last modem line identifies the PAS or GLINK
-stage reached. The modem variant is experimental. The next step is serving
-the modem’s boot files through RMTFS and observing the WLAN process domain.
-Wi-Fi scan, association and DHCP are still pending.
+stage reached. The loader currently includes PAS and GLINK discovery. The
+later firmware and DMA milestones were measured with standalone, temporary
+probes. Wi-Fi scan, association and DHCP are still pending.
 
 ## Boot slots and handset acceptance
 
 On November 28, 2026, stock Android completed boot on slot A and the
 bootloader marked A successful. B remained unbootable. The earlier work
 had written `vendor_boot_b`, `dtbo_b`, `vbmeta_b` and `boot_b`. Motorola
-rejected activation of B. The factory bootloader bundle used previously
-ends in `-21`, while Android on A ends in `-14`. The bundle’s embedded
-recipe names unsuffixed firmware partitions. Inspect the signed early-boot
-components on B before choosing a recovery or installation procedure.
+rejected activation of B. On November 29, a read-only UFS audit matched
+`xbl_a`, `xbl_config_a` and `abl_a` to the signed RETUS `-21` factory
+bootloader bundle. Their slot B counterparts differed from that bundle and
+the bootloader reported zero retries on B. The bundle's embedded recipe uses
+unsuffixed partition names. Installation needs a verified slot B repair
+that keeps the working slot A available for recovery.
 
 Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
