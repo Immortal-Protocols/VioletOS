@@ -224,6 +224,15 @@ impl Smp {
         }
     }
 
+    /// The host refuses this pairing (`reason` to the peer).
+    pub fn abort(&mut self, reason: u8) -> Vec<Out> {
+        let mut out = Vec::new();
+        if self.busy() {
+            self.fail(reason, &mut out);
+        }
+        out
+    }
+
     /// Initiator: the pairing request.
     pub fn start(&mut self) -> Vec<Out> {
         self.req = [PAIRING_REQUEST, self.io, 0, OUR_AUTH, 16, KEY_ID, KEY_ID];

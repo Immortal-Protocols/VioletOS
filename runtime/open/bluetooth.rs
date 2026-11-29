@@ -9,8 +9,9 @@
 //!   open, list or rename it; Storage keeps /data encrypted). Nothing
 //!   starts until /data is open, so a store is never written over unread.
 //! - Pairing asks the user on Display's trusted UI (`PairPrompt`): never
-//!   while the phone is locked or the passcode pad is up, only over the app
-//!   on screen, and the answer comes back from Display alone.
+//!   while the phone is locked, asleep or the passcode pad is up (refused at
+//!   once), not over another prompt (it waits), only over the app on
+//!   screen, and the answer comes back from Display alone.
 //! - A HID keyboard's or mouse's input goes to the app in front, as events
 //!   on /dev/violet/events (`input_events`), and never while system UI
 //!   covers the screen: a Bluetooth keyboard cannot type on the lock
@@ -176,9 +177,18 @@ pub fn prompt_text(name: &str, method: Method, digits: Option<u32>) -> [u8; 40] 
     t
 }
 
+/// What trusted_ui.rs `bt_prompt` tells `PairPrompt::step`, from Display's
+/// state word (protocol.rs ST_*) and the runtime's own state: `blocked`
+/// (the pairing is refused at once) while the phone is locked, the passcode
+/// pad is up or the screen is off; `busy` (the pairing waits, at most until
+/// SMP's 30 s timeout) while a consent prompt is up or asked for.
+pub fn prompt_gate(word: u32, asleep: bool, consent_up: bool, consent_asked: bool) -> (bool, bool) {
+    use crate::protocol::{ST_ENTRY, ST_LOCKED};
+    (word & (ST_LOCKED | ST_ENTRY) != 0 || asleep, consent_up || consent_asked)
+}
+
 impl PairPrompt {
-    /// `front`: the pid on screen (0 none); `blocked`: locked or the pad is
-    /// up; `busy`: a consent prompt is up or asked for.
+    /// `front`: the pid on screen (0 none); `blocked`, `busy`: `prompt_gate`.
     pub fn step(&mut self, host: &mut Host, front: u32, blocked: bool, busy: bool) -> PromptAct {
         let want = host.ask.as_ref().map(|a| (a.link, a.digits));
         if let Some((link, pid, digits)) = self.shown {

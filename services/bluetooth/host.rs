@@ -15,6 +15,15 @@ use alloc::vec::Vec;
 
 /// API clients at once (open file descriptions of /dev/violet/bluetooth).
 pub const CLIENTS: u8 = 8;
+/// Places one app may hold, and places only system clients may take (so
+/// one app cannot keep Settings out).
+pub const PER_APP: usize = 2;
+const SYSTEM_PLACES: usize = 2;
+/// The HID service: the system's (a keyboard's keys are never an app's).
+const HID_SERVICE: Uuid = Uuid::Short(0x1812);
+/// Pairing Failed reason "Key Rejected": a pairing that would replace
+/// another bond (Core v5.4 Vol 3 Part H 3.5.5).
+pub const KEY_REJECTED: u8 = 0x0e;
 /// The host's own procedures (HID, pairing's follow-up): not a client.
 pub const HID: u8 = 0xf0;
 /// Owner of links nobody asked for.
@@ -145,6 +154,8 @@ struct Link {
 
 struct Api {
     system: bool,
+    /// The app that opened it (places are counted per app).
+    app: Vec<u8>,
     scanning: bool,
     lines: VecDeque<String>,
 }
@@ -183,6 +194,10 @@ pub struct Host {
     /// The connection being made: peer, owner, since, to pair after.
     connecting: Option<(Addr, u8, u64, bool)>,
     cancelled: bool,
+    /// The app's attempt was cancelled for a bonded keyboard or mouse that
+    /// came back; until then (or a short while) apps' connects wait.
+    preempted: bool,
+    hid_next: Option<u64>,
     scan_on: bool,
     /// Names heard in advertising.
     names: Vec<(Addr, String)>,
@@ -244,6 +259,8 @@ impl Host {
             acl_len: 27,
             connecting: None,
             cancelled: false,
+            preempted: false,
+            hid_next: None,
             scan_on: false,
             names: Vec::new(),
             server: gatt::Server::new(NAME),
@@ -316,9 +333,18 @@ impl Host {
 
     // ---- clients ----
 
-    pub fn open(&mut self, system: bool) -> Option<u8> {
+    /// A client for app `app` (`system`: it holds the system capability).
+    /// None when every place is taken, when the app holds PER_APP already,
+    /// or (an ordinary app) when only the system's places are left.
+    pub fn open(&mut self, system: bool, app: &[u8]) -> Option<u8> {
+        let app = &app[..app.len().min(32)];
+        let open = self.clients.iter().flatten();
+        let (taken, mine) = (open.clone().count(), open.filter(|a| a.app == app).count());
+        if mine >= PER_APP || (!system && taken + SYSTEM_PLACES >= CLIENTS as usize) {
+            return None;
+        }
         let i = self.clients.iter().position(|c| c.is_none())?;
-        let mut api = Api { system, scanning: false, lines: VecDeque::new() };
+        let mut api = Api { system, app: app.to_vec(), scanning: false, lines: VecDeque::new() };
         if self.state == State::Ready {
             let mut s = String::from("ready ");
             self.address.text_into(&mut s);
@@ -338,10 +364,28 @@ impl Host {
         for h in mine {
             self.disconnect(h);
         }
-        for l in self.links.iter_mut().filter(|l| l.owner == c) {
-            l.owner = NOBODY;
+        // A pairing it asked for goes on (a keyboard paired from Settings
+        // becomes the system's), but nothing of it reaches whoever opens
+        // place `c` next.
+        for l in self.links.iter_mut() {
+            if l.owner == c {
+                l.owner = NOBODY;
+            }
+            if l.pair_for == Some(c) {
+                l.pair_for = None;
+            }
         }
-        if self.connecting.is_some_and(|k| k.1 == c && !k.3) {
+        if let Some(a) = self.ask.as_mut().filter(|a| a.client == Some(c)) {
+            a.client = None;
+        }
+        if self.inquiry.is_some_and(|q| q.0 == c) {
+            self.inquiry = None;
+        }
+        if self.retry.is_some_and(|r| r.1 == c) {
+            self.retry = None;
+        }
+        if let Some(k) = self.connecting.as_mut().filter(|k| k.1 == c) {
+            k.1 = NOBODY;
             self.cancel_connect();
         }
         if self.adv_owner == Some(c) {
@@ -393,7 +437,12 @@ impl Host {
     fn trace(&mut self, dir: &str, h: u16, cid: u16, p: &[u8]) {
         if self.trace {
             let mut s = String::from("bluetooth: ");
-            put(&mut s, &[dir, &dec(h as u64), &dec(cid as u64), &text::hex(&p[..p.len().min(40)])]);
+            // SMP's key distribution (Encryption Information, Central
+            // Identification, Identity Information, Signing Information):
+            // only the code and length, never the keys.
+            let secret = cid == smp::CID && matches!(p.first(), Some(0x06 | 0x07 | 0x08 | 0x0a));
+            let shown = if secret { text::hex(&p[..1]) + " (" + &dec(p.len() as u64) + " bytes, keys not logged)" } else { text::hex(&p[..p.len().min(40)]) };
+            put(&mut s, &[dir, &dec(h as u64), &dec(cid as u64), &shown]);
             self.note(s);
         }
     }
@@ -637,11 +686,24 @@ impl Host {
         }
         // A bonded keyboard or mouse advertising: connect to it.
         let connectable = kind == 0 || kind == 1;
-        if connectable && self.connecting.is_none() && self.state == State::Ready {
+        if connectable && self.state == State::Ready {
             if let Some(b) = self.bond_of(&addr) {
                 let linked = self.links.iter().any(|l| l.identity == Some(self.bonds[b].addr) || l.peer == addr);
                 if self.bonds[b].hid && !linked {
-                    self.connect(addr, HID, false);
+                    match self.connecting {
+                        None => {
+                            self.hid_next = None;
+                            self.connect(addr, HID, false);
+                        }
+                        // An app's attempt (not Settings' pairing) gives way:
+                        // the keyboard connects on its next advertisement.
+                        Some((_, o, _, false)) if o < CLIENTS && !self.cancelled => {
+                            self.preempted = true;
+                            self.hid_next = Some(self.now);
+                            self.cancel_connect();
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -666,6 +728,30 @@ impl Host {
             (a.kind == 1).then(|| self.bonds.iter().position(|b| b.irk.is_some_and(|k| super::crypto::resolves(&k, &a.msb())))).flatten()
         })
     }
+    /// Whether this address is (or resolves to) a bonded keyboard or mouse.
+    fn hid_bond(&self, a: &Addr) -> bool {
+        self.bond_of(a).is_some_and(|b| self.bonds[b].hid)
+    }
+    /// Whether attribute `handle` on link index `i` lies in the HID service
+    /// its discovery found.
+    fn in_hid(&self, i: usize, handle: u16) -> bool {
+        self.links[i].client.services.iter().any(|s| s.2 == HID_SERVICE && s.0 <= handle && handle <= s.1)
+    }
+    /// Whether an app may use attribute `handle` on link index `i`: inside a
+    /// service its discovery found, and not the HID service.
+    fn app_handle(&self, i: usize, handle: u16) -> bool {
+        self.links[i].client.services.iter().any(|s| s.2 != HID_SERVICE && s.0 <= handle && handle <= s.1)
+    }
+    /// Whether a new pairing with this strength may replace bond `b`: only
+    /// one the user started from Settings, and never with a weaker one
+    /// (Just Works over numeric comparison or a passkey).
+    fn may_replace(&self, b: usize, authenticated: bool, system_pair: bool) -> bool {
+        system_pair && (authenticated || !self.bonds[b].authenticated)
+    }
+    /// The pairing on link index `i` was asked for by a system client (Settings).
+    fn system_pair(&self, i: usize) -> bool {
+        self.links[i].pair_only || self.links[i].pair_for.is_some_and(|c| self.system(c))
+    }
     fn name_of(&self, a: &Addr) -> String {
         if let Some(b) = self.bond_of(a) {
             if !self.bonds[b].name.is_empty() {
@@ -687,14 +773,36 @@ impl Host {
         };
         if status != 0 {
             if owner < CLIENTS {
-                let mut s = String::from(if self.cancelled { "error connect timeout " } else { "error connect " });
+                let head = if self.preempted {
+                    "error connect busy "
+                } else if self.cancelled {
+                    "error connect timeout "
+                } else {
+                    "error connect "
+                };
+                let mut s = String::from(head);
                 peer.text_into(&mut s);
                 self.line(owner, s);
             }
             self.cancelled = false;
+            self.preempted = false;
             return;
         }
         self.cancelled = false;
+        self.preempted = false;
+        // A bonded keyboard or mouse is the system's: an app whose
+        // connection reached one (its address resolved to the bond) does
+        // not get the link; HID takes it.
+        let owner = if owner < CLIENTS && central && !pair && self.hid_bond(&peer) {
+            let mut s = String::from("error connect ");
+            peer.text_into(&mut s);
+            self.line(owner, s);
+            HID
+        } else {
+            owner
+        };
+        let pair_for = (pair && owner < CLIENTS).then_some(owner);
+
         let identity = self.bond_of(&peer).map(|b| self.bonds[b].addr);
         let name = self.name_of(&peer);
         self.links.push(Link {
@@ -711,7 +819,7 @@ impl Host {
             client: gatt::Client::new(),
             mtu: 23,
             hid: None,
-            pair_for: pair.then_some(owner),
+            pair_for,
             pair_only: pair,
             name,
             tries: central.then_some(self.tries),
@@ -759,14 +867,18 @@ impl Host {
         let l = self.links.remove(i);
         self.server.link_gone(h);
         // Failed to be established (nothing heard from the peer): try again, twice.
-        if reason == 0x3e && l.tries.is_some_and(|t| t < 2) && self.state == State::Ready {
+        let again = reason == 0x3e && l.tries.is_some_and(|t| t < 2) && self.state == State::Ready;
+        if again {
             self.retry = Some((l.peer, l.owner, l.pair_only, l.tries.unwrap_or(0) + 1));
         }
         if let Some(hl) = l.hid.as_ref() {
             let mut kb = hl.keyboard.clone_held();
             self.keys.extend(kb.release());
         }
-        if l.smp.as_ref().is_some_and(|s| s.busy()) {
+        // A pairing still going (or Settings' pairing whose link never held)
+        // ends here; one tried again is not over yet.
+        let unreported = l.smp.as_ref().map_or(l.pair_only, |s| s.busy());
+        if unreported && !again {
             self.pair_ended(&l, false, smp::UNSPECIFIED);
         }
         if self.ask.as_ref().is_some_and(|a| a.link == h) {
@@ -937,6 +1049,20 @@ impl Host {
                 self.hid_found(h, f);
                 continue;
             }
+            // An app never sees the HID service (as on Android and in Web
+            // Bluetooth): not in discovery, and no values or reports from it;
+            // notifications only from services its discovery found.
+            let Some(i) = self.at(h) else { continue };
+            let hidden = match &f {
+                Found::Service { uuid, .. } => *uuid == HID_SERVICE,
+                Found::Char { c, .. } => self.in_hid(i, c.decl),
+                Found::Desc { handle, .. } | Found::Value { handle, .. } => self.in_hid(i, *handle),
+                Found::Notified { handle, .. } => !self.app_handle(i, *handle),
+                _ => false,
+            };
+            if hidden {
+                continue;
+            }
             let link = dec(h as u64);
             let s = match f {
                 Found::Service { start, end, uuid, .. } => {
@@ -1027,11 +1153,10 @@ impl Host {
                 for r in reads {
                     l.client.read(HID, r);
                 }
-                if l.pair_only {
-                    // A keyboard or mouse paired from Settings stays connected as the system's.
-                    l.pair_only = false;
-                    l.owner = HID;
-                }
+                // A keyboard or mouse paired from Settings stays connected as
+                // the system's (an app that had the link loses it).
+                let quiet = core::mem::replace(&mut l.pair_only, false);
+                let was = core::mem::replace(&mut l.owner, HID);
                 if let Some(id) = l.identity {
                     if let Some(b) = self.bonds.iter_mut().find(|b| b.addr == id) {
                         if !b.hid {
@@ -1039,6 +1164,9 @@ impl Host {
                             self.dirty = true;
                         }
                     }
+                }
+                if was < CLIENTS && !quiet {
+                    self.line(was, reason_line("disconnected", h, 0x16));
                 }
                 if self.links[i].hid.as_ref().is_some_and(|x| x.reads == 0) {
                     self.hid_subscribe(h);
@@ -1239,6 +1367,21 @@ impl Host {
                 smp::Out::Send(p) => self.send(h, smp::CID, &p),
                 smp::Out::Ask(method, digits) => {
                     let Some(i) = self.at(h) else { continue };
+                    // A device bonded already (by this address, or one its
+                    // address resolves to) is paired again only from Settings,
+                    // and never more weakly: the user is not even asked.
+                    let peer = self.links[i].peer;
+                    if let Some(b) = self.bond_of(&peer) {
+                        if !self.may_replace(b, method != smp::Method::JustWorks, self.system_pair(i)) {
+                            self.note(String::from("bluetooth: pairing refused, bonded already: forget it in Settings first"));
+                            if let Some(mut s) = self.links[i].smp.take() {
+                                let outs = s.abort(KEY_REJECTED);
+                                self.links[i].smp = Some(s);
+                                self.smp_out(h, outs);
+                            }
+                            continue;
+                        }
+                    }
                     let l = &self.links[i];
                     let name = if l.name.is_empty() { String::from("UNNAMED DEVICE") } else { l.name.clone() };
                     self.ask = Some(Ask { link: h, method, digits, name, client: l.pair_for });
@@ -1287,26 +1430,40 @@ impl Host {
         let Some(i) = self.at(h) else { return };
         let peer = self.links[i].peer;
         let identity = keys.identity.map_or(peer, |(kind, b)| Addr { kind, b });
-        self.links[i].identity = Some(identity);
         self.links[i].pending_ltk = None;
+        let system_pair = self.system_pair(i);
+        // The identity the peer sent may claim another device's bond: the
+        // same rule as for its address (smp_out's Ask), now that it is known.
+        let old = self.bonds.iter().position(|b| b.addr == identity).or_else(|| self.bond_of(&peer));
+        if old.is_some_and(|o| !self.may_replace(o, keys.authenticated, system_pair)) {
+            self.note(String::from("bluetooth: pairing refused, its identity is bonded already"));
+            let l = self.links.remove(i);
+            self.pair_ended(&l, false, KEY_REJECTED);
+            self.links.insert(i, l);
+            self.disconnect(h);
+            return;
+        }
+        self.links[i].identity = Some(identity);
         if keys.bond {
             let name = self.links[i].name.clone();
-            let old = self.bonds.iter().position(|b| b.addr == identity || b.addr == peer);
-            let hid = old.is_some_and(|o| self.bonds[o].hid);
             if let Some(o) = old {
                 self.bonds.remove(o);
             }
             if self.bonds.len() >= BONDS {
                 self.bonds.remove(0);
             }
-            self.bonds.push(Bond { addr: identity, irk: keys.irk, ltk: keys.ltk, authenticated: keys.authenticated, hid, name });
+            // A new key is a new device as far as HID goes: it becomes a
+            // keyboard or mouse again only by Settings' discovery below.
+            self.bonds.push(Bond { addr: identity, irk: keys.irk, ltk: keys.ltk, authenticated: keys.authenticated, hid: false, name });
             self.dirty = true;
+            self.scan_update();
         }
         let l = self.links.remove(i);
         self.pair_ended(&l, true, 0);
         self.links.insert(i, l);
-        // Is it a keyboard or mouse? Its services say.
-        if self.links[i].central {
+        // Paired from Settings: is it a keyboard or mouse? Its services say.
+        // An app's own pairing (`secure`) never makes a system HID device.
+        if self.links[i].central && system_pair {
             self.links[i].client.discover(HID);
         }
     }
@@ -1396,6 +1553,11 @@ impl Host {
             }
             ("connect", 1) => match Addr::parse(args[0]) {
                 _ if self.connecting.is_some() => err(self, "busy"),
+                // A bonded keyboard or mouse coming back connects first.
+                _ if self.hid_next.is_some_and(|t| now.saturating_sub(t) < 2_000) => err(self, "busy"),
+                // A bonded keyboard or mouse is the system's alone (its keys
+                // must never reach an app): no app connects to it.
+                Some(a) if self.hid_bond(&a) => err(self, "not allowed: a keyboard or mouse of the system's"),
                 Some(a) => self.connect(a, c, false),
                 None => err(self, "usage: connect aa:bb:cc:dd:ee:ff/p|r"),
             },
@@ -1415,6 +1577,14 @@ impl Host {
                 Some(i) => self.links[i].client.discover(c),
                 None => err(self, "no such link"),
             },
+            // Never the HID service's attributes; an ordinary app's only
+            // inside a service its `discover` found (so it cannot reach a
+            // report by its handle before discovery shows what it is).
+            ("read" | "write" | "send" | "subscribe", _)
+                if link(0).and_then(|h| self.owned(c, h)).zip(handle(1)).is_some_and(|(i, a)| self.in_hid(i, a) || (!system && !self.app_handle(i, a))) =>
+            {
+                err(self, "not allowed: discover first (the HID service is the system's)")
+            }
             ("read", 2) => match (link(0).and_then(|h| self.owned(c, h)), handle(1)) {
                 (Some(i), Some(a)) => self.links[i].client.read(c, a),
                 _ => err(self, "usage: read LINK HANDLE"),
@@ -1615,7 +1785,7 @@ impl Host {
                     self.command(INQUIRY, &[0x33, 0x8b, 0x9e, 4, 0], NOBODY);
                 }
             }
-            ("features", 0) => {
+            ("features", 0) if system => {
                 let mut s = String::from("features ");
                 text::hex_into(&mut s, &self.features.unwrap_or_default());
                 s.push_str(match self.features.map(|f| f[4] & 0x20 == 0) {
@@ -1647,6 +1817,7 @@ impl Host {
             }
         }
         let mut late = Vec::new();
+        let mut timed_out = Vec::new();
         for l in self.links.iter_mut() {
             if l.client.timed_out(now) {
                 late.push(l.handle);
@@ -1655,8 +1826,14 @@ impl Host {
                 let outs = s.tick(now);
                 if !outs.is_empty() {
                     late.push(l.handle);
+                    // After SMP's timeout nothing more is sent on its channel
+                    // (Vol 3 Part H 3.4); whoever asked hears pair-failed.
+                    timed_out.push((l.handle, outs.into_iter().filter(|o| !matches!(o, smp::Out::Send(_))).collect::<Vec<_>>()));
                 }
             }
+        }
+        for (h, outs) in timed_out {
+            self.smp_out(h, outs);
         }
         for h in late {
             self.disconnect(h);

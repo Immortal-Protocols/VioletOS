@@ -168,6 +168,48 @@ fn pairing_refuses_legacy_debug_keys_bad_confirms_and_a_no() {
     bad[40] ^= 1;
     let mut rnd = |b: &mut [u8]| b.copy_from_slice(&a::<32>(PRIV_A)[..b.len()]);
     assert_eq!(s.receive(&bad, &mut rnd)[1], Out::Failed(smp::DHKEY_FAILED));
+    // As initiator, a responder that answers without the SC bit (legacy).
+    let mut s = Smp::new(true, local, peer, [0; 16], 0);
+    s.start();
+    assert_eq!(s.receive(&[smp::PAIRING_RESPONSE, 1, 0, 0x05, 16, 2, 2], &mut zero), vec![Out::Send(vec![smp::FAILED, smp::AUTH_REQUIREMENTS]), Out::Failed(smp::AUTH_REQUIREMENTS)]);
+    // An initiator facing the phone's own scripted keys: key B for the phone,
+    // the responder's key C. `responder` gives the phone's public key PDU.
+    let kc = KeyPair::from_private(a("00000000 00000000 00000000 00000000 00000000 00000000 00000000 00001234")).unwrap();
+    let key_c = [vec![smp::PUBLIC_KEY], pdu(0, &kc.x)[1..].to_vec(), pdu(0, &kc.y)[1..].to_vec()].concat();
+    let initiator = || {
+        let mut s = Smp::new(true, local, peer, [0x11; 16], 0);
+        let mut randoms = [a::<32>(PRIV_B).to_vec(), a::<16>(NA).to_vec()].concat();
+        let mut rnd = |b: &mut [u8]| b.iter_mut().for_each(|x| *x = if randoms.is_empty() { 5 } else { randoms.remove(0) });
+        s.start();
+        let mine = match &s.receive(&[smp::PAIRING_RESPONSE, 1, 0, 0x0d, 16, 2, 2], &mut rnd)[0] {
+            Out::Send(p) => p.clone(),
+            o => panic!("{o:?}"),
+        };
+        (s, mine)
+    };
+    // Our own public key sent back (a reflection): Invalid Parameters.
+    let (mut s, mine) = initiator();
+    assert_eq!(s.receive(&mine, &mut zero), vec![Out::Send(vec![smp::FAILED, smp::INVALID]), Out::Failed(smp::INVALID)]);
+    // A confirm value that does not match the nonce that follows it.
+    let (mut s, _) = initiator();
+    assert_eq!(s.receive(&key_c, &mut zero), vec![]);
+    s.receive(&pdu(smp::CONFIRM, &[0x99; 16]), &mut zero);
+    assert_eq!(s.receive(&pdu(smp::RANDOM, &a::<16>(NB)), &mut zero), vec![Out::Send(vec![smp::FAILED, smp::CONFIRM_FAILED]), Out::Failed(smp::CONFIRM_FAILED)]);
+    // A right confirm, the user's yes, then a DHKey check that is wrong.
+    let (mut s, mine) = initiator();
+    s.receive(&key_c, &mut zero);
+    let pka_x: [u8; 32] = crypto::rev::<32>(mine[1..33].try_into().unwrap());
+    s.receive(&pdu(smp::CONFIRM, &f4(&kc.x, &pka_x, &a(NB), 0)), &mut zero);
+    assert!(matches!(s.receive(&pdu(smp::RANDOM, &a::<16>(NB)), &mut zero)[..], [Out::Ask(Method::Numeric, Some(_))]));
+    assert!(matches!(s.user(true)[..], [Out::Send(_)]));
+    assert_eq!(s.receive(&pdu(smp::DHKEY_CHECK, &[0x42; 16]), &mut zero), vec![Out::Send(vec![smp::FAILED, smp::DHKEY_FAILED]), Out::Failed(smp::DHKEY_FAILED)]);
+    // The same, and the user says the numbers differ: no keys, Numeric Comparison Failed.
+    let (mut s, mine) = initiator();
+    s.receive(&key_c, &mut zero);
+    let pka_x: [u8; 32] = crypto::rev::<32>(mine[1..33].try_into().unwrap());
+    s.receive(&pdu(smp::CONFIRM, &f4(&kc.x, &pka_x, &a(NB), 0)), &mut zero);
+    s.receive(&pdu(smp::RANDOM, &a::<16>(NB)), &mut zero);
+    assert_eq!(s.user(false), vec![Out::Send(vec![smp::FAILED, smp::NUMERIC_FAILED]), Out::Failed(smp::NUMERIC_FAILED)]);
     // The method for each pair of IO capabilities this side meets.
     assert_eq!(smp::method(1, 0x0d, 1, 0x0d), Method::Numeric);
     assert_eq!(smp::method(1, 0x0d, 4, 0x0d), Method::Numeric);
@@ -231,7 +273,7 @@ fn an_app_scans_connects_discovers_reads_writes_and_is_notified() {
     assert_eq!(b.heard("notified"), Some(format!("notified {link} {value} 0102")));
     // Another app sees nothing of this link and cannot use it.
     let _ = app;
-    let other = b.svc.host.open(false).unwrap();
+    let other = b.svc.host.open(false, b"other").unwrap();
     let now = b.air.now_ms;
     b.svc.host.line_in(other, &format!("read {link} {value}"), now);
     assert_eq!(b.svc.host.take(other).as_deref(), Some("ready 00:00:46:76:63:01/p"));
@@ -318,6 +360,7 @@ fn computer(b: &mut Bench) -> usize {
 fn settings_pairs_with_numeric_comparison_and_the_bond_survives_a_restart() {
     let mut b = Bench::new(None);
     let mac = computer(&mut b);
+    b.air.remotes[mac].accept = false;
     b.open(true);
     b.say("scan on");
     b.run_ms(300);
@@ -326,10 +369,12 @@ fn settings_pairs_with_numeric_comparison_and_the_bond_survives_a_restart() {
     let ask = b.svc.host.ask.clone().expect("the phone asks");
     assert_eq!((ask.method, ask.client), (Method::Numeric, b.app));
     assert_eq!(ask.name, "Mac");
-    // Both sides' digits are the same.
-    let theirs = b.air.remotes[mac].heard.len();
-    let _ = theirs;
+    // Both sides' digits are the same (the computer's user has not answered yet).
+    let theirs = b.air.remotes[mac].host.ask.clone().expect("the computer asks too");
+    assert_eq!((theirs.method, theirs.digits), (Method::Numeric, ask.digits));
     b.svc.host.answer(ask.link, true);
+    b.air.remotes[mac].host.answer(theirs.link, true);
+    b.air.remote_line(mac, "status");
     b.run_ms(200);
     assert_eq!(b.heard("paired"), Some(String::from("paired d0:01:02:03:04:05/p")), "{:?}", b.heard);
     assert!(b.logged("bluetooth: paired d0:01:02:03:04:05/p"));
@@ -356,7 +401,7 @@ fn settings_pairs_with_numeric_comparison_and_the_bond_survives_a_restart() {
     assert!(b2.heard("encrypted").is_some_and(|l| l.ends_with(" 1")), "{:?}", b2.heard);
     assert_eq!(b2.svc.host.ask, None);
     // Settings forgets it: the bond goes from the store too.
-    let s = b2.svc.host.open(true).unwrap();
+    let s = b2.svc.host.open(true, b"settings").unwrap();
     let now = b2.air.now_ms;
     b2.svc.host.line_in(s, "forget d0:01:02:03:04:05/p", now);
     b2.run_ms(50);
@@ -477,8 +522,10 @@ fn hid_reports_are_parsed_from_the_report_map() {
     let ev = glue::input_events(&keys, &[], 5);
     assert!(ev.iter().any(|e| e.kind == crate::open::abi::EVENT_KEY_DOWN && e.code == glue::KEY_HID | 0x0b));
     assert!(ev.iter().any(|e| e.kind == crate::open::abi::EVENT_TEXT && e.value == 'H' as i32));
-    // Truncated and malformed maps are refused, not misread.
+    // A map cut short of its last End Collection still reads (each report
+    // it declares is whole); one cut inside an item is refused.
     assert!(hid::parse(&map[..map.len() - 1]).is_some());
+    assert!(hid::parse(&map[..map.len() - 3]).is_none());
     assert!(hid::parse(&[0x05]).is_none());
     // The boot keyboard's map is a valid keyboard.
     let boot = hid::parse(hid::BOOT_KEYBOARD).unwrap();
@@ -499,7 +546,7 @@ fn settings_can_ask_the_controller_about_br_edr() {
     assert_eq!(b.heard("inquiry 66"), Some(String::from("inquiry 66:55:44:33:22:11/p 1c010c")));
     assert_eq!(b.heard("inquiry done"), Some(String::from("inquiry done 1")));
     // An ordinary app may not.
-    let c = b.svc.host.open(false).unwrap();
+    let c = b.svc.host.open(false, b"app").unwrap();
     let now = b.air.now_ms;
     b.svc.host.line_in(c, "inquiry", now);
     b.svc.host.line_in(c, "pair d0:01:02:03:04:05/p", now);
@@ -535,46 +582,8 @@ fn raw_hci_is_for_the_images_apps_and_bluetooth_asks_an_installed_one() {
     assert!(!w.app(scan).listdir("/data").unwrap().iter().any(|n| n.contains("bluetooth")));
 }
 
-/// The pairing prompt through the shipped Display: shown over the app on
-/// screen, answered only by a tap on Display's own button, withdrawn and
-/// refused when the phone locks.
-#[test]
-fn pairing_is_confirmed_on_the_trusted_ui_and_never_over_the_lock_screen() {
-    let mut w = World::boot(Image::new());
-    let settings = w.open_app("settings");
-    let pid = w.app(settings).pid();
-    let mut b = Bench::new(None);
-    computer(&mut b);
-    b.open(true);
-    b.say("scan on");
-    b.run_ms(300);
-    b.say("pair d0:01:02:03:04:05/p");
-    b.run_ms(200);
-    let ask = b.svc.host.ask.clone().unwrap();
-    // The runtime asks Display for the prompt over Settings.
-    let act = b.svc.prompt.step(&mut b.svc.host, pid, false, false);
-    let PromptAct::Show { pid: shown, text } = act else { panic!("{act:?}") };
-    assert_eq!(shown, pid);
-    assert_eq!(&text[..3], b"Mac");
-    let digits = format!("{:06}", ask.digits.unwrap());
-    assert_eq!(&text[24..30], digits.as_bytes());
-    assert_eq!(text[30], glue::PAIR_NUMERIC);
-    let r = crate::open::trusted_ui::prompt(pid, crate::open::sysui::CAP_PAIR, &text);
-    assert_eq!(r.op, crate::protocol::OK);
-    w.settle();
-    assert_eq!(w.mode(), crate::open::sysui::Mode::Prompt);
-    // Display drew the digits (its prompt, not the app's pixels).
-    let code: [u8; 6] = digits.as_bytes().try_into().unwrap();
-    assert!(crate::display::with(|d, _| d.ui.prompt.is_some_and(|p| p.cap == crate::open::sysui::CAP_PAIR && p.code == code && p.kind == 1)));
-    // The user taps PAIR: Display hands back the answer for this pid.
-    w.answer_prompt(true);
-    let answered = crate::open::trusted_ui::take_answer();
-    assert_eq!(answered, Some((pid, true)));
-    assert!(b.svc.prompt.answer(&mut b.svc.host, pid, true));
-    b.run_ms(200);
-    assert!(b.heard("paired").is_some(), "{:?}", b.heard);
-
-    // While the phone is locked no pairing prompt is shown: it fails at once.
+/// Settings asks to pair with the computer: the host's prompt is waiting.
+fn settings_pairing() -> Bench {
     let mut b = Bench::new(None);
     computer(&mut b);
     b.open(true);
@@ -583,21 +592,91 @@ fn pairing_is_confirmed_on_the_trusted_ui_and_never_over_the_lock_screen() {
     b.say("pair d0:01:02:03:04:05/p");
     b.run_ms(200);
     assert!(b.svc.host.ask.is_some());
-    assert_eq!(b.svc.prompt.step(&mut b.svc.host, pid, true, false), PromptAct::Nothing);
+    b
+}
+
+/// The pairing prompt through the shipped Display and trusted_ui.rs's
+/// `bt_prompt` (the gate from Display's own state word, bluetooth.rs
+/// `prompt_gate`): shown over the app on screen and answered only by a tap
+/// on Display's button; waiting while a consent prompt is up; refused at
+/// once while the screen is off, the passcode pad is up or the phone is
+/// locked; withdrawn when the app leaves.
+#[test]
+fn pairing_is_confirmed_on_the_trusted_ui_and_never_over_the_lock_screen() {
+    use crate::open::sysui::{Mode, CAP_PAIR};
+    use crate::open::trusted_ui::{bt_prompt, screen_off, screen_on};
+    let mut w = World::boot(Image::new());
+    let settings = w.open_app("settings");
+    let mut b = settings_pairing();
+    let ask = b.svc.host.ask.clone().unwrap();
+    bt_prompt(&mut b.svc);
+    assert_eq!(w.logged("trusted ui: pairing prompt"), 1);
+    w.settle();
+    assert_eq!(w.mode(), Mode::Prompt);
+    // Display drew the name and the digits (its prompt, not the app's pixels).
+    let digits = format!("{:06}", ask.digits.unwrap());
+    let code: [u8; 6] = digits.as_bytes().try_into().unwrap();
+    assert!(crate::display::with(|d, _| d.ui.prompt.is_some_and(|p| p.cap == CAP_PAIR && p.code == code && p.kind == glue::PAIR_NUMERIC)));
+    assert_eq!(&glue::prompt_text(&ask.name, ask.method, ask.digits)[..3], b"Mac");
+    // The user taps PAIR: Display hands back the answer, which goes to the host.
+    w.answer_prompt(true);
+    assert_eq!(w.logged("trusted ui: pairing confirmed"), 1);
+    bt_prompt(&mut b.svc);
+    b.run_ms(200);
+    assert!(b.heard("paired").is_some(), "{:?}", b.heard);
+    assert_eq!(w.mode(), Mode::App);
+
+    // While a consent prompt is up the pairing waits, then shows over that app.
+    w.install("asker", "caps: mic");
+    let asker = w.open_app("asker");
+    assert_eq!(w.app(asker).sys("consent mic"), "pending");
+    w.settle();
+    let mut b = settings_pairing();
+    bt_prompt(&mut b.svc);
+    b.run_ms(100);
+    assert!(b.svc.host.ask.is_some() && b.heard("pair-failed").is_none(), "{:?}", b.heard);
+    assert_eq!(w.logged("trusted ui: pairing prompt"), 1);
+    w.answer_prompt(false);
+    bt_prompt(&mut b.svc);
+    assert_eq!(w.logged("trusted ui: pairing prompt"), 2);
+    // ...and the app leaves the screen: withdrawn, and the pairing fails.
+    w.front(Some(settings));
+    w.settle();
+    bt_prompt(&mut b.svc);
     b.run_ms(100);
     assert!(b.heard("pair-failed").is_some(), "{:?}", b.heard);
-    // Shown, then the app leaves the screen: withdrawn, and pairing fails.
-    let mut b = Bench::new(None);
-    computer(&mut b);
-    b.open(true);
-    b.say("scan on");
-    b.run_ms(300);
-    b.say("pair d0:01:02:03:04:05/p");
-    b.run_ms(200);
-    assert!(matches!(b.svc.prompt.step(&mut b.svc.host, pid, false, false), PromptAct::Show { .. }));
-    assert_eq!(b.svc.prompt.step(&mut b.svc.host, pid + 1, false, false), PromptAct::Withdraw { pid });
+    w.settle();
+    assert_eq!(w.mode(), Mode::App);
+
+    // The screen off (no passcode yet, so not locked): refused at once.
+    screen_off();
+    let mut b = settings_pairing();
+    bt_prompt(&mut b.svc);
     b.run_ms(100);
-    assert!(b.heard("pair-failed").is_some());
+    assert!(b.heard("pair-failed").is_some() && b.svc.host.ask.is_none(), "{:?}", b.heard);
+    screen_on();
+    w.settle();
+    // The passcode pad up (Settings setting a passcode): refused.
+    assert_eq!(w.app(settings).sys("passcode set"), "ok");
+    w.settle();
+    assert_eq!(w.mode(), Mode::Entry);
+    let mut b = settings_pairing();
+    bt_prompt(&mut b.svc);
+    b.run_ms(100);
+    assert!(b.heard("pair-failed").is_some(), "{:?}", b.heard);
+    w.enter("2468");
+    w.enter("2468");
+    // Locked: refused, and no prompt over the lock screen.
+    screen_off();
+    screen_on();
+    w.settle();
+    assert!(w.locked());
+    let mut b = settings_pairing();
+    bt_prompt(&mut b.svc);
+    b.run_ms(100);
+    assert!(b.heard("pair-failed").is_some(), "{:?}", b.heard);
+    assert_eq!(w.logged("trusted ui: pairing prompt"), 2);
+    assert_eq!(w.mode(), Mode::Lock);
 }
 
 #[test]
@@ -629,4 +708,199 @@ fn a_bluetooth_keyboard_never_types_on_the_lock_screen() {
     assert_eq!(w.app(asker).sys("consent mic"), "pending");
     assert_eq!(glue::recipient(w.rt.focused, covers(), w.rt.foreground), None);
     let _ = PHONE;
+}
+
+// ---- what an app may not do with the system's devices and bonds ----
+
+/// A keyboard paired from Settings (by passkey): the system's HID device.
+fn paired_keyboard(b: &mut Bench) -> (usize, u16) {
+    let (k, report) = keyboard(b);
+    b.open(true);
+    b.say("pair e1:00:00:00:00:0b/p");
+    b.run_ms(200);
+    let ask = b.svc.host.ask.clone().expect("passkey");
+    b.svc.host.answer(ask.link, true);
+    b.air.type_passkey(k, ask.digits.unwrap());
+    b.run_ms(300);
+    assert!(b.svc.host.bonds[0].hid && b.svc.host.bonds[0].authenticated);
+    (k, report)
+}
+
+#[test]
+fn an_app_never_gets_a_keyboards_link_or_its_reports() {
+    let mut b = Bench::new(None);
+    let (k, report) = paired_keyboard(&mut b);
+    b.air.out_of_range(k);
+    b.run_ms(50);
+    // An ordinary app (the bluetooth capability) may not connect to the bonded keyboard.
+    b.open(false);
+    b.heard.clear();
+    b.say("connect e1:00:00:00:00:0b/p");
+    assert!(b.heard("error not allowed").is_some(), "{:?}", b.heard);
+    // An app's attempt elsewhere gives way when the keyboard comes back.
+    b.say("connect c4:11:22:33:44:55/r");
+    b.air.remote_line(k, "advertise Keyboard 1812");
+    b.run_ms(400);
+    assert!(b.heard("error connect busy c4:11:22:33:44:55/r").is_some(), "{:?}", b.heard);
+    assert!(b.logged("bluetooth: hid ready e1:00:00:00:00:0b/p"), "{:?}", b.log);
+    press(&mut b, k, report, "00000b0000000000");
+    assert_eq!(typed(&mut b), "h", "the system has the keyboard");
+    assert!(!b.heard.iter().any(|l| l.starts_with("notified") || l.starts_with("connected")), "{:?}", b.heard);
+
+    // A keyboard nobody paired: an app may connect, but its discovery shows
+    // no HID service and its reports' handles are refused.
+    let mut b = Bench::new(None);
+    let (k, report) = keyboard(&mut b);
+    b.air.remote_line(k, &format!("service {SVC}"));
+    b.air.remote_line(k, &format!("char {CHR} r"));
+    b.open(false);
+    b.say("connect e1:00:00:00:00:0b/p");
+    b.run_ms(100);
+    let link = number_after(&b.heard("connected").expect("connected"), 1);
+    b.say(&format!("read {link} {report}"));
+    assert!(b.heard("error not allowed").is_some(), "before discovery: {:?}", b.heard);
+    b.say(&format!("discover {link}"));
+    b.run_ms(300);
+    assert!(b.heard(&format!("discovered {link}")).is_some(), "{:?}", b.heard);
+    assert!(b.heard.iter().any(|l| l.starts_with("service ") && l.ends_with(SVC)), "its own service is shown: {:?}", b.heard);
+    assert!(!b.heard.iter().any(|l| l.ends_with(" 1812") || l.ends_with(" 2a4d") || l.ends_with(" 2a4b")), "{:?}", b.heard);
+    b.heard.clear();
+    for line in [format!("read {link} {report}"), format!("subscribe {link} {report} notify"), format!("write {link} {} 0100", report + 1)] {
+        b.say(&line);
+    }
+    assert_eq!(b.heard.iter().filter(|l| l.starts_with("error not allowed")).count(), 3, "{:?}", b.heard);
+    // The app pairs it itself (the user says yes on the trusted UI): the bond
+    // is not a system HID device, and the link stays the app's.
+    b.say(&format!("secure {link}"));
+    b.run_ms(100);
+    let ask = b.svc.host.ask.clone().expect("the trusted UI asks");
+    b.svc.host.answer(ask.link, true);
+    b.air.type_passkey(k, ask.digits.unwrap());
+    b.run_ms(300);
+    assert!(b.heard("paired").is_some(), "{:?}", b.heard);
+    assert!(!b.svc.host.bonds[0].hid);
+    assert!(!b.logged("hid ready"));
+}
+
+#[test]
+fn a_pairing_never_replaces_a_bond_from_outside_settings_or_more_weakly() {
+    let mut b = Bench::new(None);
+    let (k, _) = paired_keyboard(&mut b);
+    let bond = b.svc.host.bonds[0].clone();
+    b.air.out_of_range(k);
+    b.run_ms(50);
+    // An app advertises; a device with the keyboard's address and no IO
+    // (Just Works) connects and asks for security.
+    b.open(false);
+    b.say("advertise Chat");
+    let spoof = b.air.add(addr("e1:00:00:00:00:0b/p"), &["service 1812", "char 2a4b r", "char 2a4d rN encrypted"]);
+    b.air.remotes[spoof].host.io = smp::IO_NONE;
+    b.air.remote_line(spoof, "connect 00:00:46:76:63:01/p");
+    b.run_ms(100);
+    let theirs = number_after(b.air.remotes[spoof].heard.iter().rev().find(|l| l.starts_with("connected")).expect("connected"), 1);
+    b.air.remote_line(spoof, &format!("secure {theirs}"));
+    b.run_ms(300);
+    assert_eq!(b.svc.host.ask, None, "the user is not even asked");
+    assert!(b.logged("pairing refused, bonded already"), "{:?}", b.log);
+    assert_eq!(b.svc.host.bonds, vec![bond.clone()], "the keyboard's bond is untouched");
+    assert!(b.air.remotes[spoof].heard.iter().any(|l| l.starts_with("pair-failed") && l.ends_with(" 0e")), "{:?}", b.air.remotes[spoof].heard);
+
+    // Settings may pair a bonded device again, and the new key starts as a
+    // plain bond until its discovery finds the HID service again.
+    let mut b = Bench::new(None);
+    let (k, _) = paired_keyboard(&mut b);
+    let old = b.svc.host.bonds[0].ltk;
+    // (The keyboard lost its keys: it would refuse a new pairing over its
+    // bond by the same rule.)
+    b.air.remotes[k].host.bonds.clear();
+    b.say("pair e1:00:00:00:00:0b/p");
+    b.run_ms(100);
+    let ask = b.svc.host.ask.clone().expect("Settings may pair it again");
+    b.svc.host.answer(ask.link, true);
+    b.air.type_passkey(k, ask.digits.unwrap());
+    b.run_ms(300);
+    assert_eq!(b.svc.host.bonds.len(), 1);
+    assert_ne!(b.svc.host.bonds[0].ltk, old);
+    assert!(b.svc.host.bonds[0].hid && b.svc.host.bonds[0].authenticated);
+    // ...but not with Just Works over a passkey bond.
+    let mut b = Bench::new(None);
+    let (k, _) = paired_keyboard(&mut b);
+    let bond = b.svc.host.bonds[0].clone();
+    b.air.remotes[k].host.io = smp::IO_NONE;
+    b.air.remotes[k].types = false;
+    b.heard.clear();
+    b.say("pair e1:00:00:00:00:0b/p");
+    b.run_ms(300);
+    assert_eq!(b.svc.host.ask, None);
+    assert_eq!(b.heard("pair-failed"), Some(String::from("pair-failed e1:00:00:00:00:0b/p 0e")), "{:?}", b.heard);
+    assert_eq!(b.svc.host.bonds, vec![bond]);
+}
+
+#[test]
+fn a_pairing_that_times_out_or_never_connects_is_reported_to_settings() {
+    // Nobody answers the prompt: SMP's 30 s timeout ends it, and Settings hears.
+    let mut b = Bench::new(None);
+    let mac = computer(&mut b);
+    b.air.remotes[mac].accept = false;
+    b.open(true);
+    b.say("pair d0:01:02:03:04:05/p");
+    b.run_ms(200);
+    assert!(b.svc.host.ask.is_some());
+    b.run_ms(31_000);
+    assert!(b.svc.host.ask.is_none());
+    assert_eq!(b.heard("pair-failed"), Some(format!("pair-failed d0:01:02:03:04:05/p {:02x}", smp::UNSPECIFIED)), "{:?}", b.heard);
+    // Three connections in a row that fail to be established: one pair-failed, at the end.
+    let mut b = Bench::new(None);
+    computer(&mut b);
+    b.open(true);
+    b.air.fail_next = 3;
+    b.say("pair d0:01:02:03:04:05/p");
+    b.run_ms(3000);
+    assert_eq!(b.heard.iter().filter(|l| l.starts_with("pair-failed") || l.starts_with("error")).count(), 1, "{:?}", b.heard);
+}
+
+#[test]
+fn a_closed_clients_place_inherits_nothing_and_one_app_cannot_take_every_place() {
+    let mut b = Bench::new(None);
+    let mac = b.air.add(addr("d0:01:02:03:04:05/p"), &["service 180d", "char 2a37 r encrypted"]);
+    let settings = b.open(true);
+    b.say("pair d0:01:02:03:04:05/p");
+    b.run_ms(50);
+    // Settings leaves the page while the connection is pending; an app opens the same place.
+    b.svc.host.close(settings);
+    b.run_ms(20);
+    b.heard.clear();
+    let app = b.open(false);
+    assert_eq!(app, settings, "the same place");
+    b.air.remote_line(mac, "advertise Mac");
+    b.run_ms(300);
+    assert_eq!(b.svc.host.ask, None, "the pairing went with its requester");
+    assert!(!b.heard.iter().any(|l| l.starts_with("paired") || l.starts_with("mtu") || l.starts_with("pair")), "{:?}", b.heard);
+    // One app holds at most PER_APP places, and apps leave Settings its places.
+    let mut b = Bench::new(None);
+    b.poll();
+    let host = &mut b.svc.host;
+    assert!(host.open(false, b"greedy").is_some() && host.open(false, b"greedy").is_some());
+    assert_eq!(host.open(false, b"greedy"), None);
+    let others: Vec<_> = (0..8).filter_map(|i| host.open(false, format!("app{i}").as_bytes())).collect();
+    assert_eq!(others.len(), glue::bt::host::CLIENTS as usize - 2 - 2);
+    assert!(host.open(true, b"settings").is_some(), "Settings still gets a place");
+}
+
+#[test]
+fn the_trace_never_logs_keys() {
+    let mut b = Bench::new(None);
+    computer(&mut b);
+    b.open(true);
+    b.say("trace on");
+    b.say("pair d0:01:02:03:04:05/p");
+    b.run_ms(200);
+    let ask = b.svc.host.ask.clone().unwrap();
+    b.svc.host.answer(ask.link, true);
+    b.run_ms(200);
+    assert!(b.heard("paired").is_some());
+    let irk = glue::bt::text::hex(&b.svc.host.bonds[0].irk.unwrap().iter().rev().copied().collect::<Vec<_>>());
+    let smp: Vec<&String> = b.log.iter().filter(|l| l.contains(" 6 ")).collect();
+    assert!(smp.iter().any(|l| l.contains("08 (17 bytes, keys not logged)")), "{smp:?}");
+    assert!(!b.log.iter().any(|l| l.contains(&irk)), "{smp:?}");
 }

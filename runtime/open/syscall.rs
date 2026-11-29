@@ -1259,7 +1259,10 @@ impl Runtime {
             }
             "/dev/violet/bluetooth" => {
                 // The system's commands (pair, forget, bonds) for apps with the system capability.
-                match super::btlink::open(self.holds(i, super::policy::Cap::System)) {
+                // Places are counted per app, as the multiplexer's are.
+                let subject = self.subject(i);
+                let app = &subject.name[..(subject.name_len as usize).min(subject.name.len())];
+                match super::btlink::open(self.holds(i, super::policy::Cap::System), app) {
                     Some(client) => Kind::Bluetooth { client },
                     None => return Done(EBUSY),
                 }

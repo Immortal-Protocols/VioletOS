@@ -150,7 +150,7 @@ impl Air {
             random.push((i.wrapping_mul(2_654_435_761).rotate_left(addr.b[0] as u32 % 31) >> 13) as u8 ^ addr.b[1]);
         }
         host.feed(&random);
-        let api = host.open(true).unwrap();
+        let api = host.open(true, b"remote").unwrap();
         host.up(self.now_ms);
         self.remotes.push(Remote { addr, host, adv: Adv::default(), api, heard: Vec::new(), accept: true, types: false, scanning: false, connecting: None });
         let i = self.remotes.len() - 1;
@@ -605,7 +605,7 @@ impl Bench {
     }
     pub fn open(&mut self, system: bool) -> u8 {
         self.poll();
-        let c = self.svc.host.open(system).unwrap();
+        let c = self.svc.host.open(system, if system { b"settings" } else { b"app" }).unwrap();
         self.app = Some(c);
         self.run_ms(50);
         c

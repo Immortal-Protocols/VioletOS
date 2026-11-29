@@ -102,7 +102,7 @@ static mut USB: Option<u8> = None;
 pub fn usb(line: &str) -> bool {
     let c = match unsafe { USB } {
         Some(c) => c,
-        None => match open(true) {
+        None => match open(true, b"usb") {
             Some(c) => {
                 unsafe { USB = Some(c) };
                 c
@@ -165,14 +165,15 @@ fn usb_log() {
 
 // ---- /dev/violet/bluetooth ----
 
-/// A client for an app (`system`: it holds the system capability). None
-/// before /data is read or when every place is taken.
-pub fn open(system: bool) -> Option<u8> {
+/// A client for app `app` (`system`: it holds the system capability). None
+/// before /data is read, or when the host has no place for it (host.rs `open`:
+/// at most PER_APP per app, and places kept for the system's clients).
+pub fn open(system: bool, app: &[u8]) -> Option<u8> {
     let s = service();
     if !s.loaded() {
         return None;
     }
-    s.host.open(system)
+    s.host.open(system, app)
 }
 pub fn close(c: u8) {
     service().host.close(c);

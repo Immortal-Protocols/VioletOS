@@ -82,6 +82,7 @@ pub fn failure(code: &str) -> String {
         "06" => "It wants shorter keys than VioletOS allows.".into(),
         "08" => "Pairing stopped. Try again.".into(),
         "0b" => "The keys did not check out. Try again.".into(),
+        "0e" => "It is paired already. Forget it here first, then pair again.".into(),
         _ => format!("Pairing failed ({code})."),
     }
 }

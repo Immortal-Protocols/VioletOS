@@ -173,13 +173,12 @@ fn note(what: &str) {
 }
 
 /// The Bluetooth host's pairing prompt (bluetooth.rs `PairPrompt`): asked
-/// of Display over the app on screen, only while no consent prompt is up,
-/// never while the phone is locked, asleep or the passcode pad is up (then
-/// the pairing is refused at once).
+/// of Display over the app on screen, only while no consent prompt is up
+/// (it waits), never while the phone is locked, asleep or the passcode pad
+/// is up (then the pairing is refused at once: bluetooth.rs `prompt_gate`).
 fn bt_prompt() {
     let s = st();
-    let blocked = s.word & (ST_LOCKED | ST_ENTRY) != 0 || s.asleep;
-    let busy = s.consent.prompt.is_some() || s.asked.is_some();
+    let (blocked, busy) = super::bluetooth::prompt_gate(s.word, s.asleep, s.consent.prompt.is_some(), s.asked.is_some());
     let front = s.front;
     let bt = super::btlink::service();
     match bt.prompt.step(&mut bt.host, front, blocked, busy) {

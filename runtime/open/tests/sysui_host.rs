@@ -437,6 +437,12 @@ fn sys_command_table() {
     }
     assert!(may("bench", None, &usb).is_ok());
     assert!(may("bench", None, &Caller { covered: true, ..usb }).is_err());
+    // The Bluetooth host's developer client: the cable only, never while locked.
+    for c in [app, front, system, opener, settings, home] {
+        assert!(may("bt", Some("bonds"), &c).is_err());
+    }
+    assert!(may("bt", Some("bonds"), &usb).is_ok());
+    assert!(may("bt", Some("bonds"), &Caller { locked: true, ..usb }).is_err());
     // Focus: the app in front, or Home and the Agent for the user.
     assert!(may("open", None, &app).is_err());
     assert!(may("launch", None, &app).is_err());
