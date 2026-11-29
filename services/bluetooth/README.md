@@ -20,7 +20,7 @@ Slot 23 stays reserved for a Bluetooth service of its own. It is not used yet be
 
 - the controller is reached through two pages Radio shares with the Open Runtime ([targets/moto-g-pure/bt.rs](../../targets/moto-g-pure/bt.rs)), and the multiplexer is in the Open Runtime; Radio has no room (about 1.8 KiB of RAM spare);
 - a separate process costs a package, its own allocator and an IPC protocol, and the handset's catalog had 60 KB free. Even in the Open Runtime the host is about 66 KB of code, so this change raised the handset's catalog bank from 1.25 MiB to 1.4375 MiB ([system/package-manager/README.md](../../system/package-manager/README.md));
-- the host's boundary is already the one a process would have: H4 packets, lines and a store. Moving it means mapping the HCI pages into slot 23 instead of the Open Runtime and carrying the lines over IPC.
+- the host's boundary is already the one a process would have: H4 packets, lines and a store. Moving it means mapping the HCI pages into slot 23 instead of the Open Runtime and carrying the lines over IPC. The network bridge (component 28, [services/net](../net/README.md)) moved the socket pages the same way on AArch64; what slot 23 still needs is listed in the [Open Runtime's README](../../runtime/open/README.md#not-done-yet).
 
 The host holds the multiplexer's place only while something needs it: an open `/dev/violet/bluetooth`, a link, or a bonded keyboard or mouse to wait for. The controller itself runs only while Radio runs the connectivity chip, so Bluetooth still needs Wi-Fi joined (or Phone Internet hosted).
 
