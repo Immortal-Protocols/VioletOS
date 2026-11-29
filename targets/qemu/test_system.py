@@ -589,7 +589,7 @@ AARCH64_SCRIPT = r"""#!/usr/bin/env python3
 import json, mmap, os, re, struct, sys, time
 ram = open(sys.argv[1], "r+b")
 log = mmap.mmap(ram.fileno(), 0x10000, offset=0x49220000 - 0x40000000)
-screen = mmap.mmap(ram.fileno(), 720 * 1600 * 4, offset=0x79450000 - 0x40000000, prot=mmap.PROT_READ)
+screen = mmap.mmap(ram.fileno(), 720 * 1600 * 4 + 4096, offset=0x79450000 - 0x40000000, prot=mmap.PROT_READ)
 LAYERS = json.loads(os.environ["AARCH64_LAYERS"])
 ABI = json.loads(os.environ["AARCH64_ABI"])
 C64 = json.loads(os.environ["AARCH64_C64"])
@@ -677,6 +677,91 @@ print("AArch64 layer: fork without CLONE_VM in a 64-bit C program (copy of memor
 print("AArch64 layer: vma::Layout64 (program, stack, heap and mmap above 4 GiB and moved between launches, "
       "a 64 GiB reservation, no 32-bit alias of a high address, W^X): ok", file=sys.stderr)
 print("AArch64 layer: an app's reads and writes of the timekeeper's timer trap, and its sleep still ends on time: ok", file=sys.stderr)
+# The compositor (system/compositor): Display alone writes scanout. Its frame
+# budget record (scene.rs Budget: "CMPS", ticks a millisecond, compositions,
+# over budget, last, worst, total, kilopixels) follows the frame; the band's
+# rows are Display's colour whatever the app draws.
+def budget():
+    w = struct.unpack_from("<8I", screen, 720 * 1600 * 4 + 64)
+    if w[0] != 0x53504d43:
+        fail(f"no compositor record after the frame ({w[0]:#x}): Display did not compose")
+    return w
+def px(x, y):
+    return struct.unpack_from("<I", screen, (y * 720 + x) * 4)[0]
+BAND_BG, ACCENT, PANEL = 0xff0c0a10, 0xffd1b0fe, 0xff302a39
+low = mmap.mmap(ram.fileno(), 0x4000, offset=0x49000000 - 0x40000000)
+def power():
+    # targets/qemu/power.rs words 17 (held) and 18 (presses); 13 bit 0 the wake line.
+    struct.pack_into("<I", low, 0x2000 + 17 * 4, 1)
+    struct.pack_into("<I", low, 0x2000 + 18 * 4, struct.unpack_from("<I", low, 0x2000 + 18 * 4)[0] + 1)
+    struct.pack_into("<I", low, 0x2000 + 13 * 4, struct.unpack_from("<I", low, 0x2000 + 13 * 4)[0] | 1)
+    time.sleep(0.15)
+    struct.pack_into("<I", low, 0x2000 + 17 * 4, 0)
+def key(k):
+    # Display's keypad (system/compositor/trusted.rs pad_rect): 1-9, DEL 0 OK.
+    n = {"0": 10, "OK": 11}[k] if k in ("0", "OK") else int(k) - 1
+    tap(40 + n % 3 * 220 + 100, 800 + n // 3 * 160 + 70)
+    time.sleep(0.45)
+def enter(pin):
+    for d in pin:
+        key(d)
+    key("OK")
+time.sleep(1)
+before = budget()
+start = len(everything())
+open_icon("settings")
+until("Settings starts", lambda: "settings: ready" in everything()[start:], 60)
+time.sleep(1.5)
+after = budget()
+if after[2] <= before[2] or after[7] < before[7] + 700:
+    fail(f"Settings' frames were not composed by Display (compositions {before[2]} -> {after[2]}, kilopixels {before[7]} -> {after[7]})")
+if px(2, 2) != BAND_BG or px(360, 700) == BAND_BG:
+    fail(f"the band is not Display's over Settings ({px(2, 2):#x} at the band, {px(360, 700):#x} below)")
+per = max(after[1], 1)
+print(f"AArch64 layer: an open app's frames reach scanout only through Display ({after[2] - before[2]} compositions, "
+      f"last {after[4] * 1000 // per} us, worst {after[5] * 1000 // per} us, {after[3]} over the 8 ms budget), the band is Display's: ok", file=sys.stderr)
+# The lock screen is Display's: a passcode set on its pad, the power key
+# locks, the lock screen takes every touch, a wrong passcode is refused and
+# the right one unlocks.
+tap(360, 250 + 5 * 124 + 54)  # Passcode, the menu's sixth row
+until("the Passcode page", lambda: "settings: Passcode" in everything()[start:], 15)
+time.sleep(0.5)
+tap(360, 1060)  # Set passcode (settings pages.rs PASS_SET)
+until("Display's passcode pad", lambda: "trusted ui: passcode pad" in everything()[start:], 15)
+time.sleep(0.8)
+if px(2, 2) != ACCENT or px(45, 805) != PANEL:
+    fail(f"the passcode pad is not on screen ({px(2, 2):#x} at the band, {px(45, 805):#x} on a key)")
+enter("1357")
+time.sleep(0.6)
+enter("1357")
+until("the passcode is saved", lambda: "trusted ui: passcode set" in everything()[start:], 60)
+time.sleep(1)
+n = everything().count("screen off, locked")
+power()
+until("the power key turns the screen off and locks", lambda: everything().count("screen off, locked") > n, 15)
+time.sleep(0.5)
+power()
+until("the screen comes back locked", lambda: "trusted ui: locked" in everything()[start:], 15)
+time.sleep(1)
+if px(2, 2) != ACCENT or px(45, 805) != PANEL:
+    fail(f"the lock screen is not on screen ({px(2, 2):#x} at the band, {px(45, 805):#x} on a key)")
+mark = len(everything())
+tap(360, 400)
+time.sleep(1)
+if "settings:" in everything()[mark:] or "home:" in everything()[mark:]:
+    fail("a touch on the lock screen reached an app")
+enter("0000")
+until("a wrong passcode is counted", lambda: "trusted ui: wrong passcode" in everything()[start:], 60)
+if "trusted ui: unlocked" in everything()[start:]:
+    fail("a wrong passcode unlocked the phone")
+time.sleep(1)
+enter("1357")
+until("the passcode unlocks", lambda: "trusted ui: unlocked" in everything()[start:], 60)
+time.sleep(1)
+if px(2, 2) == ACCENT:
+    fail("the lock screen stayed after the passcode")
+print("AArch64 layer: the trusted UI is Display's: a passcode set on its pad, the power key locks, the lock screen "
+      "keeps its touches from the apps, a wrong passcode is refused and the right one unlocks: ok", file=sys.stderr)
 notes = sorted({l.strip() for l in everything().splitlines() if "unsupported AArch64 system call" in l})
 if notes:
     print("AArch64: note: " + "; ".join(notes), file=sys.stderr)
