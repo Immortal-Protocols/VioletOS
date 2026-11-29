@@ -15,7 +15,6 @@
 //! `--cfg files_bridge`), whose /data it is there: the AArch64 Open Runtime
 //! asks the bridge instead (datalink.rs, with these names).
 use crate::log;
-use crate::protocol::*;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
