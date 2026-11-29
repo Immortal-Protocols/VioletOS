@@ -24,6 +24,10 @@ const HID_SERVICE: Uuid = Uuid::Short(0x1812);
 /// Pairing Failed reason "Key Rejected": a pairing that would replace
 /// another bond (Core v5.4 Vol 3 Part H 3.5.5).
 pub const KEY_REJECTED: u8 = 0x0e;
+/// Random bytes a pairing must find in the pool before it starts (the key
+/// pair's 32 and a nonce's 16, with room): the pool is refilled on every
+/// pass once the generator is seeded, and never is before.
+pub const PAIR_RANDOM: usize = 64;
 /// The host's own procedures (HID, pairing's follow-up): not a client.
 pub const HID: u8 = 0xf0;
 /// Owner of links nobody asked for.
@@ -285,10 +289,10 @@ impl Host {
     pub fn wants_random(&self) -> bool {
         self.random.len() < 256
     }
-    fn take_random(&mut self, out: &mut [u8]) {
-        for b in out.iter_mut() {
-            *b = if self.random.is_empty() { 0 } else { self.random.remove(0) };
-        }
+    /// `out` from the pool, or false with `out` untouched when the pool
+    /// holds fewer: never zeros in place of random bytes.
+    fn take_random(&mut self, out: &mut [u8]) -> bool {
+        draw(&mut self.random, out)
     }
     /// Whether the host needs the controller now: a client, or a bonded
     /// HID device to wait for.
@@ -1259,26 +1263,55 @@ impl Host {
     fn local_addr(&self) -> (u8, [u8; 6]) {
         (self.address.kind, self.address.b)
     }
-    fn irk(&mut self) -> [u8; 16] {
+    /// This side's identity key, made (and saved) the first time from the
+    /// pool, with PAIR_RANDOM bytes left for the pairing; None while the
+    /// generator has given nothing: no key is made of zeros, and no pairing
+    /// starts.
+    fn pairing_irk(&mut self) -> Option<[u8; 16]> {
         if let Some(k) = self.local_irk {
-            return k;
+            return (self.random.len() >= PAIR_RANDOM).then_some(k);
+        }
+        if self.random.len() < 16 + PAIR_RANDOM {
+            return None;
         }
         let mut k = [0u8; 16];
-        self.take_random(&mut k);
+        if !self.take_random(&mut k) {
+            return None;
+        }
         self.local_irk = Some(k);
         self.dirty = true;
-        k
+        Some(k)
+    }
+    /// A pairing refused because the generator is not seeded yet (the
+    /// Bluetooth service gathers its seed between requests, seed.rs): the
+    /// peer is told when it asked (`theirs`), the client that asked hears
+    /// pair-failed, and a link made only to pair goes (its disconnection
+    /// reports it, as for any pairing that never held).
+    fn refuse_unseeded(&mut self, h: u16, theirs: bool) {
+        self.note(String::from("bluetooth: pairing refused: no random bytes yet (the seed is still being gathered)"));
+        if theirs {
+            self.send(h, smp::CID, &[smp::FAILED, smp::UNSPECIFIED]);
+        }
+        if self.link(h).is_some_and(|l| l.pair_only) {
+            self.disconnect(h);
+        } else {
+            self.smp_out(h, Vec::from([smp::Out::Failed(smp::UNSPECIFIED)]));
+        }
     }
     /// Starts pairing on link `h` (this side central).
     fn pair(&mut self, h: u16) {
-        let irk = self.irk();
-        let local = self.local_addr();
-        let now = self.now;
-        let io = self.io;
         let Some(l) = self.link(h) else { return };
         if l.smp.as_ref().is_some_and(|s| s.busy()) {
             return;
         }
+        let Some(irk) = self.pairing_irk() else {
+            self.refuse_unseeded(h, false);
+            return;
+        };
+        let local = self.local_addr();
+        let now = self.now;
+        let io = self.io;
+        let Some(l) = self.link(h) else { return };
         let mut s = Smp::new(true, local, (l.peer.kind, l.peer.b), irk, now);
         s.io = io;
         let outs = s.start();
@@ -1304,7 +1337,10 @@ impl Host {
             return;
         }
         if code == smp::PAIRING_REQUEST && !central && self.links[i].smp.as_ref().map_or(true, |s| !s.busy()) {
-            let irk = self.irk();
+            let Some(irk) = self.pairing_irk() else {
+                self.refuse_unseeded(h, true);
+                return;
+            };
             let local = self.local_addr();
             let io = self.io;
             let l = &mut self.links[i];
@@ -1320,15 +1356,11 @@ impl Host {
             return;
         };
         let mut pool = core::mem::take(&mut self.random);
-        let outs = {
-            let mut rnd = |b: &mut [u8]| {
-                for x in b.iter_mut() {
-                    *x = if pool.is_empty() { 0 } else { pool.remove(0) };
-                }
-            };
-            s.receive(p, &mut rnd)
-        };
+        let (outs, short) = drawing(&mut pool, |rnd| s.receive(p, rnd));
         self.random = pool;
+        // Short of random bytes: nothing made of the stand-ins goes out,
+        // and the pairing ends.
+        let outs = if short { self.note(String::from("bluetooth: pairing ended: random bytes ran out")); s.abort(smp::UNSPECIFIED) } else { outs };
         if let Some(i) = self.at(h) {
             self.links[i].smp = Some(s);
         }
@@ -1351,12 +1383,9 @@ impl Host {
         let Some(i) = self.at(link) else { return };
         let Some(mut s) = self.links[i].smp.take() else { return };
         let mut pool = core::mem::take(&mut self.random);
-        let outs = s.entered(passkey, &mut |b: &mut [u8]| {
-            for x in b.iter_mut() {
-                *x = if pool.is_empty() { 0 } else { pool.remove(0) };
-            }
-        });
+        let (outs, short) = drawing(&mut pool, |rnd| s.entered(passkey, rnd));
         self.random = pool;
+        let outs = if short { s.abort(smp::UNSPECIFIED) } else { outs };
         self.links[i].smp = Some(s);
         self.smp_out(link, outs);
         self.pump();
@@ -1913,4 +1942,33 @@ impl Host {
             }
         }
     }
+}
+
+/// `out` from the front of `pool`, or false with both untouched when it
+/// holds fewer bytes.
+fn draw(pool: &mut Vec<u8>, out: &mut [u8]) -> bool {
+    if pool.len() < out.len() {
+        return false;
+    }
+    let n = out.len();
+    for (o, b) in out.iter_mut().zip(pool.drain(..n)) {
+        *o = b;
+    }
+    true
+}
+
+/// `f` given random bytes from `pool`, and whether it ran short: then it
+/// was handed zeros, and nothing it made may be used.
+fn drawing<T>(pool: &mut Vec<u8>, f: impl FnOnce(&mut dyn FnMut(&mut [u8])) -> T) -> (T, bool) {
+    let mut short = false;
+    let r = {
+        let mut rnd = |b: &mut [u8]| {
+            if !draw(pool, b) {
+                b.fill(0);
+                short = true;
+            }
+        };
+        f(&mut rnd)
+    };
+    (r, short)
 }

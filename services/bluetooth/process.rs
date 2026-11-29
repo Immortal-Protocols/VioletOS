@@ -132,9 +132,10 @@ impl server::Board for Phone {
         hci::send(c, p)
     }
     fn random(&mut self, out: &mut [u8]) -> bool {
-        // Unseeded after start: tried again at most every seed::RETRY_MS,
-        // at the services' priority; otherwise refused (pairing fails).
-        seed() && drbg().fill(out)
+        // Never a gather inside a request (the Open Runtime waits in it):
+        // unseeded, refused, and the host's pairing waits (host.rs
+        // `take_random`); run() gathers after the answer has gone.
+        drbg().fill(out)
     }
     fn display(&mut self, m: Message) -> Message {
         m.call(SLOT_DISPLAY)
@@ -177,9 +178,10 @@ impl seed::Cpu for Core {
 static mut SEEDER: seed::Seeder = seed::Seeder::new();
 
 /// Timer jitter across yields to the services (seed.rs: at their priority,
-/// not at 150, where a yield reaches none of them), until entropy.rs's
-/// estimate says the generator holds 256 bits (else it stays unseeded and
-/// pairing fails rather than use guessable keys). Whether it is seeded.
+/// not at 150, where a yield reaches none of them, and in parts of at most
+/// seed::BUDGET_MS, at most every seed::RETRY_MS), until entropy.rs's
+/// estimate says the generator holds 256 bits (until then pairing waits
+/// rather than use guessable keys). Whether it is seeded.
 fn seed() -> bool {
     unsafe { (*core::ptr::addr_of_mut!(SEEDER)).ensure(drbg(), &mut Core) }
 }
@@ -202,11 +204,11 @@ pub fn run() -> ! {
         heap::HEAP.reset();
         heap::HEAP.add(HEAP, HEAP_BYTES)
     };
+    // Serving comes first: the Open Runtime's btlink::boot() waits in its
+    // first call for this thread, which gathers its seed only between
+    // requests (below).
     if warm {
         server::after_fault(&mut Phone).reply();
-    } else {
-        // At start, at the services' priority (seed.rs), while they run beside it.
-        seed();
     }
     let mut server = server::Server::new(Phone);
     loop {
@@ -215,5 +217,10 @@ pub fn run() -> ! {
             continue;
         }
         server.handle(&m, window()).reply();
+        // Answered: nobody waits on this thread now. While unseeded, one
+        // part of the gather (seed.rs: at most BUDGET_MS, at the services'
+        // priority, at most every RETRY_MS); the Open Runtime's next call
+        // waits for that part at most.
+        seed();
     }
 }

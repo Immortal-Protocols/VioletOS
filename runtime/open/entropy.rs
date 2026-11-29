@@ -139,6 +139,10 @@ pub struct Jitter {
 const LAGS: usize = 8;
 
 impl Jitter {
+    #[allow(dead_code)]
+    pub const fn new() -> Jitter {
+        Jitter { last: 0, steps: [0; LAGS], samples: 0, counted: 0 }
+    }
     pub fn sample(&mut self, t: u32) {
         let step = t.wrapping_sub(self.last);
         self.last = t;
@@ -184,6 +188,51 @@ pub fn gather(drbg: &mut Drbg, next: &mut dyn FnMut() -> u32) -> (u32, u32) {
         }
     }
     (jitter.samples, jitter.bits())
+}
+
+/// `gather` in parts (the Bluetooth service, services/bluetooth/seed.rs):
+/// `jitter` keeps the credit of the earlier parts, so a part cut short
+/// still counts towards the seed, and `next` ends this part by giving None
+/// (its time is up). At most MAX_SAMPLES are taken in one part. Every
+/// sample goes into the generator, which counts as seeded once the credit
+/// of all the parts reaches SEED_BITS. The first sample of a part only
+/// anchors the next step: the gap since the last part is not counted.
+/// Returns the samples this part took.
+#[allow(dead_code)]
+pub fn gather_part(drbg: &mut Drbg, jitter: &mut Jitter, next: &mut dyn FnMut() -> Option<u32>) -> u32 {
+    if drbg.seeded || (drbg.sha)(b"abc")[..8] != [0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea] {
+        return 0;
+    }
+    let mut block = [0u8; INPUT];
+    let mut taken = 0u32;
+    let mut at = 0;
+    let mut first = true;
+    while taken < MAX_SAMPLES {
+        let Some(t) = next() else { break };
+        if core::mem::take(&mut first) && jitter.samples > 0 {
+            jitter.last = t;
+        } else {
+            jitter.sample(t);
+        }
+        taken += 1;
+        block[at..at + 4].copy_from_slice(&t.to_le_bytes());
+        at += 4;
+        if at == INPUT {
+            drbg.update(&block);
+            at = 0;
+            if jitter.bits() >= SEED_BITS {
+                drbg.seeded = true;
+                return taken;
+            }
+        }
+    }
+    if at > 0 {
+        drbg.update(&block[..at]);
+    }
+    if jitter.bits() >= SEED_BITS {
+        drbg.seeded = true;
+    }
+    taken
 }
 
 // `collect` and `boot`, which read this process's timer, are in sys.rs:

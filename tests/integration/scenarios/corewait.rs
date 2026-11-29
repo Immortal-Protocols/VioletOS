@@ -10,6 +10,10 @@
 //!   threads of the yielder's priority, so a gather at 150 held the whole
 //!   priority-100 tier off the core (and gathered no jitter from it), at
 //!   start and again inside a request whenever the generator was unseeded.
+//!   At 100 a thread that never blocks costs each yield a whole timeslice
+//!   (the handset kernel is not MCS): a whole gather took minutes, with the
+//!   Open Runtime waiting for it; now one part takes at most
+//!   seed::BUDGET_MS and the parts' credit adds up.
 //! - The watchdog's gate (platform/sel4/include/watchdog_gate.h) against a
 //!   model of the watchdog chain: with the supervisor's loop stopped, the
 //!   chain alone kept the phone from resetting; the supervisor's heartbeat
@@ -17,10 +21,18 @@
 use crate::btservice::seed::{self, Cpu, Seeder};
 use crate::open::entropy::{self, Drbg};
 
-/// Core 0 as the kernel schedules it (MCS, fixed priorities, round robin
-/// within one): the thread under test yields at `priority`; each other
+/// The handset kernel's scheduler (build/sel4/moto-aarch64/kernel
+/// gen_config.h): not MCS, a 2 ms timer tick, timeslices of 5 ticks.
+const TICK_NS: u64 = 2_000_000;
+const TIMESLICE_TICKS: u64 = 5;
+
+/// Core 0 as the kernel schedules it (fixed priorities, round robin within
+/// one, no MCS): the thread under test yields at `priority`; each other
 /// thread that is ready at that priority or above then runs one turn (one
-/// above it would have preempted already), one below it does not run.
+/// above it would have preempted already), one below it does not run. A
+/// thread that never blocks (`hog`) runs until its timeslice ends at a
+/// timer tick, 5 ticks on; one that sometimes blocks (`jitter_ms`) runs
+/// between 1 ms and a timeslice.
 struct Core0 {
     now_ns: u64,
     priority: u32,
@@ -36,6 +48,10 @@ struct Other {
     /// Always ready (a service with work queued, USB Diagnostics' spin
     /// after traffic), else ready with `pending` turns of work.
     busy: bool,
+    /// Never blocks: each turn is a whole timeslice.
+    hog: bool,
+    /// Blocks after a turn of 1 ms up to a timeslice.
+    jitter_ms: bool,
     pending: u32,
     turns: u32,
     /// When its last pending turn ran.
@@ -57,10 +73,18 @@ impl Core0 {
     }
 }
 fn service(name: &'static str, pending: u32) -> Other {
-    Other { name, priority: 100, busy: false, pending, turns: 0, done_ns: None }
+    Other { name, priority: 100, busy: false, hog: false, jitter_ms: false, pending, turns: 0, done_ns: None }
 }
 fn busy(name: &'static str) -> Other {
-    Other { name, priority: 100, busy: true, pending: 0, turns: 0, done_ns: None }
+    Other { name, priority: 100, busy: true, hog: false, jitter_ms: false, pending: 0, turns: 0, done_ns: None }
+}
+/// A priority-100 thread that never blocks (a driver spinning on a register).
+fn hog(name: &'static str) -> Other {
+    Other { hog: true, ..busy(name) }
+}
+/// One that runs for a millisecond up to a timeslice, then waits.
+fn worker(name: &'static str) -> Other {
+    Other { jitter_ms: true, ..busy(name) }
 }
 impl Cpu for Core0 {
     fn set_priority(&mut self, priority: u32) -> bool {
@@ -78,8 +102,17 @@ impl Cpu for Core0 {
             if o.priority < self.priority || !(o.busy || o.pending > 0) {
                 continue;
             }
+            let (hog, jitter) = (o.hog, o.jitter_ms);
             self.lcg = self.lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            self.now_ns += TURN_NS.0 + (self.lcg >> 33) % (TURN_NS.1 - TURN_NS.0);
+            let r = self.lcg >> 33;
+            if hog {
+                // To the end of its timeslice, at a timer tick.
+                self.now_ns = (self.now_ns / TICK_NS + TIMESLICE_TICKS) * TICK_NS;
+            } else if jitter {
+                self.now_ns += 1_000_000 + r % (TIMESLICE_TICKS * TICK_NS - 1_000_000);
+            } else {
+                self.now_ns += TURN_NS.0 + r % (TURN_NS.1 - TURN_NS.0);
+            }
             let now = self.now_ns;
             let o = &mut self.others[i];
             o.turns += 1;
@@ -140,7 +173,7 @@ fn the_bluetooth_seed_lets_the_services_on_its_core_run_and_gathers_their_jitter
 }
 
 #[test]
-fn an_unseeded_bluetooth_service_never_gathers_inside_every_request() {
+fn an_unseeded_bluetooth_service_gathers_at_most_every_retry_ms() {
     // Nothing else to run: every yield returns at once, a constant step,
     // which entropy.rs credits with nothing. The generator stays unseeded.
     let mut core = Core0::new(vec![]);
@@ -150,9 +183,10 @@ fn an_unseeded_bluetooth_service_never_gathers_inside_every_request() {
     let first = core.at(seed::GATHERING);
     assert_eq!(first, entropy::MAX_SAMPLES, "one bounded gather");
     assert_eq!(core.at(seed::SERVING), 0);
-    // The host asks for random bytes on every pass the Open Runtime ticks
-    // (runtime/open/bluetooth.rs `poll`): 16 ms apart for a few seconds.
-    // Each is refused at once; no gather holds the request the Open Runtime waits in.
+    // The Open Runtime calls the service on every pass it ticks
+    // (runtime/open/bluetooth.rs `poll`): 16 ms apart for a few seconds,
+    // and the service tries after each answer (process.rs). Each try
+    // returns at once within RETRY_MS of the last part.
     for _ in 0..(seed::RETRY_MS / 16 - 1) {
         core.now_ns += 16_000_000;
         assert!(!s.ensure(&mut d, &mut core));
@@ -172,6 +206,86 @@ fn a_bluetooth_service_that_cannot_step_down_does_not_gather_at_150() {
     assert!(!Seeder::new().ensure(&mut d, &mut core));
     assert!(core.yields.is_empty(), "no yield at all: {:?}", core.yields);
     assert!(!d.seeded());
+}
+
+/// The service's loop as process.rs runs it: the Open Runtime calls every
+/// 16 ms (its pass); the service answers, then tries its seed (seed.rs).
+/// The Open Runtime's next call waits for that try. For `seconds`: the
+/// longest the Open Runtime waited for one call (ms), and the tries' lengths.
+fn serve(core: &mut Core0, d: &mut Drbg, s: &mut Seeder, seconds: u64) -> (u64, Vec<u64>) {
+    let end = core.now_ns + seconds * 1_000_000_000;
+    let (mut longest, mut parts) = (0, Vec::new());
+    let mut call_ns = core.now_ns;
+    loop {
+        // The call is taken once the service is back in its receive.
+        longest = longest.max(core.now_ns.saturating_sub(call_ns) / 1_000_000);
+        core.now_ns = core.now_ns.max(call_ns);
+        let answered = core.now_ns;
+        if answered >= end {
+            break;
+        }
+        let gathers = s.gathers;
+        s.ensure(d, core);
+        if s.gathers != gathers {
+            parts.push((core.now_ns - answered) / 1_000_000);
+        }
+        call_ns = answered + 16_000_000;
+    }
+    (longest, parts)
+}
+
+#[test]
+fn a_thread_that_never_blocks_holds_the_open_runtime_for_one_part_at_most() {
+    // At 100, beside the service: Radio's worker spinning on a register
+    // (never blocks), and the usual services. Not MCS: every yield gives the
+    // spinner its whole 10 ms timeslice, a step the same every time, which
+    // entropy.rs credits with nothing. Before, the gather ran its 32768
+    // samples in one go: 330 s at the services' priority, the Open Runtime
+    // waiting in btlink::boot() (or in its request) all that time, and with
+    // it the watchdog's kicks through Display and Touch.
+    let mut core = Core0::new(vec![hog("radio-spin"), service("usb-diagnostics", 3), service("storage", 2)]);
+    let mut d = drbg();
+    let mut s = Seeder::new();
+    let (longest, parts) = serve(&mut core, &mut d, &mut s, 60);
+    let slice_ms = TIMESLICE_TICKS * TICK_NS / 1_000_000;
+    assert!(longest <= seed::BUDGET_MS + slice_ms + 1, "the Open Runtime waited {longest} ms for one call");
+    assert!(parts.iter().all(|&p| p <= seed::BUDGET_MS + slice_ms), "{parts:?}");
+    // A part every RETRY_MS, no more: the Open Runtime's loop is held at
+    // most BUDGET_MS in every RETRY_MS while unseeded.
+    assert_eq!(parts.len() as u64, 60_000 / seed::RETRY_MS, "{parts:?}");
+    assert_eq!(core.at(seed::SERVING), 0);
+    assert!(!d.seeded(), "no credit for a constant step: still unseeded, and pairing waits");
+    // The shipped loop: answer first, then the seed; never inside a request.
+    let process = std::fs::read_to_string("services/bluetooth/process.rs").unwrap();
+    let random = &process[process.find("fn random(&mut self, out: &mut [u8]) -> bool {").unwrap()..];
+    let random = &random[..random.find("\n    }").unwrap()];
+    assert!(!random.contains("seed()"), "random() never gathers: {random}");
+    let run = &process[process.find("pub fn run() -> ! {").unwrap()..];
+    let (before, inside) = run.split_at(run.find("loop {").unwrap());
+    assert!(!before.contains("seed();"), "no gather before the service serves");
+    let answered = inside.find("server.handle(&m, window()).reply();").unwrap();
+    assert!(inside[answered..].contains("seed();"), "the seed after the answer");
+}
+
+#[test]
+fn the_seed_keeps_its_credit_from_part_to_part() {
+    // A thread that runs a millisecond up to a timeslice and then waits:
+    // each yield costs milliseconds, so one part of BUDGET_MS takes a few
+    // dozen samples, far from the 512 that count for 256 bits. The parts'
+    // credit adds up until the generator is seeded.
+    let mut core = Core0::new(vec![worker("radio"), service("storage", 2)]);
+    let mut d = drbg();
+    let mut s = Seeder::new();
+    let (longest, parts) = serve(&mut core, &mut d, &mut s, 600);
+    assert!(d.seeded(), "seeded after {} parts, {} bits", s.gathers, s.bits());
+    assert!(parts.len() > 3, "more than one part's credit was needed: {parts:?}");
+    assert!(longest <= seed::BUDGET_MS + 11, "the Open Runtime waited {longest} ms");
+    // Seeded: no more parts.
+    let n = s.gathers;
+    serve(&mut core, &mut d, &mut s, 30);
+    assert_eq!(s.gathers, n);
+    let mut out = [0u8; 32];
+    assert!(d.fill(&mut out) && out != [0; 32]);
 }
 
 // ---- The watchdog chain ----
