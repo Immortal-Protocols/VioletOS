@@ -74,11 +74,11 @@
  static inline void resetTimer(void)
  {
 +#ifdef CONFIG_PLAT_FOGONA
-+    extern void halt(void);
 +#include <fogona_timeout.h>
++#if VIOLET_FOGONA_EL1_TIMEOUT_TICKS > 0
++    extern void halt(void);
 +    static unsigned long fg_el1_ticks = 0;
 +    fg_el1_ticks++;
-+#if VIOLET_FOGONA_EL1_TIMEOUT_TICKS > 0
 +    if (fg_el1_ticks >= (unsigned long)VIOLET_FOGONA_EL1_TIMEOUT_TICKS)
 +        halt();
 +#endif

@@ -26,6 +26,7 @@ const TCS_RD_ADDR: u8 = 0xf1;
 const CMD_INFO_CHIP_FW_ID_RO: u16 = 0x4003;
 const CMD_INFO_FW_VER_RO: u16 = 0x4005;
 const CMD_TP_DATA_COORDINATES_RO: u16 = 0x4103;
+const CMD_TP_DATA_STATUS_RO: u16 = 0x4125;
 const TOUCH_INFO_SIZE: usize = 112; // vkey(1) + num(1) + 10*msg(70) + debug(40)
 const TCS_TAIL_SIZE: usize = 5;     // ecode(1) + cmd(2) + crc16(2)
 
@@ -195,9 +196,32 @@ fn tcs_read_2cs(cmd: u16, out: &mut [u8]) -> bool {
     true
 }
 
-fn read_touch_packet() -> bool {
+fn tcs_read_touch_1cs(out: &mut [u8; TOUCH_INFO_SIZE]) -> bool {
+    const TOTAL: usize = TOUCH_INFO_SIZE + TCS_TAIL_SIZE;
+    let hdr = pack_tcs_read(CMD_TP_DATA_COORDINATES_RO, TOTAL as u16);
+    let mut tx = [0u8; TOTAL];
+    let mut rx = [0u8; TOTAL];
+    tx[..7].copy_from_slice(&hdr);
+    if !geni_spi_xfer(&tx, &mut rx) {
+        return false;
+    }
+    let crc_got = u16::from_le_bytes([rx[TOTAL - 2], rx[TOTAL - 1]]);
+    let crc_exp = cts_crc16(&rx[..TOTAL - 2]);
+    if crc_got != crc_exp || rx[TOTAL - 5] != 0 {
+        return false;
+    }
+    out.copy_from_slice(&rx[..TOUCH_INFO_SIZE]);
+    true
+}
+
+fn read_touch_packet(irq_low: bool) -> bool {
     let mut info = [0u8; TOUCH_INFO_SIZE];
-    if !tcs_read_2cs(CMD_TP_DATA_COORDINATES_RO, &mut info) {
+    let ok = if irq_low {
+        tcs_read_touch_1cs(&mut info) || tcs_read_2cs(CMD_TP_DATA_STATUS_RO, &mut info)
+    } else {
+        tcs_read_2cs(CMD_TP_DATA_STATUS_RO, &mut info)
+    };
+    if !ok {
         unsafe {
             ERR_READS = ERR_READS.wrapping_add(1);
             telem_set(3, ERR_READS);
@@ -293,7 +317,7 @@ pub extern "C" fn touch_sample(x: *mut u32, y: *mut u32, down: *mut bool) -> boo
             POLL_COUNT
         };
         if irq_low || unsafe { LAST_DOWN } || (poll & 3) == 0 {
-            read_touch_packet();
+            read_touch_packet(irq_low);
         }
         unsafe {
             *x = LAST_X;
