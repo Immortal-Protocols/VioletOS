@@ -8,6 +8,7 @@ pub enum Section {
     Menu,
     Wifi,
     Bluetooth,
+    Display,
     PhoneLink,
     Time,
     AgentApps,
@@ -19,9 +20,10 @@ pub enum Section {
 }
 
 /// The menu, in order (Passcode last but one, so the rows above keep their places).
-pub const MENU: [(Section, &str); 9] = [
+pub const MENU: [(Section, &str); 10] = [
     (Section::Wifi, "Wi-Fi"),
     (Section::Bluetooth, "Bluetooth"),
+    (Section::Display, "Display"),
     (Section::PhoneLink, "Phone Link"),
     (Section::Time, "Date & Time"),
     (Section::AgentApps, "Agent Apps"),
@@ -46,6 +48,9 @@ pub enum Hit {
     PassOff,
     /// Power: power off (tapped twice).
     PowerOff,
+    /// Display brightness bar or quick preset (percent 10..=100).
+    BrightnessBar,
+    BrightnessPreset(u8),
 }
 
 /// An app Violet Agent installed.
@@ -87,6 +92,7 @@ pub struct Status {
     pub relay_failure: u32,
     pub battery: i32,
     pub volume: i32,
+    pub brightness: u8,
     pub city: usize,
     /// The system clock was set from the network ("time" in /dev/violet/sys).
     pub clock_set: bool,
@@ -109,8 +115,8 @@ pub struct View<'a> {
     pub note: &'a str,
 }
 
-const MENU_TOP: i32 = 250;
-const MENU_ROW: i32 = 124;
+const MENU_TOP: i32 = 240;
+const MENU_ROW: i32 = 116;
 
 pub fn menu_rect(i: usize) -> Rect {
     let y = MENU_TOP + i as i32 * MENU_ROW;
@@ -141,6 +147,19 @@ pub const DELETE_ALL: Rect = Rect::new(40, 1300, W as i32 - 40, 1400);
 pub const PASS_SET: Rect = Rect::new(40, 1010, W as i32 - 40, 1110);
 pub const PASS_OFF: Rect = Rect::new(40, 1140, W as i32 - 40, 1240);
 pub const POWER_OFF: Rect = Rect::new(40, 540, W as i32 - 40, 650);
+pub const BRIGHTNESS_BAR: Rect = Rect::new(40, 440, W as i32 - 40, 540);
+pub const BRIGHTNESS_PRESETS: [u8; 4] = [25, 50, 75, 100];
+pub fn brightness_preset_rect(i: usize) -> Rect {
+    let gap = 16;
+    let total_w = W as i32 - 80;
+    let bw = (total_w - gap * 3) / 4;
+    let x = 40 + i as i32 * (bw + gap);
+    Rect::new(x, 580, x + bw, 676)
+}
+pub fn brightness_from_x(x: i32) -> u8 {
+    let frac = ((x - BRIGHTNESS_BAR.x0).clamp(0, BRIGHTNESS_BAR.width()) as u32 * 95) / BRIGHTNESS_BAR.width().max(1) as u32;
+    (5 + frac).clamp(5, 100) as u8
+}
 /// Confirming Power off (View::confirm).
 pub const CONFIRM_POWER: usize = usize::MAX - 1;
 
@@ -170,6 +189,15 @@ pub fn hit(v: &View, x: i32, y: i32) -> Option<Hit> {
         Section::Passcode if PASS_SET.contains(x, y) => Some(Hit::PassSet),
         Section::Passcode if v.status.passcode && PASS_OFF.contains(x, y) => Some(Hit::PassOff),
         Section::Power => POWER_OFF.contains(x, y).then_some(Hit::PowerOff),
+        Section::Display => {
+            if BRIGHTNESS_BAR.contains(x, y) {
+                Some(Hit::BrightnessBar)
+            } else {
+                (0..BRIGHTNESS_PRESETS.len())
+                    .find(|&i| brightness_preset_rect(i).contains(x, y))
+                    .map(|i| Hit::BrightnessPreset(BRIGHTNESS_PRESETS[i]))
+            }
+        }
         _ => None,
     }
 }
@@ -229,6 +257,7 @@ pub fn menu_value(s: &Status, section: Section) -> (String, bool) {
             (true, 0) => ("On".into(), true),
             (true, n) => (format!("On · {n} paired"), true),
         },
+        Section::Display => (format!("{}%", s.brightness), false),
         Section::PhoneLink => {
             let shield = if !s.shield_known { "" } else if s.shield_linked { "Shield linked" } else { "Shield waiting" };
             let relay = match s.relay.as_str() {
@@ -401,6 +430,34 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
             violet::button(c, &f.medium(34.0), POWER_OFF, if confirm { "Tap again to power off" } else { "Power off" }, bg, if confirm { PAPER } else { ALERT });
             if !v.note.is_empty() {
                 f.regular(26.0).centered(c, v.note, 0, W as i32, 720, ALERT);
+            }
+        }
+        Section::Display => {
+            header(c, f, v, "‹ Settings", "Display");
+            let card = Rect::new(40, 230, W as i32 - 40, 400);
+            slab(c, card, 30.0, PAPER_RAISED);
+            f.medium(36.0).draw(c, &format!("Brightness · {}%", s.brightness), 80, 300, CREAM);
+            f.regular(26.0).draw(c, "Tap or slide the bar below to adjust backlight", 80, 352, MUTED);
+
+            // Interactive brightness bar
+            slab(c, BRIGHTNESS_BAR, 28.0, PAPER_RAISED);
+            let fill_w = ((BRIGHTNESS_BAR.width() as u32 * s.brightness.min(100) as u32) / 100).max(48) as i32;
+            let fill = Rect::new(BRIGHTNESS_BAR.x0, BRIGHTNESS_BAR.y0, (BRIGHTNESS_BAR.x0 + fill_w).min(BRIGHTNESS_BAR.x1), BRIGHTNESS_BAR.y1);
+            slab(c, fill, 28.0, VIOLET);
+            f.medium(30.0).centered(c, &format!("{}%", s.brightness), BRIGHTNESS_BAR.x0, BRIGHTNESS_BAR.x1, BRIGHTNESS_BAR.y0 + 62, PAPER);
+
+            // Quick presets (25%, 50%, 75%, 100%)
+            for (i, &pct) in BRIGHTNESS_PRESETS.iter().enumerate() {
+                let r = brightness_preset_rect(i);
+                let active = s.brightness == pct;
+                let bg = if v.pressed == Some(Hit::BrightnessPreset(pct)) {
+                    PAPER_PRESSED
+                } else if active {
+                    VIOLET
+                } else {
+                    PAPER_RAISED
+                };
+                violet::button(c, &f.medium(28.0), r, &format!("{pct}%"), bg, if active { PAPER } else { CREAM });
             }
         }
         Section::About => {

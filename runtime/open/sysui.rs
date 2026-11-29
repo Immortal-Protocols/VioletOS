@@ -196,7 +196,7 @@ const USB: u8 = 8;
 const HOME: u8 = 16;
 const NOT_LOCKED: u8 = 32;
 const NOT_COVERED: u8 = 64;
-const RULES: [(&str, u8); 11] = [
+const RULES: [(&str, u8); 12] = [
     // Synthetic touches: never from an app, never onto system UI.
     ("bench", USB | NOT_COVERED),
     // The Bluetooth host from the Mac (btlink.rs `usb`): a developer's client,
@@ -211,6 +211,7 @@ const RULES: [(&str, u8); 11] = [
     ("sound", FRONT | SYSTEM),
     ("mic", FRONT | NOT_LOCKED),
     ("lock", FRONT | SYSTEM),
+    ("brightness", SYSTEM),
     ("notifications", HOME | NOT_LOCKED),
 ];
 

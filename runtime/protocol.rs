@@ -446,6 +446,9 @@ pub const PROMPT_GONE: u32 = 4;
 pub const SCREEN_LOCK: u32 = 0x5c06;
 /// Where to draw next: the reply's data[0..3] as SHOW's.
 pub const SCREEN_BACK: u32 = 0x5c07;
+/// Set or query panel backlight brightness (value 0..=100, or u32::MAX to query).
+/// Reply arg is the active brightness percent (0..=100).
+pub const SCREEN_BRIGHTNESS: u32 = 0x5c08;
 pub const SYNC_FOCUSED: u32 = 1;
 pub const SYNC_APP: u32 = 2;
 pub const SYNC_INSTALLED: u32 = 4;

@@ -122,6 +122,8 @@ pub struct Display {
     /// What became of the Bluetooth service's pairing prompt (PROMPT_*),
     /// until the service's next SYNC.
     bt_state: u32,
+    /// Panel backlight brightness (0..=100 percent), restored on screen wake.
+    brightness: u8,
 }
 
 impl Display {
@@ -151,6 +153,7 @@ impl Display {
             pair_by: if cfg!(bt_service) { BLUETOOTH } else { OPEN },
             front_pid: 0,
             bt_state: 0,
+            brightness: 100,
         }
     }
 
@@ -176,6 +179,7 @@ impl Display {
             self.comp.clear(hw);
             self.comp.scene.set_power(false);
             self.off = true;
+            hw.set_brightness(0);
             // The screen going off locks the phone, if there is a passcode.
             self.ui.pass.lock();
             self.settle(hw, now);
@@ -243,6 +247,17 @@ impl Display {
             SCREEN_LOCK => {
                 let mut r = Message::result(0);
                 r.arg = self.ui.pass.lock() as u32;
+                r
+            }
+            SCREEN_BRIGHTNESS => {
+                if m.value <= 100 {
+                    self.brightness = m.value as u8;
+                    if !self.off {
+                        hw.set_brightness(self.brightness);
+                    }
+                }
+                let mut r = Message::result(0);
+                r.arg = self.brightness as u32;
                 r
             }
             _ => Message::error(INVALID),
@@ -463,7 +478,11 @@ impl Display {
             self.counts = counts;
             self.dirty = true;
         }
+        let was_off = self.off;
         self.focus(m.value & SYNC_FOCUSED != 0 && !asleep);
+        if was_off && !self.off {
+            hw.set_brightness(self.brightness);
+        }
         self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
         self.work(hw, now);
         let _ = self.idle(now);

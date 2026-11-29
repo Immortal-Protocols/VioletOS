@@ -1542,7 +1542,7 @@ impl Runtime {
                 String::from("ok\n")
             }
             // The passcode, locking, secure prompts and notifications (trusted_ui.rs).
-            Some(verb @ ("passcode" | "lock" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
+            Some(verb @ ("passcode" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
             _ => String::from("error unknown command\n"),
         }
     }

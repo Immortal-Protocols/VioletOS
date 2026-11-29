@@ -465,6 +465,15 @@ impl Runtime {
                 ok(r.op == OK)
             }
             ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),
+            ("brightness", None) => {
+                let r = call(Message::new(EXECUTE, SCREEN_BRIGHTNESS, u32::MAX));
+                alloc::format!("{}\n", r.arg)
+            }
+            ("brightness", Some(val)) => {
+                let Ok(pct) = val.parse::<u32>() else { return String::from("error usage: brightness [0..100]\n") };
+                let r = call(Message::new(EXECUTE, SCREEN_BRIGHTNESS, pct.min(100)));
+                alloc::format!("{}\n", r.arg)
+            }
             ("consent", Some(word)) => {
                 let Some(cap) = Cap::parse(word) else { return String::from("error usage: consent net|mic|camera|bluetooth\n") };
                 // Only a power the app's manifest declares, still unanswered, raises a prompt.

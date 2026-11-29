@@ -2211,6 +2211,12 @@ static void wire(void) {
     mapping = &procs[OPEN_RT].task;
     map_device_rights(0x1400d000, 0x09804000, 12, seL4_CanRead);
   }
+  if (procs[DISPLAY].task.pd) {
+    // DSI0 (0x14014000, strictly after DISP_RDMA0 0x1400d000 in physical order):
+    // panel backlight control via video-mode DCS 0x51 (WRDISBV).
+    mapping = &procs[DISPLAY].task;
+    map_device_rights(0x14014000, 0x09823000, 12, seL4_AllRights);
+  }
   board_device(RADIO, 0x18002000, 0x09015000, 0x09706000); // connectivity MCU and ROM mailbox
   device(RADIO, 0x18004000, 0x09011000, 12);
   device(RADIO,0x18006000,0x09014000,12); // WLAN DMA packet scheduler

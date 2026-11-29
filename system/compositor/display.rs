@@ -79,6 +79,8 @@ pub trait Hardware {
     /// Signal the end of the display engine's next frame (`frame_done`), or
     /// stop: asked for only while a surface waits to be shown.
     fn want_frame_done(&mut self, _on: bool) {}
+    /// Set panel backlight brightness (0..=100 percent; 0 turns backlight off).
+    fn set_brightness(&mut self, _percent: u8) {}
 }
 
 /// What the Open Runtime may draw into: its back surface, and whether

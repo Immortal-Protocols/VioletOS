@@ -44,6 +44,15 @@ const LARB0: usize = 0x0982_1000;
 /// The M4U (0x10205000, read-only): the IOMMU on larb0's way to memory,
 /// which the supervisor programs (system/supervisor/m4u.rs).
 const M4U: usize = 0x0982_2000;
+/// Handset: MIPI DSI0 (0x14014000), for panel backlight DCS 0x51 (WRDISBV)
+/// during video-mode VFP blanking (`DSI_VM_CMD_CON`).
+const DSI0: usize = 0x0982_3000;
+const DSI_START: usize = 0x000;
+const DSI_VM_CMD_CON: usize = 0x130;
+const DSI_VM_CMD_DATA0: usize = 0x134;
+const DSI_VM_CMD_START: u32 = 1 << 16;
+/// Motorola ellis (`djn_nt36525b_a`) factory max-brightness cap from DTBO.
+const PANEL_MAX_BRIGHTNESS: u32 = 0x666;
 /// The supervisor's record of the M4U, read-only (supervisor.c `m4u_state`):
 /// PT_BASE, the protect page, the display ports translated, then the faults
 /// since boot.
@@ -149,6 +158,8 @@ impl Board {
         if !cfg!(moto_board) {
             return;
         }
+        // Start at 100% brightness on boot (DCS 0x51 = 0x666).
+        self.set_brightness(100);
         let mut e = planes::Engine::read(&mut |r| ovl(r));
         if cfg!(all(display_overlay, target_arch = "aarch64")) {
             let record = |i: usize| unsafe { ((M4U_RECORD + 4 * i) as *const u32).read_volatile() };
@@ -462,6 +473,31 @@ impl Hardware for Board {
         // Delivered before and held masked by the kernel: the next one may come.
         if on && self.frame_masked && self.frame_strays < 16 {
             self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
+        }
+    }
+    fn set_brightness(&mut self, percent: u8) {
+        if !cfg!(moto_board) {
+            return;
+        }
+        let p = (percent.min(100)) as u32;
+        let lvl = (p * PANEL_MAX_BRIGHTNESS + 50) / 100;
+        let hi = (lvl >> 8) & 0x07;
+        let lo = lvl & 0xff;
+        // MIPI DCS Long Write (0x39), 3 payload bytes [0x51, hi, lo], injected in VFP blanking.
+        let data0 = 0x51 | (hi << 8) | (lo << 16);
+        let con = (3 << 16) | (0x39 << 8) | (1 << 5) | (1 << 2) | (1 << 1) | 1;
+        unsafe {
+            ((DSI0 + DSI_VM_CMD_DATA0) as *mut u32).write_volatile(data0);
+            ((DSI0 + DSI_VM_CMD_CON) as *mut u32).write_volatile(con);
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("dsb sy");
+            let start = ((DSI0 + DSI_START) as *const u32).read_volatile();
+            ((DSI0 + DSI_START) as *mut u32).write_volatile(start & !DSI_VM_CMD_START);
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("dsb sy");
+            ((DSI0 + DSI_START) as *mut u32).write_volatile(start | DSI_VM_CMD_START);
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("dsb sy");
         }
     }
 }

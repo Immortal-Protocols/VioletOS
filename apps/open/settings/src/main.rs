@@ -46,6 +46,7 @@ fn status() -> Status {
         // A percentage; the handset's Power reports millivolts for now, so hide anything else.
         battery: st.get("battery").and_then(|v| v.parse().ok()).filter(|b| (0..=100).contains(b)).unwrap_or(-1),
         volume: st.get("volume").and_then(|v| v.parse().ok()).unwrap_or(-1),
+        brightness: violet::sys("brightness").trim().parse::<u8>().ok().filter(|&b| b <= 100).unwrap_or(100),
         city: violet::sys("get time.city").parse().ok().filter(|&n: &usize| n < CITIES.len()).unwrap_or(0),
         clock_set: violet::time::network_time().is_some(),
         minute: violet::time::now_utc() / 60,
@@ -179,7 +180,23 @@ impl App {
                 println!("settings: passcode {} -> {}", if hit == Hit::PassSet { "set" } else { "off" }, answer);
                 self.note = if answer == "ok" { String::new() } else { "Couldn't start. Try again.".into() };
             }
+            Hit::BrightnessPreset(pct) => self.set_brightness(pct),
+            Hit::BrightnessBar => {
+                if let Some((x, _)) = self.down {
+                    self.set_brightness(pages::brightness_from_x(x));
+                }
+            }
         }
+    }
+
+    fn set_brightness(&mut self, pct: u8) {
+        let pct = pct.clamp(5, 100);
+        if let Ok(applied) = violet::sys(&format!("brightness {pct}")).trim().parse::<u8>() {
+            self.status.brightness = applied;
+        } else {
+            self.status.brightness = pct;
+        }
+        println!("settings: brightness {}%", self.status.brightness);
     }
 
     fn uninstall(&mut self, apps: &[pages::Installed]) {
@@ -221,13 +238,18 @@ impl App {
             TOUCH_DOWN => {
                 self.down = Some((x, y));
                 self.pressed = pages::hit(&self.view(), x, y);
+                if self.pressed == Some(Hit::BrightnessBar) {
+                    self.set_brightness(pages::brightness_from_x(x));
+                }
                 if self.pressed.is_none() && !matches!(self.confirm, None) {
                     self.confirm = None;
                 }
             }
             TOUCH_MOVE => {
                 self.down = Some((x, y));
-                if self.pressed.is_some() && pages::hit(&self.view(), x, y) != self.pressed {
+                if self.pressed == Some(Hit::BrightnessBar) {
+                    self.set_brightness(pages::brightness_from_x(x));
+                } else if self.pressed.is_some() && pages::hit(&self.view(), x, y) != self.pressed {
                     self.pressed = None;
                 }
             }
@@ -337,7 +359,7 @@ mod preview {
     fn status() -> Status {
         Status {
             wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_linked: true, shield_rules: 3,
-            frozen: vec![], relay: "off".into(), relay_failure: 0, battery: 82, volume: 8, city: 1,
+            frozen: vec![], relay: "off".into(), relay_failure: 0, battery: 82, volume: 8, brightness: 100, city: 1,
             clock_set: true, minute: 29_924_807, // 2026-11-24 02:47 UTC
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
             passcode: true,
