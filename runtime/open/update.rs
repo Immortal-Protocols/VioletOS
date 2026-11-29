@@ -22,13 +22,15 @@
 use crate::protocol::*;
 use alloc::string::String;
 
-use super::fs::Fs;
+use super::Files;
 
 /// Where `app` (/apps/NAME) stages each piece: /data/NAME.ota-staging.
 pub fn staging(app: &str) -> String {
     alloc::format!("/data/{}.ota-staging", app.trim_start_matches("/apps/"))
 }
-const WINDOW: *mut u8 = 0x0913_0000 as *mut u8;
+/// Where the pieces go to Storage: its window (data.rs; on AArch64 the file
+/// bridge's, which it copies there: datalink.rs).
+const WINDOW: *mut u8 = super::data::WINDOW;
 const WINDOW_BYTES: usize = 128 * 512;
 /// In APPSTORE's value: the inactive boot slot (services/storage/storage.rs).
 const SLOT: u32 = 1 << 31;
@@ -40,19 +42,9 @@ pub fn allowed(path: &str) -> bool {
     path == super::wifi::SETTINGS_APP || path == super::appstore::INSTALLER
 }
 
+/// Runtime's APPSTORE request to Storage, waited for (data.rs `app_call`).
 fn storage(op: u32, value: u32, count: u32) -> Message {
-    super::data::settle();
-    let r = Message::new(op, APPSTORE, value).with_arg(count).call(super::sys::SLOT_RUNTIME);
-    if r.op != OK {
-        return r;
-    }
-    loop {
-        let p = Message::new(POLL, 0, r.value).call(super::sys::SLOT_RUNTIME);
-        if p.op != BUSY {
-            return p;
-        }
-        super::sys::pause();
-    }
+    super::data::app_call(op, value, count)
 }
 
 fn number(w: Option<&str>) -> Option<u32> {
@@ -60,26 +52,27 @@ fn number(w: Option<&str>) -> Option<u32> {
 }
 
 /// Copy the staged piece into the window and write it at `sector`.
-fn write(fs: &mut Fs, chunk: &str, sector: u32, exact: Option<usize>) -> Result<u32, &'static str> {
-    let data = fs.contents(chunk).ok_or("nothing staged")?;
+fn write(fs: &mut Files, chunk: &str, sector: u32, exact: Option<usize>) -> Result<u32, &'static str> {
+    let data = fs.with(chunk, |d| d.to_vec()).ok_or("nothing staged")?;
     if data.is_empty() || data.len() > WINDOW_BYTES || exact.is_some_and(|n| n != data.len()) {
         return Err("bad piece size");
     }
     let n = data.len().div_ceil(512);
+    // Before the window is filled: on AArch64 the removal goes through it.
+    let _ = fs.unlink(chunk, false);
     // The window is free of the background write-back's request first (data.rs).
     super::data::settle();
     unsafe {
         core::ptr::copy_nonoverlapping(data.as_ptr(), WINDOW, data.len());
         core::ptr::write_bytes(WINDOW.add(data.len()), 0, n * 512 - data.len());
     }
-    let _ = fs.unlink(chunk, false);
     if storage(EXECUTE, SLOT | sector, n as u32).op != OK {
         return Err("write failed");
     }
     Ok(n as u32)
 }
 
-pub fn command<'a>(path: &str, fs: &mut Fs, mut words: impl Iterator<Item = &'a str>) -> String {
+pub fn command<'a>(path: &str, fs: &mut Files, mut words: impl Iterator<Item = &'a str>) -> String {
     if !allowed(path) {
         return String::from("error only Settings and the agent update the system\n");
     }

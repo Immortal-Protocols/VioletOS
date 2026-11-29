@@ -201,6 +201,10 @@ impl Runtime {
         if component != 0 && self.inventory & (1 << component) == 0 {
             return Message::error(OFFLINE);
         }
+        // The file bridge asks for Storage's lane, and for nothing else.
+        if who == FILES_BRIDGE && m.key != APPSTORE {
+            return Message::error(DENIED);
+        }
         // Locked: nothing else comes to the front (system/compositor/gate.rs).
         if self.locked && gate::locked_refuses(m.op, m.key, who == OPEN_APPS) {
             return Message::error(DENIED);
@@ -279,10 +283,21 @@ impl Runtime {
                 }
                 r
             }
-            (GET, FILE_LIST | FILE_READ)
-            | (EXECUTE, FILE_WRITE | FILE_TRUNCATE | FILE_DELETE)
-            | (GET | EXECUTE, SAVE) => self.forward(who, 6, m),
-            (GET | EXECUTE, APPSTORE) if who == OPEN_APPS => self.forward(who, 6, m),
+            // Storage's private files and checkpoints: not the Open
+            // Runtime's while the file bridge runs (it uses none of them).
+            (GET, FILE_LIST | FILE_READ) | (EXECUTE, FILE_WRITE | FILE_TRUNCATE | FILE_DELETE) | (GET | EXECUTE, SAVE)
+                if who != OPEN_APPS || self.inventory & (1 << FILES_COMPONENT) == 0 =>
+            {
+                self.forward(who, 6, m)
+            }
+            // Storage's window and lane are the file bridge's when it runs
+            // (AArch64): the Open Runtime, which forwards /data's calls
+            // there, holds no Storage capability (services/files).
+            (GET | EXECUTE, APPSTORE)
+                if who == FILES_BRIDGE || (who == OPEN_APPS && self.inventory & (1 << FILES_COMPONENT) == 0) =>
+            {
+                self.forward(who, 6, m)
+            }
             (EXECUTE, PRESENT) if who == self.focus && !self.asleep => {
                 let mut req = Message::new(EXECUTE, PRESENT, who);
                 req.arg = m.value;
@@ -392,6 +407,17 @@ fn publish_status(status: &Message) {
         boot_status.write_volatile(1);
     }
 }
+/// Who may send `op` at all: apps, the Open Runtime and the file bridge.
+/// The file bridge asks for Storage's lane (GET or EXECUTE, checked again
+/// in `dispatch`) and polls or forgets that job's ticket; it subscribes to
+/// no stream.
+fn admits(who: u32, op: u32, key: u32) -> bool {
+    match who {
+        FILES_BRIDGE => matches!(op, POLL | FORGET) || (matches!(op, GET | EXECUTE) && key == APPSTORE),
+        _ => is_app(who) || who == OPEN_APPS,
+    }
+}
+
 pub fn run() -> ! {
     let inventory = crate::lanes::initialize(9, LAUNCHER, Message::new(GET, INVENTORY, 0)).value;
     let mut startup = Startup::begin(inventory);
@@ -411,7 +437,7 @@ pub fn run() -> ! {
     loop {
         let (who, m) = Message::receive(SERVER);
         startup.update(&mut rt.ready);
-        if !is_app(who) && who != OPEN_APPS {
+        if !admits(who, m.op, m.key) {
             Message::error(DENIED).reply();
             continue;
         }
@@ -699,8 +725,11 @@ mod tests {
             assert_eq!(lane_of(&mut rt, who, EXECUTE, RADIO, 0) == Some(7), who == LAUNCHER);
             for op in [GET, EXECUTE] {
                 assert_eq!(lane_of(&mut rt, who, op, RELAY, 0) == Some(7), who == LAUNCHER || who == OPEN_APPS);
-                // The installed-app store on disk belongs to the Open Runtime.
-                assert_eq!(lane_of(&mut rt, who, op, APPSTORE, 0) == Some(6), who == OPEN_APPS);
+                // Storage's lane is the file bridge's while it runs (every
+                // component is, here), the Open Runtime's without one.
+                assert_eq!(lane_of(&mut rt, who, op, APPSTORE, 0), None, "op {op} by {who}");
+                let mut alone = runtime(ALL & !(1 << FILES_COMPONENT), LAUNCHER);
+                assert_eq!(lane_of(&mut alone, who, op, APPSTORE, 0) == Some(6), who == OPEN_APPS);
             }
             assert!(denied(&mut rt, who, EXECUTE, SCAN, 0));
             assert!(denied(&mut rt, who, GET, WIFI_SECRET, 0));
@@ -732,6 +761,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The file bridge reaches Storage's lane and nothing else of Runtime.
+    #[test]
+    fn the_file_bridge_asks_for_storage_only() {
+        for key in 0..256 {
+            for value in [0, 1, OPEN_APPS, 1 << 29, 1 << 31] {
+                for op in [GET, EXECUTE] {
+                    let mut rt = runtime(ALL, LAUNCHER);
+                    assert_eq!(!denied(&mut rt, FILES_BRIDGE, op, key, value), key == APPSTORE, "op {op} key {key} ({value})");
+                }
+            }
+        }
+        // Before dispatch: no stream, no other operation; only its own tickets.
+        for key in 0..256 {
+            for op in [0, SUBSCRIBE, 6, u32::MAX] {
+                assert!(!admits(FILES_BRIDGE, op, key), "op {op} key {key}");
+            }
+            assert_eq!(admits(FILES_BRIDGE, GET, key), key == APPSTORE);
+            assert!(admits(FILES_BRIDGE, POLL, key) && admits(FILES_BRIDGE, FORGET, key));
+        }
+        assert!(admits(OPEN_APPS, SUBSCRIBE, CONTACT) && admits(10, SUBSCRIBE, RADIO) && !admits(0, GET, STATUS) && !admits(15, POLL, 0));
+        let mut rt = runtime(ALL, LAUNCHER);
+        assert_eq!(lane_of(&mut rt, FILES_BRIDGE, EXECUTE, APPSTORE, 1 << 29), Some(6));
+        // While it runs, Storage's private files and checkpoints are not the
+        // Open Runtime's either; without it (32-bit) they are, as before.
+        for (op, key) in [(GET, FILE_LIST), (GET, FILE_READ), (EXECUTE, FILE_WRITE), (EXECUTE, FILE_TRUNCATE), (EXECUTE, FILE_DELETE), (GET, SAVE), (EXECUTE, SAVE)] {
+            assert!(denied(&mut runtime(ALL, LAUNCHER), OPEN_APPS, op, key, 0), "op {op} key {key}");
+            assert_eq!(lane_of(&mut runtime(ALL & !(1 << FILES_COMPONENT), LAUNCHER), OPEN_APPS, op, key, 0), Some(6), "op {op} key {key}");
+            assert_eq!(lane_of(&mut runtime(ALL, LAUNCHER), 10, op, key, 0), Some(6), "op {op} key {key}");
+        }
+        // Without Storage it is offline, as for anyone.
+        assert_eq!(ask(&mut runtime(0, LAUNCHER), FILES_BRIDGE, GET, APPSTORE, 0).0, OFFLINE);
     }
 
     #[test]

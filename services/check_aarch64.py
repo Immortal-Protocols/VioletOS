@@ -126,6 +126,7 @@ def crates(target, out, with_open):
         "procmgr": REPO / "system/procmgr/process.rs",
         "net": REPO / "services/net/process.rs",
         "bluetooth": REPO / "services/bluetooth/process.rs",
+        "files": REPO / "services/files/process.rs",
         "package_manager": REPO / "system/package-manager/process.rs",
     }
     if target == "moto":
@@ -138,7 +139,7 @@ def crates(target, out, with_open):
     if target == "moto":
         manifest.append({"id": 21, "name": "usb-diagnostics"})
         keep = {"launcher", "runtime", "touch", "display", "storage", "power", "radio", "usb-diagnostics",
-                "audio", "open", "camera", "sentinel", "procmgr", "net", "bluetooth"}
+                "audio", "open", "camera", "sentinel", "procmgr", "net", "bluetooth", "files"}
         manifest = [item for item in manifest if item["name"] in keep]
     manifest.append({"id": 9, "name": "package_manager"})
     result = []
@@ -185,17 +186,19 @@ def crates(target, out, with_open):
                            journal=REPO / "services/storage/journal.rs",
                            blockdev=REPO / "services/storage/blockdev.rs")
             body = "storage::storage_task()"
-        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net", "bluetooth") else ""
+        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else ""
         text = ("#![no_std]\n#![allow(dead_code)]\n" + prelude
                 + "".join(f"#[path={json.dumps(str(v))}] mod {k};\n" for k, v in modules.items())
                 + '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n'
                 + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;' + body + "}\n")
-        small = name in ("open", "sentinel", "procmgr", "net", "bluetooth")
+        small = name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
         flags = ["-Copt-level=z" if small else "-Copt-level=s", *(["-Clto=fat"] if small else []), "-Ccodegen-units=1"]
         if target == "moto" and name in ("power", "open", "launcher", "display", "procmgr"):
             flags += ["--cfg", "moto_board"]
         if name == "open":
             flags += ["--cfg", "open_runtime"]
+        if name == "files":
+            flags += ["--cfg", "files_bridge"]
         if name == "sentinel" and target != "moto":
             flags += ["--cfg", "device_root_key"]
         if target == "moto" and name == "storage":

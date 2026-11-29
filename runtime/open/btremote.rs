@@ -15,8 +15,8 @@
 //! and a few times a second otherwise; a tick's answer brings the service's
 //! log lines (logged here, as the host's always were), a HID device's
 //! input for the app in front, and the bond store's comings and goings
-//! (`Bonds`: /data/.bluetooth-sealed in this process's file system, until
-//! the file system has a process of its own). The service seals the store
+//! (`Bonds`: /data/.bluetooth-sealed, which this process carries to the
+//! file bridge, services/files, under its own name). The service seals the store
 //! with a key only Storage and it hold, and loads none it did not seal.
 //!
 //! The names and signatures are hci.rs's (module `hci`) and btlink.rs's
@@ -441,18 +441,17 @@ pub mod btlink {
     /// the passcode pad, a prompt): there it is dropped.
     #[cfg(target_os = "none")]
     pub fn tick(rt: &mut super::super::Runtime) {
-        use super::super::{abi, fs, sys, trusted_ui};
-        struct Files<'a>(&'a mut fs::Fs);
+        use super::super::{abi, sys, trusted_ui, vfs};
+        // /data is the file bridge's on AArch64 (vfs.rs): `with` and
+        // `replace` carry the store there under the runtime's own name.
+        struct Files<'a>(&'a mut vfs::Files);
         impl Bonds for Files<'_> {
             fn load(&mut self) -> Option<Vec<u8>> {
-                Some(self.0.contents(BONDS_FILE).map(|b| b.to_vec()).unwrap_or_default())
+                Some(self.0.with(BONDS_FILE, |b| b.to_vec()).unwrap_or_default())
             }
             fn save(&mut self, bytes: &[u8]) {
                 let now = (sys::now_ns() / 1_000_000_000) as u32;
-                if let Some(f) = self.0.writable(BONDS_FILE, true, true, now) {
-                    f.clear();
-                    f.extend_from_slice(bytes);
-                }
+                let _ = self.0.replace(BONDS_FILE, bytes, now);
             }
         }
         let data = state().data && trusted_ui::opened();

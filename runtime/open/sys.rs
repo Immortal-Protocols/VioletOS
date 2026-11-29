@@ -180,6 +180,11 @@ pub use pages::*;
 pub const FRAMEBUFFER: usize = 0x0800_0000;
 pub const FRAMEBUFFER1: usize = 0x0880_0000;
 pub const LOG_PAGE: usize = 0x0900_0000;
+/// The 64 KiB window shared with Storage (data.rs): AArch32 only. On
+/// AArch64 the file bridge (services/files) maps it, not this process, and
+/// its own window with this process is FILES_WINDOW (datalink.rs).
+pub const STORAGE_WINDOW: usize = 0x0913_0000;
+pub const FILES_WINDOW: usize = 0x091b_0000;
 pub const INITFS: usize = 0x1000_0000;
 pub const INITFS_BYTES: usize = 0x0600_0000;
 pub const POOL_VA: usize = 0x2000_0000;

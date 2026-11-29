@@ -38,6 +38,8 @@ shipped! {
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
     fs = "../../../runtime/open/fs.rs";
+    // What the system calls do to a file by path (the file bridge runs it too).
+    fileops = "../../../runtime/open/fileops.rs";
     shield = "../../../runtime/open/shield.rs";
     scorer_model = "../../../runtime/open/scorer_model.rs";
     scorer = "../../../runtime/open/scorer.rs";
@@ -77,6 +79,11 @@ shipped! {
     // runtime/open/mod.rs includes it the same way: the AArch64 call translation.
     arch = "../../../runtime/arch/mod.rs";
 }
+
+/// The files the shipped code names (runtime/open/vfs.rs): here the
+/// in-memory file system itself, /data included (the AArch32 form; the
+/// file bridge's is tested in tests/integration/filebridge).
+pub type Files = fs::Fs;
 
 /// What server.rs and proto.rs name beside them.
 pub use arch::signal64;

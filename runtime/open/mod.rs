@@ -12,6 +12,9 @@ pub mod abi64;
 pub mod arch;
 pub mod contain;
 pub mod appstore;
+// /data and its write-back to Storage: on AArch64 in the file bridge
+// (component 29, services/files), which datalink.rs asks; on AArch32 here.
+#[cfg_attr(target_arch = "aarch64", path = "datalink.rs")]
 pub mod data;
 #[cfg(moto_board)]
 pub mod display;
@@ -19,6 +22,10 @@ pub mod device;
 pub mod flip;
 pub mod frames;
 pub mod fs;
+pub mod fileops;
+/// The files apps see by path (fs.rs here, /data in the file bridge on AArch64).
+pub mod vfs;
+pub use vfs::{Files, Who};
 // The Bluetooth controller's HCI and the host: on AArch64 in the Bluetooth
 // service (component 23, services/bluetooth), which btremote.rs asks under
 // hci.rs's and btlink.rs's names; on AArch32 here.
@@ -273,7 +280,7 @@ const RESERVE_PAGES: usize = 32 * sys::MIB_PAGES;
 pub struct Runtime {
     pub k: Kernel,
     pub pool: Pool,
-    pub fs: fs::Fs,
+    pub fs: Files,
     /// Installed apps kept on disk (appstore.rs).
     pub store: appstore::Store,
     pub apps: [Option<App>; MAX_APPS],
@@ -424,7 +431,7 @@ impl Runtime {
         // The pages apps may map (system/procmgr/frames.rs): the pool less
         // the heaps below and the unpacked image above. Until this, none.
         memory::seal();
-        let mut fs = fs::Fs::new(image);
+        let mut fs = Files::new(image);
         // The volume is encrypted (services/storage/mount.rs): its key first.
         // A passcode locks the phone before anything is shown, and /data and
         // the installed apps stay closed until it is typed (`open_data`).
@@ -433,6 +440,17 @@ impl Runtime {
         // makes it here), then Display, which owns the passcode, reads the
         // key block too and locks if one is set (trusted_ui.rs).
         let _ = data::unlock(&mut entropy);
+        // What the bridge and Runtime answer, not what they should: the
+        // bridge's start count (0 if it never answered the unlock), and
+        // Runtime's answer to this process for Storage's lane and its
+        // private files (DENIED, 1, while the bridge runs).
+        #[cfg(target_arch = "aarch64")]
+        log!(
+            "files: the file bridge (component 29) answers (start {}); Runtime refuses this process Storage's lane ({}) and files ({})",
+            data::starts(),
+            request(GET, APPSTORE, 0).op,
+            request(GET, FILE_LIST, 0).op
+        );
         // The surfaces are device memory nobody cleared: black before
         // anything shows, drawn into the one Display does not show (after a
         // restart of this process it may still show the other).
@@ -441,8 +459,16 @@ impl Runtime {
         trusted_ui::boot();
         let store = if trusted_ui::opened() {
             data::load(&mut fs);
+            // Emulator test images only (cfg files_fault_probe): the file
+            // bridge faults on a request, the supervisor starts it alone
+            // again, this call gets EIO and /data is read into it again.
+            #[cfg(all(target_arch = "aarch64", files_fault_probe))]
+            {
+                let got = data::probe_fault();
+                log!("files: a fault in the file bridge (probe) restarted it alone: the request got {}, then {} restart, /data kept {}", got, data::restarts(), data::kept());
+            }
             btlink::data_ready();
-            appstore::Store::load(&mut fs, &mut data::AppWindow)
+            appstore::Store::load(fs.local_mut(), &mut data::AppWindow)
         } else {
             log!("/data: closed until the passcode is typed");
             appstore::Store::default()
@@ -504,7 +530,7 @@ impl Runtime {
     pub fn open_data(&mut self) {
         let listed = data::load(&mut self.fs);
         btlink::data_ready();
-        self.store = appstore::Store::load(&mut self.fs, &mut data::AppWindow);
+        self.store = appstore::Store::load(self.fs.local_mut(), &mut data::AppWindow);
         self.book = manifest::Book::load(&mut self.fs);
         // The Shield's mode is read from /data again (guard.rs).
         self.shield.loaded = false;

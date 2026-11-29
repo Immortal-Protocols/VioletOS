@@ -9,7 +9,7 @@
 //!   - the one installed with it (appstore.rs `Entry::manifest`) when it is
 //!     the Agent-installed /apps/NAME;
 //!   - none otherwise: its own /data, the screen and touch.
-use super::fs::Fs;
+use super::Files;
 use super::policy::{self, Cap, Decision, Grants, Origin, Profile};
 use super::Runtime;
 use alloc::string::String;
@@ -37,13 +37,13 @@ pub struct Book {
 
 impl Book {
     /// At start, after /data and the installed apps are loaded.
-    pub fn load(fs: &mut Fs) -> Book {
+    pub fn load(fs: &mut Files) -> Book {
         let table = fs.image_contents(MANIFESTS).and_then(|d| core::str::from_utf8(d).ok()).unwrap_or("");
-        let grants = fs.contents(GRANTS).and_then(|d| core::str::from_utf8(d).ok()).map(Grants::parse).unwrap_or_default();
+        let grants = fs.with(GRANTS, |d| core::str::from_utf8(d).ok().map(Grants::parse)).flatten().unwrap_or_default();
         // Once, on the first start with per-app /data: the shared settings
         // move out of Settings' namespace (a rename is kept as two commits,
         // the new name first, so a power cut leaves at least one).
-        if fs.stat(SETTINGS).is_none() && fs.contents(OLD_SETTINGS).is_some() {
+        if fs.stat(SETTINGS).is_none() && fs.with(OLD_SETTINGS, |_| ()).is_some() {
             match fs.rename(OLD_SETTINGS, SETTINGS) {
                 Ok(()) => log!("policy: shared settings moved to {}", SETTINGS),
                 Err(e) => log!("policy: could not move the shared settings ({})", e),
@@ -211,9 +211,7 @@ impl Runtime {
     }
     fn save_grants(&mut self) {
         let text = self.book.grants.format();
-        if let Some(f) = self.fs.writable(GRANTS, true, true, 0) {
-            *f = text.into_bytes();
-        }
+        let _ = self.fs.replace(GRANTS, text.as_bytes(), 0);
     }
 }
 

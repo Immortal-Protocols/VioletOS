@@ -64,7 +64,7 @@ struct process {
 // Camera (25) serves the image sensors to the Open Runtime.
 enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = COUNT + 9,
        CAMERA = COUNT + 10,
-       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 4, LANE_BASE = 0x07400000,
+       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 5, LANE_BASE = 0x07400000,
        RUNTIME_AUDIO_SLOT = 2, AUDIO_POWER_SLOT = 6, CAMERA_POWER_SLOT = 6,
        // Badges 16 and up mean faults, so Audio's and Camera's supervisor
        // requests use app identities that never hold the lifecycle endpoint.
@@ -94,7 +94,7 @@ enum { SENTINEL_ROOT_KEY = 0x09320000 };
 // with an Open Runtime and no process manager is refused (parse).
 enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
        PM_SLOT_CNODE = 3, PM_SLOT_PD = 4, PM_SLOT_ASID = 5, PM_SLOT_KERNEL = 6, PM_SLOT_AUTHORITY = 7,
-       PM_SLOT_FAULT_EP = 8, PM_SLOT_RT_CNODE = 9, PM_SLOT_RT_PD = 10, PM_SLOT_POOL = 16,
+       PM_SLOT_FAULT_EP = 8, PM_SLOT_RT_CNODE = 9, PM_SLOT_RT_PD = 10, PM_SLOT_FILES_PD = 11, PM_SLOT_POOL = 16,
        PM_WINDOW = 0x09300000, PM_STATUS = 0x09310000, OPEN_PM_WINDOW = 0x09180000,
        OPEN_PM_STATUS = 0x09170000, PM_WINDOW_PAGES = 16,
        // The Open Runtime's own kernel objects: its endpoints, Reply objects
@@ -132,6 +132,23 @@ enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BY
 enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0xf0000,
        BT_WINDOW = 0x09300000, OPEN_BT_WINDOW = 0x091a0000, BT_WINDOW_PAGES = 16, BT_STACK_PAGES = 16,
        BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000 };
+// The file bridge (29, services/files/), AArch64 only: open apps' /data and
+// its write-back to Storage. It maps Storage's 64 KiB window (the installed
+// apps' extent and /data's requests: at 0x0d300000 in Storage, here at
+// FILES_STORAGE_WINDOW) instead of the Open Runtime, and holds a Runtime
+// endpoint under its own badge (FILES_RUNTIME_BADGE), on which Runtime
+// serves Storage's lane (APPSTORE) and nothing else, and refuses that lane
+// to the Open Runtime when the bridge runs. The Open Runtime forwards its
+// apps' file calls under /data over one endpoint (its slot OPEN_SLOT_FILES)
+// and a 64 KiB window, and holds no Storage capability. The process manager
+// maps the bridge's heap from the pool (runtime/open/pages.rs
+// FILES_HEAP_PAGES), so it gets the bridge's VSpace (PM_SLOT_FILES_PD). A
+// fault in it restarts it alone (files_warm_restart). An AArch64 catalog
+// with an Open Runtime and no file bridge is refused (parse); the 32-bit
+// Open Runtime keeps /data itself and its catalog has no bridge.
+enum { FILES = NET + 1, OPEN_SLOT_FILES = 27, FILES_SLOT_RUNTIME = 2, FILES_SLOT_TCB = 12, FILES_RUNTIME_BADGE = 3,
+       FILES_WINDOW = 0x09300000, FILES_STORAGE_WINDOW = 0x09310000, OPEN_FILES_WINDOW = 0x091b0000,
+       FILES_WINDOW_PAGES = 16 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
 // its image may run on up to 0x180000, well below its IPC buffer at 0x200000.
@@ -253,7 +270,7 @@ static unsigned package_version(const struct package *p) {
 // below the stack at 0x13e000 (Runtime: 0x38000, under its larger stack).
 static bool own_stack(unsigned id) {
   return id == TOUCH || id == DISPLAY || id == STORAGE || id == RADIO || id == POWER ||
-         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT;
+         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES;
 }
 static unsigned package_window(unsigned id) {
   return id == RUNTIME ? 0x38000 : id == OPEN_RT ? OPEN_WINDOW : own_stack(id) ? SERVICE_WINDOW : 0x3e000;
@@ -270,7 +287,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
-  allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT));
+  allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT || p->id == FILES));
 #ifdef VIOLET_MOTO
   allowed_id |= p->id == USB_DIAG;
 #endif
@@ -356,6 +373,9 @@ static bool parse(const struct archive *a, unsigned limit) {
   // Nor without the Bluetooth service, which holds its HCI and the host (services/bluetooth).
   if (VM_AARCH64 && found[OPEN_RT] && !found[BT])
     return false;
+  // Nor without the file bridge, which holds its /data (services/files).
+  if (VM_AARCH64 && found[OPEN_RT] && !found[FILES])
+    return false;
   catalog_floors = floor_bytes ? floors : 0;
   catalog_floor_bytes = floor_bytes;
   for (unsigned i = 1; i < COUNT; i++)
@@ -371,6 +391,7 @@ static bool parse(const struct archive *a, unsigned limit) {
   procs[PROCMGR].package = found[PROCMGR];
   procs[NET].package = found[NET];
   procs[BT].package = found[BT];
+  procs[FILES].package = found[FILES];
   return true;
 }
 static void grant(struct task *t, unsigned slot, seL4_CPtr ep, unsigned badge,
@@ -930,6 +951,7 @@ static const char *title(const struct package *p) {
   if (p->id == PROCMGR) return "PROCESS MANAGER";
   if (p->id == NET) return "NETWORK BRIDGE\0";
   if (p->id == BT) return "BLUETOOTH\0\0\0\0\0\0";
+  if (p->id == FILES) return "FILE BRIDGE\0\0\0\0";
   if (p->id == AUDIO) return audio_name;
   if (p->id == OPEN_RT) return open_name;
   return p->id >= 11 ? (const char *)p->bytes + p->size - 16 : names[p->id];
@@ -948,10 +970,10 @@ static bool update_catalog(unsigned id, bool remove) {
   if (remove && id >= STORAGE && id <= POWER) return false;
 #endif
   bool known = (id > 0 && id < COUNT && id != PACKAGES) || id == AUDIO || id == OPEN_RT || id == CAMERA;
-  known |= id == SENTINEL || id == PROCMGR || (VM_AARCH64 && (id == NET || id == BT));
+  known |= id == SENTINEL || id == PROCMGR || (VM_AARCH64 && (id == NET || id == BT || id == FILES));
   // The Open Runtime does not run without the Sentinel, the process manager
-  // and (AArch64) the network bridge and the Bluetooth service (parse): they stay.
-  if (remove && (id == SENTINEL || id == PROCMGR || id == NET || id == BT) && procs[OPEN_RT].package) return false;
+  // and (AArch64) the network bridge, the Bluetooth service and the file bridge (parse): they stay.
+  if (remove && (id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES) && procs[OPEN_RT].package) return false;
 #ifdef VIOLET_MOTO
   if (usb_trial_bytes && id != USB_DIAG) return false;
   if (id == USB_DIAG) known = !remove && usb_trial_bytes && usb_trial_generation == generation;
@@ -1213,6 +1235,8 @@ static inline bool bt_page(seL4_Word va) {
 static inline struct task *bt_task(struct task *open) {
   return procs[BT].task.pd ? &procs[BT].task : VM_AARCH64 ? 0 : open;
 }
+// Who maps Storage's window: the file bridge when it runs, else the Open Runtime.
+static inline bool files_run(void) { return procs[FILES].task.pd != 0; }
 static void give_open(unsigned slot, seL4_CPtr cap) {
   check(seL4_CNode_Copy(procs[OPEN_RT].task.caps, slot, OPEN_BITS, seL4_CapInitThreadCNode, cap, SEL4_DEPTH,
                         seL4_AllRights));
@@ -1239,6 +1263,8 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   give_pm(PM_SLOT_FAULT_EP, fault_ep);
   give_pm(PM_SLOT_RT_CNODE, t->caps);
   give_pm(PM_SLOT_RT_PD, t->pd);
+  // The file bridge's heap is the process manager's to map (pages.rs FILES_HEAP_PAGES).
+  if (files_run()) give_pm(PM_SLOT_FILES_PD, procs[FILES].task.pd);
   procs[PROCMGR].ep = create(ram, seL4_EndpointObject);
   grant(pm, 1, procs[PROCMGR].ep, 0, true);
   grant(t, OPEN_SLOT_PROCMGR, procs[PROCMGR].ep, OPEN_RUNTIME_BADGE, false);
@@ -1458,14 +1484,19 @@ static void open_runtime(void) {
   map_shared(request_frame, &procs[USB_DIAG].task, 0x09206000, seL4_AllRights);
   map_shared(request_frame, t, 0x09001000, seL4_CanRead);
 #endif
-  // Installed apps (runtime/open/appstore.rs): a 64 KiB window through which
-  // Storage reads and writes the app extent, at 0x0d300000 in Storage and
-  // 0x09130000 in the Open Runtime.
+  // Installed apps (runtime/open/appstore.rs) and /data (Storage's
+  // filesystem server): a 64 KiB window through which Storage reads and
+  // writes, at 0x0d300000 in Storage and, when it runs (AArch64), at
+  // FILES_STORAGE_WINDOW in the file bridge only; else at 0x09130000 in the
+  // Open Runtime.
   if (procs[STORAGE].task.pd)
     for (unsigned i = 0; i < 16; i++) {
       unsigned frame = create(ram, seL4_ARM_SmallPageObject);
       map_shared(frame, &procs[STORAGE].task, 0x0d300000 + i * PAGE, seL4_AllRights);
-      map_shared(frame, t, 0x09130000 + i * PAGE, seL4_AllRights);
+      if (files_run())
+        map_shared(frame, &procs[FILES].task, FILES_STORAGE_WINDOW + i * PAGE, seL4_AllRights);
+      else
+        map_shared(frame, t, 0x09130000 + i * PAGE, seL4_AllRights);
     }
   grant(t, OPEN_SLOT_RUNTIME, procs[RUNTIME].ep, OPEN_RUNTIME_BADGE, false);
   grant(t, OPEN_SLOT_DISPLAY, procs[DISPLAY].ep, OPEN_RT, false);
@@ -1632,7 +1663,7 @@ static void wire(void) {
   // and become permanent (until power-off) once this one has run healthy.
   package_floor_begin();
   for (unsigned id = 1; id < TOTAL; id++)
-    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT) &&
+    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES) &&
         id != PACKAGES && procs[id].package)
       package_floor_ran(id, package_version(procs[id].package));
   if (source && catalog_floors)
@@ -1721,6 +1752,30 @@ static void wire(void) {
     if (procs[BT].task.pd) map_shared(frame, &procs[BT].task, BT_SEAL_KEY, seL4_CanRead);
   }
 #endif
+  if (procs[FILES].package && procs[OPEN_RT].package) {
+    // Only the Open Runtime calls the file bridge, and the bridge calls only
+    // Runtime (Storage's lane). It runs while the Open Runtime waits for its
+    // answer: at its priority.
+    prepare_process(FILES);
+    procs[FILES].ep = create(ram, seL4_EndpointObject);
+    grant(&procs[FILES].task, 1, procs[FILES].ep, 0, true);
+    grant(&procs[FILES].task, FILES_SLOT_RUNTIME, procs[RUNTIME].ep, FILES_RUNTIME_BADGE, false);
+    check(seL4_TCB_SetPriority(procs[FILES].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    // Its own thread (slot FILES_SLOT_TCB), allowed up to that priority: while
+    // it waits for Storage's lane it steps below Storage and Runtime's lanes
+    // (100), which run the request, and comes back up (services/files/process.rs).
+    check(seL4_TCB_SetMCPriority(procs[FILES].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+    check(seL4_CNode_Copy(procs[FILES].task.caps, FILES_SLOT_TCB, CAP_BITS, seL4_CapInitThreadCNode,
+                          procs[FILES].task.thread, SEL4_DEPTH, seL4_AllRights));
+    if (procs[OPEN_RT].task.pd) {
+      grant(&procs[OPEN_RT].task, OPEN_SLOT_FILES, procs[FILES].ep, OPEN_RUNTIME_BADGE, false);
+      for (unsigned i = 0; i < FILES_WINDOW_PAGES; i++) {
+        unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+        map_shared(frame, &procs[FILES].task, FILES_WINDOW + i * PAGE, seL4_AllRights);
+        map_shared(frame, &procs[OPEN_RT].task, OPEN_FILES_WINDOW + i * PAGE, seL4_AllRights);
+      }
+    }
+  }
   if (procs[AUDIO].package) {
     // Only Runtime calls Audio. On the handset Audio reaches the PMIC through Power.
     prepare_process(AUDIO);
@@ -2244,6 +2299,19 @@ static bool bt_warm_restart(void) {
     return false;
   seL4_UserContext regs = {.pc = BASE, .sp = stack_top(BT), .VM_ARG0 = BT};
   return !seL4_TCB_WriteRegisters(procs[BT].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
+// Fault containment for the file bridge (services/files/process.rs), the
+// same way and under the same limits: the bridge answers the request it was
+// serving with EIO, starts its heap afresh with /data unloaded, and the Open
+// Runtime reads /data into it again (runtime/open/datalink.rs). What was
+// not written back when it faulted is lost; what fsync said was stored is not.
+static struct open_warm files_warm;
+static bool files_warm_restart(void) {
+  if (!procs[FILES].task.thread ||
+      !open_warm_allowed(&files_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
+    return false;
+  seL4_UserContext regs = {.pc = BASE, .sp = stack_top(FILES), .VM_ARG0 = FILES};
+  return !seL4_TCB_WriteRegisters(procs[FILES].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
 static unsigned stalled(unsigned timeout) {
   unsigned long long now64 = ticks64();
@@ -2866,6 +2934,7 @@ void root_main(seL4_BootInfo *bi) {
         if (badge == 16 + NET && net_warm_restart()) continue;
         // So does the Bluetooth service.
         if (badge == 16 + BT && bt_warm_restart()) continue;
+        if (badge == 16 + FILES && files_warm_restart()) continue;
 #ifdef VIOLET_TEST_ISOLATION
         if (seL4_MessageInfo_get_label(msg) == seL4_Fault_VMFault &&
             seL4_GetMR(1) == report[0])
@@ -3201,6 +3270,9 @@ void root_main(seL4_BootInfo *bi) {
           result |= 1u << SENTINEL;
         if (procs[PROCMGR].package)
           result |= 1u << PROCMGR;
+        // Runtime serves Storage's lane to the bridge, not the Open Runtime, when it runs.
+        if (files_run())
+          result |= 1u << FILES;
       } else if (badge == PACKAGES && op == GET && key == 9 && val < COUNT) {
         error = 0;
         if (procs[val].package && val != PACKAGES) {

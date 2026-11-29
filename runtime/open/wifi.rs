@@ -42,7 +42,7 @@
 //! scans and runs the WPA2 handshake), so they run as Runtime tickets polled
 //! from here, and other apps keep running meanwhile. Only /apps/wifi may join
 //! or leave a network: the others can look but not change it.
-use super::{fs::Fs, request, sys};
+use super::{request, sys, Files};
 use crate::log;
 use crate::protocol::*;
 use alloc::collections::VecDeque;
@@ -318,7 +318,7 @@ impl Wifi {
     }
 
     /// The auto-connector's turn, from the runtime's poll (every 50 ms or so).
-    pub fn tick(&mut self, fs: &Fs, now: u64, wall_s: u64) {
+    pub fn tick(&mut self, fs: &Files, now: u64, wall_s: u64) {
         self.wall_s = wall_s;
         self.poll();
         if self.auto.next_ns == 0 {
@@ -326,7 +326,7 @@ impl Wifi {
         }
         if !self.relay_restored && now >= RELAY_RESTORE_NS && self.job.is_none() {
             self.relay_restored = true;
-            let saved = core::str::from_utf8(fs.contents(RELAY_SAVED).unwrap_or(&[])).unwrap_or("");
+            let saved = fs.with(RELAY_SAVED, |d| String::from(core::str::from_utf8(d).unwrap_or(""))).unwrap_or_default();
             let mut w = saved.split_whitespace();
             if let (Some("on"), Some(code)) = (w.next(), w.next()) {
                 if valid_relay_code(code.as_bytes()) {
@@ -341,7 +341,8 @@ impl Wifi {
         if self.job.is_some() || self.auto.paused || now < self.auto.next_ns {
             return;
         }
-        let saved = core::str::from_utf8(fs.contents(SAVED).unwrap_or(&[])).unwrap_or("");
+        let saved = fs.with(SAVED, |d| String::from(core::str::from_utf8(d).unwrap_or(""))).unwrap_or_default();
+        let saved = saved.as_str();
         if core::mem::take(&mut self.auto.scanned) {
             self.auto_join(saved, now);
         } else if saved.trim().is_empty() {

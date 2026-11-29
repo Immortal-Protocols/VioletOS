@@ -172,6 +172,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         "procmgr": repo / "system/procmgr/process.rs",
         "net": repo / "services/net/process.rs",
         "bluetooth": repo / "services/bluetooth/process.rs",
+        "files": repo / "services/files/process.rs",
     }
     board = repo / "targets" / ("moto-g-pure" if target == "moto" else "qemu")
     if target == "moto":
@@ -201,13 +202,14 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             scripts[item["name"]] = item["entry"]
     if target == "moto":
         manifest.append({"id": 21, "name": "usb-diagnostics", "required": True})
-    # The network bridge (services/net) is AArch64's: the 32-bit Open Runtime
-    # keeps its sockets itself (runtime/open/net.rs), as its catalog window
+    # The network bridge (services/net) and the file bridge (services/files)
+    # are AArch64's: the 32-bit Open Runtime keeps its sockets
+    # (runtime/open/net.rs) and /data (data.rs) itself, as its catalog window
     # has no room for another package.
     # So is the Bluetooth service (services/bluetooth/process.rs): the 32-bit
     # Open Runtime runs the HCI multiplexer and the host itself.
     if arch == "aarch32":
-        manifest = [item for item in manifest if item["name"] not in ("net", "bluetooth")]
+        manifest = [item for item in manifest if item["name"] not in ("net", "bluetooth", "files")]
     if selected is not None:
         manifest = [item for item in manifest if item["name"] in selected]
     names = [item["name"] for item in manifest]
@@ -287,7 +289,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             body = "storage::storage_task()"
         crate = dest / (name + ".rs")
         # The Open Runtime keeps its tables on a heap.
-        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net", "bluetooth") else ""
+        prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else ""
         crate.write_text(
             "#![no_std]\n#![allow(dead_code)]\n" + prelude
             + "".join(
@@ -307,11 +309,13 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "--target=" + violet_arch.rust_target(),
                 "-Cpanic=abort",
                 # The Open Runtime (with the Sentinel) is optimised for size; its window is 0x80000 bytes.
-                "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth") else "-Copt-level=s",
+                "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
-                *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr", "net", "bluetooth") else []),
+                *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else []),
+                # The file bridge runs data.rs as /data's holder (services/files).
+                *(["--cfg", "files_bridge"] if name == "files" else []),
                 # The Open Runtime's CSpace is its own small one (pages.rs
                 # RUNTIME_CNODE_BITS); the process manager's holds the pool.
                 *(["--cfg", "open_runtime"] if name == "open" else []),
@@ -352,6 +356,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # prompt itself, and Display takes none from the Open Runtime
                 # (system/compositor/server.rs `pair_by`).
                 *(["--cfg", "bt_service"] if name == "display" and arch == "aarch64" else []),
+                # The same for the file bridge (services/files/process.rs):
+                # once at boot, after /data is read.
+                *(["--cfg", "files_fault_probe"] if name in ("open", "files") and target != "moto" and arch == "aarch64"
+                  and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
                 # The handset has no root key from hardware: Storage keeps one on
                 # the eMMC (services/storage/mount.rs disk_root). QEMU's comes
