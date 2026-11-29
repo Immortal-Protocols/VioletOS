@@ -16,6 +16,7 @@ pub mod data;
 #[cfg(moto_board)]
 pub mod display;
 pub mod device;
+pub mod flip;
 pub mod frames;
 pub mod fs;
 pub mod hci;
@@ -396,7 +397,10 @@ impl Runtime {
         // makes it here), then Display, which owns the passcode, reads the
         // key block too and locks if one is set (trusted_ui.rs).
         let _ = data::unlock(&mut entropy);
-        // The surface is device memory nobody cleared: black before anything shows.
+        // The surfaces are device memory nobody cleared: black before
+        // anything shows, drawn into the one Display does not show (after a
+        // restart of this process it may still show the other).
+        scanout::ask();
         device::fill(0, 0, device::WIDTH, device::HEIGHT, 0xff00_0000);
         trusted_ui::boot();
         let store = if trusted_ui::opened() {
@@ -1091,7 +1095,7 @@ impl Runtime {
         let window = 0x0950_1000 as *mut u8;
         let mut at = 32;
         for y in y0..y1 {
-            let row = (sys::FRAMEBUFFER + y * scale * device::STRIDE) as *const u32;
+            let row = (scanout::latest() + y * scale * device::STRIDE) as *const u32;
             for x in 0..w {
                 let p = unsafe { row.add(x * scale).read_volatile() };
                 let v = (((p >> 19) & 0x1f) << 11 | ((p >> 10) & 0x3f) << 5 | ((p >> 3) & 0x1f)) as u16;
@@ -1578,8 +1582,11 @@ impl Runtime {
         let next_frame = self.beam.frame_ns + u64::from(self.beam.period_us()) * 1000 + 200_000;
         for app in self.apps.iter().flatten().filter(|a| a.life.state != lifecycle::State::Frozen) {
             if let Some(([_, y0, _, y1], _, _)) = app.surface.as_ref().and_then(|s| s.pending) {
-                // Just as the beam leaves the rows.
-                wake = wake.min(now + self.beam.wait_ns(y0, y1).max(50_000));
+                // Just as the beam leaves the rows; or soon, while Display
+                // still shows the back surface (it wakes this loop too when
+                // it gives it back).
+                let wait = if scanout::ready() { self.beam.wait_ns(y0, y1).max(50_000) } else { 2_000_000 };
+                wake = wake.min(now + wait);
             }
             for t in app.threads.iter().filter(|t| t.alive) {
                 let Some(w) = &t.wait else { continue };

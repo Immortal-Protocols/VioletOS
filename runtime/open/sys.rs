@@ -172,10 +172,13 @@ pub const SLOT_FAULT_EP: u32 = 8;
 mod pages;
 pub use pages::*;
 
-/// Virtual memory map of the Open Runtime itself. FRAMEBUFFER is its screen
-/// surface (720 x 1600, then a page): ordinary memory Display reads and
-/// composes into scanout, which this process does not map.
+/// Virtual memory map of the Open Runtime itself. FRAMEBUFFER and
+/// FRAMEBUFFER1 are its two screen surfaces (720 x 1600, then a page, each;
+/// flip.rs): ordinary memory Display reads, copying it into scanout or
+/// showing it as the display engine's layer. This process does not map
+/// scanout.
 pub const FRAMEBUFFER: usize = 0x0800_0000;
+pub const FRAMEBUFFER1: usize = 0x0880_0000;
 pub const LOG_PAGE: usize = 0x0900_0000;
 pub const INITFS: usize = 0x1000_0000;
 pub const INITFS_BYTES: usize = 0x0600_0000;

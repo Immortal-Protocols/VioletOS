@@ -570,6 +570,24 @@ static void display_iommu(volatile unsigned *status) {
   status[429] = (unsigned)zero.paddr;
   if (pt) status[430] = m4u_enable((volatile unsigned *)0x09709000, (volatile unsigned *)0x0970b000, pt, (unsigned)zero.paddr);
 }
+// On every health check: a fault the M4U recorded (a display read outside
+// its table) is counted and kept on the status page (words 441-444: count,
+// FAULT_ST1, FAULT_VA, INT_ID, the last), then cleared so the next one is
+// seen. Display's probe at start makes the first.
+static void display_iommu_watch(void) {
+  volatile unsigned *m4u = (volatile unsigned *)0x09709000, *status = (volatile unsigned *)0x09710000;
+  if (!status[428]) return;
+  unsigned faults = m4u[0x134 / 4];
+  if (!faults) return;
+  status[442] = faults;
+  status[443] = m4u[0x13c / 4];
+  status[444] = m4u[0x150 / 4];
+  status[441] = status[441] + 1;
+  unsigned control = m4u[0x120 / 4];
+  m4u[0x120 / 4] = control | 1u << 12; // INT_CONTROL0: clear
+  m4u[0x120 / 4] = control;
+  __asm__ volatile("dsb sy" ::: "memory");
+}
 // DISP_OVL0's end-of-frame interrupt for Display (services/display/process.rs):
 // GIC 249, level-low in the device tree, so the interrupt polarity
 // controller (sysirq, MCUCFG 0xa80) inverts it for the GIC, as Linux's
@@ -2455,6 +2473,9 @@ void root_main(seL4_BootInfo *bi) {
       if (!badge) {
 #ifdef VIOLET_MOTO
         loadmeter_kick();
+#if VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
+        if (procs[DISPLAY].task.pd) display_iommu_watch();
+#endif
         volatile unsigned *diag = (void *)0x09202000;
         volatile unsigned *ready = (void *)(LANE_BASE + 0xf80);
         diag[0] = generation;

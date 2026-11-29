@@ -234,6 +234,8 @@ impl Display {
             r.data[0] = b.buf as u8;
             r.data[1] = b.ready as u8;
             r.data[2] = b.layer as u8;
+            // The mark that these say where to draw (runtime/open/scanout.rs).
+            r.data[3] = 0x5f;
         }
         if m.key == SCREEN_SYNC {
             r.arg = core::mem::take(&mut self.events);

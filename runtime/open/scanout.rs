@@ -18,6 +18,14 @@
 //!
 //! In QEMU there is no beam: presents never wait and VSync is a 60 Hz clock
 //! (Display tells the Mac viewer which rows changed).
+//!
+//! There are two surfaces (flip.rs): each frame is drawn into the back one
+//! (`target`) and handed over whole (`show`). When Display shows the front
+//! surface as the handset's hardware layer, the panel reads the surface
+//! itself and Display changes surfaces between two of the panel's frames:
+//! a SHOW then need not wait for the beam, but the next frame waits until
+//! the old front is the runtime's again (`ready`).
+use super::flip::{Area, Flip};
 use super::sys;
 use crate::protocol::*;
 
@@ -117,33 +125,126 @@ impl Beam {
     }
 }
 
-/// Rows the runtime drew itself (the app list, a black screen) since they
-/// were last shown: y0..y1 (empty when y0 >= y1).
-static mut DRAWN: (u32, u32) = (LINES, 0);
+/// The two surfaces: which one is drawn into (flip.rs).
+static mut FLIP: Flip = Flip::new();
+/// The runtime drew rows itself (the app list, a black screen) since they
+/// were last shown.
+static mut DRAWN: bool = false;
+/// The back surface was not ready since then (ns): a frame waits no longer
+/// than FLIP_WAIT_NS for it.
+static mut WAITING_SINCE: u64 = 0;
+const FLIP_WAIT_NS: u64 = 100_000_000;
+/// Display's mark on an answer that says where to draw (data[3]).
+const ANSWERED: u8 = 0x5f;
 
-/// Rows y0..y1 of the surface were drawn: show them on the next `show_drawn`.
-pub fn mark_dirty(y0: u32, y1: u32) {
-    let d = unsafe { &mut *core::ptr::addr_of_mut!(DRAWN) };
+fn flip() -> &'static mut Flip {
+    unsafe { &mut *core::ptr::addr_of_mut!(FLIP) }
+}
+
+/// Surface `n`'s address here.
+pub fn surface(n: usize) -> usize {
+    if n == 1 { sys::FRAMEBUFFER1 } else { sys::FRAMEBUFFER }
+}
+
+/// The surface with the latest frame handed over (screenshots).
+pub fn latest() -> usize {
+    surface(flip().latest.unwrap_or(0))
+}
+
+/// The front surface is the hardware layer (a SHOW need not wait for the beam).
+pub fn layered() -> bool {
+    flip().layer
+}
+
+/// The back surface may be written now (or the wait for it has run out).
+pub fn ready() -> bool {
+    flip().ready
+}
+
+/// Before writing x0..x1 of rows y0..y1 (and perhaps more) of a frame: the
+/// back surface's address, with what it lacked of the latest frame carried
+/// over from the other; None while Display still reads it (ask again later).
+pub fn target(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<usize> {
+    let f = flip();
+    if !f.ready {
+        ask();
+    }
+    if !f.ready {
+        let now = sys::now_ns();
+        let since = unsafe { &mut *core::ptr::addr_of_mut!(WAITING_SINCE) };
+        if *since == 0 {
+            *since = now;
+        }
+        if now - *since < FLIP_WAIT_NS {
+            return None;
+        }
+        // Display never said it was free (no end of the panel's frame):
+        // drawn into anyway, as with one surface.
+        crate::log!("screen: the back surface was not given back in {} ms", FLIP_WAIT_NS / 1_000_000);
+        f.force();
+    }
+    unsafe { *core::ptr::addr_of_mut!(WAITING_SINCE) = 0 };
+    f.begin(Area::new(x0, y0, x1, y1), |from, to, a| {
+        let n = (a.x1 - a.x0) as usize * 4;
+        for y in a.y0..a.y1 {
+            let at = (y as usize * 720 + a.x0 as usize) * 4;
+            sys::copy_words((surface(to) + at) as *mut u8, (surface(from) + at) as *const u8, n);
+        }
+    })
+    .map(surface)
+}
+
+/// x0..x1 of rows y0..y1 of the back surface were written (after `target`).
+pub fn wrote(x0: u32, y0: u32, x1: u32, y1: u32) {
+    flip().wrote(Area::new(x0, y0, x1, y1.min(LINES)));
+}
+
+/// What the frame being drawn has written so far: x0, y0, x1, y1 (None: nothing).
+pub fn drawn() -> Option<[u32; 4]> {
+    let a = flip().written();
+    (!a.is_empty()).then_some([a.x0, a.y0, a.x1, a.y1])
+}
+
+/// The runtime drew rows itself: show them on the next `show_drawn`.
+pub fn mark_dirty(x0: u32, y0: u32, x1: u32, y1: u32) {
     if y0 < y1 {
-        *d = (d.0.min(y0), d.1.max(y1.min(LINES)));
+        wrote(x0, y0, x1, y1);
+        unsafe { *core::ptr::addr_of_mut!(DRAWN) = true };
     }
 }
 
 /// Show what the runtime drew since the last call (once a pass of the loop).
 pub fn show_drawn() {
-    let (y0, y1) = core::mem::replace(unsafe { &mut *core::ptr::addr_of_mut!(DRAWN) }, (LINES, 0));
-    if y0 < y1 {
-        show(0, y0, 720, y1);
+    if core::mem::replace(unsafe { &mut *core::ptr::addr_of_mut!(DRAWN) }, false) {
+        show();
     }
 }
 
-/// Ask Display to compose x0..x1 of rows y0..y1 of the surface into
-/// scanout. Some(microseconds Display took) if it did; None if it showed
-/// nothing (system UI covers the screen, or the runtime is not in front).
-pub fn show(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<u32> {
-    let mut m = Message::new(EXECUTE, SCREEN_SHOW, x0 | y0 << 16);
-    m.arg = x1 | y1 << 16;
+fn answered(r: &Message) {
+    if r.data[3] == ANSWERED {
+        flip().answered(r.data[0] as usize, r.data[1] != 0, r.data[2] != 0);
+    }
+}
+
+/// Ask Display which surface to draw into next (SCREEN_BACK).
+pub fn ask() {
+    let r = Message::new(EXECUTE, SCREEN_BACK, 0).call(sys::SLOT_DISPLAY);
+    super::trusted_ui::note_word(r.value);
+    answered(&r);
+}
+
+/// Hand the frame drawn into the back surface over to Display (SCREEN_SHOW,
+/// naming every row written, carried ones included). Some(microseconds
+/// Display took) if it showed it; None if it showed nothing (system UI
+/// covers the screen, the runtime is not in front, or nothing was drawn).
+/// Display keeps it either way: it is the latest frame.
+pub fn show() -> Option<u32> {
+    let (buf, a) = flip().commit()?;
+    let mut m = Message::new(EXECUTE, SCREEN_SHOW, a.x0 | a.y0 << 16);
+    m.arg = a.x1 | a.y1 << 16;
+    m.data[0] = buf as u8;
     let r = m.call(sys::SLOT_DISPLAY);
     super::trusted_ui::note_word(r.value);
+    answered(&r);
     (r.op == OK).then_some(r.arg)
 }

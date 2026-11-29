@@ -229,6 +229,7 @@ int main(int argc,char **argv) {
                 printf("M4U PT_BASE %08x CTRL %08x IVRP %08x VLD_PA_RNG %08x INT %08x %08x FAULT %08x VA %08x PA %08x ID %08x\n",
                        W(272),W(336+4),W(336+5),W(336+6),W(336+8),W(336+9),W(336+13),W(336+15),W(336+16),W(336+20));
                 printf("M4U set up by the supervisor: table %08x, protect page %08x, display ports translated %x\n",W(428),W(429),W(430));
+                if (W(428)) printf("M4U faults since boot %u, the last: ST1 %08x VA %08x ID %08x (larb %u port %u)\n",W(441),W(442),W(443),W(444),(W(444)>>7)&7,(W(444)>>2)&31);
                 if (W(440)) printf("confinement probe of %08x: faults before ST1 %08x VA %08x PA %08x ID %08x, after ST1 %08x VA %08x PA %08x ID %08x\n",
                        W(440),W(432),W(433),W(434),W(435),W(436),W(437),W(438),W(439));
                 const char *names[]={"OVL0 0x000","OVL0 0xf40","OVL0 0x200","larb0 0x000","larb0 0x380","M4U 0x000","M4U 0x100",
