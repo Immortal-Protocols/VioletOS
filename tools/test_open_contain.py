@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Source checks for the Open Runtime's fault containment and the process
-manager's frame rules (`make test-unit`; under a second, reads files only).
+"""Source checks for the Open Runtime's fault containment, the process
+manager's frame rules and the supervisor's own threads (`make test-unit`; under a second, reads files only).
 
 The behaviour is tested where it can run on the host: runtime/open/tests/
 tcb_host.rs and memprot_host.rs, system/supervisor/test_open_recover.c. What
@@ -151,7 +151,28 @@ check(len(re.findall(r"memory::seal\(\)", code(mod))) == 1 and "memory::seal()" 
 for f in sorted(open_dir.glob("*.rs")):
     check("ledger().limit(" not in code(f.read_text()), f"runtime/open/{f.name}: changes which pages apps may map")
 
+# 6. The supervisor's own threads (the timekeeper, its guard, the load meters)
+#    have no IPC buffer and share the root thread's __sel4_ipc_buffer: they
+#    make register-only calls. A libsel4 call that stores or loads message
+#    registers would write the root thread's buffer (on SMP, while it runs).
+buffered = re.compile(r"\bseL4_(Wait|Recv|NBRecv|Poll|NBWait|Call|Reply|ReplyRecv|Send|NBSend|SetMR|GetMR|SetCap)\(")
+threads = {"system/supervisor/timekeeper_thread.h": ["static void tk_main(void) {", "static void tk_guard_main(void) {"],
+           "system/supervisor/loadmeter.h": ["static void lm_run(unsigned core) {"]}
+for path, starts in threads.items():
+    text = re.sub(r"//[^\n]*", "", source(path))
+    for start in starts:
+        found = buffered.search(body(text, start))
+        check(not found, f"{path} {start.split('(')[0].split()[-1]}: {found and found.group(0)} uses the IPC buffer (register-only calls only)")
+# The meters' pages: where loadmeter.h writes core n's is where Power reads it.
+meter = source("system/supervisor/loadmeter.h")
+sensors = source("targets/moto-g-pure/sensors.rs")
+check("LM_OFFSET = 0xf00," in meter and "pub const METER_OFFSET: usize = 0xf00;" in sensors
+      and meter.count("LM_OFFSET + 0x20 * core") == 2 and "pub const METER_STRIDE: usize = 0x20;" in sensors,
+      "loadmeter.h and sensors.rs: core n's meter at 0xf00 + 0x20 n in Power's status page")
+check(re.search(r"struct load_meter_page \{\s*volatile unsigned seq;[^}]*volatile unsigned runs;[^}]*volatile unsigned long long window, busy;", meter),
+      "loadmeter.h: the page is seq, runs, window, busy (sensors.rs meter_read)")
+
 if failures:
     print("\n".join("FAIL " + f for f in failures))
     sys.exit(1)
-print("open containment and frame rules: source checks ok")
+print("open containment, frame rules and supervisor threads: source checks ok")

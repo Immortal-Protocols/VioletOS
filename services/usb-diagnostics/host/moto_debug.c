@@ -120,7 +120,8 @@ int main(void) {
           for (unsigned j = 56; j < 64; j++) printf("%02x", mark[j]);
           printf("\"}");
         }
-        // The AArch64 loader's cores: CPU_ON answers, which came up, their entry levels (core n at n).
+        // The AArch64 loader's cores: CPU_ON answers, which came up, their steps (core n at n;
+        // four bits each: a probe image's larger steps are in smp_notes).
         unsigned char cores[60];
         int cores_len = libusb_control_transfer(h, 0xc0, 0x5b, 0, 0, cores, sizeof cores, 1000);
         if (cores_len == sizeof cores && !memcmp(cores, "VCO1", 4)) {
@@ -130,11 +131,25 @@ int main(void) {
           for (unsigned n = 0; n < 8; n++) printf("%s%u", n ? "," : "", (word(cores + 36) >> n) & 1);
           printf("],\"mmu\":[");
           for (unsigned n = 0; n < 8; n++) printf("%s%u", n ? "," : "", (word(cores + 36) >> (8 + n)) & 1);
-          printf("],\"el\":[");
+          printf("],\"step\":[");
           for (unsigned n = 0; n < 8; n++) printf("%s%u", n ? "," : "", (word(cores + 40) >> (4 * n)) & 15);
           printf("],\"exception\":[");
           for (unsigned n = 0; n < 8; n++) printf("%s%u", n ? "," : "", cores[44 + 2 * n] | cores[45 + 2 * n] << 8);
           printf("]}");
+        }
+        // The SMP notes, raw (request 0x5c, ten pages of fourteen words): sixteen
+        // blocks of eight words, core n at n (boot/loader/loader64.S SMP_NOTES).
+        unsigned char raw[60];
+        int raw_len = libusb_control_transfer(h, 0xc0, 0x5c, 0, 0, raw, sizeof raw, 1000);
+        if (raw_len == sizeof raw && !memcmp(raw, "VCR", 3)) {
+          printf(",\"smp_notes\":[");
+          for (unsigned page = 0, n = 0; page < 10; page++) {
+            if (page && (libusb_control_transfer(h, 0xc0, 0x5c, 0, page, raw, sizeof raw, 1000) != sizeof raw ||
+                         memcmp(raw, "VCR", 3)))
+              break;
+            for (unsigned i = 0; i < 14 && n < 128; i++, n++) printf("%s\"%08x\"", n ? "," : "", word(raw + 4 + 4 * i));
+          }
+          printf("]");
         }
         unsigned char radio[52];
         count = libusb_control_transfer(h, 0xc0, 0x53, 0, 0, radio,

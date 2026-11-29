@@ -1,19 +1,28 @@
 // The CPU load meter (services/power/README.md, "Load"), handset only.
 //
 // Power's frequency governor needs to know how busy the CPU is, and seL4 (no
-// benchmark build, one core) keeps no idle time. This thread measures it:
+// benchmark build) keeps no idle time. A thread on core 0 measures it there
+// (the services and the Open Runtime) and, with more than one core, a second
+// on core 1 (the app in front, runtime/open/cores.rs); Power follows the
+// busier. Each thread:
 // it runs below every other thread (priority 1), so it gets the CPU only
 // when nothing else wants it. Ten times a second the supervisor's health
 // check kicks it; it then spins for LM_WINDOW_US reading the counter, and any
 // gap between two reads longer than LM_GAP_US is time another thread (or the
 // kernel) had the CPU. It adds the window's length and its busy time to two
 // counters at the end of Power's own status page (0x09201000 in Power, the
-// page USB Diagnostics also reads), under a sequence number, and waits for
-// the next kick. While the system is saturated the
+// page USB Diagnostics also reads; core n's at LM_OFFSET + 0x20 n), under a
+// sequence number, and waits for the next kick. While the system is saturated the
 // meter does not run at all and the counters stop: Power reads that as full
 // load. It never delays anyone (everything else preempts it); its cost is
 // the spin, LM_WINDOW_US in every 100 ms, which keeps the core out of WFI for
 // that long when it would otherwise idle.
+//
+// The threads share the supervisor's address space but have no IPC buffer
+// (libsel4 keeps one buffer pointer per program, the root thread's): like
+// the timekeeper they make register-only calls (tk_wait). A plain seL4_Wait
+// would store the message registers into the root thread's buffer, and the
+// meter on core 1 runs while the supervisor does.
 #pragma once
 
 enum {
@@ -30,17 +39,23 @@ struct load_meter_page {
   volatile unsigned runs; // windows measured
   volatile unsigned long long window, busy; // counter ticks, cumulative
 };
-static seL4_CPtr lm_thread, lm_ntfn, lm_power_page;
+// Core 0's meter, and core 1's with more than one core.
+#if defined(CONFIG_ENABLE_SMP_SUPPORT) && CONFIG_MAX_NUM_NODES > 1 && !defined(CONFIG_KERNEL_MCS)
+#define LM_METERS 2
+#else
+#define LM_METERS 1
+#endif
+static seL4_CPtr lm_thread[LM_METERS], lm_ntfn[LM_METERS], lm_power_page;
 static unsigned long long lm_kicked;
-static char lm_stack[1024] __attribute__((aligned(16)));
+static char lm_stack[LM_METERS][1024] __attribute__((aligned(16)));
 
-static void lm_main(void) {
-  struct load_meter_page *page = (struct load_meter_page *)(LM_VA + LM_OFFSET);
+static void lm_run(unsigned core) {
+  struct load_meter_page *page = (struct load_meter_page *)(LM_VA + LM_OFFSET + 0x20 * core);
   unsigned long long per_us = vm_counter_frequency() / 1000000;
   if (!per_us) per_us = 1;
   unsigned long long window = LM_WINDOW_US * per_us, gap = LM_GAP_US * per_us;
   for (;;) {
-    seL4_Wait(lm_ntfn, 0);
+    tk_wait(lm_ntfn[core]);
     unsigned long long start = vm_counter(), last = start, now = start, busy = 0;
     while ((now = vm_counter()) - start < window) {
       if (now - last > gap) busy += now - last;
@@ -55,6 +70,10 @@ static void lm_main(void) {
     page->seq++;
   }
 }
+static void lm_main0(void) { lm_run(0); }
+#if LM_METERS > 1
+static void lm_main1(void) { lm_run(1); }
+#endif
 
 // A capability for a new object from the shared untyped, or 0.
 static seL4_CPtr lm_make(unsigned type) {
@@ -62,40 +81,54 @@ static seL4_CPtr lm_make(unsigned type) {
   if (seL4_Untyped_Retype(ram, type, 0, seL4_CapInitThreadCNode, 0, 0, next_slot, 1)) return 0;
   return next_slot++;
 }
-// After Power exists (its status page is lm_power_page): the page in the
-// supervisor, the notification and the thread. All or nothing; without it
-// the counters stay zero and Power has no load figure (it then runs as fast
-// as the temperature allows, as before).
-static void loadmeter_start(void) {
-  lm_thread = lm_ntfn = 0;
-  if (!procs[POWER].package || !lm_power_page) return;
+// One meter's notification and thread on `core`, or nothing.
+static void lm_start_one(unsigned core, void (*entry)(void)) {
   seL4_CPtr ntfn = lm_make(seL4_NotificationObject);
   seL4_CPtr tcb = lm_make(seL4_TCBObject);
   if (!ntfn || !tcb || boot->empty.end - next_slot <= TK_SLOT_RESERVE + 2) return;
-  map_shared(lm_power_page, &bootstrap, LM_VA, seL4_AllRights);
-  struct load_meter_page *page = (struct load_meter_page *)(LM_VA + LM_OFFSET);
+  struct load_meter_page *page = (struct load_meter_page *)(LM_VA + LM_OFFSET + 0x20 * core);
   page->seq = page->runs = 0;
   page->window = page->busy = 0;
   if (seL4_TCB_Configure(tcb, 0, seL4_CapInitThreadCNode, 0, seL4_CapInitThreadVSpace, 0, 0, 0) ||
       seL4_TCB_SetPriority(tcb, seL4_CapInitThreadTCB, LM_PRIORITY))
     return;
-  lm_ntfn = ntfn;
-  seL4_UserContext regs = {.pc = (seL4_Word)lm_main, .sp = (seL4_Word)(lm_stack + sizeof(lm_stack))};
+#if LM_METERS > 1
+  if (seL4_TCB_SetAffinity(tcb, core)) return;
+#endif
+  lm_ntfn[core] = ntfn;
+  seL4_UserContext regs = {.pc = (seL4_Word)entry, .sp = (seL4_Word)(lm_stack[core] + sizeof(lm_stack[core]))};
   if (seL4_TCB_WriteRegisters(tcb, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs)) {
-    lm_ntfn = 0;
+    lm_ntfn[core] = 0;
     return;
   }
-  lm_thread = tcb;
+  lm_thread[core] = tcb;
+}
+// After Power exists (its status page is lm_power_page): the page in the
+// supervisor, then each meter's notification and thread. A meter that
+// cannot be made leaves its counters zero: Power then has no figure from
+// it (with neither, it runs as fast as the temperature allows, as before).
+static void loadmeter_start(void) {
+  for (unsigned i = 0; i < LM_METERS; i++) lm_thread[i] = lm_ntfn[i] = 0;
+  if (!procs[POWER].package || !lm_power_page) return;
+  map_shared(lm_power_page, &bootstrap, LM_VA, seL4_AllRights);
+  lm_start_one(0, lm_main0);
+#if LM_METERS > 1
+  lm_start_one(1, lm_main1);
+#endif
 }
 // From the health check: at most every LM_KICK_MS (without the timekeeper
 // the supervisor polls, and every poll would kick).
 static void loadmeter_kick(void) {
   unsigned long long now = vm_counter(), every = (unsigned long long)LM_KICK_MS * (vm_counter_frequency() / 1000);
-  if (!lm_thread || now - lm_kicked < every) return;
+  if (now - lm_kicked < every) return;
   lm_kicked = now;
-  seL4_Signal(lm_ntfn);
+  for (unsigned i = 0; i < LM_METERS; i++)
+    if (lm_thread[i]) seL4_Signal(lm_ntfn[i]);
 }
 static void loadmeter_stop(void) {
-  if (lm_thread) seL4_TCB_Suspend(lm_thread);
-  lm_thread = lm_ntfn = lm_power_page = 0;
+  for (unsigned i = 0; i < LM_METERS; i++) {
+    if (lm_thread[i]) seL4_TCB_Suspend(lm_thread[i]);
+    lm_thread[i] = lm_ntfn[i] = 0;
+  }
+  lm_power_page = 0;
 }

@@ -1129,15 +1129,18 @@ static void open_runtime(void) {
   ((volatile unsigned *)0x09202000)[65] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfffbc / 4] : 0;
   // And its "SL" word: the boot slot LK started (word 66; mark_running_slot).
   ((volatile unsigned *)0x09202000)[66] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfffb8 / 4] : 0;
-  // SMP (AArch64 loader): each core's PSCI CPU_ON answer (words 96-103, 0 is
-  // success) and its "UP" mark once it ran the loader's secondary entry
-  // (words 104-111), core n at n. The kernel waited for every core it is
-  // built for, so a boot that gets here had them all.
-  for (unsigned i = 0; i < 8; i++) {
-    ((volatile unsigned *)0x09202000)[96 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff80 / 4 + i] : 0;
-    ((volatile unsigned *)0x09202000)[104 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff60 / 4 + i] : 0;
-    ((volatile unsigned *)0x09202000)[112 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff40 / 4 + i] : 0;
-    ((volatile unsigned *)0x09202000)[120 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xfff00 / 4 + i] : 0;
+  // SMP (AArch64 loader): its notes at 0x43fffc00 (loader64.S SMP_NOTES),
+  // sixteen blocks of eight words, core n at n: each core's PSCI CPU_ON
+  // answer (0 is success), its "UP" mark once it reached EL1 ("MM" with its
+  // MMU on), how far its entry got and, in a probe image, its first
+  // exception (words 96-127, USB request 0x5b), then all 128 words (words
+  // 128-255, request 0x5c). The kernel waited for every core it is built
+  // for, so a boot that gets here had them all.
+  for (unsigned i = 0; i < 128; i++) {
+    unsigned note = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xffc00 / 4 + i] : 0;
+    if (i < 8) ((volatile unsigned *)0x09202000)[96 + i] = note;            // block 0: CPU_ON
+    else if (i >= 16 && i < 40) ((volatile unsigned *)0x09202000)[88 + i] = note; // blocks 2-4: up, step, exception
+    ((volatile unsigned *)0x09202000)[128 + i] = note;
   }
 #endif
   if (((volatile unsigned *)0x09f00000)[0xfffec / 4] == 0x4e45504f) {

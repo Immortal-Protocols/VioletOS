@@ -80,6 +80,27 @@ pub fn meter_snapshot(mut read: impl FnMut() -> MeterRead) -> MeterCount {
     }
     r.1
 }
+/// Where core n's meter is in Power's status page (loadmeter.h LM_OFFSET and
+/// its 0x20 stride): seq, runs, then window and busy as 64-bit words.
+pub const METER_OFFSET: usize = 0xf00;
+pub const METER_STRIDE: usize = 0x20;
+/// One read of core `core`'s meter from the page's 32-bit words (`word(i)`:
+/// the word at byte METER_OFFSET + METER_STRIDE core + 4 i).
+pub fn meter_read(core: usize, word: impl Fn(usize) -> u32) -> MeterRead {
+    let w = |i: usize| word((METER_OFFSET + METER_STRIDE * core) / 4 + i);
+    let seq = w(0);
+    let count = MeterCount { runs: w(1), window: w(2) as u64 | (w(3) as u64) << 32, busy: w(4) as u64 | (w(5) as u64) << 32 };
+    (seq, count, w(0))
+}
+/// The load the governor follows with a meter on each of two cores (core 0:
+/// the Open Runtime and the services; core 1: the app in front): the busier
+/// one, or the one there is.
+pub fn busier(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, None) | (None, a) => a,
+    }
+}
 /// Kicks the meter gets a second (the supervisor's LM_KICK_MS).
 pub const METER_KICK_MS: u64 = 100;
 /// No new window for this long reads as full load: the meter runs below

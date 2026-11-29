@@ -3,7 +3,7 @@
   "title": "Motorola Moto G Pure (XT2163DL, MediaTek MT6765)",
   "arch": "aarch32",
   "cpu": "cortex-a53",
-  "cores": 1,
+  "cores": 8,
   "kernel": {
     "platform": "ellis",
     "build": "kernel/sel4/build.py",

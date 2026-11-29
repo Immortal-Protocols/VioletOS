@@ -53,7 +53,7 @@ KERNEL_PA = 0x40000000
 KERNEL_REGION = 0x00400000      # two 2 MiB blocks in the boot tables
 KERNEL_STAGE = 0x43100000       # up to 1 MiB (the kernel's file part)
 TRAMPOLINE = 0x43000000
-TABLES_PA = 0x43001000          # five pages of boot page tables
+TABLES_PA = 0x43004000          # five pages of boot page tables, after up to 16 KiB of trampoline
 ROOT_PA = 0x42800000            # kernel RAM 0x42700000-0x43c00000, clear of the loader image
 ROOT_BYTES = 0x200000           # the supervisor with its built-in catalog, then its stack
 # The handset's packages (platform/sel4/loader/build.py).
@@ -171,6 +171,11 @@ def link_loader(out, work, kernel_elf, probe_stage=None, cores=None):
             loader_symbols["_start"] != 0x40080000:
         sys.exit("loader: the Image header or link address is not what LK's 64-bit path takes")
     # A loader that dropped the check, or carries another manifest, fails the build.
+    # The trampoline is copied to TRAMPOLINE and must end before the boot tables.
+    if loader_symbols["trampoline64_end"] - loader_symbols["trampoline64"] > TABLES_PA - TRAMPOLINE:
+        sys.exit("loader: the trampoline runs into the boot page tables")
+    if "probe_vectors" in loader_symbols and (loader_symbols["probe_vectors"] - loader_symbols["trampoline64"]) % 2048:
+        sys.exit("loader: the probe's vectors are not 2 KiB aligned in the trampoline's copy")
     if manifest is not None and (image.count(manifest) != 1 or "verified_boot" not in loader_symbols):
         sys.exit("verified boot: the AArch64 handset loader does not carry its manifest once and the check")
     return image, places
@@ -202,13 +207,18 @@ def build(out, stock_path, probe_stage=None):
     loader_dir = REPO / "platform/sel4/loader"
     # The cores the kernel is built for (kernel/sel4/aarch64 cores()): the loader starts every one.
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=" + kernel_build.cores("moto"), "-DVIOLET_MOTO"]
-    # A probe image (targets/moto-g-pure/README.md, "SMP"): the loader also
-    # starts the cores up to VIOLET_PROBE_CORES and parks them at EL2, or with
-    # VIOLET_PROBE_MMU runs them through the EL1 entry, marking each step.
-    if os.environ.get("VIOLET_PROBE_CORES"):
-        defines.append("-DVIOLET_PROBE_CORES=" + os.environ["VIOLET_PROBE_CORES"])
-        if os.environ.get("VIOLET_PROBE_MMU"):
-            defines.append("-DVIOLET_PROBE_MMU")
+    # A probe image (targets/moto-g-pure/README.md, "SMP"): with a one-core
+    # kernel, the loader starts cores 1 to VIOLET_PROBE_SMP-1 into its probe
+    # entry, each trying one variant of the drop to EL1, and records how far
+    # each got (USB requests 0x5b and 0x5c). Never in a release: the probing
+    # cores stay held in the trampoline's page, which the kernel then hands
+    # out as ordinary memory.
+    if os.environ.get("VIOLET_PROBE_SMP"):
+        if os.environ.get("VIOLET_RELEASE") == "1":
+            sys.exit("VIOLET_PROBE_SMP is a bring-up image, never a release")
+        if kernel_build.cores("moto") != "1":
+            sys.exit("VIOLET_PROBE_SMP needs a one-core kernel")
+        defines.append("-DVIOLET_PROBE_SMP=" + str(int(os.environ["VIOLET_PROBE_SMP"])))
     # The display-overlay experiment (system/compositor/planes.rs): DISP_OVL0
     # writable for Display. Never in a release (image/packages/build.py).
     if os.environ.get("VIOLET_DISPLAY_OVERLAY") == "1" and os.environ.get("VIOLET_RELEASE") != "1":

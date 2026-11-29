@@ -111,7 +111,7 @@ Slot 23 is reserved for a Bluetooth service. Today Radio carries the controller'
 | Bluetooth LE | — (no controller) | While Wi-Fi is joined: the [Bluetooth host](services/bluetooth/README.md) for apps (`/dev/violet/bluetooth`: scan, connect, GATT client and server) and Settings › Bluetooth (pair on the trusted UI, forget); pairing with a Mac, an encrypted GATT read and the bond across a restart checked on the phone; BLE keyboards and mice host-tested only. Raw HCI (`/dev/violet/hci`) for the image's apps: [bitchat](apps/open/bitchat/README.md) chats with the iOS app. Classic audio (A2DP, HFP) host-tested only |
 | Camera | A synthetic sensor (colour bars) | Rear Hi-1336 at 1280 × 720, 30 frames per second (the service; no app ships for it now) |
 | Open apps | Rust, C, Go and Python, with screen, touch, audio and TCP | Rust, C, Go and Python; PCM audio; TCP over Wi-Fi |
-| Cores | Four (AArch64; the apps on cores 1-3) | One: all eight power on from the loader, but their drop to EL1 does not complete yet ([SMP](targets/moto-g-pure/README.md#smp)) |
+| Cores | Four (AArch64; the apps on cores 1-3) | Eight, both MT6762 clusters (the app in front on core 1, the others on 2-7; [SMP](targets/moto-g-pure/README.md#smp)) |
 
 On the handset, apps are started from Home by touch, or from the Mac over USB (for example `build/moto-package open-run=/apps/hello` and `build/moto-package open-log`).
 
