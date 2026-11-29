@@ -229,8 +229,8 @@ moto_power_resume:
     str     w20, [x10, #12]
     dc      civac, x10
     dsb     sy
-    ldr     x9, [x20, #312]         // bring-up: reset here (word 39 = 2)
-    cmp     x9, #2
+    ldr     w9, [x10, #16]          // bring-up: reset here (0x43fffa10 = 2)
+    cmp     w9, #2
     b.eq    8f
     mrs     x9, CurrentEL
     lsr     x9, x9, #2
@@ -284,8 +284,8 @@ moto_power_resume:
     str     w11, [x10, #4]
     dc      civac, x10
     dsb     sy
-    ldr     x9, [x20, #312]         // bring-up: reset here (word 39 = 3)
-    cmp     x9, #3
+    ldr     w9, [x10, #16]          // bring-up: reset here (0x43fffa10 = 3)
+    cmp     w9, #3
     b.eq    8f
     isb
     eret

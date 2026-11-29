@@ -174,6 +174,12 @@ impl Parts for Board {
             let a = sspm_spm_command(0);
             unsafe { (*core::ptr::addr_of_mut!(SSPM_ANSWERS))[0] = a };
         }
+        if how == 5 {
+            // `sspm`: the SSPM's two commands alone, no sleep (bring-up).
+            let a = sspm_spm_command(1);
+            unsafe { (*core::ptr::addr_of_mut!(SSPM_ANSWERS))[1] = a };
+            return Some(Outcome { refused: 0x800, ..Outcome::default() });
+        }
         let (result, w) = platform_with(EXECUTE, seconds, how);
         if tell {
             let a = sspm_spm_command(1);

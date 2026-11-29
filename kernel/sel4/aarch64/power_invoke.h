@@ -168,7 +168,8 @@ static void ellis_gic_restore(unsigned words)
 
 // Bring-up breadcrumbs at 0x43fffa00 (monitor.S moto_power_resume): word 0
 // "SUSP", word 1 the step: 1 entering the monitor, 2 the resume entry, 3 its
-// eret to EL1, 4 back at EL1, 5 returned here.
+// eret to EL1, 4 back at EL1, 5 returned here; word 4 where the resume
+// path resets the SoC instead (bring-up: 2 its entry, 3 its eret).
 #ifndef ELLIS_CRUMBS
 static void ellis_crumbs(unsigned step)
 {
@@ -176,6 +177,7 @@ static void ellis_crumbs(unsigned step)
     ellis_ctx[ELLIS_CTX_CRUMBS_VA] = ELLIS_PTR(c);
     c[0] = 0x50535553u;
     c[1] = step;
+    c[4] = (unsigned)ellis_ctx[ELLIS_CTX_RESET_AT];
     __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(c) : "memory");
 }
 #endif

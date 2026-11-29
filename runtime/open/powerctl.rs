@@ -275,6 +275,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
                     Some("core") => 2u32 << 28,
                     Some("reset-entry") => 3u32 << 28,
                     Some("reset-eret") => 4u32 << 28,
+                    Some("sspm") => 5u32 << 28,
                     Some(_) => return String::from("error\n"),
                 };
                 (seconds | how, count)
