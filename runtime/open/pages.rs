@@ -33,13 +33,23 @@ pub const SLOTS: u32 = 1 << CNODE_BITS;
 pub const POOL_BITS: &[u32] = BOARD_POOL_BITS[BOARD];
 /// First slot handed out dynamically.
 pub const SLOT_DYNAMIC: u32 = 64;
-/// The runtime's heap: the first pool pages (48 MiB: the runtime, pushed
-/// apps and file data). Never mapped into an app.
-pub const HEAP_PAGES: usize = 48 * MIB_PAGES;
+/// The runtime's heap: the first pool pages (the runtime, pushed apps and
+/// installed programs, and on AArch32 /data's files: 48 MiB there; 36 MiB
+/// on AArch64, where /data is the file bridge's). Never mapped into an app.
+pub const HEAP_PAGES: usize = if cfg!(target_arch = "aarch64") { 36 } else { 48 } * MIB_PAGES;
 /// The process manager's own heap: the pool pages after the runtime's (its
 /// page records, the frame ledger, a program's headers while it loads).
 /// Never mapped into an app or the runtime.
 pub const MANAGER_HEAP_PAGES: usize = 8 * MIB_PAGES;
+/// The file bridge's heap (services/files, component 29, AArch64 only):
+/// the pool pages after the process manager's, mapped into the bridge at
+/// FILES_HEAP_VA. All of /data is in it (12 MiB; the two heaps together
+/// are the 48 MiB the runtime had alone). Never mapped into an app or the runtime.
+pub const FILES_HEAP_PAGES: usize = if cfg!(target_arch = "aarch64") { 12 * MIB_PAGES } else { 0 };
+/// Pool pages that are no app's: the three heaps.
+pub const KEPT_PAGES: usize = HEAP_PAGES + MANAGER_HEAP_PAGES + FILES_HEAP_PAGES;
+/// Where the bridge sees its heap (the pool's address of its first page).
+pub const FILES_HEAP_VA: usize = 0x2000_0000 + (HEAP_PAGES + MANAGER_HEAP_PAGES) * PAGE;
 /// Slots kept for kernel objects (the apps' page tables, threads and
 /// scheduling contexts, saved replies, the pool's own page tables). The
 /// apps' are bounded by their kernel memory and thread limits, not by this

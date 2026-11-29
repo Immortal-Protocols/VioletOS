@@ -160,6 +160,11 @@ impl Profile {
     pub fn parse(text: &str, origin: Origin) -> Profile {
         Profile { origin, manifest: if text.len() > MANIFEST_MAX { String::new() } else { String::from(text) } }
     }
+    /// The manifest's text, as the Sentinel is given it (the file bridge
+    /// applies the same path rule to it: services/files).
+    pub fn text(&self) -> &str {
+        &self.manifest
+    }
 }
 
 /// How many apps the consent store has answers for.

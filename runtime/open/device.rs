@@ -354,7 +354,7 @@ fn setting_key(k: &str) -> bool {
 
 impl Runtime {
     fn settings_text(&self) -> String {
-        self.fs.contents(SETTINGS).map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
+        self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
     fn setting(&self, key: &str) -> Option<String> {
         self.settings_text().lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| String::from(v)))
@@ -397,7 +397,7 @@ impl Runtime {
         }
         // A paired voice agent starts behind Home, so it hears the user without
         // being opened first (its state is /data/agent; "peer" once paired).
-        let paired = agent && self.fs.contents("/data/agent").is_some_and(|d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer ")));
+        let paired = agent && self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true);
         if paired && self.fs.stat(super::appstore::INSTALLER).is_some() {
             match self.launch(super::appstore::INSTALLER, &[], None) {
                 Ok(_) => crate::log!("started the agent in the background"),
@@ -1021,10 +1021,9 @@ impl Runtime {
         let data: Vec<u8> = match &mut f.kind {
             Kind::File { .. } if write_only => return EBADF,
             Kind::File { path } => {
-                let Some(c) = self.fs.contents(path) else { return EIO };
-                let start = (offset as usize).min(c.len());
-                let end = (start + len.min(RW_SLICE) as usize).min(c.len());
-                c[start..end].to_vec()
+                let who = self.who(i, path);
+                let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
+                c
             }
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),
@@ -1348,7 +1347,7 @@ impl Runtime {
                 let _lowered = sys::Lowered::new();
                 let running = self.apps.iter().position(|app| app.as_ref().is_some_and(|a| a.path == installed));
                 let r = if verb == "install" {
-                    self.store.install(&mut self.fs, &mut super::data::AppWindow, name, &title.join(" "), now).map(|(bytes, after_restart)| {
+                    self.store.install(self.fs.local_mut(), &mut super::data::AppWindow, name, &title.join(" "), now).map(|(bytes, after_restart)| {
                         // A successful install invalidates only this app's old process.
                         if let Some(n) = running {
                             self.reap(n);
@@ -1363,7 +1362,7 @@ impl Runtime {
                         self.reap(n);
                     }
                     // Its answers and /data go too, so a later app of that name starts afresh.
-                    self.store.remove(&mut self.fs, &mut super::data::AppWindow, name).map(|_| {
+                    self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name).map(|_| {
                         self.forget_app(name);
                         String::from("ok\n")
                     })
@@ -1403,12 +1402,10 @@ impl Runtime {
                         .filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();
                     lines.push(alloc::format!("{}={}", key, value));
                     let text = lines.join("\n") + "\n";
-                    match self.fs.writable(SETTINGS, true, true, 0) {
-                        Some(f) if text.len() <= 4096 => {
-                            f.extend_from_slice(text.as_bytes());
-                            String::from("ok\n")
-                        }
-                        _ => String::from("error\n"),
+                    if text.len() <= 4096 && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+                        String::from("ok\n")
+                    } else {
+                        String::from("error\n")
                     }
                 }
                 _ => String::from("error\n"),

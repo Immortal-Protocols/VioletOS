@@ -1,0 +1,221 @@
+//! The file bridge (component 29): /data out of the Open Runtime. The
+//! shipped server and the runtime's shipped side of it (vfs.rs, datalink.rs)
+//! over the shipped Storage: an app's calls reach only its own view, files
+//! go through and come back after a restart, a fault fails only the call in
+//! flight and restarts the bridge alone, and the Open Runtime holds no
+//! Storage capability.
+use crate::filebridge::{self as fb, bridge::proto, App};
+
+fn notes() -> Option<App> {
+    // An app pushed or written since boot: the minimal profile.
+    Some(App { owner: "notes".into(), origin: 2, manifest: String::new() })
+}
+fn settings() -> Option<App> {
+    Some(App { owner: "settings".into(), origin: 0, manifest: "caps: net wifi-admin system\ndata: networks relay certificates\n".into() })
+}
+fn weather() -> Option<App> {
+    // An Agent-built app: a manifest of its own, whose data: lines count for nothing.
+    Some(App { owner: "weather".into(), origin: 1, manifest: "caps: net\ndata: networks\n".into() })
+}
+const ENOENT: i32 = -2;
+const EACCES: i32 = -13;
+
+#[test]
+fn an_apps_calls_reach_only_its_own_view() {
+    let (mut rt, _b) = fb::phone(vec![notes(), settings(), weather()]);
+    // The runtime's own saves name no app: its dot files, another app's, a shared one.
+    for (p, d) in [("/data/.settings", &b"city=Lisbon\n"[..]), ("/data/weather.cache", b"sunny"), ("/data/networks", b"home\n")] {
+        assert!(rt.fs.replace(p, d, 1), "{p}");
+    }
+    let me = rt.who(0, "/data/notes");
+    assert!(rt.fs.create_as(&me, "/data/notes", true, true, 2));
+    assert_eq!(rt.fs.write_as(&me, "/data/notes", 0, false, b"hello", 2), Ok(5));
+    assert_eq!(rt.fs.write_as(&me, "/data/notes", 0, true, b", world", 2), Ok(12));
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes", 0, 64).as_deref(), Some(&b"hello, world"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes", 7, 3).as_deref(), Some(&b"wor"[..]));
+    assert!(rt.fs.mkdir_as(&me, "/data/notes.d").is_ok());
+    // Everything else under /data is not there for it, whatever the
+    // runtime's own check (which these calls skip) would have said.
+    for p in ["/data/.settings", "/data/weather.cache", "/data/networks", "/data/notesx", "/data/.grants"] {
+        let w = rt.who(0, p);
+        assert!(rt.fs.stat_as(&w, p).is_none(), "{p}");
+        assert_eq!(rt.fs.read_at_as(&w, p, 0, 64), None, "{p}");
+        assert!(!rt.fs.create_as(&w, p, true, true, 3), "{p}");
+        assert_eq!(rt.fs.write_as(&w, p, 0, false, b"x", 3), Err(ENOENT), "{p}");
+        assert_eq!(rt.fs.resize_as(&w, p, 0, 3), Err(ENOENT), "{p}");
+        assert_eq!(rt.fs.unlink_as(&w, p, false), Err(ENOENT), "{p}");
+        assert_eq!(rt.fs.rename_as(&w, p, "/data/notes.stolen"), Err(ENOENT), "{p}");
+    }
+    // Nor can it move its own file onto another's name, or make /data's names.
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes", "/data/weather.cache"), Err(ENOENT));
+    assert_eq!(rt.fs.mkdir_as(&me, "/data"), Err(EACCES));
+    // Its listing of /data has its own names only; /data itself is there.
+    let names: Vec<String> = rt.fs.list_as(&me, "/data").into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["notes", "notes.d"]);
+    assert!(rt.fs.stat_as(&me, "/data").is_some());
+    // Settings' image manifest shares networks; an installed app's naming it does not.
+    let s = rt.who(1, "/data/networks");
+    assert_eq!(rt.fs.read_at_as(&s, "/data/networks", 0, 64).as_deref(), Some(&b"home\n"[..]));
+    let w = rt.who(2, "/data/networks");
+    assert_eq!(rt.fs.read_at_as(&w, "/data/networks", 0, 64), None);
+    assert_eq!(rt.fs.read_at_as(&w, "/data/weather.cache", 0, 64).as_deref(), Some(&b"sunny"[..]));
+    // The runtime's own requests reach all of /data.
+    assert_eq!(rt.fs.with("/data/notes", |d| d.to_vec()).as_deref(), Some(&b"hello, world"[..]));
+    assert_eq!(rt.fs.list("/data").len(), 5);
+    // A raw request for an app is held to the rule too, and nothing but a
+    // resolved path under /data is served, even for the runtime.
+    let ask = |owner: &str, path: &str| fb::ask(proto::STAT, 0, &[], &proto::Paths { owner, origin: 2, manifest: "", path, path2: "" }, &[]).op as i32;
+    assert_eq!(ask("notes", "/data/.settings"), ENOENT);
+    assert_eq!(ask("notes", "/data/notes"), 0);
+    for p in ["/apps/home", "/tmp/x", "/data/../apps/home", "/data//notes", "/data/./notes", "data/notes", "/datax"] {
+        assert_eq!(ask("", p), ENOENT, "{p}");
+    }
+    // A request with an owner that can own nothing reaches no file.
+    assert_eq!(ask("/", "/data/notes"), ENOENT);
+}
+
+#[test]
+fn files_go_through_the_bridge_and_come_back_after_a_restart() {
+    let (mut rt, b) = fb::phone(vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    // A file larger than one request (the test volume is small: an app may
+    // hold a quarter of it), a folder with a file in it, a rename,
+    // a move in from /tmp (the runtime's) and one out to /tmp.
+    let big: Vec<u8> = (0..70_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    assert!(rt.fs.create_as(&me, "/data/notes.big", true, true, 5));
+    assert_eq!(rt.fs.write_as(&me, "/data/notes.big", 0, false, &big, 5), Ok(big.len() as u64));
+    assert_eq!(rt.fs.stat_as(&me, "/data/notes.big").map(|s| s.size), Some(big.len() as u64));
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.big", 0, 1 << 20).as_deref(), Some(&big[..]));
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes.big", "/data/notes.bigger"), Ok(()));
+    assert!(rt.fs.stat_as(&me, "/data/notes.big").is_none());
+    assert_eq!(rt.fs.mkdir_as(&me, "/data/notes"), Ok(()));
+    assert!(rt.fs.create_as(&me, "/data/notes/a.txt", true, false, 6));
+    assert_eq!(rt.fs.write_as(&me, "/data/notes/a.txt", 3, false, b"abc", 6), Ok(6));
+    assert_eq!(rt.fs.resize_as(&me, "/data/notes/a.txt", 5, 6), Ok(()));
+    assert!(rt.fs.local_mut().replace("/tmp/x", b"from tmp", 7));
+    assert_eq!(rt.fs.rename_as(&me, "/tmp/x", "/data/notes.moved"), Ok(()));
+    assert!(rt.fs.local().contents("/tmp/x").is_none());
+    assert!(rt.fs.create_as(&me, "/data/notes.out", true, true, 7) && rt.fs.write_as(&me, "/data/notes.out", 0, false, b"out", 7).is_ok());
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes.out", "/tmp/out"), Ok(()));
+    assert_eq!(rt.fs.local().contents("/tmp/out"), Some(&b"out"[..]));
+    // The 16 MiB bound on a file is the bridge's too (vma.rs resize_file).
+    assert_eq!(rt.fs.write_as(&me, "/data/notes/a.txt", 17 << 20, false, b"x", 8), Err(-27));
+    // An fsync of a file waits for the write-back's passes (Wait::Sync on
+    // the phone), then says it is stored.
+    let sync = fb::data::fsync(&mut rt.fs, &me, Some("/data/notes.bigger"), 0, 1);
+    let mut answer = match sync {
+        fb::data::Sync::Now(r) => Some(r),
+        fb::data::Sync::Later(id) => {
+            let mut a = None;
+            for _ in 0..1000 {
+                fb::data::flush(&mut rt.fs);
+                a = fb::data::answer(id, 0);
+                if a.is_some() {
+                    break;
+                }
+            }
+            a
+        }
+    };
+    assert_eq!(answer.take(), Some(0));
+    // The runtime's own small files: whether the volume holds them as they are.
+    assert!(rt.fs.replace("/data/.shield-mode", b"sealed", 9) && !rt.fs.saved("/data/.shield-mode", b"sealed"));
+    assert!(fb::data::sync(&mut rt.fs) && rt.fs.saved("/data/.shield-mode", b"sealed"));
+    // After a clean restart the bridge has them all from Storage.
+    fb::restart(&b, &mut rt);
+    let me = rt.who(0, "/data/notes");
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.bigger", 0, 1 << 20).as_deref(), Some(&big[..]));
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes/a.txt", 0, 64).as_deref(), Some(&b"\0\0\0ab"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.moved", 0, 64).as_deref(), Some(&b"from tmp"[..]));
+    let mut names: Vec<String> = rt.fs.list_as(&me, "/data").into_iter().map(|(n, _)| n).collect();
+    names.sort();
+    assert_eq!(names, ["notes", "notes.bigger", "notes.moved"]);
+    assert_eq!(rt.fs.with("/data/.shield-mode", |d| d.to_vec()).as_deref(), Some(&b"sealed"[..]));
+}
+
+#[test]
+fn a_fault_in_the_bridge_fails_the_call_in_flight_and_restarts_it_alone() {
+    let (mut rt, b) = fb::phone(vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    assert!(rt.fs.create_as(&me, "/data/notes", true, true, 1) && rt.fs.write_as(&me, "/data/notes", 0, false, b"kept", 1).is_ok());
+    assert!(fb::data::sync(&mut rt.fs), "on the volume");
+    assert!(rt.fs.local_mut().replace("/tmp/scratch", b"the runtime's", 1));
+    // A write not yet written back, and an fsync waiting for it.
+    assert!(rt.fs.create_as(&me, "/data/notes.more", true, true, 2) && rt.fs.write_as(&me, "/data/notes.more", 0, false, b"lost", 2).is_ok());
+    let fb::data::Sync::Later(id) = fb::data::fsync(&mut rt.fs, &me, Some("/data/notes.more"), 0, 2) else { panic!("the fsync waits for the passes") };
+    // The bridge faults on the next request: that call fails with EIO, the
+    // runtime sees the new start and reads /data into the new bridge.
+    b.borrow_mut().fault_next = true;
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes", 0, 64), None, "the call in flight fails");
+    assert_eq!(fb::data::restarts(), 1);
+    assert_eq!(b.borrow().server.starts, 2);
+    assert!(fb::data::kept(), "/data was read whole into the new bridge");
+    // What fsync said was stored is there; the write that was not is gone,
+    // and the fsync that waited for it is answered EIO, not left waiting.
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes", 0, 64).as_deref(), Some(&b"kept"[..]));
+    assert!(rt.fs.stat_as(&me, "/data/notes.more").is_none());
+    assert_eq!(fb::data::answer(id, 0), Some(-5));
+    // The runtime's own files were never the bridge's; new calls go on.
+    assert_eq!(rt.fs.local().contents("/tmp/scratch"), Some(&b"the runtime's"[..]));
+    assert!(rt.fs.create_as(&me, "/data/notes.after", true, true, 3));
+    assert!(fb::data::sync(&mut rt.fs));
+    assert_eq!(fb::data::restarts(), 1);
+    // An emulator image's probe request (proto.rs PROBE_FAULT) is refused by
+    // a build without the probe: it does not fault the bridge.
+    assert_eq!(fb::data::probe_fault(), proto::EINVAL);
+}
+
+#[test]
+fn the_bridge_relays_only_what_the_runtime_still_asks_of_storage() {
+    // phone(): the volume key request at boot went through RELAY.
+    let (_rt, b) = fb::phone(vec![notes()]);
+    assert!(b.borrow().seen.contains(&proto::RELAY));
+    use fb::data::writeback::{proto as vfs, Port};
+    let mut port = fb::data::Storage(0);
+    // The eMMC facts (zeros off the handset), relayed.
+    assert_eq!(port.call(&vfs::Req { op: vfs::DISK_INFO, ..Default::default() }, b"", &[]).status, 0);
+    // A request for /data's files, or one with a path or an app named, is
+    // not relayed: those are reached through the bridge's own requests only.
+    for (op, path) in [(vfs::LIST, &b""[..]), (vfs::READ, b"notes"), (vfs::PUT, b"notes"), (vfs::REMOVE, b".grants"), (vfs::SETPIN, b""), (vfs::DISK_INFO, b"x")] {
+        assert_eq!(port.call(&vfs::Req { op, ..Default::default() }, path, &[]).status, proto::EINVAL, "op {op}");
+    }
+    // Sectors: never with the filesystem's bit, never another op.
+    assert_eq!(fb::data::app_call(crate::protocol::EXECUTE, vfs::VFS | 1, 1).op, crate::protocol::OFFLINE);
+    assert_eq!(fb::data::app_call(7, 0, 0).op, crate::protocol::OFFLINE);
+    let refused = b.borrow().server.refused;
+    assert!(refused >= 8, "{refused}");
+}
+
+#[test]
+fn the_open_runtime_holds_no_storage_capability() {
+    // On AArch64 /data is the bridge's: data is datalink.rs, which (with
+    // volume.rs and update.rs, which it serves) names neither Runtime's
+    // endpoint nor Storage's window; the supervisor maps that window into
+    // the bridge instead of the Open Runtime whenever the bridge runs, gives
+    // the bridge alone a Runtime endpoint for Storage's lane, and Runtime
+    // refuses that lane to the Open Runtime while the bridge runs
+    // (runtime/process.rs `the_file_bridge_asks_for_storage_only`).
+    let runtime = include_str!("../../../runtime/open/mod.rs");
+    assert!(runtime.contains("#[cfg_attr(target_arch = \"aarch64\", path = \"datalink.rs\")]\npub mod data;"));
+    for (name, src) in [
+        ("datalink.rs", include_str!("../../../runtime/open/datalink.rs")),
+        ("volume.rs", include_str!("../../../runtime/open/volume.rs")),
+        ("update.rs", include_str!("../../../runtime/open/update.rs")),
+        ("vfs.rs", include_str!("../../../runtime/open/vfs.rs")),
+    ] {
+        assert!(!src.contains("SLOT_RUNTIME") && !src.contains("STORAGE_WINDOW") && !src.contains("0x0913"), "{name} reaches Storage itself");
+    }
+    let supervisor = include_str!("../../../system/supervisor/supervisor.c");
+    assert!(supervisor.contains(
+        "      if (files_run())\n        map_shared(frame, &procs[FILES].task, FILES_STORAGE_WINDOW + i * PAGE, seL4_AllRights);\n      else\n        map_shared(frame, t, 0x09130000 + i * PAGE, seL4_AllRights);"
+    ));
+    assert!(supervisor.contains("grant(&procs[FILES].task, FILES_SLOT_RUNTIME, procs[RUNTIME].ep, FILES_RUNTIME_BADGE, false);"));
+    assert!(supervisor.contains("if (VM_AARCH64 && found[OPEN_RT] && !found[FILES])"));
+    let broker = include_str!("../../../runtime/process.rs");
+    assert!(broker.contains("if who == FILES_BRIDGE || (who == OPEN_APPS && self.inventory & (1 << FILES_COMPONENT) == 0) =>"));
+    // Every path under /data is the bridge's (vfs.rs `bridged`), and the
+    // AArch64 runtime's own file layer refuses to lend one out.
+    let mut fs = fb::Files::new(&[]);
+    assert!(fs.contents("/data/notes").is_none() && fs.writable("/data/notes", true, true, 0).is_none());
+    assert!(fs.local_mut().replace("/tmp/t", b"t", 0) && fs.contents("/tmp/t").is_some());
+}

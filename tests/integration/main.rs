@@ -57,6 +57,8 @@ pub mod m4u;
 pub mod kernel;
 /// The network bridge (component 28) and the Open Runtime's side of it.
 pub mod netbridge;
+/// The file bridge (component 29) and the Open Runtime's side of it.
+pub mod filebridge;
 pub mod open;
 /// Radio's handset Wi-Fi station (targets/moto-g-pure) and a software access point.
 pub mod radio;

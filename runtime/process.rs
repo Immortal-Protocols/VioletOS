@@ -201,6 +201,10 @@ impl Runtime {
         if component != 0 && self.inventory & (1 << component) == 0 {
             return Message::error(OFFLINE);
         }
+        // The file bridge asks for Storage's lane, and for nothing else.
+        if who == FILES_BRIDGE && m.key != APPSTORE {
+            return Message::error(DENIED);
+        }
         // Locked: nothing else comes to the front (system/compositor/gate.rs).
         if self.locked && gate::locked_refuses(m.op, m.key, who == OPEN_APPS) {
             return Message::error(DENIED);
@@ -282,7 +286,14 @@ impl Runtime {
             (GET, FILE_LIST | FILE_READ)
             | (EXECUTE, FILE_WRITE | FILE_TRUNCATE | FILE_DELETE)
             | (GET | EXECUTE, SAVE) => self.forward(who, 6, m),
-            (GET | EXECUTE, APPSTORE) if who == OPEN_APPS => self.forward(who, 6, m),
+            // Storage's window and lane are the file bridge's when it runs
+            // (AArch64): the Open Runtime, which forwards /data's calls
+            // there, holds no Storage capability (services/files).
+            (GET | EXECUTE, APPSTORE)
+                if who == FILES_BRIDGE || (who == OPEN_APPS && self.inventory & (1 << FILES_COMPONENT) == 0) =>
+            {
+                self.forward(who, 6, m)
+            }
             (EXECUTE, PRESENT) if who == self.focus && !self.asleep => {
                 let mut req = Message::new(EXECUTE, PRESENT, who);
                 req.arg = m.value;
@@ -411,7 +422,7 @@ pub fn run() -> ! {
     loop {
         let (who, m) = Message::receive(SERVER);
         startup.update(&mut rt.ready);
-        if !is_app(who) && who != OPEN_APPS {
+        if !is_app(who) && who != OPEN_APPS && who != FILES_BRIDGE {
             Message::error(DENIED).reply();
             continue;
         }
@@ -699,8 +710,11 @@ mod tests {
             assert_eq!(lane_of(&mut rt, who, EXECUTE, RADIO, 0) == Some(7), who == LAUNCHER);
             for op in [GET, EXECUTE] {
                 assert_eq!(lane_of(&mut rt, who, op, RELAY, 0) == Some(7), who == LAUNCHER || who == OPEN_APPS);
-                // The installed-app store on disk belongs to the Open Runtime.
-                assert_eq!(lane_of(&mut rt, who, op, APPSTORE, 0) == Some(6), who == OPEN_APPS);
+                // Storage's lane is the file bridge's while it runs (every
+                // component is, here), the Open Runtime's without one.
+                assert_eq!(lane_of(&mut rt, who, op, APPSTORE, 0), None, "op {op} by {who}");
+                let mut alone = runtime(ALL & !(1 << FILES_COMPONENT), LAUNCHER);
+                assert_eq!(lane_of(&mut alone, who, op, APPSTORE, 0) == Some(6), who == OPEN_APPS);
             }
             assert!(denied(&mut rt, who, EXECUTE, SCAN, 0));
             assert!(denied(&mut rt, who, GET, WIFI_SECRET, 0));
@@ -732,6 +746,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The file bridge reaches Storage's lane and nothing else of Runtime.
+    #[test]
+    fn the_file_bridge_asks_for_storage_only() {
+        for key in 0..256 {
+            for value in [0, 1, OPEN_APPS, 1 << 29, 1 << 31] {
+                for op in [GET, EXECUTE] {
+                    let mut rt = runtime(ALL, LAUNCHER);
+                    assert_eq!(!denied(&mut rt, FILES_BRIDGE, op, key, value), key == APPSTORE, "op {op} key {key} ({value})");
+                }
+            }
+        }
+        let mut rt = runtime(ALL, LAUNCHER);
+        assert_eq!(lane_of(&mut rt, FILES_BRIDGE, EXECUTE, APPSTORE, 1 << 29), Some(6));
+        // Without Storage it is offline, as for anyone.
+        assert_eq!(ask(&mut runtime(0, LAUNCHER), FILES_BRIDGE, GET, APPSTORE, 0).0, OFFLINE);
     }
 
     #[test]

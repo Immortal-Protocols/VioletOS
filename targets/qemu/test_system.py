@@ -545,7 +545,8 @@ def main():
 # The default (--arch aarch64): the system built for AArch64 (targets/qemu64/stack.py,
 # `make qemu-image`; make test-system, in test-local, not in CI). One boot, checked
 # layer by layer in the order the system comes up: the supervisor creates the
-# services, Storage serves /data, the Open Runtime unpacks /apps and draws on
+# services, Storage serves /data through the file bridge (component 29, which
+# faults once on purpose and is started again alone), the Open Runtime unpacks /apps and draws on
 # the 720 x 1600 screen, and Home, a 64-bit program the Open Runtime loads and
 # serves through its one dispatcher (runtime/arch/enter64.rs), shows. Then
 # Home opens targets/qemu64/test-apps/abi64, which needs the real kernel:
@@ -565,6 +566,11 @@ AARCH64_LAYERS = [
      "[open] net: a fault in the network bridge (probe) restarted it alone: the request got -5, then online 3"),
     ("Storage serves /data to the Open Runtime", "[open] /data: "),
     ("/data's metadata gets its integrity record (services/storage/violetfs/seal.rs)", "[open] /data: integrity record made"),
+    ("the file bridge (component 29) holds /data and Storage's window, the Open Runtime neither",
+     "[open] files: the file bridge (component 29) answers; it holds /data, its write-back and Storage's window, this process none of them"),
+    ("Storage's /data reaches the Open Runtime through the file bridge", "[open] /data: "),
+    ("a fault in the file bridge restarts it alone: the request it served gets EIO, /data is read into it again",
+     "[open] files: a fault in the file bridge (probe) restarted it alone: the request got -5, then 1 restart, /data kept true"),
     ("the Open Runtime reads the installed apps", "[open] installed apps: "),
     ("the policy reads the app manifests", "[open] policy: "),
     ("the Open Runtime unpacks /apps", "[open] ready: "),

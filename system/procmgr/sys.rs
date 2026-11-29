@@ -34,6 +34,8 @@ pub const SLOT_FAULT_EP: u32 = 8;
 /// one, its heap, image and the screen surfaces are mapped in the other.
 pub const SLOT_RT_CNODE: u32 = 9;
 pub const SLOT_RT_PD: u32 = 10;
+/// The file bridge's VSpace (AArch64), where its heap is mapped.
+pub const SLOT_FILES_PD: u32 = 11;
 pub const SLOT_POOL: u32 = 16;
 pub const SLOT_REPLY: u32 = 31;
 #[path = "../../runtime/open/pages.rs"]

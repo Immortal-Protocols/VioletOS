@@ -16,6 +16,7 @@ mod restart;
 mod shield;
 mod swap;
 mod encryption;
+mod filebridge;
 mod integrity;
 mod time;
 mod trusted_ui;

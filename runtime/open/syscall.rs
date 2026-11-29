@@ -743,7 +743,7 @@ impl Runtime {
                 let size = {
                     let f = f.borrow();
                     match &f.kind {
-                        Kind::File { path } => self.fs.contents(path).map_or(0, |c| c.len()) as i64,
+                        Kind::File { path } => self.fs.stat_as(&self.who(i, path), path).map_or(0, |s| s.size) as i64,
                         Kind::Dir { .. } => 0,
                         _ => return Done(ESPIPE),
                     }
@@ -815,7 +815,7 @@ impl Runtime {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                Done(if self.fs.stat(&p).is_some() { 0 } else { ENOENT })
+                Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { 0 } else { ENOENT })
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
             183 => {
@@ -836,7 +836,7 @@ impl Runtime {
                     match &f.kind { Kind::Dir { path, .. } => path.clone(), _ => return Done(ENOTDIR) }
                 };
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                match self.fs.stat(&p) {
+                match self.fs.stat_as(&self.who(i, &p), &p) {
                     Some(s) if s.mode & S_IFMT == S_IFDIR => {
                         self.apps[i].as_mut().unwrap().cwd = p;
                         Done(0)
@@ -853,7 +853,8 @@ impl Runtime {
                 // Policy (manifest.rs): a folder the app can see keeps its EEXIST.
                 let seen = self.fs.stat(&p).is_some() && self.path_allowed(i, &p, false).is_ok();
                 if !seen { if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); } }
-                Done(match self.fs.mkdir(&p) { Ok(()) => 0, Err(e) => e })
+                let who = self.who(i, &p);
+                Done(match self.fs.mkdir_as(&who, &p) { Ok(()) => 0, Err(e) => e })
             }
             40 | 10 | 328 => {
                 let (dirfd, ptr, dir) = match n {
@@ -864,7 +865,8 @@ impl Runtime {
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 if let Some(o) = self.gate_change(i, &p) { return o; } // Violet Shield
                 if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); } // policy (manifest.rs)
-                Done(match self.fs.unlink(&p, dir) { Ok(()) => 0, Err(e) => e })
+                let who = self.who(i, &p);
+                Done(match self.fs.unlink_as(&who, &p, dir) { Ok(()) => 0, Err(e) => e })
             }
             38 | 329 | 382 => {
                 let (fa, fp, ta, tp) = if n == 38 { (AT_FDCWD, v[0], AT_FDCWD, v[1]) } else { (a[0] as i32, v[1], a[2] as i32, v[3]) };
@@ -873,7 +875,8 @@ impl Runtime {
                 // Violet Shield: a rename changes both names and takes the contents along.
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
                 if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return Done(e); } // policy
-                Done(match self.fs.rename(&from, &to) { Ok(()) => 0, Err(e) => e })
+                let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
+                Done(match self.fs.rename_as(&who, &from, &to) { Ok(()) => 0, Err(e) => e })
             }
             85 | 332 => {
                 let (dirfd, ptr, buf, len) = if n == 85 { (AT_FDCWD, v[0], v[1], a[2]) } else { (a[0] as i32, v[1], v[2], a[3]) };
@@ -885,7 +888,7 @@ impl Runtime {
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
                 }
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                Done(if self.fs.stat(&p).is_some() { EINVAL } else { ENOENT })
+                Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { EINVAL } else { ENOENT })
             }
             92 | 93 | 193 | 194 => {
                 let len = match n {
@@ -908,10 +911,8 @@ impl Runtime {
                     if let Some(e) = self.fd_write_error(i, &path, flags) { return Done(e); }
                 }
                 let now = (self.clock(0) / 1_000_000_000) as u32;
-                match self.fs.writable(&path, false, false, now) {
-                    Some(data) => Done(super::vma::resize_file(data, len, true).err().unwrap_or(0)),
-                    None => Done(ENOENT),
-                }
+                let who = self.who(i, &path);
+                Done(self.fs.resize_as(&who, &path, len, now).err().unwrap_or(0))
             }
             // fsync, fdatasync, sync: /data is written back before they return
             // 0, and they say so when it could not be (data::fsync). fsync
@@ -925,7 +926,8 @@ impl Runtime {
                     match &f.kind { Kind::File { path } | Kind::Dir { path, .. } => Some(path.clone()), _ => return Done(0) }
                 };
                 // The write-back carries it on while other calls are served (Wait::Sync).
-                match super::data::fsync(&mut self.fs, scope.as_deref(), i, sys::now_ns()) {
+                let who = self.who(i, scope.as_deref().unwrap_or(super::data::DIR));
+                match super::data::fsync(&mut self.fs, &who, scope.as_deref(), i, sys::now_ns()) {
                     super::data::Sync::Now(r) => Done(r),
                     super::data::Sync::Later(id) => Block(Wait::Sync { id }, None),
                 }
@@ -1278,7 +1280,7 @@ impl Runtime {
             "/dev/tty" | "/dev/stdout" | "/dev/stderr" | "/dev/console" => Kind::Log,
             _ => {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
-                match self.fs.stat(&path) {
+                match self.fs.stat_as(&self.who(i, &path), &path) {
                     Some(s) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => {
                         let _ = s;
                         return Done(EEXIST);
@@ -1287,7 +1289,8 @@ impl Runtime {
                         if flags & O_ACCMODE != 0 {
                             return Done(EISDIR);
                         }
-                        Kind::Dir { entries: self.visible(i, &path, self.fs.list(&path)), path, pos: 0 }
+                        let who = self.who(i, &path);
+                        Kind::Dir { entries: self.visible(i, &path, self.fs.list_as(&who, &path)), path, pos: 0 }
                     }
                     Some(_) if flags & O_DIRECTORY != 0 => return Done(ENOTDIR),
                     Some(s) if s.mode & S_IFMT == S_IFCHR => Kind::Null,
@@ -1297,7 +1300,8 @@ impl Runtime {
                             return Done(ENOENT);
                         }
                         if wants_write || existing.is_none() {
-                            if self.fs.writable(&path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now).is_none() {
+                            let who = self.who(i, &path);
+                            if !self.fs.create_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now) {
                                 return Done(ENOENT);
                             }
                         }
@@ -1397,14 +1401,15 @@ impl Runtime {
                 // built-in rules are asked again (they saw only what open() asked for).
                 if let Some(e) = self.fd_write_error(i, &path, flags) { return e; }
                 let now = (self.clock(0) / 1_000_000_000) as u32;
-                let Some(content) = self.fs.writable(&path, false, false, now) else { return EIO };
-                let start = if flags & O_APPEND != 0 { content.len() as u64 } else { at.unwrap_or(f.offset) };
-                // The offset is the app's: bounded and fallible (vma.rs), never a wrap or an abort.
-                if let Err(e) = super::vma::resize_file(content, start.saturating_add(data.len() as u64), false) { return e; }
-                let start = start as usize;
-                content[start..start + data.len()].copy_from_slice(&data);
+                let who = self.who(i, &path);
+                // The offset is the app's: bounded and fallible (vma.rs
+                // `resize_file`), never a wrap or an abort.
+                let end = match self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now) {
+                    Ok(end) => end,
+                    Err(e) => return e,
+                };
                 if at.is_none() {
-                    f.offset = (start + data.len()) as u64;
+                    f.offset = end;
                 }
                 len as i32
             }
@@ -1612,11 +1617,8 @@ impl Runtime {
             // A mapping reads the file: not through a write-only descriptor (as on Linux).
             if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
             let _ = MAP_SHARED; // Shared file mappings are not written back.
-            let data = self.fs.contents(&path).map(|c| {
-                let s = (offset as usize).min(c.len());
-                let e = usize::try_from(len).map_or(c.len(), |l| s.saturating_add(l).min(c.len()));
-                c[s..e].to_vec()
-            });
+            let who = self.who(i, &path);
+            let data = self.fs.read_at_as(&who, &path, offset as u64, usize::try_from(len).unwrap_or(usize::MAX));
             if let Some(data) = data {
                 let app = self.apps[i].as_mut().unwrap();
                 // The runtime writes the file in, even if the mapping is read-only.
@@ -1652,7 +1654,7 @@ impl Runtime {
         if let Err(e) = self.path_allowed(i, path, false) {
             return e; // policy (manifest.rs): another app's files do not exist
         }
-        match self.fs.stat(path) {
+        match self.fs.stat_as(&self.who(i, path), path) {
             Some(st) => self.put_stat(i, st, buf),
             None => ENOENT,
         }
@@ -1660,7 +1662,7 @@ impl Runtime {
     fn fstat(&mut self, i: usize, fd: i32, buf: Va) -> i32 {
         let Some(f) = self.file(i, fd) else { return EBADF };
         let st = match &f.borrow().kind {
-            Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat(path),
+            Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
             _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1 }),
         };
         match st {

@@ -176,8 +176,8 @@ pub const FILE_DELETE: u32 = 25;
 /// publishes them all in one commit (services/storage/files.rs).
 pub const FILE_STAGED: u32 = 0x100;
 pub const STORAGE_FILE: u32 = 0x200;
-/// APPSTORE: the installed apps' disk extent, for the Open Runtime only
-/// (runtime/open/appstore.rs). GET reads `arg` sectors (at most 128) from sector
+/// APPSTORE: the installed apps' disk extent and /data's requests, for the
+/// file bridge (or, with none, the Open Runtime) only (runtime/open/appstore.rs). GET reads `arg` sectors (at most 128) from sector
 /// `value` into the shared window; EXECUTE writes them from it; EXECUTE with
 /// `arg` 0 flushes. GET with `arg` 0 answers the extent's size in sectors.
 pub const APPSTORE: u32 = 33;
@@ -352,6 +352,12 @@ pub const CAMERA_PLATFORM: u32 = 0x4043;
 // screen through Display (below).
 pub const OPEN_APPS: u32 = 9;
 pub const OPEN_COMPONENT: u32 = 24;
+/// The file bridge (component 29, services/files, AArch64): Runtime's client
+/// under this badge (supervisor.c FILES_RUNTIME_BADGE; Runtime's own number,
+/// which no client of Runtime is), for Storage's lane (APPSTORE) and nothing
+/// else. While it runs (its inventory bit), the Open Runtime gets no APPSTORE.
+pub const FILES_BRIDGE: u32 = 3;
+pub const FILES_COMPONENT: u32 = 29;
 
 // The Open Runtime and Display (system/compositor/server.rs). The Open
 // Runtime draws into a surface of its own (it has no mapping of scanout) and

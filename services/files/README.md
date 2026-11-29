@@ -1,0 +1,55 @@
+# File bridge
+
+Component 29, AArch64 only: open apps' `/data` and its write-back to Storage, in an address space of their own. The Open Runtime forwards every file call under `/data` here ([runtime/open/vfs.rs](../../runtime/open/vfs.rs), [datalink.rs](../../runtime/open/datalink.rs)); it holds no Storage capability: it maps neither Storage's window nor `/data`'s files, and Runtime takes no Storage request from it while the bridge runs.
+
+## What it holds
+
+The supervisor ([supervisor.c](../../system/supervisor/supervisor.c) `FILES`) gives this process:
+
+- Storage's 64 KiB window (at 0x0d300000 in Storage, 0x09310000 here), which the Open Runtime mapped at 0x09130000 before: `/data`'s requests to Storage's filesystem server and the installed apps' sectors go through it;
+- a Runtime endpoint under its own badge (`FILES_RUNTIME_BADGE`, protocol.rs `FILES_BRIDGE`), on which Runtime serves Storage's lane (`APPSTORE`) and refuses everything else; while the bridge runs (its inventory bit), Runtime refuses that lane to the Open Runtime ([runtime/process.rs](../../runtime/process.rs));
+- the receive side of one endpoint, which only the Open Runtime holds (its slot 19, badge 9), and a 64 KiB window both map (0x09300000 here, 0x091a0000 in the Open Runtime);
+- its own thread (slot 12), allowed up to the Open Runtime's priority (150): it serves at 150, since the Open Runtime waits for each answer, and steps down to 99 while it waits for Storage's lane, so Storage and the lane (100) run (process.rs `sys::pause`);
+- its heap, 12 MiB of the app pool, which the process manager maps when the Open Runtime first asks it (pages.rs `FILES_HEAP_PAGES`; the Open Runtime's heap went from 48 to 36 MiB on AArch64, so apps have what they had).
+
+Nothing else: no device, no other endpoint.
+
+It runs the same [data.rs](../../runtime/open/data.rs) the 32-bit Open Runtime runs in itself (built with `--cfg files_bridge`), with [writeback.rs](../storage/writeback.rs) deciding what is sent when, over the same in-memory file system ([fs.rs](../../runtime/open/fs.rs), [fileops.rs](../../runtime/open/fileops.rs)) holding `/data` alone. The background write-back keeps its behaviour: one request a pass, handed to Runtime's Storage lane without waiting ([writeback.rs](../storage/writeback.rs) `Port::send`); the pass is the Open Runtime's loop asking `PASS`. An app's `fsync`, `fdatasync` and `sync` wait as before (`Wait::Sync`): `FSYNC` answers now or gives an id, and the Open Runtime asks `ANSWER` each pass.
+
+## Each app's view
+
+Every request about a path names who it is for: the app's owner and the origin and text of the manifest it runs under (policy.rs `Profile`, what the Sentinel is asked about), or nobody for the Open Runtime's own requests. Before it touches `/data` the bridge applies the policy's path rule to every path of an app's request, [system/sentinel/decide.rs](../../system/sentinel/decide.rs) `path_rule`, the function the Sentinel decides with: an app reaches `/data/NAME` (a file, or a folder and everything in it) and `/data/NAME.*` and the names its image manifest shares (Settings: `networks`, `relay`, `certificates`); another app's names and the runtime's dot files answer `ENOENT`, `/data` itself is read-only, and a listing of `/data` shows only what the app may reach. Only resolved paths under `/data` are served (no empty, `.` or `..` parts), even for the runtime. The Open Runtime checks the same rule first (through the Sentinel), so for a working runtime this is the second check; it holds even for a call that skipped the first.
+
+The owner a request names is the Open Runtime's word: it guards against the runtime's mistakes (a call path that forgot its check, a descriptor reused under another app), not against a compromised runtime, which can name any app, as it can for the network bridge's slots.
+
+## Faults
+
+A fault in the bridge (a panic is `udf`) restarts it alone: the supervisor starts its thread again at its entry on a fresh stack (`files_warm_restart`, under the Open Runtime's limits in [open_recover.h](../../system/supervisor/open_recover.h): three in a row, eight per boot). The bridge answers the request it was serving with `EIO` (the Open Runtime is waiting in that call), hears the write-back's request with Storage if one is on its way, and starts its heap, the write-back and the sync allowance afresh, `/data` unloaded. Every answer carries how many times it has started; the Open Runtime sees the new number and reads `/data` into it again (`LOAD`) before it asks anything else, and logs `files: the file bridge faulted and was started again (N since boot): that request failed (EIO); /data read again: F saved files, status S`. What fsync said was stored is there; a write not yet written back when it faulted is lost; a sync that was waiting is answered `EIO`. Open descriptors name their path, so they go on. Past the limits a bridge fault is handled as any component's: the system is wired again.
+
+## Requests
+
+[proto.rs](proto.rs) lists them; [server.rs](server.rs) answers. One `Message` each; names and bytes through the window.
+
+| Request | Does |
+| --- | --- |
+| `STATE`, `LOAD`, `PASS`, `SYNC` | The write-back's state (in every answer's `key`: kept, busy, waiting, wanted, loaded); read `/data` from Storage; one background pass; the runtime's own sync of everything. |
+| `FSYNC`, `ANSWER` | An app's `fsync`, `fdatasync` or `sync`: its answer now, or an id to ask about each pass. |
+| `STAT`, `READ`, `CREATE`, `WRITE`, `RESIZE`, `MKDIR`, `UNLINK`, `RENAME`, `LIST` | The system calls' work on a file or folder under `/data` (fileops.rs), for the app named. At most 56 KiB of data a request; the Open Runtime sends larger reads and writes in pieces. |
+| `STORED` | Whether Storage holds exactly these bytes for one of the runtime's own small files (the Shield's saved mode). |
+| `RELAY` | One of the Open Runtime's remaining requests to Storage's filesystem server, copied through: `UNLOCK` (the volume key at boot), `DISK_INFO`, `APPS_SEAL` and `APPS_CHECK` (the app store's tag), with no path and no app named. Anything else is `EINVAL`. |
+| `SECTORS` | Runtime's `APPSTORE` sector requests for the installed apps' extent and the inactive boot slot (appstore.rs `Medium`, update.rs), the sectors through both windows; never with vfsproto's `VFS` bit. |
+
+## AArch32
+
+The 32-bit Open Runtime keeps `/data` and Storage's window itself (`mod.rs` selects datalink.rs on AArch64 only; vfs.rs's `Files` is fs.rs there), and the 32-bit catalog has no file bridge: its handset window has under 1 KiB free. The supervisor refuses an AArch64 catalog with an Open Runtime and no file bridge, and maps Storage's window to the bridge whenever it runs.
+
+## Not done yet
+
+- The `/apps` image, the writable layer (`/tmp`, copies of image files, the USB push) and the app store's directory (appstore.rs, which reaches the extent through `SECTORS` and its tag through `RELAY`) are still the Open Runtime's, so it still holds the installed programs and reads sectors of the extent: moving them means a request set for the image and the layer (programs are loaded from the runtime's copy today, `contents`), and appstore.rs running here with `install` and `uninstall` as requests. Installs and full-system updates (update.rs) then follow.
+- A program under `/data` does not run on AArch64 (`execve` answers `EACCES`, a launch that it is not a file): programs are loaded from the Open Runtime's own files. No shipped app runs one.
+- `/data` must fit the bridge's 12 MiB heap (with a stored copy of each small file), where on AArch32 it shares the runtime's 48 MiB; the runtime loads it whole at start, as before.
+- Storage's own owner check (`who` in vfsproto.rs) is still not used: the write-back's requests to Storage name no app, as the runtime's did.
+
+## Tests
+
+[tests/integration/scenarios/filebridge.rs](../../tests/integration/scenarios/filebridge.rs) joins the shipped server.rs, data.rs and decide.rs to the Open Runtime's shipped vfs.rs and datalink.rs through an in-memory link, over the shipped Storage on a test disk: an app's calls (made without the runtime's own check) reach only its own view, a shared name only for an image manifest, a raw request only resolved paths under `/data`; files larger than a request, folders, renames within `/data` and across to and from `/tmp`, an fsync waited for over passes, all back after a restart; a fault answered `EIO`, the bridge started again with `/data` read in again, a synced file kept, an unsynced one gone and the waiting sync answered `EIO`; only the four relayed requests and plain sector requests pass `RELAY` and `SECTORS`; and, from the sources, that the AArch64 Open Runtime reaches neither Runtime's Storage lane nor Storage's window (Runtime's refusal is `the_file_bridge_asks_for_storage_only` in runtime/process.rs). `make test-system` boots it: the Open Runtime's log says the bridge answers and holds `/data` and Storage's window; the emulator's image (cfg `files_fault_probe`, never the handset nor a release) makes the bridge panic once at boot, after `/data` is read, and the request gets `EIO`, the bridge is started again and `/data` is read into it; abi64 then writes, reads back and fsyncs its `/data` marker through it, and another app's fsync is answered beside its calls.

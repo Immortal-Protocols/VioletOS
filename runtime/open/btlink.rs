@@ -29,7 +29,7 @@ fn now_ms() -> u64 {
 }
 
 struct OrEdge<'a> {
-    fs: &'a mut super::fs::Fs,
+    fs: &'a mut super::Files,
     entropy: &'a mut super::entropy::Drbg,
 }
 impl Edge for OrEdge<'_> {
@@ -60,14 +60,11 @@ impl Edge for OrEdge<'_> {
         if !unsafe { DATA } || !super::trusted_ui::opened() {
             return None;
         }
-        Some(self.fs.contents(BONDS_FILE).map(|b| b.to_vec()).unwrap_or_default())
+        Some(self.fs.with(BONDS_FILE, |b| b.to_vec()).unwrap_or_default())
     }
     fn store(&mut self, bytes: &[u8]) {
         let now = (sys::now_ns() / 1_000_000_000) as u32;
-        if let Some(f) = self.fs.writable(BONDS_FILE, true, true, now) {
-            f.clear();
-            f.extend_from_slice(bytes);
-        }
+        let _ = self.fs.replace(BONDS_FILE, bytes, now);
     }
     fn log(&mut self, line: &str) {
         crate::log!("{}", line);

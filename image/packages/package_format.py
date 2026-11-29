@@ -36,7 +36,7 @@ TRAILER = 80
 
 # Services whose stack is outside their image (supervisor.c own_stack) and the
 # Open Runtime may fill 0x80000 bytes; Runtime (3) 0x38000; the rest 0x3E000.
-OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 24, 25, 26, 27, 28)
+OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 24, 25, 26, 27, 28, 29)
 
 
 def package_window(identity):
@@ -109,8 +109,8 @@ def inspect(blob, keys=None, target=None, arch=None):
         magic != b"VPK2"
         or (abi != package_abi(identity, arch) and (identity, abi) not in ((7, radio_abi(3, arch)), (7, radio_abi(4, arch))))
         or not (1 <= identity <= 8 or 10 <= identity <= 14 or identity in (21, 22, 24, 25, 26, 27)
-                # The network bridge (services/net) is AArch64's alone.
-                or (identity == 28 and arch == "aarch64"))
+                # The network and file bridges (services/net, services/files) are AArch64's alone.
+                or (identity in (28, 29) and arch == "aarch64"))
     ):
         raise ValueError("unsupported package or ABI")
     window = package_window(identity)
