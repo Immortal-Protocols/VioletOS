@@ -9,6 +9,10 @@
 //! - The order around one sleep: the board's parts are gated in order before
 //!   it and given back in reverse after it; a part that would not gate is left
 //!   as it was and not restored, and a refused sleep restores at once.
+//! - What the supervisor's ten words say about a sleep (`outcome`).
+//! - Automatic sleeps: refused until a sleep has come back in this boot, and
+//!   each one ends by Power's next deadline and within MAX_SECONDS, which the
+//!   SoC watchdog covers.
 
 /// policy.rs's WAKE_* bits (process.rs checks they are the same); this file
 /// is built alone for the host tests.
@@ -58,7 +62,10 @@ pub const START_MS: u64 = 2_000;
 /// One sleep, as the board reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
-    /// What the monitor said: 0 when it slept and came back.
+    /// 0 when it slept and came back; otherwise why not: REFUSED | the
+    /// supervisor's result, DEFERRED, NO_SLEEP, or the kernel's failure bits
+    /// (call i answered SMC_UNK, 0x100 the sleep was skipped) with
+    /// NOT_RESUMED.
     pub refused: u32,
     /// The counter's advance across the call, in milliseconds.
     pub slept_ms: u32,
@@ -82,26 +89,62 @@ pub struct Record {
 
 pub const RECORDS: usize = 32;
 
+/// The supervisor refused (system/supervisor/suspend.h SUSPEND_REFUSED, or
+/// no answer: 0xff): REFUSED | result.
+pub const REFUSED: u32 = 0x100;
+/// A deadline was due within a second (suspend.h SUSPEND_DEFERRED): no sleep.
+pub const DEFERRED: u32 = REFUSED | 2;
+/// The PSCI call returned instead of the core resuming at the kernel's entry.
+pub const NOT_RESUMED: u32 = 0x200;
+/// A bring-up request that makes no sleep (the SSPM's commands alone).
+pub const NO_SLEEP: u32 = 0x800;
+/// power.h ELLIS_SLEEP_REPLY_FAILED's bit 9: the core resumed.
+pub const KERNEL_RESUMED: u32 = 1 << 9;
+
+/// A sleep's outcome from the supervisor's result and its ten words (suspend.h
+/// suspend_sleep: [0-3] the kernel's reply, [4] the milliseconds the counter
+/// advanced), the SPM's wake bits and raw status, and the power key's status.
+pub fn outcome(result: u32, w: &[u32; 10], r12: u32, raw: u32, key: u32) -> Outcome {
+    let refused = match result {
+        0 => {
+            let failed = w[3];
+            (failed & !KERNEL_RESUMED) | if failed & KERNEL_RESUMED == 0 { NOT_RESUMED } else { 0 }
+        }
+        r => REFUSED | (r & 0xff),
+    };
+    let slept_ms = if result == 0 { w[4] } else { 0 };
+    Outcome { refused, slept_ms, r12, raw, key }
+}
+
 /// The last RECORDS sleeps and the totals since boot.
 pub struct Log {
     records: [Record; RECORDS],
     pub count: u32,
     pub failures: u32,
+    /// Sleeps that came back.
+    pub resumed: u32,
+    /// Requests that made no sleep and are no failure: DEFERRED, NO_SLEEP.
+    pub skipped: u32,
     pub asleep_ms: u64,
     pub woke_by: [u32; 4], // timer, key, network, other
 }
 
 impl Log {
     pub const fn new() -> Self {
-        Self { records: [Record { seconds: 0, outcome: Outcome { refused: 0, slept_ms: 0, r12: 0, raw: 0, key: 0 }, at: 0, gated: 0 }; RECORDS], count: 0, failures: 0, asleep_ms: 0, woke_by: [0; 4] }
+        Self { records: [Record { seconds: 0, outcome: Outcome { refused: 0, slept_ms: 0, r12: 0, raw: 0, key: 0 }, at: 0, gated: 0 }; RECORDS], count: 0, failures: 0, resumed: 0, skipped: 0, asleep_ms: 0, woke_by: [0; 4] }
     }
     pub fn push(&mut self, r: Record) {
         self.records[self.count as usize % RECORDS] = r;
         self.count = self.count.wrapping_add(1);
+        if matches!(r.outcome.refused, DEFERRED | NO_SLEEP) {
+            self.skipped += 1;
+            return;
+        }
         if r.outcome.refused != 0 {
             self.failures += 1;
             return;
         }
+        self.resumed += 1;
         self.asleep_ms += u64::from(r.outcome.slept_ms);
         let w = wake_bits(r.outcome.r12) | if r.outcome.key & 1 != 0 { WAKE_KEY } else { 0 };
         let slot = if w & WAKE_KEY != 0 { 1 } else if w & WAKE_NETWORK != 0 { 2 } else if r.outcome.r12 & R12_PCM_TIMER != 0 { 0 } else { 3 };
@@ -122,23 +165,30 @@ pub struct Run {
     pub seconds: u32,
     pub left: u32,
     pub next_at: u64,
+    /// Which sleep (power.h's `how`: 0 the factory kernel's, 1-4 bring-up),
+    /// or HOW_SSPM: the SSPM's commands alone. This run's only; an automatic
+    /// sleep is always 0.
+    pub how: u32,
 }
+
+/// `power suspend S N sspm`: no sleep, the SSPM's two commands alone.
+pub const HOW_SSPM: u32 = 5;
 
 impl Run {
     pub const fn idle() -> Self {
-        Self { seconds: 0, left: 0, next_at: 0 }
+        Self { seconds: 0, left: 0, next_at: 0, how: 0 }
     }
-    /// `power suspend S N`: false for a length or count out of range. N = 0
-    /// stops a run.
-    pub fn start(&mut self, seconds: u32, count: u32, now: u64) -> bool {
+    /// `power suspend S N [how]`: false for a length, count or kind out of
+    /// range. N = 0 stops a run.
+    pub fn start(&mut self, seconds: u32, count: u32, how: u32, now: u64) -> bool {
         if count == 0 {
             *self = Self::idle();
             return true;
         }
-        if seconds == 0 || seconds > MAX_SECONDS || count > 255 {
+        if seconds == 0 || seconds > MAX_SECONDS || count > 255 || how > HOW_SSPM {
             return false;
         }
-        *self = Self { seconds, left: count, next_at: now + START_MS };
+        *self = Self { seconds, left: count, next_at: now + START_MS, how };
         true
     }
     /// The length of the sleep due now, if one is.
@@ -156,18 +206,23 @@ impl Run {
     }
 }
 
-/// The longest sleep a request may ask for (power.h ELLIS_SLEEP_MAX_S).
-pub const MAX_SECONDS: u32 = 3600;
-/// Asleep with the screen off and nothing else due, the system still wakes
-/// this often for the battery and the temperature.
-pub const HOUSEKEEPING_S: u32 = 300;
+/// The longest sleep (system/supervisor/suspend.h SUSPEND_MAX_S, which
+/// refuses longer ones): the SoC watchdog, armed at 31 s for every sleep,
+/// resets a phone whose sleep does not come back. With nothing due the
+/// system wakes this often and sleeps again.
+pub const MAX_SECONDS: u32 = 25;
 
-/// The length of an automatic sleep: until the alarm (rounded up to a
-/// second, at least one), never longer than the housekeeping period.
-pub fn sleep_seconds(now: u64, alarm: Option<u64>) -> u32 {
+/// The length of an automatic sleep: until Power's alarm (rounded down to a
+/// second, so the system is up by then), at most MAX_SECONDS; None when the
+/// alarm is less than a second away (no sleep). The supervisor shortens it
+/// further to the earliest deadline of any other process.
+pub fn sleep_seconds(now: u64, alarm: Option<u64>) -> Option<u32> {
     match alarm {
-        Some(at) => (at.saturating_sub(now).div_ceil(1000) as u32).clamp(1, HOUSEKEEPING_S),
-        None => HOUSEKEEPING_S,
+        Some(at) => {
+            let s = at.saturating_sub(now) / 1000;
+            (s >= 1).then(|| s.min(u64::from(MAX_SECONDS)) as u32)
+        }
+        None => Some(MAX_SECONDS),
     }
 }
 
@@ -198,10 +253,17 @@ impl Auto {
     pub const fn new() -> Self {
         Self { mode: Mode::Off, linger_until: 0 }
     }
-    pub fn set(&mut self, mode: Mode, now: u64) {
+    /// `resumed`: a sleep has come back in this boot. Until one has, only
+    /// Off is accepted (false): no sleep has yet come back on the phone, and
+    /// each one that does not costs a watchdog reset.
+    pub fn set(&mut self, mode: Mode, now: u64, resumed: bool) -> bool {
+        if mode != Mode::Off && !resumed {
+            return false;
+        }
         self.mode = mode;
         // A change of mode waits like a wake, so its reply leaves first.
         self.linger_until = now + LINGER_MS;
+        true
     }
     /// The length of the sleep to make now, if one is due: `suspend` is
     /// policy's decision (Snapshot::suspended), `cable` whether VBUS is in.
@@ -211,7 +273,10 @@ impl Auto {
             Mode::On => !cable,
             Mode::Force => true,
         };
-        (allowed && suspend && now >= self.linger_until).then(|| sleep_seconds(now, alarm))
+        if !(allowed && suspend && now >= self.linger_until) {
+            return None;
+        }
+        sleep_seconds(now, alarm)
     }
     /// A sleep ended at `now`.
     pub fn woke(&mut self, now: u64) {
@@ -270,26 +335,31 @@ mod tests {
     fn automatic_sleeps() {
         let mut a = Auto::new();
         assert_eq!(a.due(10_000, true, false, None), None, "off by default");
-        a.set(Mode::On, 0);
+        assert!(!a.set(Mode::On, 0, false) && !a.set(Mode::Force, 0, false), "not before a sleep came back");
+        assert_eq!(a.mode, Mode::Off);
+        assert!(a.set(Mode::Off, 0, false));
+        assert!(a.set(Mode::On, 0, true));
         assert_eq!(a.due(1_000, true, false, None), None, "the reply leaves first");
-        assert_eq!(a.due(LINGER_MS, true, false, None), Some(HOUSEKEEPING_S));
+        assert_eq!(a.due(LINGER_MS, true, false, None), Some(MAX_SECONDS));
         assert_eq!(a.due(LINGER_MS, true, true, None), None, "never on the cable");
         assert_eq!(a.due(LINGER_MS, false, false, None), None, "only when policy suspends");
         a.woke(100_000);
         assert_eq!(a.due(100_000 + LINGER_MS - 1, true, false, None), None);
         assert_eq!(a.next_ms(100_000, true), Some(1_000));
-        assert_eq!(a.due(100_000 + LINGER_MS, true, false, Some(100_000 + LINGER_MS + 2_500)), Some(3));
-        a.set(Mode::Force, 0);
-        assert_eq!(a.due(LINGER_MS, true, true, None), Some(HOUSEKEEPING_S));
-        a.set(Mode::Off, 0);
+        assert_eq!(a.due(100_000 + LINGER_MS, true, false, Some(100_000 + LINGER_MS + 2_500)), Some(2));
+        assert_eq!(a.due(100_000 + LINGER_MS, true, false, Some(100_000 + LINGER_MS + 900)), None, "Power is due first");
+        assert!(a.set(Mode::Force, 0, true));
+        assert_eq!(a.due(LINGER_MS, true, true, None), Some(MAX_SECONDS));
+        a.set(Mode::Off, 0, true);
         assert_eq!(a.next_ms(LINGER_MS, true), None);
     }
 
     #[test]
     fn automatic_length() {
-        assert_eq!(sleep_seconds(0, None), HOUSEKEEPING_S);
-        assert_eq!(sleep_seconds(1_000, Some(3_500)), 3);
-        assert_eq!(sleep_seconds(5_000, Some(4_000)), 1);
-        assert_eq!(sleep_seconds(0, Some(10_000_000)), HOUSEKEEPING_S);
+        assert_eq!(sleep_seconds(0, None), Some(MAX_SECONDS));
+        assert_eq!(sleep_seconds(1_000, Some(3_500)), Some(2));
+        assert_eq!(sleep_seconds(1_000, Some(1_999)), None);
+        assert_eq!(sleep_seconds(5_000, Some(4_000)), None);
+        assert_eq!(sleep_seconds(0, Some(10_000_000)), Some(MAX_SECONDS));
     }
 }

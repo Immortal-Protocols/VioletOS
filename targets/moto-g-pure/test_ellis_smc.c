@@ -270,6 +270,7 @@ static struct gic_dist_map *const gic_dist = &dist_model;
 static struct gic_rdist_sgi_ppi_map *gic_rdist_sgi_ppi_map[1] = {&rdist_model};
 static uint32_t dist_enabled[32], rdist_enabled;
 static uint64_t timer_model[4];
+#define CURRENT_CPU_INDEX() 0u
 #define ELLIS_TIMER_CONTROLS
 #define ELLIS_CRUMBS
 static void ellis_crumbs(unsigned step) { (void)step; }

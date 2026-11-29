@@ -152,7 +152,7 @@ fn key_presses() -> u32 { suspend::key_wakes() }
 #[cfg(not(target_arch = "aarch64"))]
 fn key_presses() -> u32 { 0 }
 #[cfg(not(target_arch = "aarch64"))]
-pub fn suspend_tick(_: u64, _: fn() -> u64, _: bool) -> Option<u64> { None }
+pub fn suspend_tick(_: u64, _: fn() -> u64, _: bool, _: Option<u64>) -> Option<u64> { None }
 /// The factory tree's tables (tools/power_tables.py): its idle states. Its
 /// operating points are the MT6765's (bin 3), not this phone's; cpufreq.rs
 /// uses the vendor kernel's for the bin the eFuse names.

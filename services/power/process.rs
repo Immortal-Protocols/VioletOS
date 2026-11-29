@@ -173,13 +173,18 @@ pub fn run() -> ! {
         // a request arrives, as before.
         if unsafe { timekeeper_live() } != 0 {
             let next = manager.next_tick(&board, now_ms());
-            // A run of sleeps to RAM the cable asked for (the handset).
-            #[cfg(moto_board)]
-            // Policy's decision to suspend: the screen off and no lock held.
+            // Sleeps to RAM (the handset): the cable's run, or an automatic
+            // one while policy suspends (the screen off and no lock held),
+            // which ends by Power's wake alarm (the supervisor ends it by
+            // every other process's deadline). Power's once-a-second
+            // housekeeping (the battery's temperature) waits for the wake:
+            // with the SoC asleep nothing heats it.
             #[cfg(moto_board)]
             let asleep = manager.snapshot(&board, now_ms()).suspended;
             #[cfg(moto_board)]
-            let next = match (next, power_backend::suspend_tick(now_ms(), now_ms, asleep)) {
+            let alarm = manager.alarm();
+            #[cfg(moto_board)]
+            let next = match (next, power_backend::suspend_tick(now_ms(), now_ms, asleep, alarm)) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };

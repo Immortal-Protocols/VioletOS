@@ -264,17 +264,17 @@
       "rights": "rw"
     },
     {
-      "owner": "touch",
+      "owner": "supervisor",
       "pa": "0x1000b000",
-      "va": "0x09006000",
+      "va": "0x0970b000",
       "bits": 12,
       "frames": 1,
       "rights": "rw"
     },
     {
-      "owner": "supervisor",
+      "owner": "touch",
       "pa": "0x1000b000",
-      "va": "0x0970b000",
+      "va": "0x09006000",
       "bits": 12,
       "frames": 1,
       "rights": "rw"
@@ -312,17 +312,17 @@
       "rights": "rw"
     },
     {
-      "owner": "power",
+      "owner": "supervisor",
       "pa": "0x10460000",
-      "va": "0x09007000",
+      "va": "0x09709000",
       "bits": 12,
       "frames": 1,
       "rights": "rw"
     },
     {
-      "owner": "power",
+      "owner": "supervisor",
       "pa": "0x10461000",
-      "va": "0x09008000",
+      "va": "0x0970c000",
       "bits": 12,
       "frames": 1,
       "rights": "rw"
@@ -393,8 +393,8 @@
     },
     {
       "owner": "context",
-      "pa": "0x1400d000",
-      "va": "0x09804000",
+      "pa": "0x14003000",
+      "va": "0x09821000",
       "bits": 12,
       "frames": 1,
       "rights": "r"
@@ -417,8 +417,8 @@
     },
     {
       "owner": "context",
-      "pa": "0x14003000",
-      "va": "0x09821000",
+      "pa": "0x1400d000",
+      "va": "0x09804000",
       "bits": 12,
       "frames": 1,
       "rights": "r"

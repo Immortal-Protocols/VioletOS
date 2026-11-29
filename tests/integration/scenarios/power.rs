@@ -148,6 +148,10 @@ fn wake_locks_and_governors() {
     // ---- the governor's mode: only the cable or a system app may set it ----
     assert_eq!(w.app(app).sys("power dvfs 1"), "error not allowed");
     assert_eq!(w.app(app).sys("power hw"), "error not allowed", "the raw hardware too");
+    // Suspend to RAM's commands (the handset): each can put the SoC down.
+    for line in ["power suspend 5 1", "power suspend auto on", "power suspend stop", "power spm", "power spm 9", "power spm-firmware 1"] {
+        assert_eq!(w.app(app).sys(line), "error not allowed", "{line}");
+    }
     let home = w.open_app("home");
     assert_eq!(w.app(home).sys("power dvfs 1"), "ok opp=1", "Home has the system capability");
     hw.borrow_mut().load = Some(100);

@@ -1,10 +1,13 @@
 //! Suspend to RAM on the handset (the AArch64 image): Power's side of a
-//! sleep. The supervisor makes it (system/supervisor/suspend.h) through the
-//! kernel's power operations (platform/sel4/board/wifi/power.h): MediaTek's
-//! SPM puts the SoC to sleep (DRAM in self-refresh, the 26 MHz clock off)
-//! while the CPU waits in the secure monitor, powered, and comes back with
-//! its state when the SPM wakes it. The decisions are
-//! services/power/suspend.rs's, tested on the host.
+//! sleep. The supervisor makes it (system/supervisor/suspend.h: the SoC
+//! watchdog, the SSPM, the power key's EINT line) through the kernel's power
+//! operations (platform/sel4/board/wifi/power.h): the factory kernel's PSCI
+//! CPU_SUSPEND with MediaTek's suspend state, the cluster powered down and
+//! the SPM putting the SoC to sleep (DRAM in self-refresh), the core resumed
+//! at the kernel's resume entry (kernel/sel4/aarch64/power_invoke.h). On this
+//! phone no sleep has come back yet (services/power/README.md). Power's part
+//! here: the PMIC's interrupts, the SPM interrupt's polarity, the record. The
+//! decisions are services/power/suspend.rs's, tested on the host.
 //!
 //! Requests (Runtime passes them from the Open Runtime only, which allows the
 //! cable and system apps; `power spm`, `power suspend` in /dev/violet/sys):
@@ -15,19 +18,27 @@
 //!   made, the automatic mode (bits 24-25) and the cable (bit 28); 16+n the
 //!   nth most recent sleep.
 //! - EXECUTE POWER_SUSPEND_AUTO|mode: automatic sleeps off, on, or forced
-//!   on the cable (services/power/suspend.rs Auto).
-//! - EXECUTE POWER_SUSPEND|count with the seconds in arg: a run of sleeps
-//!   (services/power/suspend.rs Run); count 0 stops one.
+//!   on the cable (services/power/suspend.rs Auto); on and forced are refused
+//!   until a sleep has come back in this boot.
+//! - EXECUTE POWER_SUSPEND|count with the seconds in arg's low 28 bits and
+//!   the kind in its top four (0 the factory kernel's sleep, 1 PSCI
+//!   SYSTEM_SUSPEND, 2-4 bring-up of the resume path: power.h; 5 the SSPM's
+//!   commands alone): a run of sleeps (services/power/suspend.rs Run); count
+//!   0 stops one.
 //! - EXECUTE POWER_SUSPEND_FIRMWARE|index: which SPM firmware the monitor
 //!   runs (the factory kernel's mtk_spm_init does this once at boot).
-use crate::process::suspend::{sleep_once, Auto, Log, Mode, Outcome, Parts, Record, Run};
+use crate::process::suspend::{outcome, sleep_once, Auto, Log, Mode, Outcome, Parts, Record, Run, HOW_SSPM, NO_SLEEP};
 use crate::protocol::*;
 
 /// The supervisor's life endpoint (supervisor.c grants it to Power in slot 7).
 const LIFE_SLOT: u32 = 7;
-/// system/supervisor/suspend.h SUSPEND_PLATFORM, SUSPEND_FIRMWARE.
+/// system/supervisor/suspend.h SUSPEND_PLATFORM, SUSPEND_FIRMWARE, SUSPEND_SSPM.
 const SUSPEND_PLATFORM: u32 = 0x4072;
 const SUSPEND_FIRMWARE: u32 = 0x100;
+const SUSPEND_SSPM: u32 = 0x200;
+/// suspend.h SUSPEND_BY_DEADLINES: an automatic sleep, which the supervisor
+/// ends by every other process's next deadline (the cable's are made as asked).
+const SUSPEND_BY_DEADLINES: u32 = 0x100;
 /// The SPM's registers, read-only (Power's window at 0x09004000).
 const SPM: usize = 0x09004000;
 /// The loader's DRAM hand-off (boot/loader/loader.c dram_handoff), in the
@@ -104,47 +115,16 @@ fn spm_interrupt_active_low() {
     }
 }
 
-/// The SSPM (the power co-processor): the factory kernel tells it of a
-/// suspend and of the resume (spm_suspend_pre_process / post_process:
-/// spm_to_sspm_command, IPI 6, eight words, command 0 SPM_SUSPEND and 1
-/// SPM_RESUME, then a one-word answer). IPI 6 is mailbox 1's pin 1 (its pins
-/// start at 5; the factory kernel's send table puts it at word 2, eight
-/// words): its words in the mailbox's shared memory, a pin bit written to
-/// the control word to raise the SSPM's interrupt, the answer flagged in the
-/// control's second word, which the sender clears.
-const SSPM_MBOX1: usize = 0x09007000;
-const SSPM_CTRL1: usize = 0x09008000;
-const SSPM_SPM_PIN: u32 = 1 << 1;
-const SSPM_SPM_SLOT: usize = 2;
-/// The last command's answer (or 0xffff_ffff: none in 20 ms) for each of
-/// suspend and resume, for `power spm 15`.
-static mut SSPM_ANSWERS: [u32; 4] = [0; 4];
-fn sspm_spm_command(cmd: u32) -> u32 {
-    let ctrl = SSPM_CTRL1 as *mut u32;
-    let words = (SSPM_MBOX1 + 4 * SSPM_SPM_SLOT) as *mut u32;
-    unsafe {
-        // A stale answer from a command no one waited for: cleared first.
-        if ctrl.add(1).read_volatile() & SSPM_SPM_PIN != 0 {
-            ctrl.add(1).write_volatile(SSPM_SPM_PIN);
-        }
-        for i in 0..8 {
-            words.add(i).write_volatile(if i == 0 { cmd } else { 0 });
-        }
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-        ctrl.write_volatile(SSPM_SPM_PIN);
-        let start = crate::process::counter();
-        while crate::process::counter().wrapping_sub(start) < 20 * 13_000 {
-            if ctrl.add(1).read_volatile() & SSPM_SPM_PIN != 0 {
-                let answer = words.read_volatile();
-                ctrl.add(1).write_volatile(SSPM_SPM_PIN);
-                return answer;
-            }
-        }
-    }
-    0xffff_ffff
-}
+/// The SSPM's answers to the last sleep's (or `sspm` probe's) two commands,
+/// SPM_SUSPEND and SPM_RESUME (the supervisor sends them), for `power spm 15`.
+static mut SSPM_ANSWERS: [u32; 2] = [0; 2];
 
-struct Board;
+/// One sleep of a given kind (Run::how; an automatic sleep is 0, and ends
+/// by the deadlines).
+struct Board {
+    how: u32,
+    automatic: bool,
+}
 impl Parts for Board {
     // The SPM gates the SoC's clocks itself. No PMIC rail is switched here
     // yet (services/power/README.md says which are on and whose they are).
@@ -155,6 +135,13 @@ impl Parts for Board {
         false
     }
     fn sleep(&mut self, seconds: u32) -> Option<Outcome> {
+        let how = self.how;
+        if how == HOW_SSPM {
+            // `sspm`: the SSPM's two commands alone, no sleep (bring-up).
+            let (_, w) = platform(EXECUTE, SUSPEND_SSPM);
+            unsafe { *core::ptr::addr_of_mut!(SSPM_ANSWERS) = [w[0], w[1]] };
+            return Some(Outcome { refused: NO_SLEEP, ..Outcome::default() });
+        }
         spm_interrupt_active_low();
         // Nothing services the PMIC's other interrupts, so a status any of
         // them left set would hold its line (EINT 144) up: while asleep only
@@ -165,29 +152,12 @@ impl Parts for Board {
             let _ = super::pmic_write(en, if i == PSC { PWRKEY_INT } else { 0 });
         }
         let _ = super::pmic_write(PSC_INT_STATUS, PWRKEY_INT);
-        let enabled = saved[PSC];
-        let how = unsafe { *core::ptr::addr_of!(HOW) };
-        // The SSPM is told, as the factory kernel does, but for the
-        // core-only test (how 2), which is no system suspend.
-        let tell = how != 2;
-        if tell {
-            let a = sspm_spm_command(0);
-            unsafe { (*core::ptr::addr_of_mut!(SSPM_ANSWERS))[0] = a };
-        }
-        if how == 5 {
-            // `sspm`: the SSPM's two commands alone, no sleep (bring-up).
-            let a = sspm_spm_command(1);
-            unsafe { (*core::ptr::addr_of_mut!(SSPM_ANSWERS))[1] = a };
-            return Some(Outcome { refused: 0x800, ..Outcome::default() });
-        }
-        let (result, w) = platform_with(EXECUTE, seconds, how);
-        if tell {
-            let a = sspm_spm_command(1);
-            unsafe { (*core::ptr::addr_of_mut!(SSPM_ANSWERS))[1] = a };
+        let (result, w) = platform_with(EXECUTE, seconds, how | if self.automatic { SUSPEND_BY_DEADLINES } else { 0 });
+        if result == 0 {
+            unsafe { *core::ptr::addr_of_mut!(SSPM_ANSWERS) = [w[5], w[6]] };
         }
         let key = super::pmic_read(PSC_INT_STATUS).map_or(0, u32::from) & u32::from(PWRKEY_INT);
         let _ = super::pmic_write(PSC_INT_STATUS, PWRKEY_INT);
-        let _ = enabled;
         for (&en, s) in PMIC_INT_EN.iter().zip(saved.iter()) {
             if let Some(v) = *s {
                 let _ = super::pmic_write(en, v);
@@ -198,19 +168,13 @@ impl Parts for Board {
         }
         unsafe { *core::ptr::addr_of_mut!(LAST) = w };
         let regs = wake_registers();
-        // Refused: the supervisor or the kernel said no (result), the monitor
-        // answered SMC_UNK to a call (w[3]), or LEGACY_SLEEP returned an error.
-        let refused = if result != 0 { 0x100 | result } else { w[3] | if w[1] != 0 { 0x200 } else { 0 } };
-        Some(Outcome { refused, slept_ms: w[4], r12: regs[0], raw: regs[1], key })
+        Some(outcome(result, &w, regs[0], regs[1], key))
     }
 }
 
 static mut LOG: Log = Log::new();
 static mut RUN: Run = Run::idle();
 static mut AUTO: Auto = Auto::new();
-/// How a sleep is made: 0 PSCI CPU_SUSPEND with MediaTek's suspend state (the
-/// factory kernel's), 1 PSCI SYSTEM_SUSPEND (`power suspend S N system`).
-static mut HOW: u32 = 0;
 fn auto() -> &'static mut Auto {
     unsafe { &mut *core::ptr::addr_of_mut!(AUTO) }
 }
@@ -230,8 +194,8 @@ fn run() -> &'static mut Run {
 }
 
 /// One sleep now, recorded.
-pub fn sleep_now(seconds: u32, now_after: impl FnOnce() -> u64) -> Outcome {
-    let (outcome, gated) = sleep_once(&mut Board, seconds);
+fn sleep_now(seconds: u32, how: u32, automatic: bool, now_after: impl FnOnce() -> u64) -> Outcome {
+    let (outcome, gated) = sleep_once(&mut Board { how, automatic }, seconds);
     let outcome = outcome.unwrap_or(Outcome { refused: 0x400, ..Outcome::default() });
     let at = now_after() as u32;
     log().push(Record { seconds, outcome, at, gated });
@@ -239,15 +203,15 @@ pub fn sleep_now(seconds: u32, now_after: impl FnOnce() -> u64) -> Outcome {
 }
 
 /// Power's loop: a sleep of the cable's run if one is due, else an
-/// automatic one (`asleep`: policy has decided to suspend). Milliseconds
-/// until Power must look again.
-pub fn tick(now: u64, clock: fn() -> u64, asleep: bool) -> Option<u64> {
+/// automatic one (`asleep`: policy has decided to suspend; `alarm`: Power's
+/// wake alarm, ms since boot). Milliseconds until Power must look again.
+pub fn tick(now: u64, clock: fn() -> u64, asleep: bool, alarm: Option<u64>) -> Option<u64> {
     if let Some(seconds) = run().due(now) {
-        sleep_now(seconds, clock);
+        sleep_now(seconds, run().how, false, clock);
         run().done(clock());
     } else if run().left == 0 {
-        if let Some(seconds) = auto().due(now, asleep, cable(), None) {
-            sleep_now(seconds, clock);
+        if let Some(seconds) = auto().due(now, asleep, cable(), alarm) {
+            sleep_now(seconds, 0, true, clock);
             auto().woke(clock());
         }
     }
@@ -288,7 +252,7 @@ pub fn page(n: u32) -> Message {
             let l = log();
             let last = unsafe { *core::ptr::addr_of!(LAST) };
             let mode = match auto().mode { Mode::Off => 0, Mode::On => 1, Mode::Force => 2 };
-            words_message(&[d(0), d(1), d(2), d(3), l.count, l.failures, l.asleep_ms as u32, l.woke_by[0], l.woke_by[1], l.woke_by[2], l.woke_by[3], last[9] | mode << 24 | u32::from(cable()) << 28])
+            words_message(&[d(0), d(1), d(2), d(3), l.count, l.failures | l.skipped << 16, l.asleep_ms as u32, l.woke_by[0], l.woke_by[1], l.woke_by[2], l.woke_by[3], last[9] | mode << 24 | u32::from(cable()) << 28])
         }
         // Bring-up of the power key's wake: the PMIC's interrupt statuses
         // and enables, and the EINT controller's words (status, mask,
@@ -338,13 +302,15 @@ pub fn execute(value: u32, arg: u32, now: u64) -> Message {
             2 => Mode::Force,
             _ => return Message::error(INVALID),
         };
-        auto().set(mode, now);
+        // On or forced only once a sleep has come back in this boot.
+        if !auto().set(mode, now, log().resumed > 0) {
+            return Message::error(DENIED);
+        }
         return Message::result(value & 0xff);
     }
     if value & !0xff == POWER_SUSPEND_FIRMWARE {
         let (result, w) = platform(EXECUTE, SUSPEND_FIRMWARE | (value & 0xff));
         return if result == 0 { Message::result(w[0]) } else { Message::error(INVALID) };
     }
-    unsafe { *core::ptr::addr_of_mut!(HOW) = arg >> 28 };
-    if run().start(arg & 0x0fff_ffff, value & 0xff, now) { Message::result(value & 0xff) } else { Message::error(INVALID) }
+    if run().start(arg & 0x0fff_ffff, value & 0xff, arg >> 28, now) { Message::result(value & 0xff) } else { Message::error(INVALID) }
 }

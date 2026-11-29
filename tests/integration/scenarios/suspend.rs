@@ -71,8 +71,11 @@ fn parts_are_gated_in_order_and_restored_in_reverse() {
 fn a_run_of_sleeps_for_the_cable() {
     let mut run = Run::idle();
     assert_eq!(run.next_ms(0), None);
-    assert!(!run.start(0, 3, 0) && !run.start(MAX_SECONDS + 1, 3, 0) && !run.start(10, 256, 0));
-    assert!(run.start(10, 3, 1_000));
+    assert!(!run.start(0, 3, 0, 0) && !run.start(MAX_SECONDS + 1, 3, 0, 0) && !run.start(10, 256, 0, 0));
+    // A sleep the watchdog would not cover is refused before it reaches the
+    // supervisor (which refuses it too), and so is an unknown kind.
+    assert!(!run.start(26, 1, 0, 0) && !run.start(300, 1, 0, 0) && !run.start(5, 1, HOW_SSPM + 1, 0));
+    assert!(run.start(10, 3, 0, 1_000));
     // The first waits for the reply to leave over USB.
     assert_eq!(run.due(1_000), None);
     assert_eq!(run.next_ms(1_000), Some(START_MS));
@@ -97,8 +100,9 @@ fn a_run_of_sleeps_for_the_cable() {
     assert_eq!(f.sleeps, [10, 10, 10]);
     assert_eq!((log.count, log.failures, log.asleep_ms, log.woke_by), (3, 0, 30_000, [3, 0, 0, 0]));
     // Stopping a run.
-    assert!(run.start(5, 9, now) && run.start(0, 0, now));
+    assert!(run.start(5, 9, 3, now) && run.how == 3 && run.start(0, 0, 0, now));
     assert_eq!(run.next_ms(now), None);
+    assert_eq!(run.how, 0, "a bring-up kind lasts for its run only");
 }
 
 #[test]
@@ -131,7 +135,56 @@ fn what_woke_the_soc() {
     assert_eq!(wake_bits(R12_CONN2AP), power::WAKE_NETWORK);
     assert_eq!(wake_bits(R12_USB_CDSC), power::WAKE_TIMER);
     assert_eq!(wake_bits(0), 0);
-    // An automatic sleep lasts until Power's alarm, at most the housekeeping period.
-    assert_eq!(sleep_seconds(0, None), HOUSEKEEPING_S);
-    assert_eq!(sleep_seconds(1_000, Some(61_001)), 61);
+    // An automatic sleep lasts until Power's alarm, at most what the watchdog covers.
+    assert_eq!(sleep_seconds(0, None), Some(MAX_SECONDS));
+    assert_eq!(sleep_seconds(1_000, Some(9_001)), Some(8));
+    assert_eq!(sleep_seconds(1_000, Some(61_001)), Some(MAX_SECONDS));
+    assert_eq!(sleep_seconds(1_000, Some(1_500)), None, "the alarm is due first");
+}
+
+/// The supervisor's ten words (system/supervisor/suspend.h suspend_sleep)
+/// with the kernel's reply first (power.h ELLIS_SLEEP_REPLY_*).
+fn words(failed: u32, ms: u32) -> [u32; 10] {
+    [0, 0, 0x3ff, failed, ms, 0, 0, 4, 5, 1]
+}
+
+#[test]
+fn what_the_supervisor_said_about_a_sleep() {
+    // Came back: the kernel's "resumed" bit is success, not a failure.
+    let o = outcome(0, &words(KERNEL_RESUMED, 5_012), R12_PCM_TIMER, 0x1, 0);
+    assert_eq!((o.refused, o.slept_ms, o.r12), (0, 5_012, R12_PCM_TIMER));
+    // The PSCI call returned instead (no power-down).
+    assert_eq!(outcome(0, &words(0, 1), 0, 0, 0).refused, NOT_RESUMED);
+    // The monitor refused the suspend arguments (call 1), so the sleep was skipped.
+    assert_eq!(outcome(0, &words(1 << 1 | 1 << 8, 0), 0, 0, 0).refused, NOT_RESUMED | 1 << 1 | 1 << 8);
+    // The supervisor refused, or deferred for a deadline; no answer at all.
+    assert_eq!(outcome(1, &words(KERNEL_RESUMED, 9), 0, 0, 0), Outcome { refused: REFUSED | 1, ..Outcome::default() });
+    assert_eq!(outcome(2, &words(0, 0), 0, 0, 0).refused, DEFERRED);
+    assert_eq!(outcome(0xff, &words(0, 0), 0, 0, 0).refused, REFUSED | 0xff);
+
+    // The record: a sleep that came back counts its time and its wake; a
+    // deferral or the SSPM probe is no failure; the rest are.
+    let mut log = Log::new();
+    let record = |o: Outcome| Record { seconds: 5, outcome: o, at: 0, gated: 0 };
+    log.push(record(outcome(0, &words(KERNEL_RESUMED, 5_000), R12_PCM_TIMER, 0, 0)));
+    log.push(record(outcome(0, &words(KERNEL_RESUMED, 2_000), R12_EINT, 0, 1)));
+    log.push(record(outcome(2, &words(0, 0), 0, 0, 0)));
+    log.push(record(Outcome { refused: NO_SLEEP, ..Outcome::default() }));
+    log.push(record(outcome(0, &words(0, 1), 0, 0, 0)));
+    assert_eq!((log.count, log.resumed, log.skipped, log.failures), (5, 2, 2, 1));
+    assert_eq!((log.asleep_ms, log.woke_by), (7_000, [1, 1, 0, 0]));
+}
+
+#[test]
+fn automatic_sleeps_wait_for_a_sleep_that_came_back() {
+    let mut a = Auto::new();
+    assert!(!a.set(Mode::On, 0, false) && !a.set(Mode::Force, 0, false));
+    assert_eq!(a.due(60_000, true, false, None), None);
+    // Once one has: on, never on the cable, each sleep by the alarm.
+    assert!(a.set(Mode::On, 0, true));
+    assert_eq!(a.due(60_000, true, false, Some(70_400)), Some(10));
+    assert_eq!(a.due(60_000, true, true, None), None);
+    assert_eq!(a.due(60_000, true, false, None), Some(MAX_SECONDS));
+    assert!(a.set(Mode::Off, 60_000, false), "off is always accepted");
+    assert_eq!(a.due(120_000, true, false, None), None);
 }

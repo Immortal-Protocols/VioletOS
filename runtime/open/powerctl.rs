@@ -15,11 +15,13 @@
 //!   power spm [n]  suspend to RAM's raw words (the handset): the secure
 //!                monitor's answers, the SPM's wake registers, the totals,
 //!                and from 16 the sleeps, the last first (developer).
-//!   power suspend S N [system]  N sleeps of S seconds to RAM, eight seconds
-//!                apart (system: PSCI SYSTEM_SUSPEND);
+//!   power suspend S N [system|core|reset-entry|reset-eret|sspm]  N sleeps
+//!                of S seconds (1-25) to RAM, eight seconds apart (system:
+//!                PSCI SYSTEM_SUSPEND; the rest bring-up, services/power/README.md);
 //!                `power suspend stop` ends a run; `power suspend auto on|off|force`
 //!                sleeps whenever the screen is off, no lock is held and (but
-//!                for force) no cable is in (developer).
+//!                for force) no cable is in, once a sleep has come back in this
+//!                boot (developer).
 //!   power spm-firmware N  the SPM firmware image the monitor runs (developer).
 //!
 //! The accounting lives in the Power service (services/power/policy.rs),

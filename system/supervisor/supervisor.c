@@ -1649,11 +1649,11 @@ static void wire(void) {
   // MCUCFG: the CPU clusters' clock dividers and muxes, for Power's frequency
   // scaling. (Device windows are made in ascending physical order, memory.h.)
   device(POWER, 0x10200000, 0x09002000, 12);
-  // The SSPM's mailbox 1 (its shared words and its control): Power tells the
-  // SSPM of a suspend to RAM and the resume, as the factory kernel does
-  // (spm_to_sspm_command, targets/moto-g-pure/suspend.rs).
-  device(POWER, 0x10460000, 0x09007000, 12);
-  device(POWER, 0x10461000, 0x09008000, 12);
+  // The SSPM's mailbox 1 (its shared words and its control), the
+  // supervisor's alone: it tells the SSPM of a suspend to RAM and the resume
+  // with two fixed commands, as the factory kernel does (suspend.h).
+  device(0, 0x10460000, 0x09709000, 12);
+  device(0, 0x10461000, 0x0970c000, 12);
   if (procs[AUDIO].package) {
     mapping = &procs[AUDIO].task;
     map_device(0x11007000, 0x09004000, 12); // I2C0: FS1603 speaker amplifier
@@ -1842,13 +1842,15 @@ static bool open_warm_restart(void) {
 }
 // A sleep (suspend.h, the handset) does not count as time a lane was busy.
 #if defined(VIOLET_MOTO) && VM_AARCH64
-static unsigned suspend_since(unsigned since);
-#define SUSPEND_SINCE(t) suspend_since(t)
+static unsigned suspend_since(unsigned since, unsigned long long now);
+#define SUSPEND_SINCE(t) suspend_since(t, now64)
 #else
 #define SUSPEND_SINCE(t) (t)
 #endif
 static unsigned stalled(unsigned timeout) {
-  unsigned now = ticks();
+  unsigned long long now64 = ticks64();
+  unsigned now = (unsigned)now64;
+  (void)now64;
   for (unsigned lane = TOUCH; lane <= PACKAGES; lane++) {
     if (!procs[lane].package)
       continue;
@@ -1911,6 +1913,13 @@ static int ellis_smc(unsigned label, unsigned length, unsigned a, unsigned b, un
 }
 #include "../../platform/sel4/board/wifi/user.h"
 #if VM_AARCH64
+// How long an automatic sleep to RAM may last: until the earliest deadline a
+// process has asked the timekeeper for, but the supervisor's own health
+// check (client 0) and Power's (Power passes its own as the sleep's length);
+// in `who` whose it is.
+static unsigned long long suspend_deadline(unsigned *who) {
+  return tk_ready ? tk_earliest(&tk, 1u | (tk.power && tk.power < TK_CLIENTS ? 1u << tk.power : 0), who) : 0;
+}
 #include "suspend.h"
 #endif
 static unsigned wifi_memory_request(bool prepare, unsigned reader) {
@@ -2514,8 +2523,9 @@ void root_main(seL4_BootInfo *bi) {
       if (badge == POWER && key == SUSPEND_PLATFORM && seL4_MessageInfo_get_length(msg) == 14 &&
           (op == GET || op == EXECUTE)) {
         unsigned words[10];
-        result = suspend_request((volatile unsigned *)0x09703000, (volatile unsigned *)0x0970b000, op, val,
-                                 seL4_GetMR(3), words);
+        static const struct suspend_io io = {(volatile unsigned *)0x09703000, (volatile unsigned *)0x0970b000,
+                                             (volatile unsigned *)0x09709000, (volatile unsigned *)0x0970c000};
+        result = suspend_request(&io, op, val, seL4_GetMR(3), words);
         for (unsigned i = 0; i < 10; i++) seL4_SetMR(4 + i, words[i]);
         seL4_SetMR(0, 0);
         seL4_SetMR(2, result);

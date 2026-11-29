@@ -20,6 +20,10 @@
 //    does not run there on this phone: targets/moto-g-pure/README.md, SMP),
 //    then returns to EL1 at the kernel's virtual address, restores the rest
 //    and returns from moto_power_suspend.
+// One core only: the GIC state saved is the calling core's redistributor
+// and every shared interrupt is disabled while asleep, so a kernel built for
+// more than one core (CONFIG_MAX_NUM_NODES > 1) refuses a sleep until it
+// parks the others first.
 //
 // The host test (targets/moto-g-pure/test_ellis_smc.c) compiles this file
 // against a model of the GIC, the timers and the monitor.
@@ -123,7 +127,7 @@ static uint64_t ellis_ctx[ELLIS_CTX_WORDS] __attribute__((aligned(64)));
 
 static void ellis_gic_save(unsigned words)
 {
-    volatile struct gic_rdist_sgi_ppi_map *own = gic_rdist_sgi_ppi_map[0];
+    volatile struct gic_rdist_sgi_ppi_map *own = gic_rdist_sgi_ppi_map[CURRENT_CPU_INDEX()];
     ellis_gic.ctlr = gic_dist->ctlr;
     for (unsigned w = 1; w < words; ++w) {
         ellis_gic.group[w] = gic_dist->igrouprn[w];
@@ -142,7 +146,7 @@ static void ellis_gic_save(unsigned words)
 // Everything back, the enables last.
 static void ellis_gic_restore(unsigned words)
 {
-    volatile struct gic_rdist_sgi_ppi_map *own = gic_rdist_sgi_ppi_map[0];
+    volatile struct gic_rdist_sgi_ppi_map *own = gic_rdist_sgi_ppi_map[CURRENT_CPU_INDEX()];
     own->icenabler0 = 0xffffffffu;
     for (unsigned w = 1; w < words; ++w) gic_dist->icenablern[w] = 0xffffffffu;
     ellis_gic_settle();
@@ -187,7 +191,7 @@ static void ellis_sleep(const struct ellis_call c[ELLIS_POWER_CALLS], unsigned h
     uint64_t timers[4], masked[4];
     unsigned words = (gic_dist->typer & 0x1f) + 1, out[4];
     if (words > ELLIS_GIC_WORDS - 1) words = ELLIS_GIC_WORDS - 1;
-    volatile struct gic_rdist_sgi_ppi_map *own = gic_rdist_sgi_ppi_map[0];
+    volatile struct gic_rdist_sgi_ppi_map *own = gic_rdist_sgi_ppi_map[CURRENT_CPU_INDEX()];
 
     ellis_timers_read(timers);
     for (unsigned i = 0; i < 4; ++i) masked[i] = timers[i];
@@ -254,6 +258,16 @@ static exception_t ellisPowerInvocation(word_t label, word_t length, bool_t call
         current_syscall_error.type = seL4_IllegalOperation;
         return EXCEPTION_SYSCALL_ERROR;
     }
+#if defined(CONFIG_MAX_NUM_NODES) && CONFIG_MAX_NUM_NODES > 1
+    // A sleep powers the cluster down with every shared interrupt disabled
+    // at the distributor, so with other cores online they would stop
+    // without being parked. Refused on a kernel built for more than one
+    // core until it parks them first (PSCI CPU_OFF, then CPU_ON after).
+    if (label == ELLIS_POWER_SLEEP) {
+        current_syscall_error.type = seL4_IllegalOperation;
+        return EXCEPTION_SYSCALL_ERROR;
+    }
+#endif
     if (label == ELLIS_POWER_SLEEP) {
         ellis_sleep(c, b, reply);
     } else {

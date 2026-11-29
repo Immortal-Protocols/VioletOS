@@ -465,8 +465,20 @@ void prepare(const void *dt)
     extern char radio_firmware[], radio_firmware_end[];
     unsigned length = radio_firmware_end - radio_firmware;
     if (length > 0x1ffe00) return;
+#ifdef __aarch64__
+    // Suspend to RAM's breadcrumbs (kernel/sel4/aarch64/power_invoke.h,
+    // eight words at 0x43fffa00) are kept across the staging below, so after
+    // a sleep that ended in a reset `power spm 14` shows how far it got (the
+    // phone's DRAM keeps them through the watchdog's reset: measured).
+    uint32_t crumbs[8];
+    for (unsigned i = 0; i < 8; i++) crumbs[i] = ((volatile uint32_t *)0x43fffa00)[i];
+#endif
     stage_ram((void *)0x43e00000, 0, 0x200000);
     stage_ram((void *)0x43e00000, (const void *)radio_firmware, length);
+#ifdef __aarch64__
+    // (Not if the firmware reaches that far.)
+    for (unsigned i = 0; length <= 0x1ffa00 && i < 8; i++) ((volatile uint32_t *)0x43fffa00)[i] = crumbs[i];
+#endif
     devinfo_handoff(dt);
     i2c_handoff(dt);
     dram_handoff(dt);
