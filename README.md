@@ -227,7 +227,7 @@ The [handset README](targets/moto-g-pure/README.md) records the bring-up and eac
 | `make test-ci` | The two QEMU tests CI runs, on the AArch64 image `test-system` built. |
 | `make test-system32` | The 32-bit end-to-end test: one image, two boots, for what needs the real kernel, MMU, boot path or the real system call dispatch; it rebuilds the normal 32-bit image afterwards. |
 
-The target is the whole loop in under 10 minutes. `make test-local` as one command took 292 s (4 min 52 s) on November 28, 2026, on an Apple Silicon Mac with the images already built once (the builds are incremental), with the AArch64 system on four QEMU cores and other agents' builds running beside it (261 s before, on one core and an idle Mac).
+The target is the whole loop in under 10 minutes. `make test-local` as one command took 362 s (6 min 2 s) on November 28, 2026, on an Apple Silicon Mac with the images already built once (the builds are incremental), with the AArch64 system on four QEMU cores and other agents' builds running beside it (261 s before, on one core and an idle Mac).
 
 **Write a host integration test, not a QEMU suite.** A new QEMU suite builds its own image and boots it, serially, and eleven of them had grown to about 15 minutes. A test in `tests/integration` builds its own phone in memory, runs in milliseconds beside the others and runs in CI. Use QEMU only for what a host cannot show (real page tables, real signal delivery, the boot path), and add it to [test_system.py](targets/qemu/test_system.py) within its two boots. [docs/test-map.md](docs/test-map.md) lists where every assertion of the old suites went, including the few that were dropped and why.
 
