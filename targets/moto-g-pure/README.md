@@ -209,7 +209,7 @@ The boot history now tells which loader got how far: the AArch64 loader records 
 
 ### Suspend to RAM
 
-Bring-up, off by default: [services/power/README.md](../../services/power/README.md#suspend-to-ram-the-handset) has what the secure monitor offers (PSCI 1.0 with `CPU_SUSPEND` and `SYSTEM_SUSPEND`, the SPM's firmware loaded by LK), how the factory kernel suspends, what VioletOS does ([suspend.rs](suspend.rs), the kernel's power operations) and what the phone showed: the SoC goes down, but no sleep has come back yet; each ends in a watchdog reset and a normal boot.
+Bring-up, off by default: [services/power/README.md](../../services/power/README.md#suspend-to-ram-the-handset) has what the secure monitor offers (PSCI 1.0 with `CPU_SUSPEND` and `SYSTEM_SUSPEND`, the SPM's firmware loaded by LK), how the factory kernel suspends, what VioletOS does ([suspend.rs](suspend.rs), the kernel's power operations) and what the phone showed: once the SPM's firmware is started as the factory kernel does at boot (`power spm-start`), a one-core image's sleeps come back; on the eight-core image the other cores park (`CPU_OFF`) but do not come back from `CPU_ON` (they stay ON_PENDING), so no eight-core sleep comes back yet and none is made automatically.
 
 ### SMP
 
