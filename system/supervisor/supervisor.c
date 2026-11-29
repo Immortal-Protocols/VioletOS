@@ -1563,6 +1563,28 @@ static void wire(void) {
     device(0, 0x14000000, 0x0970f000, 12);
     device(0, 0x14002000, 0x0970e000, 12);
   }
+  if (procs[DISPLAY].task.pd) {
+    // The display engine for Display (system/compositor/planes.rs): SMI larb0,
+    // its port to memory, read-only, and DISP_OVL0, read-only unless the image
+    // is built with VIOLET_DISPLAY_OVERLAY=1 (then Display gives the Open
+    // Runtime's surface a hardware layer). Here, between SMI common and
+    // DISP_RDMA0: device frames come from their untyped in ascending order.
+    mapping = &procs[DISPLAY].task;
+    map_device_rights(0x14003000, 0x09821000, 12, seL4_CanRead);
+#ifdef VIOLET_DISPLAY_OVERLAY
+    map_device_rights(0x1400b000, 0x09820000, 12, seL4_AllRights);
+#else
+    map_device_rights(0x1400b000, 0x09820000, 12, seL4_CanRead);
+#endif
+    // Display reports them and its frame budget in a page USB Diagnostics
+    // reads (moto-package display-status).
+    unsigned display_status = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(display_status, &procs[DISPLAY].task, 0x09811000, seL4_AllRights);
+    map_shared(display_status, &procs[USB_DIAG].task, 0x09209000, seL4_CanRead);
+  } else {
+    // No Display: USB Diagnostics still reads the page (display-status).
+    map_shared(create(ram, seL4_ARM_SmallPageObject), &procs[USB_DIAG].task, 0x09209000, seL4_CanRead);
+  }
   if (procs[OPEN_RT].package) {
     // DISP_RDMA0, read-only: the Open Runtime reads the panel's scan line
     // there to present without tearing (docs/8ms-frame-pipeline-rfc.md).

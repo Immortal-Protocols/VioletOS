@@ -115,6 +115,19 @@ struct device_page devices[] = {
 
 
 class Supervisor(unittest.TestCase):
+    def test_the_handsets_device_frames_are_mapped_in_ascending_order(self):
+        # map_device takes frames from a device untyped in ascending physical
+        # order (platform/sel4/board/memory.h): a page below one already
+        # mapped from the same untyped stops the supervisor at boot stage 4,
+        # and the bootloader falls back to slot A. The untypeds are at least
+        # 1 MiB here, so within each MiB the source order must ascend.
+        highest = {}
+        for w in boards.supervisor_windows(boards.SUPERVISOR.read_text())["xt2163dl"]:
+            block = w["pa"] >> 20
+            self.assertGreaterEqual(w["pa"], highest.get(block, 0),
+                                    f"{w['pa']:#x} for {w['owner']} is mapped after {highest.get(block, 0):#x}")
+            highest[block] = max(highest.get(block, 0), w["pa"])
+
     def test_windows_are_read_from_each_boards_part_of_the_source(self):
         windows = boards.supervisor_windows(SOURCE)
         key = lambda pa, owner, va, bits=12, frames=1, rights="rw": (pa, owner, va, bits, frames, rights)

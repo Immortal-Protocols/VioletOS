@@ -352,6 +352,30 @@
       "rights": "r"
     },
     {
+      "owner": "context",
+      "pa": "0x1400b000",
+      "va": "0x09820000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "r"
+    },
+    {
+      "owner": "context",
+      "pa": "0x1400b000",
+      "va": "0x09820000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "context",
+      "pa": "0x14003000",
+      "va": "0x09821000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "r"
+    },
+    {
       "owner": "supervisor",
       "pa": "0x18002000",
       "va": "0x09706000",

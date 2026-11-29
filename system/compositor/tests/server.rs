@@ -35,14 +35,29 @@ struct Phone {
     keys: KeyBlock,
     /// Storage has no disk at all.
     no_disk: bool,
+    /// The board has the hardware layer (planes.rs), and the rows it shows
+    /// the surface on now; the surface's rows cleaned for it.
+    layer_capable: bool,
+    layer: Option<Rect>,
+    cleaned_open: Vec<Rect>,
+    layer_switches: u32,
 }
 
 impl Phone {
     fn new() -> Phone {
-        Phone { screen: vec![0; PIXELS + TAIL_WORDS], surface: vec![0; PIXELS], now: 1_000_000_000, ring: VecDeque::new(), ring_live: false, finger: None, window: vec![0; 4096], keys: KeyBlock::default(), no_disk: false }
+        Phone { screen: vec![0; PIXELS + TAIL_WORDS], surface: vec![0; PIXELS], now: 1_000_000_000, ring: VecDeque::new(), ring_live: false, finger: None, window: vec![0; 4096], keys: KeyBlock::default(), no_disk: false, layer_capable: false, layer: None, cleaned_open: Vec::new(), layer_switches: 0 }
     }
+    /// What the panel shows at (x, y): scanout, or the surface where the
+    /// hardware layer is on.
     fn pixel(&self, x: u32, y: u32) -> u32 {
-        self.screen[(y * W + x) as usize]
+        match self.layer {
+            Some(r) if r.contains(x as i32, y as i32) => self.surface[(y * W + x) as usize],
+            _ => self.screen[(y * W + x) as usize],
+        }
+    }
+    /// Every pixel the panel shows.
+    fn panel(&self) -> Vec<u32> {
+        (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).map(|(x, y)| self.pixel(x, y)).collect()
     }
 }
 
@@ -68,6 +83,18 @@ impl Hardware for Phone {
     fn glyph(&self, c: u8) -> Option<[u8; 5]> {
         // Every character a solid block: text shows where it is drawn.
         (c != b' ').then_some([0x7f; 5])
+    }
+    fn has_open_layer(&mut self) -> bool {
+        self.layer_capable
+    }
+    fn open_layer(&mut self, rows: Option<Rect>) -> bool {
+        assert!(self.layer_capable, "a layer asked of a board without one");
+        self.layer = rows;
+        self.layer_switches += 1;
+        true
+    }
+    fn clean_open(&mut self, r: Rect) {
+        self.cleaned_open.push(r);
     }
 }
 
@@ -191,7 +218,12 @@ fn mode(d: &mut Display, p: &mut Phone) -> Mode {
 }
 /// A phone whose key block has `pin`, its Display up and the Open Runtime in front.
 fn phone(pin: Option<&str>) -> (Display, Phone) {
+    phone_with(pin, false)
+}
+/// The same, on a board with the hardware layer (`layer`) or without.
+fn phone_with(pin: Option<&str>, layer: bool) -> (Display, Phone) {
     let mut p = Phone::new();
+    p.layer_capable = layer;
     if let Some(pin) = pin {
         let salt = [9u8; 16];
         p.keys.pin = Some((kdf::pbkdf2(pin.as_bytes(), &salt, N), salt, N, false));
@@ -204,7 +236,14 @@ fn phone(pin: Option<&str>) -> (Display, Phone) {
 
 #[test]
 fn the_open_runtimes_surface_is_shown_below_the_band_only() {
-    let (mut d, mut p) = phone(None);
+    the_open_runtimes_surface_is_shown_below_the_band_only_on(false)
+}
+#[test]
+fn the_open_runtimes_surface_is_shown_below_the_band_only_with_the_hardware_layer() {
+    the_open_runtimes_surface_is_shown_below_the_band_only_on(true)
+}
+fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
+    let (mut d, mut p) = phone_with(None, layer);
     assert_eq!(mode(&mut d, &mut p), Mode::App);
     // Coming to the front composed its surface below the band, and the band is Display's.
     assert_eq!(p.pixel(360, 800), p.surface[(800 * W + 360) as usize]);
@@ -239,7 +278,14 @@ fn the_rows_shown_are_cleaned_and_timed() {
 
 #[test]
 fn the_lock_screen_is_displays_and_takes_every_touch() {
-    let (mut d, mut p) = phone(Some("1357"));
+    the_lock_screen_is_displays_and_takes_every_touch_on(false)
+}
+#[test]
+fn the_lock_screen_is_displays_and_takes_every_touch_with_the_hardware_layer() {
+    the_lock_screen_is_displays_and_takes_every_touch_on(true)
+}
+fn the_lock_screen_is_displays_and_takes_every_touch_on(layer: bool) {
+    let (mut d, mut p) = phone_with(Some("1357"), layer);
     // Display read the key block at the first call: locked before anything shows.
     assert_eq!(p.keys.requests[0], (vfsproto::UNLOCK, vfsproto::ENTROPY), "the boot's UNLOCK, with no secret");
     let st = d.state(&mut p);
@@ -250,7 +296,7 @@ fn the_lock_screen_is_displays_and_takes_every_touch() {
     let secret_px = 0xffe0_1020;
     p.surface.fill(secret_px);
     assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, BUSY);
-    assert!(!p.screen[..PIXELS].contains(&secret_px), "the Open Runtime drew over the lock screen");
+    assert!(!p.panel().contains(&secret_px), "the Open Runtime drew over the lock screen");
     // Wherever the finger lands, the Open Runtime gets nothing.
     for (x, y) in [(360, 10), (360, 400), (140, 870), (700, 1590)] {
         assert!(tap(&mut d, &mut p, x, y).is_empty(), "a touch at {x},{y} reached the Open Runtime");
@@ -302,7 +348,14 @@ fn the_interrupt_ring_is_routed_too() {
 
 #[test]
 fn a_prompt_owns_the_screen_and_only_the_users_answer_comes_back() {
-    let (mut d, mut p) = phone(None);
+    a_prompt_owns_the_screen_and_only_the_users_answer_comes_back_on(false)
+}
+#[test]
+fn a_prompt_owns_the_screen_and_only_the_users_answer_comes_back_with_the_hardware_layer() {
+    a_prompt_owns_the_screen_and_only_the_users_answer_comes_back_on(true)
+}
+fn a_prompt_owns_the_screen_and_only_the_users_answer_comes_back_on(layer: bool) {
+    let (mut d, mut p) = phone_with(None, layer);
     let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(321);
     m.put_text(b"RECORDER");
     m.tail[0] = 1;
@@ -328,13 +381,20 @@ fn a_prompt_owns_the_screen_and_only_the_users_answer_comes_back() {
     assert_eq!(u32::from_le_bytes(r.data[..4].try_into().unwrap()), 321);
     assert_eq!(mode(&mut d, &mut p), Mode::App);
     // No prompt while locked.
-    let (mut d, mut p) = phone(Some("1111"));
+    let (mut d, mut p) = phone_with(Some("1111"), layer);
     assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(3)).op, DENIED);
 }
 
 #[test]
 fn settings_sets_a_passcode_on_displays_pad_and_the_screen_going_off_locks() {
-    let (mut d, mut p) = phone(None);
+    settings_sets_a_passcode_on_displays_pad_and_the_screen_going_off_locks_on(false)
+}
+#[test]
+fn settings_sets_a_passcode_on_displays_pad_and_the_screen_going_off_locks_with_the_hardware_layer() {
+    settings_sets_a_passcode_on_displays_pad_and_the_screen_going_off_locks_on(true)
+}
+fn settings_sets_a_passcode_on_displays_pad_and_the_screen_going_off_locks_on(layer: bool) {
+    let (mut d, mut p) = phone_with(None, layer);
     let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, 1);
     m.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 * 7 + 1));
     let r = d.call(&mut p, OPEN, m);
@@ -347,12 +407,12 @@ fn settings_sets_a_passcode_on_displays_pad_and_the_screen_going_off_locks() {
     // Runtime's worker blanks the screen before sleep: that locks.
     assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
     assert!(d.state(&mut p) & ST_LOCKED != 0);
-    assert!(p.screen[..PIXELS].iter().all(|&px| px == 0), "the blank");
+    assert!(p.panel().iter().all(|&px| px == 0), "the blank");
     // Back on, the lock screen is what shows.
     sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "NOTES");
     assert_eq!(p.pixel(45, 805), ui::PANEL);
     // An all-zero salt (no random generator) is refused.
-    let (mut d, mut p) = phone(None);
+    let (mut d, mut p) = phone_with(None, layer);
     assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_PASSCODE, 1)).op, INVALID);
 }
 
@@ -465,4 +525,77 @@ fn the_idle_lock_does_not_wait_for_the_open_runtime() {
     assert!(d.state(&mut p) & ST_LOCKED != 0);
     assert_eq!(p.pixel(45, 805), ui::PANEL, "the lock screen is drawn");
     assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_IDLE, EV_IDLE, "the Open Runtime is told why");
+}
+
+#[test]
+fn the_hardware_layer_shows_the_surface_below_the_band_without_a_copy() {
+    let (mut d, mut p) = phone_with(None, true);
+    assert_eq!(p.layer, Some(Rect::new(0, BAND_H, W, H)), "the layer is the client's rows, never the band's");
+    assert_eq!(d.comp.layer, p.layer);
+    p.surface.fill(0xffe0_1020);
+    let before = p.screen.clone();
+    p.cleaned_open.clear();
+    let frames = d.comp.layer_frames;
+    for r in [Rect::new(0, 0, W, H), Rect::new(100, 600, 300, 700)] {
+        assert_eq!(show(&mut d, &mut p, r).op, OK);
+    }
+    assert_eq!(p.screen[..PIXELS], before[..PIXELS], "scanout was written for the client's rows");
+    assert_eq!(d.comp.layer_frames, frames + 2);
+    // Only the client's rows were cleaned for the panel, each one it named.
+    assert_eq!(p.cleaned_open, vec![Rect::new(0, BAND_H, W, H), Rect::new(100, 600, 300, 700)]);
+    assert!((BAND_H..H).all(|y| p.pixel(7, y) == 0xffe0_1020), "its rows are shown");
+    assert!(!(0..BAND_H).any(|y| (0..W).any(|x| p.pixel(x, y) == 0xffe0_1020)), "its pixels reached the band");
+}
+
+#[test]
+fn the_hardware_layer_goes_before_system_ui_is_shown_and_comes_back_after() {
+    let (mut d, mut p) = phone_with(Some("1357"), true);
+    let secret_px = 0xffe0_1020;
+    p.surface.fill(secret_px);
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    assert_eq!(p.layer, None, "the layer is on over the lock screen");
+    for (x, y) in [(360, 10), (700, 1590)] {
+        tap(&mut d, &mut p, x, y);
+        assert_eq!(p.layer, None);
+    }
+    assert!(!p.panel().contains(&secret_px));
+    assert_eq!(enter(&mut d, &mut p, "1357") & EV_OPENED, EV_OPENED);
+    assert_eq!(p.layer, Some(Rect::new(0, BAND_H, W, H)));
+    assert!(p.cleaned_open.contains(&Rect::new(0, BAND_H, W, H)), "the surface was not cleaned before the layer came on");
+    assert_eq!(p.pixel(360, 800), secret_px);
+    // A prompt: off while it is up, back after the answer.
+    let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(9);
+    m.put_text(b"RECORDER");
+    assert_eq!(d.call(&mut p, OPEN, m).op, OK);
+    assert_eq!(p.layer, None);
+    assert_eq!(p.pixel(50, trusted::PROMPT_Y + 20), ui::PANEL);
+    let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+    p.now += 2_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    assert_eq!(p.layer, Some(Rect::new(0, BAND_H, W, H)));
+    // The screen going off: off, and the blank is what the panel shows.
+    assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
+    assert_eq!(p.layer, None);
+    assert!(p.panel().iter().all(|&px| px == 0));
+}
+
+#[test]
+fn a_built_in_app_turns_the_hardware_layer_off_before_it_is_drawn() {
+    let (mut d, mut p) = phone_with(None, true);
+    assert!(p.layer.is_some());
+    // The launcher's present (app 1, rows 0..400 of its surface), through Runtime's worker.
+    let r = d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, PRESENT, 1).with_arg(400));
+    assert_eq!(r.op, OK);
+    assert_eq!(p.layer, None);
+    assert!(p.panel().iter().all(|&px| px == 0xff00_ff00), "the built-in app is not what the panel shows");
+    // The Open Runtime no longer in front: its live surface is not shown either.
+    let (mut d, mut p) = phone_with(None, true);
+    p.surface.fill(0xff12_3456);
+    sync(&mut d, &mut p, 0, "");
+    assert_eq!(p.layer, None);
+    p.surface.fill(0xff65_4321);
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, DENIED);
+    assert_eq!(p.pixel(5, 800), 0xff12_3456, "what it showed last stays, as without the layer");
 }

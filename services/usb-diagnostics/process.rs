@@ -497,6 +497,17 @@ pub fn run() -> ! {
                 }
                 send(&out, len);
             }
+            // Display's status page (services/display/process.rs `publish`):
+            // the frame budget, the hardware layer and the display engine's
+            // registers, 16 words per request selected by the index.
+            (0xc0, 0x46, 0, page) if page < 32 => {
+                let mut out = [0; 64];
+                let src = (0x09209000 + usize::from(page) * 64) as *const u32;
+                for (i, dest) in out.chunks_exact_mut(4).enumerate() {
+                    dest.copy_from_slice(&unsafe { src.add(i).read_volatile() }.to_le_bytes());
+                }
+                send(&out, len);
+            }
             // Camera's status page, 16 words per request selected by the index.
             (0xc0, 0x43, 0, page) if page < 6 => {
                 let mut out = [0; 64];

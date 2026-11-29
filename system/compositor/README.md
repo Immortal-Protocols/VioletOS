@@ -5,8 +5,9 @@ The compositor decides what reaches the screen and who gets a touch, and it is t
 | File | What it holds |
 | --- | --- |
 | [scene.rs](scene.rs) | Who owns which rows (the band, the cover while system UI is up, the client in front), what a client's submission may change, damage rectangles, where a touch goes, and the frame budget record. |
+| [planes.rs](planes.rs) | When the Open Runtime's surface may be a hardware layer instead of a copy (the client's rows only, in front, uncovered, screen on), and how a layer of the handset's DISP_OVL0 is set up for it from layer 0's settings. |
 | [blit.rs](blit.rs) | The software blits: copy, fill and the 3x widening of a built-in app's row. NEON on 32-bit Arm, plain loops elsewhere. |
-| [display.rs](display.rs) | Composition: a present becomes damage, damage becomes blits into scanout, the rows written are cleaned to memory, and the cost is measured. Hardware sits behind the `Hardware` trait. |
+| [display.rs](display.rs) | Composition: a present becomes damage, damage becomes blits into scanout (or, with the hardware layer on, a clean of the surface's rows), the rows written are cleaned to memory, and the cost is measured. Hardware sits behind the `Hardware` trait. |
 | [server.rs](server.rs) | The Display process's requests: built-in apps' presents and the blank before sleep from Runtime's workers, and the Open Runtime's calls (`SCREEN_SYNC`, `SCREEN_SHOW`, `SCREEN_TOUCH`, `SCREEN_PASSCODE`, `SCREEN_PROMPT`, `SCREEN_LOCK` in [protocol.rs](../../runtime/protocol.rs)). Touch routing, the passcode check against Storage's key block, the lock's events. The board is behind the `Board` trait. |
 | [trusted.rs](trusted.rs) | The trusted UI's rules: the keypad and keyboard, the anti-tapjacking taps, the passcode (PBKDF2, the back-off, set, change, off), the prompt, the lock screen's modes. |
 | [ui.rs](ui.rs) | What Display draws itself: the band, the lock screen, the pad, the prompts, clipped to the system's rows. |
@@ -28,7 +29,7 @@ The [Display process](../../services/display/process.rs) is this code over the r
 
 ## What it costs
 
-Every open-app frame is copied twice: from the app's buffer into the Open Runtime's surface, and by Display into scanout (mapping the apps' buffers into Display would save the second copy and needs the supervisor to own surface memory). Measured in QEMU on the AArch64 image (November 28, 2026, Apple Silicon Mac): a viewer script under `tools/run.py` waits for one of the Open Runtime's 30 s stats windows to end, opens Settings, walks into Date & Time and Agent Apps and back five times, and reads the next `frames:` line.
+Every open-app frame is copied twice: from the app's buffer into the Open Runtime's surface, and by Display into scanout (mapping the apps' buffers into Display would save the second copy and needs the supervisor to own surface memory; the experimental hardware layer below saves it on the handset). Measured in QEMU on the AArch64 image (November 28, 2026, Apple Silicon Mac): a viewer script under `tools/run.py` waits for one of the Open Runtime's 30 s stats windows to end, opens Settings, walks into Date & Time and Agent Apps and back five times, and reads the next `frames:` line.
 
 | | Before (the Open Runtime wrote scanout) | After (Display composes) |
 | --- | --- | --- |
@@ -40,7 +41,7 @@ Every open-app frame is copied twice: from the app's buffer into the Open Runtim
 
 Two runs each, 46 presents a run.
 
-The touch numbers improved because Display samples the controller when asked, where Runtime's touch stream answered with the sample its worker had read a poll earlier. QEMU's timings are TCG's, not the handset's. On the handset, measure with `build/moto-package "open-run=@sys bench tap 140 860 20"`, then `build/moto-package "open-run=@sys frames"` and `build/moto-package open-log`: the `frames:` line has `present_avg_us` and `compose_avg_us`. No handset number has been taken yet.
+The touch numbers improved because Display samples the controller when asked, where Runtime's touch stream answered with the sample its worker had read a poll earlier. QEMU's timings are TCG's, not the handset's. On the handset, measure with `build/moto-package "open-run=@sys bench tap 140 860 20"`, then `build/moto-package "open-run=@sys frames"` and `build/moto-package open-log`: the `frames:` line has `present_avg_us` and `compose_avg_us`; `build/moto-package display-status` reads Display's own budget record and the display engine's registers. On the handset (AArch64, November 28, 2026), twenty full redraws of Home: a present 5108 us on average (5151 at most), of which Display's composition 2597 us (2615); none over the 8 ms budget. With the hardware layer (below): 2941 us and 238 us.
 
 ## What is not enforced yet
 
@@ -51,23 +52,17 @@ The touch numbers improved because Display samples the controller when asked, wh
 - Display is one process with the compositor and the trusted UI: a bug in its request handling is a bug in the trusted UI. Its package grew from 4 KiB to 33 KiB (AArch64) with the PBKDF2, the font and the drawing.
 - Built-in apps get no band (the band is drawn only while the Open Runtime is in front); they are behind the lock as above.
 
-## Graphics hardware: what there is, and what a driver would need
+## The hardware layer (experimental)
 
-Everything on this page is software. Nothing here uses, or claims to use, the GPU or the video decoder.
+On the handset, an image built with `VIOLET_DISPLAY_OVERLAY=1 make moto` shows the Open Runtime's surface as a layer of the display engine instead of copying it into scanout ([planes.rs](planes.rs)). At start Display reads DISP_OVL0 and takes its highest free layer (3) only if the engine is as the bootloader leaves it: on, a 720 x 1600 region, layer 0 showing scanout whole with 2880-byte rows. Otherwise, and on QEMU and in the default handset build, nothing changes.
 
-**GPU.** The Moto G Pure's MT6765 has an Imagination PowerVR GE8320 (Rogue, Series8XE). There is no open driver for it: Android uses Imagination's kernel module with closed user-space libraries (the GLES and Vulkan drivers and the shader compiler), built for Android's C library. Mesa's open `powervr` Vulkan driver and the Linux `drm/imagination` kernel driver cover a few other Rogue cores, not this one. A driver on VioletOS would need all of:
+- **Where.** The layer covers the client's rows only (`open_layer_rows`: the Open Runtime in front at its own scale, the screen on, nothing of the system covering it), from the band's last row down, over scanout; the band stays scanout's, which only Display writes. It is opaque (layer 0's format with blending off), so scanout under it does not show through.
+- **When it goes.** `Compositor::sync_layer`, before anything is drawn for a change: in `settle` after every request and tick (before the lock screen, the pad or a prompt is drawn under it, and when the Open Runtime is not in front or the screen is off), in `present_classic` before a built-in app's rows, and in `clear` before the blank. When it goes while the Open Runtime still owns its rows (it lost the front), they are copied from its surface into scanout, so the panel keeps showing what the layer showed. When it comes back, the client's rows of the surface are cleaned to memory first.
+- **A present** with the layer on is a clean of the rows named (`dc cvac` on Display's read-only mapping of the surface), not a copy; `layer_frames` counts them.
+- **Tested.** `make test-unit`: host tests for the rules and the register writes (from the engine as read on the phone), and the server tests that check the panel (scanout with the layer's rows from the surface) run with and without the layer: the band, the lock screen, prompts, the pad and the blank are Display's either way.
+- **Measured on the phone** (November 28, 2026, twenty full redraws of Home): Display's composition 2597 us with the copy, 238 us with the layer; a present 5108 us and 2941 us. No one looked at the panel during that run.
+- **Why it is off by default.** The Open Runtime copies an app's present into its one surface before it checks the beam, so with the layer the panel can show half of a frame (tearing; not observed, since no one watched). The display's port to memory has the IOMMU off (SMI larb0 `0x380`: 0), so a writable DISP_OVL0 can show any physical memory; the default build maps it read-only. What it would take is in [docs/gpu-video.md](../../docs/gpu-video.md#the-display-engine-one-hardware-layer-measured).
 
-- power and clocks: the MFG power domains, the GPU clock mux and gates, and the PMIC rail, sequenced as the vendor kernel does (none of these are mapped to any process today);
-- the GPU's register block and interrupt given to one driver process, plus physically contiguous memory it can hand to the GPU's own MMU;
-- the firmware the GPU's embedded processor runs, which is a signed binary we have no licence to ship;
-- the kernel half ported to seL4: device MMU page tables, the firmware command queues, power-down and recovery after a hang;
-- an open user-space driver for GE8320 (shader compiler included), which does not exist. Without it the kernel half has nothing to talk to;
-- a way to test it: QEMU has no model of this GPU, so every step is on the handset, where a mistake blanks the only console.
+## Graphics hardware
 
-The realistic route to hardware help on this phone is not the GPU but MediaTek's display engine (DISP_OVL hardware layers; phase 4 of [the frame pipeline RFC](../../docs/8ms-frame-pipeline-rfc.md)): the app's buffer and the system band as two hardware layers, so a present is a register write instead of a copy and the band is out of every client's reach. Only DISP_RDMA0's line counter is used today, read-only.
-
-**Video decode.** The MT6765's decoder is driven by MediaTek's proprietary firmware and user-space daemon; there is no open driver. A software decoder is the only option, and none is included:
-
-- it cannot be a system component: the handset's 1 MiB catalog bank has about 20 KiB left for all packages together;
-- it would be an open app's library, as Music's MP3 decoder is. Permissively licensed candidates are dav1d or its Rust port rav1d (AV1, BSD-2-Clause, with ARMv7 NEON code), libvpx (VP8/VP9, BSD-3-Clause), OpenH264 (H.264, BSD-2-Clause) and pl_mpeg (MPEG-1, MIT, one C file). Each needs its source vendored and, for the C ones, a C cross-build added to the open apps' build; none of that could be built or run while this change was written, and no speed on four Cortex-A53 cores has been measured;
-- the display side would also need a YUV-to-BGRA conversion and scaling blit, which is not written (an app can already present a 720 x 1600 BGRA buffer it filled itself).
+Everything else on this page is software. The GPU (PowerVR GE8320, no open driver), the video decoder (no open driver) and what drivers for them would need are in [docs/gpu-video.md](../../docs/gpu-video.md).

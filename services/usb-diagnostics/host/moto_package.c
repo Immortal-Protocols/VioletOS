@@ -76,7 +76,7 @@ int main(int argc,char **argv) {
     int diagnostics = argc == 3 && !strcmp(argv[1], "activate-diagnostics");
     int confirm = argc == 3 && !strcmp(argv[1], "confirm-diagnostics");
     int activate = radio || diagnostics;
-    if((argc!=2 && !activate && !confirm) || (!strcmp(argv[1],"--help"))){fputs("moto-package status | radio-state | stopwatch | provision-wpa2 | join-wifi | scan-wifi | reboot | reboot-bootloader | bt-state | audio-status | audio=HEX | camera-status | camera=HEX | camera-shot=FILE.pgm | camera-raw=FILE | open-log | open-run=PATH | open-push=NAME | screenshot[=SCALE] | FILE.vpk | activate-radio SIGNATURE | activate-diagnostics SIGNATURE | diagnostics-status | diagnostics-recovery | confirm-diagnostics GENERATION\n",stderr);return 2;}
+    if((argc!=2 && !activate && !confirm) || (!strcmp(argv[1],"--help"))){fputs("moto-package status | radio-state | stopwatch | provision-wpa2 | join-wifi | scan-wifi | reboot | reboot-bootloader | bt-state | audio-status | audio=HEX | camera-status | camera=HEX | display-status | camera-shot=FILE.pgm | camera-raw=FILE | open-log | open-run=PATH | open-push=NAME | screenshot[=SCALE] | FILE.vpk | activate-radio SIGNATURE | activate-diagnostics SIGNATURE | diagnostics-status | diagnostics-recovery | confirm-diagnostics GENERATION\n",stderr);return 2;}
     libusb_context *ctx;
     if(libusb_init(&ctx)<0)return 1;
     libusb_device **devices;
@@ -185,6 +185,35 @@ int main(int argc,char **argv) {
             uint32_t request=(uint32_t)strtoul(argv[1]+6,NULL,16);
             rc=transfer(chosen,0x40,0x4e,request,NULL,0);
             if (!rc) printf("Audio request %08x sent.\n",request);
+        } else if (!strcmp(argv[1],"display-status")) {
+            // Display's status page (services/display/process.rs publish): the
+            // frame budget, the hardware layer and DISP_OVL0's and SMI larb0's
+            // registers as they read now.
+            static unsigned char d[32*64];
+            rc=0;
+            for (uint16_t p=0;p<17 && !rc;p++) rc=libusb_control_transfer(chosen,0xc0,0x46,0,p,d+64*p,64,3000)!=64;
+            #define W(i) word(d+4*(i))
+            if (!rc && W(0)!=0x31534456) { fputs("Display has not written its status page (an older image?)\n",stderr); rc=1; }
+            if (!rc) {
+                unsigned flags=W(2), rate=W(6)?W(6):1, frames=W(7);
+                printf("sequence %u\noverlay build %s, engine as expected %s, layer %s",W(1),flags&1?"yes":"no",flags&2?"yes":"no",flags&4?"on":"off");
+                if (flags&4) printf(" (OVL0 layer %u, rows %u-%u)",(flags>>8)&15,W(3)>>16,W(3)&0xffff);
+                printf("\ncompositions %u (%u by the layer, no copy), over %u ms budget %u\n",frames,W(4),8u,W(8));
+                printf("last %u us, worst %u us, average %u us, %u kpixels\n",W(9)*1000/rate,W(10)*1000/rate,
+                       frames?(unsigned)((unsigned long long)W(11)*1000/rate/frames):0,W(12));
+                printf("OVL0 EN %08x ROI %08x DATAPATH %08x SRC_CON %08x\n",W(16+3),W(16+8),W(16+9),W(16+11));
+                for (unsigned n=0;n<4;n++)
+                    printf("  L%u CON %08x SIZE %08x OFFSET %08x PITCH %08x ADDR %08x RDMA %08x GMC %08x\n",n,
+                           W(16+12+8*n),W(16+14+8*n),W(16+15+8*n),W(16+17+8*n),W(144+8*n),W(16+48+8*n),W(16+50+8*n));
+                const char *names[]={"OVL0 0x000","OVL0 0xf40","OVL0 0x200","larb0 0x000","larb0 0x380"};
+                const unsigned at[]={16,144,176,240,256}, count[]={128,32,64,16,16};
+                for (unsigned b=0;b<5;b++) {
+                    printf("%s:",names[b]);
+                    for (unsigned i=0;i<count[b];i++) printf("%s%08x",i%8?" ":"\n  ",W(at[b]+i));
+                    putchar('\n');
+                }
+            }
+            #undef W
         } else if (!strcmp(argv[1],"camera-status")) {
             // Ninety-six status words from the Camera process, one per line.
             unsigned char page[64];

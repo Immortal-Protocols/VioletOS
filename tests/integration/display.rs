@@ -16,6 +16,8 @@ use std::collections::VecDeque;
 pub mod blit;
 #[path = "../../system/compositor/display.rs"]
 pub mod display;
+#[path = "../../system/compositor/planes.rs"]
+pub mod planes;
 #[path = "../../system/compositor/scene.rs"]
 pub mod scene;
 #[path = "../../system/compositor/trusted.rs"]
