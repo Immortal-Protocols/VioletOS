@@ -448,7 +448,10 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
     volatile unsigned *wdt = io->wdt;
     unsigned mode = wdt[WDT_MODE], length = wdt[WDT_LENGTH];
     suspend_watchdog_arm(wdt, mode);
-    if (tell_mcdi) io->mcdi[MCDI_ISO] = 0;
+    if (tell_mcdi) {
+      io->mcdi[MCDI_ISO] = 0;
+      SUSPEND_BARRIER();
+    }
     if (tell_mcdi && linux_order) {
       io->mcdi[MCDI_AVAIL] = all;
       SUSPEND_BARRIER();
@@ -458,10 +461,11 @@ static unsigned suspend_request(const struct suspend_io *io, unsigned op, unsign
       suspend_spin_ms(1);
     }
     int n = ellis_smc(ELLIS_POWER_PARK, 1, 0, 0, words);
-    if (tell_mcdi && linux_order) {
+    if (n == 4 && io->spm && words[1] == 0 && words[2] == 0) {
       suspend_spin_ms(50);
-      if (n == 4 && io->spm && words[1] == 0 && words[2] == 0)
-        words[1] = io->spm[0x180 / 4], words[2] = io->spm[0x2a4 / 4];
+      words[1] = io->spm[0x180 / 4], words[2] = io->spm[0x2a4 / 4];
+    }
+    if (tell_mcdi && linux_order) {
       io->mcdi[MCDI_AVAIL] = all;
       SUSPEND_BARRIER();
       suspend_spin_ms(1);

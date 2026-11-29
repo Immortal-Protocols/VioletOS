@@ -174,13 +174,13 @@
     "platform/sel4/board/qemu.dts": "shared",
     "platform/sel4/board/gic-single-core.py": "shared",
     "kernel/sel4/aarch64/ellis-wifi.patch": "87d17dadba89c77c92afb2d6d6832328363eeb35088d970b79ca87180f5b7010",
-    "kernel/sel4/aarch64/monitor.S": "26977c5bfb132dac481dd4773723e8d9d931fea0224e38048d7c645cd64237ae",
+    "kernel/sel4/aarch64/monitor.S": "f049a8b3fcc9531250bfbe8403b559c548a03ef68f346e6d3ac30a71e22f9377",
     "platform/sel4/board/wifi/invoke.h": "shared",
     "platform/sel4/board/wifi/table.h": "shared",
     "kernel/sel4/aarch64/ellis-timer.patch": "0600b277fd245c44c15259f7bf46a3ff405be67ce60e1ac9abd8e68ca7795358",
     "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358",
-    "kernel/sel4/aarch64/power_invoke.h": "99cb2ff7eb55988709065481ddf40a25b388870497447f324d9b045c741d1090",
-    "platform/sel4/board/wifi/power.h": "9d7df5fce1078035b34ebed62b3f7b64f3dc7e3fbace8a7fb3abe691843a97ff",
+    "kernel/sel4/aarch64/power_invoke.h": "ed963b8bea5dc75687e4cb662711abf59a5b66a22f49f8136df949a74caf49c8",
+    "platform/sel4/board/wifi/power.h": "8fb8bbca56cfcaf6dfcdde7d71d7e7082474fb68ed3b5815083fbf0ea8a68085",
     "kernel/sel4/aarch64/ellis-park.patch": "e9756990d1af1335f8b17d8f418d88134bc72b773a33a5a2711e2b825d45d011"
   },
   "options": {

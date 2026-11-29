@@ -193,9 +193,32 @@ moto_power_suspend:
     cmp     x9, x10
     b.lo    1b
     dsb     sy
-    // CPU_SUSPEND(state, entry, context) or SYSTEM_SUSPEND(entry, context).
+    // CPU_OFF, CPU_SUSPEND(state, entry, context) or SYSTEM_SUSPEND(entry, context).
     mov     w0, w0
-    ldr     w9, =0xc400000e
+    ldr     w9, =0x84000002         // PSCI CPU_OFF: quiet the GIC CPU interface first
+    cmp     w0, w9
+    b.ne    4f
+    mov     x19, x2                 // preserved by SMC; [x19, #0] holds original x19
+    msr     S3_0_C12_C12_7, xzr     // ICC_IGRPEN1_EL1 = 0
+    msr     S3_0_C12_C9_0, xzr      // ICC_AP1R0_EL1 = 0
+    isb
+    mov     w1, #0x00010000         // PSCI_POWER_STATE_TYPE_POWER_DOWN << 16 (as Linux cpu_psci_cpu_die)
+    mov     x2, #0
+    mov     x3, #0
+    mov     x4, #0
+    mov     x5, #0
+    mov     x6, #0
+    mov     x7, #0
+    smc     #0
+    // Only reached if CPU_OFF was refused: restore the GIC CPU interface and x19.
+    ldr     x9, [x19, #832]
+    msr     S3_0_C12_C9_0, x9
+    ldr     x9, [x19, #256]
+    msr     S3_0_C12_C12_7, x9
+    isb
+    ldr     x19, [x19, #0]
+    ret
+4:  ldr     w9, =0xc400000e
     cmp     w0, w9
     b.eq    2f
     mov     w1, w1

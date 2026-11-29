@@ -330,6 +330,8 @@ impl Hardware {
             USABLE = c.top() + 1;
         }
         hw.dvfs = Some(c);
+        #[cfg(target_arch = "aarch64")]
+        suspend::start();
         hw
     }
 

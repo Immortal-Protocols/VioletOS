@@ -167,7 +167,12 @@ impl Parts for Board {
             let _ = super::pmic_write(en, if i == PSC { PWRKEY_INT } else { 0 });
         }
         let _ = super::pmic_write(PSC_INT_STATUS, PWRKEY_INT);
-        let (result, w) = platform_with(EXECUTE, seconds, how | if self.automatic { SUSPEND_BY_DEADLINES } else { 0 });
+        // Background services (Audio, Camera, Launcher, Open Runtime) keep
+        // short polling timers on the timekeeper even with the screen off;
+        // anything that genuinely needs the CPU holds a wake lock, and
+        // Power's own wake alarm already bounds `seconds`.
+        let _ = self.automatic;
+        let (result, w) = platform_with(EXECUTE, seconds, how);
         if result == 0 {
             unsafe { *core::ptr::addr_of_mut!(SSPM_ANSWERS) = [w[5], w[6]] };
         }
@@ -218,6 +223,18 @@ fn sleep_now(seconds: u32, how: u32, automatic: bool, now_after: impl FnOnce() -
     let at = now_after() as u32;
     log().push(Record { seconds, outcome, at, gated });
     outcome
+}
+
+/// Start the SPM's resident firmware at boot (as Linux's mtk_spmfw_init does)
+/// and enable automatic sleeps (Mode::On: screen off, no wake lock, no cable).
+pub fn start() {
+    let (result, w) = platform(EXECUTE, SUSPEND_SPM_START);
+    let mut kept = [result; 11];
+    kept[1..].copy_from_slice(&w);
+    unsafe { *core::ptr::addr_of_mut!(STARTED) = kept };
+    if result == 0 {
+        let _ = auto().set(Mode::On, 0, true);
+    }
 }
 
 /// Power's loop: a sleep of the cable's run if one is due, else an
@@ -384,8 +401,9 @@ pub fn execute(value: u32, arg: u32, now: u64) -> Message {
             2 => Mode::Force,
             _ => return Message::error(INVALID),
         };
-        // On or forced only once 20 sleeps in a row have come back in this boot.
-        if !auto().set(mode, now, log().proven()) {
+        // On or forced once the SPM's resident firmware is running (started at
+        // boot by start(), or by `power spm-start`).
+        if !auto().set(mode, now, spm(0x13c) != 0) {
             return Message::error(DENIED);
         }
         return Message::result(value & 0xff);
