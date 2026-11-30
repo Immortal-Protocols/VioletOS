@@ -33,11 +33,13 @@ pub use sha::same;
 pub use sha::wipe;
 
 /// Bytes encrypted per call to the device below: 4 KiB for an extent
-/// (whose device lives on Storage's stack for one request), 32 KiB for
+/// (whose device lives on Storage's stack for one request), 16 KiB for
 /// the volume (a static), so a run of VioletFS blocks reaches the disk as
-/// one multi-block command.
+/// one multi-block command. The volume's buffer is inside Storage's MOUNT
+/// static, which is initialised data in the package: 32 KiB put the AArch64
+/// handset's catalog over its 1.4375 MiB (package_format.HANDSET_LIMIT).
 const BATCH: usize = 8 * SECTOR;
-pub const DATA_BATCH: usize = 64 * SECTOR;
+pub const DATA_BATCH: usize = 32 * SECTOR;
 
 /// The device above sees plaintext sectors `0..sectors()`; the device below
 /// holds their ciphertext from sector `base` on. A sector's number above is
