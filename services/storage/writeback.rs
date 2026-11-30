@@ -141,6 +141,10 @@ pub trait View {
     fn set_stored(&mut self, path: &str, data: Option<Vec<u8>>);
     /// At start: a folder or a file as the volume has it.
     fn loaded(&mut self, path: &str, file: Option<Vec<u8>>, mtime: u32);
+    /// At start (lazy load): a large app file whose bytes stay on Storage until read.
+    fn loaded_remote(&mut self, _path: &str, _size: u64, _mtime: u32) {}
+    /// After commit: release a cleanly saved large file's RAM buffer back to the heap.
+    fn evict_clean(&mut self, _path: &str) {}
 }
 
 /// The volume key (vfsproto.rs UNLOCK, SETPIN; mount.rs answers): the
@@ -241,6 +245,8 @@ pub struct Saver {
     /// Syncs waiting, the first being served.
     wants: Vec<Want>,
     answers: Vec<(u32, Synced)>,
+    /// Large files (> KEEP) written to Storage, ready to evict from RAM once committed.
+    evict_on_commit: Vec<String>,
 }
 
 fn within(path: &str, scope: Option<&str>) -> bool {
@@ -252,7 +258,7 @@ fn within(path: &str, scope: Option<&str>) -> bool {
 
 impl Saver {
     pub const fn new() -> Self {
-        Saver { stage: None, bad: Vec::new(), epoch: 0, ready: false, dirty: false, age: 0, flight: None, wants: Vec::new(), answers: Vec::new() }
+        Saver { stage: None, bad: Vec::new(), epoch: 0, ready: false, dirty: false, age: 0, flight: None, wants: Vec::new(), answers: Vec::new(), evict_on_commit: Vec::new() }
     }
     /// Is something on its way to Storage? (The loop should come round soon.)
     pub fn busy(&self) -> bool {
@@ -383,8 +389,17 @@ impl Saver {
     /// other means the volume is there and could not be read whole. Either
     /// way nothing is written this run.
     pub fn load(&mut self, v: &mut dyn View, port: &mut dyn Port) -> Result<usize, i32> {
+        self.load_inner(v, port, false)
+    }
+    /// Metadata-only load for large app files (> KEEP = 64 KiB): keeps boot
+    /// fast and RAM lean so apps can store gigabytes on VioletFS eMMC.
+    pub fn load_lazy(&mut self, v: &mut dyn View, port: &mut dyn Port) -> Result<usize, i32> {
+        self.load_inner(v, port, true)
+    }
+    fn load_inner(&mut self, v: &mut dyn View, port: &mut dyn Port, lazy: bool) -> Result<usize, i32> {
         self.ready = false;
         self.epoch = 0;
+        self.evict_on_commit.clear();
         self.ask(port, HELLO, 0, 0, 0, DIR, &[], &mut 0)?;
         let mut dirs = alloc::vec![String::from(DIR)];
         let mut files = 0;
@@ -407,8 +422,14 @@ impl Saver {
                         dirs.push(path);
                         continue;
                     }
+                    let is_sys = dir == DIR && name.starts_with('.');
+                    if lazy && !is_sys && e.size > KEEP as u64 {
+                        v.loaded_remote(&path, e.size, e.mtime);
+                        files += 1;
+                        continue;
+                    }
                     let Some(mut data) = room(e.size) else {
-                        if dir == DIR && name.starts_with('.') {
+                        if is_sys {
                             return Err(ENOMEM);
                         }
                         continue;
@@ -435,6 +456,17 @@ impl Saver {
         self.ready = true;
         self.dirty = false;
         Ok(files)
+    }
+
+    /// Stream one chunk (up to `DATA_MAX` = 60 KiB) of a disk-backed file directly from Storage.
+    pub fn read_chunk(&mut self, v: &mut dyn View, port: &mut dyn Port, path: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, i32> {
+        self.settle(v, port);
+        if !self.ready {
+            return Err(EIO);
+        }
+        let want = max_len.min(DATA_MAX) as u32;
+        self.ask(port, READ, 0, offset, want, path, &[], &mut 0)?;
+        Ok(port.data().to_vec())
     }
 
     /// One pass of the runtime's loop: at most `PASS` requests, and a commit
@@ -467,7 +499,11 @@ impl Saver {
             if self.sent(port, true, COMMIT, 0, 0, 0, DIR, &[], Then::Commit, &mut used) {
                 return used;
             }
-            self.commit(port, &mut used);
+            if self.commit(port, &mut used) {
+                for p in self.evict_on_commit.drain(..) {
+                    v.evict_clean(&p);
+                }
+            }
         }
         used
     }
@@ -492,6 +528,9 @@ impl Saver {
                     return;
                 }
                 if e.is_none() {
+                    if keep.is_none() && end > KEEP {
+                        self.evict_on_commit.push(st.path.clone());
+                    }
                     v.set_stored(&st.path, keep);
                 }
                 self.done(v, st.path, e)
@@ -505,6 +544,9 @@ impl Saver {
                         self.give(i, Err(Why::Io));
                     }
                 } else {
+                    for p in self.evict_on_commit.drain(..) {
+                        v.evict_clean(&p);
+                    }
                     self.settle_wants(v);
                 }
             }
@@ -551,6 +593,11 @@ impl Saver {
             None if self.dirty && !self.commit(port, &mut used) => Err(Why::Io),
             None => Ok(()),
         };
+        if r.is_ok() {
+            for p in self.evict_on_commit.drain(..) {
+                v.evict_clean(&p);
+            }
+        }
         // What this committed answers the syncs waiting for it too.
         if r.is_ok() && scope.is_none() {
             self.settle_wants(v);
@@ -571,7 +618,7 @@ impl Saver {
     fn req(&self, op: u32, flags: u32, offset: u64, time: u32) -> Req {
         // `mode`: a file's or folder's permission bits; for READ, how much.
         let mode = match op {
-            READ => DATA_MAX as u32,
+            READ => if time != 0 { time.min(DATA_MAX as u32) } else { DATA_MAX as u32 },
             MKDIR => 0o755,
             _ => 0o644,
         };
@@ -675,6 +722,9 @@ impl Saver {
             }
             if r.is_none() {
                 let keep = (data.len() <= KEEP).then(|| data.to_vec());
+                if keep.is_none() && data.len() > KEEP {
+                    self.evict_on_commit.push(st.path.clone());
+                }
                 v.set_stored(&st.path, keep);
             }
             self.done(v, st.path, r);

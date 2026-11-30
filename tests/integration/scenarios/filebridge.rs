@@ -253,3 +253,42 @@ fn the_bridge_writes_an_update_itself() {
     assert!(fb::data::update(proto::UPDATE_HASH, "", &[0, 1]).is_ok());
     assert_eq!(fb::data::update(7, "", &[]).err(), Some(proto::EINVAL));
 }
+
+#[test]
+fn large_files_are_evicted_after_commit_and_streamed_from_storage() {
+    let (mut rt, b) = fb::phone(vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let path = "/data/notes.big";
+    let payload: Vec<u8> = (0..80_000usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    assert!(rt.fs.create_as(&me, path, true, true, 1));
+    let mut off = 0u64;
+    for chunk in payload.chunks(32 * 1024) {
+        let end = rt.fs.write_as(&me, path, off, false, chunk, 1).expect("write");
+        off = end;
+    }
+    assert_eq!(off, payload.len() as u64);
+    assert!(fb::data::sync(&mut rt.fs));
+    // After commit, the >64 KiB file is evicted from the bridge's RAM heap.
+    assert_eq!(b.borrow().server.fs.remote_size(path), Some(payload.len() as u64));
+    assert_eq!(b.borrow().server.fs.stat(path).map(|s| s.size), Some(payload.len() as u64));
+    // Streaming read_at returns all 150 KiB byte-for-byte directly from Storage.
+    let mut back = Vec::new();
+    while back.len() < payload.len() {
+        let part = rt.fs.read_at_as(&me, path, back.len() as u64, 40_000).expect("stream read");
+        assert!(!part.is_empty());
+        back.extend_from_slice(&part);
+    }
+    assert_eq!(back, payload);
+    // Still non-resident in RAM after streaming read.
+    assert_eq!(b.borrow().server.fs.remote_size(path), Some(payload.len() as u64));
+    // After a bridge restart (metadata-only boot), it stays non-resident and readable!
+    fb::restart(&b, &mut rt);
+    let me = rt.who(0, "/data/notes");
+    assert_eq!(b.borrow().server.fs.remote_size(path), Some(payload.len() as u64));
+    assert_eq!(rt.fs.read_at_as(&me, path, 70_000, 32).as_deref(), Some(&payload[70_000..70_032]));
+    // In-place overwrite materializes cleanly, writes, and evicts again after sync.
+    assert_eq!(rt.fs.write_as(&me, path, 70_000, false, b"VIOLETOS", 2), Ok(70_008));
+    assert!(fb::data::sync(&mut rt.fs));
+    assert_eq!(b.borrow().server.fs.remote_size(path), Some(payload.len() as u64));
+    assert_eq!(rt.fs.read_at_as(&me, path, 70_000, 8).as_deref(), Some(&b"VIOLETOS"[..]));
+}

@@ -25,6 +25,9 @@ pub struct Layer {
     pub data: Vec<u8>,
     pub mode: u32,
     pub mtime: u32,
+    /// When `Some(n)`, the file's `n` bytes live on Storage (VioletFS) and are
+    /// not resident in `data`; `stat` reports `n` and reads stream from Storage.
+    pub remote_size: Option<u64>,
 }
 
 pub struct Fs {
@@ -198,7 +201,8 @@ impl Fs {
             return None;
         }
         if let Some(l) = self.layer.get(path) {
-            return Some(Stat { mode: l.mode, size: l.data.len() as u64, mtime: l.mtime, inode: inode(path) });
+            let size = l.remote_size.unwrap_or(l.data.len() as u64);
+            return Some(Stat { mode: l.mode, size, mtime: l.mtime, inode: inode(path) });
         }
         if let Some(e) = self.image.get(path) {
             return Some(Stat { mode: e.mode, size: e.data.len() as u64, mtime: e.mtime, inode: inode(path) });
@@ -228,7 +232,7 @@ impl Fs {
                 None => return None,
             };
             self.hidden.remove(path);
-            self.layer.insert(String::from(path), Layer { data, mode, mtime: now });
+            self.layer.insert(String::from(path), Layer { data, mode, mtime: now, remote_size: None });
         }
         let l = self.layer.get_mut(path)?;
         if l.mode & S_IFMT == S_IFDIR {
@@ -236,6 +240,7 @@ impl Fs {
         }
         if truncate {
             l.data.clear();
+            l.remote_size = None;
         }
         l.mtime = now;
         // To be saved (only a file that is there: a name that was refused
@@ -291,16 +296,16 @@ impl Fs {
         }
         // Move a file from the layer without copying it (installs are
         // megabytes), with its mode and time.
-        let (data, mode, mtime) = match self.layer.remove(from) {
-            Some(l) => (l.data, l.mode, l.mtime),
+        let (data, mode, mtime, remote_size) = match self.layer.remove(from) {
+            Some(l) => (l.data, l.mode, l.mtime, l.remote_size),
             None => match self.image.get(from) {
-                Some(e) => (e.data.to_vec(), e.mode, e.mtime),
+                Some(e) => (e.data.to_vec(), e.mode, e.mtime, None),
                 None => return Err(super::syscall::ENOENT),
             },
         };
         self.hidden.insert(String::from(from));
         self.hidden.remove(to);
-        self.layer.insert(String::from(to), Layer { data, mode, mtime });
+        self.layer.insert(String::from(to), Layer { data, mode, mtime, remote_size });
         note(&mut self.changed, from);
         note(&mut self.changed, to);
         note(&mut self.moved, from);
@@ -330,5 +335,39 @@ impl Fs {
             consider(p, l.mode & S_IFMT == S_IFDIR);
         }
         out.into_iter().collect()
+    }
+    /// If `path` is a disk-backed file whose bytes live on Storage, its byte size.
+    pub fn remote_size(&self, path: &str) -> Option<u64> {
+        if self.hidden.contains(path) {
+            return None;
+        }
+        self.layer.get(path).and_then(|l| l.remote_size)
+    }
+    /// Record a disk-backed file at boot without loading its bytes into RAM.
+    pub fn loaded_remote(&mut self, path: &str, size: u64, mtime: u32) {
+        self.add_dir(parent(path));
+        self.hidden.remove(path);
+        self.layer.insert(
+            String::from(path),
+            Layer { data: Vec::new(), mode: S_IFREG | 0o644, mtime, remote_size: Some(size) },
+        );
+    }
+    /// Materialize a disk-backed file's bytes into RAM (for in-place writes/resize/rename).
+    pub fn set_resident(&mut self, path: &str, data: Vec<u8>) {
+        if let Some(l) = self.layer.get_mut(path) {
+            l.data = data;
+            l.remote_size = None;
+        }
+    }
+    /// Free a cleanly committed large file's RAM buffer, keeping its metadata disk-backed.
+    pub fn evict_clean(&mut self, path: &str) {
+        if !self.changed.contains(path) {
+            if let Some(l) = self.layer.get_mut(path) {
+                if l.remote_size.is_none() && l.data.len() > 65536 {
+                    l.remote_size = Some(l.data.len() as u64);
+                    l.data = Vec::new();
+                }
+            }
+        }
     }
 }

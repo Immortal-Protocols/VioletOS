@@ -150,25 +150,57 @@ impl Server {
                 Some(s) => with_words(answer(Ok(0)), &[s.mode, s.size as u32, (s.size >> 32) as u32, s.mtime, s.inode as u32, (s.inode >> 32) as u32]),
                 None => answer(Err(ENOENT)),
             },
-            READ => match self.fs.read_at(&path, wide(m, 0), DATA_MAX) {
-                Some(bytes) => {
-                    win[..bytes.len()].copy_from_slice(&bytes);
-                    answer(Ok(bytes.len() as u32))
+            READ => {
+                if let Some(size) = self.fs.remote_size(&path) {
+                    let off = wide(m, 0);
+                    if off >= size {
+                        answer(Ok(0))
+                    } else {
+                        match super::data::read_chunk(&mut self.fs, &path, off, DATA_MAX) {
+                            Ok(bytes) => {
+                                win[..bytes.len()].copy_from_slice(&bytes);
+                                answer(Ok(bytes.len() as u32))
+                            }
+                            Err(e) => answer(Err(e)),
+                        }
+                    }
+                } else {
+                    match self.fs.read_at(&path, wide(m, 0), DATA_MAX) {
+                        Some(bytes) => {
+                            win[..bytes.len()].copy_from_slice(&bytes);
+                            answer(Ok(bytes.len() as u32))
+                        }
+                        None => answer(Err(EIO)),
+                    }
                 }
-                None => answer(Err(EIO)),
-            },
+            }
             CREATE => match self.fs.create(&path, m.value & 1 != 0, m.value & 2 != 0, word(m, 0)) {
                 true => answer(Ok(0)),
                 false => answer(Err(ENOENT)),
             },
-            WRITE => match self.fs.write_at(&path, wide(m, 0), word(m, 3) != 0, data, word(m, 2)) {
-                Ok(end) => with_words(answer(Ok(end as u32)), &[(end >> 32) as u32]),
-                Err(e) => answer(Err(e)),
-            },
-            RESIZE => answer(self.fs.resize(&path, wide(m, 0), word(m, 2)).map(|()| 0)),
+            WRITE => {
+                if let Err(e) = super::data::materialize(&mut self.fs, &path) {
+                    return answer(Err(e));
+                }
+                match self.fs.write_at(&path, wide(m, 0), word(m, 3) != 0, data, word(m, 2)) {
+                    Ok(end) => with_words(answer(Ok(end as u32)), &[(end >> 32) as u32]),
+                    Err(e) => answer(Err(e)),
+                }
+            }
+            RESIZE => {
+                if let Err(e) = super::data::materialize(&mut self.fs, &path) {
+                    return answer(Err(e));
+                }
+                answer(self.fs.resize(&path, wide(m, 0), word(m, 2)).map(|()| 0))
+            }
             MKDIR => answer(self.fs.mkdir(&path).map(|()| 0)),
             UNLINK => answer(self.fs.unlink(&path, m.value == 1).map(|()| 0)),
-            RENAME => answer(self.fs.rename(&path, &to).map(|()| 0)),
+            RENAME => {
+                if let Err(e) = super::data::materialize(&mut self.fs, &path) {
+                    return answer(Err(e));
+                }
+                answer(self.fs.rename(&path, &to).map(|()| 0))
+            }
             LIST => {
                 // A listing of /data shows an app only what it may reach.
                 let mine = |name: &str| path != "/data" || allowed(&a, &alloc::format!("/data/{}", name), false).is_ok();

@@ -258,6 +258,15 @@ impl View for Fs {
             }
         }
     }
+    fn loaded_remote(&mut self, path: &str, size: u64, mtime: u32) {
+        Fs::loaded_remote(self, path, size, mtime);
+    }
+    fn evict_clean(&mut self, path: &str) {
+        #[cfg(any(files_bridge, not(target_os = "none")))]
+        Fs::evict_clean(self, path);
+        #[cfg(not(any(files_bridge, not(target_os = "none"))))]
+        let _ = path;
+    }
 }
 
 /// Put everything Storage keeps into /data. True if all of it was read (or
@@ -278,7 +287,14 @@ pub fn load_counted(fs: &mut Fs) -> (usize, i32) {
     let mut found = Err(0);
     // An error is tried again (Storage may be starting), unless it has no volume.
     for _ in 0..3 {
-        found = saver().load(fs, &mut Storage(0));
+        #[cfg(any(files_bridge, not(target_os = "none")))]
+        {
+            found = saver().load_lazy(fs, &mut Storage(0));
+        }
+        #[cfg(not(any(files_bridge, not(target_os = "none"))))]
+        {
+            found = saver().load(fs, &mut Storage(0));
+        }
         if !matches!(found, Err(e) if e != writeback::ENXIO) {
             break;
         }
@@ -288,6 +304,34 @@ pub fn load_counted(fs: &mut Fs) -> (usize, i32) {
     // Status -6: Storage has no data volume and nothing is kept. Any other
     // but 0: /data could not be read whole and nothing is written back.
     (found.unwrap_or(0), found.err().unwrap_or(0))
+}
+
+/// Stream a chunk of a disk-backed `/data` file directly from Storage (VioletFS).
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn read_chunk(fs: &mut Fs, path: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, i32> {
+    saver().read_chunk(fs, &mut Storage(0), path, offset, max_len)
+}
+
+/// Materialize a disk-backed `/data` file into RAM before an in-place write/resize/rename.
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn materialize(fs: &mut Fs, path: &str) -> Result<(), i32> {
+    let Some(size) = fs.remote_size(path) else { return Ok(()) };
+    if size > isize::MAX as u64 {
+        return Err(writeback::ENOMEM);
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(size as usize).is_err() {
+        return Err(writeback::ENOMEM);
+    }
+    while (buf.len() as u64) < size {
+        let chunk = saver().read_chunk(fs, &mut Storage(0), path, buf.len() as u64, writeback::proto::DATA_MAX)?;
+        if chunk.is_empty() {
+            return Err(super::syscall::EIO);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    fs.set_resident(path, buf);
+    Ok(())
 }
 
 /// Write back every changed file now, however long it takes (the runtime's
