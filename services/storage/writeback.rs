@@ -56,8 +56,8 @@ use alloc::vec::Vec;
 pub mod proto;
 use proto::*;
 
-/// The bytes of a file one request carries.
-pub const PIECE: usize = 8192;
+/// The bytes of a file one request carries (56 KiB inside the 60 KiB DATA_MAX window).
+pub const PIECE: usize = 56 * 1024;
 /// Requests to Storage in one pass of the runtime's loop.
 pub const PASS: u32 = 1;
 /// Requests one fsync, fdatasync or sync may send: a megabyte of file.

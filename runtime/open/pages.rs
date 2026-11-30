@@ -48,7 +48,7 @@ pub const MANAGER_HEAP_PAGES: usize = 8 * MIB_PAGES;
 /// holds all metadata, small files, and active write buffers while giving
 /// apps ~192 MiB of RAM.
 pub const FILES_HEAP_PAGES: usize = if cfg!(target_arch = "aarch64") {
-    (if cfg!(moto_board) { 20 } else { 12 }) * MIB_PAGES
+    (if cfg!(moto_board) { 32 } else { 12 }) * MIB_PAGES
 } else {
     0
 };
