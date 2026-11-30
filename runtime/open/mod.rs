@@ -928,6 +928,19 @@ impl Runtime {
 
     /// Tear an app down: its threads stop and its memory returns to the pool.
     pub fn reap(&mut self, index: usize) {
+        // The programs an installed bundle's program started from its own
+        // bundle (a browser's network, GPU and render processes) end with
+        // it, as an app's processes do: an orphan the lifecycle freezes in
+        // the background could never see its connection close and exit.
+        let helpers: Vec<usize> = match self.apps[index].as_ref() {
+            Some(a) if a.new_hash && a.path.starts_with(&alloc::format!("/apps/{}/", a.owner)) => {
+                let (pid, bundle) = (a.pid, alloc::format!("/apps/{}/", a.owner));
+                (0..MAX_APPS)
+                    .filter(|&j| j != index && self.apps[j].as_ref().is_some_and(|c| c.sig.ppid == pid && c.owner == a.owner && c.path.starts_with(&bundle)))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let Some(mut app) = self.apps[index].take() else { return };
         // Its descriptors close with it: their peers' waits may end.
         self.waits.full();
@@ -965,6 +978,12 @@ impl Runtime {
         if self.foreground == Some(index) {
             self.foreground = None;
             self.show_home();
+        }
+        for j in helpers {
+            if let Some(c) = self.apps[j].as_mut() {
+                c.exit_code.get_or_insert(137);
+                self.reap(j);
+            }
         }
     }
 
