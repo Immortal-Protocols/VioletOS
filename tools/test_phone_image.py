@@ -24,6 +24,27 @@ IMAGE = bytes(range(256)) * 37 + b"boot image"
 SALT = bytes(range(32))
 
 
+class FogonaFirmwarePages(unittest.TestCase):
+    def test_repeated_pages_and_partial_tail(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fogona_firmware", ROOT / "targets/moto-g-play-2024/modem_firmware.py")
+        firmware = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(firmware)
+        page = bytes(range(256)) * 16
+        for data in (page, page * 3, page + bytes(4096) + page + b"tail"):
+            packed = firmware.pack_pages(data)
+            length, unique = struct.unpack_from("<II", packed)
+            count = (length + 4095) // 4096
+            indices = struct.unpack_from(f"<{count}H", packed, 8)
+            start = (8 + 2 * count + 7) & ~7
+            pool = packed[start:]
+            self.assertEqual(len(pool), 4096 * unique)
+            self.assertEqual(unique, len(set(indices)))
+            rebuilt = b"".join(pool[i * 4096:(i + 1) * 4096] for i in indices)
+            self.assertEqual(rebuilt[:length], data)
+            self.assertEqual(rebuilt[length:], bytes(-length % 4096))
+
+
 class Key:
     def __init__(self, directory, bits):
         self.pem = Path(directory) / f"rsa{bits}.pem"

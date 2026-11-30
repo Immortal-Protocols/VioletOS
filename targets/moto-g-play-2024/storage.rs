@@ -7,6 +7,13 @@ pub mod extent;
 mod layout;
 #[path = "ufs.rs"]
 mod ufs;
+#[path = "slot_health.rs"]
+mod slot_health;
+
+impl slot_health::Media for ufs::Host {
+    fn get(&mut self, s: u64) -> Result<Sector, ()> { self.sector(s) }
+    fn save(&mut self, s: u64, b: &Sector) -> Result<(), ()> { self.save_verified(s, b) }
+}
 
 use layout::{APP_FIRST, DATA_FIRST};
 
@@ -144,6 +151,10 @@ impl Disk {
     }
     pub fn adopt_userdata(&mut self) -> &'static [u8] {
         b"NO USERDATA"
+    }
+    pub fn mark_healthy_b(&mut self) -> Result<bool, ()> {
+        let stamp = unsafe { &*(0x0b004080 as *const [u8;40]) };
+        self.host.on_boot_lun(|host| slot_health::mark(host, host.capacity(), stamp))
     }
     pub fn slot_geometry(&self) -> Option<(u32, [u32; 2], u32)> {
         None

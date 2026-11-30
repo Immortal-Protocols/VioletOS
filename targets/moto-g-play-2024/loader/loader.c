@@ -514,6 +514,28 @@ static void fogona_probe_touch_spi(void) {
     logx("touch: gpio80_run ", mmio_r32(0x00550004ul));
 }
 
+#ifdef FOGONA_COMBINED_FIRMWARE
+/* APPS_PA is populated with initfs later. Wipe all temporary firmware first. */
+static void boot_paged_modem(void) {
+    const u64 bytes = modem_blob_end - modem_blob;
+    if (bytes < 8) return;
+    const u32 *header = (const u32 *)modem_blob;
+    const u64 size = header[0], unique = header[1], count = (size + 4095) / 4096;
+    const u64 page_offset = (8 + 2 * count + 7) & ~7ul;
+    if (!size || size > 0x4000000 || !unique || unique > count ||
+        page_offset + 4096 * unique != bytes) return;
+    const unsigned short *indices = (const unsigned short *)(modem_blob + 8);
+    const u8 *pages = modem_blob + page_offset;
+    for (u64 i = 0; i < count; ++i) if (indices[i] >= unique) return;
+    for (u64 i = 0; i < count; ++i) {
+        const u64 left = size - i * 4096;
+        fast_copy(APPS_PA + i * 4096, pages + 4096ul * indices[i], left < 4096 ? left : 4096);
+    }
+    fogona_modem_boot((const u8 *)APPS_PA, size, logx);
+    fast_zero(APPS_PA, size);
+}
+#endif
+
 void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     (void)entry_ticks;
     loader_base = img0;
@@ -528,6 +550,10 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     volatile struct FgWlanHandoff *wlan = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     wlan->ready = wlan->stage = wlan->detail = 0;
     wlan->last_event[0] = 0;
+#ifdef FOGONA_DAILY_AUDIO
+    *(volatile u32 *)(FG_WLAN_HANDOFF + 512) = 0;
+    wlan->audio_blocks = wlan->audio_frames = wlan->audio_errors = wlan->audio_peak = 0;
+#endif
 #endif
     fogona_probe_touch_spi();
     if (fdt >= img0 && fdt < img1) {
@@ -535,7 +561,11 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     } else {
 #ifdef FOGONA_WLAN_LOADER
         if (img0 == 0x40000000ul && fg_wlan_prepare((u8 *)fdt, logx))
+#ifdef FOGONA_COMBINED_FIRMWARE
+            boot_paged_modem();
+#else
             fogona_modem_boot(modem_blob, modem_blob_end - modem_blob, logx);
+#endif
         else
             log("wlan: loader preparation failed\n");
 #else
@@ -543,6 +573,21 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 #endif
     }
 
+#ifdef FOGONA_SPEAKER_GRAPH
+    extern u32 fogona_amp_word(u8 address, u8 reg);
+    for (u8 address = 0x34; address <= 0x35; ++address) {
+        logx("speaker: I2C address ", address);
+        logx("speaker: amplifier ID ", fogona_amp_word(address, 0));
+        logx("speaker: system status ", fogona_amp_word(address, 1));
+    }
+#endif
+#ifdef FOGONA_AUDIO_PAYLOAD
+    extern const u8 audio_blob[], audio_blob_end[];
+    extern void fogona_audio_boot(const u8 *, u64, void (*)(const char *, u64));
+    if (img0 == 0x40000000ul && img1 <= 0x4ab00000ul &&
+        !(fdt >= img0 && fdt < img1) && !(fdt >= 0x53800000ul && fdt < 0x55600000ul))
+        fogona_audio_boot(audio_blob, audio_blob_end - audio_blob, logx);
+#endif
     /* Clear live MDSS framebuffer (720x1600 BGRA8888) with a visible Violet boot banner. */
     volatile u32 *fb32 = (volatile u32 *)0x5c000000ul;
     for (u64 i = 0; i < 720ul * 1600ul; i++) {
@@ -553,8 +598,14 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 
     /* 1. Zero virtual device + catalog scratch region and install the developer VRK1. */
     fast_zero(SCRATCH_PA, SCRATCH_SIZE);
+#ifdef FOGONA_DAILY_AUDIO
+    /* Publish capability to Audio only if GLINK mapped the PCM pool this boot. */
+    *(volatile u32 *)0xc5204000ul = *(volatile u32 *)(FG_WLAN_HANDOFF + 512);
+#endif
     u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);
-    if (vrk_len <= 4096ul) fast_copy(ROOT_KEY_PA, vrk_blob, vrk_len);
+    extern const u8 fogona_image_stamp[];
+    fast_copy(ROOT_KEY_PA + 128, fogona_image_stamp, 40);
+    if (vrk_len <= 128ul) fast_copy(ROOT_KEY_PA, vrk_blob, vrk_len);
 
     /* 2. Copy /apps initfs.cpio to 0xd0000000. */
     u64 initfs_len = (u64)(initfs_cpio_end - initfs_cpio);

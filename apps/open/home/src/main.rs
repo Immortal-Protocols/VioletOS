@@ -261,7 +261,7 @@ mod preview {
     fn grid_order() {
         let apps = ui::apps("scorekeeper\tScorekeeper\nsettings\tSettings\nhome\tHome\nmusic\tMusic\nladybird\tLadybird\n");
         let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["ladybird", "settings", "scorekeeper"]);
+        assert_eq!(names, ["ladybird", "settings", "scorekeeper", "music"]);
         assert_eq!(apps[1].title, "Settings");
     }
 

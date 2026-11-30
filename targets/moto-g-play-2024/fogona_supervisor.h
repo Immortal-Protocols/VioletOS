@@ -74,15 +74,21 @@ static void fg_bar(unsigned slot, unsigned color) {
 
 static struct device_page fg_low_devices[] = {
     /* Touch hardware: TLMM GPIO 80 (IRQ) and QUPv3 SE0 SPI0 (4 pages). */
+    {POWER, 0x00506000u, 0x09010000u, 0},
+    {POWER, 0x00507000u, 0x09011000u, 0},
     {TOUCH, FG_PA_TLMM_GPIO80,        0x09003000u, 0},
     /* SPMI v5 observer, EE0. PON (SID 0, peripheral 8) is APID 0x8e. */
+    {POWER, 0x0141f000u, 0x09012000u, 0},
+    {POWER, 0x01479000u, 0x09013000u, 0},
     {POWER, 0x026e0000u,             0x09001000u, 0}, /* PON write channel */
     {POWER, 0x03e04000u,             0x09000000u, 0},
+    {POWER, 0x0440b000u,             0x09016000u, 0}, /* PS_HOLD */
     {STORAGE, 0x04804000u,           0x0a004000u, 0}, /* UFSHCI */
     {TOUCH, FG_PA_QUP_SPI0,           0x09008000u, 0},
     {TOUCH, FG_PA_QUP_SPI0 + 0x1000u, 0x09009000u, 0},
     {TOUCH, FG_PA_QUP_SPI0 + 0x2000u, 0x0900a000u, 0},
     {TOUCH, FG_PA_QUP_SPI0 + 0x3000u, 0x0900b000u, 0},
+    {POWER, 0x04a88000u, 0x09014000u, 0},
 };
 
 /* Virtual RAM-backed device pages (mirroring QEMU's devices[], mapped as Normal Cacheable
@@ -102,6 +108,9 @@ static struct device_page fg_ram_devices[] = {
     {AUDIO,   0xc520a000u, 0x09006000u, 0}, {AUDIO, 0xc520b000u, 0x09007000u, 0},
     {AUDIO,   0xc520c000u, 0x09008000u, 0},
     {AUDIO,   0xc520d000u, 0x09009000u, 0}, {AUDIO, 0xc520e000u, 0x0900a000u, 0},
+#ifdef FOGONA_DAILY_AUDIO
+    {AUDIO,   0xc5210000u, 0x09010000u, 0, 16},
+#endif
     {OPEN_RT, FG_PA_OPEN_LOG, 0x09000000u, 0},   /* Open Runtime log ring */
     {OPEN_RT, 0xc5230000u, 0x09400000u, 0, 16},
     {OPEN_RT, 0xc5240000u, 0x09410000u, 0, 16},
@@ -161,6 +170,8 @@ enum fg_usb_phase {
   FG_USB_RUNNING, FG_USB_POWER, FG_USB_CLOCKS, FG_USB_PHY,
 };
 static unsigned fg_reset_error;
+static volatile unsigned fg_mark_attempts, fg_mark_result;
+static volatile const unsigned *fg_power_sample;
 static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
 
 static inline unsigned fg_rd32(unsigned long a) {
@@ -282,6 +293,9 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
       p = fg_append_kv(dst, p, cap, "prev_usb_cmd_error ", fg_previous.usb_cmd_error);
     }
   }
+  p = fg_append_kv(dst, p, cap, "mark_attempts ", fg_mark_attempts);
+  p = fg_append_kv(dst, p, cap, "mark_result ", fg_mark_result);
+  if (fg_power_sample) p = fg_append_kv(dst, p, cap, "battery_sample ", *fg_power_sample);
   p = fg_append_kv(dst, p, cap, "reboot_error ", fg_reset_error);
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
@@ -315,6 +329,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "modem_state  ", fg_wlan_status->modem_state);
     p = fg_append_kv(dst, p, cap, "modem_changes ", fg_wlan_status->modem_changes);
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
+#ifdef FOGONA_DAILY_AUDIO
+    p = fg_append_kv(dst, p, cap, "audio_blocks ", fg_wlan_status->audio_blocks);
+    p = fg_append_kv(dst, p, cap, "audio_frames ", fg_wlan_status->audio_frames);
+    p = fg_append_kv(dst, p, cap, "audio_peak   ", fg_wlan_status->audio_peak);
+    p = fg_append_kv(dst, p, cap, "audio_errors ", fg_wlan_status->audio_errors);
+#endif
     p = fg_append_kv(dst, p, cap, "wifi_stage   ", fg_wlan_status->stage);
     p = fg_append_kv(dst, p, cap, "wifi_detail  ", fg_wlan_status->detail);
     p = fg_append_str(dst, p, cap, "wifi_event    ");
@@ -807,10 +827,12 @@ static void fogona_wire_devices(void) {
     if (fg_low_devices[i].pa == 0x04804000u)
       fg_radio_window(FG_WLAN_RPM, 0x7000u, seL4_AllRights);
 #endif
-    if (fg_low_devices[i].pa == 0x026e0000u) {
+    if (fg_low_devices[i].pa == 0x0141f000u) {
       device(0, 0x0141a000u, FG_VA_USB_GCC, 12);
       device(0, 0x0141c000u, FG_VA_PHY_RESET, 12);
       device(0, 0x0141d000u, FG_VA_PHY_BUS, 12);
+    }
+    if (fg_low_devices[i].pa == 0x026e0000u) {
       device(0, 0x0149f000u, FG_VA_PHY_REF, 12);
       device(0, 0x01613000u, FG_VA_USB_PHY, 12);
     }
@@ -900,7 +922,7 @@ static void fogona_wire_devices(void) {
 static void fogona_map_devices(void) {
   /* seL4 checks a nonzero SMC badge against the requested function ID. */
   check(seL4_CNode_Mint(procs[POWER].task.caps, 14, CAP_BITS, seL4_CapInitThreadCNode,
-                        seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0x84000008u));
+                        seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0xc2000902u));
   fg_wire_stage = 4;
   fg_bar(3, 0xff38df82u);
 #ifndef FOGONA_WLAN_LOADER
@@ -946,6 +968,15 @@ static void fogona_map_devices(void) {
     seL4_CapRights_t rights = d.pa == FG_PA_ROOT_KEY ? seL4_CanRead : seL4_AllRights;
     seL4_ARM_VMAttributes attrs = d.id == STORAGE && (d.pa == 0xc5008000u || d.pa == 0xc5009000u)
                                    ? seL4_ARM_ExecuteNever : ram_attrs;
+#ifdef FOGONA_DAILY_AUDIO
+    if (d.id == AUDIO && d.pa == 0xc5210000u) attrs = seL4_ARM_ExecuteNever;
+    if (d.id == AUDIO && d.pa == 0xc5204000u) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, 0x0b100000u, seL4_AllRights, ram_attrs));
+    }
+#endif
     for (unsigned k = 0; k < d.pieces; k++) {
       check(seL4_ARM_Page_Unmap(d.frame + k));
       check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),
@@ -989,6 +1020,11 @@ static void fogona_map_devices(void) {
 }
 
 static void fogona_open_memory(struct task *t) {
+  /* Power publishes its most recent gauge reading for USB diagnostics. */
+  seL4_CPtr gauge = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(gauge, &procs[POWER].task, 0x09015000u, seL4_AllRights);
+  map_shared(gauge, &bootstrap, 0x0e00c000u, seL4_CanRead);
+  fg_power_sample = (volatile const unsigned *)0x0e00c000u;
   /* Export only the numeric USB startup phase to Open Runtime. */
   seL4_CPtr usb_status = create(ram, seL4_ARM_SmallPageObject);
   map_shared(usb_status, &bootstrap, 0x0e007000u, seL4_AllRights);
