@@ -230,3 +230,25 @@ fn the_phone_locks_itself_when_left_alone() {
     assert!(w.locked());
     assert_eq!(w.logged("trusted ui: idle"), 1);
 }
+
+#[test]
+fn adding_python_apps_requires_the_system_prompt_and_forgets_the_grant_on_replacement() {
+    use crate::open::{sysui, trusted_ui};
+    let mut w = phone();
+    w.install("store", "caps: net");
+    let store = w.open_app("store");
+    let pid = w.app(store).pid();
+    let cap = sysui::Cap(sysui::CAP_INSTALL_PYTHON);
+    let ask = || trusted_ui::with(|s| s.consent.request(pid, "store", cap, s.front == pid, false));
+    assert_eq!(ask(), sysui::Decision::Prompt);
+    w.settle();
+    assert_eq!(w.mode(), Mode::Prompt);
+    assert!(band_is_system(&w));
+    w.answer_prompt(true);
+    assert_eq!(ask(), sysui::Decision::Allow);
+    trusted_ui::forget_consent("store");
+    assert_eq!(ask(), sysui::Decision::Prompt);
+    w.settle();
+    w.answer_prompt(false);
+    assert_eq!(ask(), sysui::Decision::Deny);
+}

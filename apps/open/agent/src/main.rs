@@ -583,6 +583,13 @@ impl Agent {
                 }
                 let _ = self.speech.send(voice::Speech::Control(kind, gain));
             }
+            "store_python_result" => {
+                let _ = std::fs::remove_file("/tmp/.store-python");
+                let text = if v["ok"] == true {
+                    if v["restart"] == true { "Restart to use Python apps" } else { "Python apps are ready" }
+                } else { "Python setup failed. Retry Get in the store." };
+                violet::sys(&format!("notify {text}"));
+            }
             "install" => self.begin_install(&v),
             // The installed apps and the room left, for the Mac to list or free space.
             "apps" => {
@@ -1110,6 +1117,8 @@ fn main() {
         since: Instant::now(),
     };
     a.connect();
+    let mut last_store_check = Instant::now();
+    let mut requested_python = None;
     let mut c = screen.canvas();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     loop {
@@ -1198,6 +1207,23 @@ fn main() {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
+        }
+        // A store download on a phone without Python asks the paired Mac once.
+        // Keep the request across disconnects until a reply or a working interpreter.
+        if a.session.is_none() {
+            requested_python = None;
+        } else if last_store_check.elapsed() >= Duration::from_secs(2) {
+            last_store_check = Instant::now();
+            if std::path::Path::new("/tmp/.store-python").exists() {
+                if has_python() {
+                    let _ = std::fs::remove_file("/tmp/.store-python");
+                } else if requested_python.is_none_or(|at: Instant| at.elapsed() > Duration::from_secs(660)) {
+                    a.send_json(json!({"t": "ensure_python"}));
+                    requested_python = Some(Instant::now());
+                }
+            } else {
+                requested_python = None;
+            }
         }
         a.poll_shield();
         if a.session.is_none() {

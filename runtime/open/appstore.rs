@@ -505,6 +505,14 @@ impl Store {
     /// files come only after a restart: the heap could not hold it unpacked
     /// next to the package it replaces, whose files stay until then.
     pub fn install(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, time: u32) -> Result<(usize, bool), &'static str> {
+        self.check_target(fs, name)?;
+        // Taken from the staged file, not copied: a package is megabytes, and
+        // unpacking it needs most of the heap that is left (the agent removes the file).
+        let data = fs.writable(STAGED, false, false, time).map(core::mem::take).ok_or("no staged program")?;
+        self.commit_program(fs, m, name, title, time, data)
+    }
+
+    fn check_target(&self, fs: &Fs, name: &str) -> Result<(), &'static str> {
         if self.sectors == 0 {
             return Err("no app storage");
         }
@@ -517,9 +525,44 @@ impl Store {
         if !replacing_bundle && fs.stat(&path).is_some_and(|stat| stat.mode & super::fs::S_IFMT != super::fs::S_IFREG) {
             return Err("app path is not a file");
         }
-        // Taken from the staged file, not copied: a package is megabytes, and
-        // unpacking it needs most of the heap that is left (the agent removes the file).
-        let data = fs.writable(STAGED, false, false, time).map(core::mem::take).ok_or("no staged program")?;
+        Ok(())
+    }
+
+    /// Store downloads can add scripts only. They cannot replace a program, unpack a
+    /// runtime package or touch a transfer in progress in the Agent's staging file.
+    pub fn add_python(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, digest: &str, time: u32) -> Result<(), &'static str> {
+        self.check_target(fs, name)?;
+        if !name.starts_with("py") || name.len() != NEW_NAME || !name[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("bad store app id");
+        }
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("bad download digest");
+        }
+        let path = alloc::format!("/tmp/get-{digest}");
+        let data = fs.contents(&path).ok_or("download missing")?;
+        if data.len() > 256 * 1024 || !super::policy::envelope(data).1.starts_with(b"#!/bin/python3\n") {
+            return Err("not a supported Python script");
+        }
+        let hash = super::sha256(data);
+        if !hash.iter().zip(digest.as_bytes().chunks_exact(2)).all(|(b, pair)| {
+            u8::from_str_radix(core::str::from_utf8(pair).unwrap_or(""), 16) == Ok(*b)
+        }) {
+            return Err("download changed");
+        }
+        if let Some(entry) = self.entries.iter().find(|e| e.name == name) {
+            return if entry.hash == hash && !entry.package { Ok(()) } else { Err("remove existing version first") };
+        }
+        if fs.stat(&alloc::format!("/apps/{name}")).is_some() {
+            return Err("name already in use");
+        }
+        let owned = data.to_vec();
+        self.commit_program(fs, m, name, title, time, owned).map(|_| ())
+    }
+
+    fn commit_program(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, time: u32, data: Vec<u8>) -> Result<(usize, bool), &'static str> {
+        let path = alloc::format!("/apps/{name}");
+        let existing = self.entries.iter().position(|e| e.name == name);
+        let replacing_bundle = existing.is_some_and(|i| self.entries[i].bundle);
         let bundle = super::bundle::is_bundle(&data);
         let max_size = if bundle { super::bundle::MAX_BUNDLE as usize } else { MAX_PROGRAM };
         if data.is_empty() || data.len() > max_size {

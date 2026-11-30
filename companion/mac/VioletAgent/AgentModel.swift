@@ -800,6 +800,14 @@ final class AgentModel: ObservableObject {
                 saved.phones = [p]
                 Store.save(saved)
             }
+        case "ensure_python":
+            let peer = phone?.key
+            let reply: (Bool, String) -> Void = { [weak self] ok, result in
+                guard let self, let peer, self.phone?.key == peer else { return }
+                self.link.send(["t": "store_python_result", "ok": ok, "restart": result == "after-restart"])
+            }
+            if pythonAfterRestart { reply(true, "after-restart") }
+            else { installPython(reply) }
         case "locomo_control":
             guard let app = locomoApp, let peer = phone?.key,
                   let action = o["control"] as? String, ["stop", "disarm"].contains(action) else { return }
@@ -1047,8 +1055,19 @@ final class AgentModel: ObservableObject {
         return sent == sha256(data).hex
     }
 
-    /// Python for the phone (tools/build_python_package.py), installed as the "python" package.
-    private func installPython(_ done: @escaping (Bool, String) -> Void) {
+    private var pythonWaiters: [(Bool, String) -> Void] = []
+
+    /// Both a store download and an Agent build may need the same Python package.
+    private func installPython(_ completion: @escaping (Bool, String) -> Void) {
+        pythonWaiters.append(completion)
+        guard pythonWaiters.count == 1 else { return }
+        let peer = phone?.key
+        let done: (Bool, String) -> Void = { [weak self] ok, result in
+            guard let self else { return }
+            let waiters = self.pythonWaiters
+            self.pythonWaiters.removeAll()
+            for waiter in waiters { waiter(ok && self.phone?.key == peer, result) }
+        }
         let package = pythonPackage
         log(phonePython == true ? "the phone's Python is not this Mac's package (another architecture or build): installing it again"
                                 : "the phone has no Python yet: installing it first")
@@ -1058,11 +1077,17 @@ final class AgentModel: ObservableObject {
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
                 p.arguments = [self.repo.appendingPathComponent("tools/build_python_package.py").path, package.path]
                 p.standardOutput = FileHandle.nullDevice
-                try? p.run()
-                p.waitUntilExit()
+                do {
+                    try p.run()
+                    p.waitUntilExit()
+                } catch {
+                    DispatchQueue.main.async { done(false, "could not start the Python package builder") }
+                    return
+                }
             }
             let data = try? Data(contentsOf: package)
             DispatchQueue.main.async {
+                guard let peer, self.phone?.key == peer else { return done(false, "phone changed") }
                 guard let data, !data.isEmpty else { return done(false, "the Python package is missing on the Mac (tools/build_python_package.py)") }
                 let started = Date()
                 self.send(name: "python", title: "Python", data: data, timeout: 600) { ok, error in

@@ -1388,6 +1388,41 @@ impl Runtime {
                     Err(e) => alloc::format!("error {}\n", e),
                 }
             }
+            Some("get-python") => {
+                let (Some(name), Some(digest)) = (words.next(), words.next()) else {
+                    return String::from("error missing download details\n");
+                };
+                let title = words.collect::<Vec<_>>().join(" ");
+                if title.is_empty() || title.chars().any(char::is_control) || self.book.reserved(name) {
+                    return String::from("error invalid app details\n");
+                }
+                let Some(app) = self.apps[i].as_ref() else { return String::from("error no caller\n") };
+                if self.profile(i).origin != super::policy::Origin::Installed {
+                    return String::from("error install the store first\n");
+                }
+                match super::trusted_ui::python_installer(app.pid, &app.owner) {
+                    super::sysui::Decision::Prompt => return String::from("pending\n"),
+                    super::sysui::Decision::Deny => return String::from("error permission denied\n"),
+                    super::sysui::Decision::Allow => {}
+                }
+                let now = (self.clock(0) / 1_000_000_000) as u32;
+                let _lowered = sys::Lowered::new();
+                match self.store.add_python(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now) {
+                    Ok(()) => {
+                        self.shell.dirty = true;
+                        let class = if cfg!(target_pointer_width = "64") { 2 } else { 1 };
+                        if self.fs.contents("/bin/python3").is_some_and(|p| p.starts_with(&[0x7f, b'E', b'L', b'F', class])) {
+                            return String::from("ok\n");
+                        }
+                        // Only the image Agent can consume this fixed request. The Mac
+                        // supplies its own runtime package for the phone architecture.
+                        let _ = self.fs.writable("/tmp/.store-python", true, true, now);
+                        let paired = self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true);
+                        String::from(if paired { "queued-python\n" } else { "needs-python\n" })
+                    }
+                    Err(e) => alloc::format!("error {e}\n"),
+                }
+            }
             Some("installed") => self.store.list(),
             // Full-system updates into the inactive boot slot (update.rs), for Settings and the agent.
             Some("update") => {

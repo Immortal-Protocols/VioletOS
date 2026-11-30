@@ -475,3 +475,31 @@ fn a_sealed_ro_app_bundle_mounts_demand_reads_coexists_and_catches_tampering() {
     assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "browser", "Browser", raw.len() as u32, &[], 0), Ok(true));
     assert_eq!(w.rt.fs.resolve_app_entry("/apps/browser"), Some("/apps/browser/bin/browser"));
 }
+
+#[test]
+fn store_python_download_preserves_agent_staging_and_survives_restart() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let name = "py0123456789";
+    let source = b"#!/bin/python3\nprint(123)\n";
+    let hash = crate::open::sha256(source).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let path = format!("/tmp/get-{hash}");
+    let fs = &mut w.rt.fs;
+    *fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = b"agent transfer".to_vec();
+    *fs.writable(&path, true, true, 0).unwrap() = b"#!/bin/python3\nchanged".to_vec();
+    assert_eq!(store.add_python(fs, &mut Io, name, "Tally", &hash, 0), Err("download changed"));
+    *fs.writable(&path, true, true, 0).unwrap() = source.to_vec();
+    for _ in 0..2 {
+        store.add_python(fs, &mut Io, name, "Tally", &hash, 0).unwrap();
+    }
+    assert_eq!(fs.contents(crate::open::policy::STAGED), Some(b"agent transfer".as_slice()));
+    assert_eq!(store.entries.len(), 1);
+    let other = b"#!/bin/python3\nprint(456)\n";
+    let other_sum = crate::open::sha256(other).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    *fs.writable(&format!("/tmp/get-{other_sum}"), true, true, 0).unwrap() = other.to_vec();
+    assert_eq!(store.add_python(fs, &mut Io, name, "Tally", &other_sum, 0), Err("remove existing version first"));
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 2);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(app(&w, name).as_deref(), Some(source.as_slice()));
+}
