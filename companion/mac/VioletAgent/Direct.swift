@@ -171,6 +171,13 @@ final class DirectPath {
     private var heard = Date()
     private var pinged = Date()
     private var closed = false
+    /// What punching saw, for the log when it fails: probes heard by source, and
+    /// sends the system refused (first error for each address).
+    private var heardFrom: [String: Int] = [:]
+    private var refused: [String: String] = [:]
+    /// How long to punch. The phone starts only once our candidates reach it
+    /// over the relay (seconds through a Chariot), and stops when we give up.
+    static let punchFor: TimeInterval = 20
 
     /// Open a socket for the phone's key and candidates; `gathered` follows
     /// with ours (to send back), and probing starts at once.
@@ -191,7 +198,7 @@ final class DirectPath {
         r.resume()
         reader = r
         for s in stun { sendStun(s) }
-        punchUntil = Date().addingTimeInterval(12)
+        punchUntil = Date().addingTimeInterval(Self.punchFor)
         ticker = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { [weak self] _ in self?.tick() }
         // Report candidates once the STUN servers had time to answer.
         DispatchQueue.main.asyncAfter(deadline: .now() + (stun.isEmpty ? 0 : 1.2)) { [weak self] in self?.finishGathering() }
@@ -271,7 +278,14 @@ final class DirectPath {
     private func send(_ d: Data, to a: sockaddr_in) {
         var to = a
         _ = d.withUnsafeBytes { buf in
-            withUnsafePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, buf.baseAddress, d.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+            withUnsafePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                let n = sendto(fd, buf.baseAddress, d.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                if n < 0, path == nil {
+                    let who = describe(a)
+                    if refused[who] == nil { refused[who] = String(cString: strerror(errno)) }
+                }
+                return n
+            } }
         }
     }
 
@@ -292,6 +306,7 @@ final class DirectPath {
             heard = Date()
             switch p.kind {
             case DirectWire.probe:
+                if path == nil { heardFrom[describe(from), default: 0] += 1 }
                 send(DirectWire.packet(transport.key, DirectWire.probeAck, seq: p.seq, ack: 0), to: from)
             case DirectWire.probeAck:
                 guard path == nil, let sent = probes.first(where: { $0.0 == p.seq })?.1 else { continue }
@@ -326,7 +341,12 @@ final class DirectPath {
             }
             if now.timeIntervalSince(heard) > 8 { fail("nothing from the phone for 8 s") }
         } else if let until = punchUntil {
-            if now > until { return fail("no answer to the probes (a firewall or a strict NAT)") }
+            if now > until {
+                var why = "no answer to the probes (a firewall or a strict NAT)"
+                why += heardFrom.isEmpty ? "; no probe from the phone arrived" : "; probes from the phone arrived from " + heardFrom.map { "\($0.key) ×\($0.value)" }.joined(separator: ", ") + " but none of ours was answered"
+                if !refused.isEmpty { why += "; sends refused: " + refused.map { "\($0.key) (\($0.value))" }.joined(separator: ", ") }
+                return fail(why)
+            }
             if now.timeIntervalSince(probed) > 0.2 && !peers.isEmpty {
                 probed = now
                 let n = UInt32.random(in: 0...UInt32.max)

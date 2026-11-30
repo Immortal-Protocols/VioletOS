@@ -1093,9 +1093,10 @@ impl Runtime {
 
     fn socket_name(&mut self, i: usize, fd: i32, ptr: Va, len_ptr: Va, peer: bool) -> Outcome {
         let Some(f) = self.socket_file(i, fd) else { return Done(EBADF) };
-        let (bound, v6) = match &f.borrow().kind {
-            Kind::Tcp { local, v6, .. } | Kind::Udp { local, v6, .. } => (*local, *v6),
-            _ => ((0, 0), false),
+        let (bound, v6, udp_slot) = match &f.borrow().kind {
+            Kind::Tcp { local, v6, .. } => (*local, *v6, None),
+            Kind::Udp { local, v6, slot, .. } => (*local, *v6, *slot),
+            _ => ((0, 0), false, None),
         };
         let addr = if peer {
             match self.peer_of(i, fd) {
@@ -1103,7 +1104,7 @@ impl Runtime {
                 _ => return Done(ENOTCONN),
             }
         } else if bound.1 != 0 {
-            bound
+            sockaddr::udp_name(bound, udp_slot.map(|s| self.net.local(s)))
         } else {
             match self.udp_local(i, fd) {
                 Some(a) => a,

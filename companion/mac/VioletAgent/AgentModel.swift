@@ -85,6 +85,13 @@ final class AgentModel: ObservableObject {
     let workspace: URL
     // Installs and the request they answer, for timing.
     private var requestAt: Date?
+    /// Each reply's full text as Rose streams it (rose_partial), by reply id. Her
+    /// rose_turn carries only what the phone reported playing, which a late or
+    /// lost play report over the relay cuts short or empties.
+    private var replyText: [String: String] = [:]
+    /// The phone takes Rose's speech as µ-law (record 0x24, half the bytes of
+    /// 0x21's s16le), which matters through a relay: "speech_mulaw" in its hello.
+    private var phoneMulaw = false
     private var request = ""
     private var installs: [String: (Date, ([String: Any]) -> Void)] = [:]
     /// Answers the phone owes: its list of apps, and removals by name.
@@ -278,12 +285,17 @@ final class AgentModel: ObservableObject {
                 timing = ["request": t, "at": ISO8601DateFormatter().string(from: Date())]
             }
         case "rose_partial":
-            link.send(["t": "transcript", "who": "agent", "text": m["text"] as? String ?? "", "final": false])
-        case "rose_turn":
             let t = m["text"] as? String ?? ""
-            lines.append(Line(user: false, text: t))
+            replyText["\(m["id"] ?? "")"] = t
+            link.send(["t": "transcript", "who": "agent", "text": t, "final": false])
+        case "rose_turn":
+            let heardText = (m["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let full = (replyText.removeValue(forKey: "\(m["id"] ?? "")") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let interrupted = m["interrupted"] as? Bool ?? false
+            let t = Self.shownReply(heard: heardText, full: full)
+            if !t.isEmpty { lines.append(Line(user: false, text: t)) }
             link.send(["t": "transcript", "who": "agent", "text": t, "final": true])
-            log("agent: \(t)\((m["interrupted"] as? Bool ?? false) ? " (interrupted)" : "")")
+            log("agent: \(t)\(interrupted ? " (interrupted; heard: \"\(heardText)\")" : "")")
         case "task":
             if let t = m["task"] as? [String: Any], let id = t["id"] as? Int {
                 let status = t["status"] as? String ?? ""
@@ -571,6 +583,7 @@ final class AgentModel: ObservableObject {
                 for (name, (_, done)) in installs { log("install of \(name) cut off"); done(["ok": false, "error": "the phone went offline during the transfer"]) }
                 installs.removeAll()
                 phonePython = nil
+                phoneMulaw = false
             }
             rose.phone(online: up)
             if up {
@@ -789,6 +802,7 @@ final class AgentModel: ObservableObject {
         switch o["t"] as? String {
         case "hello":
             phoneChecksPython = o["python_arch"] as? Bool == true
+            if let m = o["speech_mulaw"] as? Bool { phoneMulaw = m }
             if let py = o["python"] as? Bool {
                 phonePython = py
                 if py { pythonAfterRestart = false }
@@ -918,11 +932,41 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    /// What the window and the phone show for a finished reply: the whole reply
+    /// Rose wrote, unless what she reports heard is longer (a spoken message
+    /// that never streamed, such as a failure).
+    static func shownReply(heard: String, full: String) -> String {
+        full.count > heard.count ? full : heard
+    }
+
+    /// G.711 µ-law of s16le samples (as the phone's voice.rs `mulaw`).
+    static func mulaw(_ pcm: Data) -> Data {
+        var out = Data(count: pcm.count / 2)
+        pcm.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+            out.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                for i in 0..<(pcm.count / 2) {
+                    let v = Int32(Int16(littleEndian: src.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)))
+                    let sign: Int32 = v < 0 ? 0x80 : 0
+                    let mag = UInt32(min(abs(v), 32635) + 0x84)
+                    let exp = UInt32(max(0, min(7, 31 - mag.leadingZeroBitCount - 7)))
+                    let mant = (mag >> (exp + 3)) & 0x0f
+                    dst[i] = ~UInt8(truncatingIfNeeded: sign | Int32(exp << 4) | Int32(mant))
+                }
+            }
+        }
+        return out
+    }
+
     private func sendSpeech(_ id: UInt32, _ pcm: Data) {
         var body = Data()
         withUnsafeBytes(of: id.littleEndian) { body.append(contentsOf: $0) }
-        body.append(pcm)
-        link.send(kind: 0x21, body)
+        if phoneMulaw {
+            body.append(Self.mulaw(pcm))
+            link.send(kind: 0x24, body)
+        } else {
+            body.append(pcm)
+            link.send(kind: 0x21, body)
+        }
     }
 
     /// Rose's state, shown on the phone: listening, thinking, speaking, or building while she listens.

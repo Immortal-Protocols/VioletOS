@@ -367,8 +367,11 @@ fn poll_frames(data: &[u8]) -> Vec<(u8, Vec<u8>)> {
     out
 }
 
+/// How long an upload waits for more messages to send with the first.
+const BATCH: Duration = Duration::from_millis(20);
+
 /// The relay over plain HTTP, for proxies that refuse WebSockets (a Chariot's):
-/// messages go up in POSTs, batched for 200 ms, and come down in GETs the relay
+/// messages go up in POSTs, one at a time with what queued meanwhile, and come down in GETs the relay
 /// holds for up to 8 seconds, on a thread of their own.
 fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<u8>>) -> io::Result<()> {
     let id = crate::secure::hex(&crate::secure::random::<8>());
@@ -443,8 +446,12 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
             b.extend_from_slice(m);
         };
         add(&mut batch, &first);
-        // Five requests a second at most: each costs headers and a proxy's attention.
-        let until = Instant::now() + Duration::from_millis(200);
+        // Everything queued while the last POST was out, and what follows within
+        // 20 ms (a play report after a microphone chunk). No longer: a Chariot
+        // already costs about a second a request, and one POST is out at a time,
+        // so requests batch themselves; waiting 200 ms more only delayed every
+        // play report and the start of every turn.
+        let until = Instant::now() + BATCH;
         while batch.len() < 256 << 10 {
             match outgoing.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(m) => add(&mut batch, &m),
