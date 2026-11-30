@@ -543,6 +543,13 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 #endif
     }
 
+#ifdef FOGONA_AUDIO_PAYLOAD
+    extern const u8 audio_blob[], audio_blob_end[];
+    extern void fogona_audio_boot(const u8 *, u64, void (*)(const char *, u64));
+    if (img0 == 0x40000000ul && img1 <= 0x4ab00000ul &&
+        !(fdt >= img0 && fdt < img1) && !(fdt >= 0x53800000ul && fdt < 0x55600000ul))
+        fogona_audio_boot(audio_blob, audio_blob_end - audio_blob, logx);
+#endif
     /* Clear live MDSS framebuffer (720x1600 BGRA8888) with a visible Violet boot banner. */
     volatile u32 *fb32 = (volatile u32 *)0x5c000000ul;
     for (u64 i = 0; i < 720ul * 1600ul; i++) {
@@ -554,7 +561,9 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     /* 1. Zero virtual device + catalog scratch region and install the developer VRK1. */
     fast_zero(SCRATCH_PA, SCRATCH_SIZE);
     u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);
-    if (vrk_len <= 4096ul) fast_copy(ROOT_KEY_PA, vrk_blob, vrk_len);
+    extern const u8 fogona_image_stamp[];
+    fast_copy(ROOT_KEY_PA + 128, fogona_image_stamp, 40);
+    if (vrk_len <= 128ul) fast_copy(ROOT_KEY_PA, vrk_blob, vrk_len);
 
     /* 2. Copy /apps initfs.cpio to 0xd0000000. */
     u64 initfs_len = (u64)(initfs_cpio_end - initfs_cpio);

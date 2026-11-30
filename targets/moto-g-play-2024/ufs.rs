@@ -36,6 +36,7 @@ fn counter() -> u64 {
 }
 
 pub struct Host {
+    lun: u8,
     usable: bool,
     cached: Option<u32>,
     capacity: u32,
@@ -60,6 +61,7 @@ impl Host {
         barrier();
         write(HCI + 0x60, 1);
         let mut host = Self {
+            lun: 4,
             usable: true,
             cached: None,
             capacity: 0,
@@ -69,18 +71,43 @@ impl Host {
         inquiry[4] = 36;
         host.command(&inquiry, 36, false)
             .map_err(|_| b"UFS INQUIRY" as &[u8])?;
+        host.capacity = host.read_capacity().map_err(|_| b"UFS CAPACITY" as &[u8])?;
+        Ok(host)
+    }
+
+    fn read_capacity(&mut self) -> Result<u32, ()> {
         let mut cdb = [0u8; 16];
         cdb[0] = 0x25; // READ CAPACITY(10)
-        host.command(&cdb, 8, false)
-            .map_err(|_| b"UFS CAPACITY" as &[u8])?;
+        self.command(&cdb, 8, false)?;
         if read(BUF + 4).swap_bytes() != BLOCK as u32 {
-            return Err(b"UFS BLOCK SIZE");
+            return Err(());
         }
-        host.capacity = read(BUF)
+        read(BUF)
             .swap_bytes()
             .checked_add(1)
-            .ok_or(b"UFS SIZE" as &[u8])?;
-        Ok(host)
+            .ok_or(())
+    }
+
+    pub fn on_boot_lun<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T, ()>) -> Result<T, ()> {
+        let capacity = self.capacity;
+        self.cached = None;
+        self.lun = 5;
+        let result = self.read_capacity().and_then(|n| {
+            self.capacity = n;
+            operation(self)
+        });
+        self.lun = 4;
+        self.capacity = capacity;
+        self.cached = None;
+        result
+    }
+
+    pub fn save_verified(&mut self, index: u64, sector: &Sector) -> Result<(), ()> {
+        self.put_sector(index, sector)?;
+        self.flush()?;
+        self.cached = None;
+        if self.sector(index)? != *sector { return Err(()); }
+        Ok(())
     }
 
     pub fn capacity(&self) -> u32 {
@@ -115,7 +142,7 @@ impl Host {
         unsafe {
             req.write_volatile(1); // COMMAND UPIU
             req.add(1).write_volatile(flags);
-            req.add(2).write_volatile(4); // stock /dev/block/sde, contains super
+            req.add(2).write_volatile(self.lun);
             for (i, byte) in cdb.iter().enumerate() {
                 req.add(16 + i).write_volatile(*byte);
             }

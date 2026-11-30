@@ -60,18 +60,33 @@ pub fn command(value: u32) -> Message {
             extern "C" {
                 fn fogona_power_off();
             }
-            unsafe { fogona_power_off() };
-            Message::error(OFFLINE) // A successful PSCI SYSTEM_OFF never returns.
+            restart::shutdown(pon_read, pon_write, || {
+                let frequency: u64;
+                let start: u64;
+                unsafe {
+                    core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency);
+                    core::arch::asm!("mrs {}, cntvct_el0", out(reg) start);
+                }
+                loop {
+                    let now: u64;
+                    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) now) };
+                    if now.wrapping_sub(start) >= frequency.div_ceil(10_000) { break; }
+                }
+            }, || unsafe { fogona_power_off() });
+            Message::error(OFFLINE) // A successful power-off never returns.
         }
         _ => Message::error(INVALID),
     }
 }
 
+#[path = "gauge.rs"]
+mod gauge;
+
 pub fn battery_percent() -> i32 {
-    -1
+    gauge::sample().map_or(-1, |(soc, _)| i32::from(soc))
 }
 pub fn read() -> Message {
-    Message::error(OFFLINE)
+    gauge::sample().map_or_else(|| Message::error(OFFLINE), |(soc, mv)| Message::result(soc.into()).with_arg(mv.into()))
 }
 pub fn radio_rails(_: bool) -> Message {
     Message::error(OFFLINE)

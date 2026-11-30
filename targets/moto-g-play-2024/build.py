@@ -185,7 +185,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -380,6 +380,15 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
                 blob.write_bytes(content)
                 modem_inc += (f'.balign 16\n.global {symbol},{symbol}_end\n'
                               f'{symbol}: .incbin "{blob}"\n{symbol}_end:\n')
+    audio_inc = ""
+    if audio_firmware is not None:
+        if wlan_firmware is not None:
+            raise ValueError("trial the audio DSP alone so the image fits below the stock FDT")
+        modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
+        audio_blob = out / "adsp.bin"
+        modem.pack(audio_firmware, audio_blob, audio=True)
+        audio_inc = ('.balign 16\n.global audio_blob,audio_blob_end\n'
+                     f'audio_blob: .incbin "{audio_blob}"\naudio_blob_end:\n')
     (out / "loader-payload.S").write_text(
         '.section .payload,"a"\n'
         '.balign 16\n.global kernel_elf,kernel_elf_end\n'
@@ -393,7 +402,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
         '.balign 16\n.global touch_fw_blob,touch_fw_blob_end\n'
         f'{touch_fw_inc}'
         '.balign 16\n.global modem_blob,modem_blob_end\n'
-        f'{modem_inc}'
+        f'{modem_inc}{audio_inc}'
     )
     loader_flags = [
         cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
@@ -403,6 +412,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
     ]
     if wlan_firmware is not None:
         loader_flags += ["-DFOGONA_WLAN_LOADER", "-I", wlan]
+    if audio_firmware is not None:
+        loader_flags += ["-DFOGONA_AUDIO_PAYLOAD"]
     run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
     run(loader_flags + ["-c", HERE / "loader/loader.c", "-o", "loader-main.o"])
     loader_objects = ["loader-modem.o", "loader-modem-smem.o"]
@@ -414,10 +425,13 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
     else:
         run(loader_flags + ["-c", HERE / "loader/modem.c", "-o", "loader-modem.o"])
         run(loader_flags + ["-c", HERE / "loader/modem_smem.c", "-o", "loader-modem-smem.o"])
+    if audio_firmware is not None:
+        run(loader_flags + ["-DFOGONA_AUDIO_DSP", "-c", HERE / "loader/modem.c", "-o", "loader-adsp.o"])
+        loader_objects.append("loader-adsp.o")
     run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
     run([
         ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
-        *(["--defsym=fogona_loader_base=0x40000000"] if wlan_firmware is not None else []),
+        *(["--defsym=fogona_loader_base=0x40000000"] if wlan_firmware is not None or audio_firmware is not None else []),
         "loader-head.o", "loader-main.o", *loader_objects, "loader-payload.o", "-o", "loader.elf",
     ])
     run([objcopy, "-O", "binary", "loader.elf", "Image"])
@@ -425,6 +439,9 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
     if image_bytes[0x38:0x3c] != b"ARM\x64":
         sys.exit("fogona loader Image missing ARM64 magic")
     boot_img = out / "boot.img"
+    if image_bytes[64:104] != b"FGIMAGE1" + bytes(32):
+        raise ValueError("missing loader build stamp")
+    image_bytes = image_bytes[:72] + hashlib.sha256(image_bytes).digest() + image_bytes[104:]
     pack_boot_v4(image_bytes, boot_img)
     print(f"fogona: built {boot_img} ({len(boot_img.read_bytes()):,} bytes, timeout={timeout_sec}s)")
     return boot_img
@@ -438,8 +455,9 @@ def main():
     p.add_argument("--skip-initfs", action="store_true",
                    help="Reuse existing build/sel4/fogona/initfs.cpio if present")
     p.add_argument("--wlan-firmware", type=Path, help="Experimental PAS boot using the extracted WLAN firmware tar")
+    p.add_argument("--audio-firmware", type=Path, help="trial the signed Khaje audio DSP firmware")
     args = p.parse_args()
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware)
 
 
 if __name__ == "__main__":

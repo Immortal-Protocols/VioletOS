@@ -145,3 +145,4 @@ pub fn serve_display(win: &mut [u8], len: usize) -> u32 {
     })
 }
 mod fogona;
+mod fogona_slot;

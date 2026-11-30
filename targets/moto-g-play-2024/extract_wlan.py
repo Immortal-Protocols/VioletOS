@@ -44,37 +44,41 @@ def expand_modem(radio, out):
     out.seek(0)
 
 
-def inputs(fs, efs):
+def dsp_inputs(fs, processor, base, limit):
     def read(name):
         return fs.get("/image/" + name).open().read()
 
-    mdt = read("modem.mdt")
+    mdt = read(processor + ".mdt")
     if mdt[:7] != b"\x7fELF\x01\x01\x01" or struct.unpack_from("<H", mdt, 18)[0] != 164:
         raise ValueError("expected Qualcomm DSP ELF32 metadata")
     table, = struct.unpack_from("<I", mdt, 28)
     width, count = struct.unpack_from("<HH", mdt, 42)
     if width != 32 or table + count * width > len(mdt):
         raise ValueError("invalid program headers")
-    header, authentication = read("modem.b00"), read("modem.b01")
+    header, authentication = read(processor + ".b00"), read(processor + ".b01")
     if header + authentication != mdt:
         raise ValueError("modem metadata differs from its header and authentication segment")
-    yield "modem.mdt", mdt
-    yield "modem.b00", header
-    yield "modem.b01", authentication
+    yield processor + ".mdt", mdt
+    yield processor + ".b00", header
+    yield processor + ".b01", authentication
     for index in range(count):
         kind, _, _, address, size, memory, _, _ = struct.unpack_from("<8I", mdt, table + index * width)
         if kind != 1:
             continue
-        if not (0x4ab00000 <= address < 0x51400000 and size <= memory <= 0x51400000 - address):
-            raise ValueError(f"segment {index} exceeds the Khaje modem reservation")
+        if not (base <= address < limit and size <= memory <= limit - address):
+            raise ValueError(f"segment {index} exceeds the {processor} reservation")
         if size:
-            name = f"modem.b{index:02d}"
+            name = f"{processor}.b{index:02d}"
             data = read(name)
             if len(data) != size:
-                raise ValueError(f"{name} differs from the segment length in modem.mdt")
+                raise ValueError(f"{name} differs from the segment length in {processor}.mdt")
             yield name, data
+
+
+def inputs(fs, efs):
+    yield from dsp_inputs(fs, "modem", 0x4ab00000, 0x51400000)
     for name in WLAN_FILES:
-        yield name, read(name)
+        yield name, fs.get("/image/" + name).open().read()
     yield "modem_fsg", efs
 
 
@@ -96,7 +100,7 @@ def retail_efs(radio):
     return image
 
 
-def extract(factory, output):
+def extract(factory, output, *, audio_dsp=False):
     from dissect.extfs import ExtFS
 
     with ZipFile(factory) as archive:
@@ -111,7 +115,10 @@ def extract(factory, output):
         expand_modem(radio, raw)
         staged = Path(work) / "firmware.tar"
         with tarfile.open(staged, "w") as tar:
-            for name, data in inputs(ExtFS(raw), retail_efs(radio)):
+            fs = ExtFS(raw)
+            firmware = (dsp_inputs(fs, "adsp", 0x53800000, 0x55600000) if audio_dsp
+                        else inputs(fs, retail_efs(radio)))
+            for name, data in firmware:
                 item = tarfile.TarInfo(name)
                 item.size = len(data)
                 tar.addfile(item, io.BytesIO(data))
@@ -121,7 +128,9 @@ def extract(factory, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("factory_zip", type=Path)
-    parser.add_argument("--out", type=Path, default=DEST)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--audio-dsp", action="store_true", help="extract the signed audio DSP firmware instead")
     args = parser.parse_args()
-    extract(args.factory_zip, args.out)
-    print(f"{args.out} ({args.out.stat().st_size:,} bytes)")
+    output = args.out or (DEST.with_name("audio-dsp.tar") if args.audio_dsp else DEST)
+    extract(args.factory_zip, output, audio_dsp=args.audio_dsp)
+    print(f"{output} ({output.stat().st_size:,} bytes)")

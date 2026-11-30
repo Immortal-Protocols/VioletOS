@@ -1,6 +1,6 @@
 # Moto G Play 2024
 
-VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button. Audio and camera use RAM fixtures.
+VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button and RT9426A fuel gauge. Audio and camera use RAM fixtures.
 
 Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. Files, installed apps and saved Wi-Fi live on the dedicated 500 MiB UFS logical partition, `violetdata`. See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
 
@@ -83,11 +83,20 @@ conflicting slot maps, missing backup metadata and damaged checksums.
 
 Power reads the PM6125 PON real-time key status on the application
 processor’s SPMI observer channel (APID 0x8e). The Open Runtime handles
-short presses and the long-press power menu. The Power service can request
-PSCI SYSTEM_OFF through a capability restricted to that function. A handset trial
+short presses and the long-press power menu. A handset trial
 logged `screen off` and `screen on` from two physical button presses and
-returned to the foreground. Full shutdown still needs handset acceptance. Battery percentage
-is unavailable until the Richtek RT9426A gauge on GENI I²C is supported.
+returned to the foreground. Power reads the RT9426A on GENI I²C SE2 at
+address `0x55`. It checks chip ID `0x426a`, then returns percentage and cell
+voltage to Runtime. Settings → Power and About use the percentage. The
+`battery_sample` USB field packs percentage into the high 16 bits and
+millivolts into the low 16 bits. All ones indicates a failed sample. On
+the RETUS handset Power reported 93% and 4,357 mV.
+
+Settings → Power → Power off asks Power to configure the PM6125 Gen2
+PS_HOLD action and deassert PS_HOLD using the same SCM function and MMIO
+fallback as the RETUS factory driver. With USB attached, the handset
+disappeared and returned to VioletOS Home. That observation alone cannot
+distinguish a reset from a shutdown followed by charger-triggered power-on.
 
 The radio service inspects the Qualcomm SMEM partition table for the
 application processor’s shared region with modem host 1. It reports Wi-Fi
@@ -407,3 +416,52 @@ reached the handset.
 
 The matching Motorola release contains the [restart sequence](https://github.com/MotorolaMobilityLLC/kernel-msm/blob/MMI-U1TFS34.100-35-14-1-21/drivers/power/reset/msm-poweroff.c#L438-L453)
 and the [PMIC restart-reason encoding](https://github.com/MotorolaMobilityLLC/kernel-msm/blob/MMI-U1TFS34.100-35-14-1-21/drivers/input/misc/qpnp-power-on.c#L435-L455).
+
+## Marking a healthy slot B
+
+The supervisor waits for the healthy-boot interval and for Storage to
+serve before requesting a mark. Storage verifies the primary and backup GPT
+on UFS LUN 5, locates the active `boot_b`, and matches the installed ARM64
+image’s build stamp against the one the loader passed to Storage. A RAM
+trial of a different image leaves the installed slot’s trial state intact.
+
+The Motorola boot-control HAL sets bit 6 of byte 54 in the boot partition
+entry. Storage updates the backup entry and header first, updates the primary
+copy second, and flushes and rereads each change. It checks both header
+and entry CRCs. An interrupted update can resume from the valid copy.
+The data volume stays on LUN 4. In USB status, `mark_attempts` counts
+requests. `mark_result` is 0 before a request finishes, 1 for an already
+healthy slot, 2 for a completed write, and 3 for a refused or failed mark.
+
+On November 30 the first installed mark changed both GPT copies. Bootloader
+Fastboot reported `slot-successful:b: yes` and six retries. After another
+normal boot, Storage reported result 1 and Fastboot still reported six
+retries. Slot A also remained successful.
+
+## Physical speaker bring-up
+
+The RETUS device tree and stock Android identify two Awinic amplifiers on
+GENI I²C SE2 (addresses `0x34` and `0x35`). The factory `aw882xx_acf.bin`
+identifies AW88261 profiles. The `speaker` route in
+`mixer_paths_bengal_idp.xml` selects Music on both. The board routes
+digital audio through LPASS and exposes the GPR channel `adsp_apps` on
+the AP/ADSP GLINK edge (remote host 2, mailbox bit 8).
+
+To build the standalone DSP trial from the same RETUS factory ZIP used for
+Wi-Fi, run the following with the extraction dependencies installed.
+
+```sh
+python3 targets/moto-g-play-2024/extract_wlan.py /path/to/factory.zip --audio-dsp --out /tmp/fogona-audio-dsp.tar
+python3 targets/moto-g-play-2024/build.py --audio-firmware /tmp/fogona-audio-dsp.tar --out build/sel4/fogona-audio
+fastboot boot build/sel4/fogona-audio/boot.img
+```
+
+Use a temporary boot for this image. The separate build keeps the image below
+the handset’s observed FDT address and omits the WLAN payload. The audio DSP
+uses PAS ID 1 and the factory reservation at `0x53800000..0x55600000`.
+A 28 MB trial returned to VioletOS and logged a successful PAS
+authentication of all 35 load segments. The DSP acknowledged GLINK v1 and
+opened GPR channel 1. The AP sent the stock GET_SPF_STATE request on an
+advertised intent, but saw no matching state reply within four seconds.
+The daily Audio service still
+renders to its RAM backend.

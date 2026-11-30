@@ -54,7 +54,7 @@ static volatile uint32_t *word(unsigned long address)
     return (volatile uint32_t *)address;
 }
 
-static volatile uint32_t *partition(void)
+static volatile uint32_t *partition(unsigned host)
 {
     volatile uint32_t *toc = word(SMEM_BASE + SMEM_TOC);
     unsigned count = toc[2];
@@ -62,7 +62,7 @@ static volatile uint32_t *partition(void)
     for (unsigned i = 0; i < count; ++i) {
         volatile uint32_t *entry = toc + 8 + 12 * i;
         unsigned hosts = entry[3];
-        if (hosts != 1 && hosts != 0x10000) continue;
+        if (hosts != host && hosts != (host << 16)) continue;
         unsigned offset = entry[0], size = entry[1];
         if (offset & 4095u || offset >= SMEM_TOC || size < 32 || size > SMEM_TOC - offset) return 0;
         volatile uint32_t *part = word(SMEM_BASE + offset);
@@ -113,7 +113,7 @@ static struct Item get_item(volatile uint32_t *part, unsigned id, unsigned alloc
     return item;
 }
 
-static int provision(volatile uint32_t *part, struct Item *smp, struct Item *ctrl, struct Item *tx)
+static int provision(volatile uint32_t *part, struct Item *smp, struct Item *ctrl, struct Item *tx, unsigned smp_id)
 {
     volatile uint32_t *lock = word(TCSR_LOCK3);
     unsigned long deadline = read_counter() + read_cntfrq() / 10;
@@ -121,7 +121,7 @@ static int provision(volatile uint32_t *part, struct Item *smp, struct Item *ctr
         *lock = 1;                    /* The AP's hardware mutex owner ID. */
         fence();
         if (*lock != 1) continue;
-        *smp = get_item(part, SMP2P_TX, 340);
+        *smp = get_item(part, smp_id, 340);
         *ctrl = get_item(part, GLINK_DESCRIPTOR, 32);
         *tx = get_item(part, GLINK_TX, 16384);
         fence();
@@ -139,6 +139,9 @@ static void kick(unsigned bit)
     fence();
 }
 
+/* Standalone loader trials start one remote at a time. */
+static unsigned glink_doorbell = 12;
+
 static int send_frame(volatile uint32_t *control, struct Item tx, uint32_t header,
                       unsigned value, const uint32_t *body, unsigned body_words)
 {
@@ -153,7 +156,7 @@ static int send_frame(volatile uint32_t *control, struct Item tx, uint32_t heade
         tx.words[((head + 8 + 4 * i) % tx.size) / 4] = i < body_words ? body[i] : 0;
     fence();
     control[TX_HEAD] = (head + length) % tx.size;
-    kick(12);
+    kick(glink_doorbell);
     return 1;
 }
 
@@ -213,7 +216,7 @@ static void qrtr_server(struct Item rx, unsigned start, unsigned bytes,
 }
 
 static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct Item tx,
-                     unsigned remote, void (*log_value)(const char *, unsigned long))
+                     unsigned remote, unsigned audio, void (*log_value)(const char *, unsigned long))
 {
     /* A QRTR v1 control packet, sent on a remote intent. Stock Android
      * traces show the AP as QRTR node 1 and the modem as node 0.
@@ -223,6 +226,10 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
         1, QRTR_HELLO, 1, 0xfffffffeu, 0, 20, 0, 0xfffffffeu,
         QRTR_HELLO, 0, 0, 0, 0,
     };
+    /* spf_core_is_apm_ready on RETUS: GET_SPF_STATE, service 3 to APM 1. */
+    const uint32_t spf_state[] = {24, 0, 0x1860, 0x0302, 3, 1, 0, 0x01001021};
+    const uint32_t *message = audio ? spf_state : hello;
+    unsigned words = audio ? sizeof(spf_state)/4 : sizeof(hello)/4;
     for (unsigned id = 1; id <= 4; ++id)
         if (!advertise(ctrl, tx, id)) return;
     int said_hello = 0;
@@ -242,11 +249,11 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
             if (used < length) continue;
             if (channel == remote && !said_hello) {
                 for (unsigned i = 0; i < value; ++i) {
-                    if (peek(rx, tail + 8 + 8 * i) < 52) continue;
+                    if (peek(rx, tail + 8 + 8 * i) < message[0]) continue;
                     unsigned id = peek(rx, tail + 12 + 8 * i);
                     said_hello = send_frame(ctrl, tx, QRTR_CHANNEL << 16 | GLINK_DATA,
-                                            id, hello, sizeof(hello) / sizeof(hello[0]));
-                    if (said_hello) log_value("modem: QRTR hello sent ", id);
+                                            id, message, words);
+                    if (said_hello) log_value(audio ? "adsp: GET_SPF_STATE sent " : "modem: QRTR hello sent ", id);
                     break;
                 }
             }
@@ -257,8 +264,18 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
             length = 16 + ((bytes + 7) & ~7u);
             if (used < length) continue;
             if (channel == remote && value >= 1 && value <= 4 && left == 0) {
-                if (command == GLINK_DATA && bytes <= QRTR_INTENT_BYTES)
-                    qrtr_server(rx, tail + 16, bytes, log_value);
+                if (command == GLINK_DATA && bytes <= QRTR_INTENT_BYTES) {
+                    if (!audio) qrtr_server(rx, tail + 16, bytes, log_value);
+                    else if (bytes == 28 && peek(rx, tail + 16) == 0x1c60 &&
+                             peek(rx, tail + 36) == 0x02001007) {
+                        log_value("adsp: SPF state ", peek(rx, tail + 40));
+                        if (send(ctrl, tx, GLINK_RX_DONE, QRTR_CHANNEL, value)) {
+                            fence();
+                            ctrl[RX_TAIL] = (tail + length) % rx.size;
+                        }
+                        return;
+                    }
+                }
                 if (!send(ctrl, tx, GLINK_RX_DONE, QRTR_CHANNEL, value)
                     || !advertise(ctrl, tx, value)) break;
             }
@@ -275,12 +292,12 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
             return;
         }
         ctrl[RX_TAIL] = (tail + length) % rx.size;
-        if (command == GLINK_READ_NOTIF) kick(12);
+        if (command == GLINK_READ_NOTIF) kick(glink_doorbell);
     }
-    log_value("modem: QRTR discovery ended, hello sent ", said_hello);
+    log_value(audio ? "adsp: SPF query timeout, sent " : "modem: QRTR discovery ended, hello sent ", said_hello);
 }
 
-static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Item tx,
+static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Item tx, unsigned audio,
                     void (*log_value)(const char *, unsigned long))
 {
     ctrl[TX_HEAD] = 0;
@@ -307,9 +324,13 @@ static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Ite
             if (!send(ctrl, tx, GLINK_VERSION_ACK, 1, 0)) continue;
         } else if (command == GLINK_VERSION_ACK && parameter == 1) {
             if (!open_sent) {
-                if (!send(ctrl, tx, GLINK_OPEN, QRTR_CHANNEL, 7)) continue;
+                if (audio) {
+                    /* "adsp_apps" including its NUL; GPR channel on the LPASS edge. */
+                    const uint32_t name[] = {0x70736461u, 0x7070615fu, 0x73u};
+                    if (!send_frame(ctrl, tx, (1u << 16) | GLINK_OPEN, 10, name, 3)) continue;
+                } else if (!send(ctrl, tx, GLINK_OPEN, QRTR_CHANNEL, 7)) continue;
                 open_sent = 1;
-                log_value("modem: GLINK v1 acknowledged ", part[3]);
+                log_value(audio ? "adsp: GLINK v1 acknowledged " : "modem: GLINK v1 acknowledged ", part[3]);
             }
         } else if (command == GLINK_OPEN && parameter != 0) {
             unsigned name_bytes = value & 65535u;
@@ -320,8 +341,10 @@ static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Ite
             length += (name_bytes + 7) & ~7u;
             if (length > used) continue;
             unsigned body = (tail + 8) % rx.size;
-            if (name_bytes == 7 && rx.words[body / 4] == 0x52435049u
-                && (rx.words[body / 4 + 1] & 0xffffffu) == 0x005254u) {
+            if ((audio && name_bytes == 10 && peek(rx, body) == 0x70736461u &&
+                 peek(rx, body + 4) == 0x7070615fu && (peek(rx, body + 8) & 0xffffu) == 0x73u) ||
+                (!audio && name_bytes == 7 && peek(rx, body) == 0x52435049u &&
+                 (peek(rx, body + 4) & 0xffffffu) == 0x005254u)) {
                 if (!send(ctrl, tx, GLINK_OPEN_ACK, parameter, 0)) continue;
                 remote = parameter;
             }
@@ -332,33 +355,39 @@ static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Ite
             return;
         }
         ctrl[RX_TAIL] = (tail + length) % rx.size;
-        if (command == GLINK_READ_NOTIF) kick(12);
+        if (command == GLINK_READ_NOTIF) kick(glink_doorbell);
         if (open_acked && remote) {
+            if (audio) {
+                log_value("adsp: GPR adsp_apps channel open ", remote);
+                discover(part, ctrl, tx, remote, 1, log_value);
+                return;
+            }
             log_value("modem: IPCRTR open, modem channel ", remote);
-            discover(part, ctrl, tx, remote, log_value);
+            discover(part, ctrl, tx, remote, 0, log_value);
             return;
         }
     }
-    struct Item peer = get_item(part, SMP2P_RX, 0);
-    log_value("modem: GLINK timeout, peer SMP2P bytes ", peer.size);
+    struct Item peer = get_item(part, audio ? 443 : SMP2P_RX, 0);
+    log_value(audio ? "adsp: GLINK timeout, peer SMP2P bytes " : "modem: GLINK timeout, peer SMP2P bytes ", peer.size);
 }
 
-void fogona_modem_glink(void (*log_value)(const char *, unsigned long))
+static void glink(unsigned host, void (*log_value)(const char *, unsigned long))
 {
-    volatile uint32_t *part = partition();
+    glink_doorbell = host == 2 ? 8 : 12;
+    volatile uint32_t *part = partition(host);
     if (!part) {
         log_value("modem: SMEM partition unavailable ", 0);
         return;
     }
     struct Item smp, control, tx;
-    if (!provision(part, &smp, &control, &tx)) {
+    if (!provision(part, &smp, &control, &tx, host == 2 ? 429 : SMP2P_TX)) {
         log_value("modem: cannot reserve SMEM queues ", 0);
         return;
     }
     /* SMP2P only advertises the AP's master-kernel entry. */
     smp.words[0] = 0;
     smp.words[1] = 0;
-    smp.words[2] = 1u << 16;
+    smp.words[2] = host << 16;
     smp.words[3] = (1u << 16) | 16u;
     smp.words[4] = 0;
     smp.words[5] = 0x7473616du;
@@ -369,6 +398,11 @@ void fogona_modem_glink(void (*log_value)(const char *, unsigned long))
     smp.words[0] = 0x504d5324u;
     fence();
     smp.words[1] = 1;                /* Written last to publish SMP2P v1. */
-    kick(14);
-    connect(part, control.words, tx, log_value);
+    kick(host == 2 ? 10 : 14);
+    connect(part, control.words, tx, host == 2, log_value);
 }
+
+void fogona_modem_glink(void (*log_value)(const char *, unsigned long)) { glink(1, log_value); }
+#ifdef FOGONA_AUDIO_PAYLOAD
+void fogona_audio_glink(void (*log_value)(const char *, unsigned long)) { glink(2, log_value); }
+#endif

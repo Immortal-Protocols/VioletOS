@@ -4,11 +4,28 @@
  */
 #include <stdint.h>
 
-#define MODEM_BASE 0x4ab00000ul
-#define MODEM_END 0x51400000ul
+/* Both DSPs use the stock Qualcomm PAS protocol. */
+#ifdef FOGONA_AUDIO_DSP
+#define DSP_BASE 0x53800000ul
+#define DSP_END 0x55600000ul
+#define METADATA_PA 0xc5a04000ul
+#define METADATA_SIZE 9580u
+#define PERIPHERAL 1u
+#define BUNDLE_MAGIC 0x50534441u
+#define SEGMENTS_MAX 37u
+#define DSP_LOG "adsp: "
+#define DSP_BOOT fogona_audio_boot
+#else
+#define DSP_BASE 0x4ab00000ul
+#define DSP_END 0x51400000ul
 #define METADATA_PA 0xc5a00000ul
 #define METADATA_SIZE 9100u
-#define MODEM_PERIPHERAL 4u
+#define PERIPHERAL 4u
+#define BUNDLE_MAGIC 0x5353504du
+#define SEGMENTS_MAX 32u
+#define DSP_LOG "modem: "
+#define DSP_BOOT fogona_modem_boot
+#endif
 
 /* Qualcomm SiP calls using the 64-bit SMCCC convention. */
 enum {
@@ -59,62 +76,62 @@ static uint64_t scm(unsigned id, unsigned args, uint64_t a, uint64_t b, uint64_t
     return x0;
 }
 
-void fogona_modem_boot(const unsigned char *image, unsigned long size,
+void DSP_BOOT(const unsigned char *image, unsigned long size,
                        void (*log_value)(const char *, unsigned long))
 {
     if (size == 0) return;
-    if (size < 16 || u32(image) != 0x5353504du) {
-        log_value("modem: invalid bundle ", size);
+    if (size < 16 || u32(image) != BUNDLE_MAGIC) {
+        log_value(DSP_LOG "invalid bundle ", size);
         return;
     }
     unsigned count = u32(image + 4), metadata = u32(image + 8);
-    if (count == 0 || count > 32 || metadata != 16 + 16 * count
+    if (count == 0 || count > SEGMENTS_MAX || metadata != 16 + 16 * count
         || size < metadata + METADATA_SIZE || u32(image + 12) != METADATA_SIZE) {
-        log_value("modem: invalid header ", count);
+        log_value(DSP_LOG "invalid header ", count);
         return;
     }
-    unsigned long end = MODEM_BASE;
+    unsigned long end = DSP_BASE;
     unsigned long offset = metadata + METADATA_SIZE;
     for (unsigned i = 0; i < count; ++i) {
         const unsigned char *record = image + 16 + 16 * i;
         unsigned pa = u32(record), memory = u32(record + 4), len = u32(record + 12);
-        if (pa < end || pa >= MODEM_END || memory == 0 || memory > MODEM_END - pa
+        if (pa < end || pa >= DSP_END || memory == 0 || memory > DSP_END - pa
             || len > memory || u32(record + 8) != offset || len > size - offset) {
-            log_value("modem: invalid segment ", i);
+            log_value(DSP_LOG "invalid segment ", i);
             return;
         }
-        if (i == 0 && pa != MODEM_BASE) {
-            log_value("modem: invalid first address ", pa);
+        if (i == 0 && pa != DSP_BASE) {
+            log_value(DSP_LOG "invalid first address ", pa);
             return;
         }
         end = (unsigned long)pa + memory;
         offset += len;
     }
     if (offset != size) {
-        log_value("modem: invalid payload size ", size);
+        log_value(DSP_LOG "invalid payload size ", size);
         return;
     }
 
     uint64_t result;
-    log_value("modem: querying PAS ", MODEM_PERIPHERAL);
+    log_value(DSP_LOG "querying PAS ", PERIPHERAL);
     uint64_t error = scm(SCM_INFO_FAST, 1, 0x02000201u, 0, 0, &result);
     if (error || result != 1) {
-        log_value("modem: PAS unavailable ", error ? error : result);
+        log_value(DSP_LOG "PAS unavailable ", error ? error : result);
         return;
     }
     copy_to(METADATA_PA, image + metadata, METADATA_SIZE);
-    log_value("modem: init image ", METADATA_PA);
+    log_value(DSP_LOG "init image ", METADATA_PA);
     // SCM arginfo 0x82 means two arguments, a scalar and a read/write buffer.
-    error = scm(SCM_PAS_INIT_IMAGE, 0x82, MODEM_PERIPHERAL, METADATA_PA, 0, &result);
+    error = scm(SCM_PAS_INIT_IMAGE, 0x82, PERIPHERAL, METADATA_PA, 0, &result);
     if (error || result) {
-        log_value("modem: init failed ", error ? error : result);
+        log_value(DSP_LOG "init failed ", error ? error : result);
         return;
     }
-    unsigned long span = (end - MODEM_BASE + 4095u) & ~4095ul;
-    log_value("modem: memory setup ", span);
-    error = scm(SCM_PAS_MEM_SETUP, 3, MODEM_PERIPHERAL, MODEM_BASE, span, &result);
+    unsigned long span = (end - DSP_BASE + 4095u) & ~4095ul;
+    log_value(DSP_LOG "memory setup ", span);
+    error = scm(SCM_PAS_MEM_SETUP, 3, PERIPHERAL, DSP_BASE, span, &result);
     if (error || result) {
-        log_value("modem: memory setup failed ", error ? error : result);
+        log_value(DSP_LOG "memory setup failed ", error ? error : result);
         return;
     }
     for (unsigned i = 0; i < count; ++i) {
@@ -124,11 +141,16 @@ void fogona_modem_boot(const unsigned char *image, unsigned long size,
         volatile unsigned char *tail = (volatile unsigned char *)(unsigned long)(pa + len);
         for (unsigned j = len; j < memory; ++j) *tail++ = 0;
     }
-    log_value("modem: authenticating ", count);
-    error = scm(SCM_PAS_AUTH_AND_RESET, 1, MODEM_PERIPHERAL, 0, 0, &result);
-    if (error || result) log_value("modem: authentication failed ", error ? error : result);
+    log_value(DSP_LOG "authenticating ", count);
+    error = scm(SCM_PAS_AUTH_AND_RESET, 1, PERIPHERAL, 0, 0, &result);
+    if (error || result) log_value(DSP_LOG "authentication failed ", error ? error : result);
     else {
-        log_value("modem: PAS accepted the image ", MODEM_PERIPHERAL);
+        log_value(DSP_LOG "PAS accepted the image ", PERIPHERAL);
+#ifdef FOGONA_AUDIO_DSP
+        extern void fogona_audio_glink(void (*)(const char *, unsigned long));
+        fogona_audio_glink(log_value);
+#else
         fogona_modem_glink(log_value);
+#endif
     }
 }
