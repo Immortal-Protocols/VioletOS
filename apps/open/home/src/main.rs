@@ -262,7 +262,7 @@ mod preview {
         let apps = ui::apps("scorekeeper\tScorekeeper\nsettings\tSettings\nhome\tHome\nmusic\tMusic\nladybird\tLadybird\n");
         let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["ladybird", "settings", "scorekeeper"]);
-        assert_eq!(apps[1].title, "Locomo Music");
+        assert_eq!(apps[1].title, "Settings");
     }
 
     /// A pressed icon drawn alone matches the same icon in a full redraw.
