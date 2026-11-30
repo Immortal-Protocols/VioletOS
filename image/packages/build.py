@@ -359,10 +359,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # Emulator test images only, never the handset nor a release: the
                 # Open Runtime makes the network bridge fault once at boot, to show
                 # the supervisor restarts it alone (services/net/process.rs).
-                *(["--cfg", "net_fault_probe"] if name in ("open", "net") and target != "moto" and arch == "aarch64"
+                *(["--cfg", "net_fault_probe"] if name in ("open", "net") and target == "qemu" and arch == "aarch64"
                   and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 # The same for the Bluetooth service (services/bluetooth/process.rs).
-                *(["--cfg", "bt_fault_probe"] if name in ("open", "bluetooth") and target != "moto" and arch == "aarch64"
+                *(["--cfg", "bt_fault_probe"] if name in ("open", "bluetooth") and target == "qemu" and arch == "aarch64"
                   and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 # AArch64: the Bluetooth service asks Display for the pairing
                 # prompt itself, and Display takes none from the Open Runtime
@@ -370,7 +370,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "bt_service"] if name == "display" and arch == "aarch64" else []),
                 # The same for the file bridge (services/files/process.rs):
                 # once at boot, after /data is read.
-                *(["--cfg", "files_fault_probe"] if name in ("open", "files") and target != "moto" and arch == "aarch64"
+                *(["--cfg", "files_fault_probe"] if name in ("open", "files") and target == "qemu" and arch == "aarch64"
                   and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
                 # The handset has no root key from hardware: Storage keeps one on
