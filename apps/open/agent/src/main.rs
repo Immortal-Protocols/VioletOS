@@ -2,7 +2,7 @@
 //! answers and builds apps with Codex; the apps it builds are installed here
 //! and stay after a restart. An unpaired phone shows a one-time QR code for
 //! the Mac's camera, or reads the Mac's code with its own camera. The two
-//! meet through a relay (a Chariot) from any network, switch to a direct UDP
+//! meet through the Chariot relay from any network, switch to a direct UDP
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
 mod control;
@@ -28,7 +28,7 @@ const SAVED: &str = "/data/agent";
 /// The relay unless the shared setting "relay" names another.
 const RELAY: &str = match option_env!("VIOLET_AGENT_RELAY") {
     Some(r) => r,
-    None => "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh",
+    None => "https://relay.chariots.sh",
 };
 const ORB: (f32, f32) = (360.0, 600.0);
 const ORB_BOX: Rect = Rect::new(150, 390, 570, 810);

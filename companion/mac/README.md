@@ -41,7 +41,7 @@ For paired Agent telemetry, Sentinel polls the active TCP proxy over an authenti
 | Piece | Where |
 | --- | --- |
 | Pairing, keys and the encrypted link | [Secure.swift](VioletAgent/Secure.swift), [PhoneLink.swift](VioletAgent/PhoneLink.swift), [docs/agent-protocol.md](../../docs/agent-protocol.md) |
-| The relay connection (a Chariot, or a local relay) | [Relay.swift](VioletAgent/Relay.swift), [tools/chariot-relay](../../tools/chariot-relay) |
+| The relay connection (the Chariot service or a local relay) | [Relay.swift](VioletAgent/Relay.swift), [tools/chariot-relay](../../tools/chariot-relay) |
 | Identity and paired phones, in the login Keychain | [Store.swift](VioletAgent/Store.swift) |
 | The agent: Rose | [RoseAgent.swift](VioletAgent/RoseAgent.swift), [violet_rose](violet_rose), [roseos](roseos) |
 | The builder (`codex app-server`, sandboxed to the workspace) | [Codex.swift](VioletAgent/Codex.swift) |
@@ -65,7 +65,7 @@ The builder works in `build/agent-workspace` ([tools/agent_build.py](../../tools
 | --- | --- |
 | `--pair CODE` | pair with the code a phone printed (`agent: pairing code …` in its log) instead of the camera |
 | `--show-code` | show this Mac's code at once; it is also written to `pairing-code.txt` and `pairing-code.png` in the support folder until a phone pairs |
-| `--relay URL` | the relay this Mac's own code names (else `VIOLET_AGENT_RELAY`, else the Chariot) |
+| `--relay URL` | the relay this Mac's own code names (else `VIOLET_AGENT_RELAY`, else `https://relay.chariots.sh`) |
 | `--no-direct` | keep to the relay (`VIOLET_AGENT_STUN=off` does too; `VIOLET_AGENT_STUN=HOST:PORT` names another STUN server) |
 | `--wait-direct` | with `--install`, install once the direct path is open (or after 20 s) |
 | `--say TEXT` | send a typed request once the phone is online; repeat it for more, `--say-gap SECONDS` apart (10 by default), e.g. to ask questions during a build |

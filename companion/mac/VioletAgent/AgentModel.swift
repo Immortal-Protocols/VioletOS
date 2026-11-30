@@ -37,11 +37,11 @@ final class AgentModel: ObservableObject {
     /// Where the direct path to the phone goes, when it is open.
     @Published var directPath: String?
     @Published var localReady = false
-    /// The relay this Mac names in its own code: --relay, VIOLET_AGENT_RELAY or the Chariot.
+    /// The relay this Mac names in its own code: --relay, VIOLET_AGENT_RELAY or the Chariot relay.
     let relayURL: String = {
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--relay"), i + 1 < args.count { return args[i + 1] }
-        return ProcessInfo.processInfo.environment["VIOLET_AGENT_RELAY"] ?? "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh"
+        return ProcessInfo.processInfo.environment["VIOLET_AGENT_RELAY"] ?? "https://relay.chariots.sh"
     }()
     @Published var lastTiming: String?
     @Published var agentName = "Violet"
