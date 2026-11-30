@@ -18,6 +18,7 @@ image in B falls back to a working VioletOS in A. --slot-a refreshes A later.
 import argparse
 import fcntl
 import json
+import os
 import struct
 import subprocess
 import time
@@ -48,13 +49,21 @@ def violet():
     return None
 
 
+# ANDROID_SERIAL names the phone to flash when several are attached: fastboot
+# then sees and writes only that one (another phone in fastboot is left alone).
+SERIAL = os.environ.get("ANDROID_SERIAL") or None
+FASTBOOT = ["fastboot", "-s", SERIAL] if SERIAL else ["fastboot"]
+
+
 def in_fastboot():
     result = ok("fastboot", "devices", timeout=10)
-    devices = result.stdout.split() if result else []
-    if len(devices) > 2:
+    serials = [line.split()[0] for line in (result.stdout.splitlines() if result else []) if line.strip()]
+    if SERIAL:
+        return SERIAL in serials
+    if len(serials) > 1:
         # fastboot names no device, so with two in fastboot it could flash the wrong one.
-        raise SystemExit("More than one phone is in fastboot; flash them one at a time")
-    return bool(devices)
+        raise SystemExit("More than one phone is in fastboot; name one with ANDROID_SERIAL")
+    return bool(serials)
 
 
 def moto_serial():
@@ -129,7 +138,7 @@ def to_fastboot(fallback_reboots):
 
 
 def fastboot(*args):
-    result = subprocess.run(["fastboot", *args], capture_output=True, text=True, timeout=300)
+    result = subprocess.run([*FASTBOOT, *args], capture_output=True, text=True, timeout=300)
     output = (result.stdout + result.stderr).strip()
     if result.returncode:
         raise SystemExit(f"fastboot {' '.join(args)} failed:\n{output}")
@@ -179,7 +188,7 @@ def keep_storage(image):
 def getvar(name):
     """A bootloader variable, or None if this bootloader does not answer it
     (another MBM build, or the AOSP spelling without the underscore)."""
-    result = ok("fastboot", "getvar", name, timeout=30)
+    result = ok(*FASTBOOT, "getvar", name, timeout=30)
     if not result or result.returncode:
         return None
     for line in (result.stdout + result.stderr).splitlines():
