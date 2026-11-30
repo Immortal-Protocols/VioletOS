@@ -164,6 +164,7 @@ final class PhoneLink {
             return
         }
         session = s
+        bulkQueue = []
         stopDirect()
         onEvent(.online(true))
     }
@@ -203,6 +204,7 @@ final class PhoneLink {
         }
         onEvent(.note("direct: the phone's candidates \(cands.joined(separator: " "))"))
         direct = DirectPath(key: key, peers: cands, stun: stunServers) { [weak self] e in self?.onDirectEvent(e) }
+        direct?.onRoom = { [weak self] in self?.pumpBulk() }
         if direct == nil { send(["t": "direct", "down": "no UDP socket on the Mac"]) }
     }
 
@@ -222,6 +224,7 @@ final class PhoneLink {
             onEvent(.direct(nil))
             for m in left { relay?.send(m) }
             send(["t": "direct", "down": why])
+            pumpBulk()
         }
     }
 
@@ -269,16 +272,42 @@ final class PhoneLink {
         }
     }
 
-    func send(kind: UInt8, _ body: Data) {
-        guard let s = session else { return }
+    /// Send a record. A bulk record (an app or a song) waits here, unsealed,
+    /// until the direct path has room, so speech and stops never queue behind
+    /// megabytes: the phone takes records in order, and sealing fixes that
+    /// order (it keeps only a 64-record replay window).
+    func send(kind: UInt8, _ body: Data, bulk: Bool = false) {
+        guard session != nil else { return }
         var plain = Data([kind])
         plain.append(body)
+        if bulk {
+            bulkQueue.append(plain)
+            pumpBulk()
+        } else {
+            sendNow(plain)
+        }
+    }
+
+    func send(_ json: [String: Any], bulk: Bool = false) {
+        guard let d = try? JSONSerialization.data(withJSONObject: json) else { return }
+        send(kind: 0x10, d, bulk: bulk)
+    }
+
+    private var bulkQueue: [Data] = []
+
+    private func sendNow(_ plain: Data) {
+        guard let s = session else { return }
         let sealed = s.seal(plain)
         if let d = direct, d.isOpen { d.send(sealed) } else { relay?.send(sealed) }
     }
 
-    func send(_ json: [String: Any]) {
-        guard let d = try? JSONSerialization.data(withJSONObject: json) else { return }
-        send(kind: 0x10, d)
+    /// Bulk records go out one at a time while the direct path has room
+    /// (all at once to the relay).
+    private func pumpBulk() {
+        guard session != nil else { return bulkQueue = [] }
+        while !bulkQueue.isEmpty {
+            if let d = direct, d.isOpen, !d.hasRoom { return }
+            sendNow(bulkQueue.removeFirst())
+        }
     }
 }

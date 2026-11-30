@@ -173,6 +173,9 @@ test-unit:
 	@# The handset's CPU clocks and supply against a model of its PLLs and regulators.
 	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_cpufreq.rs -o build/tests/power2/cpufreq_test
 	build/tests/power2/cpufreq_test
+	@# The external bq25601 charger's policy against a model of its registers.
+	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_charger.rs -o build/tests/power2/charger_test
+	build/tests/power2/charger_test
 	python3 tools/test_cpu_dvfs_tables.py
 	@mkdir -p build/tests/memprot
 	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/memprot_host.rs -o build/tests/memprot/host

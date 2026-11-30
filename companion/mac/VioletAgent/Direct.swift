@@ -59,11 +59,17 @@ final class DirectTransport {
     private var records: [(UInt32, Data)] = []
     private var timer = Date()
     var rto: TimeInterval = 0.3
+    /// The round trip the probes measured: at most one go-back per round trip.
+    var rtt: TimeInterval = 0.1
     private var expect: UInt32 = 1
     private var partial = Data()
     private var ackDue = false
+    private var rewound = Date.distantPast
 
     init(key: SymmetricKey) { self.key = key }
+
+    /// Fragments queued and not yet sent once.
+    var backlog: Int { Int(next - sent) }
 
     func queue(_ record: Data) {
         let bytes = [UInt8](record)
@@ -91,6 +97,14 @@ final class DirectTransport {
     }
 
     func receive(_ p: DirectWire.Packet) -> [Data] {
+        // The phone keeps only the next fragment in order, so an ack that does
+        // not move while fragments are out means one was lost and the rest
+        // were dropped after it: send them all again now (go back N), not
+        // after the timer.
+        let now = Date()
+        if p.kind == DirectWire.ack && p.ack == acked && acked < sent && now.timeIntervalSince(rewound) > max(rtt * 1.5, 0.005) {
+            rewind(now)
+        }
         onAck(p.ack)
         guard p.kind == DirectWire.data else { return [] }
         ackDue = true
@@ -104,12 +118,7 @@ final class DirectTransport {
 
     func outgoing(_ now: Date) -> [Data] {
         var out: [Data] = []
-        if acked < sent && now.timeIntervalSince(timer) > rto {
-            for f in queue.prefix(while: { $0.seq < sent }).prefix(4) {
-                out.append(DirectWire.packet(key, DirectWire.data, seq: f.seq, ack: expect, flags: f.last ? 1 : 0, f.data))
-            }
-            timer = now
-        }
+        if acked < sent && now.timeIntervalSince(timer) > rto { rewind(now) }
         if acked == sent { timer = now }
         while sent < next && sent - acked < DirectWire.window {
             let f = queue[Int(sent - acked)]
@@ -124,6 +133,13 @@ final class DirectTransport {
     }
 
     func ping() -> Data { DirectWire.packet(key, DirectWire.ping, seq: 0, ack: expect) }
+
+    /// Everything after the last acknowledged fragment goes out again.
+    private func rewind(_ now: Date) {
+        sent = acked
+        timer = now
+        rewound = now
+    }
 }
 
 /// "a.b.c.d:port" <-> sockaddr_in.
@@ -312,6 +328,7 @@ final class DirectPath {
                 guard path == nil, let sent = probes.first(where: { $0.0 == p.seq })?.1 else { continue }
                 let rtt = Date().timeIntervalSince(sent)
                 transport.rto = min(max(rtt * 3, 0.15), 1.0)
+                transport.rtt = rtt
                 open(from, rtt)
             default:
                 if path == nil && p.kind == DirectWire.data { open(from, nil) }
@@ -339,7 +356,8 @@ final class DirectPath {
                 send(transport.ping(), to: to)
                 pinged = now
             }
-            if now.timeIntervalSince(heard) > 8 { fail("nothing from the phone for 8 s") }
+            if now.timeIntervalSince(heard) > 8 { return fail("nothing from the phone for 8 s") }
+            if hasRoom { onRoom?() }
         } else if let until = punchUntil {
             if now > until {
                 var why = "no answer to the probes (a firewall or a strict NAT)"
@@ -358,6 +376,9 @@ final class DirectPath {
     }
 
     var isOpen: Bool { path != nil && !closed }
+    /// Called while the path could take another record without delaying it.
+    var onRoom: (() -> Void)?
+    var hasRoom: Bool { isOpen && transport.backlog < Int(DirectWire.window) }
 
     func send(_ record: Data) {
         transport.queue(record)

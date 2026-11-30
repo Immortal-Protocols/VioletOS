@@ -793,15 +793,16 @@ final class AgentModel: ObservableObject {
     }
 
     private func sendLocomo(_ song: LocomoPlugin.Song, id: String) {
+        // Bulk, in pieces of a dozen fragments: speech goes between them.
         link.send(["t": "locomo_track", "id": id, "title": song.title, "durationMs": song.durationMs,
-                   "station": song.station, "size": song.audio.count, "sha256": sha256(song.audio).hex])
-        for offset in stride(from: 0, to: song.audio.count, by: 48 * 1024) {
+                   "station": song.station, "size": song.audio.count, "sha256": sha256(song.audio).hex], bulk: true)
+        for offset in stride(from: 0, to: song.audio.count, by: Self.bulkPiece) {
             var body = Data()
             withUnsafeBytes(of: UInt32(offset).littleEndian) { body.append(contentsOf: $0) }
-            body.append(song.audio[offset..<min(offset + 48 * 1024, song.audio.count)])
-            link.send(kind: 0x33, body)
+            body.append(song.audio[offset..<min(offset + Self.bulkPiece, song.audio.count)])
+            link.send(kind: 0x33, body, bulk: true)
         }
-        link.send(["t": "locomo_end", "id": id])
+        link.send(["t": "locomo_end", "id": id], bulk: true)
     }
 
     private func phoneMessage(_ o: [String: Any]) {
@@ -1162,6 +1163,9 @@ final class AgentModel: ObservableObject {
     }
 
     /// Send a program (or a package) to the phone; `done` gets the phone's answer.
+    /// A bulk record's payload: twelve direct-path fragments less its header.
+    static let bulkPiece = 12 * 1200 - 64
+
     private func send(name: String, title: String, data: Data, timeout: Double, _ done: @escaping (Bool, String) -> Void) {
         guard installs[name] == nil else { return done(false, "an install for this app is already in progress") }
         let request = UUID()
@@ -1169,18 +1173,19 @@ final class AgentModel: ObservableObject {
         let packed = (try? (data as NSData).compressed(using: .zlib) as Data) ?? data
         let deflated = packed.count < data.count * 9 / 10
         let wire = deflated ? packed : data
+        // Bulk, in pieces of a dozen fragments: Rose's speech, stops and
+        // replies go between them instead of waiting for the whole app.
         link.send(["t": "install", "name": name, "request": request.uuidString, "title": title, "size": wire.count, "bytes": data.count,
-                   "encoding": deflated ? "deflate" : "none", "sha256": sha256(data).hex])
-        let chunk = 48 * 1024
+                   "encoding": deflated ? "deflate" : "none", "sha256": sha256(data).hex], bulk: true)
         var offset = 0
         while offset < wire.count {
             var body = Data()
             withUnsafeBytes(of: UInt32(offset).littleEndian) { body.append(contentsOf: $0) }
-            body.append(wire[offset..<min(offset + chunk, wire.count)])
-            link.send(kind: 0x30, body)
-            offset += chunk
+            body.append(wire[offset..<min(offset + Self.bulkPiece, wire.count)])
+            link.send(kind: 0x30, body, bulk: true)
+            offset += Self.bulkPiece
         }
-        link.send(["t": "install_end"])
+        link.send(["t": "install_end"], bulk: true)
         log("sent \(name) (\(data.count) bytes, \(wire.count) on the wire)")
         installs[name] = (request, { o in
             let ok = o["ok"] as? Bool ?? false

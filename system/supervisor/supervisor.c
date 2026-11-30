@@ -2248,6 +2248,12 @@ static void wire(void) {
     device(CAMERA, 0x11009000, 0x09002000, 12); // I2C2: the rear camera's control bus
   device(RADIO, 0x1100c000, 0x09010000, 12);
   device(TOUCH, 0x11013000, 0x09003000, 12);
+#if VM_AARCH64
+  // I2C5: the external bq25601 charger, which Power keeps charging
+  // (targets/moto-g-pure/charger.rs). Device frames come out of their
+  // untyped in address order, so it sits between Touch's and USB's.
+  device(POWER, 0x11016000, 0x09005000, 12);
+#endif
   device(USB_DIAG, 0x11200000, 0x09000000, 12);
   if (procs[AUDIO].package) {
     // AFE registers, then its 36 KiB SRAM (the playback buffer).
