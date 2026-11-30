@@ -26,6 +26,7 @@ pub const ENOENT: i32 = -2;
 pub const ESRCH: i32 = -3;
 pub const EINTR: i32 = -4;
 pub const EIO: i32 = -5;
+pub const ENXIO: i32 = -6;
 pub const EBADF: i32 = -9;
 pub const ECHILD: i32 = -10;
 pub const EAGAIN: i32 = -11;
@@ -557,7 +558,7 @@ impl Runtime {
                     Err(e) => Done(e),
                 }
             }
-            163 => Done(ENOMEM), // mremap: callers copy instead
+            163 => self.mremap(i, v[0], v[1], v[2], a[3]),
             220 | 144 | 150 | 151 | 152 | 153 | 390 => Done(0),
             219 => Done(ENOSYS),
             0xf0002 => {
@@ -764,6 +765,11 @@ impl Runtime {
                     0 => off,
                     1 => f.offset as i64 + off,
                     2 => size + off,
+                    // SEEK_DATA, SEEK_HOLE: no holes (LibIPC refuses a payload file with one).
+                    3 | 4 if off < 0 => return Done(EINVAL),
+                    3 | 4 if off >= size => return Done(ENXIO),
+                    3 => off,
+                    4 => size,
                     _ => return Done(EINVAL),
                 };
                 if new < 0 {
@@ -959,7 +965,8 @@ impl Runtime {
             60 => Done(0o022),
             122 => {
                 let mut u = [0u8; 390];
-                for (k, field) in ["Linux", "violet", "6.1.0-violetos", "#1 VioletOS open runtime", "armv7l", "(none)"].iter().enumerate() {
+                let machine = if cfg!(target_arch = "aarch64") { "aarch64" } else { "armv7l" };
+                for (k, field) in ["Linux", "violet", "6.1.0-violetos", "#1 VioletOS open runtime", machine, "(none)"].iter().enumerate() {
                     u[k * 65..k * 65 + field.len()].copy_from_slice(field.as_bytes());
                 }
                 Done(if self.wr(i, v[0], &u) { 0 } else { EFAULT })
@@ -1652,9 +1659,12 @@ impl Runtime {
                 if on { f.flags |= O_NONBLOCK } else { f.flags &= !O_NONBLOCK }
                 Done(0)
             }
+            // FIONREAD: LibIPC's transports read it to know when a socket is drained.
             0x541b => {
                 let n = match &f.borrow().kind {
                     Kind::Pipe { buffer, .. } => buffer.borrow().len() as u32,
+                    Kind::Tcp { lo: Some(super::loopback::Lo::Conn(end)), .. } => end.pending() as u32,
+                    Kind::Tcp { slot: Some(s), lo: None, .. } => self.net.rx_ready(*s) as u32,
                     _ => 0,
                 };
                 self.wr32(i, ptr, n);
@@ -1818,6 +1828,54 @@ impl Runtime {
             }
         }
         address_answer(start)
+    }
+
+    /// mremap(old, old_len, new_len, flags): shrink, or grow in place into
+    /// free addresses with the last page's rights. Moving (MREMAP_MAYMOVE
+    /// when there is no room, MREMAP_FIXED) is ENOMEM: musl's realloc and
+    /// mimalloc copy instead. An old range that is not all mapped is EFAULT,
+    /// which musl's pthread_getattr_np relies on to find the main thread's
+    /// stack (AK::StackInfo): it probes downwards while the answer is ENOMEM.
+    fn mremap(&mut self, i: usize, old: Va, old_len: Va, new_len: Va, flags: u32) -> Outcome {
+        if old & 0xfff != 0 || new_len == 0 || flags & !7 != 0 || (flags & 6 != 0 && flags & 1 == 0) {
+            return Done(EINVAL);
+        }
+        let (Some(ol), Some(nl)) = (round_up(old_len, 4096), round_up(new_len, 4096)) else { return Done(EINVAL) };
+        let app = self.apps[i].as_mut().unwrap();
+        let Some(old_end) = old.checked_add(ol) else { return Done(EFAULT) };
+        if ol == 0 || !super::vma::permits(&app.space.vmas, old, ol as usize, super::vma::ANY) {
+            return Done(EFAULT);
+        }
+        if app.space.pinned(old, old_end) {
+            return Done(EINVAL);
+        }
+        if flags & 6 != 0 {
+            return Done(ENOMEM);
+        }
+        if nl <= ol {
+            if nl < ol {
+                if !app.space.room(old + nl, old_end, 0) {
+                    return Done(ENOMEM);
+                }
+                app.space.remove(&mut self.k, &mut self.pool, old + nl, old_end);
+            }
+            return address_answer(old);
+        }
+        let prot = app.space.find(old_end - 1).map_or(0, |v| v.prot);
+        let grows = old.checked_add(nl).filter(|&end| {
+            end <= app.space.layout.user_top
+                && !app.space.overlaps(old_end, end)
+                && !app.space.refuses(old_end, end, prot)
+                && app.space.room(old_end, end, 1)
+                && !app.space.capped()
+        });
+        match grows {
+            Some(end) => {
+                app.space.add(old_end, end, prot);
+                address_answer(old)
+            }
+            None => Done(ENOMEM),
+        }
     }
 
     fn put_stat(&mut self, i: usize, st: fs::Stat, buf: Va) -> i32 {

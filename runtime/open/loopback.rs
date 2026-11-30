@@ -209,6 +209,10 @@ impl End {
         p.fed[o] = now;
         Ok(n)
     }
+    /// Bytes waiting to be read here (FIONREAD).
+    pub fn pending(&self) -> usize {
+        self.pipe.borrow().to[self.side].len()
+    }
     /// Bytes wait to be read here that were sent within WAKE_NS of `now`.
     pub fn wakes(&self, now: u64) -> bool {
         let p = self.pipe.borrow();
