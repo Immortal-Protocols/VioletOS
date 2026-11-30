@@ -63,9 +63,10 @@ fn manifests_parse_and_never_widen() {
 
 #[test]
 fn cap_bits_match_the_trusted_ui() {
+    assert_eq!(Cap::InstallApps.bit(), 1 << 9);
     // sysui.rs Cap: NET 1<<0, MIC 1<<2, BLUETOOTH 1<<3, CAMERA 1<<4, HCI 1<<5.
     assert_eq!((Cap::Net.bit(), Cap::Mic.bit(), Cap::Bluetooth.bit(), Cap::Camera.bit(), Cap::Hci.bit()), (1, 4, 8, 16, 32));
-    let all: u8 = CAPS.iter().map(|(c, _)| c.bit()).fold(0, |a, b| { assert_eq!(a & b, 0); a | b });
+    let all: u16 = CAPS.iter().map(|(c, _)| c.bit()).fold(0, |a, b| { assert_eq!(a & b, 0); a | b });
     assert_eq!(all & PRIVILEGED, PRIVILEGED);
 }
 
@@ -132,6 +133,8 @@ fn consent_answers_are_kept_per_app() {
     assert_eq!(back.answer("scorer", Cap::System), None);
     assert_eq!(back.answer("scorer", Cap::Hci), None);
     assert_eq!(back.answer("scorer", Cap::Bluetooth), Some(true));
+    g.record("store", Cap::InstallApps, true);
+    assert_eq!(Grants::parse(&g.format()).answer("store", Cap::InstallApps), Some(true));
     // Changing an answer.
     g.record("scorer", Cap::Mic, true);
     assert_eq!(g.answer("scorer", Cap::Mic), Some(true));
@@ -139,7 +142,7 @@ fn consent_answers_are_kept_per_app() {
     assert_eq!(ask(&app, &g, "scorer", Cap::Net), Decision::Ask);
     // A grants file that says more than consent, or both ways, grants nothing more.
     let g = Grants::parse("a\tff\t0\nb\t1\t1\nbad line\nc\tzz\t0\n\t1\t0\n");
-    assert_eq!(g.rows, [("a".into(), CONSENT, 0), ("b".into(), 0, 1)]);
+    assert_eq!(g.rows, [("a".into(), CONSENT & 0xff, 0), ("b".into(), 0, 1)]);
     assert_eq!(g.answer("b", Cap::Net), Some(false));
     // Bounded.
     let mut g = Grants::default();
@@ -208,6 +211,7 @@ fn devices_and_commands() {
     assert_eq!(device_cap("/dev/violet/mic2"), Err(()));
     assert_eq!(device_cap("/dev/null"), Ok(None));
     assert_eq!(device_cap("/data/mic"), Ok(None));
+    assert_eq!(sys_cap("install-app x abc Title"), Some(Cap::InstallApps));
     for line in ["open /apps/x", "launch /apps/x", "install x X", "uninstall x", "shield-agent pull", "shield-mode strict", "shield-release x", "update info", "update write 8", "update apply"] {
         assert_eq!(sys_cap(line), Some(Cap::System), "{line}");
     }

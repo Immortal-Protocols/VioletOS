@@ -79,10 +79,12 @@ pub enum Cap {
     /// Shield settings and link, the Agent's staging file, listening to the
     /// microphone from behind other apps.
     System = 7,
+    /// Add ordinary apps to Home. Bit 8 is reserved for the pairing prompt.
+    InstallApps = 9,
 }
 
 /// Each capability and its word in a manifest.
-pub const CAPS: [(Cap, &str); 8] = [
+pub const CAPS: [(Cap, &str); 9] = [
     (Cap::Net, "net"),
     (Cap::AudioOut, "audio-out"),
     (Cap::Mic, "mic"),
@@ -91,10 +93,11 @@ pub const CAPS: [(Cap, &str); 8] = [
     (Cap::Hci, "hci"),
     (Cap::WifiAdmin, "wifi-admin"),
     (Cap::System, "system"),
+    (Cap::InstallApps, "install-apps"),
 ];
 
 impl Cap {
-    pub fn bit(self) -> u8 {
+    pub fn bit(self) -> u16 {
         1 << self as u8
     }
     pub fn name(self) -> &'static str {
@@ -111,10 +114,10 @@ impl Cap {
 
 /// Only the boot image's manifests can grant these. Raw HCI is one: an app
 /// with it could pair, read every link's traffic and spoof the system's.
-pub const PRIVILEGED: u8 = 1 << Cap::WifiAdmin as u8 | 1 << Cap::System as u8 | 1 << Cap::Hci as u8;
+pub const PRIVILEGED: u16 = 1 << Cap::WifiAdmin as u8 | 1 << Cap::System as u8 | 1 << Cap::Hci as u8;
 /// An Agent-built app gets these only with the user's consent (the trusted
 /// UI has a prompt for each: sysui.rs `Cap::words`).
-pub const CONSENT: u8 = 1 << Cap::Net as u8 | 1 << Cap::Mic as u8 | 1 << Cap::Camera as u8 | 1 << Cap::Bluetooth as u8;
+pub const CONSENT: u16 = 1 << Cap::InstallApps as u8 | 1 << Cap::Net as u8 | 1 << Cap::Mic as u8 | 1 << Cap::Camera as u8 | 1 << Cap::Bluetooth as u8;
 
 /// Where the running program's bytes came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

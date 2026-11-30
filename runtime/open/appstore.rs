@@ -528,20 +528,21 @@ impl Store {
         Ok(())
     }
 
-    /// Store downloads can add scripts only. They cannot replace a program, unpack a
+    /// Installers can add ordinary apps. They cannot replace a program, unpack a
     /// runtime package or touch a transfer in progress in the Agent's staging file.
-    pub fn add_python(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, digest: &str, time: u32) -> Result<(), &'static str> {
+    pub fn add_app(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, digest: &str, time: u32) -> Result<(), &'static str> {
         self.check_target(fs, name)?;
-        if !name.starts_with("py") || name.len() != NEW_NAME || !name[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("bad store app id");
-        }
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("bad download digest");
         }
         let path = alloc::format!("/tmp/get-{digest}");
         let data = fs.contents(&path).ok_or("download missing")?;
-        if data.len() > 256 * 1024 || !super::policy::envelope(data).1.starts_with(b"#!/bin/python3\n") {
-            return Err("not a supported Python script");
+        // VGZ packages populate /bin and /lib. Only the system installer can
+        // add them. Bundles mount under the new app's own /apps directory.
+        let bundle = super::bundle::is_bundle(data);
+        let limit = if bundle { super::bundle::MAX_BUNDLE as usize } else { MAX_PROGRAM };
+        if data.is_empty() || data.len() > limit || is_package(data) {
+            return Err("expected an app program or bundle");
         }
         let hash = super::sha256(data);
         if !hash.iter().zip(digest.as_bytes().chunks_exact(2)).all(|(b, pair)| {
@@ -555,7 +556,9 @@ impl Store {
         if fs.stat(&alloc::format!("/apps/{name}")).is_some() {
             return Err("name already in use");
         }
-        let owned = data.to_vec();
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(data.len()).map_err(|_| "not enough memory to install")?;
+        owned.extend_from_slice(data);
         self.commit_program(fs, m, name, title, time, owned).map(|_| ())
     }
 

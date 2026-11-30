@@ -487,19 +487,28 @@ fn store_python_download_preserves_agent_staging_and_survives_restart() {
     let fs = &mut w.rt.fs;
     *fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = b"agent transfer".to_vec();
     *fs.writable(&path, true, true, 0).unwrap() = b"#!/bin/python3\nchanged".to_vec();
-    assert_eq!(store.add_python(fs, &mut Io, name, "Tally", &hash, 0), Err("download changed"));
+    assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &hash, 0), Err("download changed"));
     *fs.writable(&path, true, true, 0).unwrap() = source.to_vec();
     for _ in 0..2 {
-        store.add_python(fs, &mut Io, name, "Tally", &hash, 0).unwrap();
+        store.add_app(fs, &mut Io, name, "Tally", &hash, 0).unwrap();
     }
     assert_eq!(fs.contents(crate::open::policy::STAGED), Some(b"agent transfer".as_slice()));
     assert_eq!(store.entries.len(), 1);
     let other = b"#!/bin/python3\nprint(456)\n";
     let other_sum = crate::open::sha256(other).iter().map(|b| format!("{b:02x}")).collect::<String>();
     *fs.writable(&format!("/tmp/get-{other_sum}"), true, true, 0).unwrap() = other.to_vec();
-    assert_eq!(store.add_python(fs, &mut Io, name, "Tally", &other_sum, 0), Err("remove existing version first"));
+    assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &other_sum, 0), Err("remove existing version first"));
+    let package = b"VGZ1\0\0\0\0system runtime";
+    let sum = crate::open::sha256(package).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    *fs.writable(&format!("/tmp/get-{sum}"), true, true, 0).unwrap() = package.to_vec();
+    assert!(store.add_app(fs, &mut Io, "runtime", "Runtime", &sum, 0).is_err());
+    let native = program("native");
+    let sum = crate::open::sha256(&native).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    *fs.writable(&format!("/tmp/get-{sum}"), true, true, 0).unwrap() = native.clone();
+    store.add_app(fs, &mut Io, "native", "Native", &sum, 0).unwrap();
     let (image, kept, _) = off(w);
     let mut w = on(&image, &kept, 2);
     Store::load(&mut w.rt.fs, &mut Io);
     assert_eq!(app(&w, name).as_deref(), Some(source.as_slice()));
+    assert_eq!(app(&w, "native"), Some(native));
 }

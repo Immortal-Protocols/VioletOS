@@ -503,8 +503,8 @@ fn capability_names() {
     }
     assert_eq!(Cap::named("mic-background"), None);
     // policy.rs's CONSENT, as the bits a prompt may ask (kept in step by hand: policy_host.rs checks policy's side).
-    let consent: u32 = [Cap::NET, Cap::MIC, Cap::BLUETOOTH, Cap::CAMERA].iter().map(|c| c.0).sum();
-    assert_eq!(consent, 1 | 1 << 2 | 1 << 3 | 1 << 4);
+    let consent: u32 = [Cap::NET, Cap::MIC, Cap::BLUETOOTH, Cap::CAMERA, Cap::INSTALL_APPS].iter().map(|c| c.0).sum();
+    assert_eq!(consent, 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 9);
 }
 
 /// Review finding: a prompt raised and answered between two passes of the

@@ -144,12 +144,6 @@ pub fn request_consent(pid: u32, owner: &str, cap: Cap) -> Decision {
     }
 }
 
-/// This grant is kept only for the current boot and cleared on app replacement.
-pub fn python_installer(pid: u32, owner: &str) -> sysui::Decision {
-    let s = st();
-    s.consent.request(pid, owner, sysui::Cap(sysui::CAP_INSTALL_PYTHON), s.front == pid && pid != 0, s.asleep || s.word & (ST_LOCKED | ST_ENTRY) != 0)
-}
-
 /// App `pid`'s prompt for `cap` is up and unanswered: a system call that
 /// needs the answer waits for it (Wait::Consent) and then runs again.
 pub fn pending(pid: u32, cap: Cap) -> bool {
@@ -481,7 +475,7 @@ impl Runtime {
                 alloc::format!("{}\n", r.arg)
             }
             ("consent", Some(word)) => {
-                let Some(cap) = Cap::parse(word) else { return String::from("error usage: consent net|mic|camera|bluetooth\n") };
+                let Some(cap) = Cap::parse(word) else { return String::from("error usage: consent net|mic|camera|bluetooth|install-apps\n") };
                 // Only a power the app's manifest declares, still unanswered, raises a prompt.
                 String::from(match self.consent_verb(i, cap) {
                     Decision::Allow => "allow\n",

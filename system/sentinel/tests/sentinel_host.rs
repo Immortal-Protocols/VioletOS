@@ -30,9 +30,9 @@ use policy::port::{self, Fault};
 use policy::{Cap, Decision, Origin};
 
 const KEY: [u8; 32] = [7; 32];
-const INSTALLED: &str = "caps: net mic camera audio-out bluetooth hci wifi-admin system\ndata: networks\n";
+const INSTALLED: &str = "caps: net mic camera audio-out bluetooth hci wifi-admin system install-apps\ndata: networks\n";
 const SETTINGS: &str = "caps: wifi-admin system audio-out\ndata: networks relay\ntmp: .ota-chunk\n";
-const CAPS: [Cap; 8] = [Cap::Net, Cap::AudioOut, Cap::Mic, Cap::Bluetooth, Cap::Camera, Cap::Hci, Cap::WifiAdmin, Cap::System];
+const CAPS: [Cap; 9] = [Cap::Net, Cap::AudioOut, Cap::Mic, Cap::Bluetooth, Cap::Camera, Cap::Hci, Cap::WifiAdmin, Cap::System, Cap::InstallApps];
 const ORIGINS: [Origin; 3] = [Origin::Image, Origin::Installed, Origin::Other];
 const PATHS: [&str; 22] = [
     "/", "/apps", "/apps/notes/main.py", "/apps/.agent-install", "/bin/python3", "/lib/libc.so", "/etc/hosts", "/data", "/data/notes", "/data/notes/a.txt",
@@ -259,7 +259,7 @@ fn the_stub_answers_exactly_what_the_sentinel_decides() {
     let long = format!("log {}", "x".repeat(5000));
     let accented = format!("{} join", "\u{e9}".repeat(40));
     for line in [
-        "open /apps/notes", "launch notes", "install x", "uninstall x", "shield-agent push abc", "shield-mode strict", "shield-release notes", "update check", "wifi join home", "wifi leave",
+        "open /apps/notes", "launch notes", "install x", "install-app x abc Title", "uninstall x", "shield-agent push abc", "shield-mode strict", "shield-release notes", "update check", "wifi join home", "wifi leave",
         "wifi scan", "wifi", "relay on", "relay", "mic on", "sound 440", "volume 5", "home", "status", "get city", "set city Paris", "time", "wakelock on", "", "   ", "  wifi   join  x ",
         long.as_str(), accented.as_str(),
     ] {

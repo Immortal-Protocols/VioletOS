@@ -25,6 +25,7 @@ pub use trusted::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cap(pub u32);
 impl Cap {
+    pub const INSTALL_APPS: Cap = Cap(CAP_INSTALL_APPS);
     pub const NET: Cap = Cap(CAP_NET);
     pub const MIC: Cap = Cap(CAP_MIC);
     pub const CAMERA: Cap = Cap(CAP_CAMERA);
@@ -36,6 +37,7 @@ impl Cap {
     }
     pub fn named(name: &str) -> Option<Cap> {
         Some(match name {
+            "install-apps" => Cap::INSTALL_APPS,
             "net" => Cap::NET,
             "mic" => Cap::MIC,
             "camera" => Cap::CAMERA,
@@ -205,7 +207,7 @@ const RULES: [(&str, u8); 13] = [
     ("bt", USB | NOT_LOCKED),
     ("open", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
     ("launch", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
-    ("get-python", FRONT | NOT_LOCKED | NOT_COVERED),
+    ("install-app", FRONT | SYSTEM | NOT_LOCKED | NOT_COVERED),
     ("home", FRONT | NOT_LOCKED | NOT_COVERED),
     ("apps", FRONT | NOT_LOCKED | NOT_COVERED),
     ("volume", FRONT | SYSTEM),

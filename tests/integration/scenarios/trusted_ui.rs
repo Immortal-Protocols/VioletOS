@@ -90,7 +90,7 @@ fn consent_is_policys_answer_for_an_image_app_and_no_prompt_comes_up() {
     assert_eq!(w.app(probe).sys("consent mic"), "deny");
     assert_eq!(w.app(probe).sys("consent hci"), "deny");
     assert_eq!(w.app(probe).open("/dev/violet/camera", O_RDONLY), Err(EACCES));
-    assert_eq!(w.app(probe).sys("consent everything"), "error usage: consent net|mic|camera|bluetooth");
+    assert_eq!(w.app(probe).sys("consent everything"), "error usage: consent net|mic|camera|bluetooth|install-apps");
     assert_eq!(w.logged("trusted ui: prompt"), 0);
     assert_eq!(w.mode(), Mode::App);
 }
@@ -232,23 +232,24 @@ fn the_phone_locks_itself_when_left_alone() {
 }
 
 #[test]
-fn adding_python_apps_requires_the_system_prompt_and_forgets_the_grant_on_replacement() {
-    use crate::open::{sysui, trusted_ui};
+fn installing_apps_uses_the_manifest_and_normal_system_consent() {
     let mut w = phone();
-    w.install("store", "caps: net");
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("consent install-apps"), "allow");
+    w.install("reader", "caps: net");
+    let reader = w.open_app("reader");
+    assert_eq!(w.app(reader).sys("consent install-apps"), "deny");
+    w.install("store", "caps: install-apps");
     let store = w.open_app("store");
-    let pid = w.app(store).pid();
-    let cap = sysui::Cap(sysui::CAP_INSTALL_PYTHON);
-    let ask = || trusted_ui::with(|s| s.consent.request(pid, "store", cap, s.front == pid, false));
-    assert_eq!(ask(), sysui::Decision::Prompt);
+    assert_eq!(w.app(store).sys("consent install-apps"), "pending");
     w.settle();
     assert_eq!(w.mode(), Mode::Prompt);
     assert!(band_is_system(&w));
     w.answer_prompt(true);
-    assert_eq!(ask(), sysui::Decision::Allow);
-    trusted_ui::forget_consent("store");
-    assert_eq!(ask(), sysui::Decision::Prompt);
+    assert_eq!(w.app(store).sys("consent install-apps"), "allow");
+    w.rt.forget_consent("store");
+    assert_eq!(w.app(store).sys("consent install-apps"), "pending");
     w.settle();
     w.answer_prompt(false);
-    assert_eq!(ask(), sysui::Decision::Deny);
+    assert_eq!(w.app(store).sys("consent install-apps"), "deny");
 }
