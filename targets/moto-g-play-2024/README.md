@@ -226,6 +226,12 @@ remained responsive on Home for 90 seconds. Fogona skips the launcher's
 virtual radio restore, so Settings and the saved-network connector control
 when RF scanning starts.
 
+A RAM trial that kept the modem services running with WLFW activation
+disabled also stalled. Its last status was a TFTP acknowledgment for a
+block of the WLAN DSP firmware. This reproduces the stall before RF
+scanning and narrows further investigation to modem bring-up and firmware
+transport.
+
 ## Boot slots and handset acceptance
 
 On November 28, 2026, stock Android completed boot on slot A and the
