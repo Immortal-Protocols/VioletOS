@@ -438,4 +438,19 @@ impl Fs {
     pub fn resolve_app_entry(&self, path: &str) -> Option<&str> {
         self.bundle_entries.get(path).map(|s| s.as_str())
     }
+    /// Is a program running as `app_path` (App::path) the one started from
+    /// `path` (the /apps/NAME a tap or "open" names)? A bundle's app runs as
+    /// its entrypoint (mod.rs `launch`).
+    pub fn started_from(&self, app_path: &str, path: &str) -> bool {
+        app_path == path || self.resolve_app_entry(path) == Some(app_path)
+    }
+    /// The /apps/NAME that a program running as `app_path` was started
+    /// from: a bundle's entrypoint is its folder (what Home lists), any other
+    /// program itself.
+    pub fn started_as<'a>(&self, app_path: &'a str) -> &'a str {
+        match app_path.strip_prefix("/apps/").and_then(|r| r.find('/')).map(|n| &app_path[..6 + n]) {
+            Some(root) if self.resolve_app_entry(root) == Some(app_path) => root,
+            _ => app_path,
+        }
+    }
 }

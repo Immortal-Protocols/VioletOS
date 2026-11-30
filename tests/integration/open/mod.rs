@@ -136,11 +136,16 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 pub struct Entry {
     pub name: String,
     pub package: bool,
+    /// A read-only VBDL1 bundle mounted at /apps/NAME/... (fs.rs `mount_bundle`).
+    pub bundle: bool,
     pub manifest: String,
 }
 #[derive(Default)]
 pub struct Store {
     pub entries: Vec<Entry>,
+    /// The bytes of the mounted bundles' files, by path: what the phone
+    /// reads from Storage through the app store's window (data.rs `AppWindow`).
+    pub bundled: Vec<(String, Vec<u8>)>,
 }
 
 /// An open file description (device.rs `OpenFile`, what the front needs).

@@ -576,6 +576,16 @@ impl Runtime {
         u64::from_le_bytes(b)
     }
 
+    /// Was app `i` started from `path` (an /apps/NAME a tap or "open"
+    /// names)? An installed bundle's app runs as its entrypoint (`launch`).
+    pub fn started_from(&self, i: usize, path: &str) -> bool {
+        self.apps[i].as_ref().is_some_and(|a| self.fs.local().started_from(&a.path, path))
+    }
+    /// The /apps/NAME a program running as `path` was started from (fs.rs).
+    pub fn started_as<'a>(&self, path: &'a str) -> &'a str {
+        self.fs.local().started_as(path)
+    }
+
     /// Start a program from the file system. Scripts name their interpreter
     /// on a "#!" line; a ".py" file without one runs under /bin/python3.
     pub fn launch(&mut self, path: &str, args: &[String], caller: Option<usize>) -> Result<usize, String> {
@@ -585,9 +595,13 @@ impl Runtime {
         let st = self.fs.stat(path).ok_or_else(|| alloc::format!("{} not found", path))?;
         let mut program = String::from(path);
         let mut argv: Vec<String> = Vec::new();
+        // What the app runs as (App::path: /proc/self/exe, so musl's $ORIGIN):
+        // an installed bundle's entrypoint, /apps/NAME/bin/..., not its folder.
+        let mut app_path = String::from(path);
         if st.mode & fs::S_IFMT == fs::S_IFDIR {
             if let Some(ep) = self.fs.local().resolve_app_entry(path) {
                 program = String::from(ep);
+                app_path = program.clone();
             } else {
                 for main in ["main", "main.py"] {
                     let p = alloc::format!("{}/{}", path, main);
@@ -717,7 +731,7 @@ impl Runtime {
         let mut app = App {
             pid,
             name,
-            path: String::from(path),
+            path: app_path,
             space,
             cnode,
             threads: Vec::new(),
@@ -1281,7 +1295,7 @@ impl Runtime {
         }
         // A new build replaces the copy that is running.
         for i in 0..MAX_APPS {
-            if self.apps[i].as_ref().map_or(false, |a| a.path == path) {
+            if self.started_from(i, &path) {
                 log!("replacing the running {}", path);
                 self.reap(i);
             }

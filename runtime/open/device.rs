@@ -469,7 +469,7 @@ impl Runtime {
             let shown: String = title.as_deref().unwrap_or(name).chars().take(16).collect();
             let scale = if h == ROW_H { if title.is_some() { 5 } else { 4 } } else if h >= 52 { 4 } else { 3 };
             text(72, y + (h - 12 - 7 * scale) / 2, &shown, scale, INK);
-            match self.apps.iter().flatten().find(|a| a.path == *path) {
+            match (0..MAX_APPS).find(|&n| self.started_from(n, path)).and_then(|n| self.apps[n].as_ref()) {
                 Some(a) if a.frozen.is_some() => {
                     fill(42, y, 10, h - 12, ALERT);
                     if h == ROW_H {
@@ -522,7 +522,7 @@ impl Runtime {
         let row = (y - ROW_Y) / row_height(entries.len());
         let Some(path) = entries.into_iter().nth(row) else { return };
         crate::log!("app list: tap at {},{} -> {}", x, y, path);
-        if let Some(i) = (0..MAX_APPS).find(|&i| self.apps[i].as_ref().map_or(false, |a| a.path == path)) {
+        if let Some(i) = (0..MAX_APPS).find(|&i| self.started_from(i, &path)) {
             self.set_foreground(Some(i));
             self.refresh(i);
             self.lifecycle(i, LIFECYCLE_FOCUS_GAINED);
@@ -1280,7 +1280,7 @@ impl Runtime {
             // Bring an app to the front, starting it if it is not running.
             Some("open") => match words.next() {
                 Some(path) => {
-                    if let Some(n) = (0..MAX_APPS).find(|&n| self.apps[n].as_ref().map_or(false, |a| a.path == path)) {
+                    if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, path)) {
                         if self.foreground != Some(n) {
                             self.set_foreground(Some(n));
                             self.shield_fronted(i, n); // Violet Shield: who put it in front
@@ -1393,7 +1393,7 @@ impl Runtime {
                 let title: Vec<&str> = words.collect();
                 let now = (self.clock(0) / 1_000_000_000) as u32;
                 let _lowered = sys::Lowered::new();
-                let running = self.apps.iter().position(|app| app.as_ref().is_some_and(|a| a.path == installed));
+                let running = (0..MAX_APPS).find(|&n| self.started_from(n, &installed));
                 let r = if verb == "install" {
                     self.store.install(self.fs.local_mut(), &mut super::data::AppWindow, name, &title.join(" "), now).map(|(bytes, after_restart)| {
                         // A successful install invalidates only this app's old process.
@@ -1455,7 +1455,7 @@ impl Runtime {
             // its screen surface), in KiB. "@sys memory" over USB.
             Some("memory") => alloc::format!("{}\n", self.memory_report(i)),
             Some("running") => {
-                let paths: Vec<&str> = self.apps.iter().flatten().map(|a| a.path.as_str()).collect();
+                let paths: Vec<&str> = self.apps.iter().flatten().map(|a| self.started_as(&a.path)).collect();
                 alloc::format!("{}\n", paths.join(" "))
             }
             // Live voice glow state from the Agent app (or USB diagnostics):

@@ -201,6 +201,53 @@ fn an_installed_apps_declared_power_is_the_users_to_grant() {
     assert_eq!(w.app(again).socket(AF_INET, SOCK_STREAM), Err(EACCES));
 }
 
+/// A VBDL1 bundle is one app: its entrypoint runs as itself (/proc/self/exe,
+/// musl's $ORIGIN), and the helpers it starts from its own /apps/NAME/libexec
+/// hold the powers the user granted the bundle. Nothing outside the sealed
+/// bundle does: another app starting the same helper, a copy of it, or a
+/// file written over a bundle path.
+#[test]
+fn a_bundles_helpers_run_under_its_manifest_and_nothing_else_does() {
+    let mut w = World::boot(Image::new());
+    w.install("notes", "caps: net\n");
+    let files = [("bin/browser", program("browser")), ("libexec/net", program("browser-net"))];
+    w.install_bundle("browser", "caps: net\n", "bin/browser", &files);
+    let browser = w.open_app("browser");
+    let main = w.rt.apps[browser].as_ref().unwrap().path.clone();
+    assert_eq!(main, "/apps/browser/bin/browser", "runs as its entrypoint");
+    assert_eq!(w.rt.apps[browser].as_ref().unwrap().owner, "browser");
+    // Taps, "open" and Home's running list still know it as /apps/browser.
+    assert!(w.rt.fs.started_from(&main, "/apps/browser") && !w.rt.fs.started_from(&main, "/apps/notes"));
+    assert_eq!(w.rt.fs.started_as(&main), "/apps/browser");
+    assert_eq!(w.rt.fs.started_as("/apps/browser/libexec/net"), "/apps/browser/libexec/net");
+    assert_eq!(w.rt.fs.started_as("/apps/notes"), "/apps/notes");
+    // Its declared net is the user's to grant, as for any installed app.
+    assert_eq!(w.app(browser).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
+    w.answer_prompt(true);
+    assert!(w.app(browser).socket(AF_INET, SOCK_STREAM).is_ok());
+    // Its own helper (an execve from inside the bundle) holds the same grant.
+    let helper = w.start("/apps/browser/libexec/net", Some(browser)).unwrap();
+    assert_eq!(w.rt.apps[helper].as_ref().unwrap().owner, "browser");
+    assert!(w.app(helper).holds(Cap::Net), "the bundle's helper lost its manifest");
+    assert!(w.app(helper).socket(AF_INET, SOCK_STREAM).is_ok());
+    assert!(!w.app(helper).holds(Cap::System));
+    // Another app starting the bundle's helper is still that app, minimal.
+    let notes = w.open_app("notes");
+    let borrowed = w.start("/apps/browser/libexec/net", Some(notes)).unwrap();
+    assert_eq!(w.rt.apps[borrowed].as_ref().unwrap().owner, "notes");
+    assert_eq!(w.app(borrowed).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    // A copy outside the bundle (one it wrote to /tmp), started by the bundle, is minimal.
+    let copy = program("browser-net");
+    w.rt.fs.writable("/tmp/net", true, true, 0).unwrap().extend_from_slice(&copy);
+    let outside = w.start("/tmp/net", Some(browser)).unwrap();
+    assert_eq!(w.rt.apps[outside].as_ref().unwrap().owner, "browser");
+    assert!(!w.app(outside).holds(Cap::Net), "a program outside the bundle ran under its manifest");
+    // A file written over a bundle path is not the sealed bundle's.
+    w.rt.fs.writable("/apps/browser/libexec/net", true, true, 0).unwrap().extend_from_slice(&copy);
+    let shadow = w.start("/apps/browser/libexec/net", Some(browser)).unwrap();
+    assert!(!w.app(shadow).holds(Cap::Net), "a file over a bundle path ran under its manifest");
+}
+
 #[test]
 fn uninstalling_an_app_removes_its_data_and_answers() {
     let mut w = World::boot(Image::new());

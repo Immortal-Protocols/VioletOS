@@ -580,7 +580,8 @@ impl Runtime {
     /// title the installer chose). Upper case, at most 20 letters.
     fn app_title(&self, i: usize) -> (String, bool) {
         let Some(a) = self.apps[i].as_ref() else { return (String::new(), false) };
-        let name = a.path.trim_start_matches("/apps/");
+        // The app's own name: an installed bundle runs as /apps/NAME/bin/....
+        let name = a.path.strip_prefix("/apps/").map_or(a.path.as_str(), |r| r.split('/').next().unwrap_or(r));
         let installed = self.fs.from_layer(&a.path) || a.new_hash;
         let listed = core::str::from_utf8(self.fs.contents("/apps/.home").unwrap_or(&[])).unwrap_or("");
         let title = listed.lines().filter(|_| !installed).find_map(|l| l.strip_prefix(name)?.strip_prefix('\t')).unwrap_or(name);

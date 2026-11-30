@@ -135,6 +135,10 @@ mod bridged {
         pub fn image_contents(&self, path: &str) -> Option<&'static [u8]> {
             self.local.image_contents(path)
         }
+        /// A file of a mounted VBDL1 bundle (fs.rs `bundle_file`); never /data.
+        pub fn bundle_file(&self, path: &str) -> Option<&super::super::fs::BundleBacking> {
+            self.local.bundle_file(path)
+        }
         /// The bytes of a file here; None for /data (`with`, `read_at_as`).
         pub fn contents(&self, path: &str) -> Option<&[u8]> {
             if bridged(path) { None } else { self.local.contents(path) }
