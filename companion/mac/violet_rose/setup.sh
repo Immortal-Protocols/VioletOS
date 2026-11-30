@@ -25,7 +25,7 @@ for id in NbpkqMVS3CJeq2j8 4SZHfMpw-p46Ywgs vjFyp2BcCyTlUmYb NIWIOv5vTi5eRMj8 bX
           nGzMHMPAWGaJFHOo LMDIYE0Oa377Qh6Z 40QrMVgAxFiUnP9f d9XCyhjo4JhkHF1d; do
   "$hf" download gradium/phonon-voices "voices/$id.safetensors" >/dev/null
 done
-# Rose answers plain conversation with this model (local_chat.py); Violet Agent runs her offline, so it is fetched here.
+# Rose answers plain conversation with this model (local_chat.py). She downloads it herself on first start when it is missing; fetching it here saves that wait.
 if [[ "${1:-}" != "--no-local-chat" ]]; then
   "$hf" download "${VIOLET_ROSE_LOCAL_BRAIN:-mlx-community/Qwen3.5-35B-A3B-4bit}" >/dev/null
 fi

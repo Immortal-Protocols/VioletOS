@@ -21,8 +21,12 @@ from __future__ import annotations
 
 import os
 import queue
+import shutil
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 from rose.brain import GEN_FAST, IM_END, Sampling, user_segment
 from rose.runtime import BACKGROUND, TALK
@@ -31,6 +35,8 @@ REPO = os.environ.get("VIOLET_ROSE_LOCAL_BRAIN", "mlx-community/Qwen3.5-35B-A3B-
 ROUTE_PROBE = "Route:"
 CHAT_SAMPLING = Sampling(temperature=0.6, top_p=0.8, top_k=20, max_tokens=300)
 ROUTE_SAMPLING = Sampling(temperature=0.0, max_tokens=3)
+# Room to leave on the disk besides the model (about 19 GB) before downloading it.
+DOWNLOAD_ROOM = 30e9
 # Rebuild the context from the latest turns past this many tokens.
 MAX_TOKENS = 24000
 KEEP_TURNS = 40
@@ -74,9 +80,16 @@ class LocalChat:
         from rose.brain import Brain
 
         t = time.monotonic()
+        load = lambda: Brain(self.repo)  # noqa: E731
         try:
-            self.brain = self.runtime.run(lambda: Brain(self.repo), priority=BACKGROUND, name="local-brain-load",
-                                          timeout=900)
+            try:
+                self.brain = self.runtime.run(load, priority=BACKGROUND, name="local-brain-load", timeout=900)
+            except Exception as missing:
+                # Not on this Mac yet (or half downloaded): fetch it while Codex answers every turn, then load it.
+                if not self._download(missing):
+                    raise
+                t = time.monotonic()
+                self.brain = self.runtime.run(load, priority=BACKGROUND, name="local-brain-load", timeout=900)
             self._rebuild()
         except Exception as exc:  # Rose goes on with Codex for every turn
             self.failed = f"{type(exc).__name__}: {exc}"
@@ -84,6 +97,34 @@ class LocalChat:
             return
         self.ready.set()
         self.log(f"[violet] local chat ready ({self.repo.split('/')[-1]}) in {time.monotonic() - t:.1f} s")
+
+    def _download(self, why: Exception) -> bool:
+        """Fetch the model into the Hugging Face cache. Violet Agent runs Rose offline (HF_HUB_OFFLINE=1),
+        so this one download runs in its own process with the network allowed. Resumes a partial one."""
+
+        if Path(self.repo).exists():
+            return False  # a local path that does not load: nothing to fetch
+        hf = Path(sys.executable).with_name("hf")
+        cache = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+        cache.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(cache).free
+        if free < DOWNLOAD_ROOM:
+            self.log(f"[violet] local chat: {self.repo} is not here and the disk has {free / 1e9:.0f} GB free "
+                     f"(needs {DOWNLOAD_ROOM / 1e9:.0f}); every turn goes to Codex")
+            return False
+        self.log(f"[violet] local chat: downloading {self.repo} ({type(why).__name__} loading it); "
+                 "Codex answers every turn until it is ready")
+        env = {k: v for k, v in os.environ.items() if k not in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")}
+        t = time.monotonic()
+        for attempt in range(3):
+            done = subprocess.run([str(hf), "download", self.repo], env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if done.returncode == 0:
+                self.log(f"[violet] local chat: downloaded {self.repo} in {(time.monotonic() - t) / 60:.1f} min")
+                return True
+            self.log(f"[violet] local chat: download failed ({done.stderr.strip().splitlines()[-1:] or ['?']})")
+            time.sleep(30 * (attempt + 1))
+        return False
 
     def _rebuild(self) -> None:
         """A fresh sequence: the system prompt and the latest turns, then a warm-up that is forgotten."""
