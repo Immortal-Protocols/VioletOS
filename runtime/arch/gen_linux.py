@@ -55,6 +55,7 @@ memfd_create membarrier sched_getaffinity sched_setaffinity
 clock_gettime clock_settime clock_getres clock_nanosleep nanosleep timer_gettime timer_settime
 timerfd_create timerfd_gettime timerfd_settime utimensat futex ppoll 
 timer_delete timer_getoverrun getpriority setpriority close_range inotify_init1
+seccomp landlock_create_ruleset landlock_add_rule landlock_restrict_self
 """.split()
 
 # Calls that exist on both but whose register packing or structure layout
