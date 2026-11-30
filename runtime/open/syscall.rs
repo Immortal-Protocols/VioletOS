@@ -1996,31 +1996,23 @@ impl Runtime {
     }
 
     /// The page cache of immutable file `path` (`/lib` and the rest of the
-    /// system image, or a sealed bundle's file): the object an app mapping
-    /// the same file already uses, else a new one. None for any other file
-    /// (its mapping is read in at mmap, as before).
+    /// system image, or a sealed bundle's file): the object kept for it (an
+    /// app maps it, or one did: memory.rs pagein.rs `object`), else a new
+    /// one. None for any other file (its mapping is read in at mmap, as before).
     fn file_object(&self, path: &str) -> Option<Rc<super::memory::FileObj>> {
-        use super::memory::{FileObj, Source};
+        use super::memory::{pagein, Source};
         let local = self.fs.local();
         if !local.is_immutable_code(path) {
             return None;
         }
         let (key, len, source) = match local.bundle_file(path) {
-            #[cfg(target_os = "none")]
             Some(b) => (alloc::format!("{}\0bundle {} {} {}", path, b.first_sector, b.offset, b.len), u64::from(b.len), Source::Bundle(*b)),
-            #[cfg(not(target_os = "none"))]
-            Some(_) => return None,
             None => {
                 let bytes = local.image_bytes(path)?;
                 (alloc::format!("{}\0image {}", path, bytes.len()), bytes.len() as u64, Source::Bytes(bytes))
             }
         };
-        for app in self.apps.iter().flatten() {
-            if let Some(f) = app.space.files.iter().find(|f| f.object.key == key) {
-                return Some(f.object.clone());
-            }
-        }
-        FileObj::new(key, len, source).ok().map(Rc::new)
+        pagein::object(key, len, source)
     }
 
     /// mremap(old, old_len, new_len, flags): shrink, or grow in place into
@@ -2773,7 +2765,7 @@ impl Runtime {
     /// connect under way, a vfork parent).
     fn interruptible(&self, i: usize, slot: usize, w: &Wait) -> bool {
         let vfork_parent = self.apps[i].as_ref().is_some_and(|a| matches!(a.threads[slot].sig.waiting, signal::WaitFor::Vfork { .. }));
-        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::Yield)
+        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::Page | Wait::Yield)
     }
 
     /// Resume a stopped thread at `ctx`, through the handler of the next
@@ -3425,6 +3417,10 @@ impl Runtime {
         let limit = self.app_limit.min(self.untypeds.len());
         let Some(j) = self.apps[..limit].iter().position(|a| a.is_none()) else { return Done(EAGAIN) };
         let (resident, _) = self.apps[i].as_ref().unwrap().space.usage();
+        // The page cache kept for apps that ran goes before a fork is refused.
+        if self.pool.available() < resident + FORK_SPARE {
+            super::memory::pagein::release_all();
+        }
         if self.pool.available() < resident + FORK_SPARE {
             return Done(ENOMEM);
         }

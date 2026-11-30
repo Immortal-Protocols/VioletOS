@@ -113,6 +113,9 @@ use sys::Object;
 /// slices that fit and what the pool holds (lifecycle::app_limit). Socket
 /// floors (slots.rs) are kept for this many. Fault badges are app << 12.
 pub const MAX_APPS: usize = 12;
+/// `wake`'s result for a thread in Wait::Page: an empty answer to its
+/// fault (no system call result is this).
+pub const PAGE_RESUME: i32 = i32::MIN;
 /// Pages one more app behind the front is budgeted in the pool: its two
 /// screen buffers and 2 MiB, for `app_limit`.
 const PER_APP_PAGES: usize = 2 * device::BUFFER_BYTES / sys::PAGE + 2 * sys::MIB_PAGES;
@@ -205,6 +208,11 @@ pub enum Wait {
     /// none), never interrupted. A thread spinning on it waits its turn
     /// instead of taking one round trip of the loop after another.
     Yield,
+    /// A page fault waiting for its page's fill, which Storage reads while
+    /// the loop serves on (memory.rs pagein.rs): answered (`PAGE_RESUME`)
+    /// when it lands or fails, and the thread faults again. Never
+    /// interrupted, never timed out.
+    Page,
     /// For a signal or a child (Thread.sig.waiting says which: pause,
     /// sigsuspend, sigtimedwait, wait4, a vfork parent); only syscall.rs
     /// wakes it. A timeout (sigtimedwait) answers EAGAIN.
@@ -499,6 +507,9 @@ impl Runtime {
         let book = manifest::Book::load(&mut fs);
         let app_limit = lifecycle::app_limit(MAX_APPS, untypeds.len(), pool.app_pages, RESERVE_PAGES, PER_APP_PAGES).max(1);
         log!("apps: up to {} at once ({} kernel slices, {} MiB of pool for apps)", app_limit, untypeds.len(), pool.app_pages / sys::MIB_PAGES);
+        // Sealed files' pages kept after their apps exit: an eighth of the
+        // apps' pool at most (the process manager's page cache holds a quarter).
+        memory::pagein::set_limit((pool.app_pages / 8) as u64);
         Ok(Runtime {
             app_limit,
             life: lifecycle::Book::default(),
@@ -926,6 +937,10 @@ impl Runtime {
     /// first, then cached, then Settings, then visible ones, least recently
     /// used first and an app with an audio stream last (lifecycle.rs).
     fn reclaim(&mut self, caller: Option<usize>) -> bool {
+        // The page cache kept for apps that ran goes before any app.
+        if memory::pagein::release_all() > 0 {
+            return true;
+        }
         self.update_pressure(sys::now_ns());
         let Some(v) = self.victim(caller, 3) else { return false };
         self.close_for_memory(v, "low memory");
@@ -1009,6 +1024,11 @@ impl Runtime {
         let Some(reply) = t.reply.take() else { return };
         t.wait = None;
         t.deadline = None;
+        if result == PAGE_RESUME {
+            // A fault (Wait::Page): an empty answer runs the thread again at the access.
+            sys::send(reply, &[]);
+            return self.k.reply_done(reply);
+        }
         let mut mrs = t.saved;
         if result == trusted_ui::RESTART {
             // Back onto the svc (saved[8] is past it: 4 bytes in ARM, 2 in Thumb): the call runs again as made.
@@ -1064,12 +1084,23 @@ impl Runtime {
                 let (pc, addr) = (r.mrs[0], vma::Va::from(r.mrs[1]));
                 // Read, write or instruction fetch: the region must allow it (vma.rs).
                 let access = vma::access(r.mrs[2], r.mrs[3]);
-                let mut resolved = self.apps[index].as_mut().unwrap().space.fault(&mut self.k, &mut self.pool, addr, access);
-                // Out of pages: close an app that matters less and try again.
-                // The app in front, Home or the agent may close any app
-                // behind; another app only frozen and cached ones, then
-                // itself (lifecycle.rs `fault_victim`).
+                let waiter = memory::pagein::Waiter { app: index, pid: self.apps[index].as_ref().unwrap().pid, slot };
+                let mut resolved = match self.apps[index].as_mut().unwrap().space.fault_or_wait(addr, access, Some(waiter)) {
+                    Some(done) => done,
+                    // A sealed bundle's page on its way from Storage: this
+                    // thread waits for it (Wait::Page), the loop serves on.
+                    None if self.park_fault(index, slot) => return,
+                    None => self.apps[index].as_mut().unwrap().space.fault(&mut self.k, &mut self.pool, addr, access),
+                };
+                // Out of pages: the page cache kept for apps that ran
+                // (memory.rs pagein.rs) goes first; then close an app that
+                // matters less and try again. The app in front, Home or the
+                // agent may close any app behind; another app only frozen
+                // and cached ones, then itself (lifecycle.rs `fault_victim`).
                 let valid = self.apps[index].as_ref().unwrap().space.find(addr).is_some_and(|v| access.allowed(v.prot));
+                if !resolved && valid && self.pool.available() == 0 && memory::pagein::release_all() > 0 {
+                    resolved = self.apps[index].as_mut().unwrap().space.fault(&mut self.k, &mut self.pool, addr, access);
+                }
                 if !resolved && valid && self.pool.available() == 0 {
                     self.update_pressure(sys::now_ns());
                 }
@@ -1110,6 +1141,49 @@ impl Runtime {
                 log!("{} (pid {}): fault {} at pc {:#x}", app.name, app.pid, r.label, r.mrs[0]);
                 app.exit_code = Some(132);
                 self.reap(index);
+            }
+        }
+    }
+
+    /// Thread `slot` of app `i` waits for its page's fill (Wait::Page), its
+    /// fault's answer kept. False if the answer could not be kept: the fault
+    /// is then served at once.
+    fn park_fault(&mut self, i: usize, slot: usize) -> bool {
+        let reply = self.k.slot();
+        if sys::save_caller(reply).is_err() || (sys::mcs() && self.k.refill_reply().is_err()) {
+            self.k.release(reply);
+            return false;
+        }
+        let t = &mut self.apps[i].as_mut().unwrap().threads[slot];
+        t.reply = Some(reply);
+        t.wait = Some(Wait::Page);
+        t.deadline = None;
+        true
+    }
+
+    /// Fills of sealed bundle pages that landed (or failed) since the last
+    /// pass (memory.rs pagein.rs): each thread that waited for one, if it
+    /// still does (its app may have ended, its slot gone to another), runs
+    /// again and faults again, served from the filled pages.
+    fn page_ins(&mut self) {
+        for w in memory::pagein::poll() {
+            let waiting = self.apps[w.app].as_ref().is_some_and(|a| a.pid == w.pid && a.threads.get(w.slot).is_some_and(|t| matches!(t.wait, Some(Wait::Page))));
+            if waiting {
+                contain::STATE.serve(w.app);
+                self.wake(w.app, w.slot, PAGE_RESUME);
+                contain::STATE.done();
+            }
+        }
+        // The check of a large bundle found at start (appstore.rs): a window
+        // of it at a time through the same queue, after any fill.
+        if self.store.verifying() {
+            if let Some(got) = memory::pagein::raw_take() {
+                self.store.verify_feed(self.fs.local_mut(), &mut data::AppWindow, got.as_deref());
+            }
+            if !memory::pagein::raw_busy() {
+                if let Some((first, count)) = self.store.verify_next() {
+                    memory::pagein::raw_send(first, count);
+                }
             }
         }
     }
@@ -1180,6 +1254,7 @@ impl Runtime {
                     Wait::Vsync { .. } => 0,
                     Wait::Signal => syscall::EAGAIN,
                     Wait::Sync { .. } => syscall::EIO,
+                    Wait::Page => PAGE_RESUME,
                 };
                 self.wake(index, slot, result);
                 self.waits.forget((index, slot));
@@ -1560,11 +1635,8 @@ impl Runtime {
         self.publish_clock();
         self.usb_requests();
         self.usb_installs();
-        // A large bundle found at start is hashed a few windows per pass
-        // (appstore.rs `verify_step`) and mounted once it checks out.
-        if self.store.verifying() {
-            self.store.verify_step(self.fs.local_mut(), &mut data::AppWindow, 4);
-        }
+        // (A large bundle found at start is hashed a window at a time as
+        // Storage reads it, and mounted once it checks out: `page_ins`.)
         let t1 = sys::now_ns();
         // With the poll, whether the lock screen is up: Runtime then keeps the
         // open apps in front, so no built-in screen is reachable behind it.
@@ -1880,6 +1952,7 @@ impl Runtime {
                     sys::relieve();
                 }
             }
+            self.page_ins();
             let t = sys::now_ns();
             self.meter.rest_ns += t.wrapping_sub(rest);
             self.check_waiters();
@@ -1914,7 +1987,7 @@ impl Runtime {
             return sys::yield_now();
         }
         let sleep = self.next_wake(now).saturating_sub(sys::now_ns());
-        if sleep < 50_000 || self.store.verifying() {
+        if sleep < 50_000 {
             return;
         }
         sys::timer_arm(sleep);
@@ -1972,7 +2045,7 @@ impl Runtime {
             let Some(app) = self.apps[index].as_ref().filter(|a| a.life.state != lifecycle::State::Frozen) else { continue };
             let Some(w) = app.threads.get(slot).and_then(|t| t.wait.as_ref()) else { continue };
             match w {
-                Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } => {}
+                Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } | Wait::Page => {}
                 Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
                 Wait::Yield => wake = now,
                 w if !polled(app, w) => {}
@@ -1981,6 +2054,9 @@ impl Runtime {
         }
         if let Some(t) = self.signal_wake(now) {
             wake = wake.min(t); // signal timers (syscall.rs)
+        }
+        if memory::pagein::busy() {
+            wake = wake.min(now + 200_000); // a fill (or the bundle check) with Storage: its answer
         }
         if data::wanted() {
             wake = wake.min(now + 100_000); // a sync waits on the write-back's passes
@@ -2202,6 +2278,12 @@ impl Runtime {
             return;
         }
         self.life.last_ns = now;
+        // The page cache kept for apps that ran: within its bound, and none
+        // while the process manager's heap (or this one's) runs low.
+        if (memory::manager_heap_free() as usize) < sys::MANAGER_HEAP_PAGES * sys::PAGE_KIB / 8 || heap::HEAP.stats().1 < heap::LOW_BYTES {
+            memory::pagein::release_all();
+        }
+        memory::pagein::trim();
         let p = self.update_pressure(now);
         for i in 0..MAX_APPS {
             let Some(app) = self.apps[i].as_ref() else { continue };
@@ -2235,6 +2317,10 @@ impl Runtime {
     /// it even when one fault drains the pool between two ticks.
     fn update_pressure(&mut self, now: u64) -> lifecycle::Pressure {
         let was = self.life.pressure;
+        // Memory short: the page cache no app maps goes first (memory.rs pagein.rs).
+        if lifecycle::pressure(self.pool.available(), RESERVE_PAGES, was) != lifecycle::Pressure::Normal {
+            memory::pagein::release_all();
+        }
         let p = lifecycle::pressure(self.pool.available(), RESERVE_PAGES, was);
         self.life.pressure = p;
         if was == lifecycle::Pressure::Normal && p != lifecycle::Pressure::Normal {

@@ -28,7 +28,7 @@ enum Object {
 #[path = "../../../runtime/open/pages.rs"]
 mod pages;
 
-struct Phone {
+pub(crate) struct Phone {
     server: Server,
     window: Vec<u8>,
     status: Vec<u32>,
@@ -53,7 +53,7 @@ impl Link for Wire {
 }
 
 /// A process manager with `pages` pool pages and four app slots, linked to this thread's runtime side.
-fn manager(pages: usize) -> Rc<RefCell<Phone>> {
+pub(crate) fn manager(pages: usize) -> Rc<RefCell<Phone>> {
     kernel::reset();
     *procmgr::ledger() = frames::Frames::new(0, u32::MAX);
     let server = Server::new(Kernel::new(), Pool::with_pages(pages), vec![501, 502, 503, 504], pages);
@@ -78,7 +78,7 @@ fn thread(j: usize, n: u32, rt: u64) -> Message {
 }
 
 /// A program loaded in slot `j` at the fixed layout, with one thread.
-fn started(j: usize, tag: &str) -> Space {
+pub(crate) fn started(j: usize, tag: &str) -> Space {
     let mut k = Kernel::new();
     let mut s = Space::new(&mut k, j as u32).expect("a new space");
     let mut nothing = ();
@@ -665,7 +665,7 @@ fn rights(phone: &Rc<RefCell<Phone>>, j: usize, va: u64) -> Option<(bool, bool)>
     kernel::sys::at(phone.borrow().server.spaces[j].as_ref().unwrap().pd, va)
 }
 
-fn word_at(s: &mut Space, va: u64) -> u32 {
+pub(crate) fn word_at(s: &mut Space, va: u64) -> u32 {
     let (mut k, mut p) = (Kernel::new(), ());
     let mut b = [0u8; 4];
     assert!(s.read(&mut k, &mut p, va, &mut b), "read at {va:#x}");
@@ -1106,4 +1106,343 @@ fn a_page_record_costs_the_process_manager_no_more_than_its_heap_is_sized_for() 
     // The 64-bit handset's heap holds every mapping its CSpace has slots for.
     let moto64 = pages::manager_heap_bytes(20, (2usize << 30) >> 12);
     assert!(moto64 <= 40 << 20 && moto64 > 8 << 20, "{moto64}");
+}
+
+// ---- the page cache kept across launches, and fills off the loop (memory.rs pagein.rs) ----
+
+use crate::open::fs::BundleBacking;
+use crate::open::memory::pagein::{self, Sectors, Waiter};
+use crate::open::memory::Source;
+
+/// The installed apps' extent as pagein.rs reaches it (data.rs `app_send`,
+/// `app_take`; the file bridge on AArch64): Storage reads a request while
+/// the loop goes on, here until the test lets it answer (`held`).
+#[derive(Default)]
+struct Extent {
+    bytes: Vec<u8>,
+    held: bool,
+    asked: Option<(u32, u32)>,
+    /// Requests sent (off the loop) and reads waited for (in the loop).
+    sends: u32,
+    reads: u32,
+    fail_next: bool,
+}
+impl Extent {
+    fn sectors(&self, first: u32, count: u32) -> Vec<u8> {
+        let (a, n) = (first as usize * 512, count as usize * 512);
+        let mut out = vec![0u8; n];
+        let have = self.bytes.len().saturating_sub(a).min(n);
+        out[..have].copy_from_slice(&self.bytes[a..a + have]);
+        out
+    }
+}
+struct Disk(Rc<RefCell<Extent>>);
+impl Sectors for Disk {
+    fn read(&mut self, first: u32, count: u32, out: &mut Vec<u8>) -> bool {
+        let mut e = self.0.borrow_mut();
+        e.reads += 1;
+        out.extend_from_slice(&e.sectors(first, count));
+        true
+    }
+    fn send(&mut self, first: u32, count: u32) -> bool {
+        let mut e = self.0.borrow_mut();
+        if e.asked.is_some() {
+            return false; // one request with Storage at a time
+        }
+        e.asked = Some((first, count));
+        e.sends += 1;
+        true
+    }
+    fn take(&mut self, out: &mut Vec<u8>) -> Option<bool> {
+        let mut e = self.0.borrow_mut();
+        let Some((first, count)) = e.asked else { return Some(false) };
+        if e.held {
+            return None;
+        }
+        e.asked = None;
+        if std::mem::take(&mut e.fail_next) {
+            return Some(false);
+        }
+        *out = e.sectors(first, count);
+        Some(true)
+    }
+}
+
+/// A sealed bundle's file of `n_pages` pages (page k's words say k) at a
+/// page-aligned offset of a bundle at sector 8, on an extent the test holds.
+fn bundle_file(n_pages: usize) -> (Rc<RefCell<Extent>>, BundleBacking) {
+    let page = 1usize << kernel::sys::PAGE_BITS;
+    let b = BundleBacking { first_sector: 8, offset: page as u32, len: (n_pages * page) as u32, mode: 0o644 };
+    let at = 8 * 512 + page;
+    let mut bytes = vec![0u8; at];
+    bytes.extend_from_slice(sealed_file(n_pages, page));
+    let e = Rc::new(RefCell::new(Extent { bytes, ..Extent::default() }));
+    pagein::host::set(Box::new(Disk(e.clone())));
+    (e, b)
+}
+fn key(path: &str, b: &BundleBacking) -> String {
+    format!("{}\0bundle {} {} {}", path, b.first_sector, b.offset, b.len)
+}
+/// `len` bytes of addresses in `s`, read-only, backed by `object` from its first page.
+fn map_file(s: &mut Space, object: &Rc<memory::FileObj>, len: u64) -> u64 {
+    let at = s.free_range(len + 0x10000).unwrap();
+    s.add(at, at + len, PROT_READ);
+    s.back(at, at + len, object.clone(), 0);
+    at
+}
+
+/// The first touch of a bundle page waits for nothing in the loop: the
+/// thread waits (mod.rs Wait::Page), Storage reads its window while other
+/// faults are served, a fault on a page whose fill is under way joins it,
+/// and once it lands the waiting threads fault again and are served from
+/// the filled pages, nothing read again.
+#[test]
+fn a_bundle_page_is_read_while_the_loop_serves_and_faults_on_it_join_the_one_fill() {
+    let phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let mut b = started(1, "b");
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let cluster = (proto::WINDOW as u64 / page).max(1);
+    let n_pages = 3 * cluster;
+    let (disk, backing) = bundle_file(n_pages as usize);
+    let object = pagein::object(key("/apps/web/lib/liblagom-web.so", &backing), u64::from(backing.len), Source::Bundle(backing)).unwrap();
+    let len = n_pages * page;
+    let (at_a, at_b) = (map_file(&mut a, &object, len), map_file(&mut b, &object, len));
+    let (wa, wb) = (Waiter { app: 0, pid: 10, slot: 0 }, Waiter { app: 1, pid: 11, slot: 2 });
+    // App a's thread touches a page: it waits; one request goes to Storage.
+    let first = (cluster - 1).min(1);
+    disk.borrow_mut().held = true;
+    assert_eq!(a.fault_or_wait(at_a + first * page + 8, Access::Read, Some(wa)), None, "the fault waited in the loop");
+    assert_eq!((disk.borrow().sends, disk.borrow().reads), (1, 0));
+    assert_eq!(procmgr::ledger().sealed, 0);
+    // App b's thread touches a page of the same window: it joins that fill.
+    let last = cluster - 1;
+    assert_eq!(b.fault_or_wait(at_b + last * page, Access::Read, Some(wb)), None);
+    assert_eq!(disk.borrow().sends, 1, "a second request for the same pages");
+    // Another window's page: queued behind the first (one request at a time).
+    let wa2 = Waiter { app: 0, pid: 10, slot: 1 };
+    assert_eq!(a.fault_or_wait(at_a + cluster * page, Access::Read, Some(wa2)), None);
+    assert!(pagein::busy());
+    // Meanwhile the loop serves everything else: anonymous memory, /lib, calls.
+    let anon = a.free_range(0x10000).unwrap();
+    a.add(anon, anon + 0x10000, PROT_READ | PROT_WRITE);
+    assert_eq!(a.fault_or_wait(anon, Access::Write, Some(wa)), Some(true));
+    let lib = Rc::new(memory::FileObj::new("/lib/libc.so\0image".into(), 2 * page, Source::Bytes(sealed_file(2, page as usize))).unwrap());
+    let at_lib = map_file(&mut b, &lib, 2 * page);
+    assert_eq!(b.fault_or_wait(at_lib + page, Access::Read, Some(wb)), Some(true), "a /lib page is in memory: served at once");
+    assert!(pagein::poll().is_empty(), "nothing landed yet");
+    // Storage answers: both windows land in one pass (this one answers at
+    // once once let go), and every thread that waited is named.
+    disk.borrow_mut().held = false;
+    let woken = pagein::poll();
+    assert_eq!(woken.len(), 3, "{woken:?}");
+    assert!(woken.contains(&wa) && woken.contains(&wb) && woken.contains(&wa2));
+    assert!(!pagein::busy());
+    assert_eq!(u64::from(procmgr::ledger().sealed), 2 * cluster + lib.filled_pages(), "two windows of the bundle file and /lib's");
+    // They fault again: served from the filled pages, nothing read.
+    assert_eq!(a.fault_or_wait(at_a + first * page + 8, Access::Read, Some(wa)), Some(true));
+    assert_eq!(b.fault_or_wait(at_b + last * page, Access::Read, Some(wb)), Some(true));
+    assert_eq!(a.fault_or_wait(at_a + cluster * page, Access::Read, Some(wa2)), Some(true));
+    assert_eq!(word_at(&mut a, at_a + first * page), first as u32);
+    assert_eq!(word_at(&mut b, at_b + last * page), last as u32);
+    assert_eq!(word_at(&mut a, at_a + cluster * page), cluster as u32);
+    assert_eq!((disk.borrow().sends, disk.borrow().reads), (2, 0), "a page was read twice, or in the loop");
+    assert_eq!(rights(&phone, 0, at_a + first * page), Some((false, false)));
+    // A system call's copy of a page no app touched yet reads it at once (memory.rs `populate`).
+    assert_eq!(word_at(&mut b, at_b + (n_pages - 1) * page), (n_pages - 1) as u32);
+    assert_eq!(disk.borrow().reads, 1);
+}
+
+/// An app that exits while its fill is with Storage: the fill lands into
+/// the object as usual, its waiter is named and passed over (mod.rs
+/// `page_ins`: no app with that pid), and the pages are kept for the next
+/// launch, which maps them without a read.
+#[test]
+fn an_app_that_exits_while_its_fill_is_with_storage_leaves_nothing_wrong() {
+    let phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let cluster = (proto::WINDOW as u64 / page).max(1);
+    let (disk, backing) = bundle_file(2 * cluster as usize);
+    let name = key("/apps/web/lib/liblagom-web.so", &backing);
+    let object = pagein::object(name.clone(), u64::from(backing.len), Source::Bundle(backing)).unwrap();
+    let id = object.id;
+    let at = map_file(&mut a, &object, 2 * cluster * page);
+    drop(object);
+    disk.borrow_mut().held = true;
+    let w = Waiter { app: 0, pid: 20, slot: 0 };
+    assert_eq!(a.fault_or_wait(at, Access::Read, Some(w)), None);
+    // The app ends (mod.rs `reap`): its space, then its slot.
+    a.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+    drop(a);
+    assert_eq!(pagein::kept().1, 0, "the fill under way holds the object");
+    disk.borrow_mut().held = false;
+    assert_eq!(pagein::poll(), vec![w]);
+    assert_eq!(u64::from(procmgr::ledger().sealed), cluster, "the window landed into the object");
+    let (objects, idle, pages) = pagein::kept();
+    assert_eq!((objects, idle, pages), (1, 1, cluster), "the pages are kept for the next launch");
+    // The next launch maps the same object and its pages, reading nothing.
+    let mut again = started(0, "a");
+    let object = pagein::object(name, u64::from(backing.len), Source::Bundle(backing)).unwrap();
+    assert_eq!(object.id, id);
+    let at = map_file(&mut again, &object, 2 * cluster * page);
+    let w = Waiter { app: 0, pid: 21, slot: 0 };
+    assert_eq!(again.fault_or_wait(at + page / 2, Access::Read, Some(w)), Some(true));
+    assert_eq!(word_at(&mut again, at), 0);
+    assert_eq!((disk.borrow().sends, disk.borrow().reads), (1, 0));
+    let _ = phone;
+}
+
+/// A fill that fails (Storage's read, or the process manager's page cache
+/// full) wakes its threads, and their next fault reads the page at once and
+/// falls back as before (a page of the app's own when the cache cannot take it).
+#[test]
+fn a_failed_fill_is_read_at_once_when_the_thread_faults_again() {
+    let _phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let cluster = (proto::WINDOW as u64 / page).max(1);
+    let (disk, backing) = bundle_file(cluster as usize);
+    let object = pagein::object(key("/apps/web/bin/ladybird", &backing), u64::from(backing.len), Source::Bundle(backing)).unwrap();
+    let at = map_file(&mut a, &object, cluster * page);
+    disk.borrow_mut().fail_next = true;
+    let w = Waiter { app: 0, pid: 30, slot: 0 };
+    assert_eq!(a.fault_or_wait(at, Access::Read, Some(w)), None);
+    assert_eq!(pagein::poll(), vec![w]);
+    assert_eq!(procmgr::ledger().sealed, 0);
+    // Faulting again: read in the loop this once, as before, and served.
+    assert_eq!(a.fault_or_wait(at, Access::Read, Some(w)), Some(true));
+    assert_eq!(word_at(&mut a, at), 0);
+    assert_eq!(disk.borrow().reads, 1);
+    // A request that cannot be made fails its job at once, the same way.
+    let other = pagein::object(key("/apps/web/lib/libz.so", &backing), u64::from(backing.len), Source::Bundle(backing)).unwrap();
+    let at2 = map_file(&mut a, &other, cluster * page);
+    disk.borrow_mut().asked = Some((0, 1)); // Storage busy with something else
+    disk.borrow_mut().held = true;
+    assert_eq!(a.fault_or_wait(at2, Access::Read, Some(w)), None);
+    assert_eq!(pagein::poll(), vec![w]);
+    disk.borrow_mut().asked = None;
+    assert_eq!(a.fault_or_wait(at2, Access::Read, Some(w)), Some(true));
+    assert_eq!(disk.borrow().reads, 2);
+}
+
+/// Objects no app maps are kept, least recently used let go first past
+/// their bound; the process manager's page cache at its own bound lets
+/// them go for a new page; memory running short lets them all go.
+#[test]
+fn sealed_files_are_kept_across_launches_within_a_bound_and_let_go_when_memory_is_short() {
+    let phone = manager(PAGES);
+    let free = phone.borrow().server.pool.available();
+    let mut a = started(0, "a");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let cluster = (proto::WINDOW as u64 / page).max(1);
+    let file = |name: &str| {
+        let bytes = sealed_file(cluster as usize, page as usize);
+        pagein::object(format!("/lib/{name}\0image {}", bytes.len()), bytes.len() as u64, Source::Bytes(bytes)).unwrap()
+    };
+    // Run an app that maps a file, touch it, end the mapping.
+    let run = |a: &mut Space, o: Rc<memory::FileObj>| {
+        let (mut k, mut p) = (Kernel::new(), ());
+        let at = map_file(a, &o, cluster * page);
+        assert!(a.fault(&mut k, &mut p, at, Access::Read));
+        a.remove(&mut k, &mut p, at, at + cluster * page);
+        o.id
+    };
+    pagein::set_limit(cluster + cluster / 2);
+    let x = run(&mut a, file("libx.so"));
+    assert_eq!(pagein::kept(), (1, 1, cluster), "kept after its last mapping");
+    assert_eq!(u64::from(procmgr::ledger().sealed), cluster);
+    assert_eq!(file("libx.so").id, x, "a later launch finds the same object");
+    // A second file: past the bound, the least recently used goes.
+    let y = run(&mut a, file("liby.so"));
+    pagein::trim();
+    assert_eq!(pagein::kept(), (1, 1, cluster));
+    assert_eq!(file("liby.so").id, y);
+    assert_ne!(file("libx.so").id, x, "the older one was let go");
+    assert_eq!(u64::from(procmgr::ledger().sealed), cluster, "its pages went back");
+    // The process manager's page cache full: a fill lets idle objects go first.
+    pagein::release_all();
+    pagein::set_limit(u64::MAX);
+    let y = run(&mut a, file("liby.so"));
+    phone.borrow_mut().server.file_cap = (cluster + cluster / 2) as u32;
+    let z = file("libz.so");
+    let at = map_file(&mut a, &z, cluster * page);
+    assert!(a.fault(&mut k, &mut p, at, Access::Read));
+    assert_eq!(word_at(&mut a, at + (cluster - 1) * page), (cluster - 1) as u32);
+    assert_eq!(z.filled_pages(), cluster, "the cache's bound took the new pages");
+    assert_ne!(file("liby.so").id, y, "an idle object stayed while a fill was refused");
+    a.remove(&mut k, &mut p, at, at + cluster * page);
+    drop(z);
+    // Memory short (mod.rs pressure, a fault out of pages): every idle one goes.
+    assert!(pagein::release_all() > 0);
+    assert_eq!(pagein::kept().1, 0);
+    assert_eq!((procmgr::ledger().sealed, procmgr::ledger().shared), (0, 0));
+    a.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+    drop(a);
+    assert_eq!(phone.borrow().server.pool.available(), free, "pages lost");
+}
+
+/// A bundle installed over (or removed) forgets the objects of its files
+/// (appstore.rs mounts through pagein::forget): a launch after it makes a
+/// new object and reads the new bytes, never the old pages. An app still
+/// mapping the old object keeps it until it lets go.
+#[test]
+fn a_bundle_installed_over_is_never_mapped_from_the_pages_kept_for_the_old_one() {
+    let _phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let mut b = started(1, "b");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let cluster = (proto::WINDOW as u64 / page).max(1);
+    let (disk, backing) = bundle_file(cluster as usize);
+    let name = key("/apps/web/lib/libweb.so", &backing);
+    let old = pagein::object(name.clone(), u64::from(backing.len), Source::Bundle(backing)).unwrap();
+    let at = map_file(&mut a, &old, cluster * page);
+    assert_eq!(word_at(&mut a, at), 0);
+    let lib = pagein::object("/lib/libc.so\0image 1".into(), 1, Source::Bytes(&[7])).unwrap();
+    drop(lib);
+    // The same sectors now hold another build of the bundle (an install over it).
+    let base = 8 * 512 + page as usize;
+    disk.borrow_mut().bytes[base..base + 4].copy_from_slice(&0xbeefu32.to_le_bytes());
+    pagein::forget("/apps/web/");
+    assert_eq!(pagein::kept().0, 1, "only /lib's object is left");
+    let new = pagein::object(name, u64::from(backing.len), Source::Bundle(backing)).unwrap();
+    assert_ne!(new.id, old.id);
+    let at_b = map_file(&mut b, &new, cluster * page);
+    assert_eq!(word_at(&mut b, at_b), 0xbeef, "the old pages were mapped for the new bundle");
+    assert_eq!(word_at(&mut a, at), 0, "the running app keeps what it mapped");
+    drop((old, new));
+    a.remove(&mut k, &mut p, at, at + cluster * page);
+    b.remove(&mut k, &mut p, at_b, at_b + cluster * page);
+    assert_eq!(pagein::kept(), (2, 2, cluster), "/lib's and the new bundle's are kept, the old one is gone");
+}
+
+/// The background check of a large bundle (appstore.rs `verify_next`)
+/// reads through the same queue, after any fill, and never while a fill
+/// waits for Storage.
+#[test]
+fn the_bundle_check_reads_behind_the_fills() {
+    let _phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let cluster = (proto::WINDOW as u64 / page).max(1);
+    let (disk, backing) = bundle_file(cluster as usize);
+    let object = pagein::object(key("/apps/web/lib/libweb.so", &backing), u64::from(backing.len), Source::Bundle(backing)).unwrap();
+    let at = map_file(&mut a, &object, cluster * page);
+    disk.borrow_mut().held = true;
+    let w = Waiter { app: 0, pid: 40, slot: 0 };
+    assert_eq!(a.fault_or_wait(at, Access::Read, Some(w)), None);
+    assert!(pagein::raw_send(0, 4));
+    assert!(!pagein::raw_send(0, 4), "one window of the check at a time");
+    assert_eq!(disk.borrow().asked, Some((8 + (page / 512) as u32, (cluster * page / 512) as u32)), "the fill goes first");
+    disk.borrow_mut().held = false;
+    assert_eq!(pagein::poll(), vec![w]);
+    let got = pagein::raw_take().expect("the check's window landed after the fill");
+    assert_eq!(got.unwrap(), disk.borrow().sectors(0, 4));
+    assert!(!pagein::raw_busy() && !pagein::busy());
+    assert_eq!(disk.borrow().sends, 2);
 }

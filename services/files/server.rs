@@ -122,6 +122,21 @@ impl Server {
             STAT | READ | CREATE | WRITE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC => self.file(m, win),
             RELAY => self.relay(m, win),
             SECTORS => self.sectors(m, win),
+            // A page-in's read, made while the Open Runtime serves on: the
+            // bridge waits for nothing here (data.rs `app_send`, `app_take`).
+            SECTORS_SEND if m.arg == 0 || m.arg > 128 || m.value & (vfs::VFS | SLOT | HASH) != 0 => answer(Err(EINVAL)),
+            SECTORS_SEND => answer(Ok(super::data::app_send(m.value, m.arg) as u32)),
+            SECTORS_TAKE => {
+                let mut bytes = alloc::vec::Vec::new();
+                match super::data::app_take(&mut bytes) {
+                    None => answer(Ok(0)),
+                    Some(true) if bytes.len() <= win.len() => {
+                        win[..bytes.len()].copy_from_slice(&bytes);
+                        with_words(answer(Ok(1)), &[bytes.len() as u32])
+                    }
+                    Some(_) => answer(Ok(2)),
+                }
+            }
             UPDATE => self.update(m, win),
             #[cfg(files_fault_probe)]
             PROBE_FAULT => panic!("the file bridge's fault probe"),

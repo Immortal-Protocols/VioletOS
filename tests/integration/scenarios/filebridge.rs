@@ -191,6 +191,26 @@ fn the_bridge_relays_only_what_the_runtime_still_asks_of_storage() {
     assert!(refused >= 8, "{refused}");
 }
 
+/// A page-in's read of the app extent that neither side waits for
+/// (SECTORS_SEND, SECTORS_TAKE: runtime/open/pagein.rs): the sectors a
+/// waited-for read gets (this small test disk has no app extent: Storage
+/// answers OFFLINE, and the read taken later failed), one request at a
+/// time, never the slot.
+#[test]
+fn a_read_of_the_app_extent_is_sent_and_taken_later() {
+    let (_rt, _b) = fb::phone(vec![notes()]);
+    assert_eq!(fb::data::app_call(crate::protocol::GET, 8, 4).op, crate::protocol::OFFLINE);
+    assert!(fb::data::app_send(8, 4));
+    assert!(!fb::data::app_send(9, 1), "a second read before the first was taken");
+    let mut got = Vec::new();
+    assert_eq!(fb::data::app_take(&mut got), Some(false), "a failed read taken as read");
+    assert_eq!(fb::data::app_take(&mut got), Some(false), "nothing asked");
+    assert!(fb::data::app_send(9, 1), "the next read, once the last was taken");
+    assert_eq!(fb::data::app_take(&mut got), Some(false));
+    assert!(!fb::data::app_send(proto::SLOT | 8, 1), "the boot slot");
+    assert!(!fb::data::app_send(8, 129), "more than a window");
+}
+
 #[test]
 fn the_open_runtime_holds_no_storage_capability() {
     // On AArch64 /data is the bridge's: data is datalink.rs, which (with

@@ -77,6 +77,8 @@ pub mod host {
     /// This thread's process manager (each host test has its own phone).
     pub fn set(link: Box<dyn super::Link>) {
         LINK.with(|l| *l.borrow_mut() = Some(link));
+        // A new process manager: the page cache and fills of the last are forgotten.
+        super::pagein::reset();
     }
     pub fn with<R>(f: impl FnOnce(&mut dyn super::Link) -> R) -> R {
         LINK.with(|l| f(l.borrow_mut().as_mut().expect("no process manager on this thread").as_mut()))
@@ -327,13 +329,23 @@ impl Space {
     /// Where file-backed pages follow closely, only the page itself comes
     /// (the process manager's read-ahead would put zero pages there).
     pub fn fault<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, access: Access) -> bool {
+        self.fault_or_wait(va, access, None).unwrap_or(false)
+    }
+    /// A thread's page fault, which may wait (mod.rs Wait::Page): a page of
+    /// a sealed bundle file that no app filled yet is read while the loop
+    /// serves on (pagein.rs), and None says so: thread `waiter` waits, and
+    /// `pagein::poll` names it when the fill has landed (or failed), to
+    /// fault again. Otherwise as `fault`. With no waiter, never None.
+    pub fn fault_or_wait(&mut self, va: Va, access: Access, waiter: Option<pagein::Waiter>) -> Option<bool> {
         // A file-backed page the region allows the access to: from its file.
         if let Some(m) = self.file_at(va).filter(|_| self.find(va).is_some_and(|v| access.allowed(v.prot))).cloned() {
-            if let Some((done, _)) = self.file_fault(&m, va, access) {
-                return done;
+            match self.file_fault(&m, va, access, waiter) {
+                Some(Step::Done(done, _)) => return Some(done),
+                Some(Step::Parked) => return None,
+                None => {}
             }
         }
-        self.anon_fault(va, access)
+        Some(self.anon_fault(va, access))
     }
     fn anon_fault(&mut self, va: Va, access: Access) -> bool {
         let page = sys_page();
@@ -345,10 +357,15 @@ impl Space {
     /// the file where no app filled them yet, those the space lacks mapped
     /// (shared, or a copy of its own for a writable mapping), then the fault
     /// served. None for a page past the file's end (zeros, as anonymous
-    /// memory). Some(false) when memory ran out (mod.rs closes an app and
-    /// asks again) or the file could not be read.
-    /// With the answer, the end of the addresses it brought in.
-    fn file_fault(&mut self, m: &FileMap, va: Va, access: Access) -> Option<(bool, Va)> {
+    /// memory). Done(false) when memory ran out (mod.rs closes an app and
+    /// asks again) or the file could not be read; with the answer, the end
+    /// of the addresses it brought in.
+    /// With a `waiter`, a sealed bundle's page no app filled yet is not
+    /// read here: its fill goes to pagein.rs (or joins the one under way
+    /// for it) and the answer is Parked. Pages already filled are mapped,
+    /// and no other page of the cluster is read now. A page whose fill
+    /// failed is read here, as before (and private_page past that).
+    fn file_fault(&mut self, m: &FileMap, va: Va, access: Access, waiter: Option<pagein::Waiter>) -> Option<Step> {
         let o = &m.object;
         let page = o.page;
         let n = m.page + (va - m.start) / page;
@@ -365,8 +382,17 @@ impl Space {
             let at = n - n % most;
             (at.max(lo), (at + most).min(hi))
         };
+        let mut read_now = true;
+        if let Some(w) = waiter.filter(|_| matches!(o.source, Source::Bundle(_)) && !o.take_failure(n)) {
+            if pagein::wait_for(&m.object, n, c0, c1, w) {
+                return Some(Step::Parked);
+            }
+            // Its page is filled: the rest of the cluster is not read now.
+            // (Refused, as with a full queue: read now, as before.)
+            read_now = !o.filled(n);
+        }
         let mut p = c0;
-        while p < c1 {
+        while p < c1 && read_now {
             if o.filled(p) {
                 p += 1;
                 continue;
@@ -382,12 +408,12 @@ impl Space {
             });
             if filled.is_none() && (p..q).contains(&n) {
                 let end = (va & !(page - 1)) + page;
-                return Some((self.private_page(m, n, va, access), end));
+                return Some(Step::Done(self.private_page(m, n, va, access), end));
             }
             p = q;
         }
         let at = m.start + (c0 - m.page) * page;
-        Some((self.map_file(o, c0, c1 - c0, at, va, access), m.start + (c1 - m.page) * page))
+        Some(Step::Done(self.map_file(o, c0, c1 - c0, at, va, access), m.start + (c1 - m.page) * page))
     }
     /// The page cache could not take page `n` (its bound, or no memory):
     /// the space gets a page of its own with the file's bytes, as an eager
@@ -422,9 +448,10 @@ impl Space {
         let mut at = va & !(page - 1);
         while at < end {
             // One request maps a cluster: on to the page after it.
-            let next = match self.file_at(at).cloned().and_then(|m| self.file_fault(&m, at, access)) {
-                Some((false, _)) => return false,
-                Some((true, done)) => done,
+            // (A system call's copy waits for nothing: its pages are read now.)
+            let next = match self.file_at(at).cloned().and_then(|m| self.file_fault(&m, at, access, None)) {
+                Some(Step::Done(false, _)) | Some(Step::Parked) => return false,
+                Some(Step::Done(true, done)) => done,
                 None => at + page,
             };
             at = next.max(at + page);
@@ -688,23 +715,28 @@ fn access_code(access: Access) -> u32 {
 }
 /// Free pool memory below which a file fault brings in its own page only.
 const CLUSTER_FLOOR: u64 = 8 << 20;
+/// What a file fault did (`Space::file_fault`): the answer and the end of
+/// the addresses it brought in, or the thread waits for a fill (pagein.rs).
+pub enum Step {
+    Done(bool, Va),
+    Parked,
+}
 /// Where a sealed file object's bytes come from: an immutable file of the
 /// system image (`/lib`), or a sealed bundle's file on Storage.
+#[derive(Clone, Copy)]
 pub enum Source {
     Bytes(&'static [u8]),
-    #[cfg(target_os = "none")]
     Bundle(super::fs::BundleBacking),
 }
 impl Source {
-    /// At most `len` bytes at `off` (fewer at the end of the file).
+    /// At most `len` bytes at `off` (fewer at the end of the file), read now.
     pub fn read(&self, off: u64, len: usize) -> Option<Vec<u8>> {
         match self {
             Source::Bytes(b) => {
                 let start = usize::try_from(off).ok()?.min(b.len());
                 Some(b[start..start.saturating_add(len).min(b.len())].to_vec())
             }
-            #[cfg(target_os = "none")]
-            Source::Bundle(backing) => super::appstore::read_bundle_slice(&mut super::data::AppWindow, backing, off, len),
+            Source::Bundle(backing) => pagein::read_now(backing, off, len),
         }
     }
 }
@@ -713,13 +745,18 @@ fn sys_page() -> Va {
     1 << super::sys::PAGE_BITS
 }
 
+#[path = "pagein.rs"]
+pub mod pagein;
+
 /// A sealed file object of the process manager's (proto.rs FILE_*): the
 /// page cache of one immutable file (`/lib`, a sealed bundle's), which every
 /// app mapping that file shares. This process fills a page
 /// the first time any app touches it, and only then; it remembers which it
-/// filled, as nothing else writes the object. The object goes when the last
-/// mapping of it does (the Rc in the spaces' `files`), its pages with their
-/// last app mapping.
+/// filled, as nothing else writes the object. The spaces mapping it hold it
+/// (their `files`), and pagein.rs keeps it after the last of them, so the
+/// next launch of the app maps the pages already filled, until memory runs
+/// short or its bound (`pagein::trim`). Its pages go when it is let go
+/// (SHM_FREE) and no app maps them.
 pub struct FileObj {
     pub id: u32,
     /// The process manager's page size.
@@ -731,6 +768,11 @@ pub struct FileObj {
     pub key: String,
     pub source: Source,
     filled: core::cell::RefCell<Vec<u64>>,
+    /// Pages filled so far.
+    count: core::cell::Cell<u64>,
+    /// Page ranges whose fill off the loop failed (pagein.rs): the next
+    /// fault in one reads it at once, as before (`take_failure`).
+    failed: core::cell::RefCell<Vec<(u64, u64)>>,
 }
 impl FileObj {
     pub fn new(key: String, len: u64, source: Source) -> Result<FileObj, i32> {
@@ -738,23 +780,55 @@ impl FileObj {
         let r = call(request(FILE_NEW, 0, 0, 0, &[pages]));
         status(&r)?;
         let page = words(&r)[0].max(1);
-        Ok(FileObj { id: r.value, page, pages, key, source, filled: core::cell::RefCell::new(alloc::vec![0; pages.div_ceil(64) as usize]) })
+        let filled = core::cell::RefCell::new(alloc::vec![0; pages.div_ceil(64) as usize]);
+        Ok(FileObj { id: r.value, page, pages, key, source, filled, count: core::cell::Cell::new(0), failed: Default::default() })
     }
     pub fn filled(&self, n: u64) -> bool {
         self.filled.borrow().get((n / 64) as usize).is_some_and(|w| w >> (n % 64) & 1 != 0)
     }
+    /// Pages filled so far (what keeping the object holds of the pool).
+    pub fn filled_pages(&self) -> u64 {
+        self.count.get()
+    }
     /// Pages from `first` on with `bytes` (whole pages, at most the window).
+    /// The page cache at its bound: objects no app maps let go first
+    /// (pagein.rs `release`), then once more.
     pub fn fill(&self, first: u64, bytes: &[u8]) -> Result<(), i32> {
         let n = bytes.len() / self.page as usize;
-        with(|l| l.window()[..bytes.len()].copy_from_slice(bytes));
-        status(&call(request(FILE_FILL, 0, self.id, 0, &[first, n as u64])))?;
+        let mut tried = false;
+        loop {
+            with(|l| l.window()[..bytes.len()].copy_from_slice(bytes));
+            match status(&call(request(FILE_FILL, 0, self.id, 0, &[first, n as u64]))) {
+                Err(ENOMEM) if !tried && pagein::release(n as u64) > 0 => tried = true,
+                r => break r?,
+            }
+        }
         let mut f = self.filled.borrow_mut();
         for p in first..first + n as u64 {
             if let Some(w) = f.get_mut((p / 64) as usize) {
-                *w |= 1 << (p % 64);
+                if *w >> (p % 64) & 1 == 0 {
+                    *w |= 1 << (p % 64);
+                    self.count.set(self.count.get() + 1);
+                }
             }
         }
         Ok(())
+    }
+    /// Pages [first, first + count) could not be filled off the loop.
+    fn fail(&self, first: u64, count: u64) {
+        let mut f = self.failed.borrow_mut();
+        if f.len() >= 8 {
+            f.remove(0);
+        }
+        f.push((first, count));
+    }
+    /// Whether page `n`'s last fill off the loop failed (forgotten now: the
+    /// fault reads it at once).
+    fn take_failure(&self, n: u64) -> bool {
+        let mut f = self.failed.borrow_mut();
+        let Some(i) = f.iter().position(|&(a, c)| a <= n && n < a + c) else { return false };
+        f.remove(i);
+        true
     }
 }
 impl Drop for FileObj {

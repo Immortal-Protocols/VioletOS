@@ -838,7 +838,8 @@ impl Runtime {
     /// Whether a wait can finish now, and with what result.
     pub fn ready(&mut self, i: usize, wait: &Wait) -> Option<i32> {
         match wait {
-            Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Signal => None,
+            // (Wait::Page: the loop wakes it when its fill lands, mod.rs `page_ins`.)
+            Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Signal | Wait::Page => None,
             Wait::Yield => Some(0),
             // Answered while its app was frozen (mod.rs `wake`); check_waiters skips frozen apps.
             Wait::Held { result } => Some(*result),

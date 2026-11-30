@@ -370,6 +370,31 @@ pub fn app_call(op: u32, first: u32, count: u32) -> Message {
     m
 }
 
+/// Sectors [first, first + count) of the installed apps' extent asked of
+/// Storage, not waited for (proto.rs SECTORS_SEND: the bridge sends the
+/// request and returns; runtime/open/pagein.rs): `app_take` has them. False
+/// while an earlier one is not taken, or if the bridge refused.
+pub fn app_send(first: u32, count: u32) -> bool {
+    let r = call(request(SECTORS_SEND, first, count, &[]));
+    r.op == 0 && r.value == 1
+}
+/// The answer to `app_send` (SECTORS_TAKE): None while Storage reads;
+/// Some(true) with the sectors in `out`; Some(false) if the read failed,
+/// none was asked, or the bridge started again since.
+pub fn app_take(out: &mut Vec<u8>) -> Option<bool> {
+    let r = call(request(SECTORS_TAKE, 0, 0, &[]));
+    match (r.op, r.value) {
+        (0, 0) => None,
+        (0, 1) => {
+            let n = (word(&r, 0) as usize).min(WINDOW_BYTES);
+            out.clear();
+            window(|win| out.extend_from_slice(&win[..n]));
+            Some(true)
+        }
+        _ => Some(false),
+    }
+}
+
 /// A full-system update's step (proto.rs UPDATE: `step`, the staging file
 /// `path` for UPDATE_WRITE, words `w`), which the bridge does itself:
 /// Runtime's answer and the bridge's value (the sectors written), or Err

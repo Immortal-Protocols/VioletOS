@@ -140,6 +140,8 @@ struct PendingBundle {
     name: String,
     done: u32,
     sha: super::bundle::Sha256,
+    /// The window asked for (`verify_next`) and not yet fed: its byte offset.
+    asked: Option<u32>,
 }
 
 pub fn crc32(data: &[u8]) -> u32 {
@@ -354,7 +356,7 @@ impl Store {
                     kept.push(e.clone());
                     e.bundle = true;
                     log!("installed apps: bundle {} ({} KiB) is checked in the background before it is mounted", e.name, e.len / 1024);
-                    store.pending.push(PendingBundle { name: e.name.clone(), done: 0, sha: super::bundle::Sha256::new() });
+                    store.pending.push(PendingBundle { name: e.name.clone(), done: 0, sha: super::bundle::Sha256::new(), asked: None });
                     store.entries.push(e);
                     continue;
                 }
@@ -392,7 +394,7 @@ impl Store {
                 e.bundle = true;
                 e.entrypoint = meta.entrypoint.clone();
                 e.manifest = meta.manifest.clone();
-                fs.mount_bundle(&e.name, e.first, &meta.entrypoint, &mount_list(&meta));
+                mount_bundle(fs, &e.name, e.first, &meta.entrypoint, &mount_list(&meta));
                 log!("installed apps: bundle {} ({} files, entry {})", e.name, meta.files.len(), meta.entrypoint);
                 store.entries.push(e);
                 continue;
@@ -692,15 +694,15 @@ impl Store {
         }
         if let Some(meta) = bundle_meta {
             let _ = fs.unlink(&path, false);
-            fs.mount_bundle(name, first, &meta.entrypoint, &mount_list(&meta));
+            mount_bundle(fs, name, first, &meta.entrypoint, &mount_list(&meta));
         } else if package {
             if replacing_bundle {
-                fs.unmount_bundle(name);
+                unmount_bundle(fs, name);
             }
             let _ = fs.unlink(&path, false);
         } else {
             if replacing_bundle {
-                fs.unmount_bundle(name);
+                unmount_bundle(fs, name);
             }
             if let Some(file) = fs.writable(&path, true, true, time) {
                 *file = program.unwrap_or_else(|| core::mem::take(data));
@@ -819,7 +821,7 @@ impl Store {
             return Err("directory write failed");
         }
         let _ = fs.unlink(&alloc::format!("/apps/{}", name), false);
-        fs.mount_bundle(name, first, &meta.entrypoint, &mount_list(&meta));
+        mount_bundle(fs, name, first, &meta.entrypoint, &mount_list(&meta));
         self.titles(fs, None);
         Ok(total_len as usize)
     }
@@ -886,7 +888,7 @@ impl Store {
             // new bytes after the old ones and refuse it.
             self.pending.retain(|p| p.name != u.name);
             let _ = fs.unlink(&alloc::format!("/apps/{}", u.name), false);
-            fs.mount_bundle(&u.name, u.first, &meta.entrypoint, &mount_list(&meta));
+            mount_bundle(fs, &u.name, u.first, &meta.entrypoint, &mount_list(&meta));
             self.titles(fs, None);
             return Ok(true);
         }
@@ -955,34 +957,59 @@ impl Store {
     }
 
     /// Hash up to `chunks` windows (64 KiB each) of the first bundle still
-    /// being checked; once all its bytes are hashed, mount it if the hash is
-    /// the sealed directory's, or drop it. Called from the runtime's loop so
-    /// no single pass holds it long (`EAGER_BUNDLE`).
+    /// being checked, read now; once all its bytes are hashed, mount it if
+    /// the hash is the sealed directory's, or drop it (`verify_feed`). The
+    /// runtime's loop does not wait for them: it asks for one window at a
+    /// time (`verify_next`) and Storage reads it while the loop serves on
+    /// (memory.rs pagein.rs `raw_send`).
     pub fn verify_step(&mut self, fs: &mut Fs, m: &mut dyn Medium, chunks: usize) {
+        for _ in 0..chunks {
+            let Some((first, count)) = self.verify_next() else { return };
+            let mut buf = Vec::new();
+            let ok = m.read(first, count, &mut buf);
+            self.verify_feed(fs, m, ok.then_some(&buf[..]));
+        }
+    }
+
+    /// The next window of the bundle being checked: its sectors (first,
+    /// count), or None when no bundle is being checked or a window asked for
+    /// is not fed yet.
+    pub fn verify_next(&mut self) -> Option<(u32, u32)> {
+        let p = self.pending.first_mut()?;
+        let Some(e) = self.entries.iter().find(|e| e.name == p.name && e.bundle) else {
+            self.pending.remove(0);
+            return None;
+        };
+        if p.asked.is_some() || p.done >= e.len {
+            return None;
+        }
+        p.asked = Some(p.done);
+        Some((e.first + p.done / 512, (e.len - p.done).div_ceil(512).min(WINDOW_SECTORS)))
+    }
+
+    /// The window `verify_next` asked for, read (None: the read failed):
+    /// hashed, and once all the bundle's bytes are, it is mounted if the
+    /// hash is the sealed directory's, or dropped. Bytes for a bundle no
+    /// longer being checked (installed over or removed since) are passed over.
+    pub fn verify_feed(&mut self, fs: &mut Fs, m: &mut dyn Medium, bytes: Option<&[u8]>) {
         let Some(p) = self.pending.first_mut() else { return };
         let Some(i) = self.entries.iter().position(|e| e.name == p.name && e.bundle) else {
             self.pending.remove(0);
             return;
         };
-        let (first, len) = (self.entries[i].first, self.entries[i].len);
-        let mut buf = Vec::new();
-        for _ in 0..chunks {
-            if p.done >= len {
-                break;
-            }
-            let rem = len - p.done;
-            let secs = rem.div_ceil(512).min(WINDOW_SECTORS);
-            buf.clear();
-            if !m.read(first + p.done / 512, secs, &mut buf) {
-                log!("installed apps: cannot verify bundle {}", p.name);
-                self.pending.remove(0);
-                self.entries.remove(i);
-                return;
-            }
-            let take = (rem as usize).min(buf.len());
-            p.sha.update(&buf[..take]);
-            p.done += take as u32;
+        if p.asked.take() != Some(p.done) {
+            return;
         }
+        let (first, len) = (self.entries[i].first, self.entries[i].len);
+        let Some(buf) = bytes else {
+            log!("installed apps: cannot verify bundle {}", p.name);
+            self.pending.remove(0);
+            self.entries.remove(i);
+            return;
+        };
+        let take = ((len - p.done) as usize).min(buf.len());
+        p.sha.update(&buf[..take]);
+        p.done += take as u32;
         if p.done < len {
             return;
         }
@@ -1010,7 +1037,7 @@ impl Store {
                 let e = &mut self.entries[i];
                 e.entrypoint = meta.entrypoint.clone();
                 e.manifest = meta.manifest.clone();
-                fs.mount_bundle(&e.name, e.first, &meta.entrypoint, &mount_list(&meta));
+                mount_bundle(fs, &e.name, e.first, &meta.entrypoint, &mount_list(&meta));
                 log!("installed apps: bundle {} ({} files, entry {}) checked and mounted", e.name, meta.files.len(), meta.entrypoint);
                 self.titles(fs, None);
             }
@@ -1033,7 +1060,7 @@ impl Store {
             return Err("directory write failed");
         }
         if was_bundle {
-            fs.unmount_bundle(name);
+            unmount_bundle(fs, name);
         } else {
             // A removed package's files stay until the next restart.
             let _ = fs.unlink(&alloc::format!("/apps/{}", name), false);
@@ -1059,6 +1086,22 @@ impl Store {
 
 fn mount_list(meta: &super::bundle::BundleMeta) -> Vec<(&str, u32, u32, u32)> {
     meta.files.iter().map(|f| (f.path.as_str(), f.offset, f.len, f.mode)).collect()
+}
+
+/// Bundle `name` mounted at /apps/NAME (installed, or installed over), or
+/// unmounted (removed): the page cache kept for its files is forgotten
+/// first (memory.rs pagein.rs `forget`), so no mapping made from now on
+/// maps pages of what was there before.
+fn mount_bundle(fs: &mut Fs, name: &str, first: u32, entrypoint: &str, files: &[(&str, u32, u32, u32)]) {
+    forget_pages(name);
+    fs.mount_bundle(name, first, entrypoint, files);
+}
+fn unmount_bundle(fs: &mut Fs, name: &str) {
+    forget_pages(name);
+    fs.unmount_bundle(name);
+}
+fn forget_pages(name: &str) {
+    super::memory::pagein::forget(&alloc::format!("/apps/{}/", name));
 }
 
 /// Hash `len` bytes starting at `first` sector in 64 KiB streaming chunks.

@@ -105,6 +105,16 @@ pub const SECTORS: u32 = 31;
 /// [sector, exact length or 0]): the piece is read, removed and written at
 /// `sector`, `value` the sectors written. The runtime's own request only.
 pub const UPDATE: u32 = 32;
+/// Sectors [`value`, `value` + `arg`) of the installed apps' extent (at
+/// most 128; never the slot), asked of Storage and not waited for: the
+/// bridge returns at once, Storage reads while the Open Runtime serves its
+/// apps (runtime/open/pagein.rs). `value` 1 if asked, 0 while an earlier
+/// one is not taken.
+pub const SECTORS_SEND: u32 = 33;
+/// The answer to SECTORS_SEND: `value` 0 while Storage reads, 1 with the
+/// sectors in the window (words [bytes]), 2 if the read failed or none was
+/// asked (a bridge started again has none).
+pub const SECTORS_TAKE: u32 = 34;
 pub const UPDATE_INFO: u32 = 0;
 pub const UPDATE_HASH: u32 = 1;
 pub const UPDATE_WRITE: u32 = 2;
