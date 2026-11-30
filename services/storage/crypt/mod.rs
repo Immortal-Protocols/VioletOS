@@ -32,14 +32,16 @@ pub use sha::same;
 #[allow(unused_imports)]
 pub use sha::wipe;
 
-/// Bytes encrypted per call to the device below: 4 KiB for an extent
-/// (whose device lives on Storage's stack for one request), 16 KiB for
-/// the volume (a static), so a run of VioletFS blocks reaches the disk as
-/// one multi-block command. The volume's buffer is inside Storage's MOUNT
-/// static, which is initialised data in the package: 32 KiB put the AArch64
-/// handset's catalog over its 1.4375 MiB (package_format.HANDSET_LIMIT).
+/// Bytes encrypted per call to the device below: 4 KiB for an extent,
+/// 16 KiB for the volume so a run of VioletFS blocks reaches the disk as
+/// one multi-block command. On the single-threaded seL4 target the scratch
+/// buffer lives in `.bss` (0 bytes in the package); on the host it lives
+/// in `CryptDev` so parallel tests never share a buffer.
 const BATCH: usize = 8 * SECTOR;
-pub const DATA_BATCH: usize = 8 * SECTOR;
+pub const DATA_BATCH: usize = 32 * SECTOR;
+
+#[cfg(target_os = "none")]
+static mut SCRATCH: [u8; DATA_BATCH] = [0; DATA_BATCH];
 
 /// The device above sees plaintext sectors `0..sectors()`; the device below
 /// holds their ciphertext from sector `base` on. A sector's number above is
@@ -48,6 +50,7 @@ pub struct CryptDev<B: BlockDev, const BUF: usize = BATCH> {
     dev: B,
     xts: xts::Xts,
     base: u64,
+    #[cfg(not(target_os = "none"))]
     buf: [u8; BUF],
     /// The volume's integrity key (`open` only; an extent has none).
     auth: Option<Secret<32>>,
@@ -88,7 +91,14 @@ pub const EXTENTS: [u8; 1] = [APPS];
 
 impl<B: BlockDev, const BUF: usize> CryptDev<B, BUF> {
     fn new(dev: B, key: &[u8; 32], purpose: u8, base: u64) -> Self {
-        CryptDev { dev, xts: xts::Xts::new(keys::cipher_key(key, purpose).expose()), base, buf: [0; BUF], auth: None }
+        CryptDev {
+            dev,
+            xts: xts::Xts::new(keys::cipher_key(key, purpose).expose()),
+            base,
+            #[cfg(not(target_os = "none"))]
+            buf: [0; BUF],
+            auth: None,
+        }
     }
     /// The device below, for the key block (`params`, `set_pin`).
     pub fn inner(&mut self) -> &mut B {
@@ -124,6 +134,9 @@ impl<B: BlockDev, const BUF: usize> BlockDev for CryptDev<B, BUF> {
         let below = self.span(lba, buf.len())?;
         let mut done = 0u64;
         for chunk in buf.chunks(BUF) {
+            #[cfg(target_os = "none")]
+            let out = unsafe { &mut (*core::ptr::addr_of_mut!(SCRATCH))[..chunk.len()] };
+            #[cfg(not(target_os = "none"))]
             let out = &mut self.buf[..chunk.len()];
             out.copy_from_slice(chunk);
             for (i, sector) in out.chunks_exact_mut(SECTOR).enumerate() {
