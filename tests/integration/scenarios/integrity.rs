@@ -525,3 +525,99 @@ fn store_python_download_preserves_agent_staging_and_survives_restart() {
     assert_eq!(app(&w, name).as_deref(), Some(source.as_slice()));
     assert_eq!(app(&w, "native"), Some(native));
 }
+
+/// A package as tools/build_python_package.py makes it: "VGZ1", the gzip's
+/// length, then the gzip (stored blocks) of a newc cpio archive.
+fn package(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut cpio = Vec::new();
+    let mut entry = |name: &str, mode: u32, data: &[u8]| {
+        let fields = [0, mode, 0, 0, 1, 0, data.len() as u32, 0, 0, 0, 0, name.len() as u32 + 1, 0];
+        cpio.extend_from_slice(b"070701");
+        for f in fields {
+            cpio.extend_from_slice(format!("{f:08x}").as_bytes());
+        }
+        cpio.extend_from_slice(name.as_bytes());
+        cpio.push(0);
+        cpio.resize(cpio.len().next_multiple_of(4), 0);
+        cpio.extend_from_slice(data);
+        cpio.resize(cpio.len().next_multiple_of(4), 0);
+    };
+    for (name, data) in files {
+        entry(name, 0o100755, data);
+    }
+    entry("TRAILER!!!", 0, b"");
+    let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    let blocks: Vec<&[u8]> = cpio.chunks(0xffff).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        gz.push(u8::from(i + 1 == blocks.len()));
+        gz.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        gz.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        gz.extend_from_slice(block);
+    }
+    gz.extend_from_slice(&appstore::crc32(&cpio).to_le_bytes());
+    gz.extend_from_slice(&(cpio.len() as u32).to_le_bytes());
+    let mut out = b"VGZ1".to_vec();
+    out.extend_from_slice(&(gz.len() as u32).to_le_bytes());
+    out.extend_from_slice(&gz);
+    out
+}
+
+/// `Io`, noting each whole program it reads (a package or an ELF) and
+/// whether the caller had already reserved room for all of it.
+#[derive(Default)]
+struct Watch {
+    read: Vec<&'static str>,
+    grew: bool,
+}
+impl Medium for Watch {
+    fn sectors(&mut self) -> u32 {
+        Io.sectors()
+    }
+    fn read(&mut self, first: u32, count: u32, out: &mut Vec<u8>) -> bool {
+        let room = out.capacity() - out.len() >= count as usize * 512;
+        let ok = Io.read(first, count, out);
+        let kind = if out.starts_with(b"VGZ1") { "package" } else if out.starts_with(b"\x7fELF") { "program" } else { "" };
+        if count > 1 && !kind.is_empty() {
+            self.read.push(kind);
+            self.grew |= !room;
+        }
+        ok
+    }
+    fn write(&mut self, first: u32, data: &[u8]) -> bool {
+        Io.write(first, data)
+    }
+    fn flush(&mut self) -> bool {
+        Io.flush()
+    }
+    fn seal(&mut self, generation: u32, digest: &[u8; 32]) -> Option<[u8; 32]> {
+        Io.seal(generation, digest)
+    }
+    fn check(&mut self, generation: u32, digest: &[u8; 32], tag: Option<&[u8; 32]>) -> Option<(u64, u32, bool)> {
+        Io.check(generation, digest, tag)
+    }
+}
+
+#[test]
+fn python_comes_back_after_a_restart_unpacked_before_the_other_programs_are_read() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let notes = program("notes");
+    install(&mut w, &mut store, "notes", &notes);
+    let stdlib = vec![b'#'; 3000];
+    install(&mut w, &mut store, "python", &package(&[("bin/python3", b"\x7fELF python"), ("lib/python3.12/os.py", &stdlib)]));
+    assert_eq!(w.rt.fs.contents("/bin/python3"), Some(&b"\x7fELF python"[..]));
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 2);
+    let mut io = Watch::default();
+    let store = Store::load(&mut w.rt.fs, &mut io);
+    assert_eq!(w.logged("installed apps: package python (2 files)"), 1, "{}", w.log());
+    assert_eq!(w.rt.fs.contents("/bin/python3"), Some(&b"\x7fELF python"[..]));
+    assert_eq!(w.rt.fs.contents("/lib/python3.12/os.py"), Some(stdlib.as_slice()));
+    assert_eq!(app(&w, "notes"), Some(notes));
+    // Unpacking needs the heap's largest block (Python: 14 MB in one piece
+    // on the phone), so the package is read first, though installed last,
+    // and every program is read into room reserved for all of it.
+    assert_eq!(io.read, ["package", "program"]);
+    assert!(!io.grew);
+    assert!(store.list().contains("python\t"));
+}
