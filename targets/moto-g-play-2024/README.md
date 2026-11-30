@@ -542,3 +542,28 @@ removed, a three-second MacBook microphone check picked up both the 330 Hz
 and 440 Hz notes. At startup volume 12 with the factory amplifier settings,
 the operator confirmed a comfortable listening level. Music’s Now Playing
 screen provides a volume slider and +/− controls.
+
+
+### Built-in microphone and wired jack
+
+The onboard microphone uses WCD937x ADC1 and a 16 kHz mono capture graph.
+Radio starts the graph on demand, drains the last DSP read before stopping it,
+and publishes completed buffers to Audio. The DSP can write a dedicated 4 KiB
+capture page. Its 64 KiB playback mapping stays read-only.
+
+On a temporary XT2413-2 boot, the microphone captured the 330 Hz and 440 Hz
+notes from Music in playback order. With Music paused, replay of the recorded
+clip sent 192,064 frames to the DSP and stopped. Repeated recordings completed
+with zero capture errors while Wi-Fi remained connected.
+
+The mechanical detector distinguished a plugged-in TRS pair from an empty
+jack. Selecting headphones muted the speakers. The DSP accepted the headphone
+graph and the codec powered its output. Earlier listening tests found the
+earpieces silent. Audible output and left/right channel assignment still need
+verification on the current build.
+
+For bench builds, add `--audio-bench` to the handset build command. The USB
+host tool then accepts `mic-record` (up to four seconds), `mic-stop`,
+`mic-play`, `route-speaker`, and `route-auto`. Restore automatic routing
+after a speaker reference test. USB status exposes capture counts, errors,
+and tone levels. The clip stays on the phone.
