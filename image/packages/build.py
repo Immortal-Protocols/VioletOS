@@ -312,8 +312,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "--crate-type=staticlib",
                 "--target=" + violet_arch.rust_target(),
                 "-Cpanic=abort",
-                # The Open Runtime (with the Sentinel) is optimised for size; its window is 0x80000 bytes.
-                "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else "-Copt-level=s",
+                # The Open Runtime has a 0x80000-byte window. On the 64-bit Moto,
+                # size-optimize Storage too so its 16 KiB disk batch fits the catalog.
+                "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
+                or (arch == "aarch64" and target == "moto" and name == "storage") else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
