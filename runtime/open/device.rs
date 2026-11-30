@@ -628,6 +628,15 @@ impl Runtime {
         // The microphone from behind other apps takes the system capability too (policy.rs).
         (0..MAX_APPS).find(|&n| self.apps[n].is_some() && self.holds(n, Cap::System) && self.holds(n, Cap::Mic) && self.holds_mic(n))
     }
+    pub(super) fn apps_changed(&mut self) {
+        self.shell.dirty = true;
+        for i in 0..self.apps.len() {
+            if self.apps[i].is_some() {
+                self.lifecycle(i, LIFECYCLE_APPS_CHANGED);
+            }
+        }
+    }
+
     pub fn lifecycle(&mut self, i: usize, value: i32) {
         let now = sys::now_ns() / 1000;
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
@@ -1379,9 +1388,9 @@ impl Runtime {
                         String::from("ok\n")
                     })
                 };
-                self.shell.dirty = true;
                 match r {
                     Ok(s) => {
+                        self.apps_changed();
                         crate::log!("{} {}", verb, name);
                         s
                     }
@@ -1399,20 +1408,12 @@ impl Runtime {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
                 let _lowered = sys::Lowered::new();
                 match self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now) {
-                    Ok(()) => {
-                        self.shell.dirty = true;
-                        if !self.fs.contents(&alloc::format!("/apps/{name}")).is_some_and(|p| p.starts_with(b"#!/bin/python3\n")) {
-                            return String::from("ok\n");
+                    Ok(added) => {
+                        if added {
+                            self.forget_consent(name);
                         }
-                        let class = if cfg!(target_pointer_width = "64") { 2 } else { 1 };
-                        if self.fs.contents("/bin/python3").is_some_and(|p| p.starts_with(&[0x7f, b'E', b'L', b'F', class])) {
-                            return String::from("ok\n");
-                        }
-                        // Only the image Agent can consume this fixed request. The Mac
-                        // supplies its own runtime package for the phone architecture.
-                        let _ = self.fs.writable("/tmp/.store-python", true, true, now);
-                        let paired = self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true);
-                        String::from(if paired { "queued-python\n" } else { "needs-python\n" })
+                        self.apps_changed();
+                        String::from("ok\n")
                     }
                     Err(e) => alloc::format!("error {e}\n"),
                 }

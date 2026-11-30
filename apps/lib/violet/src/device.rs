@@ -113,6 +113,8 @@ pub const FOCUS_LOST: i32 = 2;
 pub const QUIT: i32 = 3;
 /// Memory is low: free caches and buffers (sent once to apps behind the front one).
 pub const LOW_MEMORY: i32 = 4;
+/// Refresh the installed app list after a successful installation or removal.
+pub const APPS_CHANGED: i32 = 5;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
@@ -185,4 +187,31 @@ pub fn home() {
 /// A line in the system log (the USB diagnostics log on the handset).
 pub fn log(line: &str) {
     sys(&format!("log {line}"));
+}
+
+/// Python apps need /bin/python3, which the handset gets as an installed package.
+/// One built for the other architecture (a 32-bit package kept across the move to
+/// the 64-bit system) cannot run, so it does not count: the Mac installs this one's.
+pub fn has_python() -> bool {
+    let mut head = [0u8; 5];
+    let read = File::open("/bin/python3").and_then(|mut f| f.read_exact(&mut head));
+    read.is_ok() && python_runs_here(&head)
+}
+
+/// An ELF header (its first five bytes) for this architecture's word size.
+fn python_runs_here(head: &[u8; 5]) -> bool {
+    let class = if cfg!(target_pointer_width = "64") { 2 } else { 1 };
+    &head[..4] == b"\x7fELF" && head[4] == class
+}
+
+#[cfg(test)]
+mod interpreter_tests {
+    /// A Python of the other word size (the 32-bit package left on a 64-bit phone) is not Python here.
+    #[test]
+    fn python_of_the_other_architecture_does_not_count() {
+        let (here, other) = if cfg!(target_pointer_width = "64") { (2, 1) } else { (1, 2) };
+        assert!(super::python_runs_here(&[0x7f, b'E', b'L', b'F', here]));
+        assert!(!super::python_runs_here(&[0x7f, b'E', b'L', b'F', other]));
+        assert!(!super::python_runs_here(b"#!/bi"));
+    }
 }

@@ -133,7 +133,7 @@ pub const EVENT_TOUCH_UP: u16 = 3;
 pub const EVENT_KEY_DOWN: u16 = 4;   // code = KEY_VOL_UP / KEY_VOL_DOWN / KEY_POWER
 pub const EVENT_KEY_UP: u16 = 5;
 pub const EVENT_JACK: u16 = 6;       // value = 0 unplugged, 1 headphones
-pub const EVENT_LIFECYCLE: u16 = 7;  // value = FOCUS_GAINED / FOCUS_LOST / SLEEP / QUIT
+pub const EVENT_LIFECYCLE: u16 = 7;  // value = LIFECYCLE_*
 /// A Bluetooth keyboard typed a character (value: its Unicode scalar). Its
 /// keys also come as EVENT_KEY_DOWN/UP with code 0x100 | the HID usage
 /// (keyboard page) or 0x1000 | usage (consumer page) (runtime/open/bluetooth.rs).
@@ -153,6 +153,8 @@ pub const LIFECYCLE_FOCUS_LOST: i32 = 2;
 pub const LIFECYCLE_QUIT: i32 = 3;
 /// App memory is low: free what you can (caches, buffers); sent once to apps behind (lifecycle.rs).
 pub const LIFECYCLE_LOW_MEMORY: i32 = 4;
+/// Refresh the installed app list after a successful installation or removal.
+pub const LIFECYCLE_APPS_CHANGED: i32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

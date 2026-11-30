@@ -444,6 +444,12 @@ fn sys_command_table() {
     assert!(may("bt", Some("bonds"), &usb).is_ok());
     assert!(may("bt", Some("bonds"), &Caller { locked: true, ..usb }).is_err());
     // Focus: the app in front, or Home and the Agent for the user.
+    assert!(may("install-app", None, &front).is_ok());
+    assert!(may("install-app", None, &system).is_ok());
+    assert!(may("install-app", None, &app).is_err());
+    assert!(may("install-app", None, &Caller { locked: true, ..system }).is_err());
+    assert!(may("install-app", None, &Caller { covered: true, ..front }).is_err());
+
     assert!(may("open", None, &app).is_err());
     assert!(may("launch", None, &app).is_err());
     assert!(may("open", None, &front).is_ok());

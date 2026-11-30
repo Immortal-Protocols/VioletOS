@@ -57,7 +57,7 @@ use super::policy::STAGED;
 /// Programs larger than this are refused (the extent is 12 MiB).
 pub const MAX_PROGRAM: usize = 8 << 20;
 pub const TITLES: &str = "/apps/.home";
-/// The only program that may install or remove apps.
+/// The built-in Agent's path, also used for its device-control operations.
 pub const INSTALLER: &str = "/apps/agent";
 
 /// Storage's answers to APPS_CHECK (services/storage/vfsproto.rs APPS_*).
@@ -395,7 +395,8 @@ impl Store {
                 }
                 e.package = true;
             } else {
-                let program = match expand(data) {
+                let decoded = if is_compressed(&data) { expand(&data) } else { Ok(data) };
+                let program = match decoded {
                     Ok(p) => p,
                     Err(why) => {
                         log!("installed apps: {}: {}", e.name, why);
@@ -489,6 +490,11 @@ impl Store {
     fn place(&self, keep: &[Entry], other: &[(u32, u32)], sectors: u32) -> Option<u32> {
         let mut used: Vec<(u32, u32)> = keep.iter().map(|e| (e.first, e.first + (e.len + 511) / 512)).collect();
         used.extend(other.iter().filter(|r| r.1 != 0).map(|r| (r.0, r.0 + r.1)));
+        // A USB bundle spans multiple requests. Its data must remain reserved
+        // while an app or a new directory is committed between chunks.
+        if let Some(upload) = &self.upload {
+            used.push((upload.first, upload.first + upload.total_len.div_ceil(512)));
+        }
         used.sort();
         let mut at = FIRST_DATA;
         for (a, b) in used {
@@ -508,8 +514,8 @@ impl Store {
         self.check_target(fs, name)?;
         // Taken from the staged file, not copied: a package is megabytes, and
         // unpacking it needs most of the heap that is left (the agent removes the file).
-        let data = fs.writable(STAGED, false, false, time).map(core::mem::take).ok_or("no staged program")?;
-        self.commit_program(fs, m, name, title, time, data)
+        let mut data = fs.writable(STAGED, false, false, time).map(core::mem::take).ok_or("no staged program")?;
+        self.commit_program(fs, m, name, title, time, &mut data, None)
     }
 
     fn check_target(&self, fs: &Fs, name: &str) -> Result<(), &'static str> {
@@ -518,6 +524,9 @@ impl Store {
         }
         if !valid_name(name) || name.len() > NEW_NAME {
             return Err("bad name");
+        }
+        if self.upload.as_ref().is_some_and(|upload| upload.name == name) {
+            return Err("bundle transfer in progress");
         }
         let path = alloc::format!("/apps/{}", name);
         let existing = self.entries.iter().position(|e| e.name == name);
@@ -530,43 +539,50 @@ impl Store {
 
     /// Installers can add ordinary apps. They cannot replace a program, unpack a
     /// runtime package or touch a transfer in progress in the Agent's staging file.
-    pub fn add_app(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, digest: &str, time: u32) -> Result<(), &'static str> {
+    /// Returns true for a new installation and false for an identical retry.
+    pub fn add_app(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, digest: &str, time: u32) -> Result<bool, &'static str> {
         self.check_target(fs, name)?;
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("bad download digest");
         }
-        let path = alloc::format!("/tmp/get-{digest}");
-        let data = fs.contents(&path).ok_or("download missing")?;
-        // VGZ packages populate /bin and /lib. Only the system installer can
-        // add them. Bundles mount under the new app's own /apps directory.
-        let bundle = super::bundle::is_bundle(data);
-        let limit = if bundle { super::bundle::MAX_BUNDLE as usize } else { MAX_PROGRAM };
-        if data.is_empty() || data.len() > limit || is_package(data) {
-            return Err("expected an app program or bundle");
+        let mut hash = [0; 32];
+        for (i, byte) in hash.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&digest[2 * i..2 * i + 2], 16).map_err(|_| "bad download digest")?;
         }
-        let hash = super::sha256(data);
-        if !hash.iter().zip(digest.as_bytes().chunks_exact(2)).all(|(b, pair)| {
-            u8::from_str_radix(core::str::from_utf8(pair).unwrap_or(""), 16) == Ok(*b)
-        }) {
-            return Err("download changed");
-        }
+        // An identical retry is a receipt for the already committed bytes, even
+        // after the caller has deleted the staging file.
         if let Some(entry) = self.entries.iter().find(|e| e.name == name) {
-            return if entry.hash == hash && !entry.package { Ok(()) } else { Err("remove existing version first") };
+            return if entry.hash == hash && !entry.package { Ok(false) } else { Err("remove existing version first") };
         }
         if fs.stat(&alloc::format!("/apps/{name}")).is_some() {
             return Err("name already in use");
         }
-        let mut owned = Vec::new();
-        owned.try_reserve_exact(data.len()).map_err(|_| "not enough memory to install")?;
-        owned.extend_from_slice(data);
-        self.commit_program(fs, m, name, title, time, owned).map(|_| ())
+        let path = alloc::format!("/tmp/get-{digest}");
+        let data = fs.contents(&path).ok_or("download missing")?;
+        let limit = if super::bundle::is_bundle(data) { super::bundle::MAX_BUNDLE as usize } else { MAX_PROGRAM };
+        if data.is_empty() || data.len() > limit || is_package(data) {
+            return Err("expected an app program or bundle");
+        }
+        if super::sha256(data) != hash {
+            return Err("download changed");
+        }
+        // Hand the staged allocation to the installer. A failed commit returns
+        // the same bytes to staging so the caller can retry a storage failure.
+        let mut data = core::mem::take(fs.writable(&path, false, false, time).ok_or("download missing")?);
+        let result = self.commit_program(fs, m, name, title, time, &mut data, Some(hash));
+        if result.is_err() {
+            if let Some(stage) = fs.writable(&path, false, false, time) {
+                *stage = data;
+            }
+        }
+        result.map(|_| true)
     }
 
-    fn commit_program(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, time: u32, data: Vec<u8>) -> Result<(usize, bool), &'static str> {
+    fn commit_program(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, time: u32, data: &mut Vec<u8>, verified_hash: Option<[u8; 32]>) -> Result<(usize, bool), &'static str> {
         let path = alloc::format!("/apps/{name}");
         let existing = self.entries.iter().position(|e| e.name == name);
         let replacing_bundle = existing.is_some_and(|i| self.entries[i].bundle);
-        let bundle = super::bundle::is_bundle(&data);
+        let bundle = super::bundle::is_bundle(data);
         let max_size = if bundle { super::bundle::MAX_BUNDLE as usize } else { MAX_PROGRAM };
         if data.is_empty() || data.len() > max_size {
             return Err("program too large or empty");
@@ -577,11 +593,11 @@ impl Store {
         let sectors = ((data.len() + 511) / 512) as u32;
         // The previous directory still references the old program and table until commit.
         let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
-        let package = !bundle && is_package(&data);
+        let package = !bundle && is_package(data);
         let replaces_package = existing.is_some_and(|i| self.entries[i].package);
         let mut after_restart = false;
         let bundle_meta = if bundle {
-            let meta = super::bundle::parse_metadata(&data)?;
+            let meta = super::bundle::parse_metadata(data)?;
             if meta.header.total_size as usize != data.len() {
                 return Err("bundle length mismatch");
             }
@@ -595,36 +611,36 @@ impl Store {
             // Unpacked first: a package that does not unpack is never stored. One
             // that replaces a package but finds no room to unpack is stored if its
             // gzip is whole; the restart unpacks it into a fresh heap.
-            match unpack(fs, &data) {
+            match unpack(fs, data) {
                 Ok(_) => {}
-                Err(NO_MEMORY) if replaces_package && package_whole(&data) => after_restart = true,
+                Err(NO_MEMORY) if replaces_package && package_whole(data) => after_restart = true,
                 Err(why) => return Err(why),
             }
             None
-        } else if is_compressed(&data) {
-            Some(expand(data.clone())?)
+        } else if is_compressed(data) {
+            Some(expand(data)?)
         } else {
             None
         };
         // A damaged manifest is refused here, before anything is stored.
-        if !package && !bundle && super::policy::envelope(program.as_deref().unwrap_or(&data)) == (Some(""), &[][..]) {
-            return Err("damaged manifest");
-        }
-        if !m.write(first, &data) || !m.flush() {
+        let (manifest, entrypoint, program_len) = if let Some(meta) = &bundle_meta {
+            (meta.manifest.clone(), meta.entrypoint.clone(), 0)
+        } else if package {
+            (String::new(), String::new(), 0)
+        } else {
+            let (manifest, body) = super::policy::envelope(program.as_deref().unwrap_or(data));
+            if manifest == Some("") && body.is_empty() {
+                return Err("damaged manifest");
+            }
+            (String::from(manifest.unwrap_or("")), String::new(), body.len())
+        };
+        if !m.write(first, data) || !m.flush() {
             return Err("write failed");
         }
         let mut entries = self.entries.clone();
         let title: String = title.chars().filter(|c| *c != '\t' && *c != '\n').take(23).collect();
-        let (bytes, crc, hash) = (data.len(), crc32(&data), super::sha256(&data));
-        // An Agent-built app's manifest travels at the end of its program (policy.rs `envelope`).
-        let (manifest, entrypoint, program) = if let Some(ref meta) = bundle_meta {
-            (meta.manifest.clone(), meta.entrypoint.clone(), Vec::new())
-        } else if package {
-            (String::new(), String::new(), Vec::new())
-        } else {
-            let (m_text, p) = unwrap_manifest(program.unwrap_or(data));
-            (m_text, String::new(), p)
-        };
+        let (bytes, crc) = (data.len(), crc32(data));
+        let hash = verified_hash.unwrap_or_else(|| super::sha256(data));
         let entry = Entry { name: String::from(name), title, first, len: bytes as u32, crc, time, hash, package, bundle, entrypoint, manifest };
         if let Some(index) = existing {
             entries[index] = entry;
@@ -647,7 +663,8 @@ impl Store {
                 fs.unmount_bundle(name);
             }
             if let Some(file) = fs.writable(&path, true, true, time) {
-                *file = program;
+                *file = program.unwrap_or_else(|| core::mem::take(data));
+                file.truncate(program_len);
             }
         }
         self.titles(fs, None);
@@ -792,6 +809,9 @@ impl Store {
             let u = self.upload.take().ok_or("no active bundle upload")?;
             if u.name != name || u.written != u.total_len || offset != u.total_len {
                 return Err("bundle length mismatch");
+            }
+            if self.entries.len() >= ENTRIES && !self.entries.iter().any(|e| e.name == name) {
+                return Err("too many installed apps");
             }
             if !m.flush() {
                 return Err("write failed");
@@ -984,16 +1004,15 @@ pub fn is_compressed(data: &[u8]) -> bool {
     data.len() > 8 && &data[..4] == b"VZ1\0"
 }
 
-/// A stored program as it runs: compressed ones inflated, others as they are.
-fn expand(data: Vec<u8>) -> Result<Vec<u8>, &'static str> {
-    if !is_compressed(&data) {
-        return Ok(data);
-    }
-    let len = word(&data, 4) as usize;
+/// Inflate a stored VZ1 program.
+fn expand(data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let len = word(data, 4) as usize;
     if len > MAX_PROGRAM * 2 {
         return Err("compressed program too large");
     }
-    let mut out = alloc::vec![0u8; len];
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| "not enough memory to expand program")?;
+    out.resize(len, 0);
     let n = super::inflate::inflate_into(&data[8..], &mut out)?;
     if n != len {
         return Err("compressed program damaged");

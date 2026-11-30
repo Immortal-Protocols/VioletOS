@@ -319,7 +319,7 @@ def _decode(raw):
     if kind == 7:
         # 4: memory is low, free caches (runtime/open/abi.rs LIFECYCLE_LOW_MEMORY).
         # An unknown value is "other", never "focus" (which means draw again).
-        return Event({1: "focus", 2: "blur", 3: "quit", 4: "lowmemory"}.get(value, "other"), value=value)
+        return Event({1: "focus", 2: "blur", 3: "quit", 4: "lowmemory", 5: "appschanged"}.get(value, "other"), value=value)
     return Event(_KINDS.get(kind, "other"), x, y, code, value)
 
 

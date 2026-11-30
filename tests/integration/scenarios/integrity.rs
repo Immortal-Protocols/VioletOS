@@ -466,13 +466,23 @@ fn a_sealed_ro_app_bundle_mounts_demand_reads_coexists_and_catches_tampering() {
     assert_eq!(app(&w, "notes"), Some(program("notes 1.0")));
 
     // Incremental chunk upload (as USB `bundle-push` sends 64 KiB blocks) works identically.
-    let mut off = 0usize;
-    while off < raw.len() {
-        let end = (off + 4096).min(raw.len());
-        assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "browser", "Browser", off as u32, &raw[off..end], 0), Ok(false));
-        off = end;
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let end = (offset + 4096).min(raw.len());
+        assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "browser", "Browser", offset as u32, &raw[offset..end], 0), Ok(false));
+        if offset == 0 {
+            let side = program("side");
+            let sum = crate::open::sha256(&side).iter().map(|b| format!("{b:02x}")).collect::<String>();
+            *w.rt.fs.writable(&format!("/tmp/get-{sum}"), true, true, 0).unwrap() = side;
+            assert_eq!(store.add_app(&mut w.rt.fs, &mut Io, "side", "Side", &sum, 0), Ok(true));
+        }
+        offset = end;
     }
     assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "browser", "Browser", raw.len() as u32, &[], 0), Ok(true));
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 31);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(app(&w, "side"), Some(program("side")));
     assert_eq!(w.rt.fs.resolve_app_entry("/apps/browser"), Some("/apps/browser/bin/browser"));
 }
 
@@ -489,9 +499,12 @@ fn store_python_download_preserves_agent_staging_and_survives_restart() {
     *fs.writable(&path, true, true, 0).unwrap() = b"#!/bin/python3\nchanged".to_vec();
     assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &hash, 0), Err("download changed"));
     *fs.writable(&path, true, true, 0).unwrap() = source.to_vec();
-    for _ in 0..2 {
-        store.add_app(fs, &mut Io, name, "Tally", &hash, 0).unwrap();
-    }
+    assert_eq!(store.add_app(fs, &mut Cut::new(1, false), name, "Tally", &hash, 0), Err("directory write failed"));
+    assert!(store.entries.is_empty());
+    assert_eq!(fs.contents(&path), Some(source.as_slice()));
+    assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &hash, 0), Ok(true));
+    fs.unlink(&path, false).unwrap();
+    assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &hash, 0), Ok(false));
     assert_eq!(fs.contents(crate::open::policy::STAGED), Some(b"agent transfer".as_slice()));
     assert_eq!(store.entries.len(), 1);
     let other = b"#!/bin/python3\nprint(456)\n";

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use secure::{Identity, Offer, Session};
 use serde_json::{json, Value};
-use violet::{colors::*, mix, rgb, Canvas, Fonts, Rect, Screen, W};
+use violet::{colors::*, device::has_python, mix, rgb, Canvas, Fonts, Rect, Screen, W};
 
 const SAVED: &str = "/data/agent";
 const LEGACY_RELAY: &str = "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh";
@@ -118,6 +118,7 @@ enum Activity {
 
 struct Install {
     name: String,
+    request: Option<String>,
     title: String,
     /// Bytes on the wire (compressed with raw DEFLATE when `deflate`).
     size: usize,
@@ -172,6 +173,7 @@ struct Agent {
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
     install: Option<Install>,
+    python_requested: Option<Instant>,
     locomo: locomo::Locomo,
     /// The newest installed app: (name, title).
     built: Option<(String, String)>,
@@ -454,10 +456,28 @@ impl Agent {
         self.status = format!("Connected to {}", self.mac_name());
         let listening = !self.muted;
         let device = if self.emulator { "VioletOS emulator" } else { "Moto G Pure" };
-        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_arch": true, "speech_mulaw": true}));
+        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true}));
+        self.python_requested = None;
+        self.ensure_python();
         self.update_mic();
         self.direct_fails = 0;
         self.start_direct();
+    }
+
+    fn ensure_python(&mut self) {
+        if self.session.is_none() || self.python_requested.is_some_and(|at| at.elapsed() < Duration::from_secs(660)) || has_python() {
+            return;
+        }
+        // Read only each program's shebang. Nothing about a download or the
+        // pairing needs to be recorded by the installer.
+        let python = installed_python_app(&violet::sys("installed"), |name| {
+            let mut head = [0; b"#!/bin/python3\n".len()];
+            std::fs::File::open(format!("/apps/{name}")).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"#!/bin/python3\n"
+        });
+        if python {
+            self.python_requested = Some(Instant::now());
+            self.send_json(json!({"t": "ensure_python"}));
+        }
     }
 
     fn on_record(&mut self, p: &[u8]) {
@@ -596,10 +616,10 @@ impl Agent {
                 let _ = self.speech.send(voice::Speech::Control(kind, gain));
             }
             "store_python_result" => {
-                let _ = std::fs::remove_file("/tmp/.store-python");
-                let text = if v["ok"] == true {
+                self.python_requested = None;
+                let text = if v["ok"] == true && (v["restart"] == true || has_python()) {
                     if v["restart"] == true { "Restart to use Python apps" } else { "Python apps are ready" }
-                } else { "Python setup failed. Retry Get in the store." };
+                } else { "Python setup failed. Tap Retry setup in the Store." };
                 violet::sys(&format!("notify {text}"));
             }
             "install" => self.begin_install(&v),
@@ -670,8 +690,9 @@ impl Agent {
     fn begin_install(&mut self, v: &Value) {
         let name = v["name"].as_str().unwrap_or("").to_string();
         let size = v["size"].as_u64().unwrap_or(0) as usize;
+        let request = v["request"].as_str().map(String::from);
         if !secure_name(&name) || size == 0 || size > 8 << 20 {
-            self.send_json(json!({"t": "installed", "name": name, "ok": false, "error": "bad name or size"}));
+            self.send_json(json!({"t": "installed", "name": name, "request": request, "ok": false, "error": "bad name or size"}));
             return;
         }
         let title = v["title"].as_str().unwrap_or(&name).to_string();
@@ -680,7 +701,7 @@ impl Agent {
         let deflate = v["encoding"] == "deflate";
         let bytes = v["bytes"].as_u64().map_or(size, |b| b as usize);
         let sha256 = v["sha256"].as_str().unwrap_or("").to_string();
-        self.install = Some(Install { name, title, size, bytes, sha256, deflate, data: vec![0; size], started: Instant::now() });
+        self.install = Some(Install { name, request, title, size, bytes, sha256, deflate, data: vec![0; size], started: Instant::now() });
     }
 
     fn finish_install(&mut self) {
@@ -695,7 +716,8 @@ impl Agent {
         let digest = secure::hex(&secure::sha256(&[&data]));
         // Compressed programs are kept compressed ("VZ1", the length, the DEFLATE):
         // the Open Runtime runs the program and stores half the bytes.
-        let stored = if i.deflate {
+        let package = data.starts_with(b"VGZ1");
+        let stored = if i.deflate && !package {
             let mut v = b"VZ1\0".to_vec();
             v.extend_from_slice(&(data.len() as u32).to_le_bytes());
             v.extend_from_slice(&i.data);
@@ -716,8 +738,6 @@ impl Agent {
         let ok = r.starts_with("ok");
         let ms = i.started.elapsed().as_millis() as u64;
         println!("agent: install {} -> {r} in {ms} ms", i.name);
-        // A package (Python) has nothing to open.
-        let package = data.starts_with(b"VGZ1");
         // The runtime stored a package that replaces one but unpacks it at the next start.
         let restart = ok && r.contains("after-restart");
         if restart {
@@ -732,7 +752,7 @@ impl Agent {
         }
         self.activity = Activity::Listening;
         let error = r.strip_prefix("error ").unwrap_or("").to_string();
-        self.send_json(json!({"t": "installed", "name": i.name, "ok": ok, "error": error, "ms": ms, "restart": restart}));
+        self.send_json(json!({"t": "installed", "name": i.name, "request": i.request, "ok": ok, "error": error, "ms": ms, "restart": restart}));
     }
 
     fn stop_speaking(&mut self, tell: bool) {
@@ -866,19 +886,15 @@ impl Agent {
     }
 }
 
-/// Python apps need /bin/python3, which the handset gets as an installed package.
-/// One built for the other architecture (a 32-bit package kept across the move to
-/// the 64-bit system) cannot run, so it does not count: the Mac installs this one's.
-fn has_python() -> bool {
-    let mut head = [0u8; 5];
-    let read = std::fs::File::open("/bin/python3").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
-    read.is_ok() && python_runs_here(&head)
-}
-
-/// An ELF header (its first five bytes) for this architecture's word size.
-fn python_runs_here(head: &[u8; 5]) -> bool {
-    let class = if cfg!(target_pointer_width = "64") { 2 } else { 1 };
-    &head[..4] == b"\x7fELF" && head[4] == class
+/// The catalog survives reboot and includes packages and a final free-space row.
+fn installed_python_app(catalog: &str, mut is_python: impl FnMut(&str) -> bool) -> bool {
+    catalog.lines().any(|line| {
+        let mut fields = line.split('\t');
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(name), Some(_bytes), Some(_title), None) if secure_name(name) => is_python(name),
+            _ => false,
+        }
+    })
 }
 
 fn secure_name(n: &str) -> bool {
@@ -1112,6 +1128,7 @@ fn main() {
         lines: Vec::new(),
         partial: None,
         install: None,
+        python_requested: None,
         locomo: locomo::Locomo::default(),
         built: None,
         listening,
@@ -1130,8 +1147,6 @@ fn main() {
         since: Instant::now(),
     };
     a.connect();
-    let mut last_store_check = Instant::now();
-    let mut requested_python = None;
     let mut c = screen.canvas();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     loop {
@@ -1146,6 +1161,7 @@ fn main() {
                 a.update_mic();
             }
             Ok(Msg::Ui(e)) if e.kind == violet::device::TOUCH_DOWN => a.tap(e.x, e.y),
+            Ok(Msg::Ui(e)) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => a.ensure_python(),
             Ok(Msg::Ui(_)) => {}
             Ok(Msg::Net(gen, e)) if gen == a.generation => a.on_net(e),
             Ok(Msg::Net(..)) => {}
@@ -1222,23 +1238,6 @@ fn main() {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
         }
-        // A store download on a phone without Python asks the paired Mac once.
-        // Keep the request across disconnects until a reply or a working interpreter.
-        if a.session.is_none() {
-            requested_python = None;
-        } else if last_store_check.elapsed() >= Duration::from_secs(2) {
-            last_store_check = Instant::now();
-            if std::path::Path::new("/tmp/.store-python").exists() {
-                if has_python() {
-                    let _ = std::fs::remove_file("/tmp/.store-python");
-                } else if requested_python.is_none_or(|at: Instant| at.elapsed() > Duration::from_secs(660)) {
-                    a.send_json(json!({"t": "ensure_python"}));
-                    requested_python = Some(Instant::now());
-                }
-            } else {
-                requested_python = None;
-            }
-        }
         a.poll_shield();
         if a.session.is_none() {
             a.locomo.set_available(false);
@@ -1272,13 +1271,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    /// A Python of the other word size (the 32-bit package left on a 64-bit phone) is not Python here.
     #[test]
-    fn python_of_the_other_architecture_does_not_count() {
-        let (here, other) = if cfg!(target_pointer_width = "64") { (2, 1) } else { (1, 2) };
-        assert!(super::python_runs_here(&[0x7f, b'E', b'L', b'F', here]));
-        assert!(!super::python_runs_here(&[0x7f, b'E', b'L', b'F', other]));
-        assert!(!super::python_runs_here(b"#!/bi"));
+    fn only_installed_programs_can_request_python() {
+        let list = "native\t32\tNative\npython\t64\tPython\tpackage\ntally\t37\tTally\n.free\t0";
+        let mut checked = Vec::new();
+        assert!(super::installed_python_app(list, |name| {
+            checked.push(name.to_string());
+            name == "tally"
+        }));
+        assert_eq!(checked, ["native", "tally"]);
+        assert!(!super::installed_python_app(".free\t1024\t\n", |_| panic!()));
     }
 
     /// The pairing screen's code, drawn as on the phone, for the Mac's decoder
