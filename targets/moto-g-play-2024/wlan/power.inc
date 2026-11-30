@@ -123,12 +123,12 @@ static int rpm_open(struct RpmLink *link)
     return 0;
 }
 
-static int rpm_vote(struct RpmLink *link, unsigned id, unsigned microvolts, unsigned seq)
+static int rpm_vote(struct RpmLink *link, unsigned id, unsigned microvolts, unsigned seq, unsigned enable)
 {
     /* GLINK fragment count and remaining bytes, then standard RPM resource TLV packet. */
     const u32 packet[] = {
         52,0, 0x00716572,44, seq,0,0x616f646c,id,24,
-        0x00007675,4,microvolts, 0x6e657773,4,1,
+        0x00007675,4,microvolts, 0x6e657773,4,enable,
     };
     if (!rpm_send(link->tx,9,RPM_LOCAL_CHANNEL,0,packet,sizeof(packet)/sizeof(packet[0]))) return 0;
     u64 deadline=read_counter()+3*read_cntfrq();
@@ -206,9 +206,16 @@ static void wlan_show_rails(unsigned phase)
 }
 #endif
 
+static struct RpmLink link;
+#if defined(FOGONA_RADIO) && defined(FOGONA_DAILY_AUDIO)
+int fg_headphone_supply(int enable)
+{
+    static unsigned sequence = 0x480000;
+    return link.peer && rpm_vote(&link, 14, enable ? 1800000 : 0, ++sequence, enable);
+}
+#endif
 int wlan_power_rails(void)
 {
-    static struct RpmLink link;
     if (!rpm_open(&link)) {
         rpm_print("RPM GLINK open failed ", 0);
         return 0;
@@ -223,7 +230,7 @@ int wlan_power_rails(void)
     const u32 rails[][2]={{8,704000},{16,1800000},{17,1304000},{23,3200000}};
     for (unsigned i=0; i<sizeof(rails)/sizeof(rails[0]); ++i) {
         rpm_print("RPM WLAN rail vote ", ((u64)rails[i][0]<<32)|rails[i][1]);
-        int ok=rpm_vote(&link,rails[i][0],rails[i][1],0x560001+i);
+        int ok=rpm_vote(&link,rails[i][0],rails[i][1],0x560001+i,1);
         rpm_print("RPM WLAN rail acknowledged ", ok);
         if (!ok) return 0;
     }

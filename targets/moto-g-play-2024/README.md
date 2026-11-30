@@ -1,6 +1,6 @@
 # Moto G Play 2024
 
-VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button and RT9426A fuel gauge. Audio and camera use RAM fixtures.
+VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button and RT9426A fuel gauge. The daily Audio service drives the two physical speakers and reads the volume rocker. Camera uses a RAM fixture.
 
 Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. Files, installed apps and saved Wi-Fi live on the dedicated 500 MiB UFS logical partition, `violetdata`. See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
 
@@ -438,6 +438,16 @@ Fastboot reported `slot-successful:b: yes` and six retries. After another
 normal boot, Storage reported result 1 and Fastboot still reported six
 retries. Slot A also remained successful.
 
+## Physical volume buttons
+
+On RETUS, Volume Up is active-low PM6125 GPIO5 (PPID 0xc4, APID 0x98).
+Volume Down is the RESIN input on the same PON peripheral as Power.
+Power samples both through its SPMI observer page. Audio reads the result
+on a read-only shared page and applies its usual button debounce and repeat.
+USB status exposes `audio_volume` (0–15) and `volume_keys` (valid bit 2,
+Up bit 0, Down bit 1). On the Moto, two Up presses and a Down press moved
+the level from 12 to 13 to 14 and back to 13.
+
 ## Physical speaker bring-up
 
 The RETUS device tree and stock Android identify two Awinic amplifiers on
@@ -532,3 +542,31 @@ removed, a three-second MacBook microphone check picked up both the 330 Hz
 and 440 Hz notes. At startup volume 12 with the factory amplifier settings,
 the operator confirmed a comfortable listening level. Music’s Now Playing
 screen provides a volume slider and +/− controls.
+
+
+### Built-in microphone and wired jack
+
+The onboard microphone uses WCD937x ADC1 and a 16 kHz mono capture graph.
+Radio starts the graph on demand, drains the last DSP read before stopping it,
+and publishes completed buffers to Audio. The DSP can write a dedicated 4 KiB
+capture page. Its 64 KiB playback mapping stays read-only.
+
+On a temporary XT2413-2 boot, the microphone captured the 330 Hz and 440 Hz
+notes from Music in playback order. With Music paused, replay of the recorded
+clip sent 192,064 frames to the DSP and stopped. Repeated recordings completed
+with zero capture errors while Wi-Fi remained connected.
+
+Daily images use the built-in speakers for playback. Wired playback and automatic
+jack routing require the explicit bench build.
+
+On the bench build, the mechanical detector distinguished a plugged-in TRS pair from an empty
+jack. Selecting headphones muted the speakers. The DSP accepted the headphone
+graph and the codec powered its output. Earlier listening tests found the
+earpieces silent. Audible output and left/right channel assignment still need
+verification on the current build.
+
+For bench builds, add `--audio-bench` to the handset build command. The USB
+host tool then accepts `mic-record` (up to four seconds), `mic-stop`,
+`mic-play`, `route-speaker`, and `route-auto`. Restore automatic routing
+after a speaker reference test. USB status exposes capture counts, errors,
+and tone levels. The clip stays on the phone.

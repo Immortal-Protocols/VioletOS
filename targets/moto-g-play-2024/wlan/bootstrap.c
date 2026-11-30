@@ -143,3 +143,129 @@ int fg_wlan_prepare(uint8_t *fdt, Logger log_value)
     log_value("wlan: boot entropy available ", seeded);
     return seeded;
 }
+
+static void codec_update(unsigned addr, unsigned mask, unsigned value)
+{
+    dma_write(addr, (*word(addr) & ~mask) | (value & mask));
+}
+
+static void codec_wait_us(unsigned us)
+{
+    unsigned long end = read_counter() + read_cntfrq() * us / 1000000;
+    while (read_counter() < end) {}
+}
+
+static void codec_bus(unsigned macro, unsigned bus, unsigned hctl, void (*log)(const char *, unsigned long))
+{
+    codec_update(macro, 3, 3);
+    codec_update(macro + 4, 3, 1);
+    codec_update(macro + 8, 2, 2);
+    codec_update(macro + 8, 1, 1);
+    codec_update(macro + 8, 2, 0);
+    codec_update(hctl, 2, 0);
+    codec_wait_us(505);
+    dma_write(bus + 0x101c, (47 << 16) | (1 << 3));
+    dma_write(bus + 0x500, 1);
+    codec_update(bus + 0x1048, 0x3e0000, 0x3e0000);
+    dma_write(bus + 0x314, 3);
+    dma_write(bus + 0x1044, 2);
+    dma_write(bus + 4, 2);
+    dma_write(bus + 4, 3);
+    codec_wait_us(35000);
+    codec_update(bus + 0x314, 0x80000000, 0x80000000);
+    log("codec: bus/state ", ((unsigned long)bus<<32)|*word(bus+0x1090));
+    log("codec: device ID ", ((unsigned long)*word(bus+0x538)<<32)|*word(bus+0x53c));
+
+}
+
+#include "../wcd937x.h"
+
+/* Idle amps stay muted while the RX SoundWire paths are clocked. */
+static void codec_swr_write(unsigned bus, unsigned dev, unsigned reg, unsigned data)
+{
+    unsigned id = dev == 15 ? 15 : (wcd_id = wcd_id % 14 + 1);
+    dma_write(bus + 0x300, (data << 24) | (dev << 20) | (id << 16) | reg);
+    codec_wait_us(250);
+}
+
+static unsigned codec_rx_ports(void)
+{
+    const unsigned bus = 0x0a610000;
+    unsigned bank = 1 ^ (*word(bus + 0x104c) & 1);
+    /* Bengali IDP 48 kHz WCD937x port table: stereo PDM, Class H and compander. */
+    static const unsigned ports[][7] = {
+        {3, 3, 0, 1, 1, 0xff, 0xff},
+        {1, 31, 0, 7, 0, 0x36, 0},
+        {3, 31, 11, 4, 0, 0xff, 1}
+    };
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned *p = ports[i];
+        unsigned slave = 0x120 + i * 256 + bank * 16;
+        unsigned master = bus + 0x1124 + i * 256 + bank * 64;
+        codec_swr_write(bus, 1, slave, p[0]);
+        codec_swr_write(bus, 1, slave + 2, p[1]);
+        codec_swr_write(bus, 1, slave + 4, p[2]);
+        codec_swr_write(bus, 1, slave + 5, p[2]);
+        codec_swr_write(bus, 1, 0x103 + i * 256, p[3]);
+        codec_swr_write(bus, 1, slave + 8, p[4]);
+        if (p[5] != 0xff) codec_swr_write(bus, 1, slave + 6, p[5]);
+        if (p[6] != 0xff) codec_swr_write(bus, 1, slave + 7, p[6]);
+        dma_write(master, p[0] << 24 | p[2] << 16 | p[2] << 8 | p[1]);
+        dma_write(master + 4, p[4]);
+        dma_write(bus + 0x112c + i * 256, p[3]);
+        dma_write(master + 16, p[5] == 0xff ? 0xf0 : 0x63);
+        if (p[6] != 0xff) dma_write(master + 20, p[6]);
+    }
+    dma_write(bus + 0x101c + 64 * bank, (5 << 16) | 0xf);
+    codec_swr_write(bus, 15, 0x60 + bank * 16, 0xf);
+    codec_wait_us(2000);
+    return (*word(bus + 0x104c) & 1) == bank;
+}
+
+static int codec_detector(void)
+{
+    unsigned v16, v17, trim, chip;
+    if (!wcd_read(0x3403, &chip) || chip != 10 ||
+        !wcd_read(0x34c0, &v16) || !wcd_read(0x34c1, &v17) || !wcd_read(0x34cd, &trim)) return 0;
+    if (!wcd_update(0x3103, 0x8e, 0x80 | ((v16 == 2 || v17 > 9) ? trim & 14 : 14))) return 0;
+    codec_wait_us(1010);
+    if (!wcd_update(0x3103, 0x40, 0x40)) return 0;
+    codec_wait_us(1010);
+    if (!wcd_update(0x312a, 0x10, 0) || !wcd_update(0x3029, 0xf0, 0x80) ||
+        !wcd_update(0x3001, 0x80, 0x80) || !wcd_update(0x3001, 0x40, 0x40)) return 0;
+    codec_wait_us(10010);
+    return wcd_update(0x3001, 0x40, 0) && wcd_update(0x31b1, 31, 6) &&
+           wcd_update(0x3014, 0x9d, 0x9d) && wcd_update(0x3122, 15, 6) &&
+           wcd_update(0x3015, 1, 1) && wcd_update(0x3120, 0x83, 0x82);
+}
+
+/* Read the LPASS controllers only after a successful PRM clock grant. */
+void fg_codec_identify(void (*log_value)(const char *, unsigned long))
+{
+    if (!arm_ap_watchdog()) return;
+    /* Motorola's codec reset is TLMM GPIO92, asserted low. */
+    dma_write(0x0055c004, 0);
+    codec_update(0x0055c000, 0x3ff, (1<<9)|(7<<6));
+    codec_wait_us(1200);
+    dma_write(0x0055c004, 2);
+    codec_wait_us(5500);
+    /* RETUS LPI drive, keeper on data lanes, and fast edges on both buses. */
+    codec_update(0x0a95a000, 0x3f3f, 0x3f3f);
+    codec_update(0x0a730000, 1, 1);
+    codec_update(0x0a730004, 3, 3);
+    codec_update(0x0a730004, 3, 1);
+    codec_update(0x0a730080, 2, 2);
+    /* Bolero 2.1 supplies microphone clocks in the VA macro. */
+    for (unsigned i = 0; i < 3; ++i) codec_update(0x0a7300d0 + 4*i, 0xee, 0xcc);
+    for (unsigned i=0; i<6; ++i)
+        codec_update(0x0a7c0000 + 0x1000*i, 0x3ff, (4<<6)|(1<<2) | (i % 3 ? 2 : 0));
+    codec_bus(0x0a600100, 0x0a610000, 0x0a6a9098, log_value);
+    codec_bus(0x0a730000, 0x0a740000, 0x0a7ec100, log_value);
+    volatile struct FgWlanHandoff *h = (void *)(uintptr_t)FG_WLAN_HANDOFF;
+    h->codec_ready = codec_detector(); /* bit 0: onboard microphone */
+#ifdef FOGONA_AUDIO_BENCH
+    if (h->codec_ready && codec_rx_ports()) h->codec_ready |= 2; /* wired route */
+#endif
+    log_value("codec: detector initialized ", h->codec_ready);
+    disarm_ap_watchdog();
+}

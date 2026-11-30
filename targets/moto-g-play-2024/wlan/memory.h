@@ -37,7 +37,8 @@ struct FgWlanHandoff {
     uint8_t seed[64];
     char last_event[64];
     uint32_t poll_enter, poll_exit, modem_sampled, modem_state, modem_changes;
-    uint32_t audio_blocks, audio_frames, audio_errors, audio_peak;
+    uint32_t audio_blocks, audio_frames, audio_errors, audio_peak, audio_volume;
+    uint32_t codec_ready, jack_sample, headphone_on, hp_wcd_irq, hp_lane, mic_frames, mic_error, mic_peak, mic_mode, audio_request, audio_serial, mic_lane, mic_band[6];
 };
 
 static inline const uint8_t *fg_wlan_blob(unsigned id)
