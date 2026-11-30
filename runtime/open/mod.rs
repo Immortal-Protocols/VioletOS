@@ -12,6 +12,8 @@ pub mod abi64;
 pub mod arch;
 pub mod contain;
 pub mod appstore;
+pub mod bundle;
+pub mod cmsg;
 // /data and its write-back to Storage: on AArch64 in the file bridge
 // (component 29, services/files), which datalink.rs asks; on AArch32 here.
 #[cfg_attr(target_arch = "aarch64", path = "datalink.rs")]
@@ -562,17 +564,31 @@ impl Runtime {
         let mut program = String::from(path);
         let mut argv: Vec<String> = Vec::new();
         if st.mode & fs::S_IFMT == fs::S_IFDIR {
-            for main in ["main", "main.py"] {
-                let p = alloc::format!("{}/{}", path, main);
-                if self.fs.stat(&p).is_some() {
-                    program = p;
-                    break;
+            if let Some(ep) = self.fs.local().resolve_app_entry(path) {
+                program = String::from(ep);
+            } else {
+                for main in ["main", "main.py"] {
+                    let p = alloc::format!("{}/{}", path, main);
+                    if self.fs.stat(&p).is_some() {
+                        program = p;
+                        break;
+                    }
                 }
             }
         }
-        let image = self.fs.contents(&program).ok_or("not a file")?;
+        let owned_first: Option<Vec<u8>> = if self.fs.contents(&program).is_some() {
+            None
+        } else if let Some(b) = self.fs.local().bundle_file(&program) {
+            appstore::read_bundle_slice(&mut data::AppWindow, b, 0, b.len as usize)
+        } else {
+            None
+        };
+        let image = match owned_first.as_deref() {
+            Some(bytes) => bytes,
+            None => self.fs.contents(&program).ok_or("not a file")?,
+        };
         let digest = sentinel::sha256(image);
-        let new_hash = self.fs.from_layer(&program);
+        let new_hash = self.fs.from_layer(&program) || owned_first.is_some();
         let owner = self.shield_owner(path, &digest, caller); // Violet Shield
         let measured = program.clone();
         if image.starts_with(b"#!") {
@@ -592,9 +608,21 @@ impl Runtime {
             argv.push(program.clone());
         }
         argv.extend(args.iter().cloned());
-        let image = self.fs.contents(&program).ok_or_else(|| alloc::format!("{} not found", program))?;
-        // The image is part of the file system, which outlives the copy below.
-        let image: &'static [u8] = unsafe { core::slice::from_raw_parts(image.as_ptr(), image.len()) };
+        let owned_exec: Option<Vec<u8>> = if program == measured && owned_first.is_some() {
+            owned_first
+        } else if self.fs.contents(&program).is_some() {
+            None
+        } else if let Some(b) = self.fs.local().bundle_file(&program) {
+            appstore::read_bundle_slice(&mut data::AppWindow, b, 0, b.len as usize)
+        } else {
+            None
+        };
+        let image_slice = match owned_exec.as_deref() {
+            Some(bytes) => bytes,
+            None => self.fs.contents(&program).ok_or_else(|| alloc::format!("{} not found", program))?,
+        };
+        // The image is either part of the file system or `owned_exec`, both of which outlive the load below.
+        let image: &'static [u8] = unsafe { core::slice::from_raw_parts(image_slice.as_ptr(), image_slice.len()) };
 
         // A new foreground app needs both an app slot and room for its startup.
         let limit = self.app_limit.min(self.untypeds.len());
@@ -1209,6 +1237,33 @@ impl Runtime {
         let end = name.iter().position(|&b| b == 0).unwrap_or(192);
         let name = String::from_utf8_lossy(&name[..end]).into_owned();
         let data = unsafe { core::slice::from_raw_parts(0x0950_1000 as *const u8, len.min(65536)) };
+        // Developer USB push of a VBDL1 RO app bundle: streams 64 KiB blocks directly
+        // into the app store extent on userdata, seals, commits and mounts at /apps/<name>/...
+        if let Some(rest) = name.strip_prefix("bundle/") {
+            let (app_name, title) = match rest.split_once('\t') {
+                Some((n, t)) => (n, if t.is_empty() { n } else { t }),
+                None => (rest, rest),
+            };
+            let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+            let slice = if len == 0 { &[][..] } else { data };
+            let ok = match self.store.push_bundle_chunk(self.fs.local_mut(), &mut data::AppWindow, app_name, title, offset as u32, slice, now) {
+                Ok(true) => {
+                    log!("usb bundle-push installed /apps/{} ({} bytes)", app_name, offset);
+                    true
+                }
+                Ok(false) => true,
+                Err(why) => {
+                    log!("usb bundle-push {} failed: {}", app_name, why);
+                    false
+                }
+            };
+            unsafe {
+                control.add(2).write_volatile(if ok { 0 } else { 1 });
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                control.add(1).write_volatile(commit);
+            }
+            return;
+        }
         // Developer USB push to /data/<rel>: streams directly into disk-backed /data and syncs on EOF.
         if let Some(rel) = name.strip_prefix("data/") {
             let valid_data = !rel.is_empty()

@@ -266,7 +266,7 @@ impl Runtime {
         self.add_fd(i, file)
     }
 
-    /// socketpair(2): AF_UNIX stream sockets, as a loopback connection.
+    /// socketpair(2): AF_UNIX stream sockets, as a loopback connection with SCM_RIGHTS queues.
     fn socketpair(&mut self, i: usize, domain: u32, kind: u32, sv: Va) -> i32 {
         if domain != AF_UNIX || kind & 0xf != SOCK_STREAM {
             return EOPNOTSUPP;
@@ -276,11 +276,22 @@ impl Runtime {
             Err(e) => return e,
         };
         let flags = 2 | if kind & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 };
-        let x = self.add_fd(i, OpenFile::new(tcp((0, 0), false, None, (0, 0), Some(Lo::Conn(a))), flags));
+        let cloexec = kind & 0o2000000 != 0; // SOCK_CLOEXEC
+        let q_ab = alloc::rc::Rc::new(core::cell::RefCell::new(VecDeque::new()));
+        let q_ba = alloc::rc::Rc::new(core::cell::RefCell::new(VecDeque::new()));
+        let mut fa = OpenFile::new(tcp((0, 0), false, None, (0, 0), Some(Lo::Conn(a))), flags);
+        fa.unix_fds = Some((q_ab.clone(), q_ba.clone()));
+        let x = self.add_fd(i, fa);
         if x < 0 {
             return x;
         }
-        let y = self.add_fd(i, OpenFile::new(tcp((0, 0), false, None, (0, 0), Some(Lo::Conn(b))), flags));
+        let mut fb = OpenFile::new(tcp((0, 0), false, None, (0, 0), Some(Lo::Conn(b))), flags);
+        fb.unix_fds = Some((q_ba, q_ab));
+        let y = self.add_fd(i, fb);
+        if y >= 0 && cloexec {
+            self.set_cloexec(i, x, true);
+            self.set_cloexec(i, y, true);
+        }
         let app = self.apps[i].as_mut().unwrap();
         if y < 0 || !app.space.write(&mut self.k, &mut self.pool, sv, &[(x as u32).to_le_bytes(), (y as u32).to_le_bytes()].concat()) {
             app.fds[x as usize] = None;
@@ -939,6 +950,28 @@ impl Runtime {
         let len = len.min(u64::from(u32::MAX)) as u32;
         let w = abi.word_bytes() as Va;
         if send {
+            let mut rights: Vec<super::FileRef> = Vec::new();
+            if h.controllen > 0 {
+                if h.control == 0 || h.controllen > (super::cmsg::SCM_MAX_FD * 24) as u64 {
+                    return Done(EINVAL);
+                }
+                let mut cb = alloc::vec![0u8; h.controllen as usize];
+                if !self.app_bytes(i, h.control, &mut cb) {
+                    return Done(EFAULT);
+                }
+                let fds = match super::cmsg::decode_rights(w as usize, &cb) {
+                    Ok(v) => v,
+                    Err(e) => return Done(e),
+                };
+                for raw_fd in fds {
+                    let Some(f) = self.file(i, raw_fd) else { return Done(EBADF) };
+                    // Reject passing AF_UNIX sockets that hold FD queues (prevents Rc cycles).
+                    if f.borrow().unix_fds.is_some() {
+                        return Done(EOPNOTSUPP);
+                    }
+                    rights.push(f);
+                }
+            }
             let to = if name != 0 {
                 match self.read_sockaddr(i, fd, name, namelen) {
                     Ok(a) => Some(a),
@@ -947,18 +980,64 @@ impl Runtime {
             } else {
                 None
             };
-            self.send_call(i, fd, base, len, flags, to)
+            let r = self.send_call(i, fd, base, len, flags, to);
+            if !rights.is_empty() {
+                if let Done(n) = r {
+                    if n >= 0 {
+                        if let Some(sock) = self.socket_file(i, fd) {
+                            if let Some((ref tx, _)) = sock.borrow().unix_fds {
+                                tx.borrow_mut().push_back(rights);
+                            }
+                        }
+                    }
+                }
+            }
+            r
         } else {
             // msg_namelen follows msg_name (a word); msg_controllen and
             // msg_flags are words 5 and 6 (AArch32), or at 40 and 48 (AArch64).
             let r = self.recv_call(i, fd, base, len, flags, name, if name != 0 { msg + w } else { 0 });
             if let Done(k) = r {
                 if k >= 0 {
-                    // No control data; flags cleared.
+                    let mut out_ctrl_len: u64 = 0;
+                    let mut out_flags: u32 = 0;
+                    let queued = self
+                        .socket_file(i, fd)
+                        .and_then(|s| s.borrow().unix_fds.as_ref().and_then(|(_, rx)| rx.borrow_mut().pop_front()));
+                    if let Some(files) = queued {
+                        let cap = if h.control != 0 { h.controllen as usize } else { 0 };
+                        let room = super::cmsg::max_fds(w as usize, cap);
+                        let cloexec = flags & 0x4000_0000 != 0; // MSG_CMSG_CLOEXEC
+                        let mut installed = Vec::new();
+                        for f in files.iter().take(room) {
+                            let new_fd = self.install_ref(i, f.clone(), 0);
+                            if new_fd < 0 {
+                                break;
+                            }
+                            if cloexec {
+                                self.set_cloexec(i, new_fd, true);
+                            }
+                            installed.push(new_fd);
+                        }
+                        if installed.len() < files.len() {
+                            out_flags |= 8; // MSG_CTRUNC
+                        }
+                        let encoded = super::cmsg::encode_rights(w as usize, &installed);
+                        if !encoded.is_empty() {
+                            let app = self.apps[i].as_mut().unwrap();
+                            if !app.space.write(&mut self.k, &mut self.pool, h.control, &encoded) {
+                                for new_fd in installed {
+                                    app.fds[new_fd as usize] = None;
+                                }
+                                return Done(EFAULT);
+                            }
+                            out_ctrl_len = encoded.len() as u64;
+                        }
+                    }
                     let (controllen, msg_flags) = if w == 8 { (40, 48) } else { (20, 24) };
                     let app = self.apps[i].as_mut().unwrap();
-                    app.space.write(&mut self.k, &mut self.pool, msg + controllen, &[0u8; 8][..w as usize]);
-                    app.space.write_u32(&mut self.k, &mut self.pool, msg + msg_flags, 0);
+                    app.space.write(&mut self.k, &mut self.pool, msg + controllen, &out_ctrl_len.to_le_bytes()[..w as usize]);
+                    app.space.write_u32(&mut self.k, &mut self.pool, msg + msg_flags, out_flags);
                 }
             }
             r

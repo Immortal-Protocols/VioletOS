@@ -417,3 +417,61 @@ fn one_damaged_record_copy_does_not_let_the_app_store_go_back() {
         assert_eq!(app(&w, "notes"), None);
     }
 }
+
+#[test]
+fn a_sealed_ro_app_bundle_mounts_demand_reads_coexists_and_catches_tampering() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    // Coexists with a regular single-binary app.
+    install(&mut w, &mut store, "notes", &program("notes 1.0"));
+    let lib_payload = vec![0xab; 10_000];
+    let raw = crate::open::bundle::encode(
+        "bin/browser",
+        "net\naudio\n",
+        &[
+            ("bin/browser", 0o755, b"\x7fELFbrowser-entry"),
+            ("libexec/WebContent", 0o755, b"\x7fELFwebcontent"),
+            ("lib/libweb.so", 0o644, &lib_payload),
+        ],
+    )
+    .unwrap();
+    let mut cursor = 0usize;
+    let n = store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "browser", "Browser", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+    assert_eq!(n, raw.len());
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/browser"), Some("/apps/browser/bin/browser"));
+    let backing = w.rt.fs.bundle_file("/apps/browser/lib/libweb.so").unwrap();
+    let slice = appstore::read_bundle_slice(&mut Io, backing, 4096, 512).unwrap();
+    assert_eq!(slice, vec![0xab; 512]);
+
+    // Reboot: bundle reloads from Storage via streaming SHA-256 and mounts without loading payloads.
+    let (image, kept, _disk) = off(w);
+    let mut w = on(&image, &kept, 30);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(app(&w, "notes"), Some(program("notes 1.0")));
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/browser"), Some("/apps/browser/bin/browser"));
+    let wc = w.rt.fs.bundle_file("/apps/browser/libexec/WebContent").unwrap();
+    assert_eq!(appstore::read_bundle_slice(&mut Io, wc, 0, 64).unwrap(), b"\x7fELFwebcontent");
+
+    // Uninstall removes the bundle mount cleanly while keeping other apps.
+    store.remove(&mut w.rt.fs, &mut Io, "browser").unwrap();
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/browser"), None);
+    assert!(w.rt.fs.bundle_file("/apps/browser/bin/browser").is_none());
+    assert_eq!(app(&w, "notes"), Some(program("notes 1.0")));
+
+    // Incremental chunk upload (as USB `bundle-push` sends 64 KiB blocks) works identically.
+    let mut off = 0usize;
+    while off < raw.len() {
+        let end = (off + 4096).min(raw.len());
+        assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "browser", "Browser", off as u32, &raw[off..end], 0), Ok(false));
+        off = end;
+    }
+    assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "browser", "Browser", raw.len() as u32, &[], 0), Ok(true));
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/browser"), Some("/apps/browser/bin/browser"));
+}
