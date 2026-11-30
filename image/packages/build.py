@@ -332,7 +332,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
-                *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files") else []),
+                *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 # The AArch64 handset: Display shows the Open Runtime's surfaces
                 # as a DISP_OVL0 layer instead of copying them (system/compositor/
                 # planes.rs), with the supervisor confining the display engine's

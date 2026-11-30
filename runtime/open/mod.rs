@@ -1622,7 +1622,7 @@ impl Runtime {
             net::linger_tick(now);
             // The write-back's request with Storage: heard as soon as it is
             // answered, so the next piece goes (data.rs), between app calls.
-            if data::waiting() || data::wanted() {
+            if data::busy() || data::waiting() || data::wanted() {
                 let t = sys::now_ns();
                 data::flush(&mut self.fs);
                 self.stats.step(3, sys::now_ns().wrapping_sub(t));
@@ -1722,8 +1722,8 @@ impl Runtime {
         }
         if data::wanted() {
             wake = wake.min(now + 100_000); // a sync waits on the write-back's passes
-        } else if data::waiting() {
-            wake = wake.min(now + 1_000_000); // Storage's answer to the write-back
+        } else if data::busy() || data::waiting() {
+            wake = wake.min(now + 1_000_000); // Storage's next piece or answer to the write-back
         }
         wake.min(now + 50_000_000)
     }
