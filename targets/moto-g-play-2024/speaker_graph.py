@@ -91,7 +91,7 @@ def open_graphs(pool, props, selected):
     return commands, subgraphs
 
 
-def speaker_parameters(database, daily_audio=False, audio_bench=False):
+def speaker_parameters(database, daily_audio=False):
     output = 0xb0000002
     commands, subgraphs = open_graphs(*graph_properties(database, KEY_VALUES), [output, 0xb0000001])
     if subgraphs != [output, 0xb0000001]:
@@ -119,21 +119,27 @@ def speaker_parameters(database, daily_audio=False, audio_bench=False):
     if daily_audio:
         clocks = [(0x30c, 19200000), (0x30d, 19200000), (0x30e, 22579200),
                   (0x30f, 22579200), (0x307, 19200000), (0x308, 19200000)]
-        pos = next(i for i, (op, _) in enumerate(commands) if op == 0x0100100c)
+        # The last clock grant initializes the physical codec and SoundWire.
+        # Complete that step before preparing the codec DMA device graph.
+        pos = next(i for i, (op, _) in enumerate(commands) if op == 0x01001001)
         commands[pos:pos] = [(0x0100100f, parameter(2, 0x0800102c, words(1, i, hz, 1, 0)))
                              for i, hz in clocks]
-        if audio_bench:
-            hp_sg = 0xb0000014
-            hp_keys = dict(KEY_VALUES)
-            hp_keys[0xa2000000] = 0xa2000002
-            hp_open, _ = open_graphs(*graph_properties(database, hp_keys), [hp_sg])
-            pos = next(i for i, (op, _) in enumerate(commands) if op == 0x0100100c)
-            commands[pos:pos] = hp_open + [
-                (0x01001006, parameter(0x43b2, 0x08001063, words(1, 1, 3))),
-                (0x01001006, parameter(0x43b2, 0x08001017, struct.pack("<IHHI", 48000, 16, 2, 1))),
-                (0x01001000, parameter(1, 0x08001004, words(1, 0x4163, 3, 0x408b, 2))),
-                (0x01001001, parameter(1, 0x08001005, words(1, hp_sg))),
-                (0x01001002, parameter(1, 0x08001005, words(1, hp_sg)))]
+        hp_sg = 0xb0000014
+        hp_keys = dict(KEY_VALUES)
+        hp_keys[0xa2000000] = 0xa2000002
+        hp_open, _ = open_graphs(*graph_properties(database, hp_keys), [hp_sg])
+        # Give the headphone path the primary render port before either
+        # endpoint starts. Connect the speaker on a separate render port.
+        commands[2:3] = hp_open + [
+            (0x01001000, parameter(1, 0x08001004, words(2, 0x4163, 1, 0x408b, 4,
+                                                       0x4163, 3, 0x4012, 2)))]
+        pos = next(i for i, (op, _) in enumerate(commands) if op == 0x01001001)
+        commands[pos:pos] = [
+            (0x01001006, parameter(0x43b2, 0x08001063, words(1, 1, 3))),
+            (0x01001006, parameter(0x43b2, 0x08001017, struct.pack("<IHHI", 48000, 32, 2, 1))),
+            (0x01001006, parameter(0x43b2, 0x08001233, words(0))),
+            (0x01001001, parameter(1, 0x08001005, words(1, hp_sg))),
+            (0x01001002, parameter(1, 0x08001005, words(1, hp_sg)))]
         mic_sg = 0xb0000039
         mic_keys = {0xa3000000: 0xa3000004, 0xb1000000: 0xb1000009}
         capture = 0xb00000ce

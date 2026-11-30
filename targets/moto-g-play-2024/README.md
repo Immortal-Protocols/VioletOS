@@ -556,14 +556,11 @@ notes from Music in playback order. With Music paused, replay of the recorded
 clip sent 192,064 frames to the DSP and stopped. Repeated recordings completed
 with zero capture errors while Wi-Fi remained connected.
 
-Daily images use the built-in speakers for playback. Wired playback and automatic
-jack routing require the explicit bench build.
-
-On the bench build, the mechanical detector distinguished a plugged-in TRS pair from an empty
-jack. Selecting headphones muted the speakers. The DSP accepted the headphone
-graph and the codec powered its output. Earlier listening tests found the
-earpieces silent. Audible output and left/right channel assignment still need
-verification on the current build.
+Daily images route Music to the 3.5 mm jack when headphones are plugged in
+and to the built-in speakers when unplugged. On the XT2413-2, both reference
+notes were audible through wired headphones. The playback graph uses the
+primary render port for the 48 kHz stereo codec DMA endpoint and a separate
+port for the speakers. The WCD937x headphone amplifiers run in Class AB mode.
 
 For bench builds, add `--audio-bench` to the handset build command. The USB
 host tool then accepts `mic-record` (up to four seconds), `mic-stop`,

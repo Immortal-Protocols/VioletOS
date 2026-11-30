@@ -36,28 +36,28 @@ static int headphone_on(void)
             fence();
         }
         rx_bits(path + 0x34, 7, 2);
-        rx_bits(comp, 3, 3);
-        rx_bits(comp, 2, 0);
-        rx_bits(path + 4, 0x4a, 0x4a);
-        rx_bits(path + 8, 1, 1);
+        rx_bits(comp, 3, 0);
+        rx_bits(path + 4, 0x4a, 0);
+        rx_bits(path + 8, 1, 0);
         rx_bits(path + 0x14, 255, 0xf4); /* start 12 dB below unity */
     }
     static const struct wcd_step steps[] = {
         /* Digital and analog clocks, RX supply, companders */
         {0x3409, 11, 11, 0}, {0x3408, 3, 3, 0}, {0x3008, 1, 1, 0},
         {0x340d, 64, 0, 0}, {0x340e, 64, 0, 0}, {0x344e, 12, 12, 0},
-        {0x30d9, 128, 0, 0}, {0x3414, 3, 3, 0},
-        {0x30d3, 0x3f, 0, 0}, {0x30d6, 0x3f, 0, 5100},
-        /* Class H ultra-low-power mode, flyback then buck. */
+        {0x30d9, 128, 0, 0}, {0x3414, 3, 0, 0},
+        {0x30d3, 0x3f, 0x26, 0}, {0x30d6, 0x3f, 0x26, 0},
+        /* Bring up flyback and buck before enabling the Class AB outputs. */
         {0x3008, 14, 0, 0}, {0x30a8, 0xf0, 0x70, 0},
         {0x30af, 0xe0, 0xa0, 110}, {0x3099, 2, 2, 0},
         {0x3098, 255, 0x1c, 0}, {0x30a5, 0xe0, 0xe0, 0},
         {0x3008, 64, 64, 110}, {0x30af, 0xe0, 0xe0, 510},
         {0x30c7, 255, 0xaa, 110}, {0x3008, 128, 128, 510},
-        {0x3099, 2, 0, 0}, {0x3098, 255, 0x3a, 510},
+        {0x3098, 255, 0x3a, 510},
+        {0x30d2, 0x50, 0, 0}, /* Release both jack pull-downs before PA startup. */
         {0x3009, 12, 12, 0}, {0x3009, 0x30, 0x30, 110},
         {0x3465, 0x17, 0x13, 0}, {0x3466, 0x17, 0x13, 0},
-        {0x3009, 0xc0, 0xc0, 7100}, {0x313a, 2, 2, 0}
+        {0x3009, 0xc0, 0xc0, 20100}, {0x313a, 2, 2, 0}, {0x3008, 2, 2, 0}
     };
     for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); ++i) {
         const struct wcd_step *s = &steps[i];
@@ -77,7 +77,8 @@ static void headphone_off(void)
     wcd_update(0x3465, 7, 0);
     wcd_update(0x3466, 7, 0);
     wcd_update(0x3009, 0xc0, 0);
-    codec_wait_us(7100);
+    codec_wait_us(20100);
+    wcd_update(0x30d2, 0x50, 0x50);
     wcd_update(0x3009, 0x30, 0);
     wcd_update(0x3008, 64, 0);
     codec_wait_us(610);
