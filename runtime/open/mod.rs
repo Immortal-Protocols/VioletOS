@@ -371,6 +371,8 @@ pub fn request(op: u32, key: u32, value: u32) -> Message {
 }
 /// As `request`, with the argument word (a tone's pitch and length).
 pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
+    // A power key question still out holds Power's lane: its answer first.
+    key_settle();
     let r = Message::new(op, key, value).with_arg(arg).call(sys::SLOT_RUNTIME);
     if r.op != OK {
         return Message::error(r.op);
@@ -382,6 +384,53 @@ pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
         }
         sys::pause();
     }
+}
+
+// The power key's question to Power, out on Runtime's lane (power.rs
+// `power_tick`): its ticket while Power has not answered, then the answer
+// until the next pass takes it. The serve loop is the only thread.
+static mut KEY_TICKET: Option<u32> = None;
+static mut KEY_ANSWER: Option<Message> = None;
+
+/// Ask Power for the power key without waiting (the ticket is kept).
+fn key_ask() -> Result<(), u32> {
+    key_settle();
+    let r = Message::new(GET, POWER_KEY, 0).call(sys::SLOT_RUNTIME);
+    if r.op != OK {
+        return Err(r.op);
+    }
+    unsafe { KEY_TICKET = Some(r.value) };
+    Ok(())
+}
+/// Whether the question is still out.
+fn key_pending() -> bool {
+    unsafe { (*core::ptr::addr_of!(KEY_TICKET)).is_some() }
+}
+/// The answer, once Power gave it (asked once a pass: no waiting).
+fn key_answer() -> Option<Message> {
+    if let Some(a) = unsafe { (*core::ptr::addr_of_mut!(KEY_ANSWER)).take() } {
+        return Some(a);
+    }
+    let ticket = unsafe { *core::ptr::addr_of!(KEY_TICKET) }?;
+    let p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+    if p.op == BUSY {
+        return None;
+    }
+    unsafe { KEY_TICKET = None };
+    Some(p)
+}
+/// Wait for the question still out, if any, and keep its answer for the
+/// next pass: before any other request takes Power's lane.
+fn key_settle() {
+    let Some(ticket) = (unsafe { (*core::ptr::addr_of_mut!(KEY_TICKET)).take() }) else { return };
+    let p = loop {
+        let p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+        if p.op != BUSY {
+            break p;
+        }
+        sys::pause();
+    };
+    unsafe { KEY_ANSWER = Some(p) };
 }
 
 fn badge(app: usize, thread: usize) -> u32 {
@@ -818,6 +867,7 @@ impl Runtime {
         if vma::WIDE {
             return Err(-22); // the AArch32 register form: spawn64
         }
+        let tier = self.tier_of(index);
         let app = self.apps[index].as_mut().unwrap();
         // A thread that ended (exit, a vfork child after execve) leaves its
         // slot, TCB and fault endpoint for the next: posix_spawn makes and
@@ -832,7 +882,6 @@ impl Runtime {
         if let Some(s) = reuse {
             let (tcb, sc) = (app.threads[s].tcb, app.threads[s].sc);
             if sys::mcs() || sys::cores() > 1 {
-                let tier = if self.tiered == Some(index) { sys::tier_foreground() } else { sys::tier_background(index) };
                 sys::tcb_schedule(tcb, sc, 0, tier)?;
             }
             let stub = app.space.stub(k, &mut self.pool, slot, target).and_then(|s| u32::try_from(s).ok()).ok_or(-12)?;
@@ -850,14 +899,12 @@ impl Runtime {
         if sys::mcs() {
             let fault = k.slot();
             sys::mint_into(sys::SLOT_CNODE, fault, sys::CNODE_BITS, sys::SLOT_FAULT_EP, badge(index, slot), memory::proto::FAULT_EP_RIGHTS)?;
-            let tier = if self.tiered == Some(index) { sys::tier_foreground() } else { sys::tier_background(index) };
             let r = sys::tcb_schedule(tcb, sc, fault, tier);
             sys::delete(fault);
             k.release(fault);
             r?;
         } else if sys::cores() > 1 {
             // Without MCS: just the core.
-            let tier = if self.tiered == Some(index) { sys::tier_foreground() } else { sys::tier_background(index) };
             sys::tcb_schedule(tcb, 0, 0, tier)?;
         }
         // The trampoline page is looked up each time, never through a kept
@@ -888,6 +935,7 @@ impl Runtime {
     /// scheduling are `spawn`'s.
     #[cfg(target_arch = "aarch64")]
     pub fn spawn64(&mut self, index: usize, tid: u32, c: arch::Context) -> Result<usize, i32> {
+        let tier = self.tier_of(index);
         let app = self.apps[index].as_mut().unwrap();
         let reuse = app.threads.iter().position(|t| !t.alive && t.reply.is_none());
         let slot = reuse.unwrap_or(app.threads.len());
@@ -895,7 +943,6 @@ impl Runtime {
             return Err(-11);
         }
         let k = &mut self.k;
-        let tier = if self.tiered == Some(index) { sys::tier_foreground() } else { sys::tier_background(index) };
         let tcb = if let Some(s) = reuse {
             let tcb = app.threads[s].tcb;
             if sys::cores() > 1 {
@@ -1723,20 +1770,41 @@ impl Runtime {
 
     /// MCS priority tiers (docs/8ms-frame-pipeline-rfc.md): the app on screen
     /// runs at 120 with 6 ms of every 8, ahead of the services at 100 but
-    /// never starving them; every other app runs round robin at 100.
+    /// never starving them; every other app runs round robin at 100. The
+    /// app on screen has core 1 and its other processes cores 2 and 3
+    /// (cores.rs), so a change of app in front moves both.
     fn set_tiers(&mut self) {
         let front = self.foreground.filter(|_| self.focused);
         if front == self.tiered || (!sys::mcs() && sys::cores() == 1) {
             return;
         }
-        for (i, front) in [(self.tiered, false), (front, true)] {
-            let Some(app) = i.and_then(|i| self.apps[i].as_ref()) else { continue };
-            let tier = if front { sys::tier_foreground() } else { sys::tier_background(i.unwrap()) };
+        let before = self.tiered;
+        for i in 0..self.apps.len() {
+            let (old, new) = (self.tier_with(before, i), self.tier_with(front, i));
+            let Some(app) = self.apps[i].as_ref().filter(|_| old != new) else { continue };
             for t in app.threads.iter().filter(|t| t.alive && (t.sc != 0 || !sys::mcs())) {
-                let _ = sys::tcb_schedule(t.tcb, t.sc, 0, tier);
+                let _ = sys::tcb_schedule(t.tcb, t.sc, 0, new);
             }
         }
         self.tiered = front;
+    }
+
+    /// The tier app `i`'s threads run in now.
+    fn tier_of(&self, i: usize) -> sys::Tier {
+        self.tier_with(self.tiered, i)
+    }
+
+    /// App `i`'s tier with app `front` in front: front, one of its other
+    /// processes (same owner, shield.rs `owner_of`), or the background.
+    fn tier_with(&self, front: Option<usize>, i: usize) -> sys::Tier {
+        if front == Some(i) {
+            return sys::tier_foreground();
+        }
+        let owner = |j: usize| self.apps.get(j).and_then(|a| a.as_ref()).map(|a| a.owner.as_str());
+        match (front.and_then(owner), owner(i)) {
+            (Some(f), Some(o)) if f == o => sys::tier_family(i),
+            _ => sys::tier_background(i),
+        }
     }
 
     /// Runtime polls (focus, and touch without the interrupt ring): every
@@ -2486,7 +2554,7 @@ pub fn run() -> ! {
     match n {
         1 => log!("scheduling: {}, 1 core", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
         2 => log!("scheduling: {}, 2 cores online (the app in front on core 1, others share both)", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
-        _ => log!("scheduling: {}, {} cores online (this process and the services on core 0, the app in front on core 1, others on 2-{})", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n, n - 1),
+        _ => log!("scheduling: {}, {} cores online (this process and the services on core 0, the app in front on core 1 and its other processes on 2-3, others on 2-{})", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n, n - 1),
     }
     // On the heap for good, so a restart after a fault finds it (contain.rs).
     let rt = alloc::boxed::Box::leak(alloc::boxed::Box::new(rt));

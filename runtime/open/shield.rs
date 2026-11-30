@@ -447,6 +447,15 @@ pub fn in_front(shown: bool, pid: u32, pushed: (u32, u64), last_touch_ns: u64) -
     shown && !(pushed.0 == pid && last_touch_ns <= pushed.1)
 }
 
+/// Is a program of `owner` in front? The program on screen (`front`: its
+/// owner and pid) is, by `in_front`; so is every other program of the same
+/// app, such as a browser's network and render processes, which never show
+/// a window of their own. Ownership comes from where a program was started
+/// (`owner_of`), never from the program itself.
+pub fn family_in_front(front: Option<(&str, u32)>, owner: &str, pushed: (u32, u64), last_touch_ns: u64) -> bool {
+    front.is_some_and(|(o, pid)| o == owner && in_front(true, pid, pushed, last_touch_ns))
+}
+
 impl Subject {
     /// Everything the Shield concludes about a running program, from facts
     /// the runtime holds: the path it was started from, its owner
@@ -1464,6 +1473,24 @@ pub mod tests {
             p.note_sent(S, &pushed, 64 * 1024);
         }
         assert!(p.is_quarantined(S, pushed.key()));
+    }
+
+    #[test]
+    fn an_apps_helper_processes_are_in_front_with_it() {
+        let front = Some(("ladybird-web", 107));
+        // The browser's network process (another pid, same app) is in front.
+        assert!(family_in_front(front, "ladybird-web", (0, 0), 5 * S));
+        // Another app is not, nor anything when no app is on screen.
+        assert!(!family_in_front(front, "photosync", (0, 0), 5 * S));
+        assert!(!family_in_front(None, "ladybird-web", (0, 0), 5 * S));
+        // An app pushed in front without a touch: its helpers are not in front either.
+        assert!(!family_in_front(front, "ladybird-web", (107, 10 * S), 5 * S));
+        // So a page's many connections are not the background limit's.
+        let mut p = ShieldPolicy::with_mode(Mode::Enforce);
+        let net = Subject::derive(110, "/apps/ladybird-web/bin/ladybird-net", "ladybird-web", [1; 4], false, family_in_front(front, "ladybird-web", (0, 0), 5 * S));
+        for _ in 0..3 * CONNECT_BURST {
+            assert_eq!(p.evaluate(S, &net, &Action::Connect { host: "fonts.gstatic.com", port: 443 }), ShieldVerdict::Allow);
+        }
     }
 
     #[test]

@@ -1198,25 +1198,39 @@ pub fn read_bundle_slice(
     let abs_start = u64::from(backing.offset) + offset;
     // A chunked bundle: whole chunks, each checked against its table.
     if let Some((a, z)) = super::bundle::sealed::widen(backing.first_sector, abs_start, want as u64) {
-        let mut all = Vec::with_capacity((z - a) as usize);
+        use super::bundle::{sealed, CHUNK_SHIFT};
+        let size = 1u64 << CHUNK_SHIFT;
+        let mut out = Vec::with_capacity(want);
         let mut chunk = Vec::new();
-        let (first, count) = (backing.first_sector + (a / 512) as u32, ((z - a) / 512) as u32);
-        let mut at = 0;
-        while at < count {
-            let n = (count - at).min(WINDOW_SECTORS);
-            chunk.clear();
-            if !m.read(first + at, n, &mut chunk) {
-                return None;
+        let mut c = a;
+        while c < z {
+            // Each chunk read and checked once while it is kept (sealed::KEPT).
+            if sealed::kept_chunk(backing.first_sector, c).is_none() {
+                let mut bytes = Vec::with_capacity(size as usize);
+                let (first, count) = (backing.first_sector + (c / 512) as u32, (size / 512) as u32);
+                let mut at = 0;
+                while at < count {
+                    let n = (count - at).min(WINDOW_SECTORS);
+                    chunk.clear();
+                    if !m.read(first + at, n, &mut chunk) {
+                        return None;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                    at += n;
+                }
+                if !sealed::check(backing.first_sector, c, &bytes) {
+                    log!("installed apps: a chunk at byte {} of the bundle at sector {} does not match its table", c, backing.first_sector);
+                    return None;
+                }
+                sealed::keep(backing.first_sector, c, bytes);
             }
-            all.extend_from_slice(&chunk);
-            at += n;
+            let bytes = sealed::kept_chunk(backing.first_sector, c)?;
+            let from = abs_start.max(c) - c;
+            let to = (abs_start + want as u64).min(c + size) - c;
+            out.extend_from_slice(bytes.get(from as usize..to as usize)?);
+            c += size;
         }
-        if !super::bundle::sealed::check(backing.first_sector, a, &all) {
-            log!("installed apps: a chunk at byte {} of the bundle at sector {} does not match its table", a, backing.first_sector);
-            return None;
-        }
-        let skip = (abs_start - a) as usize;
-        return all.get(skip..skip + want).map(|b| b.to_vec());
+        return Some(out);
     }
     let first_sec = backing.first_sector + (abs_start / 512) as u32;
     let skip = (abs_start % 512) as usize;

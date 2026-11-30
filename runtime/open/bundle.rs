@@ -327,6 +327,7 @@ pub mod sealed {
     /// prefix up to metadata_end): checked reads from now on if it is chunked.
     pub fn register(name: &str, first: u32, meta: &[u8]) {
         forget(name);
+        kept().retain(|k| k.0 != first);
         let Ok(header) = super::parse_header(meta) else { return };
         let Some(end) = header.metadata_end().map(|e| e as usize) else { return };
         if header.chunked() && meta.len() >= end {
@@ -335,7 +336,46 @@ pub mod sealed {
     }
     /// Bundle `name` is unmounted (installed over, removed).
     pub fn forget(name: &str) {
+        if let Some(m) = mounted().iter().find(|m| m.name == name) {
+            let first = m.first;
+            kept().retain(|k| k.0 != first);
+        }
         mounted().retain(|m| m.name != name);
+    }
+
+    /// Chunks already read and checked: (bundle's first sector, the chunk's
+    /// bundle byte, its bytes), the latest last. A program reading a file a
+    /// few KiB at a time reads each chunk once, not once a call.
+    pub const KEPT: usize = 32;
+    #[cfg(target_os = "none")]
+    static mut KEPT_CHUNKS: Vec<(u32, u64, Vec<u8>)> = Vec::new();
+    #[cfg(target_os = "none")]
+    fn kept() -> &'static mut Vec<(u32, u64, Vec<u8>)> {
+        unsafe { &mut *core::ptr::addr_of_mut!(KEPT_CHUNKS) }
+    }
+    #[cfg(not(target_os = "none"))]
+    std::thread_local!(static KEPT_CHUNKS: core::cell::UnsafeCell<Vec<(u32, u64, Vec<u8>)>> = const { core::cell::UnsafeCell::new(Vec::new()) });
+    #[cfg(not(target_os = "none"))]
+    fn kept() -> &'static mut Vec<(u32, u64, Vec<u8>)> {
+        KEPT_CHUNKS.with(|m| unsafe { &mut *m.get() })
+    }
+    /// The checked chunk at bundle byte `abs` of the bundle at sector
+    /// `first`, if it is still kept (and now the latest).
+    pub fn kept_chunk(first: u32, abs: u64) -> Option<&'static [u8]> {
+        let k = kept();
+        let i = k.iter().position(|c| c.0 == first && c.1 == abs)?;
+        let c = k.remove(i);
+        k.push(c);
+        k.last().map(|c| c.2.as_slice())
+    }
+    /// Keep a chunk that just passed `check`, dropping the oldest past KEPT.
+    pub fn keep(first: u32, abs: u64, bytes: Vec<u8>) {
+        let k = kept();
+        k.retain(|c| !(c.0 == first && c.1 == abs));
+        if k.len() >= KEPT {
+            k.remove(0);
+        }
+        k.push((first, abs, bytes));
     }
     /// The bytes [abs, abs + len) of the bundle at sector `first` as whole
     /// chunks to read: (start, end) in bundle bytes, both on a chunk. None:

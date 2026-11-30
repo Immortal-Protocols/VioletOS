@@ -859,3 +859,61 @@ fn a_chunked_bundle_mounts_at_boot_and_a_changed_chunk_fails_its_reads_alone() {
     assert_eq!(appstore::read_bundle_slice(&mut Io, &b, 140_000 - 10, 20), None, "the changed chunk is refused");
     assert_eq!(appstore::read_bundle_slice(&mut Io, &b, (3 << CHUNK_SHIFT) as u64, 100).unwrap(), lib[3 << CHUNK_SHIFT..(3 << CHUNK_SHIFT) + 100].to_vec());
 }
+
+/// Io that counts the sectors read.
+struct Counted(u32);
+impl Medium for Counted {
+    fn sectors(&mut self) -> u32 {
+        Io.sectors()
+    }
+    fn read(&mut self, first: u32, count: u32, out: &mut Vec<u8>) -> bool {
+        self.0 += count;
+        Io.read(first, count, out)
+    }
+    fn write(&mut self, first: u32, data: &[u8]) -> bool {
+        Io.write(first, data)
+    }
+    fn flush(&mut self) -> bool {
+        Io.flush()
+    }
+    fn seal(&mut self, generation: u32, digest: &[u8; 32]) -> Option<[u8; 32]> {
+        Io.seal(generation, digest)
+    }
+    fn check(&mut self, generation: u32, digest: &[u8; 32], tag: Option<&[u8; 32]>) -> Option<(u64, u32, bool)> {
+        Io.check(generation, digest, tag)
+    }
+}
+
+#[test]
+fn a_chunked_file_read_a_little_at_a_time_reads_each_chunk_once() {
+    use crate::open::bundle::{self, sealed, CHUNK_SHIFT};
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let lib: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 333) as u8).collect();
+    let raw = bundle::encode_with("bin/app", "", &[("bin/app", 0o755, b"\x7fELFapp"), ("lib/big.so", 0o644, &lib)], true).unwrap();
+    let mut cursor = 0usize;
+    store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "pieces", "Pieces", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+    let b = *w.rt.fs.bundle_file("/apps/pieces/lib/big.so").unwrap();
+    // The whole file in 4 KiB reads, as a buffered reader asks for it.
+    let mut io = Counted(0);
+    let mut got = Vec::new();
+    while got.len() < lib.len() {
+        got.extend(appstore::read_bundle_slice(&mut io, &b, got.len() as u64, 4096).unwrap());
+    }
+    assert_eq!(got, lib);
+    let chunk = 1u32 << CHUNK_SHIFT;
+    let chunks = (lib.len() as u32).div_ceil(chunk) + 1; // the file need not start on a chunk
+    assert!(io.0 <= chunks * chunk / 512, "{} sectors read for {} chunks", io.0, chunks);
+    // Read again: all from the kept chunks while they fit.
+    assert!(chunks as usize <= sealed::KEPT);
+    let mut again = Counted(0);
+    assert_eq!(appstore::read_bundle_slice(&mut again, &b, 0, lib.len()).unwrap(), lib);
+    assert_eq!(again.0, 0);
+}

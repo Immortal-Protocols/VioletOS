@@ -30,21 +30,29 @@ pub struct Power {
 
 impl Runtime {
     /// Read the power key and act on it. Called on every pass of the loop.
+    /// The question goes out on Power's lane and its answer is picked up on
+    /// a later pass (`super::key_answer`), so the loop serves apps while
+    /// Power, behind the other services on its core, gets to it.
     pub fn power_tick(&mut self, now: u64) {
-        if now.wrapping_sub(self.power.polled_ns) < if self.power.quiet { 2_000_000_000 } else { KEY_POLL_NS } {
+        if let Some(key) = super::key_answer() {
+            self.power.quiet = key.op != OK;
+            if key.op != OK {
+                return;
+            }
+            match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
+                Some(Press::Short) if self.power.asleep => self.screen_on(),
+                Some(Press::Short) => self.screen_off(),
+                Some(Press::Long) => self.power_sheet(),
+                None => {}
+            }
+            return;
+        }
+        if super::key_pending() || now.wrapping_sub(self.power.polled_ns) < if self.power.quiet { 2_000_000_000 } else { KEY_POLL_NS } {
             return;
         }
         self.power.polled_ns = now;
-        let key = request(GET, POWER_KEY, 0);
-        self.power.quiet = key.op != OK;
-        if key.op != OK {
-            return;
-        }
-        match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
-            Some(Press::Short) if self.power.asleep => self.screen_on(),
-            Some(Press::Short) => self.screen_off(),
-            Some(Press::Long) => self.power_sheet(),
-            None => {}
+        if super::key_ask().is_err() {
+            self.power.quiet = true;
         }
     }
 
