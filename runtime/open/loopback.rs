@@ -411,11 +411,12 @@ mod tests {
         }
         assert_eq!(b.open("four").err(), Some(ENFILE));
         // The pool is for apps below their floor: each new app still gets its first pipes.
-        for owner in ["five", "six", "seven"] {
+        for n in 0..FLOOR_POOL / PIPE_FLOOR {
+            let owner = alloc::format!("floor{n}");
             for _ in 0..PIPE_FLOOR {
-                others.push(b.open(owner).unwrap());
+                others.push(b.open(&owner).unwrap());
             }
-            assert_eq!(b.open(owner).err(), Some(ENFILE));
+            assert_eq!(b.open(&owner).err(), Some(ENFILE));
         }
         assert_eq!(b.live(), MAX_PIPES);
         assert_eq!(b.open("eight").err(), Some(ENFILE));
