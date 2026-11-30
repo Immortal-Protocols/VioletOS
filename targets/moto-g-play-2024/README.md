@@ -95,8 +95,8 @@ the RETUS handset Power reported 93% and 4,357 mV.
 Settings → Power → Power off asks Power to configure the PM6125 Gen2
 PS_HOLD action and deassert PS_HOLD using the same SCM function and MMIO
 fallback as the RETUS factory driver. With USB attached, the handset
-disappeared and returned to VioletOS Home. That observation alone cannot
-distinguish a reset from a shutdown followed by charger-triggered power-on.
+disappeared and returned to VioletOS Home. In a separate unplugged test, the
+operator confirmed shutdown and powered the handset back on.
 
 The radio service inspects the Qualcomm SMEM partition table for the
 application processor’s shared region with modem host 1. It reports Wi-Fi
@@ -461,7 +461,31 @@ the handset’s observed FDT address and omits the WLAN payload. The audio DSP
 uses PAS ID 1 and the factory reservation at `0x53800000..0x55600000`.
 A 28 MB trial returned to VioletOS and logged a successful PAS
 authentication of all 35 load segments. The DSP acknowledged GLINK v1 and
-opened GPR channel 1. The AP sent the stock GET_SPF_STATE request on an
-advertised intent, but saw no matching state reply within four seconds.
-The daily Audio service still
-renders to its RAM backend.
+opened GPR channel 1. The firmware can return a generic startup error before
+SPF is ready. The loader retries on advertised intents until the DSP is ready.
+
+For the physical output trial, supply two files from the same RETUS vendor
+partition. The build checks both digests. The image plays a 341 ms, 750 Hz
+stereo tone during loader startup when both speaker profiles are supplied.
+
+```sh
+python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-audio \
+  --audio-firmware /tmp/fogona-audio-dsp.tar \
+  --speaker-acdb "$VENDOR/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb" \
+  --speaker-profile "$VENDOR/firmware/aw882xx_acf.bin"
+fastboot boot build/sel4/fogona-audio/boot.img
+```
+
+The trial connects the factory deep-buffer PCM stream directly to the protected
+speaker device subgraph. Opening the full factory graph stalled at the playback
+processing subgraph `0xb0000008`. The digital codec power vote and primary
+3.072 MHz MI2S bit clock let both AW88261 receivers lock (`SYSST = 0x11`).
+The stock DSP accepts V2 write-buffer commands. On the handset it acknowledged
+a 64 KiB stereo buffer and released its mapping. The SMMU grants audio stream
+ID `0x1c1` read access to those 16 pages. The operator heard the tone. On the
+amplifier feedback line the 750 Hz component dominated the 500 Hz control for
+nine successive 40 ms windows, then returned to its idle range.
+
+The daily Audio service still renders to its RAM backend. The next step is to
+move playback and its resource lifetime into that service and make the signed
+ADSP payload available alongside Wi-Fi on a normal boot.

@@ -185,7 +185,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -389,6 +389,23 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         modem.pack(audio_firmware, audio_blob, audio=True)
         audio_inc = ('.balign 16\n.global audio_blob,audio_blob_end\n'
                      f'audio_blob: .incbin "{audio_blob}"\naudio_blob_end:\n')
+    if speaker_acdb is not None:
+        if audio_firmware is None:
+            raise ValueError("--speaker-acdb requires the audio DSP trial")
+        graph = module("fogona_speaker_graph", HERE / "speaker_graph.py")
+        speaker_blob = out / "speaker-parameters.bin"
+        speaker_blob.write_bytes(graph.speaker_parameters(speaker_acdb.read_bytes()))
+        audio_inc += ('.balign 4\n.global speaker_parameters,speaker_parameters_end\n'
+                      f'speaker_parameters: .incbin "{speaker_blob}"\nspeaker_parameters_end:\n')
+    if speaker_profile is not None:
+        if speaker_acdb is None:
+            raise ValueError("--speaker-profile requires --speaker-acdb")
+        profiles = graph.music_profiles(speaker_profile.read_bytes())
+        for channel, data in enumerate(profiles):
+            path = out / f"speaker-music-{channel}.bin"
+            path.write_bytes(data)
+            audio_inc += (f'.balign 4\n.global speaker_music_{channel}\n'
+                          f'speaker_music_{channel}: .incbin "{path}"\n')
     (out / "loader-payload.S").write_text(
         '.section .payload,"a"\n'
         '.balign 16\n.global kernel_elf,kernel_elf_end\n'
@@ -412,6 +429,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     ]
     if wlan_firmware is not None:
         loader_flags += ["-DFOGONA_WLAN_LOADER", "-I", wlan]
+    if speaker_acdb is not None:
+        loader_flags += ["-DFOGONA_SPEAKER_GRAPH"]
     if audio_firmware is not None:
         loader_flags += ["-DFOGONA_AUDIO_PAYLOAD"]
     run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
@@ -428,6 +447,12 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if audio_firmware is not None:
         run(loader_flags + ["-DFOGONA_AUDIO_DSP", "-c", HERE / "loader/modem.c", "-o", "loader-adsp.o"])
         loader_objects.append("loader-adsp.o")
+        if speaker_acdb is not None:
+            run([rustc, *(["--cfg", "fogona_music"] if speaker_profile else []),
+                 "--target", "aarch64-unknown-none", "--edition=2021", "--crate-type=lib",
+                 "--emit=obj", "--cfg", "fogona_speaker", "-Copt-level=s", "-Cpanic=abort", "-Ctarget-feature=+strict-align,-neon",
+                 HERE / "loader/speaker.rs", "-o", "loader-speaker.o"])
+            loader_objects.append("loader-speaker.o")
     run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
     run([
         ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
@@ -456,8 +481,10 @@ def main():
                    help="Reuse existing build/sel4/fogona/initfs.cpio if present")
     p.add_argument("--wlan-firmware", type=Path, help="Experimental PAS boot using the extracted WLAN firmware tar")
     p.add_argument("--audio-firmware", type=Path, help="trial the signed Khaje audio DSP firmware")
+    p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
+    p.add_argument("--speaker-profile", type=Path, help="play the diagnostic tone using the RETUS Music presets")
     args = p.parse_args()
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile)
 
 
 if __name__ == "__main__":

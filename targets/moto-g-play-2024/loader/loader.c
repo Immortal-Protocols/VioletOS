@@ -543,6 +543,14 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 #endif
     }
 
+#ifdef FOGONA_SPEAKER_GRAPH
+    extern u32 fogona_amp_word(u8 address, u8 reg);
+    for (u8 address = 0x34; address <= 0x35; ++address) {
+        logx("speaker: I2C address ", address);
+        logx("speaker: amplifier ID ", fogona_amp_word(address, 0));
+        logx("speaker: system status ", fogona_amp_word(address, 1));
+    }
+#endif
 #ifdef FOGONA_AUDIO_PAYLOAD
     extern const u8 audio_blob[], audio_blob_end[];
     extern void fogona_audio_boot(const u8 *, u64, void (*)(const char *, u64));
