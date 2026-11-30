@@ -43,10 +43,11 @@ pub const HEAP_PAGES: usize = if cfg!(target_arch = "aarch64") { 36 } else { 48 
 pub const MANAGER_HEAP_PAGES: usize = 8 * MIB_PAGES;
 /// The file bridge's heap (services/files, component 29, AArch64 only):
 /// the pool pages after the process manager's, mapped into the bridge at
-/// FILES_HEAP_VA. Expanded to 112 MiB on the handset so `/data` holds dozens
-/// of offline songs and large app data while leaving ~100 MiB for apps.
+/// FILES_HEAP_VA. Sized at 48 MiB on the handset (4× the 12 MiB default)
+/// so `/data` holds offline songs and app data while leaving ~115 MiB free
+/// for heavy foreground apps like 480p Afterglow.
 pub const FILES_HEAP_PAGES: usize = if cfg!(target_arch = "aarch64") {
-    (if cfg!(moto_board) { 112 } else { 12 }) * MIB_PAGES
+    (if cfg!(moto_board) { 48 } else { 12 }) * MIB_PAGES
 } else {
     0
 };
