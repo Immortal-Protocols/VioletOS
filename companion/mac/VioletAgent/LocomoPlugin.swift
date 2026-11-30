@@ -423,7 +423,7 @@ enum LocomoPlugin {
         child.executableURL = URL(fileURLWithPath: ffmpeg)
         let limit = bitrate == "48k" ? maxBytes : 12 * 1024 * 1024
         child.arguments = ["-v", "error", "-nostdin", "-i", source.path, "-map", "0:a:0",
-                           "-t", "600", "-codec:a", "libmp3lame", "-b:a", bitrate, "-f", "mp3", "-fs", String(limit), "pipe:1"]
+                           "-t", "600", "-ar", "48000", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", bitrate, "-q:a", "0", "-f", "mp3", "-fs", String(limit), "pipe:1"]
         let pipe = Pipe()
         child.standardOutput = pipe
         child.standardError = FileHandle.nullDevice
@@ -636,7 +636,7 @@ final class LocomoServer {
                 return
             }
             do {
-                let mp3 = try LocomoPlugin.cachedMp3(uuid, bitrate: "24k")
+                let mp3 = try LocomoPlugin.cachedMp3(uuid, bitrate: "256k")
                 if let range, range.hasPrefix("bytes=") {
                     let spec = range.dropFirst(6).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
                     let start = Int(spec[0]) ?? 0
