@@ -33,6 +33,10 @@ impl Disk {
     pub fn card_info(&self) -> [u8; 16] {
         [0; 16]
     }
+    // The transfer-rate fields in DISK_INFO are collected by the eMMC driver.
+    pub fn rate(&self) -> [u8; 16] {
+        [0; 16]
+    }
     fn read_at(&mut self, index: usize) -> Result<Sector, ()> {
         self.host.sector(self.map.address(index).ok_or(())?)
     }
@@ -102,6 +106,41 @@ impl Disk {
             return Err(());
         }
         self.write_at(self.data.first as usize + index, data)
+    }
+    // Validate the entire run before translating or writing its first sector.
+    fn run_start(first: usize, count: usize, index: usize, bytes: usize) -> Result<usize, ()> {
+        if bytes % 512 != 0 || index.checked_add(bytes / 512).ok_or(())? > count {
+            return Err(());
+        }
+        first.checked_add(index).ok_or(())
+    }
+    fn read_run(&mut self, start: usize, buf: &mut [u8]) -> Result<(), ()> {
+        for (offset, sector) in buf.chunks_exact_mut(512).enumerate() {
+            sector.copy_from_slice(&self.read_at(start + offset)?);
+        }
+        Ok(())
+    }
+    fn write_run(&mut self, start: usize, buf: &[u8]) -> Result<(), ()> {
+        for (offset, sector) in buf.chunks_exact(512).enumerate() {
+            self.write_at(start + offset, sector.try_into().map_err(|_| ())?)?;
+        }
+        Ok(())
+    }
+    pub fn data_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
+        let start = Self::run_start(self.data.first as usize, self.data_sectors(), index, buf.len())?;
+        self.read_run(start, buf)
+    }
+    pub fn data_write_run(&mut self, index: usize, buf: &[u8]) -> Result<(), ()> {
+        let start = Self::run_start(self.data.first as usize, self.data_sectors(), index, buf.len())?;
+        self.write_run(start, buf)
+    }
+    pub fn app_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
+        let start = Self::run_start(APP_FIRST, self.app_sectors(), index, buf.len())?;
+        self.read_run(start, buf)
+    }
+    pub fn app_write_run(&mut self, index: usize, buf: &[u8]) -> Result<(), ()> {
+        let start = Self::run_start(APP_FIRST, self.app_sectors(), index, buf.len())?;
+        self.write_run(start, buf)
     }
     pub fn adopt_userdata(&mut self) -> &'static [u8] {
         b"NO USERDATA"
