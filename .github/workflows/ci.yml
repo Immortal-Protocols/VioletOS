@@ -1,7 +1,7 @@
 name: Build and test
 
 # Keep CI under 5 minutes: the 32-bit seL4 build and host unit tests on Linux,
-# and on macOS the AArch64 system and two QEMU tests on it (`make test-ci`). The other QEMU suites (make
+# and on macOS the AArch64 system and one QEMU test on it, two boots (`make test-ci`). The other QEMU suites (make
 # test-emulator, test-open, test-agent, test-ladybird, test-shield, ...) run
 # locally. Don't add QEMU suites or jobs here (README, Continuous integration).
 
@@ -33,6 +33,17 @@ jobs:
           sudo apt-get install -y device-tree-compiler libxml2-utils ninja-build python3-venv
           rustup toolchain install 1.91.1 --profile minimal --target armv7a-none-eabi
           rustup override set 1.91.1
+      # The open apps' host tests (make test-unit) compile their dependencies
+      # once per Cargo.lock; only the workspace's own crates build each run.
+      - name: Cache the apps' host test build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            build/host-tests
+          key: host-tests-${{ runner.os }}-1.91.1-${{ hashFiles('apps/Cargo.lock') }}
+          restore-keys: host-tests-${{ runner.os }}-1.91.1-
       # The 32-bit image (AArch64, the default, is built and booted by the mac job).
       - name: Build the 32-bit QEMU image
         run: make qemu32-image
@@ -44,7 +55,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     env:
-      # The two QEMU tests need Home and Settings; leave out
+      # The QEMU test needs Home and Settings; leave out
       # the apps that are slow to build, and skip whole-program optimisation.
       VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat
       CARGO_PROFILE_RELEASE_LTO: "false"
@@ -63,6 +74,23 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk_version" >> "$GITHUB_ENV"
           rustup toolchain install 1.91.1 --profile minimal --target aarch64-unknown-none --target aarch64-unknown-linux-musl
           rustup override set 1.91.1
+      # The build's Python packages and the apps' musl C library come from
+      # pinned sources (tools/requirements-sel4.txt, tools/build_python.py),
+      # so they are kept between runs instead of rebuilt (up to a minute each
+      # on a slow runner).
+      - name: Name the host Python
+        id: python
+        run: echo "id=$(python3 -c 'import sys; print(sys.executable, sys.version)' | shasum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache the build's Python packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/sel4/venv
+          key: sel4-venv-${{ runner.os }}-${{ steps.python.outputs.id }}-${{ hashFiles('tools/requirements-sel4.txt') }}
+      - name: Cache the apps' musl C library
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/open-toolchain/aarch64/sysroot
+          key: musl64-${{ runner.os }}-${{ hashFiles('tools/build_python.py', 'targets/qemu64/musl.py') }}
       - name: Cache the Rust apps' build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -72,4 +100,7 @@ jobs:
           key: open-apps-${{ runner.os }}-1.91.1-${{ hashFiles('apps/Cargo.lock') }}
           restore-keys: open-apps-${{ runner.os }}-1.91.1-
       - name: QEMU tests on AArch64 (supervisor boot, open apps)
-        run: make test-ci
+        run: |
+          # A restored venv is current: checkout made its requirements look newer.
+          if [[ -f build/sel4/venv/.deps ]]; then touch build/sel4/venv/.deps; fi
+          make test-ci

@@ -25,6 +25,7 @@ pub use trusted::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cap(pub u32);
 impl Cap {
+    pub const INSTALL_APPS: Cap = Cap(CAP_INSTALL_APPS);
     pub const NET: Cap = Cap(CAP_NET);
     pub const MIC: Cap = Cap(CAP_MIC);
     pub const CAMERA: Cap = Cap(CAP_CAMERA);
@@ -36,6 +37,7 @@ impl Cap {
     }
     pub fn named(name: &str) -> Option<Cap> {
         Some(match name {
+            "install-apps" => Cap::INSTALL_APPS,
             "net" => Cap::NET,
             "mic" => Cap::MIC,
             "camera" => Cap::CAMERA,
@@ -196,7 +198,7 @@ const USB: u8 = 8;
 const HOME: u8 = 16;
 const NOT_LOCKED: u8 = 32;
 const NOT_COVERED: u8 = 64;
-const RULES: [(&str, u8); 12] = [
+const RULES: [(&str, u8); 13] = [
     // Synthetic touches: never from an app, never onto system UI.
     ("bench", USB | NOT_COVERED),
     // The Bluetooth host from the Mac (btlink.rs `usb`): a developer's client,
@@ -205,6 +207,7 @@ const RULES: [(&str, u8); 12] = [
     ("bt", USB | NOT_LOCKED),
     ("open", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
     ("launch", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
+    ("install-app", FRONT | SYSTEM | NOT_LOCKED | NOT_COVERED),
     ("home", FRONT | NOT_LOCKED | NOT_COVERED),
     ("apps", FRONT | NOT_LOCKED | NOT_COVERED),
     ("volume", FRONT | SYSTEM),
@@ -228,6 +231,9 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // Anyone may ask whether a passcode is set; only Settings in front changes it.
         ("passcode", None) => return Ok(()),
         ("passcode", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },
+        // The Shield's link to the Mac (shield.rs `link_sys`): the same.
+        ("shield-link", None) => return Ok(()),
+        ("shield-link", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },
         _ => match RULES.iter().find(|r| r.0 == verb) {
             Some(r) => r.1,
             None => return Ok(()),

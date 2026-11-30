@@ -163,3 +163,51 @@ fn the_saved_mode_can_only_make_a_build_stricter() {
     assert_eq!(Mode::at_boot(Mode::Enforce, Some(Mode::Strict)), Mode::Strict);
     assert_eq!(Mode::at_boot(Mode::Strict, None), Mode::Strict);
 }
+
+#[test]
+fn the_mac_link_is_off_until_settings_turns_it_on_and_a_restart_keeps_it() {
+    // A new phone: nothing streams to the Mac. The Agent's poll is refused
+    // and Settings shows it off.
+    let mut w = World::boot(Image::new().app("notes", ""));
+    assert!(!w.rt.shield.link);
+    let agent = w.open_app("agent");
+    assert_eq!(w.app(agent).sys("shield-link"), "off");
+    assert_eq!(w.app(agent).sys("shield-agent start"), "error off");
+    assert_eq!(w.app(agent).sys("shield-agent pull"), "error off");
+    assert!(w.app(agent).sys("shield").starts_with("on=0 "));
+    // Only Settings, in front, turns it on: not the Agent, not another app,
+    // and no app writes the saved choice itself.
+    assert_eq!(w.app(agent).sys("shield-link on"), "error not allowed");
+    let notes = w.open_app("notes");
+    assert!(w.app(notes).sys("shield-link on").starts_with("error not allowed"), "notes has no system power");
+    assert_eq!(w.app(notes).write_file(shield::LINK_FILE, b"on\n"), Err(EACCES));
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("shield-link maybe"), "error usage: shield-link on|off");
+    w.front(Some(notes));
+    assert_eq!(w.app(settings).sys("shield-link on"), "error not allowed", "Settings behind another app");
+    assert!(!w.rt.shield.link);
+    w.front(Some(settings));
+    assert_eq!(w.app(settings).sys("shield-link on"), "ok saved");
+    assert!(w.rt.shield.link);
+    assert_ne!(w.app(agent).sys("shield-agent start"), "error off", "on: the Agent's stream runs as before");
+    assert_eq!(w.app(agent).sys("shield-link"), "on");
+
+    // A restart keeps it on; turning it off is kept too.
+    let mut w = w.reboot();
+    assert!(w.rt.shield.link, "the saved choice survives a restart");
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("shield-link off"), "ok saved");
+    let agent = w.open_app("agent");
+    assert_eq!(w.app(agent).sys("shield-agent pull"), "error off");
+    let w = w.reboot();
+    assert!(!w.rt.shield.link);
+}
+
+#[test]
+fn only_a_saved_on_turns_the_mac_link_on() {
+    assert!(!shield::link_at_boot(None));
+    assert!(shield::link_at_boot(Some(b"on\n")));
+    for text in [&b"off\n"[..], b"", b"1", b"ON", b"on please"] {
+        assert!(!shield::link_at_boot(Some(text)), "{:?}", text);
+    }
+}

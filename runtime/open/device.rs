@@ -628,6 +628,15 @@ impl Runtime {
         // The microphone from behind other apps takes the system capability too (policy.rs).
         (0..MAX_APPS).find(|&n| self.apps[n].is_some() && self.holds(n, Cap::System) && self.holds(n, Cap::Mic) && self.holds_mic(n))
     }
+    pub(super) fn apps_changed(&mut self) {
+        self.shell.dirty = true;
+        for i in 0..self.apps.len() {
+            if self.apps[i].is_some() {
+                self.lifecycle(i, LIFECYCLE_APPS_CHANGED);
+            }
+        }
+    }
+
     pub fn lifecycle(&mut self, i: usize, value: i32) {
         let now = sys::now_ns() / 1000;
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
@@ -1379,13 +1388,34 @@ impl Runtime {
                         String::from("ok\n")
                     })
                 };
-                self.shell.dirty = true;
                 match r {
                     Ok(s) => {
+                        self.apps_changed();
                         crate::log!("{} {}", verb, name);
                         s
                     }
                     Err(e) => alloc::format!("error {}\n", e),
+                }
+            }
+            Some("install-app") => {
+                let (Some(name), Some(digest)) = (words.next(), words.next()) else {
+                    return String::from("error missing download details\n");
+                };
+                let title = words.collect::<Vec<_>>().join(" ");
+                if title.is_empty() || title.chars().any(char::is_control) || matches!(name, "python" | "agent") || self.book.reserved(name) {
+                    return String::from("error invalid app details\n");
+                }
+                let now = (self.clock(0) / 1_000_000_000) as u32;
+                let _lowered = sys::Lowered::new();
+                match self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now) {
+                    Ok(added) => {
+                        if added {
+                            self.forget_consent(name);
+                        }
+                        self.apps_changed();
+                        String::from("ok\n")
+                    }
+                    Err(e) => alloc::format!("error {e}\n"),
                 }
             }
             Some("installed") => self.store.list(),
@@ -1422,6 +1452,8 @@ impl Runtime {
                 }
                 _ => String::from("error\n"),
             },
+            // Off unless Settings turned the Mac link on (shield.rs `LINK_FILE`).
+            Some("shield-agent") if !self.shield.link => String::from("error off"),
             Some("shield-agent") =>
             {
                 match words.next() {
@@ -1434,11 +1466,14 @@ impl Runtime {
             // Violet Shield's own enforcement (guard.rs): "shield-local" reports the mode,
             // quarantined apps and counts; Settings sets "shield-mode" and "shield-release NAME".
             Some(verb @ ("shield-local" | "shield-mode" | "shield-release")) => self.shield_sys(i, verb, words.next()),
+            // Violet Shield's link to the paired Mac, on or off (Settings › Phone Link).
+            Some("shield-link") => self.shield_link_sys(words.next()),
             // Violet Shield: the companion link, live rules and frozen apps, for Home.
             Some("shield") => {
                 let frozen: Vec<&str> = self.apps.iter().flatten().filter(|a| a.frozen.is_some()).map(|a| a.name.as_str()).collect();
                 alloc::format!(
-                    "linked={} rules={} frozen={} warnings={}\n",
+                    "on={} linked={} rules={} frozen={} warnings={}\n",
+                    self.shield.link as u32,
                     self.sentinel.online() as u32,
                     self.shield.active(),
                     if frozen.is_empty() { String::from("-") } else { frozen.join(",") },
@@ -1450,13 +1485,19 @@ impl Runtime {
                 let volume = request(GET, VOLUME, 0);
                 // listening=1 while the agent holds the microphone (in front or not).
                 alloc::format!(
-                    "battery={} volume={} headphones={} focused={} listening={} emulator={}\n",
+                    "battery={} volume={} headphones={} focused={} listening={} emulator={}{}\n",
                     if power.op == OK { power.value as i32 } else { -1 },
                     if volume.op == OK { volume.value as i32 } else { -1 },
                     (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u32,
                     (self.focused && self.foreground == Some(i)) as u32,
                     self.background_listener().is_some() as u32,
-                    (!cfg!(moto_board)) as u32
+                    (!cfg!(moto_board)) as u32,
+                    {
+                        #[cfg(fogona_usb_status)]
+                        { alloc::format!(" usb_phase={}", unsafe { (0x09b10000 as *const u32).read_volatile() }) }
+                        #[cfg(not(fogona_usb_status))]
+                        { "" }
+                    }
                 )
             }
             Some("volume") if line.split_whitespace().nth(1).map_or(false, |w| w == "up" || w == "down") => {

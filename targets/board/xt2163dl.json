@@ -137,6 +137,19 @@
         }
       ]
     },
+    "charger_i2c": {
+      "kind": "mediatek-i2c",
+      "pa": "0x11016000",
+      "size": "0x1000",
+      "windows": [
+        {
+          "owner": "power",
+          "va": "0x09005000",
+          "frames": 1,
+          "rights": "rw"
+        }
+      ]
+    },
     "usb": {
       "kind": "mediatek-musb",
       "pa": "0x11200000",

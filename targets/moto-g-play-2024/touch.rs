@@ -9,10 +9,11 @@
 //!   - `0x0900_3000`: TLMM GPIO 80 (touch interrupt, active-low on bit 0 of `+0x04`)
 //!   - `0x0900_8000`: QUPv3 SE0 SPI0 registers (4 pages)
 //!   - `0x0900_6000`: RAM mailbox shared with Supervisor USB diagnostics
-//!       `+0x00..+0x0f`: synthetic touch injection (`0x54434831`, x, y, down)
+//!       `+0x00`: atomic USB input (valid bit 31, down bit 30, y and x in 15 bits each)
 //!       `+0x40..+0x60`: live hardware touch telemetry (fwid, fwver, ok, err, irq_lo, x, y, down)
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 const GPIO80_VA: usize = 0x0900_3000;
 const INJECT_VA: usize = 0x0900_6000;
@@ -290,17 +291,19 @@ pub extern "C" fn touch_initialize(error: *mut u8) {
 
 #[no_mangle]
 pub extern "C" fn touch_sample(x: *mut u32, y: *mut u32, down: *mut bool) -> bool {
-    // 1. Honor USB-diagnostic synthetic touch mailbox (magic 0x54434831 = "TCH1").
-    let m = INJECT_VA as *const u32;
-    let magic = unsafe { m.read_volatile() };
-    if magic == 0x5443_4831 {
-        let tx = unsafe { m.add(1).read_volatile() };
-        let ty = unsafe { m.add(2).read_volatile() };
-        let td = unsafe { m.add(3).read_volatile() } != 0;
+    // A held USB contact persists between polls. Deliver its release once,
+    // then resume sampling the panel. A concurrent new press stays pending.
+    let mailbox = unsafe { &*(INJECT_VA as *const AtomicU32) };
+    let sample = mailbox.load(Ordering::Acquire);
+    if sample & (1 << 31) != 0 {
+        let held = sample & (1 << 30) != 0;
+        if !held {
+            let _ = mailbox.compare_exchange(sample, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
         unsafe {
-            *x = tx;
-            *y = ty;
-            *down = td;
+            *x = sample & 0x7fff;
+            *y = (sample >> 15) & 0x7fff;
+            *down = held;
         }
         return true;
     }

@@ -161,6 +161,41 @@ pub mod sensors;
 #[cfg(target_arch = "aarch64")]
 #[path = "suspend.rs"]
 pub mod suspend;
+/// The external bq25601 charger's policy (tested on the host by
+/// targets/moto-g-pure/test_charger.rs).
+#[cfg(target_arch = "aarch64")]
+#[path = "charger.rs"]
+pub mod charger;
+#[cfg(target_arch = "aarch64")]
+static mut CHARGER: charger::Charger = charger::Charger::new();
+/// When the charger was last held to its rule (ticks), 0 never.
+#[cfg(target_arch = "aarch64")]
+static mut CHARGER_AT: u32 = 0;
+/// I2C5 as the bq25601 sees it.
+#[cfg(target_arch = "aarch64")]
+struct I2c5;
+#[cfg(target_arch = "aarch64")]
+impl charger::Regs for I2c5 {
+    fn read(&mut self, reg: u8) -> Option<u8> {
+        let mut b = [0u8];
+        i2c_xfer(I2C5, charger::ADDRESS, &[reg], &mut b).then_some(b[0])
+    }
+    fn write(&mut self, reg: u8, value: u8) -> bool {
+        i2c_xfer(I2C5, charger::ADDRESS, &[reg, value], &mut [])
+    }
+}
+/// Hold the charger to its rule, at most every ten seconds.
+#[cfg(target_arch = "aarch64")]
+fn charger_pass(temp_mc: Option<i32>) {
+    let now = unsafe { ticks() };
+    unsafe {
+        if CHARGER_AT != 0 && now.wrapping_sub(CHARGER_AT) < ticks_per_ms * 10_000 {
+            return;
+        }
+        CHARGER_AT = now.max(1);
+        (*core::ptr::addr_of_mut!(CHARGER)).maintain(&mut I2c5, temp_mc);
+    }
+}
 #[cfg(target_arch = "aarch64")]
 pub use suspend::{execute as suspend_execute, page as suspend_page, tick as suspend_tick};
 #[cfg(not(target_arch = "aarch64"))]
@@ -362,7 +397,10 @@ impl Board for Hardware {
         }
         let sample = auxadc(3);
         self.last_temp_sample = sample;
-        match sensors::battery_mc(sample as u16) {
+        let mc = sensors::battery_mc(sample as u16);
+        #[cfg(target_arch = "aarch64")]
+        charger_pass(mc);
+        match mc {
             Some(mc) => Reading::Ok(mc),
             None => Reading::Failed,
         }
@@ -452,6 +490,66 @@ fn auxadc(channel: u16) -> u32 {
     }
     0
 }
+/// I2C5, the bq25601 charger's bus, as the supervisor maps it into Power.
+#[cfg(target_arch = "aarch64")]
+const I2C5: usize = 0x09005000;
+/// One polled MediaTek I2C transaction (i2c-mtk.c, register map version 2, as
+/// audio.rs drives I2C0): write `out`, then, if `input` is not empty, with a
+/// repeated start read `input`.
+#[cfg(target_arch = "aarch64")]
+fn i2c_xfer(base: usize, addr: u8, out: &[u8], input: &mut [u8]) -> bool {
+    let read = !input.is_empty();
+    let w = |off: usize, v: u32| unsafe {
+        ((base + off) as *mut u32).write_volatile(v);
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    };
+    let r = |off: usize| unsafe { ((base + off) as *const u32).read_volatile() };
+    w(0xe8, 0x28); // DEBUGCTRL
+    w(0x48, 0x0404); // CLOCK_DIV
+    // CONTROL: ack error detection and clock stretching; a read adds the
+    // direction change and the repeated start.
+    w(0x10, 0x20 | 0x08 | if read { 0x10 | 0x02 } else { 0 });
+    w(0x28, 0x8001); // EXT_CONF
+    w(0x1c, 0x0a); // DELAY_LEN
+    w(0x34, 0x0003); // IO_CONFIG: open drain
+    w(0x20, (7 << 8) | 63); // TIMING: the slowest divider pair, under 30 kHz
+    w(0x2c, (7 << 6) | 63); // LTIMING
+    w(0x30, 0); // HS
+    w(0x04, u32::from(addr) << 1); // SLAVE_ADDR
+    w(0x0c, 0x1ff); // INTR_STAT
+    w(0x38, 1); // FIFO_ADDR_CLR
+    w(0x08, 0x2f | 0x100 | 0x20); // INTR_MASK
+    w(0x14, out.len() as u32); // TRANSFER_LEN
+    if read {
+        w(0x44, input.len() as u32); // TRANSFER_LEN_AUX
+        w(0x18, 2); // TRANSAC_LEN
+    } else {
+        w(0x18, 1);
+    }
+    for &b in out {
+        unsafe { (base as *mut u8).write_volatile(b) };
+    }
+    w(0x40, 1); // MCU_INTR
+    w(0x24, 1); // START
+    let start = unsafe { ticks() };
+    let mut stat;
+    loop {
+        stat = r(0x0c) & 0x1ff;
+        if stat != 0 || unsafe { ticks().wrapping_sub(start) >= ticks_per_ms * 20 } {
+            break;
+        }
+    }
+    w(0x0c, 0x1ff);
+    // Completion alone; any of ACKERR, HS NACK, arbitration, timeout or bus error fails.
+    if stat & 0x16e != 0 || stat & 1 == 0 {
+        w(0x38, 1);
+        return false;
+    }
+    for b in input.iter_mut() {
+        *b = unsafe { (base as *const u8).read_volatile() };
+    }
+    true
+}
 /// The fuel gauge's latched current and charge (MT6357 FGADC, as Linux's
 /// mt6357_gauge.c reads them): raw words.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -489,7 +587,8 @@ fn gauge_raw() -> [u32; 3] {
 /// governor (bin, why not, point, supplies, boot clocks, load, battery
 /// temperature); 6 the load meter; 7 the charger; 8-9 the time at each
 /// point and the changes made; 10-11 the loader's devinfo; 12-16 the I2C
-/// devices LK's device tree names (the first fifteen).
+/// devices LK's device tree names (the first fifteen); 17 the bq25601
+/// charger's registers; 18 Power's hold on it (charger.rs).
 pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
     let words: [u32; 12] = match page {
         // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
@@ -591,6 +690,23 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             w[5] = auxadc(1);
             w[6] = auxadc(0);
             w
+        }
+        // The bq25601 charger: 17 its registers 0x00-0x0b (0xffffffff where
+        // the bus did not answer), 18 Power's hold on it (charger.rs).
+        #[cfg(target_arch = "aarch64")]
+        17 => {
+            let mut w = [u32::MAX; 12];
+            for (reg, v) in w.iter_mut().enumerate() {
+                if let Some(b) = charger::Regs::read(&mut I2c5, reg as u8) {
+                    *v = u32::from(b);
+                }
+            }
+            w
+        }
+        #[cfg(target_arch = "aarch64")]
+        18 => {
+            let c = unsafe { &*core::ptr::addr_of!(CHARGER) };
+            [c.state as u32, c.writes, c.failures, u32::from(c.reg01), u32::from(c.reg04), 0, 0, 0, 0, 0, 0, 0]
         }
         // Raw bring-up pages: the 64-bit image only (the 32-bit catalog is full).
         #[cfg(target_arch = "aarch64")]

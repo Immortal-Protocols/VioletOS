@@ -129,7 +129,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=()):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None):
     from package_format import package_abi, radio_abi
     # The architecture comes from VIOLET_ARCH (violet_arch.py): aarch32 unless set.
     # It decides the Rust target, the link, and the architecture recorded in
@@ -240,7 +240,13 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     # Package manager is always loaded from the factory recovery image.
     manifest.append({"id": 9, "name": "package_manager"})
     scripts["package_manager"] = repo / "system/package-manager/process.rs"
-    for item in manifest:
+    # The components' rustc runs are independent: they run in parallel, the
+    # Open Runtime (the longest, fat LTO) first, and each package is linked
+    # and signed below in turn once its library is built (CI has three cores).
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(os.cpu_count() or 1)
+    compiles = []
+    for item in sorted(manifest, key=lambda item: item["name"] != "open"):
         name = item["name"]
         if only and name != only:
             continue
@@ -248,7 +254,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         if name == "power":
             modules["power_backend"] = power_backend or board / "power.rs"
         if name == "audio":
-            modules["audio_backend"] = board / "audio.rs"
+            modules["audio_backend"] = audio_backend or board / "audio.rs"
         if name == "camera":
             modules["camera_backend"] = board / "camera.rs"
             if target == "moto":
@@ -305,7 +311,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             + "}\n"
         )
         lib = dest / (name + ".a")
-        run(
+        compiles.append((item, lib, pool.submit(run,
             [
                 rustc,
                 "--edition=2021",
@@ -313,9 +319,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "--target=" + violet_arch.rust_target(),
                 "-Cpanic=abort",
                 # The Open Runtime has a 0x80000-byte window. On the 64-bit Moto,
-                # size-optimize Storage too so its 16 KiB disk batch fits the catalog.
+                # size-optimize Storage, Display, Power and Audio too so the
+                # catalog fits its 0x170000-byte boot window.
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
-                or (arch == "aarch64" and target == "moto" and name == "storage") else "-Copt-level=s",
+                or (arch == "aarch64" and target == "moto" and name in ("storage", "display", "power", "audio")) else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
@@ -339,6 +346,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
+                *(["--cfg", "daily_audio", "--cfg", "fogona_speaker"] if audio_backend and name == "power" else []),
+                *(["--cfg", "fogona_slot_health"] if target == "fogona" and name == "storage" else []),
+                *(["--cfg", "fogona_power"] if target == "fogona" and name == "power" else []),
+                *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),
                 *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 # The AArch64 handset: Display shows the Open Runtime's surfaces
@@ -387,7 +398,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "-o",
                 lib,
             ]
-        )
+        )))
+    for item, lib, compiled in compiles:
+        name = item["name"]
+        compiled.result()
         tls_objects = []
         if name == "open":
             shim = dest / "open-sel4.o"
@@ -503,6 +517,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         # Every package carries a publisher signature over its header, image and
         # security version (sign.py); the supervisor runs nothing without one.
         (dest / (name + ".vpk")).write_bytes(package_signer.sign(header + image, int(test_versions.get(name, item.get("version", 1)))))
+    pool.shutdown()
     if only:
         return
     from package_format import HANDSET_LIMIT, catalog_limit, pack

@@ -60,6 +60,8 @@ const GROUPS: [(&str, usize, usize); 3] = [
 pub enum Hit {
     Back,
     Row(usize),
+    /// Violet Shield's link to the Mac, on or off.
+    Shield,
     Relay,
     NewCode,
     City(usize),
@@ -99,10 +101,13 @@ pub fn parse_installed(text: &str) -> Vec<Installed> {
 #[derive(Clone, Default, PartialEq)]
 pub struct Status {
     pub wifi: String,
+    pub usb_phase: Option<u32>,
     pub bt_on: bool,
     pub bt_open: bool,
     pub bt_bonds: usize,
     pub shield_known: bool,
+    /// Violet Shield's link to the Mac is on ("shield" on=1): off until the user turns it on.
+    pub shield_on: bool,
     pub shield_linked: bool,
     pub shield_rules: u32,
     pub frozen: Vec<String>,
@@ -152,7 +157,7 @@ pub fn menu_rect(i: usize) -> Rect {
     }
     Rect::new(PAD_X, MENU_START_Y, W as i32 - PAD_X, MENU_START_Y + ROW_H)
 }
-
+pub const SHIELD_BUTTON: Rect = Rect::new(W as i32 - 246, 268, W as i32 - 60, 336);
 pub const RELAY_BUTTON: Rect = Rect::new(34, 1010, W as i32 - 34, 1106);
 pub const NEW_CODE: Rect = Rect::new(34, 1132, W as i32 - 34, 1228);
 const CITY_TOP: i32 = 280;
@@ -199,6 +204,7 @@ pub fn hit(v: &View, x: i32, y: i32) -> Option<Hit> {
     }
     match v.section {
         Section::Menu => (0..MENU.len()).find(|&i| menu_rect(i).contains(x, y)).map(Hit::Row),
+        Section::PhoneLink if v.status.shield_known && SHIELD_BUTTON.contains(x, y) => Some(Hit::Shield),
         Section::PhoneLink if relay_usable(v.status) => {
             if RELAY_BUTTON.contains(x, y) {
                 Some(Hit::Relay)
@@ -363,7 +369,12 @@ pub fn menu_value(s: &Status, section: Section) -> (String, bool) {
         },
         Section::Display => (format!("{}%", s.brightness), false),
         Section::PhoneLink => {
-            let shield = if !s.shield_known { "" } else if s.shield_linked { "Shield · Linked" } else { "Waiting" };
+            let shield = match (s.shield_known, s.shield_on, s.shield_linked) {
+                (false, _, _) => "",
+                (true, false, _) => "Shield off",
+                (true, true, true) => "Shield linked",
+                (true, true, false) => "Shield waiting",
+            };
             let relay = match s.relay.as_str() {
                 "online" => "Internet on",
                 "waiting" | "joined" | "starting" => "Starting",
@@ -429,15 +440,31 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
             f.bold(18.0).draw(c, "VIOLET SHIELD", 66, 294, MUTED);
             let (head, tint) = if !s.frozen.is_empty() {
                 (format!("Froze {}", s.frozen.join(", ")), DANGER)
+            } else if s.shield_known && !s.shield_on {
+                ("Off".to_string(), MUTED)
             } else if s.shield_linked {
                 ("Linked to your Mac".to_string(), GOOD)
             } else {
                 ("Waiting for your Mac".to_string(), INK)
             };
             let big = f.bold(32.0);
-            big.draw(c, &big.fit(&head, card.width() - 64), 66, 344, tint);
+            big.draw(c, &big.fit(&head, SHIELD_BUTTON.x0 - 80), 66, 344, tint);
             let rules = format!("{} rule{} in force", s.shield_rules, if s.shield_rules == 1 { "" } else { "s" });
-            f.regular(24.0).draw(c, if s.shield_known { &rules } else { "Not running on this phone" }, 66, 392, MUTED);
+            let line = if !s.shield_known {
+                "Not running on this phone"
+            } else if !s.shield_on {
+                "Turn on to have your Mac check apps"
+            } else {
+                &rules
+            };
+            f.regular(24.0).draw(c, line, 66, 392, MUTED);
+            if s.shield_known {
+                let on = s.shield_on;
+                let bg = if v.pressed == Some(Hit::Shield) { DIVIDER } else if on { OPEN_BG } else { COBALT };
+                let fg = if on { INK } else { CARD_WHITE };
+                c.round_rect(SHIELD_BUTTON, 18.0, bg);
+                f.bold(24.0).centered(c, if on { "Turn off" } else { "Turn on" }, SHIELD_BUTTON.x0, SHIELD_BUTTON.x1, SHIELD_BUTTON.y0 + 42, fg);
+            }
 
             let card = Rect::new(PAD_X, 462, W as i32 - PAD_X, 970);
             swiss_card(c, card, 24.0, CARD_WHITE);
@@ -599,10 +626,17 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
                 ("Agent apps", s.installed.len().to_string()),
                 ("Wi-Fi", s.wifi.clone()),
             ];
-            for (k, (name, val)) in rows.iter().enumerate() {
-                let y = 310 + k as i32 * 68;
+            let usb = s.usb_phase.map(|phase| ("USB startup", if phase & 0x80000000 != 0 {
+                format!("EP{} cmd {} ({:04x})", (phase >> 24) & 1, (phase >> 16) & 15, phase & 0xffff)
+            } else { match phase {
+                0 => "Starting", 1 => "Halting controller", 2 => "Resetting controller",
+                3 => "Preparing endpoints", 4 => "Controller running",
+                5 => "Enabling power", 6 => "Enabling clocks", 7 => "Starting PHY", _ => "Unknown",
+            }.to_string() }));
+            for (k, (name, val)) in rows.iter().chain(usb.iter()).enumerate() {
+                let y = 310 + k as i32 * 64;
                 if k > 0 {
-                    c.fill(Rect::new(66, y - 42, card.x1 - 32, y - 41), DIVIDER);
+                    c.fill(Rect::new(66, y - 40, card.x1 - 32, y - 39), DIVIDER);
                 }
                 label.draw(c, name, 66, y, MUTED);
                 value.draw(c, &value.fit(val, card.x1 - 32 - 260), 260, y, INK);

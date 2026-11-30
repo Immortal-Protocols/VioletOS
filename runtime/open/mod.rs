@@ -1248,6 +1248,7 @@ impl Runtime {
             let slice = if len == 0 { &[][..] } else { data };
             let ok = match self.store.push_bundle_chunk(self.fs.local_mut(), &mut data::AppWindow, app_name, title, offset as u32, slice, now) {
                 Ok(true) => {
+                    self.apps_changed();
                     log!("usb bundle-push installed /apps/{} ({} bytes)", app_name, offset);
                     true
                 }

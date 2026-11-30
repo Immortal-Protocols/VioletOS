@@ -13,6 +13,8 @@
 //! 0x4920d000, which Audio maps at 0x09009000.
 use crate::protocol::*;
 
+pub const INITIAL_VOLUME: u32 = 8;
+
 pub struct Inputs {
     pub up: bool,
     pub down: bool,

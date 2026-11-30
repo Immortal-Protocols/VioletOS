@@ -1,6 +1,6 @@
 # Moto G Play 2024
 
-VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button. Audio and camera use RAM fixtures.
+VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button and RT9426A fuel gauge. Audio and camera use RAM fixtures.
 
 Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. Files, installed apps and saved Wi-Fi live on the dedicated 500 MiB UFS logical partition, `violetdata`. See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
 
@@ -83,11 +83,20 @@ conflicting slot maps, missing backup metadata and damaged checksums.
 
 Power reads the PM6125 PON real-time key status on the application
 processor’s SPMI observer channel (APID 0x8e). The Open Runtime handles
-short presses and the long-press power menu. The Power service can request
-PSCI SYSTEM_OFF through a capability restricted to that function. A handset trial
+short presses and the long-press power menu. A handset trial
 logged `screen off` and `screen on` from two physical button presses and
-returned to the foreground. Full shutdown still needs handset acceptance. Battery percentage
-is unavailable until the Richtek RT9426A gauge on GENI I²C is supported.
+returned to the foreground. Power reads the RT9426A on GENI I²C SE2 at
+address `0x55`. It checks chip ID `0x426a`, then returns percentage and cell
+voltage to Runtime. Settings → Power and About use the percentage. The
+`battery_sample` USB field packs percentage into the high 16 bits and
+millivolts into the low 16 bits. All ones indicates a failed sample. On
+the RETUS handset Power reported 93% and 4,357 mV.
+
+Settings → Power → Power off asks Power to configure the PM6125 Gen2
+PS_HOLD action and deassert PS_HOLD using the same SCM function and MMIO
+fallback as the RETUS factory driver. With USB attached, the handset
+disappeared and returned to VioletOS Home. In a separate unplugged test, the
+operator confirmed shutdown and powered the handset back on.
 
 The radio service inspects the Qualcomm SMEM partition table for the
 application processor’s shared region with modem host 1. It reports Wi-Fi
@@ -302,3 +311,224 @@ Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
 the Open Runtime log. The host’s `touch` command injects input and masks the
 physical panel for the rest of that boot.
+
+### Installed-boot USB diagnostics
+
+The USB worker starts after the supervisor maps the reset trace and records
+its phase before each controller step. On a subsequent VioletOS boot, the
+`prev_usb_*` fields describe the preceding run if the bootloader preserved
+the RAM console across reset.
+
+| `usb_phase` | Last step reached |
+| --- | --- |
+| 0 | USB worker had yet to start |
+| 1 | Waited for DWC3 to halt |
+| 2 | Requested a device core reset |
+| 3 | Configured control endpoints and armed the setup transfer |
+| 4 | Started the controller |
+| 5 | Enabled the USB power domain |
+| 6 | Enabled the USB clocks |
+| 7 | Started the high-speed transceiver |
+
+`usb_reset`, `usb_connect` and `usb_setup` count USB bus resets,
+connection-complete events and setup packets. `usb_cmd_error` saves the first
+failed endpoint command. Bits 31–24 contain the endpoint, bits 19–16 contain
+the command, and bits 15–12 and 10 contain the DWC3 status and busy flag.
+The trace holds only numeric boot state.
+
+If the installed image shows Home while the Mac sees no USB device, note
+whether a finger tap opens Settings. After a warm return to bootloader
+Fastboot, temporarily boot the same build and sample `fogona-host status` for
+`prev_usb_*`, `prev_wire` and `prev_ticks`. A missing previous trace means
+the RAM record was unavailable on this boot. In bootloader Fastboot, use
+`getvar current-slot`, `getvar slot-successful:b` and
+`getvar slot-retry-count:b` to check slot selection, success and retries.
+
+In the November 29 trial, Fastboot reported slot B active with six retries
+left and `slot-successful:b: no` after the installed image had displayed
+VioletOS. A temporary boot of the new WLAN image from that state reached
+Home and enumerated over USB. Settings scanned and joined the saved Wi-Fi
+network. USB reported one bus reset, one connection and setup traffic
+with zero endpoint errors, and remained responsive after DHCP. The host
+sent a reboot-to-bootloader request, then lost USB without seeing Fastboot
+again. Retention of the new counters across that reset remains unverified.
+
+The untimed image from PR #78 at `f7f115f` (SHA-256
+`c926f8473b8c6a2d066455e47d35a5bed528720a2f8c22341bbaa7845e8e9fa7`)
+passed the temporary Settings scan, saved-network join and DHCP check. Fastboot
+wrote those exact bytes to `boot_b`, selected B with seven retries, and rebooted.
+The operator opened Settings by finger and saw Wi-Fi connected on the installed
+boot. The Mac did not enumerate a USB device. This isolates the symptom from
+Home, touch and Wi-Fi. With Android A selected as a fallback, a separate
+warm-reset experiment reached Android after acknowledging the USB request for
+Fastboot. ADB then returned the phone to Fastboot.
+
+The stock RETUS vendor image includes `libboot_control_qti.so`. Its
+`mark_boot_successful` entry has distinct misc and GPT implementations. The
+GPT path selects the running slot, updates the success attribute in both GPT
+copies and recomputes their CRCs. The G Pure’s misc-record writer alone is
+insufficient evidence for enabling the same writer on Fogona. Fastboot
+reported four tries remaining on B before the fresh install, down from six
+earlier in the session.
+
+Unplugging and reconnecting the cable with Settings open also left the
+Mac’s USB registry empty. Selecting Android A for temporary trials gave
+a working ADB route back to Fastboot when a reset ignored the IMEM request.
+
+Settings → About shows the last USB startup step on the running handset.
+An endpoint failure shows the endpoint number, command and hardware status.
+The USB worker retries failed startup after two seconds.
+
+On the installed image, bringing up the GCC USB domain and bus clocks alone
+reached “Preparing endpoints” while the Mac saw no device. After adding
+the Femto USB2 PHY reset and board tuning, selecting UTMI as the high-speed
+controller clock and enabling retries, a normal slot B boot enumerated as
+`VioletOS Fogona`. The Mac read status and logs, opened Settings by sending
+touch events, and continued to receive replies after Wi-Fi obtained a DHCP
+lease. After a manual reboot and cable reconnection, the Mac again read logs,
+opened Settings and observed DHCP with zero endpoint errors. Finger touch
+briefly stopped responding before that reboot and worked afterward.
+The tested image SHA-256 was
+`462c11c3dcd19052456a7b551b2da6b67859bb09feb1f46eafb74dd87ab8d713`.
+
+The touch interruption was traced to the USB input mailbox. After an injected
+finger-up, Touch kept reading the synthetic sample and skipped the Chipone
+panel. Touch now consumes the release once, and a USB reset or disconnect
+clears the pending input. On the fixed slot B build, the physical panel read
+counter advanced after each of three USB taps with zero SPI or USB endpoint
+errors. A subsequent finger tap opened Settings.
+
+### Returning to bootloader Fastboot
+
+The RETUS kernel sets the Motorola reboot-to-bootloader bit in the PM6125
+DVDD spare register and the Gen2 bootloader reason in the soft-reboot spare
+register. The Power service prepares those two fields on its PON channel
+and verifies their readback. The USB worker then writes the IMEM restart
+reason and requests a system reset. If preparation fails, the handset keeps
+serving diagnostics. In `fogona-host status`, `reboot_error` is 1 when Power
+is unavailable and 2 when the preparation call fails.
+
+To verify a temporary build, boot it with Fastboot, wait for Home in
+`fogona-host status`, then run `fogona-host reboot-bootloader`. Confirm the
+same handset returns in `fastboot devices` and answers `getvar product` with
+`fogona`. The USB acknowledgment alone establishes only that the command
+reached the handset.
+
+The matching Motorola release contains the [restart sequence](https://github.com/MotorolaMobilityLLC/kernel-msm/blob/MMI-U1TFS34.100-35-14-1-21/drivers/power/reset/msm-poweroff.c#L438-L453)
+and the [PMIC restart-reason encoding](https://github.com/MotorolaMobilityLLC/kernel-msm/blob/MMI-U1TFS34.100-35-14-1-21/drivers/input/misc/qpnp-power-on.c#L435-L455).
+
+## Marking a healthy slot B
+
+The supervisor waits for the healthy-boot interval and for Storage to
+serve before requesting a mark. Storage verifies the primary and backup GPT
+on UFS LUN 5, locates the active `boot_b`, and matches the installed ARM64
+image’s build stamp against the one the loader passed to Storage. A RAM
+trial of a different image leaves the installed slot’s trial state intact.
+
+The Motorola boot-control HAL sets bit 6 of byte 54 in the boot partition
+entry. Storage updates the backup entry and header first, updates the primary
+copy second, and flushes and rereads each change. It checks both header
+and entry CRCs. An interrupted update can resume from the valid copy.
+The data volume stays on LUN 4. In USB status, `mark_attempts` counts
+requests. `mark_result` is 0 before a request finishes, 1 for an already
+healthy slot, 2 for a completed write, and 3 for a refused or failed mark.
+
+On November 30 the first installed mark changed both GPT copies. Bootloader
+Fastboot reported `slot-successful:b: yes` and six retries. After another
+normal boot, Storage reported result 1 and Fastboot still reported six
+retries. Slot A also remained successful.
+
+## Physical speaker bring-up
+
+The RETUS device tree and stock Android identify two Awinic amplifiers on
+GENI I²C SE2 (addresses `0x34` and `0x35`). The factory `aw882xx_acf.bin`
+identifies AW88261 profiles. The `speaker` route in
+`mixer_paths_bengal_idp.xml` selects Music on both. The board routes
+digital audio through LPASS and exposes the GPR channel `adsp_apps` on
+the AP/ADSP GLINK edge (remote host 2, mailbox bit 8).
+
+To build the standalone DSP trial from the same RETUS factory ZIP used for
+Wi-Fi, run the following with the extraction dependencies installed.
+
+```sh
+python3 targets/moto-g-play-2024/extract_wlan.py /path/to/factory.zip --audio-dsp --out /tmp/fogona-audio-dsp.tar
+python3 targets/moto-g-play-2024/build.py --audio-firmware /tmp/fogona-audio-dsp.tar --out build/sel4/fogona-audio
+fastboot boot build/sel4/fogona-audio/boot.img
+```
+
+Use a temporary boot for this image. The separate build keeps the image below
+the handset’s observed FDT address and omits the WLAN payload. The audio DSP
+uses PAS ID 1 and the factory reservation at `0x53800000..0x55600000`.
+A 28 MB trial returned to VioletOS and logged a successful PAS
+authentication of all 35 load segments. The DSP acknowledged GLINK v1 and
+opened GPR channel 1. The firmware can return a generic startup error before
+SPF is ready. The loader retries on advertised intents until the DSP is ready.
+
+For the physical output trial, supply two files from the same RETUS vendor
+partition. The build checks both digests. The image plays a 341 ms, 750 Hz
+stereo tone during loader startup when both speaker profiles are supplied.
+
+```sh
+python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-audio \
+  --audio-firmware /tmp/fogona-audio-dsp.tar \
+  --speaker-acdb "$VENDOR/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb" \
+  --speaker-profile "$VENDOR/firmware/aw882xx_acf.bin"
+fastboot boot build/sel4/fogona-audio/boot.img
+```
+
+The trial connects the factory deep-buffer PCM stream directly to the protected
+speaker device subgraph. Opening the full factory graph stalled at the playback
+processing subgraph `0xb0000008`. The digital codec power vote and primary
+3.072 MHz MI2S bit clock let both AW88261 receivers lock (`SYSST = 0x11`).
+The stock DSP accepts V2 write-buffer commands. On the handset it acknowledged
+a 64 KiB stereo buffer and released its mapping. The SMMU grants audio stream
+ID `0x1c1` read access to those 16 pages. The operator heard the tone. On the
+amplifier feedback line the 750 Hz component dominated the 500 Hz control for
+nine successive 40 ms windows, then returned to its idle range.
+
+### Daily Music playback with Wi-Fi
+
+Supply both signed firmware archives and the matching RETUS calibration and
+amplifier files. Set `vendor` to the extracted stock vendor directory.
+
+```sh
+python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-daily \
+    --wlan-firmware /path/to/wlan-firmware-efs.tar \
+    --audio-firmware /tmp/fogona-audio-dsp.tar \
+    --speaker-acdb "$vendor/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb" \
+    --speaker-profile "$vendor/firmware/aw882xx_acf.bin"
+fastboot boot build/sel4/fogona-daily/boot.img
+```
+
+The loader packs repeated modem firmware pages once and checks the full image
+extent against the stock device tree. It prepares the DSP graph with muted
+amplifiers. During playback, Audio writes 48 kHz stereo samples into a 64 KiB
+pool at `0xc5210000`. Dedicated SMMU tables at `0xc6900000..0xc6902fff`
+grant the DSP read access to that pool. Radio owns the GLINK queues and
+returns each block to Audio after the DSP acknowledges its address, token
+and mapping. Power serializes amplifier and fuel-gauge access on SE2.
+The initial speaker volume is 12 of 15. Audio applies the selected gain once
+and sends the samples to the DSP. Each amplifier uses the level from its
+factory Music profile (−2.375 dB on RETUS) and powers down when playback
+stops. The graph and bit clock
+stay reserved until reboot. This backend exposes the built-in speakers.
+
+Open Music from Home and select a local MP3 under All Songs. In USB status,
+`audio_blocks` counts submitted buffers, `audio_frames` counts frames the
+DSP consumed, and `audio_peak` records the highest absolute PCM sample in
+those buffers. Check that frames advance, `audio_errors` stays zero and
+`wifi_stage` stays at 6 (DHCP).
+
+On the XT2413-2, the same image played a saved four-second MP3 after both a
+temporary boot and a normal slot B boot. The installed run acknowledged
+217,088 frames by the time playback drained after pause, with zero errors
+and Wi-Fi connected. Fastboot subsequently reported B successful with six
+retries. Temporarily selecting A to renew B's trial cleared A's success
+flag. A remained bootable with seven retries.
+
+In the subsequent listening test, the old diagnostic attenuation left the
+saved MP3 at a peak of 22 on the signed 16-bit scale. With the PCM divider
+removed, a three-second MacBook microphone check picked up both the 330 Hz
+and 440 Hz notes. At startup volume 12 with the factory amplifier settings,
+the operator confirmed a comfortable listening level. Music’s Now Playing
+screen provides a volume slider and +/− controls.

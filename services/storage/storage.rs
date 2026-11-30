@@ -325,6 +325,13 @@ pub extern "C" fn storage_task() {
         #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         publish_bluetooth_key();
         let (badge, m) = Message::receive(2);
+        // Fogona uses the Motorola GPT attributes for this request.
+        #[cfg(fogona_slot_health)]
+        if badge == 0 && m.op == 0x4f54_414b {
+            let result = disk.as_mut().and_then(|d| d.mark_healthy_b().ok());
+            result.map_or_else(|| Message::error(INVALID), |changed| Message::result(changed as u32)).reply();
+            continue;
+        }
         #[cfg(any(slot_ota, not(package_catalog)))]
         if badge == 0 {
             if let Some(r) = disk.as_mut().and_then(|d| ota::supervisor(d, &mut updater, &m)) {

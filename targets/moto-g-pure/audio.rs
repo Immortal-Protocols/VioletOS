@@ -20,6 +20,8 @@
 //! clocks and sets the audio pin modes. A status page at 0x09203000 is readable
 //! over USB (`moto-package audio-status`); developer requests arrive at 0x09204000.
 use crate::protocol::*;
+
+pub const INITIAL_VOLUME: u32 = 8;
 #[path = "fs1603s_preset.rs"]
 mod fs1603s_preset;
 

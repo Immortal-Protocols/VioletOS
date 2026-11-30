@@ -136,6 +136,16 @@ def count(s):
     return everything().count(s)
 
 until("Open Runtime ready", lambda: "[open] ready" in everything(), 90)
+# Violet Shield's link to the Mac is off until Settings turns it on.
+caption("Settings › Phone Link: turn Violet Shield on")
+until("Home", lambda: home_shown() > 0, 60)
+start("settings")
+until("Settings", lambda: "settings: ready" in everything(), 30)
+tap(360, 638)  # Phone Link (pages.rs menu_rect(3))
+until("Phone Link", lambda: "settings: PhoneLink" in everything(), 10)
+tap(555, 291)  # Violet Shield's Turn on (pages.rs SHIELD_BUTTON)
+until("Violet Shield on", lambda: "settings: Violet Shield on -> ok saved" in everything(), 10)
+back_home()
 caption("VioletOS boots on seL4 in QEMU; its Sentinel links to the companion simulator")
 until("Sentinel links to the companion", lambda: "sentinel: linked" in everything(), 90)
 caption("notes: an ordinary app saves notes (with an API key) and syncs to its server")

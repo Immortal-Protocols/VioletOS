@@ -40,11 +40,14 @@ pub const CAP_HCI: u32 = 1 << 5;
 /// prompt's title is the device's name, data[24..30] the six digits to
 /// compare or type (PAIR_*), data[30] which.
 pub const CAP_PAIR: u32 = 1 << 8;
+/// User-granted installation of ordinary apps.
+pub const CAP_INSTALL_APPS: u32 = 1 << 9;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
 pub fn cap_words(cap: u32) -> Option<&'static str> {
     Some(match cap {
+        CAP_INSTALL_APPS => "INSTALL APPS",
         CAP_NET => "USE THE INTERNET",
         CAP_MIC => "USE THE MICROPHONE",
         CAP_CAMERA => "USE THE CAMERA",

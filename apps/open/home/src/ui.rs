@@ -72,6 +72,8 @@ pub enum WifiStatus {
 #[derive(Clone, Default, PartialEq)]
 pub struct Shield {
     pub known: bool,
+    /// The link to the Mac is on (Settings › Phone Link; off by default).
+    pub on: bool,
     pub linked: bool,
     pub warnings: u32,
 }
@@ -148,7 +150,7 @@ pub fn apps(listing: &str) -> Vec<App> {
         let Some((name, title)) = line.split_once('\t') else { continue };
         let name = name.trim();
         let title = title.trim();
-        if name.is_empty() || name == "home" || name == "bitchat" || name == "agent" || !seen.insert(name.to_string()) {
+        if name.is_empty() || name == "home" || name == "bitchat" || !seen.insert(name.to_string()) {
             continue;
         }
         found.push(App { name: name.to_string(), title: title.to_string() });
@@ -178,6 +180,7 @@ fn display_label(a: &App) -> &str {
         "orbit" => "Orbit",
         "stack" => "Stack",
         "violet-repos" => "App Store",
+        "agent" => "Agent",
         "obskura" => "Camera",
         "buzz" => "Chat",
         "settings" => "Settings",
@@ -213,9 +216,10 @@ fn rank_in_category(name: &str) -> usize {
         "skybreak" => 4,
         "violetcity" => 5,
         "violet-repos" => 0,
-        "obskura" => 1,
-        "buzz" => 2,
-        "settings" => 3,
+        "agent" => 1,
+        "obskura" => 2,
+        "buzz" => 3,
+        "settings" => 4,
         _ => 10,
     }
 }
@@ -429,6 +433,16 @@ fn draw_vector_icon(c: &mut Canvas, f: &Fonts, name: &str, title: &str, r: Rect)
             c.round_rect(Rect::new(x - 30, b - 1, x + 30, b + 13), 4.0, COBALT);
             c.round_rect(Rect::new(x - 24, b - 18, x + 24, b - 4), 4.0, AMBER);
             c.round_rect(Rect::new(x - 14, b - 35, x + 22, b - 21), 4.0, VERMILION);
+        }
+        // Agent (Rose) — Swiss obsidian halo + cobalt 4-point spark
+        "agent" => {
+            c.circle(cx, cy, 34.0, HERO_DARK);
+            // Crisp 4-point spark star in white + cobalt core
+            c.triangle([[cx, cy - 22.0], [cx - 7.0, cy], [cx + 7.0, cy]], CARD_WHITE);
+            c.triangle([[cx, cy + 22.0], [cx - 7.0, cy], [cx + 7.0, cy]], CARD_WHITE);
+            c.triangle([[cx - 22.0, cy], [cx, cy - 7.0], [cx, cy + 7.0]], CARD_WHITE);
+            c.triangle([[cx + 22.0, cy], [cx, cy - 7.0], [cx, cy + 7.0]], CARD_WHITE);
+            c.circle(cx, cy, 6.5, COBALT);
         }
         // App Store — clean 3-bar geometric cobalt A
         "violet-repos" => {
@@ -679,6 +693,8 @@ fn draw_inner(c: &mut Canvas, f: &Fonts, _art: &Art, s: &State) {
         (DANGER, format!("Shield · {} alert{}", s.shield.warnings, if s.shield.warnings == 1 { "" } else { "s" }))
     } else if s.shield.linked {
         (GOOD, "Shield · Linked".to_string())
+    } else if s.shield.known && !s.shield.on {
+        (DIM, "Shield · Off".to_string())
     } else {
         (DIM, "Shield · Waiting".to_string())
     };
