@@ -554,6 +554,10 @@ static void private_page(struct process *p, unsigned va,
 // SERVICE_STACK_TOP, clear of the private RAM at 0x02800000), so their
 // packages may use the whole SERVICE_WINDOW.
 enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 32 };
+// Storage's cipher scratch (services/storage/crypt/mod.rs SCRATCH, its
+// DATA_BATCH): zeroed private RAM outside its package, which as .bss would
+// count against the handset catalog's window.
+enum { STORAGE_SCRATCH = 0x02800000, STORAGE_SCRATCH_PAGES = 4 };
 enum { RADIO_STACK_TOP = 0x02600000, RADIO_STACK_PAGES = 8 };
 enum { SERVICE_STACK_TOP = 0x02a00000 };
 static unsigned stack_top(unsigned id) {
@@ -651,6 +655,8 @@ static void prepare_process(unsigned id) {
   if (id == STORAGE) {
     for (unsigned i = 1; i <= STORAGE_STACK_PAGES; i++)
       private_page(p, STORAGE_STACK_TOP - i * PAGE, 0, 0, false);
+    for (unsigned i = 0; i < STORAGE_SCRATCH_PAGES; i++)
+      private_page(p, STORAGE_SCRATCH + i * PAGE, 0, 0, false);
   } else if (id == RADIO) {
     for (unsigned i = 1; i <= RADIO_STACK_PAGES; i++)
       private_page(p, RADIO_STACK_TOP - i * PAGE, 0, 0, false);
