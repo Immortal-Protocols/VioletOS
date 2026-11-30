@@ -23,7 +23,28 @@ fn phy(reg: usize, clear: u32, set: u32) {
     }
 }
 const DEVICE: [u8; 18] = [18, 1, 0, 2, 0, 0, 0, 64, 9, 0x12, 1, 0, 0, 1, 0, 1, 0, 1];
-const CONFIG: [u8; 18] = [9, 2, 18, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, 0xff, 0, 0, 0];
+const QUALIFIER: [u8; 10] = [10, 6, 0, 2, 0, 0, 0, 64, 1, 0];
+// Interface 0 with 1 Bulk OUT endpoint (EP1 OUT, 0x01): 512 B in High-Speed, 64 B in Full-Speed.
+const CONFIG_HS: [u8; 25] = [
+    9, 2, 25, 0, 1, 1, 0, 0x80, 50,
+    9, 4, 0, 0, 1, 0xff, 0, 0, 0,
+    7, 5, 0x01, 0x02, 0x00, 0x02, 0x00,
+];
+const CONFIG_FS: [u8; 25] = [
+    9, 2, 25, 0, 1, 1, 0, 0x80, 50,
+    9, 4, 0, 0, 1, 0xff, 0, 0, 0,
+    7, 5, 0x01, 0x02, 64, 0, 0x00,
+];
+fn setup_bulk_ep1() {
+    let hs = byte(1) & 0x10 != 0;
+    put(0x0e, 1); // INDEX = 1
+    put_half(0x14, if hs { 512 } else { 64 }); // RXMAXP
+    put(0x63, if hs { 0x16 } else { 0x03 });   // RXFIFOSZ: 512B double-buffered (HS) or 64B (FS)
+    put_half(0x66, 8);                         // RXFIFOADD: offset 64 bytes (after EP0 FIFO)
+    put_half(0x16, 0x0090);                    // RXCSR: CLRDATATOG | FLUSHFIFO
+    put_half(0x16, 0x0010);                    // FLUSHFIFO again for double-buffered FIFO
+    put(0x0e, 0); // INDEX = 0
+}
 fn snapshot() -> [u8; 32] {
     let radio = 0x09200000 as *const u32;
     let power = 0x09201000 as *const u32;
@@ -175,13 +196,15 @@ pub fn run() -> ! {
     put(0x0e, 0);
     put(0, 0);
     put_half(6, 1);
+    put_half(8, 2); // INTRRXE: enable EP1 RX interrupt status
     put(0x0b, 4);
     put(0x60, byte(0x60) | 1);
-    put(1, 0x40);
+    put(1, 0x60); // SOFTCONN | HSENAB (USB 2.0 High-Speed 480 Mbps)
     progress(4,u32::from(byte(0x60)));
     let mut pending_out: Option<(u32,u32,usize)>=None;
     // A multi-packet install write: window offset, bytes expected, bytes so far.
     let mut install_out: Option<(usize,usize,usize)>=None;
+    let mut bulk_at: usize = 0;
     let mut busy = 0u32;
     let mut address = None;
     let mut configuration = 0;
@@ -195,11 +218,47 @@ pub fn run() -> ! {
             progress(5,u32::from(byte(0x60)));
             pending_out=None;
             install_out=None;
+            bulk_at = 0;
             address = None;
             configuration = 0;
             action_after_status = None;
             put(0, 0);
             put(0x0e, 0);
+        }
+        // Drain High-Speed Bulk OUT packets on EP1 straight into the 64 KiB install window.
+        if configuration == 1 {
+            let rx_irq = half(4) & 2;
+            if rx_irq != 0 {
+                put_half(4, rx_irq);
+            }
+            put(0x0e, 1);
+            let mut drained = false;
+            while half(0x16) & 1 != 0 {
+                drained = true;
+                let n = usize::from(half(0x18));
+                if bulk_at + n <= 65536 {
+                    let dst = 0x09211000 + bulk_at;
+                    let words = n / 4;
+                    for w in 0..words {
+                        let v = unsafe { ((USB + 0x24) as *const u32).read_volatile() };
+                        unsafe { ((dst + w * 4) as *mut u32).write_volatile(v) };
+                    }
+                    for i in (words * 4)..n {
+                        let b = byte(0x24);
+                        unsafe { ((dst + i) as *mut u8).write_volatile(b) };
+                    }
+                    bulk_at += n;
+                } else {
+                    for _ in 0..n {
+                        let _ = byte(0x24);
+                    }
+                }
+                put_half(0x16, 0); // clear RXPKTRDY
+            }
+            put(0x0e, 0);
+            if drained {
+                busy = 200_000;
+            }
         }
         let tx = half(2) & 1;
         if tx != 0 {
@@ -343,7 +402,8 @@ pub fn run() -> ! {
         let len = u16::from_le_bytes([s[6], s[7]]);
         match (s[0], s[1], val, index) {
             (0x80, 6, 0x100, 0) => send(&DEVICE, len),
-            (0x80, 6, 0x200, 0) => send(&CONFIG, len),
+            (0x80, 6, 0x200, 0) => send(if byte(1) & 0x10 != 0 { &CONFIG_HS } else { &CONFIG_FS }, len),
+            (0x80, 6, 0x600, 0) => send(&QUALIFIER, len),
             (0x80, 6, 0x300, 0) => send(&[4, 3, 9, 4], len),
             (0x80, 6, 0x301, 0x409 | 0) => {
                 let mut desc = [0u8; 42];
@@ -361,7 +421,16 @@ pub fn run() -> ! {
             }
             (0, 9, c, 0) if c <= 1 && len == 0 => {
                 configuration = c as u8;
+                bulk_at = 0;
+                if configuration == 1 {
+                    setup_bulk_ep1();
+                }
                 progress(7,u32::from(byte(0x60)));
+                put_half(CSR, 0x48);
+            }
+            // Reset the Bulk OUT install window offset to 0 before streaming a 64 KiB block.
+            (0x40, 0x4b, 0, 0) if configuration == 1 && len == 0 => {
+                bulk_at = 0;
                 put_half(CSR, 0x48);
             }
             (0x80, 8, 0, 0) => send(&[configuration], len),

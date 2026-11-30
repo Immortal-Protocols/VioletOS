@@ -316,13 +316,39 @@ int main(int argc,char **argv) {
             size_t size=fread(file,1,sizeof file,stdin);
             rc=fl<1||fl>=(int)sizeof full||(!is_data && fl>31)||!size||size==sizeof file;
             if (rc) fputs("open-push=NAME | data-push=RELPATH < FILE (under 64 MiB)\n",stderr);
+            // Detect High-Speed Bulk OUT endpoint (EP1 OUT = 0x01) if supported by the handset.
+            int use_bulk = 0;
+            struct libusb_config_descriptor *cfg = NULL;
+            if (!rc && libusb_get_active_config_descriptor(libusb_get_device(chosen), &cfg) == 0) {
+                if (cfg->bNumInterfaces > 0 && cfg->interface[0].num_altsetting > 0) {
+                    const struct libusb_interface_descriptor *id = &cfg->interface[0].altsetting[0];
+                    for (int e = 0; e < id->bNumEndpoints; e++) {
+                        if (id->endpoint[e].bEndpointAddress == 0x01 && (id->endpoint[e].bmAttributes & 3) == 2) {
+                            if (libusb_claim_interface(chosen, 0) == 0) use_bulk = 1;
+                            break;
+                        }
+                    }
+                }
+                libusb_free_config_descriptor(cfg);
+            }
             // Blocks of up to 64 KiB, then an empty block at the end, which
             // swaps the staged copy into place (or syncs /data to eMMC).
             for (size_t at=0; !rc; at+=65536) {
                 size_t block=at>=size?0:size-at<65536?size-at:65536;
-                for (size_t pos=0; !rc && pos<block; pos+=4096) {
-                    uint16_t count=block-pos<4096?(uint16_t)(block-pos):4096;
-                    rc=transfer(chosen,0x40,0x4a,(uint32_t)pos,file+at+pos,count);
+                if (block && use_bulk) {
+                    if (libusb_control_transfer(chosen, 0x40, 0x4b, 0, 0, NULL, 0, 3000) < 0) { rc = 1; break; }
+                    int xfer = 0;
+                    int r = libusb_bulk_transfer(chosen, 0x01, file + at, (int)block, &xfer, 5000);
+                    if (r != 0 || xfer != (int)block) {
+                        fprintf(stderr, "\nbulk transfer failed (%d, %d of %zu)\n", r, xfer, block);
+                        rc = 1;
+                        break;
+                    }
+                } else {
+                    for (size_t pos=0; !rc && pos<block; pos+=4096) {
+                        uint16_t count=block-pos<4096?(uint16_t)(block-pos):4096;
+                        rc=transfer(chosen,0x40,0x4a,(uint32_t)pos,file+at+pos,count);
+                    }
                 }
                 unsigned char commit[208]={0}, state[12];
                 uint32_t fields[2]={(uint32_t)(block?at:size),(uint32_t)block};
@@ -337,11 +363,12 @@ int main(int argc,char **argv) {
                         break;
                     }
                     if (tries>5000) { fputs("The Open Runtime did not take the block\n",stderr); rc=1; }
-                    usleep(2000);
+                    usleep(use_bulk ? 300 : 2000);
                 }
                 if (!block) break;
                 fprintf(stderr,"\r%zu of %zu KiB",(at+block)>>10,size>>10);
             }
+            if (use_bulk) libusb_release_interface(chosen, 0);
             if (!rc) {
                 if (is_data) printf("\nSaved /%s (%zu bytes) to /data.\n",full,size);
                 else printf("\nInstalled /apps/%s (%zu bytes) until the next restart.\n",full,size);
