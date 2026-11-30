@@ -302,3 +302,41 @@ Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
 the Open Runtime log. The host’s `touch` command injects input and masks the
 physical panel for the rest of that boot.
+
+### Installed-boot USB diagnostics
+
+The USB worker starts after the supervisor maps the reset trace and records
+its phase before each controller step. On a subsequent VioletOS boot, the
+`prev_usb_*` fields describe the preceding run if the bootloader preserved
+the RAM console across reset.
+
+| `usb_phase` | Last step reached |
+| --- | --- |
+| 0 | USB worker had yet to start |
+| 1 | Waited for DWC3 to halt |
+| 2 | Requested a device core reset |
+| 3 | Configured control endpoints and armed the setup transfer |
+| 4 | Started the controller |
+
+`usb_reset`, `usb_connect` and `usb_setup` count USB bus resets,
+connection-complete events and setup packets. `usb_cmd_error` saves the first
+failed endpoint command. Bits 31–24 contain the endpoint, bits 19–16 contain
+the command, and bits 15–12 and 10 contain the DWC3 status and busy flag.
+The trace holds only numeric boot state.
+
+If the installed image shows Home while the Mac sees no USB device, note
+whether a finger tap opens Settings. After a warm return to bootloader
+Fastboot, temporarily boot the same build and sample `fogona-host status` for
+`prev_usb_*`, `prev_wire` and `prev_ticks`. A missing previous trace means
+the RAM record was unavailable on this boot. In bootloader Fastboot, use
+`getvar current-slot`, `getvar slot-successful:b` and
+`getvar slot-retry-count:b` to check slot selection, success and retries.
+
+In the November 29 trial, Fastboot reported slot B active with six retries
+left and `slot-successful:b: no` after the installed image had displayed
+VioletOS. A temporary boot of the new WLAN image from that state reached
+Home and enumerated over USB. Settings scanned and joined the saved Wi-Fi
+network. USB reported one bus reset, one connection and setup traffic
+with zero endpoint errors, and remained responsive after DHCP. The host
+sent a reboot-to-bootloader request, then lost USB without seeing Fastboot
+again. Retention of the new counters across that reset remains unverified.
