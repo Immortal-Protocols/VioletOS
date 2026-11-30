@@ -288,8 +288,11 @@ pub fn run() -> ! {
                 unsafe { wpa::close() };
                 unsafe { RELAY_AP = None };
                 bt::power_off();
-                let stopped = unsafe { (*dev).shutdown() }
-                    && Message::new(EXECUTE, 0x4054, 0).call(7).value == 1;
+                let _dev_off = unsafe { (*dev).shutdown() };
+                // Always power down the connectivity domain via 0x4054 even if graceful
+                // WMT shutdown timed out, otherwise conn_saved stays powered and the next
+                // scan/join permanently fails with memory_policy 0x30 (probe_status 15).
+                let stopped = Message::new(EXECUTE, 0x4054, 0).call(7).value == 1;
                 connected = 0;
                 active.set(false);
                 probed = false;
