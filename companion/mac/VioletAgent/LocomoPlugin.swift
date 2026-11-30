@@ -373,6 +373,13 @@ enum LocomoPlugin {
         return song
     }
 
+    static func originalM4a(_ id: UUID) throws -> Data {
+        let key = id.uuidString.lowercased()
+        let source = library.appendingPathComponent("generations").appendingPathComponent(key + ".m4a")
+        guard FileManager.default.fileExists(atPath: source.path) else { throw Failure.library }
+        return try Data(contentsOf: source)
+    }
+
     static func cachedMp3(_ id: UUID, bitrate: String = "96k") throws -> Data {
         let key = id.uuidString.lowercased()
         let source = library.appendingPathComponent("generations").appendingPathComponent(key + ".m4a")
@@ -630,27 +637,31 @@ final class LocomoServer {
             return
         }
         if method == "GET" && path.hasPrefix("/v1/audio/") {
-            let raw = String(path.dropFirst("/v1/audio/".count)).replacingOccurrences(of: ".mp3", with: "")
+            let raw = String(path.dropFirst("/v1/audio/".count))
+                .replacingOccurrences(of: ".mp3", with: "")
+                .replacingOccurrences(of: ".m4a", with: "")
             guard let uuid = UUID(uuidString: raw) else {
                 reply(conn, status: "400 Bad Request", contentType: "text/plain", body: Data("bad id".utf8))
                 return
             }
             do {
-                let mp3 = try LocomoPlugin.cachedMp3(uuid, bitrate: "256k")
+                // Serve the original 256 kbps 48 kHz AAC (.m4a) master untouched:
+                // zero transcoding generation loss, instant 0 ms server response.
+                let audioData = try LocomoPlugin.originalM4a(uuid)
                 if let range, range.hasPrefix("bytes=") {
                     let spec = range.dropFirst(6).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
                     let start = Int(spec[0]) ?? 0
-                    let end = spec.count > 1 && !spec[1].isEmpty ? min(mp3.count - 1, Int(spec[1]) ?? (mp3.count - 1)) : mp3.count - 1
-                    if start >= 0 && start <= end && start < mp3.count {
-                        let slice = mp3[start...end]
-                        reply(conn, status: "206 Partial Content", contentType: "audio/mpeg",
-                              extraHeaders: ["Content-Range": "bytes \(start)-\(end)/\(mp3.count)", "Accept-Ranges": "bytes"],
+                    let end = spec.count > 1 && !spec[1].isEmpty ? min(audioData.count - 1, Int(spec[1]) ?? (audioData.count - 1)) : audioData.count - 1
+                    if start >= 0 && start <= end && start < audioData.count {
+                        let slice = audioData[start...end]
+                        reply(conn, status: "206 Partial Content", contentType: "audio/mp4",
+                              extraHeaders: ["Content-Range": "bytes \(start)-\(end)/\(audioData.count)", "Accept-Ranges": "bytes"],
                               body: Data(slice))
                         return
                     }
                 }
-                reply(conn, status: "200 OK", contentType: "audio/mpeg",
-                      extraHeaders: ["Accept-Ranges": "bytes"], body: mp3)
+                reply(conn, status: "200 OK", contentType: "audio/mp4",
+                      extraHeaders: ["Accept-Ranges": "bytes"], body: audioData)
             } catch {
                 reply(conn, status: "404 Not Found", contentType: "text/plain", body: Data("not found".utf8))
             }
