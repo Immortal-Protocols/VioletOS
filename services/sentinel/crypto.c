@@ -11,6 +11,10 @@ void sentinel_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
   br_sha256_out(&c, out);
 }
 
+void sentinel_sha256_init(void *ctx) { br_sha256_init((br_sha256_context *)ctx); }
+void sentinel_sha256_update(void *ctx, const uint8_t *data, size_t len) { br_sha256_update((br_sha256_context *)ctx, data, len); }
+void sentinel_sha256_out(const void *ctx, uint8_t out[32]) { br_sha256_out((const br_sha256_context *)ctx, out); }
+
 // 1 when `sig` (ASN.1 DER) is a valid signature by the uncompressed P-256
 // point `key` over the SHA-256 digest `hash`.
 int sentinel_p256_verify(const uint8_t key[65], const uint8_t hash[32], const uint8_t *sig, size_t sig_len) {

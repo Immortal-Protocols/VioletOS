@@ -319,6 +319,20 @@ int main(int argc,char **argv) {
                 fl = snprintf(full, sizeof full, "bundle/%s", spec);
             }
             rc = fl < 8 || fl >= (int)sizeof full;
+            int use_bulk = 0;
+            struct libusb_config_descriptor *cfg = NULL;
+            if (!rc && libusb_get_active_config_descriptor(libusb_get_device(chosen), &cfg) == 0) {
+                if (cfg->bNumInterfaces > 0 && cfg->interface[0].num_altsetting > 0) {
+                    const struct libusb_interface_descriptor *id = &cfg->interface[0].altsetting[0];
+                    for (int e = 0; e < id->bNumEndpoints; e++) {
+                        if (id->endpoint[e].bEndpointAddress == 0x01 && (id->endpoint[e].bmAttributes & 3) == 2) {
+                            if (libusb_claim_interface(chosen, 0) == 0) use_bulk = 1;
+                            break;
+                        }
+                    }
+                }
+                libusb_free_config_descriptor(cfg);
+            }
             static unsigned char block_buf[65536];
             size_t total = 0;
             for (; !rc; ) {
@@ -333,9 +347,20 @@ int main(int argc,char **argv) {
                     rc = 1;
                     break;
                 }
-                for (size_t pos = 0; !rc && pos < block; pos += 4096) {
-                    uint16_t count = block - pos < 4096 ? (uint16_t)(block - pos) : 4096;
-                    rc = transfer(chosen, 0x40, 0x4a, (uint32_t)pos, block_buf + pos, count);
+                if (block && use_bulk) {
+                    if (libusb_control_transfer(chosen, 0x40, 0x4b, 0, 0, NULL, 0, 3000) < 0) { rc = 1; break; }
+                    int xfer = 0;
+                    int r = libusb_bulk_transfer(chosen, 0x01, block_buf, (int)block, &xfer, 5000);
+                    if (r != 0 || xfer != (int)block) {
+                        fprintf(stderr, "\nbulk transfer failed (%d, %d of %zu)\n", r, xfer, block);
+                        rc = 1;
+                        break;
+                    }
+                } else {
+                    for (size_t pos = 0; !rc && pos < block; pos += 4096) {
+                        uint16_t count = block - pos < 4096 ? (uint16_t)(block - pos) : 4096;
+                        rc = transfer(chosen, 0x40, 0x4a, (uint32_t)pos, block_buf + pos, count);
+                    }
                 }
                 unsigned char commit[208] = {0}, state[12];
                 uint32_t fields[2] = {(uint32_t)total, (uint32_t)block};
@@ -349,8 +374,8 @@ int main(int argc,char **argv) {
                         rc = word(state + 8) != 0;
                         break;
                     }
-                    if (tries > 5000) { fputs("The Open Runtime did not take the bundle block\n", stderr); rc = 1; }
-                    usleep(2000);
+                    if (tries > 2000) { fputs("The Open Runtime did not take the bundle block\n", stderr); rc = 1; break; }
+                    usleep(5000);
                 }
                 if (!block) break;
                 total += block;

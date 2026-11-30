@@ -227,7 +227,8 @@ pub fn parse_metadata(data: &[u8]) -> Result<BundleMeta, &'static str> {
     Ok(BundleMeta { header, entrypoint: String::from(entrypoint), manifest, files })
 }
 
-/// Encode a deterministic 4 KiB-aligned VBDL1 bundle (used by tests and tools).
+/// Encode a deterministic 4 KiB-aligned VBDL1 bundle (used by host tests and tools).
+#[cfg(any(test, not(target_os = "none")))]
 pub fn encode(entrypoint: &str, manifest: &str, inputs: &[(&str, u32, &[u8])]) -> Result<Vec<u8>, &'static str> {
     if !valid_rel_path(entrypoint) || inputs.is_empty() || inputs.len() > MAX_ENTRIES as usize {
         return Err("invalid bundle inputs");
@@ -298,8 +299,40 @@ pub fn encode(entrypoint: &str, manifest: &str, inputs: &[(&str, u32, &[u8])]) -
     Ok(out)
 }
 
-/// Streaming FIPS 180-4 SHA-256 hasher so large bundles on Storage can be
-/// verified in 64 KiB chunks without loading the entire bundle into RAM.
+/// Streaming SHA-256 hasher so large bundles on Storage can be verified in
+/// 64 KiB chunks without loading the entire bundle into RAM.
+/// On target (`target_os = "none"`), delegates to BearSSL's `br_sha256_*`
+/// already linked into the Open Runtime; on host tests, uses pure Rust.
+#[cfg(target_os = "none")]
+pub struct Sha256 {
+    ctx: [u64; 16], // >= sizeof(br_sha256_context) (108 bytes on AArch64)
+}
+
+#[cfg(target_os = "none")]
+extern "C" {
+    fn sentinel_sha256_init(ctx: *mut u64);
+    fn sentinel_sha256_update(ctx: *mut u64, data: *const u8, len: usize);
+    fn sentinel_sha256_out(ctx: *const u64, out: *mut u8);
+}
+
+#[cfg(target_os = "none")]
+impl Sha256 {
+    pub fn new() -> Self {
+        let mut s = Self { ctx: [0; 16] };
+        unsafe { sentinel_sha256_init(s.ctx.as_mut_ptr()) };
+        s
+    }
+    pub fn update(&mut self, data: &[u8]) {
+        unsafe { sentinel_sha256_update(self.ctx.as_mut_ptr(), data.as_ptr(), data.len()) };
+    }
+    pub fn finish(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        unsafe { sentinel_sha256_out(self.ctx.as_ptr(), out.as_mut_ptr()) };
+        out
+    }
+}
+
+#[cfg(not(target_os = "none"))]
 pub struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],
@@ -307,6 +340,7 @@ pub struct Sha256 {
     total: u64,
 }
 
+#[cfg(not(target_os = "none"))]
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -318,6 +352,7 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[cfg(not(target_os = "none"))]
 impl Sha256 {
     pub fn new() -> Self {
         Self {

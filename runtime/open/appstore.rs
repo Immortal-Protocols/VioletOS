@@ -610,6 +610,7 @@ impl Store {
 
     /// Stream-install a large VBDL1 bundle directly into the app extent in
     /// bounded chunks (never holding the entire bundle in RAM).
+    #[cfg(any(test, not(target_os = "none")))]
     pub fn install_bundle_stream<F>(
         &mut self,
         fs: &mut Fs,
