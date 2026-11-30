@@ -185,7 +185,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -242,15 +242,18 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
     os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(REPO / "system/package-manager/catalog_volume.rs")
 
     wlan = HERE / "wlan"
+    daily_audio = bool(wlan_firmware and speaker_profile)
     radio_objects = []
+    if daily_audio:
+        defines.append("-DFOGONA_DAILY_AUDIO")
     if wlan_firmware is not None:
         defines.append("-DFOGONA_WLAN_LOADER")
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))
         from build_supplicant import objects as supplicant_objects
         from build_ip import objects as ip_objects
-        for source in ("modem_smem.c", "firmware_services.c", "radio_platform.c"):
+        for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c"] + (["audio_transport.c"] if daily_audio else []):
             obj = out / (source + ".o")
-            run(common + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
+            run(common + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
                           "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
                           "-I", wlan, "-c", wlan / source, "-o", obj])
             radio_objects.append(obj)
@@ -279,7 +282,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
         REPO, out, cc, common, incs, rustc, shims,
         storage_backend=HERE / "storage.rs", target="fogona",
         touch_backend=HERE / "touch.rs", power_backend=HERE / "power.rs",
-        radio_backend=HERE / "radio.rs", radio_objects=radio_objects,
+        radio_backend=HERE / "radio.rs", radio_objects=radio_objects, audio_backend=HERE / "audio.rs" if daily_audio else None,
     )
 
     # 2. Build the Supervisor root task with built-in catalog and Fogona board wiring.
@@ -357,6 +360,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
         modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
         modem_blob = out / "modem.bin"
         modem.pack(wlan_firmware, modem_blob)
+        if audio_firmware is not None:
+            packed = out / "modem-pages.bin"
+            packed.write_bytes(modem.pack_pages(modem_blob.read_bytes()))
+            modem_blob = packed
         modem_inc = f'modem_blob: .incbin "{modem_blob}"\nmodem_blob_end:\n'
         with tarfile.open(wlan_firmware) as archive:
             for symbol, name, size, digest in (
@@ -380,6 +387,30 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
                 blob.write_bytes(content)
                 modem_inc += (f'.balign 16\n.global {symbol},{symbol}_end\n'
                               f'{symbol}: .incbin "{blob}"\n{symbol}_end:\n')
+    audio_inc = ""
+    if audio_firmware is not None:
+        modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
+        audio_blob = out / "adsp.bin"
+        modem.pack(audio_firmware, audio_blob, audio=True)
+        audio_inc = ('.balign 16\n.global audio_blob,audio_blob_end\n'
+                     f'audio_blob: .incbin "{audio_blob}"\naudio_blob_end:\n')
+    if speaker_acdb is not None:
+        if audio_firmware is None:
+            raise ValueError("--speaker-acdb requires the audio DSP trial")
+        graph = module("fogona_speaker_graph", HERE / "speaker_graph.py")
+        speaker_blob = out / "speaker-parameters.bin"
+        speaker_blob.write_bytes(graph.speaker_parameters(speaker_acdb.read_bytes()))
+        audio_inc += ('.balign 4\n.global speaker_parameters,speaker_parameters_end\n'
+                      f'speaker_parameters: .incbin "{speaker_blob}"\nspeaker_parameters_end:\n')
+    if speaker_profile is not None:
+        if speaker_acdb is None:
+            raise ValueError("--speaker-profile requires --speaker-acdb")
+        profiles = graph.music_profiles(speaker_profile.read_bytes())
+        for channel, data in enumerate(profiles):
+            path = out / f"speaker-music-{channel}.bin"
+            path.write_bytes(data)
+            audio_inc += (f'.balign 4\n.global speaker_music_{channel}\n'
+                          f'speaker_music_{channel}: .incbin "{path}"\n')
     (out / "loader-payload.S").write_text(
         '.section .payload,"a"\n'
         '.balign 16\n.global kernel_elf,kernel_elf_end\n'
@@ -393,7 +424,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
         '.balign 16\n.global touch_fw_blob,touch_fw_blob_end\n'
         f'{touch_fw_inc}'
         '.balign 16\n.global modem_blob,modem_blob_end\n'
-        f'{modem_inc}'
+        f'{modem_inc}{audio_inc}'
     )
     loader_flags = [
         cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
@@ -403,6 +434,14 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
     ]
     if wlan_firmware is not None:
         loader_flags += ["-DFOGONA_WLAN_LOADER", "-I", wlan]
+    if daily_audio:
+        loader_flags.append("-DFOGONA_DAILY_AUDIO")
+    if audio_firmware and wlan_firmware:
+        loader_flags.append("-DFOGONA_COMBINED_FIRMWARE")
+    if speaker_acdb is not None:
+        loader_flags += ["-DFOGONA_SPEAKER_GRAPH"]
+    if audio_firmware is not None:
+        loader_flags += ["-DFOGONA_AUDIO_PAYLOAD"]
     run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
     run(loader_flags + ["-c", HERE / "loader/loader.c", "-o", "loader-main.o"])
     loader_objects = ["loader-modem.o", "loader-modem-smem.o"]
@@ -414,17 +453,36 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
     else:
         run(loader_flags + ["-c", HERE / "loader/modem.c", "-o", "loader-modem.o"])
         run(loader_flags + ["-c", HERE / "loader/modem_smem.c", "-o", "loader-modem-smem.o"])
+    if audio_firmware is not None:
+        run(loader_flags + ["-DFOGONA_AUDIO_DSP", "-c", HERE / "loader/modem.c", "-o", "loader-adsp.o"])
+        loader_objects.append("loader-adsp.o")
+        if wlan_firmware is not None:
+            run(loader_flags + ["-c", HERE / "loader/modem_smem.c", "-o", "loader-audio-smem.o"])
+            loader_objects.append("loader-audio-smem.o")
+        if speaker_acdb is not None:
+            run([rustc, *(["--cfg", "daily_audio"] if daily_audio else []), *(["--cfg", "fogona_music"] if speaker_profile else []),
+                 "--target", "aarch64-unknown-none", "--edition=2021", "--crate-type=lib",
+                 "--emit=obj", "--cfg", "fogona_speaker", "-Copt-level=s", "-Cpanic=abort", "-Ctarget-feature=+strict-align,-neon",
+                 HERE / "loader/speaker.rs", "-o", "loader-speaker.o"])
+            loader_objects.append("loader-speaker.o")
     run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
     run([
         ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
-        *(["--defsym=fogona_loader_base=0x40000000"] if wlan_firmware is not None else []),
+        *(["--defsym=fogona_loader_base=0x40000000"] if wlan_firmware is not None or audio_firmware is not None else []),
         "loader-head.o", "loader-main.o", *loader_objects, "loader-payload.o", "-o", "loader.elf",
     ])
     run([objcopy, "-O", "binary", "loader.elf", "Image"])
     image_bytes = (out / "Image").read_bytes()
     if image_bytes[0x38:0x3c] != b"ARM\x64":
         sys.exit("fogona loader Image missing ARM64 magic")
+    if wlan_firmware or audio_firmware:
+        extent, = struct.unpack_from("<Q", image_bytes, 16)
+        if max(len(image_bytes), extent) > 0x44dcc000 - 0x40000000:
+            raise ValueError("loader would overlap the stock device tree")
     boot_img = out / "boot.img"
+    if image_bytes[64:104] != b"FGIMAGE1" + bytes(32):
+        raise ValueError("missing loader build stamp")
+    image_bytes = image_bytes[:72] + hashlib.sha256(image_bytes).digest() + image_bytes[104:]
     pack_boot_v4(image_bytes, boot_img)
     print(f"fogona: built {boot_img} ({len(boot_img.read_bytes()):,} bytes, timeout={timeout_sec}s)")
     return boot_img
@@ -438,8 +496,11 @@ def main():
     p.add_argument("--skip-initfs", action="store_true",
                    help="Reuse existing build/sel4/fogona/initfs.cpio if present")
     p.add_argument("--wlan-firmware", type=Path, help="Experimental PAS boot using the extracted WLAN firmware tar")
+    p.add_argument("--audio-firmware", type=Path, help="trial the signed Khaje audio DSP firmware")
+    p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
+    p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
     args = p.parse_args()
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile)
 
 
 if __name__ == "__main__":

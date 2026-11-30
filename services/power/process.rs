@@ -200,6 +200,8 @@ pub fn run() -> ! {
             continue;
         }
         let reply = match (caller,m.key,m.op) {
+            #[cfg(fogona_power)]
+            (0,0x4062,EXECUTE) if m.value == 1 => power_backend::prepare_bootloader(),
             #[cfg(moto_board)]
             (21,0x4057,EXECUTE) => power_backend::usb_supply(),
             #[cfg(moto_board)]
@@ -247,6 +249,8 @@ pub fn run() -> ! {
             // A service's own lock, under its component ID. Nothing sends
             // this yet. Radio has no endpoint here of its own (badge 7 is
             // Runtime's worker for Radio's requests), so it cannot.
+            #[cfg(daily_audio)]
+            (AUDIO_COMPONENT,AUDIO_SPEAKERS,EXECUTE) if m.value <= 1 => power_backend::speakers(m.value == 1),
             (AUDIO_COMPONENT|CAMERA_COMPONENT,POWER,EXECUTE) if m.value & !0xff == POWER_LOCK =>
                 lock(manager, &mut board, caller, m.value, now),
             _ => Message::error(DENIED),

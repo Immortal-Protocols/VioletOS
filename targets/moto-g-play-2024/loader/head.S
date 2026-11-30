@@ -12,6 +12,11 @@ _start:
     .ascii  "ARM\x64"
     .long   0
 
+    .global fogona_image_stamp
+fogona_image_stamp:
+    .ascii "FGIMAGE1"
+    .space 32
+
 entry:
     msr     daifset, #0xf
     mov     x19, x0                 // FDT

@@ -3197,8 +3197,17 @@ void root_main(seL4_BootInfo *bi) {
             if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks()))
               ota_mark_result(mark_running_slot(), ticks(), freq);
 #else
-            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks()))
+            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks())) {
+#ifdef VIOLET_FOGONA
+              unsigned result[12] = {0};
+              fg_mark_attempts++;
+              bool ok = ota_storage(0x4f54414b, 0, 0, result);
+              fg_mark_result = ok ? 1 + result[0] : 3;
+              ota_mark_result(ok, ticks(), freq);
+#else
               ota_mark_result(ota_storage(0x4f54414b, 0, 0, 0), ticks(), freq);
+#endif
+            }
 #endif
           }
           seL4_Yield();

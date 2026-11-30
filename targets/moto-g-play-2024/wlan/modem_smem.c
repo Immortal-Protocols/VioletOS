@@ -1848,6 +1848,10 @@ static void fg_sample_modem(volatile struct FgWlanHandoff *status)
 
 void fg_driver_poll(void)
 {
+#ifdef FOGONA_DAILY_AUDIO
+    extern void fg_audio_poll(void);
+    fg_audio_poll();
+#endif
     if (!discovery.running) return;
     /* One service step processes at most one modem control frame and one
      * completion per receive pipe. Keep the caller responsive while polling. */

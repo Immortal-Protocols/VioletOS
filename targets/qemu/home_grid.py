@@ -27,9 +27,9 @@ def titled(cpio):
 
 def apps(cpio):
     """Home's apps in its order (ui.rs `apps`): the built-in ones present, then
-    the others; Home itself and the old built-in Music are not shown."""
+    the others; Home hides its own icon and prefers Locomo when both music apps are installed."""
     listed = titled(cpio)
-    others = [n for n in listed if n not in BUILT_IN and n not in ("home", "music")]
+    others = [n for n in listed if n not in BUILT_IN and n != "home" and not (n == "music" and "locomo" in listed)]
     return ([n for n in BUILT_IN if n in listed] + others)[:MAX_APPS]
 
 

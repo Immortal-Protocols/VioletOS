@@ -466,7 +466,7 @@ pub fn run() -> ! {
     let input = board::inputs();
     let mut audio = Audio {
         caps,
-        level: 8,
+        level: board::INITIAL_VOLUME,
         headphones: input.headphones,
         jack_raw: input.headphones,
         jack_since: 0,
