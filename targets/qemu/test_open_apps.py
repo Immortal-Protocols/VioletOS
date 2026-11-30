@@ -1,10 +1,13 @@
 """Home, Settings and Music in QEMU, driven by touch.
 
-First boot: Home comes up by itself; its Settings icon opens Settings, where
-Date & Time picks Tokyo (a shared setting kept in /data), the Wi-Fi page scans
-the virtual networks, and Agent Apps opens. Back on Home, Music opens and
-starts (when the image has it). Second boot on the same disk: Settings starts
-with Tokyo still chosen.
+First boot, with the fixture's watchdog armed: Home comes up by itself; its
+Settings icon opens Settings, where Date & Time picks Tokyo (a shared setting
+kept in /data), the Wi-Fi page scans the virtual networks, and Agent Apps
+opens. Back on Home, Music opens and starts (when the image has it). Then the
+watchdog was kept fed and Touch met no controller faults (what
+test_guest.py --spi normal --watchdog-enabled checks; make test-ci runs only
+this test, so CI boots once fewer). Second boot on the same disk: Settings
+starts with Tokyo still chosen.
 
 `--arch aarch64` runs the same two boots on the AArch64 build of the system
 (targets/qemu64/stack.py, `make qemu-image`).
@@ -26,6 +29,8 @@ SCRIPT = r'''#!/usr/bin/env python3
 import json, mmap, os, struct, sys, time
 ram = open(sys.argv[1], "r+b")
 log = mmap.mmap(ram.fileno(), 0x10000, offset=0x49220000 - 0x40000000)
+# The touch fixture's and the watchdog's counters (targets/qemu/fixture.c).
+fixture = mmap.mmap(ram.fileno(), 0x1000, offset=0x49000000 - 0x40000000)
 ICONS = json.loads(os.environ["OPEN_ICONS"])
 STAGE = os.environ["OPEN_STAGE"]
 
@@ -100,6 +105,15 @@ if "music" in ICONS:
     until("Music starts", lambda: "music: Locomo Music starting" in everything(), 60)
     print("music: started from Home", file=sys.stderr)
 time.sleep(2)  # the runtime writes /data back on its next pass
+# The checks test_guest.py --spi normal --watchdog-enabled makes, on this boot:
+# the watchdog was armed and kept fed, and Touch met no controller faults.
+mode, _, reload, _, scenario, injections, resets, reads, invalid, _ = struct.unpack_from("<10I", fixture, 0)
+if (mode, reload) != (1, 0x1971):
+    fail(f"watchdog register fixture: mode {mode}, reload {reload:#x}")
+if (scenario, injections, resets, reads, invalid) != (0, 0, 0, 0, 0):
+    fail(f"touch fixture: scenario {scenario}, {injections} faults, {resets} controller recoveries, "
+         f"{reads} SRAM reads, {invalid} register violations")
+print("touch: 0 faults; watchdog register fixture verified (enabled)", file=sys.stderr)
 '''
 
 
@@ -131,7 +145,8 @@ with TemporaryDirectory() as tmp:
     os.environ["OPEN_ICONS"] = json.dumps(icons)
     for stage in ("first", "second"):
         os.environ["OPEN_STAGE"] = stage
-        status = run.main(str(viewer))
+        # The watchdog armed, as test_guest.py --watchdog-enabled boots it.
+        status = run.main(str(viewer), watchdog=True)
         if status != 0:
             raise SystemExit(f"open apps test failed in the {stage} boot (viewer status {status})")
     print(("AArch64: " if ARCH == "aarch64" else "") + "Open apps verified: Home, Settings (a setting kept across a restart, Wi-Fi, Agent Apps)" + (", Music" if "music" in icons else ""))

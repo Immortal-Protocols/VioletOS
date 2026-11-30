@@ -338,8 +338,9 @@ test-local:
 # the watchdog, Home answering a tap), then Home, Settings and Music across
 # two boots (a setting kept in /data across the restart).
 .PHONY: test-ci
+# One QEMU test: its first boot also makes test_guest.py --spi normal
+# --watchdog-enabled's checks (Home answers a tap, the watchdog, Touch's faults).
 test-ci: qemu-image
-	$(PYTHON) targets/qemu/test_guest.py --spi normal --watchdog-enabled
 	OPEN_FORCE_OFFLINE=1 $(PYTHON) targets/qemu/test_open_apps.py
 
 .PHONY: test-moto-diagnostics

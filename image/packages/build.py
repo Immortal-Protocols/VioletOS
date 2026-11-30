@@ -240,7 +240,13 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     # Package manager is always loaded from the factory recovery image.
     manifest.append({"id": 9, "name": "package_manager"})
     scripts["package_manager"] = repo / "system/package-manager/process.rs"
-    for item in manifest:
+    # The components' rustc runs are independent: they run in parallel, the
+    # Open Runtime (the longest, fat LTO) first, and each package is linked
+    # and signed below in turn once its library is built (CI has three cores).
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(os.cpu_count() or 1)
+    compiles = []
+    for item in sorted(manifest, key=lambda item: item["name"] != "open"):
         name = item["name"]
         if only and name != only:
             continue
@@ -305,7 +311,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             + "}\n"
         )
         lib = dest / (name + ".a")
-        run(
+        compiles.append((item, lib, pool.submit(run,
             [
                 rustc,
                 "--edition=2021",
@@ -392,7 +398,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "-o",
                 lib,
             ]
-        )
+        )))
+    for item, lib, compiled in compiles:
+        name = item["name"]
+        compiled.result()
         tls_objects = []
         if name == "open":
             shim = dest / "open-sel4.o"
@@ -508,6 +517,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         # Every package carries a publisher signature over its header, image and
         # security version (sign.py); the supervisor runs nothing without one.
         (dest / (name + ".vpk")).write_bytes(package_signer.sign(header + image, int(test_versions.get(name, item.get("version", 1)))))
+    pool.shutdown()
     if only:
         return
     from package_format import HANDSET_LIMIT, catalog_limit, pack
