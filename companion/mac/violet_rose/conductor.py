@@ -11,7 +11,9 @@ journal, transcripts. This subclass only:
 - withholds tools whose far end is Rose Agent on Android (its launcher
   customization, its app builder, its workspace page, its clipboard), and the
   phone-control tools until the phone answers screenshots and taps;
-- adds a few lines of policy about VioletOS.
+- adds a few lines of policy about VioletOS;
+- with ``local`` set (local_chat.LocalChat), lets a local model answer the
+  turns that are only conversation, and hands the rest to Codex.
 
 Violet Agent answers the app tools over the frame link (host.py, Bridge).
 """
@@ -21,6 +23,7 @@ import time
 
 from rose import builder_voice, composer, customization
 from rose.codex_conductor import CodexConductor, PhoneTaskError, TaskAnnouncement, tool
+from rose.transcripts import redact
 
 def _named(tool_name, description):
     """A tool whose one field is called name (rose's tool() takes name for itself)."""
@@ -59,6 +62,73 @@ class VioletConductor(CodexConductor):
 
     bridge = None
     phone_control = False
+    local = None  # local_chat.LocalChat: conversation turns answered on this Mac
+
+    @property
+    def _codex_turns(self):
+        """Reply id -> the user's words, for the turns Codex answers (the local model records them)."""
+        if '_codex_turns_' not in self.__dict__:
+            self.__dict__['_codex_turns_'] = {}
+        return self.__dict__['_codex_turns_']
+
+    # ------------------------------------------------------- local chat
+    def _submit(self, s, text):
+        lc = self.local
+        if (s.task or s.workspace_task or lc is None or not lc.ready.is_set()
+                or s is not self.sessions.get('conversation')):
+            return super()._submit(s, text)
+        if s.cancelled.is_set() or self._stopped.is_set():
+            return
+        started = time.monotonic()
+        self.bus.emit('status', state='thinking')
+        said = {'utterance': None, 'text': ''}
+
+        def piece(p):
+            if said['utterance'] is None and self.speaker:
+                said['utterance'] = s.utterance = self.speaker.utterance(s.rid, started)
+            said['text'] += p
+            self.bus.emit('rose_partial', id=s.rid, text=redact(said['text']))
+            if said['utterance']:
+                said['utterance'].add(p)
+
+        try:
+            reply = lc.turn(text, piece, s.cancelled.is_set)
+        except Exception as exc:  # the local model failed: Codex answers instead
+            self.bus.emit('warning', message=f'local chat failed: {type(exc).__name__}')
+            reply = None
+        if reply is None:
+            with self._lock:
+                self._codex_turns[s.rid] = text
+            return super()._submit(s, text)
+        self.log(s, 'assistant_message', text=reply, phase='local',
+                 first_ms=round((time.monotonic() - started) * 1000))
+        u = said['utterance']
+        if u is None:  # nothing to say ("..." or an empty reply)
+            self.bus.emit('rose_turn', id=s.rid, text='', interrupted=s.cancelled.is_set())
+            self.bus.emit('status', state='listening')
+            return
+        u.finish()
+        self._background(self._heard_local, u, s.rid, s.conversation, s.thread, s.turn, text)
+
+    def _heard_local(self, utterance, rid, conversation, thread, turn, user):
+        """Her own record of what was heard, and a note so Codex knows the turn happened."""
+        super()._heard(utterance, rid, conversation, thread, turn)
+        heard = utterance.heard().strip()
+        cut = ', and the owner cut you off there' if utterance.interrupted else ''
+        note = (f'(Answered on this Mac without you, before this message: the owner said "{user}"; '
+                f'you said "{heard}"{cut}.)')
+        with self._lock:
+            self._late_notes.append((conversation, note))
+
+    def _heard(self, utterance, rid, conversation, thread, turn):
+        super()._heard(utterance, rid, conversation, thread, turn)
+        if self.local is None:
+            return
+        with self._lock:
+            user = self._codex_turns.pop(rid, None)
+        # An announcement has no user turn: the local model still hears what she told the owner.
+        self.local.record(user if user is not None else '(no message: you told them a task finished)',
+                          utterance.heard())
 
     def _conversation_tools(self):
         hidden = ANDROID_ONLY | (set() if self.phone_control else PHONE_CONTROL)

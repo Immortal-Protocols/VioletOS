@@ -106,6 +106,8 @@ def main() -> int:
     ap.add_argument("--name", help="the agent's name, for a new profile")
     ap.add_argument("--voice", help="the agent's voice, for a new profile")
     ap.add_argument("--no-phone-control", action="store_true", help="withhold phone_task and look_at_screen")
+    ap.add_argument("--no-local-chat", action="store_true",
+                    help="every turn to Codex (else a local model answers the turns that are only conversation)")
     a = ap.parse_args()
     profile = a.profile.expanduser()
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -164,6 +166,15 @@ def main() -> int:
             # The VioletOS phone, in place of Rose's fake one (phone.py).
             self.phone = phone
             phone.listeners.append(self._on_phone)
+
+        def _start_conductor(self):
+            super()._start_conductor()
+            if not a.no_local_chat and os.environ.get("VIOLET_ROSE_LOCAL_CHAT", "1") != "0":
+                from violet_rose.local_chat import LocalChat
+                conductor = self.conductor
+                conductor.local = LocalChat(self.runtime, name=lambda: conductor.identity.name,
+                                            log=lambda line: print(line, flush=True))
+                conductor.local.start()
 
         def _make_transport(self):
             transport.on_mic = self.mic.mic
