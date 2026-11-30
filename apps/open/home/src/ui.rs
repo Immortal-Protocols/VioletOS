@@ -175,6 +175,8 @@ fn display_label(a: &App) -> &str {
         "afterglow" => "TV",
         "hypernova" => "Hypernova",
         "moonlander" => "Moon Lander",
+        "orbit" => "Orbit",
+        "stack" => "Stack",
         "violet-repos" => "App Store",
         "obskura" => "Camera",
         "buzz" => "Chat",
@@ -195,7 +197,7 @@ enum Category {
 fn category_of(name: &str) -> Category {
     match name {
         "locomo" | "music" | "afterglow" => Category::Entertainment,
-        "hypernova" | "moonlander" | "skybreak" | "violetcity" => Category::Games,
+        "hypernova" | "moonlander" | "orbit" | "stack" | "skybreak" | "violetcity" => Category::Games,
         _ => Category::Apps,
     }
 }
@@ -206,8 +208,10 @@ fn rank_in_category(name: &str) -> usize {
         "afterglow" => 1,
         "hypernova" => 0,
         "moonlander" => 1,
-        "skybreak" => 2,
-        "violetcity" => 3,
+        "orbit" => 2,
+        "stack" => 3,
+        "skybreak" => 4,
+        "violetcity" => 5,
         "violet-repos" => 0,
         "obskura" => 1,
         "buzz" => 2,
@@ -408,6 +412,23 @@ fn draw_vector_icon(c: &mut Canvas, f: &Fonts, name: &str, title: &str, r: Rect)
             c.line(cx + 21.0, cy + 30.0, cx + 35.0, cy + 30.0, 5.5, HERO_DARK);
             // Vermilion thrust dot
             c.circle(cx, cy + 24.0, 6.5, VERMILION);
+        }
+        // Orbit — cobalt planet + concentric orbital ring + vermilion comet
+        "orbit" => {
+            c.arc(cx, cy, 34.0, 4.5, 0.35, 2.0 * PI - 0.55, HERO_DARK);
+            c.circle(cx, cy, 18.0, COBALT);
+            c.circle(cx - 5.0, cy - 5.0, 6.0, mix(COBALT, CARD_WHITE, 0.45));
+            // Orbiting comet dot on upper-right of ring
+            c.circle(cx + 26.0, cy - 22.0, 8.0, VERMILION);
+        }
+        // Stack — 4 crisp Swiss architectural slabs rising in color
+        "stack" => {
+            let b = cy as i32;
+            let x = cx as i32;
+            c.round_rect(Rect::new(x - 36, b + 16, x + 36, b + 30), 4.0, HERO_DARK);
+            c.round_rect(Rect::new(x - 30, b - 1, x + 30, b + 13), 4.0, COBALT);
+            c.round_rect(Rect::new(x - 24, b - 18, x + 24, b - 4), 4.0, AMBER);
+            c.round_rect(Rect::new(x - 14, b - 35, x + 22, b - 21), 4.0, VERMILION);
         }
         // App Store — clean 3-bar geometric cobalt A
         "violet-repos" => {
