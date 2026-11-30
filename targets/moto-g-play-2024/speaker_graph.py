@@ -26,7 +26,7 @@ def apm_command(opcode, parameters, token):
                  opcode, 0, 0, 0, len(parameters)) + parameters
 
 
-def speaker_parameters(database):
+def graph_properties(database, target):
     if hashlib.sha256(database).hexdigest() != FACTORY_SHA256:
         raise ValueError("expected the XT2413-2 RETUS bengal_idp IDP_acdb_cal.acdb")
     chunks = {}
@@ -43,7 +43,7 @@ def speaker_parameters(database):
         for _ in range(rows):
             *vector, offset = struct.unpack_from("<" + "I" * (count + 1), keys, pos)
             pos += 4 * (count + 1)
-            if set(vector) != KEY_VALUES.keys():
+            if set(vector) != target.keys():
                 continue
             dimension, entries = struct.unpack_from("<II", lookup, offset)
             if dimension != count:
@@ -51,21 +51,20 @@ def speaker_parameters(database):
             for row in range(entries):
                 *values, _, props = struct.unpack_from("<" + "I" * (count + 2), lookup,
                                                              offset + 8 + 4 * (count + 2) * row)
-                if values == [KEY_VALUES[k] for k in vector]:
-                    return speaker_commands(pool, props)
-    raise ValueError("speaker device graph missing")
+                if values == [target[k] for k in vector]:
+                    return pool, props
+    raise ValueError(f"device graph missing for {target}")
 
 
-def speaker_commands(pool, props):
+def open_graphs(pool, props, selected):
     total, graphs = struct.unpack_from("<2I", pool, props)
     pos = props + 8
     params = bytearray()
-    output = 0xb0000002
     commands = []
     subgraphs = []
     for _ in range(graphs):
         sg, size, driver = struct.unpack_from("<3I", pool, pos)
-        if sg not in (output, 0xb0000001):
+        if sg not in selected:
             pos += 8 + size
             continue
         subgraphs.append(sg)
@@ -87,6 +86,14 @@ def speaker_commands(pool, props):
     if pos != props + 4 + total:
         raise ValueError("speaker graph length mismatch")
 
+    if set(subgraphs) != set(selected):
+        raise ValueError("incomplete device graph")
+    return commands, subgraphs
+
+
+def speaker_parameters(database, daily_audio=False):
+    output = 0xb0000002
+    commands, subgraphs = open_graphs(*graph_properties(database, KEY_VALUES), [output, 0xb0000001])
     if subgraphs != [output, 0xb0000001]:
         raise ValueError("speaker output subgraph missing")
     # Diagnostic stream uses the standard render output and the same protected device input.
@@ -109,6 +116,38 @@ def speaker_commands(pool, props):
                 (0x0400100a, words(0x10000000, 1, 0, 65536, 0, 0, 0x10, 0, 0, 0, 0)),
                 (0x0100100d, words(0)), (0x01001003, selection), (0x01001004, selection),
                  (0x01001010, release_clock), (0x01001010, core)]
+    if daily_audio:
+        clocks = [(0x30c, 19200000), (0x30d, 19200000), (0x30e, 22579200),
+                  (0x30f, 22579200), (0x307, 19200000), (0x308, 19200000)]
+        pos = next(i for i, (op, _) in enumerate(commands) if op == 0x0100100c)
+        commands[pos:pos] = [(0x0100100f, parameter(2, 0x0800102c, words(1, i, hz, 1, 0)))
+                             for i, hz in clocks]
+        hp_sg = 0xb0000014
+        hp_keys = dict(KEY_VALUES)
+        hp_keys[0xa2000000] = 0xa2000002
+        hp_open, _ = open_graphs(*graph_properties(database, hp_keys), [hp_sg])
+        pos = next(i for i, (op, _) in enumerate(commands) if op == 0x0100100c)
+        commands[pos:pos] = hp_open + [
+            (0x01001006, parameter(0x43b2, 0x08001063, words(1, 1, 3))),
+            (0x01001006, parameter(0x43b2, 0x08001017, struct.pack("<IHHI", 48000, 16, 2, 1))),
+            (0x01001000, parameter(1, 0x08001004, words(1, 0x4163, 3, 0x408b, 2))),
+            (0x01001001, parameter(1, 0x08001005, words(1, hp_sg))),
+            (0x01001002, parameter(1, 0x08001005, words(1, hp_sg)))]
+        mic_sg = 0xb0000039
+        mic_keys = {0xa3000000: 0xa3000004, 0xb1000000: 0xb1000009}
+        capture = 0xb00000ce
+        mic_open, _ = open_graphs(*graph_properties(database, mic_keys), [capture, mic_sg])
+        encode = struct.pack("<8hB", 16, 1, 16, 15, 1, 1, 0, 1, 3)
+        pos = next(i for i, (op, _) in enumerate(commands) if op == 0x0100100c)
+        commands[pos:pos] = mic_open + [
+            (0x01001006, parameter(0x43af, 0x08001063, words(1, 4, 1))),
+            (0x01001006, parameter(0x43af, 0x08001017, struct.pack("<IHHI", 16000, 16, 1, 1))),
+            (0x01001000, parameter(1, 0x08001004, words(1, 0x4167, 1, 0x4549, 2))),
+            (0x01001006, parameter(0x4545, 0x08001008, words(1, 0x09001000, len(encode)) + encode)),
+            (0x01001006, parameter(0x4547, 0x08001007, words(0, 0))),
+            (0x01001001, parameter(1, 0x08001005, words(2, mic_sg, capture)))]
+        pos = next(i for i, (op, _) in enumerate(commands) if op == 0x0100100c)
+        commands[pos] = (0x0100100c, words(0x10003, 0, 0x10000000, 1, 65536 + 4096))
     result = bytearray()
     for token, (opcode, payload) in enumerate(commands, 1):
         packet = apm_command(opcode, payload, token)

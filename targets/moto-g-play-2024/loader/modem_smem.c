@@ -153,12 +153,13 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
     int said_hello = 0;
     unsigned credits[32], available = 0, attempts = 0;
     unsigned credit_bytes[32], largest = 0;
+    unsigned busy_id[32], busy_bytes[32], busy_count = 0;
 #ifdef FOGONA_SPEAKER_GRAPH
     struct SpeakerTrial trial;
     trial.next = (const uint32_t *)speaker_parameters;
     trial.end = (const uint32_t *)speaker_parameters_end;
     unsigned graph_words = next_speaker_command(&trial);
-    unsigned graph_ready = 0, graph_sent = 0, pcm_handle = 0;
+    unsigned graph_ready = 0, graph_sent = 0, pcm_handle = 0, intent_token = ~0u;
     int core_held = 0, clock_held = 0, started = 0, opened = 0, unwind = 0;
 #endif
     unsigned long next_query = read_counter();
@@ -168,8 +169,11 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
         if (audio && graph_ready && !graph_sent) {
             for (unsigned i = 0; i < available; ++i) {
                 if (credit_bytes[i] < trial.frame[0]) continue;
+                if (busy_count >= 32) break;
                 if (!send_frame(ctrl, tx, QRTR_CHANNEL << 16 | GLINK_DATA,
                                 credits[i], trial.frame, trial.words)) break;
+                busy_id[busy_count] = credits[i];
+                busy_bytes[busy_count++] = credit_bytes[i];
                 credits[i] = credits[--available];
                 credit_bytes[i] = credit_bytes[available];
                 if (trial.frame[7] == 0x0400100a) {
@@ -181,6 +185,9 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
                 log_value("adsp: speaker command sent ", trial.frame[7]);
                 break;
             }
+            if (!graph_sent && intent_token != trial.frame[6] &&
+                send(ctrl, tx, GLINK_INTENT_REQUEST, QRTR_CHANNEL, trial.frame[0]))
+                intent_token = trial.frame[6];
         } else if (!graph_ready)
 #endif
         if (audio && available && read_counter() >= next_query) {
@@ -275,10 +282,17 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
                         link->remote = remote; link->handle = pcm_handle;
                         link->count = 0;
                         for (unsigned i = 0; i < available; ++i)
-                            if (credit_bytes[i] >= 68) link->credits[link->count++] = credits[i];
+                            if (credit_bytes[i] >= 72) link->credits[link->count++] = credits[i];
                         fence();
                         link->ready = FG_AUDIO_READY;
                         return;
+                    }
+#endif
+#ifdef FOGONA_DAILY_AUDIO
+                    if (trial.frame[7] == 0x0100100f && trial.frame[13] == 0x0800102c && trial.frame[17] != 0x100) {
+                        extern void fg_codec_identify(void (*)(const char *, unsigned long));
+                        log_value("codec: clock id/status ", ((unsigned long)trial.frame[17]<<32)|error);
+                        if (!error && trial.frame[17] == 0x308) fg_codec_identify(log_value);
                     }
 #endif
                     if (!error && trial.frame[7] == 0x0100100f && trial.frame[13] == 0x08001032) {
@@ -287,7 +301,7 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
                     if (!error && trial.frame[7] == 0x01001004) {
                         log_value("speaker: restored pins ", fogona_i2s_pins(0));
                     }
-                    if (!error && trial.frame[7] == 0x01001002) {
+                    if (!error && trial.frame[7] == 0x01001002 && trial.frame[17] == 0xb0000002) {
                         started = 1;
                         unsigned left = fogona_speaker_clock(0x35);
                         unsigned right = fogona_speaker_clock(0x34);
@@ -296,7 +310,7 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
                         if (left == UINT32_MAX || right == UINT32_MAX ||
                             (left & 0x11) != 0x11 || (right & 0x11) != 0x11) error = 1;
                     }
-                    if (!error && trial.frame[7] == 0x01001002) {
+                    if (!error && trial.frame[7] == 0x01001002 && trial.frame[17] == 0xb0000002) {
                         unsigned mapped = fogona_pcm_map();
                         log_value("speaker: dedicated PCM mapping ", mapped);
                         if (!mapped) error = 1;
@@ -336,7 +350,7 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
 #ifdef FOGONA_SPEAKER_GRAPH
                             if (!graph_words) return;
                             graph_ready = 1;
-                            send(ctrl, tx, GLINK_INTENT_REQUEST, QRTR_CHANNEL, trial.frame[0]);
+
                             advertise(ctrl, tx, value);
                             continue;
 #else
@@ -350,9 +364,19 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
             }
         } else if (audio && command == GLINK_INTENT_REQUEST_ACK) {
             log_value("adsp: intent request ack ", value);
-        } else if (audio && command == GLINK_RX_DONE_REUSE && channel == remote && available < 32) {
-            credit_bytes[available] = 24; /* Only the readiness request used this intent. */
-            credits[available++] = value;
+        } else if (audio && (command == GLINK_RX_DONE_REUSE || command == GLINK_RX_DONE) && channel == remote) {
+            unsigned bytes = 24;
+            for (unsigned i = 0; i < busy_count; ++i) {
+                if (busy_id[i] != value) continue;
+                bytes = busy_bytes[i];
+                busy_id[i] = busy_id[--busy_count];
+                busy_bytes[i] = busy_bytes[busy_count];
+                break;
+            }
+            if (command == GLINK_RX_DONE_REUSE && available < 32) {
+                credit_bytes[available] = bytes;
+                credits[available++] = value;
+            }
         } else if (command == GLINK_INTENT_REQUEST && channel == remote) {
             if (audio) log_value("adsp: requested receive bytes ", value);
             if (!send(ctrl, tx, GLINK_INTENT_REQUEST_ACK, QRTR_CHANNEL, 0)) break;

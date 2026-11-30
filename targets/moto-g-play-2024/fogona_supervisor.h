@@ -112,6 +112,9 @@ static struct device_page fg_ram_devices[] = {
     {AUDIO,   0xc5210000u, 0x09010000u, 0, 16},
 #endif
     {OPEN_RT, FG_PA_OPEN_LOG, 0x09000000u, 0},   /* Open Runtime log ring */
+#ifdef FOGONA_DAILY_AUDIO
+    {AUDIO, 0xc5221000u, 0x09030000u, 0},
+#endif
     {OPEN_RT, 0xc5230000u, 0x09400000u, 0, 16},
     {OPEN_RT, 0xc5240000u, 0x09410000u, 0, 16},
     {OPEN_RT, 0xc5250000u, 0x09420000u, 0, 16},
@@ -330,6 +333,21 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "modem_changes ", fg_wlan_status->modem_changes);
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
 #ifdef FOGONA_DAILY_AUDIO
+    p = fg_append_kv(dst, p, cap, "hp_wcd_irq ", fg_wlan_status->hp_wcd_irq);
+    p = fg_append_kv(dst, p, cap, "mic_frames ", fg_wlan_status->mic_frames);
+    p = fg_append_kv(dst, p, cap, "mic_lane ", fg_wlan_status->mic_lane);
+    p = fg_append_kv(dst, p, cap, "mic_hz330 ", fg_wlan_status->mic_band[0]);
+    p = fg_append_kv(dst, p, cap, "mic_hz440 ", fg_wlan_status->mic_band[1]);
+    p = fg_append_kv(dst, p, cap, "mic_hz500 ", fg_wlan_status->mic_band[2]);
+    p = fg_append_kv(dst, p, cap, "mic_hz1000 ", fg_wlan_status->mic_band[3]);
+    p = fg_append_kv(dst, p, cap, "dominant_hz ", fg_wlan_status->mic_band[4]);
+    p = fg_append_kv(dst, p, cap, "dominant_level ", fg_wlan_status->mic_band[5]);
+    p = fg_append_kv(dst, p, cap, "mic_peak ", fg_wlan_status->mic_peak);
+    p = fg_append_kv(dst, p, cap, "mic_mode ", fg_wlan_status->mic_mode);
+    p = fg_append_kv(dst, p, cap, "mic_error ", fg_wlan_status->mic_error);
+    p = fg_append_kv(dst, p, cap, "hp_lane ", fg_wlan_status->hp_lane);
+    p = fg_append_kv(dst, p, cap, "headphone_on ", fg_wlan_status->headphone_on);
+    p = fg_append_kv(dst, p, cap, "jack_sample ", fg_wlan_status->jack_sample);
     p = fg_append_kv(dst, p, cap, "audio_volume ", fg_wlan_status->audio_volume);
     if (fg_power_sample) p = fg_append_kv(dst, p, cap, "volume_keys  ", fg_power_sample[1]);
     p = fg_append_kv(dst, p, cap, "audio_blocks ", fg_wlan_status->audio_blocks);
@@ -472,6 +490,17 @@ static void fg_handle_setup(void) {
       fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
       return;
     }
+#ifdef FOGONA_AUDIO_BENCH
+    if (bmReq == 0x40 && bReq == 0x4e && !wLen && fg_wlan_status) {
+      unsigned request = ((unsigned)wIdx << 16) | wVal;
+      if (request == 0x04000000 || request == 0x04000001 || request == 0x06000002 || request == 0x06000000 || request == 0x07000000) {
+        fg_wlan_status->audio_request = request;
+        __atomic_add_fetch(&fg_wlan_status->audio_serial, 1, __ATOMIC_RELEASE);
+        fg_ep0_state = 2;
+        return;
+      }
+    }
+#endif
     if (bReq == 0x54) {
       /* Synthetic touch inject: wVal = x | (down<<15), wIdx = y. */
       if (fg_touch_mbox_mapped) {
@@ -846,6 +875,13 @@ static void fogona_wire_devices(void) {
   device(0, FG_PA_DWC3_C000, FG_VA_DWC3_C000, 12);
   device(0, FG_PA_DWC3_D000, FG_VA_DWC3_D000, 12);
   device(0, FG_PA_QSCRATCH,  FG_VA_QSCRATCH,  12);
+#ifdef FOGONA_DAILY_AUDIO
+  fg_radio_window(0x0a600000u, PAGE, seL4_AllRights);
+  fg_radio_window(0x0a620000u, PAGE, seL4_AllRights);
+  fg_radio_window(0x0a740000u, 2 * PAGE, seL4_AllRights);
+  fg_radio_window(0x0a7c1000u, PAGE, seL4_CanRead);
+  fg_radio_window(0x0a7c5000u, PAGE, seL4_CanRead);
+#endif
   device(0, FG_PA_IMEM,      FG_VA_IMEM,      12);
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
@@ -971,7 +1007,8 @@ static void fogona_map_devices(void) {
     seL4_ARM_VMAttributes attrs = d.id == STORAGE && (d.pa == 0xc5008000u || d.pa == 0xc5009000u)
                                    ? seL4_ARM_ExecuteNever : ram_attrs;
 #ifdef FOGONA_DAILY_AUDIO
-    if (d.id == AUDIO && d.pa == 0xc5210000u) attrs = seL4_ARM_ExecuteNever;
+    if (d.id == AUDIO && d.pa == 0xc5221000u) rights = seL4_CanRead;
+    if (d.id == AUDIO && (d.pa == 0xc5210000u || d.pa == 0xc5221000u)) attrs = seL4_ARM_ExecuteNever;
     if (d.id == AUDIO && d.pa == 0xc5204000u) {
       seL4_CPtr copy = next_slot++;
       check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
