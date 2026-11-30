@@ -778,7 +778,9 @@ fn a_device_error_stops_the_filesystem_and_mount_recovers() {
     disk.fail_at(None);
     work(&mut fs, &mut |fs| trees.push(dump(fs).unwrap())).unwrap();
     let total = disk.0.borrow().ops;
-    assert!(total > 60);
+    // Enough operations to fail at (whole blocks of the 70 KB write go
+    // down in runs of up to eight: violetfs `Run`).
+    assert!(total > 40, "ops {total}");
     for fail in 0..total {
         let disk = TestDisk::from_image(start.clone());
         let mut fs = open(&disk);

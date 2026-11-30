@@ -454,7 +454,7 @@ fn regions_under_one_volume_key_do_not_share_a_cipher_key() {
     }
 }
 
-type Volume = Fs<crypt::CryptDev<TestDisk>>;
+type Volume = Fs<crypt::Dev<TestDisk>>;
 fn volume(disk: &TestDisk, key: &VolumeKey) -> Box<Volume> {
     Box::new(Fs::new(crypt::open(disk.clone(), key.expose())))
 }

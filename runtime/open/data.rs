@@ -449,4 +449,4 @@ pub fn after_fault() {
 #[path = "volume.rs"]
 mod volume;
 #[cfg(all(target_os = "none", not(files_bridge)))]
-pub use volume::{unlock, AppWindow};
+pub use volume::{log_rate, unlock, AppWindow};

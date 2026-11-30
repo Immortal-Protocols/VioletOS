@@ -36,7 +36,9 @@ pub const SLOT_RT_CNODE: u32 = 9;
 pub const SLOT_RT_PD: u32 = 10;
 /// The file bridge's VSpace (AArch64), where its heap is mapped.
 pub const SLOT_FILES_PD: u32 = 11;
-pub const SLOT_POOL: u32 = 16;
+/// The pool untypeds, one slot each: from 16, or on the 64-bit handset,
+/// whose 21 pieces would reach SLOT_REPLY, from 32 (supervisor.c PM_SLOT_POOL).
+pub const SLOT_POOL: u32 = if cfg!(all(moto_board, target_arch = "aarch64")) { 32 } else { 16 };
 pub const SLOT_REPLY: u32 = 31;
 #[path = "../../runtime/open/pages.rs"]
 mod pages;

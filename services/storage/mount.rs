@@ -111,27 +111,18 @@ impl BlockDev for Extent {
     fn sectors(&self) -> u64 {
         self.disk().map_or(0, |d| d.data_sectors() as u64)
     }
+    // Whole runs go to the driver, which moves them with multi-block commands.
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), ()> {
         if buf.len() % 512 != 0 {
             return Err(());
         }
-        let d = self.disk()?;
-        for (k, sector) in buf.chunks_exact_mut(512).enumerate() {
-            sector.copy_from_slice(&d.data_read(lba as usize + k)?);
-        }
-        Ok(())
+        self.disk()?.data_read_run(lba as usize, buf)
     }
     fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), ()> {
         if buf.len() % 512 != 0 {
             return Err(());
         }
-        let d = self.disk()?;
-        for (k, sector) in buf.chunks_exact(512).enumerate() {
-            let mut s = [0u8; 512];
-            s.copy_from_slice(sector);
-            d.data_write(lba as usize + k, &mut s)?;
-        }
-        Ok(())
+        self.disk()?.data_write_run(lba as usize, buf)
     }
     fn flush(&mut self) -> Result<(), ()> {
         self.disk()?.flush()
@@ -153,22 +144,16 @@ impl BlockDev for Apps {
         Extent(self.0).disk().map_or(0, |d| d.app_sectors() as u64)
     }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), ()> {
-        let e = Extent(self.0);
-        let d = e.disk()?;
-        for (k, sector) in buf.chunks_exact_mut(512).enumerate() {
-            sector.copy_from_slice(&d.app_read(lba as usize + k)?);
+        if buf.len() % 512 != 0 {
+            return Err(());
         }
-        Ok(())
+        Extent(self.0).disk()?.app_read_run(lba as usize, buf)
     }
     fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), ()> {
-        let e = Extent(self.0);
-        let d = e.disk()?;
-        for (k, sector) in buf.chunks_exact(512).enumerate() {
-            let mut s = [0u8; 512];
-            s.copy_from_slice(sector);
-            d.app_write(lba as usize + k, &mut s)?;
+        if buf.len() % 512 != 0 {
+            return Err(());
         }
-        Ok(())
+        Extent(self.0).disk()?.app_write_run(lba as usize, buf)
     }
     fn flush(&mut self) -> Result<(), ()> {
         Extent(self.0).disk()?.flush()
@@ -403,7 +388,8 @@ impl Mount {
         }
         if r.op == proto::DISK_INFO {
             win[proto::REPLY..proto::REPLY + 16].copy_from_slice(&d.card_info());
-            proto::reply(win, 0, 0, 0, 16, false);
+            win[proto::REPLY + 16..proto::REPLY + 32].copy_from_slice(&d.rate());
+            proto::reply(win, 0, 0, 0, 32, false);
             return true;
         }
         if r.op == proto::APPS_SEAL || r.op == proto::APPS_CHECK {

@@ -561,6 +561,20 @@ pub fn run() -> ! {
                 }
                 send(&out, len);
             }
+            // The live memory reservations the loader saw (supervisor.c words
+            // 256-383, loader.c reserved_handoff): page p is "VRS" and p, then
+            // fourteen words from word 14p (ten pages hold all 128).
+            (0xc0, 0x5d, 0, page) if page < 10 => {
+                let mut out = [0; 60];
+                out[..3].copy_from_slice(b"VRS");
+                out[3] = page as u8;
+                for (i, dest) in out[4..].chunks_exact_mut(4).enumerate() {
+                    let n = 14 * usize::from(page) + i;
+                    let v = if n < 128 { unsafe { (0x09202000 as *const u32).add(256 + n).read_volatile() } } else { 0 };
+                    dest.copy_from_slice(&v.to_le_bytes());
+                }
+                send(&out, len);
+            }
             // The AArch64 handset's boot-slot mark (supervisor.c mark_running_slot):
             // the loader's "SL" word, Storage's status, the attempts, whether it
             // wrote, the slot, misc's record as read and its slot halfwords after.

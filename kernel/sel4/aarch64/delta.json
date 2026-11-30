@@ -129,6 +129,10 @@
       "from": "platform/sel4/board/moto-radio-memory.dts",
       "why": "The handset's connectivity memory reservations, so the 64-bit kernel sees the same memory map."
     },
+    "src/plat/ellis/moto64-memory.dts": {
+      "from": "platform/sel4/board/moto64-memory.dts",
+      "why": "The 64-bit handset kernel's RAM: the three ranges of moto-radio-memory.dts and 224 MiB at 0x80000000, between LK's reservations and the modem's (handset only, config.cmake)."
+    },
     "src/plat/ellis/factory-base.dts": {
       "from": "platform/sel4/board/qemu.dts",
       "why": "The base device tree: qemu.dts for QEMU; for the handset, the tree decompiled from the factory boot image at build time (not in this repository), as the 32-bit handset kernel's.",
@@ -167,7 +171,7 @@
     }
   },
   "sources": {
-    "kernel/sel4/aarch64/config.cmake": "72536b1fb95c4f81fca465a1f31b956e9a3332f9a563ada3bbdf9313de59d7c4",
+    "kernel/sel4/aarch64/config.cmake": "ea487760e49bab3f4514b15ac2a75fc0b171c302210161010f3c828615d133ab",
     "kernel/sel4/aarch64/linux-svc.patch": "0e8fc3de8d2fc133d482fbb9e276804532f5bd7413bdcd99566d068cccaa4f6d",
     "platform/sel4/board/kernel-overlay.dts": "shared",
     "platform/sel4/board/moto-radio-memory.dts": "shared",
@@ -181,7 +185,8 @@
     "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358",
     "kernel/sel4/aarch64/power_invoke.h": "ed963b8bea5dc75687e4cb662711abf59a5b66a22f49f8136df949a74caf49c8",
     "platform/sel4/board/wifi/power.h": "8fb8bbca56cfcaf6dfcdde7d71d7e7082474fb68ed3b5815083fbf0ea8a68085",
-    "kernel/sel4/aarch64/ellis-park.patch": "e9756990d1af1335f8b17d8f418d88134bc72b773a33a5a2711e2b825d45d011"
+    "kernel/sel4/aarch64/ellis-park.patch": "e9756990d1af1335f8b17d8f418d88134bc72b773a33a5a2711e2b825d45d011",
+    "platform/sel4/board/moto64-memory.dts": "59379871753b29f885f072027b690e57ffe6315a308b150d7ad0489d86bab6ed"
   },
   "options": {
     "CMAKE_TOOLCHAIN_FILE": {

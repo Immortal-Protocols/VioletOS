@@ -4,10 +4,35 @@
 
 extern char kernel[], kernel_end[], root[], root_end[], trampoline[], trampoline_end[];
 enum { ram = 0x40000000, ram_end = 0x44000000, fb = 0x79450000, pool = 0xfb0000 };
+#ifdef __aarch64__
+#include "../../platform/sel4/board/moto_pool.h"
+#endif
+static int overlaps(uint64_t base, uint64_t size, uint64_t lo, uint64_t hi)
+{
+    return size && base < hi && base + size > lo;
+}
+// A reservation the kernel's RAM must not hold: the loader's own window and,
+// on AArch64, the kernel's 224 MiB at 0x80000000 (moto64-memory.dts).
 static int conflicts(uint64_t base, uint64_t size)
 {
-    return size > UINT64_MAX - base || (size && base < ram_end && base + size > ram);
+    if (size > UINT64_MAX - base || overlaps(base, size, ram, ram_end)) return 1;
+#ifdef __aarch64__
+    if (overlaps(base, size, MOTO64_KERNEL_EXTRA, (uint64_t)MOTO64_KERNEL_EXTRA + MOTO64_KERNEL_EXTRA_SIZE)) return 1;
+#endif
+    return 0;
 }
+#ifdef __aarch64__
+// The pool pieces no live reservation touches (bit i for moto_pool[i]).
+static uint32_t pool_free = (1u << MOTO_POOL_PIECES) - 1;
+static void check_pool(uint64_t base, uint64_t size)
+{
+    for (unsigned i = 0; i < MOTO_POOL_PIECES; i++)
+        if (overlaps(base, size, moto_pool[i].pa, (uint64_t)moto_pool[i].pa + (1ull << moto_pool[i].bits)))
+            pool_free &= ~(1u << i);
+}
+#else
+static void check_pool(uint64_t base, uint64_t size) { (void)base; (void)size; }
+#endif
 
 // Index into panels[] of the panel the bootloader lit; passed on for touch firmware.
 static unsigned panel_index;
@@ -30,6 +55,33 @@ static void check_open(uint64_t base, uint64_t size)
     }
     if (size && base < (uint64_t)camera_base + camera_size && base + size > camera_base)
         camera_memory_ok = 0;
+}
+// The live reservations as the device tree hands them over, for USB
+// Diagnostics (request 0x5d, moto-debug `reservations`): "RSV1", the count,
+// then up to 42 records of three words (base, size, the first four bytes of
+// the node's name; "rsv\0" for the header's memory reservation block),
+// written to 0x43fff800 after the firmware is staged. The AArch64 kernel's
+// RAM and the pool (platform/sel4/board/moto_pool.h) are placed around what
+// these showed; the loader checks every range against them on each boot.
+enum { RESERVED_RECORDS = 42 };
+static uint32_t reserved_count, reserved_list[RESERVED_RECORDS * 3];
+static void note_reserved(uint64_t base, uint64_t size, const char *name)
+{
+    if (reserved_count < RESERVED_RECORDS) {
+        uint32_t *r = reserved_list + 3 * reserved_count, tag = 0;
+        for (unsigned i = 0; i < 4 && name[i]; i++) tag |= (uint32_t)(unsigned char)name[i] << (8 * i);
+        r[0] = base > UINT32_MAX ? UINT32_MAX : (uint32_t)base;
+        r[1] = size > UINT32_MAX ? UINT32_MAX : (uint32_t)size;
+        r[2] = tag;
+    }
+    reserved_count++;
+}
+static void reserved_handoff(void)
+{
+    volatile uint32_t *out = (volatile uint32_t *)0x43fff800;
+    out[0] = 0x31565352u; // "RSV1"
+    out[1] = reserved_count;
+    for (unsigned i = 0; i < RESERVED_RECORDS * 3; i++) out[2 + i] = reserved_list[i];
 }
 // Which check of the handoff refused it (1-11, in order), for the boot history.
 static unsigned layout_refused;
@@ -76,15 +128,20 @@ static int layout_ok(const void *dt)
         if (len <= 0 || len % 16) return refuse(8);
         for (int offset=0; offset<len/8; offset+=2) {
             uint64_t base=fdt64_ld(reg+offset), size=fdt64_ld(reg+offset+1);
+            note_reserved(base,size,fdt_get_name(dt,node,0));
             if (conflicts(base,size)) return refuse(9);
             check_open(base,size);
+            check_pool(base,size);
             if (base == fb && size == pool && !strcmp(fdt_get_name(dt,node,0),"mblock-16-framebuffer")) match=1;
         }
     }
     for (int i=0; i<fdt_num_mem_rsv(dt); ++i) {
         uint64_t base,size;
-        if (fdt_get_mem_rsv(dt,i,&base,&size) || conflicts(base,size)) return refuse(10);
+        if (fdt_get_mem_rsv(dt,i,&base,&size)) return refuse(10);
+        note_reserved(base,size,"rsv");
+        if (conflicts(base,size)) return refuse(10);
         check_open(base,size);
+        check_pool(base,size);
     }
     return match ? 1 : refuse(11);
 }
@@ -487,6 +544,7 @@ void prepare(const void *dt)
     for (unsigned i = 0; length <= 0x1ffa00 && i < 32; i++) ((volatile uint32_t *)0x43fffa00)[i] = crumbs[i];
     for (unsigned i = 0; length <= 0x1fe000 && i < 128; i++) ((volatile uint32_t *)0x43ffe200)[i] = watch[i];
     for (unsigned i = 0; length <= 0x1fe000 && i < 128; i++) ((volatile uint32_t *)0x43ffe600)[i] = watch[128 + i];
+    if (length <= 0x1ff800) reserved_handoff();
 #endif
     devinfo_handoff(dt);
     i2c_handoff(dt);
@@ -519,6 +577,10 @@ void prepare(const void *dt)
     }
     *(volatile unsigned *)0x43ffffd4 = camera_memory_ok ? 0x4d4d4143u : 0; // "CAMM"
 #ifdef __aarch64__
+    // "POOL" and the pool pieces no reservation touches (moto_pool.h); the
+    // first and last are the open apps' window's, so only with "OPEN".
+    *(volatile unsigned *)MOTO_POOL_MASK_PA = open_memory_ok ? pool_free : 0;
+    *(volatile unsigned *)MOTO_POOL_MAGIC_PA = 0x4c4f4f50u;
     // "EL" and the level LK entered the kernel at (0x454c0002: EL2).
     *(volatile unsigned *)0x43ffffd0 = 0x454c0000u | dt_fallback | (entry_el >> 2);
     // "SL" and the boot slot LK started (running_slot).

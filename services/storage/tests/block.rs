@@ -15,12 +15,14 @@ pub struct Disk {
     data: Place,
     /// Sectors read so far.
     pub reads: usize,
+    /// The length in sectors of each run asked of the driver (`*_run`).
+    pub runs: Vec<usize>,
 }
 impl Disk {
     pub fn new(dev: TestDisk) -> Self {
         let sectors = dev.sectors() as usize;
         let (first, count) = extent::qemu(sectors);
-        Disk { dev, sectors, offer: Place { first: first as u32, count: count as u32, raw: false }, data: extent::NOWHERE, reads: 0 }
+        Disk { dev, sectors, offer: Place { first: first as u32, count: count as u32, raw: false }, data: extent::NOWHERE, reads: 0, runs: Vec::new() }
     }
     /// The eMMC's EXT_CSD facts (emmc.rs); none on a test disk.
     pub fn card_info(&self) -> [u8; 16] {
@@ -79,5 +81,46 @@ impl Disk {
             return Err(());
         }
         self.write(extent::QEMU_APPS + index, bytes)
+    }    /// `buf.len() / 512` sectors of the data extent from `index` (counted in `runs`, for the tests of batching).
+    #[allow(dead_code)]
+    pub fn data_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
+        if buf.len() % 512 != 0 { return Err(()); }
+        self.runs.push(buf.len() / 512);
+        for (k, s) in buf.chunks_exact_mut(512).enumerate() {
+            s.copy_from_slice(&self.data_read(index + k)?);
+        }
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn data_write_run(&mut self, index: usize, buf: &[u8]) -> Result<(), ()> {
+        if buf.len() % 512 != 0 { return Err(()); }
+        self.runs.push(buf.len() / 512);
+        for (k, s) in buf.chunks_exact(512).enumerate() {
+            self.data_write(index + k, &mut s.try_into().unwrap())?;
+        }
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn app_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
+        if buf.len() % 512 != 0 { return Err(()); }
+        self.runs.push(buf.len() / 512);
+        for (k, s) in buf.chunks_exact_mut(512).enumerate() {
+            s.copy_from_slice(&self.app_read(index + k)?);
+        }
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn app_write_run(&mut self, index: usize, buf: &[u8]) -> Result<(), ()> {
+        if buf.len() % 512 != 0 { return Err(()); }
+        self.runs.push(buf.len() / 512);
+        for (k, s) in buf.chunks_exact(512).enumerate() {
+            self.app_write(index + k, &mut s.try_into().unwrap())?;
+        }
+        Ok(())
+    }
+    /// What the eMMC driver's runs moved (emmc.rs `rate`); none here.
+    #[allow(dead_code)]
+    pub fn rate(&self) -> [u8; 16] {
+        [0; 16]
     }
 }

@@ -169,9 +169,23 @@ impl Pool {
     /// are cut and mapped already, their capabilities from `first_slot` on;
     /// the first `kept` are not the apps' (the heaps).
     pub fn from_cut(first_slot: u32, kept: usize) -> Pool {
-        let free = (kept as u32..POOL_PAGES as u32).rev().collect();
-        let map = super::lifecycle::PageMap::new(kept..POOL_PAGES);
-        Pool { first_slot, free, total: POOL_PAGES, map, app_pages: POOL_PAGES - kept, refused: 0 }
+        Self::from_cut_without(first_slot, kept, &[])
+    }
+    /// `from_cut`, without the page ranges `absent` ([start, end) indices):
+    /// pool pieces the supervisor did not give (on the 64-bit handset, one a
+    /// reservation touched on this unit), which have no pages. They are
+    /// never free, so never handed out, and not counted.
+    pub fn from_cut_without(first_slot: u32, kept: usize, absent: &[(u32, u32)]) -> Pool {
+        let gone = |i: u32| absent.iter().any(|&(lo, hi)| (lo..hi).contains(&i));
+        let free: alloc::vec::Vec<u32> = (kept as u32..POOL_PAGES as u32).rev().filter(|&i| !gone(i)).collect();
+        let mut map = super::lifecycle::PageMap::new(kept..POOL_PAGES);
+        for &(lo, hi) in absent {
+            for i in lo.max(kept as u32)..hi {
+                map.take(i);
+            }
+        }
+        let app_pages = free.len();
+        Pool { first_slot, free, total: kept + app_pages, map, app_pages, refused: 0 }
     }
     pub fn cap(&self, index: u32) -> u32 {
         self.first_slot + index

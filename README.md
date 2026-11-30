@@ -209,7 +209,15 @@ export VIOLET_TOUCH_FW=/path/to/djn_nt36525b_a_novatek_ts_fw.bin
 make moto
 ```
 
-VioletOS boots from slot B and leaves Android on slot A. With USB connected, `services/usb-diagnostics/host/moto-flash build/sel4/moto-aarch64/boot.img` (`build/sel4/moto/boot.img` for `make moto32`) reaches fastboot without touching the phone, flashes slot B and waits for VioletOS to answer. On a handset whose slot B has no valid or unlocked bootloader images (`WARNING: Bootloader images on target slot b are not valid!!`), see [flashing and recovering a slot-A-only handset](targets/moto-g-pure/README.md#flashing-and-recovering-a-slot-a-only-handset-empty-or-locked-slot-b). The boot image carries the loader, seL4, the first task and its catalog, the Wi-Fi firmware and, in place of Android's ramdisk, the compressed `/apps` image. A 1 MiB storage volume and the catalog banks follow it in the partition.
+**First flash: give VioletOS at least 2 GiB.** Without its own partition, VioletOS keeps `/data` in a 464 KiB volume inside `boot_b` and its installed apps in the 12 MiB after it. So the first install on a handset claims Android's `userdata` partition (23 GiB on the XT2163DL). VioletOS then keeps the first 1 GiB for installed apps and the second 1 GiB for an encrypted `/data`. **This erases Android's data and Android itself**: slot A gets VioletOS too, as a fallback. With USB connected and the phone in Android (adb authorized) or in fastboot:
+
+```sh
+services/usb-diagnostics/host/moto-flash --take-userdata build/sel4/moto-aarch64/boot.img
+```
+
+`moto-flash` reads `partition-size:userdata` from fastboot and writes nothing if the partition is smaller than 2 GiB plus its 4 KiB header. The first start takes longer, once, while it copies any installed apps over and makes the 1 GiB `/data` volume; later starts answer in about 11 s. Do this before saving anything on the phone. A handset that first ran on the small volume keeps `/data` there even after `userdata` is claimed (moving it is not done), so it only gets the 2 GiB after `--wipe-storage`. On a unit whose slot B has no valid bootloader, use [the slot-A-only steps](targets/moto-g-pure/README.md#flashing-and-recovering-a-slot-a-only-handset-empty-or-locked-slot-b), which claim `userdata` the same way.
+
+**Updates.** After that, `services/usb-diagnostics/host/moto-flash build/sel4/moto-aarch64/boot.img` (`build/sel4/moto/boot.img` for `make moto32`) reaches fastboot without touching the phone, flashes slot B, keeps the saved data and waits for VioletOS to answer. Leaving Android on slot A (plain `moto-flash` on a phone still running Android) also works, but VioletOS then has only the small volume in `boot_b`. On a handset whose slot B has no valid or unlocked bootloader images (`WARNING: Bootloader images on target slot b are not valid!!`), see [flashing and recovering a slot-A-only handset](targets/moto-g-pure/README.md#flashing-and-recovering-a-slot-a-only-handset-empty-or-locked-slot-b). The boot image carries the loader, seL4, the first task and its catalog, the Wi-Fi firmware and, in place of Android's ramdisk, the compressed `/apps` image. A 1 MiB storage volume and the catalog banks follow it in the partition.
 
 Useful tools on the Mac:
 
