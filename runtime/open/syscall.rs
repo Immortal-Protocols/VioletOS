@@ -3831,6 +3831,30 @@ impl Runtime {
 
     /// musl's dynamic loader, only as the system image has it: a copy an app
     /// wrote there is never run as other programs' loader.
+    /// A dynamically linked program in an installed bundle, started by the
+    /// system's loader as a command (`ld-musl ... --argv0 NAME PATH ARGS`):
+    /// musl then maps the program from its file as it maps a library, so its
+    /// pages come in as they are touched (pagein.rs), off the serve loop.
+    /// Loading it here read and copied the whole file and hashed it on the
+    /// loop first: 7.6 MB for Ladybird's GPU process, seconds the phone
+    /// stood still. Only its ELF header is read; its identity for the Shield
+    /// is that header, its length and its path (the bundle was checked
+    /// against the sealed directory). None: not such a program.
+    pub fn bundle_via_loader(&self, path: &str) -> Option<[u8; 32]> {
+        let b = self.fs.local().bundle_file(path)?;
+        let head = super::appstore::read_bundle_slice(&mut super::data::AppWindow, b, 0, (b.len as usize).min(4096))?;
+        // AArch64 position-independent programs naming the system loader
+        // (plan_head refuses any other PT_INTERP) whose headers fit here.
+        let plan = super::procmgr::elf::plan_head(&head, u64::from(b.len)).ok()?;
+        if !super::vma::WIDE || !plan.pie || !plan.interp || self.loader().is_none() {
+            return None;
+        }
+        let mut id = head;
+        id.extend_from_slice(path.as_bytes());
+        id.extend_from_slice(&u64::from(b.len).to_le_bytes());
+        Some(super::sentinel::sha256(&id))
+    }
+
     pub fn loader(&self) -> Option<&'static [u8]> {
         let path = super::procmgr::elf::LOADER;
         if self.fs.from_layer(path) {
@@ -3912,7 +3936,9 @@ impl Runtime {
             Some(st) if st.mode & S_IFMT == S_IFDIR => return Done(EACCES),
             _ => {}
         }
-        let owned_first: Option<Vec<u8>> = if self.fs.contents(&path).is_some() {
+        // A bundle's dynamic program: the loader maps it (bundle_via_loader).
+        let via = self.bundle_via_loader(&path);
+        let owned_first: Option<Vec<u8>> = if via.is_some() || self.fs.contents(&path).is_some() {
             None
         } else if let Some(b) = self.fs.local().bundle_file(&path) {
             super::appstore::read_bundle_slice(&mut super::data::AppWindow, b, 0, b.len as usize)
@@ -3921,20 +3947,29 @@ impl Runtime {
         };
         let file = match owned_first.as_deref() {
             Some(bytes) => bytes,
+            None if via.is_some() => &[][..],
             None => match self.fs.contents(&path) { Some(f) => f, None => return Done(EACCES) },
         };
-        let digest = super::sentinel::sha256(file);
-        let new_hash = self.fs.from_layer(&path) || owned_first.is_some();
+        let digest = via.unwrap_or_else(|| super::sentinel::sha256(file));
+        let new_hash = self.fs.from_layer(&path) || owned_first.is_some() || via.is_some();
         let (mut program, mut args) = (path.clone(), argv);
-        match signal::shebang(file) {
-            None => {}
-            Some(Err(())) => return Done(ENOEXEC),
-            Some(Ok((interp, arg))) => {
-                let mut v = alloc::vec![String::from(interp)];
-                v.extend(arg.map(String::from));
-                v.push(path.clone());
-                v.extend(args.into_iter().skip(1));
-                (program, args) = (String::from(interp), v);
+        if via.is_some() {
+            let loader = String::from(super::procmgr::elf::LOADER);
+            let name = args.first().cloned().unwrap_or_else(|| path.clone());
+            let mut v = alloc::vec![loader.clone(), String::from("--argv0"), name, path.clone()];
+            v.extend(args.into_iter().skip(1));
+            (program, args) = (loader, v);
+        } else {
+            match signal::shebang(file) {
+                None => {}
+                Some(Err(())) => return Done(ENOEXEC),
+                Some(Ok((interp, arg))) => {
+                    let mut v = alloc::vec![String::from(interp)];
+                    v.extend(arg.map(String::from));
+                    v.push(path.clone());
+                    v.extend(args.into_iter().skip(1));
+                    (program, args) = (String::from(interp), v);
+                }
             }
         }
         if args.is_empty() {

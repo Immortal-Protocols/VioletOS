@@ -632,7 +632,9 @@ impl Runtime {
                 }
             }
         }
-        let owned_first: Option<Vec<u8>> = if self.fs.contents(&program).is_some() {
+        // A bundle's dynamic program: the loader maps it (syscall.rs bundle_via_loader).
+        let via = self.bundle_via_loader(&program);
+        let owned_first: Option<Vec<u8>> = if via.is_some() || self.fs.contents(&program).is_some() {
             None
         } else if let Some(b) = self.fs.local().bundle_file(&program) {
             appstore::read_bundle_slice(&mut data::AppWindow, b, 0, b.len as usize)
@@ -641,13 +643,21 @@ impl Runtime {
         };
         let image = match owned_first.as_deref() {
             Some(bytes) => bytes,
+            None if via.is_some() => &[][..],
             None => self.fs.contents(&program).ok_or("not a file")?,
         };
-        let digest = sentinel::sha256(image);
-        let new_hash = self.fs.from_layer(&program) || owned_first.is_some();
+        let digest = via.unwrap_or_else(|| sentinel::sha256(image));
+        let new_hash = self.fs.from_layer(&program) || owned_first.is_some() || via.is_some();
         let owner = self.shield_owner(path, &digest, caller); // Violet Shield
         let measured = program.clone();
-        if image.starts_with(b"#!") {
+        if via.is_some() {
+            let loader = String::from(procmgr::elf::LOADER);
+            argv.push(loader.clone());
+            argv.push(String::from("--argv0"));
+            argv.push(program.clone());
+            argv.push(program.clone());
+            program = loader;
+        } else if image.starts_with(b"#!") {
             let line_end = image.iter().position(|&b| b == b'\n').unwrap_or(image.len());
             let line = core::str::from_utf8(&image[2..line_end]).map_err(|_| "bad #! line")?;
             let mut words = line.split_whitespace();
@@ -965,6 +975,7 @@ impl Runtime {
         let Some(mut app) = self.apps[index].take() else { return };
         // Its descriptors close with it: their peers' waits may end.
         self.waits.full();
+        let began = sys::now_ns();
         // Its parent learns its wait status (syscall.rs, processes).
         self.proc_ended(&app);
         // Its wake lock, if it held one, ends with it.
@@ -986,7 +997,7 @@ impl Runtime {
         app.space.destroy(&mut self.k, &mut self.pool);
         // (Its screen pages went back with the slot: release_objects.)
         app.surface = None;
-        log!("{} (pid {}) exited with status {}", app.name, app.pid, app.exit_code.unwrap_or(-1));
+        log!("{} (pid {}) exited with status {} ({} ms to end)", app.name, app.pid, app.exit_code.unwrap_or(-1), (sys::now_ns() - began) / 1_000_000);
         if self.home == Some(index) {
             self.home = None;
         }

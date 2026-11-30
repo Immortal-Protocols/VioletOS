@@ -301,8 +301,13 @@ impl Server {
         self.loadable[j] = false;
         match self.spaces[j].take() {
             Some(mut s) => {
-                s.destroy(&mut self.k, &mut self.pool);
+                // Its kernel objects first (threads, page tables, the address
+                // space and its ASID): each page's cap then goes without
+                // unmapping it from a live space, so no TLB maintenance on
+                // every core for each of a browser's ~100,000 pages, which
+                // held the Open Runtime for seconds when Ladybird ended.
                 self.release(j, &mut s);
+                s.destroy(&mut self.k, &mut self.pool);
                 // Kept for its family's count only (JOIN): no regions, no pages.
                 s.vmas = Vec::new();
                 s.object_slots = Vec::new();
