@@ -278,7 +278,7 @@ The images' options and sha256s are in `build/probe64-bootopt/*/probe.json` and 
 
 So this LK has no working arm64 detection (the MediaTek `ARM\x64` / gzip path, `MTK_K64_SUPPORT` style). It jumps to the kernel in AArch32, as the 32-bit loader expects (HYP, [boot/loader/loader.S](../../boot/loader/loader.S)). **Unverified inferences, not observations** (no SMC was issued, and `lk.img` and `tee.img` were never read): that the kernel-boot SiP SMC LK makes to ATF is one-shot, and that PSCI `CPU_ON` keeps the caller's execution state, so neither offers a later switch to AArch64. With no other route known so far, VioletOS stays AArch32 on this handset for now (an open question, not a settled one), and AArch64 runs only on QEMU (`targets/qemu64`). What was not tried: an image carrying both the zImage and arm64 magics, an Android v3/v4 header, and reading `lk.img` and `tee.img`. Those two are not in the local factory files, and fetching them needs the owner's OK. A 64-bit switch in ATF reachable from AArch32 would only be found in `tee.img`. After the probes, `moto-flash` put the known-good 32-bit image (sha256 `8dea4c93…`, the hash of `build/sel4/moto/boot.img`) back in `boot_b`. VioletOS then answered from B with its saved data (`disk_ready` 1, the saved Wi-Fi network listed). No flash log of the restore or of the probes was kept, so "slot A was never written" rests on the probe procedure (every probe went to `boot_b` only), not on a record. At the end of the port's integration run (same day), `moto-flash` wrote the same known-good image (sha256 `8dea4c93…`) to `boot_b` again, keeping saved data, with its log kept at `build/final-flash-b.log`: fastboot at 11 s, slot B selected, VioletOS answered at 21 s (`TOUCH READY`, `disk_ready` 1, `runtime_ready` 1, `last_fault_id` 0). No 64-bit handset image exists, so none was flashed.
 
-### Flashing a slot-A-only handset (empty slot B)
+### Flashing and recovering a slot-A-only handset (empty or locked slot B)
 
 A factory-flashed XT2163DL that has never taken an Android OTA only has bootloader images in slot A (`preloader_a`, `lk_a`, `tee_a`, `sspm_a`, `dtbo_a`). Running `moto-flash` on such a unit fails at `fastboot set_active b` with:
 
@@ -288,31 +288,58 @@ A factory-flashed XT2163DL that has never taken an Android OTA only has bootload
 (bootloader) into slot b before activating it.
 ```
 
-Do **not** force `set_active b` past that warning. Also do **not** populate slot B with the older May 2023 `S3RHS32.20-42-13-2-3-2` factory package's `lk.img` (`MBM-2.1-ellis_trac-c971cb77e7-230529`) on a handset whose slot A runs `MBM-2.1-ellis_vzw-4a0a80aa68-231214`: that older `lk_b` treats the unit as locked, blocks `fastboot set_active` and unsigned boot images, and halts VioletOS at Red State (`No valid os could be found`). If you do end up stuck in `lk_b`, flashing that same package's signed stock `boot.img` to `boot_b` and rebooting until `slot-retry-count:_b` reaches 0 falls back automatically to Android on slot A.
+Do **not** force `set_active b` past that warning. Also do **not** try to unlock slot B by flashing a stock Motorola `lk.img` onto `lk_b` — neither the May 2023 `S3RHS32.20-42-13-2-3-2` `lk.img` (`MBM-2.1-ellis_trac-c971cb77e7-230529`) nor the exact matching Dec 2023 `VZW` `lk.img` (`MBM-2.1-ellis_vzw-4a0a80aa68-231214`, same `cert1` and `SV=0x02`) treats such a unit as unlocked when `securestate` is still `oem_locked`. Any stock `lk_b` blocks `fastboot set_active` and unsigned boot images, halts VioletOS at Red State (`No valid os could be found`), and prevents A/B slot-switching OTA from using slot B.
 
-Note also that `fastboot getvar securestate` may still report `oem_locked` on an unlocked XT2163DL. Check the real unlock state with `fastboot flashing get_unlock_ability` (must return `Flashing Android images permitted`) or in Android via `adb shell getprop` (`ro.boot.flash.locked=0`, `ro.boot.verifiedbootstate=orange`, `ro.boot.vbmeta.device_state=unlocked`).
+Note also that `fastboot getvar securestate` may still report `oem_locked` on an unlocked XT2163DL. Check the real unlock state with `fastboot flashing get_unlock_ability` (must return `Flashing Android images permitted`) or in Android via `adb shell getprop` (`ro.boot.flash.locked=0`, `ro.boot.verifiedbootstate=orange`, `ro.boot.vbmeta.device_state=unlocked`). Pass `-s <serial>` to `fastboot` whenever more than one Motorola handset is connected.
 
-When Android is not needed, flash VioletOS straight into slot A using the working `MBM-2.1-ellis_vzw-4a0a80aa68-231214` bootloader already there:
+When Android is not needed, flash the AArch64 build (`build/sel4/moto-aarch64/boot.img`) straight into slot A using the working `MBM-2.1-ellis_vzw-4a0a80aa68-231214` bootloader already there:
 
-1. **Enter fastboot on slot A** (`adb reboot bootloader`, or hold Power + Volume Down) and verify `current-slot: a`, `running-slot: _a`, `version-bootloader: MBM-2.1-ellis_vzw-4a0a80aa68-231214`, and `fastboot flashing get_unlock_ability` → `Flashing Android images permitted`. If `slot-successful:_a` is already `yes`, do **not** call `fastboot set_active a` — keeping slot A marked successful avoids burning retries across VioletOS reboots.
+1. **Enter fastboot on slot A** (`adb reboot bootloader`, or hold Power + Volume Down) and verify `current-slot: a`, `running-slot: _a`, `version-bootloader: MBM-2.1-ellis_vzw-4a0a80aa68-231214`, and `fastboot flashing get_unlock_ability` → `Flashing Android images permitted`. If `slot-successful:_a` is already `yes`, you do not need to call `set_active`.
 2. **Initialize `boot_b`, claim `userdata`, flash `boot_a`, and reboot.** Even when VioletOS boots from `boot_a`, [storage_volume.rs](storage_volume.rs) still verifies the Android v2 header and the `VioletOS XT2163DL boot_b storage v1` marker at 16 MiB in `boot_b`. Claiming `userdata` before the first boot puts VioletFS `/data` (1 GiB) and the app store on `userdata` instead of the small 464 KiB volume in `boot_b` (this erases Android's data):
    ```sh
    python3 -c 'from pathlib import Path; t=b"VioletOS XT2163DL userdata v1\n"; Path("build/moto-userdata-claim.img").write_bytes(t + bytes(4096 - len(t)))'
-   fastboot flash boot_b build/sel4/moto/boot.img
-   fastboot flash userdata build/moto-userdata-claim.img
-   fastboot flash boot_a build/sel4/moto/boot.img
-   fastboot reboot
+   fastboot -s <SERIAL> flash boot_b build/sel4/moto-aarch64/boot.img
+   fastboot -s <SERIAL> flash userdata build/moto-userdata-claim.img
+   fastboot -s <SERIAL> flash boot_a build/sel4/moto-aarch64/boot.img
+   fastboot -s <SERIAL> reboot
    ```
-3. **Verify over USB Diagnostics.** First boot takes about 2–3 minutes while `userdata` is initialized at single-sector eMMC speed. Run `build/moto-debug` and confirm `runtime_ready: 1`, `disk_ready: 1`, `startup_status: "TOUCH READY"` and `last_fault_id: 0`. If you have a saved Wi-Fi profile, run `services/usb-diagnostics/host/moto-wifi-profile --saved`.
-4. **Subsequent updates on a slot-A-only unit.** Reach fastboot hands-free with `build/moto-package reboot-bootloader`, then flash only `boot_a` so `boot_b`'s storage volume and `userdata` stay intact (do not run `moto-flash`, which activates slot B):
+3. **Verify over USB Diagnostics and confirm slot A is marked successful.** First boot takes about 2–3 minutes while `userdata` is initialized at single-sector eMMC speed; later boots answer in ~15–20 s. Run `build/moto-debug` and confirm `runtime_ready: 1`, `disk_ready: 1`, `startup_status: "TOUCH READY"` and `last_fault_id: 0`. After the 20 s supervisor health window, check `slot_mark` in `build/moto-debug` for `"running_slot": "_a"`, `"wrote": 1` (slot A's halfword updated to `9f00`, `successful=1` in `misc`), which stops future reboots or battery drains from burning slot A retries and flipping to locked slot B. If you have a saved Wi-Fi profile, run `services/usb-diagnostics/host/moto-wifi-profile --saved`.
+4. **Subsequent updates on a slot-A-only unit.** Reach fastboot hands-free with `build/moto-package reboot-bootloader`, then flash only `boot_a` so `boot_b`'s storage volume and `userdata` stay intact (do not run `moto-flash`, which activates slot B). If `slot-retry-count:_a` is ever low or `0` while `current-slot` is already `a`, toggle `set_active b` then `set_active a` without rebooting between them (`set_active a` alone prints `Slot already set active` and leaves retries unchanged):
    ```sh
    build/moto-package reboot-bootloader
-   fastboot flash boot_a build/sel4/moto/boot.img
-   fastboot reboot
+   fastboot -s <SERIAL> flash boot_a build/sel4/moto-aarch64/boot.img
+   fastboot -s <SERIAL> reboot
    ```
    To return to stock Android later, enter fastboot (Power + Volume Down) and flash the stock `boot.img` back to `boot_a` (and erase `userdata` if it was claimed).
 
-On November 27, 2026, unit `ZY22HM97MT` (running `MBM-2.1-ellis_vzw-4a0a80aa68-231214` on slot A with an empty slot B) was flashed this way with the Sentinel / VioletFS image (`3f48ee4`). On first boot it answered `build/moto-debug` at `counter_ms` 158,273 with `generation: 1`, `runtime_ready: 1`, `disk_ready: 1`, `startup_status: "TOUCH READY"`, `last_fault_id: 0`, `battery_mv: 4100`, `rf_profile: 2` and `wifi_memory_checks: 1`.
+#### Recovering a slot-A-only handset stuck on locked slot B
+
+If a slot-A-only handset runs out of slot A retries (for example on an older AArch32 image that did not mark slot A successful, or after battery-drain boot loops) and switches to a locked `lk_b`, fastboot reports `running-slot: _b`, `This command requires you to first unlock the bootloader`, and refuses `fastboot set_active a`. Recover back to unlocked slot A without touching slot A's bootloader or `userdata`:
+
+1. **Enter fastboot** (hold Power + Volume Down ~10–15 s; if the battery died completely, charge for a few minutes first) and check `fastboot -s <SERIAL> getvar all` for `running-slot`, `version-bootloader`, `slot-retry-count:_a` and `slot-retry-count:_b`.
+2. **If `slot-retry-count:_a` is `0` and `lk_b` is `231214` (same build date as `lk_a`)**, flash the signed older May 2023 `lk.img` (`MBM-2.1-ellis_trac-c971cb77e7-230529`, same `SV=0x02`) to `lk_b` so Motorola's bootloader sees `slot_a_mbm_ver` (`231214`) as newer than `slot_b_mbm_ver` (`230529`) and resets to slot A (`slot A is latest, try it`) once both slots hit 0 retries:
+   ```sh
+   fastboot -s <SERIAL> flash lk_b build/xt2163dl/dl/slot-b/lk.img
+   ```
+3. **Flash signed stock `boot.img` to `boot_b` and exhaust slot B's retries.** Even while locked, `lk_b` accepts the Motorola-signed `S3RHS32.20-42-13-2-3-2` `boot.img` matching `vbmeta_b`. On each reboot, stock `boot_b` fails to mount `system_b` and automatically returns to fastboot while decrementing `slot-retry-count:_b` by 1:
+   ```sh
+   fastboot -s <SERIAL> flash boot_b build/xt2163dl/dl/zip/boot.img
+   # Repeat `fastboot -s <SERIAL> reboot` until slot-retry-count:_b reaches 0
+   ```
+4. **Return to unlocked `lk_a` fastboot.**
+   - If `slot-retry-count:_a` was `> 0`, exhausting slot B boots directly into VioletOS on slot A in RAM-only mode (`disk_ready: 0`, `startup_status: "VOLUME MARKER"`, because `boot_b` temporarily holds stock `boot.img`). `moto-package reboot-bootloader` stalls on the storage flush while `disk_ready: 0`, so hold **Power + Volume Down** (~10 s) to enter `lk_a` fastboot.
+   - If `slot-retry-count:_a` was `0`, LK switches `current-slot` to `a` while still running `lk_b`; run `fastboot -s <SERIAL> reboot bootloader` to reboot into unlocked `lk_a`.
+5. **Restore `boot_b`, refresh slot A retries, and boot AArch64 VioletOS.** Confirm `running-slot: _a` and `fastboot -s <SERIAL> flashing get_unlock_ability` → `Flashing Android images permitted`, then restore the VioletOS image on `boot_b` (and `boot_a` if upgrading), toggle `set_active b` → `set_active a` to restore 7 tries, and reboot:
+   ```sh
+   fastboot -s <SERIAL> flash boot_b build/sel4/moto-aarch64/boot.img
+   fastboot -s <SERIAL> flash boot_a build/sel4/moto-aarch64/boot.img
+   fastboot -s <SERIAL> set_active b
+   fastboot -s <SERIAL> set_active a
+   fastboot -s <SERIAL> reboot
+   ```
+   Once AArch64 VioletOS finishes its 20 s health window, verify `build/moto-debug` shows `disk_ready: 1`, `startup_status: "TOUCH READY"` and `slot_mark.wrote: 1` (`running_slot: "_a"`, slot A marked `9f00`).
+
+On November 27, 2026, unit `ZY22HM97MT` (running `MBM-2.1-ellis_vzw-4a0a80aa68-231214` on slot A with an empty slot B) was flashed on slot A with the AArch32 Sentinel / VioletFS image (`3f48ee4`): `build/moto-debug` answered at `counter_ms` 158,273 with `generation: 1`, `runtime_ready: 1`, `disk_ready: 1`, `startup_status: "TOUCH READY"`, `last_fault_id: 0`, `battery_mv: 4100`, `rf_profile: 2` and `wifi_memory_checks: 1`. On November 29, 2026, after recovering `ZY22HM97MT` from locked slot B using the procedure above, the AArch64 image (`38b95b3`, `4fa68a91…`) booted on slot A with `runtime_ready: 1`, `disk_ready: 1`, `startup_status: "TOUCH READY"`, `last_fault_id: 0`, and `slot_mark` updated slot A in `misc` from `6f00` to `9f00` (`running_slot: "_a"`, `wrote: 1`).
 
 ## Wi-Fi reliability
 
