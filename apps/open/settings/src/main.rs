@@ -33,6 +33,7 @@ fn status() -> Status {
     let bt = violet::fields(&violet::sys("bluetooth"));
     let st = violet::fields(&violet::sys("status"));
     Status {
+        usb_phase: st.get("usb_phase").and_then(|s| s.parse().ok()),
         wifi: wifi::App::summary(),
         bt_on: bt.get("on").is_some_and(|v| v == "1"),
         bt_open: bt.get("open").is_some_and(|v| v == "1"),
@@ -359,7 +360,7 @@ mod preview {
     fn status() -> Status {
         Status {
             wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_linked: true, shield_rules: 3,
-            frozen: vec![], relay: "off".into(), relay_failure: 0, battery: 82, volume: 8, brightness: 100, city: 1,
+            usb_phase: None, frozen: vec![], relay: "off".into(), relay_failure: 0, battery: 82, volume: 8, brightness: 100, city: 1,
             clock_set: true, minute: 29_924_807, // 2026-11-24 02:47 UTC
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
             passcode: true,

@@ -45,6 +45,11 @@ enum {
   FG_VA_IMEM        = 0x0e003000u,
   FG_VA_DMA_EVT     = 0x0e004000u,
   FG_VA_DMA_EP0     = 0x0e005000u,
+  FG_VA_USB_GCC     = 0x0e006000u,
+  FG_VA_PHY_RESET   = 0x0e008000u,
+  FG_VA_PHY_BUS     = 0x0e009000u,
+  FG_VA_PHY_REF     = 0x0e00a000u,
+  FG_VA_USB_PHY     = 0x0e00b000u,
   FG_VA_OPEN_LOG    = 0x0e010000u,
   FG_VA_TOUCH_MBOX  = 0x0e011000u,
   FG_VA_LOG         = 0x0e020000u,
@@ -152,7 +157,7 @@ static unsigned fg_evt_pos, fg_ep0_state, fg_ep0_tx_len;
 static unsigned fg_ep0_rsc[2], fg_ep0_active[2];
 enum fg_usb_phase {
   FG_USB_UNSTARTED, FG_USB_HALTING, FG_USB_CORE_RESET, FG_USB_ENDPOINTS,
-  FG_USB_RUNNING,
+  FG_USB_RUNNING, FG_USB_POWER, FG_USB_CLOCKS, FG_USB_PHY,
 };
 static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
 
@@ -471,12 +476,76 @@ static void fg_do_reset(unsigned mode) {
   seL4_DebugPutChar(0x04);
 }
 
+static volatile unsigned *fg_usb_public_phase;
+
 static void fg_usb_checkpoint(enum fg_usb_phase phase) {
   fg_trace->usb_phase = phase;
+  if (fg_usb_public_phase) *fg_usb_public_phase = phase;
   __asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* Khaje GCC USB30 primary domain and clock branches from the factory DT.
+ * Only touch DWC3 after the power domain and its bus clocks report ready. */
+static bool fg_usb_wait_bits(unsigned reg, unsigned mask, unsigned expected) {
+  unsigned long long start = vm_counter();
+  unsigned long long timeout = vm_counter_frequency() / 100; /* 10 ms */
+  do {
+    if ((fg_rd32(reg) & mask) == expected) return true;
+  } while (vm_counter() - start < timeout);
+  return false;
+}
+
+static void fg_usb_update(unsigned reg, unsigned mask, unsigned value) {
+  fg_wr32(reg, (fg_rd32(reg) & ~mask) | value);
+  (void)fg_rd32(reg);
+}
+
+/* SNPS Femto high-speed PHY, RETUS board tuning from hsphy@1613000. */
+static void fg_usb_delay_us(unsigned us) {
+  unsigned long long start = vm_counter();
+  unsigned long long ticks = (vm_counter_frequency() * us + 999999u) / 1000000u;
+  while (vm_counter() - start < ticks) {}
+}
+
+static void fg_usb_phy_start(void) {
+  unsigned base = FG_VA_USB_PHY;
+  fg_usb_update(FG_VA_PHY_RESET, 1, 1);
+  fg_usb_delay_us(125);
+  fg_usb_update(FG_VA_PHY_RESET, 1, 0);
+  fg_usb_update(base + 0x94, 2, 2); /* common control override */
+  fg_usb_update(base + 0x50, 2, 2); /* power-on reset */
+  fg_usb_update(base + 0x54, 0x70, 0);
+  fg_usb_update(base + 0x58, 0x20, 0x20); /* tune PLL */
+  fg_usb_update(base + 0xa0, 3, 2); /* reference clock */
+  fg_usb_update(base + 0x58, 0x10, 0x10);
+  fg_usb_update(base + 0x60, 1, 1); /* device-mode VBUS valid */
+  fg_wr32(base + 0x6c, 0xa6);
+  fg_wr32(base + 0x70, 0x2a);
+  fg_wr32(base + 0x74, 0x1a);
+  fg_usb_update(base + 0x5c, 1, 1);
+  fg_usb_update(base + 0x64, 0xc, 0xc); /* override suspend during startup */
+  fg_usb_update(base + 0x3c, 1, 1);
+  fg_usb_update(base + 0x54, 4, 0); /* leave analog power-down */
+  fg_usb_update(base + 0x50, 2, 0);
+  fg_usb_update(base + 0x64, 8, 0);
+  fg_usb_update(base + 0x94, 2, 0);
+}
+
 static void fg_dwc3_init(void) {
+  fg_usb_checkpoint(FG_USB_POWER);
+  unsigned gdsc = FG_VA_USB_GCC + 4;
+  fg_wr32(gdsc, fg_rd32(gdsc) & ~1u); /* clear SW_COLLAPSE */
+  if (!fg_usb_wait_bits(gdsc, 1u << 31, 1u << 31)) return;
+
+  fg_usb_checkpoint(FG_USB_CLOCKS);
+  /* Master, sleep, UTMI, configuration AXI, system AXI. */
+  static const unsigned branches[] = {0x10, 0x14, 0x18, 0x84, 0x80};
+  for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
+    unsigned reg = FG_VA_USB_GCC + branches[i];
+    fg_wr32(reg, fg_rd32(reg) | 1u);
+    if (!fg_usb_wait_bits(reg, 1u << 31, 0)) return;
+  }
+
   fg_usb_checkpoint(FG_USB_HALTING);
   fg_wr32(FG_R_DCTL, fg_rd32(FG_R_DCTL) & ~(1u << 31));
   unsigned i;
@@ -484,6 +553,18 @@ static void fg_dwc3_init(void) {
     if (fg_rd32(FG_R_DSTS) & (1u << 22)) break;
   if (i == 100000u) return;
 
+  fg_usb_checkpoint(FG_USB_PHY);
+  fg_usb_update(FG_VA_PHY_REF, 1, 1);
+  fg_usb_update(FG_VA_PHY_BUS + 8, 1, 1);
+  if (!fg_usb_wait_bits(FG_VA_PHY_BUS + 8, 1u << 31, 0)) return;
+  fg_usb_phy_start();
+  /* High-speed device: clock PIPE from UTMI while the SS PHY is off. */
+  unsigned mux = FG_VA_QSCRATCH + 0x808;
+  fg_usb_update(mux, 1u << 8, 1u << 8);
+  fg_usb_delay_us(5);
+  fg_usb_update(mux, 9, 9);
+  fg_usb_delay_us(5);
+  fg_usb_update(mux, 1u << 8, 0);
   fg_usb_checkpoint(FG_USB_CORE_RESET);
   fg_wr32(FG_R_DCTL, 1u << 30);
   for (i = 0; i < 1000000u; i++)
@@ -513,7 +594,10 @@ static void fg_dwc3_init(void) {
   fg_depcmd(1, 2, 1, 0, 0);
   fg_wr32(FG_R_DALEPENA, 0x3u);
   fg_ep0_arm_setup();
-  if (fg_trace->usb_cmd_error) return;
+  if (fg_trace->usb_cmd_error) {
+    if (fg_usb_public_phase) *fg_usb_public_phase = 0x80000000u | fg_trace->usb_cmd_error;
+    return;
+  }
   fg_wr32(FG_R_DCTL, fg_rd32(FG_R_DCTL) | (1u << 31));
   fg_usb_checkpoint(FG_USB_RUNNING);
   fg_usb_ready = 1;
@@ -530,7 +614,15 @@ static void fg_dwc3_poll(void) {
     cnt -= 4u;
     if (ev & 1u) {
       unsigned type = (ev >> 8) & 0xfu;
-      if (type == 1u) {
+      if (type == 0u) {
+        /* Forget the old host's pending control request. Bus reset on
+         * the next attach arms a fresh SETUP transfer. */
+        fg_reset_mode = 0;
+        fg_ep0_end(1);
+        fg_ep0_end(0);
+        fg_ep0_state = 0;
+      } else if (type == 1u) {
+        fg_reset_mode = 0;
         fg_trace->usb_reset++;
         fg_ep0_end(1);
         if (fg_ep0_state != 0) fg_ep0_end(0);
@@ -600,9 +692,17 @@ void fogona_usb_tick(void) {
 }
 
 static void fg_usb_main(void) {
+  unsigned long long last_attempt = vm_counter();
   fg_dwc3_init();
   for (;;) {
     if (tk_ready) tk_wait(fg_usb_notify);
+    if (!fg_usb_ready && vm_counter() - last_attempt > 2 * vm_counter_frequency()) {
+      fg_trace->usb_cmd_error = 0;
+      fg_ep0_active[0] = fg_ep0_active[1] = 0;
+      fg_reset_mode = 0;
+      fg_dwc3_init();
+      last_attempt = vm_counter();
+    }
     fg_dwc3_poll();
     ++fg_usb_polls;
     if (!tk_ready) seL4_Yield();
@@ -689,6 +789,13 @@ static void fogona_wire_devices(void) {
     if (fg_low_devices[i].pa == 0x04804000u)
       fg_radio_window(FG_WLAN_RPM, 0x7000u, seL4_AllRights);
 #endif
+    if (fg_low_devices[i].pa == 0x03e04000u) {
+      device(0, 0x0141a000u, FG_VA_USB_GCC, 12);
+      device(0, 0x0141c000u, FG_VA_PHY_RESET, 12);
+      device(0, 0x0141d000u, FG_VA_PHY_BUS, 12);
+      device(0, 0x0149f000u, FG_VA_PHY_REF, 12);
+      device(0, 0x01613000u, FG_VA_USB_PHY, 12);
+    }
     device(0, fg_low_devices[i].pa, 0x0c000000u + i * PAGE, 12);
     fg_low_devices[i].frame = WINDOW_FIRST;
     fg_low_devices[i].pieces = WINDOW_COUNT;
@@ -864,6 +971,11 @@ static void fogona_map_devices(void) {
 }
 
 static void fogona_open_memory(struct task *t) {
+  /* Export only the numeric USB startup phase to Open Runtime. */
+  seL4_CPtr usb_status = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(usb_status, &bootstrap, 0x0e007000u, seL4_AllRights);
+  map_shared(usb_status, t, 0x09b10000u, seL4_CanRead);
+  fg_usb_public_phase = (volatile unsigned *)0x0e007000u;
   fg_bar(4, tk_ready ? 0xff38df82u : 0xffffd030u); /* green if tk_ready=1, yellow if tk_ready=0 */
   fg_wire_stage = 6;
   mapping = t;

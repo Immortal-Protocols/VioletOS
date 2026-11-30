@@ -317,6 +317,9 @@ the RAM console across reset.
 | 2 | Requested a device core reset |
 | 3 | Configured control endpoints and armed the setup transfer |
 | 4 | Started the controller |
+| 5 | Enabled the USB power domain |
+| 6 | Enabled the USB clocks |
+| 7 | Started the high-speed transceiver |
 
 `usb_reset`, `usb_connect` and `usb_setup` count USB bus resets,
 connection-complete events and setup packets. `usb_cmd_error` saves the first
@@ -362,3 +365,19 @@ earlier in the session.
 Unplugging and reconnecting the cable with Settings open also left the
 Mac’s USB registry empty. Selecting Android A for temporary trials gave
 a working ADB route back to Fastboot when a reset ignored the IMEM request.
+
+Settings → About shows the last USB startup step on the running handset.
+An endpoint failure shows the endpoint number, command and hardware status.
+The USB worker retries failed startup after two seconds.
+
+On the installed image, bringing up the GCC USB domain and bus clocks alone
+reached “Preparing endpoints” while the Mac saw no device. After adding
+the Femto USB2 PHY reset and board tuning, selecting UTMI as the high-speed
+controller clock and enabling retries, a normal slot B boot enumerated as
+`VioletOS Fogona`. The Mac read status and logs, opened Settings by sending
+touch events, and continued to receive replies after Wi-Fi obtained a DHCP
+lease. After a manual reboot and cable reconnection, the Mac again read logs,
+opened Settings and observed DHCP with zero endpoint errors. Finger touch
+briefly stopped responding before that reboot and worked afterward.
+The tested image SHA-256 was
+`462c11c3dcd19052456a7b551b2da6b67859bb09feb1f46eafb74dd87ab8d713`.
