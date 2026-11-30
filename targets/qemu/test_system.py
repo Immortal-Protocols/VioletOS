@@ -292,7 +292,7 @@ time.sleep(2)
 
 # ---- 5. A passcode, for the next boot (was targets/qemu/test_trusted_ui.py) ----
 n = everything().count("settings: Menu")
-tap(108, 63)  # Back (apps/lib/violet HOME_BOX) to the Settings menu
+tap(108, 110)  # Back (apps/lib/violet HOME_BOX) to the Settings menu
 until("the Settings menu", lambda: everything().count("settings: Menu") > n, 10)
 time.sleep(0.5)
 tap(360, 240 + 6 * 116 + 50)  # Passcode, the menu's seventh row
