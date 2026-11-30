@@ -340,3 +340,21 @@ network. USB reported one bus reset, one connection and setup traffic
 with zero endpoint errors, and remained responsive after DHCP. The host
 sent a reboot-to-bootloader request, then lost USB without seeing Fastboot
 again. Retention of the new counters across that reset remains unverified.
+
+The untimed image from PR #78 at `f7f115f` (SHA-256
+`c926f8473b8c6a2d066455e47d35a5bed528720a2f8c22341bbaa7845e8e9fa7`)
+passed the temporary Settings scan, saved-network join and DHCP check. Fastboot
+wrote those exact bytes to `boot_b`, selected B with seven retries, and rebooted.
+The operator opened Settings by finger and saw Wi-Fi connected on the installed
+boot. The Mac did not enumerate a USB device. This isolates the symptom from
+Home, touch and Wi-Fi. With Android A selected as a fallback, a separate
+warm-reset experiment reached Android after acknowledging the USB request for
+Fastboot. ADB then returned the phone to Fastboot.
+
+The stock RETUS vendor image includes `libboot_control_qti.so`. Its
+`mark_boot_successful` entry has distinct misc and GPT implementations. The
+GPT path selects the running slot, updates the success attribute in both GPT
+copies and recomputes their CRCs. The G Pure’s misc-record writer alone is
+insufficient evidence for enabling the same writer on Fogona. Fastboot
+reported four tries remaining on B before the fresh install, down from six
+earlier in the session.
