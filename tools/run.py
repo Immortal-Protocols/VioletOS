@@ -159,7 +159,9 @@ def finish(process):
         process.kill()
         process.wait()
 
-def main(viewer):
+def main(viewer, watchdog=False):
+    # watchdog: the fixture's watchdog register enabled (machine), as
+    # targets/qemu/test_open_apps.py checks it on CI's one boot.
     IMAGE = image_for()
     with tempfile.TemporaryDirectory(prefix="violet-qemu-") as tmp, endpoint_peer() as peer:
         ram = Path(tmp)/"guest.ram"
@@ -179,7 +181,7 @@ def main(viewer):
         catalogs=launch_catalogs(state_dir)
         selected=catalogs[0]
         last_source=1
-        cmd = machine(disk=disk,catalogs=catalogs,peer=peer) + ["-object", f"memory-backend-file,id=ram,size=1G,mem-path={ram},share=on",
+        cmd = machine(watchdog=watchdog,disk=disk,catalogs=catalogs,peer=peer) + ["-object", f"memory-backend-file,id=ram,size=1G,mem-path={ram},share=on",
                            "-machine", "memory-backend=ram", "-serial", "stdio"]
         monitor_path=Path(tmp)/"power.sock"
         cmd+=["-qmp",f"unix:{monitor_path},server=on,wait=off"]
