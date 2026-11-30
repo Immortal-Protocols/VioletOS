@@ -1267,6 +1267,12 @@ impl Runtime {
         // "@sys frames" or "@sys bench tap X Y N": measurements, answered in the log;
         // "@sys bt LINE": a line for the Bluetooth host (btlink.rs), its answers logged as "bt-usb:".
         if let Some(line) = path.strip_prefix("@sys ") {
+            // "@sys trace NAME" logs the failed calls of /apps/NAME's programs; "@sys trace" stops.
+            if let Some(name) = line.strip_prefix("trace") {
+                syscall::set_trace(name.trim());
+                log!("trace: {}", if name.trim().is_empty() { "off" } else { name.trim() });
+                return;
+            }
             // The power key's two short presses, from the cable (measuring
             // screen-off power without a hand on the phone).
             if line == "screen off" || line == "screen on" {

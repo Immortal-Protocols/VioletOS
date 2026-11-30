@@ -75,6 +75,26 @@ fn epoch() -> u64 {
     option_env!("VIOLET_BUILD_EPOCH").and_then(|s| s.parse().ok()).unwrap_or(1_795_000_000)
 }
 
+/// A developer trace (USB "@sys trace NAME"): every failed call of the apps
+/// started from /apps/NAME is logged with its errno and the last path it
+/// named. Empty: off. The runtime's loop is single-threaded.
+static mut TRACE: String = String::new();
+static mut TRACE_PATH: String = String::new();
+pub fn set_trace(name: &str) {
+    unsafe { *core::ptr::addr_of_mut!(TRACE) = String::from(name) };
+}
+fn traced(path: &str) -> bool {
+    let t = unsafe { &*core::ptr::addr_of!(TRACE) };
+    !t.is_empty() && path.strip_prefix("/apps/").and_then(|r| r.strip_prefix(t.as_str())).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+fn trace_path(p: &str) {
+    let t = unsafe { &mut *core::ptr::addr_of_mut!(TRACE_PATH) };
+    if !unsafe { &*core::ptr::addr_of!(TRACE) }.is_empty() {
+        t.clear();
+        t.push_str(p);
+    }
+}
+
 pub enum Outcome {
     Done(i32),
     Block(Wait, Option<u64>),
@@ -173,6 +193,7 @@ impl Runtime {
             // Violet Shield: a quarantined app cannot send, on old connections either.
             Done(EACCES)
         } else {
+            trace_path("");
             // What this call may change, for the threads waiting on it (waitset.rs).
             let keys = self.arg_keys(i, &mrs[..4]);
             if matches!(number, 11 | 387 | 436) {
@@ -184,6 +205,12 @@ impl Runtime {
             }
             #[cfg(target_arch = "aarch64")]
             let o = self.after64(i, o);
+            if let Done(r) = o {
+                if r < 0 && !matches!(-r, 4 | 11 | 110) && traced(&self.apps[i].as_ref().unwrap().path) {
+                    let p = unsafe { &*core::ptr::addr_of!(TRACE_PATH) };
+                    crate::log!("trace {}: call {} ({:#x}) = {} {}", self.apps[i].as_ref().unwrap().pid, number, mrs[0], r, p);
+                }
+            }
             // Violet Shield: UDP bytes count toward the exfiltration limit too.
             if let Done(r) = o { self.shield_after(i, number, mrs[0] as i32, r); }
             self.note_cloexec(i, number, mrs, o)
@@ -309,6 +336,7 @@ impl Runtime {
             }
         };
         let path = fs::normalize(&base, &path);
+        trace_path(&path);
         // The passcode record is the runtime's alone (trusted_ui.rs).
         if super::trusted_ui::private_path(&path) {
             return Err(ENOENT);
@@ -891,7 +919,12 @@ impl Runtime {
                 if self.fs.stat(&p).is_none() { if let Some(o) = self.gate_change(i, &p) { return o; } }
                 // Policy (manifest.rs): a folder the app can see keeps its EEXIST.
                 let seen = self.fs.stat(&p).is_some() && self.path_allowed(i, &p, false).is_ok();
-                if !seen { if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); } }
+                // As on Linux, a name that exists is EEXIST before any write
+                // permission: `mkdir -p` (Ladybird's Core::Directory::create)
+                // makes every parent and expects EEXIST for /data itself, which
+                // the file bridge would refuse as a write.
+                if seen { return Done(EEXIST); }
+                if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); }
                 let who = self.who(i, &p);
                 Done(match self.fs.mkdir_as(&who, &p) { Ok(()) => 0, Err(e) => e })
             }
@@ -1314,6 +1347,15 @@ impl Runtime {
                 _ => Done(e),
             };
         }
+        // Small read-only /proc texts (`proc_text`), read like a file to its end.
+        if let Some(text) = self.proc_text(i, &path) {
+            if flags & O_ACCMODE != 0 {
+                return Done(EACCES);
+            }
+            let buffer = Rc::new(RefCell::new(text.into_bytes().into_iter().collect::<alloc::collections::VecDeque<u8>>()));
+            let kind = Kind::Pipe { buffer, write: false, peer_open: Rc::new(RefCell::new(0u32)) };
+            return Done(self.install(i, OpenFile::new(kind, flags), 0));
+        }
         let kind = match path.as_str() {
             "/dev/violet/screen" => {
                 if let Err(e) = self.surface(i) {
@@ -1428,6 +1470,33 @@ impl Runtime {
             }
         };
         Done(self.install(i, OpenFile::new(kind, flags), 0))
+    }
+
+    /// The /proc files programs read for facts about themselves, as Linux
+    /// writes them: /proc/self/status (and /proc/PID/status of the caller;
+    /// Ladybird's Core::Process::is_being_debugged reads TracerPid and fails
+    /// without it), /proc/self/cgroup, and /proc/sys/vm/overcommit_memory
+    /// (mimalloc). None for any other path.
+    fn proc_text(&self, i: usize, path: &str) -> Option<String> {
+        let app = self.apps[i].as_ref()?;
+        let own = alloc::format!("/proc/{}/", app.pid);
+        let rest = path.strip_prefix("/proc/self/").or_else(|| path.strip_prefix(own.as_str()));
+        match rest {
+            Some("status") => {
+                let name = app.path.rsplit('/').next().unwrap_or("");
+                let threads = app.threads.len().max(1);
+                Some(alloc::format!(
+                    "Name:\t{name:.15}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{ppid}\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nFDSize:\t{fds}\nGroups:\t\nThreads:\t{threads}\nSigQ:\t0/0\nCpus_allowed_list:\t0-{cpus}\n",
+                    pid = app.pid,
+                    ppid = match app.sig.ppid { 0 => 1, p => p },
+                    fds = app.fds.len().max(64),
+                    cpus = sys::cores().max(1) - 1,
+                ))
+            }
+            Some("cgroup") => Some(String::from("0::/\n")),
+            _ if path == "/proc/sys/vm/overcommit_memory" => Some(String::from("0\n")),
+            _ => None,
+        }
     }
 
     fn read(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> Outcome {
