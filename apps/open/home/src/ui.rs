@@ -65,6 +65,8 @@ pub fn apps(listing: &str) -> Vec<App> {
 #[derive(Clone, Default, PartialEq)]
 pub struct Shield {
     pub known: bool,
+    /// The link to the Mac is on (Settings › Phone Link; off by default).
+    pub on: bool,
     pub linked: bool,
     pub warnings: u32,
 }
@@ -478,6 +480,8 @@ fn pill(c: &mut Canvas, f: &Fonts, s: &State) {
         format!("Shield · {count} alert{suffix}")
     } else if s.shield.linked {
         "Shield · Linked".to_string()
+    } else if !s.shield.on {
+        "Shield · Off".to_string()
     } else {
         "Shield · Waiting".to_string()
     };

@@ -39,6 +39,7 @@ fn status() -> Status {
         bt_open: bt.get("open").is_some_and(|v| v == "1"),
         bt_bonds: bt.get("bonds").and_then(|v| v.parse().ok()).unwrap_or(0),
         shield_known: sh.contains_key("linked"),
+        shield_on: sh.get("on").is_some_and(|v| v == "1"),
         shield_linked: sh.get("linked").is_some_and(|v| v == "1"),
         shield_rules: sh.get("rules").and_then(|v| v.parse().ok()).unwrap_or(0),
         frozen: sh.get("frozen").filter(|v| *v != "-").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default(),
@@ -140,6 +141,17 @@ impl App {
             }
             Hit::PowerOff => self.confirm = Some(pages::CONFIRM_POWER),
             Hit::Row(i) => self.go(MENU[i].0),
+            Hit::Shield => {
+                let on = !self.status.shield_on;
+                let answer = violet::sys(if on { "shield-link on" } else { "shield-link off" });
+                println!("settings: Violet Shield {} -> {answer}", if on { "on" } else { "off" });
+                self.note = match answer.as_str() {
+                    "ok saved" => String::new(),
+                    "ok unsaved" => "Couldn't save: this lasts until restart".into(),
+                    _ => "Couldn't change Violet Shield".into(),
+                };
+                self.refresh();
+            }
             Hit::Relay => {
                 let answer = if self.relay_on { violet::sys("relay off") } else { violet::sys(&format!("relay on {}", self.code)) };
                 if answer == "ok" {
@@ -359,7 +371,7 @@ mod preview {
 
     fn status() -> Status {
         Status {
-            wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_linked: true, shield_rules: 3,
+            wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3,
             usb_phase: None, frozen: vec![], relay: "off".into(), relay_failure: 0, battery: 82, volume: 8, brightness: 100, city: 1,
             clock_set: true, minute: 29_924_807, // 2026-11-24 02:47 UTC
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
@@ -373,6 +385,20 @@ mod preview {
         assert_eq!(a.len(), 2);
         assert_eq!(a[0].title, "Dice");
         assert_eq!(a[1].title, "raw");
+    }
+
+    #[test]
+    fn shield_is_off_until_turned_on_here() {
+        let mut s = status();
+        s.shield_on = false;
+        s.shield_linked = false;
+        assert_eq!(pages::menu_value(&s, Section::PhoneLink), ("Shield off".into(), false));
+        let v = pages::View { section: Section::PhoneLink, status: &s, code: "3FA94C0B17DE", relay_on: false, pressed: None, confirm: None, note: "" };
+        let b = pages::SHIELD_BUTTON;
+        assert_eq!(pages::hit(&v, b.x0 + 10, b.y0 + 10), Some(Hit::Shield));
+        s.shield_on = true;
+        s.shield_linked = true;
+        assert_eq!(pages::menu_value(&s, Section::PhoneLink), ("Shield linked".into(), true));
     }
 
     #[test]

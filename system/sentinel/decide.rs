@@ -202,7 +202,7 @@ pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
 pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
     match (w.next()?, w.next()) {
-        ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-mode" | "shield-release" | "update", _) => Some(Cap::System),
+        ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update", _) => Some(Cap::System),
         ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) => Some(Cap::WifiAdmin),
         ("mic", _) => Some(Cap::Mic),
         ("sound" | "volume", _) => Some(Cap::AudioOut),

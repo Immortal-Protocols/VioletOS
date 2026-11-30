@@ -132,8 +132,13 @@ struct Install {
 struct Agent {
     emulator: bool,
     local_pending: bool,
+    /// The Mac offers Violet Shield (its hello).
     shield_requested: bool,
     shield_polled: Option<Instant>,
+    /// The phone's own choice (Settings › Phone Link, "shield-link"): off
+    /// unless the user turned it on. Nothing Shield goes to the Mac while off.
+    shield_on: bool,
+    shield_checked: Option<Instant>,
     me: Identity,
     saved: Saved,
     /// Our relay: the shared setting "relay", else the built-in one.
@@ -451,10 +456,12 @@ impl Agent {
         self.session = Some(session);
         self.shield_requested = false;
         self.shield_polled = None;
+        self.shield_on = shield_link_on();
+        self.shield_checked = Some(Instant::now());
         self.status = format!("Connected to {}", self.mac_name());
         let listening = !self.muted;
         let device = if self.emulator { "VioletOS emulator" } else { "Moto G Pure" };
-        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_arch": true, "speech_mulaw": true}));
+        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_arch": true, "speech_mulaw": true, "shield": self.shield_on}));
         self.update_mic();
         self.direct_fails = 0;
         self.start_direct();
@@ -478,7 +485,7 @@ impl Agent {
                 let _ = self.speech.send(voice::Speech::Pcm(seg, voice::unmulaw(&body[4..])));
             }
             0x33 => self.locomo.part(body),
-            0x32 if self.shield_requested && body.len() <= 512 => {
+            0x32 if self.shield_requested && self.shield_on && body.len() <= 512 => {
                 violet::sys(&format!("shield-agent push {}", secure::hex(body)));
             }
             0x30 if body.len() >= 4 => {
@@ -495,7 +502,22 @@ impl Agent {
     }
 
     fn poll_shield(&mut self) {
-        if !self.shield_requested || self.session.is_none()
+        if self.session.is_none() {
+            return;
+        }
+        // Follow Settings: tell the Mac when the choice changes, so it starts
+        // or stops its side (scoring, shield-verdicts.jsonl).
+        if self.shield_checked.map_or(true, |at| at.elapsed() >= Duration::from_secs(2)) {
+            self.shield_checked = Some(Instant::now());
+            let on = shield_link_on();
+            if on != self.shield_on {
+                self.shield_on = on;
+                self.shield_polled = None;
+                println!("agent: Violet Shield {}", if on { "on" } else { "off" });
+                self.send_json(json!({"t": "shield", "on": on}));
+            }
+        }
+        if !self.shield_requested || !self.shield_on
             || self.shield_polled.is_some_and(|last| last.elapsed() < Duration::from_millis(250)) {
             return;
         }
@@ -859,6 +881,11 @@ impl Agent {
     }
 }
 
+/// Settings' choice for Violet Shield's link to the Mac (runtime "shield-link").
+fn shield_link_on() -> bool {
+    violet::sys("shield-link").trim() == "on"
+}
+
 /// Python apps need /bin/python3, which the handset gets as an installed package.
 /// One built for the other architecture (a 32-bit package kept across the move to
 /// the 64-bit system) cannot run, so it does not count: the Mac installs this one's.
@@ -1077,6 +1104,8 @@ fn main() {
         local_pending: false,
         shield_requested: false,
         shield_polled: None,
+        shield_on: false,
+        shield_checked: None,
         me,
         saved,
         using: relay.clone(),

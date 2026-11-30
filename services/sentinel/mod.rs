@@ -698,6 +698,20 @@ impl Sentinel {
         commands
     }
 
+    /// The Mac link was turned off (Settings): close it and drop what waits
+    /// for it. Nothing reconnects until `tick` runs again.
+    pub fn stop(&mut self) {
+        if let Link::Up { slot } | Link::Connecting { slot, .. } = self.link {
+            net::close(slot);
+        }
+        self.observer.reset();
+        self.link = Link::Down { retry_at_ns: 0 };
+        self.offline.clear();
+        self.rx.clear();
+        self.tx.clear();
+        crate::log!("sentinel: link to the Mac off");
+    }
+
     /// The Shield's mode changed; the companion sees it in the measurement chain.
     pub fn note_mode(&mut self, mode: u8) {
         self.chain.extend(MEASURE_MODE, &sha256(&[mode]));
