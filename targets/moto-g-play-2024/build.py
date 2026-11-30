@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import importlib.util
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -76,10 +77,18 @@ def build_kernel(out, timeout_sec=0):
         src / "include/arch/arm/arch/object/ellis_timer.h",
         (REPO / "kernel/sel4/aarch64/ellis_timer.h").read_bytes(),
     )
+    parent.update(src / "include/fogona_reset_trace.h", (HERE / "reset_trace.h").read_bytes())
     constants = Path("sel4/plat/api/constants.h")
     headers = src / "libsel4/sel4_plat_include"
     (headers / "fogona" / constants).parent.mkdir(parents=True, exist_ok=True)
     parent.update(headers / "fogona" / constants, (headers / "imx8mm-evk" / constants).read_bytes())
+
+    # Upgrade existing builds that grouped the RAM console with 4 KiB UARTs.
+    migration = HERE / "fogona-console.patch"
+    git_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)}
+    if subprocess.run(["git", "apply", "--check", migration], cwd=src, env=git_env,
+                      stderr=subprocess.DEVNULL).returncode == 0:
+        subprocess.run(["git", "apply", migration], cwd=src, env=git_env, check=True)
 
     for patch in (
         REPO / "kernel/sel4/aarch64/linux-svc.patch",
@@ -142,6 +151,12 @@ def build_kernel(out, timeout_sec=0):
         env=env,
         check=True,
     )
+    # The DT reserves the whole console even when seL4 maps only one frame.
+    # Check the compiled board's actual mappings before packaging it.
+    devices = (kernel / "gen_headers/plat/machine/devices_gen.h").read_text()
+    frames = {int(pa, 16) for pa in re.findall(r"\.paddr = (0x[0-9a-fA-F]+),", devices)}
+    if not all(pa in frames for pa in range(0xaf000000, 0xaf010000, 4096)):
+        sys.exit("Fogona kernel must map all 16 pages of the 64 KiB RAM console.")
     return kernel
 
 

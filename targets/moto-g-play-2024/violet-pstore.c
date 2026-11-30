@@ -5,7 +5,8 @@
 #include <plat/machine/devices_gen.h>
 
 #define PSTORE_SIG 0x43474244u
-#define PSTORE_LIMIT (0x10000u - 16u)
+#include <fogona_reset_trace.h>
+#define PSTORE_LIMIT (FG_TRACE_OFFSET - 16u)
 
 #ifdef CONFIG_PRINTING
 static void pstore_raw_putc(unsigned char c)

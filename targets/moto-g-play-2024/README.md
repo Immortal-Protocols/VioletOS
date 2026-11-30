@@ -257,6 +257,23 @@ A host replay also verified that an RMTFS
 reply blocked by the transmit queue or a missing peer receive buffer is
 sent once when capacity returns.
 
+### Kernel console freeze
+
+The Fogona RAM console occupies 64 KiB at `0xaf000000`. The kernel
+inherited a 4 KiB mapping from the serial UART device rule. With its
+12-byte header, the console could hold 4,084 bytes of output before the
+next character touched an unmapped kernel address. This made a busy
+WLAN boot freeze at different times as interrupt diagnostics accumulated.
+An archived image last returned 3,958 console bytes before the watchdog
+reset. On the corrected handset a 140-byte `Spurious interrupt!` record
+crossed the boundary, from byte offset 4,037 to 4,177 of the payload.
+USB continued serving diagnostics and Home completed its HTTPS request.
+
+The build checks that seL4 generated all sixteen console frame mappings.
+The last 64 bytes of the reservation hold numeric timekeeper, USB, Radio
+and modem progress. When the record survives a warm reset, the next
+VioletOS boot includes it in the `prev_*` fields of USB status.
+
 ## Boot slots and handset acceptance
 
 On November 28, 2026, stock Android completed boot on slot A and the

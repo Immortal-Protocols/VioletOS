@@ -1,4 +1,5 @@
 #pragma once
+#include "reset_trace.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
 #endif
@@ -139,6 +140,9 @@ static unsigned long long fg_trial_pet;
 #endif
 static seL4_CPtr fg_usb_thread, fg_usb_notify;
 static volatile unsigned fg_usb_polls;
+static struct fg_trace fg_previous;
+static volatile struct fg_trace *const fg_trace =
+    (volatile struct fg_trace *)(FG_VA_LOG + FG_TRACE_OFFSET);
 static char fg_usb_stack[4096] __attribute__((aligned(16)));
 static unsigned long fg_pa_evt, fg_pa_ep0;
 static volatile unsigned *fg_evt_buf;
@@ -241,6 +245,16 @@ static unsigned fg_append_kv(unsigned char *dst, unsigned pos, unsigned cap, con
 static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   unsigned p = 0;
   p = fg_append_str(dst, p, cap, "=== VioletOS AArch64 (fogona) ===\n");
+  if (fg_previous.magic == FG_TRACE_MAGIC) {
+    p = fg_append_kv(dst, p, cap, "prev_epoch   ", fg_previous.epoch);
+    p = fg_append_kv(dst, p, cap, "prev_ticks   ", fg_previous.tk);
+    p = fg_append_kv(dst, p, cap, "prev_usb     ", fg_previous.usb);
+    p = fg_append_kv(dst, p, cap, "prev_enter   ", fg_previous.enter);
+    p = fg_append_kv(dst, p, cap, "prev_exit    ", fg_previous.exit);
+    p = fg_append_kv(dst, p, cap, "prev_stage   ", fg_previous.stage);
+    p = fg_append_kv(dst, p, cap, "prev_modem   ", fg_previous.modem);
+    p = fg_append_kv(dst, p, cap, "prev_console ", fg_previous.console_bytes);
+  }
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
@@ -505,6 +519,19 @@ static volatile unsigned long long fg_boot_start;
 
 void fogona_usb_tick(void) {
   fg_tk_ticks++;
+  if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
+    fg_trace->tk = fg_tk_ticks;
+    fg_trace->usb = fg_usb_polls;
+    fg_trace->console_bytes = ((volatile unsigned *)FG_VA_LOG)[2];
+#ifdef FOGONA_WLAN_LOADER
+    if (fg_wlan_status) {
+      fg_trace->enter = fg_wlan_status->poll_enter;
+      fg_trace->exit = fg_wlan_status->poll_exit;
+      fg_trace->stage = fg_wlan_status->stage;
+      fg_trace->modem = fg_wlan_status->modem_state;
+    }
+#endif
+  }
   if (fg_usb_notify) tk_signal(fg_usb_notify);
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
   if (fg_boot_start) {
@@ -829,6 +856,15 @@ static void fogona_display_map(void) {
   }
   /* Map 64 KiB pstore/seL4 console log AFTER 0x5c000000 (strictly ascending PA). */
   device(0, FG_PA_LOG, FG_VA_LOG, 16);
+  if (fg_trace->magic == FG_TRACE_MAGIC && fg_trace->version == 1)
+    fg_previous = *fg_trace;
+  fg_trace->magic = 0;
+  fg_trace->version = 1;
+  fg_trace->tk = fg_trace->usb = fg_trace->enter = fg_trace->exit = 0;
+  fg_trace->modem = fg_trace->stage = fg_trace->console_bytes = 0;
+  fg_trace->epoch = fg_previous.epoch + 1;
+  __asm__ volatile("dsb sy" ::: "memory");
+  fg_trace->magic = FG_TRACE_MAGIC;
   fg_log_mapped = 1;
   fg_wire_stage = 9;
   fg_bar(6, 0xff38df82u);

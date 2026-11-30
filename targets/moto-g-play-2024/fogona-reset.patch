@@ -48,14 +48,22 @@
        # controller
        - index: 1
          kernel: GIC_V2_CONTROLLER_PPTR
-@@ -164,6 +164,7 @@
+@@ -160,6 +160,15 @@
+       - index: 0
+         kernel: WDT1_PPTR
+         user: true
++  # Fogona uses the full 64 KiB reserved RAM console.
++  - compatible:
++      - violet,pstore-console
++    regions:
++      - index: 0
++        kernel: UART_PPTR
++        macro: CONFIG_PRINTING
++        user: true
++        kernel_size: 0x10000
+   # various serial consoles (`grep <compatible> serial/*`)
    - compatible:
        - amlogic,meson-gx-uart
-       - arm,pl011
-+      - violet,pstore-console
-       - brcm,bcm2835-aux-uart
-       - fsl,imx6q-uart
-       - fsl,imx8qxp-lpuart
 --- a/src/arch/arm/machine/gic_v3.c
 +++ b/src/arch/arm/machine/gic_v3.c
 @@ -197,7 +197,7 @@
