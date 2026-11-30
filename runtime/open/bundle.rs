@@ -27,6 +27,15 @@ pub const MAX_METADATA: u32 = 4 << 20;
 pub const MAX_ENTRIES: u32 = 16_384;
 pub const HEADER_SIZE: usize = 64;
 
+/// Header flag: the metadata ends with a SHA-256 for every chunk of the
+/// payload (tools/vbundle.py HDR_CHUNKED). The payload starts at the end of
+/// the metadata rounded up to a chunk, every file starts on a chunk, and the
+/// sealed directory holds the hash of the metadata alone: a chunk is checked
+/// against its table entry when it is first read (`check_chunk`).
+pub const HDR_CHUNKED: u32 = 1;
+/// The only chunk size this runtime reads (64 KiB: one Storage window).
+pub const CHUNK_SHIFT: u32 = 16;
+
 pub const FLAG_REG: u16 = 0;
 pub const FLAG_EXEC: u16 = 1;
 pub const FLAG_SYMLINK: u16 = 2;
@@ -45,9 +54,20 @@ pub struct Header {
     pub entry_path_offset: u32,
     pub entry_path_len: u32,
     pub total_size: u32,
+    /// HDR_CHUNKED: the chunk table's place in the metadata (else 0, 0).
+    pub chunk_table_offset: u32,
+    pub chunk_table_len: u32,
 }
 
 impl Header {
+    pub fn chunked(&self) -> bool {
+        self.flags & HDR_CHUNKED != 0
+    }
+    /// Where the chunked payload starts (the metadata's end on a chunk).
+    pub fn payload_start(&self) -> Option<u32> {
+        let chunk = 1u32 << CHUNK_SHIFT;
+        self.metadata_end()?.checked_add(chunk - 1).map(|e| e & !(chunk - 1))
+    }
     /// End of the metadata prefix that must be read to mount the bundle.
     pub fn metadata_end(&self) -> Option<u32> {
         let mut end = HEADER_SIZE as u32;
@@ -55,6 +75,7 @@ impl Header {
             (self.index_offset, self.index_len),
             (self.manifest_offset, self.manifest_len),
             (self.entry_path_offset, self.entry_path_len),
+            (self.chunk_table_offset, self.chunk_table_len),
         ] {
             if len > 0 {
                 end = end.max(off.checked_add(len)?);
@@ -135,6 +156,17 @@ pub fn parse_header(data: &[u8]) -> Result<Header, &'static str> {
     if manifest_len > 0 && manifest_offset < HEADER_SIZE as u32 {
         return Err("bad bundle manifest bounds");
     }
+    if flags & !HDR_CHUNKED != 0 {
+        return Err("unknown bundle flags");
+    }
+    let (chunk_table_offset, chunk_table_len) = if flags & HDR_CHUNKED != 0 {
+        if u32_le(data, 56) != CHUNK_SHIFT {
+            return Err("unsupported bundle chunk size");
+        }
+        (u32_le(data, 48), u32_le(data, 52))
+    } else {
+        (0, 0)
+    };
     let h = Header {
         version,
         flags,
@@ -146,10 +178,21 @@ pub fn parse_header(data: &[u8]) -> Result<Header, &'static str> {
         entry_path_offset,
         entry_path_len,
         total_size,
+        chunk_table_offset,
+        chunk_table_len,
     };
     let meta_end = h.metadata_end().ok_or("bundle metadata overflow")?;
     if meta_end > MAX_METADATA || meta_end > total_size {
         return Err("bundle metadata exceeds limit");
+    }
+    if h.chunked() {
+        // One 32-byte entry for every chunk from the payload's start to the end.
+        let start = h.payload_start().ok_or("bundle metadata overflow")?;
+        if chunk_table_offset < HEADER_SIZE as u32 || start > total_size || (total_size - start) % (1 << CHUNK_SHIFT) != 0
+            || chunk_table_len != 32 * ((total_size - start) >> CHUNK_SHIFT)
+        {
+            return Err("bad bundle chunk table");
+        }
     }
     Ok(h)
 }
@@ -207,6 +250,9 @@ pub fn parse_metadata(data: &[u8]) -> Result<BundleMeta, &'static str> {
             if flags != FLAG_SYMLINK && offset % PAGE_ALIGN != 0 {
                 return Err("bundle file not 4 KiB aligned");
             }
+            if header.chunked() && offset % (1 << CHUNK_SHIFT) != 0 {
+                return Err("bundle file not on a chunk");
+            }
             let end = offset.checked_add(len).ok_or("bundle file offset overflow")?;
             if end > header.total_size {
                 return Err("bundle file out of bounds");
@@ -227,9 +273,35 @@ pub fn parse_metadata(data: &[u8]) -> Result<BundleMeta, &'static str> {
     Ok(BundleMeta { header, entrypoint: String::from(entrypoint), manifest, files })
 }
 
+/// The chunk holding bundle byte `offset` of a chunked bundle (None: in the
+/// metadata, or past the end).
+pub fn chunk_of(h: &Header, offset: u32) -> Option<u32> {
+    let start = h.payload_start()?;
+    (offset >= start && offset < h.total_size).then(|| (offset - start) >> CHUNK_SHIFT)
+}
+
+/// Whether `data`, the whole of chunk `k`, matches its entry in the chunk
+/// table (`meta`: the bundle's metadata prefix, already checked against the
+/// sealed directory).
+pub fn check_chunk(h: &Header, meta: &[u8], k: u32, data: &[u8]) -> bool {
+    let at = h.chunk_table_offset as usize + 32 * k as usize;
+    if !h.chunked() || data.len() != 1 << CHUNK_SHIFT || 32 * k as usize >= h.chunk_table_len as usize || meta.len() < at + 32 {
+        return false;
+    }
+    let mut sha = Sha256::new();
+    sha.update(data);
+    sha.finish() == meta[at..at + 32]
+}
+
 /// Encode a deterministic 4 KiB-aligned VBDL1 bundle (used by host tests and tools).
 #[cfg(any(test, not(target_os = "none")))]
 pub fn encode(entrypoint: &str, manifest: &str, inputs: &[(&str, u32, &[u8])]) -> Result<Vec<u8>, &'static str> {
+    encode_with(entrypoint, manifest, inputs, false)
+}
+
+/// `encode`, optionally chunked (HDR_CHUNKED) as tools/vbundle.py packs it.
+#[cfg(any(test, not(target_os = "none")))]
+pub fn encode_with(entrypoint: &str, manifest: &str, inputs: &[(&str, u32, &[u8])], chunked: bool) -> Result<Vec<u8>, &'static str> {
     if !valid_rel_path(entrypoint) || inputs.is_empty() || inputs.len() > MAX_ENTRIES as usize {
         return Err("invalid bundle inputs");
     }
@@ -249,19 +321,36 @@ pub fn encode(entrypoint: &str, manifest: &str, inputs: &[(&str, u32, &[u8])]) -
         }
         index_len += 16 + ((path.len() as u32 + 3) & !3);
     }
-    let meta_end = index_offset + index_len;
-    let mut cursor = (meta_end + PAGE_ALIGN - 1) & !(PAGE_ALIGN - 1);
-
-    let mut offsets = Vec::with_capacity(sorted.len());
-    for (_, _, data) in &sorted {
-        if data.is_empty() {
-            offsets.push(0u32);
-        } else {
-            offsets.push(cursor);
-            let end = cursor.checked_add(data.len() as u32).ok_or("bundle too large")?;
-            cursor = (end + PAGE_ALIGN - 1) & !(PAGE_ALIGN - 1);
+    let align = if chunked { 1u32 << CHUNK_SHIFT } else { PAGE_ALIGN };
+    let layout = |table_len: u32| -> Result<(u32, Vec<u32>, u32), &'static str> {
+        let meta_end = index_offset + index_len + table_len;
+        let start = (meta_end + align - 1) & !(align - 1);
+        let mut cursor = start;
+        let mut offsets = Vec::with_capacity(sorted.len());
+        for (_, _, data) in &sorted {
+            if data.is_empty() {
+                offsets.push(0u32);
+            } else {
+                offsets.push(cursor);
+                let end = cursor.checked_add(data.len() as u32).ok_or("bundle too large")?;
+                cursor = (end + align - 1) & !(align - 1);
+            }
+        }
+        Ok((start, offsets, cursor))
+    };
+    let mut table_len = 0u32;
+    if chunked {
+        loop {
+            let (start, _, total) = layout(table_len)?;
+            let need = 32 * ((total - start) >> CHUNK_SHIFT);
+            if need == table_len {
+                break;
+            }
+            table_len = need;
         }
     }
+    let (payload_start, offsets, cursor) = layout(table_len)?;
+    let table_offset = index_offset + index_len;
     let total_size = cursor;
     let mut out = alloc::vec![0u8; total_size as usize];
     out[0..8].copy_from_slice(MAGIC);
@@ -275,6 +364,12 @@ pub fn encode(entrypoint: &str, manifest: &str, inputs: &[(&str, u32, &[u8])]) -
     out[36..40].copy_from_slice(&entry_path_offset.to_le_bytes());
     out[40..44].copy_from_slice(&entry_path_len.to_le_bytes());
     out[44..48].copy_from_slice(&total_size.to_le_bytes());
+    if chunked {
+        out[12..16].copy_from_slice(&HDR_CHUNKED.to_le_bytes());
+        out[48..52].copy_from_slice(&table_offset.to_le_bytes());
+        out[52..56].copy_from_slice(&table_len.to_le_bytes());
+        out[56..60].copy_from_slice(&CHUNK_SHIFT.to_le_bytes());
+    }
 
     out[entry_path_offset as usize..entry_path_offset as usize + entrypoint.len()].copy_from_slice(entrypoint.as_bytes());
     if !manifest.is_empty() {
@@ -294,6 +389,15 @@ pub fn encode(entrypoint: &str, manifest: &str, inputs: &[(&str, u32, &[u8])]) -
         pos += (path.len() + 3) & !3;
         if !data.is_empty() {
             out[off as usize..off as usize + data.len()].copy_from_slice(data);
+        }
+    }
+    if chunked {
+        for k in 0..(table_len / 32) as usize {
+            let at = payload_start as usize + (k << CHUNK_SHIFT);
+            let mut sha = Sha256::new();
+            sha.update(&out[at..at + (1 << CHUNK_SHIFT)]);
+            let t = table_offset as usize + 32 * k;
+            out[t..t + 32].copy_from_slice(&sha.finish());
         }
     }
     Ok(out)

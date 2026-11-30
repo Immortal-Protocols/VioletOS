@@ -658,3 +658,39 @@ fn a_large_bundle_says_how_far_its_check_is_until_it_mounts() {
     assert_eq!(store.checking("big"), None);
     assert_eq!(w.rt.fs.resolve_app_entry("/apps/big"), Some("/apps/big/bin/big"));
 }
+
+#[test]
+fn a_chunked_bundle_checks_each_chunk_against_its_table() {
+    use crate::open::bundle::{self, CHUNK_SHIFT};
+    let big = (0..300_000u32).map(|i| (i * 7 + i / 300) as u8).collect::<Vec<u8>>();
+    let raw = bundle::encode_with("bin/app", "net\n", &[("bin/app", 0o755, b"\x7fELFapp"), ("lib/big.so", 0o644, &big)], true).unwrap();
+    let meta = bundle::parse_metadata(&raw).unwrap();
+    let h = &meta.header;
+    assert!(h.chunked());
+    let start = h.payload_start().unwrap();
+    assert_eq!(start % (1 << CHUNK_SHIFT), 0);
+    for f in meta.files.iter().filter(|f| f.len > 0) {
+        assert_eq!(f.offset % (1 << CHUNK_SHIFT), 0, "{} starts on a chunk", f.path);
+    }
+    let meta_bytes = &raw[..h.metadata_end().unwrap() as usize];
+    let chunks = h.chunk_table_len / 32;
+    assert_eq!(chunks, (h.total_size - start) >> CHUNK_SHIFT);
+    for k in 0..chunks {
+        let at = (start + (k << CHUNK_SHIFT)) as usize;
+        assert!(bundle::check_chunk(h, meta_bytes, k, &raw[at..at + (1 << CHUNK_SHIFT)]), "chunk {k}");
+    }
+    // A changed byte fails its chunk alone.
+    let lib = meta.files.iter().find(|f| f.path == "lib/big.so").unwrap();
+    let mut bad = raw.clone();
+    bad[lib.offset as usize + 70_000] ^= 1;
+    let k = bundle::chunk_of(h, lib.offset + 70_000).unwrap();
+    let at = (start + (k << CHUNK_SHIFT)) as usize;
+    assert!(!bundle::check_chunk(h, meta_bytes, k, &bad[at..at + (1 << CHUNK_SHIFT)]));
+    assert!(bundle::check_chunk(h, meta_bytes, k - 1, &bad[at - (1 << CHUNK_SHIFT)..at]));
+    // A table that does not cover the payload is refused.
+    let mut short = raw.clone();
+    short[52..56].copy_from_slice(&(h.chunk_table_len - 32).to_le_bytes());
+    assert_eq!(bundle::parse_header(&short), Err("bad bundle chunk table"));
+    // Unchunked bundles parse as before.
+    assert!(!bundle::parse_header(&bundle::encode("bin/app", "", &[("bin/app", 0o755, b"x")]).unwrap()).unwrap().chunked());
+}
