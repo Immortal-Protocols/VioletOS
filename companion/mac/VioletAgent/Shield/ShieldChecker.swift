@@ -111,25 +111,80 @@ final class Shield {
         var target: String { "\(host):\(port)" }
     }
 
+    /// Off until the phone says Violet Shield is on (its Settings › Phone Link,
+    /// in the Agent's hello or a "shield" message). Off, nothing runs: no model,
+    /// no timer, no shield-status.json or shield-verdicts.jsonl.
+    private var enabled = false
+    private var flowsOn = false  // `enabled` for the relay queue, under `lock`
+
+    /// At launch: where files go and the signing key. Shield stays off.
     func start(emulatorKey: URL? = nil, dataDirectory: URL? = nil) {
         if let dataDirectory { self.dataDirectory = dataDirectory }
         signer = ShieldSigner(emulatorKey: emulatorKey)
         snap.signer = signer.keyDescription
+        showOff()
+    }
+
+    /// The phone turned Violet Shield on or off.
+    func setEnabled(_ on: Bool) {
+        queue.async { self.enable(on) }
+    }
+
+    private func enable(_ on: Bool) {
+        guard on != enabled else { return }
+        enabled = on
+        lock.lock()
+        flowsOn = on
+        if !on { flows.removeAll() }
+        lock.unlock()
+        shieldLog.info("Violet Shield \(on ? "on" : "off", privacy: .public)")
+        if on { run() } else { halt() }
+    }
+
+    private func showOff() {
+        snap.modelState = "off"
+        snap.link = "off (turn it on in the phone's Settings › Phone Link)"
+        snap.linkUp = false
+        let s = snap
+        DispatchQueue.main.async { ShieldUI.shared.snap = s }
+    }
+
+    private func halt() {
+        timer?.cancel()
+        timer = nil
+        if let link {
+            link.close()
+            linkClosed(link, "Violet Shield turned off")
+        }
+        model = nil
+        tracks.removeAll()
+        scoring.removeAll()
+        pending.removeAll()
+        snap.decisions.removeAll()
+        snap.computeUnits = ""
+        showOff()
+    }
+
+    private func run() {
+        snap.modelState = "loading"
+        snap.link = "waiting for VioletOS"
         Task.detached { [weak self] in
             do {
                 let m = try await ShieldModel.load()
                 self?.queue.async {
-                    self?.model = m
-                    self?.snap.modelState = "EmbeddingGemma 2 (270M, int8) + hybrid head"
-                    self?.snap.computeUnits = m.computeUnits
-                    self?.publish()
-                    if UserDefaults.standard.bool(forKey: "shieldSelfTest") { self?.selfTest() }
-                    self?.warmUp()
+                    guard let self, self.enabled else { return }
+                    self.model = m
+                    self.snap.modelState = "EmbeddingGemma 2 (270M, int8) + hybrid head"
+                    self.snap.computeUnits = m.computeUnits
+                    self.publish()
+                    if UserDefaults.standard.bool(forKey: "shieldSelfTest") { self.selfTest() }
+                    self.warmUp()
                 }
             } catch {
                 self?.queue.async {
-                    self?.snap.modelState = "model unavailable: \(error.localizedDescription) (Tier 0 only)"
-                    self?.publish()
+                    guard let self, self.enabled else { return }
+                    self.snap.modelState = "model unavailable: \(error.localizedDescription) (Tier 0 only)"
+                    self.publish()
                 }
             }
         }
@@ -153,6 +208,7 @@ final class Shield {
 
     func flowStarted(host: String, port: UInt16) -> Int {
         lock.lock(); defer { lock.unlock() }
+        guard flowsOn else { return 0 }  // flowBytes and flowEnded ignore 0
         let id = nextFlow
         nextFlow += 1
         flows[id] = FlowEntry(id: id, host: host.lowercased(), port: port, started: Date())
@@ -173,8 +229,11 @@ final class Shield {
         flows[id]?.ended = Date()
     }
 
+    /// The emulator's Sentinel reached `sentinel.violet` through the relay:
+    /// it connects only when its Settings turned Violet Shield on.
     func attachSentinel(_ conn: NWConnection) {
         queue.async {
+            self.enable(true)
             guard self.agentSession == nil else {
                 conn.cancel()
                 return
@@ -189,6 +248,7 @@ final class Shield {
     /// Sentinel stream ahead of the emulator's local SOCKS endpoint.
     func receiveAgent(_ data: Data, session: UUID, send: @escaping (Data) -> Void) {
         queue.async {
+            guard self.enabled else { return }
             if self.agentSession != session {
                 guard data.first == 0x01 else { return }  // new streams begin with VSL1 HELLO
                 self.replaceLink(SentinelLink(queue: self.queue, shield: self, forward: send), route: "Mac Agent")
@@ -564,7 +624,7 @@ final class Shield {
     private func publish() {
         let s = snap
         DispatchQueue.main.async { ShieldUI.shared.snap = s }
-        if Date().timeIntervalSince(lastPublish) > 0.5 {
+        if enabled, Date().timeIntervalSince(lastPublish) > 0.5 {
             lastPublish = Date()
             writeStatus(s)
         }
@@ -574,6 +634,7 @@ final class Shield {
 
     // This runs on the Shield queue, where decisions arrive in order.
     private func appendVerdict(_ d: ShieldDecision, scores: TrainingScores?) {
+        guard enabled else { return }
         let url = dataDirectory.appendingPathComponent("shield-verdicts.jsonl")
         var row = decisionFields(d)
         row["schema_version"] = 1

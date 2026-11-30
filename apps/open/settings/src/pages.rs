@@ -38,6 +38,8 @@ pub const MENU: [(Section, &str); 10] = [
 pub enum Hit {
     Back,
     Row(usize),
+    /// Violet Shield's link to the Mac, on or off.
+    Shield,
     Relay,
     NewCode,
     City(usize),
@@ -85,6 +87,8 @@ pub struct Status {
     /// Devices the phone is bonded with (the host's `bonds=`).
     pub bt_bonds: usize,
     pub shield_known: bool,
+    /// Violet Shield's link to the Mac is on ("shield" on=1): off until the user turns it on.
+    pub shield_on: bool,
     pub shield_linked: bool,
     pub shield_rules: u32,
     pub frozen: Vec<String>,
@@ -123,6 +127,8 @@ pub fn menu_rect(i: usize) -> Rect {
     let y = MENU_TOP + i as i32 * MENU_ROW;
     Rect::new(40, y, W as i32 - 40, y + MENU_ROW - 16)
 }
+/// Violet Shield's On/Off, in the top right of its card.
+pub const SHIELD_BUTTON: Rect = Rect::new(W as i32 - 260, 252, W as i32 - 70, 330);
 pub const RELAY_BUTTON: Rect = Rect::new(40, 1010, W as i32 - 40, 1110);
 pub const NEW_CODE: Rect = Rect::new(40, 1140, W as i32 - 40, 1240);
 const CITY_TOP: i32 = 250;
@@ -170,6 +176,7 @@ pub fn hit(v: &View, x: i32, y: i32) -> Option<Hit> {
     }
     match v.section {
         Section::Menu => (0..MENU.len()).find(|&i| menu_rect(i).contains(x, y)).map(Hit::Row),
+        Section::PhoneLink if v.status.shield_known && SHIELD_BUTTON.contains(x, y) => Some(Hit::Shield),
         Section::PhoneLink if relay_usable(v.status) => {
             if RELAY_BUTTON.contains(x, y) {
                 Some(Hit::Relay)
@@ -260,7 +267,12 @@ pub fn menu_value(s: &Status, section: Section) -> (String, bool) {
         },
         Section::Display => (format!("{}%", s.brightness), false),
         Section::PhoneLink => {
-            let shield = if !s.shield_known { "" } else if s.shield_linked { "Shield linked" } else { "Shield waiting" };
+            let shield = match (s.shield_known, s.shield_on, s.shield_linked) {
+                (false, _, _) => "",
+                (true, false, _) => "Shield off",
+                (true, true, true) => "Shield linked",
+                (true, true, false) => "Shield waiting",
+            };
             let relay = match s.relay.as_str() {
                 "online" => "Internet on",
                 "waiting" | "joined" | "starting" => "Internet starting",
@@ -306,15 +318,29 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
             f.medium(23.0).draw(c, "VIOLET SHIELD", 80, 284, MUTED);
             let (head, tint) = if !s.frozen.is_empty() {
                 (format!("Froze {}", s.frozen.join(", ")), ALERT)
+            } else if s.shield_known && !s.shield_on {
+                ("Off".to_string(), CREAM)
             } else if s.shield_linked {
                 ("Linked to your Mac".to_string(), VIOLET)
             } else {
                 ("Waiting for your Mac".to_string(), CREAM)
             };
             let big = f.medium(34.0);
-            big.draw(c, &big.fit(&head, card.width() - 80), 80, 336, tint);
+            big.draw(c, &big.fit(&head, SHIELD_BUTTON.x0 - 100), 80, 336, tint);
             let rules = format!("{} rule{} in force", s.shield_rules, if s.shield_rules == 1 { "" } else { "s" });
-            f.regular(26.0).draw(c, if s.shield_known { &rules } else { "Not running on this phone" }, 80, 382, MUTED);
+            let line = if !s.shield_known {
+                "Not running on this phone"
+            } else if !s.shield_on {
+                "Turn on to have your Mac check apps"
+            } else {
+                &rules
+            };
+            f.regular(26.0).draw(c, line, 80, 382, MUTED);
+            if s.shield_known {
+                let on = s.shield_on;
+                let bg = if v.pressed == Some(Hit::Shield) { PAPER_PRESSED } else if on { PAPER } else { VIOLET };
+                violet::button(c, &f.medium(30.0), SHIELD_BUTTON, if on { "Turn off" } else { "Turn on" }, bg, if on { CREAM } else { PAPER });
+            }
             // Phone Internet.
             let card = Rect::new(40, 450, W as i32 - 40, 960);
             slab(c, card, 30.0, PAPER_RAISED);

@@ -669,6 +669,23 @@ impl Runtime {
                 _ => String::from("error\n"),
             },
             "passcode" | "lock" | "consent" | "notify" | "notifications" => self.ui_sys(i, verb, line),
+            // device.rs: "shield-agent" is off unless the Mac link is on;
+            // guard.rs `shield_link_sys` (the Sentinel's link is not here).
+            "shield-agent" if !self.shield.link => String::from("error off"),
+            "shield-link" => {
+                let mut on = self.shield.link;
+                let fs = &mut self.fs;
+                let answer = super::shield::link_sys(&mut on, words.next(), |text| match fs.writable(super::shield::LINK_FILE, true, true, 0) {
+                    Some(f) => {
+                        f.extend_from_slice(text);
+                        true
+                    }
+                    None => false,
+                });
+                self.shield.link = on;
+                answer
+            }
+            "shield" => alloc::format!("on={} linked=0 rules={} frozen=- warnings=0\n", self.shield.link as u32, self.shield.active()),
             "wakelock" | "wakelocks" | "power" if crate::kernel::ipc::served(sys::SLOT_RUNTIME) => {
                 let (pid, name) = self.apps[i].as_ref().map(|a| (a.pid, a.name.clone())).unwrap();
                 super::powerctl::command(pid, &name, line)

@@ -1,6 +1,8 @@
 # Violet Shield: proof of concept
 
-Violet Shield has two halves. The phone enforces a small set of rules by itself, with nothing linked: built-in rules that refuse writes to other apps' programs and to system files, rate limits and a quarantine for background apps, and a small on-device scorer. That half is described first, under [What the phone enforces by itself](#what-the-phone-enforces-by-itself). The second half is the companion: VioletOS sends security telemetry to [Violet Agent on the Mac](../companion/mac/README.md), where deterministic checks and the optional EmbeddingGemma 2 model score the activity and sign warnings that Home shows. [Violet Relay on iPhone](../companion/ios/README.md) provides Phone Internet over cellular.
+Violet Shield has two halves. The phone enforces a small set of rules by itself, with nothing linked: built-in rules that refuse writes to other apps' programs and to system files, rate limits and a quarantine for background apps, and a small on-device scorer. That half is described first, under [What the phone enforces by itself](#what-the-phone-enforces-by-itself). The second half is the companion: VioletOS sends security telemetry to [Violet Agent on the Mac](../companion/mac/README.md), where deterministic checks and the optional EmbeddingGemma 2 model score the activity and sign warnings that Home shows.
+
+**The companion half is off by default.** Nothing goes to the Mac until the user taps **Turn on** under Violet Shield in Settings › Phone Link (`shield-link on` in `/dev/violet/sys`, which only Settings in front may give; sysui.rs `may`). The choice is kept in `/data/.shield-link` ("on" or "off"; no file is off, shield.rs `link_at_boot`), which no app can write, and a restart keeps it. While it is off the Sentinel neither connects to `sentinel.violet` nor queues records, `shield-agent` answers `error off`, the Agent sends no `0x31` records, and Violet Agent on the Mac loads no model and writes neither `shield-status.json` nor `shield-verdicts.jsonl`. The Agent re-reads the choice every two seconds and tells the Mac (`{"t": "shield", "on": ...}`, and `"shield"` in its hello). Turning it on restores everything below as it was. The phone's own half (the built-in rules, rate limits, quarantine and on-device scorer) does not depend on it and is always on; its mode is set separately (below). The host test is `tests/integration/scenarios/shield.rs` `the_mac_link_is_off_until_settings_turns_it_on_and_a_restart_keeps_it`. [Violet Relay on iPhone](../companion/ios/README.md) provides Phone Internet over cellular.
 
 Every model here is trained on synthetic data from one scenario generator; the phone's small scorer is also trained and calibrated on the benign runs of one handset over two days ([Shield data](shield-data.md)). No real-world attack data exists. The numbers below say how the code behaves on that data and on a few recorded traces, not how it would do in the field.
 
@@ -139,7 +141,7 @@ The demo apps are Rust open apps in [apps/shield-demo](../apps/shield-demo), so 
 
 All the hosts end in `.test`. The companion maps them to local servers on the Mac (`-hostMap`), so nothing reaches a real address.
 
-Home shows the Shield on the main screen: a card under the tiles reads "Violet Shield · On · linked to your iPhone · 3 rules", and turns red, naming the app, while one is frozen (`shield` in `/dev/violet/sys`).
+Home shows the Shield on the main screen: a card under the tiles reads "Violet Shield · On · linked to your iPhone · 3 rules", and turns red, naming the app, while one is frozen (`shield` in `/dev/violet/sys`, whose `on=` says whether the Mac link is on; Home's pill reads "Shield · Off" until it is).
 
 ## On real phones
 
