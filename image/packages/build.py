@@ -352,6 +352,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),
                 *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
+                *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage") else []),
                 # The AArch64 handset: Display shows the Open Runtime's surfaces
                 # as a DISP_OVL0 layer instead of copying them (system/compositor/
                 # planes.rs), with the supervisor confining the display engine's

@@ -14,9 +14,17 @@ pub fn sample() -> Option<(u16, u16)> {
     unsafe { (0x0901_5000 as *mut u32).write_volatile(packed) };
     reading
 }
+static mut GAUGE_ABSENT: bool = false;
 fn measure() -> Option<(u16, u16)> {
+    if unsafe { GAUGE_ABSENT } {
+        return None;
+    }
     // The board also lists other gauge vendors. Only use a responding RT9426A.
-    if !BUS.configure() || BUS.word(0x55, 0x0e)? != 0x426a {
+    if !BUS.configure() {
+        return None;
+    }
+    if BUS.word(0x55, 0x0e) != Some(0x426a) {
+        unsafe { GAUGE_ABSENT = true };
         return None;
     }
     let mv = BUS.word(0x55, 0x08)?;

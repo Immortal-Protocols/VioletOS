@@ -366,23 +366,29 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             modem_blob = packed
         modem_inc = f'modem_blob: .incbin "{modem_blob}"\nmodem_blob_end:\n'
         with tarfile.open(wlan_firmware) as archive:
-            for symbol, name, size, digest in (
-                ("rfs_fsg_blob", "modem_fsg", 89000,
-                 "4446010d0523c15434071da3f47c74c816e464e23e910490f506da81fa10de4f"),
-                ("wlan_dsp_blob", "wlanmdsp.mbn", 3820116,
-                 "8b0c00b5c14725c8a51f737dc0bdbdae221b4ab040baf12f2d9f0ba275a7910e"),
-                ("wlan_board_blob", "bdwlan_fogona_epa.bin", 26328,
-                 "411677bd19a34eb9baba36ee5a70ac4b2192cad422defeb912bfae5422c87b8d"),
-                ("wlan_regdb_blob", "regdb.bin", 19348,
-                 "cb0eb41653dea5dd3766bc6766e666dfd3c15653ab596b8a5324056b36327b8e"),
+            for symbol, name, allowed in (
+                ("rfs_fsg_blob", "modem_fsg", {
+                    (89000, "4446010d0523c15434071da3f47c74c816e464e23e910490f506da81fa10de4f"),
+                    (86952, "b8d4c7eef11c18b484ab4b266af8bb97ceebf6d50aa760c5f8008139c4616165"),
+                }),
+                ("wlan_dsp_blob", "wlanmdsp.mbn", {
+                    (3820116, "8b0c00b5c14725c8a51f737dc0bdbdae221b4ab040baf12f2d9f0ba275a7910e"),
+                    (3820064, "d2dc5a304d486d93b9681bbda5ee4d5e21875ad45adcd39dd51d30fd8c88cabe"),
+                }),
+                ("wlan_board_blob", "bdwlan_fogona_epa.bin", {
+                    (26328, "411677bd19a34eb9baba36ee5a70ac4b2192cad422defeb912bfae5422c87b8d"),
+                }),
+                ("wlan_regdb_blob", "regdb.bin", {
+                    (19348, "cb0eb41653dea5dd3766bc6766e666dfd3c15653ab596b8a5324056b36327b8e"),
+                }),
             ):
                 member = archive.getmember(name)
-                if not member.isfile() or member.size != size:
+                if not member.isfile():
                     raise SystemExit(f"Invalid Fogona firmware member {name}")
                 blob = out / name
                 with archive.extractfile(member) as source:
                     content = source.read()
-                if hashlib.sha256(content).hexdigest() != digest:
+                if (len(content), hashlib.sha256(content).hexdigest()) not in allowed:
                     raise SystemExit(f"Unexpected Fogona RETUS firmware digest for {name}")
                 blob.write_bytes(content)
                 modem_inc += (f'.balign 16\n.global {symbol},{symbol}_end\n'
@@ -402,6 +408,11 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         speaker_blob.write_bytes(graph.speaker_parameters(speaker_acdb.read_bytes()))
         audio_inc += ('.balign 4\n.global speaker_parameters,speaker_parameters_end\n'
                       f'speaker_parameters: .incbin "{speaker_blob}"\nspeaker_parameters_end:\n')
+        if daily_audio:
+            mic_blob = out / "mic-parameters.bin"
+            mic_blob.write_bytes(graph.mic_parameters(speaker_acdb.read_bytes()))
+            audio_inc += ('.balign 4\n.global mic_parameters,mic_parameters_end\n'
+                          f'mic_parameters: .incbin "{mic_blob}"\nmic_parameters_end:\n')
     if speaker_profile is not None:
         if speaker_acdb is None:
             raise ValueError("--speaker-profile requires --speaker-acdb")
@@ -465,6 +476,9 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                  "--emit=obj", "--cfg", "fogona_speaker", "-Copt-level=s", "-Cpanic=abort", "-Ctarget-feature=+strict-align,-neon",
                  HERE / "loader/speaker.rs", "-o", "loader-speaker.o"])
             loader_objects.append("loader-speaker.o")
+            if daily_audio:
+                run(loader_flags + ["-c", HERE / "loader/mic.c", "-o", "loader-mic.o"])
+                loader_objects.append("loader-mic.o")
     run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
     run([
         ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",

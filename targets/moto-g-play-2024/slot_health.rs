@@ -80,8 +80,13 @@ pub fn mark(d: &mut impl Media, capacity: u32, stamp: &[u8; 40]) -> Result<bool,
         let mut b = d.get(backup.entries + i)?;
         let n = (bytes - i * 512).min(512) as usize;
         for (j, e) in a[..n].chunks_exact_mut(128).enumerate() {
-            let name = b"b\0o\0o\0t\0_\0b\0";
-            if &e[56..68] != name || e[68..128].iter().any(|&v| v != 0) {
+            let is_boot_a = &e[56..68] == b"b\0o\0o\0t\0_\0a\0";
+            let is_boot_b = &e[56..68] == b"b\0o\0o\0t\0_\0b\0";
+            if (!is_boot_a && !is_boot_b) || e[68..128].iter().any(|&v| v != 0) {
+                continue;
+            }
+            // Only target the active slot (bit 2 set, bit 7 clear).
+            if e[54] & 0x84 != 4 {
                 continue;
             }
             let start = u64le(e, 32);
@@ -90,7 +95,6 @@ pub fn mark(d: &mut impl Media, capacity: u32, stamp: &[u8; 40]) -> Result<bool,
                 || start < first
                 || start >= u64le(e, 40)
                 || u64le(e, 40) > end
-                || e[54] & 0x84 != 4
             {
                 return Err(());
             }

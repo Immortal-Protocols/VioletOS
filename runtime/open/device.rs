@@ -1491,7 +1491,7 @@ impl Runtime {
                     (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u32,
                     (self.focused && self.foreground == Some(i)) as u32,
                     self.background_listener().is_some() as u32,
-                    (!cfg!(moto_board)) as u32,
+                    (!cfg!(any(moto_board, fogona_board))) as u32,
                     {
                         #[cfg(fogona_usb_status)]
                         { alloc::format!(" usb_phase={}", unsafe { (0x09b10000 as *const u32).read_volatile() }) }

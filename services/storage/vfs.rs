@@ -259,12 +259,12 @@ impl<D: BlockDev + Clone> Vfs<D> {
             }
             let s = fs!(self.statfs());
             self.reserve = (s.blocks / 16).max(4);
-            self.def_blocks = if cfg!(moto_board) {
+            self.def_blocks = if cfg!(any(moto_board, fogona_board)) {
                 s.blocks.saturating_sub(self.reserve).max(16)
             } else {
                 (s.blocks / 4).max(16)
             };
-            self.def_inodes = if cfg!(moto_board) {
+            self.def_inodes = if cfg!(any(moto_board, fogona_board)) {
                 s.inodes.saturating_sub(64).max(8)
             } else {
                 (s.inodes / 4).max(8)
@@ -363,7 +363,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
         let u = fs!(self.usage(owner));
         if u.block_limit == UNLIMITED && u.inode_limit == UNLIMITED {
             fs!(self.set_quota(owner, self.def_blocks, self.def_inodes));
-        } else if cfg!(moto_board) && (u.block_limit < self.def_blocks || u.inode_limit < self.def_inodes) {
+        } else if cfg!(any(moto_board, fogona_board)) && (u.block_limit < self.def_blocks || u.inode_limit < self.def_inodes) {
             fs!(self.set_quota(owner, u.block_limit.max(self.def_blocks), u.inode_limit.max(self.def_inodes)));
         }
         Ok(())
