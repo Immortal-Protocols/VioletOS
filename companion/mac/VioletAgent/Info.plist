@@ -24,6 +24,8 @@
 	<string>public.app-category.developer-tools</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Violet Agent reads your VioletOS phone's pairing code with the camera.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Violet Agent talks to your VioletOS phone directly over your Wi-Fi network, which is much faster than going through the internet relay.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Violet Agent listens through your phone's microphone, not this Mac's.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

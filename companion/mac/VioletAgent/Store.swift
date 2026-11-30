@@ -33,7 +33,13 @@ enum Store {
         var out: AnyObject?
         let result = SecItemCopyMatching(q as CFDictionary, &out)
         if result == errSecSuccess, let d = out as? Data,
-           let s = try? JSONDecoder().decode(Saved.self, from: d) {
+           var s = try? JSONDecoder().decode(Saved.self, from: d) {
+            let legacy = "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh"
+            let migrated = s.phones.indices.filter { s.phones[$0].relay == legacy }
+            for index in migrated {
+                s.phones[index].relay = AgentModel.productionRelay
+            }
+            if !migrated.isEmpty { save(s) }
             return s
         }
         let fresh = Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])

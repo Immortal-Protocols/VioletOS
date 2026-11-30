@@ -41,7 +41,7 @@ For paired Agent telemetry, Sentinel polls the active TCP proxy over an authenti
 | Piece | Where |
 | --- | --- |
 | Pairing, keys and the encrypted link | [Secure.swift](VioletAgent/Secure.swift), [PhoneLink.swift](VioletAgent/PhoneLink.swift), [docs/agent-protocol.md](../../docs/agent-protocol.md) |
-| The relay connection (a Chariot, or a local relay) | [Relay.swift](VioletAgent/Relay.swift), [tools/chariot-relay](../../tools/chariot-relay) |
+| The relay connection (the Chariot service or a local relay) | [Relay.swift](VioletAgent/Relay.swift), [tools/chariot-relay](../../tools/chariot-relay) |
 | Identity and paired phones, in the login Keychain | [Store.swift](VioletAgent/Store.swift) |
 | The agent: Rose | [RoseAgent.swift](VioletAgent/RoseAgent.swift), [violet_rose](violet_rose), [roseos](roseos) |
 | The builder (`codex app-server`, sandboxed to the workspace) | [Codex.swift](VioletAgent/Codex.swift) |
@@ -53,7 +53,7 @@ For paired Agent telemetry, Sentinel polls the active TCP proxy over an authenti
 
 The builder works in `build/agent-workspace` ([tools/agent_build.py](../../tools/agent_build.py)): the recipe in [AGENTS.md](../../tools/agent-workspace/AGENTS.md), a working Rust example (`apps/example`), a working Python example (`python/tally`) and `./build NAME`. Rust builds run offline from a warm cache. Python apps use the [violet module](../../apps/lib/python/violet.py) (screen, touch, the Go fonts, sound, saved state); `./build` runs them once against a fake screen with taps across it, so errors show up before the install. The builder runs with the `workspace-write` sandbox and no approvals, and installs only through the `install_app` tool this app provides. Native apps build for AArch64, the phone's default; set `VIOLET_ARCH=aarch32` in the app's environment for the 32-bit system. The first Python app also installs Python on the phone (`build/python-package-aarch64.vgz`, or `build/python-package.vgz` on 32-bit, about 5 MB, made by [tools/build_python_package.py](../../tools/build_python_package.py) when missing).
 
-**Direct path.** Once the phone is online the two look for a direct UDP path and use it when they find one; the window says *Direct path to the phone* or *Through the relay*. On a network that blocks UDP, or behind two strict NATs, everything keeps going through the relay. Details in [docs/agent-protocol.md](../../docs/agent-protocol.md#direct-path).
+**Direct path.** Once the phone is online the two look for a direct UDP path and use it when they find one; the window says *Direct path to the phone* or *Through the relay*. On a network that blocks UDP, or behind two strict NATs, everything keeps going through the relay. macOS must allow Violet Agent on the local network (System Settings → Privacy & Security → Local Network): without it the Mac reaches the phone only by its public address, which most home routers don't loop back, and every session stays on the relay. Details in [docs/agent-protocol.md](../../docs/agent-protocol.md#direct-path).
 
 **Logs and timings** are in `~/Library/Application Support/Violet Agent`: `agent.log`, `status.json` and `timings.jsonl` (request, install and first open, in seconds).
 
@@ -65,7 +65,7 @@ The builder works in `build/agent-workspace` ([tools/agent_build.py](../../tools
 | --- | --- |
 | `--pair CODE` | pair with the code a phone printed (`agent: pairing code …` in its log) instead of the camera |
 | `--show-code` | show this Mac's code at once; it is also written to `pairing-code.txt` and `pairing-code.png` in the support folder until a phone pairs |
-| `--relay URL` | the relay this Mac's own code names (else `VIOLET_AGENT_RELAY`, else the Chariot) |
+| `--relay URL` | the relay this Mac's own code names (else `VIOLET_AGENT_RELAY`, else `https://relay.chariots.sh`) |
 | `--no-direct` | keep to the relay (`VIOLET_AGENT_STUN=off` does too; `VIOLET_AGENT_STUN=HOST:PORT` names another STUN server) |
 | `--wait-direct` | with `--install`, install once the direct path is open (or after 20 s) |
 | `--say TEXT` | send a typed request once the phone is online; repeat it for more, `--say-gap SECONDS` apart (10 by default), e.g. to ask questions during a build |

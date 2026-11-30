@@ -69,6 +69,20 @@ pub fn encode(addr: (u32, u16), v6: bool) -> ([u8; MAX], usize) {
     (b, MAX)
 }
 
+/// What getsockname gives a UDP socket bound to `bound`. One bound to the
+/// wildcard that has sent to the network (`network`: its Radio slot's
+/// address and port, net.rs `local`) is known there by the phone's address:
+/// Radio bound the same port (sockets.rs `socket_send`), and a peer can only
+/// reach it there. The wildcard itself is no address to give anyone (the
+/// voice agent's direct path offers this one to the Mac). An address Radio
+/// has not filled in yet stays the wildcard.
+pub fn udp_name(bound: (u32, u16), network: Option<(u32, u16)>) -> (u32, u16) {
+    match network {
+        Some((ip, port)) if bound.0 == 0 => (ip, if port != 0 { port } else { bound.1 }),
+        _ => bound,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +157,18 @@ mod tests {
         let (b, _) = encode((0, 7), true);
         assert_eq!(parse(&b, true), Ok((0, 7)));
         assert!(b[8..28].iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn a_wildcard_udp_socket_on_the_network_is_named_by_the_phone_address() {
+        let lan = 0xc0a8_01a5; // 192.168.1.165
+        // bind 0.0.0.0:0 took port 49200; it then sent, and Radio bound 49200.
+        assert_eq!(super::udp_name((0, 49200), Some((lan, 49200))), (lan, 49200));
+        // Radio has not reported its address yet.
+        assert_eq!(super::udp_name((0, 49200), Some((0, 0))), (0, 49200));
+        // Never sent to the network: what it was bound to.
+        assert_eq!(super::udp_name((0, 49200), None), (0, 49200));
+        // Bound to loopback: loopback.
+        assert_eq!(super::udp_name((super::LOOPBACK, 5000), Some((lan, 5000))), (super::LOOPBACK, 5000));
     }
 }
