@@ -226,6 +226,7 @@ test-unit:
 	HOST_RUSTC="$(HOST_RUSTC)" targets/qemu/test_shield_host.sh
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_shield_data.sh
 	companion/mac/Tests/shield_host.sh
+	python3 companion/mac/violet_rose/test_share.py
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_pairing.sh
 	HOST_RUSTC="$(HOST_RUSTC)" targets/moto-g-pure/test_eap.sh
 	python3 image/packages/test_package_format.py

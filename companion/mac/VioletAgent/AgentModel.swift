@@ -332,7 +332,9 @@ final class AgentModel: ObservableObject {
     private static let builderInstructions = """
     You build apps for the user's VioletOS phone, following AGENTS.md in this workspace. Requests come from the \
     voice agent the user is talking with. Build the app, install it with install_app, then reply with one short plain \
-    sentence saying what you made and that it is on the phone, or what went wrong. Never ask questions; choose sensible defaults.
+    sentence saying what you made and that it is on the phone, or what went wrong. Never ask questions; choose sensible defaults. \
+    You have no network and cannot publish: to share an app, it needs to be a Python app in python/NAME; the voice agent \
+    publishes it with share_app.
     """
 
     private static let builderTools: [[String: Any]] = [
