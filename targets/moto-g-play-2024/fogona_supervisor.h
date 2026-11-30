@@ -330,6 +330,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "modem_changes ", fg_wlan_status->modem_changes);
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
 #ifdef FOGONA_DAILY_AUDIO
+    p = fg_append_kv(dst, p, cap, "audio_volume ", fg_wlan_status->audio_volume);
+    if (fg_power_sample) p = fg_append_kv(dst, p, cap, "volume_keys  ", fg_power_sample[1]);
     p = fg_append_kv(dst, p, cap, "audio_blocks ", fg_wlan_status->audio_blocks);
     p = fg_append_kv(dst, p, cap, "audio_frames ", fg_wlan_status->audio_frames);
     p = fg_append_kv(dst, p, cap, "audio_peak   ", fg_wlan_status->audio_peak);
@@ -1025,6 +1027,9 @@ static void fogona_open_memory(struct task *t) {
   map_shared(gauge, &procs[POWER].task, 0x09015000u, seL4_AllRights);
   map_shared(gauge, &bootstrap, 0x0e00c000u, seL4_CanRead);
   fg_power_sample = (volatile const unsigned *)0x0e00c000u;
+#ifdef FOGONA_DAILY_AUDIO
+  map_shared(gauge, &procs[AUDIO].task, 0x09020000u, seL4_CanRead);
+#endif
   /* Export only the numeric USB startup phase to Open Runtime. */
   seL4_CPtr usb_status = create(ram, seL4_ARM_SmallPageObject);
   map_shared(usb_status, &bootstrap, 0x0e007000u, seL4_AllRights);

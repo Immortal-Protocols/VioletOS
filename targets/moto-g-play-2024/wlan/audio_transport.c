@@ -13,6 +13,7 @@ void fg_audio_poll(void)
     volatile struct FgWlanHandoff *stats = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     static unsigned active, requested, token, sent_count, sent_intents[32];
     static unsigned long deadline;
+    stats->audio_volume = q[13];
     if (q[3]) return;
     if ((active || requested) && read_counter() > deadline) goto invalid;
     volatile uint32_t *ctrl = link->ctrl;

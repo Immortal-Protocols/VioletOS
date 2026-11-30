@@ -1,6 +1,6 @@
 # Moto G Play 2024
 
-VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button and RT9426A fuel gauge. Audio and camera use RAM fixtures.
+VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button and RT9426A fuel gauge. The daily Audio service drives the two physical speakers and reads the volume rocker. Camera uses a RAM fixture.
 
 Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. Files, installed apps and saved Wi-Fi live on the dedicated 500 MiB UFS logical partition, `violetdata`. See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
 
@@ -437,6 +437,16 @@ On November 30 the first installed mark changed both GPT copies. Bootloader
 Fastboot reported `slot-successful:b: yes` and six retries. After another
 normal boot, Storage reported result 1 and Fastboot still reported six
 retries. Slot A also remained successful.
+
+## Physical volume buttons
+
+On RETUS, Volume Up is active-low PM6125 GPIO5 (PPID 0xc4, APID 0x98).
+Volume Down is the RESIN input on the same PON peripheral as Power.
+Power samples both through its SPMI observer page. Audio reads the result
+on a read-only shared page and applies its usual button debounce and repeat.
+USB status exposes `audio_volume` (0–15) and `volume_keys` (valid bit 2,
+Up bit 0, Down bit 1). On the Moto, two Up presses and a Down press moved
+the level from 12 to 13 to 14 and back to 13.
 
 ## Physical speaker bring-up
 

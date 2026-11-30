@@ -41,19 +41,20 @@ pub struct Inputs {
 }
 pub fn init() -> u32 {
     if read(0) == 0x31414746 {
-        AUDIO_SPEAKER_OUT
+        AUDIO_SPEAKER_OUT | AUDIO_BUTTONS
     } else {
         0
     }
 }
 pub fn inputs() -> Inputs {
+    let keys = unsafe { (0x0902_0004 as *const u32).read_volatile() };
     Inputs {
-        up: false,
-        down: false,
+        up: keys & 5 == 5,
+        down: keys & 6 == 6,
         headphones: false,
     }
 }
-pub fn set_volume(_: u32, _: bool) {}
+pub fn set_volume(level: u32, _: bool) { write_word(13, level); }
 pub fn route(headphones: bool) -> bool {
     !headphones
 }
