@@ -358,3 +358,7 @@ copies and recomputes their CRCs. The G Pure’s misc-record writer alone is
 insufficient evidence for enabling the same writer on Fogona. Fastboot
 reported four tries remaining on B before the fresh install, down from six
 earlier in the session.
+
+Unplugging and reconnecting the cable with Settings open also left the
+Mac’s USB registry empty. Selecting Android A for temporary trials gave
+a working ADB route back to Fastboot when a reset ignored the IMEM request.
