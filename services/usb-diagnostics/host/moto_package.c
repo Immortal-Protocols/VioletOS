@@ -306,41 +306,46 @@ int main(int argc,char **argv) {
                     fprintf(stderr,"First reservation in the window: %#010x, %#x bytes; ramdisk %#010x-%#010x\n",
                             word(fault+40),word(fault+44),word(fault+48),word(fault+52));
             }
-        } else if (!strncmp(argv[1],"open-push=",10)) {
-            // open-push=NAME reads the program from standard input into /apps/NAME.
-            const char *name=argv[1]+10;
-            size_t nl=strlen(name);
+        } else if (!strncmp(argv[1],"open-push=",10) || !strncmp(argv[1],"data-push=",10)) {
+            // open-push=NAME writes into /apps/NAME; data-push=RELPATH writes into /data/RELPATH (persisted).
+            int is_data = !strncmp(argv[1],"data-push=",10);
+            char full[192];
+            int fl = is_data ? snprintf(full, sizeof full, "data/%s", argv[1]+10)
+                             : snprintf(full, sizeof full, "%s", argv[1]+10);
             static unsigned char file[64<<20];
             size_t size=fread(file,1,sizeof file,stdin);
-            rc=nl<1||nl>31||!size||size==sizeof file;
-            if (rc) fputs("open-push=NAME < FILE (a name of 1-31 characters, under 64 MiB)\n",stderr);
+            rc=fl<1||fl>=(int)sizeof full||(!is_data && fl>31)||!size||size==sizeof file;
+            if (rc) fputs("open-push=NAME | data-push=RELPATH < FILE (under 64 MiB)\n",stderr);
             // Blocks of up to 64 KiB, then an empty block at the end, which
-            // swaps the staged copy into place: a failed push changes nothing.
+            // swaps the staged copy into place (or syncs /data to eMMC).
             for (size_t at=0; !rc; at+=65536) {
                 size_t block=at>=size?0:size-at<65536?size-at:65536;
                 for (size_t pos=0; !rc && pos<block; pos+=4096) {
                     uint16_t count=block-pos<4096?(uint16_t)(block-pos):4096;
                     rc=transfer(chosen,0x40,0x4a,(uint32_t)pos,file+at+pos,count);
                 }
-                unsigned char commit[40]={0}, state[12];
+                unsigned char commit[208]={0}, state[12];
                 uint32_t fields[2]={(uint32_t)(block?at:size),(uint32_t)block};
                 memcpy(commit,fields,8);
-                memcpy(commit+8,name,nl);
+                memcpy(commit+8,full,(size_t)fl);
                 if (rc || libusb_control_transfer(chosen,0xc0,0x48,0,0,state,12,3000)!=12) { rc=1; break; }
                 uint32_t serial=word(state)+1;
-                rc=transfer(chosen,0x40,0x49,0,commit,(uint16_t)(8+nl));
+                rc=transfer(chosen,0x40,0x49,0,commit,(uint16_t)(8+fl));
                 for (int tries=0; !rc; tries++) {
                     if (libusb_control_transfer(chosen,0xc0,0x48,0,0,state,12,3000)==12 && word(state+4)==serial) {
                         rc=word(state+8)!=0;
                         break;
                     }
-                    if (tries>2000) { fputs("The Open Runtime did not take the block\n",stderr); rc=1; }
+                    if (tries>5000) { fputs("The Open Runtime did not take the block\n",stderr); rc=1; }
                     usleep(2000);
                 }
                 if (!block) break;
                 fprintf(stderr,"\r%zu of %zu KiB",(at+block)>>10,size>>10);
             }
-            if (!rc) printf("\nInstalled /apps/%s (%zu bytes) until the next restart.\n",name,size);
+            if (!rc) {
+                if (is_data) printf("\nSaved /%s (%zu bytes) to /data.\n",full,size);
+                else printf("\nInstalled /apps/%s (%zu bytes) until the next restart.\n",full,size);
+            }
         } else if (!strncmp(argv[1],"open-run=",9)) {
             size_t n=strlen(argv[1]+9);
             rc=n<1||n>40||transfer(chosen,0x40,0x4c,0,(unsigned char *)argv[1]+9,(uint16_t)n);

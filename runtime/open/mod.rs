@@ -1202,17 +1202,64 @@ impl Runtime {
         let _lowered = sys::Lowered::new();
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         let (offset, len) = unsafe { (control.add(4).read_volatile() as usize, control.add(5).read_volatile() as usize) };
-        let mut name = [0u8; 32];
+        let mut name = [0u8; 192];
         for (i, b) in name.iter_mut().enumerate() {
             *b = unsafe { (0x0950_0018 as *const u8).add(i).read_volatile() };
         }
-        let end = name.iter().position(|&b| b == 0).unwrap_or(32);
+        let end = name.iter().position(|&b| b == 0).unwrap_or(192);
         let name = String::from_utf8_lossy(&name[..end]).into_owned();
+        let data = unsafe { core::slice::from_raw_parts(0x0950_1000 as *const u8, len.min(65536)) };
+        // Developer USB push to /data/<rel>: streams directly into disk-backed /data and syncs on EOF.
+        if let Some(rel) = name.strip_prefix("data/") {
+            let valid_data = !rel.is_empty()
+                && !rel.starts_with('/')
+                && !rel.starts_with('.')
+                && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
+            let path = alloc::format!("/data/{}", rel);
+            let ok = if !valid_data {
+                false
+            } else if len == 0 && offset > 0 {
+                let synced = data::sync(&mut self.fs);
+                if synced {
+                    log!("usb data-push saved {} ({} bytes)", path, offset);
+                }
+                synced
+            } else {
+                let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+                let rt_who = vfs::Who { owner: String::new(), origin: 0, manifest: String::new() };
+                if offset == 0 {
+                    let mut cur = String::from("/data");
+                    let parts: Vec<&str> = rel.split('/').collect();
+                    for part in &parts[..parts.len().saturating_sub(1)] {
+                        cur.push('/');
+                        cur.push_str(part);
+                        let _ = self.fs.mkdir(&cur);
+                    }
+                    let _ = self.fs.create_as(&rt_who, &path, true, true, now);
+                }
+                let mut written = true;
+                let mut pos = 0usize;
+                while pos < data.len() {
+                    let chunk = (data.len() - pos).min(56 * 1024);
+                    if self.fs.write_as(&rt_who, &path, (offset + pos) as u64, false, &data[pos..pos + chunk], now).is_err() {
+                        written = false;
+                        break;
+                    }
+                    pos += chunk;
+                }
+                written
+            };
+            unsafe {
+                control.add(2).write_volatile(if ok { 0 } else { 1 });
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                control.add(1).write_volatile(commit);
+            }
+            return;
+        }
         let path = alloc::format!("/apps/{}", name);
         // Blocks go to a hidden staging file; an empty block at the end swaps
         // it into place, so a push that fails leaves the working copy alone.
         let staged = alloc::format!("/apps/.{}.part", name);
-        let data = unsafe { core::slice::from_raw_parts(0x0950_1000 as *const u8, len.min(65536)) };
         let valid = !name.is_empty() && !name.contains('/') && !name.starts_with('.');
         if valid && len == 0 && offset > 0 {
             let ok = self.fs.contents(&staged).map_or(false, |d| d.len() == offset) && self.fs.rename(&staged, &path).is_ok();

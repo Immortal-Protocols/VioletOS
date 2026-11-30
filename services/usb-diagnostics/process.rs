@@ -295,7 +295,7 @@ pub fn run() -> ! {
                     for (i, b) in bytes[..n].iter().enumerate() {
                         ((0x09210000 + 16 + i) as *mut u8).write_volatile(*b);
                     }
-                    for i in n..40 {
+                    for i in n..200 {
                         ((0x09210000 + 16 + i) as *mut u8).write_volatile(0);
                     }
                     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
