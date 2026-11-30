@@ -38,3 +38,11 @@ The converter needs one free filesystem block. A legacy passcode must first be r
 ## Install and recover
 
 Use stock slot A to enter **userspace** Fastboot. Verify product, serial, `is-userspace: yes`, logical partition name and the exact size before flashing `encrypted.raw` to `violetdata`. Return to bootloader Fastboot and temporarily boot the matching new WLAN-enabled image. Verify Home, Settings, the saved network, and a real connection before writing the tested build to `boot_b`. If the transfer is interrupted, repeat it from the verified host image. To return to the plaintext system, restore the original raw backup through stock fastbootd and boot the previous system image.
+
+## Handset verification on November 29, 2026
+
+Two independent reads of the 500 MiB volume matched by SHA-256. The converted volume reopened with five files in two directories. All live blocks and the installed-app extent passed readback. The saved Wi-Fi file matched the original byte for byte.
+
+After installing the converted volume, two temporary boots opened Wi-Fi in Settings, loaded the saved profile, scanned nearby networks and obtained a DHCP lease. The final daily image found five networks and reported zero runtime fault and check counters during the observation window. Its SHA-256 was `6155aea0172941775f0ea5bc9613c53cdddf43996829ec3684b90ee261eab3a3`.
+
+Fastboot wrote that exact image to `boot_b`, selected B and rebooted normally. The operator saw VioletOS on the display. The installed boot did not enumerate on the Mac during the subsequent USB check, so its DHCP state and slot-success mark remain unverified.

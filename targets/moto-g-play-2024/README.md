@@ -298,7 +298,8 @@ VioletOS image to `boot_b` and each signed firmware member to its explicitly
 suffixed B partition. A read-only UFS audit then matched the CRC32 of all
 twelve image ranges on each slot to the factory payloads. Fastboot accepted
 `set_active b`, reported B bootable and A successful, and accepted a normal
-reboot. The installed system has yet to return a USB status sample.
+reboot. For the subsequent installation, display observation and Wi-Fi test
+results, see the [storage migration record](storage-migration.md#handset-verification-on-november-29-2026).
 
 Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
