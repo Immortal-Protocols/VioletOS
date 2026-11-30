@@ -268,6 +268,9 @@ An archived image last returned 3,958 console bytes before the watchdog
 reset. On the corrected handset a 140-byte `Spurious interrupt!` record
 crossed the boundary, from byte offset 4,037 to 4,177 of the payload.
 USB continued serving diagnostics and Home completed its HTTPS request.
+On a second temporary boot the phone remained responsive through 444.7
+seconds after DHCP, including a new Settings scan. The last sample
+contained 16,217 console bytes.
 
 The build checks that seL4 generated all sixteen console frame mappings.
 The last 64 bytes of the reservation hold numeric timekeeper, USB, Radio
@@ -283,9 +286,14 @@ rejected activation of B. On November 29, a read-only UFS audit matched all
 12 slot A bootloader images to the signed RETUS `-21` factory bundle. The
 corresponding slot B image ranges were all zero, including `xbl_b`,
 `xbl_config_b` and `abl_b`. The bootloader reported zero retries on B. The
-bundle's embedded recipe uses unsuffixed partition names. Installation
-requires restoring the signed slot B images and verifying that slot A
-remains available for recovery.
+bundle's embedded recipe uses unsuffixed partition names.
+
+After the console fix passed the handset trial, fastboot wrote the untimed
+VioletOS image to `boot_b` and each signed firmware member to its explicitly
+suffixed B partition. A read-only UFS audit then matched the CRC32 of all
+twelve image ranges on each slot to the factory payloads. Fastboot accepted
+`set_active b`, reported B bootable and A successful, and accepted a normal
+reboot. The installed system has yet to return a USB status sample.
 
 Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
