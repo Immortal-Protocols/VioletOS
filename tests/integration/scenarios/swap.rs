@@ -76,7 +76,7 @@ fn with_the_layer_the_runtime_never_draws_into_the_surface_the_panel_reads() {
     ask(&mut f);
     // The frame on screen as a whole, to compare the panel with.
     let mut want = vec![0u32; WIDTH * HEIGHT];
-    let rects = [Area::new(0, 0, W, H), Area::new(100, 600, 300, 700), Area::new(0, 32, W, 64), Area::new(0, 1500, W, H), Area::new(0, 0, W, H), Area::new(700, 1590, 720, 1600)];
+    let rects = [Area::new(0, 0, W, H), Area::new(100, 600, 300, 700), Area::new(0, trusted::BAND_H, W, trusted::BAND_H + 32), Area::new(0, 1500, W, H), Area::new(0, 0, W, H), Area::new(700, 1590, 720, 1600)];
     for (n, a) in rects.into_iter().enumerate() {
         let color = 0xff00_0011u32.wrapping_mul(n as u32 + 1);
         let before = display::pixel(360, 900);
@@ -101,7 +101,7 @@ fn with_the_layer_the_runtime_never_draws_into_the_surface_the_panel_reads() {
             assert!(f.ready);
         }
         // The panel shows the whole latest frame below the band.
-        for (x, y) in [(360, 900), (5, 40), (200, 650), (719, 1599), (10, 1550), (500, 100)] {
+        for (x, y) in [(360, 900), (5, trusted::BAND_H as usize + 8), (200, 650), (719, 1599), (10, 1550), (500, 100)] {
             assert_eq!(display::pixel(x, y), want[y * WIDTH + x], "frame {n} at {x},{y}");
         }
     }

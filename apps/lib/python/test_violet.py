@@ -48,7 +48,7 @@ class Violet(unittest.TestCase):
             self.assertGreater(inked, 100)
 
     def test_events_and_home_taps(self):
-        os.environ["VIOLET_FAKE_EVENTS"] = "100,60;300,700"
+        os.environ["VIOLET_FAKE_EVENTS"] = "100,113;300,700"
         s = violet.Screen()
         s.header("Test")
         kinds = [(e.kind, e.x, e.y) for e in violet.events()]

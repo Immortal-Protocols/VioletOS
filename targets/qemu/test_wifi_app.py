@@ -106,7 +106,7 @@ until("Home", lambda: "home: ready" in everything(), 60)
 open_icon("settings")
 until("Settings starts", lambda: "wifi: ready" in everything(), 60)
 time.sleep(1)
-tap(360, 250 + 54)  # Settings' Wi-Fi row
+tap(360, 240 + 50)  # Settings' Wi-Fi row
 until("scan finds the three networks", lambda: "wifi: found 3 networks" in everything(), 30)
 time.sleep(.5)
 

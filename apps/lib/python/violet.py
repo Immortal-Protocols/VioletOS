@@ -49,8 +49,9 @@ RED = rgb(0xF0, 0x60, 0x60)
 BLACK = rgb(0, 0, 0)
 WHITE = rgb(0xFF, 0xFF, 0xFF)
 
-#: Where every app's "< Home" button is: x, y, width, height.
-HOME_BOX = (28, 34, 160, 58)
+#: Where every app's "< Home" button is: x, y, width, height (below the
+#: 72 px band; apps/lib/violet/src/lib.rs HOME_BOX).
+HOME_BOX = (28, 84, 160, 58)
 
 FAKE = os.environ.get("VIOLET_FAKE") == "1" or not os.path.exists("/dev/violet/screen")
 _EVENT = struct.Struct("<QHHiii")
@@ -264,7 +265,7 @@ class Screen:
         Taps on the Home button then go home by themselves."""
         x, y, w, h = HOME_BOX
         self.button(x, y, w, h, "‹ Home", PANEL, INK, size=24, bold=False)
-        self.text(40, 180 - (_face(48, True).ascent if _face(48, True) else 40), title, 48, INK, True)
+        self.text(40, 214 - (_face(48, True).ascent if _face(48, True) else 40), title, 48, INK, True)
         self._header = True
 
     # Showing

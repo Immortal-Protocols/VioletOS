@@ -75,8 +75,9 @@ class Manifests(unittest.TestCase):
         self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth\ndata: networks relay certificates\ntmp: .ota-chunk\n", text)
         for app in ("agent", "music"):
             self.assertIn("tmp: .locomo\n", text.split(f"@{app}\n", 1)[1].split("@", 1)[0], app)
-        for app in ("agent", "music"):
-            src = (ROOT / f"apps/open/{app}/src/locomo.rs").read_text()
+        # The two ends of the Locomo exchange (the music app's is in sync.rs since d774b54).
+        for app, file in (("agent", "locomo.rs"), ("music", "sync.rs")):
+            src = (ROOT / f"apps/open/{app}/src/{file}").read_text()
             self.assertNotIn('"/tmp/locomo', src)
             self.assertIn('"/tmp/.locomo.', src)
 

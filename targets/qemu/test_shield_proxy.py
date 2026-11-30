@@ -94,7 +94,7 @@ def viewer(ram):
         try:
             wait_for("paired " + config["source"] + " proxy", connected, 180)
             time.sleep(4)
-            tap(100, 60)
+            tap(100, 113)
             time.sleep(1)
             tap(*icons["flowcheck"])
             match = f"127.0.0.1:{config['matched']} SOCKS5_SEEN=1"
