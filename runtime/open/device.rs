@@ -1450,13 +1450,19 @@ impl Runtime {
                 let volume = request(GET, VOLUME, 0);
                 // listening=1 while the agent holds the microphone (in front or not).
                 alloc::format!(
-                    "battery={} volume={} headphones={} focused={} listening={} emulator={}\n",
+                    "battery={} volume={} headphones={} focused={} listening={} emulator={}{}\n",
                     if power.op == OK { power.value as i32 } else { -1 },
                     if volume.op == OK { volume.value as i32 } else { -1 },
                     (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u32,
                     (self.focused && self.foreground == Some(i)) as u32,
                     self.background_listener().is_some() as u32,
-                    (!cfg!(moto_board)) as u32
+                    (!cfg!(moto_board)) as u32,
+                    {
+                        #[cfg(fogona_usb_status)]
+                        { alloc::format!(" usb_phase={}", unsafe { (0x09b10000 as *const u32).read_volatile() }) }
+                        #[cfg(not(fogona_usb_status))]
+                        { "" }
+                    }
                 )
             }
             Some("volume") if line.split_whitespace().nth(1).map_or(false, |w| w == "up" || w == "down") => {

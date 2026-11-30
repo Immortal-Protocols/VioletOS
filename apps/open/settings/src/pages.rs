@@ -79,6 +79,7 @@ pub fn parse_installed(text: &str) -> Vec<Installed> {
 #[derive(Clone, Default, PartialEq)]
 pub struct Status {
     pub wifi: String,
+    pub usb_phase: Option<u32>,
     pub bt_on: bool,
     pub bt_open: bool,
     /// Devices the phone is bonded with (the host's `bonds=`).
@@ -473,7 +474,14 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
                 ("Agent apps", s.installed.len().to_string()),
                 ("Wi-Fi", s.wifi.clone()),
             ];
-            for (k, (name, v)) in rows.iter().enumerate() {
+            let usb = s.usb_phase.map(|phase| ("USB startup", if phase & 0x80000000 != 0 {
+                format!("EP{} cmd {} ({:04x})", (phase >> 24) & 1, (phase >> 16) & 15, phase & 0xffff)
+            } else { match phase {
+                0 => "Starting", 1 => "Halting controller", 2 => "Resetting controller",
+                3 => "Preparing endpoints", 4 => "Controller running",
+                5 => "Enabling power", 6 => "Enabling clocks", 7 => "Starting PHY", _ => "Unknown",
+            }.to_string() }));
+            for (k, (name, v)) in rows.iter().chain(usb.iter()).enumerate() {
                 let y = 300 + k as i32 * 66;
                 label.draw(c, name, 80, y, MUTED);
                 value.draw(c, &value.fit(v, card.x1 - 40 - 300), 300, y, CREAM);
