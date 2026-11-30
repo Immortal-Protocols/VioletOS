@@ -562,10 +562,10 @@ fn a_large_file_reaches_the_driver_in_multi_block_runs_and_reads_back() {
     let body: Vec<u8> = (0..n).map(|i| (i * 7 + i / 4096) as u8).collect();
     b.d.runs.clear();
     b.put("big", &body);
-    // Whole blocks on consecutive device blocks go down together (violetfs
-    // `Run`, crypt DATA_BATCH): up to 64 sectors a run, not 8 or 1.
+    // A contiguous write fills the configured ciphertext batch at the driver.
     let longest = *b.d.runs.iter().max().unwrap();
-    assert!(longest > 8 && longest <= 64, "runs {:?}", b.d.runs);
+    assert_eq!(longest, crate::crypt::DATA_BATCH / 512, "runs {:?}", b.d.runs);
+    assert!(longest >= 8, "a whole filesystem block should travel together");
     assert_eq!(b.read("big"), Ok(body.clone()));
     // DISK_INFO: the card's 16 bytes and the driver's rate (zeros off the handset).
     let info = b.call(DISK_INFO, 0, "", b"").unwrap();
