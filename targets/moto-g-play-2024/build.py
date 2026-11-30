@@ -277,7 +277,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None):
 
     packages.components(
         REPO, out, cc, common, incs, rustc, shims,
-        storage_backend=HERE / "storage.rs", target="qemu",
+        storage_backend=HERE / "storage.rs", target="fogona",
         touch_backend=HERE / "touch.rs", power_backend=HERE / "power.rs",
         radio_backend=HERE / "radio.rs", radio_objects=radio_objects,
     )

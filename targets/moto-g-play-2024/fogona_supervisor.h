@@ -752,7 +752,7 @@ static void fogona_map_devices(void) {
   for (unsigned i = 0; i < sizeof(fg_low_devices) / sizeof(*fg_low_devices); i++) {
     struct device_page d = fg_low_devices[i];
     struct task *t = &procs[d.id].task;
-    if (!t->pd) continue;
+    if (!t || !t->pd) continue;
     for (unsigned k = 0; k < d.pieces; k++) {
       check(seL4_ARM_Page_Unmap(d.frame + k));
       check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),
@@ -764,7 +764,9 @@ static void fogona_map_devices(void) {
   for (unsigned i = 0; i < sizeof(fg_ram_devices) / sizeof(*fg_ram_devices); i++) {
     struct device_page d = fg_ram_devices[i];
     struct task *t = &procs[d.id].task;
-    if (!t->pd) continue;
+    if (d.id == OPEN_RT && net_page(d.va)) t = net_task(t);
+    if (d.id == OPEN_RT && bt_page(d.va)) t = bt_task(t);
+    if (!t || !t->pd) continue;
     seL4_CapRights_t rights = d.pa == FG_PA_ROOT_KEY ? seL4_CanRead : seL4_AllRights;
     seL4_ARM_VMAttributes attrs = d.id == STORAGE && (d.pa == 0xc5008000u || d.pa == 0xc5009000u)
                                    ? seL4_ARM_ExecuteNever : ram_attrs;
@@ -824,9 +826,12 @@ static void fogona_open_memory(struct task *t) {
                               seL4_CanRead, seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
     }
   }
-  /* 128 MiB + 256 MiB app RAM pool = 384 MiB (matches OPEN_BITS=18). */
-  give_open(OPEN_SLOT_POOL,     device_untyped(FG_PA_POOL0, 27));
-  give_open(OPEN_SLOT_POOL + 1, device_untyped(FG_PA_POOL1, 28));
+  /* Two 8 MiB compositor surfaces follow the 96 MiB initfs window. */
+  open_surface(FG_PA_APPS + 0x06000000u, 0);
+  open_surface(FG_PA_APPS + 0x06800000u, 1);
+  /* 128 MiB + 256 MiB app RAM pool = 384 MiB (matches PROCMGR_BITS=18). */
+  give_pm(PM_SLOT_POOL,     device_untyped(FG_PA_POOL0, 27));
+  give_pm(PM_SLOT_POOL + 1, device_untyped(FG_PA_POOL1, 28));
   fg_wire_stage = 7;
   fg_bar(5, 0xff38df82u);
 }
@@ -838,7 +843,7 @@ static void fogona_camera_frame(unsigned off, seL4_Word frame_va, unsigned frame
 
 static void fogona_display_map(void) {
   fg_wire_stage = 8;
-  /* Share first 64 KiB of framebuffer already mapped at FG_VA_FB_TOP into DISPLAY + OPEN_RT (uncached). */
+  /* Share first 64 KiB of framebuffer already mapped at FG_VA_FB_TOP into Display (uncached). */
   struct task *disp = &procs[DISPLAY].task;
   for (unsigned k = 0; k < fg_fb_count; k++) {
     seL4_CPtr copy = next_slot++;
@@ -846,13 +851,10 @@ static void fogona_display_map(void) {
                           seL4_CapInitThreadCNode, fg_fb_first + k, SEL4_DEPTH, seL4_AllRights));
     check(seL4_ARM_Page_Map(copy, disp->pd, 0x08000000u + k * fg_fb_step,
                             seL4_AllRights, seL4_ARM_ExecuteNever));
-    share_with_open(fg_fb_first + k, 0x08000000u + k * fg_fb_step);
   }
   /* Remaining MDSS scanout framebuffer at 0x5c010000.. (720x1600x4 BGRA8888, uncached). */
   for (unsigned off = 65536u; off < 720u * 1600u * 4u; off += 65536u) {
     device(DISPLAY, FG_PA_FB + off, 0x08000000u + off, 16);
-    for (unsigned k = 0; k < WINDOW_COUNT; k++)
-      share_with_open(WINDOW_FIRST + k, 0x08000000u + off + k * WINDOW_STEP);
   }
   /* Map 64 KiB pstore/seL4 console log AFTER 0x5c000000 (strictly ascending PA). */
   device(0, FG_PA_LOG, FG_VA_LOG, 16);

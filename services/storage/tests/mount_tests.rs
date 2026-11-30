@@ -455,6 +455,23 @@ fn cut_points(dev: &TestDisk) -> Vec<usize> {
 const PART: Place = Place { first: 2048, count: 2560, raw: true };
 
 #[test]
+fn preserving_a_plaintext_volume_refuses_unlock_without_changing_any_sector() {
+    let dev = TestDisk::from_image(vec![0; (PART.first + PART.count) as usize * 512]);
+    let place = Place { raw: false, ..PART };
+    plaintext_volume(&dev, place, b"saved network");
+    let before = dev.image();
+    let mut d = Disk::new(dev.clone());
+    d.offer = place;
+    let mut m = Box::new(Mount::with_plain_volume_policy(true));
+    m.set_root(mount::Root::Given(test_root()));
+    assert!(m.open(&mut d).is_empty());
+    let mut b = Boot { m, d, win: vec![0; WINDOW], epoch: 0 };
+    assert_eq!(b.unlock(None).state, CLOSED);
+    assert_eq!(&b.win[REPLY + KEYINFO..REPLY + answer(&b.win).len], b"DATA NEEDS MIGRATION");
+    assert!(dev.image() == before);
+}
+
+#[test]
 fn an_earlier_plaintext_volume_is_made_again_from_any_cut_and_never_mounted() {
     let marker = b"OLD-PLAINTEXT-VOLUME-MARKER";
     let given = || mount::Root::Given(test_root());

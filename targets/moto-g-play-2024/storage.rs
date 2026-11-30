@@ -30,6 +30,10 @@ impl Disk {
             data: extent::NOWHERE,
         })
     }
+    // The card-info ABI reports eMMC EXT_CSD fields. This handset uses UFS.
+    pub fn card_info(&self) -> [u8; 16] {
+        [0; 16]
+    }
     fn read_at(&mut self, index: usize) -> Result<Sector, ()> {
         self.host.sector(self.map.address(index).ok_or(())?)
     }

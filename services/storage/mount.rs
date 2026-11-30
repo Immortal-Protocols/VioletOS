@@ -239,6 +239,7 @@ pub struct Mount {
     /// (`place`); None once refused.
     place: Option<(Place, bool)>,
     root: Root,
+    preserve_plain_volume: bool,
     /// The volume key, once the volume is open.
     key: Option<VolumeKey>,
     throttle: Throttle,
@@ -315,7 +316,10 @@ fn apps_mac(fs: &super::violetfs::Fs<volume::Stack<Extent>>, generation: u32, di
 
 impl Mount {
     pub const fn new() -> Self {
-        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: None, root: Root::Missing, key: None, throttle: Throttle::new() }
+        Self::with_plain_volume_policy(cfg!(preserve_plain_volume))
+    }
+    pub const fn with_plain_volume_policy(preserve_plain_volume: bool) -> Self {
+        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: None, root: Root::Missing, preserve_plain_volume, key: None, throttle: Throttle::new() }
     }
     pub fn set_root(&mut self, root: Root) {
         self.root = root;
@@ -470,6 +474,10 @@ impl Mount {
             Ok(h) => h,
             Err(why) => return closed(why),
         };
+        // Fogona bring-up images used this same volume for saved networks and files.
+        if self.preserve_plain_volume && head == Head::Plain {
+            return closed(b"DATA NEEDS MIGRATION");
+        }
         let params = crypt::params(&mut keyed, root);
         let present = head != Head::None || params != Err(crypt::Error::Blank);
         let mut made = false;

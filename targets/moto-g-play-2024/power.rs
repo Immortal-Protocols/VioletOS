@@ -59,6 +59,11 @@ pub const ZONE: Zone = Zone {
     hysteresis: 5_000,
 };
 pub struct Hardware;
+// No programmable operating points on this board yet. Keep the boot clocks.
+impl Hardware {
+    pub fn start() -> Self { Self }
+    pub fn start_point(&self) -> usize { 0 }
+}
 impl Board for Hardware {
     fn temperature(&mut self) -> Reading {
         Reading::Absent

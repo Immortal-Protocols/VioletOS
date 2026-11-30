@@ -1,5 +1,8 @@
 # Moto G Play 2024 bring-up
 
+The [port rebase notes](../../docs/fogona-rebase.md) cover service ownership, image budgets and compatibility with the existing handset volume.
+
+
 VioletOS reached Home and accepted finger input on an unlocked XT2413-2
 (`fogona`, RETUS) during a temporary fastboot boot. The loader uses the
 bootloader's 720 × 1600 scanout, uploads firmware to the Chipone ICNL9916C

@@ -189,7 +189,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     manifest = json.loads((repo / "image/catalog/components.json").read_text())
     from sign import config as signing_config
 
-    package_signer = signing_config(repo, target)
+    # Preserve the signing domain of existing Fogona development images.
+    package_signer = signing_config(repo, "qemu" if target == "fogona" else target)
     from sign import version_overrides
     test_versions = version_overrides(package_signer)
     unknown = set(test_versions) - {item.get("name") for item in manifest}
@@ -323,6 +324,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # AArch32's packages stay as they were.
                 *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
                   or arch == "aarch64" else []),
+                *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
                 # The file bridge runs data.rs as /data's holder (services/files).
                 *(["--cfg", "files_bridge"] if name == "files" else []),
                 # The Open Runtime's CSpace is its own small one (pages.rs
@@ -501,8 +503,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         (dest / (name + ".vpk")).write_bytes(package_signer.sign(header + image, int(test_versions.get(name, item.get("version", 1)))))
     if only:
         return
-    from package_format import catalog_limit, pack
+    from package_format import HANDSET_LIMIT, catalog_limit, pack
 
+    # Fogona embeds the factory catalog in its 2 MiB root image. Its RAM
+    # update windows still enforce their independent 1 MiB bounds.
+    factory_limit = HANDSET_LIMIT if target == "fogona" else catalog_limit(target)
     (out / "catalog.bin").write_bytes(
-        pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=catalog_limit(target), arch=arch)
+        pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit, arch=arch)
     )
