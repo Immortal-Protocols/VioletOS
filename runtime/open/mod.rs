@@ -457,7 +457,7 @@ impl Runtime {
         // anything shows, drawn into the one Display does not show (after a
         // restart of this process it may still show the other).
         scanout::ask();
-        device::fill(0, 0, device::WIDTH, device::HEIGHT, 0xff00_0000);
+        device::fill(0, 0, device::WIDTH, device::HEIGHT, 0xfff6_f5f1);
         trusted_ui::boot();
         let store = if trusted_ui::opened() {
             data::load(&mut fs);

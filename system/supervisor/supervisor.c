@@ -879,12 +879,8 @@ extern unsigned record_boot_stage(unsigned char stage);
 static seL4_CPtr boot_display_frame;
 static volatile unsigned boot_stages;
 static void boot_stage(unsigned stage) {
-  // Each completed stage leaves one green block above the loader's white bar.
+  // Record completed stage without stamping debug squares over the Violet OS splash.
   boot_stages |= 1u << stage;
-  volatile unsigned *pixels = (void *)0x07900000;
-  for (unsigned y = 4; y < 16; y++)
-    for (unsigned x = 0; x < 24; x++)
-      pixels[y * 720 + stage * 32 + x] = 0xff38df82;
   __sync_synchronize();
 }
 #endif

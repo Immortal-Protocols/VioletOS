@@ -3,12 +3,25 @@
 use std::f32::consts::PI;
 
 use violet::wifi::{Network, Security};
-use violet::{colors::*, mix, Canvas, Color, Fonts, Rect, H, W};
+use violet::{mix, rgb, Canvas, Color, Fonts, Rect, H, W};
 
 use violet::keyboard::{self, Keyboard};
 
-pub const ALERT: Color = violet::paper::ALERT;
-const ROW_PRESSED: Color = violet::paper::PAPER_PRESSED;
+// Swiss Editorial Light palette
+const BACKGROUND: Color = rgb(246, 245, 241);
+const PANEL: Color = rgb(255, 255, 255);
+const CARD_BORDER: Color = rgb(231, 229, 222);
+const INK: Color = rgb(21, 21, 20);
+const MUTED: Color = rgb(109, 107, 100);
+const ACCENT: Color = rgb(43, 80, 216);
+const GREEN: Color = rgb(31, 122, 76);
+pub const ALERT: Color = rgb(200, 56, 56);
+const ROW_PRESSED: Color = rgb(234, 232, 225);
+
+fn swiss_slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
+    c.round_rect(r, radius, CARD_BORDER);
+    c.round_rect(r.inset(1), (radius - 1.0).max(1.0), bg);
+}
 
 // The list page.
 pub const CARD: Rect = Rect::new(40, 220, W as i32 - 40, 360);
@@ -146,8 +159,12 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
 }
 
 fn back(c: &mut Canvas, f: &Fonts, v: &View, label: &str) {
-    let bg = if v.pressed == Some(Hit::Home) { ROW_PRESSED } else { PANEL };
-    violet::button(c, &f.medium(24.0), violet::HOME_BOX, label, bg, INK);
+    let ink = if v.pressed == Some(Hit::Home) { ACCENT } else { INK };
+    let clean = label.replace('‹', "<");
+    f.bold(24.0).draw(c, &clean, 34, 130, ink);
+    let badge = "VIOLET OS";
+    let bw = f.bold(18.0).width(badge);
+    f.bold(18.0).draw(c, badge, W as i32 - 34 - bw, 128, MUTED);
 }
 
 /// Wi-Fi arcs around a dot at (cx, cy); `bars` of three are lit.
@@ -190,7 +207,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         }
         let pressed = v.pressed == Some(Hit::Row(i));
         let bg = if pressed { ROW_PRESSED } else { PANEL };
-        violet::paper::slab(c, r, 26.0, bg);
+        swiss_slab(c, r, 22.0, bg);
         let here = v.state.is_joined(n);
         let joining = v.joining == Some(n.id);
         let supported = n.security != Security::Other;
@@ -238,7 +255,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     f.regular(48.0).draw(c, "Wi-Fi", 40, 180, INK);
 
     // The status card.
-    violet::paper::slab(c, CARD, 30.0, PANEL);
+    swiss_slab(c, CARD, 24.0, PANEL);
     let (title, line) = (f.bold(34.0), f.medium(26.0));
     let joining = v.joining.and_then(|id| v.nets.iter().find(|n| n.id == id));
     let (head, detail, on) = if let Some(n) = joining {
@@ -376,7 +393,7 @@ fn enterprise(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, form: &Form, e
             c.round_rect(r, 22.0, ACCENT);
             c.round_rect(r.inset(3), 20.0, PANEL);
         } else {
-            violet::paper::slab(c, r, 22.0, if pressed { ROW_PRESSED } else { PANEL });
+            swiss_slab(c, r, 20.0, if pressed { ROW_PRESSED } else { PANEL });
         }
         let (caption, text, typed) = match field {
             Field::Method => ("METHOD · TAP TO CHANGE", if form.tls { "EAP-TLS (client certificate)".to_string() } else { "PEAP (identity and password)".to_string() }, false),

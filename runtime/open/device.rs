@@ -509,7 +509,7 @@ impl Runtime {
             Ok(i) => {
                 self.shell.message.clear();
                 self.set_foreground(Some(i));
-                fill(0, 0, WIDTH, HEIGHT, 0xff000000);
+                fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1);
             }
             Err(e) => {
                 crate::log!("could not start {}: {}", path, e);
@@ -657,7 +657,7 @@ impl Runtime {
         let shown = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).map(|s| s.shown);
         match shown {
             Some(b) => self.present(i, PresentRect { x: 0, y: 0, width: WIDTH as u32, height: HEIGHT as u32, buffer_index: b, flags: 0 }),
-            None => fill(0, 0, WIDTH, HEIGHT, 0xff000000),
+            None => fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1),
         }
     }
 
@@ -1265,7 +1265,7 @@ impl Runtime {
                         Ok(n) => {
                             self.set_foreground(Some(n));
                             self.shield_fronted(i, n); // Violet Shield: who put it in front
-                            fill(0, 0, WIDTH, HEIGHT, 0xff000000);
+                            fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1);
                             String::from("ok\n")
                         }
                         Err(e) => alloc::format!("error {}\n", e),

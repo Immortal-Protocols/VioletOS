@@ -16,6 +16,8 @@ pub const ALERT: u32 = 0xffff5a5f;
 pub const OK_GREEN: u32 = 0xff6ee7a8;
 pub const AMBER: u32 = 0xffeeb264;
 pub const BAND_BG: u32 = 0xff0c0a10;
+pub const HOME_BAND_BG: u32 = 0xfff6f5f1;
+pub const HOME_MIC_GREEN: u32 = 0xff1f7a4c;
 
 /// Drawing clipped to `clip`, straight into scanout.
 pub struct Pen<'a, B: Hardware> {
@@ -85,6 +87,16 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
 /// title, or its file name with INSTALLED for one the Agent installed),
 /// and MIC and CAM. With no app in front (the app list), the band is bare.
 pub fn band_app<B: Hardware>(p: &mut Pen<B>, title: &[u8], installed: bool, indicators: u32) {
+    if !installed && title.eq_ignore_ascii_case(b"Home") {
+        p.rect(0, 0, W, BAND_H, HOME_BAND_BG);
+        if indicators & 1 != 0 {
+            p.text(W - 16 - 3 * 18, 44, b"MIC", 3, HOME_MIC_GREEN);
+        }
+        if indicators & 2 != 0 {
+            p.text(W - 16 - 7 * 18, 44, b"CAM", 3, ALERT);
+        }
+        return;
+    }
     p.rect(0, 0, W, BAND_H, BAND_BG);
     p.text(16, 44, title, 3, INK);
     if installed {

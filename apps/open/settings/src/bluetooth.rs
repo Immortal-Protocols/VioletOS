@@ -14,8 +14,22 @@
 use std::fs::File;
 use std::io::{Read, Write};
 
-use violet::paper::{slab, ALERT, CREAM, MUTED, PAPER, PAPER_PRESSED, PAPER_RAISED, VIOLET};
-use violet::{Canvas, Fonts, Rect, HOME_BOX, W};
+use violet::{rgb, Canvas, Color, Fonts, Rect, HOME_BOX, W};
+
+// Swiss Editorial Light tokens
+const PAPER: Color = rgb(246, 245, 241);
+const PAPER_RAISED: Color = rgb(255, 255, 255);
+const PAPER_PRESSED: Color = rgb(234, 232, 225);
+const CARD_BORDER: Color = rgb(231, 229, 222);
+const CREAM: Color = rgb(21, 21, 20);
+const MUTED: Color = rgb(109, 107, 100);
+const VIOLET: Color = rgb(43, 80, 216);
+const ALERT: Color = rgb(200, 56, 56);
+
+fn slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
+    c.round_rect(r, radius, CARD_BORDER);
+    c.round_rect(r.inset(1), (radius - 1.0).max(1.0), bg);
+}
 
 const DEVICE: &str = "/dev/violet/bluetooth";
 const LIST_TOP: i32 = 470;
@@ -319,19 +333,23 @@ pub fn draw(c: &mut Canvas, f: &Fonts, m: &Model, pressed: Option<Hit>, scanning
     let bg = |h: Hit| if pressed == Some(h) { PAPER_PRESSED } else { PAPER_RAISED };
     if let Some(i) = m.open {
         let Some(b) = m.bonds.get(i) else { return };
-        violet::button(c, &f.medium(24.0), HOME_BOX, "‹ Bluetooth", bg(Hit::Back), CREAM);
-        let title = f.regular(48.0);
-        title.draw(c, &title.fit(&b.name, W as i32 - 80), 40, 180, CREAM);
+        f.bold(24.0).draw(c, "< Bluetooth", 34, 130, if pressed == Some(Hit::Back) { VIOLET } else { CREAM });
+        let bw = f.bold(18.0).width("VIOLET OS");
+        f.bold(18.0).draw(c, "VIOLET OS", W as i32 - 34 - bw, 128, MUTED);
+        let title = f.bold(48.0);
+        title.draw(c, &title.fit(&b.name, W as i32 - 68), 34, 204, CREAM);
         let kind = if b.hid { "Keyboard or mouse · reconnects by itself" } else { "Paired" };
-        f.regular(27.0).draw(c, kind, 42, 240, MUTED);
-        f.regular(25.0).draw(c, &b.addr, 42, 290, MUTED);
-        slab(c, FORGET, 26.0, bg(Hit::Forget));
+        f.regular(25.0).draw(c, kind, 36, 256, MUTED);
+        f.regular(23.0).draw(c, &b.addr, 36, 298, MUTED);
+        slab(c, FORGET, 22.0, bg(Hit::Forget));
         let label = if m.confirm { "Tap again to forget" } else { "Forget this device" };
-        f.medium(32.0).centered(c, label, FORGET.x0, FORGET.x1, FORGET.y0 + 68, ALERT);
+        f.bold(30.0).centered(c, label, FORGET.x0, FORGET.x1, FORGET.y0 + 66, ALERT);
         return;
     }
-    violet::button(c, &f.medium(24.0), HOME_BOX, "‹ Settings", bg(Hit::Back), CREAM);
-    f.regular(48.0).draw(c, "Bluetooth", 40, 180, CREAM);
+    f.bold(24.0).draw(c, "< Settings", 34, 130, if pressed == Some(Hit::Back) { VIOLET } else { CREAM });
+    let bw = f.bold(18.0).width("VIOLET OS");
+    f.bold(18.0).draw(c, "VIOLET OS", W as i32 - 34 - bw, 128, MUTED);
+    f.bold(48.0).draw(c, "Bluetooth", 34, 204, CREAM);
     let card = Rect::new(40, 220, W as i32 - 40, 360);
     slab(c, card, 30.0, PAPER_RAISED);
     let (head, line) = if m.ready {
