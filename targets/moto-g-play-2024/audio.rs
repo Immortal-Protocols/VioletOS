@@ -41,7 +41,10 @@ pub struct Inputs {
 }
 pub fn init() -> u32 {
     if read(0) == 0x31414746 {
-        AUDIO_SPEAKER_OUT | AUDIO_BUTTONS | if read(16) == 1 { AUDIO_JACK | AUDIO_HEADPHONE_OUT | AUDIO_MIC } else { 0 }
+        let codec = read(16);
+        let mic = if codec & 1 != 0 { AUDIO_MIC } else { 0 };
+        let wired = if codec & 2 != 0 { AUDIO_JACK | AUDIO_HEADPHONE_OUT } else { 0 };
+        AUDIO_SPEAKER_OUT | AUDIO_BUTTONS | mic | wired
     } else {
         0
     }
@@ -51,11 +54,12 @@ pub fn inputs() -> Inputs {
     Inputs {
         up: keys & 5 == 5,
         down: keys & 6 == 6,
-        headphones: read(14) & 0x110 == 0x100,
+        headphones: read(16) & 2 != 0 && read(14) & 0x110 == 0x100,
     }
 }
 pub fn set_volume(level: u32, _: bool) { write_word(13, level); }
 pub fn route(headphones: bool) -> bool {
+    let headphones = headphones && read(16) & 2 != 0;
     Message::new(EXECUTE, AUDIO_SPEAKERS, 0).call(6);
     write_word(15, headphones as u32);
     headphones || Message::new(EXECUTE, AUDIO_SPEAKERS, 1).call(6).op == OK

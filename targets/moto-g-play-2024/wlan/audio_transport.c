@@ -22,7 +22,7 @@ void fg_audio_poll(void)
     static unsigned active, requested, token, sent_count, sent_intents[32];
     static unsigned long deadline;
     static unsigned long next_jack;
-    if (stats->codec_ready && read_counter() >= next_jack) {
+    if ((stats->codec_ready & 2) && read_counter() >= next_jack) {
         unsigned value;
         stats->jack_sample = wcd_read(0x3019, &value) ? 256 + value : 0;
         unsigned irq0 = 0, irq1 = 0, irq2 = 0;

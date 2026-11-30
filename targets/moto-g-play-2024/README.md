@@ -556,7 +556,10 @@ notes from Music in playback order. With Music paused, replay of the recorded
 clip sent 192,064 frames to the DSP and stopped. Repeated recordings completed
 with zero capture errors while Wi-Fi remained connected.
 
-The mechanical detector distinguished a plugged-in TRS pair from an empty
+Daily images use the built-in speakers for playback. Wired playback and automatic
+jack routing require the explicit bench build.
+
+On the bench build, the mechanical detector distinguished a plugged-in TRS pair from an empty
 jack. Selecting headphones muted the speakers. The DSP accepted the headphone
 graph and the codec powered its output. Earlier listening tests found the
 earpieces silent. Audible output and left/right channel assignment still need

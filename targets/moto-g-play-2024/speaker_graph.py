@@ -91,7 +91,7 @@ def open_graphs(pool, props, selected):
     return commands, subgraphs
 
 
-def speaker_parameters(database, daily_audio=False):
+def speaker_parameters(database, daily_audio=False, audio_bench=False):
     output = 0xb0000002
     commands, subgraphs = open_graphs(*graph_properties(database, KEY_VALUES), [output, 0xb0000001])
     if subgraphs != [output, 0xb0000001]:
@@ -122,17 +122,18 @@ def speaker_parameters(database, daily_audio=False):
         pos = next(i for i, (op, _) in enumerate(commands) if op == 0x0100100c)
         commands[pos:pos] = [(0x0100100f, parameter(2, 0x0800102c, words(1, i, hz, 1, 0)))
                              for i, hz in clocks]
-        hp_sg = 0xb0000014
-        hp_keys = dict(KEY_VALUES)
-        hp_keys[0xa2000000] = 0xa2000002
-        hp_open, _ = open_graphs(*graph_properties(database, hp_keys), [hp_sg])
-        pos = next(i for i, (op, _) in enumerate(commands) if op == 0x0100100c)
-        commands[pos:pos] = hp_open + [
-            (0x01001006, parameter(0x43b2, 0x08001063, words(1, 1, 3))),
-            (0x01001006, parameter(0x43b2, 0x08001017, struct.pack("<IHHI", 48000, 16, 2, 1))),
-            (0x01001000, parameter(1, 0x08001004, words(1, 0x4163, 3, 0x408b, 2))),
-            (0x01001001, parameter(1, 0x08001005, words(1, hp_sg))),
-            (0x01001002, parameter(1, 0x08001005, words(1, hp_sg)))]
+        if audio_bench:
+            hp_sg = 0xb0000014
+            hp_keys = dict(KEY_VALUES)
+            hp_keys[0xa2000000] = 0xa2000002
+            hp_open, _ = open_graphs(*graph_properties(database, hp_keys), [hp_sg])
+            pos = next(i for i, (op, _) in enumerate(commands) if op == 0x0100100c)
+            commands[pos:pos] = hp_open + [
+                (0x01001006, parameter(0x43b2, 0x08001063, words(1, 1, 3))),
+                (0x01001006, parameter(0x43b2, 0x08001017, struct.pack("<IHHI", 48000, 16, 2, 1))),
+                (0x01001000, parameter(1, 0x08001004, words(1, 0x4163, 3, 0x408b, 2))),
+                (0x01001001, parameter(1, 0x08001005, words(1, hp_sg))),
+                (0x01001002, parameter(1, 0x08001005, words(1, hp_sg)))]
         mic_sg = 0xb0000039
         mic_keys = {0xa3000000: 0xa3000004, 0xb1000000: 0xb1000009}
         capture = 0xb00000ce
