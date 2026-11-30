@@ -403,7 +403,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             raise ValueError("--speaker-acdb requires the audio DSP trial")
         graph = module("fogona_speaker_graph", HERE / "speaker_graph.py")
         speaker_blob = out / "speaker-parameters.bin"
-        speaker_blob.write_bytes(graph.speaker_parameters(speaker_acdb.read_bytes(), daily_audio, audio_bench))
+        speaker_blob.write_bytes(graph.speaker_parameters(speaker_acdb.read_bytes(), daily_audio))
         audio_inc += ('.balign 4\n.global speaker_parameters,speaker_parameters_end\n'
                       f'speaker_parameters: .incbin "{speaker_blob}"\nspeaker_parameters_end:\n')
     if speaker_profile is not None:
