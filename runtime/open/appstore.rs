@@ -352,6 +352,38 @@ impl Store {
                     log!("installed apps: bundle {} length mismatch", e.name);
                     continue;
                 }
+                // A chunked bundle: its metadata, whose hash the sealed
+                // directory keeps, is checked now and the bundle mounted;
+                // each chunk is checked against the metadata's table when
+                // first read (bundle.rs `sealed`), so no wait after boot.
+                if tagged && hdr.chunked() {
+                    let Some(meta_end) = hdr.metadata_end() else { continue };
+                    let mut meta_bytes = Vec::new();
+                    if !m.read(e.first, meta_end.div_ceil(512), &mut meta_bytes) || meta_bytes.len() < meta_end as usize {
+                        log!("installed apps: cannot read bundle {} metadata", e.name);
+                        continue;
+                    }
+                    let meta_bytes = &meta_bytes[..meta_end as usize];
+                    if super::sha256(meta_bytes) != e.hash {
+                        log!("installed apps: {} does not match the sealed directory and was refused", e.name);
+                        continue;
+                    }
+                    let meta = match super::bundle::parse_metadata(meta_bytes) {
+                        Ok(meta) => meta,
+                        Err(why) => {
+                            log!("installed apps: bundle {}: {}", e.name, why);
+                            continue;
+                        }
+                    };
+                    kept.push(e.clone());
+                    e.bundle = true;
+                    e.entrypoint = meta.entrypoint.clone();
+                    e.manifest = meta.manifest.clone();
+                    mount_bundle(fs, &e.name, e.first, &meta.entrypoint, &mount_list(&meta), meta_bytes);
+                    log!("installed apps: bundle {} ({} files, entry {}, checked by chunk)", e.name, meta.files.len(), meta.entrypoint);
+                    store.entries.push(e);
+                    continue;
+                }
                 if tagged && e.len > EAGER_BUNDLE {
                     kept.push(e.clone());
                     e.bundle = true;
@@ -394,7 +426,7 @@ impl Store {
                 e.bundle = true;
                 e.entrypoint = meta.entrypoint.clone();
                 e.manifest = meta.manifest.clone();
-                mount_bundle(fs, &e.name, e.first, &meta.entrypoint, &mount_list(&meta));
+                mount_bundle(fs, &e.name, e.first, &meta.entrypoint, &mount_list(&meta), &meta_bytes[..meta_end as usize]);
                 log!("installed apps: bundle {} ({} files, entry {})", e.name, meta.files.len(), meta.entrypoint);
                 store.entries.push(e);
                 continue;
@@ -682,7 +714,13 @@ impl Store {
         let mut entries = self.entries.clone();
         let title: String = title.chars().filter(|c| *c != '\t' && *c != '\n').take(23).collect();
         let (bytes, crc) = (data.len(), crc32(data));
-        let hash = verified_hash.unwrap_or_else(|| super::sha256(data));
+        let whole = verified_hash.unwrap_or_else(|| super::sha256(data));
+        let hash = if bundle { sealed_hash(data, whole) } else { whole };
+        // A bundle's metadata, for its checked reads (`mount_bundle`).
+        let sealed_meta: Vec<u8> = match super::bundle::parse_header(data).ok().and_then(|h| h.metadata_end()) {
+            Some(end) if bundle => data.get(..end as usize).map(|b| b.to_vec()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let entry = Entry { name: String::from(name), title, first, len: bytes as u32, crc, time, hash, package, bundle, entrypoint, manifest };
         if let Some(index) = existing {
             entries[index] = entry;
@@ -694,7 +732,7 @@ impl Store {
         }
         if let Some(meta) = bundle_meta {
             let _ = fs.unlink(&path, false);
-            mount_bundle(fs, name, first, &meta.entrypoint, &mount_list(&meta));
+            mount_bundle(fs, name, first, &meta.entrypoint, &mount_list(&meta), &sealed_meta);
         } else if package {
             if replacing_bundle {
                 unmount_bundle(fs, name);
@@ -794,7 +832,7 @@ impl Store {
             return Err("write failed");
         }
         let meta = super::bundle::parse_metadata(&meta_prefix)?;
-        let hash = sha.finish();
+        let hash = sealed_hash(&meta_prefix, sha.finish());
         let crc = !crc;
 
         let mut entries = self.entries.clone();
@@ -821,7 +859,7 @@ impl Store {
             return Err("directory write failed");
         }
         let _ = fs.unlink(&alloc::format!("/apps/{}", name), false);
-        mount_bundle(fs, name, first, &meta.entrypoint, &mount_list(&meta));
+        mount_bundle(fs, name, first, &meta.entrypoint, &mount_list(&meta), &meta_prefix);
         self.titles(fs, None);
         Ok(total_len as usize)
     }
@@ -860,7 +898,7 @@ impl Store {
                 return Err("write failed");
             }
             let meta = super::bundle::parse_metadata(&u.meta_prefix)?;
-            let hash = u.sha.finish();
+            let hash = sealed_hash(&u.meta_prefix, u.sha.finish());
             let crc = !u.crc;
             let mut entries = self.entries.clone();
             let entry = Entry {
@@ -888,7 +926,7 @@ impl Store {
             // new bytes after the old ones and refuse it.
             self.pending.retain(|p| p.name != u.name);
             let _ = fs.unlink(&alloc::format!("/apps/{}", u.name), false);
-            mount_bundle(fs, &u.name, u.first, &meta.entrypoint, &mount_list(&meta));
+            mount_bundle(fs, &u.name, u.first, &meta.entrypoint, &mount_list(&meta), &u.meta_prefix);
             self.titles(fs, None);
             return Ok(true);
         }
@@ -1037,7 +1075,7 @@ impl Store {
                 let e = &mut self.entries[i];
                 e.entrypoint = meta.entrypoint.clone();
                 e.manifest = meta.manifest.clone();
-                mount_bundle(fs, &e.name, e.first, &meta.entrypoint, &mount_list(&meta));
+                mount_bundle(fs, &e.name, e.first, &meta.entrypoint, &mount_list(&meta), &[]);
                 log!("installed apps: bundle {} ({} files, entry {}) checked and mounted", e.name, meta.files.len(), meta.entrypoint);
                 self.titles(fs, None);
             }
@@ -1092,12 +1130,26 @@ fn mount_list(meta: &super::bundle::BundleMeta) -> Vec<(&str, u32, u32, u32)> {
 /// unmounted (removed): the page cache kept for its files is forgotten
 /// first (memory.rs pagein.rs `forget`), so no mapping made from now on
 /// maps pages of what was there before.
-fn mount_bundle(fs: &mut Fs, name: &str, first: u32, entrypoint: &str, files: &[(&str, u32, u32, u32)]) {
+/// Mount bundle `name` at sector `first`; `meta` (its metadata prefix, or
+/// empty) registers a chunked one so every read of it is checked.
+fn mount_bundle(fs: &mut Fs, name: &str, first: u32, entrypoint: &str, files: &[(&str, u32, u32, u32)], meta: &[u8]) {
     forget_pages(name);
+    super::bundle::sealed::register(name, first, meta);
     fs.mount_bundle(name, first, entrypoint, files);
 }
+/// What the sealed directory keeps for a bundle: for a chunked one the hash
+/// of its metadata (whose chunk table covers the rest, checked as read),
+/// else `whole`, the hash of all of it.
+fn sealed_hash(meta: &[u8], whole: [u8; 32]) -> [u8; 32] {
+    match super::bundle::parse_header(meta).ok().filter(|h| h.chunked()).and_then(|h| h.metadata_end()) {
+        Some(end) if meta.len() >= end as usize => super::sha256(&meta[..end as usize]),
+        _ => whole,
+    }
+}
+
 fn unmount_bundle(fs: &mut Fs, name: &str) {
     forget_pages(name);
+    super::bundle::sealed::forget(name);
     fs.unmount_bundle(name);
 }
 fn forget_pages(name: &str) {
@@ -1144,6 +1196,28 @@ pub fn read_bundle_slice(
     }
     let want = (file_len - offset).min(len as u64) as usize;
     let abs_start = u64::from(backing.offset) + offset;
+    // A chunked bundle: whole chunks, each checked against its table.
+    if let Some((a, z)) = super::bundle::sealed::widen(backing.first_sector, abs_start, want as u64) {
+        let mut all = Vec::with_capacity((z - a) as usize);
+        let mut chunk = Vec::new();
+        let (first, count) = (backing.first_sector + (a / 512) as u32, ((z - a) / 512) as u32);
+        let mut at = 0;
+        while at < count {
+            let n = (count - at).min(WINDOW_SECTORS);
+            chunk.clear();
+            if !m.read(first + at, n, &mut chunk) {
+                return None;
+            }
+            all.extend_from_slice(&chunk);
+            at += n;
+        }
+        if !super::bundle::sealed::check(backing.first_sector, a, &all) {
+            log!("installed apps: a chunk at byte {} of the bundle at sector {} does not match its table", a, backing.first_sector);
+            return None;
+        }
+        let skip = (abs_start - a) as usize;
+        return all.get(skip..skip + want).map(|b| b.to_vec());
+    }
     let first_sec = backing.first_sector + (abs_start / 512) as u32;
     let skip = (abs_start % 512) as usize;
     let total_read = skip + want;

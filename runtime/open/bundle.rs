@@ -293,6 +293,76 @@ pub fn check_chunk(h: &Header, meta: &[u8], k: u32, data: &[u8]) -> bool {
     sha.finish() == meta[at..at + 32]
 }
 
+/// The chunked bundles mounted now (HDR_CHUNKED): each one's name, first
+/// sector, header and metadata (with its chunk table), which every read of
+/// its files is checked against (`widen`, `check`). appstore.rs registers a
+/// bundle when it mounts it, its metadata already matched to the sealed
+/// directory, and forgets it when it is installed over or removed.
+pub mod sealed {
+    use super::{Header, CHUNK_SHIFT};
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    struct Mounted {
+        name: String,
+        first: u32,
+        header: Header,
+        meta: Vec<u8>,
+    }
+    // The serve loop is the only thread on the phone; each host test its own.
+    #[cfg(target_os = "none")]
+    static mut MOUNTED: Vec<Mounted> = Vec::new();
+    #[cfg(target_os = "none")]
+    fn mounted() -> &'static mut Vec<Mounted> {
+        unsafe { &mut *core::ptr::addr_of_mut!(MOUNTED) }
+    }
+    #[cfg(not(target_os = "none"))]
+    std::thread_local!(static MOUNTED: core::cell::UnsafeCell<Vec<Mounted>> = const { core::cell::UnsafeCell::new(Vec::new()) });
+    #[cfg(not(target_os = "none"))]
+    fn mounted() -> &'static mut Vec<Mounted> {
+        MOUNTED.with(|m| unsafe { &mut *m.get() })
+    }
+
+    /// Bundle `name` at sector `first` is mounted with metadata `meta` (its
+    /// prefix up to metadata_end): checked reads from now on if it is chunked.
+    pub fn register(name: &str, first: u32, meta: &[u8]) {
+        forget(name);
+        let Ok(header) = super::parse_header(meta) else { return };
+        let Some(end) = header.metadata_end().map(|e| e as usize) else { return };
+        if header.chunked() && meta.len() >= end {
+            mounted().push(Mounted { name: String::from(name), first, header, meta: meta[..end].to_vec() });
+        }
+    }
+    /// Bundle `name` is unmounted (installed over, removed).
+    pub fn forget(name: &str) {
+        mounted().retain(|m| m.name != name);
+    }
+    /// The bytes [abs, abs + len) of the bundle at sector `first` as whole
+    /// chunks to read: (start, end) in bundle bytes, both on a chunk. None:
+    /// not a chunked bundle, so read as asked (no checks).
+    pub fn widen(first: u32, abs: u64, len: u64) -> Option<(u64, u64)> {
+        let m = mounted().iter().find(|m| m.first == first)?;
+        let chunk = 1u64 << CHUNK_SHIFT;
+        let start = u64::from(m.header.payload_start()?);
+        let a = abs.max(start) & !(chunk - 1);
+        let z = (abs + len.max(1)).min(u64::from(m.header.total_size)).div_ceil(chunk) * chunk;
+        Some((a, z.max(a + chunk)))
+    }
+    /// Whether `bytes`, read from bundle byte `abs` (on a chunk) of the
+    /// bundle at sector `first`, are whole chunks that match its table. A
+    /// bundle not registered as chunked has nothing to check against: true.
+    pub fn check(first: u32, abs: u64, bytes: &[u8]) -> bool {
+        let Some(m) = mounted().iter().find(|m| m.first == first) else { return true };
+        let chunk = 1usize << CHUNK_SHIFT;
+        let Some(start) = m.header.payload_start() else { return false };
+        if abs < u64::from(start) || (abs - u64::from(start)) % chunk as u64 != 0 || bytes.is_empty() || bytes.len() % chunk != 0 {
+            return false;
+        }
+        let k0 = ((abs - u64::from(start)) >> CHUNK_SHIFT) as u32;
+        bytes.chunks(chunk).enumerate().all(|(i, c)| super::check_chunk(&m.header, &m.meta, k0 + i as u32, c))
+    }
+}
+
 /// Encode a deterministic 4 KiB-aligned VBDL1 bundle (used by host tests and tools).
 #[cfg(any(test, not(target_os = "none")))]
 pub fn encode(entrypoint: &str, manifest: &str, inputs: &[(&str, u32, &[u8])]) -> Result<Vec<u8>, &'static str> {

@@ -264,6 +264,10 @@ fn span(b: &super::super::fs::BundleBacking, off: u64, len: usize) -> (u32, u32,
     let file_len = u64::from(b.len);
     let want = if off >= file_len { 0 } else { (file_len - off).min(len as u64) as usize };
     let abs = u64::from(b.offset) + off;
+    // A chunked bundle is read in whole chunks, each checked (`land`).
+    if let Some((a, z)) = super::super::bundle::sealed::widen(b.first_sector, abs, want as u64) {
+        return (b.first_sector + (a / 512) as u32, ((z - a) / 512) as u32, (abs - a) as usize, want);
+    }
     let skip = (abs % 512) as usize;
     (b.first_sector + (abs / 512) as u32, (skip + want).div_ceil(512) as u32, skip, want)
 }
@@ -282,10 +286,16 @@ pub fn read_now(b: &super::super::fs::BundleBacking, off: u64, len: usize) -> Op
     let mut at = 0;
     while at < sectors {
         let n = (sectors - at).min(WINDOW_SECTORS);
-        if !with(|s| s.read(first + at, n, &mut out)) {
+        let mut piece = Vec::new();
+        if !with(|s| s.read(first + at, n, &mut piece)) {
             return None;
         }
+        out.extend_from_slice(&piece);
         at += n;
+    }
+    let abs = u64::from(first - b.first_sector) * 512;
+    if super::super::bundle::sealed::widen(b.first_sector, abs, 1).is_some() && !super::super::bundle::sealed::check(b.first_sector, abs, &out) {
+        return None;
     }
     out.get(skip..skip + want).map(|b| b.to_vec())
 }
@@ -416,6 +426,15 @@ pub fn poll() -> Vec<Waiter> {
 fn land(j: &Job, buf: &mut Vec<u8>) -> bool {
     if buf.len() < j.skip + j.want {
         return false;
+    }
+    // A chunked bundle's chunks are checked against its table before any
+    // byte of them reaches an app (bundle.rs `sealed`).
+    if let Source::Bundle(b) = &j.object.source {
+        let read = (j.sectors as usize * 512).min(buf.len());
+        let at = u64::from(j.sector - b.first_sector) * 512;
+        if super::super::bundle::sealed::widen(b.first_sector, at, 1).is_some() && !super::super::bundle::sealed::check(b.first_sector, at, &buf[..read]) {
+            return false;
+        }
     }
     buf.truncate(j.skip + j.want);
     buf.drain(..j.skip);

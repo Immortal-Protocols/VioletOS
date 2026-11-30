@@ -813,3 +813,49 @@ fn a_large_bundle_is_checked_a_window_at_a_time_as_storage_reads_it() {
     assert!(!store.verifying());
     assert_eq!(w.rt.fs.resolve_app_entry("/apps/big"), Some("/apps/big/bin/big"), "the new copy stays mounted");
 }
+
+/// A chunked bundle (bundle.rs HDR_CHUNKED) mounts at the next boot from its
+/// metadata alone, with nothing checked in the background, and each chunk
+/// is checked when read: a changed byte on the disk fails the reads of its
+/// chunk only.
+#[test]
+fn a_chunked_bundle_mounts_at_boot_and_a_changed_chunk_fails_its_reads_alone() {
+    use crate::open::bundle::{self, CHUNK_SHIFT};
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let disk = crate::storage::disk().unwrap();
+    let before = disk.image();
+    let lib: Vec<u8> = (0..300_000u32).map(|i| (i * 13 + i / 777) as u8).collect();
+    let raw = bundle::encode_with("bin/app", "", &[("bin/app", 0o755, b"\x7fELFapp"), ("lib/big.so", 0o644, &lib)], true).unwrap();
+    let mut cursor = 0usize;
+    store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "chunky", "Chunky", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+    let meta = bundle::parse_metadata(&raw).unwrap();
+    let end = meta.header.metadata_end().unwrap() as usize;
+    let _ = end;
+    let lib_backing = *w.rt.fs.bundle_file("/apps/chunky/lib/big.so").unwrap();
+    assert_eq!(appstore::read_bundle_slice(&mut Io, &lib_backing, 1000, 5000).unwrap(), lib[1000..6000].to_vec());
+    let after = disk.image();
+    let first = (APPS + 8..APPS + APP_SECTORS).find(|&s| before[s * 512..][..512] != after[s * 512..][..512]).unwrap();
+
+    // The next boot mounts it at once, nothing pending.
+    let lib_entry = meta.files.iter().find(|f| f.path == "lib/big.so").unwrap();
+    let (image, kept, disk) = off(w);
+    let bad_at = lib_entry.offset as usize + 140_000;
+    disk.0.borrow_mut().image[(first + bad_at / 512) * 512 + 3] ^= 0x10;
+    let mut w = on(&image, &kept, 4);
+    let store = Store::load(&mut w.rt.fs, &mut Io);
+    assert!(!store.verifying(), "nothing checked in the background");
+    assert_eq!(w.logged("installed apps: bundle chunky (2 files, entry bin/app, checked by chunk)"), 1, "{}", w.log());
+    let b = *w.rt.fs.bundle_file("/apps/chunky/lib/big.so").unwrap();
+    // Chunks 0 and 1 of the file read as installed; chunk 2 holds the change.
+    assert_eq!(appstore::read_bundle_slice(&mut Io, &b, 0, 70_000).unwrap(), lib[..70_000].to_vec());
+    assert_eq!(appstore::read_bundle_slice(&mut Io, &b, 140_000 - 10, 20), None, "the changed chunk is refused");
+    assert_eq!(appstore::read_bundle_slice(&mut Io, &b, (3 << CHUNK_SHIFT) as u64, 100).unwrap(), lib[3 << CHUNK_SHIFT..(3 << CHUNK_SHIFT) + 100].to_vec());
+}
