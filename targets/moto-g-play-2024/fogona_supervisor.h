@@ -319,7 +319,10 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
       p = fg_append_str(dst, p, cap, "--- open log ---\n");
       unsigned ring_sz = 4096u - 8u;
       unsigned avail = wr < ring_sz ? wr : ring_sz;
-      unsigned start = wr > avail ? wr - avail : 0;
+      /* The status fields share this reply. Keep the newest log bytes
+         when the whole ring no longer fits beside them. */
+      if (avail > cap - p) avail = cap - p;
+      unsigned start = wr - avail;
       for (unsigned i = 0; i < avail && p < cap; i++) {
         unsigned char c = txt[(start + i) % ring_sz];
         dst[p++] = (c >= 0x20 && c < 0x7f) || c == '\n' ? c : '.';

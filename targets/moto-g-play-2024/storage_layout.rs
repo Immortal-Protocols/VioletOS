@@ -4,6 +4,8 @@ use crate::journal::{crc32, crc_update, Sector};
 #[path = "../../services/storage/sha256.rs"]
 mod sha256;
 
+pub const APP_FIRST: usize = 2048; // first MiB for checkpoints and private files
+pub const DATA_FIRST: usize = APP_FIRST + 128 * 2048; // installed apps get 128 MiB
 pub const SECTORS: u64 = 500 * 1024 * 1024 / 512;
 const FORMAT: &[u8] = b"UFS PARTITION MAP";
 const IO: &[u8] = b"UFS READ";

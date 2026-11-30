@@ -51,6 +51,8 @@ build/sel4/fogona/fogona-host status
 
 ## Storage
 
+The [storage migration procedure](storage-migration.md) converts the bring-up volume to encrypted VioletFS while preserving files, saved Wi-Fi and installed app bytes.
+
 The test phone has a 500 MiB logical partition named `violetdata`. On the
 first temporary boot with UFS enabled, the Open Runtime mounted `/data` with
 status 0 and reported 131,068 KiB free for installed apps. A Home test

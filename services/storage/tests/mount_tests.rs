@@ -574,3 +574,32 @@ fn a_large_file_reaches_the_driver_in_multi_block_runs_and_reads_back() {
     let (mut b, why) = Boot::new(&dev, None);
     assert_eq!((why.as_str(), b.read("big")), ("", Ok(body)));
 }
+
+#[test]
+fn fogona_chooses_the_disk_key_and_only_accepts_an_authenticated_legacy_key() {
+    let old = || mount::Root::Given(test_root());
+    let fogona = || mount::Root::OnDiskOrLegacy(test_root());
+    let dev = TestDisk::new(QEMU);
+    let (mut b, why) = Boot::start(&dev, None, old());
+    assert_eq!(why,"");
+    b.put("networks",b"original");
+    drop(b);
+    let (mut b, why) = Boot::start(&dev,None,fogona());
+    assert_eq!(why,"");
+    assert_eq!(b.read("networks"),Ok(b"original".to_vec()));
+    drop(b);
+    let dev = TestDisk::new(QEMU);
+    let (mut b, why) = Boot::start(&dev,None,fogona());
+    assert_eq!(why,"");
+    b.put("networks",b"new key");
+    drop(b);
+    let (mut b, why) = Boot::start(&dev,None,fogona());
+    assert_eq!(why,"");
+    assert_eq!(b.read("networks"),Ok(b"new key".to_vec()));
+    drop(b);
+    dev.0.borrow_mut().image[mount::ROOT_SECTOR*512..(mount::ROOT_SECTOR+2)*512].fill(0);
+    let original = dev.image();
+    let (_,why) = Boot::start(&dev,None,fogona());
+    assert_eq!(why,"DATA ROOT LOST");
+    assert!(dev.image() == original);
+}

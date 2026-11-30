@@ -63,27 +63,10 @@ use crate::block::extent::{self, Place};
 use crate::block::Disk;
 use crate::blockdev::BlockDev;
 
-pub const RECORD: usize = extent::SMALL_FIRST + 2;
-const TAG: &[u8] = b"VioletOS data place v1\n";
-
-pub fn record(p: Place, done: bool) -> [u8; 512] {
-    let mut s = [0u8; 512];
-    s[..TAG.len()].copy_from_slice(TAG);
-    for (k, v) in [p.first, p.count, p.raw as u32, done as u32].into_iter().enumerate() {
-        s[24 + 4 * k..28 + 4 * k].copy_from_slice(&v.to_le_bytes());
-    }
-    let sum = crc32(&s[..508]);
-    s[508..].copy_from_slice(&sum.to_le_bytes());
-    s
-}
-pub fn parse(s: &[u8; 512]) -> Option<(Place, bool)> {
-    let w = |k: usize| u32::from_le_bytes([s[24 + 4 * k], s[25 + 4 * k], s[26 + 4 * k], s[27 + 4 * k]]);
-    let sum = u32::from_le_bytes([s[508], s[509], s[510], s[511]]);
-    if &s[..TAG.len()] != TAG || crc32(&s[..508]) != sum || w(1) == 0 || w(2) > 1 || w(3) > 1 {
-        return None;
-    }
-    Some((Place { first: w(0), count: w(1), raw: w(2) == 1 }, w(3) == 1))
-}
+#[path = "records.rs"]
+mod records;
+pub use records::{record, parse, RECORD, ROOT_SECTOR};
+use records::{root_sector, parse_root};
 /// The record (the first copy that is one: it is written first). `Err`: a
 /// copy could not be read.
 fn read_record(d: &mut Disk) -> Result<Option<(Place, bool)>, ()> {
@@ -160,23 +143,6 @@ impl BlockDev for Apps {
     }
 }
 
-/// The handset's device root key: two copies in the first megabyte, after
-/// the flat files (files.rs ends at 1112) and before the small volume (1120).
-pub const ROOT_SECTOR: usize = 1112;
-const ROOT_TAG: &[u8] = b"VioletOS root key v1\n";
-fn root_sector(key: &[u8; 32]) -> [u8; 512] {
-    let mut s = [0u8; 512];
-    s[..ROOT_TAG.len()].copy_from_slice(ROOT_TAG);
-    s[32..64].copy_from_slice(key);
-    let sum = crc32(&s[..508]);
-    s[508..].copy_from_slice(&sum.to_le_bytes());
-    s
-}
-fn parse_root(s: &[u8; 512]) -> Option<RootKey> {
-    let sum = u32::from_le_bytes([s[508], s[509], s[510], s[511]]);
-    let key: &[u8; 32] = s[32..64].try_into().unwrap();
-    (&s[..ROOT_TAG.len()] == ROOT_TAG && crc32(&s[..508]) == sum && !key.iter().all(|b| *b == key[0])).then(|| RootKey::new(key))
-}
 /// The handset's root key, made from `random` the first time: (key, made
 /// now). Two sectors that hold one byte value throughout are "never made";
 /// any other content that is not a copy is damage, and nothing is made over
@@ -228,6 +194,8 @@ pub enum Root {
     Given(RootKey),
     /// Kept on this disk (the handset, `disk_root`).
     OnDisk,
+    /// Fogona: old encrypted developer images used the loader blob.
+    OnDiskOrLegacy(RootKey),
 }
 
 /// Keep it where it does not move (a static; a Box in the tests): the
@@ -433,10 +401,22 @@ impl Mount {
         match &self.root {
             Root::Missing => Err(b"DATA NO ROOT KEY"),
             Root::Given(k) => Ok((RootKey::new(k.expose()), false)),
-            Root::OnDisk => {
+            Root::OnDisk | Root::OnDiskOrLegacy(_) => {
                 // A key made now is kept once it is on the disk (unlock_lent).
                 let (k, made) = disk_root(d, random)?;
-                if !made {
+                if made {
+                    if let Root::OnDiskOrLegacy(legacy) = &self.root {
+                        let legacy = RootKey::new(legacy.expose());
+                        let encrypted = self.lend(d, |_, at| volume::head(&mut Extent(at)))?;
+                        if matches!(encrypted, Head::Ours(_)) {
+                            // A missing on-disk key must never trigger a reformat.
+                            let authenticated = self.lend(d, |_, at| crypt::params(&mut volume::keyed(Extent(at)), &legacy).is_ok());
+                            if !authenticated { return Err(b"DATA ROOT LOST"); }
+                            self.root = Root::Given(RootKey::new(legacy.expose()));
+                            return Ok((legacy, false));
+                        }
+                    }
+                } else {
                     self.root = Root::Given(RootKey::new(k.expose()));
                 }
                 Ok((k, made))

@@ -148,6 +148,9 @@ int fogona_usb_secret_commit(void);
 #endif
 void fogona_station_failure(void) { psci_reset(); for (;;) __asm__ volatile("wfe"); }
 #endif
+#ifdef FOGONA_BACKUP
+extern int backup_read(u32, u8 *);
+#endif
 static void handle_setup(void) {
     u8 bmReq = setup_buf[0];
     u8 bReq  = setup_buf[1];
@@ -183,7 +186,11 @@ static void handle_setup(void) {
             } else if (dtype == 3) {
                 if (didx == 0) { len = sizeof(str0); for (u32 i = 0; i < len; i++) ep0_data_buf[i] = str0[i]; }
                 else if (didx == 1) len = make_str_desc("VioletOS", ep0_data_buf);
+                #ifdef FOGONA_BACKUP
+                else if (didx == 2) len = make_str_desc("VioletOS Fogona Backup", ep0_data_buf);
+#else
                 else if (didx == 2) len = make_str_desc("VioletOS Fogona", ep0_data_buf);
+#endif
                 else if (didx == 3) len = make_str_desc("FOGONA01", ep0_data_buf);
             }
             if (len > 0) {
@@ -211,6 +218,15 @@ static void handle_setup(void) {
         if (bmReq == 0x40 && !wLen && ((bReq == 0x57 && fogona_usb_secret_word(wVal,wIdx)) ||
             (bReq == 0x58 && fogona_usb_secret_commit()))) {
             ep0_state=2; return;
+        }
+#endif
+#ifdef FOGONA_BACKUP
+        if (bmReq == 0xc0 && bReq == 0x60 && wLen == sizeof(ep0_data_buf)
+            && backup_read(((u32)wIdx << 16) | wVal, ep0_data_buf)) {
+            ep0_tx_len = wLen;
+            ep0_state = 1;
+            ep0_start_trb(1, (u64)ep0_data_buf, wLen, 5);
+            return;
         }
 #endif
         /* Vendor request */
@@ -387,7 +403,9 @@ void fault_report(u64 entry) {
     for (;;) __asm__ volatile("wfe");
 }
 
+#ifndef FOGONA_BACKUP
 #include "power.inc"
+#endif
 
 void probe_main(u64 fdt, u64 entry, u64 img0, u64 img1) {
     u64 el = 0, midr = 0, mpidr = 0, pfr0 = 0, sctlr = 0;
@@ -433,6 +451,11 @@ void probe_main(u64 fdt, u64 entry, u64 img0, u64 img1) {
         for (;;) __asm__ volatile("wfe");
     }
 #endif
+#ifdef FOGONA_BACKUP
+    extern int backup_open(void);
+    live_modem_log("violetdata ready ", backup_open());
+    u64 until = read_counter() + 1800 * hz;
+#else
     live_modem_log("modem image bytes ", modem_blob_end - modem_blob);
     extern int rfs_prepare(void (*)(const char *, unsigned long));
     if (rfs_prepare(live_modem_log)) fogona_modem_boot(modem_blob, modem_blob_end - modem_blob, live_modem_log);
@@ -441,6 +464,7 @@ void probe_main(u64 fdt, u64 entry, u64 img0, u64 img1) {
     u64 until = entry + 120 * hz;
 #else
     u64 until = entry + 65 * hz;
+#endif
 #endif
     while (read_counter() < until) {
         live_usb_poll();

@@ -8,8 +8,7 @@ mod layout;
 #[path = "ufs.rs"]
 mod ufs;
 
-const APP_FIRST: usize = 2048; // first MiB for checkpoints and private files
-const DATA_FIRST: usize = APP_FIRST + 128 * 2048; // installed apps get 128 MiB
+use layout::{APP_FIRST, DATA_FIRST};
 
 pub struct Disk {
     pub sectors: usize,

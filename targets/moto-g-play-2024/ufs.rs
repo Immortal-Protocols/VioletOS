@@ -3,8 +3,14 @@
 use crate::journal::Sector;
 use core::ptr::{read_volatile, write_volatile};
 
+#[cfg(not(fogona_backup))]
 const HCI: usize = 0x0a004000;
+#[cfg(fogona_backup)]
+const HCI: usize = 0x04804000;
+#[cfg(not(fogona_backup))]
 const DMA: usize = 0x0a008000;
+#[cfg(fogona_backup)]
+const DMA: usize = DMA_PA as usize;
 const DMA_PA: u32 = 0xc5008000;
 const BLOCK: usize = 4096;
 const UCD: usize = DMA + 1024;
