@@ -213,7 +213,13 @@ pub fn resize_file(content: &mut Vec<u8>, end: u64, shrink: bool) -> Result<(), 
     }
     let end = end as usize;
     if end > content.len() {
-        content.try_reserve(end - content.len()).map_err(|_| ENOSPC)?;
+        if end > content.capacity() {
+            // Grow large files (>64 KiB) in 1 MiB steps instead of doubling (which
+            // asks the 32 MiB files heap for 8 + 16 = 24 MiB on a 9 MiB file).
+            let need = end - content.len();
+            let add = if end > 65536 { need.max(1 << 20) } else { need };
+            content.try_reserve_exact(add).map_err(|_| ENOSPC)?;
+        }
         content.resize(end, 0);
     } else if shrink {
         content.truncate(end);
