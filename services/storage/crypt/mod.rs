@@ -135,7 +135,7 @@ impl<B: BlockDev, const BUF: usize> BlockDev for CryptDev<B, BUF> {
         let mut done = 0u64;
         for chunk in buf.chunks(BUF) {
             #[cfg(target_os = "none")]
-            let out = unsafe { &mut (*core::ptr::addr_of_mut!(SCRATCH))[..chunk.len()] };
+            let out = unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(SCRATCH) as *mut u8, chunk.len()) };
             #[cfg(not(target_os = "none"))]
             let out = &mut self.buf[..chunk.len()];
             out.copy_from_slice(chunk);
