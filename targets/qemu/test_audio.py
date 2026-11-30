@@ -150,7 +150,7 @@ if not 0.85 * expected <= max(samples) <= 1.02 * expected:
 until("the recording finishes", lambda: word(9) == 0, 6)
 tap(190, 1210)  # Record again, then leave the app while it records.
 until("second recording starts", lambda: mic_mode() == 2)
-tap(100, 60)  # Home
+tap(100, 113)  # Home
 until("leaving the app turns the microphone off", lambda: mic_mode() == 0 and not word(12) & 1, 2)
 time.sleep(0.5)
 print("audio checks passed", file=sys.stderr)

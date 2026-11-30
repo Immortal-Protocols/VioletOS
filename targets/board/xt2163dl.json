@@ -504,6 +504,14 @@
       "rights": "r"
     },
     {
+      "owner": "context",
+      "pa": "0x14014000",
+      "va": "0x09823000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
       "owner": "supervisor",
       "pa": "0x18002000",
       "va": "0x09706000",

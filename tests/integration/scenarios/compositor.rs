@@ -64,8 +64,9 @@ fn a_rectangle_is_clipped_to_the_screen_and_never_reaches_system_rows() {
     assert_eq!(show([0, 0, WIDTH as u32, BAND_H]), OK);
     assert!(!w.screen.any(0, H as usize, RED));
     // Across the band: only its part below.
-    assert_eq!(show([100, 10, 200, 60]), OK);
-    assert!(w.screen.pixel(150, BAND_H as usize) == RED && w.screen.pixel(150, 59) == RED && w.screen.pixel(250, 50) != RED);
+    assert_eq!(show([100, 10, 200, BAND_H + 28]), OK);
+    let below = BAND_H as usize;
+    assert!(w.screen.pixel(150, below) == RED && w.screen.pixel(150, below + 27) == RED && w.screen.pixel(250, below + 18) != RED);
     assert!(!w.screen.any(0, BAND_H as usize, RED));
     // Outside the surface, or upside down: refused whole.
     for r in [[0, 0, WIDTH as u32 + 1, 10], [0, 1590, 10, H + 1], [10, 700, 5, 800]] {

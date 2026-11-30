@@ -62,10 +62,10 @@ def tap(x, y):
     os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
     time.sleep(.15); os.write(1, bytes(6)); time.sleep(.5)
 def menu(i):
-    # Settings' menu rows (apps/open/settings/src/pages.rs).
-    tap(360, 250 + i * 124 + 54)
+    # Settings' menu rows (apps/open/settings/src/pages.rs MENU_TOP, MENU_ROW).
+    tap(360, 240 + i * 116 + 50)
 def back():
-    tap(100, 60)
+    tap(100, 113)
 def back_to_menu(what):
     before = count("settings: Menu")
     back()
@@ -81,7 +81,7 @@ if STAGE == "second":
     print("settings: Tokyo kept across the restart", file=sys.stderr)
     sys.exit(0)
 time.sleep(1)
-menu(3)  # Date & Time
+menu(4)  # Date & Time
 until("Date & Time opens", lambda: "settings: Time" in everything())
 tap(195, 250 + 8 * 118 + 51)  # Tokyo, the left column's ninth row
 until("Tokyo chosen", lambda: "settings: time city Tokyo" in everything())
@@ -90,7 +90,7 @@ menu(0)  # Wi-Fi
 until("Wi-Fi scans", lambda: "wifi: found" in everything(), 30)
 print("settings:", [l for l in everything().splitlines() if "wifi: found" in l][-1], file=sys.stderr)
 back_to_menu("back on the menu again")
-menu(4)  # Agent Apps
+menu(5)  # Agent Apps
 until("Agent Apps opens", lambda: "settings: AgentApps" in everything())
 back_to_menu("back on the menu once more")
 back()  # ‹ Home

@@ -1,8 +1,13 @@
 """Where Home (apps/open/home/src/ui.rs) draws each app's icon, for tests that
 tap them: the built-in apps in Home's order, then the image's other titled apps."""
 
-BUILT_IN = ["ladybird", "bitchat", "agent", "music", "settings"]
-MAX_APPS = 15
+BUILT_IN = ["ladybird", "bitchat", "agent", "settings"]
+MAX_APPS = 20
+# Home's layout (ui.rs): up to four apps in the dock, the rest in a 4-column grid.
+DOCK = ["agent", "locomo", "bitchat", "settings"]
+DOCK_RECT = (24, 1390, 696, 1564)
+GRID_COLS = [106, 275, 445, 614]
+GRID_TOP, GRID_ROW_H = 340, 210
 
 
 def titled(cpio):
@@ -21,17 +26,21 @@ def titled(cpio):
 
 
 def apps(cpio):
+    """Home's apps in its order (ui.rs `apps`): the built-in ones present, then
+    the others; Home itself and the old built-in Music are not shown."""
     listed = titled(cpio)
-    others = [n for n in listed if n not in BUILT_IN and n != "home"]
+    others = [n for n in listed if n not in BUILT_IN and n not in ("home", "music")]
     return ([n for n in BUILT_IN if n in listed] + others)[:MAX_APPS]
 
 
 def icon(index, names):
-    """The centre of an app's icon, including the gap in the factory layout."""
-    slot = index + (names[:len(BUILT_IN)] == BUILT_IN and index >= 4)
-    row, col = divmod(slot, 3)
-    y = 350 + row * 219 if len(names) > 12 else [407, 676, 901, 1126, 1351][row]
-    return [144, 360, 572][col], y
+    """The centre of an app's icon (ui.rs `centre`): in the dock or the grid."""
+    dock = [names.index(n) for n in DOCK if n in names][:4]
+    if index in dock:
+        step = (DOCK_RECT[2] - DOCK_RECT[0] - 32) // len(dock)
+        return DOCK_RECT[0] + 16 + step * dock.index(index) + step // 2, (DOCK_RECT[1] + DOCK_RECT[3]) // 2
+    pos = sum(1 for i in range(index) if i not in dock)
+    return GRID_COLS[pos % 4], GRID_TOP + (pos // 4) * GRID_ROW_H
 
 
 # Helpers for the scripted viewers (tools/run.py runs them): put after the
@@ -42,7 +51,7 @@ HOME_ICONS = _json.loads(_os.environ.get("HOME_ICONS", "{}"))
 def home_shown():
     """How many times Home has come to the front (it logs each time)."""
     return everything().count("home: shown") + everything().count("home: ready")
-def leave_to_home(press=lambda: tap(100, 60), timeout=10):
+def leave_to_home(press=lambda: tap(100, 113), timeout=10):
     """Do `press` (an app's ‹ Home button by default) and wait for Home."""
     n = home_shown()
     press()

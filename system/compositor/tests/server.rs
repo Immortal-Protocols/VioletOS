@@ -706,7 +706,7 @@ fn with_the_hardware_layer_the_panel_never_reads_the_surface_being_drawn() {
     let (mut d, mut p) = phone_with(None, true);
     assert!(p.layer.is_some());
     let mut shown = p.surface.clone();
-    for (n, r) in [Rect::new(0, 0, W, H), Rect::new(100, 600, 300, 700), Rect::new(0, BAND_H, W, 64), Rect::new(0, 0, W, H)].into_iter().enumerate() {
+    for (n, r) in [Rect::new(0, 0, W, H), Rect::new(100, 600, 300, 700), Rect::new(0, BAND_H, W, BAND_H + 32), Rect::new(0, 0, W, H)].into_iter().enumerate() {
         let (to, ready, layer) = back(&mut d, &mut p);
         assert!(ready && layer);
         assert_ne!(to, p.layer_buf, "frame {n}: the runtime is told to draw into the surface the panel reads");

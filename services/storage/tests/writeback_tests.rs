@@ -275,7 +275,9 @@ fn sync_says_what_is_not_on_the_volume() {
 
 #[test]
 fn one_sync_sends_a_bounded_number_of_requests() {
-    let dev = disk(1024);
+    // SYNC pieces of PIECE bytes and more: about 7 MiB since the 56 KiB
+    // pieces (d172138), so a 16 MiB volume (4 KiB blocks).
+    let dev = disk(4096);
     let (mut s, mut f, mut w) = start(&dev);
     let big = bytes(9, SYNC as usize * PIECE + 100_000);
     f.write("/data/.big", &big);
