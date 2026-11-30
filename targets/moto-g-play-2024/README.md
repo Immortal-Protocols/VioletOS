@@ -486,6 +486,39 @@ ID `0x1c1` read access to those 16 pages. The operator heard the tone. On the
 amplifier feedback line the 750 Hz component dominated the 500 Hz control for
 nine successive 40 ms windows, then returned to its idle range.
 
-The daily Audio service still renders to its RAM backend. The next step is to
-move playback and its resource lifetime into that service and make the signed
-ADSP payload available alongside Wi-Fi on a normal boot.
+### Daily Music playback with Wi-Fi
+
+Supply both signed firmware archives and the matching RETUS calibration and
+amplifier files. Set `vendor` to the extracted stock vendor directory.
+
+```sh
+python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-daily \
+    --wlan-firmware /path/to/wlan-firmware-efs.tar \
+    --audio-firmware /tmp/fogona-audio-dsp.tar \
+    --speaker-acdb "$vendor/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb" \
+    --speaker-profile "$vendor/firmware/aw882xx_acf.bin"
+fastboot boot build/sel4/fogona-daily/boot.img
+```
+
+The loader packs repeated modem firmware pages once and checks the full image
+extent against the stock device tree. It prepares the DSP graph with muted
+amplifiers. During playback, Audio writes 48 kHz stereo samples into a 64 KiB
+pool at `0xc5210000`. Dedicated SMMU tables at `0xc6900000..0xc6902fff`
+grant the DSP read access to that pool. Radio owns the GLINK queues and
+returns each block to Audio after the DSP acknowledges its address, token
+and mapping. Power serializes amplifier and fuel-gauge access on SE2.
+The amplifiers power down when playback stops. The graph and bit clock
+stay reserved until reboot. This backend exposes the built-in speakers.
+
+Open Music from Home and select a local MP3 under All Songs. In USB status,
+`audio_blocks` counts submitted buffers, `audio_frames` counts frames the
+DSP consumed, and `audio_peak` records the highest absolute PCM sample in
+those buffers. Check that frames advance, `audio_errors` stays zero and
+`wifi_stage` stays at 6 (DHCP).
+
+On the XT2413-2, the same image played a saved four-second MP3 after both a
+temporary boot and a normal slot B boot. The installed run acknowledged
+217,088 frames by the time playback drained after pause, with zero errors
+and Wi-Fi connected. Fastboot subsequently reported B successful with six
+retries. Temporarily selecting A to renew B's trial cleared A's success
+flag. A remained bootable with seven retries.

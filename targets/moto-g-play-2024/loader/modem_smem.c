@@ -14,46 +14,7 @@
 #define SMP2P_TX 428u                /* APPS -> modem */
 #define SMP2P_RX 435u                /* modem -> APPS */
 
-enum {
-    GLINK_VERSION = 0,
-    GLINK_VERSION_ACK = 1,
-    GLINK_OPEN = 2,
-    GLINK_OPEN_ACK = 4,
-    GLINK_INTENT = 5,
-    GLINK_RX_DONE = 6,
-    GLINK_INTENT_REQUEST = 7,
-    GLINK_INTENT_REQUEST_ACK = 8,
-    GLINK_DATA = 9,
-    GLINK_DATA_CONT = 12,
-    GLINK_READ_NOTIF = 13,
-    GLINK_RX_DONE_REUSE = 14,
-    GLINK_SIGNALS = 15,
-    QRTR_CHANNEL = 1,
-    QRTR_INTENT_BYTES = 2048,
-    QRTR_HELLO = 2,
-    QRTR_NEW_SERVER = 4,
-    WLFW_SERVICE = 0x45,
-};
-enum { TX_TAIL, TX_HEAD, RX_TAIL, RX_HEAD };
-
-struct Item {
-    volatile uint32_t *words;
-    unsigned size;
-};
-
-extern unsigned long read_counter(void);
-extern unsigned long read_cntfrq(void);
-
-static void fence(void)
-{
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
-static volatile uint32_t *word(unsigned long address)
-{
-    return (volatile uint32_t *)address;
-}
-
+#include "../audio_glink.h"
 static volatile uint32_t *partition(unsigned host)
 {
     volatile uint32_t *toc = word(SMEM_BASE + SMEM_TOC);
@@ -130,53 +91,6 @@ static int provision(volatile uint32_t *part, struct Item *smp, struct Item *ctr
         return smp->words && ctrl->words && tx->words;
     } while (read_counter() < deadline);
     return 0;
-}
-
-static void kick(unsigned bit)
-{
-    fence();
-    *word(APCS_IPC) = 1u << bit;
-    fence();
-}
-
-/* Standalone loader trials start one remote at a time. */
-static unsigned glink_doorbell = 12;
-
-static int send_frame(volatile uint32_t *control, struct Item tx, uint32_t header,
-                      unsigned value, const uint32_t *body, unsigned body_words)
-{
-    unsigned head = control[TX_HEAD], tail = control[TX_TAIL];
-    if ((head | tail) & 7u || head >= tx.size || tail >= tx.size) return 0;
-    unsigned length = 8 + ((body_words + 1) & ~1u) * 4;
-    unsigned free = head < tail ? tail - head : tx.size - head + tail;
-    if (free < length + 16) return 0;  /* Leave room for the peer to request a read notification. */
-    tx.words[head / 4] = header;
-    tx.words[head / 4 + 1] = value;
-    for (unsigned i = 0; i < (length - 8) / 4; ++i)
-        tx.words[((head + 8 + 4 * i) % tx.size) / 4] = i < body_words ? body[i] : 0;
-    fence();
-    control[TX_HEAD] = (head + length) % tx.size;
-    kick(glink_doorbell);
-    return 1;
-}
-
-static int send(volatile uint32_t *ctrl, struct Item tx, unsigned command,
-                unsigned parameter, unsigned value)
-{
-    const uint32_t name[] = {0x52435049u, 0x005254u};  /* IPCRTR */
-    return send_frame(ctrl, tx, (parameter << 16) | command, value,
-                      name, command == GLINK_OPEN ? 2 : 0);
-}
-
-static uint32_t peek(struct Item rx, unsigned position)
-{
-    return rx.words[(position % rx.size) / 4];
-}
-
-static int advertise(volatile uint32_t *ctrl, struct Item tx, unsigned id)
-{
-    const uint32_t intent[] = {QRTR_INTENT_BYTES, id};
-    return send_frame(ctrl, tx, QRTR_CHANNEL << 16 | GLINK_INTENT, 1, intent, 2);
 }
 
 static void qrtr_server(struct Item rx, unsigned start, unsigned bytes,
@@ -340,18 +254,33 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
                     unsigned error = status;
                     if (mapped) {
                         pcm_handle = peek(rx, tail+40);
+#ifndef FOGONA_DAILY_AUDIO
                         unsigned on = fogona_output_enable();
                         log_value("speaker: enabled outputs ", on);
                         if (on) {
                             for (unsigned n = 0; n < 3; ++n)
                                 log_value("speaker: idle feedback 750/500 Hz ", feedback_score());
                         }
+#endif
                     }
                     if (played) log_value("speaker: DSP consumed PCM status ", status);
                     send(ctrl, tx, GLINK_RX_DONE, QRTR_CHANNEL, value);
                     fence();
                     ctrl[RX_TAIL] = (tail + length) % rx.size;
                     advertise(ctrl, tx, value);
+#ifdef FOGONA_DAILY_AUDIO
+                    if (mapped && pcm_handle) {
+                        struct FgAudioLink *link = FG_AUDIO_LINK;
+                        link->ctrl = ctrl; link->tx = tx; link->rx = rx;
+                        link->remote = remote; link->handle = pcm_handle;
+                        link->count = 0;
+                        for (unsigned i = 0; i < available; ++i)
+                            if (credit_bytes[i] >= 68) link->credits[link->count++] = credits[i];
+                        fence();
+                        link->ready = FG_AUDIO_READY;
+                        return;
+                    }
+#endif
                     if (!error && trial.frame[7] == 0x0100100f && trial.frame[13] == 0x08001032) {
                         log_value("speaker: pin configuration ", fogona_i2s_pins(1));
                     }
@@ -359,8 +288,13 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
                         log_value("speaker: restored pins ", fogona_i2s_pins(0));
                     }
                     if (!error && trial.frame[7] == 0x01001002) {
-                        log_value("speaker: left running clock status ", fogona_speaker_clock(0x35));
-                        log_value("speaker: right running clock status ", fogona_speaker_clock(0x34));
+                        started = 1;
+                        unsigned left = fogona_speaker_clock(0x35);
+                        unsigned right = fogona_speaker_clock(0x34);
+                        log_value("speaker: left running clock status ", left);
+                        log_value("speaker: right running clock status ", right);
+                        if (left == UINT32_MAX || right == UINT32_MAX ||
+                            (left & 0x11) != 0x11 || (right & 0x11) != 0x11) error = 1;
                     }
                     if (!error && trial.frame[7] == 0x01001002) {
                         unsigned mapped = fogona_pcm_map();
@@ -502,6 +436,9 @@ static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Ite
                 log_value("adsp: GPR adsp_apps channel open ", remote);
                 discover(part, ctrl, tx, remote, 1, log_value);
 #ifdef FOGONA_SPEAKER_GRAPH
+#ifdef FOGONA_DAILY_AUDIO
+                if (FG_AUDIO_LINK->ready == FG_AUDIO_READY) return;
+#endif
                 fogona_output_disable();
                 fogona_i2s_pins(0);
                 fogona_pcm_unmap();
@@ -519,6 +456,9 @@ static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Ite
 
 static void glink(unsigned host, void (*log_value)(const char *, unsigned long))
 {
+#ifdef FOGONA_DAILY_AUDIO
+    FG_AUDIO_LINK->ready = 0;
+#endif
     glink_doorbell = host == 2 ? 8 : 12;
     volatile uint32_t *part = partition(host);
     if (!part) {

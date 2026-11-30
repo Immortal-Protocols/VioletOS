@@ -131,6 +131,7 @@ pub const POWER_MILLIVOLTS: u32 = 1 << 31;
 // a held wake lock, or with arg 1 an owner's accounting. EXECUTE
 // POWER_LOCK|action<<4|kind with the app's pid in arg (0 release, 1 take, 2 app gone).
 pub const POWER_INFO: u32 = 0x100;
+pub const AUDIO_SPEAKERS: u32 = 0x407e;
 pub const POWER_LOCKS: u32 = 0x200;
 pub const POWER_LOCK: u32 = 0x300;
 // GET POWER_HW|page: twelve words of the board's power hardware (value, arg,

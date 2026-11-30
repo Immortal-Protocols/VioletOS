@@ -123,3 +123,8 @@ impl Board for Hardware {
     fn screen_peripherals(&mut self, _: bool) {}
     fn publish(&mut self, _: &Snapshot) {}
 }
+
+#[cfg(daily_audio)]
+pub fn speakers(enable: bool) -> Message {
+    if gauge::speakers(enable) { Message::result(1) } else { Message::error(OFFLINE) }
+}

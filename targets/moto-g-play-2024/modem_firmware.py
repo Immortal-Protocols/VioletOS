@@ -57,3 +57,15 @@ def pack(archive: Path, output: Path, *, audio=False) -> None:
         dest.write(mdt)
         for _, _, data in segments:
             dest.write(data)
+
+
+def pack_pages(data: bytes) -> bytes:
+    """Index identical firmware pages so both remote processors fit below the FDT."""
+    page_size = 4096
+    pages = {}
+    indices = bytearray()
+    for offset in range(0, len(data), page_size):
+        page = data[offset:offset + page_size].ljust(page_size, b"\0")
+        index = pages.setdefault(page, len(pages))
+        indices.extend(struct.pack("<H", index))
+    return struct.pack("<II", len(data), len(pages)) + indices + bytes(-len(indices) % 8) + b"".join(pages)

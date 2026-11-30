@@ -108,6 +108,9 @@ static struct device_page fg_ram_devices[] = {
     {AUDIO,   0xc520a000u, 0x09006000u, 0}, {AUDIO, 0xc520b000u, 0x09007000u, 0},
     {AUDIO,   0xc520c000u, 0x09008000u, 0},
     {AUDIO,   0xc520d000u, 0x09009000u, 0}, {AUDIO, 0xc520e000u, 0x0900a000u, 0},
+#ifdef FOGONA_DAILY_AUDIO
+    {AUDIO,   0xc5210000u, 0x09010000u, 0, 16},
+#endif
     {OPEN_RT, FG_PA_OPEN_LOG, 0x09000000u, 0},   /* Open Runtime log ring */
     {OPEN_RT, 0xc5230000u, 0x09400000u, 0, 16},
     {OPEN_RT, 0xc5240000u, 0x09410000u, 0, 16},
@@ -326,6 +329,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "modem_state  ", fg_wlan_status->modem_state);
     p = fg_append_kv(dst, p, cap, "modem_changes ", fg_wlan_status->modem_changes);
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
+#ifdef FOGONA_DAILY_AUDIO
+    p = fg_append_kv(dst, p, cap, "audio_blocks ", fg_wlan_status->audio_blocks);
+    p = fg_append_kv(dst, p, cap, "audio_frames ", fg_wlan_status->audio_frames);
+    p = fg_append_kv(dst, p, cap, "audio_peak   ", fg_wlan_status->audio_peak);
+    p = fg_append_kv(dst, p, cap, "audio_errors ", fg_wlan_status->audio_errors);
+#endif
     p = fg_append_kv(dst, p, cap, "wifi_stage   ", fg_wlan_status->stage);
     p = fg_append_kv(dst, p, cap, "wifi_detail  ", fg_wlan_status->detail);
     p = fg_append_str(dst, p, cap, "wifi_event    ");
@@ -959,6 +968,15 @@ static void fogona_map_devices(void) {
     seL4_CapRights_t rights = d.pa == FG_PA_ROOT_KEY ? seL4_CanRead : seL4_AllRights;
     seL4_ARM_VMAttributes attrs = d.id == STORAGE && (d.pa == 0xc5008000u || d.pa == 0xc5009000u)
                                    ? seL4_ARM_ExecuteNever : ram_attrs;
+#ifdef FOGONA_DAILY_AUDIO
+    if (d.id == AUDIO && d.pa == 0xc5210000u) attrs = seL4_ARM_ExecuteNever;
+    if (d.id == AUDIO && d.pa == 0xc5204000u) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, 0x0b100000u, seL4_AllRights, ram_attrs));
+    }
+#endif
     for (unsigned k = 0; k < d.pieces; k++) {
       check(seL4_ARM_Page_Unmap(d.frame + k));
       check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),

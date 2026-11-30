@@ -129,7 +129,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=()):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None):
     from package_format import package_abi, radio_abi
     # The architecture comes from VIOLET_ARCH (violet_arch.py): aarch32 unless set.
     # It decides the Rust target, the link, and the architecture recorded in
@@ -248,7 +248,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         if name == "power":
             modules["power_backend"] = power_backend or board / "power.rs"
         if name == "audio":
-            modules["audio_backend"] = board / "audio.rs"
+            modules["audio_backend"] = audio_backend or board / "audio.rs"
         if name == "camera":
             modules["camera_backend"] = board / "camera.rs"
             if target == "moto":
@@ -339,6 +339,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
+                *(["--cfg", "daily_audio", "--cfg", "fogona_speaker"] if audio_backend and name == "power" else []),
                 *(["--cfg", "fogona_slot_health"] if target == "fogona" and name == "storage" else []),
                 *(["--cfg", "fogona_power"] if target == "fogona" and name == "power" else []),
                 *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),

@@ -54,9 +54,10 @@ pub fn apps(listing: &str) -> Vec<App> {
         .iter()
         .filter(|(n, _)| listed.iter().any(|(l, _)| l == n))
         .map(|(n, t)| App { name: n.to_string(), title: t.to_string() });
+    let has_locomo = listed.iter().any(|(name, _)| *name == "locomo");
     let others = listed
         .iter()
-        .filter(|(n, _)| *n != "home" && *n != "music" && !BUILT_IN.iter().any(|(b, _)| b == n))
+        .filter(|(n, _)| *n != "home" && !(has_locomo && *n == "music") && !BUILT_IN.iter().any(|(b, _)| b == n))
         .map(|(n, t)| App { name: n.to_string(), title: t.to_string() });
     built_in.chain(others).take(MAX_APPS).collect()
 }

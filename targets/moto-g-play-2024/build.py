@@ -242,15 +242,18 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(REPO / "system/package-manager/catalog_volume.rs")
 
     wlan = HERE / "wlan"
+    daily_audio = bool(wlan_firmware and speaker_profile)
     radio_objects = []
+    if daily_audio:
+        defines.append("-DFOGONA_DAILY_AUDIO")
     if wlan_firmware is not None:
         defines.append("-DFOGONA_WLAN_LOADER")
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))
         from build_supplicant import objects as supplicant_objects
         from build_ip import objects as ip_objects
-        for source in ("modem_smem.c", "firmware_services.c", "radio_platform.c"):
+        for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c"] + (["audio_transport.c"] if daily_audio else []):
             obj = out / (source + ".o")
-            run(common + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
+            run(common + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
                           "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
                           "-I", wlan, "-c", wlan / source, "-o", obj])
             radio_objects.append(obj)
@@ -279,7 +282,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         REPO, out, cc, common, incs, rustc, shims,
         storage_backend=HERE / "storage.rs", target="fogona",
         touch_backend=HERE / "touch.rs", power_backend=HERE / "power.rs",
-        radio_backend=HERE / "radio.rs", radio_objects=radio_objects,
+        radio_backend=HERE / "radio.rs", radio_objects=radio_objects, audio_backend=HERE / "audio.rs" if daily_audio else None,
     )
 
     # 2. Build the Supervisor root task with built-in catalog and Fogona board wiring.
@@ -357,6 +360,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
         modem_blob = out / "modem.bin"
         modem.pack(wlan_firmware, modem_blob)
+        if audio_firmware is not None:
+            packed = out / "modem-pages.bin"
+            packed.write_bytes(modem.pack_pages(modem_blob.read_bytes()))
+            modem_blob = packed
         modem_inc = f'modem_blob: .incbin "{modem_blob}"\nmodem_blob_end:\n'
         with tarfile.open(wlan_firmware) as archive:
             for symbol, name, size, digest in (
@@ -382,8 +389,6 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                               f'{symbol}: .incbin "{blob}"\n{symbol}_end:\n')
     audio_inc = ""
     if audio_firmware is not None:
-        if wlan_firmware is not None:
-            raise ValueError("trial the audio DSP alone so the image fits below the stock FDT")
         modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
         audio_blob = out / "adsp.bin"
         modem.pack(audio_firmware, audio_blob, audio=True)
@@ -429,6 +434,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     ]
     if wlan_firmware is not None:
         loader_flags += ["-DFOGONA_WLAN_LOADER", "-I", wlan]
+    if daily_audio:
+        loader_flags.append("-DFOGONA_DAILY_AUDIO")
+    if audio_firmware and wlan_firmware:
+        loader_flags.append("-DFOGONA_COMBINED_FIRMWARE")
     if speaker_acdb is not None:
         loader_flags += ["-DFOGONA_SPEAKER_GRAPH"]
     if audio_firmware is not None:
@@ -447,8 +456,11 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if audio_firmware is not None:
         run(loader_flags + ["-DFOGONA_AUDIO_DSP", "-c", HERE / "loader/modem.c", "-o", "loader-adsp.o"])
         loader_objects.append("loader-adsp.o")
+        if wlan_firmware is not None:
+            run(loader_flags + ["-c", HERE / "loader/modem_smem.c", "-o", "loader-audio-smem.o"])
+            loader_objects.append("loader-audio-smem.o")
         if speaker_acdb is not None:
-            run([rustc, *(["--cfg", "fogona_music"] if speaker_profile else []),
+            run([rustc, *(["--cfg", "daily_audio"] if daily_audio else []), *(["--cfg", "fogona_music"] if speaker_profile else []),
                  "--target", "aarch64-unknown-none", "--edition=2021", "--crate-type=lib",
                  "--emit=obj", "--cfg", "fogona_speaker", "-Copt-level=s", "-Cpanic=abort", "-Ctarget-feature=+strict-align,-neon",
                  HERE / "loader/speaker.rs", "-o", "loader-speaker.o"])
@@ -463,6 +475,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     image_bytes = (out / "Image").read_bytes()
     if image_bytes[0x38:0x3c] != b"ARM\x64":
         sys.exit("fogona loader Image missing ARM64 magic")
+    if wlan_firmware or audio_firmware:
+        extent, = struct.unpack_from("<Q", image_bytes, 16)
+        if max(len(image_bytes), extent) > 0x44dcc000 - 0x40000000:
+            raise ValueError("loader would overlap the stock device tree")
     boot_img = out / "boot.img"
     if image_bytes[64:104] != b"FGIMAGE1" + bytes(32):
         raise ValueError("missing loader build stamp")
@@ -482,7 +498,7 @@ def main():
     p.add_argument("--wlan-firmware", type=Path, help="Experimental PAS boot using the extracted WLAN firmware tar")
     p.add_argument("--audio-firmware", type=Path, help="trial the signed Khaje audio DSP firmware")
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
-    p.add_argument("--speaker-profile", type=Path, help="play the diagnostic tone using the RETUS Music presets")
+    p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
     args = p.parse_args()
     build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile)
 

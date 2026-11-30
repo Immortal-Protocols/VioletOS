@@ -97,7 +97,7 @@ back()  # ‹ Home
 time.sleep(1)
 if "music" in ICONS:
     tap(*ICONS["music"])
-    until("Music starts", lambda: "music: starting" in everything(), 60)
+    until("Music starts", lambda: "music: Locomo Music starting" in everything(), 60)
     print("music: started from Home", file=sys.stderr)
 time.sleep(2)  # the runtime writes /data back on its next pass
 '''

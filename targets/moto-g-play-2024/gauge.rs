@@ -23,3 +23,23 @@ fn measure() -> Option<(u16, u16)> {
     let soc = BUS.word(0x55, 0x2c)?;
     (soc <= 100 && (2500..=5000).contains(&mv)).then_some((soc, mv))
 }
+
+#[cfg(daily_audio)]
+#[path = "amplifier.rs"]
+mod amplifier;
+
+#[cfg(daily_audio)]
+pub fn speakers(enable: bool) -> bool {
+    if !BUS.configure() {
+        return false;
+    }
+    if enable && amplifier::start_output(0x35) && amplifier::start_output(0x34) {
+        return true;
+    }
+    let mut ok = true;
+    for address in [0x34, 0x35] {
+        ok &= amplifier::change(address, 4, 0x4103, 0x4103);
+        ok &= amplifier::change(address, 8, 1 << 6, 0);
+    }
+    !enable && ok
+}

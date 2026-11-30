@@ -249,6 +249,8 @@ pub fn run() -> ! {
             // A service's own lock, under its component ID. Nothing sends
             // this yet. Radio has no endpoint here of its own (badge 7 is
             // Runtime's worker for Radio's requests), so it cannot.
+            #[cfg(daily_audio)]
+            (AUDIO_COMPONENT,AUDIO_SPEAKERS,EXECUTE) if m.value <= 1 => power_backend::speakers(m.value == 1),
             (AUDIO_COMPONENT|CAMERA_COMPONENT,POWER,EXECUTE) if m.value & !0xff == POWER_LOCK =>
                 lock(manager, &mut board, caller, m.value, now),
             _ => Message::error(DENIED),
