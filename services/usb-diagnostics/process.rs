@@ -249,11 +249,33 @@ pub fn run() -> ! {
         }
         busy = 200_000;
         if let Some((at,total,got))=install_out {
-            // Install data in 64-byte packets, straight into the window.
+            // Install data (or 0x49 commit payload when at == usize::MAX) in 64-byte packets.
             let n=usize::from(half(0x18));
             if n==0 || got+n>total {
                 install_out=None;
                 put_half(CSR,0x60);
+                continue;
+            }
+            if at == usize::MAX {
+                for i in 0..n {
+                    let b=byte(0x20);
+                    unsafe { ((0x09210010 + got + i) as *mut u8).write_volatile(b) };
+                }
+                if got+n==total {
+                    install_out=None;
+                    let control = 0x09210000 as *mut u32;
+                    unsafe {
+                        for i in total..200 {
+                            ((0x09210010 + i) as *mut u8).write_volatile(0);
+                        }
+                        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                        control.write_volatile(control.read_volatile().wrapping_add(1));
+                    }
+                    put_half(CSR,0x48);
+                } else {
+                    install_out=Some((usize::MAX,total,got+n));
+                    put_half(CSR,0x40);
+                }
                 continue;
             }
             for i in 0..n {
@@ -401,7 +423,12 @@ pub fn run() -> ! {
                 install_out=Some((usize::from(lo)|(usize::from(hi)<<16),usize::from(len),0));
                 put_half(CSR,0x40);
             }
-            (0x40, key @ (0x49|0x4a|0x4c|0x60|0x61|0x66|0x67|0x6a|0x6b), lo, hi) if configuration==1
+            // Install commit up to 200 bytes (8-byte offset/len + up to 192-byte path).
+            (0x40, 0x49, 0, 0) if configuration==1 && (9..=200).contains(&len) => {
+                install_out=Some((usize::MAX,usize::from(len),0));
+                put_half(CSR,0x40);
+            }
+            (0x40, key @ (0x4a|0x4c|0x60|0x61|0x66|0x67|0x6a|0x6b), lo, hi) if configuration==1
                 && (if key==0x60 {len==4} else {(1..=40).contains(&len)}) => {
                 pending_out=Some((u32::from(key),u32::from(lo)|(u32::from(hi)<<16),usize::from(len)));
                 put_half(CSR,0x40);
