@@ -76,9 +76,23 @@ static struct device_page fg_low_devices[] = {
     /* Touch hardware: TLMM GPIO 80 (IRQ) and QUPv3 SE0 SPI0 (4 pages). */
     {POWER, 0x00506000u, 0x09010000u, 0},
     {POWER, 0x00507000u, 0x09011000u, 0},
+    {CAMERA, 0x00541000u, 0x09000000u, 0}, /* GPIO 65: camera_ldo_50m_dvdd */
     {TOUCH, FG_PA_TLMM_GPIO80,        0x09003000u, 0},
+    {CAMERA, 0x00d12000u, 0x09001000u, 0}, /* GPIO 18: CAM_RESET0 */
+    {CAMERA, 0x00d14000u, 0x09002000u, 0}, /* GPIO 20: CAMIF_MCLK0 */
+    {CAMERA, 0x00d16000u, 0x09003000u, 0}, /* GPIO 22: CCI_I2C_DATA0 */
+    {CAMERA, 0x00d17000u, 0x09004000u, 0}, /* GPIO 23: CCI_I2C_CLK0 */
+    {CAMERA, 0x00d19000u, 0x09005000u, 0}, /* GPIO 25: camera_ldo_iovdd */
+    {CAMERA, 0x00d24000u, 0x09006000u, 0}, /* GPIO 36: camera_ldo_50m_avdd */
+    {CAMERA, 0x01409000u, 0x09007000u, 0}, /* GCC GPLL9 */
+    {CAMERA, 0x01417000u, 0x0900d000u, 0}, /* GCC_CAMERA_AHB_CLK (0x17008) */
     /* SPMI v5 observer, EE0. PON (SID 0, peripheral 8) is APID 0x8e. */
     {POWER, 0x0141f000u, 0x09012000u, 0},
+    {CAMERA, 0x01451000u, 0x09008000u, 0}, /* GCC MCLK0 */
+    {CAMERA, 0x01452000u, 0x09009000u, 0}, /* GCC TFE0 / CSID0 / CPHY0 */
+    {CAMERA, 0x01456000u, 0x0900a000u, 0}, /* GCC CCI0 */
+    {CAMERA, 0x01458000u, 0x0900b000u, 0}, /* GCC CAMSS GDSC + AHB + AXI */
+    {CAMERA, 0x01459000u, 0x0900c000u, 0}, /* GCC CSI0PHYTIMER */
     {POWER, 0x01479000u, 0x09013000u, 0},
     {POWER, 0x026e0000u,             0x09001000u, 0}, /* PON write channel */
     {POWER, 0x03e04000u,             0x09000000u, 0},
@@ -89,6 +103,15 @@ static struct device_page fg_low_devices[] = {
     {TOUCH, FG_PA_QUP_SPI0 + 0x2000u, 0x0900a000u, 0},
     {TOUCH, FG_PA_QUP_SPI0 + 0x3000u, 0x0900b000u, 0},
     {POWER, 0x04a88000u, 0x09014000u, 0},
+    {CAMERA, 0x05c1b000u, 0x09010000u, 0}, /* CCI0 */
+    {CAMERA, 0x05c52000u, 0x09012000u, 0}, /* CSIPHY0 page 0 */
+    {CAMERA, 0x05c53000u, 0x09013000u, 0}, /* CSIPHY0 page 1 */
+    {CAMERA, 0x05c6e000u, 0x09014000u, 0}, /* TFE_CSID0 */
+    {CAMERA, 0x05c6f000u, 0x09015000u, 0}, /* TFE0 core + RDI0 */
+    {CAMERA, 0x05c70000u, 0x09016000u, 0}, /* TFE0 Bus WM (0x2300 = RDI0) */
+    {CAMERA, 0x05c71000u, 0x09017000u, 0}, /* TFE0 page 3 */
+    {CAMERA, 0x05c72000u, 0x09018000u, 0}, /* TFE0 page 4 */
+    {CAMERA, 0x05cb3000u, 0x09019000u, 0}, /* PPI0 bridge (CSIPHY0 -> TFE_CSID0) */
 };
 
 /* Virtual RAM-backed device pages (mirroring QEMU's devices[], mapped as Normal Cacheable
@@ -867,14 +890,16 @@ static void fogona_wire_devices(void) {
       device(0, 0x0149f000u, FG_VA_PHY_REF, 12);
       device(0, 0x01613000u, FG_VA_USB_PHY, 12);
     }
+    if (fg_low_devices[i].pa == 0x05c1b000u) {
+      device(0, FG_PA_DWC3_C000, FG_VA_DWC3_C000, 12);
+      device(0, FG_PA_DWC3_D000, FG_VA_DWC3_D000, 12);
+      device(0, FG_PA_QSCRATCH,  FG_VA_QSCRATCH,  12);
+    }
     device(0, fg_low_devices[i].pa, 0x0c000000u + i * PAGE, 12);
     fg_low_devices[i].frame = WINDOW_FIRST;
     fg_low_devices[i].pieces = WINDOW_COUNT;
     fg_low_devices[i].piece_bits = window_bits;
   }
-  device(0, FG_PA_DWC3_C000, FG_VA_DWC3_C000, 12);
-  device(0, FG_PA_DWC3_D000, FG_VA_DWC3_D000, 12);
-  device(0, FG_PA_QSCRATCH,  FG_VA_QSCRATCH,  12);
 #ifdef FOGONA_DAILY_AUDIO
   fg_radio_window(0x0a600000u, PAGE, seL4_AllRights);
   fg_radio_window(0x0a620000u, PAGE, seL4_AllRights);
@@ -913,7 +938,7 @@ static void fogona_wire_devices(void) {
   for (unsigned i = 0; i < sizeof(fg_ram_devices) / sizeof(*fg_ram_devices); i++) {
     unsigned bits = fg_ram_devices[i].bits ? fg_ram_devices[i].bits : 12;
     device(0, fg_ram_devices[i].pa,
-           bits == 16 ? 0x0c0f0000u : fg_ram_devices[i].id ? 0x0c010000u + i * PAGE : fg_ram_devices[i].va, bits);
+           bits == 16 ? 0x0c0f0000u : fg_ram_devices[i].id ? 0x0c040000u + i * PAGE : fg_ram_devices[i].va, bits);
     fg_ram_devices[i].frame = WINDOW_FIRST;
     fg_ram_devices[i].pieces = WINDOW_COUNT;
     fg_ram_devices[i].piece_bits = window_bits;
@@ -1097,7 +1122,14 @@ static void fogona_open_memory(struct task *t) {
 
 static void fogona_camera_frame(unsigned off, seL4_Word frame_va, unsigned frame_bits, seL4_CPtr *frame_out) {
   device(CAMERA, FG_PA_CAMERA + off, frame_va, frame_bits);
-  *frame_out = WINDOW_FIRST;
+  seL4_CPtr saved = WINDOW_FIRST;
+  if (off + (1u << frame_bits) == 0x400000u) {
+    /* Map 4 MiB uncached TFE0 RDI0 DMA target (0xf0400000..0xf07fffff) into CAMERA at 0x0b400000. */
+    for (unsigned d = 0; d < 0x400000u; d += (1u << frame_bits)) {
+      device(CAMERA, FG_PA_CAMERA + 0x400000u + d, 0x0b400000u + d, frame_bits);
+    }
+  }
+  *frame_out = saved;
 }
 
 static void fogona_display_map(void) {

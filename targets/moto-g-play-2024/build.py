@@ -286,7 +286,9 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         REPO, out, cc, common, incs, rustc, shims,
         storage_backend=HERE / "storage.rs", target="fogona",
         touch_backend=HERE / "touch.rs", power_backend=HERE / "power.rs",
-        radio_backend=HERE / "radio.rs", radio_objects=radio_objects, audio_backend=HERE / "audio.rs" if daily_audio else None,
+        radio_backend=HERE / "radio.rs", radio_objects=radio_objects,
+        audio_backend=HERE / "audio.rs" if daily_audio else None,
+        camera_backend=HERE / "camera.rs",
     )
 
     # 2. Build the Supervisor root task with built-in catalog and Fogona board wiring.
@@ -412,11 +414,6 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         speaker_blob.write_bytes(graph.speaker_parameters(speaker_acdb.read_bytes(), daily_audio, audio_bench))
         audio_inc += ('.balign 4\n.global speaker_parameters,speaker_parameters_end\n'
                       f'speaker_parameters: .incbin "{speaker_blob}"\nspeaker_parameters_end:\n')
-        if daily_audio:
-            mic_blob = out / "mic-parameters.bin"
-            mic_blob.write_bytes(graph.mic_parameters(speaker_acdb.read_bytes()))
-            audio_inc += ('.balign 4\n.global mic_parameters,mic_parameters_end\n'
-                          f'mic_parameters: .incbin "{mic_blob}"\nmic_parameters_end:\n')
     if speaker_profile is not None:
         if speaker_acdb is None:
             raise ValueError("--speaker-profile requires --speaker-acdb")
@@ -482,9 +479,6 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                  "--emit=obj", "--cfg", "fogona_speaker", "-Copt-level=s", "-Cpanic=abort", "-Ctarget-feature=+strict-align,-neon",
                  HERE / "loader/speaker.rs", "-o", "loader-speaker.o"])
             loader_objects.append("loader-speaker.o")
-            if daily_audio:
-                run(loader_flags + ["-c", HERE / "loader/mic.c", "-o", "loader-mic.o"])
-                loader_objects.append("loader-mic.o")
     run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
     run([
         ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",

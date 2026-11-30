@@ -238,8 +238,17 @@ pub mod camera {
     /// offset in the window and its length, or the header alone after a failure.
     pub fn newest() -> ([u32; 8], Option<(usize, usize)>) {
         let (state, error) = (get(9), get(16));
-        let h = [0x3146_4356, get(10), get(12), get(13), get(14), get(15), get(17), state | error << 8];
+        let frames = get(10);
+        let h = [0x3146_4356, frames, get(12), get(13), get(14), get(15), get(17), state | error << 8];
         let frame = (state == 2).then(|| (WINDOW + get(11) as usize, (h[4] * h[3]) as usize));
+        static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+        let sig = (state << 24) ^ error;
+        if LAST.swap(sig, core::sync::atomic::Ordering::Relaxed) != sig {
+            super::super::Log::line(format_args!(
+                "camera: state={} err=0x{:x} sensor=0x{:x} frames={}",
+                state, error, get(17), frames
+            ));
+        }
         (h, frame)
     }
 }

@@ -227,7 +227,7 @@ int wlan_power_rails(void)
         disarm_ap_watchdog();
     }
 #endif
-    const u32 rails[][2]={{8,704000},{16,1800000},{17,1304000},{23,3200000}};
+    const u32 rails[][2]={{8,704000},{16,1800000},{17,1304000},{23,3200000},{4,880000},{18,1232000}};
     for (unsigned i=0; i<sizeof(rails)/sizeof(rails[0]); ++i) {
         rpm_print("RPM WLAN rail vote ", ((u64)rails[i][0]<<32)|rails[i][1]);
         int ok=rpm_vote(&link,rails[i][0],rails[i][1],0x560001+i,1);

@@ -93,6 +93,9 @@ pub struct Gate {
     /// Chunks dropped as the agent's own voice since the last log line.
     pub echoes: u32,
     hangover: u32,
+    /// Trailing echo-gate window (40 ms chunks) covering DSP speaker pipeline latency.
+    echo_hold: u32,
+    recent_playing: u16,
     preroll: std::collections::VecDeque<Vec<u8>>,
 }
 
@@ -103,7 +106,7 @@ pub enum Gated {
 
 impl Default for Gate {
     fn default() -> Self {
-        Gate { floor: 60.0, loudest: 0, coupling: 0.5, echoes: 0, hangover: 0, preroll: Default::default() }
+        Gate { floor: 60.0, loudest: 0, coupling: 0.5, echoes: 0, hangover: 0, echo_hold: 0, recent_playing: 0, preroll: Default::default() }
     }
 }
 
@@ -120,12 +123,28 @@ impl Gate {
         let p = peak as f32;
         self.loudest = self.loudest.max(peak);
         let loud = p > (self.floor * 3.0).max(150.0);
-        if playing > 0 {
-            let echo = self.coupling * playing as f32;
-            let ratio = p / playing as f32;
-            // Learn from what is plainly echo; the owner's voice on top only nudges it up.
-            self.coupling = if ratio < self.coupling { self.coupling * 0.8 + ratio * 0.2 } else { self.coupling * 0.995 + ratio * 0.005 };
-            self.coupling = self.coupling.clamp(0.02, 4.0);
+        let eff_playing = if playing > 0 {
+            self.echo_hold = 10; // ~400 ms tail for ADSP speaker latency
+            self.recent_playing = self.recent_playing.max(playing);
+            playing
+        } else if self.echo_hold > 0 {
+            self.echo_hold -= 1;
+            let rp = self.recent_playing;
+            if self.echo_hold == 0 {
+                self.recent_playing = 0;
+            }
+            rp
+        } else {
+            0
+        };
+        if eff_playing > 0 {
+            let echo = self.coupling * eff_playing as f32;
+            if loud && playing > 0 {
+                let ratio = p / playing as f32;
+                // Only learn coupling from audible chunks so DSP startup silence does not collapse it.
+                self.coupling = if ratio < self.coupling { self.coupling * 0.8 + ratio * 0.2 } else { self.coupling * 0.995 + ratio * 0.005 };
+                self.coupling = self.coupling.clamp(0.15, 4.0);
+            }
             if loud && p < echo * ECHO_MARGIN {
                 self.echoes += 1;
                 // Not the owner, but not the room's floor either: don't learn it.
