@@ -334,7 +334,8 @@ final class AgentModel: ObservableObject {
     voice agent the user is talking with. To install an app from GitHub (a repository with the violetos topic), fetch it \
     with get_github_app and follow "Apps from GitHub" in AGENTS.md; otherwise write it. Build the app, install it with \
     install_app, then reply with one short plain sentence saying what you made or installed and that it is on the phone, \
-    or what went wrong. Never ask questions; choose sensible defaults.
+    or what went wrong. Never ask questions; choose sensible defaults. You have no network and cannot publish: to share \
+    an app, it needs to be a Python app in python/NAME; the voice agent publishes it with share_app.
     """
 
     private static let builderTools: [[String: Any]] = [

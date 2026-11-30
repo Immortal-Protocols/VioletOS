@@ -49,6 +49,8 @@ final class RoseAgent {
         environment["PIXEL_CODEX_BIN"] = repo.appendingPathComponent("companion/mac/violet_rose/codex.sh").path
         environment["PYTHONUNBUFFERED"] = "1"
         environment["HF_HUB_OFFLINE"] = "1"
+        // share_app publishes the builder's apps from here (violet_rose/share.py).
+        environment["VIOLET_WORKSPACE"] = repo.appendingPathComponent("build/agent-workspace").path
         p.environment = environment
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
