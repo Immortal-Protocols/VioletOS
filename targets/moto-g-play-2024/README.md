@@ -388,3 +388,22 @@ panel. Touch now consumes the release once, and a USB reset or disconnect
 clears the pending input. On the fixed slot B build, the physical panel read
 counter advanced after each of three USB taps with zero SPI or USB endpoint
 errors. A subsequent finger tap opened Settings.
+
+### Returning to bootloader Fastboot
+
+The RETUS kernel sets the Motorola reboot-to-bootloader bit in the PM6125
+DVDD spare register and the Gen2 bootloader reason in the soft-reboot spare
+register. The Power service prepares those two fields on its PON channel
+and verifies their readback. The USB worker then writes the IMEM restart
+reason and requests a system reset. If preparation fails, the handset keeps
+serving diagnostics. In `fogona-host status`, `reboot_error` is 1 when Power
+is unavailable and 2 when the preparation call fails.
+
+To verify a temporary build, boot it with Fastboot, wait for Home in
+`fogona-host status`, then run `fogona-host reboot-bootloader`. Confirm the
+same handset returns in `fastboot devices` and answers `getvar product` with
+`fogona`. The USB acknowledgment alone establishes only that the command
+reached the handset.
+
+The matching Motorola release contains the [restart sequence](https://github.com/MotorolaMobilityLLC/kernel-msm/blob/MMI-U1TFS34.100-35-14-1-21/drivers/power/reset/msm-poweroff.c#L438-L453)
+and the [PMIC restart-reason encoding](https://github.com/MotorolaMobilityLLC/kernel-msm/blob/MMI-U1TFS34.100-35-14-1-21/drivers/input/misc/qpnp-power-on.c#L435-L455).

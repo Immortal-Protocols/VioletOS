@@ -200,6 +200,8 @@ pub fn run() -> ! {
             continue;
         }
         let reply = match (caller,m.key,m.op) {
+            #[cfg(fogona_power)]
+            (0,0x4062,EXECUTE) if m.value == 1 => power_backend::prepare_bootloader(),
             #[cfg(moto_board)]
             (21,0x4057,EXECUTE) => power_backend::usb_supply(),
             #[cfg(moto_board)]

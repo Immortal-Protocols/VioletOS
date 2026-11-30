@@ -21,6 +21,31 @@ fn pon_read(register: u8) -> Option<u8> {
     }
 }
 
+// PMIC arbiter v5 EXT_WRITEL, EE0's dedicated PON write channel.
+fn pon_write(register: u8, byte: u8) -> bool {
+    unsafe {
+        let base = 0x0900_1000 as *mut u32;
+        base.add(4).write_volatile(u32::from(byte));
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        base.write_volatile(u32::from(register) << 4);
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        for _ in 0..2048 {
+            let status = base.add(2).read_volatile() & 15;
+            if status != 0 {
+                return status == 1 && pon_read(register) == Some(byte);
+            }
+        }
+    }
+    false
+}
+
+#[path = "restart.rs"]
+mod restart;
+
+pub fn prepare_bootloader() -> Message {
+    if restart::prepare(pon_read, pon_write) { Message::result(1) } else { Message::error(OFFLINE) }
+}
+
 pub fn key() -> Message {
     match (pon_read(SUBTYPE), pon_read(RT_STS)) {
         (Some(4), Some(keys)) => Message::result(u32::from(keys & 1)),

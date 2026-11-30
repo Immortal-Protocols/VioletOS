@@ -205,3 +205,18 @@ fn wake_locks_and_governors() {
     // before the supply (checked at each step by the fixture).
     assert!(hw.borrow().steps.len() >= 8);
 }
+
+#[path = "../../../targets/moto-g-play-2024/restart.rs"]
+mod fogona_restart;
+
+#[test]
+fn fogona_bootloader_reason_preserves_neighbor_bits_and_restores_on_failure() {
+    let read = |reg| match reg { 5 => Some(4), 0x8d => Some(0xa1), 0x8f => Some(0x19), _ => None };
+    let mut writes = Vec::new();
+    assert!(fogona_restart::prepare(read, |r, v| { writes.push((r, v)); true }));
+    assert_eq!(writes, [(0x8f, 5), (0x8d, 0xa5)]);
+    writes.clear();
+    assert!(!fogona_restart::prepare(read, |r, v| { writes.push((r, v)); writes.len() != 2 }));
+    assert_eq!(writes, [(0x8f, 5), (0x8d, 0xa5), (0x8d, 0xa1), (0x8f, 0x19)]);
+    assert!(!fogona_restart::prepare(|_| None, |_, _| panic!("unexpected PMIC write")));
+}

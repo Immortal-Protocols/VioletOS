@@ -76,6 +76,7 @@ static struct device_page fg_low_devices[] = {
     /* Touch hardware: TLMM GPIO 80 (IRQ) and QUPv3 SE0 SPI0 (4 pages). */
     {TOUCH, FG_PA_TLMM_GPIO80,        0x09003000u, 0},
     /* SPMI v5 observer, EE0. PON (SID 0, peripheral 8) is APID 0x8e. */
+    {POWER, 0x026e0000u,             0x09001000u, 0}, /* PON write channel */
     {POWER, 0x03e04000u,             0x09000000u, 0},
     {STORAGE, 0x04804000u,           0x0a004000u, 0}, /* UFSHCI */
     {TOUCH, FG_PA_QUP_SPI0,           0x09008000u, 0},
@@ -159,6 +160,7 @@ enum fg_usb_phase {
   FG_USB_UNSTARTED, FG_USB_HALTING, FG_USB_CORE_RESET, FG_USB_ENDPOINTS,
   FG_USB_RUNNING, FG_USB_POWER, FG_USB_CLOCKS, FG_USB_PHY,
 };
+static unsigned fg_reset_error;
 static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
 
 static inline unsigned fg_rd32(unsigned long a) {
@@ -280,6 +282,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
       p = fg_append_kv(dst, p, cap, "prev_usb_cmd_error ", fg_previous.usb_cmd_error);
     }
   }
+  p = fg_append_kv(dst, p, cap, "reboot_error ", fg_reset_error);
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
@@ -464,10 +467,26 @@ static void fg_handle_setup(void) {
 }
 
 static void fg_do_reset(unsigned mode) {
+  if (mode == 2) {
+    /* Power serializes all transactions on the PM6125 PON channel. */
+    seL4_Word op = EXECUTE, key = 0x4062, enable = 1, arg = 0;
+    fg_reset_mode = 0;
+    if (!procs[POWER].running) {
+      fg_reset_error = 1;
+      return;
+    }
+    seL4_MessageInfo_t reply = seL4_CallWithMRs(procs[POWER].ep,
+        seL4_MessageInfo_new(0, 0, 0, 4), &op, &key, &enable, &arg);
+    if (!seL4_MessageInfo_get_length(reply) || op) {
+      fg_reset_error = 2;
+      return;
+    }
+    fg_reset_error = 0;
+  }
   fg_wr32(FG_R_DCTL, fg_rd32(FG_R_DCTL) & ~(1u << 31));
   for (volatile unsigned d = 0; d < 2000000u; d++) {}
   if (mode == 2) {
-    /* Qualcomm IMEM restart_reason@65c = 0x77665500 -> reboot into fastboot! */
+    /* Mirror the PMIC bootloader request in Qualcomm IMEM. */
     fg_wr32(FG_VA_IMEM + 0x65cul, 0x77665500u);
   }
   seL4_DebugPutChar(0x04);
@@ -788,7 +807,7 @@ static void fogona_wire_devices(void) {
     if (fg_low_devices[i].pa == 0x04804000u)
       fg_radio_window(FG_WLAN_RPM, 0x7000u, seL4_AllRights);
 #endif
-    if (fg_low_devices[i].pa == 0x03e04000u) {
+    if (fg_low_devices[i].pa == 0x026e0000u) {
       device(0, 0x0141a000u, FG_VA_USB_GCC, 12);
       device(0, 0x0141c000u, FG_VA_PHY_RESET, 12);
       device(0, 0x0141d000u, FG_VA_PHY_BUS, 12);
