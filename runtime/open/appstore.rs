@@ -302,20 +302,29 @@ impl Store {
         // What stays in the directory when it is sealed again: every entry
         // whose stored bytes were read whole.
         let mut kept = Vec::new();
+        // Peek every entry's first sector: VBDL1 bundles are verified in 64
+        // KiB streaming chunks and mounted from their metadata prefix without
+        // loading multi-megabyte payloads into RAM, and packages come first.
+        // Unpacking one takes a single block the size of every file in it
+        // (Python's is 14 MB), which this heap (first fit, 36 MiB on AArch64)
+        // still has in one piece only before the other programs are read in.
+        let mut order = Vec::new();
         for e in dir.entries {
             let sectors = (e.len + 511) / 512;
             if e.len == 0 || e.first < FIRST_DATA || e.first.saturating_add(sectors) > store.sectors {
                 log!("installed apps: cannot read {}", e.name);
                 continue;
             }
-            // Peek the first sector: VBDL1 bundles are verified in 64 KiB
-            // streaming chunks and mounted from their metadata prefix without
-            // loading multi-megabyte payloads into RAM.
             let mut head = Vec::new();
             if !m.read(e.first, 1, &mut head) {
                 log!("installed apps: cannot read {}", e.name);
                 continue;
             }
+            order.push((e, head));
+        }
+        order.sort_by_key(|(_, head)| !is_package(head));
+        for (e, head) in order {
+            let sectors = (e.len + 511) / 512;
             if super::bundle::is_bundle(&head) {
                 let mut e = e;
                 let Ok(hdr) = super::bundle::parse_header(&head) else {
@@ -365,7 +374,14 @@ impl Store {
                 store.entries.push(e);
                 continue;
             }
+            // Reserved whole: read into a growing vector, a 5 MB package
+            // leaves the blocks it outgrew between it and the free space,
+            // and the block its unpacking needs is no longer there.
             let mut data = Vec::new();
+            if data.try_reserve_exact(sectors as usize * 512).is_err() {
+                log!("installed apps: not enough memory to read {}", e.name);
+                continue;
+            }
             if !m.read(e.first, sectors, &mut data) {
                 log!("installed apps: cannot read {}", e.name);
                 continue;
