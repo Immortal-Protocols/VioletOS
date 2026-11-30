@@ -1219,11 +1219,9 @@ impl Runtime {
             let ok = if !valid_data {
                 false
             } else if len == 0 && offset > 0 {
-                let synced = data::sync(&mut self.fs);
-                if synced {
-                    log!("usb data-push saved {} ({} bytes)", path, offset);
-                }
-                synced
+                // Let poll_runtime's async data::flush commit to eMMC without blocking Core 0.
+                log!("usb data-push saved {} ({} bytes)", path, offset);
+                true
             } else {
                 let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
                 let rt_who = vfs::Who { owner: String::new(), origin: 0, manifest: String::new() };
