@@ -31,7 +31,7 @@ gcloud beta run domain-mappings describe --project=chariot-500921 --region=us-ce
   --domain=relay.chariots.sh --format='yaml(status.resourceRecords,status.conditions)'
 ```
 
-Check `curl --fail https://relay.chariots.sh/health` for `"ok": true`. Existing pairings that use the legacy `violet-chariot` agent continue to use it until they re-pair.
+Check `curl --fail https://relay.chariots.sh/health` for `"ok": true`. Updated clients move pairings from the legacy `violet-chariot` endpoint to the production relay on startup, preserving the pairing keys. Custom and emulator relay URLs stay with their pairings.
 
 ## Agent-hosted relay
 

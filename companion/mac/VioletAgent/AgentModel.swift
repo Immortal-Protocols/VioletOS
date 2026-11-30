@@ -38,10 +38,11 @@ final class AgentModel: ObservableObject {
     @Published var directPath: String?
     @Published var localReady = false
     /// The relay this Mac names in its own code: --relay, VIOLET_AGENT_RELAY or the Chariot relay.
+    nonisolated static let productionRelay = "https://relay.chariots.sh"
     let relayURL: String = {
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--relay"), i + 1 < args.count { return args[i + 1] }
-        return ProcessInfo.processInfo.environment["VIOLET_AGENT_RELAY"] ?? "https://relay.chariots.sh"
+        return ProcessInfo.processInfo.environment["VIOLET_AGENT_RELAY"] ?? AgentModel.productionRelay
     }()
     @Published var lastTiming: String?
     @Published var agentName = "Violet"

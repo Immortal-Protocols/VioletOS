@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use violet::{colors::*, mix, rgb, Canvas, Fonts, Rect, Screen, W};
 
 const SAVED: &str = "/data/agent";
+const LEGACY_RELAY: &str = "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh";
 /// The relay unless the shared setting "relay" names another.
 const RELAY: &str = match option_env!("VIOLET_AGENT_RELAY") {
     Some(r) => r,
@@ -81,8 +82,14 @@ impl Saved {
             name: get("name ").filter(|n| !n.is_empty()).unwrap_or_else(|| "Violet".into()),
             relay: get("relay ").filter(|r| r.contains("://")),
         };
+        let legacy_relay = s.relay.as_deref() == Some(LEGACY_RELAY);
+        if legacy_relay {
+            s.relay = None; // Follow the configured relay with the existing pairing keys.
+        }
         if s.seed == [0; 32] {
             s.seed = secure::random();
+            s.save();
+        } else if legacy_relay {
             s.save();
         }
         s
