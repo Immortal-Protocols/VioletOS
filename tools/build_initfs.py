@@ -15,6 +15,7 @@ from pathlib import Path
 import glob
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -300,6 +301,51 @@ def build_c(folder, out, arch="aarch32"):
 LOADER = "lib/ld-musl-armhf.so.1"
 
 
+# The loader maps a shared library's segments in 64 KiB units, not
+# AT_PAGESZ (4 KiB): the runtime's W^X rule (runtime/open/vma.rs) lets no
+# region but code into a 64 KiB window that holds code, and musl first
+# reserves a library's whole span with its first segment's rights (read and
+# execute for most libraries), so a data segment mapped over that span in
+# 4 KiB units would share a window with the leftover code mapping and be
+# refused (EACCES). Linkers already place segments 64 KiB apart and
+# congruent modulo 64 KiB (AArch64's max-page-size), so whole 64 KiB units
+# map the same bytes at the same addresses.
+LOADER_SEGMENTS = [
+    ("\taddr_max += PAGE_SIZE-1;\n\taddr_max &= -PAGE_SIZE;\n\taddr_min &= -PAGE_SIZE;\n\toff_start &= -PAGE_SIZE;\n",
+     "\taddr_max += SEG_ALIGN-1;\n\taddr_max &= -SEG_ALIGN;\n\taddr_min &= -SEG_ALIGN;\n\toff_start &= -SEG_ALIGN;\n"),
+    ("\t\tthis_min = ph->p_vaddr & -PAGE_SIZE;\n\t\tthis_max = ph->p_vaddr+ph->p_memsz+PAGE_SIZE-1 & -PAGE_SIZE;\n\t\toff_start = ph->p_offset & -PAGE_SIZE;\n",
+     "\t\tthis_min = ph->p_vaddr & -SEG_ALIGN;\n\t\tthis_max = ph->p_vaddr+ph->p_memsz+SEG_ALIGN-1 & -SEG_ALIGN;\n\t\toff_start = ph->p_offset & -SEG_ALIGN;\n"),
+    ("\t\tif ((ph->p_vaddr & -PAGE_SIZE) != addr_min || DL_NOMMU_SUPPORT)\n",
+     "\t\tif ((ph->p_vaddr & -SEG_ALIGN) != addr_min || DL_NOMMU_SUPPORT)\n"),
+    ("\t\t\tsize_t pgbrk = brk+PAGE_SIZE-1 & -PAGE_SIZE;\n\t\t\tmemset((void *)brk, 0, pgbrk-brk & PAGE_SIZE-1);\n",
+     "\t\t\tsize_t pgbrk = brk+SEG_ALIGN-1 & -SEG_ALIGN;\n\t\t\tmemset((void *)brk, 0, pgbrk-brk & SEG_ALIGN-1);\n"),
+]
+
+
+def loader_source(source, copy):
+    """A copy of the musl source whose ldso/dynlink.c maps in 64 KiB units
+    (LOADER_SEGMENTS); the static sysroot keeps building from `source`."""
+    marker = copy / ".violet-seg-align"
+    if marker.exists():
+        return copy
+    if copy.exists():
+        shutil.rmtree(copy)
+    shutil.copytree(source, copy)
+    path = copy / "ldso/dynlink.c"
+    text = path.read_text()
+    for old, new in LOADER_SEGMENTS:
+        if text.count(old) != 1:
+            raise SystemExit(f"musl {path}: the map_library line to patch was not found once:\n{old}")
+        text = text.replace(old, new)
+    anchor = "static struct builtin_tls {"
+    if text.count(anchor) != 1:
+        raise SystemExit(f"musl {path}: no place for SEG_ALIGN")
+    text = text.replace(anchor, "#define SEG_ALIGN (PAGE_SIZE > 65536 ? PAGE_SIZE : 65536)\n\n" + anchor)
+    path.write_text(text)
+    marker.write_text("")
+    return copy
+
+
 def musl_loader(arch="aarch32"):
     """musl's shared libc.so, which is also its dynamic loader, built once
     (out of tree, from the musl source tools/build_python.py fetches) into
@@ -311,9 +357,13 @@ def musl_loader(arch="aarch32"):
     t = build_python.TARGETS[arch]
     work = t.work / "musl-shared"
     lib = work / "lib/libc.so"
-    if lib.exists():
+    built = work / ".violet-seg-align"
+    if lib.exists() and built.exists():
         return lib
-    source = build_python.fetch(build_python.MUSL, t.work)
+    # A loader built before LOADER_SEGMENTS (or from other sources) is redone whole.
+    if work.exists():
+        shutil.rmtree(work)
+    source = loader_source(build_python.fetch(build_python.MUSL, t.work), t.work / "musl-loader-src")
     b = build_python.ndk_bin()
     builtins = build_python.builtins_for(t, b)
     tools = {"AR": str(b / "llvm-ar"), "RANLIB": str(b / "llvm-ranlib")}
@@ -323,6 +373,7 @@ def musl_loader(arch="aarch32"):
                    cwd=work, env=env, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["make", f"-j{os.cpu_count()}", *[f"{k}={v}" for k, v in tools.items()], f"LIBCC={builtins}", "lib/libc.so"],
                    cwd=work, check=True, stdout=subprocess.DEVNULL)
+    built.write_text("")
     return lib
 
 

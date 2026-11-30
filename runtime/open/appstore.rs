@@ -125,6 +125,21 @@ pub struct Store {
     table: (u32, u32),
     pub entries: Vec<Entry>,
     upload: Option<BundleUpload>,
+    /// Large sealed bundles found at start whose bytes are still being hashed
+    /// (`verify_step`): in `entries`, so nothing is placed over them, but not
+    /// mounted until their SHA-256 matches the sealed directory.
+    pending: Vec<PendingBundle>,
+}
+
+/// A bundle above this size is hashed in the background after start instead
+/// of in `load`: reading 238 MB at the handset's ~8 MB/s would hold the
+/// runtime's loop past the 30 s the SoC watchdog allows (supervisor README).
+pub const EAGER_BUNDLE: u32 = 8 << 20;
+
+struct PendingBundle {
+    name: String,
+    done: u32,
+    sha: super::bundle::Sha256,
 }
 
 pub fn crc32(data: &[u8]) -> u32 {
@@ -333,6 +348,14 @@ impl Store {
                 };
                 if hdr.total_size != e.len {
                     log!("installed apps: bundle {} length mismatch", e.name);
+                    continue;
+                }
+                if tagged && e.len > EAGER_BUNDLE {
+                    kept.push(e.clone());
+                    e.bundle = true;
+                    log!("installed apps: bundle {} ({} KiB) is checked in the background before it is mounted", e.name, e.len / 1024);
+                    store.pending.push(PendingBundle { name: e.name.clone(), done: 0, sha: super::bundle::Sha256::new() });
+                    store.entries.push(e);
                     continue;
                 }
                 let Some((got_hash, got_crc)) = hash_extent(m, e.first, e.len) else {
@@ -595,6 +618,7 @@ impl Store {
     }
 
     fn commit_program(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, time: u32, data: &mut Vec<u8>, verified_hash: Option<[u8; 32]>) -> Result<(usize, bool), &'static str> {
+        self.pending.retain(|p| p.name != name);
         let path = alloc::format!("/apps/{name}");
         let existing = self.entries.iter().position(|e| e.name == name);
         let replacing_bundle = existing.is_some_and(|i| self.entries[i].bundle);
@@ -821,6 +845,7 @@ impl Store {
         if !valid_name(name) || name.len() > NEW_NAME {
             return Err("bad name");
         }
+        self.pending.retain(|p| p.name != name);
         if data.is_empty() {
             let u = self.upload.take().ok_or("no active bundle upload")?;
             if u.name != name || u.written != u.total_len || offset != u.total_len {
@@ -913,8 +938,81 @@ impl Store {
         Ok(false)
     }
 
+    /// Whether a bundle found at start is still being checked.
+    pub fn verifying(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Hash up to `chunks` windows (64 KiB each) of the first bundle still
+    /// being checked; once all its bytes are hashed, mount it if the hash is
+    /// the sealed directory's, or drop it. Called from the runtime's loop so
+    /// no single pass holds it long (`EAGER_BUNDLE`).
+    pub fn verify_step(&mut self, fs: &mut Fs, m: &mut dyn Medium, chunks: usize) {
+        let Some(p) = self.pending.first_mut() else { return };
+        let Some(i) = self.entries.iter().position(|e| e.name == p.name && e.bundle) else {
+            self.pending.remove(0);
+            return;
+        };
+        let (first, len) = (self.entries[i].first, self.entries[i].len);
+        let mut buf = Vec::new();
+        for _ in 0..chunks {
+            if p.done >= len {
+                break;
+            }
+            let rem = len - p.done;
+            let secs = rem.div_ceil(512).min(WINDOW_SECTORS);
+            buf.clear();
+            if !m.read(first + p.done / 512, secs, &mut buf) {
+                log!("installed apps: cannot verify bundle {}", p.name);
+                self.pending.remove(0);
+                self.entries.remove(i);
+                return;
+            }
+            let take = (rem as usize).min(buf.len());
+            p.sha.update(&buf[..take]);
+            p.done += take as u32;
+        }
+        if p.done < len {
+            return;
+        }
+        let p = self.pending.remove(0);
+        if p.sha.finish() != self.entries[i].hash {
+            log!("installed apps: {} does not match the sealed directory and was refused", p.name);
+            self.entries.remove(i);
+            return;
+        }
+        let mut head = Vec::new();
+        let meta = if !m.read(first, 1, &mut head) {
+            Err("cannot read its header")
+        } else {
+            super::bundle::parse_header(&head).and_then(|hdr| {
+                let end = hdr.metadata_end().ok_or("bundle metadata overflow")?;
+                let mut bytes = Vec::new();
+                if !m.read(first, end.div_ceil(512), &mut bytes) || bytes.len() < end as usize {
+                    return Err("cannot read its metadata");
+                }
+                super::bundle::parse_metadata(&bytes[..end as usize])
+            })
+        };
+        match meta {
+            Ok(meta) => {
+                let e = &mut self.entries[i];
+                e.entrypoint = meta.entrypoint.clone();
+                e.manifest = meta.manifest.clone();
+                fs.mount_bundle(&e.name, e.first, &meta.entrypoint, &mount_list(&meta));
+                log!("installed apps: bundle {} ({} files, entry {}) checked and mounted", e.name, meta.files.len(), meta.entrypoint);
+                self.titles(fs, None);
+            }
+            Err(why) => {
+                log!("installed apps: bundle {}: {}", p.name, why);
+                self.entries.remove(i);
+            }
+        }
+    }
+
     /// Forget an installed program and remove it from /apps.
     pub fn remove(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str) -> Result<(), &'static str> {
+        self.pending.retain(|p| p.name != name);
         let Some(pos) = self.entries.iter().position(|e| e.name == name) else {
             return Err("not installed");
         };

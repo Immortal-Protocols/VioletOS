@@ -1521,6 +1521,11 @@ impl Runtime {
         self.publish_clock();
         self.usb_requests();
         self.usb_installs();
+        // A large bundle found at start is hashed a few windows per pass
+        // (appstore.rs `verify_step`) and mounted once it checks out.
+        if self.store.verifying() {
+            self.store.verify_step(self.fs.local_mut(), &mut data::AppWindow, 4);
+        }
         let t1 = sys::now_ns();
         // With the poll, whether the lock screen is up: Runtime then keeps the
         // open apps in front, so no built-in screen is reachable behind it.
@@ -1870,7 +1875,7 @@ impl Runtime {
             return sys::yield_now();
         }
         let sleep = self.next_wake(now).saturating_sub(sys::now_ns());
-        if sleep < 50_000 {
+        if sleep < 50_000 || self.store.verifying() {
             return;
         }
         sys::timer_arm(sleep);
