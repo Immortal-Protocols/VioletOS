@@ -65,8 +65,17 @@ final class DirectTransport {
     private var partial = Data()
     private var ackDue = false
     private var rewound = Date.distantPast
+    /// `acked` at the last go-back: the phone acks the duplicates a go-back
+    /// sends too, so until its ack moves, a still ack says nothing new.
+    private var rewoundAt: UInt32 = 0
+    private var highest: UInt32 = 1
 
     init(key: SymmetricKey) { self.key = key }
+
+    /// Counts for the log: data datagrams sent, of them sent again, go-backs
+    /// on a still ack and on the timer.
+    var stats = (data: 0, again: 0, stillAcks: 0, timers: 0)
+    var unacked: Int { Int(sent - acked) }
 
     /// Fragments queued and not yet sent once.
     var backlog: Int { Int(next - sent) }
@@ -102,7 +111,9 @@ final class DirectTransport {
         // were dropped after it: send them all again now (go back N), not
         // after the timer.
         let now = Date()
-        if p.kind == DirectWire.ack && p.ack == acked && acked < sent && now.timeIntervalSince(rewound) > max(rtt * 1.5, 0.005) {
+        if p.kind == DirectWire.ack && p.ack == acked && acked < sent && acked != rewoundAt
+            && now.timeIntervalSince(rewound) > max(rtt * 1.5, 0.005) {
+            stats.stillAcks += 1
             rewind(now)
         }
         onAck(p.ack)
@@ -118,11 +129,16 @@ final class DirectTransport {
 
     func outgoing(_ now: Date) -> [Data] {
         var out: [Data] = []
-        if acked < sent && now.timeIntervalSince(timer) > rto { rewind(now) }
+        if acked < sent && now.timeIntervalSince(timer) > rto {
+            stats.timers += 1
+            rewind(now)
+        }
         if acked == sent { timer = now }
         while sent < next && sent - acked < DirectWire.window {
             let f = queue[Int(sent - acked)]
             out.append(DirectWire.packet(key, DirectWire.data, seq: f.seq, ack: expect, flags: f.last ? 1 : 0, f.data))
+            stats.data += 1
+            if f.seq < highest { stats.again += 1 } else { highest = f.seq + 1 }
             sent += 1
         }
         if ackDue {
@@ -139,6 +155,7 @@ final class DirectTransport {
         sent = acked
         timer = now
         rewound = now
+        rewoundAt = acked
     }
 }
 
@@ -379,6 +396,14 @@ final class DirectPath {
     /// Called while the path could take another record without delaying it.
     var onRoom: (() -> Void)?
     var hasRoom: Bool { isOpen && transport.backlog < Int(DirectWire.window) }
+
+    /// What the path did since the last call, for the log.
+    func takeStats() -> String {
+        let s = transport.stats
+        transport.stats = (0, 0, 0, 0)
+        return String(format: "direct: %d data datagrams (%d again), go-backs %d on a still ack, %d on the timer; %d unacked, %d waiting; rtt %.0f ms",
+                      s.data, s.again, s.stillAcks, s.timers, transport.unacked, transport.backlog, transport.rtt * 1000)
+    }
 
     func send(_ record: Data) {
         transport.queue(record)

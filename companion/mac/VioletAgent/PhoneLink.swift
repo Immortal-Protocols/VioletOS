@@ -237,6 +237,7 @@ final class PhoneLink {
         kinds[kind, default: 0] += 1
         if Date().timeIntervalSince(kindsSince) > 15 {
             onEvent(.note("records from the phone in 15 s: " + kinds.sorted { $0.key < $1.key }.map { String(format: "%02x×%d", $0.key, $0.value) }.joined(separator: " ") + ", undecryptable \(dropped)"))
+            if let d = direct, d.isOpen { onEvent(.note(d.takeStats() + ", \(bulkQueue.count) bulk records held")) }
             kinds = [:]
             dropped = 0
             kindsSince = Date()
