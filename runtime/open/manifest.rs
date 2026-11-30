@@ -32,7 +32,7 @@ pub struct Book {
     pub grants: Grants,
     /// (pid, capability bit) already logged as refused, so a retrying app
     /// does not fill the log.
-    told: Vec<(u32, u8)>,
+    told: Vec<(u32, u16)>,
 }
 
 impl Book {

@@ -475,7 +475,7 @@ impl Runtime {
                 alloc::format!("{}\n", r.arg)
             }
             ("consent", Some(word)) => {
-                let Some(cap) = Cap::parse(word) else { return String::from("error usage: consent net|mic|camera|bluetooth\n") };
+                let Some(cap) = Cap::parse(word) else { return String::from("error usage: consent net|mic|camera|bluetooth|install-apps\n") };
                 // Only a power the app's manifest declares, still unanswered, raises a prompt.
                 String::from(match self.consent_verb(i, cap) {
                     Decision::Allow => "allow\n",

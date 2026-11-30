@@ -444,6 +444,12 @@ fn sys_command_table() {
     assert!(may("bt", Some("bonds"), &usb).is_ok());
     assert!(may("bt", Some("bonds"), &Caller { locked: true, ..usb }).is_err());
     // Focus: the app in front, or Home and the Agent for the user.
+    assert!(may("install-app", None, &front).is_ok());
+    assert!(may("install-app", None, &system).is_ok());
+    assert!(may("install-app", None, &app).is_err());
+    assert!(may("install-app", None, &Caller { locked: true, ..system }).is_err());
+    assert!(may("install-app", None, &Caller { covered: true, ..front }).is_err());
+
     assert!(may("open", None, &app).is_err());
     assert!(may("launch", None, &app).is_err());
     assert!(may("open", None, &front).is_ok());
@@ -503,8 +509,8 @@ fn capability_names() {
     }
     assert_eq!(Cap::named("mic-background"), None);
     // policy.rs's CONSENT, as the bits a prompt may ask (kept in step by hand: policy_host.rs checks policy's side).
-    let consent: u32 = [Cap::NET, Cap::MIC, Cap::BLUETOOTH, Cap::CAMERA].iter().map(|c| c.0).sum();
-    assert_eq!(consent, 1 | 1 << 2 | 1 << 3 | 1 << 4);
+    let consent: u32 = [Cap::NET, Cap::MIC, Cap::BLUETOOTH, Cap::CAMERA, Cap::INSTALL_APPS].iter().map(|c| c.0).sum();
+    assert_eq!(consent, 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 9);
 }
 
 /// Review finding: a prompt raised and answered between two passes of the

@@ -77,7 +77,9 @@ final class AgentModel: ObservableObject {
     private var phonePython: Bool?
     /// Python was installed but the phone unpacks it only at its next start
     /// (its heap still held the Python it replaced): don't send it again meanwhile.
-    private var pythonAfterRestart = false
+    private var pythonRestartPeer: String?
+    private var pythonAfterRestart: Bool { pythonRestartPeer != nil && pythonRestartPeer == phone?.key }
+    private var phoneArch: String?
     /// The phone counts Python only when it runs there ("python_arch" in its hello):
     /// its answer is then enough, without this Mac's record of what it sent.
     private var phoneChecksPython = false
@@ -94,7 +96,7 @@ final class AgentModel: ObservableObject {
     /// 0x21's s16le), which matters through a relay: "speech_mulaw" in its hello.
     private var phoneMulaw = false
     private var request = ""
-    private var installs: [String: (Date, ([String: Any]) -> Void)] = [:]
+    private var installs: [String: (UUID, ([String: Any]) -> Void)] = [:]
     /// Answers the phone owes: its list of apps, and removals by name.
     private var appLists: [([String: Any]) -> Void] = []
     private var removals: [String: ([String: Any]) -> Void] = [:]
@@ -581,9 +583,12 @@ final class AgentModel: ObservableObject {
             shieldSession = up ? UUID() : nil
             if !up {
                 // A transfer in flight is lost with the link: fail it now rather than at its timeout.
-                for (name, (_, done)) in installs { log("install of \(name) cut off"); done(["ok": false, "error": "the phone went offline during the transfer"]) }
+                let interrupted = installs
                 installs.removeAll()
+                for (name, (_, done)) in interrupted { log("install of \(name) cut off"); done(["ok": false, "error": "the phone went offline during the transfer"]) }
                 phonePython = nil
+                phoneArch = nil
+                phoneChecksPython = false
                 phoneMulaw = false
             }
             rose.phone(online: up)
@@ -803,14 +808,15 @@ final class AgentModel: ObservableObject {
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
         case "hello":
-            phoneChecksPython = o["python_arch"] as? Bool == true
+            if let arch = o["arch"] as? String, ["aarch32", "aarch64"].contains(arch) { phoneArch = arch }
+            if let checks = o["python_arch"] as? Bool { phoneChecksPython = checks }
             if let m = o["speech_mulaw"] as? Bool { phoneMulaw = m }
             // Violet Shield runs only while the phone's Settings has it on
             // (an older phone that does not say is treated as off).
             Shield.shared.setEnabled(o["shield"] as? Bool == true)
             if let py = o["python"] as? Bool {
                 phonePython = py
-                if py { pythonAfterRestart = false }
+                if py { pythonRestartPeer = nil }
             }
             // A phone paired by reading our code is named once it says hello.
             if let name = o["name"] as? String, !name.isEmpty, var p = phone, p.name != name {
@@ -819,6 +825,14 @@ final class AgentModel: ObservableObject {
                 saved.phones = [p]
                 Store.save(saved)
             }
+        case "ensure_python":
+            let peer = phone?.key
+            let reply: (Bool, String) -> Void = { [weak self] ok, result in
+                guard let self, let peer, self.phone?.key == peer else { return }
+                self.link.send(["t": "store_python_result", "ok": ok, "restart": result == "after-restart"])
+            }
+            if pythonAfterRestart { reply(true, "after-restart") }
+            else { installPython(reply) }
         case "shield":
             let on = o["on"] as? Bool == true
             log("Violet Shield \(on ? "on" : "off") on the phone")
@@ -855,6 +869,7 @@ final class AgentModel: ObservableObject {
             }
         case "installed":
             let name = o["name"] as? String ?? ""
+            if let request = o["request"] as? String, installs[name]?.0.uuidString != request { return }
             if let (_, done) = installs.removeValue(forKey: name) {
                 done(o)
             }
@@ -1079,9 +1094,10 @@ final class AgentModel: ObservableObject {
     }
 
     /// The Python package for the phone's architecture (tools/build_python_package.py default_out):
-    /// AArch64 unless VIOLET_ARCH says otherwise.
+    /// Older phones omit their architecture, so use the configured build target for them.
+    private var pythonArch: String { phoneArch ?? ProcessInfo.processInfo.environment["VIOLET_ARCH"] ?? "aarch64" }
     private var pythonPackage: URL {
-        let arch = ProcessInfo.processInfo.environment["VIOLET_ARCH"] ?? "aarch64"
+        let arch = pythonArch
         return repo.appendingPathComponent(arch == "aarch32" ? "build/python-package.vgz" : "build/python-package-\(arch).vgz")
     }
 
@@ -1100,33 +1116,52 @@ final class AgentModel: ObservableObject {
         return sent == sha256(data).hex
     }
 
-    /// Python for the phone (tools/build_python_package.py), installed as the "python" package.
-    private func installPython(_ done: @escaping (Bool, String) -> Void) {
+    private var pythonWaiters: [String: [(Bool, String) -> Void]] = [:]
+
+    /// Both a store download and an Agent build may need the same Python package.
+    private func installPython(_ completion: @escaping (Bool, String) -> Void) {
+        guard let peer = phone?.key, online else { return completion(false, "phone offline") }
+        pythonWaiters[peer, default: []].append(completion)
+        guard pythonWaiters[peer]?.count == 1 else { return }
+        let done: (Bool, String) -> Void = { [weak self] ok, result in
+            guard let self else { return }
+            let waiters = self.pythonWaiters.removeValue(forKey: peer) ?? []
+            for waiter in waiters {
+                if self.phone?.key == peer { waiter(ok, result) } else { waiter(false, "phone changed") }
+            }
+        }
         let package = pythonPackage
+        let arch = pythonArch
         log(phonePython == true ? "the phone's Python is not this Mac's package (another architecture or build): installing it again"
                                 : "the phone has no Python yet: installing it first")
         DispatchQueue.global().async {
             if !FileManager.default.fileExists(atPath: package.path) {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                p.environment = ProcessInfo.processInfo.environment.merging(["VIOLET_ARCH": arch]) { _, new in new }
                 p.arguments = [self.repo.appendingPathComponent("tools/build_python_package.py").path, package.path]
                 p.standardOutput = FileHandle.nullDevice
-                try? p.run()
-                p.waitUntilExit()
+                do {
+                    try p.run()
+                    p.waitUntilExit()
+                } catch {
+                    DispatchQueue.main.async { done(false, "could not start the Python package builder") }
+                    return
+                }
             }
             let data = try? Data(contentsOf: package)
             DispatchQueue.main.async {
+                guard self.phone?.key == peer, self.online else { return done(false, "phone disconnected") }
                 guard let data, !data.isEmpty else { return done(false, "the Python package is missing on the Mac (tools/build_python_package.py)") }
                 let started = Date()
                 self.send(name: "python", title: "Python", data: data, timeout: 600) { ok, error in
                     self.log("python package: \(ok ? (error == "after-restart" ? "installed; the phone unpacks it at its next start" : "installed") : "failed \(error)") in \(Int(Date().timeIntervalSince(started))) s")
+                    guard self.phone?.key == peer else { return done(false, "phone changed") }
                     if ok {
-                        if error == "after-restart" { self.pythonAfterRestart = true } else { self.phonePython = true }
-                        if let key = self.phone?.key {
-                            var sent = self.pythonSent()
-                            sent[key] = sha256(data).hex
-                            if let json = try? JSONSerialization.data(withJSONObject: sent) { try? json.write(to: self.pythonSentFile) }
-                        }
+                        if error == "after-restart" { self.pythonRestartPeer = peer } else { self.phonePython = true }
+                        var sent = self.pythonSent()
+                        sent[peer] = sha256(data).hex
+                        if let json = try? JSONSerialization.data(withJSONObject: sent) { try? json.write(to: self.pythonSentFile) }
                     }
                     done(ok, error)
                 }
@@ -1139,13 +1174,15 @@ final class AgentModel: ObservableObject {
     static let bulkPiece = 12 * 1200 - 64
 
     private func send(name: String, title: String, data: Data, timeout: Double, _ done: @escaping (Bool, String) -> Void) {
+        guard installs[name] == nil else { return done(false, "an install for this app is already in progress") }
+        let request = UUID()
         // Raw DEFLATE halves a Rust program; the phone's link is the slow part.
         let packed = (try? (data as NSData).compressed(using: .zlib) as Data) ?? data
         let deflated = packed.count < data.count * 9 / 10
         let wire = deflated ? packed : data
         // Bulk, in pieces of a dozen fragments: Rose's speech, stops and
         // replies go between them instead of waiting for the whole app.
-        link.send(["t": "install", "name": name, "title": title, "size": wire.count, "bytes": data.count,
+        link.send(["t": "install", "name": name, "request": request.uuidString, "title": title, "size": wire.count, "bytes": data.count,
                    "encoding": deflated ? "deflate" : "none", "sha256": sha256(data).hex], bulk: true)
         var offset = 0
         while offset < wire.count {
@@ -1157,11 +1194,12 @@ final class AgentModel: ObservableObject {
         }
         link.send(["t": "install_end"], bulk: true)
         log("sent \(name) (\(data.count) bytes, \(wire.count) on the wire)")
-        installs[name] = (Date(), { o in
+        installs[name] = (request, { o in
             let ok = o["ok"] as? Bool ?? false
             done(ok, ok && o["restart"] as? Bool == true ? "after-restart" : o["error"] as? String ?? "unknown error")
         })
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard self?.installs[name]?.0 == request else { return }
             if let (_, d) = self?.installs.removeValue(forKey: name) { d(["ok": false, "error": "the phone did not answer"]) }
         }
     }

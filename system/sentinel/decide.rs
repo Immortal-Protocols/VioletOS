@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 pub struct Profile {
     pub origin: Origin,
     /// Declared capabilities (Cap bits), already limited by the origin.
-    pub caps: u8,
+    pub caps: u16,
     /// Files or folders directly in /data shared with this app (image only).
     pub shared: Vec<String>,
     /// Reserved /tmp names (".NAME", which covers /tmp/.NAME and
@@ -90,16 +90,16 @@ impl Profile {
 /// The user's answers: "OWNER<TAB>allowed<TAB>denied" lines, Cap bits in hex.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct Grants {
-    pub rows: Vec<(String, u8, u8)>,
+    pub rows: Vec<(String, u16, u16)>,
 }
 
 /// At most this many apps' answers are kept (the oldest go first).
 const GRANT_ROWS: usize = 64;
 
-fn push_hex(s: &mut String, v: u8) {
+fn push_hex(s: &mut String, v: u16) {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     if v >= 16 {
-        s.push(DIGITS[(v >> 4) as usize] as char);
+        push_hex(s, v >> 4);
     }
     s.push(DIGITS[(v & 15) as usize] as char);
 }
@@ -110,7 +110,7 @@ impl Grants {
         for line in text.lines() {
             let mut f = line.split('\t');
             let (Some(owner), Some(a), Some(d)) = (f.next(), f.next(), f.next()) else { continue };
-            let (Ok(a), Ok(d)) = (u8::from_str_radix(a, 16), u8::from_str_radix(d, 16)) else { continue };
+            let (Ok(a), Ok(d)) = (u16::from_str_radix(a, 16), u16::from_str_radix(d, 16)) else { continue };
             if !owner.is_empty() && owner.len() <= 24 && !owner.contains(char::is_whitespace) && g.rows.len() < GRANT_ROWS {
                 // Never anything privileged, and a cap answered both ways is denied.
                 g.rows.push((String::from(owner), a & CONSENT & !d, d & CONSENT));
@@ -166,6 +166,9 @@ impl Grants {
 /// are final; Ask means the user must be asked.
 pub fn ask(profile: &Profile, grants: &Grants, owner: &str, cap: Cap) -> Decision {
     let bit = cap.bit();
+    if cap == Cap::InstallApps && profile.origin == Origin::Image && profile.has(Cap::System) {
+        return Decision::Allow;
+    }
     if profile.caps & bit == 0 {
         return Decision::Deny;
     }
@@ -204,6 +207,7 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
     match (w.next()?, w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update", _) => Some(Cap::System),
         ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) => Some(Cap::WifiAdmin),
+        ("install-app", _) => Some(Cap::InstallApps),
         ("mic", _) => Some(Cap::Mic),
         ("sound" | "volume", _) => Some(Cap::AudioOut),
         _ => None,

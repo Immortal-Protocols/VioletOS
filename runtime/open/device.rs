@@ -628,6 +628,15 @@ impl Runtime {
         // The microphone from behind other apps takes the system capability too (policy.rs).
         (0..MAX_APPS).find(|&n| self.apps[n].is_some() && self.holds(n, Cap::System) && self.holds(n, Cap::Mic) && self.holds_mic(n))
     }
+    pub(super) fn apps_changed(&mut self) {
+        self.shell.dirty = true;
+        for i in 0..self.apps.len() {
+            if self.apps[i].is_some() {
+                self.lifecycle(i, LIFECYCLE_APPS_CHANGED);
+            }
+        }
+    }
+
     pub fn lifecycle(&mut self, i: usize, value: i32) {
         let now = sys::now_ns() / 1000;
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
@@ -1379,13 +1388,34 @@ impl Runtime {
                         String::from("ok\n")
                     })
                 };
-                self.shell.dirty = true;
                 match r {
                     Ok(s) => {
+                        self.apps_changed();
                         crate::log!("{} {}", verb, name);
                         s
                     }
                     Err(e) => alloc::format!("error {}\n", e),
+                }
+            }
+            Some("install-app") => {
+                let (Some(name), Some(digest)) = (words.next(), words.next()) else {
+                    return String::from("error missing download details\n");
+                };
+                let title = words.collect::<Vec<_>>().join(" ");
+                if title.is_empty() || title.chars().any(char::is_control) || matches!(name, "python" | "agent") || self.book.reserved(name) {
+                    return String::from("error invalid app details\n");
+                }
+                let now = (self.clock(0) / 1_000_000_000) as u32;
+                let _lowered = sys::Lowered::new();
+                match self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now) {
+                    Ok(added) => {
+                        if added {
+                            self.forget_consent(name);
+                        }
+                        self.apps_changed();
+                        String::from("ok\n")
+                    }
+                    Err(e) => alloc::format!("error {e}\n"),
                 }
             }
             Some("installed") => self.store.list(),

@@ -466,12 +466,62 @@ fn a_sealed_ro_app_bundle_mounts_demand_reads_coexists_and_catches_tampering() {
     assert_eq!(app(&w, "notes"), Some(program("notes 1.0")));
 
     // Incremental chunk upload (as USB `bundle-push` sends 64 KiB blocks) works identically.
-    let mut off = 0usize;
-    while off < raw.len() {
-        let end = (off + 4096).min(raw.len());
-        assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "browser", "Browser", off as u32, &raw[off..end], 0), Ok(false));
-        off = end;
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let end = (offset + 4096).min(raw.len());
+        assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "browser", "Browser", offset as u32, &raw[offset..end], 0), Ok(false));
+        if offset == 0 {
+            let side = program("side");
+            let sum = crate::open::sha256(&side).iter().map(|b| format!("{b:02x}")).collect::<String>();
+            *w.rt.fs.writable(&format!("/tmp/get-{sum}"), true, true, 0).unwrap() = side;
+            assert_eq!(store.add_app(&mut w.rt.fs, &mut Io, "side", "Side", &sum, 0), Ok(true));
+        }
+        offset = end;
     }
     assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "browser", "Browser", raw.len() as u32, &[], 0), Ok(true));
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 31);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(app(&w, "side"), Some(program("side")));
     assert_eq!(w.rt.fs.resolve_app_entry("/apps/browser"), Some("/apps/browser/bin/browser"));
+}
+
+#[test]
+fn store_python_download_preserves_agent_staging_and_survives_restart() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let name = "py0123456789";
+    let source = b"#!/bin/python3\nprint(123)\n";
+    let hash = crate::open::sha256(source).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let path = format!("/tmp/get-{hash}");
+    let fs = &mut w.rt.fs;
+    *fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = b"agent transfer".to_vec();
+    *fs.writable(&path, true, true, 0).unwrap() = b"#!/bin/python3\nchanged".to_vec();
+    assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &hash, 0), Err("download changed"));
+    *fs.writable(&path, true, true, 0).unwrap() = source.to_vec();
+    assert_eq!(store.add_app(fs, &mut Cut::new(1, false), name, "Tally", &hash, 0), Err("directory write failed"));
+    assert!(store.entries.is_empty());
+    assert_eq!(fs.contents(&path), Some(source.as_slice()));
+    assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &hash, 0), Ok(true));
+    fs.unlink(&path, false).unwrap();
+    assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &hash, 0), Ok(false));
+    assert_eq!(fs.contents(crate::open::policy::STAGED), Some(b"agent transfer".as_slice()));
+    assert_eq!(store.entries.len(), 1);
+    let other = b"#!/bin/python3\nprint(456)\n";
+    let other_sum = crate::open::sha256(other).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    *fs.writable(&format!("/tmp/get-{other_sum}"), true, true, 0).unwrap() = other.to_vec();
+    assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &other_sum, 0), Err("remove existing version first"));
+    let package = b"VGZ1\0\0\0\0system runtime";
+    let sum = crate::open::sha256(package).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    *fs.writable(&format!("/tmp/get-{sum}"), true, true, 0).unwrap() = package.to_vec();
+    assert!(store.add_app(fs, &mut Io, "runtime", "Runtime", &sum, 0).is_err());
+    let native = program("native");
+    let sum = crate::open::sha256(&native).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    *fs.writable(&format!("/tmp/get-{sum}"), true, true, 0).unwrap() = native.clone();
+    store.add_app(fs, &mut Io, "native", "Native", &sum, 0).unwrap();
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 2);
+    Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(app(&w, name).as_deref(), Some(source.as_slice()));
+    assert_eq!(app(&w, "native"), Some(native));
 }
