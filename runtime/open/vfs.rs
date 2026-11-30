@@ -163,7 +163,14 @@ mod bridged {
             self.list_as(&Who::RUNTIME, path)
         }
         pub fn with<R>(&self, path: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-            if bridged(path) { data::read(&Who::RUNTIME, path).map(|d| f(&d)) } else { self.local.with(path, f) }
+            if bridged(path) {
+                return data::read(&Who::RUNTIME, path).map(|d| f(&d));
+            }
+            #[cfg(target_os = "none")]
+            if let Some(b) = self.local.bundle_file(path) {
+                return super::super::appstore::read_bundle_slice(&mut data::AppWindow, b, 0, b.len as usize).map(|d| f(&d));
+            }
+            self.local.with(path, f)
         }
         pub fn replace(&mut self, path: &str, bytes: &[u8], now: u32) -> bool {
             if !bridged(path) {
@@ -245,7 +252,14 @@ mod bridged {
             if bridged(path) { data::resize(who, path, len, now) } else { self.local.resize(path, len, now) }
         }
         pub fn read_at_as(&self, who: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
-            if bridged(path) { data::read_at(who, path, offset, len) } else { self.local.read_at(path, offset, len) }
+            if bridged(path) {
+                return data::read_at(who, path, offset, len);
+            }
+            #[cfg(target_os = "none")]
+            if let Some(b) = self.local.bundle_file(path) {
+                return super::super::appstore::read_bundle_slice(&mut data::AppWindow, b, offset, len);
+            }
+            self.local.read_at(path, offset, len)
         }
     }
 

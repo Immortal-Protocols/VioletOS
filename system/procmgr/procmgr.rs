@@ -536,6 +536,13 @@ impl Space {
         let Some(end) = Va::try_from(data.len()).ok().and_then(|n| va.checked_add(n)) else { return false };
         !vma::near_code(&self.vmas, va, end) && self.place(k, pool, va, data)
     }
+    /// Write immutable shared-library code into a `PROT_READ | PROT_EXEC` region
+    /// (never writable).
+    pub fn poke_code(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va, data: &[u8]) -> bool {
+        let Some(end) = Va::try_from(data.len()).ok().and_then(|n| va.checked_add(n)) else { return false };
+        let prot = vma::union(&self.vmas, va, end);
+        (prot & 7) == (PROT_READ | PROT_EXEC) && self.place(k, pool, va, data)
+    }
     pub fn read_u32(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va) -> Option<u32> {
         let mut b = [0u8; 4];
         self.read(k, pool, va, &mut b).then(|| u32::from_le_bytes(b))

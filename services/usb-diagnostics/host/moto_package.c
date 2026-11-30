@@ -306,6 +306,83 @@ int main(int argc,char **argv) {
                     fprintf(stderr,"First reservation in the window: %#010x, %#x bytes; ramdisk %#010x-%#010x\n",
                             word(fault+40),word(fault+44),word(fault+48),word(fault+52));
             }
+        } else if (!strncmp(argv[1],"bundle-push=",12)) {
+            // bundle-push=NAME[:TITLE] < FILE.vbdl streams a VBDL1 RO bundle into userdata.
+            const char *spec = argv[1] + 12;
+            const char *colon = strchr(spec, ':');
+            char full[192];
+            int fl;
+            if (colon) {
+                int nlen = (int)(colon - spec);
+                fl = snprintf(full, sizeof full, "bundle/%.*s\t%s", nlen, spec, colon + 1);
+            } else {
+                fl = snprintf(full, sizeof full, "bundle/%s", spec);
+            }
+            rc = fl < 8 || fl >= (int)sizeof full;
+            int use_bulk = 0;
+            struct libusb_config_descriptor *cfg = NULL;
+            if (!rc && libusb_get_active_config_descriptor(libusb_get_device(chosen), &cfg) == 0) {
+                if (cfg->bNumInterfaces > 0 && cfg->interface[0].num_altsetting > 0) {
+                    const struct libusb_interface_descriptor *id = &cfg->interface[0].altsetting[0];
+                    for (int e = 0; e < id->bNumEndpoints; e++) {
+                        if (id->endpoint[e].bEndpointAddress == 0x01 && (id->endpoint[e].bmAttributes & 3) == 2) {
+                            if (libusb_claim_interface(chosen, 0) == 0) use_bulk = 1;
+                            break;
+                        }
+                    }
+                }
+                libusb_free_config_descriptor(cfg);
+            }
+            static unsigned char block_buf[65536];
+            size_t total = 0;
+            for (; !rc; ) {
+                size_t block = 0;
+                while (block < sizeof block_buf) {
+                    size_t got = fread(block_buf + block, 1, sizeof block_buf - block, stdin);
+                    if (!got) break;
+                    block += got;
+                }
+                if (block == 0 && total == 0) {
+                    fputs("bundle-push=NAME[:TITLE] < FILE.vbdl (empty input)\n", stderr);
+                    rc = 1;
+                    break;
+                }
+                if (block && use_bulk) {
+                    if (libusb_control_transfer(chosen, 0x40, 0x4b, 0, 0, NULL, 0, 3000) < 0) { rc = 1; break; }
+                    int xfer = 0;
+                    int r = libusb_bulk_transfer(chosen, 0x01, block_buf, (int)block, &xfer, 5000);
+                    if (r != 0 || xfer != (int)block) {
+                        fprintf(stderr, "\nbulk transfer failed (%d, %d of %zu)\n", r, xfer, block);
+                        rc = 1;
+                        break;
+                    }
+                } else {
+                    for (size_t pos = 0; !rc && pos < block; pos += 4096) {
+                        uint16_t count = block - pos < 4096 ? (uint16_t)(block - pos) : 4096;
+                        rc = transfer(chosen, 0x40, 0x4a, (uint32_t)pos, block_buf + pos, count);
+                    }
+                }
+                unsigned char commit[208] = {0}, state[12];
+                uint32_t fields[2] = {(uint32_t)total, (uint32_t)block};
+                memcpy(commit, fields, 8);
+                memcpy(commit + 8, full, (size_t)fl);
+                if (rc || libusb_control_transfer(chosen, 0xc0, 0x48, 0, 0, state, 12, 3000) != 12) { rc = 1; break; }
+                uint32_t serial = word(state) + 1;
+                rc = transfer(chosen, 0x40, 0x49, 0, commit, (uint16_t)(8 + fl));
+                for (int tries = 0; !rc; tries++) {
+                    if (libusb_control_transfer(chosen, 0xc0, 0x48, 0, 0, state, 12, 3000) == 12 && word(state + 4) == serial) {
+                        rc = word(state + 8) != 0;
+                        break;
+                    }
+                    if (tries > 2000) { fputs("The Open Runtime did not take the bundle block\n", stderr); rc = 1; break; }
+                    usleep(5000);
+                }
+                if (!block) break;
+                total += block;
+                fprintf(stderr, "\r%zu KiB", total >> 10);
+            }
+            if (!rc) printf("\nInstalled bundle /apps/%.*s (%zu bytes) to userdata.\n",
+                            colon ? (int)(colon - spec) : (int)strlen(spec), spec, total);
         } else if (!strncmp(argv[1],"open-push=",10) || !strncmp(argv[1],"data-push=",10)) {
             // open-push=NAME writes into /apps/NAME; data-push=RELPATH writes into /data/RELPATH (persisted).
             int is_data = !strncmp(argv[1],"data-push=",10);

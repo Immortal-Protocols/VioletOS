@@ -93,8 +93,25 @@ pub struct Entry {
     hash: [u8; 32],
     /// Unpacked into /bin and /lib (not stored in the directory: read from the data).
     pub package: bool,
-    /// The app's manifest (policy.rs `envelope`), from the data; empty if none.
+    /// Immutable VBDL1 read-only app bundle mounted at `/apps/<name>/...`.
+    pub bundle: bool,
+    /// Relative entrypoint inside a VBDL1 bundle (e.g. `bin/ladybird`); empty otherwise.
+    pub entrypoint: String,
+    /// The app's manifest (policy.rs `envelope` or bundle manifest); empty if none.
     pub manifest: String,
+}
+
+/// In-flight incremental upload of a VBDL1 bundle (64 KiB chunks from USB/IPC).
+struct BundleUpload {
+    name: String,
+    title: String,
+    first: u32,
+    total_len: u32,
+    written: u32,
+    meta_end: usize,
+    meta_prefix: Vec<u8>,
+    sha: super::bundle::Sha256,
+    crc: u32,
 }
 
 #[derive(Default)]
@@ -107,6 +124,7 @@ pub struct Store {
     /// The current directory's hash table: first sector and sectors.
     table: (u32, u32),
     pub entries: Vec<Entry>,
+    upload: Option<BundleUpload>,
 }
 
 pub fn crc32(data: &[u8]) -> u32 {
@@ -285,9 +303,70 @@ impl Store {
         // whose stored bytes were read whole.
         let mut kept = Vec::new();
         for e in dir.entries {
-            let mut data = Vec::new();
             let sectors = (e.len + 511) / 512;
-            if e.first < FIRST_DATA || e.first.saturating_add(sectors) > store.sectors || !m.read(e.first, sectors, &mut data) {
+            if e.len == 0 || e.first < FIRST_DATA || e.first.saturating_add(sectors) > store.sectors {
+                log!("installed apps: cannot read {}", e.name);
+                continue;
+            }
+            // Peek the first sector: VBDL1 bundles are verified in 64 KiB
+            // streaming chunks and mounted from their metadata prefix without
+            // loading multi-megabyte payloads into RAM.
+            let mut head = Vec::new();
+            if !m.read(e.first, 1, &mut head) {
+                log!("installed apps: cannot read {}", e.name);
+                continue;
+            }
+            if super::bundle::is_bundle(&head) {
+                let mut e = e;
+                let Ok(hdr) = super::bundle::parse_header(&head) else {
+                    log!("installed apps: bundle {} has invalid header", e.name);
+                    continue;
+                };
+                if hdr.total_size != e.len {
+                    log!("installed apps: bundle {} length mismatch", e.name);
+                    continue;
+                }
+                let Some((got_hash, got_crc)) = hash_extent(m, e.first, e.len) else {
+                    log!("installed apps: cannot verify bundle {}", e.name);
+                    continue;
+                };
+                if tagged {
+                    if got_hash != e.hash {
+                        log!("installed apps: {} does not match the sealed directory and was refused", e.name);
+                        continue;
+                    }
+                } else {
+                    if got_crc != e.crc {
+                        log!("installed apps: {} is damaged and was skipped", e.name);
+                        continue;
+                    }
+                    e.hash = got_hash;
+                }
+                let Some(meta_end) = hdr.metadata_end() else { continue };
+                let meta_sectors = meta_end.div_ceil(512);
+                let mut meta_bytes = Vec::new();
+                if !m.read(e.first, meta_sectors, &mut meta_bytes) || meta_bytes.len() < meta_end as usize {
+                    log!("installed apps: cannot read bundle {} metadata", e.name);
+                    continue;
+                }
+                let meta = match super::bundle::parse_metadata(&meta_bytes[..meta_end as usize]) {
+                    Ok(meta) => meta,
+                    Err(why) => {
+                        log!("installed apps: bundle {}: {}", e.name, why);
+                        continue;
+                    }
+                };
+                kept.push(e.clone());
+                e.bundle = true;
+                e.entrypoint = meta.entrypoint.clone();
+                e.manifest = meta.manifest.clone();
+                fs.mount_bundle(&e.name, e.first, &meta.entrypoint, &mount_list(&meta));
+                log!("installed apps: bundle {} ({} files, entry {})", e.name, meta.files.len(), meta.entrypoint);
+                store.entries.push(e);
+                continue;
+            }
+            let mut data = Vec::new();
+            if !m.read(e.first, sectors, &mut data) {
                 log!("installed apps: cannot read {}", e.name);
                 continue;
             }
@@ -433,26 +512,40 @@ impl Store {
             return Err("bad name");
         }
         let path = alloc::format!("/apps/{}", name);
-        if fs.stat(&path).is_some_and(|stat| stat.mode & super::fs::S_IFMT != super::fs::S_IFREG) {
+        let existing = self.entries.iter().position(|e| e.name == name);
+        let replacing_bundle = existing.is_some_and(|i| self.entries[i].bundle);
+        if !replacing_bundle && fs.stat(&path).is_some_and(|stat| stat.mode & super::fs::S_IFMT != super::fs::S_IFREG) {
             return Err("app path is not a file");
         }
         // Taken from the staged file, not copied: a package is megabytes, and
         // unpacking it needs most of the heap that is left (the agent removes the file).
         let data = fs.writable(STAGED, false, false, time).map(core::mem::take).ok_or("no staged program")?;
-        if data.is_empty() || data.len() > MAX_PROGRAM {
+        let bundle = super::bundle::is_bundle(&data);
+        let max_size = if bundle { super::bundle::MAX_BUNDLE as usize } else { MAX_PROGRAM };
+        if data.is_empty() || data.len() > max_size {
             return Err("program too large or empty");
         }
-        let existing = self.entries.iter().position(|e| e.name == name);
         if existing.is_none() && self.entries.len() >= ENTRIES {
             return Err("too many installed apps");
         }
         let sectors = ((data.len() + 511) / 512) as u32;
         // The previous directory still references the old program and table until commit.
         let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
-        let package = is_package(&data);
+        let package = !bundle && is_package(&data);
         let replaces_package = existing.is_some_and(|i| self.entries[i].package);
         let mut after_restart = false;
-        let program = if package {
+        let bundle_meta = if bundle {
+            let meta = super::bundle::parse_metadata(&data)?;
+            if meta.header.total_size as usize != data.len() {
+                return Err("bundle length mismatch");
+            }
+            Some(meta)
+        } else {
+            None
+        };
+        let program = if bundle {
+            None
+        } else if package {
             // Unpacked first: a package that does not unpack is never stored. One
             // that replaces a package but finds no room to unpack is stored if its
             // gzip is whole; the restart unpacks it into a fresh heap.
@@ -468,7 +561,7 @@ impl Store {
             None
         };
         // A damaged manifest is refused here, before anything is stored.
-        if !package && super::policy::envelope(program.as_deref().unwrap_or(&data)) == (Some(""), &[][..]) {
+        if !package && !bundle && super::policy::envelope(program.as_deref().unwrap_or(&data)) == (Some(""), &[][..]) {
             return Err("damaged manifest");
         }
         if !m.write(first, &data) || !m.flush() {
@@ -478,8 +571,15 @@ impl Store {
         let title: String = title.chars().filter(|c| *c != '\t' && *c != '\n').take(23).collect();
         let (bytes, crc, hash) = (data.len(), crc32(&data), super::sha256(&data));
         // An Agent-built app's manifest travels at the end of its program (policy.rs `envelope`).
-        let (manifest, program) = if package { (String::new(), Vec::new()) } else { unwrap_manifest(program.unwrap_or(data)) };
-        let entry = Entry { name: String::from(name), title, first, len: bytes as u32, crc, time, hash, package, manifest };
+        let (manifest, entrypoint, program) = if let Some(ref meta) = bundle_meta {
+            (meta.manifest.clone(), meta.entrypoint.clone(), Vec::new())
+        } else if package {
+            (String::new(), String::new(), Vec::new())
+        } else {
+            let (m_text, p) = unwrap_manifest(program.unwrap_or(data));
+            (m_text, String::new(), p)
+        };
+        let entry = Entry { name: String::from(name), title, first, len: bytes as u32, crc, time, hash, package, bundle, entrypoint, manifest };
         if let Some(index) = existing {
             entries[index] = entry;
         } else {
@@ -488,26 +588,265 @@ impl Store {
         if !self.commit(m, entries) {
             return Err("directory write failed");
         }
-        if package {
+        if let Some(meta) = bundle_meta {
             let _ = fs.unlink(&path, false);
-        } else if let Some(file) = fs.writable(&path, true, true, time) {
-            *file = program;
+            fs.mount_bundle(name, first, &meta.entrypoint, &mount_list(&meta));
+        } else if package {
+            if replacing_bundle {
+                fs.unmount_bundle(name);
+            }
+            let _ = fs.unlink(&path, false);
+        } else {
+            if replacing_bundle {
+                fs.unmount_bundle(name);
+            }
+            if let Some(file) = fs.writable(&path, true, true, time) {
+                *file = program;
+            }
         }
         self.titles(fs, None);
         Ok((bytes, after_restart))
     }
 
+    /// Stream-install a large VBDL1 bundle directly into the app extent in
+    /// bounded chunks (never holding the entire bundle in RAM).
+    #[cfg(any(test, not(target_os = "none")))]
+    pub fn install_bundle_stream<F>(
+        &mut self,
+        fs: &mut Fs,
+        m: &mut dyn Medium,
+        name: &str,
+        title: &str,
+        time: u32,
+        total_len: u32,
+        mut next_chunk: F,
+    ) -> Result<usize, &'static str>
+    where
+        F: FnMut(&mut [u8]) -> Result<usize, &'static str>,
+    {
+        if self.sectors == 0 {
+            return Err("no app storage");
+        }
+        if !valid_name(name) || name.len() > NEW_NAME {
+            return Err("bad name");
+        }
+        if total_len < super::bundle::HEADER_SIZE as u32 || total_len > super::bundle::MAX_BUNDLE {
+            return Err("program too large or empty");
+        }
+        let existing = self.entries.iter().position(|e| e.name == name);
+        if existing.is_none() && self.entries.len() >= ENTRIES {
+            return Err("too many installed apps");
+        }
+        let sectors = total_len.div_ceil(512);
+        let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
+
+        let chunk_bytes = (WINDOW_SECTORS as usize) * 512;
+        let mut buf = alloc::vec![0u8; chunk_bytes];
+        let mut written: u32 = 0;
+        let mut sha = super::bundle::Sha256::new();
+        let mut crc = !0u32;
+        let mut meta_prefix = Vec::new();
+        let mut meta_end: Option<usize> = None;
+
+        while written < total_len {
+            let want = ((total_len - written) as usize).min(chunk_bytes);
+            let mut got = 0usize;
+            while got < want {
+                let n = next_chunk(&mut buf[got..want])?;
+                if n == 0 {
+                    return Err("bundle stream truncated");
+                }
+                got += n;
+            }
+            let slice = &buf[..got];
+            if meta_end.is_none() {
+                let hdr = super::bundle::parse_header(slice)?;
+                if hdr.total_size != total_len {
+                    return Err("bundle length mismatch");
+                }
+                meta_end = Some(hdr.metadata_end().ok_or("bundle metadata overflow")? as usize);
+            }
+            if let Some(end) = meta_end {
+                if meta_prefix.len() < end {
+                    let take = (end - meta_prefix.len()).min(slice.len());
+                    meta_prefix.extend_from_slice(&slice[..take]);
+                }
+            }
+            sha.update(slice);
+            for &b in slice {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                }
+            }
+            let sec = first + (written / 512);
+            if !m.write(sec, slice) {
+                return Err("write failed");
+            }
+            written += got as u32;
+        }
+        if !m.flush() {
+            return Err("write failed");
+        }
+        let meta = super::bundle::parse_metadata(&meta_prefix)?;
+        let hash = sha.finish();
+        let crc = !crc;
+
+        let mut entries = self.entries.clone();
+        let title: String = title.chars().filter(|c| *c != '\t' && *c != '\n').take(23).collect();
+        let entry = Entry {
+            name: String::from(name),
+            title,
+            first,
+            len: total_len,
+            crc,
+            time,
+            hash,
+            package: false,
+            bundle: true,
+            entrypoint: meta.entrypoint.clone(),
+            manifest: meta.manifest.clone(),
+        };
+        if let Some(index) = existing {
+            entries[index] = entry;
+        } else {
+            entries.push(entry);
+        }
+        if !self.commit(m, entries) {
+            return Err("directory write failed");
+        }
+        let _ = fs.unlink(&alloc::format!("/apps/{}", name), false);
+        fs.mount_bundle(name, first, &meta.entrypoint, &mount_list(&meta));
+        self.titles(fs, None);
+        Ok(total_len as usize)
+    }
+
+    /// Incremental streaming install of a VBDL1 bundle (e.g. 64 KiB blocks from
+    /// USB `bundle-push`). Call with `offset == 0` for the first chunk, sequential
+    /// 512-byte-aligned offsets for subsequent chunks, and `data.is_empty()` with
+    /// `offset == total_len` to verify, seal, commit, and mount. Returns `Ok(true)`
+    /// on final commit, `Ok(false)` on intermediate chunks.
+    pub fn push_bundle_chunk(
+        &mut self,
+        fs: &mut Fs,
+        m: &mut dyn Medium,
+        name: &str,
+        title: &str,
+        offset: u32,
+        data: &[u8],
+        time: u32,
+    ) -> Result<bool, &'static str> {
+        if self.sectors == 0 {
+            return Err("no app storage");
+        }
+        if !valid_name(name) || name.len() > NEW_NAME {
+            return Err("bad name");
+        }
+        if data.is_empty() {
+            let u = self.upload.take().ok_or("no active bundle upload")?;
+            if u.name != name || u.written != u.total_len || offset != u.total_len {
+                return Err("bundle length mismatch");
+            }
+            if !m.flush() {
+                return Err("write failed");
+            }
+            let meta = super::bundle::parse_metadata(&u.meta_prefix)?;
+            let hash = u.sha.finish();
+            let crc = !u.crc;
+            let mut entries = self.entries.clone();
+            let entry = Entry {
+                name: u.name.clone(),
+                title: u.title,
+                first: u.first,
+                len: u.total_len,
+                crc,
+                time,
+                hash,
+                package: false,
+                bundle: true,
+                entrypoint: meta.entrypoint.clone(),
+                manifest: meta.manifest.clone(),
+            };
+            if let Some(index) = entries.iter().position(|e| e.name == u.name) {
+                entries[index] = entry;
+            } else {
+                entries.push(entry);
+            }
+            if !self.commit(m, entries) {
+                return Err("directory write failed");
+            }
+            let _ = fs.unlink(&alloc::format!("/apps/{}", u.name), false);
+            fs.mount_bundle(&u.name, u.first, &meta.entrypoint, &mount_list(&meta));
+            self.titles(fs, None);
+            return Ok(true);
+        }
+        if offset == 0 {
+            self.upload = None;
+            let hdr = super::bundle::parse_header(data)?;
+            let existing = self.entries.iter().position(|e| e.name == name);
+            if existing.is_none() && self.entries.len() >= ENTRIES {
+                return Err("too many installed apps");
+            }
+            let sectors = hdr.total_size.div_ceil(512);
+            let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
+            let meta_end = hdr.metadata_end().ok_or("bundle metadata overflow")? as usize;
+            let clean_title: String = title.chars().filter(|c| *c != '\t' && *c != '\n').take(23).collect();
+            self.upload = Some(BundleUpload {
+                name: String::from(name),
+                title: clean_title,
+                first,
+                total_len: hdr.total_size,
+                written: 0,
+                meta_end,
+                meta_prefix: Vec::new(),
+                sha: super::bundle::Sha256::new(),
+                crc: !0u32,
+            });
+        }
+        let u = self.upload.as_mut().ok_or("no active bundle upload")?;
+        if u.name != name || u.written != offset || offset % 512 != 0 {
+            self.upload = None;
+            return Err("bundle chunk out of order");
+        }
+        if offset.saturating_add(data.len() as u32) > u.total_len {
+            self.upload = None;
+            return Err("bundle chunk past end");
+        }
+        if !m.write(u.first + offset / 512, data) {
+            self.upload = None;
+            return Err("write failed");
+        }
+        if u.meta_prefix.len() < u.meta_end {
+            let take = (u.meta_end - u.meta_prefix.len()).min(data.len());
+            u.meta_prefix.extend_from_slice(&data[..take]);
+        }
+        u.sha.update(data);
+        for &b in data {
+            u.crc ^= u32::from(b);
+            for _ in 0..8 {
+                u.crc = if u.crc & 1 != 0 { (u.crc >> 1) ^ 0xedb8_8320 } else { u.crc >> 1 };
+            }
+        }
+        u.written += data.len() as u32;
+        Ok(false)
+    }
+
     /// Forget an installed program and remove it from /apps.
     pub fn remove(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str) -> Result<(), &'static str> {
-        if !self.entries.iter().any(|e| e.name == name) {
+        let Some(pos) = self.entries.iter().position(|e| e.name == name) else {
             return Err("not installed");
-        }
+        };
+        let was_bundle = self.entries[pos].bundle;
         let keep: Vec<Entry> = self.entries.iter().filter(|e| e.name != name).cloned().collect();
         if !self.commit(m, keep) {
             return Err("directory write failed");
         }
-        // A removed package's files stay until the next restart.
-        let _ = fs.unlink(&alloc::format!("/apps/{}", name), false);
+        if was_bundle {
+            fs.unmount_bundle(name);
+        } else {
+            // A removed package's files stay until the next restart.
+            let _ = fs.unlink(&alloc::format!("/apps/{}", name), false);
+        }
         self.titles(fs, Some(name));
         Ok(())
     }
@@ -525,6 +864,74 @@ impl Store {
         s.push_str(&alloc::format!(".free\t{}\t\n", u64::from(free) * 512));
         s
     }
+}
+
+fn mount_list(meta: &super::bundle::BundleMeta) -> Vec<(&str, u32, u32, u32)> {
+    meta.files.iter().map(|f| (f.path.as_str(), f.offset, f.len, f.mode)).collect()
+}
+
+/// Hash `len` bytes starting at `first` sector in 64 KiB streaming chunks.
+fn hash_extent(m: &mut dyn Medium, first: u32, len: u32) -> Option<([u8; 32], u32)> {
+    let mut sha = super::bundle::Sha256::new();
+    let mut crc = !0u32;
+    let mut done: u32 = 0;
+    let mut buf = Vec::new();
+    while done < len {
+        let rem = len - done;
+        let secs = rem.div_ceil(512).min(WINDOW_SECTORS);
+        buf.clear();
+        if !m.read(first + done / 512, secs, &mut buf) {
+            return None;
+        }
+        let take = (rem as usize).min(buf.len());
+        let slice = &buf[..take];
+        sha.update(slice);
+        for &b in slice {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        done += take as u32;
+    }
+    Some((sha.finish(), !crc))
+}
+
+/// Demand-read up to `len` bytes from a mounted VBDL1 bundle file at `offset`.
+pub fn read_bundle_slice(
+    m: &mut dyn Medium,
+    backing: &super::fs::BundleBacking,
+    offset: u64,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let file_len = u64::from(backing.len);
+    if offset >= file_len || len == 0 {
+        return Some(Vec::new());
+    }
+    let want = (file_len - offset).min(len as u64) as usize;
+    let abs_start = u64::from(backing.offset) + offset;
+    let first_sec = backing.first_sector + (abs_start / 512) as u32;
+    let skip = (abs_start % 512) as usize;
+    let total_read = skip + want;
+    let total_secs = total_read.div_ceil(512) as u32;
+    let mut out = Vec::with_capacity(want);
+    let mut sec_done = 0u32;
+    let mut skip_rem = skip;
+    let mut chunk = Vec::new();
+    while sec_done < total_secs && out.len() < want {
+        let n = (total_secs - sec_done).min(WINDOW_SECTORS);
+        chunk.clear();
+        if !m.read(first_sec + sec_done, n, &mut chunk) {
+            return None;
+        }
+        let start = skip_rem.min(chunk.len());
+        skip_rem = skip_rem.saturating_sub(chunk.len());
+        let need = want - out.len();
+        let take = (chunk.len() - start).min(need);
+        out.extend_from_slice(&chunk[start..start + take]);
+        sec_done += n;
+    }
+    Some(out)
 }
 
 pub fn is_compressed(data: &[u8]) -> bool {

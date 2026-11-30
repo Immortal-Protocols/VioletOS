@@ -55,10 +55,10 @@ pub mod sys {
     }
     /// The Open Runtime's priority, which the bridge serves it at (supervisor.c OPEN_EVENT_PRIORITY).
     const SERVING: u32 = 150;
-    /// Below Storage and Runtime's lanes (100), which carry out the request
-    /// this thread waits for: a thread spinning at 150 would keep them off
-    /// the core they share with it.
-    const WAITING: u32 = 99;
+    /// Same priority as Storage and Runtime's lanes (100), so round-robin
+    /// lets Storage run without starving this thread behind polling services
+    /// (such as USB Diagnostics at 100).
+    const WAITING: u32 = 100;
     /// While Runtime's Storage lane works on a request this thread waits for.
     pub fn pause() {
         unsafe {

@@ -48,6 +48,8 @@ pub enum Kind {
     /// entries (EPOLLET), the readiness last reported, so only changes wake.
     Epoll { interest: Vec<(i32, u32, u64)>, reported: Vec<(i32, u32)> },
     EventFd { count: u64 },
+    /// Anonymous memory-backed file (`memfd_create`) with Linux seal flags.
+    MemFd { data: Rc<RefCell<Vec<u8>>>, seals: Rc<RefCell<u32>> },
     Pipe { buffer: Rc<RefCell<VecDeque<u8>>>, write: bool, peer_open: Rc<RefCell<u32>> },
     /// A TCP socket: its slot once connect (or a network listen) was called,
     /// the peer, the address it is bound to, whether it is AF_INET6, and, for
@@ -61,16 +63,21 @@ pub enum Kind {
     Udp { peer: Option<(u32, u16)>, replies: VecDeque<((u32, u16), Vec<u8>)>, slot: Option<usize>, allowed: Vec<(u32, u16)>, local: (u32, u16), v6: bool },
 }
 
+/// Ancillary FD queue for AF_UNIX `SCM_RIGHTS` passing (`tx`, `rx`).
+pub type FdQueue = Rc<RefCell<VecDeque<Vec<Rc<RefCell<OpenFile>>>>>>;
+
 pub struct OpenFile {
     pub kind: Kind,
     pub offset: u64,
     pub flags: u32,
     /// SO_RCVTIMEO in nanoseconds; 0 waits forever.
     pub recv_timeout: u64,
+    /// `(tx, rx)` ancillary FD queues for AF_UNIX stream socketpairs.
+    pub unix_fds: Option<(FdQueue, FdQueue)>,
 }
 impl OpenFile {
     pub fn new(kind: Kind, flags: u32) -> Self {
-        Self { kind, offset: 0, flags, recv_timeout: 0 }
+        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None }
     }
 }
 impl Drop for OpenFile {
@@ -1024,6 +1031,12 @@ impl Runtime {
                 let who = self.who(i, path);
                 let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
+            }
+            Kind::MemFd { data, .. } => {
+                let d = data.borrow();
+                let start = usize::try_from(offset).unwrap_or(usize::MAX).min(d.len());
+                let end = start.saturating_add(len.min(RW_SLICE) as usize).min(d.len());
+                d[start..end].to_vec()
             }
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),

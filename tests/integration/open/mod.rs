@@ -76,6 +76,8 @@ shipped! {
     // `Medium` (scenarios/integrity.rs gives it the shipped Storage). The
     // World below keeps its own stand-in `Store` for the policy's tests.
     appstore = "../../../runtime/open/appstore.rs";
+    bundle = "../../../runtime/open/bundle.rs";
+    cmsg = "../../../runtime/open/cmsg.rs";
     // runtime/open/mod.rs includes it the same way: the AArch64 call translation.
     arch = "../../../runtime/arch/mod.rs";
 }

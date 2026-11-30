@@ -227,10 +227,10 @@ pub fn resize_file(content: &mut Vec<u8>, end: u64, shrink: bool) -> Result<(), 
     Ok(())
 }
 
-fn page_down(v: Va) -> Va {
+pub fn page_down(v: Va) -> Va {
     v & !(WINDOW - 1)
 }
-fn page_up(v: Va) -> Va {
+pub fn page_up(v: Va) -> Va {
     v.saturating_add(WINDOW - 1) & !(WINDOW - 1)
 }
 

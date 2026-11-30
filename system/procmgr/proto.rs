@@ -107,6 +107,11 @@ pub const SURFACE: u32 = 25;
 pub const MAP: u32 = 26;
 /// Slot `key`'s regions, break and layout into the window (`encode_regions`).
 pub const REGIONS: u32 = 27;
+/// Add a read+exec (never writable) code region for a verified immutable `.so`
+/// (from `/lib` or a sealed VBDL1 bundle): words [start, end].
+pub const ADD_CODE: u32 = 28;
+/// Write immutable `.so` code bytes into a `PROT_READ | PROT_EXEC` region.
+pub const POKE_CODE: u32 = 29;
 
 /// LOAD steps. HEAD: the first bytes of image `arg` (0 the program, 1 its
 /// loader) in the window, words [the file's length, the bytes sent].

@@ -39,7 +39,7 @@ pub use sha::wipe;
 /// static, which is initialised data in the package: 32 KiB put the AArch64
 /// handset's catalog over its 1.4375 MiB (package_format.HANDSET_LIMIT).
 const BATCH: usize = 8 * SECTOR;
-pub const DATA_BATCH: usize = 32 * SECTOR;
+pub const DATA_BATCH: usize = 8 * SECTOR;
 
 /// The device above sees plaintext sectors `0..sectors()`; the device below
 /// holds their ciphertext from sector `base` on. A sector's number above is

@@ -264,7 +264,7 @@ impl Runtime {
         let app = self.apps[i].as_mut()?;
         app.space.read_string(&mut self.k, &mut self.pool, va, 4096)
     }
-    fn file(&self, i: usize, fd: i32) -> Option<FileRef> {
+    pub(super) fn file(&self, i: usize, fd: i32) -> Option<FileRef> {
         self.apps[i].as_ref()?.fds.get(fd as usize)?.clone()
     }
     fn install(&mut self, i: usize, f: OpenFile, from: usize) -> i32 {
@@ -744,6 +744,7 @@ impl Runtime {
                     let f = f.borrow();
                     match &f.kind {
                         Kind::File { path } => self.fs.stat_as(&self.who(i, path), path).map_or(0, |s| s.size) as i64,
+                        Kind::MemFd { data, .. } => data.borrow().len() as i64,
                         Kind::Dir { .. } => 0,
                         _ => return Done(ESPIPE),
                     }
@@ -898,7 +899,18 @@ impl Runtime {
                 let path = if n == 93 || n == 194 {
                     let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                     let f = f.borrow();
-                    match &f.kind { Kind::File { path } => path.clone(), _ => return Done(EINVAL) }
+                    match &f.kind {
+                        Kind::File { path } => path.clone(),
+                        Kind::MemFd { data, seals } => {
+                            let s = *seals.borrow();
+                            let cur = data.borrow().len() as u64;
+                            if (s & 8 != 0) || (len < cur && s & 2 != 0) || (len > cur && s & 4 != 0) {
+                                return Done(EPERM);
+                            }
+                            return Done(super::vma::resize_file(&mut data.borrow_mut(), len, true).err().unwrap_or(0));
+                        }
+                        _ => return Done(EINVAL),
+                    }
                 } else {
                     match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) }
                 };
@@ -1022,7 +1034,48 @@ impl Runtime {
                 b[4..].copy_from_slice(&w.to_le_bytes());
                 Done(if self.wr(i, v[0], &b) { 0 } else { EFAULT })
             }
-            350 | 355 | 360 | 385 => Done(ENOSYS),
+            350 | 355 | 360 => Done(ENOSYS),
+            // seccomp(op, flags, args): VioletOS enforces isolation at the seL4/policy boundary.
+            383 => match a[0] {
+                0 | 1 | 2 => Done(0), // SET_MODE_STRICT, SET_MODE_FILTER, GET_ACTION_AVAIL
+                _ => Done(EINVAL),
+            },
+            // landlock_create_ruleset / landlock_add_rule / landlock_restrict_self.
+            444 => {
+                if a[2] == 1 && v[0] == 0 && a[1] == 0 {
+                    return Done(1); // LANDLOCK_CREATE_RULESET_VERSION -> ABI 1
+                }
+                let fd = self.install(i, OpenFile::new(Kind::Null, 0), 0);
+                if fd >= 0 {
+                    self.set_cloexec(i, fd, true);
+                }
+                Done(fd)
+            }
+            445 | 446 => {
+                if self.file(i, a[0] as i32).is_none() {
+                    return Done(EBADF);
+                }
+                Done(0)
+            }
+            // memfd_create(name, flags): anonymous memory-backed file with seal support.
+            385 => {
+                let flags = a[1];
+                // MFD_CLOEXEC (1) | MFD_ALLOW_SEALING (2) | MFD_NOEXEC_SEAL (8) | MFD_EXEC (16)
+                if flags & !0x1b != 0 {
+                    return Done(EINVAL);
+                }
+                let seals = if flags & 2 != 0 { 0u32 } else { 1u32 }; // F_SEAL_SEAL when sealing not requested
+                let mut f = OpenFile::new(
+                    Kind::MemFd { data: Rc::new(RefCell::new(Vec::new())), seals: Rc::new(RefCell::new(seals)) },
+                    2, // O_RDWR
+                );
+                let _ = &mut f;
+                let fd = self.install(i, f, 0);
+                if fd >= 0 && flags & 1 != 0 {
+                    self.set_cloexec(i, fd, true);
+                }
+                Done(fd)
+            }
             // ---- sockets: TCP through Radio, DNS answered here (sockets.rs) ----
             // The net capability (policy.rs) is checked where a socket is made; local ones need none.
             // While the user is asked (trusted_ui.rs), socket() waits for the answer and runs again.
@@ -1279,6 +1332,29 @@ impl Runtime {
             "/dev/null" => Kind::Null,
             "/dev/urandom" | "/dev/random" => Kind::Random,
             "/dev/tty" | "/dev/stdout" | "/dev/stderr" | "/dev/console" => Kind::Log,
+            "/proc/self/fd" => {
+                let entries: Vec<(String, bool)> = self.apps[i]
+                    .as_ref()
+                    .unwrap()
+                    .fds
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, slot)| slot.as_ref().map(|_| (alloc::format!("{}", k), false)))
+                    .collect();
+                Kind::Dir { path, entries, pos: 0 }
+            }
+            "/proc/self/task" => {
+                let app = self.apps[i].as_ref().unwrap();
+                let mut entries: Vec<(String, bool)> = app
+                    .threads
+                    .iter()
+                    .map(|t| (alloc::format!("{}", t.tid), true))
+                    .collect();
+                if entries.is_empty() {
+                    entries.push((alloc::format!("{}", app.pid), true));
+                }
+                Kind::Dir { path, entries, pos: 0 }
+            }
             _ => {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
                 match self.fs.stat_as(&self.who(i, &path), &path) {
@@ -1438,6 +1514,32 @@ impl Runtime {
                 }
                 len as i32
             }
+            Kind::MemFd { data: mem, seals } => {
+                let s = *seals.borrow();
+                if s & 8 != 0 {
+                    return EPERM;
+                }
+                let mem = mem.clone();
+                let cur_off = f.offset;
+                let end = {
+                    let mut d = mem.borrow_mut();
+                    let start = if flags & O_APPEND != 0 { d.len() as u64 } else { at.unwrap_or(cur_off) };
+                    let end = start.saturating_add(data.len() as u64);
+                    if end > d.len() as u64 && s & 4 != 0 {
+                        return EPERM;
+                    }
+                    if let Err(e) = super::vma::resize_file(&mut d, end, false) {
+                        return e;
+                    }
+                    let pos = start as usize;
+                    d[pos..pos + data.len()].copy_from_slice(&data);
+                    end
+                };
+                if at.is_none() {
+                    f.offset = end;
+                }
+                len as i32
+            }
             Kind::EventFd { count } => {
                 if data.len() < 8 {
                     return EINVAL;
@@ -1470,10 +1572,29 @@ impl Runtime {
                 Done(0)
             }
             5 | 6 | 7 | 12 | 13 | 14 | 36 | 37 | 38 => Done(0),
+            // F_ADD_SEALS (1033), F_GET_SEALS (1034) on memfd_create descriptors.
+            1033 => match &f.borrow().kind {
+                Kind::MemFd { seals, .. } => {
+                    if arg & !0x1f != 0 {
+                        return Done(EINVAL);
+                    }
+                    let mut s = seals.borrow_mut();
+                    if *s & 1 != 0 {
+                        return Done(EPERM);
+                    }
+                    *s |= arg;
+                    Done(0)
+                }
+                _ => Done(EINVAL),
+            },
+            1034 => match &f.borrow().kind {
+                Kind::MemFd { seals, .. } => Done(*seals.borrow() as i32),
+                _ => Done(EINVAL),
+            },
             _ => Done(EINVAL),
         }
     }
-    fn install_ref(&mut self, i: usize, f: FileRef, from: usize) -> i32 {
+    pub(super) fn install_ref(&mut self, i: usize, f: FileRef, from: usize) -> i32 {
         let app = self.apps[i].as_mut().unwrap();
         while app.fds.len() <= from {
             app.fds.push(None);
@@ -1564,6 +1685,13 @@ impl Runtime {
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         let screen = flags & MAP_ANONYMOUS == 0
             && self.file(i, fd).map_or(false, |f| matches!(f.borrow().kind, Kind::Screen));
+        let ro_exec_file = flags & MAP_ANONYMOUS == 0
+            && (prot & 7) == 5 // PROT_READ | PROT_EXEC, never PROT_WRITE
+            && self.file(i, fd).is_some_and(|f| {
+                let f = f.borrow();
+                super::shield::fd_reads(f.flags)
+                    && matches!(&f.kind, Kind::File { path } if self.fs.local().is_immutable_code(path))
+            });
         let app = self.apps[i].as_mut().unwrap();
         // A hint is taken above the low addresses (above 4 GiB for a 64-bit app,
         // whose regions are all there) and below the mmap area's top.
@@ -1587,9 +1715,10 @@ impl Runtime {
                 None => return Done(ENOMEM),
             }
         };
-        // The W^X policy (vma.rs): mmap never gives executable memory, puts
-        // nothing in a 64 KiB page that holds code, and leaves the trampoline page alone.
-        if app.space.refuses(start, start + len, prot & 7) {
+        // The W^X policy (vma.rs): mmap never gives writable+executable memory,
+        // and only allows read+exec for verified immutable `/lib` or sealed
+        // VBDL1 bundle files (via procmgr ADD_CODE).
+        if !ro_exec_file && app.space.refuses(start, start + len, prot & 7) {
             return Done(EACCES);
         }
         // No more regions than an app may have (vma.rs MAX_REGIONS).
@@ -1599,7 +1728,13 @@ impl Runtime {
         if fixed {
             app.space.remove(&mut self.k, &mut self.pool, start, start + len);
         }
-        app.space.add(start, start + len, prot & 7);
+        if ro_exec_file {
+            if let Err(e) = app.space.add_code(start, start + len) {
+                return Done(e);
+            }
+        } else {
+            app.space.add(start, start + len, prot & 7);
+        }
         if screen {
             let mapped = if start & 0xffff != 0 || offset as usize % sys::PAGE != 0 { Err(EINVAL) } else { self.map_surface(i, start, len, offset) };
             if let Err(e) = mapped {
@@ -1611,25 +1746,48 @@ impl Runtime {
         }
         if flags & MAP_ANONYMOUS == 0 {
             let Some(f) = self.file(i, fd) else { return Done(EBADF) };
-            let path = match &f.borrow().kind {
-                Kind::File { path } => path.clone(),
+            let data = match &f.borrow().kind {
+                Kind::File { path } => {
+                    // A mapping reads the file: not through a write-only descriptor (as on Linux).
+                    if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
+                    let path = path.clone();
+                    let who = self.who(i, &path);
+                    self.fs.read_at_as(&who, &path, offset as u64, usize::try_from(len).unwrap_or(usize::MAX))
+                }
+                Kind::MemFd { data, seals } => {
+                    if prot & 2 != 0 && *seals.borrow() & 8 != 0 {
+                        return Done(EPERM);
+                    }
+                    let d = data.borrow();
+                    let start = (offset as usize).min(d.len());
+                    let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX)).min(d.len());
+                    Some(d[start..end].to_vec())
+                }
                 _ => return Done(ENODEV),
             };
-            // A mapping reads the file: not through a write-only descriptor (as on Linux).
-            if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
             let _ = MAP_SHARED; // Shared file mappings are not written back.
-            let who = self.who(i, &path);
-            let data = self.fs.read_at_as(&who, &path, offset as u64, usize::try_from(len).unwrap_or(usize::MAX));
             if let Some(data) = data {
                 let app = self.apps[i].as_mut().unwrap();
                 // The runtime writes the file in, even if the mapping is read-only.
-                let mut ok = app.space.poke(&mut self.k, &mut self.pool, start, &data);
+                let mut ok = if ro_exec_file {
+                    app.space.poke_code(&mut self.k, &mut self.pool, start, &data)
+                } else {
+                    app.space.poke(&mut self.k, &mut self.pool, start, &data)
+                };
                 // Out of pages: close a background app and try again.
                 while !ok && self.foreground == Some(i) && self.pool.available() == 0 && self.reclaim(None) {
-                    ok = self.apps[i].as_mut().unwrap().space.poke(&mut self.k, &mut self.pool, start, &data);
+                    let app = self.apps[i].as_mut().unwrap();
+                    ok = if ro_exec_file {
+                        app.space.poke_code(&mut self.k, &mut self.pool, start, &data)
+                    } else {
+                        app.space.poke(&mut self.k, &mut self.pool, start, &data)
+                    };
                 }
                 if !ok {
                     return Done(ENOMEM);
+                }
+                if ro_exec_file {
+                    self.apps[i].as_mut().unwrap().space.sync_code(start, start + len);
                 }
             }
         }
@@ -1664,6 +1822,7 @@ impl Runtime {
         let Some(f) = self.file(i, fd) else { return EBADF };
         let st = match &f.borrow().kind {
             Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
+            Kind::MemFd { data, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: data.borrow().len() as u64, mtime: 0, inode: fd as u64 + 1 }),
             _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1 }),
         };
         match st {
@@ -1924,7 +2083,7 @@ impl Runtime {
         let Some(Some(f)) = app.fds.get(fd as usize) else { return false };
         app.sig.cloexec.iter().any(|(n, w)| *n == fd as u32 && core::ptr::eq(w.as_ptr(), Rc::as_ptr(f)))
     }
-    fn set_cloexec(&mut self, i: usize, fd: i32, on: bool) {
+    pub(super) fn set_cloexec(&mut self, i: usize, fd: i32, on: bool) {
         let Some(app) = self.apps[i].as_mut() else { return };
         app.sig.cloexec.retain(|(n, w)| *n != fd as u32 && w.strong_count() > 0);
         if let (true, Some(Some(f))) = (on, app.fds.get(fd as usize)) {
@@ -3404,9 +3563,19 @@ impl Runtime {
             Some(st) if st.mode & S_IFMT == S_IFDIR => return Done(EACCES),
             _ => {}
         }
-        let Some(file) = self.fs.contents(&path) else { return Done(EACCES) };
+        let owned_first: Option<Vec<u8>> = if self.fs.contents(&path).is_some() {
+            None
+        } else if let Some(b) = self.fs.local().bundle_file(&path) {
+            super::appstore::read_bundle_slice(&mut super::data::AppWindow, b, 0, b.len as usize)
+        } else {
+            None
+        };
+        let file = match owned_first.as_deref() {
+            Some(bytes) => bytes,
+            None => match self.fs.contents(&path) { Some(f) => f, None => return Done(EACCES) },
+        };
         let digest = super::sentinel::sha256(file);
-        let new_hash = self.fs.from_layer(&path);
+        let new_hash = self.fs.from_layer(&path) || owned_first.is_some();
         let (mut program, mut args) = (path.clone(), argv);
         match signal::shebang(file) {
             None => {}
@@ -3448,8 +3617,20 @@ impl Runtime {
                 digest = self.fs.contents(&program).map_or(digest, super::sentinel::sha256);
             }
         }
-        let Some(image) = self.fs.contents(&program) else { return Done(ENOENT) };
-        let image: &'static [u8] = unsafe { core::slice::from_raw_parts(image.as_ptr(), image.len()) };
+        let owned_exec: Option<Vec<u8>> = if program == path && owned_first.is_some() {
+            owned_first
+        } else if self.fs.contents(&program).is_some() {
+            None
+        } else if let Some(b) = self.fs.local().bundle_file(&program) {
+            super::appstore::read_bundle_slice(&mut super::data::AppWindow, b, 0, b.len as usize)
+        } else {
+            None
+        };
+        let image_slice = match owned_exec.as_deref() {
+            Some(bytes) => bytes,
+            None => match self.fs.contents(&program) { Some(f) => f, None => return Done(ENOENT) },
+        };
+        let image: &'static [u8] = unsafe { core::slice::from_raw_parts(image_slice.as_ptr(), image_slice.len()) };
         let Ok(plan) = super::procmgr::elf::plan(image) else { return Done(ENOEXEC) };
         let ld = if plan.interp {
             match self.loader() { Some(l) => Some(l), None => return Done(ENOENT) }

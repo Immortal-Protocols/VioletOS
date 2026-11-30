@@ -30,9 +30,23 @@ pub struct Layer {
     pub remote_size: Option<u64>,
 }
 
+pub struct BundleBacking {
+    /// First 512-byte sector of the bundle inside the app store extent.
+    pub first_sector: u32,
+    /// Byte offset of this file from the start of the bundle (4 KiB aligned for non-empty files).
+    pub offset: u32,
+    /// Exact byte length of this file.
+    pub len: u32,
+    pub mode: u32,
+}
+
 pub struct Fs {
     image: BTreeMap<String, ImageEntry>,
     layer: BTreeMap<String, Layer>,
+    /// Demand-paged read-only files from installed VBDL1 app bundles (`/apps/<name>/...`).
+    bundles: BTreeMap<String, BundleBacking>,
+    /// Maps `/apps/<name>` to `/apps/<name>/<entrypoint>` for installed bundles.
+    bundle_entries: BTreeMap<String, String>,
     hidden: BTreeSet<String>,
     /// Paths under /data written, made, removed or renamed since the last save.
     pub changed: BTreeSet<String>,
@@ -118,13 +132,15 @@ impl Fs {
         let mut fs = Fs {
             image: BTreeMap::new(),
             layer: BTreeMap::new(),
+            bundles: BTreeMap::new(),
+            bundle_entries: BTreeMap::new(),
             hidden: BTreeSet::new(),
             changed: BTreeSet::new(),
             stored: BTreeMap::new(),
             moved: BTreeSet::new(),
             dirs: BTreeSet::new(),
         };
-        for d in ["/", "/apps", "/bin", "/lib", "/tmp", "/data", "/dev", "/dev/violet", "/proc", "/proc/self"] {
+        for d in ["/", "/apps", "/bin", "/lib", "/tmp", "/data", "/dev", "/dev/violet", "/proc", "/proc/self", "/proc/self/fd", "/proc/self/task"] {
             fs.dirs.insert(String::from(d));
         }
         fs.add_archive(image, |_| true);
@@ -206,6 +222,9 @@ impl Fs {
         }
         if let Some(e) = self.image.get(path) {
             return Some(Stat { mode: e.mode, size: e.data.len() as u64, mtime: e.mtime, inode: inode(path) });
+        }
+        if let Some(b) = self.bundles.get(path) {
+            return Some(Stat { mode: b.mode, size: u64::from(b.len), mtime: 0, inode: inode(path) });
         }
         if self.dirs.contains(path) {
             return Some(Stat { mode: S_IFDIR | 0o755, size: 4096, mtime: 0, inode: inode(path) });
@@ -331,6 +350,9 @@ impl Fs {
         for p in self.image.keys() {
             consider(p, false);
         }
+        for p in self.bundles.keys() {
+            consider(p, false);
+        }
         for (p, l) in self.layer.iter() {
             consider(p, l.mode & S_IFMT == S_IFDIR);
         }
@@ -369,5 +391,51 @@ impl Fs {
                 }
             }
         }
+    }
+    /// Mount a validated VBDL1 bundle read-only under `/apps/<name>/...`.
+    /// Each entry is `(relative_path, offset, len, mode)`.
+    pub fn mount_bundle(&mut self, name: &str, first_sector: u32, entrypoint: &str, files: &[(&str, u32, u32, u32)]) {
+        self.unmount_bundle(name);
+        let root = alloc::format!("/apps/{}", name);
+        self.hidden.remove(&root);
+        self.layer.remove(&root);
+        self.add_dir(&root);
+        for &(rel, offset, len, mode) in files {
+            let full = alloc::format!("{}/{}", root, rel);
+            self.add_dir(parent(&full));
+            self.hidden.remove(&full);
+            self.layer.remove(&full);
+            self.bundles.insert(full, BundleBacking { first_sector, offset, len, mode });
+        }
+        let ep = alloc::format!("{}/{}", root, entrypoint);
+        self.bundle_entries.insert(root, ep);
+    }
+    /// Unmount a previously mounted VBDL1 bundle under `/apps/<name>/...`.
+    pub fn unmount_bundle(&mut self, name: &str) {
+        let root = alloc::format!("/apps/{}", name);
+        let prefix = alloc::format!("{}/", root);
+        self.bundle_entries.remove(&root);
+        self.bundles.retain(|k, _| !k.starts_with(&prefix));
+        self.dirs.retain(|d| d != &root && !d.starts_with(&prefix));
+    }
+    /// True if `path` is backed by an immutable boot-image/package file or a
+    /// sealed VBDL1 bundle (never `/tmp`, `/data`, or a writable layer copy).
+    pub fn is_immutable_code(&self, path: &str) -> bool {
+        if self.hidden.contains(path) || self.layer.contains_key(path) {
+            return false;
+        }
+        self.image.contains_key(path) || self.bundles.contains_key(path)
+    }
+    /// If `path` is backed by a mounted VBDL1 bundle on Storage, return its sector/offset/len.
+    pub fn bundle_file(&self, path: &str) -> Option<&BundleBacking> {
+        if self.hidden.contains(path) || self.layer.contains_key(path) {
+            return None;
+        }
+        self.bundles.get(path)
+    }
+    /// If `path` is a mounted bundle root (`/apps/<name>`), return its entrypoint path
+    /// (`/apps/<name>/<entrypoint>`).
+    pub fn resolve_app_entry(&self, path: &str) -> Option<&str> {
+        self.bundle_entries.get(path).map(|s| s.as_str())
     }
 }

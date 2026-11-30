@@ -166,6 +166,7 @@ pub const CALLS: &[Call] = &[
     Call { name: "prlimit64", aarch64: 261, aarch32_name: "prlimit64", aarch32: 369, layout: Layout::Same },
     Call { name: "sendmmsg", aarch64: 269, aarch32_name: "sendmmsg", aarch32: 374, layout: Layout::Words },
     Call { name: "renameat2", aarch64: 276, aarch32_name: "renameat2", aarch32: 382, layout: Layout::Same },
+    Call { name: "seccomp", aarch64: 277, aarch32_name: "seccomp", aarch32: 383, layout: Layout::Same },
     Call { name: "getrandom", aarch64: 278, aarch32_name: "getrandom", aarch32: 384, layout: Layout::Same },
     Call { name: "memfd_create", aarch64: 279, aarch32_name: "memfd_create", aarch32: 385, layout: Layout::Same },
     Call { name: "execveat", aarch64: 281, aarch32_name: "execveat", aarch32: 387, layout: Layout::Words },
@@ -174,6 +175,9 @@ pub const CALLS: &[Call] = &[
     Call { name: "clone3", aarch64: 435, aarch32_name: "clone3", aarch32: 435, layout: Layout::Words },
     Call { name: "close_range", aarch64: 436, aarch32_name: "close_range", aarch32: 436, layout: Layout::Same },
     Call { name: "faccessat2", aarch64: 439, aarch32_name: "faccessat2", aarch32: 439, layout: Layout::Same },
+    Call { name: "landlock_create_ruleset", aarch64: 444, aarch32_name: "landlock_create_ruleset", aarch32: 444, layout: Layout::Same },
+    Call { name: "landlock_add_rule", aarch64: 445, aarch32_name: "landlock_add_rule", aarch32: 445, layout: Layout::Same },
+    Call { name: "landlock_restrict_self", aarch64: 446, aarch32_name: "landlock_restrict_self", aarch32: 446, layout: Layout::Same },
 ];
 
 /// The call an AArch64 program means by `number`, if the table has it.

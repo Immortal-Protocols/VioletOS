@@ -424,3 +424,25 @@ fn an_apps_fault_endpoint_cannot_receive_and_names_its_own_threads_only() {
     assert!(sender::forged(true, true).is_some());
     assert!(sender::forged(false, true).is_some());
 }
+
+#[test]
+fn add_code_maps_ro_exec_shared_library_and_enforces_wx() {
+    let _phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let base = a.free_range(0x1_0000).unwrap();
+    // ADD_CODE maps read+exec (never writable) and POKE_CODE writes the bytes.
+    assert!(a.add_code(base, base + 0x1_0000).is_ok());
+    let code = [0xd65f_03c0u32.to_le_bytes()].concat(); // AArch64 `ret`
+    assert!(a.poke_code(&mut k, &mut p, base, &code));
+    a.sync_code(base, base + 0x1_0000);
+    // Writable write to the RO+exec region is refused.
+    assert!(!a.write(&mut k, &mut p, base, &code));
+    // POKE_CODE into a writable region is refused.
+    let rw = a.free_range(0x1_0000).unwrap();
+    a.add(rw, rw + 0x1_0000, PROT_READ | PROT_WRITE);
+    assert!(!a.poke_code(&mut k, &mut p, rw, &code));
+    // Ordinary ADD with PROT_WRITE | PROT_EXEC is still refused.
+    let wx = a.free_range(0x1_0000).unwrap();
+    assert_ne!(ask(proto::ADD, 0, PROT_READ | PROT_WRITE | PROT_EXEC, &[wx, wx + 0x1_0000]).op, 0);
+}

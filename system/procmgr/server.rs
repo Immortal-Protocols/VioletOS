@@ -168,9 +168,10 @@ impl Server {
                 Ok(value(s.ok_or(EINVAL)?.fault(k, pool, w[0], access) as u32))
             }
             HOLDS => Ok(value(s.ok_or(EINVAL)?.holds(w[0]) as u32)),
-            READ | WRITE | POKE => self.copy(j, m.op, w, window).map(|()| none),
+            READ | WRITE | POKE | POKE_CODE => self.copy(j, m.op, w, window).map(|()| none),
             READ_STRING => self.read_string(j, w[0], w[1] as usize, window).map(|(n, ended)| Ans { value: n as u32, arg: ended as u32, word: 0 }),
             ADD => self.add(j, w[0], w[1], m.value).map(|()| none),
+            ADD_CODE => self.add_code(j, w[0], w[1]).map(|()| none),
             // Each app's regions are bounded (vma.rs MAX_REGIONS), so this
             // process's heap holds every app's at once: a split that would
             // pass the bound is ENOMEM, as Linux's vm.max_map_count.
@@ -306,6 +307,7 @@ impl Server {
         let done = match op {
             READ => vma::permits(&s.vmas, start, whole, 7) && s.read(k, pool, at, &mut window[..n]),
             WRITE => vma::permits(&s.vmas, start, whole, PROT_WRITE) && s.write(k, pool, at, &window[..n]),
+            POKE_CODE => s.poke_code(k, pool, at, &window[..n]),
             _ => !vma::near_code(&s.vmas, start, start + len) && s.poke(k, pool, at, &window[..n]),
         };
         if done { Ok(()) } else { Err(EFAULT) }
@@ -347,6 +349,32 @@ impl Server {
             return Err(-13); // EACCES
         }
         s.add(start, end, prot & 7);
+        Ok(())
+    }
+
+    /// Add a read+exec (never writable) code region for a verified immutable
+    /// shared library (`.so` from `/lib` or a sealed VBDL1 bundle).
+    fn add_code(&mut self, j: usize, start: Va, end: Va) -> Result<(), i32> {
+        let loaded = !self.loadable[j];
+        let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
+        if !loaded || start >= end || end > s.layout.user_top || start & 0xfff != 0 || end & 0xfff != 0 {
+            return Err(EINVAL);
+        }
+        if s.pinned(start, end) || s.overlaps(start, end) {
+            return Err(-13); // EACCES
+        }
+        // Keep the 64 KiB page-granularity W^X invariant: never share a page
+        // window with writable or non-exec mappings.
+        let win_lo = vma::page_down(start);
+        let win_hi = vma::page_up(end);
+        let around = vma::union(&s.vmas, win_lo, start) | vma::union(&s.vmas, end, win_hi);
+        if around & PROT_WRITE != 0 || (around != 0 && around & PROT_EXEC == 0) {
+            return Err(-13);
+        }
+        if !vma::room(&s.vmas, start, end, 1) {
+            return Err(ENOMEM);
+        }
+        s.add(start, end, PROT_READ | PROT_EXEC);
         Ok(())
     }
 

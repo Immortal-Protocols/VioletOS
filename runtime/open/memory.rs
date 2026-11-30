@@ -329,6 +329,16 @@ impl Space {
     pub fn poke<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, data: &[u8]) -> bool {
         self.copy(POKE, va, data.len(), |w, off| w.copy_from_slice(&data[off..off + w.len()]))
     }
+    /// Write immutable shared-library code into a `PROT_READ | PROT_EXEC` region.
+    pub fn poke_code<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, data: &[u8]) -> bool {
+        self.copy(POKE_CODE, va, data.len(), |w, off| w.copy_from_slice(&data[off..off + w.len()]))
+    }
+    /// Add a read+exec (never writable) code region for a verified immutable `.so`.
+    pub fn add_code(&mut self, start: Va, end: Va) -> Result<(), i32> {
+        status(&call(request(ADD_CODE, self.index, 0, 0, &[start, end])))?;
+        vma::insert(&mut self.vmas, start, end, vma::PROT_READ | vma::PROT_EXEC);
+        Ok(())
+    }
     pub fn read_u32<K, P>(&mut self, k: &mut K, p: &mut P, va: Va) -> Option<u32> {
         let mut b = [0u8; 4];
         self.read(k, p, va, &mut b).then(|| u32::from_le_bytes(b))
