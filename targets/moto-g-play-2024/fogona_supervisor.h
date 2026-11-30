@@ -131,13 +131,14 @@ struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
 static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
 static volatile unsigned fg_wire_stage, fg_tk_ticks, fg_started_mask;
 #ifdef FOGONA_WLAN_LOADER
-static volatile const struct FgWlanHandoff *fg_wlan_status;
+static volatile struct FgWlanHandoff *fg_wlan_status;
 #endif
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
 static volatile unsigned *fg_trial_watchdog;
 static unsigned long long fg_trial_pet;
 #endif
-static seL4_CPtr fg_usb_thread;
+static seL4_CPtr fg_usb_thread, fg_usb_notify;
+static volatile unsigned fg_usb_polls;
 static char fg_usb_stack[4096] __attribute__((aligned(16)));
 static unsigned long fg_pa_evt, fg_pa_ep0;
 static volatile unsigned *fg_evt_buf;
@@ -243,6 +244,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
+  p = fg_append_kv(dst, p, cap, "usb_polls    ", fg_usb_polls);
   p = fg_append_kv(dst, p, cap, "started_mask ", fg_started_mask);
   p = fg_append_kv(dst, p, cap, "generation   ", generation);
   p = fg_append_kv(dst, p, cap, "source       ", source);
@@ -260,6 +262,11 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   p = fg_append_kv(dst, p, cap, "open_fault3  ", open_fault[3]);
 #ifdef FOGONA_WLAN_LOADER
   if (fg_wlan_status) {
+    p = fg_append_kv(dst, p, cap, "radio_enter  ", fg_wlan_status->poll_enter);
+    p = fg_append_kv(dst, p, cap, "radio_exit   ", fg_wlan_status->poll_exit);
+    p = fg_append_kv(dst, p, cap, "modem_seen   ", fg_wlan_status->modem_sampled);
+    p = fg_append_kv(dst, p, cap, "modem_state  ", fg_wlan_status->modem_state);
+    p = fg_append_kv(dst, p, cap, "modem_changes ", fg_wlan_status->modem_changes);
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
     p = fg_append_kv(dst, p, cap, "wifi_stage   ", fg_wlan_status->stage);
     p = fg_append_kv(dst, p, cap, "wifi_detail  ", fg_wlan_status->detail);
@@ -498,8 +505,7 @@ static volatile unsigned long long fg_boot_start;
 
 void fogona_usb_tick(void) {
   fg_tk_ticks++;
-  if (!fg_usb_ready) return;
-  fg_dwc3_poll();
+  if (fg_usb_notify) tk_signal(fg_usb_notify);
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
   if (fg_boot_start) {
     unsigned long long hz = vm_counter_frequency();
@@ -510,7 +516,7 @@ void fogona_usb_tick(void) {
       fg_trial_pet = now;
     }
     if (now - fg_boot_start > (unsigned long long)VIOLET_FOGONA_TIMEOUT_SEC * hz) {
-      fg_do_reset(1);
+      seL4_DebugPutChar(0x04);
     }
   }
 #endif
@@ -518,8 +524,10 @@ void fogona_usb_tick(void) {
 
 static void fg_usb_main(void) {
   for (;;) {
-    fogona_usb_tick();
-    seL4_Yield();
+    if (tk_ready) tk_wait(fg_usb_notify);
+    fg_dwc3_poll();
+    ++fg_usb_polls;
+    if (!tk_ready) seL4_Yield();
   }
 }
 
@@ -530,7 +538,7 @@ void fogona_on_stop(void) {
   if (!hz) hz = 19200000ull;
   /* Keep USB alive for 20s so host diagnostics can inspect check_failed/stop_caller, then auto-reset. */
   for (;;) {
-    fg_dwc3_poll();
+    if (!fg_usb_thread) fg_dwc3_poll();
     if (vm_counter() - start > 20ull * hz) {
       if (fg_usb_ready) fg_do_reset(1);
       else seL4_DebugPutChar(0x04);
@@ -676,10 +684,10 @@ static void fogona_wire_devices(void) {
   fg_radio_window(FG_WLAN_HANDOFF, PAGE, seL4_AllRights);
   seL4_CPtr handoff_copy = next_slot++;
   check(seL4_CNode_Copy(seL4_CapInitThreadCNode, handoff_copy, SEL4_DEPTH,
-                        seL4_CapInitThreadCNode, WINDOW_FIRST, SEL4_DEPTH, seL4_CanRead));
-  check(seL4_ARM_Page_Map(handoff_copy, bootstrap.pd, 0x0e050000u, seL4_CanRead,
+                        seL4_CapInitThreadCNode, WINDOW_FIRST, SEL4_DEPTH, seL4_AllRights));
+  check(seL4_ARM_Page_Map(handoff_copy, bootstrap.pd, 0x0e050000u, seL4_AllRights,
                           seL4_ARM_ExecuteNever));
-  fg_wlan_status = (const void *)0x0e050000u;
+  fg_wlan_status = (void *)0x0e050000u;
   fg_radio_window(FG_WLAN_EFS, FG_WLAN_EFS_BYTES, seL4_AllRights);
   fg_radio_window(FG_WLAN_FIRMWARE, FG_WLAN_FW_BYTES, seL4_CanRead);
 #endif
@@ -826,7 +834,35 @@ static void fogona_display_map(void) {
   fg_bar(6, 0xff38df82u);
 }
 
+#ifdef FOGONA_WLAN_LOADER
+static void fogona_start_modem(void) {
+  static bool attempted;
+  if (attempted || fg_wlan_status->ready != FG_WLAN_PREPARED) return;
+  attempted = true;
+  seL4_ARM_SMCContext args = {.x0 = 0x42000205u, .x1 = 1, .x2 = 4};
+  seL4_ARM_SMCContext reply = {0};
+  seL4_Error err;
+  for (unsigned attempt = 0; attempt < 32; ++attempt) {
+    err = seL4_ARM_SMC_Call(seL4_CapSMC, &args, &reply);
+    if (err || reply.x0 != 1) break;
+    args.x0 = 1;
+    args.x6 = reply.x6;
+  }
+  fg_wlan_status->detail = err ? (unsigned)err : (unsigned)reply.x0;
+  fg_wlan_status->ready = !err && !reply.x0 && !reply.x1 ? FG_WLAN_READY : 0;
+}
+#endif
+
 static void fogona_usb_start(void) {
+  fg_usb_notify = tk_make(seL4_NotificationObject);
+  fg_usb_thread = tk_make(seL4_TCBObject);
+  if (!fg_usb_thread || !fg_usb_notify) stop();
+  check(seL4_TCB_Configure(fg_usb_thread, 0, seL4_CapInitThreadCNode, 0,
+                           seL4_CapInitThreadVSpace, 0, 0, 0));
+  check(seL4_TCB_SetPriority(fg_usb_thread, seL4_CapInitThreadTCB, TK_GUARD_PRIORITY));
+  seL4_UserContext regs = {.pc = (seL4_Word)fg_usb_main,
+                           .sp = (seL4_Word)(fg_usb_stack + sizeof(fg_usb_stack))};
+  check(seL4_TCB_WriteRegisters(fg_usb_thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs));
   fg_boot_start = vm_counter();
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
   /* Keep timed boots recoverable if a bus stall stops the CPU timer. */
@@ -838,6 +874,7 @@ static void fogona_usb_start(void) {
     if (fg_trial_watchdog[2] & 1) fg_trial_pet = fg_boot_start;
   }
 #endif
+
   fg_wire_stage = 10;
   fg_bar(8, 0xff38df82u);
 }
@@ -846,5 +883,6 @@ static void fogona_usb_stop(void) {
   if (fg_usb_thread) {
     seL4_TCB_Suspend(fg_usb_thread);
     fg_usb_thread = 0;
+    fg_usb_notify = 0;
   }
 }

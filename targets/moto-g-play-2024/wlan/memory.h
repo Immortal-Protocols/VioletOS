@@ -17,6 +17,7 @@
 #define FG_WLAN_EFS_BYTES      (2 * FG_WLAN_FS_BYTES + FG_WLAN_FSC_BYTES)
 #define FG_WLAN_FIRMWARE       0xc7000000u
 #define FG_WLAN_FW_BYTES       0x800000u
+#define FG_WLAN_PREPARED       0x50524550u
 #define FG_WLAN_READY          0x574c414eu
 
 #ifndef __ASSEMBLER__
@@ -29,11 +30,13 @@ struct FgWlanBlob {
 enum { FG_WLAN_FSG, FG_WLAN_DSP, FG_WLAN_BOARD, FG_WLAN_REGDB, FG_WLAN_BLOBS };
 
 struct FgWlanHandoff {
-    uint32_t ready, stage, detail;
+    uint32_t ready, stage;
+    uint64_t detail;
     struct FgWlanBlob blobs[FG_WLAN_BLOBS];
     uint32_t efs_bytes[3];
     uint8_t seed[64];
     char last_event[64];
+    uint32_t poll_enter, poll_exit, modem_sampled, modem_state, modem_changes;
 };
 
 static inline const uint8_t *fg_wlan_blob(unsigned id)

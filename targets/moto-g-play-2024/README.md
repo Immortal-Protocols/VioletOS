@@ -188,8 +188,9 @@ station parser and hostap supplicant.
 
 The standalone probe exercises the hardware before the seL4 Radio service
 owns it. The seL4 build with WLAN firmware adds the Settings scan and WPA2
-join path. The loader snapshots modem EFS, authenticates the modem firmware,
-and installs the WLAN DMA mapping. The Radio process serves the modem and
+join path. The loader snapshots modem EFS, stages the signed image, and installs the
+WLAN DMA mapping. The supervisor requests authentication and releases the
+modem from reset once the kernel interrupt controller and Radio mappings are ready. The Radio process serves the modem and
 drives the WLAN queues, and reports a connection after lwIP acquires a DHCP
 lease. This path requires WPA2-Personal with CCMP and without mandatory
 management frame protection. [Fogona WLAN probe](../../spikes/fogona-wlan/README.md)
@@ -215,8 +216,8 @@ Radio status with `fogona-host all`. Check the reported device before
 booting when multiple handsets are connected. `wifi_stage` reports Radio
 startup (1), GLINK connected (2), scan complete (3), joining (4), WPA2
 authorized (5), and a DHCP lease (6). The later firmware and DMA milestones
-have been measured with standalone probes. The full Settings path still
-needs handset verification.
+have been measured with standalone probes. Settings association and DHCP
+have also been observed on the handset, as described below.
 
 The seL4 WLAN trials completed Settings scans, then intermittently stopped
 responding. One trial stalled during modem startup on Home before any scan.
@@ -237,6 +238,24 @@ handles TFTP acknowledgments while outbound data is queued, and combines
 the modem notifications from a poll. The integrated seL4 trials still
 stalled before a Settings join. A fresh run of the standalone probe
 completed WPA2 and obtained a DHCP lease on the same handset.
+
+With modem startup moved to the supervisor, Settings joined a WPA2 network
+and acquired a DHCP lease on the handset. A subsequent boot rejoined the
+saved network and acquired another lease. USB stopped responding 12 seconds
+after that lease. A separate run with runtime UFS access disabled also lost
+USB during the Settings test.
+
+Timed boots service the AP watchdog from the timekeeper. USB runs in a
+separate thread. USB status includes completed USB polls, Radio poll entry
+and exit counts, and the sampled modem SMP2P state and change count.
+During a DHCP wait, the Radio counter showed approximately 180,000 polls
+per second. The Fogona receive path now sleeps for one millisecond when
+the receive queue is empty. On the next saved-network boot the rate fell
+to 1,003 polls per second during DHCP. USB was last responsive 23.7 seconds
+after the lease, and Android subsequently reported a watchdog reset.
+A host replay also verified that an RMTFS
+reply blocked by the transmit queue or a missing peer receive buffer is
+sent once when capacity returns.
 
 ## Boot slots and handset acceptance
 

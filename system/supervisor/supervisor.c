@@ -3090,6 +3090,9 @@ void root_main(seL4_BootInfo *bi) {
 #endif
 #ifdef VIOLET_FOGONA
     fogona_usb_start();
+#ifdef FOGONA_WLAN_LOADER
+    fogona_start_modem();
+#endif
 #endif
 #ifdef VIOLET_MOTO
     record_boot_stage(5);

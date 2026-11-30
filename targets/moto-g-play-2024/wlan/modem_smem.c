@@ -1351,7 +1351,14 @@ static void wlfw_receive(const uint8_t *in, unsigned bytes,
     if (opcode == 0x26 && wlfw_stage < WLFW_READY) wlfw_stage = WLFW_WAIT_READY;
 }
 
-static int rfs_request(struct Item rx, unsigned start, unsigned frame_bytes,
+/* Keep a blocked response with its inbound GLINK intent. That intent is
+ * returned only after the response commits, so its slot cannot be reused. */
+static struct DeferredReply {
+    unsigned src, dst, bytes, done_sent;
+    uint8_t payload[80];
+} deferred[8];
+
+static int rfs_request(unsigned credit, struct Item rx, unsigned start, unsigned frame_bytes,
                        volatile uint32_t *ctrl, struct Item tx, struct RemoteIntents *intents,
                        void (*log_value)(const char *, unsigned long))
 {
@@ -1429,8 +1436,14 @@ static int rfs_request(struct Item rx, unsigned start, unsigned frame_bytes,
     log_value("modem: RMTFS sending reply ", (request[3] << 16) | response[10]);
     if (qrtr_send(ctrl,tx,intents,1,dst,src,response,count))
         log_value("modem: RMTFS reply sent, op/result ", (request[3] << 16) | response[10]);
-    else
+    else {
+        struct DeferredReply *reply = &deferred[credit - 1];
+        reply->src = dst;
+        reply->dst = src;
+        reply->bytes = count;
+        for (unsigned i = 0; i < count; ++i) reply->payload[i] = response[i];
         log_value("modem: RMTFS reply deferred, opcode ", request[3]);
+    }
     return 1;
 }
 
@@ -1499,6 +1512,19 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
     const uint32_t mem_ad[] = {QRTR_NEW_SERVER,52,0x101,1,52};
     const uint32_t tftp_ad[] = {QRTR_NEW_SERVER,4096,1,1,4096};
     const unsigned ns=0xfffffffeu;
+    for (unsigned i = 0; i < 8; ++i) {
+        struct DeferredReply *reply = &deferred[i];
+        if (reply->bytes && qrtr_send(ctrl, tx, &discovery.intents, 1, reply->src,
+                                     reply->dst, reply->payload, reply->bytes)) {
+            reply->bytes = 0;
+            reply->done_sent = 1;
+            log_value("modem: deferred response sent, intent ", i + 1);
+        }
+        if (reply->done_sent == 1 && send(ctrl, tx, GLINK_RX_DONE, QRTR_CHANNEL, i + 1))
+            reply->done_sent = 2;
+        if (reply->done_sent == 2 && advertise(ctrl, tx, i + 1))
+            reply->done_sent = 0;
+    }
     wlan_receive_once(log_value);
     /* A data frame consumes one advertised intent. Return it exactly once,
        even if the shared TX FIFO could only accept half of the reply. */
@@ -1608,10 +1634,10 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
         if(used<length)return 1;
         if (channel==remote && value>=1 && value<=8 && left==0) {
             if (command==GLINK_DATA && bytes<=QRTR_INTENT_BYTES) {
-                if (!rfs_enabled || !rfs_request(rx,tail+16,bytes,ctrl,tx,&discovery.intents,log_value))
+                if (!rfs_enabled || !rfs_request(value,rx,tail+16,bytes,ctrl,tx,&discovery.intents,log_value))
                     qrtr_server(rx,tail+16,bytes,log_value);
             }
-            discovery.rx_credit = value;
+            if (!deferred[value - 1].bytes) discovery.rx_credit = value;
         }
     } else if (command==GLINK_INTENT_REQUEST && channel==remote) {
         if (!send(ctrl,tx,GLINK_INTENT_REQUEST_ACK,QRTR_CHANNEL,0)) return 1;
@@ -1779,6 +1805,7 @@ void fogona_modem_glink(void (*log_value)(const char *, unsigned long))
 
 #ifdef FOGONA_RADIO
 extern void fg_radio_log(const char *, unsigned long);
+extern void delay_ms(unsigned);
 extern void fg_station_clear(void);
 extern unsigned fg_station_pick(unsigned, uint8_t *, unsigned *, uint8_t *);
 extern void station_wpa_close(void);
@@ -1791,6 +1818,34 @@ int fg_driver_start(void)
     return discovery.running;
 }
 
+/* Sample the stock modem's SMP2P slave-kernel signals. The peer publishes
+ * valid_entries before we can discover the entry on a later poll. */
+static void fg_sample_modem(volatile struct FgWlanHandoff *status)
+{
+    static unsigned long next;
+    unsigned long now = read_counter();
+    if (now < next) return;
+    next = now + read_cntfrq() / 10;
+    struct Item peer = get_item(discovery.partition, SMP2P_RX, 0);
+    if (peer.size < 40 || peer.words[0] != 0x504d5324u || (peer.words[1] & 255) != 1)
+        return;
+    unsigned count = peer.words[3] >> 16;
+    if (count > (peer.size - 20) / 20) return;
+    fence();
+    for (unsigned i = 0; i < count; ++i) {
+        volatile uint32_t *entry = peer.words + 5 + i * 5;
+        /* Little-endian "slave-kernel", with a terminating zero. */
+        if (entry[0] != 0x76616c73 || entry[1] != 0x656b2d65 ||
+            entry[2] != 0x6c656e72 || (entry[3] & 255)) continue;
+        unsigned value = entry[4];
+        if (status->modem_sampled && value != status->modem_state)
+            ++status->modem_changes;
+        status->modem_state = value;
+        status->modem_sampled = 1;
+        break;
+    }
+}
+
 void fg_driver_poll(void)
 {
     if (!discovery.running) return;
@@ -1798,6 +1853,9 @@ void fg_driver_poll(void)
      * completion per receive pipe. Keep the caller responsive while polling. */
     /* Publish all the TX frames and the updated RX tail before ringing the
        modem once. A received packet can generate both RX_DONE and INTENT. */
+    volatile struct FgWlanHandoff *status = (void *)(uintptr_t)FG_WLAN_HANDOFF;
+    ++status->poll_enter;
+    fg_sample_modem(status);
     notify_batch = 1;
     int running = discover_once(fg_radio_log);
     notify_batch = 0;
@@ -1806,6 +1864,7 @@ void fg_driver_poll(void)
         notify_glink();
     }
     discovery.running = running;
+    status->poll_exit = status->poll_enter;
 }
 
 int fg_driver_scan(int start)
@@ -1891,9 +1950,17 @@ int radio_l2_send(const uint8_t *data, size_t size)
 
 int radio_l2_recv(uint8_t *out, size_t capacity)
 {
-    fg_driver_poll();
     if (!peer_authorized) return -1;
-    if (ethernet_head == ethernet_tail) return 0;
+    if (ethernet_head == ethernet_tail) {
+        fg_driver_poll();
+        if (!peer_authorized) return -1;
+        if (ethernet_head == ethernet_tail) {
+            /* lwIP callers in DHCP and TCP waits immediately poll again.
+             * Let other services run while the RX ring is empty. */
+            delay_ms(1);
+            return 0;
+        }
+    }
     unsigned slot = ethernet_head++ % FG_RX_DEPTH;
     unsigned length = ethernet_rx[slot].len;
     if (length > capacity) return -1;

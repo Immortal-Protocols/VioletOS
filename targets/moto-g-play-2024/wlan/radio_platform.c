@@ -70,6 +70,8 @@ int fg_platform_init(void)
     br_hmac_drbg_init(&rng, &br_sha256_vtable, handoff->seed, sizeof(handoff->seed));
     volatile uint8_t *seed = handoff->seed;
     for (unsigned i = 0; i < sizeof(handoff->seed); ++i) seed[i] = 0;
+    handoff->poll_enter = handoff->poll_exit = 0;
+    handoff->modem_sampled = handoff->modem_state = handoff->modem_changes = 0;
     fg_firmware_servers(handoff);
     return 1;
 }

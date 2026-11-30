@@ -248,23 +248,25 @@ void fogona_modem_boot(const unsigned char *image, unsigned long size,
         copy_to(pa, image + u32(record + 8), len);
         zero_to((unsigned long)pa + len, memory - len);
     }
+#ifdef FOGONA_WLAN_LOADER
+    /* Start the remote only once seL4 has initialized the interrupt
+       controller and the supervisor has wired its Radio and timer. */
+    if (rfs_memory_probe(log_value) && memshare_memory_probe(log_value)) {
+        volatile struct FgWlanHandoff *handoff = (void *)(uintptr_t)FG_WLAN_HANDOFF;
+        __asm__ volatile("dsb sy" ::: "memory");
+        handoff->ready = FG_WLAN_PREPARED;
+    }
+#else
     log_value("modem: authenticating ", count);
     error = scm(SCM_PAS_AUTH_AND_RESET, 1, MODEM_PERIPHERAL, 0, 0, 0, &result);
     if (error || result) log_value("modem: authentication failed ", error ? error : result);
     else {
         log_value("modem: PAS accepted the image ", MODEM_PERIPHERAL);
-#ifdef FOGONA_WLAN_LOADER
-        if (rfs_memory_probe(log_value) && memshare_memory_probe(log_value)) {
-            volatile struct FgWlanHandoff *handoff = (void *)(uintptr_t)FG_WLAN_HANDOFF;
-            __asm__ volatile("dsb sy" ::: "memory");
-            handoff->ready = FG_WLAN_READY;
-        }
-#else
         extern __attribute__((visibility("hidden"))) unsigned rfs_enabled;
         extern int rfs_prepare(void (*log_value)(const char *, unsigned long));
         rfs_enabled = rfs_memory_probe(log_value) && rfs_prepare(log_value);
         memshare_enabled = rfs_enabled && memshare_memory_probe(log_value);
         fogona_modem_glink(log_value);
-#endif
     }
+#endif
 }
