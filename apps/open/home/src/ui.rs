@@ -39,11 +39,10 @@ impl App {
 
 /// The apps that ship with the phone, in grid order, under these names; every
 /// other titled program in /apps (an app the agent installed) follows them.
-pub const BUILT_IN: [(&str, &str); 5] = [
+pub const BUILT_IN: [(&str, &str); 4] = [
     ("ladybird", "Ladybird Browser"),
     ("bitchat", "Bitchat"),
     ("agent", "Violet Agent"),
-    ("music", "Locomo Music"),
     ("settings", "Settings"),
 ];
 
@@ -57,7 +56,7 @@ pub fn apps(listing: &str) -> Vec<App> {
         .map(|(n, t)| App { name: n.to_string(), title: t.to_string() });
     let others = listed
         .iter()
-        .filter(|(n, _)| *n != "home" && !BUILT_IN.iter().any(|(b, _)| b == n))
+        .filter(|(n, _)| *n != "home" && *n != "music" && !BUILT_IN.iter().any(|(b, _)| b == n))
         .map(|(n, t)| App { name: n.to_string(), title: t.to_string() });
     built_in.chain(others).take(MAX_APPS).collect()
 }
@@ -97,7 +96,7 @@ const LABEL_WIDTH: i32 = 156;
 /// Up to 4 core apps pinned to the floating Liquid Glass dock.
 fn dock_indices(apps: &[App]) -> Vec<usize> {
     let mut out = Vec::with_capacity(4);
-    let preferred = ["agent", "locomo", "music", "bitchat", "settings"];
+    let preferred = ["agent", "locomo", "bitchat", "settings"];
     for &p in &preferred {
         if out.len() >= 4 {
             break;
