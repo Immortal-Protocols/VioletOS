@@ -304,6 +304,16 @@ impl Fs {
         self.hidden.insert(String::from(path));
         Ok(())
     }
+    /// Where an open file named `path` is after `from` was renamed to `to`:
+    /// the new name for `from` itself or anything under it (a directory),
+    /// None for anything else.
+    pub fn renamed_path(path: &str, from: &str, to: &str) -> Option<String> {
+        if path == from {
+            return Some(String::from(to));
+        }
+        path.strip_prefix(from).filter(|r| r.starts_with('/')).map(|rest| alloc::format!("{}{}", to, rest))
+    }
+
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
         if self.contents(from).is_none() {
             return Err(super::syscall::ENOENT);

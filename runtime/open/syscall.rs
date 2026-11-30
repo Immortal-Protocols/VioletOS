@@ -979,7 +979,14 @@ impl Runtime {
                 if let Some(o) = self.gate_change(i, &p) { return o; } // Violet Shield
                 if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); } // policy (manifest.rs)
                 let who = self.who(i, &p);
-                Done(match self.fs.unlink_as(&who, &p, dir) { Ok(()) => 0, Err(e) => e })
+                let kept = if dir { None } else { self.keep_open(i, &p) };
+                Done(match self.fs.unlink_as(&who, &p, dir) {
+                    Ok(()) => {
+                        if let Some(k) = kept { self.detach(k); }
+                        0
+                    }
+                    Err(e) => e,
+                })
             }
             38 | 329 | 382 => {
                 let (fa, fp, ta, tp) = if n == 38 { (AT_FDCWD, v[0], AT_FDCWD, v[1]) } else { (a[0] as i32, v[1], a[2] as i32, v[3]) };
@@ -989,7 +996,15 @@ impl Runtime {
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
                 if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return Done(e); } // policy
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
-                Done(match self.fs.rename_as(&who, &from, &to) { Ok(()) => 0, Err(e) => e })
+                let kept = if from == to { None } else { self.keep_open(i, &to) };
+                Done(match self.fs.rename_as(&who, &from, &to) {
+                    Ok(()) => {
+                        if let Some(k) = kept { self.detach(k); }
+                        self.retarget(&from, &to);
+                        0
+                    }
+                    Err(e) => e,
+                })
             }
             85 | 332 => {
                 let (dirfd, ptr, buf, len) = if n == 85 { (AT_FDCWD, v[0], v[1], a[2]) } else { (a[0] as i32, v[1], v[2], a[3]) };
@@ -1697,7 +1712,7 @@ impl Runtime {
         }
     }
 
-    fn fcntl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32, _ptr: Va) -> Outcome {
+    fn fcntl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32, ptr: Va) -> Outcome {
         let Some(f) = self.file(i, fd) else { return Done(EBADF) };
         match cmd {
             0 | 1030 => Done(self.install_ref(i, f, arg as usize)),
@@ -1713,7 +1728,13 @@ impl Runtime {
                 f.flags = (f.flags & !(O_NONBLOCK | O_APPEND)) | (arg & (O_NONBLOCK | O_APPEND));
                 Done(0)
             }
-            5 | 6 | 7 | 12 | 13 | 14 | 36 | 37 | 38 => Done(0),
+            // F_GETLK, F_GETLK64, F_OFD_GETLK: every lock is granted, so no
+            // other holds one: l_type (the struct's first short) is F_UNLCK.
+            // Left as the caller wrote it (F_WRLCK), SQLite took its own
+            // database for one another process had reserved.
+            5 | 12 | 36 => Done(if self.wr(i, ptr, &2u16.to_le_bytes()) { 0 } else { EFAULT }),
+            // F_SETLK, F_SETLKW and their 64-bit and OFD forms: granted.
+            6 | 7 | 13 | 14 | 37 | 38 => Done(0),
             // F_ADD_SEALS (1033), F_GET_SEALS (1034) on memfd_create descriptors.
             1033 => match &f.borrow().kind {
                 Kind::MemFd { seals, .. } => {
@@ -2261,7 +2282,78 @@ fn ctx_of(r: &sys::Regs) -> signal::Context {
     }
 }
 
+/// Open files whose name an unlink or rename is about to take, with what
+/// they hold (`Runtime::keep_open`).
+pub(super) struct Kept {
+    files: Vec<FileRef>,
+    data: Vec<u8>,
+}
+
 impl Runtime {
+    /// Every open file (each shared description once) named `path`.
+    fn open_as(&self, path: &str) -> Vec<FileRef> {
+        let mut out: Vec<FileRef> = Vec::new();
+        for app in self.apps.iter().flatten() {
+            for f in app.fds.iter().flatten() {
+                if matches!(&f.borrow().kind, Kind::File { path: p } if p == path) && !out.iter().any(|o| Rc::ptr_eq(o, f)) {
+                    out.push(f.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Before `path` loses its name (unlink, or a rename over it): if it is
+    /// open, its contents, so the open files keep them as Linux keeps an
+    /// unlinked inode (`detach`). A cache that renames a finished entry over
+    /// a name another writer still has open, or SQLite's journals, rely on it.
+    fn keep_open(&self, i: usize, path: &str) -> Option<Kept> {
+        let files = self.open_as(path);
+        if files.is_empty() {
+            return None;
+        }
+        let who = self.who(i, path);
+        let size = self.fs.stat_as(&who, path)?.size.min(super::vma::FILE_MAX);
+        let mut data = Vec::new();
+        while (data.len() as u64) < size {
+            let c = self.fs.read_at_as(&who, path, data.len() as u64, (size - data.len() as u64).min(u64::from(super::device::RW_SLICE)) as usize)?;
+            if c.is_empty() {
+                break;
+            }
+            data.extend_from_slice(&c);
+        }
+        Some(Kept { files, data })
+    }
+
+    /// The name is gone: the open files become anonymous ones (memfd) with
+    /// the contents they had, so reads, writes and fstat go on working. If
+    /// no memory is left for that, they stay as they were (EIO later).
+    fn detach(&mut self, k: Kept) {
+        let Ok(shm) = super::memory::Shm::new() else { return };
+        if !k.data.is_empty() && shm.write(0, &k.data).is_err() {
+            return;
+        }
+        let shm = Rc::new(shm);
+        for f in k.files {
+            f.borrow_mut().kind = Kind::MemFd { shm: shm.clone(), seals: Rc::new(RefCell::new(0)) };
+        }
+    }
+
+    /// After a rename the open files follow their file: `from`, or anything
+    /// under it when it was a directory, is now under `to`.
+    fn retarget(&mut self, from: &str, to: &str) {
+        for app in self.apps.iter().flatten() {
+            for f in app.fds.iter().flatten() {
+                let mut f = f.borrow_mut();
+                if let Kind::File { path } | Kind::Dir { path, .. } = &mut f.kind {
+                    if let Some(p) = fs::Fs::renamed_path(path, from, to) {
+                        *path = p;
+                    }
+                }
+            }
+        }
+    }
+
     /// Swap a vfork child's process identity with its parent app's (a
     /// second swap undoes it). False if the thread is not a vfork child.
     fn vfork_swap(&mut self, i: usize, slot: usize) -> bool {

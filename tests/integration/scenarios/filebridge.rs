@@ -292,3 +292,12 @@ fn large_files_are_evicted_after_commit_and_streamed_from_storage() {
     assert_eq!(b.borrow().server.fs.remote_size(path), Some(payload.len() as u64));
     assert_eq!(rt.fs.read_at_as(&me, path, 70_000, 8).as_deref(), Some(&b"VIOLETOS"[..]));
 }
+
+#[test]
+fn open_files_follow_a_rename_of_their_file_or_its_directory() {
+    use crate::open::fs::Fs;
+    assert_eq!(Fs::renamed_path("/data/a.tmp", "/data/a.tmp", "/data/a").as_deref(), Some("/data/a"));
+    assert_eq!(Fs::renamed_path("/data/d/x/y", "/data/d", "/data/e").as_deref(), Some("/data/e/x/y"));
+    assert_eq!(Fs::renamed_path("/data/dd/x", "/data/d", "/data/e"), None, "a sibling with a longer name");
+    assert_eq!(Fs::renamed_path("/data/b", "/data/a", "/data/b"), None, "the old file at the new name is not this one");
+}

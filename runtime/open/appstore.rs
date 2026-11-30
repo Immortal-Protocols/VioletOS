@@ -882,6 +882,9 @@ impl Store {
             if !self.commit(m, entries) {
                 return Err("directory write failed");
             }
+            // A background check of the copy this replaces would hash the
+            // new bytes after the old ones and refuse it.
+            self.pending.retain(|p| p.name != u.name);
             let _ = fs.unlink(&alloc::format!("/apps/{}", u.name), false);
             fs.mount_bundle(&u.name, u.first, &meta.entrypoint, &mount_list(&meta));
             self.titles(fs, None);
@@ -941,6 +944,14 @@ impl Store {
     /// Whether a bundle found at start is still being checked.
     pub fn verifying(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// How far the background check of bundle `name` has got (percent), if
+    /// it is still being checked.
+    pub fn checking(&self, name: &str) -> Option<u32> {
+        let p = self.pending.iter().find(|p| p.name == name)?;
+        let len = self.entries.iter().find(|e| e.name == name)?.len.max(1);
+        Some((u64::from(p.done) * 100 / u64::from(len)) as u32)
     }
 
     /// Hash up to `chunks` windows (64 KiB each) of the first bundle still

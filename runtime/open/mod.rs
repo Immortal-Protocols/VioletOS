@@ -595,7 +595,13 @@ impl Runtime {
         // Loading a program can take a while; Audio and Radio keep running.
         let _lowered = sys::Lowered::new();
         let began = sys::now_ns();
-        let st = self.fs.stat(path).ok_or_else(|| alloc::format!("{} not found", path))?;
+        let st = self.fs.stat(path).ok_or_else(|| {
+            let name = path.strip_prefix("/apps/").and_then(|n| n.split('/').next()).unwrap_or("");
+            match self.store.checking(name) {
+                Some(pct) => alloc::format!("{} is still being checked after the restart ({}% done)", path, pct),
+                None => alloc::format!("{} not found", path),
+            }
+        })?;
         let mut program = String::from(path);
         let mut argv: Vec<String> = Vec::new();
         // What the app runs as (App::path: /proc/self/exe, so musl's $ORIGIN):

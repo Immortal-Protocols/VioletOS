@@ -621,3 +621,40 @@ fn python_comes_back_after_a_restart_unpacked_before_the_other_programs_are_read
     assert!(!io.grew);
     assert!(store.list().contains("python\t"));
 }
+
+#[test]
+fn a_large_bundle_says_how_far_its_check_is_until_it_mounts() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let lib = vec![0x5a; appstore::EAGER_BUNDLE as usize + (1 << 20)];
+    let raw = crate::open::bundle::encode("bin/big", "", &[("bin/big", 0o755, b"\x7fELFbig"), ("lib/libbig.so", 0o644, &lib)]).unwrap();
+    let mut cursor = 0usize;
+    store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "big", "Big", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+    assert_eq!(store.checking("big"), None, "a fresh install is checked as it arrives");
+
+    // After a restart it is hashed in the background, and says so meanwhile.
+    let (image, kept, _disk) = off(w);
+    let mut w = on(&image, &kept, 30);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert!(store.verifying());
+    assert_eq!(store.checking("big"), Some(0));
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/big"), None);
+    let mut last = 0;
+    while store.verifying() {
+        store.verify_step(&mut w.rt.fs, &mut Io, 4);
+        if let Some(pct) = store.checking("big") {
+            assert!(pct >= last && pct < 100);
+            last = pct;
+        }
+    }
+    assert!(last > 0);
+    assert_eq!(store.checking("big"), None);
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/big"), Some("/apps/big/bin/big"));
+}
