@@ -1492,6 +1492,9 @@ impl Runtime {
             let mut b = [0u8; 8];
             entropy.fill(&mut b).then(|| u64::from_le_bytes(b))
         });
+        // The new wall clock, if it moved, to every AArch64 app's vDSO.
+        #[cfg(target_arch = "aarch64")]
+        self.publish_clock();
         self.usb_requests();
         self.usb_installs();
         let t1 = sys::now_ns();

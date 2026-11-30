@@ -272,6 +272,11 @@ impl Space {
     pub fn gate(&self) -> Va {
         self.layout.stubs + Va::from(super::signal::GATE_OFFSET)
     }
+    /// New clock data for this app's vDSO (procmgr server.rs `clock64`):
+    /// false if it has none (an AArch32 app, or one not started yet).
+    pub fn clock64(&self, hz: u64, wall: u64) -> bool {
+        status(&call(request(CLOCK64, self.index, 0, 0, &[hz, wall]))).is_ok()
+    }
     /// fork: `child` (a new, empty space) gets a copy of this one.
     pub fn fork_into<K, P>(&self, child: &mut Space, _k: &mut K, _p: &mut P) -> Result<(), i32> {
         status(&call(request(FORK, self.index, child.index as u32, 0, &[])))?;
@@ -510,7 +515,9 @@ pub fn load<K, P>(space: &mut Space, _k: &mut K, _p: &mut P, image: &[u8], inter
     Ok(Loaded { entry: w[0], sp: w[1] })
 }
 
-/// AArch64: the A64 signal gate in the trampoline page (abi64.rs).
-pub fn install_gate<K, P>(space: &mut Space, _k: &mut K, _p: &mut P) -> bool {
-    status(&call(request(GATE64, space.index, 0, 0, &[]))).is_ok()
+/// AArch64: the A64 signal gate in the trampoline page (abi64.rs), and the
+/// vDSO with its clock data before it: counter frequency `hz`, wall-clock
+/// base `wall` (../arch/vdso64.rs).
+pub fn install_gate<K, P>(space: &mut Space, _k: &mut K, _p: &mut P, hz: u64, wall: u64) -> bool {
+    status(&call(request(GATE64, space.index, 0, 0, &[hz, wall]))).is_ok()
 }

@@ -93,6 +93,7 @@ pub type Files = fs::Fs;
 
 /// What server.rs and proto.rs name beside them.
 pub use arch::signal64;
+pub use arch::vdso64;
 use vma::{Layout, Vma};
 
 pub mod front;

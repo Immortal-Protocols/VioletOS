@@ -18,7 +18,12 @@ use super::pool::{page_va, Kernel, Pool};
 use super::procmgr::{self, Access, Layout, Loading, Space, Va, Vma, PROT_EXEC, PROT_READ, PROT_WRITE, WINDOW as REGION_WINDOW};
 use super::proto::{self, *};
 use super::sys::{self, Object};
+use super::vdso64;
 use super::vma;
+
+// The vDSO and its data fit in the gate's page, before the gate.
+const _: () = assert!(vdso64::OFFSET as usize + vdso64::LEN <= super::signal64::GATE_OFFSET as usize);
+const _: () = assert!(vdso64::VVAR & !0xfff == super::signal64::GATE_OFFSET & !0xfff);
 use crate::protocol::Message;
 use alloc::vec::Vec;
 
@@ -203,7 +208,8 @@ impl Server {
             }
             FORK => self.fork(j, m.value as usize).map(|()| none),
             JOIN => self.join(j, m.value as usize).map(|()| none),
-            GATE64 => self.gate64(j).map(|()| none),
+            GATE64 => self.gate64(j, w[0], w[1]).map(|()| none),
+            CLOCK64 => self.clock64(j, w[0], w[1]).map(|()| none),
             RESOLVE => Ok(value(s.ok_or(EINVAL)?.resolve(k, pool, w[0]).is_some() as u32)),
             SURFACE => self.surface(j, m.value as usize, window).map(|()| none),
             MAP => self.map(j, m.value, w[0]).map(|()| none),
@@ -487,7 +493,10 @@ impl Server {
 
     /// The AArch64 signal gate (and fork helper) in the trampoline page,
     /// which the app has read-execute and cannot change (abi64.rs).
-    fn gate64(&mut self, j: usize) -> Result<(), i32> {
+    /// The AArch64 signal gate and, in the same page before it, the vDSO and
+    /// its clock data (vdso64.rs), counter frequency `hz` and wall-clock base
+    /// `wall`: AT_SYSINFO_EHDR (procmgr.rs `vdso_ehdr`) points at the image.
+    fn gate64(&mut self, j: usize, hz: u64, wall: u64) -> Result<(), i32> {
         let (k, pool) = (&mut self.k, &mut self.pool);
         let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
         let stubs = s.layout.stubs;
@@ -495,7 +504,28 @@ impl Server {
         for (n, word) in super::signal64::GATE.iter().enumerate() {
             unsafe { ((at + 4 * n) as *mut u32).write_volatile(*word) };
         }
+        let image = s.resolve(k, pool, stubs + vdso64::OFFSET).ok_or(ENOMEM)?;
+        for (n, byte) in vdso64::IMAGE.iter().enumerate() {
+            unsafe { ((image + n) as *mut u8).write_volatile(*byte) };
+        }
+        let data = s.resolve(k, pool, stubs + vdso64::VVAR).ok_or(ENOMEM)?;
+        unsafe { vdso64::publish(data as *mut u8, hz, wall) };
         s.sync_code(stubs, stubs + REGION_WINDOW);
+        Ok(())
+    }
+
+    /// New clock data for slot `j`'s vDSO, only into the runtime's whole
+    /// trampoline region (as `stub` asks) and only where its page is there
+    /// already (written by `gate64`): no page is taken for it.
+    fn clock64(&mut self, j: usize, hz: u64, wall: u64) -> Result<(), i32> {
+        let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
+        let stubs = s.layout.stubs;
+        let whole = Vma { start: stubs, end: stubs + REGION_WINDOW, prot: PROT_READ | PROT_EXEC };
+        if s.find(stubs) != Some(&whole) || !s.holds(stubs + vdso64::VVAR) {
+            return Err(EINVAL);
+        }
+        let data = s.resolve(&mut self.k, &mut self.pool, stubs + vdso64::VVAR).ok_or(ENOMEM)?;
+        unsafe { vdso64::publish(data as *mut u8, hz, wall) };
         Ok(())
     }
 
