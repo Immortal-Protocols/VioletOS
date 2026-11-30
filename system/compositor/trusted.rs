@@ -18,7 +18,7 @@
 //!   trusted UI keeps no record of its own (`Pass`, `Vault`). The digits and
 //!   the secret never leave Display, except the secret to Storage.
 
-pub const BAND_H: u32 = 32;
+pub const BAND_H: u32 = 72;
 pub const WIDTH: u32 = 720;
 pub const HEIGHT: u32 = 1600;
 

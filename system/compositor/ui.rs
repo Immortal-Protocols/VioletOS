@@ -57,10 +57,10 @@ impl<B: Hardware> Pen<'_, B> {
 /// MIC and CAM in the band while an app holds them.
 fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     if indicators & 1 != 0 {
-        p.text(mic_x, 6, b"MIC", 3, OK_GREEN);
+        p.text(mic_x, 44, b"MIC", 3, OK_GREEN);
     }
     if indicators & 2 != 0 {
-        p.text(cam_x, 6, b"CAM", 3, ALERT);
+        p.text(cam_x, 44, b"CAM", 3, ALERT);
     }
 }
 
@@ -68,15 +68,15 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
 /// (no app's pixels reach these rows at all), and still MIC and CAM.
 pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
     p.rect(0, 0, W, BAND_H, ACCENT);
-    p.text(16, 6, b"VIOLET SYSTEM", 3, BG);
+    p.text(16, 44, b"VIOLET SYSTEM", 3, BG);
     let what: &[u8] = match mode {
         Mode::Lock => b"LOCKED",
         Mode::Entry => b"PASSCODE",
         _ => b"PERMISSION",
     };
-    p.text(W - 16 - what.len() as u32 * 18, 6, what, 3, BG);
+    p.text(W - 16 - what.len() as u32 * 18, 44, what, 3, BG);
     if indicators != 0 {
-        p.rect(282, 2, 144, BAND_H - 4, BG);
+        p.rect(282, 40, 144, 28, BG);
     }
     lamps(p, indicators, 290, 362);
 }
@@ -86,9 +86,9 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
 /// and MIC and CAM. With no app in front (the app list), the band is bare.
 pub fn band_app<B: Hardware>(p: &mut Pen<B>, title: &[u8], installed: bool, indicators: u32) {
     p.rect(0, 0, W, BAND_H, BAND_BG);
-    p.text(16, 6, title, 3, INK);
+    p.text(16, 44, title, 3, INK);
     if installed {
-        p.text(16 + (title.len() as u32 + 1) * 18, 9, b"INSTALLED", 2, AMBER);
+        p.text(16 + (title.len() as u32 + 1) * 18, 47, b"INSTALLED", 2, AMBER);
     }
     lamps(p, indicators, W - 16 - 3 * 18, W - 16 - 7 * 18);
 }
