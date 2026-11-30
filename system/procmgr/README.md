@@ -10,7 +10,7 @@ The Open Runtime keeps its own CSpace of 2^14 slots, 1 MiB of kernel memory for 
 
 So the Open Runtime:
 
-- cannot map a page into an app: `MAP` takes only one of that app's own screen-surface pages, and every mapping is checked against the frame ledger ([frames.rs](frames.rs)): an app page, held by no other address space;
+- cannot map a page of one app's into another: `MAP` takes only one of that app's own screen-surface pages, `SHM_MAP` only a page of a shared memory object (never an app's own page), and every mapping is checked against the frame ledger ([frames.rs](frames.rs)): an app page, held by no other address space;
 - sees, of the pool, its own heap (the first 48 MiB), its unpacked /apps image (the top pages, handset) and each app's screen surface (2 x 720 x 1600 x 4 bytes), which it shares with that app on purpose: no other app page is mapped in it;
 - reaches app memory only by asking for a copy (`READ`, `WRITE`, `POKE`, `READ_STRING`), which this process checks against that app's own regions and rights, the whole range on every 64 KiB piece: a read of a guard page (`PROT_NONE`) or of memory outside a region is `EFAULT`, and so is a write to code or read-only data (a read of code is allowed, as Linux's `write(fd, code, n)` needs);
 - cannot add executable memory to an app: `ADD` and `PROTECT` follow the W^X policy ([procmgr.rs](procmgr.rs) `refuses`, [vma.rs](../../runtime/open/vma.rs)); only the program loader places code, `LOAD` is taken only by a new space (`NEW`, nothing added or loaded since: never a running app's, nor a forked child's) and makes one plan, so the layout is set once, and the trampoline region is added once, after that load;
@@ -33,6 +33,7 @@ What it does not do: a compromised Open Runtime still answers every system call,
 | `FORK`, `JOIN` | fork's copy of every page, into a new space only; execve's new space counted with its family. |
 | `LOAD` | A program in steps: its first window and its loader's (planned here from them, `elf::plan_head`), the layout, every segment's bytes, argv and envp, then the stack. |
 | `SURFACE`, `MAP` | A screen surface the app and the Open Runtime share; one of its pages mapped into the app. |
+| `SHM_NEW`, `SHM_SIZE`, `SHM_READ`, `SHM_WRITE`, `SHM_MAP`, `SHM_FREE` | Shared memory objects, the runtime's `memfd_create` files: pages that belong to no address space (frames.rs `SHARED`, so `MAP` and every other mapping path refuse them), taken from the pool when first written or mapped, read and written for `read`/`write`/`ftruncate`, and mapped with `MAP_SHARED` into any app the runtime names, inside its regions (fork maps them in the child too). They count in no family; all objects together hold at most a quarter of the apps' pages. An object the runtime lets go of (its last descriptor closed) gives each page back with its last mapping (`ORPHAN`). This is what Ladybird's shared bitmaps (`Core::AnonymousBuffer`) and LibIPC's large payloads need across its processes. |
 
 The status page gives what the lifecycle polls without a request: pool pages free, the cap, refused give-backs, and per slot the pages owned, page tables and the family's pages.
 

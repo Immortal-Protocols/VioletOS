@@ -536,4 +536,104 @@ fn bytes_read_near_a_small_read_are_never_stale() {
     assert!(a.read(&mut k, &mut p, guard + 0x1_0000, &mut got[..4]));
     assert_eq!(&got[..4], b"edge");
     memory::drop_slot(0);
+/// memfd_create and MAP_SHARED (memory.rs `Shm`): Ladybird's shared bitmaps
+/// (Core::AnonymousBuffer) and LibIPC's large payloads are one memfd that
+/// two processes map. Its pages are the same in both, in the runtime's
+/// reads and writes too, and stay out of every app's own pages and family.
+#[test]
+fn a_memfd_mapped_shared_is_the_same_memory_in_two_apps() {
+    let phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let mut b = started(1, "b");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let free = phone.borrow().server.pool.available();
+    let shm = memory::Shm::new().expect("a memfd");
+    let page = shm.page;
+    let len = 3 * page;
+    shm.resize(len).unwrap();
+    assert_eq!(shm.size(), len);
+    shm.write(page + 5, b"from the runtime").unwrap();
+    let family = |phone: &Rc<RefCell<Phone>>, j: usize| phone.borrow().server.spaces[j].as_ref().unwrap().family();
+    let (fa, fb) = (family(&phone, 0), family(&phone, 1));
+    // Each app maps it where its mmap put it.
+    let at_a = a.free_range(len).unwrap();
+    a.add(at_a, at_a + len, PROT_READ | PROT_WRITE);
+    a.map_shm(at_a, &shm, 0, 3).expect("mapped in a");
+    let at_b = b.free_range(len).unwrap() - 0x10000;
+    b.add(at_b, at_b + len, PROT_READ | PROT_WRITE);
+    b.map_shm(at_b, &shm, 0, 3).expect("mapped in b");
+    let mut got = [0u8; 16];
+    assert!(b.read(&mut k, &mut p, at_b + page + 5, &mut got));
+    assert_eq!(&got, b"from the runtime");
+    // A store in one app is seen by the other and by read(2) of the memfd.
+    assert!(a.write(&mut k, &mut p, at_a + 2 * page, b"painted by app a"));
+    assert!(b.read(&mut k, &mut p, at_b + 2 * page, &mut got));
+    assert_eq!(&got, b"painted by app a");
+    assert_eq!(shm.read(2 * page, 16), b"painted by app a");
+    assert_eq!(shm.read(len - 4, 100).len(), 4, "a read stops at the end");
+    // Nobody's family pays for it, and its pages are no app's to MAP.
+    assert_eq!((family(&phone, 0), family(&phone, 1)), (fa, fb));
+    let shared = (0..PAGES as u32).find(|&i| procmgr::ledger().owner(i) == frames::SHARED).expect("a shared page");
+    let mmap = 0x3000_0000;
+    assert_eq!(ask(proto::ADD, 0, PROT_READ | PROT_WRITE, &[mmap, mmap + 0x10000]).op, 0);
+    assert_eq!(ask(proto::MAP, 0, shared, &[mmap]).op as i32, -13, "a shared page through MAP");
+    // Not outside an app's regions, nor past the object.
+    assert_eq!(ask(proto::SHM_MAP, 0, shm.id, &[0, 0, 1]).op as i32, proto::EFAULT);
+    assert_eq!(ask(proto::SHM_MAP, 0, shm.id, &[mmap, 2, 2]).op as i32, proto::EINVAL);
+    // fork keeps it shared with the child, as Linux does.
+    let mut child = Space::new(&mut k, 2).unwrap();
+    assert!(a.fork_into(&mut child, &mut k, &mut p).is_ok());
+    assert!(child.write(&mut k, &mut p, at_a, b"child"));
+    assert!(b.read(&mut k, &mut p, at_b, &mut got[..5]));
+    assert_eq!(&got[..5], b"child");
+    // The last descriptor closing leaves the mappings working; their pages
+    // return to the pool with the last of them.
+    drop(shm);
+    assert!(a.read(&mut k, &mut p, at_a + 2 * page, &mut got));
+    assert_eq!(&got, b"painted by app a");
+    a.remove(&mut k, &mut p, at_a, at_a + len);
+    memory::drop_slot(2);
+    assert!(b.read(&mut k, &mut p, at_b + 2 * page, &mut got));
+    assert_eq!(&got, b"painted by app a", "a page went while app b mapped it");
+    b.remove(&mut k, &mut p, at_b, at_b + len);
+    assert_eq!(procmgr::ledger().shared, 0, "shared pages left behind");
+    assert!(procmgr::ledger().owner(shared) == 0);
+    memory::drop_slot(0);
+    memory::drop_slot(1);
+    let _ = free;
+}
+
+/// ftruncate shrinking a memfd zeroes what it cut off, an object never
+/// written takes no page, and all of them together have a bound.
+#[test]
+fn a_memfd_shrinks_to_zeros_and_shared_memory_is_bounded() {
+    let phone = manager(PAGES);
+    let free = phone.borrow().server.pool.available();
+    let shm = memory::Shm::new().unwrap();
+    let page = shm.page;
+    shm.write(0, &vec![0xaa; (2 * page) as usize]).unwrap();
+    shm.resize(page + 10).unwrap();
+    shm.resize(2 * page).unwrap();
+    let back = shm.read(0, (2 * page) as usize);
+    assert!(back[..(page + 10) as usize].iter().all(|&b| b == 0xaa));
+    assert!(back[(page + 10) as usize..].iter().all(|&b| b == 0), "cut bytes came back");
+    // A big, untouched object holds no memory.
+    let big = memory::Shm::new().unwrap();
+    big.resize(64 * page).unwrap();
+    assert_eq!(phone.borrow().server.pool.available(), free - 2);
+    assert!(big.read(10 * page, 8).iter().all(|&b| b == 0));
+    // Past the bound on shared memory: EFBIG for the length, ENOMEM for pages.
+    let cap = u64::from(phone.borrow().server.shm_cap);
+    assert_eq!(big.resize((cap + 1) * page), Err(proto::EFBIG));
+    big.resize(cap * page).unwrap();
+    let mut wrote = 0;
+    while big.write(wrote * page, b"x").is_ok() {
+        wrote += 1;
+        assert!(wrote <= cap);
+    }
+    assert_eq!(wrote, cap - 2, "the bound counts every object's pages");
+    drop(big);
+    drop(shm);
+    assert_eq!(phone.borrow().server.pool.available(), free);
+    assert_eq!(procmgr::ledger().shared, 0);
 }

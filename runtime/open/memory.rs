@@ -519,6 +519,90 @@ impl Space {
     }
 }
 
+/// A memfd_create file: a shared memory object of the process manager's
+/// (proto.rs SHM_*), whose pages any number of apps map at once with
+/// MAP_SHARED and which read, write and ftruncate reach through the window.
+/// Its descriptors (dup, fork, posix_spawn, SCM_RIGHTS) share one `Shm`;
+/// the object goes when the last one closes, its pages when no app maps
+/// them any more.
+pub struct Shm {
+    pub id: u32,
+    /// The process manager's page size: offsets of shared mappings.
+    pub page: u64,
+    size: core::cell::Cell<u64>,
+}
+impl Shm {
+    pub fn new() -> Result<Shm, i32> {
+        let r = call(request(SHM_NEW, 0, 0, 0, &[]));
+        status(&r)?;
+        Ok(Shm { id: r.value, page: words(&r)[0].max(1), size: core::cell::Cell::new(0) })
+    }
+    pub fn size(&self) -> u64 {
+        self.size.get()
+    }
+    /// ftruncate: the bytes past a shorter length read as zeros if it grows again.
+    pub fn resize(&self, len: u64) -> Result<(), i32> {
+        let old = self.size.get();
+        status(&call(request(SHM_SIZE, 0, self.id, 0, &[len.div_ceil(self.page)])))?;
+        if len < old && len % self.page != 0 {
+            let tail = (self.page - len % self.page).min(old - len) as usize;
+            if !self.write_at(len, &alloc::vec![0u8; tail]) {
+                return Err(ENOMEM);
+            }
+        }
+        self.size.set(len);
+        Ok(())
+    }
+    fn write_at(&self, off: u64, data: &[u8]) -> bool {
+        let mut done = 0;
+        while done < data.len() {
+            let n = (data.len() - done).min(proto::WINDOW);
+            with(|l| l.window()[..n].copy_from_slice(&data[done..done + n]));
+            if status(&call(request(SHM_WRITE, 0, self.id, 0, &[off + done as u64, n as u64]))).is_err() {
+                return false;
+            }
+            done += n;
+        }
+        true
+    }
+    /// pwrite: the file grows to hold it.
+    pub fn write(&self, off: u64, data: &[u8]) -> Result<(), i32> {
+        let end = off.checked_add(data.len() as u64).ok_or(EFBIG)?;
+        if end > self.size.get() {
+            self.resize(end)?;
+        }
+        if self.write_at(off, data) { Ok(()) } else { Err(ENOMEM) }
+    }
+    /// pread: at most `max` bytes, none past the end.
+    pub fn read(&self, off: u64, max: usize) -> Vec<u8> {
+        let end = off.saturating_add(max as u64).min(self.size.get());
+        let mut out = alloc::vec![0u8; end.saturating_sub(off) as usize];
+        let mut done = 0;
+        while done < out.len() {
+            let n = (out.len() - done).min(proto::WINDOW);
+            if status(&call(request(SHM_READ, 0, self.id, 0, &[off + done as u64, n as u64]))).is_err() {
+                out.truncate(done);
+                break;
+            }
+            with(|l| out[done..done + n].copy_from_slice(&l.window()[..n]));
+            done += n;
+        }
+        out
+    }
+}
+impl Drop for Shm {
+    fn drop(&mut self) {
+        call(request(SHM_FREE, 0, self.id, 0, &[]));
+    }
+}
+impl Space {
+    /// mmap(MAP_SHARED) of `shm`: `count` of its pages from page `first`,
+    /// at `va`, inside a region mmap has added.
+    pub fn map_shm(&mut self, va: Va, shm: &Shm, first: u64, count: u64) -> Result<(), i32> {
+        status(&call(request(SHM_MAP, self.index, shm.id, 0, &[va, first, count])))
+    }
+}
+
 /// Load an ELF program into `space` (procmgr.rs `load`, done by the process
 /// manager from the bytes sent here): its first window, its loader's, the
 /// layout, every segment's file bytes, then argv and envp.

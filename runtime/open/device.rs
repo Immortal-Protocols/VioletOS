@@ -50,8 +50,10 @@ pub enum Kind {
     /// entries (EPOLLET), the readiness last reported, so only changes wake.
     Epoll { interest: Vec<(i32, u32, u64)>, reported: Vec<(i32, u32)> },
     EventFd { count: u64 },
-    /// Anonymous memory-backed file (`memfd_create`) with Linux seal flags.
-    MemFd { data: Rc<RefCell<Vec<u8>>>, seals: Rc<RefCell<u32>> },
+    /// Anonymous memory-backed file (`memfd_create`) with Linux seal flags:
+    /// a shared memory object of the process manager's (memory.rs `Shm`),
+    /// which MAP_SHARED maps into every process that holds it.
+    MemFd { shm: Rc<super::memory::Shm>, seals: Rc<RefCell<u32>> },
     Pipe { buffer: Rc<RefCell<VecDeque<u8>>>, write: bool, peer_open: Rc<RefCell<u32>> },
     /// A TCP socket: its slot once connect (or a network listen) was called,
     /// the peer, the address it is bound to, whether it is AF_INET6, and, for
@@ -1063,12 +1065,7 @@ impl Runtime {
                 let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
             }
-            Kind::MemFd { data, .. } => {
-                let d = data.borrow();
-                let start = usize::try_from(offset).unwrap_or(usize::MAX).min(d.len());
-                let end = start.saturating_add(len.min(RW_SLICE) as usize).min(d.len());
-                d[start..end].to_vec()
-            }
+            Kind::MemFd { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),
             Kind::Random => {

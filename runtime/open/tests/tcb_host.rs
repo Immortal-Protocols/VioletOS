@@ -365,7 +365,10 @@ fn owners_and_counts_cannot_overflow_into_each_other() {
     assert_eq!(f.claim(OWNERS, 1), Err(Refused::Count));
     assert_eq!(f.claim(u32::MAX, 1), Err(Refused::Count));
     assert_eq!(f.owner(1), 0);
-    let top = OWNERS - 1;
+    // The two highest owners are shared memory's (SHARED, ORPHAN): no space claims as them.
+    assert_eq!(f.claim(OWNERS - 1, 1), Err(Refused::Count));
+    assert_eq!(f.claim(OWNERS - 2, 1), Err(Refused::Count));
+    let top = OWNERS - 3;
     for n in 0..4095 {
         assert_eq!(f.claim(top, 1), Ok(()), "mapping {n}");
     }
@@ -418,4 +421,30 @@ fn random_operations_match_a_model() {
     for owner in 1..=5 {
         assert_eq!(f.held_by(owner), model.iter().filter(|m| m.0 == owner).count());
     }
+}
+
+/// Shared memory pages (memfd): no space claims them, they count their
+/// mappings in every space, and come free only when the object is gone and
+/// the last mapping too.
+#[test]
+fn shared_pages_are_mapped_only_as_shared_and_freed_last() {
+    let mut f = Frames::new(10, 20);
+    assert_eq!(f.share(5), Err(Refused::Range));
+    assert_eq!(f.claim(3, 12), Ok(()));
+    assert_eq!(f.share(12), Err(Refused::Held), "a space's page joined shared memory");
+    assert_eq!(f.map_shared(12), Err(Refused::Held), "a space's page mapped as shared");
+    assert_eq!(f.share(11), Ok(()));
+    assert_eq!(f.shared, 1);
+    assert_eq!(f.claim(3, 11), Err(Refused::Held), "a shared page claimed by a space");
+    assert_eq!((f.map_shared(11), f.map_shared(11)), (Ok(()), Ok(())));
+    assert!(!f.unmap_shared(11));
+    assert!(!f.orphan(11), "freed while still mapped");
+    assert_eq!(f.claim(4, 11), Err(Refused::Held), "an orphan claimed by a space");
+    assert!(f.unmap_shared(11), "the last mapping of an orphan frees it");
+    assert_eq!((f.owner(11), f.shared), (0, 0));
+    assert!(!f.unmap_shared(11));
+    // An object let go before any mapping frees its page at once.
+    assert_eq!(f.share(13), Ok(()));
+    assert!(f.orphan(13));
+    assert_eq!(f.owner(13), 0);
 }

@@ -25,7 +25,11 @@ use super::vma;
 const _: () = assert!(vdso64::OFFSET as usize + vdso64::LEN <= super::signal64::GATE_OFFSET as usize);
 const _: () = assert!(vdso64::VVAR & !0xfff == super::signal64::GATE_OFFSET & !0xfff);
 use crate::protocol::Message;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+
+/// A shared memory object's page that has no pool page yet.
+const NO_PAGE: u32 = u32::MAX;
 
 /// Kernel objects: each app's CNode holds one badged fault endpoint per thread.
 pub const APP_CNODE_BITS: u32 = 8;
@@ -66,6 +70,12 @@ pub struct Server {
     loadable: Vec<bool>,
     /// One app's most pages (procmgr.rs `Space::cap`).
     pub app_cap: u32,
+    /// Shared memory objects (SHM_*): each one's pool pages, NO_PAGE for a
+    /// page not written or mapped yet. Their pages belong to no space and count
+    /// in no family; all of them together hold at most `shm_cap` pages.
+    shm: BTreeMap<u32, Vec<u32>>,
+    next_shm: u32,
+    pub shm_cap: u32,
     pub served: u32,
     pub denied: u32,
 }
@@ -85,6 +95,9 @@ impl Server {
             load: None,
             loadable: alloc::vec![false; n],
             app_cap: (app_pages - app_pages / 8) as u32,
+            shm: BTreeMap::new(),
+            next_shm: 1,
+            shm_cap: (app_pages / 4) as u32,
             served: 0,
             denied: 0,
         }
@@ -143,6 +156,9 @@ impl Server {
         let none = Ans::default();
         let value = |v: u32| Ans { value: v, ..Ans::default() };
         let word = |v: u64| Ans { word: v, ..Ans::default() };
+        if (SHM_NEW..=SHM_FREE).contains(&m.op) {
+            return self.shared(j, m.op, m.value, w, window);
+        }
         // Requests about an address space need one in the slot.
         let present = self.spaces[j].is_some();
         if !present && !matches!(m.op, NEW | DROP | DESTROY) {
@@ -562,6 +578,117 @@ impl Server {
         }
         self.surfaces[j] = pages;
         Ok(())
+    }
+
+    /// Shared memory objects (proto.rs SHM_*), for the Open Runtime's memfd
+    /// descriptors. Their pages are frames.rs SHARED: no space holds them,
+    /// so only SHM_MAP maps them, and only into the slot the runtime names.
+    fn shared(&mut self, j: usize, op: u32, id: u32, w: [u64; 4], window: &mut [u8]) -> Result<Ans, i32> {
+        if op == SHM_NEW {
+            if self.shm.len() >= SHM_OBJECTS {
+                return Err(ENOMEM);
+            }
+            let id = self.next_shm;
+            self.next_shm = self.next_shm.checked_add(1).unwrap_or(1);
+            if self.shm.contains_key(&id) {
+                return Err(ENOMEM);
+            }
+            self.shm.insert(id, Vec::new());
+            return Ok(Ans { value: id, arg: 0, word: sys::PAGE as u64 });
+        }
+        let cap = self.shm_cap;
+        let Some(pages) = self.shm.get_mut(&id) else { return Err(EINVAL) };
+        let pool = &mut self.pool;
+        // A page of the object, taken from the pool the first time it is needed.
+        fn page(pool: &mut Pool, pages: &mut [u32], n: usize, cap: u32) -> Result<u32, i32> {
+            if pages[n] == NO_PAGE {
+                if procmgr::ledger().shared >= cap {
+                    return Err(ENOMEM);
+                }
+                let index = loop {
+                    let index = pool.take().ok_or(ENOMEM)?;
+                    if procmgr::ledger().owner(index) == 0 {
+                        break index;
+                    }
+                };
+                if procmgr::ledger().share(index).is_err() {
+                    pool.give_back(index);
+                    return Err(ENOMEM);
+                }
+                pages[n] = index;
+            }
+            Ok(pages[n])
+        }
+        let none = Ans::default();
+        match op {
+            SHM_SIZE => {
+                let n = usize::try_from(w[0]).map_err(|_| EFBIG)?;
+                if n > cap as usize {
+                    return Err(EFBIG);
+                }
+                if n < pages.len() {
+                    for index in pages.drain(n..) {
+                        if index != NO_PAGE && procmgr::ledger().orphan(index) {
+                            pool.give_back(index);
+                        }
+                    }
+                } else {
+                    pages.resize(n, NO_PAGE);
+                }
+                Ok(none)
+            }
+            SHM_READ | SHM_WRITE => {
+                let (off, len) = (w[0], w[1] as usize);
+                let end = off.checked_add(len as u64).ok_or(EINVAL)?;
+                if len > WINDOW || end > (pages.len() * sys::PAGE) as u64 {
+                    return Err(EINVAL);
+                }
+                let mut done = 0;
+                while done < len {
+                    let at = off as usize + done;
+                    let (n, within) = (at / sys::PAGE, at % sys::PAGE);
+                    let piece = (sys::PAGE - within).min(len - done);
+                    let buf = &mut window[done..done + piece];
+                    if op == SHM_WRITE {
+                        let index = page(pool, pages, n, cap)?;
+                        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), (page_va(index) + within) as *mut u8, piece) };
+                    } else if pages[n] == NO_PAGE {
+                        buf.fill(0);
+                    } else {
+                        unsafe { core::ptr::copy_nonoverlapping((page_va(pages[n]) + within) as *const u8, buf.as_mut_ptr(), piece) };
+                    }
+                    done += piece;
+                }
+                Ok(none)
+            }
+            SHM_MAP => {
+                let (va, first, count) = (w[0], w[1] as usize, w[2] as usize);
+                let s = self.spaces.get_mut(j).and_then(|s| s.as_mut()).ok_or(EINVAL)?;
+                let page_bytes = sys::PAGE as Va;
+                if va % page_bytes != 0 || first.checked_add(count).map_or(true, |e| e > pages.len()) {
+                    return Err(EINVAL);
+                }
+                let end = va.checked_add(count as Va * page_bytes).ok_or(EINVAL)?;
+                // Only into the app's own regions, as mmap placed them.
+                if end > s.layout.user_top || (0..count).any(|n| s.find(va + n as Va * page_bytes).is_none()) {
+                    return Err(EFAULT);
+                }
+                for n in 0..count {
+                    let index = page(pool, pages, first + n, cap)?;
+                    s.map_shared(&mut self.k, pool, va + n as Va * page_bytes, index)?;
+                }
+                Ok(none)
+            }
+            SHM_FREE => {
+                for index in self.shm.remove(&id).unwrap_or_default() {
+                    if index != NO_PAGE && procmgr::ledger().orphan(index) {
+                        self.pool.give_back(index);
+                    }
+                }
+                Ok(none)
+            }
+            _ => Err(EINVAL),
+        }
     }
 
     /// mmap of /dev/violet/screen: one of slot `j`'s own surface pages, and

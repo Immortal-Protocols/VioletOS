@@ -754,7 +754,7 @@ impl Runtime {
                     let f = f.borrow();
                     match &f.kind {
                         Kind::File { path } => self.fs.stat_as(&self.who(i, path), path).map_or(0, |s| s.size) as i64,
-                        Kind::MemFd { data, .. } => data.borrow().len() as i64,
+                        Kind::MemFd { shm, .. } => shm.size() as i64,
                         Kind::Dir { .. } => 0,
                         _ => return Done(ESPIPE),
                     }
@@ -911,13 +911,14 @@ impl Runtime {
                     let f = f.borrow();
                     match &f.kind {
                         Kind::File { path } => path.clone(),
-                        Kind::MemFd { data, seals } => {
+                        Kind::MemFd { shm, seals } => {
                             let s = *seals.borrow();
-                            let cur = data.borrow().len() as u64;
-                            if (s & 8 != 0) || (len < cur && s & 2 != 0) || (len > cur && s & 4 != 0) {
+                            let cur = shm.size();
+                            // F_SEAL_SHRINK (2), F_SEAL_GROW (4); F_SEAL_WRITE does not stop a resize.
+                            if (len < cur && s & 2 != 0) || (len > cur && s & 4 != 0) {
                                 return Done(EPERM);
                             }
-                            return Done(super::vma::resize_file(&mut data.borrow_mut(), len, true).err().unwrap_or(0));
+                            return Done(shm.resize(len).err().unwrap_or(0));
                         }
                         _ => return Done(EINVAL),
                     }
@@ -1075,11 +1076,11 @@ impl Runtime {
                     return Done(EINVAL);
                 }
                 let seals = if flags & 2 != 0 { 0u32 } else { 1u32 }; // F_SEAL_SEAL when sealing not requested
-                let mut f = OpenFile::new(
-                    Kind::MemFd { data: Rc::new(RefCell::new(Vec::new())), seals: Rc::new(RefCell::new(seals)) },
-                    2, // O_RDWR
-                );
-                let _ = &mut f;
+                let shm = match super::memory::Shm::new() {
+                    Ok(s) => Rc::new(s),
+                    Err(e) => return Done(e),
+                };
+                let f = OpenFile::new(Kind::MemFd { shm, seals: Rc::new(RefCell::new(seals)) }, 2 /* O_RDWR */);
                 let fd = self.install(i, f, 0);
                 if fd >= 0 && flags & 1 != 0 {
                     self.set_cloexec(i, fd, true);
@@ -1524,27 +1525,19 @@ impl Runtime {
                 }
                 len as i32
             }
-            Kind::MemFd { data: mem, seals } => {
-                let s = *seals.borrow();
+            Kind::MemFd { shm, seals } => {
+                let (shm, s) = (shm.clone(), *seals.borrow());
                 if s & 8 != 0 {
                     return EPERM;
                 }
-                let mem = mem.clone();
-                let cur_off = f.offset;
-                let end = {
-                    let mut d = mem.borrow_mut();
-                    let start = if flags & O_APPEND != 0 { d.len() as u64 } else { at.unwrap_or(cur_off) };
-                    let end = start.saturating_add(data.len() as u64);
-                    if end > d.len() as u64 && s & 4 != 0 {
-                        return EPERM;
-                    }
-                    if let Err(e) = super::vma::resize_file(&mut d, end, false) {
-                        return e;
-                    }
-                    let pos = start as usize;
-                    d[pos..pos + data.len()].copy_from_slice(&data);
-                    end
-                };
+                let start = if flags & O_APPEND != 0 { shm.size() } else { at.unwrap_or(f.offset) };
+                let end = start.saturating_add(data.len() as u64);
+                if end > shm.size() && s & 4 != 0 {
+                    return EPERM;
+                }
+                if let Err(e) = shm.write(start, &data) {
+                    return e;
+                }
                 if at.is_none() {
                     f.offset = end;
                 }
@@ -1756,6 +1749,37 @@ impl Runtime {
         }
         if flags & MAP_ANONYMOUS == 0 {
             let Some(f) = self.file(i, fd) else { return Done(EBADF) };
+            let memfd = match &f.borrow().kind {
+                Kind::MemFd { shm, seals } => Some((shm.clone(), *seals.borrow())),
+                _ => None,
+            };
+            if let Some((shm, seals)) = memfd {
+                // F_SEAL_WRITE (8), F_SEAL_FUTURE_WRITE (16): no writable shared mapping.
+                let shared = flags & MAP_SHARED != 0; // MAP_SHARED or MAP_SHARED_VALIDATE
+                let mapped = if shared && prot & 2 != 0 && seals & 0x18 != 0 {
+                    Err(EPERM)
+                } else if !shared {
+                    Ok(false)
+                } else if u64::from(offset) % shm.page != 0 || start % shm.page != 0 {
+                    Err(EINVAL)
+                } else {
+                    // The object's own pages, in every process that maps it
+                    // (Core::AnonymousBuffer, LibIPC payloads). Pages past
+                    // the end of the file get private zero pages.
+                    let first = u64::from(offset) / shm.page;
+                    let count = len.div_ceil(shm.page).min(shm.size().div_ceil(shm.page).saturating_sub(first));
+                    let app = self.apps[i].as_mut().unwrap();
+                    if count == 0 { Ok(true) } else { app.space.map_shm(start, &shm, first, count).map(|()| true) }
+                };
+                match mapped {
+                    Ok(true) => return address_answer(start),
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, start, start + len);
+                        return Done(e);
+                    }
+                }
+            }
             let data = match &f.borrow().kind {
                 Kind::File { path } => {
                     // A mapping reads the file: not through a write-only descriptor (as on Linux).
@@ -1764,18 +1788,10 @@ impl Runtime {
                     let who = self.who(i, &path);
                     self.fs.read_at_as(&who, &path, offset as u64, usize::try_from(len).unwrap_or(usize::MAX))
                 }
-                Kind::MemFd { data, seals } => {
-                    if prot & 2 != 0 && *seals.borrow() & 8 != 0 {
-                        return Done(EPERM);
-                    }
-                    let d = data.borrow();
-                    let start = (offset as usize).min(d.len());
-                    let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX)).min(d.len());
-                    Some(d[start..end].to_vec())
-                }
+                Kind::MemFd { shm, .. } => Some(shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX))),
                 _ => return Done(ENODEV),
             };
-            let _ = MAP_SHARED; // Shared file mappings are not written back.
+            // Shared mappings of other files are not written back.
             if let Some(data) = data {
                 let app = self.apps[i].as_mut().unwrap();
                 // The runtime writes the file in, even if the mapping is read-only.
@@ -1832,7 +1848,7 @@ impl Runtime {
         let Some(f) = self.file(i, fd) else { return EBADF };
         let st = match &f.borrow().kind {
             Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
-            Kind::MemFd { data, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: data.borrow().len() as u64, mtime: 0, inode: fd as u64 + 1 }),
+            Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
             _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1 }),
         };
         match st {

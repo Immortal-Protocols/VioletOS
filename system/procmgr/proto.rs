@@ -119,6 +119,29 @@ pub const POKE_CODE: u32 = 29;
 /// word (vdso64.rs `publish`) while the app may be reading it.
 pub const CLOCK64: u32 = 40;
 
+// ---- shared memory objects (memfd_create) ----
+// Pages the process manager keeps for no address space, which any number of
+// apps may map at once (MAP_SHARED): the Open Runtime's memfd descriptors,
+// passed between processes by fork, posix_spawn and SCM_RIGHTS. These name
+// no slot (`key` is ignored except by SHM_MAP).
+/// A new, empty object: answered `value` its id, words [the page size].
+pub const SHM_NEW: u32 = 30;
+/// Object `value` is words[0] pages long now (pages past it leave it).
+pub const SHM_SIZE: u32 = 31;
+/// Bytes of object `value` at offset words[0], words[1] long (at most the
+/// window), into or out of the window. A page never written reads as zeros.
+pub const SHM_READ: u32 = 32;
+pub const SHM_WRITE: u32 = 33;
+/// Pages [words[1], words[1] + words[2]) of object `value` mapped into slot
+/// `key` from words[0] on, inside its regions, with their rights.
+pub const SHM_MAP: u32 = 34;
+/// The Open Runtime let go of object `value`: its pages go back to the pool
+/// as soon as no app maps them.
+pub const SHM_FREE: u32 = 35;
+/// Shared memory objects at once, and errors only they answer.
+pub const SHM_OBJECTS: usize = 4096;
+pub const EFBIG: i32 = -27;
+
 /// LOAD steps. HEAD: the first bytes of image `arg` (0 the program, 1 its
 /// loader) in the window, words [the file's length, the bytes sent].
 /// BEGIN: the layout in the window (`encode_layout`): every region is

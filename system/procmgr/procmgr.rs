@@ -46,6 +46,9 @@ struct Page {
     cap: u32,
     /// Pages a device owns (the screen) go back to it, not to the pool.
     owned: bool,
+    /// A shared memory object's page (frames.rs SHARED): counted in no
+    /// family, and given back only when its object and last mapping are gone.
+    shared: bool,
     /// How the app's mapping is set up now (vma::HW_*).
     hw: u8,
 }
@@ -267,7 +270,7 @@ impl Space {
             k.release(cap);
             return Err(e);
         }
-        let mut page = Page { pool: index, cap, owned, hw: HW_NONE };
+        let mut page = Page { pool: index, cap, owned, shared: false, hw: HW_NONE };
         let hw = want(&self.vmas, p);
         set(self.pd, p, &mut page, hw);
         if page.hw != hw {
@@ -281,11 +284,59 @@ impl Space {
         Ok(())
     }
 
+    /// Map page `index` of a shared memory object (frames.rs SHARED) at the
+    /// page holding `va`, with the rights the regions there call for. Only
+    /// a shared object's page: any other is refused by the ledger.
+    pub fn map_shared(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va, index: u32) -> Result<(), i32> {
+        let p = page_of(va);
+        if va >= self.layout.user_top {
+            return Err(EACCES);
+        }
+        if self.pages.contains_key(&p) {
+            return Err(EEXIST);
+        }
+        if ledger().map_shared(index).is_err() {
+            return Err(EACCES);
+        }
+        let undo = |pool: &mut Pool| {
+            if ledger().unmap_shared(index) {
+                pool.give_back(index);
+            }
+        };
+        if let Err(e) = self.table(k, va) {
+            undo(pool);
+            return Err(e);
+        }
+        let cap = k.slot();
+        if let Err(e) = sys::copy(cap, pool.cap(index)) {
+            k.release(cap);
+            undo(pool);
+            return Err(e);
+        }
+        let mut page = Page { pool: index, cap, owned: false, shared: true, hw: HW_NONE };
+        let hw = want(&self.vmas, p);
+        set(self.pd, p, &mut page, hw);
+        if page.hw != hw {
+            sys::delete(cap);
+            k.release(cap);
+            undo(pool);
+            return Err(ENOMEM);
+        }
+        self.pages.insert(p, page);
+        Ok(())
+    }
+
     fn unmap_page(&mut self, k: &mut Kernel, pool: &mut Pool, p: u64) {
         if let Some(page) = self.pages.remove(&p) {
             sys::delete(page.cap);
-            ledger().release(self.pd, page.pool);
             k.release(page.cap);
+            if page.shared {
+                if ledger().unmap_shared(page.pool) {
+                    pool.give_back(page.pool);
+                }
+                return;
+            }
+            ledger().release(self.pd, page.pool);
             if page.owned {
                 self.owned -= 1;
                 self.family.set(self.family.get() - 1);
@@ -407,7 +458,8 @@ impl Space {
     /// fork(2): give `child` (a new, empty space) a copy of this one: its
     /// regions, layout and break, and a copy of every page it owns, the
     /// trampoline page included. Pages a device owns (the screen surface)
-    /// are not copied and their regions are dropped. Nothing is shared, so
+    /// are not copied and their regions are dropped. Pages of shared memory
+    /// objects are mapped in the child too; nothing else is shared, so
     /// nothing needs copy-on-write. On error the caller destroys `child`.
     pub fn fork_into(&self, child: &mut Space, k: &mut Kernel, pool: &mut Pool) -> Result<(), i32> {
         // The child's pages count with this family's: fork fails (ENOMEM)
@@ -421,8 +473,12 @@ impl Space {
         child.brk_start = self.brk_start;
         child.brk = self.brk;
         child.vmas = self.vmas.clone();
-        for (&p, _) in self.pages.iter().filter(|(_, page)| !page.owned) {
+        for (&p, _) in self.pages.iter().filter(|(_, page)| !page.owned && !page.shared) {
             vma::carve(&mut child.vmas, p << PAGE_BITS, (p << PAGE_BITS).saturating_add(PAGE as Va));
+        }
+        // Shared memory (MAP_SHARED of a memfd) stays shared with the child, as on Linux.
+        for (&p, page) in self.pages.iter().filter(|(_, page)| page.shared) {
+            child.map_shared(k, pool, p << PAGE_BITS, page.pool)?;
         }
         for (&p, page) in self.pages.iter().filter(|(_, page)| page.owned) {
             // Checked before the copy: the parent's bytes never land in a page another space holds.
