@@ -189,7 +189,7 @@ fn the_runtimes_copy_of_the_regions_follows_the_process_manager() {
     a.remove(&mut k, &mut p, a.layout.stubs - 0x10000, a.layout.stubs + 0x20000);
     let server_vmas = phone.borrow().server.spaces[0].as_ref().unwrap().vmas.clone();
     assert_eq!(a.vmas, server_vmas);
-    let mut fresh = Space { near: Default::default(), index: 0, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new() };
+    let mut fresh = Space { near: Default::default(), index: 0, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new(), files: Vec::new() };
     assert!(fresh.refresh());
     assert_eq!((fresh.vmas, fresh.brk), (server_vmas, a.brk));
 }
@@ -636,4 +636,215 @@ fn a_memfd_shrinks_to_zeros_and_shared_memory_is_bounded() {
     drop(shm);
     assert_eq!(phone.borrow().server.pool.available(), free);
     assert_eq!(procmgr::ledger().shared, 0);
+}
+
+/// A file `pages` pages long whose page n is all byte n (and n as a word at
+/// its start), as a library of the system image would be: `Source::Bytes`.
+fn sealed_file(pages: usize, page: usize) -> &'static [u8] {
+    let mut b = Vec::with_capacity(pages * page);
+    for n in 0..pages {
+        let mut p = vec![n as u8; page];
+        p[..4].copy_from_slice(&(n as u32).to_le_bytes());
+        b.extend_from_slice(&p);
+    }
+    Box::leak(b.into_boxed_slice())
+}
+
+/// The hardware rights of slot `j`'s page at `va`: (writable, executable).
+fn rights(phone: &Rc<RefCell<Phone>>, j: usize, va: u64) -> Option<(bool, bool)> {
+    kernel::sys::at(phone.borrow().server.spaces[j].as_ref().unwrap().pd, va)
+}
+
+fn word_at(s: &mut Space, va: u64) -> u32 {
+    let (mut k, mut p) = (Kernel::new(), ());
+    let mut b = [0u8; 4];
+    assert!(s.read(&mut k, &mut p, va, &mut b), "read at {va:#x}");
+    u32::from_le_bytes(b)
+}
+
+/// Libraries from `/lib` and sealed bundles (memory.rs `FileObj`, proto.rs
+/// FILE_*): mmap reads nothing; the first touch of a page brings in its
+/// window of the file, once, into a page cache every app mapping that file
+/// shares and no family pays for; a copy for a system call sees the file's
+/// bytes, not zeros. Ladybird's helper processes map the same liblagom-*.so
+/// files (about 255 MB of them) this way.
+#[test]
+fn a_sealed_file_is_paged_in_on_first_touch_and_shared_by_every_app_mapping_it() {
+    let phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let mut b = started(1, "b");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let n_pages = 40u64;
+    let len = n_pages * page;
+    let object = Rc::new(memory::FileObj::new("/lib/libx.so\0image".into(), len, memory::Source::Bytes(sealed_file(n_pages as usize, page as usize))).unwrap());
+    let cluster = (proto::WINDOW as u64 / page).max(1);
+    let family = |phone: &Rc<RefCell<Phone>>, j: usize| phone.borrow().server.spaces[j].as_ref().unwrap().family();
+    let (fa, fb) = (family(&phone, 0), family(&phone, 1));
+    let free = phone.borrow().server.pool.available();
+    // musl maps the whole span first: nothing is read for it.
+    let at_a = a.free_range(len).unwrap();
+    a.add(at_a, at_a + len, PROT_READ);
+    a.back(at_a, at_a + len, object.clone(), 0);
+    assert_eq!(phone.borrow().server.pool.available(), free, "mmap read the file");
+    assert_eq!(procmgr::ledger().sealed, 0);
+    // The first touch brings in its window of the file, and only that.
+    let n = 5;
+    assert!(a.fault(&mut k, &mut p, at_a + n * page + 8, Access::Read));
+    assert_eq!(u64::from(procmgr::ledger().sealed), cluster.min(n_pages));
+    let mut got = [0u8; 8];
+    assert!(a.read(&mut k, &mut p, at_a + n * page, &mut got));
+    assert_eq!(got, [n as u8, 0, 0, 0, n as u8, n as u8, n as u8, n as u8]);
+    assert_eq!(rights(&phone, 0, at_a + n * page), Some((false, false)));
+    // A copy for a system call from a page not touched yet: the file's bytes.
+    let far = n_pages - 2;
+    assert_eq!(word_at(&mut a, at_a + far * page), far as u32, "a system call read zeros of a mapped file");
+    let cached = procmgr::ledger().sealed;
+    // A second app mapping the same file takes no page more.
+    let at_b = b.free_range(len).unwrap() - 0x10000;
+    b.add(at_b, at_b + len, PROT_READ);
+    b.back(at_b, at_b + len, object.clone(), 0);
+    let before = phone.borrow().server.pool.available();
+    assert!(b.fault(&mut k, &mut p, at_b + n * page, Access::Read));
+    assert_eq!(word_at(&mut b, at_b + n * page), n as u32);
+    assert_eq!(phone.borrow().server.pool.available(), before, "the second app got pages of its own");
+    assert_eq!(procmgr::ledger().sealed, cached);
+    assert_eq!((family(&phone, 0), family(&phone, 1)), (fa, fb), "a family paid for the page cache");
+    // A filled page is never written again, by any request.
+    memory::host::with(|l| l.window()[..page as usize].fill(0xee));
+    let r = ask(proto::FILE_FILL, 0, object.id, &[n, 1]);
+    assert_eq!((r.op, r.value), (0, 0), "a filled page was filled again");
+    assert_eq!(word_at(&mut b, at_b + n * page + 4), u32::from_le_bytes([n as u8; 4]));
+    // Nor through the memfd requests, nor MAP; and FILE_* takes no memfd.
+    assert_eq!(ask(proto::SHM_WRITE, 0, object.id, &[0, 4]).op as i32, -13);
+    assert_eq!(ask(proto::SHM_MAP, 0, object.id, &[at_a, 0, 1]).op as i32, -13);
+    let sealed = (0..PAGES as u32).find(|&i| procmgr::ledger().owner(i) == frames::SEALED).expect("a sealed page");
+    let mmap = 0x3000_0000;
+    assert_eq!(ask(proto::ADD, 0, PROT_READ | PROT_WRITE, &[mmap, mmap + 0x10000]).op, 0);
+    assert_eq!(ask(proto::MAP, 0, sealed, &[mmap]).op as i32, -13, "a sealed page through MAP");
+    let shm = memory::Shm::new().unwrap();
+    assert_eq!(ask(proto::FILE_FILL, 0, shm.id, &[0, 1]).op as i32, -13);
+    drop(shm);
+    // A writable private mapping (a library's data) gets copies of its own.
+    let data = b.free_range(2 * page).unwrap() - 0x20000;
+    b.add(data, data + 2 * page, PROT_READ | PROT_WRITE);
+    b.back(data, data + 2 * page, object.clone(), n);
+    assert!(b.write(&mut k, &mut p, data + 4, b"relocated"));
+    assert_eq!(word_at(&mut b, data), n as u32, "the rest of the page is the file's");
+    assert_eq!(word_at(&mut a, at_a + n * page + 4), u32::from_le_bytes([n as u8; 4]), "a private write reached the page cache");
+    assert!(family(&phone, 1) > fb);
+    assert_eq!(rights(&phone, 1, data), Some((true, false)));
+    // mprotect to writable over shared pages: still read-only in hardware;
+    // a write makes the app a copy (copy-on-write), the other keeps the file's.
+    a.protect(at_a, at_a + len, PROT_READ | PROT_WRITE).unwrap();
+    assert_eq!(rights(&phone, 0, at_a + n * page), Some((false, false)), "a sealed page mapped writable");
+    assert!(a.fault(&mut k, &mut p, at_a + n * page, Access::Write));
+    assert_eq!(rights(&phone, 0, at_a + n * page), Some((true, false)));
+    assert!(a.write(&mut k, &mut p, at_a + n * page + 4, b"A"));
+    assert!(a.write(&mut k, &mut p, at_a + far * page + 4, b"B"));
+    assert_eq!(word_at(&mut a, at_a + n * page), n as u32, "copy-on-write lost the file's bytes");
+    assert_eq!(word_at(&mut b, at_b + n * page + 4), u32::from_le_bytes([n as u8; 4]), "a write in one app changed another's library");
+    assert_eq!(word_at(&mut b, at_b + far * page + 4), u32::from_le_bytes([far as u8; 4]));
+    // fork shares the cache with the child.
+    let before = procmgr::ledger().sealed;
+    let mut child = Space::new(&mut k, 2).unwrap();
+    assert!(b.fork_into(&mut child, &mut k, &mut p).is_ok());
+    assert_eq!(child.files.len(), b.files.len());
+    assert_eq!(word_at(&mut child, at_b + n * page), n as u32);
+    assert_eq!(procmgr::ledger().sealed, before);
+    memory::drop_slot(2);
+    drop(child);
+    // The pages go back with the last mapping, the object or no object.
+    drop(object);
+    a.remove(&mut k, &mut p, at_a, at_a + len);
+    assert!(procmgr::ledger().sealed > 0, "a page went while app b maps it");
+    assert_eq!(word_at(&mut b, at_b + n * page), n as u32);
+    b.remove(&mut k, &mut p, at_b, at_b + len);
+    b.remove(&mut k, &mut p, data, data + 2 * page);
+    assert!(a.files.is_empty() && b.files.is_empty());
+    assert_eq!(procmgr::ledger().sealed, 0, "sealed pages left behind");
+    assert_eq!(procmgr::ledger().shared, 0);
+    a.remove(&mut k, &mut p, mmap, mmap + 0x10000);
+    assert_eq!(phone.borrow().server.pool.available(), free);
+}
+
+/// musl's loader maps a library's whole span, then each segment again over
+/// it (MAP_FIXED), code read-execute through ADD_CODE: the ranges follow,
+/// each part pages in from its own file offset, code is mapped read-execute
+/// and never writable, and nothing is read before it is touched.
+#[test]
+fn a_library_mapped_span_first_then_segment_by_segment_pages_in_from_the_right_offsets() {
+    let phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let w = memory::WINDOW;
+    // Three 64 KiB windows: read-only data, code, data.
+    let len = 3 * w;
+    let bytes = sealed_file((len / page) as usize, page as usize);
+    let object = Rc::new(memory::FileObj::new("/apps/web/lib/liblagom-web.so.0\0bundle".into(), len, memory::Source::Bytes(bytes)).unwrap());
+    let base = a.free_range(len + w).unwrap();
+    a.add(base, base + len, PROT_READ);
+    a.back(base, base + len, object.clone(), 0);
+    a.remove(&mut k, &mut p, base + w, base + 2 * w);
+    a.add_code(base + w, base + 2 * w).unwrap();
+    a.back(base + w, base + 2 * w, object.clone(), w / page);
+    a.remove(&mut k, &mut p, base + 2 * w, base + 3 * w);
+    a.add(base + 2 * w, base + 3 * w, PROT_READ | PROT_WRITE);
+    a.back(base + 2 * w, base + 3 * w, object.clone(), 2 * w / page);
+    assert_eq!(a.files.len(), 3);
+    assert_eq!(procmgr::ledger().sealed, 0, "a mapping read the file");
+    for part in 0..3 {
+        let off = (w / page - 1) * page;
+        assert_eq!(u64::from(word_at(&mut a, base + part * w + off)), (part * w + off) / page, "part {part} paged in from the wrong offset");
+    }
+    assert!(a.fault(&mut k, &mut p, base + w, Access::Exec));
+    assert_eq!(rights(&phone, 0, base + w), Some((false, true)));
+    assert!(!a.write(&mut k, &mut p, base + w, b"x"), "a write into shared code");
+    assert!(a.write(&mut k, &mut p, base + 2 * w + 8, b"x"));
+    drop(object);
+    a.remove(&mut k, &mut p, base, base + len);
+    assert_eq!(procmgr::ledger().sealed, 0);
+}
+
+/// madvise(MADV_DONTNEED) (memory.rs `discard`): an app's own pages go
+/// back to the pool and its family's count, the region stays and reads
+/// zeros, a file mapping's page its file's bytes again; a memfd's shared
+/// pages keep their contents.
+#[test]
+fn dontneed_gives_an_apps_own_pages_back_and_keeps_shared_memory() {
+    let phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let family = |phone: &Rc<RefCell<Phone>>| phone.borrow().server.spaces[0].as_ref().unwrap().family();
+    let heap = a.free_range(4 * page).unwrap();
+    a.add(heap, heap + 4 * page, PROT_READ | PROT_WRITE);
+    for n in 0..4 {
+        assert!(a.write(&mut k, &mut p, heap + n * page, b"used"));
+    }
+    let (held, free) = (family(&phone), phone.borrow().server.pool.available());
+    a.discard(heap, heap + 4 * page);
+    assert_eq!(family(&phone), held - 4);
+    assert_eq!(phone.borrow().server.pool.available(), free + 4);
+    assert_eq!(word_at(&mut a, heap + page), 0, "a discarded page kept its bytes");
+    // A private file page written, then discarded: the file's bytes again.
+    let object = Rc::new(memory::FileObj::new("/lib/liby.so\0image".into(), 2 * page, memory::Source::Bytes(sealed_file(2, page as usize))).unwrap());
+    let data = a.free_range(2 * page).unwrap() - 0x10000;
+    a.add(data, data + 2 * page, PROT_READ | PROT_WRITE);
+    a.back(data, data + 2 * page, object, 0);
+    assert!(a.write(&mut k, &mut p, data + page, &7u32.to_le_bytes()));
+    assert_eq!(word_at(&mut a, data + page), 7);
+    a.discard(data, data + 2 * page);
+    assert_eq!(word_at(&mut a, data + page), 1);
+    // A memfd mapped shared keeps its page.
+    let shm = memory::Shm::new().unwrap();
+    shm.resize(page).unwrap();
+    let at = a.free_range(page).unwrap() - 0x20000;
+    a.add(at, at + page, PROT_READ | PROT_WRITE);
+    a.map_shm(at, &shm, 0, 1).unwrap();
+    assert!(a.write(&mut k, &mut p, at, b"kept"));
+    a.discard(at, at + page);
+    assert_eq!(shm.read(0, 4), b"kept");
+    assert!(a.holds(at));
 }

@@ -410,13 +410,17 @@ impl Runtime {
             159 | 160 => Done(0),
             398 | 389 | 424 | 434 => Done(ENOSYS),
             242 => {
-                // One CPU.
+                // The cores apps run on (sys.rs `cores`: eight on the
+                // handset): what sysconf(_SC_NPROCESSORS_ONLN) and
+                // Ladybird's thread pools size themselves by.
                 let len = a[1].min(128);
                 let mut mask = alloc::vec![0u8; len as usize];
                 if len == 0 {
                     return Done(EINVAL);
                 }
-                mask[0] = 1;
+                for core in 0..sys::cores().min(len * 8) {
+                    mask[(core / 8) as usize] |= 1 << (core % 8);
+                }
                 if !self.wr(i, v[2], &mask) {
                     return Done(EFAULT);
                 }
@@ -559,7 +563,25 @@ impl Runtime {
                 }
             }
             163 => self.mremap(i, v[0], v[1], v[2], a[3]),
-            220 | 144 | 150 | 151 | 152 | 153 | 390 => Done(0),
+            // madvise: MADV_DONTNEED (4) and MADV_FREE (8) give the pages
+            // back (mimalloc, musl's malloc and LibGC purge this way); a later
+            // touch gets zeros, or a file mapping's bytes again. Other advice
+            // changes nothing.
+            220 => {
+                if v[0] & 0xfff != 0 {
+                    return Done(EINVAL);
+                }
+                let app = self.apps[i].as_mut().unwrap();
+                let Some(end) = round_up(v[1], 4096).and_then(|l| v[0].checked_add(l)) else { return Done(EINVAL) };
+                if matches!(a[2], 4 | 8) && end > v[0] {
+                    if !super::vma::permits(&app.space.vmas, v[0], (end - v[0]) as usize, super::vma::ANY) {
+                        return Done(ENOMEM);
+                    }
+                    app.space.discard(v[0], end);
+                }
+                Done(0)
+            }
+            144 | 150 | 151 | 152 | 153 | 390 => Done(0),
             219 => Done(ENOSYS),
             0xf0002 => {
                 let app = self.apps[i].as_mut().unwrap();
@@ -1790,6 +1812,18 @@ impl Runtime {
                     }
                 }
             }
+            // An immutable file (`/lib`, a sealed bundle's): no byte read now.
+            // Its pages come in as the app first touches them, from the one
+            // page cache every app mapping the file shares (memory.rs FileObj).
+            let lazy = match &f.borrow().kind {
+                Kind::File { path } if super::shield::fd_reads(f.borrow().flags) && u64::from(offset) % sys::PAGE as u64 == 0 => Some(path.clone()),
+                _ => None,
+            };
+            if let Some(object) = lazy.and_then(|path| self.file_object(&path)) {
+                let page = u64::from(offset) / object.page;
+                self.apps[i].as_mut().unwrap().space.back(start, start + len, object, page);
+                return address_answer(start);
+            }
             let data = match &f.borrow().kind {
                 Kind::File { path } => {
                     // A mapping reads the file: not through a write-only descriptor (as on Linux).
@@ -1828,6 +1862,34 @@ impl Runtime {
             }
         }
         address_answer(start)
+    }
+
+    /// The page cache of immutable file `path` (`/lib` and the rest of the
+    /// system image, or a sealed bundle's file): the object an app mapping
+    /// the same file already uses, else a new one. None for any other file
+    /// (its mapping is read in at mmap, as before).
+    fn file_object(&self, path: &str) -> Option<Rc<super::memory::FileObj>> {
+        use super::memory::{FileObj, Source};
+        let local = self.fs.local();
+        if !local.is_immutable_code(path) {
+            return None;
+        }
+        let (key, len, source) = match local.bundle_file(path) {
+            #[cfg(target_os = "none")]
+            Some(b) => (alloc::format!("{}\0bundle {} {} {}", path, b.first_sector, b.offset, b.len), u64::from(b.len), Source::Bundle(*b)),
+            #[cfg(not(target_os = "none"))]
+            Some(_) => return None,
+            None => {
+                let bytes = local.image_bytes(path)?;
+                (alloc::format!("{}\0image {}", path, bytes.len()), bytes.len() as u64, Source::Bytes(bytes))
+            }
+        };
+        for app in self.apps.iter().flatten() {
+            if let Some(f) = app.space.files.iter().find(|f| f.object.key == key) {
+                return Some(f.object.clone());
+            }
+        }
+        FileObj::new(key, len, source).ok().map(Rc::new)
     }
 
     /// mremap(old, old_len, new_len, flags): shrink, or grow in place into

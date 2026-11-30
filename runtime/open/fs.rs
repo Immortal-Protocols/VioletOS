@@ -30,6 +30,7 @@ pub struct Layer {
     pub remote_size: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
 pub struct BundleBacking {
     /// First 512-byte sector of the bundle inside the app store extent.
     pub first_sector: u32,
@@ -425,6 +426,15 @@ impl Fs {
             return false;
         }
         self.image.contains_key(path) || self.bundles.contains_key(path)
+    }
+    /// The bytes of an immutable file of the system image (never a writable
+    /// layer copy), which live as long as this process: what a demand-paged
+    /// mapping of it reads (memory.rs `Source`).
+    pub fn image_bytes(&self, path: &str) -> Option<&'static [u8]> {
+        if self.hidden.contains(path) || self.layer.contains_key(path) {
+            return None;
+        }
+        self.image.get(path).map(|e| e.data)
     }
     /// If `path` is backed by a mounted VBDL1 bundle on Storage, return its sector/offset/len.
     pub fn bundle_file(&self, path: &str) -> Option<&BundleBacking> {

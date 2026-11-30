@@ -25,7 +25,7 @@ use super::vma;
 const _: () = assert!(vdso64::OFFSET as usize + vdso64::LEN <= super::signal64::GATE_OFFSET as usize);
 const _: () = assert!(vdso64::VVAR & !0xfff == super::signal64::GATE_OFFSET & !0xfff);
 use crate::protocol::Message;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 /// A shared memory object's page that has no pool page yet.
@@ -76,6 +76,12 @@ pub struct Server {
     shm: BTreeMap<u32, Vec<u32>>,
     next_shm: u32,
     pub shm_cap: u32,
+    /// The objects of `shm` that are sealed file objects (FILE_*): the page
+    /// cache of `/lib` and sealed bundle files, written once per page and
+    /// never mapped writable. Their pages (frames.rs `sealed`) are bounded
+    /// by `file_cap` apart from the memfd objects' `shm_cap`.
+    files: BTreeSet<u32>,
+    pub file_cap: u32,
     pub served: u32,
     pub denied: u32,
 }
@@ -98,6 +104,8 @@ impl Server {
             shm: BTreeMap::new(),
             next_shm: 1,
             shm_cap: (app_pages / 4) as u32,
+            files: BTreeSet::new(),
+            file_cap: (app_pages / 4) as u32,
             served: 0,
             denied: 0,
         }
@@ -156,7 +164,7 @@ impl Server {
         let none = Ans::default();
         let value = |v: u32| Ans { value: v, ..Ans::default() };
         let word = |v: u64| Ans { word: v, ..Ans::default() };
-        if (SHM_NEW..=SHM_FREE).contains(&m.op) {
+        if (SHM_NEW..=SHM_FREE).contains(&m.op) || (FILE_NEW..=FILE_MAP).contains(&m.op) {
             return self.shared(j, m.op, m.value, w, window);
         }
         // Requests about an address space need one in the slot.
@@ -181,12 +189,12 @@ impl Server {
             THREAD => self.thread(j, m.value, m.arg, w[0] as u32, w[1] as u32).map(|()| none),
             STUB => u32::try_from(w[0]).ok().and_then(|t| s?.stub(k, pool, m.value as usize, t)).map(word).ok_or(ENOMEM),
             FAULT => {
-                let access = match m.value {
+                let access = match m.value & 3 {
                     0 => Access::Read,
                     1 => Access::Write,
                     _ => Access::Exec,
                 };
-                Ok(value(s.ok_or(EINVAL)?.fault(k, pool, w[0], access) as u32))
+                Ok(value(s.ok_or(EINVAL)?.fault_ahead(k, pool, w[0], access, m.value & FAULT_ALONE == 0) as u32))
             }
             HOLDS => Ok(value(s.ok_or(EINVAL)?.holds(w[0]) as u32)),
             READ | WRITE | POKE | POKE_CODE => self.copy(j, m.op, w, window).map(|()| none),
@@ -217,6 +225,10 @@ impl Server {
                     return Ok(word(s.brk));
                 }
                 Ok(word(s.set_brk(k, pool, w[0])))
+            }
+            DISCARD if w[0] <= w[1] => {
+                s.ok_or(EINVAL)?.discard(k, pool, w[0], w[1]);
+                Ok(none)
             }
             SYNC_CODE => {
                 s.ok_or(EINVAL)?.sync_code(w[0], w[1]);
@@ -584,7 +596,9 @@ impl Server {
     /// descriptors. Their pages are frames.rs SHARED: no space holds them,
     /// so only SHM_MAP maps them, and only into the slot the runtime names.
     fn shared(&mut self, j: usize, op: u32, id: u32, w: [u64; 4], window: &mut [u8]) -> Result<Ans, i32> {
-        if op == SHM_NEW {
+        if op == SHM_NEW || op == FILE_NEW {
+            // A file object is its file's length in pages from the start (at most one app's share).
+            let n = if op == FILE_NEW { usize::try_from(w[0]).ok().filter(|&n| n <= self.app_cap as usize).ok_or(EFBIG)? } else { 0 };
             if self.shm.len() >= SHM_OBJECTS {
                 return Err(ENOMEM);
             }
@@ -593,8 +607,19 @@ impl Server {
             if self.shm.contains_key(&id) {
                 return Err(ENOMEM);
             }
-            self.shm.insert(id, Vec::new());
+            self.shm.insert(id, alloc::vec![NO_PAGE; n]);
+            if op == FILE_NEW {
+                self.files.insert(id);
+            }
             return Ok(Ans { value: id, arg: 0, word: sys::PAGE as u64 });
+        }
+        // memfd requests take memfd objects only, FILE_* sealed file objects only (SHM_FREE either).
+        let sealed = self.files.contains(&id);
+        if op != SHM_FREE && sealed != (FILE_NEW..=FILE_MAP).contains(&op) {
+            return Err(-13); // EACCES
+        }
+        if sealed && op != SHM_FREE {
+            return self.file(j, op, id, w, window);
         }
         let cap = self.shm_cap;
         let Some(pages) = self.shm.get_mut(&id) else { return Err(EINVAL) };
@@ -602,7 +627,8 @@ impl Server {
         // A page of the object, taken from the pool the first time it is needed.
         fn page(pool: &mut Pool, pages: &mut [u32], n: usize, cap: u32) -> Result<u32, i32> {
             if pages[n] == NO_PAGE {
-                if procmgr::ledger().shared >= cap {
+                let ledger = procmgr::ledger();
+                if ledger.shared - ledger.sealed >= cap {
                     return Err(ENOMEM);
                 }
                 let index = loop {
@@ -680,12 +706,90 @@ impl Server {
                 Ok(none)
             }
             SHM_FREE => {
+                self.files.remove(&id);
                 for index in self.shm.remove(&id).unwrap_or_default() {
                     if index != NO_PAGE && procmgr::ledger().orphan(index) {
                         self.pool.give_back(index);
                     }
                 }
                 Ok(none)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// Sealed file objects (proto.rs FILE_*): the page cache of `/lib` and
+    /// sealed bundle files that the Open Runtime fills as apps first touch
+    /// their mappings (runtime/open/memory.rs FileObj). A page is written once,
+    /// when it has no pool page yet, and never again: no request writes a
+    /// filled page, and procmgr.rs maps one only read-only or read-execute
+    /// (a writable private mapping gets a copy), so code shared between apps
+    /// stays as immutable as POKE_CODE leaves it in one.
+    fn file(&mut self, j: usize, op: u32, id: u32, w: [u64; 4], window: &mut [u8]) -> Result<Ans, i32> {
+        let cap = self.file_cap;
+        let Some(pages) = self.shm.get_mut(&id) else { return Err(EINVAL) };
+        let page_bytes = sys::PAGE as Va;
+        let (first, count) = (usize::try_from(w[0]).map_err(|_| EINVAL)?, usize::try_from(w[1]).map_err(|_| EINVAL)?);
+        match op {
+            FILE_FILL => {
+                if count * sys::PAGE > WINDOW || first.checked_add(count).map_or(true, |e| e > pages.len()) {
+                    return Err(EINVAL);
+                }
+                let mut filled = 0;
+                for n in 0..count {
+                    if pages[first + n] != NO_PAGE {
+                        continue; // written once only
+                    }
+                    if procmgr::ledger().sealed >= cap {
+                        return Err(ENOMEM);
+                    }
+                    let index = loop {
+                        let index = self.pool.take().ok_or(ENOMEM)?;
+                        if procmgr::ledger().owner(index) == 0 {
+                            break index;
+                        }
+                    };
+                    if procmgr::ledger().share_as(index, true).is_err() {
+                        self.pool.give_back(index);
+                        return Err(ENOMEM);
+                    }
+                    let bytes = &window[n * sys::PAGE..(n + 1) * sys::PAGE];
+                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), page_va(index) as *mut u8, sys::PAGE) };
+                    pages[first + n] = index;
+                    filled += 1;
+                }
+                Ok(Ans { value: filled, ..Ans::default() })
+            }
+            FILE_MAP => {
+                // words [first page, count, address of the first, the
+                // faulting page's address | its access (0 read, 1 write, 2
+                // execute)]. Pages not filled, or outside the app's regions,
+                // are passed over; then the fault is answered as FAULT would
+                // (`value` 1 if the page is mapped to serve it).
+                let (va, at) = (w[2], w[3] & !(page_bytes - 1));
+                let access = match w[3] & 3 {
+                    0 => Access::Read,
+                    1 => Access::Write,
+                    _ => Access::Exec,
+                };
+                let s = self.spaces.get_mut(j).and_then(|s| s.as_mut()).ok_or(EINVAL)?;
+                if va % page_bytes != 0 || first.checked_add(count).map_or(true, |e| e > pages.len()) {
+                    return Err(EINVAL);
+                }
+                for n in 0..count {
+                    let Some(page_va) = va.checked_add(n as Va * page_bytes).filter(|&a| a < s.layout.user_top) else { break };
+                    let index = pages[first + n];
+                    if index == NO_PAGE || s.find(page_va).is_none() {
+                        continue;
+                    }
+                    // Out of memory for a page around the fault's only stops the read-around.
+                    if s.map_file(&mut self.k, &mut self.pool, page_va, index).is_err() && page_va != at {
+                        break;
+                    }
+                }
+                // The faulting page itself comes from the object only: never a zero page in its place.
+                let resolved = s.holds(at) && s.fault_ahead(&mut self.k, &mut self.pool, at, access, false);
+                Ok(Ans { value: resolved as u32, ..Ans::default() })
             }
             _ => Err(EINVAL),
         }

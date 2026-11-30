@@ -209,6 +209,9 @@ pub struct Space {
     /// This process's capability slots holding copies of the app's threads
     /// (and scheduling contexts): empty once the slot is dropped.
     pub object_slots: Vec<u32>,
+    /// Which addresses are file-backed and demand-paged from a sealed file
+    /// object (`FileObj`): kept by the same changes as `vmas`.
+    pub files: Vec<FileMap>,
 }
 
 impl Space {
@@ -216,7 +219,7 @@ impl Space {
     /// entries are slot numbers now).
     pub fn new<K>(_k: &mut K, slot: u32) -> Result<Space, i32> {
         status(&call(request(NEW, slot as usize, 0, 0, &[])))?;
-        Ok(Space { near: Near::default(), index: slot as usize, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new() })
+        Ok(Space { near: Near::default(), index: slot as usize, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new(), files: Vec::new() })
     }
     /// Read the process manager's regions, break and layout (after a load
     /// or fork): as many requests as the regions take windows.
@@ -309,19 +312,157 @@ impl Space {
     /// fork: `child` (a new, empty space) gets a copy of this one.
     pub fn fork_into<K, P>(&self, child: &mut Space, _k: &mut K, _p: &mut P) -> Result<(), i32> {
         status(&call(request(FORK, self.index, child.index as u32, 0, &[])))?;
+        // The child maps the same files (its pages so far are the parent's, shared or copied).
+        child.files = self.files.clone();
         if child.refresh() { Ok(()) } else { Err(ENOMEM) }
     }
     pub fn resolve<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va) -> Option<usize> {
         (call(request(RESOLVE, self.index, 0, 0, &[va])).value == 1).then_some(1)
     }
     /// A page fault: whether the page is now mapped to serve `access`.
+    /// Where file-backed pages follow closely, only the page itself comes
+    /// (the process manager's read-ahead would put zero pages there).
     pub fn fault<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, access: Access) -> bool {
-        let a = match access {
-            Access::Read => 0,
-            Access::Write => 1,
-            Access::Exec => 2,
+        // A file-backed page the region allows the access to: from its file.
+        if let Some(m) = self.file_at(va).filter(|_| self.find(va).is_some_and(|v| access.allowed(v.prot))).cloned() {
+            if let Some((done, _)) = self.file_fault(&m, va, access) {
+                return done;
+            }
+        }
+        self.anon_fault(va, access)
+    }
+    fn anon_fault(&mut self, va: Va, access: Access) -> bool {
+        let page = sys_page();
+        let near = va & !(page - 1);
+        let alone = if self.files.iter().any(|f| f.end > near && f.start < near.saturating_add(8 * page)) { FAULT_ALONE } else { 0 };
+        call(request(FAULT, self.index, access_code(access) | alone, 0, &[va])).value == 1
+    }
+    /// A fault at `va` in file mapping `m`: the pages around it filled from
+    /// the file where no app filled them yet, those the space lacks mapped
+    /// (shared, or a copy of its own for a writable mapping), then the fault
+    /// served. None for a page past the file's end (zeros, as anonymous
+    /// memory). Some(false) when memory ran out (mod.rs closes an app and
+    /// asks again) or the file could not be read.
+    /// With the answer, the end of the addresses it brought in.
+    fn file_fault(&mut self, m: &FileMap, va: Va, access: Access) -> Option<(bool, Va)> {
+        let o = &m.object;
+        let page = o.page;
+        let n = m.page + (va - m.start) / page;
+        if n >= o.pages {
+            return None;
+        }
+        // The file pages this mapping covers, and a cluster of one window's
+        // worth around the fault (one page when memory is short).
+        let (lo, hi) = (m.page, (m.page + (m.end - m.start) / page).min(o.pages));
+        let most = (proto::WINDOW as u64 / page).max(1);
+        let (c0, c1) = if (status_word(ST_AVAILABLE) as u64) < CLUSTER_FLOOR / page {
+            (n, n + 1)
+        } else {
+            let at = n - n % most;
+            (at.max(lo), (at + most).min(hi))
         };
-        call(request(FAULT, self.index, a, 0, &[va])).value == 1
+        let mut p = c0;
+        while p < c1 {
+            if o.filled(p) {
+                p += 1;
+                continue;
+            }
+            let mut q = p;
+            while q < c1 && !o.filled(q) {
+                q += 1;
+            }
+            let bytes = o.source.read(p * page, ((q - p) * page) as usize);
+            let filled = bytes.and_then(|mut b| {
+                b.resize(((q - p) * page) as usize, 0);
+                o.fill(p, &b).ok()
+            });
+            if filled.is_none() && (p..q).contains(&n) {
+                let end = (va & !(page - 1)) + page;
+                return Some((self.private_page(m, n, va, access), end));
+            }
+            p = q;
+        }
+        let at = m.start + (c0 - m.page) * page;
+        Some((self.map_file(o, c0, c1 - c0, at, va, access), m.start + (c1 - m.page) * page))
+    }
+    /// The page cache could not take page `n` (its bound, or no memory):
+    /// the space gets a page of its own with the file's bytes, as an eager
+    /// mmap gave it, unless the pool is empty.
+    fn private_page(&mut self, m: &FileMap, n: u64, va: Va, access: Access) -> bool {
+        let page = m.object.page;
+        if status_word(ST_AVAILABLE) == 0 {
+            return false;
+        }
+        let Some(mut bytes) = m.object.source.read(n * page, page as usize) else { return false };
+        bytes.resize(page as usize, 0);
+        let at = va & !(page - 1);
+        let code = self.find(va).is_some_and(|v| v.prot & 7 == vma::PROT_READ | vma::PROT_EXEC);
+        let op = if code { POKE_CODE } else { POKE };
+        if !self.copy(op, at, bytes.len(), |w, off| w.copy_from_slice(&bytes[off..off + w.len()])) {
+            return false;
+        }
+        if code {
+            self.sync_code(at, at + page);
+        }
+        self.anon_fault(va, access)
+    }
+    /// Every file-backed page of [va, va + len) brought in, before a copy
+    /// for a system call reads or writes them (the process manager would
+    /// give an untouched page zeros).
+    fn populate(&mut self, va: Va, len: usize, access: Access) -> bool {
+        let Some(end) = va.checked_add(len as Va) else { return false };
+        if len == 0 || !self.files.iter().any(|f| f.end > va && f.start < end) {
+            return true;
+        }
+        let page = sys_page();
+        let mut at = va & !(page - 1);
+        while at < end {
+            // One request maps a cluster: on to the page after it.
+            let next = match self.file_at(at).cloned().and_then(|m| self.file_fault(&m, at, access)) {
+                Some((false, _)) => return false,
+                Some((true, done)) => done,
+                None => at + page,
+            };
+            at = next.max(at + page);
+        }
+        true
+    }
+    /// The file-backed range holding `va`, if any.
+    pub fn file_at(&self, va: Va) -> Option<&FileMap> {
+        self.files.iter().find(|f| f.start <= va && va < f.end)
+    }
+    /// [start, end) is file-backed from now on: `object`'s page `page` at `start`.
+    pub fn back(&mut self, start: Va, end: Va, object: alloc::rc::Rc<FileObj>, page: u64) {
+        self.unback(start, end);
+        self.files.push(FileMap { start, end, object, page });
+    }
+    /// [start, end) is not file-backed any more (munmap, a new mapping over it).
+    fn unback(&mut self, start: Va, end: Va) {
+        if start >= end || !self.files.iter().any(|f| f.end > start && f.start < end) {
+            return;
+        }
+        let page = sys_page();
+        let mut kept = Vec::with_capacity(self.files.len() + 1);
+        for f in self.files.drain(..) {
+            if f.end <= start || f.start >= end {
+                kept.push(f);
+                continue;
+            }
+            if f.start < start {
+                kept.push(FileMap { start: f.start, end: start, object: f.object.clone(), page: f.page });
+            }
+            if f.end > end {
+                kept.push(FileMap { start: end, end: f.end, object: f.object.clone(), page: f.page + (end - f.start) / page });
+            }
+        }
+        self.files = kept;
+    }
+    /// Pages [first, first + count) of `object` mapped from `va` on, where
+    /// there are regions and no page yet, then the fault at `at` served from
+    /// them (FILE_MAP): whether the page is now mapped to serve `access`.
+    pub fn map_file(&mut self, object: &FileObj, first: u64, count: u64, va: Va, at: Va, access: Access) -> bool {
+        let word = (at & !(object.page - 1)) | Va::from(access_code(access));
+        call(request(FILE_MAP, self.index, object.id, 0, &[first, count, va, word])).value == 1
     }
     /// Copy app memory in pieces of the window; the whole range is checked
     /// against the app's regions with every piece. All or nothing, as far
@@ -347,7 +488,7 @@ impl Space {
         }
     }
     pub fn read<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, out: &mut [u8]) -> bool {
-        if !vma::permits(&self.vmas, va, out.len(), 7) {
+        if !vma::permits(&self.vmas, va, out.len(), 7) || !self.populate(va, out.len(), Access::Read) {
             return false;
         }
         let len = out.len();
@@ -376,7 +517,7 @@ impl Space {
         self.copy(READ, va, len, |w, off| out[off..off + w.len()].copy_from_slice(w))
     }
     pub fn write<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, data: &[u8]) -> bool {
-        if !vma::permits(&self.vmas, va, data.len(), PROT_WRITE) {
+        if !vma::permits(&self.vmas, va, data.len(), PROT_WRITE) || !self.populate(va, data.len(), Access::Write) {
             return false;
         }
         // What was read before may be what this changes (in this app or one sharing the page).
@@ -399,6 +540,7 @@ impl Space {
     pub fn add_code(&mut self, start: Va, end: Va) -> Result<(), i32> {
         status(&call(request(ADD_CODE, self.index, 0, 0, &[start, end])))?;
         vma::insert(&mut self.vmas, start, end, vma::PROT_READ | vma::PROT_EXEC);
+        self.unback(start, end);
         Ok(())
     }
     pub fn read_u32<K, P>(&mut self, k: &mut K, p: &mut P, va: Va) -> Option<u32> {
@@ -413,6 +555,10 @@ impl Space {
         let mut bytes = Vec::new();
         loop {
             let at = va.checked_add(bytes.len() as Va)?;
+            let within = (sys_page() - (at & (sys_page() - 1))) as usize;
+            if !self.populate(at, (limit + 1 - bytes.len()).min(within), Access::Read) {
+                return None;
+            }
             let r = call(request(READ_STRING, self.index, 0, 0, &[at, (limit + 1 - bytes.len()).min(proto::WINDOW) as u64]));
             status(&r).ok()?;
             let n = r.value as usize;
@@ -434,6 +580,7 @@ impl Space {
         new_call(); // the regions change: bytes read before may no longer be there
         if status(&call(request(ADD, self.index, prot, 0, &[start, end]))).is_ok() {
             vma::insert(&mut self.vmas, start, end, prot);
+            self.unback(start, end);
         }
     }
     pub fn refuses(&self, start: Va, end: Va, prot: u32) -> bool {
@@ -460,6 +607,14 @@ impl Space {
             return self.carve(stubs.saturating_add(WINDOW), end);
         }
         vma::carve(&mut self.vmas, start, end);
+        self.unback(start, end);
+    }
+    /// madvise(MADV_DONTNEED, MADV_FREE): this app's own pages in
+    /// [start, end) go back to the pool, its regions stay (procmgr.rs `discard`).
+    pub fn discard(&mut self, start: Va, end: Va) {
+        if start < end {
+            call(request(DISCARD, self.index, 0, 0, &[start, end]));
+        }
     }
     /// mprotect.
     pub fn protect(&mut self, start: Va, end: Va, prot: u32) -> Result<(), i32> {
@@ -507,6 +662,7 @@ impl Space {
     pub fn destroy<K, P>(&mut self, _k: &mut K, _p: &mut P) {
         call(request(DESTROY, self.index, 0, 0, &[]));
         self.vmas.clear();
+        self.files.clear();
     }
     pub fn sync_code(&self, start: Va, end: Va) {
         if start < end {
@@ -517,6 +673,99 @@ impl Space {
     pub fn map<K, P>(&mut self, _k: &mut K, _p: &P, va: Va, index: u32, _owned: bool) -> Result<(), i32> {
         status(&call(request(MAP, self.index, index, 0, &[va])))
     }
+}
+
+fn access_code(access: Access) -> u32 {
+    match access {
+        Access::Read => 0,
+        Access::Write => 1,
+        Access::Exec => 2,
+    }
+}
+/// Free pool memory below which a file fault brings in its own page only.
+const CLUSTER_FLOOR: u64 = 8 << 20;
+/// Where a sealed file object's bytes come from: an immutable file of the
+/// system image (`/lib`), or a sealed bundle's file on Storage.
+pub enum Source {
+    Bytes(&'static [u8]),
+    #[cfg(target_os = "none")]
+    Bundle(super::fs::BundleBacking),
+}
+impl Source {
+    /// At most `len` bytes at `off` (fewer at the end of the file).
+    pub fn read(&self, off: u64, len: usize) -> Option<Vec<u8>> {
+        match self {
+            Source::Bytes(b) => {
+                let start = usize::try_from(off).ok()?.min(b.len());
+                Some(b[start..start.saturating_add(len).min(b.len())].to_vec())
+            }
+            #[cfg(target_os = "none")]
+            Source::Bundle(backing) => super::appstore::read_bundle_slice(&mut super::data::AppWindow, backing, off, len),
+        }
+    }
+}
+/// The page apps' memory comes in (procmgr.rs, sys::PAGE).
+fn sys_page() -> Va {
+    1 << super::sys::PAGE_BITS
+}
+
+/// A sealed file object of the process manager's (proto.rs FILE_*): the
+/// page cache of one immutable file (`/lib`, a sealed bundle's), which every
+/// app mapping that file shares. This process fills a page
+/// the first time any app touches it, and only then; it remembers which it
+/// filled, as nothing else writes the object. The object goes when the last
+/// mapping of it does (the Rc in the spaces' `files`), its pages with their
+/// last app mapping.
+pub struct FileObj {
+    pub id: u32,
+    /// The process manager's page size.
+    pub page: u64,
+    /// The file's length in pages.
+    pub pages: u64,
+    /// Which file it holds (syscall.rs `file_object`): later mappings of
+    /// the same file find it by this.
+    pub key: String,
+    pub source: Source,
+    filled: core::cell::RefCell<Vec<u64>>,
+}
+impl FileObj {
+    pub fn new(key: String, len: u64, source: Source) -> Result<FileObj, i32> {
+        let pages = len.div_ceil(sys_page());
+        let r = call(request(FILE_NEW, 0, 0, 0, &[pages]));
+        status(&r)?;
+        let page = words(&r)[0].max(1);
+        Ok(FileObj { id: r.value, page, pages, key, source, filled: core::cell::RefCell::new(alloc::vec![0; pages.div_ceil(64) as usize]) })
+    }
+    pub fn filled(&self, n: u64) -> bool {
+        self.filled.borrow().get((n / 64) as usize).is_some_and(|w| w >> (n % 64) & 1 != 0)
+    }
+    /// Pages from `first` on with `bytes` (whole pages, at most the window).
+    pub fn fill(&self, first: u64, bytes: &[u8]) -> Result<(), i32> {
+        let n = bytes.len() / self.page as usize;
+        with(|l| l.window()[..bytes.len()].copy_from_slice(bytes));
+        status(&call(request(FILE_FILL, 0, self.id, 0, &[first, n as u64])))?;
+        let mut f = self.filled.borrow_mut();
+        for p in first..first + n as u64 {
+            if let Some(w) = f.get_mut((p / 64) as usize) {
+                *w |= 1 << (p % 64);
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for FileObj {
+    fn drop(&mut self) {
+        call(request(SHM_FREE, 0, self.id, 0, &[]));
+    }
+}
+/// Addresses [start, end) of a space, backed by `object` from its page
+/// `page` on.
+#[derive(Clone)]
+pub struct FileMap {
+    pub start: Va,
+    pub end: Va,
+    pub object: alloc::rc::Rc<FileObj>,
+    pub page: u64,
 }
 
 /// A memfd_create file: a shared memory object of the process manager's

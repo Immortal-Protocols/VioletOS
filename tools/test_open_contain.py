@@ -127,15 +127,19 @@ for f in sorted(open_dir.glob("*.rs")):
     if f.name != "pool.rs":
         check(not re.search(r"\bpool\.cap\(", text), f"runtime/open/{f.name}: names a pool page capability (only procmgr.rs may)")
 pm = code(procmgr)
-check(len(re.findall(r"\bpool\.cap\(", pm)) == 1 and "pool.cap(" in body(procmgr, "    fn map_claimed("),
-      "procmgr.rs: pool page capabilities are copied in map_claimed only")
+check(len(re.findall(r"\bpool\.cap\(", pm)) == 2 and "pool.cap(" in body(procmgr, "    fn map_claimed(")
+      and "pool.cap(" in body(procmgr, "    pub fn map_shared("),
+      "procmgr.rs: pool page capabilities are copied in map_claimed and (shared objects' pages) map_shared only")
+shared = body(procmgr, "    pub fn map_shared(")
+check(before(shared, "ledger().map_shared(index)", "pool.cap(index)"), "procmgr.rs map_shared: the ledger takes only a shared object's page, first")
 check(len(re.findall(r"\bmap_claimed\(", pm)) == 2, "procmgr.rs: map_claimed is called from map only")
 mapper = body(procmgr, "    pub fn map(&mut self")
 check(before(mapper, "ledger().claim(self.pd, index)", "self.map_claimed("), "procmgr.rs map: the ledger is asked first")
 check("va >= self.layout.user_top" in mapper and "ledger().release(self.pd, index)" in mapper, "procmgr.rs map: app addresses only; a failed mapping lets the page go")
 check("ledger().release(self.pd, page.pool)" in body(procmgr, "    fn unmap_page("), "procmgr.rs unmap_page: releases the page in the ledger")
-check(len(re.findall(r"\bpool\.give_back\(", pm)) == 1 and "pool.give_back(" in body(procmgr, "fn give(pool"),
-      "procmgr.rs: pages go back to the pool only through give(), which keeps a held page out")
+check(len(re.findall(r"\bpool\.give_back\(", pm)) == 2 and "pool.give_back(" in body(procmgr, "fn give(pool")
+      and before(body(procmgr, "fn give_shared(pool"), "ledger().unmap_shared(index)", "pool.give_back("),
+      "procmgr.rs: pages go back to the pool only through give(), which keeps a held page out, and give_shared(), after a shared page's last mapping")
 check(len(re.findall(r"\bpool\.take\(", pm)) == 1 and "pool.take(" in body(procmgr, "fn fresh(pool"),
       "procmgr.rs: pages come from the pool only through fresh(), which passes over a held page before any write")
 fork = body(procmgr, "    pub fn fork_into(")

@@ -365,10 +365,12 @@ fn owners_and_counts_cannot_overflow_into_each_other() {
     assert_eq!(f.claim(OWNERS, 1), Err(Refused::Count));
     assert_eq!(f.claim(u32::MAX, 1), Err(Refused::Count));
     assert_eq!(f.owner(1), 0);
-    // The two highest owners are shared memory's (SHARED, ORPHAN): no space claims as them.
-    assert_eq!(f.claim(OWNERS - 1, 1), Err(Refused::Count));
-    assert_eq!(f.claim(OWNERS - 2, 1), Err(Refused::Count));
-    let top = OWNERS - 3;
+    // The four highest owners are shared memory's (SHARED, ORPHAN, and the
+    // page cache's SEALED, SEALED_ORPHAN): no space claims as them.
+    for shared in [OWNERS - 1, OWNERS - 2, OWNERS - 3, OWNERS - 4] {
+        assert_eq!(f.claim(shared, 1), Err(Refused::Count));
+    }
+    let top = OWNERS - 5;
     for n in 0..4095 {
         assert_eq!(f.claim(top, 1), Ok(()), "mapping {n}");
     }
@@ -447,4 +449,25 @@ fn shared_pages_are_mapped_only_as_shared_and_freed_last() {
     assert_eq!(f.share(13), Ok(()));
     assert!(f.orphan(13));
     assert_eq!(f.owner(13), 0);
+}
+
+/// Sealed file pages (the page cache, procmgr.rs `map_file`): shared pages
+/// counted apart, which no space claims and which an orphan keeps until
+/// its last mapping, as memfd's do.
+#[test]
+fn sealed_pages_are_shared_pages_counted_apart() {
+    let mut f = Frames::new(10, 20);
+    assert_eq!(f.share_as(11, true), Ok(()));
+    assert_eq!(f.share(12), Ok(()));
+    assert_eq!((f.shared, f.sealed), (2, 1));
+    assert!(f.is_sealed(11) && !f.is_sealed(12));
+    assert_eq!(f.claim(3, 11), Err(Refused::Held), "a sealed page claimed by a space");
+    assert_eq!(f.map_shared(11), Ok(()));
+    assert!(!f.orphan(11));
+    assert!(f.is_sealed(11), "an orphaned sealed page is still sealed");
+    assert_eq!(f.claim(3, 11), Err(Refused::Held));
+    assert!(f.unmap_shared(11));
+    assert_eq!((f.owner(11), f.shared, f.sealed), (0, 1, 0));
+    assert!(f.orphan(12));
+    assert_eq!((f.shared, f.sealed), (0, 0));
 }

@@ -138,6 +138,34 @@ pub const SHM_MAP: u32 = 34;
 /// The Open Runtime let go of object `value`: its pages go back to the pool
 /// as soon as no app maps them.
 pub const SHM_FREE: u32 = 35;
+
+// ---- sealed file objects: the page cache of /lib and sealed bundle files ----
+// Objects like the ones above, which the Open Runtime makes for one
+// immutable file (runtime/open/memory.rs FileObj) and fills page by page as apps
+// first touch their mappings of it. A page is written once, and mapped only
+// read-only or read-execute: a writable private mapping (a library's data)
+// gets a copy of its own, and so does a later write to a page shared so far.
+// They count in no family; all together hold at most a quarter of the apps'
+// pages, apart from the memfd objects'. SHM_FREE lets one go.
+/// A new object of words[0] pages, none filled: answered as SHM_NEW.
+pub const FILE_NEW: u32 = 36;
+/// Pages [words[0], words[0] + words[1]) of object `value` from the window
+/// (whole pages, at most the window): pages already filled are left as they
+/// are. Answered `value` the pages written.
+pub const FILE_FILL: u32 = 37;
+/// Pages [words[0], words[0] + words[1]) of object `value` mapped into slot
+/// `key` from address words[2] on, where its regions are and no page is
+/// yet, then the fault at page words[3] (its address | its access: 0 read,
+/// 1 write, 2 execute) served from them: `value` 1 if it is.
+pub const FILE_MAP: u32 = 38;
+/// madvise(MADV_DONTNEED, MADV_FREE): slot `key`'s own pages in [words[0],
+/// words[1]) back to the pool, the regions kept; a later touch gets zeros
+/// (or, file-backed, the file's bytes again). Shared memory and the screen
+/// keep their pages, as on Linux; the trampoline keeps its own.
+pub const DISCARD: u32 = 39;
+/// FAULT's `value` | this: bring in only the page asked for (file-backed
+/// pages may follow, which only FILE_MAP fills).
+pub const FAULT_ALONE: u32 = 4;
 /// Shared memory objects at once, and errors only they answer.
 pub const SHM_OBJECTS: usize = 4096;
 pub const EFBIG: i32 = -27;

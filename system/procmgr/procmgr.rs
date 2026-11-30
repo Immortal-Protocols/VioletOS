@@ -32,7 +32,7 @@ use super::pool::{page_va, Kernel, Pool};
 use super::signal::{GATE, GATE_OFFSET};
 use super::sys::{self, Object, PAGE, PAGE_BITS};
 use super::syscall::{EACCES, EEXIST, ENOMEM};
-use super::vma::{self, HW_NONE, HW_RW, HW_RX};
+use super::vma::{self, HW_NONE, HW_R, HW_RW, HW_RX};
 #[allow(unused_imports)]
 pub use super::vma::{Access, Layout, Va, Vma, MMAP_BASE, MMAP_TOP, PROT_EXEC, PROT_READ, PROT_WRITE, STACK_SIZE, USER_TOP};
 use alloc::collections::BTreeMap;
@@ -49,6 +49,10 @@ struct Page {
     /// A shared memory object's page (frames.rs SHARED): counted in no
     /// family, and given back only when its object and last mapping are gone.
     shared: bool,
+    /// A sealed file object's page (frames.rs SEALED, the read-only page
+    /// cache): shared like the others, but never mapped writable; a write
+    /// the region allows gets the space a private copy first (`unshare`).
+    sealed: bool,
     /// How the app's mapping is set up now (vma::HW_*).
     hw: u8,
 }
@@ -144,6 +148,15 @@ fn give(pool: &mut Pool, index: u32) {
     }
 }
 
+/// A mapping of shared page `index` is gone: the page goes back to the pool
+/// if that was the last mapping of a page whose object is gone (frames.rs
+/// ORPHAN, SEALED_ORPHAN), which no space holds.
+fn give_shared(pool: &mut Pool, index: u32) {
+    if ledger().unmap_shared(index) {
+        pool.give_back(index);
+    }
+}
+
 fn page_of(va: Va) -> u64 {
     va >> PAGE_BITS
 }
@@ -158,6 +171,14 @@ fn align_up(v: Va, a: Va) -> Va {
 fn want(vmas: &[Vma], p: u64) -> u8 {
     let start = p << PAGE_BITS;
     vma::hardware(vma::union(vmas, start, start.saturating_add(PAGE as Va)))
+}
+/// `want`, for the page held there: a sealed file page is never writable
+/// (read-only where the regions would make it read-write).
+fn want_for(vmas: &[Vma], p: u64, page: &Page) -> u8 {
+    match want(vmas, p) {
+        HW_RW if page.sealed => HW_R,
+        hw => hw,
+    }
 }
 
 /// Give the app's mapping of page `p` the rights `hw`: unmapped, read-only,
@@ -270,7 +291,7 @@ impl Space {
             k.release(cap);
             return Err(e);
         }
-        let mut page = Page { pool: index, cap, owned, shared: false, hw: HW_NONE };
+        let mut page = Page { pool: index, cap, owned, shared: false, sealed: false, hw: HW_NONE };
         let hw = want(&self.vmas, p);
         set(self.pd, p, &mut page, hw);
         if page.hw != hw {
@@ -285,8 +306,9 @@ impl Space {
     }
 
     /// Map page `index` of a shared memory object (frames.rs SHARED) at the
-    /// page holding `va`, with the rights the regions there call for. Only
-    /// a shared object's page: any other is refused by the ledger.
+    /// page holding `va`, with the rights the regions there call for (a
+    /// sealed file object's page never writable: `want_for`). Only a shared
+    /// object's page: any other is refused by the ledger.
     pub fn map_shared(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va, index: u32) -> Result<(), i32> {
         let p = page_of(va);
         if va >= self.layout.user_top {
@@ -298,11 +320,7 @@ impl Space {
         if ledger().map_shared(index).is_err() {
             return Err(EACCES);
         }
-        let undo = |pool: &mut Pool| {
-            if ledger().unmap_shared(index) {
-                pool.give_back(index);
-            }
-        };
+        let undo = |pool: &mut Pool| give_shared(pool, index);
         if let Err(e) = self.table(k, va) {
             undo(pool);
             return Err(e);
@@ -313,8 +331,8 @@ impl Space {
             undo(pool);
             return Err(e);
         }
-        let mut page = Page { pool: index, cap, owned: false, shared: true, hw: HW_NONE };
-        let hw = want(&self.vmas, p);
+        let mut page = Page { pool: index, cap, owned: false, shared: true, sealed: ledger().is_sealed(index), hw: HW_NONE };
+        let hw = want_for(&self.vmas, p, &page);
         set(self.pd, p, &mut page, hw);
         if page.hw != hw {
             sys::delete(cap);
@@ -331,10 +349,7 @@ impl Space {
             sys::delete(page.cap);
             k.release(page.cap);
             if page.shared {
-                if ledger().unmap_shared(page.pool) {
-                    pool.give_back(page.pool);
-                }
-                return;
+                return give_shared(pool, page.pool);
             }
             ledger().release(self.pd, page.pool);
             if page.owned {
@@ -352,7 +367,7 @@ impl Space {
         }
         let (pd, vmas) = (self.pd, &self.vmas);
         for (&p, page) in self.pages.range_mut(page_of(start)..=page_of(end - 1)) {
-            let hw = want(vmas, p);
+            let hw = want_for(vmas, p, page);
             if page.hw != hw {
                 set(pd, p, page, hw);
             }
@@ -398,8 +413,13 @@ impl Space {
 
     /// The runtime's own view of the page holding `va`, taking a zeroed page
     /// from the pool if there is none yet. No protection check: callers check.
-    fn page(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va) -> Option<usize> {
+    /// For a write (`write`), a sealed file page there is replaced by this
+    /// space's own copy first: nothing writes the page cache.
+    fn page(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va, write: bool) -> Option<usize> {
         let p = page_of(va);
+        if write && self.pages.get(&p).is_some_and(|page| page.sealed) && !self.unshare(k, pool, va) {
+            return None;
+        }
         if !self.pages.contains_key(&p) {
             if self.capped() {
                 return None;
@@ -413,6 +433,52 @@ impl Space {
         }
         let page = self.pages.get(&p)?;
         Some(page_va(page.pool) + (va as usize & (PAGE - 1)))
+    }
+
+    /// Copy-on-write of a sealed file page: the page at `va` becomes a copy
+    /// of it that this space owns (counted in its family, as any page it
+    /// writes), mapped with the regions' rights; the shared page is let go.
+    /// False (nothing changed) without memory.
+    fn unshare(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va) -> bool {
+        let p = page_of(va);
+        let Some(from) = self.pages.get(&p).filter(|page| page.sealed).map(|page| page.pool) else { return false };
+        if self.capped() {
+            return false;
+        }
+        let Some(index) = fresh(pool) else { return false };
+        unsafe { core::ptr::copy_nonoverlapping(page_va(from) as *const u8, page_va(index) as *mut u8, PAGE) };
+        self.unmap_page(k, pool, p);
+        if self.map(k, pool, p << PAGE_BITS, index, true).is_err() {
+            give(pool, index);
+            return false;
+        }
+        true
+    }
+
+    /// A page of a sealed file object for the page holding `va` (inside a
+    /// region): the shared page itself where the regions there are not
+    /// writable, else (MAP_PRIVATE data) a copy this space owns. A page the
+    /// space holds already is left as it is.
+    pub fn map_file(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va, index: u32) -> Result<(), i32> {
+        if self.holds(va) {
+            return Ok(());
+        }
+        if !ledger().is_sealed(index) {
+            return Err(EACCES);
+        }
+        if want(&self.vmas, page_of(va)) != HW_RW {
+            return self.map_shared(k, pool, va, index);
+        }
+        if self.capped() {
+            return Err(ENOMEM);
+        }
+        let copy = fresh(pool).ok_or(ENOMEM)?;
+        unsafe { core::ptr::copy_nonoverlapping(page_va(index) as *const u8, page_va(copy) as *mut u8, PAGE) };
+        let mapped = self.map(k, pool, va, copy, true);
+        if mapped.is_err() {
+            give(pool, copy);
+        }
+        mapped
     }
 
     /// Whether [start, end) touches the trampoline region (one WINDOW),
@@ -436,8 +502,8 @@ impl Space {
         // The region is WINDOW long; only the pages in use have memory: the
         // one with this trampoline (8 bytes, 8-aligned: never across pages)
         // and the last, with the gate.
-        let at = self.page(k, pool, stubs + 8 * slot as Va)?;
-        let gate = self.page(k, pool, stubs + Va::from(GATE_OFFSET))?;
+        let at = self.page(k, pool, stubs + 8 * slot as Va, true)?;
+        let gate = self.page(k, pool, stubs + Va::from(GATE_OFFSET), true)?;
         unsafe {
             (at as *mut u32).write_volatile(0xe51f_f004);
             ((at + 4) as *mut u32).write_volatile(target);
@@ -499,7 +565,7 @@ impl Space {
     /// runtime's own writes (the loader's bss). Not for app-given addresses.
     pub fn resolve(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va) -> Option<usize> {
         self.find(va)?;
-        self.page(k, pool, va)
+        self.page(k, pool, va, true)
     }
 
     /// Resolve a page fault: true if the region at `va` allows `access` and
@@ -507,10 +573,16 @@ impl Space {
     /// region does not allow (a write to read-only memory, running data), no
     /// region, or no memory left.
     pub fn fault(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va, access: Access) -> bool {
+        self.fault_ahead(k, pool, va, access, true)
+    }
+    /// `fault`, bringing in no page but the one asked for unless `ahead`
+    /// (the runtime asks so where file-backed pages follow, which only it
+    /// fills: runtime/open/memory.rs FileObj).
+    pub fn fault_ahead(&mut self, k: &mut Kernel, pool: &mut Pool, va: Va, access: Access, ahead: bool) -> bool {
         let Some(end) = self.find(va).filter(|v| access.allowed(v.prot)).map(|v| v.end) else { return false };
         let p = page_of(va);
         if !self.pages.contains_key(&p) {
-            if self.page(k, pool, va).is_none() {
+            if self.page(k, pool, va, false).is_none() {
                 return false;
             }
             // First touches in a row (the page below is there already): the
@@ -518,18 +590,22 @@ impl Space {
             // a buffer costs a fault every AHEAD pages, not one a page. A
             // touch on its own gets its one page; none of this when memory
             // is short.
-            if AHEAD > 1 && self.pages.contains_key(&p.wrapping_sub(1)) {
+            if ahead && AHEAD > 1 && self.pages.contains_key(&p.wrapping_sub(1)) {
                 for q in p + 1..p + AHEAD {
                     let at = q << PAGE_BITS;
-                    if at >= end || pool.available() < AHEAD_FLOOR || self.pages.contains_key(&q) || self.page(k, pool, at).is_none() {
+                    if at >= end || pool.available() < AHEAD_FLOOR || self.pages.contains_key(&q) || self.page(k, pool, at, false).is_none() {
                         break;
                     }
                 }
             }
             return true;
         }
-        let hw = want(&self.vmas, p);
+        // A write to a sealed file page the region allows: this space's own copy.
+        if access == Access::Write && self.pages.get(&p).is_some_and(|page| page.sealed) {
+            return self.unshare(k, pool, va);
+        }
         let Some(page) = self.pages.get_mut(&p) else { return false };
+        let hw = want_for(&self.vmas, p, page);
         let at = p << 2 | access as u64;
         if page.hw != hw {
             self.spin = (at, 0);
@@ -549,7 +625,7 @@ impl Space {
     fn copy(&mut self, k: &mut Kernel, pool: &mut Pool, mut va: Va, buf: *mut u8, len: usize, to_app: bool) -> bool {
         let mut done = 0;
         while done < len {
-            let Some(at) = self.page(k, pool, va) else { return false };
+            let Some(at) = self.page(k, pool, va, to_app) else { return false };
             let n = (PAGE - (va as usize & (PAGE - 1))).min(len - done);
             unsafe {
                 if to_app {
@@ -652,6 +728,26 @@ impl Space {
             }
         }
         self.sync(start, end);
+    }
+    /// madvise(MADV_DONTNEED): the pages in [start, end) this space owns,
+    /// and its mappings of sealed file pages, let go with the regions kept,
+    /// so the next touch faults in a fresh page (zeros, or the file's bytes
+    /// again through the runtime). Shared memory and device pages (the
+    /// screen) stay mapped, and so does the trampoline.
+    pub fn discard(&mut self, k: &mut Kernel, pool: &mut Pool, start: Va, end: Va) {
+        if start >= end {
+            return;
+        }
+        let stubs = page_of(self.layout.stubs)..page_of(self.layout.stubs.saturating_add(WINDOW));
+        let inside: Vec<u64> = self
+            .pages
+            .range(page_of(start)..=page_of(end - 1))
+            .filter(|(p, page)| (page.owned || page.sealed) && !stubs.contains(p))
+            .map(|(&p, _)| p)
+            .collect();
+        for p in inside {
+            self.unmap_page(k, pool, p);
+        }
     }
     /// mprotect: only addresses that are already valid change protection.
     pub fn protect(&mut self, start: Va, end: Va, prot: u32) -> Result<(), i32> {
