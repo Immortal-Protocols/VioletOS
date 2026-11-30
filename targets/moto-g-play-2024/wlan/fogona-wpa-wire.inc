@@ -214,7 +214,12 @@ static void station_htt_event(const volatile uint8_t *p, unsigned n,
         log_value("wlan WPA2: HTT TX status ",p[1]&7);
         return;
     }
-    if (p[0]!=0x12 || n<8 || !htt_rx_posted || station_stage!=JOIN_ASSOCIATED) return;
+    if (p[0]!=0x12 || n<8 || !htt_rx_posted) return;
+#ifndef FOGONA_RADIO
+    if (station_stage!=JOIN_ASSOCIATED) return;
+#endif
+    /* Firmware can complete RX buffers during a passive scan. Return them
+       even when there is no station link to deliver them to. */
     unsigned count=p[6]|(unsigned)p[7]<<8;
     if (count>(n-8)/12 || count>HTT_RX_COUNT) return;
     static unsigned logged;

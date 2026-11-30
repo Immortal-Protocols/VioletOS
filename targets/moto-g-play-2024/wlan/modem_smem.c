@@ -593,7 +593,8 @@ static int wlan_ce_config_rx(unsigned index)
 static unsigned htc_tx_next[5], htc_state, wmi_endpoint, htt_endpoint;
 static unsigned extscan_available, extscan_done;
 static unsigned htc_credit, htt_version_sent, htt_version_seen, htt_rx_posted, wmi_chain_mask;
-static unsigned wmi_scan_id=0xa001;
+enum { WMI_SCAN_REQUESTOR = 0xa001 };
+static unsigned wmi_scan_id = WMI_SCAN_REQUESTOR;
 #ifdef FOGONA_RADIO
 static unsigned wlan_vdev_created, wlan_scan_requested, wlan_scan_failed, station_stopped;
 #endif
@@ -714,6 +715,7 @@ static int wlan_htt_frag_bank(void)
     return wlan_htc_send(htt_endpoint,message,sizeof(message));
 }
 
+#ifndef FOGONA_RADIO
 static void wlan_htt_observe(void (*log_value)(const char *, unsigned long))
 {
     static uint8_t seen[HTT_RX_COUNT];
@@ -732,6 +734,7 @@ static void wlan_htt_observe(void (*log_value)(const char *, unsigned long))
         }
     }
 }
+#endif
 
 static unsigned wlan_dma_load32(volatile const uint8_t *p)
 {
@@ -785,13 +788,13 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
         count=7;
     } else {
         static const unsigned fields[]={
-            0xa001,0xa001,0,1,0x11f,50,150,50,500,0,0,0,20000,5,0x31,
+            WMI_SCAN_REQUESTOR,WMI_SCAN_REQUESTOR,0,1,0x11f,50,150,50,500,0,0,0,20000,5,0x31,
             0,count_channels,1,0,0,0,0,0,0,0,
         };
         words[0]=0x3001;
         words[1]=(0x4du<<16)|sizeof(fields);
         count=2;
-        for (unsigned i=0;i<sizeof(fields)/sizeof(fields[0]);++i) words[count++]=i<2?wmi_scan_id:fields[i];
+        for (unsigned i=0;i<sizeof(fields)/sizeof(fields[0]);++i) words[count++]=i==0?wmi_scan_id:fields[i];
         words[count++]=(0x10u<<16)|(4*count_channels);
         for (unsigned i=0;i<count_channels;++i) words[count++]=channels[i];
         words[count++]=0x13u<<16;
@@ -1023,7 +1026,7 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
             if (message==0x3001 && tag==36 && size>=24) {
                 unsigned kind=wlan_dma_load32(p+i), reason=wlan_dma_load32(p+i+4);
                 unsigned request=wlan_dma_load32(p+i+12), scan=wlan_dma_load32(p+i+16);
-                if (request==wmi_scan_id && scan==wmi_scan_id) {
+                if (request==WMI_SCAN_REQUESTOR && scan==wmi_scan_id) {
                     log_value("wlan RF: scan event and reason ",((unsigned long)kind<<32)|reason);
                     if (kind==8) log_value("wlan RF: scanned frequency ",wlan_dma_load32(p+i+8));
                     if (kind&0x42) {
@@ -1074,7 +1077,9 @@ static void wlan_receive_once(void (*log_value)(const char *, unsigned long))
         htt_aggregation_sent=wlan_htc_send(htt_endpoint,config,sizeof(config));
         if (htt_aggregation_sent) log_value("wlan HTT: aggregation configuration sent ",1);
     }
+#ifndef FOGONA_RADIO
     if (htt_rx_posted) wlan_htt_observe(log_value);
+#endif
     wlan_wmi_passive_scan(log_value);
 #ifdef FOGONA_JOIN
     station_poll(log_value);

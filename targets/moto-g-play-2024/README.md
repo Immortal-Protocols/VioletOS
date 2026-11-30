@@ -218,11 +218,13 @@ authorized (5), and a DHCP lease (6). The later firmware and DMA milestones
 have been measured with standalone probes. The full Settings path still
 needs handset verification.
 
-The first seL4 WLAN trial reached Home, brought up GLINK and received the
-first scan-frequency event. The USB interface stopped responding before
-the trial rebooted. Timed WLAN builds now arm the independent AP watchdog,
-and RF scanning starts when Settings or the saved-network connector requests
-a scan.
+The seL4 WLAN trials completed Settings scans, then intermittently stopped
+responding. One trial stalled during modem startup on Home before any scan.
+Timed builds arm the independent AP watchdog, which recovered the handset
+to Android on slot A. A timed control boot with modem startup disabled
+remained responsive on Home for 90 seconds. Fogona skips the launcher's
+virtual radio restore, so Settings and the saved-network connector control
+when RF scanning starts.
 
 ## Boot slots and handset acceptance
 

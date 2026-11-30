@@ -24,7 +24,9 @@ pub fn run() -> ! {
     let radio_events = submit(SUBSCRIBE, RADIO, 0).ok();
     let mut radio_state = Message::error(OFFLINE);
     let mut status = request(GET, STATUS, 0);
-    let mut restore_radio = true;
+    // Fogona restores saved networks through the Open Runtime, which can
+    // request a scan when it has a network to join.
+    let mut restore_radio = !cfg!(fogona_wlan);
     let mut handed_over = false;
     let mut scan_ticket: Option<Ticket> = None;
     let mut usb_request = 0;

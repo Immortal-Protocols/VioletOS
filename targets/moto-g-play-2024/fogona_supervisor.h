@@ -132,10 +132,10 @@ static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_tou
 static volatile unsigned fg_wire_stage, fg_tk_ticks, fg_started_mask;
 #ifdef FOGONA_WLAN_LOADER
 static volatile const struct FgWlanHandoff *fg_wlan_status;
-#if VIOLET_FOGONA_TIMEOUT_SEC > 0
-static volatile unsigned *fg_wlan_trial_watchdog;
-static unsigned long long fg_wlan_trial_pet;
 #endif
+#if VIOLET_FOGONA_TIMEOUT_SEC > 0
+static volatile unsigned *fg_trial_watchdog;
+static unsigned long long fg_trial_pet;
 #endif
 static seL4_CPtr fg_usb_thread;
 static char fg_usb_stack[4096] __attribute__((aligned(16)));
@@ -505,12 +505,10 @@ void fogona_usb_tick(void) {
     unsigned long long hz = vm_counter_frequency();
     if (!hz) hz = 19200000ull;
     unsigned long long now = vm_counter();
-#ifdef FOGONA_WLAN_LOADER
-    if (fg_wlan_trial_pet && now - fg_wlan_trial_pet >= hz) {
-      fg_wlan_trial_watchdog[1] = 1;
-      fg_wlan_trial_pet = now;
+    if (fg_trial_pet && now - fg_trial_pet >= hz) {
+      fg_trial_watchdog[1] = 1;
+      fg_trial_pet = now;
     }
-#endif
     if (now - fg_boot_start > (unsigned long long)VIOLET_FOGONA_TIMEOUT_SEC * hz) {
       fg_do_reset(1);
     }
@@ -615,9 +613,11 @@ static void fogona_wire_devices(void) {
   device(0, FG_PA_IMEM,      FG_VA_IMEM,      12);
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
-#if VIOLET_FOGONA_TIMEOUT_SEC > 0
-  fg_wlan_trial_watchdog = device(0, 0x0f017000u, 0x0e060000u, 12);
 #endif
+#if VIOLET_FOGONA_TIMEOUT_SEC > 0
+  fg_trial_watchdog = device(0, 0x0f017000u, 0x0e060000u, 12);
+#endif
+#ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_DOORBELL, PAGE, seL4_AllRights);
 #endif
 
@@ -823,15 +823,14 @@ static void fogona_display_map(void) {
 
 static void fogona_usb_start(void) {
   fg_boot_start = vm_counter();
-#if defined(FOGONA_WLAN_LOADER) && VIOLET_FOGONA_TIMEOUT_SEC > 0
-  /* A stalled WLAN bus can stop the CPU timer as well. Arm the independent
-     AP watchdog for timed boots and pet it from the trusted timer thread. */
-  if (!fg_wlan_trial_watchdog[2]) {
-    fg_wlan_trial_watchdog[1] = 1;
-    fg_wlan_trial_watchdog[4] = 8 * 32765;
-    fg_wlan_trial_watchdog[5] = 12 * 32765;
-    fg_wlan_trial_watchdog[2] = 1;
-    if (fg_wlan_trial_watchdog[2] & 1) fg_wlan_trial_pet = fg_boot_start;
+#if VIOLET_FOGONA_TIMEOUT_SEC > 0
+  /* Keep timed boots recoverable if a bus stall stops the CPU timer. */
+  if (!fg_trial_watchdog[2]) {
+    fg_trial_watchdog[1] = 1;
+    fg_trial_watchdog[4] = 8 * 32765;
+    fg_trial_watchdog[5] = 12 * 32765;
+    fg_trial_watchdog[2] = 1;
+    if (fg_trial_watchdog[2] & 1) fg_trial_pet = fg_boot_start;
   }
 #endif
   fg_wire_stage = 10;
