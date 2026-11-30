@@ -53,7 +53,7 @@ enum {
   FG_VA_OPEN_LOG    = 0x0e010000u,
   FG_VA_TOUCH_MBOX  = 0x0e011000u,
   FG_VA_LOG         = 0x0e020000u,
-  FG_VA_FB_TOP      = 0x0e030000u,
+  FG_VA_FB_TOP      = 0x0e800000u,
 };
 
 #ifndef FOGONA_WLAN_LOADER
@@ -532,6 +532,24 @@ static void fg_handle_setup(void) {
         __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, sample, __ATOMIC_RELEASE);
       }
       fg_ep0_state = 2; return;
+    }
+    if (bReq == 0x55) {
+      /* Live framebuffer row read (360x800 half-res RGB): wVal = row y (0..1599). */
+      unsigned len = 0;
+      if (fg_fb_top_mapped && wVal < 1600u) {
+        volatile unsigned *row = (volatile unsigned *)FG_VA_FB_TOP + (unsigned)wVal * 720u;
+        len = 360u * 3u;
+        if (len > wLen) len = wLen;
+        for (unsigned i = 0; i < len / 3u; i++) {
+          unsigned px = row[i * 2u];
+          fg_ep0_data_buf[i * 3u + 0u] = (unsigned char)((px >> 16) & 0xffu);
+          fg_ep0_data_buf[i * 3u + 1u] = (unsigned char)((px >> 8) & 0xffu);
+          fg_ep0_data_buf[i * 3u + 2u] = (unsigned char)(px & 0xffu);
+        }
+      }
+      fg_ep0_tx_len = len; fg_ep0_state = 1;
+      fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+      return;
     }
     if (bReq == 0x5e) { fg_reset_mode = 2; fg_ep0_state = 2; return; }
     if (bReq == 0x5f) { fg_reset_mode = 1; fg_ep0_state = 2; return; }
@@ -1143,9 +1161,17 @@ static void fogona_display_map(void) {
     check(seL4_ARM_Page_Map(copy, disp->pd, 0x08000000u + k * fg_fb_step,
                             seL4_AllRights, seL4_ARM_ExecuteNever));
   }
-  /* Remaining MDSS scanout framebuffer at 0x5c010000.. (720x1600x4 BGRA8888, uncached). */
+  /* Remaining MDSS scanout framebuffer at 0x5c010000.. (720x1600x4 BGRA8888, uncached).
+   * Map into bootstrap (for USB screenshots at FG_VA_FB_TOP) and share into Display. */
   for (unsigned off = 65536u; off < 720u * 1600u * 4u; off += 65536u) {
-    device(DISPLAY, FG_PA_FB + off, 0x08000000u + off, 16);
+    device(0, FG_PA_FB + off, FG_VA_FB_TOP + off, 16);
+    for (unsigned k = 0; k < WINDOW_COUNT; k++) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, WINDOW_FIRST + k, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, disp->pd, 0x08000000u + off + k * WINDOW_STEP,
+                              seL4_AllRights, seL4_ARM_ExecuteNever));
+    }
   }
   /* Map 64 KiB pstore/seL4 console log AFTER 0x5c000000 (strictly ascending PA). */
   device(0, FG_PA_LOG, FG_VA_LOG, 16);

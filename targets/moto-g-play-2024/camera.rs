@@ -40,7 +40,7 @@ const DMA_IOVA: u32 = 0x2000_0000; // SMMU SID 0x400 mapping
 
 const RAW_W: usize = 2040;
 const RAW_H: usize = 1148;
-const RAW_STRIDE: usize = RAW_W * 10 / 8; // 2550 bytes (exact MIPI RAW10)
+const RAW_STRIDE: usize = 2560; // 16-byte aligned line stride for TFE0 WM7 line-based mode (2040*10/8 = 2550 -> 2560)
 const OUT_W: u32 = 1020;
 const OUT_H: u32 = 574;
 
@@ -386,8 +386,8 @@ fn tfe0_start() {
     wr(PPI0 + 0x0078, 1); // ppi_irq_cmd
     wr(PPI0 + 0x0060, 0x70); // PPI_CFG_CPHY_DLX_EN(0..2), D-PHY sel=0
 
-    // 3. Configure CSID0 RDI0: VC=0, DT=0x2b (RAW10), CID=0, plain_fmt=0, format=0 (MIPI RAW), path_en=bit31
-    let rdi_cfg0 = (0u32 << 22) | (0x2bu32 << 16) | (0u32 << 27) | (1u32 << 31);
+    // 3. Configure CSID0 RDI0: VC=0, DT=0x2b (RAW10), CID=0, decode_fmt=0xf (MIPI RAW10 pass-through), path_en=bit31
+    let rdi_cfg0 = (0u32 << 22) | (0x2bu32 << 16) | (0xfu32 << 12) | (0u32 << 27) | (1u32 << 31);
     wr(TFE0 + 0x0300, rdi_cfg0);
     wr(TFE0 + 0x0304, 1); // TFE_CSID_TIMESTAMP_STB_POST_IRQ
     wr(TFE0 + 0x03b0, 0x9); // overflow detect
@@ -401,19 +401,20 @@ fn tfe0_start() {
     wr(TFE0 + 0x101c, 0); // ahb_cgc_ctrl
     wr(TFE0 + 0x1460, 1); // rdi_module_config: enable
 
-    // 5. Configure TFE0 Bus Client 7 (RDI0 Write Master at +0x2300)
+    // 5. Configure TFE0 Bus Client 7 (RDI0 Write Master at +0x2300) in exact line-based mode
+    let wm_width_qwords = ((RAW_W * 10 + 63) / 64) as u32; // 319 x 64-bit words = 2552 bytes
     wr(TFE0 + 0x231c, 0x0f); // bw_limit
     wr(TFE0 + 0x2304, DMA_IOVA); // image_addr
     wr(TFE0 + 0x2308, (RAW_STRIDE * RAW_H) as u32); // frame_incr
-    wr(TFE0 + 0x230c, 0x0000_ffff); // image_cfg_0: frame-based default width
+    wr(TFE0 + 0x230c, ((RAW_H as u32) << 16) | wm_width_qwords); // image_cfg_0: height | width_in_64b
     wr(TFE0 + 0x2310, 0); // image_cfg_1: xinit = 0
-    wr(TFE0 + 0x2314, 0x0000_ffff); // image_cfg_2: frame-based default stride
+    wr(TFE0 + 0x2314, RAW_STRIDE as u32); // image_cfg_2: exact 2560-byte line stride
     wr(TFE0 + 0x2318, 0x0a); // packer_cfg = 0xA (MIPI_RAW_10, cam_tfe_bus.c:495)
     wr(TFE0 + 0x2330, 0); // irq_subsample_period
     wr(TFE0 + 0x2334, 1); // irq_subsample_pattern
     wr(TFE0 + 0x2338, 0); // framedrop_period
     wr(TFE0 + 0x233c, 1); // framedrop_pattern (0 drops all frames!)
-    wr(TFE0 + 0x2300, (1 << 16) | 1); // en_cfg = frame-based + enable
+    wr(TFE0 + 0x2300, 1); // en_cfg = line-based mode + enable
 
     // 6. Latch RDI0 registers
     wr(TFE0 + 0x102c, 0x2); // reg_update_cmd = RDI0
@@ -426,9 +427,10 @@ pub fn set_exposure(level: u32) {
     if unsafe { !STREAMING } {
         return;
     }
-    // Map level 0..=255 to S5KJNS coarse_integration_time (0x0202) and analog gain (0x0204).
-    let cit = (0x0040u32 + level * 6).min(0x07c0) as u16;
-    let gain = (0x0020u32 + (level.saturating_sub(128)) * 3).min(0x0200) as u16;
+    // Map level 0..=255 to S5KJNS coarse_integration_time (0x0202, up to 33ms @ 30fps)
+    // and analog gain (0x0204, 1x..16x).
+    let cit = (0x0080u32 + level * 30).min(0x1f00) as u16;
+    let gain = (0x0020u32 + (level.saturating_sub(140)) * 4).min(0x0200) as u16;
     let _ = cci_write(SENSOR_SID, 0x0202, cit, 2);
     let _ = cci_write(SENSOR_SID, 0x0204, gain, 2);
 }
@@ -542,7 +544,9 @@ pub fn start(level: u32) -> Result<Format, u32> {
     csiphy0_start(24);
     tfe0_start();
 
-    // 6. Start sensor streaming & set initial exposure
+    // 6. Set 30 FPS frame length (0x0340 = 0x1f40 -> 33ms exposure budget + 25ms clean VBLANK)
+    //    and start sensor streaming.
+    let _ = cci_write(SENSOR_SID, 0x0340, 0x1f40, 2);
     if !cci_write_table(tables::CAM_STREAM_ON) {
         return Err(9);
     }
