@@ -214,6 +214,9 @@ static void el1_main(u64 unused) {
     inv_range(k_pbase, ui_end);
     inv_range(SCRATCH_PA, SCRATCH_PA + SCRATCH_SIZE);
     inv_range(APPS_PA, apps_end);
+#ifdef FOGONA_WLAN_LOADER
+    inv_range(FG_WLAN_FIRMWARE, FG_WLAN_FIRMWARE + FG_WLAN_FW_BYTES);
+#endif
     inv_range((u64)lo_l0, (u64)hi_l2 + 4096);
 
     __asm__ volatile(

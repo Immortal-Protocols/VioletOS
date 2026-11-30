@@ -141,6 +141,21 @@ static void kick(unsigned bit)
     fence();
 }
 
+#ifdef FOGONA_RADIO
+static unsigned notify_batch, notify_pending;
+#endif
+
+static void notify_glink(void)
+{
+#ifdef FOGONA_RADIO
+    if (notify_batch) {
+        notify_pending = 1;
+        return;
+    }
+#endif
+    kick(12);
+}
+
 static int send_frame(volatile uint32_t *control, struct Item tx, uint32_t header,
                       unsigned value, const uint32_t *body, unsigned body_words)
 {
@@ -151,11 +166,15 @@ static int send_frame(volatile uint32_t *control, struct Item tx, uint32_t heade
     if (free < length + 16) return 0;  /* Leave room for the peer to request a read notification. */
     tx.words[head / 4] = header;
     tx.words[head / 4 + 1] = value;
-    for (unsigned i = 0; i < (length - 8) / 4; ++i)
-        tx.words[((head + 8 + 4 * i) % tx.size) / 4] = i < body_words ? body[i] : 0;
+    unsigned pos = head + 8;
+    for (unsigned i = 0; i < (length - 8) / 4; ++i) {
+        if (pos == tx.size) pos = 0;
+        tx.words[pos / 4] = i < body_words ? body[i] : 0;
+        pos += 4;
+    }
     fence();
     control[TX_HEAD] = (head + length) % tx.size;
-    kick(12);
+    notify_glink();
     return 1;
 }
 
@@ -228,6 +247,8 @@ extern unsigned tftp_next(uint8_t *, unsigned *, unsigned *,
                              void (*)(const char *, unsigned long));
 extern unsigned tftp_handle(unsigned, unsigned, const uint8_t *, unsigned, uint8_t *,
                             unsigned *, void (*)(const char *, unsigned long));
+extern void tftp_read_ack(unsigned, const uint8_t *, void (*)(const char *, unsigned long));
+extern void tftp_data_sent(unsigned, const uint8_t *, unsigned);
 static struct {
     unsigned bytes, source, dest;
     uint8_t payload[7684];
@@ -250,7 +271,7 @@ static void offer(struct RemoteIntents *intents, unsigned id, unsigned size)
         }
     }
     for (unsigned i = 0; i < 32; i++) {
-        if (!intents->sizes[i]) {
+        if (!intents->assigned[i]) {
             intents->ids[i] = id;
             intents->sizes[i] = intents->assigned[i] = size;
             return;
@@ -1393,7 +1414,9 @@ static int rfs_request(struct Item rx, unsigned start, unsigned frame_bytes,
             log_value("modem: TFTP listener opcode ", request[0] << 8 | request[1]);
             log_value("modem: TFTP listener packet bytes ", body);
         }
-        if (!pending_tftp.bytes) {
+        if (dst == 4097 && body == 4 && request[0] == 0 && request[1] == 4) {
+            tftp_read_ack(src, request, log_value);
+        } else if (!pending_tftp.bytes) {
             pending_tftp.bytes = tftp_handle(dst, src, request, body, pending_tftp.payload,
                                               &pending_tftp.source, log_value);
             pending_tftp.dest = src;
@@ -1457,6 +1480,8 @@ struct Discovery {
     struct Item tx;
     struct RemoteIntents intents;
     unsigned remote;
+    unsigned rx_credit;
+    int rx_done_queued;
     int said_hello, said_rfs, said_mem, said_tftp, wlan_listener, said_pdm, intent_requested;
     int running;
 };
@@ -1475,6 +1500,18 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
     const uint32_t tftp_ad[] = {QRTR_NEW_SERVER,4096,1,1,4096};
     const unsigned ns=0xfffffffeu;
     wlan_receive_once(log_value);
+    /* A data frame consumes one advertised intent. Return it exactly once,
+       even if the shared TX FIFO could only accept half of the reply. */
+    if (discovery.rx_credit) {
+        if (!discovery.rx_done_queued) {
+            if (!send(ctrl, tx, GLINK_RX_DONE, QRTR_CHANNEL, discovery.rx_credit))
+                return 1;
+            discovery.rx_done_queued = 1;
+        }
+        if (!advertise(ctrl, tx, discovery.rx_credit)) return 1;
+        discovery.rx_credit = 0;
+        discovery.rx_done_queued = 0;
+    }
     if (!discovery.said_hello) {
         discovery.said_hello=qrtr_send(ctrl,tx,&discovery.intents,QRTR_HELLO,ns,ns,(const uint8_t *)hello,sizeof(hello));
         if (discovery.said_hello) log_value("modem: QRTR hello sent ",1);
@@ -1524,6 +1561,7 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
                                        &pending_tftp.dest, log_value);
     if (pending_tftp.bytes) {
         if (qrtr_send(ctrl,tx,&discovery.intents,1,pending_tftp.source,pending_tftp.dest,pending_tftp.payload,pending_tftp.bytes)) {
+            tftp_data_sent(pending_tftp.dest, pending_tftp.payload, pending_tftp.bytes);
             if (pending_tftp.payload[1] == 6)
                 log_value("modem: TFTP sent OACK to modem port ", pending_tftp.dest);
             pending_tftp.bytes = 0;
@@ -1573,10 +1611,10 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
                 if (!rfs_enabled || !rfs_request(rx,tail+16,bytes,ctrl,tx,&discovery.intents,log_value))
                     qrtr_server(rx,tail+16,bytes,log_value);
             }
-            if (!send(ctrl,tx,GLINK_RX_DONE,QRTR_CHANNEL,value) || !advertise(ctrl,tx,value)) return 0;
+            discovery.rx_credit = value;
         }
     } else if (command==GLINK_INTENT_REQUEST && channel==remote) {
-        if (!send(ctrl,tx,GLINK_INTENT_REQUEST_ACK,QRTR_CHANNEL,0)) return 0;
+        if (!send(ctrl,tx,GLINK_INTENT_REQUEST_ACK,QRTR_CHANNEL,0)) return 1;
     } else if (command==GLINK_INTENT_REQUEST_ACK && channel==remote) {
         if (!value) {
             log_value("modem: TFTP receive intent rejected, bytes ", pending_tftp.bytes);
@@ -1588,17 +1626,20 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
         if (name==0 || name>32) return 0;
         length+=(name+7)&~7u;
         if (used<length) return 1;
-    } else if (command==GLINK_RX_DONE_REUSE) {
-        // Stock modem's default receive intent is 2048 bytes.
+    } else if (command==GLINK_RX_DONE || command==GLINK_RX_DONE_REUSE) {
         if (channel == remote)
             for (unsigned i = 0; i < 32; ++i)
-                if (discovery.intents.ids[i] == value) discovery.intents.sizes[i] = discovery.intents.assigned[i];
-    } else if (command!=GLINK_READ_NOTIF && command!=GLINK_RX_DONE && command!=GLINK_SIGNALS) {
+                if (discovery.intents.assigned[i] && discovery.intents.ids[i] == value) {
+                    if (command == GLINK_RX_DONE) discovery.intents.assigned[i] = 0;
+                    discovery.intents.sizes[i] = discovery.intents.assigned[i];
+                    break;
+                }
+    } else if (command!=GLINK_READ_NOTIF && command!=GLINK_SIGNALS) {
         log_value("modem: QRTR paused at GLINK command ",hdr);
         return 0;
     }
     ctrl[RX_TAIL]=(tail+length)%rx.size;
-    if(command==GLINK_READ_NOTIF) kick(12);
+    if (command == GLINK_READ_NOTIF) notify_glink();
     return 1;
 }
 
@@ -1755,7 +1796,16 @@ void fg_driver_poll(void)
     if (!discovery.running) return;
     /* One service step processes at most one modem control frame and one
      * completion per receive pipe. Keep the caller responsive while polling. */
-    if (!discover_once(fg_radio_log)) discovery.running = 0;
+    /* Publish all the TX frames and the updated RX tail before ringing the
+       modem once. A received packet can generate both RX_DONE and INTENT. */
+    notify_batch = 1;
+    int running = discover_once(fg_radio_log);
+    notify_batch = 0;
+    if (notify_pending) {
+        notify_pending = 0;
+        notify_glink();
+    }
+    discovery.running = running;
 }
 
 int fg_driver_scan(int start)

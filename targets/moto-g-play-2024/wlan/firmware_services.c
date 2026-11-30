@@ -323,8 +323,40 @@ unsigned tftp_next(uint8_t *response, unsigned *origin, unsigned *dest,
         log_value("modem: TFTP WLAN formed data block ", block);
     *origin = TFTP_TRANSFER_PORT;
     *dest = transfer.client;
-    transfer.sent = block;
     return 4 + bytes;
+}
+
+void tftp_data_sent(unsigned client, const uint8_t *response, unsigned bytes)
+{
+    if (!transfer.active || transfer.writing || client != transfer.client ||
+        bytes < 4 || response[0] != 0 || response[1] != 3) return;
+    unsigned block = (unsigned)response[2] << 8 | response[3];
+    if (block == transfer.sent + 1) transfer.sent = block;
+}
+
+void tftp_read_ack(unsigned src, const uint8_t *req, Logger log_value)
+{
+    if (src != transfer.client || transfer.writing || !transfer.active) return;
+    unsigned block = (unsigned)req[2] << 8 | req[3];
+    if (transfer.oack) {
+        if (block == 0) {
+            transfer.oack = 0;
+            transfer.started = 1;
+        }
+        return;
+    }
+    if (block > transfer.sent || block < transfer.acknowledged) return;
+    if (transfer.image == wlan_dsp_blob)
+        log_value("modem: TFTP WLAN ack block ", block);
+    if (block == transfer.remaining / transfer.block_bytes + 1) {
+        transfer.active = 0;
+        if (transfer.image == wlan_dsp_blob)
+            log_value("modem: WLAN TFTP transfer completed, blocks ", block);
+    } else if (block > transfer.acknowledged) {
+        transfer.acknowledged = block;
+    } else if (transfer.sent == block + transfer.window) {
+        transfer.sent = block;
+    }
 }
 
 unsigned tftp_handle(unsigned dst, unsigned src, const uint8_t *req, unsigned bytes,
@@ -440,25 +472,6 @@ unsigned tftp_handle(unsigned dst, unsigned src, const uint8_t *req, unsigned by
         }
         response[0] = 0; response[1] = 4; response[2] = block >> 8; response[3] = block;
         return 4;
-    }
-    if (transfer.writing || !transfer.active || bytes != 4 || req[1] != 4) return 0;
-    if (transfer.image == wlan_dsp_blob)
-        log_value("modem: TFTP WLAN ack block ", block);
-    if (transfer.oack) {
-        if (block != 0) return 0;
-        transfer.oack = 0;
-        transfer.started = 1;
-        return 0;
-    }
-    if (block > transfer.sent || block < transfer.acknowledged) return 0;
-    if (block == transfer.remaining / transfer.block_bytes + 1) {
-        transfer.active = 0;
-        if (transfer.image == wlan_dsp_blob)
-            log_value("modem: WLAN TFTP transfer completed, blocks ", block);
-    } else if (block > transfer.acknowledged) {
-        transfer.acknowledged = block;
-    } else if (block == transfer.acknowledged && transfer.sent == block + transfer.window) {
-        transfer.sent = block;
     }
     return 0;
 }

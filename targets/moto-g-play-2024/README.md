@@ -232,6 +232,12 @@ block of the WLAN DSP firmware. This reproduces the stall before RF
 scanning and narrows further investigation to modem bring-up and firmware
 transport.
 
+The Radio transport now keeps GLINK intents through FIFO backpressure,
+handles TFTP acknowledgments while outbound data is queued, and combines
+the modem notifications from a poll. The integrated seL4 trials still
+stalled before a Settings join. A fresh run of the standalone probe
+completed WPA2 and obtained a DHCP lease on the same handset.
+
 ## Boot slots and handset acceptance
 
 On November 28, 2026, stock Android completed boot on slot A and the

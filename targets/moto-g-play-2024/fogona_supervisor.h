@@ -702,9 +702,14 @@ static void fogona_map_devices(void) {
     for (unsigned j = 0; j < fg_radio_windows[i].count; ++j) {
       seL4_CPtr frame = fg_radio_windows[i].first + j;
       unsigned address = fg_radio_windows[i].pa + (j << fg_radio_windows[i].bits);
+      seL4_ARM_VMAttributes attrs = seL4_ARM_ExecuteNever;
+      /* The firmware staging buffer is read only and has no device reader.
+         Keep SMEM and the DMA buffers uncached. */
+      if (address >= FG_WLAN_FIRMWARE && address - FG_WLAN_FIRMWARE < FG_WLAN_FW_BYTES)
+        attrs |= seL4_ARM_PageCacheable;
       check(seL4_ARM_Page_Unmap(frame));
       check(seL4_ARM_Page_Map(frame, procs[RADIO].task.pd, address,
-                              fg_radio_windows[i].rights, seL4_ARM_ExecuteNever));
+                              fg_radio_windows[i].rights, attrs));
     }
   }
 #endif
