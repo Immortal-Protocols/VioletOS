@@ -21,6 +21,8 @@ pub mod data;
 #[cfg(moto_board)]
 pub mod display;
 pub mod device;
+/// Open apps' PCM streams mixed into Audio's ring.
+pub mod pcmmix;
 pub mod flip;
 pub mod frames;
 pub mod fs;
