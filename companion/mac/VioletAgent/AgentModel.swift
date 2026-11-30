@@ -331,8 +331,10 @@ final class AgentModel: ObservableObject {
 
     private static let builderInstructions = """
     You build apps for the user's VioletOS phone, following AGENTS.md in this workspace. Requests come from the \
-    voice agent the user is talking with. Build the app, install it with install_app, then reply with one short plain \
-    sentence saying what you made and that it is on the phone, or what went wrong. Never ask questions; choose sensible defaults.
+    voice agent the user is talking with. To install an app from GitHub (a repository with the violetos topic), fetch it \
+    with get_github_app and follow "Apps from GitHub" in AGENTS.md; otherwise write it. Build the app, install it with \
+    install_app, then reply with one short plain sentence saying what you made or installed and that it is on the phone, \
+    or what went wrong. Never ask questions; choose sensible defaults.
     """
 
     private static let builderTools: [[String: Any]] = [
@@ -343,6 +345,11 @@ final class AgentModel: ObservableObject {
             "title": ["type": "string", "description": "The title shown on the phone"],
             "path": ["type": "string", "description": "The path ./build printed"]],
                          "required": ["name", "title", "path"]]],
+        ["type": "function", "name": "get_github_app",
+         "description": "Download a public GitHub repository tagged with the violetos topic into this workspace's github/ folder. Returns the folder and its files.",
+         "inputSchema": ["type": "object", "properties": [
+            "repo": ["type": "string", "description": "OWNER/REPO"]],
+                         "required": ["repo"]]],
     ]
 
     func signInToCodex() {
@@ -423,7 +430,19 @@ final class AgentModel: ObservableObject {
             self.rose.buildProgress(b.task, p)
         }
         builder.onTool = { [weak self] tool, args, done in
-            guard let self, tool == "install_app" else {
+            guard let self else { return }
+            if tool == "get_github_app" {
+                let repo = args["repo"] as? String ?? ""
+                if let b = self.building { self.rose.buildProgress(b.task, "Fetching \(repo) from GitHub.") }
+                let workspace = self.workspace
+                Task { @MainActor in
+                    let (ok, text) = await GitHubApps.fetch(repo, workspace: workspace)
+                    self.log("github \(repo): \(ok ? "fetched" : text)")
+                    done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
+                }
+                return
+            }
+            guard tool == "install_app" else {
                 return done(["success": false, "contentItems": [["type": "inputText", "text": "Unknown tool \(tool)"]]])
             }
             if let b = self.building { self.rose.buildProgress(b.task, "Installing \(args["title"] ?? "the app") on the phone.") }
