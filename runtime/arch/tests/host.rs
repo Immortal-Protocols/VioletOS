@@ -608,6 +608,8 @@ fn aarch64_calls_enter_the_one_dispatcher_as_their_aarch32_meaning() {
     // Same layout: the number translated, the words narrowed. AT_FDCWD and
     // an ioctl request with bit 31 come sign-extended and stay what they were.
     assert_eq!(translate(56, [(-100i64) as u64, 0x1000, 2, 0, 0, 0]), call(322, [(-100i32) as u32, 0x1000, 2, 0, 0, 0]));
+    assert_eq!(translate(208, [3, 1, 20, 0x2000, 16, 0]), call(294, [3, 1, 66, 0x2000, 16, 0]));
+    assert_eq!(translate(208, [3, 6, 20, 0x2000, 4, 0]), call(294, [3, 6, 20, 0x2000, 4, 0]));
     assert_eq!(translate(29, [3, 0xffff_ffff_8004_5601, 0x2000, 0, 0, 0]), call(54, [3, 0x8004_5601, 0x2000, 0, 0, 0]));
     // A word above 4 GiB that is not a sign-extended int names no app
     // memory: NOWHERE, never cut to the low address it would alias.
