@@ -693,6 +693,7 @@ fn a_chunked_bundle_checks_each_chunk_against_its_table() {
     assert_eq!(bundle::parse_header(&short), Err("bad bundle chunk table"));
     // Unchunked bundles parse as before.
     assert!(!bundle::parse_header(&bundle::encode("bin/app", "", &[("bin/app", 0o755, b"x")]).unwrap()).unwrap().chunked());
+}
 
 /// Installing a bundle over one whose files' pages are kept (the page cache
 /// of runtime/open/pagein.rs, kept after an app exits) forgets them, and so
