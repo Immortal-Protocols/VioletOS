@@ -28,8 +28,10 @@ pub enum Kind {
     File { path: String },
     Dir { path: String, entries: Vec<(String, bool)>, pos: usize },
     Screen,
-    /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame.
-    Audio { channels: u32, pending: Vec<u8> },
+    /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
+    /// `at` the stream's place in the ring, where its next frame is mixed in
+    /// (pcmmix.rs; None until it first writes).
+    Audio { channels: u32, pending: Vec<u8>, at: Option<u32> },
     /// Frames from the Camera service; `seen` is the last frame returned.
     Camera { seen: u32 },
     /// The microphone stream (16 kHz s16 mono); `seen` counts samples read.
@@ -311,32 +313,25 @@ const PCM_FRAMES: u32 = 16 * 4096 / 4;
 pub fn audio_present(mapped: bool) -> bool {
     mapped && unsafe { PCM_HEADER.read_volatile() } == 0x314d_4350
 }
-fn pcm_space() -> u32 {
-    let (written, played) = unsafe { (PCM_HEADER.add(2).read_volatile(), PCM_HEADER.add(3).read_volatile()) };
-    PCM_FRAMES - written.wrapping_sub(played).min(PCM_FRAMES)
+fn pcm_heads() -> (u32, u32) {
+    unsafe { (PCM_HEADER.add(2).read_volatile(), PCM_HEADER.add(3).read_volatile()) }
 }
-/// Queue whole frames from `data` (after any partial frame left over). Returns
-/// the bytes taken, which may be fewer than given when the ring is full.
-pub fn audio_write(channels: u32, pending: &mut Vec<u8>, data: &[u8]) -> usize {
-    let frame_bytes = 2 * channels as usize;
-    let room = pcm_space() as usize * frame_bytes;
-    let take = data.len().min(room.saturating_sub(pending.len()));
-    if take == 0 {
-        return 0;
-    }
-    pending.extend_from_slice(&data[..take]);
-    let whole = pending.len() / frame_bytes;
-    let mut written = unsafe { PCM_HEADER.add(2).read_volatile() };
-    for f in 0..whole {
-        let at = f * frame_bytes;
-        let l = i16::from_le_bytes([pending[at], pending[at + 1]]);
-        let r = if channels == 2 { i16::from_le_bytes([pending[at + 2], pending[at + 3]]) } else { l };
-        unsafe { PCM_RING.add((written % PCM_FRAMES) as usize).write_volatile([l, r]) };
-        written = written.wrapping_add(1);
-    }
+/// Frames the stream at `at` may still queue (pcmmix.rs).
+fn pcm_room(at: Option<u32>) -> u32 {
+    let (written, played) = pcm_heads();
+    super::pcmmix::room(at, written, played, PCM_FRAMES)
+}
+/// Mix whole frames from `data` (after any partial frame left over) into the
+/// ring at the stream's position `at` (pcmmix.rs). Returns the bytes taken,
+/// which may be fewer than given when the stream's room runs out.
+pub fn audio_write(channels: u32, pending: &mut Vec<u8>, at: &mut Option<u32>, data: &[u8]) -> usize {
+    let (mut written, played) = pcm_heads();
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    // The ring is this runtime's to write; Audio only reads it.
+    let ring = unsafe { core::slice::from_raw_parts_mut(PCM_RING, PCM_FRAMES as usize) };
+    let take = super::pcmmix::write(ring, &mut written, played, at, channels, pending, data);
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     unsafe { PCM_HEADER.add(2).write_volatile(written) };
-    pending.drain(..whole * frame_bytes);
     take
 }
 
@@ -913,7 +908,7 @@ impl Runtime {
                 let room = super::lifecycle::pipe_room(buffer.borrow().len(), super::pipe_bytes(app), super::lifecycle::PIPE_BUF);
                 if room > 0 { 4 } else { 0 }
             }
-            Kind::Audio { .. } => if pcm_space() > 0 { 4 } else { 0 },
+            Kind::Audio { at, .. } => if pcm_room(*at) > 0 { 4 } else { 0 },
             Kind::Camera { seen } => (camera::frames() != *seen && self.focused && self.foreground == Some(i) && !super::trusted_ui::covers()) as u32,
             Kind::Mic { seen } => (mic::written() != *seen) as u32,
             Kind::Hci { client } => super::hci::readable(*client) as u32 | if super::hci::writable(*client) { 4 } else { 0 },
@@ -1208,8 +1203,8 @@ impl Runtime {
             v
         };
         let mut f = f.borrow_mut();
-        let Kind::Audio { channels, pending } = &mut f.kind else { return EBADF };
-        audio_write(*channels, pending, &data) as i32
+        let Kind::Audio { channels, pending, at } = &mut f.kind else { return EBADF };
+        audio_write(*channels, pending, at, &data) as i32
     }
 
     /// A command written to /dev/violet/sys. Answers are read back from it.

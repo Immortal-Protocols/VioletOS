@@ -1287,7 +1287,7 @@ impl Runtime {
                 if !super::device::audio_present(self.audio) {
                     return Done(ENODEV);
                 }
-                Kind::Audio { channels: 2, pending: Vec::new() }
+                Kind::Audio { channels: 2, pending: Vec::new(), at: None }
             }
             "/dev/violet/camera" => {
                 if !super::device::camera::present(self.camera) {
@@ -1635,7 +1635,7 @@ impl Runtime {
                     return Done(EINVAL);
                 }
                 match &mut f.borrow_mut().kind {
-                    Kind::Audio { channels: c, pending } => {
+                    Kind::Audio { channels: c, pending, .. } => {
                         *c = channels;
                         pending.clear();
                         Done(0)
