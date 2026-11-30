@@ -644,23 +644,25 @@ final class LocomoServer {
                 reply(conn, status: "400 Bad Request", contentType: "text/plain", body: Data("bad id".utf8))
                 return
             }
+            // The phone's players decode only MP3 (symphonia "mp3"), so `.mp3` gets a
+            // cached 192 kbps transcode; anything else gets the original AAC (.m4a) master.
+            let wantsMp3 = path.hasSuffix(".mp3")
+            let contentType = wantsMp3 ? "audio/mpeg" : "audio/mp4"
             do {
-                // Serve the original 256 kbps 48 kHz AAC (.m4a) master untouched:
-                // zero transcoding generation loss, instant 0 ms server response.
-                let audioData = try LocomoPlugin.originalM4a(uuid)
+                let audioData = wantsMp3 ? try LocomoPlugin.cachedMp3(uuid, bitrate: "192k") : try LocomoPlugin.originalM4a(uuid)
                 if let range, range.hasPrefix("bytes=") {
                     let spec = range.dropFirst(6).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
                     let start = Int(spec[0]) ?? 0
                     let end = spec.count > 1 && !spec[1].isEmpty ? min(audioData.count - 1, Int(spec[1]) ?? (audioData.count - 1)) : audioData.count - 1
                     if start >= 0 && start <= end && start < audioData.count {
                         let slice = audioData[start...end]
-                        reply(conn, status: "206 Partial Content", contentType: "audio/mp4",
+                        reply(conn, status: "206 Partial Content", contentType: contentType,
                               extraHeaders: ["Content-Range": "bytes \(start)-\(end)/\(audioData.count)", "Accept-Ranges": "bytes"],
                               body: Data(slice))
                         return
                     }
                 }
-                reply(conn, status: "200 OK", contentType: "audio/mp4",
+                reply(conn, status: "200 OK", contentType: contentType,
                       extraHeaders: ["Accept-Ranges": "bytes"], body: audioData)
             } catch {
                 reply(conn, status: "404 Not Found", contentType: "text/plain", body: Data("not found".utf8))
