@@ -39,6 +39,30 @@ class PhoneTransportTest(unittest.TestCase):
         self.t.report({"type": "played", "seg": 2, "samples": 480, "done": True})
         self.assertEqual(self.reports, [{"type": "played", "seg": 2, "samples": 480, "done": True}])
 
+    def test_a_slow_link_gets_its_stops_answered_here(self):
+        self.t.set_online(True)
+        self.t.send_audio(1, np.zeros(480, dtype=np.float32))
+        self.t.send_control({"type": "stop"})
+        transport.time.monotonic, real = (lambda: real() + 2.5), transport.time.monotonic
+        try:
+            self.t.report({"type": "stopped", "seg": 1, "samples": 100})  # 2.5 s later, through a Chariot
+        finally:
+            transport.time.monotonic = real
+        self.assertEqual(self.reports, [{"type": "stopped", "seg": 1, "samples": 100}])
+        self.assertGreater(self.t.stop_s, transport.SLOW_STOP_S)
+        # The next stop is answered at once, and the phone's own answer is dropped.
+        self.reports.clear()
+        self.t.send_audio(2, np.zeros(480, dtype=np.float32))
+        self.t.send_control({"type": "stop"})
+        self.assertEqual(self.reports, [{"type": "stopped", "seg": -1, "samples": 0, "local": True}])
+        self.t.report({"type": "stopped", "seg": 2, "samples": 50})
+        self.assertEqual(len(self.reports), 1)
+        # That answer came quickly (the direct path opened): the phone answers again.
+        self.assertLess(self.t.stop_s, transport.SLOW_STOP_S)
+        self.reports.clear()
+        self.t.send_control({"type": "stop"})
+        self.assertEqual(self.reports, [])
+
     def test_microphone_arrives_in_listener_frames(self):
         got = []
         self.t.on_mic = got.append

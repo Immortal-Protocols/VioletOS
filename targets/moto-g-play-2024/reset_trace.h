@@ -5,7 +5,9 @@
  * word is independent so a watchdog between stores can leave adjacent samples. */
 #define FG_TRACE_OFFSET 0xffc0u
 #define FG_TRACE_MAGIC 0x46545231u
+#define FG_TRACE_VERSION 2u
 struct fg_trace {
     uint32_t magic, version, tk, usb, enter, exit, stage, modem, console_bytes, epoch;
+    uint32_t usb_phase, usb_reset, usb_connect, usb_setup, usb_cmd_error, wire_stage;
 };
 _Static_assert(sizeof(struct fg_trace) <= 0x10000 - FG_TRACE_OFFSET, "console reservation");

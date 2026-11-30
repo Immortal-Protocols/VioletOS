@@ -4,7 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,6 +66,19 @@ pub fn mulaw(pcm: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// G.711 µ-law back to s16le (the Mac's speech, record 0x24).
+pub fn unmulaw(enc: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(enc.len() * 2);
+    for &u in enc {
+        let x = !u;
+        let (exp, mant) = ((x >> 4) & 7, (x & 0x0f) as i32);
+        let v = (((mant << 3) + 0x84) << exp) - 0x84;
+        let v = if x & 0x80 != 0 { -v } else { v } as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
 /// Sends the microphone only around speech. The phone's uplink cannot carry
 /// 32 KB/s through a relay, and silence needs no bandwidth: a chunk goes out
 /// when its peak clears the noise floor (tracked from quiet chunks) by 3x,
@@ -74,6 +87,11 @@ pub fn mulaw(pcm: &[u8]) -> Vec<u8> {
 pub struct Gate {
     pub floor: f32,
     pub loudest: u16,
+    /// How loud the speaker is in the microphone, as mic peak / playback peak,
+    /// learned while the agent speaks (falls quickly, rises slowly).
+    pub coupling: f32,
+    /// Chunks dropped as the agent's own voice since the last log line.
+    pub echoes: u32,
     hangover: u32,
     preroll: std::collections::VecDeque<Vec<u8>>,
 }
@@ -85,15 +103,41 @@ pub enum Gated {
 
 impl Default for Gate {
     fn default() -> Self {
-        Gate { floor: 60.0, loudest: 0, hangover: 0, preroll: Default::default() }
+        Gate { floor: 60.0, loudest: 0, coupling: 0.5, echoes: 0, hangover: 0, preroll: Default::default() }
     }
 }
 
+/// The phone has no echo canceller and its speaker sits next to its
+/// microphone, so the agent's own voice comes back loud enough to sound like
+/// the owner talking over it: the Mac then hears it as a barge-in, stops the
+/// reply and answers its own words. While the speaker plays (`playing`, the
+/// playback peak around now) a chunk counts as the owner only when it is well
+/// above the echo that playback level makes (ECHO_MARGIN x coupling).
+const ECHO_MARGIN: f32 = 2.5;
+
 impl Gate {
-    pub fn feed(&mut self, pcm: Vec<u8>, peak: u16) -> Gated {
+    pub fn feed(&mut self, pcm: Vec<u8>, peak: u16, playing: u16) -> Gated {
         let p = peak as f32;
         self.loudest = self.loudest.max(peak);
         let loud = p > (self.floor * 3.0).max(150.0);
+        if playing > 0 {
+            let echo = self.coupling * playing as f32;
+            let ratio = p / playing as f32;
+            // Learn from what is plainly echo; the owner's voice on top only nudges it up.
+            self.coupling = if ratio < self.coupling { self.coupling * 0.8 + ratio * 0.2 } else { self.coupling * 0.995 + ratio * 0.005 };
+            self.coupling = self.coupling.clamp(0.02, 4.0);
+            if loud && p < echo * ECHO_MARGIN {
+                self.echoes += 1;
+                // Not the owner, but not the room's floor either: don't learn it.
+                if self.hangover > 0 {
+                    self.hangover -= 1;
+                    return Gated::Audio(vec![pcm]);
+                }
+                // The pre-roll held back (uncounted) goes as time too.
+                let n = ((pcm.len() + self.preroll.drain(..).map(|c| c.len()).sum::<usize>()) / 2) as u32;
+                return Gated::Silence(n);
+            }
+        }
         if !loud {
             // Follow the floor down quickly and up slowly.
             self.floor = if p < self.floor { p.max(10.0) } else { self.floor * 0.98 + p * 0.02 };
@@ -154,12 +198,24 @@ struct Piece {
 }
 
 /// A run of samples handed to Audio and when it plays.
+#[derive(Clone, Copy)]
 struct Chunk {
     piece: u64,
     first: usize,
     n: usize,
     start: Instant,
     end: Instant,
+    peak: u16,
+}
+
+/// The loudest chunk heard from `ECHO_BEFORE` ago to `ECHO_AFTER` from now:
+/// the speaker's sound reaches the microphone a little after it is due, and
+/// the microphone's chunks are 40 ms long.
+const ECHO_BEFORE: Duration = Duration::from_millis(250);
+const ECHO_AFTER: Duration = Duration::from_millis(40);
+
+fn playing_level(chunks: &std::collections::VecDeque<Chunk>, now: Instant) -> u16 {
+    chunks.iter().filter(|c| c.end + ECHO_BEFORE > now && c.start < now + ECHO_AFTER).map(|c| c.peak).max().unwrap_or(0)
 }
 
 const RATE: u32 = 24_000;
@@ -182,7 +238,9 @@ fn played_of(chunks: &std::collections::VecDeque<Chunk>, piece: u64, now: Instan
 }
 
 /// The phone's player for the Mac's speech.
-pub fn speaker(input: Receiver<Speech>, played: Sender<Played>) {
+/// `level`: the peak of what the speaker plays around now (24 kHz sample
+/// units, 0 when quiet), for the microphone gate's echo check.
+pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<AtomicU32>) {
     std::thread::spawn(move || {
         use std::collections::VecDeque;
         let mut out: Option<File> = None;
@@ -194,6 +252,8 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>) {
         let mut reported = Instant::now();
         let mut audible = false;
         let mut quiet_since: Option<Instant> = None;
+        // Chunks of finished pieces, kept for the echo level a little longer.
+        let mut tail: VecDeque<Chunk> = VecDeque::new();
         loop {
             let msg = match input.recv_timeout(Duration::from_millis(20)) {
                 Ok(m) => Some(m),
@@ -221,6 +281,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>) {
                         let _ = played.send(Played::Report(format!("{{\"type\":\"stopped\",\"seg\":{seg},\"samples\":{at}}}")));
                         pieces.clear();
                         chunks.clear();
+                        tail.clear();
                         // Closing the stream lets Audio drop what it still holds.
                         out = None;
                         paused = false;
@@ -249,7 +310,8 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>) {
                         }
                     }
                     let dur = Duration::from_micros(n as u64 * 1_000_000 / RATE as u64);
-                    chunks.push_back(Chunk { piece: p.id, first: p.written, n, start: ahead_until, end: ahead_until + dur });
+                    let peak = part.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+                    chunks.push_back(Chunk { piece: p.id, first: p.written, n, start: ahead_until, end: ahead_until + dur, peak });
                     p.written += n;
                 }
             }
@@ -259,6 +321,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>) {
                     let _ = played.send(Played::Report(format!("{{\"type\":\"played\",\"seg\":{},\"samples\":{},\"done\":true}}", p.seg, p.pcm.len())));
                     let id = p.id;
                     pieces.pop_front();
+                    tail.extend(chunks.iter().filter(|c| c.piece == id).map(|c| Chunk { piece: 0, ..*c }));
                     chunks.retain(|c| c.piece != id);
                 } else {
                     break;
@@ -273,6 +336,11 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>) {
                     }
                 }
             }
+            while tail.front().is_some_and(|c| c.end + ECHO_BEFORE < now) {
+                tail.pop_front();
+            }
+            let heard = playing_level(&chunks, now).max(playing_level(&tail, now));
+            level.store(if paused { 0 } else { u32::from(heard) }, Ordering::Relaxed);
             // Audible while anything is queued or still playing; quiet only after
             // half a second without (the gaps between synthesized pieces).
             let playing = !paused && (!pieces.is_empty() || chunks.back().is_some_and(|c| c.end > now));
@@ -307,6 +375,59 @@ mod tests {
         assert_eq!(enc(-1), 0x7f);
         assert_eq!(enc(32767), 0x80);
         assert_eq!(enc(-32768), 0x00);
+    }
+    fn chunk(peak: i16) -> Vec<u8> {
+        let mut v = vec![0u8; super::MIC_CHUNK * 2];
+        v[..2].copy_from_slice(&peak.to_le_bytes());
+        v
+    }
+    fn sent(g: super::Gated) -> bool {
+        matches!(g, super::Gated::Audio(_))
+    }
+    #[test]
+    fn echo_of_the_speaker_is_not_the_owner() {
+        let mut g = super::Gate::default();
+        for _ in 0..20 {
+            g.feed(chunk(40), 40, 0); // a quiet room
+        }
+        // The agent speaks at 8000; its echo reaches the microphone at ~2000.
+        let mut through = 0;
+        for i in 0..100 {
+            let echo = 1500 + (i % 7) * 150;
+            through += sent(g.feed(chunk(echo), echo as u16, 8000)) as u32;
+        }
+        assert!(through <= 3, "echo went to the Mac {through} times");
+        assert!(g.coupling < 0.3, "coupling {}", g.coupling);
+        // The owner talks over it, well above the echo.
+        assert!(sent(g.feed(chunk(9000), 9000, 8000)));
+        // Without playback, ordinary speech goes as before.
+        let mut g = super::Gate::default();
+        for _ in 0..20 {
+            g.feed(chunk(40), 40, 0);
+        }
+        assert!(sent(g.feed(chunk(600), 600, 0)));
+    }
+    #[test]
+    fn held_back_echo_still_counts_as_time() {
+        let mut g = super::Gate::default();
+        g.coupling = 0.25;
+        let mut samples = 0u32;
+        for i in 0..20 {
+            let p = if i < 5 { 40 } else { 1800 };
+            match g.feed(chunk(p), p as u16, 8000) {
+                super::Gated::Silence(n) => samples += n,
+                super::Gated::Audio(c) => samples += c.iter().map(|c| (c.len() / 2) as u32).sum::<u32>(),
+            }
+        }
+        assert_eq!(samples, 20 * super::MIC_CHUNK as u32);
+    }
+    #[test]
+    fn mulaw_round_trip() {
+        for v in [-32768i16, -20000, -1000, -100, -1, 0, 1, 100, 1000, 20000, 32767] {
+            let back = i16::from_le_bytes(super::unmulaw(&super::mulaw(&v.to_le_bytes()))[..2].try_into().unwrap());
+            let err = (back as i32 - v as i32).abs();
+            assert!(err <= (v as i32).abs() / 16 + 8, "{v} -> {back}");
+        }
     }
     #[test]
     fn upsample_doubles() {

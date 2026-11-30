@@ -302,3 +302,89 @@ Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
 the Open Runtime log. The host’s `touch` command injects input and masks the
 physical panel for the rest of that boot.
+
+### Installed-boot USB diagnostics
+
+The USB worker starts after the supervisor maps the reset trace and records
+its phase before each controller step. On a subsequent VioletOS boot, the
+`prev_usb_*` fields describe the preceding run if the bootloader preserved
+the RAM console across reset.
+
+| `usb_phase` | Last step reached |
+| --- | --- |
+| 0 | USB worker had yet to start |
+| 1 | Waited for DWC3 to halt |
+| 2 | Requested a device core reset |
+| 3 | Configured control endpoints and armed the setup transfer |
+| 4 | Started the controller |
+| 5 | Enabled the USB power domain |
+| 6 | Enabled the USB clocks |
+| 7 | Started the high-speed transceiver |
+
+`usb_reset`, `usb_connect` and `usb_setup` count USB bus resets,
+connection-complete events and setup packets. `usb_cmd_error` saves the first
+failed endpoint command. Bits 31–24 contain the endpoint, bits 19–16 contain
+the command, and bits 15–12 and 10 contain the DWC3 status and busy flag.
+The trace holds only numeric boot state.
+
+If the installed image shows Home while the Mac sees no USB device, note
+whether a finger tap opens Settings. After a warm return to bootloader
+Fastboot, temporarily boot the same build and sample `fogona-host status` for
+`prev_usb_*`, `prev_wire` and `prev_ticks`. A missing previous trace means
+the RAM record was unavailable on this boot. In bootloader Fastboot, use
+`getvar current-slot`, `getvar slot-successful:b` and
+`getvar slot-retry-count:b` to check slot selection, success and retries.
+
+In the November 29 trial, Fastboot reported slot B active with six retries
+left and `slot-successful:b: no` after the installed image had displayed
+VioletOS. A temporary boot of the new WLAN image from that state reached
+Home and enumerated over USB. Settings scanned and joined the saved Wi-Fi
+network. USB reported one bus reset, one connection and setup traffic
+with zero endpoint errors, and remained responsive after DHCP. The host
+sent a reboot-to-bootloader request, then lost USB without seeing Fastboot
+again. Retention of the new counters across that reset remains unverified.
+
+The untimed image from PR #78 at `f7f115f` (SHA-256
+`c926f8473b8c6a2d066455e47d35a5bed528720a2f8c22341bbaa7845e8e9fa7`)
+passed the temporary Settings scan, saved-network join and DHCP check. Fastboot
+wrote those exact bytes to `boot_b`, selected B with seven retries, and rebooted.
+The operator opened Settings by finger and saw Wi-Fi connected on the installed
+boot. The Mac did not enumerate a USB device. This isolates the symptom from
+Home, touch and Wi-Fi. With Android A selected as a fallback, a separate
+warm-reset experiment reached Android after acknowledging the USB request for
+Fastboot. ADB then returned the phone to Fastboot.
+
+The stock RETUS vendor image includes `libboot_control_qti.so`. Its
+`mark_boot_successful` entry has distinct misc and GPT implementations. The
+GPT path selects the running slot, updates the success attribute in both GPT
+copies and recomputes their CRCs. The G Pure’s misc-record writer alone is
+insufficient evidence for enabling the same writer on Fogona. Fastboot
+reported four tries remaining on B before the fresh install, down from six
+earlier in the session.
+
+Unplugging and reconnecting the cable with Settings open also left the
+Mac’s USB registry empty. Selecting Android A for temporary trials gave
+a working ADB route back to Fastboot when a reset ignored the IMEM request.
+
+Settings → About shows the last USB startup step on the running handset.
+An endpoint failure shows the endpoint number, command and hardware status.
+The USB worker retries failed startup after two seconds.
+
+On the installed image, bringing up the GCC USB domain and bus clocks alone
+reached “Preparing endpoints” while the Mac saw no device. After adding
+the Femto USB2 PHY reset and board tuning, selecting UTMI as the high-speed
+controller clock and enabling retries, a normal slot B boot enumerated as
+`VioletOS Fogona`. The Mac read status and logs, opened Settings by sending
+touch events, and continued to receive replies after Wi-Fi obtained a DHCP
+lease. After a manual reboot and cable reconnection, the Mac again read logs,
+opened Settings and observed DHCP with zero endpoint errors. Finger touch
+briefly stopped responding before that reboot and worked afterward.
+The tested image SHA-256 was
+`462c11c3dcd19052456a7b551b2da6b67859bb09feb1f46eafb74dd87ab8d713`.
+
+The touch interruption was traced to the USB input mailbox. After an injected
+finger-up, Touch kept reading the synthetic sample and skipped the Chipone
+panel. Touch now consumes the release once, and a USB reset or disconnect
+clears the pending input. On the fixed slot B build, the physical panel read
+counter advanced after each of three USB taps with zero SPI or USB endpoint
+errors. A subsequent finger tap opened Settings.

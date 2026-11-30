@@ -2,7 +2,7 @@
 //! answers and builds apps with Codex; the apps it builds are installed here
 //! and stay after a restart. An unpaired phone shows a one-time QR code for
 //! the Mac's camera, or reads the Mac's code with its own camera. The two
-//! meet through a relay (a Chariot) from any network, switch to a direct UDP
+//! meet through the Chariot relay from any network, switch to a direct UDP
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
 mod control;
@@ -25,10 +25,11 @@ use serde_json::{json, Value};
 use violet::{colors::*, mix, rgb, Canvas, Fonts, Rect, Screen, W};
 
 const SAVED: &str = "/data/agent";
+const LEGACY_RELAY: &str = "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh";
 /// The relay unless the shared setting "relay" names another.
 const RELAY: &str = match option_env!("VIOLET_AGENT_RELAY") {
     Some(r) => r,
-    None => "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh",
+    None => "https://relay.chariots.sh",
 };
 const ORB: (f32, f32) = (360.0, 600.0);
 const ORB_BOX: Rect = Rect::new(150, 390, 570, 810);
@@ -81,8 +82,14 @@ impl Saved {
             name: get("name ").filter(|n| !n.is_empty()).unwrap_or_else(|| "Violet".into()),
             relay: get("relay ").filter(|r| r.contains("://")),
         };
+        let legacy_relay = s.relay.as_deref() == Some(LEGACY_RELAY);
+        if legacy_relay {
+            s.relay = None; // Follow the configured relay with the existing pairing keys.
+        }
         if s.seed == [0; 32] {
             s.seed = secure::random();
+            s.save();
+        } else if legacy_relay {
             s.save();
         }
         s
@@ -447,7 +454,7 @@ impl Agent {
         self.status = format!("Connected to {}", self.mac_name());
         let listening = !self.muted;
         let device = if self.emulator { "VioletOS emulator" } else { "Moto G Pure" };
-        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_arch": true}));
+        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_arch": true, "speech_mulaw": true}));
         self.update_mic();
         self.direct_fails = 0;
         self.start_direct();
@@ -464,6 +471,11 @@ impl Agent {
             0x21 if body.len() >= 4 => {
                 let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
                 let _ = self.speech.send(voice::Speech::Pcm(seg, body[4..].to_vec()));
+            }
+            // The same speech in µ-law, half the bytes (the Mac sends it once our hello says "speech_mulaw").
+            0x24 if body.len() >= 4 => {
+                let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
+                let _ = self.speech.send(voice::Speech::Pcm(seg, voice::unmulaw(&body[4..])));
             }
             0x33 => self.locomo.part(body),
             0x32 if self.shield_requested && body.len() <= 512 => {
@@ -1032,7 +1044,8 @@ fn main() {
     }
     let (speech_tx, speech_rx) = mpsc::channel();
     let (played_tx, played_rx) = mpsc::channel();
-    voice::speaker(speech_rx, played_tx);
+    let playing = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    voice::speaker(speech_rx, played_tx, playing.clone());
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -1157,7 +1170,8 @@ fn main() {
             }
             Ok(Msg::Mic(voice::Mic::Samples(pcm, peak))) => {
                 if a.session.is_some() && a.listening.load(Ordering::Relaxed) {
-                    match a.gate.feed(pcm, peak) {
+                    let level = playing.load(Ordering::Relaxed).min(u32::from(u16::MAX)) as u16;
+                    match a.gate.feed(pcm, peak, level) {
                         voice::Gated::Audio(chunks) => {
                             if a.silence > 0 {
                                 let n = std::mem::take(&mut a.silence);
@@ -1241,8 +1255,9 @@ fn main() {
             a.offer_hello();
         }
         if a.since.elapsed() > Duration::from_secs(20) {
-            println!("agent: microphone {} B/s to the Mac; loudest {}, floor {:.0}", a.mic_bytes / a.since.elapsed().as_secs().max(1), a.gate.loudest, a.gate.floor);
+            println!("agent: microphone {} B/s to the Mac; loudest {}, floor {:.0}, echo coupling {:.2}, {} chunks held back as echo", a.mic_bytes / a.since.elapsed().as_secs().max(1), a.gate.loudest, a.gate.floor, a.gate.coupling, a.gate.echoes);
             a.gate.loudest = 0;
+            a.gate.echoes = 0;
             a.mic_bytes = 0;
             a.since = Instant::now();
         }

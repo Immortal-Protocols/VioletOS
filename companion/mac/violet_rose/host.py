@@ -117,6 +117,14 @@ def main() -> int:
     import rose.bus
     import rose.codex_conductor
     from rose import app as rose_app
+    # Rose's speaker sends at most MAX_AHEAD_S of speech past what the player has
+    # reported playing. The phone's reports come back a round trip late, two
+    # seconds and more through a Chariot (each request costs about a second), so
+    # 1.5 s ahead ran the phone dry between bursts: choppy speech. A stop still
+    # clears all of it at once; only that much synthesis is wasted.
+    from rose import speaker as rose_speaker
+    rose_speaker.MAX_AHEAD_S = max(rose_speaker.MAX_AHEAD_S, float(os.environ.get("VIOLET_ROSE_AHEAD_S", "4")))
+    # (before BroSpeaker, which takes its own copy of MAX_AHEAD_S when imported)
     if os.environ.get("VIOLET_BRO_SPEECH"):
         from rose import speaker as speaker_module
         from violet_rose.bro_voice import BroSpeaker

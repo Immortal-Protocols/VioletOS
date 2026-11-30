@@ -11,7 +11,7 @@ The phone's agent ([apps/open/agent](../apps/open/agent)) and the Mac companion 
 - Both sides ping every 20 s; the relay closes a connection silent for 60 s.
 - `GET /health` answers `ok` and counts rooms, connections and forwarded messages.
 
-**Plain HTTP.** A Chariot's proxy refuses WebSocket upgrades (403) and ends any request after about 12 s, so both ends fall back to polling when the upgrade is refused: `POST /v1/send/ROOM?role=R&id=ID` carries messages up and `GET /v1/recv/ROOM?role=R&id=ID` brings them down, held by the relay for up to 8 s. Each message in a body is a kind byte (1 text, 2 binary), a 4-byte big-endian length and the bytes. `ID` is random per connection: a new one is a new connection (and a `peer up`), and one that stops polling for 45 s is gone. The phone batches uploads every 200 ms; both ends simply ask again after a 5xx from the proxy.
+**Plain HTTP.** A Chariot's proxy refuses WebSocket upgrades (403) and ends any request after about 12 s, so both ends fall back to polling when the upgrade is refused: `POST /v1/send/ROOM?role=R&id=ID` carries messages up and `GET /v1/recv/ROOM?role=R&id=ID` brings them down, held by the relay for up to 8 s. Each message in a body is a kind byte (1 text, 2 binary), a 4-byte big-endian length and the bytes. `ID` is random per connection: a new one is a new connection (and a `peer up`), and one that stops polling for 45 s is gone. One upload is out at a time on each end, carrying what queued meanwhile (the phone waits 20 ms more for company); both ends simply ask again after a 5xx from the proxy.
 
 ## Identities and pairing
 
@@ -65,6 +65,7 @@ A plaintext is a kind byte and a body:
 | `0x22` | phone → Mac | microphone: 16 kHz G.711 µ-law (what the phone sends) |
 | `0x23` | phone → Mac | silence: a sample count (u32 LE) the phone did not send |
 | `0x21` | Mac → phone | speech: segment id (u32 LE), then 24 kHz s16le mono (one piece) |
+| `0x24` | Mac → phone | speech as `0x21`, but G.711 µ-law samples (half the bytes); only to a phone whose hello has `"speech_mulaw": true` |
 | `0x30` | Mac → phone | app install data: offset (u32 LE), then bytes |
 | `0x33` | Mac → device | Locomo MP3 data: offset (u32 LE), then bytes |
 
@@ -95,7 +96,7 @@ The relay is slow (the phone's uplink through a Chariot carries a few KB/s, each
 
 1. **Candidates.** Each side opens one UDP socket and asks STUN servers (RFC 5389 binding requests) for its public address and port: public ones by default (`stun.l.google.com:19302`, `stun.cloudflare.com:3478`), since a Chariot carries HTTPS only; the relay answers STUN itself when it runs with `--stun PORT` on a host that takes UDP. Candidates are those addresses plus each side's address on its own network.
 2. **Exchange, inside the session.** The phone sends `{"t":"direct","key":HEX32,"cands":["ip:port",…]}` with a fresh random key; the Mac answers `{"t":"direct","cands":[…]}`. A failure on either side is `{"t":"direct","down":"why"}`.
-3. **Punching.** Both send a PROBE to every candidate of the other's every 200 ms for 12 s. A PROBE is answered with a PROBE_ACK to wherever it came from; a side's path is open when an answer to one of its probes arrives (or data does), at the address it came from. Sending outward first opens each side's NAT to the other; the same network or one full-cone NAT is enough, two symmetric NATs are not.
+3. **Punching.** Both send a PROBE to every candidate of the other's every 200 ms, the phone for 12 s and the Mac for 20 s (the phone starts only once the Mac's candidates reach it over the relay). A PROBE is answered with a PROBE_ACK to wherever it came from; a side's path is open when an answer to one of its probes arrives (or data does), at the address it came from. Sending outward first opens each side's NAT to the other; the same network or one full-cone NAT is enough, two symmetric NATs are not.
 4. **Records.** With the path open, all records go over it instead of the relay, cut into fragments of up to 1200 bytes, delivered in order: each datagram carries a fragment number and a cumulative acknowledgement, up to 12 fragments are in flight, and the oldest unacknowledged are sent again after three round trips (150 ms to 1 s). A side pings every 1.5 s when idle and gives the path up after 8 s without a datagram; records not yet acknowledged then go through the relay (the replay window drops any that did arrive), and the phone tries again after 30 s, doubling to 10 minutes. The relay connection stays up all along: the handshake, the exchange and the fallback use it.
 
 Datagram, every one tagged with the session's direct key:

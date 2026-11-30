@@ -317,12 +317,16 @@ fn run(key: [u8; 32], stun: &[String], events: &Sender<Event>, rx: &Receiver<Cmd
     let mut punch_until: Option<Instant> = None;
     let (mut probed, mut heard, mut pinged) = (Instant::now() - PUNCH_FOR, Instant::now(), Instant::now());
     let mut probes_out: Vec<(u32, Instant)> = Vec::new();
+    // Candidates a probe could not be sent to, each said once in the log.
+    let mut refused: Vec<SocketAddrV4> = Vec::new();
+    let mut heard_probe = false;
     let mut buf = vec![0u8; 2048];
     loop {
         loop {
             match rx.try_recv() {
                 Ok(Cmd::Punch(p)) => {
                     peers = p;
+                    refused.clear();
                     punch_until = Some(Instant::now() + PUNCH_FOR);
                     probed = Instant::now() - PUNCH_FOR;
                 }
@@ -346,7 +350,12 @@ fn run(key: [u8; 32], stun: &[String], events: &Sender<Event>, rx: &Receiver<Cmd
                             probes_out.remove(0);
                         }
                         for p in &peers {
-                            let _ = sock.send_to(&packet(t.key(), PROBE, n, 0, 0, &[]), p);
+                            if let Err(e) = sock.send_to(&packet(t.key(), PROBE, n, 0, 0, &[]), p) {
+                                if !refused.contains(p) {
+                                    refused.push(*p);
+                                    println!("agent: direct: a probe to {p} was refused: {e}");
+                                }
+                            }
                         }
                     }
                 }
@@ -375,6 +384,10 @@ fn run(key: [u8; 32], stun: &[String], events: &Sender<Event>, rx: &Receiver<Cmd
             };
             got = true;
             let Some(p) = parse(t.key(), &buf[..n]) else { continue };
+            if path.is_none() && p.kind == PROBE && !heard_probe {
+                heard_probe = true;
+                println!("agent: direct: a probe from {from}");
+            }
             heard = Instant::now();
             match p.kind {
                 PROBE => {

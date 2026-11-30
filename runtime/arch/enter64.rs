@@ -241,6 +241,14 @@ pub fn translate(number: Word, a: [Word; 6]) -> Entry {
         }
     }
     match number {
+        // AArch64 SO_RCVTIMEO (20) uses two 64-bit longs, the same timeval
+        // that the AArch32 dispatcher reads for SO_RCVTIMEO_NEW (66).
+        208 if w[1] == 1 && w[2] == 20 => {
+            w[2] = 66;
+            let mut wide = a;
+            wide[2] = 66;
+            call(n32, w, wide, After::None)
+        }
         // lseek(fd, offset, whence): the 32-bit lseek, which answers an int.
         62 => match i32::try_from(a[1] as i64) {
             Ok(off) => call(19, [w[0], off as u32, w[2], 0, 0, 0], [a[0], off as u32 as Word, a[2], 0, 0, 0], After::None),

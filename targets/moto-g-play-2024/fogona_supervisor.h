@@ -45,6 +45,11 @@ enum {
   FG_VA_IMEM        = 0x0e003000u,
   FG_VA_DMA_EVT     = 0x0e004000u,
   FG_VA_DMA_EP0     = 0x0e005000u,
+  FG_VA_USB_GCC     = 0x0e006000u,
+  FG_VA_PHY_RESET   = 0x0e008000u,
+  FG_VA_PHY_BUS     = 0x0e009000u,
+  FG_VA_PHY_REF     = 0x0e00a000u,
+  FG_VA_USB_PHY     = 0x0e00b000u,
   FG_VA_OPEN_LOG    = 0x0e010000u,
   FG_VA_TOUCH_MBOX  = 0x0e011000u,
   FG_VA_LOG         = 0x0e020000u,
@@ -150,6 +155,10 @@ static volatile struct fg_dwc3_trb *fg_ep0_trbs;
 static volatile unsigned char *fg_setup_buf, *fg_ep0_data_buf;
 static unsigned fg_evt_pos, fg_ep0_state, fg_ep0_tx_len;
 static unsigned fg_ep0_rsc[2], fg_ep0_active[2];
+enum fg_usb_phase {
+  FG_USB_UNSTARTED, FG_USB_HALTING, FG_USB_CORE_RESET, FG_USB_ENDPOINTS,
+  FG_USB_RUNNING, FG_USB_POWER, FG_USB_CLOCKS, FG_USB_PHY,
+};
 static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
 
 static inline unsigned fg_rd32(unsigned long a) {
@@ -179,6 +188,7 @@ static inline void fg_wr32(unsigned long a, unsigned v) {
 #define FG_R_DEPCMDPAR1(n) (FG_VA_DWC3_C000 + 0x804ul + (unsigned long)(n) * 0x10ul)
 #define FG_R_DEPCMDPAR0(n) (FG_VA_DWC3_C000 + 0x808ul + (unsigned long)(n) * 0x10ul)
 #define FG_R_DEPCMD(n)     (FG_VA_DWC3_C000 + 0x80cul + (unsigned long)(n) * 0x10ul)
+#define FG_DEPCMD_FAILED  ((0xfu << 12) | (1u << 10))
 #define FG_R_QSCRATCH_HS   (FG_VA_QSCRATCH  + 0x810ul)
 #define FG_R_QSCRATCH_SS   (FG_VA_QSCRATCH  + 0x830ul)
 
@@ -187,11 +197,18 @@ static unsigned fg_depcmd(unsigned ep, unsigned cmd, unsigned p0, unsigned p1, u
   fg_wr32(FG_R_DEPCMDPAR1(ep), p1);
   fg_wr32(FG_R_DEPCMDPAR0(ep), p0);
   fg_wr32(FG_R_DEPCMD(ep), cmd | (1u << 10));
+  unsigned result;
   for (unsigned i = 0; i < 200000u; i++) {
-    unsigned v = fg_rd32(FG_R_DEPCMD(ep));
-    if (!(v & (1u << 10))) return v;
+    result = fg_rd32(FG_R_DEPCMD(ep));
+    if (!(result & (1u << 10))) break;
   }
-  return fg_rd32(FG_R_DEPCMD(ep));
+  // Keep the first failure: EP, command, then the raw command status/busy bits.
+  unsigned status = result & FG_DEPCMD_FAILED;
+  if (status && !fg_trace->usb_cmd_error) {
+    fg_trace->usb_cmd_error = (ep << 24) | ((cmd & 0xfu) << 16) | status;
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
+  return result;
 }
 static void fg_ep0_cfg(unsigned mps, unsigned action) {
   unsigned p0 = (mps << 3) | (action << 30);
@@ -214,7 +231,7 @@ static void fg_ep0_trb(unsigned ep, unsigned long buf_pa, unsigned len, unsigned
   unsigned long trb_pa = fg_pa_ep0 + (unsigned long)ep * sizeof(struct fg_dwc3_trb);
   unsigned r = fg_depcmd(ep, 6, (unsigned)(trb_pa >> 32), (unsigned)trb_pa, 0);
   fg_ep0_rsc[ep] = (r >> 16) & 0x7fu;
-  fg_ep0_active[ep] = 1;
+  fg_ep0_active[ep] = !(r & FG_DEPCMD_FAILED);
 }
 static void fg_ep0_arm_setup(void) {
   fg_ep0_state = 0;
@@ -254,11 +271,24 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "prev_stage   ", fg_previous.stage);
     p = fg_append_kv(dst, p, cap, "prev_modem   ", fg_previous.modem);
     p = fg_append_kv(dst, p, cap, "prev_console ", fg_previous.console_bytes);
+    if (fg_previous.version == FG_TRACE_VERSION) {
+      p = fg_append_kv(dst, p, cap, "prev_wire    ", fg_previous.wire_stage);
+      p = fg_append_kv(dst, p, cap, "prev_usb_phase ", fg_previous.usb_phase);
+      p = fg_append_kv(dst, p, cap, "prev_usb_reset ", fg_previous.usb_reset);
+      p = fg_append_kv(dst, p, cap, "prev_usb_connect ", fg_previous.usb_connect);
+      p = fg_append_kv(dst, p, cap, "prev_usb_setup ", fg_previous.usb_setup);
+      p = fg_append_kv(dst, p, cap, "prev_usb_cmd_error ", fg_previous.usb_cmd_error);
+    }
   }
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
   p = fg_append_kv(dst, p, cap, "usb_polls    ", fg_usb_polls);
+  p = fg_append_kv(dst, p, cap, "usb_phase    ", fg_trace->usb_phase);
+  p = fg_append_kv(dst, p, cap, "usb_reset    ", fg_trace->usb_reset);
+  p = fg_append_kv(dst, p, cap, "usb_connect  ", fg_trace->usb_connect);
+  p = fg_append_kv(dst, p, cap, "usb_setup    ", fg_trace->usb_setup);
+  p = fg_append_kv(dst, p, cap, "usb_cmd_error ", fg_trace->usb_cmd_error);
   p = fg_append_kv(dst, p, cap, "started_mask ", fg_started_mask);
   p = fg_append_kv(dst, p, cap, "generation   ", generation);
   p = fg_append_kv(dst, p, cap, "source       ", source);
@@ -420,12 +450,9 @@ static void fg_handle_setup(void) {
     if (bReq == 0x54) {
       /* Synthetic touch inject: wVal = x | (down<<15), wIdx = y. */
       if (fg_touch_mbox_mapped) {
-        volatile unsigned *m = (volatile unsigned *)FG_VA_TOUCH_MBOX;
-        m[1] = wVal & 0x7fffu;
-        m[2] = wIdx;
-        m[3] = (wVal >> 15) & 1u;
-        __asm__ volatile("dsb sy" ::: "memory");
-        m[0] = 0x54434831u; /* "TCH1" */
+        unsigned sample = (1u << 31) | ((wVal >> 15) << 30) |
+                          ((wIdx & 0x7fffu) << 15) | (wVal & 0x7fffu);
+        __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, sample, __ATOMIC_RELEASE);
       }
       fg_ep0_state = 2; return;
     }
@@ -446,11 +473,102 @@ static void fg_do_reset(unsigned mode) {
   seL4_DebugPutChar(0x04);
 }
 
+static volatile unsigned *fg_usb_public_phase;
+
+static void fg_usb_checkpoint(enum fg_usb_phase phase) {
+  fg_trace->usb_phase = phase;
+  if (fg_usb_public_phase) *fg_usb_public_phase = phase;
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Khaje GCC USB30 primary domain and clock branches from the factory DT.
+ * Only touch DWC3 after the power domain and its bus clocks report ready. */
+static bool fg_usb_wait_bits(unsigned reg, unsigned mask, unsigned expected) {
+  unsigned long long start = vm_counter();
+  unsigned long long timeout = vm_counter_frequency() / 100; /* 10 ms */
+  do {
+    if ((fg_rd32(reg) & mask) == expected) return true;
+  } while (vm_counter() - start < timeout);
+  return false;
+}
+
+static void fg_usb_update(unsigned reg, unsigned mask, unsigned value) {
+  fg_wr32(reg, (fg_rd32(reg) & ~mask) | value);
+  (void)fg_rd32(reg);
+}
+
+/* SNPS Femto high-speed PHY, RETUS board tuning from hsphy@1613000. */
+static void fg_usb_delay_us(unsigned us) {
+  unsigned long long start = vm_counter();
+  unsigned long long ticks = (vm_counter_frequency() * us + 999999u) / 1000000u;
+  while (vm_counter() - start < ticks) {}
+}
+
+static void fg_usb_phy_start(void) {
+  unsigned base = FG_VA_USB_PHY;
+  fg_usb_update(FG_VA_PHY_RESET, 1, 1);
+  fg_usb_delay_us(125);
+  fg_usb_update(FG_VA_PHY_RESET, 1, 0);
+  fg_usb_update(base + 0x94, 2, 2); /* common control override */
+  fg_usb_update(base + 0x50, 2, 2); /* power-on reset */
+  fg_usb_update(base + 0x54, 0x70, 0);
+  fg_usb_update(base + 0x58, 0x20, 0x20); /* tune PLL */
+  fg_usb_update(base + 0xa0, 3, 2); /* reference clock */
+  fg_usb_update(base + 0x58, 0x10, 0x10);
+  fg_usb_update(base + 0x60, 1, 1); /* device-mode VBUS valid */
+  fg_wr32(base + 0x6c, 0xa6);
+  fg_wr32(base + 0x70, 0x2a);
+  fg_wr32(base + 0x74, 0x1a);
+  fg_usb_update(base + 0x5c, 1, 1);
+  fg_usb_update(base + 0x64, 0xc, 0xc); /* override suspend during startup */
+  fg_usb_update(base + 0x3c, 1, 1);
+  fg_usb_update(base + 0x54, 4, 0); /* leave analog power-down */
+  fg_usb_update(base + 0x50, 2, 0);
+  fg_usb_update(base + 0x64, 8, 0);
+  fg_usb_update(base + 0x94, 2, 0);
+}
+
 static void fg_dwc3_init(void) {
+  fg_usb_checkpoint(FG_USB_POWER);
+  unsigned gdsc = FG_VA_USB_GCC + 4;
+  fg_wr32(gdsc, fg_rd32(gdsc) & ~1u); /* clear SW_COLLAPSE */
+  if (!fg_usb_wait_bits(gdsc, 1u << 31, 1u << 31)) return;
+
+  fg_usb_checkpoint(FG_USB_CLOCKS);
+  /* Master, sleep, UTMI, configuration AXI, system AXI. */
+  static const unsigned branches[] = {0x10, 0x14, 0x18, 0x84, 0x80};
+  for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
+    unsigned reg = FG_VA_USB_GCC + branches[i];
+    fg_wr32(reg, fg_rd32(reg) | 1u);
+    if (!fg_usb_wait_bits(reg, 1u << 31, 0)) return;
+  }
+
+  fg_usb_checkpoint(FG_USB_HALTING);
   fg_wr32(FG_R_DCTL, fg_rd32(FG_R_DCTL) & ~(1u << 31));
-  for (unsigned i = 0; i < 100000u; i++) if (fg_rd32(FG_R_DSTS) & (1u << 22)) break;
+  unsigned i;
+  for (i = 0; i < 100000u; i++)
+    if (fg_rd32(FG_R_DSTS) & (1u << 22)) break;
+  if (i == 100000u) return;
+
+  fg_usb_checkpoint(FG_USB_PHY);
+  fg_usb_update(FG_VA_PHY_REF, 1, 1);
+  fg_usb_update(FG_VA_PHY_BUS + 8, 1, 1);
+  if (!fg_usb_wait_bits(FG_VA_PHY_BUS + 8, 1u << 31, 0)) return;
+  fg_usb_phy_start();
+  /* High-speed device: clock PIPE from UTMI while the SS PHY is off. */
+  unsigned mux = FG_VA_QSCRATCH + 0x808;
+  fg_usb_update(mux, 1u << 8, 1u << 8);
+  fg_usb_delay_us(5);
+  fg_usb_update(mux, 9, 9);
+  fg_usb_delay_us(5);
+  fg_usb_update(mux, 1u << 8, 0);
+  fg_usb_checkpoint(FG_USB_CORE_RESET);
   fg_wr32(FG_R_DCTL, 1u << 30);
-  for (unsigned i = 0; i < 1000000u; i++) if (!(fg_rd32(FG_R_DCTL) & (1u << 30))) break;
+  for (i = 0; i < 1000000u; i++)
+    if (!(fg_rd32(FG_R_DCTL) & (1u << 30))) break;
+  if (i == 1000000u) return;
+
+  fg_usb_checkpoint(FG_USB_ENDPOINTS);
 
   fg_wr32(FG_R_GCTL, (fg_rd32(FG_R_GCTL) & ~(3u << 12)) | (2u << 12) | 1u);
   fg_wr32(FG_R_GUSB2PHYCFG, fg_rd32(FG_R_GUSB2PHYCFG) & ~(1u << 6));
@@ -473,7 +591,12 @@ static void fg_dwc3_init(void) {
   fg_depcmd(1, 2, 1, 0, 0);
   fg_wr32(FG_R_DALEPENA, 0x3u);
   fg_ep0_arm_setup();
+  if (fg_trace->usb_cmd_error) {
+    if (fg_usb_public_phase) *fg_usb_public_phase = 0x80000000u | fg_trace->usb_cmd_error;
+    return;
+  }
   fg_wr32(FG_R_DCTL, fg_rd32(FG_R_DCTL) | (1u << 31));
+  fg_usb_checkpoint(FG_USB_RUNNING);
   fg_usb_ready = 1;
 }
 
@@ -488,13 +611,25 @@ static void fg_dwc3_poll(void) {
     cnt -= 4u;
     if (ev & 1u) {
       unsigned type = (ev >> 8) & 0xfu;
-      if (type == 1u) {
+      if ((type == 0u || type == 1u) && fg_touch_mbox_mapped)
+        __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, 0, __ATOMIC_RELEASE);
+      if (type == 0u) {
+        /* Forget the old host's pending control request. Bus reset on
+         * the next attach arms a fresh SETUP transfer. */
+        fg_reset_mode = 0;
+        fg_ep0_end(1);
+        fg_ep0_end(0);
+        fg_ep0_state = 0;
+      } else if (type == 1u) {
+        fg_reset_mode = 0;
+        fg_trace->usb_reset++;
         fg_ep0_end(1);
         if (fg_ep0_state != 0) fg_ep0_end(0);
         fg_wr32(FG_R_DCFG, fg_rd32(FG_R_DCFG) & ~(0x7fu << 3));
         fg_depcmd(0, 5, 0, 0, 0);
         if (!fg_ep0_active[0]) fg_ep0_arm_setup();
       } else if (type == 2u) {
+        fg_trace->usb_connect++;
         unsigned spd = fg_rd32(FG_R_DSTS) & 7u;
         fg_ep0_cfg(spd == 4u ? 512u : 64u, 2u);
       }
@@ -502,8 +637,10 @@ static void fg_dwc3_poll(void) {
       unsigned ep = (ev >> 1) & 0x1fu, type = (ev >> 6) & 0xfu, st = (ev >> 12) & 0x3u;
       if (type == 1u) {
         if (ep < 2u) fg_ep0_active[ep] = 0;
-        if (ep == 0u && fg_ep0_state == 0u) fg_handle_setup();
-        else if (ep == 1u && fg_ep0_state == 1u) fg_ep0_state = 3u;
+        if (ep == 0u && fg_ep0_state == 0u) {
+          fg_trace->usb_setup++;
+          fg_handle_setup();
+        } else if (ep == 1u && fg_ep0_state == 1u) fg_ep0_state = 3u;
         else if ((ep == 1u && fg_ep0_state == 2u) || (ep == 0u && fg_ep0_state == 3u)) {
           if (fg_reset_mode) fg_do_reset(fg_reset_mode);
           fg_ep0_arm_setup();
@@ -525,6 +662,7 @@ void fogona_usb_tick(void) {
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
     fg_trace->tk = fg_tk_ticks;
     fg_trace->usb = fg_usb_polls;
+    fg_trace->wire_stage = fg_wire_stage;
     fg_trace->console_bytes = ((volatile unsigned *)FG_VA_LOG)[2];
 #ifdef FOGONA_WLAN_LOADER
     if (fg_wlan_status) {
@@ -553,8 +691,17 @@ void fogona_usb_tick(void) {
 }
 
 static void fg_usb_main(void) {
+  unsigned long long last_attempt = vm_counter();
+  fg_dwc3_init();
   for (;;) {
     if (tk_ready) tk_wait(fg_usb_notify);
+    if (!fg_usb_ready && vm_counter() - last_attempt > 2 * vm_counter_frequency()) {
+      fg_trace->usb_cmd_error = 0;
+      fg_ep0_active[0] = fg_ep0_active[1] = 0;
+      fg_reset_mode = 0;
+      fg_dwc3_init();
+      last_attempt = vm_counter();
+    }
     fg_dwc3_poll();
     ++fg_usb_polls;
     if (!tk_ready) seL4_Yield();
@@ -608,6 +755,7 @@ static void fg_radio_window(unsigned pa, unsigned bytes, seL4_CapRights_t rights
 
 static void fogona_wire_devices(void) {
   fg_usb_ready = 0;
+  fg_usb_polls = 0;
   fg_log_mapped = 0;
   fg_open_log_mapped = 0;
   fg_touch_mbox_mapped = 0;
@@ -640,6 +788,13 @@ static void fogona_wire_devices(void) {
     if (fg_low_devices[i].pa == 0x04804000u)
       fg_radio_window(FG_WLAN_RPM, 0x7000u, seL4_AllRights);
 #endif
+    if (fg_low_devices[i].pa == 0x03e04000u) {
+      device(0, 0x0141a000u, FG_VA_USB_GCC, 12);
+      device(0, 0x0141c000u, FG_VA_PHY_RESET, 12);
+      device(0, 0x0141d000u, FG_VA_PHY_BUS, 12);
+      device(0, 0x0149f000u, FG_VA_PHY_REF, 12);
+      device(0, 0x01613000u, FG_VA_USB_PHY, 12);
+    }
     device(0, fg_low_devices[i].pa, 0x0c000000u + i * PAGE, 12);
     fg_low_devices[i].frame = WINDOW_FIRST;
     fg_low_devices[i].pieces = WINDOW_COUNT;
@@ -659,7 +814,7 @@ static void fogona_wire_devices(void) {
   fg_radio_window(FG_WLAN_DOORBELL, PAGE, seL4_AllRights);
 #endif
 
-  /* Allocate 2 uncached RAM pages for DWC3 DMA and start USB immediately! */
+  /* Prepare DMA here. The worker starts USB after the trace is mapped. */
   seL4_CPtr p_evt = create(ram, seL4_ARM_SmallPageObject);
   seL4_CPtr p_ep0 = create(ram, seL4_ARM_SmallPageObject);
   check(seL4_ARM_Page_Map(p_evt, bootstrap.pd, FG_VA_DMA_EVT, seL4_AllRights, seL4_ARM_ExecuteNever));
@@ -672,7 +827,6 @@ static void fogona_wire_devices(void) {
   fg_ep0_data_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 256);
   memset((void *)FG_VA_DMA_EVT, 0, PAGE);
   memset((void *)FG_VA_DMA_EP0, 0, PAGE);
-  fg_dwc3_init();
   fg_wire_stage = 2;
   fg_bar(1, 0xff38df82u);
 
@@ -816,6 +970,11 @@ static void fogona_map_devices(void) {
 }
 
 static void fogona_open_memory(struct task *t) {
+  /* Export only the numeric USB startup phase to Open Runtime. */
+  seL4_CPtr usb_status = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(usb_status, &bootstrap, 0x0e007000u, seL4_AllRights);
+  map_shared(usb_status, t, 0x09b10000u, seL4_CanRead);
+  fg_usb_public_phase = (volatile unsigned *)0x0e007000u;
   fg_bar(4, tk_ready ? 0xff38df82u : 0xffffd030u); /* green if tk_ready=1, yellow if tk_ready=0 */
   fg_wire_stage = 6;
   mapping = t;
@@ -861,13 +1020,20 @@ static void fogona_display_map(void) {
   }
   /* Map 64 KiB pstore/seL4 console log AFTER 0x5c000000 (strictly ascending PA). */
   device(0, FG_PA_LOG, FG_VA_LOG, 16);
-  if (fg_trace->magic == FG_TRACE_MAGIC && fg_trace->version == 1)
+  if (fg_trace->magic == FG_TRACE_MAGIC &&
+      (fg_trace->version == 1 || fg_trace->version == FG_TRACE_VERSION))
     fg_previous = *fg_trace;
+  else
+    fg_previous = (struct fg_trace){0};
   fg_trace->magic = 0;
-  fg_trace->version = 1;
+  fg_trace->version = FG_TRACE_VERSION;
   fg_trace->tk = fg_trace->usb = fg_trace->enter = fg_trace->exit = 0;
   fg_trace->modem = fg_trace->stage = fg_trace->console_bytes = 0;
   fg_trace->epoch = fg_previous.epoch + 1;
+  fg_trace->usb_phase = FG_USB_UNSTARTED;
+  fg_trace->usb_reset = fg_trace->usb_connect = fg_trace->usb_setup = 0;
+  fg_trace->usb_cmd_error = 0;
+  fg_trace->wire_stage = 9;
   __asm__ volatile("dsb sy" ::: "memory");
   fg_trace->magic = FG_TRACE_MAGIC;
   fg_log_mapped = 1;
@@ -903,7 +1069,6 @@ static void fogona_usb_start(void) {
   check(seL4_TCB_SetPriority(fg_usb_thread, seL4_CapInitThreadTCB, TK_GUARD_PRIORITY));
   seL4_UserContext regs = {.pc = (seL4_Word)fg_usb_main,
                            .sp = (seL4_Word)(fg_usb_stack + sizeof(fg_usb_stack))};
-  check(seL4_TCB_WriteRegisters(fg_usb_thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs));
   fg_boot_start = vm_counter();
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
   /* Keep timed boots recoverable if a bus stall stops the CPU timer. */
@@ -917,7 +1082,9 @@ static void fogona_usb_start(void) {
 #endif
 
   fg_wire_stage = 10;
+  fg_trace->wire_stage = 10;
   fg_bar(8, 0xff38df82u);
+  check(seL4_TCB_WriteRegisters(fg_usb_thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs));
 }
 
 static void fogona_usb_stop(void) {
