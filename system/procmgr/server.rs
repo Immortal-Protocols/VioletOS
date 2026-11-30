@@ -136,7 +136,12 @@ impl Server {
         self.served = self.served.wrapping_add(1);
         // LOAD answers with a reason for a refusal (proto.rs LOAD_ERRORS).
         if m.op == LOAD && (m.key as usize) < self.spaces.len() {
-            let r = self.load(m.key as usize, m.value, m.arg, words(m), window);
+            // Its buffers (a window each) are not taken at the heap's margin.
+            let r = if sys::heap_low() && matches!(m.value, LOAD_HEAD | LOAD_ARGS) {
+                Message::new(ENOMEM as u32, 0, 1)
+            } else {
+                self.load(m.key as usize, m.value, m.arg, words(m), window)
+            };
             if r.op != 0 {
                 self.denied = self.denied.wrapping_add(1);
             }
@@ -164,6 +169,14 @@ impl Server {
         let none = Ans::default();
         let value = |v: u32| Ans { value: v, ..Ans::default() };
         let word = |v: u64| Ans { word: v, ..Ans::default() };
+        // At the heap's margin (sys.rs `heap_low`) nothing that allocates is
+        // taken: a new space, thread, region, object or fork. What lets
+        // memory go (DROP, DESTROY, SHM_FREE, DISCARD) always is; faults
+        // and copies are refused page by page where a page record would be
+        // added (procmgr.rs `map`, `map_shared`).
+        if sys::heap_low() && matches!(m.op, NEW | THREAD | ADD | ADD_CODE | REMOVE | PROTECT | BRK | FORK | SHM_NEW | SHM_SIZE | FILE_NEW) {
+            return Err(ENOMEM);
+        }
         if (SHM_NEW..=SHM_FREE).contains(&m.op) || (FILE_NEW..=FILE_MAP).contains(&m.op) {
             return self.shared(j, m.op, m.value, w, window);
         }

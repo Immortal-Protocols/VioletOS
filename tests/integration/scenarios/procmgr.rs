@@ -17,6 +17,16 @@ use crate::protocol::Message;
 use crate::world::program;
 use std::cell::RefCell;
 use std::rc::Rc;
+// The shipped sizes (the process manager's heap among them), as sys.rs includes them.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum Object {
+    SmallPage,
+    LargePage,
+}
+#[allow(dead_code)]
+#[path = "../../../runtime/open/pages.rs"]
+mod pages;
 
 struct Phone {
     server: Server,
@@ -847,4 +857,253 @@ fn dontneed_gives_an_apps_own_pages_back_and_keeps_shared_memory() {
     a.discard(at, at + page);
     assert_eq!(shm.read(0, 4), b"kept");
     assert!(a.holds(at));
+}
+
+/// One library of a Ladybird bundle as musl's loader maps it: the span
+/// read-only, then its code read-execute (ADD_CODE) and its data read-write
+/// over it, each backed by the file from its own offset. Some pages of each
+/// part are touched (code run, constants read, data written), so the page
+/// cache ends up partly filled, as on the phone.
+fn map_library(s: &mut Space, object: &Rc<memory::FileObj>, touch: u64) -> (u64, u64) {
+    let (mut k, mut p) = (Kernel::new(), ());
+    let w = memory::WINDOW;
+    let page = object.page;
+    let len = object.pages * page;
+    let base = s.free_range(len + w).expect("room for a library");
+    s.add(base, base + len, PROT_READ);
+    s.back(base, base + len, object.clone(), 0);
+    // [0, 2w) constants, [2w, len - 2w) code, [len - 2w, len) data.
+    let (code, data) = (base + 2 * w, base + len - 2 * w);
+    s.remove(&mut k, &mut p, code, data);
+    s.add_code(code, data).expect("code mapped");
+    s.back(code, data, object.clone(), 2 * w / page);
+    s.remove(&mut k, &mut p, data, base + len);
+    s.add(data, base + len, PROT_READ | PROT_WRITE);
+    s.back(data, base + len, object.clone(), (len - 2 * w) / page);
+    for n in 0..touch {
+        let at = code + (n * 3 * page) % (data - code);
+        assert!(s.fault(&mut k, &mut p, at, Access::Exec), "code at {at:#x}");
+    }
+    assert_eq!(word_at(s, base + page), 1);
+    assert!(s.write(&mut k, &mut p, data + 8, b"relocated"));
+    (base, len)
+}
+
+/// A process of the family: `parent` forks into slot `j` (memfd mappings
+/// and file mappings shared with the child), and the child execs a new
+/// program in place (the old space retired, a new one joined to its family).
+fn spawn(parent: &Space, j: usize, tag: &str) -> Space {
+    let (mut k, mut p) = (Kernel::new(), ());
+    let mut child = Space::new(&mut k, j as u32).expect("a slot for the child");
+    parent.fork_into(&mut child, &mut k, &mut p).expect("fork");
+    // execve (syscall.rs `retire`): DESTROY, DROP, then the new image in the same slot.
+    child.destroy(&mut k, &mut p);
+    memory::drop_slot(j);
+    drop(child);
+    let s = started(j, tag);
+    assert_eq!(ask(proto::JOIN, j, j as u32, &[]).op, 0);
+    s
+}
+
+/// mod.rs `reap`: DROP (the slot's kernel memory and pages), then DESTROY of
+/// the now empty slot, then the runtime's copy goes with its file mappings
+/// (the last mapping of a file object frees it: SHM_FREE).
+fn reap(mut s: Space) {
+    let (mut k, mut p) = (Kernel::new(), ());
+    memory::drop_slot(s.index);
+    s.destroy(&mut k, &mut p);
+    drop(s);
+}
+
+/// The same files' objects as syscall.rs `file_object` finds them: the one a
+/// running process maps, else a new one.
+fn file_object(running: &[&Space], key: &str, bytes: &'static [u8]) -> Rc<memory::FileObj> {
+    for s in running {
+        if let Some(f) = s.files.iter().find(|f| f.object.key == key) {
+            return f.object.clone();
+        }
+    }
+    Rc::new(memory::FileObj::new(key.into(), bytes.len() as u64, memory::Source::Bytes(bytes)).unwrap())
+}
+
+/// The Moto's Ladybird restart, which reset the phone (the process manager
+/// faulted): the browser and its helpers (net, gpu, render x2) map the same
+/// bundle libraries from the page cache and share memfd memory; a probe maps
+/// them and exits; the browser is reaped with every helper in a row; a new
+/// browser makes fresh objects for the same files and does it all again,
+/// once with the old helpers still running. Every page and slot comes back,
+/// and nothing in the process manager panics on the way.
+#[test]
+fn a_bundle_family_restarted_maps_its_libraries_again_and_gives_everything_back() {
+    let pages = PAGES;
+    kernel::reset();
+    *procmgr::ledger() = frames::Frames::new(0, u32::MAX);
+    let server = Server::new(Kernel::new(), Pool::with_pages(pages), (501..509).collect(), pages);
+    let phone = Rc::new(RefCell::new(Phone { server, window: vec![0; proto::WINDOW], status: vec![0; proto::ST_WORDS] }));
+    {
+        let mut p = phone.borrow_mut();
+        let Phone { server, status, .. } = &mut *p;
+        server.status(status);
+    }
+    memory::host::set(Box::new(Wire(phone.clone())));
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let w = memory::WINDOW;
+    // Five libraries of 8 to 16 windows (liblagom-*.so), one file each.
+    let libs: Vec<(String, &'static [u8])> =
+        (0..5u64).map(|n| (format!("/apps/ladybird-web/lib/liblagom-{n}.so\0bundle"), sealed_file(((8 + 2 * n) * w / page) as usize, page as usize))).collect();
+    let free = phone.borrow().server.pool.available();
+    let frames_left = || kernel::sys::HW.with(|h| h.borrow().frames.len());
+    let caps = frames_left();
+    let (mut k, mut p) = (Kernel::new(), ());
+    let mut old_helpers: Vec<Space> = Vec::new();
+    for round in 0..3 {
+        // The browser: every library, and a memfd it shares with its helpers.
+        let mut browser = started(0, "ladybird");
+        {
+            let running: Vec<&Space> = old_helpers.iter().collect();
+            let objects: Vec<_> = libs.iter().map(|(key, b)| file_object(&running, key, b)).collect();
+            for o in &objects {
+                map_library(&mut browser, o, 6);
+            }
+        }
+        let shm = memory::Shm::new().unwrap();
+        shm.resize(4 * page).unwrap();
+        let at = browser.free_range(4 * page).unwrap();
+        browser.add(at, at + 4 * page, PROT_READ | PROT_WRITE);
+        browser.map_shm(at, &shm, 0, 4).unwrap();
+        assert!(browser.write(&mut k, &mut p, at + page, b"bitmap"));
+        // Helpers: forked and exec'd, each maps the libraries again (the same
+        // objects) and the memfd, touching other pages too.
+        let mut helpers: Vec<Space> = Vec::new();
+        for (n, tag) in ["ladybird-net", "ladybird-gpu", "ladybird-render", "ladybird-render"].iter().enumerate() {
+            // Slots 1-4; 5 and 6 while the old helpers hold 1-4 (fewer of them then).
+            let j = if round == 2 { 5 + n } else { 1 + n };
+            if j > 6 {
+                break;
+            }
+            let mut h = spawn(&browser, j, tag);
+            let running: Vec<&Space> = core::iter::once(&browser).chain(helpers.iter()).chain(old_helpers.iter()).collect();
+            let objects: Vec<_> = libs.iter().map(|(key, b)| file_object(&running, key, b)).collect();
+            for (i, o) in objects.iter().enumerate() {
+                map_library(&mut h, o, 4 + i as u64 + n as u64);
+            }
+            let hat = h.free_range(4 * page).unwrap();
+            h.add(hat, hat + 4 * page, PROT_READ | PROT_WRITE);
+            h.map_shm(hat, &shm, 0, 4).unwrap();
+            let mut got = [0u8; 6];
+            assert!(h.read(&mut k, &mut p, hat + page, &mut got));
+            assert_eq!(&got, b"bitmap");
+            helpers.push(h);
+        }
+        // The probe: a short-lived process that maps many libraries and exits.
+        let mut probe = spawn(&helpers[0], 7, "ladybird-probe");
+        {
+            let running: Vec<&Space> = core::iter::once(&browser).chain(helpers.iter()).chain(old_helpers.iter()).collect();
+            let objects: Vec<_> = libs.iter().map(|(key, b)| file_object(&running, key, b)).collect();
+            for o in &objects {
+                map_library(&mut probe, o, 12);
+            }
+        }
+        reap(probe);
+        // The browser's pages, and its helpers', are intact after the probe went.
+        let mut got = [0u8; 6];
+        let lib0 = helpers[0].files[0].start;
+        assert!(helpers[0].read(&mut k, &mut p, lib0 + page, &mut got[..4]));
+        assert_eq!(u32::from_le_bytes(got[..4].try_into().unwrap()), 1);
+        drop(shm);
+        if round == 1 {
+            // Restarted while the helpers live on (frozen): the browser alone goes.
+            reap(browser);
+            old_helpers = helpers;
+            continue;
+        }
+        // The restart: the browser, then every helper, in a row (exit 137).
+        reap(browser);
+        for h in helpers {
+            reap(h);
+        }
+        for h in old_helpers.drain(..) {
+            reap(h);
+        }
+        let ledger = procmgr::ledger();
+        assert_eq!((ledger.shared, ledger.sealed), (0, 0), "round {round}: shared pages left behind");
+        assert_eq!(phone.borrow().server.pool.available(), free, "round {round}: pages left out of the pool");
+        assert_eq!(frames_left(), caps, "round {round}: page capabilities left behind");
+    }
+}
+
+
+/// The process manager's heap at its margin (system/procmgr/sys.rs
+/// `heap_low`): a fault of a library page, a new object, region or space is
+/// refused (the app is closed as out of memory) instead of an allocation
+/// failing, which is a fault of the process manager and resets the phone;
+/// and an app still ends, giving everything back, with nothing allocated.
+#[test]
+fn at_the_heaps_margin_new_mappings_are_refused_and_apps_still_end() {
+    let phone = manager(PAGES);
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let free = phone.borrow().server.pool.available();
+    let mut a = started(0, "a");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let n = 32u64;
+    let object = Rc::new(memory::FileObj::new("/lib/libz.so\0image".into(), n * page, memory::Source::Bytes(sealed_file(n as usize, page as usize))).unwrap());
+    let at = a.free_range(n * page).unwrap();
+    a.add(at, at + n * page, PROT_READ);
+    a.back(at, at + n * page, object.clone(), 0);
+    assert!(a.fault(&mut k, &mut p, at, Access::Read));
+    let heap = a.free_range(4 * page).unwrap() - 0x10000;
+    a.add(heap, heap + 4 * page, PROT_READ | PROT_WRITE);
+    let shm = memory::Shm::new().unwrap();
+    shm.resize(page).unwrap();
+    kernel::sys::set_heap_low(true);
+    // No page record more: a file page, an anonymous page, a memfd page.
+    assert!(!a.fault(&mut k, &mut p, at + (n - 1) * page, Access::Read), "a page record added at the margin");
+    assert!(!a.holds(at + (n - 1) * page));
+    assert!(!a.fault(&mut k, &mut p, heap, Access::Write));
+    let shared = a.free_range(page).unwrap() - 0x20000;
+    assert_eq!(ask(proto::ADD, 0, PROT_READ | PROT_WRITE, &[shared, shared + page]).op as i32, proto::ENOMEM);
+    // Nothing new that allocates.
+    assert_eq!(ask(proto::NEW, 1, 0, &[]).op as i32, proto::ENOMEM);
+    assert_eq!(ask(proto::FILE_NEW, 0, 0, &[4]).op as i32, proto::ENOMEM);
+    assert_eq!(ask(proto::SHM_NEW, 0, 0, &[]).op as i32, proto::ENOMEM);
+    assert_eq!(memory::FileObj::new("/lib/libw.so\0image".into(), page, memory::Source::Bytes(sealed_file(1, page as usize))).err(), Some(proto::ENOMEM));
+    // What was mapped still works, and the app ends with everything back.
+    assert_eq!(word_at(&mut a, at), 0);
+    drop(shm);
+    memory::drop_slot(0);
+    a.destroy(&mut k, &mut p);
+    drop(a);
+    drop(object);
+    assert_eq!((procmgr::ledger().shared, procmgr::ledger().sealed), (0, 0));
+    assert_eq!(phone.borrow().server.pool.available(), free);
+    kernel::sys::set_heap_low(false);
+    let b = started(1, "b");
+    drop(b);
+}
+
+/// What one mapping costs the process manager's heap is within what its
+/// heap is sized for (pages.rs `MAPPING_BYTES`, `manager_heap_bytes`): a
+/// space's page records, as procmgr.rs keeps them (a BTreeMap of 12-byte
+/// records by page number), filled in fault order and in any order.
+#[test]
+fn a_page_record_costs_the_process_manager_no_more_than_its_heap_is_sized_for() {
+    #[derive(Clone, Copy)]
+    struct Record(#[allow(dead_code)] [u32; 3]);
+    let budget = pages::MAPPING_BYTES - 4;
+    let n = 50_000u64;
+    let mut x = 7u64;
+    for order in ["in a row", "scattered"] {
+        let before = crate::heapcount::live();
+        let mut pages = std::collections::BTreeMap::new();
+        for i in 0..n {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            pages.insert(if order == "in a row" { i } else { x >> 16 }, Record([0; 3]));
+        }
+        let each = (crate::heapcount::live() - before) / n as usize;
+        assert!(each <= budget, "{order}: a page record costs {each} bytes, the heap is sized for {budget}");
+        drop(pages);
+    }
+    // The 64-bit handset's heap holds every mapping its CSpace has slots for.
+    let moto64 = pages::manager_heap_bytes(20, (2usize << 30) >> 12);
+    assert!(moto64 <= 40 << 20 && moto64 > 8 << 20, "{moto64}");
 }

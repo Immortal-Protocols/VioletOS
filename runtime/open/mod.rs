@@ -2249,9 +2249,9 @@ impl Runtime {
         let (_, heap_free) = heap::HEAP.stats();
         let running = self.apps.iter().flatten().count();
         let mut out = alloc::format!(
-            "free={} total={} apps_pool={} heap_free={} heap={} apps={}/{} refused={}",
+            "free={} total={} apps_pool={} heap_free={} heap={} pm_heap_free={} apps={}/{} refused={}",
             self.pool.available() * sys::PAGE_KIB, self.pool.total * sys::PAGE_KIB, self.pool.app_pages * sys::PAGE_KIB, heap_free / 1024,
-            heap::HEAP.total() / 1024, running, self.app_limit, self.pool.refused()
+            heap::HEAP.total() / 1024, memory::manager_heap_free(), running, self.app_limit, self.pool.refused()
         );
         for (i, a) in self.apps.iter().enumerate() {
             let Some(a) = a.as_ref().filter(|_| only.map_or(true, |o| o == i)) else { continue };

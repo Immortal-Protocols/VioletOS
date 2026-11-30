@@ -268,7 +268,9 @@ impl Space {
         // mapped again (the screen's pages are the only ones anyone asks
         // twice for). With the ledger's one space per page, the slots all
         // mappings take are at most the apps' pages (pool.rs).
-        if ledger().owner(index) == self.pd {
+        // A page record more (and perhaps a page table): not at the heap's
+        // margin (sys.rs `heap_low`), where an allocation could fail.
+        if ledger().owner(index) == self.pd || sys::heap_low() {
             return Err(ENOMEM);
         }
         if va >= self.layout.user_top || ledger().claim(self.pd, index).is_err() {
@@ -316,6 +318,12 @@ impl Space {
         }
         if self.pages.contains_key(&p) {
             return Err(EEXIST);
+        }
+        // Every space mapping a shared page has a record of its own: the
+        // page cache's are bounded by the CSpace's slots, not by the pool,
+        // and the heap is sized for them (pages.rs `manager_heap_bytes`).
+        if sys::heap_low() {
+            return Err(ENOMEM);
         }
         if ledger().map_shared(index).is_err() {
             return Err(EACCES);
@@ -720,12 +728,17 @@ impl Space {
             return self.remove(k, pool, stubs.saturating_add(WINDOW), end);
         }
         vma::carve(&mut self.vmas, start, end);
-        let inside: Vec<u64> = self.pages.range(page_of(start)..=page_of(end - 1)).map(|(&p, _)| p).collect();
-        for p in inside {
+        // Page by page, with nothing allocated: letting memory go never
+        // needs the heap (a list of the pages would, for a large range).
+        let (mut from, last) = (page_of(start), page_of(end - 1));
+        // (`from` passes `last` after the last page: a range from past its end would panic.)
+        while from <= last {
+            let Some(p) = self.pages.range(from..=last).next().map(|(&p, _)| p) else { break };
             let at = p << PAGE_BITS;
             if vma::union(&self.vmas, at, at.saturating_add(PAGE as Va)) == 0 {
                 self.unmap_page(k, pool, p);
             }
+            from = p + 1;
         }
         self.sync(start, end);
     }
@@ -739,14 +752,12 @@ impl Space {
             return;
         }
         let stubs = page_of(self.layout.stubs)..page_of(self.layout.stubs.saturating_add(WINDOW));
-        let inside: Vec<u64> = self
-            .pages
-            .range(page_of(start)..=page_of(end - 1))
-            .filter(|(p, page)| (page.owned || page.sealed) && !stubs.contains(p))
-            .map(|(&p, _)| p)
-            .collect();
-        for p in inside {
+        // As `remove`: one page at a time, nothing allocated.
+        let (mut from, last) = (page_of(start), page_of(end - 1));
+        while from <= last {
+            let Some(p) = self.pages.range(from..=last).find(|(p, page)| (page.owned || page.sealed) && !stubs.contains(p)).map(|(&p, _)| p) else { break };
             self.unmap_page(k, pool, p);
+            from = p + 1;
         }
     }
     /// mprotect: only addresses that are already valid change protection.
@@ -803,9 +814,10 @@ impl Space {
     }
 
     /// Release every page. Kernel objects go when the caller revokes `untyped`.
+    /// Nothing is allocated: an app's end must not need the heap (a list of
+    /// its pages, tens of thousands for a browser, did).
     pub fn destroy(&mut self, k: &mut Kernel, pool: &mut Pool) {
-        let pages: Vec<u64> = self.pages.keys().copied().collect();
-        for p in pages {
+        while let Some(&p) = self.pages.keys().next() {
             self.unmap_page(k, pool, p);
         }
         self.vmas.clear();

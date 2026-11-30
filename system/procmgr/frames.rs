@@ -77,8 +77,12 @@ impl Frames {
     }
     /// The apps' pages are [lo, hi): the pool less the heap below and the
     /// system image above.
+    /// The ledger takes its whole length now, at boot: it never grows
+    /// later, when a reallocation (old and new at once) could find no room
+    /// in the process manager's heap.
     pub fn limit(&mut self, lo: u32, hi: u32) {
         (self.lo, self.hi) = (lo, hi);
+        self.held.reserve_exact((hi as usize).saturating_sub(self.held.len()));
     }
     /// The space that holds page `index` (0: none).
     pub fn owner(&self, index: u32) -> u32 {

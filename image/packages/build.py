@@ -28,6 +28,12 @@ OPEN_PANIC = (
     "unsafe{core::arch::asm!(\"udf #1\",options(noreturn))}}\n"
 )
 
+# A process manager panic (an allocation failure included) records the
+# return addresses on its stack before its fault (system/procmgr/process.rs
+# `panicked`); the supervisor keeps them as the last fault, which
+# `moto-debug` prints. A message would cost kilobytes of the catalog's window.
+PROCMGR_PANIC = "#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{process::panicked()}\n"
+
 def companion_key(repo, dest):
     """The iPhone companion's Shield-signing public key, pinned into the image.
 
@@ -336,7 +342,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             + "".join(
                 f"#[path={json.dumps(str(v))}] mod {k};\n" for k, v in modules.items()
             )
-            + (OPEN_PANIC if name == "open" else '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n')
+            + (OPEN_PANIC if name == "open" else PROCMGR_PANIC if name == "procmgr" else '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n')
             + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;'
             + body
             + "}\n"
@@ -377,6 +383,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "open_runtime"] if name == "open" else []),
                 # The serve loop's meter (runtime/open/meter.rs): tools/loop_bench.py's images only.
                 *(["--cfg", "loop_meter"] if name == "open" and os.environ.get("VIOLET_LOOP_METER") == "1" else []),
+                # The process manager counts its heap's free bytes (heap.rs
+                # FREE, sys.rs `heap_low`); no other component pays for it.
+                *(["--cfg", "heap_free"] if name == "procmgr" else []),
                 # On AArch32 the Open Runtime, the process manager, the
                 # Sentinel and Runtime are Thumb-2 (a quarter smaller): the
                 # 32-bit handset's catalog has to hold the process manager

@@ -29,6 +29,10 @@ mod syscall {
 }
 
 mod sys {
+    /// The process manager's heap at its margin (system/procmgr/sys.rs): never here.
+    pub fn heap_low() -> bool {
+        false
+    }
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     pub const PAGE_BITS: u32 = 16;

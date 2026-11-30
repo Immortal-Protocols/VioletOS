@@ -208,6 +208,14 @@ pub const ST_CAP: usize = 5;
 /// Requests answered and requests refused since boot.
 pub const ST_SERVED: usize = 6;
 pub const ST_DENIED: usize = 7;
+/// The process manager's free heap, KiB (its page records: sys.rs `heap_low`).
+pub const ST_HEAP_FREE: usize = 8;
+/// A panic of the process manager (process.rs `panicked`): PANIC_MAGIC, then
+/// four words of the return addresses on its stack, two to a word (the low
+/// half first), each as (address - 0x100000) / 4. The supervisor keeps the
+/// four as the last fault's message words (supervisor.c last_fault).
+pub const ST_PANIC: usize = 9;
+pub const PANIC_MAGIC: u32 = 0x434e_4150; // "PANC"
 /// Per slot, four words from ST_SLOTS: pool pages owned, page tables, its
 /// family's pages, and 1 while an address space is there.
 pub const ST_SLOTS: usize = 16;

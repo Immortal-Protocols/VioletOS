@@ -16,6 +16,12 @@ pub static HEAP: Heap = Heap { head: core::cell::UnsafeCell::new(null_mut()) };
 
 /// Bytes handed to the heap in all, for the `memory` report.
 static TOTAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Bytes on the free list now (`free`): kept as blocks come and go, so a
+/// caller can ask on every request without walking the list (`stats`).
+/// Only the process manager keeps it (`--cfg heap_free`, image/packages/
+/// build.py): the other heaps' code stays as it was.
+#[cfg(heap_free)]
+static FREE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// Below this much free heap the lifecycle closes cached apps (mod.rs): an
 /// allocation that fails takes every open app down with the runtime.
 pub const LOW_BYTES: usize = 4 << 20;
@@ -35,6 +41,8 @@ impl Heap {
         (*block).size = len & !(ALIGN - 1);
         (*block).next = null_mut();
         TOTAL.fetch_add(len & !(ALIGN - 1), core::sync::atomic::Ordering::Relaxed);
+        #[cfg(heap_free)]
+        FREE.fetch_add(len & !(ALIGN - 1), core::sync::atomic::Ordering::Relaxed);
         self.insert(block);
     }
     /// Forget every block: the heap is empty until `add`. Only for a
@@ -43,9 +51,16 @@ impl Heap {
     pub unsafe fn reset(&self) {
         *self.head.get() = null_mut();
         TOTAL.store(0, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(heap_free)]
+        FREE.store(0, core::sync::atomic::Ordering::Relaxed);
     }
     pub fn total(&self) -> usize {
         TOTAL.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    /// Bytes free (in however many blocks).
+    #[cfg(heap_free)]
+    pub fn free(&self) -> usize {
+        FREE.load(core::sync::atomic::Ordering::Relaxed)
     }
     unsafe fn insert(&self, block: *mut Free) {
         let head = &mut *self.head.get();
@@ -129,6 +144,8 @@ unsafe impl GlobalAlloc for Heap {
                 let header = (user - HEADER) as *mut usize;
                 *header = start_used;
                 *header.add(1) = end_used - start_used;
+                #[cfg(heap_free)]
+                FREE.fetch_sub(end_used - start_used, core::sync::atomic::Ordering::Relaxed);
                 return user as *mut u8;
             }
             prev = cur;
@@ -140,6 +157,8 @@ unsafe impl GlobalAlloc for Heap {
         let header = (ptr as usize - HEADER) as *const usize;
         let start = *header;
         let size = *header.add(1);
+        #[cfg(heap_free)]
+        FREE.fetch_add(size, core::sync::atomic::Ordering::Relaxed);
         let b = start as *mut Free;
         (*b).size = size;
         self.insert(b);

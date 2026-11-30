@@ -137,6 +137,10 @@ pub fn surface(j: usize, pages: usize) -> Result<Vec<u32>, i32> {
     status(&r)?;
     Ok(with(|l| l.window()[..4 * pages].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()))
 }
+/// The process manager's free heap, KiB (its page records and ledger).
+pub fn manager_heap_free() -> u32 {
+    status_word(ST_HEAP_FREE)
+}
 /// Requests the process manager answered and refused since it started.
 pub fn served() -> (u32, u32) {
     (status_word(ST_SERVED), status_word(ST_DENIED))

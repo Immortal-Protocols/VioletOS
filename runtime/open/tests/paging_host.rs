@@ -62,6 +62,10 @@ mod heap {
 
 /// seL4 as the Open Runtime uses it (sys.rs has the same names).
 mod sys {
+    /// The process manager's heap at its margin (system/procmgr/sys.rs): never here.
+    pub fn heap_low() -> bool {
+        false
+    }
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
 

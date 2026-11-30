@@ -105,6 +105,10 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
 #endif
        PM_WINDOW = 0x09300000, PM_STATUS = 0x09310000, OPEN_PM_WINDOW = 0x09180000,
        OPEN_PM_STATUS = 0x09170000, PM_WINDOW_PAGES = 16,
+       // The process manager's status page, read here too (AArch64): a panic
+       // there leaves its stack's return addresses at word PM_PANIC
+       // (system/procmgr/proto.rs ST_PANIC, PANIC_MAGIC), kept as the last fault.
+       PM_STATUS_VIEW = 0x09740000, PM_PANIC = 9, PM_PANIC_MAGIC = 0x434e4150,
        // The Open Runtime's own kernel objects: its endpoints, Reply objects
        // and threads (the apps' are the process manager's).
        OPEN_OWN_KERNEL_BITS = 20 };
@@ -1421,6 +1425,8 @@ static void open_surface(unsigned pa, unsigned n) {
 volatile unsigned open_setup[4], open_fault[6];
 #if VM_AARCH64
 volatile unsigned last_fault[6];
+// Whether this build mapped the process manager's status page at PM_STATUS_VIEW.
+static bool pm_status_view;
 #endif
 // Who maps the socket pages (NET_PAGES, less the Bluetooth pages): the
 // network bridge when it runs, otherwise the Open Runtime (`open`).
@@ -1479,6 +1485,10 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   unsigned status = create(ram, seL4_ARM_SmallPageObject);
   map_shared(status, pm, PM_STATUS, seL4_AllRights);
   map_shared(status, t, OPEN_PM_STATUS, seL4_CanRead);
+#if VM_AARCH64
+  map_shared(status, &bootstrap, PM_STATUS_VIEW, seL4_CanRead);
+  pm_status_view = true;
+#endif
 }
 #ifdef VIOLET_FOGONA
 #include "fogona_supervisor.h"
@@ -2583,6 +2593,9 @@ static void dismantle(void) {
   loadmeter_stop();
 #endif
   display_note = 0;
+#if VM_AARCH64
+  pm_status_view = false; // its page goes with the revoke below
+#endif
   for (unsigned i = 1; i < TOTAL; i++)
     if (procs[i].task.thread)
       check(seL4_TCB_Suspend(procs[i].task.thread));
@@ -3364,6 +3377,14 @@ void root_main(seL4_BootInfo *bi) {
         last_fault[0] = (unsigned)badge - 16;
         last_fault[1] = seL4_MessageInfo_get_label(msg);
         for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = (unsigned)seL4_GetMR(i);
+        // A process manager panic: in place of the handler's pc and stack,
+        // the return addresses it found on its stack, two to a word
+        // ((address - 0x100000) / 4, low half first; README "Faults").
+        if (badge == 16 + PROCMGR && pm_status_view) {
+          volatile unsigned *pm = (void *)PM_STATUS_VIEW;
+          if (pm[PM_PANIC] == PM_PANIC_MAGIC)
+            for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = pm[PM_PANIC + 1 + i];
+        }
 #ifdef VIOLET_MOTO
         // For USB Diagnostics (request 0x59, "VAR1"), words 55-60.
         for (unsigned i = 0; i < 6; i++) ((volatile unsigned *)0x09202000)[55 + i] = last_fault[i];
