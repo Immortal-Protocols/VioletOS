@@ -381,3 +381,10 @@ opened Settings and observed DHCP with zero endpoint errors. Finger touch
 briefly stopped responding before that reboot and worked afterward.
 The tested image SHA-256 was
 `462c11c3dcd19052456a7b551b2da6b67859bb09feb1f46eafb74dd87ab8d713`.
+
+The touch interruption was traced to the USB input mailbox. After an injected
+finger-up, Touch kept reading the synthetic sample and skipped the Chipone
+panel. Touch now consumes the release once, and a USB reset or disconnect
+clears the pending input. On the fixed slot B build, the physical panel read
+counter advanced after each of three USB taps with zero SPI or USB endpoint
+errors. A subsequent finger tap opened Settings.
