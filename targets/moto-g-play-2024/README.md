@@ -1,0 +1,304 @@
+# Moto G Play 2024
+
+VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button. Audio and camera use RAM fixtures.
+
+Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. Files, installed apps and saved Wi-Fi live on the dedicated 500 MiB UFS logical partition, `violetdata`. See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
+
+## Reproduce the image
+
+For a daily image, extract the touch firmware below and the [WLAN firmware](#extract-wlan-firmware), then run the board builder with `--wlan-firmware build/moto-fogona/wlan-firmware.tar`. The default timeout of zero keeps the system running.
+
+From the repository root, follow the AArch64 prerequisites and run
+`make qemu-image` once for the shared build dependencies. The test panel needs
+`chipone_firmware.bin` from the vendor partition. The following commands
+recover it from a local Motorola XT2413-2 RETUS factory ZIP, build
+`U1TFS34.100-35-14-1-21`, and check it against the bytes used on the handset.
+
+```sh
+build/sel4/venv/bin/python -m pip install lz4
+build/sel4/venv/bin/python targets/moto-g-play-2024/extract_touch.py /path/to/factory.zip
+python3 targets/moto-g-play-2024/build.py --timeout-sec 60
+```
+
+An already extracted copy can go in
+`build/moto-fogona/touch-ref/fw/chipone_firmware.bin`. The tested file is
+81,076 bytes with SHA-256
+`ef7e85b58e73bad39121bb346ea268274a4ebbe9550d30c2cb8fe7dc802e8c2f`.
+
+For a temporary trial on a handset with a known bootable fallback, check for
+`product: fogona` with `fastboot getvar product`, then run
+`fastboot boot build/sel4/fogona/boot.img`. The timed build requests a reset
+after the trial. Build the host reader with libusb installed.
+
+```sh
+cc -O2 targets/moto-g-play-2024/fogona_host.c $(pkg-config --cflags --libs libusb-1.0) -o build/sel4/fogona/fogona-host
+build/sel4/fogona/fogona-host log
+build/sel4/fogona/fogona-host status
+```
+
+## On-device checkpoints
+
+| Revision | What was observed |
+| --- | --- |
+| `ebbb740`, 30-second boot | USB returned the loader and kernel logs. The loader read chip ID `0x99c162`, firmware ID `0x9959`, version `0x0107` and coordinate maxima 719 × 1599. The runtime started Home. |
+| `1d79499`, 60-second boot | The operator confirmed live finger input. An idle status sample also recorded failed reads. The saved logs do not pair a physical press and release with an app transition. |
+| `905d648`, latest driver | Reads coordinates while the interrupt line is low and uses the status command when polling. The image built and was written to `boot_b`. This driver revision still needs its own physical tap test. |
+
+## Storage
+
+The [storage migration procedure](storage-migration.md) converts the bring-up volume to encrypted VioletFS while preserving files, saved Wi-Fi and installed app bytes.
+
+The test phone has a 500 MiB logical partition named `violetdata`. On the
+first temporary boot with UFS enabled, the Open Runtime mounted `/data` with
+status 0 and reported 131,068 KiB free for installed apps. A Home test
+program wrote and synced 9,049 bytes. The phone rebooted through stock
+Android. A second temporary VioletOS image reopened the file, compared
+every byte and removed the test file. UFS LUN 4 uses
+4 KiB native blocks. Storage finds `super` in its GPT, validates Android’s
+logical partition metadata, then translates reads and writes through the
+live extent list. On this handset the allocation occupies five extents.
+The first MiB holds checkpoints and private files, the next 128 MiB holds
+installed apps, and VioletFS uses the remaining 371 MiB for `/data`.
+
+Provisioning on a different handset changes Android’s dynamic partition
+metadata. Inspect both slot layouts with Android’s `lpdump --slot=0` and
+`lpdump --slot=1`, check for sufficient free space and a successful Android
+slot A, then enter userspace fastboot with `adb reboot fastboot`. On the
+tested device, `fastboot getvar is-userspace` returned `yes` and
+`fastboot getvar snapshot-update-status` returned `none`. With the volume
+absent and the handset owner’s approval, the following command allocated it.
+
+```sh
+fastboot create-logical-partition violetdata 524288000
+fastboot getvar partition-size:violetdata
+fastboot reboot
+```
+
+The expected size is `0x1f400000`. Check the resulting extents in Android
+before the first VioletOS boot. A future Android OTA or factory restore may
+reclaim this space. Host integration tests exercise fragmented allocations,
+conflicting slot maps, missing backup metadata and damaged checksums.
+
+## Power and Wi-Fi
+
+Power reads the PM6125 PON real-time key status on the application
+processor’s SPMI observer channel (APID 0x8e). The Open Runtime handles
+short presses and the long-press power menu. The Power service can request
+PSCI SYSTEM_OFF through a capability restricted to that function. A handset trial
+logged `screen off` and `screen on` from two physical button presses and
+returned to the foreground. Full shutdown still needs handset acceptance. Battery percentage
+is unavailable until the Richtek RT9426A gauge on GENI I²C is supported.
+
+The radio service inspects the Qualcomm SMEM partition table for the
+application processor’s shared region with modem host 1. It reports Wi-Fi
+offline. The optional modem bring-up image stages the signed Khaje modem
+firmware in RAM, calls Qualcomm PAS for authentication and startup, and
+tries a GLINK version exchange and opens `IPCRTR` through the AP/modem SMEM
+partition. In a temporary Moto boot, PAS accepted the 29 segments, GLINK
+opened `IPCRTR`, and QRTR returned service advertisements `0x2b` and
+`0x42`. Home and `/data` started after the probe. The WLAN firmware service
+`0x45` did not appear during the probe. The stock Android log identifies
+the next dependency. After opening the
+`IPCRTR` GLINK channel, Android serves modem storage over QRTR and
+discovers WLFW in `msm/modem/wlan_pd`. It supplies `bdwlan_fogona_epa.bin`, and brings up the
+ICNSS copy engines at `0x0c800000` (SMMU stream ID `0x1a0`). The RETUS
+`-21` factory radio bundle contains `NON-HLOS.bin`, an Android sparse ext4
+image. Its `/image` directory contains the 9,100-byte modem metadata, split
+modem segments, `wlanmdsp.mbn`, board data and `regdb.bin`. The modem’s
+loadable segments fit the device tree’s 105 MiB reservation starting at
+`0x4ab00000`. The WLAN board file is 26,328 bytes with SHA-256
+`411677bd19a34eb9baba36ee5a70ac4b2192cad422defeb912bfae5422c87b8d`.
+A Wi-Fi acceptance run needs a real scan, association, DHCP lease and packet
+exchange. [Linux GLINK over SMEM](https://github.com/torvalds/linux/blob/v6.12/drivers/rpmsg/qcom_glink_smem.c)
+and [ath10k SNOC](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/ath/ath10k/snoc.c)
+describe the transports. The [AuPad SM6225 port](https://github.com/sleeply4cat/aupad-linux/blob/main/docs/PORT.md#remoteprocs-2026-10-30)
+also records its modem storage and process-domain prerequisites on Khaje.
+The Moto’s stock Android log shows reads of `modem_fs1` and `modem_fs2`
+before the WLAN process domain comes up.
+
+In later temporary handset probes, matching Android's AP, modem and NAV memory
+permissions let the modem read both EFS headers and request the factory seed.
+The probe served the seed, granted the 5 MiB MEMSHARE allocation, answered
+process-domain lookups and transferred all 3,820,116 bytes of `wlanmdsp.mbn`
+over QRTR TFTP. The modem reported the WLAN domain up and advertised WLFW
+service `0x45`. It accepted `regdb.bin` and `bdwlan_fogona_epa.bin`,
+reported firmware ready, and accepted the copy-engine configuration and
+normal operating mode. Vote for the four stock WLAN rails over RPM GLINK
+before WLFW initialization and wait for the mode acknowledgement before
+accessing the copy engines. A register read before that acknowledgement
+froze the handset. A separate AP watchdog test recovered to slot A.
+
+An isolated SMMU mapping for streams `0x1a0` and `0x1a1` allowed the
+copy engines to deliver HTC ready, acknowledge the WMI control endpoint,
+and deliver the WMI service-ready and extended service-ready events. The
+mapping needs unprivileged read/write permission for the radio's DMA
+requests. The stock SMMU reports nonsecure address translation queries
+unavailable, so use copy-engine traffic and context fault registers to verify
+the mapping. WMI INIT sent through CE3 returned WMI READY with status zero
+on CE2. A subsequent probe connected the HTT endpoint and received its
+version response. The firmware completed a passive sweep of 20 channels
+across 2.4 GHz and non-DFS 5 GHz, and returned channel clear counters. The
+probe received no beacon frames, while stock Android found networks on
+both bands. A firmware-managed extended scan also completed and its
+result cache contained zero access points. Access-point discovery still
+needs working RF reception. The corrected factory copy-engine table uses
+CE5 for outbound IPA service `0x500` and has no CE5 receive ring. Applying
+that configuration preserved WMI and HTT traffic and left the scan cache
+empty.
+
+A read-only UFS probe copied `modemst1`, `modemst2` and `fsc` into private
+RAM before starting the modem. The probe validated the GPT and restored
+the inherited transfer queue. During the trial, RMTFS writes went to the
+RAM copies. The handset completed a 20-channel passive scan and a separate
+2.4 GHz active scan with zero beacons or probe responses reported. The
+successful slot A Android boot saw access points on both bands. An earlier
+attempt to take the UFS snapshot after PAS startup hit the AP watchdog and
+returned to slot A.
+
+The factory Android log shows that `cnss-daemon` sends `regdb.bin` and
+`bdwlan_fogona_epa.bin`. The probe gave the daemon and kernel separate QRTR
+ports, subscribed the daemon to calibration indications and sent both
+typed files and an empty calibration report. WLFW accepted the requests
+and announced firmware ready to both ports. It issued no calibration file
+request, and the subsequent passive scan still reported zero beacons. A
+port on a different board with the same Qualcomm WLAN chip ID, `0x150`,
+reports passive scan results. Its handshake was a reference for the Fogona
+probe. [Redmi Sapphire port](https://github.com/nosqd/ios-sapphire/tree/sapphire#what-works-on-sapphire)
+
+WMI INIT using the firmware's advertised ABI (`0x01000000`, `0x432`)
+returned status zero. The firmware still delivered no beacons during a
+full passive sweep. Its physical device stats returned a nonzero RX
+counter. Decoded 802.11 reception still needs verification.
+
+A fixed-channel receive test reached WMI monitor start status zero at
+2457 MHz, where stock Android saw two access points. The first capture
+yielded zero completed HTT buffers. After configuring the HTT fragment
+descriptor bank, 256-entry RX ring and aggregation, the same five-second
+capture received 100 WMI beacons and seven HTT beacons across 64 completed
+HTT buffers. Read-only PM6125 observer checks confirmed L8, L16, L17 and
+L23 were enabled at 704, 1800, 1304 and 3200 mV during the successful probe.
+A subsequent 20-channel passive scan received 13 beacons from 11 distinct
+access points. A station trial matched the profile supplied over USB and
+received successful 802.11 authentication and association responses from
+the access point. In later runs, the WPA2 exchange completed, the firmware
+acknowledged both key installs, DHCP issued an IPv4 lease, and the router
+replied to ARP over the WLAN link. The packet test passed twice, including
+an image rebuilt from the checked-in probe using the existing VioletOS
+station parser and hostap supplicant.
+
+The standalone probe exercises the hardware before the seL4 Radio service
+owns it. The seL4 build with WLAN firmware adds the Settings scan and WPA2
+join path. The loader snapshots modem EFS, stages the signed image, and installs the
+WLAN DMA mapping. The supervisor requests authentication and releases the
+modem from reset once the kernel interrupt controller and Radio mappings are ready. The Radio process serves the modem and
+drives the WLAN queues, and reports a connection after lwIP acquires a DHCP
+lease. This path requires WPA2-Personal with CCMP and without mandatory
+management frame protection. [Fogona WLAN probe](../../spikes/fogona-wlan/README.md)
+
+### Extract WLAN firmware
+
+To stage these files for native radio development, run the extractor against
+the same local RETUS ZIP used for touch. It checks the factory radio image
+digest, compares the metadata to its header and authentication segment and bounds each loadable segment
+against the modem reservation. It also extracts the 89,000-byte retail modem
+EFS seed from `fogona_ret.img.gz` inside `fsg.mbn`. The modem's RMTFS
+`/boot/modem_fsg` read expects the decompressed seed. In handset trials,
+serving that seed let the modem advertise additional services. The resulting
+archive stays under `build/`.
+
+```sh
+build/sel4/venv/bin/python -m pip install dissect.extfs
+build/sel4/venv/bin/python targets/moto-g-play-2024/extract_wlan.py /path/to/factory.zip
+python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-wlan --timeout-sec 90 \
+    --wlan-firmware build/moto-fogona/wlan-firmware.tar
+```
+
+Use `fastboot boot build/sel4/fogona-wlan/boot.img` and collect loader and
+Radio status with `fogona-host all`. Check the reported device before
+booting when multiple handsets are connected. `wifi_stage` reports Radio
+startup (1), GLINK connected (2), scan complete (3), joining (4), WPA2
+authorized (5), and a DHCP lease (6). The later firmware and DMA milestones
+have been measured with standalone probes. Settings association and DHCP
+have also been observed on the handset, as described below.
+
+The seL4 WLAN trials completed Settings scans, then intermittently stopped
+responding. One trial stalled during modem startup on Home before any scan.
+Timed builds arm the independent AP watchdog, which recovered the handset
+to Android on slot A. A timed control boot with modem startup disabled
+remained responsive on Home for 90 seconds. Fogona skips the launcher's
+virtual radio restore, so Settings and the saved-network connector control
+when RF scanning starts.
+
+A RAM trial that kept the modem services running with WLFW activation
+disabled also stalled. Its last status was a TFTP acknowledgment for a
+block of the WLAN DSP firmware. This reproduces the stall before RF
+scanning and narrows further investigation to modem bring-up and firmware
+transport.
+
+The Radio transport now keeps GLINK intents through FIFO backpressure,
+handles TFTP acknowledgments while outbound data is queued, and combines
+the modem notifications from a poll. The integrated seL4 trials still
+stalled before a Settings join. A fresh run of the standalone probe
+completed WPA2 and obtained a DHCP lease on the same handset.
+
+With modem startup moved to the supervisor, Settings joined a WPA2 network
+and acquired a DHCP lease on the handset. A subsequent boot rejoined the
+saved network and acquired another lease. USB stopped responding 12 seconds
+after that lease. A separate run with runtime UFS access disabled also lost
+USB during the Settings test.
+
+Timed boots service the AP watchdog from the timekeeper. USB runs in a
+separate thread. USB status includes completed USB polls, Radio poll entry
+and exit counts, and the sampled modem SMP2P state and change count.
+During a DHCP wait, the Radio counter showed approximately 180,000 polls
+per second. The Fogona receive path now sleeps for one millisecond when
+the receive queue is empty. On the next saved-network boot the rate fell
+to 1,003 polls per second during DHCP. USB was last responsive 23.7 seconds
+after the lease, and Android subsequently reported a watchdog reset.
+A host replay also verified that an RMTFS
+reply blocked by the transmit queue or a missing peer receive buffer is
+sent once when capacity returns.
+
+### Kernel console freeze
+
+The Fogona RAM console occupies 64 KiB at `0xaf000000`. The kernel
+inherited a 4 KiB mapping from the serial UART device rule. With its
+12-byte header, the console could hold 4,084 bytes of output before the
+next character touched an unmapped kernel address. This made a busy
+WLAN boot freeze at different times as interrupt diagnostics accumulated.
+An archived image last returned 3,958 console bytes before the watchdog
+reset. On the corrected handset a 140-byte `Spurious interrupt!` record
+crossed the boundary, from byte offset 4,037 to 4,177 of the payload.
+USB continued serving diagnostics and Home completed its HTTPS request.
+On a second temporary boot the phone remained responsive through 444.7
+seconds after DHCP, including a new Settings scan. The last sample
+contained 16,217 console bytes.
+
+The build checks that seL4 generated all sixteen console frame mappings.
+The last 64 bytes of the reservation hold numeric timekeeper, USB, Radio
+and modem progress. When the record survives a warm reset, the next
+VioletOS boot includes it in the `prev_*` fields of USB status.
+
+## Boot slots and handset acceptance
+
+On November 28, 2026, stock Android completed boot on slot A and the
+bootloader marked A successful. B remained unbootable. The earlier work
+had written `vendor_boot_b`, `dtbo_b`, `vbmeta_b` and `boot_b`. Motorola
+rejected activation of B. On November 29, a read-only UFS audit matched all
+12 slot A bootloader images to the signed RETUS `-21` factory bundle. The
+corresponding slot B image ranges were all zero, including `xbl_b`,
+`xbl_config_b` and `abl_b`. The bootloader reported zero retries on B. The
+bundle's embedded recipe uses unsuffixed partition names.
+
+After the console fix passed the handset trial, fastboot wrote the untimed
+VioletOS image to `boot_b` and each signed firmware member to its explicitly
+suffixed B partition. A read-only UFS audit then matched the CRC32 of all
+twelve image ranges on each slot to the factory payloads. Fastboot accepted
+`set_active b`, reported B bootable and A successful, and accepted a normal
+reboot. For the subsequent installation, display observation and Wi-Fi test
+results, see the [storage migration record](storage-migration.md#handset-verification-on-november-29-2026).
+
+Use a temporary timed boot for handset testing. Capture USB status around a
+physical press and release on Settings, then confirm the Settings launch in
+the Open Runtime log. The host’s `touch` command injects input and masks the
+physical panel for the rest of that boot.

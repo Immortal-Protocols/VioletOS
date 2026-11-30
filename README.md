@@ -1,6 +1,6 @@
 # VioletOS
 
-VioletOS is a smartphone operating system built on the seL4 microkernel. It runs on the Moto G Pure (XT2163DL) and in QEMU on a Mac, with no Linux kernel anywhere. Drivers and services are separate seL4 processes, mostly written in Rust. Apps come in two kinds:
+VioletOS is a smartphone operating system built on the seL4 microkernel. VioletOS officially supports the Moto G Pure (XT2163DL) and Moto G Play 2024 (XT2413-2, RETUS). It also runs in QEMU on a Mac. All three run directly on seL4. Drivers and services are separate seL4 processes, mostly written in Rust. Apps come in two kinds:
 
 - **System components** (the boot [launcher](apps/launcher/README.md)) are small `no_std` Rust programs that talk to **Runtime**, VioletOS's own app interface.
 - **Open apps** are ordinary Linux ARM programs (Rust `std`, C, Go, or a `#!/bin/python3` script) dropped into `/apps`. The phone ships with [Home](apps/open/home), [Ladybird Browser](apps/open/ladybird/README.md), [Bitchat](apps/open/bitchat/README.md), [Violet Agent](apps/open/agent/README.md), Locomo Music and [Settings](apps/open/settings/README.md), all open apps written in Rust. Apps Violet Agent builds get their own icons on Home after these. The **Open Runtime** runs them unmodified by answering their Linux system calls. See the [Open Runtime](runtime/open/README.md) and its [RFC](docs/open-app-model-rfc.md).
@@ -33,7 +33,7 @@ The look is dark layered paper with cream icons pressed into it ([paper.rs](apps
 | `make test-rose` | Rose as the agent, in QEMU with the real Mac app: a typed request becomes her build task, the app is built and installed on the phone, she talks during the build and announces it. Needs Codex signed in and `companion/mac/violet_rose/setup.sh`. |
 | `make test-locomo` | Generates a Cool Jazz track in the signed Locomo Music release, transfers it over the paired connection and checks audio in QEMU. See [Locomo Music](companion/mac/README.md#locomo-music). |
 | `make test-ladybird` | Drives the Ladybird browser by touch: links, a linked style sheet, Back, scrolling and a typed address against a local web server, and HTTPS when the Mac is online. |
-| `make` or `make moto` | The handset image, AArch64, at `build/sel4/moto-aarch64/boot.img` (`make moto64` is the same). This command builds locally; installing it is a separate step (see [Handset](#handset)). |
+| `make` or `make moto` | The Moto G Pure image, AArch64, at `build/sel4/moto-aarch64/boot.img` (`make moto64` is the same). This command builds locally; installing it is a separate step (see [Handset](#handset)). |
 | `make moto32` | The 32-bit handset image at `build/sel4/moto/boot.img` (same factory inputs). |
 | `make moto-debug` | Reads handset status over USB. See [USB Diagnostics](services/usb-diagnostics/README.md). |
 | `make bitchat-peer` | A Mac bitchat peer for testing the handset's [bitchat](apps/open/bitchat/README.md) app over Bluetooth. |
@@ -103,20 +103,20 @@ Radio carries the Bluetooth controller's HCI on the handset, since the controlle
 
 ### What runs today
 
-| | QEMU on a Mac | Moto G Pure |
-| --- | --- | --- |
-| Boot, supervisor, recovery and rollback | Yes | Yes, from slot B, with Android kept on slot A |
-| Touch and display | Mouse clicks become touch reports | Novatek touch on either DJN panel |
-| Storage | Virtual disks | eMMC volume inside boot B; app data survives reboot |
-| Wi-Fi | Virtual access points, open and WPA2; HTTPS through the Mac | Scan, choose and type the password in Settings › Wi-Fi (WPA2-Personal; WPA3-Personal and Enterprise are host-tested only, never tried on a real access point), or provision over USB; HTTPS UUID |
-| Phone Internet | — | Hosts a Wi-Fi network for the iPhone relay; traffic leaves over cellular |
-| Audio | Mac speakers and microphone | Speaker, headphones, jack, Volume Down and microphone (Volume Up not yet) |
-| Bluetooth LE | — (no controller) | While Wi-Fi is joined: the [Bluetooth host](services/bluetooth/README.md) for apps (`/dev/violet/bluetooth`: scan, connect, GATT client and server) and Settings › Bluetooth (pair on the trusted UI, forget); pairing with a Mac, an encrypted GATT read and the bond across a restart checked on the phone; BLE keyboards and mice host-tested only. Raw HCI (`/dev/violet/hci`) for the image's apps: [bitchat](apps/open/bitchat/README.md) chats with the iOS app. Classic audio (A2DP, HFP) host-tested only |
-| Camera | A synthetic sensor (colour bars) | Rear Hi-1336 at 1280 × 720, 30 frames per second (the service; no app ships for it now) |
-| Open apps | Rust, C, Go and Python, with screen, touch, audio and TCP | Rust, C, Go and Python; PCM audio; TCP over Wi-Fi |
-| Cores | Four (AArch64; the apps on cores 1-3) | Eight, both MT6762 clusters (the app in front on core 1, the others on 2-7; [SMP](targets/moto-g-pure/README.md#smp)) |
+| | QEMU on a Mac | Moto G Pure | Moto G Play 2024 |
+| --- | --- | --- | --- |
+| Boot, supervisor, recovery and rollback | Yes | Yes, from slot B, with Android kept on slot A | Slot B boot with Android on A. Slot-success marking is unverified. |
+| Touch and display | Mouse clicks become touch reports | Novatek touch on either DJN panel | Chipone ICNL9916C touch, 720 × 1600 display |
+| Storage | Virtual disks | eMMC volume inside boot B; app data survives reboot | Encrypted 500 MiB UFS partition for files and installed apps |
+| Wi-Fi | Virtual access points, open and WPA2; HTTPS through the Mac | Scan, choose and type the password in Settings › Wi-Fi (WPA2-Personal; WPA3-Personal and Enterprise are host-tested only, never tried on a real access point), or provision over USB; HTTPS UUID | WPA2-Personal in Settings. Saved profile, scan and DHCP verified on the handset. |
+| Phone Internet | — | Hosts a Wi-Fi network for the iPhone relay; traffic leaves over cellular | Unverified |
+| Audio | Mac speakers and microphone | Speaker, headphones, jack, Volume Down and microphone (Volume Up not yet) | RAM fixture |
+| Bluetooth LE | — (no controller) | While Wi-Fi is joined: the [Bluetooth host](services/bluetooth/README.md) for apps (`/dev/violet/bluetooth`: scan, connect, GATT client and server) and Settings › Bluetooth (pair on the trusted UI, forget); pairing with a Mac, an encrypted GATT read and the bond across a restart checked on the phone; BLE keyboards and mice host-tested only. Raw HCI (`/dev/violet/hci`) for the image's apps: [bitchat](apps/open/bitchat/README.md) chats with the iOS app. Classic audio (A2DP, HFP) host-tested only | Unverified |
+| Camera | A synthetic sensor (colour bars) | Rear Hi-1336 at 1280 × 720, 30 frames per second (the service; no app ships for it now) | RAM fixture |
+| Open apps | Rust, C, Go and Python, with screen, touch, audio and TCP | Rust, C, Go and Python; PCM audio; TCP over Wi-Fi | Home and Settings verified on the handset |
+| Cores | Four (AArch64; the apps on cores 1-3) | Eight, both MT6762 clusters (the app in front on core 1, the others on 2-7; [SMP](targets/moto-g-pure/README.md#smp)) | One active AArch64 core |
 
-On the handset, apps are started from Home by touch, or from the Mac over USB (for example `build/moto-package open-run=/apps/hello` and `build/moto-package open-log`).
+On the Moto G Pure, apps are started from Home by touch, or from the Mac over USB (for example `build/moto-package open-run=/apps/hello` and `build/moto-package open-log`).
 
 ## Code organization
 
@@ -141,7 +141,8 @@ platform/sel4/        Board configuration, shared headers, the loader and image 
 boot/loader/          The loader that runs before seL4
 targets/
   qemu/               QEMU backends (audio, power, touch fixture) and the QEMU test suites
-  moto-g-pure/        Handset backends: Wi-Fi driver, lwIP and WPA2, audio, eMMC, power; handset tests
+  moto-g-play-2024/   Moto G Play image builder, Chipone touch, UFS storage and Qualcomm Wi-Fi
+  moto-g-pure/        Moto G Pure backends: Wi-Fi driver, lwIP and WPA2, audio, eMMC, power; handset tests
   board/              Board descriptions (handset, QEMU, QEMU AArch64): memory map and device windows as data
   qemu64/             The AArch64 target: a 64-bit kernel, a bootstrap task, and stack.py, the whole system for AArch64 QEMU
   mac-simulator/      The native SDL simulator
@@ -189,7 +190,7 @@ For example, change a label in `apps/open/settings/src/pages.rs` to update both 
 
 ### Persistence
 
-Open apps keep files in `/data`, which the Open Runtime (on AArch64 the [file bridge](services/files/README.md)) writes back to Storage and loads on the next boot: Settings' saved networks and Phone Internet code, the shared settings, and so on. `/data` and the installed apps are encrypted (XTS-AES-256) under a key the passcode unlocks, and `/data`'s metadata and the installed apps are checked against an integrity record so that a part of either put back from an older state is refused ([encryption at rest](docs/encryption-at-rest.md#integrity); the record is on the same eMMC, so the whole disk put back is not, [hardware root of trust](docs/hardware-root-of-trust.md)). QEMU keeps them on a raw disk in `build/sel4/qemu` with its root key in a blob beside it; the handset uses the same code with an MSDC0 block driver (see the [handset storage layout](targets/moto-g-pure/README.md#handset-storage)). Apps Violet Agent installs live in their own extent of the disk and survive restarts too.
+Open apps keep files in `/data`, which the Open Runtime (on AArch64 the [file bridge](services/files/README.md)) writes back to Storage and loads on the next boot: Settings' saved networks and Phone Internet code, the shared settings, and so on. `/data` and the installed apps are encrypted (XTS-AES-256) under a key the passcode unlocks, and `/data`'s metadata and the installed apps are checked against an integrity record so that a part of either put back from an older state is refused ([encryption at rest](docs/encryption-at-rest.md#integrity); the record is on the same eMMC, so the whole disk put back is not, [hardware root of trust](docs/hardware-root-of-trust.md)). QEMU keeps them on a raw disk in `build/sel4/qemu` with its root key in a blob beside it; the Moto G Play stores its encrypted volume on UFS, and the Moto G Pure uses the same code with an MSDC0 block driver (see the [handset storage layout](targets/moto-g-pure/README.md#handset-storage)). Apps Violet Agent installs live in their own extent of the disk and survive restarts too.
 
 ### AArch64 (the default) and AArch32
 
@@ -197,11 +198,17 @@ Since November 28, 2026 AArch64 is the default architecture for every build and 
 
 The supervisor's timekeeper runs there too, with a timer only it can program: the 64-bit kernel enables the EL0 physical timer only while a thread the supervisor flagged runs ([kernel/sel4/aarch64](kernel/sel4/aarch64/README.md#why-the-physical-timer-is-given-per-thread)), so services and the Open Runtime sleep (QEMU at idle Home: 18% of a host core instead of 100%) and no app can stop or move anyone's wake-up. Verified boot is there too (the entry stub checks the kernel and the supervisor against the signed manifest and the rollback floor, [verify.c](targets/qemu64/verify.c)), as are fork without `CLONE_VM` and the 47-bit address layout (`vma::Layout64`). What is not there on AArch64: a few calls whose structures are not converted, and the policy probe and C/Go ABI programs `make test-system32` runs on AArch32. `test_system.py` prints any layer `differences.json` lists as absent, never as a pass (now none), checks that an app's access to the timer traps, and locks and unlocks the phone on Display's pad within the same boot.
 
-The handset runs it too: `make moto64` builds a boot image whose header asks MediaTek's LK for a 64-bit kernel, with a 64-bit loader ([loader64.S](boot/loader/loader64.S) and the shared [loader.c](boot/loader/loader.c)), the AArch64 kernel built for the handset, and the handset's Supervisor, services (display, touch, eMMC storage, power, USB Diagnostics, Radio with Wi-Fi), Sentinel, Open Runtime and open apps for AArch64. On the XT2163DL it boots in about 8 s to the Open Runtime's screen (Home, behind the lock screen when a passcode is saved), answers on USB Diagnostics, keeps the saved `/data`, scans Wi-Fi and fetches a UUID over verified HTTPS ([the record](targets/moto-g-pure/README.md#aarch64-boot-path)). It also carries Camera (its frame window as two 2 MiB frames, not yet exercised on the phone) and the timekeeper with the per-thread timer. Its loader verifies the kernel and the supervisor (accepted and, with one changed kernel byte, refused on the phone; the bootloader is unlocked, so this catches corruption, not a replaced image), and once the system is healthy it marks its boot slot successful in Android's `bootloader_control` record, which LK reads: B's tries are no longer spent on every boot. This is the default handset build (`make moto`); `make moto32` builds the 32-bit one.
+The Moto G Pure runs it too: `make moto64` builds a boot image whose header asks MediaTek's LK for a 64-bit kernel, with a 64-bit loader ([loader64.S](boot/loader/loader64.S) and the shared [loader.c](boot/loader/loader.c)), the AArch64 kernel built for the handset, and the handset's Supervisor, services (display, touch, eMMC storage, power, USB Diagnostics, Radio with Wi-Fi), Sentinel, Open Runtime and open apps for AArch64. On the XT2163DL it boots in about 8 s to the Open Runtime's screen (Home, behind the lock screen when a passcode is saved), answers on USB Diagnostics, keeps the saved `/data`, scans Wi-Fi and fetches a UUID over verified HTTPS ([the record](targets/moto-g-pure/README.md#aarch64-boot-path)). It also carries Camera (its frame window as two 2 MiB frames, not yet exercised on the phone) and the timekeeper with the per-thread timer. Its loader verifies the kernel and the supervisor (accepted and, with one changed kernel byte, refused on the phone; the bootloader is unlocked, so this catches corruption, not a replaced image), and once the system is healthy it marks its boot slot successful in Android's `bootloader_control` record, which LK reads: B's tries are no longer spent on every boot. This is the default handset build (`make moto`); `make moto32` builds the 32-bit one.
 
 ## Handset
 
-The supported handset is the **XT2163DL** (board **ellis**) with firmware **S3RHS32.20-42-13-2-3-2**, on either DJN NT36525B panel revision: the loader reads which panel the bootloader lit, and Touch loads the matching firmware. Supply the stock boot image and both panel firmware files. Next to the stock boot image, create a `wifi/` folder with the files listed in the [radio firmware manifest](targets/moto-g-pure/wifi_firmware.py), copied from the factory vendor image's firmware directory. The build checks each input against its pinned SHA-256 digest.
+### Moto G Play 2024
+
+The supported model is the **XT2413-2** (board **fogona**, RETUS). Use the board’s image builder with the retail touch and WLAN firmware. VioletOS boots from slot B with Android on slot A and uses a dedicated 500 MiB UFS partition for persistent storage. See the [build instructions](targets/moto-g-play-2024/README.md) and the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md).
+
+### Moto G Pure
+
+The supported model is the **XT2163DL** (board **ellis**) with firmware **S3RHS32.20-42-13-2-3-2**, on either DJN NT36525B panel revision: the loader reads which panel the bootloader lit, and Touch loads the matching firmware. Supply the stock boot image and both panel firmware files. Next to the stock boot image, create a `wifi/` folder with the files listed in the [radio firmware manifest](targets/moto-g-pure/wifi_firmware.py), copied from the factory vendor image's firmware directory. The build checks each input against its pinned SHA-256 digest.
 
 ```sh
 export VIOLET_STOCK_BOOT=/path/to/exact-factory/boot.img

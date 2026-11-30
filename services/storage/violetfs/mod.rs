@@ -59,6 +59,8 @@
 use crate::blockdev::BlockDev;
 
 mod check;
+#[cfg(fogona_migration)]
+mod migration;
 #[allow(unused_imports)]
 pub use check::Report;
 mod seal;

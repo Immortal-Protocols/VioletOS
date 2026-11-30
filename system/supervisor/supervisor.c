@@ -197,7 +197,11 @@ enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 1
        OPEN_SLOT_DISPLAY = 14,
        // The Open Runtime's priority while it waits for events (it starts at the
        // 100 every process runs at), and the badge its timer signals with.
+#ifdef VIOLET_FOGONA
+       OPEN_EVENT_PRIORITY = 150, OPEN_TIMER_BADGE = 1u << 27, OPEN_TIMER_IRQ = 18 };
+#else
        OPEN_EVENT_PRIORITY = 150, OPEN_TIMER_BADGE = 1u << 27, OPEN_TIMER_IRQ = 30 };
+#endif
 // Each resident app needs 512 KiB, with room left over for shared runtime
 // objects: 8 MiB holds the Open Runtime's twelve app slices (runtime/open/mod.rs
 // MAX_APPS) on both boards. The Open Runtime carves as many as it is given, so
@@ -359,6 +363,9 @@ static bool valid_package(const struct package *p, unsigned limit) {
 #ifdef VIOLET_MOTO
   // The handset's Radio: ABI 3 has 128 KiB of private RAM, ABI 4 has 192 KiB.
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
+#endif
+#ifdef FOGONA_WLAN_LOADER
+  if (p->id == RADIO && p->abi == (5 | ABI_ARCH)) abi_ok = true;
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
   allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT || p->id == FILES));
@@ -587,6 +594,10 @@ static void prepare_process(unsigned id) {
 #ifdef VIOLET_MOTO
   if (pkg->id==RADIO && (pkg->abi==(3|ABI_ARCH) || pkg->abi==(4|ABI_ARCH)))
     for (unsigned off=0;off<(pkg->abi==(4|ABI_ARCH) ? 0x30000u : 0x20000u);off+=PAGE) private_page(p,0x02800000+off,0,0,false);
+#endif
+#ifdef FOGONA_WLAN_LOADER
+  if (pkg->id == RADIO && pkg->abi == (5 | ABI_ARCH))
+    for (unsigned off = 0; off < 0x40000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
 #endif
   if (id == STORAGE) {
     for (unsigned i = 1; i <= STORAGE_STACK_PAGES; i++)
@@ -1407,6 +1418,9 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   map_shared(status, pm, PM_STATUS, seL4_AllRights);
   map_shared(status, t, OPEN_PM_STATUS, seL4_CanRead);
 }
+#ifdef VIOLET_FOGONA
+#include "fogona_supervisor.h"
+#endif
 // The Open Runtime builds app processes itself: it gets its own CSpace and
 // VSpace, the ASID pool, kernel memory for app objects, a pool of physical
 // memory for app pages and, in QEMU, the read-only /apps image.
@@ -1514,6 +1528,9 @@ static void open_runtime(void) {
   seL4_CPtr own_kernel = spare_ram(seL4_UntypedObject, OPEN_OWN_KERNEL_BITS);
   if (own_kernel) give_open(OPEN_SLOT_KERNEL, own_kernel);
 #ifdef VIOLET_QEMU
+#ifdef VIOLET_FOGONA
+  fogona_open_memory(t);
+#else
   // The image QEMU loads at 0x4a000000, read-only at 0x10000000, then the pool.
   mapping = t;
   for (unsigned off = 0; off < 0x06000000; off += 0x01000000)
@@ -1524,6 +1541,7 @@ static void open_runtime(void) {
   open_surface(0x58000000, 0);
   open_surface(0x58800000, 1);
   give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
+#endif
 #else
   // The loader leaves "OPEN" at 0x43ffffec after staging the image at
   // 0xc0000000, when no live reservation touches 0xc0000000-0xdfffffff.
@@ -1691,12 +1709,17 @@ static void camera_frames(void) {
     // Guest RAM the kernel does not manage, after the open-app pool (and
     // below the framebuffer), so the 64 MiB the kernel has stay for objects.
 #if VM_AARCH64
+#ifdef VIOLET_FOGONA
+    fogona_camera_frame(off, frame_va, CAMERA_FRAME_BITS, &frame);
+#else
     seL4_Word frame_pa = 0x78000000u + off;
     device(CAMERA, frame_pa, frame_va, CAMERA_FRAME_BITS);
+    frame = WINDOW_FIRST;
+#endif
 #else
     device(CAMERA, 0x78000000 + off, 0x0b000000 + off, 20);
-#endif
     frame = WINDOW_FIRST;
+#endif
 #endif
     struct task *t = &procs[OPEN_RT].task;
 #if VM_AARCH64
@@ -1730,6 +1753,9 @@ static void wire(void) {
   root_reply = create(ram, seL4_ReplyObject);
 #endif
 #ifdef VIOLET_QEMU
+#ifdef VIOLET_FOGONA
+  fogona_wire_devices();
+#else
   // Device untypeds must be consumed in ascending physical address order.
   for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
     unsigned bits = devices[i].bits ? devices[i].bits : 12;
@@ -1762,6 +1788,7 @@ static void wire(void) {
   volume_bank = volume_load(local_catalog);
   if (volume_bank && parse(local_catalog, 1 << 20))
     source = 3;
+#endif
 #else
   report = handset_report;
   factory_usb = procs[USB_DIAG].package;
@@ -2005,6 +2032,9 @@ static void wire(void) {
   grant(&procs[PACKAGES].task, 7, life, PACKAGES, false);
   grant(&procs[RUNTIME].task, 7, life, RUNTIME, false);
 #ifdef VIOLET_QEMU
+#ifdef VIOLET_FOGONA
+  fogona_map_devices();
+#else
   for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
     struct device_page d = devices[i];
     struct task *t = &procs[d.id].task;
@@ -2043,6 +2073,7 @@ static void wire(void) {
       check(seL4_ARM_Page_Map(copy, procs[SENTINEL].task.pd, SENTINEL_ROOT_KEY, seL4_CanRead,
                               seL4_ARM_ExecuteNever));
     }
+#endif
 #else
   boot_stage(1);
   // Cacheable, as the supervisor maps the same frames while it composes the
@@ -2388,16 +2419,23 @@ static void wire(void) {
   }
   first = 65536;
 #endif
+#ifdef VIOLET_FOGONA
+  fogona_display_map();
+#else
   device_attrs = seL4_ARM_PageCacheable;
   for (unsigned off = first; off < 720 * 1600 * 4; off += 65536)
     device(DISPLAY, 0x79450000 + off, 0x08000000 + off, 16);
   device_attrs = 0;
+#endif
   timekeeper_attach_all();
 #ifdef VIOLET_MOTO
   loadmeter_start();
 #endif
 }
 static void dismantle(void) {
+#ifdef VIOLET_FOGONA
+  fogona_usb_stop();
+#endif
   timekeeper_stop();
 #if defined(VIOLET_MOTO) && VM_AARCH64
   watch_root = 0; // its page goes with the revoke below
@@ -2517,7 +2555,7 @@ static unsigned stalled(unsigned timeout) {
     volatile unsigned *box = (void *)(uintptr_t)(LANE_BASE + (lane - TOUCH) * PAGE);
     unsigned since = SUSPEND_SINCE(box[1020]);
     unsigned deadline=timeout;
-#ifdef VIOLET_MOTO
+#if defined(VIOLET_MOTO) || defined(FOGONA_WLAN_LOADER)
     // Firmware start, scan, WPA2 and DHCP run on one worker with individual deadlines.
     if (lane==RADIO) deadline=ticks_per_ms*60000u;
 #endif
@@ -3050,6 +3088,12 @@ void root_main(seL4_BootInfo *bi) {
 #if defined(VIOLET_MOTO) && VM_AARCH64
     watch_map();
 #endif
+#ifdef VIOLET_FOGONA
+    fogona_usb_start();
+#ifdef FOGONA_WLAN_LOADER
+    fogona_start_modem();
+#endif
+#endif
 #ifdef VIOLET_MOTO
     record_boot_stage(5);
     ((volatile unsigned *)0x09202000)[16] = *(volatile unsigned *)0x09fffff4;
@@ -3070,8 +3114,12 @@ void root_main(seL4_BootInfo *bi) {
       if (i <= PACKAGES && procs[i].package)
         start(i);
     for (unsigned w = FIRST_WORKER; w < TOTAL; w++)
-      if (procs[w].package)
+      if (procs[w].package) {
+#ifdef VIOLET_FOGONA
+        fg_started_mask |= 1u << w;
+#endif
         start(w);
+      }
     start(LAUNCHER);
 #ifdef VIOLET_MOTO
     boot_stage(3);

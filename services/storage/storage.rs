@@ -260,6 +260,9 @@ fn root() -> mount::Root {
     return mount::Root::OnDisk;
     #[cfg(not(disk_root_key))]
     match unsafe { crypt::provision::from_page(crypt::provision::QEMU_PAGE) } {
+        #[cfg(preserve_plain_volume)]
+        Some(k) => mount::Root::OnDiskOrLegacy(k),
+        #[cfg(not(preserve_plain_volume))]
         Some(k) => mount::Root::Given(k),
         None => mount::Root::Missing,
     }

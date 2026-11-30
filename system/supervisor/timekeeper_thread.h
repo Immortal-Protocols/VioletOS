@@ -98,12 +98,20 @@ static void tk_main(void) {
       watch_store(watch_root, WATCH_TIMEKEEPER, WATCH_TICK, (unsigned)badge, watch_ms(), passes);
     }
 #endif
+#ifdef VIOLET_FOGONA
+    extern void fogona_usb_tick(void);
+    fogona_usb_tick();
+#endif
     unsigned long long now = tk_now(), next = 0;
     unsigned fire = tk_scan(&tk, now, badge & ((1u << TK_CLIENTS) - 1), &next);
     for (unsigned i = 0; fire; i++, fire >>= 1)
       if ((fire & 1) && tk_notify[i]) tk_signal(tk_notify[i]);
     // The timer is level-triggered: move it on before taking the interrupt again.
     unsigned value = tk_timer_value(now, next);
+#ifdef VIOLET_FOGONA
+    unsigned fg_max = 5u * tk_per_ms;
+    if (fg_max && (!value || value > fg_max)) value = fg_max;
+#endif
     tk_program(value);
     tk_watch_set(&tk_watch, now, value);
     if (badge & TK_IRQ_BADGE) tk_ack(tk_irq);

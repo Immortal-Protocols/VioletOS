@@ -10,6 +10,48 @@ use crate::open::names::{self, Lookup};
 use crate::open::{slots, sockaddr};
 use crate::world::*;
 
+#[path = "../../../targets/moto-g-play-2024/wlan/scan.rs"]
+mod fogona_scan;
+
+#[test]
+fn fogona_advertises_only_joinable_access_points_as_wpa2() {
+    use crate::protocol::SCAN_WPA2;
+    use fogona_scan::passive_scan::{AccessPoint, Results, MAX_APS};
+    let ap = AccessPoint {
+        bssid: [2, 5, 6, 7, 8, 9],
+        ssid: *b"violet-test                     ",
+        ssid_len: 11,
+        channel: 36,
+        wpa2_psk_ccmp: true,
+        akm: 2,
+        mfp: 1,
+        ..AccessPoint::default()
+    };
+    let mut results = Results {
+        aps: [AccessPoint::default(); MAX_APS],
+        ap_count: 2,
+        preferred_ssid: [0; 32],
+        preferred_len: 0,
+        frames: 0,
+        name: [0; 32],
+        name_len: 0,
+        channels: 0,
+    };
+    results.aps[0] = ap;
+    results.aps[1] = AccessPoint { bssid: [2, 0, 0, 0, 0, 1], mfp: 2, ..ap };
+    let row = fogona_scan::scan_entry(&results, 0);
+    assert_eq!(row.arg, 36 | SCAN_WPA2);
+    assert_eq!(&row.text()[..11], b"violet-test");
+    let unavailable = fogona_scan::scan_entry(&results, 1);
+    assert_eq!(unavailable.arg, 36);
+    assert!(fogona_scan::select(&results, unavailable.value).is_none());
+    results.aps.swap(0, 1);
+    assert_eq!(fogona_scan::scan_entry(&results, 0).value, row.value);
+    let (selected, mhz) = fogona_scan::select(&results, row.value).unwrap();
+    assert_eq!((selected.bssid, selected.mfp, mhz), (ap.bssid, 0, 5180));
+    assert_eq!(fogona_scan::scan_entry(&results, 2).value, 0);
+}
+
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 10;
 const STREAM: u32 = 1;

@@ -455,6 +455,23 @@ fn cut_points(dev: &TestDisk) -> Vec<usize> {
 const PART: Place = Place { first: 2048, count: 2560, raw: true };
 
 #[test]
+fn preserving_a_plaintext_volume_refuses_unlock_without_changing_any_sector() {
+    let dev = TestDisk::from_image(vec![0; (PART.first + PART.count) as usize * 512]);
+    let place = Place { raw: false, ..PART };
+    plaintext_volume(&dev, place, b"saved network");
+    let before = dev.image();
+    let mut d = Disk::new(dev.clone());
+    d.offer = place;
+    let mut m = Box::new(Mount::with_plain_volume_policy(true));
+    m.set_root(mount::Root::Given(test_root()));
+    assert!(m.open(&mut d).is_empty());
+    let mut b = Boot { m, d, win: vec![0; WINDOW], epoch: 0 };
+    assert_eq!(b.unlock(None).state, CLOSED);
+    assert_eq!(&b.win[REPLY + KEYINFO..REPLY + answer(&b.win).len], b"DATA NEEDS MIGRATION");
+    assert!(dev.image() == before);
+}
+
+#[test]
 fn an_earlier_plaintext_volume_is_made_again_from_any_cut_and_never_mounted() {
     let marker = b"OLD-PLAINTEXT-VOLUME-MARKER";
     let given = || mount::Root::Given(test_root());
@@ -556,4 +573,33 @@ fn a_large_file_reaches_the_driver_in_multi_block_runs_and_reads_back() {
     drop(b);
     let (mut b, why) = Boot::new(&dev, None);
     assert_eq!((why.as_str(), b.read("big")), ("", Ok(body)));
+}
+
+#[test]
+fn fogona_chooses_the_disk_key_and_only_accepts_an_authenticated_legacy_key() {
+    let old = || mount::Root::Given(test_root());
+    let fogona = || mount::Root::OnDiskOrLegacy(test_root());
+    let dev = TestDisk::new(QEMU);
+    let (mut b, why) = Boot::start(&dev, None, old());
+    assert_eq!(why,"");
+    b.put("networks",b"original");
+    drop(b);
+    let (mut b, why) = Boot::start(&dev,None,fogona());
+    assert_eq!(why,"");
+    assert_eq!(b.read("networks"),Ok(b"original".to_vec()));
+    drop(b);
+    let dev = TestDisk::new(QEMU);
+    let (mut b, why) = Boot::start(&dev,None,fogona());
+    assert_eq!(why,"");
+    b.put("networks",b"new key");
+    drop(b);
+    let (mut b, why) = Boot::start(&dev,None,fogona());
+    assert_eq!(why,"");
+    assert_eq!(b.read("networks"),Ok(b"new key".to_vec()));
+    drop(b);
+    dev.0.borrow_mut().image[mount::ROOT_SECTOR*512..(mount::ROOT_SECTOR+2)*512].fill(0);
+    let original = dev.image();
+    let (_,why) = Boot::start(&dev,None,fogona());
+    assert_eq!(why,"DATA ROOT LOST");
+    assert!(dev.image() == original);
 }

@@ -25,6 +25,7 @@ use super::crypt;
 use super::violetfs::{crc32, Error, Fs};
 
 /// Sectors `first..first + count` of a device, and nothing else of it.
+#[derive(Clone)]
 pub struct Part<D: BlockDev> {
     dev: D,
     first: u64,

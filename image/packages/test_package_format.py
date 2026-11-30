@@ -270,6 +270,7 @@ class Format(unittest.TestCase):
             inspect(bytes(relabelled), self.keys.points, "qemu", arch="aarch64")
         # Radio's private-RAM ABIs exist for both architectures, and only as their own.
         self.assertEqual(inspect(self.keys.dev.sign(unsigned(7, abi=package_format.radio_abi(4, "aarch64")), 1), arch="aarch64"), 7)
+        self.assertEqual(inspect(self.keys.dev.sign(unsigned(7, abi=package_format.radio_abi(5, "aarch64")), 1), arch="aarch64"), 7)
         with self.assertRaises(ValueError):
             inspect(self.keys.dev.sign(unsigned(7, abi=4), 1), arch="aarch64")
         # An unknown top byte is refused, whichever architecture asks.

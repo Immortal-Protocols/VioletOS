@@ -129,7 +129,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu"):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=()):
     from package_format import package_abi, radio_abi
     # The architecture comes from VIOLET_ARCH (violet_arch.py): aarch32 unless set.
     # It decides the Rust target, the link, and the architecture recorded in
@@ -163,7 +163,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         "launcher": repo / "apps/launcher/process.rs",
         "runtime": repo / "runtime/process.rs",
         "display": repo / "services/display/process.rs",
-        "radio": repo / "services/radio/process.rs",
+        "radio": radio_backend or repo / "services/radio/process.rs",
         "power": repo / "services/power/process.rs",
         "audio": repo / "services/audio/process.rs",
         "camera": repo / "services/camera/process.rs",
@@ -189,7 +189,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     manifest = json.loads((repo / "image/catalog/components.json").read_text())
     from sign import config as signing_config
 
-    package_signer = signing_config(repo, target)
+    # Preserve the signing domain of existing Fogona development images.
+    package_signer = signing_config(repo, "qemu" if target == "fogona" else target)
     from sign import version_overrides
     test_versions = version_overrides(package_signer)
     unknown = set(test_versions) - {item.get("name") for item in manifest}
@@ -245,7 +246,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             continue
         modules = {"protocol": repo / "runtime/protocol.rs"}
         if name == "power":
-            modules["power_backend"] = board / "power.rs"
+            modules["power_backend"] = power_backend or board / "power.rs"
         if name == "audio":
             modules["audio_backend"] = board / "audio.rs"
         if name == "camera":
@@ -273,10 +274,13 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             modules["lanes"] = repo / "runtime/lanes.rs"
             body = "if identity>=15 {lanes::work(identity-15+4)} else {process::run()}"
         if name == "touch":
-            modules.update(
-                touch=repo / "services/touch/touch.rs",
-                spi=repo / "services/touch/spi.rs",
-            )
+            if touch_backend is not None:
+                modules["touch"] = touch_backend
+            else:
+                modules.update(
+                    touch=repo / "services/touch/touch.rs",
+                    spi=repo / "services/touch/spi.rs",
+                )
             body = 'unsafe { extern "C" {fn touch_task();} touch_task(); }'
         if name == "storage":
             modules.update(
@@ -320,6 +324,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # AArch32's packages stay as they were.
                 *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
                   or arch == "aarch64" else []),
+                *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
                 # The file bridge runs data.rs as /data's holder (services/files).
                 *(["--cfg", "files_bridge"] if name == "files" else []),
                 # The Open Runtime's CSpace is its own small one (pages.rs
@@ -332,6 +337,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
+                *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 # The AArch64 handset: Display shows the Open Runtime's surfaces
                 # as a DISP_OVL0 layer instead of copying them (system/compositor/
@@ -353,10 +359,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # Emulator test images only, never the handset nor a release: the
                 # Open Runtime makes the network bridge fault once at boot, to show
                 # the supervisor restarts it alone (services/net/process.rs).
-                *(["--cfg", "net_fault_probe"] if name in ("open", "net") and target != "moto" and arch == "aarch64"
+                *(["--cfg", "net_fault_probe"] if name in ("open", "net") and target == "qemu" and arch == "aarch64"
                   and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 # The same for the Bluetooth service (services/bluetooth/process.rs).
-                *(["--cfg", "bt_fault_probe"] if name in ("open", "bluetooth") and target != "moto" and arch == "aarch64"
+                *(["--cfg", "bt_fault_probe"] if name in ("open", "bluetooth") and target == "qemu" and arch == "aarch64"
                   and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 # AArch64: the Bluetooth service asks Display for the pairing
                 # prompt itself, and Display takes none from the Open Runtime
@@ -364,7 +370,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "bt_service"] if name == "display" and arch == "aarch64" else []),
                 # The same for the file bridge (services/files/process.rs):
                 # once at boot, after /data is read.
-                *(["--cfg", "files_fault_probe"] if name in ("open", "files") and target != "moto" and arch == "aarch64"
+                *(["--cfg", "files_fault_probe"] if name in ("open", "files") and target == "qemu" and arch == "aarch64"
                   and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
                 # The handset has no root key from hardware: Storage keeps one on
@@ -416,7 +422,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             shim = dest / "procmgr-sel4.o"
             run([*common, *incs, "-DNDEBUG", "-std=gnu11", "-I", platform_include, "-c", repo / "system/procmgr/sel4.c", "-o", shim])
             tls_objects.append(shim)
-        if name == "radio" and target == "qemu":
+        if name == "radio" and target == "qemu" and radio_backend is None:
             import sys
 
             sys.path.insert(0, str(repo / "services/radio"))
@@ -442,16 +448,18 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             run([*common, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                  "-c", board / "eap_tls_bearssl.c", "-o", eap_tls])
             tls_objects.append(eap_tls)
-        moto_radio = target == "moto" and name == "radio"
+        fogona_radio = bool(radio_objects) and name == "radio"
+        moto_radio = (target == "moto" and name == "radio") or fogona_radio
+        if name == "radio":
+            tls_objects.extend(radio_objects)
         link_script = script
         if moto_radio:
-            # ABI 4 has 192 KiB of zeroed private RAM outside the package/stack
-            # (ABI 3 had 128 KiB; 32 socket slots' lwIP tables no longer fit it).
-            # A supervisor from before ABI 4 refuses the package instead of
-            # letting Radio fault past the memory it mapped.
+            # ABI 4 reserves 192 KiB for Ellis. Fogona's ABI 5 also holds its
+            # firmware transport and station queues in 256 KiB of private RAM.
             link_script = dest / "radio.ld"
+            private_bytes = 0x40000 if fogona_radio else 0x30000
             link_script.write_text(script.read_text().replace(".bss (NOLOAD)", ". = 0x02800000; .bss (NOLOAD)")
-                                   + "\nASSERT(SIZEOF(.bss) <= 0x30000, \"Radio private RAM exceeded\")\n")
+                                   + f'\nASSERT(SIZEOF(.bss) <= {private_bytes:#x}, "Radio private RAM exceeded")\n')
         elf = dest / (name + ".elf")
         run(
             [
@@ -484,7 +492,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         header = struct.pack(
             "<4s5I",
             b"VPK2",
-            radio_abi(4, arch) if moto_radio else package_abi(item["id"], arch),
+            radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch),
             item["id"],
             code_size,
             len(image),
@@ -495,8 +503,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         (dest / (name + ".vpk")).write_bytes(package_signer.sign(header + image, int(test_versions.get(name, item.get("version", 1)))))
     if only:
         return
-    from package_format import catalog_limit, pack
+    from package_format import HANDSET_LIMIT, catalog_limit, pack
 
+    # Fogona embeds the factory catalog in its 2 MiB root image. Its RAM
+    # update windows still enforce their independent 1 MiB bounds.
+    factory_limit = HANDSET_LIMIT if target == "fogona" else catalog_limit(target)
     (out / "catalog.bin").write_bytes(
-        pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=catalog_limit(target), arch=arch)
+        pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit, arch=arch)
     )

@@ -245,7 +245,7 @@ test-unit:
 	$(CC) -std=c11 -Wall -Wextra -Werror targets/moto-g-pure/test_radio_memory.c -o build/tests/bootchain/radio-memory
 	build/tests/bootchain/radio-memory
 	@mkdir -p build/tests/storage
-	"$(HOST_RUSTC)" --edition=2021 --test -O services/storage/tests/host.rs -o build/tests/storage/host
+	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg fogona_migration services/storage/tests/host.rs -o build/tests/storage/host
 	build/tests/storage/host
 	@mkdir -p build/tests/crypt
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/storage/crypt/tests/host.rs -o build/tests/crypt/host
@@ -265,7 +265,7 @@ test-unit:
 .PHONY: test-storage-long
 test-storage-long:
 	@mkdir -p build/tests/storage
-	"$(HOST_RUSTC)" --edition=2021 --test -O services/storage/tests/host.rs -o build/tests/storage/host
+	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg fogona_migration services/storage/tests/host.rs -o build/tests/storage/host
 	STORAGE_CRASH_SEEDS=8 VIOLETFS_FUZZ_ITERS=400 build/tests/storage/host
 
 # Package signatures at boot (local, not in CI): staged catalogs with a
