@@ -450,12 +450,9 @@ static void fg_handle_setup(void) {
     if (bReq == 0x54) {
       /* Synthetic touch inject: wVal = x | (down<<15), wIdx = y. */
       if (fg_touch_mbox_mapped) {
-        volatile unsigned *m = (volatile unsigned *)FG_VA_TOUCH_MBOX;
-        m[1] = wVal & 0x7fffu;
-        m[2] = wIdx;
-        m[3] = (wVal >> 15) & 1u;
-        __asm__ volatile("dsb sy" ::: "memory");
-        m[0] = 0x54434831u; /* "TCH1" */
+        unsigned sample = (1u << 31) | ((wVal >> 15) << 30) |
+                          ((wIdx & 0x7fffu) << 15) | (wVal & 0x7fffu);
+        __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, sample, __ATOMIC_RELEASE);
       }
       fg_ep0_state = 2; return;
     }
@@ -614,6 +611,8 @@ static void fg_dwc3_poll(void) {
     cnt -= 4u;
     if (ev & 1u) {
       unsigned type = (ev >> 8) & 0xfu;
+      if ((type == 0u || type == 1u) && fg_touch_mbox_mapped)
+        __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, 0, __ATOMIC_RELEASE);
       if (type == 0u) {
         /* Forget the old host's pending control request. Bus reset on
          * the next attach arms a fresh SETUP transfer. */
