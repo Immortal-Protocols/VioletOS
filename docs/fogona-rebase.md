@@ -34,3 +34,9 @@ Both Fogona AArch64 configurations built with Home and Settings. Each factory ca
 | Diagnostic, without WLAN firmware | 12,525,568 | `82d0a3005c34ae6460619cf2429079e986c74b2994bda87842cb269c2cd8ec02` |
 
 `VIOLET_OPEN_SKIP=ladybird make test-local` passed with Rust 1.91.1. It ran the host suite, the AArch64 system and CI boots, and the two-boot AArch32 system test. On QEMU, touch opened Settings, Wi-Fi scanning completed and the selected city survived a restart. The handset images were cross-built and signature-checked. The physical phone was not flashed or booted during the rebase.
+
+## Rebasing onto main after #74 and #75
+
+Main at `4f4deaa` added batched reads and writes to the shared Storage service. Fogona now validates the whole request against its data or app extent before passing sectors to UFS. It still resolves each sector through the logical partition map, including runs that cross physical extents. Both the upstream multi-block regression and the Fogona key-migration regression remain in the mount suite.
+
+PR #75 supplied the shared display, storage and Home/Settings test fixes. The only remaining QEMU-specific change from this port moves the 32-bit system test’s Back tap below the trusted display band. The handset [migration and boot record](../targets/moto-g-play-2024/storage-migration.md#handset-verification-on-november-29-2026) identifies the earlier build tested on the phone. The WLAN image cross-built after #75 was 71,364,608 bytes and its 15 catalog signatures verified.

@@ -1,17 +1,12 @@
-# Moto G Play 2024 bring-up
+# Moto G Play 2024
 
-The [port rebase notes](../../docs/fogona-rebase.md) cover service ownership, image budgets and compatibility with the existing handset volume.
+VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button. Audio and camera use RAM fixtures.
 
-
-VioletOS reached Home and accepted finger input on an unlocked XT2413-2
-(`fogona`, RETUS) during a temporary fastboot boot. The loader uses the
-bootloader's 720 × 1600 scanout, uploads firmware to the Chipone ICNL9916C
-over QUP SPI, and starts AArch64 seL4. The Touch service reads the panel and
-the supervisor exposes bring-up logs over USB. Storage mounted a 500 MiB
-UFS volume on the handset. Power reads the PM6125 power button. Audio and
-camera use RAM fixtures. The developer image currently boots from USB.
+Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. Files, installed apps and saved Wi-Fi live on the dedicated 500 MiB UFS logical partition, `violetdata`. See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
 
 ## Reproduce the image
+
+For a daily image, extract the touch firmware below and the [WLAN firmware](#extract-wlan-firmware), then run the board builder with `--wlan-firmware build/moto-fogona/wlan-firmware.tar`. The default timeout of zero keeps the system running.
 
 From the repository root, follow the AArch64 prerequisites and run
 `make qemu-image` once for the shared build dependencies. The test panel needs
@@ -199,6 +194,8 @@ modem from reset once the kernel interrupt controller and Radio mappings are rea
 drives the WLAN queues, and reports a connection after lwIP acquires a DHCP
 lease. This path requires WPA2-Personal with CCMP and without mandatory
 management frame protection. [Fogona WLAN probe](../../spikes/fogona-wlan/README.md)
+
+### Extract WLAN firmware
 
 To stage these files for native radio development, run the extractor against
 the same local RETUS ZIP used for touch. It checks the factory radio image
