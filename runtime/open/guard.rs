@@ -423,6 +423,30 @@ impl Runtime {
         }
     }
 
+    /// "shield-link [on|off]": the Shield's link to the paired Mac. Who may
+    /// change it is sysui.rs `may` (Settings in front); the decision and the
+    /// answer are shield.rs `link_sys`. Off closes the Sentinel's link now.
+    pub fn shield_link_sys(&mut self, arg: Option<&str>) -> String {
+        let was = self.shield.link;
+        let mut on = was;
+        let fs = &mut self.fs;
+        let answer = shield::link_sys(&mut on, arg, |text| {
+            let _ = fs.replace(shield::LINK_FILE, text, 0);
+            // Saved means Storage holds it now, not that it was queued.
+            super::data::sync(fs);
+            fs.saved(shield::LINK_FILE, text)
+        });
+        self.shield.link = on;
+        if was && !on {
+            self.sentinel.stop();
+        }
+        if was != on {
+            crate::log!("shield: link to the Mac {}", if on { "on" } else { "off" });
+            self.shell.dirty = true;
+        }
+        answer
+    }
+
     /// One request to the Sentinel's scorer (system/sentinel/scoring.rs): the
     /// reply's results, or None with no valid answer (nothing is scored then;
     /// the per-call rules and limits in shield.rs go on, and the capability
@@ -481,6 +505,8 @@ impl Runtime {
         if !self.shield.loaded {
             self.shield.loaded = true;
             self.load_shield_mode();
+            self.shield.link = shield::link_at_boot(self.fs.with(shield::LINK_FILE, |d| d.to_vec()).as_deref());
+            crate::log!("shield: link to the Mac {}", if self.shield.link { "on" } else { "off" });
         }
         for id in self.shield.expire(now) {
             crate::log!("shield {}: expired", id);
@@ -508,14 +534,19 @@ impl Runtime {
         }
         let events = self.shield.ring.drain();
         let idle = self.idle_secs();
-        self.sentinel.queue(&events, idle);
+        // With the Mac link off nothing is queued for it and the Sentinel
+        // does not connect (shield.rs `LINK_FILE`).
+        if self.shield.link {
+            self.sentinel.queue(&events, idle);
+        }
         self.score_tick(&events, idle, now);
         let active = self.shield.active();
         let dropped = self.shield.ring.dropped;
         let was_online = self.sentinel.online();
         self.sentinel.enforce = self.shield.mode != Mode::Monitor;
         self.sentinel.local = [self.shield.denied, self.shield.quarantines, self.shield.shadow_hits];
-        for cmd in self.sentinel.tick(&mut self.net, now, active, dropped) {
+        let commands = if self.shield.link { self.sentinel.tick(&mut self.net, now, active, dropped) } else { Vec::new() };
+        for cmd in commands {
             self.apply(cmd, now);
             self.shell.dirty = true;
         }

@@ -231,6 +231,9 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // Anyone may ask whether a passcode is set; only Settings in front changes it.
         ("passcode", None) => return Ok(()),
         ("passcode", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },
+        // The Shield's link to the Mac (shield.rs `link_sys`): the same.
+        ("shield-link", None) => return Ok(()),
+        ("shield-link", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },
         _ => match RULES.iter().find(|r| r.0 == verb) {
             Some(r) => r.1,
             None => return Ok(()),

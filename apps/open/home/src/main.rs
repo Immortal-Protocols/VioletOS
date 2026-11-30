@@ -64,6 +64,7 @@ fn main() {
         let sh = violet::fields(&violet::sys("shield"));
         s.shield = ui::Shield {
             known: sh.contains_key("linked"),
+            on: sh.get("on").is_some_and(|v| v == "1"),
             linked: sh.get("linked").is_some_and(|v| v == "1"),
             warnings: sh.get("warnings").and_then(|v| v.parse().ok()).unwrap_or(0),
         };
@@ -223,7 +224,7 @@ mod preview {
         }
         ui::State {
             now: g.now(), apps: ui::apps(&listing), running: ["/apps/music".to_string()].into_iter().collect(), pressed: None, launch_error: None, notice: None, can_lock: true,
-            shield: ui::Shield { known: true, linked: true, warnings: 0 }, listening: true, sheet: None,
+            shield: ui::Shield { known: true, on: true, linked: true, warnings: 0 }, listening: true, sheet: None,
         }
     }
 

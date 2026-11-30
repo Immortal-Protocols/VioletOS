@@ -69,6 +69,33 @@ pub const FIRST_COMPANION_ID: u32 = 16;
 /// The Shield's own files (the saved mode). No app may write here.
 pub const STATE_PREFIX: &str = "/data/.shield";
 
+/// Whether the phone streams its Shield telemetry to the paired Mac (the
+/// Sentinel's link, the Agent's `0x31` records and the Mac's scoring).
+/// "on" or "off"; no file means off. Like the mode, apps cannot write it
+/// (it is under `STATE_PREFIX`); only the runtime does, for Settings.
+pub const LINK_FILE: &str = "/data/.shield-link";
+
+/// The Shield link a restart begins with: on only if Settings saved "on".
+pub fn link_at_boot(saved: Option<&[u8]>) -> bool {
+    saved.is_some_and(|d| d.trim_ascii() == b"on")
+}
+
+/// "shield-link [on|off]" in /dev/violet/sys (sysui.rs `may` lets only
+/// Settings in front change it). `save` writes the file and says whether
+/// Storage holds it. Turning it off is the caller's to carry out (close the
+/// Sentinel's link); this only decides and answers.
+pub fn link_sys(on: &mut bool, arg: Option<&str>, save: impl FnOnce(&[u8]) -> bool) -> String {
+    let want = match arg {
+        None => return String::from(if *on { "on\n" } else { "off\n" }),
+        Some("on") => true,
+        Some("off") => false,
+        Some(_) => return String::from("error usage: shield-link on|off\n"),
+    };
+    *on = want;
+    let saved = save(if want { b"on\n" } else { b"off\n" });
+    String::from(if saved { "ok saved\n" } else { "ok unsaved\n" })
+}
+
 /// Rate limits for an app that is not in front. Hand-picked, not measured on
 /// real traffic (docs/violet-shield-poc.md).
 pub const CONNECT_PER_MIN: u32 = 30;
@@ -636,6 +663,10 @@ pub struct ShieldPolicy {
     pub quarantines: u32,
     /// The saved mode has been read (the runtime does that on its first turn).
     pub loaded: bool,
+    /// The link to the paired Mac is on (`LINK_FILE`; off until Settings
+    /// turns it on). Off, the Sentinel neither connects nor queues records
+    /// and `shield-agent` answers "error off".
+    pub link: bool,
     /// The app last brought to the front by a non-core app, and when (`in_front`).
     pub pushed: (u32, u64),
 }
@@ -696,6 +727,7 @@ impl ShieldPolicy {
             shadow_hits: 0,
             quarantines: 0,
             loaded: false,
+            link: false,
             pushed: (0, 0),
         }
     }

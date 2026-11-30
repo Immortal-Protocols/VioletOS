@@ -1452,6 +1452,8 @@ impl Runtime {
                 }
                 _ => String::from("error\n"),
             },
+            // Off unless Settings turned the Mac link on (shield.rs `LINK_FILE`).
+            Some("shield-agent") if !self.shield.link => String::from("error off"),
             Some("shield-agent") =>
             {
                 match words.next() {
@@ -1464,11 +1466,14 @@ impl Runtime {
             // Violet Shield's own enforcement (guard.rs): "shield-local" reports the mode,
             // quarantined apps and counts; Settings sets "shield-mode" and "shield-release NAME".
             Some(verb @ ("shield-local" | "shield-mode" | "shield-release")) => self.shield_sys(i, verb, words.next()),
+            // Violet Shield's link to the paired Mac, on or off (Settings › Phone Link).
+            Some("shield-link") => self.shield_link_sys(words.next()),
             // Violet Shield: the companion link, live rules and frozen apps, for Home.
             Some("shield") => {
                 let frozen: Vec<&str> = self.apps.iter().flatten().filter(|a| a.frozen.is_some()).map(|a| a.name.as_str()).collect();
                 alloc::format!(
-                    "linked={} rules={} frozen={} warnings={}\n",
+                    "on={} linked={} rules={} frozen={} warnings={}\n",
+                    self.shield.link as u32,
                     self.sentinel.online() as u32,
                     self.shield.active(),
                     if frozen.is_empty() { String::from("-") } else { frozen.join(",") },

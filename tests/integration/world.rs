@@ -243,6 +243,8 @@ impl World {
             pipes: open::loopback::Budget::new(),
         };
         let mut w = World { rt, screen: Screen, touch: Touch::default(), image, installed: kept.installed, root: kept.root };
+        // guard.rs `shield_tick`'s first turn: the saved Mac link.
+        w.rt.shield.link = shield::link_at_boot(w.rt.fs.contents(shield::LINK_FILE));
         // Home starts once /data is open (mod.rs `poll_runtime`).
         if w.rt.fs.stat(open::HOME_APP).is_some() && trusted_ui::opened() {
             let home = w.rt.launch(open::HOME_APP, None).expect("Home starts");

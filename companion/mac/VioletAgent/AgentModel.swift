@@ -811,6 +811,9 @@ final class AgentModel: ObservableObject {
             if let arch = o["arch"] as? String, ["aarch32", "aarch64"].contains(arch) { phoneArch = arch }
             if let checks = o["python_arch"] as? Bool { phoneChecksPython = checks }
             if let m = o["speech_mulaw"] as? Bool { phoneMulaw = m }
+            // Violet Shield runs only while the phone's Settings has it on
+            // (an older phone that does not say is treated as off).
+            Shield.shared.setEnabled(o["shield"] as? Bool == true)
             if let py = o["python"] as? Bool {
                 phonePython = py
                 if py { pythonRestartPeer = nil }
@@ -830,6 +833,10 @@ final class AgentModel: ObservableObject {
             }
             if pythonAfterRestart { reply(true, "after-restart") }
             else { installPython(reply) }
+        case "shield":
+            let on = o["on"] as? Bool == true
+            log("Violet Shield \(on ? "on" : "off") on the phone")
+            Shield.shared.setEnabled(on)
         case "locomo_control":
             guard let app = locomoApp, let peer = phone?.key,
                   let action = o["control"] as? String, ["stop", "disarm"].contains(action) else { return }
