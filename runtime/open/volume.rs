@@ -162,6 +162,36 @@ fn log_card() {
         "storage: eMMC EXT_CSD rev {}, RPMB {} KiB (RPMB_SIZE_MULT {}), REL_WR_SEC_C {}, WR_REL_PARAM {:#04x}, PARTITION_SUPPORT {:#04x}, PARTITION_CONFIG {:#04x}, BOOT_SIZE_MULT {}, BOOT_WP {:#04x}, BOOT_WP_STATUS {:#04x}, PARTITION_SETTING_COMPLETED {}, USER_WP {:#04x}, PRE_EOL {}, life {}/{}",
         c[0], c[1] as u32 * 128, c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13]
     );
+    rate_line(c);
+}
+
+/// What the eMMC driver's multi-block runs moved since start and how fast
+/// (DISK_INFO's second 16 bytes), when it changed since the last line: the
+/// loop asks every stats period while the write-back is idle.
+pub fn log_rate() {
+    let mut port = Storage(0);
+    let a = port.call(&Req { op: DISK_INFO, ..Req::default() }, b"", &[]);
+    if a.status == 0 {
+        rate_line(port.data());
+    }
+}
+static mut LAST_RATE: [u32; 4] = [0; 4];
+fn rate_line(c: &[u8]) {
+    if c.len() < 32 {
+        return;
+    }
+    let w = |k: usize| u32::from_le_bytes([c[16 + 4 * k], c[17 + 4 * k], c[18 + 4 * k], c[19 + 4 * k]]);
+    let now = [w(0), w(1), w(2), w(3)];
+    let last = unsafe { &mut *core::ptr::addr_of_mut!(LAST_RATE) };
+    if now == *last || now == [0; 4] {
+        return;
+    }
+    *last = now;
+    let kib_s = |sectors: u32, ms: u32| sectors as u64 * 512 * 1000 / 1024 / ms.max(1) as u64;
+    log!(
+        "storage: eMMC runs read {} KiB in {} ms ({} KiB/s), wrote {} KiB in {} ms ({} KiB/s)",
+        now[0] / 2, now[1], kib_s(now[0], now[1]), now[2] / 2, now[3], kib_s(now[2], now[3])
+    );
 }
 
 fn wipe(b: &mut [u8]) {

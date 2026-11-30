@@ -389,4 +389,4 @@ pub fn update(step: u32, path: &str, w: &[u32]) -> Result<(Message, u32), i32> {
 #[path = "volume.rs"]
 mod volume;
 #[cfg(target_os = "none")]
-pub use volume::{unlock, AppWindow};
+pub use volume::{log_rate, unlock, AppWindow};

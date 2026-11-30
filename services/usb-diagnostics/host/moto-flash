@@ -141,6 +141,9 @@ MARKER_OFFSET = 16 * 1024 * 1024  # platform/sel4/loader/build.py
 STORAGE_BYTES = 1024 * 1024
 APPS_OFFSET = 20 * 1024 * 1024  # targets/moto-g-pure/storage_volume.rs
 BOOT_B_BYTES = 32 * 1024 * 1024  # targets/moto-g-pure/storage_volume.rs
+# The smallest userdata --take-userdata accepts: its 8-sector header, then a
+# GiB for the installed apps and a GiB for /data (services/storage/extent.rs).
+USERDATA_MINIMUM = 8 * 512 + 2 * 2**30
 
 
 def keep_storage(image):
@@ -264,6 +267,22 @@ def main():
     to_fastboot(args.fallback_reboots)
     if args.fastboot_only:
         return
+    if args.take_userdata:
+        # VioletOS keeps a gibibyte of userdata for the installed apps and one
+        # for /data after its 4 KiB header (services/storage/extent.rs
+        # APPS_SECTORS, DATA_SECTORS): refuse a partition smaller than that
+        # before anything is written.
+        size = getvar("partition-size:userdata")
+        try:
+            size = int(size, 16) if size else None
+        except ValueError:
+            size = None
+        if size is None:
+            raise SystemExit("fastboot does not report partition-size:userdata; nothing was written")
+        if size < USERDATA_MINIMUM:
+            raise SystemExit(f"userdata is {size / 2**30:.2f} GiB; VioletOS needs at least 2 GiB "
+                             f"({USERDATA_MINIMUM} bytes). Nothing was written.")
+        log(f"userdata is {size / 2**30:.1f} GiB; VioletOS takes the first 2 GiB")
     if sparse is not None:
         log(f"Flashing {args.image} to boot_b, keeping the saved data")
         fastboot("flash", "boot_b", str(sparse))

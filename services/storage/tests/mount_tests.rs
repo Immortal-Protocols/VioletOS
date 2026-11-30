@@ -535,3 +535,25 @@ fn a_volume_under_a_lost_root_key_is_made_again_from_any_cut() {
         assert_eq!(record(&d), Some((PART, true)), "cut at {cut}");
     }
 }
+
+#[test]
+fn a_large_file_reaches_the_driver_in_multi_block_runs_and_reads_back() {
+    let dev = TestDisk::from_image(vec![0; QEMU * 512]);
+    let (mut b, why) = Boot::new(&dev, None);
+    assert_eq!(why, "");
+    let n = (DATA_MAX / 4096) * 4096;
+    let body: Vec<u8> = (0..n).map(|i| (i * 7 + i / 4096) as u8).collect();
+    b.d.runs.clear();
+    b.put("big", &body);
+    // Whole blocks on consecutive device blocks go down together (violetfs
+    // `Run`, crypt DATA_BATCH): up to 64 sectors a run, not 8 or 1.
+    let longest = *b.d.runs.iter().max().unwrap();
+    assert!(longest > 8 && longest <= 64, "runs {:?}", b.d.runs);
+    assert_eq!(b.read("big"), Ok(body.clone()));
+    // DISK_INFO: the card's 16 bytes and the driver's rate (zeros off the handset).
+    let info = b.call(DISK_INFO, 0, "", b"").unwrap();
+    assert_eq!(info, vec![0; 32]);
+    drop(b);
+    let (mut b, why) = Boot::new(&dev, None);
+    assert_eq!((why.as_str(), b.read("big")), ("", Ok(body)));
+}

@@ -32,17 +32,23 @@ pub use sha::same;
 #[allow(unused_imports)]
 pub use sha::wipe;
 
-/// Sectors encrypted per call to the device below.
-const BATCH: usize = 8;
+/// Bytes encrypted per call to the device below: 4 KiB for an extent
+/// (whose device lives on Storage's stack for one request), 16 KiB for
+/// the volume (a static), so a run of VioletFS blocks reaches the disk as
+/// one multi-block command. The volume's buffer is inside Storage's MOUNT
+/// static, which is initialised data in the package: 32 KiB put the AArch64
+/// handset's catalog over its 1.4375 MiB (package_format.HANDSET_LIMIT).
+const BATCH: usize = 8 * SECTOR;
+pub const DATA_BATCH: usize = 32 * SECTOR;
 
 /// The device above sees plaintext sectors `0..sectors()`; the device below
 /// holds their ciphertext from sector `base` on. A sector's number above is
 /// its XTS tweak, so moving ciphertext to another sector decrypts to noise.
-pub struct CryptDev<B: BlockDev> {
+pub struct CryptDev<B: BlockDev, const BUF: usize = BATCH> {
     dev: B,
     xts: xts::Xts,
     base: u64,
-    buf: [u8; BATCH * SECTOR],
+    buf: [u8; BUF],
     /// The volume's integrity key (`open` only; an extent has none).
     auth: Option<Secret<32>>,
 }
@@ -52,7 +58,7 @@ pub struct CryptDev<B: BlockDev> {
 pub const ANCHOR_SECTOR: u64 = 2;
 
 /// The name the volume code uses for the device.
-pub type Dev<B> = CryptDev<B>;
+pub type Dev<B> = CryptDev<B, DATA_BATCH>;
 
 /// The encrypted volume that holds the key block: everything after the
 /// header (the first `HEADER_SECTORS` of `dev`), under the volume's `DATA`
@@ -62,7 +68,7 @@ pub type Dev<B> = CryptDev<B>;
 /// integrity key) and lends VioletFS the two sectors of its integrity
 /// record (`side_read`, `side_write`), so /data's metadata is checked
 /// (violetfs `Seal`, anchor.rs).
-pub fn open<B: BlockDev>(dev: B, volume_key: &[u8; 32]) -> CryptDev<B> {
+pub fn open<B: BlockDev>(dev: B, volume_key: &[u8; 32]) -> Dev<B> {
     let mut d = CryptDev::new(dev, volume_key, DATA, HEADER_SECTORS);
     d.auth = Some(keys::mac_key(volume_key));
     d
@@ -80,9 +86,9 @@ pub fn open_extent<B: BlockDev>(dev: B, volume_key: &[u8; 32], purpose: u8) -> O
 /// The purposes an extent may have. A new region gets a new number here.
 pub const EXTENTS: [u8; 1] = [APPS];
 
-impl<B: BlockDev> CryptDev<B> {
+impl<B: BlockDev, const BUF: usize> CryptDev<B, BUF> {
     fn new(dev: B, key: &[u8; 32], purpose: u8, base: u64) -> Self {
-        CryptDev { dev, xts: xts::Xts::new(keys::cipher_key(key, purpose).expose()), base, buf: [0; BATCH * SECTOR], auth: None }
+        CryptDev { dev, xts: xts::Xts::new(keys::cipher_key(key, purpose).expose()), base, buf: [0; BUF], auth: None }
     }
     /// The device below, for the key block (`params`, `set_pin`).
     pub fn inner(&mut self) -> &mut B {
@@ -98,7 +104,7 @@ impl<B: BlockDev> CryptDev<B> {
     }
 }
 
-impl<B: BlockDev> BlockDev for CryptDev<B> {
+impl<B: BlockDev, const BUF: usize> BlockDev for CryptDev<B, BUF> {
     fn sectors(&self) -> u64 {
         self.dev.sectors().saturating_sub(self.base)
     }
@@ -117,7 +123,7 @@ impl<B: BlockDev> BlockDev for CryptDev<B> {
     fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), ()> {
         let below = self.span(lba, buf.len())?;
         let mut done = 0u64;
-        for chunk in buf.chunks(BATCH * SECTOR) {
+        for chunk in buf.chunks(BUF) {
             let out = &mut self.buf[..chunk.len()];
             out.copy_from_slice(chunk);
             for (i, sector) in out.chunks_exact_mut(SECTOR).enumerate() {

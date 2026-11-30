@@ -94,7 +94,14 @@ enum { SENTINEL_ROOT_KEY = 0x09320000 };
 // with an Open Runtime and no process manager is refused (parse).
 enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
        PM_SLOT_CNODE = 3, PM_SLOT_PD = 4, PM_SLOT_ASID = 5, PM_SLOT_KERNEL = 6, PM_SLOT_AUTHORITY = 7,
-       PM_SLOT_FAULT_EP = 8, PM_SLOT_RT_CNODE = 9, PM_SLOT_RT_PD = 10, PM_SLOT_FILES_PD = 11, PM_SLOT_POOL = 16,
+       PM_SLOT_FAULT_EP = 8, PM_SLOT_RT_CNODE = 9, PM_SLOT_RT_PD = 10, PM_SLOT_FILES_PD = 11,
+       // The pool's untypeds, one slot each (procmgr sys.rs SLOT_POOL): the
+       // 64-bit handset's 21 (moto_pool.h) from 32, clear of its reply slot 31.
+#if defined(VIOLET_MOTO) && VM_AARCH64
+       PM_SLOT_POOL = 32,
+#else
+       PM_SLOT_POOL = 16,
+#endif
        PM_WINDOW = 0x09300000, PM_STATUS = 0x09310000, OPEN_PM_WINDOW = 0x09180000,
        OPEN_PM_STATUS = 0x09170000, PM_WINDOW_PAGES = 16,
        // The Open Runtime's own kernel objects: its endpoints, Reply objects
@@ -169,12 +176,16 @@ static seL4_CPtr display_note;
 // the pool and one more for each page an app has mapped
 // (runtime/open/pages.rs POOL_CNODE_BITS, which must agree): 2^18 for the
 // emulator's 384 MiB pool (a 4 MiB table, 8 MiB on AArch64, whose slots are
-// 32 bytes), 2^17 for the handset's 256 MiB (2 MiB). OPEN_BITS, the Open
-// Runtime's own: 2^14 (pages.rs RUNTIME_CNODE_BITS), no pool page in it.
+// 32 bytes), 2^17 for the 32-bit handset's 256 MiB (2 MiB), 2^20 for the
+// 64-bit handset's 2 GiB (32 MiB, from the kernel's RAM at 0x80000000,
+// platform/sel4/board/moto_pool.h). OPEN_BITS, the Open Runtime's own: 2^14
+// (pages.rs RUNTIME_CNODE_BITS), no pool page in it.
 #ifdef VIOLET_QEMU
 enum { PROCMGR_BITS = 18 };
-#else
+#elif !VM_AARCH64
 enum { PROCMGR_BITS = 17 };
+#else
+enum { PROCMGR_BITS = 20 };
 #endif
 enum { OPEN_BITS = 14 };
 enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 16,
@@ -191,7 +202,14 @@ enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 1
 // objects: 8 MiB holds the Open Runtime's twelve app slices (runtime/open/mod.rs
 // MAX_APPS) on both boards. The Open Runtime carves as many as it is given, so
 // a phone without a spare 8 MiB untyped gets 4 MiB and seven apps instead.
+// The 64-bit handset: 64 MiB, twelve 4 MiB slices (an app's page tables for
+// up to about 2 GiB, system/procmgr/process.rs APP_KERNEL_BITS) after the
+// process manager's own tables for the 2 GiB pool (about 4 MiB).
+#if defined(VIOLET_MOTO) && VM_AARCH64
+enum { OPEN_KERNEL_BITS = 26 };
+#else
 enum { OPEN_KERNEL_BITS = 23 };
+#endif
 // The supervisor's own Reply object (MCS), for answering on `life`.
 static seL4_CPtr root_reply;
 #ifdef CONFIG_KERNEL_MCS
@@ -486,11 +504,13 @@ static void private_page(struct process *p, unsigned va,
 // Storage uses nested 512-byte sector buffers. Keep its stack separate from
 // the package image, with an unmapped guard page below it. 48 KiB: the
 // first mount of /data (format, the metadata tag's pass and the integrity
-// record, violetfs/seal.rs) went past 32 KiB on AArch64. Radio's stack is
+// record, violetfs/seal.rs) went past 32 KiB on AArch64. 128 KiB since the
+// eMMC's multi-block runs: their batches put Storage about 2 KiB past 48 KiB
+// on the phone (a VM fault at 0x023f37b0, November 29, 2026). Radio's stack is
 // separate too, and so is every other own_stack service's (two pages at
 // SERVICE_STACK_TOP, clear of the private RAM at 0x02800000), so their
 // packages may use the whole SERVICE_WINDOW.
-enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 12 };
+enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 32 };
 enum { RADIO_STACK_TOP = 0x02600000, RADIO_STACK_PAGES = 8 };
 enum { SERVICE_STACK_TOP = 0x02a00000 };
 static unsigned stack_top(unsigned id) {
@@ -510,7 +530,16 @@ static void prepare_process(unsigned id) {
   t->pd = create(ram, VM_VSPACE_OBJECT);
   check(seL4_ARM_ASIDPool_Assign(seL4_CapInitThreadASIDPool, t->pd));
   t->cap_bits = id == OPEN_RT ? OPEN_BITS : id == PROCMGR ? PROCMGR_BITS : CAP_BITS;
-  t->caps = id == OPEN_RT || id == PROCMGR ? spare_ram(seL4_CapTableObject, t->cap_bits) : 0;
+  t->caps = 0;
+#if defined(VIOLET_MOTO) && VM_AARCH64
+  // The 64-bit handset's process manager: its 32 MiB CSpace from the shared
+  // 128 MiB untyped at 0x80000000, so the 64 MiB spare one stays whole for
+  // the apps' kernel memory (the kernel's own boot objects take the top of
+  // 0x8c000000-0x8e000000, leaving no spare 32 MiB one).
+  if (id == PROCMGR && !seL4_Untyped_Retype(ram, seL4_CapTableObject, t->cap_bits, seL4_CapInitThreadCNode, 0, 0, next_slot, 1))
+    t->caps = next_slot++;
+#endif
+  if (!t->caps && (id == OPEN_RT || id == PROCMGR)) t->caps = spare_ram(seL4_CapTableObject, t->cap_bits);
   if (!t->caps) {
     // Without room for its table the Open Runtime starts with a minimal one and reports it.
     t->cap_bits = CAP_BITS;
@@ -848,8 +877,35 @@ static void boot_stage(unsigned stage) {
   __sync_synchronize();
 }
 #endif
+#if defined(VIOLET_MOTO) && VM_AARCH64
+#include "../../platform/sel4/board/moto_pool.h"
+// The 64-bit handset's pool pieces (moto_pool.h), made each build: device
+// untypeds come from the kernel's in ascending address order, so the ones
+// below the framebuffer and in 0xa0000000-0xc0000000 are made first
+// (build_group), 0xc8000000 and 0xd0000000 after the surfaces (open_runtime)
+// and those above Camera's frames last (after camera_frames). Only a piece
+// the loader found free of reservations (its "POOL" mask) is given to the
+// process manager; the others' slots stay empty. The mask is in the handoff
+// page, which the supervisor maps only after build_group (HANDOFF_VA), so
+// build_group's pieces are made unconditionally and checked when given.
+static seL4_CPtr moto_pool_cap[MOTO_POOL_PIECES];
+static unsigned moto_pool_free(void) {
+  volatile unsigned *handoff = (volatile unsigned *)0x09f00000;
+  return handoff[0xfffb0 / 4] == 0x4c4f4f50u ? handoff[0xfffb4 / 4] : 0;
+}
+static void moto_pool_make(seL4_Word lo, seL4_Word hi, unsigned free) {
+  for (unsigned i = 0; i < MOTO_POOL_PIECES; i++)
+    if (moto_pool[i].pa >= lo && moto_pool[i].pa < hi && (free >> i & 1))
+      moto_pool_cap[i] = device_untyped(moto_pool[i].pa, moto_pool[i].bits);
+}
+#endif
 static void build_group(void) {
   reset_allocator();
+#if defined(VIOLET_MOTO) && VM_AARCH64
+  memset(moto_pool_cap, 0, sizeof moto_pool_cap);
+  moto_pool_make(0x44000000, 0x79450000, ~0u);
+  moto_pool_make(0xa0000000, 0xc0000000, ~0u);
+#endif
 #ifdef VIOLET_MOTO
   device(0, 0x79450000, 0x07900000, 16);
   // On AArch64 the 64 KiB are WINDOW_COUNT pages from WINDOW_FIRST.
@@ -1148,6 +1204,19 @@ static void share_with_open(seL4_CPtr frame, unsigned va) {
 // other processes share, so its app objects never crowd them out; with
 // `shared`, the shared untyped last.
 static seL4_CPtr spare_ram_in(unsigned type, unsigned bits, bool shared) {
+#if defined(VIOLET_MOTO) && VM_AARCH64
+  // The 64-bit handset: the smallest spare untyped first, so the process
+  // manager's 32 MiB CSpace takes the 32 MiB one at 0x8c000000 and leaves
+  // the 64 MiB one whole for the apps' kernel memory (OPEN_KERNEL_BITS).
+  for (unsigned size = bits; size <= seL4_MaxUntypedBits; size++)
+    for (unsigned i = 0; i < boot->untyped.end - boot->untyped.start; i++) {
+      seL4_CPtr u = boot->untyped.start + i;
+      if (boot->untypedList[i].isDevice || u == ram || boot->untypedList[i].sizeBits != size) continue;
+      if (next_slot >= boot->empty.end) stop();
+      if (!seL4_Untyped_Retype(u, type, bits, seL4_CapInitThreadCNode, 0, 0, next_slot, 1))
+        return next_slot++;
+    }
+#else
   for (unsigned i = 0; i < boot->untyped.end - boot->untyped.start; i++) {
     seL4_CPtr u = boot->untyped.start + i;
     if (boot->untypedList[i].isDevice || u == ram || boot->untypedList[i].sizeBits < bits) continue;
@@ -1155,6 +1224,7 @@ static seL4_CPtr spare_ram_in(unsigned type, unsigned bits, bool shared) {
     if (!seL4_Untyped_Retype(u, type, bits, seL4_CapInitThreadCNode, 0, 0, next_slot, 1))
       return next_slot++;
   }
+#endif
   // Last, the shared untyped, but never at the cost of booting: 0 means none.
   if (shared && !seL4_Untyped_Retype(ram, type, bits, seL4_CapInitThreadCNode, 0, 0, next_slot, 1))
     return next_slot++;
@@ -1488,6 +1558,10 @@ static void open_runtime(void) {
     else if (i >= 16 && i < 40) ((volatile unsigned *)0x09202000)[88 + i] = note; // blocks 2-4: up, step, exception
     ((volatile unsigned *)0x09202000)[128 + i] = note;
   }
+  // The live reservations the loader saw (boot/loader/loader.c
+  // reserved_handoff, 128 words at 0x43fff800): words 256-383, request 0x5d.
+  for (unsigned i = 0; i < 128; i++)
+    ((volatile unsigned *)0x09202000)[256 + i] = VM_AARCH64 ? ((volatile unsigned *)0x09f00000)[0xff800 / 4 + i] : 0;
 #endif
   if (((volatile unsigned *)0x09f00000)[0xfffec / 4] == 0x4e45504f) {
     open_setup[0] = 4;
@@ -1497,7 +1571,16 @@ static void open_runtime(void) {
     open_surface(0xc6000000, 0);
     open_surface(0xc6800000, 1);
     open_setup[0] = 5;
+#if VM_AARCH64
+    // The 2 GiB pool (moto_pool.h): the pieces in the open apps' window now,
+    // after the surfaces; those above Camera's frames in open_pool_high.
+    unsigned pool_free = moto_pool_free();
+    moto_pool_make(0xc7000000, 0xe0000000, pool_free);
+    for (unsigned i = 0; i < MOTO_POOL_PIECES; i++)
+      if (moto_pool_cap[i] && (pool_free >> i & 1)) give_pm(PM_SLOT_POOL + i, moto_pool_cap[i]);
+#else
     give_pm(PM_SLOT_POOL, device_untyped(0xd0000000, 28));
+#endif
     open_setup[0] = 6;
   }
   // Open apps' sockets ("NET2", runtime/open/net.rs): a control page, 32 slot
@@ -2280,6 +2363,16 @@ static void wire(void) {
   timekeeper_start();
   open_runtime();
   camera_frames();
+#if defined(VIOLET_MOTO) && VM_AARCH64
+  // The pool's pieces above Camera's frames (0xe0800000-0xff800000), only
+  // with the rest of the pool (the open apps' window was free).
+  if (procs[PROCMGR].task.pd && moto_pool_cap[MOTO_POOL_PIECES - 1]) {
+    unsigned pool_free = moto_pool_free();
+    moto_pool_make(0xe0400000, 0xffffffff, pool_free);
+    for (unsigned i = 0; i < MOTO_POOL_PIECES; i++)
+      if (moto_pool_cap[i] && moto_pool[i].pa >= 0xe0400000) give_pm(PM_SLOT_POOL + i, moto_pool_cap[i]);
+  }
+#endif
   unsigned first = 0;
   // Scanout is Display's alone (system/compositor/README.md), mapped cached:
   // it copies the clients' rows there and cleans them to memory itself.

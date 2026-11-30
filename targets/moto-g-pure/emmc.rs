@@ -1,14 +1,23 @@
 //! MT6765 MSDC0. Reuse the bootloader's selected, tuned, sector-addressed eMMC
-//! and execute one 512-byte programmed-I/O transfer at a time. No DMA or erase.
+//! and move data by programmed I/O: one sector at a time for the driver's
+//! own records (GPT, markers, the slot record), and runs of sectors for the
+//! data volume and the installed apps (`*_run`): SET_BLOCK_COUNT (CMD23,
+//! the eMMC's pre-defined transfer, so no CMD12 is needed when it ends),
+//! then one READ_MULTIPLE_BLOCK (CMD18) or WRITE_MULTIPLE_BLOCK (CMD25) of
+//! up to `RUN` sectors, the FIFO filled and drained as far as it has room.
+//! A run that fails is stopped (CMD12), and done again sector by sector
+//! once before the disk is retired. `rate` counts what the runs moved and
+//! how long they took, for the Open Runtime's log (DISK_INFO).
 //!
-//! Not done here, and what it costs the data volume (services/storage/
-//! volume.rs): no multi-block transfers (CMD18/CMD25) and no DMA, so about
-//! 100 KiB a second; no TRIM (`BlockDev::discard` is not passed on, so the
-//! card's wear levelling is not told which blocks are free); no reliable
-//! write and no health report (EXT_CSD life-time estimates); any error
-//! retires the disk until the restart. Each of these needs the handset to
-//! get right: a wrong erase range or transfer length destroys data that is
-//! not VioletOS's, and none can be tried in QEMU, which has no MSDC.
+//! Not done here: DMA (Storage is given no physical address for a buffer of
+//! its own, so the controller cannot be pointed at one); no TRIM
+//! (`BlockDev::discard` is not passed on, so the card's wear levelling is
+//! not told which blocks are free); no reliable write and no health report
+//! (EXT_CSD life-time estimates are only logged); any error that the
+//! sector-by-sector retry does not get past retires the disk until the
+//! restart. Each of these needs the handset to get right: a wrong erase
+//! range or transfer length destroys data that is not VioletOS's, and none
+//! can be tried in QEMU, which has no MSDC.
 use crate::journal::Sector;
 #[path = "storage_volume.rs"]
 mod volume;
@@ -78,6 +87,50 @@ fn ready() -> Result<(), ()> {
         }
     }
 }
+/// Where a transfer's bytes come from or go to.
+enum Data<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+/// Move `data` (a whole number of sectors) through the FIFO once the data
+/// command has been sent: as many words as the FIFO holds (reads) or has
+/// room for (writes), until all are moved and the controller says the
+/// transfer is complete.
+fn pio(data: &mut Data, timeout_ms: u32) -> Result<(), ()> {
+    let total = match data {
+        Data::Read(b) => b.len(),
+        Data::Write(b) => b.len(),
+    };
+    let mut pos = 0;
+    let start = unsafe { ticks() };
+    loop {
+        let irq = reg(IRQ);
+        if irq & ERRORS != 0 || unsafe { ticks().wrapping_sub(start) > timeout_ms * ticks_per_ms } {
+            return Err(());
+        }
+        let fifo = reg(FIFO);
+        match data {
+            Data::Write(b) => {
+                // MSDC_FIFOCS: TX count in bits 23:16 of a 128-byte FIFO.
+                let room = 128usize.saturating_sub(((fifo >> 16) & 255) as usize) / 4;
+                for _ in 0..room.min((total - pos) / 4) {
+                    set(0x18, u32::from_le_bytes(b[pos..pos + 4].try_into().unwrap()));
+                    pos += 4;
+                }
+            }
+            Data::Read(b) => {
+                // RX count in bits 7:0.
+                for _ in 0..((fifo & 255) as usize / 4).min((total - pos) / 4) {
+                    b[pos..pos + 4].copy_from_slice(&reg(0x1c).to_le_bytes());
+                    pos += 4;
+                }
+            }
+        }
+        if pos == total && irq & COMPLETE != 0 {
+            return Ok(());
+        }
+    }
+}
 fn transfer(op: u32, addr: u32, sector: &mut Sector) -> Result<(), ()> {
     ready()?;
     set(FIFO, 1 << 31);
@@ -89,41 +142,130 @@ fn transfer(op: u32, addr: u32, sector: &mut Sector) -> Result<(), ()> {
         addr,
         (512 << 16) | (1 << 11) | (1 << 7) | ((write as u32) << 13),
     )?;
-    // Drain/refill bursts so the FIFO can assert backpressure while the CPU runs.
-    let mut pos = 0;
-    let start = unsafe { ticks() };
-    loop {
-        let irq = reg(IRQ);
-        if irq & ERRORS != 0 || unsafe { ticks().wrapping_sub(start) > 500 * ticks_per_ms } {
-            return Err(());
-        }
-        let fifo = reg(FIFO);
-        let words = if write {
-            if fifo & 0xff0000 == 0 {
-                32
-            } else {
-                0
-            }
-        } else {
-            (fifo & 255) as usize / 4
-        };
-        for _ in 0..words.min((512 - pos) / 4) {
-            if write {
-                set(
-                    0x18,
-                    u32::from_le_bytes(sector[pos..pos + 4].try_into().unwrap()),
-                );
-            } else {
-                sector[pos..pos + 4].copy_from_slice(&reg(0x1c).to_le_bytes());
-            }
-            pos += 4;
-        }
-        if pos == 512 && irq & COMPLETE != 0 {
-            break;
-        }
+    if write {
+        pio(&mut Data::Write(sector), 500)?;
+        ready()?;
+    } else {
+        pio(&mut Data::Read(sector), 500)?;
     }
+    Ok(())
+}
+/// Sectors in one multi-block command (64 KiB).
+const RUN: usize = 128;
+/// One multi-block command over `data` (2..=RUN sectors) at `lba`:
+/// SET_BLOCK_COUNT, then CMD18 or CMD25 with the controller's block count
+/// set to match. The card leaves the data state by itself after the last
+/// block (pre-defined transfer), so nothing stops a run that went well.
+fn multi(lba: u32, data: &mut Data) -> Result<(), ()> {
+    let (write, n) = match data {
+        Data::Read(b) => (false, b.len() / 512),
+        Data::Write(b) => (true, b.len() / 512),
+    };
+    ready()?;
+    // CMD23, R1: bits 15:0 the block count, bit 31 (reliable write) clear.
+    command(23, n as u32, 1 << 7)?;
+    set(FIFO, 1 << 31);
+    wait(100, || reg(FIFO) & (1 << 31) == 0)?;
+    set(0x50, n as u32);
+    // SDC_CMD: DTYPE 2 (multiple blocks) in bits 12:11, RW in bit 13.
+    command(
+        if write { 25 } else { 18 },
+        lba,
+        (512 << 16) | (2 << 11) | (1 << 7) | ((write as u32) << 13),
+    )?;
+    pio(data, 500 + n as u32 * 4)?;
     if write {
         ready()?;
+    }
+    Ok(())
+}
+/// After a run failed: STOP_TRANSMISSION (CMD12, R1b, the STOP bit of
+/// SDC_CMD), the FIFO cleared, the card back in the transfer state. The
+/// answers are not checked: the retry that follows checks the card.
+fn stop() {
+    let _ = command(12, 0, (7 << 7) | (1 << 14));
+    set(FIFO, 1 << 31);
+    let _ = wait(100, || reg(FIFO) & (1 << 31) == 0);
+    set(IRQ, READY | COMPLETE | ERRORS);
+    let _ = ready();
+}
+/// What the runs moved since start, and in how long (ms), for the log.
+#[derive(Clone, Copy, Default)]
+pub struct Rate {
+    pub read_sectors: u32,
+    pub read_ms: u32,
+    pub write_sectors: u32,
+    pub write_ms: u32,
+}
+static mut RATE: Rate = Rate { read_sectors: 0, read_ms: 0, write_sectors: 0, write_ms: 0 };
+static mut RATE_TICKS: [u64; 2] = [0; 2];
+/// Sectors `lba..` of `data`, in runs of at most RUN sectors, each a
+/// multi-block command (a single sector the plain one). A run that fails is
+/// stopped and done again sector by sector, once; an error there is the
+/// disk's error.
+fn run(lba: u32, mut data: Data) -> Result<(), ()> {
+    let write = matches!(data, Data::Write(_));
+    let start = unsafe { ticks() };
+    let mut done = 0usize;
+    let total = match &data {
+        Data::Read(b) => b.len(),
+        Data::Write(b) => b.len(),
+    };
+    if total % 512 != 0 {
+        return Err(());
+    }
+    while done < total {
+        let len = (total - done).min(RUN * 512);
+        let at = lba + (done / 512) as u32;
+        let mut piece = match &mut data {
+            Data::Read(b) => Data::Read(&mut b[done..done + len]),
+            Data::Write(b) => Data::Write(&b[done..done + len]),
+        };
+        let ok = if len == 512 {
+            one(at, &mut piece)
+        } else if multi(at, &mut piece).is_ok() {
+            Ok(())
+        } else {
+            stop();
+            (0..len / 512).try_for_each(|k| {
+                let mut s = match &mut piece {
+                    Data::Read(b) => Data::Read(&mut b[k * 512..k * 512 + 512]),
+                    Data::Write(b) => Data::Write(&b[k * 512..k * 512 + 512]),
+                };
+                one(at + k as u32, &mut s)
+            })
+        };
+        ok?;
+        done += len;
+    }
+    unsafe {
+        let r = &mut *core::ptr::addr_of_mut!(RATE);
+        let t = &mut *core::ptr::addr_of_mut!(RATE_TICKS);
+        let k = write as usize;
+        t[k] += ticks().wrapping_sub(start) as u64;
+        let ms = (t[k] / ticks_per_ms.max(1) as u64) as u32;
+        if write {
+            r.write_sectors = r.write_sectors.wrapping_add((total / 512) as u32);
+            r.write_ms = ms;
+        } else {
+            r.read_sectors = r.read_sectors.wrapping_add((total / 512) as u32);
+            r.read_ms = ms;
+        }
+    }
+    Ok(())
+}
+/// One sector with the single-block commands.
+fn one(lba: u32, data: &mut Data) -> Result<(), ()> {
+    let mut s = [0u8; 512];
+    match data {
+        Data::Read(b) => {
+            transfer(17, lba, &mut s)?;
+            b.copy_from_slice(&s);
+        }
+        Data::Write(b) => {
+            s.copy_from_slice(b);
+            transfer(24, lba, &mut s)?;
+        }
     }
     Ok(())
 }
@@ -261,11 +403,18 @@ impl Disk {
         let Ok(state) = read_card(17, first + 1) else { return b"USERDATA READ" };
         if &state[..volume::MOVED_TAG.len()] != volume::MOVED_TAG {
             // Copy the old extent whole (a partial copy is simply redone next boot).
-            for i in 0..volume::APP_SECTORS as u32 {
-                let Ok(mut s) = read_card(17, volume::APPS + i) else { return b"APPS MOVE READ" };
-                if transfer(24, start + i, &mut s).is_err() {
+            let mut buf = [0u8; 8 * 512];
+            let mut i = 0usize;
+            while i < volume::APP_SECTORS {
+                let n = (volume::APP_SECTORS - i).min(8);
+                let b = &mut buf[..n * 512];
+                if run(volume::APPS + i as u32, Data::Read(b)).is_err() {
+                    return b"APPS MOVE READ";
+                }
+                if run(start + i as u32, Data::Write(b)).is_err() {
                     return b"APPS MOVE WRITE";
                 }
+                i += n;
             }
             if self.flush().is_err() {
                 return b"APPS MOVE FLUSH";
@@ -320,6 +469,41 @@ impl Disk {
         let lba = self.data_lba(i)?;
         self.finish(transfer(24, lba, s))
     }
+    /// The first sector of `n` at `i` of the data extent, if all of them
+    /// lie in it (the extent is contiguous on the card either way).
+    fn data_span(&self, i: usize, n: usize) -> Result<u32, ()> {
+        let end = i.checked_add(n).ok_or(())?;
+        if n == 0 || end > self.data.count as usize {
+            return Err(());
+        }
+        let last = self.data_lba(end - 1)?;
+        let first = self.data_lba(i)?;
+        if last - first != n as u32 - 1 {
+            return Err(());
+        }
+        Ok(first)
+    }
+    /// `buf.len() / 512` sectors of the data extent from `i`, in multi-block runs.
+    #[allow(dead_code)]
+    pub fn data_read_run(&mut self, i: usize, buf: &mut [u8]) -> Result<(), ()> {
+        let lba = self.data_span(i, buf.len() / 512)?;
+        self.finish(run(lba, Data::Read(buf)))
+    }
+    #[allow(dead_code)]
+    pub fn data_write_run(&mut self, i: usize, buf: &[u8]) -> Result<(), ()> {
+        let lba = self.data_span(i, buf.len() / 512)?;
+        self.finish(run(lba, Data::Write(buf)))
+    }
+    /// What the runs moved and how long they took (`Rate`), as DISK_INFO's
+    /// second 16 bytes: read sectors, read ms, written sectors, write ms.
+    pub fn rate(&self) -> [u8; 16] {
+        let r = unsafe { *core::ptr::addr_of!(RATE) };
+        let mut b = [0u8; 16];
+        for (k, v) in [r.read_sectors, r.read_ms, r.write_sectors, r.write_ms].into_iter().enumerate() {
+            b[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
     /// The installed apps' extent: the end of boot_b, or userdata once claimed.
     #[allow(dead_code)]
     pub fn app_sectors(&self) -> usize {
@@ -346,6 +530,24 @@ impl Disk {
         }
         let lba = self.app_lba(i)?;
         self.finish(transfer(24, lba, s))
+    }
+    fn app_span(&self, i: usize, n: usize) -> Result<u32, ()> {
+        let end = i.checked_add(n).ok_or(())?;
+        if self.retired || n == 0 || end > self.apps_count {
+            return Err(());
+        }
+        self.app_lba(i)
+    }
+    /// `buf.len() / 512` sectors of the installed apps' extent from `i`.
+    #[allow(dead_code)]
+    pub fn app_read_run(&mut self, i: usize, buf: &mut [u8]) -> Result<(), ()> {
+        let lba = self.app_span(i, buf.len() / 512)?;
+        self.finish(run(lba, Data::Read(buf)))
+    }
+    #[allow(dead_code)]
+    pub fn app_write_run(&mut self, i: usize, buf: &[u8]) -> Result<(), ()> {
+        let lba = self.app_span(i, buf.len() / 512)?;
+        self.finish(run(lba, Data::Write(buf)))
     }
 }
 

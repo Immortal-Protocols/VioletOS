@@ -52,8 +52,10 @@ use sys::{Object, PAGE, PAGE_OBJECT, POOL_BITS, POOL_PAGES};
 pub const HEAP_PAGES: usize = sys::HEAP_PAGES;
 /// The Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).
 const OPEN_RUNTIME: u32 = 9;
-/// 512 KiB of kernel objects per app (the slices the Open Runtime made before).
-const APP_KERNEL_BITS: u32 = 19;
+/// 512 KiB of kernel objects per app (the slices the Open Runtime made before);
+/// 4 MiB on the 64-bit handset, whose apps may map up to about 2 GiB (an
+/// app's page tables alone take 4 KiB per 2 MiB; supervisor.c OPEN_KERNEL_BITS).
+const APP_KERNEL_BITS: u32 = if cfg!(all(moto_board, target_arch = "aarch64")) { 22 } else { 19 };
 /// Its own boot heap, before the pool is cut: nothing is allocated until
 /// its pool heap is there, but a failed step may log or free a slot.
 static mut BOOT_HEAP: [u64; 128] = [0; 128];
@@ -84,10 +86,24 @@ fn cut(k: &mut Kernel) -> Result<Pool, i32> {
     let kept = sys::KEPT_PAGES;
     let files = HEAP_PAGES + sys::MANAGER_HEAP_PAGES..kept;
     let mut index = 0u32;
+    // Pieces the supervisor did not give (an empty slot: on the 64-bit
+    // handset, a piece a reservation touches on this unit, moto_pool.h).
+    // The first holds the heaps and the last the /apps image: both needed.
+    let mut absent = [(0u32, 0u32); 32];
+    let mut absent_n = 0;
     for (u, &bits) in POOL_BITS.iter().enumerate() {
-        for _ in 0..1u32 << (bits - sys::PAGE_BITS) {
+        let pages = 1u32 << (bits - sys::PAGE_BITS);
+        if u != 0 && u + 1 != POOL_BITS.len() && sys::retype(sys::SLOT_POOL + u as u32, PAGE_OBJECT, sys::PAGE_BITS, first + index).is_err() {
+            absent[absent_n] = (index, index + pages);
+            absent_n += 1;
+            index += pages;
+            continue;
+        }
+        for n in 0..pages {
             let cap = first + index;
-            sys::retype(sys::SLOT_POOL + u as u32, PAGE_OBJECT, sys::PAGE_BITS, cap)?;
+            if n != 0 || u == 0 || u + 1 == POOL_BITS.len() {
+                sys::retype(sys::SLOT_POOL + u as u32, PAGE_OBJECT, sys::PAGE_BITS, cap)?;
+            }
             let va = page_va(index) as u64;
             if (index as usize) < HEAP_PAGES {
                 sys::map_making_tables(k, views, cap, sys::SLOT_RT_PD, va)?;
@@ -102,7 +118,7 @@ fn cut(k: &mut Kernel) -> Result<Pool, i32> {
         }
     }
     unsafe { heap::HEAP.add(page_va(HEAP_PAGES as u32), sys::MANAGER_HEAP_PAGES * PAGE) };
-    Ok(Pool::from_cut(first, kept))
+    Ok(Pool::from_cut_without(first, kept, &absent[..absent_n]))
 }
 
 pub fn run() -> ! {
@@ -119,7 +135,7 @@ pub fn run() -> ! {
         let reply = match (m.op, server.as_mut()) {
             (BOOT, None) => match cut(&mut k) {
                 Ok(pool) => {
-                    // The apps' kernel memory, as many 512 KiB slices as it holds.
+                    // The apps' kernel memory, as many slices (APP_KERNEL_BITS) as it holds.
                     let mut slices = alloc::vec::Vec::new();
                     while slices.len() < SLOTS {
                         match k.object(sys::SLOT_KERNEL, Object::Untyped, APP_KERNEL_BITS) {

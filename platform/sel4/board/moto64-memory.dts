@@ -1,0 +1,14 @@
+// The AArch64 handset kernel's RAM (kernel/sel4/aarch64/config.cmake, after
+// moto-radio-memory.dts, whose three ranges it keeps): 224 MiB more at
+// 0x80000000-0x8e000000, between LK's reservations ending at 0x80000000 and
+// the modem's at 0x8e000000 (build/moto-debug `reservations`, November 29,
+// 2026). It holds the process manager's 2^20-slot CSpace for the 2 GiB pool
+// (platform/sel4/board/moto_pool.h) and the apps' kernel memory. The loader
+// refuses a boot in which a live reservation touches it (boot/loader/loader.c
+// conflicts). The 32-bit and QEMU kernels do not include this file.
+&{/memory} {
+    reg = <0x0 0x40000000 0x0 0x01000000
+           0x0 0x41300000 0x0 0x00d00000
+           0x0 0x42700000 0x0 0x01500000
+           0x0 0x80000000 0x0 0x0e000000>;
+};

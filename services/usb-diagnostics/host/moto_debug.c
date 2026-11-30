@@ -151,6 +151,27 @@ int main(void) {
           }
           printf("]");
         }
+        // The live memory reservations (request 0x5d, ten pages of fourteen
+        // words): "RSV1", the count, then base, size and a four-byte name each.
+        unsigned rsv[140] = {0}, rsv_n = 0;
+        for (unsigned page = 0; page < 10; page++) {
+          if (libusb_control_transfer(h, 0xc0, 0x5d, 0, page, raw, sizeof raw, 1000) != sizeof raw ||
+              memcmp(raw, "VRS", 3))
+            break;
+          for (unsigned i = 0; i < 14; i++) rsv[rsv_n++] = word(raw + 4 + 4 * i);
+        }
+        if (rsv_n >= 2 && rsv[0] == 0x31565352u) {
+          printf(",\"reservations\":{\"count\":%u,\"list\":[", rsv[1]);
+          for (unsigned r = 0; r < rsv[1] && r < 42 && 4 + 3 * r < rsv_n; r++) {
+            char name[5] = {0};
+            for (unsigned b = 0; b < 4; b++) {
+              char c = (char)(rsv[4 + 3 * r] >> (8 * b));
+              name[b] = c >= 32 && c < 127 && c != '"' && c != '\\' ? c : (c ? '?' : 0);
+            }
+            printf("%s[\"%08x\",\"%08x\",\"%s\"]", r ? "," : "", rsv[2 + 3 * r], rsv[3 + 3 * r], name);
+          }
+          printf("]}");
+        }
         unsigned char radio[52];
         count = libusb_control_transfer(h, 0xc0, 0x53, 0, 0, radio,
                                         sizeof radio, 1000);

@@ -236,6 +236,43 @@ impl Disk {
             return Err(());
         }
         self.write(self.data.first as usize + index, bytes)
+    }    /// `buf.len() / 512` sectors of the data extent from `index`, a sector at a time (virtio here).
+    #[allow(dead_code)]
+    pub fn data_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
+        if buf.len() % 512 != 0 { return Err(()); }
+        for (k, s) in buf.chunks_exact_mut(512).enumerate() {
+            s.copy_from_slice(&self.data_read(index + k)?);
+        }
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn data_write_run(&mut self, index: usize, buf: &[u8]) -> Result<(), ()> {
+        if buf.len() % 512 != 0 { return Err(()); }
+        for (k, s) in buf.chunks_exact(512).enumerate() {
+            self.data_write(index + k, &mut s.try_into().unwrap())?;
+        }
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn app_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
+        if buf.len() % 512 != 0 { return Err(()); }
+        for (k, s) in buf.chunks_exact_mut(512).enumerate() {
+            s.copy_from_slice(&self.app_read(index + k)?);
+        }
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn app_write_run(&mut self, index: usize, buf: &[u8]) -> Result<(), ()> {
+        if buf.len() % 512 != 0 { return Err(()); }
+        for (k, s) in buf.chunks_exact(512).enumerate() {
+            self.app_write(index + k, &mut s.try_into().unwrap())?;
+        }
+        Ok(())
+    }
+    /// What the eMMC driver's runs moved (emmc.rs `rate`); none here.
+    #[allow(dead_code)]
+    pub fn rate(&self) -> [u8; 16] {
+        [0; 16]
     }
 }
 /// Full-system updates (services/storage/slotwrite.rs, tools/ota_boot.py):

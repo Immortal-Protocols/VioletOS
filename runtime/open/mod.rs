@@ -1588,6 +1588,12 @@ impl Runtime {
                     self.stats.slowest_pass / 1000, threads, waiting, blocks, free / 1024
                 );
                 self.stats = Stats { since: now, ..Stats::default() };
+                // The eMMC's throughput so far, once the write-back is idle (the
+                // request would wait behind it).
+                #[cfg(target_os = "none")]
+                if !data::busy() {
+                    data::log_rate();
+                }
                 if self.frames.present.count > 0 && self.frames.bench.is_none() {
                     let report = self.frames.report(now);
                     log!("frames: {}", report.trim_end());

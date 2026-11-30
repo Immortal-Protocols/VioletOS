@@ -114,8 +114,10 @@ pub const APPS_NEWER: u64 = 3;
 pub const APPS_FIRST: u64 = 4;
 
 /// What the disk driver read of the card at start (emmc.rs `card_info`:
-/// EXT_CSD's RPMB and boot partition fields; zeros off the handset). The
-/// Open Runtime's, at any time. Reply data: 16 bytes.
+/// EXT_CSD's RPMB and boot partition fields; zeros off the handset), then
+/// what the driver's multi-block runs moved (emmc.rs `rate`: read sectors,
+/// read ms, written sectors, write ms, little-endian u32s; zeros off the
+/// handset). The Open Runtime's, at any time. Reply data: 32 bytes.
 pub const DISK_INFO: u32 = 24;
 
 /// /data is open and served (and a passcode given was right).

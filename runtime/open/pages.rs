@@ -15,13 +15,24 @@ pub const PAGE_OBJECT: Object = if PAGE_BITS == 12 { Object::SmallPage } else { 
 pub const PAGE_KIB: usize = PAGE >> 10;
 pub const MIB_PAGES: usize = (1 << 20) / PAGE;
 
-/// Per board, [emulator, handset]: the size of the process manager's
-/// CSpace (system/procmgr, which holds the pool; supervisor.c PROCMGR_BITS,
-/// the two must agree) and the sizes, as bit counts, of the pool untypeds
-/// the supervisor places at SLOT_POOL onwards (384 MiB and 256 MiB).
-pub const BOARD_CNODE_BITS: [u32; 2] = [18, 17];
-pub const BOARD_POOL_BITS: [&[u32]; 2] = [&[27, 28], &[28]];
-const BOARD: usize = cfg!(moto_board) as usize;
+/// Per board, [emulator, 32-bit handset, 64-bit handset]: the size of the
+/// process manager's CSpace (system/procmgr, which holds the pool;
+/// supervisor.c PROCMGR_BITS, the two must agree) and the sizes, as bit
+/// counts, of the pool untypeds the supervisor places at SLOT_POOL onwards
+/// (384 MiB, 256 MiB and 2 GiB). The 64-bit handset's are the pieces of
+/// platform/sel4/board/moto_pool.h, in its order; one the loader found
+/// reserved on a unit arrives as an empty slot, and its pages are left out.
+pub const BOARD_CNODE_BITS: [u32; 3] = [18, 17, 20];
+pub const BOARD_POOL_BITS_MOTO64: &[u32] =
+    &[27, 27, 28, 28, 25, 28, 27, 26, 25, 24, 23, 24, 25, 26, 27, 27, 26, 25, 24, 23, 28];
+pub const BOARD_POOL_BITS: [&[u32]; 3] = [&[27, 28], &[28], BOARD_POOL_BITS_MOTO64];
+const BOARD: usize = if !cfg!(moto_board) {
+    0
+} else if cfg!(target_arch = "aarch64") {
+    2
+} else {
+    1
+};
 pub const POOL_CNODE_BITS: u32 = BOARD_CNODE_BITS[BOARD];
 /// The Open Runtime's own CSpace (supervisor.c OPEN_BITS): its endpoints,
 /// saved replies and its copies of the app threads, no pool page.

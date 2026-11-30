@@ -1298,18 +1298,42 @@ impl<D: BlockDev> Fs<D> {
                 Err(Error::NoSpace | Error::Quota) if done > 0 => return Ok(done),
                 other => other?,
             }
+            // Whole blocks that land on consecutive blocks of the device are
+            // written as one run (`Run`): one multi-block command on the eMMC.
+            let mut run = Run::default();
+            let r = self.write_blocks(&mut n, f0, f1, pos, stop, off, data, &mut run);
+            // A run still waiting is written even when a later block failed,
+            // so no pointer set in memory names a block never written.
+            let w = run.write(&mut self.dev, data);
+            r?;
+            w?;
+            n.size = n.size.max(stop);
+            n.mtime = self.now;
+            self.iput(ino, &n)?;
+            self.data_dirty = true;
+            done = (stop - off) as usize;
+        }
+        Ok(done)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn write_blocks(&mut self, n: &mut Inode, f0: u64, f1: u64, pos: u64, stop: u64, off: u64, data: &[u8], run: &mut Run) -> Result<(), Error> {
+        {
             for f in f0..=f1 {
                 let lo = pos.max(f * B);
                 let hi = stop.min((f + 1) * B);
-                let loc = match self.map(&mut n, f, true)? {
+                let loc = match self.map(n, f, true)? {
                     Some(loc) => loc,
                     None => bad!(self),
                 };
-                let old = self.ptr(&n, loc)?;
+                let old = self.ptr(n, loc)?;
                 let new = self.alloc(n.owner)?;
-                let src = &data[(lo - off) as usize..(hi - off) as usize];
+                let at = (lo - off) as usize;
+                let src = &data[at..(hi - off) as usize];
                 if src.len() == BLOCK {
-                    Self::dwrite(&mut self.dev, new, src)?;
+                    if !run.extend(new, at) {
+                        run.write(&mut self.dev, data)?;
+                        run.start(new, at);
+                    }
                 } else {
                     // Keep the rest of the old block, but nothing past the
                     // old end of the file (a truncate leaves old bytes there).
@@ -1321,20 +1345,15 @@ impl<D: BlockDev> Fs<D> {
                     self.tmp[(lo - f * B) as usize..(hi - f * B) as usize].copy_from_slice(src);
                     Self::dwrite(&mut self.dev, new, &self.tmp)?;
                 }
-                self.set_ptr(&mut n, loc, new)?;
+                self.set_ptr(n, loc, new)?;
                 if old != 0 {
                     self.free_block(old, n.owner, false)?;
                 } else {
                     n.blocks += 1;
                 }
             }
-            n.size = n.size.max(stop);
-            n.mtime = self.now;
-            self.iput(ino, &n)?;
-            self.data_dirty = true;
-            done = (stop - off) as usize;
         }
-        Ok(done)
+        Ok(())
     }
     fn write_fits(&mut self, n: &Inode, f0: u64, f1: u64, count: u32) -> Result<(), Error> {
         self.reserve(2 * count as usize + 14)?;
@@ -1985,5 +2004,37 @@ impl<D: BlockDev> Fs<D> {
             }
         }
         Ok(total)
+    }
+}
+
+/// Whole blocks of a write waiting to go to the device as one run: `len`
+/// blocks from device block `blk`, whose bytes are `len` blocks of the
+/// caller's data from `at`. At most `RUN_BLOCKS` (32 KiB).
+#[derive(Default)]
+struct Run {
+    blk: u32,
+    at: usize,
+    len: usize,
+}
+const RUN_BLOCKS: usize = 8;
+impl Run {
+    /// Add block `blk` (data from `at`) if it continues the run on both sides.
+    fn extend(&mut self, blk: u32, at: usize) -> bool {
+        if self.len == 0 || self.len >= RUN_BLOCKS || blk != self.blk + self.len as u32 || at != self.at + self.len * BLOCK {
+            return false;
+        }
+        self.len += 1;
+        true
+    }
+    fn start(&mut self, blk: u32, at: usize) {
+        *self = Run { blk, at, len: 1 };
+    }
+    fn write<D: BlockDev>(&mut self, dev: &mut D, data: &[u8]) -> Result<(), Error> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let bytes = &data[self.at..self.at + self.len * BLOCK];
+        self.len = 0;
+        dev.write(self.blk as u64 * SPB, bytes).map_err(|_| Error::Io)
     }
 }
