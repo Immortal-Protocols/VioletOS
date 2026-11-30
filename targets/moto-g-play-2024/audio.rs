@@ -2,6 +2,8 @@
 //! each block through Radio's GLINK transport before Audio can reuse it.
 use crate::protocol::*;
 
+pub const INITIAL_VOLUME: u32 = 12;
+
 const CONTROL: *mut u32 = 0x09000000 as _;
 const PCM: *mut u32 = 0x09010000 as _;
 const BLOCK: usize = 4096;
@@ -88,14 +90,13 @@ pub fn write(frames: &[[i16; 2]]) {
     for sample in frames.iter().take(writable()) {
         unsafe {
             let offset = (read(1) % SLOTS) as usize * BLOCK + USED;
-            // Retain the measured low-level bring-up headroom on both transducers.
-            let l = (sample[0] / 16) as u16;
-            let r = (sample[1] / 16) as u16;
+            // Audio has already applied the selected volume to the stereo PCM.
+            let [l, r] = *sample;
             PEAK = PEAK
-                .max((l as i16).unsigned_abs() as u32)
-                .max((r as i16).unsigned_abs() as u32);
+                .max(l.unsigned_abs() as u32)
+                .max(r.unsigned_abs() as u32);
             PCM.add(offset)
-                .write_volatile(u32::from(l) | u32::from(r) << 16);
+                .write_volatile(u32::from(l as u16) | u32::from(r as u16) << 16);
             USED += 1;
             if USED == BLOCK {
                 flush()

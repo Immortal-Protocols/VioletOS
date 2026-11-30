@@ -44,7 +44,10 @@ pub(super) fn start_output(address: u8) -> bool {
             }
         }
     }
-    change(address, 8, 1 << 6, 1 << 6)
-        && change(address, 5, 0x3ff, 2 << 6)
-        && change(address, 4, 0x4100, 0)
+    // Only the standalone tone overrides the factory Music level.
+    #[cfg(not(daily_audio))]
+    if !change(address, 5, 0x3ff, 2 << 6) {
+        return false;
+    }
+    change(address, 8, 1 << 6, 1 << 6) && change(address, 4, 0x4100, 0)
 }

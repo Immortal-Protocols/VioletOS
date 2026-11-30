@@ -507,7 +507,10 @@ pool at `0xc5210000`. Dedicated SMMU tables at `0xc6900000..0xc6902fff`
 grant the DSP read access to that pool. Radio owns the GLINK queues and
 returns each block to Audio after the DSP acknowledges its address, token
 and mapping. Power serializes amplifier and fuel-gauge access on SE2.
-The amplifiers power down when playback stops. The graph and bit clock
+The initial speaker volume is 12 of 15. Audio applies the selected gain once
+and sends the samples to the DSP. Each amplifier uses the level from its
+factory Music profile (−2.375 dB on RETUS) and powers down when playback
+stops. The graph and bit clock
 stay reserved until reboot. This backend exposes the built-in speakers.
 
 Open Music from Home and select a local MP3 under All Songs. In USB status,
@@ -522,3 +525,10 @@ temporary boot and a normal slot B boot. The installed run acknowledged
 and Wi-Fi connected. Fastboot subsequently reported B successful with six
 retries. Temporarily selecting A to renew B's trial cleared A's success
 flag. A remained bootable with seven retries.
+
+In the subsequent listening test, the old diagnostic attenuation left the
+saved MP3 at a peak of 22 on the signed 16-bit scale. With the PCM divider
+removed, a three-second MacBook microphone check picked up both the 330 Hz
+and 440 Hz notes. At startup volume 12 with the factory amplifier settings,
+the operator confirmed a comfortable listening level. Music’s Now Playing
+screen provides a volume slider and +/− controls.

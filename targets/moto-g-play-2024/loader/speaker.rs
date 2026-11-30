@@ -111,7 +111,9 @@ fn configure_music(address: u8) -> bool {
         let reg = pair[0] as u8;
         let value = match reg {
             0x04 => pair[1] | 0x4103, // Mute and power down the output during configuration.
-            0x05 => (pair[1] & !0x3ff) | (15 << 6), // -90 dB
+            // Daily playback retains the per-channel factory Music level while muted.
+            #[cfg(not(daily_audio))]
+            0x05 => (pair[1] & !0x3ff) | (15 << 6), // Standalone diagnostic starts at -90 dB.
             0x08 => pair[1] & !(1 << 6), // feedback TX disabled
             0x50 => continue,         // Vcalb derives from this individual chip
             _ => pair[1],
