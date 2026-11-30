@@ -9,6 +9,25 @@ import struct
 import subprocess
 
 
+
+# An Open Runtime panic logs, before its fault, the words on its stack (top
+# 0x02c00000, supervisor.c OPEN_STACK_TOP) that point into its code: return
+# addresses to give to llvm-addr2line with build/sel4/*/packages/open.elf.
+# Panic messages and locations would cost tens of KiB of the catalog's window.
+# Other components keep the bare udf.
+OPEN_PANIC = (
+    "#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{"
+    "let w=process::Log::write;let sp:usize;"
+    "unsafe{core::arch::asm!(\"mov {}, sp\",out(reg) sp)};"
+    "w(b\"[open] PANIC stack:\");"
+    "let hex=|v:usize|{let mut b=[b' ';9];for k in 0..8{let d=(v>>(28-4*k))&15;b[k+1]=if d<10{b'0'+d as u8}else{b'a'+d as u8-10};}b};"
+    "let mut n=0;let mut a=sp;"
+    "while a+8<=0x0280_0000+0x0040_0000&&n<24{let v=unsafe{(a as *const usize).read_volatile()};"
+    "if (0x0010_0000..0x0040_0000).contains(&v){w(&hex(v));n+=1;}a+=8;}"
+    "w(b\"\\n\");"
+    "unsafe{core::arch::asm!(\"udf #1\",options(noreturn))}}\n"
+)
+
 def companion_key(repo, dest):
     """The iPhone companion's Shield-signing public key, pinned into the image.
 
@@ -317,7 +336,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             + "".join(
                 f"#[path={json.dumps(str(v))}] mod {k};\n" for k, v in modules.items()
             )
-            + '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n'
+            + (OPEN_PANIC if name == "open" else '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n')
             + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;'
             + body
             + "}\n"

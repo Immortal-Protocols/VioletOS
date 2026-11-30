@@ -33,11 +33,11 @@ use core::cell::RefCell;
 /// Bytes one direction of a connection holds.
 pub const CAP: usize = 32 << 10;
 /// Pipes on the phone, and pipes one app may have opened.
-pub const MAX_PIPES: usize = 32;
-pub const APP_PIPES: usize = 8;
+pub const MAX_PIPES: usize = 224;
+pub const APP_PIPES: usize = 64;
 /// What every app can open however busy the others are, and the pipes kept for that.
 pub const PIPE_FLOOR: usize = 2;
-pub const FLOOR_POOL: usize = 6;
+pub const FLOOR_POOL: usize = 16;
 /// How long a connection offered, or bytes sent, keep the receiving app running (ns).
 pub const WAKE_NS: u64 = 10_000_000_000;
 /// Manifest `serve:` words.

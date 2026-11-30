@@ -877,6 +877,10 @@ impl Runtime {
                 let r = self.recv_from(i, *fd, *buf, *len, *name, *name_len);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
+            Wait::RecvMsg { fd, msg, flags } => match self.message_call(i, *fd, *msg, *flags | 0x40, false) {
+                super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
+                _ => None,
+            },
             Wait::Accept { fd, addr, len, flags } => {
                 let r = self.accept_now(i, *fd, *addr, *len, *flags);
                 (r != super::syscall::EAGAIN).then_some(r)

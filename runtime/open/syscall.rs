@@ -80,8 +80,41 @@ fn epoch() -> u64 {
 /// named. Empty: off. The runtime's loop is single-threaded.
 static mut TRACE: String = String::new();
 static mut TRACE_PATH: String = String::new();
-pub fn set_trace(name: &str) {
-    unsafe { *core::ptr::addr_of_mut!(TRACE) = String::from(name) };
+static mut TRACE_IO: bool = false;
+/// Trace lines kept for "@sys tracedump" (the log ring holds 4 KiB): at most
+/// TRACE_KEEP, the oldest dropped first.
+static mut TRACE_BUF: alloc::collections::VecDeque<String> = alloc::collections::VecDeque::new();
+const TRACE_KEEP: usize = 30_000;
+fn trace_line(line: String) {
+    let b = unsafe { &mut *core::ptr::addr_of_mut!(TRACE_BUF) };
+    if b.len() >= TRACE_KEEP {
+        b.pop_front();
+    }
+    b.push_back(line);
+}
+/// Log (and forget) the oldest kept trace lines, up to about 3 KiB; how many remain.
+pub fn trace_dump() -> usize {
+    let b = unsafe { &mut *core::ptr::addr_of_mut!(TRACE_BUF) };
+    let mut bytes = 0;
+    while let Some(l) = b.front() {
+        if bytes + l.len() > 3000 {
+            break;
+        }
+        bytes += l.len() + 8;
+        crate::log!("T {}", l);
+        b.pop_front();
+    }
+    b.len()
+}
+/// "NAME" or "NAME io" (also every descriptor, socket and polling call).
+pub fn set_trace(spec: &str) {
+    let mut words = spec.split_whitespace();
+    let name = words.next().unwrap_or("");
+    unsafe {
+        TRACE_IO = words.next() == Some("io");
+        (*core::ptr::addr_of_mut!(TRACE_BUF)).clear();
+        *core::ptr::addr_of_mut!(TRACE) = String::from(name);
+    }
 }
 fn traced(path: &str) -> bool {
     let t = unsafe { &*core::ptr::addr_of!(TRACE) };
@@ -205,10 +238,18 @@ impl Runtime {
             }
             #[cfg(target_arch = "aarch64")]
             let o = self.after64(i, o);
-            if let Done(r) = o {
-                if r < 0 && !matches!(-r, 4 | 11 | 110) && traced(&self.apps[i].as_ref().unwrap().path) {
-                    let p = unsafe { &*core::ptr::addr_of!(TRACE_PATH) };
-                    crate::log!("trace {}: call {} ({:#x}) = {} {}", self.apps[i].as_ref().unwrap().pid, number, mrs[0], r, p);
+            // (An exit ends the app: there is nothing left to trace.)
+            if self.apps[i].as_ref().is_some_and(|a| traced(&a.path)) {
+                let pid = self.ident(i, Some(slot)).0;
+                let p = unsafe { &*core::ptr::addr_of!(TRACE_PATH) };
+                // "io": descriptors, sockets, polling and process calls, whatever they answer.
+                let io = unsafe { TRACE_IO } && matches!(number, 3 | 4 | 6 | 11 | 41 | 55 | 63 | 120 | 145 | 146 | 168 | 190 | 221 | 250..=252 | 281..=297 | 336 | 346 | 351 | 356..=358);
+                match o {
+                    Done(r) if io || (-4095..0).contains(&r) && !matches!(-r, 4 | 11 | 110) => {
+                        trace_line(alloc::format!("{} {} {:#x} {:#x} = {} {}", pid, number, mrs[0], mrs[1], r, p));
+                    }
+                    Block(..) if io => trace_line(alloc::format!("{} {} {:#x} {:#x} waits", pid, number, mrs[0], mrs[1])),
+                    _ => {}
                 }
             }
             // Violet Shield: UDP bytes count toward the exfiltration limit too.
@@ -2038,6 +2079,11 @@ impl Runtime {
         let st = match &f.borrow().kind {
             Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
+            // Sockets and pipes say what they are, as on Linux: a helper that
+            // takes over a descriptor (Ladybird's take_over_socket_from_system_server)
+            // checks S_ISSOCK.
+            Kind::Tcp { .. } | Kind::Udp { .. } => Some(fs::Stat { mode: 0o140000 | 0o777, size: 0, mtime: 0, inode: fd as u64 + 1 }),
+            Kind::Pipe { .. } => Some(fs::Stat { mode: 0o010000 | 0o600, size: 0, mtime: 0, inode: fd as u64 + 1 }),
             _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1 }),
         };
         match st {

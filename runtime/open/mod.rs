@@ -172,6 +172,9 @@ pub enum Wait {
     /// recvfrom/recvmsg: a read whose source address goes to `name`
     /// (`name_len`: the address of its length).
     RecvFrom { fd: i32, buf: vma::Va, len: u32, name: vma::Va, name_len: vma::Va },
+    /// recvmsg: run again whole when bytes come, so the descriptors queued
+    /// with them and msg_controllen are answered too (sockets.rs `message_call`).
+    RecvMsg { fd: i32, msg: vma::Va, flags: u32 },
     /// A blocking accept/accept4 on a listening socket (sockets.rs).
     Accept { fd: i32, addr: vma::Va, len: vma::Va, flags: u32 },
     /// A blocking write to /dev/violet/audio waiting for room in the ring.
@@ -1144,7 +1147,7 @@ impl Runtime {
                 let result = match wait {
                     Wait::Futex { .. } => syscall::ETIMEDOUT,
                     Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep | Wait::Yield => 0,
-                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
+                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
                     Wait::Accept { .. } => syscall::EAGAIN,
                     Wait::Connect { .. } => -110,
                     Wait::Frozen | Wait::Consent { .. } => syscall::EACCES,
@@ -1187,7 +1190,7 @@ impl Runtime {
         };
         let followed = match w {
             Wait::Futex { .. } | Wait::Sleep | Wait::Signal | Wait::Frozen => true,
-            Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
+            Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::RecvMsg { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
             Wait::Poll { fds, .. } => fds.iter().all(|&(f, _)| f < 0 || fd(f, &mut out)),
             Wait::Epoll { epfd, .. } => match app.fds.get(*epfd as usize) {
                 Some(Some(e)) => {
@@ -1268,6 +1271,11 @@ impl Runtime {
         // "@sys bt LINE": a line for the Bluetooth host (btlink.rs), its answers logged as "bt-usb:".
         if let Some(line) = path.strip_prefix("@sys ") {
             // "@sys trace NAME" logs the failed calls of /apps/NAME's programs; "@sys trace" stops.
+            if line == "tracedump" {
+                let left = syscall::trace_dump();
+                log!("tracedump: {} left", left);
+                return;
+            }
             if let Some(name) = line.strip_prefix("trace") {
                 syscall::set_trace(name.trim());
                 log!("trace: {}", if name.trim().is_empty() { "off" } else { name.trim() });
