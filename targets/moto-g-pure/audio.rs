@@ -20,6 +20,8 @@
 //! clocks and sets the audio pin modes. A status page at 0x09203000 is readable
 //! over USB (`moto-package audio-status`); developer requests arrive at 0x09204000.
 use crate::protocol::*;
+#[path = "fs1603s_preset.rs"]
+mod fs1603s_preset;
 
 pub struct Inputs {
     pub up: bool,
@@ -720,6 +722,69 @@ fn amp_set(reg: u8, value: u16, mask: u16) -> bool {
     amp_r(reg).is_some_and(|old| amp_w(reg, (old & !mask) | (value & mask)))
 }
 const AMP_KEY: u16 = 0xca91;
+static mut AMP_PRESET_LOADED: bool = false;
+
+fn amp_burst32(reg: u8, v: u32) -> bool {
+    // FourSemi convert_data_to_bytes: low 16-bit big-endian first, then high 16-bit big-endian.
+    let buf = [
+        reg,
+        ((v >> 8) & 0xff) as u8,
+        (v & 0xff) as u8,
+        ((v >> 24) & 0xff) as u8,
+        ((v >> 16) & 0xff) as u8,
+    ];
+    i2c_transfer(&buf, &mut [])
+}
+
+fn amp_apply_tbl(tbl: &[(u8, u8, u8, u16)]) -> bool {
+    let mut ok = true;
+    for &(addr, pos, bit_len, val) in tbl {
+        if addr == 0x0b {
+            continue;
+        }
+        if pos == 0 && bit_len == 16 {
+            ok &= amp_w(addr, val);
+        } else {
+            let mask = (((1u32 << bit_len) - 1) as u16) << pos;
+            ok &= amp_set(addr, val << pos, mask);
+        }
+    }
+    ok
+}
+
+/// Load Motorola's factory `fs1603s.fsm` Music preset (EQ biquads, MBDRC,
+/// excursion/thermal protection RAM, and speaker parameters) into the FS1603S
+/// DSP while PLL is locked and AMPE is still off.
+fn amp_load_preset() -> bool {
+    let mut ok = amp_set(0x0a, fs1603s_preset::SPKR_CODE << 9, 3 << 9)
+        && amp_w(0x08, fs1603s_preset::TCOEF << 1)
+        && amp_w(0x0b, AMP_KEY);
+    // Stereo/crossover coefficients: 0x70..=0x79, then STERCTRL (0x7e) & STERGAIN (0x7f).
+    for (i, &w) in fs1603s_preset::STEREO_COEF[..10].iter().enumerate() {
+        ok &= amp_w(0x70 + i as u8, w);
+    }
+    ok &= amp_w(0x7e, fs1603s_preset::STEREO_COEF[10])
+        && amp_w(0x7f, fs1603s_preset::STEREO_COEF[11]);
+    // Excursion & thermal protection RAM (DACEQA 0xa6 = 0 -> DACEQWL 0xa2).
+    ok &= amp_w(0xa6, 0x0000);
+    for &w in &fs1603s_preset::EXCER_RAM {
+        ok &= amp_burst32(0xa2, w);
+    }
+    // Music scene EQ + MBDRC RAM0 (ACSEQA 0x86 = 0 -> ACSEQWL 0x82).
+    ok &= amp_w(0x86, 0x0000);
+    for &w in &fs1603s_preset::MUSIC_EQ_RAM {
+        ok &= amp_burst32(0x82, w);
+    }
+    // Common & Music registers (enables DSP, EQ, post-EQ, MBDRC; disables LNM).
+    ok &= amp_apply_tbl(fs1603s_preset::REG_COMMON)
+        && amp_w(0x98, 0x0f11)
+        && amp_apply_tbl(fs1603s_preset::REG_MUSIC)
+        // Select EQ RAM0 (Music preset) and keep BSTEN (0xc0 bit 3) enabled.
+        && amp_w(0x89, 0x9880)
+        && amp_set(0xc0, 1 << 3, 1 << 3)
+        && amp_w(0x0b, 0);
+    ok
+}
 fn amp_report() {
     for (i, reg) in [0x03u8, 0x00, 0x05, 0x09, 0x90, 0x04, 0xa0, 0x06, 0xa1].iter().enumerate() {
         note(S_AMP + i, amp_r(*reg).map_or(0xdead_0000 | u32::from(*reg), u32::from));
@@ -727,6 +792,7 @@ fn amp_report() {
 }
 /// fs1603_i2c_reset and fs1603_reg_init, then leave the amplifier powered down.
 fn amp_init() -> bool {
+    unsafe { AMP_PRESET_LOADED = false };
     let id = amp_r(0x03);
     note(S_AMP, id.map_or(0xdead_0003, u32::from));
     if id.map(|v| v >> 8) != Some(0x05) {
@@ -796,6 +862,12 @@ fn amp_start() -> bool {
         unsafe { delay_ms(5) };
         if amp_r(0x00).is_some_and(|s| s & 0x0003 == 0x0003) {
             break;
+        }
+    }
+    // Load Motorola's factory FS1603S Music DSP preset once while PLL is locked and AMPE=0.
+    if unsafe { !AMP_PRESET_LOADED } {
+        if amp_load_preset() {
+            unsafe { AMP_PRESET_LOADED = true };
         }
     }
     ok &= amp_w(0x06, unsafe { AMP_VOLUME } << 8) && amp_set(0x09, 1 << 3, 1 << 3); // AMPE
