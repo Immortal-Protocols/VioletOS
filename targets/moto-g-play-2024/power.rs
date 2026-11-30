@@ -6,9 +6,9 @@ const PON: usize = 0x0900_0700;
 const SUBTYPE: u8 = 0x05;
 const RT_STS: u8 = 0x10;
 
-fn pon_read(register: u8) -> Option<u8> {
+fn observer_read(channel: usize, register: u8) -> Option<u8> {
     unsafe {
-        let base = PON as *mut u32;
+        let base = channel as *mut u32;
         base.write_volatile((1 << 27) | (u32::from(register) << 4)); // EXT_READL, one byte
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
         for _ in 0..2048 {
@@ -20,6 +20,8 @@ fn pon_read(register: u8) -> Option<u8> {
         None
     }
 }
+
+fn pon_read(register: u8) -> Option<u8> { observer_read(PON, register) }
 
 // PMIC arbiter v5 EXT_WRITEL, EE0's dedicated PON write channel.
 fn pon_write(register: u8, byte: u8) -> bool {
@@ -47,7 +49,19 @@ pub fn prepare_bootloader() -> Message {
 }
 
 pub fn key() -> Message {
-    match (pon_read(SUBTYPE), pon_read(RT_STS)) {
+    let keys = pon_read(RT_STS);
+    #[cfg(daily_audio)]
+    {
+        // PM6125 GPIO5 is active low (PPID 0xc4, APID 0x98).
+        // RESIN is volume-down on PON Gen2, bit 1 of RT_STS.
+        let up = observer_read(0x0900_0c00, RT_STS);
+        let sample = match (up, keys) {
+            (Some(gpio), Some(pon)) => 4 | u32::from(gpio & 1 == 0) | u32::from(pon & 2),
+            _ => 0,
+        };
+        unsafe { (0x0901_5004 as *mut u32).write_volatile(sample) };
+    }
+    match (pon_read(SUBTYPE), keys) {
         (Some(4), Some(keys)) => Message::result(u32::from(keys & 1)),
         _ => Message::error(OFFLINE),
     }

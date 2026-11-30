@@ -104,6 +104,11 @@ pub extern "C" fn fogona_pcm_map() -> u32 {
                 .add(i)
                 .write_volatile((pcm + 4096 * i) as u64 | (3u64 << 53) | 0x7c3);
         }
+        #[cfg(daily_audio)]
+        {
+            // The read endpoint may write this capture page. Render pages stay read-only.
+            (tables[2] as *mut u64).add(16).write_volatile(0xc5221000 | (3u64 << 53) | 0x743);
+        }
         core::arch::asm!("dsb sy");
         write(SMMU + 0x1800 + 4 * bank, 1);
         write(SMMU + 0x1000 + 4 * bank, 0x1f300);

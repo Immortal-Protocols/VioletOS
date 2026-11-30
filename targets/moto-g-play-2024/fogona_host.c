@@ -73,6 +73,12 @@ int main(int argc, char **argv) {
         uint16_t down = (uint16_t)(atoi(argv[4]) ? 1 : 0);
         rc = libusb_control_transfer(h, 0x40, 0x54, (uint16_t)((x & 0x7fff) | (down << 15)), y, NULL, 0, 1000);
         if (rc == 0) fprintf(stderr, "Injected touch (%u, %u, down=%u)\n", x, y, down);
+    } else if (!strcmp(cmd, "route-speaker") || !strcmp(cmd, "route-auto")) {
+        rc = libusb_control_transfer(h, 0x40, 0x4e, !strcmp(cmd, "route-speaker"), 0x0400, NULL, 0, 1000);
+    } else if (!strcmp(cmd, "mic-record") || !strcmp(cmd, "mic-stop") || !strcmp(cmd, "mic-play")) {
+        uint16_t op = !strcmp(cmd, "mic-play") ? 0x0700 : 0x0600;
+        uint16_t arg = !strcmp(cmd, "mic-record") ? 2 : 0;
+        rc = libusb_control_transfer(h, 0x40, 0x4e, arg, op, NULL, 0, 1000);
     } else if (strcmp(cmd, "reboot-bootloader") == 0) {
         rc = libusb_control_transfer(h, 0x40, 0x5e, 0, 0, NULL, 0, 500);
         if (rc == 0) fprintf(stderr, "Sent reboot-bootloader (0x5e)\n");
@@ -81,7 +87,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [status|log|all|touch X Y DOWN|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [status|log|all|touch X Y DOWN|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));

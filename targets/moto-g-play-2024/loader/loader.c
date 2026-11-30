@@ -552,6 +552,8 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     wlan->last_event[0] = 0;
 #ifdef FOGONA_DAILY_AUDIO
     *(volatile u32 *)(FG_WLAN_HANDOFF + 512) = 0;
+    wlan->mic_frames = wlan->mic_error = wlan->mic_peak = wlan->audio_request = wlan->audio_serial = 0;
+    wlan->codec_ready = wlan->jack_sample = wlan->headphone_on = 0;
     wlan->audio_blocks = wlan->audio_frames = wlan->audio_errors = wlan->audio_peak = 0;
 #endif
 #endif
@@ -600,6 +602,7 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     fast_zero(SCRATCH_PA, SCRATCH_SIZE);
 #ifdef FOGONA_DAILY_AUDIO
     /* Publish capability to Audio only if GLINK mapped the PCM pool this boot. */
+    *(volatile u32 *)0xc5204040ul = wlan->codec_ready;
     *(volatile u32 *)0xc5204000ul = *(volatile u32 *)(FG_WLAN_HANDOFF + 512);
 #endif
     u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);

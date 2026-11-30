@@ -185,7 +185,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -244,6 +244,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     wlan = HERE / "wlan"
     daily_audio = bool(wlan_firmware and speaker_profile)
     radio_objects = []
+    if audio_bench:
+        if not daily_audio:
+            raise ValueError("--audio-bench requires the daily audio image")
+        defines.append("-DFOGONA_AUDIO_BENCH")
     if daily_audio:
         defines.append("-DFOGONA_DAILY_AUDIO")
     if wlan_firmware is not None:
@@ -399,7 +403,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             raise ValueError("--speaker-acdb requires the audio DSP trial")
         graph = module("fogona_speaker_graph", HERE / "speaker_graph.py")
         speaker_blob = out / "speaker-parameters.bin"
-        speaker_blob.write_bytes(graph.speaker_parameters(speaker_acdb.read_bytes()))
+        speaker_blob.write_bytes(graph.speaker_parameters(speaker_acdb.read_bytes(), daily_audio, audio_bench))
         audio_inc += ('.balign 4\n.global speaker_parameters,speaker_parameters_end\n'
                       f'speaker_parameters: .incbin "{speaker_blob}"\nspeaker_parameters_end:\n')
     if speaker_profile is not None:
@@ -436,6 +440,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         loader_flags += ["-DFOGONA_WLAN_LOADER", "-I", wlan]
     if daily_audio:
         loader_flags.append("-DFOGONA_DAILY_AUDIO")
+    if audio_bench:
+        loader_flags.append("-DFOGONA_AUDIO_BENCH")
     if audio_firmware and wlan_firmware:
         loader_flags.append("-DFOGONA_COMBINED_FIRMWARE")
     if speaker_acdb is not None:
@@ -497,10 +503,11 @@ def main():
                    help="Reuse existing build/sel4/fogona/initfs.cpio if present")
     p.add_argument("--wlan-firmware", type=Path, help="Experimental PAS boot using the extracted WLAN firmware tar")
     p.add_argument("--audio-firmware", type=Path, help="trial the signed Khaje audio DSP firmware")
+    p.add_argument("--audio-bench", action="store_true", help="allow bounded microphone capture and route overrides over diagnostic USB")
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
     p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
     args = p.parse_args()
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench)
 
 
 if __name__ == "__main__":
