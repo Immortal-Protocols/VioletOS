@@ -46,6 +46,7 @@ final class AgentModel: ObservableObject {
     }()
     @Published var lastTiming: String?
     @Published var agentName = "Violet"
+    @Published var backendKind: AgentBackendKind = .rose
 
     @Published var locomoStatus = "Downloads Locomo Music and prepares its local models."
     @Published private(set) var locomoApp: URL?
@@ -61,12 +62,13 @@ final class AgentModel: ObservableObject {
     private var localInvite: UUID?
     private var shieldSession: UUID?
     private var started = false
-    /// The agent: Rose, from RoseOS.
-    private let rose = RoseAgent()
+    /// Active voice backend: Rose (local MLX + RoseOS) or Bro (pixel-voice).
+    private var agent: any VoiceBackend = RoseAgent()
     private var roseReady = false
     private let speechEnabled = !CommandLine.arguments.contains("--no-speech")
     private let codexHome: URL
     private var login: CodexLogin?
+    private var activeLogin: CodexLogin?
     private var terminalLogin: (command: CodexLogin.TerminalCommand, deadline: Date, restart: Bool)?
     /// Apps: Codex writes, builds and installs them in the workspace, for a task Rose started.
     private var builder: Codex!
@@ -135,7 +137,10 @@ final class AgentModel: ObservableObject {
         link = PhoneLink(identity: identity) { [weak self] e in self?.on(e) }
         phone = saved.phones.first
         agentName = saved.name ?? "Violet"
-        log("Violet Agent started; Mac key \(identity.publicKey.rawRepresentation.hex.prefix(16)); repo \(repo.path)")
+        if let raw = saved.backend, let kind = AgentBackendKind(rawValue: raw) {
+            backendKind = kind
+        }
+        log("Violet Agent started; Mac key \(identity.publicKey.rawRepresentation.hex.prefix(16)); repo \(repo.path); backend \(backendKind.rawValue)")
     }
 
     // MARK: start
@@ -149,6 +154,11 @@ final class AgentModel: ObservableObject {
         for (i, a) in args.enumerated() where a == "--say-after-install" && i + 1 < args.count { afterInstall.append(args[i + 1]) }
         if args.contains("--record-mic") { recording = Data() }
         if let i = args.firstIndex(of: "--name"), i + 1 < args.count { agentName = args[i + 1]; saved.name = agentName; Store.save(saved) }
+        if let i = args.firstIndex(of: "--backend"), i + 1 < args.count, let kind = AgentBackendKind(rawValue: args[i + 1]) {
+            backendKind = kind
+            saved.backend = kind.rawValue
+            Store.save(saved)
+        }
         for (i, a) in args.enumerated() where a == "--install" && i + 1 < args.count {
             if let eq = args[i + 1].firstIndex(of: "=") {
                 let spec = args[i + 1]
@@ -182,7 +192,10 @@ final class AgentModel: ObservableObject {
                       .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
             enableLocomo(app)
         }
-        speechState = speechEnabled ? "Rose is checking ChatGPT sign-in…" : "No agent (--no-speech)"
+        speechState = speechEnabled ? (backendKind == .bro ? "Connecting to Bro (pixel-voice)…" : "Rose is checking ChatGPT sign-in…") : "No agent (--no-speech)"
+        if speechEnabled && backendKind == .bro {
+            startBro()
+        }
         prepareWorkspace()
         startBuilder()
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -214,34 +227,72 @@ final class AgentModel: ObservableObject {
         }
     }
 
-    // MARK: the agent (Rose)
+    // MARK: the agent (Rose or Bro)
 
     /// Rose keeps her state with this profile: her name and voice, her life and journal, transcripts.
     var roseProfile: URL { support.appendingPathComponent("rose") }
 
-    private func startRose(login: CodexLogin) {
-        rose.onBus = { [weak self] m in self?.bus(m) }
-        rose.onControl = { [weak self] m in self?.link.send(["t": "audio", "ctl": m]) }
-        rose.onPCM = { [weak self] seg, pcm in self?.sendSpeech(seg, pcm) }
-        rose.onCall = { [weak self] id, name, args in self?.call(id, name, args) }
-        rose.onBuild = { [weak self] task, request in self?.startBuild(task, request) }
-        rose.onBuildUpdate = { [weak self] task, instruction in
+    func setBackend(_ kind: AgentBackendKind) {
+        guard kind != backendKind else { return }
+        log("Switching voice backend from \(backendKind.rawValue) to \(kind.rawValue)")
+        agent.terminate()
+        roseReady = false
+        dashboard = nil
+        backendKind = kind
+        saved.backend = kind.rawValue
+        Store.save(saved)
+        guard speechEnabled else { return }
+        switch kind {
+        case .bro:
+            startBro()
+        case .rose:
+            if let activeLogin {
+                startRose(login: activeLogin)
+            } else {
+                speechState = "Rose is waiting for ChatGPT sign-in"
+            }
+        }
+    }
+
+    private func wireBackend(_ target: any VoiceBackend, label: String) {
+        target.onBus = { [weak self] m in self?.bus(m) }
+        target.onControl = { [weak self] m in self?.link.send(["t": "audio", "ctl": m]) }
+        target.onPCM = { [weak self] seg, pcm in self?.sendSpeech(seg, pcm) }
+        target.onCall = { [weak self] id, name, args in self?.call(id, name, args) }
+        target.onBuild = { [weak self] task, request in self?.startBuild(task, request) }
+        target.onBuildUpdate = { [weak self] task, instruction in
             guard let self, self.building?.task == task else { return }
             self.log("build \(task): more from the owner: \(instruction)")
             self.builder.say(instruction)
         }
-        rose.onBuildCancel = { [weak self] task in
+        target.onBuildCancel = { [weak self] task in
             guard let self, self.building?.task == task else { return }
             self.building?.cancelled = true
             self.builder.interrupt()
         }
-        rose.onDashboard = { [weak self] url in self?.dashboard = url; self?.log("Rose's dashboard: \(url)") }
-        rose.onFailed = { [weak self] why in
+        target.onDashboard = { [weak self] url in self?.dashboard = url; self?.log("\(label)'s dashboard: \(url)") }
+        target.onFailed = { [weak self] why in
             guard let self else { return }
             self.roseReady = false
             self.speechState = why
-            self.log("Rose: \(why)")
+            self.log("\(label): \(why)")
         }
+    }
+
+    private func startBro() {
+        let bro = BroAgent()
+        agent = bro
+        wireBackend(bro, label: "Bro")
+        speechState = "Connecting to Bro (pixel-voice)…"
+        if bro.start() {
+            bro.phone(online: online)
+        }
+    }
+
+    private func startRose(login: CodexLogin) {
+        let rose = RoseAgent()
+        agent = rose
+        wireBackend(rose, label: "Rose")
         speechState = "Starting Rose (her voice models and Codex)…"
         if rose.start(repo: repo, profile: roseProfile, name: agentName, voice: saved.voice,
                       log: support.appendingPathComponent("rose.log"), login: login) {
@@ -249,26 +300,32 @@ final class AgentModel: ObservableObject {
         }
     }
 
-    /// A typed turn from the Mac window, heard by Rose as if spoken.
+    /// A typed turn from the Mac window, heard by the active agent as if spoken.
     func userTurn(_ t: String) {
-        guard roseReady else { return log("typed while Rose is not ready: \(t)") }
-        rose.text(t)
+        guard roseReady else { return log("typed while \(backendKind.rawValue) is not ready: \(t)") }
+        agent.text(t)
     }
 
-    /// Give the agent a new name from the Mac window: Rose keeps it, and says it everywhere.
+    /// Give the agent a new name from the Mac window.
     func rename(_ name: String) {
         let n = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
         guard !n.isEmpty else { return }
-        rose.rename(n)
+        agent.rename(n)
     }
 
-    /// An event on Rose's bus.
+    /// An event on the active backend's bus.
     private func bus(_ m: [String: Any]) {
         switch m["kind"] as? String {
         case "ready":
             roseReady = true
-            speechState = "Rose is listening (ready in \(m["seconds"] ?? "?") s)"
-            log("Rose ready")
+            if backendKind == .bro {
+                let modelLabel = m["model"] as? String ?? "Bro"
+                speechState = "Bro is listening (\(modelLabel), ready in \(m["seconds"] ?? "?") s)"
+                log("Bro ready (\(modelLabel))")
+            } else {
+                speechState = "Rose is listening (ready in \(m["seconds"] ?? "?") s)"
+                log("Rose ready")
+            }
             sayPending()
         case "status":
             setActivity(m["state"] as? String ?? "listening")
@@ -420,20 +477,21 @@ final class AgentModel: ObservableObject {
         builder.onProgress = { [weak self] p in
             guard let self, let b = self.building else { return }
             self.log("builder: \(p)")
-            self.rose.buildProgress(b.task, p)
+            self.agent.buildProgress(b.task, p)
         }
         builder.onTool = { [weak self] tool, args, done in
             guard let self, tool == "install_app" else {
                 return done(["success": false, "contentItems": [["type": "inputText", "text": "Unknown tool \(tool)"]]])
             }
-            if let b = self.building { self.rose.buildProgress(b.task, "Installing \(args["title"] ?? "the app") on the phone.") }
+            if let b = self.building { self.agent.buildProgress(b.task, "Installing \(args["title"] ?? "the app") on the phone.") }
             self.install(args, fromBuilder: true) { ok, text in done(["success": ok, "contentItems": [["type": "inputText", "text": text]]]) }
         }
         builder.onTurnEnd = { [weak self] ok in self?.buildEnded(ok) }
         builder.start(login: login, account: { [weak self] signedIn in
             guard let self else { return }
             self.codexSignIn = signedIn ? .signedIn : .required
-            guard self.speechEnabled else { return }
+            if signedIn { self.activeLogin = login }
+            guard self.speechEnabled, self.backendKind == .rose else { return }
             if signedIn {
                 self.startRose(login: login)
             } else {
@@ -457,7 +515,7 @@ final class AgentModel: ObservableObject {
     /// Rose started a build task: the builder takes it, and reports back to her task.
     private func startBuild(_ task: Int, _ request: String) {
         guard builder.thread != nil else {
-            return rose.buildDone(task, status: "failed", result: "The builder on the Mac isn't ready yet.")
+            return agent.buildDone(task, status: "failed", result: "The builder on the Mac isn't ready yet.")
         }
         if building != nil {
             builder.say(request)
@@ -476,7 +534,7 @@ final class AgentModel: ObservableObject {
         let status = b.cancelled ? "cancelled" : ok ? "done" : "failed"
         let result = b.cancelled ? "Stopped the build." : reply.isEmpty ? (ok ? "The app is built." : "The build stopped before it finished.") : reply
         log("build \(b.task) \(status) in \(Int(Date().timeIntervalSince(b.started))) s: \(result)")
-        rose.buildDone(b.task, status: status, result: result)
+        agent.buildDone(b.task, status: status, result: result)
     }
 
     /// Process queued installs once online; with --wait-direct, once the direct
@@ -499,7 +557,7 @@ final class AgentModel: ObservableObject {
         guard let s = pendingSays.first, online, roseReady else { return }
         pendingSays.removeFirst()
         log("typed request: \(s)")
-        rose.text(s)
+        agent.text(s)
         guard !pendingSays.isEmpty else { return }
         let args = CommandLine.arguments
         let gap = args.firstIndex(of: "--say-gap").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 10
@@ -591,7 +649,7 @@ final class AgentModel: ObservableObject {
                 phoneChecksPython = false
                 phoneMulaw = false
             }
-            rose.phone(online: up)
+            agent.phone(online: up)
             if up {
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
                                             "agent_name": agentName, "shield": true, "locomo": locomoApp != nil]
@@ -621,7 +679,7 @@ final class AgentModel: ObservableObject {
         case .direct(let addr):
             directPath = addr
         case .mic(let pcm):
-            rose.feed(pcm)
+            agent.feed(pcm)
             micBytes += pcm.count
             if Date().timeIntervalSince(micSince) >= 10 {
                 log(String(format: "microphone: %.1f KB/s from the phone", Double(micBytes) / Date().timeIntervalSince(micSince) / 1000))
@@ -811,6 +869,11 @@ final class AgentModel: ObservableObject {
             if let arch = o["arch"] as? String, ["aarch32", "aarch64"].contains(arch) { phoneArch = arch }
             if let checks = o["python_arch"] as? Bool { phoneChecksPython = checks }
             if let m = o["speech_mulaw"] as? Bool { phoneMulaw = m }
+            if let listening = o["listening"] as? Bool {
+                let explicitToggle = (o["version"] == nil)
+                log("phone listening=\(listening) (toggle=\(explicitToggle))")
+                agent.setListening(listening, explicitToggle: explicitToggle)
+            }
             // Violet Shield runs only while the phone's Settings has it on
             // (an older phone that does not say is treated as off).
             Shield.shared.setEnabled(o["shield"] as? Bool == true)
@@ -861,11 +924,11 @@ final class AgentModel: ObservableObject {
             }
         case "stop":
             log("tapped to interrupt")
-            rose.interrupt()
+            agent.interrupt()
         case "audio_report":
             if let m = o["msg"] as? [String: Any] {
                 if m["type"] as? String == "stopped" { log("the phone's player stopped: \(m)") }
-                rose.client(m)
+                agent.client(m)
             }
         case "installed":
             let name = o["name"] as? String ?? ""
@@ -904,7 +967,7 @@ final class AgentModel: ObservableObject {
 
     /// open_app, list_apps, remove_app from Rose's conversation, answered from the phone.
     private func call(_ id: Int, _ name: String, _ args: [String: Any]) {
-        let answer: ([String: Any]) -> Void = { [weak self] result in self?.rose.answer(id, result) }
+        let answer: ([String: Any]) -> Void = { [weak self] result in self?.agent.answer(id, result) }
         guard online else { return answer(["ok": false, "reason": "The phone is offline."]) }
         switch name {
         case "list_apps":
@@ -1045,7 +1108,7 @@ final class AgentModel: ObservableObject {
             self.log("installed \(name): \(ok) \(error) in \(String(format: "%.1f", secs)) s")
             if ok, !self.afterInstall.isEmpty {
                 let next = self.afterInstall.removeFirst()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self.log("typed request: \(next)"); self.rose.text(next) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self.log("typed request: \(next)"); self.agent.text(next) }
             }
             done(ok, ok ? "Installed \(title) on the phone. It has an icon on the phone's Home screen and survives a restart; the user can tap Open \(title) in the agent."
                      : "The phone could not install it: \(error)")

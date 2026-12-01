@@ -6,7 +6,7 @@
 // calls for VioletOS (opening, listing and removing apps, building apps).
 import Foundation
 
-final class RoseAgent {
+final class RoseAgent: VoiceBackend {
     var onBus: ([String: Any]) -> Void = { _ in }          // every event on Rose's bus
     var onControl: ([String: Any]) -> Void = { _ in }      // for the phone's player
     var onPCM: (UInt32, Data) -> Void = { _, _ in }        // segment, 24 kHz s16
@@ -114,6 +114,7 @@ final class RoseAgent {
     }
 
     func phone(online: Bool) { command(["cmd": "phone", "online": online]) }
+    func setListening(_ listening: Bool, explicitToggle: Bool) {}
     func client(_ msg: [String: Any]) { command(["cmd": "client", "msg": msg]) }
     func text(_ t: String) { command(["cmd": "text", "text": t]) }
     func interrupt() { command(["cmd": "interrupt"]) }
