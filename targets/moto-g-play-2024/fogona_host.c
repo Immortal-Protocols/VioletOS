@@ -79,6 +79,20 @@ int main(int argc, char **argv) {
         uint16_t op = !strcmp(cmd, "mic-play") ? 0x0700 : 0x0600;
         uint16_t arg = !strcmp(cmd, "mic-record") ? 2 : 0;
         rc = libusb_control_transfer(h, 0x40, 0x4e, arg, op, NULL, 0, 1000);
+    } else if (strcmp(cmd, "screenshot") == 0 && argc >= 3) {
+        FILE *f = fopen(argv[2], "wb");
+        if (!f) { perror(argv[2]); rc = -1; }
+        else {
+            fprintf(f, "P6\n360 800\n255\n");
+            unsigned char row[1080];
+            for (uint16_t y = 0; y < 1600; y += 2) {
+                int got = libusb_control_transfer(h, 0xc0, 0x55, y, 0, row, sizeof(row), 1000);
+                if (got != (int)sizeof(row)) { rc = got < 0 ? got : LIBUSB_ERROR_IO; break; }
+                fwrite(row, 1, sizeof(row), f);
+            }
+            fclose(f);
+            if (rc == 0) fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[2]);
+        }
     } else if (strcmp(cmd, "reboot-bootloader") == 0) {
         rc = libusb_control_transfer(h, 0x40, 0x5e, 0, 0, NULL, 0, 500);
         if (rc == 0) fprintf(stderr, "Sent reboot-bootloader (0x5e)\n");

@@ -67,8 +67,14 @@ def tap(x, y):
     os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
     time.sleep(.15); os.write(1, bytes(6)); time.sleep(.5)
 def menu(i):
-    # Settings' menu rows (apps/open/settings/src/pages.rs MENU_TOP, MENU_ROW).
-    tap(360, 240 + i * 116 + 50)
+    # Settings' grouped Swiss menu rows (apps/open/settings/src/pages.rs menu_rect).
+    groups = [(0, 3), (3, 6), (6, 10)]
+    y = 236
+    for start, end in groups:
+        if start <= i < end:
+            tap(360, y + 40 + (i - start) * 104 + 52)
+            return
+        y += 40 + (end - start) * 104 + 28
 def back():
     tap(100, 113)
 def back_to_menu(what):
@@ -88,14 +94,14 @@ if STAGE == "second":
 time.sleep(1)
 menu(4)  # Date & Time
 until("Date & Time opens", lambda: "settings: Time" in everything())
-tap(195, 250 + 8 * 118 + 51)  # Tokyo, the left column's ninth row
+tap(193, 280 + 8 * 112 + 49)  # Tokyo, the left column's ninth row (CITY_TOP=280, CITY_ROW=112)
 until("Tokyo chosen", lambda: "settings: time city Tokyo" in everything())
 back_to_menu("back on the menu")
 menu(0)  # Wi-Fi
 until("Wi-Fi scans", lambda: "wifi: found" in everything(), 30)
 print("settings:", [l for l in everything().splitlines() if "wifi: found" in l][-1], file=sys.stderr)
 back_to_menu("back on the menu again")
-menu(5)  # Agent Apps
+menu(6)  # Agent Apps (SYSTEM group index 6)
 until("Agent Apps opens", lambda: "settings: AgentApps" in everything())
 back_to_menu("back on the menu once more")
 back()  # ‹ Home

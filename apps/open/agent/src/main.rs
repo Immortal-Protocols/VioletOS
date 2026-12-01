@@ -1161,7 +1161,8 @@ fn main() {
         locomo: locomo::Locomo::default(),
         built: None,
         listening,
-        muted: false,
+        // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
+        muted: status.get("focused").map_or(false, |v| v != "1"),
         // Started behind Home at boot when paired, so not necessarily in front.
         focused: status.get("focused").map_or(true, |v| v == "1"),
         speech: speech_tx,
@@ -1178,6 +1179,11 @@ fn main() {
     a.connect();
     let mut c = screen.canvas();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
+    let mut last_home_ipc = Instant::now() - Duration::from_secs(1);
+    let mut last_cmd = String::new();
+    let mut last_ui_pub = String::new();
+    let mut last_line_pub = String::new();
+    let mut home_session = false;
     loop {
         match rx.recv_timeout(Duration::from_millis(66)) {
             Ok(Msg::Ui(e)) if e.focus_gained() => {
@@ -1268,6 +1274,83 @@ fn main() {
             Err(_) => return,
         }
         a.poll_shield();
+        // Home Pixel-style mic IPC via /dev/violet/sys shared settings (agent.cmd / agent.ui / agent.line).
+        if last_home_ipc.elapsed() > Duration::from_millis(200) {
+            last_home_ipc = Instant::now();
+            let cmd_raw = violet::sys("get agent.cmd");
+            let cmd_s = cmd_raw.trim();
+            if !cmd_s.is_empty() && cmd_s != last_cmd && !cmd_s.starts_with("error") {
+                last_cmd = cmd_s.to_string();
+                if let Some((_, verb)) = cmd_s.split_once(':') {
+                    match verb {
+                        "talk" => {
+                            home_session = true;
+                            a.muted = false;
+                            a.update_mic();
+                            a.send_json(json!({"t": "mic", "listening": true}));
+                            a.dirty = true;
+                        }
+                        "mute" => {
+                            home_session = true;
+                            a.muted = true;
+                            a.update_mic();
+                            a.send_json(json!({"t": "mic", "listening": false}));
+                            a.dirty = true;
+                        }
+                        "barge" => {
+                            home_session = true;
+                            a.stop_speaking(true);
+                            a.muted = false;
+                            a.update_mic();
+                            a.send_json(json!({"t": "mic", "listening": true}));
+                            a.dirty = true;
+                        }
+                        "end" => {
+                            home_session = false;
+                            a.stop_speaking(true);
+                            a.muted = true;
+                            a.update_mic();
+                            a.send_json(json!({"t": "mic", "listening": false}));
+                            a.dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let phase = if !a.paired() {
+                "unpaired"
+            } else if !home_session && a.muted && !a.speaking {
+                "idle"
+            } else if a.session.is_none() {
+                "connecting"
+            } else if a.speaking || a.activity == Activity::Speaking {
+                "speaking"
+            } else if a.muted {
+                "muted"
+            } else {
+                "listening"
+            };
+            let lvl = ((a.level * 100.0).clamp(0.0, 100.0)) as u32;
+            let ui_pub = format!("{}|{}|{}", if a.paired() { 1 } else { 0 }, phase, lvl);
+            if ui_pub != last_ui_pub {
+                last_ui_pub = ui_pub.clone();
+                let _ = violet::sys(&format!("set agent.ui {ui_pub}"));
+            }
+            let raw_line = a.partial.as_deref()
+                .or_else(|| a.lines.last().map(|l| l.1.as_str()))
+                .unwrap_or(a.status.as_str());
+            let clean_line: String = raw_line
+                .replace(['\n', '\r'], " ")
+                .trim()
+                .replace(' ', "~")
+                .chars()
+                .take(58)
+                .collect();
+            if clean_line != last_line_pub {
+                last_line_pub = clean_line.clone();
+                let _ = violet::sys(&format!("set agent.line {clean_line}"));
+            }
+        }
         if a.session.is_none() {
             a.locomo.set_available(false);
         }

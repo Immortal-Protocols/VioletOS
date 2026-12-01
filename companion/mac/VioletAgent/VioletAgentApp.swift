@@ -149,7 +149,20 @@ struct ContentView: View {
                         Pill(ok: model.directPath != nil, text: model.directPath.map { "Direct path to the phone (\($0))" } ?? "Through the relay (no direct path)")
                     }
                 }
-                Pill(ok: model.speechState.hasPrefix("Rose is listening"), text: model.speechState)
+                HStack {
+                    Text("Voice Backend").font(.callout).foregroundStyle(.secondary)
+                    Picker("Voice Backend", selection: Binding(
+                        get: { model.backendKind },
+                        set: { model.setBackend($0) }
+                    )) {
+                        ForEach(AgentBackendKind.allCases) { kind in
+                            Text(kind.label).tag(kind)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                }
+                Pill(ok: model.speechState.contains("is listening"), text: model.speechState)
                 if let url = model.dashboard.flatMap(URL.init(string:)) {
                     Link("Rose's dashboard: her life, journal, tasks and transcripts", destination: url).font(.callout)
                 }

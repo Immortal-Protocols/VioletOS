@@ -1,13 +1,27 @@
 """Where Home (apps/open/home/src/ui.rs) draws each app's icon, for tests that
 tap them: the built-in apps in Home's order, then the image's other titled apps."""
 
-BUILT_IN = ["ladybird", "bitchat", "agent", "settings"]
+BUILT_IN = ["ladybird", "agent", "music", "bitchat", "settings"]
 MAX_APPS = 20
-# Home's layout (ui.rs): up to four apps in the dock, the rest in a 4-column grid.
-DOCK = ["agent", "locomo", "bitchat", "settings"]
-DOCK_RECT = (24, 1390, 696, 1564)
-GRID_COLS = [106, 275, 445, 614]
-GRID_TOP, GRID_ROW_H = 340, 210
+# Home's Swiss Editorial categorized grid (apps/open/home/src/ui.rs).
+PAD_X, COLS, TILE_SZ, COL_GAP = 34, 4, 136, 36
+ROW_STEP, SEC_HEADER_H, SEC_GAP = 196, 44, 24
+
+ENTERTAINMENT = {"locomo", "music", "afterglow"}
+GAMES = {"hypernova", "moonlander", "orbit", "stack", "skybreak", "violetcity"}
+RANKS = {
+    "locomo": 0, "music": 0, "afterglow": 1,
+    "hypernova": 0, "moonlander": 1, "orbit": 2, "stack": 3, "skybreak": 4, "violetcity": 5,
+    "violet-repos": 0, "agent": 1, "obskura": 2, "buzz": 3, "settings": 4,
+}
+
+
+def _category(name):
+    if name in ENTERTAINMENT:
+        return 0
+    if name in GAMES:
+        return 1
+    return 2
 
 
 def titled(cpio):
@@ -26,21 +40,40 @@ def titled(cpio):
 
 
 def apps(cpio):
-    """Home's apps in its order (ui.rs `apps`): the built-in ones present, then
-    the others; Home hides its own icon and prefers Locomo when both music apps are installed."""
-    listed = titled(cpio)
-    others = [n for n in listed if n not in BUILT_IN and n != "home" and not (n == "music" and "locomo" in listed)]
+    """Home's apps in its order (ui.rs `apps`): built-in order then installed;
+    hides `home` and `bitchat`, and prefers `locomo` over `music`."""
+    listed = []
+    seen = set()
+    for n in titled(cpio):
+        n = n.strip()
+        if not n or n in ("home", "bitchat") or n in seen:
+            continue
+        seen.add(n)
+        listed.append(n)
+    if "locomo" in listed:
+        listed = [n for n in listed if n != "music"]
+    others = [n for n in listed if n not in BUILT_IN]
     return ([n for n in BUILT_IN if n in listed] + others)[:MAX_APPS]
 
 
 def icon(index, names):
-    """The centre of an app's icon (ui.rs `centre`): in the dock or the grid."""
-    dock = [names.index(n) for n in DOCK if n in names][:4]
-    if index in dock:
-        step = (DOCK_RECT[2] - DOCK_RECT[0] - 32) // len(dock)
-        return DOCK_RECT[0] + 16 + step * dock.index(index) + step // 2, (DOCK_RECT[1] + DOCK_RECT[3]) // 2
-    pos = sum(1 for i in range(index) if i not in dock)
-    return GRID_COLS[pos % 4], GRID_TOP + (pos // 4) * GRID_ROW_H
+    """The centre of an app's tile (ui.rs `layout` / `tile_rect`)."""
+    y = 112
+    for cat in (0, 1, 2):
+        idxs = [i for i, n in enumerate(names) if _category(n) == cat]
+        if not idxs:
+            continue
+        idxs.sort(key=lambda i: (RANKS.get(names[i], 10), i))
+        y += SEC_HEADER_H
+        for slot, app_idx in enumerate(idxs):
+            if app_idx == index:
+                col, row = slot % COLS, slot // COLS
+                x0 = PAD_X + col * (TILE_SZ + COL_GAP)
+                y0 = y + row * ROW_STEP
+                return x0 + TILE_SZ // 2, y0 + TILE_SZ // 2
+        rows = (len(idxs) + COLS - 1) // COLS
+        y += rows * ROW_STEP + SEC_GAP
+    return PAD_X + TILE_SZ // 2, 112 + SEC_HEADER_H + TILE_SZ // 2
 
 
 # Helpers for the scripted viewers (tools/run.py runs them): put after the

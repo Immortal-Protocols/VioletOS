@@ -35,11 +35,21 @@ fn wait(reg: usize, mask: u32, value: u32) -> bool {
 impl Bus {
     pub fn configure(&self) -> bool {
         write(self.vote, read(self.vote) | 0x13c0);
-        if !wait(self.branch, 1 << 31, 0)
-            || (read(self.engine + 0x68) >> 8) & 255 != 3
-            || read(self.engine + 0x40) & 1 != 0
-        {
+        if !wait(self.branch, 1 << 31, 0) || (read(self.engine + 0x68) >> 8) & 255 != 3 {
             return false;
+        }
+        // If a prior transaction left GENI SE2 busy, issue M_GENI_CMD_CANCEL (bit 2 = 4)
+        // then M_GENI_CMD_ABORT (bit 1 = 2) and clear pending IRQs.
+        if read(self.engine + 0x40) & 1 != 0 {
+            write(self.engine + 0x604, 4); // M_GENI_CMD_CANCEL
+            if !wait(self.engine + 0x40, 1, 0) {
+                write(self.engine + 0x604, 2); // M_GENI_CMD_ABORT
+                let _ = wait(self.engine + 0x40, 1, 0);
+            }
+            write(self.engine + 0x618, u32::MAX);
+            if read(self.engine + 0x40) & 1 != 0 {
+                return false;
+            }
         }
         // GPIOs 6 and 7 are SE2 SDA/SCL. Preserve drive strength and pull configuration.
         for gpio in [self.sda, self.scl] {
@@ -88,7 +98,12 @@ impl Bus {
                 return true;
             }
         }
-        write(self.engine + 0x604, 2);
+        write(self.engine + 0x604, 4); // M_GENI_CMD_CANCEL
+        if !wait(self.engine + 0x40, 1, 0) {
+            write(self.engine + 0x604, 2); // M_GENI_CMD_ABORT
+            let _ = wait(self.engine + 0x40, 1, 0);
+        }
+        write(self.engine + 0x618, u32::MAX);
         false
     }
     pub fn word(&self, address: u8, reg: u8) -> Option<u16> {
@@ -107,7 +122,12 @@ impl Bus {
                 return Some(read(self.engine + 0x780) as u16);
             }
         }
-        write(self.engine + 0x604, 2); // abort before the next measurement
+        write(self.engine + 0x604, 4); // M_GENI_CMD_CANCEL
+        if !wait(self.engine + 0x40, 1, 0) {
+            write(self.engine + 0x604, 2); // M_GENI_CMD_ABORT
+            let _ = wait(self.engine + 0x40, 1, 0);
+        }
+        write(self.engine + 0x618, u32::MAX);
         None
     }
 }

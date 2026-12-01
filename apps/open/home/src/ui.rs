@@ -1,30 +1,54 @@
-//! Flagship iOS 26 Liquid Glass Home Screen for VioletOS (Moto G Pure 720x1600):
-//! Twilight Ocean Horizon photographic wallpaper, 10 bespoke 3D glossy squircle
-//! icons, Liquid Glass Shield pill, 4-column spacious app grid, and floating
-//! frosted-glass dock — all cleanly below the 72 px front-camera notch bar.
+//! Home screen: Swiss Editorial Light categorized grid + Pixel-style bottom Agent mic.
 use std::collections::HashSet;
+use std::f32::consts::PI;
 
-use violet::paper::{self, sdf, CREAM, MUTED};
 use violet::{mix, rgb, Canvas, Color, Fonts, Rect, H, W};
 
 use crate::clock::Local;
 
-const WALLPAPER_JPG: &[u8] = include_bytes!("../assets/wallpaper.jpg");
-const ICON_LOCOMO: &[u8] = include_bytes!("../assets/icon_locomo.jpg");
-const ICON_AGENT: &[u8] = include_bytes!("../assets/icon_agent.jpg");
-const ICON_AFTERGLOW: &[u8] = include_bytes!("../assets/icon_afterglow.jpg");
-const ICON_HYPERNOVA: &[u8] = include_bytes!("../assets/icon_hypernova.jpg");
-const ICON_VIOLETCITY: &[u8] = include_bytes!("../assets/icon_violetcity.jpg");
-const ICON_BITCHAT: &[u8] = include_bytes!("../assets/icon_bitchat.jpg");
-const ICON_SKYBREAK: &[u8] = include_bytes!("../assets/icon_skybreak.jpg");
-const ICON_OBSKURA: &[u8] = include_bytes!("../assets/icon_obskura.jpg");
-const ICON_BUZZ: &[u8] = include_bytes!("../assets/icon_buzz.jpg");
-const ICON_SETTINGS: &[u8] = include_bytes!("../assets/icon_settings.jpg");
+// Swiss Editorial Light design tokens (matching violet-repos/src/style.rs)
+pub const BG_ALABASTER: Color = rgb(246, 245, 241);
+pub const CARD_WHITE: Color = rgb(255, 255, 255);
+pub const CARD_BORDER: Color = rgb(231, 229, 222);
+pub const DIVIDER: Color = rgb(228, 226, 218);
+pub const HERO_DARK: Color = rgb(28, 29, 34);
+pub const INK: Color = rgb(21, 21, 20);
+pub const INK_BODY: Color = rgb(71, 70, 66);
+pub const MUTED: Color = rgb(109, 107, 100);
+pub const DIM: Color = rgb(172, 170, 162);
+pub const OPEN_BG: Color = rgb(234, 232, 225);
+pub const COBALT: Color = rgb(43, 80, 216);
+pub const GOOD: Color = rgb(31, 122, 76);
+pub const AMBER: Color = rgb(224, 122, 22);
+pub const DANGER: Color = rgb(200, 56, 56);
+pub const VERMILION: Color = rgb(217, 83, 47);
 
-const WHITE: Color = rgb(0xf8, 0xf8, 0xff);
-const WHITE_DIM: Color = rgb(0xd0, 0xd4, 0xe4);
+pub fn swiss_card(c: &mut Canvas, r: Rect, radius: f32) {
+    c.round_rect(r, radius, CARD_BORDER);
+    c.round_rect(r.inset(1), (radius - 1.0).max(1.0), CARD_WHITE);
+}
 
-/// One app on the grid or dock.
+pub fn center_baseline(face: &violet::Face, r: Rect) -> i32 {
+    r.y0 + r.height() / 2 + (face.size() * 0.35) as i32
+}
+
+// Special hit indices (above apps.len())
+pub const PILL: usize = usize::MAX;
+pub const LOCK: usize = usize::MAX - 1;
+pub const MIC: usize = usize::MAX - 2;
+pub const MIC_END: usize = usize::MAX - 3;
+pub const MIC_OPEN: usize = usize::MAX - 4;
+pub const WIFI: usize = usize::MAX - 5;
+
+/// Apps that ship in /apps (kept for test compatibility).
+pub const BUILT_IN: [(&str, &str); 5] = [
+    ("ladybird", "Ladybird"),
+    ("agent", "Agent"),
+    ("music", "Music"),
+    ("bitchat", "Bitchat"),
+    ("settings", "Settings"),
+];
+
 #[derive(Clone, PartialEq)]
 pub struct App {
     pub name: String,
@@ -37,32 +61,14 @@ impl App {
     }
 }
 
-/// The apps that ship with the phone, in grid order, under these names; every
-/// other titled program in /apps (an app the agent installed) follows them.
-pub const BUILT_IN: [(&str, &str); 4] = [
-    ("ladybird", "Ladybird Browser"),
-    ("bitchat", "Bitchat"),
-    ("agent", "Violet Agent"),
-    ("settings", "Settings"),
-];
-
-/// The grid from /apps/.home ("name<TAB>title" lines): the built-in apps that
-/// are present, then the rest in the order they were installed.
-pub fn apps(listing: &str) -> Vec<App> {
-    let listed: Vec<(&str, &str)> = listing.lines().filter_map(|l| l.split_once('\t')).collect();
-    let built_in = BUILT_IN
-        .iter()
-        .filter(|(n, _)| listed.iter().any(|(l, _)| l == n))
-        .map(|(n, t)| App { name: n.to_string(), title: t.to_string() });
-    let has_locomo = listed.iter().any(|(name, _)| *name == "locomo");
-    let others = listed
-        .iter()
-        .filter(|(n, _)| *n != "home" && !(has_locomo && *n == "music") && !BUILT_IN.iter().any(|(b, _)| b == n))
-        .map(|(n, t)| App { name: n.to_string(), title: t.to_string() });
-    built_in.chain(others).take(MAX_APPS).collect()
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum WifiStatus {
+    #[default]
+    Off,
+    Loading,
+    Connected,
 }
 
-/// Violet Shield as the Open Runtime reports it ("shield" in /dev/violet/sys).
 #[derive(Clone, Default, PartialEq)]
 pub struct Shield {
     pub known: bool,
@@ -70,6 +76,54 @@ pub struct Shield {
     pub on: bool,
     pub linked: bool,
     pub warnings: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentPhase {
+    #[default]
+    Idle,
+    Connecting,
+    Listening,
+    Muted,
+    Speaking,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct AgentUi {
+    pub paired: bool,
+    pub phase: AgentPhase,
+    pub level: u8,
+    pub line: String,
+}
+
+impl AgentUi {
+    pub fn active(&self) -> bool {
+        self.phase != AgentPhase::Idle
+    }
+    pub fn animating(&self) -> bool {
+        matches!(self.phase, AgentPhase::Connecting | AgentPhase::Listening | AgentPhase::Speaking)
+    }
+    pub fn parse(ui_val: &str, line_val: &str, linked_fallback: bool) -> Self {
+        let mut parts = ui_val.trim().split('|');
+        let paired_s = parts.next().unwrap_or("");
+        let phase_s = parts.next().unwrap_or("");
+        let level_s = parts.next().unwrap_or("0");
+        let paired = match paired_s {
+            "1" => true,
+            "0" => false,
+            _ => linked_fallback,
+        };
+        let phase = match phase_s {
+            "connecting" => AgentPhase::Connecting,
+            "listening" => AgentPhase::Listening,
+            "muted" => AgentPhase::Muted,
+            "speaking" => AgentPhase::Speaking,
+            _ => AgentPhase::Idle,
+        };
+        let level = level_s.parse::<u8>().unwrap_or(0).min(100);
+        let line = line_val.trim().replace('~', " ");
+        Self { paired, phase, level, line }
+    }
 }
 
 pub struct State {
@@ -81,413 +135,626 @@ pub struct State {
     pub notice: Option<String>,
     pub can_lock: bool,
     pub shield: Shield,
+    pub wifi: WifiStatus,
     pub listening: bool,
+    pub agent: AgentUi,
+    pub anim_tick: u32,
     pub sheet: Option<crate::sheet::Sheet>,
 }
 
-pub const PILL: usize = usize::MAX;
-pub const LOCK: usize = usize::MAX - 1;
-pub const MAX_APPS: usize = 20;
-
-const DOCK_RECT: Rect = Rect::new(24, 1390, 696, 1564);
-const ICON_SIZE: i32 = 124;
-const GRID_COLS: [i32; 4] = [106, 275, 445, 614];
-const GRID_TOP: i32 = 340;
-const GRID_ROW_H: i32 = 210;
-const LABEL_WIDTH: i32 = 156;
-
-/// Up to 4 core apps pinned to the floating Liquid Glass dock.
-fn dock_indices(apps: &[App]) -> Vec<usize> {
-    let mut out = Vec::with_capacity(4);
-    let preferred = ["agent", "locomo", "bitchat", "settings"];
-    for &p in &preferred {
-        if out.len() >= 4 {
-            break;
-        }
-        // If both `locomo` and built-in `music` exist, prefer `locomo` in dock.
-        if p == "music" && apps.iter().any(|a| a.name == "locomo") {
+/// Parse `/apps/.home` lines ("name<TAB>title"), hiding internal/dock-removed apps.
+pub fn apps(listing: &str) -> Vec<App> {
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for line in listing.lines() {
+        let Some((name, title)) = line.split_once('\t') else { continue };
+        let name = name.trim();
+        let title = title.trim();
+        if name.is_empty() || name == "home" || name == "bitchat" || !seen.insert(name.to_string()) {
             continue;
         }
-        if let Some(i) = apps.iter().position(|a| a.name == p) {
-            if !out.contains(&i) {
-                out.push(i);
-            }
+        found.push(App { name: name.to_string(), title: title.to_string() });
+    }
+    // Prefer `locomo` over built-in `music` when both are present.
+    if found.iter().any(|a| a.name == "locomo") {
+        found.retain(|a| a.name != "music");
+    }
+    // Keep canonical order: built-ins in BUILT_IN order, then installed apps.
+    let mut out = Vec::with_capacity(found.len());
+    for &(bname, _) in &BUILT_IN {
+        if let Some(pos) = found.iter().position(|a| a.name == bname) {
+            out.push(found.remove(pos));
         }
     }
+    out.extend(found);
     out
 }
 
-fn centre(i: usize, apps: &[App]) -> (i32, i32, bool) {
-    let dock = dock_indices(apps);
-    if let Some(pos) = dock.iter().position(|&idx| idx == i) {
-        let n = dock.len().max(1) as i32;
-        let span = DOCK_RECT.width() - 32;
-        let step = span / n;
-        let cx = DOCK_RECT.x0 + 16 + step * pos as i32 + step / 2;
-        let cy = (DOCK_RECT.y0 + DOCK_RECT.y1) / 2;
-        return (cx, cy, true);
+/// Editorial display label for known apps.
+fn display_label(a: &App) -> &str {
+    match a.name.as_str() {
+        "locomo" | "music" => "Music",
+        "afterglow" => "TV",
+        "hypernova" => "Hypernova",
+        "moonlander" => "Moon Lander",
+        "orbit" => "Orbit",
+        "stack" => "Stack",
+        "violet-repos" => "App Store",
+        "agent" => "Agent",
+        "obskura" => "Camera",
+        "buzz" => "Chat",
+        "settings" => "Settings",
+        "skybreak" => "Skybreak",
+        "violetcity" => "Violet City",
+        _ => &a.title,
     }
-    let grid_pos = (0..i).filter(|idx| !dock.contains(idx)).count();
-    let col = grid_pos % 4;
-    let row = (grid_pos / 4) as i32;
-    let cy = GRID_TOP + row * GRID_ROW_H;
-    (GRID_COLS[col], cy, false)
 }
 
-pub fn tile_rect(i: usize, apps: &[App]) -> Rect {
-    let (cx, cy, in_dock) = centre(i, apps);
-    if in_dock {
-        Rect::new(cx - 72, cy - 72, cx + 72, cy + 72)
-    } else {
-        Rect::new(cx - 76, cy - 68, cx + 76, cy + 106)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Category {
+    Entertainment,
+    Games,
+    Apps,
+}
+
+fn category_of(name: &str) -> Category {
+    match name {
+        "locomo" | "music" | "afterglow" => Category::Entertainment,
+        "hypernova" | "moonlander" | "orbit" | "stack" | "skybreak" | "violetcity" => Category::Games,
+        _ => Category::Apps,
     }
+}
+
+fn rank_in_category(name: &str) -> usize {
+    match name {
+        "locomo" | "music" => 0,
+        "afterglow" => 1,
+        "hypernova" => 0,
+        "moonlander" => 1,
+        "orbit" => 2,
+        "stack" => 3,
+        "skybreak" => 4,
+        "violetcity" => 5,
+        "violet-repos" => 0,
+        "agent" => 1,
+        "obskura" => 2,
+        "buzz" => 3,
+        "settings" => 4,
+        _ => 10,
+    }
+}
+
+struct Section {
+    label: &'static str,
+    header_y: i32,
+    items: Vec<(usize, Rect)>, // (index into state.apps, icon rect)
+}
+
+const PAD_X: i32 = 34;
+const COLS: i32 = 4;
+const TILE_SZ: i32 = 136;
+const COL_GAP: i32 = 36; // 34 + 4*136 + 3*36 + 34 = 720!
+const ROW_STEP: i32 = 196;
+const SEC_HEADER_H: i32 = 44;
+const SEC_GAP: i32 = 24;
+
+pub fn wifi_rect() -> Rect {
+    Rect::new(430, 16, 472, 56)
 }
 
 pub fn pill_rect() -> Rect {
-    Rect::new(404, 102, 686, 176)
+    Rect::new(480, 16, W as i32 - 32, 56)
 }
 
 pub fn lock_rect() -> Rect {
-    Rect::new(556, 192, 686, 250)
+    Rect::new(W as i32 - 28 - 104, 66, W as i32 - 28, 94)
+}
+
+pub fn mic_center() -> (i32, i32) {
+    (W as i32 / 2, 1368)
+}
+
+pub fn mic_rect() -> Rect {
+    let (cx, cy) = mic_center();
+    Rect::new(cx - 108, cy - 108, cx + 108, cy + 108)
+}
+
+pub fn mic_end_rect() -> Rect {
+    let (cx, cy) = mic_center();
+    Rect::new(cx + 132, cy - 42, cx + 216, cy + 42)
+}
+
+pub fn transcript_rect() -> Rect {
+    Rect::new(42, 1144, W as i32 - 42, 1224)
+}
+
+pub fn mic_open_rect() -> Rect {
+    let tr = transcript_rect();
+    Rect::new(tr.x1 - 114, tr.y0 + 16, tr.x1 - 16, tr.y1 - 16)
+}
+
+fn layout(apps: &[App]) -> Vec<Section> {
+    let defs = [
+        (Category::Entertainment, "LISTEN & WATCH"),
+        (Category::Games, "PLAY"),
+        (Category::Apps, "APPS"),
+    ];
+    let mut y = 112;
+    let mut sections = Vec::new();
+    for (cat, label) in defs {
+        let mut idxs: Vec<usize> = apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| category_of(&a.name) == cat)
+            .map(|(i, _)| i)
+            .collect();
+        if idxs.is_empty() {
+            continue;
+        }
+        idxs.sort_by_key(|&i| (rank_in_category(&apps[i].name), i));
+        let header_y = y;
+        y += SEC_HEADER_H;
+        let mut items = Vec::with_capacity(idxs.len());
+        for (slot, app_idx) in idxs.into_iter().enumerate() {
+            let col = (slot as i32) % COLS;
+            let row = (slot as i32) / COLS;
+            let x0 = PAD_X + col * (TILE_SZ + COL_GAP);
+            let y0 = y + row * ROW_STEP;
+            items.push((app_idx, Rect::new(x0, y0, x0 + TILE_SZ, y0 + TILE_SZ)));
+        }
+        let rows = ((items.len() as i32) + COLS - 1) / COLS;
+        y += rows * ROW_STEP + SEC_GAP;
+        sections.push(Section { label, header_y, items });
+    }
+    sections
+}
+
+pub fn tile_rect(i: usize, apps: &[App]) -> Rect {
+    for sec in layout(apps) {
+        for (idx, r) in sec.items {
+            if idx == i {
+                return r;
+            }
+        }
+    }
+    Rect::new(PAD_X, 240, PAD_X + TILE_SZ, 240 + TILE_SZ)
 }
 
 pub fn hit(s: &State, x: i32, y: i32) -> Option<usize> {
-    if s.shield.known && pill_rect().contains(x, y) {
+    if wifi_rect().contains(x, y) {
+        return Some(WIFI);
+    }
+    if pill_rect().contains(x, y) {
         return Some(PILL);
     }
     if s.can_lock && lock_rect().contains(x, y) {
         return Some(LOCK);
     }
-    (0..s.apps.len()).find(|&i| tile_rect(i, &s.apps).contains(x, y))
-}
-
-pub fn region(s: &State, pressed: usize) -> Rect {
-    if pressed == PILL {
-        pill_rect().inset(-12)
-    } else if pressed == LOCK {
-        lock_rect().inset(-4)
-    } else {
-        tile_rect(pressed, &s.apps).inset(-10)
+    if mic_rect().contains(x, y) {
+        return Some(MIC);
     }
-}
-
-/// Pre-rendered rounded squircle icon (124x124 RGB + alpha mask).
-struct IconImg {
-    w: usize,
-    h: usize,
-    px: Vec<Color>,
-    alpha: Vec<u8>,
-}
-
-impl IconImg {
-    fn draw_centered(&self, c: &mut Canvas, cx: i32, cy: i32, dim: bool) {
-        let x0 = cx - self.w as i32 / 2;
-        let y0 = cy - self.h as i32 / 2;
-        let clip = c.clip();
-        let shadow = Rect::new(x0 + 2, y0 + 10, x0 + self.w as i32 - 2, y0 + self.h as i32 + 8);
-        if !shadow.intersect(clip).is_empty() {
-            c.round_rect_alpha(shadow, 30.0, rgb(0, 0, 0), 0.34);
-        }
-        for y in 0..self.h {
-            let dy = y0 + y as i32;
-            if dy < clip.y0 || dy >= clip.y1 {
-                continue;
-            }
-            for x in 0..self.w {
-                let dx = x0 + x as i32;
-                if dx < clip.x0 || dx >= clip.x1 {
-                    continue;
-                }
-                let idx = y * self.w + x;
-                let a = self.alpha[idx];
-                if a == 0 {
-                    continue;
-                }
-                let mut col = self.px[idx];
-                if dim {
-                    col = mix(col, rgb(0, 0, 0), 0.28);
-                }
-                if a == 255 {
-                    c.px[dy as usize * W + dx as usize] = col;
-                } else {
-                    c.blend8(dx, dy, col, a);
-                }
+    if s.agent.active() && mic_end_rect().contains(x, y) {
+        return Some(MIC_END);
+    }
+    if s.agent.active() && mic_open_rect().contains(x, y) {
+        return Some(MIC_OPEN);
+    }
+    for sec in layout(&s.apps) {
+        for (idx, r) in sec.items {
+            // Include the label area below the squircle for generous touch target
+            let tap = Rect::new(r.x0 - 8, r.y0 - 4, r.x1 + 8, r.y1 + 42);
+            if tap.contains(x, y) {
+                return Some(idx);
             }
         }
     }
+    None
 }
 
-fn decode_rgb(jpg: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
-    let mut dec = jpeg_decoder::Decoder::new(jpg);
-    let data = dec.decode().ok()?;
-    let info = dec.info()?;
-    Some((info.width as usize, info.height as usize, data))
-}
-
-fn build_wallpaper() -> Canvas {
-    let mut c = Canvas::new(W, H);
-    if let Some((sw, sh, data)) = decode_rgb(WALLPAPER_JPG) {
-        for y in 0..H {
-            let sy = (y * sh / H).min(sh - 1);
-            // Subtle top/bottom contrast scrim so status, clock, and dock pop cleanly
-            let scrim = if y < 280 {
-                0.26 * (1.0 - y as f32 / 280.0)
-            } else if y > 1300 {
-                0.28 * ((y - 1300) as f32 / 300.0)
-            } else {
-                0.0
-            };
-            for x in 0..W {
-                let sx = (x * sw / W).min(sw - 1);
-                let i = (sy * sw + sx) * 3;
-                let col = rgb(data[i], data[i + 1], data[i + 2]);
-                c.px[y * W + x] = if scrim > 0.001 { mix(col, rgb(6, 8, 18), scrim) } else { col };
-            }
-        }
-        return c;
+pub fn region(s: &State, i: usize) -> Rect {
+    if i == WIFI {
+        return wifi_rect().inset(-6);
     }
-    paper::wallpaper(W, H)
-}
-
-fn build_jpg_icon(jpg: &[u8]) -> Option<IconImg> {
-    let (sw, sh, data) = decode_rgb(jpg)?;
-    let size = ICON_SIZE as usize;
-    let r = 29.0f32;
-    let half = size as f32 * 0.5;
-    let mut px = Vec::with_capacity(size * size);
-    let mut alpha = Vec::with_capacity(size * size);
-    for y in 0..size {
-        let sy = (y * sh / size).min(sh - 1);
-        for x in 0..size {
-            let sx = (x * sw / size).min(sw - 1);
-            let i = (sy * sw + sx) * 3;
-            let mut col = rgb(data[i], data[i + 1], data[i + 2]);
-            let d = sdf::rbox(x as f32 + 0.5, y as f32 + 0.5, half, half, half, half, r);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            // Subtle iOS 26 specular glass edge highlight along top/left rim
-            let rim = (1.0 - (d + 1.0).abs()).max(0.0);
-            let top_light = (1.0 - (y as f32 / size as f32) * 1.15).clamp(0.0, 1.0);
-            if rim > 0.0 && top_light > 0.0 {
-                col = mix(col, WHITE, rim * (0.14 + 0.26 * top_light));
-            }
-            px.push(col);
-            alpha.push((cov * 255.0) as u8);
-        }
+    if i == PILL {
+        return pill_rect().inset(-6);
     }
-    Some(IconImg { w: size, h: size, px, alpha })
-}
-
-fn build_fallback_icon(fonts: &Fonts, title: &str) -> IconImg {
-    let size = ICON_SIZE as usize;
-    let mut tile = Canvas::new(size, size);
-    // Frosted violet-blue Liquid Glass fallback squircle with crisp initial
-    tile.gradient(tile.bounds(), rgb(56, 82, 178), rgb(92, 42, 152));
-    let ch = title.chars().next().unwrap_or('V').to_ascii_uppercase().to_string();
-    let face = fonts.bold(58.0);
-    face.centered(&mut tile, &ch, 0, size as i32, size as i32 / 2 + 20, WHITE);
-    let r = 29.0f32;
-    let half = size as f32 * 0.5;
-    let mut alpha = Vec::with_capacity(size * size);
-    for y in 0..size {
-        for x in 0..size {
-            let d = sdf::rbox(x as f32 + 0.5, y as f32 + 0.5, half, half, half, half, r);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            let rim = (1.0 - (d + 1.0).abs()).max(0.0);
-            if rim > 0.0 {
-                let idx = y * size + x;
-                tile.px[idx] = mix(tile.px[idx], WHITE, rim * 0.35);
-            }
-            alpha.push((cov * 255.0) as u8);
-        }
+    if i == LOCK {
+        return lock_rect().inset(-6);
     }
-    IconImg { w: size, h: size, px: tile.px.to_vec(), alpha }
-}
-
-fn icon_bytes(name: &str) -> Option<&'static [u8]> {
-    match name {
-        "locomo" | "music" => Some(ICON_LOCOMO),
-        "agent" => Some(ICON_AGENT),
-        "afterglow" => Some(ICON_AFTERGLOW),
-        "hypernova" => Some(ICON_HYPERNOVA),
-        "violetcity" => Some(ICON_VIOLETCITY),
-        "bitchat" => Some(ICON_BITCHAT),
-        "skybreak" => Some(ICON_SKYBREAK),
-        "obskura" => Some(ICON_OBSKURA),
-        "buzz" => Some(ICON_BUZZ),
-        "settings" => Some(ICON_SETTINGS),
-        _ => None,
+    if i == MIC || i == MIC_END || i == MIC_OPEN {
+        return Rect::new(0, 1128, W as i32, H as i32);
     }
+    let r = tile_rect(i, &s.apps);
+    Rect::new((r.x0 - 14).max(0), (r.y0 - 10).max(0), (r.x1 + 14).min(W as i32), (r.y1 + 52).min(H as i32))
 }
 
-pub struct Art {
-    wallpaper: Canvas,
-    icons: Vec<(String, IconImg)>,
-}
-
+pub struct Art;
 impl Art {
-    pub fn new() -> Art {
-        Art { wallpaper: build_wallpaper(), icons: Vec::new() }
+    pub fn new() -> Self {
+        Self
     }
-    pub fn prepare(&mut self, fonts: &Fonts, apps: &[App]) {
-        self.icons.retain(|(n, _)| apps.iter().any(|a| a.name == *n));
-        for a in apps {
-            if self.icons.iter().any(|(n, _)| *n == a.name) {
-                continue;
-            }
-            let img = icon_bytes(&a.name)
-                .and_then(build_jpg_icon)
-                .unwrap_or_else(|| build_fallback_icon(fonts, &a.title));
-            self.icons.push((a.name.clone(), img));
+    pub fn prepare(&mut self, _fonts: &Fonts, _apps: &[App]) {}
+}
+
+fn draw_vector_icon(c: &mut Canvas, f: &Fonts, name: &str, title: &str, r: Rect) {
+    let cx = (r.x0 + r.x1) as f32 * 0.5;
+    let cy = (r.y0 + r.y1) as f32 * 0.5;
+    match name {
+        // Music — bold vermilion beamed eighth-note
+        "locomo" | "music" => {
+            c.circle(cx - 20.0, cy + 22.0, 13.5, VERMILION);
+            c.circle(cx + 16.0, cy + 16.0, 13.5, VERMILION);
+            c.line(cx - 8.5, cy + 20.0, cx - 8.5, cy - 26.0, 8.0, VERMILION);
+            c.line(cx + 27.5, cy + 14.0, cx + 27.5, cy - 34.0, 8.0, VERMILION);
+            // Slanted top beam
+            c.line(cx - 11.0, cy - 25.0, cx + 30.0, cy - 33.0, 13.0, VERMILION);
+        }
+        // TV — bold amber TV lettermark
+        "afterglow" => {
+            f.bold(54.0).centered(c, "TV", r.x0, r.x1, cy as i32 + 19, AMBER);
+        }
+        // Hypernova — flat cobalt chevron + vermilion thrust triangle
+        "hypernova" => {
+            // Outer cobalt delta wing
+            c.triangle([[cx, cy - 38.0], [cx - 32.0, cy + 26.0], [cx, cy + 10.0]], COBALT);
+            c.triangle([[cx, cy - 38.0], [cx + 32.0, cy + 26.0], [cx, cy + 10.0]], COBALT);
+            // Vermilion thrust diamond below notch
+            c.triangle([[cx, cy + 16.0], [cx - 11.0, cy + 27.0], [cx, cy + 40.0]], VERMILION);
+            c.triangle([[cx, cy + 16.0], [cx + 11.0, cy + 27.0], [cx, cy + 40.0]], VERMILION);
+        }
+        // Moon Lander — flat gold dome + dark chassis/legs + vermilion thrust dot
+        "moonlander" => {
+            // Gold dome cabin
+            c.circle(cx, cy - 10.0, 24.0, AMBER);
+            c.fill(Rect::new(cx as i32 - 26, cy as i32 - 4, cx as i32 + 26, cy as i32 + 16), CARD_WHITE);
+            // Dark descent collar
+            c.round_rect(Rect::new(cx as i32 - 26, cy as i32 - 4, cx as i32 + 26, cy as i32 + 9), 5.0, HERO_DARK);
+            // Angled landing legs + footpads
+            c.line(cx - 16.0, cy + 7.0, cx - 28.0, cy + 30.0, 6.0, HERO_DARK);
+            c.line(cx + 16.0, cy + 7.0, cx + 28.0, cy + 30.0, 6.0, HERO_DARK);
+            c.line(cx - 35.0, cy + 30.0, cx - 21.0, cy + 30.0, 5.5, HERO_DARK);
+            c.line(cx + 21.0, cy + 30.0, cx + 35.0, cy + 30.0, 5.5, HERO_DARK);
+            // Vermilion thrust dot
+            c.circle(cx, cy + 24.0, 6.5, VERMILION);
+        }
+        // Orbit — cobalt planet + concentric orbital ring + vermilion comet
+        "orbit" => {
+            c.arc(cx, cy, 34.0, 4.5, 0.35, 2.0 * PI - 0.55, HERO_DARK);
+            c.circle(cx, cy, 18.0, COBALT);
+            c.circle(cx - 5.0, cy - 5.0, 6.0, mix(COBALT, CARD_WHITE, 0.45));
+            // Orbiting comet dot on upper-right of ring
+            c.circle(cx + 26.0, cy - 22.0, 8.0, VERMILION);
+        }
+        // Stack — 4 crisp Swiss architectural slabs rising in color
+        "stack" => {
+            let b = cy as i32;
+            let x = cx as i32;
+            c.round_rect(Rect::new(x - 36, b + 16, x + 36, b + 30), 4.0, HERO_DARK);
+            c.round_rect(Rect::new(x - 30, b - 1, x + 30, b + 13), 4.0, COBALT);
+            c.round_rect(Rect::new(x - 24, b - 18, x + 24, b - 4), 4.0, AMBER);
+            c.round_rect(Rect::new(x - 14, b - 35, x + 22, b - 21), 4.0, VERMILION);
+        }
+        // Agent (Rose) — Swiss obsidian halo + cobalt 4-point spark
+        "agent" => {
+            c.circle(cx, cy, 34.0, HERO_DARK);
+            // Crisp 4-point spark star in white + cobalt core
+            c.triangle([[cx, cy - 22.0], [cx - 7.0, cy], [cx + 7.0, cy]], CARD_WHITE);
+            c.triangle([[cx, cy + 22.0], [cx - 7.0, cy], [cx + 7.0, cy]], CARD_WHITE);
+            c.triangle([[cx - 22.0, cy], [cx, cy - 7.0], [cx, cy + 7.0]], CARD_WHITE);
+            c.triangle([[cx + 22.0, cy], [cx, cy - 7.0], [cx, cy + 7.0]], CARD_WHITE);
+            c.circle(cx, cy, 6.5, COBALT);
+        }
+        // App Store — clean 3-bar geometric cobalt A
+        "violet-repos" => {
+            c.line(cx, cy - 32.0, cx - 28.0, cy + 30.0, 10.0, COBALT);
+            c.line(cx, cy - 32.0, cx + 28.0, cy + 30.0, 10.0, COBALT);
+            c.line(cx - 26.0, cy + 12.0, cx + 26.0, cy + 12.0, 9.5, COBALT);
+        }
+        // Camera — classic minimalist obsidian camera silhouette + white ring + cobalt lens
+        "obskura" => {
+            // Top viewfinder bump
+            c.round_rect(Rect::new(cx as i32 - 18, cy as i32 - 30, cx as i32 + 18, cy as i32 - 14), 6.0, HERO_DARK);
+            // Camera body
+            c.round_rect(Rect::new(cx as i32 - 38, cy as i32 - 20, cx as i32 + 38, cy as i32 + 30), 12.0, HERO_DARK);
+            // Crisp white lens ring + cobalt glass center
+            c.circle(cx, cy + 5.0, 17.5, CARD_WHITE);
+            c.circle(cx, cy + 5.0, 11.5, COBALT);
+            // Tiny shutter dot
+            c.circle(cx + 25.0, cy - 9.0, 3.2, CARD_WHITE);
+        }
+        // Chat — two offset conversation pills (emerald top-left + cobalt bottom-right)
+        "buzz" => {
+            c.round_rect(Rect::new(cx as i32 - 34, cy as i32 - 22, cx as i32 + 12, cy as i32 + 2), 12.0, GOOD);
+            c.round_rect(Rect::new(cx as i32 - 12, cy as i32 + 2, cx as i32 + 34, cy as i32 + 26), 12.0, COBALT);
+        }
+        // Settings — two bold Swiss slider tracks (obsidian top + vermilion bottom)
+        "settings" => {
+            // Top track + obsidian knob right
+            c.round_rect(Rect::new(cx as i32 - 34, cy as i32 - 19, cx as i32 + 34, cy as i32 - 11), 4.0, DIVIDER);
+            c.round_rect(Rect::new(cx as i32 - 34, cy as i32 - 19, cx as i32 + 10, cy as i32 - 11), 4.0, HERO_DARK);
+            c.circle(cx + 12.0, cy - 15.0, 11.5, HERO_DARK);
+            // Bottom track + vermilion knob left
+            c.round_rect(Rect::new(cx as i32 - 34, cy as i32 + 11, cx as i32 + 34, cy as i32 + 19), 4.0, DIVIDER);
+            c.round_rect(Rect::new(cx as i32 - 12, cy as i32 + 11, cx as i32 + 34, cy as i32 + 19), 4.0, VERMILION);
+            c.circle(cx - 12.0, cy + 15.0, 11.5, VERMILION);
+        }
+        // Fallback geometric Swiss monogram
+        _ => {
+            let letter = title.chars().next().unwrap_or('V').to_uppercase().to_string();
+            c.circle(cx, cy, 30.0, OPEN_BG);
+            f.bold(38.0).centered(c, &letter, r.x0, r.x1, cy as i32 + 14, COBALT);
         }
     }
 }
 
-pub fn draw_clipped(c: &mut Canvas, f: &Fonts, art: &Art, s: &State, r: Rect) {
-    c.set_clip(r);
-    draw(c, f, art, s);
-    c.reset_clip();
+fn draw_mic_glyph(c: &mut Canvas, cx: f32, cy: f32, ink: Color, slashed: bool) {
+    // 2x bold mic capsule
+    c.round_rect(Rect::new(cx as i32 - 18, cy as i32 - 42, cx as i32 + 18, cy as i32 + 8), 18.0, ink);
+    // U-cradle arc around bottom of capsule (Canvas::arc uses math Y-up angles, so PI..2*PI is bottom!)
+    c.arc(cx, cy - 5.0, 33.0, 7.2, PI + 0.14, 2.0 * PI - 0.14, ink);
+    // Stem + base bar
+    c.line(cx, cy + 28.0, cx, cy + 45.0, 7.2, ink);
+    c.line(cx - 22.0, cy + 45.0, cx + 22.0, cy + 45.0, 7.2, ink);
+    if slashed {
+        c.line(cx - 40.0, cy - 38.0, cx + 40.0, cy + 42.0, 8.0, CARD_WHITE);
+    }
+}
+
+fn draw_agent_dock(c: &mut Canvas, f: &Fonts, s: &State) {
+    let (cx, cy) = mic_center();
+    let fcx = cx as f32;
+    let fcy = cy as f32;
+    let phase = s.agent.phase;
+    let tick = s.anim_tick as f32;
+
+    // 1. Subtle screen-edge glow when actively Listening or Speaking
+    if matches!(phase, AgentPhase::Listening | AgentPhase::Speaking) {
+        let glow = if phase == AgentPhase::Listening { GOOD } else { COBALT };
+        c.round_rect_alpha(Rect::new(0, H as i32 - 18, W as i32, H as i32), 0.0, glow, 0.22);
+        c.round_rect_alpha(Rect::new(0, H as i32 - 6, W as i32, H as i32), 0.0, glow, 0.45);
+    }
+
+    // 2. Compact white live transcript pill above the mic button when active
+    if s.agent.active() {
+        let tr = transcript_rect();
+        c.round_rect(tr, 22.0, CARD_BORDER);
+        c.round_rect(tr.inset(1), 21.0, CARD_WHITE);
+
+        let dot_col = match phase {
+            AgentPhase::Listening => GOOD,
+            AgentPhase::Speaking => COBALT,
+            AgentPhase::Muted => DANGER,
+            AgentPhase::Connecting => AMBER,
+            AgentPhase::Idle => DIM,
+        };
+        c.circle((tr.x0 + 26) as f32, (tr.y0 + tr.y1) as f32 * 0.5, 5.5, dot_col);
+
+        let default_line = match phase {
+            AgentPhase::Connecting => "Connecting to Violet Agent...",
+            AgentPhase::Listening => "Listening...",
+            AgentPhase::Muted => "Microphone muted",
+            AgentPhase::Speaking => "Speaking...",
+            AgentPhase::Idle => "",
+        };
+        let shown = if s.agent.line.is_empty() { default_line } else { &s.agent.line };
+        let clipped: String = shown.chars().take(34).collect();
+        f.regular(23.0).draw(c, &clipped, tr.x0 + 44, tr.y0 + 49, INK);
+
+        // Open pill on right of transcript bar
+        let ob = mic_open_rect();
+        let ob_bg = if s.pressed == Some(MIC_OPEN) { DIVIDER } else { OPEN_BG };
+        c.round_rect(ob, 16.0, ob_bg);
+        f.bold(20.0).centered(c, "Open", ob.x0, ob.x1, ob.y0 + 31, INK);
+    }
+
+    // 3. Animated waveform bars flanking the mic when Listening / Speaking
+    if matches!(phase, AgentPhase::Listening | AgentPhase::Speaking) {
+        let bar_col = if phase == AgentPhase::Listening { GOOD } else { COBALT };
+        let amp = (s.agent.level as f32 / 100.0).max(0.28);
+        for side in [-1.0f32, 1.0f32] {
+            for k in 0..4 {
+                let bx = fcx + side * (126.0 + k as f32 * 18.0);
+                let wave = (tick * 0.32 + k as f32 * 1.15 + if side > 0.0 { 0.7 } else { 0.0 }).sin() * 0.5 + 0.5;
+                let half_h = (10.0 + wave * 34.0 * amp) as i32;
+                c.round_rect(Rect::new(bx as i32 - 3, cy - half_h, bx as i32 + 3, cy + half_h), 3.0, bar_col);
+            }
+        }
+    }
+
+    // 4. Pulsing soft halo behind the main mic button when active
+    if matches!(phase, AgentPhase::Listening | AgentPhase::Speaking) {
+        let halo_col = if phase == AgentPhase::Listening { GOOD } else { COBALT };
+        let pulse = (tick * 0.2).sin() * 0.5 + 0.5;
+        c.circle(fcx, fcy, 108.0 + pulse * 16.0, mix(BG_ALABASTER, halo_col, 0.16));
+    }
+
+    // 5. Outer tactile white ring + soft elevation shadow
+    let pressed = s.pressed == Some(MIC);
+    let dy = if pressed { 3.0 } else { 0.0 };
+    c.circle(fcx, fcy + 9.0, 104.0, mix(BG_ALABASTER, INK, 0.07));
+    c.circle(fcx, fcy + dy, 102.0, CARD_BORDER);
+    c.circle(fcx, fcy + dy, 100.0, CARD_WHITE);
+
+    // 6. Spinning amber arc when Connecting
+    if phase == AgentPhase::Connecting {
+        let start = (tick * 0.25) % (2.0 * PI);
+        c.arc(fcx, fcy + dy, 94.0, 5.5, start, start + 1.8, AMBER);
+    }
+
+    // 7. Inner hardware dial core (Obsidian Idle, Emerald Listening, Coral Muted, Cobalt Speaking)
+    let core_col = match phase {
+        AgentPhase::Idle | AgentPhase::Connecting => HERO_DARK,
+        AgentPhase::Listening => GOOD,
+        AgentPhase::Muted => DANGER,
+        AgentPhase::Speaking => COBALT,
+    };
+    let core_col = if pressed { mix(core_col, INK, 0.22) } else { core_col };
+    c.circle(fcx, fcy + dy, 84.0, core_col);
+    draw_mic_glyph(c, fcx, fcy + dy, CARD_WHITE, phase == AgentPhase::Muted);
+
+    // 8. Circular coral `×` End button to the right of mic when active
+    if s.agent.active() {
+        let er = mic_end_rect();
+        let ex = (er.x0 + er.x1) as f32 * 0.5;
+        let ey = (er.y0 + er.y1) as f32 * 0.5;
+        let ebg = if s.pressed == Some(MIC_END) { DANGER } else { mix(CARD_WHITE, DANGER, 0.14) };
+        let ef = if s.pressed == Some(MIC_END) { CARD_WHITE } else { DANGER };
+        c.circle(ex, ey, 36.0, CARD_BORDER);
+        c.circle(ex, ey, 34.5, ebg);
+        c.line(ex - 11.0, ey - 11.0, ex + 11.0, ey + 11.0, 4.0, ef);
+        c.line(ex + 11.0, ey - 11.0, ex - 11.0, ey + 11.0, 4.0, ef);
+    }
+
+    // 9. Clean tracked label beneath button
+    let label = match phase {
+        AgentPhase::Idle => "TAP TO TALK",
+        AgentPhase::Connecting => "CONNECTING...",
+        AgentPhase::Listening => "LISTENING  ·  TAP TO MUTE",
+        AgentPhase::Muted => "MUTED  ·  TAP TO UNMUTE",
+        AgentPhase::Speaking => "SPEAKING  ·  TAP TO INTERRUPT",
+    };
+    f.bold(19.0).centered(c, label, 40, W as i32 - 40, cy + 138, MUTED);
 }
 
 pub fn draw(c: &mut Canvas, f: &Fonts, art: &Art, s: &State) {
-    c.copy_rows(&art.wallpaper, 0, H as i32);
-    grid(c, f, art, s);
-    if let Some(sheet) = &s.sheet {
-        crate::sheet::draw_sheet(c, f, sheet);
+    c.reset_clip();
+    draw_inner(c, f, art, s);
+}
+
+pub fn draw_clipped(c: &mut Canvas, f: &Fonts, art: &Art, s: &State, clip: Rect) {
+    c.set_clip(clip);
+    draw_inner(c, f, art, s);
+    c.reset_clip();
+}
+
+fn draw_wifi_badge(c: &mut Canvas, s: &State) {
+    let wr = wifi_rect();
+    let wbg = if s.pressed == Some(WIFI) { OPEN_BG } else { CARD_WHITE };
+    c.round_rect(wr, 20.0, CARD_BORDER);
+    c.round_rect(wr.inset(1), 19.0, wbg);
+
+    let cx = (wr.x0 + wr.x1) as f32 * 0.5;
+    let cy = (wr.y0 + wr.y1) as f32 * 0.5 + 7.5;
+    let a0 = PI * 0.25;
+    let a1 = PI * 0.75;
+
+    match s.wifi {
+        WifiStatus::Connected => {
+            c.circle(cx, cy, 2.4, GOOD);
+            c.arc(cx, cy, 7.2, 2.5, a0, a1, GOOD);
+            c.arc(cx, cy, 12.2, 2.5, a0, a1, GOOD);
+            c.arc(cx, cy, 17.2, 2.5, a0, a1, GOOD);
+        }
+        WifiStatus::Loading => {
+            let step = (s.anim_tick / 2) % 4;
+            let c0 = COBALT;
+            let c1 = if step >= 1 { COBALT } else { DIVIDER };
+            let c2 = if step >= 2 { COBALT } else { DIVIDER };
+            let c3 = if step >= 3 { COBALT } else { DIVIDER };
+            c.circle(cx, cy, 2.4, c0);
+            c.arc(cx, cy, 7.2, 2.5, a0, a1, c1);
+            c.arc(cx, cy, 12.2, 2.5, a0, a1, c2);
+            c.arc(cx, cy, 17.2, 2.5, a0, a1, c3);
+        }
+        WifiStatus::Off => {
+            c.circle(cx, cy, 2.3, DIM);
+            c.arc(cx, cy, 7.2, 2.3, a0, a1, DIM);
+            c.arc(cx, cy, 12.2, 2.3, a0, a1, DIM);
+            c.arc(cx, cy, 17.2, 2.3, a0, a1, DIM);
+            c.line(cx - 9.5, cy - 14.5, cx + 9.5, cy + 2.5, 2.5, MUTED);
+        }
     }
 }
 
-fn glass_rect(c: &mut Canvas, r: Rect, radius: f32, tint: Color, fill_alpha: f32) {
-    let clip = c.clip();
-    let shadow = r.offset(0, 6);
-    if !shadow.intersect(clip).is_empty() {
-        c.round_rect_alpha(shadow, radius, rgb(0, 0, 0), 0.24);
+fn draw_inner(c: &mut Canvas, f: &Fonts, _art: &Art, s: &State) {
+    c.fill(c.bounds(), BG_ALABASTER);
+
+    // 1. Top status header flanking the center teardrop camera (x ≈ 310..410, y = 0..72)
+    // Left ear: blank until live time & date arrive, centered between corner and camera (cx = 172).
+    if let Some(t) = &s.now {
+        let left_cx = 172;
+        let hm = format!("{:02}:{:02}", t.hour, t.minute);
+        let d = t.date();
+        let hm_w = f.bold(24.0).width(&hm);
+        let d_w = f.regular(22.0).width(&d);
+        let total = hm_w + 10 + d_w;
+        let x0 = (left_cx - total / 2).max(48);
+        f.bold(24.0).draw(c, &hm, x0, 44, INK);
+        f.regular(22.0).draw(c, &d, x0 + hm_w + 10, 44, MUTED);
     }
-    let area = r.intersect(clip);
-    if area.is_empty() {
-        return;
+
+    // Right of camera: Wi-Fi status badge + Shield hairline white pill
+    draw_wifi_badge(c, s);
+    let pr = pill_rect();
+    let pbg = if s.pressed == Some(PILL) { OPEN_BG } else { CARD_WHITE };
+    c.round_rect(pr, 20.0, CARD_BORDER);
+    c.round_rect(pr.inset(1), 19.0, pbg);
+    let (dot_col, text) = if s.shield.warnings > 0 {
+        (DANGER, format!("Shield · {} alert{}", s.shield.warnings, if s.shield.warnings == 1 { "" } else { "s" }))
+    } else if s.shield.linked {
+        (GOOD, "Shield · Linked".to_string())
+    } else if s.shield.known && !s.shield.on {
+        (DIM, "Shield · Off".to_string())
+    } else {
+        (DIM, "Shield · Waiting".to_string())
+    };
+    c.circle((pr.x0 + 18) as f32, (pr.y0 + pr.y1) as f32 * 0.5, 4.8, dot_col);
+    f.regular(19.0).draw(c, &text, pr.x0 + 30, pr.y0 + 27, INK_BODY);
+
+    // Optional Lock pill when passcode is set
+    if s.can_lock {
+        let lr = lock_rect();
+        let lbg = if s.pressed == Some(LOCK) { DIVIDER } else { OPEN_BG };
+        c.round_rect(lr, 16.0, lbg);
+        f.bold(19.0).centered(c, "Lock", lr.x0, lr.x1, lr.y0 + 22, INK_BODY);
     }
-    c.round_rect_alpha(r, radius, tint, fill_alpha);
-    // Crisp specular glass rim
-    let cx = (r.x0 + r.x1) as f32 * 0.5;
-    let cy = (r.y0 + r.y1) as f32 * 0.5;
-    let hx = r.width() as f32 * 0.5;
-    let hy = r.height() as f32 * 0.5;
-    for y in area.y0..area.y1 {
-        let top = (1.0 - (y - r.y0) as f32 / r.height().max(1) as f32).clamp(0.0, 1.0);
-        for x in area.x0..area.x1 {
-            let d = sdf::rbox(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hx, hy, radius);
-            let rim = (1.0 - (d + 0.75).abs()).max(0.0);
-            if rim > 0.01 {
-                c.blend(x, y, WHITE, rim * (0.18 + 0.28 * top * top));
+
+    // 2. Categorized 4-column Swiss grid
+    let sections = layout(&s.apps);
+    for sec in &sections {
+        f.bold(18.0).draw(c, sec.label, PAD_X, sec.header_y + 18, MUTED);
+        c.fill(Rect::new(PAD_X, sec.header_y + 28, W as i32 - PAD_X, sec.header_y + 29), DIVIDER);
+
+        for &(idx, r) in &sec.items {
+            let a = &s.apps[idx];
+            let pressed = s.pressed == Some(idx);
+            let tr = if pressed { r.offset(0, 2) } else { r };
+
+            // Soft elevation shadow + 1px hairline white squircle
+            if !pressed {
+                c.round_rect_alpha(r.offset(0, 5), 32.0, INK, 0.05);
+            }
+            c.round_rect(tr, 32.0, CARD_BORDER);
+            c.round_rect(tr.inset(1), 31.0, if pressed { OPEN_BG } else { CARD_WHITE });
+
+            // Crisp vector icon inside the white squircle
+            draw_vector_icon(c, f, &a.name, &a.title, tr);
+
+            // Clean centered label
+            let lbl = display_label(a);
+            f.regular(22.0).centered(c, lbl, tr.x0 - 12, tr.x1 + 12, tr.y1 + 28, INK);
+
+            // Crisp cobalt bar under active running app
+            if s.running.contains(&a.path()) {
+                let cx = (tr.x0 + tr.x1) / 2;
+                c.round_rect(Rect::new(cx - 12, tr.y1 + 38, cx + 12, tr.y1 + 42), 2.0, COBALT);
             }
         }
     }
-}
 
-fn grid(c: &mut Canvas, f: &Fonts, art: &Art, s: &State) {
-    // Hero Date + Clock below 72 px notch bar
-    let date = s.now.as_ref().map(|t| t.date()).unwrap_or_else(|| "VioletOS".to_string());
-    let date_face = f.bold(44.0);
-    let max_w = pill_rect().x0 - if s.listening { 92 } else { 60 };
-    let date_face = f.bold(44.0 * (max_w as f32 / date_face.width(&date).max(1) as f32).min(1.0));
-    date_face.draw(c, &date, 42, 154, rgb(0, 0, 0));
-    date_face.draw(c, &date, 40, 152, WHITE);
-
-    if let Some(t) = &s.now {
-        let clock_s = format!("{:02}:{:02}", t.hour, t.minute);
-        let cf = f.medium(26.0);
-        cf.draw(c, &clock_s, 42, 194, rgb(0, 0, 0));
-        cf.draw(c, &clock_s, 40, 192, WHITE_DIM);
+    // Optional error banner above Agent dock
+    if let Some(err) = &s.launch_error {
+        let er = Rect::new(42, 1152, W as i32 - 42, 1208);
+        c.round_rect(er, 16.0, DANGER);
+        c.round_rect(er.inset(1), 15.0, CARD_WHITE);
+        f.regular(21.0).centered(c, err, er.x0 + 14, er.x1 - 14, er.y0 + 36, DANGER);
     }
 
-    pill(c, f, s);
+    // 3. Pixel-style bottom Agent voice control
+    draw_agent_dock(c, f, s);
 
-    if s.listening {
-        let (mx, top) = (pill_rect().x0 as f32 - 22.0, pill_rect().y0 as f32 + 20.0);
-        c.line(mx, top + 6.0, mx, top + 16.0, 12.0, paper::GOOD);
-        c.circle(mx, top + 6.0, 6.0, paper::GOOD);
-        c.circle(mx, top + 16.0, 6.0, paper::GOOD);
-        c.arc(mx, top + 15.0, 11.0, 3.0, -std::f32::consts::PI, 0.0, paper::GOOD);
-        c.line(mx, top + 26.0, mx, top + 31.0, 3.0, paper::GOOD);
+    // 4. Power sheet overlay
+    if let Some(sheet) = &s.sheet {
+        crate::sheet::draw_sheet(c, f, sheet);
     }
-
-    // Optional notice / launch error line
-    let line_w = if s.can_lock { lock_rect().x0 - 60 } else { W as i32 - 80 };
-    if let Some(message) = &s.launch_error {
-        let face = f.medium(24.0);
-        face.draw(c, &face.fit(message, line_w), 40, 238, paper::ALERT);
-    } else if let Some(notice) = &s.notice {
-        let face = f.regular(24.0);
-        face.draw(c, &face.fit(notice, line_w), 40, 238, WHITE_DIM);
-    }
-
-    if s.can_lock {
-        let r = lock_rect();
-        let pressed = s.pressed == Some(LOCK);
-        glass_rect(c, r, 28.0, rgb(18, 22, 42), if pressed { 0.62 } else { 0.42 });
-        let face = f.medium(25.0);
-        face.centered(c, "Lock", r.x0, r.x1, r.y0 + 38, WHITE);
-    }
-
-    // Floating Liquid Glass Dock at bottom
-    if !dock_indices(&s.apps).is_empty() {
-        glass_rect(c, DOCK_RECT, 44.0, rgb(18, 22, 44), 0.44);
-    }
-
-    // Draw all apps (grid + dock)
-    let label = f.medium(24.0);
-    for (i, a) in s.apps.iter().enumerate() {
-        let (cx, cy, in_dock) = centre(i, &s.apps);
-        let pressed = s.pressed == Some(i);
-        if let Some((_, img)) = art.icons.iter().find(|(n, _)| *n == a.name) {
-            img.draw_centered(c, cx, cy + if pressed { 3 } else { 0 }, pressed);
-        }
-        if !in_dock {
-            let text = label.fit(&a.title, LABEL_WIDTH);
-            let (left, right) = (cx - LABEL_WIDTH / 2, cx + LABEL_WIDTH / 2);
-            label.centered(c, &text, left + 1, right + 1, cy + 92, rgb(0, 0, 0));
-            label.centered(c, &text, left, right, cy + 90, if pressed { WHITE_DIM } else { WHITE });
-        }
-        if s.running.contains(&a.path()) {
-            let dot_y = if in_dock { cy as f32 + 72.0 } else { cy as f32 + 104.0 };
-            c.circle(cx as f32, dot_y, 3.5, WHITE);
-        }
-    }
-}
-
-/// Liquid Glass Shield pill in the top-right.
-fn pill(c: &mut Canvas, f: &Fonts, s: &State) {
-    if !s.shield.known {
-        return;
-    }
-    let r = pill_rect();
-    let alert = s.shield.warnings > 0;
-    let pressed = s.pressed == Some(PILL);
-    let tint = if alert { rgb(120, 48, 24) } else { rgb(18, 22, 46) };
-    glass_rect(c, r, 37.0, tint, if pressed { 0.65 } else { 0.46 });
-
-    let dot_col = if alert {
-        rgb(0xfb, 0x71, 0x85)
-    } else if s.shield.linked {
-        rgb(0x34, 0xd3, 0x99)
-    } else {
-        MUTED
-    };
-    c.circle((r.x0 + 34) as f32, (r.y0 + r.height() / 2) as f32, 7.0, dot_col);
-
-    let text = if alert {
-        let count = s.shield.warnings;
-        let suffix = if count == 1 { "" } else { "s" };
-        format!("Shield · {count} alert{suffix}")
-    } else if s.shield.linked {
-        "Shield · Linked".to_string()
-    } else if !s.shield.on {
-        "Shield · Off".to_string()
-    } else {
-        "Shield · Waiting".to_string()
-    };
-    let face = f.medium(25.0);
-    let max_width = r.width() - 68;
-    let face = f.medium(25.0 * (max_width as f32 / face.width(&text).max(1) as f32).min(1.0));
-    face.draw(c, &text, r.x0 + 54, r.y0 + 46, if s.shield.linked || alert { WHITE } else { CREAM });
 }

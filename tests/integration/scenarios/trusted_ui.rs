@@ -37,8 +37,8 @@ fn the_band_stays_the_runtimes_over_a_full_screen_app() {
     let mut w = phone();
     assert!(!w.locked(), "locked with no passcode set");
     assert_eq!(w.logged("trusted ui: locked"), 0);
-    // Home is an app in front: the band is drawn above it.
-    assert_eq!(w.screen.pixel(700, 2), BAND_BG);
+    // Home owns y = 0..H when idle so its header flanks the camera notch;
+    // any other app gets the trusted BAND_H system strip above it.
     let probe = w.open_app("uiprobe");
     for _ in 0..10 {
         w.present(probe, RED);

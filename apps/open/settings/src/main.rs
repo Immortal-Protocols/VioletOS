@@ -315,13 +315,63 @@ fn main() {
             pages::draw(c, &fonts, &app.view());
         }
     };
+    let slide = |screen: &mut Screen, c: &mut Canvas, from: &Canvas, to: &Canvas, push: bool| {
+        let w = violet::W;
+        let h = violet::H;
+        let steps = 10;
+        let start = Instant::now();
+        let dur = Duration::from_millis(190);
+        for step in 1..=steps {
+            let t = (step as f32 / steps as f32).clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - t).powi(3); // ease-out cubic
+            let (bg_src, fg_src, bg_off, fg_x) = if push {
+                // Outgoing menu glides -26% left; incoming subpage slides in from right
+                (from, to, -((e * (w as f32 * 0.26)) as isize), ((1.0 - e) * w as f32) as usize)
+            } else {
+                // Outgoing subpage slides out right; incoming menu glides in from -26%
+                (to, from, -(((1.0 - e) * (w as f32 * 0.26)) as isize), (e * w as f32) as usize)
+            };
+            let split = fg_x.min(w);
+            for y in 0..h {
+                let row = y * w;
+                // Left portion: parallax background screen
+                for x in 0..split {
+                    let sx = (x as isize - bg_off).clamp(0, (w - 1) as isize) as usize;
+                    c.px[row + x] = bg_src.px[row + sx];
+                }
+                // Right portion: sliding foreground screen
+                if split < w {
+                    let count = w - split;
+                    c.px[row + split..row + w].copy_from_slice(&fg_src.px[row..row + count]);
+                }
+            }
+            screen.show_all(c);
+            let target = dur.mul_f32(t);
+            if let Some(rem) = target.checked_sub(start.elapsed()) {
+                std::thread::sleep(rem);
+            }
+        }
+    };
+    let mut from_buf = Canvas::new(violet::W, violet::H);
+    let mut to_buf = Canvas::new(violet::W, violet::H);
+    let mut last_section = app.section;
     let mut dirty = true;
     let mut last_poll = Instant::now();
     let mut wifi_poll = Instant::now();
     loop {
         if dirty {
-            draw(&mut c, &app);
-            screen.show_all(&c);
+            if app.section != last_section && (last_section == Section::Menu || app.section == Section::Menu) {
+                let push = last_section == Section::Menu;
+                from_buf.px.copy_from_slice(&c.px);
+                draw(&mut to_buf, &app);
+                slide(&mut screen, &mut c, &from_buf, &to_buf, push);
+                c.px.copy_from_slice(&to_buf.px);
+                last_section = app.section;
+            } else {
+                draw(&mut c, &app);
+                screen.show_all(&c);
+                last_section = app.section;
+            }
             dirty = false;
         }
         let animating = (app.section == Section::Wifi && app.wifi.animating())

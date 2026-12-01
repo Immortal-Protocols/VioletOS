@@ -552,9 +552,9 @@ void prepare(const void *dt)
 #ifdef __aarch64__
     probe_stage(3);
 #endif
-    show_previous(previous);
     if (previous >= 1 && previous <= 5) {
         // Make a failed boot's disk record readable even in a rapid reboot loop.
+        show_previous(previous);
         unsigned start = ticks();
         while (ticks() - start < 8000u*ticks_per_ms) boot_progress();
     }
@@ -652,9 +652,7 @@ void prepare(const void *dt)
     *(volatile uint32_t *)0x10001084 = 1u << 8;
     __asm__ volatile("dsb sy" ::: "memory");
 #endif
-    volatile uint32_t *pixels=(volatile uint32_t *)fb;
-    for (unsigned y=32; y<64; ++y)
-        for (unsigned x=0; x<720; ++x) pixels[y*720+x]=0xffffffff;
+    // Keep logo_a's clean Violet OS splash intact across loader handoff.
 #if defined(VIOLET_MOTO) && defined(__aarch64__)
     // AArch64 (loader64.S): the kernel is staged and moved into place by the
     // trampoline (its destination, 0x40000000 to the end of its zeroed data,

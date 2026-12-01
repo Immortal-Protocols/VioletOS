@@ -672,6 +672,14 @@ impl Display {
 
     /// After every request: overlays coming and going (covering the client
     /// or giving its rows back), an answered prompt, and the drawing.
+    fn is_home_full(&self, mode: Mode) -> bool {
+        mode == Mode::App
+            && self.band.app
+            && !self.band.installed
+            && self.band.indicators == 0
+            && self.band.title[..self.band.len].eq_ignore_ascii_case(b"Home")
+    }
+
     fn settle(&mut self, hw: &mut impl Board, now: u64) {
         if let Some((pid, allow)) = self.ui.answer.take() {
             if self.ui.answer_by == BLUETOOTH {
@@ -706,6 +714,14 @@ impl Display {
             self.wait = wait;
             self.dirty |= mode != Mode::App;
         }
+        // Home owns the full screen (y = 0..H) so its status header can flank
+        // the center camera notch; any other app or active privacy/system UI
+        // restores the trusted BAND_H system strip.
+        let want_band = if self.is_home_full(mode) { 0 } else { BAND_H };
+        self.comp.scene.set_band(want_band);
+        if want_band != BAND_H {
+            self.drawn_band = None;
+        }
         // The hardware layer (planes.rs) off before system UI is drawn under
         // it, and while the Open Runtime is not in front or the screen is
         // off; on again once the client's rows are its own.
@@ -738,7 +754,7 @@ impl Display {
             self.comp.finish(hw, t0, pixels, y0, y1);
         }
         let band = (mode, self.band);
-        if self.drawn_band != Some(band) {
+        if !self.is_home_full(mode) && self.drawn_band != Some(band) {
             self.drawn_band = Some(band);
             let t0 = hw.ticks();
             {

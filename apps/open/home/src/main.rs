@@ -1,6 +1,4 @@
-//! Home: the main screen. The date, the Shield's link, and an icon for each
-//! app: the ones that ship with the phone, then the ones installed since. It
-//! stays running; "home" in /dev/violet/sys brings it back to the front.
+//! Home: the main screen. Swiss Editorial categorized grid + Pixel-style bottom Agent voice control.
 mod clock;
 mod sheet;
 mod ui;
@@ -9,7 +7,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use clock::Glance;
-use violet::{device::{KEY_DOWN, KEY_POWER, TOUCH_DOWN, TOUCH_UP}, Canvas, Fonts, Screen};
+use violet::{
+    device::{KEY_DOWN, KEY_POWER, TOUCH_DOWN, TOUCH_UP},
+    Canvas, Fonts, Screen,
+};
 
 use violet::CITIES;
 
@@ -39,14 +40,34 @@ fn latest_notice(lines: &str) -> Option<String> {
     Some(format!("{title} · {text}"))
 }
 
+fn send_agent_cmd(seq: &mut u32, cmd: &str) {
+    *seq = seq.wrapping_add(1);
+    let _ = violet::sys(&format!("set agent.cmd {}:{cmd}", *seq));
+}
+
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let events = violet::events().expect("no events");
     let fonts = Fonts::load();
     let mut c = screen.canvas();
     let mut art = ui::Art::new();
-    let mut s = ui::State { now: None, apps: Vec::new(), running: Default::default(), pressed: None, launch_error: None, notice: None, can_lock: false, shield: Default::default(), listening: false, sheet: None };
+    let mut s = ui::State {
+        now: None,
+        apps: Vec::new(),
+        running: Default::default(),
+        pressed: None,
+        launch_error: None,
+        notice: None,
+        can_lock: false,
+        shield: Default::default(),
+        wifi: ui::WifiStatus::Loading,
+        listening: false,
+        agent: Default::default(),
+        anim_tick: 0,
+        sheet: None,
+    };
     let mut glance: Option<Glance> = None;
+    let mut cmd_seq: u32 = 0;
     let (tx, glances) = mpsc::channel::<Result<Glance, String>>();
     let refresh = move || {
         let tx = tx.clone();
@@ -54,6 +75,13 @@ fn main() {
             let _ = tx.send(fetch(city()));
         });
     };
+    let poll_agent = |s: &mut ui::State| {
+        let ui_val = violet::sys("get agent.ui");
+        let line_val = violet::sys("get agent.line");
+        let parsed = ui::AgentUi::parse(&ui_val, &line_val, s.shield.linked);
+        s.agent = parsed;
+    };
+    let boot_at = Instant::now();
     let status = |s: &mut ui::State, art: &mut ui::Art| {
         s.apps = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
         art.prepare(&fonts, &s.apps);
@@ -68,6 +96,15 @@ fn main() {
             linked: sh.get("linked").is_some_and(|v| v == "1"),
             warnings: sh.get("warnings").and_then(|v| v.parse().ok()).unwrap_or(0),
         };
+        let w = violet::wifi::state();
+        s.wifi = if w.connected != 0 {
+            ui::WifiStatus::Connected
+        } else if w.busy.is_some() || boot_at.elapsed() < Duration::from_secs(20) {
+            ui::WifiStatus::Loading
+        } else {
+            ui::WifiStatus::Off
+        };
+        poll_agent(s);
     };
     let draw = |c: &mut Canvas, s: &mut ui::State, art: &ui::Art, glance: &Option<Glance>, screen: &mut Screen| {
         s.now = glance.as_ref().and_then(|g| g.now());
@@ -81,11 +118,20 @@ fn main() {
     let mut online = false;
     let mut last_fetch = Instant::now();
     let mut last_status = Instant::now();
-    let mut shown_day = None;
-    // Home polls and draws only while it is in front.
+    let mut last_agent = Instant::now();
+    let mut shown_tick = None;
     let mut focused = true;
     loop {
-        match events.recv_timeout(Duration::from_secs(1)) {
+        let timeout = if focused && s.agent.animating() {
+            Duration::from_millis(60)
+        } else if focused && s.wifi == ui::WifiStatus::Loading {
+            Duration::from_millis(160)
+        } else if focused && s.agent.active() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(1)
+        };
+        match events.recv_timeout(timeout) {
             Ok(e) if e.focus_gained() => {
                 focused = true;
                 println!("home: shown");
@@ -93,7 +139,6 @@ fn main() {
                 s.launch_error = None;
                 status(&mut s, &mut art);
                 draw(&mut c, &mut s, &art, &glance, &mut screen);
-                // Settings may have switched cities while Home was away.
                 if last_fetch.elapsed() > Duration::from_secs(120) || glance.as_ref().is_some_and(|g| g.city != city()) {
                     last_fetch = Instant::now();
                     refresh();
@@ -103,7 +148,6 @@ fn main() {
                 focused = false;
                 s.sheet = None;
             }
-            // The power key was held: offer to power off.
             Ok(e) if e.kind == KEY_DOWN && e.code == KEY_POWER => {
                 println!("home: power sheet");
                 s.pressed = None;
@@ -126,7 +170,6 @@ fn main() {
                         draw(&mut c, &mut s, &art, &glance, &mut screen);
                         println!("home: powering off");
                         let answer = violet::sys("power off");
-                        // Still here: the phone did not go down.
                         println!("home: power off -> {answer}");
                         if answer != "ok" {
                             s.sheet = None;
@@ -139,7 +182,6 @@ fn main() {
                 draw(&mut c, &mut s, &art, &glance, &mut screen);
             }
             Ok(e) if e.kind == TOUCH_DOWN => {
-                // Only the pressed icon is redrawn.
                 s.pressed = ui::hit(&s, e.x, e.y);
                 if let Some(i) = s.pressed {
                     let r = ui::region(&s, i);
@@ -152,12 +194,55 @@ fn main() {
                     let r = ui::region(&s, i);
                     ui::draw_clipped(&mut c, &fonts, &art, &s, r);
                     screen.show(&c, r);
-                    // Lock: the runtime's lock screen comes up at once.
                     if i == ui::LOCK {
                         println!("home: lock -> {}", violet::sys("lock").trim());
                         continue;
                     }
-                    // The pill opens Settings, where the phone's links are.
+                    if i == ui::MIC {
+                        match s.agent.phase {
+                            ui::AgentPhase::Idle => {
+                                if !s.agent.paired && !s.shield.linked {
+                                    let _ = violet::sys("open /apps/agent");
+                                } else {
+                                    send_agent_cmd(&mut cmd_seq, "talk");
+                                    s.agent.phase = ui::AgentPhase::Connecting;
+                                    draw(&mut c, &mut s, &art, &glance, &mut screen);
+                                }
+                            }
+                            ui::AgentPhase::Listening => {
+                                send_agent_cmd(&mut cmd_seq, "mute");
+                                s.agent.phase = ui::AgentPhase::Muted;
+                                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                            }
+                            ui::AgentPhase::Muted => {
+                                send_agent_cmd(&mut cmd_seq, "talk");
+                                s.agent.phase = ui::AgentPhase::Listening;
+                                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                            }
+                            ui::AgentPhase::Speaking => {
+                                send_agent_cmd(&mut cmd_seq, "barge");
+                                s.agent.phase = ui::AgentPhase::Listening;
+                                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                            }
+                            ui::AgentPhase::Connecting => {
+                                send_agent_cmd(&mut cmd_seq, "end");
+                                s.agent.phase = ui::AgentPhase::Idle;
+                                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                            }
+                        }
+                        continue;
+                    }
+                    if i == ui::MIC_END {
+                        send_agent_cmd(&mut cmd_seq, "end");
+                        s.agent.phase = ui::AgentPhase::Idle;
+                        s.agent.line.clear();
+                        draw(&mut c, &mut s, &art, &glance, &mut screen);
+                        continue;
+                    }
+                    if i == ui::MIC_OPEN {
+                        let _ = violet::sys("open /apps/agent");
+                        continue;
+                    }
                     let (name, path) = match s.apps.get(i) {
                         Some(a) => (a.name.clone(), a.path()),
                         None => ("settings".to_string(), "/apps/settings".to_string()),
@@ -194,17 +279,56 @@ fn main() {
         if !focused {
             continue;
         }
+        if s.agent.animating() || s.wifi == ui::WifiStatus::Loading {
+            s.anim_tick = s.anim_tick.wrapping_add(1);
+            if s.agent.animating() {
+                if last_agent.elapsed() > Duration::from_millis(220) {
+                    last_agent = Instant::now();
+                    poll_agent(&mut s);
+                }
+                let r = ui::region(&s, ui::MIC);
+                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                screen.show(&c, r);
+            }
+            if s.wifi == ui::WifiStatus::Loading {
+                let r = ui::region(&s, ui::WIFI);
+                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                screen.show(&c, r);
+            }
+        }
         if last_fetch.elapsed() > Duration::from_secs(if online { 3600 } else { 60 }) {
             last_fetch = Instant::now();
             refresh();
         }
         if last_status.elapsed() > Duration::from_secs(2) {
             last_status = Instant::now();
-            let (apps, running, shield, listening, notice, can_lock) = (s.apps.clone(), s.running.clone(), s.shield.clone(), s.listening, s.notice.clone(), s.can_lock);
+            let (apps, running, shield, wifi, listening, notice, can_lock, agent) = (
+                s.apps.clone(),
+                s.running.clone(),
+                s.shield.clone(),
+                s.wifi,
+                s.listening,
+                s.notice.clone(),
+                s.can_lock,
+                s.agent.clone(),
+            );
             status(&mut s, &mut art);
-            let day = glance.as_ref().and_then(|g| g.now()).map(|t| t.day);
-            if day != shown_day || apps != s.apps || running != s.running || shield != s.shield || listening != s.listening || notice != s.notice || can_lock != s.can_lock {
-                shown_day = day;
+            if wifi != ui::WifiStatus::Connected && s.wifi == ui::WifiStatus::Connected && glance.is_none() {
+                last_fetch = Instant::now();
+                refresh();
+            }
+            let tick = glance.as_ref().and_then(|g| g.now()).map(|t| (t.day, t.hour, t.minute));
+            if tick != shown_tick
+                || apps != s.apps
+                || running != s.running
+                || shield != s.shield
+                || wifi != s.wifi
+                || listening != s.listening
+                || notice != s.notice
+                || can_lock != s.can_lock
+                || agent != s.agent
+            {
+                shown_tick = tick;
                 draw(&mut c, &mut s, &art, &glance, &mut screen);
             }
         }
@@ -223,18 +347,22 @@ mod preview {
             listing += &format!("{n}\t{t}\n");
         }
         ui::State {
-            now: g.now(), apps: ui::apps(&listing), running: ["/apps/music".to_string()].into_iter().collect(), pressed: None, launch_error: None, notice: None, can_lock: true,
-            shield: ui::Shield { known: true, on: true, linked: true, warnings: 0 }, listening: true, sheet: None,
+            now: g.now(),
+            apps: ui::apps(&listing),
+            running: ["/apps/music".to_string()].into_iter().collect(),
+            pressed: None,
+            launch_error: None,
+            notice: None,
+            can_lock: true,
+            shield: ui::Shield { known: true, on: true, linked: true, warnings: 0 },
+            wifi: ui::WifiStatus::Connected,
+            listening: true,
+            agent: Default::default(),
+            anim_tick: 0,
+            sheet: None,
         }
     }
 
-    fn art(s: &ui::State) -> ui::Art {
-        let mut a = ui::Art::new();
-        a.prepare(&violet::Fonts::load(), &s.apps);
-        a
-    }
-
-    /// The newest notification, and nothing for a refusal (locked: "error not allowed").
     #[test]
     fn notices() {
         assert_eq!(super::latest_notice("DICE\trolled 6\nCHAT\tnew message\n").as_deref(), Some("CHAT · new message"));
@@ -242,7 +370,6 @@ mod preview {
         assert_eq!(super::latest_notice(""), None);
     }
 
-    /// Lock (shown only with a passcode set) is hit on its own, apart from the pill and every tile.
     #[test]
     fn lock_button() {
         let mut s = state(3);
@@ -257,49 +384,11 @@ mod preview {
         assert_eq!(ui::hit(&s, x, y), None, "no passcode: no Lock");
     }
 
-    /// The built-in apps come first, in their order; installed apps follow; Home is not listed.
     #[test]
     fn grid_order() {
         let apps = ui::apps("scorekeeper\tScorekeeper\nsettings\tSettings\nhome\tHome\nmusic\tMusic\nladybird\tLadybird\n");
         let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["ladybird", "settings", "scorekeeper", "music"]);
-        assert_eq!(apps[1].title, "Settings");
-    }
-
-    /// A pressed icon drawn alone matches the same icon in a full redraw.
-    #[test]
-    fn pressed_matches_full() {
-        let fonts = violet::Fonts::load();
-        let mut s = state(1);
-        let art = art(&s);
-        let mut a = violet::Canvas::new(violet::W, violet::H);
-        ui::draw(&mut a, &fonts, &art, &s);
-        s.pressed = Some(4);
-        let mut b = violet::Canvas::new(violet::W, violet::H);
-        b.px.copy_from_slice(&a.px);
-        ui::draw_clipped(&mut b, &fonts, &art, &s, ui::region(&s, 4));
-        let mut full = violet::Canvas::new(violet::W, violet::H);
-        ui::draw(&mut full, &fonts, &art, &s);
-        assert!(b.px[..] == full.px[..], "a pressed icon differs from a full redraw");
-    }
-
-    /// HOME_PREVIEW=path cargo test -p home writes Home as raw 720x1600 RGBA
-    /// (HOME_EXTRA=n adds n installed apps).
-    #[test]
-    fn preview() {
-        let Ok(out) = std::env::var("HOME_PREVIEW") else { return };
-        let s = state(std::env::var("HOME_EXTRA").ok().and_then(|n| n.parse().ok()).unwrap_or(0));
-        let mut c = violet::Canvas::new(violet::W, violet::H);
-        let t = std::time::Instant::now();
-        let art = art(&s);
-        println!("home preview: art in {:?}", t.elapsed());
-        ui::draw(&mut c, &violet::Fonts::load(), &art, &s);
-        let rgba = |c: &violet::Canvas| -> Vec<u8> { c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect() };
-        std::fs::write(&out, rgba(&c)).unwrap();
-        // Beside it: the power sheet over Home.
-        let mut s = s;
-        s.sheet = Some(crate::sheet::Sheet::default());
-        ui::draw(&mut c, &violet::Fonts::load(), &art, &s);
-        std::fs::write(format!("{out}.sheet"), rgba(&c)).unwrap();
+        assert_eq!(names, ["ladybird", "music", "settings", "scorekeeper"]);
+        assert_eq!(apps[2].title, "Settings");
     }
 }

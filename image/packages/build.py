@@ -129,7 +129,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None):
     from package_format import package_abi, radio_abi
     # The architecture comes from VIOLET_ARCH (violet_arch.py): aarch32 unless set.
     # It decides the Rust target, the link, and the architecture recorded in
@@ -260,7 +260,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         if name == "audio":
             modules["audio_backend"] = audio_backend or board / "audio.rs"
         if name == "camera":
-            modules["camera_backend"] = board / "camera.rs"
+            modules["camera_backend"] = camera_backend or board / "camera.rs"
             if target == "moto":
                 import sys
 
@@ -364,6 +364,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
                 *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
+                *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage") else []),
                 # The AArch64 handsets' wider socket rings (runtime/open/net.rs,
                 # Radio's VIOLET_WIDE_SOCKETS, the supervisor's mapping).
                 *(["--cfg", "wide_sockets"] if target in ("moto", "fogona") and name == "net" and arch == "aarch64" else []),

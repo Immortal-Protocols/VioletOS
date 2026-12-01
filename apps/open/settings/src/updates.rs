@@ -17,8 +17,23 @@
 use std::sync::{Arc, Mutex};
 
 use violet::device::{TOUCH_DOWN, TOUCH_UP};
-use violet::paper::{slab, ALERT, CREAM, GOOD, MUTED, PAPER, PAPER_PRESSED, PAPER_RAISED, VIOLET};
-use violet::{Canvas, Fonts, Rect, HOME_BOX, W};
+use violet::{rgb, Canvas, Color, Fonts, Rect, HOME_BOX, W};
+
+// Swiss Editorial Light tokens
+const PAPER: Color = rgb(246, 245, 241);
+const PAPER_RAISED: Color = rgb(255, 255, 255);
+const PAPER_PRESSED: Color = rgb(234, 232, 225);
+const CARD_BORDER: Color = rgb(231, 229, 222);
+const CREAM: Color = rgb(21, 21, 20);
+const MUTED: Color = rgb(109, 107, 100);
+const VIOLET: Color = rgb(43, 80, 216);
+const GOOD: Color = rgb(31, 122, 76);
+const ALERT: Color = rgb(200, 56, 56);
+
+fn slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
+    c.round_rect(r, radius, CARD_BORDER);
+    c.round_rect(r.inset(1), (radius - 1.0).max(1.0), bg);
+}
 
 pub const URL: Option<&str> = option_env!("VIOLET_UPDATE_URL");
 const PIECE: usize = 64 << 10;
@@ -221,8 +236,10 @@ impl App {
 
 pub fn draw(c: &mut Canvas, f: &Fonts, phase: &Phase, system: Option<u32>, slot: &str, pressed: bool) {
     c.fill(c.bounds(), PAPER);
-    violet::button(c, &f.medium(24.0), HOME_BOX, "‹ Settings", PAPER_RAISED, CREAM);
-    f.regular(48.0).draw(c, "Updates", 40, 180, CREAM);
+    f.bold(24.0).draw(c, "< Settings", 34, 130, CREAM);
+    let bw = f.bold(18.0).width("VIOLET OS");
+    f.bold(18.0).draw(c, "VIOLET OS", W as i32 - 34 - bw, 128, MUTED);
+    f.bold(48.0).draw(c, "Updates", 34, 204, CREAM);
     let card = Rect::new(40, 230, W as i32 - 40, 420);
     slab(c, card, 30.0, PAPER_RAISED);
     f.medium(23.0).draw(c, "THIS SYSTEM", 80, 284, MUTED);

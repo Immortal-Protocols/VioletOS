@@ -240,8 +240,17 @@ pub mod camera {
     /// offset in the window and its length, or the header alone after a failure.
     pub fn newest() -> ([u32; 8], Option<(usize, usize)>) {
         let (state, error) = (get(9), get(16));
-        let h = [0x3146_4356, get(10), get(12), get(13), get(14), get(15), get(17), state | error << 8];
+        let frames = get(10);
+        let h = [0x3146_4356, frames, get(12), get(13), get(14), get(15), get(17), state | error << 8];
         let frame = (state == 2).then(|| (WINDOW + get(11) as usize, (h[4] * h[3]) as usize));
+        static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+        let sig = (state << 24) ^ error;
+        if LAST.swap(sig, core::sync::atomic::Ordering::Relaxed) != sig {
+            super::super::Log::line(format_args!(
+                "camera: state={} err=0x{:x} sensor=0x{:x} frames={} aux=0x{:x}",
+                state, error, get(17), frames, get(23)
+            ));
+        }
         (h, frame)
     }
 }
@@ -504,7 +513,7 @@ impl Runtime {
             Ok(i) => {
                 self.shell.message.clear();
                 self.set_foreground(Some(i));
-                fill(0, 0, WIDTH, HEIGHT, 0xff000000);
+                fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1);
             }
             Err(e) => {
                 crate::log!("could not start {}: {}", path, e);
@@ -661,7 +670,7 @@ impl Runtime {
         let shown = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).map(|s| s.shown);
         match shown {
             Some(b) => self.present(i, PresentRect { x: 0, y: 0, width: WIDTH as u32, height: HEIGHT as u32, buffer_index: b, flags: 0 }),
-            None => fill(0, 0, WIDTH, HEIGHT, 0xff000000),
+            None => fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1),
         }
     }
 
@@ -1270,7 +1279,7 @@ impl Runtime {
                         Ok(n) => {
                             self.set_foreground(Some(n));
                             self.shield_fronted(i, n); // Violet Shield: who put it in front
-                            fill(0, 0, WIDTH, HEIGHT, 0xff000000);
+                            fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1);
                             String::from("ok\n")
                         }
                         Err(e) => alloc::format!("error {}\n", e),
@@ -1495,7 +1504,7 @@ impl Runtime {
                     (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u32,
                     (self.focused && self.foreground == Some(i)) as u32,
                     self.background_listener().is_some() as u32,
-                    (!cfg!(moto_board)) as u32,
+                    (!cfg!(any(moto_board, fogona_board))) as u32,
                     {
                         #[cfg(fogona_usb_status)]
                         { alloc::format!(" usb_phase={}", unsafe { (0x09b10000 as *const u32).read_volatile() }) }

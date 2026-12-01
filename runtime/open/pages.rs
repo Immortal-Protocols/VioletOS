@@ -47,7 +47,13 @@ pub const SLOT_DYNAMIC: u32 = 64;
 /// The runtime's heap: the first pool pages (the runtime, pushed apps and
 /// installed programs, and on AArch32 /data's files: 48 MiB there; 36 MiB
 /// on AArch64, where /data is the file bridge's). Never mapped into an app.
-pub const HEAP_PAGES: usize = if cfg!(target_arch = "aarch64") { 36 } else { 48 } * MIB_PAGES;
+pub const HEAP_PAGES: usize = if cfg!(fogona_board) {
+    64
+} else if cfg!(target_arch = "aarch64") {
+    36
+} else {
+    48
+} * MIB_PAGES;
 /// The process manager's own heap: the pool pages after the runtime's (its
 /// page records, the frame ledger, a program's headers while it loads).
 /// Never mapped into an app or the runtime.
@@ -59,7 +65,7 @@ pub const MANAGER_HEAP_PAGES: usize = 8 * MIB_PAGES;
 /// holds all metadata, small files, and active write buffers while giving
 /// apps ~192 MiB of RAM.
 pub const FILES_HEAP_PAGES: usize = if cfg!(target_arch = "aarch64") {
-    (if cfg!(moto_board) { 32 } else { 12 }) * MIB_PAGES
+    (if cfg!(fogona_board) { 64 } else if cfg!(moto_board) { 32 } else { 12 }) * MIB_PAGES
 } else {
     0
 };
