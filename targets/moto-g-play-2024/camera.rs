@@ -156,6 +156,11 @@ fn gdsc_on() -> bool {
     delay_us(1);
     poll(GCC_TOP + 0x04, 1 << 31, 1 << 31, 5000)
 }
+fn gdsc_off() {
+    rmw(GCC_TOP + 0x04, 1, 1);
+    delay_us(10);
+    let _ = poll(GCC_TOP + 0x04, 1 << 31, 0, 5000);
+}
 fn branch(cbcr: usize, on: bool) -> bool {
     rmw(cbcr, 1, if on { 1 } else { 0 });
     poll(cbcr, 1 << 31, if on { 0 } else { 1 << 31 }, 2000)
@@ -600,83 +605,80 @@ fn cci_m1_write_table(list: &[front_tables::Reg8]) -> bool {
 }
 
 fn apply_front_ae(ev: i32) {
+    // Exact stock Motorola com.qti.sensor.mot_ov08f.so FillExposureSettings contract:
+    //   Page 1 (0xfd=0x01):
+    //     0x05, 0x06 = ((vts - 0x9c5) * 2) hi/lo (vts=0x9c5=2501 for 30 FPS -> 0, 0)
+    //     0x24       = analog gain (0x10 = 1x .. 0xf8 = 15.5x)
+    //     0x02..0x04 = 24-bit (exp_lines * 2) [23:16], [15:8], [7:0] & 0xfe
+    //     0x01       = 0x01 (group latch)
     let ev = ev.clamp(0, 1000);
-    let (cit, gain) = if ev <= 500 {
+    let (exp_lines, gain) = if ev <= 500 {
         // Shutter ramp from 40 lines (~0.5ms) to 2480 lines (33ms) at 1x gain (0x10).
         let t = ev as u32;
-        let cit = (40u32 + (t * t * 2440) / (500 * 500)).min(2480) as u16;
-        (cit, 0x10u8)
+        let lines = (40u32 + (t * t * 2440) / (500 * 500)).min(2480);
+        (lines, 0x10u8)
     } else {
         // Max 33ms shutter + OV08F analog gain ramp 1x (0x10) .. 15.5x (0xf8).
         let g = (ev - 500) as u32;
         let gain = (0x10u32 + (g * g * 0xe8) / (500 * 500)).min(0xf8) as u8;
-        (2480u16, gain)
+        (2480u32, gain)
     };
+    let exp2 = exp_lines * 2;
     let _ = cci_m1_write8(FRONT_SID, 0xfd, 0x01);
-    let _ = cci_m1_write8(FRONT_SID, 0x03, (cit >> 8) as u8);
-    let _ = cci_m1_write8(FRONT_SID, 0x04, (cit & 0xff) as u8);
+    let _ = cci_m1_write8(FRONT_SID, 0x05, 0x00);
+    let _ = cci_m1_write8(FRONT_SID, 0x06, 0x00);
     let _ = cci_m1_write8(FRONT_SID, 0x24, gain);
+    let _ = cci_m1_write8(FRONT_SID, 0x02, ((exp2 >> 16) & 0xff) as u8);
+    let _ = cci_m1_write8(FRONT_SID, 0x03, ((exp2 >> 8) & 0xff) as u8);
+    let _ = cci_m1_write8(FRONT_SID, 0x04, (exp2 & 0xfe) as u8);
     let _ = cci_m1_write8(FRONT_SID, 0x01, 0x01);
 }
 
 fn csiphy2_start(settle: u32) {
-    // CSIPHY2 v1.2.1 2-lane D-PHY (lane_mask = 0x7: D0=0, CLK=1, D1=2)
-    wr(CSIPHY2 + 0x0800, 1);
+    // Exact qcom,csiphy-v1.2.1 2-lane D-PHY init (matching hardware-proven csiphy0_start,
+    // lane_mask = 0x7 -> D0=0x0000, CLK=0x0700, D1=0x0200).
+    wr(CSIPHY2 + 0x0800, 0x01);
     delay_us(10);
-    wr(CSIPHY2 + 0x0800, 0);
-    wr(CSIPHY2 + 0x0814, 0xd5);
+    wr(CSIPHY2 + 0x0800, 0x00);
+    delay_us(10);
+
+    wr(CSIPHY2 + 0x0814, 0x85); // CSIPHY_LANE_ENABLE for 2-lane D-PHY (lane_mask 0x7: D0=bit0, D1=bit2, CLK=bit7)
     wr(CSIPHY2 + 0x0818, 0x01);
     wr(CSIPHY2 + 0x081c, 0x02);
     wr(CSIPHY2 + 0x0800, 0x03);
-    delay_us(5);
+    delay_ms(1);
     wr(CSIPHY2 + 0x0800, 0x02);
-    for lane in 0..3usize {
-        let base = CSIPHY2 + lane * 0x100;
-        wr(base + 0x00, 0x70);
-        wr(base + 0x04, 0x00);
-        wr(base + 0x08, 0x55);
-        wr(base + 0x0c, 0x02);
-        wr(base + 0x10, 0x00);
-        wr(base + 0x14, 0x00);
-        wr(base + 0x18, 0x00);
-        wr(base + 0x1c, 0x00);
-        wr(base + 0x20, 0x00);
-        wr(base + 0x24, 0x00);
-        wr(base + 0x28, 0x00);
-        wr(base + 0x2c, 0x00);
-        wr(base + 0x30, 0x00);
-        wr(base + 0x34, 0x00);
-        wr(base + 0x38, 0x00);
-        wr(base + 0x3c, 0x00);
-        wr(base + 0x40, 0x00);
-        wr(base + 0x44, 0x00);
-        wr(base + 0x48, 0x00);
-        wr(base + 0x4c, 0x00);
-        wr(base + 0x50, 0x00);
-        wr(base + 0x54, 0x00);
-        wr(base + 0x58, 0x00);
-        wr(base + 0x5c, 0x00);
-        wr(base + 0x60, 0x00);
-        wr(base + 0x64, 0x00);
-        wr(base + 0x68, 0x00);
-        wr(base + 0x6c, 0x00);
-        wr(base + 0x70, 0x00);
-        wr(base + 0x74, 0x00);
-        wr(base + 0x78, 0x00);
-        wr(base + 0x7c, 0x00);
-        wr(base + 0x80, 0x00);
-        wr(base + 0x84, 0x00);
-        wr(base + 0x88, 0x00);
-        wr(base + 0x8c, 0x00);
-        wr(base + 0x90, 0x00);
-        wr(base + 0x94, 0x00);
-        wr(base + 0x98, 0x00);
-        wr(base + 0x9c, 0x00);
-        wr(base + 0x10, settle & 0xff);
-        wr(base + 0x14, 0x00);
+
+    let lanes: &[(usize, usize, bool)] = &[
+        (0x0000, 0x0900, false), // D0
+        (0x0700, 0x0c80, true),  // CLK
+        (0x0200, 0x0a00, false), // D1
+    ];
+    for &(base, aux, is_clk) in lanes {
+        wr(CSIPHY2 + base + 0x30, 0x00);
+        wr(CSIPHY2 + aux + 0x00, 0x05);
+        wr(CSIPHY2 + aux + 0x08, 0x10);
+        wr(CSIPHY2 + aux + 0x04, 0x00);
+        wr(CSIPHY2 + aux + 0x04, 0x07);
+        wr(CSIPHY2 + base + 0x04, 0x0c);
+        wr(CSIPHY2 + base + 0x2c, 0x01);
+        wr(CSIPHY2 + base + 0x34, 0x07);
+        wr(CSIPHY2 + base + 0x10, 0x02);
+        wr(CSIPHY2 + base + 0x1c, 0x08);
+        wr(CSIPHY2 + base + 0x3c, 0xb8);
+        wr(CSIPHY2 + base + 0x08, settle);
+        wr(CSIPHY2 + base + 0x00, if is_clk { 0x80 } else { 0x8d });
+        if is_clk {
+            wr(CSIPHY2 + base + 0x0c, 0xa5);
+        }
+        wr(CSIPHY2 + base + 0x38, if is_clk { 0x1f } else { 0xfe });
+        wr(CSIPHY2 + base + 0x14, 0x80);
+        if is_clk {
+            wr(CSIPHY2 + base + 0x28, 0x04);
+        }
+        wr(CSIPHY2 + 0x0800, 0x02);
+        wr(CSIPHY2 + 0x0884, 0x01);
     }
-    wr(CSIPHY2 + 0x0804, 0x07); // lane_mask = 0x7 (2 data + 1 clk)
-    wr(CSIPHY2 + 0x0808, 0x00);
 }
 
 fn tfe0_start_front() {
@@ -685,8 +687,8 @@ fn tfe0_start_front() {
     wr(TFE0 + 0x0078, 0xffff_ffff);
     wr(TFE0 + 0x0080, 1);
 
-    // CSI2 RX0: 2 lanes (1), lane_cfg=0x10, D-PHY (0), phy_sel=2 (CSIPHY2)
-    let rx_cfg0 = 1u32 | (0x10 << 4) | (2 << 20);
+    // CSI2 RX0: 2 lanes (1), lane_cfg=0x10, D-PHY (0), phy_sel=3 (CSIPHY2; 1=PHY0, 2=PHY1, 3=PHY2)
+    let rx_cfg0 = 1u32 | (0x10 << 4) | (3 << 20);
     wr(TFE0 + 0x0100, rx_cfg0);
     wr(TFE0 + 0x0104, (1 << 6) | 1);
     wr(TFE0 + 0x0024, 0x0fff_ffff);
@@ -708,6 +710,7 @@ fn tfe0_start_front() {
     wr(TFE0 + 0x0048, 0xffff_ffff);
     wr(TFE0 + 0x0080, 1);
 
+    // Enable TFE0 RDI0 module (matching hardware-proven tfe0_start)
     wr(TFE0 + 0x1018, 0);
     wr(TFE0 + 0x101c, 0);
     wr(TFE0 + 0x1460, 1);
@@ -762,25 +765,25 @@ fn start_front() -> Result<Format, u32> {
     gpio_set(GPIO_RESET1, true);
     delay_ms(10);
 
-    // Enable CAMSS + CSIPHY2 + CSI2PHYTIMER clocks
+    // Enable CAMSS + CSIPHY2 + CSI2PHYTIMER clocks (exact proven AHB 80 MHz / AXI 150 MHz / CCI0 37.5 MHz)
     let _ = branch(GCC_MM_AHB + 0x08, true);
-    let _ = rcg_configure(GCC_TOP + 0x10, 0x103, None);
     let _ = branch(GCC_TOP + 0x28, true);
-    let _ = rcg_configure(GCC_TOP + 0x2c, 0x103, None);
+    let _ = rcg_configure(GCC_TOP + 0x10, 0x10e, None); // AHB 80 MHz
+    let _ = rcg_configure(GCC_TOP + 0x2c, 0x203, None); // AXI 150 MHz (GPLL0_OUT_EVEN/2)
     let _ = branch(GCC_TOP + 0x44, true);
-    let _ = branch(GCC_TOP + 0x54, true);
-    let _ = branch(GCC_TOP + 0x5c, true);
-    let _ = rcg_configure(GCC_TFE0 + 0x04, 0x103, None);
-    let _ = branch(GCC_TFE0 + 0x1c, true);
-    let _ = rcg_configure(GCC_TFE0 + 0x64, 0x103, None);
-    let _ = branch(GCC_TFE0 + 0x7c, true);
-    let _ = branch(GCC_TFE0 + 0x90, true); // CSIPHY2
-    let _ = rcg_configure(GCC_TFE0 + 0x94, 0x103, None);
-    let _ = branch(GCC_TFE0 + 0xac, true);
+    let _ = branch(GCC_TOP + 0x54, true); // NRT AXI
+    let _ = branch(GCC_TOP + 0x5c, true); // RT AXI (TFE0 DMA)
+    let _ = branch(GCC_CCI0 + 0x18, true);
+    let _ = rcg_configure(GCC_CCI0 + 0x00, 0x20f, None); // CCI0 37.5 MHz
     let _ = rcg_configure(GCC_PHYTIMER + 0x38, 0x201, None); // CSI2PHYTIMER 300 MHz
     let _ = branch(GCC_PHYTIMER + 0x50, true);
-    let _ = rcg_configure(GCC_CCI0 + 0x00, 0x107, None);
-    let _ = branch(GCC_CCI0 + 0x18, true);
+    let _ = rcg_configure(GCC_TFE0 + 0x64, 0x103, None); // CPHY RX 300 MHz
+    let _ = branch(GCC_TFE0 + 0x7c, true);
+    let _ = branch(GCC_TFE0 + 0x90, true); // CSIPHY2
+    let _ = rcg_configure(GCC_TFE0 + 0x04, 0x103, None); // TFE0 300 MHz
+    let _ = branch(GCC_TFE0 + 0x1c, true);
+    let _ = rcg_configure(GCC_TFE0 + 0x94, 0x103, None); // TFE0 CSID0 300 MHz
+    let _ = branch(GCC_TFE0 + 0xac, true);
 
     pin_state(GPIO_SDA1, 0x7);
     pin_state(GPIO_SCL1, 0x7);
@@ -821,11 +824,13 @@ fn start_front() -> Result<Format, u32> {
         ACTIVE_FRONT = true;
         STREAMING = true;
         FRAME_COUNT = 0;
-        AE_EV = 620;
+        AE_EV = 760;
         VCM_OK = false;
     }
-    apply_front_ae(620);
-    crate::process::shared::set(23, 0x4000_0846);
+    apply_front_ae(760);
+    delay_ms(60);
+    // Log WM7 last written addr (top 16 bits) + RX pkts (low 16 bits) into aux
+    crate::process::shared::set(23, (rd(TFE0 + 0x2368) & 0xffff_0000) | (rd(TFE0 + 0x0160) & 0xffff));
     Ok(Format {
         width: FRONT_OUT_W,
         height: FRONT_OUT_H,
@@ -957,7 +962,7 @@ fn tfe0_start() {
 pub fn init() {}
 
 pub fn set_exposure(level: u32) {
-    if unsafe { !STREAMING } {
+    if unsafe { !STREAMING || ACTIVE_FRONT } {
         return;
     }
     // Map level 0..=255 to S5KJNS coarse_integration_time (0x0202, up to 33ms @ 30fps)
@@ -1132,8 +1137,10 @@ pub fn stop() {
             let _ = cci_write_table(tables::CAM_STREAM_OFF);
         }
         wr(TFE0 + 0x2300, 0);
+        wr(TFE0 + 0x102c, 0x2);
         wr(TFE0 + 0x0308, 0);
         wr(TFE0 + 0x0100, 0);
+        delay_ms(5);
         unsafe { STREAMING = false };
     }
     if was_front {
@@ -1144,6 +1151,9 @@ pub fn stop() {
         pmic_gpio1_set(false);
         delay_ms(1);
         gpio_set(GPIO_VANA1, false);
+        let _ = branch(GCC_MCLK0 + 0x34, false);
+        let _ = branch(GCC_TFE0 + 0x90, false);
+        let _ = branch(GCC_PHYTIMER + 0x50, false);
     } else {
         gpio_set(GPIO_RESET, false);
         delay_ms(3);
@@ -1153,7 +1163,21 @@ pub fn stop() {
         gpio_set(GPIO_VDIG, false);
         delay_ms(1);
         gpio_set(GPIO_VIO, false);
+        let _ = branch(GCC_MCLK0 + 0x18, false);
+        let _ = branch(GCC_TFE0 + 0x88, false);
+        let _ = branch(GCC_PHYTIMER + 0x18, false);
     }
+    // Cleanly power-cycle CAMSS GDSC so TFE0 + WM7 + CSID0 start from hardware reset on every flip.
+    let _ = branch(GCC_TFE0 + 0xac, false);
+    let _ = branch(GCC_TFE0 + 0x1c, false);
+    let _ = branch(GCC_TFE0 + 0x7c, false);
+    let _ = branch(GCC_CCI0 + 0x18, false);
+    let _ = branch(GCC_TOP + 0x5c, false);
+    let _ = branch(GCC_TOP + 0x54, false);
+    let _ = branch(GCC_TOP + 0x44, false);
+    let _ = branch(GCC_TOP + 0x28, false);
+    gdsc_off();
+    delay_ms(5);
 }
 
 pub fn invalidate(_offset: usize, _len: usize) {}
