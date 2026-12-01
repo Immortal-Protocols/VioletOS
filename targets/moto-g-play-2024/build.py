@@ -1,6 +1,13 @@
 """Build a bootable VioletOS AArch64 boot.img (Android boot v4) for Moto G Play 2024 (fogona).
 
-    python3 targets/moto-g-play-2024/build.py [--out DIR] [--timeout-sec N] [--wlan-firmware TAR]
+    python3 targets/moto-g-play-2024/build.py [--out DIR] [--timeout-sec N]
+
+By default this builds the daily image: Wi-Fi, the audio DSP (speakers,
+headphones and the microphone) and the RETUS speaker presets, all read from the
+shared factory firmware cache (build/moto-fogona in the primary checkout). A
+Wi-Fi image cannot leave the DSP firmware out: without it the phone has no
+microphone and Violet hears silence. `--no-radio` builds the bare display and
+touch bring-up image.
 
 Default output: build/sel4/fogona/boot.img. The handset trials used a temporary
 `fastboot boot`. See README.md in this directory for the slot B handoff.
@@ -22,6 +29,38 @@ REPO = HERE.parents[1]
 ARCH = "aarch64"
 ROOT_PA = 0xc0400000
 ROOT_BYTES = 0x200000
+
+
+def firmware_cache():
+    """build/moto-fogona in the primary checkout, shared by every worktree."""
+    try:
+        common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                cwd=REPO, capture_output=True, text=True, check=True).stdout.strip()
+        return Path(common).parent / "build/moto-fogona"
+    except (OSError, subprocess.CalledProcessError):
+        return REPO / "build/moto-fogona"
+
+
+CACHED = {
+    "wlan_firmware": ("wlan-firmware-efs.tar", "extract_wlan.py FACTORY.zip --out {cache}/wlan-firmware-efs.tar"),
+    "audio_firmware": ("audio-dsp.tar", "extract_wlan.py FACTORY.zip --audio-dsp --out {cache}/audio-dsp.tar"),
+    "speaker_acdb": ("service-ref/vendor-files/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb", "extract_speaker.py FACTORY.zip"),
+    "speaker_profile": ("service-ref/vendor-files/firmware/aw882xx_acf.bin", "extract_speaker.py FACTORY.zip"),
+}
+
+
+def daily_inputs(args):
+    """Fill the daily image's inputs from the shared cache; exit if any is missing."""
+    cache = firmware_cache()
+    missing = []
+    for name, (rel, how) in CACHED.items():
+        if getattr(args, name) is None:
+            setattr(args, name, cache / rel)
+        if not getattr(args, name).is_file():
+            missing.append(f"  {getattr(args, name)}\n    build/sel4/venv/bin/python targets/moto-g-play-2024/{how.format(cache=cache)}")
+    if missing:
+        sys.exit("The daily Fogona image needs the Wi-Fi and audio DSP firmware and the speaker files. Missing:\n"
+                 + "\n".join(missing) + "\nSee targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware.")
 
 
 def module(name, path):
@@ -242,7 +281,11 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(REPO / "system/package-manager/catalog_volume.rs")
 
     wlan = HERE / "wlan"
-    daily_audio = bool(wlan_firmware and speaker_profile)
+    if wlan_firmware is not None and None in (audio_firmware, speaker_acdb, speaker_profile):
+        # The microphone, speakers and headphones all run on the audio DSP. A
+        # Wi-Fi image without it boots fine and silently has no microphone.
+        raise ValueError("a Wi-Fi image needs --audio-firmware, --speaker-acdb and --speaker-profile")
+    daily_audio = wlan_firmware is not None
     radio_objects = []
     if audio_bench:
         if not daily_audio:
@@ -510,12 +553,20 @@ def main():
                    help="Auto-reboot timeout in seconds (0 = disable the timeout)")
     p.add_argument("--skip-initfs", action="store_true",
                    help="Reuse existing build/sel4/fogona/initfs.cpio if present")
-    p.add_argument("--wlan-firmware", type=Path, help="Experimental PAS boot using the extracted WLAN firmware tar")
-    p.add_argument("--audio-firmware", type=Path, help="trial the signed Khaje audio DSP firmware")
+    p.add_argument("--no-radio", action="store_true",
+                   help="bare display and touch bring-up image: no Wi-Fi, audio DSP, speakers or microphone")
+    p.add_argument("--wlan-firmware", type=Path, help="the extracted WLAN firmware tar (default: the shared firmware cache)")
+    p.add_argument("--audio-firmware", type=Path, help="the signed Khaje audio DSP firmware tar (default: the shared firmware cache)")
     p.add_argument("--audio-bench", action="store_true", help="allow bounded microphone capture and route overrides over diagnostic USB")
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
     p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
     args = p.parse_args()
+    if args.no_radio:
+        if any(getattr(args, name) is not None for name in CACHED):
+            p.error("--no-radio takes no firmware")
+    elif args.wlan_firmware is not None or args.audio_firmware is None:
+        # The daily image, or a Wi-Fi trial: always with the audio DSP.
+        daily_inputs(args)
     build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench)
 
 
