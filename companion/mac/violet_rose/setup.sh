@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Rose's Python environment for Violet Agent, from the copy in companion/mac/roseos:
-#   companion/mac/violet_rose/setup.sh                 build/rose-env and Rose's voice models
-#   companion/mac/violet_rose/setup.sh --local-brain   also Qwen for Rose's local brain (~20 GB)
+#   companion/mac/violet_rose/setup.sh                 build/rose-env, Rose's voice models and her local chat model (~19 GB)
+#   companion/mac/violet_rose/setup.sh --no-local-chat without the local chat model: Codex answers every turn
 # Models go to the Hugging Face cache (~/.cache/huggingface), shared with RoseOS.
 # Rose's conversation uses Codex (Sign in with ChatGPT: `codex login`) and Node (brew install node).
 set -euo pipefail
@@ -25,8 +25,9 @@ for id in NbpkqMVS3CJeq2j8 4SZHfMpw-p46Ywgs vjFyp2BcCyTlUmYb NIWIOv5vTi5eRMj8 bX
           nGzMHMPAWGaJFHOo LMDIYE0Oa377Qh6Z 40QrMVgAxFiUnP9f d9XCyhjo4JhkHF1d; do
   "$hf" download gradium/phonon-voices "voices/$id.safetensors" >/dev/null
 done
-if [[ "${1:-}" == "--local-brain" ]]; then
-  "$hf" download mlx-community/Qwen3.6-35B-A3B-4bit
+# Rose answers plain conversation with this model (local_chat.py). She downloads it herself on first start when it is missing; fetching it here saves that wait.
+if [[ "${1:-}" != "--no-local-chat" ]]; then
+  "$hf" download "${VIOLET_ROSE_LOCAL_BRAIN:-mlx-community/Qwen3.5-35B-A3B-4bit}" >/dev/null
 fi
 command -v node >/dev/null || echo "Install Node for Rose's Codex bridge: brew install node" >&2
 echo "Rose's environment: $env (Rose $(head -1 "$here/../roseos/ROSE_VERSION" | cut -c1-8))"
