@@ -396,7 +396,10 @@ final class AgentModel: ObservableObject {
     with get_github_app and follow "Apps from GitHub" in AGENTS.md; otherwise write it. Build the app, install it with \
     install_app, then reply with one short plain sentence saying what you made or installed and that it is on the phone, \
     or what went wrong. Never ask questions; choose sensible defaults. You have no network and cannot publish: to share \
-    an app, it needs to be a Python app in python/NAME; the voice agent publishes it with share_app.
+    an app, it needs to be a Python app in python/NAME; the voice agent publishes it with share_app. A full-stack app \
+    (data shared between phones or people: a feed, chat, scores) is a Rust app plus a backend in servers/NAME/server.py: \
+    deploy the backend with deploy_backend, which puts it on Chariot and returns its HTTPS URL, then build the app to \
+    use that URL ("Full-stack apps" in AGENTS.md). Never say data is shared unless deploy_backend succeeded.
     """
 
     private static let builderTools: [[String: Any]] = [
@@ -407,6 +410,11 @@ final class AgentModel: ObservableObject {
             "title": ["type": "string", "description": "The title shown on the phone"],
             "path": ["type": "string", "description": "The path ./build printed"]],
                          "required": ["name", "title", "path"]]],
+        ["type": "function", "name": "deploy_backend",
+         "description": "Deploy servers/NAME (server.py, standard-library Python) to its own Chariot agent and return its public HTTPS URL once /health answers. Redeploying keeps the server's DATA_DIR. Takes up to a few minutes.",
+         "inputSchema": ["type": "object", "properties": [
+            "name": ["type": "string", "description": "The folder in servers/ (lowercase letters, digits, hyphens)"]],
+                         "required": ["name"]]],
         ["type": "function", "name": "get_github_app",
          "description": "Download a public GitHub repository tagged with the violetos topic into this workspace's github/ folder. Returns the folder and its files.",
          "inputSchema": ["type": "object", "properties": [
@@ -500,6 +508,19 @@ final class AgentModel: ObservableObject {
                 Task { @MainActor in
                     let (ok, text) = await GitHubApps.fetch(repo, workspace: workspace)
                     self.log("github \(repo): \(ok ? "fetched" : text)")
+                    done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
+                }
+                return
+            }
+            if tool == "deploy_backend" {
+                let name = args["name"] as? String ?? ""
+                if let b = self.building { self.agent.buildProgress(b.task, "Deploying the \(name) backend on Chariot.") }
+                let (repo, workspace) = (self.repo, self.workspace)
+                Task { @MainActor in
+                    let (ok, text) = await ChariotApps.deploy(name, repo: repo, workspace: workspace) { [weak self] s in
+                        DispatchQueue.main.async { self?.log(s) }
+                    }
+                    self.log("deploy_backend \(name): \(text)")
                     done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
                 }
                 return

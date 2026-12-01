@@ -99,6 +99,9 @@ offer to remove apps the owner no longer wants, and call remove_app only for app
 When the owner asks to share or publish an app (on GitHub, in the app store), call share_app with its name: that is
 publishing the owner asked for, and the result gives the repository's link. Only Python apps can be shared: for another
 app, build_app first to convert it to Python, then share_app.
+A full-stack app (a feed, chat or scores shared between phones or people) is one build_app request: say it needs a
+shared backend. The builder deploys the backend on Chariot and gives its public URL. Its data is shared only when the
+build result names that URL; such an app stays Rust, so don't convert it to Python for share_app.
 """
 # Rose's own policy forbids publishing: share_app is the one exception, when the owner asks.
 NO_PUBLISH = 'Never send messages, pay, publish,'

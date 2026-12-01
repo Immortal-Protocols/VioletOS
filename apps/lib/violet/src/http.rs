@@ -1,5 +1,6 @@
-//! HTTPS GET with rustls and the Mozilla roots (webpki-roots). Connections
-//! are kept alive per host and reopened when they fail.
+//! HTTPS requests with rustls and the Mozilla roots (webpki-roots): `get`,
+//! and `post`/`request` with a body (a full-stack app's backend on Chariot).
+//! Connections are kept alive per host and reopened when they fail.
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -70,6 +71,16 @@ fn split(url: &str) -> io::Result<(&str, &str)> {
 
 /// GET a URL with extra headers. The whole body is read.
 pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<Response> {
+    request("GET", url, headers, &[])
+}
+
+/// POST a body (e.g. JSON with `("Content-Type", "application/json")`).
+pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<Response> {
+    request("POST", url, headers, body)
+}
+
+/// Any method with an optional body. The whole response body is read.
+pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<Response> {
     let (host, path) = split(url)?;
     // A kept connection may have been closed by the server: retry once fresh.
     for attempt in 0..2 {
@@ -79,7 +90,7 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<Response> {
             Some(c) => c,
             None => connect(host)?,
         };
-        match exchange(&mut conn, host, path, headers) {
+        match exchange(&mut conn, method, host, path, headers, body) {
             Ok((response, reusable)) => {
                 if reusable {
                     pool().lock().unwrap().insert(host.to_string(), conn);
@@ -93,13 +104,12 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<Response> {
     Err(io::Error::other("unreachable"))
 }
 
-fn exchange(conn: &mut BufReader<Tls>, host: &str, path: &str, headers: &[(&str, &str)]) -> io::Result<(Response, bool)> {
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: VioletOS\r\nAccept: */*\r\n");
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    conn.get_mut().write_all(req.as_bytes())?;
+fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<(Response, bool)> {
+    let req = request_head(method, host, path, headers, body.len());
+    // One write: the runtime's writev on a full send ring is the slow path.
+    let mut out = req.into_bytes();
+    out.extend_from_slice(body);
+    conn.get_mut().write_all(&out)?;
     conn.get_mut().flush()?;
 
     let mut line = String::new();
@@ -123,6 +133,10 @@ fn exchange(conn: &mut BufReader<Tls>, host: &str, path: &str, headers: &[(&str,
     let close = find("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
     let mut body = Vec::new();
     let reusable;
+    // A HEAD response, or 204/304, has no body whatever its headers say.
+    if method == "HEAD" || status == 204 || status == 304 {
+        return Ok((Response { status, headers, body }, !close));
+    }
     if let Some(n) = find("content-length").and_then(|v| v.parse::<usize>().ok()) {
         if n > MAX_BODY {
             return Err(io::Error::other(format!("response of {n} bytes is too large")));
@@ -165,4 +179,34 @@ fn exchange(conn: &mut BufReader<Tls>, host: &str, path: &str, headers: &[(&str,
         reusable = false;
     }
     Ok((Response { status, headers, body }, reusable))
+}
+
+fn request_head(method: &str, host: &str, path: &str, headers: &[(&str, &str)], body_len: usize) -> String {
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: VioletOS\r\nAccept: */*\r\n");
+    if body_len > 0 || !matches!(method, "GET" | "HEAD" | "DELETE") {
+        req.push_str(&format!("Content-Length: {body_len}\r\n"));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_carries_its_length() {
+        let h = request_head("POST", "x.apps.chariots.sh", "/posts", &[("Content-Type", "application/json")], 11);
+        assert!(h.starts_with("POST /posts HTTP/1.1\r\nHost: x.apps.chariots.sh\r\n"));
+        assert!(h.contains("Content-Length: 11\r\nContent-Type: application/json\r\n\r\n"));
+    }
+
+    #[test]
+    fn get_has_no_length() {
+        assert!(!request_head("GET", "h", "/", &[], 0).contains("Content-Length"));
+        assert!(request_head("POST", "h", "/", &[], 0).contains("Content-Length: 0"));
+    }
 }

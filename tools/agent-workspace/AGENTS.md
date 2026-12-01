@@ -54,6 +54,16 @@ Open `/dev/violet/bluetooth` read-write and non-blocking. Each write is one or m
 
 Keyboards, mice and the phone's bonds are the system's: an app cannot connect to a paired keyboard or see a HID service. On the Moto G Pure, Bluetooth needs Wi-Fi joined; `status` answers `status ready|starting|down ...`.
 
+## Full-stack apps (a backend on Chariot)
+
+When the request needs data shared between phones or people (a feed, a chat, a leaderboard, "post it so my other phone sees it"), the app needs a server. Don't keep such data on the phone and call it shared.
+
+1. Copy `servers/example` to `servers/NAME/` (NAME as for the app). `server.py` is the backend: Python 3, standard library only, an `http.server` on `HOST`:`PORT` from the environment, `GET /health` answering 200, data kept as files under `DATA_DIR` (kept across redeploys; nothing else on its disk is). Change the routes and the stored fields to fit the app; keep it one file. Check it with `python3 -c "import ast; ast.parse(open('servers/NAME/server.py').read())"` (you cannot open sockets here).
+2. Call `deploy_backend` with `name`. It runs on the Mac: it puts the folder on the app's own Chariot agent and returns the public URL, `https://agent-….apps.chariots.sh`, once `/health` answers (a minute or two the first time). If it fails, say so in your reply; don't claim the data is shared.
+3. Write the phone app in **Rust** (Python on the phone has no TLS, so it cannot reach an HTTPS backend). Put the returned URL in a `const BASE: &str = "https://agent-….apps.chariots.sh";`, add `caps: net` to `manifest.txt`, and ask first: `violet::sys("consent net")` answers `allow`, `deny` or `pending` (ask again every half second until it is not `pending`; show a message on screen if denied).
+4. Talk to it with `violet::http`: `violet::http::get(&format!("{BASE}/items.txt"), &[])` and `violet::http::post(&format!("{BASE}/items"), &[("Content-Type", "text/plain")], text.as_bytes())`. Each returns a `Response` with `status`, `body` and `.text()`. There is no JSON crate: have the server answer in a format that is easy to parse by hand (the template's `/items.txt` is one item per line, fields split by tabs), and send plain text or a simple encoding (a drawing as `x,y;x,y|…` strokes, for example). Requests block, so make them on a tap or every few seconds (`events.recv_timeout(Duration::from_secs(5))` gives `Err(Timeout)` when nothing was touched), not every frame, and show "Posting…"/"Couldn't reach the server" on failure instead of crashing.
+5. Build and `install_app` as usual. In your reply give the backend URL. Such an app can't be shared through `share_app` (that takes Python apps only); its backend is already public at that URL.
+
 ## Python recipe
 
 1. Make `python/NAME/` with `main.py` and `app.txt` (the title). Start from `python/tally` (a working counter that keeps its count).
