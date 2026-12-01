@@ -567,3 +567,15 @@ host tool then accepts `mic-record` (up to four seconds), `mic-stop`,
 `mic-play`, `route-speaker`, and `route-auto`. Restore automatic routing
 after a speaker reference test. USB status exposes capture counts, errors,
 and tone levels. The clip stays on the phone.
+
+### Reading a supervisor stop on the handset
+
+A red bar to the right of the green wiring marks means the supervisor entered
+its fatal stop handler. Home may still be visible underneath. The handler
+requests a reset after 20 seconds. When the top of the framebuffer is mapped,
+the row above the bars shows eight hexadecimal fields, from left to right.
+They are the service-group generation, component ID, fault label, first two
+fault-message words (PC and address for a VM fault), first failed check's
+source line, check error, and supervisor stop caller. A component ID with a
+zero label can come from stall detection. A previously recorded fault can
+precede the fatal check. Decode addresses against the exact image being run.

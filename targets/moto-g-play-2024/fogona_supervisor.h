@@ -778,7 +778,38 @@ static void fg_usb_main(void) {
   }
 }
 
+/* Display the stop record even during recovery, before USB is available.
+ * Only the first 64 KiB of scanout is mapped here. Keep rows 16..21 for
+ * the existing stage marks. All addresses in this board's EL0 images fit
+ * in one 32-bit word. */
+#include "../../src/glyphs.h"
+static void fg_stop_word(volatile unsigned *pixels, unsigned x, unsigned value, unsigned digits) {
+  while (digits) {
+    unsigned nibble = (value >> (4 * --digits)) & 15u;
+    for (unsigned y = 0; y < 14; ++y)
+      for (unsigned col = 0; col < 12; ++col)
+        pixels[(1 + y) * 720 + x + col] =
+            col < 10 && (glyph[nibble][col / 2] & (1u << (y / 2))) ? 0xffffffffu : 0xff000000u;
+    x += 12;
+  }
+}
+
+static void fg_stop_record(void) {
+  if (!fg_fb_top_mapped) return;
+  volatile unsigned *pixels = (volatile unsigned *)FG_VA_FB_TOP;
+  /* Per-service records use MR0/MR1 for PC/address on VM faults. */
+  volatile unsigned *fault = last_fault[0] || !open_fault[0] ? last_fault : open_fault;
+  fg_stop_word(pixels, 16, generation, 4);
+  fg_stop_word(pixels, 76, fault == open_fault ? OPEN_RT : last_fault[0], 2);
+  fg_stop_word(pixels, 112, fault[1], 2);
+  fg_stop_word(pixels, 148, fault[2], 8);
+  fg_stop_word(pixels, 256, fault[3], 8);
+  fg_stop_word(pixels, 364, check_failed[0], 4);
+  fg_stop_word(pixels, 424, check_failed[1], 8);
+  fg_stop_word(pixels, 532, stop_caller, 8);
+}
 void fogona_on_stop(void) {
+  fg_stop_record();
   fg_bar(9, 0xffff3030u); /* bright red = stop() hit */
   unsigned long long start = vm_counter();
   unsigned long long hz = vm_counter_frequency();
@@ -833,6 +864,8 @@ static void fogona_wire_devices(void) {
   fg_wire_stage = 1;
 
 #ifdef FOGONA_WLAN_LOADER
+  /* The previous generation's frame capabilities were revoked. */
+  fg_radio_count = 0;
   fg_radio_window(FG_WLAN_SMEM, 0x200000u, seL4_AllRights);
 #else
   /* The last page of Qualcomm SMEM holds its immutable partition table. */
