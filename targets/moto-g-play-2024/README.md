@@ -52,24 +52,26 @@ board=targets/moto-g-play-2024
 "$py" "$board/extract_touch.py" "$factory_zip"
 "$py" "$board/extract_wlan.py" "$factory_zip" --out "$fw_cache/wlan-firmware-efs.tar"
 "$py" "$board/extract_wlan.py" "$factory_zip" --audio-dsp --out "$fw_cache/audio-dsp.tar"
+python3 "$board/extract_speaker.py" "$factory_zip"   # needs brew install erofs-utils
 ```
 
-The two speaker files come from the factory `vendor_a` partition. The bring-up Mac also caches its EROFS image at `$fw_cache/service-ref/vendor-factory.img`. To recover the files from the ZIP on another machine, extract `super.img_sparsechunk.0` through `.43`, pass the chunks in numeric order to Android's `simg2img` to reconstruct `super.img`, then extract `vendor_a` with `lpunpack -p vendor_a`. Use `fsck.erofs --extract="$fw_cache/service-ref/vendor-files" vendor_a.img` on the resulting partition image. The daily builder checks the digests of both files.
+The two speaker files come from the factory `vendor_a` partition. `extract_speaker.py` expands the ZIP's `super.img_sparsechunk.N` files, reads `vendor_a` from the dynamic-partition metadata and unpacks it with `fsck.erofs`, so Android's `simg2img` and `lpunpack` are not needed. It writes into `$fw_cache/service-ref/vendor-files`. The daily builder checks the digests of both files.
 
 ## Reproduce the image
 
-For the daily image, prepare the [factory firmware](#factory-zip-and-extracted-firmware) and use the [Music and Wi-Fi build command](#daily-music-playback-with-wi-fi). The default timeout of zero keeps the system running.
+For the daily image, prepare the [factory firmware](#factory-zip-and-extracted-firmware) and run `python3 targets/moto-g-play-2024/build.py`. With no firmware arguments it builds the [daily Music and Wi-Fi image](#daily-music-playback-with-wi-fi), reading the Wi-Fi and audio DSP firmware and both speaker files from the shared cache, and stops with the extraction command for any that are missing. A Wi-Fi image cannot leave the audio DSP out: the microphone, speakers and headphones all run on it, and an image without it boots normally but sends Violet silence. The default timeout of zero keeps the system running.
 
 From the repository root, follow the AArch64 prerequisites and run
 `make qemu-image` once for the shared build dependencies. The test panel needs
 `chipone_firmware.bin` from the vendor partition. The following commands
-recover it from a local Motorola XT2413-2 RETUS factory ZIP, build
-`U1TFS34.100-35-14-1-21`, and check it against the bytes used on the handset.
+recover it from a local Motorola XT2413-2 RETUS factory ZIP, build the bare
+display and touch image for `U1TFS34.100-35-14-1-21` (no Wi-Fi or audio), and
+check it against the bytes used on the handset.
 
 ```sh
 build/sel4/venv/bin/python -m pip install lz4
 build/sel4/venv/bin/python targets/moto-g-play-2024/extract_touch.py /path/to/factory.zip
-python3 targets/moto-g-play-2024/build.py --timeout-sec 60
+python3 targets/moto-g-play-2024/build.py --no-radio --timeout-sec 60
 ```
 
 An already extracted copy can go in
@@ -275,6 +277,9 @@ build/sel4/venv/bin/python targets/moto-g-play-2024/extract_wlan.py /path/to/fac
 python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-wlan --timeout-sec 90 \
     --wlan-firmware build/moto-fogona/wlan-firmware.tar
 ```
+
+A Wi-Fi image always carries the audio DSP and speaker files too; the builder
+takes them from the shared cache unless they are passed explicitly.
 
 Use `fastboot boot build/sel4/fogona-wlan/boot.img` and collect loader and
 Radio status with `fogona-host all`. Check the reported device before
@@ -567,8 +572,10 @@ nine successive 40 ms windows, then returned to its idle range.
 
 ### Daily Music playback with Wi-Fi
 
-Supply both signed firmware archives and the matching RETUS calibration and
-amplifier files. Use the [factory firmware cache](#factory-zip-and-extracted-firmware) prepared above.
+The daily image needs both signed firmware archives and the matching RETUS
+calibration and amplifier files from the [factory firmware cache](#factory-zip-and-extracted-firmware).
+With no arguments the builder reads all four from the cache; the flags below
+override them.
 
 ```sh
 vendor="$fw_cache/service-ref/vendor-files"
