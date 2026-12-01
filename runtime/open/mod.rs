@@ -1123,6 +1123,10 @@ impl Runtime {
                     self.waits.touch(k);
                 }
             } else if deadline.map_or(false, |d| now >= d) {
+                // A poll that timed out: its revents are zeros (syscall.rs `poll`).
+                if let Wait::Poll { fds, ptr, .. } = &wait {
+                    self.clear_revents(index, *ptr, fds);
+                }
                 let result = match wait {
                     Wait::Futex { .. } => syscall::ETIMEDOUT,
                     Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep | Wait::Yield => 0,

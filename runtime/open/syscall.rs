@@ -1877,28 +1877,38 @@ impl Runtime {
     }
 
     fn poll(&mut self, i: usize, ptr: Va, nfds: u32, timeout: Option<u64>) -> Outcome {
-        let mut fds = Vec::new();
-        for k in 0..nfds.min(1024) {
-            let Some(at) = ptr.checked_add(8 * Va::from(k)) else { return Done(EFAULT) };
-            let Some(b) = self.rd(i, at, 8) else { return Done(EFAULT) };
-            let fd = i32::from_le_bytes(b[..4].try_into().unwrap());
-            let events = i16::from_le_bytes(b[4..6].try_into().unwrap());
-            fds.push((fd, events));
-        }
+        // The whole pollfd array in one request to the process manager.
+        let n = nfds.min(1024) as usize;
+        // (No fds: poll as a sleep, nothing to read or write.)
+        let b = if n == 0 { Vec::new() } else { match self.rd(i, ptr, 8 * n) { Some(b) => b, None => return Done(EFAULT) } };
+        let fds: Vec<(i32, i16)> = b
+            .chunks_exact(8)
+            .map(|e| (i32::from_le_bytes(e[..4].try_into().unwrap()), i16::from_le_bytes(e[4..6].try_into().unwrap())))
+            .collect();
         let wait = Wait::Poll { fds, ptr, time64: false };
         if let Some(n) = self.ready(i, &wait) {
             return Done(n);
         }
-        // Clear revents for a timeout of zero or a later wake.
-        if let Wait::Poll { fds, .. } = &wait {
-            for k in 0..fds.len() {
-                self.wr(i, ptr + 8 * k as Va + 6, &[0, 0]);
-            }
-        }
         match timeout {
-            Some(0) => Done(0),
+            // Nothing ready: every revents zero, in one write (device.rs
+            // `pollfds`). A poll that waits gets them when it ends: the ready
+            // ones, or zeros at its timeout (mod.rs `check_waiters`).
+            Some(0) => {
+                if let Wait::Poll { fds, .. } = &wait {
+                    self.clear_revents(i, ptr, fds);
+                }
+                Done(0)
+            }
             Some(t) => Block(wait, Some(sys::now_ns() + t)),
             None => Block(wait, None),
+        }
+    }
+
+    /// A poll that ends with nothing ready: each revents zero.
+    pub(super) fn clear_revents(&mut self, i: usize, ptr: Va, fds: &[(i32, i16)]) {
+        if !fds.is_empty() {
+            let zero = alloc::vec![0i16; fds.len()];
+            self.wr(i, ptr, &super::device::pollfds(fds, &zero));
         }
     }
 

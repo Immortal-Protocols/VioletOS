@@ -24,6 +24,21 @@ pub const BUFFER_BYTES: usize = (STRIDE * HEIGHT + 0xffff) & !0xffff;
 /// turn with the other apps' calls, and its buffer cannot exhaust the heap.
 pub const RW_SLICE: u32 = 1 << 20;
 
+/// A pollfd array as poll(2) leaves it: each fd and events as the call read
+/// them, with `revents`. Written in one request rather than one per entry
+/// (each a request to the process manager); only a thread that changes the
+/// array while another polls on it would see a difference from Linux, which
+/// writes the revents alone.
+pub fn pollfds(fds: &[(i32, i16)], revents: &[i16]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8 * fds.len());
+    for (&(fd, events), rev) in fds.iter().zip(revents) {
+        b.extend_from_slice(&fd.to_le_bytes());
+        b.extend_from_slice(&events.to_le_bytes());
+        b.extend_from_slice(&rev.to_le_bytes());
+    }
+    b
+}
+
 pub enum Kind {
     File { path: String },
     Dir { path: String, entries: Vec<(String, bool)>, pos: usize },
@@ -867,9 +882,7 @@ impl Runtime {
                     return None;
                 }
                 let app = self.apps[i].as_mut().unwrap();
-                for (k, rev) in out.iter().enumerate() {
-                    app.space.write(&mut self.k, &mut self.pool, ptr + 8 * k as Va + 6, &rev.to_le_bytes());
-                }
+                app.space.write(&mut self.k, &mut self.pool, *ptr, &pollfds(fds, &out));
                 Some(n)
             }
             Wait::Epoll { epfd, events, max } => {
