@@ -186,6 +186,10 @@ pub fn run() -> ! {
     // network stays joined (GET PROFILE) until an app leaves it: a status poll
     // must never end a reconnect.
     let reconnecting = core::cell::Cell::new(false);
+    // The event loop gave up rejoining the access point it had (RELINK_GIVE_UP):
+    // the next status poll (GET PROFILE) leaves the network, as a leave does,
+    // so the Open Runtime's auto-connector scans and joins afresh (wifi.rs).
+    let gave_up = core::cell::Cell::new(false);
     let mut dispatch = |m: Message| {
         if (m.op, m.key) == (EXECUTE, WIFI_SECRET) {
             return join::secret(unsafe { &mut *core::ptr::addr_of_mut!(CREDENTIAL) }, &m);
@@ -273,7 +277,9 @@ pub fn run() -> ! {
                 }
                 usb_job = Message::default();
             }
-            let leave = leave_relay || (m.op == EXECUTE && matches!(m.key, PROFILE | RADIO | RELAY) && m.value == 0);
+            let leave = leave_relay
+                || (m.op == EXECUTE && matches!(m.key, PROFILE | RADIO | RELAY) && m.value == 0)
+                || ((m.op, m.key) == (GET, PROFILE) && gave_up.replace(false));
             let alive = reconnecting.get() || unsafe { wpa::poll() };
             let relaying = unsafe { (*core::ptr::addr_of!(RELAY_AP)).is_some() };
             if !alive && !relaying && joined.get().is_some() {
@@ -851,6 +857,16 @@ pub fn run() -> ! {
                             }
                             relink_last = radio_io::now();
                             relink_failures = if ok { 0 } else { relink_failures.saturating_add(1) };
+                            // The access point may have moved (another channel, or
+                            // another of the network's access points answers now):
+                            // the same one tried RELINK_GIVE_UP times, leave the
+                            // network and let a scan find it again.
+                            if relink_failures >= RELINK_GIVE_UP {
+                                stage(74);
+                                joined.set(None);
+                                gave_up.set(true);
+                                relink_failures = 0;
+                            }
                         }
                     }
                 } else if alive {
@@ -877,6 +893,10 @@ pub fn run() -> ! {
         r.reply();
     }
 }
+
+/// Failed rejoins of the same access point before Radio leaves the network
+/// for a fresh scan and join (about 4 s: three 500 ms apart, then 2 s).
+const RELINK_GIVE_UP: u32 = 4;
 
 /// Re-associate with `ap` and redo the WPA2 handshake and DHCP, keeping the
 /// firmware running. Used when a station link fails.

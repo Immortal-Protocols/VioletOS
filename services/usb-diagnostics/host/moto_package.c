@@ -142,7 +142,7 @@ int main(int argc,char **argv) {
             }
             for (size_t i=0;i<sizeof payload;i++) ((volatile unsigned char *)payload)[i]=0;
         } else if (!strcmp(argv[1],"radio-state")) {
-            // Radio's progress words 5-15; word 10 is its stage (70-73: rejoining Wi-Fi).
+            // Radio's progress words 5-15; word 10 is its stage (70-73: rejoining Wi-Fi; 74: gave up, left for a fresh scan and join).
             unsigned char r[52];
             rc=libusb_control_transfer(chosen,0xc0,0x53,0,0,r,52,3000)!=52 || memcmp(r,"VRD2",4);
             if (!rc) printf("Radio stage %u; words 5-9 %08x %08x %08x, 8-9 %08x %08x, 11-15 %08x %08x %08x %08x %08x\n",
