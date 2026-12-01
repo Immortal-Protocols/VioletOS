@@ -789,11 +789,11 @@ fn start_front() -> Result<Format, u32> {
     }
     cci_m1_init_400k();
 
-    // Probe OV08F10 (sid 0x10, page 0 reg 0x00/0x01 == 0x0846)
+    // Probe OV08F10 (sid 0x10, page 0: reg 0x00=0x56, reg 0x01=0x08, reg 0x02=0x46 -> 0x0846)
     let mut id = 0u16;
     for _ in 0..8 {
         if cci_m1_write8(FRONT_SID, 0xfd, 0x00) {
-            if let (Some(hi), Some(lo)) = (cci_m1_read8(FRONT_SID, 0x00), cci_m1_read8(FRONT_SID, 0x01)) {
+            if let (Some(hi), Some(lo)) = (cci_m1_read8(FRONT_SID, 0x01), cci_m1_read8(FRONT_SID, 0x02)) {
                 id = ((hi as u16) << 8) | (lo as u16);
                 if id as u32 == FRONT_ID {
                     break;
