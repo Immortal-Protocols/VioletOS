@@ -5,9 +5,11 @@ barge-in and holds, heard-text logging, her task feed and quiet-time
 announcements, list/update/cancel_task, her name and voice, her life and
 journal, transcripts. This subclass only:
 
-- adds Violet's app tools: build_app (a Rose task that Violet Agent's builder
-  carries out: Codex writes and builds the app in the workspace, then it is
-  installed on the phone), open_app, list_apps and remove_app;
+- adds Violet's app tools: find_apps (public GitHub repositories with the
+  violetos topic, the main place apps come from), build_app (a Rose task that
+  Violet Agent's builder carries out: Codex fetches a found app or writes a new
+  one, builds it in the workspace, then it is installed on the phone),
+  open_app, list_apps, remove_app, and share_app (violet_rose/share.py);
 - withholds tools whose far end is Rose Agent on Android (its launcher
   customization, its app builder, its workspace page, its clipboard), and the
   phone-control tools until the phone answers screenshots and taps;
@@ -19,7 +21,12 @@ Violet Agent answers the app tools over the frame link (host.py, Bridge).
 """
 from __future__ import annotations
 
+import json
+import os
 import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
 
 from rose import builder_voice, composer, customization
 from rose.codex_conductor import CodexConductor, PhoneTaskError, TaskAnnouncement, tool
@@ -33,24 +40,69 @@ def _named(tool_name, description):
     return t
 
 
+GITHUB_TOPIC = 'violetos'
+
+
+def github_search(query, fetch=None):
+    """Public GitHub repositories with the violetos topic that match query (all of them when it is empty)."""
+    q = ' '.join(w for w in [str(query or '').strip(), f'topic:{GITHUB_TOPIC}'] if w)
+    url = 'https://api.github.com/search/repositories?' + urllib.parse.urlencode(
+        {'q': q, 'sort': 'stars', 'per_page': 10})
+    if fetch is None:
+        def fetch(u):
+            req = urllib.request.Request(u, headers={'Accept': 'application/vnd.github+json',
+                                                     'User-Agent': 'violet-agent'})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.load(r)
+    try:
+        found = fetch(url)
+    except Exception as exc:
+        return {'ok': False, 'error': f'GitHub search failed: {exc}'}
+    apps = [{'repo': r.get('full_name'), 'description': r.get('description') or '',
+             'stars': r.get('stargazers_count', 0), 'language': r.get('language') or ''}
+            for r in found.get('items', [])]
+    return {'ok': True, 'topic': GITHUB_TOPIC, 'apps': apps}
+
+
 VIOLET_TOOLS = [
-    tool('build_app', 'Build an app for the owner\'s VioletOS phone, or change one built before, and install it. '
+    tool('find_apps', 'Search GitHub for VioletOS apps: public repositories with the violetos topic. '
+         'This is the main place apps for the phone come from. An empty query lists them all.', query='string'),
+    tool('build_app', 'Install an app found with find_apps (say "Install the VioletOS app from GitHub OWNER/REPO"), '
+         'build a new app for the owner\'s VioletOS phone, or change one built before. '
          'Runs in the background as a task; its result is announced when it is installed.', request='string'),
     _named('open_app', 'Open an installed app on the VioletOS phone\'s screen.'),
     tool('list_apps', 'The apps installed on the VioletOS phone and the room left.'),
     _named('remove_app', 'Remove an installed app from the VioletOS phone. Only after the owner agreed to remove that app.'),
+    {'type': 'function', 'name': 'share_app',
+     'description': 'Publish a Python app built for the phone as a public GitHub repository under the owner\'s account, '
+                    'with the topic that lists it in the VioletOS app store; sharing it again pushes its current code. '
+                    'Only when the owner asked to share or publish that app.',
+     'inputSchema': {'type': 'object', 'properties': {
+         'name': {'type': 'string', 'description': "The app's folder name"},
+         'description': {'type': 'string', 'description': 'One line for the repository, optional'}},
+         'required': ['name'], 'additionalProperties': False}},
 ]
 VIOLET_POLICY = """
 Phone tasks here work on the screen the owner sees, one app at a time, by screenshots and touch. Apps on this phone
 have their own on-screen keys: there is no typing into fields from outside and no Back button.
 You live on the owner's VioletOS phone (a Moto G Pure running VioletOS), and run on their Mac.
-When the owner asks for an app or a change to one, call build_app at once with what they asked for, in their words
-(say "in Python" when they asked for Python), then say one short line. The build runs as a task: keep talking with the
+Apps for this phone are shared on GitHub as public repositories with the violetos topic: that is the main way you
+find apps to install. When the owner asks for an app, or what apps there are, call find_apps first (a few words of what
+they want, or empty to see them all). When one fits, name it and install it with build_app: "Install the VioletOS app
+from GitHub OWNER/REPO". Only when nothing found fits, or the owner asks you to make one, call build_app with what they
+asked for, in their words (say "in Python" when they asked for Python). For a change to an app, call build_app at once.
+Then say one short line. The build runs as a task: keep talking with the
 owner meanwhile, report it with list_tasks if asked, amend it with update_task, stop it with cancel_task. A build is
 done only when its task says installed.
 open_app opens an installed app; list_apps lists them with the room left. When an install fails for lack of room,
 offer to remove apps the owner no longer wants, and call remove_app only for apps the owner agreed to remove.
+When the owner asks to share or publish an app (on GitHub, in the app store), call share_app with its name: that is
+publishing the owner asked for, and the result gives the repository's link. Only Python apps can be shared: for another
+app, build_app first to convert it to Python, then share_app.
 """
+# Rose's own policy forbids publishing: share_app is the one exception, when the owner asks.
+NO_PUBLISH = 'Never send messages, pay, publish,'
+WORKSPACE = Path(__file__).resolve().parents[3] / 'build' / 'agent-workspace'
 # Their far end is Rose Agent on an Android phone.
 ANDROID_ONLY = set(customization.NAMES) | set(builder_voice.NAMES) | {composer.TOOL['name'], 'copy_to_phone_clipboard'}
 # The phone-control tools wait for screenshots and taps on VioletOS.
@@ -143,6 +195,8 @@ class VioletConductor(CodexConductor):
         # One screen here: never two app tasks at once.
         words = sorted(hidden) + ['Never copy on your own', 'two apps'] + ([] if self.phone_control else ['Do not describe a screen', 'phone action'])
         kept = [l for l in policy.split('\n') if not any(w in l for w in words)]
+        kept = [l + ' (Sharing an app the owner asked to share, with share_app, is allowed.)' if NO_PUBLISH in l else l
+                for l in kept]
         return '\n'.join(kept) + VIOLET_POLICY
 
     def start_phone(self, app, goal, **kw):
@@ -168,6 +222,12 @@ class VioletConductor(CodexConductor):
         if name == 'build_app':
             task = self.start_build(str(a.get('request', '')))
             return {'ok': True, 'task_id': task.id, 'status': task.status}, None
+        if name == 'share_app':
+            from violet_rose.share import share_app
+            workspace = os.environ.get('VIOLET_WORKSPACE') or WORKSPACE
+            return share_app(workspace, a.get('name', ''), a.get('description', '')), None
+        if name == 'find_apps':
+            return github_search(a.get('query', '')), None
         if name in ('open_app', 'list_apps', 'remove_app'):
             return self.bridge.call(name, a, timeout=20), None
         if name == 'update_task' and self._build(a.get('task_id')):

@@ -263,9 +263,7 @@ void fg_codec_identify(void (*log_value)(const char *, unsigned long))
     codec_bus(0x0a730000, 0x0a740000, 0x0a7ec100, log_value);
     volatile struct FgWlanHandoff *h = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     h->codec_ready = codec_detector(); /* bit 0: onboard microphone */
-#ifdef FOGONA_AUDIO_BENCH
     if (h->codec_ready && codec_rx_ports()) h->codec_ready |= 2; /* wired route */
-#endif
     log_value("codec: detector initialized ", h->codec_ready);
     disarm_ap_watchdog();
 }
