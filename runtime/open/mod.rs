@@ -1750,7 +1750,7 @@ impl Runtime {
                 // The loop's account (meter.rs), unless a `loop` command
                 // (tools/loop_bench.py) is reading it in windows of its own.
                 let account = if now.wrapping_sub(self.stats.meter_asked) > 60_000_000_000 {
-                    let r = self.meter.report(now, meter::PROCMGR.take(), meter::SENTINEL.take());
+                    let r = self.meter.report(now, meter::PROCMGR.take());
                     self.meter = meter::Meter { since: now, current: meter::OTHER, ..Default::default() };
                     r
                 } else {

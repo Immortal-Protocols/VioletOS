@@ -17,9 +17,8 @@ use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Requests this process makes to another one while it serves: how many,
-/// and the time they took (memory.rs to the process manager, policy.rs to
-/// the Sentinel).
+/// Requests this process makes to the process manager while it serves
+/// (memory.rs): how many, and the time they took.
 pub struct Hop {
     calls: AtomicU64,
     ns: AtomicU64,
@@ -44,7 +43,6 @@ impl Hop {
     }
 }
 pub static PROCMGR: Hop = Hop::new();
-pub static SENTINEL: Hop = Hop::new();
 
 /// What the loop was serving: a system call's number, or OTHER (a page fault).
 pub const OTHER: u32 = u32::MAX;
@@ -114,18 +112,18 @@ impl Meter {
     }
 
     /// The report since `since`, as one line of `key=value` words.
-    /// `pm` and `sentinel`: (calls, ns) of the hops in the same time.
+    /// `pm`: (calls, ns) of the requests to the process manager in the same time.
     #[cfg(not(loop_meter))]
-    pub fn report(&self, _now: u64, _pm: (u64, u64), _sentinel: (u64, u64)) -> String {
+    pub fn report(&self, _now: u64, _pm: (u64, u64)) -> String {
         String::from("loop meter off: build with VIOLET_LOOP_METER=1\n")
     }
     #[cfg(loop_meter)]
-    pub fn report(&self, now: u64, pm: (u64, u64), sentinel: (u64, u64)) -> String {
+    pub fn report(&self, now: u64, pm: (u64, u64)) -> String {
         let elapsed = now.saturating_sub(self.since).max(1);
         let busy = elapsed.saturating_sub(self.slept_ns);
         let per = |a: u64, b: u64| if b == 0 { 0 } else { a / b };
         format!(
-            "loop secs={} passes/s={} events/s={} busy_pct={} serve_us_per_event={} other_us_per_event={} wait_us_per_pass={} rechecks_per_pass={} rechecks_per_event={} woken/s={} slowest_pass_us={} slowest_event_us={} slowest_event_nr={} slowest_poll_us={} reliefs/s={} relief_us_each={} rest_us_per_pass={} pm_per_event_x10={} pm_us_each={} sentinel_per_event_x10={} sentinel_us_each={} top={}\n",
+            "loop secs={} passes/s={} events/s={} busy_pct={} serve_us_per_event={} other_us_per_event={} wait_us_per_pass={} rechecks_per_pass={} rechecks_per_event={} woken/s={} slowest_pass_us={} slowest_event_us={} slowest_event_nr={} slowest_poll_us={} reliefs/s={} relief_us_each={} rest_us_per_pass={} pm_per_event_x10={} pm_us_each={} top={}\n",
             elapsed / 1_000_000_000,
             per(self.passes * 1_000_000_000, elapsed),
             per(self.events * 1_000_000_000, elapsed),
@@ -145,8 +143,6 @@ impl Meter {
             per(self.rest_ns / 1000, self.passes),
             per(pm.0 * 10, self.events),
             per(pm.1 / 1000, pm.0),
-            per(sentinel.0 * 10, self.events),
-            per(sentinel.1 / 1000, sentinel.0),
             self.top(elapsed),
         )
     }
@@ -163,7 +159,7 @@ mod tests {
             m.current = if k % 2 == 0 { 3 } else { OTHER };
             m.served(if k % 2 == 0 { 150_000 } else { 50_000 }, if k % 2 == 0 { 3 } else { 0 });
         }
-        let r = m.report(1_000_000_000, (4000, 40_000_000), (0, 0));
+        let r = m.report(1_000_000_000, (4000, 40_000_000));
         assert!(r.contains("passes/s=1000 events/s=2000 busy_pct=50"), "{}", r);
         assert!(r.contains("serve_us_per_event=100 other_us_per_event=150"), "{}", r);
         assert!(r.contains("wait_us_per_pass=100 rechecks_per_pass=50 rechecks_per_event=25"), "{}", r);
@@ -174,7 +170,7 @@ mod tests {
 
     #[test]
     fn an_idle_report_divides_by_nothing() {
-        let r = Meter::default().report(0, (0, 0), (0, 0));
+        let r = Meter::default().report(0, (0, 0));
         assert!(r.contains("events/s=0 busy_pct=100 serve_us_per_event=0"), "{}", r);
     }
 }

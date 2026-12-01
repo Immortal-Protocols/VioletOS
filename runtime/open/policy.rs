@@ -122,10 +122,7 @@ fn fits(fields: &[&[u8]]) -> bool {
 
 /// Ask the Sentinel: its verdict and value. None is a refusal.
 fn call(op: u8, a: u8, b: u8, fields: &[&[u8]]) -> Option<(u32, u32)> {
-    let t = super::sys::now_ns();
-    let r = call_out(op, a, b, fields).map(|(v, n, _)| (v, n));
-    super::meter::SENTINEL.add(super::sys::now_ns().wrapping_sub(t));
-    r
+    call_out(op, a, b, fields).map(|(v, n, _)| (v, n))
 }
 
 /// As `call`, with the reply's output.

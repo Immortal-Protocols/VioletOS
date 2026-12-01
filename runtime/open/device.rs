@@ -1283,7 +1283,7 @@ impl Runtime {
             Some("loop") => {
                 let now = sys::now_ns();
                 self.stats.meter_asked = now;
-                let report = self.meter.report(now, super::meter::PROCMGR.take(), super::meter::SENTINEL.take());
+                let report = self.meter.report(now, super::meter::PROCMGR.take());
                 self.meter = super::meter::Meter { since: now, current: super::meter::OTHER, ..Default::default() };
                 report
             }

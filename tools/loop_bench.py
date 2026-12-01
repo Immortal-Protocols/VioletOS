@@ -138,7 +138,7 @@ def summary(runs):
     keys = ["rtt/s", "rtt_p50_us", "rtt_p99_us", "probe_p50_us", "probe_p99_us", "probe_max_us",
             "loop_events/s", "loop_busy_pct", "loop_serve_us_per_event", "loop_other_us_per_event",
             "loop_wait_us_per_pass", "loop_rechecks_per_pass", "loop_rechecks_per_event", "loop_slowest_pass_us",
-            "loop_slowest_event_us", "loop_slowest_poll_us", "loop_reliefs/s", "loop_relief_us_each", "loop_rest_us_per_pass", "loop_pm_per_event_x10", "loop_pm_us_each", "loop_sentinel_per_event_x10", "loop_sentinel_us_each"]
+            "loop_slowest_event_us", "loop_slowest_poll_us", "loop_reliefs/s", "loop_relief_us_each", "loop_rest_us_per_pass", "loop_pm_per_event_x10", "loop_pm_us_each"]
     return {k: int(statistics.median(w.get(k, 0) for w in ws)) for k in keys}
 
 
