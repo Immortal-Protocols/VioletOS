@@ -94,6 +94,13 @@ impl Runtime {
     fn pid_of(&self, i: usize) -> u32 {
         self.quota_owner(i)
     }
+    /// What a new socket of app `i` is allotted against (net.rs `start`,
+    /// slots.rs `alloc`): the apps that may run, and `FRONT` for the app in
+    /// front and its other processes, which take what the others do not need.
+    fn net_apps(&self, i: usize) -> usize {
+        let front = self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner));
+        super::MAX_APPS | if front { super::slots::FRONT } else { 0 }
+    }
     /// The app (App::owner) app `i` is part of; forked children share it.
     fn owner_of(&self, i: usize) -> &str {
         self.apps[i].as_ref().map_or("", |a| a.owner.as_str())
@@ -382,7 +389,7 @@ impl Runtime {
                     }
                     // Datagrams to the port from the network: Radio binds it,
                     // and bind waits for its answer (connect_result).
-                    match self.net.udp_bind_for(self.pid_of(i), super::MAX_APPS, port) {
+                    match self.net.udp_bind_for(self.pid_of(i), self.net_apps(i), port) {
                         Ok(s) => slot = Some(s),
                         Err(e) => return Done(e),
                     }
@@ -434,7 +441,7 @@ impl Runtime {
             match self.offers_lan(i) {
                 // Through the network too: listen waits for Radio's answer
                 // (connect_result), so a port Radio cannot take is an error here.
-                Ok(true) => match self.net.listen_for(self.pid_of(i), super::MAX_APPS, local.1, listener.backlog() as u32) {
+                Ok(true) => match self.net.listen_for(self.pid_of(i), self.net_apps(i), local.1, listener.backlog() as u32) {
                     Ok(s) => {
                         crate::log!("net: {} (pid {}) listens on the network, port {}", self.owner_of(i), self.pid_of(i), local.1);
                         slot = Some(s)
@@ -512,7 +519,7 @@ impl Runtime {
             // The listening slot's owner (its pid) takes it: Radio hands a
             // listener's connections only to the owner, and a forked child
             // sharing the listener accepts for it.
-            match self.net.accept_for(net::owner(ls).unwrap_or(pid), super::MAX_APPS, ls) {
+            match self.net.accept_for(net::owner(ls).unwrap_or(pid), self.net_apps(i), ls) {
                 Ok(s) => l.accepting = Some(s),
                 Err(e) => return e,
             }
@@ -647,7 +654,7 @@ impl Runtime {
                 }
                 let mut file = f.borrow_mut();
                 let Kind::Tcp { slot, peer, .. } = &mut file.kind else { return Done(EBADF) };
-                match self.net.connect_for(self.pid_of(i), super::MAX_APPS, ip, port) {
+                match self.net.connect_for(self.pid_of(i), self.net_apps(i), ip, port) {
                     Ok(s) => {
                         *slot = Some(s);
                         *peer = (ip, port);
@@ -811,7 +818,7 @@ impl Runtime {
                         }
                         let s = match *slot {
                             Some(s) => s,
-                            None => match self.net.udp_bind_for(pid, super::MAX_APPS, local.1) {
+                            None => match self.net.udp_bind_for(pid, self.net_apps(i), local.1) {
                                 Ok(s) => {
                                     *slot = Some(s);
                                     s
@@ -1126,7 +1133,7 @@ impl Runtime {
         let Kind::Udp { slot, .. } = &mut file.kind else { return None };
         if slot.is_none() {
             let pid = self.pid_of(i);
-            *slot = self.net.udp_open_for(pid, super::MAX_APPS).ok();
+            *slot = self.net.udp_open_for(pid, self.net_apps(i)).ok();
         }
         let (ip, port) = self.net.local((*slot)?);
         Some((if ip == 0 { 0x0a00_0002 } else { ip }, port))

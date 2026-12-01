@@ -380,8 +380,10 @@ impl Net {
             Lookup::Literal => {}
             _ => return Err(EHOSTUNREACH),
         }
-        // Every app the runtime can run keeps its floor, whoever asks.
-        let slot = table().alloc(owner, self.served(), apps.max(super::MAX_APPS))?;
+        // Every app the runtime can run keeps its floor, whoever asks; the
+        // app in front (slots::FRONT) takes what the others do not need.
+        let apps = (apps & !slots::FRONT).max(super::MAX_APPS) | (apps & slots::FRONT);
+        let slot = table().alloc(owner, self.served(), apps)?;
         for (k, b) in name.iter().enumerate() {
             unsafe { (word(slot, 16) as *mut u8).add(k).write_volatile(*b) };
         }

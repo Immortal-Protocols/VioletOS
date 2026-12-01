@@ -54,7 +54,7 @@ impl Runtime {
 
     /// Whether a program of `owner` is in front for the Shield: the app on
     /// screen and its other processes (`shield::family_in_front`).
-    fn shield_front(&self, owner: &str) -> bool {
+    pub(super) fn shield_front(&self, owner: &str) -> bool {
         let front = self.foreground.filter(|_| self.focused).and_then(|f| self.apps[f].as_ref()).map(|f| (f.owner.as_str(), f.pid));
         shield::family_in_front(front, owner, self.shield.pushed, self.last_touch_ns)
     }

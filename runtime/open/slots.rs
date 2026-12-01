@@ -13,7 +13,14 @@
 //! sockets whatever the others do, and because no app takes more than half of
 //! what is left over, a second busy app gets nearly as much as the first
 //! (9 and 8 of 32 with eight apps, 11 and 10 with six) instead of its floor.
-//! A third busy app is left its floor. Pure: tested on the host (make test-unit).
+//! A third busy app is left its floor.
+//! - the app in front (`FRONT` in `apps`: the app on screen and its other
+//!   processes, shield.rs `family_in_front`) is not held to a share: it may
+//!   take every free slot but the system's reserve, the floors of the other
+//!   apps holding slots and the floors of `HEADROOM` apps yet to start. A
+//!   browser opens a connection for each host a page names, and five (its
+//!   share with twelve apps allowed) failed every later connect at once.
+//! Pure: tested on the host (make test-unit).
 
 /// Slots in the shared region (the server may serve fewer).
 pub const SLOTS: usize = 32;
@@ -25,6 +32,10 @@ pub const RESERVED: usize = 3;
 pub const APP_MAX: usize = 15;
 /// What every app can always get.
 pub const APP_FLOOR: usize = 2;
+/// Apps not holding slots yet whose floors the app in front leaves free.
+pub const HEADROOM: usize = 2;
+/// Set in `alloc`'s `apps`: the owner is (part of) the app in front.
+pub const FRONT: usize = 1 << 16;
 /// This app has its share.
 pub const EMFILE: i32 = -24;
 /// Every slot an app may use is taken.
@@ -74,15 +85,35 @@ impl Table {
         }
         owed + apps.saturating_sub(1).saturating_sub(seen) * APP_FLOOR
     }
+    /// Other owners (not `owner`, not the system) holding slots.
+    fn others(&self, owner: u32) -> usize {
+        (0..SLOTS)
+            .filter(|&s| self.in_use(s) && self.owner[s] != owner && self.owner[s] != SYSTEM)
+            .filter(|&s| !(0..s).any(|p| self.in_use(p) && self.owner[p] == self.owner[s]))
+            .count()
+    }
     /// Take a slot below `limit` (what the server serves) for `owner`.
-    /// `apps` is how many apps can run at once.
+    /// `apps` is how many apps can run at once, with `FRONT` set for the
+    /// app in front.
     pub fn alloc(&mut self, owner: u32, limit: usize, apps: usize) -> Result<usize, i32> {
+        let (front, apps) = (apps & FRONT != 0, apps & !FRONT);
         let limit = limit.min(SLOTS);
         let free = (0..limit).filter(|&s| !self.in_use(s)).count();
         if free == 0 {
             return Err(ENFILE);
         }
-        if owner != SYSTEM {
+        if owner != SYSTEM && front {
+            // Everything but the reserve and the floors of the apps holding
+            // slots and of HEADROOM more (never more seats than may run).
+            let system = RESERVED.saturating_sub(self.held(SYSTEM));
+            let seats = (self.others(owner) + HEADROOM + 1).min(apps.max(1));
+            if self.held(owner) >= APP_FLOOR && free - 1 < system + self.owed_to_others(owner, seats) {
+                return Err(EMFILE);
+            }
+            if free - 1 < system {
+                return Err(ENFILE);
+            }
+        } else if owner != SYSTEM {
             let mine = self.held(owner);
             if mine >= share(limit, apps) {
                 return Err(EMFILE);
@@ -181,6 +212,42 @@ mod tests {
         assert_eq!(share(SLOTS, 1), APP_MAX);
         assert_eq!(share(7, 8), APP_FLOOR);
         assert_eq!(share(0, 8), APP_FLOOR);
+    }
+
+    /// The app in front (a browser) gets what the others do not need: with
+    /// twelve apps allowed, not five but all but the reserve and floors.
+    #[test]
+    fn the_app_in_front_takes_what_the_others_do_not_need() {
+        let mut t = Table::new();
+        for _ in 0..2 {
+            t.alloc(SYSTEM, SLOTS, 12).unwrap(); // network time, the Sentinel's link
+        }
+        assert_eq!(share(SLOTS, 12), 5, "the share it was held to");
+        let mut got = 0;
+        while t.alloc(500, SLOTS, 12 | FRONT).is_ok() {
+            got += 1;
+        }
+        // 30 free: one left for the system's reserve, two floors of headroom.
+        assert_eq!(got, 30 - 1 - HEADROOM * APP_FLOOR);
+        assert_eq!(t.alloc(500, SLOTS, 12 | FRONT), Err(EMFILE));
+        // Two apps that start now still get their floors, and the system its reserve.
+        for pid in [600, 601] {
+            assert!(t.alloc(pid, SLOTS, 12).is_ok() && t.alloc(pid, SLOTS, 12).is_ok());
+        }
+        assert!(t.alloc(SYSTEM, SLOTS, 12).is_ok());
+        // Another busy process of the same browser (another pid) keeps its floor too.
+        let mut t = Table::new();
+        let mut a = 0;
+        while t.alloc(500, SLOTS, 12 | FRONT).is_ok() {
+            a += 1;
+        }
+        assert!(t.alloc(501, SLOTS, 12 | FRONT).is_ok() && t.alloc(501, SLOTS, 12 | FRONT).is_ok());
+        assert!(a > 20, "{}", a);
+        // A background app holding slots keeps its floor against the app in front.
+        let mut t = Table::new();
+        t.alloc(700, SLOTS, 12).unwrap();
+        while t.alloc(500, SLOTS, 12 | FRONT).is_ok() {}
+        assert!(t.alloc(700, SLOTS, 12).is_ok(), "the background app's second slot");
     }
 
     #[test]
