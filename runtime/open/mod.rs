@@ -1282,6 +1282,9 @@ impl Runtime {
                 true
             } else {
                 let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+                #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
+                let rt_who = ();
+                #[cfg(not(all(target_os = "none", not(target_arch = "aarch64"))))]
                 let rt_who = vfs::Who { owner: String::new(), origin: 0, manifest: String::new() };
                 if offset == 0 {
                     let mut cur = String::from("/data");

@@ -69,6 +69,11 @@ def package_abi(identity, arch="aarch32"):
     return (2 if identity == 3 else 1) | ARCH_ABI[arch]
 
 
+def touch_assets_abi(arch):
+    """Moto G Pure Touch with a signed SHA-256 of its slot-owned firmware."""
+    return 6 | ARCH_ABI[arch]
+
+
 def radio_abi(revision, arch="aarch32"):
     """Radio's private-RAM ABIs, as mapped by the matching supervisor."""
     if revision not in (3, 4, 5):
@@ -110,6 +115,7 @@ def inspect(blob, keys=None, target=None, arch=None):
     if (
         magic != b"VPK2"
         or (abi != package_abi(identity, arch)
+            and not (identity == 4 and abi == touch_assets_abi(arch))
             and not (identity == 7 and abi in (radio_abi(3, arch), radio_abi(4, arch)))
             and not (identity == 7 and arch == "aarch64" and abi == radio_abi(5, arch)))
         or not (1 <= identity <= 8 or 10 <= identity <= 14 or identity in (21, 22, 24, 25, 26, 27)
@@ -122,6 +128,8 @@ def inspect(blob, keys=None, target=None, arch=None):
     window = package_window(identity)
     if not 0 < code <= size <= window or code % 4096 or len(blob) != HEADER + size + TRAILER:
         raise ValueError("invalid segment sizes")
+    if identity == 4 and abi == touch_assets_abi(arch) and size - code < 32:
+        raise ValueError("Touch package missing board asset digest")
     image = blob[HEADER : HEADER + size]
     if blob[HEADER + size : HEADER + size + 4] != b"VSG1" or not version(blob):
         raise ValueError("package has no signature trailer")
