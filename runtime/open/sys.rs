@@ -308,8 +308,8 @@ pub struct Tier {
 pub fn tier_background(app: usize) -> Tier {
     Tier { priority: PRIORITY, budget_us: 10_000, period_us: 10_000, core: super::cores::background(app, cores()) }
 }
-/// The app in front's other processes: as the background, but on cores 2
-/// and 3 (cores.rs `family`), which run at the clock Power picks.
+/// The app in front's other processes: as the background, but on core 1
+/// with it (cores.rs `family`).
 pub fn tier_family(app: usize) -> Tier {
     Tier { core: super::cores::family(app, cores()), ..tier_background(app) }
 }
