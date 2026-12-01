@@ -812,6 +812,8 @@ pub struct Snapshot {
     /// WAKE_* bits of the last wake, and how often the board was suspended.
     pub last_wake: u32,
     pub suspends: u32,
+    /// Battery charger report words (services/power/charger.rs `Report::words`), 0 if none.
+    pub charge: [u32; 2],
 }
 
 /// The hardware side of the decisions (targets/*/power.rs).
@@ -854,6 +856,11 @@ pub trait Board {
     fn take_alarm(&mut self) -> Option<u64> {
         None
     }
+    /// Run the battery charger once per sample (`battery_mc`: trusted battery temperature
+    /// in milli-degrees C, None without a good reading). Returns `Report::words()` or `[0, 0]`.
+    fn charge(&mut self, _battery_mc: Option<i32>, _now: u64) -> [u32; 2] {
+        [0, 0]
+    }
 }
 
 /// Thermal samples are taken at most this often.
@@ -877,6 +884,7 @@ pub struct Manager {
     last_wake: u32,
     suspends: u32,
     pub dvfs_mode: DvfsMode,
+    charge: [u32; 2],
 }
 
 impl Manager {
@@ -898,6 +906,7 @@ impl Manager {
             last_wake: 0,
             suspends: 0,
             dvfs_mode: DvfsMode::Auto,
+            charge: [0, 0],
         }
     }
 
@@ -1011,7 +1020,8 @@ impl Manager {
         }
         // u64::MAX: nothing.
         let mut next = u64::MAX;
-        if self.sensor || self.locks.count() != 0 {
+        // A driven charger needs its 40 s watchdog kicked every housekeeping tick.
+        if self.sensor || self.locks.count() != 0 || self.charge[0] != 0 {
             next = HOUSEKEEPING_MS;
         }
         // The governor follows the load while anyone may want the CPU.
@@ -1053,6 +1063,9 @@ impl Manager {
                     self.thermal.sample(Some(mc), now);
                 }
             }
+            // Drive the battery charger with the last trusted battery temperature.
+            let mc = if self.sensor && !self.thermal.sensor_failed() { self.thermal.last_mc } else { None };
+            self.charge = board.charge(mc, now);
         }
         let table = board.opps();
         // Where the clocks really are (after `off`, the board's boot point).
@@ -1125,6 +1138,7 @@ impl Manager {
             want: self.want,
             last_wake: self.last_wake,
             suspends: self.suspends,
+            charge: self.charge,
         }
     }
 

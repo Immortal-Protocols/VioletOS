@@ -139,6 +139,8 @@ pub struct State {
     pub can_lock: bool,
     pub shield: Shield,
     pub wifi: WifiStatus,
+    pub battery: i32,
+    pub charging: bool,
     pub listening: bool,
     pub agent: AgentUi,
     pub anim_tick: u32,
@@ -242,6 +244,10 @@ const COL_GAP: i32 = 36; // 34 + 4*136 + 3*36 + 34 = 720!
 const ROW_STEP: i32 = 182;
 const SEC_HEADER_H: i32 = 38;
 const SEC_GAP: i32 = 16;
+
+pub fn battery_rect() -> Rect {
+    Rect::new(330, 76, 422, 110)
+}
 
 pub fn wifi_rect() -> Rect {
     Rect::new(430, 76, 472, 110)
@@ -636,6 +642,41 @@ pub fn draw_clipped(c: &mut Canvas, f: &Fonts, art: &Art, s: &State, clip: Rect)
     c.reset_clip();
 }
 
+fn draw_battery_badge(c: &mut Canvas, f: &Fonts, s: &State) {
+    if !(0..=100).contains(&s.battery) {
+        return;
+    }
+    let br = battery_rect();
+    c.round_rect(br, 18.0, CARD_BORDER);
+    c.round_rect(br.inset(1), 17.0, CARD_WHITE);
+
+    let fill_col = if s.charging {
+        GOOD
+    } else if s.battery <= 15 {
+        DANGER
+    } else {
+        INK_BODY
+    };
+
+    // Battery body (22x12) + right terminal nub (2x6)
+    let bx0 = br.x0 + 10;
+    let by0 = br.y0 + 11;
+    let body = Rect::new(bx0, by0, bx0 + 22, by0 + 12);
+    c.round_rect(body, 3.0, fill_col);
+    c.round_rect(body.inset(1), 2.0, CARD_WHITE);
+    c.fill(Rect::new(body.x1, by0 + 3, body.x1 + 2, by0 + 9), fill_col);
+
+    let inner_w = ((s.battery.clamp(0, 100) * 18) + 50) / 100;
+    if inner_w > 0 {
+        c.round_rect(Rect::new(bx0 + 2, by0 + 2, bx0 + 2 + inner_w.min(18), by0 + 10), 1.5, fill_col);
+    }
+
+    // Crisp percentage text (with tiny '+' prefix when charging if room permits, or emerald tint)
+    let txt = format!("{}%", s.battery);
+    let txt_col = if s.charging { GOOD } else if s.battery <= 15 { DANGER } else { INK_BODY };
+    f.bold(18.0).centered(c, &txt, bx0 + 26, br.x1 - 4, br.y0 + 24, txt_col);
+}
+
 fn draw_wifi_badge(c: &mut Canvas, s: &State) {
     let wr = wifi_rect();
     let wbg = if s.pressed == Some(WIFI) { OPEN_BG } else { CARD_WHITE };
@@ -688,7 +729,8 @@ fn draw_inner(c: &mut Canvas, f: &Fonts, _art: &Art, s: &State) {
         f.regular(22.0).draw(c, &d, PAD_X + hm_w + 10, 102, MUTED);
     }
 
-    // Right side: Wi-Fi status badge + Shield hairline white pill
+    // Right side: Battery pill + Wi-Fi status badge + Shield hairline white pill
+    draw_battery_badge(c, f, s);
     draw_wifi_badge(c, s);
     let pr = pill_rect();
     let pbg = if s.pressed == Some(PILL) { OPEN_BG } else { CARD_WHITE };

@@ -75,7 +75,9 @@ static void fg_bar(unsigned slot, unsigned color) {
 }
 
 static struct device_page fg_low_devices[] = {
-    /* Touch hardware: TLMM GPIO 80 (IRQ) and QUPv3 SE0 SPI0 (4 pages). */
+    /* Power SE1 (GPIO 4/5 charger I2C) & SE2 (GPIO 6/7 fuel gauge + speaker amps). */
+    {POWER, 0x00504000u, 0x09017000u, 0},
+    {POWER, 0x00505000u, 0x09018000u, 0},
     {POWER, 0x00506000u, 0x09010000u, 0},
     {POWER, 0x00507000u, 0x09011000u, 0},
     {CAMERA, 0x00541000u, 0x09000000u, 0}, /* GPIO 65: camera_ldo_50m_dvdd */
@@ -111,7 +113,8 @@ static struct device_page fg_low_devices[] = {
     {TOUCH, FG_PA_QUP_SPI0 + 0x1000u, 0x09009000u, 0},
     {TOUCH, FG_PA_QUP_SPI0 + 0x2000u, 0x0900a000u, 0},
     {TOUCH, FG_PA_QUP_SPI0 + 0x3000u, 0x0900b000u, 0},
-    {POWER, 0x04a88000u, 0x09014000u, 0},
+    {POWER, 0x04a84000u, 0x09019000u, 0}, /* GENI SE1: battery charger I2C */
+    {POWER, 0x04a88000u, 0x09014000u, 0}, /* GENI SE2: fuel gauge + speaker amps */
     {CAMERA, 0x05c1b000u, 0x09010000u, 0}, /* CCI0 */
     {CAMERA, 0x05c52000u, 0x09012000u, 0}, /* CSIPHY0 page 0 */
     {CAMERA, 0x05c53000u, 0x09013000u, 0}, /* CSIPHY0 page 1 */
@@ -250,7 +253,8 @@ enum fg_usb_phase {
 };
 static unsigned fg_reset_error;
 static volatile unsigned fg_mark_attempts, fg_mark_result;
-static volatile const unsigned *fg_power_sample;
+static volatile unsigned *fg_power_sample;
+static unsigned fg_usb_configured;
 static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
 
 static inline unsigned fg_rd32(unsigned long a) {
@@ -374,7 +378,23 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   }
   p = fg_append_kv(dst, p, cap, "mark_attempts ", fg_mark_attempts);
   p = fg_append_kv(dst, p, cap, "mark_result ", fg_mark_result);
-  if (fg_power_sample) p = fg_append_kv(dst, p, cap, "battery_sample ", *fg_power_sample);
+  if (fg_power_sample) {
+    p = fg_append_kv(dst, p, cap, "battery_sample ", fg_power_sample[0]);
+    p = fg_append_kv(dst, p, cap, "battery_temp ", fg_power_sample[2]);
+    p = fg_append_kv(dst, p, cap, "battery_ma   ", fg_power_sample[3]);
+    p = fg_append_kv(dst, p, cap, "gauge_vendor ", fg_power_sample[4]);
+    p = fg_append_kv(dst, p, cap, "charger_w0   ", fg_power_sample[5]);
+    p = fg_append_kv(dst, p, cap, "charger_w1   ", fg_power_sample[6]);
+    p = fg_append_kv(dst, p, cap, "charger_id   ", fg_power_sample[7]);
+    p = fg_append_kv(dst, p, cap, "se1_branch   ", fg_power_sample[8]);
+    p = fg_append_kv(dst, p, cap, "se1_proto    ", fg_power_sample[9]);
+    p = fg_append_kv(dst, p, cap, "se1_ios      ", fg_power_sample[10]);
+    p = fg_append_kv(dst, p, cap, "se1_gpio     ", fg_power_sample[11]);
+    p = fg_append_kv(dst, p, cap, "se1_irq      ", fg_power_sample[12]);
+    p = fg_append_kv(dst, p, cap, "typec_id     ", fg_power_sample[13]);
+    p = fg_append_kv(dst, p, cap, "typec_ma     ", fg_power_sample[14]);
+    p = fg_append_kv(dst, p, cap, "usb_host_cfg ", fg_power_sample[16]);
+  }
   p = fg_append_kv(dst, p, cap, "reboot_error ", fg_reset_error);
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
@@ -515,9 +535,23 @@ static void fg_handle_setup(void) {
   if ((bmReq & 0x60) == 0) {
     if (bReq == 5) {
       fg_wr32(FG_R_DCFG, (fg_rd32(FG_R_DCFG) & ~(0x7fu << 3)) | (((unsigned)wVal & 0x7fu) << 3));
+      fg_usb_configured = (wVal != 0) ? 1u : 0u;
+      if (fg_power_sample) {
+        fg_power_sample[16] = fg_usb_configured;
+        __asm__ volatile("dsb sy" ::: "memory");
+      }
       fg_ep0_state = 2; return;
     }
-    if (bReq == 9 || bReq == 11) { fg_ep0_state = 2; return; }
+    if (bReq == 9 || bReq == 11) {
+      if (bReq == 9) {
+        fg_usb_configured = (wVal != 0) ? 1u : 0u;
+        if (fg_power_sample) {
+          fg_power_sample[16] = fg_usb_configured;
+          __asm__ volatile("dsb sy" ::: "memory");
+        }
+      }
+      fg_ep0_state = 2; return;
+    }
     if (bReq == 6) {
       unsigned dt = wVal >> 8, di = wVal & 0xff, len = 0;
       if (dt == 1) { len = sizeof(fg_dev_desc); for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = fg_dev_desc[i]; }
@@ -784,6 +818,13 @@ static void fg_dwc3_poll(void) {
       unsigned type = (ev >> 8) & 0xfu;
       if ((type == 0u || type == 1u) && fg_touch_mbox_mapped)
         __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, 0, __ATOMIC_RELEASE);
+      if (type == 0u || type == 1u) {
+        fg_usb_configured = 0u;
+        if (fg_power_sample) {
+          fg_power_sample[16] = 0u;
+          __asm__ volatile("dsb sy" ::: "memory");
+        }
+      }
       if (type == 0u) {
         /* Forget the old host's pending control request. Bus reset on
          * the next attach arms a fresh SETUP transfer. */
@@ -1195,11 +1236,13 @@ static void fogona_map_devices(void) {
 }
 
 static void fogona_open_memory(struct task *t) {
-  /* Power publishes its most recent gauge reading for USB diagnostics. */
+  /* Power publishes gauge + charger telemetry; bootstrap writes word 16 (USB host configured). */
   seL4_CPtr gauge = create(ram, seL4_ARM_SmallPageObject);
   map_shared(gauge, &procs[POWER].task, 0x09015000u, seL4_AllRights);
-  map_shared(gauge, &bootstrap, 0x0e00c000u, seL4_CanRead);
-  fg_power_sample = (volatile const unsigned *)0x0e00c000u;
+  map_shared(gauge, &bootstrap, 0x0e00c000u, seL4_AllRights);
+  fg_power_sample = (volatile unsigned *)0x0e00c000u;
+  fg_power_sample[16] = fg_usb_configured;
+  __asm__ volatile("dsb sy" ::: "memory");
 #ifdef FOGONA_DAILY_AUDIO
   map_shared(gauge, &procs[AUDIO].task, 0x09020000u, seL4_CanRead);
 #endif
