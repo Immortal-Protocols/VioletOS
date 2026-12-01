@@ -1755,11 +1755,14 @@ static void camera_frames(void) {
 // when the loader left "SDMA" at 0x43ffffac (no reservation touches it).
 // A page Storage reads at 0x0a00f000 says whether it is there: "SDMA", the
 // physical address and the page count, or zeros; Storage then moves data by
-// programmed I/O as before.
+// programmed I/O as before. Its words 3 and 4 pass on the loader's "ISAR"
+// and ID_AA64ISAR0_EL1 (0x43ffffa4), which EL0 cannot read: whether XTS may
+// use the AES instructions (services/storage/crypt/aes.rs).
 static void storage_dma(void) {
   if (!procs[STORAGE].task.pd) return;
-  unsigned info[3] = {0, 0, 0};
-  if (((volatile unsigned *)0x09f00000)[0xfffac / 4] == 0x414d4453) {
+  volatile unsigned *handoff = (volatile unsigned *)0x09f00000;
+  unsigned info[5] = {0, 0, 0, handoff[0xfffa4 / 4], handoff[0xfffa8 / 4]};
+  if (handoff[0xfffac / 4] == 0x414d4453) {
     for (unsigned off = 0; off < 0x11000; off += PAGE) {
       device(STORAGE, 0xe0400000 + off, 0x0a010000 + off, 12);
       seL4_CPtr frame = WINDOW_FIRST;

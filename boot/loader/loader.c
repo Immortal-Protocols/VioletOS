@@ -585,6 +585,17 @@ void prepare(const void *dt)
     *(volatile unsigned *)0x43ffffd4 = camera_memory_ok ? 0x4d4d4143u : 0; // "CAMM"
     *(volatile unsigned *)0x43ffffac = storage_dma_ok ? 0x414d4453u : 0; // "SDMA"
 #ifdef __aarch64__
+    // "ISAR" and ID_AA64ISAR0_EL1's low word, which EL0 cannot read: Storage
+    // uses the AES instructions for XTS when its AES field says they are
+    // there (services/storage/crypt/aes.rs).
+    {
+        uint64_t isar0;
+        __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+        *(volatile unsigned *)0x43ffffa8 = (uint32_t)isar0;
+        *(volatile unsigned *)0x43ffffa4 = 0x52415349u;
+    }
+#endif
+#ifdef __aarch64__
     // "POOL" and the pool pieces no reservation touches (moto_pool.h); the
     // first and last are the open apps' window's, so only with "OPEN".
     *(volatile unsigned *)MOTO_POOL_MASK_PA = open_memory_ok ? pool_free : 0;

@@ -289,6 +289,12 @@ mod dma {
     pub fn active() -> Option<u32> {
         unsafe { (STATE == ON).then_some(PA) }
     }
+    /// Whether the CPU has the AES instructions: the loader's
+    /// ID_AA64ISAR0_EL1, passed on in INFO words 3 ("ISAR") and 4.
+    pub fn cpu_has_aes() -> bool {
+        let w = |k: usize| unsafe { read_volatile((INFO + 4 * k) as *const u32) };
+        w(3) == 0x52415349 && (w(4) >> 4) & 0xf >= 1
+    }
     fn window() -> Option<u32> {
         let w = |k: usize| unsafe { read_volatile((INFO + 4 * k) as *const u32) };
         (w(0) == 0x414d4453 && w(2) == 17 && w(1) != 0 && w(1) & 0xfff == 0).then(|| w(1))
@@ -598,12 +604,18 @@ impl Disk {
     /// card for it: these bytes are from the EXT_CSD read at open.
     /// Byte 14 says how the runs move their data (`dma::state`: 0 by the
     /// FIFO, 1 by DMA, 2-4 by the FIFO because the DMA window failed).
+    /// Whether the CPU has the AES instructions (`dma::cpu_has_aes`).
+    #[cfg(emmc_dma)]
+    pub fn cpu_has_aes(&self) -> bool {
+        dma::cpu_has_aes()
+    }
     pub fn card_info(&self) -> [u8; 16] {
         #[allow(unused_mut)]
         let mut c = self.card;
         #[cfg(emmc_dma)]
         {
             c[14] = dma::state();
+            c[15] = dma::cpu_has_aes() as u8;
         }
         c
     }
