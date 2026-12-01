@@ -22,6 +22,15 @@ pub struct Disk {
     host: ufs::Host,
     map: layout::Allocation,
     data: extent::Place,
+    /// Sectors the runs read and wrote, and the counter ticks they took.
+    moved: [u32; 2],
+    spent: [u64; 2],
+}
+
+fn counter() -> u64 {
+    let value;
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) value, options(nostack, preserves_flags)) };
+    value
 }
 
 impl Disk {
@@ -34,15 +43,31 @@ impl Disk {
             host,
             map,
             data: extent::NOWHERE,
+            moved: [0; 2],
+            spent: [0; 2],
         })
     }
     // The card-info ABI reports eMMC EXT_CSD fields. This handset uses UFS.
     pub fn card_info(&self) -> [u8; 16] {
         [0; 16]
     }
-    // The transfer-rate fields in DISK_INFO are collected by the eMMC driver.
+    /// What the runs moved and how long they took, as DISK_INFO's second
+    /// 16 bytes (as the eMMC driver reports them): read sectors, read ms,
+    /// written sectors, write ms.
     pub fn rate(&self) -> [u8; 16] {
-        [0; 16]
+        let ms = |t: u64| (t / 19_200) as u32; // CNTVCT runs at 19.2 MHz
+        let mut b = [0u8; 16];
+        for (k, v) in [self.moved[0], ms(self.spent[0]), self.moved[1], ms(self.spent[1])].into_iter().enumerate() {
+            b[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+    /// Whether the CPU has the AES instructions: the loader leaves "ISAR"
+    /// and ID_AA64ISAR0_EL1's low word (which EL0 cannot read) at +0x200 of
+    /// the root key page Storage maps read-only.
+    pub fn cpu_has_aes(&self) -> bool {
+        let w = |k: usize| unsafe { core::ptr::read_volatile((0x0b004200 + 4 * k) as *const u32) };
+        w(0) == 0x52415349 && (w(1) >> 4) & 0xf >= 1
     }
     fn read_at(&mut self, index: usize) -> Result<Sector, ()> {
         self.host.sector(self.map.address(index).ok_or(())?)
@@ -121,16 +146,63 @@ impl Disk {
         }
         first.checked_add(index).ok_or(())
     }
-    fn read_run(&mut self, start: usize, buf: &mut [u8]) -> Result<(), ()> {
-        for (offset, sector) in buf.chunks_exact_mut(512).enumerate() {
-            sector.copy_from_slice(&self.read_at(start + offset)?);
+    /// From `index`, how many sectors (a multiple of 8, at most `left`
+    /// and RUN_BLOCKS blocks) map to whole, consecutive 4 KiB blocks of the
+    /// LUN; 0 if the first is not the start of a block.
+    fn whole_blocks(&self, index: usize, left: usize) -> usize {
+        let Some(first) = self.map.address(index) else { return 0 };
+        if first % 8 != 0 {
+            return 0;
         }
+        let mut n = 0;
+        while n + 8 <= left && n < ufs::RUN_BLOCKS * 8 {
+            // Every sector of the block where it must be: the extents are
+            // in sectors, so a block can straddle two of them.
+            if (n..n + 8).any(|k| self.map.address(index + k) != Some(first + k as u64)) {
+                break;
+            }
+            n += 8;
+        }
+        n
+    }
+    /// A run: whole blocks in one command each (up to 64 KiB), the sectors
+    /// around them one at a time.
+    fn read_run(&mut self, start: usize, buf: &mut [u8]) -> Result<(), ()> {
+        let began = counter();
+        let mut done = 0;
+        let total = buf.len() / 512;
+        while done < total {
+            let n = self.whole_blocks(start + done, total - done);
+            if n == 0 {
+                buf[done * 512..done * 512 + 512].copy_from_slice(&self.read_at(start + done)?);
+                done += 1;
+                continue;
+            }
+            let lba = (self.map.address(start + done).ok_or(())? / 8) as u32;
+            self.host.read_blocks(lba, &mut buf[done * 512..(done + n) * 512])?;
+            done += n;
+        }
+        self.moved[0] = self.moved[0].wrapping_add(total as u32);
+        self.spent[0] += counter().wrapping_sub(began);
         Ok(())
     }
     fn write_run(&mut self, start: usize, buf: &[u8]) -> Result<(), ()> {
-        for (offset, sector) in buf.chunks_exact(512).enumerate() {
-            self.write_at(start + offset, sector.try_into().map_err(|_| ())?)?;
+        let began = counter();
+        let mut done = 0;
+        let total = buf.len() / 512;
+        while done < total {
+            let n = self.whole_blocks(start + done, total - done);
+            if n == 0 {
+                self.write_at(start + done, buf[done * 512..done * 512 + 512].try_into().map_err(|_| ())?)?;
+                done += 1;
+                continue;
+            }
+            let lba = (self.map.address(start + done).ok_or(())? / 8) as u32;
+            self.host.write_blocks(lba, &buf[done * 512..(done + n) * 512])?;
+            done += n;
         }
+        self.moved[1] = self.moved[1].wrapping_add(total as u32);
+        self.spent[1] += counter().wrapping_sub(began);
         Ok(())
     }
     pub fn data_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
