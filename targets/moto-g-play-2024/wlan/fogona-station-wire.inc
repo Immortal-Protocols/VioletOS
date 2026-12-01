@@ -3,6 +3,8 @@ extern void fogona_station_beacon(const uint8_t *, unsigned long);
 #ifndef FOGONA_RADIO
 extern unsigned fogona_station_select(const uint8_t *, unsigned long, uint8_t *, unsigned *);
 #endif
+/* Writes up to STATION_REQUEST_MAX bytes (station.rs REQUEST_MAX). */
+enum { STATION_REQUEST_MAX = 192 };
 extern unsigned long fogona_station_request(const uint8_t *, unsigned, uint8_t *);
 extern unsigned fogona_station_response(const uint8_t *, unsigned long, const uint8_t *, unsigned);
 extern unsigned long fogona_station_rates(uint8_t *);
@@ -141,7 +143,7 @@ static void station_accept_management(const uint8_t *f, unsigned count,
 
 static int station_mgmt_tx(unsigned association, void (*log_value)(const char *, unsigned long))
 {
-    uint8_t frame[128]={0}, packet[104]={0};
+    uint8_t frame[STATION_REQUEST_MAX]={0}, packet[104]={0};
     unsigned length;
     if (association) {
         length=fogona_station_request(wmi_mac,1,frame);

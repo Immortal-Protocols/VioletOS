@@ -140,7 +140,10 @@ static int station_send_data(const uint8_t *destination, unsigned ether_type,
 }
 
 #ifdef FOGONA_RADIO
-#define FG_RX_DEPTH 8
+/* Received Ethernet frames waiting for lwIP. One HTT indication can carry
+   many; past the queue they are dropped (and TCP resends them), which held
+   downloads to about 14 Mbps with 8. 32 fit Radio's 256 KiB of RAM. */
+#define FG_RX_DEPTH 32
 static struct { unsigned len; uint8_t data[1518]; } ethernet_rx[FG_RX_DEPTH];
 static unsigned ethernet_head, ethernet_tail;
 

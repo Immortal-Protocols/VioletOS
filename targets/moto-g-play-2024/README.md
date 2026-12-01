@@ -320,6 +320,20 @@ A host replay also verified that an RMTFS
 reply blocked by the transmit queue or a missing peer receive buffer is
 sent once when capacity returns.
 
+### Wi-Fi throughput
+
+Measured on November 30, 2026 on ZY22N3S4JG (RAM trials with `fastboot boot`), a few meters from a dual-band WPA2 router whose 5 GHz radio sits on DFS channel 132: Radio itself downloaded 20 MB three times over one lwIP connection from a server on a Mac on the same network, which timed the transfers and read macOS's TCP_CONNECTION_INFO (a measurement-only build, not in the tree).
+
+| Build | Download | Round trip | Retransmitted |
+| --- | --- | --- | --- |
+| main at `bd68ec7` | 13.7-14.2 Mbps | 7 ms | 1.1-1.3% |
+| DFS scan, 5 GHz first, 32-frame queue, no receive naps | 26.7-27.4 Mbps | 2-5 ms | 0 |
+
+- **Band.** The WMI scan ([modem_smem.c](wlan/modem_smem.c)) listens on DFS channels 52-64 and 100-144 as well (passive, DFS-flagged), Settings lists a network's 5 GHz row first, and a network saved on its 2.4 GHz radio is joined on a 5 GHz one with the same name and security ([scan.rs](wlan/scan.rs) `faster`).
+- **Receive path.** `radio_l2_recv` no longer naps 1 ms when its queue is empty (it did after every batch of frames), Radio's loop naps only when a pass took no frames ([service.rs](wlan/service.rs)), and the queue of received Ethernet frames holds 32 instead of 8 ([fogona-wpa-wire.inc](wlan/fogona-wpa-wire.inc)): one HTT indication carries many, and past the queue they were dropped and resent.
+- **Now the limit:** the 16 KiB TCP window (the narrow socket layout, [net.rs](../../runtime/open/net.rs)): 16 KiB a round trip. On the Moto G Pure the AArch64 supervisor maps 64 KiB rings from spare untypeds; here the rings sit in the fixed `fg_ram_devices` rows at `0xc5230000`, and wider ones need 2.3 MiB of free physical memory placed in this board's map.
+- **802.11n** (HT20 in the vdev's channel and the peer's WMI_PEER_ASSOC: QoS and HT flags, MCS 0-7, the short guard interval) was tried and measured 21.7-23.8 Mbps at the same window, so it is not in this build. It is worth trying again with a wider window; the firmware handles block-ack sessions itself.
+
 ### Kernel console freeze
 
 The Fogona RAM console occupies 64 KiB at `0xaf000000`. The kernel
