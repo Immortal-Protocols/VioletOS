@@ -79,25 +79,31 @@ static struct device_page fg_low_devices[] = {
     {POWER, 0x00506000u, 0x09010000u, 0},
     {POWER, 0x00507000u, 0x09011000u, 0},
     {CAMERA, 0x00541000u, 0x09000000u, 0}, /* GPIO 65: camera_ldo_50m_dvdd */
+    {CAMERA, 0x00544000u, 0x0901b000u, 0}, /* GPIO 68: camera_ldo_8m_avdd (front) */
     {TOUCH, FG_PA_TLMM_GPIO80,        0x09003000u, 0},
     {CAMERA, 0x00d12000u, 0x09001000u, 0}, /* GPIO 18: CAM_RESET0 */
+    {CAMERA, 0x00d13000u, 0x0901c000u, 0}, /* GPIO 19: CAM_RESET1 (front) */
     {CAMERA, 0x00d14000u, 0x09002000u, 0}, /* GPIO 20: CAMIF_MCLK0 */
+    {CAMERA, 0x00d15000u, 0x0901d000u, 0}, /* GPIO 21: CAMIF_MCLK1 (front) */
     {CAMERA, 0x00d16000u, 0x09003000u, 0}, /* GPIO 22: CCI_I2C_DATA0 */
     {CAMERA, 0x00d17000u, 0x09004000u, 0}, /* GPIO 23: CCI_I2C_CLK0 */
     {CAMERA, 0x00d19000u, 0x09005000u, 0}, /* GPIO 25: camera_ldo_iovdd */
     {CAMERA, 0x00d1a000u, 0x0900e000u, 0}, /* GPIO 26: camera_ldo_50m_afvdd */
+    {CAMERA, 0x00d1d000u, 0x0901e000u, 0}, /* GPIO 29: CCI_I2C_DATA1 (front) */
+    {CAMERA, 0x00d1e000u, 0x0901f000u, 0}, /* GPIO 30: CCI_I2C_CLK1 (front) */
     {CAMERA, 0x00d24000u, 0x09006000u, 0}, /* GPIO 36: camera_ldo_50m_avdd */
     {CAMERA, 0x01409000u, 0x09007000u, 0}, /* GCC GPLL9 */
     {CAMERA, 0x01417000u, 0x0900d000u, 0}, /* GCC_CAMERA_AHB_CLK (0x17008) */
     /* SPMI v5 observer, EE0. PON (SID 0, peripheral 8) is APID 0x8e. */
     {POWER, 0x0141f000u, 0x09012000u, 0},
-    {CAMERA, 0x01451000u, 0x09008000u, 0}, /* GCC MCLK0 */
-    {CAMERA, 0x01452000u, 0x09009000u, 0}, /* GCC TFE0 / CSID0 / CPHY0 */
+    {CAMERA, 0x01451000u, 0x09008000u, 0}, /* GCC MCLK0 + MCLK1 */
+    {CAMERA, 0x01452000u, 0x09009000u, 0}, /* GCC TFE0 / CSID0 / CPHY0..2 */
     {CAMERA, 0x01456000u, 0x0900a000u, 0}, /* GCC CCI0 */
     {CAMERA, 0x01458000u, 0x0900b000u, 0}, /* GCC CAMSS GDSC + AHB + AXI */
-    {CAMERA, 0x01459000u, 0x0900c000u, 0}, /* GCC CSI0PHYTIMER */
+    {CAMERA, 0x01459000u, 0x0900c000u, 0}, /* GCC CSI0..2PHYTIMER */
     {POWER, 0x01479000u, 0x09013000u, 0},
     {POWER, 0x026e0000u,             0x09001000u, 0}, /* PON write channel */
+    {CAMERA, 0x02740000u,            0x0901a000u, 0}, /* PM6125 GPIO1 (APID 0x94): camera_ldo_8m_dvdd */
     {POWER, 0x03e04000u,             0x09000000u, 0},
     {POWER, 0x0440b000u,             0x09016000u, 0}, /* PS_HOLD */
     {STORAGE, 0x04804000u,           0x0a004000u, 0}, /* UFSHCI */
@@ -109,6 +115,8 @@ static struct device_page fg_low_devices[] = {
     {CAMERA, 0x05c1b000u, 0x09010000u, 0}, /* CCI0 */
     {CAMERA, 0x05c52000u, 0x09012000u, 0}, /* CSIPHY0 page 0 */
     {CAMERA, 0x05c53000u, 0x09013000u, 0}, /* CSIPHY0 page 1 */
+    {CAMERA, 0x05c56000u, 0x09020000u, 0}, /* CSIPHY2 page 0 (front) */
+    {CAMERA, 0x05c57000u, 0x09021000u, 0}, /* CSIPHY2 page 1 (front) */
     {CAMERA, 0x05c6e000u, 0x09014000u, 0}, /* TFE_CSID0 */
     {CAMERA, 0x05c6f000u, 0x09015000u, 0}, /* TFE0 core + RDI0 */
     {CAMERA, 0x05c70000u, 0x09016000u, 0}, /* TFE0 Bus WM (0x2300 = RDI0) */
@@ -1233,9 +1241,10 @@ static void fogona_camera_frame(unsigned off, seL4_Word frame_va, unsigned frame
                             seL4_AllRights, cache_attrs));
   }
   if (off + (1u << frame_bits) == 0x400000u) {
-    /* Map 4 MiB cacheable TFE0 RDI0 DMA target (0xf0400000..0xf07fffff) into CAMERA at 0x0b400000
-     * and hand its 2 MiB frame caps to CAMERA at slots 8 & 9 for page_invalidate(). */
-    for (unsigned d = 0; d < 0x400000u; d += (1u << frame_bits)) {
+    /* Map 12 MiB cacheable TFE0 RDI0 DMA target (0xf0400000..0xf0ffffff) into CAMERA at 0x0b400000
+     * (holds both rear S5KJNS 2.8 MiB and front OV08F 10 MiB RAW10 frames) and hand its 6 x 2 MiB
+     * frame caps to CAMERA at slots 8..13 for page_invalidate(). */
+    for (unsigned d = 0; d < 0xc00000u; d += (1u << frame_bits)) {
       device(CAMERA, FG_PA_CAMERA + 0x400000u + d, 0x0b400000u + d, frame_bits);
       seL4_CPtr dma_cap = WINDOW_FIRST;
       for (unsigned k = 0; k < WINDOW_COUNT; k++) {
