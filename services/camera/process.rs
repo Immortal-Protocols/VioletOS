@@ -19,6 +19,8 @@ pub mod shared {
     pub const MAGIC: u32 = 0x314d_4143; // "CAM1"
     /// Written by the Open Runtime: 1 while an app wants frames.
     pub const W_WANT: usize = 0;
+    /// Written by the Open Runtime: 0 = rear camera, 1 = front selfie camera.
+    pub const W_FACING: usize = 1;
     /// Written by Camera.
     pub const W_MAGIC: usize = 8;
     pub const W_STATE: usize = 9;
@@ -224,13 +226,20 @@ pub fn run() -> ! {
         exposure: Exposure { level: 96, every: 0 },
         bench: false,
     };
+    let mut active_facing = shared::get(shared::W_FACING);
     camera.publish();
     loop {
         if let Some(request) = board::request() {
             camera.developer(request);
         }
         let want = shared::get(shared::W_WANT) != 0;
+        let want_facing = shared::get(shared::W_FACING);
+        if want && camera.state != STATE_OFF && want_facing != active_facing {
+            camera.stop();
+            active_facing = want_facing;
+        }
         if want && camera.state == STATE_OFF {
+            active_facing = want_facing;
             camera.start();
         } else if !want && !camera.bench && camera.state != STATE_OFF {
             camera.stop();

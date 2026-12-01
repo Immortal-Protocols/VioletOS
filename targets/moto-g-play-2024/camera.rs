@@ -9,8 +9,10 @@
 //!   -> 2x2 Bayer decimation -> 1020x574 RAW8 into services/camera WINDOW (0x0b000000 + offset).
 #[path = "s5kjns_tables.rs"]
 mod tables;
+#[path = "ov08f_tables.rs"]
+mod front_tables;
 
-use crate::process::{Format, BAYER_GBRG, FORMAT_RAW8, WINDOW};
+use crate::process::{Format, BAYER_BGGR, BAYER_GBRG, FORMAT_RAW8, WINDOW};
 use core::ptr::{read_volatile, write_volatile};
 
 extern "C" {
@@ -38,10 +40,18 @@ const GCC_MM_AHB: usize = 0x0900_d000; // 0x01417000 (GCC_CAMERA_AHB_CLK at +0x0
 const CCI0: usize = 0x0901_0000; // 0x05c1b000
 const CSIPHY0: usize = 0x0901_2000; // 0x05c52000 (2 pages)
 const TFE0: usize = 0x0901_4000; // 0x05c6e000 (5 pages: CSID0 +0x0000, TFE0 +0x1000, WM7 RDI0 +0x2300)
-const PPI0: usize = 0x0901_9000; // 0x05cb3000 (CSID PPI0 bridge)
+const PPI0: usize = 0x0901_9000; // 0x05cb3000 (CSID PPI0 bridge; PPI2 is +0x400)
+const PPI2: usize = 0x0901_9400; // 0x05cb3400 (CSID PPI2 bridge for front CSIPHY2)
+const PMIC_GPIO1: usize = 0x0901_a000; // 0x02740000 (PM6125 GPIO1 APID 0x94: camera_ldo_8m_dvdd)
+const GPIO_VANA1: usize = 0x0901_b000; // GPIO 68 (0x00544000: camera_ldo_8m_avdd)
+const GPIO_RESET1: usize = 0x0901_c000; // GPIO 19 (0x00d13000: CAM_RESET1)
+const GPIO_MCLK1: usize = 0x0901_d000; // GPIO 21 (0x00d15000: CAMIF_MCLK1)
+const GPIO_SDA1: usize = 0x0901_e000; // GPIO 29 (0x00d1d000: CCI_I2C_DATA1)
+const GPIO_SCL1: usize = 0x0901_f000; // GPIO 30 (0x00d1e000: CCI_I2C_CLK1)
+const CSIPHY2: usize = 0x0902_0000; // 0x05c56000 (2 pages, front 2-lane D-PHY)
 
-const DMA_VA: usize = 0x0b40_0000; // 4 MiB uncached TFE0 RDI0 DMA buffer (PA 0xf0400000)
-const DMA_IOVA: u32 = 0x2000_0000; // SMMU SID 0x400 mapping
+const DMA_VA: usize = 0x0b40_0000; // 12 MiB cacheable TFE0 RDI0 DMA buffer (PA 0xf0400000..0xf0ffffff)
+const DMA_IOVA: u32 = 0x2000_0000; // SMMU SID 0x400 mapping (12 MiB)
 
 const RAW_W: usize = 2040;
 const RAW_H: usize = 1148;
@@ -49,11 +59,20 @@ const RAW_STRIDE: usize = 2560; // 16-byte aligned line stride for TFE0 WM7 line
 const OUT_W: u32 = 1020;
 const OUT_H: u32 = 574;
 
+const FRONT_RAW_W: usize = 3264;
+const FRONT_RAW_H: usize = 2448;
+const FRONT_RAW_STRIDE: usize = 4080; // 3264 * 10 / 8 = 4080 (16-byte aligned)
+const FRONT_OUT_W: u32 = 816;
+const FRONT_OUT_H: u32 = 612;
+
 const SENSOR_SID: u32 = 0x56; // 7-bit I2C address (0xac >> 1)
 const SENSOR_ID: u32 = 0x38ee;
+const FRONT_SID: u32 = 0x10; // OV08F10 7-bit I2C address (0x20 >> 1)
+const FRONT_ID: u32 = 0x0846;
 
 static mut ARMED_OFFSET: usize = 0;
 static mut STREAMING: bool = false;
+static mut ACTIVE_FRONT: bool = false;
 static mut LAST_FRAME_TICKS: u64 = 0;
 
 // Hardware 3A (AE + CDAF) state updated inside frame_done().
@@ -448,6 +467,374 @@ fn apply_hardware_ae(ev: i32) {
     let _ = cci_write(SENSOR_SID, 0x0204, gain, 2);
 }
 
+// ---------- PM6125 GPIO1 (SPMI v5 write channel APID 0x94) ----------
+fn pmic_gpio1_write(reg: u8, byte: u8) -> bool {
+    unsafe {
+        let base = PMIC_GPIO1 as *mut u32;
+        base.add(4).write_volatile(u32::from(byte));
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        base.write_volatile(u32::from(reg) << 4); // EXT_WRITEL, 1 byte
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        for _ in 0..4096 {
+            let st = base.add(2).read_volatile() & 0xf;
+            if st != 0 {
+                return st == 1;
+            }
+        }
+    }
+    false
+}
+
+fn pmic_gpio1_set(high: bool) {
+    // PM6125 Gen2 LV/MV GPIO: 0x40 MODE_CTL (0x10 = output, bit 7 = output level), 0x46 EN_CTL (0x80 = enable).
+    let _ = pmic_gpio1_write(0x40, if high { 0x90 } else { 0x10 });
+    let _ = pmic_gpio1_write(0x46, 0x80);
+}
+
+// ---------- CCI0 Master 1 Queue 1 (Front OV08F10) ----------
+const CCI_M1_SCL: usize = 0x200;
+const CCI_M1_READ_DATA: usize = 0x218;
+const CCI_M1_READ_BUF_LEVEL: usize = 0x21c;
+const CCI_M1_Q1_EXEC: usize = 0x600;
+const CCI_M1_Q1_CUR: usize = 0x604;
+const CCI_M1_Q1_LOAD: usize = 0x610;
+const CCI_M1_RD_DONE: u32 = 1 << 12;
+const CCI_M1_Q1_REPORT: u32 = 1 << 20;
+const CCI_M1_HALT_ACK: u32 = 1 << 26;
+const CCI_M1_ERROR: u32 = 0x60ee_6000;
+
+fn cci_m1_recover() -> bool {
+    cci_ack();
+    wr(CCI0 + CCI_HALT_REQ, 2);
+    let _ = poll(CCI0 + CCI_IRQ_STATUS_0, CCI_M1_HALT_ACK, CCI_M1_HALT_ACK, 100_000);
+    cci_ack();
+    wr(CCI0 + CCI_RESET_CMD, 0x3f1);
+    if !poll(CCI0 + CCI_IRQ_STATUS_0, CCI_RST_DONE, CCI_RST_DONE, 200_000) {
+        return false;
+    }
+    cci_ack();
+    true
+}
+
+fn cci_m1_init_400k() {
+    wr(CCI0 + CCI_M1_SCL + 0x00, 0x0026_0038);
+    wr(CCI0 + CCI_M1_SCL + 0x04, 0x0028_0028);
+    wr(CCI0 + CCI_M1_SCL + 0x08, 0x0016_0023);
+    wr(CCI0 + CCI_M1_SCL + 0x0c, 0x0000_003e);
+    wr(CCI0 + CCI_M1_SCL + 0x10, 0x0000_0063);
+}
+
+fn cci_m1_read8(sid: u32, reg: u8) -> Option<u8> {
+    if rd(CCI0 + CCI_M1_Q1_CUR) != 0 {
+        let _ = cci_m1_recover();
+    }
+    let w = 0xbu32 | (1 << 4) | ((reg as u32) << 8);
+    let words = [0x1 | (sid << 4) | (3 << 16), 0x6, w, 0xa | (1 << 4), 0x7];
+    for word in words {
+        wr(CCI0 + CCI_M1_Q1_LOAD, word);
+    }
+    wr(CCI0 + CCI_M1_Q1_EXEC, rd(CCI0 + CCI_M1_Q1_CUR));
+    wr(CCI0 + CCI_QUEUE_START, 0x8); // M1 Q1
+    let wait = 200_000u64 * 20;
+    let start = ticks();
+    let mut s0;
+    loop {
+        s0 = rd(CCI0 + CCI_IRQ_STATUS_0);
+        if s0 & (CCI_M1_RD_DONE | CCI_M1_ERROR) != 0 {
+            break;
+        }
+        if ticks().wrapping_sub(start) >= wait {
+            let _ = cci_m1_recover();
+            return None;
+        }
+    }
+    if s0 & CCI_M1_ERROR != 0 || rd(CCI0 + CCI_M1_READ_BUF_LEVEL) == 0 {
+        let _ = cci_m1_recover();
+        return None;
+    }
+    let d = rd(CCI0 + CCI_M1_READ_DATA);
+    cci_ack();
+    Some(((d >> 8) & 0xff) as u8)
+}
+
+fn cci_m1_write8(sid: u32, reg: u8, val: u8) -> bool {
+    if rd(CCI0 + CCI_M1_Q1_CUR) != 0 {
+        let _ = cci_m1_recover();
+    }
+    wr(CCI0 + CCI_M1_Q1_LOAD, 0x1 | (sid << 4) | (3 << 16));
+    wr(CCI0 + CCI_M1_Q1_LOAD, 0x6);
+    wr(CCI0 + CCI_M1_Q1_LOAD, 0x9 | (2 << 4) | ((reg as u32) << 8) | ((val as u32) << 16));
+    wr(CCI0 + CCI_M1_Q1_LOAD, 0x7);
+    wr(CCI0 + CCI_M1_Q1_LOAD, 0x8 | (1 << 8));
+    wr(CCI0 + CCI_M1_Q1_EXEC, rd(CCI0 + CCI_M1_Q1_CUR));
+    wr(CCI0 + CCI_QUEUE_START, 0x8); // M1 Q1
+    let wait = 100_000u64 * 20;
+    let start = ticks();
+    loop {
+        let s0 = rd(CCI0 + CCI_IRQ_STATUS_0);
+        if s0 & CCI_M1_ERROR != 0 {
+            let _ = cci_m1_recover();
+            return false;
+        }
+        if s0 & CCI_M1_Q1_REPORT != 0 {
+            cci_ack();
+            return true;
+        }
+        if ticks().wrapping_sub(start) >= wait {
+            let _ = cci_m1_recover();
+            return false;
+        }
+    }
+}
+
+fn cci_m1_write_table(list: &[front_tables::Reg8]) -> bool {
+    for r in list {
+        if !cci_m1_write8(FRONT_SID, r.addr, r.data) {
+            return false;
+        }
+        if r.delay_us > 0 {
+            delay_us(r.delay_us);
+        }
+    }
+    true
+}
+
+fn apply_front_ae(ev: i32) {
+    let ev = ev.clamp(0, 1000);
+    let (cit, gain) = if ev <= 500 {
+        // Shutter ramp from 40 lines (~0.5ms) to 2480 lines (33ms) at 1x gain (0x10).
+        let t = ev as u32;
+        let cit = (40u32 + (t * t * 2440) / (500 * 500)).min(2480) as u16;
+        (cit, 0x10u8)
+    } else {
+        // Max 33ms shutter + OV08F analog gain ramp 1x (0x10) .. 15.5x (0xf8).
+        let g = (ev - 500) as u32;
+        let gain = (0x10u32 + (g * g * 0xe8) / (500 * 500)).min(0xf8) as u8;
+        (2480u16, gain)
+    };
+    let _ = cci_m1_write8(FRONT_SID, 0xfd, 0x01);
+    let _ = cci_m1_write8(FRONT_SID, 0x03, (cit >> 8) as u8);
+    let _ = cci_m1_write8(FRONT_SID, 0x04, (cit & 0xff) as u8);
+    let _ = cci_m1_write8(FRONT_SID, 0x24, gain);
+    let _ = cci_m1_write8(FRONT_SID, 0x01, 0x01);
+}
+
+fn csiphy2_start(settle: u32) {
+    // CSIPHY2 v1.2.1 2-lane D-PHY (lane_mask = 0x7: D0=0, CLK=1, D1=2)
+    wr(CSIPHY2 + 0x0800, 1);
+    delay_us(10);
+    wr(CSIPHY2 + 0x0800, 0);
+    wr(CSIPHY2 + 0x0814, 0xd5);
+    wr(CSIPHY2 + 0x0818, 0x01);
+    wr(CSIPHY2 + 0x081c, 0x02);
+    wr(CSIPHY2 + 0x0800, 0x03);
+    delay_us(5);
+    wr(CSIPHY2 + 0x0800, 0x02);
+    for lane in 0..3usize {
+        let base = CSIPHY2 + lane * 0x100;
+        wr(base + 0x00, 0x70);
+        wr(base + 0x04, 0x00);
+        wr(base + 0x08, 0x55);
+        wr(base + 0x0c, 0x02);
+        wr(base + 0x10, 0x00);
+        wr(base + 0x14, 0x00);
+        wr(base + 0x18, 0x00);
+        wr(base + 0x1c, 0x00);
+        wr(base + 0x20, 0x00);
+        wr(base + 0x24, 0x00);
+        wr(base + 0x28, 0x00);
+        wr(base + 0x2c, 0x00);
+        wr(base + 0x30, 0x00);
+        wr(base + 0x34, 0x00);
+        wr(base + 0x38, 0x00);
+        wr(base + 0x3c, 0x00);
+        wr(base + 0x40, 0x00);
+        wr(base + 0x44, 0x00);
+        wr(base + 0x48, 0x00);
+        wr(base + 0x4c, 0x00);
+        wr(base + 0x50, 0x00);
+        wr(base + 0x54, 0x00);
+        wr(base + 0x58, 0x00);
+        wr(base + 0x5c, 0x00);
+        wr(base + 0x60, 0x00);
+        wr(base + 0x64, 0x00);
+        wr(base + 0x68, 0x00);
+        wr(base + 0x6c, 0x00);
+        wr(base + 0x70, 0x00);
+        wr(base + 0x74, 0x00);
+        wr(base + 0x78, 0x00);
+        wr(base + 0x7c, 0x00);
+        wr(base + 0x80, 0x00);
+        wr(base + 0x84, 0x00);
+        wr(base + 0x88, 0x00);
+        wr(base + 0x8c, 0x00);
+        wr(base + 0x90, 0x00);
+        wr(base + 0x94, 0x00);
+        wr(base + 0x98, 0x00);
+        wr(base + 0x9c, 0x00);
+        wr(base + 0x10, settle & 0xff);
+        wr(base + 0x14, 0x00);
+    }
+    wr(CSIPHY2 + 0x0804, 0x07); // lane_mask = 0x7 (2 data + 1 clk)
+    wr(CSIPHY2 + 0x0808, 0x00);
+}
+
+fn tfe0_start_front() {
+    wr(TFE0 + 0x0010, 0x1f);
+    let _ = poll(TFE0 + 0x0070, 1, 1, 10_000);
+    wr(TFE0 + 0x0078, 0xffff_ffff);
+    wr(TFE0 + 0x0080, 1);
+
+    // CSI2 RX0: 2 lanes (1), lane_cfg=0x10, D-PHY (0), phy_sel=2 (CSIPHY2)
+    let rx_cfg0 = 1u32 | (0x10 << 4) | (2 << 20);
+    wr(TFE0 + 0x0100, rx_cfg0);
+    wr(TFE0 + 0x0104, (1 << 6) | 1);
+    wr(TFE0 + 0x0024, 0x0fff_ffff);
+
+    // Enable PPI2 bridge in D-PHY mode (0x05cb3400)
+    wr(PPI2 + 0x007c, 1);
+    let _ = poll(PPI2 + 0x0068, 1, 1, 5_000);
+    wr(PPI2 + 0x0074, 0xf);
+    wr(PPI2 + 0x0078, 1);
+    wr(PPI2 + 0x0060, 0x70);
+
+    // CSID0 RDI0: VC=0, DT=0x2b (RAW10), decode_fmt=0xf (MIPI RAW10 pass-through), path_en=bit31
+    let rdi_cfg0 = (0u32 << 22) | (0x2bu32 << 16) | (0xfu32 << 12) | (1u32 << 31);
+    wr(TFE0 + 0x0300, rdi_cfg0);
+    wr(TFE0 + 0x0304, 1);
+    wr(TFE0 + 0x03b0, 0x9);
+    wr(TFE0 + 0x0308, 0x1);
+    wr(TFE0 + 0x0044, 0x3ffff);
+    wr(TFE0 + 0x0048, 0xffff_ffff);
+    wr(TFE0 + 0x0080, 1);
+
+    wr(TFE0 + 0x1018, 0);
+    wr(TFE0 + 0x101c, 0);
+    wr(TFE0 + 0x1460, 1);
+
+    // TFE0 Bus Client 7 RDI0 WM: 3264x2448, stride 4080 bytes (510 x 64-bit qwords)
+    let wm_width_qwords = (FRONT_RAW_STRIDE / 8) as u32;
+    wr(TFE0 + 0x231c, 0x0f);
+    wr(TFE0 + 0x2304, DMA_IOVA);
+    wr(TFE0 + 0x2308, (FRONT_RAW_STRIDE * FRONT_RAW_H) as u32);
+    wr(TFE0 + 0x230c, ((FRONT_RAW_H as u32) << 16) | wm_width_qwords);
+    wr(TFE0 + 0x2310, 0);
+    wr(TFE0 + 0x2314, FRONT_RAW_STRIDE as u32);
+    wr(TFE0 + 0x2318, 0x0a);
+    wr(TFE0 + 0x2330, 0);
+    wr(TFE0 + 0x2334, 1);
+    wr(TFE0 + 0x2338, 0);
+    wr(TFE0 + 0x233c, 1);
+    wr(TFE0 + 0x2300, 1);
+    wr(TFE0 + 0x102c, 0x2);
+}
+
+fn start_front() -> Result<Format, u32> {
+    for base in [GPIO_VIO, GPIO_VANA1] {
+        pin_state(base, 0x0);
+        gpio_dir_out(base, false);
+    }
+    gpio_dir_in(GPIO_MCLK1);
+    gpio_dir_out(GPIO_RESET1, false);
+    pin_state(GPIO_MCLK1, 0x4);
+    pin_state(GPIO_RESET1, 0x0);
+    pmic_gpio1_set(false);
+    delay_ms(1);
+
+    if !gdsc_on() {
+        return Err(1);
+    }
+    if !zonda_enable() {
+        return Err(2);
+    }
+    // MCLK1 24 MHz (GCC 0x5101c / 0x51034)
+    let _ = rcg_configure(GCC_MCLK0 + 0x1c, 0x2501, Some((0x1, 0xf1, 0xf0)));
+    if !branch(GCC_MCLK0 + 0x34, true) {
+        return Err(5);
+    }
+    delay_ms(1);
+    gpio_set(GPIO_VANA1, true);
+    delay_ms(1);
+    pmic_gpio1_set(true);
+    delay_ms(1);
+    gpio_set(GPIO_VIO, true);
+    delay_ms(4);
+    gpio_set(GPIO_RESET1, true);
+    delay_ms(10);
+
+    // Enable CAMSS + CSIPHY2 + CSI2PHYTIMER clocks
+    let _ = branch(GCC_MM_AHB + 0x08, true);
+    let _ = rcg_configure(GCC_TOP + 0x10, 0x103, None);
+    let _ = branch(GCC_TOP + 0x28, true);
+    let _ = rcg_configure(GCC_TOP + 0x2c, 0x103, None);
+    let _ = branch(GCC_TOP + 0x44, true);
+    let _ = branch(GCC_TOP + 0x54, true);
+    let _ = branch(GCC_TOP + 0x5c, true);
+    let _ = rcg_configure(GCC_TFE0 + 0x04, 0x103, None);
+    let _ = branch(GCC_TFE0 + 0x1c, true);
+    let _ = rcg_configure(GCC_TFE0 + 0x64, 0x103, None);
+    let _ = branch(GCC_TFE0 + 0x7c, true);
+    let _ = branch(GCC_TFE0 + 0x90, true); // CSIPHY2
+    let _ = rcg_configure(GCC_TFE0 + 0x94, 0x103, None);
+    let _ = branch(GCC_TFE0 + 0xac, true);
+    let _ = rcg_configure(GCC_PHYTIMER + 0x38, 0x201, None); // CSI2PHYTIMER 300 MHz
+    let _ = branch(GCC_PHYTIMER + 0x50, true);
+    let _ = rcg_configure(GCC_CCI0 + 0x00, 0x107, None);
+    let _ = branch(GCC_CCI0 + 0x18, true);
+
+    pin_state(GPIO_SDA1, 0x7);
+    pin_state(GPIO_SCL1, 0x7);
+    if !cci_init() {
+        return Err(6);
+    }
+    cci_m1_init_400k();
+
+    // Probe OV08F10 (sid 0x10, page 0 reg 0x00/0x01 == 0x0846)
+    let mut id = 0u16;
+    for _ in 0..8 {
+        if cci_m1_write8(FRONT_SID, 0xfd, 0x00) {
+            if let (Some(hi), Some(lo)) = (cci_m1_read8(FRONT_SID, 0x00), cci_m1_read8(FRONT_SID, 0x01)) {
+                id = ((hi as u16) << 8) | (lo as u16);
+                if id as u32 == FRONT_ID {
+                    break;
+                }
+            }
+        }
+        delay_ms(3);
+    }
+    if id as u32 != FRONT_ID {
+        return Err(0x20000 | id as u32);
+    }
+
+    if !cci_m1_write_table(front_tables::CAM_INIT) {
+        return Err(7);
+    }
+    if !cci_m1_write_table(front_tables::CAM_RES) {
+        return Err(8);
+    }
+    csiphy2_start(24);
+    tfe0_start_front();
+    if !cci_m1_write_table(front_tables::CAM_STREAM_ON) {
+        return Err(9);
+    }
+    unsafe {
+        ACTIVE_FRONT = true;
+        STREAMING = true;
+        FRAME_COUNT = 0;
+        AE_EV = 620;
+        VCM_OK = false;
+    }
+    apply_front_ae(620);
+    crate::process::shared::set(23, 0x4000_0846);
+    Ok(Format {
+        width: FRONT_OUT_W,
+        height: FRONT_OUT_H,
+        stride: FRONT_OUT_W,
+        format: FORMAT_RAW8 | BAYER_BGGR,
+        sensor: FRONT_ID,
+    })
+}
+
 fn cci_write_table(list: &[tables::Reg]) -> bool {
     for r in list {
         if !cci_write(SENSOR_SID, r.addr, r.data, r.data_bytes) {
@@ -581,7 +968,11 @@ pub fn set_exposure(level: u32) {
     let _ = cci_write(SENSOR_SID, 0x0204, gain, 2);
 }
 
-pub fn start(level: u32) -> Result<Format, u32> {
+pub fn start(_level: u32) -> Result<Format, u32> {
+    if crate::process::shared::get(crate::process::shared::W_FACING) != 0 {
+        return start_front();
+    }
+    unsafe { ACTIVE_FRONT = false };
     // Exact camctl.c hardware-proven sequence first:
     for base in [GPIO_VIO, GPIO_VANA, GPIO_VDIG] {
         pin_state(base, 0x0);
@@ -733,21 +1124,36 @@ pub fn stop() {
     if unsafe { !STREAMING } {
         return;
     }
+    let was_front = unsafe { ACTIVE_FRONT };
     if unsafe { STREAMING } {
-        let _ = cci_write_table(tables::CAM_STREAM_OFF);
+        if was_front {
+            let _ = cci_m1_write_table(front_tables::CAM_STREAM_OFF);
+        } else {
+            let _ = cci_write_table(tables::CAM_STREAM_OFF);
+        }
         wr(TFE0 + 0x2300, 0);
         wr(TFE0 + 0x0308, 0);
         wr(TFE0 + 0x0100, 0);
         unsafe { STREAMING = false };
     }
-    gpio_set(GPIO_RESET, false);
-    delay_ms(3);
-    gpio_set(GPIO_VAF, false);
-    gpio_set(GPIO_VANA, false);
-    delay_ms(5);
-    gpio_set(GPIO_VDIG, false);
-    delay_ms(1);
-    gpio_set(GPIO_VIO, false);
+    if was_front {
+        gpio_set(GPIO_RESET1, false);
+        delay_ms(3);
+        gpio_set(GPIO_VIO, false);
+        delay_ms(1);
+        pmic_gpio1_set(false);
+        delay_ms(1);
+        gpio_set(GPIO_VANA1, false);
+    } else {
+        gpio_set(GPIO_RESET, false);
+        delay_ms(3);
+        gpio_set(GPIO_VAF, false);
+        gpio_set(GPIO_VANA, false);
+        delay_ms(5);
+        gpio_set(GPIO_VDIG, false);
+        delay_ms(1);
+        gpio_set(GPIO_VIO, false);
+    }
 }
 
 pub fn invalidate(_offset: usize, _len: usize) {}
@@ -790,6 +1196,73 @@ pub fn frame_done() -> bool {
     unsafe { LAST_FRAME_TICKS = ticks() };
     wr(TFE0 + 0x0048, st);
     wr(TFE0 + 0x0080, 1);
+
+    // Front OV08F10 (3264x2448 MIPI RAW10 -> 816x612 RAW8) path:
+    if unsafe { ACTIVE_FRONT } {
+        const DMA_SECTION: usize = 1 << 21; // 2 MiB
+        const FRONT_DMA_BYTES: usize = FRONT_RAW_STRIDE * FRONT_RAW_H; // 9.98 MiB (5 x 2 MiB caps: slots 8..12)
+        unsafe {
+            let mut rem = FRONT_DMA_BYTES;
+            let mut slot = 8u32;
+            while rem > 0 {
+                let chunk = rem.min(DMA_SECTION);
+                page_invalidate(slot, 0, chunk as u32);
+                rem -= chunk;
+                slot += 1;
+            }
+            let dst_base = (WINDOW + ARMED_OFFSET) as *mut u8;
+            let src_base = DMA_VA as *const u8;
+            let mut luma_sum: u64 = 0;
+            let mut luma_cnt: u64 = 0;
+            for dy in 0..(FRONT_OUT_H as usize) {
+                // 4x4 same-color Bayer decimation (preserves exact 2x2 Bayer phase)
+                let sy0 = (dy & !1) * 4 + (dy & 1);
+                let srow0 = src_base.add(sy0 * FRONT_RAW_STRIDE);
+                let srow2 = src_base.add((sy0 + 2) * FRONT_RAW_STRIDE);
+                let drow = dst_base.add(dy * (FRONT_OUT_W as usize));
+                let in_center_y = dy >= 120 && dy < 492 && (dy & 7) == 0;
+                let mut dx = 0usize;
+                let mut sx_grp = 0usize;
+                while dx < FRONT_OUT_W as usize {
+                    // 8 RAW10 pixels = 10 bytes: bytes 0..3 are px 0..3, bytes 5..8 are px 4..7.
+                    // Average same-color pairs (0,2) and (1,3) across rows sy0 and sy0+2.
+                    let p0 = (*srow0.add(sx_grp) as u16
+                        + *srow0.add(sx_grp + 2) as u16
+                        + *srow2.add(sx_grp) as u16
+                        + *srow2.add(sx_grp + 2) as u16
+                        + 2)
+                        >> 2;
+                    let p1 = (*srow0.add(sx_grp + 1) as u16
+                        + *srow0.add(sx_grp + 3) as u16
+                        + *srow2.add(sx_grp + 1) as u16
+                        + *srow2.add(sx_grp + 3) as u16
+                        + 2)
+                        >> 2;
+                    *drow.add(dx) = p0 as u8;
+                    *drow.add(dx + 1) = p1 as u8;
+                    if in_center_y && dx >= 160 && dx < 656 && (dx & 7) == 0 {
+                        luma_sum += p1 as u64;
+                        luma_cnt += 1;
+                    }
+                    dx += 2;
+                    sx_grp += 10;
+                }
+            }
+            FRAME_COUNT = FRAME_COUNT.wrapping_add(1);
+            if FRAME_COUNT % 3 == 0 && luma_cnt > 0 {
+                let avg_luma = (luma_sum / luma_cnt) as i32;
+                let err = 96 - avg_luma;
+                if err.abs() > 12 {
+                    let next_ev = (AE_EV + (err / 3).clamp(-45, 45)).clamp(0, 1000);
+                    if next_ev != AE_EV {
+                        AE_EV = next_ev;
+                        apply_front_ae(AE_EV);
+                    }
+                }
+            }
+        }
+        return true;
+    }
 
     // Invalidate CPU cache lines for the 2.8 MiB DMA buffer (caps 8 & 9 = 2 MiB each)
     // before reading TFE0's freshly written frame at full L1/L2 cached speed.

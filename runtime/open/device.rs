@@ -229,6 +229,14 @@ pub mod camera {
     pub fn want(on: bool) {
         unsafe { PAGE.write_volatile(on as u32) }
     }
+    pub fn facing() -> u32 {
+        get(1)
+    }
+    pub fn flip() -> u32 {
+        let next = if get(1) == 0 { 1 } else { 0 };
+        unsafe { PAGE.add(1).write_volatile(next) };
+        next
+    }
     /// An app has the camera on (the band's CAM).
     pub fn wanted() -> bool {
         get(0) != 0
@@ -1609,6 +1617,17 @@ impl Runtime {
                 String::from("ok\n")
             }
             // The passcode, locking, secure prompts and notifications (trusted_ui.rs).
+            Some("camera") => {
+                if self.foreground != Some(i) {
+                    String::from("error not in front\n")
+                } else {
+                    match words.next() {
+                        Some("flip") => alloc::format!("{}\n", camera::flip()),
+                        Some("facing") => alloc::format!("{}\n", camera::facing()),
+                        _ => String::from("error unknown\n"),
+                    }
+                }
+            }
             Some(verb @ ("passcode" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
             _ => String::from("error unknown command\n"),
         }

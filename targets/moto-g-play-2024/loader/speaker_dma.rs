@@ -195,10 +195,10 @@ pub extern "C" fn fogona_camera_map() -> u32 {
                 (base as *mut u64).add(i).write_volatile(0);
             }
         }
-        // L1[0] -> L2 table; L2[0x100] & L2[0x101] = 2 MiB blocks at IOVA 0x2000_0000 -> PA 0xf040_0000..0xf07f_ffff (RW, XN, uncached).
+        // L1[0] -> L2 table; L2[0x100..0x105] = 6 x 2 MiB blocks (12 MiB) at IOVA 0x2000_0000 -> PA 0xf040_0000..0xf0ff_ffff (RW, XN, uncached).
         (tables[0] as *mut u64).write_volatile(tables[1] as u64 | 3);
         let iova_l2 = (0x2000_0000usize >> 21) & 511; // 256
-        for b in 0..2usize {
+        for b in 0..6usize {
             let pa = 0xf040_0000u64 + (b as u64) * 0x0020_0000;
             // Level-2 2 MiB block descriptor (bits [1:0] = 0b01), AF=1, SH=3, AP=01 (RW), XN=3, AttrIdx=0 (MAIR 0x44 non-cacheable).
             (tables[1] as *mut u64)
