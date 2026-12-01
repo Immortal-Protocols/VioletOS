@@ -2,6 +2,13 @@
 
 VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button and RT9426A fuel gauge. The daily Audio service drives the two physical speakers and reads the volume rocker. Camera uses a RAM fixture.
 
+The image includes AArch64 CPython 3.12 at `/bin/python3`, its compact
+standard library, and the Violet Python UI module. Install the host build
+dependency with `brew install python@3.12`. The first image build cross-compiles
+the interpreter. When updating an older checkout, build once without
+`--skip-initfs` to replace the cached app image.
+
+
 Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. Files, installed apps and saved Wi-Fi live on the dedicated 500 MiB UFS logical partition, `violetdata`. See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
 
 ## Reproduce the image
@@ -567,3 +574,15 @@ host tool then accepts `mic-record` (up to four seconds), `mic-stop`,
 `mic-play`, `route-speaker`, and `route-auto`. Restore automatic routing
 after a speaker reference test. USB status exposes capture counts, errors,
 and tone levels. The clip stays on the phone.
+
+### Reading a supervisor stop on the handset
+
+A red bar to the right of the green wiring marks means the supervisor entered
+its fatal stop handler. Home may still be visible underneath. The handler
+requests a reset after 20 seconds. When the top of the framebuffer is mapped,
+the row above the bars shows eight hexadecimal fields, from left to right.
+They are the service-group generation, component ID, fault label, first two
+fault-message words (PC and address for a VM fault), first failed check's
+source line, check error, and supervisor stop caller. A component ID with a
+zero label can come from stall detection. A previously recorded fault can
+precede the fatal check. Decode addresses against the exact image being run.

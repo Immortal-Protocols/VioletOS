@@ -474,7 +474,7 @@ def refused_by_class(elves, arch, inspect):
 HANDSET_SKIP = {"gonet", "pyhello", "pynet", "pypaint", "pytone"}
 
 
-def main(out, python=True, compress=False, skip=(), arch=None):
+def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False):
     """compress=True writes "VGZ1", the gzip length, then the gzip of the
     archive (the handset carries it compressed in its boot image's ramdisk).
     `arch` is the programs' architecture: VIOLET_ARCH (aarch64) unless given."""
@@ -570,7 +570,7 @@ def main(out, python=True, compress=False, skip=(), arch=None):
     extra = os.environ.get("VIOLET_INITFS_EXTRA")
     # VIOLET_OPEN_NO_PYTHON=1 leaves Python out, as on the handset (make test-agent installs it as a package).
     python = python and os.environ.get("VIOLET_OPEN_NO_PYTHON") != "1"
-    if not extra and python and (build_python.TARGETS[arch].pyroot / "bin/python3").exists():
+    if not bundle_python and not extra and python and (build_python.TARGETS[arch].pyroot / "bin/python3").exists():
         extra = str(build_python.TARGETS[arch].pyroot)
         # A python3 linked before the current rules (fixed address, or RELRO not sealed) is relinked, not shipped.
         stale = elf_check.inspect((Path(extra) / "bin/python3").read_bytes())
@@ -584,6 +584,13 @@ def main(out, python=True, compress=False, skip=(), arch=None):
             if path.is_file():
                 rel = str(path.relative_to(extra))
                 files[rel] = (path.read_bytes(), 0o100755 if os.access(path, os.X_OK) else 0o100644)
+    if bundle_python:
+        from build_python_package import runtime_files
+        target = build_python.TARGETS[arch]
+        binary = target.pyroot / "bin/python3"
+        if not binary.exists() or build_python.stale(binary, not allow_fixed):
+            build_python.build_python(target)
+        files.update(runtime_files(arch))
     # musl's dynamic loader, for dynamically linked programs (make test-abi).
     if os.environ.get("VIOLET_OPEN_LDSO") == "1":
         files[ARCHES[arch]["loader"]] = (musl_loader(arch).read_bytes(), 0o100755)
