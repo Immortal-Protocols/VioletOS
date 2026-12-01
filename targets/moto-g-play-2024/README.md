@@ -112,6 +112,8 @@ live extent list. On this handset the allocation occupies five extents.
 The first MiB holds checkpoints and private files, the next 128 MiB holds
 installed apps, and VioletFS uses the remaining 371 MiB for `/data`.
 
+**Faster storage (November 30, 2026, temporary boot on ZY22N3S4JG).** Runs of whole 4 KiB blocks now go to UFS as one READ(10)/WRITE(10) of up to 64 KiB through an uncached buffer at 0xc5100000 (Storage's 0x0a010000), checked against the logical partition's extents sector by sector; only the sectors around them still use the one-block path, and a whole block is written without being read first ([ufs.rs](ufs.rs), [storage.rs](storage.rs)). The loader leaves ID_AA64ISAR0_EL1 at +0x200 of the root key page, so XTS uses the AES instructions ([encryption at rest](../../docs/encryption-at-rest.md)). USB status shows Storage's runs as `disk_rd_sect`, `disk_rd_ms`, `disk_wr_sect` and `disk_wr_ms`. On the handset Storage read 7,213 KiB in 180 ms (40 MB/s), `/data` and the sealed app directory opened unchanged, and the installed apps loaded in 1.93 s against 3.34 s for the same build with the old per-sector path and the bitsliced cipher.
+
 Provisioning on a different handset changes Android’s dynamic partition
 metadata. Inspect both slot layouts with Android’s `lpdump --slot=0` and
 `lpdump --slot=1`, check for sufficient free space and a successful Android

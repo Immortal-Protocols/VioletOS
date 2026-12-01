@@ -401,6 +401,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # Its eMMC runs go by the controller's DMA through the window the
                 # supervisor maps (targets/moto-g-pure/emmc.rs `dma`).
                 *(["--cfg", "emmc_dma"] if target == "moto" and name == "storage" and arch == "aarch64" else []),
+                # The disk driver passes on whether the CPU has the AES
+                # instructions (the loader reads ID_AA64ISAR0_EL1): the
+                # AArch64 handsets' Storage.
+                *(["--cfg", "disk_reports_aes"] if target in ("moto", "fogona") and name == "storage" and arch == "aarch64" else []),
                 crate,
                 "-o",
                 lib,

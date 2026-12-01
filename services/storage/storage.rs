@@ -275,7 +275,7 @@ pub extern "C" fn storage_task() {
     let mut diagnostic = opened.as_ref().err().copied().unwrap_or(b"");
     let mut disk = opened.ok();
     // XTS on the AES instructions once the CPU is known to have them.
-    #[cfg(emmc_dma)]
+    #[cfg(disk_reports_aes)]
     crypt::use_aes_instructions(disk.as_ref().is_some_and(|d| d.cpu_has_aes()));
     // The installed apps move to Android's userdata partition once VioletOS has claimed it.
     // Only a failed move is reported (the Open Runtime logs the room the apps have).
@@ -327,6 +327,15 @@ pub extern "C" fn storage_task() {
         // Before each request: the volume may have opened in the last one.
         #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         publish_bluetooth_key();
+        // What the disk's runs moved (DISK_INFO's rate), for the
+        // supervisor's status (the Moto G Play's USB status).
+        if let Some(d) = disk.as_ref() {
+            let r = d.rate();
+            for k in 0..4 {
+                let w = u32::from_le_bytes([r[4 * k], r[4 * k + 1], r[4 * k + 2], r[4 * k + 3]]);
+                unsafe { READY_PAGE.add(1 + k).write_volatile(w) };
+            }
+        }
         let (badge, m) = Message::receive(2);
         // Fogona uses the Motorola GPT attributes for this request.
         #[cfg(fogona_slot_health)]

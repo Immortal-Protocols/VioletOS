@@ -616,6 +616,15 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     extern const u8 fogona_image_stamp[];
     fast_copy(ROOT_KEY_PA + 128, fogona_image_stamp, 40);
     if (vrk_len <= 128ul) fast_copy(ROOT_KEY_PA, vrk_blob, vrk_len);
+    /* "ISAR" and ID_AA64ISAR0_EL1's low word, which EL0 cannot read, for
+       Storage (storage.rs cpu_has_aes): XTS uses the AES instructions when
+       its AES field says they are there (services/storage/crypt/aes.rs). */
+    {
+        u64 isar0;
+        __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+        *(volatile u32 *)(ROOT_KEY_PA + 0x204) = (u32)isar0;
+        *(volatile u32 *)(ROOT_KEY_PA + 0x200) = 0x52415349u;
+    }
 
     /* 2. Copy /apps initfs.cpio to 0xd0000000. */
     u64 initfs_len = (u64)(initfs_cpio_end - initfs_cpio);
