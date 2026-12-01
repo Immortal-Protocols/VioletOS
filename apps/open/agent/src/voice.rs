@@ -134,7 +134,7 @@ impl Gate {
         self.loudest = self.loudest.max(peak);
         let loud = p > (self.floor * 3.0).max(150.0);
         let eff_playing = if playing > 0 {
-            self.echo_hold = 10; // ~400 ms tail for ADSP speaker latency
+            self.echo_hold = 6; // ~240 ms tail matching 21.3 ms pipelined ADSP blocks
             self.recent_playing = self.recent_playing.max(playing);
             playing
         } else if self.echo_hold > 0 {
@@ -240,7 +240,7 @@ struct Chunk {
 /// The loudest chunk heard from `ECHO_BEFORE` ago to `ECHO_AFTER` from now:
 /// the speaker's sound reaches the microphone a little after it is due, and
 /// the microphone's chunks are 40 ms long.
-const ECHO_BEFORE: Duration = Duration::from_millis(250);
+const ECHO_BEFORE: Duration = Duration::from_millis(180);
 const ECHO_AFTER: Duration = Duration::from_millis(40);
 
 fn playing_level(chunks: &std::collections::VecDeque<Chunk>, now: Instant) -> u16 {

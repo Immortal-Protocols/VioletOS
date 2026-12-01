@@ -39,7 +39,7 @@ static int headphone_on(void)
         rx_bits(comp, 3, 0);
         rx_bits(path + 4, 0x4a, 0);
         rx_bits(path + 8, 1, 0);
-        rx_bits(path + 0x14, 255, 0xf4); /* start 12 dB below unity */
+        rx_bits(path + 0x14, 255, 0xfa); /* -6 dB digital headroom; Audio scales volume */
     }
     static const struct wcd_step steps[] = {
         /* Digital and analog clocks, RX supply, companders */

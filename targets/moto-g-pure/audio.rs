@@ -22,6 +22,9 @@
 use crate::protocol::*;
 
 pub const INITIAL_VOLUME: u32 = 8;
+pub const GAIN: [i32; 16] = [
+    0, 260, 368, 519, 734, 1036, 1464, 2067, 2920, 4125, 5827, 8231, 11626, 16422, 23197, 32767,
+];
 #[path = "fs1603s_preset.rs"]
 mod fs1603s_preset;
 

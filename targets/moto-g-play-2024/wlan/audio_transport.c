@@ -232,7 +232,13 @@ void fg_audio_poll(void)
     volatile uint32_t *q = word(0x0b100000);
     volatile struct FgWlanHandoff *stats = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     volatile struct FgAccelSample *accel = FG_ACCEL_SAMPLE;
-    static unsigned active, requested, token, sent_count, sent_intents[32];
+    enum {
+        AUDIO_SLOTS = 8u,
+        AUDIO_BLOCK = 1024u,
+        AUDIO_SLOT_BYTES = 4096u,
+        AUDIO_MAX_INFLIGHT = 3u,
+    };
+    static unsigned sent, requested, sent_count, sent_intents[32];
     static unsigned long deadline;
     static unsigned long next_jack;
     static unsigned sns_inited, ipcrtr_remote, ipcrtr_acked, ipcrtr_hello_sent, ipcrtr_hello_rx;
@@ -360,7 +366,7 @@ void fg_audio_poll(void)
     stats->mic_mode = q[22];
     stats->audio_volume = q[13];
     if (q[3]) return;
-    if ((active || requested) && read_counter() > deadline) goto invalid;
+    if (((sent != q[2]) || requested) && read_counter() > deadline) goto invalid;
     volatile uint32_t *ctrl = link->ctrl;
     struct Item rx = link->rx, tx = link->tx;
     for (unsigned n = 0; n < 32; ++n) {
@@ -425,16 +431,17 @@ void fg_audio_poll(void)
             unsigned left = peek(rx, tail + 12);
             if (ch == link->remote) {
                 if (val < 1 || val > 4 || left || op == GLINK_DATA_CONT) goto invalid;
-                if (bytes == 56 && peek(rx, tail+36) == 0x05001004 && active &&
-                    peek(rx,tail+32) == token) {
-                    if (peek(rx,tail+48) != link->handle || peek(rx,tail+52) || peek(rx,tail+44) != 1 ||
-                        peek(rx,tail+40) != 0x10000000u + (q[2] % 4)*16384) goto invalid;
-                    stats->audio_frames += q[4 + q[2] % 4];
-                    unsigned peak = q[9 + q[2] % 4];
+                if (bytes == 56 && peek(rx, tail+36) == 0x05001004 && sent != q[2] &&
+                    peek(rx, tail+32) == q[2] + 1u) {
+                    unsigned slot = q[2] % AUDIO_SLOTS;
+                    if (peek(rx, tail+48) != link->handle || peek(rx, tail+52) || peek(rx, tail+44) != 1 ||
+                        peek(rx, tail+40) != 0x10000000u + slot * AUDIO_SLOT_BYTES) goto invalid;
+                    stats->audio_frames += q[32 + slot];
+                    unsigned peak = q[40 + slot];
                     if (peak > stats->audio_peak) stats->audio_peak = peak;
-                    active = 0;
                     fence();
                     ++q[2];
+                    if (sent != q[2]) deadline = read_counter() + 2 * read_cntfrq();
                 }
                 if (bytes == 32 && graph_op && peek(rx, tail+36) == 0x02001005 &&
                     peek(rx, tail+32) == graph_token && peek(rx, tail+40) == graph_op) {
@@ -935,7 +942,6 @@ void fg_audio_poll(void)
             accel->qrtr_svcs[15] = (uint32_t)accel_suid.high;
         }
     }
-    unsigned tail = q[2], queued = q[1] - tail;
     fence();
     unsigned next_op = 0;
     unsigned keep = mic_active && want_mic == mic_epoch && want_mic != failed_epoch;
@@ -979,28 +985,38 @@ void fg_audio_poll(void)
         requested = 1;
         deadline = read_counter() + 2 * read_cntfrq();
     }
-    if (active || !queued) return;
-    if (queued > 4) goto invalid;
-    if (q[8] - tail <= queued && q[8] != tail) { q[2] = q[8]; return; }
-    unsigned frames = q[4 + tail % 4];
-    if (!frames || frames > 4096) goto invalid;
-    if (!link->count) {
-        if (!requested && send(ctrl, tx, GLINK_INTENT_REQUEST, QRTR_CHANNEL, 72)) {
-            requested = 1;
-            deadline = read_counter() + 2 * read_cntfrq();
-        }
-        return;
+    unsigned head_q = q[1], tail_q = q[2], queued_q = head_q - tail_q;
+    fence();
+    if (queued_q > AUDIO_SLOTS) goto invalid;
+    unsigned drop = q[8];
+    unsigned drop_valid = (drop != tail_q) && ((drop - tail_q) <= queued_q);
+    if (sent == tail_q && drop_valid) {
+        q[2] = sent = drop;
+        tail_q = drop;
+        queued_q = head_q - tail_q;
+        drop_valid = 0;
     }
-    unsigned data[] = {68, 0, 0x4460, 0x302, 0x2003, 0x4001, tail+1, 0x0400100a,
-                       0x10000000u + (tail % 4)*16384, 1, link->handle, frames*4, 0,0,0x10,0,0,0,0};
-    if (sent_count == 32) goto invalid;
-    unsigned credit = link->credits[link->count-1];
-    if (send_frame(ctrl, tx, QRTR_CHANNEL << 16 | GLINK_DATA, credit, data, 19)) {
+    while ((sent - tail_q) < AUDIO_MAX_INFLIGHT && sent != head_q) {
+        if (drop_valid && (drop - tail_q) > (sent - tail_q)) break;
+        unsigned slot = sent % AUDIO_SLOTS;
+        unsigned frames = q[32 + slot];
+        if (!frames || frames > AUDIO_BLOCK) goto invalid;
+        if (!link->count) {
+            if (!requested && send(ctrl, tx, GLINK_INTENT_REQUEST, QRTR_CHANNEL, 72)) {
+                requested = 1;
+                deadline = read_counter() + 2 * read_cntfrq();
+            }
+            break;
+        }
+        if (sent_count == 32) goto invalid;
+        unsigned data[] = {68, 0, 0x4460, 0x302, 0x2003, 0x4001, sent + 1u, 0x0400100a,
+                           0x10000000u + slot * AUDIO_SLOT_BYTES, 1, link->handle, frames * 4u, 0,0,0x10,0,0,0,0};
+        unsigned credit = link->credits[link->count - 1];
+        if (!send_frame(ctrl, tx, QRTR_CHANNEL << 16 | GLINK_DATA, credit, data, 19)) break;
         --link->count;
         sent_intents[sent_count++] = credit;
-        active = 1;
-        token = tail+1;
-        deadline = read_counter() + 2 * read_cntfrq();
+        if (sent == tail_q) deadline = read_counter() + 2 * read_cntfrq();
+        ++sent;
         ++stats->audio_blocks;
     }
     return;
