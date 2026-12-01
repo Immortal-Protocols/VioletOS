@@ -76,6 +76,7 @@ pub mod pool;
 pub mod cores;
 pub mod lifecycle;
 pub mod meter;
+pub mod waitset;
 pub mod vma;
 pub mod signal;
 pub mod entropy;
@@ -309,6 +310,10 @@ pub struct Runtime {
     pub stats: Stats,
     /// The loop's costs since the last `loop` command (meter.rs).
     pub meter: meter::Meter,
+    /// Which waiting threads a pass looks at (waitset.rs).
+    pub waits: waitset::WaitSet,
+    /// The apps frozen when the waits were last looked at (a change looks at all of them).
+    frozen_seen: u32,
     usb_serial: u32,
     /// Audio is installed, so its PCM ring is mapped at 0x09100000.
     pub audio: bool,
@@ -504,6 +509,8 @@ impl Runtime {
             last_poll: 0,
             stats: Stats::default(),
             meter: meter::Meter { current: meter::OTHER, ..Default::default() },
+            waits: waitset::WaitSet::default(),
+            frozen_seen: 0,
             audio: false,
             camera: false,
             // Radio (handset) or the emulator's host relay serves the socket
@@ -896,6 +903,8 @@ impl Runtime {
     /// Tear an app down: its threads stop and its memory returns to the pool.
     pub fn reap(&mut self, index: usize) {
         let Some(mut app) = self.apps[index].take() else { return };
+        // Its descriptors close with it: their peers' waits may end.
+        self.waits.full();
         // Its parent learns its wait status (syscall.rs, processes).
         self.proc_ended(&app);
         // Its wake lock, if it held one, ends with it.
@@ -943,6 +952,7 @@ impl Runtime {
         if held && t.reply.is_some() {
             t.wait = Some(Wait::Held { result });
             t.deadline = None;
+            self.file_wait(index, slot);
             return;
         }
         let Some(reply) = t.reply.take() else { return };
@@ -1056,42 +1066,135 @@ impl Runtime {
     /// Wake threads whose wait finished or timed out.
     fn check_waiters(&mut self) {
         let now = sys::now_ns();
-        for index in 0..MAX_APPS {
+        // An app frozen or thawed since the last look: its waits were not
+        // followed meanwhile, so look at every one (waitset.rs).
+        let frozen = (0..MAX_APPS).fold(0u32, |m, i| {
+            m | (self.apps[i].as_ref().is_some_and(|a| a.frozen.is_some() || a.life.state == lifecycle::State::Frozen) as u32) << i
+        });
+        if frozen != self.frozen_seen {
+            self.frozen_seen = frozen;
+            self.waits.full();
+        }
+        let due: Vec<waitset::Who> = match self.waits.due(now) {
+            waitset::Due::Some(v) => v,
+            waitset::Due::All => {
+                let mut all = Vec::new();
+                for (index, app) in self.apps.iter().enumerate() {
+                    let Some(app) = app.as_ref() else { continue };
+                    for (slot, t) in app.threads.iter().enumerate() {
+                        if t.wait.is_some() {
+                            all.push((index, slot));
+                        }
+                    }
+                }
+                for &(index, slot) in &all {
+                    self.file_wait(index, slot);
+                }
+                all
+            }
+        };
+        for (index, slot) in due {
             let Some(app) = self.apps[index].as_ref() else { continue };
             // Neither a Shield freeze nor a lifecycle freeze serves waits.
             if app.frozen.is_some() || app.life.state == lifecycle::State::Frozen {
                 continue;
             }
+            let Some(t) = app.threads.get(slot) else { continue };
+            let Some(wait) = t.wait.clone() else {
+                self.waits.forget((index, slot));
+                continue;
+            };
+            let deadline = t.deadline;
             contain::STATE.serve(index); // finishing this app's waits is work for it
-            let waiting: Vec<(usize, Wait, Option<u64>)> = app
-                .threads
-                .iter()
-                .enumerate()
-                .filter_map(|(i, t)| t.wait.clone().map(|w| (i, w, t.deadline)))
-                .collect();
-            for (slot, wait, deadline) in waiting {
-                self.meter.rechecks += 1;
-                if let Some(result) = self.ready(index, &wait) {
-                    self.meter.woken += 1;
-                    self.wake(index, slot, result);
-                } else if deadline.map_or(false, |d| now >= d) {
-                    let result = match wait {
-                        Wait::Futex { .. } => syscall::ETIMEDOUT,
-                        Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep => 0,
-                        Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
-                        Wait::Accept { .. } => syscall::EAGAIN,
-                        Wait::Connect { .. } => -110,
-                        Wait::Frozen | Wait::Consent { .. } => syscall::EACCES,
-                        Wait::Present { result } | Wait::Held { result } => result,
-                        Wait::Vsync { .. } => 0,
-                        Wait::Signal => syscall::EAGAIN,
-                        Wait::Sync { .. } => syscall::EIO,
-                    };
-                    self.wake(index, slot, result);
+            self.meter.rechecks += 1;
+            let keys = self.wait_keys(index, &wait);
+            if let Some(result) = self.ready(index, &wait) {
+                self.meter.woken += 1;
+                self.wake(index, slot, result);
+                self.waits.forget((index, slot));
+                // What it took or freed (a pipe read, a socket's room) may end another wait.
+                for &k in keys.iter().flatten() {
+                    self.waits.touch(k);
                 }
+            } else if deadline.map_or(false, |d| now >= d) {
+                let result = match wait {
+                    Wait::Futex { .. } => syscall::ETIMEDOUT,
+                    Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep => 0,
+                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
+                    Wait::Accept { .. } => syscall::EAGAIN,
+                    Wait::Connect { .. } => -110,
+                    Wait::Frozen | Wait::Consent { .. } => syscall::EACCES,
+                    Wait::Present { result } | Wait::Held { result } => result,
+                    Wait::Vsync { .. } => 0,
+                    Wait::Signal => syscall::EAGAIN,
+                    Wait::Sync { .. } => syscall::EIO,
+                };
+                self.wake(index, slot, result);
+                self.waits.forget((index, slot));
+            } else {
+                self.waits.refile((index, slot), keys.as_deref());
             }
         }
         contain::STATE.done();
+    }
+
+    /// File a waiting thread in the wait set: under the objects its wait
+    /// depends on, or to be looked at every pass, and by its deadline.
+    pub fn file_wait(&mut self, index: usize, slot: usize) {
+        let Some(t) = self.apps[index].as_ref().and_then(|a| a.threads.get(slot)) else { return };
+        let Some(wait) = t.wait.as_ref() else { return };
+        let deadline = t.deadline;
+        let keys = self.wait_keys(index, wait);
+        self.waits.park((index, slot), keys.as_deref(), deadline);
+    }
+
+    /// The objects a wait depends on (waitset.rs); None when it can end
+    /// without a call of this loop's touching it (a network socket, the
+    /// audio ring, the panel, a prompt): it is looked at every pass.
+    /// Futexes, sleeps and signal waits have none: syscall.rs ends them,
+    /// or their deadline does.
+    fn wait_keys(&self, index: usize, w: &Wait) -> Option<Vec<waitset::Key>> {
+        let app = self.apps[index].as_ref()?;
+        let mut out = Vec::new();
+        let fd = |fd: i32, out: &mut Vec<waitset::Key>| match app.fds.get(fd as usize) {
+            Some(Some(f)) => file_keys(f, out),
+            // Closed: the look answers at once.
+            _ => true,
+        };
+        let followed = match w {
+            Wait::Futex { .. } | Wait::Sleep | Wait::Signal | Wait::Frozen => true,
+            Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
+            Wait::Poll { fds, .. } => fds.iter().all(|&(f, _)| f < 0 || fd(f, &mut out)),
+            Wait::Epoll { epfd, .. } => match app.fds.get(*epfd as usize) {
+                Some(Some(e)) => {
+                    out.push(Rc::as_ptr(e) as *const u8 as usize as u64);
+                    match e.try_borrow().as_deref().map(|e| &e.kind) {
+                        Ok(device::Kind::Epoll { interest, .. }) => interest.iter().all(|&(f, _, _)| fd(f, &mut out)),
+                        _ => false,
+                    }
+                }
+                _ => true,
+            },
+            _ => false,
+        };
+        followed.then_some(out)
+    }
+
+    /// A system call by app `index` with these arguments may change the
+    /// objects behind any of them that is one of its descriptors: their
+    /// keys (waitset.rs), taken before the call (a close ends the descriptor).
+    /// An argument that only looks like a descriptor costs a look, no more.
+    pub fn arg_keys(&self, index: usize, args: &[u32]) -> Vec<waitset::Key> {
+        let mut out = Vec::new();
+        let Some(app) = self.apps[index].as_ref() else { return out };
+        for &a in args {
+            if let Some(Some(f)) = app.fds.get(a as usize) {
+                if !file_keys(f, &mut out) {
+                    // Not followed by keys: whoever waits on it is looked at every pass anyway.
+                }
+            }
+        }
+        out
     }
 
     /// After a fault in this process (a panic, a bad pointer) the supervisor
@@ -1776,17 +1879,23 @@ impl Runtime {
                 let wait = if scanout::ready() { self.beam.wait_ns(y0, y1).max(50_000) } else { 2_000_000 };
                 wake = wake.min(now + wait);
             }
-            for t in app.threads.iter().filter(|t| t.alive) {
-                let Some(w) = &t.wait else { continue };
-                if let Some(d) = t.deadline {
-                    wake = wake.min(d);
-                }
-                match w {
-                    Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } => {}
-                    Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
-                    w if !polled(app, w) => {}
-                    _ => wake = wake.min(now + 2_000_000),
-                }
+        }
+        // Deadlines from the wait set, and the waits looked at every pass
+        // (waitset.rs): never a walk over every thread.
+        if let Some(d) = self.waits.next_deadline() {
+            wake = wake.min(d);
+        }
+        if self.waits.pending() {
+            wake = now; // touches from this pass: look again before sleeping
+        }
+        for (index, slot) in self.waits.every_pass() {
+            let Some(app) = self.apps[index].as_ref().filter(|a| a.life.state != lifecycle::State::Frozen) else { continue };
+            let Some(w) = app.threads.get(slot).and_then(|t| t.wait.as_ref()) else { continue };
+            match w {
+                Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } => {}
+                Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
+                w if !polled(app, w) => {}
+                _ => wake = wake.min(now + 2_000_000),
             }
         }
         if let Some(t) = self.signal_wake(now) {
@@ -1806,6 +1915,23 @@ impl Runtime {
 /// Whether fd's readiness can change without this loop doing it (a socket,
 /// the audio or microphone ring, camera frames, Bluetooth), so a wait on it
 /// needs polling. Unknown kinds count as such.
+/// The objects a descriptor's readiness depends on, pushed to `out`
+/// (waitset.rs); false when it can change without a call of this loop's
+/// touching it. A pipe's or socket pair's ends share their buffer's key.
+fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
+    use device::Kind::*;
+    let Ok(b) = f.try_borrow() else { return false };
+    match &b.kind {
+        Pipe { buffer, .. } => out.push(Rc::as_ptr(buffer) as *const u8 as usize as u64),
+        Tcp { slot: None, lo: Some(loopback::Lo::Conn(e)), .. } => out.push(e.key()),
+        EventFd { .. } | Epoll { .. } | File { .. } | Dir { .. } | Log | Null | Random | Screen | MemFd { .. } => {
+            out.push(Rc::as_ptr(f) as *const u8 as usize as u64)
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn external(app: &App, fd: i32) -> bool {
     use device::Kind::*;
     app.fds.get(fd as usize).and_then(|f| f.as_ref()).is_some_and(|f| {

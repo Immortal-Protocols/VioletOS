@@ -37,6 +37,8 @@ shipped! {
     abi = "../../../runtime/open/abi.rs";
     // The serve loop's cost report (the `loop` command).
     meter = "../../../runtime/open/meter.rs";
+    // Which waiting threads a pass looks at.
+    waitset = "../../../runtime/open/waitset.rs";
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
     fs = "../../../runtime/open/fs.rs";

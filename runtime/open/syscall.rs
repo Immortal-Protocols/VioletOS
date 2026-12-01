@@ -172,7 +172,15 @@ impl Runtime {
             // Violet Shield: a quarantined app cannot send, on old connections either.
             Done(EACCES)
         } else {
+            // What this call may change, for the threads waiting on it (waitset.rs).
+            let keys = self.arg_keys(i, &mrs[..4]);
+            if matches!(number, 11 | 387 | 436) {
+                self.waits.full(); // execve, close_range: descriptors close in bulk
+            }
             let o = self.dispatch(i, slot, number, mrs);
+            for k in keys {
+                self.waits.touch(k);
+            }
             #[cfg(target_arch = "aarch64")]
             let o = self.after64(i, o);
             // Violet Shield: UDP bytes count toward the exfiltration limit too.
@@ -227,6 +235,7 @@ impl Runtime {
                 t.reply = Some(reply);
                 t.wait = Some(wait);
                 t.deadline = deadline;
+                self.file_wait(i, slot);
             }
             Gone => {}
         }
