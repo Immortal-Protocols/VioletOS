@@ -811,6 +811,7 @@ impl Runtime {
     pub fn ready(&mut self, i: usize, wait: &Wait) -> Option<i32> {
         match wait {
             Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Signal => None,
+            Wait::Yield => Some(0),
             // Answered while its app was frozen (mod.rs `wake`); check_waiters skips frozen apps.
             Wait::Held { result } => Some(*result),
             // The prompt was answered or withdrawn: the call runs again, and policy has the answer.

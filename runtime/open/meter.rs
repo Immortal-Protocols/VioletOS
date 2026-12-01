@@ -34,6 +34,10 @@ impl Hop {
             self.ns.fetch_add(ns, Relaxed);
         }
     }
+    /// Calls so far (for the hops one event made).
+    pub fn count(&self) -> u64 {
+        self.calls.load(Relaxed)
+    }
     /// (calls, ns) since the last take.
     pub fn take(&self) -> (u64, u64) {
         (self.calls.swap(0, Relaxed), self.ns.swap(0, Relaxed))
@@ -50,8 +54,8 @@ const CALLS: usize = 32;
 pub struct Meter {
     /// The event being served now (OTHER until syscall.rs names it).
     pub current: u32,
-    /// Per system call: (number, events, ns).
-    pub calls: alloc::vec::Vec<(u32, u64, u64)>,
+    /// Per system call: (number, events, ns, process manager calls).
+    pub calls: alloc::vec::Vec<(u32, u64, u64, u64)>,
     pub since: u64,
     pub passes: u64,
     pub events: u64,
@@ -76,8 +80,8 @@ pub struct Meter {
 }
 
 impl Meter {
-    /// One event served, `ns` long.
-    pub fn served(&mut self, ns: u64) {
+    /// One event served, `ns` long, which made `hops` calls to the process manager.
+    pub fn served(&mut self, ns: u64, hops: u64) {
         self.events += 1;
         self.serve_ns += ns;
         if !cfg!(loop_meter) {
@@ -90,20 +94,21 @@ impl Meter {
         if let Some(c) = self.calls.iter_mut().find(|c| c.0 == n) {
             c.1 += 1;
             c.2 += ns;
+            c.3 += hops;
         } else if self.calls.len() < CALLS {
-            self.calls.push((n, 1, ns));
+            self.calls.push((n, 1, ns, hops));
         }
     }
 
-    /// The costliest calls, by time: `NR:per second:us each`.
+    /// The costliest calls, by time: `NR:per second:us each:process manager calls each x10`.
     #[cfg(loop_meter)]
     fn top(&self, elapsed: u64) -> String {
         let mut v = self.calls.clone();
         v.sort_unstable_by(|a, b| b.2.cmp(&a.2));
         let mut out = String::new();
-        for (n, count, ns) in v.iter().take(6) {
+        for (n, count, ns, hops) in v.iter().take(8) {
             let name = if *n == OTHER { alloc::string::String::from("fault") } else { format!("{}", n) };
-            out += &format!("{}{}:{}:{}", if out.is_empty() { "" } else { "," }, name, count * 1_000_000_000 / elapsed, ns / 1000 / (*count).max(1));
+            out += &format!("{}{}:{}:{}:{}", if out.is_empty() { "" } else { "," }, name, count * 1_000_000_000 / elapsed, ns / 1000 / (*count).max(1), hops * 10 / (*count).max(1));
         }
         out
     }
@@ -156,7 +161,7 @@ mod tests {
         let mut m = Meter { passes: 1000, rechecks: 50_000, woken: 1000, wait_ns: 100_000_000, slept_ns: 500_000_000, slowest_pass_ns: 3_000_000, ..Default::default() };
         for k in 0..2000 {
             m.current = if k % 2 == 0 { 3 } else { OTHER };
-            m.served(if k % 2 == 0 { 150_000 } else { 50_000 });
+            m.served(if k % 2 == 0 { 150_000 } else { 50_000 }, if k % 2 == 0 { 3 } else { 0 });
         }
         let r = m.report(1_000_000_000, (4000, 40_000_000), (0, 0));
         assert!(r.contains("passes/s=1000 events/s=2000 busy_pct=50"), "{}", r);
@@ -164,7 +169,7 @@ mod tests {
         assert!(r.contains("wait_us_per_pass=100 rechecks_per_pass=50 rechecks_per_event=25"), "{}", r);
         assert!(r.contains("slowest_pass_us=3000 slowest_event_us=150 slowest_event_nr=3"), "{}", r);
         assert!(r.contains("pm_per_event_x10=20 pm_us_each=10"), "{}", r);
-        assert!(r.contains("top=3:1000:150,fault:1000:50"), "{}", r);
+        assert!(r.contains("top=3:1000:150:30,fault:1000:50:0"), "{}", r);
     }
 
     #[test]

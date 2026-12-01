@@ -1034,10 +1034,13 @@ impl Runtime {
                             out_ctrl_len = encoded.len() as u64;
                         }
                     }
-                    let (controllen, msg_flags) = if w == 8 { (40, 48) } else { (20, 24) };
+                    // msg_controllen (a word) and msg_flags just after it: one write.
+                    let controllen = if w == 8 { 40 } else { 20 };
+                    let mut out = [0u8; 12];
+                    out[..w as usize].copy_from_slice(&out_ctrl_len.to_le_bytes()[..w as usize]);
+                    out[w as usize..w as usize + 4].copy_from_slice(&out_flags.to_le_bytes());
                     let app = self.apps[i].as_mut().unwrap();
-                    app.space.write(&mut self.k, &mut self.pool, msg + controllen, &out_ctrl_len.to_le_bytes()[..w as usize]);
-                    app.space.write_u32(&mut self.k, &mut self.pool, msg + msg_flags, out_flags);
+                    app.space.write(&mut self.k, &mut self.pool, msg + controllen, &out[..w as usize + 4]);
                 }
             }
             r

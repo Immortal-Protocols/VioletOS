@@ -197,6 +197,11 @@ pub enum Wait {
     /// up for it (trusted_ui.rs `pending`): run again once it is answered
     /// or withdrawn, when policy has the answer.
     Consent { cap: policy::Cap },
+    /// sched_yield: answered 0 at the end of this pass of the serve loop,
+    /// after every call already waiting for it (at once when there are
+    /// none), never interrupted. A thread spinning on it waits its turn
+    /// instead of taking one round trip of the loop after another.
+    Yield,
     /// For a signal or a child (Thread.sig.waiting says which: pause,
     /// sigsuspend, sigtimedwait, wait4, a vfork parent); only syscall.rs
     /// wakes it. A timeout (sigtimedwait) answers EAGAIN.
@@ -1107,6 +1112,7 @@ impl Runtime {
             let deadline = t.deadline;
             contain::STATE.serve(index); // finishing this app's waits is work for it
             self.meter.rechecks += 1;
+            memory::new_call();
             let keys = self.wait_keys(index, &wait);
             if let Some(result) = self.ready(index, &wait) {
                 self.meter.woken += 1;
@@ -1119,7 +1125,7 @@ impl Runtime {
             } else if deadline.map_or(false, |d| now >= d) {
                 let result = match wait {
                     Wait::Futex { .. } => syscall::ETIMEDOUT,
-                    Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep => 0,
+                    Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep | Wait::Yield => 0,
                     Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
                     Wait::Accept { .. } => syscall::EAGAIN,
                     Wait::Connect { .. } => -110,
@@ -1722,10 +1728,11 @@ impl Runtime {
                     }
                     continue;
                 }
-                let t = sys::now_ns();
+                let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
+                memory::new_call();
                 self.handle_fault(r);
                 contain::STATE.done();
-                self.meter.served(sys::now_ns().wrapping_sub(t));
+                self.meter.served(sys::now_ns().wrapping_sub(t), meter::PROCMGR.count() - h);
                 handled += 1;
             }
             self.meter.passes += 1;
@@ -1858,10 +1865,11 @@ impl Runtime {
             self.ring.signalled = true;
         }
         if r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0 {
-            let t = sys::now_ns();
+            let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
+            memory::new_call();
             self.handle_fault(r);
             contain::STATE.done();
-            self.meter.served(sys::now_ns().wrapping_sub(t));
+            self.meter.served(sys::now_ns().wrapping_sub(t), meter::PROCMGR.count() - h);
         }
     }
 
@@ -1904,6 +1912,7 @@ impl Runtime {
             match w {
                 Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } => {}
                 Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
+                Wait::Yield => wake = now,
                 w if !polled(app, w) => {}
                 _ => wake = wake.min(now + 2_000_000),
             }

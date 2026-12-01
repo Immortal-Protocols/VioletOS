@@ -189,7 +189,7 @@ fn the_runtimes_copy_of_the_regions_follows_the_process_manager() {
     a.remove(&mut k, &mut p, a.layout.stubs - 0x10000, a.layout.stubs + 0x20000);
     let server_vmas = phone.borrow().server.spaces[0].as_ref().unwrap().vmas.clone();
     assert_eq!(a.vmas, server_vmas);
-    let mut fresh = Space { index: 0, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new() };
+    let mut fresh = Space { near: Default::default(), index: 0, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new() };
     assert!(fresh.refresh());
     assert_eq!((fresh.vmas, fresh.brk), (server_vmas, a.brk));
 }

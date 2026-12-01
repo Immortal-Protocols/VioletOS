@@ -200,7 +200,7 @@ impl Runtime {
         let vfork_child = app.threads.get(slot).is_some_and(|t| t.sig.vfork.is_some());
         let outcome = match outcome {
             // A vfork child's descriptors are only its own while it calls: it may not wait on one.
-            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
+            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
             o => o,
         };
         match outcome {
@@ -610,7 +610,8 @@ impl Runtime {
                 };
                 Block(Wait::Sleep, Some(deadline))
             }
-            158 => Done(0),
+            // sched_yield: after the calls already waiting (mod.rs Wait::Yield).
+            158 => Block(Wait::Yield, None),
             77 => {
                 self.wr(i, v[1], &[0u8; 72]);
                 Done(0)
@@ -2429,7 +2430,7 @@ impl Runtime {
     /// connect under way, a vfork parent).
     fn interruptible(&self, i: usize, slot: usize, w: &Wait) -> bool {
         let vfork_parent = self.apps[i].as_ref().is_some_and(|a| matches!(a.threads[slot].sig.waiting, signal::WaitFor::Vfork { .. }));
-        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. })
+        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::Yield)
     }
 
     /// Resume a stopped thread at `ctx`, through the handler of the next

@@ -325,6 +325,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # The Open Runtime has a 0x80000-byte window. On the 64-bit Moto
                 # every package is size-optimized so the catalog fits its
                 # 0x170000-byte boot window.
+                # The Open Runtime serves every app's calls on one thread: on the
+                # 64-bit QEMU image, whose catalog has the handset's room, it is
+                # built for speed (opt-level=s; tools/loop_bench.py measures it).
+                "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "qemu" else
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
                 or (arch == "aarch64" and target == "moto") else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
