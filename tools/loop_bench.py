@@ -8,6 +8,14 @@ its processes, the latency of one cheap call from a probe thread, and the
 loop's own account of each 10 s window (the `loop` command, meter.rs).
 
     python3 tools/loop_bench.py [--build] [--label NAME] [--runs N]
+    python3 tools/loop_bench.py --moto PORT [--label NAME]
+
+--moto runs the same load on a handset over USB Diagnostics (the phone at
+USB port PORT, as `VIOLET_USB_PORT=list build/moto-debug` names it): it
+builds loadgen, pushes it into /apps (`moto-package open-push`, until the
+next restart), starts it (`open-run`) and reads its lines from the Open
+Runtime's log. The loop's own account is there only when the phone's image
+was built with VIOLET_LOOP_METER=1.
 
 --build makes the image with the bench app and the loop meter
 (VIOLET_LOOP_METER=1) first; to make room for the meter in QEMU's 1 MiB
@@ -102,16 +110,41 @@ def parse(lines):
         if line.startswith("load: idle loop"):
             out["idle"] = words(line)
         elif line.startswith("load: window t="):
+            # The loop's account follows it, on images that keep the meter.
             pending = words(line)
+            out["windows"].append(pending)
         elif line.startswith("load: window loop") and pending is not None:
             pending.update({"loop_" + k: v for k, v in words(line).items()})
-            out["windows"].append(pending)
             pending = None
         elif line.startswith("load: done"):
             out["done"] = words(line)
         elif line.startswith("load: stall"):
             out["stall"] = words(line)
     return out
+
+
+def moto_once(port):
+    """The load on the handset at USB port `port`: its lines from the Open Runtime's log."""
+    import time
+    env = dict(os.environ, VIOLET_USB_PORT=port)
+    tool = str(ROOT / "build/moto-package")
+    with TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "loadgen"
+        import build_initfs
+        build_initfs.build_c(APPS / "loadgen", binary, "aarch64")
+        with binary.open("rb") as f:
+            subprocess.run([tool, "open-push=loadgen"], stdin=f, env=env, check=True, capture_output=True)
+    subprocess.run([tool, "open-run=/apps/loadgen"], env=env, check=True, capture_output=True)
+    lines, deadline = [], time.monotonic() + 240
+    while time.monotonic() < deadline:
+        log = subprocess.run([tool, "open-log"], env=env, capture_output=True, text=True).stdout
+        for line in log.splitlines():
+            if "load: " in line and line not in lines:
+                lines.append(line)
+        if any("load: done" in l for l in lines):
+            return parse(lines)
+        time.sleep(2)
+    raise SystemExit("the load did not finish on the phone: " + "\n".join(lines[-5:]))
 
 
 def boot_once():
@@ -147,13 +180,14 @@ def main():
     ap.add_argument("--build", action="store_true", help="build the image with the bench app first")
     ap.add_argument("--label", default="latest")
     ap.add_argument("--runs", type=int, default=1)
+    ap.add_argument("--moto", metavar="PORT", help="run on the handset at this USB port instead of QEMU")
     a = ap.parse_args()
     if a.build:
         env = dict(os.environ, VIOLET_OPEN_EXTRA_APPS=str(APPS), VIOLET_LOOP_METER="1",
                    # Room in QEMU's 1 MiB catalog for the meter: QEMU has no camera.
                    VIOLET_CATALOG_SKIP="camera")
         subprocess.run(["make", "qemu-image"], cwd=ROOT, env=env, check=True)
-    runs = [boot_once() for _ in range(a.runs)]
+    runs = [moto_once(a.moto) if a.moto else boot_once() for _ in range(a.runs)]
     result = {"label": a.label, "summary": summary(runs), "idle": runs[0]["idle"], "runs": runs}
     # The fork window: the fork itself, the child's end, and the worst the probe and a pass saw.
     stalls = [dict(r.get("stall", {}), probe_max_us=r["windows"][-1]["probe_max_us"], slowest_pass_us=r["windows"][-1].get("loop_slowest_pass_us"),
