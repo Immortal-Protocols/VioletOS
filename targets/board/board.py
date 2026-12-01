@@ -231,6 +231,10 @@ def _condition(text, macros):
     def defined(name):
         if name in macros:
             return True
+        # The "qemu" board is the 32-bit emulator (vm.h sets VM_AARCH64 to 0
+        # there); the handset's file also lists its 64-bit build's windows.
+        if name == "VM_AARCH64" and "VIOLET_QEMU" in macros:
+            return False
         return False if name in BOARD_MACROS.values() else None
     tokens = re.findall(r"defined\s*\(\s*\w+\s*\)|defined\s+\w+|&&|\|\||!|\(|\)|\w+|\S", text)
     position = 0

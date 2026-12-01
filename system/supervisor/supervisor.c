@@ -1074,10 +1074,11 @@ extern unsigned volume_load(void *destination);
 extern bool volume_commit(const void *data, unsigned length, unsigned active);
 extern bool volume_reject(unsigned active);
 static unsigned volume_bank;
-// The largest catalog this supervisor boots or composes: 1 MiB on QEMU (its
-// staged and installed windows are single 1 MiB frames), 1.4375 MiB on the
-// handset (image/packages/package_format.py HANDSET_LIMIT, catalog_volume.rs).
-#ifdef VIOLET_MOTO
+// The largest catalog this supervisor boots or composes: 1.4375 MiB on the
+// handset (image/packages/package_format.py HANDSET_LIMIT, catalog_volume.rs)
+// and on 64-bit QEMU (its staged and installed windows are 2 MiB, below);
+// 1 MiB on 32-bit QEMU and Fogona (single 1 MiB windows).
+#if defined(VIOLET_MOTO) || (VM_AARCH64 && defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA))
 enum { CATALOG_LIMIT = 0x170000 };
 #else
 enum { CATALOG_LIMIT = 1 << 20 };
@@ -1885,19 +1886,30 @@ static void wire(void) {
 #endif
   }
   report = device(0, 0x49300000, 0x09100000, 12);
+#if VM_AARCH64
+  // 2 MiB windows, so a catalog may be as large as the handset's
+  // (CATALOG_LIMIT); tools/run.py loads the staged and previous catalogs
+  // and the inbox at these addresses. The inbox holds one package.
+  const struct archive *staged = device(0, 0x49400000, 0x09400000, 21);
+  const struct archive *previous = device(0, 0x49600000, 0x09600000, 21);
+  inbox = device(0, 0x49800000, 0x09800000, 20);
+  local_catalog = device(0, 0x49a00000, 0x09a00000, 21);
+  new_catalog = device(0, 0x49c00000, 0x09c00000, 21);
+#else
   const struct archive *staged = device(0, 0x49400000, 0x09400000, 20);
   const struct archive *previous = device(0, 0x49500000, 0x09500000, 20);
   inbox = device(0, 0x49600000, 0x09600000, 20);
   local_catalog = device(0, 0x49700000, 0x09700000, 20);
   new_catalog = device(0, 0x49800000, 0x09800000, 20);
+#endif
   if (!generation || source == 3)
     source = staged->magic ? 1 : 0;
-  if (source == 1 && !parse(staged, 1 << 20))
+  if (source == 1 && !parse(staged, CATALOG_LIMIT))
     source = 2;
-  if (source == 2 && !parse(previous, 1 << 20))
+  if (source == 2 && !parse(previous, CATALOG_LIMIT))
     source = 0;
   volume_bank = volume_load(local_catalog);
-  if (volume_bank && parse(local_catalog, 1 << 20))
+  if (volume_bank && parse(local_catalog, CATALOG_LIMIT))
     source = 3;
 #endif
 #else

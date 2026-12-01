@@ -542,7 +542,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
 
     # Fogona embeds the factory catalog in its 2 MiB root image. Its RAM
     # update windows still enforce their independent 1 MiB bounds.
-    factory_limit = HANDSET_LIMIT if target == "fogona" else catalog_limit(target)
+    factory_limit = HANDSET_LIMIT if target == "fogona" else catalog_limit(target, arch)
     (out / "catalog.bin").write_bytes(
         pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit, arch=arch)
     )

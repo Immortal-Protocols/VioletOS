@@ -22,13 +22,17 @@ import sys
 LIMIT = 1 << 20
 # The handset's built-in and installed catalogs: its catalog banks
 # (system/package-manager/catalog_volume.rs LIMIT under package_catalog) and
-# the supervisor's CATALOG_LIMIT. QEMU's staged and installed windows stay 1 MiB.
+# the supervisor's CATALOG_LIMIT. The 64-bit QEMU image's catalog windows are
+# 2 MiB (supervisor.c, tools/run.py), so it takes as much; the 32-bit QEMU
+# image's stay 1 MiB.
 HANDSET_LIMIT = 0x170000
 
 
-def catalog_limit(target):
-    """The largest catalog the supervisor of `target` boots."""
-    return HANDSET_LIMIT if target == "moto" else LIMIT
+def catalog_limit(target, arch=None):
+    """The largest catalog the supervisor of `target` (built for `arch`) boots."""
+    if target == "moto" or (target == "qemu" and selected_arch(arch) == "aarch64"):
+        return HANDSET_LIMIT
+    return LIMIT
 HEADER = 24
 # "VSG1", key ID, security version, target tag, then the raw P-256 signature.
 TRAILER = 80
