@@ -5,8 +5,9 @@
 
 VIOLET_ARCH=aarch32 packs the 32-bit Python instead (build/python-package.vgz).
 
-The handset image has no room for Python, so the agent installs it the first
-time the user asks for a Python app. The package is "VGZ1", the gzip length
+The Moto G Play image bundles these runtime files. On images that omit
+Python, the agent can install the same files as a package. Its format is
+"VGZ1", the gzip length
 and the gzip of a cpio archive holding:
 
 - /bin/python3: CPython 3.12, static for AArch64 (or ARMv7) musl (tools/build_python.py python)
@@ -108,21 +109,19 @@ def stdlib_zip(python_root):
     return buf.getvalue()
 
 
-def archive(arch):
+def runtime_files(arch):
     python_root = build_python.TARGETS[arch].pyroot
     binary = python_root / "bin/python3"
     if not binary.exists():
         raise SystemExit(f"Build Python for the phone first: VIOLET_ARCH={arch} python3 tools/build_python.py python")
-    # The image's release gate, for the one place the phone's python3 ships
-    # (the handset image leaves it out): position-independent, RELRO sealed,
-    # loadable. A python3 linked before these rules is refused, not packed.
+    # Use the same ELF checks for the bundled runtime and the downloadable package.
     import elf_check
     try:
         elf_check.check({"bin/python3": binary.read_bytes()}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
     except SystemExit as e:
         raise SystemExit(f"{e}\nrelink it with VIOLET_ARCH={arch} python3 tools/build_python.py python")
     stdlib = stdlib_zip(python_root)
-    files = {
+    return {
         "bin/python3": (binary.read_bytes(), 0o100755),
         "lib/python312.zip": (stdlib, 0o100644),
         # The landmark CPython looks for to find its library (the code is in the zip).
@@ -131,6 +130,10 @@ def archive(arch):
         "lib/python3.12/violet.py": ((ROOT / "apps/lib/python/violet.py").read_bytes(), 0o100644),
         "lib/python3.12/violet_font.bin": (font(), 0o100644),
     }
+
+
+def archive(arch):
+    files = runtime_files(arch)
     blob = bytearray()
     dirs = sorted({str(q) for p in files for q in Path(p).parents if str(q) != "."})
     for d in dirs:

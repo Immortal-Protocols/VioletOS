@@ -340,10 +340,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if not (skip_initfs and initfs_path.exists()):
         saved_skip = os.environ.get("VIOLET_OPEN_SKIP")
         if saved_skip is None:
-            os.environ["VIOLET_OPEN_SKIP"] = "ladybird,python"
+            os.environ["VIOLET_OPEN_SKIP"] = "ladybird"
         try:
             from build_initfs import main as build_initfs
-            build_initfs(initfs_path, arch=ARCH)
+            build_initfs(initfs_path, arch=ARCH, bundle_python=True, compress=True)
         finally:
             if saved_skip is None:
                 os.environ.pop("VIOLET_OPEN_SKIP", None)
