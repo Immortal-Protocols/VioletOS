@@ -385,6 +385,26 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
             if (name == 0 || name > 32) break;
             length += (name + 7) & ~7u;
             if (used < length) continue;
+#ifdef FOGONA_DAILY_AUDIO
+            if (audio && channel != remote) {
+                unsigned body = (tail + 8) % rx.size;
+                struct FgAudioLink *link = FG_AUDIO_LINK;
+                log_value("adsp: peer GLINK_OPEN ch/len ", (channel << 16) | name);
+                if (link->seen_ch_count < 8) {
+                    unsigned k = link->seen_ch_count++;
+                    link->seen_ch_info[k] = (channel << 16) | name;
+                    link->seen_ch_name0[k] = peek(rx, body);
+                    link->seen_ch_name1[k] = name > 4 ? peek(rx, body + 4) : 0;
+                }
+                if (fg_glink_match_name(rx, body, name, "IPCRTR")) {
+                    send(ctrl, tx, GLINK_OPEN_ACK, channel, 0);
+                    link->ipcrtr_remote = channel;
+                } else if (fg_glink_match_name(rx, body, name, "fastrpcglink-apps-dsp")) {
+                    send(ctrl, tx, GLINK_OPEN_ACK, channel, 0);
+                    link->fastrpc_remote = channel;
+                }
+            }
+#endif
         } else if (command != GLINK_INTENT_REQUEST_ACK && command != GLINK_READ_NOTIF && command != GLINK_RX_DONE
                    && command != GLINK_RX_DONE_REUSE && command != GLINK_SIGNALS) {
             log_value("modem: QRTR paused at GLINK command ", hdr);
@@ -440,13 +460,31 @@ static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Ite
             length += (name_bytes + 7) & ~7u;
             if (length > used) continue;
             unsigned body = (tail + 8) % rx.size;
-            if ((audio && name_bytes == 10 && peek(rx, body) == 0x70736461u &&
-                 peek(rx, body + 4) == 0x7070615fu && (peek(rx, body + 8) & 0xffffu) == 0x73u) ||
+            if ((audio && fg_glink_match_name(rx, body, name_bytes, "adsp_apps")) ||
                 (!audio && name_bytes == 7 && peek(rx, body) == 0x52435049u &&
                  (peek(rx, body + 4) & 0xffffffu) == 0x005254u)) {
                 if (!send(ctrl, tx, GLINK_OPEN_ACK, parameter, 0)) continue;
                 remote = parameter;
             }
+#ifdef FOGONA_DAILY_AUDIO
+            else if (audio) {
+                struct FgAudioLink *link = FG_AUDIO_LINK;
+                log_value("adsp: connect GLINK_OPEN ch/len ", (parameter << 16) | name_bytes);
+                if (link->seen_ch_count < 8) {
+                    unsigned k = link->seen_ch_count++;
+                    link->seen_ch_info[k] = (parameter << 16) | name_bytes;
+                    link->seen_ch_name0[k] = peek(rx, body);
+                    link->seen_ch_name1[k] = name_bytes > 4 ? peek(rx, body + 4) : 0;
+                }
+                if (fg_glink_match_name(rx, body, name_bytes, "IPCRTR")) {
+                    if (send(ctrl, tx, GLINK_OPEN_ACK, parameter, 0))
+                        link->ipcrtr_remote = parameter;
+                } else if (fg_glink_match_name(rx, body, name_bytes, "fastrpcglink-apps-dsp")) {
+                    if (send(ctrl, tx, GLINK_OPEN_ACK, parameter, 0))
+                        link->fastrpc_remote = parameter;
+                }
+            }
+#endif
         } else if (command == GLINK_OPEN_ACK && parameter == QRTR_CHANNEL && open_sent) {
             open_acked = 1;
         } else if (command != GLINK_READ_NOTIF) {
@@ -481,7 +519,15 @@ static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Ite
 static void glink(unsigned host, void (*log_value)(const char *, unsigned long))
 {
 #ifdef FOGONA_DAILY_AUDIO
-    FG_AUDIO_LINK->ready = 0;
+    if (host == 2) {
+        struct FgAudioLink *link = FG_AUDIO_LINK;
+        link->ready = 0;
+        link->ipcrtr_remote = 0;
+        link->fastrpc_remote = 0;
+        link->seen_ch_count = 0;
+    } else {
+        FG_AUDIO_LINK->ready = 0;
+    }
 #endif
     glink_doorbell = host == 2 ? 8 : 12;
     volatile uint32_t *part = partition(host);
@@ -494,17 +540,25 @@ static void glink(unsigned host, void (*log_value)(const char *, unsigned long))
         log_value("modem: cannot reserve SMEM queues ", 0);
         return;
     }
-    /* SMP2P only advertises the AP's master-kernel entry. */
+    /* SMP2P master-kernel entry (0) plus LPASS SEE PROC_AWAKE "sleepstate" (1). */
+    unsigned nent = host == 2 ? 2u : 1u;
     smp.words[0] = 0;
     smp.words[1] = 0;
     smp.words[2] = host << 16;
-    smp.words[3] = (1u << 16) | 16u;
+    smp.words[3] = (nent << 16) | 16u;
     smp.words[4] = 0;
     smp.words[5] = 0x7473616du;
     smp.words[6] = 0x6b2d7265u;
     smp.words[7] = 0x656e7265u;
     smp.words[8] = 0x6cu;
     smp.words[9] = 0;
+    if (host == 2) {
+        smp.words[10] = 0x65656c73u; /* "slee" */
+        smp.words[11] = 0x61747370u; /* "psta" */
+        smp.words[12] = 0x00006574u; /* "te\0\0" */
+        smp.words[13] = 0u;
+        smp.words[14] = (1u << 12);  /* BIT(12) PROC_AWAKE */
+    }
     smp.words[0] = 0x504d5324u;
     fence();
     smp.words[1] = 1;                /* Written last to publish SMP2P v1. */

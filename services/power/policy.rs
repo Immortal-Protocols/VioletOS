@@ -861,6 +861,22 @@ pub trait Board {
     fn charge(&mut self, _battery_mc: Option<i32>, _now: u64) -> [u32; 2] {
         [0, 0]
     }
+    /// Latest live accelerometer reading if provided by the board.
+    fn accel_sample(&mut self) -> Option<AccelSample> {
+        None
+    }
+}
+
+/// Live accelerometer sample reported via `GET POWER POWER_ACCEL`.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct AccelSample {
+    pub state: u32,
+    pub chip: u8,
+    pub id: u8,
+    pub seq: u32,
+    pub x_um_s2: i32,
+    pub y_um_s2: i32,
+    pub z_um_s2: i32,
 }
 
 /// Thermal samples are taken at most this often.

@@ -27,6 +27,7 @@ thread_local! {
     static NO_EXPIRY: RefCell<bool> = RefCell::new(false);
     // Runtime's ticket is lost: INVALID.
     static FAIL: RefCell<bool> = RefCell::new(false);
+    static ACCEL: RefCell<Option<policy::AccelSample>> = RefCell::new(None);
 }
 
 #[macro_export]
@@ -84,12 +85,34 @@ impl Board for Quiet {
     }
     fn screen_peripherals(&mut self, _: bool) {}
     fn publish(&mut self, _: &Snapshot) {}
+    fn accel_sample(&mut self) -> Option<policy::AccelSample> {
+        ACCEL.with(|a| *a.borrow())
+    }
 }
 
 /// Power's answer to an open app's lock request: `lock` in
 /// services/power/process.rs, which takes its refusals from the same
 /// `LockError::reply`.
 fn power(op: u32, key: u32, value: u32, arg: u32) -> Message {
+    if (op, key, value) == (GET, POWER, POWER_ACCEL) {
+        return SERVICE.with(|p| {
+            let (_, board) = &mut *p.borrow_mut();
+            match board.accel_sample() {
+                Some(s) => {
+                    let mut r = Message::result(s.state);
+                    r.arg = (u32::from(s.chip) << 8) | u32::from(s.id);
+                    for (i, w) in [s.seq, s.x_um_s2 as u32, s.y_um_s2 as u32, s.z_um_s2 as u32]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        r.data[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                    r
+                }
+                None => Message::error(OFFLINE),
+            }
+        });
+    }
     if (op, key) != (EXECUTE, POWER) || value & !0xff != POWER_LOCK {
         return Message::error(DENIED);
     }
@@ -322,4 +345,38 @@ fn wakelock_command() {
     powerctl::app_gone(7);
     assert!(!powerctl::holds(7, sys::now_ns()));
     assert_eq!(locks(), 0);
+
+    // Accelerometer read via /dev/violet/sys power accel (offline then live).
+    assert_eq!(powerctl::command(7, "/apps/sensor", "power accel"), "accel offline\n");
+    ACCEL.with(|a| {
+        *a.borrow_mut() = Some(policy::AccelSample {
+            state: 1,
+            chip: 1,
+            id: 0x23,
+            seq: 42,
+            x_um_s2: -123_456,
+            y_um_s2: 45_678,
+            z_um_s2: 9_806_650,
+        });
+    });
+    assert_eq!(
+        powerctl::command(7, "/apps/sensor", "power accel"),
+        "accel state=1 chip=stk83xx id=0x23 seq=42 x=-123456 y=45678 z=9806650\n"
+    );
+    ACCEL.with(|a| {
+        *a.borrow_mut() = Some(policy::AccelSample {
+            state: 1,
+            chip: 2,
+            id: 0x03,
+            seq: 99,
+            x_um_s2: 0,
+            y_um_s2: -9_806_650,
+            z_um_s2: 12_345,
+        });
+    });
+    assert_eq!(
+        powerctl::command(7, "/apps/sensor", "power accel"),
+        "accel state=1 chip=lis2doc id=0x03 seq=99 x=0 y=-9806650 z=12345\n"
+    );
+    ACCEL.with(|a| *a.borrow_mut() = None);
 }

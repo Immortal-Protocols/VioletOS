@@ -224,6 +224,9 @@ static void el1_main(u64 unused) {
 #ifdef FOGONA_WLAN_LOADER
     inv_range(FG_WLAN_FIRMWARE, FG_WLAN_FIRMWARE + FG_WLAN_FW_BYTES);
 #endif
+#ifdef FOGONA_DAILY_AUDIO
+    inv_range(0xc6940000ul, 0xc6980000ul);
+#endif
     inv_range((u64)lo_l0, (u64)hi_l2 + 4096);
 
     __asm__ volatile(
@@ -613,6 +616,9 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     *(volatile u32 *)0xc5204000ul = *(volatile u32 *)(FG_WLAN_HANDOFF + 512);
     extern u32 fogona_camera_map(void);
     logx("camera: SMMU SID 0x400 map ", fogona_camera_map());
+    fast_zero(0xc6940000ul, 0x40000ul);
+    extern u32 fogona_fastrpc_map(void);
+    logx("fastrpc: SMMU SID 0x1c3..7 map ", fogona_fastrpc_map());
 #endif
     u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);
     extern const u8 fogona_image_stamp[];

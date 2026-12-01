@@ -150,6 +150,30 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             }
             out
         }
+        (Some("power"), Some("accel"), None) => {
+            let r = request_with(GET, POWER, POWER_ACCEL, 0);
+            if r.op != OK {
+                return String::from("accel offline\n");
+            }
+            let chip = match (r.arg >> 8) as u8 {
+                1 => "stk83xx",
+                2 => "lis2doc",
+                3 => "bma2x2",
+                4 => "ssc",
+                _ => "none",
+            };
+            let id = r.arg & 0xff;
+            alloc::format!(
+                "accel state={} chip={} id=0x{:02x} seq={} x={} y={} z={}\n",
+                r.value,
+                chip,
+                id,
+                word(&r, 0),
+                word(&r, 1) as i32,
+                word(&r, 2) as i32,
+                word(&r, 3) as i32,
+            )
+        }
         (Some("power"), None, None) => {
             let r = request_with(GET, POWER, POWER_INFO, 0);
             if r.op != OK {

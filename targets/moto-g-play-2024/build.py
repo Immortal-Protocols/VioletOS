@@ -298,11 +298,12 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))
         from build_supplicant import objects as supplicant_objects
         from build_ip import objects as ip_objects
-        for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c"] + (["audio_transport.c"] if daily_audio else []):
-            obj = out / (source + ".o")
+        for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c"] + (["audio_transport.c", "../ssc_wire.c", "../fastrpc_vfs.c"] if daily_audio else []):
+            src_path = HERE / source[3:] if source.startswith("../") else wlan / source
+            obj = out / (src_path.name + ".o")
             run(common + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
                           "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
-                          "-I", wlan, "-c", wlan / source, "-o", obj])
+                          "-I", wlan, "-I", HERE, "-c", src_path, "-o", obj])
             radio_objects.append(obj)
         radio_objects.extend(supplicant_objects(REPO, out, common))
         # Wide socket rings (runtime/open/net.rs `wide_sockets`, fogona_supervisor.h).

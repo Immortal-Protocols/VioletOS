@@ -184,6 +184,12 @@ test-unit:
 	@# The external bq25601 charger's policy against a model of its registers.
 	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_charger.rs -o build/tests/power2/charger_test
 	build/tests/power2/charger_test
+	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/test_accel.rs -o build/tests/power2/accel_fogona_test
+	build/tests/power2/accel_fogona_test
+	cc -std=gnu11 -O1 -Wall -Wextra -Werror targets/moto-g-play-2024/ssc_wire.c targets/moto-g-play-2024/test_ssc_wire.c -o build/tests/power2/ssc_wire_test
+	build/tests/power2/ssc_wire_test
+	cc -std=gnu11 -O1 -Wall -Wextra -Werror targets/moto-g-play-2024/fastrpc_vfs.c targets/moto-g-play-2024/test_fastrpc_vfs.c -o build/tests/power2/fastrpc_vfs_test
+	build/tests/power2/fastrpc_vfs_test
 	python3 tools/test_cpu_dvfs_tables.py
 	@mkdir -p build/tests/memprot
 	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/memprot_host.rs -o build/tests/memprot/host
