@@ -496,3 +496,44 @@ fn an_aarch64_apps_vdso_is_in_its_trampoline_window_and_follows_the_wall_clock()
     assert_eq!(phone.borrow().server.pool.available(), free);
     assert_ne!(ask(proto::CLOCK64, 3, 0, &[hz, wall]).op, 0, "an empty slot");
 }
+
+/// A small read fetches the bytes around it for the rest of the call
+/// (memory.rs `Near`): reads beside it see what the app holds, and a write,
+/// a change of regions or the next call never leaves an old byte behind.
+#[test]
+fn bytes_read_near_a_small_read_are_never_stale() {
+    let _phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let at = a.free_range(0x1_0000).unwrap();
+    a.add(at, at + 0x1_0000, PROT_READ | PROT_WRITE);
+    assert!(a.write(&mut k, &mut p, at + 0x100, b"msghdr..iovec..."));
+    memory::new_call();
+    let mut got = [0u8; 6];
+    assert!(a.read(&mut k, &mut p, at + 0x100, &mut got));
+    assert_eq!(&got, b"msghdr");
+    // Beside it, in the same call: the same bytes as the app has.
+    assert!(a.read(&mut k, &mut p, at + 0x108, &mut got[..5]));
+    assert_eq!(&got[..5], b"iovec");
+    // A write in this call is seen by the next read.
+    assert!(a.write(&mut k, &mut p, at + 0x108, b"IOVEC"));
+    assert!(a.read(&mut k, &mut p, at + 0x108, &mut got[..5]));
+    assert_eq!(&got[..5], b"IOVEC");
+    // Unmapped in this call: refused, never answered from what was read.
+    assert!(a.read(&mut k, &mut p, at + 0x100, &mut got));
+    a.remove(&mut k, &mut p, at, at + 0x1_0000);
+    assert!(!a.read(&mut k, &mut p, at + 0x100, &mut got));
+    // Mapped again: fresh zeroed memory, not the old bytes.
+    a.add(at, at + 0x1_0000, PROT_READ | PROT_WRITE);
+    assert!(a.read(&mut k, &mut p, at + 0x100, &mut got));
+    assert_eq!(got, [0u8; 6]);
+    // A read next to a region the app cannot read still works (only the read's own bytes are asked for).
+    let guard = a.free_range(0x2_0000).unwrap();
+    a.add(guard, guard + 0x1_0000, 0);
+    a.add(guard + 0x1_0000, guard + 0x2_0000, PROT_READ | PROT_WRITE);
+    assert!(a.write(&mut k, &mut p, guard + 0x1_0000, b"edge"));
+    memory::new_call();
+    assert!(a.read(&mut k, &mut p, guard + 0x1_0000, &mut got[..4]));
+    assert_eq!(&got[..4], b"edge");
+    memory::drop_slot(0);
+}

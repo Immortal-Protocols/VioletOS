@@ -431,6 +431,7 @@ impl Space {
     /// A region, by the W^X policy (the process manager refuses what
     /// `refuses` would, except the trampoline region after a load).
     pub fn add(&mut self, start: Va, end: Va, prot: u32) {
+        new_call(); // the regions change: bytes read before may no longer be there
         if status(&call(request(ADD, self.index, prot, 0, &[start, end]))).is_ok() {
             vma::insert(&mut self.vmas, start, end, prot);
         }
@@ -439,6 +440,7 @@ impl Space {
         self.pinned(start, end) || vma::refuses(&self.vmas, start, end, prot, true)
     }
     pub fn remove<K, P>(&mut self, _k: &mut K, _p: &mut P, start: Va, end: Va) {
+        new_call(); // the regions change: bytes read before may no longer be there
         if start >= end {
             return;
         }
@@ -461,6 +463,7 @@ impl Space {
     }
     /// mprotect.
     pub fn protect(&mut self, start: Va, end: Va, prot: u32) -> Result<(), i32> {
+        new_call(); // the regions change: bytes read before may no longer be there
         status(&call(request(PROTECT, self.index, prot, 0, &[start, end])))?;
         let mut pieces = Vec::new();
         for v in self.vmas.iter() {
@@ -482,6 +485,7 @@ impl Space {
     }
     /// brk(2): the process manager moves the break; the copy follows.
     pub fn set_brk<K, P>(&mut self, _k: &mut K, _p: &mut P, want: Va) -> Va {
+        new_call(); // the regions change: bytes read before may no longer be there
         let r = call(request(BRK, self.index, 0, 0, &[want]));
         if status(&r).is_err() {
             return self.brk;
