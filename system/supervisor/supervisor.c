@@ -108,7 +108,13 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
        // The process manager's status page, read here too (AArch64): a panic
        // there leaves its stack's return addresses at word PM_PANIC
        // (system/procmgr/proto.rs ST_PANIC, PANIC_MAGIC), kept as the last fault.
-       PM_STATUS_VIEW = 0x09740000, PM_PANIC = 9, PM_PANIC_MAGIC = 0x434e4150,
+       // In QEMU at 0x0e000000: 0x09600000-0x09800000 is a catalog window there.
+#ifdef VIOLET_QEMU
+       PM_STATUS_VIEW = 0x0e000000,
+#else
+       PM_STATUS_VIEW = 0x09740000,
+#endif
+       PM_PANIC = 9, PM_PANIC_MAGIC = 0x434e4150,
        // The Open Runtime's own kernel objects: its endpoints, Reply objects
        // and threads (the apps' are the process manager's).
        OPEN_OWN_KERNEL_BITS = 20 };
@@ -170,10 +176,12 @@ enum { FILES = NET + 1, OPEN_SLOT_FILES = 27, FILES_SLOT_RUNTIME = 2, FILES_SLOT
        FILES_WINDOW_PAGES = 16 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
-// its image may run on up to 0x180000, well below its IPC buffer at 0x200000.
-// The services (own_stack) keep their stacks out of the image too, so they get
-// the same SERVICE_WINDOW.
-enum { OPEN_WINDOW = 0x80000, SERVICE_WINDOW = 0x80000 };
+// its image may run on up to 0x1a0000 (640 KiB), still below its IPC buffer
+// at 0x200000; nothing else of it is mapped there. The services (own_stack)
+// keep their stacks out of the image too, and get 512 KiB (SERVICE_WINDOW,
+// also the most a USB upload may be: only Radio and USB Diagnostics are
+// uploaded, never the Open Runtime).
+enum { OPEN_WINDOW = 0xa0000, SERVICE_WINDOW = 0x80000 };
 // Display's capabilities beside its endpoint (services/display/process.rs),
 // and the badge Touch's signal reaches it with (handset). Display's thread
 // has a notification of its own bound to it: the timekeeper's deadlines and

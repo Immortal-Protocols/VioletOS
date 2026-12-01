@@ -464,6 +464,7 @@ impl Space {
     }
     /// [start, end) is file-backed from now on: `object`'s page `page` at `start`.
     pub fn back(&mut self, start: Va, end: Va, object: alloc::rc::Rc<FileObj>, page: u64) {
+        new_call(); // the pages there change: bytes read before may no longer be there
         self.unback(start, end);
         self.files.push(FileMap { start, end, object, page });
     }
@@ -644,6 +645,8 @@ impl Space {
     /// [start, end) go back to the pool, its regions stay (procmgr.rs `discard`).
     pub fn discard(&mut self, start: Va, end: Va) {
         if start < end {
+            // What was read around here may read differently now (`Near`).
+            new_call();
             call(request(DISCARD, self.index, 0, 0, &[start, end]));
         }
     }
@@ -926,6 +929,7 @@ impl Space {
     /// mmap(MAP_SHARED) of `shm`: `count` of its pages from page `first`,
     /// at `va`, inside a region mmap has added.
     pub fn map_shm(&mut self, va: Va, shm: &Shm, first: u64, count: u64) -> Result<(), i32> {
+        new_call(); // the pages there change: bytes read before may no longer be there
         status(&call(request(SHM_MAP, self.index, shm.id, 0, &[va, first, count])))
     }
 }

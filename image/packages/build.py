@@ -103,14 +103,6 @@ def sentinel_key(repo, dest):
 
 
 BASE = 0x100000
-# Size-optimized (opt-level z) on the 64-bit Moto as well as the Open Runtime
-# set: its catalog has to fit package_format.HANDSET_LIMIT (0x170000, which
-# the RAM window at 0x43c00000 and the eMMC banks before the installed apps
-# leave little room to raise). Storage first (its 16 KiB disk batch), then
-# the rest whose speed nobody waits on: Display shows app surfaces as an
-# overlay layer (no copy), Radio's Wi-Fi rate is the air's, not its code's.
-# Audio keeps opt-level s (its mixing runs per period).
-MOTO64_SIZE = ("storage", "power", "camera", "runtime", "launcher", "usb-diagnostics", "package_manager", "radio", "display", "audio")
 
 
 def component_script(arch):

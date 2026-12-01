@@ -546,6 +546,8 @@ fn bytes_read_near_a_small_read_are_never_stale() {
     assert!(a.read(&mut k, &mut p, guard + 0x1_0000, &mut got[..4]));
     assert_eq!(&got[..4], b"edge");
     memory::drop_slot(0);
+}
+
 /// memfd_create and MAP_SHARED (memory.rs `Shm`): Ladybird's shared bitmaps
 /// (Core::AnonymousBuffer) and LibIPC's large payloads are one memfd that
 /// two processes map. Its pages are the same in both, in the runtime's
