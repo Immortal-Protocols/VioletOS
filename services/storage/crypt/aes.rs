@@ -7,7 +7,22 @@
 //! This is a port of the `aes_ct` implementation of BearSSL 0.6 (Thomas
 //! Pornin, MIT licence) from C. The host tests check it against FIPS-197
 //! appendix C.3 and the whole S-box against the field arithmetic.
-use super::sha::wipe_words;
+use super::sha::{wipe, wipe_words};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether XTS may use the ARMv8 AES instructions (AESE, AESD, AESMC,
+/// AESIMC), which are constant time too and about a hundred times faster
+/// than the bitsliced code on a Cortex-A53. Off until the caller has seen
+/// the CPU report them (ID_AA64ISAR0_EL1.AES, which EL0 cannot read: on the
+/// handset the loader reads it and Storage gets it from the supervisor), so
+/// a CPU without them never executes one.
+static INSTRUCTIONS: AtomicBool = AtomicBool::new(false);
+pub fn use_instructions(on: bool) {
+    INSTRUCTIONS.store(on && cfg!(target_arch = "aarch64"), Ordering::Relaxed);
+}
+pub fn instructions() -> bool {
+    cfg!(target_arch = "aarch64") && INSTRUCTIONS.load(Ordering::Relaxed)
+}
 
 fn sbox(q: &mut [u32; 8]) {
     // x0 is the high bit, x7 the low one.
@@ -238,13 +253,47 @@ const RCON: [u32; 7] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40];
 /// An expanded AES-256 key, already bitsliced. Zeroed when dropped.
 pub struct Aes256 {
     sk: [u32; (ROUNDS + 1) * 8],
+    /// The round keys as bytes, for the AES instructions: `rk` in
+    /// encryption order, `dk` for AESD/AESIMC (InvMixColumns of the middle
+    /// ones, in reverse order).
+    rk: [[u8; 16]; ROUNDS + 1],
+    dk: [[u8; 16]; ROUNDS + 1],
+}
+
+/// GF(2^8) times x, without a branch on the high bit.
+fn xtime(a: u8) -> u8 {
+    (a << 1) ^ (0u8.wrapping_sub(a >> 7) & 0x1b)
+}
+/// InvMixColumns of one round key, in plain code (no AES instruction runs
+/// while a key is set up).
+fn inv_mix(k: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for c in 0..4 {
+        let a = &k[4 * c..4 * c + 4];
+        let m = |x: u8, n: u8| {
+            // x times n for n in {9, 11, 13, 14}.
+            let x2 = xtime(x);
+            let x4 = xtime(x2);
+            let x8 = xtime(x4);
+            match n {
+                9 => x8 ^ x,
+                11 => x8 ^ x2 ^ x,
+                13 => x8 ^ x4 ^ x,
+                _ => x8 ^ x4 ^ x2,
+            }
+        };
+        for r in 0..4 {
+            out[4 * c + r] = m(a[r], 14) ^ m(a[(r + 1) % 4], 11) ^ m(a[(r + 2) % 4], 13) ^ m(a[(r + 3) % 4], 9);
+        }
+    }
+    out
 }
 
 impl Aes256 {
     pub fn new(key: &[u8; 32]) -> Aes256 {
         // Built in place in the value returned, not in a stack array that
         // is then copied out and left behind.
-        let mut out = Aes256 { sk: [0u32; (ROUNDS + 1) * 8] };
+        let mut out = Aes256 { sk: [0u32; (ROUNDS + 1) * 8], rk: [[0; 16]; ROUNDS + 1], dk: [[0; 16]; ROUNDS + 1] };
         let sk = &mut out.sk;
         let mut tmp = 0u32;
         for i in 0..8 {
@@ -264,6 +313,18 @@ impl Aes256 {
             sk[2 * i + 1] = tmp;
         }
         wipe_words(core::slice::from_mut(&mut tmp));
+        // The schedule as bytes, before it is bitsliced.
+        for r in 0..=ROUNDS {
+            for c in 0..4 {
+                out.rk[r][4 * c..4 * c + 4].copy_from_slice(&out.sk[2 * (4 * r + c)].to_le_bytes());
+            }
+        }
+        out.dk[0] = out.rk[ROUNDS];
+        for i in 1..ROUNDS {
+            out.dk[i] = inv_mix(&out.rk[ROUNDS - i]);
+        }
+        out.dk[ROUNDS] = out.rk[0];
+        let sk = &mut out.sk;
         for round in sk.chunks_exact_mut(8) {
             ortho(round);
         }
@@ -271,6 +332,11 @@ impl Aes256 {
     }
 
     /// Encrypt (or decrypt) two 16-byte blocks in place.
+    /// The round keys for the AES instructions (`xts.rs`).
+    pub fn round_keys(&self, decrypt: bool) -> &[[u8; 16]; ROUNDS + 1] {
+        if decrypt { &self.dk } else { &self.rk }
+    }
+
     pub fn pair(&self, blocks: &mut [u8], decrypt: bool) {
         debug_assert!(blocks.len() == 32);
         let mut q = [0u32; 8];
@@ -320,5 +386,8 @@ impl Aes256 {
 impl Drop for Aes256 {
     fn drop(&mut self) {
         wipe_words(&mut self.sk);
+        for k in self.rk.iter_mut().chain(self.dk.iter_mut()) {
+            wipe(k);
+        }
     }
 }

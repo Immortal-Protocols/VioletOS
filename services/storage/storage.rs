@@ -274,6 +274,9 @@ pub extern "C" fn storage_task() {
     let opened = Disk::open_checked();
     let mut diagnostic = opened.as_ref().err().copied().unwrap_or(b"");
     let mut disk = opened.ok();
+    // XTS on the AES instructions once the CPU is known to have them.
+    #[cfg(emmc_dma)]
+    crypt::use_aes_instructions(disk.as_ref().is_some_and(|d| d.cpu_has_aes()));
     // The installed apps move to Android's userdata partition once VioletOS has claimed it.
     // Only a failed move is reported (the Open Runtime logs the room the apps have).
     if let Some(device) = disk.as_mut() {

@@ -29,6 +29,9 @@ pub use keys::{backoff_secs, format, params, set_pin, unlock, unlock_or_format, 
 pub use sha::{hmac, sha256};
 #[allow(unused_imports)]
 pub use sha::same;
+/// Whether XTS may use the CPU's AES instructions (aes.rs).
+#[allow(unused_imports)]
+pub use aes::use_instructions as use_aes_instructions;
 #[allow(unused_imports)]
 pub use sha::wipe;
 
