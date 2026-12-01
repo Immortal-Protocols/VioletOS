@@ -81,6 +81,11 @@
         "pa": "0xe0000000",
         "size": "0x00400000",
         "what": "camera frame memory"
+      },
+      "storage_dma": {
+        "pa": "0xe0400000",
+        "size": "0x00011000",
+        "what": "the eMMC controller's DMA descriptors and 64 KiB bounce buffer (Storage)"
       }
     }
   },
@@ -690,6 +695,14 @@
       "va": "0x0b000000",
       "bits": 20,
       "frames": 4,
+      "rights": "rw"
+    },
+    {
+      "owner": "storage",
+      "pa": "0xe0400000",
+      "va": "0x0a010000",
+      "bits": 12,
+      "frames": 17,
       "rights": "rw"
     }
   ]

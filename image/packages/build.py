@@ -318,11 +318,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "--crate-type=staticlib",
                 "--target=" + violet_arch.rust_target(),
                 "-Cpanic=abort",
-                # The Open Runtime has a 0x80000-byte window. On the 64-bit Moto,
-                # size-optimize Storage, Display, Power and Audio too so the
-                # catalog fits its 0x170000-byte boot window.
+                # The Open Runtime has a 0x80000-byte window. On the 64-bit Moto
+                # every package is size-optimized so the catalog fits its
+                # 0x170000-byte boot window.
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
-                or (arch == "aarch64" and target == "moto" and name in ("storage", "display", "power", "audio")) else "-Copt-level=s",
+                or (arch == "aarch64" and target == "moto") else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
@@ -394,6 +394,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # (targets/moto-g-pure/emmc.rs mark_running_slot): only misc's
                 # bootloader_control record, after the supervisor's health signal.
                 *(["--cfg", "slot_mark"] if target == "moto" and name == "storage" and arch == "aarch64" else []),
+                # Its eMMC runs go by the controller's DMA through the window the
+                # supervisor maps (targets/moto-g-pure/emmc.rs `dma`).
+                *(["--cfg", "emmc_dma"] if target == "moto" and name == "storage" and arch == "aarch64" else []),
                 crate,
                 "-o",
                 lib,

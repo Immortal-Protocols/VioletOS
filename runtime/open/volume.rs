@@ -159,8 +159,10 @@ fn log_card() {
         return;
     }
     log!(
-        "storage: eMMC EXT_CSD rev {}, RPMB {} KiB (RPMB_SIZE_MULT {}), REL_WR_SEC_C {}, WR_REL_PARAM {:#04x}, PARTITION_SUPPORT {:#04x}, PARTITION_CONFIG {:#04x}, BOOT_SIZE_MULT {}, BOOT_WP {:#04x}, BOOT_WP_STATUS {:#04x}, PARTITION_SETTING_COMPLETED {}, USER_WP {:#04x}, PRE_EOL {}, life {}/{}",
-        c[0], c[1] as u32 * 128, c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13]
+        "storage: eMMC EXT_CSD rev {}, RPMB {} KiB (RPMB_SIZE_MULT {}), REL_WR_SEC_C {}, WR_REL_PARAM {:#04x}, PARTITION_SUPPORT {:#04x}, PARTITION_CONFIG {:#04x}, BOOT_SIZE_MULT {}, BOOT_WP {:#04x}, BOOT_WP_STATUS {:#04x}, PARTITION_SETTING_COMPLETED {}, USER_WP {:#04x}, PRE_EOL {}, life {}/{}, DMA {}",
+        c[0], c[1] as u32 * 128, c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13],
+        // emmc.rs `dma::state`.
+        ["off", "on", "off (check mismatch)", "off (check failed)", "off (runs failed)"].get(c[14] as usize).unwrap_or(&"?")
     );
     rate_line(c);
 }

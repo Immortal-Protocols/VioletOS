@@ -43,7 +43,12 @@ enum { open_base = 0xc0000000u, open_size = 0x20000000u };
 // The camera writes frames to 4 MiB at 0xe0000000 (services/camera), likewise
 // only if no reservation touches it.
 enum { camera_base = 0xe0000000u, camera_size = 0x400000u };
-static int open_memory_ok = 1, camera_memory_ok = 1;
+// Storage's DMA window (targets/moto-g-pure/emmc.rs `dma`): the eMMC
+// controller's descriptors and a 64 KiB bounce buffer, right after Camera's
+// frames and below the first pool piece above them (moto_pool.h), likewise
+// only if no reservation touches it.
+enum { storage_dma_base = 0xe0400000u, storage_dma_size = 0x11000u };
+static int open_memory_ok = 1, camera_memory_ok = 1, storage_dma_ok = 1;
 static uint32_t initrd_start, initrd_end, open_conflicts;
 static uint32_t open_conflict[2];
 static void check_open(uint64_t base, uint64_t size)
@@ -55,6 +60,8 @@ static void check_open(uint64_t base, uint64_t size)
     }
     if (size && base < (uint64_t)camera_base + camera_size && base + size > camera_base)
         camera_memory_ok = 0;
+    if (size && base < (uint64_t)storage_dma_base + storage_dma_size && base + size > storage_dma_base)
+        storage_dma_ok = 0;
 }
 // The live reservations as the device tree hands them over, for USB
 // Diagnostics (request 0x5d, moto-debug `reservations`): "RSV1", the count,
@@ -576,6 +583,7 @@ void prepare(const void *dt)
         *(volatile unsigned *)0x43ffffec = 0x4e45504f;
     }
     *(volatile unsigned *)0x43ffffd4 = camera_memory_ok ? 0x4d4d4143u : 0; // "CAMM"
+    *(volatile unsigned *)0x43ffffac = storage_dma_ok ? 0x414d4453u : 0; // "SDMA"
 #ifdef __aarch64__
     // "POOL" and the pool pieces no reservation touches (moto_pool.h); the
     // first and last are the open apps' window's, so only with "OPEN".

@@ -1744,6 +1744,38 @@ static void camera_frames(void) {
 #endif
   }
 }
+#if defined(VIOLET_MOTO) && VM_AARCH64
+// Storage's DMA window (targets/moto-g-pure/emmc.rs `dma`): 68 KiB of DRAM at
+// physical 0xe0400000, after Camera's frames and below the pool pieces above
+// them, so its device frames come out of the untyped in address order here.
+// The first page holds the eMMC controller's descriptors, the other sixteen
+// the 64 KiB a multi-block run moves. Mapped cacheable at 0x0a010000 in
+// Storage alone, which cleans and invalidates the lines by address around
+// each transfer (`dc civac`, allowed at EL0 as Display's `dc cvac` is). Only
+// when the loader left "SDMA" at 0x43ffffac (no reservation touches it).
+// A page Storage reads at 0x0a00f000 says whether it is there: "SDMA", the
+// physical address and the page count, or zeros; Storage then moves data by
+// programmed I/O as before.
+static void storage_dma(void) {
+  if (!procs[STORAGE].task.pd) return;
+  unsigned info[3] = {0, 0, 0};
+  if (((volatile unsigned *)0x09f00000)[0xfffac / 4] == 0x414d4453) {
+    for (unsigned off = 0; off < 0x11000; off += PAGE) {
+      device(STORAGE, 0xe0400000 + off, 0x0a010000 + off, 12);
+      seL4_CPtr frame = WINDOW_FIRST;
+      check(seL4_ARM_Page_Unmap(frame));
+      check(seL4_ARM_Page_Map(frame, procs[STORAGE].task.pd, 0x0a010000 + off, seL4_AllRights,
+                              seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+    }
+    info[0] = 0x414d4453;
+    info[1] = 0xe0400000;
+    info[2] = 0x11000 / PAGE;
+  }
+  unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+  fill_frame(frame, (const unsigned char *)info, sizeof info);
+  map_shared(frame, &procs[STORAGE].task, 0x0a00f000, seL4_CanRead);
+}
+#endif
 #ifdef VIOLET_MOTO
 #include "loadmeter.h"
 #endif
@@ -2401,6 +2433,7 @@ static void wire(void) {
   open_runtime();
   camera_frames();
 #if defined(VIOLET_MOTO) && VM_AARCH64
+  storage_dma();
   // The pool's pieces above Camera's frames (0xe0800000-0xff800000), only
   // with the rest of the pool (the open apps' window was free).
   if (procs[PROCMGR].task.pd && moto_pool_cap[MOTO_POOL_PIECES - 1]) {
