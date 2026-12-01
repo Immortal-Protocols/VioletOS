@@ -32,6 +32,14 @@ use alloc::string::String;
 /// the first VioletFS volume moved in from the flat files: never an app's.
 pub const LOCK_FILE: &str = "/data/.lock";
 
+#[derive(Clone, Copy)]
+enum VoiceAction {
+    /// OFF -> "talk", ACTIVE -> "end"
+    ToggleStop,
+    /// OFF -> "talk", ACTIVE -> toggle "mute" / "talk"
+    ToggleMute,
+}
+
 #[derive(Default)]
 struct VoiceUi {
     active: bool,
@@ -473,54 +481,64 @@ impl Runtime {
             // - ACTIVE + tap left ear -> STOP ("end")
             // - ACTIVE + tap right ear -> MUTE / UNMUTE ("mute" / "talk")
             let left = events & EV_VOICE_LEFT != 0;
-            let (seq, verb, was_active, active, muted) = {
-                let s = st();
-                let v = &mut s.voice;
-                let prev = v.active;
-                v.cmd_seq = v.cmd_seq.wrapping_add(1);
-                let verb = if !v.active {
-                    v.active = true;
-                    v.muted = false;
-                    v.started_ns = now;
-                    "talk"
-                } else if left {
-                    v.active = false;
-                    v.muted = true;
-                    v.out_level = 0;
-                    v.in_level = 0;
-                    "end"
-                } else {
-                    v.muted = !v.muted;
-                    if v.muted {
-                        v.in_level = 0;
-                        "mute"
-                    } else {
-                        "talk"
-                    }
-                };
-                s.told[6] = u32::MAX;
-                (v.cmd_seq, verb, prev, v.active, v.muted)
-            };
-            self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("t{seq}:{verb}"));
-            // Optimistically sync agent.ui immediately so Home's big bottom mic button mirrors
-            // every top-ear Start / Mute / Stop tap right away (honest Connecting when waking).
-            let paired = self.ephemeral_settings.get("agent.ui").map_or(true, |cur| !cur.starts_with("0|"));
-            if paired {
-                let ui_state = if !active {
-                    "1|idle|0"
-                } else if muted {
-                    "1|muted|0"
-                } else if !cfg!(any(moto_board, fogona_board)) {
-                    "1|listening|65"
-                } else if !was_active {
-                    "1|connecting|0"
-                } else {
-                    "1|listening|0"
-                };
-                self.ephemeral_settings.insert(String::from("agent.ui"), String::from(ui_state));
-            }
-            crate::log!("trusted ui: voice {}", verb);
+            self.dispatch_voice_action(now, if left { VoiceAction::ToggleStop } else { VoiceAction::ToggleMute }, "trusted ui");
         }
+    }
+
+    /// Start or end the live Agent voice call (used by Power double-press).
+    pub fn toggle_agent_voice_call(&mut self, now: u64) -> &'static str {
+        self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power double")
+    }
+
+    fn dispatch_voice_action(&mut self, now: u64, action: VoiceAction, source: &str) -> &'static str {
+        let (seq, verb, was_active, active, muted) = {
+            let s = st();
+            let v = &mut s.voice;
+            let prev = v.active;
+            v.cmd_seq = v.cmd_seq.wrapping_add(1);
+            let verb = if !v.active {
+                v.active = true;
+                v.muted = false;
+                v.started_ns = now;
+                "talk"
+            } else if matches!(action, VoiceAction::ToggleStop) {
+                v.active = false;
+                v.muted = true;
+                v.out_level = 0;
+                v.in_level = 0;
+                "end"
+            } else {
+                v.muted = !v.muted;
+                if v.muted {
+                    v.in_level = 0;
+                    "mute"
+                } else {
+                    "talk"
+                }
+            };
+            s.told[6] = u32::MAX;
+            (v.cmd_seq, verb, prev, v.active, v.muted)
+        };
+        self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("t{seq}:{verb}"));
+        // Optimistically sync agent.ui immediately so Home's big bottom mic button mirrors
+        // every Start / Mute / Stop trigger right away (honest Connecting when waking).
+        let paired = self.ephemeral_settings.get("agent.ui").map_or(true, |cur| !cur.starts_with("0|"));
+        if paired {
+            let ui_state = if !active {
+                "1|idle|0"
+            } else if muted {
+                "1|muted|0"
+            } else if !cfg!(any(moto_board, fogona_board)) {
+                "1|listening|65"
+            } else if !was_active {
+                "1|connecting|0"
+            } else {
+                "1|listening|0"
+            };
+            self.ephemeral_settings.insert(String::from("agent.ui"), String::from(ui_state));
+        }
+        crate::log!("{}: voice {}", source, verb);
+        verb
     }
 
     fn ui_switch(&mut self, from: Mode, to: Mode) {

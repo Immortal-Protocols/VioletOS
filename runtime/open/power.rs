@@ -42,6 +42,7 @@ impl Runtime {
             match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
                 Some(Press::Short) => self.screen_off(),
+                Some(Press::Double) => self.power_double(now),
                 Some(Press::Long) => self.power_sheet(),
                 None => {}
             }
@@ -79,6 +80,52 @@ impl Runtime {
         trusted_ui::screen_on();
         log!("screen on");
         request(EXECUTE, POWER, 0);
+    }
+
+    /// Double-press of the power key: toggle the live Agent voice call (start or end).
+    fn power_double(&mut self, now: u64) {
+        if self.power.asleep {
+            self.screen_on();
+        }
+        if trusted_ui::locked() {
+            return;
+        }
+        let paired = self
+            .fs
+            .with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer ")))
+            == Some(true);
+        if !paired {
+            log!("power key double-pressed: agent unpaired, opening agent");
+            if let Some(n) = (0..super::MAX_APPS)
+                .find(|&n| self.apps[n].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER))
+            {
+                if self.foreground != Some(n) {
+                    self.set_foreground(Some(n));
+                    if self.focused {
+                        self.refresh(n);
+                        self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
+                    }
+                }
+            } else if let Ok(n) = self.launch(super::appstore::INSTALLER, &[], None) {
+                self.set_foreground(Some(n));
+                if self.focused {
+                    super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xfff6f5f1);
+                }
+            }
+            return;
+        }
+        let agent_running = (0..super::MAX_APPS)
+            .any(|n| self.apps[n].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER));
+        if !agent_running && self.fs.stat(super::appstore::INSTALLER).is_some() {
+            match self.launch(super::appstore::INSTALLER, &[], None) {
+                Ok(_) => log!("power key double-pressed: started agent in background"),
+                Err(e) => {
+                    log!("power key double-pressed: could not start agent: {}", e);
+                    return;
+                }
+            }
+        }
+        self.toggle_agent_voice_call(now);
     }
 
     /// The key was held: Home shows its power sheet (not over the lock screen,
