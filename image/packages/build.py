@@ -351,6 +351,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "fogona_power"] if target == "fogona" and name == "power" else []),
                 *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),
                 *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
+                *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 # The AArch64 handset: Display shows the Open Runtime's surfaces
                 # as a DISP_OVL0 layer instead of copying them (system/compositor/
@@ -501,14 +502,19 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 raise ValueError("application exceeds 64 KiB package slot")
         # The supervisor rejects a package over its image window and boots
         # whatever older copy it has, so stop here instead.
-        from package_format import package_window
+        from package_format import package_window, touch_assets_abi
+        abi = radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch)
+        if target == "moto" and name == "touch":
+            import hashlib
+            image += hashlib.sha256((out / "touch-assets.bin").read_bytes()).digest()
+            abi = touch_assets_abi(arch)
         window = package_window(item["id"])
         if len(image) > window:
             raise SystemExit(f"{name}: {len(image):#x} bytes, over its {window:#x}-byte package window")
         header = struct.pack(
             "<4s5I",
             b"VPK2",
-            radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch),
+            abi,
             item["id"],
             code_size,
             len(image),

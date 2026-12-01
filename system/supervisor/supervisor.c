@@ -357,10 +357,29 @@ static unsigned package_window(unsigned id) {
 // (image/packages/package_format.py ARCH_ABI): none for AArch32, 0x64 for
 // AArch64. Only exact words of this supervisor's own architecture are accepted.
 #define ABI_ARCH (VM_AARCH64 ? 0x64000000u : 0u)
+#ifdef VIOLET_MOTO
+extern const unsigned char touch_assets[], touch_assets_end[];
+extern void package_sha256(const unsigned char *, size_t, unsigned char *);
+enum { TOUCH_ASSET_VA = 0x180000, TOUCH_ASSET_ABI = 6 | ABI_ARCH };
+
+static bool touch_assets_match(const struct package *p) {
+  static bool hashed;
+  static unsigned char digest[32];
+  size_t bytes = (uintptr_t)touch_assets_end - (uintptr_t)touch_assets;
+  if (!bytes || bytes > IPC_BUFFER - TOUCH_ASSET_VA || p->size - p->code < sizeof(digest))
+    return false;
+  if (!hashed) {
+    package_sha256(touch_assets, bytes, digest);
+    hashed = true;
+  }
+  return !memcmp(digest, p->bytes + p->size - sizeof(digest), sizeof(digest));
+}
+#endif
 static bool valid_package(const struct package *p, unsigned limit) {
   if (limit < sizeof(*p) + SIGNATURE) return false;
   bool abi_ok=p->abi==((p->id==RUNTIME ? 2u : 1u) | ABI_ARCH);
 #ifdef VIOLET_MOTO
+  if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI) abi_ok = true;
   // The handset's Radio: ABI 3 has 128 KiB of private RAM, ABI 4 has 192 KiB.
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
 #endif
@@ -378,6 +397,10 @@ static bool valid_package(const struct package *p, unsigned limit) {
       p->size > limit - sizeof(*p) - SIGNATURE ||
       p->size > package_window(p->id))
     return false;
+#ifdef VIOLET_MOTO
+  if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI && !touch_assets_match(p))
+    return false;
+#endif
   if (p->id >= 11 && p->id < COUNT) {
     if (p->size > 65512 || p->size < p->code + 20 ||
         memcmp(p->bytes + p->size - 20, "APP1", 4))
@@ -558,6 +581,19 @@ static void prepare_process(unsigned id) {
     private_page(p, BASE + off, pkg->bytes + off, n > PAGE ? PAGE : n,
                  off < pkg->code);
   }
+#ifdef VIOLET_MOTO
+  if (id == TOUCH && pkg->abi == TOUCH_ASSET_ABI) {
+    unsigned bytes = (uintptr_t)touch_assets_end - (uintptr_t)touch_assets;
+    for (unsigned off = 0; off < bytes; off += PAGE) {
+      seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);
+      unsigned n = bytes - off;
+      fill_frame(frame, touch_assets + off, n < PAGE ? n : PAGE);
+      ensure_table(t, TOUCH_ASSET_VA + off);
+      check(seL4_ARM_Page_Map(frame, t->pd, TOUCH_ASSET_VA + off, seL4_CapRights_new(0,0,1,0),
+                              seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));
+    }
+  }
+#endif
   if (id == RUNTIME) {
     check(pkg->size > 0x38000);
     for (unsigned i = 3; i <= 8; i++)

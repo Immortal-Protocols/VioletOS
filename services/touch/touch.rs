@@ -3,15 +3,24 @@ use core::fmt::{self, Write};
 
 include!(env!("VIOLET_FIRMWARE_RS"));
 
-/// Firmware for the panel the loader found. The loader writes "PAN" plus the index of
-/// the panel in its list to 0x43fffff0, which the supervisor maps read-only at 0x09f00000.
-/// Index 1 is mipi_mot_vid_djn_nt36525b_hdp_652; anything else keeps the default.
-fn firmware() -> (&'static [u8], &'static [(usize, usize, usize, u32)]) {
-    if let Some(alt) = ALT {
-        if unsafe { (0x09ff_fff0 as *const u32).read_volatile() } == 0x5041_4e01 {
-            return alt;
-        }
-    }
+type Part = (usize, usize, usize, u32);
+
+#[cfg(moto_touch_assets)]
+fn firmware() -> (&'static [u8], &'static [Part]) {
+    // The supervisor maps exactly the asset bytes authenticated by this VPK
+    // read-only above the package window on each process start.
+    let base = 0x180000usize;
+    let alternate = unsafe { (0x09ff_fff0 as *const u32).read_volatile() } == 0x5041_4e01;
+    let (addr, size, parts) = if alternate {
+        (base + PRIMARY_BYTES, ALT_BYTES, ALT_PARTS)
+    } else {
+        (base, PRIMARY_BYTES, PARTS)
+    };
+    (unsafe { core::slice::from_raw_parts(addr as *const u8, size) }, parts)
+}
+
+#[cfg(not(moto_touch_assets))]
+fn firmware() -> (&'static [u8], &'static [Part]) {
     (&touch_firmware, PARTS)
 }
 
