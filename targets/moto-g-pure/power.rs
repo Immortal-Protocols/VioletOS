@@ -143,8 +143,9 @@ const EFUSE: usize = 0x09003000;
 const SPM: usize = 0x09004000;
 /// The loader's last page (0x43fff000; the supervisor's HANDOFF_VA).
 const HANDOFF: usize = 0x09fff000;
-/// Power's status page; the supervisor's load meters write at 0xf00 (core 0)
-/// and 0xf20 (core 1, with more than one core) in it.
+/// Power's status page; the supervisor's load meters write at 0xf00 (core 0),
+/// 0xf20 (core 1, with more than one core), 0xf40 and 0xf60 (cores 2 and 3,
+/// with four or more) in it.
 const STATUS_PAGE: usize = 0x09201000;
 fn mmio(base: usize, offset: usize) -> u32 {
     unsafe { ((base + offset) as *const u32).read_volatile() }
@@ -297,9 +298,10 @@ pub struct Hardware {
     /// 0, or why there is no scaling (NO_DEVINFO, REFUSED + reason, ...).
     pub why: u32,
     pub level: u32,
-    /// The load meters' counts at the last look (sensors.rs `Meter`): core 0's
-    /// and core 1's (the app in front's; none with one core).
-    meter: [sensors::Meter; 2],
+    /// The load meters' counts at the last look (sensors.rs `Meter`): core 0's,
+    /// core 1's (the app in front's; none with one core), cores 2 and 3's
+    /// (Storage and Radio; none with fewer than four).
+    meter: [sensors::Meter; sensors::METERS],
     pub last_temp_sample: u32,
     /// Milliseconds spent at each point, frequency changes made, and when
     /// the current point was entered (`power hw 8`, `9`).
@@ -322,7 +324,7 @@ impl Hardware {
     /// Read what the bootloader left, and if it all checks out, take the
     /// clocks and supply to the slowest point; the governor goes from there.
     pub fn start() -> Self {
-        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: [sensors::Meter::new(), sensors::Meter::new()], last_temp_sample: 0, residency: [0; 16], changes: 0, entered: 0 };
+        let mut hw = Hardware { dvfs: None, why: 0, level: 0, meter: core::array::from_fn(|_| sensors::Meter::new()), last_temp_sample: 0, residency: [0; 16], changes: 0, entered: 0 };
         // The 32-bit image does not scale: its catalog has no room for the
         // tables (and it has not been run with them).
         if cfg!(target_arch = "arm") {
@@ -377,16 +379,17 @@ impl Hardware {
 
     /// CPU load from the supervisor's meters (system/supervisor/loadmeter.h),
     /// each read under its sequence number; the arithmetic is sensors.rs
-    /// `Meter`. The governor follows the busier of core 0 (the services and
-    /// the Open Runtime) and core 1 (the app in front).
+    /// `Meter`. The governor follows the busiest of core 0 (the services and
+    /// the Open Runtime), core 1 (the app in front) and cores 2 and 3
+    /// (Storage, Radio and the background apps there).
     fn meter_load(&mut self) -> Option<u32> {
         let now = crate::process::now_ms();
-        let mut load = [None; 2];
+        let mut load = [None; sensors::METERS];
         for (i, meter) in self.meter.iter_mut().enumerate() {
             let count = sensors::meter_snapshot(|| sensors::meter_read(i, |w| unsafe { (STATUS_PAGE as *const u32).add(w).read_volatile() }));
             load[i] = meter.load(now, count);
         }
-        sensors::busier(load[0], load[1])
+        sensors::busiest(&load)
     }
 }
 
@@ -646,7 +649,7 @@ pub fn hw_page(board: &mut Hardware, page: u32) -> Message {
             let (index, vproc, vsram, b) = board.dvfs.as_ref().map_or((0, 0, 0, Default::default()), |c| (c.index as u32, c.vproc_uv, c.vsram_uv, c.boot));
             let b: cpufreq::Boot = b;
             [board.level, board.why, index, vproc, vsram, b.l_khz, b.cci_khz, b.ll_khz, b.vproc_uv, measure_khz(4),
-             sensors::busier(board.meter[0].last(), board.meter[1].last()).unwrap_or(u32::MAX), board.last_temp_sample]
+             sensors::busiest(&board.meter.each_ref().map(|m| m.last())).unwrap_or(u32::MAX), board.last_temp_sample]
         }
         #[cfg(target_arch = "aarch64")]
         8 | 9 => {

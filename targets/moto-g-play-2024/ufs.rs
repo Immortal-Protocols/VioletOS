@@ -1,5 +1,8 @@
 //! One synchronous UFSHCI 3.0 transfer slot. Firmware leaves the link active.
-//! Only Storage maps the controller and these two uncached DMA pages.
+//! Only Storage maps the controller and its uncached DMA pages: the
+//! descriptors, one 4 KiB block for single sectors (kept as a one-block
+//! cache), and 64 KiB for runs of whole blocks (`read_blocks`,
+//! `write_blocks`: one READ(10)/WRITE(10) of up to RUN_BLOCKS blocks).
 use crate::journal::Sector;
 use core::ptr::{read_volatile, write_volatile};
 
@@ -17,6 +20,13 @@ const UCD: usize = DMA + 1024;
 const RESPONSE: usize = UCD + 512;
 const PRDT: usize = UCD + 1024;
 const BUF: usize = DMA + BLOCK;
+/// The run buffer: 64 KiB at RUN_PA (fogona_supervisor.h), uncached.
+#[cfg(not(fogona_backup))]
+const RUN: usize = 0x0a010000;
+#[cfg(fogona_backup)]
+const RUN: usize = RUN_PA as usize;
+const RUN_PA: u32 = 0xc5100000;
+pub const RUN_BLOCKS: usize = 16;
 
 fn read(address: usize) -> u32 {
     unsafe { read_volatile(address as *const u32) }
@@ -115,7 +125,12 @@ impl Host {
     }
 
     fn command(&mut self, cdb: &[u8; 16], bytes: usize, to_device: bool) -> Result<(), ()> {
-        if !self.usable || bytes > BLOCK || read(HCI + 0x58) != 0 {
+        self.command_at(cdb, bytes, to_device, DMA_PA + BLOCK as u32, BLOCK)
+    }
+
+    /// `cdb` with `bytes` of data at `buf_pa` (at most `limit`), one PRDT entry.
+    fn command_at(&mut self, cdb: &[u8; 16], bytes: usize, to_device: bool, buf_pa: u32, limit: usize) -> Result<(), ()> {
+        if !self.usable || bytes > limit || read(HCI + 0x58) != 0 {
             return Err(());
         }
         let direction = if bytes == 0 {
@@ -149,7 +164,7 @@ impl Host {
         }
         write(UCD + 12, (bytes as u32).to_be());
         if bytes != 0 {
-            write(PRDT, DMA_PA + BLOCK as u32);
+            write(PRDT, buf_pa);
             write(PRDT + 4, 0);
             write(PRDT + 8, 0);
             write(PRDT + 12, bytes as u32 - 1);
@@ -220,9 +235,65 @@ impl Host {
         self.transfer(lba, true)
     }
 
+    /// `out.len() / 4096` blocks (1..=RUN_BLOCKS) from block `lba`, in one command.
+    pub fn read_blocks(&mut self, lba: u32, out: &mut [u8]) -> Result<(), ()> {
+        let n = self.run_check(lba, out.len())?;
+        self.run_command(lba, n, false)?;
+        copy_from_device(RUN, out);
+        Ok(())
+    }
+
+    /// `data.len() / 4096` whole blocks (1..=RUN_BLOCKS) to block `lba`, in
+    /// one command: no block is read first.
+    pub fn write_blocks(&mut self, lba: u32, data: &[u8]) -> Result<(), ()> {
+        let n = self.run_check(lba, data.len())?;
+        if let Some(c) = self.cached {
+            if c >= lba && c < lba + n {
+                self.cached = None;
+            }
+        }
+        copy_to_device(data, RUN);
+        self.run_command(lba, n, true)
+    }
+
+    fn run_check(&self, lba: u32, bytes: usize) -> Result<u32, ()> {
+        let n = bytes / BLOCK;
+        if !self.usable || bytes % BLOCK != 0 || n == 0 || n > RUN_BLOCKS
+            || lba.checked_add(n as u32).map_or(true, |end| end > self.capacity)
+        {
+            return Err(());
+        }
+        Ok(n as u32)
+    }
+
+    fn run_command(&mut self, lba: u32, n: u32, write_blocks: bool) -> Result<(), ()> {
+        let mut cdb = [0; 16];
+        cdb[0] = if write_blocks { 0x2a } else { 0x28 };
+        cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+        cdb[7..9].copy_from_slice(&(n as u16).to_be_bytes());
+        self.command_at(&cdb, n as usize * BLOCK, write_blocks, RUN_PA, RUN_BLOCKS * BLOCK)
+    }
+
     pub fn flush(&mut self) -> Result<(), ()> {
         let mut cdb = [0; 16];
         cdb[0] = 0x35; // SYNCHRONIZE CACHE(10)
         self.command(&cdb, 0, false)
     }
+}
+
+/// Copies to and from the uncached run buffer in aligned 8-byte accesses
+/// (device memory: no unaligned access, no gathering by memcpy).
+fn copy_from_device(from: usize, out: &mut [u8]) {
+    for (k, chunk) in out.chunks_exact_mut(8).enumerate() {
+        let v = unsafe { read_volatile((from + 8 * k) as *const u64) };
+        chunk.copy_from_slice(&v.to_le_bytes());
+    }
+    barrier();
+}
+fn copy_to_device(data: &[u8], to: usize) {
+    for (k, chunk) in data.chunks_exact(8).enumerate() {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+        unsafe { write_volatile((to + 8 * k) as *mut u64, v) };
+    }
+    barrier();
 }

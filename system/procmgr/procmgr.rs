@@ -692,6 +692,14 @@ const AT_SECURE: u32 = 23;
 const AT_RANDOM: u32 = 25;
 const AT_HWCAP2: u32 = 26;
 const AT_EXECFN: u32 = 31;
+pub const AT_SYSINFO_EHDR: u32 = 33;
+
+/// AT_SYSINFO_EHDR of an app with `layout`: an AArch64 app (`wide`) has the
+/// vDSO in its trampoline window (runtime/arch/vdso64.rs, written by
+/// server.rs `gate64`); an AArch32 app has none and no entry.
+pub fn vdso_ehdr(layout: &Layout, wide: bool) -> Option<Va> {
+    wide.then(|| layout.stubs + super::vdso64::OFFSET)
+}
 /// half, thumb, fast mult, VFP, EDSP, NEON, VFPv3, TLS, VFPv4, IDIVA, IDIVT, VFPD32;
 /// on AArch64 (vma::WIDE) FP and ASIMD, all an ARMv8.0 core is sure to have.
 const HWCAP: u32 = if vma::WIDE { 1 | 2 } else { 2 | 4 | 16 | 64 | 128 | 4096 | 8192 | 32768 | 65536 | 131072 | 262144 | 524288 };
@@ -866,7 +874,7 @@ pub fn load_finish(space: &mut Space, k: &mut Kernel, pool: &mut Pool, l: Loadin
         env_ptrs.push(push_bytes(space, &s)?);
     }
     let execfn = arg_ptrs.first().copied().unwrap_or(0);
-    let aux: [(u32, Va); 19] = [
+    let aux: [(u32, Va); 18] = [
         (AT_PHDR, phdr_va),
         (AT_PHENT, phentsize.into()),
         (AT_PHNUM, phnum.into()),
@@ -885,7 +893,6 @@ pub fn load_finish(space: &mut Space, k: &mut Kernel, pool: &mut Pool, l: Loadin
         (AT_SECURE, 0),
         (AT_RANDOM, rand),
         (AT_EXECFN, execfn),
-        (AT_NULL, 0),
     ];
     let mut words: Vec<Va> = Vec::new();
     words.push(argv.len() as Va);
@@ -893,7 +900,8 @@ pub fn load_finish(space: &mut Space, k: &mut Kernel, pool: &mut Pool, l: Loadin
     words.push(0);
     words.extend(&env_ptrs);
     words.push(0);
-    for (key, value) in aux {
+    let vdso = vdso_ehdr(&layout, vma::WIDE).map(|at| (AT_SYSINFO_EHDR, at));
+    for (key, value) in aux.into_iter().chain(vdso).chain([(AT_NULL, 0)]) {
         words.push(key.into());
         words.push(value);
     }

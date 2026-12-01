@@ -262,7 +262,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                           "-I", wlan, "-c", wlan / source, "-o", obj])
             radio_objects.append(obj)
         radio_objects.extend(supplicant_objects(REPO, out, common))
-        radio_objects.extend(ip_objects(REPO, out, common))
+        # Wide socket rings (runtime/open/net.rs `wide_sockets`, fogona_supervisor.h).
+        radio_objects.extend(ip_objects(REPO, out, [*common, "-DVIOLET_WIDE_SOCKETS"]))
         sys.path.insert(0, str(REPO / "services/radio"))
         from build_tls import build as radio_tls
         radio_objects.extend(radio_tls(REPO, out, common))
@@ -342,10 +343,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if not (skip_initfs and initfs_path.exists()):
         saved_skip = os.environ.get("VIOLET_OPEN_SKIP")
         if saved_skip is None:
-            os.environ["VIOLET_OPEN_SKIP"] = "ladybird,python"
+            os.environ["VIOLET_OPEN_SKIP"] = "ladybird"
         try:
             from build_initfs import main as build_initfs
-            build_initfs(initfs_path, arch=ARCH)
+            build_initfs(initfs_path, arch=ARCH, bundle_python=True, compress=True)
         finally:
             if saved_skip is None:
                 os.environ.pop("VIOLET_OPEN_SKIP", None)
@@ -411,7 +412,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             raise ValueError("--speaker-acdb requires the audio DSP trial")
         graph = module("fogona_speaker_graph", HERE / "speaker_graph.py")
         speaker_blob = out / "speaker-parameters.bin"
-        speaker_blob.write_bytes(graph.speaker_parameters(speaker_acdb.read_bytes(), daily_audio, audio_bench))
+        speaker_blob.write_bytes(graph.speaker_parameters(speaker_acdb.read_bytes(), daily_audio))
         audio_inc += ('.balign 4\n.global speaker_parameters,speaker_parameters_end\n'
                       f'speaker_parameters: .incbin "{speaker_blob}"\nspeaker_parameters_end:\n')
     if speaker_profile is not None:

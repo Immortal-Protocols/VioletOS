@@ -125,7 +125,35 @@ pub fn put_regs(c: &mut Context, r: &signal64::Regs) {
 /// trampoline page, which the app has read-execute and cannot change.
 /// The process manager writes it (system/procmgr/server.rs `gate64`).
 pub fn install_gate(space: &mut Space, k: &mut Kernel, pool: &mut Pool) -> bool {
-    super::memory::install_gate(space, k, pool)
+    let (hz, wall) = clock_data();
+    super::memory::install_gate(space, k, pool, hz, wall)
+}
+
+/// The vDSO's clock data (../arch/vdso64.rs): the counter frequency and the
+/// wall-clock base, as the runtime's own clock_gettime uses them (sys.rs
+/// `now_ns`, timesync.rs `wall_ns`).
+pub fn clock_data() -> (u64, u64) {
+    (sys::counter_hz(), super::timesync::base_ns())
+}
+
+// The wall-clock base every app's vDSO data has (the runtime is single-threaded).
+static mut PUBLISHED: Option<u64> = None;
+
+impl Runtime {
+    /// After the network time may have moved the wall clock (timesync.rs
+    /// `tick`): every app's vDSO gets the new base. A start or execve writes
+    /// the current one itself (`install_gate`) and fork copies its parent's.
+    pub fn publish_clock(&mut self) {
+        let (hz, wall) = clock_data();
+        let published = unsafe { &mut *core::ptr::addr_of_mut!(PUBLISHED) };
+        if *published == Some(wall) {
+            return;
+        }
+        for app in self.apps.iter().flatten() {
+            app.space.clock64(hz, wall);
+        }
+        *published = Some(wall);
+    }
 }
 
 /// A 64-bit siginfo for `info` (the union at 16, not AArch32's 12).

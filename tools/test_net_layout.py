@@ -6,6 +6,11 @@ emulator's relay (tools/net_relay.py) and the supervisor's mappings
 (system/supervisor/supervisor.c, for QEMU and for the handset). A build with
 one of them out of step would corrupt rings or fault at run time; this reads
 the constants out of each source and fails instead. Milliseconds, no build.
+
+Two layouts: the narrow one (16 KiB receive rings) everywhere but the
+AArch64 handsets (Moto G Pure and G Play), and their wide one (64 KiB: `wide_sockets` in net.rs,
+VIOLET_WIDE_SOCKETS in sockets.c and lwipopts.h, NET_EXTENT in the
+supervisor). Each is checked against the copies that use it.
 """
 from pathlib import Path
 import re
@@ -16,8 +21,21 @@ sys.path.insert(0, str(ROOT / "tools"))
 import net_relay
 
 
-def rust(path, *names):
-    text = (ROOT / path).read_text()
+def rust_variant(text, wide):
+    """The Rust source as built with (wide) or without `--cfg wide_sockets`."""
+    drop = r"#\[cfg\(not\(wide_sockets\)\)\]" if wide else r"#\[cfg\(wide_sockets\)\]"
+    return re.sub(rf"[ \t]*{drop}\n[^\n]*\n", "", text)
+
+
+def c_variant(text, wide):
+    """The C source as compiled with (wide) or without VIOLET_WIDE_SOCKETS."""
+    def pick(m):
+        return m.group(1) if wide else (m.group(2) or "")
+    return re.sub(r"#ifdef VIOLET_WIDE_SOCKETS\n(.*?)(?:#else\n(.*?))?#endif\n", pick, text, flags=re.S)
+
+
+def rust(path, *names, wide=False):
+    text = rust_variant((ROOT / path).read_text(), wide)
     found = {}
     for name in names:
         m = re.search(rf"\bconst {name}: \w+ = (0x[0-9a-fA-F_]+|\d[\d_]*);", text)
@@ -26,8 +44,8 @@ def rust(path, *names):
     return found
 
 
-def c_enums(path):
-    text = (ROOT / path).read_text()
+def c_enums(path, wide=False):
+    text = c_variant((ROOT / path).read_text(), wide)
     found = {}
     for body in re.findall(r"enum\s*\{([^}]*)\}", text):
         for item in body.split(","):
@@ -37,8 +55,8 @@ def c_enums(path):
     return found
 
 
-def defines(path):
-    text = (ROOT / path).read_text()
+def defines(path, wide=False):
+    text = c_variant((ROOT / path).read_text(), wide)
     return {m.group(1): m.group(2) for m in re.finditer(r"^#define (\w+) (.+)$", text, re.M)}
 
 
@@ -94,18 +112,22 @@ def main():
     assert physical + max(mapped) + 4096 <= 0x49300000, "the socket pages run into the report page"
     assert hci in mapped and hci + 0x1000 in mapped and hci + 0x2000 not in mapped
 
-    loop = re.search(r"for \(unsigned off = 0; off < (0x[0-9a-f]+);\) \{\n\s*if \(off == (0x[0-9a-f]+)\) off = (0x[0-9a-f]+);(.*?)\n  \}", supervisor, re.S)
+    loop = re.search(r"for \(unsigned off = 0; off < NET_EXTENT;\) \{\n\s*if \(off == (0x[0-9a-f]+)\) off = (0x[0-9a-f]+);(.*?)\n  \}", supervisor, re.S)
     assert loop, "the handset's socket mapping loop was not found"
-    limit, skip_from, skip_to = (int(loop.group(i), 16) for i in (1, 2, 3))
-    assert f"0x{0x0B000000:08x} + off" in loop.group(4) and f"0x{net['BASE']:08x} + off" in loop.group(4)
+    extents = re.search(r"#if \(defined\(VIOLET_MOTO\) && VM_AARCH64\) \|\| defined\(VIOLET_FOGONA\)\n#define NET_EXTENT (0x[0-9a-f]+)u\n#else\n#define NET_EXTENT (0x[0-9a-f]+)u\n#endif", supervisor)
+    assert extents, "the supervisor's NET_EXTENT was not found"
+    wide_limit, limit = int(extents.group(1), 16), int(extents.group(2), 16)
+    skip_from, skip_to = (int(loop.group(i), 16) for i in (1, 2))
+    body = loop.group(3)
+    assert f"0x{0x0B000000:08x} + off" in body and f"0x{net['BASE']:08x} + off" in body
     assert (skip_from, skip_to) == hole and limit % 0x10000 == 0 and limit >= end
     assert "SOCKETS: *mut u8 = 0x0b00_0000" in (ROOT / "targets/moto-g-pure/radio.rs").read_text()
     # The supervisor says how much it mapped (page 0, word 5) and Radio serves
     # the slots that fit: all of them here, 7 in the 49 pages older ones mapped.
-    said = re.search(r"static const unsigned net_mapped\[6\] = \{0, 0, 0, 0, 0, (0x[0-9a-f]+)\};", supervisor)
-    assert said and int(said.group(1), 16) == limit, "the supervisor does not say what it mapped"
-    assert "if (!off) fill_frame(frame, (const unsigned char *)net_mapped, sizeof net_mapped);" in loop.group(4)
-    assert "off >= 0x10000 && !(off & 0xffff)" in loop.group(4), "the control page must be a 4 KiB frame to be filled"
+    said = re.findall(r"static const unsigned net_mapped\[6\] = \{0, 0, 0, 0, 0, (\w+)\};", supervisor)
+    assert said == ["NET_EXTENT", "NET_EXTENT"], "the supervisor does not say what it mapped"
+    assert "if (!off) fill_frame(frame, (const unsigned char *)net_mapped, sizeof net_mapped);" in body
+    assert "off >= 0x10000 && !(off & 0xffff)" in body, "the control page must be a 4 KiB frame to be filled"
 
     def fitting(extent):
         offsets = [net["RINGS_A"] + i * stride if i < net["FIRST"] else net["RINGS_B"] + (i - net["FIRST"]) * stride for i in range(count)]
@@ -133,7 +155,10 @@ def main():
     loop = rust("runtime/open/loopback.rs", "MAX_BACKLOG")
     assert radio["LISTEN_BACKLOG"] == net_relay.LISTEN_BACKLOG <= loop["MAX_BACKLOG"] and radio["LISTEN_BACKLOG"] <= radio["PARKED"]
     assert 1 <= int(lwip["MEMP_NUM_TCP_PCB_LISTEN"]) <= count
-    assert lwip["TCP_WND"] == "(4*TCP_MSS)" and 4 * int(lwip["TCP_MSS"]) <= net["RX"]
+    # The window is the whole receive ring: received bytes go straight into it.
+    assert int(lwip["TCP_WND"]) == net["RX"] and 4 * int(lwip["TCP_MSS"]) <= int(lwip["TCP_WND"]) <= 0xffff
+    assert lwip["TCP_SND_BUF"] == "(8*TCP_MSS)" and 8 * int(lwip["TCP_MSS"]) <= int(lwip["MEM_SIZE"]) // 2
+    assert 2 * 8 <= int(lwip["TCP_SND_QUEUELEN"]) <= int(lwip["MEMP_NUM_TCP_SEG"])
     # lwIP's own local ports and the Open Runtime's port 0 picks never meet.
     eph = rust("runtime/open/loopback.rs", "EPHEMERAL")["EPHEMERAL"]
     for proto in ("TCP", "UDP"):
@@ -151,7 +176,70 @@ def main():
     assert "ASKS = APP_ASKS + ASKS_EACH" in sockets_c
     assert radio["APP_ASKS"] >= apps * radio["ASKS_EACH"]
     assert int(lwip["DNS_TABLE_SIZE"]) >= radio["APP_ASKS"] + radio["ASKS_EACH"] + 4
-    print(f"socket layout: {count} slots, {end:#x} bytes, consistent in net.rs, sockets.c, net_relay.py and supervisor.c")
+    wide_end = check_wide(count, hole, wide_limit, stride_narrow=stride)
+    print(f"socket layout: {count} slots, {end:#x} bytes ({wide_end:#x} with the AArch64 handsets' wide rings), "
+          "consistent in net.rs, sockets.c, net_relay.py and supervisor.c")
+
+
+def check_wide(count, hole, limit, stride_narrow):
+    """The AArch64 handsets' layout: 64 KiB receive rings, the same headers."""
+    names = ("BASE", "TX", "RX", "MAGIC", "HEADERS", "HEADER", "NAME", "RINGS_A", "FIRST", "RINGS_B")
+    net = rust("runtime/open/net.rs", *names, wide=True)
+    narrow = rust("runtime/open/net.rs", *names)
+    radio = c_enums("targets/moto-g-pure/ip/sockets.c", wide=True)
+    for key in names[1:]:
+        assert net[key] == radio[key], f"wide {key}: net.rs {net[key]:#x}, sockets.c {radio[key]:#x}"
+    for key in ("BASE", "TX", "MAGIC", "HEADERS", "HEADER", "NAME", "RINGS_A", "RINGS_B"):
+        assert net[key] == narrow[key], f"wide {key} differs from the narrow layout's"
+    assert net["RX"] == 65536 and net["RX"] & (net["RX"] - 1) == 0
+    stride = net["TX"] + net["RX"]
+    assert stride > stride_narrow
+    assert net["RINGS_A"] + net["FIRST"] * stride <= hole[0] < net["RINGS_A"] + (net["FIRST"] + 1) * stride
+    assert net["RINGS_B"] >= hole[1]
+    end = net["RINGS_B"] + (count - net["FIRST"]) * stride
+    assert end == limit, f"the supervisor maps {limit:#x} bytes, the wide layout needs {end:#x}"
+    assert end <= radio["MAX_EXTENT"]
+    host = re.search(r"#\[cfg\(wide_sockets\)\]\n\s*pub const BYTES: usize = (0x[0-9a-f]+);", (ROOT / "runtime/open/net.rs").read_text())
+    assert host and int(host.group(1), 16) == end, "net.rs's host buffer is not the wide region"
+    # Radio's and the bridge's next mappings are clear of it.
+    assert 0x0B000000 + end <= 0x0B000000 + 0x300000 and net["BASE"] + end <= 0x09700000
+    lwip = defines("targets/moto-g-pure/ip/lwipopts.h", wide=True)
+    assert int(lwip["TCP_WND"]) == min(net["RX"], 0xffff), "the wide window is not the ring"
+    assert lwip["LWIP_DISABLE_TCP_SANITY_CHECKS"] == "1" and 0 < int(lwip["TCP_OOSEQ_MAX_PBUFS"]) < int(lwip["PBUF_POOL_SIZE"])
+    build = (ROOT / "image/packages/build.py").read_text()
+    assert '"--cfg", "wide_sockets"] if target in ("moto", "fogona") and name == "net" and arch == "aarch64"' in build
+    assert '"-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64"' in build
+    assert '[*common, "-DVIOLET_WIDE_SOCKETS"]' in (ROOT / "targets/moto-g-play-2024/build.py").read_text()
+    check_fogona(net, stride, count, hole, end)
+    return end
+
+
+def check_fogona(net, stride, count, hole, end):
+    """The Moto G Play maps the wide region from fixed rows of clean DRAM
+    (fogona_supervisor.h fg_ram_devices), which its loader zeroes."""
+    header = (ROOT / "targets/moto-g-play-2024/fogona_supervisor.h").read_text()
+    base = int(re.search(r"FG_PA_NET\s*=\s*(0x[0-9a-f]+)u", header).group(1), 16)
+    rows = [(int(pa, 16), int(va, 16), 1 << int(bits or 12)) for pa, va, bits in
+            re.findall(r"\{OPEN_RT, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, 0(?:, (\d+))?\}", header)]
+    rows = [r for r in rows if base <= r[0] < base + 0x400000]
+    assert rows == sorted(rows) and rows[0][0] == base, "socket rows must come first, lowest address first"
+    table = header.index("static struct device_page fg_ram_devices[] = {")
+    first_row = header.index("{", table + len("static struct device_page fg_ram_devices[] = {"))
+    assert header[first_row:].startswith("{OPEN_RT, 0x%08xu" % base), "the socket rows open the table (ascending addresses)"
+    mapped = set()
+    for pa, va, size in rows:
+        assert pa - base == va - net["BASE"] and pa % size == 0 and va % size == 0, f"{pa:#x} at {va:#x}"
+        pages = set(range(pa - base, pa - base + size, 4096))
+        assert not pages & mapped
+        mapped |= pages
+    used = set(range(0, net["RINGS_A"] + net["FIRST"] * stride, 4096)) | set(range(net["RINGS_B"], end, 4096))
+    assert used <= mapped, f"fogona: socket pages not mapped from {min(used - mapped):#x}"
+    assert max(mapped) + 4096 == end and hole[0] in mapped and hole[0] + 0x1000 in mapped and hole[0] + 0x2000 not in mapped
+    assert base + end <= 0xc5000000, "the sockets run into the scratch region"
+    loader = (ROOT / "targets/moto-g-play-2024/loader/loader.c").read_text()
+    assert f"#define NET_PA       {base:#x}ul" in loader and f"#define NET_SIZE     {end:#010x}ul" in loader
+    assert "fast_zero(NET_PA, NET_SIZE);" in loader and "inv_range(NET_PA, NET_PA + NET_SIZE);" in loader
+    assert "((volatile unsigned *)0x0c0f0000u)[5] = NET_EXTENT;" in header
 
 
 if __name__ == "__main__":

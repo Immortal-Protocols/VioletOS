@@ -95,7 +95,9 @@ pub const FORK: u32 = 20;
 pub const JOIN: u32 = 21;
 /// Loading a program, in steps (`value`): see LOAD_*.
 pub const LOAD: u32 = 22;
-/// The AArch64 signal gate written into the trampoline page.
+/// The AArch64 signal gate written into the trampoline page, with the vDSO
+/// and its clock data (runtime/arch/vdso64.rs): words [counter frequency,
+/// wall-clock base in ns].
 pub const GATE64: u32 = 23;
 /// A page for words[0] inside a region (procmgr.rs `resolve`).
 pub const RESOLVE: u32 = 24;
@@ -112,6 +114,10 @@ pub const REGIONS: u32 = 27;
 pub const ADD_CODE: u32 = 28;
 /// Write immutable `.so` code bytes into a `PROT_READ | PROT_EXEC` region.
 pub const POKE_CODE: u32 = 29;
+/// New clock data for slot `key`'s vDSO (the wall clock was set): words
+/// [counter frequency, wall-clock base in ns], written under its sequence
+/// word (vdso64.rs `publish`) while the app may be reading it.
+pub const CLOCK64: u32 = 40;
 
 /// LOAD steps. HEAD: the first bytes of image `arg` (0 the program, 1 its
 /// loader) in the window, words [the file's length, the bytes sent].

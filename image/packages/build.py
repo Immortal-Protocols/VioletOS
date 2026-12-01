@@ -213,6 +213,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         manifest = [item for item in manifest if item["name"] not in ("net", "bluetooth", "files")]
     if selected is not None:
         manifest = [item for item in manifest if item["name"] in selected]
+    # Components a measurement image leaves out to make room in QEMU's 1 MiB
+    # catalog (tools/loop_bench.py: Camera, which QEMU has no camera for).
+    left_out = {n for n in os.environ.get("VIOLET_CATALOG_SKIP", "").split(",") if n}
+    manifest = [item for item in manifest if item["name"] not in left_out]
     names = [item["name"] for item in manifest]
     external = os.environ.get("VIOLET_APP_DIR") if selected is None else None
     if external:
@@ -318,11 +322,16 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "--crate-type=staticlib",
                 "--target=" + violet_arch.rust_target(),
                 "-Cpanic=abort",
-                # The Open Runtime has a 0x80000-byte window. On the 64-bit Moto,
-                # size-optimize Storage, Display, Power and Audio too so the
-                # catalog fits its 0x170000-byte boot window.
+                # The Open Runtime has a 0x80000-byte window. On the 64-bit Moto
+                # every package is size-optimized so the catalog fits its
+                # 0x170000-byte boot window.
+                # The Open Runtime serves every app's calls on one thread: on the
+                # 64-bit images (QEMU's catalog has the handset's room, and the
+                # handset's panel firmware is outside its catalog) it is built
+                # for speed (opt-level=s; tools/loop_bench.py measures it).
+                "-Copt-level=s" if name == "open" and arch == "aarch64" and target in ("qemu", "moto") else
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
-                or (arch == "aarch64" and target == "moto" and name in ("storage", "display", "power", "audio")) else "-Copt-level=s",
+                or (arch == "aarch64" and target == "moto") else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
@@ -339,6 +348,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # The Open Runtime's CSpace is its own small one (pages.rs
                 # RUNTIME_CNODE_BITS); the process manager's holds the pool.
                 *(["--cfg", "open_runtime"] if name == "open" else []),
+                # The serve loop's meter (runtime/open/meter.rs): tools/loop_bench.py's images only.
+                *(["--cfg", "loop_meter"] if name == "open" and os.environ.get("VIOLET_LOOP_METER") == "1" else []),
                 # On AArch32 the Open Runtime, the process manager, the
                 # Sentinel and Runtime are Thumb-2 (a quarter smaller): the
                 # 32-bit handset's catalog has to hold the process manager
@@ -351,8 +362,12 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "fogona_power"] if target == "fogona" and name == "power" else []),
                 *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),
                 *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
+                *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage") else []),
+                # The AArch64 handsets' wider socket rings (runtime/open/net.rs,
+                # Radio's VIOLET_WIDE_SOCKETS, the supervisor's mapping).
+                *(["--cfg", "wide_sockets"] if target in ("moto", "fogona") and name == "net" and arch == "aarch64" else []),
                 # The AArch64 handset: Display shows the Open Runtime's surfaces
                 # as a DISP_OVL0 layer instead of copying them (system/compositor/
                 # planes.rs), with the supervisor confining the display engine's
@@ -395,6 +410,13 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # (targets/moto-g-pure/emmc.rs mark_running_slot): only misc's
                 # bootloader_control record, after the supervisor's health signal.
                 *(["--cfg", "slot_mark"] if target == "moto" and name == "storage" and arch == "aarch64" else []),
+                # Its eMMC runs go by the controller's DMA through the window the
+                # supervisor maps (targets/moto-g-pure/emmc.rs `dma`).
+                *(["--cfg", "emmc_dma"] if target == "moto" and name == "storage" and arch == "aarch64" else []),
+                # The disk driver passes on whether the CPU has the AES
+                # instructions (the loader reads ID_AA64ISAR0_EL1): the
+                # AArch64 handsets' Storage.
+                *(["--cfg", "disk_reports_aes"] if target in ("moto", "fogona") and name == "storage" and arch == "aarch64" else []),
                 crate,
                 "-o",
                 lib,
@@ -458,7 +480,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             sys.path.insert(0, str(repo / "services/radio"))
             from build_tls import build
             tls_objects.extend(supplicant_objects(repo, out, common))
-            tls_objects.extend(ip_objects(repo, out, common))
+            tls_objects.extend(ip_objects(repo, out, [*common, "-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64" else common))
             tls_objects.extend(build(repo, out, common))
             # 802.1X's TLS session (targets/moto-g-pure/join.rs), on the same BearSSL.
             eap_tls = dest / "eap-tls.o"
@@ -502,14 +524,19 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 raise ValueError("application exceeds 64 KiB package slot")
         # The supervisor rejects a package over its image window and boots
         # whatever older copy it has, so stop here instead.
-        from package_format import package_window
+        from package_format import package_window, touch_assets_abi
+        abi = radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch)
+        if target == "moto" and name == "touch":
+            import hashlib
+            image += hashlib.sha256((out / "touch-assets.bin").read_bytes()).digest()
+            abi = touch_assets_abi(arch)
         window = package_window(item["id"])
         if len(image) > window:
             raise SystemExit(f"{name}: {len(image):#x} bytes, over its {window:#x}-byte package window")
         header = struct.pack(
             "<4s5I",
             b"VPK2",
-            radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch),
+            abi,
             item["id"],
             code_size,
             len(image),
@@ -525,7 +552,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
 
     # Fogona embeds the factory catalog in its 2 MiB root image. Its RAM
     # update windows still enforce their independent 1 MiB bounds.
-    factory_limit = HANDSET_LIMIT if target == "fogona" else catalog_limit(target)
+    factory_limit = HANDSET_LIMIT if target == "fogona" else catalog_limit(target, arch)
     (out / "catalog.bin").write_bytes(
         pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit, arch=arch)
     )

@@ -189,7 +189,7 @@ fn the_runtimes_copy_of_the_regions_follows_the_process_manager() {
     a.remove(&mut k, &mut p, a.layout.stubs - 0x10000, a.layout.stubs + 0x20000);
     let server_vmas = phone.borrow().server.spaces[0].as_ref().unwrap().vmas.clone();
     assert_eq!(a.vmas, server_vmas);
-    let mut fresh = Space { index: 0, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new() };
+    let mut fresh = Space { near: Default::default(), index: 0, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new() };
     assert!(fresh.refresh());
     assert_eq!((fresh.vmas, fresh.brk), (server_vmas, a.brk));
 }
@@ -445,4 +445,95 @@ fn add_code_maps_ro_exec_shared_library_and_enforces_wx() {
     // Ordinary ADD with PROT_WRITE | PROT_EXEC is still refused.
     let wx = a.free_range(0x1_0000).unwrap();
     assert_ne!(ask(proto::ADD, 0, PROT_READ | PROT_WRITE | PROT_EXEC, &[wx, wx + 0x1_0000]).op, 0);
+}
+
+/// An AArch64 app's vDSO (runtime/arch/vdso64.rs): GATE64 writes the image
+/// and its clock data into the trampoline window beside the signal gate,
+/// where AT_SYSINFO_EHDR points; the app cannot change, unmap or remap it;
+/// CLOCK64 brings a new wall clock under the sequence word; fork copies it
+/// and each process's data then goes its own way.
+#[test]
+fn an_aarch64_apps_vdso_is_in_its_trampoline_window_and_follows_the_wall_clock() {
+    use crate::open::{signal64, vdso64};
+    let phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let stubs = a.layout.stubs;
+    let (hz, wall) = (19_200_000u64, 1_795_000_000 * 1_000_000_000u64);
+    assert!(memory::install_gate(&mut a, &mut k, &mut p, hz, wall));
+    let read = |s: &mut Space, k: &mut Kernel, at: u64, n: usize| {
+        let mut b = vec![0u8; n];
+        assert!(s.read(k, &mut (), stubs + at, &mut b), "reading the window at {at:#x}");
+        b
+    };
+    assert_eq!(read(&mut a, &mut k, vdso64::OFFSET, vdso64::LEN), vdso64::IMAGE, "the image at AT_SYSINFO_EHDR");
+    assert_eq!(read(&mut a, &mut k, vdso64::VVAR, vdso64::VVAR_BYTES), vdso64::vvar(2, hz, wall), "its clock data");
+    assert_eq!(read(&mut a, &mut k, signal64::GATE_OFFSET, 4), signal64::GATE[0].to_le_bytes(), "the gate is still there");
+    assert_eq!(procmgr::vdso_ehdr(&a.layout, true), Some(stubs + vdso64::OFFSET), "AArch64: AT_SYSINFO_EHDR");
+    assert_eq!(procmgr::vdso_ehdr(&a.layout, false), None, "AArch32: none");
+    // Read-execute and the runtime's: no write, no other protection, no unmapping.
+    assert_eq!(a.find(stubs + vdso64::VVAR).map(|v| v.prot), Some(PROT_READ | PROT_EXEC));
+    assert!(!a.write(&mut k, &mut p, stubs + vdso64::VVAR, b"x"));
+    assert!(a.refuses(stubs + vdso64::VVAR, stubs + vdso64::VVAR + 0x1000, PROT_READ));
+    a.remove(&mut k, &mut p, stubs, stubs + memory::WINDOW);
+    assert!(a.find(stubs + vdso64::OFFSET).is_some(), "munmap kept the window");
+    // The wall clock is set: the new base, the sequence two on.
+    assert!(a.clock64(hz, wall + 5));
+    assert_eq!(read(&mut a, &mut k, vdso64::VVAR, vdso64::VVAR_BYTES), vdso64::vvar(4, hz, wall + 5));
+    // fork: the child has the parent's data, then its own.
+    let mut child = Space::new(&mut k, 2).unwrap();
+    assert!(a.fork_into(&mut child, &mut k, &mut p).is_ok());
+    assert_eq!(read(&mut child, &mut k, vdso64::OFFSET, vdso64::LEN), vdso64::IMAGE);
+    assert!(child.clock64(hz, wall + 9));
+    assert_eq!(read(&mut child, &mut k, vdso64::VVAR, vdso64::VVAR_BYTES), vdso64::vvar(6, hz, wall + 9));
+    assert_eq!(read(&mut a, &mut k, vdso64::VVAR, vdso64::VVAR_BYTES), vdso64::vvar(4, hz, wall + 5), "the parent's own");
+    // An app without the gate's page (AArch32) takes no page for it, and an empty slot none.
+    let b = started(1, "b");
+    let free = phone.borrow().server.pool.available();
+    if !cfg!(page64) {
+        assert!(!b.clock64(hz, wall), "no vDSO page: refused");
+    }
+    assert_eq!(phone.borrow().server.pool.available(), free);
+    assert_ne!(ask(proto::CLOCK64, 3, 0, &[hz, wall]).op, 0, "an empty slot");
+}
+
+/// A small read fetches the bytes around it for the rest of the call
+/// (memory.rs `Near`): reads beside it see what the app holds, and a write,
+/// a change of regions or the next call never leaves an old byte behind.
+#[test]
+fn bytes_read_near_a_small_read_are_never_stale() {
+    let _phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let at = a.free_range(0x1_0000).unwrap();
+    a.add(at, at + 0x1_0000, PROT_READ | PROT_WRITE);
+    assert!(a.write(&mut k, &mut p, at + 0x100, b"msghdr..iovec..."));
+    memory::new_call();
+    let mut got = [0u8; 6];
+    assert!(a.read(&mut k, &mut p, at + 0x100, &mut got));
+    assert_eq!(&got, b"msghdr");
+    // Beside it, in the same call: the same bytes as the app has.
+    assert!(a.read(&mut k, &mut p, at + 0x108, &mut got[..5]));
+    assert_eq!(&got[..5], b"iovec");
+    // A write in this call is seen by the next read.
+    assert!(a.write(&mut k, &mut p, at + 0x108, b"IOVEC"));
+    assert!(a.read(&mut k, &mut p, at + 0x108, &mut got[..5]));
+    assert_eq!(&got[..5], b"IOVEC");
+    // Unmapped in this call: refused, never answered from what was read.
+    assert!(a.read(&mut k, &mut p, at + 0x100, &mut got));
+    a.remove(&mut k, &mut p, at, at + 0x1_0000);
+    assert!(!a.read(&mut k, &mut p, at + 0x100, &mut got));
+    // Mapped again: fresh zeroed memory, not the old bytes.
+    a.add(at, at + 0x1_0000, PROT_READ | PROT_WRITE);
+    assert!(a.read(&mut k, &mut p, at + 0x100, &mut got));
+    assert_eq!(got, [0u8; 6]);
+    // A read next to a region the app cannot read still works (only the read's own bytes are asked for).
+    let guard = a.free_range(0x2_0000).unwrap();
+    a.add(guard, guard + 0x1_0000, 0);
+    a.add(guard + 0x1_0000, guard + 0x2_0000, PROT_READ | PROT_WRITE);
+    assert!(a.write(&mut k, &mut p, guard + 0x1_0000, b"edge"));
+    memory::new_call();
+    assert!(a.read(&mut k, &mut p, guard + 0x1_0000, &mut got[..4]));
+    assert_eq!(&got[..4], b"edge");
+    memory::drop_slot(0);
 }

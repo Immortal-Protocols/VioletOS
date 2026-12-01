@@ -429,8 +429,9 @@ int main(void) {
   netif_set_up(&nif);
   netif_set_link_up(&nif);
   dns_setserver(0, &gw);
-  region = calloc(1, 0x100000);
-  ((unsigned *)region)[5] = 0xd0000;
+  // The region the supervisor maps (NET_EXTENT): wider on the AArch64 handset.
+  region = calloc(1, MAX_EXTENT);
+  ((unsigned *)region)[5] = RINGS_B + (SLOTS - FIRST) * STRIDE;
   step(5);
   assert(((unsigned *)region)[2] == SLOTS);
   RUN(closing_connections_give_way_to_new_ones);

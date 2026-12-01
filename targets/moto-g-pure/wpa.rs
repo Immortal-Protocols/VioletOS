@@ -302,12 +302,22 @@ static mut LINK_ERROR: bool = false;
 /// retransmits. Only a run of them (or a deauthentication) ends the link.
 static mut TX_FAILURES: u32 = 0;
 const TX_FAILURE_LIMIT: u32 = 32;
+/// What the last join_ip saw (radio.rs records it on a stage-53 failure):
+/// frames sent, sends that failed, frames received.
+pub static mut JOIN_SENT: u32 = 0;
+pub static mut JOIN_SEND_FAILED: u32 = 0;
+pub static mut JOIN_RECEIVED: u32 = 0;
+/// Whether the link was declared lost during it.
+pub fn link_error() -> bool {
+    unsafe { LINK_ERROR }
+}
 #[no_mangle]
 unsafe extern "C" fn radio_l2_send(p: *const u8, n: usize) -> i32 {
     if DEVICE.is_null() {
         return -1;
     }
     if (*DEVICE).send_ip(slice::from_raw_parts(p, n)).is_err() {
+        JOIN_SEND_FAILED += 1;
         TX_FAILURES += 1;
         if TX_FAILURES >= TX_FAILURE_LIMIT || !(*DEVICE).link_keyed() {
             LINK_ERROR = true;
@@ -315,6 +325,7 @@ unsafe extern "C" fn radio_l2_send(p: *const u8, n: usize) -> i32 {
         return -1;
     }
     TX_FAILURES = 0;
+    JOIN_SENT += 1;
     0
 }
 #[no_mangle]
@@ -324,7 +335,12 @@ unsafe extern "C" fn radio_l2_recv(p: *mut u8, n: usize) -> i32 {
     }
     let mut key = [0; 1536];
     match (*DEVICE).poll_data(slice::from_raw_parts_mut(p, n), &mut key) {
-        Ok((size, 0)) => size as i32,
+        Ok((size, 0)) => {
+            if size > 0 {
+                JOIN_RECEIVED += 1;
+            }
+            size as i32
+        }
         Ok((_, size)) if (*DEVICE).ap_mode => {
             ap_wpa_rx(key.as_ptr(), size);
             0
@@ -383,6 +399,9 @@ pub unsafe fn join_ip(dev: *mut Axi) -> bool {
     DEVICE = dev;
     LINK_ERROR = false;
     TX_FAILURES = 0;
+    JOIN_SENT = 0;
+    JOIN_SEND_FAILED = 0;
+    JOIN_RECEIVED = 0;
     let mac = (*dev).station;
     station_net_join(mac.as_ptr()) != 0 && !LINK_ERROR
 }

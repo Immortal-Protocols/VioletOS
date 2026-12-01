@@ -16,9 +16,33 @@
 #define IP_FRAG 0
 #define LWIP_RAW 0
 #define TCP_MSS 1460
-#define TCP_WND (4*TCP_MSS)
-#define TCP_SND_BUF (4*TCP_MSS)
-#define TCP_SND_QUEUELEN 16
+// The receive window is a whole slot's receive ring (sockets.c RX): received
+// bytes are copied there as they arrive, so the window costs none of Radio's
+// RAM, and sockets.c never offers more than the ring has room for. A window
+// caps a connection at a window a round trip: 4 segments (5.8 KB) held a
+// download to about 2 Mbps at a 25 ms round trip; 16 KiB allows about 5 Mbps
+// there, 13 at 10 ms. On the AArch64 handsets (Moto G Pure and G Play) the ring is 64 KiB
+// (VIOLET_WIDE_SOCKETS): lwIP's largest window without window scaling, about
+// 20 Mbps a connection at 25 ms and 50 at 10 ms.
+#ifdef VIOLET_WIDE_SOCKETS
+#define TCP_WND 65535
+#else
+#define TCP_WND 16384
+#endif
+// lwIP's check that a whole window fits PBUF_POOL assumes received segments
+// wait there for the application; sockets.c copies each into the slot's ring
+// as it arrives, so only out-of-order segments wait in the pool. Those are
+// capped per connection (TCP_OOSEQ_MAX_PBUFS) so that one lossy download
+// cannot hold every receive buffer.
+#define LWIP_DISABLE_TCP_SANITY_CHECKS 1
+#define TCP_OOSEQ_MAX_PBUFS 6
+// Tell the sender which out-of-order segments arrived (SACK), so a loss on
+// Wi-Fi costs one retransmission, not the rest of the window.
+#define LWIP_TCP_SACK_OUT 1
+// What one connection may have sent and not yet acknowledged: 8 segments,
+// within a lone sender's share of the heap (sockets.c, MEM_SIZE / 2).
+#define TCP_SND_BUF (8*TCP_MSS)
+#define TCP_SND_QUEUELEN 24
 // Open apps' sockets (32 slots, sockets.c), Radio's own HTTPS connection, and
 // room for connections that are closing; sockets.c lets lwIP take a closing
 // one back when a connect finds none free, and the connections parked on
@@ -44,6 +68,8 @@
 #define DNS_TABLE_SIZE 44
 // Source ports those questions are spread over (each is a UDP PCB).
 #define DNS_MAX_SOURCE_PORTS 4
+// Every received frame, until lwIP has handled it (copied into a slot's
+// ring, or queued out of order).
 #define PBUF_POOL_SIZE 16
 // The local ports lwIP picks for connections and unbound UDP sockets: the
 // lower half of IANA's dynamic range. The Open Runtime picks ports for apps'

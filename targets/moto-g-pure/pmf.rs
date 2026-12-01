@@ -22,7 +22,7 @@
 //! and sends what it returns. AES is hostap's on the handset.
 
 /// Longest frame `Link` asks Radio to send (an SA Query: 24 + 8 + 4 + 8).
-pub const REPLY: usize = 48;
+pub const REPLY: usize = 64;
 /// An unanswered SA Query ends the link by itself.
 const TIMEOUT_ENDS_LINK: bool = option_env!("VIOLET_WIFI_SA_QUERY_TIMEOUT").is_some();
 /// Longer than this between two looks at the receive rings and the answer to a
@@ -405,6 +405,17 @@ impl Link {
         if !self.active || !self.keyed {
             // No protection on this link, or its keys are not installed yet:
             // the access point's word ends it, as before 802.11w.
+            if to_us && frame[0] == 0xd0 && frame[1] & 0x40 == 0 && !self.active {
+                if let Some(body) = decline_block_ack(&frame[24..]) {
+                    reply.fill(0);
+                    reply[0] = 0xd0;
+                    reply[4..10].copy_from_slice(ap);
+                    reply[10..16].copy_from_slice(station);
+                    reply[16..22].copy_from_slice(ap);
+                    reply[24..24 + body.len()].copy_from_slice(&body);
+                    return Verdict::Send(24 + body.len());
+                }
+            }
             return if leaving && (to_us || broadcast) { Verdict::Disconnect } else { Verdict::Ignore };
         }
         // An unprotected leave is dropped. Only "you are not authenticated" (6)
@@ -430,10 +441,16 @@ impl Link {
         if leaving {
             return if n >= 2 { Verdict::Disconnect } else { Verdict::Ignore };
         }
+        // Block Ack (category 3, robust): decline an ADDBA request.
+        if frame[0] == 0xd0 {
+            if let Some(body) = decline_block_ack(&plain[..n]) {
+                return self.seal(station, ap, &body, reply);
+            }
+        }
         // SA Query (category 8): answer a request, accept the answer to ours.
         if frame[0] == 0xd0 && n >= 4 && plain[0] == 8 {
             if plain[1] == 0 {
-                return self.seal(station, ap, [1, plain[2], plain[3]], reply);
+                return self.seal(station, ap, &[8, 1, plain[2], plain[3]], reply);
             }
             if plain[1] == 1 && self.querying && plain[2..4] == self.query_id.to_le_bytes() {
                 self.querying = false;
@@ -482,7 +499,7 @@ impl Link {
         if paused || expired(self.query_sent, QUERY_RETRY) {
             self.query_sent = now;
             let id = self.query_id.to_le_bytes();
-            return self.seal(station, ap, [0, id[0], id[1]], reply);
+            return self.seal(station, ap, &[8, 0, id[0], id[1]], reply);
         }
         Verdict::Ignore
     }
@@ -495,7 +512,7 @@ impl Link {
             return Verdict::Ignore;
         }
         let id = self.query_id.wrapping_add(1).to_le_bytes();
-        let verdict = self.seal(station, ap, [0, id[0], id[1]], reply);
+        let verdict = self.seal(station, ap, &[8, 0, id[0], id[1]], reply);
         // No query without a frame to send: nothing would ever answer it.
         if verdict != Verdict::Ignore {
             self.querying = true;
@@ -505,10 +522,14 @@ impl Link {
         verdict
     }
 
-    /// Build a CCMP-protected SA Query frame to the access point; `body` is
-    /// the action (0 request, 1 response) and the transaction.
+    /// Build a CCMP-protected action frame to the access point; `body` is its
+    /// category, action and the rest (an SA Query's transaction, say).
     #[inline(never)]
-    fn seal(&mut self, station: &[u8; 6], ap: &[u8; 6], body: [u8; 3], out: &mut [u8; REPLY]) -> Verdict {
+    fn seal(&mut self, station: &[u8; 6], ap: &[u8; 6], body: &[u8], out: &mut [u8; REPLY]) -> Verdict {
+        let n = body.len();
+        if 32 + n + 8 > REPLY {
+            return Verdict::Ignore;
+        }
         let Some(aes) = Aes::new(&self.tk) else {
             return Verdict::Ignore;
         };
@@ -521,12 +542,11 @@ impl Link {
         out[10..16].copy_from_slice(station);
         out[16..22].copy_from_slice(ap);
         out[24..32].copy_from_slice(&[pn[0], pn[1], 0, 0x20, pn[2], pn[3], pn[4], pn[5]]);
-        out[32] = 8;
-        out[33..36].copy_from_slice(&body);
+        out[32..32 + n].copy_from_slice(body);
         let (aad, nonce) = ccmp_inputs(&out[..24], self.tx_pn, true);
-        let tag = ccm(&aes, &nonce, &aad, &mut out[32..36], false);
-        out[36..44].copy_from_slice(&tag);
-        Verdict::Send(44)
+        let tag = ccm(&aes, &nonce, &aad, &mut out[32..32 + n], false);
+        out[32 + n..40 + n].copy_from_slice(&tag);
+        Verdict::Send(40 + n)
     }
 
     /// Decrypt a CCMP-protected unicast management frame into `plain`. None
@@ -600,6 +620,21 @@ fn at(frame: &[u8], offset: usize, address: &[u8; 6]) -> bool {
 
 fn little_48(b: &[u8]) -> u64 {
     b[..6].iter().rev().fold(0, |v, &b| v << 8 | u64::from(b))
+}
+
+/// The answer to an ADDBA request (Block Ack, category 3, action 0) in an
+/// action frame's body: an ADDBA response declining it (status 37), with the
+/// request's dialog token, parameters and timeout. An 802.11n access point
+/// asks this of a station that joined with HT capabilities; until it is
+/// answered, it holds back or keeps retrying what it sends. Radio does not
+/// reorder aggregates, so it declines and the access point sends single
+/// frames at HT rates. None for any other body.
+pub fn decline_block_ack(body: &[u8]) -> Option<[u8; 9]> {
+    let r = body.get(..9)?;
+    if r[0] != 3 || r[1] != 0 {
+        return None;
+    }
+    Some([3, 1, r[2], 37, 0, r[3], r[4], r[5], r[6]])
 }
 
 /// The access point's side, for host tests here and in test_radio.rs.
@@ -791,6 +826,38 @@ mod tests {
             hex("d0400000 020000000000 020000000100 020000000000 0000
                  0100002000000000 c9d7367a 93b7955b0c12e982")
         );
+    }
+
+    #[test]
+    fn an_addba_request_is_declined_in_the_clear_or_sealed() {
+        // Dialog token 42, parameters 0x1002 (TID 0, 64 frames), no timeout.
+        let request = [3, 0, 42, 0x02, 0x10, 0, 0, 0x50, 0x01];
+        let declined = [3, 1, 42, 37, 0, 0x02, 0x10, 0, 0];
+        let mut reply = [0; REPLY];
+        // Without protection: answered in the clear.
+        let mut plain = Link::new();
+        plain.reset(false);
+        assert_eq!(plain.receive(&frame(0xd0, &AP, &STA, &request), &STA, &AP, 0, &mut reply), Verdict::Send(33));
+        assert_eq!((reply[0], reply[1]), (0xd0, 0));
+        assert_eq!((&reply[4..10], &reply[10..16], &reply[16..22]), (&AP[..], &STA[..], &AP[..]));
+        assert_eq!(reply[24..33], declined);
+        // Not to us, or another Block Ack action (DELBA): nothing.
+        assert_eq!(plain.receive(&frame(0xd0, &AP, &[2, 9, 9, 9, 9, 9], &request), &STA, &AP, 0, &mut reply), Verdict::Ignore);
+        let mut delba = request;
+        delba[1] = 2;
+        assert_eq!(plain.receive(&frame(0xd0, &AP, &STA, &delba), &STA, &AP, 0, &mut reply), Verdict::Ignore);
+        // With protection: a request in the clear is not answered; a sealed
+        // one is, sealed, and opens under the same key to the same answer.
+        let mut link = link();
+        assert_eq!(link.receive(&frame(0xd0, &AP, &STA, &request), &STA, &AP, 0, &mut reply), Verdict::Ignore);
+        let sealed = ccmp_protect(&frame(0xd0, &AP, &STA, &request), &key(TK), 7);
+        assert_eq!(link.receive(&sealed, &STA, &AP, 0, &mut reply), Verdict::Send(49));
+        assert_eq!((reply[0], reply[1]), (0xd0, 0x40));
+        let pn = little_48(&[reply[24], reply[25], reply[28], reply[29], reply[30], reply[31]]);
+        let mut body = reply[32..41].to_vec();
+        let (aad, nonce) = ccmp_inputs(&reply[..24], pn, true);
+        let tag = ccm(&Aes::new(&key(TK)).unwrap(), &nonce, &aad, &mut body, true);
+        assert_eq!((&body[..], &tag[..]), (&declined[..], &reply[41..49]));
     }
 
     #[test]

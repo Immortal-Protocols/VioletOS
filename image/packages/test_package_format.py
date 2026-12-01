@@ -297,6 +297,17 @@ class Format(unittest.TestCase):
         with self.assertRaises(ValueError):
             package_format.selected_arch("arm64")
 
+    def test_touch_board_asset_contract(self):
+        for arch in ("aarch32", "aarch64"):
+            abi = package_format.touch_assets_abi(arch)
+            def record(identity, extra):
+                return self.keys.dev.sign(unsigned(identity, arch=arch, abi=abi, size=4096 + extra), 1)
+            self.assertEqual(inspect(record(4, 32), arch=arch), 4)
+            with self.assertRaisesRegex(ValueError, "missing board asset digest"):
+                inspect(record(4, 31), arch=arch)
+            with self.assertRaisesRegex(ValueError, "unsupported package or ABI"):
+                inspect(record(5, 32), arch=arch)
+
     def test_catalog_round_trip(self):
         blobs = [self.keys.dev.sign(unsigned(i, size=4096 + 4 * i + 1), i) for i in (1, 3, 4, 5, 7)]
         catalog = pack(blobs)
@@ -349,8 +360,9 @@ class Format(unittest.TestCase):
             pack(big + [self.keys.dev.sign(unsigned(3, size=0x38000), 1)])
         # The handset's banks take 1.4375 MiB (catalog_volume.rs, supervisor.c
         # CATALOG_LIMIT); QEMU's windows stay at one MiB, and so does unpack's default.
-        self.assertEqual((package_format.catalog_limit("moto"), package_format.catalog_limit("qemu")),
-                         (package_format.HANDSET_LIMIT, package_format.LIMIT))
+        self.assertEqual((package_format.catalog_limit("moto"), package_format.catalog_limit("qemu", "aarch32"),
+                          package_format.catalog_limit("qemu", "aarch64")),
+                         (package_format.HANDSET_LIMIT, package_format.LIMIT, package_format.HANDSET_LIMIT))
         handset = pack(big + [self.keys.dev.sign(unsigned(3), 1)], limit=package_format.HANDSET_LIMIT)
         self.assertGreater(len(handset), package_format.LIMIT)
         self.assertEqual(sorted(unpack(handset, package_format.HANDSET_LIMIT)), [1, 3, 4, 5, 6, 7])

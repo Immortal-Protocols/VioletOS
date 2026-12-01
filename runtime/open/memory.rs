@@ -86,7 +86,10 @@ pub mod host {
 use host::with;
 
 fn call(m: Message) -> Message {
-    with(|l| l.call(m))
+    let t = super::sys::now_ns();
+    let r = with(|l| l.call(m));
+    super::meter::PROCMGR.add(super::sys::now_ns().wrapping_sub(t));
+    r
 }
 fn status_word(word: usize) -> u32 {
     with(|l| l.status(word))
@@ -168,7 +171,36 @@ pub fn interp(image: &[u8]) -> Option<&'static str> {
 }
 
 /// An app's address space, as the process manager keeps it in `index`.
+/// What a small read fetched with it (`Space::read`): the bytes around it,
+/// in one request, so the next small reads of the same call (a msghdr and
+/// its iovec, a pollfd array and its timeout, all on the caller's stack)
+/// need none. It is good only for the call it was read in: the serve loop
+/// starts a new one (`new_call`) before each event and each look at a
+/// waiting thread, and any write to app memory ends it too.
+#[derive(Default)]
+pub struct Near {
+    call: u32,
+    start: Va,
+    bytes: Vec<u8>,
+}
+/// Reads of at most this many bytes fetch what is around them.
+const NEAR_READ: usize = 256;
+/// What is fetched: up to this many bytes from 192 bytes below the read
+/// (a caller's iovec may sit below its msghdr), within the read's page.
+const NEAR_BYTES: Va = 512;
+static CALL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+/// The serve loop starts serving another event: what was read before may
+/// have changed.
+pub fn new_call() {
+    CALL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+fn this_call() -> u32 {
+    CALL.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Space {
+    /// Bytes read around the last small read of this call.
+    pub near: Near,
     pub index: usize,
     pub vmas: Vec<Vma>,
     pub brk_start: Va,
@@ -184,7 +216,7 @@ impl Space {
     /// entries are slot numbers now).
     pub fn new<K>(_k: &mut K, slot: u32) -> Result<Space, i32> {
         status(&call(request(NEW, slot as usize, 0, 0, &[])))?;
-        Ok(Space { index: slot as usize, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new() })
+        Ok(Space { near: Near::default(), index: slot as usize, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new() })
     }
     /// Read the process manager's regions, break and layout (after a load
     /// or fork): as many requests as the regions take windows.
@@ -269,6 +301,11 @@ impl Space {
     pub fn gate(&self) -> Va {
         self.layout.stubs + Va::from(super::signal::GATE_OFFSET)
     }
+    /// New clock data for this app's vDSO (procmgr server.rs `clock64`):
+    /// false if it has none (an AArch32 app, or one not started yet).
+    pub fn clock64(&self, hz: u64, wall: u64) -> bool {
+        status(&call(request(CLOCK64, self.index, 0, 0, &[hz, wall]))).is_ok()
+    }
     /// fork: `child` (a new, empty space) gets a copy of this one.
     pub fn fork_into<K, P>(&self, child: &mut Space, _k: &mut K, _p: &mut P) -> Result<(), i32> {
         status(&call(request(FORK, self.index, child.index as u32, 0, &[])))?;
@@ -314,12 +351,36 @@ impl Space {
             return false;
         }
         let len = out.len();
+        if len <= NEAR_READ {
+            let n = &self.near;
+            if n.call == this_call() && va >= n.start && va - n.start + len as Va <= n.bytes.len() as Va {
+                let o = (va - n.start) as usize;
+                out.copy_from_slice(&n.bytes[o..o + len]);
+                return true;
+            }
+            // Within the read's page (not past it: a page the app has not
+            // touched is not made for bytes it did not ask for).
+            let start = (va & !63).saturating_sub(192).max(va & !0xfff);
+            let end = (start + NEAR_BYTES).min((va | 0xfff) + 1).max(va + len as Va);
+            let whole = (end - start) as usize;
+            if vma::permits(&self.vmas, start, whole, 7) {
+                let mut bytes = alloc::vec![0u8; whole];
+                if self.copy(READ, start, whole, |w, off| bytes[off..off + w.len()].copy_from_slice(w)) {
+                    let o = (va - start) as usize;
+                    out.copy_from_slice(&bytes[o..o + len]);
+                    self.near = Near { call: this_call(), start, bytes };
+                    return true;
+                }
+            }
+        }
         self.copy(READ, va, len, |w, off| out[off..off + w.len()].copy_from_slice(w))
     }
     pub fn write<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, data: &[u8]) -> bool {
         if !vma::permits(&self.vmas, va, data.len(), PROT_WRITE) {
             return false;
         }
+        // What was read before may be what this changes (in this app or one sharing the page).
+        new_call();
         self.copy(WRITE, va, data.len(), |w, off| w.copy_from_slice(&data[off..off + w.len()]))
     }
     pub fn writable(&self, va: Va, len: usize) -> bool {
@@ -327,6 +388,7 @@ impl Space {
     }
     /// File contents for mmap (procmgr.rs `poke`).
     pub fn poke<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, data: &[u8]) -> bool {
+        new_call();
         self.copy(POKE, va, data.len(), |w, off| w.copy_from_slice(&data[off..off + w.len()]))
     }
     /// Write immutable shared-library code into a `PROT_READ | PROT_EXEC` region.
@@ -369,6 +431,7 @@ impl Space {
     /// A region, by the W^X policy (the process manager refuses what
     /// `refuses` would, except the trampoline region after a load).
     pub fn add(&mut self, start: Va, end: Va, prot: u32) {
+        new_call(); // the regions change: bytes read before may no longer be there
         if status(&call(request(ADD, self.index, prot, 0, &[start, end]))).is_ok() {
             vma::insert(&mut self.vmas, start, end, prot);
         }
@@ -377,6 +440,7 @@ impl Space {
         self.pinned(start, end) || vma::refuses(&self.vmas, start, end, prot, true)
     }
     pub fn remove<K, P>(&mut self, _k: &mut K, _p: &mut P, start: Va, end: Va) {
+        new_call(); // the regions change: bytes read before may no longer be there
         if start >= end {
             return;
         }
@@ -399,6 +463,7 @@ impl Space {
     }
     /// mprotect.
     pub fn protect(&mut self, start: Va, end: Va, prot: u32) -> Result<(), i32> {
+        new_call(); // the regions change: bytes read before may no longer be there
         status(&call(request(PROTECT, self.index, prot, 0, &[start, end])))?;
         let mut pieces = Vec::new();
         for v in self.vmas.iter() {
@@ -420,6 +485,7 @@ impl Space {
     }
     /// brk(2): the process manager moves the break; the copy follows.
     pub fn set_brk<K, P>(&mut self, _k: &mut K, _p: &mut P, want: Va) -> Va {
+        new_call(); // the regions change: bytes read before may no longer be there
         let r = call(request(BRK, self.index, 0, 0, &[want]));
         if status(&r).is_err() {
             return self.brk;
@@ -507,7 +573,9 @@ pub fn load<K, P>(space: &mut Space, _k: &mut K, _p: &mut P, image: &[u8], inter
     Ok(Loaded { entry: w[0], sp: w[1] })
 }
 
-/// AArch64: the A64 signal gate in the trampoline page (abi64.rs).
-pub fn install_gate<K, P>(space: &mut Space, _k: &mut K, _p: &mut P) -> bool {
-    status(&call(request(GATE64, space.index, 0, 0, &[]))).is_ok()
+/// AArch64: the A64 signal gate in the trampoline page (abi64.rs), and the
+/// vDSO with its clock data before it: counter frequency `hz`, wall-clock
+/// base `wall` (../arch/vdso64.rs).
+pub fn install_gate<K, P>(space: &mut Space, _k: &mut K, _p: &mut P, hz: u64, wall: u64) -> bool {
+    status(&call(request(GATE64, space.index, 0, 0, &[hz, wall]))).is_ok()
 }

@@ -22,7 +22,10 @@
 // receive ring (what it queues to send before then is the new use's, counted
 // from zero). Each slot owns an 8 KiB send ring and
 // a 16 KiB receive ring: slots 0-8 from byte 0x5000, slots 9-31 from byte
-// 0x43000 (the Bluetooth pages sit between the two runs).
+// 0x43000 (the Bluetooth pages sit between the two runs). On the AArch64
+// Moto G Pure (VIOLET_WIDE_SOCKETS, `wide_sockets` in net.rs) the receive
+// ring is 64 KiB, so a connection's TCP window can be 64 KiB (lwipopts.h):
+// slots 0-2 from 0x5000 and 3-31 from 0x43000, 0x24d000 bytes in all.
 //
 // A UDP slot (command 3) carries datagrams in its rings: a little-endian u16
 // length of the rest, the IPv4 address (u32) and port (u16), a name length
@@ -65,8 +68,13 @@
 #endif
 #include <string.h>
 
+#ifdef VIOLET_WIDE_SOCKETS
+enum { SLOTS = 32, TX = 8192, RX = 65536, STRIDE = TX + RX };
+enum { HEADERS = 0x1000, HEADER = 512, NAME = 256, RINGS_A = 0x5000, FIRST = 3, RINGS_B = 0x43000 };
+#else
 enum { SLOTS = 32, TX = 8192, RX = 16384, STRIDE = TX + RX };
 enum { HEADERS = 0x1000, HEADER = 512, NAME = 256, RINGS_A = 0x5000, FIRST = 9, RINGS_B = 0x43000 };
+#endif
 enum { MAGIC = 0x3254454e };  // "NET2"
 enum { CMD_CONNECT = 1, CMD_CLOSE = 2, CMD_UDP = 3, CMD_LISTEN = 4, CMD_ACCEPT = 5 };
 enum { IDLE, CONNECTING, OPEN, PEER_CLOSED, FAILED };
@@ -89,7 +97,11 @@ enum { RESOLVE_MS = 5000, CONNECT_MS = 8000, RELAY_MS = 5000 };
 // The least a sending slot may have queued in lwIP, whatever its share.
 enum { MIN_SHARE = 256 };
 // The region of a supervisor that does not say how much it mapped (49 pages).
+#ifdef VIOLET_WIDE_SOCKETS
+enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x300000 };
+#else
 enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x100000 };
+#endif
 // Names lwIP is asking for on behalf of slots. lwIP cannot be told to forget
 // a question, so one outlives the slot that asked it (for up to 14 s); what is
 // counted here is therefore the questions, not the slots. One owner has at

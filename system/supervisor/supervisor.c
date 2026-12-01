@@ -3,6 +3,7 @@
 #include "../../platform/sel4/board/memory.h"
 #include "tasks.h"
 #include "mcs.h"
+#include "service_core.h"
 #include <stddef.h>
 
 #if VM_AARCH64 && defined(VIOLET_MOTO)
@@ -118,9 +119,16 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
 // no other capability. A fault in it restarts it alone (net_warm_restart).
 // An AArch64 catalog with an Open Runtime and no bridge is refused (parse);
 // the 32-bit Open Runtime keeps its sockets itself and its catalog has no bridge.
+// The open apps' socket region (runtime/open/net.rs): wider rings on the
+// AArch64 handsets (see where they are mapped; fogona_supervisor.h's rows).
+#if (defined(VIOLET_MOTO) && VM_AARCH64) || defined(VIOLET_FOGONA)
+#define NET_EXTENT 0x24d000u
+#else
+#define NET_EXTENT 0xd0000u
+#endif
 enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BYTES = 0x100000,
        NET_WINDOW = 0x09300000, OPEN_NET_WINDOW = 0x09190000, NET_WINDOW_PAGES = 16,
-       NET_PAGES = 0x09400000, NET_PAGES_END = 0x094d0000, NET_BT = 0x09440000, NET_BT_END = 0x09443000 };
+       NET_PAGES = 0x09400000, NET_PAGES_END = 0x09400000 + NET_EXTENT, NET_BT = 0x09440000, NET_BT_END = 0x09443000 };
 // The Bluetooth service (23, services/bluetooth/process.rs), AArch64 only:
 // the HCI multiplexer and the Bluetooth host. It maps the two HCI pages
 // Radio serves the controller through (on QEMU plain memory: no
@@ -221,10 +229,15 @@ static seL4_CPtr root_reply;
 // 10 ms budget every 10 ms, which is round robin with the 10 ms timeslice the
 // kernel used before MCS. The Open Runtime gives app threads other budgets.
 enum { ROUND_ROBIN_US = 10000 };
-static void give_time(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep) {
+// On `core`: a scheduling context configured through that core's
+// SchedControl runs its thread there.
+static void give_time_on(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep, unsigned core) {
   seL4_CPtr sc = allocate(ram, seL4_SchedContextObject, seL4_MinSchedContextBits);
-  check(seL4_SchedControl_ConfigureFlags(boot->schedcontrol.start, sc, ROUND_ROBIN_US, ROUND_ROBIN_US, 0, 0, 0));
+  check(seL4_SchedControl_ConfigureFlags(boot->schedcontrol.start + core, sc, ROUND_ROBIN_US, ROUND_ROBIN_US, 0, 0, 0));
   check(seL4_TCB_SetSchedParams(tcb, seL4_CapInitThreadTCB, 0, priority, sc, fault_ep));
+}
+static void give_time(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep) {
+  give_time_on(tcb, priority, fault_ep, 0);
 }
 #endif
 // The Open Runtime's timer interrupt handler and Touch's (handset), deleted
@@ -357,10 +370,29 @@ static unsigned package_window(unsigned id) {
 // (image/packages/package_format.py ARCH_ABI): none for AArch32, 0x64 for
 // AArch64. Only exact words of this supervisor's own architecture are accepted.
 #define ABI_ARCH (VM_AARCH64 ? 0x64000000u : 0u)
+#ifdef VIOLET_MOTO
+extern const unsigned char touch_assets[], touch_assets_end[];
+extern void package_sha256(const unsigned char *, size_t, unsigned char *);
+enum { TOUCH_ASSET_VA = 0x180000, TOUCH_ASSET_ABI = 6 | ABI_ARCH };
+
+static bool touch_assets_match(const struct package *p) {
+  static bool hashed;
+  static unsigned char digest[32];
+  size_t bytes = (uintptr_t)touch_assets_end - (uintptr_t)touch_assets;
+  if (!bytes || bytes > IPC_BUFFER - TOUCH_ASSET_VA || p->size - p->code < sizeof(digest))
+    return false;
+  if (!hashed) {
+    package_sha256(touch_assets, bytes, digest);
+    hashed = true;
+  }
+  return !memcmp(digest, p->bytes + p->size - sizeof(digest), sizeof(digest));
+}
+#endif
 static bool valid_package(const struct package *p, unsigned limit) {
   if (limit < sizeof(*p) + SIGNATURE) return false;
   bool abi_ok=p->abi==((p->id==RUNTIME ? 2u : 1u) | ABI_ARCH);
 #ifdef VIOLET_MOTO
+  if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI) abi_ok = true;
   // The handset's Radio: ABI 3 has 128 KiB of private RAM, ABI 4 has 192 KiB.
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
 #endif
@@ -378,6 +410,10 @@ static bool valid_package(const struct package *p, unsigned limit) {
       p->size > limit - sizeof(*p) - SIGNATURE ||
       p->size > package_window(p->id))
     return false;
+#ifdef VIOLET_MOTO
+  if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI && !touch_assets_match(p))
+    return false;
+#endif
   if (p->id >= 11 && p->id < COUNT) {
     if (p->size > 65512 || p->size < p->code + 20 ||
         memcmp(p->bytes + p->size - 20, "APP1", 4))
@@ -558,6 +594,19 @@ static void prepare_process(unsigned id) {
     private_page(p, BASE + off, pkg->bytes + off, n > PAGE ? PAGE : n,
                  off < pkg->code);
   }
+#ifdef VIOLET_MOTO
+  if (id == TOUCH && pkg->abi == TOUCH_ASSET_ABI) {
+    unsigned bytes = (uintptr_t)touch_assets_end - (uintptr_t)touch_assets;
+    for (unsigned off = 0; off < bytes; off += PAGE) {
+      seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);
+      unsigned n = bytes - off;
+      fill_frame(frame, touch_assets + off, n < PAGE ? n : PAGE);
+      ensure_table(t, TOUCH_ASSET_VA + off);
+      check(seL4_ARM_Page_Map(frame, t->pd, TOUCH_ASSET_VA + off, seL4_CapRights_new(0,0,1,0),
+                              seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));
+    }
+  }
+#endif
   if (id == RUNTIME) {
     check(pkg->size > 0x38000);
     for (unsigned i = 3; i <= 8; i++)
@@ -616,6 +665,12 @@ static void prepare_process(unsigned id) {
   }
   private_page(p, IPC_BUFFER, 0, 0, false);
   grant(t, FAULT_SLOT, life, 16 + id, false);
+  // Storage and Radio on cores of their own when there are enough, and USB
+  // Diagnostics and Camera beside Storage (service_core.h).
+  unsigned core = service_core(id == STORAGE || id == USB_DIAG || id == CAMERA ? SERVICE_CORE_STORAGE
+                               : id == RADIO ? SERVICE_CORE_RADIO : 0,
+                               (unsigned)boot->numNodes);
+  (void)core;
   seL4_Word guard = seL4_CNode_CapData_new(0, SEL4_DEPTH - t->cap_bits).words[0];
 #ifdef CONFIG_KERNEL_MCS
   check(seL4_TCB_Configure(t->thread, t->caps, guard, t->pd, 0, IPC_BUFFER, t->ipc));
@@ -623,13 +678,17 @@ static void prepare_process(unsigned id) {
   seL4_CPtr fault = next_slot++;
   check(seL4_CNode_Mint(seL4_CapInitThreadCNode, fault, SEL4_DEPTH, seL4_CapInitThreadCNode, life, SEL4_DEPTH,
                         seL4_CapRights_new(1, 0, 0, 1), 16 + id));
-  give_time(t->thread, 100, fault);
+  give_time_on(t->thread, 100, fault, core);
   seL4_CPtr reply = create(ram, seL4_ReplyObject);
   check(seL4_CNode_Move(t->caps, REPLY_SLOT, t->cap_bits, seL4_CapInitThreadCNode, reply, SEL4_DEPTH));
 #else
   check(seL4_TCB_Configure(t->thread, FAULT_SLOT, t->caps, guard, t->pd, 0,
                            IPC_BUFFER, t->ipc));
   check(seL4_TCB_SetPriority(t->thread, seL4_CapInitThreadTCB, 100));
+#ifdef CONFIG_ENABLE_SMP_SUPPORT
+  // A core the kernel refuses leaves the thread on core 0.
+  if (core) (void)seL4_TCB_SetAffinity(t->thread, core);
+#endif
 #endif
 }
 // The timekeeper (timekeeper_thread.h): one thread that owns the user timer,
@@ -1013,10 +1072,11 @@ extern unsigned volume_load(void *destination);
 extern bool volume_commit(const void *data, unsigned length, unsigned active);
 extern bool volume_reject(unsigned active);
 static unsigned volume_bank;
-// The largest catalog this supervisor boots or composes: 1 MiB on QEMU (its
-// staged and installed windows are single 1 MiB frames), 1.4375 MiB on the
-// handset (image/packages/package_format.py HANDSET_LIMIT, catalog_volume.rs).
-#ifdef VIOLET_MOTO
+// The largest catalog this supervisor boots or composes: 1.4375 MiB on the
+// handset (image/packages/package_format.py HANDSET_LIMIT, catalog_volume.rs)
+// and on 64-bit QEMU (its staged and installed windows are 2 MiB, below);
+// 1 MiB on 32-bit QEMU and Fogona (single 1 MiB windows).
+#if defined(VIOLET_MOTO) || (VM_AARCH64 && defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA))
 enum { CATALOG_LIMIT = 0x170000 };
 #else
 enum { CATALOG_LIMIT = 1 << 20 };
@@ -1604,12 +1664,31 @@ static void open_runtime(void) {
   // and in the first 64 KiB: the control page is filled here. Its word 5 says
   // how much is mapped, so a Radio package never serves a slot whose rings a
   // supervisor (an older one says nothing) did not map.
-  static const unsigned net_mapped[6] = {0, 0, 0, 0, 0, 0xd0000};
-  for (unsigned off = 0; off < 0xd0000;) {
+#if VM_AARCH64
+  // On AArch64 each slot's receive ring is 64 KiB (net.rs `wide_sockets`,
+  // sockets.c VIOLET_WIDE_SOCKETS), 0x24d000 bytes in all. Those pages come
+  // from spare 1 MiB untypeds (spare_heap_pages), so the 8 MiB shared one is
+  // not cut into; from the shared one only when no spare one is left.
+  static const unsigned net_mapped[6] = {0, 0, 0, 0, 0, NET_EXTENT};
+  seL4_CPtr net_section = 0;
+  unsigned net_taken = SECTION_PAGES, net_spare = 1;
+#else
+  static const unsigned net_mapped[6] = {0, 0, 0, 0, 0, NET_EXTENT};
+#endif
+  for (unsigned off = 0; off < NET_EXTENT;) {
     if (off == 0x40000) off = 0x43000;
     // (AArch64 has no 64 KiB frame, its large page is 2 MiB: pages throughout.)
     unsigned large = !VM_AARCH64 && off >= 0x10000 && !(off & 0xffff);
+#if VM_AARCH64
+    if (net_taken == SECTION_PAGES && net_spare) {
+      net_section = spare_heap_pages();
+      net_spare = net_section != 0;
+      net_taken = 0;
+    }
+    unsigned frame = net_spare ? net_section + net_taken++ : create(ram, seL4_ARM_SmallPageObject);
+#else
     unsigned frame = create(ram, large ? seL4_ARM_LargePageObject : seL4_ARM_SmallPageObject);
+#endif
     if (!off) fill_frame(frame, (const unsigned char *)net_mapped, sizeof net_mapped);
     map_shared(frame, &procs[RADIO].task, 0x0b000000 + off, seL4_AllRights);
     // The network bridge's when it runs (AArch64), else the Open Runtime's.
@@ -1741,6 +1820,41 @@ static void camera_frames(void) {
 #endif
   }
 }
+#if defined(VIOLET_MOTO) && VM_AARCH64
+// Storage's DMA window (targets/moto-g-pure/emmc.rs `dma`): 68 KiB of DRAM at
+// physical 0xe0400000, after Camera's frames and below the pool pieces above
+// them, so its device frames come out of the untyped in address order here.
+// The first page holds the eMMC controller's descriptors, the other sixteen
+// the 64 KiB a multi-block run moves. Mapped cacheable at 0x0a010000 in
+// Storage alone, which cleans and invalidates the lines by address around
+// each transfer (`dc civac`, allowed at EL0 as Display's `dc cvac` is). Only
+// when the loader left "SDMA" at 0x43ffffac (no reservation touches it).
+// A page Storage reads at 0x0a00f000 says whether it is there: "SDMA", the
+// physical address and the page count, or zeros; Storage then moves data by
+// programmed I/O as before. Its words 3 and 4 pass on the loader's "ISAR"
+// and ID_AA64ISAR0_EL1 (0x43ffffa4), which EL0 cannot read: whether XTS may
+// use the AES instructions (services/storage/crypt/aes.rs).
+static void storage_dma(void) {
+  if (!procs[STORAGE].task.pd) return;
+  volatile unsigned *handoff = (volatile unsigned *)0x09f00000;
+  unsigned info[5] = {0, 0, 0, handoff[0xfffa4 / 4], handoff[0xfffa8 / 4]};
+  if (handoff[0xfffac / 4] == 0x414d4453) {
+    for (unsigned off = 0; off < 0x11000; off += PAGE) {
+      device(STORAGE, 0xe0400000 + off, 0x0a010000 + off, 12);
+      seL4_CPtr frame = WINDOW_FIRST;
+      check(seL4_ARM_Page_Unmap(frame));
+      check(seL4_ARM_Page_Map(frame, procs[STORAGE].task.pd, 0x0a010000 + off, seL4_AllRights,
+                              seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+    }
+    info[0] = 0x414d4453;
+    info[1] = 0xe0400000;
+    info[2] = 0x11000 / PAGE;
+  }
+  unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+  fill_frame(frame, (const unsigned char *)info, sizeof info);
+  map_shared(frame, &procs[STORAGE].task, 0x0a00f000, seL4_CanRead);
+}
+#endif
 #ifdef VIOLET_MOTO
 #include "loadmeter.h"
 #endif
@@ -1771,19 +1885,30 @@ static void wire(void) {
 #endif
   }
   report = device(0, 0x49300000, 0x09100000, 12);
+#if VM_AARCH64
+  // 2 MiB windows, so a catalog may be as large as the handset's
+  // (CATALOG_LIMIT); tools/run.py loads the staged and previous catalogs
+  // and the inbox at these addresses. The inbox holds one package.
+  const struct archive *staged = device(0, 0x49400000, 0x09400000, 21);
+  const struct archive *previous = device(0, 0x49600000, 0x09600000, 21);
+  inbox = device(0, 0x49800000, 0x09800000, 20);
+  local_catalog = device(0, 0x49a00000, 0x09a00000, 21);
+  new_catalog = device(0, 0x49c00000, 0x09c00000, 21);
+#else
   const struct archive *staged = device(0, 0x49400000, 0x09400000, 20);
   const struct archive *previous = device(0, 0x49500000, 0x09500000, 20);
   inbox = device(0, 0x49600000, 0x09600000, 20);
   local_catalog = device(0, 0x49700000, 0x09700000, 20);
   new_catalog = device(0, 0x49800000, 0x09800000, 20);
+#endif
   if (!generation || source == 3)
     source = staged->magic ? 1 : 0;
-  if (source == 1 && !parse(staged, 1 << 20))
+  if (source == 1 && !parse(staged, CATALOG_LIMIT))
     source = 2;
-  if (source == 2 && !parse(previous, 1 << 20))
+  if (source == 2 && !parse(previous, CATALOG_LIMIT))
     source = 0;
   volume_bank = volume_load(local_catalog);
-  if (volume_bank && parse(local_catalog, 1 << 20))
+  if (volume_bank && parse(local_catalog, CATALOG_LIMIT))
     source = 3;
 #endif
 #else
@@ -1901,9 +2026,9 @@ static void wire(void) {
     check(seL4_TCB_SetPriority(procs[BT].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
     // Its own thread (slot BT_SLOT_TCB), allowed up to that priority: it
     // gathers its random seed's timer jitter at the services' priority (100),
-    // where a yield lets Storage, Radio, USB Diagnostics and this supervisor
-    // run, never at 150, where it would hold them all off core 0
-    // (services/bluetooth/seed.rs).
+    // where a yield lets USB Diagnostics and this supervisor run (and Storage
+    // and Radio with fewer than four cores, service_core.h), never at 150,
+    // where it would hold them all off core 0 (services/bluetooth/seed.rs).
     check(seL4_TCB_SetMCPriority(procs[BT].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
     check(seL4_CNode_Copy(procs[BT].task.caps, BT_SLOT_TCB, CAP_BITS, seL4_CapInitThreadCNode,
                           procs[BT].task.thread, SEL4_DEPTH, seL4_AllRights));
@@ -2398,6 +2523,7 @@ static void wire(void) {
   open_runtime();
   camera_frames();
 #if defined(VIOLET_MOTO) && VM_AARCH64
+  storage_dma();
   // The pool's pieces above Camera's frames (0xe0800000-0xff800000), only
   // with the rest of the pool (the open apps' window was free).
   if (procs[PROCMGR].task.pd && moto_pool_cap[MOTO_POOL_PIECES - 1]) {
@@ -3501,6 +3627,18 @@ void root_main(seL4_BootInfo *bi) {
         if (ellis_random(words)) {
           for (unsigned i=0;i<4;i++) seL4_SetMR(4+i,words[i]);
           result = 16;
+          error = 0;
+        }
+      } else if (badge == RADIO && key == 0x4063 && op == GET &&
+                 seL4_MessageInfo_get_length(msg) == 14) {
+        // RADIO_STATION_ADDRESS: the serial number's hash the loader left
+        // (boot/loader/loader.c serial_handoff), for a Wi-Fi address that is
+        // the same at every boot. OFFLINE without one.
+        volatile unsigned *sn = (volatile unsigned *)0x09f00000 + 0xfff50 / 4;
+        if (sn[0] == 0x534e0001u) {
+          seL4_SetMR(4, sn[1]);
+          seL4_SetMR(5, sn[2]);
+          result = 8;
           error = 0;
         }
       } else if (badge == RADIO && key == 0x4058 && val <= 2 && seL4_MessageInfo_get_length(msg) == 14 && (op == GET || op == EXECUTE)) {

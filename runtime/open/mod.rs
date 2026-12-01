@@ -21,6 +21,8 @@ pub mod data;
 #[cfg(moto_board)]
 pub mod display;
 pub mod device;
+/// Open apps' PCM streams mixed into Audio's ring.
+pub mod pcmmix;
 pub mod flip;
 pub mod frames;
 pub mod fs;
@@ -73,6 +75,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 pub mod pool;
 pub mod cores;
 pub mod lifecycle;
+pub mod meter;
+pub mod waitset;
 pub mod vma;
 pub mod signal;
 pub mod entropy;
@@ -193,6 +197,11 @@ pub enum Wait {
     /// up for it (trusted_ui.rs `pending`): run again once it is answered
     /// or withdrawn, when policy has the answer.
     Consent { cap: policy::Cap },
+    /// sched_yield: answered 0 at the end of this pass of the serve loop,
+    /// after every call already waiting for it (at once when there are
+    /// none), never interrupted. A thread spinning on it waits its turn
+    /// instead of taking one round trip of the loop after another.
+    Yield,
     /// For a signal or a child (Thread.sig.waiting says which: pause,
     /// sigsuspend, sigtimedwait, wait4, a vfork parent); only syscall.rs
     /// wakes it. A timeout (sigtimedwait) answers EAGAIN.
@@ -304,6 +313,12 @@ pub struct Runtime {
     last_poll: u64,
     /// Loop statistics, logged every 30 s while apps run.
     pub stats: Stats,
+    /// The loop's costs since the last `loop` command (meter.rs).
+    pub meter: meter::Meter,
+    /// Which waiting threads a pass looks at (waitset.rs).
+    pub waits: waitset::WaitSet,
+    /// The apps frozen when the waits were last looked at (a change looks at all of them).
+    frozen_seen: u32,
     usb_serial: u32,
     /// Audio is installed, so its PCM ring is mapped at 0x09100000.
     pub audio: bool,
@@ -498,6 +513,9 @@ impl Runtime {
             contact: None,
             last_poll: 0,
             stats: Stats::default(),
+            meter: meter::Meter { current: meter::OTHER, ..Default::default() },
+            waits: waitset::WaitSet::default(),
+            frozen_seen: 0,
             audio: false,
             camera: false,
             // Radio (handset) or the emulator's host relay serves the socket
@@ -890,6 +908,8 @@ impl Runtime {
     /// Tear an app down: its threads stop and its memory returns to the pool.
     pub fn reap(&mut self, index: usize) {
         let Some(mut app) = self.apps[index].take() else { return };
+        // Its descriptors close with it: their peers' waits may end.
+        self.waits.full();
         // Its parent learns its wait status (syscall.rs, processes).
         self.proc_ended(&app);
         // Its wake lock, if it held one, ends with it.
@@ -937,6 +957,7 @@ impl Runtime {
         if held && t.reply.is_some() {
             t.wait = Some(Wait::Held { result });
             t.deadline = None;
+            self.file_wait(index, slot);
             return;
         }
         let Some(reply) = t.reply.take() else { return };
@@ -1050,40 +1071,136 @@ impl Runtime {
     /// Wake threads whose wait finished or timed out.
     fn check_waiters(&mut self) {
         let now = sys::now_ns();
-        for index in 0..MAX_APPS {
+        // An app frozen or thawed since the last look: its waits were not
+        // followed meanwhile, so look at every one (waitset.rs).
+        let frozen = (0..MAX_APPS).fold(0u32, |m, i| {
+            m | (self.apps[i].as_ref().is_some_and(|a| a.frozen.is_some() || a.life.state == lifecycle::State::Frozen) as u32) << i
+        });
+        if frozen != self.frozen_seen {
+            self.frozen_seen = frozen;
+            self.waits.full();
+        }
+        let due: Vec<waitset::Who> = match self.waits.due(now) {
+            waitset::Due::Some(v) => v,
+            waitset::Due::All => {
+                let mut all = Vec::new();
+                for (index, app) in self.apps.iter().enumerate() {
+                    let Some(app) = app.as_ref() else { continue };
+                    for (slot, t) in app.threads.iter().enumerate() {
+                        if t.wait.is_some() {
+                            all.push((index, slot));
+                        }
+                    }
+                }
+                for &(index, slot) in &all {
+                    self.file_wait(index, slot);
+                }
+                all
+            }
+        };
+        for (index, slot) in due {
             let Some(app) = self.apps[index].as_ref() else { continue };
             // Neither a Shield freeze nor a lifecycle freeze serves waits.
             if app.frozen.is_some() || app.life.state == lifecycle::State::Frozen {
                 continue;
             }
+            let Some(t) = app.threads.get(slot) else { continue };
+            let Some(wait) = t.wait.clone() else {
+                self.waits.forget((index, slot));
+                continue;
+            };
+            let deadline = t.deadline;
             contain::STATE.serve(index); // finishing this app's waits is work for it
-            let waiting: Vec<(usize, Wait, Option<u64>)> = app
-                .threads
-                .iter()
-                .enumerate()
-                .filter_map(|(i, t)| t.wait.clone().map(|w| (i, w, t.deadline)))
-                .collect();
-            for (slot, wait, deadline) in waiting {
-                if let Some(result) = self.ready(index, &wait) {
-                    self.wake(index, slot, result);
-                } else if deadline.map_or(false, |d| now >= d) {
-                    let result = match wait {
-                        Wait::Futex { .. } => syscall::ETIMEDOUT,
-                        Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep => 0,
-                        Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
-                        Wait::Accept { .. } => syscall::EAGAIN,
-                        Wait::Connect { .. } => -110,
-                        Wait::Frozen | Wait::Consent { .. } => syscall::EACCES,
-                        Wait::Present { result } | Wait::Held { result } => result,
-                        Wait::Vsync { .. } => 0,
-                        Wait::Signal => syscall::EAGAIN,
-                        Wait::Sync { .. } => syscall::EIO,
-                    };
-                    self.wake(index, slot, result);
+            self.meter.rechecks += 1;
+            memory::new_call();
+            let keys = self.wait_keys(index, &wait);
+            if let Some(result) = self.ready(index, &wait) {
+                self.meter.woken += 1;
+                self.wake(index, slot, result);
+                self.waits.forget((index, slot));
+                // What it took or freed (a pipe read, a socket's room) may end another wait.
+                for &k in keys.iter().flatten() {
+                    self.waits.touch(k);
                 }
+            } else if deadline.map_or(false, |d| now >= d) {
+                let result = match wait {
+                    Wait::Futex { .. } => syscall::ETIMEDOUT,
+                    Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep | Wait::Yield => 0,
+                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
+                    Wait::Accept { .. } => syscall::EAGAIN,
+                    Wait::Connect { .. } => -110,
+                    Wait::Frozen | Wait::Consent { .. } => syscall::EACCES,
+                    Wait::Present { result } | Wait::Held { result } => result,
+                    Wait::Vsync { .. } => 0,
+                    Wait::Signal => syscall::EAGAIN,
+                    Wait::Sync { .. } => syscall::EIO,
+                };
+                self.wake(index, slot, result);
+                self.waits.forget((index, slot));
+            } else {
+                self.waits.refile((index, slot), keys.as_deref());
             }
         }
         contain::STATE.done();
+    }
+
+    /// File a waiting thread in the wait set: under the objects its wait
+    /// depends on, or to be looked at every pass, and by its deadline.
+    pub fn file_wait(&mut self, index: usize, slot: usize) {
+        let Some(t) = self.apps[index].as_ref().and_then(|a| a.threads.get(slot)) else { return };
+        let Some(wait) = t.wait.as_ref() else { return };
+        let deadline = t.deadline;
+        let keys = self.wait_keys(index, wait);
+        self.waits.park((index, slot), keys.as_deref(), deadline);
+    }
+
+    /// The objects a wait depends on (waitset.rs); None when it can end
+    /// without a call of this loop's touching it (a network socket, the
+    /// audio ring, the panel, a prompt): it is looked at every pass.
+    /// Futexes, sleeps and signal waits have none: syscall.rs ends them,
+    /// or their deadline does.
+    fn wait_keys(&self, index: usize, w: &Wait) -> Option<Vec<waitset::Key>> {
+        let app = self.apps[index].as_ref()?;
+        let mut out = Vec::new();
+        let fd = |fd: i32, out: &mut Vec<waitset::Key>| match app.fds.get(fd as usize) {
+            Some(Some(f)) => file_keys(f, out),
+            // Closed: the look answers at once.
+            _ => true,
+        };
+        let followed = match w {
+            Wait::Futex { .. } | Wait::Sleep | Wait::Signal | Wait::Frozen => true,
+            Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
+            Wait::Poll { fds, .. } => fds.iter().all(|&(f, _)| f < 0 || fd(f, &mut out)),
+            Wait::Epoll { epfd, .. } => match app.fds.get(*epfd as usize) {
+                Some(Some(e)) => {
+                    out.push(Rc::as_ptr(e) as *const u8 as usize as u64);
+                    match e.try_borrow().as_deref().map(|e| &e.kind) {
+                        Ok(device::Kind::Epoll { interest, .. }) => interest.iter().all(|&(f, _, _)| fd(f, &mut out)),
+                        _ => false,
+                    }
+                }
+                _ => true,
+            },
+            _ => false,
+        };
+        followed.then_some(out)
+    }
+
+    /// A system call by app `index` with these arguments may change the
+    /// objects behind any of them that is one of its descriptors: their
+    /// keys (waitset.rs), taken before the call (a close ends the descriptor).
+    /// An argument that only looks like a descriptor costs a look, no more.
+    pub fn arg_keys(&self, index: usize, args: &[u32]) -> Vec<waitset::Key> {
+        let mut out = Vec::new();
+        let Some(app) = self.apps[index].as_ref() else { return out };
+        for &a in args {
+            if let Some(Some(f)) = app.fds.get(a as usize) {
+                if !file_keys(f, &mut out) {
+                    // Not followed by keys: whoever waits on it is looked at every pass anyway.
+                }
+            }
+        }
+        out
     }
 
     /// After a fault in this process (a panic, a bad pointer) the supervisor
@@ -1280,6 +1397,9 @@ impl Runtime {
                 true
             } else {
                 let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+                #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
+                let rt_who = ();
+                #[cfg(not(all(target_os = "none", not(target_arch = "aarch64"))))]
                 let rt_who = vfs::Who { owner: String::new(), origin: 0, manifest: String::new() };
                 if offset == 0 {
                     let mut cur = String::from("/data");
@@ -1378,6 +1498,9 @@ impl Runtime {
             let mut b = [0u8; 8];
             entropy.fill(&mut b).then(|| u64::from_le_bytes(b))
         });
+        // The new wall clock, if it moved, to every AArch64 app's vDSO.
+        #[cfg(target_arch = "aarch64")]
+        self.publish_clock();
         self.usb_requests();
         self.usb_installs();
         let t1 = sys::now_ns();
@@ -1605,45 +1728,41 @@ impl Runtime {
                     }
                     continue;
                 }
+                let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
+                memory::new_call();
                 self.handle_fault(r);
                 contain::STATE.done();
+                self.meter.served(sys::now_ns().wrapping_sub(t), meter::PROCMGR.count() - h);
                 handled += 1;
             }
+            self.meter.passes += 1;
             // Timers, and signals for threads not in a call (syscall.rs): with
             // fewer than 64 handled, the fault queue was found empty.
             self.signal_pass(handled < 64);
             let now = sys::now_ns();
-            self.stats.loops += 1;
-            self.stats.faults += handled as u64;
             if self.stats.since == 0 {
                 self.stats.since = now;
             }
             if now.wrapping_sub(self.stats.since) >= 30_000_000_000 && self.apps.iter().any(|a| a.is_some()) {
-                let secs = (now - self.stats.since) / 1_000_000_000;
                 let (blocks, free) = heap::HEAP.stats();
                 let waiting: usize = self.apps.iter().flatten().map(|a| a.threads.iter().filter(|t| t.wait.is_some()).count()).sum();
                 let threads: usize = self.apps.iter().flatten().map(|a| a.threads.iter().filter(|t| t.alive).count()).sum();
-                // The four busiest calls, picked by hand: a sort here costs kilobytes of code.
-                let mut calls = core::mem::take(&mut self.stats.calls);
-                let mut top = String::new();
-                for _ in 0..4 {
-                    let mut best = 0;
-                    for j in 1..calls.len() {
-                        if calls[j].1 > calls[best].1 {
-                            best = j;
-                        }
-                    }
-                    let Some(c) = calls.get_mut(best).filter(|c| c.1 != 0) else { break };
-                    top += &alloc::format!("{}:{}/s ", c.0, c.1 as u64 / secs);
-                    c.1 = 0;
-                }
+                // The loop's account (meter.rs), unless a `loop` command
+                // (tools/loop_bench.py) is reading it in windows of its own.
+                let account = if now.wrapping_sub(self.stats.meter_asked) > 60_000_000_000 {
+                    let r = self.meter.report(now, meter::PROCMGR.take());
+                    self.meter = meter::Meter { since: now, current: meter::OTHER, ..Default::default() };
+                    r
+                } else {
+                    String::new()
+                };
                 log!(
-                    "stats: {} loops/s, asleep {}%, {} faults/s [{}], slowest poll {} us (ticks {} focus {} touch {} write-back {}), slowest pass {} us, {} threads ({} waiting), heap {} free blocks {} KiB",
-                    self.stats.loops / secs, self.stats.slept_ns / 10_000_000 / secs, self.stats.faults / secs, top.trim_end(), self.stats.slowest_poll / 1000,
+                    "stats: {} slowest poll {} us (ticks {} focus {} touch {} write-back {}), {} threads ({} waiting), heap {} free blocks {} KiB",
+                    account.trim_end(), self.stats.slowest_poll / 1000,
                     self.stats.slowest_step[0] / 1000, self.stats.slowest_step[1] / 1000, self.stats.slowest_step[2] / 1000, self.stats.slowest_step[3] / 1000,
-                    self.stats.slowest_pass / 1000, threads, waiting, blocks, free / 1024
+                    threads, waiting, blocks, free / 1024
                 );
-                self.stats = Stats { since: now, ..Stats::default() };
+                self.stats = Stats { since: now, meter_asked: self.stats.meter_asked, ..Stats::default() };
                 // The eMMC's throughput so far, once the write-back is idle (the
                 // request would wait behind it).
                 #[cfg(target_os = "none")]
@@ -1656,9 +1775,10 @@ impl Runtime {
                 }
             }
             if self.stats.pass_start != 0 {
-                self.stats.slowest_pass = self.stats.slowest_pass.max(now.wrapping_sub(self.stats.pass_start));
+                self.meter.slowest_pass_ns = self.meter.slowest_pass_ns.max(now.wrapping_sub(self.stats.pass_start));
             }
             self.stats.pass_start = now;
+            let rest = sys::now_ns();
             // Poll Runtime often while an app runs or the app list is on screen;
             // otherwise rarely, so an idle Open Runtime costs the other processes little.
             let busy = self.focused || self.apps.iter().any(|a| a.is_some());
@@ -1666,7 +1786,9 @@ impl Runtime {
             if now.wrapping_sub(self.last_poll) >= interval {
                 self.last_poll = now;
                 self.poll_runtime();
-                self.stats.slowest_poll = self.stats.slowest_poll.max(sys::now_ns().wrapping_sub(now));
+                let took = sys::now_ns().wrapping_sub(now);
+                self.stats.slowest_poll = self.stats.slowest_poll.max(took);
+                self.meter.slowest_poll_ns = self.meter.slowest_poll_ns.max(took);
             }
             self.power_tick(now);
             self.drain_touch();
@@ -1696,7 +1818,10 @@ impl Runtime {
                     sys::relieve();
                 }
             }
+            let t = sys::now_ns();
+            self.meter.rest_ns += t.wrapping_sub(rest);
             self.check_waiters();
+            self.meter.wait_ns += sys::now_ns().wrapping_sub(t);
             if now.wrapping_sub(self.last_sentinel) >= 100_000_000 {
                 self.last_sentinel = now;
                 self.shield_tick(now);
@@ -1710,7 +1835,10 @@ impl Runtime {
                 // An app on another core can keep this loop busy, above the
                 // services on their own core: let them run once.
                 busy_since = 0;
+                let t = sys::now_ns();
                 sys::relieve();
+                self.meter.reliefs += 1;
+                self.meter.relief_ns += sys::now_ns().wrapping_sub(t);
             }
         }
     }
@@ -1731,14 +1859,17 @@ impl Runtime {
         let r = sys::receive(true);
         sys::timer_disarm();
         let woke = sys::now_ns();
-        self.stats.slept_ns += woke - now;
+        self.meter.slept_ns += woke - now;
         self.stats.pass_start = 0; // a pass measures work, not sleep
         if r.badge & sys::TOUCH_BADGE != 0 {
             self.ring.signalled = true;
         }
         if r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0 {
+            let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
+            memory::new_call();
             self.handle_fault(r);
             contain::STATE.done();
+            self.meter.served(sys::now_ns().wrapping_sub(t), meter::PROCMGR.count() - h);
         }
     }
 
@@ -1766,17 +1897,24 @@ impl Runtime {
                 let wait = if scanout::ready() { self.beam.wait_ns(y0, y1).max(50_000) } else { 2_000_000 };
                 wake = wake.min(now + wait);
             }
-            for t in app.threads.iter().filter(|t| t.alive) {
-                let Some(w) = &t.wait else { continue };
-                if let Some(d) = t.deadline {
-                    wake = wake.min(d);
-                }
-                match w {
-                    Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } => {}
-                    Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
-                    w if !polled(app, w) => {}
-                    _ => wake = wake.min(now + 2_000_000),
-                }
+        }
+        // Deadlines from the wait set, and the waits looked at every pass
+        // (waitset.rs): never a walk over every thread.
+        if let Some(d) = self.waits.next_deadline() {
+            wake = wake.min(d);
+        }
+        if self.waits.pending() {
+            wake = now; // touches from this pass: look again before sleeping
+        }
+        for (index, slot) in self.waits.every_pass() {
+            let Some(app) = self.apps[index].as_ref().filter(|a| a.life.state != lifecycle::State::Frozen) else { continue };
+            let Some(w) = app.threads.get(slot).and_then(|t| t.wait.as_ref()) else { continue };
+            match w {
+                Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } => {}
+                Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
+                Wait::Yield => wake = now,
+                w if !polled(app, w) => {}
+                _ => wake = wake.min(now + 2_000_000),
             }
         }
         if let Some(t) = self.signal_wake(now) {
@@ -1796,6 +1934,23 @@ impl Runtime {
 /// Whether fd's readiness can change without this loop doing it (a socket,
 /// the audio or microphone ring, camera frames, Bluetooth), so a wait on it
 /// needs polling. Unknown kinds count as such.
+/// The objects a descriptor's readiness depends on, pushed to `out`
+/// (waitset.rs); false when it can change without a call of this loop's
+/// touching it. A pipe's or socket pair's ends share their buffer's key.
+fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
+    use device::Kind::*;
+    let Ok(b) = f.try_borrow() else { return false };
+    match &b.kind {
+        Pipe { buffer, .. } => out.push(Rc::as_ptr(buffer) as *const u8 as usize as u64),
+        Tcp { slot: None, lo: Some(loopback::Lo::Conn(e)), .. } => out.push(e.key()),
+        EventFd { .. } | Epoll { .. } | File { .. } | Dir { .. } | Log | Null | Random | Screen | MemFd { .. } => {
+            out.push(Rc::as_ptr(f) as *const u8 as usize as u64)
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn external(app: &App, fd: i32) -> bool {
     use device::Kind::*;
     app.fds.get(fd as usize).and_then(|f| f.as_ref()).is_some_and(|f| {
@@ -2059,29 +2214,17 @@ impl Runtime {
 #[derive(Default)]
 pub struct Stats {
     since: u64,
-    /// The busiest system calls: (number, count).
-    calls: Vec<(u32, u32)>,
+    /// When the `loop` command last read the meter (device.rs).
+    meter_asked: u64,
     /// The slowest step of a Runtime poll: its ticks (Wi-Fi, Bluetooth,
     /// network time, USB requests: a program USB starts is loaded here),
     /// focus, touch; and the slowest write-back pass (data.rs `flush`).
     slowest_step: [u64; 4],
-    loops: u64,
-    faults: u64,
     slowest_poll: u64,
-    slowest_pass: u64,
     pass_start: u64,
-    /// Time spent asleep waiting for events (with the timer).
-    slept_ns: u64,
 }
 
 impl Stats {
-    pub fn count(&mut self, number: u32) {
-        if let Some(c) = self.calls.iter_mut().find(|c| c.0 == number) {
-            c.1 += 1;
-        } else if self.calls.len() < 64 {
-            self.calls.push((number, 1));
-        }
-    }
     fn step(&mut self, i: usize, ns: u64) {
         self.slowest_step[i] = self.slowest_step[i].max(ns);
     }

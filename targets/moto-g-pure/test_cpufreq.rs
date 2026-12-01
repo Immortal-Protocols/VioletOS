@@ -561,6 +561,17 @@ fn the_load_meter() {
     m0.load(100, c(1, 26_000, 0));
     let one = sensors::meter_read(1, |w| if w >= 0xf20 / 4 { 0 } else { page[w] }).1;
     assert_eq!(sensors::busier(m0.load(200, c(2, 52_000, 13_000)), m1.load(200, one)), Some(50));
+    // Four cores metered (Storage on 2 and Radio on 3, service_core.h): the
+    // busiest, and cores whose meter never ran give no figure.
+    assert_eq!(sensors::METERS, 4);
+    assert_eq!(sensors::busiest(&[Some(10), Some(20), Some(85), None]), Some(85));
+    assert_eq!(sensors::busiest(&[Some(10), None, None, None]), Some(10));
+    assert_eq!(sensors::busiest(&[None; 4]), None);
+    // Core 3's meter is the last in the page: 0xf60 to 0xf78.
+    let mut page = [0u32; 1024];
+    page[0xf60 / 4..0xf60 / 4 + 6].copy_from_slice(&[6, 3, 0x40, 0, 0x10, 0]);
+    assert_eq!(sensors::meter_read(3, |w| page[w]), (6, c(3, 0x40, 0x10), 6));
+    assert!(0xf00 + 0x20 * (sensors::METERS - 1) + 24 <= 0x1000);
 }
 
 /// The hang on the phone (November 29, 2026): the governor's climb from the

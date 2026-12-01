@@ -43,7 +43,12 @@ enum { open_base = 0xc0000000u, open_size = 0x20000000u };
 // The camera writes frames to 4 MiB at 0xe0000000 (services/camera), likewise
 // only if no reservation touches it.
 enum { camera_base = 0xe0000000u, camera_size = 0x400000u };
-static int open_memory_ok = 1, camera_memory_ok = 1;
+// Storage's DMA window (targets/moto-g-pure/emmc.rs `dma`): the eMMC
+// controller's descriptors and a 64 KiB bounce buffer, right after Camera's
+// frames and below the first pool piece above them (moto_pool.h), likewise
+// only if no reservation touches it.
+enum { storage_dma_base = 0xe0400000u, storage_dma_size = 0x11000u };
+static int open_memory_ok = 1, camera_memory_ok = 1, storage_dma_ok = 1;
 static uint32_t initrd_start, initrd_end, open_conflicts;
 static uint32_t open_conflict[2];
 static void check_open(uint64_t base, uint64_t size)
@@ -55,6 +60,8 @@ static void check_open(uint64_t base, uint64_t size)
     }
     if (size && base < (uint64_t)camera_base + camera_size && base + size > camera_base)
         camera_memory_ok = 0;
+    if (size && base < (uint64_t)storage_dma_base + storage_dma_size && base + size > storage_dma_base)
+        storage_dma_ok = 0;
 }
 // The live reservations as the device tree hands them over, for USB
 // Diagnostics (request 0x5d, moto-debug `reservations`): "RSV1", the count,
@@ -214,6 +221,38 @@ static int boot_token(const char *s,int n,const char *token) {
             (s[i+k]==' ' || s[i+k]=='\n' || !s[i+k])) return 1;
     }
     return 0;
+}
+// This unit's serial number (androidboot.serialno in Motorola's
+// mmi,bootconfig or the bootargs), for a Wi-Fi address that is the same at
+// every boot: the chip reports none, and a new random one each boot took a
+// new DHCP lease each time, until the router had none left (the supervisor's
+// RADIO_STATION_ADDRESS, targets/moto-g-pure/wlan_axi.rs). Left at
+// 0x43ffff50: "SN" and 1 if found, then the serial's 64-bit FNV-1a, low
+// word first. The serial is no secret (the phone's label shows it).
+static void serial_handoff(const void *dt) {
+    volatile uint32_t *out = (volatile uint32_t *)0x43ffff50;
+    out[0] = 0x534e0000u;
+    out[1] = out[2] = 0;
+    static const char key[] = "androidboot.serialno=";
+    unsigned k = sizeof key - 1;
+    int chosen = fdt_path_offset(dt, "/chosen"), n;
+    const char *props[] = {"mmi,bootconfig", "bootargs"};
+    for (unsigned p = 0; p < 2; p++) {
+        const char *s = fdt_getprop(dt, chosen, props[p], &n);
+        if (!s) continue;
+        for (int i = 0; i + (int)k < n; i++) {
+            if ((i && s[i - 1] != ' ' && s[i - 1] != '\n') || memcmp(s + i, key, k)) continue;
+            uint64_t h = 0xcbf29ce484222325ull;
+            unsigned len = 0;
+            for (int j = i + (int)k; j < n && s[j] && s[j] != ' ' && s[j] != '\n'; j++, len++)
+                h = (h ^ (unsigned char)s[j]) * 0x100000001b3ull;
+            if (len < 4) continue;
+            out[1] = (uint32_t)h;
+            out[2] = (uint32_t)(h >> 32);
+            out[0] = 0x534e0001u;
+            return;
+        }
+    }
 }
 // The chip's speed bin, for Power's operating points (targets/moto-g-pure/
 // cpufreq.rs `cpu_level`): LK passes the eFuse words it read as /chosen
@@ -547,6 +586,7 @@ void prepare(const void *dt)
     if (length <= 0x1ff800) reserved_handoff();
 #endif
     devinfo_handoff(dt);
+    serial_handoff(dt);
     i2c_handoff(dt);
     dram_handoff(dt);
     unsigned profile=radio_profile(dt);
@@ -576,6 +616,18 @@ void prepare(const void *dt)
         *(volatile unsigned *)0x43ffffec = 0x4e45504f;
     }
     *(volatile unsigned *)0x43ffffd4 = camera_memory_ok ? 0x4d4d4143u : 0; // "CAMM"
+    *(volatile unsigned *)0x43ffffac = storage_dma_ok ? 0x414d4453u : 0; // "SDMA"
+#ifdef __aarch64__
+    // "ISAR" and ID_AA64ISAR0_EL1's low word, which EL0 cannot read: Storage
+    // uses the AES instructions for XTS when its AES field says they are
+    // there (services/storage/crypt/aes.rs).
+    {
+        uint64_t isar0;
+        __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+        *(volatile unsigned *)0x43ffffa8 = (uint32_t)isar0;
+        *(volatile unsigned *)0x43ffffa4 = 0x52415349u;
+    }
+#endif
 #ifdef __aarch64__
     // "POOL" and the pool pieces no reservation touches (moto_pool.h); the
     // first and last are the open apps' window's, so only with "OPEN".

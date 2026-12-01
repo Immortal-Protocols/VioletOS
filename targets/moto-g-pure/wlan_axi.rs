@@ -1,6 +1,6 @@
 //! Polled Connac AXI transport. Only the dedicated, uncached Moto DMA pool
 //! supplies descriptor and payload addresses. One command can be in flight.
-use super::radio_io::{barrier, byte, expired, now, put, rd, wr};
+use super::radio_io::{barrier, expired, now, rd, wr};
 use super::{passive_scan, pmf, softap, wlan_download};
 use wlan_download::Transport;
 const DMA: usize = 0x09c00000;
@@ -11,7 +11,15 @@ const OWN: usize = 0x09012000;
 const SYNC: usize = 0x09013140;
 const GLO: usize = PDMA + 0x208;
 const RINGS: [usize; 4] = [PDMA + 0x330, PDMA + 0x3f0, PDMA + 0x400, PDMA + 0x410];
-const SLOTS: usize = 16;
+/// Descriptors in each ring: the command and data transmit rings (0, 1)
+/// hold 16; the two receive rings 128, so frames that arrive between two of
+/// Radio's passes (a 64 KiB TCP window is 45 of them) wait instead of being
+/// dropped. A descriptor ring is one page (256 descriptors at most).
+const TX_SLOTS: usize = 16;
+const RX_SLOTS: usize = 128;
+const fn slots(r: usize) -> usize {
+    if r >= 2 { RX_SLOTS } else { TX_SLOTS }
+}
 const BUF: usize = 4096;
 /// The largest management frame `send_management` takes (an SAE commit with
 /// an anti-clogging token, sae.rs BODY_MAX, and its header).
@@ -30,9 +38,13 @@ fn await_bits(addr: usize, mask: u32, want: u32, ms: u32) -> bool {
 fn desc(r: usize, i: usize) -> usize {
     DMA + r * 0x1000 + 16 * i
 }
+/// Each descriptor's buffer: the rings' buffers one after another from 64 KiB
+/// into the pool (1.2 MiB of its 3 MiB in all).
 fn payload(r: usize, i: usize) -> usize {
-    0x10000 + (r * SLOTS + i) * BUF
+    let before = if r <= 2 { r * TX_SLOTS } else { 2 * TX_SLOTS + RX_SLOTS };
+    0x10000 + (before + i) * BUF
 }
+const _: () = assert!(RX_SLOTS * 16 <= 0x1000 && 0x10000 + (2 * TX_SLOTS + 2 * RX_SLOTS) * BUF <= 3 << 20);
 pub struct Axi {
     cursor: [usize; 4],
     rx: [u8; BUF],
@@ -139,7 +151,7 @@ impl Axi {
         wr(PDMA + 0x160, self.sleep_ack | 16);
         wr(PDMA + 0x260, 0x00020002);
         for (r, reg) in RINGS.into_iter().enumerate() {
-            for i in 0..SLOTS {
+            for i in 0..slots(r) {
                 let d = desc(r, i);
                 wr(d, PA + payload(r, i) as u32);
                 wr(
@@ -154,10 +166,10 @@ impl Axi {
                 wr(d + 12, 0);
             }
             wr(reg, PA + (r * 0x1000) as u32);
-            wr(reg + 8, if r >= 2 { SLOTS as u32 - 1 } else { 0 });
-            wr(reg + 4, SLOTS as u32);
+            wr(reg + 8, if r >= 2 { slots(r) as u32 - 1 } else { 0 });
+            wr(reg + 4, slots(r) as u32);
             if rd(reg) != PA + (r * 0x1000) as u32
-                || rd(reg + 4) & 0xffff != SLOTS as u32
+                || rd(reg + 4) & 0xffff != slots(r) as u32
                 || rd(reg + 12) & 0xffff != 0
             {
                 return Err(33);
@@ -171,7 +183,17 @@ impl Axi {
         }
         Ok(())
     }
+    /// Hand `frame` to the chip on ring `r` and wait until it has been sent.
     fn send(&mut self, r: usize, frame: &[u8]) -> Result<(), u32> {
+        self.post(r, frame, true)
+    }
+    /// Hand `frame` to the chip on ring `r`; with `wait`, until it has been
+    /// sent. Without, the next use of the descriptor waits for it instead, so
+    /// up to a ring of data frames (TCP segments and acknowledgements) are in
+    /// flight while Radio goes on receiving. Commands, key frames and
+    /// management frames wait: what follows them (installing keys, say)
+    /// depends on their having gone.
+    fn post(&mut self, r: usize, frame: &[u8], wait: bool) -> Result<(), u32> {
         if frame.len() > BUF {
             return Err(34);
         }
@@ -182,18 +204,23 @@ impl Axi {
             ((r as u32) << 24) | ((i as u32) << 16) | (frame.len() as u32),
         );
         super::radio_io::trace(4, rd(GLO));
-        if rd(d + 4) >> 31 == 0 {
+        if rd(d + 4) >> 31 == 0 && !await_bits(d + 4, 0x80000000, 0x80000000, 500) {
             return Err(34);
         }
+        // A word at a time: the pool is uncached, and each access is a bus
+        // transaction (a byte at a time cost four times as many).
         let off = payload(r, i);
-        for (k, b) in frame.iter().enumerate() {
-            put(DMA + off + k, *b);
+        for (k, chunk) in frame.chunks(4).enumerate() {
+            let mut w = [0; 4];
+            w[..chunk.len()].copy_from_slice(chunk);
+            wr(DMA + off + 4 * k, u32::from_le_bytes(w));
         }
+        barrier();
         wr(d + 4, 0x40000000 | ((frame.len() as u32) << 16));
-        let next = (i + 1) % SLOTS;
+        let next = (i + 1) % slots(r);
         wr(RINGS[r] + 8, next as u32);
         self.cursor[r] = next;
-        if !await_bits(d + 4, 0x80000000, 0x80000000, 500) {
+        if wait && !await_bits(d + 4, 0x80000000, 0x80000000, 500) {
             super::radio_io::trace(5, rd(RINGS[r] + 12));
             return Err(35);
         }
@@ -211,12 +238,14 @@ impl Axi {
         if n == 0 || n > BUF || flag & 0x40000000 == 0 {
             return Err(36);
         }
-        for (k, b) in self.rx[..n].iter_mut().enumerate() {
-            *b = byte(DMA + payload(r, i) + k);
+        // A word at a time (see `post`); the buffer is BUF bytes, a multiple of 4.
+        let base = DMA + payload(r, i);
+        for (k, w) in self.rx[..(n + 3) & !3].chunks_exact_mut(4).enumerate() {
+            w.copy_from_slice(&rd(base + 4 * k).to_le_bytes());
         }
         wr(d + 4, (BUF as u32) << 16);
         wr(RINGS[r] + 8, i as u32);
-        self.cursor[r] = (i + 1) % SLOTS;
+        self.cursor[r] = (i + 1) % slots(r);
         Ok(Some(n))
     }
     pub fn shutdown(&mut self) -> bool {
@@ -286,11 +315,18 @@ impl Axi {
             let mut mac: [u8; 6] = event[20..26].try_into().unwrap();
             if mac == [0; 6] || mac[0] & 1 != 0 {
                 // Ellis can provide the permanent address outside the NIC.
-                // Configure a locally administered unicast address for this session.
-                if !super::radio_io::address_entropy(&mut mac) {
-                    return Err(45);
+                // A locally administered unicast address, the same at every
+                // boot (from the unit's serial: `stable_address`): a new one
+                // each boot took a new DHCP lease each time, until the router
+                // had none left to give. Random only without the serial.
+                if let Some(seed) = super::radio_io::station_seed() {
+                    mac = stable_address(seed);
+                } else {
+                    if !super::radio_io::address_entropy(&mut mac) {
+                        return Err(45);
+                    }
+                    mac[0] = (mac[0] & !3) | 2;
                 }
-                mac[0] = (mac[0] & !3) | 2;
             }
             return Ok(mac);
         }
@@ -310,7 +346,7 @@ impl Axi {
     ) -> Result<(), u32> {
         let band = match channel {
             1..=11 => 1,
-            36 | 40 | 44 | 48 | 149 | 153 | 157 | 161 | 165 => 2,
+            c if passive_scan::five_ghz(c) => 2,
             _ => return Err(46),
         };
         self.sequence = self.sequence.wrapping_add(1);
@@ -387,9 +423,9 @@ impl Axi {
         ap: &passive_scan::AccessPoint,
         associate: bool,
     ) -> Result<u16, u32> {
-        let mut frame = [0; 128];
+        let mut frame = [0; super::station::REQUEST_MAX];
         let n = super::station::request(ap, self.station, associate, &mut frame);
-        let mut tx = [0; 160];
+        let mut tx = [0; 32 + super::station::REQUEST_MAX];
         tx[..2].copy_from_slice(&((32 + n) as u16).to_le_bytes());
         tx[2] = 12;
         tx[3] = 0x84; // MCU management queue 1
@@ -463,7 +499,7 @@ impl Axi {
         ethernet[6..12].copy_from_slice(if self.ap_mode { &self.ap.bssid } else { &self.station });
         ethernet[12..14].copy_from_slice(&[0x88, 0x8e]);
         ethernet[14..14 + data.len()].copy_from_slice(data);
-        self.transmit_ethernet(&ethernet[..14 + data.len()], self.pairwise_ready)
+        self.transmit_ethernet(&ethernet[..14 + data.len()], self.pairwise_ready, true)
     }
     pub fn send_ip(&mut self, ethernet: &[u8]) -> Result<(), u32> {
         if self.ap_mode {
@@ -477,7 +513,7 @@ impl Axi {
         {
             return Err(54);
         }
-        self.transmit_ethernet(ethernet, !self.open_link)?;
+        self.transmit_ethernet(ethernet, !self.open_link, false)?;
         self.pmf.sent();
         Ok(())
     }
@@ -485,7 +521,7 @@ impl Axi {
     pub fn link_keyed(&self) -> bool {
         self.pairwise_ready
     }
-    fn transmit_ethernet(&mut self, ethernet: &[u8], protected: bool) -> Result<(), u32> {
+    fn transmit_ethernet(&mut self, ethernet: &[u8], protected: bool, wait: bool) -> Result<(), u32> {
         let mut p = [0; 1582];
         let n = 32 + ethernet.len();
         p[..2].copy_from_slice(&(n as u16).to_le_bytes());
@@ -498,7 +534,7 @@ impl Axi {
         }
         p[12..14].copy_from_slice(&((7u16 << 11) | if protected { 2 } else { 0 }).to_le_bytes());
         p[32..n].copy_from_slice(ethernet);
-        self.send(1, &p[..n])
+        self.post(1, &p[..n], wait)
     }
     pub fn poll_data(&mut self, out: &mut [u8], eapol: &mut [u8]) -> Result<(usize, usize), u32> {
         if self.ap_mode {
@@ -778,7 +814,7 @@ impl Axi {
         if frame[..6] != self.peer {
             return Ok(());
         }
-        self.transmit_ethernet(&frame[..ethernet.len()], self.ap.wpa2)
+        self.transmit_ethernet(&frame[..ethernet.len()], self.ap.wpa2, true)
     }
     /// Service management frames and return the next data frame (Ethernet) or EAPOL body.
     pub fn ap_poll(&mut self, out: &mut [u8], eapol: &mut [u8]) -> Result<(usize, usize), u32> {
@@ -952,8 +988,9 @@ impl Axi {
         let scan_id = seq.wrapping_add(1);
         self.sequence = scan_id;
         self.normal_command(3, scan_id, true, &passive_scan::request(scan_id))?;
+        // 120 ms on each of 36 channels (passive_scan.rs), and the firmware's own time.
         let start = now();
-        while !expired(start, 4500) {
+        while !expired(start, 10_000) {
             for r in [2, 3] {
                 if let Some(n) = self.take(r)? {
                     if result.receive(&self.rx[..n], scan_id) {
@@ -987,4 +1024,13 @@ impl Transport for Axi {
         }
         Err(42)
     }
+}
+
+/// The station's Wi-Fi address from this unit's serial-number hash
+/// (radio_io.rs `station_seed`): its low six bytes, locally administered
+/// (bit 1 of the first) and unicast (bit 0 clear), so it can be no vendor's
+/// and no group's.
+pub fn stable_address(seed: u64) -> [u8; 6] {
+    let b = seed.to_le_bytes();
+    [(b[0] & !3) | 2, b[1], b[2], b[3], b[4], b[5]]
 }

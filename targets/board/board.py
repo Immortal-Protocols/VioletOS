@@ -231,6 +231,10 @@ def _condition(text, macros):
     def defined(name):
         if name in macros:
             return True
+        # The "qemu" board is the 32-bit emulator (vm.h sets VM_AARCH64 to 0
+        # there); the handset's file also lists its 64-bit build's windows.
+        if name == "VM_AARCH64" and "VIOLET_QEMU" in macros:
+            return False
         return False if name in BOARD_MACROS.values() else None
     tokens = re.findall(r"defined\s*\(\s*\w+\s*\)|defined\s+\w+|&&|\|\||!|\(|\)|\w+|\S", text)
     position = 0
@@ -424,6 +428,8 @@ FACTS = [
      lambda b: [_region(b, "open_apps", "pa"), _region(b, "open_apps", "size")]),
     (("xt2163dl",), "the camera's frame memory", "boot/loader/loader.c", r"camera_base = (0x[0-9a-f]+)u, camera_size = (0x[0-9a-f]+)u",
      lambda b: [_region(b, "camera", "pa"), _region(b, "camera", "size")]),
+    (("xt2163dl",), "Storage's DMA window", "boot/loader/loader.c", r"storage_dma_base = (0x[0-9a-f]+)u, storage_dma_size = (0x[0-9a-f]+)u",
+     lambda b: [_region(b, "storage_dma", "pa"), _region(b, "storage_dma", "size")]),
     (("xt2163dl",), "the factory boot image", "platform/sel4/loader/build.py", r'hexdigest\(\)=="([0-9a-f]{64})"',
      lambda b: [b["boot"]["factory_boot_sha256"]]),
     (("xt2163dl",), "the AArch64 kernel's timer frequency", "kernel/sel4/aarch64/config.cmake",

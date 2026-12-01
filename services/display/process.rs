@@ -321,7 +321,16 @@ fn counter() -> (u64, u64) {
 
 /// Copy `n` pixels, 32 bytes a pass (as runtime/open/sel4.c `open_copy`).
 #[cfg(target_arch = "aarch64")]
-unsafe fn copy64(mut dst: *mut u32, mut src: *const u32, n: usize) {
+unsafe fn copy64(mut dst: *mut u32, mut src: *const u32, mut n: usize) {
+    // Both surfaces start on page boundaries and use the same row offset.
+    // Fogona scanout is device memory. Align the pair transfers even when a
+    // dirty rectangle starts partway through a row.
+    while n != 0 && (dst as usize & 15) != 0 {
+        dst.write_volatile(src.read_volatile());
+        dst = dst.add(1);
+        src = src.add(1);
+        n -= 1;
+    }
     let blocks = n / 8;
     if blocks > 0 {
         core::arch::asm!(
@@ -341,7 +350,7 @@ unsafe fn copy64(mut dst: *mut u32, mut src: *const u32, n: usize) {
         );
     }
     for _ in 0..n % 8 {
-        dst.write(src.read());
+        dst.write_volatile(src.read_volatile());
         dst = dst.add(1);
         src = src.add(1);
     }
@@ -370,7 +379,7 @@ impl Hardware for Board {
         for y in r.y0..r.y1 {
             let at = (y * W + r.x0) as usize * 4;
             let (src, dst) = ((surface + at) as *const u32, (SCANOUT + at) as *mut u32);
-            // Both cached, ordinary memory: NEON on AArch32 (blit.rs), and
+            // NEON on AArch32 (blit.rs), and
             // 32 bytes a pass with load/store pairs on AArch64.
             #[cfg(target_arch = "arm")]
             unsafe {

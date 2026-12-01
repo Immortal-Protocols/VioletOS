@@ -2,6 +2,8 @@
 #[path = "../mod.rs"]
 mod arch;
 use arch::*;
+// The AArch64 vDSO (vdso64.rs): its image as musl reads it, its code run here.
+mod vdso;
 
 /// A model of how seL4 walks page tables on each port: a frame maps only when
 /// every table level above it exists, a table installs at the outermost

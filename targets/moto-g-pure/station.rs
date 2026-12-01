@@ -32,7 +32,30 @@ pub fn rsne(ap: &AccessPoint, out: &mut [u8; RSN_MAX]) -> usize {
     RSN_MAX
 }
 
-pub fn request(ap: &AccessPoint, station: [u8; 6], associate: bool, out: &mut [u8; 128]) -> usize {
+/// The largest authentication or association request `request` writes.
+pub const REQUEST_MAX: usize = 192;
+
+/// Whether this station joins `ap` as 802.11n (HT, 20 MHz): it is an HT
+/// access point that speaks WMM, without which HT rates are not used.
+pub fn ht(ap: &AccessPoint) -> bool {
+    ap.ht && ap.wmm
+}
+
+/// This station's HT Capabilities element body: 20 MHz only, short guard
+/// interval at 20 MHz, SM power save off, MCS 0-7 (one stream), A-MPDUs of
+/// up to 64 KiB with 4 us between them.
+pub const HT_CAP: [u8; 26] = [
+    0x2c, 0x00, // HT capability information: SM power save disabled (3), SGI 20 MHz.
+    0x17, // A-MPDU parameters: maximum length exponent 3, density 5 (4 us).
+    0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Supported MCS set: 0-7.
+    0, 0, // HT extended capabilities.
+    0, 0, 0, 0, // Transmit beamforming.
+    0, // Antenna selection.
+];
+/// WMM information element body: version 1, no U-APSD.
+const WMM_INFO: [u8; 7] = [0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00];
+
+pub fn request(ap: &AccessPoint, station: [u8; 6], associate: bool, out: &mut [u8; REQUEST_MAX]) -> usize {
     out.fill(0);
     out[0] = if associate { 0 } else { 0xb0 };
     out[4..10].copy_from_slice(&ap.bssid);
@@ -59,16 +82,27 @@ pub fn request(ap: &AccessPoint, station: [u8; 6], associate: bool, out: &mut [u
     if rates.len() > basic {
         ie(50, &rates[basic..]);
     }
-    if ap.open {
-        return pos;
+    // In the standard's order: RSN, HT Capabilities, RSN Extension, and
+    // vendor elements (WMM) last.
+    if !ap.open {
+        let mut rsn = [0; RSN_MAX];
+        let n = rsne(ap, &mut rsn);
+        out[pos..pos + n].copy_from_slice(&rsn[..n]);
+        pos += n;
     }
-    let mut rsn = [0; RSN_MAX];
-    let n = rsne(ap, &mut rsn);
-    out[pos..pos + n].copy_from_slice(&rsn[..n]);
-    pos += n;
-    if let Some(x) = rsnxe(ap) {
+    if ht(ap) {
+        out[pos..pos + 2].copy_from_slice(&[45, HT_CAP.len() as u8]);
+        out[pos + 2..pos + 2 + HT_CAP.len()].copy_from_slice(&HT_CAP);
+        pos += 2 + HT_CAP.len();
+    }
+    if let Some(x) = rsnxe(ap).filter(|_| !ap.open) {
         out[pos..pos + x.len()].copy_from_slice(&x);
         pos += x.len();
+    }
+    if ap.wmm {
+        out[pos..pos + 2].copy_from_slice(&[221, WMM_INFO.len() as u8]);
+        out[pos + 2..pos + 2 + WMM_INFO.len()].copy_from_slice(&WMM_INFO);
+        pos += 2 + WMM_INFO.len();
     }
     pos
 }
@@ -250,6 +284,33 @@ pub fn firmware_peer(ap: &AccessPoint, aid: u16) -> ([u8; 116], [u8; 168]) {
     sta[20] = 2; // Associated.
     sta[51] = 1; // Request the firmware's activation event.
     sta[54..56].copy_from_slice(&[1, 2]);
+    // QoS (WMM) and 802.11n, in gen4m's CMD_UPDATE_STA_RECORD and
+    // CMD_SET_BSS_INFO: ucIsQBSS (BSS 42), the HT bit (index 4) of
+    // ucPhyTypeSet (BSS 55) and ucDesiredPhyTypeSet (station 13), ucIsQoS
+    // (18), and the access point's HT capabilities: ucMcsSet (21),
+    // aucRxMcsBitmask (24-33), u2RxHighestSupportedRate (34), u2HtCapInfo
+    // (40, without 40 MHz: this station uses 20), u2HtExtendedCap (42) and
+    // ucAmpduParam (48).
+    if ap.wmm {
+        bss[42] = 1;
+        sta[18] = 1;
+    }
+    if ht(ap) {
+        const HT: u8 = 1 << 4;
+        bss[55] |= HT;
+        sta[13] |= HT;
+        // What both ends can do: this chip sends one stream (MCS 0-7) at 20
+        // MHz, without LDPC or STBC, so only the short guard interval at 20
+        // MHz (bit 5) and SM power save (bits 2-3) of the access point's
+        // capabilities apply. Offering the firmware its two-stream MCS or
+        // LDPC leaves it sending what nothing receives.
+        let peer = &ap.ht_cap;
+        sta[21] = peer[3] & HT_CAP[3];
+        sta[24] = peer[3] & HT_CAP[3];
+        let info = u16::from_le_bytes([peer[0], peer[1]]) & 0x002c;
+        sta[40..42].copy_from_slice(&info.to_le_bytes());
+        sta[48] = peer[2];
+    }
     (bss, sta)
 }
 

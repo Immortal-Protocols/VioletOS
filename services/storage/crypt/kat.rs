@@ -161,3 +161,32 @@ fn region_keys_match_the_reference() {
     assert_eq!(hex(&sha256(&[cipher_key(&key, DATA).expose()])), "11da99417eeb48773122bfed484af8775aecd6f5f468d3b568f5ee10427a987d");
     assert_eq!(hex(&sha256(&[cipher_key(&key, APPS).expose()])), "24a0b324be6eeb9974830feb146fed65b5cf4cd80c2d10467b3c93e9b0ed1441");
 }
+
+/// The AES-instruction path gives the bitsliced path's answers, sector by
+/// sector, both ways (on an AArch64 host with the instructions).
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn xts_instructions_match_bitsliced() {
+    if !std::arch::is_aarch64_feature_detected!("aes") {
+        return;
+    }
+    let mut key = [0u8; 64];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(97).wrapping_add(13);
+    }
+    let xts = Xts::new(&key);
+    // The IEEE 1619 vector through the instructions.
+    let reference = Xts::new(unhex(KEY)[..].try_into().unwrap());
+    for unit in [0u64, 1, 0xff, 0x1234_5678_9abc] {
+        for (x, seed) in [(&xts, 3u8), (&reference, 200u8)] {
+            let plain: Vec<u8> = (0..512).map(|i| (i as u8).wrapping_mul(seed).wrapping_add(unit as u8)).collect();
+            let mut a = plain.clone();
+            let mut b = plain.clone();
+            x.sector_bitsliced(unit, &mut a, false);
+            unsafe { x.sector_instructions(unit, &mut b, false) };
+            assert_eq!(hex(&a), hex(&b));
+            unsafe { x.sector_instructions(unit, &mut b, true) };
+            assert_eq!(hex(&b), hex(&plain));
+        }
+    }
+}

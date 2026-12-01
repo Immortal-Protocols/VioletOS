@@ -2,11 +2,63 @@
 
 VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button and RT9426A fuel gauge. The daily Audio service drives the two physical speakers and reads the volume rocker. Camera uses a RAM fixture.
 
+The image includes AArch64 CPython 3.12 at `/bin/python3`, its compact
+standard library, and the Violet Python UI module. Install the host build
+dependency with `brew install python@3.12`. The first image build cross-compiles
+the interpreter. When updating an older checkout, build once without
+`--skip-initfs` to replace the cached app image.
+
+
 Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. Files, installed apps and saved Wi-Fi live on the dedicated 500 MiB UFS logical partition, `violetdata`. See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
+
+## Factory ZIP and extracted firmware
+
+The supported Moto G Play 2024 uses the **XT2413-2, fogona, RETUS** Android 14 factory build **U1TFS34.100-35-14-1-21**. The touch and radio extractors check files from this exact release. The ZIP and extracted binaries live under the ignored `build/moto-fogona/` directory.
+
+**On the bring-up Mac**, look in the primary VioletOS checkout first. A linked Git worktree has its own `build/` directory. From the root of either checkout, these commands locate the shared cache and verify the ZIP used for handset testing.
+
+```sh
+fw_cache="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/build/moto-fogona"
+zip_name=XT2413-2_FOGONA_RETUS_14_U1TFS34.100-35-14-1-21_subsidy-DEFAULT_regulatory-DEFAULT_cid50_CFC.xml.zip
+factory_zip="$fw_cache/stock-firmware/$zip_name"
+digest=4526020e38b50bf4d4916c290b28fd38518c57c25cfe6d52ee28c1cedfc5d99f
+printf '%s  %s\n' "$digest" "$factory_zip" | shasum -a 256 -c -
+```
+
+**On a fresh machine**, download the exact filename above from the [lolinet RETUS firmware mirror](https://mirrors.lolinet.com/firmware/lenomola/2024/fogona/official/RETUS/). With the variables above set, run the following if the ZIP is missing. The download is 4,752,464,682 bytes.
+
+```sh
+mkdir -p "$fw_cache/stock-firmware"
+curl -fL --retry 3 -C - -o "$factory_zip.part" \
+  "https://mirrors.lolinet.com/firmware/lenomola/2024/fogona/official/RETUS/$zip_name" &&
+  printf '%s  %s\n' "$digest" "$factory_zip.part" | shasum -a 256 -c - &&
+  mv "$factory_zip.part" "$factory_zip"
+```
+
+| Daily build input | Location relative to `$fw_cache` |
+| --- | --- |
+| Chipone touch firmware | `touch-ref/fw/chipone_firmware.bin` |
+| WLAN firmware including the retail EFS seed | `wlan-firmware-efs.tar` |
+| Audio DSP firmware | `audio-dsp.tar` (generate below if missing) |
+| Speaker amplifier profile | `service-ref/vendor-files/firmware/aw882xx_acf.bin` |
+| Speaker calibration | `service-ref/vendor-files/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb` |
+
+After the shared build prerequisites below, run the extractors for any missing inputs. Touch goes into the **current checkout** where the builder looks for it. WLAN and audio can be shared across worktrees. If the touch binary is already cached, a worktree can copy it to the same relative path under its own `build/moto-fogona/`.
+
+```sh
+py=build/sel4/venv/bin/python
+board=targets/moto-g-play-2024
+"$py" -m pip install lz4 dissect.extfs
+"$py" "$board/extract_touch.py" "$factory_zip"
+"$py" "$board/extract_wlan.py" "$factory_zip" --out "$fw_cache/wlan-firmware-efs.tar"
+"$py" "$board/extract_wlan.py" "$factory_zip" --audio-dsp --out "$fw_cache/audio-dsp.tar"
+```
+
+The two speaker files come from the factory `vendor_a` partition. The bring-up Mac also caches its EROFS image at `$fw_cache/service-ref/vendor-factory.img`. To recover the files from the ZIP on another machine, extract `super.img_sparsechunk.0` through `.43`, pass the chunks in numeric order to Android's `simg2img` to reconstruct `super.img`, then extract `vendor_a` with `lpunpack -p vendor_a`. Use `fsck.erofs --extract="$fw_cache/service-ref/vendor-files" vendor_a.img` on the resulting partition image. The daily builder checks the digests of both files.
 
 ## Reproduce the image
 
-For a daily image, extract the touch firmware below and the [WLAN firmware](#extract-wlan-firmware), then run the board builder with `--wlan-firmware build/moto-fogona/wlan-firmware.tar`. The default timeout of zero keeps the system running.
+For the daily image, prepare the [factory firmware](#factory-zip-and-extracted-firmware) and use the [Music and Wi-Fi build command](#daily-music-playback-with-wi-fi). The default timeout of zero keeps the system running.
 
 From the repository root, follow the AArch64 prerequisites and run
 `make qemu-image` once for the shared build dependencies. The test panel needs
@@ -59,6 +111,8 @@ logical partition metadata, then translates reads and writes through the
 live extent list. On this handset the allocation occupies five extents.
 The first MiB holds checkpoints and private files, the next 128 MiB holds
 installed apps, and VioletFS uses the remaining 371 MiB for `/data`.
+
+**Faster storage (November 30, 2026, temporary boot on ZY22N3S4JG).** Runs of whole 4 KiB blocks now go to UFS as one READ(10)/WRITE(10) of up to 64 KiB through an uncached buffer at 0xc5100000 (Storage's 0x0a010000), checked against the logical partition's extents sector by sector; only the sectors around them still use the one-block path, and a whole block is written without being read first ([ufs.rs](ufs.rs), [storage.rs](storage.rs)). The loader leaves ID_AA64ISAR0_EL1 at +0x200 of the root key page, so XTS uses the AES instructions ([encryption at rest](../../docs/encryption-at-rest.md)). USB status shows Storage's runs as `disk_rd_sect`, `disk_rd_ms`, `disk_wr_sect` and `disk_wr_ms`. On the handset Storage read 7,213 KiB in 180 ms (40 MB/s), `/data` and the sealed app directory opened unchanged, and the installed apps loaded in 1.93 s against 3.34 s for the same build with the old per-sector path and the bitsliced cipher.
 
 Provisioning on a different handset changes Android’s dynamic partition
 metadata. Inspect both slot layouts with Android’s `lpdump --slot=0` and
@@ -267,6 +321,21 @@ after the lease, and Android subsequently reported a watchdog reset.
 A host replay also verified that an RMTFS
 reply blocked by the transmit queue or a missing peer receive buffer is
 sent once when capacity returns.
+
+### Wi-Fi throughput
+
+Measured on November 30, 2026 on ZY22N3S4JG (RAM trials with `fastboot boot`), a few meters from a dual-band WPA2 router whose 5 GHz radio sits on DFS channel 132: Radio itself downloaded 20 MB three times over one lwIP connection from a server on a Mac on the same network, which timed the transfers and read macOS's TCP_CONNECTION_INFO (a measurement-only build, not in the tree).
+
+| Build | Download | Round trip | Retransmitted |
+| --- | --- | --- | --- |
+| main at `bd68ec7` | 13.7-14.2 Mbps | 7 ms | 1.1-1.3% |
+| DFS scan, 5 GHz first, 32-frame queue, no receive naps | 26.7-27.4 Mbps | 2-5 ms | 0 |
+| And 64 KiB socket rings | 41.5-42.3 Mbps | 10-15 ms | 0 |
+
+- **Band.** The WMI scan ([modem_smem.c](wlan/modem_smem.c)) listens on DFS channels 52-64 and 100-144 as well (passive, DFS-flagged), Settings lists a network's 5 GHz row first, and a network saved on its 2.4 GHz radio is joined on a 5 GHz one with the same name and security ([scan.rs](wlan/scan.rs) `faster`).
+- **Receive path.** `radio_l2_recv` no longer naps 1 ms when its queue is empty (it did after every batch of frames), Radio's loop naps only when a pass took no frames ([service.rs](wlan/service.rs)), and the queue of received Ethernet frames holds 32 instead of 8 ([fogona-wpa-wire.inc](wlan/fogona-wpa-wire.inc)): one HTT indication carries many, and past the queue they were dropped and resent.
+- **Window.** Open apps' sockets have 64 KiB receive rings here too (`wide_sockets` in [net.rs](../../runtime/open/net.rs), `VIOLET_WIDE_SOCKETS` for Radio's [sockets.c](../moto-g-pure/ip/sockets.c) and lwIP's window). The 0x24d000-byte region sits in clean DRAM at `0xc4000000` (`FG_PA_NET`, below the scratch region), mapped by the first rows of `fg_ram_devices`, and the [loader](loader/loader.c) zeroes it at every boot so no slot of an earlier boot survives. With it the round trip grows to 10-15 ms with no loss: frames now queue in Radio's own receive path rather than on the air.
+- **802.11n** (HT20 in the vdev's channel and the peer's WMI_PEER_ASSOC: QoS and HT flags, MCS 0-7, the short guard interval, values from Linux's ath10k) was tried at both windows: 21.7-23.8 Mbps at 16 KiB and 36.7-37.0 Mbps at 64 KiB, below legacy rates each time, so it is not in this build. The firmware handles block-ack sessions itself.
 
 ### Kernel console freeze
 
@@ -499,12 +568,13 @@ nine successive 40 ms windows, then returned to its idle range.
 ### Daily Music playback with Wi-Fi
 
 Supply both signed firmware archives and the matching RETUS calibration and
-amplifier files. Set `vendor` to the extracted stock vendor directory.
+amplifier files. Use the [factory firmware cache](#factory-zip-and-extracted-firmware) prepared above.
 
 ```sh
+vendor="$fw_cache/service-ref/vendor-files"
 python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-daily \
-    --wlan-firmware /path/to/wlan-firmware-efs.tar \
-    --audio-firmware /tmp/fogona-audio-dsp.tar \
+    --wlan-firmware "$fw_cache/wlan-firmware-efs.tar" \
+    --audio-firmware "$fw_cache/audio-dsp.tar" \
     --speaker-acdb "$vendor/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb" \
     --speaker-profile "$vendor/firmware/aw882xx_acf.bin"
 fastboot boot build/sel4/fogona-daily/boot.img
@@ -556,17 +626,26 @@ notes from Music in playback order. With Music paused, replay of the recorded
 clip sent 192,064 frames to the DSP and stopped. Repeated recordings completed
 with zero capture errors while Wi-Fi remained connected.
 
-Daily images use the built-in speakers for playback. Wired playback and automatic
-jack routing require the explicit bench build.
-
-On the bench build, the mechanical detector distinguished a plugged-in TRS pair from an empty
-jack. Selecting headphones muted the speakers. The DSP accepted the headphone
-graph and the codec powered its output. Earlier listening tests found the
-earpieces silent. Audible output and left/right channel assignment still need
-verification on the current build.
+Daily images route Music to the 3.5 mm jack when headphones are plugged in
+and to the built-in speakers when unplugged. On the XT2413-2, both reference
+notes were audible through wired headphones. The playback graph uses the
+primary render port for the 48 kHz stereo codec DMA endpoint and a separate
+port for the speakers. The WCD937x headphone amplifiers run in Class AB mode.
 
 For bench builds, add `--audio-bench` to the handset build command. The USB
 host tool then accepts `mic-record` (up to four seconds), `mic-stop`,
 `mic-play`, `route-speaker`, and `route-auto`. Restore automatic routing
 after a speaker reference test. USB status exposes capture counts, errors,
 and tone levels. The clip stays on the phone.
+
+### Reading a supervisor stop on the handset
+
+A red bar to the right of the green wiring marks means the supervisor entered
+its fatal stop handler. Home may still be visible underneath. The handler
+requests a reset after 20 seconds. When the top of the framebuffer is mapped,
+the row above the bars shows eight hexadecimal fields, from left to right.
+They are the service-group generation, component ID, fault label, first two
+fault-message words (PC and address for a VM fault), first failed check's
+source line, check error, and supervisor stop caller. A component ID with a
+zero label can come from stall detection. A previously recorded fault can
+precede the fatal check. Decode addresses against the exact image being run.

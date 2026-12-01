@@ -9,8 +9,12 @@
 //! once before the disk is retired. `rate` counts what the runs moved and
 //! how long they took, for the Open Runtime's log (DISK_INFO).
 //!
-//! Not done here: DMA (Storage is given no physical address for a buffer of
-//! its own, so the controller cannot be pointed at one); no TRIM
+//! On the AArch64 handset (`--cfg emmc_dma`) the runs go by the controller's
+//! descriptor DMA instead, through a 64 KiB window the supervisor maps
+//! (`dma`); the FIFO path stays for single sectors, for the other builds and
+//! for a window that is missing or failed its check.
+//!
+//! Not done here: no TRIM
 //! (`BlockDev::discard` is not passed on, so the card's wear levelling is
 //! not told which blocks are free); no reliable write and no health report
 //! (EXT_CSD life-time estimates are only logged); any error that the
@@ -157,6 +161,9 @@ const RUN: usize = 128;
 /// set to match. The card leaves the data state by itself after the last
 /// block (pre-defined transfer), so nothing stops a run that went well.
 fn multi(lba: u32, data: &mut Data) -> Result<(), ()> {
+    multi_by(lba, data, true)
+}
+fn multi_by(lba: u32, data: &mut Data, may_dma: bool) -> Result<(), ()> {
     let (write, n) = match data {
         Data::Read(b) => (false, b.len() / 512),
         Data::Write(b) => (true, b.len() / 512),
@@ -168,14 +175,40 @@ fn multi(lba: u32, data: &mut Data) -> Result<(), ()> {
     wait(100, || reg(FIFO) & (1 << 31) == 0)?;
     set(0x50, n as u32);
     // SDC_CMD: DTYPE 2 (multiple blocks) in bits 12:11, RW in bit 13.
-    command(
-        if write { 25 } else { 18 },
-        lba,
-        (512 << 16) | (2 << 11) | (1 << 7) | ((write as u32) << 13),
-    )?;
-    pio(data, 500 + n as u32 * 4)?;
+    let op = if write { 25 } else { 18 };
+    let flags = (512 << 16) | (2 << 11) | (1 << 7) | ((write as u32) << 13);
+    let timeout = 500 + n as u32 * 4;
+    #[cfg(emmc_dma)]
+    let by_dma = match dma::active().filter(|_| may_dma) {
+        Some(pa) => {
+            dma::transfer(pa, op, lba, flags, data, timeout)?;
+            true
+        }
+        None => false,
+    };
+    #[cfg(not(emmc_dma))]
+    let by_dma = !may_dma && false;
+    if !by_dma {
+        command(op, lba, flags)?;
+        pio(data, timeout)?;
+    }
     if write {
         ready()?;
+    }
+    #[cfg(emmc_dma)]
+    if let (true, Data::Write(b)) = (by_dma && dma::checking_writes(), &*data) {
+        // The first DMA writes are read back through the FIFO: a mismatch
+        // turns DMA off and fails the run, which `run` writes again sector
+        // by sector.
+        let mut piece = [0u8; 4096];
+        for (k, want) in b.chunks(4096).enumerate() {
+            let got = &mut piece[..want.len()];
+            multi_by(lba + (k * 8) as u32, &mut Data::Read(got), false)?;
+            if got != want {
+                dma::write_mismatch();
+                return Err(());
+            }
+        }
     }
     Ok(())
 }
@@ -188,6 +221,223 @@ fn stop() {
     let _ = wait(100, || reg(FIFO) & (1 << 31) == 0);
     set(IRQ, READY | COMPLETE | ERRORS);
     let _ = ready();
+}
+/// The controller's descriptor DMA for multi-block runs (the AArch64
+/// handset's Storage, `--cfg emmc_dma`), as Linux's mtk-sd.c drives it: one
+/// general-purpose descriptor (GPD) pointing at buffer descriptors (BD), the
+/// controller's PIO bit cleared for the transfer, DMA started once the data
+/// command is answered, then XFER_COMPL, the DMA stopped and seen idle.
+///
+/// The window is the supervisor's (supervisor.c `storage_dma`): 68 KiB of
+/// DRAM at a physical address the loader found free of reservations, mapped
+/// cacheable at DESC, the descriptors in its first page and the run's 64 KiB
+/// after it. The controller is not coherent with the caches, so every line
+/// the controller reads is cleaned first and every line it wrote is
+/// invalidated before the CPU reads it (`dc civac`: the CPU only writes the
+/// window between transfers and cleans what it wrote, so the lines are clean
+/// whenever the controller owns them). Without the window (INFO says nothing:
+/// the 32-bit image, a reservation in the way) the FIFO path does it all.
+#[cfg(emmc_dma)]
+mod dma {
+    use super::{reg, set, wait, COMPLETE, ERRORS, IRQ};
+    use core::ptr::{read_volatile, write_volatile};
+    /// The supervisor's page: "SDMA", the window's physical address, its pages.
+    const INFO: usize = 0x0a00f000;
+    const DESC: usize = 0x0a010000;
+    const BUF: usize = DESC + 0x1000;
+    pub const BYTES: usize = 0x10000;
+    /// Bytes one BD moves: its length field has 16 bits on every MSDC.
+    const PIECE: usize = 0x8000;
+    /// The A53's data cache line.
+    const LINE: usize = 64;
+    const DMA_SA_H4: usize = 0x8c;
+    const DMA_SA: usize = 0x90;
+    const DMA_CTRL: usize = 0x98;
+    const DMA_CFG: usize = 0x9c;
+    /// MSDC_INT: the descriptor checksum errors and the protection fault.
+    const DMA_ERRORS: u32 = (1 << 17) | (1 << 18) | (1 << 19);
+    /// What `state` reports (card_info byte 14): no window, on, the start
+    /// check read something else than the FIFO, the start check failed,
+    /// turned off after FAILURES failed runs.
+    pub const NONE: u8 = 0;
+    pub const ON: u8 = 1;
+    pub const MISMATCH: u8 = 2;
+    pub const CHECK_FAILED: u8 = 3;
+    pub const OFF: u8 = 4;
+    const FAILURES: u8 = 3;
+    static mut STATE: u8 = NONE;
+    static mut FAILED: u8 = 0;
+    static mut PA: u32 = 0;
+    pub fn state() -> u8 {
+        unsafe { STATE }
+    }
+    /// DMA write runs still to be read back (`multi_by`).
+    static mut CHECK_WRITES: u8 = 16;
+    pub fn checking_writes() -> bool {
+        unsafe {
+            if CHECK_WRITES == 0 {
+                return false;
+            }
+            CHECK_WRITES -= 1;
+            true
+        }
+    }
+    pub fn write_mismatch() {
+        unsafe { STATE = MISMATCH };
+    }
+    /// The window's physical address while DMA is on.
+    pub fn active() -> Option<u32> {
+        unsafe { (STATE == ON).then_some(PA) }
+    }
+    /// Whether the CPU has the AES instructions: the loader's
+    /// ID_AA64ISAR0_EL1, passed on in INFO words 3 ("ISAR") and 4.
+    pub fn cpu_has_aes() -> bool {
+        let w = |k: usize| unsafe { read_volatile((INFO + 4 * k) as *const u32) };
+        w(3) == 0x52415349 && (w(4) >> 4) & 0xf >= 1
+    }
+    fn window() -> Option<u32> {
+        let w = |k: usize| unsafe { read_volatile((INFO + 4 * k) as *const u32) };
+        (w(0) == 0x414d4453 && w(2) == 17 && w(1) != 0 && w(1) & 0xfff == 0).then(|| w(1))
+    }
+    /// Clean and invalidate the lines of `len` bytes at `va`.
+    fn civac(va: usize, len: usize) {
+        let mut a = va & !(LINE - 1);
+        while a < va + len {
+            unsafe { core::arch::asm!("dc civac, {}", in(reg) a, options(nostack, preserves_flags)) };
+            a += LINE;
+        }
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    }
+    /// mtk-sd.c msdc_dma_calcs: 0xff less the byte sum of a descriptor's
+    /// first 16 bytes (its checksum field clear).
+    fn checksum(words: [u32; 4]) -> u32 {
+        let sum = words.iter().flat_map(|w| w.to_le_bytes()).fold(0u8, |a, b| a.wrapping_add(b));
+        (0xff - sum) as u32
+    }
+    fn put(va: usize, words: &[u32]) {
+        for (k, w) in words.iter().enumerate() {
+            unsafe { write_volatile((va + 4 * k) as *mut u32, *w) };
+        }
+    }
+    /// The GPD at DESC (the zeroed GPD it links to at +0x40) and one BD per
+    /// PIECE at +0x80, covering `len` bytes of BUF at `pa + 0x1000`.
+    fn descriptors(pa: u32, len: usize) {
+        put(DESC, &[0; 32]);
+        let bds = (len + PIECE - 1) / PIECE;
+        for j in 0..bds {
+            let at = 0x80 + 16 * j as u32;
+            let last = j + 1 == bds;
+            let size = (len - j * PIECE).min(PIECE) as u32;
+            let mut bd = [last as u32, if last { 0 } else { pa + at + 16 }, pa + 0x1000 + (j * PIECE) as u32, size];
+            bd[0] |= checksum(bd) << 8;
+            put(DESC + at as usize, &bd);
+        }
+        // HWO (the controller owns it) and BDP (it points at BDs).
+        let mut gpd = [3, pa + 0x40, pa + 0x80, 0];
+        gpd[0] |= checksum(gpd) << 8;
+        put(DESC, &gpd);
+        civac(DESC, 0x100);
+    }
+    /// The data command `op` at `lba` with `flags`, its data through the
+    /// window. The controller is left in PIO mode, whatever happens.
+    pub fn transfer(pa: u32, op: u32, lba: u32, flags: u32, data: &mut super::Data, timeout_ms: u32) -> Result<(), ()> {
+        let len = match data {
+            super::Data::Read(b) => b.len(),
+            super::Data::Write(b) => b.len(),
+        };
+        if len == 0 || len > BYTES || len % 512 != 0 {
+            return Err(());
+        }
+        match data {
+            super::Data::Write(b) => {
+                unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), BUF as *mut u8, len) };
+                civac(BUF, len);
+            }
+            super::Data::Read(_) => civac(BUF, len),
+        }
+        descriptors(pa, len);
+        let moved = run(pa, op, lba, flags, timeout_ms);
+        if moved.is_err() {
+            unsafe {
+                FAILED += 1;
+                if FAILED >= FAILURES {
+                    STATE = OFF;
+                }
+            }
+            return Err(());
+        }
+        if let super::Data::Read(b) = data {
+            civac(BUF, len);
+            unsafe { core::ptr::copy_nonoverlapping(BUF as *const u8, b.as_mut_ptr(), len) };
+        }
+        Ok(())
+    }
+    fn run(pa: u32, op: u32, lba: u32, flags: u32, timeout_ms: u32) -> Result<(), ()> {
+        // DECSEN off: the controller does not check descriptor checksums
+        // (which it can be told to sum over 12 or 16 bytes); they are
+        // filled in all the same.
+        set(DMA_CFG, reg(DMA_CFG) & !(1 << 1));
+        // Descriptor mode (bit 8), 64-byte bursts (6 in bits 14:12).
+        set(DMA_CTRL, (reg(DMA_CTRL) & !(0x7000 | 0x100 | 3)) | (6 << 12) | 0x100);
+        if reg(DMA_SA_H4) & 0xf != 0 {
+            set(DMA_SA_H4, reg(DMA_SA_H4) & !0xf);
+        }
+        set(DMA_SA, pa);
+        set(IRQ, DMA_ERRORS);
+        set(0, reg(0) & !8);
+        let result = super::command(op, lba, flags).and_then(|_| {
+            set(DMA_CTRL, reg(DMA_CTRL) | 1);
+            wait(timeout_ms, || reg(IRQ) & (COMPLETE | ERRORS | DMA_ERRORS) != 0)?;
+            if reg(IRQ) & (ERRORS | DMA_ERRORS) != 0 {
+                return Err(());
+            }
+            Ok(())
+        });
+        set(DMA_CTRL, reg(DMA_CTRL) | 2);
+        let stopped = wait(20, || reg(DMA_CTRL) & 2 == 0).and_then(|_| wait(20, || reg(DMA_CFG) & 1 == 0));
+        set(0, reg(0) | 8);
+        result.and(stopped)
+    }
+    /// At open: DMA goes on only if the window is there and the first 64
+    /// KiB of the card read through it equal the same read through the
+    /// FIFO, 4 KiB at a time (the window filled with a pattern first, so a
+    /// transfer that moved nothing does not pass on a zeroed stretch).
+    pub fn start() {
+        let Some(pa) = window() else { return };
+        unsafe { PA = pa };
+        let sectors = (BYTES / 512) as u32;
+        unsafe { core::ptr::write_bytes(BUF as *mut u8, 0xa5, BYTES) };
+        civac(BUF, BYTES);
+        descriptors(pa, BYTES);
+        let ok = super::ready()
+            .and_then(|_| super::command(23, sectors, 1 << 7))
+            .and_then(|_| {
+                set(super::FIFO, 1 << 31);
+                wait(100, || reg(super::FIFO) & (1 << 31) == 0)?;
+                set(0x50, sectors);
+                run(pa, 18, 0, (512 << 16) | (2 << 11) | (1 << 7), 1000)
+            });
+        if ok.is_err() {
+            super::stop();
+            unsafe { STATE = CHECK_FAILED };
+            return;
+        }
+        civac(BUF, BYTES);
+        let mut piece = [0u8; 4096];
+        for k in 0..BYTES / 4096 {
+            if super::multi((k * 8) as u32, &mut super::Data::Read(&mut piece)).is_err() {
+                super::stop();
+                unsafe { STATE = CHECK_FAILED };
+                return;
+            }
+            let same = piece.iter().enumerate().all(|(i, b)| unsafe { read_volatile((BUF + k * 4096 + i) as *const u8) } == *b);
+            if !same {
+                unsafe { STATE = MISMATCH };
+                return;
+            }
+        }
+        unsafe { STATE = ON };
+    }
 }
 /// What the runs moved since start, and in how long (ms), for the log.
 #[derive(Clone, Copy, Default)]
@@ -331,6 +581,8 @@ impl Disk {
             return Err(b"EMMC ACCESS MODE");
         }
         let userdata = volume::verify(|lba| read_card(17, lba), capacity)?;
+        #[cfg(emmc_dma)]
+        dma::start();
         Ok(Self {
             sectors: volume::SECTORS,
             cached: ext[33] & 1 != 0,
@@ -350,8 +602,22 @@ impl Disk {
     /// What the card's EXT_CSD says about RPMB and the boot partitions
     /// (`card_fields`), for the Open Runtime's log. Nothing is asked of the
     /// card for it: these bytes are from the EXT_CSD read at open.
+    /// Byte 14 says how the runs move their data (`dma::state`: 0 by the
+    /// FIFO, 1 by DMA, 2-4 by the FIFO because the DMA window failed).
+    /// Whether the CPU has the AES instructions (`dma::cpu_has_aes`).
+    #[cfg(emmc_dma)]
+    pub fn cpu_has_aes(&self) -> bool {
+        dma::cpu_has_aes()
+    }
     pub fn card_info(&self) -> [u8; 16] {
-        self.card
+        #[allow(unused_mut)]
+        let mut c = self.card;
+        #[cfg(emmc_dma)]
+        {
+            c[14] = dma::state();
+            c[15] = dma::cpu_has_aes() as u8;
+        }
+        c
     }
     fn finish<T>(&mut self, r: Result<T, ()>) -> Result<T, ()> {
         if r.is_err() {

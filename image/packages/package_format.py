@@ -22,13 +22,17 @@ import sys
 LIMIT = 1 << 20
 # The handset's built-in and installed catalogs: its catalog banks
 # (system/package-manager/catalog_volume.rs LIMIT under package_catalog) and
-# the supervisor's CATALOG_LIMIT. QEMU's staged and installed windows stay 1 MiB.
+# the supervisor's CATALOG_LIMIT. The 64-bit QEMU image's catalog windows are
+# 2 MiB (supervisor.c, tools/run.py), so it takes as much; the 32-bit QEMU
+# image's stay 1 MiB.
 HANDSET_LIMIT = 0x170000
 
 
-def catalog_limit(target):
-    """The largest catalog the supervisor of `target` boots."""
-    return HANDSET_LIMIT if target == "moto" else LIMIT
+def catalog_limit(target, arch=None):
+    """The largest catalog the supervisor of `target` (built for `arch`) boots."""
+    if target == "moto" or (target == "qemu" and selected_arch(arch) == "aarch64"):
+        return HANDSET_LIMIT
+    return LIMIT
 HEADER = 24
 # "VSG1", key ID, security version, target tag, then the raw P-256 signature.
 TRAILER = 80
@@ -67,6 +71,11 @@ def selected_arch(arch=None):
 def package_abi(identity, arch="aarch32"):
     # Runtime also boots as service workers using the supervisor's mailbox ABI.
     return (2 if identity == 3 else 1) | ARCH_ABI[arch]
+
+
+def touch_assets_abi(arch):
+    """Moto G Pure Touch with a signed SHA-256 of its slot-owned firmware."""
+    return 6 | ARCH_ABI[arch]
 
 
 def radio_abi(revision, arch="aarch32"):
@@ -110,6 +119,7 @@ def inspect(blob, keys=None, target=None, arch=None):
     if (
         magic != b"VPK2"
         or (abi != package_abi(identity, arch)
+            and not (identity == 4 and abi == touch_assets_abi(arch))
             and not (identity == 7 and abi in (radio_abi(3, arch), radio_abi(4, arch)))
             and not (identity == 7 and arch == "aarch64" and abi == radio_abi(5, arch)))
         or not (1 <= identity <= 8 or 10 <= identity <= 14 or identity in (21, 22, 24, 25, 26, 27)
@@ -122,6 +132,8 @@ def inspect(blob, keys=None, target=None, arch=None):
     window = package_window(identity)
     if not 0 < code <= size <= window or code % 4096 or len(blob) != HEADER + size + TRAILER:
         raise ValueError("invalid segment sizes")
+    if identity == 4 and abi == touch_assets_abi(arch) and size - code < 32:
+        raise ValueError("Touch package missing board asset digest")
     image = blob[HEADER : HEADER + size]
     if blob[HEADER + size : HEADER + size + 4] != b"VSG1" or not version(blob):
         raise ValueError("package has no signature trailer")

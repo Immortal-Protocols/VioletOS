@@ -21,6 +21,8 @@ pub mod vma;
 pub mod signal;
 #[path = "../../runtime/arch/signal64.rs"]
 pub mod signal64;
+#[path = "../../runtime/arch/vdso64.rs"]
+pub mod vdso64;
 #[path = "../../runtime/open/lifecycle.rs"]
 pub mod lifecycle;
 #[path = "../../runtime/open/heap.rs"]

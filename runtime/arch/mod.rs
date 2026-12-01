@@ -19,6 +19,8 @@ pub mod signal64;
 pub mod compat;
 #[path = "enter64.rs"]
 pub mod enter64;
+#[path = "vdso64.rs"]
+pub mod vdso64;
 
 /// A machine word of the *described* architecture, wide enough for both.
 pub type Word = u64;

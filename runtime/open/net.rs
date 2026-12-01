@@ -54,7 +54,10 @@ fn base() -> usize {
 pub mod host {
     use std::cell::RefCell;
     /// The bytes the supervisor maps.
+    #[cfg(not(wide_sockets))]
     pub const BYTES: usize = 0xd0000;
+    #[cfg(wide_sockets)]
+    pub const BYTES: usize = 0x24d000;
     std::thread_local!(static PAGES: RefCell<Vec<u32>> = RefCell::new(Vec::new()));
     pub fn base() -> usize {
         PAGES.with(|p| {
@@ -85,7 +88,13 @@ pub mod host {
 }
 pub const SLOTS: usize = slots::SLOTS;
 const TX: u32 = 8192;
+/// The receive ring, which is also each connection's TCP window in Radio
+/// (lwipopts.h): 64 KiB on the AArch64 handsets (`wide_sockets`, Radio's
+/// VIOLET_WIDE_SOCKETS), which maps the larger region; 16 KiB elsewhere.
+#[cfg(not(wide_sockets))]
 const RX: u32 = 16384;
+#[cfg(wide_sockets)]
+const RX: u32 = 65536;
 const STRIDE: usize = (TX + RX) as usize;
 const MAGIC: u32 = 0x3254_454e;
 /// Slot headers: where they start, and the size of one.
@@ -95,7 +104,10 @@ const HEADER: usize = 512;
 const NAME: usize = 256;
 /// Rings: the first run of slots, how many it holds, and the second run.
 const RINGS_A: usize = 0x5000;
+#[cfg(not(wide_sockets))]
 const FIRST: usize = 9;
+#[cfg(wide_sockets)]
+const FIRST: usize = 3;
 const RINGS_B: usize = 0x4_3000;
 pub const CMD_CONNECT: u32 = 1;
 pub const CMD_CLOSE: u32 = 2;

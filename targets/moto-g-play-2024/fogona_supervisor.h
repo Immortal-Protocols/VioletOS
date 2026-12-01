@@ -11,7 +11,8 @@
  * device-untyped range:
  *   Low MMIO  [0x00000000, 0x0f200000): TLMM GPIO80, QUPv3 SPI0, DWC3, QSCRATCH, IMEM
  *   Mid       [0x0f400000, 0xc0000000): MDSS Display FB (0x5c000000), pstore log (0xaf000000)
- *   High DRAM [0xc4000000, 0x100000000): virtual devices + catalogs (0xc5000000..0xc58fffff),
+ *   High DRAM [0xc4000000, 0x100000000): open apps' sockets (0xc4000000..0xc424cfff),
+ *                                        virtual devices + catalogs (0xc5000000..0xc58fffff),
  *                                        /apps initfs (0xd0000000..0xd5ffffff),
  *                                        Open Runtime pools (0xd8000000 128M, 0xe0000000 256M),
  *                                        Camera frames (0xf0000000 4M).
@@ -30,6 +31,7 @@ enum {
   FG_PA_IMEM        = 0x0c125000u,
   FG_PA_FB          = 0x5c000000u,
   FG_PA_LOG         = 0xaf000000u,
+  FG_PA_NET         = 0xc4000000u,
   FG_PA_TOUCH_MBOX  = 0xc5006000u,
   FG_PA_ROOT_KEY    = 0xc5013000u,
   FG_PA_OPEN_LOG    = 0xc5220000u,
@@ -118,12 +120,81 @@ static struct device_page fg_low_devices[] = {
 /* Virtual RAM-backed device pages (mirroring QEMU's devices[], mapped as Normal Cacheable
  * except the two UFS DMA pages). */
 static struct device_page fg_ram_devices[] = {
+    /* Open apps' sockets (runtime/open/net.rs, wide_sockets: 64 KiB receive
+       rings), NET_EXTENT bytes of clean DRAM below the scratch region, which
+       the loader zeroes (FG_PA_NET). Lowest addresses first: in 64 KiB frames
+       except beside the Bluetooth pages (+0x40000, +0x41000; +0x42000 is
+       Radio's own) and in the tail (tools/test_net_layout.py checks these). */
+    {OPEN_RT, 0xc4000000u, 0x09400000u, 0, 16},
+    {OPEN_RT, 0xc4010000u, 0x09410000u, 0, 16},
+    {OPEN_RT, 0xc4020000u, 0x09420000u, 0, 16},
+    {OPEN_RT, 0xc4030000u, 0x09430000u, 0, 16},
+    {OPEN_RT, 0xc4040000u, 0x09440000u, 0},
+    {OPEN_RT, 0xc4041000u, 0x09441000u, 0},
+    {OPEN_RT, 0xc4043000u, 0x09443000u, 0},
+    {OPEN_RT, 0xc4044000u, 0x09444000u, 0},
+    {OPEN_RT, 0xc4045000u, 0x09445000u, 0},
+    {OPEN_RT, 0xc4046000u, 0x09446000u, 0},
+    {OPEN_RT, 0xc4047000u, 0x09447000u, 0},
+    {OPEN_RT, 0xc4048000u, 0x09448000u, 0},
+    {OPEN_RT, 0xc4049000u, 0x09449000u, 0},
+    {OPEN_RT, 0xc404a000u, 0x0944a000u, 0},
+    {OPEN_RT, 0xc404b000u, 0x0944b000u, 0},
+    {OPEN_RT, 0xc404c000u, 0x0944c000u, 0},
+    {OPEN_RT, 0xc404d000u, 0x0944d000u, 0},
+    {OPEN_RT, 0xc404e000u, 0x0944e000u, 0},
+    {OPEN_RT, 0xc404f000u, 0x0944f000u, 0},
+    {OPEN_RT, 0xc4050000u, 0x09450000u, 0, 16},
+    {OPEN_RT, 0xc4060000u, 0x09460000u, 0, 16},
+    {OPEN_RT, 0xc4070000u, 0x09470000u, 0, 16},
+    {OPEN_RT, 0xc4080000u, 0x09480000u, 0, 16},
+    {OPEN_RT, 0xc4090000u, 0x09490000u, 0, 16},
+    {OPEN_RT, 0xc40a0000u, 0x094a0000u, 0, 16},
+    {OPEN_RT, 0xc40b0000u, 0x094b0000u, 0, 16},
+    {OPEN_RT, 0xc40c0000u, 0x094c0000u, 0, 16},
+    {OPEN_RT, 0xc40d0000u, 0x094d0000u, 0, 16},
+    {OPEN_RT, 0xc40e0000u, 0x094e0000u, 0, 16},
+    {OPEN_RT, 0xc40f0000u, 0x094f0000u, 0, 16},
+    {OPEN_RT, 0xc4100000u, 0x09500000u, 0, 16},
+    {OPEN_RT, 0xc4110000u, 0x09510000u, 0, 16},
+    {OPEN_RT, 0xc4120000u, 0x09520000u, 0, 16},
+    {OPEN_RT, 0xc4130000u, 0x09530000u, 0, 16},
+    {OPEN_RT, 0xc4140000u, 0x09540000u, 0, 16},
+    {OPEN_RT, 0xc4150000u, 0x09550000u, 0, 16},
+    {OPEN_RT, 0xc4160000u, 0x09560000u, 0, 16},
+    {OPEN_RT, 0xc4170000u, 0x09570000u, 0, 16},
+    {OPEN_RT, 0xc4180000u, 0x09580000u, 0, 16},
+    {OPEN_RT, 0xc4190000u, 0x09590000u, 0, 16},
+    {OPEN_RT, 0xc41a0000u, 0x095a0000u, 0, 16},
+    {OPEN_RT, 0xc41b0000u, 0x095b0000u, 0, 16},
+    {OPEN_RT, 0xc41c0000u, 0x095c0000u, 0, 16},
+    {OPEN_RT, 0xc41d0000u, 0x095d0000u, 0, 16},
+    {OPEN_RT, 0xc41e0000u, 0x095e0000u, 0, 16},
+    {OPEN_RT, 0xc41f0000u, 0x095f0000u, 0, 16},
+    {OPEN_RT, 0xc4200000u, 0x09600000u, 0, 16},
+    {OPEN_RT, 0xc4210000u, 0x09610000u, 0, 16},
+    {OPEN_RT, 0xc4220000u, 0x09620000u, 0, 16},
+    {OPEN_RT, 0xc4230000u, 0x09630000u, 0, 16},
+    {OPEN_RT, 0xc4240000u, 0x09640000u, 0},
+    {OPEN_RT, 0xc4241000u, 0x09641000u, 0},
+    {OPEN_RT, 0xc4242000u, 0x09642000u, 0},
+    {OPEN_RT, 0xc4243000u, 0x09643000u, 0},
+    {OPEN_RT, 0xc4244000u, 0x09644000u, 0},
+    {OPEN_RT, 0xc4245000u, 0x09645000u, 0},
+    {OPEN_RT, 0xc4246000u, 0x09646000u, 0},
+    {OPEN_RT, 0xc4247000u, 0x09647000u, 0},
+    {OPEN_RT, 0xc4248000u, 0x09648000u, 0},
+    {OPEN_RT, 0xc4249000u, 0x09649000u, 0},
+    {OPEN_RT, 0xc424a000u, 0x0964a000u, 0},
+    {OPEN_RT, 0xc424b000u, 0x0964b000u, 0},
+    {OPEN_RT, 0xc424c000u, 0x0964c000u, 0},
     {0,       0xc5005000u, 0x0a003000u, 0},
     {TOUCH,   FG_PA_TOUCH_MBOX, 0x09006000u, 0}, /* Touch inject/debug mailbox */
     {STORAGE, 0xc5008000u, 0x0a008000u, 0}, /* UFS transfer and command descriptors */
     {STORAGE, 0xc5009000u, 0x0a009000u, 0}, /* UFS 4 KiB native block */
     {TOUCH,   0xc5010000u, 0x09005000u, 0},
     {STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},   /* Device root key blob (RO) */
+    {STORAGE, 0xc5100000u, 0x0a010000u, 0, 16},  /* UFS runs: 64 KiB, uncached (ufs.rs RUN) */
     {STORAGE, 0xc5200000u, 0x0b000000u, 0},
     {0,       0xc5203000u, 0x0b003000u, 0},
     {AUDIO,   0xc5204000u, 0x09000000u, 0}, {AUDIO, 0xc5205000u, 0x09001000u, 0},
@@ -139,33 +210,6 @@ static struct device_page fg_ram_devices[] = {
 #ifdef FOGONA_DAILY_AUDIO
     {AUDIO, 0xc5221000u, 0x09030000u, 0},
 #endif
-    {OPEN_RT, 0xc5230000u, 0x09400000u, 0, 16},
-    {OPEN_RT, 0xc5240000u, 0x09410000u, 0, 16},
-    {OPEN_RT, 0xc5250000u, 0x09420000u, 0, 16},
-    {OPEN_RT, 0xc5260000u, 0x09430000u, 0, 16},
-    {OPEN_RT, 0xc5270000u, 0x09440000u, 0},
-    {OPEN_RT, 0xc5271000u, 0x09441000u, 0},
-    {OPEN_RT, 0xc5273000u, 0x09443000u, 0},
-    {OPEN_RT, 0xc5274000u, 0x09444000u, 0},
-    {OPEN_RT, 0xc5275000u, 0x09445000u, 0},
-    {OPEN_RT, 0xc5276000u, 0x09446000u, 0},
-    {OPEN_RT, 0xc5277000u, 0x09447000u, 0},
-    {OPEN_RT, 0xc5278000u, 0x09448000u, 0},
-    {OPEN_RT, 0xc5279000u, 0x09449000u, 0},
-    {OPEN_RT, 0xc527a000u, 0x0944a000u, 0},
-    {OPEN_RT, 0xc527b000u, 0x0944b000u, 0},
-    {OPEN_RT, 0xc527c000u, 0x0944c000u, 0},
-    {OPEN_RT, 0xc527d000u, 0x0944d000u, 0},
-    {OPEN_RT, 0xc527e000u, 0x0944e000u, 0},
-    {OPEN_RT, 0xc527f000u, 0x0944f000u, 0},
-    {OPEN_RT, 0xc5280000u, 0x09450000u, 0, 16},
-    {OPEN_RT, 0xc5290000u, 0x09460000u, 0, 16},
-    {OPEN_RT, 0xc52a0000u, 0x09470000u, 0, 16},
-    {OPEN_RT, 0xc52b0000u, 0x09480000u, 0, 16},
-    {OPEN_RT, 0xc52c0000u, 0x09490000u, 0, 16},
-    {OPEN_RT, 0xc52d0000u, 0x094a0000u, 0, 16},
-    {OPEN_RT, 0xc52e0000u, 0x094b0000u, 0, 16},
-    {OPEN_RT, 0xc52f0000u, 0x094c0000u, 0, 16},
 };
 
 /* --- EL0 DWC3 USB Diagnostics (1209:0001) ---------------------------------- */
@@ -406,6 +450,13 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "report[4]    ", report[4]);
   }
   p = fg_append_kv(dst, p, cap, "cntvct       ", vm_counter());
+  /* Storage's runs (storage.rs `rate`, in its ready page): sectors and ms. */
+  if (storage_ready) {
+    p = fg_append_kv(dst, p, cap, "disk_rd_sect ", storage_ready[1]);
+    p = fg_append_kv(dst, p, cap, "disk_rd_ms   ", storage_ready[2]);
+    p = fg_append_kv(dst, p, cap, "disk_wr_sect ", storage_ready[3]);
+    p = fg_append_kv(dst, p, cap, "disk_wr_ms   ", storage_ready[4]);
+  }
   if (fg_open_log_mapped) {
     volatile unsigned *ring = (volatile unsigned *)FG_VA_OPEN_LOG;
     volatile unsigned char *txt = (volatile unsigned char *)(FG_VA_OPEN_LOG + 8);
@@ -820,7 +871,38 @@ static void fg_usb_main(void) {
   }
 }
 
+/* Display the stop record even during recovery, before USB is available.
+ * Only the first 64 KiB of scanout is mapped here. Keep rows 16..21 for
+ * the existing stage marks. All addresses in this board's EL0 images fit
+ * in one 32-bit word. */
+#include "../../src/glyphs.h"
+static void fg_stop_word(volatile unsigned *pixels, unsigned x, unsigned value, unsigned digits) {
+  while (digits) {
+    unsigned nibble = (value >> (4 * --digits)) & 15u;
+    for (unsigned y = 0; y < 14; ++y)
+      for (unsigned col = 0; col < 12; ++col)
+        pixels[(1 + y) * 720 + x + col] =
+            col < 10 && (glyph[nibble][col / 2] & (1u << (y / 2))) ? 0xffffffffu : 0xff000000u;
+    x += 12;
+  }
+}
+
+static void fg_stop_record(void) {
+  if (!fg_fb_top_mapped) return;
+  volatile unsigned *pixels = (volatile unsigned *)FG_VA_FB_TOP;
+  /* Per-service records use MR0/MR1 for PC/address on VM faults. */
+  volatile unsigned *fault = last_fault[0] || !open_fault[0] ? last_fault : open_fault;
+  fg_stop_word(pixels, 16, generation, 4);
+  fg_stop_word(pixels, 76, fault == open_fault ? OPEN_RT : last_fault[0], 2);
+  fg_stop_word(pixels, 112, fault[1], 2);
+  fg_stop_word(pixels, 148, fault[2], 8);
+  fg_stop_word(pixels, 256, fault[3], 8);
+  fg_stop_word(pixels, 364, check_failed[0], 4);
+  fg_stop_word(pixels, 424, check_failed[1], 8);
+  fg_stop_word(pixels, 532, stop_caller, 8);
+}
 void fogona_on_stop(void) {
+  fg_stop_record();
   fg_bar(9, 0xffff3030u); /* bright red = stop() hit */
   unsigned long long start = vm_counter();
   unsigned long long hz = vm_counter_frequency();
@@ -875,6 +957,8 @@ static void fogona_wire_devices(void) {
   fg_wire_stage = 1;
 
 #ifdef FOGONA_WLAN_LOADER
+  /* The previous generation's frame capabilities were revoked. */
+  fg_radio_count = 0;
   fg_radio_window(FG_WLAN_SMEM, 0x200000u, seL4_AllRights);
 #else
   /* The last page of Qualcomm SMEM holds its immutable partition table. */
@@ -963,7 +1047,7 @@ static void fogona_wire_devices(void) {
     fg_ram_devices[i].piece_bits = window_bits;
 #ifdef FOGONA_WLAN_LOADER
     if (fg_ram_devices[i].id == OPEN_RT && fg_ram_devices[i].va == 0x09400000u)
-      ((volatile unsigned *)0x0c0f0000u)[5] = 0xd0000u;
+      ((volatile unsigned *)0x0c0f0000u)[5] = NET_EXTENT;
 #endif
     if (bits == 16)
       for (unsigned k = 0; k < fg_ram_devices[i].pieces; k++)
@@ -1048,7 +1132,7 @@ static void fogona_map_devices(void) {
     if (d.id == OPEN_RT && bt_page(d.va)) t = bt_task(t);
     if (!t || !t->pd) continue;
     seL4_CapRights_t rights = d.pa == FG_PA_ROOT_KEY ? seL4_CanRead : seL4_AllRights;
-    seL4_ARM_VMAttributes attrs = d.id == STORAGE && (d.pa == 0xc5008000u || d.pa == 0xc5009000u)
+    seL4_ARM_VMAttributes attrs = d.id == STORAGE && (d.pa == 0xc5008000u || d.pa == 0xc5009000u || d.pa == 0xc5100000u)
                                    ? seL4_ARM_ExecuteNever : ram_attrs;
 #ifdef FOGONA_DAILY_AUDIO
     if (d.id == AUDIO && d.pa == 0xc5221000u) rights = seL4_CanRead;
@@ -1066,7 +1150,7 @@ static void fogona_map_devices(void) {
                               rights, attrs));
     }
 #ifdef FOGONA_WLAN_LOADER
-    if (d.id == OPEN_RT && d.va >= 0x09400000u && d.va < 0x094d0000u) {
+    if (d.id == OPEN_RT && d.va >= NET_PAGES && d.va < NET_PAGES_END) {
       for (unsigned k = 0; k < d.pieces; ++k) {
         seL4_CPtr copy = next_slot++;
         check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,

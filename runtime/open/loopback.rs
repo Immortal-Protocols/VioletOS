@@ -217,6 +217,10 @@ impl End {
     pub fn shutdown(&self) {
         self.pipe.borrow_mut().shut[self.side] = true;
     }
+    /// What both sides share, as the serve loop files waits under it (waitset.rs).
+    pub fn key(&self) -> u64 {
+        Rc::as_ptr(&self.pipe) as *const u8 as usize as u64
+    }
     pub fn poll(&self) -> u32 {
         let p = self.pipe.borrow();
         let o = 1 - self.side;

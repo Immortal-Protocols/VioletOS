@@ -29,6 +29,9 @@ extern "C" {
     fn station_net_join(mac: *const u8) -> i32;
     fn station_net_close();
     fn station_net_poll();
+    // Frames the last station_net_poll took (ip/client.c).
+    fn station_net_frames() -> u32;
+    fn yield_cpu();
     fn station_net_uuid(out: *mut u8) -> i32;
 }
 
@@ -58,11 +61,15 @@ unsafe extern "C" fn fg_station_pick(id: u32, bssid: *mut u8, mhz: *mut u32, ssi
     ap.ssid_len as u32
 }
 
+// fogona-station-wire.inc's frame buffer (STATION_REQUEST_MAX), which it
+// stages in a 256-byte DMA slot.
+const _: () = assert!(station::REQUEST_MAX == 192 && station::REQUEST_MAX <= 256);
+
 #[no_mangle]
 unsafe extern "C" fn fogona_station_request(
     mac: *const [u8; 6],
     associate: u32,
-    out: *mut [u8; 128],
+    out: *mut [u8; station::REQUEST_MAX],
 ) -> usize {
     station::request(&*addr_of_mut!(SELECTED), *mac, associate != 0, &mut *out)
 }
@@ -247,7 +254,13 @@ pub fn run() -> ! {
         }
         let mut request = Message::default();
         if unsafe { ipc_try_receive(SERVER, &mut request) } == 0 {
-            unsafe { delay_ms(1) };
+            // While frames are arriving go round again at once (giving the
+            // CPU to any service of Radio's priority); nap only when quiet.
+            if state.connected != 0 && unsafe { station_net_frames() } != 0 {
+                unsafe { yield_cpu() };
+            } else {
+                unsafe { delay_ms(1) };
+            }
         } else {
             let response = state.dispatch(&request);
             for byte in &mut request.data {

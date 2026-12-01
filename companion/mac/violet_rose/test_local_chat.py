@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 from rose.bus import Bus  # noqa: E402
 from rose.tests.test_codex import FakeCodex, FakeSpeaker  # noqa: E402
 from rose.transcripts import Transcripts  # noqa: E402
-from violet_rose.conductor import VioletConductor  # noqa: E402
+from violet_rose.conductor import VioletConductor, github_search  # noqa: E402
 from violet_rose.local_chat import route_of  # noqa: E402
 
 
@@ -100,6 +100,32 @@ class LocalChatTest(unittest.TestCase):
     def test_routes(self):
         self.assertEqual(route_of(" codex"), "codex")
         self.assertEqual(route_of(" chat\nHi"), "chat")
+
+
+class GitHubAppsTest(unittest.TestCase):
+    """Violet finds apps on GitHub by the violetos topic, and knows that is where apps come from."""
+
+    def test_search_is_scoped_to_the_topic(self):
+        asked = []
+
+        def fetch(url):
+            asked.append(url)
+            return {"items": [{"full_name": "someone/hypernova", "description": "A shooter", "stargazers_count": 3,
+                               "language": "Rust"}]}
+        found = github_search("arcade shooter", fetch)
+        self.assertIn("q=arcade+shooter+topic%3Avioletos", asked[0])
+        self.assertEqual(found["apps"], [{"repo": "someone/hypernova", "description": "A shooter", "stars": 3,
+                                          "language": "Rust"}])
+        github_search("", fetch)
+        self.assertIn("q=topic%3Avioletos&", asked[1])
+        self.assertFalse(github_search("x", lambda u: (_ for _ in ()).throw(OSError("offline")))["ok"])
+
+    def test_violet_is_told_github_is_where_apps_come_from(self):
+        engine = VioletConductor(None, Bus(), FakeSpeaker(), Transcripts(tempfile.mkdtemp()), client_factory=FakeCodex)
+        self.assertIn("find_apps", [t["name"] for t in engine._conversation_tools()])
+        policy = engine._policy()
+        self.assertIn("violetos topic: that is the main way you", policy)
+        self.assertIn("Install the VioletOS app", policy)
 
 
 if __name__ == "__main__":
