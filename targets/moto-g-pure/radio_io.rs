@@ -39,3 +39,15 @@ pub fn trace(slot: usize, value: u32) {
 pub fn address_entropy(mac: &mut [u8; 6]) -> bool {
     unsafe { super::wpa::radio_random(mac.as_mut_ptr(), mac.len()) == 0 }
 }
+
+/// This unit's serial-number hash from the supervisor (RADIO_STATION_ADDRESS,
+/// boot/loader/loader.c serial_handoff): the same at every boot, so the
+/// Wi-Fi address made from it is too (wlan_axi.rs `stable_address`).
+pub fn station_seed() -> Option<u64> {
+    use crate::protocol::{Message, GET, OK};
+    let r = Message::new(GET, 0x4063, 0).call(7);
+    if r.op != OK || r.value != 8 {
+        return None;
+    }
+    Some(u64::from_le_bytes(r.data[..8].try_into().unwrap()))
+}

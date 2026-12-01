@@ -3632,6 +3632,18 @@ void root_main(seL4_BootInfo *bi) {
           result = 16;
           error = 0;
         }
+      } else if (badge == RADIO && key == 0x4063 && op == GET &&
+                 seL4_MessageInfo_get_length(msg) == 14) {
+        // RADIO_STATION_ADDRESS: the serial number's hash the loader left
+        // (boot/loader/loader.c serial_handoff), for a Wi-Fi address that is
+        // the same at every boot. OFFLINE without one.
+        volatile unsigned *sn = (volatile unsigned *)0x09f00000 + 0xfff50 / 4;
+        if (sn[0] == 0x534e0001u) {
+          seL4_SetMR(4, sn[1]);
+          seL4_SetMR(5, sn[2]);
+          result = 8;
+          error = 0;
+        }
       } else if (badge == RADIO && key == 0x4058 && val <= 2 && seL4_MessageInfo_get_length(msg) == 14 && (op == GET || op == EXECUTE)) {
         wifi_memory_policy = wifi_memory_request(op == EXECUTE, val);
         if (op == EXECUTE) wifi_memory_prepared = wifi_memory_policy == 1;

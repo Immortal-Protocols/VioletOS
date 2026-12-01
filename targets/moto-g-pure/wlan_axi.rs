@@ -315,11 +315,18 @@ impl Axi {
             let mut mac: [u8; 6] = event[20..26].try_into().unwrap();
             if mac == [0; 6] || mac[0] & 1 != 0 {
                 // Ellis can provide the permanent address outside the NIC.
-                // Configure a locally administered unicast address for this session.
-                if !super::radio_io::address_entropy(&mut mac) {
-                    return Err(45);
+                // A locally administered unicast address, the same at every
+                // boot (from the unit's serial: `stable_address`): a new one
+                // each boot took a new DHCP lease each time, until the router
+                // had none left to give. Random only without the serial.
+                if let Some(seed) = super::radio_io::station_seed() {
+                    mac = stable_address(seed);
+                } else {
+                    if !super::radio_io::address_entropy(&mut mac) {
+                        return Err(45);
+                    }
+                    mac[0] = (mac[0] & !3) | 2;
                 }
-                mac[0] = (mac[0] & !3) | 2;
             }
             return Ok(mac);
         }
@@ -1017,4 +1024,13 @@ impl Transport for Axi {
         }
         Err(42)
     }
+}
+
+/// The station's Wi-Fi address from this unit's serial-number hash
+/// (radio_io.rs `station_seed`): its low six bytes, locally administered
+/// (bit 1 of the first) and unicast (bit 0 clear), so it can be no vendor's
+/// and no group's.
+pub fn stable_address(seed: u64) -> [u8; 6] {
+    let b = seed.to_le_bytes();
+    [(b[0] & !3) | 2, b[1], b[2], b[3], b[4], b[5]]
 }

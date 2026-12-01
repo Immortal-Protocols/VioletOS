@@ -600,6 +600,16 @@ pub fn run() -> ! {
                             }
                             stage(53);
                             if !unsafe { wpa::join_ip(dev) } {
+                                // radio-state words 11-15 after a DHCP that got no address:
+                                // frames sent, sends failed, frames received, the
+                                // link lost, the channel.
+                                unsafe {
+                                    record(11, wpa::JOIN_SENT);
+                                    record(12, wpa::JOIN_SEND_FAILED);
+                                    record(13, wpa::JOIN_RECEIVED);
+                                }
+                                record(14, wpa::link_error() as u32);
+                                record(15, u32::from(ap.channel));
                                 unsafe { wpa::close() };
                                 return Err(53);
                             }
