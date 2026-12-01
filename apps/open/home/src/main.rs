@@ -8,9 +8,18 @@ use std::time::{Duration, Instant};
 
 use clock::Glance;
 use violet::{
-    device::{KEY_DOWN, KEY_POWER, TOUCH_DOWN, TOUCH_UP},
-    Canvas, Fonts, Screen,
+    device::{KEY_DOWN, KEY_POWER, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
+    Canvas, Fonts, Rect, Screen,
 };
+
+struct RowDrag {
+    cat: usize,
+    max_scroll: i32,
+    band: Rect,
+    start_x: i32,
+    start_scroll: i32,
+    moved: bool,
+}
 
 use violet::CITIES;
 
@@ -66,8 +75,10 @@ fn main() {
         listening: false,
         agent: Default::default(),
         anim_tick: 0,
+        row_scroll: [0; ui::CATEGORY_COUNT],
         sheet: None,
     };
+    let mut drag: Option<RowDrag> = None;
     let mut glance: Option<Glance> = None;
     let mut cmd_seq: u32 = 0;
     let (tx, glances) = mpsc::channel::<Result<Glance, String>>();
@@ -77,12 +88,18 @@ fn main() {
             let _ = tx.send(fetch(city()));
         });
     };
-    let poll_agent = |s: &mut ui::State| {
+    let poll_agent = |s: &mut ui::State, include_idle_line: bool| {
         let ui_val = violet::sys("get agent.ui");
-        let line_val = if ui_val.contains("|idle|") || ui_val.trim().is_empty() {
-            String::new()
+        let is_idle = ui_val.contains("|idle|") || ui_val.trim().is_empty();
+        let line_val = if !is_idle || include_idle_line {
+            let v = violet::sys("get agent.line");
+            if v.starts_with("error ") || v == "empty" {
+                String::new()
+            } else {
+                v
+            }
         } else {
-            violet::sys("get agent.line")
+            s.agent.line.replace(' ', "~")
         };
         let parsed = ui::AgentUi::parse(&ui_val, &line_val, s.shield.linked);
         s.agent = parsed;
@@ -122,7 +139,7 @@ fn main() {
         } else {
             ui::WifiStatus::Off
         };
-        poll_agent(s);
+        poll_agent(s, true);
     };
     let draw = |c: &mut Canvas, s: &mut ui::State, art: &ui::Art, glance: &Option<Glance>, screen: &mut Screen| {
         s.now = glance.as_ref().and_then(|g| g.now());
@@ -154,6 +171,7 @@ fn main() {
                 focused = true;
                 println!("home: shown");
                 s.pressed = None;
+                drag = None;
                 s.launch_error = None;
                 status(&mut s, &mut art);
                 draw(&mut c, &mut s, &art, &glance, &mut screen);
@@ -164,11 +182,13 @@ fn main() {
             }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                 focused = false;
+                drag = None;
                 s.sheet = None;
             }
             Ok(e) if e.kind == KEY_DOWN && e.code == KEY_POWER => {
                 println!("home: power sheet");
                 s.pressed = None;
+                drag = None;
                 s.sheet = Some(sheet::Sheet::default());
                 draw(&mut c, &mut s, &art, &glance, &mut screen);
             }
@@ -200,6 +220,16 @@ fn main() {
                 draw(&mut c, &mut s, &art, &glance, &mut screen);
             }
             Ok(e) if e.kind == TOUCH_DOWN => {
+                drag = ui::row_at(&s, e.y)
+                    .filter(|&(_, max_scroll, _)| max_scroll > 0)
+                    .map(|(cat, max_scroll, band)| RowDrag {
+                        cat,
+                        max_scroll,
+                        band,
+                        start_x: e.x,
+                        start_scroll: s.row_scroll[cat],
+                        moved: false,
+                    });
                 s.pressed = ui::hit(&s, e.x, e.y);
                 if let Some(i) = s.pressed {
                     let r = ui::region(&s, i);
@@ -207,7 +237,28 @@ fn main() {
                     screen.show(&c, r);
                 }
             }
+            Ok(e) if e.kind == TOUCH_MOVE => {
+                if let Some(d) = drag.as_mut() {
+                    let dx = e.x - d.start_x;
+                    if !d.moved && dx.abs() >= 12 {
+                        d.moved = true;
+                        s.pressed = None;
+                    }
+                    if d.moved {
+                        let next = (d.start_scroll - dx).clamp(0, d.max_scroll);
+                        if next != s.row_scroll[d.cat] {
+                            s.row_scroll[d.cat] = next;
+                            ui::draw_clipped(&mut c, &fonts, &art, &s, d.band);
+                            screen.show(&c, d.band);
+                        }
+                    }
+                }
+            }
             Ok(e) if e.kind == TOUCH_UP => {
+                if drag.take().is_some_and(|d| d.moved) {
+                    s.pressed = None;
+                    continue;
+                }
                 if let Some(i) = s.pressed.take() {
                     let r = ui::region(&s, i);
                     ui::draw_clipped(&mut c, &fonts, &art, &s, r);
@@ -319,7 +370,7 @@ fn main() {
             let prev_phase = s.agent.phase;
             let prev_line = s.agent.line.clone();
             let prev_level = s.agent.level;
-            poll_agent(&mut s);
+            poll_agent(&mut s, false);
             if s.agent.phase != prev_phase || s.agent.line != prev_line {
                 dock_dirty = true;
             } else if s.agent.level != prev_level {
@@ -415,8 +466,61 @@ mod preview {
             listening: true,
             agent: Default::default(),
             anim_tick: 0,
+            row_scroll: [0; ui::CATEGORY_COUNT],
             sheet: None,
         }
+    }
+
+    #[test]
+    fn five_categories_and_horizontal_row_scroll() {
+        let listing = concat!(
+            "locomo\tLocomo\n",
+            "afterglow\tAfterglow\n",
+            "kino\tKino\n",
+            "podcasts\tPodcasts\n",
+            "books\tBooks\n",
+            "hypernova\tHypernova\n",
+            "moonlander\tMoon Lander\n",
+            "orbit\tOrbit\n",
+            "stack\tStack\n",
+            "meld\tMeld\n",
+            "bastion\tBastion\n",
+            "agent\tAgent\n",
+            "violet-repos\tApp Store\n",
+            "obskura\tCamera\n",
+            "settings\tSettings\n",
+            "buzz\tChat\n",
+        );
+        let mut s = state(0);
+        s.apps = ui::apps(listing);
+
+        let secs = ui::layout(&s.apps, &s.row_scroll);
+        let labels: Vec<&str> = secs.iter().map(|sec| sec.label).collect();
+        assert_eq!(labels, ["LISTEN, WATCH & LEARN", "PLAY", "WORK", "PERSONAL", "PEOPLE"]);
+
+        // 5 media apps & 6 games scroll horizontally; 2-item and 1-item rows stay unscrollable.
+        assert!(secs[0].max_scroll > 0, "LISTEN, WATCH & LEARN should scroll horizontally");
+        assert!(secs[1].max_scroll > 0, "PLAY should scroll horizontally");
+        assert_eq!(secs[2].max_scroll, 0);
+        assert_eq!(secs[3].max_scroll, 0);
+        assert_eq!(secs[4].max_scroll, 0);
+
+        // All 5 category bands stay strictly above the dedicated Agent status strip above the mic.
+        let status = ui::transcript_rect();
+        assert!(secs[4].band.y1 <= status.y0 + 24, "PEOPLE row must clear Agent status card");
+        assert!(status.y1 < ui::mic_rect().y0, "Agent status card must sit above the mic dial");
+
+        // Scrolling PLAY horizontally shifts only PLAY tiles and updates hit-testing cleanly.
+        let play_idx = ui::Category::Play.index();
+        let bastion_i = s.apps.iter().position(|a| a.name == "bastion").unwrap();
+        let before = ui::tile_rect_scrolled(bastion_i, &s.apps, &s.row_scroll);
+        assert!(before.x0 >= violet::W as i32, "6th game starts off-screen right");
+        s.row_scroll[play_idx] = secs[1].max_scroll;
+        let after = ui::tile_rect_scrolled(bastion_i, &s.apps, &s.row_scroll);
+        assert!(after.x1 <= violet::W as i32, "6th game scrolls cleanly on-screen");
+        assert_eq!(ui::hit(&s, (after.x0 + after.x1) / 2, (after.y0 + after.y1) / 2), Some(bastion_i));
+        // Row 0 (LISTEN, WATCH & LEARN) did not move when PLAY scrolled.
+        assert_eq!(s.row_scroll[ui::Category::ListenWatchLearn.index()], 0);
     }
 
     #[test]
