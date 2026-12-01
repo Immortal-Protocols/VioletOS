@@ -172,6 +172,9 @@ test-unit:
 	@mkdir -p build/tests/aarch64-supervisor
 	cc -std=gnu11 -O1 -Wall -Wextra -I system/supervisor/tests/model -I platform/sel4/include system/supervisor/tests/memory_test.c -o build/tests/aarch64-supervisor/memory_test
 	build/tests/aarch64-supervisor/memory_test
+	@# Which core Storage and Radio run on (service_core.h).
+	cc -std=gnu11 -O1 -Wall -Wextra system/supervisor/tests/service_core_test.c -o build/tests/aarch64-supervisor/service_core_test
+	build/tests/aarch64-supervisor/service_core_test
 	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_power_tables.rs -o build/tests/power2/power_tables_test
 	build/tests/power2/power_tables_test
 	python3 tools/test_power_tables.py

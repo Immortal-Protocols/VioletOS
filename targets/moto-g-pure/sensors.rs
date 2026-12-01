@@ -101,6 +101,15 @@ pub fn busier(a: Option<u32>, b: Option<u32>) -> Option<u32> {
         (a, None) | (None, a) => a,
     }
 }
+/// The cores the supervisor meters (loadmeter.h LM_METERS at most): 0 the
+/// Open Runtime and the services, 1 the app in front, 2 and 3 Storage and
+/// Radio with the background apps there (service_core.h).
+pub const METERS: usize = 4;
+/// The load the governor follows: the busiest metered core's, None when no
+/// meter has given a figure (a meter that never ran gives none).
+pub fn busiest(loads: &[Option<u32>]) -> Option<u32> {
+    loads.iter().fold(None, |a, &b| busier(a, b))
+}
 /// Kicks the meter gets a second (the supervisor's LM_KICK_MS).
 pub const METER_KICK_MS: u64 = 100;
 /// No new window for this long reads as full load: the meter runs below

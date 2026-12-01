@@ -232,7 +232,7 @@ def build(out, stock_path, probe_stage=None):
 
     # The packages, as the AArch32 handset build makes them.
     sys.path.insert(0, str(REPO / "services/touch"))
-    from firmware import prepare
+    from firmware import prepare, asset_assembly
     prepare(out, "moto", Path(stock_path).parent)
     os.environ["VIOLET_FIRMWARE_RS"] = str(out / "firmware.rs")
     os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(REPO / "system/package-manager/catalog_volume.rs")
@@ -249,7 +249,7 @@ def build(out, stock_path, probe_stage=None):
     # The supervisor: root task, built-in catalog, package verifier, boot history.
     (out / "catalog.S").write_text('.section .rodata.catalog,"a"\n.balign 4\n.global builtin_catalog,builtin_catalog_end\n'
                                    'builtin_catalog: .incbin "catalog.bin"\nbuiltin_catalog_end:\n.balign 4\n'
-                                   '.global recovery_manager\nrecovery_manager: .incbin "packages/package_manager.vpk"\n')
+                                   '.global recovery_manager\nrecovery_manager: .incbin "packages/package_manager.vpk"\n' + asset_assembly())
     run(common + ["-c", out / "catalog.S", "-o", "catalog.o"])
     from sign import config as signing_config, write_keys, summary as sign_summary, DEVELOPER_KEY_ID
     signer = signing_config(REPO, "moto")

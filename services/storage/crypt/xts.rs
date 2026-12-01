@@ -37,6 +37,58 @@ impl Xts {
     /// number of 32-byte pairs (512 bytes in use).
     pub fn sector(&self, n: u64, sector: &mut [u8], decrypt: bool) {
         debug_assert!(sector.len() % 32 == 0);
+        #[cfg(target_arch = "aarch64")]
+        if super::aes::instructions() {
+            // SAFETY: only once the CPU has been seen to have them.
+            unsafe { self.sector_instructions(n, sector, decrypt) };
+            return;
+        }
+        self.sector_bitsliced(n, sector, decrypt);
+    }
+
+    /// The same with the ARMv8 AES instructions: one block at a time, the
+    /// round keys held in registers. The caller makes sure the CPU has them.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "aes")]
+    pub unsafe fn sector_instructions(&self, n: u64, sector: &mut [u8], decrypt: bool) {
+        use core::arch::aarch64::*;
+        let rounds = |s: uint8x16_t, k: &[uint8x16_t; 15], decrypt: bool| -> uint8x16_t {
+            let mut s = s;
+            if decrypt {
+                for key in &k[..13] {
+                    s = vaesimcq_u8(vaesdq_u8(s, *key));
+                }
+                veorq_u8(vaesdq_u8(s, k[13]), k[14])
+            } else {
+                for key in &k[..13] {
+                    s = vaesmcq_u8(vaeseq_u8(s, *key));
+                }
+                veorq_u8(vaeseq_u8(s, k[13]), k[14])
+            }
+        };
+        let load = |keys: &[[u8; 16]; 15]| -> [uint8x16_t; 15] {
+            let mut k = [vdupq_n_u8(0); 15];
+            for (v, b) in k.iter_mut().zip(keys) {
+                *v = vld1q_u8(b.as_ptr());
+            }
+            k
+        };
+        let mut t = [0u8; 16];
+        t[..8].copy_from_slice(&n.to_le_bytes());
+        let tk = load(self.tweak.round_keys(false));
+        vst1q_u8(t.as_mut_ptr(), rounds(vld1q_u8(t.as_ptr()), &tk, false));
+        let k = load(self.data.round_keys(decrypt));
+        for block in sector.chunks_exact_mut(16) {
+            let tv = vld1q_u8(t.as_ptr());
+            let s = rounds(veorq_u8(vld1q_u8(block.as_ptr()), tv), &k, decrypt);
+            vst1q_u8(block.as_mut_ptr(), veorq_u8(s, tv));
+            times_x(&mut t);
+        }
+        wipe(&mut t);
+    }
+
+    /// The bitsliced path (aes.rs), two blocks at a time.
+    pub fn sector_bitsliced(&self, n: u64, sector: &mut [u8], decrypt: bool) {
         let mut first = [0u8; 32];
         first[..8].copy_from_slice(&n.to_le_bytes());
         self.tweak.pair(&mut first, false);
