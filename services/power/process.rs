@@ -64,6 +64,21 @@ fn radio_rails(m: &mut Manager, on: bool) -> Message {
     reply
 }
 
+fn accel(board: &mut power_backend::Hardware) -> Message {
+    let Some(s) = policy::Board::accel_sample(board) else {
+        return Message::error(OFFLINE);
+    };
+    let mut r = Message::result(s.state);
+    r.arg = (u32::from(s.chip) << 8) | u32::from(s.id);
+    for (i, w) in [s.seq, s.x_um_s2 as u32, s.y_um_s2 as u32, s.z_um_s2 as u32]
+        .into_iter()
+        .enumerate()
+    {
+        put(&mut r, i, w);
+    }
+    r
+}
+
 /// GET POWER POWER_INFO: value is the thermal level (0 normal, 1 warm, 2 hot,
 /// 3 critical), arg the POWER_INFO_* flags, then eight words: temperature in
 /// milli-degrees C, operating point, its kHz, the wake-lock kinds held (one
@@ -228,6 +243,7 @@ pub fn run() -> ! {
             (CAMERA_COMPONENT,PMIC_ACCESS,GET|EXECUTE) => power_backend::camera_pmic(m.op,m.value,m.arg),
             (RADIO_BADGE,RADIO_RAILS,EXECUTE) if m.value <= 1 => radio_rails(manager, m.value != 0),
             (3,POWER,GET) if m.value == POWER_INFO => info(manager, &board, now),
+            (3,POWER,GET) if m.value == POWER_ACCEL => accel(&mut board),
             (3,POWER,GET) if m.value & !0xff == POWER_LOCKS => locks(manager, (m.value & 0xff) as usize, m.arg != 0, now),
             #[cfg(moto_board)]
             (3,POWER,GET) if m.value & !0xff == POWER_HW => power_backend::hw_page(&mut board, m.value & 0xff),

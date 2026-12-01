@@ -1,7 +1,7 @@
 //! PM6125 PON (SPMI v5), SE2 fuel gauges (CW2217B / RT9426A / SM5602) & speaker amps,
 //! and SE1 battery chargers (SGM41542 / BQ25890 / SC89890H).
 use crate::process::charger::{self, Charger, FOGONA_CANDIDATES};
-use crate::process::policy::{Board, DvfsStep, Opp, Reading, Snapshot, Zone};
+use crate::process::policy::{AccelSample, Board, DvfsStep, Opp, Reading, Snapshot, Zone};
 use crate::protocol::*;
 
 const PON: usize = 0x0900_0700;
@@ -181,11 +181,15 @@ pub const ZONE: Zone = Zone {
     critical: 60_000,
     hysteresis: 3_000,
 };
-
 pub struct Hardware {
     pub charger: Charger,
     se1: Se1Bus,
 }
+
+#[cfg(daily_audio)]
+const ACCEL_MAGIC: u32 = 0x4343_4156;
+#[cfg(daily_audio)]
+const ACCEL_PAGE: usize = 0x0901_a000;
 
 // No programmable operating points on this board yet. Keep the boot clocks.
 impl Hardware {
@@ -239,6 +243,33 @@ impl Board for Hardware {
     }
     fn screen_peripherals(&mut self, _: bool) {}
     fn publish(&mut self, _: &Snapshot) {}
+    fn accel_sample(&mut self) -> Option<AccelSample> {
+        #[cfg(daily_audio)]
+        {
+            let base = ACCEL_PAGE as *const u32;
+            let magic = unsafe { base.read_volatile() };
+            if magic != ACCEL_MAGIC {
+                return None;
+            }
+            let state = unsafe { base.add(1).read_volatile() };
+            let chip_id = unsafe { base.add(2).read_volatile() };
+            let seq = unsafe { base.add(3).read_volatile() };
+            let x = unsafe { base.add(4).read_volatile() } as i32;
+            let y = unsafe { base.add(5).read_volatile() } as i32;
+            let z = unsafe { base.add(6).read_volatile() } as i32;
+            return Some(AccelSample {
+                state,
+                chip: (chip_id >> 8) as u8,
+                id: chip_id as u8,
+                seq,
+                x_um_s2: x,
+                y_um_s2: y,
+                z_um_s2: z,
+            });
+        }
+        #[cfg(not(daily_audio))]
+        None
+    }
 }
 
 #[cfg(daily_audio)]

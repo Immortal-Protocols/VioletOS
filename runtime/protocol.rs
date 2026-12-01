@@ -150,6 +150,9 @@ pub const POWER_SUSPEND_FIRMWARE: u32 = 0x700;
 // EXECUTE POWER_SUSPEND_AUTO|mode: automatic sleeps off (0), on (1: with the
 // screen off, no wake lock and no cable), or forced on the cable too (2, a test).
 pub const POWER_SUSPEND_AUTO: u32 = 0x800;
+// GET POWER_ACCEL: live accelerometer reading in phone frame (value: state,
+// arg: chip kind << 8 | chip id, data words 0..4: seq, x_um_s2, y_um_s2, z_um_s2).
+pub const POWER_ACCEL: u32 = 0x900;
 pub const POWER_INFO_SENSOR: u32 = 1;
 pub const POWER_INFO_SENSOR_FAILED: u32 = 2;
 pub const POWER_INFO_DVFS: u32 = 4;

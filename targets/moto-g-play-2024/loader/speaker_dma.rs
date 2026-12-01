@@ -154,39 +154,77 @@ pub extern "C" fn fogona_pcm_unmap() {
     }
 }
 
-/// Map 4 MiB camera DMA buffer (0xf0400000..0xf07fffff) at IOVA 0x20000000 for TFE0 (SMMU SID 0x400).
 #[cfg(daily_audio)]
-#[no_mangle]
-pub extern "C" fn fogona_camera_map() -> u32 {
-    if read(SMMU + 0x20) != 0x4c017e32
-        || read(SMMU + 0x24) != 0x50000030
-        || read(SMMU) & 0x409 != 0x400
-    {
-        return 0;
+fn smmu_ready() -> bool {
+    read(SMMU + 0x20) == 0x4c017e32
+        && read(SMMU + 0x24) == 0x50000030
+        && read(SMMU) & 0x409 == 0x400
+}
+
+#[cfg(daily_audio)]
+fn smmu_find_cb_and_slots(sids: &[u32], slots_out: &mut [usize]) -> Option<usize> {
+    if !smmu_ready() || sids.len() > slots_out.len() {
+        return None;
     }
     let mut used = 0u64;
-    let mut free = None;
+    let mut free_found = 0usize;
     for slot in 0..50 {
         let entry = read(SMMU + 0x800 + 4 * slot);
         let route = read(SMMU + 0xc00 + 4 * slot);
         if entry >> 31 == 0 {
-            free.get_or_insert(slot);
+            if free_found < sids.len() {
+                slots_out[free_found] = slot;
+                free_found += 1;
+            }
             continue;
         }
-        if ((entry ^ 0x400) & !(entry >> 16) & 0x7fff) == 0 {
-            return 0;
+        for &sid in sids {
+            if ((entry ^ sid) & !(entry >> 16) & 0x7fff) == 0 {
+                return None;
+            }
         }
         if route >> 16 & 3 == 0 && route & 255 < 48 {
             used |= 1 << (route & 255)
         }
     }
-    let Some(slot) = free else { return 0 };
-    let Some(bank) = (1..48)
+    if free_found < sids.len() {
+        return None;
+    }
+    (1..48)
         .rev()
         .find(|b| used & (1 << b) == 0 && read(SMMU + 0x40000 + b * 4096) & 1 == 0)
-    else {
+}
+
+#[cfg(daily_audio)]
+unsafe fn smmu_program_cb(bank: usize, l1: usize) -> bool {
+    let cb = SMMU + 0x40000 + bank * 4096;
+    core::arch::asm!("dsb sy");
+    write(SMMU + 0x1800 + 4 * bank, 1);
+    write(SMMU + 0x1000 + 4 * bank, 0x1f300);
+    write(cb + 0x10, 0x38010);
+    write(cb + 0x30, 0x803020);
+    let ttbr = ((0x100 + bank as u64) << 48) | l1 as u64;
+    write_volatile((cb + 0x20) as *mut u64, ttbr);
+    write_volatile((cb + 0x28) as *mut u64, 0);
+    write(cb + 0x38, 0x44);
+    write(cb + 0x3c, 0);
+    write(cb, 0x1027);
+    if read(cb) & 1 == 0 || read_volatile((cb + 0x20) as *const u64) != ttbr {
+        write(cb, 0);
+        return false;
+    }
+    true
+}
+
+/// Map 4 MiB camera DMA buffer (0xf0400000..0xf07fffff) at IOVA 0x20000000 for TFE0 (SMMU SID 0x400).
+#[cfg(daily_audio)]
+#[no_mangle]
+pub extern "C" fn fogona_camera_map() -> u32 {
+    let mut slots = [0usize; 1];
+    let Some(bank) = smmu_find_cb_and_slots(&[0x400], &mut slots) else {
         return 0;
     };
+    let slot = slots[0];
     let cb = SMMU + 0x40000 + bank * 4096;
     let tables = [0xc690_4000usize, 0xc690_5000];
     unsafe {
@@ -205,19 +243,7 @@ pub extern "C" fn fogona_camera_map() -> u32 {
                 .add(iova_l2 + b)
                 .write_volatile(pa | (3u64 << 53) | 0x741);
         }
-        core::arch::asm!("dsb sy");
-        write(SMMU + 0x1800 + 4 * bank, 1);
-        write(SMMU + 0x1000 + 4 * bank, 0x1f300);
-        write(cb + 0x10, 0x38010);
-        write(cb + 0x30, 0x803020);
-        let ttbr = ((0x100 + bank as u64) << 48) | tables[0] as u64;
-        write_volatile((cb + 0x20) as *mut u64, ttbr);
-        write_volatile((cb + 0x28) as *mut u64, 0);
-        write(cb + 0x38, 0x44);
-        write(cb + 0x3c, 0);
-        write(cb, 0x1027);
-        if read(cb) & 1 == 0 || read_volatile((cb + 0x20) as *const u64) != ttbr {
-            write(cb, 0);
+        if !smmu_program_cb(bank, tables[0]) {
             return 0;
         }
         write(SMMU + 0xc00 + 4 * slot, bank as u32);
@@ -226,6 +252,51 @@ pub extern "C" fn fogona_camera_map() -> u32 {
             write(SMMU + 0x800 + 4 * slot, 0);
             write(cb, 0);
             return 0;
+        }
+    }
+    1
+}
+
+/// Map 256 KiB FastRPC DMA window (0xc694_0000..0xc697_ffff) at IOVA 0x8000_0000 for adsprpc-smd SIDs 0x1c3..0x1c7.
+#[cfg(daily_audio)]
+#[no_mangle]
+pub extern "C" fn fogona_fastrpc_map() -> u32 {
+    const SIDS: [u32; 5] = [0x1c3, 0x1c4, 0x1c5, 0x1c6, 0x1c7];
+    let mut slots = [0usize; 5];
+    let Some(bank) = smmu_find_cb_and_slots(&SIDS, &mut slots) else {
+        return 0;
+    };
+    let cb = SMMU + 0x40000 + bank * 4096;
+    let tables = [0xc690_6000usize, 0xc690_7000, 0xc690_8000];
+    unsafe {
+        for base in tables {
+            for i in 0..512 {
+                (base as *mut u64).add(i).write_volatile(0);
+            }
+        }
+        // IOVA 0x8000_0000: L1[2] -> L2, L2[0] -> L3, L3[0..64] -> PA 0xc694_0000..0xc697_ffff (RW, XN, uncached).
+        (tables[0] as *mut u64).add(2).write_volatile(tables[1] as u64 | 3);
+        (tables[1] as *mut u64).write_volatile(tables[2] as u64 | 3);
+        for p in 0..64usize {
+            let pa = 0xc694_0000u64 + (p as u64) * 4096;
+            (tables[2] as *mut u64)
+                .add(p)
+                .write_volatile(pa | (3u64 << 53) | 0x743);
+        }
+        if !smmu_program_cb(bank, tables[0]) {
+            return 0;
+        }
+        for (idx, &sid) in SIDS.iter().enumerate() {
+            let slot = slots[idx];
+            write(SMMU + 0xc00 + 4 * slot, bank as u32);
+            write(SMMU + 0x800 + 4 * slot, 0x8000_0000 | sid);
+            if read(SMMU + 0x800 + 4 * slot) != 0x8000_0000 | sid {
+                for j in 0..=idx {
+                    write(SMMU + 0x800 + 4 * slots[j], 0);
+                }
+                write(cb, 0);
+                return 0;
+            }
         }
     }
     1

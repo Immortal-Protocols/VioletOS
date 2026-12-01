@@ -254,6 +254,7 @@ enum fg_usb_phase {
 static unsigned fg_reset_error;
 static volatile unsigned fg_mark_attempts, fg_mark_result;
 static volatile unsigned *fg_power_sample;
+static volatile const unsigned *fg_accel_sample;
 static unsigned fg_usb_configured;
 static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
 
@@ -394,6 +395,25 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "typec_id     ", fg_power_sample[13]);
     p = fg_append_kv(dst, p, cap, "typec_ma     ", fg_power_sample[14]);
     p = fg_append_kv(dst, p, cap, "usb_host_cfg ", fg_power_sample[16]);
+  }
+  if (fg_accel_sample) {
+    p = fg_append_kv(dst, p, cap, "accel_state  ", fg_accel_sample[1]);
+    p = fg_append_kv(dst, p, cap, "accel_id     ", fg_accel_sample[2]);
+    p = fg_append_kv(dst, p, cap, "accel_seq    ", fg_accel_sample[3]);
+    p = fg_append_kv(dst, p, cap, "accel_x      ", fg_accel_sample[4]);
+    p = fg_append_kv(dst, p, cap, "accel_y      ", fg_accel_sample[5]);
+    p = fg_append_kv(dst, p, cap, "accel_z      ", fg_accel_sample[6]);
+    p = fg_append_kv(dst, p, cap, "accel_diag   ", fg_accel_sample[7]);
+    static const char *const dkeys[9] = {
+      "accel_d7     ", "accel_d8     ", "accel_d9     ",
+      "accel_d10    ", "accel_d11    ", "accel_d12    ",
+      "accel_d13    ", "accel_d14    ", "accel_d15    ",
+    };
+    for (unsigned i = 0; i < 7 && fg_accel_sample[8 + i]; i++)
+      p = fg_append_kv(dst, p, cap, "adsp_qrtr    ", fg_accel_sample[8 + i]);
+    for (unsigned i = 0; i < 9; i++)
+      if (fg_accel_sample[15 + i])
+        p = fg_append_kv(dst, p, cap, dkeys[i], fg_accel_sample[15 + i]);
   }
   p = fg_append_kv(dst, p, cap, "reboot_error ", fg_reset_error);
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
@@ -1127,6 +1147,9 @@ static void fogona_wire_devices(void) {
                         seL4_CapInitThreadCNode, WINDOW_FIRST, SEL4_DEPTH, seL4_AllRights));
   check(seL4_ARM_Page_Map(handoff_copy, bootstrap.pd, 0x0e050000u, seL4_AllRights,
                           seL4_ARM_ExecuteNever));
+#ifdef FOGONA_DAILY_AUDIO
+  fg_radio_window(0xc6940000u, 0x40000u, seL4_AllRights);
+#endif
   fg_wlan_status = (void *)0x0e050000u;
   fg_radio_window(FG_WLAN_EFS, FG_WLAN_EFS_BYTES, seL4_AllRights);
   fg_radio_window(FG_WLAN_FIRMWARE, FG_WLAN_FW_BYTES, seL4_CanRead);
@@ -1245,6 +1268,13 @@ static void fogona_open_memory(struct task *t) {
   __asm__ volatile("dsb sy" ::: "memory");
 #ifdef FOGONA_DAILY_AUDIO
   map_shared(gauge, &procs[AUDIO].task, 0x09020000u, seL4_CanRead);
+  /* Radio owns ADSP SMEM GLINK and publishes live SNS accel samples here. */
+  seL4_CPtr accel_page = create(ram, seL4_ARM_SmallPageObject);
+  if (procs[RADIO].task.pd)
+    map_shared(accel_page, &procs[RADIO].task, 0x0b101000u, seL4_AllRights);
+  map_shared(accel_page, &procs[POWER].task, 0x0901a000u, seL4_CanRead);
+  map_shared(accel_page, &bootstrap, 0x0e00d000u, seL4_CanRead);
+  fg_accel_sample = (volatile const unsigned *)0x0e00d000u;
 #endif
   /* Export only the numeric USB startup phase to Open Runtime. */
   seL4_CPtr usb_status = create(ram, seL4_ARM_SmallPageObject);
