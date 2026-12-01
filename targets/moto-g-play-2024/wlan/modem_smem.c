@@ -778,13 +778,19 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
     if (!wlan_scan_requested) return;
 #endif
     if (wmi_scan_stage<1 || wmi_scan_stage>3 || read_counter()<wmi_scan_due || !htt_aggregation_sent) return;
+    /* US 2.4 GHz, then 5 GHz with the DFS channels 52-64 and 100-144:
+       dual-band access points often put their 5 GHz radio on one, and a scan
+       without them left the phone on the slower 2.4 GHz radio. The scan is
+       passive, so a DFS channel is only listened to. */
     static const unsigned channels[]={
         2412,2417,2422,2427,2432,2437,2442,2447,2452,2457,2462,
         5180,5200,5220,5240,5745,5765,5785,5805,5825,
+        5260,5280,5300,5320,
+        5500,5520,5540,5560,5580,5600,5620,5640,5660,5680,5700,5720,
     };
     enum { count_channels=sizeof(channels)/sizeof(channels[0]) };
-    uint8_t packet[640];
-    unsigned words[160]={0}, count=0;
+    uint8_t packet[1280];
+    unsigned words[320]={0}, count=0;
     if (wmi_scan_stage==1) {
         words[0]=0x3003;
         words[1]=(0x4fu<<16)|4;
@@ -797,7 +803,8 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
             words[count++]=mhz;
             words[count++]=mhz;
             words[count++]=0;
-            words[count++]=mhz<5000?0x881:0x1880; /* Passive with HT/VHT receive. */
+            /* Passive with HT/VHT receive; DFS (bit 10) on 5250-5730 MHz. */
+            words[count++]=mhz<5000?0x881:mhz>5250&&mhz<5730?0x1c80:0x1880;
             words[count++]=(40u<<8)|(40u<<16);
             words[count++]=40u<<8;
         }
@@ -1958,12 +1965,10 @@ int radio_l2_recv(uint8_t *out, size_t capacity)
     if (ethernet_head == ethernet_tail) {
         fg_driver_poll();
         if (!peer_authorized) return -1;
-        if (ethernet_head == ethernet_tail) {
-            /* lwIP callers in DHCP and TCP waits immediately poll again.
-             * Let other services run while the RX ring is empty. */
-            delay_ms(1);
-            return 0;
-        }
+        /* Empty: no nap here (it cost a millisecond after every batch of
+         * frames). Radio's loop naps when a pass took no frames
+         * (service.rs); lwIP's own waits poll again, as on the Moto G Pure. */
+        if (ethernet_head == ethernet_tail) return 0;
     }
     unsigned slot = ethernet_head++ % FG_RX_DEPTH;
     unsigned length = ethernet_rx[slot].len;

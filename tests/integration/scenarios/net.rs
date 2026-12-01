@@ -52,6 +52,48 @@ fn fogona_advertises_only_joinable_access_points_as_wpa2() {
     assert_eq!(fogona_scan::scan_entry(&results, 2).value, 0);
 }
 
+#[test]
+fn fogona_joins_a_dual_band_network_on_5_ghz_dfs_included() {
+    use crate::protocol::SCAN_WPA2;
+    use fogona_scan::passive_scan::{AccessPoint, Results, MAX_APS};
+    let slow = AccessPoint {
+        bssid: [2, 5, 6, 7, 8, 9],
+        ssid: *b"violet-home                     ",
+        ssid_len: 11,
+        channel: 6,
+        wpa2_psk_ccmp: true,
+        akm: 2,
+        ..AccessPoint::default()
+    };
+    // The same network's 5 GHz radio on DFS channel 132, and another network there.
+    let fast = AccessPoint { bssid: [2, 5, 6, 7, 8, 10], channel: 132, ..slow };
+    let other = AccessPoint { bssid: [2, 5, 6, 7, 8, 11], ssid: *b"violet-away                     ", ..fast };
+    let mut results = Results {
+        aps: [AccessPoint::default(); MAX_APS],
+        ap_count: 3,
+        preferred_ssid: [0; 32],
+        preferred_len: 0,
+        frames: 0,
+        name: [0; 32],
+        name_len: 0,
+        channels: 0,
+    };
+    results.aps[..3].copy_from_slice(&[slow, other, fast]);
+    // Settings lists 5 GHz rows first, so the network's row is its 5 GHz radio.
+    assert_eq!(fogona_scan::scan_entry(&results, 0).arg, 132 | SCAN_WPA2);
+    assert_eq!(fogona_scan::scan_entry(&results, 2).arg, 6 | SCAN_WPA2);
+    // A network saved on its 2.4 GHz radio is joined on its 5 GHz one.
+    let (joined, mhz) = fogona_scan::select(&results, slow.profile_id()).unwrap();
+    assert_eq!((joined.bssid, mhz), (fast.bssid, 5660));
+    // Without a 5 GHz radio of the same name (and security), the 2.4 GHz one.
+    results.aps[2] = AccessPoint { akm: 6, ..fast };
+    let (joined, mhz) = fogona_scan::select(&results, slow.profile_id()).unwrap();
+    assert_eq!((joined.bssid, mhz), (slow.bssid, 2437));
+    // DFS channels outside the scan are not joined.
+    results.aps[2] = AccessPoint { channel: 169, ..fast };
+    assert!(fogona_scan::select(&results, results.aps[2].profile_id()).is_none());
+}
+
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 10;
 const STREAM: u32 = 1;
