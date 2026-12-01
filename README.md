@@ -56,7 +56,7 @@ The open apps in [`apps/open`](apps/open) need their own toolchains. Each is opt
 | The Ladybird browser | `rustup toolchain install 1.98.0 --target aarch64-unknown-linux-musl` (and `armv7-unknown-linux-musleabihf` for the 32-bit image; Ladybird's Rust version); the build fetches the pinned Ladybird sources |
 | Go programs | `brew install go` |
 | C programs | `make qemu-image` builds the AArch64 musl sysroot with the NDK's clang (`VIOLET_ARCH=aarch64 python3 tools/build_python.py musl`; `VIOLET_ARCH=aarch32` for the 32-bit one) |
-| `/bin/python3` | `brew install python@3.12`, then `VIOLET_ARCH=aarch32 python3 tools/build_python.py python` (cross-builds CPython 3.12 with zlib; the 32-bit image carries it) |
+| `/bin/python3` | Install host Python with `brew install python@3.12`. The default Moto G Pure build cross-builds and bundles CPython 3.12 with its standard library. For 32-bit QEMU, prepare Python with `VIOLET_ARCH=aarch32 python3 tools/build_python.py python`. |
 
 ## Architecture
 
