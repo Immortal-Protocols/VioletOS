@@ -8,7 +8,7 @@ one of them out of step would corrupt rings or fault at run time; this reads
 the constants out of each source and fails instead. Milliseconds, no build.
 
 Two layouts: the narrow one (16 KiB receive rings) everywhere but the
-AArch64 Moto G Pure, and its wide one (64 KiB: `wide_sockets` in net.rs,
+AArch64 handsets (Moto G Pure and G Play), and their wide one (64 KiB: `wide_sockets` in net.rs,
 VIOLET_WIDE_SOCKETS in sockets.c and lwipopts.h, NET_EXTENT in the
 supervisor). Each is checked against the copies that use it.
 """
@@ -114,7 +114,7 @@ def main():
 
     loop = re.search(r"for \(unsigned off = 0; off < NET_EXTENT;\) \{\n\s*if \(off == (0x[0-9a-f]+)\) off = (0x[0-9a-f]+);(.*?)\n  \}", supervisor, re.S)
     assert loop, "the handset's socket mapping loop was not found"
-    extents = re.search(r"#if defined\(VIOLET_MOTO\) && VM_AARCH64\n#define NET_EXTENT (0x[0-9a-f]+)u\n#else\n#define NET_EXTENT (0x[0-9a-f]+)u\n#endif", supervisor)
+    extents = re.search(r"#if \(defined\(VIOLET_MOTO\) && VM_AARCH64\) \|\| defined\(VIOLET_FOGONA\)\n#define NET_EXTENT (0x[0-9a-f]+)u\n#else\n#define NET_EXTENT (0x[0-9a-f]+)u\n#endif", supervisor)
     assert extents, "the supervisor's NET_EXTENT was not found"
     wide_limit, limit = int(extents.group(1), 16), int(extents.group(2), 16)
     skip_from, skip_to = (int(loop.group(i), 16) for i in (1, 2))
@@ -177,12 +177,12 @@ def main():
     assert radio["APP_ASKS"] >= apps * radio["ASKS_EACH"]
     assert int(lwip["DNS_TABLE_SIZE"]) >= radio["APP_ASKS"] + radio["ASKS_EACH"] + 4
     wide_end = check_wide(count, hole, wide_limit, stride_narrow=stride)
-    print(f"socket layout: {count} slots, {end:#x} bytes ({wide_end:#x} with the AArch64 handset's wide rings), "
+    print(f"socket layout: {count} slots, {end:#x} bytes ({wide_end:#x} with the AArch64 handsets' wide rings), "
           "consistent in net.rs, sockets.c, net_relay.py and supervisor.c")
 
 
 def check_wide(count, hole, limit, stride_narrow):
-    """The AArch64 Moto G Pure's layout: 64 KiB receive rings, the same headers."""
+    """The AArch64 handsets' layout: 64 KiB receive rings, the same headers."""
     names = ("BASE", "TX", "RX", "MAGIC", "HEADERS", "HEADER", "NAME", "RINGS_A", "FIRST", "RINGS_B")
     net = rust("runtime/open/net.rs", *names, wide=True)
     narrow = rust("runtime/open/net.rs", *names)
@@ -207,9 +207,39 @@ def check_wide(count, hole, limit, stride_narrow):
     assert int(lwip["TCP_WND"]) == min(net["RX"], 0xffff), "the wide window is not the ring"
     assert lwip["LWIP_DISABLE_TCP_SANITY_CHECKS"] == "1" and 0 < int(lwip["TCP_OOSEQ_MAX_PBUFS"]) < int(lwip["PBUF_POOL_SIZE"])
     build = (ROOT / "image/packages/build.py").read_text()
-    assert '"--cfg", "wide_sockets"] if target == "moto" and name == "net" and arch == "aarch64"' in build
+    assert '"--cfg", "wide_sockets"] if target in ("moto", "fogona") and name == "net" and arch == "aarch64"' in build
     assert '"-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64"' in build
+    assert '[*common, "-DVIOLET_WIDE_SOCKETS"]' in (ROOT / "targets/moto-g-play-2024/build.py").read_text()
+    check_fogona(net, stride, count, hole, end)
     return end
+
+
+def check_fogona(net, stride, count, hole, end):
+    """The Moto G Play maps the wide region from fixed rows of clean DRAM
+    (fogona_supervisor.h fg_ram_devices), which its loader zeroes."""
+    header = (ROOT / "targets/moto-g-play-2024/fogona_supervisor.h").read_text()
+    base = int(re.search(r"FG_PA_NET\s*=\s*(0x[0-9a-f]+)u", header).group(1), 16)
+    rows = [(int(pa, 16), int(va, 16), 1 << int(bits or 12)) for pa, va, bits in
+            re.findall(r"\{OPEN_RT, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, 0(?:, (\d+))?\}", header)]
+    rows = [r for r in rows if base <= r[0] < base + 0x400000]
+    assert rows == sorted(rows) and rows[0][0] == base, "socket rows must come first, lowest address first"
+    table = header.index("static struct device_page fg_ram_devices[] = {")
+    first_row = header.index("{", table + len("static struct device_page fg_ram_devices[] = {"))
+    assert header[first_row:].startswith("{OPEN_RT, 0x%08xu" % base), "the socket rows open the table (ascending addresses)"
+    mapped = set()
+    for pa, va, size in rows:
+        assert pa - base == va - net["BASE"] and pa % size == 0 and va % size == 0, f"{pa:#x} at {va:#x}"
+        pages = set(range(pa - base, pa - base + size, 4096))
+        assert not pages & mapped
+        mapped |= pages
+    used = set(range(0, net["RINGS_A"] + net["FIRST"] * stride, 4096)) | set(range(net["RINGS_B"], end, 4096))
+    assert used <= mapped, f"fogona: socket pages not mapped from {min(used - mapped):#x}"
+    assert max(mapped) + 4096 == end and hole[0] in mapped and hole[0] + 0x1000 in mapped and hole[0] + 0x2000 not in mapped
+    assert base + end <= 0xc5000000, "the sockets run into the scratch region"
+    loader = (ROOT / "targets/moto-g-play-2024/loader/loader.c").read_text()
+    assert f"#define NET_PA       {base:#x}ul" in loader and f"#define NET_SIZE     {end:#010x}ul" in loader
+    assert "fast_zero(NET_PA, NET_SIZE);" in loader and "inv_range(NET_PA, NET_PA + NET_SIZE);" in loader
+    assert "((volatile unsigned *)0x0c0f0000u)[5] = NET_EXTENT;" in header
 
 
 if __name__ == "__main__":
