@@ -121,6 +121,15 @@ What changed, measured in QEMU (November 30, 2026), each against the run before 
 | Small reads fetch the bytes around them for the rest of the call (memory.rs `Near`); `recvmsg` writes its two words at once | 934 | 0.8 ms, 1.4 ms |
 | `sched_yield` answered at the end of the pass (`Wait::Yield`) | 997 | 1.1 ms, 1.6 ms |
 
+The same load on the Moto G Pure (`python3 tools/loop_bench.py --moto PORT`, November 30, 2026), main against this work:
+
+| | Round trips/s | Round trip (typical, 99th percentile) | Probe call (typical, 99th percentile, worst) |
+| --- | --- | --- | --- |
+| Before | 1,500 | 2.6 ms, 27.8 ms | 0.6 ms, 11.5 ms, 22 ms |
+| After (the above, USB Diagnostics and Camera off core 0, opt-level=s) | 2,300 | 2.0 ms, 5.0 ms | 0.56 ms, 0.78 ms, 1.0 ms |
+
+On the handset most of the tail came from the services on the loop's core: each time the loop stepped aside for them (cores.rs RELIEF_NS) USB Diagnostics' and Camera's polling took 1.3 ms (system/supervisor/service_core.h).
+
 Under that load the loop stays busy: it is served as fast as the load can ask. Most of a call's cost is now its requests to the process manager (about 1.7 a call, 26 us each in QEMU) and the kernel's round trips; `fork` of 64 MiB holds the loop about 10 ms, the child's end a few ms.
 
 ## Not done yet

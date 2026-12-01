@@ -326,9 +326,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # every package is size-optimized so the catalog fits its
                 # 0x170000-byte boot window.
                 # The Open Runtime serves every app's calls on one thread: on the
-                # 64-bit QEMU image, whose catalog has the handset's room, it is
-                # built for speed (opt-level=s; tools/loop_bench.py measures it).
-                "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "qemu" else
+                # 64-bit images (QEMU's catalog has the handset's room, and the
+                # handset's panel firmware is outside its catalog) it is built
+                # for speed (opt-level=s; tools/loop_bench.py measures it).
+                "-Copt-level=s" if name == "open" and arch == "aarch64" and target in ("qemu", "moto") else
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
                 or (arch == "aarch64" and target == "moto") else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
