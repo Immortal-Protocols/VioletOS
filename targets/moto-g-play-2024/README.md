@@ -11,9 +11,54 @@ the interpreter. When updating an older checkout, build once without
 
 Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. Files, installed apps and saved Wi-Fi live on the dedicated 500 MiB UFS logical partition, `violetdata`. See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
 
+## Factory ZIP and extracted firmware
+
+The supported Moto G Play 2024 uses the **XT2413-2, fogona, RETUS** Android 14 factory build **U1TFS34.100-35-14-1-21**. The touch and radio extractors check files from this exact release. The ZIP and extracted binaries live under the ignored `build/moto-fogona/` directory.
+
+**On the bring-up Mac**, look in the primary VioletOS checkout first. A linked Git worktree has its own `build/` directory. From the root of either checkout, these commands locate the shared cache and verify the ZIP used for handset testing.
+
+```sh
+fw_cache="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/build/moto-fogona"
+zip_name=XT2413-2_FOGONA_RETUS_14_U1TFS34.100-35-14-1-21_subsidy-DEFAULT_regulatory-DEFAULT_cid50_CFC.xml.zip
+factory_zip="$fw_cache/stock-firmware/$zip_name"
+digest=4526020e38b50bf4d4916c290b28fd38518c57c25cfe6d52ee28c1cedfc5d99f
+printf '%s  %s\n' "$digest" "$factory_zip" | shasum -a 256 -c -
+```
+
+**On a fresh machine**, download the exact filename above from the [lolinet RETUS firmware mirror](https://mirrors.lolinet.com/firmware/lenomola/2024/fogona/official/RETUS/). With the variables above set, run the following if the ZIP is missing. The download is 4,752,464,682 bytes.
+
+```sh
+mkdir -p "$fw_cache/stock-firmware"
+curl -fL --retry 3 -C - -o "$factory_zip.part" \
+  "https://mirrors.lolinet.com/firmware/lenomola/2024/fogona/official/RETUS/$zip_name" &&
+  printf '%s  %s\n' "$digest" "$factory_zip.part" | shasum -a 256 -c - &&
+  mv "$factory_zip.part" "$factory_zip"
+```
+
+| Daily build input | Location relative to `$fw_cache` |
+| --- | --- |
+| Chipone touch firmware | `touch-ref/fw/chipone_firmware.bin` |
+| WLAN firmware including the retail EFS seed | `wlan-firmware-efs.tar` |
+| Audio DSP firmware | `audio-dsp.tar` (generate below if missing) |
+| Speaker amplifier profile | `service-ref/vendor-files/firmware/aw882xx_acf.bin` |
+| Speaker calibration | `service-ref/vendor-files/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb` |
+
+After the shared build prerequisites below, run the extractors for any missing inputs. Touch goes into the **current checkout** where the builder looks for it. WLAN and audio can be shared across worktrees. If the touch binary is already cached, a worktree can copy it to the same relative path under its own `build/moto-fogona/`.
+
+```sh
+py=build/sel4/venv/bin/python
+board=targets/moto-g-play-2024
+"$py" -m pip install lz4 dissect.extfs
+"$py" "$board/extract_touch.py" "$factory_zip"
+"$py" "$board/extract_wlan.py" "$factory_zip" --out "$fw_cache/wlan-firmware-efs.tar"
+"$py" "$board/extract_wlan.py" "$factory_zip" --audio-dsp --out "$fw_cache/audio-dsp.tar"
+```
+
+The two speaker files come from the factory `vendor_a` partition. The bring-up Mac also caches its EROFS image at `$fw_cache/service-ref/vendor-factory.img`. To recover the files from the ZIP on another machine, extract `super.img_sparsechunk.0` through `.43`, pass the chunks in numeric order to Android's `simg2img` to reconstruct `super.img`, then extract `vendor_a` with `lpunpack -p vendor_a`. Use `fsck.erofs --extract="$fw_cache/service-ref/vendor-files" vendor_a.img` on the resulting partition image. The daily builder checks the digests of both files.
+
 ## Reproduce the image
 
-For a daily image, extract the touch firmware below and the [WLAN firmware](#extract-wlan-firmware), then run the board builder with `--wlan-firmware build/moto-fogona/wlan-firmware.tar`. The default timeout of zero keeps the system running.
+For the daily image, prepare the [factory firmware](#factory-zip-and-extracted-firmware) and use the [Music and Wi-Fi build command](#daily-music-playback-with-wi-fi). The default timeout of zero keeps the system running.
 
 From the repository root, follow the AArch64 prerequisites and run
 `make qemu-image` once for the shared build dependencies. The test panel needs
@@ -506,12 +551,13 @@ nine successive 40 ms windows, then returned to its idle range.
 ### Daily Music playback with Wi-Fi
 
 Supply both signed firmware archives and the matching RETUS calibration and
-amplifier files. Set `vendor` to the extracted stock vendor directory.
+amplifier files. Use the [factory firmware cache](#factory-zip-and-extracted-firmware) prepared above.
 
 ```sh
+vendor="$fw_cache/service-ref/vendor-files"
 python3 targets/moto-g-play-2024/build.py --out build/sel4/fogona-daily \
-    --wlan-firmware /path/to/wlan-firmware-efs.tar \
-    --audio-firmware /tmp/fogona-audio-dsp.tar \
+    --wlan-firmware "$fw_cache/wlan-firmware-efs.tar" \
+    --audio-firmware "$fw_cache/audio-dsp.tar" \
     --speaker-acdb "$vendor/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb" \
     --speaker-profile "$vendor/firmware/aw882xx_acf.bin"
 fastboot boot build/sel4/fogona-daily/boot.img
