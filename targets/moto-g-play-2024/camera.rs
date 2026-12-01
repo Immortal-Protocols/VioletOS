@@ -10,7 +10,7 @@
 #[path = "s5kjns_tables.rs"]
 mod tables;
 
-use crate::process::{Format, BAYER_RGGB, FORMAT_RAW8, WINDOW};
+use crate::process::{Format, BAYER_GBRG, FORMAT_RAW8, WINDOW};
 use core::ptr::{read_volatile, write_volatile};
 
 extern "C" {
@@ -241,14 +241,22 @@ fn cci_init() -> bool {
         wr(CCI0 + CCI_M0_RD_THRESHOLD, 0x30);
         wr(CCI0 + CCI_M1_RD_THRESHOLD, 0x30);
     }
-    // I2C_FAST (400 kHz) timing at 37.5 MHz CCI clock (from cci0-camera-subtree.dts):
-    // works for both S5KJNS sensor (0x56) and GT9764BA VCM actuator (0x0c, max 400 kHz).
+    // Start at I2C_FAST_PLUS (1 MHz) for fast S5KJNS table upload (~0.35s);
+    // switched to 400 kHz I2C_FAST after stream-on for GT9764BA VCM compatibility.
+    wr(CCI0 + CCI_M0_SCL + 0x00, 0x0010_0016);
+    wr(CCI0 + CCI_M0_SCL + 0x04, 0x0011_0012);
+    wr(CCI0 + CCI_M0_SCL + 0x08, 0x0010_000f);
+    wr(CCI0 + CCI_M0_SCL + 0x0c, 0x0000_0018);
+    wr(CCI0 + CCI_M0_SCL + 0x10, 0x0000_0033);
+    true
+}
+
+fn cci_set_fast_400k() {
     wr(CCI0 + CCI_M0_SCL + 0x00, 0x0026_0038);
     wr(CCI0 + CCI_M0_SCL + 0x04, 0x0028_0028);
     wr(CCI0 + CCI_M0_SCL + 0x08, 0x0016_0023);
     wr(CCI0 + CCI_M0_SCL + 0x0c, 0x0000_003e);
     wr(CCI0 + CCI_M0_SCL + 0x10, 0x0000_0063);
-    true
 }
 
 fn cci_read16(sid: u32, addr: u16) -> Option<u16> {
@@ -354,17 +362,48 @@ fn cci_write_a8d8(sid: u32, reg: u8, val: u8) -> bool {
     }
 }
 
-const VCM_SID: u32 = 0x0c; // GT9764BA (8-bit 0x18)
-
-fn vcm_set_dac(dac: u16) -> bool {
-    let d = dac.min(1023);
-    let ok1 = cci_write_a8d8(VCM_SID, 0x03, ((d >> 8) & 0x03) as u8);
-    let ok2 = cci_write_a8d8(VCM_SID, 0x04, (d & 0xff) as u8);
-    ok1 && ok2
+fn cci_write_a8d16(sid: u32, reg: u8, val: u16) -> bool {
+    if rd(CCI0 + CCI_M0_Q1_CUR) != 0 {
+        let _ = cci_recover();
+    }
+    let hi = ((val >> 8) & 0xff) as u32;
+    let lo = (val & 0xff) as u32;
+    wr(CCI0 + CCI_M0_Q1_LOAD, 0x1 | (sid << 4) | (3 << 16));
+    wr(CCI0 + CCI_M0_Q1_LOAD, 0x6);
+    wr(CCI0 + CCI_M0_Q1_LOAD, 0x9 | (3 << 4) | ((reg as u32) << 8) | (hi << 16) | (lo << 24));
+    wr(CCI0 + CCI_M0_Q1_LOAD, 0x7); // UNLOCK
+    wr(CCI0 + CCI_M0_Q1_LOAD, 0x8 | (1 << 8)); // REPORT_CMD
+    wr(CCI0 + CCI_M0_Q1_EXEC, rd(CCI0 + CCI_M0_Q1_CUR));
+    wr(CCI0 + CCI_QUEUE_START, 0x2);
+    let wait = 100_000u64 * 20;
+    let start = ticks();
+    loop {
+        let s0 = rd(CCI0 + CCI_IRQ_STATUS_0);
+        if s0 & CCI_M0_ERROR != 0 {
+            let _ = cci_recover();
+            return false;
+        }
+        if s0 & CCI_M0_Q1_REPORT != 0 {
+            cci_ack();
+            return true;
+        }
+        if ticks().wrapping_sub(start) >= wait {
+            let _ = cci_recover();
+            return false;
+        }
+    }
 }
 
-/// Power on GT9764BA VCM actuator (GPIO 26 AFVDD, CCI0 7-bit 0x0c) and start CDAF sweep.
+const VCM_SID: u32 = 0x0c; // GT9764BA (8-bit 0x18)
+
+/// GT9764BA requires a single 3-byte I2C burst write [0x03, dac_hi, dac_lo] (addr_type=1, data_type=2).
+fn vcm_set_dac(dac: u16) -> bool {
+    cci_write_a8d16(VCM_SID, 0x03, dac.min(1023))
+}
+
+/// Power on GT9764BA VCM actuator (GPIO 26 AFVDD, CCI0 7-bit 0x0c at 400 kHz) and start CDAF sweep.
 fn vcm_init() {
+    cci_set_fast_400k();
     pin_state(GPIO_VAF, 0x0);
     gpio_dir_out(GPIO_VAF, true);
     delay_ms(12);
@@ -375,32 +414,32 @@ fn vcm_init() {
     let ok = cci_write_a8d8(VCM_SID, 0x02, 0x02) // ringing control ON
         && cci_write_a8d8(VCM_SID, 0x06, 0x40) // SAC3 mode
         && cci_write_a8d8(VCM_SID, 0x07, 0x05) // resonance prescaler
-        && vcm_set_dac(120);
+        && vcm_set_dac(220);
     unsafe {
         VCM_OK = ok;
         AF_STATE = 0;
         AF_STEP_IDX = 0;
-        AF_WAIT_FRAMES = 3;
-        AF_CUR_DAC = 120;
-        AF_BEST_DAC = 250;
+        AF_WAIT_FRAMES = 14; // let AE settle before CDAF sweep begins
+        AF_CUR_DAC = 220;
+        AF_BEST_DAC = 220;
         AF_BEST_SCORE = 0;
         AF_LOCKED_SCORE = 0;
         AF_DRIFT_COUNT = 0;
     }
 }
 
-/// Map AE_EV (0..=1000) to S5KJNS shutter (0x0202) and analog gain (0x0204).
+/// Map AE_EV (0..=1000) to S5KJNS shutter (0x0202) and analog gain (0x0204, up to 32x).
 fn apply_hardware_ae(ev: i32) {
     let ev = ev.clamp(0, 1000);
-    let (cit, gain) = if ev <= 600 {
+    let (cit, gain) = if ev <= 500 {
         // Quadratic ramp from 0x0018 (~0.1ms sunlight) to 0x1f00 (33ms full frame) at 1x gain.
         let t = ev as u32;
-        let cit = (0x0018u32 + (t * t * 0x1ee8) / (600 * 600)).min(0x1f00) as u16;
+        let cit = (0x0018u32 + (t * t * 0x1ee8) / (500 * 500)).min(0x1f00) as u16;
         (cit, 0x0020u16)
     } else {
-        // Max 33ms shutter + analog gain ramp from 1x (0x0020) to 12x (0x0180).
-        let g = (ev - 600) as u32;
-        let gain = (0x0020u32 + (g * g * 0x0160) / (400 * 400)).min(0x0180) as u16;
+        // Max 33ms shutter + analog gain ramp from 1x (0x0020) to 32x (0x0400).
+        let g = (ev - 500) as u32;
+        let gain = (0x0020u32 + (g * g * 0x03e0) / (500 * 500)).min(0x0400) as u16;
         (0x1f00u16, gain)
     };
     let _ = cci_write(SENSOR_SID, 0x0202, cit, 2);
@@ -637,8 +676,7 @@ pub fn start(level: u32) -> Result<Format, u32> {
         return Err(0x10000 | id as u32);
     }
 
-    // 4. Program S5KJNS init + Mode 2 (2040x1148 RAW10 4-lane) and init GT9764BA VCM for CDAF
-    vcm_init();
+    // 4. Program S5KJNS init + Mode 2 (2040x1148 RAW10 4-lane) at 1 MHz CCI0
     if !cci_write_table(tables::CAM_INIT) {
         return Err(7);
     }
@@ -651,17 +689,18 @@ pub fn start(level: u32) -> Result<Format, u32> {
     tfe0_start();
 
     // 6. Set 30 FPS frame length (0x0340 = 0x1f40 -> 33ms exposure budget + 25ms clean VBLANK)
-    //    and start sensor streaming.
+    //    and start sensor streaming, then switch CCI0 to 400 kHz and init GT9764BA VCM.
     let _ = cci_write(SENSOR_SID, 0x0340, 0x1f40, 2);
     if !cci_write_table(tables::CAM_STREAM_ON) {
         return Err(9);
     }
+    vcm_init();
     unsafe {
         STREAMING = true;
         FRAME_COUNT = 0;
-        AE_EV = 540;
+        AE_EV = 640;
     }
-    apply_hardware_ae(540);
+    apply_hardware_ae(640);
     // Auto-lock CSIPHY0 settle_cnt at 300 MHz PHYTIMER if 24 doesn't immediately yield packets.
     let mut locked = 24u32;
     for &s in &[24u32, 30, 36, 18, 42] {
@@ -683,7 +722,7 @@ pub fn start(level: u32) -> Result<Format, u32> {
         width: OUT_W,
         height: OUT_H,
         stride: OUT_W,
-        format: FORMAT_RAW8 | BAYER_RGGB,
+        format: FORMAT_RAW8 | BAYER_GBRG,
         sensor: SENSOR_ID,
     })
 }
@@ -821,6 +860,8 @@ pub fn frame_done() -> bool {
                 }
                 y += 4;
             }
+            // Normalize sharpness by scene brightness so AE adjustments never bias CDAF.
+            let score = (score << 8) / (avg_luma as u64).max(16);
             const COARSE_DACS: [u16; 9] = [120, 200, 280, 360, 440, 520, 600, 680, 760];
             if AF_WAIT_FRAMES > 0 {
                 AF_WAIT_FRAMES -= 1;
