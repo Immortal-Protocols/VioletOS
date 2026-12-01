@@ -12,6 +12,9 @@
 //! QEMU's disk of 16 MiB or more (tools/run.py) has the installed apps at
 //! sectors 4096..28672; the data volume is the 2 MiB after them, which
 //! nothing else uses (the boot slots of the update tests start at 32768).
+//! A QEMU disk of a gibibyte or more (`VIOLET_EMULATOR_DISK`, for a large
+//! bundle such as upstream Ladybird) has them past the boot slots instead:
+//! 512 MiB of installed apps from 256 MiB, then a 128 MiB data volume.
 //!
 //! On a handset whose userdata VioletOS has claimed, the installed apps had
 //! all of it. They keep the first gibibyte: the app store places a program
@@ -81,10 +84,32 @@ pub const QEMU_OTA_MISC: usize = 32768;
 pub const QEMU_FIRST: usize = QEMU_APPS + QEMU_APP_SECTORS;
 pub const QEMU_SECTORS: usize = 4096;
 
+/// A large QEMU disk: the installed apps and the data volume, after the
+/// update tests' boot slots (which end at sector 296960).
+pub const LARGE_APPS: usize = 1 << 19;
+pub const LARGE_APP_SECTORS: usize = 1 << 20;
+pub const LARGE_FIRST: usize = LARGE_APPS + LARGE_APP_SECTORS;
+pub const LARGE_SECTORS: usize = 1 << 18;
+/// A QEMU disk this large has the large layout.
+pub const LARGE_DISK: usize = 1 << 21;
+
+/// QEMU: (first sector, sectors) of the installed apps on a disk of `disk`
+/// sectors (none under 2 MiB past their start).
+pub const fn qemu_apps(disk: usize) -> (usize, usize) {
+    if disk >= LARGE_DISK {
+        (LARGE_APPS, LARGE_APP_SECTORS)
+    } else {
+        let n = disk.saturating_sub(QEMU_APPS);
+        (QEMU_APPS, if n < QEMU_APP_SECTORS { n } else { QEMU_APP_SECTORS })
+    }
+}
+
 /// QEMU: (first sector, sectors) of the data volume on a disk of `disk`
 /// sectors; no sectors if the disk is under a megabyte.
 pub const fn qemu(disk: usize) -> (usize, usize) {
-    if disk >= QEMU_FIRST + QEMU_SECTORS {
+    if disk >= LARGE_DISK {
+        (LARGE_FIRST, LARGE_SECTORS)
+    } else if disk >= QEMU_FIRST + QEMU_SECTORS {
         (QEMU_FIRST, QEMU_SECTORS)
     } else if disk >= SMALL_END {
         (SMALL_FIRST, SMALL_END - SMALL_FIRST)
@@ -127,7 +152,13 @@ mod tests {
         assert_eq!(qemu(2048), (1120, 928));
         assert_eq!(qemu(32767), (1120, 928));
         assert_eq!(qemu(32768), (28672, 4096));
-        assert_eq!(qemu(usize::MAX), (28672, 4096));
+        assert_eq!(qemu((1 << 21) - 1), (28672, 4096));
+        // A gibibyte or more: past the boot slots (34816 + 2 * 131072).
+        assert_eq!(qemu(usize::MAX), (LARGE_FIRST, LARGE_SECTORS));
+        assert_eq!(qemu_apps(32768), (4096, 24576));
+        assert_eq!(qemu_apps(8192), (4096, 4096));
+        assert_eq!(qemu_apps(1 << 21), (LARGE_APPS, LARGE_APP_SECTORS));
+        assert!(LARGE_APPS >= 34816 + 2 * 131072 && LARGE_FIRST + LARGE_SECTORS <= LARGE_DISK);
         assert!(SMALL_FIRST >= 1112 && SMALL_FIRST % 8 == 0, "files.rs's last slot ends at sector 1112");
         assert!(QEMU_FIRST >= QEMU_APPS + QEMU_APP_SECTORS && QEMU_FIRST + QEMU_SECTORS <= QEMU_OTA_MISC, "after the apps, before misc");
         assert!(QEMU_APPS >= SMALL_END, "the installed apps start after the first megabyte");

@@ -220,8 +220,9 @@ enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 1
 // a phone without a spare 8 MiB untyped gets 4 MiB and seven apps instead.
 // The 64-bit handset: 64 MiB, twelve 4 MiB slices (an app's page tables for
 // up to about 2 GiB, system/procmgr/process.rs APP_KERNEL_BITS) after the
-// process manager's own tables for the 2 GiB pool (about 4 MiB).
-#if defined(VIOLET_MOTO) && VM_AARCH64
+// process manager's own tables for the 2 GiB pool (about 4 MiB). 64-bit QEMU
+// the same, from the 64 MiB its kernel has at 0x70000000 (qemu64-memory.dts).
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
 enum { OPEN_KERNEL_BITS = 26 };
 #else
 enum { OPEN_KERNEL_BITS = 23 };
@@ -1011,6 +1012,21 @@ static struct device_page devices[] = {
     {POWER, 0x49002000, 0x09000000, 0},
     // The device root key blob (tools/root_key.py), for Storage alone.
     {STORAGE, 0x49003000, 0x0b004000, 0},
+#if VM_AARCH64
+    // Installs from the Mac (tools/emulator_push.py, run.py
+    // VIOLET_EMULATOR_BUNDLE): the handset's USB install window, a control
+    // page and 64 KiB of data, at the same place in the Open Runtime
+    // (runtime/open/mod.rs `usb_installs`).
+    {OPEN_RT, 0x49100000, 0x09500000, 0}, {OPEN_RT, 0x49101000, 0x09501000, 0},
+    {OPEN_RT, 0x49102000, 0x09502000, 0}, {OPEN_RT, 0x49103000, 0x09503000, 0},
+    {OPEN_RT, 0x49104000, 0x09504000, 0}, {OPEN_RT, 0x49105000, 0x09505000, 0},
+    {OPEN_RT, 0x49106000, 0x09506000, 0}, {OPEN_RT, 0x49107000, 0x09507000, 0},
+    {OPEN_RT, 0x49108000, 0x09508000, 0}, {OPEN_RT, 0x49109000, 0x09509000, 0},
+    {OPEN_RT, 0x4910a000, 0x0950a000, 0}, {OPEN_RT, 0x4910b000, 0x0950b000, 0},
+    {OPEN_RT, 0x4910c000, 0x0950c000, 0}, {OPEN_RT, 0x4910d000, 0x0950d000, 0},
+    {OPEN_RT, 0x4910e000, 0x0950e000, 0}, {OPEN_RT, 0x4910f000, 0x0950f000, 0},
+    {OPEN_RT, 0x49110000, 0x09510000, 0},
+#endif
     {STORAGE, 0x49200000, 0x0b000000, 0},
     {RADIO, 0x49201000, 0x09002000, 0},   {RADIO, 0x49202000, 0x09005000, 0},
     {0, 0x49203000, 0x0b003000, 0},
@@ -1281,10 +1297,11 @@ static void share_with_open(seL4_CPtr frame, unsigned va) {
 // other processes share, so its app objects never crowd them out; with
 // `shared`, the shared untyped last.
 static seL4_CPtr spare_ram_in(unsigned type, unsigned bits, bool shared) {
-#if defined(VIOLET_MOTO) && VM_AARCH64
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
   // The 64-bit handset: the smallest spare untyped first, so the process
   // manager's 32 MiB CSpace takes the 32 MiB one at 0x8c000000 and leaves
   // the 64 MiB one whole for the apps' kernel memory (OPEN_KERNEL_BITS).
+  // 64-bit QEMU the same, for its 0x70000000 range (qemu64-memory.dts).
   for (unsigned size = bits; size <= seL4_MaxUntypedBits; size++)
     for (unsigned i = 0; i < boot->untyped.end - boot->untyped.start; i++) {
       seL4_CPtr u = boot->untyped.start + i;

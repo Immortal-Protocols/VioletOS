@@ -139,7 +139,8 @@ def build(out):
                   REPO / "system/package-manager/verify_crypto.c", "-o", "verify-crypto.o"])
     rust = rust_flags(rustc, board)
     run(rust + ["--crate-type=lib", "--emit=obj", REPO / "system/package-manager/verify.rs", "-o", "package-verify.o"])
-    run(rust + ["--crate-type=staticlib", "--cfg", "package_volume", REPO / "system/package-manager/volume.rs", "-o", "volume.a"])
+    # 1.4375 MiB catalog banks, as the handset's (catalog_volume.rs large_catalog).
+    run(rust + ["--crate-type=staticlib", "--cfg", "package_volume", "--cfg", "large_catalog", REPO / "system/package-manager/volume.rs", "-o", "volume.a"])
     root_va = boards.number(board["memory"]["regions"]["root"]["va"], "root va")
     if root_va != 0x100000:
         sys.exit(f"the supervisor's AArch64 entry (platform/sel4/loader/root64.S) puts its stack above 0x100000, not {root_va:#x}")

@@ -1524,10 +1524,12 @@ impl Runtime {
         }
     }
 
-    /// Installs over USB (handset): append the 64 KiB window to /apps/NAME.
-    /// Control words: 0 commit serial (USB), 1 done serial, 2 result; file
-    /// offset at byte 16, length at 20, the name from byte 24.
-    #[cfg(moto_board)]
+    /// Installs over USB (handset), or from the Mac (AArch64 QEMU, the same
+    /// window: tools/run.py `VIOLET_EMULATOR_BUNDLE`): append the 64 KiB
+    /// window to /apps/NAME. Control words: 0 commit serial (USB), 1 done
+    /// serial, 2 result; file offset at byte 16, length at 20, the name from
+    /// byte 24.
+    #[cfg(any(moto_board, all(target_arch = "aarch64", target_os = "none")))]
     fn usb_installs(&mut self) {
         let control = 0x0950_0000 as *mut u32;
         let (commit, done) = unsafe { (control.read_volatile(), control.add(1).read_volatile()) };
@@ -1668,7 +1670,7 @@ impl Runtime {
             control.add(1).write_volatile(commit);
         }
     }
-    #[cfg(not(moto_board))]
+    #[cfg(not(any(moto_board, all(target_arch = "aarch64", target_os = "none"))))]
     fn usb_installs(&mut self) {}
 
     fn poll_runtime(&mut self) {

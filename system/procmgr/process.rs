@@ -56,8 +56,16 @@ pub const HEAP_PAGES: usize = sys::HEAP_PAGES;
 const OPEN_RUNTIME: u32 = 9;
 /// 512 KiB of kernel objects per app (the slices the Open Runtime made before);
 /// 4 MiB on the 64-bit handset, whose apps may map up to about 2 GiB (an
-/// app's page tables alone take 4 KiB per 2 MiB; supervisor.c OPEN_KERNEL_BITS).
-const APP_KERNEL_BITS: u32 = if cfg!(all(moto_board, target_arch = "aarch64")) { 22 } else { 19 };
+/// app's page tables alone take 4 KiB per 2 MiB; supervisor.c
+/// OPEN_KERNEL_BITS); 2 MiB on 64-bit QEMU (`large_slices`: about 1 GiB
+/// mapped, for twelve apps from the 32 MiB its kernel memory gives).
+const APP_KERNEL_BITS: u32 = if cfg!(all(moto_board, target_arch = "aarch64")) {
+    22
+} else if cfg!(all(large_slices, target_arch = "aarch64")) {
+    21
+} else {
+    19
+};
 /// Its own boot heap, before the pool is cut: nothing is allocated until
 /// its pool heap is there, but a failed step may log or free a slot.
 static mut BOOT_HEAP: [u64; 128] = [0; 128];

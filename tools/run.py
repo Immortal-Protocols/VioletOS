@@ -171,15 +171,21 @@ def main(viewer, watchdog=False):
         with ram.open("wb") as stream:
             stream.truncate(RAM_SIZE)
         disk = IMAGE / "stopwatch.disk"
+        # VIOLET_EMULATOR_DISK: another disk, of a gibibyte, for large bundles
+        # (services/storage/extent.rs `qemu_apps`); the usual one is untouched.
+        large = os.environ.get("VIOLET_EMULATOR_DISK")
+        if large:
+            disk = Path(large)
         try:
             with disk.open("xb") as stream:
                 stream.truncate(1024**2)
         except FileExistsError:
             pass
         # Sectors 4096 onward hold installed apps (runtime/open/appstore.rs).
-        if disk.stat().st_size < 16 * 1024**2:
+        size = 1024**3 if large else 16 * 1024**2
+        if disk.stat().st_size < size:
             with disk.open("r+b") as stream:
-                stream.truncate(16 * 1024**2)
+                stream.truncate(size)
         state_dir=IMAGE/"installed"
         catalogs=launch_catalogs(state_dir)
         selected=catalogs[0]
@@ -192,6 +198,24 @@ def main(viewer, watchdog=False):
         net=NetRelay(ram)
         net.start()
         guest = subprocess.Popen(cmd,pass_fds=(peer,), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        # VIOLET_EMULATOR_BUNDLE=NAME[:TITLE]=FILE.vbdl installs a bundle once
+        # the system is up, as `moto-package bundle-push` does on the handset.
+        bundle = os.environ.get("VIOLET_EMULATOR_BUNDLE")
+        if bundle:
+            import threading
+            import emulator_push
+            spec, path = bundle.rsplit("=", 1)
+            name, _, title = spec.partition(":")
+            def install():
+                data = Path(path).read_bytes()
+                shown = [-1]
+                def progress(done, total):
+                    if done * 10 // total != shown[0]:
+                        shown[0] = done * 10 // total
+                        print(f"emulator: installing {name}: {done >> 20} of {total >> 20} MiB", file=sys.stderr, flush=True)
+                ok = emulator_push.push(ram, f"bundle/{name}\t{title}" if title else f"bundle/{name}", data, progress)
+                print(f"emulator: {name} {'installed' if ok else 'refused (see the log)'}", file=sys.stderr, flush=True)
+            threading.Thread(target=install, daemon=True).start()
         try:
             monitor=Monitor(monitor_path,guest)
             window = subprocess.Popen([viewer, ram], stdout=subprocess.PIPE)

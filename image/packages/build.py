@@ -438,6 +438,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "files_fault_probe"] if name in ("open", "files") and target == "qemu" and arch == "aarch64"
                   and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
+                # 64-bit QEMU's catalog banks are the handset's size (catalog_volume.rs).
+                *(["--cfg", "large_catalog"] if target == "qemu" and arch == "aarch64" and name == "storage" else []),
+                # 64-bit QEMU's apps get 2 MiB kernel slices (process.rs APP_KERNEL_BITS).
+                *(["--cfg", "large_slices"] if target == "qemu" and arch == "aarch64" and name == "procmgr" else []),
                 # The handset has no root key from hardware: Storage keeps one on
                 # the eMMC (services/storage/mount.rs disk_root). QEMU's comes
                 # from the provisioning blob's page.

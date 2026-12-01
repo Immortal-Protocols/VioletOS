@@ -124,7 +124,7 @@ def prepare(src, base=None):
     subprocess.run([sys.executable, BOARD / "gic-single-core.py", src], check=True, env={**os.environ, **GIC_FRAMES})
     parent = _module("violet_kernel_build", HERE.parent / "build.py")
     parent.update(plat / "config.cmake", (HERE / "config.cmake").read_bytes())
-    for name in ("kernel-overlay.dts", "moto-radio-memory.dts", "moto64-memory.dts"):
+    for name in ("kernel-overlay.dts", "moto-radio-memory.dts", "moto64-memory.dts", "qemu64-memory.dts"):
         parent.update(plat / name, (BOARD / name).read_bytes())
     parent.update(plat / "factory-base.dts", base if base is not None else (BOARD / "qemu.dts").read_bytes())
     constants = Path("sel4/plat/api/constants.h")

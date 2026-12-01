@@ -1,0 +1,13 @@
+// The 64-bit QEMU kernel (kernel/sel4/aarch64/config.cmake, not the handset):
+// the same RAM as moto-radio-memory.dts, and 128 MiB at 0x70000000, between
+// the apps' pool (0x50000000-0x70000000, supervisor.c) and the camera's
+// frames at 0x78000000, for the apps' kernel memory (64 MiB of it, taken
+// whole when it can be: supervisor.c spare_ram_in): 2 MiB slices
+// (system/procmgr process.rs APP_KERNEL_BITS) rather than 512 KiB, so an app
+// such as Ladybird's renderer can map as much as it needs.
+&{/memory} {
+    reg = <0x0 0x40000000 0x0 0x01000000
+           0x0 0x41300000 0x0 0x00d00000
+           0x0 0x42700000 0x0 0x01500000
+           0x0 0x70000000 0x0 0x08000000>;
+};
