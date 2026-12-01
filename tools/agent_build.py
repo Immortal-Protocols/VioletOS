@@ -90,6 +90,10 @@ def setup(work):
     shutil.rmtree(work / "apps/pyexample", ignore_errors=True)
     pyexample.parent.mkdir(exist_ok=True)
     shutil.copytree(TEMPLATE / "pyexample", pyexample)
+    # Full-stack apps: the backend template deploy_backend puts on Chariot.
+    servers = work / "servers/example"
+    shutil.rmtree(servers, ignore_errors=True)
+    shutil.copytree(TEMPLATE / "servers/example", servers)
     pylib = work / "pylib"
     pylib.mkdir(exist_ok=True)
     shutil.copy2(ROOT / "apps/lib/python/violet.py", pylib / "violet.py")
