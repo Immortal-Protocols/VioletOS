@@ -132,14 +132,22 @@ def moto_once(port):
         binary = Path(tmp) / "loadgen"
         import build_initfs
         build_initfs.build_c(APPS / "loadgen", binary, "aarch64")
-        with binary.open("rb") as f:
-            subprocess.run([tool, "open-push=loadgen"], stdin=f, env=env, check=True, capture_output=True)
+        # Right after a boot the Open Runtime may not take a push yet: try for a while.
+        for attempt in range(10):
+            with binary.open("rb") as f:
+                if subprocess.run([tool, "open-push=loadgen"], stdin=f, env=env, capture_output=True).returncode == 0:
+                    break
+            time.sleep(3)
+        else:
+            raise SystemExit("the phone did not take the load program (open-push)")
+    # A run before this one left its lines in the log: only new ones count.
+    old = set(subprocess.run([tool, "open-log"], env=env, capture_output=True, text=True).stdout.splitlines())
     subprocess.run([tool, "open-run=/apps/loadgen"], env=env, check=True, capture_output=True)
     lines, deadline = [], time.monotonic() + 240
     while time.monotonic() < deadline:
         log = subprocess.run([tool, "open-log"], env=env, capture_output=True, text=True).stdout
         for line in log.splitlines():
-            if "load: " in line and line not in lines:
+            if "load: " in line and line not in lines and line not in old:
                 lines.append(line)
         if any("load: done" in l for l in lines):
             return parse(lines)

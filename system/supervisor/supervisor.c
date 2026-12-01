@@ -665,8 +665,10 @@ static void prepare_process(unsigned id) {
   }
   private_page(p, IPC_BUFFER, 0, 0, false);
   grant(t, FAULT_SLOT, life, 16 + id, false);
-  // Storage and Radio on cores of their own when there are enough (service_core.h).
-  unsigned core = service_core(id == STORAGE ? SERVICE_CORE_STORAGE : id == RADIO ? SERVICE_CORE_RADIO : 0,
+  // Storage and Radio on cores of their own when there are enough, and USB
+  // Diagnostics and Camera beside Storage (service_core.h).
+  unsigned core = service_core(id == STORAGE || id == USB_DIAG || id == CAMERA ? SERVICE_CORE_STORAGE
+                               : id == RADIO ? SERVICE_CORE_RADIO : 0,
                                (unsigned)boot->numNodes);
   (void)core;
   seL4_Word guard = seL4_CNode_CapData_new(0, SEL4_DEPTH - t->cap_bits).words[0];
