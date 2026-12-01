@@ -54,6 +54,7 @@ const SENSOR_ID: u32 = 0x38ee;
 
 static mut ARMED_OFFSET: usize = 0;
 static mut STREAMING: bool = false;
+static mut LAST_FRAME_TICKS: u64 = 0;
 
 // Hardware 3A (AE + CDAF) state updated inside frame_done().
 static mut FRAME_COUNT: u32 = 0;
@@ -752,7 +753,10 @@ pub fn stop() {
 pub fn invalidate(_offset: usize, _len: usize) {}
 
 pub fn arm(offset: usize) {
-    unsafe { ARMED_OFFSET = offset };
+    unsafe {
+        ARMED_OFFSET = offset;
+        LAST_FRAME_TICKS = ticks();
+    }
     wr(TFE0 + 0x0048, 0xffff_ffff); // clear CSID RDI0 IRQ
     wr(TFE0 + 0x0080, 1);
     wr(TFE0 + 0x2304, DMA_IOVA);
@@ -769,8 +773,21 @@ pub fn frame_done() -> bool {
     crate::process::shared::set(21, rd(TFE0 + 0x0160));
     crate::process::shared::set(22, rd(TFE0 + 0x2368));
     if st & (1 << 9) == 0 {
+        // Watchdog: if >150ms elapses without EOF (e.g. CSID0 overflow or missed IRQ),
+        // clear status and re-arm RDI0 WM7 so the viewfinder can never freeze.
+        let now = ticks();
+        if now.wrapping_sub(unsafe { LAST_FRAME_TICKS }) > 150_000u64 * 20 {
+            unsafe { LAST_FRAME_TICKS = now };
+            wr(TFE0 + 0x0028, 0x0fff_ffff); // clear CSI2 RX IRQ
+            wr(TFE0 + 0x0048, 0xffff_ffff); // clear CSID RDI0 IRQ
+            wr(TFE0 + 0x0080, 1);
+            wr(TFE0 + 0x0308, 1); // RESUME_AT_FRAME_BOUNDARY
+            wr(TFE0 + 0x2304, DMA_IOVA);
+            wr(TFE0 + 0x102c, 0x2); // reg_update RDI0
+        }
         return false;
     }
+    unsafe { LAST_FRAME_TICKS = ticks() };
     wr(TFE0 + 0x0048, st);
     wr(TFE0 + 0x0080, 1);
 
