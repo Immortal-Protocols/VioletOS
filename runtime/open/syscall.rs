@@ -139,7 +139,7 @@ impl Runtime {
         saved[..8].copy_from_slice(&mrs[..8]);
         saved[8] = mrs[MR_FAULT_IP].wrapping_add(4);
         let number = mrs[7];
-        self.stats.count(number);
+        self.meter.current = number;
         // When calls arrive is a little unpredictable: it goes into the random generator.
         self.entropy.stir(sys::counter() as u32);
         // An app the lifecycle froze: a thread that called before it was

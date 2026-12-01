@@ -86,7 +86,10 @@ pub mod host {
 use host::with;
 
 fn call(m: Message) -> Message {
-    with(|l| l.call(m))
+    let t = super::sys::now_ns();
+    let r = with(|l| l.call(m));
+    super::meter::PROCMGR.add(super::sys::now_ns().wrapping_sub(t));
+    r
 }
 fn status_word(word: usize) -> u32 {
     with(|l| l.status(word))

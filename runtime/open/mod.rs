@@ -75,6 +75,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 pub mod pool;
 pub mod cores;
 pub mod lifecycle;
+pub mod meter;
 pub mod vma;
 pub mod signal;
 pub mod entropy;
@@ -306,6 +307,8 @@ pub struct Runtime {
     last_poll: u64,
     /// Loop statistics, logged every 30 s while apps run.
     pub stats: Stats,
+    /// The loop's costs since the last `loop` command (meter.rs).
+    pub meter: meter::Meter,
     usb_serial: u32,
     /// Audio is installed, so its PCM ring is mapped at 0x09100000.
     pub audio: bool,
@@ -500,6 +503,7 @@ impl Runtime {
             contact: None,
             last_poll: 0,
             stats: Stats::default(),
+            meter: meter::Meter { current: meter::OTHER, ..Default::default() },
             audio: false,
             camera: false,
             // Radio (handset) or the emulator's host relay serves the socket
@@ -1066,7 +1070,9 @@ impl Runtime {
                 .filter_map(|(i, t)| t.wait.clone().map(|w| (i, w, t.deadline)))
                 .collect();
             for (slot, wait, deadline) in waiting {
+                self.meter.rechecks += 1;
                 if let Some(result) = self.ready(index, &wait) {
+                    self.meter.woken += 1;
                     self.wake(index, slot, result);
                 } else if deadline.map_or(false, |d| now >= d) {
                     let result = match wait {
@@ -1610,45 +1616,40 @@ impl Runtime {
                     }
                     continue;
                 }
+                let t = sys::now_ns();
                 self.handle_fault(r);
                 contain::STATE.done();
+                self.meter.served(sys::now_ns().wrapping_sub(t));
                 handled += 1;
             }
+            self.meter.passes += 1;
             // Timers, and signals for threads not in a call (syscall.rs): with
             // fewer than 64 handled, the fault queue was found empty.
             self.signal_pass(handled < 64);
             let now = sys::now_ns();
-            self.stats.loops += 1;
-            self.stats.faults += handled as u64;
             if self.stats.since == 0 {
                 self.stats.since = now;
             }
             if now.wrapping_sub(self.stats.since) >= 30_000_000_000 && self.apps.iter().any(|a| a.is_some()) {
-                let secs = (now - self.stats.since) / 1_000_000_000;
                 let (blocks, free) = heap::HEAP.stats();
                 let waiting: usize = self.apps.iter().flatten().map(|a| a.threads.iter().filter(|t| t.wait.is_some()).count()).sum();
                 let threads: usize = self.apps.iter().flatten().map(|a| a.threads.iter().filter(|t| t.alive).count()).sum();
-                // The four busiest calls, picked by hand: a sort here costs kilobytes of code.
-                let mut calls = core::mem::take(&mut self.stats.calls);
-                let mut top = String::new();
-                for _ in 0..4 {
-                    let mut best = 0;
-                    for j in 1..calls.len() {
-                        if calls[j].1 > calls[best].1 {
-                            best = j;
-                        }
-                    }
-                    let Some(c) = calls.get_mut(best).filter(|c| c.1 != 0) else { break };
-                    top += &alloc::format!("{}:{}/s ", c.0, c.1 as u64 / secs);
-                    c.1 = 0;
-                }
+                // The loop's account (meter.rs), unless a `loop` command
+                // (tools/loop_bench.py) is reading it in windows of its own.
+                let account = if now.wrapping_sub(self.stats.meter_asked) > 60_000_000_000 {
+                    let r = self.meter.report(now, meter::PROCMGR.take(), meter::SENTINEL.take());
+                    self.meter = meter::Meter { since: now, current: meter::OTHER, ..Default::default() };
+                    r
+                } else {
+                    String::new()
+                };
                 log!(
-                    "stats: {} loops/s, asleep {}%, {} faults/s [{}], slowest poll {} us (ticks {} focus {} touch {} write-back {}), slowest pass {} us, {} threads ({} waiting), heap {} free blocks {} KiB",
-                    self.stats.loops / secs, self.stats.slept_ns / 10_000_000 / secs, self.stats.faults / secs, top.trim_end(), self.stats.slowest_poll / 1000,
+                    "stats: {} slowest poll {} us (ticks {} focus {} touch {} write-back {}), {} threads ({} waiting), heap {} free blocks {} KiB",
+                    account.trim_end(), self.stats.slowest_poll / 1000,
                     self.stats.slowest_step[0] / 1000, self.stats.slowest_step[1] / 1000, self.stats.slowest_step[2] / 1000, self.stats.slowest_step[3] / 1000,
-                    self.stats.slowest_pass / 1000, threads, waiting, blocks, free / 1024
+                    threads, waiting, blocks, free / 1024
                 );
-                self.stats = Stats { since: now, ..Stats::default() };
+                self.stats = Stats { since: now, meter_asked: self.stats.meter_asked, ..Stats::default() };
                 // The eMMC's throughput so far, once the write-back is idle (the
                 // request would wait behind it).
                 #[cfg(target_os = "none")]
@@ -1661,7 +1662,7 @@ impl Runtime {
                 }
             }
             if self.stats.pass_start != 0 {
-                self.stats.slowest_pass = self.stats.slowest_pass.max(now.wrapping_sub(self.stats.pass_start));
+                self.meter.slowest_pass_ns = self.meter.slowest_pass_ns.max(now.wrapping_sub(self.stats.pass_start));
             }
             self.stats.pass_start = now;
             // Poll Runtime often while an app runs or the app list is on screen;
@@ -1701,7 +1702,9 @@ impl Runtime {
                     sys::relieve();
                 }
             }
+            let t = sys::now_ns();
             self.check_waiters();
+            self.meter.wait_ns += sys::now_ns().wrapping_sub(t);
             if now.wrapping_sub(self.last_sentinel) >= 100_000_000 {
                 self.last_sentinel = now;
                 self.shield_tick(now);
@@ -1736,14 +1739,16 @@ impl Runtime {
         let r = sys::receive(true);
         sys::timer_disarm();
         let woke = sys::now_ns();
-        self.stats.slept_ns += woke - now;
+        self.meter.slept_ns += woke - now;
         self.stats.pass_start = 0; // a pass measures work, not sleep
         if r.badge & sys::TOUCH_BADGE != 0 {
             self.ring.signalled = true;
         }
         if r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0 {
+            let t = sys::now_ns();
             self.handle_fault(r);
             contain::STATE.done();
+            self.meter.served(sys::now_ns().wrapping_sub(t));
         }
     }
 
@@ -2064,29 +2069,17 @@ impl Runtime {
 #[derive(Default)]
 pub struct Stats {
     since: u64,
-    /// The busiest system calls: (number, count).
-    calls: Vec<(u32, u32)>,
+    /// When the `loop` command last read the meter (device.rs).
+    meter_asked: u64,
     /// The slowest step of a Runtime poll: its ticks (Wi-Fi, Bluetooth,
     /// network time, USB requests: a program USB starts is loaded here),
     /// focus, touch; and the slowest write-back pass (data.rs `flush`).
     slowest_step: [u64; 4],
-    loops: u64,
-    faults: u64,
     slowest_poll: u64,
-    slowest_pass: u64,
     pass_start: u64,
-    /// Time spent asleep waiting for events (with the timer).
-    slept_ns: u64,
 }
 
 impl Stats {
-    pub fn count(&mut self, number: u32) {
-        if let Some(c) = self.calls.iter_mut().find(|c| c.0 == number) {
-            c.1 += 1;
-        } else if self.calls.len() < 64 {
-            self.calls.push((number, 1));
-        }
-    }
     fn step(&mut self, i: usize, ns: u64) {
         self.slowest_step[i] = self.slowest_step[i].max(ns);
     }

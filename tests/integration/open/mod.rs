@@ -35,6 +35,8 @@ macro_rules! shipped {
 }
 shipped! {
     abi = "../../../runtime/open/abi.rs";
+    // The serve loop's cost report (the `loop` command).
+    meter = "../../../runtime/open/meter.rs";
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
     fs = "../../../runtime/open/fs.rs";

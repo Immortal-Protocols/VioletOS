@@ -213,6 +213,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         manifest = [item for item in manifest if item["name"] not in ("net", "bluetooth", "files")]
     if selected is not None:
         manifest = [item for item in manifest if item["name"] in selected]
+    # Components a measurement image leaves out to make room in QEMU's 1 MiB
+    # catalog (tools/loop_bench.py: Camera, which QEMU has no camera for).
+    left_out = {n for n in os.environ.get("VIOLET_CATALOG_SKIP", "").split(",") if n}
+    manifest = [item for item in manifest if item["name"] not in left_out]
     names = [item["name"] for item in manifest]
     external = os.environ.get("VIOLET_APP_DIR") if selected is None else None
     if external:
@@ -339,6 +343,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # The Open Runtime's CSpace is its own small one (pages.rs
                 # RUNTIME_CNODE_BITS); the process manager's holds the pool.
                 *(["--cfg", "open_runtime"] if name == "open" else []),
+                # The serve loop's meter (runtime/open/meter.rs): tools/loop_bench.py's images only.
+                *(["--cfg", "loop_meter"] if name == "open" and os.environ.get("VIOLET_LOOP_METER") == "1" else []),
                 # On AArch32 the Open Runtime, the process manager, the
                 # Sentinel and Runtime are Thumb-2 (a quarter smaller): the
                 # 32-bit handset's catalog has to hold the process manager
