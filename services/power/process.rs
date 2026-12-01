@@ -4,6 +4,9 @@
 //! targets/*/power.rs.
 #[path = "policy.rs"]
 pub mod policy;
+#[cfg_attr(not(any(moto_board, fogona_power)), allow(dead_code))]
+#[path = "charger.rs"]
+pub mod charger;
 /// Suspend to RAM's decisions (the handset's sleeps; host-tested).
 #[path = "suspend.rs"]
 pub mod suspend;
@@ -83,6 +86,8 @@ fn info(m: &mut Manager, board: &power_backend::Hardware, now: u64) -> Message {
     for (i, w) in words.into_iter().enumerate() {
         put(&mut r, i, w);
     }
+    r.tail[..4].copy_from_slice(&s.charge[0].to_le_bytes());
+    r.tail[4..].copy_from_slice(&s.charge[1].to_le_bytes());
     r
 }
 
@@ -147,6 +152,15 @@ const _: () = assert!(
         && policy::REPLY_PENDING == BUSY
         && policy::REFUSED_FULL == POWER_LOCK_FULL
         && policy::REFUSED_SCREEN_OFF == POWER_LOCK_SCREEN_OFF
+        && charger::STATE_NONE == POWER_CHARGE_NONE
+        && charger::STATE_UNPLUGGED == POWER_CHARGE_UNPLUGGED
+        && charger::STATE_CHARGING == POWER_CHARGE_CHARGING
+        && charger::STATE_FULL == POWER_CHARGE_FULL
+        && charger::STATE_HOT == POWER_CHARGE_HOT
+        && charger::STATE_COLD == POWER_CHARGE_COLD
+        && charger::STATE_NO_TEMPERATURE == POWER_CHARGE_NO_TEMPERATURE
+        && charger::STATE_FAULT == POWER_CHARGE_FAULT
+        && charger::STATE_IDLE == POWER_CHARGE_IDLE
 );
 
 static mut MANAGER: Manager = Manager::new(power_backend::ZONE, 0);
@@ -166,6 +180,8 @@ pub fn run() -> ! {
     // its slowest point here (targets/moto-g-pure/power.rs).
     let mut board = power_backend::Hardware::start();
     manager.dvfs.current = board.start_point();
+    #[cfg(fogona_power)]
+    manager.tick(&mut board, now_ms());
     loop {
         // The governors, the lapse of locks and the wake sources run on every
         // request and, with the timekeeper, on Power's own deadlines while

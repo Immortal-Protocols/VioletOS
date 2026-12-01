@@ -61,6 +61,8 @@ fn main() {
         can_lock: false,
         shield: Default::default(),
         wifi: ui::WifiStatus::Loading,
+        battery: -1,
+        charging: false,
         listening: false,
         agent: Default::default(),
         anim_tick: 0,
@@ -89,7 +91,19 @@ fn main() {
     let status = |s: &mut ui::State, art: &mut ui::Art| {
         s.apps = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
         art.prepare(&fonts, &s.apps);
-        s.listening = violet::fields(&violet::sys("status")).get("listening").is_some_and(|v| v == "1");
+        let st = violet::fields(&violet::sys("status"));
+        s.listening = st.get("listening").is_some_and(|v| v == "1");
+        let st_batt = st.get("battery").and_then(|v| v.parse::<i32>().ok()).filter(|b| (0..=100).contains(b));
+        if let Some(b) = st_batt {
+            s.battery = b;
+        }
+        if !s.agent.active() {
+            let pw = violet::fields(&violet::sys("power"));
+            if let Some(b) = pw.get("battery").and_then(|v| v.parse::<i32>().ok()).filter(|b| (0..=100).contains(b)) {
+                s.battery = b;
+            }
+            s.charging = pw.get("charge").is_some_and(|v| v == "charging" || v == "full");
+        }
         s.running = violet::sys("running").split_whitespace().map(String::from).collect();
         s.notice = latest_notice(&violet::sys("notifications"));
         s.can_lock = violet::fields(&violet::sys("passcode")).get("set").is_some_and(|v| v == "1");
@@ -338,11 +352,13 @@ fn main() {
         }
         if last_status.elapsed() > Duration::from_secs(2) {
             last_status = Instant::now();
-            let (apps, running, shield, wifi, listening, notice, can_lock, agent) = (
+            let (apps, running, shield, wifi, battery, charging, listening, notice, can_lock, agent) = (
                 s.apps.clone(),
                 s.running.clone(),
                 s.shield.clone(),
                 s.wifi,
+                s.battery,
+                s.charging,
                 s.listening,
                 s.notice.clone(),
                 s.can_lock,
@@ -359,6 +375,8 @@ fn main() {
                 || running != s.running
                 || shield != s.shield
                 || wifi != s.wifi
+                || battery != s.battery
+                || charging != s.charging
                 || listening != s.listening
                 || notice != s.notice
                 || can_lock != s.can_lock
@@ -392,6 +410,8 @@ mod preview {
             can_lock: true,
             shield: ui::Shield { known: true, on: true, linked: true, warnings: 0 },
             wifi: ui::WifiStatus::Connected,
+            battery: 84,
+            charging: true,
             listening: true,
             agent: Default::default(),
             anim_tick: 0,

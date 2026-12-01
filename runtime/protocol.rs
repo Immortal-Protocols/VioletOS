@@ -160,6 +160,20 @@ pub const POWER_INFO_SCREEN_OFF: u32 = 16;
 pub const POWER_INFO_SUSPENDED: u32 = 32;
 pub const POWER_INFO_WANT_WAKE: u32 = 64;
 pub const POWER_INFO_WANT_SLEEP: u32 = 128;
+// POWER_INFO's tail: the battery charger (services/power/charger.rs
+// `Report::words`). Word 0: state 3:0 (POWER_CHARGE_*), source 7:4 (0 none,
+// 1 a USB host, 2 an adapter, 3 not known yet), chip 11:8, input limit in
+// 100 mA 19:12, charge current in 20 mA 27:20. Word 1: charge voltage in
+// mV 15:0, status 23:16, fault 31:24.
+pub const POWER_CHARGE_NONE: u32 = 0;
+pub const POWER_CHARGE_UNPLUGGED: u32 = 1;
+pub const POWER_CHARGE_CHARGING: u32 = 2;
+pub const POWER_CHARGE_FULL: u32 = 3;
+pub const POWER_CHARGE_HOT: u32 = 4;
+pub const POWER_CHARGE_COLD: u32 = 5;
+pub const POWER_CHARGE_NO_TEMPERATURE: u32 = 6;
+pub const POWER_CHARGE_FAULT: u32 = 7;
+pub const POWER_CHARGE_IDLE: u32 = 8;
 // A timekeeper deadline arriving as a receive's badge (runtime/transport.c,
 // platform/sel4/include/timekeeper.h TK_BADGE): no message, nothing to reply to.
 pub const TIMER_BADGE: u32 = 1 << 27;

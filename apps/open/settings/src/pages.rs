@@ -114,6 +114,8 @@ pub struct Status {
     pub relay: String,
     pub relay_failure: u32,
     pub battery: i32,
+    /// Charger state from `power` ("charging", "full", "too-hot", ...; empty or "none" without one).
+    pub charge: String,
     pub volume: i32,
     pub brightness: u8,
     pub city: usize,
@@ -359,6 +361,19 @@ pub fn time_lines(s: &Status) -> (String, &'static str) {
     }
 }
 
+pub fn charge_label(charge: &str) -> Option<&'static str> {
+    match charge {
+        "charging" => Some("Charging"),
+        "full" => Some("Charged"),
+        "too-hot" => Some("Paused · too warm"),
+        "too-cold" => Some("Paused · too cold"),
+        "no-temperature" => Some("Paused · no sensor"),
+        "fault" => Some("Charger fault"),
+        "not-charging" => Some("Not charging"),
+        _ => None,
+    }
+}
+
 pub fn menu_value(s: &Status, section: Section) -> (String, bool) {
     match section {
         Section::Wifi => (s.wifi.clone(), s.wifi != "Not connected"),
@@ -390,6 +405,12 @@ pub fn menu_value(s: &Status, section: Section) -> (String, bool) {
             (if n == 0 { "None".into() } else { format!("{n} apps") }, false)
         }
         Section::Updates => ("Check".into(), false),
+        Section::Power => match (s.battery >= 0, charge_label(&s.charge)) {
+            (true, Some(lbl)) => (format!("{}% · {lbl}", s.battery), matches!(s.charge.as_str(), "charging" | "full")),
+            (true, None) => (format!("{}%", s.battery), false),
+            (false, Some(lbl)) => (lbl.into(), false),
+            (false, None) => (String::new(), false),
+        },
         Section::About => ("XT2163DL".into(), false),
         _ => (String::new(), false),
     }
@@ -573,7 +594,11 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
             let card = Rect::new(PAD_X, 244, W as i32 - PAD_X, 504);
             swiss_card(c, card, 24.0, CARD_WHITE);
             let head = if s.battery >= 0 { format!("Battery {}%", s.battery) } else { "Power control".into() };
-            f.bold(34.0).draw(c, &head, 66, 312, INK);
+            let end = f.bold(34.0).draw(c, &head, 66, 312, INK);
+            if let Some(lbl) = charge_label(&s.charge) {
+                let col = if matches!(s.charge.as_str(), "charging" | "full") { GOOD } else { MUTED };
+                f.bold(24.0).draw(c, lbl, end + 22, 312, col);
+            }
             paragraph(c, &f.regular(25.0), "Press the power button to sleep or wake the display. Hold it on any screen to open the power sheet.", 66, 372, card.width() - 64, MUTED);
             let confirm = v.confirm == Some(CONFIRM_POWER);
             let bg = if v.pressed == Some(Hit::PowerOff) { DIVIDER } else if confirm { DANGER } else { VERMILION };
@@ -622,7 +647,12 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
                 ("System", "VioletOS".to_string()),
                 ("Device", "Moto G Pure (XT2163DL)".to_string()),
                 ("Kernel", "seL4 microkernel (AArch64)".to_string()),
-                ("Battery", if s.battery >= 0 { format!("{}%", s.battery) } else { "—".into() }),
+                ("Battery", match (s.battery >= 0, charge_label(&s.charge)) {
+                    (true, Some(lbl)) => format!("{}% · {lbl}", s.battery),
+                    (true, None) => format!("{}%", s.battery),
+                    (false, Some(lbl)) => lbl.into(),
+                    (false, None) => "—".into(),
+                }),
                 ("Agent apps", s.installed.len().to_string()),
                 ("Wi-Fi", s.wifi.clone()),
             ];

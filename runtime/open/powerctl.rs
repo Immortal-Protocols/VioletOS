@@ -158,11 +158,15 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             // sensor: 0 none on this board (no thermal control), 1 working, 2 failing.
             // (Power reports a failing sensor only where there is one.)
             let sensor = (r.arg & POWER_INFO_SENSOR) + (r.arg & POWER_INFO_SENSOR_FAILED) / POWER_INFO_SENSOR_FAILED;
+            let charge = u32::from_le_bytes([r.tail[0], r.tail[1], r.tail[2], r.tail[3]]);
+            let volts = u32::from_le_bytes([r.tail[4], r.tail[5], r.tail[6], r.tail[7]]);
             alloc::format!(
-                "sensor={} temp_mc={} level={} dvfs={} opp={} khz={} battery={} locks={} held={} screen={} deferred={}\n",
+                "sensor={} temp_mc={} level={} dvfs={} opp={} khz={} battery={} locks={} held={} screen={} deferred={} charge={} source={} input_ma={} charge_ma={} vreg_mv={}\n",
                 sensor, word(&r, 0) as i32, r.value, (r.arg & POWER_INFO_DVFS != 0) as u32, word(&r, 1), word(&r, 2),
                 word(&r, 5) as i32, word(&r, 4), word(&r, 3),
-                (r.arg & POWER_INFO_SCREEN_OFF == 0) as u32, (r.arg & POWER_INFO_SLEEP_DEFERRED != 0) as u32
+                (r.arg & POWER_INFO_SCREEN_OFF == 0) as u32, (r.arg & POWER_INFO_SLEEP_DEFERRED != 0) as u32,
+                charge_state(charge & 0xf), ["none", "usb", "adapter", "detecting"][((charge >> 4) & 3) as usize],
+                ((charge >> 12) & 0xff) * 100, ((charge >> 20) & 0xff) * 20, volts & 0xffff
             )
         }
         (Some("power"), Some("dvfs"), Some(mode)) => {
@@ -371,5 +375,20 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
         }
         _ => String::from("error\n"),
+    }
+}
+
+/// POWER_CHARGE_* as `power` prints it (and Settings / Home read it).
+pub fn charge_state(state: u32) -> &'static str {
+    match state {
+        POWER_CHARGE_UNPLUGGED => "unplugged",
+        POWER_CHARGE_CHARGING => "charging",
+        POWER_CHARGE_FULL => "full",
+        POWER_CHARGE_HOT => "too-hot",
+        POWER_CHARGE_COLD => "too-cold",
+        POWER_CHARGE_NO_TEMPERATURE => "no-temperature",
+        POWER_CHARGE_FAULT => "fault",
+        POWER_CHARGE_IDLE => "not-charging",
+        _ => "none",
     }
 }

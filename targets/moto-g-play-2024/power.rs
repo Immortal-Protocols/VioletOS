@@ -1,4 +1,6 @@
-//! PM6125 PON, read through the AP's SPMI v5 observer channel.
+//! PM6125 PON (SPMI v5), SE2 fuel gauges (CW2217B / RT9426A / SM5602) & speaker amps,
+//! and SE1 battery chargers (SGM41542 / BQ25890 / SC89890H).
+use crate::process::charger::{self, Charger, FOGONA_CANDIDATES};
 use crate::process::policy::{Board, DvfsStep, Opp, Reading, Snapshot, Zone};
 use crate::protocol::*;
 
@@ -96,31 +98,130 @@ pub fn command(value: u32) -> Message {
 #[path = "gauge.rs"]
 mod gauge;
 
+struct Se1Bus {
+    configured: bool,
+    last_irq: u32,
+}
+
+impl Se1Bus {
+    fn new() -> Self {
+        Self { configured: false, last_irq: 0 }
+    }
+    fn ready(&mut self) -> bool {
+        if !self.configured {
+            // SE1 vote mask: M/S AHB + CORE + CORE_2X + S1 (bit 11) = 0x0bc0.
+            self.configured = gauge::CHARGER_BUS.configure_with(0x0bc0);
+        }
+        self.configured
+    }
+    fn publish_diag(&self) {
+        let base = gauge::TELEMETRY_BASE as *mut u32;
+        let branch = gauge::CHARGER_BUS.raw_branch();
+        let proto = if branch & (1 << 31) == 0 {
+            gauge::CHARGER_BUS.raw_reg(0x68)
+        } else {
+            0xdead_0001
+        };
+        let ios = if branch & (1 << 31) == 0 {
+            (gauge::CHARGER_BUS.raw_reg(0x908) & 0xffff)
+                | ((gauge::CHARGER_BUS.raw_reg(0x40) & 0xffff) << 16)
+        } else {
+            0
+        };
+        let gpio = gauge::CHARGER_BUS.raw_gpio();
+        unsafe {
+            base.add(8).write_volatile(branch);
+            base.add(9).write_volatile(proto);
+            base.add(10).write_volatile(ios);
+            base.add(11).write_volatile(gpio);
+            base.add(12).write_volatile(self.last_irq);
+        }
+    }
+}
+
+impl charger::Bus for Se1Bus {
+    fn read(&mut self, addr: u8, reg: u8) -> Option<u8> {
+        if !self.ready() {
+            return None;
+        }
+        let (v, irq) = gauge::CHARGER_BUS.byte_with_irq(addr, reg);
+        self.last_irq = irq;
+        if v.is_none() {
+            self.configured = false;
+        }
+        v
+    }
+    fn write(&mut self, addr: u8, reg: u8, value: u8) -> Option<()> {
+        if !self.ready() {
+            return None;
+        }
+        if gauge::CHARGER_BUS.write_byte(addr, reg, value) {
+            Some(())
+        } else {
+            self.configured = false;
+            None
+        }
+    }
+}
+
 pub fn battery_percent() -> i32 {
-    gauge::sample().map_or(-1, |(soc, _)| i32::from(soc))
+    gauge::sample().map_or(-1, |r| i32::from(r.soc))
 }
 pub fn read() -> Message {
-    gauge::sample().map_or_else(|| Message::error(OFFLINE), |(soc, mv)| Message::result(soc.into()).with_arg(mv.into()))
+    gauge::sample().map_or_else(|| Message::error(OFFLINE), |r| Message::result(r.soc.into()).with_arg(r.mv.into()))
 }
 pub fn radio_rails(_: bool) -> Message {
     Message::error(OFFLINE)
 }
 
+/// Battery thermal protection thresholds (milli-degrees C): warm 42 °C, hot 47 °C, critical 60 °C.
 pub const ZONE: Zone = Zone {
-    warm: 60_000,
-    hot: 75_000,
-    critical: 95_000,
-    hysteresis: 5_000,
+    warm: 42_000,
+    hot: 47_000,
+    critical: 60_000,
+    hysteresis: 3_000,
 };
-pub struct Hardware;
+
+pub struct Hardware {
+    pub charger: Charger,
+    se1: Se1Bus,
+}
+
 // No programmable operating points on this board yet. Keep the boot clocks.
 impl Hardware {
-    pub fn start() -> Self { Self }
+    pub fn start() -> Self {
+        Self {
+            charger: Charger::new(),
+            se1: Se1Bus::new(),
+        }
+    }
     pub fn start_point(&self) -> usize { 0 }
 }
+
 impl Board for Hardware {
     fn temperature(&mut self) -> Reading {
-        Reading::Absent
+        match gauge::sample() {
+            Some(r) => match r.temp_mc {
+                Some(mc) => Reading::Ok(mc),
+                None => Reading::Failed,
+            },
+            None => Reading::Absent,
+        }
+    }
+    fn charge(&mut self, battery_mc: Option<i32>, now: u64) -> [u32; 2] {
+        // Bootstrap writes 1 to telemetry word 16 on USB SET_CONFIGURATION, 0 on disconnect/reset.
+        let usb_host = unsafe { (gauge::TELEMETRY_BASE as *const u32).add(16).read_volatile() != 0 };
+        self.charger.usb_host(usb_host);
+        let report = self.charger.tick(&mut self.se1, &FOGONA_CANDIDATES, battery_mc, now);
+        self.se1.publish_diag();
+        let words = report.words();
+        unsafe {
+            let base = gauge::TELEMETRY_BASE as *mut u32;
+            base.add(5).write_volatile(words[0]);
+            base.add(6).write_volatile(words[1]);
+            base.add(7).write_volatile(self.charger.raw_id());
+        }
+        words
     }
     fn load_percent(&mut self) -> Option<u32> {
         None
