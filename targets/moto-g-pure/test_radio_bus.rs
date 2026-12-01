@@ -88,7 +88,8 @@ impl Model {
     fn inject(&mut self, r: usize, bytes: &[u8]) {
         let reg = REG + 0x400 + r * 16;
         let slot = self.rx_prod[r];
-        assert_eq!(self.get(reg + 4), 16);
+        let slots = self.get(reg + 4) as usize;
+        assert!(slots >= 16);
         let desc = DMA + (self.get(reg) - PA) as usize + 16 * slot;
         assert_eq!(self.get(desc + 4) >> 31, 0);
         let buf = DMA + (self.get(desc) - PA) as usize;
@@ -97,13 +98,14 @@ impl Model {
         }
         self.regs
             .insert(desc + 4, 0xc0000000 | ((bytes.len() as u32) << 16));
-        self.rx_prod[r] = (slot + 1) % 16;
+        self.rx_prod[r] = (slot + 1) % slots;
     }
     fn tx(&mut self, reg: usize, next: u32) {
         if self.no_dma_completion {
             return;
         }
-        let slot = (next as usize + 15) % 16;
+        let slots = self.get(reg + 4) as usize;
+        let slot = (next as usize + slots - 1) % slots;
         let desc = DMA + (self.get(reg) - PA) as usize + slot * 16;
         let info = self.get(desc + 4);
         assert_eq!(info >> 30, 1);
@@ -253,10 +255,18 @@ impl Model {
         self.commands.push(bytes);
     }
 }
+/// Frame buffers in the DMA pool (past its descriptor pages), which the
+/// driver reads and writes a word at a time: kept as bytes, as the model's
+/// rings see them.
+fn buffer(a: usize) -> bool {
+    (DMA + 0x10000..DMA + (3 << 20)).contains(&a)
+}
 pub fn rd(a: usize) -> u32 {
     with(|m| {
         if a == BT + 0x14 {
             0x60 | u32::from(!m.bt_rx.is_empty())
+        } else if buffer(a) {
+            u32::from_le_bytes(core::array::from_fn(|k| *m.bytes.get(&(a + k)).unwrap_or(&0)))
         } else {
             m.get(a)
         }
@@ -264,6 +274,12 @@ pub fn rd(a: usize) -> u32 {
 }
 pub fn wr(a: usize, v: u32) {
     with(|m| {
+        if buffer(a) {
+            for (k, b) in v.to_le_bytes().into_iter().enumerate() {
+                m.bytes.insert(a + k, b);
+            }
+            return;
+        }
         m.regs.insert(a, v);
         if (a == REG + 0x338 || a == REG + 0x3f8) && m.get(REG + 0x208) & 1 != 0 {
             m.tx(a - 8, v);

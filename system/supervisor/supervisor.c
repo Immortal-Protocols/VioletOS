@@ -118,6 +118,13 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
 // no other capability. A fault in it restarts it alone (net_warm_restart).
 // An AArch64 catalog with an Open Runtime and no bridge is refused (parse);
 // the 32-bit Open Runtime keeps its sockets itself and its catalog has no bridge.
+// The open apps' socket region (runtime/open/net.rs): wider rings on the
+// AArch64 handset (see where it is mapped).
+#if defined(VIOLET_MOTO) && VM_AARCH64
+#define NET_EXTENT 0x24d000u
+#else
+#define NET_EXTENT 0xd0000u
+#endif
 enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BYTES = 0x100000,
        NET_WINDOW = 0x09300000, OPEN_NET_WINDOW = 0x09190000, NET_WINDOW_PAGES = 16,
        NET_PAGES = 0x09400000, NET_PAGES_END = 0x094d0000, NET_BT = 0x09440000, NET_BT_END = 0x09443000 };
@@ -1608,12 +1615,31 @@ static void open_runtime(void) {
   // and in the first 64 KiB: the control page is filled here. Its word 5 says
   // how much is mapped, so a Radio package never serves a slot whose rings a
   // supervisor (an older one says nothing) did not map.
-  static const unsigned net_mapped[6] = {0, 0, 0, 0, 0, 0xd0000};
-  for (unsigned off = 0; off < 0xd0000;) {
+#if VM_AARCH64
+  // On AArch64 each slot's receive ring is 64 KiB (net.rs `wide_sockets`,
+  // sockets.c VIOLET_WIDE_SOCKETS), 0x24d000 bytes in all. Those pages come
+  // from spare 1 MiB untypeds (spare_heap_pages), so the 8 MiB shared one is
+  // not cut into; from the shared one only when no spare one is left.
+  static const unsigned net_mapped[6] = {0, 0, 0, 0, 0, NET_EXTENT};
+  seL4_CPtr net_section = 0;
+  unsigned net_taken = SECTION_PAGES, net_spare = 1;
+#else
+  static const unsigned net_mapped[6] = {0, 0, 0, 0, 0, NET_EXTENT};
+#endif
+  for (unsigned off = 0; off < NET_EXTENT;) {
     if (off == 0x40000) off = 0x43000;
     // (AArch64 has no 64 KiB frame, its large page is 2 MiB: pages throughout.)
     unsigned large = !VM_AARCH64 && off >= 0x10000 && !(off & 0xffff);
+#if VM_AARCH64
+    if (net_taken == SECTION_PAGES && net_spare) {
+      net_section = spare_heap_pages();
+      net_spare = net_section != 0;
+      net_taken = 0;
+    }
+    unsigned frame = net_spare ? net_section + net_taken++ : create(ram, seL4_ARM_SmallPageObject);
+#else
     unsigned frame = create(ram, large ? seL4_ARM_LargePageObject : seL4_ARM_SmallPageObject);
+#endif
     if (!off) fill_frame(frame, (const unsigned char *)net_mapped, sizeof net_mapped);
     map_shared(frame, &procs[RADIO].task, 0x0b000000 + off, seL4_AllRights);
     // The network bridge's when it runs (AArch64), else the Open Runtime's.

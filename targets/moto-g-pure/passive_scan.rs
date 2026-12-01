@@ -1,20 +1,38 @@
 //! Connac command ABI used by the XT2163DL vendor driver.
 pub const SCAN_BYTES: usize = 1188;
-const FIVE_GHZ: &[u8] = &[36, 40, 44, 48, 149, 153, 157, 161, 165];
-pub const CHANNEL_COUNT: u8 = 11 + FIVE_GHZ.len() as u8;
+/// The US 5 GHz primary channels scanned, in gen4m CMD_SCAN_REQ_V2's main
+/// list (32 entries with 2.4 GHz's 11): the non-DFS ones and DFS 100-144.
+/// Dual-band access points often put their 5 GHz radio on a DFS channel; a
+/// scan without them left the phone on the slower 2.4 GHz radio. The scan is
+/// passive (no probe requests), so a DFS channel is only listened to.
+const FIVE_GHZ: &[u8] = &[36, 40, 44, 48, 149, 153, 157, 161, 165, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144];
+/// DFS 52-64, in the request's extension list (ucChannelListExtNum, 826, and
+/// arChannelListExtend, 830).
+const FIVE_GHZ_EXTENDED: &[u8] = &[52, 56, 60, 64];
+const MAIN_COUNT: u8 = 11 + FIVE_GHZ.len() as u8;
+pub const CHANNEL_COUNT: u8 = MAIN_COUNT + FIVE_GHZ_EXTENDED.len() as u8;
+const _: () = assert!(MAIN_COUNT == 32);
+/// A 5 GHz channel this station scans and joins on.
+pub fn five_ghz(channel: u8) -> bool {
+    FIVE_GHZ.contains(&channel) || FIVE_GHZ_EXTENDED.contains(&channel)
+}
 pub fn request(id: u8) -> [u8; SCAN_BYTES] {
     let mut p = [0; SCAN_BYTES];
     p[0] = id;
     p[3] = 1;
     p[7] = 1;
-    // Passive, no probe requests, US 2.4 GHz and non-DFS 5 GHz primary channels.
+    // Passive, no probe requests, US 2.4 GHz and 5 GHz primary channels.
     p[154..156].copy_from_slice(&120u16.to_le_bytes());
     p[158] = 4;
-    p[159] = CHANNEL_COUNT;
+    p[159] = MAIN_COUNT;
     for (i, c) in p[160..182].chunks_exact_mut(2).enumerate() {
         c.copy_from_slice(&[1, 1 + i as u8]);
     }
-    for (pair, channel) in p[182..].chunks_exact_mut(2).zip(FIVE_GHZ) {
+    for (pair, channel) in p[182..224].chunks_exact_mut(2).zip(FIVE_GHZ) {
+        pair.copy_from_slice(&[2, *channel]);
+    }
+    p[826] = FIVE_GHZ_EXTENDED.len() as u8;
+    for (pair, channel) in p[830..894].chunks_exact_mut(2).zip(FIVE_GHZ_EXTENDED) {
         pair.copy_from_slice(&[2, *channel]);
     }
     p[828..830].copy_from_slice(&100u16.to_le_bytes());
@@ -58,6 +76,13 @@ pub struct AccessPoint {
     pub rsnxe_len: usize,
     pub h2e: bool,
     pub h2e_only: bool,
+    /// Its HT Capabilities element's body (ID 45, 26 bytes) when it has one:
+    /// an 802.11n access point.
+    pub ht_cap: [u8; 26],
+    pub ht: bool,
+    /// It speaks WMM (QoS: vendor element 00-50-f2 type 2), which 802.11n
+    /// rates and aggregation need.
+    pub wmm: bool,
 }
 
 /// Key managements in an RSN element (`AccessPoint::offers`).
@@ -90,6 +115,9 @@ impl Default for AccessPoint {
             rsnxe_len: 0,
             h2e: false,
             h2e_only: false,
+            ht_cap: [0; 26],
+            ht: false,
+            wmm: false,
         }
     }
 }
@@ -310,6 +338,12 @@ impl Results {
                 }
                 // Vendor element: Microsoft's WPA (00-50-f2 type 1).
                 221 if v.starts_with(&[0, 0x50, 0xf2, 1]) => wpa_element = true,
+                // WMM's information or parameter element (00-50-f2 type 2).
+                221 if len >= 7 && v.starts_with(&[0, 0x50, 0xf2, 2]) && v[4] <= 1 => ap.wmm = true,
+                45 if len == 26 => {
+                    ap.ht_cap.copy_from_slice(v);
+                    ap.ht = true;
+                }
                 3 if len == 1 => ap.channel = v[0],
                 61 if len >= 1 => ap.channel = v[0],
                 48 => {
@@ -399,7 +433,8 @@ impl Results {
                     return false;
                 }
                 self.channels = event[16];
-                self.channels == CHANNEL_COUNT && event[17] == 7
+                // A firmware that does not take the extension list scans the main one.
+                (self.channels == CHANNEL_COUNT || self.channels == MAIN_COUNT) && event[17] == 7
             }
             0xe001 => {
                 if p[10] & 0x12 != 0 {

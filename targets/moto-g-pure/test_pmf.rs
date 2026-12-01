@@ -143,11 +143,67 @@ fn rsn_element_matches_what_was_agreed() {
 
     // The association request ends with that element; authentication is unchanged.
     let (ap, expected) = element(&format!("{BOTH} c000"));
-    let mut frame = [0; 128];
+    let mut frame = [0; station::REQUEST_MAX];
     let n = station::request(&ap, [2, 0, 0, 0, 0, 1], true, &mut frame);
     assert!(frame[..n].ends_with(&expected));
     assert_eq!(frame[24] & 0x10, 0x10); // privacy
     assert_eq!(station::request(&ap, [2, 0, 0, 0, 0, 1], false, &mut frame), 30);
+}
+
+#[test]
+fn the_scan_listens_on_dfs_channels_too() {
+    let p = passive_scan::request(9);
+    // The main list: 32 channels, 2.4 GHz 1-11 then 5 GHz with DFS 100-144.
+    assert_eq!((p[158], p[159]), (4, 32));
+    let main: Vec<(u8, u8)> = p[160..224].chunks(2).map(|c| (c[0], c[1])).collect();
+    assert_eq!(main[..11], (1..=11).map(|c| (1, c)).collect::<Vec<_>>()[..]);
+    assert!(main[11..].iter().all(|&(band, c)| band == 2 && passive_scan::five_ghz(c)));
+    assert!(main.contains(&(2, 132)) && main.contains(&(2, 36)) && main.contains(&(2, 165)));
+    // DFS 52-64 in the extension list; the minimum dwell time after its count.
+    assert_eq!((p[826], &p[830..838]), (4, &[2, 52, 2, 56, 2, 60, 2, 64][..]));
+    assert_eq!(&p[828..830], &100u16.to_le_bytes());
+    assert_eq!(passive_scan::CHANNEL_COUNT, 36);
+    assert!(!passive_scan::five_ghz(14) && !passive_scan::five_ghz(68) && !passive_scan::five_ghz(169));
+}
+
+#[test]
+fn an_ht_access_point_with_wmm_is_joined_as_802_11n() {
+    let mut ap = offered(&format!("{PSK} 0000"));
+    let mut out = [0; station::RSN_MAX];
+    let len = station::rsne(&ap, &mut out);
+    let rsn = out[..len].to_vec();
+    ap.channel = 132;
+    let mut frame = [0; station::REQUEST_MAX];
+    let mac = [2, 0, 0, 0, 0, 1];
+    // A legacy access point, or HT without WMM: neither element, legacy records.
+    let legacy = station::request(&ap, mac, true, &mut frame);
+    assert!(frame[..legacy].ends_with(&rsn));
+    ap.ht = true;
+    ap.ht_cap = [0x6f, 0x09, 0x17, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0];
+    assert!(!station::ht(&ap));
+    assert_eq!(station::request(&ap, mac, true, &mut frame), legacy);
+    let (bss, sta) = station::firmware_peer(&ap, 5);
+    assert_eq!((bss[42], bss[55] & 0x10, sta[13] & 0x10, sta[18]), (0, 0, 0, 0));
+    // With WMM: RSN, then HT Capabilities, then WMM's information element.
+    ap.wmm = true;
+    assert!(station::ht(&ap));
+    let n = station::request(&ap, mac, true, &mut frame);
+    let mut tail = rsn.clone();
+    tail.extend_from_slice(&[45, 26]);
+    tail.extend_from_slice(&station::HT_CAP);
+    tail.extend_from_slice(&[221, 7, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00]);
+    assert!(frame[..n].ends_with(&tail));
+    assert_eq!(n, legacy + 28 + 9);
+    // The firmware's records: QoS, HT, the access point's MCS and capabilities at 20 MHz.
+    let (bss, sta) = station::firmware_peer(&ap, 5);
+    assert_eq!((bss[42], bss[55], sta[13], sta[18]), (1, (1 << 3) | 0x10, (1 << 3) | 0x10, 1));
+    // Only what this one-stream, 20 MHz chip sends: MCS 0-7, SGI 20, no LDPC or STBC.
+    assert_eq!((sta[21], &sta[24..26], sta[48]), (0xff, &[0xff, 0][..], 0x17));
+    assert_eq!(u16::from_le_bytes([sta[40], sta[41]]), 0x002c);
+    assert_eq!(&sta[42..44], &[0, 0]);
+    // The largest request fits: open networks get the same HT and WMM elements.
+    ap.open = true;
+    assert!(station::request(&ap, mac, true, &mut frame) <= station::REQUEST_MAX);
 }
 
 #[test]

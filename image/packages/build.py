@@ -352,6 +352,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),
                 *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
+                # The AArch64 Moto G Pure's wider socket rings (runtime/open/net.rs,
+                # Radio's VIOLET_WIDE_SOCKETS below, the supervisor's mapping).
+                *(["--cfg", "wide_sockets"] if target == "moto" and name == "net" and arch == "aarch64" else []),
                 # The AArch64 handset: Display shows the Open Runtime's surfaces
                 # as a DISP_OVL0 layer instead of copying them (system/compositor/
                 # planes.rs), with the supervisor confining the display engine's
@@ -457,7 +460,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             sys.path.insert(0, str(repo / "services/radio"))
             from build_tls import build
             tls_objects.extend(supplicant_objects(repo, out, common))
-            tls_objects.extend(ip_objects(repo, out, common))
+            tls_objects.extend(ip_objects(repo, out, [*common, "-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64" else common))
             tls_objects.extend(build(repo, out, common))
             # 802.1X's TLS session (targets/moto-g-pure/join.rs), on the same BearSSL.
             eap_tls = dest / "eap-tls.o"

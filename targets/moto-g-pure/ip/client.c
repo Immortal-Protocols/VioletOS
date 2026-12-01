@@ -120,16 +120,23 @@ static int serve_dhcp(const unsigned char *f, int len) {
   return 1;
 }
 extern void station_wpa_poll(void);
+// Frames the last station_net_poll took: Radio's loop sleeps only when none
+// came (radio.rs), so a download is not paced by its 1 ms naps.
+static unsigned frames_taken;
+unsigned station_net_frames(void) { return frames_taken; }
 void station_net_poll(void) {
+  frames_taken = 0;
   if (!attached)
     return;
   // Every blocking wait in this file and in sockets.c spins on this call, so the
   // supplicant's timers (group rekeys, retransmits) keep running during them.
   station_wpa_poll();
-  for (unsigned i = 0; i < 8; i++) {
+  // Up to 32 frames a call (the receive rings hold 128, wlan_axi.rs RX_SLOTS).
+  for (unsigned i = 0; i < 32; i++) {
     int len = radio_l2_recv(frame, sizeof(frame));
     if (!len)
       break;
+    frames_taken++;
     if (len < 0) {
       failed = 1;
       break;

@@ -556,8 +556,10 @@ pub fn run() -> ! {
                             reconnecting.set(false);
                             active.set(true);
                         } else if let Some(target) = join_target.take() {
-                            // Every access point with this name is a candidate, 2.4 GHz first:
-                            // one that does not answer authentication should not end the join.
+                            // Every access point with this name is a candidate, 5 GHz first
+                            // (wider and less crowded: the 2.4 GHz radio of a dual-band
+                            // network held downloads to about 9 Mbps): one that does not
+                            // answer authentication should not end the join.
                             let mut order = [0usize; passive_scan::MAX_APS];
                             let mut count = 0;
                             for pass in 0..2 {
@@ -566,7 +568,7 @@ pub fn run() -> ! {
                                         && (ap.wpa2_psk_ccmp || ap.open)
                                         && ap.ssid_len == target.ssid_len
                                         && ap.ssid[..ap.ssid_len] == target.ssid[..target.ssid_len];
-                                    if same && ((ap.channel <= 14) == (pass == 0)) && count < order.len() {
+                                    if same && ((ap.channel > 14) == (pass == 0)) && count < order.len() {
                                         order[count] = k;
                                         count += 1;
                                     }
@@ -779,6 +781,9 @@ pub fn run() -> ! {
         fn ipc_try_receive(slot: u32, m: *mut Message) -> u32;
         // Open apps' TCP sockets (ip/sockets.c), in pages shared with the Open Runtime.
         fn open_sockets_poll(base: *mut u8, online: u32);
+        // Frames the last station poll took (ip/client.c).
+        fn station_net_frames() -> u32;
+        fn yield_cpu();
     }
     const SOCKETS: *mut u8 = 0x0b00_0000 as *mut u8;
     let (mut relink_failures, mut relink_last) = (0u32, 0u32);
@@ -841,7 +846,14 @@ pub fn run() -> ! {
                 } else if alive {
                     relink_failures = 0;
                 }
-                unsafe { delay_ms(1) };
+                // While frames are arriving, go round again at once (giving
+                // the CPU to any service of Radio's priority that is waiting);
+                // nap only when the radio was quiet.
+                if alive && unsafe { station_net_frames() } != 0 {
+                    unsafe { yield_cpu() };
+                } else {
+                    unsafe { delay_ms(1) };
+                }
                 continue;
             }
         } else {

@@ -267,7 +267,12 @@ static unsigned dns_answer(const char *name, int a, int b, int c, int d) {
 // ---- The Open Runtime's side of the pages (as runtime/open/net.rs) ----------
 static unsigned char *region;
 static unsigned online = 1;
+#ifdef VIOLET_WIDE_SOCKETS
+// The AArch64 Moto G Pure's layout: 64 KiB receive rings, slots 0-2 before the hole.
+enum { REGION = 0x300000, HOLE = 0x40000, HOLE_END = 0x43000, END = 0x24d000, MAPPED = 0x24d000 };
+#else
 enum { REGION = 0x100000, HOLE = 0x40000, HOLE_END = 0x43000, END = 0xcd000, MAPPED = 0xd0000 };
+#endif
 // What the supervisor says it mapped (page 0, word 5), and whose socket the
 // next start() is (a slot header's word 14).
 static unsigned extent = MAPPED, as_owner;
@@ -543,10 +548,11 @@ static void udp_binds_the_port_it_was_given(void) {
 static void layout_is_net2_and_keeps_out_of_the_hole(void) {
   fresh();
   unsigned *page0 = (unsigned *)region;
-  assert(page0[0] == 0x3254454e && page0[2] == 32 && page0[3] == 8192 && page0[4] == 16384);
+  assert(page0[0] == 0x3254454e && page0[2] == 32 && page0[3] == 8192 && page0[4] == RX);
+  assert(RX == (MAPPED == 0xd0000 ? 16384 : 65536));
   assert((unsigned char *)slot(0) == region + 0x1000 && (unsigned char *)slot(31) + 512 == region + 0x5000);
-  assert(tx_ring(0) == region + 0x5000 && rx_ring(8) + RX <= region + HOLE);
-  assert(tx_ring(9) == region + HOLE_END && rx_ring(31) + RX == region + END);
+  assert(tx_ring(0) == region + 0x5000 && rx_ring(FIRST - 1) + RX <= region + HOLE);
+  assert(tx_ring(FIRST) == region + HOLE_END && rx_ring(31) + RX == region + END);
   for (int i = 1; i < SLOTS; i++) assert(tx_ring(i) >= rx_ring(i - 1) + RX);
   // Every slot connects at once and moves a ring's worth each way, twice.
   unsigned char data[RX], back[RX];
@@ -890,11 +896,15 @@ static void stalled_senders_share_the_heap(void) {
   fresh();
   unsigned char data[TX];
   memset(data, 'x', sizeof data);
-  // One sender alone may fill its connection's send buffer.
+  // One sender alone may fill its connection's send buffer, which holds more
+  // than the ring: the ring refills while lwIP waits for acknowledgements.
   open_tcp(0);
   app_send(0, data, TX);
   poll();
-  assert(pcb_of(0)->out_len == TCP_SND_BUF);
+  assert(pcb_of(0)->out_len == (TX < TCP_SND_BUF ? TX : TCP_SND_BUF));
+  app_send(0, data, TX);
+  poll();
+  assert(pcb_of(0)->out_len == TCP_SND_BUF && TCP_SND_BUF > TX);
   // Twenty whose peers never acknowledge: together at most half the heap,
   // so the connection that is being acknowledged keeps moving.
   for (int i = 1; i <= 20; i++) open_tcp(i);
@@ -994,13 +1004,13 @@ static void udp_names_resolve_without_waiting(void) {
   ip_addr_t from;
   IP4_ADDR(&from, 4, 3, 2, 1);
   unsigned in = 0;
-  for (int k = 0; k < 40; k++) {
+  for (int k = 0; k < (int)(RX / 1009) + 24; k++) {
     struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, 1000, PBUF_RAM);
     memset(p->payload, 'a' + k % 26, 1000);
     s[1].udp->recv(s[1].udp->arg, s[1].udp, p, &from, 4242);
     if (slot(1)->rx_head != in) in = slot(1)->rx_head;
   }
-  assert(in == 16 * 1009 && live_pbufs == 0);
+  assert(in == RX / 1009 * 1009 && live_pbufs == 0);
   unsigned char got[1009];
   assert(app_read(1, got, 1009) == 1009);
   assert(got[0] == (1007 & 255) && got[1] == 1007 >> 8 && got[2] == 1 && got[5] == 4 && got[6] == (4242 & 255) && got[9] == 'a');
@@ -1274,15 +1284,21 @@ static void one_app_cannot_fill_the_name_table(void) {
 static void an_old_supervisor_gets_the_slots_it_mapped(void) {
   static const struct {
     unsigned extent, slots;
-  } cases[] = {{0, 7}, {0x31000, 7}, {0x35000, 8}, {0x3b000, 9}, {0x40000, 9}, {0x49000, 10}, {0xcd000, 32}, {0xd0000, 32},
-               {0x31001, 7}, {0x30000, 7}, {0xfffff000, 7}, {0x200000, 7}};
+  } cases[] = {
+#ifdef VIOLET_WIDE_SOCKETS
+      {0, 2}, {0x31000, 2}, {0x3b000, 3}, {0x40000, 3}, {0x55000, 4}, {0x24d000, 32}, {0x300000, 32},
+      {0x31001, 2}, {0x30000, 2}, {0xfffff000, 2}, {0x301000, 2}};
+#else
+      {0, 7}, {0x31000, 7}, {0x35000, 8}, {0x3b000, 9}, {0x40000, 9}, {0x49000, 10}, {0xcd000, 32}, {0xd0000, 32},
+      {0x31001, 7}, {0x30000, 7}, {0xfffff000, 7}, {0x200000, 7}};
+#endif
   for (unsigned c = 0; c < sizeof cases / sizeof *cases; c++) {
     extent = cases[c].extent;
     fresh();
     extent = MAPPED;
     unsigned n = ((unsigned *)region)[2];
     assert(n == cases[c].slots && ((unsigned *)region)[0] == MAGIC && ((unsigned *)region)[5] == cases[c].extent);
-    unsigned mapped = cases[c].slots == 7 ? 0x31000 : cases[c].extent;
+    unsigned mapped = cases[c].extent % 0x1000 || cases[c].extent < 0x31000 || cases[c].extent > MAX_EXTENT ? 0x31000 : cases[c].extent;
     // Everything past what is mapped (and the Bluetooth pages) must stay untouched.
     memset(region + mapped, 0x77, REGION - mapped);
     if (mapped > HOLE) memset(region + HOLE, 0x77, HOLE_END - HOLE);
