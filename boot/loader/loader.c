@@ -222,6 +222,38 @@ static int boot_token(const char *s,int n,const char *token) {
     }
     return 0;
 }
+// This unit's serial number (androidboot.serialno in Motorola's
+// mmi,bootconfig or the bootargs), for a Wi-Fi address that is the same at
+// every boot: the chip reports none, and a new random one each boot took a
+// new DHCP lease each time, until the router had none left (the supervisor's
+// RADIO_STATION_ADDRESS, targets/moto-g-pure/wlan_axi.rs). Left at
+// 0x43ffff50: "SN" and 1 if found, then the serial's 64-bit FNV-1a, low
+// word first. The serial is no secret (the phone's label shows it).
+static void serial_handoff(const void *dt) {
+    volatile uint32_t *out = (volatile uint32_t *)0x43ffff50;
+    out[0] = 0x534e0000u;
+    out[1] = out[2] = 0;
+    static const char key[] = "androidboot.serialno=";
+    unsigned k = sizeof key - 1;
+    int chosen = fdt_path_offset(dt, "/chosen"), n;
+    const char *props[] = {"mmi,bootconfig", "bootargs"};
+    for (unsigned p = 0; p < 2; p++) {
+        const char *s = fdt_getprop(dt, chosen, props[p], &n);
+        if (!s) continue;
+        for (int i = 0; i + (int)k < n; i++) {
+            if ((i && s[i - 1] != ' ' && s[i - 1] != '\n') || memcmp(s + i, key, k)) continue;
+            uint64_t h = 0xcbf29ce484222325ull;
+            unsigned len = 0;
+            for (int j = i + (int)k; j < n && s[j] && s[j] != ' ' && s[j] != '\n'; j++, len++)
+                h = (h ^ (unsigned char)s[j]) * 0x100000001b3ull;
+            if (len < 4) continue;
+            out[1] = (uint32_t)h;
+            out[2] = (uint32_t)(h >> 32);
+            out[0] = 0x534e0001u;
+            return;
+        }
+    }
+}
 // The chip's speed bin, for Power's operating points (targets/moto-g-pure/
 // cpufreq.rs `cpu_level`): LK passes the eFuse words it read as /chosen
 // "atag,devinfo" (its own words, little-endian), and the vendor kernel takes
@@ -554,6 +586,7 @@ void prepare(const void *dt)
     if (length <= 0x1ff800) reserved_handoff();
 #endif
     devinfo_handoff(dt);
+    serial_handoff(dt);
     i2c_handoff(dt);
     dram_handoff(dt);
     unsigned profile=radio_profile(dt);

@@ -200,7 +200,9 @@ mod wmt;
 
 #[test]
 fn register_level_scan_and_dma_timeout_paths() {
-    for fault in 0..6 {
+    // Fault 6: the chip reports no address and the supervisor has the
+    // serial's hash: the address is made from it (the model checks it).
+    for fault in 0..7 {
         radio_io::reset();
         radio_io::wr(0x09011208, 0x10001870);
         radio_io::with(|m| {
@@ -208,7 +210,8 @@ fn register_level_scan_and_dma_timeout_paths() {
             m.drop_scan_done = fault == 2;
             m.no_ack = fault == 3;
             m.wrong_seq = fault == 4;
-            m.invalid_mac = fault == 5;
+            m.invalid_mac = fault == 5 || fault == 6;
+            m.station_seed = (fault == 6).then_some(0x1234_5678_9abc_def1);
         });
         let mut axi = wlan_axi::Axi::new();
         let mut results = passive_scan::Results::default();
@@ -216,16 +219,22 @@ fn register_level_scan_and_dma_timeout_paths() {
         let rc = axi.scan(&FACTORY[p..p + n], &mut results, |_| {});
         assert_eq!(
             rc,
-            [Ok(()), Err(35), Err(41), Err(42), Err(37), Ok(())][fault]
+            [Ok(()), Err(35), Err(41), Err(42), Err(37), Ok(()), Ok(())][fault]
         );
         if fault == 0 {
             assert_eq!(&results.name[..results.name_len], b"test-net");
-            assert_eq!(results.channels, 20);
+            assert_eq!(results.channels, 32); // 2.4 GHz 1-11 and 5 GHz with DFS (passive_scan.rs)
             radio_io::with(|m| assert_eq!(m.ciphertext, FACTORY[p..p + 13968]));
         }
         assert!(axi.shutdown());
         assert_eq!(radio_io::rd(0x09011208) & 5, 0);
     }
+    // The same serial gives the same address at every boot, locally
+    // administered and unicast.
+    let a = wlan_axi::stable_address(0x1234_5678_9abc_def1);
+    assert_eq!(a, wlan_axi::stable_address(0x1234_5678_9abc_def1));
+    assert_eq!(a, [0xf2, 0xde, 0xbc, 0x9a, 0x78, 0x56]);
+    assert_eq!(a[0] & 3, 2);
 }
 
 #[test]
