@@ -10,8 +10,12 @@
 #[path = "s5kjns_tables.rs"]
 mod tables;
 
-use crate::process::{Format, BAYER_GRBG, FORMAT_RAW8, WINDOW};
+use crate::process::{Format, BAYER_RGGB, FORMAT_RAW8, WINDOW};
 use core::ptr::{read_volatile, write_volatile};
+
+extern "C" {
+    fn page_invalidate(cap: u32, start: u32, end: u32) -> i32;
+}
 
 // Virtual addresses mapped by fogona_supervisor.h into CAMERA.
 const GPIO_VDIG: usize = 0x0900_0000; // GPIO 65 (0x00541000)
@@ -21,6 +25,7 @@ const GPIO_SDA: usize = 0x0900_3000; // GPIO 22 (0x00d16000)
 const GPIO_SCL: usize = 0x0900_4000; // GPIO 23 (0x00d17000)
 const GPIO_VIO: usize = 0x0900_5000; // GPIO 25 (0x00d19000)
 const GPIO_VANA: usize = 0x0900_6000; // GPIO 36 (0x00d24000)
+const GPIO_VAF: usize = 0x0900_e000; // GPIO 26 (0x00d1a000, camera_ldo_50m_afvdd)
 
 const GCC_GPLL9: usize = 0x0900_7000; // 0x01409000
 const GCC_MCLK0: usize = 0x0900_8000; // 0x01451000 (RCG 0x00, CBCR 0x18)
@@ -302,6 +307,53 @@ fn cci_write(sid: u32, addr: u16, data: u16, data_bytes: u8) -> bool {
     }
 }
 
+fn cci_write_a8d8(sid: u32, reg: u8, val: u8) -> bool {
+    if rd(CCI0 + CCI_M0_Q1_CUR) != 0 {
+        let _ = cci_recover();
+    }
+    wr(CCI0 + CCI_M0_Q1_LOAD, 0x1 | (sid << 4) | (3 << 16));
+    wr(CCI0 + CCI_M0_Q1_LOAD, 0x6);
+    wr(CCI0 + CCI_M0_Q1_LOAD, 0x9 | (2 << 4) | ((reg as u32) << 8) | ((val as u32) << 16));
+    wr(CCI0 + CCI_M0_Q1_LOAD, 0x7); // UNLOCK
+    wr(CCI0 + CCI_M0_Q1_LOAD, 0x8 | (1 << 8)); // REPORT_CMD
+    wr(CCI0 + CCI_M0_Q1_EXEC, rd(CCI0 + CCI_M0_Q1_CUR));
+    wr(CCI0 + CCI_QUEUE_START, 0x2);
+    let wait = 100_000u64 * 20;
+    let start = ticks();
+    loop {
+        let s0 = rd(CCI0 + CCI_IRQ_STATUS_0);
+        if s0 & CCI_M0_ERROR != 0 {
+            let _ = cci_recover();
+            return false;
+        }
+        if s0 & CCI_M0_Q1_REPORT != 0 {
+            cci_ack();
+            return true;
+        }
+        if ticks().wrapping_sub(start) >= wait {
+            let _ = cci_recover();
+            return false;
+        }
+    }
+}
+
+/// Power on GT9764BA VCM actuator (GPIO 26 AFVDD, CCI0 7-bit 0x0c) and set hyperfocal distance.
+fn vcm_init_hyperfocal() {
+    const VCM_SID: u32 = 0x0c; // GT9764BA (8-bit 0x18)
+    const HYPERFOCAL_DAC: u16 = 250; // ~1.5m..infinity for S5KJNS f/1.8 module
+    gpio_set(GPIO_VAF, true);
+    delay_ms(12);
+    let _ = cci_write_a8d8(VCM_SID, 0x02, 0x01); // soft power-down reset
+    delay_ms(1);
+    let _ = cci_write_a8d8(VCM_SID, 0x02, 0x00); // active
+    delay_ms(1);
+    let _ = cci_write_a8d8(VCM_SID, 0x02, 0x02); // ringing control ON
+    let _ = cci_write_a8d8(VCM_SID, 0x06, 0x40); // SAC3 mode
+    let _ = cci_write_a8d8(VCM_SID, 0x07, 0x05); // resonance prescaler
+    let _ = cci_write_a8d8(VCM_SID, 0x03, ((HYPERFOCAL_DAC >> 8) & 0x03) as u8);
+    let _ = cci_write_a8d8(VCM_SID, 0x04, (HYPERFOCAL_DAC & 0xff) as u8);
+}
+
 fn cci_write_table(list: &[tables::Reg]) -> bool {
     for r in list {
         if !cci_write(SENSOR_SID, r.addr, r.data, r.data_bytes) {
@@ -532,7 +584,8 @@ pub fn start(level: u32) -> Result<Format, u32> {
         return Err(0x10000 | id as u32);
     }
 
-    // 4. Program S5KJNS init + Mode 2 (2040x1148 RAW10 4-lane)
+    // 4. Program S5KJNS init + Mode 2 (2040x1148 RAW10 4-lane) and drive GT9764BA VCM to hyperfocal
+    vcm_init_hyperfocal();
     if !cci_write_table(tables::CAM_INIT) {
         return Err(7);
     }
@@ -573,7 +626,7 @@ pub fn start(level: u32) -> Result<Format, u32> {
         width: OUT_W,
         height: OUT_H,
         stride: OUT_W,
-        format: FORMAT_RAW8 | BAYER_GRBG,
+        format: FORMAT_RAW8 | BAYER_RGGB,
         sensor: SENSOR_ID,
     })
 }
@@ -591,6 +644,7 @@ pub fn stop() {
     }
     gpio_set(GPIO_RESET, false);
     delay_ms(3);
+    gpio_set(GPIO_VAF, false);
     gpio_set(GPIO_VANA, false);
     delay_ms(5);
     gpio_set(GPIO_VDIG, false);
@@ -624,10 +678,19 @@ pub fn frame_done() -> bool {
     wr(TFE0 + 0x0048, st);
     wr(TFE0 + 0x0080, 1);
 
+    // Invalidate CPU cache lines for the 2.8 MiB DMA buffer (caps 8 & 9 = 2 MiB each)
+    // before reading TFE0's freshly written frame at full L1/L2 cached speed.
+    const DMA_SECTION: usize = 1 << 21; // 2 MiB
+    const DMA_BYTES: usize = RAW_STRIDE * RAW_H;
+    unsafe {
+        page_invalidate(8, 0, DMA_SECTION as u32);
+        if DMA_BYTES > DMA_SECTION {
+            page_invalidate(9, 0, (DMA_BYTES - DMA_SECTION) as u32);
+        }
+    }
+
     // 2x2 Bayer decimation: 2040x1148 MIPI RAW10 -> 1020x574 RAW8 in WINDOW + ARMED_OFFSET.
-    // In MIPI RAW10, every 5 bytes hold 4 8-bit MSBs at [0,1,2,3] + 2-bit LSBs at [4].
-    // Preserving Bayer phase: keep even/odd row pairs (row 0,1 -> 0,1; row 4,5 -> 2,3; ...)
-    // and even/odd column pairs (col 0,1 -> 0,1; col 4,5 -> 2,3; ...).
+    // Both DMA_VA and WINDOW are Normal Cacheable -> runs in ~1.5 ms (locked 30 FPS).
     let dst_base = (WINDOW + unsafe { ARMED_OFFSET }) as *mut u8;
     let src_base = DMA_VA as *const u8;
     unsafe {
@@ -635,14 +698,11 @@ pub fn frame_done() -> bool {
             let sy = (dy & !1) * 2 + (dy & 1);
             let srow = src_base.add(sy * RAW_STRIDE);
             let drow = dst_base.add(dy * (OUT_W as usize));
-            // Process 2 output pixels per 5-byte MIPI RAW10 group (pixels 0,1 from each 4-pixel quad)
             let mut dx = 0usize;
             let mut sx_grp = 0usize;
             while dx < OUT_W as usize {
-                let p0 = read_volatile(srow.add(sx_grp));
-                let p1 = read_volatile(srow.add(sx_grp + 1));
-                write_volatile(drow.add(dx), p0);
-                write_volatile(drow.add(dx + 1), p1);
+                *drow.add(dx) = *srow.add(sx_grp);
+                *drow.add(dx + 1) = *srow.add(sx_grp + 1);
                 dx += 2;
                 sx_grp += 5;
             }

@@ -83,6 +83,7 @@ static struct device_page fg_low_devices[] = {
     {CAMERA, 0x00d16000u, 0x09003000u, 0}, /* GPIO 22: CCI_I2C_DATA0 */
     {CAMERA, 0x00d17000u, 0x09004000u, 0}, /* GPIO 23: CCI_I2C_CLK0 */
     {CAMERA, 0x00d19000u, 0x09005000u, 0}, /* GPIO 25: camera_ldo_iovdd */
+    {CAMERA, 0x00d1a000u, 0x0900e000u, 0}, /* GPIO 26: camera_ldo_50m_afvdd */
     {CAMERA, 0x00d24000u, 0x09006000u, 0}, /* GPIO 36: camera_ldo_50m_avdd */
     {CAMERA, 0x01409000u, 0x09007000u, 0}, /* GCC GPLL9 */
     {CAMERA, 0x01417000u, 0x0900d000u, 0}, /* GCC_CAMERA_AHB_CLK (0x17008) */
@@ -1139,12 +1140,27 @@ static void fogona_open_memory(struct task *t) {
 }
 
 static void fogona_camera_frame(unsigned off, seL4_Word frame_va, unsigned frame_bits, seL4_CPtr *frame_out) {
+  seL4_ARM_VMAttributes cache_attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
   device(CAMERA, FG_PA_CAMERA + off, frame_va, frame_bits);
   seL4_CPtr saved = WINDOW_FIRST;
+  for (unsigned k = 0; k < WINDOW_COUNT; k++) {
+    check(seL4_ARM_Page_Unmap(saved + k));
+    check(seL4_ARM_Page_Map(saved + k, procs[CAMERA].task.pd, frame_va + k * WINDOW_STEP,
+                            seL4_AllRights, cache_attrs));
+  }
   if (off + (1u << frame_bits) == 0x400000u) {
-    /* Map 4 MiB uncached TFE0 RDI0 DMA target (0xf0400000..0xf07fffff) into CAMERA at 0x0b400000. */
+    /* Map 4 MiB cacheable TFE0 RDI0 DMA target (0xf0400000..0xf07fffff) into CAMERA at 0x0b400000
+     * and hand its 2 MiB frame caps to CAMERA at slots 8 & 9 for page_invalidate(). */
     for (unsigned d = 0; d < 0x400000u; d += (1u << frame_bits)) {
       device(CAMERA, FG_PA_CAMERA + 0x400000u + d, 0x0b400000u + d, frame_bits);
+      seL4_CPtr dma_cap = WINDOW_FIRST;
+      for (unsigned k = 0; k < WINDOW_COUNT; k++) {
+        check(seL4_ARM_Page_Unmap(dma_cap + k));
+        check(seL4_ARM_Page_Map(dma_cap + k, procs[CAMERA].task.pd, 0x0b400000u + d + k * WINDOW_STEP,
+                                seL4_AllRights, cache_attrs));
+      }
+      check(seL4_CNode_Copy(procs[CAMERA].task.caps, 8u + (d >> frame_bits), CAP_BITS,
+                            seL4_CapInitThreadCNode, dma_cap, SEL4_DEPTH, seL4_AllRights));
     }
   }
   *frame_out = saved;

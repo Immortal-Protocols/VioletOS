@@ -1707,6 +1707,7 @@ static void camera_frames(void) {
 #if VM_AARCH64
 #ifdef VIOLET_FOGONA
     fogona_camera_frame(off, frame_va, CAMERA_FRAME_BITS, &frame);
+    attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
 #else
     seL4_Word frame_pa = 0x78000000u + off;
     device(CAMERA, frame_pa, frame_va, CAMERA_FRAME_BITS);
