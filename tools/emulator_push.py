@@ -51,6 +51,11 @@ def push(ram_path, name, data, progress=None, first_timeout=600):
                 m[0x1000:0x1000 + len(block)] = block
                 header = struct.pack("<II", offset, len(block)) + encoded + b"\0"
                 m[16:16 + 200] = header.ljust(200, b"\0")
+                # The guest's CPUs are other threads on this Mac, whose stores
+                # can be seen out of order: the block and header must be there
+                # before the serial says so (msync, then a moment).
+                m.flush()
+                time.sleep(0.001)
                 serial = (struct.unpack_from("<I", m, 0)[0] + 1) & 0xFFFFFFFF
                 struct.pack_into("<I", m, 0, serial)
                 # The first block waits for the system to be up.

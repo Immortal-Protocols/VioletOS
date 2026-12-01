@@ -681,6 +681,32 @@ pub(crate) fn word_at(s: &mut Space, va: u64) -> u32 {
 /// bytes, not zeros. Ladybird's helper processes map the same liblagom-*.so
 /// files (about 255 MB of them) this way.
 #[test]
+fn a_sealed_code_page_is_made_ready_for_instruction_fetches_once_for_every_app() {
+    let _phone = manager(PAGES);
+    procmgr::ledger().limit(0, PAGES as u32);
+    let mut a = started(0, "a");
+    let mut b = started(1, "b");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let n_pages = 16u64;
+    let len = n_pages * page;
+    let object = Rc::new(memory::FileObj::new("/lib/libcode.so\0image".into(), len, memory::Source::Bytes(sealed_file(n_pages as usize, page as usize))).unwrap());
+    let flushes = || HW.with(|h| h.borrow().unified.len());
+    let run = |s: &mut Space, k: &mut Kernel, p: &mut ()| {
+        let at = s.free_range(len).unwrap() & !(memory::WINDOW as u64 - 1);
+        assert!(s.add_code(at, at + len).is_ok());
+        s.back(at, at + len, object.clone(), 0);
+        assert!(s.fault(k, p, at + 3 * page, Access::Exec));
+    };
+    let before = flushes();
+    run(&mut a, &mut k, &mut p);
+    let first = flushes() - before;
+    assert!(first >= 1, "code from the page cache was never made ready for instruction fetches");
+    run(&mut b, &mut k, &mut p);
+    assert_eq!(flushes() - before, first, "a second app's mapping cleaned the caches again");
+}
+
+#[test]
 fn a_sealed_file_is_paged_in_on_first_touch_and_shared_by_every_app_mapping_it() {
     let phone = manager(PAGES);
     let mut a = started(0, "a");
@@ -711,6 +737,14 @@ fn a_sealed_file_is_paged_in_on_first_touch_and_shared_by_every_app_mapping_it()
     // A copy for a system call from a page not touched yet: the file's bytes.
     let far = n_pages - 2;
     assert_eq!(word_at(&mut a, at_a + far * page), far as u32, "a system call read zeros of a mapped file");
+    // read() of filled pages comes from the page cache; of pages not filled, it is refused.
+    assert_eq!(object.read_cached(n * page + 4, 8), Some(vec![n as u8; 8]), "read() missed the page cache");
+    if object.filled(n + 1) {
+        let got = object.read_cached(n * page + 4, page as usize).unwrap();
+        assert_eq!(got[page as usize - 4..], ((n + 1) as u32).to_le_bytes(), "a read across pages");
+    }
+    let cold = (0..n_pages).find(|&m| !object.filled(m)).expect("a page not filled");
+    assert_eq!(object.read_cached(cold * page, 4), None, "read() of a page not filled");
     let cached = procmgr::ledger().sealed;
     // A second app mapping the same file takes no page more.
     let at_b = b.free_range(len).unwrap() - 0x10000;

@@ -74,14 +74,15 @@ pub const MAPPING_BYTES: usize = if core::mem::size_of::<usize>() == 8 { 56 } el
 /// the same shared page (a library's page in the page cache is mapped once
 /// in every process that runs it, Ladybird's six included). Then the pool's
 /// free list and the frame ledger (a word per page each, reserved at boot so
-/// they never grow), its bitmap, and a sixteenth more: the margin below which
+/// they never grow), its bitmap and the ledger's (frames.rs `code_ready`),
+/// and a sixteenth more: the margin below which
 /// a new mapping is refused (sys.rs `heap_low`) and the loader's buffers.
 /// With 8 MiB and the page cache, Ladybird's restart ran the 64-bit
 /// handset's process manager out of heap (an allocation failure is a fault
 /// there, which resets the phone).
 pub const fn manager_heap_bytes(cnode_bits: u32, pool_pages: usize) -> usize {
     let mappings = (1usize << cnode_bits) - SLOT_DYNAMIC as usize - pool_pages;
-    let bytes = mappings * MAPPING_BYTES + pool_pages * 8 + pool_pages / 8;
+    let bytes = mappings * MAPPING_BYTES + pool_pages * 8 + pool_pages / 8 * 2;
     bytes + bytes / 16
 }
 /// The file bridge's heap (services/files, component 29, AArch64 only):

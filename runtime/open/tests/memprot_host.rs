@@ -376,6 +376,58 @@ fn wx_policy() {
     assert!(vma::mixed(&one));
 }
 
+/// A JIT region (vma.rs PROT_JIT): fresh anonymous code an app writes
+/// itself, its pages switching between read+execute and read+write, never
+/// both, and the windows it touches kept to itself.
+#[test]
+fn jit_regions_switch_pages_between_code_and_data_never_both() {
+    let j = vma::PROT_JIT;
+    let mut v = Vec::new();
+    vma::insert(&mut v, 0x40000, 0x48000, RW);
+    // Fresh: read+execute (or read+write) is fine, both at once never, and
+    // not into a window something else holds.
+    assert!(!vma::refuses(&v, 0x100000, 0x500000, RX | j, true));
+    assert!(!vma::refuses(&v, 0x100000, 0x500000, RW | j, true));
+    assert!(vma::refuses(&v, 0x100000, 0x500000, RWX | j, true));
+    assert!(vma::refuses(&v, 0x48000, 0x50000, RX | j, true), "beside the data in its window");
+    assert!(vma::refuses(&v, 0x100000, 0x500000, RX, true), "without the JIT mark, no fresh code");
+    vma::insert(&mut v, 0x100000, 0x500000, RX | j);
+    // Changes inside it: any page, either way, never both.
+    assert!(vma::jit_only(&v, 0x110000, 0x111000));
+    assert!(!vma::refuses(&v, 0x110000, 0x111000, RW | j, false));
+    assert!(!vma::refuses(&v, 0x110000, 0x111000, RX | j, false));
+    assert!(!vma::refuses(&v, 0x110000, 0x111000, j, false));
+    assert!(vma::refuses(&v, 0x110000, 0x111000, RWX | j, false));
+    assert!(!vma::jit_only(&v, 0x4f0000, 0x510000), "past its end");
+    assert!(!vma::jit_only(&v, 0x40000, 0x48000));
+    // Ordinary memory stays out of its windows: it may be code at any time.
+    vma::insert(&mut v, 0x600000, 0x608000, RW | j);
+    assert!(vma::refuses(&v, 0x608000, 0x610000, RW, true), "beside a JIT region that is data right now");
+    assert!(!vma::refuses(&v, 0x610000, 0x620000, RW, true), "the next window");
+    // Code and data pages side by side in one JIT region are not `mixed`.
+    vma::insert(&mut v, 0x110000, 0x111000, RW | j);
+    assert!(!vma::mixed(&v));
+
+    // Through the process manager: the hardware follows, the mark stays.
+    let mut w = world();
+    w.space.add(0x100000, 0x500000, RX | j);
+    assert!(!w.write(0x110000, b"code"), "read+execute: no write");
+    assert_eq!(w.space.protect(0x110000, 0x120000, RW), Ok(()));
+    assert!(w.write(0x110000, b"code"));
+    w.check();
+    assert_eq!(vma::find(&w.space.vmas, 0x110000).unwrap().prot, RW | j);
+    assert_eq!(w.space.protect(0x110000, 0x120000, RX), Ok(()));
+    assert!(w.fault(0x110000, Access::Exec), "its page runs");
+    assert!(!w.fault(0x110000, Access::Write));
+    w.check();
+    assert_eq!(w.read(0x110000, 4).as_deref(), Some(&b"code"[..]));
+    assert_eq!(vma::find(&w.space.vmas, 0x110000).unwrap().prot, RX | j);
+    assert_eq!(w.space.protect(0x110000, 0x120000, RWX), Err(-13));
+    // Memory that is not JIT gets none of it.
+    w.space.add(0x700000, 0x710000, RW);
+    assert_eq!(w.space.protect(0x700000, 0x710000, RX), Err(-13));
+}
+
 fn random_bytes(seed: &mut u64) -> [u8; 24] {
     let mut b = [0u8; 24];
     for chunk in b.chunks_mut(8) {

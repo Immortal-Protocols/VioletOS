@@ -43,6 +43,14 @@ pub type Va = u64;
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
 pub const PROT_EXEC: u32 = 4;
+/// A JIT region (beside the protection, in a region's `prot`): anonymous
+/// memory an app holding the `jit` permission (policy.rs) maps for code it
+/// writes itself, as LibJS's optimizing JIT does. Its pages may change
+/// between read+execute and read+write as often as the app likes, a page
+/// at a time, but are never writable and executable at once; the process
+/// manager unifies the caches whenever a page becomes executable
+/// (procmgr.rs `set`). Only the Open Runtime sets it (syscall.rs `mmap`).
+pub const PROT_JIT: u32 = 0x10;
 
 /// App address-space layout: the fixed bounds the random layout stays within.
 pub const MMAP_BASE: Va = 0x4000_0000;
@@ -238,6 +246,14 @@ pub fn page_up(v: Va) -> Va {
 /// [start, end) the protection `prot` is refused. `fresh` is a new mapping
 /// (mmap, brk); otherwise a change to regions that exist (mprotect).
 pub fn refuses(vmas: &[Vma], start: Va, end: Va, prot: u32, fresh: bool) -> bool {
+    // A JIT region (fresh, or one whose 64 KiB windows hold nothing else):
+    // any protection but writable and executable at once.
+    if prot & PROT_JIT != 0 {
+        if prot & (PROT_WRITE | PROT_EXEC) == PROT_WRITE | PROT_EXEC {
+            return true;
+        }
+        return if fresh { foreign_neighbours(vmas, start, end) } else { !jit_only(vmas, start, end) };
+    }
     if prot & PROT_EXEC != 0 {
         // Never writable and executable; and code comes only from the loader,
         // so a change may keep execute where every part has it, never add it.
@@ -256,8 +272,34 @@ pub fn refuses(vmas: &[Vma], start: Va, end: Va, prot: u32, fresh: bool) -> bool
     // Nothing that is not code goes into a 64 KiB window that keeps code after
     // the change: the hardware runs the whole page, so a read-only or even
     // inaccessible region there (filled from a file, say) would be code.
+    // A JIT region counts as code here: its pages may be executable later.
     prot & PROT_EXEC == 0
-        && (union(vmas, page_down(start), start) | union(vmas, end, page_up(end))) & PROT_EXEC != 0
+        && (union(vmas, page_down(start), start) | union(vmas, end, page_up(end))) & (PROT_EXEC | PROT_JIT) != 0
+}
+
+/// Whether a region that is not JIT shares a 64 KiB window with [start, end)
+/// outside it: a fresh JIT region keeps its windows to itself.
+fn foreign_neighbours(vmas: &[Vma], start: Va, end: Va) -> bool {
+    let (lo, hi) = (page_down(start), page_up(end));
+    vmas[first(vmas, lo)..]
+        .iter()
+        .take_while(|v| v.start < hi)
+        .any(|v| v.prot & PROT_JIT == 0 && (v.start < start || v.end > end) && !(v.start >= start && v.end <= end))
+}
+
+/// Whether every byte of [start, end), and of the 64 KiB windows it
+/// touches, lies in JIT regions: `protect` keeps the JIT mark there, and the
+/// window rule (code alone in a window) does not apply between JIT pages.
+pub fn jit_only(vmas: &[Vma], start: Va, end: Va) -> bool {
+    let (lo, hi) = (page_down(start), page_up(end));
+    let mut at = lo;
+    for v in &vmas[first(vmas, lo)..] {
+        if v.start >= hi || v.start > at || v.prot & PROT_JIT == 0 {
+            break;
+        }
+        at = v.end;
+    }
+    at >= hi
 }
 
 /// Whether a 64 KiB window touched by [start, end) holds code.
@@ -270,8 +312,10 @@ pub fn near_code(vmas: &[Vma], start: Va, end: Va) -> bool {
 /// one that is not. The loader refuses such a program; `refuses` keeps an
 /// app from getting there.
 pub fn mixed(vmas: &[Vma]) -> bool {
+    // (JIT regions keep their own rule, `refuses`.)
     vmas.iter().any(|v| {
         v.prot & PROT_EXEC != 0
+            && v.prot & PROT_JIT == 0
             && (v.prot & PROT_WRITE != 0
                 || vmas[first(vmas, page_down(v.start))..]
                     .iter()

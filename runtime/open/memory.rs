@@ -654,6 +654,8 @@ impl Space {
     pub fn protect(&mut self, start: Va, end: Va, prot: u32) -> Result<(), i32> {
         new_call(); // the regions change: bytes read before may no longer be there
         status(&call(request(PROTECT, self.index, prot, 0, &[start, end])))?;
+        // As the process manager: a JIT region stays one (vma.rs PROT_JIT).
+        let prot = if vma::jit_only(&self.vmas, start, end) { prot | vma::PROT_JIT } else { prot };
         let mut pieces = Vec::new();
         for v in self.vmas.iter() {
             if v.end > start && v.start < end {
@@ -785,6 +787,31 @@ impl FileObj {
         let page = words(&r)[0].max(1);
         let filled = core::cell::RefCell::new(alloc::vec![0; pages.div_ceil(64) as usize]);
         Ok(FileObj { id: r.value, page, pages, key, source, filled, count: core::cell::Cell::new(0), failed: Default::default() })
+    }
+    /// `len` bytes at `off` from the page cache (FILE_READ), if every page
+    /// they lie in is filled already: a read(2) of the file costs no Storage
+    /// read then. None: some page is not, or the process manager refused.
+    pub fn read_cached(&self, off: u64, len: usize) -> Option<Vec<u8>> {
+        let end = off.checked_add(len as u64)?.min(self.pages * self.page);
+        if off >= end {
+            return Some(Vec::new());
+        }
+        let (first, last) = (off / self.page, (end - 1) / self.page);
+        if (first..=last).any(|n| !self.filled(n)) {
+            return None;
+        }
+        let mut out = Vec::with_capacity((end - off) as usize);
+        let per = (proto::WINDOW as u64 / self.page).max(1);
+        let mut n = first;
+        while n <= last {
+            let count = per.min(last + 1 - n);
+            status(&call(request(FILE_READ, 0, self.id, 0, &[n, count]))).ok()?;
+            let from = if n == first { (off - n * self.page) as usize } else { 0 };
+            let upto = ((count * self.page).min(end - n * self.page)) as usize;
+            with(|l| out.extend_from_slice(&l.window()[from..upto]));
+            n += count;
+        }
+        Some(out)
     }
     pub fn filled(&self, n: u64) -> bool {
         self.filled.borrow().get((n / 64) as usize).is_some_and(|w| w >> (n % 64) & 1 != 0)

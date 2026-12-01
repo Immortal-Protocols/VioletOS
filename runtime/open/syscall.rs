@@ -86,6 +86,8 @@ static mut TRACE_IO: bool = false;
 static mut TRACE_BUF: alloc::collections::VecDeque<String> = alloc::collections::VecDeque::new();
 const TRACE_KEEP: usize = 30_000;
 fn trace_line(line: String) {
+    // Milliseconds since boot first: where the time goes between calls.
+    let line = alloc::format!("{} {}", super::sys::now_ns() / 1_000_000, line);
     let b = unsafe { &mut *core::ptr::addr_of_mut!(TRACE_BUF) };
     if b.len() >= TRACE_KEEP {
         b.pop_front();
@@ -106,15 +108,27 @@ pub fn trace_dump() -> usize {
     }
     b.len()
 }
-/// "NAME" or "NAME io" (also every descriptor, socket and polling call).
+static mut TRACE_FAULTS: bool = false;
+/// "NAME", "NAME io" (also every descriptor, socket and polling call) or
+/// "NAME faults" (also every page fault: "PID F address access kind µs").
 pub fn set_trace(spec: &str) {
     let mut words = spec.split_whitespace();
     let name = words.next().unwrap_or("");
+    let mode = words.next();
     unsafe {
-        TRACE_IO = words.next() == Some("io");
+        TRACE_IO = mode == Some("io");
+        TRACE_FAULTS = mode == Some("faults");
         (*core::ptr::addr_of_mut!(TRACE_BUF)).clear();
         *core::ptr::addr_of_mut!(TRACE) = String::from(name);
     }
+}
+/// Whether faults of the app started from `path` are traced.
+pub(super) fn tracing_faults(path: &str) -> bool {
+    (unsafe { TRACE_FAULTS }) && traced(path)
+}
+/// A traced page fault: what it was and how long the loop took to serve it.
+pub(super) fn trace_fault(pid: u32, addr: u64, access: super::vma::Access, kind: &str, ns: u64) {
+    trace_line(alloc::format!("{} F {:#x} {:?} {} {}", pid, addr, access, kind, ns / 1000));
 }
 fn traced(path: &str) -> bool {
     let t = unsafe { &*core::ptr::addr_of!(TRACE) };
@@ -242,8 +256,9 @@ impl Runtime {
             if self.apps[i].as_ref().is_some_and(|a| traced(&a.path)) {
                 let pid = self.ident(i, Some(slot)).0;
                 let p = unsafe { &*core::ptr::addr_of!(TRACE_PATH) };
-                // "io": descriptors, sockets, polling and process calls, whatever they answer.
-                let io = unsafe { TRACE_IO } && matches!(number, 3 | 4 | 6 | 11 | 41 | 55 | 63 | 120 | 145 | 146 | 168 | 190 | 221 | 250..=252 | 281..=297 | 336 | 346 | 351 | 356..=358);
+                // "io": descriptors (opens with their paths), sockets, polling,
+                // memory and process calls, whatever they answer.
+                let io = unsafe { TRACE_IO } && matches!(number, 3 | 4 | 5 | 6 | 11 | 41 | 55 | 63 | 91 | 120 | 125 | 145 | 146 | 163 | 168 | 190 | 192 | 197 | 220 | 221 | 250..=252 | 281..=297 | 322 | 327 | 336 | 346 | 351 | 356..=358);
                 match o {
                     Done(r) if io || (-4095..0).contains(&r) && !matches!(-r, 4 | 11 | 110) => {
                         trace_line(alloc::format!("{} {} {:#x} {:#x} = {} {}", pid, number, mrs[0], mrs[1], r, p));
@@ -1858,6 +1873,17 @@ impl Runtime {
                 super::shield::fd_reads(f.flags)
                     && matches!(&f.kind, Kind::File { path } if self.fs.local().is_immutable_code(path))
             });
+        // Anonymous read+execute memory for an app holding `jit` (a JavaScript
+        // JIT's code chunks): a JIT region (vma.rs PROT_JIT), whose pages it
+        // may switch between read+execute and read+write, never both.
+        let jit = flags & MAP_ANONYMOUS != 0
+            && prot & (super::vma::PROT_EXEC | super::vma::PROT_WRITE) == super::vma::PROT_EXEC
+            && self.holds(i, super::policy::Cap::Jit);
+        let prot = if jit { (prot & 7) | super::vma::PROT_JIT } else { prot & 7 };
+        if jit {
+            let app = self.apps[i].as_ref().unwrap();
+            crate::log!("jit: {} (pid {}) maps {} KiB of code memory", app.name, app.pid, len >> 10);
+        }
         let app = self.apps[i].as_mut().unwrap();
         // A hint is taken above the low addresses (above 4 GiB for a 64-bit app,
         // whose regions are all there) and below the mmap area's top.
@@ -1884,7 +1910,7 @@ impl Runtime {
         // The W^X policy (vma.rs): mmap never gives writable+executable memory,
         // and only allows read+exec for verified immutable `/lib` or sealed
         // VBDL1 bundle files (via procmgr ADD_CODE).
-        if !ro_exec_file && app.space.refuses(start, start + len, prot & 7) {
+        if !ro_exec_file && app.space.refuses(start, start + len, prot) {
             return Done(EACCES);
         }
         // No more regions than an app may have (vma.rs MAX_REGIONS).
@@ -1899,7 +1925,7 @@ impl Runtime {
                 return Done(e);
             }
         } else {
-            app.space.add(start, start + len, prot & 7);
+            app.space.add(start, start + len, prot);
         }
         if screen {
             let mapped = if start & 0xffff != 0 || offset as usize % sys::PAGE != 0 { Err(EINVAL) } else { self.map_surface(i, start, len, offset) };

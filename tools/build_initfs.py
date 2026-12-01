@@ -322,10 +322,34 @@ LOADER_SEGMENTS = [
 ]
 
 
+# pthread_getattr_np finds the main thread's stack by probing with mremap
+# one page at a time down to its end: about 3800 system calls (1.3 to 1.6 s
+# on the Moto) for each Ladybird process that asks (AK::StackInfo). Each
+# probe asks whether the page `l` bytes below the top is mapped, and the
+# answer turns from yes to no once, so the edge is found by doubling and
+# then halving: about 2 log2(pages) probes, the same answer.
+STACK_PROBE = (
+    "\t\twhile (mremap(p-l-PAGE_SIZE, PAGE_SIZE, 2*PAGE_SIZE, 0)==MAP_FAILED && errno==ENOMEM)\n"
+    "\t\t\tl += PAGE_SIZE;\n"
+    "\t\ta->_a_stacksize = l;\n",
+    "#define MAPPED(x) (mremap(p-(x)-PAGE_SIZE, PAGE_SIZE, 2*PAGE_SIZE, 0)==MAP_FAILED && errno==ENOMEM)\n"
+    "\t\tsize_t lo = 0, hi = l;\n"
+    "\t\twhile (hi < (uintptr_t)p && MAPPED(hi)) lo = hi, hi *= 2;\n"
+    "\t\twhile (hi - lo > PAGE_SIZE) {\n"
+    "\t\t\tsize_t mid = lo + (hi-lo)/2 & -PAGE_SIZE;\n"
+    "\t\t\tif (MAPPED(mid)) lo = mid; else hi = mid;\n"
+    "\t\t}\n"
+    "\t\ta->_a_stacksize = hi;\n",
+)
+# Changes with what the loader's source carries, so older builds are redone.
+LOADER_MARKER = ".violet-loader-2"
+
+
 def loader_source(source, copy):
     """A copy of the musl source whose ldso/dynlink.c maps in 64 KiB units
-    (LOADER_SEGMENTS); the static sysroot keeps building from `source`."""
-    marker = copy / ".violet-seg-align"
+    (LOADER_SEGMENTS) and whose stack probe is a search (STACK_PROBE); the
+    static sysroot keeps building from `source`."""
+    marker = copy / LOADER_MARKER
     if marker.exists():
         return copy
     if copy.exists():
@@ -342,6 +366,11 @@ def loader_source(source, copy):
         raise SystemExit(f"musl {path}: no place for SEG_ALIGN")
     text = text.replace(anchor, "#define SEG_ALIGN (PAGE_SIZE > 65536 ? PAGE_SIZE : 65536)\n\n" + anchor)
     path.write_text(text)
+    path = copy / "src/thread/pthread_getattr_np.c"
+    text = path.read_text()
+    if text.count(STACK_PROBE[0]) != 1:
+        raise SystemExit(f"musl {path}: the stack probe to patch was not found once")
+    path.write_text(text.replace(STACK_PROBE[0], STACK_PROBE[1]))
     marker.write_text("")
     return copy
 
@@ -357,7 +386,7 @@ def musl_loader(arch="aarch32"):
     t = build_python.TARGETS[arch]
     work = t.work / "musl-shared"
     lib = work / "lib/libc.so"
-    built = work / ".violet-seg-align"
+    built = work / LOADER_MARKER
     if lib.exists() and built.exists():
         return lib
     # A loader built before LOADER_SEGMENTS (or from other sources) is redone whole.

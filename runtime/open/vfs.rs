@@ -261,6 +261,11 @@ mod bridged {
             }
             #[cfg(target_os = "none")]
             if let Some(b) = self.local.bundle_file(path) {
+                // Pages a mapping of the file brought in already (a library
+                // another process loaded): no Storage read, no chunk check.
+                if let Some(d) = super::super::memory::pagein::cached_bundle(b).and_then(|o| o.read_cached(offset, len)) {
+                    return Some(d);
+                }
                 return super::super::appstore::read_bundle_slice(&mut data::AppWindow, b, offset, len);
             }
             self.local.read_at(path, offset, len)

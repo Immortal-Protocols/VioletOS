@@ -177,7 +177,7 @@ impl Server {
         if sys::heap_low() && matches!(m.op, NEW | THREAD | ADD | ADD_CODE | REMOVE | PROTECT | BRK | FORK | SHM_NEW | SHM_SIZE | FILE_NEW) {
             return Err(ENOMEM);
         }
-        if (SHM_NEW..=SHM_FREE).contains(&m.op) || (FILE_NEW..=FILE_MAP).contains(&m.op) {
+        if (SHM_NEW..=SHM_FREE).contains(&m.op) || (FILE_NEW..=FILE_MAP).contains(&m.op) || m.op == FILE_READ {
             return self.shared(j, m.op, m.value, w, window);
         }
         // Requests about an address space need one in the slot.
@@ -397,10 +397,13 @@ impl Server {
         // The trampoline region: once, where the loaded program's layout put it.
         let stubs = s.layout.stubs;
         let trampoline = loaded && start == stubs && end == stubs + REGION_WINDOW && prot == PROT_READ | PROT_EXEC && s.find(stubs).is_none();
-        if !trampoline && s.refuses(start, end, prot & 7) {
+        // vma::PROT_JIT: a JIT region, which the runtime asks for only for
+        // an app holding the `jit` permission (runtime/open/syscall.rs `mmap`).
+        let prot = prot & (7 | vma::PROT_JIT);
+        if !trampoline && s.refuses(start, end, prot) {
             return Err(-13); // EACCES
         }
-        s.add(start, end, prot & 7);
+        s.add(start, end, prot);
         Ok(())
     }
 
@@ -633,7 +636,7 @@ impl Server {
         }
         // memfd requests take memfd objects only, FILE_* sealed file objects only (SHM_FREE either).
         let sealed = self.files.contains(&id);
-        if op != SHM_FREE && sealed != (FILE_NEW..=FILE_MAP).contains(&op) {
+        if op != SHM_FREE && sealed != ((FILE_NEW..=FILE_MAP).contains(&op) || op == FILE_READ) {
             return Err(-13); // EACCES
         }
         if sealed && op != SHM_FREE {
@@ -777,6 +780,19 @@ impl Server {
                     filled += 1;
                 }
                 Ok(Ans { value: filled, ..Ans::default() })
+            }
+            FILE_READ => {
+                if count * sys::PAGE > WINDOW || first.checked_add(count).map_or(true, |e| e > pages.len()) {
+                    return Err(EINVAL);
+                }
+                if pages[first..first + count].iter().any(|&p| p == NO_PAGE) {
+                    return Err(-2); // ENOENT: not all in the cache
+                }
+                for n in 0..count {
+                    let bytes = &mut window[n * sys::PAGE..(n + 1) * sys::PAGE];
+                    unsafe { core::ptr::copy_nonoverlapping(page_va(pages[first + n]) as *const u8, bytes.as_mut_ptr(), sys::PAGE) };
+                }
+                Ok(Ans { value: count as u32, ..Ans::default() })
             }
             FILE_MAP => {
                 // words [first page, count, address of the first, the

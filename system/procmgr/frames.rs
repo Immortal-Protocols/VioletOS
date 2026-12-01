@@ -67,13 +67,19 @@ pub struct Frames {
     /// SEALED_ORPHAN).
     pub shared: u32,
     pub sealed: u32,
+    /// Per page, a bit: a sealed page whose bytes reached the point where
+    /// instruction fetches see them (procmgr.rs `set`, `page_unify`). Its
+    /// bytes never change once filled, and the instruction cache is tagged
+    /// by physical address, so every later mapping as code skips the
+    /// cleaning. Cleared when the page is filled again (`share_as`).
+    code_ready: Vec<u64>,
 }
 
 impl Frames {
     /// A ledger for the apps' pages [lo, hi). The runtime's starts empty
     /// (0, 0): until boot has called `limit`, nothing can be mapped.
     pub const fn new(lo: u32, hi: u32) -> Frames {
-        Frames { held: Vec::new(), lo, hi, refused: 0, shared: 0, sealed: 0 }
+        Frames { held: Vec::new(), lo, hi, refused: 0, shared: 0, sealed: 0, code_ready: Vec::new() }
     }
     /// The apps' pages are [lo, hi): the pool less the heap below and the
     /// system image above.
@@ -83,6 +89,7 @@ impl Frames {
     pub fn limit(&mut self, lo: u32, hi: u32) {
         (self.lo, self.hi) = (lo, hi);
         self.held.reserve_exact((hi as usize).saturating_sub(self.held.len()));
+        self.code_ready.resize((hi as usize).div_ceil(64), 0);
     }
     /// The space that holds page `index` (0: none).
     pub fn owner(&self, index: u32) -> u32 {
@@ -142,9 +149,26 @@ impl Frames {
             return Err(Refused::Held);
         }
         self.held[i] = (if sealed { SEALED } else { SHARED }) << COUNT_BITS;
+        if let Some(w) = self.code_ready.get_mut(i / 64) {
+            *w &= !(1 << (i % 64));
+        }
         self.shared += 1;
         self.sealed += sealed as u32;
         Ok(())
+    }
+    /// Whether sealed page `index` was made ready for instruction fetches
+    /// since it was filled (`code_ready`).
+    pub fn code_ready(&self, index: u32) -> bool {
+        self.is_sealed(index) && self.code_ready.get(index as usize / 64).is_some_and(|w| w >> (index % 64) & 1 != 0)
+    }
+    /// Sealed page `index` is ready for instruction fetches (nothing for
+    /// any other page, or past the ledger's length).
+    pub fn mark_code_ready(&mut self, index: u32) {
+        if self.is_sealed(index) {
+            if let Some(w) = self.code_ready.get_mut(index as usize / 64) {
+                *w |= 1 << (index % 64);
+            }
+        }
     }
     /// Whether page `index` is a sealed file object's (live or orphaned).
     pub fn is_sealed(&self, index: u32) -> bool {

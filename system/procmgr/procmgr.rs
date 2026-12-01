@@ -191,8 +191,13 @@ fn set(pd: u32, p: u64, page: &mut Page, hw: u8) {
         let (w, x) = (hw == HW_RW, hw == HW_RX);
         if sys::page_map(page.cap, pd, va, w, x).is_ok() {
             page.hw = hw;
-            if x {
+            // Instruction fetches see the page's bytes: once for a sealed
+            // page (frames.rs `code_ready`), on every mapping otherwise.
+            if x && !(page.sealed && ledger().code_ready(page.pool)) {
                 sys::page_unify(page.cap);
+                if page.sealed {
+                    ledger().mark_code_ready(page.pool);
+                }
             }
             return;
         }
@@ -762,6 +767,8 @@ impl Space {
     }
     /// mprotect: only addresses that are already valid change protection.
     pub fn protect(&mut self, start: Va, end: Va, prot: u32) -> Result<(), i32> {
+        // A JIT region stays one, whatever its protection (vma.rs PROT_JIT).
+        let prot = if vma::jit_only(&self.vmas, start, end) { prot | vma::PROT_JIT } else { prot };
         let mut pieces = Vec::new();
         for v in self.vmas.iter() {
             if v.end > start && v.start < end {

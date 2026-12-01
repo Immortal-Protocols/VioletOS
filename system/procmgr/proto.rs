@@ -158,6 +158,11 @@ pub const FILE_FILL: u32 = 37;
 /// yet, then the fault at page words[3] (its address | its access: 0 read,
 /// 1 write, 2 execute) served from them: `value` 1 if it is.
 pub const FILE_MAP: u32 = 38;
+/// Pages [words[0], words[0] + words[1]) of file object `value` into the
+/// window (whole pages, at most the window), all of them filled already:
+/// a read(2) of a sealed file served from the page cache. ENOENT if one is
+/// not filled (the runtime reads the file then).
+pub const FILE_READ: u32 = 41;
 /// madvise(MADV_DONTNEED, MADV_FREE): slot `key`'s own pages in [words[0],
 /// words[1]) back to the pool, the regions kept; a later touch gets zeros
 /// (or, file-backed, the file's bytes again). Shared memory and the screen

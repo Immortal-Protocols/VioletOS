@@ -1143,13 +1143,24 @@ impl Runtime {
                 // Read, write or instruction fetch: the region must allow it (vma.rs).
                 let access = vma::access(r.mrs[2], r.mrs[3]);
                 let waiter = memory::pagein::Waiter { app: index, pid: self.apps[index].as_ref().unwrap().pid, slot };
+                // Developer trace ("@sys trace NAME faults").
+                let traced = self.apps[index].as_ref().is_some_and(|a| syscall::tracing_faults(&a.path));
+                let (t0, file) = if traced { (sys::now_ns(), self.apps[index].as_ref().unwrap().space.file_at(addr).is_some()) } else { (0, false) };
                 let mut resolved = match self.apps[index].as_mut().unwrap().space.fault_or_wait(addr, access, Some(waiter)) {
                     Some(done) => done,
                     // A sealed bundle's page on its way from Storage: this
                     // thread waits for it (Wait::Page), the loop serves on.
-                    None if self.park_fault(index, slot) => return,
+                    None if self.park_fault(index, slot) => {
+                        if traced {
+                            syscall::trace_fault(waiter.pid, addr as u64, access, "wait", sys::now_ns() - t0);
+                        }
+                        return;
+                    }
                     None => self.apps[index].as_mut().unwrap().space.fault(&mut self.k, &mut self.pool, addr, access),
                 };
+                if traced {
+                    syscall::trace_fault(waiter.pid, addr as u64, access, if file { "file" } else { "anon" }, sys::now_ns() - t0);
+                }
                 // Out of pages: the page cache kept for apps that ran
                 // (memory.rs pagein.rs) goes first; then close an app that
                 // matters less and try again. The app in front, Home or the
@@ -2556,7 +2567,7 @@ pub fn run() -> ! {
     match n {
         1 => log!("scheduling: {}, 1 core", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
         2 => log!("scheduling: {}, 2 cores online (the app in front on core 1, others share both)", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
-        _ => log!("scheduling: {}, {} cores online (this process and the services on core 0, the app in front on core 1 and its other processes on 2-3, others on 2-{})", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n, n - 1),
+        _ => log!("scheduling: {}, {} cores online (this process and the services on core 0, the app in front and its other processes on core 1, others on 2-{})", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n, n - 1),
     }
     // On the heap for good, so a restart after a fault finds it (contain.rs).
     let rt = alloc::boxed::Box::leak(alloc::boxed::Box::new(rt));

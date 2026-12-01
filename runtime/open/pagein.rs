@@ -187,6 +187,12 @@ fn idle(o: &Rc<FileObj>) -> bool {
 /// The page cache of the file `key` names: the object kept for it, or a
 /// new one of `len` bytes from `source` (None: the process manager has no
 /// room for one even with idle objects let go).
+/// The page cache's object for bundle file `b`, if there is one (nothing
+/// made): a read(2) of the file is served from its filled pages.
+pub fn cached_bundle(b: &super::super::fs::BundleBacking) -> Option<Rc<FileObj>> {
+    pager().cache.iter().find(|o| matches!(o.source, Source::Bundle(c) if c.first_sector == b.first_sector && c.offset == b.offset && c.len == b.len)).cloned()
+}
+
 pub fn object(key: String, len: u64, source: Source) -> Option<Rc<FileObj>> {
     let p = pager();
     if let Some(i) = p.cache.iter().position(|o| o.key == key) {
