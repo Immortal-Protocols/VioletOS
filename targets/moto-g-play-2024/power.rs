@@ -220,6 +220,8 @@ impl Board for Hardware {
             base.add(5).write_volatile(words[0]);
             base.add(6).write_volatile(words[1]);
             base.add(7).write_volatile(self.charger.raw_id());
+            base.add(13).write_volatile(self.charger.raw_typec_id());
+            base.add(14).write_volatile(self.charger.typec_ma());
         }
         words
     }

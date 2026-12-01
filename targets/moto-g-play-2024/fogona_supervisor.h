@@ -391,6 +391,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "se1_ios      ", fg_power_sample[10]);
     p = fg_append_kv(dst, p, cap, "se1_gpio     ", fg_power_sample[11]);
     p = fg_append_kv(dst, p, cap, "se1_irq      ", fg_power_sample[12]);
+    p = fg_append_kv(dst, p, cap, "typec_id     ", fg_power_sample[13]);
+    p = fg_append_kv(dst, p, cap, "typec_ma     ", fg_power_sample[14]);
     p = fg_append_kv(dst, p, cap, "usb_host_cfg ", fg_power_sample[16]);
   }
   p = fg_append_kv(dst, p, cap, "reboot_error ", fg_reset_error);

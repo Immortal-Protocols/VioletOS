@@ -184,24 +184,36 @@ pub const BQ_REG_VINDPM: u8 = 0x0d;
 pub const BQ_REG_VBUS: u8 = 0x11;
 pub const BQ_REG_ID: u8 = 0x14;
 
-/// Conservative charging limits matching Motorola's fogona DT (`overlay-00.dts`,
-/// `max_voltage_uv = 4.45 V`, `charge-voltage = 4.5 V`, kept at safe 4.352 V / 4.208 V).
+/// Charging limits matching Motorola's fogona DT (`overlay-00.dts`,
+/// `max_voltage_uv = 4.45 V`, `charge-current = 3.0 A`, `term-current = 243 mA`).
 pub const PRECHARGE_MA: u32 = 240;
-pub const TERMINATION_MA: u32 = 120;
-pub const VINDPM_MV: u32 = 4600;
+pub const TERMINATION_MA: u32 = 180;
+pub const VINDPM_MV: u32 = 4500;
 /// SGM/BQ25601 OVP code 1 = 6.5 V.
 pub const OVP_6V5: u8 = 1;
-/// Normal charge voltage: 4.352 V (SGM code 15; BQ2589x code 32 = 3840 + 32*16).
-pub const VREG_MV: u32 = 4352;
-pub const SGM_VREG_CODE: u8 = 15;
-pub const BQ_VREG_CODE: u8 = 32;
+/// Normal charge voltage for the 4.45 V cell:
+/// - BQ2589x / SC89890H: code 38 = 3840 + 38*16 = 4448 mV (never exceeds 4.45 V)
+/// - SGM4154x / BQ25601: code 18 = 3856 + 18*32 = 4432 mV (never exceeds 4.45 V)
+pub const VREG_BQ_MV: u32 = 4448;
+pub const BQ_VREG_CODE: u8 = 38;
+pub const VREG_SGM_MV: u32 = 4432;
+pub const SGM_VREG_CODE: u8 = 18;
 /// Warm-zone (45..50 °C) charge voltage: 4.208 V (SGM code 11; BQ2589x code 23 = 3840 + 23*16).
 pub const VREG_WARM_MV: u32 = 4208;
 pub const SGM_VREG_WARM_CODE: u8 = 11;
 pub const BQ_VREG_WARM_CODE: u8 = 23;
 /// Input current limits.
 pub const USB_MA: u32 = 500;
+pub const CDP_MA: u32 = 1500;
 pub const ADAPTER_MA: u32 = 2000;
+pub const MAX_INPUT_MA: u32 = 3000;
+/// Type-C CC controllers on fogona SE1 (read-only status registers only; never touch clear-on-read INT regs).
+pub const AW35616_ADDR: u8 = 0x60;
+pub const AW35616_REG_DEV_ID: u8 = 0x01;
+pub const AW35616_REG_STATUS: u8 = 0x04;
+pub const SGM7220_ADDR: u8 = 0x47;
+pub const SGM7220_REG_MOD: u8 = 0x08;
+pub const SGM7220_REG_REV: u8 = 0xa0;
 /// Wait before classifying an unenumerated VBUS source as a wall adapter.
 pub const ENUMERATE_MS: u64 = 10_000;
 /// Hardware watchdog timeout code (1 = 40 s on both SGM4154x and BQ2589x).
@@ -210,7 +222,7 @@ pub const WATCHDOG_40S: u8 = 1;
 pub const PROBE_RETRY_MS: u64 = 10_000;
 
 /// Battery temperature charge zones with 3 °C inward hysteresis:
-/// `< 0 °C`: off; `0..15 °C`: 800 mA; `15..45 °C`: 2000 mA; `45..50 °C`: 1000 mA @ 4.208 V; `>= 50 °C`: off.
+/// `< 0 °C`: off; `0..15 °C`: 900 mA; `15..45 °C`: 3000 mA (0.6C); `45..50 °C`: 1200 mA @ 4.208 V; `>= 50 °C`: off.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum TempZone {
     Cold = 0,
@@ -251,11 +263,19 @@ impl TempZone {
     pub fn limits(self) -> Option<(u32, bool)> {
         match self {
             TempZone::Cold | TempZone::Hot => None,
-            TempZone::Cool => Some((800, false)),
-            TempZone::Normal => Some((2000, false)),
-            TempZone::Warm => Some((1000, true)),
+            TempZone::Cool => Some((900, false)),
+            TempZone::Normal => Some((3000, false)),
+            TempZone::Warm => Some((1200, true)),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TypecChip {
+    Unknown,
+    Absent,
+    Aw35616,
+    Sgm7220,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -371,6 +391,9 @@ pub struct Charger {
     chip: Option<(Chip, u8)>,
     probed_at: Option<u64>,
     raw_id: u32,
+    typec: TypecChip,
+    raw_typec_id: u32,
+    typec_ma: u32,
     plugged_since: Option<u64>,
     host: bool,
     zone: Option<TempZone>,
@@ -383,6 +406,9 @@ impl Charger {
             chip: None,
             probed_at: None,
             raw_id: 0,
+            typec: TypecChip::Unknown,
+            raw_typec_id: 0,
+            typec_ma: 0,
             plugged_since: None,
             host: false,
             zone: None,
@@ -411,8 +437,56 @@ impl Charger {
         self.raw_id
     }
 
+    /// Raw `(addr << 8) | id_reg` of the detected Type-C CC controller, or 0 if absent.
+    pub fn raw_typec_id(&self) -> u32 {
+        self.raw_typec_id
+    }
+
+    /// Last Type-C CC advertised sink current in mA (500 / 1500 / 3000), or 0 if unavailable.
+    pub fn typec_ma(&self) -> u32 {
+        self.typec_ma
+    }
+
     pub fn last(&self) -> Report {
         self.last
+    }
+
+    /// Read Type-C CC `Rp` advertised sink current from AW35616 @ 0x60 or SGM7220 @ 0x47.
+    /// Reads only pure status registers (never touches clear-on-read INT registers).
+    fn read_typec_ma(&mut self, bus: &mut impl Bus) -> u32 {
+        if self.typec == TypecChip::Unknown {
+            if let Some(id) = bus.read(AW35616_ADDR, AW35616_REG_DEV_ID).filter(|&v| (v & 0x07) == 0x06) {
+                self.typec = TypecChip::Aw35616;
+                self.raw_typec_id = (u32::from(AW35616_ADDR) << 8) | u32::from(id);
+            } else if let Some(rev) = bus.read(SGM7220_ADDR, SGM7220_REG_REV) {
+                self.typec = TypecChip::Sgm7220;
+                self.raw_typec_id = (u32::from(SGM7220_ADDR) << 8) | u32::from(rev);
+            } else {
+                self.typec = TypecChip::Absent;
+            }
+        }
+        let ma = match self.typec {
+            TypecChip::Aw35616 => match bus.read(AW35616_ADDR, AW35616_REG_STATUS) {
+                Some(st) if (st >> 2) & 0x07 == 1 => match (st >> 5) & 0x03 {
+                    3 => MAX_INPUT_MA,
+                    2 => CDP_MA,
+                    1 => USB_MA,
+                    _ => 0,
+                },
+                _ => 0,
+            },
+            TypecChip::Sgm7220 => match bus.read(SGM7220_ADDR, SGM7220_REG_MOD) {
+                Some(m) => match (m >> 4) & 0x03 {
+                    3 => MAX_INPUT_MA,
+                    1 => CDP_MA,
+                    _ => USB_MA,
+                },
+                None => 0,
+            },
+            TypecChip::Unknown | TypecChip::Absent => 0,
+        };
+        self.typec_ma = ma;
+        ma
     }
 
     fn probe(&mut self, bus: &mut impl Bus, candidates: &[Candidate], now: u64) -> Option<(Chip, u8)> {
@@ -495,6 +569,7 @@ impl Charger {
         if !plugged {
             self.plugged_since = None;
             self.host = false;
+            self.typec_ma = 0;
         } else if self.plugged_since.is_none() {
             self.plugged_since = Some(now);
         }
@@ -504,14 +579,41 @@ impl Charger {
             Some(t) if now.saturating_sub(t) < ENUMERATE_MS => Source::Pending,
             Some(_) => Source::Adapter,
         };
-        r.input_ma = if r.source == Source::Adapter { ADAPTER_MA } else { USB_MA };
+        let typec_ma = if plugged { self.read_typec_ma(bus) } else { 0 };
+        let bc12_ma = if !plugged {
+            0
+        } else {
+            let vbus_stat = (status >> 5) & 0x07;
+            match chip.family() {
+                // BQ2589x / SC89890H REG0B[7:5]: 2=CDP (1.5A), 3=DCP (2A), 4=HVDCP (2A).
+                Family::Bq2589x => match vbus_stat {
+                    2 => CDP_MA,
+                    3 | 4 => ADAPTER_MA,
+                    _ => 0,
+                },
+                // SGM4154x / BQ25601 REG08[7:5]: 2=CDP (1.5A), 3=Adapter/DCP (2A).
+                Family::Sgm25601 => match vbus_stat {
+                    2 => CDP_MA,
+                    3 => ADAPTER_MA,
+                    _ => 0,
+                },
+            }
+        };
+        let fallback_ma = if r.source == Source::Adapter { ADAPTER_MA } else { USB_MA };
+        r.input_ma = typec_ma.max(bc12_ma).max(fallback_ma).min(MAX_INPUT_MA);
 
         self.zone = battery_mc.map(|mc| TempZone::next(self.zone, mc));
         let limits = self.zone.and_then(TempZone::limits);
         let (ichg_ma, warm_v) = limits.unwrap_or((0, false));
         let (ichg_code, charge_ma) = chip.ichg(ichg_ma);
         r.charge_ma = if limits.is_some() { charge_ma } else { 0 };
-        r.vreg_mv = if warm_v { VREG_WARM_MV } else { VREG_MV };
+        r.vreg_mv = if warm_v {
+            VREG_WARM_MV
+        } else if chip.family() == Family::Bq2589x {
+            VREG_BQ_MV
+        } else {
+            VREG_SGM_MV
+        };
 
         let mut ok = true;
         for (reg, mask, value) in wanted(chip, limits.is_some(), r.input_ma, ichg_code, warm_v) {
@@ -583,27 +685,28 @@ mod tests {
     struct FakeBus {
         addr: u8,
         regs: [u8; 32],
+        typec: Option<(u8, u8, u8, u8)>, // (addr, id_reg, id_val, status_val)
         wdt_kicks: u32,
         fail_writes: bool,
     }
 
     impl FakeBus {
         fn sgm41542() -> Self {
-            let mut b = Self { addr: 0x3b, regs: [0; 32], wdt_kicks: 0, fail_writes: false };
+            let mut b = Self { addr: 0x3b, regs: [0; 32], typec: None, wdt_kicks: 0, fail_writes: false };
             b.regs[SGM_REG_ID as usize] = 0x68; // PN = 0xD (SGM41542)
             b.regs[SGM_REG_STATUS as usize] = 0x14; // PG=1, CHRG_STAT=2 (fast charge)
             b.regs[SGM_REG_STATUS2 as usize] = 0x80; // VBUS_GD=1
             b
         }
         fn bq25890() -> Self {
-            let mut b = Self { addr: 0x6a, regs: [0; 32], wdt_kicks: 0, fail_writes: false };
+            let mut b = Self { addr: 0x6a, regs: [0; 32], typec: None, wdt_kicks: 0, fail_writes: false };
             b.regs[BQ_REG_ID as usize] = (3 << 3) | 1; // PN = 3 (BQ25890)
             b.regs[BQ_REG_STATUS as usize] = 0x14; // PG=1, CHRG_STAT=2 (fast charge)
             b.regs[BQ_REG_VBUS as usize] = 0x80; // VBUS_GD=1
             b
         }
         fn sc89890h() -> Self {
-            let mut b = Self { addr: 0x6a, regs: [0; 32], wdt_kicks: 0, fail_writes: false };
+            let mut b = Self { addr: 0x6a, regs: [0; 32], typec: None, wdt_kicks: 0, fail_writes: false };
             b.regs[BQ_REG_ID as usize] = 4 << 3; // PN = 4 (SC89890H)
             b.regs[BQ_REG_STATUS as usize] = 0x14;
             b.regs[BQ_REG_VBUS as usize] = 0x80;
@@ -613,6 +716,19 @@ mod tests {
 
     impl Bus for FakeBus {
         fn read(&mut self, addr: u8, reg: u8) -> Option<u8> {
+            if let Some((ta, id_reg, id_val, st_val)) = self.typec {
+                if addr == ta {
+                    if reg == id_reg {
+                        return Some(id_val);
+                    }
+                    if (ta == AW35616_ADDR && reg == AW35616_REG_STATUS)
+                        || (ta == SGM7220_ADDR && reg == SGM7220_REG_MOD)
+                    {
+                        return Some(st_val);
+                    }
+                    return None;
+                }
+            }
             (addr == self.addr && (reg as usize) < self.regs.len()).then(|| self.regs[reg as usize])
         }
         fn write(&mut self, addr: u8, reg: u8, value: u8) -> Option<()> {
@@ -640,8 +756,8 @@ mod tests {
         assert_eq!(r0.state, STATE_CHARGING);
         assert_eq!(r0.source, Source::Pending);
         assert_eq!(r0.input_ma, 500);
-        assert_eq!(r0.charge_ma, 1980);
-        assert_eq!(r0.vreg_mv, 4352);
+        assert_eq!(r0.charge_ma, 3000);
+        assert_eq!(r0.vreg_mv, 4432);
         assert_eq!(bus.regs[SGM_REG_INPUT as usize] & 0x1f, 4); // 500 mA
         assert_eq!(bus.regs[SGM_REG_CONTROL as usize] & 0x10, 0x10);
         assert_eq!(bus.wdt_kicks, 1);
@@ -663,8 +779,8 @@ mod tests {
     #[test]
     fn probes_bq25890_and_sc89890h_at_0x6a() {
         for (mut bus, expected_chip, expected_ichg) in [
-            (FakeBus::bq25890(), Chip::Bq25890, 1984u32),
-            (FakeBus::sc89890h(), Chip::Sc89890h, 1980u32),
+            (FakeBus::bq25890(), Chip::Bq25890, 2944u32),
+            (FakeBus::sc89890h(), Chip::Sc89890h, 3000u32),
         ] {
             let mut c = Charger::new();
             c.usb_host(true);
@@ -675,13 +791,49 @@ mod tests {
             assert_eq!(r.source, Source::Usb);
             assert_eq!(r.input_ma, 500);
             assert_eq!(r.charge_ma, expected_ichg);
-            assert_eq!(r.vreg_mv, 4352);
+            assert_eq!(r.vreg_mv, 4448);
             assert_eq!(bus.regs[BQ_REG_INPUT as usize], 8); // EN_HIZ=0, EN_ILIM=0, 500 mA
             assert_eq!(bus.regs[BQ_REG_CONTROL as usize] & 0x10, 0x10);
-            assert_eq!(bus.regs[BQ_REG_VREG as usize] >> 2, 32); // 4352 mV
-            assert_eq!(bus.regs[BQ_REG_VINDPM as usize], 0x94); // FORCE_VINDPM + 4.6V
+            assert_eq!(bus.regs[BQ_REG_VREG as usize] >> 2, 38); // 4448 mV
+            assert_eq!(bus.regs[BQ_REG_VINDPM as usize], 0x93); // FORCE_VINDPM + 4.5V
             assert_eq!(bus.wdt_kicks, 1);
         }
+    }
+
+    #[test]
+    fn typec_cc_rp_and_bc12_scale_input_current() {
+        // AW35616 Sink with Rp=1.5A (plug_st=1 << 2, snk_cur_md=2 << 5 -> 0x44) on USB host.
+        let mut bus = FakeBus::sc89890h();
+        bus.typec = Some((AW35616_ADDR, AW35616_REG_DEV_ID, 0x06, 0x80 | (2 << 5) | (1 << 2) | 1));
+        let mut c = Charger::new();
+        c.usb_host(true);
+        let r = c.tick(&mut bus, &FOGONA_CANDIDATES, Some(28_000), 1_000);
+        assert_eq!(r.input_ma, 1500);
+        assert_eq!(c.typec_ma(), 1500);
+        assert_eq!(bus.regs[BQ_REG_INPUT as usize], 28); // 100 + 28*50 = 1500 mA
+
+        // AW35616 Sink with Rp=3.0A (snk_cur_md=3 << 5) -> full 3000 mA (15 W)!
+        bus.typec = Some((AW35616_ADDR, AW35616_REG_DEV_ID, 0x06, 0x80 | (3 << 5) | (1 << 2) | 1));
+        let r = c.tick(&mut bus, &FOGONA_CANDIDATES, Some(28_000), 2_000);
+        assert_eq!(r.input_ma, 3000);
+        assert_eq!(bus.regs[BQ_REG_INPUT as usize], 58); // 100 + 58*50 = 3000 mA
+
+        // SGM7220 with Rp=3.0A (REG_MOD bits 5:4 = 3) -> full 3000 mA!
+        let mut bus2 = FakeBus::sc89890h();
+        bus2.typec = Some((SGM7220_ADDR, SGM7220_REG_REV, 0x01, 3 << 4));
+        let mut c2 = Charger::new();
+        c2.usb_host(true);
+        let r2 = c2.tick(&mut bus2, &FOGONA_CANDIDATES, Some(28_000), 1_000);
+        assert_eq!(r2.input_ma, 3000);
+        assert_eq!(c2.typec_ma(), 3000);
+
+        // Legacy USB-A cable (no Type-C Rp > 500) on BC1.2 CDP (VBUS_STAT=2) -> 1500 mA.
+        let mut bus3 = FakeBus::sc89890h();
+        bus3.regs[BQ_REG_STATUS as usize] = (2 << 5) | 0x14;
+        let mut c3 = Charger::new();
+        c3.usb_host(true);
+        let r3 = c3.tick(&mut bus3, &FOGONA_CANDIDATES, Some(28_000), 1_000);
+        assert_eq!(r3.input_ma, 1500);
     }
 
     #[test]
@@ -694,11 +846,11 @@ mod tests {
         assert_eq!(r.state, STATE_NO_TEMPERATURE);
         assert_eq!(bus.regs[SGM_REG_CONTROL as usize] & 0x10, 0);
 
-        // Warm zone (46 C): 4.208 V, ~960 mA.
+        // Warm zone (46 C): 4.208 V, 1200 mA.
         let r = c.tick(&mut bus, &FOGONA_CANDIDATES, Some(46_000), 2_000);
         assert_eq!(r.state, STATE_CHARGING);
         assert_eq!(r.vreg_mv, 4208);
-        assert_eq!(r.charge_ma, 960);
+        assert_eq!(r.charge_ma, 1200);
 
         // Hot zone (51 C): charging off.
         let r = c.tick(&mut bus, &FOGONA_CANDIDATES, Some(51_000), 3_000);
@@ -730,7 +882,7 @@ mod tests {
         let words = r.words();
         assert_eq!(words[0] & 0xf, STATE_FULL);
         assert_eq!((words[0] >> 8) & 0xf, Chip::Bq25890 as u32);
-        assert_eq!(words[1] & 0xffff, 4352);
+        assert_eq!(words[1] & 0xffff, 4448);
 
         // Unplug clears PG and VBUS_GD.
         bus.regs[BQ_REG_STATUS as usize] = 0;
