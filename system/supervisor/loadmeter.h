@@ -2,9 +2,10 @@
 //
 // Power's frequency governor needs to know how busy the CPU is, and seL4 (no
 // benchmark build) keeps no idle time. A thread on core 0 measures it there
-// (the services and the Open Runtime) and, with more than one core, a second
-// on core 1 (the app in front, runtime/open/cores.rs); Power follows the
-// busier. Each thread:
+// (the services and the Open Runtime), with more than one core a second on
+// core 1 (the app in front, runtime/open/cores.rs), and with four or more
+// one each on cores 2 and 3 (Storage and Radio, service_core.h, with the
+// background apps placed there); Power follows the busiest. Each thread:
 // it runs below every other thread (priority 1), so it gets the CPU only
 // when nothing else wants it. Ten times a second the supervisor's health
 // check kicks it; it then spins for LM_WINDOW_US reading the counter, and any
@@ -39,8 +40,12 @@ struct load_meter_page {
   volatile unsigned runs; // windows measured
   volatile unsigned long long window, busy; // counter ticks, cumulative
 };
-// Core 0's meter, and core 1's with more than one core.
-#if defined(CONFIG_ENABLE_SMP_SUPPORT) && CONFIG_MAX_NUM_NODES > 1 && !defined(CONFIG_KERNEL_MCS)
+// Core 0's meter, core 1's with more than one core, and cores 2 and 3's
+// with four or more (a kernel that starts fewer than it was built for
+// refuses the affinity, and that meter is not made).
+#if defined(CONFIG_ENABLE_SMP_SUPPORT) && CONFIG_MAX_NUM_NODES >= SERVICE_CORES_NEEDED && !defined(CONFIG_KERNEL_MCS)
+#define LM_METERS 4
+#elif defined(CONFIG_ENABLE_SMP_SUPPORT) && CONFIG_MAX_NUM_NODES > 1 && !defined(CONFIG_KERNEL_MCS)
 #define LM_METERS 2
 #else
 #define LM_METERS 1
@@ -73,6 +78,10 @@ static void lm_run(unsigned core) {
 static void lm_main0(void) { lm_run(0); }
 #if LM_METERS > 1
 static void lm_main1(void) { lm_run(1); }
+#endif
+#if LM_METERS > 2
+static void lm_main2(void) { lm_run(2); }
+static void lm_main3(void) { lm_run(3); }
 #endif
 
 // A capability for a new object from the shared untyped, or 0.
@@ -114,6 +123,12 @@ static void loadmeter_start(void) {
   lm_start_one(0, lm_main0);
 #if LM_METERS > 1
   lm_start_one(1, lm_main1);
+#endif
+#if LM_METERS > 2
+  if (boot->numNodes >= SERVICE_CORES_NEEDED) {
+    lm_start_one(2, lm_main2);
+    lm_start_one(3, lm_main3);
+  }
 #endif
 }
 // From the health check: at most every LM_KICK_MS (without the timekeeper

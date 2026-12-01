@@ -3,8 +3,9 @@
 //! parts of at most BUDGET_MS, and only after a request has been answered.
 //!
 //! The service serves the Open Runtime at 150 (supervisor.c
-//! OPEN_EVENT_PRIORITY) on core 0, the core Storage, Radio, USB
-//! Diagnostics, Runtime and the supervisor itself share at 100. A yield
+//! OPEN_EVENT_PRIORITY) on core 0, the core USB Diagnostics, Runtime and
+//! the supervisor itself share at 100 (and Storage and Radio, with fewer
+//! than four cores: system/supervisor/service_core.h). A yield
 //! there gives the core only to another thread of the same priority: a
 //! gather of up to entropy.rs MAX_SAMPLES yields at 150 keeps every one of
 //! them off the core for as long as it runs, and gathers no jitter from
