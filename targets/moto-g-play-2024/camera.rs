@@ -412,8 +412,8 @@ fn vcm_init() {
     let _ = cci_write_a8d8(VCM_SID, 0x02, 0x00); // active
     delay_ms(1);
     let ok = cci_write_a8d8(VCM_SID, 0x02, 0x02) // ringing control ON
-        && cci_write_a8d8(VCM_SID, 0x06, 0x40) // SAC3 mode
-        && cci_write_a8d8(VCM_SID, 0x07, 0x05) // resonance prescaler
+        && cci_write_a8d8(VCM_SID, 0x06, 0x62) // Motorola GT9764BA SAC mode
+        && cci_write_a8d8(VCM_SID, 0x07, 0x01) // Motorola GT9764BA prescaler
         && vcm_set_dac(220);
     unsafe {
         VCM_OK = ok;
@@ -426,6 +426,7 @@ fn vcm_init() {
         AF_LOCKED_SCORE = 0;
         AF_DRIFT_COUNT = 0;
     }
+    crate::process::shared::set(23, ((ok as u32) << 31) | 220);
 }
 
 /// Map AE_EV (0..=1000) to S5KJNS shutter (0x0202) and analog gain (0x0204, up to 32x).
@@ -716,7 +717,7 @@ pub fn start(level: u32) -> Result<Format, u32> {
             break;
         }
     }
-    crate::process::shared::set(23, (locked << 16) | (cci_read16(SENSOR_SID, 0x0004).unwrap_or(0) as u32));
+    crate::process::shared::set(22, (locked << 16) | (cci_read16(SENSOR_SID, 0x0004).unwrap_or(0) as u32));
 
     Ok(Format {
         width: OUT_W,
@@ -767,7 +768,6 @@ pub fn frame_done() -> bool {
     crate::process::shared::set(20, rd(TFE0 + 0x0020));
     crate::process::shared::set(21, rd(TFE0 + 0x0160));
     crate::process::shared::set(22, rd(TFE0 + 0x2368));
-    crate::process::shared::set(23, rd(DMA_VA));
     if st & (1 << 9) == 0 {
         return false;
     }

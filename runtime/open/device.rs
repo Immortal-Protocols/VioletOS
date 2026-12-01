@@ -245,8 +245,8 @@ pub mod camera {
         let sig = (state << 24) ^ error;
         if LAST.swap(sig, core::sync::atomic::Ordering::Relaxed) != sig {
             super::super::Log::line(format_args!(
-                "camera: state={} err=0x{:x} sensor=0x{:x} frames={}",
-                state, error, get(17), frames
+                "camera: state={} err=0x{:x} sensor=0x{:x} frames={} aux=0x{:x}",
+                state, error, get(17), frames, get(23)
             ));
         }
         (h, frame)
