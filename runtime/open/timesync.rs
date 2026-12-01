@@ -36,6 +36,12 @@ pub fn wall_ns(mono_ns: u64) -> u64 {
     state().client.wall.now_ns(mono_ns)
 }
 
+/// The wall clock's base: CLOCK_REALTIME is this plus CLOCK_MONOTONIC
+/// (saturating). AArch64 apps' vDSO adds it itself (abi64.rs `clock_data`).
+pub fn base_ns() -> u64 {
+    wall_ns(0)
+}
+
 /// A round's socket and the random generator, as sntp.rs asks for them.
 struct Link<'a> {
     net: &'a mut Net,

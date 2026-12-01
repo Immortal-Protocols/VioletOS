@@ -112,7 +112,8 @@ build() {
 }
 build -o "$out/integration" &
 small=$!
-build --cfg page64 -o "$out/integration-page64" &
+# The 64 KiB build also turns on the serve loop's meter (runtime/open/meter.rs), so both forms build and its report is tested.
+build --cfg page64 --cfg loop_meter -o "$out/integration-page64" &
 large=$!
 status=0
 wait "$small" || status=1

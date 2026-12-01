@@ -12,7 +12,7 @@ from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "image/packages"))
-from package_format import floors, inspect, pack, unpack, version
+from package_format import HANDSET_LIMIT, catalog_limit, floors, inspect, pack, package_arch, unpack, version
 from sign import load_keys
 
 COMPONENTS = json.loads((ROOT / "image/catalog/components.json").read_text())
@@ -89,8 +89,10 @@ def stage(directory, factory, action, argument):
             state = {"current": state["previous"], "previous": None}
         else:
             installed = (current or factory).read_bytes()
-            packages = unpack(installed)
-            shipped = unpack(factory.read_bytes()) if current else dict(packages)
+            # Read with the largest window any emulator image has; written
+            # within the one its architecture boots (catalog_limit).
+            packages = unpack(installed, HANDSET_LIMIT)
+            shipped = unpack(factory.read_bytes(), HANDSET_LIMIT) if current else dict(packages)
             # The highest version seen of each component, kept in the catalog
             # itself so that removing a component does not forget it.
             kept = floors(installed)
@@ -125,7 +127,7 @@ def stage(directory, factory, action, argument):
             for identity, blob in packages.items():
                 kept[identity] = max(kept.get(identity, 0), version(blob))
             above = {i: v for i, v in kept.items() if i not in shipped or v > version(shipped[i])}
-            data = pack(packages.values(), above)
+            data = pack(packages.values(), above, limit=catalog_limit("qemu", package_arch(next(iter(packages.values())))))
             digest = hashlib.sha256(data).hexdigest()
             if digest == state["current"]:
                 return
@@ -146,7 +148,7 @@ def main():
     args = p.parse_args()
     if args.action == "list":
         current, _ = launch_catalogs(args.state_dir)
-        blobs = unpack((current or args.factory).read_bytes())
+        blobs = unpack((current or args.factory).read_bytes(), HANDSET_LIMIT)
         for component in COMPONENTS:
             if component["id"] in blobs:
                 print(

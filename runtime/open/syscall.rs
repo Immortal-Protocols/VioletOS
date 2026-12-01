@@ -139,7 +139,7 @@ impl Runtime {
         saved[..8].copy_from_slice(&mrs[..8]);
         saved[8] = mrs[MR_FAULT_IP].wrapping_add(4);
         let number = mrs[7];
-        self.stats.count(number);
+        self.meter.current = number;
         // When calls arrive is a little unpredictable: it goes into the random generator.
         self.entropy.stir(sys::counter() as u32);
         // An app the lifecycle froze: a thread that called before it was
@@ -172,7 +172,15 @@ impl Runtime {
             // Violet Shield: a quarantined app cannot send, on old connections either.
             Done(EACCES)
         } else {
+            // What this call may change, for the threads waiting on it (waitset.rs).
+            let keys = self.arg_keys(i, &mrs[..4]);
+            if matches!(number, 11 | 387 | 436) {
+                self.waits.full(); // execve, close_range: descriptors close in bulk
+            }
             let o = self.dispatch(i, slot, number, mrs);
+            for k in keys {
+                self.waits.touch(k);
+            }
             #[cfg(target_arch = "aarch64")]
             let o = self.after64(i, o);
             // Violet Shield: UDP bytes count toward the exfiltration limit too.
@@ -192,7 +200,7 @@ impl Runtime {
         let vfork_child = app.threads.get(slot).is_some_and(|t| t.sig.vfork.is_some());
         let outcome = match outcome {
             // A vfork child's descriptors are only its own while it calls: it may not wait on one.
-            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
+            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
             o => o,
         };
         match outcome {
@@ -227,6 +235,7 @@ impl Runtime {
                 t.reply = Some(reply);
                 t.wait = Some(wait);
                 t.deadline = deadline;
+                self.file_wait(i, slot);
             }
             Gone => {}
         }
@@ -601,7 +610,8 @@ impl Runtime {
                 };
                 Block(Wait::Sleep, Some(deadline))
             }
-            158 => Done(0),
+            // sched_yield: after the calls already waiting (mod.rs Wait::Yield).
+            158 => Block(Wait::Yield, None),
             77 => {
                 self.wr(i, v[1], &[0u8; 72]);
                 Done(0)
@@ -2420,7 +2430,7 @@ impl Runtime {
     /// connect under way, a vfork parent).
     fn interruptible(&self, i: usize, slot: usize, w: &Wait) -> bool {
         let vfork_parent = self.apps[i].as_ref().is_some_and(|a| matches!(a.threads[slot].sig.waiting, signal::WaitFor::Vfork { .. }));
-        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. })
+        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::Yield)
     }
 
     /// Resume a stopped thread at `ctx`, through the handler of the next

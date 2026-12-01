@@ -35,6 +35,10 @@ macro_rules! shipped {
 }
 shipped! {
     abi = "../../../runtime/open/abi.rs";
+    // The serve loop's cost report (the `loop` command).
+    meter = "../../../runtime/open/meter.rs";
+    // Which waiting threads a pass looks at.
+    waitset = "../../../runtime/open/waitset.rs";
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
     fs = "../../../runtime/open/fs.rs";
@@ -89,6 +93,7 @@ pub type Files = fs::Fs;
 
 /// What server.rs and proto.rs name beside them.
 pub use arch::signal64;
+pub use arch::vdso64;
 use vma::{Layout, Vma};
 
 pub mod front;

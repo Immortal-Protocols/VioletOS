@@ -213,6 +213,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         manifest = [item for item in manifest if item["name"] not in ("net", "bluetooth", "files")]
     if selected is not None:
         manifest = [item for item in manifest if item["name"] in selected]
+    # Components a measurement image leaves out to make room in QEMU's 1 MiB
+    # catalog (tools/loop_bench.py: Camera, which QEMU has no camera for).
+    left_out = {n for n in os.environ.get("VIOLET_CATALOG_SKIP", "").split(",") if n}
+    manifest = [item for item in manifest if item["name"] not in left_out]
     names = [item["name"] for item in manifest]
     external = os.environ.get("VIOLET_APP_DIR") if selected is None else None
     if external:
@@ -321,6 +325,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # The Open Runtime has a 0x80000-byte window. On the 64-bit Moto
                 # every package is size-optimized so the catalog fits its
                 # 0x170000-byte boot window.
+                # The Open Runtime serves every app's calls on one thread: on the
+                # 64-bit images (QEMU's catalog has the handset's room, and the
+                # handset's panel firmware is outside its catalog) it is built
+                # for speed (opt-level=s; tools/loop_bench.py measures it).
+                "-Copt-level=s" if name == "open" and arch == "aarch64" and target in ("qemu", "moto") else
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
                 or (arch == "aarch64" and target == "moto") else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
@@ -339,6 +348,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # The Open Runtime's CSpace is its own small one (pages.rs
                 # RUNTIME_CNODE_BITS); the process manager's holds the pool.
                 *(["--cfg", "open_runtime"] if name == "open" else []),
+                # The serve loop's meter (runtime/open/meter.rs): tools/loop_bench.py's images only.
+                *(["--cfg", "loop_meter"] if name == "open" and os.environ.get("VIOLET_LOOP_METER") == "1" else []),
                 # On AArch32 the Open Runtime, the process manager, the
                 # Sentinel and Runtime are Thumb-2 (a quarter smaller): the
                 # 32-bit handset's catalog has to hold the process manager
@@ -540,7 +551,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
 
     # Fogona embeds the factory catalog in its 2 MiB root image. Its RAM
     # update windows still enforce their independent 1 MiB bounds.
-    factory_limit = HANDSET_LIMIT if target == "fogona" else catalog_limit(target)
+    factory_limit = HANDSET_LIMIT if target == "fogona" else catalog_limit(target, arch)
     (out / "catalog.bin").write_bytes(
         pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit, arch=arch)
     )

@@ -811,6 +811,7 @@ impl Runtime {
     pub fn ready(&mut self, i: usize, wait: &Wait) -> Option<i32> {
         match wait {
             Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Signal => None,
+            Wait::Yield => Some(0),
             // Answered while its app was frozen (mod.rs `wake`); check_waiters skips frozen apps.
             Wait::Held { result } => Some(*result),
             // The prompt was answered or withdrawn: the call runs again, and policy has the answer.
@@ -1278,6 +1279,14 @@ impl Runtime {
                 None => String::from("error usage: open PATH\n"),
             },
             // Frame-pipeline measurements since the last `frames` (frames.rs).
+            // The serve loop's costs since the last `loop` (meter.rs; tools/loop_bench.py).
+            Some("loop") => {
+                let now = sys::now_ns();
+                self.stats.meter_asked = now;
+                let report = self.meter.report(now, super::meter::PROCMGR.take());
+                self.meter = super::meter::Meter { since: now, current: super::meter::OTHER, ..Default::default() };
+                report
+            }
             Some("frames") => alloc::format!("{} {}", super::touch::describe(&self.ring), self.frames.report(sys::now_ns())),
             // `bench tap X Y N`: N synthetic presses on the app in front;
             // `bench drag X Y DY N`: N drags of DY pixels over 250 ms each.

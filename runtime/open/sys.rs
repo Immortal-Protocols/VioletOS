@@ -641,8 +641,8 @@ pub fn entropy_boot() -> super::entropy::Drbg {
     drbg
 }
 
+/// CLOCK_MONOTONIC. AArch64 apps' vDSO computes the same from the same
+/// counter and frequency (arch/vdso64.rs `ns`), without a system call.
 pub fn now_ns() -> u64 {
-    let c = counter();
-    let hz = counter_hz();
-    (c / hz) * 1_000_000_000 + (c % hz) * 1_000_000_000 / hz
+    super::arch::vdso64::ns(counter(), counter_hz())
 }

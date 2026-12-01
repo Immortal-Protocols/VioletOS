@@ -116,10 +116,13 @@ def machine(image=None, watchdog=False, scenario=0, disk=None, catalogs=(None,No
         from package_format import inspect
         source=Path(inbox).resolve()
         inspect(source.read_bytes(), arch=arch)
-        cmd+=["-device",f"loader,file={str(source).replace(',', ',,')},addr=0x49600000,force-raw=on"]
-    for address,path in zip(("0x49400000","0x49500000"),catalogs):
+        cmd+=["-device",f"loader,file={str(source).replace(',', ',,')},addr={'0x49800000' if arch=='aarch64' else '0x49600000'},force-raw=on"]
+    # The staged and previous catalogs and the inbox: 2 MiB windows on the
+    # 64-bit image (supervisor.c), 1 MiB on the 32-bit one.
+    wide=arch=="aarch64"
+    for address,path in zip(("0x49400000","0x49600000") if wide else ("0x49400000","0x49500000"),catalogs):
         if path:
-            if path.stat().st_size>1024**2:raise ValueError("catalog exceeds boot window")
+            if path.stat().st_size>(0x170000 if wide else 1024**2):raise ValueError("catalog exceeds boot window")
             cmd+=["-device",f"loader,file={str(path).replace(',', ',,')},addr={address},force-raw=on"]
     # Discoverable virtual access points. Profile keys survive scan reordering.
     # An entry is a name (an open network) or {"name": ..., "password": ...} (WPA2);
