@@ -100,6 +100,8 @@ test-net-lwip:
 	@mkdir -p build/tests/netcaps
 	cc -std=gnu11 -O1 -w -I targets/moto-g-pure/ip/test/real -I targets/moto-g-pure/ip -I $(LWIP_SRC)/include targets/moto-g-pure/ip/test/real/test_lwip.c $(addprefix $(LWIP_SRC)/core/,def.c dns.c inet_chksum.c init.c ip.c mem.c memp.c netif.c pbuf.c tcp.c tcp_in.c tcp_out.c timeouts.c udp.c ipv4/acd.c ipv4/dhcp.c ipv4/etharp.c ipv4/icmp.c ipv4/ip4.c ipv4/ip4_addr.c) $(LWIP_SRC)/netif/ethernet.c -o build/tests/netcaps/sockets_lwip
 	build/tests/netcaps/sockets_lwip
+	cc -DVIOLET_WIDE_SOCKETS -std=gnu11 -O1 -w -I targets/moto-g-pure/ip/test/real -I targets/moto-g-pure/ip -I $(LWIP_SRC)/include targets/moto-g-pure/ip/test/real/test_lwip.c $(addprefix $(LWIP_SRC)/core/,def.c dns.c inet_chksum.c init.c ip.c mem.c memp.c netif.c pbuf.c tcp.c tcp_in.c tcp_out.c timeouts.c udp.c ipv4/acd.c ipv4/dhcp.c ipv4/etharp.c ipv4/icmp.c ipv4/ip4.c ipv4/ip4_addr.c) $(LWIP_SRC)/netif/ethernet.c -o build/tests/netcaps/sockets_lwip_wide
+	build/tests/netcaps/sockets_lwip_wide
 
 # Radio's TLS client against a TLS server on this Mac's loopback (local, not in
 # CI: it needs BearSSL's source, which an image build downloads). Seconds.
@@ -151,6 +153,9 @@ test-unit:
 	@mkdir -p build/tests/netcaps
 	cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I targets/moto-g-pure/ip/test targets/moto-g-pure/ip/test/test_sockets.c -o build/tests/netcaps/sockets_c
 	build/tests/netcaps/sockets_c
+	@# The AArch64 Moto G Pure's wide rings (VIOLET_WIDE_SOCKETS), the same tests.
+	cc -DVIOLET_WIDE_SOCKETS -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I targets/moto-g-pure/ip/test targets/moto-g-pure/ip/test/test_sockets.c -o build/tests/netcaps/sockets_c_wide
+	build/tests/netcaps/sockets_c_wide
 	python3 tools/test_net_layout.py
 	python3 tools/test_net_relay.py
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/power/policy.rs -o build/tests/power_policy

@@ -22,7 +22,7 @@
 //!   WPA2 today must keep joining.
 //!
 //! `secure` is the whole join radio.rs runs for a network with a credential
-//! (every access point with its name, 2.4 GHz first), `join_one` one access
+//! (every access point with its name, 5 GHz first), `join_one` one access
 //! point of it, which radio.rs's rejoin after a link failure also uses.
 //! `secret` is Radio's answer to a WIFI_SECRET piece.
 //!
@@ -130,7 +130,7 @@ pub fn secret(store: &mut Store, m: &Message) -> Message {
 }
 
 /// Join the network `target` names with its credential: each access point
-/// with its name, 2.4 GHz first (`join_one`). A refused password, sign-in or
+/// with its name, 5 GHz first (`join_one`). A refused password, sign-in or
 /// certificate ends the join; an access point that does not answer leaves
 /// the next one to try. `psk`: the network's PSK is at hand. The link
 /// joined and its Transition Disable bits.
@@ -140,7 +140,7 @@ pub fn secure(axi: &mut Axi, aps: &[AccessPoint], target: &AccessPoint, c: &Cred
     let mut tried = 0u32;
     for pass in 0..2 {
         for ap in aps {
-            if ap.open || !ap.joinable() || ap.ssid[..ap.ssid_len] != *ssid || (ap.channel <= 14) != (pass == 0) {
+            if ap.open || !ap.joinable() || ap.ssid[..ap.ssid_len] != *ssid || (ap.channel > 14) != (pass == 0) {
                 continue;
             }
             tried = tried << 8 | u32::from(ap.channel);

@@ -351,32 +351,32 @@ fn transition_mode_falls_back_to_wpa2_on_the_same_access_point() {
 }
 
 #[test]
-fn every_access_point_with_the_name_is_tried_2_4_ghz_first() {
+fn every_access_point_with_the_name_is_tried_5_ghz_first() {
     const B2: [u8; 6] = [2, 5, 6, 7, 8, 10];
     const B3: [u8; 6] = [2, 5, 6, 7, 8, 11];
     let record = sae_credential(b"correct horse", 0);
     let c = credential::parse(&record).unwrap();
-    // The 5 GHz one comes first in the scan, but the two on 2.4 GHz are
-    // tried first; they do not answer, and the 5 GHz one joins.
-    let r = scan_of(&[(B3, 36, SAE_ONLY), (BSSID, 6, SAE_ONLY), (B2, 11, SAE_ONLY)]);
-    let good = Ap::new(B3, STATION, peer(b"correct horse"), None);
-    let (quiet, quieter) = (Ap::new(BSSID, STATION, ap::Sae::Silent, None), Ap::new(B2, STATION, ap::Sae::Silent, None));
+    // A 2.4 GHz one comes first in the scan, but the 5 GHz one is tried
+    // first; it and the first 2.4 GHz one do not answer, and the last joins.
+    let r = scan_of(&[(BSSID, 6, SAE_ONLY), (B3, 36, SAE_ONLY), (B2, 11, SAE_ONLY)]);
+    let good = Ap::new(B2, STATION, peer(b"correct horse"), None);
+    let (quiet, quieter) = (Ap::new(B3, STATION, ap::Sae::Silent, None), Ap::new(BSSID, STATION, ap::Sae::Silent, None));
     let mut axi = all_on_air(&[&good, &quiet, &quieter]);
     let mut env = TestEnv::new();
     let j = join::secure(&mut axi, &r.aps[..r.ap_count], &r.aps[0], &c, false, &mut env).expect("joined");
-    assert_eq!((j.link.bssid, j.link.channel, j.link.akm), (B3, 36, 8));
-    assert_eq!(env.tried, vec![6, 6 << 8 | 11, 6 << 16 | 11 << 8 | 36], "channels tried, last in the low byte");
+    assert_eq!((j.link.bssid, j.link.channel, j.link.akm), (B2, 11, 8));
+    assert_eq!(env.tried, vec![36, 36 << 8 | 6, 36 << 16 | 6 << 8 | 11], "channels tried, last in the low byte");
     assert_eq!(Some(env.handed.unwrap().0), good.borrow().pmk);
     // A refused password on the first ends the join: the next never hears
     // from the station.
-    let r = scan_of(&[(B3, 36, SAE_ONLY), (BSSID, 6, SAE_ONLY)]);
-    let wrong = Ap::new(BSSID, STATION, peer(b"other horse"), None);
-    let good = Ap::new(B3, STATION, peer(b"correct horse"), None);
+    let r = scan_of(&[(BSSID, 6, SAE_ONLY), (B3, 36, SAE_ONLY)]);
+    let wrong = Ap::new(B3, STATION, peer(b"other horse"), None);
+    let good = Ap::new(BSSID, STATION, peer(b"correct horse"), None);
     let mut axi = all_on_air(&[&wrong, &good]);
     let mut env = TestEnv::new();
     assert_eq!(join::secure(&mut axi, &r.aps[..r.ap_count], &r.aps[0], &c, false, &mut env).err(), Some(JOIN_AUTH));
     assert!(good.borrow().sae_frames.is_empty());
-    assert_eq!(env.tried, vec![6]);
+    assert_eq!(env.tried, vec![36]);
     // No access point with the name.
     let other = Results::default();
     let mut env = TestEnv::new();
