@@ -116,7 +116,7 @@ final class RoseAgent: VoiceBackend {
     }
 
     func phone(online: Bool) { command(["cmd": "phone", "online": online]) }
-    func setListening(_ listening: Bool, explicitToggle: Bool) {}
+    func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool) {}
     func client(_ msg: [String: Any]) { command(["cmd": "client", "msg": msg]) }
     func text(_ t: String) { command(["cmd": "text", "text": t]) }
     func interrupt() { command(["cmd": "interrupt"]) }

@@ -7,7 +7,7 @@
 //! trusted_ui.rs itself (the drawing, at the framebuffer's fixed address)
 //! is not host-buildable; open/trusted_ui.rs here stands in for its joins.
 use crate::open::sysui::{Mode, BAND_H};
-use crate::open::trusted_ui::{ACCENT, BAND_BG, BG, INK, PANEL};
+use crate::open::trusted_ui::{ACCENT, BAND_BG, BG, HOME_BAND_BG, INK, PANEL};
 use crate::world::*;
 
 const RED: u32 = 0xffe01020;
@@ -181,7 +181,7 @@ fn a_passcode_locks_the_next_boot_with_a_back_off() {
     assert_eq!(w.logged("trusted ui: unlocked"), 1);
     assert_eq!(w.logged("trusted ui: volume open"), 1);
     let home = w.rt.home.expect("Home starts once /data is open");
-    assert_eq!(w.screen.pixel(700, 2), BAND_BG);
+    assert_eq!(w.screen.pixel(700, 2), HOME_BAND_BG);
 
     // Home's Lock locks the phone at once; the passcode unlocks it.
     assert_eq!(w.app(home).sys("lock"), "ok");

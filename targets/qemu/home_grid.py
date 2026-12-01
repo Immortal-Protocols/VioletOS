@@ -5,7 +5,7 @@ BUILT_IN = ["ladybird", "agent", "music", "bitchat", "settings"]
 MAX_APPS = 20
 # Home's Swiss Editorial categorized grid (apps/open/home/src/ui.rs).
 PAD_X, COLS, TILE_SZ, COL_GAP = 34, 4, 136, 36
-ROW_STEP, SEC_HEADER_H, SEC_GAP = 196, 44, 24
+ROW_STEP, SEC_HEADER_H, SEC_GAP = 182, 38, 16
 
 ENTERTAINMENT = {"locomo", "music", "afterglow"}
 GAMES = {"hypernova", "moonlander", "orbit", "stack", "skybreak", "violetcity"}
@@ -58,7 +58,7 @@ def apps(cpio):
 
 def icon(index, names):
     """The centre of an app's tile (ui.rs `layout` / `tile_rect`)."""
-    y = 112
+    y = 120
     for cat in (0, 1, 2):
         idxs = [i for i, n in enumerate(names) if _category(n) == cat]
         if not idxs:
@@ -73,7 +73,7 @@ def icon(index, names):
                 return x0 + TILE_SZ // 2, y0 + TILE_SZ // 2
         rows = (len(idxs) + COLS - 1) // COLS
         y += rows * ROW_STEP + SEC_GAP
-    return PAD_X + TILE_SZ // 2, 112 + SEC_HEADER_H + TILE_SZ // 2
+    return PAD_X + TILE_SZ // 2, 120 + SEC_HEADER_H + TILE_SZ // 2
 
 
 # Helpers for the scripted viewers (tools/run.py runs them): put after the

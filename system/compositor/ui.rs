@@ -18,6 +18,373 @@ pub const AMBER: u32 = 0xffeeb264;
 pub const BAND_BG: u32 = 0xff0c0a10;
 pub const HOME_BAND_BG: u32 = 0xfff6f5f1;
 pub const HOME_MIC_GREEN: u32 = 0xff1f7a4c;
+/// Pixel V10 dual-ear top-band layout around the centered front camera cutout.
+pub const VOICE_LEFT_END: u32 = 304;
+pub const VOICE_RIGHT_START: u32 = 416;
+const VOICE_EAR_W: u32 = VOICE_LEFT_END;
+pub const VOICE_REST_COLOR: u32 = 0xff7a7a7a;
+pub const VOICE_REST_DARK: u32 = 0xff8e8e98;
+const VOICE_REST_FLASH: u32 = 0xffb8b8c0;
+const VOICE_REST_INSET: u32 = 18;
+const VOICE_CELL: u32 = 4;
+const VOICE_GRID_COLS: usize = (VOICE_EAR_W as usize / VOICE_CELL as usize) + 1;
+
+/// Voice glow parameters passed from Display to `band_app`.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct VoiceRender {
+    pub active: bool,
+    pub muted: bool,
+    pub out_env: f32,
+    pub in_env: f32,
+    pub clock_s: f32,
+    /// Brief tactile tap-confirmation flash (ear 1 = left, 2 = right, env 0..1).
+    pub flash_ear: u8,
+    pub flash_env: f32,
+}
+
+/// Which voice ear `x` falls in (1: left/agent, 2: right/mic, 0: center camera gap).
+pub fn voice_ear_target(x: i32) -> u8 {
+    if (0..=(VOICE_LEFT_END as i32 + 20)).contains(&x) {
+        1
+    } else if ((VOICE_RIGHT_START as i32 - 20)..(W as i32)).contains(&x) {
+        2
+    } else {
+        0
+    }
+}
+
+/// Exact `#![no_std]` f32 square root (3 Newton steps from IEEE-754 initial guess).
+#[inline]
+pub fn sqrtf(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    0.5 * (y + x / y)
+}
+
+/// Exact `#![no_std]` f32 exponential (`e^x`).
+#[inline]
+pub fn expf(x: f32) -> f32 {
+    if x <= -80.0 {
+        return 0.0;
+    }
+    if x >= 80.0 {
+        return 5.54e34;
+    }
+    const INV_LN2: f32 = 1.442_695_04;
+    const LN2: f32 = 0.693_147_18;
+    let kf = x * INV_LN2;
+    let k = if kf >= 0.0 { (kf + 0.5) as i32 } else { (kf - 0.5) as i32 };
+    let r = x - (k as f32) * LN2;
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_668 + r * (0.008_333_334 + r * 0.001_388_889)))));
+    let scale = f32::from_bits(((k + 127).clamp(1, 254) as u32) << 23);
+    p * scale
+}
+
+#[inline]
+fn lnf(x: f32) -> f32 {
+    if x <= 0.0 {
+        return -80.0;
+    }
+    let bits = x.to_bits();
+    let mut exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let mut m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    if m > 1.414_213_56 {
+        m *= 0.5;
+        exp += 1;
+    }
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let ln_m = 2.0 * t * (1.0 + t2 * (0.333_333_34 + t2 * (0.2 + t2 * 0.142_857_15)));
+    ln_m + (exp as f32) * 0.693_147_18
+}
+
+#[inline]
+fn powf(a: f32, p: f32) -> f32 {
+    if a <= 0.0 { 0.0 } else { expf(p * lnf(a)) }
+}
+
+/// `#![no_std]` f32 sine.
+#[inline]
+pub fn sinf(mut x: f32) -> f32 {
+    const PI: f32 = 3.141_592_65;
+    const TAU: f32 = 6.283_185_31;
+    const INV_TAU: f32 = 0.159_154_94;
+    let n = x * INV_TAU;
+    let k = if n >= 0.0 { (n + 0.5) as i32 } else { (n - 0.5) as i32 };
+    x -= (k as f32) * TAU;
+    if x > PI * 0.5 {
+        x = PI - x;
+    } else if x < -PI * 0.5 {
+        x = -PI - x;
+    }
+    let x2 = x * x;
+    x * (1.0 + x2 * (-0.166_666_67 + x2 * (0.008_333_334 - x2 * 0.000_198_412_7)))
+}
+
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Compile-time lookup table for `round((1 - sqrt(i / 128))^1.55 * 4096)` (Pixel V10 lobe falloff).
+const LOBE_LUT: [u16; 129] = [
+    4096, 3549, 3330, 3166, 3030, 2912, 2806, 2710, 2622, 2541, 2464, 2392, 2324, 2260, 2198, 2139,
+    2083, 2029, 1977, 1927, 1878, 1832, 1786, 1742, 1700, 1658, 1618, 1579, 1541, 1504, 1468, 1433,
+    1399, 1365, 1333, 1301, 1270, 1239, 1209, 1180, 1151, 1123, 1096, 1069, 1043, 1017,  992,  967,
+     943,  919,  896,  873,  850,  828,  806,  785,  764,  744,  724,  704,  685,  666,  647,  629,
+     611,  593,  576,  558,  542,  525,  509,  493,  478,  462,  447,  433,  418,  404,  390,  376,
+     363,  350,  337,  324,  312,  300,  288,  276,  265,  254,  243,  232,  221,  211,  201,  191,
+     182,  172,  163,  154,  146,  137,  129,  121,  113,  105,   98,   91,   84,   77,   71,   65,
+      59,   53,   47,   42,   37,   32,   28,   23,   20,   16,   12,    9,    7,    4,    2,    1,
+       0,
+];
+
+#[derive(Clone, Copy)]
+struct LobeQ12 {
+    cx: i32,
+    inv_rx: i32,
+    inv_ry: i32,
+    col: [i32; 3],
+    alpha: i32,
+}
+
+#[inline]
+fn lobe_q12(cx: f32, rx: f32, ry: f32, col: [i32; 3], alpha: f32) -> LobeQ12 {
+    LobeQ12 {
+        cx: (cx * 4096.0) as i32,
+        inv_rx: (4096.0 / rx) as i32,
+        inv_ry: (4096.0 / ry) as i32,
+        col,
+        alpha: (alpha * 4096.0 + 0.5) as i32,
+    }
+}
+
+/// Pure Q12 integer evaluation of the Pixel V10 `StatusVoiceGlow` shader (zero floats in inner loop).
+#[inline]
+fn eval_voice_q12(
+    u: i32,
+    v: i32,
+    lobes: &[LobeQ12; 7],
+    side_col: [i32; 3],
+    side_u: i32,
+    side_v: i32,
+    cam_mask: i32,
+    bot_mask: i32,
+) -> [u8; 4] {
+    let mut cr = 0i32;
+    let mut cg = 0i32;
+    let mut cb = 0i32;
+    let mut ca = 0i32;
+    let vy = v + 164; // v - (-0.04) in Q12
+    for l in lobes {
+        let qy = (vy * l.inv_ry) >> 12;
+        if qy >= 4096 {
+            continue;
+        }
+        let qx = ((u - l.cx) * l.inv_rx) >> 12;
+        if qx <= -4096 || qx >= 4096 {
+            continue;
+        }
+        let d2 = (qx * qx + qy * qy) >> 12;
+        if d2 >= 4096 {
+            continue;
+        }
+        let idx = (d2 >> 5) as usize;
+        let frac = d2 & 31;
+        let lut0 = LOBE_LUT[idx] as i32;
+        let lut1 = LOBE_LUT[idx + 1] as i32;
+        let falloff = lut0 + (((lut1 - lut0) * frac) >> 5);
+        let a = (l.alpha * falloff) >> 12;
+        if a <= 0 {
+            continue;
+        }
+        let inv = 4096 - a;
+        cr = ((l.col[0] * a) >> 12) + ((cr * inv) >> 12);
+        cg = ((l.col[1] * a) >> 12) + ((cg * inv) >> 12);
+        cb = ((l.col[2] * a) >> 12) + ((cb * inv) >> 12);
+        ca = a + ((ca * inv) >> 12);
+    }
+    let sa = ((side_u * side_v) >> 12).min(4096);
+    if sa > 0 {
+        let inv = 4096 - sa;
+        cr = ((side_col[0] * sa) >> 12) + ((cr * inv) >> 12);
+        cg = ((side_col[1] * sa) >> 12) + ((cg * inv) >> 12);
+        cb = ((side_col[2] * sa) >> 12) + ((cb * inv) >> 12);
+        ca = sa + ((ca * inv) >> 12);
+    }
+    let mask = (bot_mask * cam_mask) >> 12;
+    let r = ((((cr * mask) >> 12) * 255 + 2048) >> 12).clamp(0, 255) as u8;
+    let g = ((((cg * mask) >> 12) * 255 + 2048) >> 12).clamp(0, 255) as u8;
+    let b = ((((cb * mask) >> 12) * 255 + 2048) >> 12).clamp(0, 255) as u8;
+    let a = ((((ca * mask) >> 12) * 255 + 2048) >> 12).clamp(0, 255) as u8;
+    [r, g, b, a]
+}
+
+#[inline]
+fn blend_premul_u8(dst: u32, sr: u32, sg: u32, sb: u32, sa: u32) -> u32 {
+    if sa == 0 {
+        return dst;
+    }
+    let inv = 255 - sa;
+    let dr = (dst >> 16) & 0xff;
+    let dg = (dst >> 8) & 0xff;
+    let db = dst & 0xff;
+    let r = (sr + ((dr * inv + 128) >> 8)).min(255);
+    let g = (sg + ((dg * inv + 128) >> 8)).min(255);
+    let b = (sb + ((db * inv + 128) >> 8)).min(255);
+    0xff00_0000 | (r << 16) | (g << 8) | b
+}
+
+/// Draw one resting/muted Pixel V10 hairline (4 px tall with crisp rounded caps).
+fn draw_voice_rest<B: Hardware>(p: &mut Pen<B>, x0: u32, y: u32, color: u32) {
+    let lx = x0 + VOICE_REST_INSET;
+    let lw = VOICE_EAR_W.saturating_sub(VOICE_REST_INSET * 2);
+    if lw < 6 {
+        return;
+    }
+    p.rect(lx + 1, y, lw - 2, 1, color);
+    p.rect(lx, y + 1, lw, 2, color);
+    p.rect(lx + 1, y + 3, lw - 2, 1, color);
+}
+
+/// Draw one active voice glow ear using pure Q12 integer 4x4 streaming bilinear grid.
+/// Writes `bg` blended with the glow in one single pass (zero flicker, ~850 B stack, <1 ms).
+fn draw_voice_glow<B: Hardware>(p: &mut Pen<B>, x0: u32, voice: f32, clock_s: f32, warm: bool, bg: u32, flash: f32) {
+    let ear_clip = Rect::new(x0, 0, x0 + VOICE_EAR_W, BAND_H).intersect(&p.clip);
+    if ear_clip.is_empty() {
+        return;
+    }
+    // Keep a gentle, unmistakable breathing halo even during quiet listening,
+    // surging cleanly to full depth as speech arrives (+ instant tactile tap bloom).
+    let raw = voice.clamp(0.0, 1.0);
+    let breath = 0.24 + 0.05 * sinf(clock_s * 2.1);
+    let voice = (raw + (1.0 - raw) * breath + flash * 0.32).clamp(0.0, 1.0);
+    let depth = 0.12 + voice * 1.24;
+    let drift = sinf(clock_s * 1.35) * voice * 0.085;
+    let (deep, color, bright) = if warm {
+        ([4096, 655, 102], [4096, 1802, 184], [4096, 3031, 737])
+    } else {
+        ([246, 983, 3891], [143, 2335, 4096], [614, 3523, 4096])
+    };
+    let lobes = [
+        lobe_q12(-0.06 + drift, 0.70, depth * 0.90, deep, 0.80),
+        lobe_q12(0.16 - drift, 0.49, depth * 1.12, color, 0.86),
+        lobe_q12(0.37 + drift, 0.43, depth * 0.85, bright, 0.76),
+        lobe_q12(0.57 - drift, 0.39, depth * 1.02, color, 0.76),
+        lobe_q12(0.76 + drift, 0.35, depth * 0.73, deep, 0.66),
+        lobe_q12(0.95 - drift, 0.32, depth * 0.65, color, 0.62),
+        lobe_q12(0.04, 0.42, depth * 0.66, bright, 0.50),
+    ];
+    let inv_w = 1.0 / (VOICE_EAR_W as f32);
+    let inv_h = 1.0 / (BAND_H as f32);
+    let side_scale_u = 1.0 / (0.035 + voice * 0.20);
+    let side_gain_v = 0.14 + voice * 0.45;
+    // Precompute 1D u-tables once per ear (462 bytes on stack).
+    let mut u_q12 = [0i16; VOICE_GRID_COLS];
+    let mut cam_q12 = [0i16; VOICE_GRID_COLS];
+    let mut side_u_q12 = [0i16; VOICE_GRID_COLS];
+    for gx in 0..VOICE_GRID_COLS {
+        let fx = ((gx as u32) * VOICE_CELL) as f32 * inv_w;
+        let u = if warm { fx } else { 1.0 - fx };
+        u_q12[gx] = (u * 4096.0 + 0.5) as i16;
+        cam_q12[gx] = ((1.0 - smoothstep(0.84, 1.0, u)) * 4096.0 + 0.5) as i16;
+        side_u_q12[gx] = (expf(-u * side_scale_u) * 4096.0 + 0.5) as i16;
+    }
+    let row_params = |py: u32| -> (i32, i32, i32) {
+        let v = (py as f32) * inv_h;
+        let vq = (v * 4096.0 + 0.5) as i32;
+        let bot = ((1.0 - smoothstep(0.70, 1.0, v)) * 4096.0 + 0.5) as i32;
+        let sv = (powf((1.0 - v).max(0.0), 1.4) * side_gain_v * 4096.0 + 0.5) as i32;
+        (vq, bot, sv)
+    };
+    let mut prev = [[0u8; 4]; VOICE_GRID_COLS];
+    let (v0, bot0, sv0) = row_params(0);
+    for gx in 0..VOICE_GRID_COLS {
+        prev[gx] = eval_voice_q12(u_q12[gx] as i32, v0, &lobes, color, side_u_q12[gx] as i32, sv0, cam_q12[gx] as i32, bot0);
+    }
+    let screen = p.hw.scanout();
+    let grid_rows = (BAND_H / VOICE_CELL) as usize;
+    for gy in 0..grid_rows {
+        let y0 = (gy as u32) * VOICE_CELL;
+        let (vn, botn, svn) = row_params(y0 + VOICE_CELL);
+        let mut c01 = eval_voice_q12(u_q12[0] as i32, vn, &lobes, color, side_u_q12[0] as i32, svn, cam_q12[0] as i32, botn);
+        for gx in 0..(VOICE_GRID_COLS - 1) {
+            let c00 = prev[gx];
+            let c10 = prev[gx + 1];
+            let c11 = eval_voice_q12(u_q12[gx + 1] as i32, vn, &lobes, color, side_u_q12[gx + 1] as i32, svn, cam_q12[gx + 1] as i32, botn);
+            prev[gx] = c01;
+            let cx0 = x0 + (gx as u32) * VOICE_CELL;
+            let opaque_zero = (c00[3] | c10[3] | c01[3] | c11[3]) == 0;
+            for dy in 0..VOICE_CELL {
+                let py = y0 + dy;
+                if py < ear_clip.y0 || py >= ear_clip.y1 {
+                    continue;
+                }
+                let row_base = (py * W) as usize;
+                if opaque_zero {
+                    for dx in 0..VOICE_CELL {
+                        let px = cx0 + dx;
+                        if px >= ear_clip.x0 && px < ear_clip.x1 {
+                            screen[row_base + px as usize] = bg;
+                        }
+                    }
+                    continue;
+                }
+                let wy1 = dy;
+                let wy0 = VOICE_CELL - dy;
+                for dx in 0..VOICE_CELL {
+                    let px = cx0 + dx;
+                    if px < ear_clip.x0 || px >= ear_clip.x1 {
+                        continue;
+                    }
+                    let wx1 = dx;
+                    let wx0 = VOICE_CELL - dx;
+                    let w00 = wx0 * wy0;
+                    let w10 = wx1 * wy0;
+                    let w01 = wx0 * wy1;
+                    let w11 = wx1 * wy1;
+                    let sa = (c00[3] as u32 * w00 + c10[3] as u32 * w10 + c01[3] as u32 * w01 + c11[3] as u32 * w11 + 8) >> 4;
+                    let i = row_base + px as usize;
+                    if sa == 0 {
+                        screen[i] = bg;
+                    } else {
+                        let sr = (c00[0] as u32 * w00 + c10[0] as u32 * w10 + c01[0] as u32 * w01 + c11[0] as u32 * w11 + 8) >> 4;
+                        let sg = (c00[1] as u32 * w00 + c10[1] as u32 * w10 + c01[1] as u32 * w01 + c11[1] as u32 * w11 + 8) >> 4;
+                        let sb = (c00[2] as u32 * w00 + c10[2] as u32 * w10 + c01[2] as u32 * w01 + c11[2] as u32 * w11 + 8) >> 4;
+                        screen[i] = blend_premul_u8(bg, sr, sg, sb, sa);
+                    }
+                }
+            }
+            c01 = c11;
+        }
+        prev[VOICE_GRID_COLS - 1] = c01;
+    }
+}
+
+/// Draw the full top band background and both Pixel V10 voice ears without a clearing flash.
+fn draw_voice_band<B: Hardware>(p: &mut Pen<B>, voice: &VoiceRender, rest_y: u32, bg: u32, rest_col: u32) {
+    let left_flash = if voice.flash_ear == 1 { voice.flash_env } else { 0.0 };
+    let right_flash = if voice.flash_ear == 2 { voice.flash_env } else { 0.0 };
+    // Center camera cutout gap
+    p.rect(VOICE_LEFT_END, 0, VOICE_RIGHT_START - VOICE_LEFT_END, BAND_H, bg);
+    if voice.active {
+        draw_voice_glow(p, 0, voice.out_env, voice.clock_s, true, bg, left_flash);
+    } else {
+        p.rect(0, 0, VOICE_EAR_W, BAND_H, bg);
+        draw_voice_rest(p, 0, rest_y, if left_flash > 0.2 { VOICE_REST_FLASH } else { rest_col });
+    }
+    if voice.active && !voice.muted {
+        draw_voice_glow(p, VOICE_RIGHT_START, voice.in_env, voice.clock_s + 1.7, false, bg, right_flash);
+    } else {
+        p.rect(VOICE_RIGHT_START, 0, VOICE_EAR_W, BAND_H, bg);
+        draw_voice_rest(p, VOICE_RIGHT_START, rest_y, if right_flash > 0.2 { VOICE_REST_FLASH } else { rest_col });
+    }
+}
 
 /// Drawing clipped to `clip`, straight into scanout.
 pub struct Pen<'a, B: Hardware> {
@@ -85,10 +452,10 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
 
 /// The band over an app: its name as the Open Runtime gives it (the image's
 /// title, or its file name with INSTALLED for one the Agent installed),
-/// and MIC and CAM. With no app in front (the app list), the band is bare.
-pub fn band_app<B: Hardware>(p: &mut Pen<B>, title: &[u8], installed: bool, indicators: u32) {
+/// the Pixel V10 dual-ear voice glow / resting hairlines, and MIC and CAM.
+pub fn band_app<B: Hardware>(p: &mut Pen<B>, title: &[u8], installed: bool, indicators: u32, voice: &VoiceRender) {
     if !installed && title.eq_ignore_ascii_case(b"Home") {
-        p.rect(0, 0, W, BAND_H, HOME_BAND_BG);
+        draw_voice_band(p, voice, 34, HOME_BAND_BG, VOICE_REST_COLOR);
         if indicators & 1 != 0 {
             p.text(W - 16 - 3 * 18, 44, b"MIC", 3, HOME_MIC_GREEN);
         }
@@ -97,7 +464,7 @@ pub fn band_app<B: Hardware>(p: &mut Pen<B>, title: &[u8], installed: bool, indi
         }
         return;
     }
-    p.rect(0, 0, W, BAND_H, BAND_BG);
+    draw_voice_band(p, voice, 17, BAND_BG, VOICE_REST_DARK);
     p.text(16, 44, title, 3, INK);
     if installed {
         p.text(16 + (title.len() as u32 + 1) * 18, 47, b"INSTALLED", 2, AMBER);

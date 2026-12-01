@@ -77,7 +77,11 @@ fn main() {
     };
     let poll_agent = |s: &mut ui::State| {
         let ui_val = violet::sys("get agent.ui");
-        let line_val = violet::sys("get agent.line");
+        let line_val = if ui_val.contains("|idle|") || ui_val.trim().is_empty() {
+            String::new()
+        } else {
+            violet::sys("get agent.line")
+        };
         let parsed = ui::AgentUi::parse(&ui_val, &line_val, s.shield.linked);
         s.agent = parsed;
     };
@@ -123,11 +127,11 @@ fn main() {
     let mut focused = true;
     loop {
         let timeout = if focused && s.agent.animating() {
-            Duration::from_millis(60)
-        } else if focused && s.wifi == ui::WifiStatus::Loading {
+            Duration::from_millis(125)
+        } else if focused && (s.agent.active() || s.wifi == ui::WifiStatus::Loading) {
+            Duration::from_millis(140)
+        } else if focused {
             Duration::from_millis(160)
-        } else if focused && s.agent.active() {
-            Duration::from_millis(250)
         } else {
             Duration::from_secs(1)
         };
@@ -206,28 +210,38 @@ fn main() {
                                 } else {
                                     send_agent_cmd(&mut cmd_seq, "talk");
                                     s.agent.phase = ui::AgentPhase::Connecting;
-                                    draw(&mut c, &mut s, &art, &glance, &mut screen);
+                                    let r = ui::region(&s, ui::MIC);
+                                    ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                                    screen.show(&c, r);
                                 }
                             }
                             ui::AgentPhase::Listening => {
                                 send_agent_cmd(&mut cmd_seq, "mute");
                                 s.agent.phase = ui::AgentPhase::Muted;
-                                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                                let r = ui::region(&s, ui::MIC);
+                                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                                screen.show(&c, r);
                             }
                             ui::AgentPhase::Muted => {
                                 send_agent_cmd(&mut cmd_seq, "talk");
                                 s.agent.phase = ui::AgentPhase::Listening;
-                                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                                let r = ui::region(&s, ui::MIC);
+                                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                                screen.show(&c, r);
                             }
                             ui::AgentPhase::Speaking => {
                                 send_agent_cmd(&mut cmd_seq, "barge");
                                 s.agent.phase = ui::AgentPhase::Listening;
-                                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                                let r = ui::region(&s, ui::MIC);
+                                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                                screen.show(&c, r);
                             }
                             ui::AgentPhase::Connecting => {
                                 send_agent_cmd(&mut cmd_seq, "end");
                                 s.agent.phase = ui::AgentPhase::Idle;
-                                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                                let r = ui::region(&s, ui::MIC);
+                                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                                screen.show(&c, r);
                             }
                         }
                         continue;
@@ -236,7 +250,9 @@ fn main() {
                         send_agent_cmd(&mut cmd_seq, "end");
                         s.agent.phase = ui::AgentPhase::Idle;
                         s.agent.line.clear();
-                        draw(&mut c, &mut s, &art, &glance, &mut screen);
+                        let r = ui::region(&s, ui::MIC);
+                        ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                        screen.show(&c, r);
                         continue;
                     }
                     if i == ui::MIC_OPEN {
@@ -279,22 +295,42 @@ fn main() {
         if !focused {
             continue;
         }
+        // Sync with top-bar voice ear taps and live Agent audio levels every 120 ms while focused,
+        // keeping foreground redraws tiny (only the 244x244 halo at ~8 FPS) so background Agent audio
+        // gets full single-core CPU priority.
+        let mut dock_dirty = false;
+        let mut halo_dirty = false;
+        if last_agent.elapsed() >= Duration::from_millis(120) {
+            last_agent = Instant::now();
+            let prev_phase = s.agent.phase;
+            let prev_line = s.agent.line.clone();
+            let prev_level = s.agent.level;
+            poll_agent(&mut s);
+            if s.agent.phase != prev_phase || s.agent.line != prev_line {
+                dock_dirty = true;
+            } else if s.agent.level != prev_level {
+                halo_dirty = true;
+            }
+        }
         if s.agent.animating() || s.wifi == ui::WifiStatus::Loading {
             s.anim_tick = s.anim_tick.wrapping_add(1);
             if s.agent.animating() {
-                if last_agent.elapsed() > Duration::from_millis(220) {
-                    last_agent = Instant::now();
-                    poll_agent(&mut s);
-                }
-                let r = ui::region(&s, ui::MIC);
-                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
-                screen.show(&c, r);
+                halo_dirty = true;
             }
             if s.wifi == ui::WifiStatus::Loading {
                 let r = ui::region(&s, ui::WIFI);
                 ui::draw_clipped(&mut c, &fonts, &art, &s, r);
                 screen.show(&c, r);
             }
+        }
+        if dock_dirty {
+            let r = ui::region(&s, ui::MIC);
+            ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+            screen.show(&c, r);
+        } else if halo_dirty {
+            let r = ui::mic_halo_region();
+            ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+            screen.show(&c, r);
         }
         if last_fetch.elapsed() > Duration::from_secs(if online { 3600 } else { 60 }) {
             last_fetch = Instant::now();

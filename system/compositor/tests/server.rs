@@ -297,7 +297,10 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
     assert_eq!(mode(&mut d, &mut p), Mode::App);
     // Coming to the front composed its surface below the band, and the band is Display's.
     assert_eq!(p.pixel(360, 800), p.surface[(800 * W + 360) as usize]);
-    assert!((0..BAND_H).all(|y| (0..W).all(|x| p.pixel(x, y) == ui::BAND_BG || p.pixel(x, y) == ui::INK)));
+    assert!((0..BAND_H).all(|y| (0..W).all(|x| {
+        let px = p.pixel(x, y);
+        px == ui::BAND_BG || px == ui::INK || px == ui::VOICE_REST_COLOR || px == ui::VOICE_REST_DARK
+    })));
     // It draws everywhere, the band rows included, and names them all.
     p.surface.fill(0xffe0_1020);
     for r in [Rect::new(0, 0, W, H), Rect::new(0, 0, W, BAND_H), Rect::new(100, 10, 300, 200), Rect::new(0, 1599, 720, 1600)] {
@@ -803,4 +806,108 @@ fn nothing_of_the_runtimes_surfaces_is_shown_before_it_hands_a_frame_over() {
     assert_eq!(p.layer, None, "a surface on the layer before the runtime drew one");
     assert!(!p.panel().contains(&0xff12_0000) && !p.panel().contains(&0xff34_0000));
     assert_eq!(back(&mut d, &mut p), (0, true, false));
+}
+
+fn sync_voice(d: &mut Display, p: &mut Phone, flags: u32, title: &str, v_flags: u8, out_u8: u8, in_u8: u8) -> Message {
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
+    m.put_text(title.as_bytes());
+    m.tail[4] = v_flags;
+    m.tail[5] = out_u8;
+    m.tail[6] = in_u8;
+    d.call(p, OPEN, m)
+}
+
+#[test]
+fn voice_glow_renders_dual_ears_and_routes_short_taps() {
+    let (mut d, mut p) = phone(None);
+    // Resting on Home: Display owns BAND_H with warm alabaster bg and crisp hairlines at y = 35.
+    sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", 0, 0, 0);
+    assert_eq!(p.pixel(150, 10), ui::HOME_BAND_BG);
+    assert_eq!(p.pixel(150, 35), ui::VOICE_REST_COLOR);
+    assert_eq!(p.pixel(560, 35), ui::VOICE_REST_COLOR);
+    assert_eq!(p.pixel(360, 35), ui::HOME_BAND_BG, "center camera gap stays clear");
+
+    // Dump preview band strips when DUMP_VOICE_GLOW_DIR is set for visual QA.
+    let dump_dir = std::env::var("DUMP_VOICE_GLOW_DIR").ok();
+    let dump = |name: &str, p: &Phone| {
+        if let Some(dir) = &dump_dir {
+            let h = 160u32;
+            let mut out = format!("P6\n{W} {h}\n255\n").into_bytes();
+            for y in 0..h {
+                for x in 0..W {
+                    let px = if y < BAND_H { p.pixel(x, y) } else { p.pixel(x, BAND_H) };
+                    out.push(((px >> 16) & 0xff) as u8);
+                    out.push(((px >> 8) & 0xff) as u8);
+                    out.push((px & 0xff) as u8);
+                }
+            }
+            std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+        }
+    };
+    p.surface.fill(ui::HOME_BAND_BG);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    dump("voice_home_off", &p);
+
+    // Short tap on left ear -> EV_VOICE_LEFT; immediate second tap debounced (< 600 ms).
+    finger(&mut d, &mut p, 120, 32, true);
+    p.now += 80_000_000;
+    finger(&mut d, &mut p, 122, 34, false);
+    let ev = sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", 0, 0, 0).arg;
+    assert_eq!(ev & EV_VOICE_LEFT, EV_VOICE_LEFT);
+    assert_eq!(ev & (EV_VOICE_RIGHT | EV_HOME), 0);
+
+    // Debounce blocks rapid double tap within 600 ms.
+    p.now += 150_000_000;
+    finger(&mut d, &mut p, 560, 32, true);
+    p.now += 60_000_000;
+    finger(&mut d, &mut p, 560, 32, false);
+    assert_eq!(sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", 0, 0, 0).arg & (EV_VOICE_LEFT | EV_VOICE_RIGHT), 0);
+
+    // After 600 ms, right ear tap fires EV_VOICE_RIGHT.
+    p.now += 650_000_000;
+    finger(&mut d, &mut p, 560, 32, true);
+    p.now += 80_000_000;
+    finger(&mut d, &mut p, 562, 30, false);
+    let ev = sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", 0, 0, 0).arg;
+    assert_eq!(ev & EV_VOICE_RIGHT, EV_VOICE_RIGHT);
+
+    // Drag > 36 px from ear does NOT fire a voice tap.
+    p.now += 700_000_000;
+    finger(&mut d, &mut p, 120, 20, true);
+    p.now += 60_000_000;
+    finger(&mut d, &mut p, 120, 90, true);
+    p.now += 60_000_000;
+    finger(&mut d, &mut p, 120, 90, false);
+    assert_eq!(sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", 0, 0, 0).arg & (EV_VOICE_LEFT | EV_VOICE_RIGHT | EV_HOME), 0);
+
+    // Active dual glow: settle ~250 ms so envelope blooms richly.
+    for _ in 0..8 {
+        p.now += 33_000_000;
+        sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE, 210, 200);
+    }
+    assert!(d.next_tick_ms(p.now, false).is_some_and(|ms| ms <= 50), "animates smoothly while active");
+    let left_px = p.pixel(60, 12);
+    let right_px = p.pixel(660, 12);
+    let (lr, lg, lb) = ((left_px >> 16) & 0xff, (left_px >> 8) & 0xff, left_px & 0xff);
+    let (rr, rg, rb) = ((right_px >> 16) & 0xff, (right_px >> 8) & 0xff, right_px & 0xff);
+    assert!(lr > lg && lg > lb, "left ear should be warm orange-amber, got rgb({lr},{lg},{lb})");
+    assert!(rb > rg && rg > rr, "right ear should be cool cobalt-cyan, got rgb({rr},{rg},{rb})");
+    assert_eq!(p.pixel(360, 12), ui::HOME_BAND_BG, "center camera cutout stays untouched");
+    dump("voice_home_both", &p);
+
+    // Muted: left ear stays warm orange, right ear collapses to resting hairline.
+    p.now += 33_000_000;
+    sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE | VOICE_MUTED, 210, 200);
+    assert_eq!(p.pixel(560, 35), ui::VOICE_REST_COLOR, "muted right ear shows resting hairline");
+    assert_eq!(p.pixel(660, 12), ui::HOME_BAND_BG, "muted right ear clears glow");
+    dump("voice_home_muted", &p);
+
+    // Dark app with active dual glow: both glows render cleanly over dark BAND_BG.
+    p.surface.fill(0xff14_121a);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..8 {
+        p.now += 33_000_000;
+        sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "SETTINGS", VOICE_ACTIVE, 220, 220);
+    }
+    dump("voice_dark_both", &p);
 }

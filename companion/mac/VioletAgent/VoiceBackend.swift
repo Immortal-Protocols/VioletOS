@@ -29,7 +29,7 @@ protocol VoiceBackend: AnyObject {
 
     func feed(_ pcm: Data)
     func phone(online: Bool)
-    func setListening(_ listening: Bool, explicitToggle: Bool)
+    func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool)
     func client(_ msg: [String: Any])
     func text(_ t: String)
     func interrupt()
