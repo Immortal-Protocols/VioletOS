@@ -3,7 +3,9 @@
 //! below run them (`make test-unit`).
 //!
 //! Core 0 holds the services and the Open Runtime, core 1 the app in front,
-//! and background apps share every core from 2 up. With one or two cores a
+//! and background apps share every core from 2 up. With four cores or more
+//! Storage and Radio leave core 0 for cores 2 and 3, which they share with
+//! the background apps placed there (system/supervisor/service_core.h). With one or two cores a
 //! tier's core folds onto the ones that exist (sys.rs `tcb_schedule`).
 
 /// The most cores the Open Runtime places threads on. The supervisor hands

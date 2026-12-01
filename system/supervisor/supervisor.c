@@ -3,6 +3,7 @@
 #include "../../platform/sel4/board/memory.h"
 #include "tasks.h"
 #include "mcs.h"
+#include "service_core.h"
 #include <stddef.h>
 
 #if VM_AARCH64 && defined(VIOLET_MOTO)
@@ -228,10 +229,15 @@ static seL4_CPtr root_reply;
 // 10 ms budget every 10 ms, which is round robin with the 10 ms timeslice the
 // kernel used before MCS. The Open Runtime gives app threads other budgets.
 enum { ROUND_ROBIN_US = 10000 };
-static void give_time(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep) {
+// On `core`: a scheduling context configured through that core's
+// SchedControl runs its thread there.
+static void give_time_on(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep, unsigned core) {
   seL4_CPtr sc = allocate(ram, seL4_SchedContextObject, seL4_MinSchedContextBits);
-  check(seL4_SchedControl_ConfigureFlags(boot->schedcontrol.start, sc, ROUND_ROBIN_US, ROUND_ROBIN_US, 0, 0, 0));
+  check(seL4_SchedControl_ConfigureFlags(boot->schedcontrol.start + core, sc, ROUND_ROBIN_US, ROUND_ROBIN_US, 0, 0, 0));
   check(seL4_TCB_SetSchedParams(tcb, seL4_CapInitThreadTCB, 0, priority, sc, fault_ep));
+}
+static void give_time(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep) {
+  give_time_on(tcb, priority, fault_ep, 0);
 }
 #endif
 // The Open Runtime's timer interrupt handler and Touch's (handset), deleted
@@ -659,6 +665,10 @@ static void prepare_process(unsigned id) {
   }
   private_page(p, IPC_BUFFER, 0, 0, false);
   grant(t, FAULT_SLOT, life, 16 + id, false);
+  // Storage and Radio on cores of their own when there are enough (service_core.h).
+  unsigned core = service_core(id == STORAGE ? SERVICE_CORE_STORAGE : id == RADIO ? SERVICE_CORE_RADIO : 0,
+                               (unsigned)boot->numNodes);
+  (void)core;
   seL4_Word guard = seL4_CNode_CapData_new(0, SEL4_DEPTH - t->cap_bits).words[0];
 #ifdef CONFIG_KERNEL_MCS
   check(seL4_TCB_Configure(t->thread, t->caps, guard, t->pd, 0, IPC_BUFFER, t->ipc));
@@ -666,13 +676,17 @@ static void prepare_process(unsigned id) {
   seL4_CPtr fault = next_slot++;
   check(seL4_CNode_Mint(seL4_CapInitThreadCNode, fault, SEL4_DEPTH, seL4_CapInitThreadCNode, life, SEL4_DEPTH,
                         seL4_CapRights_new(1, 0, 0, 1), 16 + id));
-  give_time(t->thread, 100, fault);
+  give_time_on(t->thread, 100, fault, core);
   seL4_CPtr reply = create(ram, seL4_ReplyObject);
   check(seL4_CNode_Move(t->caps, REPLY_SLOT, t->cap_bits, seL4_CapInitThreadCNode, reply, SEL4_DEPTH));
 #else
   check(seL4_TCB_Configure(t->thread, FAULT_SLOT, t->caps, guard, t->pd, 0,
                            IPC_BUFFER, t->ipc));
   check(seL4_TCB_SetPriority(t->thread, seL4_CapInitThreadTCB, 100));
+#ifdef CONFIG_ENABLE_SMP_SUPPORT
+  // A core the kernel refuses leaves the thread on core 0.
+  if (core) (void)seL4_TCB_SetAffinity(t->thread, core);
+#endif
 #endif
 }
 // The timekeeper (timekeeper_thread.h): one thread that owns the user timer,
@@ -1966,9 +1980,9 @@ static void wire(void) {
     check(seL4_TCB_SetPriority(procs[BT].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
     // Its own thread (slot BT_SLOT_TCB), allowed up to that priority: it
     // gathers its random seed's timer jitter at the services' priority (100),
-    // where a yield lets Storage, Radio, USB Diagnostics and this supervisor
-    // run, never at 150, where it would hold them all off core 0
-    // (services/bluetooth/seed.rs).
+    // where a yield lets USB Diagnostics and this supervisor run (and Storage
+    // and Radio with fewer than four cores, service_core.h), never at 150,
+    // where it would hold them all off core 0 (services/bluetooth/seed.rs).
     check(seL4_TCB_SetMCPriority(procs[BT].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
     check(seL4_CNode_Copy(procs[BT].task.caps, BT_SLOT_TCB, CAP_BITS, seL4_CapInitThreadCNode,
                           procs[BT].task.thread, SEL4_DEPTH, seL4_AllRights));
