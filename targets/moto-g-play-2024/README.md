@@ -328,11 +328,12 @@ Measured on November 30, 2026 on ZY22N3S4JG (RAM trials with `fastboot boot`), a
 | --- | --- | --- | --- |
 | main at `bd68ec7` | 13.7-14.2 Mbps | 7 ms | 1.1-1.3% |
 | DFS scan, 5 GHz first, 32-frame queue, no receive naps | 26.7-27.4 Mbps | 2-5 ms | 0 |
+| And 64 KiB socket rings | 41.5-42.3 Mbps | 10-15 ms | 0 |
 
 - **Band.** The WMI scan ([modem_smem.c](wlan/modem_smem.c)) listens on DFS channels 52-64 and 100-144 as well (passive, DFS-flagged), Settings lists a network's 5 GHz row first, and a network saved on its 2.4 GHz radio is joined on a 5 GHz one with the same name and security ([scan.rs](wlan/scan.rs) `faster`).
 - **Receive path.** `radio_l2_recv` no longer naps 1 ms when its queue is empty (it did after every batch of frames), Radio's loop naps only when a pass took no frames ([service.rs](wlan/service.rs)), and the queue of received Ethernet frames holds 32 instead of 8 ([fogona-wpa-wire.inc](wlan/fogona-wpa-wire.inc)): one HTT indication carries many, and past the queue they were dropped and resent.
-- **Now the limit:** the 16 KiB TCP window (the narrow socket layout, [net.rs](../../runtime/open/net.rs)): 16 KiB a round trip. On the Moto G Pure the AArch64 supervisor maps 64 KiB rings from spare untypeds; here the rings sit in the fixed `fg_ram_devices` rows at `0xc5230000`, and wider ones need 2.3 MiB of free physical memory placed in this board's map.
-- **802.11n** (HT20 in the vdev's channel and the peer's WMI_PEER_ASSOC: QoS and HT flags, MCS 0-7, the short guard interval) was tried and measured 21.7-23.8 Mbps at the same window, so it is not in this build. It is worth trying again with a wider window; the firmware handles block-ack sessions itself.
+- **Window.** Open apps' sockets have 64 KiB receive rings here too (`wide_sockets` in [net.rs](../../runtime/open/net.rs), `VIOLET_WIDE_SOCKETS` for Radio's [sockets.c](../moto-g-pure/ip/sockets.c) and lwIP's window). The 0x24d000-byte region sits in clean DRAM at `0xc4000000` (`FG_PA_NET`, below the scratch region), mapped by the first rows of `fg_ram_devices`, and the [loader](loader/loader.c) zeroes it at every boot so no slot of an earlier boot survives. With it the round trip grows to 10-15 ms with no loss: frames now queue in Radio's own receive path rather than on the air.
+- **802.11n** (HT20 in the vdev's channel and the peer's WMI_PEER_ASSOC: QoS and HT flags, MCS 0-7, the short guard interval, values from Linux's ath10k) was tried at both windows: 21.7-23.8 Mbps at 16 KiB and 36.7-37.0 Mbps at 64 KiB, below legacy rates each time, so it is not in this build. The firmware handles block-ack sessions itself.
 
 ### Kernel console freeze
 

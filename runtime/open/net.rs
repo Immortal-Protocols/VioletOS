@@ -89,7 +89,7 @@ pub mod host {
 pub const SLOTS: usize = slots::SLOTS;
 const TX: u32 = 8192;
 /// The receive ring, which is also each connection's TCP window in Radio
-/// (lwipopts.h): 64 KiB on the AArch64 Moto G Pure (`wide_sockets`, Radio's
+/// (lwipopts.h): 64 KiB on the AArch64 handsets (`wide_sockets`, Radio's
 /// VIOLET_WIDE_SOCKETS), which maps the larger region; 16 KiB elsewhere.
 #[cfg(not(wide_sockets))]
 const RX: u32 = 16384;

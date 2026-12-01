@@ -262,7 +262,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                           "-I", wlan, "-c", wlan / source, "-o", obj])
             radio_objects.append(obj)
         radio_objects.extend(supplicant_objects(REPO, out, common))
-        radio_objects.extend(ip_objects(REPO, out, common))
+        # Wide socket rings (runtime/open/net.rs `wide_sockets`, fogona_supervisor.h).
+        radio_objects.extend(ip_objects(REPO, out, [*common, "-DVIOLET_WIDE_SOCKETS"]))
         sys.path.insert(0, str(REPO / "services/radio"))
         from build_tls import build as radio_tls
         radio_objects.extend(radio_tls(REPO, out, common))

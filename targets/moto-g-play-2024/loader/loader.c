@@ -1,6 +1,7 @@
 /* VioletOS AArch64 seL4 loader for Moto G Play 2024 (fogona).
  *
  * Entered at EL1 with MMU/D-cache off. Prepares clean DRAM regions for:
+ *   - Open apps' sockets (0xc4000000..0xc424d000), zeroed
  *   - Virtual device + catalog scratch (0xc5000000..0xc5900000), VRK1
  *   - /apps initfs.cpio (0xd0000000)
  *   - seL4 kernel ELF (0xc0000000)
@@ -33,6 +34,10 @@ typedef unsigned char u8;
 
 #define SCRATCH_PA   0xc5000000ul
 #define SCRATCH_SIZE 0x00900000ul
+/* Open apps' sockets (fogona_supervisor.h FG_PA_NET, NET_EXTENT): zeroed so
+   no slot of an earlier boot survives a restart. */
+#define NET_PA       0xc4000000ul
+#define NET_SIZE     0x0024d000ul
 #define ROOT_KEY_PA  0xc5013000ul
 #define APPS_PA      0xd0000000ul
 
@@ -214,6 +219,7 @@ static void el1_main(u64 unused) {
 
     inv_range(k_pbase, ui_end);
     inv_range(SCRATCH_PA, SCRATCH_PA + SCRATCH_SIZE);
+    inv_range(NET_PA, NET_PA + NET_SIZE);
     inv_range(APPS_PA, apps_end);
 #ifdef FOGONA_WLAN_LOADER
     inv_range(FG_WLAN_FIRMWARE, FG_WLAN_FIRMWARE + FG_WLAN_FW_BYTES);
@@ -600,6 +606,7 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 
     /* 1. Zero virtual device + catalog scratch region and install the developer VRK1. */
     fast_zero(SCRATCH_PA, SCRATCH_SIZE);
+    fast_zero(NET_PA, NET_SIZE);
 #ifdef FOGONA_DAILY_AUDIO
     /* Publish capability to Audio only if GLINK mapped the PCM pool this boot. */
     *(volatile u32 *)0xc5204040ul = wlan->codec_ready;

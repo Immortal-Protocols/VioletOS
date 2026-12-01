@@ -120,15 +120,15 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
 // An AArch64 catalog with an Open Runtime and no bridge is refused (parse);
 // the 32-bit Open Runtime keeps its sockets itself and its catalog has no bridge.
 // The open apps' socket region (runtime/open/net.rs): wider rings on the
-// AArch64 handset (see where it is mapped).
-#if defined(VIOLET_MOTO) && VM_AARCH64
+// AArch64 handsets (see where they are mapped; fogona_supervisor.h's rows).
+#if (defined(VIOLET_MOTO) && VM_AARCH64) || defined(VIOLET_FOGONA)
 #define NET_EXTENT 0x24d000u
 #else
 #define NET_EXTENT 0xd0000u
 #endif
 enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BYTES = 0x100000,
        NET_WINDOW = 0x09300000, OPEN_NET_WINDOW = 0x09190000, NET_WINDOW_PAGES = 16,
-       NET_PAGES = 0x09400000, NET_PAGES_END = 0x094d0000, NET_BT = 0x09440000, NET_BT_END = 0x09443000 };
+       NET_PAGES = 0x09400000, NET_PAGES_END = 0x09400000 + NET_EXTENT, NET_BT = 0x09440000, NET_BT_END = 0x09443000 };
 // The Bluetooth service (23, services/bluetooth/process.rs), AArch64 only:
 // the HCI multiplexer and the Bluetooth host. It maps the two HCI pages
 // Radio serves the controller through (on QEMU plain memory: no
