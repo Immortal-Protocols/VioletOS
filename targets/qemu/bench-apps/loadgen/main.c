@@ -10,6 +10,10 @@
  * A probe thread in the parent times one cheap call (getppid) every 2 ms:
  * that is what any app on the phone would see while this runs.
  *
+ * In the last window a process holding 64 MiB forks a child that exits at
+ * once, as a browser starting a helper might: how long the fork and the
+ * child's end take, and what the probe saw meanwhile.
+ *
  * Every 10 s, and at the end, it prints one line to the Open Runtime's log:
  *   load: t=S rtt/s=N rtt_p50_us=.. rtt_p99_us=.. probe_p50_us=.. probe_p99_us=.. probe_max_us=..
  */
@@ -32,7 +36,9 @@
 #define WORKERS 2
 #define IDLERS 8
 #define MSG 512
-#define SECONDS 40
+#define SECONDS 50
+#define STALL_AT 42
+#define BIG (64 << 20)
 #define WINDOW 10
 #define MAX_SAMPLES 200000
 
@@ -226,6 +232,30 @@ static void loop_report(const char *what) {
     close(fd);
 }
 
+/* At STALL_AT seconds: fork with 64 MiB of touched memory, then reap the child. */
+static uint64_t start_us;
+static void *staller(void *arg) {
+    (void)arg;
+    char *big = malloc(BIG);
+    if (!big)
+        return NULL;
+    memset(big, 1, BIG);
+    while (now_us() - start_us < (uint64_t)STALL_AT * 1000000)
+        usleep(50000);
+    uint64_t t0 = now_us();
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(big[12345] == 1 ? 0 : 1);
+    uint64_t t1 = now_us();
+    int status = 0;
+    waitpid(pid, &status, 0);
+    uint64_t t2 = now_us();
+    printf("load: stall fork_ms=%u reap_ms=%u child_status=%d\n", (unsigned)((t1 - t0) / 1000), (unsigned)((t2 - t1) / 1000), status);
+    fflush(stdout);
+    free(big);
+    return NULL;
+}
+
 static int cmp(const void *a, const void *b) {
     uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
     return x < y ? -1 : x > y;
@@ -280,6 +310,8 @@ int main(void) {
     pthread_create(&t, NULL, prober, NULL);
     loop_report(NULL);
     uint64_t start = now_us();
+    start_us = start;
+    pthread_create(&t, NULL, staller, NULL);
     int all_rtt = 0;
     for (int s = WINDOW; s <= SECONDS; s += WINDOW) {
         while (now_us() - start < (uint64_t)s * 1000000)

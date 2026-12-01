@@ -79,7 +79,7 @@ until("Home", lambda: home_shown() > 0, 120)
 time.sleep(3)
 open_icon("loadgen")
 until("the load started", lambda: "load: start" in everything(), 60)
-until("the load finished", lambda: "load: done" in everything(), 180)
+until("the load finished", lambda: "load: done" in everything(), 240)
 lines = [l for l in everything().splitlines() if "load: " in l]
 open(os.environ["BENCH_OUT"], "w").write("\n".join(lines) + "\n")
 '''
@@ -109,6 +109,8 @@ def parse(lines):
             pending = None
         elif line.startswith("load: done"):
             out["done"] = words(line)
+        elif line.startswith("load: stall"):
+            out["stall"] = words(line)
     return out
 
 
@@ -130,12 +132,13 @@ def boot_once():
 
 
 def summary(runs):
-    """Medians over every window of every run (the first window warms up and is left out)."""
-    ws = [w for r in runs for w in r["windows"][1:]] or [w for r in runs for w in r["windows"]]
+    """Medians over the steady windows of every run: the first warms up and
+    is left out, and the last holds the fork (reported apart, `stall`)."""
+    ws = [w for r in runs for w in r["windows"][1:-1]] or [w for r in runs for w in r["windows"]]
     keys = ["rtt/s", "rtt_p50_us", "rtt_p99_us", "probe_p50_us", "probe_p99_us", "probe_max_us",
             "loop_events/s", "loop_busy_pct", "loop_serve_us_per_event", "loop_other_us_per_event",
             "loop_wait_us_per_pass", "loop_rechecks_per_pass", "loop_rechecks_per_event", "loop_slowest_pass_us",
-            "loop_pm_per_event_x10", "loop_pm_us_each", "loop_sentinel_per_event_x10", "loop_sentinel_us_each"]
+            "loop_slowest_event_us", "loop_slowest_poll_us", "loop_reliefs/s", "loop_relief_us_each", "loop_rest_us_per_pass", "loop_pm_per_event_x10", "loop_pm_us_each", "loop_sentinel_per_event_x10", "loop_sentinel_us_each"]
     return {k: int(statistics.median(w.get(k, 0) for w in ws)) for k in keys}
 
 
@@ -152,10 +155,18 @@ def main():
         subprocess.run(["make", "qemu-image"], cwd=ROOT, env=env, check=True)
     runs = [boot_once() for _ in range(a.runs)]
     result = {"label": a.label, "summary": summary(runs), "idle": runs[0]["idle"], "runs": runs}
+    # The fork window: the fork itself, the child's end, and the worst the probe and a pass saw.
+    stalls = [dict(r.get("stall", {}), probe_max_us=r["windows"][-1]["probe_max_us"], slowest_pass_us=r["windows"][-1].get("loop_slowest_pass_us"),
+                   slowest_event_us=r["windows"][-1].get("loop_slowest_event_us"), slowest_event_nr=r["windows"][-1].get("loop_slowest_event_nr"),
+                   slowest_poll_us=r["windows"][-1].get("loop_slowest_poll_us"))
+              for r in runs if r["windows"]]
+    result["stall"] = stalls
     out = ROOT / "build/bench" / f"loop-{a.label}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(result, indent=1))
     print(f"loop bench ({a.label}, {a.runs} run(s)): " + " ".join(f"{k}={v}" for k, v in result["summary"].items()))
+    for st in result["stall"]:
+        print("fork window: " + " ".join(f"{k}={v}" for k, v in st.items()))
     if result["idle"]:
         print("idle: " + " ".join(f"{k}={v}" for k, v in result["idle"].items()))
     for w in runs[-1]["windows"][-1:]:

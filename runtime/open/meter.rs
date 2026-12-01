@@ -63,6 +63,16 @@ pub struct Meter {
     pub woken: u64,
     pub slept_ns: u64,
     pub slowest_pass_ns: u64,
+    /// The longest single event and what it was.
+    pub slowest_event: (u64, u32),
+    /// The longest housekeeping poll (mod.rs `poll_runtime`).
+    pub slowest_poll_ns: u64,
+    /// Times the loop stepped down for the services on its core (cores.rs
+    /// RELIEF_NS), and the time that took.
+    pub reliefs: u64,
+    pub relief_ns: u64,
+    /// Time in the rest of a pass: polls, ticks, presents, the lifecycle.
+    pub rest_ns: u64,
 }
 
 impl Meter {
@@ -74,6 +84,9 @@ impl Meter {
             return;
         }
         let n = core::mem::replace(&mut self.current, OTHER);
+        if ns > self.slowest_event.0 {
+            self.slowest_event = (ns, n);
+        }
         if let Some(c) = self.calls.iter_mut().find(|c| c.0 == n) {
             c.1 += 1;
             c.2 += ns;
@@ -107,7 +120,7 @@ impl Meter {
         let busy = elapsed.saturating_sub(self.slept_ns);
         let per = |a: u64, b: u64| if b == 0 { 0 } else { a / b };
         format!(
-            "loop secs={} passes/s={} events/s={} busy_pct={} serve_us_per_event={} other_us_per_event={} wait_us_per_pass={} rechecks_per_pass={} rechecks_per_event={} woken/s={} slowest_pass_us={} pm_per_event_x10={} pm_us_each={} sentinel_per_event_x10={} sentinel_us_each={} top={}\n",
+            "loop secs={} passes/s={} events/s={} busy_pct={} serve_us_per_event={} other_us_per_event={} wait_us_per_pass={} rechecks_per_pass={} rechecks_per_event={} woken/s={} slowest_pass_us={} slowest_event_us={} slowest_event_nr={} slowest_poll_us={} reliefs/s={} relief_us_each={} rest_us_per_pass={} pm_per_event_x10={} pm_us_each={} sentinel_per_event_x10={} sentinel_us_each={} top={}\n",
             elapsed / 1_000_000_000,
             per(self.passes * 1_000_000_000, elapsed),
             per(self.events * 1_000_000_000, elapsed),
@@ -119,6 +132,12 @@ impl Meter {
             per(self.rechecks, self.events),
             per(self.woken * 1_000_000_000, elapsed),
             self.slowest_pass_ns / 1000,
+            self.slowest_event.0 / 1000,
+            self.slowest_event.1 as i64,
+            self.slowest_poll_ns / 1000,
+            per(self.reliefs * 1_000_000_000, elapsed),
+            per(self.relief_ns / 1000, self.reliefs),
+            per(self.rest_ns / 1000, self.passes),
             per(pm.0 * 10, self.events),
             per(pm.1 / 1000, pm.0),
             per(sentinel.0 * 10, self.events),
@@ -143,7 +162,8 @@ mod tests {
         assert!(r.contains("passes/s=1000 events/s=2000 busy_pct=50"), "{}", r);
         assert!(r.contains("serve_us_per_event=100 other_us_per_event=150"), "{}", r);
         assert!(r.contains("wait_us_per_pass=100 rechecks_per_pass=50 rechecks_per_event=25"), "{}", r);
-        assert!(r.contains("slowest_pass_us=3000 pm_per_event_x10=20 pm_us_each=10"), "{}", r);
+        assert!(r.contains("slowest_pass_us=3000 slowest_event_us=150 slowest_event_nr=3"), "{}", r);
+        assert!(r.contains("pm_per_event_x10=20 pm_us_each=10"), "{}", r);
         assert!(r.contains("top=3:1000:150,fault:1000:50"), "{}", r);
     }
 

@@ -1768,6 +1768,7 @@ impl Runtime {
                 self.meter.slowest_pass_ns = self.meter.slowest_pass_ns.max(now.wrapping_sub(self.stats.pass_start));
             }
             self.stats.pass_start = now;
+            let rest = sys::now_ns();
             // Poll Runtime often while an app runs or the app list is on screen;
             // otherwise rarely, so an idle Open Runtime costs the other processes little.
             let busy = self.focused || self.apps.iter().any(|a| a.is_some());
@@ -1775,7 +1776,9 @@ impl Runtime {
             if now.wrapping_sub(self.last_poll) >= interval {
                 self.last_poll = now;
                 self.poll_runtime();
-                self.stats.slowest_poll = self.stats.slowest_poll.max(sys::now_ns().wrapping_sub(now));
+                let took = sys::now_ns().wrapping_sub(now);
+                self.stats.slowest_poll = self.stats.slowest_poll.max(took);
+                self.meter.slowest_poll_ns = self.meter.slowest_poll_ns.max(took);
             }
             self.power_tick(now);
             self.drain_touch();
@@ -1806,6 +1809,7 @@ impl Runtime {
                 }
             }
             let t = sys::now_ns();
+            self.meter.rest_ns += t.wrapping_sub(rest);
             self.check_waiters();
             self.meter.wait_ns += sys::now_ns().wrapping_sub(t);
             if now.wrapping_sub(self.last_sentinel) >= 100_000_000 {
@@ -1821,7 +1825,10 @@ impl Runtime {
                 // An app on another core can keep this loop busy, above the
                 // services on their own core: let them run once.
                 busy_since = 0;
+                let t = sys::now_ns();
                 sys::relieve();
+                self.meter.reliefs += 1;
+                self.meter.relief_ns += sys::now_ns().wrapping_sub(t);
             }
         }
     }
