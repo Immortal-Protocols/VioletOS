@@ -248,6 +248,7 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<
         let mut wrote = false;
         loop {
             match outgoing.try_recv() {
+                Ok(m) if m.is_empty() => continue,
                 Ok(m) => {
                     s.write_all(&frame(2, &m))?;
                     wrote = true;
@@ -435,12 +436,16 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
             break Err(io::Error::other(why));
         }
         let first = match outgoing.recv_timeout(Duration::from_millis(200)) {
+            Ok(m) if m.is_empty() => continue,
             Ok(m) => m,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => break Ok(()),
         };
         let mut batch = Vec::new();
         let add = |b: &mut Vec<u8>, m: &[u8]| {
+            if m.is_empty() {
+                return;
+            }
             b.push(2);
             b.extend_from_slice(&(m.len() as u32).to_be_bytes());
             b.extend_from_slice(m);
@@ -497,7 +502,7 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
             } else {
                 session(&url, &path, &events, &rx)
             };
-            match r {
+            let net_down = match r {
                 Ok(()) => return,
                 Err(e) if !polling && e.to_string().starts_with(REFUSED) => {
                     println!("agent: the relay refuses WebSockets; polling over HTTP");
@@ -505,24 +510,40 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
                     continue;
                 }
                 Err(e) => {
+                    let down = e.raw_os_error() == Some(101) || e.kind() == io::ErrorKind::NetworkUnreachable;
                     if events.send(Net::Lost(e.to_string())).is_err() {
                         return;
                     }
+                    down
                 }
-            }
+            };
             if started.elapsed() > Duration::from_secs(30) {
                 wait = Duration::from_secs(1);
             }
-            // Wait, but notice the app hanging up.
+            if net_down {
+                wait = wait.min(Duration::from_secs(2));
+            }
+            // Wait, but notice the app hanging up (or an empty nudge to retry right away).
             let until = Instant::now() + wait;
+            let mut nudged = false;
             while Instant::now() < until {
                 match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(m) if m.is_empty() => {
+                        nudged = true;
+                        break;
+                    }
                     Ok(_) => {} // nothing to send to while offline
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => return,
                 }
             }
-            wait = (wait * 2).min(Duration::from_secs(30));
+            wait = if nudged {
+                Duration::from_secs(1)
+            } else if net_down {
+                Duration::from_secs(2)
+            } else {
+                (wait * 2).min(Duration::from_secs(30))
+            };
         }
     });
     tx

@@ -25,21 +25,24 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private var task: URLSessionWebSocketTask?
     private var wsReady = false
     private var connecting = false
+    private var isMuted = false
     private var stopped = false
     private var phoneOnline = false
     private var startedAt = Date()
     private var wakeCooldownUntil = Date.distantPast
     private var heartbeatTimer: Timer?
+    private var silenceTimer: Timer?
+    private var lastAudioSentAt = Date.distantPast
+    private var lastFeedAt = Date.distantPast
     private var pendingText: String?
 
-    // Audio uplink state: 16 kHz s16le -> AGC -> 24 kHz s16le -> 100 ms chunks (4800 bytes)
+    // Audio uplink state: 16 kHz s16le -> AGC -> 24 kHz s16le -> strict 1.00x paced 100 ms chunks
     private var recentPeak: Float = 0.01
     private var gain: Float = 8
     private var lastSample: Float = 0
     private var uplinkBuffer = Data()
-    private var preRollBuffer = Data()
-    private let uplinkChunkBytes = 4800      // 100 ms at 24 kHz mono s16le
-    private let maxPreRollBytes = 4800 * 15  // up to 1.5 s buffered while WebSocket connects
+    private let uplinkChunkBytes = 4800        // 100 ms at 24 kHz mono s16le
+    private let maxUplinkBufferBytes = 4800 * 6 // cap queue at 600 ms to keep latency low & never burst
 
     // Transcript & playback state
     private var segment: UInt32 = 1
@@ -49,6 +52,25 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private var assistantBuffer = ""
     private var replySeq = 0
     private var currentReplyId = "bro-0"
+
+    // Downlink audio jitter buffer, silence gate, & loudness boost:
+    // OpenAI Live streams 24 kHz PCM continuously (even when silent/comfort-noise).
+    // Gate out silent deltas so we never flood Moto's UDP link or keep Moto's
+    // speaker/echo-gate locked on when Bro isn't speaking.
+    private var downlinkBuffer = Data()
+    private var downlinkFlushWork: DispatchWorkItem?
+    private var speakerReleaseWork: DispatchWorkItem?
+    private var downlinkPrebuffered = false
+    private var downlinkHangover = 0            // 100 ms OpenAI Live chunks of natural speech tail
+    private let downlinkSpeechThreshold: Float = 0.008 // ~-42 dBFS raw OpenAI Live peak (blocks silence, keeps soft consonants)
+    private let downlinkPrebufferBytes = 14400  // 300 ms opening jitter cushion @ 24 kHz s16le
+    private let downlinkStreamBytes = 9600      // 200 ms chunks (2 x 4800B OpenAI Live deltas = 5 records/sec, 3x fewer audio_report ACKs)
+    private let downlinkGain: Float = 5.5       // ~+15 dB boost with smooth tanh soft-limiting
+    private var lastPartialSentAt = Date.distantPast
+    private var lastStatusSent = ""
+    private var lastModelLabel = "Bro"
+    private var suppressDownlinkUntilNextTurn = false
+    private var suppressedSilentChunks = 0
 
     private let endpointURL: URL = {
         let raw = ProcessInfo.processInfo.environment["BRO_VOICE_URL"] ?? "wss://127.0.0.1:9443/violet/voice"
@@ -73,7 +95,8 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         disconnectSocket()
         wakeCooldownUntil = Date().addingTimeInterval(cooldown)
         ready = !stopped
-        onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": note])
+        onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": note,
+               "stateLabel": "Bro is in standby — tap Moto orb to talk"])
         onBus(["kind": "status", "state": "listening"])
     }
 
@@ -109,15 +132,26 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private func disconnectSocket() {
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
+        silenceTimer?.invalidate()
+        silenceTimer = nil
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
         session?.invalidateAndCancel()
         session = nil
         wsReady = false
         connecting = false
+        isMuted = false
         speaking = false
         uplinkBuffer.removeAll(keepingCapacity: true)
-        preRollBuffer.removeAll(keepingCapacity: true)
+        downlinkFlushWork?.cancel()
+        downlinkFlushWork = nil
+        speakerReleaseWork?.cancel()
+        speakerReleaseWork = nil
+        downlinkBuffer.removeAll(keepingCapacity: true)
+        downlinkPrebuffered = false
+        downlinkHangover = 0
+        suppressDownlinkUntilNextTurn = false
+        suppressedSilentChunks = 0
     }
 
     private func startHeartbeat() {
@@ -129,6 +163,36 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                     DispatchQueue.main.async { self.handleEnd("Bro WebSocket ping failed", cooldown: 2.5) }
                 }
             }
+        }
+        // Strict <= 1.00x real-time uplink pacer (max one 100 ms chunk per 100 ms).
+        // Never zero-pads a partial chunk mid-word when Moto audio arrives with jitter;
+        // only pads silence after 250 ms without new Moto audio so VAD detects end-of-turn cleanly.
+        silenceTimer?.invalidate()
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self, self.wsReady, !self.stopped else { return }
+            let chunk: Data
+            if self.isMuted {
+                // Match PixelVoiceWatch.swift: keep OpenAI Live's input audio clock ticking
+                // with zeroed silence while muted so VAD never stalls waiting for trailing silence.
+                chunk = Data(count: self.uplinkChunkBytes)
+            } else if self.uplinkBuffer.count >= self.uplinkChunkBytes {
+                chunk = Data(self.uplinkBuffer.prefix(self.uplinkChunkBytes))
+                self.uplinkBuffer.removeFirst(self.uplinkChunkBytes)
+            } else if Date().timeIntervalSince(self.lastFeedAt) >= 0.25 {
+                if !self.uplinkBuffer.isEmpty {
+                    var padded = self.uplinkBuffer
+                    self.uplinkBuffer.removeAll(keepingCapacity: true)
+                    padded.append(Data(count: self.uplinkChunkBytes - padded.count))
+                    chunk = padded
+                } else {
+                    chunk = Data(count: self.uplinkChunkBytes)
+                }
+            } else {
+                // Mid-stream jitter: wait one tick for the rest of the 100 ms frame instead of chopping words
+                return
+            }
+            self.lastAudioSentAt = Date()
+            self.sendJSON(["type": "session.input_audio.append", "audio": chunk.base64EncodedString()])
         }
     }
 
@@ -195,8 +259,133 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         while uplinkBuffer.count >= uplinkChunkBytes {
             let chunk = uplinkBuffer.prefix(uplinkChunkBytes)
             uplinkBuffer.removeFirst(uplinkChunkBytes)
+            lastAudioSentAt = Date()
             sendJSON(["type": "session.input_audio.append", "audio": chunk.base64EncodedString()])
         }
+    }
+
+    private func rawPeakPCM(_ pcm24k: Data) -> Float {
+        let count = pcm24k.count / 2
+        guard count > 0 else { return 0 }
+        var peak: Float = 0
+        pcm24k.withUnsafeBytes { raw in
+            let s = raw.bindMemory(to: Int16.self)
+            for i in 0..<count {
+                let v = abs(Float(Int16(littleEndian: s[i]))) / 32768.0
+                if v > peak { peak = v }
+            }
+        }
+        return peak
+    }
+
+    private func boostDownlinkPCM(_ pcm24k: Data, applyBoost: Bool) -> Data {
+        guard applyBoost else { return pcm24k }
+        let count = pcm24k.count / 2
+        var out = Data(count: count * 2)
+        let g = downlinkGain
+        pcm24k.withUnsafeBytes { raw in
+            out.withUnsafeMutableBytes { dst in
+                let s = raw.bindMemory(to: Int16.self)
+                let d = dst.bindMemory(to: Int16.self)
+                for i in 0..<count {
+                    let norm = (Float(Int16(littleEndian: s[i])) / 32768.0) * g
+                    // Smooth tanh limiter so quiet speech gets loud while peaks never harshly clip
+                    let shaped = tanh(norm)
+                    d[i] = Int16(max(-32700, min(32700, shaped * 32700.0))).littleEndian
+                }
+            }
+        }
+        return out
+    }
+
+    private func emitStatus(_ state: String) {
+        guard state != lastStatusSent else { return }
+        lastStatusSent = state
+        onBus(["kind": "status", "state": state])
+    }
+
+    private func finishDownlinkTurn() {
+        downlinkFlushWork?.cancel()
+        downlinkFlushWork = nil
+        if !downlinkBuffer.isEmpty {
+            let tail = downlinkBuffer
+            downlinkBuffer.removeAll(keepingCapacity: true)
+            onPCM(segment, tail)
+        }
+        downlinkPrebuffered = false
+        if speaking {
+            speaking = false
+            emitStatus("listening")
+            // Defer both final bubble flush and speaker release by 650 ms so a brief
+            // dramatic breath between sentences never splits one reply into two turns,
+            // while releasing /dev/violet/audio promptly once Bro actually stops speaking.
+            speakerReleaseWork?.cancel()
+            let release = DispatchWorkItem { [weak self] in
+                guard let self, !self.speaking, self.downlinkBuffer.isEmpty else { return }
+                self.flushAssistantTurnIfNeeded(interrupted: false)
+                self.onControl(["type": "stop"])
+            }
+            speakerReleaseWork = release
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: release)
+        }
+    }
+
+    private func enqueueDownlinkAudio(_ pcm24k: Data) {
+        let peak = rawPeakPCM(pcm24k)
+        let isAudible = peak >= downlinkSpeechThreshold
+        if suppressDownlinkUntilNextTurn {
+            if !isAudible {
+                suppressedSilentChunks += 1
+                if suppressedSilentChunks >= 6 {
+                    suppressDownlinkUntilNextTurn = false
+                    suppressedSilentChunks = 0
+                }
+            } else {
+                suppressedSilentChunks = 0
+            }
+            return
+        }
+        if isAudible {
+            downlinkHangover = 8 // 8 x 100 ms = 800 ms bridges natural breaths without splitting turns
+        } else if downlinkHangover > 0 {
+            downlinkHangover -= 1
+        } else {
+            // Bro is silent: drop OpenAI Live's continuous comfort-noise stream so we
+            // don't flood Moto's UDP link or keep Moto's speaker/echo-gate locked on.
+            if speaking || !downlinkBuffer.isEmpty {
+                finishDownlinkTurn()
+            }
+            return
+        }
+
+        if !speaking {
+            speakerReleaseWork?.cancel()
+            speakerReleaseWork = nil
+            speaking = true
+            onBus(["kind": "rose_audio_start"])
+        }
+
+        downlinkBuffer.append(boostDownlinkPCM(pcm24k, applyBoost: isAudible))
+        if !downlinkPrebuffered {
+            if downlinkBuffer.count >= downlinkPrebufferBytes {
+                downlinkPrebuffered = true
+                let burst = downlinkBuffer
+                downlinkBuffer.removeAll(keepingCapacity: true)
+                onPCM(segment, burst)
+            }
+        } else {
+            while downlinkBuffer.count >= downlinkStreamBytes {
+                let chunk = downlinkBuffer.prefix(downlinkStreamBytes)
+                downlinkBuffer.removeFirst(downlinkStreamBytes)
+                onPCM(segment, Data(chunk))
+            }
+        }
+        downlinkFlushWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.finishDownlinkTurn()
+        }
+        downlinkFlushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
     }
 
     private func handleMessage(_ text: String) {
@@ -209,14 +398,17 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             wsReady = true
             connecting = false
             ready = true
+            suppressDownlinkUntilNextTurn = false
+            suppressedSilentChunks = 0
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
             let modelLabel = e["model"] as? String ?? "Bro"
+            lastModelLabel = modelLabel
             onBus(["kind": "ready", "seconds": elapsed, "backend": "bro", "model": modelLabel])
             onBus(["kind": "status", "state": "listening"])
-            if !preRollBuffer.isEmpty {
-                uplinkBuffer.append(preRollBuffer)
-                preRollBuffer.removeAll(keepingCapacity: true)
-                flushUplinkChunks()
+            if isMuted {
+                sendJSON(["type": "session.input_audio.mute"])
+                onBus(["kind": "ready", "seconds": elapsed, "backend": "bro", "model": "Muted",
+                       "stateLabel": "Bro is muted — tap Moto orb to unmute"])
             }
             if let queued = pendingText {
                 pendingText = nil
@@ -225,20 +417,29 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
         case "session.output_audio.delta":
             guard let encoded = e["delta"] as? String, let pcm24k = Data(base64Encoded: encoded), !pcm24k.isEmpty else { return }
-            if !speaking {
-                speaking = true
-                onBus(["kind": "rose_audio_start"])
-            }
-            onPCM(segment, pcm24k)
+            enqueueDownlinkAudio(pcm24k)
 
         case "session.input_transcript.delta":
             let delta = e["delta"] as? String ?? ""
+            if suppressDownlinkUntilNextTurn {
+                suppressDownlinkUntilNextTurn = false
+                suppressedSilentChunks = 0
+            }
             if lastRole != "user" {
-                flushAssistantTurnIfNeeded()
-                if speaking {
+                speakerReleaseWork?.cancel()
+                speakerReleaseWork = nil
+                if speaking || !downlinkBuffer.isEmpty {
+                    downlinkFlushWork?.cancel()
+                    downlinkFlushWork = nil
+                    downlinkBuffer.removeAll(keepingCapacity: true)
+                    downlinkPrebuffered = false
+                    downlinkHangover = 0
                     speaking = false
                     segment &+= 1
+                    flushAssistantTurnIfNeeded(interrupted: true)
                     onControl(["type": "stop"])
+                } else {
+                    flushAssistantTurnIfNeeded()
                 }
                 lastRole = "user"
                 userBuffer = ""
@@ -248,6 +449,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             onBus(["kind": "partial", "text": userBuffer])
 
         case "session.output_transcript.delta":
+            guard !suppressDownlinkUntilNextTurn else { return }
             let delta = e["delta"] as? String ?? ""
             if lastRole != "assistant" {
                 flushUserTurnIfNeeded()
@@ -258,7 +460,11 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                 segment &+= 1
             }
             assistantBuffer += delta
-            onBus(["kind": "rose_partial", "id": currentReplyId, "text": assistantBuffer])
+            let now = Date()
+            if now.timeIntervalSince(lastPartialSentAt) >= 0.25 {
+                lastPartialSentAt = now
+                onBus(["kind": "rose_partial", "id": currentReplyId, "text": assistantBuffer])
+            }
 
         case "watch.progress":
             flushUserTurnIfNeeded()
@@ -300,10 +506,11 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
     // MARK: VoiceBackend
 
-    /// Receives 16 kHz mono s16le PCM from Moto. Only forwards audio while a
-    /// Bro session is active (started via the Moto orb button or typed text).
+    /// Receives 16 kHz mono s16le PCM from Moto. Strictly session-gated (like Pixel):
+    /// only forwards audio while a Bro session is actively open and unmuted; never
+    /// auto-wakes from stray or stale mic packets after the user ends the session.
     func feed(_ pcm: Data) {
-        guard !stopped, (wsReady || connecting), pcm.count >= 2 else { return }
+        guard !stopped, (wsReady || connecting), !isMuted, pcm.count >= 2 else { return }
         let sampleCount = pcm.count / 2
         var peak: Float = 0
         let g = gain
@@ -337,14 +544,10 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         }
         if let last = scaled.last { lastSample = last }
 
-        if wsReady {
-            uplinkBuffer.append(out)
-            flushUplinkChunks()
-        } else if connecting {
-            preRollBuffer.append(out)
-            if preRollBuffer.count > maxPreRollBytes {
-                preRollBuffer.removeFirst(preRollBuffer.count - maxPreRollBytes)
-            }
+        lastFeedAt = Date()
+        uplinkBuffer.append(out)
+        if uplinkBuffer.count > maxUplinkBufferBytes {
+            uplinkBuffer.removeFirst(uplinkBuffer.count - maxUplinkBufferBytes)
         }
     }
 
@@ -355,18 +558,38 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         }
     }
 
-    func setListening(_ listening: Bool, explicitToggle: Bool) {
-        guard !stopped else { return }
+    func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool) {
+        guard !stopped, explicitToggle else { return }
         if !listening {
-            if wsReady {
-                sendJSON(["type": "session.close"])
+            uplinkBuffer.removeAll(keepingCapacity: true)
+            if endSession {
+                isMuted = false
+                if wsReady {
+                    sendJSON(["type": "session.close"])
+                }
+                if task != nil || connecting {
+                    handleEnd("ended", cooldown: 0)
+                }
+            } else {
+                // Mute inside an active Bro session (Pixel-style): keep session alive & mute mic.
+                isMuted = true
+                if wsReady {
+                    sendJSON(["type": "session.input_audio.mute"])
+                }
+                onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": "Muted",
+                       "stateLabel": "Bro is muted — tap Moto orb to unmute"])
             }
-            if task != nil || connecting {
-                handleEnd("muted", cooldown: 0)
-            }
-        } else if explicitToggle {
+        } else {
+            let wasMuted = isMuted
+            isMuted = false
             if task == nil && !connecting {
                 connect()
+            } else if wsReady {
+                if wasMuted {
+                    sendJSON(["type": "session.input_audio.unmute"])
+                }
+                onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": lastModelLabel,
+                       "stateLabel": "Bro is listening (\(lastModelLabel))"])
             }
         }
     }
@@ -383,6 +606,8 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
     func text(_ t: String) {
         guard !stopped else { return }
+        suppressDownlinkUntilNextTurn = false
+        suppressedSilentChunks = 0
         if wsReady {
             sendJSON(["type": "violet.text", "text": t])
         } else {
@@ -392,14 +617,22 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     }
 
     func interrupt() {
-        if wsReady {
-            sendJSON(["type": "session.close"])
-        }
+        // Tap-to-barge cuts off Bro's current playback while keeping the Bro session open & listening.
+        // Closing the session is handled exclusively by setListening(false, explicitToggle: true, endSession: true).
+        downlinkFlushWork?.cancel()
+        downlinkFlushWork = nil
+        speakerReleaseWork?.cancel()
+        speakerReleaseWork = nil
+        downlinkBuffer.removeAll(keepingCapacity: true)
+        downlinkPrebuffered = false
+        downlinkHangover = 0
+        suppressDownlinkUntilNextTurn = true
+        suppressedSilentChunks = 0
         speaking = false
         segment &+= 1
         flushAssistantTurnIfNeeded(interrupted: true)
         onControl(["type": "stop"])
-        handleEnd("ended", cooldown: 3.0)
+        emitStatus("listening")
     }
 
     func rename(_ name: String) {

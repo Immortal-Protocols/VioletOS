@@ -184,6 +184,10 @@ struct Agent {
     built: Option<(String, String)>,
     listening: Arc<AtomicBool>,
     muted: bool,
+    /// User explicitly started a voice session (from Home, top ear, or Agent orb).
+    home_session: bool,
+    /// User tapped Talk before `session` finished connecting; send `mic` as soon as `on_hello` completes.
+    pending_mic_wake: bool,
     focused: bool,
     speech: Sender<voice::Speech>,
     speaking: bool,
@@ -464,6 +468,11 @@ impl Agent {
         let listening = !self.muted;
         let device = if self.emulator { "VioletOS emulator" } else { "Moto G Pure" };
         self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on}));
+        if self.pending_mic_wake || (self.home_session && !self.muted) {
+            self.pending_mic_wake = false;
+            println!("agent: waking Mac voice session after handshake");
+            self.send_json(json!({"t": "mic", "listening": true}));
+        }
         self.python_requested = None;
         self.ensure_python();
         self.update_mic();
@@ -897,6 +906,8 @@ impl Agent {
                 self.stop_speaking(true);
             } else {
                 self.muted = !self.muted;
+                self.home_session = !self.muted;
+                self.pending_mic_wake = !self.muted && self.session.is_none();
                 self.update_mic();
                 let listening = !self.muted;
                 self.send_json(json!({"t": "hello", "listening": listening}));
@@ -1073,18 +1084,10 @@ fn main() {
         });
     }
     let listening = Arc::new(AtomicBool::new(false));
-    let (mic_tx, mic_rx) = mpsc::channel();
+    // Bounded mic queue (6 x 40 ms = 240 ms max) drained directly in the main loop
+    // so stale mic chunks never accumulate into a multi-second backlog.
+    let (mic_tx, mic_rx) = mpsc::sync_channel(6);
     voice::microphone(listening.clone(), mic_tx);
-    {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            for m in mic_rx {
-                if tx.send(Msg::Mic(m)).is_err() {
-                    return;
-                }
-            }
-        });
-    }
     let (speech_tx, speech_rx) = mpsc::channel();
     let (played_tx, played_rx) = mpsc::channel();
     let playing = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1163,6 +1166,8 @@ fn main() {
         listening,
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
         muted: status.get("focused").map_or(false, |v| v != "1"),
+        home_session: false,
+        pending_mic_wake: false,
         // Started behind Home at boot when paired, so not necessarily in front.
         focused: status.get("focused").map_or(true, |v| v == "1"),
         speech: speech_tx,
@@ -1180,102 +1185,125 @@ fn main() {
     let mut c = screen.canvas();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     let mut last_home_ipc = Instant::now() - Duration::from_secs(1);
+    let mut last_voice_pub = Instant::now() - Duration::from_secs(1);
+    let mut last_voice_active = false;
+    let mut mic_glow_level: f32 = 0.0;
     let mut last_cmd = String::new();
     let mut last_ui_pub = String::new();
     let mut last_line_pub = String::new();
-    let mut home_session = false;
     loop {
-        match rx.recv_timeout(Duration::from_millis(66)) {
-            Ok(Msg::Ui(e)) if e.focus_gained() => {
-                a.focused = true;
-                a.update_mic();
-                a.dirty = true;
-            }
-            Ok(Msg::Ui(e)) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
-                a.focused = false;
-                a.update_mic();
-            }
-            Ok(Msg::Ui(e)) if e.kind == violet::device::TOUCH_DOWN => a.tap(e.x, e.y),
-            Ok(Msg::Ui(e)) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => a.ensure_python(),
-            Ok(Msg::Ui(_)) => {}
-            Ok(Msg::Net(gen, e)) if gen == a.generation => a.on_net(e),
-            Ok(Msg::Net(..)) => {}
-            Ok(Msg::Direct(gen, e)) if gen == a.direct_gen => a.on_direct(e),
-            // An old path's leftovers still go through the relay.
-            Ok(Msg::Direct(_, direct::Event::Down(_, unsent))) => {
-                for m in unsent {
-                    a.relay_send(m);
+        let mut first = match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(m) => Some(m),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(_) => return,
+        };
+        let mut handled = 0usize;
+        while let Some(msg) = first.take().or_else(|| if handled < 16 { rx.try_recv().ok() } else { None }) {
+            handled += 1;
+            match msg {
+                Msg::Ui(e) if e.focus_gained() => {
+                    a.focused = true;
+                    a.update_mic();
+                    a.dirty = true;
                 }
-            }
-            Ok(Msg::Direct(..)) => {}
-            Ok(Msg::Scan(s)) => a.on_scan(s),
-            Ok(Msg::Phone(id, result)) => a.send_json(json!({"t": "phone_result", "id": id, "result": result})),
-            Ok(Msg::Local(result)) => {
-                a.local_pending = false;
-                if !a.paired() {
-                    match result {
-                        Ok(invitation) => { a.invitation = Some(invitation); a.connect(); }
-                        Err(why) => { a.status = why; a.dirty = true; }
+                Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
+                    a.focused = false;
+                    a.update_mic();
+                }
+                Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => a.tap(e.x, e.y),
+                Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => a.ensure_python(),
+                Msg::Ui(_) => {}
+                Msg::Net(gen, e) if gen == a.generation => a.on_net(e),
+                Msg::Net(..) => {}
+                Msg::Direct(gen, e) if gen == a.direct_gen => a.on_direct(e),
+                // An old path's leftovers still go through the relay.
+                Msg::Direct(_, direct::Event::Down(_, unsent)) => {
+                    for m in unsent {
+                        a.relay_send(m);
                     }
                 }
-            }
-            Ok(Msg::Mic(voice::Mic::Samples(pcm, peak))) => {
-                if a.session.is_some() && a.listening.load(Ordering::Relaxed) {
-                    let level = playing.load(Ordering::Relaxed).min(u32::from(u16::MAX)) as u16;
-                    match a.gate.feed(pcm, peak, level) {
-                        voice::Gated::Audio(chunks) => {
-                            if a.silence > 0 {
-                                let n = std::mem::take(&mut a.silence);
-                                a.send(0x23, &n.to_le_bytes());
-                            }
-                            for c in chunks {
-                                let enc = voice::mulaw(&c);
-                                a.mic_bytes += enc.len() as u64;
-                                a.send(0x22, &enc);
-                            }
-                        }
-                        voice::Gated::Silence(0) => {}
-                        // Silence goes as one count every 200 ms.
-                        voice::Gated::Silence(n) => {
-                            a.silence += n;
-                            if a.silence >= 3200 {
-                                let n = std::mem::take(&mut a.silence);
-                                a.send(0x23, &n.to_le_bytes());
-                            }
+                Msg::Direct(..) => {}
+                Msg::Scan(s) => a.on_scan(s),
+                Msg::Phone(id, result) => a.send_json(json!({"t": "phone_result", "id": id, "result": result})),
+                Msg::Local(result) => {
+                    a.local_pending = false;
+                    if !a.paired() {
+                        match result {
+                            Ok(invitation) => { a.invitation = Some(invitation); a.connect(); }
+                            Err(why) => { a.status = why; a.dirty = true; }
                         }
                     }
                 }
-                let level = (peak as f32 / 8000.0).min(1.0);
-                if (level - a.level).abs() > 0.05 {
-                    a.level = level;
+                Msg::Mic(_) => {}
+                Msg::Played(voice::Played::Report(r)) => {
+                    if let Ok(msg) = serde_json::from_str::<Value>(&r) {
+                        a.send_json(json!({"t": "audio_report", "msg": msg}));
+                    }
+                }
+                Msg::Played(voice::Played::Audible(on)) => {
+                    a.speaking = on;
+                    if on {
+                        a.activity = Activity::Speaking;
+                    } else if a.activity == Activity::Speaking {
+                        a.activity = Activity::Listening;
+                    }
                     a.dirty = true;
                 }
             }
-            Ok(Msg::Mic(voice::Mic::Failed(why))) => {
-                println!("agent: {why}");
-                a.status = why;
-                a.dirty = true;
-            }
-            Ok(Msg::Played(voice::Played::Report(r))) => {
-                if let Ok(msg) = serde_json::from_str::<Value>(&r) {
-                    a.send_json(json!({"t": "audio_report", "msg": msg}));
+        }
+        while let Ok(mic_msg) = mic_rx.try_recv() {
+            match mic_msg {
+                voice::Mic::Samples(pcm, peak) => {
+                    if a.session.is_some() && a.listening.load(Ordering::Relaxed) {
+                        let level = playing.load(Ordering::Relaxed).min(u32::from(u16::MAX)) as u16;
+                        match a.gate.feed(pcm, peak, level) {
+                            voice::Gated::Audio(chunks) => {
+                                mic_glow_level = (peak as f32 / 4800.0).clamp(0.0, 1.0);
+                                if a.silence > 0 {
+                                    let n = std::mem::take(&mut a.silence);
+                                    a.send(0x23, &n.to_le_bytes());
+                                }
+                                for c in chunks {
+                                    let enc = voice::mulaw(&c);
+                                    a.mic_bytes += enc.len() as u64;
+                                    a.send(0x22, &enc);
+                                }
+                            }
+                            voice::Gated::Silence(0) => {
+                                mic_glow_level *= 0.45;
+                            }
+                            // Silence goes as one count every 200 ms.
+                            voice::Gated::Silence(n) => {
+                                mic_glow_level *= 0.45;
+                                a.silence += n;
+                                if a.silence >= 3200 {
+                                    let n = std::mem::take(&mut a.silence);
+                                    a.send(0x23, &n.to_le_bytes());
+                                }
+                            }
+                        }
+                    } else if a.listening.load(Ordering::Relaxed) {
+                        mic_glow_level = (peak as f32 / 5500.0).clamp(0.0, 1.0);
+                    } else {
+                        mic_glow_level = 0.0;
+                    }
+                    let level = (peak as f32 / 8000.0).min(1.0);
+                    if (level - a.level).abs() > 0.05 {
+                        a.level = level;
+                        a.dirty = true;
+                    }
+                }
+                voice::Mic::Failed(why) => {
+                    println!("agent: {why}");
+                    a.status = why;
+                    a.dirty = true;
                 }
             }
-            Ok(Msg::Played(voice::Played::Audible(on))) => {
-                a.speaking = on;
-                if on {
-                    a.activity = Activity::Speaking;
-                } else if a.activity == Activity::Speaking {
-                    a.activity = Activity::Listening;
-                }
-                a.dirty = true;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => return,
         }
         a.poll_shield();
-        // Home Pixel-style mic IPC via /dev/violet/sys shared settings (agent.cmd / agent.ui / agent.line).
-        if last_home_ipc.elapsed() > Duration::from_millis(200) {
+        // Home & top-band Pixel V10 voice IPC via /dev/violet/sys shared settings (agent.cmd / agent.ui / agent.line).
+        // Poll every 100 ms so top-ear & bottom-mic controls stay snappy without starving single-core audio.
+        if last_home_ipc.elapsed() >= Duration::from_millis(100) {
             last_home_ipc = Instant::now();
             let cmd_raw = violet::sys("get agent.cmd");
             let cmd_s = cmd_raw.trim();
@@ -1284,33 +1312,57 @@ fn main() {
                 if let Some((_, verb)) = cmd_s.split_once(':') {
                     match verb {
                         "talk" => {
-                            home_session = true;
+                            a.home_session = true;
                             a.muted = false;
                             a.update_mic();
-                            a.send_json(json!({"t": "mic", "listening": true}));
+                            if a.session.is_some() {
+                                a.pending_mic_wake = false;
+                                a.send_json(json!({"t": "mic", "listening": true}));
+                            } else {
+                                a.pending_mic_wake = true;
+                                if !a.relay_up {
+                                    a.relay_send(Vec::new());
+                                }
+                            }
                             a.dirty = true;
                         }
                         "mute" => {
-                            home_session = true;
+                            a.home_session = true;
                             a.muted = true;
+                            a.pending_mic_wake = false;
                             a.update_mic();
-                            a.send_json(json!({"t": "mic", "listening": false}));
+                            while mic_rx.try_recv().is_ok() {}
+                            a.gate.reset_buffers();
+                            a.silence = 0;
+                            a.send_json(json!({"t": "mic", "listening": false, "end": false}));
                             a.dirty = true;
                         }
                         "barge" => {
-                            home_session = true;
+                            a.home_session = true;
                             a.stop_speaking(true);
                             a.muted = false;
                             a.update_mic();
-                            a.send_json(json!({"t": "mic", "listening": true}));
+                            if a.session.is_some() {
+                                a.pending_mic_wake = false;
+                                a.send_json(json!({"t": "mic", "listening": true, "barge": true}));
+                            } else {
+                                a.pending_mic_wake = true;
+                                if !a.relay_up {
+                                    a.relay_send(Vec::new());
+                                }
+                            }
                             a.dirty = true;
                         }
                         "end" => {
-                            home_session = false;
+                            a.home_session = false;
+                            a.pending_mic_wake = false;
                             a.stop_speaking(true);
                             a.muted = true;
                             a.update_mic();
-                            a.send_json(json!({"t": "mic", "listening": false}));
+                            while mic_rx.try_recv().is_ok() {}
+                            a.gate.reset_buffers();
+                            a.silence = 0;
+                            a.send_json(json!({"t": "mic", "listening": false, "end": true}));
                             a.dirty = true;
                         }
                         _ => {}
@@ -1319,7 +1371,7 @@ fn main() {
             }
             let phase = if !a.paired() {
                 "unpaired"
-            } else if !home_session && a.muted && !a.speaking {
+            } else if !a.home_session && a.muted && !a.speaking {
                 "idle"
             } else if a.session.is_none() {
                 "connecting"
@@ -1330,7 +1382,16 @@ fn main() {
             } else {
                 "listening"
             };
-            let lvl = ((a.level * 100.0).clamp(0.0, 100.0)) as u32;
+            let out_peak = playing.load(Ordering::Relaxed).min(32767) as f32;
+            let out_norm = (out_peak / 7500.0).clamp(0.0, 1.0);
+            let active_lvl = if phase == "speaking" {
+                out_norm
+            } else if phase == "listening" {
+                mic_glow_level.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let lvl = (((active_lvl * 100.0).clamp(0.0, 100.0)) as u32 / 10) * 10;
             let ui_pub = format!("{}|{}|{}", if a.paired() { 1 } else { 0 }, phase, lvl);
             if ui_pub != last_ui_pub {
                 last_ui_pub = ui_pub.clone();
@@ -1349,6 +1410,19 @@ fn main() {
             if clean_line != last_line_pub {
                 last_line_pub = clean_line.clone();
                 let _ = violet::sys(&format!("set agent.line {clean_line}"));
+            }
+        }
+        // Push live audio levels to Display's Pixel V10 dual-ear top glow (~12.5 Hz; Display smooths at 20 FPS).
+        if !a.emulator || a.paired() {
+            let voice_active = a.home_session || !a.muted || a.speaking || a.activity == Activity::Speaking;
+            let interval = if voice_active { Duration::from_millis(80) } else { Duration::from_millis(500) };
+            if voice_active != last_voice_active || (voice_active && last_voice_pub.elapsed() >= interval) {
+                last_voice_active = voice_active;
+                last_voice_pub = Instant::now();
+                let out_peak = playing.load(Ordering::Relaxed).min(32767) as f32;
+                let out_u8 = if voice_active { ((out_peak / 7500.0).clamp(0.0, 1.0) * 255.0) as u8 } else { 0 };
+                let in_u8 = if voice_active && !a.muted { (mic_glow_level.clamp(0.0, 1.0) * 255.0) as u8 } else { 0 };
+                let _ = violet::sys(&format!("voice {} {} {} {}", voice_active as u8, a.muted as u8, out_u8, in_u8));
             }
         }
         if a.session.is_none() {

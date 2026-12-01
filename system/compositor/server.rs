@@ -41,12 +41,18 @@ pub const BLUETOOTH: u32 = BLUETOOTH_COMPONENT;
 const SLICE_NS: u64 = 4_000_000;
 /// A press on the band held this long goes Home.
 const HOLD_NS: u64 = 1_000_000_000;
+/// Short tap on the left/right voice ear (Pixel V10 AgentStatusControls, tuned for one-handed taps).
+const VOICE_TAP_MAX_NS: u64 = 450_000_000;
+const VOICE_TAP_DEBOUNCE_NS: u64 = 450_000_000;
+const VOICE_TAP_SLOP_SQ: i32 = 48 * 48;
 /// Display's own passes (`next_tick_ms`): while an overlay is up and touches
 /// must be sampled (QEMU), while it is up with Touch's ring (its countdown,
-/// its taps' arming), and while a passcode is being checked.
+/// its taps' arming), while a passcode is being checked, and while the top
+/// voice glow is animating.
 const COVERED_SAMPLE_MS: u32 = 16;
 const COVERED_RING_MS: u32 = 250;
 const CHECKING_MS: u32 = 8;
+const VOICE_ANIM_MS: u32 = 50;
 
 pub trait Board: Hardware {
     /// A monotonic clock.
@@ -77,12 +83,125 @@ struct Band {
     indicators: u32,
 }
 
+#[derive(Clone, Copy)]
+struct BandPress {
+    down_ns: u64,
+    sx: i32,
+    sy: i32,
+    moved: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct VoiceState {
+    active: bool,
+    muted: bool,
+    out_target: f32,
+    in_target: f32,
+    out_env: f32,
+    in_env: f32,
+    flash_ear: u8,
+    flash_env: f32,
+    last_ns: u64,
+    clock_s: f32,
+    dirty: bool,
+}
+
+impl VoiceState {
+    fn trigger_flash(&mut self, ear: u8) {
+        self.flash_ear = ear;
+        self.flash_env = 1.0;
+        self.dirty = true;
+    }
+
+    fn update(&mut self, flags: u8, out_u8: u8, in_u8: u8) {
+        let active = flags & VOICE_ACTIVE != 0;
+        let muted = flags & VOICE_MUTED != 0;
+        if active != self.active || muted != self.muted {
+            self.dirty = true;
+            if !active {
+                self.out_env = 0.0;
+                self.in_env = 0.0;
+                if self.flash_env <= 0.01 {
+                    self.last_ns = 0;
+                }
+            } else if muted {
+                self.in_env = 0.0;
+            }
+        }
+        self.active = active;
+        self.muted = muted;
+        self.out_target = if active { out_u8 as f32 * (1.0 / 255.0) } else { 0.0 };
+        self.in_target = if active && !muted { in_u8 as f32 * (1.0 / 255.0) } else { 0.0 };
+    }
+
+    fn animating(&self) -> bool {
+        self.active || self.out_env > 0.002 || self.in_env > 0.002 || self.flash_env > 0.01
+    }
+
+    fn step(&mut self, now: u64) {
+        if !self.animating() {
+            return;
+        }
+        let dt_ms = if self.last_ns == 0 {
+            16.0
+        } else {
+            (now.saturating_sub(self.last_ns) as f32 * 1e-6).clamp(0.0, 100.0)
+        };
+        self.last_ns = now;
+        if dt_ms <= 0.0 {
+            return;
+        }
+        self.clock_s += dt_ms * 0.001;
+        if self.clock_s > 6283.185 {
+            self.clock_s -= 6283.185;
+        }
+        if self.flash_env > 0.0 {
+            self.flash_env = (self.flash_env - dt_ms / 160.0).max(0.0);
+            if self.flash_env <= 0.01 {
+                self.flash_env = 0.0;
+                self.flash_ear = 0;
+            }
+            self.dirty = true;
+        }
+        let step_env = |env: &mut f32, level: f32| {
+            let target = ui::sqrtf(level.clamp(0.0, 1.0));
+            let tau = if target > *env { 40.0 } else { 180.0 };
+            *env += (target - *env) * (1.0 - ui::expf(-dt_ms / tau));
+        };
+        if self.active {
+            step_env(&mut self.out_env, self.out_target);
+        } else {
+            self.out_env = 0.0;
+        }
+        if self.active && !self.muted {
+            step_env(&mut self.in_env, self.in_target);
+        } else {
+            self.in_env = 0.0;
+        }
+        self.dirty = true;
+    }
+
+    fn render(&self) -> ui::VoiceRender {
+        ui::VoiceRender {
+            active: self.active,
+            muted: self.muted,
+            out_env: self.out_env,
+            in_env: self.in_env,
+            clock_s: self.clock_s,
+            flash_ear: self.flash_ear,
+            flash_env: self.flash_env,
+        }
+    }
+}
+
 pub struct Display {
     pub comp: Compositor,
     pub ui: Ui,
     band: Band,
     /// What the band showed when it was last drawn (None: draw it).
     drawn_band: Option<(Mode, Band)>,
+    /// Pixel V10 dual-ear top voice glow animation state.
+    voice: VoiceState,
     /// Notifications and Shield warnings, the lock screen's counts.
     counts: (u32, u32),
     /// The Open Runtime is in front (Runtime said so), and the screen is on.
@@ -110,7 +229,9 @@ pub struct Display {
     /// When the last finger came down: the idle lock's clock.
     pub touched_ns: u64,
     /// A press on the band that began then (while no overlay is up).
-    band_press: Option<u64>,
+    band_press: Option<BandPress>,
+    /// Debounce clock for short left/right voice ear taps on the band.
+    last_voice_tap_ns: u64,
     /// The key block's wrapping salt for the next passcode change.
     kek: [u8; 16],
     /// Who may ask for the pairing prompt (CAP_PAIR): the Bluetooth service
@@ -134,6 +255,7 @@ impl Display {
             ui: Ui::new(),
             band,
             drawn_band: None,
+            voice: VoiceState::default(),
             counts: (0, 0),
             focused: false,
             off: false,
@@ -149,6 +271,7 @@ impl Display {
             sampled: None,
             touched_ns: 0,
             band_press: None,
+            last_voice_tap_ns: 0,
             kek: [0; 16],
             pair_by: if cfg!(bt_service) { BLUETOOTH } else { OPEN },
             front_pid: 0,
@@ -360,6 +483,8 @@ impl Display {
         }
         if covered {
             at(if ring { COVERED_RING_MS } else { COVERED_SAMPLE_MS });
+        } else if self.focused && !self.off && self.voice.animating() {
+            at(VOICE_ANIM_MS);
         }
         if self.ui.pass.is_set() && !self.ui.pass.locked {
             let left = (self.touched_ns + trusted::AUTO_LOCK_NS).saturating_sub(now);
@@ -484,6 +609,7 @@ impl Display {
             hw.set_brightness(self.brightness);
         }
         self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
+        self.voice.update(m.tail[4], m.tail[5], m.tail[6]);
         self.work(hw, now);
         let _ = self.idle(now);
         Message::result(0)
@@ -596,7 +722,8 @@ impl Display {
     }
 
     /// A touch that is the system's: an overlay's key or button, or a press
-    /// on the band (held a second, it goes Home).
+    /// on the band (held a second, it goes Home; short tap on left/right ear
+    /// controls the voice session).
     fn system_touch(&mut self, x: i32, y: i32, down: bool, now: u64) {
         if self.ui.mode() != Mode::App {
             self.band_press = None;
@@ -608,12 +735,42 @@ impl Display {
             return;
         }
         if down {
-            if self.band_press.is_none() && (y as u32) < BAND_H {
-                self.band_press = Some(now);
+            match &mut self.band_press {
+                None if (y as u32) < BAND_H => {
+                    self.band_press = Some(BandPress { down_ns: now, sx: x, sy: y, moved: false });
+                }
+                Some(p) => {
+                    let dx = x - p.sx;
+                    let dy = y - p.sy;
+                    if dx * dx + dy * dy > VOICE_TAP_SLOP_SQ {
+                        p.moved = true;
+                    }
+                }
+                _ => {}
             }
-        } else if let Some(t) = self.band_press.take() {
-            if now.saturating_sub(t) >= HOLD_NS {
+        } else if let Some(p) = self.band_press.take() {
+            let dt = now.saturating_sub(p.down_ns);
+            if dt >= HOLD_NS {
                 self.events |= EV_HOME;
+            } else if dt <= VOICE_TAP_MAX_NS && !p.moved && (p.sy as u32) < BAND_H {
+                let dx = x - p.sx;
+                let dy = y - p.sy;
+                let debounced = self.last_voice_tap_ns == 0 || now.saturating_sub(self.last_voice_tap_ns) >= VOICE_TAP_DEBOUNCE_NS;
+                if dx * dx + dy * dy <= VOICE_TAP_SLOP_SQ && debounced {
+                    match ui::voice_ear_target(p.sx) {
+                        1 => {
+                            self.last_voice_tap_ns = now;
+                            self.voice.trigger_flash(1);
+                            self.events |= EV_VOICE_LEFT;
+                        }
+                        2 => {
+                            self.last_voice_tap_ns = now;
+                            self.voice.trigger_flash(2);
+                            self.events |= EV_VOICE_RIGHT;
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -672,14 +829,6 @@ impl Display {
 
     /// After every request: overlays coming and going (covering the client
     /// or giving its rows back), an answered prompt, and the drawing.
-    fn is_home_full(&self, mode: Mode) -> bool {
-        mode == Mode::App
-            && self.band.app
-            && !self.band.installed
-            && self.band.indicators == 0
-            && self.band.title[..self.band.len].eq_ignore_ascii_case(b"Home")
-    }
-
     fn settle(&mut self, hw: &mut impl Board, now: u64) {
         if let Some((pid, allow)) = self.ui.answer.take() {
             if self.ui.answer_by == BLUETOOTH {
@@ -714,13 +863,9 @@ impl Display {
             self.wait = wait;
             self.dirty |= mode != Mode::App;
         }
-        // Home owns the full screen (y = 0..H) so its status header can flank
-        // the center camera notch; any other app or active privacy/system UI
-        // restores the trusted BAND_H system strip.
-        let want_band = if self.is_home_full(mode) { 0 } else { BAND_H };
-        self.comp.scene.set_band(want_band);
-        if want_band != BAND_H {
-            self.drawn_band = None;
+        self.comp.scene.set_band(BAND_H);
+        if mode == Mode::App && self.focused && !self.off {
+            self.voice.step(now);
         }
         // The hardware layer (planes.rs) off before system UI is drawn under
         // it, and while the Open Runtime is not in front or the screen is
@@ -754,8 +899,9 @@ impl Display {
             self.comp.finish(hw, t0, pixels, y0, y1);
         }
         let band = (mode, self.band);
-        if !self.is_home_full(mode) && self.drawn_band != Some(band) {
+        if self.drawn_band != Some(band) || (mode == Mode::App && self.voice.dirty) {
             self.drawn_band = Some(band);
+            self.voice.dirty = false;
             let t0 = hw.ticks();
             {
                 let mut pen = Pen { hw: &mut *hw, clip };
@@ -763,7 +909,7 @@ impl Display {
                     ui::band_system(&mut pen, mode, self.band.indicators);
                 } else {
                     let title = if self.band.app { &self.band.title[..self.band.len] } else { &[][..] };
-                    ui::band_app(&mut pen, title, self.band.installed && self.band.app, self.band.indicators);
+                    ui::band_app(&mut pen, title, self.band.installed && self.band.app, self.band.indicators, &self.voice.render());
                 }
             }
             self.comp.finish(hw, t0, (W * BAND_H) as u64, 0, BAND_H);

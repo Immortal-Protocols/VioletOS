@@ -349,6 +349,9 @@ pub struct Runtime {
     pub life: lifecycle::Book,
     /// The power key: screen off and on, the power sheet (power.rs).
     pub power: power::Power,
+    /// Ephemeral RAM-only shared keys (e.g. `agent.*` live UI IPC) so high-frequency
+    /// updates never thrash UFS flash storage.
+    pub ephemeral_settings: alloc::collections::BTreeMap<String, String>,
 }
 
 /// A request to Runtime, waiting for its ticket like the app SDK does.
@@ -533,6 +536,7 @@ impl Runtime {
             last_touch_ns: 0,
             tx_stats: (0..net::SLOTS).map(|_| None).collect(),
             last_sentinel: 0,
+            ephemeral_settings: alloc::collections::BTreeMap::new(),
             wifi: wifi::Wifi::default(),
             frames: frames::Frames::default(),
             gesture: None,

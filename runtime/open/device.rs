@@ -363,11 +363,20 @@ fn setting_key(k: &str) -> bool {
     (1..=24).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// High-frequency live IPC keys (Home <-> Agent UI state) live strictly in RAM
+/// instead of persisting to UFS flash storage on every tick.
+fn is_ephemeral_setting(k: &str) -> bool {
+    k.starts_with("agent.")
+}
+
 impl Runtime {
     fn settings_text(&self) -> String {
         self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
     fn setting(&self, key: &str) -> Option<String> {
+        if is_ephemeral_setting(key) {
+            return self.ephemeral_settings.get(key).cloned();
+        }
         self.settings_text().lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| String::from(v)))
     }
 
@@ -1444,6 +1453,20 @@ impl Runtime {
                 let paths: Vec<&str> = self.apps.iter().flatten().map(|a| a.path.as_str()).collect();
                 alloc::format!("{}\n", paths.join(" "))
             }
+            // Live voice glow state from the Agent app (or USB diagnostics):
+            // "voice ACTIVE MUTED OUT_U8 IN_U8"
+            Some("voice") => {
+                let active = words.next().and_then(|w| w.parse::<u8>().ok());
+                let muted = words.next().and_then(|w| w.parse::<u8>().ok());
+                let out_lvl = words.next().and_then(|w| w.parse::<u8>().ok()).unwrap_or(0);
+                let in_lvl = words.next().and_then(|w| w.parse::<u8>().ok()).unwrap_or(0);
+                if let (Some(a), Some(m)) = (active, muted) {
+                    super::trusted_ui::set_voice(a != 0, m != 0, out_lvl, in_lvl, sys::now_ns());
+                    String::from("ok\n")
+                } else {
+                    String::from("error usage: voice ACTIVE MUTED OUT IN\n")
+                }
+            }
             // Shared settings ("get KEY", "set KEY VALUE"), kept by the runtime in
             // /data/settings, so apps can share a preference (Weather's city, which
             // Home shows) without opening each other's private /data files.
@@ -1453,14 +1476,22 @@ impl Runtime {
             },
             Some("set") => match (words.next().filter(|k| setting_key(k)), words.next()) {
                 (Some(key), Some(value)) if value.len() <= 64 && words.next().is_none() => {
-                    let mut lines: Vec<String> = self.settings_text().lines()
-                        .filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();
-                    lines.push(alloc::format!("{}={}", key, value));
-                    let text = lines.join("\n") + "\n";
-                    if text.len() <= 4096 && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+                    if is_ephemeral_setting(key) {
+                        self.ephemeral_settings.insert(String::from(key), String::from(value));
+                        if key == "agent.cmd" {
+                            super::trusted_ui::on_voice_cmd(value, sys::now_ns());
+                        }
                         String::from("ok\n")
                     } else {
-                        String::from("error\n")
+                        let mut lines: Vec<String> = self.settings_text().lines()
+                            .filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();
+                        lines.push(alloc::format!("{}={}", key, value));
+                        let text = lines.join("\n") + "\n";
+                        if text.len() <= 4096 && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+                            String::from("ok\n")
+                        } else {
+                            String::from("error\n")
+                        }
                     }
                 }
                 _ => String::from("error\n"),

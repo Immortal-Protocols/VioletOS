@@ -402,7 +402,8 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// idle lock and any drawing. Reply arg: the EV_* events since the last
 /// SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER). The
 /// request's tail[0..4] is the pid of the app in front (0: none), which a
-/// pairing prompt is shown over.
+/// pairing prompt is shown over; tail[4..7] is the voice glow state
+/// (VOICE_* flags, agent output level 0..=255, mic input level 0..=255).
 pub const SCREEN_SYNC: u32 = 0x5c01;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
 /// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1
@@ -484,3 +485,10 @@ pub const EV_ANSWER: u32 = 32;
 pub const EV_ALLOW: u32 = 64;
 /// The band was held for a second: go Home.
 pub const EV_HOME: u32 = 128;
+/// Short tap on the left ear of the top band (start when off, stop when on).
+pub const EV_VOICE_LEFT: u32 = 256;
+/// Short tap on the right ear of the top band (start when off, mute/unmute when on).
+pub const EV_VOICE_RIGHT: u32 = 512;
+/// Voice glow state flags in SCREEN_SYNC request tail[4].
+pub const VOICE_ACTIVE: u8 = 1;
+pub const VOICE_MUTED: u8 = 2;

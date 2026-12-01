@@ -22,8 +22,8 @@ const HEADER: usize = 11;
 const TAG: usize = 16;
 /// Fragment payload: well under any path's MTU, and the Open Runtime's datagram limit.
 pub const FRAGMENT: usize = 1200;
-/// Fragments in flight: the Moto's socket rings hold about a dozen datagrams.
-const WINDOW: u32 = 12;
+/// Fragments in flight: enough for smooth LAN audio without stalling behind one drop.
+const WINDOW: u32 = 24;
 const PUNCH_FOR: Duration = Duration::from_secs(12);
 const SILENT: Duration = Duration::from_secs(8);
 const PING_EVERY: Duration = Duration::from_millis(1500);
@@ -140,6 +140,9 @@ pub struct Transport {
     records: VecDeque<(u32, Vec<u8>)>,
     timer: Instant,
     pub rto: Duration,
+    pub rtt: Duration,
+    rewound: Instant,
+    rewound_at: u32,
     expect: u32,
     partial: Vec<u8>,
     ack_due: bool,
@@ -147,6 +150,7 @@ pub struct Transport {
 
 impl Transport {
     pub fn new(key: &[u8; 32]) -> Transport {
+        let now = Instant::now();
         Transport {
             key: hmac::Key::new(hmac::HMAC_SHA256, key),
             next: 1,
@@ -154,8 +158,11 @@ impl Transport {
             sent: 1,
             queue: VecDeque::new(),
             records: VecDeque::new(),
-            timer: Instant::now(),
-            rto: Duration::from_millis(300),
+            timer: now,
+            rto: Duration::from_millis(120),
+            rtt: Duration::from_millis(20),
+            rewound: now - Duration::from_secs(1),
+            rewound_at: 0,
             expect: 1,
             partial: Vec::new(),
             ack_due: false,
@@ -194,8 +201,24 @@ impl Transport {
             self.records.pop_front();
         }
     }
+    fn rewind(&mut self, now: Instant) {
+        self.sent = self.acked;
+        self.timer = now;
+        self.rewound = now;
+        self.rewound_at = self.acked;
+    }
     /// A datagram from the peer (already checked); records completed by it.
     pub fn receive(&mut self, p: &Packet) -> Vec<Vec<u8>> {
+        // Mirror Direct.swift's fast go-back-N: when the Mac sends a duplicate ack
+        // while fragments are in flight, a fragment was dropped—rewind immediately
+        // instead of stalling 300-900 ms per loss and snowballing a multi-second queue.
+        let now = Instant::now();
+        let cooldown = self.rtt.mul_f32(1.5).max(Duration::from_millis(8));
+        if p.ack == self.acked && self.acked < self.sent && self.acked != self.rewound_at
+            && now.duration_since(self.rewound) > cooldown
+        {
+            self.rewind(now);
+        }
         self.on_ack(p.ack);
         let mut done = Vec::new();
         if p.kind == DATA {
@@ -211,14 +234,11 @@ impl Transport {
         done
     }
     /// The datagrams to send now: new fragments while the window allows,
-    /// the oldest unacknowledged again when the timer runs out, and an ack.
+    /// rewinding on timeout so all lost fragments re-enter flight at once.
     pub fn outgoing(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         if self.acked < self.sent && now.duration_since(self.timer) > self.rto {
-            for f in self.queue.iter().take_while(|f| f.seq < self.sent).take(4) {
-                out.push(packet(&self.key, DATA, f.seq, self.expect, f.last as u8, &f.data));
-            }
-            self.timer = now;
+            self.rewind(now);
         }
         if self.acked == self.sent {
             self.timer = now;
@@ -396,7 +416,8 @@ fn run(key: [u8; 32], stun: &[String], events: &Sender<Event>, rx: &Receiver<Cmd
                 PROBE_ACK if path.is_none() => {
                     if let Some((_, at)) = probes_out.iter().find(|(s, _)| *s == p.seq) {
                         let rtt = at.elapsed();
-                        t.rto = (rtt * 3).clamp(Duration::from_millis(150), Duration::from_millis(1000));
+                        t.rtt = rtt;
+                        t.rto = (rtt * 3).clamp(Duration::from_millis(50), Duration::from_millis(400));
                         println!("agent: direct: open to {from}, {} ms", rtt.as_millis());
                         path = Some(from);
                         if events.send(Event::Open(from.to_string())).is_err() {

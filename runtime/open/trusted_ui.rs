@@ -32,6 +32,17 @@ use alloc::string::String;
 /// the first VioletFS volume moved in from the flat files: never an app's.
 pub const LOCK_FILE: &str = "/data/.lock";
 
+#[derive(Default)]
+struct VoiceUi {
+    active: bool,
+    muted: bool,
+    out_level: u8,
+    in_level: u8,
+    last_agent_ns: u64,
+    started_ns: u64,
+    cmd_seq: u32,
+}
+
 struct State {
     consent: sysui::Consent,
     notes: sysui::Notes,
@@ -44,12 +55,14 @@ struct State {
     /// The prompt Display was asked to show (pid, capability bit).
     asked: Option<(u32, u32)>,
     /// What the last SYNC said, to send another when it changes.
-    told: [u32; 6],
+    told: [u32; 7],
     synced_ns: u64,
     /// The screen is off (power.rs): Display locks.
     asleep: bool,
     /// The command being run came over USB (handset "@sys").
     usb: bool,
+    /// Pixel V10 dual-ear top-bar voice glow state.
+    voice: VoiceUi,
 }
 
 static mut STATE: Option<State> = None;
@@ -63,10 +76,11 @@ fn st() -> &'static mut State {
             shown: Mode::App,
             front: 0,
             asked: None,
-            told: [u32::MAX; 6],
+            told: [u32::MAX; 7],
             synced_ns: 0,
             asleep: false,
             usb: false,
+            voice: VoiceUi::default(),
         })
     }
 }
@@ -121,6 +135,104 @@ pub fn screen_on() {
 }
 pub fn set_usb(on: bool) {
     st().usb = on;
+}
+
+pub fn voice_active() -> bool {
+    st().voice.active
+}
+
+/// Live audio levels reported by the Agent app (or USB diagnostics).
+pub fn set_voice(active: bool, muted: bool, out_level: u8, in_level: u8, now: u64) {
+    let v = &mut st().voice;
+    if active && !v.active {
+        v.started_ns = now;
+    }
+    v.active = active;
+    v.muted = muted;
+    v.out_level = if active { out_level } else { 0 };
+    v.in_level = if active && !muted { in_level } else { 0 };
+    v.last_agent_ns = now;
+}
+
+/// Mirror `agent.cmd` writes from Home's bottom mic button into the top voice glow immediately.
+pub fn on_voice_cmd(cmd: &str, now: u64) {
+    let verb = cmd.split_once(':').map_or(cmd, |(_, v)| v);
+    let s = st();
+    let v = &mut s.voice;
+    match verb {
+        "talk" | "barge" => {
+            if !v.active {
+                v.started_ns = now;
+            }
+            v.active = true;
+            v.muted = false;
+            s.told[6] = u32::MAX;
+        }
+        "mute" => {
+            if !v.active {
+                v.started_ns = now;
+            }
+            v.active = true;
+            v.muted = true;
+            v.in_level = 0;
+            s.told[6] = u32::MAX;
+        }
+        "end" => {
+            v.active = false;
+            v.muted = true;
+            v.out_level = 0;
+            v.in_level = 0;
+            s.told[6] = u32::MAX;
+        }
+        _ => {}
+    }
+}
+
+/// Smooth 0..1 raised pulse wave (period in ms) for QEMU emulator demo audio.
+fn demo_wave(ms: u64, period: u64) -> f32 {
+    let p = (ms % period) as f32 / (period as f32);
+    let tri = if p < 0.5 { p * 2.0 } else { (1.0 - p) * 2.0 };
+    tri * tri * (3.0 - 2.0 * tri)
+}
+
+/// Pack `(VOICE_* flags, out_u8, in_u8)` for `SCREEN_SYNC` request `tail[4..7]`.
+fn voice_pack(now: u64) -> (u8, u8, u8) {
+    let v = &st().voice;
+    if !v.active {
+        return (0, 0, 0);
+    }
+    let mut flags = VOICE_ACTIVE;
+    if v.muted {
+        flags |= VOICE_MUTED;
+    }
+    let fresh = v.last_agent_ns != 0 && now.saturating_sub(v.last_agent_ns) < 1_200_000_000;
+    if fresh {
+        return (flags, v.out_level, if v.muted { 0 } else { v.in_level });
+    }
+    // On QEMU (no live paired Mac voice relay), synthesize a lively conversational
+    // cadence so both ears respond organically to Start / Mute / Stop taps.
+    if !cfg!(any(moto_board, fogona_board)) {
+        let elapsed_ms = now.saturating_sub(v.started_ns) / 1_000_000;
+        // Start in the both-active window so tapping either ear immediately blooms both glows.
+        let phase = (elapsed_ms + 3_300) % 10_000;
+        let syl_a = 0.50 + 0.50 * demo_wave(elapsed_ms, 340) * (0.62 + 0.38 * demo_wave(elapsed_ms + 110, 790));
+        let syl_b = 0.50 + 0.50 * demo_wave(elapsed_ms + 170, 310) * (0.62 + 0.38 * demo_wave(elapsed_ms + 290, 710));
+        let (out_f, in_f) = if v.muted {
+            (0.84 * syl_a, 0.0)
+        } else if phase < 3_200 {
+            (0.86 * syl_a, 0.14)
+        } else if phase < 5_000 {
+            (0.82 * syl_a, 0.80 * syl_b)
+        } else if phase < 7_800 {
+            (0.14, 0.88 * syl_b)
+        } else {
+            (0.78 * syl_a, 0.76 * syl_b)
+        };
+        let out_u8 = (out_f.clamp(0.0, 1.0) * 255.0) as u8;
+        let in_u8 = if v.muted { 0 } else { (in_f.clamp(0.0, 1.0) * 255.0) as u8 };
+        return (flags, out_u8, in_u8);
+    }
+    (flags, 0, 0)
 }
 /// Files no app may open, list, rename or remove.
 pub fn private_path(path: &str) -> bool {
@@ -235,16 +347,23 @@ impl Runtime {
         }
         let counts = (st().notes.list.len() as u32).min(0xffff) | (self.sentinel.warnings.min(0xffff) as u32) << 16;
         let key = sysui::band_key(Mode::App, app.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid), title.as_bytes(), flags);
-        let told = [key[0], key[1], key[2], key[3], counts, flags];
+        let (v_flags, v_out, v_in) = voice_pack(now);
+        let voice_word = (v_flags as u32) | ((v_out as u32) << 8) | ((v_in as u32) << 16);
+        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word];
+        let sync_period = if v_flags & VOICE_ACTIVE != 0 {
+            if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }
+        } else {
+            100_000_000
+        };
         let s = st();
         // Display needs a call to do its work: each pass while a passcode is
         // checked or something waits for us; while system UI is up (its
         // back-off count, its taps' arming); and otherwise when anything the
-        // band shows changed, or every 100 ms (the idle lock).
+        // band shows changed, or every 100 ms (the idle lock) / 33 ms (voice glow).
         let due = s.word & (ST_CHECKING | ST_EVENTS) != 0
             || covers()
             || told != s.told
-            || now.wrapping_sub(s.synced_ns) >= 100_000_000;
+            || now.wrapping_sub(s.synced_ns) >= sync_period;
         if due {
             s.told = told;
             s.synced_ns = now;
@@ -253,9 +372,13 @@ impl Runtime {
             put_title(&mut m, &title);
             // The app in front, which a pairing prompt is shown over (Display's rule).
             m.tail[..4].copy_from_slice(&st().front.to_le_bytes());
+            m.tail[4] = v_flags;
+            m.tail[5] = v_out;
+            m.tail[6] = v_in;
+            m.tail[7] = 0;
             let r = call(m);
             if r.op == OK {
-                self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]));
+                self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]), now);
             }
         }
         let (mode, was) = (Mode::from(st().word & SCREEN_MODE), st().shown);
@@ -289,7 +412,7 @@ impl Runtime {
     }
 
     /// What happened in Display since the last SYNC.
-    fn ui_events(&mut self, events: u32, answered: u32) {
+    fn ui_events(&mut self, events: u32, answered: u32, now: u64) {
         if events & EV_WRONG != 0 {
             note("wrong passcode");
         }
@@ -343,6 +466,60 @@ impl Runtime {
             }
             self.set_foreground(None);
             self.show_home();
+        }
+        if (events & (EV_VOICE_LEFT | EV_VOICE_RIGHT) != 0) && self.focused && !covers() {
+            // Pixel V10 AgentStatusControls:
+            // - OFF + tap either ear -> START ("talk")
+            // - ACTIVE + tap left ear -> STOP ("end")
+            // - ACTIVE + tap right ear -> MUTE / UNMUTE ("mute" / "talk")
+            let left = events & EV_VOICE_LEFT != 0;
+            let (seq, verb, was_active, active, muted) = {
+                let s = st();
+                let v = &mut s.voice;
+                let prev = v.active;
+                v.cmd_seq = v.cmd_seq.wrapping_add(1);
+                let verb = if !v.active {
+                    v.active = true;
+                    v.muted = false;
+                    v.started_ns = now;
+                    "talk"
+                } else if left {
+                    v.active = false;
+                    v.muted = true;
+                    v.out_level = 0;
+                    v.in_level = 0;
+                    "end"
+                } else {
+                    v.muted = !v.muted;
+                    if v.muted {
+                        v.in_level = 0;
+                        "mute"
+                    } else {
+                        "talk"
+                    }
+                };
+                s.told[6] = u32::MAX;
+                (v.cmd_seq, verb, prev, v.active, v.muted)
+            };
+            self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("t{seq}:{verb}"));
+            // Optimistically sync agent.ui immediately so Home's big bottom mic button mirrors
+            // every top-ear Start / Mute / Stop tap right away (honest Connecting when waking).
+            let paired = self.ephemeral_settings.get("agent.ui").map_or(true, |cur| !cur.starts_with("0|"));
+            if paired {
+                let ui_state = if !active {
+                    "1|idle|0"
+                } else if muted {
+                    "1|muted|0"
+                } else if !cfg!(any(moto_board, fogona_board)) {
+                    "1|listening|65"
+                } else if !was_active {
+                    "1|connecting|0"
+                } else {
+                    "1|listening|0"
+                };
+                self.ephemeral_settings.insert(String::from("agent.ui"), String::from(ui_state));
+            }
+            crate::log!("trusted ui: voice {}", verb);
         }
     }
 

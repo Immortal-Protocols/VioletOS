@@ -22,6 +22,9 @@ pub const GOOD: Color = rgb(31, 122, 76);
 pub const AMBER: Color = rgb(224, 122, 22);
 pub const DANGER: Color = rgb(200, 56, 56);
 pub const VERMILION: Color = rgb(217, 83, 47);
+/// Pixel V10 dual-ear voice colors (left ear: Bro warm orange, right ear: user mic cobalt-cyan).
+pub const VOICE_ORANGE: Color = rgb(242, 102, 22);
+pub const VOICE_BLUE: Color = rgb(18, 134, 245);
 
 pub fn swiss_card(c: &mut Canvas, r: Rect, radius: f32) {
     c.round_rect(r, radius, CARD_BORDER);
@@ -175,6 +178,7 @@ fn display_label(a: &App) -> &str {
     match a.name.as_str() {
         "locomo" | "music" => "Music",
         "afterglow" => "TV",
+        "kino" => "Kino",
         "hypernova" => "Hypernova",
         "moonlander" => "Moon Lander",
         "orbit" => "Orbit",
@@ -199,7 +203,7 @@ enum Category {
 
 fn category_of(name: &str) -> Category {
     match name {
-        "locomo" | "music" | "afterglow" => Category::Entertainment,
+        "locomo" | "music" | "afterglow" | "kino" => Category::Entertainment,
         "hypernova" | "moonlander" | "orbit" | "stack" | "skybreak" | "violetcity" => Category::Games,
         _ => Category::Apps,
     }
@@ -209,6 +213,7 @@ fn rank_in_category(name: &str) -> usize {
     match name {
         "locomo" | "music" => 0,
         "afterglow" => 1,
+        "kino" => 2,
         "hypernova" => 0,
         "moonlander" => 1,
         "orbit" => 2,
@@ -234,43 +239,49 @@ const PAD_X: i32 = 34;
 const COLS: i32 = 4;
 const TILE_SZ: i32 = 136;
 const COL_GAP: i32 = 36; // 34 + 4*136 + 3*36 + 34 = 720!
-const ROW_STEP: i32 = 196;
-const SEC_HEADER_H: i32 = 44;
-const SEC_GAP: i32 = 24;
+const ROW_STEP: i32 = 182;
+const SEC_HEADER_H: i32 = 38;
+const SEC_GAP: i32 = 16;
 
 pub fn wifi_rect() -> Rect {
-    Rect::new(430, 16, 472, 56)
+    Rect::new(430, 76, 472, 110)
 }
 
 pub fn pill_rect() -> Rect {
-    Rect::new(480, 16, W as i32 - 32, 56)
+    Rect::new(480, 76, W as i32 - 32, 110)
 }
 
 pub fn lock_rect() -> Rect {
-    Rect::new(W as i32 - 28 - 104, 66, W as i32 - 28, 94)
+    Rect::new(W as i32 - 28 - 104, 114, W as i32 - 28, 142)
 }
 
 pub fn mic_center() -> (i32, i32) {
-    (W as i32 / 2, 1368)
+    (W as i32 / 2, 1414)
 }
 
 pub fn mic_rect() -> Rect {
     let (cx, cy) = mic_center();
-    Rect::new(cx - 108, cy - 108, cx + 108, cy + 108)
+    Rect::new(cx - 98, cy - 98, cx + 98, cy + 98)
+}
+
+/// Tight bounding box around just the animated big mic dial & halo (5x smaller than the full dock).
+pub fn mic_halo_region() -> Rect {
+    let (cx, cy) = mic_center();
+    Rect::new(cx - 122, cy - 122, cx + 122, cy + 122)
 }
 
 pub fn mic_end_rect() -> Rect {
     let (cx, cy) = mic_center();
-    Rect::new(cx + 132, cy - 42, cx + 216, cy + 42)
+    Rect::new(cx + 114, cy - 38, cx + 190, cy + 38)
 }
 
 pub fn transcript_rect() -> Rect {
-    Rect::new(42, 1144, W as i32 - 42, 1224)
+    Rect::new(40, 1208, W as i32 - 40, 1278)
 }
 
 pub fn mic_open_rect() -> Rect {
     let tr = transcript_rect();
-    Rect::new(tr.x1 - 114, tr.y0 + 16, tr.x1 - 16, tr.y1 - 16)
+    Rect::new(tr.x1 - 110, tr.y0 + 13, tr.x1 - 14, tr.y1 - 13)
 }
 
 fn layout(apps: &[App]) -> Vec<Section> {
@@ -279,7 +290,7 @@ fn layout(apps: &[App]) -> Vec<Section> {
         (Category::Games, "PLAY"),
         (Category::Apps, "APPS"),
     ];
-    let mut y = 112;
+    let mut y = 120;
     let mut sections = Vec::new();
     for (cat, label) in defs {
         let mut idxs: Vec<usize> = apps
@@ -330,19 +341,21 @@ pub fn hit(s: &State, x: i32, y: i32) -> Option<usize> {
     if s.can_lock && lock_rect().contains(x, y) {
         return Some(LOCK);
     }
+    if s.agent.active() {
+        if mic_end_rect().contains(x, y) {
+            return Some(MIC_END);
+        }
+        if mic_open_rect().contains(x, y) {
+            return Some(MIC_OPEN);
+        }
+    }
     if mic_rect().contains(x, y) {
         return Some(MIC);
-    }
-    if s.agent.active() && mic_end_rect().contains(x, y) {
-        return Some(MIC_END);
-    }
-    if s.agent.active() && mic_open_rect().contains(x, y) {
-        return Some(MIC_OPEN);
     }
     for sec in layout(&s.apps) {
         for (idx, r) in sec.items {
             // Include the label area below the squircle for generous touch target
-            let tap = Rect::new(r.x0 - 8, r.y0 - 4, r.x1 + 8, r.y1 + 42);
+            let tap = Rect::new(r.x0 - 8, r.y0 - 4, r.x1 + 8, r.y1 + 36);
             if tap.contains(x, y) {
                 return Some(idx);
             }
@@ -362,7 +375,7 @@ pub fn region(s: &State, i: usize) -> Rect {
         return lock_rect().inset(-6);
     }
     if i == MIC || i == MIC_END || i == MIC_OPEN {
-        return Rect::new(0, 1128, W as i32, H as i32);
+        return Rect::new(0, 1192, W as i32, H as i32);
     }
     let r = tile_rect(i, &s.apps);
     Rect::new((r.x0 - 14).max(0), (r.y0 - 10).max(0), (r.x1 + 14).min(W as i32), (r.y1 + 52).min(H as i32))
@@ -392,6 +405,20 @@ fn draw_vector_icon(c: &mut Canvas, f: &Fonts, name: &str, title: &str, r: Rect)
         // TV — bold amber TV lettermark
         "afterglow" => {
             f.bold(54.0).centered(c, "TV", r.x0, r.x1, cy as i32 + 19, AMBER);
+        }
+        // Kino — crisp bold vermilion play icon
+        "kino" => {
+            let x = cx as i32;
+            let y = cy as i32;
+            c.round_rect(Rect::new(x - 38, y - 27, x + 38, y + 27), 15.0, VERMILION);
+            c.triangle(
+                [
+                    [cx - 9.0, cy - 14.0],
+                    [cx - 9.0, cy + 14.0],
+                    [cx + 15.0, cy],
+                ],
+                CARD_WHITE,
+            );
         }
         // Hypernova — flat cobalt chevron + vermilion thrust triangle
         "hypernova" => {
@@ -488,15 +515,13 @@ fn draw_vector_icon(c: &mut Canvas, f: &Fonts, name: &str, title: &str, r: Rect)
 }
 
 fn draw_mic_glyph(c: &mut Canvas, cx: f32, cy: f32, ink: Color, slashed: bool) {
-    // 2x bold mic capsule
-    c.round_rect(Rect::new(cx as i32 - 18, cy as i32 - 42, cx as i32 + 18, cy as i32 + 8), 18.0, ink);
-    // U-cradle arc around bottom of capsule (Canvas::arc uses math Y-up angles, so PI..2*PI is bottom!)
-    c.arc(cx, cy - 5.0, 33.0, 7.2, PI + 0.14, 2.0 * PI - 0.14, ink);
-    // Stem + base bar
-    c.line(cx, cy + 28.0, cx, cy + 45.0, 7.2, ink);
-    c.line(cx - 22.0, cy + 45.0, cx + 22.0, cy + 45.0, 7.2, ink);
+    // Crisp bold mic capsule scaled cleanly for the 78px tactile dial core
+    c.round_rect(Rect::new(cx as i32 - 16, cy as i32 - 38, cx as i32 + 16, cy as i32 + 7), 16.0, ink);
+    c.arc(cx, cy - 5.0, 30.0, 6.6, PI + 0.14, 2.0 * PI - 0.14, ink);
+    c.line(cx, cy + 25.0, cx, cy + 41.0, 6.6, ink);
+    c.line(cx - 20.0, cy + 41.0, cx + 20.0, cy + 41.0, 6.6, ink);
     if slashed {
-        c.line(cx - 40.0, cy - 38.0, cx + 40.0, cy + 42.0, 8.0, CARD_WHITE);
+        c.line(cx - 36.0, cy - 34.0, cx + 36.0, cy + 38.0, 7.5, CARD_WHITE);
     }
 }
 
@@ -506,114 +531,98 @@ fn draw_agent_dock(c: &mut Canvas, f: &Fonts, s: &State) {
     let fcy = cy as f32;
     let phase = s.agent.phase;
     let tick = s.anim_tick as f32;
+    let lvl = (s.agent.level as f32 / 100.0).clamp(0.0, 1.0);
 
-    // 1. Subtle screen-edge glow when actively Listening or Speaking
-    if matches!(phase, AgentPhase::Listening | AgentPhase::Speaking) {
-        let glow = if phase == AgentPhase::Listening { GOOD } else { COBALT };
-        c.round_rect_alpha(Rect::new(0, H as i32 - 18, W as i32, H as i32), 0.0, glow, 0.22);
-        c.round_rect_alpha(Rect::new(0, H as i32 - 6, W as i32, H as i32), 0.0, glow, 0.45);
-    }
-
-    // 2. Compact white live transcript pill above the mic button when active
+    // 1. Compact white live transcript pill safely below row 3 of Apps when active
     if s.agent.active() {
         let tr = transcript_rect();
+        c.round_rect_alpha(tr.offset(0, 3), 22.0, INK, 0.04);
         c.round_rect(tr, 22.0, CARD_BORDER);
         c.round_rect(tr.inset(1), 21.0, CARD_WHITE);
 
         let dot_col = match phase {
-            AgentPhase::Listening => GOOD,
-            AgentPhase::Speaking => COBALT,
+            AgentPhase::Listening => VOICE_BLUE,
+            AgentPhase::Speaking => VOICE_ORANGE,
             AgentPhase::Muted => DANGER,
             AgentPhase::Connecting => AMBER,
             AgentPhase::Idle => DIM,
         };
-        c.circle((tr.x0 + 26) as f32, (tr.y0 + tr.y1) as f32 * 0.5, 5.5, dot_col);
+        c.circle((tr.x0 + 25) as f32, (tr.y0 + tr.y1) as f32 * 0.5, 5.5, dot_col);
 
         let default_line = match phase {
-            AgentPhase::Connecting => "Connecting to Violet Agent...",
+            AgentPhase::Connecting => "Connecting to Bro...",
             AgentPhase::Listening => "Listening...",
             AgentPhase::Muted => "Microphone muted",
-            AgentPhase::Speaking => "Speaking...",
+            AgentPhase::Speaking => "Bro is speaking...",
             AgentPhase::Idle => "",
         };
         let shown = if s.agent.line.is_empty() { default_line } else { &s.agent.line };
         let clipped: String = shown.chars().take(34).collect();
-        f.regular(23.0).draw(c, &clipped, tr.x0 + 44, tr.y0 + 49, INK);
+        f.regular(22.0).draw(c, &clipped, tr.x0 + 42, tr.y0 + 43, INK);
 
         // Open pill on right of transcript bar
         let ob = mic_open_rect();
         let ob_bg = if s.pressed == Some(MIC_OPEN) { DIVIDER } else { OPEN_BG };
         c.round_rect(ob, 16.0, ob_bg);
-        f.bold(20.0).centered(c, "Open", ob.x0, ob.x1, ob.y0 + 31, INK);
+        f.bold(19.0).centered(c, "Open", ob.x0, ob.x1, ob.y0 + 28, INK);
     }
 
-    // 3. Animated waveform bars flanking the mic when Listening / Speaking
+    // 2. Live audio-reactive pulsing halo synced to the active top ear color
     if matches!(phase, AgentPhase::Listening | AgentPhase::Speaking) {
-        let bar_col = if phase == AgentPhase::Listening { GOOD } else { COBALT };
-        let amp = (s.agent.level as f32 / 100.0).max(0.28);
-        for side in [-1.0f32, 1.0f32] {
-            for k in 0..4 {
-                let bx = fcx + side * (126.0 + k as f32 * 18.0);
-                let wave = (tick * 0.32 + k as f32 * 1.15 + if side > 0.0 { 0.7 } else { 0.0 }).sin() * 0.5 + 0.5;
-                let half_h = (10.0 + wave * 34.0 * amp) as i32;
-                c.round_rect(Rect::new(bx as i32 - 3, cy - half_h, bx as i32 + 3, cy + half_h), 3.0, bar_col);
-            }
-        }
+        let halo_col = if phase == AgentPhase::Speaking { VOICE_ORANGE } else { VOICE_BLUE };
+        let pulse = (tick * 0.22).sin() * 0.5 + 0.5;
+        let outer_r = 100.0 + pulse * 8.0 + lvl * 18.0;
+        c.circle(fcx, fcy, outer_r, mix(BG_ALABASTER, halo_col, 0.14 + lvl * 0.10));
+        c.circle(fcx, fcy, 96.0 + lvl * 10.0, mix(BG_ALABASTER, halo_col, 0.22));
     }
 
-    // 4. Pulsing soft halo behind the main mic button when active
-    if matches!(phase, AgentPhase::Listening | AgentPhase::Speaking) {
-        let halo_col = if phase == AgentPhase::Listening { GOOD } else { COBALT };
-        let pulse = (tick * 0.2).sin() * 0.5 + 0.5;
-        c.circle(fcx, fcy, 108.0 + pulse * 16.0, mix(BG_ALABASTER, halo_col, 0.16));
-    }
-
-    // 5. Outer tactile white ring + soft elevation shadow
+    // 3. Outer tactile white bezel + soft elevation shadow
     let pressed = s.pressed == Some(MIC);
     let dy = if pressed { 3.0 } else { 0.0 };
-    c.circle(fcx, fcy + 9.0, 104.0, mix(BG_ALABASTER, INK, 0.07));
-    c.circle(fcx, fcy + dy, 102.0, CARD_BORDER);
-    c.circle(fcx, fcy + dy, 100.0, CARD_WHITE);
+    c.circle(fcx, fcy + 8.0, 96.0, mix(BG_ALABASTER, INK, 0.07));
+    c.circle(fcx, fcy + dy, 95.0, CARD_BORDER);
+    c.circle(fcx, fcy + dy, 93.0, CARD_WHITE);
 
-    // 6. Spinning amber arc when Connecting
+    // 4. Spinning warm orange arc when Connecting
     if phase == AgentPhase::Connecting {
-        let start = (tick * 0.25) % (2.0 * PI);
-        c.arc(fcx, fcy + dy, 94.0, 5.5, start, start + 1.8, AMBER);
+        let start = (tick * 0.26) % (2.0 * PI);
+        c.arc(fcx, fcy + dy, 87.0, 5.2, start, start + 1.85, VOICE_ORANGE);
     }
 
-    // 7. Inner hardware dial core (Obsidian Idle, Emerald Listening, Coral Muted, Cobalt Speaking)
+    // 5. Inner hardware dial core (Obsidian Idle, Cobalt-Cyan Listening, Warm Orange Speaking, Coral Muted)
     let core_col = match phase {
         AgentPhase::Idle | AgentPhase::Connecting => HERO_DARK,
-        AgentPhase::Listening => GOOD,
+        AgentPhase::Listening => VOICE_BLUE,
+        AgentPhase::Speaking => VOICE_ORANGE,
         AgentPhase::Muted => DANGER,
-        AgentPhase::Speaking => COBALT,
     };
-    let core_col = if pressed { mix(core_col, INK, 0.22) } else { core_col };
-    c.circle(fcx, fcy + dy, 84.0, core_col);
+    let core_col = if pressed { mix(core_col, INK, 0.20) } else { core_col };
+    c.circle(fcx, fcy + dy, 78.0, core_col);
     draw_mic_glyph(c, fcx, fcy + dy, CARD_WHITE, phase == AgentPhase::Muted);
 
-    // 8. Circular coral `×` End button to the right of mic when active
+    // 6. Circular tactile coral `×` End button to the right when active (mirrors top-left ear Stop)
     if s.agent.active() {
         let er = mic_end_rect();
         let ex = (er.x0 + er.x1) as f32 * 0.5;
         let ey = (er.y0 + er.y1) as f32 * 0.5;
-        let ebg = if s.pressed == Some(MIC_END) { DANGER } else { mix(CARD_WHITE, DANGER, 0.14) };
+        let ebg = if s.pressed == Some(MIC_END) { DANGER } else { mix(CARD_WHITE, DANGER, 0.12) };
         let ef = if s.pressed == Some(MIC_END) { CARD_WHITE } else { DANGER };
-        c.circle(ex, ey, 36.0, CARD_BORDER);
-        c.circle(ex, ey, 34.5, ebg);
-        c.line(ex - 11.0, ey - 11.0, ex + 11.0, ey + 11.0, 4.0, ef);
-        c.line(ex + 11.0, ey - 11.0, ex - 11.0, ey + 11.0, 4.0, ef);
+        c.circle(ex, ey + 3.0, 34.0, mix(BG_ALABASTER, INK, 0.05));
+        c.circle(ex, ey, 34.0, CARD_BORDER);
+        c.circle(ex, ey, 32.5, ebg);
+        c.line(ex - 10.0, ey - 10.0, ex + 10.0, ey + 10.0, 3.8, ef);
+        c.line(ex + 10.0, ey - 10.0, ex - 10.0, ey + 10.0, 3.8, ef);
     }
 
-    // 9. Clean tracked label beneath button
+    // 7. Clean tracked status label beneath the big dial
     let label = match phase {
         AgentPhase::Idle => "TAP TO TALK",
         AgentPhase::Connecting => "CONNECTING...",
         AgentPhase::Listening => "LISTENING  ·  TAP TO MUTE",
         AgentPhase::Muted => "MUTED  ·  TAP TO UNMUTE",
-        AgentPhase::Speaking => "SPEAKING  ·  TAP TO INTERRUPT",
+        AgentPhase::Speaking => "BRO SPEAKING  ·  TAP TO INTERRUPT",
     };
-    f.bold(19.0).centered(c, label, 40, W as i32 - 40, cy + 138, MUTED);
+    f.bold(18.5).centered(c, label, 36, W as i32 - 36, cy + 136, MUTED);
 }
 
 pub fn draw(c: &mut Canvas, f: &Fonts, art: &Art, s: &State) {
@@ -630,8 +639,8 @@ pub fn draw_clipped(c: &mut Canvas, f: &Fonts, art: &Art, s: &State, clip: Rect)
 fn draw_wifi_badge(c: &mut Canvas, s: &State) {
     let wr = wifi_rect();
     let wbg = if s.pressed == Some(WIFI) { OPEN_BG } else { CARD_WHITE };
-    c.round_rect(wr, 20.0, CARD_BORDER);
-    c.round_rect(wr.inset(1), 19.0, wbg);
+    c.round_rect(wr, 18.0, CARD_BORDER);
+    c.round_rect(wr.inset(1), 17.0, wbg);
 
     let cx = (wr.x0 + wr.x1) as f32 * 0.5;
     let cy = (wr.y0 + wr.y1) as f32 * 0.5 + 7.5;
@@ -669,26 +678,22 @@ fn draw_wifi_badge(c: &mut Canvas, s: &State) {
 fn draw_inner(c: &mut Canvas, f: &Fonts, _art: &Art, s: &State) {
     c.fill(c.bounds(), BG_ALABASTER);
 
-    // 1. Top status header flanking the center teardrop camera (x ≈ 310..410, y = 0..72)
-    // Left ear: blank until live time & date arrive, centered between corner and camera (cx = 172).
+    // 1. Sub-band status bar directly beneath Display's 72px Pixel V10 voice glow band
+    // Left side: live time & date once fetched.
     if let Some(t) = &s.now {
-        let left_cx = 172;
         let hm = format!("{:02}:{:02}", t.hour, t.minute);
         let d = t.date();
         let hm_w = f.bold(24.0).width(&hm);
-        let d_w = f.regular(22.0).width(&d);
-        let total = hm_w + 10 + d_w;
-        let x0 = (left_cx - total / 2).max(48);
-        f.bold(24.0).draw(c, &hm, x0, 44, INK);
-        f.regular(22.0).draw(c, &d, x0 + hm_w + 10, 44, MUTED);
+        f.bold(24.0).draw(c, &hm, PAD_X, 102, INK);
+        f.regular(22.0).draw(c, &d, PAD_X + hm_w + 10, 102, MUTED);
     }
 
-    // Right of camera: Wi-Fi status badge + Shield hairline white pill
+    // Right side: Wi-Fi status badge + Shield hairline white pill
     draw_wifi_badge(c, s);
     let pr = pill_rect();
     let pbg = if s.pressed == Some(PILL) { OPEN_BG } else { CARD_WHITE };
-    c.round_rect(pr, 20.0, CARD_BORDER);
-    c.round_rect(pr.inset(1), 19.0, pbg);
+    c.round_rect(pr, 18.0, CARD_BORDER);
+    c.round_rect(pr.inset(1), 17.0, pbg);
     let (dot_col, text) = if s.shield.warnings > 0 {
         (DANGER, format!("Shield · {} alert{}", s.shield.warnings, if s.shield.warnings == 1 { "" } else { "s" }))
     } else if s.shield.linked {
@@ -699,7 +704,7 @@ fn draw_inner(c: &mut Canvas, f: &Fonts, _art: &Art, s: &State) {
         (DIM, "Shield · Waiting".to_string())
     };
     c.circle((pr.x0 + 18) as f32, (pr.y0 + pr.y1) as f32 * 0.5, 4.8, dot_col);
-    f.regular(19.0).draw(c, &text, pr.x0 + 30, pr.y0 + 27, INK_BODY);
+    f.regular(19.0).draw(c, &text, pr.x0 + 30, pr.y0 + 25, INK_BODY);
 
     // Optional Lock pill when passcode is set
     if s.can_lock {
@@ -712,8 +717,8 @@ fn draw_inner(c: &mut Canvas, f: &Fonts, _art: &Art, s: &State) {
     // 2. Categorized 4-column Swiss grid
     let sections = layout(&s.apps);
     for sec in &sections {
-        f.bold(18.0).draw(c, sec.label, PAD_X, sec.header_y + 18, MUTED);
-        c.fill(Rect::new(PAD_X, sec.header_y + 28, W as i32 - PAD_X, sec.header_y + 29), DIVIDER);
+        f.bold(17.5).draw(c, sec.label, PAD_X, sec.header_y + 16, MUTED);
+        c.fill(Rect::new(PAD_X, sec.header_y + 25, W as i32 - PAD_X, sec.header_y + 26), DIVIDER);
 
         for &(idx, r) in &sec.items {
             let a = &s.apps[idx];
@@ -732,19 +737,19 @@ fn draw_inner(c: &mut Canvas, f: &Fonts, _art: &Art, s: &State) {
 
             // Clean centered label
             let lbl = display_label(a);
-            f.regular(22.0).centered(c, lbl, tr.x0 - 12, tr.x1 + 12, tr.y1 + 28, INK);
+            f.regular(21.5).centered(c, lbl, tr.x0 - 12, tr.x1 + 12, tr.y1 + 25, INK);
 
             // Crisp cobalt bar under active running app
             if s.running.contains(&a.path()) {
                 let cx = (tr.x0 + tr.x1) / 2;
-                c.round_rect(Rect::new(cx - 12, tr.y1 + 38, cx + 12, tr.y1 + 42), 2.0, COBALT);
+                c.round_rect(Rect::new(cx - 12, tr.y1 + 33, cx + 12, tr.y1 + 37), 2.0, COBALT);
             }
         }
     }
 
-    // Optional error banner above Agent dock
+    // Optional error banner above bottom voice dial
     if let Some(err) = &s.launch_error {
-        let er = Rect::new(42, 1152, W as i32 - 42, 1208);
+        let er = Rect::new(40, 1212, W as i32 - 40, 1268);
         c.round_rect(er, 16.0, DANGER);
         c.round_rect(er.inset(1), 15.0, CARD_WHITE);
         f.regular(21.0).centered(c, err, er.x0 + 14, er.x1 - 14, er.y0 + 36, DANGER);

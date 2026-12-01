@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,9 @@ pub enum Mic {
 
 /// Read the microphone while `on` is set; reopened after each pause (the
 /// Open Runtime turns the microphone off whenever the agent leaves the front).
-pub fn microphone(on: Arc<AtomicBool>, out: Sender<Mic>) {
+/// Uses a bounded SyncSender + try_send so stale mic chunks are dropped instead
+/// of piling up a multi-second backlog if the main loop is momentarily busy.
+pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
     std::thread::spawn(move || loop {
         while !on.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(50));
@@ -28,7 +30,7 @@ pub fn microphone(on: Arc<AtomicBool>, out: Sender<Mic>) {
         let mut f = match File::open("/dev/violet/mic") {
             Ok(f) => f,
             Err(e) => {
-                let _ = out.send(Mic::Failed(format!("microphone: {e}")));
+                let _ = out.try_send(Mic::Failed(format!("microphone: {e}")));
                 std::thread::sleep(Duration::from_secs(5));
                 continue;
             }
@@ -44,8 +46,9 @@ pub fn microphone(on: Arc<AtomicBool>, out: Sender<Mic>) {
             while chunk.len() >= MIC_CHUNK * 2 {
                 let rest = chunk.split_off(MIC_CHUNK * 2);
                 let peak = chunk.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap_or(0);
-                if out.send(Mic::Samples(std::mem::replace(&mut chunk, rest), peak)).is_err() {
-                    return;
+                match out.try_send(Mic::Samples(std::mem::replace(&mut chunk, rest), peak)) {
+                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => return,
                 }
             }
         }
@@ -116,9 +119,16 @@ impl Default for Gate {
 /// reply and answers its own words. While the speaker plays (`playing`, the
 /// playback peak around now) a chunk counts as the owner only when it is well
 /// above the echo that playback level makes (ECHO_MARGIN x coupling).
-const ECHO_MARGIN: f32 = 2.5;
+const ECHO_MARGIN: f32 = 2.0;
 
 impl Gate {
+    pub fn reset_buffers(&mut self) {
+        self.preroll.clear();
+        self.hangover = 0;
+        self.echo_hold = 0;
+        self.recent_playing = 0;
+    }
+
     pub fn feed(&mut self, pcm: Vec<u8>, peak: u16, playing: u16) -> Gated {
         let p = peak as f32;
         self.loudest = self.loudest.max(peak);
@@ -371,6 +381,11 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
             let now_audible = playing || quiet_since.is_some_and(|q| now - q < Duration::from_millis(500));
             if now_audible != audible {
                 audible = now_audible;
+                if !audible {
+                    // Close /dev/violet/audio once playback naturally finishes so the
+                    // speaker DMA does not keep spinning while idle.
+                    out = None;
+                }
                 let _ = played.send(Played::Audible(audible));
             }
         }

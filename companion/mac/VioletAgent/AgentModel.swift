@@ -320,7 +320,11 @@ final class AgentModel: ObservableObject {
             roseReady = true
             if backendKind == .bro {
                 let modelLabel = m["model"] as? String ?? "Bro"
-                speechState = "Bro is listening (\(modelLabel), ready in \(m["seconds"] ?? "?") s)"
+                if let stateLabel = m["stateLabel"] as? String {
+                    speechState = stateLabel
+                } else {
+                    speechState = "Bro is listening (\(modelLabel), ready in \(m["seconds"] ?? "?") s)"
+                }
                 log("Bro ready (\(modelLabel))")
             } else {
                 speechState = "Rose is listening (ready in \(m["seconds"] ?? "?") s)"
@@ -491,7 +495,7 @@ final class AgentModel: ObservableObject {
             guard let self else { return }
             if tool == "get_github_app" {
                 let repo = args["repo"] as? String ?? ""
-                if let b = self.building { self.rose.buildProgress(b.task, "Fetching \(repo) from GitHub.") }
+                if let b = self.building { self.agent.buildProgress(b.task, "Fetching \(repo) from GitHub.") }
                 let workspace = self.workspace
                 Task { @MainActor in
                     let (ok, text) = await GitHubApps.fetch(repo, workspace: workspace)
@@ -892,7 +896,7 @@ final class AgentModel: ObservableObject {
             if let listening = o["listening"] as? Bool {
                 let explicitToggle = (o["version"] == nil)
                 log("phone listening=\(listening) (toggle=\(explicitToggle))")
-                agent.setListening(listening, explicitToggle: explicitToggle)
+                agent.setListening(listening, explicitToggle: explicitToggle, endSession: !listening)
             }
             // Violet Shield runs only while the phone's Settings has it on
             // (an older phone that does not say is treated as off).
@@ -941,6 +945,12 @@ final class AgentModel: ObservableObject {
         case "locomo_favorite":
             if let raw = o["id"] as? String, let uuid = UUID(uuidString: raw) {
                 Task.detached(priority: .utility) { _ = try? LocomoPlugin.toggleFavorite(uuid) }
+            }
+        case "mic":
+            if let listening = o["listening"] as? Bool {
+                let endSession = o["end"] as? Bool ?? !listening
+                log("home mic listening=\(listening) end=\(endSession)")
+                agent.setListening(listening, explicitToggle: true, endSession: endSession)
             }
         case "stop":
             log("tapped to interrupt")
