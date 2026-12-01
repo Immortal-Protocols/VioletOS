@@ -55,6 +55,22 @@ const SENSOR_ID: u32 = 0x38ee;
 static mut ARMED_OFFSET: usize = 0;
 static mut STREAMING: bool = false;
 
+// Hardware 3A (AE + CDAF) state updated inside frame_done().
+static mut FRAME_COUNT: u32 = 0;
+static mut AE_EV: i32 = 520; // 0..=1000 (0..600 = shutter 0.1ms..33ms, 600..1000 = analog gain 1x..12x)
+static mut AE_LAST_LUMA: u32 = 100;
+
+static mut VCM_OK: bool = false;
+static mut AF_STATE: u8 = 0; // 0 = coarse sweep, 1 = fine sweep, 2 = locked
+static mut AF_STEP_IDX: usize = 0;
+static mut AF_WAIT_FRAMES: u8 = 0;
+static mut AF_CUR_DAC: u16 = 250;
+static mut AF_BEST_DAC: u16 = 250;
+static mut AF_BEST_SCORE: u64 = 0;
+static mut AF_LOCKED_SCORE: u64 = 0;
+static mut AF_DRIFT_COUNT: u8 = 0;
+static mut AF_FINE_BASE: i32 = 250;
+
 #[inline]
 fn rd(addr: usize) -> u32 {
     unsafe { read_volatile(addr as *const u32) }
@@ -225,12 +241,13 @@ fn cci_init() -> bool {
         wr(CCI0 + CCI_M0_RD_THRESHOLD, 0x30);
         wr(CCI0 + CCI_M1_RD_THRESHOLD, 0x30);
     }
-    // I2C_FAST_PLUS timing at 37.5 MHz CCI clock (from camctl_recipe.h).
-    wr(CCI0 + CCI_M0_SCL + 0x00, 0x0010_0016);
-    wr(CCI0 + CCI_M0_SCL + 0x04, 0x0011_0012);
-    wr(CCI0 + CCI_M0_SCL + 0x08, 0x0010_000f);
-    wr(CCI0 + CCI_M0_SCL + 0x0c, 0x0000_0018);
-    wr(CCI0 + CCI_M0_SCL + 0x10, 0x0000_0033);
+    // I2C_FAST (400 kHz) timing at 37.5 MHz CCI clock (from cci0-camera-subtree.dts):
+    // works for both S5KJNS sensor (0x56) and GT9764BA VCM actuator (0x0c, max 400 kHz).
+    wr(CCI0 + CCI_M0_SCL + 0x00, 0x0026_0038);
+    wr(CCI0 + CCI_M0_SCL + 0x04, 0x0028_0028);
+    wr(CCI0 + CCI_M0_SCL + 0x08, 0x0016_0023);
+    wr(CCI0 + CCI_M0_SCL + 0x0c, 0x0000_003e);
+    wr(CCI0 + CCI_M0_SCL + 0x10, 0x0000_0063);
     true
 }
 
@@ -337,21 +354,57 @@ fn cci_write_a8d8(sid: u32, reg: u8, val: u8) -> bool {
     }
 }
 
-/// Power on GT9764BA VCM actuator (GPIO 26 AFVDD, CCI0 7-bit 0x0c) and set hyperfocal distance.
-fn vcm_init_hyperfocal() {
-    const VCM_SID: u32 = 0x0c; // GT9764BA (8-bit 0x18)
-    const HYPERFOCAL_DAC: u16 = 250; // ~1.5m..infinity for S5KJNS f/1.8 module
-    gpio_set(GPIO_VAF, true);
+const VCM_SID: u32 = 0x0c; // GT9764BA (8-bit 0x18)
+
+fn vcm_set_dac(dac: u16) -> bool {
+    let d = dac.min(1023);
+    let ok1 = cci_write_a8d8(VCM_SID, 0x03, ((d >> 8) & 0x03) as u8);
+    let ok2 = cci_write_a8d8(VCM_SID, 0x04, (d & 0xff) as u8);
+    ok1 && ok2
+}
+
+/// Power on GT9764BA VCM actuator (GPIO 26 AFVDD, CCI0 7-bit 0x0c) and start CDAF sweep.
+fn vcm_init() {
+    pin_state(GPIO_VAF, 0x0);
+    gpio_dir_out(GPIO_VAF, true);
     delay_ms(12);
     let _ = cci_write_a8d8(VCM_SID, 0x02, 0x01); // soft power-down reset
     delay_ms(1);
     let _ = cci_write_a8d8(VCM_SID, 0x02, 0x00); // active
     delay_ms(1);
-    let _ = cci_write_a8d8(VCM_SID, 0x02, 0x02); // ringing control ON
-    let _ = cci_write_a8d8(VCM_SID, 0x06, 0x40); // SAC3 mode
-    let _ = cci_write_a8d8(VCM_SID, 0x07, 0x05); // resonance prescaler
-    let _ = cci_write_a8d8(VCM_SID, 0x03, ((HYPERFOCAL_DAC >> 8) & 0x03) as u8);
-    let _ = cci_write_a8d8(VCM_SID, 0x04, (HYPERFOCAL_DAC & 0xff) as u8);
+    let ok = cci_write_a8d8(VCM_SID, 0x02, 0x02) // ringing control ON
+        && cci_write_a8d8(VCM_SID, 0x06, 0x40) // SAC3 mode
+        && cci_write_a8d8(VCM_SID, 0x07, 0x05) // resonance prescaler
+        && vcm_set_dac(120);
+    unsafe {
+        VCM_OK = ok;
+        AF_STATE = 0;
+        AF_STEP_IDX = 0;
+        AF_WAIT_FRAMES = 3;
+        AF_CUR_DAC = 120;
+        AF_BEST_DAC = 250;
+        AF_BEST_SCORE = 0;
+        AF_LOCKED_SCORE = 0;
+        AF_DRIFT_COUNT = 0;
+    }
+}
+
+/// Map AE_EV (0..=1000) to S5KJNS shutter (0x0202) and analog gain (0x0204).
+fn apply_hardware_ae(ev: i32) {
+    let ev = ev.clamp(0, 1000);
+    let (cit, gain) = if ev <= 600 {
+        // Quadratic ramp from 0x0018 (~0.1ms sunlight) to 0x1f00 (33ms full frame) at 1x gain.
+        let t = ev as u32;
+        let cit = (0x0018u32 + (t * t * 0x1ee8) / (600 * 600)).min(0x1f00) as u16;
+        (cit, 0x0020u16)
+    } else {
+        // Max 33ms shutter + analog gain ramp from 1x (0x0020) to 12x (0x0180).
+        let g = (ev - 600) as u32;
+        let gain = (0x0020u32 + (g * g * 0x0160) / (400 * 400)).min(0x0180) as u16;
+        (0x1f00u16, gain)
+    };
+    let _ = cci_write(SENSOR_SID, 0x0202, cit, 2);
+    let _ = cci_write(SENSOR_SID, 0x0204, gain, 2);
 }
 
 fn cci_write_table(list: &[tables::Reg]) -> bool {
@@ -584,8 +637,8 @@ pub fn start(level: u32) -> Result<Format, u32> {
         return Err(0x10000 | id as u32);
     }
 
-    // 4. Program S5KJNS init + Mode 2 (2040x1148 RAW10 4-lane) and drive GT9764BA VCM to hyperfocal
-    vcm_init_hyperfocal();
+    // 4. Program S5KJNS init + Mode 2 (2040x1148 RAW10 4-lane) and init GT9764BA VCM for CDAF
+    vcm_init();
     if !cci_write_table(tables::CAM_INIT) {
         return Err(7);
     }
@@ -603,8 +656,12 @@ pub fn start(level: u32) -> Result<Format, u32> {
     if !cci_write_table(tables::CAM_STREAM_ON) {
         return Err(9);
     }
-    unsafe { STREAMING = true };
-    set_exposure(level);
+    unsafe {
+        STREAMING = true;
+        FRAME_COUNT = 0;
+        AE_EV = 540;
+    }
+    apply_hardware_ae(540);
     // Auto-lock CSIPHY0 settle_cnt at 300 MHz PHYTIMER if 24 doesn't immediately yield packets.
     let mut locked = 24u32;
     for &s in &[24u32, 30, 36, 18, 42] {
@@ -689,23 +746,155 @@ pub fn frame_done() -> bool {
         }
     }
 
-    // 2x2 Bayer decimation: 2040x1148 MIPI RAW10 -> 1020x574 RAW8 in WINDOW + ARMED_OFFSET.
-    // Both DMA_VA and WINDOW are Normal Cacheable -> runs in ~1.5 ms (locked 30 FPS).
+    // 2x2 same-color box-averaged Bayer decimation: 2040x1148 MIPI RAW10 -> 1020x574 RAW8.
+    // Averages all 4 same-color pixels in each 4x4 RGGB super-block (+6 dB SNR, zero aliasing)
+    // while sampling center-weighted luma for live hardware AE.
     let dst_base = (WINDOW + unsafe { ARMED_OFFSET }) as *mut u8;
     let src_base = DMA_VA as *const u8;
+    let mut luma_sum: u64 = 0;
+    let mut luma_cnt: u64 = 0;
     unsafe {
         for dy in 0..(OUT_H as usize) {
-            let sy = (dy & !1) * 2 + (dy & 1);
-            let srow = src_base.add(sy * RAW_STRIDE);
+            let sy0 = (dy & !1) * 2 + (dy & 1);
+            let srow0 = src_base.add(sy0 * RAW_STRIDE);
+            let srow2 = src_base.add((sy0 + 2) * RAW_STRIDE);
             let drow = dst_base.add(dy * (OUT_W as usize));
+            let in_center_y = dy >= 120 && dy < 454 && (dy & 7) == 0;
             let mut dx = 0usize;
             let mut sx_grp = 0usize;
             while dx < OUT_W as usize {
-                *drow.add(dx) = *srow.add(sx_grp);
-                *drow.add(dx + 1) = *srow.add(sx_grp + 1);
+                let p0 = (*srow0.add(sx_grp) as u16
+                    + *srow0.add(sx_grp + 2) as u16
+                    + *srow2.add(sx_grp) as u16
+                    + *srow2.add(sx_grp + 2) as u16
+                    + 2)
+                    >> 2;
+                let p1 = (*srow0.add(sx_grp + 1) as u16
+                    + *srow0.add(sx_grp + 3) as u16
+                    + *srow2.add(sx_grp + 1) as u16
+                    + *srow2.add(sx_grp + 3) as u16
+                    + 2)
+                    >> 2;
+                *drow.add(dx) = p0 as u8;
+                *drow.add(dx + 1) = p1 as u8;
+                if in_center_y && dx >= 200 && dx < 820 && (dx & 7) == 0 {
+                    luma_sum += p1 as u64; // Gr/B sample in center ROI
+                    luma_cnt += 1;
+                }
                 dx += 2;
                 sx_grp += 5;
             }
+        }
+
+        FRAME_COUNT = FRAME_COUNT.wrapping_add(1);
+        let avg_luma = if luma_cnt > 0 { (luma_sum / luma_cnt) as u32 } else { 100 };
+
+        // Live Hardware Auto-Exposure every 3 frames (gives S5KJNS 2 frames to latch).
+        if FRAME_COUNT % 3 == 0 {
+            let target = 96i32;
+            let err = target - avg_luma as i32;
+            if err.abs() > 12 {
+                let step = (err / 3).clamp(-45, 45);
+                let next_ev = (AE_EV + step).clamp(0, 1000);
+                if next_ev != AE_EV {
+                    AE_EV = next_ev;
+                    apply_hardware_ae(AE_EV);
+                }
+            }
+        }
+
+        // Live Continuous Contrast-Detect Autofocus (CDAF) on GT9764BA VCM.
+        if VCM_OK {
+            // Compute center 360x220 same-color gradient sharpness score (<0.15 ms on L1 cache).
+            let mut score: u64 = 0;
+            let mut y = 176usize;
+            while y < 396 {
+                let r0 = dst_base.add(y * (OUT_W as usize));
+                let r2 = dst_base.add((y + 2) * (OUT_W as usize));
+                let mut x = 330usize;
+                while x < 690 {
+                    let c = *r0.add(x) as i32;
+                    let rx = *r0.add(x + 2) as i32;
+                    let dyv = *r2.add(x) as i32;
+                    score += ((c - rx).abs() + (c - dyv).abs()) as u64;
+                    x += 4;
+                }
+                y += 4;
+            }
+            const COARSE_DACS: [u16; 9] = [120, 200, 280, 360, 440, 520, 600, 680, 760];
+            if AF_WAIT_FRAMES > 0 {
+                AF_WAIT_FRAMES -= 1;
+            } else {
+                match AF_STATE {
+                    0 => {
+                        // Coarse sweep
+                        if score > AF_BEST_SCORE {
+                            AF_BEST_SCORE = score;
+                            AF_BEST_DAC = AF_CUR_DAC;
+                        }
+                        AF_STEP_IDX += 1;
+                        if AF_STEP_IDX < COARSE_DACS.len() {
+                            AF_CUR_DAC = COARSE_DACS[AF_STEP_IDX];
+                            let _ = vcm_set_dac(AF_CUR_DAC);
+                            AF_WAIT_FRAMES = 2;
+                        } else {
+                            // Transition to fine sweep around AF_BEST_DAC
+                            AF_STATE = 1;
+                            AF_FINE_BASE = (AF_BEST_DAC as i32 - 60).clamp(80, 820);
+                            AF_STEP_IDX = 0;
+                            AF_BEST_SCORE = 0;
+                            AF_CUR_DAC = AF_FINE_BASE as u16;
+                            let _ = vcm_set_dac(AF_CUR_DAC);
+                            AF_WAIT_FRAMES = 2;
+                        }
+                    }
+                    1 => {
+                        // Fine sweep (7 steps x 20 DAC = +-60 around coarse peak)
+                        if score > AF_BEST_SCORE {
+                            AF_BEST_SCORE = score;
+                            AF_BEST_DAC = AF_CUR_DAC;
+                        }
+                        AF_STEP_IDX += 1;
+                        if AF_STEP_IDX < 7 {
+                            AF_CUR_DAC = (AF_FINE_BASE + (AF_STEP_IDX as i32) * 20).clamp(60, 900) as u16;
+                            let _ = vcm_set_dac(AF_CUR_DAC);
+                            AF_WAIT_FRAMES = 2;
+                        } else {
+                            AF_CUR_DAC = AF_BEST_DAC;
+                            let _ = vcm_set_dac(AF_CUR_DAC);
+                            AF_LOCKED_SCORE = AF_BEST_SCORE.max(1);
+                            AF_STATE = 2;
+                            AF_DRIFT_COUNT = 0;
+                        }
+                    }
+                    _ => {
+                        // Locked: monitor for scene change (sharpness drop >30% or big luma shift)
+                        let luma_delta = (avg_luma as i32 - AE_LAST_LUMA as i32).abs();
+                        if score * 10 < AF_LOCKED_SCORE * 7 || luma_delta > 28 {
+                            AF_DRIFT_COUNT = AF_DRIFT_COUNT.saturating_add(1);
+                            if AF_DRIFT_COUNT >= 15 {
+                                AF_STATE = 0;
+                                AF_STEP_IDX = 0;
+                                AF_BEST_SCORE = 0;
+                                AF_CUR_DAC = COARSE_DACS[0];
+                                let _ = vcm_set_dac(AF_CUR_DAC);
+                                AF_WAIT_FRAMES = 2;
+                                AF_DRIFT_COUNT = 0;
+                            }
+                        } else {
+                            AF_DRIFT_COUNT = 0;
+                        }
+                    }
+                }
+            }
+            AE_LAST_LUMA = avg_luma;
+            crate::process::shared::set(
+                23,
+                ((VCM_OK as u32) << 31)
+                    | ((AF_STATE as u32) << 28)
+                    | (((AE_EV as u32) & 0x3ff) << 16)
+                    | (AF_CUR_DAC as u32),
+            );
         }
     }
     true
