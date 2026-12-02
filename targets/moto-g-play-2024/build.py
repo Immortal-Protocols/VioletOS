@@ -229,7 +229,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, gpu_firmware=None):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, gpu_firmware=None, gpu_zap_dir=None):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -483,12 +483,13 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     gpu_inc = ""
     if gpu_firmware is not None:
         gpu_dir = Path(gpu_firmware).resolve()
-        for sym, fname in (
-            ("gpu_sqe_blob", "a630_sqe.fw"),
-            ("gpu_zap_mdt_blob", "a610_zap.mdt"),
-            ("gpu_zap_b02_blob", "a610_zap.b02"),
+        zap_dir = Path(gpu_zap_dir).resolve() if gpu_zap_dir is not None else gpu_dir
+        for sym, base_dir, fname in (
+            ("gpu_sqe_blob", gpu_dir, "a630_sqe.fw"),
+            ("gpu_zap_mdt_blob", zap_dir, "a610_zap.mdt"),
+            ("gpu_zap_b02_blob", zap_dir, "a610_zap.b02"),
         ):
-            fpath = gpu_dir / fname
+            fpath = base_dir / fname
             if not fpath.is_file():
                 raise SystemExit(f"Missing Adreno 610 firmware blob: {fpath}")
             gpu_inc += (f'.balign 16\n.global {sym},{sym}_end\n'
@@ -594,7 +595,8 @@ def main():
     p.add_argument("--audio-bench", action="store_true", help="allow bounded microphone capture and route overrides over diagnostic USB")
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
     p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
-    p.add_argument("--gpu-firmware", type=Path, help="directory containing Adreno 610 firmware (a630_sqe.fw, a610_zap.mdt, a610_zap.b02)")
+    p.add_argument("--gpu-firmware", type=Path, help="directory containing Adreno 610 SQE firmware (a630_sqe.fw, and default for a610_zap.{mdt,b02})")
+    p.add_argument("--gpu-zap-dir", type=Path, help="optional directory containing Motorola-signed a610_zap.{mdt,b02} (defaults to --gpu-firmware)")
     args = p.parse_args()
     if not 1 <= args.cores <= 8:
         p.error("--cores must be between 1 and 8")
@@ -604,7 +606,7 @@ def main():
     elif args.wlan_firmware is not None or args.audio_firmware is None:
         # The daily image, or a Wi-Fi trial: always with the audio DSP.
         daily_inputs(args)
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, gpu_firmware=args.gpu_firmware)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir)
 
 
 if __name__ == "__main__":
