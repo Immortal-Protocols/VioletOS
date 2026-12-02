@@ -12,8 +12,11 @@ CREATE TABLE records (
 CREATE INDEX records_by_owner
     ON records (app_id, collection, owner_subject, record_id);
 
--- The gateway uses a trusted UTC month. No row returned means quota exhausted.
+-- Shared by all apps in this workspace. Only the owner may use the owner pool.
 CREATE TABLE monthly_usage (
-    utc_month TEXT PRIMARY KEY,
-    admitted_requests INTEGER NOT NULL CHECK (admitted_requests BETWEEN 1 AND 10000)
+    utc_month TEXT NOT NULL,
+    pool TEXT NOT NULL CHECK (pool IN ('shared', 'owner')),
+    reserved INTEGER NOT NULL CHECK (reserved BETWEEN 25 AND
+        CASE pool WHEN 'shared' THEN 9500 ELSE 500 END),
+    PRIMARY KEY (utc_month, pool)
 ) WITHOUT ROWID;

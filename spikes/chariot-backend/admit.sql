@@ -1,5 +1,5 @@
--- Execute in the workspace transaction that reads the active release.
-INSERT INTO monthly_usage (utc_month, admitted_requests) VALUES (?1, 1)
-ON CONFLICT (utc_month) DO UPDATE SET admitted_requests = admitted_requests + 1
-WHERE admitted_requests < 10000
-RETURNING admitted_requests;
+-- One reservation covers 25 dispatches. Both pool sizes are multiples of 25.
+INSERT INTO monthly_usage (utc_month, pool, reserved) VALUES (?1, ?2, 25)
+ON CONFLICT (utc_month, pool) DO UPDATE SET reserved = reserved + 25
+WHERE reserved + 25 <= CASE pool WHEN 'shared' THEN 9500 ELSE 500 END
+RETURNING reserved;

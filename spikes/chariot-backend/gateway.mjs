@@ -15,11 +15,11 @@ export function createGateway({ resolveApp, authenticate, admit, invoke }) {
       if (!caller) return new Response(null, { status: 401 });
 
       // The workspace actor atomically charges one request and pins its release.
-      const admission = await admit(app.workspaceId);
+      const admission = await admit(app, caller);
       if (!admission.allowed) {
         return new Response(null, {
-          status: 429,
-          headers: { "Retry-After": admission.resetAt.toUTCString() },
+          status: admission.status,
+          headers: admission.resetAt ? { "Retry-After": admission.resetAt.toUTCString() } : {},
         });
       }
       return invoke({

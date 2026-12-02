@@ -9,9 +9,10 @@ test("apps share admission while dispatch retains app identity", async () => {
   const gateway = createGateway({
     resolveApp: id => ["notes", "scores"].includes(id) && { id, workspaceId: "publisher" },
     authenticate: (request, app) => request.headers.get("X-Test-Audience") === app.id && "alice",
-    admit(workspace) {
-      admitted.push(workspace);
-      return admitted.length <= 2 ? { allowed: true, release: "r1" } : { allowed: false, resetAt };
+    admit(app, subject) {
+      assert.equal(subject, "alice");
+      admitted.push(app.workspaceId);
+      return admitted.length <= 2 ? { allowed: true, release: "r1" } : { allowed: false, status: 429, resetAt };
     },
     invoke({ app, caller, release, path }) {
       invoked.push([app.id, caller, release, path]);
