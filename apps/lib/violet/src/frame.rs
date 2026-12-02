@@ -6,9 +6,9 @@
 //! next frame is due one period after the last one was shown (`due`), whatever the drawing
 //! took: 60 a second wherever a frame fits in 16.7 ms, and at once when it does not.
 //!
-//! `presented` is called by `Screen::show`. While something moves, it also counts the gaps
-//! between frames and, every two seconds of movement, writes one line to the log
-//! ("NAME: frames N in T ms, gap avg/p95/max, slow K"), so smoothness is measured on the
+//! `presented` is called by `Screen::show`. It also counts the gaps between frames and, when
+//! a movement ends (no frame for 100 ms), writes one line for it to the log ("NAME: movement
+//! N frames in T ms, gap avg/p95/max, over 20 ms K"), so smoothness is measured on the
 //! handset itself (`fogona-host status`).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -64,23 +64,31 @@ pub fn presented() {
         LAST.store(last, Relaxed);
         return;
     }
+    let Ok(mut m) = METER.lock() else { return };
     if gap >= PAUSE {
+        // the movement before this frame has ended: one line for it
+        report(&mut m);
+        m.since = Some(now);
         return;
     }
-    let Ok(mut m) = METER.lock() else { return };
-    let since = *m.since.get_or_insert(now);
+    m.since.get_or_insert(now);
     m.gaps.push(gap.as_micros() as u32);
-    if now.duration_since(since) >= Duration::from_secs(2) && m.gaps.len() >= 20 {
-        let mut g = std::mem::take(&mut m.gaps);
-        m.since = None;
-        g.sort_unstable();
-        let avg = g.iter().map(|&v| u64::from(v)).sum::<u64>() / g.len() as u64;
-        let p95 = g[(g.len() * 95 / 100).min(g.len() - 1)];
-        let slow = g.iter().filter(|&&v| v > 20_000).count();
-        let name = std::env::args().next().unwrap_or_default();
-        let name = name.rsplit('/').next().unwrap_or("app");
-        println!("{name}: frames {} gap avg {:.1} p95 {:.1} max {:.1} ms, slow {}", g.len(), avg as f64 / 1000.0, f64::from(p95) / 1000.0, f64::from(*g.last().unwrap()) / 1000.0, slow);
+}
+
+/// One line for the movement just ended: how many frames, how long, and how even.
+fn report(m: &mut Meter) {
+    let mut g = std::mem::take(&mut m.gaps);
+    if g.len() < 4 {
+        return;
     }
+    let total: u64 = g.iter().map(|&v| u64::from(v)).sum();
+    g.sort_unstable();
+    let avg = total / g.len() as u64;
+    let p95 = g[(g.len() * 95 / 100).min(g.len() - 1)];
+    let slow = g.iter().filter(|&&v| v > 20_000).count();
+    let name = std::env::args().next().unwrap_or_default();
+    let name = name.rsplit('/').next().unwrap_or("app").to_string();
+    println!("{name}: movement {} frames in {} ms, gap avg {:.1} p95 {:.1} max {:.1} ms, over 20 ms {}", g.len() + 1, total / 1000, avg as f64 / 1000.0, f64::from(p95) / 1000.0, f64::from(*g.last().unwrap()) / 1000.0, slow);
 }
 
 #[cfg(test)]
