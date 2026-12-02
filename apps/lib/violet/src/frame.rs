@@ -24,6 +24,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 static BASE: OnceLock<Instant> = OnceLock::new();
 /// When the last frame was shown, in nanoseconds since BASE (0: never).
 static LAST: AtomicU64 = AtomicU64::new(0);
+/// When the next frame is due to begin, on a grid of one period (0: now).
+static NEXT: AtomicU64 = AtomicU64::new(0);
 static METER: Mutex<Meter> = Mutex::new(Meter { gaps: Vec::new(), since: None });
 
 struct Meter {
@@ -39,15 +41,24 @@ fn nanos(at: Instant) -> u64 {
     at.saturating_duration_since(base()).as_nanos() as u64 + 1
 }
 
-/// How long until the next frame is due: one period after the last one was shown, or now.
+/// How long until the next frame is due to begin, or zero when it is due now. Frames begin
+/// on a grid of one period: a frame that took 10 ms to draw leaves 6.7 ms to wait, so the
+/// frames are shown 16.7 ms apart; one that took longer than a period starts the next at
+/// once.
 pub fn due() -> Duration {
-    let last = LAST.load(Relaxed);
-    if last == 0 {
+    let next = NEXT.load(Relaxed);
+    if next == 0 {
         return Duration::ZERO;
     }
-    let next = Duration::from_nanos(last) + PERIOD;
-    let now = Duration::from_nanos(nanos(Instant::now()));
-    next.saturating_sub(now)
+    Duration::from_nanos(next).saturating_sub(Duration::from_nanos(nanos(Instant::now())))
+}
+
+/// The next frame's beginning after one shown at `at` (nanoseconds): one period after the
+/// beginning of the frame just shown, unless that is long past (the frame was late, or a new
+/// movement starts): then at once, and the grid begins again from there.
+fn next_after(next: u64, at: u64) -> u64 {
+    let p = PERIOD.as_nanos() as u64;
+    (next + p).max(at.saturating_sub(p / 2))
 }
 
 /// A frame (or a part of one) was shown now.
@@ -64,6 +75,7 @@ pub fn presented() {
         LAST.store(last, Relaxed);
         return;
     }
+    NEXT.store(next_after(NEXT.load(Relaxed), at), Relaxed);
     let Ok(mut m) = METER.lock() else { return };
     if gap >= PAUSE {
         // the movement before this frame has ended: one line for it
@@ -96,11 +108,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_next_frame_is_due_one_period_after_the_last_was_shown() {
-        presented();
-        let d = due();
-        assert!(d <= PERIOD && d > PERIOD - Duration::from_millis(5), "{d:?}");
-        std::thread::sleep(PERIOD + Duration::from_millis(2));
-        assert_eq!(due(), Duration::ZERO, "a late frame is due at once");
+    fn frames_begin_on_a_grid_of_one_period() {
+        let p = PERIOD.as_nanos() as u64;
+        let ms = 1_000_000;
+        // steady: drawing takes 10 ms, so each frame is shown 10 ms after it began; the next
+        // begins one period after this one began, not one period after it was shown
+        let mut next = 1_000 * ms;
+        for k in 0..5u64 {
+            let began = 1_000 * ms + k * p;
+            assert_eq!(next, began);
+            next = next_after(next, began + 10 * ms);
+        }
+        // a frame that took 30 ms: the next begins at once
+        let began = next;
+        let after = next_after(next, began + 30 * ms);
+        assert!(after <= began + 30 * ms);
+        // a new movement after a pause: at once, then on the grid again
+        assert!(next_after(5 * ms, 9_000 * ms) <= 9_000 * ms);
     }
 }
