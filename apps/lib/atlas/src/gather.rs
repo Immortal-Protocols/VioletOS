@@ -154,6 +154,10 @@ impl Gathering {
         self.worked += 1;
         true
     }
+    /// Take the step of where the view will arrive, whatever step is held now.
+    pub fn arrive(&mut self) {
+        self.level = None;
+    }
     /// The places themselves were read anew: the next frame works the groups out again.
     pub fn forget(&mut self) {
         self.key = None;

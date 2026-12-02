@@ -22,6 +22,33 @@ pub const TRAY: f32 = 502.0;
 const GRAB: f32 = 20.0;
 /// The key that floats at the top right: 12 from the edge, 8 under the band.
 const KEY: (f32, f32, f32) = (WIDTH - layout::MARGIN - size::CONTROL_MD, TOP + space::S8, size::CONTROL_MD);
+/// The spring the map comes closer on by itself (round 18).
+const GLIDE: fp::tokens::Spring = fp::spring::spring(0.6, 1.0);
+
+/// From which height to which (log2 of the scale), and the ground that stays under the point.
+#[derive(Clone, Copy, Debug)]
+struct Closer {
+    l0: f64,
+    l1: f64,
+    ox: f64,
+    oy: f64,
+    ax: f64,
+    ay: f64,
+}
+
+impl Closer {
+    fn about(cam: &Camera, px: f32, py: f32, z: f64) -> Self {
+        let (ox, oy) = (f64::from(px - camera::MIDDLE.0), f64::from(py - camera::MIDDLE.1));
+        Closer { l0: cam.z.log2(), l1: z.log2(), ox, oy, ax: cam.x + ox / cam.z, ay: cam.y - oy / cam.z }
+    }
+    /// The middle and the height at `u` of the way: the height straight in octaves.
+    fn at(&self, u: f64) -> (f64, f64, f64) {
+        let l = self.l0 + (self.l1 - self.l0) * u;
+        let z = 2f64.powf(l);
+        (self.ax - self.ox / z, self.ay + self.oy / z, l)
+    }
+}
+
 /// A marker: a disc of 40, its figure at a pitch of 1.7; the chosen one 48 and 2, lifted 30.
 const MARKER: f32 = 40.0;
 const PITCH: f32 = 1.7;
@@ -88,6 +115,10 @@ pub struct Maps {
     vx: Sprung,
     vy: Sprung,
     lz: Sprung,
+    /// The map coming closer by itself (round 18): one number from 0 to 1 on a spring without
+    /// bounce, and from which height to which, about which ground.
+    gl: Sprung,
+    glide: Option<Closer>,
     panned: bool,
     pub layer: usize,
     query: String,
@@ -136,6 +167,8 @@ impl Maps {
             vx: Sprung::at(0.0, &named::SETTLE, 0.5),
             vy: Sprung::at(0.0, &named::SETTLE, 0.5),
             lz: Sprung::at(camera::FIRST.log2() as f32, &named::MOVE, 0.0004),
+            gl: Sprung::at(0.0, &GLIDE, 0.0004),
+            glide: None,
             panned: false,
             layer: 0,
             query: String::new(),
@@ -167,6 +200,8 @@ impl Maps {
 
     /// Look at a point of the ground from a height, at once.
     pub fn look_at(&mut self, x: f64, y: f64, z: f64) {
+        self.glide = None;
+        self.gl.set(self.gl.value());
         self.vx.set(x as f32);
         self.vy.set(y as f32);
         self.lz.set(z.log2() as f32);
@@ -416,15 +451,19 @@ impl Maps {
         self.vy.precision = fine;
     }
 
-    /// Come closer (or go away) by a factor about a point of the screen, on springs.
+    /// Come closer (or go away) by a factor about a point of the screen: one straight
+    /// movement (round 18). The height runs from where it is to where it goes on one number
+    /// (0 to 1, a spring without bounce), and the middle is worked out from the height at each
+    /// moment, so the ground under the finger stays there. (Before, the height and the two
+    /// sides of the middle each had a spring of their own and did not agree on the way.)
     fn zoom_at(&mut self, px: f32, py: f32, factor: f64) {
         let cam = self.camera();
-        let z = camera::limited(2f64.powf(f64::from(self.lz.target())) * factor, true);
-        let (x, y) = cam.about(px, py, z);
+        let from = self.glide.map_or(f64::from(self.lz.target()), |g| g.l1);
+        let z = camera::limited(2f64.powf(from) * factor, true);
         self.set_fineness();
-        self.lz.to(z.log2() as f32, &named::MOVE);
-        self.vx.to(x as f32, &named::SETTLE);
-        self.vy.to(y as f32, &named::SETTLE);
+        self.glide = Some(Closer::about(&cam, px, py, z));
+        self.gl.set(0.0);
+        self.gl.to(1.0, &GLIDE);
         self.panned = true;
     }
 
@@ -436,8 +475,17 @@ impl Maps {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
         let mut moving = false;
-        for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.grown, &mut self.tray, &mut self.scroll] {
+        for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown, &mut self.tray, &mut self.scroll] {
             moving |= sprung.advance(now);
+        }
+        if let Some(g) = self.glide {
+            let (x, y, l) = g.at(f64::from(self.gl.value()));
+            self.lz.set(l as f32);
+            self.vx.set(x as f32);
+            self.vy.set(y as f32);
+            if !self.gl.motion.moving() {
+                self.glide = None;
+            }
         }
         if self.touch.is_none() {
             self.load();
@@ -449,7 +497,16 @@ impl Maps {
         }
         // which places stand together: decided for this step of nearness, not for this frame
         let chosen = self.picked.map(|i| self.sites[i].id.clone());
-        if self.gathering.decide(cam.z, self.layer, chosen.as_deref(), &self.spots) {
+        // (while it comes closer by itself the grouping is the one of where it will arrive: the
+        // discs part once, on the way, and not at every step it passes)
+        let decided_at = match self.glide {
+            Some(g) => {
+                self.gathering.arrive();
+                2f64.powf(g.l1)
+            }
+            None => cam.z,
+        };
+        if self.gathering.decide(decided_at, self.layer, chosen.as_deref(), &self.spots) {
             self.stamp += 1;
         }
         let ease = gather::ease(dt);
@@ -726,10 +783,11 @@ impl Maps {
             let site = &self.sites[index];
             let held = pressed == Some(Hold::List(Some(i)));
             fp::plate(cv, fp::bounds(left, y, parts::FULL, row), if held { b.recess } else { b.key_well });
-            // the same marker as on the map: round, large, dark, with a small figure in it
+            // the marker of the map in the tone of the list (round 18: dark discs in a light
+            // list were too heavy): round, in `key-well` as the row is, the figure in ink
             let disc = left + layout::PAD_LG - space::S4;
-            draw::disc(cv, disc + MARKER / 2.0, y + row / 2.0, MARKER / 2.0, b.strong, 1.0);
-            draw::figure(cv, site.place.figure(), disc + MARKER / 2.0, y + row / 2.0, PITCH, b.on_strong, 1.0);
+            draw::disc(cv, disc + MARKER / 2.0, y + row / 2.0, MARKER / 2.0, b.key_well, 1.0);
+            draw::figure(cv, site.place.figure(), disc + MARKER / 2.0, y + row / 2.0, PITCH, b.ink_1, 1.0);
             let text = disc + MARKER + space::S12;
             let away = far(self.away(site));
             let right = left + parts::FULL - layout::PAD_LG;
@@ -1024,6 +1082,25 @@ fn guide_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, pr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coming_closer_is_one_straight_movement_and_the_ground_under_the_finger_stays() {
+        let cam = Camera { x: 1200.0, y: -300.0, z: 0.5 };
+        let (px, py) = (90.0, 260.0);
+        let under = cam.ground(px, py);
+        let g = Closer::about(&cam, px, py, 0.5 * 2.4);
+        let mut last = f64::MIN;
+        for k in 0..=20 {
+            let (x, y, l) = g.at(f64::from(k) / 20.0);
+            let at = Camera { x, y, z: 2f64.powf(l) };
+            let (gx, gy) = at.ground(px, py);
+            assert!((gx - under.0).abs() < 1e-6 && (gy - under.1).abs() < 1e-6, "{k}");
+            // the height runs straight in octaves, one way
+            assert!(l >= last);
+            last = l;
+        }
+        assert!((last - (0.5f64 * 2.4).log2()).abs() < 1e-9);
+    }
     use std::time::Duration;
 
     const HOME: Point = Point { lat: 50.1802, lon: 8.5088 };
