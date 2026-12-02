@@ -1,7 +1,8 @@
 //! Home screen: Swiss Editorial Light categorized grid + Pixel-style bottom Agent mic.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 
+use violet::canvas::mix_w;
 use violet::{mix, rgb, Canvas, Color, Fonts, Rect, H, W};
 
 use crate::clock::Local;
@@ -477,12 +478,110 @@ pub fn region(s: &State, i: usize) -> Rect {
     Rect::new((r.x0 - 14).max(0), (r.y0 - 10).max(0), (r.x1 + 14).min(W as i32), (r.y1 + 52).min(H as i32))
 }
 
-pub struct Art;
+pub struct PhotoIcon {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<Color>,
+}
+
+pub struct Art {
+    photos: HashMap<String, PhotoIcon>,
+}
+
+fn decode_icon_jpeg(bytes: &[u8]) -> Option<PhotoIcon> {
+    let mut dec = jpeg_decoder::Decoder::new(bytes);
+    let raw = dec.decode().ok()?;
+    let info = dec.info()?;
+    let w = info.width as usize;
+    let h = info.height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut px = Vec::with_capacity(w * h);
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            for c in raw.chunks_exact(3) {
+                px.push(rgb(c[0], c[1], c[2]));
+            }
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            for &g in &raw {
+                px.push(rgb(g, g, g));
+            }
+        }
+        _ => return None,
+    }
+    Some(PhotoIcon { w, h, px })
+}
+
 impl Art {
     pub fn new() -> Self {
-        Self
+        Self { photos: HashMap::new() }
     }
-    pub fn prepare(&mut self, _fonts: &Fonts, _apps: &[App]) {}
+
+    pub fn prepare(&mut self, _fonts: &Fonts, apps: &[App]) {
+        for a in apps {
+            if self.photos.contains_key(&a.name) {
+                continue;
+            }
+            let path = format!("/apps/.icons/{}.jpg", a.name);
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Some(img) = decode_icon_jpeg(&bytes) {
+                    self.photos.insert(a.name.clone(), img);
+                }
+            }
+        }
+    }
+
+    pub fn photo(&self, name: &str) -> Option<&PhotoIcon> {
+        self.photos.get(name)
+    }
+}
+
+/// Blit a full-bleed Person-App portrait icon into a rounded squircle tile with SDF anti-aliasing.
+fn draw_photo_tile(c: &mut Canvas, img: &PhotoIcon, r: Rect, radius: f32, pressed: bool) {
+    let vis = r.intersect(c.clip());
+    if vis.is_empty() || img.w == 0 || img.h == 0 {
+        return;
+    }
+    let dw = r.width().max(1) as f32;
+    let dh = r.height().max(1) as f32;
+    let rad = radius.min(dw * 0.5).min(dh * 0.5);
+    let ri = rad.ceil() as i32;
+    let cw = c.w;
+
+    for y in vis.y0..vis.y1 {
+        let sy = (((y - r.y0) as f32 + 0.5) * img.h as f32 / dh) as usize;
+        let srow = &img.px[sy.min(img.h - 1) * img.w..(sy.min(img.h - 1) + 1) * img.w];
+        let in_cy = y < r.y0 + ri || y >= r.y1 - ri;
+        let drow = y as usize * cw;
+        for x in vis.x0..vis.x1 {
+            let sx = (((x - r.x0) as f32 + 0.5) * img.w as f32 / dw) as usize;
+            let mut col = srow[sx.min(img.w - 1)];
+            if pressed {
+                col = mix_w(col, INK, 34);
+            }
+            if !in_cy || (x >= r.x0 + ri && x < r.x1 - ri) {
+                c.px[drow + x as usize] = col;
+                continue;
+            }
+            let cx = if x < r.x0 + ri { r.x0 as f32 + rad } else { r.x1 as f32 - rad };
+            let cy = if y < r.y0 + ri { r.y0 as f32 + rad } else { r.y1 as f32 - rad };
+            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() - rad;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                c.px[drow + x as usize] = col;
+            } else if cov > 0.0 {
+                let idx = drow + x as usize;
+                c.px[idx] = mix_w(c.px[idx], col, (cov * 256.0) as u32);
+            }
+        }
+    }
+    // Subtle live emerald presence dot in bottom-right corner of Person-App portrait tile
+    let dx = r.x1 as f32 - 15.0;
+    let dy = r.y1 as f32 - 15.0;
+    c.circle(dx, dy, 8.5, CARD_WHITE);
+    c.circle(dx, dy, 5.6, rgb(34, 197, 94));
 }
 
 fn draw_vector_icon(c: &mut Canvas, f: &Fonts, name: &str, title: &str, r: Rect) {
@@ -894,7 +993,7 @@ fn draw_wifi_badge(c: &mut Canvas, s: &State) {
     }
 }
 
-fn draw_inner(c: &mut Canvas, f: &Fonts, _art: &Art, s: &State) {
+fn draw_inner(c: &mut Canvas, f: &Fonts, art: &Art, s: &State) {
     c.fill(c.bounds(), BG_ALABASTER);
 
     // 1. Sub-band status bar directly beneath Display's 72px Pixel V10 voice glow band
@@ -965,15 +1064,18 @@ fn draw_inner(c: &mut Canvas, f: &Fonts, _art: &Art, s: &State) {
             let pressed = s.pressed == Some(idx);
             let tr = if pressed { r.offset(0, 2) } else { r };
 
-            // Soft elevation shadow + 1px hairline white squircle
+            // Soft elevation shadow + either full-bleed Person photo squircle or Swiss vector icon tile
             if !pressed {
-                c.round_rect_alpha(r.offset(0, 4), 30.0, INK, 0.05);
+                c.round_rect_alpha(r.offset(0, 4), 30.0, INK, 0.06);
             }
-            c.round_rect(tr, 30.0, CARD_BORDER);
-            c.round_rect(tr.inset(1), 29.0, if pressed { OPEN_BG } else { CARD_WHITE });
-
-            // Crisp vector icon inside the white squircle
-            draw_vector_icon(c, f, &a.name, &a.title, tr);
+            if let Some(photo) = art.photo(&a.name) {
+                c.round_rect(tr, 30.0, CARD_BORDER);
+                draw_photo_tile(c, photo, tr.inset(1), 29.0, pressed);
+            } else {
+                c.round_rect(tr, 30.0, CARD_BORDER);
+                c.round_rect(tr.inset(1), 29.0, if pressed { OPEN_BG } else { CARD_WHITE });
+                draw_vector_icon(c, f, &a.name, &a.title, tr);
+            }
 
             // Clean centered label
             let lbl = display_label(a);
