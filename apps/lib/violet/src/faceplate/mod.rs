@@ -14,6 +14,20 @@ pub mod voice;
 pub mod swipe;
 pub const OPEN_REQUEST: &str = "/tmp/.faceplate-open";
 
+/// An application that makes or hears sound tells the system its level (0 to 1), about
+/// thirty times a second while there is sound, so that its tile on Home can move with it
+/// (`os.sound(id, fn)` in the reference). `None` when the sound has stopped. The value is
+/// kept in memory only (a shared setting `sound.<app>` that is never written to storage).
+pub fn tell_sound(app: &str, level: Option<f32>) {
+    let value = level.map_or("-".to_string(), |l| ((l.clamp(0.0, 1.0) * 255.0).round() as u32).to_string());
+    let _ = crate::sys(&format!("set sound.{app} {value}"));
+}
+
+/// The level an application last told, or None when it makes no sound.
+pub fn sound_of(app: &str) -> Option<f32> {
+    crate::sys(&format!("get sound.{app}")).trim().parse::<u32>().ok().map(|n| n.min(255) as f32 / 255.0)
+}
+
 /// Image apps ask Home to open a catalog entry, without gaining the system capability.
 pub fn request_open(name: &str) -> std::io::Result<()> {
     if name.is_empty()

@@ -234,6 +234,7 @@ fn main() {
     let mut pull_needs_draw = false;
     let mut deferred_event = None;
     let mut on_keys = false;
+    let mut last_sound = Instant::now();
     loop {
         let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some())) {
             next_pull_draw.saturating_duration_since(Instant::now())
@@ -673,8 +674,27 @@ fn main() {
             let before = home.motion_ms;
             home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
             let mut dirty = Rect::new(0, 0, 0, 0);
+            // a tile whose application makes or hears sound moves with it: thirty times a
+            // second its level is read and handed to the picture
+            let listen = last_sound.elapsed() >= Duration::from_millis(33);
+            let dt = last_sound.elapsed().as_secs_f32();
+            if listen {
+                last_sound = Instant::now();
+            }
             for i in 0..s.apps.len() {
-                if let Some(r) = home.changed_picture(&s, i, before) {
+                let name = s.apps[i].name.clone();
+                let sounding = listen && s.running.contains(&s.apps[i].path());
+                let level = if sounding { violet::faceplate::sound_of(&name) } else { None };
+                let moved = match level {
+                    Some(level) => {
+                        home.live.entry(name).or_default().push(level, dt);
+                        true
+                    }
+                    None if listen => home.live.remove(&name).is_some(),
+                    None => false,
+                };
+                let area = if moved { home.picture_rect(i) } else { home.changed_picture(&s, i, before) };
+                if let Some(r) = area {
                     home.draw(&mut c, &fonts, &s, r);
                     dirty = dirty.union(r);
                 }

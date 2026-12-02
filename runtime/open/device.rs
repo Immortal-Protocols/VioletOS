@@ -475,7 +475,9 @@ fn setting_key(k: &str) -> bool {
 /// High-frequency live IPC keys (Home <-> Agent UI state) live strictly in RAM
 /// instead of persisting to UFS flash storage on every tick.
 fn is_ephemeral_setting(k: &str) -> bool {
-    k.starts_with("agent.")
+    // "sound.<app>": the level of the sound an application makes or hears, about thirty
+    // times a second, so that its tile on Home can move with it (Faceplate round 15).
+    k.starts_with("agent.") || k.starts_with("sound.")
 }
 
 impl Runtime {

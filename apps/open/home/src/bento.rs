@@ -660,6 +660,22 @@ impl Home {
         (!area.is_empty()).then_some(area)
     }
 
+    /// Where a tile's picture is drawn (with the air a swelling dot may take), for a tile
+    /// that moves with a sound.
+    pub fn picture_rect(&self, i: usize) -> Option<Rect> {
+        let cell = self.cells.get(i)?;
+        let r = cell.rect(self.scroll);
+        let side = fp::px(picture_side(cell)) + 2 * fp::px(space::S4);
+        let pad = fp::px(layout::PAD_LG) - fp::px(space::S4);
+        let area = if cell.height == 1 {
+            Rect::new(r.x1 - pad - side, r.y0, r.x1 - pad, r.y1)
+        } else {
+            Rect::new(r.x0 + pad, r.y1 - pad - side, r.x0 + pad + side, r.y1 - pad)
+        };
+        let area = area.intersect(r).intersect(Rect::new(0, fp::px(FIELD_Y), violet::W as i32, violet::H as i32));
+        (!area.is_empty()).then_some(area)
+    }
+
     pub fn tile_rect(&self, i: usize) -> Option<Rect> {
         self.cells.get(i).map(|cell| cell.rect(self.scroll))
     }
