@@ -186,7 +186,7 @@ pub fn apps(listing: &str) -> Vec<App> {
     }
     // Round-twelve Home order, followed by the handset's remaining applications.
     let mut out = Vec::with_capacity(found.len());
-    for name in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "chess", "health",
+    for name in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "chess", "health", "pixels",
         "violet-repos", "store", "settings", "ladybird"] {
         if let Some(pos) = found.iter().position(|a| a.name == name) {
             out.push(found.remove(pos));
