@@ -166,6 +166,8 @@ fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_
             run_end[x]=if x+1<end as usize && app_x[x+1]==app_x[x]+1{run_end[x+1]}else{(x+1) as u16};
         }
     }
+    let mut app_samples = [0u32; WIDTH];
+    let mut face_samples = [0u32; WIDTH];
     for y in band as i32..H {
         if y<rect.y || y>=rect.y+rect.h || start>=end {
             copy_home(y as usize,0,WIDTH);
@@ -194,16 +196,28 @@ fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_
             }
             continue;
         }
-        for x in left..right {
-            // All offsets are inside a retained application surface, on aligned four-byte pixels.
-            unsafe {
-                let pixel=app.byte(app_row+app_x[x]*4).cast::<u32>().read();
-                let out=if cover==0 {pixel} else {
-                    let face=home.byte(cover_row+cover_x[x]*4).cast::<u32>().read();
-                    let mix=|shift:u32| ((((face>>shift)&255)*cover+((pixel>>shift)&255)*(256-cover))>>8)<<shift;
-                    0xff00_0000|mix(16)|mix(8)|mix(0)
-                };
-                row.add(x).write(out);
+        if cover < 256 {
+            app.copy_span(app_row, app_samples.as_mut_ptr() as usize, STRIDE);
+        }
+        if cover > 0 {
+            home.copy_span(cover_row, face_samples.as_mut_ptr() as usize, STRIDE);
+        }
+        // row belongs to the writable back buffer. The column maps were
+        // clamped to these scratch rows when they were prepared above.
+        let dest = unsafe { core::slice::from_raw_parts_mut(row, WIDTH) };
+        if cover == 0 {
+            for x in left..right { dest[x] = app_samples[app_x[x]]; }
+        } else if cover == 256 {
+            for x in left..right { dest[x] = face_samples[cover_x[x]]; }
+        } else {
+            let inv = 256 - cover;
+            for x in left..right {
+                let pixel = app_samples[app_x[x]];
+                let face = face_samples[cover_x[x]];
+                // The two eight-bit channels have a gap for each weighted sum.
+                let rb = (((face & 0xff00ff) * cover + (pixel & 0xff00ff) * inv) >> 8) & 0xff00ff;
+                let g = (((face & 0x00ff00) * cover + (pixel & 0x00ff00) * inv) >> 8) & 0x00ff00;
+                dest[x] = 0xff00_0000 | rb | g;
             }
         }
     }
@@ -645,6 +659,10 @@ impl Runtime {
         true
     }
 
+    pub(super) fn motion_deadline(&self, now: u64) -> Option<u64> {
+        self.shell.motion.as_ref().and_then(|motion| motion.draw_deadline(now))
+    }
+
     /// Render Home under the foreground surface through the existing double-buffered display path.
     pub fn motion_tick(&mut self, now: u64) {
         use super::app_motion::{W, H};
@@ -654,26 +672,31 @@ impl Runtime {
             self.shell.motion = None;
             return;
         }
-        if motion.last_draw.is_some_and(|t| now.saturating_sub(t) < u64::from(self.beam.period_us()) * 1000) { return; }
-        if motion.dragging() && !motion.dirty { return; }
+        if motion.draw_deadline(now).is_none_or(|due| now < due) { return; }
+        let period = (u64::from(self.beam.period_us()) * 1000).max(1_000_000);
         let app = front.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let home = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         // A cold app may take longer than the entire spring to publish its first frame.
         // Keep the tile visible and start the opening clock when there is something to draw.
         if app.is_none() && motion.goal == 1.0 && !motion.dragging() {
             motion.wait_for_surface(now);
+            motion.retry_at(now);
             self.shell.motion = Some(motion);
             return;
         }
         let done = motion.advance(now);
         if let (Some(app), Some(home), true) = (app, home, motion.dirty) {
             let band = super::sysui::BAND_H;
-            let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {return};
+            let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {
+                // Leave the last visible position and spring time intact while Display owns the buffer.
+                self.shell.motion.as_mut().unwrap().retry_at(now);
+                return;
+            };
             render_motion(dst, app, home, &motion, band);
             super::scanout::mark_dirty(0, band, W as u32, H as u32);
         }
         motion.dirty = false;
-        motion.last_draw = Some(now);
+        motion.painted(now, period);
         if done {
             self.shell.motion = None;
             if motion.goal == 0.0 { self.show_home(); }

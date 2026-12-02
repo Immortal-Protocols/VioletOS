@@ -203,17 +203,20 @@ fn main() {
     let mut last_agent = Instant::now();
     let mut shown_tick = None;
     let mut focused = true;
-    let mut tremble=Instant::now();
+    const DISPLAY_PERIOD: Duration = Duration::from_micros(16_667);
+    let mut tremble = Instant::now();
+    let mut next_pull_draw = Instant::now();
+    let mut pull_needs_draw = false;
     let mut deferred_event = None;
     loop {
-        let timeout = if focused && pull.as_ref().is_some_and(|p| p.target.is_some()) {
-            Duration::from_millis(8)
+        let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some())) {
+            next_pull_draw.saturating_duration_since(Instant::now())
         } else if focused && s.agent.animating() {
             Duration::from_millis(125)
         } else if focused && (s.agent.active() || s.wifi == ui::WifiStatus::Loading) {
             Duration::from_millis(140)
         } else if focused {
-            Duration::from_millis(45)
+            DISPLAY_PERIOD
         } else {
             Duration::from_secs(1)
         };
@@ -396,8 +399,7 @@ fn main() {
                             pull::Pull::begin(&mut home, &s, &fonts, &c)
                         });
                         p.follow(dy - slop);
-                        p.draw(&mut c, &mut home, &s, &fonts);
-                        screen.show(&c,pull::area());
+                        pull_needs_draw = true;
                     } else if !home.searching && dy.abs() >= dx.abs() && dy != 0. {
                         home.scroll = (d.start_scroll - dy).clamp(0.0, home.max_scroll());
                         let r = Rect::new(0, violet::faceplate::px(bento::GRID_Y), violet::W as i32, violet::H as i32);
@@ -573,10 +575,14 @@ fn main() {
         }
         if focused {
             if let Some(p) = pull.as_mut() {
-                if p.target.is_some() {
-                    if p.step() {
+                let now = Instant::now();
+                let settling = p.target.is_some();
+                if now >= next_pull_draw && (settling || pull_needs_draw) {
+                    next_pull_draw = now + DISPLAY_PERIOD;
+                    pull_needs_draw = false;
+                    if settling && p.step() {
                         pull = None;
-                        draw(&mut c,&mut s,&home,&glance,&mut screen);
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
                     } else {
                         p.draw(&mut c, &mut home, &s, &fonts);
                         screen.show(&c, pull::area());
@@ -585,6 +591,7 @@ fn main() {
                 continue;
             }
         }
+        pull_needs_draw = false;
         while let Ok(result) = glances.try_recv() {
             match result {
                 Ok(g) => {
@@ -608,7 +615,7 @@ fn main() {
         if !home.editing && !home.searching && drag.as_ref().is_some_and(|d| !d.moved && d.tile.is_some() && d.began.elapsed()>=Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64)){
             home.editing=true;s.pressed=None;println!("home: editing");draw(&mut c,&mut s,&home,&glance,&mut screen);
         }
-        if home.editing && home.lifted.is_none() && tremble.elapsed()>=Duration::from_millis(70){
+        if home.editing && home.lifted.is_none() && tremble.elapsed() >= DISPLAY_PERIOD{
             tremble=Instant::now();home.motion_ms=boot_at.elapsed().as_secs_f64()*1000.;
             let tiles=Rect::new(0,violet::faceplate::px(bento::GRID_Y),violet::W as i32,violet::H as i32);home.draw(&mut c,&fonts,&s,tiles);screen.show(&c,tiles);
         }
@@ -624,12 +631,14 @@ fn main() {
         if !home.searching && !home.editing && s.sheet.is_none() {
             let before = home.motion_ms;
             home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
+            let mut dirty = Rect::new(0, 0, 0, 0);
             for i in 0..s.apps.len() {
                 if let Some(r) = home.changed_picture(&s, i, before) {
                     home.draw(&mut c, &fonts, &s, r);
-                    screen.show(&c, r);
+                    dirty = dirty.union(r);
                 }
             }
+            screen.show(&c, dirty);
         }
         if last_fetch.elapsed() > Duration::from_secs(if online { 3600 } else { 60 }) {
             last_fetch = Instant::now();

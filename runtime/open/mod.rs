@@ -2028,9 +2028,9 @@ impl Runtime {
             self.bench_tick(now);
             self.gesture_tick(now);
             self.beam.tick();
+            self.motion_tick(sys::now_ns());
             self.flush_presents();
             self.location.tick(self.foreground.filter(|_| self.focused && !trusted_ui::covers()), now);
-            self.motion_tick(now);
             // What the runtime drew itself this pass, through Display.
             scanout::show_drawn();
             // Before the waiters: an app back in front runs again this pass.
@@ -2120,6 +2120,9 @@ impl Runtime {
         wake = wake.min(self.last_sentinel + 100_000_000);
         if let Some(b) = self.frames.bench {
             wake = wake.min(b.next_ns);
+        }
+        if let Some(due) = self.motion_deadline(now) {
+            wake = wake.min(due);
         }
         let next_frame = self.beam.frame_ns + u64::from(self.beam.period_us()) * 1000 + 200_000;
         for app in self.apps.iter().flatten().filter(|a| a.life.state != lifecycle::State::Frozen) {

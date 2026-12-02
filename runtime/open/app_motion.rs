@@ -149,7 +149,7 @@ pub struct Motion {
     pub p: f32,
     pub goal: f32,
     pub dirty: bool,
-    pub last_draw: Option<u64>,
+    next_draw: Option<u64>,
     contact: Option<Contact>,
     initial: f32,
     initial_velocity: f32,
@@ -166,7 +166,7 @@ impl Motion {
             p: 0.0,
             goal: 1.0,
             dirty: true,
-            last_draw: None,
+            next_draw: None,
             contact: None,
             initial: 0.0,
             initial_velocity: 0.0,
@@ -187,6 +187,22 @@ impl Motion {
 
     pub fn wait_for_surface(&mut self, now: u64) {
         self.stepped = now;
+    }
+
+    /// The runtime must wake for the next display frame independently of its service poll.
+    pub fn draw_deadline(&self, now: u64) -> Option<u64> {
+        (!self.dragging() || self.dirty).then_some(self.next_draw.unwrap_or(now))
+    }
+
+    /// Keep a steady frame phase even when a frame is late.
+    pub fn painted(&mut self, now: u64, period: u64) {
+        let due = self.next_draw.unwrap_or(now);
+        let periods = now.saturating_sub(due) / period + 1;
+        self.next_draw = Some(due + periods * period);
+    }
+
+    pub fn retry_at(&mut self, now: u64) {
+        self.next_draw = Some(now + 1_000_000);
     }
 
     pub fn grab(&mut self, x: i32, y: i32, now: u64) {
@@ -332,6 +348,19 @@ mod tests {
         }
         assert_eq!(m.p, 0.0);
     }
+    #[test]
+    fn frame_deadlines_do_not_drift_to_the_service_poll() {
+        let mut m = opened();
+        let period = 16_666_667;
+        assert_eq!(m.draw_deadline(0), Some(0));
+        m.painted(0, period);
+        assert_eq!(m.draw_deadline(16_000_000), Some(period));
+        m.painted(period + 1_000_000, period);
+        assert_eq!(m.draw_deadline(period + 1_000_000), Some(2 * period));
+        m.painted(4 * period + 500_000, period);
+        assert_eq!(m.draw_deadline(4 * period + 500_000), Some(5 * period));
+    }
+
     #[test]
     fn diagonal_recognition_never_adds_travel() {
         let mut m = opened();
