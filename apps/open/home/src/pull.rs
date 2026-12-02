@@ -88,12 +88,26 @@ impl Pull {
         let mut tiles = Canvas::new(W, H);
         let mut released = state.clone();
         released.pressed = None;
-        // the tiles as they stand on Home, without the field: the field is a layer of its own
-        home.searching = false;
-        home.bar_hidden = true;
-        home.draw(&mut tiles, fonts, &released, area());
-        home.bar_hidden = false;
-        home.searching = opened;
+        // the tiles as they stand on Home, without the field: the field is a layer of its own.
+        // When the screen shows exactly that already (Home at rest, no field above the tiles,
+        // nothing over them) it is taken as it is and only a pressed tile is drawn again: the
+        // whole drawing took 70 to 85 ms on the phone, a stall at the start of every pull.
+        let plain = !opened && !crate::bento::bar_always() && !home.editing && state.launch_error.is_none() && state.notice.is_none() && state.sheet.is_none();
+        if plain {
+            tiles.copy_rows(presented, area().y0, H as i32);
+            if let Some(r) = state.pressed.and_then(|i| home.tile_rect(i)) {
+                let r = r.inset(-fp::px(fp::tokens::press::TRAVEL) - 1).intersect(area());
+                tiles.set_clip(r);
+                home.draw(&mut tiles, fonts, &released, r);
+                tiles.set_clip(tiles.bounds());
+            }
+        } else {
+            home.searching = false;
+            home.bar_hidden = true;
+            home.draw(&mut tiles, fonts, &released, area());
+            home.bar_hidden = false;
+            home.searching = opened;
+        }
         let results = opened.then(|| {
             let mut results = Canvas::new(W, H);
             results.copy_rows(presented, area().y0, H as i32);
