@@ -89,6 +89,50 @@ final class RoseAgent: VoiceBackend {
         return true
     }
 
+    /// Start Rose in 100%-local Inkling 2 Mini mode (no Codex CLI or ChatGPT sign-in).
+    func startLocal(repo: URL, workspace: URL, profile: URL, name: String, voice: String?, log: URL, nanoPort: Int) -> Bool {
+        guard let env = RoseAgent.environment(repo: repo) else {
+            onFailed("Rose's Python environment is missing: run companion/mac/violet_rose/setup.sh")
+            return false
+        }
+        let p = Process()
+        p.executableURL = env.appendingPathComponent("bin/python")
+        var args = [repo.appendingPathComponent("companion/mac/violet_rose/host.py").path,
+                    "--profile", profile.path, "--name", name,
+                    "--local-only", "--nano-port", String(nanoPort)]
+        if let voice { args += ["--voice", voice] }
+        p.arguments = args
+        var environment = ProcessInfo.processInfo.environment
+        environment["PYTHONUNBUFFERED"] = "1"
+        environment["HF_HUB_OFFLINE"] = "1"
+        environment["VIOLET_LOCAL_ONLY"] = "1"
+        environment["VIOLET_NANO_PORT"] = String(nanoPort)
+        environment["VIOLET_WORKSPACE"] = workspace.path
+        p.environment = environment
+        let inPipe = Pipe(), outPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        FileManager.default.createFile(atPath: log.path, contents: nil)
+        p.standardError = (try? FileHandle(forWritingTo: log)) ?? FileHandle.nullDevice
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            DispatchQueue.main.async { self?.received(d) }
+        }
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                self?.ready = false
+                self?.onFailed("Rose (local) stopped (status \(proc.terminationStatus)); see rose.log")
+            }
+        }
+        do { try p.run() } catch {
+            onFailed("Could not start Rose (local): \(error.localizedDescription)")
+            return false
+        }
+        process = p
+        input = inPipe.fileHandleForWriting
+        return true
+    }
+
     private func frame(_ kind: UInt8, _ data: Data) {
         var head = Data([kind])
         var n = UInt32(data.count).bigEndian

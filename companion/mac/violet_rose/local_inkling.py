@@ -1,0 +1,281 @@
+"""Rose's local conversation & tool-use engine powered by Inkling 2 Mini on nanoattention.
+
+Replaces Qwen3.5-35B-A3B-4bit (`local_chat.py`) for normal conversation, and in
+`local_only=True` mode handles ALL turns (conversation + VioletOS tools +
+multimodal screen inspection) with zero Codex CLI / ChatGPT dependency.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import threading
+import time
+import urllib.request
+from typing import Callable
+
+DEFAULT_PORT = int(os.environ.get("VIOLET_NANO_PORT", "8080"))
+DEFAULT_MODEL = os.environ.get("VIOLET_NANO_MODEL", "flint")
+MAX_HISTORY_TURNS = 24
+
+VIOLET_LOCAL_TOOLS = [
+    {"type": "function", "function": {
+        "name": "find_apps",
+        "description": "Search GitHub for public VioletOS apps tagged with violetos.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    }},
+    {"type": "function", "function": {
+        "name": "build_app",
+        "description": "Build a new app for the owner's VioletOS phone, or modify an existing one.",
+        "parameters": {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]},
+    }},
+    {"type": "function", "function": {
+        "name": "open_app",
+        "description": "Open an installed app on the VioletOS phone.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+    }},
+    {"type": "function", "function": {
+        "name": "list_apps",
+        "description": "List apps installed on the VioletOS phone.",
+        "parameters": {"type": "object", "properties": {}},
+    }},
+    {"type": "function", "function": {
+        "name": "remove_app",
+        "description": "Remove an installed app after the owner explicitly confirmed removal.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+    }},
+    {"type": "function", "function": {
+        "name": "share_app",
+        "description": "Publish a built app to GitHub when the owner asks to share it.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"},
+            "description": {"type": "string"},
+        }, "required": ["name"]},
+    }},
+    {"type": "function", "function": {
+        "name": "look_at_screen",
+        "description": "Capture and inspect the current phone screen.",
+        "parameters": {"type": "object", "properties": {}},
+    }},
+]
+
+
+def _chat_completion(port: int, payload: dict, timeout: float = 60.0) -> dict:
+    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], cancelled: Callable[[], bool],
+                 timeout: float = 60.0) -> tuple[str, list[dict]]:
+    """Stream SSE deltas from nanoattention for minimum time-to-first-spoken-word."""
+    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    stream_payload = dict(payload, stream=True)
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(stream_payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    full = []
+    tool_calls: dict[int, dict] = {}
+    with opener.open(req, timeout=timeout) as r:
+        for raw_line in r:
+            if cancelled():
+                break
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except ValueError:
+                continue
+            delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+            text_part = delta.get("content")
+            if text_part:
+                full.append(text_part)
+                on_delta(text_part)
+            for tc in delta.get("tool_calls") or []:
+                idx = tc.get("index", 0)
+                cur = tool_calls.setdefault(idx, {"id": tc.get("id", f"call_{idx}"), "type": "function",
+                                                  "function": {"name": "", "arguments": ""}})
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    cur["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    cur["function"]["arguments"] += fn["arguments"]
+    ordered_tools = [tool_calls[k] for k in sorted(tool_calls)]
+    return "".join(full).strip(), ordered_tools
+
+
+class LocalInklingChat:
+    """Drop-in replacement for LocalChat (Qwen) using Inkling 2 Mini on nanoattention.
+
+    Implements the same `.ready`, `.start()`, `.turn(text, on_piece, cancelled)`,
+    and `.record(user, reply)` interface used by `VioletConductor`, plus optional
+    full local tool execution when `local_only=True`.
+    """
+
+    def __init__(
+        self,
+        system: Callable[[], str],
+        *,
+        port: int = DEFAULT_PORT,
+        model: str = DEFAULT_MODEL,
+        local_only: bool = False,
+        tool_executor: Callable[[str, dict], dict] | None = None,
+        log: Callable[[str], None] = print,
+    ):
+        self.system = system
+        self.port = port
+        self.model = model
+        self.local_only = local_only
+        self.tool_executor = tool_executor
+        self.log = log
+        self.ready = threading.Event()
+        self.failed: str | None = None
+        self.history: list[dict] = []
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        threading.Thread(target=self._probe, name="inkling-chat-probe", daemon=True).start()
+
+    def _probe(self) -> None:
+        t0 = time.monotonic()
+        for _ in range(90):
+            try:
+                _chat_completion(self.port, {
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": "Say ok."}],
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                }, timeout=15.0)
+                self.ready.set()
+                mode = "local-only" if self.local_only else "chat"
+                self.log(f"[violet] Inkling 2 Mini ({mode}) ready on 127.0.0.1:{self.port} in {time.monotonic() - t0:.1f}s")
+                return
+            except Exception as exc:
+                self.failed = f"{type(exc).__name__}: {exc}"
+                time.sleep(1.0)
+        self.log(f"[violet] Inkling 2 Mini unavailable on port {self.port} ({self.failed})")
+
+    def _trim(self) -> None:
+        if len(self.history) > MAX_HISTORY_TURNS * 2:
+            self.history = self.history[-MAX_HISTORY_TURNS * 2:]
+
+    def turn(self, text: str, on_piece: Callable[[str], None], cancelled: Callable[[], bool]) -> str | None:
+        """Handle one user turn on Inkling 2 Mini.
+
+        Returns None only when `local_only=False` and the model requests a tool that
+        should be escalated to Codex; otherwise returns the spoken reply after
+        streaming it to `on_piece`.
+        """
+        if not self.ready.is_set():
+            return None
+        with self._lock:
+            sys_prompt = self.system()
+            if self.local_only:
+                sys_prompt += (
+                    "\nReply in 1-2 short spoken sentences with plain words (no markdown or lists). "
+                    "When the user names an app to open, edit, or publish, call open_app, build_app, or share_app directly without calling list_apps first. "
+                    "Before calling remove_app, ask for spoken confirmation without calling any tool."
+                )
+            messages = [{"role": "system", "content": sys_prompt}, *self.history, {"role": "user", "content": text.strip()}]
+            tools = VIOLET_LOCAL_TOOLS if (self.local_only or self.tool_executor) else None
+
+            for _step in range(4):
+                if cancelled():
+                    return ""
+                payload = {
+                    "model": self.model,
+                    "messages": messages,
+                    "temperature": 0.0,
+                    "max_tokens": 96 if not tools else 160,
+                }
+                if tools:
+                    payload["tools"] = tools
+                try:
+                    if not tools:
+                        # Pure conversation-only fast path: stream directly into TTS!
+                        content, tool_calls = _chat_stream(self.port, payload, on_piece, cancelled, timeout=45.0)
+                        msg = {"role": "assistant", "content": content}
+                    else:
+                        body = _chat_completion(self.port, payload, timeout=45.0)
+                        msg = body["choices"][0]["message"]
+                        tool_calls = msg.get("tool_calls") or []
+                        content = (msg.get("content") or "").strip()
+                        if not tool_calls and content and not cancelled():
+                            for piece in _chunk_speech(content):
+                                if cancelled():
+                                    break
+                                on_piece(piece)
+                except Exception as exc:
+                    self.log(f"[violet] Inkling turn error: {exc}")
+                    return None
+
+                if tool_calls:
+                    if not self.local_only or self.tool_executor is None:
+                        # Escalate tool-using turn to Codex in hybrid mode
+                        return None
+                    messages.append(msg)
+                    for tc in tool_calls:
+                        fn = tc["function"]["name"]
+                        try:
+                            args = json.loads(tc["function"].get("arguments") or "{}")
+                        except ValueError:
+                            args = {}
+                        result = self.tool_executor(fn, args)
+                        # Support multimodal screen capture returned as png_bytes
+                        if fn == "look_at_screen" and isinstance(result, dict) and result.get("png_b64"):
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc.get("id", "call_0"),
+                                "name": fn,
+                                "content": json.dumps({k: v for k, v in result.items() if k != "png_b64"}),
+                            })
+                            messages.append({
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "Here is the current phone screen. Answer concisely in 1-2 spoken sentences."},
+                                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{result['png_b64']}", "detail": "low"}},
+                                ],
+                            })
+                        else:
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc.get("id", "call_0"),
+                                "name": fn,
+                                "content": json.dumps(result),
+                            })
+                    continue
+
+                if cancelled():
+                    return ""
+                self.history.append({"role": "user", "content": text.strip()})
+                self.history.append({"role": "assistant", "content": content})
+                self._trim()
+                return content
+            return ""
+
+    def record(self, user: str, reply: str) -> None:
+        if self.ready.is_set():
+            with self._lock:
+                self.history.append({"role": "user", "content": user.strip()})
+                self.history.append({"role": "assistant", "content": reply.strip()})
+                self._trim()
+
+
+def _chunk_speech(text: str):
+    """Yield small chunks so Rose's SpeechSplitter can start TTS immediately."""
+    words = text.split(" ")
+    for i, w in enumerate(words):
+        yield w + (" " if i + 1 < len(words) else "")

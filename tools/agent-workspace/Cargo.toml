@@ -5,17 +5,17 @@ resolver = "2"
 members = ["apps/*"]
 
 [workspace.dependencies]
-violet = { path = "@VIOLET@" }
+violet = { path = "@VIOLET@", default-features = false }
 
 [profile.release]
 panic = "abort"
 
-# Quick builds for the phone: no LTO, parallel codegen, cached between builds.
+# Quick builds for the phone: no LTO, opt-level 1 for fast codegen, parallel codegen, cached between builds.
 [profile.agent]
 inherits = "release"
-opt-level = 2
+opt-level = 1
 lto = false
 codegen-units = 16
 incremental = true
-strip = true
+strip = "symbols"
 panic = "abort"

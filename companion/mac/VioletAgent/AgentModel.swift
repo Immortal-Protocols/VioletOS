@@ -129,6 +129,12 @@ final class AgentModel: ObservableObject {
             text.localizedCaseInsensitiveContains("could not") ||
             text.localizedCaseInsensitiveContains("stopped") ? text : nil
     }
+    private let localInkling = CommandLine.arguments.contains("--local-inkling")
+        || CommandLine.arguments.contains("--local-only")
+        || ProcessInfo.processInfo.environment["VIOLET_LOCAL_INKLING"] == "1"
+        || ProcessInfo.processInfo.environment["VIOLET_LOCAL_ONLY"] == "1"
+    private var nanoServer: NanoServer?
+    private var localBuilder: LocalInklingBuilder?
     private let codexHome: URL
     private var login: CodexLogin?
     private var activeLogin: CodexLogin?
@@ -722,6 +728,10 @@ final class AgentModel: ObservableObject {
     }
 
     private func startBuilder() {
+        if localInkling {
+            startLocalStack()
+            return
+        }
         guard let trial else { return launchBuilder(instructions: Self.builderInstructions) }
         Task { @MainActor in
             let account = await CompanionAccounts.command("trial-target", arguments: [trial.agent])
@@ -856,7 +866,71 @@ final class AgentModel: ObservableObject {
     }
 
     /// Rose started a build task: the builder takes it, and reports back to her task.
+    private func startLocalStack() {
+        codexSignIn = .signedIn
+        codexState = "Starting local Inkling 2 Mini server…"
+        let server = NanoServer()
+        server.onLog = { [weak self] line in self?.log(line) }
+        server.onReady = { [weak self] ok in
+            guard let self else { return }
+            guard ok else {
+                self.codexState = "Local Inkling server unavailable on port \(server.port)"
+                return
+            }
+            let lb = LocalInklingBuilder(repo: self.repo, workspace: self.workspace, port: server.port)
+            lb.onLog = { [weak self] line in self?.log(line) }
+            lb.onProgress = { [weak self] detail in
+                guard let self, let task = self.building?.task else { return }
+                self.agent.buildProgress(task, detail)
+            }
+            lb.onInstall = { [weak self] name, title, path in
+                guard let self else { return }
+                self.install(["name": name, "title": title, "path": path], fromBuilder: true) { ok, text in
+                    self.building?.install = (ok, text)
+                }
+            }
+            lb.onDone = { [weak self] ok, summary in
+                guard let self else { return }
+                self.builderReply = summary
+                self.buildEnded(ok)
+            }
+            self.localBuilder = lb
+            lb.start { [weak self] err in
+                guard let self else { return }
+                if let err {
+                    self.codexState = err
+                    return
+                }
+                self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
+                if self.speechEnabled && self.backendKind == .rose {
+                    let rose = RoseAgent()
+                    self.agent = rose
+                    self.wireBackend(rose, label: "Rose (Local)")
+                    self.speechState = "Starting Rose (Inkling 2 Mini local)…"
+                    if rose.startLocal(repo: self.repo, workspace: self.workspace, profile: self.roseProfile,
+                                       name: self.agentName, voice: self.saved.voice,
+                                       log: self.support.appendingPathComponent("rose.log"),
+                                       nanoPort: server.port) {
+                        rose.phone(online: self.online)
+                    }
+                }
+            }
+        }
+        nanoServer = server
+        server.start(repo: repo)
+    }
+
     private func startBuild(_ task: Int, _ request: String) {
+        if localInkling {
+            guard let lb = localBuilder, lb.ready else {
+                return agent.buildDone(task, status: "failed", result: "The local Inkling builder isn't ready yet.")
+            }
+            building = Build(task: task)
+            builderReply = ""
+            log("local build \(task): \(request)")
+            lb.build(request)
+            return
+        }
         guard builder?.thread != nil else {
             return agent.buildDone(task, status: "failed", result: "The builder on the Mac isn't ready yet.")
         }

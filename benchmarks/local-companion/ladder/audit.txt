@@ -1,0 +1,12 @@
+nano counter review.py {'buttons': {'Add': (150, 580, 400, 140), 'Undo': (150, 830, 400, 140)}, 'clipped': [], 'audio_calls': 1}
+nano counter relaxed.py AssertionError: expected visible Count 0 and ['Add', 'Undo']; saw ['‹ Home', 'Counter', 'Count 1', 'Add', 'Undo']
+nano playlist review.py {'buttons': {'Next': (50, 400, 600, 160), 'Toggle': (50, 650, 600, 160), 'Back': (50, 900, 600, 160)}, 'clipped': [], 'audio_calls': 0}
+nano playlist relaxed.py PASS independent controls, displayed state, transitions and relaunch
+nano outbox review.py {'buttons': {'Add': (70, 400, 560, 160), 'Fail': (70, 650, 560, 160), 'Send': (70, 900, 560, 160), 'Undo': (70, 1150, 560, 160)}, 'clipped': [], 'audio_calls': 3}
+nano outbox relaxed.py PASS independent controls, displayed state, transitions and relaunch
+qwen counter review.py {'buttons': {'Add': (350, 400, 600, 220), 'Undo': (350, 650, 600, 220)}, 'clipped': ['Undo'], 'audio_calls': 2}
+qwen counter relaxed.py PASS independent controls, displayed state, transitions and relaunch
+qwen playlist review.py {'buttons': {'Next': (350, 400, 600, 140), 'Toggle': (350, 650, 600, 140), 'Back': (350, 900, 600, 140)}, 'clipped': ['Back', 'Dawn paused', 'Toggle'], 'audio_calls': 0}
+qwen playlist relaxed.py AssertionError: expected visible Dawn paused and ['Next', 'Toggle', 'Back']; saw ['‹ Home', 'Playlist', 'Status', 'Next', 'Toggle', 'Back']
+qwen outbox review.py {'buttons': {'Add': (50, 400, 600, 140), 'Fail': (50, 650, 600, 140), 'Send': (50, 900, 600, 140), 'Undo': (50, 1150, 600, 140)}, 'clipped': [], 'audio_calls': 1}
+qwen outbox relaxed.py PASS independent controls, displayed state, transitions and relaunch

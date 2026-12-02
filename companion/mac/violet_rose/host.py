@@ -134,8 +134,13 @@ def main() -> int:
     ap.add_argument("--no-phone-control", action="store_true", help="withhold phone_task and look_at_screen")
     ap.add_argument("--no-local-chat", action="store_true",
                     help="every turn to Codex (else a local model answers the turns that are only conversation)")
-    ap.add_argument("--local-only", action="store_true", help="Use the local model for every conversation turn")
+    ap.add_argument("--local-only", action="store_true",
+                    help="Use the local model (Inkling 2 Mini when --nano-port is set, else local MLX) for every turn")
+    ap.add_argument("--nano-port", type=int, default=int(os.environ.get("VIOLET_NANO_PORT", "0")),
+                    help="loopback port of the local nanoattention Inkling 2 Mini server")
     a = ap.parse_args()
+    local_only = a.local_only or os.environ.get("VIOLET_LOCAL_ONLY", "0") == "1"
+    nano_port = a.nano_port or (int(os.environ.get("VIOLET_NANO_PORT", "0")))
     profile = a.profile.expanduser()
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["ROSE_CONFIG_DIR"] = str(profile)
@@ -204,14 +209,39 @@ def main() -> int:
             phone.listeners.append(self._on_phone)
 
         def _start_conductor(self):
-            if a.local_only or (not a.no_local_chat and os.environ.get("VIOLET_ROSE_LOCAL_CHAT", "1") != "0"):
-                from violet_rose.local_chat import LocalChat
+            if local_only or (not a.no_local_chat and os.environ.get("VIOLET_ROSE_LOCAL_CHAT", "1") != "0"):
                 conductor = self.conductor
-                conductor.local = LocalChat(self.runtime, system=conductor.local_system,
-                                            log=lambda line: print(line, flush=True),
-                                            codex_fallback=not a.local_only)
+                if nano_port and os.environ.get("VIOLET_USE_QWEN", "0") != "1":
+                    from violet_rose.local_inkling import LocalInklingChat
+                    import base64
+
+                    def exec_tool(name, args):
+                        if name == "look_at_screen":
+                            try:
+                                shot = phone.look()
+                                png = shot.get("png") if isinstance(shot, dict) else None
+                                if png:
+                                    return {"ok": True, "png_b64": base64.b64encode(png).decode("ascii")}
+                                return {"ok": False, "error": "No screenshot available"}
+                            except Exception as exc:
+                                return {"ok": False, "error": str(exc)}
+                        res, _ = conductor._conversation_tool(name, args)
+                        return res
+
+                    conductor.local = LocalInklingChat(
+                        system=conductor.local_system,
+                        port=nano_port,
+                        local_only=local_only,
+                        tool_executor=exec_tool if local_only else None,
+                        log=lambda line: print(line, flush=True),
+                    )
+                else:
+                    from violet_rose.local_chat import LocalChat
+                    conductor.local = LocalChat(self.runtime, system=conductor.local_system,
+                                                log=lambda line: print(line, flush=True),
+                                                codex_fallback=not local_only)
             super()._start_conductor()
-            if not a.local_only and self.conductor.local is not None:
+            if self.conductor.local is not None and (nano_port or not local_only):
                 self.conductor.local.start()
 
         def _make_transport(self):

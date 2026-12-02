@@ -591,3 +591,247 @@ def https_request(method, url, body=b"", content_type="application/octet-stream"
     except ImportError as error:
         raise OSError("this Python runtime has no Violet HTTPS module") from error
     return request(method, url, content_type, body)
+
+
+# ---- Crash-safe alternating journal ----
+
+class Journal:
+    """Crash-safe persistent state using alternating a/b slots with monotonic sequence numbers.
+
+    A truncated or corrupted write to the active slot falls back to the last valid slot.
+    """
+
+    def __init__(self, key, default):
+        self.key = key
+        self._default = default
+        self._slot_a = key[:10] + "_a"
+        self._slot_b = key[:10] + "_b"
+        self._seq = 0
+        self._next_slot = 0
+        self.data = self.load()
+
+    def _copy(self, val):
+        return json.loads(json.dumps(val))
+
+    def load(self):
+        best_seq = -1
+        best_val = None
+        best_idx = -1
+        for idx, slot in enumerate((self._slot_a, self._slot_b)):
+            rec = load(slot, None)
+            if isinstance(rec, dict) and isinstance(rec.get("seq"), int) and "data" in rec:
+                if rec["seq"] > best_seq:
+                    best_seq = rec["seq"]
+                    best_val = rec["data"]
+                    best_idx = idx
+        if best_val is not None:
+            self._seq = best_seq
+            self._next_slot = 1 - best_idx
+            self.data = best_val
+            return self.data
+        self._seq = 0
+        self._next_slot = 0
+        self.data = self._copy(self._default)
+        return self.data
+
+    def save(self, value=None):
+        if value is not None:
+            self.data = value
+        self._seq += 1
+        slot = self._slot_b if self._next_slot else self._slot_a
+        self._next_slot = 1 - self._next_slot
+        save(slot, {"seq": self._seq, "data": self.data})
+        return self.data
+
+
+# ---- Declarative auto-layout UI ----
+
+class _Widget:
+    pass
+
+
+class Label(_Widget):
+    def __init__(self, text, size=40, color=None, bold=False, muted=False, center=True):
+        self.text = str(text)
+        self.size = size
+        self.color = MUTED if muted else (INK if color is None else color)
+        self.bold = bold
+        self.center = center
+
+
+class BigNumber(_Widget):
+    def __init__(self, text, color=INK):
+        self.text = str(text)
+        self.color = color
+
+
+class Button(_Widget):
+    def __init__(self, label, on_tap=None, primary=False, bg=None, ink=None, height=130, size=40):
+        self.label = str(label)
+        self.on_tap = on_tap
+        self.primary = primary
+        self.bg = (ACCENT if primary else PANEL) if bg is None else bg
+        self.ink = (BLACK if primary else INK) if ink is None else ink
+        self.height = max(120, int(height))
+        self.size = size
+
+
+class Spacer(_Widget):
+    def __init__(self, height=24):
+        self.height = int(height)
+
+
+class Canvas(_Widget):
+    def __init__(self, height, draw_fn, on_tap=None):
+        self.height = int(height)
+        self.draw_fn = draw_fn
+        self.on_tap = on_tap
+
+
+class Card(_Widget):
+    def __init__(self, *children, bg=PANEL, pad=28, gap=14):
+        self.children = [c for c in children if c is not None]
+        self.bg = bg
+        self.pad = pad
+        self.gap = gap
+
+
+class Row(_Widget):
+    def __init__(self, *children, gap=20):
+        self.children = [c for c in children if c is not None]
+        self.gap = gap
+
+
+class Column(_Widget):
+    def __init__(self, *children, gap=24):
+        self.children = [c for c in children if c is not None]
+        self.gap = gap
+
+
+def _fit_size(text, max_w, preferred, bold=True):
+    for sz in (preferred, 88, 64, 48, 40, 32, 24):
+        if sz <= preferred and text_width(text, sz, bold) <= max_w:
+            return sz
+    return 24
+
+
+def _measure(w, avail_w):
+    if isinstance(w, Label):
+        sz = _fit_size(w.text, avail_w, w.size, w.bold)
+        return max(44, int(sz * 1.25))
+    if isinstance(w, BigNumber):
+        sz = _fit_size(w.text, avail_w, 96, True)
+        return max(72, int(sz * 1.2))
+    if isinstance(w, Button):
+        return w.height
+    if isinstance(w, Spacer):
+        return w.height
+    if isinstance(w, Canvas):
+        return w.height
+    if isinstance(w, Card):
+        inner = avail_w - 2 * w.pad
+        hs = [_measure(c, inner) for c in w.children]
+        return 2 * w.pad + sum(hs) + w.gap * max(0, len(hs) - 1)
+    if isinstance(w, Row):
+        n = max(1, len(w.children))
+        cw = (avail_w - w.gap * (n - 1)) // n
+        return max((_measure(c, cw) for c in w.children), default=0)
+    if isinstance(w, Column):
+        hs = [_measure(c, avail_w) for c in w.children]
+        return sum(hs) + w.gap * max(0, len(hs) - 1)
+    return 0
+
+
+def _render_widget(scr, w, x, y, width, bg, hits):
+    if isinstance(w, Label):
+        sz = _fit_size(w.text, width, w.size, w.bold)
+        if w.center:
+            scr.text_center(x, y, width, w.text, size=sz, color=w.color, bold=w.bold, bg=bg)
+        else:
+            scr.text(x, y, w.text, size=sz, color=w.color, bold=w.bold, bg=bg)
+        return max(44, int(sz * 1.25))
+    if isinstance(w, BigNumber):
+        sz = _fit_size(w.text, width, 96, True)
+        scr.text_center(x, y, width, w.text, size=sz, color=w.color, bold=True, bg=bg)
+        return max(72, int(sz * 1.2))
+    if isinstance(w, Button):
+        sz = _fit_size(w.label, width - 24, w.size, True)
+        scr.button(x, y, width, w.height, w.label, bg=w.bg, ink=w.ink, size=sz, bold=True)
+        if w.on_tap is not None:
+            hits.append((x, y, width, w.height, w.on_tap))
+        return w.height
+    if isinstance(w, Spacer):
+        return w.height
+    if isinstance(w, Canvas):
+        if w.draw_fn is not None:
+            w.draw_fn(scr, x, y, width, w.height)
+        if w.on_tap is not None:
+            hits.append((x, y, width, w.height, w.on_tap))
+        return w.height
+    if isinstance(w, Card):
+        h = _measure(w, width)
+        scr.rect(x, y, width, h, w.bg, radius=28)
+        cy = y + w.pad
+        inner = width - 2 * w.pad
+        for c in w.children:
+            cy += _render_widget(scr, c, x + w.pad, cy, inner, w.bg, hits) + w.gap
+        return h
+    if isinstance(w, Row):
+        n = max(1, len(w.children))
+        cw = (width - w.gap * (n - 1)) // n
+        max_h = 0
+        for i, c in enumerate(w.children):
+            ch = _render_widget(scr, c, x + i * (cw + w.gap), y, cw, bg, hits)
+            if ch > max_h:
+                max_h = ch
+        return max_h
+    if isinstance(w, Column):
+        cy = y
+        for c in w.children:
+            cy += _render_widget(scr, c, x, cy, width, bg, hits) + w.gap
+        return max(0, cy - y - (w.gap if w.children else 0))
+    return 0
+
+
+class _UI:
+    Label = Label
+    BigNumber = BigNumber
+    Button = Button
+    Spacer = Spacer
+    Canvas = Canvas
+    Card = Card
+    Row = Row
+    Column = Column
+
+    @staticmethod
+    def run(title, state, view_fn, tick=None, bg=BACKGROUND):
+        """Run a declarative VioletOS Python app with automatic layout, header, and hit-testing."""
+        scr = Screen()
+        hits = []
+        data = state.data if isinstance(state, Journal) else state
+
+        def draw():
+            hits.clear()
+            scr.fill(bg)
+            scr.header(title)
+            root = view_fn(data)
+            if root is not None:
+                _render_widget(scr, root, 40, 260, W - 80, bg, hits)
+            scr.show()
+
+        draw()
+        ev_iter = events(timeout=tick) if tick is not None else events()
+        for e in ev_iter:
+            if e is None:
+                draw()
+            elif e.focus:
+                draw()
+            elif e.down:
+                for hx, hy, hw, hh, cb in hits:
+                    if e.inside(hx, hy, hw, hh):
+                        cb()
+                        draw()
+                        break
+
+
+ui = _UI()

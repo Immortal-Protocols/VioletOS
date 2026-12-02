@@ -1,0 +1,16 @@
+{"task": "counter", "turn": 1, "tool": "write_app", "result": "Write OK", "s": 14.04}
+{"task": "counter", "turn": 2, "tool": "build_app", "result": "Failed: ozen runpy>\", line 88, in _run_code\n  File \"<run>/nano/counter/python/counter/main.py\", line 23, in <module>\n    for e in violet.events():\n             ^^^^^^^^^^^^^^^\n  File \"<run>/judge.py\", line 38, in events\n    verify();observed+=1\n    ^^^^^^^^\n  File \"<run>/judge.py\", line 21, in verify\n    if not frames or any(x not in frames[-1] for x in [expected,*labels]):raise AssertionError(f'expected visible {expected} and {labels}; saw {frames[-1] if frames else []}')\n                                                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: expected visible Count 0 and ['Add', 'Undo']; saw ['\u2039 Home', 'Counter', 'Count 1', 'Add', 'Undo']\n", "s": 14.83}
+{"task": "counter", "turn": 3, "tool": "invalid"}
+{"task": "counter", "turn": 4, "tool": "invalid"}
+{"task": "counter", "turn": 5, "tool": "invalid"}
+{"task": "counter", "turn": 6, "tool": "invalid"}
+{"task": "counter", "turn": 7, "tool": "invalid"}
+{"task": "counter", "turn": 8, "tool": "build_app", "result": "Failed: ozen runpy>\", line 88, in _run_code\n  File \"<run>/nano/counter/python/counter/main.py\", line 23, in <module>\n    for e in violet.events():\n             ^^^^^^^^^^^^^^^\n  File \"<run>/judge.py\", line 38, in events\n    verify();observed+=1\n    ^^^^^^^^\n  File \"<run>/judge.py\", line 21, in verify\n    if not frames or any(x not in frames[-1] for x in [expected,*labels]):raise AssertionError(f'expected visible {expected} and {labels}; saw {frames[-1] if frames else []}')\n                                                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: expected visible Count 0 and ['Add', 'Undo']; saw ['\u2039 Home', 'Counter', 'Count 1', 'Add', 'Undo']\n", "s": 230.67}
+{"task": "counter", "turn": 9, "tool": "invalid"}
+{"task": "counter", "passed": false, "first_edit": 14.04, "packaged": 14.78, "elapsed": 274.44, "build_attempts": 2}
+{"task": "playlist", "turn": 1, "tool": "write_app", "result": "Write OK", "s": 9.16}
+{"task": "playlist", "turn": 2, "tool": "build_app", "result": "All independent checks passed", "s": 9.83}
+{"task": "playlist", "passed": true, "first_edit": 9.16, "packaged": 9.77, "elapsed": 9.83, "build_attempts": 1}
+{"task": "outbox", "turn": 1, "tool": "write_app", "result": "Write OK", "s": 11.39}
+{"task": "outbox", "turn": 2, "tool": "build_app", "result": "All independent checks passed", "s": 12.0}
+{"task": "outbox", "passed": true, "first_edit": 11.39, "packaged": 11.92, "elapsed": 12.0, "build_attempts": 1}
