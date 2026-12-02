@@ -1,0 +1,25 @@
+{"task": "stock", "turn": 1, "tool": "write_app", "result": "Write OK", "s": 27.42}
+{"task": "stock", "turn": 2, "tool": "write_app", "result": "Write OK", "s": 31.41}
+{"task": "stock", "turn": 3, "tool": "build_app", "result": "All independent checks passed", "s": 32.34}
+{"task": "stock", "passed": true, "first_edit": 27.42, "packaged": 32.21, "elapsed": 32.34, "build_attempts": 1}
+{"task": "ledger", "turn": 1, "tool": "invalid"}
+{"task": "ledger", "turn": 2, "result": "Missing files: ['logic.py', 'ui.py']"}
+{"task": "ledger", "turn": 3, "tool": "write_app", "result": "Write OK", "s": 44.13}
+{"task": "ledger", "turn": 4, "tool": "write_app", "result": "Write OK", "s": 49.12}
+{"task": "ledger", "turn": 5, "tool": "build_app", "result": "Failed: The app failed its check run (a fake screen, taps across it):\nTraceback (most recent call last):\n  File \"<run>/nano/ledger/python/ledger/main.py\", line 97, in <module>\n    render()\n  File \"<run>/nano/ledger/python/ledger/main.py\", line 79, in render\n    s = violet.Screen()\n        ^^^^^^\nNameError: name 'violet' is not defined\n", "s": 49.69}
+{"task": "ledger", "turn": 6, "tool": "build_app", "result": "Failed: The app failed its check run (a fake screen, taps across it):\nTraceback (most recent call last):\n  File \"<run>/nano/ledger/python/ledger/main.py\", line 97, in <module>\n    render()\n  File \"<run>/nano/ledger/python/ledger/main.py\", line 79, in render\n    s = violet.Screen()\n        ^^^^^^\nNameError: name 'violet' is not defined\n", "s": 52.27}
+{"task": "ledger", "turn": 7, "tool": "write_app", "result": "Write OK", "s": 65.41}
+{"task": "ledger", "turn": 8, "tool": "build_app", "result": "All independent checks passed", "s": 66.04}
+{"task": "ledger", "passed": true, "first_edit": 44.13, "packaged": 65.94, "elapsed": 66.04, "build_attempts": 4}
+{"task": "dispatch", "turn": 1, "tool": "invalid"}
+{"task": "dispatch", "turn": 2, "tool": "invalid"}
+{"task": "dispatch", "turn": 3, "result": "Missing files: ['logic.py', 'ui.py']"}
+{"task": "dispatch", "turn": 4, "result": "Missing files: ['logic.py', 'ui.py']"}
+{"task": "dispatch", "turn": 5, "tool": "write_app", "result": "Write OK", "s": 43.96}
+{"task": "dispatch", "turn": 6, "tool": "write_app", "result": "Write OK", "s": 48.56}
+{"task": "dispatch", "turn": 7, "tool": "build_app", "result": "Failed: The app failed its check run (a fake screen, taps across it):\nTraceback (most recent call last):\n  File \"<run>/nano/dispatch/python/dispatch/main.py\", line 122, in <module>\n    render()\n  File \"<run>/nano/dispatch/python/dispatch/main.py\", line 96, in render\n    s = violet.Screen()\n        ^^^^^^\nNameError: name 'violet' is not defined\n", "s": 49.22}
+{"task": "dispatch", "turn": 8, "tool": "build_app", "result": "Failed: The app failed its check run (a fake screen, taps across it):\nTraceback (most recent call last):\n  File \"<run>/nano/dispatch/python/dispatch/main.py\", line 122, in <module>\n    render()\n  File \"<run>/nano/dispatch/python/dispatch/main.py\", line 96, in render\n    s = violet.Screen()\n        ^^^^^^\nNameError: name 'violet' is not defined\n", "s": 51.82}
+{"task": "dispatch", "turn": 9, "tool": "build_app", "result": "Failed: The app failed its check run (a fake screen, taps across it):\nTraceback (most recent call last):\n  File \"<run>/nano/dispatch/python/dispatch/main.py\", line 122, in <module>\n    render()\n  File \"<run>/nano/dispatch/python/dispatch/main.py\", line 96, in render\n    s = violet.Screen()\n        ^^^^^^\nNameError: name 'violet' is not defined\n", "s": 53.15}
+{"task": "dispatch", "turn": 10, "tool": "write_app", "result": "Write OK", "s": 66.66}
+{"task": "dispatch", "turn": 11, "tool": "build_app", "result": "All independent checks passed", "s": 67.33}
+{"task": "dispatch", "passed": true, "first_edit": 43.96, "packaged": 67.19, "elapsed": 67.33, "build_attempts": 6}

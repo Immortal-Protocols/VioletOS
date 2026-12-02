@@ -1,0 +1,32 @@
+import json, time, sys, tempfile
+from pathlib import Path
+base=Path(__file__).resolve().parent
+mac=base/'companion/mac'
+sys.path[:0]=[str(mac),str(mac/'roseos/prototypes/voice-phone-demo')]
+from violet_rose.test_local_chat import LocalChatTest
+from violet_rose.local_chat import LocalChat
+from rose.runtime import Runtime
+import mlx.core as mx
+snap=next(Path('<home>/.cache/huggingface/hub/models--mlx-community--Qwen3.5-35B-A3B-4bit/snapshots').iterdir())
+runtime=Runtime()
+case=LocalChatTest()
+case.setUp()
+lane=LocalChat(runtime,repo=str(snap))
+case.engine.local=lane
+t=time.monotonic()
+lane._load()
+try:
+    assert lane.ready.is_set(),lane.failed
+    print('LOAD',round(time.monotonic()-t,3),flush=True)
+    for prompt in ['Say hello in five words or fewer.','Build me a Python scorekeeper app.']:
+        count=len(case.speaker.utterances); submits=len(case.submits())
+        t=time.monotonic(); case.engine.inject_text_turn(prompt)
+        while time.monotonic()-t<45 and len(case.submits())==submits and len(case.speaker.utterances)==count: time.sleep(.01)
+        while len(case.speaker.utterances)>count and not case.speaker.utterances[-1].text.strip() and time.monotonic()-t<45: time.sleep(.01)
+        print(json.dumps({'prompt':prompt,'submitted_to_mock_codex':len(case.submits())>submits,'speech':case.speaker.utterances[-1].text if len(case.speaker.utterances)>count else '', 'elapsed':round(time.monotonic()-t,3),'mlx_peak_bytes':mx.get_peak_memory()}),flush=True)
+        if not case.submits():
+            for i in range(450):
+                if any(e.get('kind')=='rose_turn' for e in case.events):break
+                time.sleep(.1)
+finally:
+    case.tearDown(); runtime.stop()

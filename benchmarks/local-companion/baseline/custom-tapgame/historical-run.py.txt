@@ -1,0 +1,90 @@
+import json,os,re,resource,shutil,signal,socket,subprocess,sys,time,urllib.request,urllib.error
+from pathlib import Path
+root=Path(__file__).resolve().parent
+mode=sys.argv[1]; base=root/mode; base.mkdir()
+nano=Path('<scratch>/nano'); om=Path('<scratch>/aider')
+w=base/'game'; w.mkdir(); home=base/'home';home.mkdir()
+for name in ['build','check','TASK.txt']: shutil.copy2(nano/'game'/name,w/name)
+for name in ['pylib','python/tally']:shutil.copytree(nano/'game'/name,w/name)
+paths=['python/tapgame/main.py','python/tapgame/app.txt','tests/test_tapgame.py']
+for name in paths:
+ p=w/name;p.parent.mkdir(parents=True,exist_ok=True);p.touch()
+shutil.copy(nano/'verify.py',base/'verify.py')
+env=dict(HOME=str(home),PATH='/opt/homebrew/bin:/usr/bin:/bin',USER='rose',LANG='en_US.UTF-8',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',PYTHONDONTWRITEBYTECODE='1')
+with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+url=f'http://127.0.0.1:{port}'
+if mode=='nano':
+ hub=Path('<home>/.cache/huggingface/hub')
+ def snap(s):return str(next((hub/('models--'+s)/'snapshots').iterdir()))
+ args=['<home>/VioletOS/build/rose-env/bin/python','-Bu',nano/'src/tools/inkling_adapter.py',snap('thinkingmachines--Inkling-2-Mini'),'--engine','native','--binary',nano/'nano','--draft',snap('incoai--Inkling-2-Mini-DFlash2'),'--knobs',nano/'src/src/mega/presets/inkling.json','--loop-passes','3','--loopcd','off','--context','32768','--max-tokens','4096','--record',base/'record.jsonl','--port',str(port)]
+ model='flint'
+else:
+ settings=base/'settings';settings.mkdir();shutil.copy(om/'settings/model_settings.json',settings)
+ args=[om/'runtime/oMLX.app/Contents/MacOS/omlx-cli','serve','--host','127.0.0.1','--port',str(port),'--base-path',settings,'--model-dir',om/'models','--headless','--max-concurrent-requests','1']
+ model='Inkling-2-Mini-oQ4e-mtp'
+def api(path,body=None,timeout=130):
+ req=urllib.request.Request(url+path,None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json','Authorization':'Bearer local'})
+ return json.load(urllib.request.urlopen(req,timeout=timeout))
+def tool(name,desc,keys):
+ return dict(type='function',function=dict(name=name,description=desc,parameters=dict(type='object',properties={k:{'type':'string'} for k in keys},required=keys,additionalProperties=False)))
+tools=[tool('write_app','Replace one allowed file with complete contents',['path','source']),tool('build_app','Run real Violet builder, your tests, and independent display and persistence checks',[]),tool('install_app','Mock install using exact path returned by a successful build',['name','path'])]
+request=(w/'TASK.txt').read_text()+'\nUse native tool calls, one per turn. Write each of '+', '.join(paths)+'. app.txt is a plain one-line title. Use unittest. For reproducible screen checks put targets around (180,750) and (500,750), display Score N and Best N via screen.text_center, and call screen.show on initial draw, focus and every down event. After a successful build use install_app. Retry transient failures.\nStock example:\n'+(w/'python/tally/main.py').read_text()+'\nViolet API:\n'+(w/'pylib/violet.py').read_text()
+msgs=[dict(role='system',content='You are the local Violet coding agent. Use only provided tools within this synthetic workspace.'),dict(role='user',content=request)]
+policy=f'(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath "{base}"))(deny file-read-data (subpath "/Users"))(allow file-read-data (subpath "<home>/.codex/worktrees/2341/VioletOS/tools"))'
+def check():
+ cmd=['/usr/bin/sandbox-exec','-p',policy]
+ e=dict(env,PYTHONPATH=str(w/'pylib'),TMPDIR=str(base),VIOLET_FAKE='1',VIOLET_FAKE_DATA=str(w/'target/custom-data'))
+ for argv in [['./check'],['/opt/homebrew/bin/python3.12','-B',str(base/'verify.py')]]:
+  r=subprocess.run(cmd+argv,cwd=w,env=e,capture_output=True,text=True,timeout=30)
+  out=r.stdout+r.stderr
+  if r.returncode:return False,out[-1200:]
+  if argv==['./check'] and not re.search(r'Ran [1-9]\d* tests?',out):return False,'No executable unittest cases ran'
+ title=(w/paths[1]).read_text().strip()
+ if not title or len(title.splitlines())!=1 or (phase==2 and title!='Tap Rally'):return False,'Use required single line launcher title'
+ return True,'Passed builder, unit tests and independent gameplay. Artifact '+str(w/'target/python/tapgame')
+server=subprocess.Popen(args,cwd=nano/'src' if mode=='nano' else base,env=env,start_new_session=True,stdout=(base/'server.log').open('w'),stderr=subprocess.STDOUT)
+def log(**kw):
+ print(json.dumps(kw),flush=True)
+ with (base/'results.jsonl').open('a') as f:print(json.dumps(kw),file=f)
+try:
+ for _ in range(300):
+  if server.poll()!=None:raise RuntimeError('server exited')
+  try:
+   if api('/v1/models',timeout=2)['data']:break
+  except OSError:pass
+  time.sleep(.4)
+ else:raise RuntimeError('server readiness')
+ start=time.monotonic(); elapsed=lambda:round(time.monotonic()-start,2)
+ first=None;built=False;phase=1;passed=False;injected=False;initial=None
+ for turn in range(1,19):
+  resp=api('/v1/chat/completions',dict(model=model,messages=msgs,tools=tools,temperature=0,max_tokens=4096))
+  msg=resp['choices'][0]['message'];calls=msg.get('tool_calls') or []
+  msgs.append({k:v for k,v in msg.items() if k in ('role','content','tool_calls') and v is not None})
+  if not calls:
+   log(turn=turn,tool=None,s=elapsed());msgs.append(dict(role='user',content='Use one native tool call now.'));continue
+  for call in calls:
+   fn=call['function'];name=fn['name'];valid=False
+   try:
+    a=json.loads(fn['arguments'])
+    if len(calls)!=1:raise ValueError('One call per turn required')
+    if name=='write_app' and set(a)=={'path','source'} and a['path'] in paths:
+     (w/a['path']).write_text(a['source']);built=False;result='Write OK';valid=True
+     if first is None and a['path']==paths[0] and a['source'].strip():first=elapsed()
+    elif name=='build_app' and a=={}:valid=True;built,result=check()
+    elif name=='install_app' and built and a==dict(name='tapgame',path=str(w/'target/python/tapgame')):
+     valid=True
+     if not injected:injected=True;result='Transient mock installer busy. Retry this install.'
+     else:result='Mock install succeeded'
+    else:raise ValueError('Invalid tool, path, schema, or missing successful build')
+   except Exception as exc:result='Tool rejected: '+str(exc)
+   msgs.append(dict(role='tool',tool_call_id=call['id'],name=name,content=result))
+   log(turn=turn,phase=phase,tool=name,valid=valid,result=result,s=elapsed())
+  if result=='Mock install succeeded':
+   if phase==2:passed=True;break
+   initial=elapsed();phase=2;built=False
+   msgs.append(dict(role='user',content='Change only the launcher title to Tap Rally. Rebuild, verify and mock install.'))
+ log(passed=passed,first_source_s=first,first_install_s=initial,total_s=elapsed())
+finally:
+ try:os.killpg(server.pid,signal.SIGTERM);server.wait(timeout=18)
+ except subprocess.TimeoutExpired:os.killpg(server.pid,signal.SIGKILL);server.wait()
+ log(max_child_rss=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)

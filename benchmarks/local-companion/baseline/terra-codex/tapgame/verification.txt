@@ -1,0 +1,9 @@
+{"ok": true, "name": "tapgame", "title": "Tap Game", "path": "/private/tmp/violet-terra-baseline-roaikraw/tapgame/target/python/tapgame", "bytes": 1946, "seconds": 0.1, "language": "python", "check": "ran to the end of its check taps"}
+
+test_outside_and_non_down_are_ignored (test_tapgame.GameTest.test_outside_and_non_down_are_ignored) ... ok
+test_sequence_and_restart (test_tapgame.GameTest.test_sequence_and_restart) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+OK

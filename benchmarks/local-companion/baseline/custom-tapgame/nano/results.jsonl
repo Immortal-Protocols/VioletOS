@@ -1,0 +1,15 @@
+{"turn": 1, "phase": 1, "tool": "build_app", "valid": true, "result": "{\"ok\": true, \"name\": \"tapgame\", \"title\": \"\", \"path\": \"<run>/nano/game/target/python/tapgame\", \"bytes\": 15, \"seconds\": 0.0, \"language\": \"python\", \"check\": \"ran to the end of its check taps\"}\n\n----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n", "s": 25.36}
+{"turn": 2, "phase": 1, "tool": "build_app", "valid": true, "result": "{\"ok\": true, \"name\": \"tapgame\", \"title\": \"\", \"path\": \"<run>/nano/game/target/python/tapgame\", \"bytes\": 15, \"seconds\": 0.0, \"language\": \"python\", \"check\": \"ran to the end of its check taps\"}\n\n----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n", "s": 26.89}
+{"turn": 3, "phase": 1, "tool": "build_app", "valid": true, "result": "{\"ok\": true, \"name\": \"tapgame\", \"title\": \"\", \"path\": \"<run>/nano/game/target/python/tapgame\", \"bytes\": 15, \"seconds\": 0.0, \"language\": \"python\", \"check\": \"ran to the end of its check taps\"}\n\n----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n", "s": 28.31}
+{"turn": 4, "phase": 1, "tool": "write_app", "valid": true, "result": "Write OK", "s": 52.86}
+{"turn": 5, "phase": 1, "tool": "write_app", "valid": true, "result": "Write OK", "s": 53.58}
+{"turn": 6, "phase": 1, "tool": "write_app", "valid": true, "result": "Write OK", "s": 63.46}
+{"turn": 7, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/nano/game/target/python/tapgame", "s": 64.26}
+{"turn": 8, "phase": 1, "tool": "install_app", "valid": true, "result": "Transient mock installer busy. Retry this install.", "s": 66.13}
+{"turn": 9, "phase": 1, "tool": "install_app", "valid": true, "result": "Mock install succeeded", "s": 67.03}
+{"turn": 10, "phase": 2, "tool": "build_app", "valid": true, "result": "Use required single line launcher title", "s": 68.11}
+{"turn": 11, "phase": 2, "tool": "write_app", "valid": true, "result": "Write OK", "s": 70.73}
+{"turn": 12, "phase": 2, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/nano/game/target/python/tapgame", "s": 71.36}
+{"turn": 13, "phase": 2, "tool": "install_app", "valid": true, "result": "Mock install succeeded", "s": 72.34}
+{"passed": true, "first_source_s": 52.86, "first_install_s": 67.03, "total_s": 72.34}
+{"max_child_rss": 22390521856}

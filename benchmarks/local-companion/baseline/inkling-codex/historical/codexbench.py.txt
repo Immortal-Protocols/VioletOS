@@ -1,0 +1,38 @@
+from pathlib import Path
+import os,sys,time,socket,json,subprocess,resource,shutil,urllib.request,threading,signal
+base=Path(__file__).resolve().parent
+w=base/sys.argv[1];w.mkdir()
+stock=Path('/private/tmp/violet-terra-baseline-roaikraw/tapgame')
+for f in ('TASK.txt','build'):shutil.copy(stock/f,w)
+shutil.copytree(stock/'pylib',w/'pylib');shutil.copytree(stock/'python/tally',w/'python/tally')
+profile=base/(w.name+'-profile');profile.mkdir()
+env=dict(PATH='/opt/homebrew/bin:/usr/bin:/bin',HOME=str(profile),CODEX_HOME=str(profile),USER='rose',LANG='en_US.UTF-8')
+snap=next((Path('<home>/.cache/huggingface/hub/models--ggml-org--Inkling-2-Mini-GGUF/snapshots')).glob('*/Inkling-2-Mini-IQ4_NL.gguf'))
+with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+url=f'http://127.0.0.1:{port}'
+model='inkling-2-mini-iq4-nl'
+clock=time.monotonic
+start=clock(); server=subprocess.Popen([str(base/'llama-b12929/llama-server'),'-m',str(snap),'--alias',model,'--port',str(port),'--host','127.0.0.1','-np','1','-c','32768','--jinja','--no-mmproj','--cache-ram','0'],stdout=(base/(w.name+'.server')).open('w'),stderr=subprocess.STDOUT,env=env)
+args=['/opt/homebrew/bin/codex','exec','--ignore-user-config','--ephemeral','--skip-git-repo-check','-m',model,'-c','model_provider="localink"','-c','model_providers.localink.name="Inkling local"','-c','model_providers.localink.base_url="'+url+'/v1"','-c','model_providers.localink.wire_api="responses"','-c','model_providers.localink.requires_openai_auth=false','-c','model_providers.localink.request_max_retries=0','-c','model_providers.localink.stream_max_retries=0','-c','model_reasoning_effort="low"','-c','model_context_window=32768','-c','model_auto_compact_token_limit=25000','-c','project_doc_max_bytes=0','--disable','multi_agent','-s','workspace-write','--json','-']
+try:
+ for i in range(400):
+  if server.poll()!=None:raise RuntimeError('server exited')
+  try:
+   if json.load(urllib.request.urlopen(url+'/health',timeout=1)).get('status')=='ok':break
+  except OSError:pass
+  time.sleep(.25)
+ launch=clock();print('Local server ready after',round(launch-start,2),'s',flush=True)
+ with (base/(w.name+'.events')).open('w') as out,(base/(w.name+'.stderr')).open('w') as err:
+  cli=subprocess.Popen(args,cwd=w,env=env,text=True,stdin=subprocess.PIPE,stdout=out,stderr=err,start_new_session=True)
+  cli.stdin.write((w/'TASK.txt').read_text());cli.stdin.close();first=None
+  while cli.poll() is None:
+   if first is None and (w/'python/tapgame/main.py').is_file():first=round(clock()-launch,2)
+   if clock()-launch>900:
+    os.killpg(cli.pid,signal.SIGTERM);cli.wait(timeout=15);break
+   time.sleep(.25)
+ print(json.dumps(dict(exit=cli.returncode,first=first,cli_seconds=round(clock()-launch,2),load=round(launch-start,2))),flush=True)
+finally:
+ server.terminate()
+ try:server.wait(timeout=12)
+ except subprocess.TimeoutExpired:server.kill();server.wait()
+ print('peak_child_rss_bytes',resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,flush=True)

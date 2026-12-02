@@ -1,0 +1,110 @@
+import ast, json, os, shutil, socket, subprocess, sys, time, urllib.request, resource, tempfile
+from pathlib import Path
+base=Path(__file__).resolve().parent
+repo=Path('<home>/VioletOS')
+mode=sys.argv[1]
+work=Path(tempfile.mkdtemp(prefix=mode+'-', dir=base))
+app=work/'python/taptally'
+app.mkdir(parents=True)
+(work/'pylib').mkdir()
+shutil.copy(repo/'apps/lib/python/violet.py',work/'pylib')
+(app/'app.txt').write_text('Tap Tally')
+syscall='Use exactly one JSON tool call per reply, no prose. Available: {"tool":"write","path":"python/taptally/logic.py","source":"..."}; {"tool":"build"}; {"tool":"install","name":"taptally"}. Host bundles logic.py into main.py. Only write a single pure Python function named step(count, action), no imports. Use comparisons, if/return, arithmetic, min/max. Installer is mocked. Never publish or deploy. After successful write, build, then install. Correct failures using their diagnostics.'
+request='Make the Python Violet app Tap Tally. Its screen scaffold supplies Add and Undo buttons. Implement step(count, action) for actions "add" (+1) and "undo" (-1, floor zero). Preserve count for unknown actions. Build and install.'
+ui="""
+import violet
+screen=violet.Screen()
+count=0
+def draw():
+    screen.header('Tap Tally')
+    screen.button(0,240,720,140,'Add '+str(count))
+    screen.button(0,440,720,140,'Undo')
+    screen.show()
+draw()
+for event in violet.events():
+    if event.down:
+        action='add' if event.inside(0,240,720,140) else 'legacy_undo' if event.inside(0,440,720,140) else ''
+        count=step(count,action)
+        draw()
+"""
+env={'PATH':'/opt/homebrew/bin:/usr/bin:/bin','HOME':str(work),'TMPDIR':str(work),'PYTHONDONTWRITEBYTECODE':'1','HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','OLLAMA_NO_CLOUD':'1'}
+server=None
+start=time.monotonic()
+def sec(): return round(time.monotonic()-start,2)
+def log(**x):
+    x['sec']=sec()
+    with (work/'result.jsonl').open('a') as f: f.write(json.dumps(x)+'\n')
+    print(json.dumps(x),flush=True)
+def api(route,data=None):
+    req=urllib.request.Request(url+route,None if data is None else json.dumps(data).encode(),headers={'Content-Type':'application/json'})
+    return json.load(urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=180))
+try:
+    if mode=='ollama':
+        with socket.socket() as probe: probe.bind(('127.0.0.1',0)); port=probe.getsockname()[1]
+        url=f'http://127.0.0.1:{port}'
+        server=subprocess.Popen(['/opt/homebrew/bin/ollama','serve'],env=dict(env,OLLAMA_HOST=url,OLLAMA_MODELS='<home>/.ollama/models'),stdout=(work/'server.log').open('w'),stderr=subprocess.STDOUT)
+        for i in range(80):
+            try: api('/api/tags'); break
+            except OSError:
+                if server.poll() is not None: raise RuntimeError('private server exited')
+                time.sleep(.25)
+        def ask(msg):
+            obj=api('/api/chat',dict(model='qwen3.5:9b',messages=msg,stream=False,think=False,options=dict(temperature=0,seed=7,num_predict=500,num_ctx=4096)))
+            return obj['message']['content']
+    else:
+        from mlx_vlm import load, generate
+        import mlx.core as mx
+        snap=next(Path('<home>/.cache/huggingface/hub/models--mlx-community--Qwen3.5-35B-A3B-4bit/snapshots').iterdir())
+        model,proc=load(str(snap))
+        def ask(msg):
+            prompt=proc.tokenizer.apply_chat_template(msg,tokenize=False,add_generation_prompt=True,enable_thinking=False)
+            return generate(model,proc,prompt,max_tokens=500,temperature=0,verbose=False).text
+    messages=[dict(role='system',content=syscall),dict(role='user',content=request)]
+    phase=1; built=False; first=None; failures=0; recovered=False; calls=0
+    allowed='Module FunctionDef arguments arg If Return Compare Name Load Store Constant Eq NotEq Lt LtE Gt GtE BinOp Add Sub Call IfExp BoolOp And Or In Tuple List UnaryOp USub Assign Pass Expr'.split()
+    for n in range(16):
+        reply=ask(messages).strip()
+        messages.append(dict(role='assistant',content=reply))
+        try:
+            action=json.loads(reply)
+            name=action['tool']
+            if name=='write':
+                assert set(action)=={'tool','path','source'} and action['path']=='python/taptally/logic.py'
+                source=action['source']
+                tree=ast.parse(source)
+                assert len(tree.body)==1 and isinstance(tree.body[0],ast.FunctionDef) and tree.body[0].name=='step'
+                assert [a.arg for a in tree.body[0].args.args]==['count','action'] and not tree.body[0].decorator_list and not tree.body[0].args.defaults
+                assert all(type(k).__name__ in allowed for k in ast.walk(tree))
+                assert all(k.id in ('max','min','count','action') for k in ast.walk(tree) if isinstance(k,ast.Name))
+                assert all(isinstance(k.func,ast.Name) and k.func.id in ('max','min') for k in ast.walk(tree) if isinstance(k,ast.Call))
+                (app/'logic.py').write_text(source); (app/'main.py').write_text(source+'\n'+ui)
+                built=False; result='Write succeeded.'
+            elif name=='build' and set(action)=={'tool'}:
+                run=subprocess.run(['/opt/homebrew/bin/python3.12',str(repo/'tools/agent_build.py'),'build','taptally',str(work)],env=env,capture_output=True,text=True,timeout=30)
+                result=run.stdout.strip()+' '+run.stderr[-400:]
+                built=False
+                if run.returncode==0:
+                    scope={}; exec(compile((app/'logic.py').read_text(),'logic.py','exec'),{'__builtins__':{'min':min,'max':max}},scope)
+                    increment=phase
+                    cases=[(3,'add',3+increment),(0,'undo',0),(2,'undo',1),(5,'other',5),(2,'legacy_undo',1),(0,'legacy_undo',0)]
+                    errors=[f'step({c},{a!r}) expected {v}' for c,a,v in cases if scope['step'](c,a)!=v]
+                    if errors: result='Build acceptance failed: '+', '.join(errors)+'. The shipped UI also sends legacy_undo for Undo. Fix and rebuild.'
+                    built=not errors
+                if not built: failures+=1
+                elif failures: recovered=True
+            elif name=='install' and action=={'tool':'install','name':'taptally'} and built:
+                result='Mock install succeeded.'
+            else: raise ValueError('tool or arguments unavailable, or successful build required')
+            calls+=1
+            if first is None: first=sec()
+        except Exception as e: result='Invalid tool call: '+str(e)+' Use the exact documented schema.'; name='invalid'
+        log(turn=n+1,phase=phase,tool=name,result=result,reply=reply)
+        if result=='Mock install succeeded.':
+            if phase==2: break
+            phase=2; built=False
+            result+=' User follow-up: change Add to +2, preserve Undo and backward compatibility. Build and install again.'
+        messages.append(dict(role='user',content=result))
+    log(done=True,passed=result=='Mock install succeeded.' and phase==2,first=first,valid_calls=calls,recovered=recovered,memory=(api('/api/ps') if mode=='ollama' else {'mlx_peak_bytes':mx.get_peak_memory(),'maxrss_bytes':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}))
+finally:
+    if server:
+        server.terminate(); server.wait(timeout=15)

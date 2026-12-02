@@ -1,0 +1,9 @@
+{"turn": 1, "phase": 1, "tool": "write", "sec": 10.75}
+{"turn": 2, "phase": 1, "tool": "build", "sec": 11.31}
+{"turn": 3, "phase": 1, "tool": "write", "sec": 12.85}
+{"turn": 4, "phase": 1, "tool": "build", "sec": 13.4}
+{"turn": 5, "phase": 1, "tool": "install", "sec": 14.06}
+{"turn": 6, "phase": 2, "tool": "write", "sec": 15.33}
+{"turn": 7, "phase": 2, "tool": "build", "sec": 15.91}
+{"turn": 8, "phase": 2, "tool": "install", "sec": 16.52}
+{"done": true, "passed": true, "first": 10.75, "valid_calls": 8, "recovered": true, "memory": {"models": [{"name": "qwen3.5:9b", "model": "qwen3.5:9b", "size": 8496425412, "digest": "d63f830f28d515fefea546f213fca7a75e9dd5176ef51a6deabc952d1c99a911", "details": {"parent_model": "", "format": "safetensors", "family": "", "families": null, "parameter_size": "", "quantization_level": ""}, "expires_at": "2026-12-02T10:18:13.729364-08:00", "size_vram": 8496425412, "context_length": 4096, "runner": "mlx"}]}, "sec": 16.53}
