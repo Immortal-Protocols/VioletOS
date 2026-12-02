@@ -467,7 +467,7 @@ impl Agent {
         self.status = format!("Connected to {}", self.mac_name());
         let listening = !self.muted;
         let device = if self.emulator { "VioletOS emulator" } else { "Moto G Pure" };
-        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on}));
+        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on}));
         if self.pending_mic_wake || (self.home_session && !self.muted) {
             self.pending_mic_wake = false;
             println!("agent: waking Mac voice session after handshake");
@@ -666,7 +666,7 @@ impl Agent {
                         _ => {}
                     }
                 }
-                self.send_json(json!({"t": "apps", "apps": apps, "free": free, "python": has_python(), "python_arch": true}));
+                self.send_json(json!({"t": "apps", "apps": apps, "free": free, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true}));
             }
             "uninstall" => {
                 let name = text("name");

@@ -34,9 +34,9 @@ enum GitHubApps {
         return files
     }
 
-    /// Fetch OWNER/REPO's default branch into workspace/github/OWNER-REPO after checking it carries the violetos topic.
+    /// Fetch OWNER/REPO's default branch into a fresh directory in workspace/github after checking it carries the violetos topic.
     /// Returns the folder and its files, or an error to hand back to the builder.
-    static func fetch(_ raw: String, workspace: URL) async -> (ok: Bool, text: String) {
+    static func fetch(_ raw: String, workspace: URL, sourceHelper: URL) async -> (ok: Bool, text: String) {
         guard let repo = repoName(raw) else { return (false, "Give the repository as OWNER/REPO.") }
         do {
             var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)")!)
@@ -59,19 +59,26 @@ enum GitHubApps {
                 return (false, "Could not download \(repo).")
             }
             let fm = FileManager.default
-            let dest = workspace.appendingPathComponent("github/\(repo.replacingOccurrences(of: "/", with: "-"))")
-            try? fm.removeItem(at: dest)
-            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            let cache = workspace.appendingPathComponent("github")
+            try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+            guard cache.standardizedFileURL.resolvingSymlinksInPath().path == workspace.resolvingSymlinksInPath()
+                .appendingPathComponent("github").standardizedFileURL.path else {
+                return (false, "The GitHub source directory must be inside the workspace.")
+            }
+            let dest = cache.appendingPathComponent("\(repo.replacingOccurrences(of: "/", with: "-"))-\(UUID().uuidString)")
+            try fm.createDirectory(at: dest, withIntermediateDirectories: false)
+            var complete = false
+            defer { if !complete { try? fm.removeItem(at: dest) } }
             let archive = fm.temporaryDirectory.appendingPathComponent("violet-\(UUID().uuidString).tar.gz")
             try tgz.write(to: archive)
             defer { try? fm.removeItem(at: archive) }
-            let tar = Process()
-            tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-            // The archive's one top folder is OWNER-REPO-SHA: drop it. -P is not passed, so no absolute paths or "..".
-            tar.arguments = ["-xzf", archive.path, "-C", dest.path, "--strip-components", "1"]
-            try tar.run()
-            tar.waitUntilExit()
-            guard tar.terminationStatus == 0 else { return (false, "Could not unpack \(repo).") }
+            let unpack = Process()
+            unpack.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            unpack.arguments = ["-I", sourceHelper.path, archive.path, dest.path]
+            try unpack.run()
+            unpack.waitUntilExit()
+            guard unpack.terminationStatus == 0 else { return (false, "Could not unpack regular app sources from \(repo).") }
+            complete = true
             let files = listing(dest)
             let about = (info["description"] as? String).map { " (\($0))" } ?? ""
             return (true, "Fetched \(repo)\(about) into \(dest.path). Files: \(files.sorted().joined(separator: ", "))")

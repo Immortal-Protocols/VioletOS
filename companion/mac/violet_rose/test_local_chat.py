@@ -124,8 +124,8 @@ class GitHubAppsTest(unittest.TestCase):
         engine = VioletConductor(None, Bus(), FakeSpeaker(), Transcripts(tempfile.mkdtemp()), client_factory=FakeCodex)
         self.assertIn("find_apps", [t["name"] for t in engine._conversation_tools()])
         policy = engine._policy()
-        self.assertIn("violetos topic: that is the main way you", policy)
-        self.assertIn("Install the VioletOS app", policy)
+        self.assertIn("search public GitHub repositories with the violetos topic using find_apps", policy)
+        self.assertIn("install it with build_app and its OWNER/REPO", policy)
 
 
 if __name__ == "__main__":

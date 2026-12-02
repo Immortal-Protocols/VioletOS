@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Python for the phone as one installable package (runtime/open/appstore.rs).
 
-    python3 tools/build_python_package.py [OUT]   # default build/python-package-aarch64.vgz
+    python3 tools/build_python_package.py [OUT]   # default build/python-package-https-v1-aarch64.vgz
 
-VIOLET_ARCH=aarch32 packs the 32-bit Python instead (build/python-package.vgz).
+VIOLET_ARCH=aarch32 packs the 32-bit Python instead (build/python-package-https-v1-aarch32.vgz).
 
 The Moto G Play image bundles these runtime files. On images that omit
 Python, the agent can install the same files as a package. Its format is
@@ -39,7 +39,8 @@ FONT = ROOT / "build/violet-font.bin"
 HOST_PYTHON = os.environ.get("VIOLET_HOST_PYTHON", "/opt/homebrew/bin/python3.12")
 # Parts of the standard library that need what the phone lacks (a terminal,
 # Tk, a compiler, pip) or that only test CPython.
-LEAVE_OUT = {"idlelib", "tkinter", "turtledemo", "test", "ensurepip", "lib2to3", "venv", "site-packages",
+# violet.py is shipped alongside its font atlas and should resolve there.
+LEAVE_OUT = {"violet.py", "idlelib", "tkinter", "turtledemo", "test", "ensurepip", "lib2to3", "venv", "site-packages",
              "pydoc_data", "curses", "dbm", "sqlite3", "__phello__", "turtle.py", "idle.py",
              # No processes, consoles, mail or debuggers on the phone.
              "multiprocessing", "concurrent", "unittest", "doctest.py", "pdb.py", "pydoc.py", "bdb.py", "profile.py",
@@ -71,7 +72,7 @@ def font():
 def default_out(arch):
     """Where the package for `arch` goes: one file per architecture, so a Mac that
     built for one phone never sends the other phone's Python."""
-    return ROOT / ("build/python-package.vgz" if arch == "aarch32" else f"build/python-package-{arch}.vgz")
+    return ROOT / f"build/python-package-https-v1-{arch}.vgz"
 
 
 def stdlib_zip(python_root):
@@ -113,16 +114,19 @@ def runtime_files(arch):
     python_root = build_python.TARGETS[arch].pyroot
     binary = python_root / "bin/python3"
     if not binary.exists():
-        raise SystemExit(f"Build Python for the phone first: VIOLET_ARCH={arch} python3 tools/build_python.py python")
+        build_python.build_python(build_python.TARGETS[arch])
     # Use the same ELF checks for the bundled runtime and the downloadable package.
     import elf_check
     try:
         elf_check.check({"bin/python3": binary.read_bytes()}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
     except SystemExit as e:
         raise SystemExit(f"{e}\nrelink it with VIOLET_ARCH={arch} python3 tools/build_python.py python")
+    if not build_python.has_https(binary):
+        build_python.build_python(build_python.TARGETS[arch])
     stdlib = stdlib_zip(python_root)
     return {
         "bin/python3": (binary.read_bytes(), 0o100755),
+        "lib/python3.12/violet-https-v1": (b"1\n", 0o100644),
         "lib/python312.zip": (stdlib, 0o100644),
         # The landmark CPython looks for to find its library (the code is in the zip).
         "lib/python3.12/os.py": (b"", 0o100644),
@@ -149,7 +153,14 @@ def main():
     arch = build_initfs.arch_of()
     out = Path(sys.argv[1]) if len(sys.argv) > 1 else default_out(arch)
     data, raw = archive(arch)
-    out.write_bytes(data)
+    # A second companion may open this path as soon as it appears.
+    with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as stage:
+        try:
+            stage.write(data)
+            stage.flush()
+            os.replace(stage.name, out)
+        finally:
+            Path(stage.name).unlink(missing_ok=True)
     print(f"python package: {len(data)} bytes ({raw} unpacked) -> {out}")
 
 

@@ -1,10 +1,14 @@
 """share_app with a fake gh and git (no network, no GitHub):
     python3 companion/mac/violet_rose/test_share.py"""
+import io
+import json
 import os
+import tarfile
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +22,7 @@ class FakeGitHub:
 
     def __init__(self, signed_in=True, existing=()):
         self.signed_in, self.repos, self.calls = signed_in, set(existing), []
+        self.contents = {}
         self.pushed = {}  # repo -> files at the root of what was pushed
 
     def __call__(self, args, cwd=None, env=None, **kw):
@@ -29,24 +34,30 @@ class FakeGitHub:
             if sub[0] == "auth":
                 return ok if self.signed_in else SimpleNamespace(returncode=1, stdout="", stderr="not logged in")
             if sub[0] == "api":
+                if not self.signed_in:
+                    return SimpleNamespace(returncode=4, stdout="", stderr="not logged in")
                 return SimpleNamespace(returncode=0, stdout="owner\n", stderr="")
             if sub == ["repo", "view"]:
-                return ok if args[3] in self.repos else SimpleNamespace(returncode=1, stdout="", stderr="not found")
+                return SimpleNamespace(returncode=0, stdout="violetos\n", stderr="") if args[3] in self.repos else SimpleNamespace(returncode=1, stdout="", stderr="not found")
             if sub == ["repo", "clone"]:
                 dst = Path(args[4])
                 subprocess.run(["git", "init", "-q", "-b", "main", str(dst)], check=True)
                 (dst / "old.py").write_text("gone")
+                (dst / ".violet-published-files.json").write_text('["old.py"]')
+                (dst / "LICENSE").write_text("retain")
                 return ok
             if sub == ["repo", "create"]:
                 src = Path(args[args.index("--source") + 1])
+                self.contents = {str(p.relative_to(src)): p.read_bytes() for p in src.rglob("*")
+                                 if ".git" not in p.parts and p.is_file()}
                 self.repos.add(args[3])
-                self.pushed[args[3]] = sorted(p.name for p in src.iterdir() if p.name != ".git")
+                self.pushed[args[3]] = sorted(p.name for p in src.iterdir() if not p.name.startswith("."))
                 return ok
             if sub == ["repo", "edit"]:
                 return ok
             raise AssertionError(f"unexpected gh {args}")
         if args[:2] == ["git", "push"]:
-            self.pushed["owner/" + Path(cwd).name] = sorted(p.name for p in Path(cwd).iterdir() if p.name != ".git")
+            self.pushed["owner/" + Path(cwd).name] = sorted(p.name for p in Path(cwd).iterdir() if not p.name.startswith("."))
             return ok
         return subprocess.run(args, cwd=cwd, env=env, **kw)
 
@@ -82,8 +93,62 @@ class ShareTest(unittest.TestCase):
         gh = FakeGitHub(existing={"owner/wifispeed"})
         r = share_app(self.ws, "wifispeed", run=gh, gh="/opt/homebrew/bin/gh")
         self.assertTrue(r["ok"] and r["updated"] and not r["unchanged"], r)
-        self.assertEqual(gh.pushed["owner/wifispeed"], ["app.txt", "main.py", "manifest.txt"])
+        self.assertEqual(gh.pushed["owner/wifispeed"], ["LICENSE", "app.txt", "main.py", "manifest.txt"])
         self.assertFalse(any(c[1:3] == ["repo", "create"] for c in gh.calls))
+
+    def test_full_stack_exports_both_languages_and_keeps_original_endpoint(self):
+        url = "https://agent-" + "f" * 32 + ".apps.chariots.sh"
+        for language, name in [("Rust", "stopwatch"), ("Python", "wifispeed")]:
+            with self.subTest(language=language):
+                server = self.ws / "servers" / name
+                (server / "src").mkdir(parents=True)
+                (server / "Cargo.toml").write_text('[package]\nname="server"')
+                (server / "src/main.rs").write_text("fn main() {}")
+                (server / ".env").write_text("private")
+                (server / "target").mkdir()
+                (server / "target/debug").write_text("private")
+                app = self.ws / ("apps" if language == "Rust" else "python") / name
+                if language == "Rust":
+                    (app / "Cargo.toml").touch()
+                    (app / "src").mkdir()
+                    entry = "src/main.rs"
+                    code = f'const BASE: &str = "{url}";'
+                else:
+                    entry = "main.py"
+                    code = f'base = "{url}"'
+                (app / entry).write_text(code)
+                gh = FakeGitHub()
+                result = share_app(self.ws, name, run=gh, gh="/x/gh")
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(gh.contents["server/src/main.rs"], b"fn main() {}")
+                self.assertIn("server/Cargo.toml", gh.contents)
+                self.assertIn("README.md", gh.contents)
+                self.assertNotIn("server/.env", gh.contents)
+                self.assertNotIn("server/target/debug", gh.contents)
+                self.assertNotIn(url.encode(), gh.contents[entry])
+                self.assertIn(b"VIOLET_APP_BASE_URL", gh.contents[entry])
+                self.assertEqual((app / entry).read_text(), code)
+
+    def test_import_preserves_full_stack_source_and_refuses_links(self):
+        from violet_rose.github_source import unpack
+        archive = self.ws / "app.tar.gz"
+        source = {"main.py": b"print('OK')", "manifest.txt": b"caps: net",
+                  "server/Cargo.toml": b"[package]", "server/src/main.rs": b"fn main() {}"}
+        with tarfile.open(archive, "w:gz") as tar:
+            for path, data in source.items():
+                member = tarfile.TarInfo("repo-sha/" + path)
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+        dest = self.ws / "imported"
+        unpack(archive, dest)
+        self.assertEqual({str(p.relative_to(dest)): p.read_bytes() for p in dest.rglob("*") if p.is_file()}, source)
+        with tarfile.open(archive, "w:gz") as tar:
+            member = tarfile.TarInfo("repo-sha/server")
+            member.type = tarfile.SYMTYPE
+            member.linkname = "/tmp"
+            tar.addfile(member)
+        with self.assertRaisesRegex(ValueError, "regular source"):
+            unpack(archive, self.ws / "other")
 
     def test_refusals(self):
         def reason(name, **kw):
@@ -98,6 +163,64 @@ class ShareTest(unittest.TestCase):
 
 
 class PolicyTest(unittest.TestCase):
+    def test_next_conversation_receives_effective_preview(self):
+        rose = Path(__file__).resolve().parents[1] / "roseos/prototypes/voice-phone-demo"
+        sys.path.insert(0, str(rose))
+        from violet_rose.conductor import VioletConductor
+        from rose.bus import Bus
+        from rose.transcripts import Transcripts
+        from violet_rose import instructions
+        opened = []
+
+        def request(action, name, **params):
+            if action == "open":
+                opened.append(params)
+                return {"threadId": str(len(opened)), "model": params["model"]}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, ROSE_CONFIG_DIR=tmp):
+            store = Transcripts(tmp)
+            self.addCleanup(store.db.close)
+            conductor = VioletConductor(None, Bus(), None, store, client_factory=lambda _: SimpleNamespace(request=request, close=lambda: None))
+            original = conductor.instruction_settings()
+            conductor.start()
+            try:
+                self.assertIn("share_app", original["tools"])
+                self.assertNotIn("phone_task", original["tools"])
+                self.assertEqual(opened[-1]["instructions"], original["effective"])
+                self.assertEqual(sorted(tool["name"] for tool in opened[-1]["tools"]), original["tools"])
+                editor = Path(instructions.__file__)
+                def edit(payload):
+                    p = subprocess.run([sys.executable, "-I", str(editor), tmp, conductor.identity.name],
+                                       input=json.dumps(payload), capture_output=True, text=True, check=True)
+                    return json.loads(p.stdout)
+                self.assertEqual(edit({})["sections"], original["sections"])
+                self.assertEqual(conductor.local_system(), original["local"])
+                for field, phrase in (("style", "Speak in rhyming couplets."),
+                                      ("followUp", "Ask one follow-up at a time."),
+                                      ("workflow", "Keep the owner informed.")):
+                    with self.subTest(field=field):
+                        fields = {**original["sections"], field: phrase}
+                        saved = edit({"save": fields})
+                        self.assertEqual(saved["sections"], fields)
+                        self.assertEqual(json.loads(conductor.instruction_file.read_text()), {field: phrase})
+                        changes = conductor.instruction_settings()
+                        self.assertEqual(changes["sections"], fields)
+                        self.assertEqual(original["runtime"], changes["runtime"])
+                        self.assertEqual(conductor._policy(), opened[-1]["instructions"])
+                        conductor.reset()
+                        self.assertEqual(opened[-1]["instructions"], changes["effective"])
+                        self.assertIn(phrase, changes["effective"])
+                        self.assertNotIn(original["sections"][field], changes["effective"])
+                        self.assertEqual(conductor.local_system(), saved["local"])
+                        self.assertEqual(phrase in conductor.local_system(), field != "workflow")
+                        self.assertIn("Never send messages, pay, publish,", conductor._policy())
+                edit({"save": None})
+                self.assertFalse(conductor.instruction_file.exists())
+                conductor.reset()
+                self.assertEqual(opened[-1]["instructions"], original["effective"])
+            finally:
+                conductor.stop()
+
     def test_publish_exception_matches_rose_policy(self):
         """conductor.py amends the line of Rose's policy that forbids publishing: it must still be there."""
         here = Path(__file__).resolve().parent

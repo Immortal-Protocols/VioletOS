@@ -8,9 +8,10 @@ An app is either **Rust** (native, fastest) or **Python** (a single script, no c
 
 ## Apps from GitHub
 
-1. Call `get_github_app` with `repo` (`OWNER/REPO`). It checks the repository carries the `violetos` topic, downloads it into `github/OWNER-REPO/` and lists its files. You have no network yourself; this is the only way to fetch one.
+1. Call `get_github_app` with `repo` (`OWNER/REPO`). It checks the repository carries the `violetos` topic, returns the downloaded folder under `github/` and lists its files. You have no network yourself; this is the only way to fetch one.
 2. A **Rust** app has `Cargo.toml`, `app.txt` and `src/` at its root (and maybe `manifest.txt`, `build.rs`): copy those into `apps/NAME/`, where NAME is the package name in its `Cargo.toml` (shortened to the rules below if needed, renaming the package to match). A **Python** app has `main.py` at its root or in one `python/NAME/` folder: copy `main.py`, `app.txt` and `manifest.txt` into `python/NAME/`.
-3. Run `./build NAME` and `install_app` as in the recipes. Change the app's code only to fix a build error, and say so in your reply. If it needs crates the workspace lacks, it cannot build here offline: say which.
+3. If the repository includes `server/`, copy the complete server source into `servers/NAME/`. Deploy it to the owner's Chariot. Pass its returned HTTPS route as `VIOLET_APP_BASE_URL` to `./build NAME`. For a failed deployment, keep the source available for retry and report the failure. A repository's previously deployed URL belongs to its publisher.
+4. Run `./build NAME` (with the URL above for full-stack apps) and `install_app` as in the recipes. Change the app's code only to fix a build error, and say so in your reply. If it needs crates the workspace lacks, it cannot build here offline: say which.
 
 ## Rust recipe
 
@@ -60,9 +61,9 @@ When the request needs data shared between phones or people (a feed, a chat, a l
 
 1. Copy `servers/example` to `servers/NAME/` (NAME as for the app). `server.py` is the backend: Python 3, standard library only, an `http.server` on `HOST`:`PORT` from the environment, `GET /health` answering 200, data kept as files under `DATA_DIR` (kept across redeploys; nothing else on its disk is). Change the routes and the stored fields to fit the app; keep it one file. Check it with `python3 -c "import ast; ast.parse(open('servers/NAME/server.py').read())"` (you cannot open sockets here).
 2. Call `deploy_backend` with `name`. It runs on the Mac: it puts the folder on the app's own Chariot agent and returns the public URL, `https://agent-….apps.chariots.sh`, once `/health` answers (a minute or two the first time). If it fails, say so in your reply; don't claim the data is shared.
-3. Write the phone app in **Rust** (Python on the phone has no TLS, so it cannot reach an HTTPS backend). Put the returned URL in a `const BASE: &str = "https://agent-….apps.chariots.sh";`, add `caps: net` to `manifest.txt`, and ask first: `violet::sys("consent net")` answers `allow`, `deny` or `pending` (ask again every half second until it is not `pending`; show a message on screen if denied).
-4. Talk to it with `violet::http`: `violet::http::get(&format!("{BASE}/items.txt"), &[])` and `violet::http::post(&format!("{BASE}/items"), &[("Content-Type", "text/plain")], text.as_bytes())`. Each returns a `Response` with `status`, `body` and `.text()`. There is no JSON crate: have the server answer in a format that is easy to parse by hand (the template's `/items.txt` is one item per line, fields split by tabs), and send plain text or a simple encoding (a drawing as `x,y;x,y|…` strokes, for example). Requests block, so make them on a tap or every few seconds (`events.recv_timeout(Duration::from_secs(5))` gives `Err(Timeout)` when nothing was touched), not every frame, and show "Posting…"/"Couldn't reach the server" on failure instead of crashing.
-5. Build and `install_app` as usual. In your reply give the backend URL. Such an app can't be shared through `share_app` (that takes Python apps only); its backend is already public at that URL.
+3. Give the phone client `caps: net` in `manifest.txt`. Keep the source reusable across owners. In Rust use `const BASE: &str = env!("VIOLET_APP_BASE_URL");`. In Python use `BASE = "@VIOLET_APP_BASE_URL@"`. Request network consent and handle denial on screen.
+4. For a Rust client use `violet::http::get` or `violet::http::post` and inspect the returned status and body. For a Python client use `violet.https_request("GET", BASE + "/items.txt")` or supply method, URL, body bytes and content type for a POST. It returns (status, body bytes). Catch `OSError` for transport and TLS failures. Update the display when a request fails so the owner can retry.
+5. Run `VIOLET_APP_BASE_URL='<deployed HTTPS route>' ./build NAME` and install the resulting client. Report the backend URL and the phone installation outcome separately. If installing fails after deployment, retry the install using the same backend. Rose can publish the client and server sources together when the owner asks.
 
 ## Python recipe
 
@@ -109,3 +110,9 @@ violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz st
 - Keep big touch targets (at least 120 px tall) and large text (36 px or more), with the header at the top.
 - Be quick: the whole request should take well under a minute. Write the app in one pass, keep it to one file, and don't run anything else (no tests, no `cargo` directly, no searching the web; `get_github_app` is the one way to fetch).
 - Choose sensible defaults instead of asking.
+
+### Shared Chariot trial
+
+When the companion supplies an app ID, server CPU and private release channel, use the assigned workspace and app ID for each edit. Start the backend by copying `servers/rust-example` to `servers/NAME`. Its Rust server receives a listening socket on fd 0 and uses `DATA_DIR` and `DATABASE_PATH`. The other apps in this account can read and write both. Keep schema changes compatible with the previous release.
+
+For a new or changed server, run `./build-server NAME ARCH`, then `./release BINARY --channel CHANNEL` with the binary path printed by the build. Use the acknowledged URL for `VIOLET_APP_BASE_URL=URL ./build NAME`. For client-only changes to an existing app, reuse the working route, build and install the client, and skip the server release. A failed release leaves the current route serving. If the client install fails after a successful release, keep the URL and retry the install. Choose Python for a new trial client unless the user requests Rust. Preserve an existing client’s language.

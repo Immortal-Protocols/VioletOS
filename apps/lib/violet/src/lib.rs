@@ -51,3 +51,6 @@ pub fn header(c: &mut Canvas, fonts: &Fonts, title: &str) {
     button(c, &fonts.medium(24.0), HOME_BOX, "‹ Home", colors::PANEL, colors::INK);
     fonts.regular(48.0).draw(c, title, 40, 214, colors::INK);
 }
+
+#[cfg(feature = "python-https")]
+mod python_https;

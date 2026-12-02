@@ -12,6 +12,9 @@ enum AppManifestTest {
         let manifest = Data("caps: net mic\n".utf8)
         let packed = raw + manifest + Data([UInt8(manifest.count), 0]) + Data("VMF1".utf8)
 
+        precondition(AppManifest.needsNetwork(packed))
+        precondition(!AppManifest.needsNetwork(raw))
+        precondition(!AppManifest.needsNetwork(raw + Data([255, 255]) + Data("VMF1".utf8)))
         try AppManifest.check(program: raw, source: source)
         precondition((try? AppManifest.check(program: packed, source: source)) == nil)
         try "caps: net, mic # comment\n".write(to: file, atomically: true, encoding: .utf8)

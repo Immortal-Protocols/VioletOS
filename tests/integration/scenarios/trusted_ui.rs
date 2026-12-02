@@ -138,6 +138,19 @@ fn a_prompt_takes_the_touches_and_the_screen_and_only_the_user_answers_it() {
 }
 
 #[test]
+fn installed_clients_consent_to_network_access_independently() {
+    let mut w = phone();
+    for (name, allow) in [("sketchfeed", true), ("scorekeeper", false)] {
+        w.install(name, "caps: net\n");
+        let app = w.open_app(name);
+        assert_eq!(w.app(app).sys("consent net"), "pending");
+        w.settle();
+        w.answer_prompt(allow);
+        assert_eq!(w.app(app).sys("consent net"), if allow { "allow" } else { "deny" });
+    }
+}
+
+#[test]
 fn a_passcode_locks_the_next_boot_with_a_back_off() {
     // First boot: set 1357 in Settings on the runtime's keypad.
     let mut w = phone();

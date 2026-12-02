@@ -26,6 +26,8 @@ final class Codex {
     private let workspace: URL
     private let instructions: String
     private let tools: [[String: Any]]
+    var onStop: () -> Void = {}
+    var trialRepo: URL?
     private let sandbox: String
     private let effort: String
     let label: String
@@ -51,9 +53,15 @@ final class Codex {
     func start(login: CodexLogin, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: login.binary)
-        p.arguments = ["app-server"]
+        p.arguments = ["app-server"] + (trialRepo.map(TrialRelease.permissionArguments) ?? [])
         p.currentDirectoryURL = workspace
-        p.environment = login.environment
+        if trialRepo != nil {
+            let names = ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR", "CODEX_HOME",
+                         "ANDROID_NDK_HOME", "VIOLET_SERVER_SYSROOT", "VIOLET_HOST_RUSTC", "VIOLET_ARCH", "VIOLET_HOST_PYTHON"]
+            p.environment = login.environment.filter { names.contains($0.key) }
+        } else {
+            p.environment = login.environment
+        }
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
@@ -66,6 +74,7 @@ final class Codex {
         p.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.onStop()
                 self.onLog("Codex (\(self.label)) stopped")
                 self.thread = nil
                 self.activeTurn = nil
@@ -102,13 +111,25 @@ final class Codex {
     }
 
     func newThread(_ ready: @escaping (String?) -> Void) {
-        let params: [String: Any] = [
+        var params: [String: Any] = [
             "cwd": workspace.path, "approvalPolicy": "never", "sandbox": sandbox,
             "model": model, "serviceTier": tier, "developerInstructions": instructions, "dynamicTools": tools,
         ]
+        if trialRepo != nil {
+            params.removeValue(forKey: "sandbox")
+            params["permissions"] = TrialRelease.permissionID
+            params["runtimeWorkspaceRoots"] = [workspace.path]
+        }
         call("thread/start", params) { [weak self] r, err in
             guard let self else { return }
             if let err { return ready(err) }
+            if self.trialRepo != nil {
+                guard let active = r?["activePermissionProfile"] as? [String: Any],
+                      active["id"] as? String == TrialRelease.permissionID,
+                      r?["runtimeWorkspaceRoots"] as? [String] == [self.workspace.path] else {
+                    return ready("Codex did not activate the app-scoped trial permissions.")
+                }
+            }
             self.thread = (r?["thread"] as? [String: Any])?["id"] as? String
             self.onLog("Codex \(self.label): \(self.model), \(self.tier), \(self.sandbox)")
             ready(self.thread == nil ? "Codex did not start a thread" : nil)
@@ -131,7 +152,9 @@ final class Codex {
     private func startTurn(_ input: [[String: Any]]) {
         guard let thread else { return }
         onActivity("thinking")
-        call("turn/start", ["threadId": thread, "input": input, "effort": effort, "serviceTierForTurn": tier]) { [weak self] r, err in
+        var params: [String: Any] = ["threadId": thread, "input": input, "effort": effort, "serviceTierForTurn": tier]
+        if trialRepo != nil { params["permissions"] = TrialRelease.permissionID }
+        call("turn/start", params) { [weak self] r, err in
             if let err { self?.onLog("Codex \(self?.label ?? "") turn failed: \(err)"); self?.onActivity("idle"); self?.onTurnEnd(false); return }
             if let id = (r?["turn"] as? [String: Any])?["id"] as? String { self?.activeTurn = id }
         }

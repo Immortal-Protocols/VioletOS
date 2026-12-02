@@ -6,22 +6,16 @@
 import Foundation
 
 enum ChariotApps {
-    /// Where the chariot CLI usually is; an app opened from Finder has a short PATH.
-    static func chariotBinary() -> String? {
-        let candidates = ["/opt/homebrew/bin/chariot", "/usr/local/bin/chariot",
-                          FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/chariot").path]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-
     /// Deploy workspace/servers/NAME. Returns the tool result text for the builder.
     static func deploy(_ name: String, repo: URL, workspace: URL, log: @escaping (String) -> Void) async -> (ok: Bool, text: String) {
         let dir = workspace.appendingPathComponent("servers/\(name)")
         guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("server.py").path) else {
             return (false, "Write servers/\(name)/server.py first (start from servers/example).")
         }
-        guard let chariot = chariotBinary() else {
-            return (false, "The Chariot CLI is not installed on this Mac, so the backend cannot be deployed.")
+        guard let chariot = await CompanionAccounts.command("binary").path else {
+            return (false, "Could not prepare the managed Chariot CLI. Open Settings to check it.")
         }
+        defer { Task { @MainActor in await CompanionAccounts.shared.refresh() } }
         return await withCheckedContinuation { done in
             DispatchQueue.global().async {
                 let p = Process()

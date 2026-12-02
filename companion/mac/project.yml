@@ -18,6 +18,15 @@ targets:
     sources:
       - VioletAgent
       - ../ios/App/Socks5Server.swift
+      - path: violet_rose/companion_accounts.py
+        buildPhase: resources
+      - path: violet_rose/publishing_account.py
+        buildPhase: resources
+    postBuildScripts:
+      - name: Bundle pinned Chariot CLI
+        basedOnDependencyAnalysis: false
+        script: |
+          /usr/bin/python3 "$SRCROOT/violet_rose/companion_accounts.py" bundle "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH" $ARCHS
     dependencies:
       - package: swift-transformers
         product: Tokenizers

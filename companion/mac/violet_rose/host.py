@@ -172,7 +172,7 @@ def main() -> int:
             if not a.no_local_chat and os.environ.get("VIOLET_ROSE_LOCAL_CHAT", "1") != "0":
                 from violet_rose.local_chat import LocalChat
                 conductor = self.conductor
-                conductor.local = LocalChat(self.runtime, name=lambda: conductor.identity.name,
+                conductor.local = LocalChat(self.runtime, system=conductor.local_system,
                                             log=lambda line: print(line, flush=True))
                 conductor.local.start()
 
@@ -212,6 +212,11 @@ def main() -> int:
                 result = conductor.identity.rename(str(c.get("name", "")))
                 if result.get("ok"):
                     server.bus.emit("assistant_name", name=result["name"])
+            elif cmd == "instructions" and conductor is not None:
+                try:
+                    server.bus.emit("instruction_settings", **conductor.instruction_settings())
+                except (OSError, ValueError) as exc:
+                    server.bus.emit("instruction_error", message=str(exc))
             elif cmd == "answer":
                 bridge.answer(c.get("id"), c.get("result") or {})
             elif cmd == "build_progress" and conductor is not None:
