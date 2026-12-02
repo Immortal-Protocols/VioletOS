@@ -59,7 +59,7 @@ def main() -> int:
             lang = msg.get("lang")
             res = build_app_local(
                 request,
-                args.workspace,
+                args.workspace.resolve(),
                 port=args.port,
                 model=args.model,
                 lang=lang,

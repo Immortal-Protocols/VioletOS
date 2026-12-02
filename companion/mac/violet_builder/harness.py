@@ -128,6 +128,7 @@ def build_app_local(
 ) -> BuildResult:
     """Generate, lint, auto-build, and repair a VioletOS Python or Rust app in minimal turns."""
     t_start = time.monotonic()
+    workspace = Path(workspace).resolve()
     chosen_lang = lang or route_language(request)
     sys_prompt = PYTHON_SYSTEM_PROMPT if chosen_lang == "python" else RUST_SYSTEM_PROMPT
 
