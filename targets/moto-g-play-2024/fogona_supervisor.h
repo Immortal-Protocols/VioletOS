@@ -239,6 +239,9 @@ struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
 
 static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
 static volatile unsigned fg_osm_mapped, fg_tsens_mapped;
+static volatile unsigned fg_therm_little, fg_therm_big;
+static unsigned fg_osm_lut_little, fg_osm_lut_big;
+static unsigned long long fg_therm_last_tick;
 static volatile unsigned fg_wire_stage, fg_tk_ticks, fg_started_mask;
 #ifdef FOGONA_WLAN_LOADER
 static volatile struct FgWlanHandoff *fg_wlan_status;
@@ -368,6 +371,43 @@ static unsigned fg_append_kv(unsigned char *dst, unsigned pos, unsigned cap, con
   return pos;
 }
 
+static void fg_log_puts(const char *s) {
+  while (*s) seL4_DebugPutChar(*s++);
+}
+
+static void fg_log_hex(unsigned v) {
+  static const char hex[] = "0123456789abcdef";
+  fg_log_puts("0x");
+  unsigned started = 0;
+  for (int sh = 28; sh >= 0; sh -= 4) {
+    unsigned d = (v >> sh) & 0xfu;
+    if (d || started || sh == 0) {
+      seL4_DebugPutChar(hex[d]);
+      started = 1;
+    }
+  }
+}
+
+static void fg_log_osm(const char *tag, unsigned idx, unsigned vote, unsigned mhz) {
+  fg_log_puts("osm: ");
+  fg_log_puts(tag);
+  fg_log_puts(" idx=");  fg_log_hex(idx);
+  fg_log_puts(" vote="); fg_log_hex(vote);
+  fg_log_puts(" mhz=");  fg_log_hex(mhz);
+  seL4_DebugPutChar('\n');
+}
+
+static unsigned fg_osm_lut_len(unsigned long base) {
+  unsigned prev_l = 0u, lut_len = 0u;
+  for (unsigned i = 0; i < 12u; i++) {
+    unsigned l = fg_rd32(base + 0x110ul + 0x20ul * i) & 0xffu;
+    if (!l || (i > 0u && l == prev_l)) break;
+    prev_l = l;
+    lut_len++;
+  }
+  return lut_len;
+}
+
 static unsigned fg_osm_read(unsigned long base, unsigned *opp_out) {
   unsigned en = fg_rd32(base + 0x000ul) & 1u;
   unsigned idx = fg_rd32(base + 0x920ul) & 0xffu;
@@ -385,6 +425,22 @@ static unsigned fg_osm_read(unsigned long base, unsigned *opp_out) {
   return en ? (cur_l * 192u) / 10u : 0u;
 }
 
+static unsigned fogona_osm_set_opp(unsigned long base, unsigned target_idx, unsigned *opp_out) {
+  unsigned en = fg_rd32(base + 0x000ul) & 1u;
+  if (!en) {
+    if (opp_out) *opp_out = 0u;
+    return 0u;
+  }
+  unsigned lut_len = fg_osm_lut_len(base);
+  if (!lut_len) {
+    if (opp_out) *opp_out = 0u;
+    return 0u;
+  }
+  if (target_idx >= lut_len) target_idx = lut_len - 1u;
+  fg_wr32(base + 0x920ul, target_idx);
+  return fg_osm_read(base, opp_out);
+}
+
 static bool fg_tsens_read_mc(unsigned sensor, int *out_mc) {
   for (unsigned tries = 0; tries < 16u; tries++) {
     unsigned v = fg_rd32(FG_VA_TSENS_TM + 0xa0ul + 4ul * sensor);
@@ -396,6 +452,91 @@ static bool fg_tsens_read_mc(unsigned sensor, int *out_mc) {
     }
   }
   return false;
+}
+
+static bool fg_tsens_big_max_mc(int *out_mc) {
+  int big_max = -273000;
+  bool big_ok = false;
+  for (unsigned s = 6u; s <= 9u; s++) {
+    int mc = 0;
+    if (fg_tsens_read_mc(s, &mc)) {
+      if (!big_ok || mc > big_max) big_max = mc;
+      big_ok = true;
+    }
+  }
+  if (big_ok && out_mc) *out_mc = big_max;
+  return big_ok;
+}
+
+static unsigned fg_osm_target_for_level(unsigned lut_len, unsigned level) {
+  if (lut_len <= 1u || level >= 2u) return 0u;
+  if (level == 1u) return lut_len / 2u;
+  return lut_len - 1u;
+}
+
+static void fg_thermal_update_domain(const char *tag, unsigned long base, unsigned lut_len,
+                                     int temp_mc, volatile unsigned *level_io) {
+  if (!lut_len) return;
+  unsigned prev = *level_io;
+  unsigned lvl = prev;
+  if (temp_mc >= 95000) {
+    lvl = 2u;
+  } else if (temp_mc >= 85000) {
+    if (lvl < 1u) lvl = 1u;
+  } else if (temp_mc <= 75000) {
+    lvl = 0u;
+  } else if (lvl == 2u && temp_mc <= 80000) {
+    lvl = 1u;
+  }
+  unsigned want = fg_osm_target_for_level(lut_len, lvl);
+  unsigned cur_idx = fg_rd32(base + 0x920ul) & 0xffu;
+  if (lvl != prev || cur_idx != want) {
+    unsigned opp = 0;
+    *level_io = lvl;
+    unsigned mhz = fogona_osm_set_opp(base, want, &opp);
+    if (lvl != prev) fg_log_osm(tag, (opp >> 16) & 0xffu, opp & 0xffffu, mhz);
+  }
+}
+
+static void fogona_osm_init(void) {
+  fg_therm_little = 0;
+  fg_therm_big = 0;
+  fg_therm_last_tick = 0;
+  fg_osm_lut_little = fg_osm_lut_len(FG_VA_OSM_LITTLE);
+  fg_osm_lut_big = fg_osm_lut_len(FG_VA_OSM_BIG);
+
+  int little_mc = 0, big_mc = 0;
+  if (fg_tsens_mapped && fg_tsens_read_mc(12u, &little_mc)) {
+    if (little_mc >= 95000) fg_therm_little = 2u;
+    else if (little_mc >= 85000) fg_therm_little = 1u;
+  }
+  if (fg_tsens_mapped && fg_tsens_big_max_mc(&big_mc)) {
+    if (big_mc >= 95000) fg_therm_big = 2u;
+    else if (big_mc >= 85000) fg_therm_big = 1u;
+  }
+
+  unsigned opp_l = 0, opp_b = 0;
+  unsigned mhz_l = fogona_osm_set_opp(
+      FG_VA_OSM_LITTLE, fg_osm_target_for_level(fg_osm_lut_little, fg_therm_little), &opp_l);
+  unsigned mhz_b = fogona_osm_set_opp(
+      FG_VA_OSM_BIG, fg_osm_target_for_level(fg_osm_lut_big, fg_therm_big), &opp_b);
+  fg_log_osm("little_set", (opp_l >> 16) & 0xffu, opp_l & 0xffffu, mhz_l);
+  fg_log_osm("big_set   ", (opp_b >> 16) & 0xffu, opp_b & 0xffffu, mhz_b);
+}
+
+static void fogona_thermal_guard(void) {
+  if (!fg_osm_mapped || !fg_tsens_mapped) return;
+  unsigned long long hz = vm_counter_frequency();
+  if (!hz) hz = 19200000ull;
+  unsigned long long now = vm_counter();
+  if (fg_therm_last_tick && now - fg_therm_last_tick < hz / 2u) return;
+  fg_therm_last_tick = now;
+
+  int big_mc = 0, little_mc = 0;
+  if (fg_tsens_big_max_mc(&big_mc))
+    fg_thermal_update_domain("big_therm ", FG_VA_OSM_BIG, fg_osm_lut_big, big_mc, &fg_therm_big);
+  if (fg_tsens_read_mc(12u, &little_mc))
+    fg_thermal_update_domain("lit_therm ", FG_VA_OSM_LITTLE, fg_osm_lut_little, little_mc, &fg_therm_little);
 }
 
 static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
@@ -467,18 +608,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "cpu_big_opp    ", opp_b);
   }
   if (fg_tsens_mapped) {
-    int big_max = -273000, little_mc = 0;
-    bool big_ok = false;
-    for (unsigned s = 6u; s <= 9u; s++) {
-      int mc = 0;
-      if (fg_tsens_read_mc(s, &mc)) {
-        if (!big_ok || mc > big_max) big_max = mc;
-        big_ok = true;
-      }
-    }
-    if (big_ok) p = fg_append_kv(dst, p, cap, "tsens_big_mc   ", (unsigned)big_max);
+    int big_max = 0, little_mc = 0;
+    if (fg_tsens_big_max_mc(&big_max))
+      p = fg_append_kv(dst, p, cap, "tsens_big_mc   ", (unsigned)big_max);
     if (fg_tsens_read_mc(12u, &little_mc))
       p = fg_append_kv(dst, p, cap, "tsens_little_mc ", (unsigned)little_mc);
+    p = fg_append_kv(dst, p, cap, "therm_state    ", (fg_therm_big << 8) | fg_therm_little);
   }
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
@@ -957,6 +1092,7 @@ static volatile unsigned long long fg_boot_start;
 
 void fogona_usb_tick(void) {
   fg_tk_ticks++;
+  fogona_thermal_guard();
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
     fg_trace->tk = fg_tk_ticks;
     fg_trace->usb = fg_usb_polls;
@@ -1093,10 +1229,10 @@ static void fogona_wire_devices(void) {
   fg_tsens_mapped = 0;
   fg_wire_stage = 1;
 
-  /* Read-only OSM CPUFREQ domains in Mid UT [0x0f400000, 0x0f800000), ascending. */
+  /* OSM CPUFREQ domains in Mid UT [0x0f400000, 0x0f800000), ascending, RW uncached Device. */
   mapping = &bootstrap;
-  map_device_rights(FG_PA_OSM_LITTLE, FG_VA_OSM_LITTLE, 12, seL4_CanRead);
-  map_device_rights(FG_PA_OSM_BIG,    FG_VA_OSM_BIG,    12, seL4_CanRead);
+  map_device_rights(FG_PA_OSM_LITTLE, FG_VA_OSM_LITTLE, 12, seL4_AllRights);
+  map_device_rights(FG_PA_OSM_BIG,    FG_VA_OSM_BIG,    12, seL4_AllRights);
   fg_osm_mapped = 1;
 
 #ifdef FOGONA_WLAN_LOADER
@@ -1129,6 +1265,8 @@ static void fogona_wire_devices(void) {
       map_device_rights(FG_PA_TSENS_SROT, FG_VA_TSENS_SROT, 12, seL4_CanRead);
       map_device_rights(FG_PA_TSENS_TM,   FG_VA_TSENS_TM,   12, seL4_CanRead);
       fg_tsens_mapped = 1;
+      /* Boost LITTLE (1.9 GHz) & BIG (2.4 GHz) to max OPP with TSENS guard active. */
+      fogona_osm_init();
     }
 #ifdef FOGONA_WLAN_LOADER
     if (fg_low_devices[i].pa == 0x04804000u)

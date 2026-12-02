@@ -239,6 +239,8 @@ static const u64 fg_mpidr[8] = {
 #define PTE_UXN      (1ul << 54)
 #define MAIR_VALUE   0x0000bbff440c0400ul
 
+static void fogona_log_osm_domain(const char *tag, u64 base);
+
 static void el1_main(u64 unused) {
     (void)unused;
     for (u64 i = 0; i < 512; i++) {
@@ -338,6 +340,8 @@ static void el1_main(u64 unused) {
             logx("smp:   midr       ", fg_smp_boot.cpus[i].midr);
             logx("smp:   el         ", fg_smp_boot.cpus[i].el);
         }
+        /* Re-probe BIG OSM read-only after psci_cpu_on (en flips 0 -> 1 once BIG wakes). */
+        fogona_log_osm_domain("big_on", 0x0f523000ul);
     }
 #endif
 
