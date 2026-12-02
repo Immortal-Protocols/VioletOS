@@ -4,7 +4,7 @@ Proposed for VioletOS and Chariot · December 2, 2026
 
 Each shipped Violet phone entitles its owner to one free publishing **workspace**. The owner claims it through the Violet companion on first pairing. It contains one HTTPS function, one SQLite database and one private file store. Every app the owner publishes can use that workspace. For example, a shared scorekeeper and a photo journal can have different routes, records and permissions while using one allowance. An invited scorekeeper player consumes the scorekeeper owner's allowance. Invited app users can participate without claiming a phone entitlement.
 
-Start with **Cloudflare Dynamic Workers, SQLite-backed Durable Objects and R2 Standard**. Chariot owns identity, the app URLs and publishing. Publishing writes a versioned JS bundle to R2. The shared gateway loads it into a publisher-specific isolate when a request arrives. Each owner can run different code and have a private database. A function can be published and callable for an entire idle month for the cost of storing its code. [Worker Loader][loader] · [Dynamic Worker pricing][dynamic-price] · [Durable Object limits][do-limits]
+Start with **Cloudflare Dynamic Workers, SQLite-backed Durable Objects and R2 Standard**. Existing Chariot accounts handle publisher sign-in and recovery. Cloudflare owns workspace state, app-user authorization, app URLs and publishing. Publishing writes a versioned JS bundle to R2. The shared gateway loads it into a publisher-specific isolate when a request arrives. Each owner can run different code and have a private database. A function can be published and callable for an entire idle month for the cost of storing its code. [Worker Loader][loader] · [Dynamic Worker pricing][dynamic-price] · [Durable Object limits][do-limits]
 
 Today the Chariot gateway forwards an app request to a foreground server in an agent's GKE pod. A hibernating agent keeps its disk and the gateway returns 503. Under this proposal an incoming app request starts the function on demand. [Current agent-container hosting][chariot-host]
 
@@ -65,7 +65,7 @@ The [gateway skeleton](../spikes/chariot-backend/gateway.mjs) exercises hostname
 **One phone, two reusable codes, one active companion.** Chariot issues both codes, so it can recognize either one when the owner pairs a Mac.
 
 1. **Pack the phone.** An authorized station calls the fulfillment-only `POST /fulfillment/entitlements` once per shipment item. Chariot generates two independent 128-bit random secrets and stores their keyed hashes against that entitlement. The station writes one code to protected phone storage and prints the other as a QR and typeable text inside the box. Match both to the shipment before sealing it. A packing retry uses the same entitlement. Keep plaintext codes out of logs.
-2. **Link a Mac.** The owner signs in. On approved, encrypted pairing, the phone passes its code to the companion. The owner can enter the paper code instead. The companion submits the code to `POST /companion/link` over HTTPS, discards its copy and saves the returned publishing token in its keychain. First use binds the workspace to the owner's account.
+2. **Link a Mac.** The owner signs in with their existing Chariot account. On approved, encrypted pairing, the phone passes its code to the companion. The owner can enter the paper code instead. The companion submits the code and a signed publisher token to `POST /companion/link` over HTTPS, discards its copy and saves the returned publishing token in its keychain. First use binds the workspace to the owner's account.
 3. **Switch Macs.** With the bound account and either code, replace the active publishing token in one transaction. Check that token at publish, renewal and queued release activation. Bind retries to the original link revision so a delayed retry cannot reclaim access. Apps, data and quota stay with the workspace.
 
 Both codes remain valid after linking. A copied code can be presented like the original, so relinking also requires the bound account. Allow the publisher to revoke and replace an exposed code. The paper code remains usable if a reset erases the phone copy.
@@ -73,28 +73,33 @@ Both codes remain valid after linking. A copied code can be presented like the o
 ## Architecture
 
 ```mermaid
-flowchart LR
-    Ship["Fulfillment receives two Chariot-issued codes"] -->|write phone code| Phone["Violet phone"]
-    Ship -->|pack separate recovery code| Paper["Sealed paper insert"]
-    Phone -->|pass code on approved pairing| Companion["Violet companion"]
-    Paper -.->|enter reusable recovery code| Companion
-    Companion -->|authorize link or relink| Control["Chariot edge control Worker"]
-    Control -->|replace active companion for workspace| Registry["Entitlement and workspace registry DOs"]
-    Control -->|scoped publishing grant| Companion
-    Companion -->|authorize publish| Builder["Violet Agent app builder"]
-    Builder -->|build client| App["Phone app"]
-    Builder -->|submit one app handler| Control
-    Control -. publishes bundle .-> Artifacts["Versioned code in R2"]
-    App -->|HTTPS| WAF["Zone WAF and rate limits"]
-    WAF --> Gateway["Chariot gateway on Cloudflare"]
-    Artifacts -. load on demand .-> Function["Owner's isolated function"]
-    Gateway -->|invoke| Function
-    Function -->|scoped data calls| Gateway
-    Gateway -->|admit and query| DB["Owner's SQLite database"]
-    Gateway -->|stream| Files["Private R2 files"]
+flowchart TB
+    Mac["Violet companion and Agent app builder"]
+    Accounts["Existing Chariot accounts<br/>Publisher sign-in and recovery"]
+    Mac -->|Sign in| Accounts
+    Accounts -->|Signed publisher token| Mac
+    subgraph Edge["Cloudflare app backend"]
+        Control["Publishing API"]
+        Registry["Workspace registry<br/>Ownership, routes and active companion"]
+        Code["Private R2 release code"]
+        Gateway["App gateway<br/>Authorize caller and check quota"]
+        Fn["Publisher's function"]
+        Data["Publisher's SQLite and private R2 files"]
+        Control --> Registry
+        Control --> Code
+        Gateway -->|Resolve app| Registry
+        Gateway -->|Invoke| Fn
+        Code -.->|Load release| Fn
+        Fn -->|Scoped data calls| Gateway
+        Gateway --> Data
+    end
+    Mac -->|Link or publish| Control
+    App["Phone app"] -->|app-id.apps.chariots.sh| Gateway
 ```
 
-1. **Enroll and publish.** An independent Cloudflare control Worker owns sign-in, invite redemption, enrollment and publishing. Registry Durable Objects own entitlement bindings and stable app-to-workspace mappings. Fulfillment calls an authenticated, shipment-scoped issuance endpoint. The companion calls the signed-in link endpoint. Existing Chariot FastAPI and Postgres can be offline throughout provisioning, publishing and serving. The edge identity service issues short-lived, asymmetrically signed app tokens and publishes its verification keys.
+1. **Enroll and publish.** Existing Chariot account management signs in the publisher, handles account recovery and issues a short-lived signed token for the publishing API. The Cloudflare control Worker verifies the issuer, audience, expiry and signature against cached Chariot public keys. Bind entitlements to the stable issuer and subject. Linking requires either fulfillment code. Publishing also requires the active companion grant. The edge registry owns workspace membership and app routes. The edge app-user service handles sign-in and invite redemption and issues separate app-scoped tokens.
+
+   **Pilot outage check.** Take the Chariot account API and its Postgres offline. Fresh publisher sign-in should wait. Redeem an app invite, invoke a previously published app, and read and write a record through the gateway. These operations must succeed using edge state alone.
 
    The companion uploads only the changed app's compiled handler and API contract. Store immutable modules by digest in private R2. A server-side publisher takes the current workspace manifest, changes or removes one app entry, generates the router and validates the combined 1 MB release. Check the companion link and compare the prior manifest revision in the workspace actor before activation. On conflict, rebuild from the latest manifest and reject conflicting edits to the same app. Keep the previous manifest for rollback. Garbage-collect modules only after active, rollback and pending releases release their references. A new Mac can update or unpublish one app without possessing sibling source.
 2. **Invoke.** Apply zone WAF and per-source rate limits on the proxied wildcard before invoking the Worker. Disable alternate public Worker ingress. Resolve the hostname using edge-cached KV mappings from the registry. Never reassign a retired label. Verify the JWT signature, algorithm, issuer, expiry, app audience and scope using edge-cached JWKS with bounded refresh on an unknown key. Fail closed if verification fails. In the same workspace actor call used for admission, check active app membership, subject authorization and revocation epoch against current state. A stale route or revoked token cannot authorize dispatch. Apply the caller and monthly limits below and return the active release digest. The gateway calls `LOADER.get(releaseKey, loadVerifiedBundle)` with a key derived from the workspace ID and digest. A cache miss reads the code from private R2 and verifies its digest. Set the 20 ms CPU and four-subrequest limits and provide only request-scoped methods for the authorized app and principal. Only the gateway can create storage capabilities. For a workspace placed on Workers for Platforms, the gateway invokes its dedicated script with equivalent limits. [Worker Loader][loader] · [Dynamic Worker limits][dynamic-limits] · [Dedicated Worker capabilities][dispatch-props] · [Dedicated Worker limits][custom-limits]
