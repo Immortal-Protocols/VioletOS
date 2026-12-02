@@ -1,0 +1,12 @@
+{"ok": true, "name": "tapgame", "title": "name: tapgame\ncaps:", "path": "<scratch>/aider/game/target/python/tapgame", "bytes": 1990, "seconds": 0.1, "language": "python", "check": "ran to the end of its check taps"}
+test_left_tap_scores_and_switches_side (test_tapgame.TapgameTests.test_left_tap_scores_and_switches_side) ... ok
+test_restart_persists_best (test_tapgame.TapgameTests.test_restart_persists_best) ... ok
+test_right_tap_after_left_scores_and_switches_back (test_tapgame.TapgameTests.test_right_tap_after_left_scores_and_switches_back) ... ok
+test_wrong_tap_resets_current_score (test_tapgame.TapgameTests.test_wrong_tap_resets_current_score) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.002s
+
+OK
+
+PASS fake screen and actual event loop: left/right, wrong tap resets displayed score, best survives relaunch

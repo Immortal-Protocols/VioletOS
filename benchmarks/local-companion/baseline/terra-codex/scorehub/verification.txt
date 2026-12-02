@@ -1,0 +1,10 @@
+{"ok": true, "name": "scorehub", "title": "Scorehub", "path": "/private/tmp/violet-terra-baseline-roaikraw/scorehub/target/python/scorehub", "bytes": 2047, "seconds": 0.1, "language": "python", "check": "ran to the end of its check taps"}
+
+test_mock_install_artifact (test_scorehub.ClientTests.test_mock_install_artifact) ... ok
+test_requests_and_failure_states (test_scorehub.ClientTests.test_requests_and_failure_states) ... ok
+test_score_validation_concurrency_and_restart (test_scorehub.ServerTests.test_score_validation_concurrency_and_restart) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.044s
+
+OK

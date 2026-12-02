@@ -1,0 +1,37 @@
+from pathlib import Path
+import os,json,time,subprocess,socket,urllib.request,signal,resource
+b=Path(__file__).resolve().parent;w=b/'game'
+hub=Path('<home>/.cache/huggingface/hub')
+target=next((hub/'models--thinkingmachines--Inkling-2-Mini/snapshots').iterdir());draft=next((hub/'models--incoai--Inkling-2-Mini-DFlash2/snapshots').iterdir())
+assert (target/'model-00001-of-00001.safetensors').stat().st_size>19e9 and (draft/'model.safetensors').stat().st_size>9e8
+env=dict(HOME=str(b/'home'),PATH='/opt/homebrew/bin:/usr/bin:/bin',USER='rose',LANG='en_US.UTF-8',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',LITELLM_LOCAL_MODEL_COST_MAP='True',PYTHONDONTWRITEBYTECODE='1',VIOLET_FAKE='1',AIDER_ANALYTICS='false',NO_COLOR='1')
+with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+url=f'http://127.0.0.1:{port}'
+server=subprocess.Popen(['<home>/VioletOS/build/rose-env/bin/python','-Bu',str(b/'src/tools/inkling_adapter.py'),str(target),'--engine','native','--binary',str(b/'nano'),'--draft',str(draft),'--knobs',str(b/'src/src/mega/presets/inkling.json'),'--loop-passes','3','--loopcd','off','--context','32768','--max-tokens','8192','--port',str(port),'--record',str(b/'record.jsonl')],cwd=b/'src',env=env,stdout=(b/'server.log').open('w'),stderr=subprocess.STDOUT,start_new_session=True)
+def fetch(path):
+ req=urllib.request.Request(url+path,headers={'Authorization':'Bearer local'})
+ return json.load(urllib.request.urlopen(req,timeout=4))
+client=None
+try:
+ for i in range(400):
+  if server.poll() is not None: raise RuntimeError((b/'server.log').read_text()[-1200:])
+  try:
+   if fetch('/health').get('status')=='listening':break
+  except OSError:pass
+  time.sleep(.25)
+ else:raise TimeoutError('server readiness')
+ print('Native adapter ready',flush=True)
+ args=['<scratch>/aider/aider-env/bin/aider','--model','openai/flint','--openai-api-base',url+'/v1','--openai-api-key','local','--no-git','--no-analytics','--no-check-update','--no-show-model-warnings','--no-auto-lint','--no-suggest-shell-commands','--no-pretty','--yes-always','--edit-format','whole','--auto-test','--test-cmd','./check','--read','pylib/violet.py','--read','python/tally/main.py','--message-file','TASK.txt','python/tapgame/main.py','python/tapgame/app.txt','tests/test_tapgame.py']
+ start=time.monotonic();first=None;env['PYTHONPATH']=str(w/'pylib')
+ client=subprocess.Popen(args,cwd=w,env=env,stdout=(b/'aider.log').open('w'),stderr=subprocess.STDOUT,start_new_session=True)
+ while client.poll() is None:
+  if first is None and (w/'python/tapgame/main.py').stat().st_size:first=round(time.monotonic()-start,2)
+  time.sleep(.15)
+ result=dict(exit=client.returncode,first_source_s=first,total_s=round(time.monotonic()-start,2))
+ (b/'timing.json').write_text(json.dumps(result));print(result,flush=True)
+finally:
+ if client and client.poll() is None: os.killpg(client.pid,signal.SIGTERM);client.wait(timeout=8)
+ server.terminate()
+ try: server.wait(timeout=12)
+ except subprocess.TimeoutExpired:os.killpg(server.pid,signal.SIGKILL);server.wait()
+ print('max_child_rss',resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
