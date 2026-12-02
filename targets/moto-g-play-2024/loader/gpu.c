@@ -1,0 +1,833 @@
+/* Adreno 610 (SM6225 / Khaje, GMU-wrapper) Phase A Stage 1 + Stage 2 bare-metal bring-up.
+ * Runs in the EL1 loader (MMU/caches off) before seL4 entry:
+ *   1. GCC + GPUCC clocks, Zonda PLL0 (320 MHz SVS_LOW), CX/GX GDSCs, CBCRs
+ *   2. a610_zap.{mdt,b02} TZ PAS 13 authentication (carveout 0x55615000, 8 KiB)
+ *   3. qcom_scm_kgsl_set_smmu_aperture(0) + kgsl-smmu@59a0000 CB0 Stage-1 1:1 tables
+ *   4. A610 HW init + a630_sqe.fw (4-byte header stripped) + Stage 1 0xCAFE0610 fence proof
+ *   5. Stage 2 A2D 720x1600 BGRA8888 solid fill + copy blit + CPU-vs-GPU benchmark
+ *   6. Publish struct FgGpuHandoff at 0xf103f000 and leave GPU powered, non-secure, and idle.
+ *
+ * Every polling loop is strictly time-bounded so a GPU failure never blocks VioletOS boot.
+ */
+#include <stdint.h>
+#include "../gpu_handoff.h"
+
+extern const uint8_t gpu_sqe_blob[], gpu_sqe_blob_end[];
+extern const uint8_t gpu_zap_mdt_blob[], gpu_zap_mdt_blob_end[];
+extern const uint8_t gpu_zap_b02_blob[], gpu_zap_b02_blob_end[];
+
+enum {
+    /* Collision-free GPU DRAM layout in 0xf1000000..0xf1ffffff (16 MiB). */
+    GPU_PT_L1_PA       = 0xf1000000u,
+    GPU_PT_L2_FB_PA    = 0xf1001000u, /* L1[1] -> 0x40000000..0x7fffffff (covers FB 0x5c000000) */
+    GPU_PT_L2_GPU_PA   = 0xf1002000u, /* L1[3] -> 0xc0000000..0xffffffff (covers 0xf1000000..0xf1ffffff) */
+    GPU_SQE_PA         = 0xf1010000u, /* 64 KiB: a630_sqe.fw (header-stripped 32,500 B) */
+    GPU_RB_PA          = 0xf1020000u, /* 32 KiB: RB0 (8192 dwords) */
+    GPU_RB_DWORDS      = 8192u,
+    GPU_MEM_PA         = 0xf1028000u, /* Shadow/fence scratch page */
+    GPU_RPTR_PA        = 0xf1028000u, /* CP_WHERE_AM_I / CP_RB_RPTR_ADDR */
+    GPU_FENCE_PA       = 0xf1028004u, /* Stage 1 CP_MEM_WRITE magic 0xCAFE0610 */
+    GPU_TS1_PA         = 0xf1028008u, /* Stage 1 CACHE_FLUSH_TS seqno 1 */
+    GPU_CCU_TS2_PA     = 0xf1028010u, /* Stage 2A PC_CCU_FLUSH_COLOR_TS seqno 2 */
+    GPU_TS2_PA         = 0xf1028014u, /* Stage 2A CACHE_FLUSH_TS seqno 2 */
+    GPU_CCU_TS3_PA     = 0xf1028018u, /* Stage 2B PC_CCU_FLUSH_COLOR_TS seqno 3 */
+    GPU_TS3_PA         = 0xf102801cu, /* Stage 2B CACHE_FLUSH_TS seqno 3 */
+    GPU_SURF_A_PA      = 0xf1200000u, /* 6 MiB: 720x1600x4 BGRA8888 target A */
+    GPU_SURF_B_PA      = 0xf1800000u, /* 6 MiB: 720x1600x4 BGRA8888 target B */
+
+    /* ZAP shader PAS carveout & metadata scratch (clear of modem 0xc5a00000 / ADSP 0xc5a04000). */
+    GPU_ZAP_PAS_ID     = 13u,
+    GPU_ZAP_META_PA    = 0xc5a08000u,
+    GPU_ZAP_MEM_PA     = 0x55615000u,
+    GPU_ZAP_MEM_SIZE   = 0x2000u,
+
+    /* Qualcomm SiP SCM calls (SMCCC 64-bit). */
+    SCM_PAS_INIT_IMAGE     = 0x42000201u,
+    SCM_PAS_MEM_SETUP      = 0x42000202u,
+    SCM_PAS_AUTH_AND_RESET = 0x42000205u,
+    SCM_SET_SMMU_APERTURE  = 0x42000c1bu,
+
+    /* Surface dimensions (matches Fogona 720x1600 BGRA8888 scanout). */
+    GPU_W              = 720u,
+    GPU_H              = 1600u,
+    GPU_PIXELS         = GPU_W * GPU_H,
+};
+
+static inline uint32_t r32(uint64_t a) {
+    uint32_t v = *(volatile uint32_t *)(uintptr_t)a;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return v;
+}
+
+static inline void w32(uint64_t a, uint32_t v) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    *(volatile uint32_t *)(uintptr_t)a = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static inline void w64(uint64_t a, uint64_t v) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    *(volatile uint64_t *)(uintptr_t)a = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static inline uint64_t r64(uint64_t a) {
+    uint64_t v = *(volatile uint64_t *)(uintptr_t)a;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return v;
+}
+
+static inline void rmw32(uint64_t a, uint32_t mask, uint32_t val) {
+    w32(a, (r32(a) & ~mask) | (val & mask));
+}
+
+static inline uint32_t gpu_r32(uint32_t word_off) {
+    return r32((uint64_t)FG_GPU_MMIO_PA + fg_gpu_reg_byte(word_off));
+}
+
+static inline void gpu_w32(uint32_t word_off, uint32_t v) {
+    w32((uint64_t)FG_GPU_MMIO_PA + fg_gpu_reg_byte(word_off), v);
+}
+
+static inline void gpu_w64(uint32_t word_off, uint64_t v) {
+    gpu_w32(word_off, (uint32_t)v);
+    gpu_w32(word_off + 1u, (uint32_t)(v >> 32));
+}
+
+static inline uint64_t gpu_cntfrq(void) {
+    uint64_t f = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f >= 1000000ull ? f : 19200000ull;
+}
+
+/* Cortex-A73 Erratum 858921 dual-read guard on cntvct_el0. */
+static inline uint64_t gpu_ticks(void) {
+    uint64_t a, b;
+    __asm__ volatile("isb; mrs %0, cntvct_el0; mrs %1, cntvct_el0" : "=r"(a), "=r"(b));
+    return (((a ^ b) >> 32) & 1ull) ? a : b;
+}
+
+static void gpu_delay_us(uint32_t us) {
+    uint64_t wait = (gpu_cntfrq() * (uint64_t)us) / 1000000ull;
+    if (!wait) wait = 1;
+    uint64_t start = gpu_ticks();
+    while (gpu_ticks() - start < wait) {}
+}
+
+static int gpu_poll32(uint64_t addr, uint32_t mask, uint32_t want, uint32_t timeout_us) {
+    uint64_t wait = (gpu_cntfrq() * (uint64_t)timeout_us) / 1000000ull;
+    if (!wait) wait = 1;
+    uint64_t start = gpu_ticks();
+    for (;;) {
+        if ((r32(addr) & mask) == want) return 1;
+        if (gpu_ticks() - start >= wait) return 0;
+    }
+}
+
+static uint64_t gpu_scm(uint32_t id, uint32_t args, uint64_t a, uint64_t b,
+                        uint64_t c, uint64_t d, uint64_t *result) {
+    register uint64_t x0 __asm__("x0") = id;
+    register uint64_t x1 __asm__("x1") = args;
+    register uint64_t x2 __asm__("x2") = a;
+    register uint64_t x3 __asm__("x3") = b;
+    register uint64_t x4 __asm__("x4") = c;
+    register uint64_t x5 __asm__("x5") = d;
+    register uint64_t x6 __asm__("x6") = 0;
+    register uint64_t x7 __asm__("x7") = 0;
+    for (unsigned i = 0; i < 64u; ++i) {
+        x1 = args;
+        x2 = a;
+        x3 = b;
+        x4 = c;
+        x5 = d;
+        x7 = 0;
+        __asm__ volatile("dsb sy; smc #0"
+                         : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+                           "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+                         : : "memory", "cc");
+        if (x0 != 1ull) break;
+    }
+    if (result) *result = x1;
+    return x0;
+}
+
+static void mem_copy_bytes(uint64_t dst_pa, const uint8_t *src, uint64_t len) {
+    volatile uint8_t *d = (volatile uint8_t *)(uintptr_t)dst_pa;
+    for (uint64_t i = 0; i < len; ++i) d[i] = src[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void mem_zero_words(uint64_t dst_pa, uint64_t bytes) {
+    volatile uint64_t *d = (volatile uint64_t *)(uintptr_t)dst_pa;
+    for (uint64_t i = 0; i < bytes / 8u; ++i) d[i] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int enable_cbcr(uint64_t cbcr, uint32_t timeout_us) {
+    rmw32(cbcr, 1u, 1u);
+    return gpu_poll32(cbcr, 1u << 31, 0u, timeout_us);
+}
+
+static int enable_gdsc(uint64_t gdscr, uint32_t timeout_us) {
+    rmw32(gdscr, 1u, 0u); /* SW_COLLAPSE = 0 */
+    return gpu_poll32(gdscr, 1u << 31, 1u << 31, timeout_us);
+}
+
+static int config_rcg(uint64_t cmd_rcgr, uint32_t cfg_val, uint32_t timeout_us) {
+    w32(cmd_rcgr + 4u, cfg_val);
+    rmw32(cmd_rcgr, 1u, 1u); /* UPDATE = 1 */
+    return gpu_poll32(cmd_rcgr, 1u, 0u, timeout_us);
+}
+
+static int enable_gpucc_pll0_320mhz(void) {
+    const uint64_t pll = FG_GPU_GPUCC_PA;
+    uint32_t cfa = (r32(pll + 0x1cu) >> 16) & 1u;
+    uint32_t lock_bit = cfa ? (1u << 29) : (1u << 31);
+    if ((r32(pll + 0x00u) & lock_bit) == 0u) {
+        w32(pll + 0x04u, 0x21u);        /* L_VAL = 33 */
+        w32(pll + 0x08u, 0x5555u);      /* ALPHA_VAL -> 19.2 * 33.333 = 640 MHz */
+        w32(pll + 0x10u, 0x08200800u);  /* CONFIG_CTL */
+        w32(pll + 0x14u, 0x05022001u);  /* CONFIG_CTL_U */
+        w32(pll + 0x18u, 0x00000010u);  /* TEST_CTL */
+        w32(pll + 0x0cu, 0x01000100u);  /* USER_CTL: POST_DIV=/2 (320 MHz), OUT_MAIN_EN=0 during lock */
+        rmw32(pll + 0x00u, 1u << 1, 0u);
+        rmw32(pll + 0x00u, 1u << 0, 0u);
+        w32(pll + 0x28u, 0u);           /* OPMODE = STANDBY */
+        rmw32(pll + 0x00u, 1u << 2, 1u << 2);
+        rmw32(pll + 0x00u, 1u << 1, 1u << 1);
+        gpu_delay_us(1);
+        w32(pll + 0x28u, 1u);           /* OPMODE = RUN */
+        if (!gpu_poll32(pll + 0x00u, lock_bit, lock_bit, 5000u)) return 0;
+    }
+    /* Keep POST_DIV bits intact, enable OUT_MAIN_EN (BIT(0)) and PLL OUTCTRL (BIT(0)). */
+    rmw32(pll + 0x0cu, 1u, 1u);
+    rmw32(pll + 0x00u, 1u, 1u);
+    return 1;
+}
+
+static int gpu_power_and_clocks(void (*logx)(const char *, uint64_t), uint32_t *err_out, uint32_t *det_out) {
+    /* Step A: GCC GPU interface/memory/GPLL0 clocks (0x01400000). */
+    rmw32(0x01479004ul, (1u << 15) | (1u << 16), (1u << 15) | (1u << 16));
+    rmw32(0x0147900cul, 1u << 4, 1u << 4);
+    (void)gpu_poll32(0x01436040ul, 1u << 31, 0u, 2000u);
+
+    if (!enable_cbcr(0x01471154ul, 5000u)) { *err_out = 0x0101u; *det_out = r32(0x01471154ul); return 0; }
+    if (!enable_cbcr(0x0143600cul, 5000u)) { *err_out = 0x0102u; *det_out = r32(0x0143600cul); return 0; }
+    rmw32(0x01436018ul, 1u, 1u); /* gcc_gpu_snoc_dvm_gfx_clk (halt_reg=0) */
+    gpu_delay_us(2);
+
+    /* Step B: GPUCC probe init + Zonda PLL0 (320 MHz SVS_LOW) + CX/GX GDSCs + RCGs + CBCRs. */
+    rmw32(FG_GPU_GPUCC_PA + 0x1060ul, 0x1u, 0x1u);     /* CXO AON keep-alive */
+    rmw32(FG_GPU_GPUCC_PA + 0x1098ul, 0xff0u, 0xff0u); /* GMU CBCR hysteresis */
+
+    if (!enable_gpucc_pll0_320mhz()) {
+        *err_out = 0x0201u;
+        *det_out = r32(FG_GPU_GPUCC_PA + 0x00u);
+        return 0;
+    }
+    if (!enable_gdsc(FG_GPU_GPUCC_PA + 0x106cul, 10000u)) {
+        *err_out = 0x0202u;
+        *det_out = r32(FG_GPU_GPUCC_PA + 0x106cul);
+        return 0;
+    }
+    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x1004ul, 5000u)) { *err_out = 0x0203u; *det_out = r32(FG_GPU_GPUCC_PA + 0x1004ul); return 0; }
+    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x1078ul, 5000u)) { *err_out = 0x0204u; *det_out = r32(FG_GPU_GPUCC_PA + 0x1078ul); return 0; }
+    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x109cul, 5000u)) { *err_out = 0x0205u; *det_out = r32(FG_GPU_GPUCC_PA + 0x109cul); return 0; }
+
+    /* RCGs: GMU 200 MHz (GPLL0/3 = 0x505), GFX3D 320 MHz (PLL0/1 = 0x101). */
+    if (!config_rcg(FG_GPU_GPUCC_PA + 0x1120ul, 0x505u, 5000u)) { *err_out = 0x0206u; *det_out = r32(FG_GPU_GPUCC_PA + 0x1120ul); return 0; }
+    if (!config_rcg(FG_GPU_GPUCC_PA + 0x101cul, 0x101u, 5000u)) { *err_out = 0x0207u; *det_out = r32(FG_GPU_GPUCC_PA + 0x101cul); return 0; }
+
+    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x1098ul, 5000u)) { *err_out = 0x0208u; *det_out = r32(FG_GPU_GPUCC_PA + 0x1098ul); return 0; }
+    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x10a4ul, 5000u)) { *err_out = 0x0209u; *det_out = r32(FG_GPU_GPUCC_PA + 0x10a4ul); return 0; }
+    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x5000ul, 5000u)) { *err_out = 0x020au; *det_out = r32(FG_GPU_GPUCC_PA + 0x5000ul); return 0; }
+
+    if (!enable_gdsc(FG_GPU_GPUCC_PA + 0x100cul, 10000u)) {
+        *err_out = 0x020bu;
+        *det_out = r32(FG_GPU_GPUCC_PA + 0x100cul);
+        return 0;
+    }
+    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x1054ul, 5000u)) { *err_out = 0x020cu; *det_out = r32(FG_GPU_GPUCC_PA + 0x1054ul); return 0; }
+
+    logx("gpu: pll0_mode    ", r32(FG_GPU_GPUCC_PA + 0x00u));
+    logx("gpu: cx/gx gdsc   ", ((uint64_t)r32(FG_GPU_GPUCC_PA + 0x106cul) << 32) | r32(FG_GPU_GPUCC_PA + 0x100cul));
+    return 1;
+}
+
+static int gpu_zap_auth_and_aperture(void (*logx)(const char *, uint64_t), uint32_t *err_out, uint32_t *det_out) {
+    uint64_t mdt_len = (uint64_t)(gpu_zap_mdt_blob_end - gpu_zap_mdt_blob);
+    uint64_t b02_len = (uint64_t)(gpu_zap_b02_blob_end - gpu_zap_b02_blob);
+    if (mdt_len == 0 || mdt_len > 0x4000u || b02_len == 0 || b02_len > GPU_ZAP_MEM_SIZE) {
+        *err_out = 0x0301u;
+        *det_out = (uint32_t)((mdt_len << 16) | b02_len);
+        return 0;
+    }
+    mem_copy_bytes(GPU_ZAP_META_PA, gpu_zap_mdt_blob, mdt_len);
+
+    uint64_t res = 0;
+    uint64_t rc = gpu_scm(SCM_PAS_INIT_IMAGE, 0x82u, GPU_ZAP_PAS_ID, GPU_ZAP_META_PA, 0, 0, &res);
+    if (rc || res) { *err_out = 0x0302u; *det_out = (uint32_t)(rc ? rc : res); return 0; }
+
+    rc = gpu_scm(SCM_PAS_MEM_SETUP, 0x3u, GPU_ZAP_PAS_ID, GPU_ZAP_MEM_PA, GPU_ZAP_MEM_SIZE, 0, &res);
+    if (rc || res) { *err_out = 0x0303u; *det_out = (uint32_t)(rc ? rc : res); return 0; }
+
+    mem_zero_words(GPU_ZAP_MEM_PA, GPU_ZAP_MEM_SIZE);
+    mem_copy_bytes(GPU_ZAP_MEM_PA, gpu_zap_b02_blob, b02_len);
+
+    rc = gpu_scm(SCM_PAS_AUTH_AND_RESET, 0x1u, GPU_ZAP_PAS_ID, 0, 0, 0, &res);
+    if (rc || res) { *err_out = 0x0304u; *det_out = (uint32_t)(rc ? rc : res); return 0; }
+    logx("gpu: zap_pas_ok   ", GPU_ZAP_PAS_ID);
+
+    /* Open CP -> kgsl-smmu CB0 aperture (4 scalar args in x2..x5). */
+    rc = gpu_scm(SCM_SET_SMMU_APERTURE, 0x4u, 0xffff0000ul, 0xfffffffful, 0xfffffffful, 0xfffffffful, &res);
+    if (rc || res) { *err_out = 0x0305u; *det_out = (uint32_t)(rc ? rc : res); return 0; }
+    logx("gpu: smmu_aper_ok ", 0);
+    return 1;
+}
+
+static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err_out, uint32_t *det_out) {
+    const uint64_t smmu = FG_GPU_SMMU_PA;
+    const uint64_t cb0  = FG_GPU_SMMU_CB0_PA;
+
+    /* Diagnostic snapshot of kgsl-smmu@59a0000 GR0/GR1/CB0 before programming. */
+    uint32_t cr0   = r32(smmu + 0x0000u);
+    uint32_t idr0  = r32(smmu + 0x0020u);
+    uint32_t smr0  = r32(smmu + 0x0800u);
+    uint32_t s2cr0 = r32(smmu + 0x0c00u);
+    logx("gpu: smmu_cr0/idr ", ((uint64_t)cr0 << 32) | idr0);
+    logx("gpu: smmu_smr/s2  ", ((uint64_t)smr0 << 32) | s2cr0);
+    logx("gpu: smmu_cb0_pre ", ((uint64_t)r32(cb0 + 0x58u) << 32) | r32(cb0 + 0x00u));
+
+    /* Build 3-level AArch64 Stage-1 1:1 tables at 0xf1000000..0xf1002fff:
+     *   T0SZ=32 (32-bit IOVA, 4 x 1 GiB L1 entries, 2 MiB L2 blocks, AttrIdx 0 = 0x44 NC).
+     *   L1[1] -> L2_FB  : 0x5c000000..0x5c5fffff (3 x 2 MiB = 6 MiB, covers 720x1600x4 FB)
+     *   L1[3] -> L2_GPU : 0xf1000000..0xf1ffffff (8 x 2 MiB = 16 MiB GPU DRAM window)
+     */
+    mem_zero_words(GPU_PT_L1_PA, 3u * 4096u);
+    volatile uint64_t *l1     = (volatile uint64_t *)(uintptr_t)GPU_PT_L1_PA;
+    volatile uint64_t *l2_fb  = (volatile uint64_t *)(uintptr_t)GPU_PT_L2_FB_PA;
+    volatile uint64_t *l2_gpu = (volatile uint64_t *)(uintptr_t)GPU_PT_L2_GPU_PA;
+
+    l1[1] = (uint64_t)GPU_PT_L2_FB_PA  | 3ull;
+    l1[3] = (uint64_t)GPU_PT_L2_GPU_PA | 3ull;
+
+    /* 2 MiB block descriptor: bits[1:0]=01 (block), AttrIdx=0 (NC), AP=01 (RW), SH=3 (IS), AF=1. */
+    const uint64_t blk_attr = 0x741ull;
+    const uint32_t fb_l2_idx = (0x5c000000u >> 21) & 511u; /* 0x0e0 */
+    for (uint32_t b = 0; b < 3u; ++b) {
+        uint64_t pa = 0x5c000000ull + ((uint64_t)b << 21);
+        l2_fb[fb_l2_idx + b] = pa | (3ull << 53) | blk_attr;
+    }
+    const uint32_t gpu_l2_idx = (0xf1000000u >> 21) & 511u; /* 0x188 */
+    for (uint32_t b = 0; b < 8u; ++b) {
+        uint64_t pa = 0xf1000000ull + ((uint64_t)b << 21);
+        l2_gpu[gpu_l2_idx + b] = pa | blk_attr;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    /* Program GR1 CBA2R0 (VA64=1) and CBAR0 (S1) before touching CB0, matching speaker_dma.rs. */
+    w32(smmu + 0x1800u, 1u);
+    w32(smmu + 0x1000u, 0x0001f300u);
+
+    /* Program CB0 (0x059a8000): match proven QSMMUv500 CB setup from speaker_dma.rs. */
+    uint32_t stale_fsr = r32(cb0 + 0x58u);
+    if (stale_fsr) w32(cb0 + 0x58u, stale_fsr);
+    w32(cb0 + 0x00u, 0u);          /* SCTLR = 0 during programming */
+    w32(cb0 + 0x10u, 0x00038010u); /* TCR2: SEP=7, AS=1 (16-bit ASID) */
+    w32(cb0 + 0x30u, 0x00803020u); /* TCR: EPD1=1, SH0=IS, TG0=4K, T0SZ=32 */
+    uint64_t ttbr0 = (0x0100ull << 48) | (uint64_t)GPU_PT_L1_PA;
+    w64(cb0 + 0x20u, ttbr0);
+    w64(cb0 + 0x28u, 0ull);
+    w32(cb0 + 0x38u, 0x00000044u); /* MAIR0: AttrIdx 0 = Normal Non-Cacheable */
+    w32(cb0 + 0x3cu, 0u);
+    w32(cb0 + 0x00u, 0x00001027u); /* SCTLR: M=1, TRE=1, AFE=1, CFRE=1 */
+
+    /* Route gfx3d_user (SID 0x00, mask 0x01 -> SIDs 0x00 & 0x01) to CB0. */
+    unsigned slot = 0u;
+    for (unsigned s = 0; s < 4u; ++s) {
+        uint32_t e = r32(smmu + 0x0800u + 4u * s);
+        if ((e >> 31) == 0u || (e & 0x7fffu) == 0u) {
+            slot = s;
+            break;
+        }
+    }
+    w32(smmu + 0x0c00u + 4u * slot, 0u);           /* S2CR: TYPE=Translation, CBNDX=0 */
+    w32(smmu + 0x0800u + 4u * slot, 0x80010000u);  /* SMR: VALID=1, MASK=0x01, ID=0x00 */
+    if (cr0 & 1u) {
+        /* Clear CLIENTPD if SMMU was left in bypass. */
+        w32(smmu + 0x0000u, (cr0 & ~1u) | (1u << 10));
+    }
+
+    /* Invalidate CB0 TLB for ASID 0x100. */
+    w32(cb0 + 0x610u, 0x100u);
+    w32(cb0 + 0x7f0u, 0u);
+    (void)gpu_poll32(cb0 + 0x7f4u, 1u, 0u, 2000u);
+
+    uint32_t sctlr = r32(cb0 + 0x00u);
+    uint64_t got_ttbr = r64(cb0 + 0x20u);
+    logx("gpu: smmu_cb0_on  ", ((uint64_t)sctlr << 32) | (uint32_t)got_ttbr);
+    logx("gpu: smmu_route   ", ((uint64_t)r32(smmu + 0x0800u + 4u * slot) << 32) | r32(smmu + 0x0000u));
+    if ((sctlr & 1u) == 0u || got_ttbr != ttbr0) {
+        *err_out = 0x0401u;
+        *det_out = sctlr;
+        return 0;
+    }
+    return 1;
+}
+
+/* Ringbuffer emitter (RB0 @ GPU_RB_PA, 8192 dwords). */
+struct GpuRing {
+    volatile uint32_t *buf;
+    uint32_t wptr;
+};
+
+static inline void rb_emit(struct GpuRing *rb, uint32_t w) {
+    rb->buf[rb->wptr] = w;
+    rb->wptr = (rb->wptr + 1u) & (GPU_RB_DWORDS - 1u);
+}
+
+static inline void rb_kick(struct GpuRing *rb) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    gpu_w32(A6XX_CP_RB_WPTR, rb->wptr);
+}
+
+static int rb_wait_idle(struct GpuRing *rb, uint32_t timeout_us) {
+    uint64_t wait = (gpu_cntfrq() * (uint64_t)timeout_us) / 1000000ull;
+    if (!wait) wait = 1;
+    uint64_t start = gpu_ticks();
+    for (;;) {
+        uint32_t rptr = gpu_r32(A6XX_CP_RB_RPTR);
+        uint32_t st   = gpu_r32(A6XX_RBBM_STATUS);
+        if (rptr == rb->wptr && (st & ~1u) == 0u) return 1;
+        if (gpu_ticks() - start >= wait) return 0;
+    }
+}
+
+static int rb_wait_mem32(uint64_t addr, uint32_t want, uint32_t timeout_us) {
+    uint64_t wait = (gpu_cntfrq() * (uint64_t)timeout_us) / 1000000ull;
+    if (!wait) wait = 1;
+    uint64_t start = gpu_ticks();
+    for (;;) {
+        if (r32(addr) == want) return 1;
+        if (gpu_ticks() - start >= wait) return 0;
+    }
+}
+
+static void log_smmu_fault_if_any(void (*logx)(const char *, uint64_t)) {
+    uint32_t fsr = r32(FG_GPU_SMMU_CB0_PA + 0x58u);
+    if (fsr) {
+        logx("gpu: SMMU_FSR     ", fsr);
+        logx("gpu: SMMU_FAR     ", r64(FG_GPU_SMMU_CB0_PA + 0x60u));
+        logx("gpu: SMMU_FSYNR0  ", r32(FG_GPU_SMMU_CB0_PA + 0x68u));
+    }
+}
+
+static int verify_surface_color(uint64_t surf_pa, uint32_t want, uint32_t *bad_val) {
+    static const uint32_t sample_idx[] = {
+        0u,
+        GPU_W - 1u,
+        (GPU_H / 2u) * GPU_W + (GPU_W / 2u),
+        (GPU_H - 1u) * GPU_W,
+        GPU_PIXELS - 1u,
+    };
+    volatile uint32_t *px = (volatile uint32_t *)(uintptr_t)surf_pa;
+    for (unsigned i = 0; i < sizeof(sample_idx) / sizeof(sample_idx[0]); ++i) {
+        uint32_t v = px[sample_idx[i]];
+        if (v != want) {
+            if (bad_val) *bad_val = v;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void poison_surface_samples(uint64_t surf_pa) {
+    static const uint32_t sample_idx[] = {
+        0u,
+        GPU_W - 1u,
+        (GPU_H / 2u) * GPU_W + (GPU_W / 2u),
+        (GPU_H - 1u) * GPU_W,
+        GPU_PIXELS - 1u,
+    };
+    volatile uint32_t *px = (volatile uint32_t *)(uintptr_t)surf_pa;
+    for (unsigned i = 0; i < sizeof(sample_idx) / sizeof(sample_idx[0]); ++i)
+        px[sample_idx[i]] = 0xdeadbeefu;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
+    volatile struct FgGpuHandoff *ho = (volatile struct FgGpuHandoff *)(uintptr_t)FG_GPU_HANDOFF_PA;
+    mem_zero_words(FG_GPU_HANDOFF_PA, 4096u);
+
+    uint32_t err = 0, detail = 0;
+    uint64_t sqe_len = (uint64_t)(gpu_sqe_blob_end - gpu_sqe_blob);
+    if (sqe_len <= 8u || sqe_len > 65536u) {
+        err = 0x0001u;
+        detail = (uint32_t)sqe_len;
+        goto fail;
+    }
+    /* First 4 bytes are header (0); dword 1 carries SQE firmware version (0x016ee206). */
+    uint32_t sqe_ver = (uint32_t)gpu_sqe_blob[4]
+                     | ((uint32_t)gpu_sqe_blob[5] << 8)
+                     | ((uint32_t)gpu_sqe_blob[6] << 16)
+                     | ((uint32_t)gpu_sqe_blob[7] << 24);
+    ho->gpu_sqe_ver = sqe_ver;
+    logx("gpu: sqe_ver      ", sqe_ver);
+
+    /* 1. GCC + GPUCC clocks, Zonda PLL0 (320 MHz), CX/GX GDSCs, CBCRs. */
+    if (!gpu_power_and_clocks(logx, &err, &detail)) goto fail;
+
+    /* 2. a610_zap PAS 13 authentication + CP->SMMU CB0 aperture SMC. */
+    if (!gpu_zap_auth_and_aperture(logx, &err, &detail)) goto fail;
+
+    /* 3. Program kgsl-smmu@59a0000 CB0 Stage-1 1:1 page tables. */
+    if (!gpu_smmu_cb0_init(logx, &err, &detail)) goto fail;
+
+    /* 4. Live silicon MMIO proof: GMU always-on counter ticking + CP_SCRATCH(0) readback. */
+    uint32_t aon1 = gpu_r32(A6XX_GMU_ALWAYS_ON_COUNTER_L);
+    gpu_delay_us(15);
+    uint32_t aon2 = gpu_r32(A6XX_GMU_ALWAYS_ON_COUNTER_L);
+    gpu_w32(A6XX_CP_SCRATCH_0, FG_GPU_CHIP_ID);
+    uint32_t scratch = gpu_r32(A6XX_CP_SCRATCH_0);
+    logx("gpu: aon_delta    ", (uint32_t)(aon2 - aon1));
+    logx("gpu: scratch_id   ", scratch);
+    if (aon2 == aon1 || scratch != FG_GPU_CHIP_ID) {
+        err = 0x0501u;
+        detail = scratch;
+        goto fail;
+    }
+    ho->gpu_chip_id = FG_GPU_CHIP_ID;
+
+    /* 5. Adreno 610 HW init (matches Linux drm/msm a6xx_hw_init GMU-wrapper path). */
+    gpu_w32(A6XX_RBBM_SW_RESET_CMD, 1u);
+    (void)gpu_r32(A6XX_RBBM_SW_RESET_CMD);
+    gpu_delay_us(100);
+    gpu_w32(A6XX_RBBM_SW_RESET_CMD, 0u);
+    (void)gpu_r32(A6XX_RBBM_SW_RESET_CMD);
+    gpu_delay_us(2);
+
+    gpu_w32(A6XX_GBIF_HALT, 0u);
+    (void)gpu_r32(A6XX_GBIF_HALT);
+    gpu_w32(A6XX_RBBM_GBIF_HALT, 0u);
+    (void)gpu_r32(A6XX_RBBM_GBIF_HALT);
+
+    /* Disable secure TSB. */
+    gpu_w32(A6XX_RBBM_SECVID_TSB_CNTL, 0u);
+    gpu_w64(A6XX_RBBM_SECVID_TSB_TRUSTED_BASE, 0ull);
+    gpu_w32(A6XX_RBBM_SECVID_TSB_TRUSTED_SIZE, 0u);
+
+    /* 64-bit addressing mode across all 12 GPU blocks. */
+    static const uint32_t addr_mode_regs[] = {
+        A6XX_CP_ADDR_MODE_CNTL, A6XX_VSC_ADDR_MODE_CNTL, A6XX_GRAS_ADDR_MODE_CNTL,
+        A6XX_RB_ADDR_MODE_CNTL, A6XX_PC_ADDR_MODE_CNTL,  A6XX_HLSQ_ADDR_MODE_CNTL,
+        A6XX_VFD_ADDR_MODE_CNTL, A6XX_VPC_ADDR_MODE_CNTL, A6XX_UCHE_ADDR_MODE_CNTL,
+        A6XX_SP_ADDR_MODE_CNTL, A6XX_TPL1_ADDR_MODE_CNTL, A6XX_RBBM_SECVID_TSB_ADDR_MODE,
+    };
+    for (unsigned i = 0; i < sizeof(addr_mode_regs) / sizeof(addr_mode_regs[0]); ++i)
+        gpu_w32(addr_mode_regs[i], 0x1u);
+
+    /* Keep all GPU clocks active during bring-up. */
+    gpu_w32(A6XX_RBBM_CLOCK_CNTL, 0x0u);
+
+    /* GBIF QSB + client QoS. */
+    gpu_w32(A6XX_GBIF_QSB_SIDE0, 0x00071620u);
+    gpu_w32(A6XX_GBIF_QSB_SIDE1, 0x00071620u);
+    gpu_w32(A6XX_GBIF_QSB_SIDE2, 0x00071620u);
+    gpu_w32(A6XX_GBIF_QSB_SIDE3, 0x00071620u);
+    gpu_w32(A6XX_RBBM_GBIF_CLIENT_QOS_CNTL, 0x3u);
+
+    /* UCHE + 132 KiB GMEM range. */
+    gpu_w64(A6XX_UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
+    gpu_w64(A6XX_UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
+    gpu_w64(A6XX_UCHE_TRAP_BASE,       0x0001fffffffff000ull);
+    gpu_w64(A6XX_UCHE_GMEM_RANGE_MIN,  0x0000000000100000ull);
+    gpu_w64(A6XX_UCHE_GMEM_RANGE_MAX,  0x0000000000120fffull);
+    gpu_w32(A6XX_UCHE_FILTER_CNTL,     0x00000804u);
+    gpu_w32(A6XX_UCHE_CACHE_WAYS,      0x00000004u);
+    gpu_w32(A6XX_UCHE_CLIENT_PF,       0x00000081u);
+
+    /* A610 CP/PC tuning. */
+    gpu_w32(A6XX_CP_ROQ_THRESHOLDS_2,  0x00800060u);
+    gpu_w32(A6XX_CP_ROQ_THRESHOLDS_1,  0x40201b16u);
+    gpu_w32(A6XX_CP_MEM_POOL_SIZE,     48u);
+    gpu_w32(A6XX_CP_MEM_POOL_DBG_ADDR, 47u);
+    gpu_w32(A6XX_PC_DBG_ECO_CNTL,      0x00080000u);
+    gpu_w32(A6XX_CP_AHB_CNTL,          0x1u);
+
+    /* UBWC 1.0 + HBB 14. */
+    gpu_w32(A6XX_RB_NC_MODE_CNTL,      0x0000000bu);
+    gpu_w32(A6XX_TPL1_NC_MODE_CNTL,    0x0000000bu);
+    gpu_w32(A6XX_SP_NC_MODE_CNTL,      0x0000000bu);
+
+    /* Perf counters + hang detector + masked IRQs (polling in loader). */
+    gpu_w32(A6XX_RBBM_PERFCTR_CNTL,          0x1u);
+    gpu_w32(A6XX_RBBM_PERFCTR_GPU_BUSY_MASK, 0xffffffffu);
+    gpu_w32(A6XX_CP_PERFCTR_CP_SEL_0,        0x0u);
+    gpu_w32(A6XX_RBBM_INTERFACE_HANG_INT_CTL, 0x4003ffffu);
+    gpu_w32(A6XX_RBBM_INT_0_MASK,            0x0u);
+
+    /* 6. Stage SQE microcode (strip 4-byte file header -> 32,500 B) and initialize RB0. */
+    mem_zero_words(GPU_SQE_PA, 65536u);
+    mem_copy_bytes(GPU_SQE_PA, gpu_sqe_blob + 4, sqe_len - 4u);
+    mem_zero_words(GPU_RB_PA, GPU_RB_DWORDS * 4u + 4096u);
+
+    gpu_w64(A6XX_CP_SQE_INSTR_BASE, (uint64_t)GPU_SQE_PA);
+    gpu_w64(A6XX_CP_RB_BASE,        (uint64_t)GPU_RB_PA);
+    gpu_w32(A6XX_CP_RB_CNTL,        0x0800020cu); /* BUFSZ=12 (32 KiB), BLKSZ=2, NO_UPDATE=1 */
+    gpu_w64(A6XX_CP_RB_RPTR_ADDR,   (uint64_t)GPU_RPTR_PA);
+    gpu_w32(A6XX_CP_RB_RPTR,        0u);
+    gpu_w32(A6XX_CP_RB_WPTR,        0u);
+    gpu_w32(A6XX_CP_SQE_CNTL,       0x1u);        /* Boot SQE! */
+
+    struct GpuRing rb = { (volatile uint32_t *)(uintptr_t)GPU_RB_PA, 0u };
+
+    /* 7. Stage 1 Proof: CP_ME_INIT -> CP_SET_SECURE_MODE(0) -> CP_MEM_WRITE 0xCAFE0610. */
+    rb_emit(&rb, fg_pm4_pkt7(CP_ME_INIT, 8u));
+    rb_emit(&rb, 0x0000002fu);
+    rb_emit(&rb, 0x00000003u);
+    rb_emit(&rb, 0x20000000u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_kick(&rb);
+    if (!rb_wait_idle(&rb, 100000u)) {
+        err = 0x0601u;
+        detail = gpu_r32(A6XX_RBBM_STATUS);
+        log_smmu_fault_if_any(logx);
+        goto fail;
+    }
+
+    rb_emit(&rb, fg_pm4_pkt7(CP_SET_SECURE_MODE, 1u));
+    rb_emit(&rb, 0u);
+    rb_kick(&rb);
+    if (!rb_wait_idle(&rb, 100000u)) {
+        err = 0x0602u;
+        detail = gpu_r32(A6XX_RBBM_STATUS);
+        log_smmu_fault_if_any(logx);
+        goto fail;
+    }
+
+    rb_emit(&rb, fg_pm4_pkt7(CP_MEM_WRITE, 3u));
+    rb_emit(&rb, GPU_FENCE_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, FG_GPU_FENCE_MAGIC);
+    rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_MEM_WRITES, 0u));
+    rb_emit(&rb, fg_pm4_pkt7(CP_WHERE_AM_I, 2u));
+    rb_emit(&rb, GPU_RPTR_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x00000004u); /* CACHE_FLUSH_TS */
+    rb_emit(&rb, GPU_TS1_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 1u);
+    rb_kick(&rb);
+
+    if (!rb_wait_mem32(GPU_TS1_PA, 1u, 100000u) || !rb_wait_idle(&rb, 100000u)) {
+        err = 0x0603u;
+        detail = gpu_r32(A6XX_RBBM_STATUS);
+        log_smmu_fault_if_any(logx);
+        goto fail;
+    }
+
+    uint32_t fence_val = r32(GPU_FENCE_PA);
+    uint32_t rptr_hw   = gpu_r32(A6XX_CP_RB_RPTR);
+    uint32_t rptr_mem  = r32(GPU_RPTR_PA);
+    ho->gpu_fence      = fence_val;
+    ho->gpu_rptr_wptr  = (rptr_hw << 16) | (rb.wptr & 0xffffu);
+    logx("gpu: stage1_fence ", fence_val);
+    logx("gpu: rptr/wptr    ", ((uint64_t)rptr_mem << 32) | ho->gpu_rptr_wptr);
+    if (fence_val != FG_GPU_FENCE_MAGIC || rptr_hw != rb.wptr) {
+        err = 0x0604u;
+        detail = fence_val;
+        goto fail;
+    }
+    ho->gpu_sqe_ok = 1u;
+
+    /* 8. Stage 2 Proof: Adreno 610 A2D 720x1600 BGRA8888 Solid Fill + Copy Blit + Benchmark. */
+    poison_surface_samples(GPU_SURF_A_PA);
+    poison_surface_samples(GPU_SURF_B_PA);
+
+    /* One-time A610 A2D preamble. */
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_UCHE_UNKNOWN_0E12, 1u));
+    rb_emit(&rb, 0x10000000u);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_RBP_CNTL, 1u));
+    rb_emit(&rb, 0x00000001u);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_DBG_ECO_CNTL, 1u));
+    rb_emit(&rb, 0x04100000u);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_PC_MODE_CNTL, 2u));
+    rb_emit(&rb, 0x0000000fu);
+    rb_emit(&rb, 0x00000000u);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_VFD_POWER_CNTL, 1u));
+    rb_emit(&rb, 0x00000000u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_SET_MODE, 1u));
+    rb_emit(&rb, 0x00000000u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_SET_MARKER, 1u));
+    rb_emit(&rb, 12u); /* RM6_BLIT2DSCALE, USES_GMEM=0 */
+    rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_CCU_CNTL, 1u));
+    rb_emit(&rb, 0x01000001u); /* A610 sysmem bypass */
+    rb_kick(&rb);
+    if (!rb_wait_idle(&rb, 100000u)) {
+        err = 0x0701u;
+        detail = gpu_r32(A6XX_RBBM_STATUS);
+        goto fail;
+    }
+
+    uint64_t hz = gpu_cntfrq();
+
+    /* Op 2A: 2D Solid Fill -> Surf A (0xf1200000, 720x1600 BGRA8888 0xFF7B4BC4). */
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_GRAS_A2D_BLT_CNTL, 7u));
+    rb_emit(&rb, 0x00f03080u); /* solid_color=1, fmt=0x30, mask=0xf, ifmt=0 */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_W - 1u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_H - 1u);
+    rb_emit(&rb, 0x00000000u); /* DEST_TL */
+    rb_emit(&rb, ((GPU_H - 1u) << 16) | (GPU_W - 1u)); /* DEST_BR = 0x063f02cf */
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_BLT_CNTL, 2u));
+    rb_emit(&rb, 0x00f03080u);
+    rb_emit(&rb, 0x00000000u); /* RB_A2D_PIXEL_CNTL */
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_SP_A2D_OUTPUT_INFO, 1u));
+    rb_emit(&rb, 0x0000f180u); /* fmt=0x30<<3, mask=0xf<<12 */
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_CLEAR_COLOR_DW0, 4u));
+    rb_emit(&rb, 0x7bu); /* R */
+    rb_emit(&rb, 0x4bu); /* G */
+    rb_emit(&rb, 0xc4u); /* B */
+    rb_emit(&rb, 0xffu); /* A -> WXYZ writes 0xFF7B4BC4 */
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_DEST_BUFFER_INFO, 4u));
+    rb_emit(&rb, 0x00000430u); /* WXYZ | FMT6_8_8_8_8_UNORM | LINEAR */
+    rb_emit(&rb, GPU_SURF_A_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, (GPU_W * 4u) >> 6); /* pitch = 2880 >> 6 = 45 (0x2d) */
+    rb_emit(&rb, fg_pm4_pkt7(CP_BLIT, 1u));
+    rb_emit(&rb, 3u); /* BLIT_OP_SCALE */
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x1du); /* PC_CCU_FLUSH_COLOR_TS */
+    rb_emit(&rb, GPU_CCU_TS2_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 2u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x04u); /* CACHE_FLUSH_TS */
+    rb_emit(&rb, GPU_TS2_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 2u);
+
+    uint64_t t0 = gpu_ticks();
+    rb_kick(&rb);
+    if (!rb_wait_mem32(GPU_TS2_PA, 2u, 200000u) || !rb_wait_idle(&rb, 100000u)) {
+        err = 0x0702u;
+        detail = gpu_r32(A6XX_RBBM_STATUS);
+        log_smmu_fault_if_any(logx);
+        goto fail;
+    }
+    uint64_t t1 = gpu_ticks();
+    ho->gpu_fill_us = (uint32_t)(((t1 - t0) * 1000000ull) / hz);
+
+    uint32_t bad_px = 0;
+    if (!verify_surface_color(GPU_SURF_A_PA, FG_GPU_FILL_COLOR, &bad_px)) {
+        err = 0x0703u;
+        detail = bad_px;
+        logx("gpu: fill_bad_px  ", bad_px);
+        goto fail;
+    }
+
+    /* Op 2B: 2D Copy Blit Surf A (0xf1200000) -> Surf B (0xf1800000), 720x1600. */
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_GRAS_A2D_BLT_CNTL, 7u));
+    rb_emit(&rb, 0x00f03000u); /* solid_color=0 */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_W - 1u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_H - 1u);
+    rb_emit(&rb, 0x00000000u);
+    rb_emit(&rb, ((GPU_H - 1u) << 16) | (GPU_W - 1u));
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_BLT_CNTL, 2u));
+    rb_emit(&rb, 0x00f03000u);
+    rb_emit(&rb, 0x00000000u);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_SP_A2D_OUTPUT_INFO, 1u));
+    rb_emit(&rb, 0x0000f180u);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_DEST_BUFFER_INFO, 4u));
+    rb_emit(&rb, 0x00000430u);
+    rb_emit(&rb, GPU_SURF_B_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, (GPU_W * 4u) >> 6);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_TPL1_A2D_SRC_TEXTURE_INFO, 5u));
+    rb_emit(&rb, 0x00500430u); /* unk20|unk22|WXYZ|FMT6_8_8_8_8_UNORM */
+    rb_emit(&rb, (GPU_H << 15) | GPU_W); /* 0x032002d0 */
+    rb_emit(&rb, GPU_SURF_A_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, ((GPU_W * 4u) >> 6) << 9); /* 45 << 9 = 0x5a00 */
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_TPL1_A2D_SRC_FLAG_BASE, 3u));
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_BLIT, 1u));
+    rb_emit(&rb, 3u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x1du); /* PC_CCU_FLUSH_COLOR_TS */
+    rb_emit(&rb, GPU_CCU_TS3_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 3u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x04u); /* CACHE_FLUSH_TS */
+    rb_emit(&rb, GPU_TS3_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 3u);
+
+    uint64_t t2 = gpu_ticks();
+    rb_kick(&rb);
+    if (!rb_wait_mem32(GPU_TS3_PA, 3u, 200000u) || !rb_wait_idle(&rb, 100000u)) {
+        err = 0x0704u;
+        detail = gpu_r32(A6XX_RBBM_STATUS);
+        log_smmu_fault_if_any(logx);
+        goto fail;
+    }
+    uint64_t t3 = gpu_ticks();
+    ho->gpu_blit_us = (uint32_t)(((t3 - t2) * 1000000ull) / hz);
+    ho->gpu_rptr_wptr = (gpu_r32(A6XX_CP_RB_RPTR) << 16) | (rb.wptr & 0xffffu);
+
+    if (!verify_surface_color(GPU_SURF_B_PA, FG_GPU_FILL_COLOR, &bad_px)) {
+        err = 0x0705u;
+        detail = bad_px;
+        logx("gpu: blit_bad_px  ", bad_px);
+        goto fail;
+    }
+    ho->gpu_2d_ok = 1u;
+
+    /* CPU 64-bit fill + copy benchmark over the same 720x1600x4 surfaces for baseline reference. */
+    uint64_t fill64 = ((uint64_t)FG_GPU_FILL_COLOR << 32) | FG_GPU_FILL_COLOR;
+    volatile uint64_t *sa = (volatile uint64_t *)(uintptr_t)GPU_SURF_A_PA;
+    volatile uint64_t *sb = (volatile uint64_t *)(uintptr_t)GPU_SURF_B_PA;
+    uint64_t c0 = gpu_ticks();
+    for (uint32_t i = 0; i < GPU_PIXELS / 2u; ++i) sa[i] = fill64;
+    __asm__ volatile("dsb sy" ::: "memory");
+    uint64_t c1 = gpu_ticks();
+    for (uint32_t i = 0; i < GPU_PIXELS / 2u; ++i) sb[i] = sa[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+    uint64_t c2 = gpu_ticks();
+
+    ho->gpu_cpu_fill_us = (uint32_t)(((c1 - c0) * 1000000ull) / hz);
+    ho->gpu_cpu_blit_us = (uint32_t)(((c2 - c1) * 1000000ull) / hz);
+    ho->gpu_err = 0u;
+    ho->gpu_detail = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    ho->magic = FG_GPU_HANDOFF_MAGIC;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    logx("gpu: fill_us(g/c) ", ((uint64_t)ho->gpu_fill_us << 32) | ho->gpu_cpu_fill_us);
+    logx("gpu: blit_us(g/c) ", ((uint64_t)ho->gpu_blit_us << 32) | ho->gpu_cpu_blit_us);
+    logx("gpu: stage1_2_ok  ", 1);
+    return;
+
+fail:
+    ho->gpu_err = err;
+    ho->gpu_detail = detail;
+    __asm__ volatile("dsb sy" ::: "memory");
+    ho->magic = FG_GPU_HANDOFF_MAGIC;
+    __asm__ volatile("dsb sy" ::: "memory");
+    logx("gpu: FAILED err   ", err);
+    logx("gpu: FAILED det   ", detail);
+}

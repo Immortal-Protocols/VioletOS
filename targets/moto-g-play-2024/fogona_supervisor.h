@@ -1,5 +1,6 @@
 #pragma once
 #include "reset_trace.h"
+#include "gpu_handoff.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
 #endif
@@ -46,6 +47,7 @@ enum {
   FG_PA_OPEN_LOG    = 0xc5220000u,
   FG_PA_APPS        = 0xd0000000u,
   FG_PA_CAMERA      = 0xf0000000u,
+  FG_PA_GPU_HANDOFF = FG_GPU_HANDOFF_PA,
 
   /* Supervisor-private VAs (clear of 0x00100000..0x0c100000). */
   FG_VA_DWC3_C000   = 0x0e000000u,
@@ -66,6 +68,7 @@ enum {
   FG_VA_OSM_BIG     = 0x0e071000u,
   FG_VA_TSENS_SROT  = 0x0e072000u,
   FG_VA_TSENS_TM    = 0x0e073000u,
+  FG_VA_GPU_HANDOFF = 0x0e074000u,
   FG_VA_FB_TOP      = 0x0e800000u,
 };
 
@@ -238,7 +241,7 @@ static struct device_page fg_ram_devices[] = {
 struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
 
 static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
-static volatile unsigned fg_osm_mapped, fg_tsens_mapped;
+static volatile unsigned fg_osm_mapped, fg_tsens_mapped, fg_gpu_mapped;
 static volatile unsigned fg_therm_little, fg_therm_big;
 static unsigned fg_osm_lut_little, fg_osm_lut_big;
 static unsigned long long fg_therm_last_tick;
@@ -615,6 +618,26 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
       p = fg_append_kv(dst, p, cap, "tsens_little_mc ", (unsigned)little_mc);
     p = fg_append_kv(dst, p, cap, "therm_state    ", (fg_therm_big << 8) | fg_therm_little);
   }
+#ifdef FOGONA_GPU
+  if (fg_gpu_mapped) {
+    const volatile struct FgGpuHandoff *gh = (const volatile struct FgGpuHandoff *)FG_VA_GPU_HANDOFF;
+    if (gh->magic == FG_GPU_HANDOFF_MAGIC) {
+      p = fg_append_kv(dst, p, cap, "gpu_chip_id  ", gh->gpu_chip_id);
+      p = fg_append_kv(dst, p, cap, "gpu_sqe_ver  ", gh->gpu_sqe_ver);
+      p = fg_append_kv(dst, p, cap, "gpu_sqe_ok   ", gh->gpu_sqe_ok);
+      p = fg_append_kv(dst, p, cap, "gpu_fence    ", gh->gpu_fence);
+      p = fg_append_kv(dst, p, cap, "gpu_rptr_wptr ", gh->gpu_rptr_wptr);
+      p = fg_append_kv(dst, p, cap, "gpu_2d_ok    ", gh->gpu_2d_ok);
+      p = fg_append_kv(dst, p, cap, "gpu_fill_us  ", gh->gpu_fill_us);
+      p = fg_append_kv(dst, p, cap, "gpu_blit_us  ", gh->gpu_blit_us);
+      p = fg_append_kv(dst, p, cap, "gpu_cpu_fill_us ", gh->gpu_cpu_fill_us);
+      p = fg_append_kv(dst, p, cap, "gpu_cpu_blit_us ", gh->gpu_cpu_blit_us);
+      p = fg_append_kv(dst, p, cap, "gpu_err      ", gh->gpu_err);
+      if (gh->gpu_err)
+        p = fg_append_kv(dst, p, cap, "gpu_detail   ", gh->gpu_detail);
+    }
+  }
+#endif
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
@@ -1227,6 +1250,7 @@ static void fogona_wire_devices(void) {
   fg_fb_top_mapped = 0;
   fg_osm_mapped = 0;
   fg_tsens_mapped = 0;
+  fg_gpu_mapped = 0;
   fg_wire_stage = 1;
 
   /* OSM CPUFREQ domains in Mid UT [0x0f400000, 0x0f800000), ascending, RW uncached Device. */
@@ -1610,6 +1634,12 @@ static void fogona_display_map(void) {
   __asm__ volatile("dsb sy" ::: "memory");
   fg_trace->magic = FG_TRACE_MAGIC;
   fg_log_mapped = 1;
+#ifdef FOGONA_GPU
+  /* Map 4 KiB Adreno 610 loader handoff RO after Camera (0xf0000000..0xf0ffffff), strictly ascending. */
+  mapping = &bootstrap;
+  map_device_rights(FG_PA_GPU_HANDOFF, FG_VA_GPU_HANDOFF, 12, seL4_CanRead);
+  fg_gpu_mapped = 1;
+#endif
   fg_wire_stage = 9;
   fg_bar(6, 0xff38df82u);
 }

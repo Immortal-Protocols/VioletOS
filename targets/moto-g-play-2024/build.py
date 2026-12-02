@@ -229,7 +229,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, gpu_firmware=None):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -298,6 +298,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         defines.append("-DFOGONA_AUDIO_BENCH")
     if daily_audio:
         defines.append("-DFOGONA_DAILY_AUDIO")
+    if gpu_firmware is not None:
+        defines.append("-DFOGONA_GPU")
     if wlan_firmware is not None:
         defines.append("-DFOGONA_WLAN_LOADER")
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))
@@ -478,6 +480,19 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             path.write_bytes(data)
             audio_inc += (f'.balign 4\n.global speaker_music_{channel}\n'
                           f'speaker_music_{channel}: .incbin "{path}"\n')
+    gpu_inc = ""
+    if gpu_firmware is not None:
+        gpu_dir = Path(gpu_firmware).resolve()
+        for sym, fname in (
+            ("gpu_sqe_blob", "a630_sqe.fw"),
+            ("gpu_zap_mdt_blob", "a610_zap.mdt"),
+            ("gpu_zap_b02_blob", "a610_zap.b02"),
+        ):
+            fpath = gpu_dir / fname
+            if not fpath.is_file():
+                raise SystemExit(f"Missing Adreno 610 firmware blob: {fpath}")
+            gpu_inc += (f'.balign 16\n.global {sym},{sym}_end\n'
+                        f'{sym}: .incbin "{fpath}"\n{sym}_end:\n')
     (out / "loader-payload.S").write_text(
         '.section .payload,"a"\n'
         '.balign 16\n.global kernel_elf,kernel_elf_end\n'
@@ -491,7 +506,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         '.balign 16\n.global touch_fw_blob,touch_fw_blob_end\n'
         f'{touch_fw_inc}'
         '.balign 16\n.global modem_blob,modem_blob_end\n'
-        f'{modem_inc}{audio_inc}'
+        f'{modem_inc}{audio_inc}{gpu_inc}'
     )
     loader_flags = [
         cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
@@ -512,6 +527,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         loader_flags += ["-DFOGONA_SPEAKER_GRAPH"]
     if audio_firmware is not None:
         loader_flags += ["-DFOGONA_AUDIO_PAYLOAD"]
+    if gpu_firmware is not None:
+        loader_flags += ["-DFOGONA_GPU"]
     run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
     run(loader_flags + ["-c", HERE / "loader/loader.c", "-o", "loader-main.o"])
     loader_objects = ["loader-modem.o", "loader-modem-smem.o"]
@@ -535,6 +552,9 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                  "--emit=obj", "--cfg", "fogona_speaker", "-Copt-level=s", "-Cpanic=abort", "-Ctarget-feature=+strict-align,-neon",
                  HERE / "loader/speaker.rs", "-o", "loader-speaker.o"])
             loader_objects.append("loader-speaker.o")
+    if gpu_firmware is not None:
+        run(loader_flags + ["-c", HERE / "loader/gpu.c", "-o", "loader-gpu.o"])
+        loader_objects.append("loader-gpu.o")
     run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
     run([
         ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
@@ -574,6 +594,7 @@ def main():
     p.add_argument("--audio-bench", action="store_true", help="allow bounded microphone capture and route overrides over diagnostic USB")
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
     p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
+    p.add_argument("--gpu-firmware", type=Path, help="directory containing Adreno 610 firmware (a630_sqe.fw, a610_zap.mdt, a610_zap.b02)")
     args = p.parse_args()
     if not 1 <= args.cores <= 8:
         p.error("--cores must be between 1 and 8")
@@ -583,7 +604,7 @@ def main():
     elif args.wlan_firmware is not None or args.audio_firmware is None:
         # The daily image, or a Wi-Fi trial: always with the audio DSP.
         daily_inputs(args)
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, gpu_firmware=args.gpu_firmware)
 
 
 if __name__ == "__main__":
