@@ -57,8 +57,11 @@ const LIS_TIME_LEN: usize = 0x0000_5000;
 const OFF_LIS_GPFS: usize = 0x0058_0000; // 512 KiB (listener 0x7000 GPFS/SFS)
 const LIS_GPFS_LEN: usize = 0x0008_0000;
 const OFF_GPFS_VFS: usize = 0x0060_0000; // 8 x ~64 KiB in-RAM GPFS VFS (~528 KiB)
-const OFF_DB_SCRATCH: usize = 0x0070_0000; // 512 KiB in-RAM encrypted DB staging
-pub const DB_MAX_BYTES: usize = 0x0008_0000; // 512 KiB max encrypted DB blob
+// OFF_FW_BUF (0x0000_0000..0x0040_0000, 4 MiB) is used once during init()
+// to load fpctzapp.fpta into TrustZone, then reused as the 4 MiB encrypted
+// template DB staging buffer (5 fingers = ~2.55–3.5 MiB with adaptive updates).
+const OFF_DB_SCRATCH: usize = OFF_FW_BUF;
+pub const DB_MAX_BYTES: usize = FW_BUF_MAX; // 4 MiB (4,194,304 B) max encrypted DB blob
 
 // Badged seL4_CapSMC slots minted by fogona_supervisor.h (1 cap per function ID).
 const CAP_SMC_INTR: u32 = 16; // 0x00000001 QCOM_SCM_INTERRUPTED
@@ -1282,14 +1285,17 @@ impl Board {
         (st, id)
     }
 
-    /// Returns (status, matched, finger_id, score, updated_flag).
-    pub fn identify(&mut self) -> (i32, bool, u32, u32, bool) {
+    /// Returns `(status, bio_result, finger_id, score)`.
+    /// `bio_result` (`+0x18`): `1` = MATCH, `2` = NO_MATCH, `0` = REJECT/LOW_QUALITY.
+    /// Whenever `status == 0`, the TA bio engine remains in `WAIT_UPDATE` (state 2)
+    /// regardless of match vs no-match; caller MUST call `update_template()` (`0xb/0x05`)
+    /// unconditionally to transition back to `IDLE` (state 1) before the next identify.
+    pub fn identify(&mut self) -> (i32, u32, u32, u32) {
         let st = self.fpc_simple(GRP_BIO, 0x04);
         let id = shm_r32(OFF_FPC_PAY + 8);
         let score = shm_r32(OFF_FPC_PAY + 20);
-        let matched = shm_r32(OFF_FPC_PAY + 24) != 0;
-        let upd = shm_r32(OFF_FPC_PAY + 28) != 0;
-        (st, matched, id, score, upd)
+        let bio_result = shm_r32(OFF_FPC_PAY + 24);
+        (st, bio_result, id, score)
     }
 
     pub fn update_template(&mut self) -> bool {
@@ -1349,6 +1355,7 @@ impl Board {
         }
         let total = shm_r32(OFF_FPC_PAY + 8) as usize;
         if total == 0 || total > DB_MAX_BYTES {
+            self.last_err = if total > DB_MAX_BYTES { 0xbad2_0001 } else { 0xbad2_0002 };
             return None;
         }
         shm_zero(OFF_FPC_PAY, 64);

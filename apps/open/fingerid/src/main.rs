@@ -56,6 +56,7 @@ struct State {
     db_saved: bool,
     km_ready: bool,
     hat_ready: bool,
+    event_seq: u32,
     err: String,
     banner: String,
     log_lines: Vec<String>,
@@ -85,6 +86,7 @@ impl State {
         self.enrolled = get_u("enrolled");
         self.ids = get("ids", "-");
         let prev_op = self.op_status.clone();
+        let prev_ev = self.event_seq;
         self.op_status = get("op_status", "idle");
         self.enrol_rem = get_u("rem");
         self.enrol_steps = get_u("steps");
@@ -94,9 +96,10 @@ impl State {
         self.db_saved = get_u("saved") != 0;
         self.km_ready = get_u("km") != 0;
         self.hat_ready = get_u("hat") != 0;
+        self.event_seq = get_u("event_seq");
         self.err = get("err", "0x0");
 
-        if self.op_status != prev_op {
+        if self.op_status != prev_op || (prev_ev != 0 && self.event_seq != prev_ev) {
             match self.op_status.as_str() {
                 "done" => {
                     self.banner = if self.last_id != 0 {
@@ -190,9 +193,16 @@ fn render(c: &mut Canvas, fonts: &Fonts, s: &State) {
     fonts.bold(26.0).draw(c, "TrustZone Biometrics", 68, 696, INK);
     let tmpl = format!("Enrolled: {} / 5   (IDs: {})", s.enrolled, s.ids);
     fonts.regular(24.0).draw(c, &tmpl, 68, 742, INK);
+    let db_sz = if s.db_bytes >= 1024 * 1024 {
+        format!("{:.2} MB", s.db_bytes as f32 / (1024.0 * 1024.0))
+    } else if s.db_bytes >= 1024 {
+        format!("{} KB", s.db_bytes / 1024)
+    } else {
+        format!("{} B", s.db_bytes)
+    };
     let db = format!(
-        "Encrypted DB: {} B ({})   •   KM:{} HAT:{}",
-        s.db_bytes,
+        "Encrypted DB: {} ({})   •   KM:{} HAT:{}",
+        db_sz,
         if s.db_saved { "saved" } else { "RAM" },
         if s.km_ready { "ok" } else { "no" },
         if s.hat_ready { "ok" } else { "no" }
@@ -327,6 +337,7 @@ fn main() {
                     state.enrolled,
                     state.last_id,
                     state.db_bytes,
+                    state.event_seq,
                 );
                 state.poll_bio();
                 let next = (
@@ -337,6 +348,7 @@ fn main() {
                     state.enrolled,
                     state.last_id,
                     state.db_bytes,
+                    state.event_seq,
                 );
                 if next != prev {
                     dirty = true;

@@ -267,7 +267,10 @@ pub fn may(who: Caller, r: &proto::Req, data: usize) -> bool {
     match who {
         Caller::Display => key,
         Caller::Runtime => !key || (r.op == proto::UNLOCK && data == proto::ENTROPY) || apps,
-        Caller::Fingerprint => matches!(r.op, proto::HELLO | proto::STAT | proto::READ | proto::PUT | proto::REMOVE | proto::COMMIT),
+        Caller::Fingerprint => matches!(
+            r.op,
+            proto::HELLO | proto::STAT | proto::READ | proto::PUT | proto::WRITE | proto::RENAME | proto::REMOVE | proto::COMMIT
+        ),
     }
 }
 
@@ -358,10 +361,14 @@ impl Mount {
             let path2 = &win[parts[1].0..parts[1].1];
             let caller_who = &win[parts[2].0..parts[2].1];
             let ok_path = match r.op {
-                proto::HELLO | proto::COMMIT => path.is_empty(),
-                _ => path == b".fp.db",
+                proto::HELLO | proto::COMMIT => path.is_empty() && path2.is_empty(),
+                proto::STAT | proto::READ | proto::PUT => path == b".fp.db" && path2.is_empty(),
+                proto::WRITE => path == b".fp.db.tmp" && path2.is_empty(),
+                proto::RENAME => path == b".fp.db.tmp" && path2 == b".fp.db",
+                proto::REMOVE => (path == b".fp.db" || path == b".fp.db.tmp") && path2.is_empty(),
+                _ => false,
             };
-            if !ok_path || !path2.is_empty() || !caller_who.is_empty() {
+            if !ok_path || !caller_who.is_empty() {
                 return false;
             }
             self.lend(d, |m, _| m.vfs.serve(win, len));

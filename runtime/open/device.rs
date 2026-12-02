@@ -371,10 +371,11 @@ pub mod fp {
         let err = get(23);
         let km = get(25);
         let hat = get(26);
+        let event_seq = get(27);
         alloc::format!(
-            "ready=1 hwid=0x{:x} state={} gpio83={} touch={} touch_seq={} gesture={} hold_ms={} enrolled={} ids={} op={} op_status={} rem={} steps={} last_id={} score={} db_bytes={} saved={} km={} hat={} err=0x{:x}\n",
+            "ready=1 hwid=0x{:x} state={} gpio83={} touch={} touch_seq={} gesture={} hold_ms={} enrolled={} ids={} op={} op_status={} rem={} steps={} last_id={} score={} db_bytes={} saved={} km={} hat={} event_seq={} err=0x{:x}\n",
             hwid, state, gpio83, touch, touch_seq, gesture, hold_ms, cnt, ids,
-            op_kind, op_st, rem, steps, last_id, score, db_bytes, saved, km, hat, err
+            op_kind, op_st, rem, steps, last_id, score, db_bytes, saved, km, hat, event_seq, err
         )
     }
 

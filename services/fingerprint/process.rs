@@ -30,6 +30,7 @@ const STATE_PAGE: *mut u32 = 0x0932_0000 as *mut u32;
 
 const STORAGE_SLOT: u32 = 5;
 const DB_PATH: &[u8] = b".fp.db";
+const DB_TMP_PATH: &[u8] = b".fp.db.tmp";
 
 pub const MAGIC: u32 = 0x3130_5046; // "FP01"
 
@@ -281,21 +282,16 @@ impl DbStore {
             return false;
         }
         let total = self.db_bytes.min(board::DB_MAX_BYTES);
-        // Write directly into the 64 KiB STORAGE_WIN so an entire <=60 KiB encrypted DB
-        // lands in ONE atomic PUT (FIRST|LAST) call — zero stack buffer & zero interleaving!
-        let max_chunk = vfsproto::DATA_MAX.min(vfsproto::WINDOW - vfsproto::HEAD - DB_PATH.len());
+        // Stream encrypted DB (500 KiB..3.5 MiB for 1..5 fingers) via chunked WRITE
+        // to `.fp.db.tmp` + atomic RENAME -> `.fp.db` + COMMIT. Avoids touching VFS's
+        // single global `put_active` slot so concurrent Open Runtime PUTs never race.
+        let max_chunk = vfsproto::DATA_MAX.min(vfsproto::WINDOW - vfsproto::HEAD - DB_TMP_PATH.len());
         let mut off = 0usize;
         while off < total {
             let chunk = (total - off).min(max_chunk);
-            let mut flags = 0u32;
-            if off == 0 {
-                flags |= vfsproto::FIRST;
-            }
-            if off + chunk == total {
-                flags |= vfsproto::LAST;
-            }
+            let flags = if off == 0 { vfsproto::CREATE | vfsproto::TRUNC } else { 0 };
             let head: [u32; 10] = [
-                vfsproto::PUT,
+                vfsproto::WRITE,
                 flags,
                 off as u32,
                 (off as u64 >> 32) as u32,
@@ -303,14 +299,14 @@ impl DbStore {
                 0o600,
                 0,
                 self.epoch,
-                DB_PATH.len() as u32,
+                DB_TMP_PATH.len() as u32,
                 0,
             ];
-            let req_len = vfsproto::HEAD + DB_PATH.len() + chunk;
+            let req_len = vfsproto::HEAD + DB_TMP_PATH.len() + chunk;
             unsafe {
                 core::ptr::copy_nonoverlapping(head.as_ptr() as *const u8, STORAGE_WIN, vfsproto::HEAD);
-                core::ptr::copy_nonoverlapping(DB_PATH.as_ptr(), STORAGE_WIN.add(vfsproto::HEAD), DB_PATH.len());
-                let dst = core::slice::from_raw_parts_mut(STORAGE_WIN.add(vfsproto::HEAD + DB_PATH.len()), chunk);
+                core::ptr::copy_nonoverlapping(DB_TMP_PATH.as_ptr(), STORAGE_WIN.add(vfsproto::HEAD), DB_TMP_PATH.len());
+                let dst = core::slice::from_raw_parts_mut(STORAGE_WIN.add(vfsproto::HEAD + DB_TMP_PATH.len()), chunk);
                 board.db_scratch_read(off, dst);
             }
             fence(Ordering::Release);
@@ -322,10 +318,32 @@ impl DbStore {
                 return false;
             }
             let a = unsafe { vfsproto::answer_raw(STORAGE_WIN) };
-            if a.status != 0 {
+            if a.status != 0 || a.value == 0 {
                 return false;
             }
-            off += chunk;
+            off += (a.value as usize).min(chunk);
+        }
+        // Atomic rename `.fp.db.tmp` -> `.fp.db`.
+        let rreq = vfsproto::Req {
+            op: vfsproto::RENAME,
+            epoch: self.epoch,
+            ..vfsproto::Req::default()
+        };
+        let win = unsafe { core::slice::from_raw_parts_mut(STORAGE_WIN, vfsproto::WINDOW) };
+        let Some(rlen) = vfsproto::encode(win, &rreq, DB_TMP_PATH, DB_PATH, b"", b"") else {
+            return false;
+        };
+        fence(Ordering::Release);
+        let r = Message::new(STORAGE_APPS + 1, 0, vfsproto::VFS)
+            .with_arg(rlen as u32)
+            .call(STORAGE_SLOT);
+        fence(Ordering::Acquire);
+        if r.op != OK {
+            return false;
+        }
+        let ra = unsafe { vfsproto::answer_raw(STORAGE_WIN) };
+        if ra.status != 0 {
+            return false;
         }
         let creq = vfsproto::Req {
             op: vfsproto::COMMIT,
@@ -477,6 +495,7 @@ impl Service {
             }
             CMD_ENROL_START => {
                 self.ensure_db_loaded();
+                self.board.last_err = 0;
                 self.op_kind = OP_ENROL;
                 self.enrol_steps = 0;
                 self.enrol_rem = 0;
@@ -505,6 +524,7 @@ impl Service {
             }
             CMD_IDENTIFY_START => {
                 self.ensure_db_loaded();
+                self.board.last_err = 0;
                 self.op_kind = OP_IDENTIFY;
                 self.last_id = 0;
                 self.match_score = 0;
@@ -661,6 +681,7 @@ impl Service {
                     let (est, new_id) = self.board.end_enrol();
                     if est == 0 && new_id != 0 {
                         self.last_id = new_id;
+                        self.board.last_err = 0;
                         self.refresh_ids();
                         let _ = self.store.save_from_ta(&mut self.board);
                         self.op_status = OS_DONE;
@@ -694,21 +715,40 @@ impl Service {
                     let _ = self.board.wakeup_setup();
                     return;
                 }
-                let (st, matched, id, score, upd) = self.board.identify();
-                if st == 0 && matched {
-                    self.last_id = id;
-                    self.match_score = score;
-                    if upd && self.board.update_template() {
+                let (st, bio_result, id, score) = self.board.identify();
+                if st == 0 {
+                    // Bio Engine stays in WAIT_UPDATE (state 2) whenever 0xb/0x04 returns 0
+                    // (both MATCH and NO_MATCH with pending adaptive/anti-spoof update).
+                    // Always run 0xb/0x05 to return state 2 -> 1 (prevents 0xf11fc064).
+                    let db_changed = self.board.update_template();
+                    if db_changed {
                         let _ = self.store.save_from_ta(&mut self.board);
                     }
-                    self.op_status = OS_MATCH;
-                } else if st == 0 {
+                    if id != 0 && bio_result == 1 {
+                        self.last_id = id;
+                        self.match_score = score;
+                        self.board.last_err = 0;
+                        self.op_status = OS_MATCH;
+                    } else if bio_result == 0 {
+                        self.last_id = 0;
+                        self.match_score = score;
+                        self.op_status = OS_BAD_QUALITY;
+                    } else {
+                        self.last_id = 0;
+                        self.match_score = score;
+                        self.board.last_err = 0;
+                        self.op_status = OS_NOMATCH;
+                    }
+                } else if st == 4 {
+                    // TA already returned bio engine to IDLE (state 1).
                     self.last_id = 0;
                     self.match_score = score;
-                    self.op_status = OS_NOMATCH;
-                } else if st == 4 {
-                    self.op_status = OS_BAD_QUALITY;
+                    self.op_status = if bio_result == 2 { OS_NOMATCH } else { OS_BAD_QUALITY };
                 } else {
+                    // Defensive state recovery (0xb/0x05 is a safe no-op in IDLE).
+                    let saved_err = self.board.last_err;
+                    let _ = self.board.update_template();
+                    self.board.last_err = saved_err;
                     self.op_status = OS_ERROR;
                 }
                 let _ = self.board.finger_lost_wakeup_setup();
