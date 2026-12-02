@@ -44,8 +44,8 @@ const A6XX_RBBM_INT_0_STATUS: usize = 0x00201;
 const A6XX_RBBM_STATUS: usize = 0x00210;
 const A6XX_CP_RB_RPTR: usize = 0x00806;
 const A6XX_CP_RB_WPTR: usize = 0x00807;
-const A6XX_GMU_AO_COUNTER_L: usize = 0x1f800;
-const A6XX_GMU_AO_COUNTER_H: usize = 0x1f801;
+const A6XX_GMU_AO_COUNTER_L: usize = 0x1f888;
+const A6XX_GMU_AO_COUNTER_H: usize = 0x1f889;
 
 /// `kgsl-smmu@59a0000` CB0 fault status register byte offset from `0x0590_0000`.
 const SMMU_CB0_FSR_OFF: usize = 0x000a_8058;
@@ -209,7 +209,7 @@ pub struct Gpu {
 impl Gpu {
     pub fn init() -> Self {
         let magic = dram_r32(HANDOFF_PA);
-        let sqe_ok = dram_r32(HANDOFF_PA + 20);
+        let sqe_ok = dram_r32(HANDOFF_PA + 12);
         let ready = magic == HANDOFF_MAGIC && sqe_ok == 1;
         let mut wptr = 0u32;
         if ready {

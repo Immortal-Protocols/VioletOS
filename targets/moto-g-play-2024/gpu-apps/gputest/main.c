@@ -112,9 +112,9 @@ static uint32_t build_ib1(uint32_t *dst, uint32_t vs, uint32_t fs, uint32_t vb, 
     emit(pkt4(0x08e07, 1)); emit(0x01000001u);
     emit(pkt4(0x08400, 7)); emit(0x00f03080u); emit(0); emit(W - 1); emit(0); emit(H - 1); emit(0); emit(br);
     emit(pkt4(0x08c00, 2)); emit(0x00f03080u); emit(0);
-    emit(pkt4(0x0ab40, 1)); emit(0x0000f180u);
+    emit(pkt4(0x0acc0, 1)); emit(0x0000f180u);
     emit(pkt4(0x08c2c, 4)); emit(0x14); emit(0x15); emit(0x1a); emit(0xff);
-    emit(pkt4(0x08c1c, 4)); emit(0x00000430u); emit(rt); emit(0); emit((W * 4) >> 6);
+    emit(pkt4(0x08c17, 4)); emit(0x00000430u); emit(rt); emit(0); emit((W * 4) >> 6);
     emit(pkt7(0x2c, 1)); emit(3);
     emit(pkt7(0x46, 4)); emit(0x1d); emit(ts); emit(0); emit(1);
     emit(pkt7(0x26, 0));
