@@ -132,7 +132,7 @@ static void *map_device_rights(seL4_Word pa,seL4_Word va,unsigned bits,seL4_CapR
     window_bits=piece;
     return (void *)va;
 }
-seL4_CPtr device_untyped(uint32_t pa,unsigned bits) {
+seL4_CPtr device_untyped(seL4_Word pa,unsigned bits) {
     if(pa&(((seL4_Word)1<<bits)-1)) stop();
     unsigned i=device_index(pa,bits);
     skip_to(i,pa);

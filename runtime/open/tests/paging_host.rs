@@ -923,9 +923,36 @@ fn the_shipped_cspaces_hold_every_page_one_mapping_of_each_and_the_objects() {
         let at = format!("enum {{ {name} = ");
         c.match_indices(at.as_str()).map(|(i, m)| c[i + m.len()..].split(' ').next().unwrap().parse().unwrap()).collect()
     };
-    assert!(c.contains("#ifdef VIOLET_QEMU\nenum { PROCMGR_BITS = "), "the emulator's PROCMGR_BITS comes first");
+    assert!(c.contains("#if defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA)\nenum { PROCMGR_BITS = "), "the emulator's PROCMGR_BITS comes first");
     assert_eq!(bits("PROCMGR_BITS"), pages::BOARD_CNODE_BITS, "supervisor.c PROCMGR_BITS and pages.rs disagree");
     assert_eq!(bits("OPEN_BITS"), [pages::RUNTIME_CNODE_BITS], "supervisor.c OPEN_BITS and pages.rs RUNTIME_CNODE_BITS disagree");
+    // Fogona's pool: 2.0 GiB across 6 pieces matching fg_pool[] in fogona_supervisor.h,
+    // fitting below SLOT_REPLY (31) and holding all three heaps inside piece 0.
+    let fg_pages = pages::pool_pages(pages::BOARD_POOL_BITS_FOGONA);
+    let fg_cnode = pages::BOARD_CNODE_BITS[3];
+    let fg_rt_heap = 64 * pages::MIB_PAGES;
+    let fg_pm_bytes = pages::manager_heap_bytes(fg_cnode, fg_pages);
+    let fg_pm_mib = ((fg_pm_bytes + (1 << 20) - 1) >> 20).max(8);
+    let fg_files_mib = 64usize;
+    let fg_piece0_mib = 1usize << (pages::BOARD_POOL_BITS_FOGONA[0] - 20);
+    assert!(64 + fg_pm_mib + fg_files_mib <= fg_piece0_mib, "Fogona heaps ({} MiB) exceed piece 0 ({fg_piece0_mib} MiB)", 64 + fg_pm_mib + fg_files_mib);
+    assert!(sys::slots_needed(fg_pages, fg_rt_heap) <= 1 << fg_cnode, "Fogona slots_needed exceeds 2^{fg_cnode}");
+    assert!(16 + pages::BOARD_POOL_BITS_FOGONA.len() <= sys::SLOT_REPLY as usize, "Fogona pool slots reach SLOT_REPLY");
+    let fg_h = include_str!("../../../targets/moto-g-play-2024/fogona_supervisor.h");
+    let fg_start = fg_h.find("} fg_pool[] = {").expect("fg_pool[] in fogona_supervisor.h");
+    let fg_block = &fg_h[fg_start..fg_start + fg_h[fg_start..].find("};").unwrap()];
+    let fg_bits: Vec<u32> = fg_block
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with("{0x") {
+                trimmed.split(',').nth(1)?.trim().trim_end_matches('}').trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(fg_bits, pages::BOARD_POOL_BITS_FOGONA, "fogona_supervisor.h fg_pool[] and pages.rs BOARD_POOL_BITS_FOGONA disagree");
     // 4 KiB pages, unless built for the earlier 64 KiB setting.
     assert_eq!(sys::PAGE_BITS, if cfg!(page64) { 16 } else { 12 });
 }

@@ -12,12 +12,15 @@
         compatible = "violet,pstore-console";
         reg = <0x0 0xaf000000 0x0 0x10000>;
     };
-    /* 64 MiB kernel RAM at 0xc0000000..0xc4000000 (clean DRAM bank, zero TZ reservations).
-     * Everything at 0xc4000000..0x100000000 stays as device-untyped RAM for virtual device
-     * pages, /apps (initfs.cpio), the 384 MiB Open Runtime app pool, and camera frames. */
+    /* 256 MiB kernel RAM: 64 MiB at 0xc0000000..0xc4000000 (keeps PHYS_BASE_RAW=0xc0000000
+     * and ROOT_PA=0xc0400000 unchanged; 32 MiB untyped at 0xc2000000 holds PROCMGR_BITS=20
+     * CSpace) plus 192 MiB at 0xf4000000..0x100000000 (48 MiB clear of Camera DMA at
+     * 0xf0000000..0xf1000000 and < 4 GiB for 32-bit DWC3 USB DMA; gives 64 MiB shared ram
+     * + 64 MiB OPEN_KERNEL_BITS=26 for 12 x 4 MiB app kernel slices). */
     memory@c0000000 {
         device_type = "memory";
-        reg = <0x0 0xc0000000 0x0 0x04000000>;
+        reg = <0x0 0xc0000000 0x0 0x04000000
+               0x0 0xf4000000 0x0 0x0c000000>;
     };
     gic: interrupt-controller@f200000 {
         compatible = "arm,gic-v3";

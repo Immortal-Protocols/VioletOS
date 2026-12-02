@@ -59,7 +59,7 @@ const OPEN_RUNTIME: u32 = 9;
 /// app's page tables alone take 4 KiB per 2 MiB; supervisor.c
 /// OPEN_KERNEL_BITS); 2 MiB on 64-bit QEMU (`large_slices`: about 1 GiB
 /// mapped, for twelve apps from the 32 MiB its kernel memory gives).
-const APP_KERNEL_BITS: u32 = if cfg!(all(moto_board, target_arch = "aarch64")) {
+const APP_KERNEL_BITS: u32 = if cfg!(all(any(moto_board, fogona_board), target_arch = "aarch64")) {
     22
 } else if cfg!(all(large_slices, target_arch = "aarch64")) {
     21
