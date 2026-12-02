@@ -66,6 +66,7 @@ enum {
   FG_VA_OSM_BIG     = 0x0e071000u,
   FG_VA_TSENS_SROT  = 0x0e072000u,
   FG_VA_TSENS_TM    = 0x0e073000u,
+  FG_VA_INSTALL     = 0x0e100000u, /* 17 pages: install control + 64 KiB data */
   FG_VA_FB_TOP      = 0x0e800000u,
 };
 
@@ -272,6 +273,17 @@ static volatile unsigned *fg_power_sample;
 static volatile const unsigned *fg_accel_sample;
 static unsigned fg_usb_configured;
 static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
+/* The install window (fogona_open_memory): its data pages' addresses for
+ * endpoint 0's DMA, and the request a control write's data stage is for. */
+static unsigned long fg_install_pa[16];
+static volatile unsigned fg_install_mapped;
+static unsigned fg_out_req, fg_out_len, fg_out_at;
+/* Clean and invalidate [a, end) to memory around DMA: the Open Runtime reads
+ * the same pages through its own mapping. */
+static void fg_dcache_flush(unsigned long a, unsigned long end) {
+  for (a &= ~63ul; a < end; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+  __asm__ volatile("dsb sy" ::: "memory");
+}
 
 static inline unsigned fg_rd32(unsigned long a) {
   unsigned v = *(volatile unsigned *)a;
@@ -348,6 +360,52 @@ static void fg_ep0_trb(unsigned ep, unsigned long buf_pa, unsigned len, unsigned
 static void fg_ep0_arm_setup(void) {
   fg_ep0_state = 0;
   fg_ep0_trb(0, fg_pa_ep0 + 128, 8, 2);
+}
+
+/* EP1 OUT (DWC3 physical endpoint 2), bulk: one transfer of up to 64 KiB into
+ * the install window, as sixteen chained TRBs (one per window page: the pages
+ * are not contiguous) at the end of the EP0 DMA page. A short packet ends it. */
+enum { FG_BULK_EP = 2, FG_BULK_TRBS = 0xf00 };
+static unsigned fg_bulk_ready, fg_bulk_active, fg_bulk_rsc, fg_commit_waiting;
+static void fg_bulk_end(void) {
+  if (fg_bulk_active && fg_bulk_rsc)
+    fg_depcmd(FG_BULK_EP, 8 | (1u << 11) | (fg_bulk_rsc << 16), 0, 0, 0);
+  fg_bulk_active = 0;
+  fg_bulk_rsc = 0;
+}
+static void fg_bulk_config(void) {
+  fg_bulk_end();
+  fg_bulk_ready = 0;
+  /* Transfer resources from 2 up (EP0's are 0 and 1), then the endpoint:
+   * bulk, 512-byte packets, completion and in-progress events. */
+  fg_depcmd(0, 9 | (2u << 16), 0, 0, 0);
+  unsigned r = fg_depcmd(FG_BULK_EP, 1, (2u << 1) | (512u << 3), (1u << 8) | (1u << 9) | ((unsigned)FG_BULK_EP << 25), 0);
+  if (r & FG_DEPCMD_FAILED) return;
+  r = fg_depcmd(FG_BULK_EP, 2, 1, 0, 0);
+  if (r & FG_DEPCMD_FAILED) return;
+  fg_wr32(FG_R_DALEPENA, fg_rd32(FG_R_DALEPENA) | (1u << FG_BULK_EP));
+  fg_bulk_ready = 1;
+}
+static bool fg_bulk_arm(void) {
+  if (!fg_bulk_ready || !fg_install_mapped) return false;
+  fg_bulk_end();
+  fg_dcache_flush(FG_VA_INSTALL + PAGE, FG_VA_INSTALL + 17u * PAGE);
+  volatile struct fg_dwc3_trb *t = (volatile struct fg_dwc3_trb *)(FG_VA_DMA_EP0 + FG_BULK_TRBS);
+  for (unsigned i = 0; i < 16u; i++) {
+    t[i].bpl = (unsigned)fg_install_pa[i];
+    t[i].bph = (unsigned)(fg_install_pa[i] >> 32);
+    t[i].status = PAGE;
+    /* Normal TRB, HWO, interrupt on short packet; chained but the last, which
+     * is last-of-transfer and interrupts on completion. */
+    t[i].ctrl = (1u << 4) | (1u << 10) | 1u | (i < 15u ? 1u << 2 : (1u << 1) | (1u << 11));
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+  unsigned long pa = fg_pa_ep0 + FG_BULK_TRBS;
+  unsigned r = fg_depcmd(FG_BULK_EP, 6, (unsigned)(pa >> 32), (unsigned)pa, 0);
+  if (r & FG_DEPCMD_FAILED) return false;
+  fg_bulk_rsc = (r >> 16) & 0x7fu;
+  fg_bulk_active = 1;
+  return true;
 }
 
 static unsigned fg_append_str(unsigned char *dst, unsigned pos, unsigned cap, const char *s) {
@@ -732,9 +790,13 @@ static const unsigned char fg_dev_desc[18] = {
     18, 1, 0x00, 0x02, 0xff, 0, 0, 64,
     0x09, 0x12, 0x01, 0x00, 0x00, 0x02, 1, 2, 3, 1
 };
-static const unsigned char fg_cfg_desc[18] = {
-    9, 2, 18, 0, 1, 1, 0, 0xc0, 50,
-    9, 4, 0, 0, 0, 0xff, 0, 0, 0
+/* One vendor interface with a high-speed bulk OUT endpoint (EP1 OUT, 512-byte
+ * packets) for install data, as on the G Pure: hosts that find it send each
+ * 64 KiB block as one bulk transfer after request 0x4b. */
+static const unsigned char fg_cfg_desc[25] = {
+    9, 2, 25, 0, 1, 1, 0, 0xc0, 50,
+    9, 4, 0, 0, 1, 0xff, 0, 0, 0,
+    7, 5, 0x01, 0x02, 0x00, 0x02, 0
 };
 static const unsigned char fg_qual_desc[10] = { 10, 6, 0x00, 0x02, 0xff, 0, 0, 64, 1, 0 };
 static const unsigned char fg_str0[4] = { 4, 3, 0x09, 0x04 };
@@ -763,6 +825,8 @@ static void fg_handle_setup(void) {
     }
     if (bReq == 9 || bReq == 11) {
       if (bReq == 9) {
+        if (wVal) fg_bulk_config();
+        else { fg_bulk_end(); fg_bulk_ready = 0; }
         fg_usb_configured = (wVal != 0) ? 1u : 0u;
         if (fg_power_sample) {
           fg_power_sample[16] = fg_usb_configured;
@@ -865,6 +929,36 @@ static void fg_handle_setup(void) {
       fg_ep0_tx_len = len; fg_ep0_state = 1;
       fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
       return;
+    }
+    /* Installs, as on the G Pure (services/usb-diagnostics/process.rs):
+     * 0x48 reads the commit serial, done serial and result; 0x4a writes up to
+     * 4 KiB of data at window offset wVal|wIdx<<16 (page aligned); 0x49 commits
+     * file offset, length and name (9..200 bytes) and bumps the serial. */
+    if (bmReq == 0xc0 && bReq == 0x48 && fg_install_mapped) {
+      volatile unsigned *ctl = (volatile unsigned *)FG_VA_INSTALL;
+      unsigned len = wLen < 12u ? wLen : 12u;
+      for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = (unsigned char)(ctl[i / 4u] >> (8u * (i % 4u)));
+      fg_ep0_tx_len = len; fg_ep0_state = 1;
+      fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+      return;
+    }
+    /* 0x4b: the next block comes as one bulk transfer on EP1 OUT. */
+    if (bmReq == 0x40 && bReq == 0x4b && !wLen && fg_bulk_arm()) { fg_ep0_state = 2; return; }
+    if (bmReq == 0x40 && (bReq == 0x4a || bReq == 0x49) && fg_install_mapped) {
+      unsigned at = (unsigned)wVal | ((unsigned)wIdx << 16);
+      bool data = bReq == 0x4a;
+      bool ok = data ? wLen >= 1u && wLen <= 4096u && !(at & 0xfffu) && at + wLen <= 65536u
+                     : !at && wLen >= 9u && wLen <= 200u;
+      if (ok) {
+        /* An OUT data stage fills whole packets: round up to 64 bytes. */
+        unsigned space = (wLen + 63u) & ~63u;
+        unsigned long va = data ? FG_VA_INSTALL + PAGE + at : FG_VA_DMA_EP0 + 256u;
+        fg_out_req = bReq; fg_out_len = wLen; fg_out_at = at;
+        fg_dcache_flush(va, va + space);
+        fg_ep0_state = 5;
+        fg_ep0_trb(0, data ? fg_install_pa[at >> 12] : fg_pa_ep0 + 256, space, 5);
+        return;
+      }
     }
     if (bReq == 0x5e) { fg_reset_mode = 2; fg_ep0_state = 2; return; }
     if (bReq == 0x5f) { fg_reset_mode = 1; fg_ep0_state = 2; return; }
@@ -1026,6 +1120,24 @@ static void fg_dwc3_init(void) {
   fg_usb_ready = 1;
 }
 
+/* A control write's data has landed: window data stays where the DMA put it;
+ * a commit is copied to the control page, and its serial bumped for the Open
+ * Runtime (runtime/open/mod.rs `usb_installs`). */
+static void fg_install_out_done(void) {
+  if (fg_out_req == 0x4a) {
+    unsigned long va = FG_VA_INSTALL + PAGE + fg_out_at;
+    fg_dcache_flush(va, va + ((fg_out_len + 63u) & ~63u));
+    return;
+  }
+  fg_dcache_flush(FG_VA_DMA_EP0 + 256u, FG_VA_DMA_EP0 + 512u);
+  volatile unsigned char *ctl = (volatile unsigned char *)FG_VA_INSTALL;
+  for (unsigned i = 0; i < 200u; i++) ctl[16 + i] = i < fg_out_len ? fg_ep0_data_buf[i] : 0;
+  /* A bulk block the controller has not yet reported landed holds the
+   * commit back until it has (fg_dwc3_poll). */
+  if (fg_bulk_active) fg_commit_waiting = 1;
+  else __atomic_add_fetch((unsigned *)FG_VA_INSTALL, 1u, __ATOMIC_RELEASE);
+}
+
 static void fg_dwc3_poll(void) {
   if (!fg_usb_ready) return;
   unsigned cnt = fg_rd32(FG_R_GEVNTCOUNT) & 0xfffcu;
@@ -1040,6 +1152,11 @@ static void fg_dwc3_poll(void) {
       if ((type == 0u || type == 1u) && fg_touch_mbox_mapped)
         __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, 0, __ATOMIC_RELEASE);
       if (type == 0u || type == 1u) {
+        /* Disconnect or bus reset: the bulk endpoint waits for the next
+         * SET_CONFIGURATION, and a held commit is dropped with its block. */
+        fg_bulk_end();
+        fg_bulk_ready = 0;
+        fg_commit_waiting = 0;
         fg_usb_configured = 0u;
         if (fg_power_sample) {
           fg_power_sample[16] = 0u;
@@ -1068,19 +1185,39 @@ static void fg_dwc3_poll(void) {
       }
     } else {
       unsigned ep = (ev >> 1) & 0x1fu, type = (ev >> 6) & 0xfu, st = (ev >> 12) & 0x3u;
+      if (ep == FG_BULK_EP) {
+        /* A bulk block landed: completion (the full 64 KiB) or in progress
+         * (a short packet ended it). Release a commit held for it. */
+        if ((type == 1u || type == 2u) && fg_bulk_active) {
+          /* A completed transfer has given its resource back already. */
+          if (type == 1u) fg_bulk_active = 0;
+          fg_bulk_end();
+          fg_dcache_flush(FG_VA_INSTALL + PAGE, FG_VA_INSTALL + 17u * PAGE);
+          if (fg_commit_waiting) {
+            fg_commit_waiting = 0;
+            __atomic_add_fetch((unsigned *)FG_VA_INSTALL, 1u, __ATOMIC_RELEASE);
+          }
+        }
+        continue;
+      }
       if (type == 1u) {
         if (ep < 2u) fg_ep0_active[ep] = 0;
         if (ep == 0u && fg_ep0_state == 0u) {
           fg_trace->usb_setup++;
           fg_handle_setup();
         } else if (ep == 1u && fg_ep0_state == 1u) fg_ep0_state = 3u;
-        else if ((ep == 1u && fg_ep0_state == 2u) || (ep == 0u && fg_ep0_state == 3u)) {
+        else if (ep == 0u && fg_ep0_state == 5u) {
+          fg_install_out_done();
+          fg_ep0_state = 6u;
+        } else if ((ep == 1u && (fg_ep0_state == 2u || fg_ep0_state == 6u)) || (ep == 0u && fg_ep0_state == 3u)) {
           if (fg_reset_mode) fg_do_reset(fg_reset_mode);
           fg_ep0_arm_setup();
         }
       } else if (type == 3u) {
         if (ep == 1u && fg_ep0_state == 2u && st == 2u)
           fg_ep0_trb(1, fg_pa_ep0 + 256, 0, 3);
+        else if (ep == 1u && fg_ep0_state == 6u && st == 2u)
+          fg_ep0_trb(1, fg_pa_ep0 + 256, 0, 4); /* a control write's status stage */
         else if (ep == 0u && fg_ep0_state == 3u && st == 2u)
           fg_ep0_trb(0, fg_pa_ep0 + 256, 0, 4);
       }
@@ -1517,6 +1654,20 @@ static void fogona_open_memory(struct task *t) {
   map_shared(usb_status, &bootstrap, 0x0e007000u, seL4_AllRights);
   map_shared(usb_status, t, 0x09b10000u, seL4_CanRead);
   fg_usb_public_phase = (volatile unsigned *)0x0e007000u;
+  /* Installs over USB (fogona-host bundle-push): a control page and a 64 KiB
+   * data window, filled here by endpoint 0's DMA and read by the Open Runtime
+   * at 0x09500000 (runtime/open/mod.rs `usb_installs`), as USB Diagnostics
+   * fills them on the G Pure. The socket pages also listed at 0x09500000 go
+   * to the network bridge (net_task), not the Open Runtime. */
+  for (unsigned i = 0; i < 17u; i++) {
+    seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, &bootstrap, FG_VA_INSTALL + i * PAGE, seL4_AllRights);
+    map_shared(frame, t, 0x09500000u + i * PAGE, seL4_AllRights);
+    if (i) fg_install_pa[i - 1] = seL4_ARM_Page_GetAddress(frame).paddr;
+  }
+  memset((void *)FG_VA_INSTALL, 0, 17u * PAGE);
+  fg_dcache_flush(FG_VA_INSTALL, FG_VA_INSTALL + 17u * PAGE);
+  fg_install_mapped = 1;
   fg_bar(4, tk_ready ? 0xff38df82u : 0xffffd030u); /* green if tk_ready=1, yellow if tk_ready=0 */
   fg_wire_stage = 6;
   mapping = t;
