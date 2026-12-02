@@ -1020,7 +1020,8 @@ static struct device_page devices[] = {
     {POWER, 0x49002000, 0x09000000, 0},
     // The device root key blob (tools/root_key.py), for Storage alone.
     {STORAGE, 0x49003000, 0x0b004000, 0},
-#if VM_AARCH64
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
+    // Not on Fogona, whose socket pages are at 0x09400000-0x0964d000.
     // Installs from the Mac (tools/emulator_push.py, run.py
     // VIOLET_EMULATOR_BUNDLE): the handset's USB install window, a control
     // page and 64 KiB of data, at the same place in the Open Runtime
@@ -1510,7 +1511,9 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   unsigned status = create(ram, seL4_ARM_SmallPageObject);
   map_shared(status, pm, PM_STATUS, seL4_AllRights);
   map_shared(status, t, OPEN_PM_STATUS, seL4_CanRead);
-#if VM_AARCH64
+  // Not on Fogona: its supervisor's USB controller pages are at 0x0e000000
+  // (fogona_supervisor.h FG_VA_DWC3_C000) and its catalog at 0x09700000.
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
   map_shared(status, &bootstrap, PM_STATUS_VIEW, seL4_CanRead);
   pm_status_view = true;
 #endif
