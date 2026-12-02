@@ -57,6 +57,35 @@ impl Runtime {
         }
     }
 
+    /// Poll the isolated Fingerprint service's shared state page for Level 1
+    /// capacitive Finger-ID button transitions and deliver KEY_FINGER events
+    /// to the foreground app when unlocked and uncovered.
+    pub fn fp_tick(&mut self) {
+        if !super::device::fp::present(self.fp) {
+            return;
+        }
+        let seq = super::device::fp::touch_seq();
+        if seq == self.fp_touch_seen {
+            return;
+        }
+        let delta = seq.wrapping_sub(self.fp_touch_seen);
+        self.fp_touch_seen = seq;
+        if !self.focused || trusted_ui::covers() {
+            return;
+        }
+        let Some(fg) = self.foreground else { return };
+        let ts = sys::now_ns() / 1000;
+        if super::device::fp::touch_down() {
+            self.event(fg, InputEvent { timestamp_us: ts, kind: EVENT_KEY_DOWN, code: KEY_FINGER, x: 0, y: 0, value: 1 });
+        } else {
+            if delta >= 2 {
+                self.event(fg, InputEvent { timestamp_us: ts, kind: EVENT_KEY_DOWN, code: KEY_FINGER, x: 0, y: 0, value: 1 });
+            }
+            let (gesture, hold_ms) = super::device::fp::gesture();
+            self.event(fg, InputEvent { timestamp_us: ts, kind: EVENT_KEY_UP, code: KEY_FINGER, x: gesture as i32, y: 0, value: hold_ms as i32 });
+        }
+    }
+
     pub(super) fn screen_off(&mut self) {
         // With a passcode set, the trusted UI's lock screen is what comes back.
         trusted_ui::screen_off();

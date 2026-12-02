@@ -689,6 +689,13 @@ fn draw_vector_icon(c: &mut Canvas, f: &Fonts, name: &str, title: &str, r: Rect)
             c.round_rect(Rect::new(cx as i32 - 34, cy as i32 - 22, cx as i32 + 12, cy as i32 + 2), 12.0, GOOD);
             c.round_rect(Rect::new(cx as i32 - 12, cy as i32 + 2, cx as i32 + 34, cy as i32 + 26), 12.0, COBALT);
         }
+        // Finger ID — Swiss concentric biometric ridge arcs + vermilion core
+        "fingerid" => {
+            c.arc(cx, cy + 4.0, 31.0, 4.4, PI * 0.92, PI * 2.08, HERO_DARK);
+            c.arc(cx, cy + 4.0, 21.5, 4.4, PI * 0.85, PI * 2.15, COBALT);
+            c.arc(cx, cy + 4.0, 12.0, 4.4, PI * 0.78, PI * 2.22, VERMILION);
+            c.circle(cx, cy + 4.0, 4.5, VERMILION);
+        }
         // Settings — two bold Swiss slider tracks (obsidian top + vermilion bottom)
         "settings" => {
             // Top track + obsidian knob right

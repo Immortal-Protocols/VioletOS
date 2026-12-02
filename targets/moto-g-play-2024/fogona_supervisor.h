@@ -19,7 +19,8 @@
  *                                       Open Runtime pool piece 2 (0xc8000000 128M),
  *                                       /apps initfs + surfaces (0xd0000000..0xd6ffffff),
  *                                       Open Runtime pool pieces 3 & 0 (0xd8000000 128M, 0xe0000000 256M),
- *                                       Camera frames + DMA (0xf0000000..0xf0ffffff)
+ *                                       Camera frames + DMA (0xf0000000..0xf0ffffff),
+ *                                       Fingerprint TA + SHM (0xf2000000..0xf2bfffff)
  *   Bank C Hi [0x100000000, 0x140000000): Open Runtime pool pieces 4 & 5 (2 x 512M).
  */
 
@@ -46,6 +47,8 @@ enum {
   FG_PA_OPEN_LOG    = 0xc5220000u,
   FG_PA_APPS        = 0xd0000000u,
   FG_PA_CAMERA      = 0xf0000000u,
+  FG_PA_FP_TA       = 0xf2000000u,
+  FG_PA_FP_SHM      = 0xf2400000u,
 
   /* Supervisor-private VAs (clear of 0x00100000..0x0c100000). */
   FG_VA_DWC3_C000   = 0x0e000000u,
@@ -59,6 +62,8 @@ enum {
   FG_VA_PHY_BUS     = 0x0e009000u,
   FG_VA_PHY_REF     = 0x0e00a000u,
   FG_VA_USB_PHY     = 0x0e00b000u,
+  FG_VA_FP_STATUS   = 0x0e00e000u,
+  FG_VA_FP_CMD      = 0x0e00f000u,
   FG_VA_OPEN_LOG    = 0x0e010000u,
   FG_VA_TOUCH_MBOX  = 0x0e011000u,
   FG_VA_LOG         = 0x0e020000u,
@@ -95,6 +100,11 @@ static struct device_page fg_low_devices[] = {
     {CAMERA, 0x00541000u, 0x09000000u, 0}, /* GPIO 65: camera_ldo_50m_dvdd */
     {CAMERA, 0x00544000u, 0x0901b000u, 0}, /* GPIO 68: camera_ldo_8m_avdd (front) */
     {TOUCH, FG_PA_TLMM_GPIO80,        0x09003000u, 0},
+#ifdef FOGONA_FP_SERVICE
+    {FINGERPRINT, 0x00553000u,        0x09000000u, 0}, /* GPIO 83: FP IRQ */
+    {FINGERPRINT, 0x00968000u,        0x09001000u, 0}, /* GPIO 104: FP RST */
+    {FINGERPRINT, 0x0096c000u,        0x09002000u, 0}, /* GPIO 108: FP LDO_EN */
+#endif
     {CAMERA, 0x00d12000u, 0x09001000u, 0}, /* GPIO 18: CAM_RESET0 */
     {CAMERA, 0x00d13000u, 0x0901c000u, 0}, /* GPIO 19: CAM_RESET1 (front) */
     {CAMERA, 0x00d14000u, 0x09002000u, 0}, /* GPIO 20: CAMIF_MCLK0 */
@@ -271,6 +281,9 @@ static unsigned fg_reset_error;
 static volatile unsigned fg_mark_attempts, fg_mark_result;
 static volatile unsigned *fg_power_sample;
 static volatile const unsigned *fg_accel_sample;
+static volatile const unsigned *fg_fp_status;
+static volatile unsigned *fg_fp_cmd;
+static unsigned fg_fp_usb_seq;
 static unsigned fg_usb_configured;
 static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
 /* The install window (fogona_open_memory): its data pages' addresses for
@@ -750,6 +763,21 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "touch_xy     ", ((unsigned long)tm[5] << 16) | (tm[6] & 0xffffu));
     p = fg_append_kv(dst, p, cap, "touch_down   ", tm[7]);
   }
+  if (fg_fp_status && fg_fp_status[0] == 0x31305046u) {
+    p = fg_append_kv(dst, p, cap, "fp_state     ", fg_fp_status[1]);
+    p = fg_append_kv(dst, p, cap, "fp_hwid      ", fg_fp_status[2]);
+    p = fg_append_kv(dst, p, cap, "fp_gpio83    ", fg_fp_status[3]);
+    p = fg_append_kv(dst, p, cap, "fp_touch_dn  ", fg_fp_status[4]);
+    p = fg_append_kv(dst, p, cap, "fp_touch_seq ", fg_fp_status[5]);
+    p = fg_append_kv(dst, p, cap, "fp_gesture   ", ((unsigned long)fg_fp_status[6] << 32) | fg_fp_status[7]);
+    p = fg_append_kv(dst, p, cap, "fp_enrolled  ", fg_fp_status[8]);
+    p = fg_append_kv(dst, p, cap, "fp_op_stat   ", ((unsigned long)fg_fp_status[15] << 32) | fg_fp_status[16]);
+    p = fg_append_kv(dst, p, cap, "fp_enrol_rem ", ((unsigned long)fg_fp_status[18] << 32) | fg_fp_status[17]);
+    p = fg_append_kv(dst, p, cap, "fp_last_id   ", fg_fp_status[19]);
+    p = fg_append_kv(dst, p, cap, "fp_db_bytes  ", ((unsigned long)fg_fp_status[22] << 32) | fg_fp_status[21]);
+    p = fg_append_kv(dst, p, cap, "fp_err       ", fg_fp_status[23]);
+    p = fg_append_kv(dst, p, cap, "fp_km_hat    ", ((unsigned long)fg_fp_status[25] << 16) | fg_fp_status[26]);
+  }
   if (report) {
     p = fg_append_kv(dst, p, cap, "report[0]    ", report[0]);
     p = fg_append_kv(dst, p, cap, "report[1]    ", report[1]);
@@ -960,6 +988,15 @@ static void fg_handle_setup(void) {
         fg_ep0_trb(0, data ? fg_install_pa[at >> 12] : fg_pa_ep0 + 256, space, 5);
         return;
       }
+    }
+    if (bReq == 0x56) {
+      /* Fingerprint service control command: wVal = op, wIdx = arg. */
+      if (fg_fp_cmd) {
+        fg_fp_cmd[17] = wVal;
+        fg_fp_cmd[18] = wIdx;
+        __atomic_store_n((unsigned *)&fg_fp_cmd[16], ++fg_fp_usb_seq, __ATOMIC_RELEASE);
+      }
+      fg_ep0_state = 2; return;
     }
     if (bReq == 0x5e) { fg_reset_mode = 2; fg_ep0_state = 2; return; }
     if (bReq == 0x5f) { fg_reset_mode = 1; fg_ep0_state = 2; return; }
@@ -1356,6 +1393,46 @@ static void fg_radio_window(unsigned pa, unsigned bytes, seL4_CapRights_t rights
 }
 #endif
 
+#ifdef FOGONA_FP_SERVICE
+static struct {
+  unsigned pa, va, count, bits;
+  seL4_CPtr first;
+  seL4_CapRights_t rights;
+  seL4_ARM_VMAttributes attrs;
+} fg_fp_windows[8];
+static unsigned fg_fp_count;
+
+static void fg_fp_carve(unsigned pa, unsigned va, unsigned bytes,
+                        seL4_CapRights_t rights, seL4_ARM_VMAttributes attrs) {
+  mapping = &bootstrap;
+  while (bytes) {
+    unsigned bits = 21;
+    while ((1u << bits) > bytes || (pa & ((1u << bits) - 1))) --bits;
+    if (fg_fp_count == sizeof(fg_fp_windows) / sizeof(fg_fp_windows[0])) stop();
+    map_device_rights(pa, pa, bits, rights);
+    unsigned i = fg_fp_count++;
+    fg_fp_windows[i].pa = pa;
+    fg_fp_windows[i].va = va;
+    fg_fp_windows[i].first = WINDOW_FIRST;
+    fg_fp_windows[i].count = WINDOW_COUNT;
+    fg_fp_windows[i].bits = window_bits;
+    fg_fp_windows[i].rights = rights;
+    fg_fp_windows[i].attrs = attrs;
+    pa += 1u << bits;
+    va += 1u << bits;
+    bytes -= 1u << bits;
+  }
+}
+#endif
+
+static void fogona_fp_attach(seL4_CPtr state_frame, seL4_CPtr cmd_frame) {
+  map_shared(state_frame, &bootstrap, FG_VA_FP_STATUS, seL4_CanRead);
+  map_shared(cmd_frame, &bootstrap, FG_VA_FP_CMD, seL4_AllRights);
+  fg_fp_status = (volatile const unsigned *)FG_VA_FP_STATUS;
+  fg_fp_cmd = (volatile unsigned *)FG_VA_FP_CMD;
+  fg_fp_usb_seq = 0;
+}
+
 static void fogona_wire_devices(void) {
   fg_usb_ready = 0;
   fg_usb_polls = 0;
@@ -1365,6 +1442,8 @@ static void fogona_wire_devices(void) {
   fg_fb_top_mapped = 0;
   fg_osm_mapped = 0;
   fg_tsens_mapped = 0;
+  fg_fp_status = 0;
+  fg_fp_cmd = 0;
   fg_wire_stage = 1;
 
   /* OSM CPUFREQ domains in Mid UT [0x0f400000, 0x0f800000), ascending, RW uncached Device. */
@@ -1518,6 +1597,33 @@ static void fogona_map_devices(void) {
   /* seL4 checks a nonzero SMC badge against the requested function ID. */
   check(seL4_CNode_Mint(procs[POWER].task.caps, 14, CAP_BITS, seL4_CapInitThreadCNode,
                         seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0xc2000902u));
+#ifdef FOGONA_FP_SERVICE
+  if (procs[FINGERPRINT].task.pd) {
+    /* Least-privilege badged SMC caps for FINGERPRINT (slots 16..27 + 6..8;
+     * leaves FAULT_SLOT=15, FP_SLOT_STORAGE=5, TK_WAIT_SLOT=29, TK_KICK_SLOT=30, REPLY_SLOT=31 clear). */
+    static const struct { unsigned slot, id; } fp_smc_caps[14] = {
+      {16u, 0x00000001u}, /* QCOM_SCM_INTERRUPTED */
+      {17u, 0x42000c1cu}, /* SHMBRIDGE_ENABLE */
+      {18u, 0x42000c1eu}, /* SHMBRIDGE_CREATE */
+      {19u, 0x42000c1du}, /* SHMBRIDGE_DELETE */
+      {20u, 0x42002402u}, /* WAITQ_RESUME */
+      {21u, 0x42002403u}, /* WAITQ_ACK */
+      {22u, 0x72000101u}, /* QSEOS_APP_START */
+      {23u, 0x72000102u}, /* QSEOS_APP_SHUTDOWN */
+      {24u, 0x72000103u}, /* QSEOS_APP_LOOKUP */
+      {25u, 0x70000001u}, /* QSEOS_APP_SEND */
+      {26u, 0x70000006u}, /* QSEOS_APP_SEND_WL */
+      {27u, 0x72000203u}, /* QSEOS_LISTENER_RESP */
+      {6u,  0x72000201u}, /* QSEOS_LISTENER_REGISTER (legacy synchronous 0xEE02) */
+      {8u,  0x72000202u}, /* QSEOS_LISTENER_DEREGISTER */
+    };
+    for (unsigned s = 0; s < 14u; ++s) {
+      check(seL4_CNode_Mint(procs[FINGERPRINT].task.caps, fp_smc_caps[s].slot, CAP_BITS,
+                            seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                            seL4_AllRights, fp_smc_caps[s].id));
+    }
+  }
+#endif
   fg_wire_stage = 4;
   fg_bar(3, 0xff38df82u);
 #ifndef FOGONA_WLAN_LOADER
@@ -1762,6 +1868,29 @@ static void fogona_display_map(void) {
   __asm__ volatile("dsb sy" ::: "memory");
   fg_trace->magic = FG_TRACE_MAGIC;
   fg_log_mapped = 1;
+#ifdef FOGONA_FP_SERVICE
+  if (procs[FINGERPRINT].task.pd) {
+    /* Carve and map strictly ascending PA inside [0xf0000000, 0xf4000000) after
+     * Camera (0xf0000000..0xf0ffffff), leaving 0xf1000000..0xf1ffffff clear and
+     * staying below kernel RAM at 0xf4000000:
+     *   0xf2000000..0xf23fffff (4 MiB RO cacheable): signed fpctzapp.fpta staged by loader
+     *   0xf2400000..0xf2bfffff (8 MiB RW uncached):  SHMBridge DMA region */
+    fg_fp_count = 0;
+    fg_fp_carve(FG_PA_FP_TA, 0x0a000000u, 0x00400000u,
+                seL4_CanRead, seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever);
+    fg_fp_carve(FG_PA_FP_SHM, 0x0b000000u, 0x00800000u,
+                seL4_AllRights, seL4_ARM_ExecuteNever);
+    for (unsigned i = 0; i < fg_fp_count; ++i) {
+      for (unsigned j = 0; j < fg_fp_windows[i].count; ++j) {
+        seL4_CPtr frame = fg_fp_windows[i].first + j;
+        unsigned va = fg_fp_windows[i].va + (j << fg_fp_windows[i].bits);
+        check(seL4_ARM_Page_Unmap(frame));
+        check(seL4_ARM_Page_Map(frame, procs[FINGERPRINT].task.pd, va,
+                                fg_fp_windows[i].rights, fg_fp_windows[i].attrs));
+      }
+    }
+  }
+#endif
   fg_wire_stage = 9;
   fg_bar(6, 0xff38df82u);
 }

@@ -131,9 +131,9 @@ fn well_summed_nonsense_is_refused_not_obeyed() {
         let (words, out) = serve(e, 1, op, a, b, fields);
         assert_eq!((words[0], words[1], words[2], out.len()), (wire::REPLY_MAGIC, 1, wire::V_BAD, 0), "op {} a {} b {} {:?}", op, a, b, fields);
     };
-    // No such origin, no such capability (8 is reserved for pairing, 11 is past the last), wrong field counts.
+    // No such origin, no such capability (8 is reserved for pairing, 12 is past the last), wrong field counts.
     bad(&mut e, wire::OP_ASK, 3, Cap::Net as u8, &[b"home", b"caps: net"]);
-    bad(&mut e, wire::OP_ASK, 0, 11, &[b"home", b"caps: net"]);
+    bad(&mut e, wire::OP_ASK, 0, 12, &[b"home", b"caps: net"]);
     bad(&mut e, wire::OP_ASK, 0, 8, &[b"home", b"caps: net"]);
     bad(&mut e, wire::OP_ASK, 0, 0, &[b"home"]);
     bad(&mut e, wire::OP_ASK, 0, 0, &[b"home", b"caps: net", b"extra"]);
