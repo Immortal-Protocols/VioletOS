@@ -65,7 +65,9 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private let downlinkSpeechThreshold: Float = 0.008 // ~-42 dBFS raw OpenAI Live peak (blocks silence, keeps soft consonants)
     private let downlinkPrebufferBytes = 14400  // 300 ms opening jitter cushion @ 24 kHz s16le
     private let downlinkStreamBytes = 9600      // 200 ms chunks (2 x 4800B OpenAI Live deltas = 5 records/sec, 3x fewer audio_report ACKs)
-    private let downlinkGain: Float = 5.5       // ~+15 dB boost with smooth tanh soft-limiting
+    private let downlinkGain: Float = 1.8       // ~+5.1 dB clean speech gain (no static tanh overdrive)
+    private var downlinkEnv: Float = 0          // 24 kHz peak-hold envelope for clean linear limiting
+    private var downlinkHold: Int = 0           // 2 ms hold (48 samples @ 24 kHz) prevents vocal ripple distortion
     private var lastPartialSentAt = Date.distantPast
     private var lastStatusSent = ""
     private var lastModelLabel = "Bro"
@@ -150,6 +152,8 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         downlinkBuffer.removeAll(keepingCapacity: true)
         downlinkPrebuffered = false
         downlinkHangover = 0
+        downlinkEnv = 0
+        downlinkHold = 0
         suppressDownlinkUntilNextTurn = false
         suppressedSilentChunks = 0
     }
@@ -278,23 +282,48 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         return peak
     }
 
-    private func boostDownlinkPCM(_ pcm24k: Data, applyBoost: Bool) -> Data {
-        guard applyBoost else { return pcm24k }
+    /// Clean linear speech boost + peak-hold envelope limiter targeting -2.85 dBFS (0.72),
+    /// eliminating static tanh harmonic overdrive and keeping Bro out of µ-law's coarsest bins.
+    private func boostDownlinkPCM(_ pcm24k: Data) -> Data {
         let count = pcm24k.count / 2
         var out = Data(count: count * 2)
         let g = downlinkGain
+        let ceilLevel: Float = 0.72
+        let hardCeil: Float = 0.80
+        let head = hardCeil - ceilLevel
+        var env = downlinkEnv
+        var hold = downlinkHold
         pcm24k.withUnsafeBytes { raw in
             out.withUnsafeMutableBytes { dst in
                 let s = raw.bindMemory(to: Int16.self)
                 let d = dst.bindMemory(to: Int16.self)
                 for i in 0..<count {
-                    let norm = (Float(Int16(littleEndian: s[i])) / 32768.0) * g
-                    // Smooth tanh limiter so quiet speech gets loud while peaks never harshly clip
-                    let shaped = tanh(norm)
-                    d[i] = Int16(max(-32700, min(32700, shaped * 32700.0))).littleEndian
+                    var x = (Float(Int16(littleEndian: s[i])) / 32768.0) * g
+                    let mag = abs(x)
+                    if mag >= env {
+                        env += (mag - env) * 0.25   // ~0.17 ms fast attack @ 24 kHz
+                        hold = 48                    // 2.0 ms peak-hold eliminates ripple
+                    } else if hold > 0 {
+                        hold -= 1
+                    } else {
+                        env += (mag - env) * 0.0005 // ~83 ms smooth release
+                    }
+                    if env > ceilLevel {
+                        x *= ceilLevel / env
+                    }
+                    // C1 soft safety catch for the first <0.2 ms of an instantaneous transient
+                    let ax = abs(x)
+                    if ax > ceilLevel {
+                        let over = ax - ceilLevel
+                        let shaped = ceilLevel + (head * over) / (over + head)
+                        x = x < 0 ? -shaped : shaped
+                    }
+                    d[i] = Int16(max(-32700, min(32700, x * 32767.0))).littleEndian
                 }
             }
         }
+        downlinkEnv = env
+        downlinkHold = hold
         return out
     }
 
@@ -313,6 +342,8 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             onPCM(segment, tail)
         }
         downlinkPrebuffered = false
+        downlinkEnv = 0
+        downlinkHold = 0
         if speaking {
             speaking = false
             emitStatus("listening")
@@ -365,7 +396,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             onBus(["kind": "rose_audio_start"])
         }
 
-        downlinkBuffer.append(boostDownlinkPCM(pcm24k, applyBoost: isAudible))
+        downlinkBuffer.append(boostDownlinkPCM(pcm24k))
         if !downlinkPrebuffered {
             if downlinkBuffer.count >= downlinkPrebufferBytes {
                 downlinkPrebuffered = true
@@ -626,6 +657,8 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         downlinkBuffer.removeAll(keepingCapacity: true)
         downlinkPrebuffered = false
         downlinkHangover = 0
+        downlinkEnv = 0
+        downlinkHold = 0
         suppressDownlinkUntilNextTurn = true
         suppressedSilentChunks = 0
         speaking = false
