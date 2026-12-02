@@ -411,7 +411,7 @@ impl Gpu {
         }
 
         // Wait briefly if ring is nearly full.
-        let needed = (nr_cmds as u32) * 4 + 20;
+        let needed = (nr_cmds as u32) * 4 + 24;
         let start = unsafe { ticks() };
         let wait_ticks = 200u32.saturating_mul(unsafe { ticks_per_ms }.max(1));
         while self.rb_free_dwords() < needed {
@@ -424,7 +424,10 @@ impl Gpu {
         self.next_seqno = self.next_seqno.wrapping_add(1).max(1);
         let seqno = self.next_seqno;
 
-        // Invalidate CCU color/depth before running user IB1s.
+        // Invalidate UCHE L2 (0x31 = CACHE_INVALIDATE) + CCU color/depth before user IB1s
+        // so VFD/SP/TPL1 always see fresh CPU-written vertex, uniform, and shader BO data.
+        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
+        self.rb_emit(0x31); // CACHE_INVALIDATE (UCHE L2)
         self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
         self.rb_emit(0x19); // PC_CCU_INVALIDATE_COLOR
         self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));

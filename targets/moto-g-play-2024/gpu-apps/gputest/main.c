@@ -351,8 +351,8 @@ int main(void) {
             uint64_t dt = now_us() - win_t0;
             double fps = dt ? (double)win_frames * 1e6 / (double)dt : 0.0;
             double frame_ms = (double)(now_us() - f0) / 1000.0;
-            printf("gputest: frame=%llu fence=%u gpu_us=%llu frame_ms=%.1f fps=%.1f center=0x%08x bg=0x%08x\n",
-                   (unsigned long long)frame, sub.fence,
+            printf("gputest: frame=%llu fence=%u theta=%.2f gpu_us=%llu frame_ms=%.1f fps=%.1f center=0x%08x bg=0x%08x\n",
+                   (unsigned long long)frame, sub.fence, (double)theta,
                    (unsigned long long)(win_gpu_us / win_frames),
                    frame_ms, fps, center_px, bg_px);
             fflush(stdout);
@@ -374,7 +374,7 @@ int main(void) {
         }
 
         frame++;
-        theta += 0.045f;
+        theta += 0.10f;
         if (theta >= 6.2831853f) theta -= 6.2831853f;
     }
     return 0;
