@@ -55,6 +55,16 @@ final class AgentModel: ObservableObject {
     @Published private(set) var locomoRunning = false
     private var locomoRegistration: URL { support.appendingPathComponent("locomo-plugin") }
 
+    @Published var phoneApps: [PhoneApp] = []
+    @Published var phoneAppsFreeBytes: Int64?
+    @Published var phoneAppsPythonInstalled: Bool?
+    @Published var phoneAppsSyncing = false
+    @Published var activeMirrorFrame: NSImage?
+    @Published var activeMirrorPackage: String?
+    @Published var activeMirrorStatus = ""
+    @Published var activeMirrorError: String?
+    lazy var macRunner = MacAppRunner(support: support, repo: repo, workspace: workspace)
+
     private var saved: Saved
     private let identity: Curve25519.Signing.PrivateKey
     private var link: PhoneLink!
@@ -178,6 +188,7 @@ final class AgentModel: ObservableObject {
         if let raw = saved.backend, let kind = AgentBackendKind(rawValue: raw) {
             backendKind = kind
         }
+        loadCachedPhoneApps()
         log("Violet Agent started; Mac key \(identity.publicKey.rawRepresentation.hex.prefix(16)); repo \(repo.path); backend \(backendKind.rawValue)")
     }
 
@@ -795,6 +806,12 @@ final class AgentModel: ObservableObject {
             Store.save(saved)
             phone = nil
             online = false
+            phoneApps = []
+            phoneAppsFreeBytes = nil
+            activeMirrorFrame = nil
+            activeMirrorPackage = nil
+            activeMirrorError = nil
+            macRunner.stop()
             log("unpaired")
         }
     }
@@ -825,6 +842,7 @@ final class AgentModel: ObservableObject {
                 let interrupted = installs
                 installs.removeAll()
                 for (name, (_, done)) in interrupted { log("install of \(name) cut off"); done(["ok": false, "error": "the phone went offline during the transfer"]) }
+                phoneAppsSyncing = false
                 phonePython = nil
                 phonePythonHTTPS = nil
                 phoneArch = nil
@@ -840,6 +858,9 @@ final class AgentModel: ObservableObject {
                     hello["locomo_token"] = LocomoServer.shared.token
                 }
                 link.send(hello)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    self?.refreshPhoneApps()
+                }
                 sayPending()
                 if CommandLine.arguments.contains("--unpair-remote") {
                     log("unpairing (--unpair-remote)")
@@ -1125,12 +1146,18 @@ final class AgentModel: ObservableObject {
             if let (_, done) = installs.removeValue(forKey: name) {
                 done(o)
             }
+            if o["ok"] as? Bool == true, name != "python" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refreshPhoneApps() }
+            }
         case "apps":
             if !appLists.isEmpty { appLists.removeFirst()(o) }
         case "uninstalled":
             let name = o["name"] as? String ?? ""
             log("the phone removed \(name): \(o["ok"] ?? false)")
             removals.removeValue(forKey: name)?(o)
+            if o["ok"] as? Bool == true {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.refreshPhoneApps() }
+            }
         case "phone_result":
             if let id = o["id"] as? Int { phoneCalls.removeValue(forKey: id)?(o) }
         case "opened":
@@ -1251,6 +1278,7 @@ final class AgentModel: ObservableObject {
         if state == "listening" && building != nil { state = "building" }
         activity = state
         link.send(["t": "state", "state": state])
+        macRunner.updateAgentState(ui: hostAgentUIString(), line: hostAgentLineString())
     }
 
     private func install(_ args: [String: Any], fromBuilder: Bool = false, _ done: @escaping (Bool, String) -> Void) {
@@ -1527,6 +1555,264 @@ final class AgentModel: ObservableObject {
         if let d = try? JSONSerialization.data(withJSONObject: s, options: .prettyPrinted) {
             try? d.write(to: support.appendingPathComponent("status.json"))
         }
+    }
+
+    // MARK: - Phone Apps & Live Control
+
+    private struct CachedAppsPayload: Codable {
+        var apps: [PhoneApp]
+        var freeBytes: Int64?
+        var pythonInstalled: Bool?
+    }
+
+    private func appsCacheURL(for phoneKey: String) -> URL {
+        support.appendingPathComponent("apps-cache-\(phoneKey.prefix(12)).json")
+    }
+
+    private func loadCachedPhoneApps() {
+        guard let key = phone?.key,
+              let data = try? Data(contentsOf: appsCacheURL(for: key)),
+              let cached = try? JSONDecoder().decode(CachedAppsPayload.self, from: data) else { return }
+        phoneApps = cached.apps
+        phoneAppsFreeBytes = cached.freeBytes
+        phoneAppsPythonInstalled = cached.pythonInstalled
+    }
+
+    private func saveCachedPhoneApps() {
+        guard let key = phone?.key else { return }
+        let payload = CachedAppsPayload(apps: phoneApps, freeBytes: phoneAppsFreeBytes, pythonInstalled: phoneAppsPythonInstalled)
+        if let data = try? JSONEncoder().encode(payload) {
+            try? data.write(to: appsCacheURL(for: key), options: .atomic)
+        }
+    }
+
+    func refreshPhoneApps() {
+        guard online, !phoneAppsSyncing else { return }
+        phoneAppsSyncing = true
+        let activeKey = phone?.key
+
+        var installedRaw: [(name: String, title: String, bytes: Int)] = []
+        var freeBytes: Int64?
+        var pyInstalled: Bool?
+        var homeRaw: [(package: String, label: String)] = []
+        var gotApps = false
+        var gotHome = false
+
+        func finishIfReady() {
+            guard gotApps && gotHome else { return }
+            phoneAppsSyncing = false
+            guard phone?.key == activeKey else { return }
+            let merged = PhoneAppCatalog.merge(homeApps: homeRaw, installed: installedRaw, running: [])
+            if !merged.isEmpty {
+                phoneApps = merged
+                phoneAppsFreeBytes = freeBytes
+                phoneAppsPythonInstalled = pyInstalled
+                saveCachedPhoneApps()
+                log("apps: synced \(merged.count) phone apps")
+            }
+        }
+
+        // 1. Installed package metadata (`{"t":"apps"}`)
+        var handledApps = false
+        appLists.append { o in
+            guard !handledApps else { return }
+            handledApps = true
+            let list = o["apps"] as? [[String: Any]] ?? []
+            installedRaw = list.compactMap { item in
+                guard let name = item["name"] as? String else { return nil }
+                return (name, item["title"] as? String ?? name, item["bytes"] as? Int ?? 0)
+            }
+            if let f = o["free"] as? Int64 { freeBytes = f }
+            else if let f = o["free"] as? Int { freeBytes = Int64(f) }
+            if let py = o["python"] as? Bool { pyInstalled = py }
+            gotApps = true
+            finishIfReady()
+        }
+        link.send(["t": "apps"])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            guard !handledApps else { return }
+            handledApps = true
+            gotApps = true
+            finishIfReady()
+        }
+
+        // 2. Full `/apps/.home` listing (`list_apps`) including built-in apps (`ladybird`, `settings`, etc.)
+        let listId = nextPhoneCall
+        nextPhoneCall += 1
+        phoneCalls[listId] = { o in
+            let res = o["result"] as? [String: Any] ?? [:]
+            let list = res["apps"] as? [[String: Any]] ?? []
+            homeRaw = list.compactMap { item in
+                guard let pkg = item["package"] as? String else { return nil }
+                return (pkg, item["label"] as? String ?? pkg)
+            }
+            gotHome = true
+            finishIfReady()
+        }
+        link.send(["t": "phone", "id": listId, "action": "list_apps", "args": [String: Any]()])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.phoneCalls.removeValue(forKey: listId)?(["result": ["status": "timeout"]])
+        }
+    }
+
+    func openAppOnPhone(_ name: String, completion: ((Bool, NSImage?, String?, String?) -> Void)? = nil) {
+        guard online else {
+            completion?(false, nil, nil, "Phone is offline.")
+            return
+        }
+        activeMirrorError = nil
+        activeMirrorStatus = "Opening \(name) on phone…"
+        let callId = nextPhoneCall
+        nextPhoneCall += 1
+        phoneCalls[callId] = { [weak self] o in
+            guard let self else { return }
+            let res = o["result"] as? [String: Any] ?? [:]
+            let status = res["status"] as? String ?? "failed"
+            if status == "opened" {
+                let obs = res["observation"] as? [String: Any] ?? [:]
+                let parsed = self.applyScreenshotObservation(obs)
+                completion?(true, parsed.image, parsed.package, parsed.error)
+            } else {
+                let reason = res["reason"] as? String ?? res["errorCode"] as? String ?? "Could not open \(name)."
+                self.activeMirrorError = reason
+                self.activeMirrorStatus = ""
+                completion?(false, nil, nil, reason)
+            }
+        }
+        link.send(["t": "phone", "id": callId, "action": "open_app", "args": ["app": name]])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+            self?.phoneCalls.removeValue(forKey: callId)?(["result": ["status": "timeout", "reason": "Timed out opening \(name)"]])
+        }
+    }
+
+    func capturePhoneScreen(_ completion: @escaping (Bool, String?) -> Void) {
+        guard online else {
+            completion(false, "Phone is offline.")
+            return
+        }
+        let callId = nextPhoneCall
+        nextPhoneCall += 1
+        phoneCalls[callId] = { [weak self] o in
+            guard let self else { return }
+            let res = o["result"] as? [String: Any] ?? [:]
+            let parsed = self.applyScreenshotObservation(res)
+            if parsed.image != nil {
+                completion(true, nil)
+            } else {
+                completion(false, parsed.error ?? "Screen unavailable.")
+            }
+        }
+        link.send(["t": "phone", "id": callId, "action": "screenshot", "args": [String: Any]()])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            self?.phoneCalls.removeValue(forKey: callId)?(["result": ["status": "timeout", "errorCode": "Phone screenshot timed out"]])
+        }
+    }
+
+    private func applyScreenshotObservation(_ obs: [String: Any]) -> (image: NSImage?, package: String?, dw: Int, dh: Int, error: String?) {
+        let status = obs["status"] as? String ?? ""
+        if status == "ok",
+           let b64 = obs["imageBase64"] as? String,
+           let data = Data(base64Encoded: b64),
+           let img = NSImage(data: data) {
+            let pkg = obs["packageName"] as? String
+            let dw = obs["displayWidth"] as? Int ?? 720
+            let dh = obs["displayHeight"] as? Int ?? 1600
+            activeMirrorFrame = img
+            if let pkg { activeMirrorPackage = pkg }
+            activeMirrorError = nil
+            activeMirrorStatus = ""
+            return (img, pkg, dw, dh, nil)
+        }
+        let err = obs["errorCode"] as? String ?? obs["reason"] as? String ?? "Screen unavailable"
+        activeMirrorError = err
+        activeMirrorStatus = ""
+        return (nil, nil, 720, 1600, err)
+    }
+
+    func sendPhoneGesture(points: [Int], completion: @escaping (Bool, String?) -> Void) {
+        guard online else {
+            completion(false, "Phone is offline.")
+            return
+        }
+        let callId = nextPhoneCall
+        nextPhoneCall += 1
+        phoneCalls[callId] = { o in
+            let res = o["result"] as? [String: Any] ?? [:]
+            let ok = res["status"] as? String == "gesture_dispatched"
+            let reason = res["reason"] as? String ?? res["errorCode"] as? String
+            completion(ok, ok ? nil : (reason ?? "Gesture failed"))
+        }
+        link.send(["t": "phone", "id": callId, "action": "gesture", "args": ["points": points]])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.phoneCalls.removeValue(forKey: callId)?(["result": ["status": "timeout", "reason": "Gesture timed out"]])
+        }
+    }
+
+    func sendPhoneHome(_ completion: ((Bool) -> Void)? = nil) {
+        guard online else {
+            completion?(false)
+            return
+        }
+        let callId = nextPhoneCall
+        nextPhoneCall += 1
+        phoneCalls[callId] = { o in
+            let res = o["result"] as? [String: Any] ?? [:]
+            completion?(res["status"] as? String == "action_accepted")
+        }
+        link.send(["t": "phone", "id": callId, "action": "home", "args": [String: Any]()])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.phoneCalls.removeValue(forKey: callId)?(["result": ["status": "timeout"]])
+        }
+    }
+
+    func uninstallPhoneApp(_ name: String, completion: @escaping (Bool, String) -> Void) {
+        guard online else {
+            completion(false, "Phone is offline.")
+            return
+        }
+        removals[name] = { o in
+            let ok = o["ok"] as? Bool ?? false
+            completion(ok, ok ? "Removed \(name)" : (o["error"] as? String ?? "Could not uninstall \(name)"))
+        }
+        link.send(["t": "uninstall", "name": name])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+            if let done = self?.removals.removeValue(forKey: name) {
+                done(["ok": false, "error": "The phone did not answer."])
+            }
+        }
+    }
+
+    func hostAgentUIString() -> String {
+        let phase: String
+        switch activity {
+        case "speaking": phase = "speaking"
+        case "thinking", "building": phase = "connecting"
+        default: phase = speechState.lowercased().contains("muted") ? "muted" : (speechState.lowercased().contains("standby") ? "idle" : "listening")
+        }
+        return "1|\(phase)|0"
+    }
+
+    func hostAgentLineString() -> String {
+        let raw = lines.last?.text ?? speechState
+        return raw.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "~")
+    }
+
+    func triggerHostAgentCommand(_ verb: String) {
+        switch verb {
+        case "talk":
+            agent.setListening(true, explicitToggle: true, endSession: false)
+        case "mute":
+            agent.setListening(false, explicitToggle: true, endSession: false)
+        case "barge":
+            agent.interrupt()
+            agent.setListening(true, explicitToggle: true, endSession: false)
+        case "end":
+            agent.interrupt()
+            agent.setListening(false, explicitToggle: true, endSession: true)
+        default:
+            break
+        }
+        macRunner.updateAgentState(ui: hostAgentUIString(), line: hostAgentLineString())
     }
 }
 
