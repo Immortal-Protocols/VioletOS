@@ -565,6 +565,40 @@ reached the handset.
 The matching Motorola release contains the [restart sequence](https://github.com/MotorolaMobilityLLC/kernel-msm/blob/MMI-U1TFS34.100-35-14-1-21/drivers/power/reset/msm-poweroff.c#L438-L453)
 and the [PMIC restart-reason encoding](https://github.com/MotorolaMobilityLLC/kernel-msm/blob/MMI-U1TFS34.100-35-14-1-21/drivers/input/misc/qpnp-power-on.c#L435-L455).
 
+### Installing apps over USB
+
+`fogona-host bundle-push=NAME[:TITLE] < FILE.vbdl` installs a VBDL1 bundle
+into `/apps/NAME`, as `moto-package bundle-push` does on the Moto G Pure:
+
+```sh
+build/sel4/fogona/fogona-host "bundle-push=myapp:My App" < myapp.vbdl
+```
+
+The supervisor's USB worker offers a high-speed bulk OUT endpoint (EP1, 512-byte
+packets) alongside endpoint 0:
+1. The host sends request `0x4b`. The worker arms one 64 KiB bulk transfer as
+   sixteen chained TRBs, one per page of the install window.
+2. The host sends the block. A short final block ends the transfer.
+3. The host commits the block with `0x49` (file offset, length and name), and
+   reads `0x48` until the Open Runtime's done serial matches.
+
+The window is a control page plus 64 KiB of data, at `0x0e100000` in the
+supervisor and at `0x09500000` in the Open Runtime (`runtime/open/mod.rs`
+`usb_installs`). A commit that arrives before the controller reports its block
+waits for that report. Without the endpoint, the host falls back to 4 KiB
+control writes (`0x4a`). macOS leaves the device unconfigured, so
+`fogona-host` selects configuration 1, which also starts the endpoint.
+
+On December 1, 2026, a 48 MiB test bundle took 16.6 s to install (3.0 MB/s)
+over bulk, against 46 s over control writes. The bulk transfers themselves took
+1.3 s (about 38 MB/s). The Open Runtime's 64 KiB writes to `violetdata` took
+the rest, about 17 ms a block. While an install is running, the Open Runtime
+polls every millisecond, not every 16 or 50 ms.
+
+Installed apps get 128 MiB of the 500 MiB `violetdata` volume
+(`storage_layout.rs`), so a larger bundle, such as Ladybird's 254 MiB, needs a
+new layout first.
+
 ## Marking a healthy slot B
 
 The supervisor waits for the healthy-boot interval and for Storage to

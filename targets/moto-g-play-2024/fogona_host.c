@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int dump_req(libusb_device_handle *h, uint8_t req) {
@@ -93,6 +94,78 @@ int main(int argc, char **argv) {
             fclose(f);
             if (rc == 0) fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[2]);
         }
+    } else if (!strncmp(cmd, "bundle-push=", 12)) {
+        /* bundle-push=NAME[:TITLE] < FILE.vbdl, as moto-package's: each
+         * 64 KiB block as one bulk transfer on EP1 OUT after 0x4b (or, on an
+         * image without the endpoint, as 4 KiB control writes, 0x4a), then a
+         * commit (0x49) the Open Runtime acknowledges (0x48); an empty block
+         * ends it. */
+        const char *spec = cmd + 12, *colon = strchr(spec, ':');
+        char full[192];
+        int fl = colon ? snprintf(full, sizeof full, "bundle/%.*s\t%s", (int)(colon - spec), spec, colon + 1)
+                       : snprintf(full, sizeof full, "bundle/%s", spec);
+        if (fl < 8 || fl >= (int)sizeof full) { fprintf(stderr, "bundle-push=NAME[:TITLE] < FILE.vbdl\n"); rc = LIBUSB_ERROR_INVALID_PARAM; }
+        static unsigned char block[65536];
+        size_t total = 0;
+        unsigned char state[12];
+        int bulk = 0, active = 0;
+        struct libusb_config_descriptor *cfg = NULL;
+        /* macOS leaves a vendor-class device unconfigured: select the
+         * configuration, which also starts the handset's bulk endpoint. */
+        if (libusb_get_configuration(h, &active) == 0 && active != 1) libusb_set_configuration(h, 1);
+        if (libusb_get_active_config_descriptor(libusb_get_device(h), &cfg) == 0) {
+            const struct libusb_interface_descriptor *id = cfg->bNumInterfaces ? &cfg->interface[0].altsetting[0] : NULL;
+            for (int e = 0; id && e < id->bNumEndpoints; e++)
+                if (id->endpoint[e].bEndpointAddress == 0x01 && (id->endpoint[e].bmAttributes & 3) == 2)
+                    bulk = libusb_claim_interface(h, 0) == 0;
+            libusb_free_config_descriptor(cfg);
+        }
+        fprintf(stderr, "Sending over %s transfers\n", bulk ? "bulk" : "control");
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        while (rc >= 0) {
+            size_t n = 0, got;
+            while (n < sizeof block && (got = fread(block + n, 1, sizeof block - n, stdin)) > 0) n += got;
+            if (!n && !total) { fprintf(stderr, "bundle-push: empty input\n"); rc = LIBUSB_ERROR_INVALID_PARAM; break; }
+            if (n && bulk) {
+                int xfer = 0, w = libusb_control_transfer(h, 0x40, 0x4b, 0, 0, NULL, 0, 3000);
+                if (w < 0) { rc = w; break; }
+                w = libusb_bulk_transfer(h, 0x01, block, (int)n, &xfer, 5000);
+                if (w || xfer != (int)n) { fprintf(stderr, "\nbulk transfer failed (%d, %d of %zu)\n", w, xfer, n); rc = w ? w : LIBUSB_ERROR_IO; break; }
+            }
+            for (size_t at = 0; !bulk && at < n && rc >= 0; at += 4096) {
+                uint16_t len = n - at < 4096 ? (uint16_t)(n - at) : 4096;
+                int w = libusb_control_transfer(h, 0x40, 0x4a, (uint16_t)at, (uint16_t)(at >> 16), block + at, len, 3000);
+                if (w != len) rc = w < 0 ? w : LIBUSB_ERROR_IO;
+            }
+            if (rc < 0) break;
+            if (libusb_control_transfer(h, 0xc0, 0x48, 0, 0, state, 12, 3000) != 12) { rc = LIBUSB_ERROR_IO; break; }
+            uint32_t serial, done, result, fields[2] = {(uint32_t)total, (uint32_t)n};
+            memcpy(&serial, state, 4);
+            serial++;
+            unsigned char commit[208] = {0};
+            memcpy(commit, fields, 8);
+            memcpy(commit + 8, full, (size_t)fl);
+            int w = libusb_control_transfer(h, 0x40, 0x49, 0, 0, commit, (uint16_t)(8 + fl), 3000);
+            if (w != 8 + fl) { rc = w < 0 ? w : LIBUSB_ERROR_IO; break; }
+            for (int tries = 0;; tries++) {
+                if (libusb_control_transfer(h, 0xc0, 0x48, 0, 0, state, 12, 3000) == 12) {
+                    memcpy(&done, state + 4, 4);
+                    memcpy(&result, state + 8, 4);
+                    if (done == serial) { if (result) { fprintf(stderr, "\nThe Open Runtime refused the block at %zu\n", total); rc = LIBUSB_ERROR_IO; } break; }
+                }
+                if (tries > 30000) { fprintf(stderr, "\nThe Open Runtime did not take the block at %zu\n", total); rc = LIBUSB_ERROR_TIMEOUT; break; }
+                usleep(1000);
+            }
+            if (rc < 0 || !n) break;
+            total += n;
+            fprintf(stderr, "\r%zu KiB", total >> 10);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+        if (rc >= 0) printf("\nInstalled bundle /apps/%.*s (%zu bytes in %.1f s, %.2f MB/s).\n",
+                            colon ? (int)(colon - spec) : (int)strlen(spec), spec, total, secs, secs > 0 ? total / secs / 1e6 : 0);
+        if (bulk) libusb_release_interface(h, 0);
     } else if (strcmp(cmd, "reboot-bootloader") == 0) {
         rc = libusb_control_transfer(h, 0x40, 0x5e, 0, 0, NULL, 0, 500);
         if (rc == 0) fprintf(stderr, "Sent reboot-bootloader (0x5e)\n");
@@ -101,7 +174,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [status|log|all|touch X Y DOWN|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [status|log|all|touch X Y DOWN|bundle-push=NAME[:TITLE] < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));
