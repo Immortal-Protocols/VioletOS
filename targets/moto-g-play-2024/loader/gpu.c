@@ -481,10 +481,11 @@ static int rb_wait_mem32(uint64_t addr, uint32_t want, uint32_t timeout_us) {
 
 static void log_smmu_fault_if_any(void (*logx)(const char *, uint64_t)) {
     uint32_t fsr = r32(FG_GPU_SMMU_CB0_PA + 0x58u);
-    if (fsr) {
+    if (fsr & 0x1feu) {
         logx("gpu: SMMU_FSR     ", fsr);
         logx("gpu: SMMU_FAR     ", r64(FG_GPU_SMMU_CB0_PA + 0x60u));
         logx("gpu: SMMU_FSYNR0  ", r32(FG_GPU_SMMU_CB0_PA + 0x68u));
+        logx("gpu: SMMU_FSYNR1  ", r32(FG_GPU_SMMU_CB0_PA + 0x6cu));
     }
 }
 
@@ -900,6 +901,7 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
         0x3f400000u, 0x3f400000u, 0x00000000u, 0x3f800000u, /* ( 0.75,  0.75, 0, 1) */
         0x00000000u, 0x00000000u, 0x3f800000u, 0x3f800000u, /* ( 0.00,  0.00, 1, 1) */
     };
+    mem_zero_words(GPU_VS_PA, 256u); /* zero-pad both VS (0..127) and FS (128..255) to 128 B */
     mem_copy_bytes(GPU_VS_PA, (const uint8_t *)ir3_vs, sizeof(ir3_vs));
     mem_copy_bytes(GPU_FS_PA, (const uint8_t *)ir3_fs, sizeof(ir3_fs));
     mem_copy_bytes(GPU_VB_PA, (const uint8_t *)tri_vb, sizeof(tri_vb));
@@ -953,6 +955,9 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit(&rb, fg_pm4_pkt7(CP_SET_MARKER, 1u));
     rb_emit(&rb, 1u); /* RM6_DIRECT_RENDER, USES_GMEM=0 */
     rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
+    rb_emit(&rb, fg_pm4_pkt4(0x0bb08u, 1u)); /* SP_UPDATE_CNTL: enable all HLSQ/SP state updates */
+    rb_emit(&rb, 0x000fffffu);
+    rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
     rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_CCU_CNTL, 1u));
     rb_emit(&rb, 0x01000001u);
 
@@ -974,14 +979,18 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit(&rb, fg_pm4_pkt7(CP_SET_VISIBILITY_OVERRIDE, 1u));
     rb_emit(&rb, 1u);
 
-    /* Static non-context regs (Mesa fd6_emit_static_regs) + WFI. */
-    rb_emit(&rb, fg_pm4_pkt4(0x08e09u, 1u)); rb_emit(&rb, 0x00000007u);
-    rb_emit(&rb, fg_pm4_pkt4(0x09602u, 1u)); rb_emit(&rb, 0u);
-    rb_emit(&rb, fg_pm4_pkt4(0x09e72u, 1u)); rb_emit(&rb, 0u);
-    rb_emit(&rb, fg_pm4_pkt4(0x0ae04u, 1u)); rb_emit(&rb, 0u);
+    /* Static non-context regs (Mesa A610 raw_magic_regs + fd6_emit_static_regs) + WFI. */
+    rb_emit_zeros(&rb, 0x08600u, 1u);
+    rb_emit_zeros(&rb, 0x09600u, 1u);
+    rb_emit_zeros(&rb, 0x09602u, 1u);
+    rb_emit_zeros(&rb, 0x09e72u, 1u);
+    rb_emit_zeros(&rb, 0x0ae00u, 1u);
+    rb_emit_zeros(&rb, 0x0ae03u, 2u); /* 0x0ae03, 0x0ae04 */
     rb_emit(&rb, fg_pm4_pkt4(0x0ae0fu, 1u)); rb_emit(&rb, 0x0000003fu);
+    rb_emit_zeros(&rb, 0x0b600u, 1u);
     rb_emit(&rb, fg_pm4_pkt4(0x0b605u, 1u)); rb_emit(&rb, 0x00000044u);
     rb_emit(&rb, fg_pm4_pkt4(0x0be00u, 2u)); rb_emit(&rb, 0x00000080u); rb_emit(&rb, 0u);
+    rb_emit_zeros(&rb, 0x0be04u, 1u);
     rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
 
     /* 2. Zero all unused Depth / Stencil / LRZ / Flag / Border-Color / PVT_MEM / unused stages. */
@@ -989,6 +998,7 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit_zeros(&rb, 0x08098u, 1u); /* GRAS_SU_DEPTH_BUFFER_INFO (DEPTH6_NONE) */
     rb_emit_zeros(&rb, 0x08872u, 6u); /* RB_DEPTH_BUFFER_INFO..GMEM_BASE */
     rb_emit_zeros(&rb, 0x08880u, 7u); /* RB_STENCIL_CNTL..GMEM_BASE */
+    rb_emit_zeros(&rb, 0x088d5u, 1u); /* RB_RESOLVE_GMEM_BUFFER_INFO */
     rb_emit_zeros(&rb, 0x08900u, 6u); /* RB_DEPTH_FLAG_BUFFER + RB_COLOR_FLAG_BUFFER[0] */
     rb_emit_zeros(&rb, 0x08100u, 2u); /* GRAS_LRZ_CNTL, GRAS_LRZ_PS_INPUT_CNTL */
     rb_emit_zeros(&rb, 0x08103u, 5u); /* GRAS_LRZ_BUFFER_BASE..FAST_CLEAR_BASE */
@@ -1005,11 +1015,17 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit_zeros(&rb, 0x0a981u, 1u); /* SP_PS_BOOLEAN_CF_MASK */
     rb_emit_zeros(&rb, 0x0a985u, 4u); /* SP_PS_PVT_MEM_PARAM/BASE/SIZE */
     rb_emit_zeros(&rb, 0x0a9a8u, 2u); /* SP_UNKNOWN_A9A8, SP_PS_PVT_MEM_STACK_OFFSET */
+    rb_emit(&rb, fg_pm4_pkt4(0x0ab00u, 1u)); rb_emit(&rb, 0x00000005u); /* SP_MODE_CNTL */
     rb_emit_zeros(&rb, 0x0ab20u, 1u); /* SP_GFX_USIZE */
     rb_emit_zeros(&rb, 0x0b982u, 1u); /* SP_LB_PARAM_LIMIT */
     rb_emit_zeros(&rb, 0x0bb11u, 1u);
     rb_emit_zeros(&rb, 0x0b180u, 4u); /* TPL1_CS_BORDER_COLOR_BASE, PS_ROTATION/SWIZZLE */
-    rb_emit_zeros(&rb, 0x0b302u, 2u); /* TPL1_GFX_BORDER_COLOR_BASE */
+    rb_emit(&rb, fg_pm4_pkt4(0x0b300u, 4u)); /* TPL1_RAS_MSAA, DEST_MSAA (MSAA_DISABLE=4), GFX_BORDER_COLOR_BASE */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0x00000004u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0b309u, 1u)); rb_emit(&rb, 0x000000a2u); /* TPL1_MODE_CNTL */
 
     /* Vertex Shader state. */
     rb_emit(&rb, fg_pm4_pkt4(0x0a800u, 1u)); /* SP_VS_CNTL_0 */
@@ -1029,24 +1045,27 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit(&rb, fg_pm4_pkt4(0x0b800u, 1u)); /* SP_VS_CONST_CONFIG */
     rb_emit(&rb, 0x00000100u);
 
-    /* Fragment Shader state. */
+    /* Fragment Shader state (incl. SP_BLEND/SRGB/OUTPUT_MASK/OUTPUT_CNTL/MRT_CNTL!). */
     rb_emit(&rb, fg_pm4_pkt4(0x0a980u, 1u)); /* SP_PS_CNTL_0 */
     rb_emit(&rb, 0x81400100u);
     rb_emit(&rb, fg_pm4_pkt4(0x0a982u, 3u)); /* SP_PS_PROGRAM_COUNTER_OFFSET, SP_PS_BASE */
     rb_emit(&rb, 0u);
     rb_emit(&rb, GPU_FS_PA);
     rb_emit(&rb, 0u);
-    rb_emit(&rb, fg_pm4_pkt4(0x0a98cu, 1u)); /* SP_PS_OUTPUT_CNTL */
-    rb_emit(&rb, 0xfcfcfc00u);
-    rb_emit(&rb, fg_pm4_pkt4(0x0a98eu, 1u)); /* SP_PS_OUTPUT[0] */
-    rb_emit(&rb, 0x00000004u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a989u, 6u)); /* SP_BLEND, SP_SRGB, SP_PS_OUTPUT_MASK, OUTPUT_CNTL, MRT_CNTL, OUTPUT[0] */
+    rb_emit(&rb, 0u);          /* SP_BLEND_CNTL */
+    rb_emit(&rb, 0u);          /* SP_SRGB_CNTL */
+    rb_emit(&rb, 0x0000000fu); /* SP_PS_OUTPUT_MASK */
+    rb_emit(&rb, 0xfcfcfc00u); /* SP_PS_OUTPUT_CNTL */
+    rb_emit(&rb, 0x00000001u); /* SP_PS_MRT_CNTL (1 MRT!) */
+    rb_emit(&rb, 0x00000004u); /* SP_PS_OUTPUT[0] (r1.x full) */
     rb_emit(&rb, fg_pm4_pkt4(0x0a996u, 1u)); /* SP_PS_MRT[0] */
     rb_emit(&rb, 0x00000030u);
     rb_emit(&rb, fg_pm4_pkt4(0x0a99eu, 1u)); /* SP_PS_INITIAL_TEX_LOAD_CNTL */
     rb_emit(&rb, 0u);
-    rb_emit(&rb, fg_pm4_pkt4(0x0ab04u, 2u)); /* SP_PS_CONFIG, SP_PS_INSTR_SIZE */
+    rb_emit(&rb, fg_pm4_pkt4(0x0ab04u, 2u)); /* SP_PS_CONFIG, SP_PS_INSTR_SIZE (= 1 unit = 128 B) */
     rb_emit(&rb, 0x00000100u);
-    rb_emit(&rb, 0x00000002u);
+    rb_emit(&rb, 0x00000001u);
     rb_emit(&rb, fg_pm4_pkt4(0x0b980u, 1u)); /* SP_PS_WAVE_CNTL */
     rb_emit(&rb, 0x00000002u);
     rb_emit(&rb, fg_pm4_pkt4(0x0b983u, 4u)); /* SP_REG_PROG_ID_0..3 */
@@ -1057,13 +1076,13 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit(&rb, fg_pm4_pkt4(0x0bb10u, 1u)); /* SP_PS_CONST_CONFIG */
     rb_emit(&rb, 0x00000100u);
 
-    /* 5. Preload VS & FS into SP instruction cache AFTER SP_VS/PS state (Mesa fd6_emit_shader order). */
+    /* 5. Preload VS & FS into SP instruction cache AFTER SP_VS/PS state (1 unit = 128 B each). */
     rb_emit(&rb, fg_pm4_pkt7(CP_LOAD_STATE6_GEOM, 3u));
-    rb_emit(&rb, 0x00620000u);
+    rb_emit(&rb, 0x00620000u); /* NUM_UNIT=1, SB6_VS_SHADER=8, SS6_INDIRECT=2 */
     rb_emit(&rb, GPU_VS_PA);
     rb_emit(&rb, 0u);
     rb_emit(&rb, fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 3u));
-    rb_emit(&rb, 0x00b20000u);
+    rb_emit(&rb, 0x00720000u); /* NUM_UNIT=1, SB6_FS_SHADER=12, SS6_INDIRECT=2 */
     rb_emit(&rb, GPU_FS_PA);
     rb_emit(&rb, 0u);
 
@@ -1097,10 +1116,10 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit(&rb, 0x0000000fu);
     rb_emit(&rb, 0x0000004fu);
 
-    /* 4. VPC & PC (fix clip-loc 0x00ffff00 & SIV 0x00ffffff so clip distances don't collide with loc 0). */
+    /* 4. VPC & PC (incl. PC_VS_CNTL=8 matching VPC_VS_CNTL stride=8!). */
     rb_emit(&rb, fg_pm4_pkt4(0x09101u, 1u)); rb_emit(&rb, 0x00ffff00u); /* VPC_VS_CLIP_CULL_CNTL */
     rb_emit(&rb, fg_pm4_pkt4(0x09104u, 1u)); rb_emit(&rb, 0x00ffffffu); /* VPC_VS_SIV_CNTL */
-    rb_emit_zeros(&rb, 0x09107u, 1u);                                    /* VPC_RAST_STREAM_CNTL */
+    rb_emit_zeros(&rb, 0x09107u, 2u);                                    /* VPC_RAST_STREAM_CNTL, VPC_RAST_CNTL */
     rb_emit_zeros(&rb, 0x09200u, 16u);                                   /* VPC_VARYING_INTERP/PS_REPL[0..7] */
     rb_emit_zeros(&rb, 0x09210u, 2u);
     rb_emit(&rb, fg_pm4_pkt4(0x09212u, 4u));                             /* VPC_VARYING_LM_TRANSFER_CNTL[0..3] */
@@ -1110,18 +1129,27 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit(&rb, 0xffffffffu);
     rb_emit_zeros(&rb, 0x09236u, 1u);
     rb_emit_zeros(&rb, 0x09300u, 1u);
-    rb_emit(&rb, fg_pm4_pkt4(0x09301u, 1u)); rb_emit(&rb, 0x00ff0408u); /* VPC_VS_CNTL */
-    rb_emit(&rb, fg_pm4_pkt4(0x09304u, 3u));                             /* VPC_PS_CNTL, SO_CNTL, SO_OVERRIDE */
-    rb_emit(&rb, 0xff01ff04u);
-    rb_emit(&rb, 0u);
-    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x09301u, 7u));                             /* VPC_VS/GS/DS/PS/SO/SO_OVR/PS_RAST */
+    rb_emit(&rb, 0x00ff0408u); /* VPC_VS_CNTL (stride=8, posloc=4) */
+    rb_emit(&rb, 0u);          /* VPC_GS_CNTL */
+    rb_emit(&rb, 0u);          /* VPC_DS_CNTL */
+    rb_emit(&rb, 0xff01ff04u); /* VPC_PS_CNTL (numnonpos=4, varying=1) */
+    rb_emit(&rb, 0u);          /* VPC_SO_CNTL */
+    rb_emit(&rb, 0u);          /* VPC_SO_OVERRIDE */
+    rb_emit(&rb, 0u);          /* VPC_PS_RAST_CNTL */
     rb_emit(&rb, fg_pm4_pkt4(0x09311u, 1u)); rb_emit(&rb, 0x00ffff00u); /* VPC_VS_CLIP_CULL_CNTL_V2 */
     rb_emit(&rb, fg_pm4_pkt4(0x09314u, 1u)); rb_emit(&rb, 0x00ffffffu); /* VPC_VS_SIV_CNTL_V2 */
     rb_emit_zeros(&rb, 0x09806u, 1u); /* PC_PS_CNTL */
+    rb_emit_zeros(&rb, 0x09808u, 1u); /* PC_DGEN_SO_CNTL */
     rb_emit_zeros(&rb, 0x0980au, 1u);
-    rb_emit_zeros(&rb, 0x09980u, 1u);
-    rb_emit_zeros(&rb, 0x09b00u, 1u); /* PC_CNTL */
-    rb_emit_zeros(&rb, 0x09b07u, 1u); /* PC_STEREO_RENDERING_CNTL */
+    rb_emit_zeros(&rb, 0x09980u, 2u); /* 0x09980, PC_DGEN_RAST_CNTL */
+    rb_emit(&rb, fg_pm4_pkt4(0x09b00u, 5u)); /* PC_CNTL, PC_VS_CNTL=8, PC_GS/HS/DS_CNTL */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0x00000008u); /* PC_VS_CNTL: STRIDE_IN_VPC = 8! */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit_zeros(&rb, 0x09b06u, 2u); /* PC_PRIMITIVE_CNTL_6, PC_STEREO_RENDERING_CNTL */
 
     /* GRAS (Viewport 720x1600, Scissor, Rasterizer). */
     rb_emit_zeros(&rb, 0x08000u, 2u); /* GRAS_CL_CNTL, GRAS_CL_VS_CLIP_CULL_DISTANCE */
@@ -1141,11 +1169,11 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit_zeros(&rb, 0x08090u, 1u); /* GRAS_SU_CNTL (no culling) */
     rb_emit_zeros(&rb, 0x08099u, 1u);
     rb_emit_zeros(&rb, 0x0809bu, 1u);
-    rb_emit(&rb, fg_pm4_pkt4(0x080a0u, 4u)); /* SC_CNTL (CCUSINGLECACHELINESIZE=2), BIN_CNTL, RAS/DEST_MSAA */
+    rb_emit(&rb, fg_pm4_pkt4(0x080a0u, 4u)); /* SC_CNTL, BIN_CNTL, RAS_MSAA, DEST_MSAA (MSAA_DISABLE=4) */
     rb_emit(&rb, 0x00000002u);
     rb_emit(&rb, 0x00c00000u);
     rb_emit(&rb, 0u);
-    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0x00000004u); /* GRAS_SC_DEST_MSAA_CNTL: MSAA_DISABLE */
     rb_emit_zeros(&rb, 0x080afu, 1u);
     rb_emit(&rb, fg_pm4_pkt4(0x080b0u, 2u)); /* GRAS_SC_SCREEN_SCISSOR[0] */
     rb_emit(&rb, 0u);
@@ -1159,21 +1187,24 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit(&rb, fg_pm4_pkt4(0x08110u, 1u)); rb_emit(&rb, 0x00000002u); /* GRAS_MODE_CNTL */
 
     /* RB + MRT0 (720x1600 BGRA8888 @ GPU_SURF_A_PA). */
-    rb_emit(&rb, fg_pm4_pkt4(0x08800u, 4u)); /* RB_CNTL, RENDER_CNTL, RAS/DEST_MSAA_CNTL */
+    rb_emit(&rb, fg_pm4_pkt4(0x08800u, 4u)); /* RB_CNTL, RENDER_CNTL (0x10), RAS_MSAA, DEST_MSAA (4) */
     rb_emit(&rb, 0x00c00000u);
+    rb_emit(&rb, 0x00000010u); /* RB_RENDER_CNTL: CCUSINGLECACHELINESIZE=2 << 3 */
     rb_emit(&rb, 0u);
-    rb_emit(&rb, 0u);
-    rb_emit(&rb, 0u);
-    rb_emit(&rb, fg_pm4_pkt4(0x08809u, 6u)); /* INTERP, PS_IN, PS_OUT, MRT_CNTL, OUT_MASK, DITHER */
-    rb_emit(&rb, 0x00000401u);
-    rb_emit(&rb, 0u);
-    rb_emit(&rb, 0u);
-    rb_emit(&rb, 0x00000001u);
-    rb_emit(&rb, 0x0000000fu);
+    rb_emit(&rb, 0x00000004u); /* RB_DEST_MSAA_CNTL: MSAA_DISABLE */
+    rb_emit(&rb, fg_pm4_pkt4(0x08809u, 9u)); /* INTERP..RB_MODE_CNTL (0x08809..0x08811) */
+    rb_emit(&rb, 0x00000401u); /* RB_INTERP_CNTL */
+    rb_emit(&rb, 0u);          /* RB_PS_INPUT_CNTL */
+    rb_emit(&rb, 0u);          /* RB_PS_OUTPUT_CNTL */
+    rb_emit(&rb, 0x00000001u); /* RB_PS_MRT_CNTL */
+    rb_emit(&rb, 0x0000000fu); /* RB_PS_OUTPUT_MASK */
     rb_emit(&rb, 0u);          /* RB_DITHER_CNTL */
-    rb_emit(&rb, fg_pm4_pkt4(0x08811u, 1u)); rb_emit(&rb, 0x00000010u); /* RB_MODE_CNTL */
+    rb_emit(&rb, 0u);          /* RB_SRGB_CNTL */
+    rb_emit(&rb, 0u);          /* RB_PS_SAMPLEFREQ_CNTL */
+    rb_emit(&rb, 0x00000010u); /* RB_MODE_CNTL */
     rb_emit_zeros(&rb, 0x08818u, 7u);
-    rb_emit(&rb, fg_pm4_pkt4(0x08865u, 1u)); /* RB_BLEND_CNTL */
+    rb_emit(&rb, fg_pm4_pkt4(0x08864u, 2u)); /* RB_ALPHA_TEST_CNTL, RB_BLEND_CNTL */
+    rb_emit(&rb, 0u);
     rb_emit(&rb, 0xffff0000u);
     rb_emit_zeros(&rb, 0x08870u, 2u); /* DEPTH_PLANE_CNTL, DEPTH_CNTL */
     rb_emit_zeros(&rb, 0x08890u, 1u); /* RB_WINDOW_OFFSET */
@@ -1211,6 +1242,8 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     if (!rb_wait_mem32(GPU_TS5_PA, 5u, 200000u) || !rb_wait_idle(&rb, 100000u)) {
         err = 0x0802u;
         detail = gpu_r32(A6XX_RBBM_STATUS);
+        logx("gpu: 3d_int0      ", gpu_r32(0x00201u));
+        logx("gpu: 3d_rp/wp     ", ((uint64_t)gpu_r32(A6XX_CP_RB_RPTR) << 16) | (rb.wptr & 0xffffu));
         log_smmu_fault_if_any(logx);
         goto fail;
     }
