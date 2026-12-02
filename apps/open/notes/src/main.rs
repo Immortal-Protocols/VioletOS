@@ -10,7 +10,7 @@ use violet::faceplate::{
     parts::{self, Tone, FULL, H, TOP, W},
     spring::{project, rubberband, Motion},
     swipe::SwipeRow,
-    tokens::{self, device::HANDSET, gesture, layout, size, space, spring, Spring},
+    tokens::{self, gesture, layout, size, space, spring, Spring},
     Style, Typography,
 };
 use violet::{
@@ -120,6 +120,12 @@ fn keyboard_height(typing: bool) -> f32 {
     if typing { keyboard::HEIGHT } else { 0.0 }
 }
 
+/// The room under the screen's own parts: the bottom safe area, which closes to one small
+/// step while the keyboard is up (round 18).
+fn foot_room(typing: bool) -> f32 {
+    keyboard::foot(if typing { 1.0 } else { 0.0 })
+}
+
 /// Where the parts of the first screen stand.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Frame {
@@ -144,7 +150,7 @@ fn key_height(typing: bool) -> f32 {
 fn frame(typing: bool, high: f32) -> Frame {
     let search = parts::title_top(false) + fp::t().readout_md.line + layout::STACK_MD;
     let module = tokens::module(W, layout::COLS_COMPACT);
-    let deck = H - keyboard_height(typing) - HANDSET.safe_bottom - module;
+    let deck = H - keyboard_height(typing) - foot_room(typing) - module;
     let high = high.min(module);
     Frame {
         search,
@@ -157,7 +163,7 @@ fn frame(typing: bool, high: f32) -> Frame {
 fn page(typing: bool) -> (f32, f32, f32) {
     let day = parts::title_top(true);
     let text = day + fp::t().fine.line + layout::STACK_MD;
-    (day, text, H - keyboard_height(typing) - HANDSET.safe_bottom - layout::STACK_LG)
+    (day, text, H - keyboard_height(typing) - foot_room(typing) - layout::STACK_LG)
 }
 
 /// The key at the top right of a note that deletes it: x, y, side.
@@ -1198,9 +1204,9 @@ mod tests {
             let typing = frame(true, key_height(true));
             // the deck's module ends on the keyboard's safe area; the key stands in its middle
             let module = tokens::module(W, layout::COLS_COMPACT);
-            assert_eq!(typing.key.1 + typing.key.3 / 2.0, H - keyboard::HEIGHT - HANDSET.safe_bottom - module / 2.0);
-            assert_eq!(typing.window.1, H - keyboard::HEIGHT - HANDSET.safe_bottom - module - layout::SEAM);
-            assert_eq!(page(true).2, H - keyboard::HEIGHT - HANDSET.safe_bottom - layout::STACK_LG);
+            assert_eq!(typing.key.1 + typing.key.3 / 2.0, H - keyboard::HEIGHT - 8.0 - module / 2.0);
+            assert_eq!(typing.window.1, H - keyboard::HEIGHT - 8.0 - module - layout::SEAM);
+            assert_eq!(page(true).2, H - keyboard::HEIGHT - 8.0 - layout::STACK_LG);
         }
         // handoff/screens/home-compact-apps.json: 56 high, in the middle of its module
         let _look = dressed(&[("density", "compact")]);
@@ -1213,7 +1219,8 @@ mod tests {
     fn over_the_keyboard_the_large_key_is_a_control_high() {
         let _look = dressed(&[]);
         let mut notes = fresh("typing");
-        assert_eq!(frame(true, key_height(true)).key, (12.0, 491.5, 336.0, 48.0));
+        // (at 0.19 the room under the deck is 8 while the keyboard is up: 4 lower than in round 17)
+        assert_eq!(frame(true, key_height(true)).key, (12.0, 495.5, 336.0, 48.0));
         notes.typing = true;
         notes.aim_key();
         assert!(notes.key_high.moving() && notes.key_high.target == size::CONTROL_MD);

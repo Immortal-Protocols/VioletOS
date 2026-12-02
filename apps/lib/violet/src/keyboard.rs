@@ -66,12 +66,17 @@ pub struct Keyboard {
     shown: Option<(Key, Instant)>,
     /// The key under the finger, for applications that draw a press themselves.
     pub pressed: Option<Key>,
+    /// How far the tray is still down, 1 to 0 (0: up, where a new keyboard stands).
+    sunk: fp::spring::Motion,
+    /// `show` or `hide` has been called: the application moves it.
+    shown_once: bool,
 }
 
 // The proportions (the reference's keyboard.js): the gap is a fifth of a key, rows are twice
-// the gap apart, the side padding is half a gap, so ten columns of key + gap fill the width.
+// the gap apart, so ten columns of key + gap fill the width. Round 18: 8 at each side (half a
+// gap before), a letter key 29 wide.
 const GAP: f32 = grid::SEAM + grid::SEAM_TIGHT;
-const SIDE: f32 = GAP / 2.0;
+const SIDE: f32 = space::S8;
 const KEY_W: f32 = (device::HANDSET.width - 2.0 * SIDE - 9.0 * GAP) / 10.0;
 const KEY_H: f32 = size::TARGET - grid::SEAM_TIGHT;
 const ROW_GAP: f32 = space::S12;
@@ -209,7 +214,73 @@ fn meant(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, prior: Option<&[f32
     best
 }
 
+/// The tray rises on a spring without bounce and falls on a quicker one (round 18).
+pub const RISE: fp::tokens::Spring = fp::spring::spring(0.4, 1.0);
+pub const FALL: fp::tokens::Spring = fp::spring::spring(0.32, 1.0);
+/// The keys keep their own corner whatever the look says: "round" does not reach the keyboard.
+const CORNER: f32 = 8.0;
+
+/// The room under a screen's deck while the keyboard is `up` (0 to 1): the bottom safe area
+/// closes to one small step, so the large key rides on the keyboard's top edge.
+pub fn foot(up: f32) -> f32 {
+    let safe = device::HANDSET.safe_bottom;
+    safe - (safe - space::S8) * up.clamp(0.0, 1.0)
+}
+
+/// The height of the large key at the foot of a screen while the keyboard is `up`: a module
+/// at rest, a control's height with the keyboard up, and between the two the same movement.
+pub fn key_height(module: f32, up: f32) -> f32 {
+    module - (module - size::CONTROL_MD) * up.clamp(0.0, 1.0)
+}
+
 impl Keyboard {
+    /// Bring the tray up from the bottom edge. An application that never calls `show` or
+    /// `hide` has its keyboard standing, as before.
+    pub fn show(&mut self) {
+        if !self.sunk.moving() && self.sunk.value == 0.0 && self.sunk.target == 0.0 && !self.shown_once {
+            self.sunk.set(1.0);
+        }
+        self.shown_once = true;
+        self.sunk.aim(0.0);
+    }
+
+    /// Let it fall back under the edge.
+    pub fn hide(&mut self) {
+        self.shown_once = true;
+        self.sunk.aim(1.0);
+    }
+
+    /// Stand up at once, with no movement.
+    pub fn stand(&mut self) {
+        self.shown_once = true;
+        self.sunk.set(0.0);
+    }
+
+    /// How far it is up, 0 to 1 (`--kbp` in the reference).
+    pub fn up(&self) -> f32 {
+        (1.0 - self.sunk.value).clamp(0.0, 1.0)
+    }
+
+    /// Whether any of it is in view.
+    pub fn in_view(&self) -> bool {
+        self.sunk.value < 0.999
+    }
+
+    pub fn moving(&self) -> bool {
+        self.sunk.moving()
+    }
+
+    /// One frame of its rise or fall.
+    pub fn advance(&mut self, now: Instant) {
+        let spring = if self.sunk.target == 0.0 { &RISE } else { &FALL };
+        self.sunk.advance(now, spring, 0.0015);
+    }
+
+    /// How far it is drawn below its place, in logical pixels.
+    fn drop(&self) -> f32 {
+        self.sunk.value.max(0.0) * HEIGHT
+    }
+
     pub fn address() -> Self {
         Self { address: true, action: Some("go"), exact: true, ..Self::default() }
     }
@@ -386,10 +457,12 @@ impl Keyboard {
         #[cfg(all(target_os = "macos", violet_mac_host))]
         mac_synth::record_draw(self.page, self.address, self.shift);
         let fonts = self.typeface.get_or_init(Typography::load);
-        c.fill(Rect::new(0, TOP, W as i32, c.bounds().y1), ground.recess);
+        let drop = self.drop();
+        c.fill(Rect::new(0, TOP + (drop * fp::SCALE) as i32, W as i32, c.bounds().y1), ground.recess);
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
         let all = keys(self.page, self.address);
         for &(key, x, y, w, h) in &all {
+            let y = y + drop;
             let down = self.pressed == Some(key);
             let strong = key == Key::Go || (key == Key::Shift && self.shift != Shift::Off);
             let function = !matches!(key, Key::Char(_) | Key::Space);
@@ -404,7 +477,7 @@ impl Keyboard {
             let ink = if strong { ground.on_strong } else if function { ground.ink_1 } else { boxes.ink_1 };
             // a pressed key is drawn a little smaller and is still the same target
             let k = if down { 0.94 } else { 1.0 };
-            c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), look.corner.key * fp::SCALE, bg);
+            c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), CORNER * fp::SCALE, bg);
             let (mx, my) = (x + w / 2.0, y + h / 2.0);
             let symbol = match key { Key::Shift => Some("arrow-up"), Key::Back => Some("arrow-left"), _ => None };
             if let Some(name) = symbol {
@@ -429,8 +502,8 @@ impl Keyboard {
             if let Some(&(_, x, y, w, _)) = all.iter().find(|k| k.0 == key) {
                 let (pw, ph) = (KEY_H, size::TARGET + grid::SEAM);
                 let px = (x + w / 2.0 - pw / 2.0).clamp(SIDE, device::HANDSET.width - pw - SIDE);
-                let py = y - GAP - ph;
-                c.round_rect(fp::bounds(px, py, pw, ph), look.corner.key * fp::SCALE, ground.strong);
+                let py = y + drop - GAP - ph;
+                c.round_rect(fp::bounds(px, py, pw, ph), CORNER * fp::SCALE, ground.strong);
                 if let Key::Char(ch) = key {
                     let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
                     fonts.label_mid(c, fp::t().title, &text, px, px + pw, py + (ph - fp::t().title.line) / 2.0, ground.on_strong);
@@ -451,18 +524,41 @@ mod tests {
 
     #[test]
     fn the_keys_measure_as_the_handoff_says() {
-        // a letter 30 × 42, 6 apart, rows 12 apart, 3 at the sides, the tray 232 high (HANDOFF 5.7)
-        assert_eq!((KEY_W, KEY_H, GAP, SIDE, HEIGHT), (30.0, 42.0, 6.0, 3.0, 232.0));
+        // a letter 29 × 42, 6 apart, rows 12 apart, 8 at the sides, the tray 232 high (HANDOFF 5.7, round 18)
+        assert_eq!((KEY_W, KEY_H, GAP, SIDE, HEIGHT), (29.0, 42.0, 6.0, 8.0, 232.0));
         let all = keys(Page::Letters, false);
         let x_of = |key| all.iter().find(|k| k.0 == key).map(|k| (k.1, k.3)).unwrap();
-        assert_eq!(x_of(Key::Char('q')), (3.0, 30.0));
-        assert_eq!(x_of(Key::Char('a')), (21.0, 30.0));
-        assert_eq!(x_of(Key::Shift), (3.0, 42.0));
-        assert_eq!(x_of(Key::Char('z')), (57.0, 30.0));
-        assert_eq!(x_of(Key::Back), (315.0, 42.0));
-        assert_eq!(x_of(Key::Page(Page::Numbers)), (3.0, 84.0));
-        assert_eq!(x_of(Key::Space), (93.0, 174.0));
-        assert_eq!(x_of(Key::Go), (273.0, 84.0));
+        assert_eq!(x_of(Key::Char('q')), (8.0, 29.0));
+        assert_eq!(x_of(Key::Char('a')), (25.5, 29.0));
+        assert_eq!(x_of(Key::Shift), (8.0, 40.5));
+        assert_eq!(x_of(Key::Char('z')), (60.5, 29.0));
+        assert_eq!(x_of(Key::Back), (311.5, 40.5));
+        assert_eq!(x_of(Key::Page(Page::Numbers)), (8.0, 81.5));
+        assert_eq!(x_of(Key::Space), (95.5, 169.0));
+        assert_eq!(x_of(Key::Go), (270.5, 81.5));
+    }
+
+    #[test]
+    fn it_rises_without_a_bounce_and_the_large_key_moves_with_it() {
+        let kb = Keyboard::default();
+        // an application that never moves it has it standing
+        assert_eq!((kb.up(), kb.in_view()), (1.0, true));
+        let mut kb = Keyboard::default();
+        kb.show();
+        assert_eq!(kb.up(), 0.0);
+        let (mut last, mut t) = (0.0, 0.0);
+        while kb.moving() && t < 2.0 {
+            kb.sunk.step(1.0 / 60.0, &RISE, 0.0015);
+            assert!(kb.up() >= last && kb.up() <= 1.0, "no bounce");
+            last = kb.up();
+            t += 1.0 / 60.0;
+        }
+        assert!(kb.up() == 1.0 && t < 0.9, "{t}");
+        // the key above it: a module at rest, a control's height up; the room under it 12 to 8
+        assert_eq!((key_height(81.0, 0.0), key_height(81.0, 1.0), key_height(81.0, 0.5)), (81.0, 48.0, 64.5));
+        assert_eq!((foot(0.0), foot(1.0)), (device::HANDSET.safe_bottom, 8.0));
+        kb.hide();
+        assert!(kb.moving() && kb.sunk.target == 1.0);
     }
 
     #[test]

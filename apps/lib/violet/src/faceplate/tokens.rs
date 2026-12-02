@@ -2535,6 +2535,466 @@ pub mod theme {
             }
         }
     }
+    /// Elfenbein with grey in it: halfway between ivory and the warm greys of the grey theme. The function colours stay as ivory has them.
+    pub mod bone {
+        use super::Color;
+        pub mod color {
+            use super::Color;
+            pub const STONE_0: Color = 0xFFF3F1EC;
+            pub const STONE_50: Color = 0xFFE8E6E1;
+            pub const STONE_100: Color = 0xFFDEDBD6;
+            pub const STONE_200: Color = 0xFFCFCCC5;
+            pub const STONE_300: Color = 0xFFBCB8B0;
+            pub const STONE_400: Color = 0xFFA2A098;
+            pub const STONE_500: Color = 0xFF7B7872;
+            pub const STONE_600: Color = 0xFF5E5C57;
+            pub const STONE_700: Color = 0xFF494643;
+            pub const STONE_800: Color = 0xFF363230;
+            pub const STONE_850: Color = 0xFF2B2726;
+            pub const STONE_900: Color = 0xFF201C1C;
+            pub const STONE_950: Color = 0xFF131211;
+            pub const ORANGE_BASE: Color = 0xFFE0683A;
+            pub const ORANGE_SOFT: Color = 0xFFF0D3C5;
+            pub const ORANGE_DEEP: Color = 0xFF52271A;
+            pub const OLIVE_BASE: Color = 0xFF74673F;
+            pub const OLIVE_SOFT: Color = 0xFFDDD8C4;
+            pub const OLIVE_DEEP: Color = 0xFF3A341F;
+            pub const GREEN_BASE: Color = 0xFF76A27E;
+            pub const GREEN_SOFT: Color = 0xFFD3E1D3;
+            pub const GREEN_DEEP: Color = 0xFF22382A;
+            pub const RED_BASE: Color = 0xFFB8402F;
+            pub const RED_SOFT: Color = 0xFFEBCFC8;
+            pub const RED_DEEP: Color = 0xFF4A1C16;
+            pub const BLUE_BASE: Color = 0xFF4D6F9E;
+            pub const BLUE_SOFT: Color = 0xFFCED7E2;
+            pub const BLUE_DEEP: Color = 0xFF1B2A40;
+        }
+        pub mod light {
+            use super::Color;
+            pub const CHASSIS: Color = 0xFFDEDBD6;
+            pub const RECESS: Color = 0xFFCFCCC5;
+            pub const KEY: Color = 0xFFF3F1EC;
+            pub const KEY_PRESSED: Color = 0xFFE8E6E1;
+            pub const KEY_WELL: Color = 0xFFDEDBD6;
+            pub const STRONG: Color = 0xFF2B2726;
+            pub const STRONG_PRESSED: Color = 0xFF494643;
+            pub const ON_STRONG: Color = 0xFFF3F1EC;
+            pub const ON_STRONG_2: Color = 0xFFA2A098;
+            pub const STRONG_WELL: Color = 0xFF363230;
+            pub const STRONG_LINE: Color = 0x29F3F1EC;
+            pub const INK_1: Color = 0xFF201C1C;
+            pub const INK_2: Color = 0xFF5E5C57;
+            pub const INK_3: Color = 0xFF7B7872;
+            pub const INK_4: Color = 0xFFA2A098;
+            pub const LINE: Color = 0x1F201C1C;
+            pub const LINE_STRONG: Color = 0x47201C1C;
+            pub const SCRIM: Color = 0xB8201C1C;
+            pub const FOCUS: Color = 0xFF201C1C;
+            pub const LAMP_OFF: Color = 0xFF201C1C;
+            pub const ACCENT: Color = 0xFFE0683A;
+            pub const ON_ACCENT: Color = 0xFF201C1C;
+            pub const ACCENT_SOFT: Color = 0xFFF0D3C5;
+            pub const ACCENT_PRESSED: Color = 0xFFC15C35;
+            pub const ACTIVE: Color = 0xFF76A27E;
+            pub const ON_ACTIVE: Color = 0xFF201C1C;
+            pub const ACTIVE_SOFT: Color = 0xFFD3E1D3;
+            pub const ACTIVE_PRESSED: Color = 0xFF688D6E;
+            pub const LEVEL: Color = 0xFFBCB8B0;
+            pub const ON_LEVEL: Color = 0xFF201C1C;
+            pub const LEVEL_SOFT: Color = 0xFFCFCCC5;
+            pub const CAUTION: Color = 0xFF74673F;
+            pub const ON_CAUTION: Color = 0xFFF3F1EC;
+            pub const FAULT: Color = 0xFFB8402F;
+            pub const ON_FAULT: Color = 0xFFF3F1EC;
+            pub const FAULT_SOFT: Color = 0xFFEBCFC8;
+            pub const FAULT_PRESSED: Color = 0xFF9D3A2C;
+            pub const LINK: Color = 0xFF4D6F9E;
+            pub const ON_LINK: Color = 0xFFF3F1EC;
+            pub const LINK_SOFT: Color = 0xFFCED7E2;
+            pub const SYSTEM: Color = 0xFF2B2726;
+            pub const ON_SYSTEM: Color = 0xFFE8E6E1;
+            pub const SYSTEM_SOFT: Color = 0xFFCFCCC5;
+        }
+        pub mod dark {
+            use super::Color;
+            pub const CHASSIS: Color = 0xFF201C1C;
+            pub const RECESS: Color = 0xFF131211;
+            pub const KEY: Color = 0xFF363230;
+            pub const KEY_PRESSED: Color = 0xFF494643;
+            pub const KEY_WELL: Color = 0xFF2B2726;
+            pub const STRONG: Color = 0xFFBCB8B0;
+            pub const STRONG_PRESSED: Color = 0xFFA2A098;
+            pub const ON_STRONG: Color = 0xFF201C1C;
+            pub const ON_STRONG_2: Color = 0xFF494643;
+            pub const STRONG_WELL: Color = 0xFFCFCCC5;
+            pub const STRONG_LINE: Color = 0x24201C1C;
+            pub const INK_1: Color = 0xFFF3F1EC;
+            pub const INK_2: Color = 0xFFBCB8B0;
+            pub const INK_3: Color = 0xFFA2A098;
+            pub const INK_4: Color = 0xFF5E5C57;
+            pub const LINE: Color = 0x24F3F1EC;
+            pub const LINE_STRONG: Color = 0x52F3F1EC;
+            pub const SCRIM: Color = 0xD1131211;
+            pub const FOCUS: Color = 0xFFF3F1EC;
+            pub const LAMP_OFF: Color = 0xFF5E5C57;
+            pub const ACCENT: Color = 0xFFE0683A;
+            pub const ON_ACCENT: Color = 0xFF201C1C;
+            pub const ACCENT_SOFT: Color = 0xFF52271A;
+            pub const ACCENT_PRESSED: Color = 0xFFC15C35;
+            pub const ACTIVE: Color = 0xFF76A27E;
+            pub const ON_ACTIVE: Color = 0xFF201C1C;
+            pub const ACTIVE_SOFT: Color = 0xFF22382A;
+            pub const ACTIVE_PRESSED: Color = 0xFF688D6E;
+            pub const LEVEL: Color = 0xFF5E5C57;
+            pub const ON_LEVEL: Color = 0xFFF3F1EC;
+            pub const LEVEL_SOFT: Color = 0xFF494643;
+            pub const CAUTION: Color = 0xFF74673F;
+            pub const ON_CAUTION: Color = 0xFFF3F1EC;
+            pub const FAULT: Color = 0xFFB8402F;
+            pub const ON_FAULT: Color = 0xFFF3F1EC;
+            pub const FAULT_SOFT: Color = 0xFF4A1C16;
+            pub const FAULT_PRESSED: Color = 0xFF9D3A2C;
+            pub const LINK: Color = 0xFF4D6F9E;
+            pub const ON_LINK: Color = 0xFFF3F1EC;
+            pub const LINK_SOFT: Color = 0xFF1B2A40;
+            pub const SYSTEM: Color = 0xFFE8E6E1;
+            pub const ON_SYSTEM: Color = 0xFF201C1C;
+            pub const SYSTEM_SOFT: Color = 0xFF363230;
+        }
+        pub mod panel {
+            use super::Color;
+            pub mod orange {
+                use super::Color;
+                pub const CHASSIS: Color = 0xFFE0683A;
+                pub const RECESS: Color = 0xFFBD5A35;
+                pub const KEY: Color = 0xFFF3F1EC;
+                pub const KEY_PRESSED: Color = 0xFFE8E6E1;
+                pub const KEY_WELL: Color = 0xFFE58C68;
+                pub const STRONG: Color = 0xFF2B2726;
+                pub const STRONG_PRESSED: Color = 0xFF494643;
+                pub const ON_STRONG: Color = 0xFFF3F1EC;
+                pub const ON_STRONG_2: Color = 0xFFA2A098;
+                pub const INK_1: Color = 0xFF201C1C;
+                pub const INK_2: Color = 0xD1201C1C;
+                pub const INK_3: Color = 0xA3201C1C;
+                pub const INK_4: Color = 0x66201C1C;
+                pub const LINE: Color = 0x33201C1C;
+                pub const LINE_STRONG: Color = 0x5C201C1C;
+                pub const FOCUS: Color = 0xFF201C1C;
+                pub const LAMP_OFF: Color = 0xFF201C1C;
+            }
+            pub mod green {
+                use super::Color;
+                pub const CHASSIS: Color = 0xFF76A27E;
+                pub const RECESS: Color = 0xFF678A6C;
+                pub const KEY: Color = 0xFFF3F1EC;
+                pub const KEY_PRESSED: Color = 0xFFE8E6E1;
+                pub const KEY_WELL: Color = 0xFF97B79B;
+                pub const STRONG: Color = 0xFF2B2726;
+                pub const STRONG_PRESSED: Color = 0xFF494643;
+                pub const ON_STRONG: Color = 0xFFF3F1EC;
+                pub const ON_STRONG_2: Color = 0xFFA2A098;
+                pub const INK_1: Color = 0xFF201C1C;
+                pub const INK_2: Color = 0xD1201C1C;
+                pub const INK_3: Color = 0xA3201C1C;
+                pub const INK_4: Color = 0x66201C1C;
+                pub const LINE: Color = 0x33201C1C;
+                pub const LINE_STRONG: Color = 0x5C201C1C;
+                pub const FOCUS: Color = 0xFF201C1C;
+                pub const LAMP_OFF: Color = 0xFF201C1C;
+            }
+            pub mod red {
+                use super::Color;
+                pub const CHASSIS: Color = 0xFFB8402F;
+                pub const RECESS: Color = 0xFF9D3A2C;
+                pub const KEY: Color = 0xFFF3F1EC;
+                pub const KEY_PRESSED: Color = 0xFFE8E6E1;
+                pub const KEY_WELL: Color = 0xFFC76E60;
+                pub const STRONG: Color = 0xFF2B2726;
+                pub const STRONG_PRESSED: Color = 0xFF494643;
+                pub const ON_STRONG: Color = 0xFFF3F1EC;
+                pub const ON_STRONG_2: Color = 0xFFA2A098;
+                pub const INK_1: Color = 0xFFF3F1EC;
+                pub const INK_2: Color = 0xD1F3F1EC;
+                pub const INK_3: Color = 0xA3F3F1EC;
+                pub const INK_4: Color = 0x66F3F1EC;
+                pub const LINE: Color = 0x33F3F1EC;
+                pub const LINE_STRONG: Color = 0x5CF3F1EC;
+                pub const FOCUS: Color = 0xFFF3F1EC;
+                pub const LAMP_OFF: Color = 0xFFF3F1EC;
+            }
+            pub mod blue {
+                use super::Color;
+                pub const CHASSIS: Color = 0xFF4D6F9E;
+                pub const RECESS: Color = 0xFF456087;
+                pub const KEY: Color = 0xFFF3F1EC;
+                pub const KEY_PRESSED: Color = 0xFFE8E6E1;
+                pub const KEY_WELL: Color = 0xFF7891B2;
+                pub const STRONG: Color = 0xFF2B2726;
+                pub const STRONG_PRESSED: Color = 0xFF494643;
+                pub const ON_STRONG: Color = 0xFFF3F1EC;
+                pub const ON_STRONG_2: Color = 0xFFA2A098;
+                pub const INK_1: Color = 0xFFF3F1EC;
+                pub const INK_2: Color = 0xD1F3F1EC;
+                pub const INK_3: Color = 0xA3F3F1EC;
+                pub const INK_4: Color = 0x66F3F1EC;
+                pub const LINE: Color = 0x33F3F1EC;
+                pub const LINE_STRONG: Color = 0x5CF3F1EC;
+                pub const FOCUS: Color = 0xFFF3F1EC;
+                pub const LAMP_OFF: Color = 0xFFF3F1EC;
+            }
+            pub mod olive {
+                use super::Color;
+                pub const CHASSIS: Color = 0xFF74673F;
+                pub const RECESS: Color = 0xFF655A39;
+                pub const KEY: Color = 0xFFF3F1EC;
+                pub const KEY_PRESSED: Color = 0xFFE8E6E1;
+                pub const KEY_WELL: Color = 0xFF958B6C;
+                pub const STRONG: Color = 0xFF2B2726;
+                pub const STRONG_PRESSED: Color = 0xFF494643;
+                pub const ON_STRONG: Color = 0xFFF3F1EC;
+                pub const ON_STRONG_2: Color = 0xFFA2A098;
+                pub const INK_1: Color = 0xFFF3F1EC;
+                pub const INK_2: Color = 0xD1F3F1EC;
+                pub const INK_3: Color = 0xA3F3F1EC;
+                pub const INK_4: Color = 0x66F3F1EC;
+                pub const LINE: Color = 0x33F3F1EC;
+                pub const LINE_STRONG: Color = 0x5CF3F1EC;
+                pub const FOCUS: Color = 0xFFF3F1EC;
+                pub const LAMP_OFF: Color = 0xFFF3F1EC;
+            }
+        }
+    }
+    /// A grey with no warmth and no coolness at all: ivory’s steps with the colour taken out entirely.
+    pub mod neutral {
+        use super::Color;
+        pub mod color {
+            use super::Color;
+            pub const STONE_0: Color = 0xFFF1F1F1;
+            pub const STONE_50: Color = 0xFFE8E8E8;
+            pub const STONE_100: Color = 0xFFDDDDDD;
+            pub const STONE_200: Color = 0xFFD0D0D0;
+            pub const STONE_300: Color = 0xFFBABABA;
+            pub const STONE_400: Color = 0xFFA1A1A1;
+            pub const STONE_500: Color = 0xFF797979;
+            pub const STONE_600: Color = 0xFF5D5D5D;
+            pub const STONE_700: Color = 0xFF494949;
+            pub const STONE_800: Color = 0xFF333333;
+            pub const STONE_850: Color = 0xFF282828;
+            pub const STONE_900: Color = 0xFF1D1D1D;
+            pub const STONE_950: Color = 0xFF121212;
+            pub const ORANGE_BASE: Color = 0xFFE0683A;
+            pub const ORANGE_SOFT: Color = 0xFFF0D3C5;
+            pub const ORANGE_DEEP: Color = 0xFF52271A;
+            pub const OLIVE_BASE: Color = 0xFF74673F;
+            pub const OLIVE_SOFT: Color = 0xFFDDD8C4;
+            pub const OLIVE_DEEP: Color = 0xFF3A341F;
+            pub const GREEN_BASE: Color = 0xFF76A27E;
+            pub const GREEN_SOFT: Color = 0xFFD3E1D3;
+            pub const GREEN_DEEP: Color = 0xFF22382A;
+            pub const RED_BASE: Color = 0xFFB8402F;
+            pub const RED_SOFT: Color = 0xFFEBCFC8;
+            pub const RED_DEEP: Color = 0xFF4A1C16;
+            pub const BLUE_BASE: Color = 0xFF4D6F9E;
+            pub const BLUE_SOFT: Color = 0xFFCED7E2;
+            pub const BLUE_DEEP: Color = 0xFF1B2A40;
+        }
+        pub mod light {
+            use super::Color;
+            pub const CHASSIS: Color = 0xFFDDDDDD;
+            pub const RECESS: Color = 0xFFD0D0D0;
+            pub const KEY: Color = 0xFFF1F1F1;
+            pub const KEY_PRESSED: Color = 0xFFE8E8E8;
+            pub const KEY_WELL: Color = 0xFFDDDDDD;
+            pub const STRONG: Color = 0xFF282828;
+            pub const STRONG_PRESSED: Color = 0xFF494949;
+            pub const ON_STRONG: Color = 0xFFF1F1F1;
+            pub const ON_STRONG_2: Color = 0xFFA1A1A1;
+            pub const STRONG_WELL: Color = 0xFF333333;
+            pub const STRONG_LINE: Color = 0x29F1F1F1;
+            pub const INK_1: Color = 0xFF1D1D1D;
+            pub const INK_2: Color = 0xFF5D5D5D;
+            pub const INK_3: Color = 0xFF797979;
+            pub const INK_4: Color = 0xFFA1A1A1;
+            pub const LINE: Color = 0x1F1D1D1D;
+            pub const LINE_STRONG: Color = 0x471D1D1D;
+            pub const SCRIM: Color = 0xB81D1D1D;
+            pub const FOCUS: Color = 0xFF1D1D1D;
+            pub const LAMP_OFF: Color = 0xFF1D1D1D;
+            pub const ACCENT: Color = 0xFFE0683A;
+            pub const ON_ACCENT: Color = 0xFF1D1D1D;
+            pub const ACCENT_SOFT: Color = 0xFFF0D3C5;
+            pub const ACCENT_PRESSED: Color = 0xFFC15C35;
+            pub const ACTIVE: Color = 0xFF76A27E;
+            pub const ON_ACTIVE: Color = 0xFF1D1D1D;
+            pub const ACTIVE_SOFT: Color = 0xFFD3E1D3;
+            pub const ACTIVE_PRESSED: Color = 0xFF688D6E;
+            pub const LEVEL: Color = 0xFFBABABA;
+            pub const ON_LEVEL: Color = 0xFF1D1D1D;
+            pub const LEVEL_SOFT: Color = 0xFFD0D0D0;
+            pub const CAUTION: Color = 0xFF74673F;
+            pub const ON_CAUTION: Color = 0xFFF1F1F1;
+            pub const FAULT: Color = 0xFFB8402F;
+            pub const ON_FAULT: Color = 0xFFF1F1F1;
+            pub const FAULT_SOFT: Color = 0xFFEBCFC8;
+            pub const FAULT_PRESSED: Color = 0xFF9C3A2C;
+            pub const LINK: Color = 0xFF4D6F9E;
+            pub const ON_LINK: Color = 0xFFF1F1F1;
+            pub const LINK_SOFT: Color = 0xFFCED7E2;
+            pub const SYSTEM: Color = 0xFF282828;
+            pub const ON_SYSTEM: Color = 0xFFE8E8E8;
+            pub const SYSTEM_SOFT: Color = 0xFFD0D0D0;
+        }
+        pub mod dark {
+            use super::Color;
+            pub const CHASSIS: Color = 0xFF1D1D1D;
+            pub const RECESS: Color = 0xFF121212;
+            pub const KEY: Color = 0xFF333333;
+            pub const KEY_PRESSED: Color = 0xFF494949;
+            pub const KEY_WELL: Color = 0xFF282828;
+            pub const STRONG: Color = 0xFFBABABA;
+            pub const STRONG_PRESSED: Color = 0xFFA1A1A1;
+            pub const ON_STRONG: Color = 0xFF1D1D1D;
+            pub const ON_STRONG_2: Color = 0xFF494949;
+            pub const STRONG_WELL: Color = 0xFFD0D0D0;
+            pub const STRONG_LINE: Color = 0x241D1D1D;
+            pub const INK_1: Color = 0xFFF1F1F1;
+            pub const INK_2: Color = 0xFFBABABA;
+            pub const INK_3: Color = 0xFFA1A1A1;
+            pub const INK_4: Color = 0xFF5D5D5D;
+            pub const LINE: Color = 0x24F1F1F1;
+            pub const LINE_STRONG: Color = 0x52F1F1F1;
+            pub const SCRIM: Color = 0xD1121212;
+            pub const FOCUS: Color = 0xFFF1F1F1;
+            pub const LAMP_OFF: Color = 0xFF5D5D5D;
+            pub const ACCENT: Color = 0xFFE0683A;
+            pub const ON_ACCENT: Color = 0xFF1D1D1D;
+            pub const ACCENT_SOFT: Color = 0xFF52271A;
+            pub const ACCENT_PRESSED: Color = 0xFFC15C35;
+            pub const ACTIVE: Color = 0xFF76A27E;
+            pub const ON_ACTIVE: Color = 0xFF1D1D1D;
+            pub const ACTIVE_SOFT: Color = 0xFF22382A;
+            pub const ACTIVE_PRESSED: Color = 0xFF688D6E;
+            pub const LEVEL: Color = 0xFF5D5D5D;
+            pub const ON_LEVEL: Color = 0xFFF1F1F1;
+            pub const LEVEL_SOFT: Color = 0xFF494949;
+            pub const CAUTION: Color = 0xFF74673F;
+            pub const ON_CAUTION: Color = 0xFFF1F1F1;
+            pub const FAULT: Color = 0xFFB8402F;
+            pub const ON_FAULT: Color = 0xFFF1F1F1;
+            pub const FAULT_SOFT: Color = 0xFF4A1C16;
+            pub const FAULT_PRESSED: Color = 0xFF9C3A2C;
+            pub const LINK: Color = 0xFF4D6F9E;
+            pub const ON_LINK: Color = 0xFFF1F1F1;
+            pub const LINK_SOFT: Color = 0xFF1B2A40;
+            pub const SYSTEM: Color = 0xFFE8E8E8;
+            pub const ON_SYSTEM: Color = 0xFF1D1D1D;
+            pub const SYSTEM_SOFT: Color = 0xFF333333;
+        }
+        pub mod panel {
+            use super::Color;
+            pub mod orange {
+                use super::Color;
+                pub const CHASSIS: Color = 0xFFE0683A;
+                pub const RECESS: Color = 0xFFBD5B35;
+                pub const KEY: Color = 0xFFF1F1F1;
+                pub const KEY_PRESSED: Color = 0xFFE8E8E8;
+                pub const KEY_WELL: Color = 0xFFE48C6A;
+                pub const STRONG: Color = 0xFF282828;
+                pub const STRONG_PRESSED: Color = 0xFF494949;
+                pub const ON_STRONG: Color = 0xFFF1F1F1;
+                pub const ON_STRONG_2: Color = 0xFFA1A1A1;
+                pub const INK_1: Color = 0xFF1D1D1D;
+                pub const INK_2: Color = 0xD11D1D1D;
+                pub const INK_3: Color = 0xA31D1D1D;
+                pub const INK_4: Color = 0x661D1D1D;
+                pub const LINE: Color = 0x331D1D1D;
+                pub const LINE_STRONG: Color = 0x5C1D1D1D;
+                pub const FOCUS: Color = 0xFF1D1D1D;
+                pub const LAMP_OFF: Color = 0xFF1D1D1D;
+            }
+            pub mod green {
+                use super::Color;
+                pub const CHASSIS: Color = 0xFF76A27E;
+                pub const RECESS: Color = 0xFF668A6D;
+                pub const KEY: Color = 0xFFF1F1F1;
+                pub const KEY_PRESSED: Color = 0xFFE8E8E8;
+                pub const KEY_WELL: Color = 0xFF96B79C;
+                pub const STRONG: Color = 0xFF282828;
+                pub const STRONG_PRESSED: Color = 0xFF494949;
+                pub const ON_STRONG: Color = 0xFFF1F1F1;
+                pub const ON_STRONG_2: Color = 0xFFA1A1A1;
+                pub const INK_1: Color = 0xFF1D1D1D;
+                pub const INK_2: Color = 0xD11D1D1D;
+                pub const INK_3: Color = 0xA31D1D1D;
+                pub const INK_4: Color = 0x661D1D1D;
+                pub const LINE: Color = 0x331D1D1D;
+                pub const LINE_STRONG: Color = 0x5C1D1D1D;
+                pub const FOCUS: Color = 0xFF1D1D1D;
+                pub const LAMP_OFF: Color = 0xFF1D1D1D;
+            }
+            pub mod red {
+                use super::Color;
+                pub const CHASSIS: Color = 0xFFB8402F;
+                pub const RECESS: Color = 0xFF9C3A2C;
+                pub const KEY: Color = 0xFFF1F1F1;
+                pub const KEY_PRESSED: Color = 0xFFE8E8E8;
+                pub const KEY_WELL: Color = 0xFFC76E61;
+                pub const STRONG: Color = 0xFF282828;
+                pub const STRONG_PRESSED: Color = 0xFF494949;
+                pub const ON_STRONG: Color = 0xFFF1F1F1;
+                pub const ON_STRONG_2: Color = 0xFFA1A1A1;
+                pub const INK_1: Color = 0xFFF1F1F1;
+                pub const INK_2: Color = 0xD1F1F1F1;
+                pub const INK_3: Color = 0xA3F1F1F1;
+                pub const INK_4: Color = 0x66F1F1F1;
+                pub const LINE: Color = 0x33F1F1F1;
+                pub const LINE_STRONG: Color = 0x5CF1F1F1;
+                pub const FOCUS: Color = 0xFFF1F1F1;
+                pub const LAMP_OFF: Color = 0xFFF1F1F1;
+            }
+            pub mod blue {
+                use super::Color;
+                pub const CHASSIS: Color = 0xFF4D6F9E;
+                pub const RECESS: Color = 0xFF446087;
+                pub const KEY: Color = 0xFFF1F1F1;
+                pub const KEY_PRESSED: Color = 0xFFE8E8E8;
+                pub const KEY_WELL: Color = 0xFF7891B4;
+                pub const STRONG: Color = 0xFF282828;
+                pub const STRONG_PRESSED: Color = 0xFF494949;
+                pub const ON_STRONG: Color = 0xFFF1F1F1;
+                pub const ON_STRONG_2: Color = 0xFFA1A1A1;
+                pub const INK_1: Color = 0xFFF1F1F1;
+                pub const INK_2: Color = 0xD1F1F1F1;
+                pub const INK_3: Color = 0xA3F1F1F1;
+                pub const INK_4: Color = 0x66F1F1F1;
+                pub const LINE: Color = 0x33F1F1F1;
+                pub const LINE_STRONG: Color = 0x5CF1F1F1;
+                pub const FOCUS: Color = 0xFFF1F1F1;
+                pub const LAMP_OFF: Color = 0xFFF1F1F1;
+            }
+            pub mod olive {
+                use super::Color;
+                pub const CHASSIS: Color = 0xFF74673F;
+                pub const RECESS: Color = 0xFF645A39;
+                pub const KEY: Color = 0xFFF1F1F1;
+                pub const KEY_PRESSED: Color = 0xFFE8E8E8;
+                pub const KEY_WELL: Color = 0xFF958B6D;
+                pub const STRONG: Color = 0xFF282828;
+                pub const STRONG_PRESSED: Color = 0xFF494949;
+                pub const ON_STRONG: Color = 0xFFF1F1F1;
+                pub const ON_STRONG_2: Color = 0xFFA1A1A1;
+                pub const INK_1: Color = 0xFFF1F1F1;
+                pub const INK_2: Color = 0xD1F1F1F1;
+                pub const INK_3: Color = 0xA3F1F1F1;
+                pub const INK_4: Color = 0x66F1F1F1;
+                pub const LINE: Color = 0x33F1F1F1;
+                pub const LINE_STRONG: Color = 0x5CF1F1F1;
+                pub const FOCUS: Color = 0xFFF1F1F1;
+                pub const LAMP_OFF: Color = 0xFFF1F1F1;
+            }
+        }
+    }
     /// Brushed aluminium: a cool, even grey with no cream in it, like the face of a Braun hi-fi.
     pub mod aluminium {
         use super::Color;

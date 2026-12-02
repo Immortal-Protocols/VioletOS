@@ -143,7 +143,6 @@ struct Recorder {
     search: String,
     typing: bool,
     /// How far the keyboard is up, 0 to 1: the deck rides on it and its key gives way.
-    lift: Motion,
     keyboard: Keyboard,
     on_keys: bool,
     notice: Option<Notice>,
@@ -291,7 +290,6 @@ impl Recorder {
             name: String::new(),
             search: String::new(),
             typing: false,
-            lift: Motion::at(0.),
             keyboard: Keyboard::with_action("done"),
             on_keys: false,
             notice: None,
@@ -320,19 +318,20 @@ impl Recorder {
 
     /// How far the keyboard is up under the first screen, 0 to 1.
     fn lifted(&self) -> f32 {
-        if self.page == Page::Library { self.lift.value.clamp(0., 1.) } else { 0. }
+        if self.page == Page::Library && (self.typing || (self.keyboard.moving() && self.sheet != Sheet::Rename)) { self.keyboard.up() } else { 0. }
     }
 
     /// The top of the deck's row on the first screen: it rides on the keyboard and stays as
     /// high as it is.
     fn deck_row(&self) -> f32 {
-        H - violet::keyboard::HEIGHT * self.lifted() - fp::tokens::device::HANDSET.safe_bottom - Size::Key.height()
+        // (the room under the deck closes to one small step as the keyboard comes up: round 18)
+        H - violet::keyboard::HEIGHT * self.lifted() - violet::keyboard::foot(self.lifted()) - Size::Key.height()
     }
 
     /// The key across that row: its top and its height. While the keyboard is up the key is
     /// a control high, in the middle of its row (HANDOFF round 17; `notes-typing.json`).
     fn record_frame(&self) -> (f32, f32) {
-        let h = Size::Key.height() + (size::CONTROL_MD - Size::Key.height()) * self.lifted();
+        let h = violet::keyboard::key_height(Size::Key.height(), self.lifted());
         (self.deck_row() + (Size::Key.height() - h) / 2., h)
     }
 
@@ -345,9 +344,10 @@ impl Recorder {
         if on && !self.typing {
             self.keyboard = Keyboard::with_action("search");
         }
+        // the keyboard rises and falls by itself; the deck's key rides on it (round 18)
+        if on { self.keyboard.show() } else if self.typing { self.keyboard.hide() }
         self.typing = on;
         self.on_keys &= on;
-        self.lift.aim(if on { 1. } else { 0. });
     }
 
     fn say(&mut self, heading: &str, message: &str) {
@@ -533,8 +533,8 @@ impl Recorder {
             self.scroll.advance(Instant::now(), &spring::SETTLE, 0.05);
             changed = true;
         }
-        if self.lift.moving() {
-            self.lift.advance(Instant::now(), &spring::MOVE, 0.002);
+        if self.keyboard.moving() {
+            self.keyboard.advance(Instant::now());
             changed = true;
         }
         if self.sheet == Sheet::Rename || self.typing {
@@ -550,7 +550,7 @@ impl Recorder {
     /// How long the screen may rest before something on it moves by itself.
     fn rest(&self) -> Option<Duration> {
         let recording = self.capture.is_some() || self.stand_in.as_ref().is_some_and(|s| !self.paused && s.limit.is_none_or(|l| s.given < l));
-        if self.swipe.animating() || self.scroll.moving() || self.lift.moving() {
+        if self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() {
             return Some(Duration::from_millis(8));
         }
         let mut wait = if recording || self.player.is_some() { Some(Duration::from_millis(if self.player.is_some() { 33 } else { 50 })) } else { None };
@@ -710,7 +710,7 @@ impl Recorder {
                 kit::sheet(cv, k, &self.sheet_parts(), self.sheet_foot(), pressed, self.sheet != Sheet::Erase);
             }
         }
-        if self.sheet == Sheet::Rename || (self.typing && self.page == Page::Library) {
+        if self.sheet == Sheet::Rename || ((self.typing || self.keyboard.moving()) && self.page == Page::Library) {
             self.keyboard.draw(cv, fonts)
         } else {
             fp::home_indicator(cv)
@@ -1574,12 +1574,12 @@ mod tests {
         assert_eq!(app.place(&k), (vec![], None, fp::t().readout_sm.line + layout::STACK_LG));
         // the caret in the field brings the keyboard; the key rides on it, a control high
         app.act(Hit::Search);
-        app.lift.set(1.);
+        app.keyboard.stand();
         assert!(app.typing);
-        // (handoff/screens/notes-typing.json: the row at 475, the key at 491.5, 48 high)
+        // (handoff/screens/notes-typing.json at 0.19: the row at 479, the key at 495.5, 48 high)
         assert_eq!(violet::keyboard::HEIGHT, 232.);
-        assert_eq!((app.deck_row(), app.record_frame()), (475., (491.5, 48.)));
-        assert_eq!(app.window().1, 471.);
+        assert_eq!((app.deck_row(), app.record_frame()), (479., (495.5, 48.)));
+        assert_eq!(app.window().1, 475.);
         // typing writes into the field, and the action key puts the keyboard away
         app.search.clear();
         app.type_key(Key::Char('2'));

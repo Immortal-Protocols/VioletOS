@@ -241,13 +241,12 @@ pub struct Music {
     /// The finger that is down came down on the keyboard.
     on_keys: bool,
     /// How far the keyboard is up, 0 to 1: the deck rides on it and its key gives way.
-    lift: Motion,
     stale: bool,
 }
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: Motion::at(0.), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, lift: Motion::at(0.), stale: false }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: Motion::at(0.), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
@@ -271,16 +270,17 @@ impl Music {
 
     /// Is something on the screen moving by itself.
     pub fn animating(&self) -> bool {
-        self.scroll.moving() || self.swing.moving() || self.lift.moving()
+        self.scroll.moving() || self.swing.moving() || self.keys.moving()
     }
 
     fn set_typing(&mut self, on: bool) {
         if on && !self.typing {
             self.keys = Keyboard::with_action("search");
         }
+        // the keyboard rises and falls by itself; the deck's key rides on it (round 18)
+        if on { self.keys.show() } else if self.typing { self.keys.hide() }
         self.typing = on;
         self.on_keys &= on;
-        self.lift.aim(if on { 1. } else { 0. });
     }
 
     /// A key of the keyboard, the screen's or one that is plugged in.
@@ -320,7 +320,7 @@ impl Music {
         let now = Instant::now();
         self.scroll.advance(now, &spring::SETTLE, 0.05);
         self.swing.advance(now, &spring::THROW, 0.5);
-        self.lift.advance(now, &spring::MOVE, 0.002);
+        self.keys.advance(now);
         if self.typing {
             let (keys, redraw) = self.keys.tick();
             self.stale |= redraw || !keys.is_empty();
@@ -360,15 +360,23 @@ impl Music {
         (key, mini, (top, mini.unwrap_or(key) - layout::SEAM))
     }
 
-    /// The top of the row of the shelf's deck: it rides on the keyboard and stays as high as it is.
+    /// How far the keyboard is up, 0 to 1.
+    fn up(&self) -> f32 {
+        if self.typing || self.keys.moving() { self.keys.up() } else { 0. }
+    }
+
+    /// The top of the row of the shelf's deck: it rides on the keyboard and stays as high as it
+    /// is, and the room under it closes to one small step (round 18).
     fn deck_row(&self) -> f32 {
-        kit::foot() - keyboard::HEIGHT * self.lift.value.clamp(0., 1.) - Size::Key.height()
+        let up = self.up();
+        H - keyboard::foot(up) - keyboard::HEIGHT * up - Size::Key.height()
     }
 
     /// The key across that row: its top and its height. While the keyboard is up the key is
-    /// a control high, in the middle of its row (HANDOFF round 17; `notes-typing.json`).
+    /// a control high, in the middle of its row, by the same number the keyboard rises with
+    /// (HANDOFF rounds 17 and 18; `notes-typing.json`).
     fn key_frame(&self) -> (f32, f32) {
-        let h = Size::Key.height() + (size::CONTROL_MD - Size::Key.height()) * self.lift.value.clamp(0., 1.);
+        let h = keyboard::key_height(Size::Key.height(), self.up());
         (self.deck_row() + (Size::Key.height() - h) / 2., h)
     }
 
@@ -674,7 +682,7 @@ impl Music {
             View::NowPlaying => self.draw_player(cv, s),
             View::Generate => {}
         }
-        if self.typing && *s.view == View::Stations {
+        if (self.typing || self.keys.moving()) && *s.view == View::Stations {
             self.keys.draw(cv, self.k.fonts())
         } else {
             fp::home_indicator(cv)
@@ -928,10 +936,12 @@ mod tests {
         assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], Some(&tracks[2]))), (724., Some(656.), (154., 652.)));
         // the keyboard up: the shelf's key rides on it and is a control high (round 17)
         face.set_typing(true);
-        face.lift.set(1.);
-        // (handoff/screens/notes-typing.json: the row at 475, the key at 491.5, 48 high)
-        assert_eq!((keyboard::HEIGHT, face.deck_row(), face.key_frame()), (232., 475., (491.5, 48.)));
-        assert_eq!(face.list_frame(&scene(&shelf, &tracks, &[], None)).2 .1, 471.);
+        // (it starts from under the edge: nothing has moved yet)
+        assert_eq!((face.deck_row(), face.key_frame()), (707., (707., 81.)));
+        face.keys.stand();
+        // (handoff/screens/notes-typing.json at 0.19: the row at 479, the key at 495.5, 48 high)
+        assert_eq!((keyboard::HEIGHT, face.deck_row(), face.key_frame()), (232., 479., (495.5, 48.)));
+        assert_eq!(face.list_frame(&scene(&shelf, &tracks, &[], None)).2 .1, 475.);
         let p = player();
         assert_eq!((p.plate, p.scale, p.keys, p.bar), (535., 603., 655., 740.));
         // the grille: 80 % of the smaller of the face's width less 24 and its height, in the middle

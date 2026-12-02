@@ -112,7 +112,7 @@ macro_rules! roles {
     }};
 }
 
-pub const THEMES: [Theme; 12] = [
+pub const THEMES: [Theme; 14] = [
     Theme {
         name: "ivory",
         stone: [theme::ivory::color::STONE_0, theme::ivory::color::STONE_50, theme::ivory::color::STONE_100, theme::ivory::color::STONE_200, theme::ivory::color::STONE_300, theme::ivory::color::STONE_400, theme::ivory::color::STONE_500, theme::ivory::color::STONE_600, theme::ivory::color::STONE_700, theme::ivory::color::STONE_800, theme::ivory::color::STONE_850, theme::ivory::color::STONE_900, theme::ivory::color::STONE_950],
@@ -172,6 +172,18 @@ pub const THEMES: [Theme; 12] = [
         stone: [theme::ash::color::STONE_0, theme::ash::color::STONE_50, theme::ash::color::STONE_100, theme::ash::color::STONE_200, theme::ash::color::STONE_300, theme::ash::color::STONE_400, theme::ash::color::STONE_500, theme::ash::color::STONE_600, theme::ash::color::STONE_700, theme::ash::color::STONE_800, theme::ash::color::STONE_850, theme::ash::color::STONE_900, theme::ash::color::STONE_950],
         light: roles!(theme::ash::light),
         dark: roles!(theme::ash::dark),
+    },
+    Theme {
+        name: "bone",
+        stone: [theme::bone::color::STONE_0, theme::bone::color::STONE_50, theme::bone::color::STONE_100, theme::bone::color::STONE_200, theme::bone::color::STONE_300, theme::bone::color::STONE_400, theme::bone::color::STONE_500, theme::bone::color::STONE_600, theme::bone::color::STONE_700, theme::bone::color::STONE_800, theme::bone::color::STONE_850, theme::bone::color::STONE_900, theme::bone::color::STONE_950],
+        light: roles!(theme::bone::light),
+        dark: roles!(theme::bone::dark),
+    },
+    Theme {
+        name: "neutral",
+        stone: [theme::neutral::color::STONE_0, theme::neutral::color::STONE_50, theme::neutral::color::STONE_100, theme::neutral::color::STONE_200, theme::neutral::color::STONE_300, theme::neutral::color::STONE_400, theme::neutral::color::STONE_500, theme::neutral::color::STONE_600, theme::neutral::color::STONE_700, theme::neutral::color::STONE_800, theme::neutral::color::STONE_850, theme::neutral::color::STONE_900, theme::neutral::color::STONE_950],
+        light: roles!(theme::neutral::light),
+        dark: roles!(theme::neutral::dark),
     },
     Theme {
         name: "aluminium",
