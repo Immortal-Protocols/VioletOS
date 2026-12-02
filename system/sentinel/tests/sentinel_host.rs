@@ -147,7 +147,7 @@ fn well_summed_nonsense_is_refused_not_obeyed() {
     bad(&mut e, wire::OP_PATH, 0, 0, &[b"home", b"", &[b'/'; wire::PATH_MAX + 1]]);
     bad(&mut e, wire::OP_EXEC, 2, 0, &[b"notes", b"/apps/other/x"]);
     bad(&mut e, wire::OP_SYS, 0, 0, &[]);
-    bad(&mut e, wire::OP_RECORD, 11, 1, &[b"notes"]);
+    bad(&mut e, wire::OP_RECORD, 12, 1, &[b"notes"]);
     bad(&mut e, wire::OP_RECORD, 0, 2, &[b"notes"]);
     bad(&mut e, wire::OP_EXPORT, 0, 0, &[b"x"]);
     // Operations that do not exist, and the scorer's where there is none.
