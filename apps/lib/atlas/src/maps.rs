@@ -651,7 +651,7 @@ impl Maps {
             }
             let count = seen.members.len();
             let figures = fp::Style { size: gather::figure_size(count), line: gather::figure_size(count), ..fp::t().readout_sm };
-            draw::print(cv, f, figures, &count.to_string(), disc.middle.0 as f32, disc.middle.1 as f32 + 0.5, 0.0, tones.on_strong, None, alpha * disc.number as f32);
+            draw::print(cv, f, figures, &count.to_string(), disc.middle.0 as f32, disc.middle.1 as f32 + 0.5, 0.0, tones.on_disc, None, alpha * disc.number as f32);
         }
         // A point: a round dark marker, large, and in it a small figure in dots. The chosen
         // one is larger, orange, lifted, and stands on a tail. One that is going into a disc,

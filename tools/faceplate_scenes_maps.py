@@ -83,3 +83,7 @@ SCENES = {
     "maps-dark": maps(settings={"fp.appearance": "dark"}),
     "maps-round": maps(settings={"fp.corner": "round"}),
 }
+
+# Print is computed (design e268069): ground and boxes both on 300, the pair the owner found
+# unreadable: the tray at rest, its search field and its kinds.
+SCENES["colours-mid-maps"] = maps(settings={"fp.ground": "300", "fp.box": "300"})

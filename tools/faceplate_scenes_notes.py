@@ -84,3 +84,6 @@ SCENES = {
     "look-split-keys-notes": notes({"fp.keys": "split"}),
     "look-lead-tile-notes": notes({"fp.tones": "lead"}),
 }
+
+# Print is computed (design e268069): boxes on 500, the middle of the ramp, print plain black.
+SCENES["colours-mid-notes"] = notes({"fp.ground": "200", "fp.box": "500"})

@@ -90,6 +90,8 @@ SCENES.update({
     "settings-home": settings_page("Appearance", "Home"),
     "settings-display": settings_page("Display"),
     "colours-stone-settings": app("settings", settings={"fp.ground": "300", "fp.box": "100"}),
+    # print is computed (design e268069): a dark ground on 600, boxes on 400
+    "colours-mid-settings": app("settings", settings={"fp.ground": "600", "fp.box": "400"}),
     "look-round-settings": app("settings", settings={"fp.corner": "round"}),
     "look-large-type-settings": app("settings", settings={"fp.typeScale": "large", "fp.fullIcon": "large"}),
     "look-ash-settings": app("settings", settings={"fp.theme": "ash", "fp.ground": "300", "fp.box": "100"}),

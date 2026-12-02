@@ -210,31 +210,19 @@ fn with_alpha(color: Color, share: f32) -> Color {
     (color & 0x00ff_ffff) | (((share * 255.0).round() as u32) << 24)
 }
 
-/// `inkOn` in os/shell.js: the three inks that read on a step of the ramp.
-fn ink_on(step: usize) -> [usize; 3] {
-    let at = |name: &str| RAMP.iter().position(|s| *s == name).unwrap();
-    match step {
-        0..=3 => [at("900"), at("600"), at("500")],
-        4 => [at("950"), at("700"), at("700")],
-        5 => [at("950"), at("800"), at("800")],
-        6 => [at("950"), at("900"), at("900")],
-        7 => [at("0"), at("200"), at("200")],
-        _ => [at("0"), at("300"), at("400")],
-    }
+/// Is a step of a theme's ramp dark (does it take light print)? Measured, not read from a
+/// line between 500 and 600 (os/colours.js: in Anthracite 500 is dark).
+pub fn is_dark(theme: &Theme, step: usize) -> bool {
+    super::colours::Ramp::of(&theme.stone).is_dark(step)
 }
 
-/// A step from 600 on is dark.
-pub fn is_dark(step: usize) -> bool {
-    step >= 7
-}
-
-/// `colours()` in os/shell.js, as written: given a ground and a box (each a step of the
-/// theme's grey ramp, or as the theme has it) the roles of the ground, the roles of the
-/// boxes, and whether the screen is dark.
+/// `colours()` in os/shell.js with `dress` of os/colours.js: given a ground and a box (each a
+/// step of the theme's grey ramp, or as the theme has it) the roles of the ground, the roles
+/// of the boxes, and whether the screen is dark. Print is computed against every surface it
+/// can stand on, so no pair of ground and box leaves a word in the tone of what it stands on.
 pub fn colours(theme: &Theme, dark_appearance: bool, lifted: bool, ground: Option<usize>, boxes: Option<usize>) -> (Roles, Roles, bool) {
-    let tone = |i: usize| theme.stone[i];
-    let step_from = |i: usize, d: i32| (i as i32 + d).clamp(0, RAMP.len() as i32 - 1) as usize;
-    let g_dark = ground.map_or(dark_appearance, is_dark);
+    let ramp = super::colours::Ramp::of(&theme.stone);
+    let (g_dark, b_dark, gd, bd) = super::colours::dress(&ramp, ground, boxes, dark_appearance);
     let mut screen = if g_dark { theme.dark } else { theme.light };
     // A dark that is stone, not night (os/looks.css): the casing takes the tone of a well.
     if lifted && dark_appearance {
@@ -243,28 +231,27 @@ pub fn colours(theme: &Theme, dark_appearance: bool, lifted: bool, ground: Optio
     if ground.is_none() && boxes.is_none() {
         return (screen, screen, g_dark);
     }
-    let ink = |roles: &mut Roles, step: usize| {
-        let [a, b, c] = ink_on(step);
-        roles.ink_1 = tone(a);
-        roles.ink_2 = tone(b);
-        roles.ink_3 = tone(c);
-        roles.line = with_alpha(tone(a), 0.13);
-        roles.line_strong = with_alpha(tone(a), 0.30);
-        roles.focus = tone(a);
+    let tone = |at: usize| ramp.colour(at);
+    let print = |roles: &mut Roles, inks: [usize; 4]| {
+        roles.ink_1 = tone(inks[0]);
+        roles.ink_2 = tone(inks[1]);
+        roles.ink_3 = tone(inks[2]);
+        roles.ink_4 = tone(inks[3]);
+        roles.line = with_alpha(tone(inks[0]), 0.13);
+        roles.line_strong = with_alpha(tone(inks[0]), 0.30);
+        roles.focus = tone(inks[0]);
     };
-    let gi = ground.unwrap_or(if g_dark { 11 } else { 2 });
     let mut g = screen;
-    if let Some(step) = ground {
+    if let Some(d) = gd {
         if !(lifted && dark_appearance) {
-            g.chassis = tone(step);
+            g.chassis = tone(d.base);
         }
-        g.recess = tone(if gi == 12 { 11 } else { step_from(gi, 1) });
-        g.level_soft = tone(step_from(gi, if g_dark { -3 } else { 1 }));
-        g.level = tone(step_from(gi, if g_dark { -4 } else { 2 }));
-        ink(&mut g, step);
+        g.recess = tone(d.recess);
+        g.level_soft = tone(d.level_soft);
+        g.level = tone(d.level);
+        g.on_level = tone(d.on_level);
+        print(&mut g, d.inks);
     }
-    let bi = boxes.unwrap_or_else(|| step_from(gi, if gi >= 2 { -2 } else { 2 }));
-    let b_dark = is_dark(bi);
     // A box on the other side of the line between light and dark takes every role of the
     // other appearance first.
     let mut b = if b_dark != g_dark {
@@ -272,12 +259,14 @@ pub fn colours(theme: &Theme, dark_appearance: bool, lifted: bool, ground: Optio
     } else {
         g
     };
-    b.key = tone(bi);
-    b.key_pressed = tone(step_from(bi, if b_dark { -1 } else { 1 }));
-    b.key_well = tone(step_from(bi, if b_dark { 1 } else { 2 }));
-    b.level_soft = tone(step_from(bi, if b_dark { -1 } else { 3 }));
-    b.level = tone(step_from(bi, if b_dark { -2 } else { 4 }));
-    ink(&mut b, bi);
+    b.key = tone(bd.base);
+    b.key_pressed = tone(bd.pressed);
+    b.key_well = tone(bd.well);
+    b.recess = tone(bd.recess);
+    b.level_soft = tone(bd.level_soft);
+    b.level = tone(bd.level);
+    b.on_level = tone(bd.on_level);
+    print(&mut b, bd.inks);
     (g, b, g_dark)
 }
 
@@ -570,11 +559,14 @@ mod tests {
         let look = Look::of(settings_from(&[("ground", "300"), ("box", "100")]));
         assert_eq!(hex(look.ground.chassis), 0xBEBDB4);
         assert_eq!(hex(look.boxes.key), 0xE0DFD8);
-        // print on 300: 950 / 700; print on 100: 900 / 600
+        // print is computed (2 December; the same values as os/colours.js `dress` gives for
+        // ivory, 300 and 100): on 300 950 / 800, the second ink also reading on its recess of
+        // 400; on 100 900 / 700, also reading on its well of 300 (home-greys.json at e268069
+        // measures the tile names in 4B4A46)
         assert_eq!(hex(look.ground.ink_1), 0x131211);
-        assert_eq!(hex(look.ground.ink_2), 0x4B4A46);
+        assert_eq!(hex(look.ground.ink_2), 0x353431);
         assert_eq!(hex(look.boxes.ink_1), 0x1F1D1C);
-        assert_eq!(hex(look.boxes.ink_2), 0x5F5F59);
+        assert_eq!(hex(look.boxes.ink_2), 0x4B4A46);
         assert_eq!(hex(look.boxes.key_pressed), 0xD3D2CA);
         assert_eq!(hex(look.ground.recess), 0xA5A49B);
     }

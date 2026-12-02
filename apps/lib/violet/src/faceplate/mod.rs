@@ -2,6 +2,7 @@
 //! Colours, type sizes and corners are those of the look in use (look.rs), never constants:
 //! `g()` gives the roles of the ground, `b()` those of a box, `t()` the text styles.
 pub mod art;
+pub mod colours;
 pub mod edge;
 pub mod look;
 pub mod looks;

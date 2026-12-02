@@ -114,7 +114,11 @@ pub struct Tones {
     pub on_accent: Color,
     /// A disc of several places: `strong` moved 36 % toward the land.
     pub disc: Color,
+    /// The number printed in that disc, measured against it.
+    pub on_disc: Color,
 }
+
+use violet::faceplate::colours::{print_on, NEED};
 
 impl Tones {
     pub fn now() -> Self {
@@ -131,14 +135,18 @@ impl Tones {
             casing: mix(land, level, 0.8),
             building: mix(land, level, 0.34),
             areas: LAND.map(|(_, share)| mix(land, level, share)),
-            ink_1: g.ink_1,
-            ink_2: g.ink_2,
-            ink_3: g.ink_3,
+            // the land is a mixture of the ground and the boxes, a tone of its own: the ground's
+            // print is measured against it here, so a name on the map reads in every pair of
+            // colours (print is computed, 2 December: printOn in os/colours.js)
+            ink_1: print_on(land, g.ink_1, NEED[0]),
+            ink_2: print_on(land, g.ink_2, NEED[1]),
+            ink_3: print_on(land, g.ink_3, NEED[2]),
             strong: g.strong,
             on_strong: g.on_strong,
             accent: g.accent,
             on_accent: g.on_accent,
             disc: mix(g.strong, land, 0.36),
+            on_disc: print_on(mix(g.strong, land, 0.36), g.on_strong, NEED[1]),
         }
     }
 }

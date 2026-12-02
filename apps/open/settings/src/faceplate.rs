@@ -562,7 +562,7 @@ impl Menu {
                         );
                         // a preset as a small picture of itself: its ground, and a box on it
                         let theme = p.theme.map_or(look.theme, |t| &THEMES[t]);
-                        let dark = p.ground.map_or(look.dark && s.ground.is_none() || s.dark_appearance(), look::is_dark);
+                        let dark = p.ground.map_or(look.dark && s.ground.is_none() || s.dark_appearance(), |g| look::is_dark(theme, g));
                         let roles = if dark { &theme.dark } else { &theme.light };
                         let chip = fp::bounds(cx, cy, w, h);
                         fp::tile(cv, chip, p.ground.map_or(roles.chassis, |g| theme.stone[g]));
