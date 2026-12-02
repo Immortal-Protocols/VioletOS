@@ -35,8 +35,10 @@ import itertools
 import json
 import os
 import socket
+import sqlite3
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,7 +48,6 @@ sys.path.insert(0, str(HERE.parent))
 
 from violet_rose import frames  # noqa: E402
 
-frames.take_stdout()
 
 
 QUIET = {"vad", "level", "stats"}
@@ -99,7 +100,32 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def recent_conversation(directory: Path) -> list[dict[str, object]]:
+    """Read the redacted messages that were actually sent or heard."""
+    path = directory.expanduser() / "conversations.sqlite3"
+    if not path.is_file():
+        return []
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            rows = db.execute("""
+                SELECT kind, data FROM events
+                WHERE session = 'conversation' AND kind IN ('user_message', 'assistant_heard')
+                ORDER BY seq DESC LIMIT 200
+            """).fetchall()
+        history = []
+        for kind, data in reversed(rows):
+            fields = json.loads(data)
+            text = fields.get("text") if isinstance(fields, dict) else None
+            if isinstance(text, str) and text.strip():
+                history.append({"user": kind == "user_message", "text": text})
+        return history
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"[violet] could not restore conversation: {type(exc).__name__}", file=sys.stderr)
+        return []
+
+
 def main() -> int:
+    frames.take_stdout()
     ap = argparse.ArgumentParser(description="Rose for the VioletOS phone")
     ap.add_argument("--profile", type=Path, required=True, help="Rose's state: identity, life, transcripts")
     ap.add_argument("--port", type=int, default=0, help="Rose's dashboard on 127.0.0.1 (0: any free port)")
@@ -108,12 +134,15 @@ def main() -> int:
     ap.add_argument("--no-phone-control", action="store_true", help="withhold phone_task and look_at_screen")
     ap.add_argument("--no-local-chat", action="store_true",
                     help="every turn to Codex (else a local model answers the turns that are only conversation)")
+    ap.add_argument("--local-only", action="store_true", help="Use the local model for every conversation turn")
     a = ap.parse_args()
     profile = a.profile.expanduser()
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["ROSE_CONFIG_DIR"] = str(profile)
     os.environ.setdefault("ROSE_TRANSCRIPT_DIR", str(profile / "transcripts"))
     seed_identity(profile, a.name, a.voice)
+    history = recent_conversation(Path(os.environ["ROSE_TRANSCRIPT_DIR"]).resolve())
+    frames.event(ev="bus", msg={"kind": "conversation_history", "lines": history})
 
     import traceback
     import rose.bus
@@ -139,13 +168,15 @@ def main() -> int:
 
     def emit_with_cause(self, kind, **data):
         if kind == "error" and sys.exc_info()[0] is not None:
+            if a.local_only and str(data.get("message", "")).startswith("startup failed:"):
+                data["message"] = "Local model startup failed. See rose.log."
             cause = traceback.format_exc()
             if cause not in causes:
                 causes.add(cause)
                 print(f"[violet] {data.get('message')}:\n{cause}", file=sys.stderr, flush=True)
         return emit(self, kind, **data)
     rose.bus.Bus.emit = emit_with_cause
-    from violet_rose.conductor import VioletConductor
+    from violet_rose.conductor import LocalHarnessConductor, LocalVioletConductor, VioletConductor
     from violet_rose.phone import VioletPhone
     from violet_rose.transport import PhoneTransport
 
@@ -153,10 +184,15 @@ def main() -> int:
     transport = PhoneTransport()
     phone = VioletPhone(lambda name, args: bridge.call(name, args, timeout=25))
 
-    class Conductor(VioletConductor):
-        pass
+    base = VioletConductor
+    if a.local_only:
+        binary = os.environ.get("VIOLET_CODEX_BIN")
+        base = LocalHarnessConductor if binary and os.access(binary, os.X_OK) else LocalVioletConductor
+    class Conductor(base):
+        provider_ready = staticmethod(lambda **values: frames.event(ev="local_provider", **values))
+        previous_conversation = history if base is LocalHarnessConductor else ()
     Conductor.bridge = bridge
-    Conductor.phone_control = not a.no_phone_control
+    Conductor.phone_control = base is not LocalVioletConductor and not a.no_phone_control
     # Rose's server constructs rose.codex_conductor.CodexConductor when it loads: ours, with Violet's tools.
     rose.codex_conductor.CodexConductor = Conductor
 
@@ -168,13 +204,15 @@ def main() -> int:
             phone.listeners.append(self._on_phone)
 
         def _start_conductor(self):
-            super()._start_conductor()
-            if not a.no_local_chat and os.environ.get("VIOLET_ROSE_LOCAL_CHAT", "1") != "0":
+            if a.local_only or (not a.no_local_chat and os.environ.get("VIOLET_ROSE_LOCAL_CHAT", "1") != "0"):
                 from violet_rose.local_chat import LocalChat
                 conductor = self.conductor
                 conductor.local = LocalChat(self.runtime, system=conductor.local_system,
-                                            log=lambda line: print(line, flush=True))
-                conductor.local.start()
+                                            log=lambda line: print(line, flush=True),
+                                            codex_fallback=not a.local_only)
+            super()._start_conductor()
+            if not a.local_only and self.conductor.local is not None:
+                self.conductor.local.start()
 
         def _make_transport(self):
             transport.on_mic = self.mic.mic
