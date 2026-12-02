@@ -1209,6 +1209,8 @@ fn main() {
             handled += 1;
             match msg {
                 Msg::Ui(e) if e.focus_gained() => {
+                    violet::faceplate::refresh();
+                    a.dirty = true;
                     a.focused = true;
                     if a.home_session && !a.muted {
                         a.home_session = false;
@@ -1477,7 +1479,11 @@ fn main() {
             a.mic_bytes = 0;
             a.since = Instant::now();
         }
-        if a.dirty && a.focused && last_draw.elapsed() > Duration::from_millis(60) {
+        // the agent's figure moves with a voice and while it thinks: drawn again without news
+        if a.focused && a.paired() && a.composer.lively() && last_draw.elapsed() > Duration::from_millis(33) {
+            a.dirty = true;
+        }
+        if a.dirty && a.focused && last_draw.elapsed() > Duration::from_millis(if a.composer.lively() { 30 } else { 60 }) {
             a.dirty = false;
             last_draw = Instant::now();
             if a.paired(){ faceplate::draw(&a,&mut c,&typography,&fonts) }else{ faceplate::pairing(&a,&mut c,&typography) }

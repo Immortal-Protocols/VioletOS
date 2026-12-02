@@ -94,3 +94,18 @@ SCENES.update({
     "look-ash-settings": app("settings", settings={"fp.theme": "ash", "fp.ground": "300", "fp.box": "100"}),
     "look-anthracite-settings": app("settings", settings={"fp.theme": "anthracite", "fp.appearance": "dark", "fp.depth": "lifted"}),
 })
+
+
+def agent(settings=None, then=None):
+    """The agent's own screen. A made-up pairing (test keys, a relay that is not there) puts
+    the application past its pairing screen without reaching anything outside this Mac."""
+    saved = "seed " + "11" * 32 + "\npeer " + "22" * 32 + "\npeer_name Mac\n"
+    return app("agent", settings={"relay": "http://127.0.0.1:9", "stun": "-", **{f"fp.{k}": v for k, v in (settings or {}).items()}},
+               then=then, files={"agent": saved})
+
+
+SCENES.update({
+    "agent-app": agent(),
+    "agent-app-ring": agent({"agentForm": "ring"}),
+    "agent-app-grain": agent({"agentForm": "grain"}),
+})

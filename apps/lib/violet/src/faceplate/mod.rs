@@ -4,10 +4,12 @@
 pub mod art;
 pub mod look;
 pub mod looks;
+pub mod orb;
 pub mod parts;
 pub mod spring;
 pub mod themes;
 pub mod tokens;
+pub mod voice;
 
 pub mod swipe;
 pub const OPEN_REQUEST: &str = "/tmp/.faceplate-open";

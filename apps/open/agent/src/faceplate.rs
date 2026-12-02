@@ -27,7 +27,14 @@ const ATTACHMENTS: [(&str, &str, &str); 4] = [
     ("A file", "File", "file"),
     ("What is on screen", "This screen", "copy"),
 ];
+/// The agent as a figure: the chosen form, fed with its voice, and when it was last drawn.
+pub struct Figure {
+    orb: fp::orb::Orb,
+    voice: fp::voice::Voice,
+    drawn: std::time::Instant,
+}
 pub struct Composer {
+    pub figure: std::cell::RefCell<Figure>,
     pub attachment_menu: bool,
     pub attachments: Vec<usize>,
     pub dictation: Option<Dictation>,
@@ -40,6 +47,12 @@ pub struct Composer {
 impl Composer {
     pub fn new() -> Self {
         Self {
+            // 420 points on the first screen (HANDOFF, the agent's forms)
+            figure: std::cell::RefCell::new(Figure {
+                orb: fp::orb::Orb::new(420, fp::orb::Form::Orb),
+                voice: fp::voice::Voice::default(),
+                drawn: std::time::Instant::now(),
+            }),
             attachment_menu: false,
             attachments: Vec::new(),
             dictation: None,
@@ -61,7 +74,30 @@ impl Composer {
         }
     }
 }
+/// Where the first screen stands: the figure, the heading, the four suggestions. All of it
+/// rides on the text box, which rides on the keyboard.
+struct First {
+    figure: f32,
+    heading: f32,
+    lines: Vec<String>,
+    tips: f32,
+}
+const FIGURE: f32 = 96.;
 impl Composer {
+    fn first(&self, f: &Typography) -> First {
+        let rows = self.field_rows(f).len();
+        let module = tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT);
+        let tips = self.plate_y(rows) - tokens::layout::STACK_XL - tokens::layout::SEAM - 2. * module - tokens::layout::SEAM;
+        let style = fp::t().readout_md;
+        let lines = fp::parts::wrap(f, style, "or say what to build", tokens::device::HANDSET.width - 2. * tokens::layout::INSET);
+        let heading = tips - tokens::layout::STACK_MD - 0.5 - style.line * (1 + lines.len()) as f32;
+        First { figure: (heading - tokens::space::S20 - FIGURE).ceil(), heading, lines, tips }
+    }
+    /// Is the figure moving: the screen is then drawn again without waiting for news.
+    pub fn lively(&self) -> bool {
+        let figure = self.figure.borrow();
+        figure.orb.lively() || figure.voice.lively()
+    }
     fn tool_y(&self) -> f32 {
         if self.typing {
             520.
@@ -152,7 +188,7 @@ fn lines(f: &Typography, t: &str, width: f32) -> Vec<String> {
     out
 }
 pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
-    cv.fill(cv.bounds(), fp::look().opposite.key_well);
+    cv.fill(cv.bounds(), fp::look().opposite.chassis);
     f.label(
         cv,
         fp::t().readout_md,
@@ -218,7 +254,7 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
         } else {
             "Scan the Mac’s code"
         },
-        fp::look().opposite.level_soft,
+        fp::look().opposite.key,
         fp::look().opposite.ink_1,
     );
     if a.emulator && !scan {
@@ -241,25 +277,40 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
     }
 }
 pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
-    cv.fill(cv.bounds(), fp::look().opposite.key_well);
+    cv.fill(cv.bounds(), fp::look().opposite.chassis);
     let edit = &a.composer;
     let rows = edit.field_rows(f);
     let top = edit.plate_y(rows.len());
     let tools_y = edit.tool_y();
     let field_y = edit.field_y(rows.len());
-    square(cv, 12., 40., 48., "chevron-up", fp::look().opposite.level_soft, fp::look().opposite.ink_1);
-    square(cv, 300., 40., 48., "plus", fp::look().opposite.level_soft, fp::look().opposite.ink_1);
+    square(cv, 12., 40., 48., "chevron-up", fp::look().opposite.key, fp::look().opposite.ink_1);
+    square(cv, 300., 40., 48., "plus", fp::look().opposite.key, fp::look().opposite.ink_1);
     if a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none() {
-        let y = if edit.typing { 128. } else { 334. };
-        f.label(cv, fp::t().readout_md, "Ask,", 24., y, fp::look().opposite.ink_1);
-        f.label(cv, fp::t().readout_md, "or say what", 24., y + 48., fp::look().opposite.ink_3);
-        f.label(cv, fp::t().readout_md, "to build", 24., y + 96., fp::look().opposite.ink_3);
+        // the first screen: the agent's figure at rest, the heading, four suggestions
+        let first = edit.first(f);
+        let style = fp::t().readout_md;
+        let room = fp::parts::TOP + tokens::size::CONTROL_MD + tokens::space::S8;
+        if first.figure >= room {
+            draw_figure(a, cv, tokens::layout::MARGIN, first.figure, FIGURE);
+        }
+        if first.heading >= room {
+            f.label(cv, style, "Ask,", tokens::layout::INSET, first.heading, fp::look().opposite.ink_1);
+            for (i, line) in first.lines.iter().enumerate() {
+                f.label(cv, style, line, tokens::layout::INSET, first.heading + style.line * (i + 1) as f32, fp::look().opposite.ink_3);
+            }
+        }
+        let module = tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT);
         for (i, (one, two)) in TIPS.iter().enumerate() {
-            let x = 12. + 170. * (i % 2) as f32;
-            let sy = y + 160. + 85. * (i / 2) as f32;
-            fp::plate(cv, fp::bounds(x, sy, 166., 81.), fp::look().opposite.level_soft);
-            f.label(cv, fp::t().label, one, x + 16., sy + 12., fp::look().opposite.ink_1);
-            f.label(cv, fp::t().label, two, x + 16., sy + 32., fp::look().opposite.ink_1)
+            let x = tokens::layout::MARGIN + (2. * module + 2. * tokens::layout::SEAM) * (i % 2) as f32;
+            let sy = first.tips + (module + tokens::layout::SEAM) * (i / 2) as f32;
+            if sy < room {
+                continue;
+            }
+            fp::tile(cv, fp::bounds(x, sy, 2. * module + tokens::layout::SEAM, module), fp::look().opposite.key);
+            let words = format!("{one} {two}");
+            for (n, line) in fp::parts::wrap(f, fp::t().label, &words, 2. * module + tokens::layout::SEAM - 2. * tokens::layout::PAD_LG).iter().enumerate() {
+                f.label(cv, fp::t().label, line, x + tokens::layout::PAD_LG, sy + tokens::layout::PAD + fp::t().label.line * n as f32, fp::look().opposite.ink_1);
+            }
         }
     } else {
         let mut bottom = top - 20.;
@@ -278,7 +329,7 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
             bottom -= h;
             let left = if who { 68. } else { 24. };
             if who {
-                fp::plate(cv, fp::bounds(52., bottom, 296., h), fp::look().opposite.level_soft)
+                fp::plate(cv, fp::bounds(52., bottom, 296., h), fp::look().opposite.key)
             }
             for (i, row) in wrapped.iter().enumerate() {
                 f.label(
@@ -297,9 +348,9 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         }
         cv.reset_clip();
     }
-    fp::plate(cv, fp::bounds(12., top, 336., tools_y + 40. - top), fp::look().opposite.level_soft);
+    fp::plate(cv, fp::bounds(12., top, 336., tools_y + 40. - top), fp::look().opposite.key);
     for (index, x, w) in edit.chips(f) {
-        fp::plate(cv, fp::bounds(x, top + 8., w, 24.), fp::look().opposite.recess);
+        fp::plate(cv, fp::bounds(x, top + 8., w, 24.), fp::look().opposite.key_well);
         f.label(
             cv,
             fp::t().caption,
@@ -355,7 +406,7 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         }
     }
     cv.reset_clip();
-    square(cv, 20., tools_y, 32., "plus", fp::look().opposite.recess, fp::look().opposite.ink_1);
+    square(cv, 20., tools_y, 32., "plus", fp::look().opposite.key_well, fp::look().opposite.ink_1);
     square(
         cv,
         272.,
@@ -369,7 +420,7 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         if edit.dictation.is_some() {
             fp::look().opposite.strong
         } else {
-            fp::look().opposite.recess
+            fp::look().opposite.key_well
         },
         if edit.dictation.is_some() {
             fp::look().opposite.on_strong
@@ -390,23 +441,12 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         fp::look().opposite.accent,
         fp::look().opposite.on_accent,
     );
-    if a.home_session || a.speaking {
-        let center = if a.speaking { 104. } else { 207. };
-        let color = if a.speaking { fp::look().opposite.accent } else { fp::look().opposite.ink_1 };
-        for (i, k) in [0.4, 0.7, 1., 0.75, 0.5].iter().enumerate() {
-            let h = 4.
-                + (a.level.clamp(0., 1.) * 28.
-                    + if a.activity == Activity::Thinking {
-                        4.
-                    } else {
-                        0.
-                    })
-                    * k;
-            cv.round_rect(
-                fp::bounds(center + i as f32 * 5., top + 60. - h / 2., 3., h),
-                3.,
-                color,
-            )
+    if a.home_session || a.speaking || a.activity == Activity::Thinking {
+        // the agent's voice where its words will be: the chosen form, orange while it
+        // thinks and speaks, ink while it listens
+        let has_talk = !(a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none());
+        if has_talk {
+            draw_figure(a, cv, tokens::layout::INSET, top - tokens::space::S16 - fp::voice::HEIGHT - tokens::space::S24, tokens::space::S24 + fp::voice::HEIGHT);
         }
     }
     if !edit.message.is_empty() {
@@ -430,8 +470,51 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         let labels = menu(a);
         for (i, label) in labels.iter().enumerate() {
             let y = 97. + 52. * i as f32;
-            fp::plate(cv, fp::bounds(92., y, 256., 48.), fp::look().opposite.level_soft);
+            fp::plate(cv, fp::bounds(92., y, 256., 48.), fp::look().opposite.key);
             f.label(cv, fp::t().body, label, 108., y + 12., fp::look().opposite.ink_1)
+        }
+    }
+}
+/// The agent in its chosen form (`agentForm`): two voices and the line are drawn as a voice,
+/// the three figures as a figure of fine points. One colour: ink while it listens, accent
+/// while it thinks and speaks.
+fn draw_figure(a: &Agent, cv: &mut Canvas, x: f32, y: f32, side: f32) {
+    let look = fp::look();
+    let mut figure = a.composer.figure.borrow_mut();
+    let now = std::time::Instant::now();
+    let dt = now.duration_since(figure.drawn).as_secs_f32();
+    figure.drawn = now;
+    let (thinking, speaking) = (a.activity == Activity::Thinking, a.speaking || a.activity == Activity::Speaking);
+    let listening = a.home_session && !a.muted && !speaking && !thinking;
+    let color = if thinking || speaking { look.opposite.accent } else { look.opposite.ink_1 };
+    let level = if thinking { 0. } else { a.level };
+    match fp::orb::Form::chosen() {
+        // the first screen always shows a figure: with voices or the line chosen, the sphere
+        Some(_) | None if side >= FIGURE => {
+            let form = fp::orb::Form::chosen().unwrap_or(fp::orb::Form::Orb);
+            figure.orb.form = form;
+            figure.orb.mode = if thinking { fp::orb::Mode::Think } else if speaking { fp::orb::Mode::Speak } else if listening { fp::orb::Mode::Listen } else { fp::orb::Mode::Idle };
+            figure.orb.push(level);
+            figure.orb.advance(dt);
+            figure.orb.draw(cv, x, y, side, side, color);
+        }
+        Some(form) => {
+            figure.orb.form = form;
+            figure.orb.mode = if thinking { fp::orb::Mode::Think } else if speaking { fp::orb::Mode::Speak } else { fp::orb::Mode::Listen };
+            figure.orb.push(level);
+            figure.orb.advance(dt);
+            figure.orb.draw(cv, x, y, side, side, color);
+        }
+        None => {
+            figure.voice.mode = if thinking { fp::voice::Mode::Think } else { fp::voice::Mode::Wave };
+            figure.voice.push(level);
+            figure.voice.advance(dt);
+            let top = y + (side - fp::voice::HEIGHT) / 2.;
+            if look.is("agentForm", "line") {
+                figure.voice.wave(cv, x, top, fp::voice::WAVE_W, color, false);
+            } else {
+                figure.voice.draw(cv, x, top, color, false, &look.opposite);
+            }
         }
     }
 }
@@ -640,14 +723,14 @@ impl Agent {
                 edit.message.clear()
             }
         } else {
-            let first = if edit.typing { 288. } else { 494. };
+            let first = edit.first(f).tips;
             if self.lines.iter().all(|(user, _)| !*user)
                 && ly >= first
                 && ly < first + 166.
                 && lx >= 12.
                 && lx <= 348.
             {
-                let i = ((ly - first) / 85.) as usize * 2 + usize::from(lx >= 182.);
+                let i = (((ly - first) / 85.) as usize).min(1) * 2 + usize::from(lx >= 182.);
                 let tip = TIPS[i];
                 edit.draft = format!("{} {}", tip.0, tip.1);
                 self.send_draft()

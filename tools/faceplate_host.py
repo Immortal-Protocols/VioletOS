@@ -56,6 +56,10 @@ class Session:
         (self.dir / "apps").mkdir()
         (self.dir / "tmp").mkdir()
         self.settings = dict(settings or {})
+        # what one application leaves for another in /tmp (a request to open, a draft for the
+        # agent) is not part of a session: an earlier run must not reach into this one
+        for left in ("/tmp/.faceplate-ask", "/tmp/.faceplate-open", "/tmp/.faceplate-suggestion", "/tmp/.faceplate-suggestion.dismiss"):
+            Path(left).unlink(missing_ok=True)
         self.log = []
         self.opened = []
         self.presents = 0
