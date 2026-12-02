@@ -401,7 +401,9 @@ pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word
     let large = h > size::CONTROL_LG || (h >= look().key && word.len() > 0 && h >= super::looks::COMPACT_KEY);
     let style = if h <= size::CONTROL_SM { t().caption } else if large { look().key_text() } else { t().label };
     let (pad, gap) = if h <= size::CONTROL_SM { (space::S12, space::S4) } else if h >= size::CONTROL_LG { (space::S24, space::S8) } else { (space::S20, space::S8) };
-    let side = if h <= size::CONTROL_SM { size::ICON_XS } else if large { size::ICON_MD } else { size::ICON_SM };
+    // the icon by the key's size, as the reference measures it: 32 in a large key, 24 in a
+    // 64 key, 20 in a 48 key, 16 in a small one
+    let side = if h <= size::CONTROL_SM { size::ICON_XS } else if large { size::ICON_LG } else if h >= size::CONTROL_LG { size::ICON_MD } else { size::ICON_SM };
     if word.is_empty() {
         if let Some(name) = glyph {
             icon(cv, name, x + (w - side) / 2.0, y + (h - side) / 2.0, side, ink);

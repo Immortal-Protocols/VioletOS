@@ -1,0 +1,220 @@
+//! What the screens of this application need and the system's shared parts do not give:
+//! a key in the reference's four sizes, a bar one control high, a tone laid over a ground,
+//! the baseline of a line, a pane that arrives. Every measure is a token or follows from the
+//! look. (The Recorder carries the same few helpers: the shared parts are not this
+//! application's to change.)
+use violet::{
+    faceplate::{
+        self as fp,
+        parts::{self, Tone},
+        tokens::{layout, press, size, space},
+        Style, Typography,
+    },
+    Canvas, Color, Fonts, Rect,
+};
+
+pub const W: f32 = parts::W;
+pub const H: f32 = parts::H;
+
+pub struct Kit {
+    pub f: Typography,
+    /// The same faces again, for what `Typography` keeps to itself: ascent and descent.
+    metrics: Fonts,
+}
+
+impl Kit {
+    pub fn load() -> Self {
+        Self { f: Typography::load(), metrics: Fonts::faceplate() }
+    }
+
+    /// How far under the top of its line a style's baseline stands, as `Typography::label` sets it.
+    pub fn baseline(&self, style: Style) -> f32 {
+        let (ascent, descent) = self.metrics.regular(style.size * fp::SCALE).line_metrics();
+        let (ascent, descent) = ((ascent / fp::SCALE).round(), (descent / fp::SCALE).round());
+        ((style.line - (ascent + descent)) / 2.0).floor() + ascent
+    }
+
+    /// A line set so that its baseline is the one of another line (`align-items: baseline`).
+    pub fn top_beside(&self, style: Style, other: Style, other_top: f32) -> f32 {
+        other_top + self.baseline(other) - self.baseline(style)
+    }
+}
+
+/// A tone that carries its own opacity, laid over a ground, as a canvas lays it: both
+/// premultiplied and rounded to eight bits (so `line` on the chassis is the reference's grey).
+pub fn over(ground: Color, tone: Color) -> Color {
+    let a = tone >> 24;
+    if a == 255 {
+        return tone;
+    }
+    let channel = |shift: u32| {
+        let (c, g) = ((tone >> shift) & 255, (ground >> shift) & 255);
+        (((c * a + 127) / 255 + (g * (255 - a) + 127) / 255).min(255)) << shift
+    };
+    0xff00_0000 | channel(16) | channel(8) | channel(0)
+}
+
+/// The module: one of the four columns of the screen.
+pub fn module() -> f32 {
+    fp::tokens::module(W, layout::COLS_COMPACT)
+}
+
+/// The left edge and the width of a part that spans `span` columns from column `col`.
+pub fn columns(col: usize, span: usize) -> (f32, f32) {
+    let u = module();
+    (layout::MARGIN + col as f32 * (u + layout::SEAM), span as f32 * u + (span as f32 - 1.0) * layout::SEAM)
+}
+
+/// Where the screen's own parts end: over the bottom safe area.
+pub fn foot() -> f32 {
+    H - fp::tokens::device::HANDSET.safe_bottom
+}
+
+/// The four sizes of a key (src/components/button.js).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Size {
+    Sm,
+    Md,
+    Lg,
+    Key,
+}
+
+impl Size {
+    pub fn height(self) -> f32 {
+        match self {
+            Size::Sm => size::CONTROL_SM,
+            Size::Md => size::CONTROL_MD,
+            Size::Lg => fp::look().control_lg,
+            Size::Key => fp::look().key,
+        }
+    }
+    fn icon(self) -> f32 {
+        match self {
+            Size::Sm => size::ICON_XS,
+            Size::Md => size::ICON_SM,
+            Size::Lg => size::ICON_MD,
+            Size::Key => size::ICON_LG,
+        }
+    }
+    fn style(self) -> Style {
+        match self {
+            Size::Sm => fp::t().caption,
+            Size::Key => fp::look().key_text(),
+            _ => fp::t().label,
+        }
+    }
+    fn pad(self) -> f32 {
+        match self {
+            Size::Sm => space::S12,
+            Size::Md => space::S20,
+            _ => space::S24,
+        }
+    }
+    fn gap(self) -> f32 {
+        if self == Size::Sm { space::S4 } else { space::S8 }
+    }
+}
+
+/// A key: a word, an icon, or both in the middle; with `keys: split` the word at the left and
+/// the icon, a little smaller, at the right. Pressed, it takes the pressed tone and travels.
+#[allow(clippy::too_many_arguments)]
+pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, size: Size, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
+    let h = size.height();
+    let (fill, ink) = parts::key_tones(tone, pressed);
+    key_in(cv, f, x, y, w, h, size, word, glyph, fill, ink, pressed)
+}
+
+/// The same key in tones of the caller's choosing (a key set into a box, a key that cannot be pressed).
+#[allow(clippy::too_many_arguments)]
+pub fn key_in(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, size: Size, word: &str, glyph: Option<&str>, fill: Option<Color>, ink: Color, pressed: bool) {
+    let travel = if pressed { press::TRAVEL } else { 0.0 };
+    if let Some(fill) = fill {
+        fp::plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
+    }
+    let side = size.icon();
+    if word.is_empty() {
+        if let Some(name) = glyph {
+            fp::icon(cv, name, x + (w - side) / 2.0, y + (h - side) / 2.0, side, ink);
+        }
+        return;
+    }
+    let style = size.style();
+    let text_w = f.width(style, word);
+    let top = y + (h - style.line) / 2.0;
+    match glyph {
+        None => f.label(cv, style, word, x + (w - text_w) / 2.0, top, ink),
+        Some(name) if fp::look().is("keys", "split") => {
+            let small = side * fp::look().key_icon_scale;
+            f.label(cv, style, word, x + size.pad(), top, ink);
+            let right = x + w - size.pad() - side;
+            fp::icon(cv, name, right + (side - small) / 2.0, y + (h - small) / 2.0, small, ink);
+        }
+        Some(name) => {
+            let left = x + (w - side - size.gap() - text_w) / 2.0;
+            fp::icon(cv, name, left, y + (h - side) / 2.0, side, ink);
+            f.label(cv, style, word, left + side + size.gap(), top, ink);
+        }
+    }
+}
+
+/// A bar that fills from the left, one control high (`fp-slider size="md"`): the value in
+/// `title` with its unit at the left, the icon (which may follow the value) at the right.
+#[allow(clippy::too_many_arguments)]
+pub fn bar(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, value: &str, unit: &str, glyph: &'static str, k: &Kit) {
+    let bx = fp::b();
+    let h = size::CONTROL_MD;
+    let frame = fp::bounds(x, y, w, h);
+    fp::tile(cv, frame, bx.key);
+    let clip = cv.clip();
+    cv.set_clip(clip.intersect(Rect::new(frame.x0, frame.y0, fp::px(x + w * share.clamp(0.0, 1.0)), frame.y1)));
+    fp::tile(cv, frame, bx.level);
+    cv.set_clip(clip);
+    let (figure, small) = (fp::t().title, fp::t().micro);
+    let top = y + (h - figure.line) / 2.0;
+    f.label(cv, figure, value, x + layout::PAD, top, bx.ink_1);
+    f.label(cv, small, unit, x + layout::PAD + f.width(figure, value) + space::S2, k.top_beside(small, figure, top), bx.ink_1);
+    fp::icon(cv, parts::following(glyph, share), x + w - layout::PAD_LG - size::ICON_MD, y + (h - size::ICON_MD) / 2.0, size::ICON_MD, bx.ink_1);
+}
+
+/// A pane that arrives over a screen (os/pane.js): from the right when it goes deeper, from
+/// the bottom when it is a task. `shown` is the screen as it stood, `pane` the one arriving
+/// or leaving, `offset` how far the pane still is from its place, in device pixels.
+pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: i32, from_right: bool) {
+    let (w, h) = (cv.w, cv.h);
+    if from_right {
+        let off = offset.clamp(0, w as i32) as usize;
+        for y in 0..h {
+            let row = y * w;
+            cv.px[row..row + off].copy_from_slice(&under[row..row + off]);
+            cv.px[row + off..row + w].copy_from_slice(&pane[row..row + w - off]);
+        }
+    } else {
+        let off = offset.clamp(0, h as i32) as usize;
+        cv.px[..off * w].copy_from_slice(&under[..off * w]);
+        cv.px[off * w..].copy_from_slice(&pane[..(h - off) * w]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use violet::faceplate::look::{settings_from, wear};
+
+    #[test]
+    fn a_tone_with_its_own_opacity_lies_on_a_box_as_the_reference_shows_it() {
+        // handoff/screens/music-player.png: a second to come on the tape scale is 184 183 179
+        assert_eq!(over(0xfff3f2ed, 0x471f1d1c), 0xffb8b7b3);
+        assert_eq!(over(0xfff3f2ed, 0xff123456), 0xff123456);
+    }
+
+    #[test]
+    fn keys_measure_as_the_reference_s() {
+        wear(settings_from(&[]));
+        assert_eq!((module(), foot()), (81.0, 788.0));
+        assert_eq!((columns(0, 1), columns(1, 2), columns(3, 1)), ((12.0, 81.0), (97.0, 166.0), (267.0, 81.0)));
+        assert_eq!((Size::Key.icon(), Size::Lg.icon(), Size::Md.icon(), Size::Sm.icon()), (32.0, 24.0, 20.0, 16.0));
+        wear(settings_from(&[("density", "compact")]));
+        assert_eq!((Size::Key.height(), Size::Lg.height()), (56.0, 52.0));
+        wear(settings_from(&[]));
+    }
+}

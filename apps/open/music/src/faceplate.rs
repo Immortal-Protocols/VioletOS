@@ -1,12 +1,25 @@
+//! Music as Faceplate draws it (os/apps/music.js): a shelf of mixtapes, one tape and its
+//! tracks, the mini player, and the player built like a pocket radio: a loudspeaker grille,
+//! a label plate, a tape scale behind a fixed line, a few large keys and a bar for the volume.
 use crate::{
+    kit::{self, Kit, Size, H, W},
     library::Track,
-    ui::{UiState, View},
+    player::BANDS,
+    ui::View,
 };
-use std::{collections::BTreeMap, f32::consts::PI};
+use std::{collections::BTreeMap, f32::consts::PI, time::Instant};
 use violet::{
-    faceplate::{self as fp, Typography},
+    device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
+    faceplate::{
+        self as fp,
+        parts::{self, Tone, FULL},
+        spring::{project, smoothstep, Motion},
+        tokens::{gesture, layout, press, size, space, spring},
+        Hold, Style,
+    },
     Canvas,
 };
+
 pub fn tapes(tracks: &[Track]) -> Vec<(&str, Vec<&Track>)> {
     let mut tapes = BTreeMap::<&str, Vec<&Track>>::new();
     for t in tracks {
@@ -14,19 +27,86 @@ pub fn tapes(tracks: &[Track]) -> Vec<(&str, Vec<&Track>)> {
     }
     tapes.into_iter().collect()
 }
+
+/// Minutes and seconds, to the nearest second (`short` of the reference).
 fn time(ms: u64) -> String {
     let s = ms.saturating_add(500) / 1000;
     format!("{}:{:02}", s / 60, s % 60)
 }
-fn ease(now: f32, to: f32, up: f32, down: f32, dt: f32) -> f32 {
-    now + (to - now) * (1. - (-dt * if to > now { up } else { down }).exp())
+
+/// What the screens show: the library, what plays, and how it sounds now.
+pub struct Scene<'a> {
+    pub view: &'a View,
+    pub tracks: &'a [Track],
+    /// The tracks of the list in view, as places in `tracks`.
+    pub filtered: &'a [usize],
+    pub current: Option<&'a Track>,
+    pub playing: bool,
+    pub pos_ms: u64,
+    pub bands: [f32; BANDS],
+    pub level: f32,
+    /// The system's volume, 0 to 15.
+    pub volume: u32,
 }
-fn smooth(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0., 1.);
-    t * t * (3. - 2. * t)
+
+/// What a touch asks for; the application carries it out.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Action {
+    OpenTape(String),
+    Back,
+    /// Play a track of the list in view (its place in the list) and open the player.
+    PlayRow(usize),
+    OpenPlayer,
+    ClosePlayer,
+    Toggle,
+    /// The next track (1) or the one before (-1).
+    Step(isize),
+    Seek(u64),
+    Volume(u32),
+    /// Everything that is made is asked of the agent, in words.
+    Ask(String),
 }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Tile(usize),
+    Row(usize),
+    Back,
+    Close,
+    Mini,
+    MiniKey,
+    Generate,
+    Prev,
+    Play,
+    Next,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drag {
+    None,
+    Scroll,
+    /// The tape is wound: the scale follows the finger from where it was.
+    Scale(u64),
+    Volume,
+    /// The grille is carried sideways: thrown far enough, the next track or the one before.
+    Grille,
+    /// The top of the player, pulled down to put it away.
+    Handle,
+}
+
+struct Down {
+    x: f32,
+    y: f32,
+    scroll: f32,
+    drag: Drag,
+    moved: bool,
+    last: (f32, f32, Instant),
+    speed: (f32, f32),
+}
+
+/// The eased sound of one grille and the size every hole has now.
 struct Pattern {
-    at: std::time::Instant,
+    at: Instant,
     bands: [f32; 8],
     level: f32,
     live: f32,
@@ -34,419 +114,744 @@ struct Pattern {
     n: usize,
     amp: Vec<f32>,
 }
+
+/// Holes across the grille of the player, of a tape on the shelf, of a track in a list.
+const HOLES: usize = 21;
+const HOLES_TILE: usize = 13;
+const HOLES_ROW: usize = 9;
+/// The tape scale: pixels a second, and how long its ticks are.
+const PIXELS_A_SECOND: f32 = 8.;
+/// The grille is four fifths of what the face has, and never smaller than this.
+const GRILLE_SHARE: f32 = 0.8;
+const GRILLE_LEAST: f32 = 120.;
+const REST_BARS: [f32; 8] = [0.3, 0.5, 0.75, 0.45, 0.6, 0.38, 0.55, 0.3];
+
+fn ease(now: f32, to: f32, up: f32, down: f32, dt: f32) -> f32 {
+    now + (to - now) * (1. - (-dt * if to > now { up } else { down }).exp())
+}
+
+/// The seed and the tempo of a track's picture: the mixtapes carry the reference's own;
+/// a track from elsewhere has no tempo, so its seed comes from its name and it keeps time
+/// with the clock.
+fn pattern_of(t: &Track) -> (u32, f32) {
+    match crate::synth::song(&t.id) {
+        Some(song) => (song.seed, song.bpm as f32 / 60.),
+        None => (t.id.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619)), 1.),
+    }
+}
+
+/// How open a hole is, at rest and while its track plays (`drawGrille` in the reference, as
+/// written): the four patterns are rings, a radial spectrum, bars and a spiral.
+#[allow(clippy::too_many_arguments)]
+fn hole(seed: u32, n: usize, col: usize, row: usize, beat: f32, level: f32, band: &dyn Fn(f32) -> f32) -> Option<(f32, f32)> {
+    let mid = (n - 1) as f32 / 2.;
+    let (dx, dy) = (col as f32 - mid, row as f32 - mid);
+    let d = dx.hypot(dy) / (n as f32 / 2.);
+    if d > 1. {
+        return None;
+    }
+    let a = dy.atan2(dx);
+    let (rings, arms) = ((2 + seed % 3) as f32, (2 + seed % 2) as f32);
+    Some(match seed % 4 {
+        0 => {
+            let wave = 0.5 + 0.5 * (d * rings * 2. * PI - beat * PI).cos();
+            (((0.12 + 0.88 * wave) * (0.45 * level + 0.75 * band(d))).min(1.), 0.12 + 0.3 * (0.5 + 0.5 * (d * rings * 2. * PI).cos()))
+        }
+        1 => ((band(d) * (0.82 + 0.18 * (a * 6. + beat * PI).cos()) + 0.25 * level * (1. - d)).min(1.), 0.34 - 0.2 * d),
+        2 => {
+            let f = (col as f32 + 0.5) / n as f32;
+            let yn = dy.abs() / (n as f32 / 2.);
+            let rest = REST_BARS[((f * 8.) as usize).min(7)];
+            (0.05 + 0.9 * (1. - smoothstep(-0.42, 0.3, yn - band(f) * 1.05)), 0.08 + 0.37 * (1. - smoothstep(-0.25, 0.2, yn - rest)))
+        }
+        _ => {
+            let sweep = 0.5 + 0.5 * (a * arms + d * 7. - beat * PI / 2.).cos();
+            ((sweep * (0.12 + band(d) * 1.05)).min(1.), 0.1 + 0.34 * sweep)
+        }
+    })
+}
+
+/// Where the parts of the player stand, from the bottom up (`.mu-deck`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Player {
+    /// The face: the room the grille stands in.
+    face: (f32, f32),
+    grille: (f32, f32, f32),
+    plate: f32,
+    scale: f32,
+    keys: f32,
+    bar: f32,
+}
+
+fn player() -> Player {
+    let look = fp::look();
+    let bar = kit::foot() - size::CONTROL_MD;
+    let keys = bar - layout::SEAM - look.key;
+    let scale = keys - layout::SEAM - size::CONTROL_MD;
+    let plate = scale - layout::SEAM - look.control_lg;
+    let face = (parts::TOP + size::CONTROL_MD + layout::STACK_MD, plate - layout::SEAM - layout::STACK_LG);
+    let side = ((W - 2. * layout::MARGIN).min(face.1 - face.0) * GRILLE_SHARE).max(GRILLE_LEAST);
+    Player { face, grille: ((W - side) / 2., face.0 + (face.1 - face.0 - side) / 2., side), plate, scale, keys, bar }
+}
+
+fn tile_height() -> f32 {
+    2. * fp::look().control_lg + space::S16
+}
+
+fn row_height() -> f32 {
+    fp::look().control_lg
+}
+
+/// A line whose height is a share of its size (`line-height: 1.2`), as the mini player and
+/// the label plate set the name of a track.
+fn tight(style: Style, share: f32) -> Style {
+    Style { line: style.size * share, ..style }
+}
+
+/// Small print that keeps the tracking of the text it stands in (the tape under a title).
+fn micro() -> Style {
+    let (micro, label) = (fp::t().micro, fp::t().label);
+    Style { tracking_em: label.tracking_em * label.size / micro.size, ..micro }
+}
+
 pub struct Music {
+    /// The Faceplate look; false shows the look Music had before it.
     pub native: bool,
     patterns: Vec<Pattern>,
-    fonts: Typography,
+    k: Kit,
+    scroll: Motion,
+    pressed: Option<Hit>,
+    down: Option<Down>,
+    /// How far the grille is carried to the side, and the track it is leaving for.
+    swing: Motion,
+    leaving: Option<isize>,
+    began: Instant,
 }
+
 impl Music {
     pub fn new() -> Self {
-        Self {
-            native: true,
-            patterns: Vec::new(),
-            fonts: Typography::load(),
-        }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: Motion::at(0.), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now() }
     }
-    fn grille(
-        &mut self,
-        cv: &mut Canvas,
-        t: &Track,
-        s: &UiState,
-        x: f32,
-        y: f32,
-        side: f32,
-        n: usize,
-        color: u32,
-    ) {
-        let i = self
-            .patterns
-            .iter()
-            .position(|p| p.track == t.id && p.n == n);
+
+    /// A screen comes into view: its list starts at its top and nothing is held.
+    pub fn enter(&mut self) {
+        self.scroll.set(0.);
+        self.swing.set(0.);
+        self.leaving = None;
+        self.pressed = None;
+        self.down = None;
+    }
+
+    /// The player comes or goes: nothing is held, and the list under it stays where it was.
+    pub fn rest(&mut self) {
+        self.swing.set(0.);
+        self.leaving = None;
+        self.pressed = None;
+        self.down = None;
+    }
+
+    /// Is something on the screen moving by itself.
+    pub fn animating(&self) -> bool {
+        self.scroll.moving() || self.swing.moving()
+    }
+
+    /// Let what moves by itself move on. A grille thrown off the screen asks for its track.
+    pub fn tick(&mut self) -> Vec<Action> {
+        let now = Instant::now();
+        self.scroll.advance(now, &spring::SETTLE, 0.05);
+        self.swing.advance(now, &spring::THROW, 0.5);
+        let mut asked = Vec::new();
+        if let Some(d) = self.leaving {
+            let far = W + space::S48;
+            if !self.swing.moving() || self.swing.value.abs() >= far - 1. {
+                // it has left to one side; the next one comes in from the other
+                self.leaving = None;
+                asked.push(Action::Step(d));
+                self.swing.set(d as f32 * far);
+                self.swing.to(0., 0.);
+            }
+        }
+        asked
+    }
+
+    // ------------------------------------------------------------ where things stand
+
+    fn has_mini(s: &Scene) -> bool {
+        s.current.is_some()
+    }
+
+    /// The top of the deck's key, the top of the mini player if there is one, and the window
+    /// the list scrolls in, on the shelf (a key one module high) or on a tape (a key of 64).
+    fn list_frame(s: &Scene) -> (f32, Option<f32>, (f32, f32)) {
+        let page = matches!(s.view, View::Playlist(_));
+        let key = kit::foot() - if page { Size::Lg.height() } else { Size::Key.height() };
+        let mini = Self::has_mini(s).then(|| key - layout::SEAM - row_height());
+        let top = parts::title_top(page) + fp::t().readout_md.line + layout::STACK_MD;
+        (key, mini, (top, mini.unwrap_or(key) - layout::SEAM))
+    }
+
+    fn step(s: &Scene) -> f32 {
+        layout::SEAM + if matches!(s.view, View::Playlist(_)) { row_height() } else { tile_height() }
+    }
+
+    fn count(s: &Scene) -> usize {
+        if matches!(s.view, View::Playlist(_)) { s.filtered.len() } else { tapes(s.tracks).len() }
+    }
+
+    fn most_scroll(s: &Scene) -> f32 {
+        let (_, _, (top, bottom)) = Self::list_frame(s);
+        let height = Self::count(s) as f32 * Self::step(s) - layout::SEAM + space::S24;
+        (height - (bottom - top)).max(0.)
+    }
+
+    fn hit(&self, s: &Scene, x: f32, y: f32) -> Option<Hit> {
+        let across = (layout::MARGIN..layout::MARGIN + FULL).contains(&x);
+        if *s.view == View::NowPlaying {
+            let p = player();
+            let grow = (size::TARGET - size::CONTROL_SM) / 2.;
+            if x < layout::MARGIN + size::CONTROL_SM + grow + space::S16 && y >= parts::TOP && y < parts::TOP + size::CONTROL_MD {
+                return Some(Hit::Close);
+            }
+            if across && y >= p.keys && y < p.keys + fp::look().key {
+                return Some(if x < kit::columns(1, 2).0 { Hit::Prev } else if x >= kit::columns(3, 1).0 { Hit::Next } else { Hit::Play });
+            }
+            return None;
+        }
+        let page = matches!(s.view, View::Playlist(_));
+        if page && parts::back_hit(x, y) {
+            return Some(Hit::Back);
+        }
+        let (key, mini, (top, bottom)) = Self::list_frame(s);
+        if !across {
+            return None;
+        }
+        if y >= key && y < kit::foot() {
+            return Some(Hit::Generate);
+        }
+        if let Some(my) = mini.filter(|my| y >= *my && y < my + row_height()) {
+            let _ = my;
+            return Some(if x >= layout::MARGIN + FULL - space::S8 - size::CONTROL_MD - space::S8 { Hit::MiniKey } else { Hit::Mini });
+        }
+        if y < top || y >= bottom {
+            return None;
+        }
+        let at = y - top + self.scroll.value;
+        let (step, n) = (Self::step(s), (at / Self::step(s)) as usize);
+        (n < Self::count(s) && at - n as f32 * step < step - layout::SEAM).then(|| if page { Hit::Row(n) } else { Hit::Tile(n) })
+    }
+
+    fn drag_at(&self, s: &Scene, y: f32) -> Drag {
+        if *s.view == View::NowPlaying {
+            let p = player();
+            return if y >= p.bar && y < kit::foot() {
+                Drag::Volume
+            } else if y >= p.scale && y < p.scale + size::CONTROL_MD {
+                Drag::Scale(s.pos_ms)
+            } else if y >= p.face.0 && y < p.face.1 {
+                Drag::Grille
+            } else if y < parts::TOP + size::CONTROL_MD {
+                Drag::Handle
+            } else {
+                Drag::None
+            };
+        }
+        let (_, _, (top, bottom)) = Self::list_frame(s);
+        if y >= top && y < bottom { Drag::Scroll } else { Drag::None }
+    }
+
+    fn volume_at(x: f32) -> u32 {
+        (((x - layout::MARGIN) / FULL).clamp(0., 1.) * 15.).round() as u32
+    }
+
+    /// A touch on the Faceplate screens. Returns what it asks for.
+    pub fn touch(&mut self, kind: u16, x: i32, y: i32, s: &Scene) -> Vec<Action> {
+        let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        let mut asked = Vec::new();
+        let now = Instant::now();
+        match kind {
+            TOUCH_DOWN => {
+                self.pressed = self.hit(s, x, y);
+                let drag = self.drag_at(s, y);
+                self.scroll.set(self.scroll.value);
+                if drag == Drag::Grille && self.leaving.is_none() {
+                    self.swing.set(self.swing.value);
+                }
+                self.down = Some(Down { x, y, scroll: self.scroll.value, drag, moved: false, last: (x, y, now), speed: (0., 0.) });
+                if drag == Drag::Volume {
+                    asked.push(Action::Volume(Self::volume_at(x)));
+                }
+            }
+            TOUCH_MOVE => {
+                let most = Self::most_scroll(s);
+                let Some(down) = &mut self.down else { return asked };
+                let (dx, dy) = (x - down.x, y - down.y);
+                let dt = now.duration_since(down.last.2).as_secs_f32();
+                if dt > 0.004 {
+                    down.speed = ((x - down.last.0) / dt, (y - down.last.1) / dt);
+                    down.last = (x, y, now);
+                }
+                if dx.abs().max(dy.abs()) > press::CANCEL_DISTANCE {
+                    self.pressed = None;
+                }
+                match down.drag {
+                    Drag::Scroll => {
+                        if !down.moved && dy.abs() > gesture::SLOP {
+                            down.moved = true;
+                            self.pressed = None;
+                        }
+                        if down.moved {
+                            self.scroll.set((down.scroll - dy).clamp(0., most));
+                        }
+                    }
+                    Drag::Scale(from) => {
+                        if !down.moved && dx.abs() >= size::STROKE_MARK {
+                            down.moved = true;
+                        }
+                        if down.moved {
+                            let length = s.current.map_or(0, |t| t.duration_ms) as f32;
+                            asked.push(Action::Seek((from as f32 - dx / PIXELS_A_SECOND * 1000.).clamp(0., length) as u64));
+                        }
+                    }
+                    Drag::Volume => {
+                        down.moved = true;
+                        let level = Self::volume_at(x);
+                        if level != s.volume {
+                            asked.push(Action::Volume(level));
+                        }
+                    }
+                    Drag::Grille => {
+                        if !down.moved && dx.abs() > gesture::SLOP && dx.abs() > dy.abs() {
+                            down.moved = true;
+                        }
+                        if down.moved && self.leaving.is_none() {
+                            self.swing.set(dx);
+                        }
+                    }
+                    Drag::Handle => {
+                        if dy > gesture::SLOP && dy > dx.abs() {
+                            down.moved = true;
+                            self.pressed = None;
+                        }
+                    }
+                    Drag::None => {}
+                }
+            }
+            TOUCH_UP => {
+                let pressed = self.pressed.take();
+                let Some(down) = self.down.take() else { return asked };
+                let fresh = down.last.2.elapsed().as_millis() < gesture::VELOCITY_WINDOW as u128;
+                let (vx, vy) = if fresh { down.speed } else { (0., 0.) };
+                if down.moved {
+                    match down.drag {
+                        Drag::Scroll => {
+                            // let go, the list runs on by its momentum and settles
+                            let rest = (self.scroll.value + project(-vy, gesture::DECELERATION)).clamp(0., Self::most_scroll(s));
+                            self.scroll.to(rest, -vy);
+                        }
+                        Drag::Grille if self.leaving.is_none() => {
+                            let rest = self.swing.value + project(vx, gesture::DECELERATION_FAST);
+                            if rest.abs() > W / 2. && s.current.is_some() {
+                                let d: isize = if rest < 0. { 1 } else { -1 };
+                                self.leaving = Some(d);
+                                self.swing.to(-(d as f32) * (W + space::S48), vx);
+                            } else {
+                                self.swing.to(0., vx);
+                            }
+                        }
+                        Drag::Handle => {
+                            if y - down.y + project(vy, gesture::DECELERATION_FAST) > H * gesture::DISMISS_FRACTION {
+                                asked.push(Action::ClosePlayer);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return asked;
+                }
+                let Some(hit) = pressed.filter(|p| self.hit(s, x, y) == Some(*p)) else { return asked };
+                asked.push(match hit {
+                    Hit::Tile(n) => match tapes(s.tracks).get(n) {
+                        Some((name, _)) => Action::OpenTape((*name).to_owned()),
+                        None => return asked,
+                    },
+                    Hit::Row(n) => Action::PlayRow(n),
+                    Hit::Back => Action::Back,
+                    Hit::Close => Action::ClosePlayer,
+                    Hit::Mini => Action::OpenPlayer,
+                    Hit::MiniKey | Hit::Play => Action::Toggle,
+                    Hit::Prev => Action::Step(-1),
+                    Hit::Next => Action::Step(1),
+                    Hit::Generate => Action::Ask(match s.view {
+                        View::Playlist(kind) => format!("Make a new track for the mixtape “{}”", kind.title()),
+                        _ => "Make me a new mixtape".into(),
+                    }),
+                });
+            }
+            _ => {}
+        }
+        asked
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    /// The grille: one hole a cell, its size how much sound there is in that part of the
+    /// pattern. Nothing in it jumps: the sound is eased before it is drawn, a hole reads
+    /// between two bands, and every hole follows its target quickly up and slowly down.
+    #[allow(clippy::too_many_arguments)]
+    fn grille(&mut self, cv: &mut Canvas, t: &Track, s: &Scene, x: f32, y: f32, side: f32, n: usize, color: u32) {
+        let i = self.patterns.iter().position(|p| p.track == t.id && p.n == n);
         let fresh = i.is_none();
         let i = i.unwrap_or_else(|| {
             if self.patterns.len() >= 60 {
                 self.patterns.remove(0);
             }
-            self.patterns.push(Pattern {
-                track: t.id.clone(),
-                n,
-                amp: vec![0.; n * n],
-                at: std::time::Instant::now(),
-                bands: [0.; 8],
-                level: 0.,
-                live: 0.,
-            });
+            self.patterns.push(Pattern { track: t.id.clone(), n, amp: vec![0.; n * n], at: Instant::now(), bands: [0.; 8], level: 0., live: 0. });
             self.patterns.len() - 1
         });
         let state = &mut self.patterns[i];
-        let dt = if fresh {
-            0.016
-        } else {
-            state.at.elapsed().as_secs_f32().min(0.05)
-        };
-        state.at = std::time::Instant::now();
-        let pitch = side / n as f32;
-        let mid = (n - 1) as f32 / 2.;
-        let on = s.is_playing && s.current_track.is_some_and(|c| c.id == t.id);
+        let dt = if fresh { 0.016 } else { state.at.elapsed().as_secs_f32().min(0.05) };
+        state.at = Instant::now();
+        let on = s.playing && s.current.is_some_and(|c| c.id == t.id);
         for i in 0..8 {
-            let target = if on {
-                s.bands[2 * i]
-                    .max(s.bands[2 * i + 1])
-                    .clamp(0., 1.)
-                    .powf(1.7)
-            } else {
-                0.
-            };
+            // a band at full strength is rare, not the rule
+            // (the player gives sixteen bands where the reference's analyser gives eight: the
+            // louder of each two. They are on the player's own scale: see spectrum() in player.rs.)
+            let target = if on { s.bands[2 * i].max(s.bands[2 * i + 1]).clamp(0., 1.).powf(1.7) } else { 0. };
             state.bands[i] = ease(state.bands[i], target, 22., 5., dt);
         }
-        state.level = ease(
-            state.level,
-            if on { (s.level * 1.5).min(1.) } else { 0. },
-            24.,
-            4.5,
-            dt,
-        );
+        state.level = ease(state.level, if on { (s.level * 1.5).min(1.) } else { 0. }, 24., 4.5, dt);
         state.live = ease(state.live, if on { 1. } else { 0. }, 6., 3., dt);
-        let band = |fraction: f32| {
-            let x = (fraction * 8. - 0.5).clamp(0., 7.);
+        let (bands, level, live) = (state.bands, state.level, state.live);
+        let band = |f: f32| {
+            let x = (f * 8. - 0.5).clamp(0., 7.);
             let i = x as usize;
-            state.bands[i] + (state.bands[(i + 1).min(7)] - state.bands[i]) * (x - i as f32)
+            bands[i] + (bands[(i + 1).min(7)] - bands[i]) * (x - i as f32)
         };
-        // Locomo supplies PCM levels and time. Its library has no per-track
-        // visual seed or BPM, so use a stable ID seed and the playback clock.
-        let seed =
-            t.id.bytes()
-                .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
-        let song = crate::synth::song(&t.id);
-        let seed = song.map_or(seed, |s| s.seed);
-        let beat = if on {
-            s.pos_ms as f32 / 1000. * song.map_or(1., |s| s.bpm as f32 / 60.)
-        } else {
-            0.
-        };
-        let rings = (2 + seed % 3) as f32;
-        let arms = (2 + seed % 2) as f32;
+        let (seed, tempo) = pattern_of(t);
+        let beat = if on { s.pos_ms as f32 / 1000. * tempo } else { 0. };
+        let pitch = side / n as f32;
+        let square = matches!(fp::look().settings.get("dots"), "square");
         for row in 0..n {
             for col in 0..n {
-                let dx = col as f32 - mid;
-                let dy = row as f32 - mid;
-                let d = dx.hypot(dy) / (n as f32 / 2.);
-                if d > 1. {
-                    continue;
-                }
-                let a = dy.atan2(dx);
-                let (play, rest) = match seed % 4 {
-                    0 => {
-                        let w = 0.5 + 0.5 * (d * rings * 2. * PI - beat * PI).cos();
-                        (
-                            ((0.12 + 0.88 * w) * (0.45 * state.level + 0.75 * band(d))).min(1.),
-                            0.12 + 0.3 * (0.5 + 0.5 * (d * rings * 2. * PI).cos()),
-                        )
-                    }
-                    1 => (
-                        (band(d) * (0.82 + 0.18 * (a * 6. + beat * PI).cos())
-                            + 0.25 * state.level * (1. - d))
-                            .min(1.),
-                        0.34 - 0.2 * d,
-                    ),
-                    2 => {
-                        let freq = (col as f32 + 0.5) / n as f32;
-                        let yn = dy.abs() / (n as f32 / 2.);
-                        let rest_band = [0.3, 0.5, 0.75, 0.45, 0.6, 0.38, 0.55, 0.3]
-                            [((freq * 8.) as usize).min(7)];
-                        (
-                            0.05 + 0.9 * (1. - smooth(-0.42, 0.3, yn - band(freq) * 1.05)),
-                            0.08 + 0.37 * (1. - smooth(-0.25, 0.2, yn - rest_band)),
-                        )
-                    }
-                    _ => {
-                        let sw = 0.5 + 0.5 * (a * arms + d * 7. - beat * PI / 2.).cos();
-                        ((sw * (0.12 + band(d) * 1.05)).min(1.), 0.1 + 0.34 * sw)
-                    }
-                };
-                let target = rest + (play - rest) * state.live;
+                let Some((play, rest)) = hole(seed, n, col, row, beat, level, &band) else { continue };
+                let target = rest + (play - rest) * live;
                 let cell = &mut state.amp[row * n + col];
-                *cell = if fresh {
-                    target
-                } else {
-                    ease(*cell, target, 20., 8., dt)
-                };
+                *cell = if fresh { target } else { ease(*cell, target, 20., 8., dt) };
                 let r = pitch * (0.07 + 0.4 * *cell);
-                cv.circle(
-                    (x + (col as f32 + 0.5) * pitch) * 2.,
-                    (y + (row as f32 + 0.5) * pitch) * 2.,
-                    r * 2.,
-                    color,
-                )
+                let (cx, cy) = (x + (col as f32 + 0.5) * pitch, y + (row as f32 + 0.5) * pitch);
+                if square {
+                    cv.round_rect(fp::bounds(cx - r, cy - r, 2. * r, 2. * r), r * 0.3 * fp::SCALE, color)
+                } else {
+                    cv.circle(cx * fp::SCALE, cy * fp::SCALE, r * fp::SCALE, color)
+                }
             }
         }
     }
-    pub fn draw(&mut self, cv: &mut Canvas, s: &UiState) {
-        cv.fill(cv.bounds(), fp::g().chassis);
+
+    pub fn draw(&mut self, cv: &mut Canvas, s: &Scene) {
+        parts::ground(cv);
         match s.view {
-            View::Stations => {
-                self.fonts
-                    .label(cv, fp::t().readout_md, "Music", 24., 52., fp::g().ink_1);
-                key(cv, 316., 44., 32., 32., "more", fp::b().key);
-                let tapes = tapes(s.tracks);
-                let bottom = if s.current_track.is_some() {
-                    638.
-                } else {
-                    695.
-                };
-                cv.set_clip(fp::bounds(12., 116., 336., bottom - 116.));
-                if tapes.is_empty() {
-                    self.fonts
-                        .label(cv, fp::t().heading, "No mixtapes yet", 28., 140., fp::g().ink_1);
-                    self.fonts.label(
-                        cv,
-                        fp::t().label,
-                        "Generate a track or sync your library.",
-                        28.,
-                        174.,
-                        fp::g().ink_2,
-                    )
-                }
-                for (i, (name, list)) in tapes.iter().enumerate() {
-                    let y = 116. + 148. * i as f32 - s.scroll / 2.;
-                    if y + 144. < 116. || y > bottom {
-                        continue;
-                    }
-                    fp::plate(cv, fp::bounds(12., y, 336., 144.), fp::b().key);
-                    self.fonts
-                        .label(cv, fp::t().title, name, 28., y + 16., fp::g().ink_2);
-                    let live = s
-                        .current_track
-                        .filter(|t| t.station == *name && s.is_playing);
-                    self.grille(
-                        cv,
-                        live.unwrap_or(list[0]),
-                        s,
-                        28.,
-                        y + 64.,
-                        64.,
-                        13,
-                        fp::g().ink_2,
-                    );
-                    if live.is_some() {
-                        cv.circle(648., 2. * (y + 24.), 8., fp::g().accent)
-                    }
-                    let summary = format!(
-                        "{} tracks · {}",
-                        list.len(),
-                        time(list.iter().map(|t| t.duration_ms).sum())
-                    );
-                    self.fonts.label(
-                        cv,
-                        fp::t().fine,
-                        &summary,
-                        332. - self.fonts.width(fp::t().fine, &summary),
-                        y + 115.,
-                        fp::g().ink_2,
-                    )
-                }
-                cv.reset_clip();
-                fp::plate(cv, fp::bounds(12., 707., 336., 81.), fp::g().accent);
-                fp::icon(cv, "plus", 109., 731.5, 32., fp::g().on_accent);
-                self.fonts
-                    .label(cv, fp::t().title, "Generate", 149., 733.5, fp::g().on_accent);
-                self.mini(cv, s, 646.);
-            }
-            View::Playlist(kind) => {
-                key(cv, 12., 44., 32., 32., "chevron-left", fp::b().key);
-                key(cv, 316., 44., 32., 32., "more", fp::b().key);
-                self.fonts
-                    .label(cv, fp::t().readout_md, kind.title(), 24., 100., fp::g().ink_1);
-                let bottom = if s.current_track.is_some() {
-                    652.
-                } else {
-                    720.
-                };
-                cv.set_clip(fp::bounds(12., 164., 336., bottom - 164.));
-                for (row, &i) in s.filtered.iter().enumerate() {
-                    let y = 164. + 68. * row as f32 - s.scroll / 2.;
-                    if y + 64. < 164. || y > bottom {
-                        continue;
-                    }
-                    let t = &s.tracks[i];
-                    fp::plate(cv, fp::bounds(12., y, 336., 64.), fp::b().key);
-                    self.grille(cv, t, s, 24., y + 12., 40., 9, fp::g().ink_2);
-                    let len = time(t.duration_ms);
-                    cv.set_clip(fp::bounds(76., y, 196., 64.).intersect(fp::bounds(
-                        12.,
-                        164.,
-                        336.,
-                        bottom - 164.,
-                    )));
-                    self.fonts
-                        .label(cv, fp::t().label, &t.title, 76., y + 23., fp::g().ink_1);
-                    cv.set_clip(fp::bounds(12., 164., 336., bottom - 164.));
-                    self.fonts.label(
-                        cv,
-                        fp::t().data,
-                        &len,
-                        332. - self.fonts.width(fp::t().data, &len),
-                        y + 24.,
-                        fp::g().ink_2,
-                    )
-                }
-                cv.reset_clip();
-                self.mini(cv, s, 656.);
-                fp::plate(cv, fp::bounds(12., 724., 336., 64.), fp::g().accent);
-                fp::icon(cv, "plus", 97., 740., 32., fp::g().on_accent);
-                self.fonts.label(
-                    cv,
-                    fp::t().label,
-                    "Generate a track",
-                    137.,
-                    748.,
-                    fp::g().on_accent,
-                );
-            }
-            View::NowPlaying => {
-                key(cv, 12., 44., 32., 32., "chevron-down", fp::b().key);
-                key(cv, 316., 44., 32., 32., "more", fp::b().key);
-                if let Some(t) = s.current_track {
-                    self.grille(cv, t, s, 45.6, 177., 268.8, 21, fp::g().ink_1);
-                    fp::plate(cv, fp::bounds(12., 535., 336., 64.), fp::b().key);
-                    let number = s
-                        .tracks
-                        .iter()
-                        .filter(|r| r.station == t.station)
-                        .position(|r| r.id == t.id)
-                        .unwrap_or(0)
-                        + 1;
-                    fp::numerals(cv, &format!("{number:02}"), 28., 551., 32., fp::g().ink_2);
-                    cv.set_clip(fp::bounds(94., 535., 191., 64.));
-                    self.fonts
-                        .label(cv, fp::t().heading, &t.title, 94., 546., fp::g().ink_1);
-                    self.fonts
-                        .label(cv, fp::t().fine, &t.station, 94., 572., fp::g().ink_2);
-                    cv.reset_clip();
-                    for (v, y, st) in [
-                        (s.pos_ms, 550., fp::t().data),
-                        (t.duration_ms, 570., fp::t().fine),
-                    ] {
-                        let label = time(v);
-                        let width = self.fonts.width(st, &label);
-                        self.fonts.label(cv, st, &label, 332. - width, y, fp::g().ink_2)
-                    }
-                    self.scale(cv, s, t);
-                } else {
-                    self.fonts
-                        .label(cv, fp::t().heading, "Choose a track", 24., 260., fp::g().ink_2)
-                }
-                key(cv, 12., 655., 81., 81., "previous", fp::b().key);
-                key(
-                    cv,
-                    97.,
-                    655.,
-                    166.,
-                    81.,
-                    if s.is_playing { "pause" } else { "play" },
-                    fp::g().strong,
-                );
-                key(cv, 267., 655., 81., 81., "next", fp::b().key);
-                fp::plate(cv, fp::bounds(12., 740., 336., 48.), fp::b().key);
-                let percent = (s.volume.min(15) * 100 + 7) / 15;
-                let fraction = percent as f32 / 100.;
-                cv.set_clip(fp::bounds(12., 740., 336. * fraction, 48.));
-                fp::plate(cv, fp::bounds(12., 740., 336., 48.), fp::g().level);
-                cv.reset_clip();
-                self.fonts
-                    .label(cv, fp::t().title, &format!("{percent}%"), 24., 750., fp::g().ink_1);
-                fp::icon(cv, "volume", 309., 754., 20., fp::g().ink_1)
-            }
+            View::Stations => self.draw_shelf(cv, s),
+            View::Playlist(_) => self.draw_tape(cv, s),
+            View::NowPlaying => self.draw_player(cv, s),
             View::Generate => {}
         }
         fp::home_indicator(cv)
     }
-    fn scale(&self, cv: &mut Canvas, s: &UiState, t: &Track) {
-        fp::plate(cv, fp::bounds(12., 603., 336., 48.), fp::g().recess);
-        let at = s.pos_ms as f32 / 1000.;
-        for sec in
-            ((at - 21.).max(0.) as u32)..=((at + 21.) as u32).min((t.duration_ms / 1000) as u32)
-        {
-            let x = 180. + (sec as f32 - at) * 8.;
-            let h = if sec % 15 == 0 {
-                14.
-            } else if sec % 5 == 0 {
-                9.
-            } else {
-                5.
-            };
-            cv.fill(
-                fp::bounds(x, 611., 1., h),
-                if sec as f32 <= at { fp::g().ink_1 } else { fp::g().level },
-            );
-            if sec % 15 == 0 {
-                let q = time(sec as u64 * 1000);
-                self.fonts.label(
-                    cv,
-                    fp::t().fine,
-                    &q,
-                    x - self.fonts.width(fp::t().fine, &q) / 2.,
-                    630.,
-                    fp::g().ink_2,
-                )
+
+    fn draw_shelf(&mut self, cv: &mut Canvas, s: &Scene) {
+        parts::title(cv, &self.k.f, "Music", false);
+        let (key, mini, (top, bottom)) = Self::list_frame(s);
+        let clip = cv.clip();
+        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
+        let (bx, h) = (fp::b(), tile_height());
+        for (i, (name, list)) in tapes(s.tracks).iter().enumerate() {
+            let y = top + i as f32 * (h + layout::SEAM) - self.scroll.value;
+            if y + h < top || y > bottom {
+                continue;
             }
+            // a mixtape: a tile like the ones on Home. Its name at the top, the picture its music makes at the bottom.
+            let held = self.pressed == Some(Hit::Tile(i));
+            let ink = if held { bx.ink_1 } else { bx.ink_2 };
+            fp::tile(cv, fp::bounds(layout::MARGIN, y, FULL, h), if held { bx.key_pressed } else { bx.key });
+            let (left, right) = (layout::MARGIN + layout::PAD_LG, layout::MARGIN + FULL - layout::PAD_LG);
+            let title = fp::t().title;
+            let here = s.current.filter(|t| t.station == *name);
+            let name_room = right - left - if here.is_some() { size::LAMP_MD + space::S8 } else { 0. };
+            self.k.f.label(cv, title, &self.k.f.fit(title, name, name_room), left, y + layout::PAD_LG, ink);
+            if here.is_some() {
+                let lamp = if s.playing { bx.accent } else { bx.lamp_off };
+                parts::lamp(cv, right - size::LAMP_MD / 2., y + layout::PAD_LG + space::S4 + size::LAMP_MD / 2., size::LAMP_MD, lamp);
+            }
+            // the tape that is playing shows what plays, live; the others the picture of their first track
+            let shown = here.filter(|_| s.playing).unwrap_or(list[0]);
+            self.grille(cv, shown, s, left, y + h - layout::PAD_LG - size::CONTROL_LG, size::CONTROL_LG, HOLES_TILE, ink);
+            let fine = fp::t().fine;
+            let summary = format!("{} tracks · {}", list.len(), time(list.iter().map(|t| t.duration_ms).sum()));
+            self.k.f.label_end(cv, fine, &summary, right, y + h - layout::PAD_LG - fine.line, bx.ink_2);
         }
-        cv.fill(fp::bounds(179., 603., 2., 48.), fp::g().accent)
+        cv.set_clip(clip);
+        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        if let Some(y) = mini {
+            self.mini(cv, s, y)
+        }
+        kit::key(cv, &self.k.f, layout::MARGIN, key, FULL, Size::Key, "Generate", Some("plus"), Tone::Accent, self.pressed == Some(Hit::Generate));
     }
-    pub fn playback_frame(&mut self, cv: &mut Canvas, s: &UiState, screen: &mut violet::Screen) {
-        if let Some(t) = s.current_track {
-            let grille = fp::bounds(45., 176., 270., 270.);
-            cv.fill(grille, fp::g().chassis);
-            self.grille(cv, t, s, 45.6, 177., 268.8, 21, fp::g().ink_1);
-            let clock = fp::bounds(285., 546., 48., 22.);
-            cv.fill(clock, fp::b().key);
-            let elapsed = time(s.pos_ms);
-            self.fonts.label(
-                cv,
-                fp::t().data,
-                &elapsed,
-                332. - self.fonts.width(fp::t().data, &elapsed),
-                550.,
-                fp::g().ink_2,
-            );
+
+    fn draw_tape(&mut self, cv: &mut Canvas, s: &Scene) {
+        let View::Playlist(kind) = s.view else { return };
+        parts::back(cv, self.pressed == Some(Hit::Back));
+        parts::title(cv, &self.k.f, kind.title(), true);
+        let (key, mini, (top, bottom)) = Self::list_frame(s);
+        let clip = cv.clip();
+        let window = clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top));
+        cv.set_clip(window);
+        let (bx, h) = (fp::b(), row_height());
+        for (row, &i) in s.filtered.iter().enumerate() {
+            let y = top + row as f32 * (h + layout::SEAM) - self.scroll.value;
+            if y + h < top || y > bottom {
+                continue;
+            }
+            let t = &s.tracks[i];
+            fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, h), if self.pressed == Some(Hit::Row(row)) { bx.key_pressed } else { bx.key });
+            // the track's own picture; the one that plays is drawn in the first ink, and lives
+            let now = s.current.is_some_and(|c| c.id == t.id);
+            let picture = space::S40;
+            let left = layout::MARGIN + layout::PAD;
+            self.grille(cv, t, s, left, y + (h - picture) / 2., picture, HOLES_ROW, if now { bx.ink_1 } else { bx.ink_2 });
+            let (name, data) = (tight(fp::t().label, 1.2), fp::t().data);
+            let (right, length) = (layout::MARGIN + FULL - layout::PAD_LG, time(t.duration_ms));
+            let text_left = left + picture + space::S12;
+            let room = right - self.k.f.width(data, &length) - space::S12 - text_left;
+            self.k.f.label(cv, name, &self.k.f.fit(name, &t.title, room), text_left, y + (h - name.line) / 2., bx.ink_1);
+            self.k.f.label_end(cv, data, &length, right, y + (h - data.line) / 2., bx.ink_2);
+        }
+        cv.set_clip(clip);
+        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        if let Some(y) = mini {
+            self.mini(cv, s, y)
+        }
+        kit::key(cv, &self.k.f, layout::MARGIN, key, FULL, Size::Lg, "Generate a track", Some("plus"), Tone::Accent, self.pressed == Some(Hit::Generate));
+    }
+
+    /// The mini player: what is playing, and one key.
+    fn mini(&self, cv: &mut Canvas, s: &Scene, y: f32) {
+        let Some(t) = s.current else { return };
+        let (f, bx, h) = (&self.k.f, fp::b(), row_height());
+        fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, h), bx.key);
+        let left = layout::MARGIN + layout::PAD;
+        let frame = if s.playing { fp::film_frame("music", self.began.elapsed().as_secs_f64() * 1000., true) } else { 0 };
+        fp::picture(cv, "music", frame, left, y + (h - size::ICON_LG) / 2., size::ICON_LG, (Hold::Grid, Hold::Grid), bx.ink_1, None);
+        let side = size::CONTROL_MD;
+        let key = layout::MARGIN + FULL - space::S8 - side;
+        let (name, tape) = (tight(fp::t().label, 1.2), micro());
+        let (text_left, top) = (left + size::ICON_LG + space::S12, y + (h - name.line - tape.line) / 2.);
+        let room = key - space::S12 - text_left;
+        f.label(cv, name, &f.fit(name, &t.title, room), text_left, top, bx.ink_1);
+        f.label(cv, tape, &f.fit(tape, &t.station, room), text_left, top + name.line, bx.ink_2);
+        // a key set into a key: the well, and the recess while it is held
+        let held = self.pressed == Some(Hit::MiniKey);
+        kit::key_in(cv, f, key, y + (h - side) / 2., side, side, Size::Md, "", Some(if s.playing { "pause" } else { "play" }), Some(if held { bx.recess } else { bx.key_well }), bx.ink_1, held);
+    }
+
+    /// The loudspeaker, carried by the finger or standing still: where it is and how clear.
+    fn face(&mut self, cv: &mut Canvas, s: &Scene, t: &Track) {
+        let p = player();
+        let (x, y, side) = p.grille;
+        let carried = self.swing.value;
+        let ink = violet::mix(fp::g().chassis, fp::g().ink_1, 1. - (carried.abs() / (W - space::S40)).min(1.) * 0.7);
+        self.grille(cv, t, s, x + carried, y, side, HOLES, ink);
+    }
+
+    /// The label plate: the track's number in dots, its name over its tape, the time over its length.
+    fn plate(&self, cv: &mut Canvas, s: &Scene, t: &Track) {
+        let (f, bx, p, h) = (&self.k.f, fp::b(), player(), fp::look().control_lg);
+        fp::tile(cv, fp::bounds(layout::MARGIN, p.plate, FULL, h), bx.key);
+        let number = s.tracks.iter().filter(|r| r.station == t.station).position(|r| r.id == t.id).unwrap_or(0) + 1;
+        let (number, left, right) = (format!("{number:02}"), layout::MARGIN + layout::PAD_LG, layout::MARGIN + FULL - layout::PAD_LG);
+        fp::numerals(cv, &number, left, p.plate + (h - size::ICON_LG) / 2., size::ICON_LG, bx.ink_1);
+        let (name, tape, data, fine) = (tight(fp::t().heading, 1.15), micro(), fp::t().data, fp::t().fine);
+        let (at, length) = (time(s.pos_ms), time(t.duration_ms));
+        let times = p.plate + (h - data.line - space::S2 - fine.line) / 2.;
+        f.label_end(cv, data, &at, right, times, bx.ink_2);
+        f.label_end(cv, fine, &length, right, times + data.line + space::S2, bx.ink_2);
+        let text_left = left + fp::numerals_width(&number, size::ICON_LG) + space::S16;
+        let room = right - f.width(data, &at).max(f.width(fine, &length)) - space::S16 - text_left;
+        let top = p.plate + (h - name.line - tape.line) / 2.;
+        f.label(cv, name, &f.fit(name, &t.title, room), text_left, top, bx.ink_1);
+        f.label(cv, tape, &f.fit(tape, &t.station, room), text_left, top + name.line, bx.ink_2);
+    }
+
+    /// The tape scale (`drawScale`): seconds as ticks sliding behind a fixed line. The line is now.
+    fn scale(&self, cv: &mut Canvas, s: &Scene, t: &Track) {
+        let (bx, p, h) = (fp::b(), player(), size::CONTROL_MD);
+        let frame = fp::bounds(layout::MARGIN, p.scale, FULL, h);
+        fp::tile(cv, frame, bx.key);
+        let clip = cv.clip();
+        cv.set_clip(clip.intersect(frame));
+        let (now, length) = (s.pos_ms as f32 / 1000., t.duration_ms as f32 / 1000.);
+        let cx = (FULL / 2.).round();
+        let to_come = kit::over(bx.key, bx.line_strong);
+        let fine = Style { tracking_em: 0., ..fp::t().fine };
+        let mut second = (now - cx / PIXELS_A_SECOND).floor().max(0.) as u32;
+        while second as f32 <= length.min(now + cx / PIXELS_A_SECOND + 1.) {
+            let x = layout::MARGIN + (cx + (second as f32 - now) * PIXELS_A_SECOND).round();
+            let (long, mid) = (second % 15 == 0, second % 5 == 0);
+            let tick = if long { space::S12 + space::S2 } else if mid { space::S8 + size::STROKE_HAIR } else { space::S4 + size::STROKE_HAIR };
+            cv.fill(fp::bounds(x, p.scale + space::S8, size::STROKE_HAIR, tick), if second as f32 <= now { bx.ink_1 } else { to_come });
+            if long {
+                let label = time(second as u64 * 1000);
+                let w = self.k.f.width(fine, &label);
+                self.k.f.label(cv, fine, &label, x - w / 2., p.scale + h - space::S8 - self.k.baseline(fine), bx.ink_2);
+            }
+            second += 1;
+        }
+        cv.fill(fp::bounds(layout::MARGIN + cx - size::STROKE_MARK / 2., p.scale, size::STROKE_MARK, h), bx.accent);
+        cv.set_clip(clip);
+    }
+
+    fn draw_player(&mut self, cv: &mut Canvas, s: &Scene) {
+        let p = player();
+        parts::square_key(cv, layout::MARGIN, parts::TOP + (size::CONTROL_MD - size::CONTROL_SM) / 2., "chevron-down", self.pressed == Some(Hit::Close));
+        if let Some(t) = s.current {
+            self.face(cv, s, t);
+            self.plate(cv, s, t);
             self.scale(cv, s, t);
-            screen.show(cv, grille);
-            screen.show(cv, clock.union(fp::bounds(12., 603., 336., 48.)));
         }
+        let f = &self.k.f;
+        let ((x1, w1), (x2, w2), (x3, w3)) = (kit::columns(0, 1), kit::columns(1, 2), kit::columns(3, 1));
+        kit::key(cv, f, x1, p.keys, w1, Size::Key, "", Some("prev"), Tone::Key, self.pressed == Some(Hit::Prev));
+        kit::key(cv, f, x2, p.keys, w2, Size::Key, "", Some(if s.playing { "pause" } else { "play" }), Tone::Strong, self.pressed == Some(Hit::Play));
+        kit::key(cv, f, x3, p.keys, w3, Size::Key, "", Some("next"), Tone::Key, self.pressed == Some(Hit::Next));
+        let share = s.volume.min(15) as f32 / 15.;
+        kit::bar(cv, f, layout::MARGIN, p.bar, FULL, share, &format!("{}", (share * 100.).round()), "%", "volume", &self.k);
     }
-    fn mini(&self, cv: &mut Canvas, s: &UiState, y: f32) {
-        if let Some(t) = s.current_track {
-            fp::plate(cv, fp::bounds(12., y, 336., 64.), fp::b().key);
-            fp::icon(cv, "wave", 28., y + 20., 24., fp::g().ink_2);
-            self.fonts
-                .label(cv, fp::t().label, &t.title, 68., y + 12., fp::g().ink_1);
-            self.fonts
-                .label(cv, fp::t().fine, &t.station, 68., y + 32., fp::g().ink_2);
-            key(
-                cv,
-                292.,
-                y + 8.,
-                48.,
-                48.,
-                if s.is_playing { "pause" } else { "play" },
-                fp::g().strong,
-            )
-        }
+
+    /// While a track plays, only what moves is drawn again: the grille, the time, the scale.
+    pub fn playback_frame(&mut self, cv: &mut Canvas, s: &Scene, screen: &mut violet::Screen) {
+        let Some(t) = s.current else { return };
+        let p = player();
+        let face = fp::bounds(0., p.face.0, W, p.face.1 - p.face.0);
+        let clip = cv.clip();
+        cv.set_clip(clip.intersect(face));
+        cv.fill(face, fp::g().chassis);
+        self.face(cv, s, t);
+        cv.set_clip(clip);
+        self.plate(cv, s, t);
+        self.scale(cv, s, t);
+        screen.show(cv, face);
+        screen.show(cv, fp::bounds(layout::MARGIN, p.plate, FULL, p.keys - layout::SEAM - p.plate));
+    }
+
+    /// The whole of what the player shows of a clip region, for the tests: the frame of its grille.
+    #[cfg(test)]
+    fn grille_frame() -> (f32, f32, f32) {
+        player().grille
     }
 }
-fn key(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, icon: &str, fill: u32) {
-    fp::plate(cv, fp::bounds(x, y, w, h), fill);
-    let size = if h > 64. { 32. } else { 16. };
-    fp::icon(
-        cv,
-        icon,
-        x + (w - size) / 2.,
-        y + (h - size) / 2.,
-        size,
-        if fill == fp::g().strong {
-            fp::g().on_strong
-        } else {
-            fp::g().ink_1
-        },
-    )
+
+/// The level of what is heard now, 0 to 1 (the player's level × 1.5), for Home's tile: it
+/// moves with the sound while Music plays (HANDOFF round 15).
+pub fn level_now(player: Option<&crate::player::Player>) -> f32 {
+    player.filter(|p| p.is_playing()).map_or(0., |p| (p.level() * 1.5).clamp(0., 1.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::PlaylistKind;
+    use violet::faceplate::look::{settings_from, wear};
+
+    fn library() -> Vec<Track> {
+        let (mut tracks, mut local) = (Vec::new(), Default::default());
+        crate::synth::include(&mut tracks, &mut local);
+        tracks
+    }
+
+    fn scene<'a>(view: &'a View, tracks: &'a [Track], filtered: &'a [usize], current: Option<&'a Track>) -> Scene<'a> {
+        Scene { view, tracks, filtered, current, playing: current.is_some(), pos_ms: 0, bands: [0.; BANDS], level: 0., volume: 12 }
+    }
+
+    /// handoff/screens/music-shelf.json: three mixtapes, their names, tracks and lengths.
+    #[test]
+    fn the_shelf_holds_the_mixtapes_of_the_reference() {
+        let tracks = library();
+        let shown: Vec<_> = tapes(&tracks).iter().map(|(name, list)| (name.to_string(), list.len(), time(list.iter().map(|t| t.duration_ms).sum()))).collect();
+        assert_eq!(shown, [("Field tape".into(), 4, "5:51".into()), ("Night drive".into(), 4, "5:51".into()), ("Workshop".into(), 4, "5:57".into())]);
+        let field: Vec<_> = tracks.iter().filter(|t| t.station == "Field tape").map(|t| (t.title.as_str(), time(t.duration_ms))).collect();
+        assert_eq!(field, [("Side A", "1:26".into()), ("Grey room", "1:27".into()), ("Line out", "1:30".into()), ("Rotary", "1:29".into())]);
+    }
+
+    /// handoff/screens/music-shelf.json, music-tape.json, music-mini.json, music-player.json.
+    #[test]
+    fn the_screens_measure_as_the_reference_s() {
+        wear(settings_from(&[]));
+        let tracks = library();
+        let (shelf, tape) = (View::Stations, View::Playlist(PlaylistKind::Tape("Field tape".into())));
+        assert_eq!(tile_height(), 144.);
+        assert_eq!(Music::list_frame(&scene(&shelf, &tracks, &[], None)), (707., None, (106., 703.)));
+        assert_eq!(Music::list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], None)), (724., None, (154., 720.)));
+        // with something playing the mini player stands over the key, one seam apart
+        assert_eq!(Music::list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], Some(&tracks[2]))), (724., Some(656.), (154., 652.)));
+        let p = player();
+        assert_eq!((p.plate, p.scale, p.keys, p.bar), (535., 603., 655., 740.));
+        // the grille: 80 % of the smaller of the face's width less 24 and its height, in the middle
+        let (x, y, side) = Music::grille_frame();
+        assert!((side - 268.8).abs() < 0.01 && (x - 45.6).abs() < 0.01 && (y - 169.1).abs() < 0.01, "{x} {y} {side}");
+    }
+
+    #[test]
+    fn a_touch_asks_for_what_is_under_it() {
+        wear(settings_from(&[]));
+        let tracks = library();
+        let mut face = Music::new();
+        let tap = |face: &mut Music, s: &Scene, x: i32, y: i32| {
+            face.touch(TOUCH_DOWN, 2 * x, 2 * y, s);
+            face.touch(TOUCH_UP, 2 * x, 2 * y, s)
+        };
+        let shelf = View::Stations;
+        let s = scene(&shelf, &tracks, &[], None);
+        assert_eq!(tap(&mut face, &s, 180, 300), [Action::OpenTape("Night drive".into())]);
+        assert_eq!(tap(&mut face, &s, 180, 252), [], "the seam between two tiles is no tile");
+        assert_eq!(tap(&mut face, &s, 180, 750), [Action::Ask("Make me a new mixtape".into())]);
+        // nothing stands at the top right: the key that led to the older look is gone
+        assert_eq!(tap(&mut face, &s, 332, 60), []);
+        let tape = View::Playlist(PlaylistKind::Tape("Field tape".into()));
+        let list = [0, 1, 2, 3];
+        let s = scene(&tape, &tracks, &list, Some(&tracks[2]));
+        assert_eq!(tap(&mut face, &s, 180, 250), [Action::PlayRow(1)]);
+        assert_eq!(tap(&mut face, &s, 28, 60), [Action::Back]);
+        assert_eq!(tap(&mut face, &s, 100, 690), [Action::OpenPlayer]);
+        assert_eq!(tap(&mut face, &s, 316, 690), [Action::Toggle]);
+        assert_eq!(tap(&mut face, &s, 180, 750), [Action::Ask("Make a new track for the mixtape “Field tape”".into())]);
+        let player = View::NowPlaying;
+        let s = scene(&player, &tracks, &list, Some(&tracks[1]));
+        assert_eq!(tap(&mut face, &s, 50, 700), [Action::Step(-1)]);
+        assert_eq!(tap(&mut face, &s, 180, 700), [Action::Toggle]);
+        assert_eq!(tap(&mut face, &s, 300, 700), [Action::Step(1)]);
+        assert_eq!(tap(&mut face, &s, 28, 60), [Action::ClosePlayer]);
+        // the bar of the volume answers where the finger comes down: 16 steps across it
+        assert_eq!(face.touch(TOUCH_DOWN, 2 * 348, 2 * 760, &s), [Action::Volume(15)]);
+        face.touch(TOUCH_UP, 2 * 348, 2 * 760, &s);
+        // the scale is wound: 8 px a second, the tape following the finger
+        face.touch(TOUCH_DOWN, 2 * 200, 2 * 620, &scene(&player, &tracks, &list, Some(&tracks[1])));
+        let mut wound = scene(&player, &tracks, &list, Some(&tracks[1]));
+        wound.pos_ms = 10_000;
+        face.down.as_mut().unwrap().drag = Drag::Scale(10_000);
+        assert_eq!(face.touch(TOUCH_MOVE, 2 * 216, 2 * 620, &wound), [Action::Seek(8_000)]);
+    }
+
+    #[test]
+    fn a_grille_at_rest_is_the_picture_of_its_track() {
+        // rings, a radial spectrum, bars, a spiral: by the seed; a hole outside the circle is none
+        let quiet = |_: f32| 0.;
+        assert_eq!(hole(1054, 13, 0, 0, 0., 0., &quiet), None);
+        let (play, rest) = hole(1073, 21, 10, 10, 0., 0., &quiet).unwrap();
+        assert!((rest - 0.34).abs() < 1e-6 && play == 0.);
+        // bars at rest: the third of eight is the highest
+        let rest_of = |col: usize, row: usize| hole(1054, 21, col, row, 0., 0., &quiet).unwrap().1;
+        assert!(rest_of(6, 4) > rest_of(12, 4));
+        // a hole takes every size in between: with full sound it is wide open, never more
+        let loud = |_: f32| 1.;
+        assert!(hole(1054, 21, 10, 10, 0., 1., &loud).unwrap().0 <= 1.);
+    }
 }

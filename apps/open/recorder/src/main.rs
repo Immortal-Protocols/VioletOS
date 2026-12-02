@@ -1,26 +1,37 @@
+//! Recorder as Faceplate draws it (os/apps/recorder.js): the recordings, one recording, a
+//! recording being made, and what was deleted. Capture and playback are audio.rs, untouched.
 mod audio;
+mod kit;
 mod library;
 use audio::{Capture, Player, Update};
-use library::{day, peaks, stamp, Clip, Library, RATE};
+use kit::{Item, Kit, Part, Size, H, W};
+use library::{day, short, Clip, Library, COLUMNS, RATE};
 use std::{
     fs,
     sync::{atomic::Ordering, mpsc::RecvTimeoutError, Arc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use violet::{
     device,
-    faceplate::{self as fp, Typography},
-    keyboard::{Key, Keyboard, TOP},
-    Canvas, Fonts, Screen,
+    faceplate::{
+        self as fp,
+        parts::{self, Row, Tone, Trail, FULL},
+        spring::{project, Motion},
+        tokens::{gesture, layout, press, size, space, spring},
+    },
+    keyboard::{Key, Keyboard},
+    Canvas, Fonts, Rect, Screen,
 };
-#[derive(Copy, Clone, PartialEq)]
+
+#[derive(Copy, Clone, PartialEq, Debug)]
 enum Page {
     Library,
     Deleted,
     Live,
     Detail,
 }
-#[derive(Copy, Clone, PartialEq)]
+
+#[derive(Copy, Clone, PartialEq, Debug)]
 enum Sheet {
     None,
     More,
@@ -29,8 +40,84 @@ enum Sheet {
     Trim,
     Erase,
 }
-const CLIP_HEIGHT: f32 = 68.;
-const CLIP_STEP: f32 = CLIP_HEIGHT + fp::tokens::layout::SEAM;
+
+/// What a finger can be on.
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum Hit {
+    Back,
+    Record,
+    Bar(usize),
+    Deleted,
+    Recover(usize),
+    Erase,
+    Pause,
+    Finish,
+    Play,
+    More,
+    CancelTrim,
+    ApplyTrim,
+    Undo,
+    /// A line of the menu.
+    Item(usize),
+    /// A part of the sheet.
+    Part(usize),
+    /// A row of the list in the sheet of options.
+    Row(usize),
+    /// Beside the menu or the sheet: it closes.
+    Outside,
+}
+
+/// What a finger that is down is doing.
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum Drag {
+    None,
+    Scroll,
+    /// The waveform moves under the fixed playhead.
+    Wave { from: usize, playing: bool },
+    Overview,
+    /// One of the two handles of a trim: the first (true) or the second.
+    Handle(bool),
+    /// The bar of the playback speed.
+    Speed,
+}
+
+struct Down {
+    x: f32,
+    y: f32,
+    scroll: f32,
+    drag: Drag,
+    moved: bool,
+    last: (f32, Instant),
+    speed: f32,
+}
+
+/// A stand-in for the microphone where there is none (the Mac host), as the reference has
+/// one: the same syllables, a column every twentieth of a second. With a limit it gives that
+/// many seconds and then no more, so a picture of it can be taken.
+struct StandIn {
+    columns: Vec<f32>,
+    given: usize,
+    limit: Option<usize>,
+    next: Instant,
+}
+
+/// `VIOLET_RECORDER_INPUT=simulated` or `simulated:4.2` (seconds, then it holds).
+fn stand_in_asked(value: Option<&str>) -> Option<Option<f32>> {
+    let rest = value?.strip_prefix("simulated")?;
+    match rest.strip_prefix(':') {
+        Some(seconds) => seconds.parse().ok().map(Some),
+        None if rest.is_empty() => Some(None),
+        None => None,
+    }
+}
+
+struct Notice {
+    heading: String,
+    message: String,
+    /// The recording that comes back with Undo.
+    undo: Option<usize>,
+    until: Instant,
+}
 
 struct Recorder {
     book: Library,
@@ -38,6 +125,8 @@ struct Recorder {
     sheet: Sheet,
     index: usize,
     capture: Option<Capture>,
+    stand_in: Option<StandIn>,
+    simulated: Option<Option<f32>>,
     finishing: bool,
     paused: bool,
     samples: usize,
@@ -48,112 +137,206 @@ struct Recorder {
     trim: Option<(usize, usize)>,
     name: String,
     keyboard: Keyboard,
-    message: String,
-    scroll: usize,
+    on_keys: bool,
+    notice: Option<Notice>,
+    scroll: Motion,
     active: bool,
     swipe: fp::swipe::SwipeRow,
-    undo: Option<usize>,
+    /// The frame of the bar that may be swiped aside, as it stood when the finger came down.
+    swiped: Option<Rect>,
+    pressed: Option<Hit>,
+    down: Option<Down>,
 }
-fn button(
-    cv: &mut Canvas,
-    f: &Typography,
-    rect: (f32, f32, f32, f32),
-    icon: &str,
-    label: &str,
-    fill: u32,
-) {
-    let (x, y, w, h) = rect;
-    fp::plate(cv, fp::bounds(x, y, w, h), fill);
-    let color = if fill == fp::g().strong {
-        fp::g().on_strong
-    } else if fill == fp::g().fault {
-        fp::g().on_fault
-    } else {
-        fp::g().ink_1
-    };
-    let size = if h <= 40. {
-        16.
-    } else if h < 80. {
-        20.
-    } else {
-        32.
-    };
-    let style = if h >= 80. { fp::t().title } else { fp::t().label };
-    let iw = if icon.is_empty() {
-        0.
-    } else {
-        size + if label.is_empty() { 0. } else { 8. }
-    };
-    let left = x + (w - iw - f.width(style, label)) / 2.;
-    if !icon.is_empty() {
-        fp::icon(cv, icon, left, y + (h - size) / 2., size, color)
-    }
-    let top = y + (h - style.line) / 2.;
-    f.label(cv, style, label, left + iw, top, color);
+
+/// What the microphone hears now, 0 to 1: its peak while a recording runs, nothing while it
+/// is paused or there is none. Home's tile moves with it (HANDOFF round 15).
+#[allow(dead_code)]
+fn level_now(app: &Recorder) -> f32 {
+    let recording = (app.capture.is_some() || app.stand_in.is_some()) && !app.paused && !app.finishing;
+    if recording { app.levels.last().copied().unwrap_or(0.).clamp(0., 1.) } else { 0. }
 }
-fn wave(cv: &mut Canvas, f: &Typography, levels: &[f32], time: f32, y: f32, h: f32) {
-    let base = h - 26.;
-    let mid = y + base / 2.;
-    let first = ((time - 3.) * 20.).max(0.) as usize;
-    let last = (((time + 3.) * 20.).ceil() as usize + 1).min(levels.len());
-    for i in first..last {
-        let x = (180. + (i as f32 / 20. - time) * 60.).round();
-        let bh = (levels[i] * (base / 2. - 12.)).max(1.);
-        cv.round_rect(
-            fp::bounds(x - 1., mid - bh, 2., bh * 2.),
-            2.,
-            if x <= 180. { fp::g().ink_1 } else { fp::g().level },
-        );
-    }
-    cv.fill(fp::bounds(0., y + base, 360., 1.), fp::g().level_soft);
-    let first = ((time - 3.) * 2.).floor().max(0.) as usize;
-    for i in first..=((time + 3.) * 2.).ceil() as usize {
-        let sec = i as f32 / 2.;
-        let x = (180. + (sec - time) * 60.).round();
-        cv.fill(
-            fp::bounds(x, y + base, 1., if i % 2 == 0 { 20. } else { 5. }),
-            fp::g().level,
-        );
-        if i % 2 == 0 {
-            f.label(cv, fp::t().fine, &stamp(sec), x + 4., y + h - 17., fp::g().ink_2)
+
+/// The keys of the deck carry a word, or their icon alone: one setting, and it shows at once.
+fn word(label: &'static str) -> &'static str {
+    if fp::look().settings.is("recKeys", "icons") { "" } else { label }
+}
+
+fn bar_height() -> f32 {
+    2. * layout::PAD + fp::t().heading.line + layout::STACK_XS + fp::t().caption.line
+}
+
+/// Where the waveform and the time under it stand between a heading and the deck.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Stage {
+    wave: f32,
+    height: f32,
+    clock: f32,
+    /// The overview strip with its two handles, while trimming.
+    overview: Option<f32>,
+}
+
+/// The waveform is four and a half modules high where there is room, never under two, and
+/// stands with the time in the middle of what the heading and the deck leave free.
+fn stage(page: bool, deck_rows: usize, trimming: bool) -> Stage {
+    let u = kit::module();
+    let top = parts::title_top(page) + 2. * fp::t().readout_sm.line + layout::STACK_MD;
+    let bottom = kit::deck_top(deck_rows) - layout::SEAM - layout::STACK_LG;
+    let trim = if trimming { layout::STACK_MD + size::CONTROL_MD + layout::STACK_SM + fp::t().data.line } else { 0. };
+    let rest = layout::STACK_MD + fp::t().readout_lg.line + trim;
+    let height = (bottom - top - rest).clamp(2. * u, 4.5 * u);
+    let wave = top + ((bottom - top - rest - height) / 2.).max(0.);
+    let clock = wave + height + layout::STACK_MD;
+    Stage { wave, height, clock, overview: trimming.then_some(clock + fp::t().readout_lg.line + layout::STACK_MD) }
+}
+
+const PIXELS_A_SECOND: f32 = 60.;
+
+/// The waveform that slides under a fixed playhead (`drawWave` in the reference, as written):
+/// thin round bars, what was heard in ink and what is to come in grey, on its time scale.
+fn wave(cv: &mut Canvas, k: &Kit, levels: &[f32], t: f32, y: f32, height: f32) {
+    let g = fp::g();
+    // a canvas has whole pixels: its height rounds, and it stands on a whole device pixel
+    let (y, h) = ((y * fp::SCALE).floor() / fp::SCALE, height.round());
+    let (cx, ruler) = ((W / 2.).round(), space::S24 + space::S2);
+    let (base, bar) = (h - ruler, size::STROKE_MARK);
+    let (mid, amp) = (base / 2., base / 2. - space::S12);
+    let rate = COLUMNS as f32;
+    let dev = |v: f32| v * fp::SCALE;
+    let to_come = kit::over(g.chassis, g.line_strong);
+    if !levels.is_empty() {
+        let first = ((t - cx / PIXELS_A_SECOND) * rate).floor().max(0.) as usize;
+        let last = (((t + (W - cx) / PIXELS_A_SECOND) * rate).ceil().max(0.) as usize).min(levels.len() - 1);
+        for (i, level) in levels.iter().enumerate().take(last + 1).skip(first) {
+            let x = (cx + (i as f32 / rate - t) * PIXELS_A_SECOND).round();
+            let half = (level * amp).max(bar / 2.);
+            let tone = if x <= cx { g.ink_1 } else { to_come };
+            // a bar with round ends: two discs and what lies between them
+            let (r, top, foot) = (dev(bar / 2.), dev(y + mid - half), dev(y + mid + half));
+            cv.circle(dev(x), top + r, r, tone);
+            cv.circle(dev(x), foot - r, r, tone);
+            cv.fill(Rect::new((dev(x) - r) as i32, (top + r).round() as i32, (dev(x) + r) as i32, (foot - r).round() as i32), tone);
         }
     }
-    cv.fill(fp::bounds(179., y, 2., base), fp::g().accent);
-    cv.circle(360., 2. * (y + base), 8., fp::g().accent);
-}
-impl Recorder {
-    fn list(&self) -> Vec<usize> {
-        self.book
-            .clips
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.deleted == (self.page == Page::Deleted))
-            .map(|(i, _)| i)
-            .collect()
+    // the time scale lies under the sound, on the line the playhead stands on
+    cv.fill(fp::bounds(0., y + base, W, size::STROKE_HAIR), kit::stack(g.chassis, &[g.line]));
+    let fine = fp::Style { tracking_em: 0., ..fp::t().fine };
+    let from = (((t - cx / PIXELS_A_SECOND) * 2.).floor() / 2.).max(0.);
+    let mut half_seconds = (from * 2.) as i32;
+    while half_seconds as f32 / 2. <= t + (W - cx) / PIXELS_A_SECOND + 0.5 {
+        let second = half_seconds as f32 / 2.;
+        let x = (cx + (second - t) * PIXELS_A_SECOND).round();
+        let whole = half_seconds % 2 == 0;
+        let tick = if whole { ruler - space::S4 - space::S2 } else { space::S4 + size::STROKE_HAIR };
+        cv.fill(fp::bounds(x, y + base, size::STROKE_HAIR, tick), to_come);
+        cv.fill(fp::bounds(x, y + base, size::STROKE_HAIR, size::STROKE_HAIR), kit::stack(g.chassis, &[g.line, g.line_strong]));
+        if whole {
+            k.f.label(cv, fine, &short(second), x + space::S4, y + h - (space::S8 - size::STROKE_HAIR) - k.baseline(fine), g.ink_2);
+        }
+        half_seconds += 1;
     }
+    // the playhead: orange is now
+    cv.fill(fp::bounds(cx - bar / 2., y, bar, base), g.accent);
+    cv.circle(dev(cx), dev(y + base), dev(space::S4), g.accent);
+}
+
+/// The whole recording in one strip (`drawOverview`): what is played, what is to come, and
+/// what a trim leaves out.
+fn overview(cv: &mut Canvas, levels: &[f32], duration: f32, t: f32, trim: Option<(f32, f32)>, x0: f32, y: f32, w: f32) {
+    let g = fp::g();
+    let (h, bar) = (size::CONTROL_MD, size::STROKE_MARK);
+    let dev = |v: f32| v * fp::SCALE;
+    let mut x = 1.;
+    while x < w && !levels.is_empty() && duration > 0. {
+        let time = x / w * duration;
+        let level = levels[((time * COLUMNS as f32) as usize).min(levels.len() - 1)];
+        let half = (level * (h / 2. - space::S4)).max(bar / 2.);
+        let inside = trim.is_none_or(|(a, b)| time >= a && time <= b);
+        let tone = if !inside { kit::over(g.chassis, g.line) } else if time <= t { g.ink_1 } else { kit::over(g.chassis, g.line_strong) };
+        let (r, top, foot) = (dev(bar / 2.), dev(y + h / 2. - half), dev(y + h / 2. + half));
+        cv.circle(dev(x0 + x), top + r, r, tone);
+        cv.circle(dev(x0 + x), foot - r, r, tone);
+        cv.fill(Rect::new((dev(x0 + x) - r) as i32, (top + r).round() as i32, (dev(x0 + x) + r) as i32, (foot - r).round() as i32), tone);
+        x += 3.;
+    }
+    let at = if duration > 0. { (t / duration * w).round() } else { 0. };
+    cv.fill(fp::bounds(x0 + at - bar / 2., y, bar, h), g.accent);
+}
+
+impl Recorder {
+    fn new(book: Library, simulated: Option<Option<f32>>) -> Self {
+        Self {
+            book,
+            page: Page::Library,
+            sheet: Sheet::None,
+            index: 0,
+            capture: None,
+            stand_in: None,
+            simulated,
+            finishing: false,
+            paused: false,
+            samples: 0,
+            levels: vec![],
+            pcm: Arc::default(),
+            player: None,
+            position: 0,
+            trim: None,
+            name: String::new(),
+            keyboard: Keyboard::with_action("done"),
+            on_keys: false,
+            notice: None,
+            scroll: Motion::at(0.),
+            active: true,
+            swipe: Default::default(),
+            swiped: None,
+            pressed: None,
+            down: None,
+        }
+    }
+
+    fn list(&self, deleted: bool) -> Vec<usize> {
+        self.book.clips.iter().enumerate().filter(|(_, r)| r.deleted == deleted).map(|(i, _)| i).collect()
+    }
+
+    fn say(&mut self, heading: &str, message: &str) {
+        self.notice = Some(Notice { heading: heading.into(), message: message.into(), undo: None, until: Instant::now() + Duration::from_secs(4) });
+    }
+
+    /// A recording goes to Recently deleted, and can come back.
     fn delete_clip(&mut self, index: usize) {
         self.book.clips[index].deleted = true;
-        self.undo = Some(index);
         self.save();
+        self.notice = Some(Notice { heading: "Recording deleted".into(), message: String::new(), undo: Some(index), until: Instant::now() + Duration::from_secs(4) });
     }
+
     fn save(&mut self) {
         if self.book.save().is_err() {
-            self.message = "Couldn’t save the library".into()
+            self.say("Nothing was saved", "The library could not be written")
         }
     }
+
     fn open(&mut self, i: usize) {
         match self.book.clips[i].read() {
             Ok(pcm) => {
-                self.levels = peaks(&pcm);
+                self.levels = self.book.clips[i].levels(&pcm);
                 self.pcm = Arc::new(pcm);
                 self.index = i;
                 self.position = 0;
                 self.trim = None;
                 self.page = Page::Detail;
             }
-            Err(_) => self.message = "Couldn’t read this recording".into(),
+            Err(_) => self.say("Not opened", "The audio could not be read"),
         }
     }
+
+    fn close_detail(&mut self) {
+        self.player = None;
+        self.trim = None;
+        self.sheet = Sheet::None;
+        self.page = Page::Library;
+        self.pcm = Arc::default();
+        self.levels.clear();
+    }
+
     fn play(&mut self) {
         if self.player.take().is_some() {
             return;
@@ -162,13 +345,9 @@ impl Recorder {
         if self.position + RATE / 20 >= b {
             self.position = a
         }
-        self.player = Some(Player::start(
-            &self.book.clips[self.index],
-            self.pcm.clone(),
-            self.position.clamp(a, b),
-            b,
-        ));
+        self.player = Some(Player::start(&self.book.clips[self.index], self.pcm.clone(), self.position.clamp(a, b), b));
     }
+
     fn seek(&mut self, pos: usize) {
         let playing = self.player.take().is_some();
         let (a, b) = self.trim.unwrap_or((0, self.pcm.len()));
@@ -177,6 +356,7 @@ impl Recorder {
             self.play()
         }
     }
+
     fn rec(&mut self) {
         let mut id = self.book.next;
         while fs::metadata(library::path(id)).is_ok() {
@@ -188,10 +368,61 @@ impl Recorder {
         self.paused = false;
         self.finishing = false;
         self.page = Page::Live;
-        self.capture = Some(Capture::start(id))
+        match self.simulated {
+            Some(limit) => {
+                let columns = library::voice_peaks(&library::voice(600., id as u32));
+                self.stand_in = Some(StandIn { columns, given: 0, limit: limit.map(|s| (s * COLUMNS as f32).round() as usize), next: Instant::now() + Duration::from_millis(1000 / COLUMNS as u64) });
+            }
+            None => self.capture = Some(Capture::start(id)),
+        }
     }
+
+    /// A recording has ended with `length` samples kept (or none): it joins the library.
+    fn keep(&mut self, id: u64, length: Option<usize>, seed: Option<u32>, interrupted: bool) {
+        self.page = Page::Library;
+        match length {
+            Some(n) if n >= RATE * 3 / 10 || (interrupted && n > 0) => {
+                let mut clip = Clip::new(id, n, violet::time::now_utc());
+                clip.seed = seed;
+                let said = format!("{} · {}", clip.title, short(clip.duration()));
+                self.book.clips.insert(0, clip);
+                self.book.next = id + 1;
+                self.save();
+                if interrupted {
+                    self.say("Recording interrupted", "What was heard is kept")
+                } else {
+                    self.say("Saved", &said)
+                }
+            }
+            Some(_) if !interrupted => {
+                let _ = fs::remove_file(library::path(id));
+                self.say("Nothing was saved", "The recording was too short")
+            }
+            other => {
+                if other == Some(0) {
+                    let _ = fs::remove_file(library::path(id));
+                }
+                self.say("Nothing was saved", "Check the microphone and the storage")
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.finishing {
+            return;
+        }
+        if let Some(cap) = &self.capture {
+            self.finishing = true;
+            cap.finish()
+        } else if self.stand_in.take().is_some() {
+            let id = self.book.next;
+            self.keep(id, Some(self.samples), Some(id as u32), false);
+        }
+    }
+
     fn tick(&mut self) -> bool {
         let mut changed = false;
+        let mut stopped = None;
         if let Some(capture) = &self.capture {
             while let Ok(u) = capture.updates.try_recv() {
                 changed = true;
@@ -201,43 +432,32 @@ impl Recorder {
                         self.levels.push(p)
                     }
                     Update::Stopped(result, written) => {
-                        self.capture = None;
-                        self.page = Page::Library;
-                        let id = self.book.next;
-                        match result {
-                            Ok(n) if n >= RATE * 3 / 10 => {
-                                self.book
-                                    .clips
-                                    .insert(0, Clip::new(id, n, violet::time::now_utc()));
-                                self.book.next = id + 1;
-                                self.save()
-                            }
-                            Ok(_) => {
-                                let _ = fs::remove_file(library::path(id));
-                                self.message = "The recording was too short".into()
-                            }
-                            Err(_) if written.is_some_and(|n| n > 0) => {
-                                self.book.clips.insert(
-                                    0,
-                                    Clip::new(id, written.unwrap(), violet::time::now_utc()),
-                                );
-                                self.book.next = id + 1;
-                                self.save();
-                                self.message =
-                                    "Recording interrupted. The captured audio is in the library."
-                                        .into()
-                            }
-                            Err(_) => {
-                                if written == Some(0) {
-                                    let _ = fs::remove_file(library::path(id));
-                                }
-                                self.message =
-                                    "Recording stopped. Check microphone access and storage.".into()
-                            }
-                        }
+                        stopped = Some((result, written));
                         break;
                     }
                 }
+            }
+        }
+        if let Some((result, written)) = stopped {
+            self.capture = None;
+            let id = self.book.next;
+            match result {
+                Ok(n) => self.keep(id, Some(n), None, false),
+                Err(_) => self.keep(id, written, None, true),
+            }
+        }
+        if let Some(sim) = &mut self.stand_in {
+            let now = Instant::now();
+            if self.paused {
+                sim.next = now + Duration::from_millis(1000 / COLUMNS as u64);
+            }
+            while !self.paused && now >= sim.next && sim.limit.is_none_or(|limit| sim.given < limit) {
+                // one column of the stand-in's own waveform for every twentieth of a second
+                self.levels.push(sim.columns[sim.given % sim.columns.len()]);
+                sim.given += 1;
+                sim.next += Duration::from_millis(1000 / COLUMNS as u64);
+                self.samples = sim.given * RATE / COLUMNS;
+                changed = true;
             }
         }
         if let Some(p) = &self.player {
@@ -248,141 +468,785 @@ impl Recorder {
                 self.player = None;
                 changed = true;
                 if result.is_err() {
-                    self.message = "Audio output unavailable".into()
+                    self.say("Not played", "There is no sound output")
                 }
+            }
+        }
+        if self.notice.as_ref().is_some_and(|n| Instant::now() >= n.until) {
+            self.notice = None;
+            changed = true;
+        }
+        if self.scroll.moving() {
+            self.scroll.advance(Instant::now(), &spring::SETTLE, 0.05);
+            changed = true;
+        }
+        if self.sheet == Sheet::Rename {
+            let (keys, redraw) = self.keyboard.tick();
+            changed |= redraw || !keys.is_empty();
+            for key in keys {
+                self.type_key(key);
             }
         }
         changed
     }
-    fn controls(&self) -> Vec<String> {
+
+    /// How long the screen may rest before something on it moves by itself.
+    fn rest(&self) -> Option<Duration> {
+        let recording = self.capture.is_some() || self.stand_in.as_ref().is_some_and(|s| !self.paused && s.limit.is_none_or(|l| s.given < l));
+        if self.swipe.animating() || self.scroll.moving() {
+            return Some(Duration::from_millis(8));
+        }
+        let mut wait = if recording || self.player.is_some() { Some(Duration::from_millis(if self.player.is_some() { 33 } else { 50 })) } else { None };
+        let mut sooner = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
+        if let Some(n) = &self.notice {
+            sooner(n.until.saturating_duration_since(Instant::now()))
+        }
+        if self.sheet == Sheet::Rename {
+            if let Some(at) = self.keyboard.next_tick() {
+                sooner(at.saturating_duration_since(Instant::now()))
+            }
+        }
+        wait
+    }
+
+    // ------------------------------------------------------------ where things stand
+
+    /// The window the list scrolls in: under the pinned head, over the deck.
+    fn window(&self) -> (f32, f32) {
+        let head = if self.page == Page::Deleted { parts::title_top(true) + 2. * fp::t().readout_sm.line } else { parts::title_top(false) + fp::t().readout_md.line };
+        (head + layout::STACK_MD, kit::deck_top(1) - layout::SEAM)
+    }
+
+    fn deleted_row(&self) -> Row {
+        Row::new("Recently deleted").icon("trash").value(self.list(true).len().to_string()).trail(Trail::Chevron)
+    }
+
+    /// The tops of the bars of the list, the top of the row "Recently deleted" if it is there,
+    /// and the height of it all; in the list's own coordinates.
+    fn place(&self, k: &Kit) -> (Vec<f32>, Option<f32>, f32) {
+        let count = self.list(false).len();
+        let step = bar_height() + layout::SEAM;
+        let tops: Vec<f32> = (0..count).map(|i| i as f32 * step).collect();
+        let mut foot = if count == 0 { 2. * layout::STACK_XL + size::ICON_XL + layout::STACK_MD + 2. * fp::t().readout_sm.line } else { count as f32 * step - layout::SEAM };
+        let deleted = (!self.list(true).is_empty()).then(|| {
+            let top = foot + layout::STACK_LG;
+            foot = top + self.deleted_row().height(&k.f, FULL);
+            top
+        });
+        (tops, deleted, foot + layout::STACK_LG)
+    }
+
+    fn deleted_rows(&self) -> Vec<Row> {
+        self.list(true).iter().map(|&i| Row::new(self.book.clips[i].title.clone()).caption(format!("{} · {}", day(self.book.clips[i].created), short(self.book.clips[i].duration())))).collect()
+    }
+
+    fn most_scroll(&self, k: &Kit) -> f32 {
+        let (top, bottom) = self.window();
+        let height = match self.page {
+            Page::Library => self.place(k).2,
+            Page::Deleted => parts::list_height(&k.f, &self.deleted_rows(), FULL) + layout::STACK_LG,
+            _ => 0.,
+        };
+        (height - (bottom - top)).max(0.)
+    }
+
+    /// The frame on the screen of a bar of the list, by its place in the list.
+    fn bar_frame(&self, k: &Kit, row: usize) -> Option<(f32, f32, f32, f32)> {
+        let (top, _) = self.window();
+        let at = *self.place(k).0.get(row)?;
+        Some((layout::MARGIN, top + at - self.scroll.value, FULL, bar_height()))
+    }
+
+    fn deck_rows(&self) -> usize {
+        if self.page == Page::Detail && self.trim.is_some() { 2 } else { 1 }
+    }
+
+    fn stage(&self) -> Stage {
+        stage(self.page == Page::Detail, self.deck_rows(), self.trim.is_some())
+    }
+
+    fn menu_items() -> [Item; 5] {
+        [
+            Item { word: "Rename", glyph: Some("edit") },
+            Item { word: "Trim", glyph: Some("expand") },
+            Item { word: "Speed and sound", glyph: Some("sliders") },
+            Item { word: "Duplicate", glyph: Some("copy") },
+            Item { word: "Delete", glyph: None },
+        ]
+    }
+
+    fn menu_frame(&self, k: &Kit) -> (f32, f32, f32, f32) {
+        let (x, w) = kit::columns(3, 1);
+        kit::menu_frame(&k.f, &Self::menu_items(), (x, kit::deck_top(1), w, Size::Key.height()))
+    }
+
+    fn sheet_parts(&self) -> Vec<Part> {
+        let key = |word, tone| Part::Key { word, tone };
         match self.sheet {
-            Sheet::More => vec![
-                "Rename",
-                "Trim",
-                "Speed and sound",
-                "Duplicate",
-                if self.book.clips[self.index].favourite {
-                    "Unfavourite"
-                } else {
-                    "Favourite"
-                },
-                "Delete",
-                "Cancel",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
             Sheet::Options => {
                 let r = &self.book.clips[self.index];
+                let switch = |on: bool| Trail::Switch(if on { 1. } else { 0. });
                 vec![
-                    format!("Playback speed   {}×", r.speed),
-                    format!("Skip silence   {}", if r.skip { "On" } else { "Off" }),
-                    format!("Enhance   {}", if r.enhance { "On" } else { "Off" }),
-                    "Reset".into(),
-                    "Done".into(),
+                    Part::Bar { share: (r.speed - 0.5) / 1.5, value: format!("{}", r.speed), unit: "×", glyph: "forward" },
+                    Part::Rows(vec![
+                        Row::new("Skip silence").caption("Jumps over the pauses").trail(switch(r.skip)),
+                        Row::new("Enhance").caption("Less rumble, more level").trail(switch(r.enhance)),
+                    ]),
+                    key("Reset", Tone::Key),
+                    key("Done", Tone::Strong),
                 ]
             }
-            Sheet::Trim => vec![
-                "Trim original".into(),
-                "Save as new recording".into(),
-                "Cancel".into(),
-            ],
+            Sheet::Rename => vec![Part::Field { label: "Name", value: self.name.clone() }, key("Save", Tone::Strong), key("Cancel", Tone::Key)],
+            Sheet::Trim => {
+                let (a, b) = self.trim.unwrap_or((0, self.pcm.len()));
+                let at = |n: usize| short(n as f32 / RATE as f32);
+                vec![
+                    Part::Message { title: "Keep the selection".into(), text: format!("{} to {} of {}. The rest is removed.", at(a), at(b), at(self.pcm.len())) },
+                    key("Trim original", Tone::Strong),
+                    key("Save as new recording", Tone::Key),
+                    key("Cancel", Tone::Key),
+                ]
+            }
             Sheet::Erase => vec![
-                "Delete all for good?".into(),
-                "Delete all".into(),
-                "Keep".into(),
+                Part::Message { title: "Delete all for good?".into(), text: "These recordings are erased from this device. This cannot be undone.".into() },
+                key("Delete all", Tone::Fault),
+                key("Keep", Tone::Key),
             ],
-            _ => vec![],
+            Sheet::None | Sheet::More => vec![],
         }
     }
-    fn choose(&mut self, n: usize) {
-        let i = self.index;
+
+    /// Where a sheet's stack ends: over the bottom edge, or over the keyboard it rides on.
+    fn sheet_foot(&self) -> f32 {
+        let edge = if self.sheet == Sheet::Rename { violet::keyboard::TOP as f32 / fp::SCALE } else { H };
+        edge - layout::MARGIN.max(fp::tokens::device::HANDSET.safe_bottom)
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn draw(&self, cv: &mut Canvas, k: &Kit, fonts: &Fonts) {
+        parts::ground(cv);
+        match self.page {
+            Page::Library => self.draw_library(cv, k),
+            Page::Deleted => self.draw_deleted(cv, k),
+            Page::Live => self.draw_live(cv, k),
+            Page::Detail => self.draw_detail(cv, k),
+        }
         match self.sheet {
+            Sheet::None => {}
             Sheet::More => {
+                let pressed = match self.pressed {
+                    Some(Hit::Item(i)) => Some(i),
+                    _ => None,
+                };
+                kit::menu(cv, &k.f, &Self::menu_items(), self.menu_frame(k), pressed)
+            }
+            _ => {
+                kit::scrim(cv, 1.);
+                let pressed = match self.pressed {
+                    Some(Hit::Part(i)) => Some(i),
+                    _ => None,
+                };
+                kit::sheet(cv, k, &self.sheet_parts(), self.sheet_foot(), pressed, self.sheet != Sheet::Erase);
+            }
+        }
+        if self.sheet == Sheet::Rename {
+            self.keyboard.draw(cv, fonts)
+        } else {
+            fp::home_indicator(cv)
+        }
+        if let Some(n) = &self.notice {
+            kit::notice(cv, &k.f, &n.heading, &n.message, n.undo.map(|_| "Undo"), self.pressed == Some(Hit::Undo));
+        }
+    }
+
+    fn bar(&self, cv: &mut Canvas, k: &Kit, clip: &Clip, y: f32, pressed: bool) {
+        let (f, bx) = (&k.f, fp::b());
+        fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, bar_height()), if pressed { bx.key_pressed } else { bx.key });
+        let (heading, fine) = (fp::t().heading, fp::t().fine);
+        let date = day(clip.created).to_lowercase();
+        let (left, right, top) = (layout::MARGIN + layout::PAD_LG, layout::MARGIN + FULL - layout::PAD_LG, y + layout::PAD);
+        let room = right - left - space::S12 - f.width(fine, &date);
+        f.label(cv, heading, &f.fit(heading, &clip.title, room), left, top, bx.ink_1);
+        f.label_end(cv, fine, &date, right, k.top_beside(fine, heading, top), bx.ink_2);
+        f.label(cv, parts::caption_style(), &short(clip.duration()), left, top + heading.line + layout::STACK_XS, bx.ink_2);
+    }
+
+    fn draw_library(&self, cv: &mut Canvas, k: &Kit) {
+        let f = &k.f;
+        parts::title(cv, f, "Recordings", false);
+        let (top, bottom) = self.window();
+        let clip = cv.clip();
+        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
+        let list = self.list(false);
+        let (tops, deleted, _) = self.place(k);
+        let origin = top - self.scroll.value;
+        if list.is_empty() {
+            kit::empty(cv, f, "mic", "No recordings", "Press Record to start one", layout::MARGIN + layout::PAD, origin + layout::STACK_XL);
+        }
+        for (&i, at) in list.iter().zip(&tops) {
+            let y = origin + at;
+            if y < bottom && y + bar_height() > top {
+                self.bar(cv, k, &self.book.clips[i], y, self.pressed == Some(Hit::Bar(i)));
+            }
+        }
+        if let Some(at) = deleted {
+            parts::list(cv, f, layout::MARGIN, origin + at, FULL, &[self.deleted_row()], (self.pressed == Some(Hit::Deleted)).then_some(0));
+        }
+        self.swipe.draw(cv);
+        if let Some(row) = self.swiped.filter(|_| self.swipe.committed().is_none()) {
+            kit::round_corners(cv, row);
+        }
+        cv.set_clip(clip);
+        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        kit::key(cv, f, layout::MARGIN, kit::deck_top(1), FULL, Size::Key, word("Record"), Some("record"), Tone::Accent, self.pressed == Some(Hit::Record));
+    }
+
+    fn draw_deleted(&self, cv: &mut Canvas, k: &Kit) {
+        let f = &k.f;
+        parts::back(cv, self.pressed == Some(Hit::Back));
+        kit::heading(cv, f, "Recently deleted", "kept until you clear them", parts::title_top(true));
+        let (top, bottom) = self.window();
+        let rows = self.deleted_rows();
+        let clip = cv.clip();
+        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
+        if rows.is_empty() {
+            kit::empty(cv, f, "trash", "Nothing here", "Deleted recordings appear here", layout::MARGIN + layout::PAD, top + layout::STACK_XL);
+        } else {
+            let tops = parts::list(cv, f, layout::MARGIN, top - self.scroll.value, FULL, &rows, None);
+            // each row ends in a small key that brings its recording back
+            let (w, bx) = (Size::Sm.width(f, "Recover"), fp::b());
+            for (n, (&i, row)) in self.list(true).iter().zip(&tops).enumerate() {
+                let h = tops[n + 1] - row;
+                let held = self.pressed == Some(Hit::Recover(i));
+                kit::key_in(cv, f, layout::MARGIN + FULL - layout::PAD_LG - w, row + (h - Size::Sm.height()) / 2., w, Size::Sm.height(), Size::Sm, "Recover", None, Some(if held { bx.recess } else { bx.key_well }), bx.ink_1, held);
+            }
+        }
+        cv.set_clip(clip);
+        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        let y = kit::deck_top(1);
+        if rows.is_empty() {
+            // nothing to delete: the key lies in the recess and cannot be pressed
+            kit::key_in(cv, f, layout::MARGIN, y, FULL, Size::Key.height(), Size::Key, "Delete all", None, Some(fp::g().recess), fp::g().ink_4, false);
+        } else {
+            kit::key(cv, f, layout::MARGIN, y, FULL, Size::Key, "Delete all", None, Tone::Fault, self.pressed == Some(Hit::Erase));
+        }
+    }
+
+    /// The time in minutes, seconds and tenths, in the middle, all of it one size.
+    fn clock(&self, cv: &mut Canvas, k: &Kit, samples: usize, y: f32) {
+        // figures of one width (`tabular-nums`), so the time does not tremble as it runs
+        let (f, style) = (&k.f, fp::t().readout_lg);
+        let tenths = samples * 10 / RATE;
+        let text = format!("{}.{}", short((tenths / 10) as f32), tenths % 10);
+        let cell = kit::tabular(style);
+        let width = |c: char| if c.is_ascii_digit() { cell } else { f.width(style, c.encode_utf8(&mut [0; 4])) };
+        let mut x = (W - text.chars().map(width).sum::<f32>()) / 2.;
+        for c in text.chars() {
+            let mut one = [0; 4];
+            let one = c.encode_utf8(&mut one);
+            f.label(cv, style, one, x + (width(c) - f.width(style, one)) / 2., y, fp::g().ink_1);
+            x += width(c);
+        }
+    }
+
+    fn draw_live(&self, cv: &mut Canvas, k: &Kit) {
+        let f = &k.f;
+        let secondary = if self.stand_in.is_some() { "today · simulated input" } else { "today" };
+        kit::heading(cv, f, &format!("Recording {}", self.book.next), secondary, parts::title_top(false));
+        let (stage, t) = (self.stage(), self.samples as f32 / RATE as f32);
+        wave(cv, k, &self.levels, t, stage.wave, stage.height);
+        self.clock(cv, k, self.samples, stage.clock);
+        let y = kit::deck_top(1);
+        let ((x, w), (x2, w2)) = (kit::columns(0, 3), kit::columns(3, 1));
+        let (label, glyph) = if self.paused { ("Resume", "play") } else { ("Pause", "pause") };
+        kit::key(cv, f, x, y, w, Size::Key, word(label), Some(glyph), Tone::Key, self.pressed == Some(Hit::Pause));
+        kit::key(cv, f, x2, y, w2, Size::Key, "", Some("check"), Tone::Strong, self.pressed == Some(Hit::Finish));
+    }
+
+    fn draw_detail(&self, cv: &mut Canvas, k: &Kit) {
+        let f = &k.f;
+        let r = &self.book.clips[self.index];
+        let t = self.position as f32 / RATE as f32;
+        parts::back(cv, self.pressed == Some(Hit::Back));
+        kit::heading(cv, f, &r.title, &format!("{} · {}", day(r.created), short(r.duration())), parts::title_top(true));
+        let stage = self.stage();
+        wave(cv, k, &self.levels, t, stage.wave, stage.height);
+        self.clock(cv, k, self.position, stage.clock);
+        let playing = self.player.is_some();
+        let glyph = if playing { "pause" } else { "play" };
+        if let (Some(y), Some((a, b))) = (stage.overview, self.trim) {
+            let (x, w) = (layout::INSET, W - 2. * layout::INSET);
+            let seconds = |n: usize| n as f32 / RATE as f32;
+            overview(cv, &self.levels, r.duration(), t, Some((seconds(a), seconds(b))), x, y, w);
+            for at in [a, b] {
+                let hx = x + w * at as f32 / self.pcm.len().max(1) as f32;
+                fp::inner(cv, fp::bounds(hx - space::S12 / 2., y, space::S12, size::CONTROL_MD), fp::g().strong);
+            }
+            let (data, line) = (fp::t().data, y + size::CONTROL_MD + layout::STACK_SM);
+            f.label(cv, data, &short(t), x, line, fp::g().ink_2);
+            f.label_end(cv, data, &short(r.duration()), x + w, line, fp::g().ink_2);
+            let tags: Vec<String> = [(r.speed != 1.).then(|| format!("{}×", r.speed)), r.skip.then(|| "skip silence".to_string()), r.enhance.then(|| "enhanced".to_string())].into_iter().flatten().collect();
+            f.label_mid(cv, data, &tags.join(" · "), x, x + w, line, fp::g().ink_2);
+            let (top, low) = (kit::deck_top(2), kit::deck_top(1));
+            kit::key(cv, f, layout::MARGIN, top, FULL, Size::Key, if playing { "Pause" } else { "Play selection" }, Some(glyph), Tone::Key, self.pressed == Some(Hit::Play));
+            let ((x1, w1), (x2, w2)) = (kit::columns(0, 2), kit::columns(2, 2));
+            kit::key(cv, f, x1, low, w1, Size::Key, "Cancel", None, Tone::Key, self.pressed == Some(Hit::CancelTrim));
+            kit::key(cv, f, x2, low, w2, Size::Key, "Trim", None, Tone::Strong, self.pressed == Some(Hit::ApplyTrim));
+        } else {
+            // the same two keys as while recording: the wide one runs it, the black one holds everything else
+            let y = kit::deck_top(1);
+            let ((x, w), (x2, w2)) = (kit::columns(0, 3), kit::columns(3, 1));
+            kit::key(cv, f, x, y, w, Size::Key, word(if playing { "Pause" } else { "Play" }), Some(glyph), Tone::Key, self.pressed == Some(Hit::Play));
+            kit::key(cv, f, x2, y, w2, Size::Key, "", Some("more"), Tone::Strong, self.pressed == Some(Hit::More));
+        }
+    }
+
+    // ------------------------------------------------------------ touch
+
+    fn notice_key(&self, k: &Kit) -> Option<(f32, f32, f32, f32)> {
+        let n = self.notice.as_ref()?;
+        n.undo?;
+        // drawn nowhere: only its frame is asked for
+        kit::notice(&mut Canvas::new(1, 1), &k.f, &n.heading, &n.message, Some("Undo"), false)
+    }
+
+    /// What is under a point.
+    fn hit(&self, k: &Kit, x: f32, y: f32) -> Option<Hit> {
+        let within = |(fx, fy, fw, fh): (f32, f32, f32, f32)| x >= fx && x < fx + fw && y >= fy && y < fy + fh;
+        if let Some((kx, ky, kw, kh)) = self.notice_key(k) {
+            let grow = (size::TARGET - kh) / 2.;
+            if within((kx - grow, ky - grow, kw + 2. * grow, size::TARGET)) {
+                return Some(Hit::Undo);
+            }
+        }
+        match self.sheet {
+            Sheet::None => {}
+            Sheet::More => {
+                let frame = self.menu_frame(k);
+                return Some(if within(frame) { Hit::Item((((y - frame.1) / size::ROW_SM) as usize).min(Self::menu_items().len() - 1)) } else { Hit::Outside });
+            }
+            _ => {
+                let list = self.sheet_parts();
+                let tops = kit::sheet_tops(&k.f, &list, self.sheet_foot());
+                let part = list.iter().zip(&tops).position(|(p, top)| within((layout::MARGIN, *top, FULL, p.height(&k.f))));
+                if let Some((Part::Rows(rows), top)) = part.map(|n| (&list[n], tops[n])) {
+                    let mut edge = top;
+                    for (n, row) in rows.iter().enumerate() {
+                        edge += row.height(&k.f, FULL);
+                        if y < edge {
+                            return Some(Hit::Row(n));
+                        }
+                    }
+                }
+                return Some(part.map_or(Hit::Outside, Hit::Part));
+            }
+        }
+        let deck = kit::deck_top(1);
+        let in_deck = y >= deck && y < deck + Size::Key.height() && (layout::MARGIN..layout::MARGIN + FULL).contains(&x);
+        let (top, bottom) = self.window();
+        match self.page {
+            Page::Library => {
+                if in_deck {
+                    return Some(Hit::Record);
+                }
+                if y < top || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
+                    return None;
+                }
+                let at = y - top + self.scroll.value;
+                let (tops, deleted, _) = self.place(k);
+                if let Some(row) = tops.iter().position(|t| at >= *t && at < t + bar_height()) {
+                    return self.list(false).get(row).map(|&i| Hit::Bar(i));
+                }
+                deleted.filter(|t| at >= *t && at < t + self.deleted_row().height(&k.f, FULL)).map(|_| Hit::Deleted)
+            }
+            Page::Deleted => {
+                if parts::back_hit(x, y) {
+                    return Some(Hit::Back);
+                }
+                let list = self.list(true);
+                if in_deck {
+                    return (!list.is_empty()).then_some(Hit::Erase);
+                }
+                if y < top || y >= bottom || list.is_empty() {
+                    return None;
+                }
+                let rows = self.deleted_rows();
+                let mut edge = top - self.scroll.value;
+                for (row, &i) in rows.iter().zip(&list) {
+                    let h = row.height(&k.f, FULL);
+                    if y >= edge && y < edge + h {
+                        // the small key, and the minimum target round it
+                        return (x >= layout::MARGIN + FULL - layout::PAD_LG - Size::Sm.width(&k.f, "Recover") - space::S12).then_some(Hit::Recover(i));
+                    }
+                    edge += h;
+                }
+                None
+            }
+            Page::Live => in_deck.then(|| if x >= kit::columns(3, 1).0 { Hit::Finish } else { Hit::Pause }),
+            Page::Detail => {
+                if parts::back_hit(x, y) {
+                    return Some(Hit::Back);
+                }
+                if self.trim.is_some() {
+                    let upper = kit::deck_top(2);
+                    if y >= upper && y < upper + Size::Key.height() {
+                        return Some(Hit::Play);
+                    }
+                    return in_deck.then(|| if x >= kit::columns(2, 2).0 { Hit::ApplyTrim } else { Hit::CancelTrim });
+                }
+                in_deck.then(|| if x >= kit::columns(3, 1).0 { Hit::More } else { Hit::Play })
+            }
+        }
+    }
+
+    /// What a finger that comes down here may go on to drag.
+    fn drag_at(&self, k: &Kit, x: f32, y: f32) -> Drag {
+        if self.sheet == Sheet::Options {
+            let list = self.sheet_parts();
+            let tops = kit::sheet_tops(&k.f, &list, self.sheet_foot());
+            return if y >= tops[0] && y < tops[0] + list[0].height(&k.f) { Drag::Speed } else { Drag::None };
+        }
+        if self.sheet != Sheet::None {
+            return Drag::None;
+        }
+        let (top, bottom) = self.window();
+        match self.page {
+            Page::Library | Page::Deleted if y >= top && y < bottom => Drag::Scroll,
+            Page::Detail => {
+                let stage = self.stage();
+                if y >= stage.wave && y < stage.wave + stage.height {
+                    return Drag::Wave { from: self.position, playing: self.player.is_some() };
+                }
+                match (stage.overview, self.trim) {
+                    (Some(oy), Some((a, b))) if y >= oy - space::S8 && y < oy + size::CONTROL_MD + space::S8 => {
+                        let (x0, w) = (layout::INSET, W - 2. * layout::INSET);
+                        let at = |n: usize| x0 + w * n as f32 / self.pcm.len().max(1) as f32;
+                        // a handle is 12 wide and is taken from 16 to either side of it
+                        let reach = space::S12 / 2. + space::S16;
+                        let (da, db) = ((x - at(a)).abs(), (x - at(b)).abs());
+                        if da.min(db) <= reach { Drag::Handle(da <= db) } else { Drag::Overview }
+                    }
+                    _ => Drag::None,
+                }
+            }
+            _ => Drag::None,
+        }
+    }
+
+    fn overview_at(&self, x: f32) -> usize {
+        let (x0, w) = (layout::INSET, W - 2. * layout::INSET);
+        (((x - x0) / w).clamp(0., 1.) * self.pcm.len() as f32) as usize
+    }
+
+    fn speed_at(&mut self, x: f32) {
+        let share = ((x - layout::MARGIN) / FULL).clamp(0., 1.);
+        let speed = 0.5 + (share * 6.).round() / 4.;
+        let r = &mut self.book.clips[self.index];
+        if r.speed != speed {
+            r.speed = speed;
+            let playing = self.player.take().is_some();
+            if playing {
+                self.play()
+            }
+        }
+    }
+
+    fn touch_down(&mut self, k: &Kit, x: f32, y: f32, device: (i32, i32)) {
+        let now = Instant::now();
+        let hit = self.hit(k, x, y);
+        self.pressed = hit.filter(|h| !matches!(h, Hit::Outside));
+        let drag = if hit == Some(Hit::Undo) { Drag::None } else { self.drag_at(k, x, y) };
+        // a bar of the list may be swiped aside: the row under the finger, where it stands now
+        let mut target = None;
+        if self.page == Page::Library && self.sheet == Sheet::None && drag == Drag::Scroll {
+            if let Some(Hit::Bar(i)) = hit {
+                let row = self.list(false).iter().position(|&c| c == i);
+                if let Some((bx, by, bw, bh)) = row.and_then(|row| self.bar_frame(k, row)) {
+                    target = Some((i, fp::bounds(bx, by, bw, bh)));
+                }
+            }
+        }
+        self.swiped = target.map(|(_, frame)| frame);
+        self.swipe.begin(target, device.0, device.1);
+        self.scroll.set(self.scroll.value);
+        self.down = Some(Down { x, y, scroll: self.scroll.value, drag, moved: false, last: (y, now), speed: 0. });
+        match drag {
+            Drag::Speed => self.speed_at(x),
+            Drag::Overview => self.seek(self.overview_at(x)),
+            _ => {}
+        }
+    }
+
+    fn touch_move(&mut self, k: &Kit, x: f32, y: f32, device: (i32, i32)) -> bool {
+        if self.swipe.follow(device.0, device.1) {
+            self.pressed = None;
+            if let Some(down) = &mut self.down {
+                down.moved = true;
+            }
+            return true;
+        }
+        let most = self.most_scroll(k);
+        let Some(down) = &mut self.down else { return false };
+        let (dx, dy) = (x - down.x, y - down.y);
+        let mut changed = false;
+        if dx.abs().max(dy.abs()) > press::CANCEL_DISTANCE && self.pressed.take().is_some() {
+            changed = true;
+        }
+        match down.drag {
+            Drag::Scroll => {
+                if !down.moved && dy.abs() > gesture::SLOP && dy.abs() >= dx.abs() {
+                    down.moved = true;
+                    self.pressed = None;
+                    self.swipe.clear();
+                }
+                if down.moved {
+                    let now = Instant::now();
+                    let dt = now.duration_since(down.last.1).as_secs_f32();
+                    if dt > 0.004 {
+                        down.speed = (down.last.0 - y) / dt;
+                        down.last = (y, now);
+                    }
+                    self.scroll.set((down.scroll - dy).clamp(0., most));
+                    changed = true;
+                }
+            }
+            Drag::Wave { from, .. } if dx.abs() >= size::STROKE_MARK || down.moved => {
+                down.moved = true;
+                self.pressed = None;
+                self.player = None;
+                let (a, b) = self.trim.unwrap_or((0, self.pcm.len()));
+                self.position = ((from as f32 - dx / PIXELS_A_SECOND * RATE as f32).max(0.) as usize).clamp(a, b);
+                changed = true;
+            }
+            Drag::Overview => {
+                down.moved = true;
+                let at = self.overview_at(x);
+                self.seek(at);
+                changed = true;
+            }
+            Drag::Handle(first) => {
+                down.moved = true;
+                self.player = None;
+                let at = self.overview_at(x);
+                if let Some((a, b)) = self.trim {
+                    let gap = (RATE * 3 / 10).min(self.pcm.len());
+                    let now = if first { (at.min(b.saturating_sub(gap)), b) } else { (a, at.max(a + gap).min(self.pcm.len())) };
+                    self.trim = Some(now);
+                    self.position = now.0;
+                }
+                changed = true;
+            }
+            Drag::Speed => {
+                down.moved = true;
+                self.speed_at(x);
+                changed = true;
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    fn touch_up(&mut self, k: &Kit, x: f32, y: f32, device: (i32, i32)) {
+        let pressed = self.pressed.take();
+        let Some(down) = self.down.take() else { return };
+        if self.swipe.release(device.0, device.1) {
+            return;
+        }
+        match down.drag {
+            Drag::Scroll if down.moved => {
+                // let go, the list runs on by its momentum and settles
+                let fresh = down.last.1.elapsed() < Duration::from_millis(gesture::VELOCITY_WINDOW as u64);
+                let v = if fresh { down.speed } else { 0. };
+                let rest = (self.scroll.value + project(v, gesture::DECELERATION)).clamp(0., self.most_scroll(k));
+                self.scroll.to(rest, v);
+                return;
+            }
+            Drag::Wave { playing, .. } if down.moved => {
+                if playing {
+                    self.play()
+                }
+                return;
+            }
+            Drag::Handle(_) | Drag::Speed | Drag::Overview if down.moved => {
+                if down.drag == Drag::Speed {
+                    self.save()
+                }
+                return;
+            }
+            _ => {}
+        }
+        if down.moved {
+            return;
+        }
+        let here = self.hit(k, x, y);
+        if here == Some(Hit::Outside) && self.hit(k, down.x, down.y) == Some(Hit::Outside) {
+            self.sheet = if self.sheet == Sheet::Erase { Sheet::Erase } else { Sheet::None };
+            return;
+        }
+        if let Some(hit) = pressed.filter(|p| here == Some(*p)) {
+            self.act(hit)
+        }
+    }
+
+    fn act(&mut self, hit: Hit) {
+        let i = self.index;
+        match hit {
+            Hit::Undo => {
+                if let Some(index) = self.notice.take().and_then(|n| n.undo) {
+                    if let Some(clip) = self.book.clips.get_mut(index) {
+                        clip.deleted = false;
+                    }
+                    self.save();
+                }
+            }
+            Hit::Record => self.rec(),
+            Hit::Bar(index) => self.open(index),
+            Hit::Deleted => {
+                self.page = Page::Deleted;
+                self.scroll.set(0.)
+            }
+            Hit::Back => match self.page {
+                Page::Detail => self.close_detail(),
+                _ => {
+                    self.page = Page::Library;
+                    self.scroll.set(0.)
+                }
+            },
+            Hit::Recover(index) => {
+                self.book.clips[index].deleted = false;
+                self.save()
+            }
+            Hit::Erase => self.sheet = Sheet::Erase,
+            Hit::Pause => {
+                if !self.finishing {
+                    self.paused ^= true;
+                    if let Some(cap) = &self.capture {
+                        cap.pause(self.paused)
+                    }
+                }
+            }
+            Hit::Finish => self.finish(),
+            Hit::Play => self.play(),
+            Hit::More => {
+                self.player = None;
+                self.sheet = Sheet::More
+            }
+            Hit::CancelTrim => {
+                self.player = None;
+                self.trim = None
+            }
+            Hit::ApplyTrim => {
+                self.player = None;
+                self.sheet = Sheet::Trim
+            }
+            Hit::Item(n) => {
                 self.sheet = Sheet::None;
                 match n {
                     0 => {
                         self.sheet = Sheet::Rename;
                         self.name = self.book.clips[i].title.clone();
-                        self.keyboard = Keyboard::with_action("Save");
-                        return;
+                        self.keyboard = Keyboard::with_action("done");
                     }
-                    1 => {
-                        self.trim = Some((0, self.pcm.len()));
-                        return;
-                    }
-                    2 => {
-                        self.sheet = Sheet::Options;
-                        return;
-                    }
+                    1 => self.trim = Some((0, self.pcm.len())),
+                    2 => self.sheet = Sheet::Options,
                     3 => {
-                        let mut r = self.book.clips[i].clone();
-                        r.title.push_str(" copy");
-                        self.book.clips.insert(i + 1, r)
+                        let mut copy = self.book.clips[i].clone();
+                        copy.title.push_str(" copy");
+                        let said = copy.title.clone();
+                        self.book.clips.insert(i + 1, copy);
+                        self.save();
+                        self.say("Duplicated", &said)
                     }
-                    4 => self.book.clips[i].favourite ^= true,
-                    5 => {
-                        self.book.clips[i].deleted = true;
-                        self.undo = Some(i);
-                        self.page = Page::Library;
-                        self.scroll = 0
+                    _ => {
+                        self.close_detail();
+                        self.scroll.set(0.);
+                        self.delete_clip(i)
                     }
-                    _ => return,
                 }
             }
+            Hit::Part(n) => self.choose(n),
+            Hit::Row(n) => {
+                let r = &mut self.book.clips[i];
+                if n == 0 { r.skip ^= true } else { r.enhance ^= true }
+                let playing = self.player.take().is_some();
+                if playing {
+                    self.play()
+                }
+                self.save()
+            }
+            Hit::Outside => {}
+        }
+    }
+
+    /// A part of the sheet in view was touched.
+    fn choose(&mut self, n: usize) {
+        let i = self.index;
+        match self.sheet {
             Sheet::Options => {
                 let r = &mut self.book.clips[i];
                 match n {
-                    0 => r.speed = if r.speed >= 2. { 0.5 } else { r.speed + 0.25 },
-                    1 => r.skip ^= true,
-                    2 => r.enhance ^= true,
-                    3 => {
+                    0 | 1 => return,
+                    2 => {
                         r.speed = 1.;
                         r.skip = false;
                         r.enhance = false
                     }
                     _ => self.sheet = Sheet::None,
                 }
+                let playing = self.player.take().is_some();
+                if playing {
+                    self.play()
+                }
+                self.save()
             }
+            Sheet::Rename => match n {
+                1 => self.rename(),
+                2 => self.sheet = Sheet::None,
+                _ => {}
+            },
             Sheet::Trim => {
-                self.sheet = Sheet::None;
-                if n > 1 {
+                if n == 0 {
                     return;
                 }
-                let Some((a, b)) = self.trim.take() else {
+                self.sheet = Sheet::None;
+                if n > 2 {
                     return;
-                };
+                }
+                let Some((a, b)) = self.trim.take() else { return };
                 let mut r = self.book.clips[i].clone();
                 let base = r.start;
                 r.start = base + a;
                 r.end = base + b;
-                if n == 0 {
+                if n == 1 {
+                    let said = short(r.duration());
                     self.book.clips[i] = r;
-                    self.open(i)
+                    self.open(i);
+                    self.say("Trimmed", &said)
                 } else {
                     r.title.push_str(" trim");
                     r.created = violet::time::now_utc();
+                    let said = r.title.clone();
                     self.book.clips.insert(i + 1, r);
-                    self.open(i)
+                    self.open(i);
+                    self.say("Saved as new recording", &said)
                 }
+                self.save()
             }
             Sheet::Erase => {
+                if n == 0 {
+                    return;
+                }
                 self.sheet = Sheet::None;
                 if n != 1 {
                     return;
                 }
-                let removed: Vec<_> = self
-                    .book
-                    .clips
-                    .iter()
-                    .filter(|r| r.deleted && r.seed.is_none())
-                    .map(|r| r.source)
-                    .collect();
+                let removed: Vec<_> = self.book.clips.iter().filter(|r| r.deleted && r.seed.is_none()).map(|r| r.source).collect();
                 let before = self.book.clips.clone();
                 self.book.clips.retain(|r| !r.deleted);
                 if self.book.save().is_err() {
                     self.book.clips = before;
-                    self.message = "Couldn’t clear recordings".into();
+                    self.say("Nothing was deleted", "The library could not be written");
                     return;
                 }
                 for id in removed {
@@ -390,252 +1254,12 @@ impl Recorder {
                         let _ = fs::remove_file(library::path(id));
                     }
                 }
-                self.page = Page::Library;
-                return;
+                self.scroll.set(0.);
             }
-            _ => return,
-        }
-        self.save()
-    }
-    fn draw(&self, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
-        cv.fill(cv.bounds(), fp::g().chassis);
-        match self.page {
-            Page::Library | Page::Deleted => {
-                let deleted = self.page == Page::Deleted;
-                let y = if deleted { 164. } else { 116. };
-                if deleted {
-                    button(cv, f, (12., 44., 32., 32.), "chevron-left", "", fp::b().key)
-                }
-                f.label(
-                    cv,
-                    if deleted {
-                        fp::t().readout_sm
-                    } else {
-                        fp::t().readout_md
-                    },
-                    if deleted {
-                        "Recently deleted"
-                    } else {
-                        "Recordings"
-                    },
-                    24.,
-                    if deleted { 100. } else { 52. },
-                    fp::g().ink_1,
-                );
-                let order = self.list();
-                let visible = order.iter().skip(self.scroll).take(9).collect::<Vec<_>>();
-                cv.set_clip(fp::bounds(12., y, 336., 699. - y));
-                for (k, &&i) in visible.iter().enumerate() {
-                    let r = &self.book.clips[i];
-                    let ry = y + k as f32 * CLIP_STEP;
-                    fp::plate(cv, fp::bounds(12., ry, 336., CLIP_HEIGHT), fp::b().key);
-                    cv.set_clip(fp::bounds(28., ry, 214., CLIP_HEIGHT).intersect(fp::bounds(
-                        12.,
-                        y,
-                        336.,
-                        699. - y,
-                    )));
-                    f.label(cv, fp::t().heading, &r.title, 28., ry + 12., fp::g().ink_1);
-                    cv.set_clip(fp::bounds(12., y, 336., 699. - y));
-                    f.label(
-                        cv,
-                        fp::t().caption,
-                        &stamp(r.duration()),
-                        28.,
-                        ry + 40.,
-                        fp::g().ink_2,
-                    );
-                    if deleted {
-                        f.label(cv, fp::t().label, "Recover", 261., ry + 20., fp::g().ink_1)
-                    } else {
-                        let date = day(r.created).to_lowercase();
-                        let dx = 332. - f.width(fp::t().fine, &date);
-                        f.label(cv, fp::t().fine, &date, dx, ry + 20., fp::g().ink_2);
-                        if r.favourite {
-                            fp::icon(cv, "star", dx - 24., ry + 20., 16., fp::g().ink_2)
-                        }
-                    }
-                }
-                self.swipe.draw(cv);
-                cv.reset_clip();
-                if !deleted && self.undo.is_some() {
-                    fp::plate(cv, fp::bounds(36., 40., 288., 40.), fp::g().strong);
-                    f.label(cv, fp::t().label, "Recording deleted", 52., 50., fp::g().on_strong);
-                    f.label(cv, fp::t().label, "Undo", 264., 50., fp::g().on_strong);
-                }
-                if visible.is_empty() {
-                    f.label(
-                        cv,
-                        fp::t().heading,
-                        if deleted {
-                            "Nothing here"
-                        } else {
-                            "No recordings"
-                        },
-                        28.,
-                        y + 32.,
-                        fp::g().ink_1,
-                    )
-                }
-                if !deleted && self.book.clips.iter().any(|r| r.deleted) {
-                    button(
-                        cv,
-                        f,
-                        (12., y + CLIP_STEP * visible.len() as f32 + 24., 336., 56.),
-                        "trash",
-                        "Recently deleted",
-                        fp::b().key,
-                    )
-                }
-                button(
-                    cv,
-                    f,
-                    (12., 707., 336., 81.),
-                    if deleted { "" } else { "record" },
-                    if deleted { "Delete all" } else { "Record" },
-                    if deleted { fp::g().fault } else { fp::g().accent },
-                )
-            }
-            Page::Live => {
-                f.label(
-                    cv,
-                    fp::t().readout_sm,
-                    &format!("Recording {}", self.book.next),
-                    24.,
-                    52.,
-                    fp::g().ink_1,
-                );
-                f.label(cv, fp::t().readout_sm, "today", 24., 88., fp::g().ink_3);
-                let t = self.samples as f32 / RATE as f32;
-                wave(cv, f, &self.levels, t, 178.25, 364.5);
-                self.clock(cv, f, t, 568.);
-                button(
-                    cv,
-                    f,
-                    (12., 707., 251., 81.),
-                    if self.paused { "play" } else { "pause" },
-                    if self.paused { "Resume" } else { "Pause" },
-                    fp::b().key,
-                );
-                button(cv, f, (267., 707., 81., 81.), "check", "", fp::g().strong)
-            }
-            Page::Detail => {
-                let r = &self.book.clips[self.index];
-                let t = self.position as f32 / RATE as f32;
-                button(cv, f, (12., 44., 32., 32.), "chevron-left", "", fp::b().key);
-                f.label(cv, fp::t().readout_sm, &r.title, 24., 100., fp::g().ink_1);
-                f.label(
-                    cv,
-                    fp::t().readout_sm,
-                    &format!("{} · {}", day(r.created), stamp(r.duration())),
-                    24.,
-                    136.,
-                    fp::g().ink_3,
-                );
-                if self.trim.is_some() {
-                    wave(cv, f, &self.levels, t, 188., 162.);
-                    self.clock(cv, f, t, 366.);
-                    for x in (1..312).step_by(3) {
-                        let pos = x * self.pcm.len() / 312;
-                        let p = self.levels.get(pos / (RATE / 20)).copied().unwrap_or(0.);
-                        let h = (p * 20.).max(1.);
-                        let tone = if self.trim.is_some_and(|(a, b)| pos < a || pos > b) {
-                            fp::g().level_soft
-                        } else if pos <= self.position {
-                            fp::g().ink_1
-                        } else {
-                            fp::g().level
-                        };
-                        cv.round_rect(fp::bounds(23. + x as f32, 466. - h, 2., h * 2.), 2., tone)
-                    }
-                    let loc = |p: usize| 24. + 312. * p as f32 / self.pcm.len().max(1) as f32;
-                    cv.fill(
-                        fp::bounds(loc(self.position) - 1., 442., 2., 48.),
-                        fp::g().accent,
-                    );
-                    if let Some((a, b)) = self.trim {
-                        for p in [a, b] {
-                            fp::plate(cv, fp::bounds(loc(p) - 6., 442., 12., 48.), fp::g().strong)
-                        }
-                    }
-                    f.label(cv, fp::t().caption, &stamp(t), 24., 508., fp::g().ink_2);
-                    let end = stamp(r.duration());
-                    f.label(
-                        cv,
-                        fp::t().caption,
-                        &end,
-                        336. - f.width(fp::t().caption, &end),
-                        508.,
-                        fp::g().ink_2,
-                    );
-                } else {
-                    wave(cv, f, &self.levels, t, 194., 364.5);
-                    self.clock(cv, f, t, 574.5);
-                }
-                let play = if self.player.is_some() {
-                    "pause"
-                } else {
-                    "play"
-                };
-                if self.trim.is_some() {
-                    button(
-                        cv,
-                        f,
-                        (12., 622., 336., 81.),
-                        play,
-                        "Play selection",
-                        fp::b().key,
-                    );
-                    button(cv, f, (12., 707., 166., 81.), "", "Cancel", fp::b().key);
-                    button(cv, f, (182., 707., 166., 81.), "", "Trim", fp::g().strong)
-                } else {
-                    button(
-                        cv,
-                        f,
-                        (12., 707., 251., 81.),
-                        play,
-                        if self.player.is_some() {
-                            "Pause"
-                        } else {
-                            "Play"
-                        },
-                        fp::b().key,
-                    );
-                    button(cv, f, (267., 707., 81., 81.), "more", "", fp::g().strong);
-                }
-            }
-        }
-        if self.sheet == Sheet::Rename {
-            fp::plate(cv, fp::bounds(12., 394., 336., 164.), fp::g().recess);
-            f.label(cv, fp::t().heading, "Rename", 24., 410., fp::g().ink_1);
-            f.label(cv, fp::t().body, &self.name, 28., 451., fp::g().ink_1);
-            button(cv, f, (24., 503., 150., 46.), "", "Cancel", fp::b().key);
-            button(cv, f, (180., 503., 156., 46.), "", "Save", fp::g().strong);
-            self.keyboard.draw(cv, fonts)
-        } else {
-            let rows = self.controls();
-            let y = 788. - 56. * rows.len() as f32;
-            for (i, r) in rows.iter().enumerate() {
-                button(cv, f, (12., y + i as f32 * 56., 336., 54.), "", r, fp::b().key)
-            }
-            fp::home_indicator(cv)
-        }
-        if !self.message.is_empty() {
-            fp::plate(cv, fp::bounds(12., 570., 336., 42.), fp::g().recess);
-            f.label(cv, fp::t().caption, &self.message, 24., 582., fp::g().ink_1)
+            Sheet::None | Sheet::More => {}
         }
     }
-    fn clock(&self, cv: &mut Canvas, f: &Typography, t: f32, y: f32) {
-        let s = format!("{}.{}", stamp(t), (t.fract() * 10.) as u32);
-        f.label(
-            cv,
-            fp::t().readout_lg,
-            &s,
-            180. - f.width(fp::t().readout_lg, &s) / 2.,
-            y,
-            fp::g().ink_1,
-        )
-    }
+
     fn rename(&mut self) {
         if !self.name.trim().is_empty() {
             self.book.clips[self.index].title = self.name.trim().to_owned();
@@ -643,169 +1267,35 @@ impl Recorder {
         }
         self.sheet = Sheet::None
     }
-    fn tap(&mut self, x: f32, y: f32) {
-        if let Some(i) = self.undo.take() {
-            if self.page == Page::Library && (249. ..324.).contains(&x) && (40. ..80.).contains(&y)
-            {
-                self.book.clips[i].deleted = false;
-                self.save();
-                return;
-            }
-        }
-        self.message.clear();
-        if self.sheet == Sheet::Rename {
-            if y * 2. >= TOP as f32 {
-                if let Some(k) =
-                    self.keyboard
-                        .key_for_text((x * 2.) as i32, (y * 2.) as i32, &self.name)
-                {
-                    if k == Key::Go {
-                        self.rename()
-                    } else {
-                        self.keyboard.press(k, &mut self.name, 80);
-                    }
-                }
-            } else if y >= 500. && x > 178. {
-                self.rename()
-            } else if y >= 500. {
-                self.sheet = Sheet::None
-            }
-            return;
-        }
-        if self.sheet != Sheet::None {
-            let top = 788. - self.controls().len() as f32 * 56.;
-            if y >= top && y < 788. {
-                self.choose(((y - top) / 56.) as usize)
-            } else {
-                self.sheet = Sheet::None
-            }
-            return;
-        }
-        match self.page {
-            Page::Library | Page::Deleted => {
-                let deleted = self.page == Page::Deleted;
-                let top = if deleted { 164. } else { 116. };
-                if y >= 707. {
-                    if deleted {
-                        self.sheet = Sheet::Erase
-                    } else {
-                        self.rec()
-                    }
-                } else if y >= top {
-                    let list = self.list();
-                    let row = ((y - top) / CLIP_STEP) as usize;
-                    if row < 9
-                        && self.scroll + row < list.len()
-                        && (y - top) % CLIP_STEP < CLIP_HEIGHT
-                    {
-                        let i = list[self.scroll + row];
-                        if deleted {
-                            self.book.clips[i].deleted = false;
-                            self.save()
-                        } else {
-                            self.open(i)
-                        }
-                    } else if !deleted
-                        && self.book.clips.iter().any(|r| r.deleted)
-                        && y >= top
-                            + CLIP_STEP * list.len().saturating_sub(self.scroll).min(9) as f32
-                            + 24.
-                    {
-                        self.page = Page::Deleted;
-                        self.scroll = 0
-                    }
-                } else if deleted && y < 82. {
-                    self.page = Page::Library;
-                    self.scroll = 0
-                }
-            }
-            Page::Live => {
-                if y >= 707. && !self.finishing {
-                    if let Some(cap) = &self.capture {
-                        if x >= 267. {
-                            self.finishing = true;
-                            cap.finish()
-                        } else {
-                            self.paused ^= true;
-                            cap.pause(self.paused)
-                        }
-                    }
-                }
-            }
-            Page::Detail => {
-                if y < 78. {
-                    self.player = None;
-                    if x < 50. {
-                        self.page = Page::Library;
-                        self.pcm = Arc::default();
-                        self.levels.clear()
-                    }
-                } else if self.trim.is_some() && (442. ..494.).contains(&y) {
-                    self.seek(((x - 24.).clamp(0., 312.) / 312. * self.pcm.len() as f32) as usize)
-                } else if self.trim.is_some() && (622. ..703.).contains(&y) {
-                    self.play()
-                } else if y >= 707. {
-                    if self.trim.is_some() {
-                        if x < 180. {
-                            self.trim = None
-                        } else {
-                            self.sheet = Sheet::Trim
-                        }
-                    } else if x < 263. {
-                        self.play()
-                    } else if x >= 267. {
-                        self.player = None;
-                        self.sheet = Sheet::More;
-                    }
-                }
-            }
+
+    fn type_key(&mut self, key: Key) {
+        if key == Key::Go {
+            self.rename()
+        } else {
+            self.keyboard.press(key, &mut self.name, 80);
         }
     }
 }
+
 fn main() {
     let mut screen = Screen::open().expect("display");
     let mut cv = screen.canvas();
     let input = violet::events().expect("input");
-    let f = Typography::load();
+    let k = Kit::load();
     let fonts = Fonts::load();
     let Ok(book) = Library::open() else {
-        cv.fill(cv.bounds(), fp::g().chassis);
-        f.label(
-            &mut cv,
-            fp::t().body,
-            "Unable to read recordings",
-            24.,
-            116.,
-            fp::g().ink_1,
-        );
+        parts::ground(&mut cv);
+        k.f.label(&mut cv, fp::t().body, "Unable to read recordings", layout::INSET, parts::title_top(false), fp::g().ink_1);
         screen.show_all(&cv);
         for _ in input {}
         return;
     };
-    let mut app = Recorder {
-        book,
-        page: Page::Library,
-        sheet: Sheet::None,
-        index: 0,
-        capture: None,
-        finishing: false,
-        paused: false,
-        samples: 0,
-        levels: vec![],
-        pcm: Arc::default(),
-        player: None,
-        position: 0,
-        trim: None,
-        name: String::new(),
-        keyboard: Keyboard::with_action("Save"),
-        message: String::new(),
-        scroll: 0,
-        active: true,
-        swipe: Default::default(),
-        undo: None,
-    };
+    let mut app = Recorder::new(book, stand_in_asked(std::env::var("VIOLET_RECORDER_INPUT").ok().as_deref()));
+    // a page is drawn here first, so that it can arrive over the one before it (os/pane.js)
+    let mut page = Canvas::new(cv.w, cv.h);
+    let mut shown = app.page;
+    let mut arriving: Option<(Vec<u32>, Motion, bool, bool)> = None;
     let mut dirty = true;
-    let mut down = None;
     println!("recorder: ready");
     loop {
         dirty |= app.tick();
@@ -815,35 +1305,61 @@ fn main() {
             }
             dirty = true;
         }
-        if dirty && app.active {
-            app.draw(&mut cv, &f, &fonts);
+        if app.active && (dirty || arriving.is_some()) {
+            if app.page != shown {
+                // going deeper arrives from the right, a task from the bottom; leaving retraces it
+                let from_right = !(app.page == Page::Live || shown == Page::Live);
+                let opening = shown == Page::Library;
+                let far = if from_right { cv.w } else { cv.h } as f32;
+                let mut pos = Motion::at(if opening { far } else { 0. });
+                pos.to(if opening { 0. } else { far }, 0.);
+                arriving = Some((cv.px.to_vec(), pos, from_right, opening));
+                shown = app.page;
+            }
+            app.draw(&mut page, &k, &fonts);
+            match &mut arriving {
+                Some((shot, pos, from_right, opening)) => {
+                    pos.advance(Instant::now(), &spring::SHEET, 0.5);
+                    if *opening {
+                        kit::slide(&mut cv, shot, &page.px, pos.value.round() as i32, *from_right)
+                    } else {
+                        kit::slide(&mut cv, &page.px, shot, pos.value.round() as i32, *from_right)
+                    }
+                    if !pos.moving() {
+                        arriving = None;
+                        cv.px.copy_from_slice(&page.px);
+                    }
+                }
+                None => cv.px.copy_from_slice(&page.px),
+            }
             screen.show_all(&cv);
             dirty = false
         }
-        let event = if app.swipe.animating() || app.capture.is_some() || app.player.is_some() {
-            let ms = if app.swipe.animating() { 16 } else { 50 };
-            match input.recv_timeout(Duration::from_millis(ms)) {
+        let wait = if arriving.is_some() { Some(Duration::from_millis(8)) } else { app.rest() };
+        let event = match wait {
+            Some(wait) => match input.recv_timeout(wait) {
                 Ok(e) => e,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(_) => return,
+            },
+            None => {
+                let Ok(e) = input.recv() else { return };
+                e
             }
-        } else {
-            let Ok(e) = input.recv() else { return };
-            e
         };
         if event.kind == device::LIFECYCLE {
             if event.focus_gained() {
                 app.active = true;
+                // a setting may have changed while another application was in front
+                fp::refresh();
                 dirty = true
             } else if event.value == device::FOCUS_LOST {
                 app.active = false;
                 app.player = None;
-                if let Some(cap) = &app.capture {
-                    cap.finish();
-                    app.finishing = true
-                }
+                app.finish();
             }
-            down = None;
+            app.down = None;
+            app.pressed = None;
             if let Some(i) = app.swipe.committed() {
                 app.delete_clip(i);
             }
@@ -853,82 +1369,128 @@ fn main() {
         if !app.active {
             continue;
         }
-        let (x, y) = (event.x as f32 / 2., event.y as f32 / 2.);
+        if app.sheet == Sheet::Rename {
+            // a touch that begins on the keyboard is the keyboard's until it lifts
+            let touch = matches!(event.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP);
+            if touch && (app.on_keys || (event.kind == device::TOUCH_DOWN && event.y >= violet::keyboard::TOP)) {
+                app.on_keys = event.kind != device::TOUCH_UP;
+                for key in app.keyboard.touch(event.kind, event.x, event.y, &app.name.clone()) {
+                    app.type_key(key);
+                }
+                dirty = true;
+                continue;
+            }
+            if let Some(key) = violet::keyboard::from_event(&event) {
+                app.type_key(key);
+                dirty = true;
+                continue;
+            }
+        }
+        let (x, y) = (event.x as f32 / fp::SCALE, event.y as f32 / fp::SCALE);
         match event.kind {
             device::TOUCH_DOWN => {
-                let mut target = None;
-                if app.page == Page::Library
-                    && app.sheet == Sheet::None
-                    && (12. ..348.).contains(&x)
-                    && (116. ..699.).contains(&y)
-                    && (y - 116.) % CLIP_STEP < CLIP_HEIGHT
-                {
-                    let row = ((y - 116.) / CLIP_STEP) as usize;
-                    if let Some(&i) = app.list().get(app.scroll + row) {
-                        target = Some((
-                            i,
-                            fp::bounds(12., 116. + row as f32 * CLIP_STEP, 336., CLIP_HEIGHT),
-                        ));
-                    }
-                }
-                app.swipe.begin(target, event.x, event.y);
-                down = Some((x, y, app.position, app.scroll));
+                app.touch_down(&k, x, y, (event.x, event.y));
+                dirty = true;
             }
-            device::TOUCH_MOVE => {
-                if app.swipe.follow(event.x, event.y) {
-                    dirty = true;
-                    continue;
-                }
-                if let Some((sx, sy, start, scroll)) = down {
-                    if app.page == Page::Detail && app.sheet == Sheet::None && (x - sx).abs() >= 2.
-                    {
-                        let waveform_end = if app.trim.is_some() { 350. } else { 558.5 };
-                        if (188. ..waveform_end).contains(&sy) {
-                            app.seek((start as f32-(x-sx)/60.*RATE as f32).max(0.)as usize);
-                            dirty = true
-                        }
-                        if app.trim.is_some() && (438. ..497.).contains(&sy) {
-                            let at =
-                                ((x - 24.).clamp(0., 312.) / 312. * app.pcm.len() as f32) as usize;
-                            if let Some((a, b)) = app.trim {
-                                app.player = None;
-                                let initial = ((sx - 24.).clamp(0., 312.) / 312.
-                                    * app.pcm.len() as f32)
-                                    as usize;
-                                let gap = (RATE * 3 / 10).min(app.pcm.len());
-                                app.trim = Some(if initial.abs_diff(a) <= initial.abs_diff(b) {
-                                    (at.min(b.saturating_sub(gap)), b)
-                                } else {
-                                    (a, at.max(a + gap).min(app.pcm.len()))
-                                });
-                                app.position = app.trim.unwrap().0
-                            } else {
-                                app.seek(at)
-                            }
-                            dirty = true
-                        }
-                    } else if app.sheet == Sheet::None
-                        && matches!(app.page, Page::Library | Page::Deleted)
-                        && (y - sy).abs() > 8.
-                    {
-                        app.scroll = (scroll as isize + ((sy - y) / CLIP_STEP).round() as isize)
-                            .clamp(0, app.list().len().saturating_sub(9) as isize)
-                            as usize;
-                        dirty = true
-                    }
-                }
-            }
+            device::TOUCH_MOVE => dirty |= app.touch_move(&k, x, y, (event.x, event.y)),
             device::TOUCH_UP => {
-                if let Some((sx, sy, _, _)) = down.take() {
-                    if app.swipe.release(event.x, event.y) {
-                        dirty = true;
-                    } else if (x - sx).abs() < 5. && (y - sy).abs() < 5. {
-                        app.tap(x, y);
-                        dirty = true;
-                    }
-                }
+                app.touch_up(&k, x, y, (event.x, event.y));
+                dirty = true;
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use violet::faceplate::look::{settings_from, wear};
+
+    fn app() -> Recorder {
+        wear(settings_from(&[]));
+        Recorder::new(Library::examples(1_796_000_000), None)
+    }
+
+    /// handoff/screens/recorder-list.json, recorder-recording.json, recorder-detail.json.
+    #[test]
+    fn the_screens_measure_as_the_reference_s() {
+        let (app, k) = (app(), Kit::load());
+        assert_eq!(bar_height(), 66.);
+        assert_eq!(app.window(), (106., 703.));
+        assert_eq!(app.bar_frame(&k, 1), Some((12., 176., 336., 66.)));
+        // a recording being made: the waveform at 187.25, 364.5 high, the time 16 under it
+        assert_eq!(stage(false, 1, false), Stage { wave: 187.25, height: 364.5, clock: 567.75, overview: None });
+        // one recording, under the bar with the back key
+        assert_eq!(stage(true, 1, false), Stage { wave: 211.25, height: 364.5, clock: 591.75, overview: None });
+        // trimming takes room: the waveform gives way, but never under two modules
+        let trim = stage(true, 2, true);
+        assert!(trim.height >= 162. && trim.height < 364.5 && trim.overview.is_some());
+    }
+
+    #[test]
+    fn a_recording_can_no_longer_be_marked_a_favourite() {
+        let words: Vec<_> = Recorder::menu_items().iter().map(|i| i.word).collect();
+        assert_eq!(words, ["Rename", "Trim", "Speed and sound", "Duplicate", "Delete"]);
+    }
+
+    #[test]
+    fn the_keys_carry_a_word_or_their_icon_alone() {
+        wear(settings_from(&[]));
+        assert_eq!(word("Record"), "Record");
+        wear(settings_from(&[("recKeys", "icons")]));
+        assert_eq!((word("Record"), word("Pause"), word("Play")), ("", "", ""));
+        wear(settings_from(&[]));
+    }
+
+    #[test]
+    fn a_touch_finds_what_is_under_it() {
+        let (mut app, k) = (app(), Kit::load());
+        assert_eq!(app.hit(&k, 180., 140.), Some(Hit::Bar(0)));
+        assert_eq!(app.hit(&k, 180., 200.), Some(Hit::Bar(1)));
+        assert_eq!(app.hit(&k, 180., 174.), None, "the seam between two bars is no bar");
+        assert_eq!(app.hit(&k, 180., 750.), Some(Hit::Record));
+        // deleted, a recording leaves the list, a row to what was deleted appears, and Undo brings it back
+        app.delete_clip(0);
+        assert_eq!(app.list(false), [1]);
+        assert_eq!(app.hit(&k, 180., 140.), Some(Hit::Bar(1)));
+        assert_eq!(app.hit(&k, 180., 106. + 66. + 24. + 20.), Some(Hit::Deleted));
+        let (x, y, w, h) = app.notice_key(&k).unwrap();
+        assert_eq!(app.hit(&k, x + w / 2., y + h / 2.), Some(Hit::Undo));
+        app.act(Hit::Undo);
+        assert_eq!(app.list(false), [0, 1]);
+        // (where the library cannot be written, as in this test, a notice says so)
+        assert!(app.notice.as_ref().is_none_or(|n| n.undo.is_none()));
+    }
+
+    #[test]
+    fn the_stand_in_for_a_microphone_is_asked_for_by_name() {
+        assert_eq!(stand_in_asked(None), None);
+        assert_eq!(stand_in_asked(Some("simulated")), Some(None));
+        assert_eq!(stand_in_asked(Some("simulated:4.2")), Some(Some(4.2)));
+        assert_eq!(stand_in_asked(Some("simulated:x")), None);
+        assert_eq!(stand_in_asked(Some("off")), None);
+    }
+
+    #[test]
+    fn home_s_tile_hears_the_microphone_only_while_it_records() {
+        let mut app = app();
+        assert_eq!(level_now(&app), 0.);
+        app.simulated = Some(Some(1.));
+        app.rec();
+        // the stand-in gives a column every twentieth of a second until its limit, then holds
+        app.stand_in.as_mut().unwrap().next = Instant::now() - Duration::from_secs(5);
+        app.tick();
+        assert_eq!((app.levels.len(), app.samples), (COLUMNS, RATE));
+        app.levels.push(0.6);
+        assert_eq!(level_now(&app), 0.6);
+        app.paused = true;
+        assert_eq!(level_now(&app), 0.);
+        // finished, a simulated recording joins the library under its number, like a real one
+        app.paused = false;
+        app.samples = RATE;
+        app.finish();
+        assert_eq!((app.page, app.book.clips[0].title.as_str(), app.book.next), (Page::Library, "Recording 3", 4));
+        assert_eq!(level_now(&app), 0.);
     }
 }

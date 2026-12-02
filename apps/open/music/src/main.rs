@@ -9,6 +9,7 @@ mod style;
 mod sync;
 mod ui;
 mod faceplate;
+mod kit;
 
 use library::{Track, STATIONS};
 use std::collections::HashSet;
@@ -16,6 +17,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use sync::{LinkMode, SyncCmd, SyncEvent};
+use faceplate::Action;
 use ui::{Picker, PlaylistKind, UiState, View};
 use violet::{
     device::{FOCUS_LOST, LIFECYCLE, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
@@ -107,6 +109,18 @@ fn main() {
     let mut player = player::Player::new().ok();
 
     let mut face = faceplate::Music::new();
+    // The look Music had before Faceplate is kept, but no key leads to it any more (the
+    // reference has none): VIOLET_MUSIC_LOOK=locomo starts in it.
+    face.native = std::env::var("VIOLET_MUSIC_LOOK").map_or(true, |look| look != "locomo");
+    // For pictures of the player (tools/faceplate_scenes_music.py): VIOLET_MUSIC_HOLD=3750
+    // winds a track that starts to that many milliseconds and holds what the screen shows
+    // there, the sound stopped, so the same moment can be drawn every time.
+    let hold_ms: Option<u64> = std::env::var("VIOLET_MUSIC_HOLD").ok().and_then(|ms| ms.parse().ok());
+    let mut held: Option<(u64, [f32; player::BANDS], f32, Instant)> = None;
+    // A screen is drawn here first when it arrives over the one before it (os/pane.js).
+    let mut stage = violet::Canvas::new(frame.w, frame.h);
+    let mut shown_view: Option<View> = None;
+    let mut sliding: Option<(Vec<u32>, violet::faceplate::spring::Motion, bool, bool)> = None;
     let mut view = View::Stations;
     let mut prev_view = View::Stations;
     let mut scroll = 0.0f32;
@@ -116,7 +130,6 @@ fn main() {
     // Touch drag tracking
     let mut dragging = false;
     let mut drag_moved = false;
-    let mut tape_start = 0u64;
     let mut touch_start = (0i32, 0i32);
     let mut last_y = 0i32;
     let mut last_move = Instant::now();
@@ -145,6 +158,10 @@ fn main() {
     let mut vinyl_angle = 0.0f32;
     let mut eq_phase = 0u32;
     let mut focused = true;
+    // the name this application is installed under (music, or locomo), and whether it has
+    // told the system a sound level that it must take back
+    let own_name = std::env::args().next().and_then(|p| p.rsplit('/').next().map(String::from)).filter(|n| !n.is_empty()).unwrap_or_else(|| "music".into());
+    let mut sounding = false;
     let mut dirty = true;
     let mut last_draw = Instant::now() - Duration::from_secs(1);
 
@@ -219,7 +236,119 @@ fn main() {
         }
     };
 
+    // What the Faceplate screens are shown: the library, what plays, how it sounds now.
+    macro_rules! scene {
+        () => {{
+            let playing = player.as_ref().is_some_and(|p| p.is_playing());
+            let (pos_ms, bands, level) = (
+                player.as_ref().map_or(0, |p| p.position_ms()),
+                player.as_ref().map_or([0.0; player::BANDS], |p| p.bands()),
+                player.as_ref().map_or(0., player::Player::level),
+            );
+            let (playing, pos_ms, bands, level) = match held {
+                Some((at, bands, level, _)) => (true, at, bands, level),
+                None => (playing, pos_ms, bands, level),
+            };
+            faceplate::Scene {
+                view: &view,
+                tracks: &tracks,
+                filtered: &filtered,
+                current: current_id.as_ref().and_then(|cid| tracks.iter().find(|t| &t.id == cid)),
+                playing,
+                pos_ms,
+                bands,
+                level,
+                volume,
+            }
+        }};
+    }
+    // What a touch on them asks for.
+    macro_rules! carry_out {
+        ($action:expr) => {
+            match $action {
+                Action::OpenTape(name) => {
+                    view = View::Playlist(PlaylistKind::Tape(name));
+                    query.clear();
+                    filtered = compute_filtered(&tracks, &view, &query);
+                    face.enter();
+                }
+                Action::Back => {
+                    view = View::Stations;
+                    face.enter();
+                }
+                Action::PlayRow(n) => {
+                    if let Some(&i) = filtered.get(n) {
+                        queue = filtered.iter().map(|&j| tracks[j].id.clone()).collect();
+                        let id = tracks[i].id.clone();
+                        held = None;
+                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                        if let (Some(at), Some(p)) = (hold_ms, player.as_ref()) {
+                            p.seek(at + 200);
+                        }
+                        prev_view = view.clone();
+                        view = View::NowPlaying;
+                        face.rest();
+                    }
+                }
+                Action::OpenPlayer => {
+                    prev_view = view.clone();
+                    view = View::NowPlaying;
+                    face.rest();
+                }
+                Action::ClosePlayer => {
+                    view = prev_view.clone();
+                    face.rest();
+                }
+                Action::Toggle => {
+                    if held.take().is_none() {
+                        if let Some(p) = player.as_mut() {
+                            if p.playing_id.is_some() {
+                                p.paused.fetch_xor(true, Relaxed);
+                            } else if let Some(cid) = current_id.clone() {
+                                play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                            }
+                        }
+                    }
+                }
+                Action::Step(d) => {
+                    held = None;
+                    // back within the first three seconds is the track before; later, this one from its start
+                    if d < 0 && player.as_ref().is_some_and(|p| p.position_ms() > 3000) {
+                        if let Some(p) = player.as_ref() {
+                            p.seek(0);
+                        }
+                    } else if let Some(id) = pick_next(&queue, &current_id, false, 0, d) {
+                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                    }
+                }
+                Action::Seek(ms) => {
+                    held = None;
+                    if let Some(p) = player.as_ref() {
+                        p.seek(ms);
+                    }
+                }
+                Action::Volume(level) => {
+                    if let Some(v) = set_volume(&format!("volume {level}")) {
+                        volume = v;
+                    }
+                }
+                Action::Ask(request) => {
+                    let _ = violet::faceplate::ask_agent(&request);
+                }
+            }
+        };
+    }
+
     loop {
+        // 0. What moves by itself on the Faceplate screens: a list that runs on, a grille thrown aside.
+        if face.native {
+            for action in face.tick() {
+                carry_out!(action);
+                dirty = true;
+            }
+            dirty |= face.animating() || sliding.is_some() || held.is_some_and(|(.., since)| since.elapsed() < Duration::from_millis(2500));
+        }
+
         // 1. Drain sync events from background worker
         while let Ok(ev) = sync_rx.try_recv() {
             match ev {
@@ -309,7 +438,8 @@ fn main() {
         if let Some(p) = player.as_mut() {
             while let Ok(done_id) = p.finished.try_recv() {
                 if current_id.as_deref() == Some(done_id.as_str()) {
-                    if let Some(next_id) = pick_next(&queue, &current_id, prefs.shuffle, prefs.repeat, 1) {
+                    let (shuffle, repeat) = if face.native { (false, 0) } else { (prefs.shuffle, prefs.repeat) };
+                    if let Some(next_id) = pick_next(&queue, &current_id, shuffle, repeat, 1) {
                         play_track(
                             next_id,
                             &mut tracks,
@@ -333,10 +463,7 @@ fn main() {
         let has_mini = view != View::NowPlaying
             && keyboard.is_none()
             && (current_id.is_some() || downloading_id.is_some());
-        let max_sc = if face.native && view == View::Stations {
-            (faceplate::tapes(&tracks).len() as f32 * 296. - if has_mini {1044.} else {1158.}).max(0.)
-        } else if face.native && matches!(view,View::Playlist(_)){(filtered.len() as f32*136. - if has_mini{976.}else{1112.}).max(0.)}
-        else {max_scroll_for(&view, filtered.len(), gen_picker, has_mini, keyboard.is_some())};
+        let max_sc = max_scroll_for(&view, filtered.len(), gen_picker, has_mini, keyboard.is_some());
         if !dragging && velocity.abs() > 0.4 {
             let target = if view == View::Generate && gen_picker.is_some() {
                 &mut picker_scroll
@@ -356,8 +483,11 @@ fn main() {
         // 4. Event wait (16ms when animating/scrolling, 80ms when playing, 250ms idle)
         let is_playing = player.as_ref().is_some_and(|p| p.is_playing());
         let wait = if !focused {
-            Duration::from_millis(500)
-        } else if dragging || velocity.abs() > 0.4 || (face.native && is_playing && view==View::NowPlaying) {
+            // behind another application: thirty times a second while it plays, for Home's tile
+            Duration::from_millis(if is_playing { 33 } else { 500 })
+        } else if face.native && (face.animating() || sliding.is_some()) {
+            Duration::from_millis(8)
+        } else if dragging || velocity.abs() > 0.4 || (face.native && (is_playing || held.is_some()) && view == View::NowPlaying) {
             Duration::from_millis(16)
         } else if is_playing && (view == View::NowPlaying || matches!(view, View::Playlist(_))) {
             Duration::from_millis(75)
@@ -375,6 +505,8 @@ fn main() {
             if e.focus_gained() {
                 focused = true;
                 volume = read_volume();
+                // a setting may have changed while another application was in front
+                violet::faceplate::refresh();
                 dirty = true;
                 continue;
             }
@@ -383,17 +515,28 @@ fn main() {
                 continue;
             }
 
+            // The Faceplate screens answer their own touches and say what was asked for.
+            if face.native && view != View::Generate && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
+                let asked = {
+                    let scene = scene!();
+                    face.touch(e.kind, e.x, e.y, &scene)
+                };
+                for action in asked {
+                    carry_out!(action);
+                }
+                dirty = true;
+                continue;
+            }
+
             if e.kind == TOUCH_DOWN {
                 touch_start = (e.x, e.y);
-                tape_start=player.as_ref().map_or(0,|p|p.position_ms());
                 last_y = e.y;
                 last_move = Instant::now();
                 drag_moved = false;
                 velocity = 0.0;
-                let volume_bar = if face.native {violet::Rect::new(24,1480,696,1576)} else {ui::NP_VOL_BAR};
-                vol_dragging = view == View::NowPlaying && volume_bar.contains(e.x, e.y);
+                vol_dragging = view == View::NowPlaying && ui::NP_VOL_BAR.contains(e.x, e.y);
                 if vol_dragging {
-                    let frac = ((e.x - if face.native {24}else{ui::NP_VOL_BAR.x0}) as f32 / if face.native {672.}else{ui::NP_VOL_BAR.width() as f32}).clamp(0.0, 1.0);
+                    let frac = ((e.x - ui::NP_VOL_BAR.x0) as f32 / ui::NP_VOL_BAR.width() as f32).clamp(0.0, 1.0);
                     let lvl = (frac * 15.0).round() as u32;
                     if let Some(v) = set_volume(&format!("volume {lvl}")) {
                         volume = v;
@@ -412,7 +555,7 @@ fn main() {
                 }
             } else if e.kind == TOUCH_MOVE {
                 if vol_dragging {
-                    let frac = ((e.x - if face.native {24}else{ui::NP_VOL_BAR.x0}) as f32 / if face.native {672.}else{ui::NP_VOL_BAR.width() as f32}).clamp(0.0, 1.0);
+                    let frac = ((e.x - ui::NP_VOL_BAR.x0) as f32 / ui::NP_VOL_BAR.width() as f32).clamp(0.0, 1.0);
                     let lvl = (frac * 15.0).round() as u32;
                     if lvl != volume {
                         if let Some(v) = set_volume(&format!("volume {lvl}")) {
@@ -441,62 +584,14 @@ fn main() {
                     }
                 }
             } else if e.kind == TOUCH_UP {
-                if face.native && view==View::NowPlaying {
-                    let dx=e.x-touch_start.0;let dy=e.y-touch_start.1;
-                    if (1206..1302).contains(&touch_start.1) && dx.abs()>=4 {
-                        let duration=current_id.as_ref().and_then(|id|tracks.iter().find(|t|&t.id==id)).map_or(0,|t|t.duration_ms);
-                        let at=(tape_start as i64 - dx as i64*1000/16).clamp(0,duration as i64) as u64;
-                        if let Some(p)=&player{p.seek(at)}dirty=true;continue
-                    }
-                    if touch_start.1<1060 && dy>80 && dy.abs()>dx.abs(){view=prev_view.clone();dirty=true;continue}
-                    if (200..1020).contains(&touch_start.1) && dx.abs()>60 && dx.abs()>dy.abs(){
-                        if let Some(id)=pick_next(&queue,&current_id,prefs.shuffle,prefs.repeat,if dx<0{1}else{-1}){
-                            play_track(id,&mut tracks,&local_ids,&mut player,&mut current_id,&mut downloading_id,&sync_tx,&mut sync_msg)
-                        }dirty=true;continue;
-                    }
-                }
                 let was_tap = !drag_moved && !vol_dragging;
                 dragging = false;
                 vol_dragging = false;
                 if !was_tap {
                     continue;
                 }
-                let (mut x, mut y) = touch_start;
-                if face.native && view != View::Generate {
-                    if (632..696).contains(&x) && (88..152).contains(&y) {face.native=false;dirty=true;continue}
-                    match &view {
-                        View::Stations => {
-                            if (1414..1576).contains(&y){let _=violet::faceplate::ask_agent("Generate a mixtape");continue}
-                            if has_mini && (1292..1404).contains(&y){
-                                if x>=584{if let Some(p)=player.as_mut(){p.paused.fetch_xor(true,Relaxed);}}
-                                else{prev_view=view.clone();view=View::NowPlaying}dirty=true;continue;
-                            }
-                            if y>=232 && y<1390 {
-                                let row=((y-232)as f32+scroll)as usize/296;
-                                if let Some((name,_))=faceplate::tapes(&tracks).get(row){
-                                    view=View::Playlist(PlaylistKind::Tape((*name).to_owned()));query.clear();filtered=compute_filtered(&tracks,&view,&query);scroll=0.;dirty=true
-                                }
-                            }continue
-                        }
-                        View::Playlist(_) => {
-                            if (88..152).contains(&y)&&x<100{view=View::Stations;scroll=0.;dirty=true;continue}
-                            if (1448..1576).contains(&y){let _=violet::faceplate::ask_agent(&format!("Generate a track for {}",if let View::Playlist(kind)=&view{kind.title()}else{""}));continue}
-                            if has_mini&&(1312..1440).contains(&y){if x>=584{if let Some(p)=player.as_mut(){p.paused.fetch_xor(true,Relaxed);}}else{prev_view=view.clone();view=View::NowPlaying}dirty=true;continue}
-                            if y>=328&&y<if has_mini{1304}else{1440}{if let Some(&i)=filtered.get(((y-328)as f32+scroll)as usize/136){
-                                queue=filtered.iter().map(|&j|tracks[j].id.clone()).collect();let id=tracks[i].id.clone();
-                                play_track(id,&mut tracks,&local_ids,&mut player,&mut current_id,&mut downloading_id,&sync_tx,&mut sync_msg);
-                                prev_view=view.clone();view=View::NowPlaying;dirty=true;
-                            }}continue
-                        }
-                        View::NowPlaying => {
-                            let key=if (88..152).contains(&y)&&x<100 {Some(ui::NP_COLLAPSE)}else if (1310..1472).contains(&y){
-                                Some(if x<186{ui::NP_PREV}else if x>=534{ui::NP_NEXT}else{ui::NP_PLAY})
-                            }else{None};
-                            if let Some(r)=key{x=(r.x0+r.x1)/2;y=(r.y0+r.y1)/2}else{continue}
-                        }
-                        _=>{}
-                    }
-                }
+                let (x, y) = touch_start;
+                // the key that leaves this application in the older look leads back to Faceplate's
                 if !face.native && view == View::Stations && ui::HOME_BTN.contains(x,y){face.native=true;dirty=true;continue}
 
                 // Keyboard intercepts taps first
@@ -790,12 +885,31 @@ fn main() {
         }
 
         if !focused {
+            // Home's tile for Music moves with the sound (HANDOFF round 15)
+            let level = player.as_ref().filter(|p| p.is_playing()).map(|_| faceplate::level_now(player.as_ref()));
+            if level.is_some() || sounding {
+                violet::faceplate::tell_sound(&own_name, level);
+            }
+            sounding = level.is_some();
             continue;
+        }
+        if sounding {
+            violet::faceplate::tell_sound(&own_name, None);
+            sounding = false;
         }
 
         let is_playing = player.as_ref().is_some_and(|p| p.is_playing());
-        let player_interval=if face.native && view==View::NowPlaying{16}else{80};
-        let animate_only=!dirty && face.native && view==View::NowPlaying && is_playing;
+        let faceplate_drawn = face.native && view != View::Generate;
+        // a picture of the player is asked for: at the moment named, what is shown holds and the sound stops
+        if let (Some(at), None) = (hold_ms, held.as_ref()) {
+            if let Some(p) = player.as_ref().filter(|p| is_playing && p.position_ms() >= at) {
+                held = Some((at, p.bands(), p.level(), Instant::now()));
+                p.paused.store(true, Relaxed);
+                dirty = true;
+            }
+        }
+        let player_interval = if faceplate_drawn && view == View::NowPlaying { 16 } else { 80 };
+        let animate_only = !dirty && faceplate_drawn && view == View::NowPlaying && is_playing && sliding.is_none() && !face.animating();
         if is_playing && last_draw.elapsed() >= Duration::from_millis(player_interval) {
             vinyl_angle = (vinyl_angle + 0.08) % std::f32::consts::TAU;
             eq_phase = eq_phase.wrapping_add(1);
@@ -804,46 +918,83 @@ fn main() {
             }
         }
 
-        if dirty && (dragging || velocity.abs() > 0.4 || last_draw.elapsed() >= Duration::from_millis(if face.native{16}else{33})) {
-            let cur_track = current_id
-                .as_ref()
-                .and_then(|cid| tracks.iter().find(|t| &t.id == cid));
-            let pos_ms = player.as_ref().map(|p| p.position_ms()).unwrap_or(0);
-            let bands = player.as_ref().map(|p| p.bands()).unwrap_or([0.0; player::BANDS]);
-            let state = UiState {
-                view: &view,
-                theme: style::Theme::get(prefs.dark),
-                tracks: &tracks,
-                local_ids: &local_ids,
-                filtered: &filtered,
-                scroll,
-                max_scroll: max_sc,
-                link: &link,
-                sync_msg: &sync_msg,
-                mac_status: &mac_status,
-                current_track: cur_track,
-                downloading_id: downloading_id.as_deref(),
-                is_playing,
-                pos_ms,
-                bands,
-                level: player.as_ref().map_or(0., player::Player::level),
-                vinyl_angle,
-                eq_phase,
-                shuffle: prefs.shuffle,
-                repeat: prefs.repeat,
-                volume,
-                search_active,
-                query: &query,
-                keyboard: keyboard.as_ref(),
-                gen_mode,
-                gen_station,
-                gen_length,
-                gen_count,
-                gen_picker,
-                picker_scroll,
-            };
-            if animate_only{face.playback_frame(&mut frame,&state,&mut screen)}else{
-                if face.native && view != View::Generate {face.draw(&mut frame, &state)}else{ui::draw(&mut frame, &fonts, &state);}
+        if dirty && (dragging || velocity.abs() > 0.4 || sliding.is_some() || face.animating() || last_draw.elapsed() >= Duration::from_millis(if face.native { 16 } else { 33 })) {
+            if faceplate_drawn {
+                // going deeper arrives from the right, the player from the bottom; leaving retraces it
+                let depth = |v: &View| match v {
+                    View::Stations => 0,
+                    View::NowPlaying => 2,
+                    _ => 1,
+                };
+                if let Some(before) = shown_view.as_ref().filter(|before| **before != view && **before != View::Generate) {
+                    let from_right = !(view == View::NowPlaying || *before == View::NowPlaying);
+                    let opening = depth(&view) > depth(before);
+                    let far = if from_right { frame.w } else { frame.h } as f32;
+                    let mut pos = violet::faceplate::spring::Motion::at(if opening { far } else { 0. });
+                    pos.to(if opening { 0. } else { far }, 0.);
+                    sliding = Some((frame.px.to_vec(), pos, from_right, opening));
+                }
+                shown_view = Some(view.clone());
+                let scene = scene!();
+                match &mut sliding {
+                    Some((shot, pos, from_right, opening)) => {
+                        face.draw(&mut stage, &scene);
+                        pos.advance(Instant::now(), &violet::faceplate::tokens::spring::SHEET, 0.5);
+                        if *opening {
+                            kit::slide(&mut frame, shot, &stage.px, pos.value.round() as i32, *from_right)
+                        } else {
+                            kit::slide(&mut frame, &stage.px, shot, pos.value.round() as i32, *from_right)
+                        }
+                        if !pos.moving() {
+                            frame.px.copy_from_slice(&stage.px);
+                            sliding = None;
+                        }
+                        screen.show_all(&frame);
+                    }
+                    None if animate_only => face.playback_frame(&mut frame, &scene, &mut screen),
+                    None => {
+                        face.draw(&mut frame, &scene);
+                        screen.show_all(&frame);
+                    }
+                }
+            } else {
+                shown_view = None;
+                let cur_track = current_id.as_ref().and_then(|cid| tracks.iter().find(|t| &t.id == cid));
+                let pos_ms = player.as_ref().map(|p| p.position_ms()).unwrap_or(0);
+                let bands = player.as_ref().map(|p| p.bands()).unwrap_or([0.0; player::BANDS]);
+                let state = UiState {
+                    view: &view,
+                    theme: style::Theme::get(prefs.dark),
+                    tracks: &tracks,
+                    local_ids: &local_ids,
+                    filtered: &filtered,
+                    scroll,
+                    max_scroll: max_sc,
+                    link: &link,
+                    sync_msg: &sync_msg,
+                    mac_status: &mac_status,
+                    current_track: cur_track,
+                    downloading_id: downloading_id.as_deref(),
+                    is_playing,
+                    pos_ms,
+                    bands,
+                    level: player.as_ref().map_or(0., player::Player::level),
+                    vinyl_angle,
+                    eq_phase,
+                    shuffle: prefs.shuffle,
+                    repeat: prefs.repeat,
+                    volume,
+                    search_active,
+                    query: &query,
+                    keyboard: keyboard.as_ref(),
+                    gen_mode,
+                    gen_station,
+                    gen_length,
+                    gen_count,
+                    gen_picker,
+                    picker_scroll,
+                };
+                ui::draw(&mut frame, &fonts, &state);
                 screen.show_all(&frame);
             }
             dirty = false;
