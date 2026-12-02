@@ -21,6 +21,7 @@ enum {
     GPU_PT_L1_PA       = 0xf1000000u,
     GPU_PT_L2_FB_PA    = 0xf1001000u, /* L1[1] -> 0x40000000..0x7fffffff (covers FB 0x5c000000) */
     GPU_PT_L2_GPU_PA   = 0xf1002000u, /* L1[3] -> 0xc0000000..0xffffffff (covers 0xf1000000..0xf1ffffff) */
+    GPU_PT_L3_GPU0_PA  = 0xf1003000u, /* L2[0x188] -> 4 KiB pages for 0xf1000000..0xf11fffff (SQE RO+X) */
     GPU_SQE_PA         = 0xf1010000u, /* 64 KiB: a630_sqe.fw (header-stripped 32,500 B) */
     GPU_RB_PA          = 0xf1020000u, /* 32 KiB: RB0 (8192 dwords) */
     GPU_RB_DWORDS      = 8192u,
@@ -336,30 +337,42 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
     logx("gpu: smmu_smr/s2  ", ((uint64_t)smr0 << 32) | s2cr0);
     logx("gpu: smmu_cb0_pre ", ((uint64_t)r32(cb0 + 0x58u) << 32) | r32(cb0 + 0x00u));
 
-    /* Build 3-level AArch64 Stage-1 1:1 tables at 0xf1000000..0xf1002fff:
-     *   T0SZ=32 (32-bit IOVA, 4 x 1 GiB L1 entries, 2 MiB L2 blocks, AttrIdx 0 = 0x44 NC).
-     *   L1[1] -> L2_FB  : 0x5c000000..0x5c5fffff (3 x 2 MiB = 6 MiB, covers 720x1600x4 FB)
-     *   L1[3] -> L2_GPU : 0xf1000000..0xf1ffffff (8 x 2 MiB = 16 MiB GPU DRAM window)
+    /* Build 3-level AArch64 Stage-1 1:1 tables at 0xf1000000..0xf1003fff:
+     *   T0SZ=32 (32-bit IOVA, 4 x 1 GiB L1 entries, AttrIdx 0 = 0x44 NC).
+     *   L1[1] -> L2_FB   : 0x5c000000..0x5c5fffff (3 x 2 MiB = 6 MiB, covers 720x1600x4 FB)
+     *   L1[3] -> L2_GPU  : 0xf1000000..0xf11fffff via L3_GPU0 (4 KiB: SQE/shaders AP=11 RO+X,
+     *                      since ARMv8 VMSAv8-64 makes EL0-writable AP=01 implicitly PXN;
+     *                      RB0/fences AP=01 RW) + 0xf1200000..0xf1ffffff (7 x 2 MiB RW blocks).
      */
-    mem_zero_words(GPU_PT_L1_PA, 3u * 4096u);
-    volatile uint64_t *l1     = (volatile uint64_t *)(uintptr_t)GPU_PT_L1_PA;
-    volatile uint64_t *l2_fb  = (volatile uint64_t *)(uintptr_t)GPU_PT_L2_FB_PA;
-    volatile uint64_t *l2_gpu = (volatile uint64_t *)(uintptr_t)GPU_PT_L2_GPU_PA;
+    mem_zero_words(GPU_PT_L1_PA, 4u * 4096u);
+    volatile uint64_t *l1      = (volatile uint64_t *)(uintptr_t)GPU_PT_L1_PA;
+    volatile uint64_t *l2_fb   = (volatile uint64_t *)(uintptr_t)GPU_PT_L2_FB_PA;
+    volatile uint64_t *l2_gpu  = (volatile uint64_t *)(uintptr_t)GPU_PT_L2_GPU_PA;
+    volatile uint64_t *l3_gpu0 = (volatile uint64_t *)(uintptr_t)GPU_PT_L3_GPU0_PA;
 
     l1[1] = (uint64_t)GPU_PT_L2_FB_PA  | 3ull;
     l1[3] = (uint64_t)GPU_PT_L2_GPU_PA | 3ull;
 
     /* 2 MiB block descriptor: bits[1:0]=01 (block), AttrIdx=0 (NC), AP=01 (RW), SH=3 (IS), AF=1. */
-    const uint64_t blk_attr = 0x741ull;
+    const uint64_t blk_rw  = 0x741ull;
+    const uint64_t page_rw = 0x743ull; /* L3 4 KiB page: AP=01 (RW, NC) */
+    const uint64_t page_rx = 0x7c3ull; /* L3 4 KiB page: AP=11 (RO+X for both PNU=1 & PNU=0) */
     const uint32_t fb_l2_idx = (0x5c000000u >> 21) & 511u; /* 0x0e0 */
     for (uint32_t b = 0; b < 3u; ++b) {
         uint64_t pa = 0x5c000000ull + ((uint64_t)b << 21);
-        l2_fb[fb_l2_idx + b] = pa | (3ull << 53) | blk_attr;
+        l2_fb[fb_l2_idx + b] = pa | (3ull << 53) | blk_rw;
     }
     const uint32_t gpu_l2_idx = (0xf1000000u >> 21) & 511u; /* 0x188 */
-    for (uint32_t b = 0; b < 8u; ++b) {
+    l2_gpu[gpu_l2_idx] = (uint64_t)GPU_PT_L3_GPU0_PA | 3ull;
+    for (uint32_t p = 0; p < 512u; ++p) {
+        uint64_t pa = 0xf1000000ull + ((uint64_t)p << 12);
+        /* 0xf1010000..0xf101ffff (SQE) and 0xf1040000..0xf11fffff (shaders) are RO+X. */
+        uint64_t attr = ((p >= 16u && p < 32u) || p >= 64u) ? page_rx : page_rw;
+        l3_gpu0[p] = pa | attr;
+    }
+    for (uint32_t b = 1u; b < 8u; ++b) {
         uint64_t pa = 0xf1000000ull + ((uint64_t)b << 21);
-        l2_gpu[gpu_l2_idx + b] = pa | blk_attr;
+        l2_gpu[gpu_l2_idx + b] = pa | (3ull << 53) | blk_rw;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 
