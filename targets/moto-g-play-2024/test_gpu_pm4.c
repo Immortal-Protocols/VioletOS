@@ -30,6 +30,8 @@ static void test_pkt7_headers(void) {
     assert(fg_pm4_pkt7(CP_LOAD_STATE6_GEOM, 3u)        == 0x70328003u);
     assert(fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 3u)        == 0x70348003u);
     assert(fg_pm4_pkt7(CP_DRAW_INDX_OFFSET, 3u)        == 0x70388003u);
+    assert(fg_pm4_pkt7(CP_SET_DRAW_STATE, 3u)          == 0x70438003u);
+    assert(fg_pm4_pkt7(CP_SET_AMBLE, 3u)               == 0x70d58003u);
 }
 
 static void test_pkt4_headers(void) {
