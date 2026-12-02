@@ -139,6 +139,11 @@ impl Surface {
     }
 }
 
+// Never inlined: its scratch rows are 19 KiB. Inlined, they became part of the
+// event loop's own frame (Runtime::run), which with `run`'s 36 KiB left 7 KiB
+// of the 64 KiB stack (supervisor.c OPEN_STACK_PAGES) for every system call:
+// on the 64-bit handset "open /apps/NAME" from Home ran off its end.
+#[inline(never)]
 fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_motion::Motion, band: u32) {
     use super::app_motion::{H, W};
     let p = motion.p;
