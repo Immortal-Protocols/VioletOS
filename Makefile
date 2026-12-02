@@ -150,6 +150,9 @@ test-unit:
 	HOST_RUSTC="$(HOST_RUSTC)" tests/integration/run.sh
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/mic.rs -o build/tests/mic
 	build/tests/mic
+	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/protect.rs -o build/tests/protect
+	build/tests/protect
+	python3 targets/moto-g-play-2024/test_speaker_graph.py
 	@mkdir -p build/tests/netcaps
 	cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I targets/moto-g-pure/ip/test targets/moto-g-pure/ip/test/test_sockets.c -o build/tests/netcaps/sockets_c
 	build/tests/netcaps/sockets_c

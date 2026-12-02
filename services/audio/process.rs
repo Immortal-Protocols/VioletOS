@@ -142,7 +142,7 @@ struct Audio {
     clip_peak: u32,
     /// Samples still to skip after power-up while the ADC and DC filter settle.
     settle: u32,
-    /// Speaker-only 200 Hz HPF + smooth stereo-linked peak limiter (bypassed on headphones).
+    /// Speaker-only 200 Hz HPF + peak limiter (bypassed when ADSP Smart-PA IV-sense handles protection).
     protect: protect::SpeakerProtect,
 }
 impl Audio {
@@ -451,7 +451,7 @@ impl Audio {
             board::set_volume(self.level, self.to_headphones());
         }
         let gain = board::GAIN[self.level as usize];
-        let speaker = !self.to_headphones();
+        let speaker = !self.to_headphones() && !cfg!(fogona_dsp_protect);
         let mut due = board::writable().min(queued as usize);
         let mut at = read;
         let mut block = [[0i16; 2]; CHUNK];
@@ -473,7 +473,7 @@ impl Audio {
     fn pump(&mut self) {
         self.pump_stream();
         let gain = board::GAIN[self.level as usize];
-        let speaker = !self.to_headphones();
+        let speaker = !self.to_headphones() && !cfg!(fogona_dsp_protect);
         let Some(voice) = self.voice.as_mut() else {
             return;
         };

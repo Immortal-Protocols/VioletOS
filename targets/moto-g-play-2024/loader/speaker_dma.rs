@@ -1,14 +1,24 @@
-//! Read-only PCM mapping for the RETUS audio stream (SID 0x1c1).
+//! SMMU DMA mappings for Fogona audio (SID 0x1c1), camera TFE0 (0x400), and FastRPC (0x1c3..0x1c7).
 //! Loader runs MMU/cache off. Runtime DMA uses board-reserved pages.
 #[cfg(not(daily_audio))]
 #[path = "../speaker_tone.rs"]
 mod tone;
 #[cfg(not(daily_audio))]
-use core::ptr::{addr_of, addr_of_mut};
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::addr_of_mut;
+use core::ptr::{addr_of, read_volatile, write_volatile};
 
 const SMMU: usize = 0x0c60_0000;
 const IOVA: usize = 0x1000_0000;
+const CAL_L3_SLOT: usize = 32;
+#[cfg(daily_audio)]
+const CAL_SCRATCH: usize = 0xc691_0000;
+#[cfg(daily_audio)]
+const CAL_MAX_PAGES: usize = 48; // 0xc691_0000..0xc693_ffff (clear of 0xc694_0000 FastRPC DMA)
+
+extern "C" {
+    static speaker_calibration: [u8; 0];
+    static speaker_calibration_end: [u8; 0];
+}
 #[cfg(not(daily_audio))]
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
@@ -23,7 +33,17 @@ static mut L2: Table = Table([0; 512]);
 static mut L3: Table = Table([0; 512]);
 #[cfg(not(daily_audio))]
 static mut PCM: Pcm = Pcm([0; 32768]);
-static mut ROUTE: Option<(usize, usize, u32)> = None;
+
+#[derive(Clone, Copy)]
+struct Route {
+    slot: usize,
+    cb: usize,
+    previous: u32,
+    l3: usize,
+    cal_pages: usize,
+}
+
+static mut ROUTE: Option<Route> = None;
 
 fn read(reg: usize) -> u32 {
     unsafe { read_volatile(reg as *const u32) }
@@ -35,37 +55,37 @@ fn write(reg: usize, value: u32) {
     }
 }
 
+fn tlb_invalidate_cb(cb: usize) {
+    write(cb + 0x610, (0x100 + (cb - SMMU - 0x40000) / 4096) as u32);
+    write(cb + 0x7f0, 0);
+    for _ in 0..10000 {
+        if read(cb + 0x7f4) & 1 == 0 {
+            break;
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn fogona_pcm_map() -> u32 {
-    if read(SMMU + 0x20) != 0x4c017e32
-        || read(SMMU + 0x24) != 0x50000030
-        || read(SMMU) & 0x409 != 0x400
+    let cal_start = addr_of!(speaker_calibration) as usize;
+    let cal_end = addr_of!(speaker_calibration_end) as usize;
+    let cal_pages = cal_end.saturating_sub(cal_start) / 4096;
+    if cal_pages == 0
+        || cal_start & 4095 != 0
+        || (cal_end - cal_start) & 4095 != 0
+        || CAL_L3_SLOT + cal_pages > 512
     {
         return 0;
     }
-    let mut used = 0u64;
-    let mut free = None;
-    for slot in 0..50 {
-        let entry = read(SMMU + 0x800 + 4 * slot);
-        let route = read(SMMU + 0xc00 + 4 * slot);
-        if entry >> 31 == 0 {
-            free.get_or_insert(slot);
-            continue;
-        }
-        if ((entry ^ 0x1c1) & !(entry >> 16) & 0x7fff) == 0 {
-            return 0;
-        }
-        if route >> 16 & 3 == 0 && route & 255 < 48 {
-            used |= 1 << (route & 255)
-        }
+    #[cfg(daily_audio)]
+    if cal_pages > CAL_MAX_PAGES {
+        return 0;
     }
-    let Some(slot) = free else { return 0 };
-    let Some(bank) = (1..48)
-        .rev()
-        .find(|b| used & (1 << b) == 0 && read(SMMU + 0x40000 + b * 4096) & 1 == 0)
-    else {
+    let mut slots = [0usize; 1];
+    let Some(bank) = smmu_find_cb_and_slots(&[0x1c1], &mut slots) else {
         return 0;
     };
+    let slot = slots[0];
     let cb = SMMU + 0x40000 + bank * 4096;
     unsafe {
         #[cfg(daily_audio)]
@@ -109,22 +129,34 @@ pub extern "C" fn fogona_pcm_map() -> u32 {
             // The read endpoint may write this capture page. Render pages stay read-only.
             (tables[2] as *mut u64).add(16).write_volatile(0xc5221000 | (3u64 << 53) | 0x743);
         }
-        core::arch::asm!("dsb sy");
-        write(SMMU + 0x1800 + 4 * bank, 1);
-        write(SMMU + 0x1000 + 4 * bank, 0x1f300);
-        write(cb + 0x10, 0x38010);
-        write(cb + 0x30, 0x803020);
-        let ttbr = ((0x100 + bank as u64) << 48) | tables[0] as u64;
-        write_volatile((cb + 0x20) as *mut u64, ttbr);
-        write_volatile((cb + 0x28) as *mut u64, 0);
-        write(cb + 0x38, 0x44);
-        write(cb + 0x3c, 0);
-        write(cb, 0x1027);
-        if read(cb) & 1 == 0 || read_volatile((cb + 0x20) as *const u64) != ttbr {
-            write(cb, 0);
+        #[cfg(daily_audio)]
+        let cal_pa = {
+            let src = cal_start as *const u64;
+            let dst = CAL_SCRATCH as *mut u64;
+            for w in 0..(cal_pages * 512) {
+                dst.add(w).write_volatile(src.add(w).read());
+            }
+            core::arch::asm!("dsb sy");
+            CAL_SCRATCH
+        };
+        #[cfg(not(daily_audio))]
+        let cal_pa = cal_start;
+        // Hexagon APM writes error_code words back into OOB SET_CFG shmem and flushes cache to DRAM.
+        for i in 0..cal_pages {
+            (tables[2] as *mut u64)
+                .add(CAL_L3_SLOT + i)
+                .write_volatile((cal_pa + 4096 * i) as u64 | (3u64 << 53) | 0x743);
+        }
+        if !smmu_program_cb(bank, tables[0]) {
             return 0;
         }
-        ROUTE = Some((slot, cb, read(SMMU + 0xc00 + 4 * slot)));
+        ROUTE = Some(Route {
+            slot,
+            cb,
+            previous: read(SMMU + 0xc00 + 4 * slot),
+            l3: tables[2],
+            cal_pages,
+        });
         write(SMMU + 0xc00 + 4 * slot, bank as u32);
         write(SMMU + 0x800 + 4 * slot, 0x800001c1);
         if read(SMMU + 0x800 + 4 * slot) != 0x800001c1 {
@@ -136,32 +168,41 @@ pub extern "C" fn fogona_pcm_map() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn fogona_cal_unmap() {
+    unsafe {
+        if let Some(ref mut r) = ROUTE {
+            if r.cal_pages == 0 {
+                return;
+            }
+            for i in 0..r.cal_pages {
+                (r.l3 as *mut u64).add(CAL_L3_SLOT + i).write_volatile(0);
+            }
+            core::arch::asm!("dsb sy");
+            tlb_invalidate_cb(r.cb);
+            r.cal_pages = 0;
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn fogona_pcm_unmap() {
     unsafe {
-        if let Some((slot, cb, previous)) = ROUTE {
-            write(SMMU + 0x800 + 4 * slot, 0);
-            write(SMMU + 0xc00 + 4 * slot, previous);
-            write(cb + 0x610, (0x100 + (cb - SMMU - 0x40000) / 4096) as u32);
-            write(cb + 0x7f0, 0);
-            for _ in 0..10000 {
-                if read(cb + 0x7f4) & 1 == 0 {
-                    break;
-                }
-            }
-            write(cb, 0);
+        if let Some(r) = ROUTE {
+            write(SMMU + 0x800 + 4 * r.slot, 0);
+            write(SMMU + 0xc00 + 4 * r.slot, r.previous);
+            tlb_invalidate_cb(r.cb);
+            write(r.cb, 0);
             ROUTE = None;
         }
     }
 }
 
-#[cfg(daily_audio)]
 fn smmu_ready() -> bool {
     read(SMMU + 0x20) == 0x4c017e32
         && read(SMMU + 0x24) == 0x50000030
         && read(SMMU) & 0x409 == 0x400
 }
 
-#[cfg(daily_audio)]
 fn smmu_find_cb_and_slots(sids: &[u32], slots_out: &mut [usize]) -> Option<usize> {
     if !smmu_ready() || sids.len() > slots_out.len() {
         return None;
@@ -195,7 +236,6 @@ fn smmu_find_cb_and_slots(sids: &[u32], slots_out: &mut [usize]) -> Option<usize
         .find(|b| used & (1 << b) == 0 && read(SMMU + 0x40000 + b * 4096) & 1 == 0)
 }
 
-#[cfg(daily_audio)]
 unsafe fn smmu_program_cb(bank: usize, l1: usize) -> bool {
     let cb = SMMU + 0x40000 + bank * 4096;
     core::arch::asm!("dsb sy");

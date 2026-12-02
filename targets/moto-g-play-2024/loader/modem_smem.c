@@ -159,7 +159,7 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
     trial.next = (const uint32_t *)speaker_parameters;
     trial.end = (const uint32_t *)speaker_parameters_end;
     unsigned graph_words = next_speaker_command(&trial);
-    unsigned graph_ready = 0, graph_sent = 0, pcm_handle = 0, intent_token = ~0u;
+    unsigned graph_ready = 0, graph_sent = 0, cal_handle = 0, pcm_handle = 0, intent_token = ~0u;
     int core_held = 0, clock_held = 0, started = 0, opened = 0, unwind = 0;
 #endif
     unsigned long next_query = read_counter();
@@ -259,7 +259,9 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
                       (opcode == 0x02001003 && trial.frame[7] == 0x01001010)))) &&
                     peek(rx, tail + 32) == trial.frame[6]) {
                     unsigned error = status;
-                    if (mapped) {
+                    if (mapped && trial.frame[10] != 0x10000000u) {
+                        cal_handle = peek(rx, tail + 40);
+                    } else if (mapped) {
                         pcm_handle = peek(rx, tail+40);
 #ifndef FOGONA_DAILY_AUDIO
                         unsigned on = fogona_output_enable();
@@ -297,6 +299,13 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
 #endif
                     if (!error && trial.frame[7] == 0x0100100f && trial.frame[13] == 0x08001032) {
                         log_value("speaker: pin configuration ", fogona_i2s_pins(1));
+                        unsigned smmu = fogona_pcm_map();
+                        log_value("speaker: dedicated PCM mapping ", smmu);
+                        if (!smmu) error = 1;
+                    }
+                    if (!error && trial.frame[7] == 0x0100100d && !pcm_handle) {
+                        fogona_cal_unmap();
+                        cal_handle = 0;
                     }
                     if (!error && trial.frame[7] == 0x01001004) {
                         log_value("speaker: restored pins ", fogona_i2s_pins(0));
@@ -310,11 +319,6 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
                         if (left == UINT32_MAX || right == UINT32_MAX ||
                             (left & 0x11) != 0x11 || (right & 0x11) != 0x11) error = 1;
                     }
-                    if (!error && trial.frame[7] == 0x01001002 && trial.frame[17] == 0xb0000002) {
-                        unsigned mapped = fogona_pcm_map();
-                        log_value("speaker: dedicated PCM mapping ", mapped);
-                        if (!mapped) error = 1;
-                    }
                     if (!error) {
                         if (trial.frame[7] == 0x01001000) opened = 1;
                         if (trial.frame[7] == 0x01001002) started = 1;
@@ -325,14 +329,15 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
                     do {
                         if (!next_speaker_command(&trial)) return;
                     } while (unwind &&
-                        !(pcm_handle && trial.frame[7] == 0x0100100d) &&
+                        !((pcm_handle || cal_handle) && trial.frame[7] == 0x0100100d) &&
                         !(started && trial.frame[7] == 0x01001003) &&
                         !(opened && trial.frame[7] == 0x01001004) &&
                         !(trial.frame[7] == 0x01001010 &&
                           ((clock_held && trial.frame[13] == 0x0800102c) ||
                            (core_held && trial.frame[13] == 0x08001032))));
+                    if (trial.frame[7] == 0x01001006 && trial.frame[8]) trial.frame[10] = cal_handle;
                     if (trial.frame[7] == 0x0400100a) trial.frame[10] = pcm_handle;
-                    if (trial.frame[7] == 0x0100100d) trial.frame[8] = pcm_handle;
+                    if (trial.frame[7] == 0x0100100d) trial.frame[8] = pcm_handle ? pcm_handle : cal_handle;
                     graph_sent = 0;
                     continue;
                 }
