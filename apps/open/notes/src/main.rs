@@ -131,14 +131,21 @@ struct Frame {
     key: (f32, f32, f32, f32),
 }
 
+/// How high the large key at the foot is at rest: as high as the look says (lower when keys
+/// are compact), and a control's height while the keyboard is up (round 17).
+fn key_height(typing: bool) -> f32 {
+    if typing { size::CONTROL_MD } else { fp::look().key }
+}
+
 /// The head is pinned: the title, 16 under it the search field, 16 under that the window.
-/// The deck is one module high and rides on the keyboard; its key is as high as the look
-/// says (lower when keys are compact) and stands in the middle of the module.
-fn frame(typing: bool) -> Frame {
+/// The deck is one module high and rides on the keyboard; its key, `high` now, stands in the
+/// middle of the module (as the reference's pictures measure it: `notes-typing`,
+/// `home-compact-apps`).
+fn frame(typing: bool, high: f32) -> Frame {
     let search = parts::title_top(false) + fp::t().readout_md.line + layout::STACK_MD;
     let module = tokens::module(W, layout::COLS_COMPACT);
     let deck = H - keyboard_height(typing) - HANDSET.safe_bottom - module;
-    let high = fp::look().key.min(module);
+    let high = high.min(module);
     Frame {
         search,
         window: (search + size::CONTROL_MD + layout::STACK_MD, deck - layout::SEAM),
@@ -232,16 +239,11 @@ fn round_corner(cv: &mut Canvas, r: Rect, right: bool, bottom: bool) {
     }
 }
 
-/// The reference sets a baseline on a whole pixel, half a pixel going down. `label` keeps the
-/// half, so a line whose top the layout leaves between two pixels is given a whole top first.
-fn whole(top: f32) -> f32 {
-    top.round()
-}
-
 /// The large key of a deck, with its picture and its word (`fp-button size="key"`): the
-/// plate, its tone and its travel are the shared key's; the picture is the large icon and
-/// the word keeps the tracking of `title` at whatever size the look gives it, as in the
-/// reference. Centred, or with `keys: split` the word at the left and the picture, a little
+/// plate, its tone and its travel are the shared key's. It keeps the large picture and the
+/// word of a large key at any height (over the keyboard it is a control high, and the shared
+/// key would then set it as a small one), and the word keeps the tracking of `title` at
+/// whatever size the look gives it, as in the reference. Centred, or with `keys: split` the word at the left and the picture, a little
 /// smaller, at the right.
 #[allow(clippy::too_many_arguments)]
 fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: bool) {
@@ -250,7 +252,7 @@ fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32)
     let look = fp::look();
     let style = Style { tracking_em: fp::t().title.tracking_em, ..look.key_text() };
     let (side, gap, pad) = (size::ICON_LG, space::S8, space::S24);
-    let top = whole(y + (h - style.line) / 2.0);
+    let top = y + (h - style.line) / 2.0;
     if look.is("keys", "split") {
         let small = side * look.key_icon_scale;
         f.label(cv, style, word, x + pad, top, ink);
@@ -361,6 +363,9 @@ struct Notes {
     pressed: Option<Press>,
     down: Option<Down>,
     pane: Option<Pane>,
+    /// How high the large key is now: it moves to a control's height on the spring `move`
+    /// while the keyboard is up, and back when the keyboard goes.
+    key_high: Motion,
 }
 
 impl Notes {
@@ -385,6 +390,19 @@ impl Notes {
             pressed: None,
             down: None,
             pane: None,
+            key_high: Motion::at(key_height(false)),
+        }
+    }
+
+    fn frame(&self, typing: bool) -> Frame {
+        frame(typing, self.key_high.value)
+    }
+
+    /// The large key follows the keyboard: lower while it is up on the list.
+    fn aim_key(&mut self) {
+        let to = key_height(self.typing && self.page == Page::List && self.pane.is_none());
+        if self.key_high.target != to {
+            self.key_high.aim(to);
         }
     }
 
@@ -464,7 +482,7 @@ impl Notes {
 
     /// How far the list can be scrolled, and how far the note in hand.
     fn most_scroll(&self) -> f32 {
-        let (top, foot) = frame(self.typing && self.page == Page::List).window;
+        let (top, foot) = self.frame(self.typing && self.page == Page::List).window;
         (Self::list_height(&self.bars()) - (foot - top)).max(0.0)
     }
 
@@ -494,7 +512,7 @@ impl Notes {
     fn draw_list(&mut self, cv: &mut Canvas, typing: bool) {
         parts::ground(cv);
         self.hits.clear();
-        let at = frame(typing);
+        let at = self.frame(typing);
         parts::title(cv, &self.fonts, "Notes", false);
         parts::search(cv, &self.fonts, layout::MARGIN, at.search, FULL, "Search notes", &self.search, typing);
         let (top, foot) = at.window;
@@ -512,20 +530,13 @@ impl Notes {
             y += bar.height + layout::SEAM;
         }
         if bars.is_empty() {
-            // nothing here: said in two tones, on the ground
-            let (primary, secondary) = if self.search.trim().is_empty() {
-                ("No notes", "The key below starts one.")
-            } else {
-                ("No note says that", "Try another word.")
-            };
+            // nothing here: one line, on the ground (round 17)
+            let words = if self.search.trim().is_empty() { "No notes" } else { "Nothing found" };
             let style = fp::t().readout_sm;
-            let left = layout::MARGIN + layout::PAD;
             let mut line = top;
-            for (text, ink) in [(primary, fp::g().ink_1), (secondary, fp::g().ink_3)] {
-                for part in parts::wrap(&self.fonts, style, text, FULL - 2.0 * layout::PAD) {
-                    self.fonts.label(cv, style, &part, left, line, ink);
-                    line += style.line;
-                }
+            for part in parts::wrap(&self.fonts, style, words, FULL - 2.0 * layout::PAD) {
+                self.fonts.label(cv, style, &part, layout::MARGIN + layout::PAD, line, fp::g().ink_1);
+                line += style.line;
             }
         }
         self.swipe.draw(cv);
@@ -659,6 +670,7 @@ impl Notes {
     }
 
     fn draw(&mut self, cv: &mut Canvas) {
+        self.aim_key();
         if let Some(pane) = self.pane.take() {
             // the list, and over it the note as far as it has come in from the right
             self.draw_list(cv, false);
@@ -777,6 +789,10 @@ impl Notes {
                 self.follow_caret();
             }
         }
+        if self.key_high.moving() {
+            self.key_high.advance(now, &spring::MOVE, 0.05);
+            dirty = true;
+        }
         if let Some(notice) = self.notice.as_mut() {
             if !notice.leaving && notice.since.elapsed() >= NOTICE {
                 notice.leaving = true;
@@ -804,6 +820,7 @@ impl Notes {
     /// How long nothing needs doing. None: until something is touched.
     fn wait(&self) -> Option<Duration> {
         let moving = self.swipe.animating()
+            || self.key_high.moving()
             || self.pane.as_ref().is_some_and(|p| !p.held)
             || self.notice.as_ref().is_some_and(|n| n.drop.moving());
         if moving {
@@ -853,7 +870,7 @@ impl Notes {
         }
         match self.page {
             Page::List => {
-                let (kx, ky, kw, kh) = frame(self.typing).key;
+                let (kx, ky, kw, kh) = self.frame(self.typing).key;
                 if x >= kx && x < kx + kw && y >= ky && y < ky + kh {
                     return Some(Press::New);
                 }
@@ -874,7 +891,7 @@ impl Notes {
             Some(Press::Back) => self.close(0.0),
             Some(Press::Trash) => self.delete_open(),
             None if self.page == Page::List => {
-                let field = frame(self.typing).search;
+                let field = self.frame(self.typing).search;
                 if y >= field && y < field + size::CONTROL_MD {
                     if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) {
                         self.search.clear();
@@ -936,7 +953,7 @@ impl Notes {
                 let scroll = if self.page == Page::List { self.scroll } else { self.text_scroll };
                 self.down = Some(Down { x, y, scroll, moved: false, scrolling: false, edge });
                 if self.page == Page::List && self.pressed != Some(Press::Undo) {
-                    let (top, foot) = frame(self.typing).window;
+                    let (top, foot) = self.frame(self.typing).window;
                     let target = self.hits.iter().copied().find(|(_, r)| y >= top && y < foot && r.contains(px, py));
                     self.swiped = target.map(|(_, r)| r);
                     self.swipe.begin(target, px, py);
@@ -970,7 +987,7 @@ impl Notes {
                     // the list under its pinned head, or a long note, follows the finger
                     let within = match self.page {
                         Page::List => {
-                            let (top, foot) = frame(self.typing).window;
+                            let (top, foot) = self.frame(self.typing).window;
                             began >= top && began < foot
                         }
                         Page::Edit(_) => began >= page(self.typing).1,
@@ -1068,6 +1085,7 @@ fn main() {
                 if e.focus_gained() {
                     // a setting of Appearance may have changed while another application was in front
                     if fp::refresh() {
+                        notes.key_high.set(key_height(notes.typing && notes.page == Page::List));
                         notes.relay();
                         notes.scroll = notes.scroll.min(notes.most_scroll());
                         notes.text_scroll = notes.text_scroll.min(notes.most_text_scroll());
@@ -1160,7 +1178,7 @@ mod tests {
     fn the_first_screen_measures_as_the_reference_does() {
         let _look = dressed(&[]);
         let notes = fresh("measures");
-        let at = frame(false);
+        let at = frame(false, key_height(false));
         assert_eq!(at, Frame { search: 106.0, window: (170.0, 703.0), key: (12.0, 707.0, 336.0, 81.0) });
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
         assert_eq!(heights, [82.0, 66.0, 66.0]);
@@ -1177,14 +1195,57 @@ mod tests {
     fn the_deck_rides_on_the_keyboard_and_a_compact_key_is_lower() {
         {
             let _look = dressed(&[]);
-            let typing = frame(true);
-            assert_eq!(typing.key.1 + typing.key.3, H - keyboard::HEIGHT - HANDSET.safe_bottom);
+            let typing = frame(true, key_height(true));
+            // the deck's module ends on the keyboard's safe area; the key stands in its middle
+            let module = tokens::module(W, layout::COLS_COMPACT);
+            assert_eq!(typing.key.1 + typing.key.3 / 2.0, H - keyboard::HEIGHT - HANDSET.safe_bottom - module / 2.0);
+            assert_eq!(typing.window.1, H - keyboard::HEIGHT - HANDSET.safe_bottom - module - layout::SEAM);
             assert_eq!(page(true).2, H - keyboard::HEIGHT - HANDSET.safe_bottom - layout::STACK_LG);
         }
         // handoff/screens/home-compact-apps.json: 56 high, in the middle of its module
         let _look = dressed(&[("density", "compact")]);
-        assert_eq!(frame(false).key, (12.0, 719.5, 336.0, 56.0));
-        assert_eq!(frame(false).window, (170.0, 703.0));
+        assert_eq!(frame(false, key_height(false)).key, (12.0, 719.5, 336.0, 56.0));
+        assert_eq!(frame(false, key_height(false)).window, (170.0, 703.0));
+    }
+
+    /// Round 17, handoff/screens/notes-typing.json: over the keyboard the key is a control high.
+    #[test]
+    fn over_the_keyboard_the_large_key_is_a_control_high() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("typing");
+        assert_eq!(frame(true, key_height(true)).key, (12.0, 491.5, 336.0, 48.0));
+        notes.typing = true;
+        notes.aim_key();
+        assert!(notes.key_high.moving() && notes.key_high.target == size::CONTROL_MD);
+        // in a note the keyboard is up too, but the key is the list's: it waits at its own height
+        notes.typing = false;
+        notes.open(0);
+        notes.pane = None;
+        notes.typing = true;
+        notes.aim_key();
+        assert_eq!(notes.key_high.target, fp::look().key);
+    }
+
+    #[test]
+    fn an_empty_list_says_so_in_one_line() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("empty");
+        let lines = |notes: &mut Notes| {
+            let mut cv = Canvas::new(violet::W, violet::H);
+            notes.draw(&mut cv);
+            // rows of the window that carry print, counted in lines of the style
+            let (top, foot) = notes.frame(false).window;
+            let ground = fp::g().chassis | 0xff00_0000;
+            let inked: Vec<i32> = (fp::px(top)..fp::px(foot)).filter(|&y| (0..violet::W as i32).any(|x| cv.get(x, y) | 0xff00_0000 != ground)).collect();
+            (inked.len(), inked.last().map_or(0.0, |y| *y as f32 / fp::SCALE - top))
+        };
+        notes.search = "zz".into();
+        let (rows, reach) = lines(&mut notes);
+        assert!(rows > 0 && reach <= fp::t().readout_sm.line, "one line only: {reach}");
+        notes.search.clear();
+        notes.book.notes.clear();
+        let (rows, reach) = lines(&mut notes);
+        assert!(rows > 0 && reach <= fp::t().readout_sm.line, "one line only: {reach}");
     }
 
     #[test]
@@ -1192,8 +1253,8 @@ mod tests {
         // handoff/screens/look-large-type-notes.json
         let _look = dressed(&[("typeScale", "large")]);
         let notes = fresh("large");
-        assert_eq!(frame(false).search, 116.0);
-        assert_eq!(frame(false).window.0, 180.0);
+        assert_eq!(frame(false, key_height(false)).search, 116.0);
+        assert_eq!(frame(false, key_height(false)).window.0, 180.0);
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
         assert_eq!(heights, [84.0, 68.0, 68.0]);
         assert_eq!(baseline(&notes.fonts, fp::t().heading) - baseline(&notes.fonts, fp::t().fine), 10.0);

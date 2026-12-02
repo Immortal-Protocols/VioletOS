@@ -6,7 +6,8 @@
 //! application or a Git repository is handed to the owner's paired Agent: that is what a
 //! fetch is on the handset. The row shows it as the reference does (the bar fills, the key
 //! turns) from the touch until the Agent has the screen, and when the application has
-//! arrived the fill lets go toward the key and the key answers once.
+//! arrived the fill lets go toward the key and a check mark draws itself in the key
+//! (round 17), which then shows the open mark.
 mod motion;
 
 use motion::KeyState;
@@ -397,7 +398,7 @@ impl Store {
     }
 
     /// What was asked for and is on the handset now has arrived: its fetch is over, and the
-    /// fill lets go, the key answers and the picture takes its ink from this moment.
+    /// fill lets go, the check mark draws itself and the picture takes its ink from this moment.
     fn arrivals(&mut self) {
         let here: Vec<String> = self.entries.iter().filter(|e| e.installed && self.asked.contains(&e.id)).map(|e| e.id.clone()).collect();
         for id in here {
@@ -431,7 +432,7 @@ impl Store {
     }
 
     fn state(&self, entry: &Entry) -> KeyState {
-        KeyState::of(entry.installed, self.fetching.contains_key(&entry.id))
+        KeyState::of(entry.installed, self.fetching.contains_key(&entry.id), self.landed.get(&entry.id).map(|at| since(*at)))
     }
 
     // ---------------------------------------------------------------- where things stand
@@ -442,10 +443,10 @@ impl Store {
         floor - screen().safe_bottom
     }
 
-    /// The key that adds an application is one control high while the search field has the
-    /// caret or holds text.
+    /// The key that adds an application is one control high while the keyboard is up (the
+    /// rule for every application since round 17) and while the search field holds text.
     fn low(&self) -> bool {
-        self.typing == Some(Field::Search) || !self.query.trim().is_empty()
+        self.typing.is_some() || !self.query.trim().is_empty()
     }
 
     /// The top and the height of the key that adds an application.
@@ -821,19 +822,25 @@ impl Store {
 
     // ---------------------------------------------------------------- drawing
 
-    /// The key of a row: one quiet square in every state.
-    fn row_key(&self, cv: &mut Canvas, x: f32, y: f32, state: Option<KeyState>, scale: f32, pressed: bool, spun: f32) {
+    /// The key of a row: one quiet square in every state; only the picture in it changes.
+    /// `drawn` is how much of that picture is drawn, from its left (the check mark draws itself).
+    #[allow(clippy::too_many_arguments)]
+    fn row_key(&self, cv: &mut Canvas, x: f32, y: f32, state: Option<KeyState>, drawn: f32, pressed: bool, spun: f32) {
         let bx = fp::b();
         let fill = if pressed { bx.recess } else { bx.key_well };
-        let side = SQUARE * scale;
-        let (cx, cy) = (x + SQUARE / 2.0, y + SQUARE / 2.0);
-        cv.round_rect(fp::bounds(cx - side / 2.0, cy - side / 2.0, side, side), fp::look().corner.key * scale * fp::SCALE, fill);
-        let glyph = size::ICON_SM * scale;
+        fp::plate(cv, fp::bounds(x, y, SQUARE, SQUARE), fill);
+        let glyph = size::ICON_SM;
+        let (gx, gy) = (x + (SQUARE - glyph) / 2.0, y + (SQUARE - glyph) / 2.0);
         match state.map(KeyState::glyph) {
             // the row that builds: the arrow
-            None => fp::icon(cv, "arrow-right", cx - glyph / 2.0, cy - glyph / 2.0, glyph, bx.ink_1),
-            Some(Some(name)) => fp::icon(cv, name, cx - glyph / 2.0, cy - glyph / 2.0, glyph, bx.ink_1),
-            Some(None) => spinner(cv, cx, cy, glyph, motion::spin(spun), bx.ink_1, fill),
+            None => fp::icon(cv, "arrow-right", gx, gy, glyph, bx.ink_1),
+            Some(Some(name)) => {
+                let clip = cv.clip();
+                cv.set_clip(clip.intersect(fp::bounds(gx, gy, glyph * drawn.clamp(0.0, 1.0), glyph)));
+                fp::icon(cv, name, gx, gy, glyph, bx.ink_1);
+                cv.set_clip(clip);
+            }
+            Some(None) => spinner(cv, x + SQUARE / 2.0, y + SQUARE / 2.0, glyph, motion::spin(spun), bx.ink_1, fill),
         }
     }
 
@@ -897,9 +904,12 @@ impl Store {
             };
             fp::picture(cv, &entry.picture, frame, x + BETWEEN + inset, y + (h - size::ICON_LG) / 2.0, size::ICON_LG, (Hold::Grid, Hold::Grid), ink, None);
             f.label(cv, heading, &f.fit(heading, &entry.title, name_w), name_x, y + (h - heading.line) / 2.0, bx.ink_1);
-            let scale = landing.map_or(1.0, motion::answer);
+            let drawn = match (state, landing) {
+                (KeyState::Done, Some(ms)) => motion::check(ms),
+                _ => 1.0,
+            };
             let spun = self.fetching.get(&entry.id).map_or(0.0, |began| since(*began));
-            self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, Some(state), scale, self.pressed == Some(Target::RowKey(i)), spun);
+            self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, Some(state), drawn, self.pressed == Some(Target::RowKey(i)), spun);
         }
         cv.set_clip(outer);
         parts::round_window(cv, x, top, FULL, foot - top);
@@ -1131,7 +1141,7 @@ mod tests {
     }
 
     #[test]
-    fn the_key_that_adds_is_a_control_high_while_the_field_has_the_caret_or_holds_text() {
+    fn the_key_that_adds_is_a_control_high_while_the_keyboard_is_up_or_the_field_holds_text() {
         let mut s = store();
         assert!(!s.low());
         s.typing = Some(Field::Search);
@@ -1141,8 +1151,10 @@ mod tests {
         assert!(s.low());
         s.query = "  ".into();
         assert!(!s.low());
-        // the sheet's field does not lower it
+        // the keyboard lowers it whatever is being typed in (round 17: the rule for every application)
         s.typing = Some(Field::Address);
+        assert!(s.low());
+        s.typing = None;
         assert!(!s.low());
     }
 
@@ -1214,7 +1226,7 @@ mod tests {
         s.entries[1].installed = true;
         s.arrivals();
         assert!(s.landed.contains_key("browser") && s.asked.is_empty());
-        assert_eq!(s.state(&s.entries[1].clone()), KeyState::Open);
+        assert_eq!(s.state(&s.entries[1].clone()), KeyState::Done, "for a moment the key shows the check mark");
         s.landed.clear();
         s.arrivals();
         assert!(s.landed.is_empty(), "an application that was here before does not land again");

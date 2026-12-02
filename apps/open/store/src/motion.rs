@@ -1,6 +1,7 @@
-//! The Store's small motions as functions of time (os/apps/store.js, HANDOFF 0 round 15):
-//! what a row's key shows, how far the bar of a fetch has filled, how the fill lets go
-//! toward the key when the fetch ends, how the key answers, and which frame of a film shows.
+//! The Store's small motions as functions of time (os/apps/store.js, HANDOFF 0 rounds 15 and
+//! 17): what a row's key shows, how far the bar of a fetch has filled, how the fill lets go
+//! toward the key when the fetch ends, how the check mark draws itself in the key, and which
+//! frame of a film shows.
 //! Nothing here draws or reads a clock, so all of it can be checked.
 use violet::faceplate::tokens::duration;
 
@@ -10,11 +11,10 @@ pub const FETCH_MS: f32 = 1400.0;
 pub const WIPE_MS: f32 = duration::SLOW;
 /// What is left of the fill's tone at the end of the wipe.
 const WIPE_FADE: f32 = 0.6;
-/// The key answers once: this long, this much later than the wipe begins.
-pub const ANSWER_MS: f32 = 420.0;
-pub const ANSWER_LATE_MS: f32 = 140.0;
-/// The key's scale along its answer: (share of the time, scale).
-const ANSWER: [(f32, f32); 4] = [(0.0, 0.82), (0.55, 1.1), (0.8, 0.98), (1.0, 1.0)];
+/// On arrival a check mark draws itself in the key, from left to right, in this time
+/// (`duration-slow`), and stands until so long after the arrival; then the open mark.
+pub const CHECK_MS: f32 = duration::SLOW;
+pub const DONE_MS: f32 = 950.0;
 /// An application that arrives takes the first ink over this time (`duration-slow`).
 pub const TINT_MS: f32 = duration::SLOW;
 /// One turn of the system's spinner (`--fp-loop-spin`), at a constant rate.
@@ -31,15 +31,20 @@ pub enum KeyState {
     Get,
     /// Being fetched: the system's spinner.
     Busy,
+    /// Just arrived: for a moment a check mark.
+    Done,
     /// On the handset: the open mark.
     Open,
 }
 
 impl KeyState {
-    /// `stateOf` in store.js: a fetch in progress comes first.
-    pub fn of(installed: bool, fetching: bool) -> Self {
+    /// `stateOf` in store.js: a fetch in progress comes first, then an arrival so many
+    /// milliseconds ago.
+    pub fn of(installed: bool, fetching: bool, arrived_ms: Option<f32>) -> Self {
         if fetching {
             KeyState::Busy
+        } else if arrived_ms.is_some_and(|ms| ms < DONE_MS) {
+            KeyState::Done
         } else if installed {
             KeyState::Open
         } else {
@@ -52,6 +57,7 @@ impl KeyState {
         match self {
             KeyState::Get => Some("download"),
             KeyState::Busy => None,
+            KeyState::Done => Some("check"),
             KeyState::Open => Some("open"),
         }
     }
@@ -94,26 +100,14 @@ pub fn wipe(elapsed_ms: f32) -> Option<(f32, f32)> {
     Some((p, 1.0 + (WIPE_FADE - 1.0) * p))
 }
 
-/// The key's scale so long after the fetch ended: at rest until its answer begins, then
-/// 0.82 → 1.1 → 0.98 → 1.
-pub fn answer(elapsed_ms: f32) -> f32 {
-    let t = (elapsed_ms - ANSWER_LATE_MS) / ANSWER_MS;
-    if !(0.0..1.0).contains(&t) {
-        return 1.0;
-    }
-    let p = standard(t);
-    for pair in ANSWER.windows(2) {
-        let ((t0, a), (t1, b)) = (pair[0], pair[1]);
-        if p <= t1 {
-            return a + (b - a) * (p - t0) / (t1 - t0);
-        }
-    }
-    1.0
+/// How much of the check mark is drawn, from its left edge, so long after the arrival.
+pub fn check(elapsed_ms: f32) -> f32 {
+    if elapsed_ms >= CHECK_MS { 1.0 } else { standard(elapsed_ms / CHECK_MS) }
 }
 
 /// Everything that follows the end of a fetch is over after this long.
 pub fn landing_ms() -> f32 {
-    WIPE_MS.max(ANSWER_LATE_MS + ANSWER_MS).max(TINT_MS)
+    WIPE_MS.max(DONE_MS).max(TINT_MS)
 }
 
 /// How far a picture has gone from the third ink to the first.
@@ -155,13 +149,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_key_is_one_of_three_pictures_and_a_fetch_comes_first() {
-        assert_eq!(KeyState::of(false, false), KeyState::Get);
-        assert_eq!(KeyState::of(false, true), KeyState::Busy);
-        assert_eq!(KeyState::of(true, false), KeyState::Open);
-        assert_eq!(KeyState::of(true, true), KeyState::Busy);
+    fn the_key_is_one_quiet_square_with_one_of_four_pictures_and_a_fetch_comes_first() {
+        assert_eq!(KeyState::of(false, false, None), KeyState::Get);
+        assert_eq!(KeyState::of(false, true, None), KeyState::Busy);
+        assert_eq!(KeyState::of(true, false, None), KeyState::Open);
+        assert_eq!(KeyState::of(true, true, None), KeyState::Busy);
         assert_eq!(KeyState::Get.glyph(), Some("download"));
         assert_eq!(KeyState::Busy.glyph(), None);
+        assert_eq!(KeyState::Done.glyph(), Some("check"));
         assert_eq!(KeyState::Open.glyph(), Some("open"));
     }
 
@@ -191,18 +186,17 @@ mod tests {
     }
 
     #[test]
-    fn the_key_answers_once_140_ms_late() {
-        // at rest before its answer and after it
-        for ms in [0.0, 139.0, 560.0, 2000.0] {
-            assert_eq!(answer(ms), 1.0, "{ms}");
-        }
-        assert!((answer(140.0) - 0.82).abs() < 1e-3);
-        let most = (140..560).map(|ms| answer(ms as f32)).fold(0.0f32, f32::max);
-        assert!((most - 1.1).abs() < 0.005, "it runs past once, to 1.1: {most}");
-        // after the peak it dips under 1 and comes back
-        let late = (300..560).map(|ms| answer(ms as f32)).fold(2.0f32, f32::min);
-        assert!((late - 0.98).abs() < 0.005, "{late}");
-        assert!(landing_ms() >= 560.0);
+    fn on_arrival_a_check_mark_draws_itself_and_stands_until_950_ms() {
+        // the check for 950 ms, then the open mark; nothing swells
+        assert_eq!(KeyState::of(true, false, Some(0.0)), KeyState::Done);
+        assert_eq!(KeyState::of(true, false, Some(949.0)), KeyState::Done);
+        assert_eq!(KeyState::of(true, false, Some(950.0)), KeyState::Open);
+        // drawn from left to right in 360 ms, quick at first
+        assert!(check(0.0).abs() < 1e-3);
+        assert!(check(90.0) > 0.25 && check(90.0) < check(180.0) && check(180.0) < 1.0);
+        assert_eq!(check(360.0), 1.0);
+        assert_eq!(check(900.0), 1.0);
+        assert_eq!(landing_ms(), 950.0);
     }
 
     #[test]

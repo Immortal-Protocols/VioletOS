@@ -55,6 +55,12 @@ def open_first(session):
     session.settle()
 
 
+def search(session):
+    """Touch the search field: the keyboard comes up and the large key is a control high."""
+    session.tap(100, 130)
+    session.settle()
+
+
 def swipe_first(session):
     """Pull the first bar a third of the way aside and let go at rest: it stays open."""
     y = 211
@@ -68,6 +74,7 @@ SCENES = {
     "notes": notes(),
     "notes-note": notes(then=open_first),
     "notes-swipe": notes(then=swipe_first),
+    "notes-typing": notes(then=search),
     "colours-graphite-notes": notes({"fp.ground": "800", "fp.box": "700"}),
     "home-compact-apps": notes({"fp.density": "compact"}),
     "look-round-notes": notes({"fp.corner": "round"}),

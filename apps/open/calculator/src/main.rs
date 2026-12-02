@@ -51,19 +51,6 @@ fn cell_rect(i: usize) -> Rect {
     fp::bounds(x, y, w, h)
 }
 
-/// The key in its cell. A key is one module of its deck high and fills its cell; when keys
-/// are compact it is as high as the look says, a square key as wide as that, and it stands
-/// in the middle of its cell (`size="key"` of fp-button in an fp-deck).
-fn key_box(i: usize) -> (f32, f32, f32, f32) {
-    let (x, y, w, h) = cell(i);
-    if !fp::look().is("density", "compact") {
-        return (x, y, w, h);
-    }
-    let high = fp::look().key.min(h);
-    let wide = if i == 16 { w } else { high.min(w) };
-    (x + (w - wide) / 2.0, y + (h - high) / 2.0, wide, high)
-}
-
 fn display_rect() -> Rect {
     fp::bounds(0.0, 0.0, HANDSET.width, TOP - layout::SEAM)
 }
@@ -268,12 +255,6 @@ fn strip_style() -> Style {
     Style { tracking_em: label.tracking_em * label.size / data.size, ..data }
 }
 
-/// The reference sets a baseline on a whole pixel, half a pixel going down. `label` keeps the
-/// half, so a line whose top the layout leaves between two pixels is given a whole top first.
-fn whole(top: f32) -> f32 {
-    top.round()
-}
-
 /// A figure space is as wide as a tabular figure.
 const FIGURE_SPACE: &str = "\u{2007}";
 
@@ -309,7 +290,8 @@ fn fit(fonts: &Typography, value: &str) -> f32 {
 fn figure(fonts: &Typography, value: &str, scale: f32) -> (Style, f32, f32) {
     let full = fp::t().display;
     let style = Style { size: full.size * scale, line: full.line * scale, ..full };
-    let rest = whole(FOOT - full.line) + baseline(fonts, full);
+    // at full size the baseline stands on a whole pixel, half a pixel going down, as `label` sets it
+    let rest = (FOOT - full.line + baseline(fonts, full) + 0.5).floor();
     let base = FOOT - scale * (FOOT - rest);
     (style, RIGHT - tabular(fonts, style, value).1, base - baseline(fonts, style))
 }
@@ -358,7 +340,7 @@ impl Face {
                 strip,
                 &self.calc.strip(),
                 RIGHT,
-                whole(FOOT - fp::t().display.line - layout::STACK_SM - strip.line),
+                FOOT - fp::t().display.line - layout::STACK_SM - strip.line,
                 fp::g().ink_2,
             );
         }
@@ -367,12 +349,15 @@ impl Face {
                 continue;
             }
             let (word, tone) = self.calc.key(i);
-            let (x, y, w, h) = key_box(i);
+            // The Calculator is never compact: its keys are the screen, a module each, and
+            // their words stay in `title`. The shared key gives the plate, its tone and its
+            // travel; it would set the word smaller when keys are compact, so the word is
+            // printed here.
+            let (x, y, w, h) = cell(i);
             let pressed = self.held == Some(i);
-            // the key from the shared part; its word on a whole pixel (see `whole`)
             parts::key(canvas, fonts, x, y, w, h, "", None, tone, pressed);
-            let style = fp::look().key_text();
-            fonts.label_mid(canvas, style, word, x, x + w, whole(y + (h - style.line) / 2.0), parts::key_tones(tone, pressed).1);
+            let style = fp::t().title;
+            fonts.label_mid(canvas, style, word, x, x + w, y + (h - style.line) / 2.0, parts::key_tones(tone, pressed).1);
         }
         fp::home_indicator(canvas);
         canvas.reset_clip();
@@ -554,7 +539,6 @@ mod tests {
         assert_eq!(cell(16), (12.0, 705.5, 167.0, 82.5));
         assert_eq!(cell(18).0 + cell(18).2, HANDSET.width - layout::MARGIN);
         assert_eq!(cell(18).1 + cell(18).3, HANDSET.height - HANDSET.safe_bottom);
-        assert_eq!(key_box(5), cell(5));
     }
 
     #[test]
@@ -570,7 +554,7 @@ mod tests {
         assert!((x - layout::INSET).abs() < 0.01 && (x + tabular(&fonts, style, long).1 - RIGHT).abs() < 0.01);
         // at full size the line box rests on the foot of the display zone, on a whole pixel
         let (full, _, rest) = figure(&fonts, "945", 1.0);
-        assert_eq!((full.size, rest), (fp::t().display.size, whole(FOOT - fp::t().display.line)));
+        assert_eq!((full.size, rest), (fp::t().display.size, (FOOT - fp::t().display.line).round()));
         // scaled, the baseline has come down towards that foot by the same share
         let drop = |s: Style, t: f32| FOOT - (t + baseline(&fonts, s));
         assert!((drop(style, top) - scale * drop(full, rest)).abs() < 0.01);
@@ -595,14 +579,32 @@ mod tests {
         assert!((places[0].1 - (cell - fonts.width(style, "1")) / 2.0).abs() < 1e-3 && places[0].1 > 0.0);
     }
 
+    /// Round 17: the Calculator is never compact. Its keys stay a module each.
     #[test]
-    fn compact_keys_are_as_high_as_the_look_says_and_stand_in_the_middle_of_their_cells() {
+    fn compact_changes_nothing() {
+        let fonts = Typography::load();
+        let picture = |pairs: &[(&str, &str)]| {
+            let _look = dressed(pairs);
+            let mut canvas = Canvas::new(violet::W, violet::H);
+            let mut face = Face::new();
+            for k in ["1", "2", "6", "×", "7"] {
+                face.calc.press(k);
+            }
+            let all = canvas.bounds();
+            face.draw(&mut canvas, &fonts, all);
+            canvas.px.to_vec()
+        };
+        assert!(picture(&[]) == picture(&[("density", "compact")]));
+        // and a key fills its cell: the first one is a module of the tight deck
         let _look = dressed(&[("density", "compact")]);
-        let (x, y, w, h) = key_box(0);
-        assert_eq!((w, h), (fp::look().key, fp::look().key));
-        assert_eq!((x + w / 2.0, y + h / 2.0), (cell(0).0 + CELL / 2.0, cell(0).1 + CELL / 2.0));
-        assert_eq!(key_box(16).2, cell(16).2);
-        wear(settings_from(&[]));
+        let mut canvas = Canvas::new(violet::W, violet::H);
+        let all = canvas.bounds();
+        Face::new().draw(&mut canvas, &fonts, all);
+        let (x, y, w, h) = cell(4);
+        let key = fp::b().key | 0xff00_0000;
+        for (px, py) in [(x + 1.0, y + h / 2.0), (x + w - 1.0, y + h / 2.0), (x + w / 2.0, y + 1.0), (x + w / 2.0, y + h - 1.0)] {
+            assert_eq!(canvas.get(fp::px(px), fp::px(py)) | 0xff00_0000, key);
+        }
     }
 
     #[test]

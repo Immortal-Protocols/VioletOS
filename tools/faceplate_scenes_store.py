@@ -8,6 +8,7 @@ STORE_SCENE_MS, which only the Mac build of the Store reads.
 """
 
 KEY_DOWN, KEY_ENTER = 4, 0x100 | 0x28
+LIFECYCLE, APPS_CHANGED = 7, 5
 NAMES = {"weather": "Weather", "browser": "Browser", "camera": "Camera", "messages": "Messages", "calendar": "Calendar"}
 # rows are 64 high and 4 apart from 170 down; the key is the square of 40 at the right end
 ROW = lambda i: 170 + 68 * i + 32
@@ -41,6 +42,14 @@ def fetch(session):
     session.tap(KEY_X, ROW(1))          # Browser's key
 
 
+def fetched(session):
+    """The application that was asked for arrives: on the handset the catalogue changes."""
+    fetch(session)
+    session.settle()
+    (session.dir / "apps/.home").write_text("browser\tBrowser\n")
+    session.send(LIFECYCLE, value=APPS_CHANGED)
+
+
 def suggested(session):
     """Home opens the Store on an application that could exist by leaving its name."""
     from pathlib import Path
@@ -58,9 +67,12 @@ def add(session):
 SCENES = {
     "store": store(),
     "store-installed": store(installed=["weather"]),
-    # the reference's picture was taken 750 ms into a fetch of 1400: its bar is 180 of 336 wide
-    # (its measurements, taken a moment later, say 184.45)
-    "store-fetching": store(then=fetch, held_ms=750),
+    # the reference's picture (0.17) was taken 746 ms into a fetch of 1400: its bar is 179 of 336
+    # wide (its measurements, taken a moment later, say 182.83)
+    "store-fetching": store(then=fetch, held_ms=746),
+    # the reference's picture was taken about 350 ms after the arrival and shows the whole check
+    # mark and no fill: the moment held here is 400 ms after it (the check stands until 950)
+    "store-fetched": store(then=fetched, held_ms=400),
     "store-search": store(then=search("ca")),
     # the reference's picture shows frame 10 of the build film (12 a second: 750 to 833 ms;
     # its measurements, taken a moment later, list frame 11)
