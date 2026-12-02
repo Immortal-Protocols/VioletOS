@@ -632,6 +632,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
       p = fg_append_kv(dst, p, cap, "gpu_blit_us  ", gh->gpu_blit_us);
       p = fg_append_kv(dst, p, cap, "gpu_cpu_fill_us ", gh->gpu_cpu_fill_us);
       p = fg_append_kv(dst, p, cap, "gpu_cpu_blit_us ", gh->gpu_cpu_blit_us);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_ok    ", gh->gpu_3d_ok);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_us    ", gh->gpu_3d_us);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_c  ", gh->gpu_3d_px_c);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_r  ", gh->gpu_3d_px_r);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_g  ", gh->gpu_3d_px_g);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_b  ", gh->gpu_3d_px_b);
       p = fg_append_kv(dst, p, cap, "gpu_err      ", gh->gpu_err);
       if (gh->gpu_err)
         p = fg_append_kv(dst, p, cap, "gpu_detail   ", gh->gpu_detail);

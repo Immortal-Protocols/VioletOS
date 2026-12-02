@@ -24,6 +24,12 @@ static void test_pkt7_headers(void) {
     assert(fg_pm4_pkt7(CP_BLIT, 1u)            == 0x702c0001u);
     assert(fg_pm4_pkt7(CP_INDIRECT_BUFFER, 3u) == 0x70bf8003u);
     assert(fg_pm4_pkt7(CP_SMMU_TABLE_UPD, 4u)  == 0x70d30004u);
+    assert(fg_pm4_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, 1u)  == 0x709d0001u);
+    assert(fg_pm4_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, 1u)   == 0x70230001u);
+    assert(fg_pm4_pkt7(CP_SET_VISIBILITY_OVERRIDE, 1u) == 0x70640001u);
+    assert(fg_pm4_pkt7(CP_LOAD_STATE6_GEOM, 3u)        == 0x70328003u);
+    assert(fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 3u)        == 0x70348003u);
+    assert(fg_pm4_pkt7(CP_DRAW_INDX_OFFSET, 3u)        == 0x70388003u);
 }
 
 static void test_pkt4_headers(void) {

@@ -9,6 +9,7 @@ enum {
     FG_GPU_CHIP_ID       = 0x06010001u, /* Adreno610v2 */
     FG_GPU_FENCE_MAGIC   = 0xcafe0610u,
     FG_GPU_FILL_COLOR    = 0xff7b4bc4u, /* Violet BGRA8888 (R=7b, G=4b, B=c4, A=ff) */
+    FG_GPU_3D_BG_COLOR   = 0xff14151au, /* Dark slate BGRA8888 (R=14, G=15, B=1a, A=ff) */
 
     /* Adreno 610 MMIO base (spans GPU 0x05900000..0x0593ffff + GMU wrapper 0x0596a000..0x0598ffff). */
     FG_GPU_MMIO_PA       = 0x05900000u,
@@ -105,20 +106,26 @@ enum {
     A6XX_GMU_ALWAYS_ON_COUNTER_H     = 0x1f889u,
 };
 
-/* PM4 Type-7 opcodes used in Stage 1 + Stage 2 bring-up. */
+/* PM4 Type-7 opcodes used in Stage 1 + Stage 2 + Stage 3 bring-up. */
 enum {
-    CP_WAIT_MEM_WRITES  = 0x12u,
-    CP_WAIT_FOR_IDLE    = 0x26u,
-    CP_BLIT             = 0x2cu,
-    CP_MEM_WRITE        = 0x3du,
-    CP_INDIRECT_BUFFER  = 0x3fu,
-    CP_EVENT_WRITE      = 0x46u,
-    CP_ME_INIT          = 0x48u,
-    CP_SMMU_TABLE_UPD   = 0x53u,
-    CP_WHERE_AM_I       = 0x62u,
-    CP_SET_MODE         = 0x63u,
-    CP_SET_MARKER       = 0x65u,
-    CP_SET_SECURE_MODE  = 0x66u,
+    CP_WAIT_MEM_WRITES         = 0x12u,
+    CP_SKIP_IB2_ENABLE_GLOBAL  = 0x1du,
+    CP_SKIP_IB2_ENABLE_LOCAL   = 0x23u,
+    CP_WAIT_FOR_IDLE           = 0x26u,
+    CP_BLIT                    = 0x2cu,
+    CP_LOAD_STATE6_GEOM        = 0x32u,
+    CP_LOAD_STATE6_FRAG        = 0x34u,
+    CP_DRAW_INDX_OFFSET        = 0x38u,
+    CP_MEM_WRITE               = 0x3du,
+    CP_INDIRECT_BUFFER         = 0x3fu,
+    CP_EVENT_WRITE             = 0x46u,
+    CP_ME_INIT                 = 0x48u,
+    CP_SMMU_TABLE_UPD          = 0x53u,
+    CP_WHERE_AM_I              = 0x62u,
+    CP_SET_MODE                = 0x63u,
+    CP_SET_VISIBILITY_OVERRIDE = 0x64u,
+    CP_SET_MARKER              = 0x65u,
+    CP_SET_SECURE_MODE         = 0x66u,
 };
 
 static inline uint32_t fg_gpu_reg_byte(uint32_t word_off) {
@@ -158,6 +165,12 @@ struct FgGpuHandoff {
     uint32_t gpu_blit_us;
     uint32_t gpu_cpu_fill_us;
     uint32_t gpu_cpu_blit_us;
+    uint32_t gpu_3d_ok;
+    uint32_t gpu_3d_us;
+    uint32_t gpu_3d_px_c;
+    uint32_t gpu_3d_px_r;
+    uint32_t gpu_3d_px_g;
+    uint32_t gpu_3d_px_b;
     uint32_t gpu_err;
     uint32_t gpu_detail;
 };

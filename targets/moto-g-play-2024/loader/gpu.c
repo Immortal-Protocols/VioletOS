@@ -33,6 +33,16 @@ enum {
     GPU_TS2_PA         = 0xf1028014u, /* Stage 2A CACHE_FLUSH_TS seqno 2 */
     GPU_CCU_TS3_PA     = 0xf1028018u, /* Stage 2B PC_CCU_FLUSH_COLOR_TS seqno 3 */
     GPU_TS3_PA         = 0xf102801cu, /* Stage 2B CACHE_FLUSH_TS seqno 3 */
+    GPU_CCU_TS4_PA     = 0xf1028020u, /* Stage 3A clear PC_CCU_FLUSH_COLOR_TS seqno 4 */
+    GPU_TS4_PA         = 0xf1028024u, /* Stage 3A clear CACHE_FLUSH_TS seqno 4 */
+    GPU_CCU_TS5_PA     = 0xf1028028u, /* Stage 3B 3D draw PC_CCU_FLUSH_COLOR_TS seqno 5 */
+    GPU_TS5_PA         = 0xf102802cu, /* Stage 3B 3D draw CACHE_FLUSH_TS seqno 5 */
+    GPU_CCU_TS6_PA     = 0xf1028030u, /* Stage 3D FB blit PC_CCU_FLUSH_COLOR_TS seqno 6 */
+    GPU_TS6_PA         = 0xf1028034u, /* Stage 3D FB blit CACHE_FLUSH_TS seqno 6 */
+    GPU_VS_PA          = 0xf1040000u, /* Stage 3 IR3 Vertex Shader (32 B, RO+X) */
+    GPU_FS_PA          = 0xf1040080u, /* Stage 3 IR3 Fragment Shader (64 B, RO+X) */
+    GPU_VB_PA          = 0xf1042000u, /* Stage 3 3-vertex RGB triangle VB (96 B) */
+    GPU_FB_PA          = 0x5c000000u, /* Live MDSS 720x1600 BGRA8888 scanout */
     GPU_SURF_A_PA      = 0xf1200000u, /* 6 MiB: 720x1600x4 BGRA8888 target A */
     GPU_SURF_B_PA      = 0xf1800000u, /* 6 MiB: 720x1600x4 BGRA8888 target B */
 
@@ -862,15 +872,382 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
 
     ho->gpu_cpu_fill_us = (uint32_t)(((c1 - c0) * 1000000ull) / hz);
     ho->gpu_cpu_blit_us = (uint32_t)(((c2 - c1) * 1000000ull) / hz);
+    logx("gpu: fill_us(g/c) ", ((uint64_t)ho->gpu_fill_us << 32) | ho->gpu_cpu_fill_us);
+    logx("gpu: blit_us(g/c) ", ((uint64_t)ho->gpu_blit_us << 32) | ho->gpu_cpu_blit_us);
+
+    /* 9. Stage 3 Proof (Phase B1): A610 3D Sysmem Smooth-Shaded RGB Triangle (IR3 VS+FS). */
+    static const uint32_t ir3_vs[8] = {
+        0x00000000u, 0x03000000u, /* end */
+        0u, 0u, 0u, 0u, 0u, 0u,   /* nop x3 */
+    };
+    static const uint32_t ir3_fs[16] = {
+        0x00002000u, 0x47308b04u, /* (rpt3)bary.f (ei)r1.x, (r)0, r0.x */
+        0x00000000u, 0x00000500u, /* (rpt5)nop */
+        0x00000000u, 0x03000000u, /* end */
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, /* nop x5 */
+    };
+    /* 3 verts x 32 B stride: vec4 pos @ +0, vec4 col @ +16 (top Red, BL Green, BR Blue). */
+    static const uint32_t tri_vb[24] = {
+        0x00000000u, 0xbf400000u, 0x00000000u, 0x3f800000u, /* ( 0.00, -0.75, 0, 1) */
+        0x3f800000u, 0x00000000u, 0x00000000u, 0x3f800000u, /* ( 1.00,  0.00, 0, 1) */
+        0xbf400000u, 0x3f400000u, 0x00000000u, 0x3f800000u, /* (-0.75,  0.75, 0, 1) */
+        0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, /* ( 0.00,  1.00, 0, 1) */
+        0x3f400000u, 0x3f400000u, 0x00000000u, 0x3f800000u, /* ( 0.75,  0.75, 0, 1) */
+        0x00000000u, 0x00000000u, 0x3f800000u, 0x3f800000u, /* ( 0.00,  0.00, 1, 1) */
+    };
+    mem_copy_bytes(GPU_VS_PA, (const uint8_t *)ir3_vs, sizeof(ir3_vs));
+    mem_copy_bytes(GPU_FS_PA, (const uint8_t *)ir3_fs, sizeof(ir3_fs));
+    mem_copy_bytes(GPU_VB_PA, (const uint8_t *)tri_vb, sizeof(tri_vb));
+
+    /* Stage 3A: Clear Surf A to dark slate 0xFF14151A via A2D solid fill. */
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_GRAS_A2D_BLT_CNTL, 7u));
+    rb_emit(&rb, 0x00f03080u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_W - 1u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_H - 1u);
+    rb_emit(&rb, 0x00000000u);
+    rb_emit(&rb, ((GPU_H - 1u) << 16) | (GPU_W - 1u));
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_BLT_CNTL, 2u));
+    rb_emit(&rb, 0x00f03080u);
+    rb_emit(&rb, 0x00000000u);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_SP_A2D_OUTPUT_INFO, 1u));
+    rb_emit(&rb, 0x0000f180u);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_CLEAR_COLOR_DW0, 4u));
+    rb_emit(&rb, 0x14u); /* R */
+    rb_emit(&rb, 0x15u); /* G */
+    rb_emit(&rb, 0x1au); /* B */
+    rb_emit(&rb, 0xffu); /* A -> WXYZ writes 0xFF14151A */
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_DEST_BUFFER_INFO, 4u));
+    rb_emit(&rb, 0x00000430u);
+    rb_emit(&rb, GPU_SURF_A_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, (GPU_W * 4u) >> 6);
+    rb_emit(&rb, fg_pm4_pkt7(CP_BLIT, 1u));
+    rb_emit(&rb, 3u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x1du);
+    rb_emit(&rb, GPU_CCU_TS4_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 4u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x04u);
+    rb_emit(&rb, GPU_TS4_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 4u);
+    rb_kick(&rb);
+    if (!rb_wait_mem32(GPU_TS4_PA, 4u, 200000u) || !rb_wait_idle(&rb, 100000u)) {
+        err = 0x0801u;
+        detail = gpu_r32(A6XX_RBBM_STATUS);
+        log_smmu_fault_if_any(logx);
+        goto fail;
+    }
+
+    /* Stage 3B: Emit minimal A610 3D sysmem direct-render state + IR3 shaders + draw. */
+    rb_emit(&rb, fg_pm4_pkt7(CP_SET_MARKER, 1u));
+    rb_emit(&rb, 1u); /* RM6_DIRECT_RENDER, USES_GMEM=0 */
+    rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_CCU_CNTL, 1u));
+    rb_emit(&rb, 0x01000001u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, 1u));
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, 1u));
+    rb_emit(&rb, 1u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_SET_VISIBILITY_OVERRIDE, 1u));
+    rb_emit(&rb, 1u);
+
+    /* Preload VS & FS into SP instruction cache. */
+    rb_emit(&rb, fg_pm4_pkt7(CP_LOAD_STATE6_GEOM, 3u));
+    rb_emit(&rb, 0x00620000u);
+    rb_emit(&rb, GPU_VS_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 3u));
+    rb_emit(&rb, 0x00b20000u);
+    rb_emit(&rb, GPU_FS_PA);
+    rb_emit(&rb, 0u);
+
+    /* Vertex Shader state. */
+    rb_emit(&rb, fg_pm4_pkt4(0x0a800u, 1u)); /* SP_VS_CNTL_0 */
+    rb_emit(&rb, 0x00100100u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a802u, 2u)); /* SP_VS_OUTPUT_CNTL, SP_VS_OUTPUT[0] */
+    rb_emit(&rb, 0x00000002u);
+    rb_emit(&rb, 0x0f000f04u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a813u, 1u)); /* SP_VS_VPC_DEST[0] */
+    rb_emit(&rb, 0x00000400u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a81bu, 3u)); /* SP_VS_PROGRAM_COUNTER_OFFSET, SP_VS_BASE */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_VS_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a823u, 2u)); /* SP_VS_CONFIG, SP_VS_INSTR_SIZE */
+    rb_emit(&rb, 0x00000100u);
+    rb_emit(&rb, 0x00000001u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0b800u, 1u)); /* SP_VS_CONST_CONFIG */
+    rb_emit(&rb, 0x00000100u);
+
+    /* Fragment Shader state. */
+    rb_emit(&rb, fg_pm4_pkt4(0x0a980u, 1u)); /* SP_PS_CNTL_0 */
+    rb_emit(&rb, 0x81400100u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a982u, 3u)); /* SP_PS_PROGRAM_COUNTER_OFFSET, SP_PS_BASE */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_FS_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a98cu, 1u)); /* SP_PS_OUTPUT_CNTL */
+    rb_emit(&rb, 0xfcfcfc00u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a98eu, 1u)); /* SP_PS_OUTPUT[0] */
+    rb_emit(&rb, 0x00000004u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a996u, 1u)); /* SP_PS_MRT[0] */
+    rb_emit(&rb, 0x00000030u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a99eu, 1u)); /* SP_PS_INITIAL_TEX_LOAD_CNTL */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0ab04u, 2u)); /* SP_PS_CONFIG, SP_PS_INSTR_SIZE */
+    rb_emit(&rb, 0x00000100u);
+    rb_emit(&rb, 0x00000002u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0b980u, 1u)); /* SP_PS_WAVE_CNTL */
+    rb_emit(&rb, 0x00000002u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0b983u, 4u)); /* SP_REG_PROG_ID_0..3 */
+    rb_emit(&rb, 0xfcfcfcfcu);
+    rb_emit(&rb, 0xfcfcfc00u);
+    rb_emit(&rb, 0xfcfcfcfcu);
+    rb_emit(&rb, 0xfcfcfcfcu);
+    rb_emit(&rb, fg_pm4_pkt4(0x0bb10u, 1u)); /* SP_PS_CONST_CONFIG */
+    rb_emit(&rb, 0x00000100u);
+
+    /* VFD (Vertex Fetch & Decode). */
+    rb_emit(&rb, fg_pm4_pkt4(0x0a000u, 7u)); /* VFD_CNTL_0..6 */
+    rb_emit(&rb, 0x00000202u);
+    rb_emit(&rb, 0xfcfcfcfcu);
+    rb_emit(&rb, 0xfcfcfcfcu);
+    rb_emit(&rb, 0xfcfcfcfcu);
+    rb_emit(&rb, 0xfcfcfcfcu);
+    rb_emit(&rb, 0xfcfcfcfcu);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a00eu, 6u)); /* INDEX_OFFSET, INSTANCE_START, VERTEX_BUFFER[0] */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_VB_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, (uint32_t)sizeof(tri_vb));
+    rb_emit(&rb, 32u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a090u, 4u)); /* VFD_FETCH_INSTR[0..1] */
+    rb_emit(&rb, 0x88200000u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0x88200200u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x0a0d0u, 2u)); /* VFD_DEST_CNTL[0..1] */
+    rb_emit(&rb, 0x0000000fu);
+    rb_emit(&rb, 0x0000004fu);
+
+    /* VPC & PC. */
+    rb_emit(&rb, fg_pm4_pkt4(0x09101u, 1u)); /* VPC_VS_CLIP_CULL_CNTL */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x09104u, 1u)); /* VPC_VS_SIV_CNTL */
+    rb_emit(&rb, 0x0000ffffu);
+    rb_emit(&rb, fg_pm4_pkt4(0x09212u, 4u)); /* VPC_VARYING_LM_TRANSFER_CNTL[0..3] */
+    rb_emit(&rb, 0xfffffff0u);
+    rb_emit(&rb, 0xffffffffu);
+    rb_emit(&rb, 0xffffffffu);
+    rb_emit(&rb, 0xffffffffu);
+    rb_emit(&rb, fg_pm4_pkt4(0x09301u, 1u)); /* VPC_VS_CNTL */
+    rb_emit(&rb, 0x00ff0408u);
+    rb_emit(&rb, fg_pm4_pkt4(0x09304u, 3u)); /* VPC_PS_CNTL, SO_CNTL, SO_OVERRIDE */
+    rb_emit(&rb, 0xff01ff04u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x09806u, 1u)); /* PC_PS_CNTL */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x09b00u, 1u)); /* PC_CNTL */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x09b07u, 1u)); /* PC_STEREO_RENDERING_CNTL */
+    rb_emit(&rb, 0u);
+
+    /* GRAS (Viewport 720x1600, Scissor, Rasterizer). */
+    rb_emit(&rb, fg_pm4_pkt4(0x08000u, 1u)); /* GRAS_CL_CNTL */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x08005u, 2u)); /* INTERP_CNTL, GUARDBAND_CLIP_ADJ */
+    rb_emit(&rb, 0x00000001u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x08010u, 6u)); /* GRAS_CL_VIEWPORT[0] */
+    rb_emit(&rb, 0x43b40000u); /* xscale = 360.0f */
+    rb_emit(&rb, 0x43b40000u); /* xoff   = 360.0f */
+    rb_emit(&rb, 0x44480000u); /* yscale = 800.0f */
+    rb_emit(&rb, 0x44480000u); /* yoff   = 800.0f */
+    rb_emit(&rb, 0x00000000u); /* zscale = 0.0f */
+    rb_emit(&rb, 0x3f800000u); /* zoff   = 1.0f */
+    rb_emit(&rb, fg_pm4_pkt4(0x08070u, 2u)); /* GRAS_CL_VIEWPORT_ZCLAMP[0] */
+    rb_emit(&rb, 0x00000000u);
+    rb_emit(&rb, 0x3f800000u);
+    rb_emit(&rb, fg_pm4_pkt4(0x08090u, 1u)); /* GRAS_SU_CNTL (no culling) */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x080a0u, 4u)); /* SC_CNTL, BIN_CNTL, RAS/DEST_MSAA_CNTL */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0x00c00000u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x080b0u, 2u)); /* GRAS_SC_SCREEN_SCISSOR[0] */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, ((GPU_H - 1u) << 16) | (GPU_W - 1u));
+    rb_emit(&rb, fg_pm4_pkt4(0x080d0u, 2u)); /* GRAS_SC_VIEWPORT_SCISSOR[0] */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, ((GPU_H - 1u) << 16) | (GPU_W - 1u));
+    rb_emit(&rb, fg_pm4_pkt4(0x080f0u, 2u)); /* GRAS_SC_WINDOW_SCISSOR */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, ((GPU_H - 1u) << 16) | (GPU_W - 1u));
+    rb_emit(&rb, fg_pm4_pkt4(0x08100u, 1u)); /* GRAS_LRZ_CNTL */
+    rb_emit(&rb, 0u);
+
+    /* RB + MRT0 (720x1600 BGRA8888 @ GPU_SURF_A_PA). */
+    rb_emit(&rb, fg_pm4_pkt4(0x08800u, 4u)); /* RB_CNTL, RENDER_CNTL, RAS/DEST_MSAA_CNTL */
+    rb_emit(&rb, 0x00c00000u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x08809u, 5u)); /* INTERP, PS_IN, PS_OUT, MRT_CNTL, OUT_MASK */
+    rb_emit(&rb, 0x00000401u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0x00000001u);
+    rb_emit(&rb, 0x0000000fu);
+    rb_emit(&rb, fg_pm4_pkt4(0x08865u, 1u)); /* RB_BLEND_CNTL */
+    rb_emit(&rb, 0xffff0000u);
+    rb_emit(&rb, fg_pm4_pkt4(0x08870u, 2u)); /* DEPTH_PLANE_CNTL, DEPTH_CNTL */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x08890u, 1u)); /* RB_WINDOW_OFFSET */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x08898u, 1u)); /* RB_LRZ_CNTL */
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt4(0x08820u, 8u)); /* RB_MRT[0] */
+    rb_emit(&rb, 0x00000780u); /* CONTROL: COMPONENT_ENABLE=0xf << 7 */
+    rb_emit(&rb, 0u);          /* BLEND_CONTROL */
+    rb_emit(&rb, 0x00002030u); /* BUF_INFO: FMT6_8_8_8_8_UNORM=0x30 | WXYZ=1<<13 */
+    rb_emit(&rb, (GPU_W * 4u) >> 6);          /* PITCH = 0x2d */
+    rb_emit(&rb, (GPU_PIXELS * 4u) >> 6);     /* ARRAY_PITCH = 0x11940 */
+    rb_emit(&rb, GPU_SURF_A_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);          /* BASE_GMEM */
+
+    /* Draw 3-vertex triangle + CCU color flush + cache flush. */
+    rb_emit(&rb, fg_pm4_pkt7(CP_DRAW_INDX_OFFSET, 3u));
+    rb_emit(&rb, 0x00000084u); /* DI_PT_TRILIST=4 | DI_SRC_SEL_AUTO_INDEX=2<<6 */
+    rb_emit(&rb, 1u);          /* instances */
+    rb_emit(&rb, 3u);          /* vertices */
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x1du);       /* PC_CCU_FLUSH_COLOR_TS */
+    rb_emit(&rb, GPU_CCU_TS5_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 5u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x04u);       /* CACHE_FLUSH_TS */
+    rb_emit(&rb, GPU_TS5_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 5u);
+
+    uint64_t d0 = gpu_ticks();
+    rb_kick(&rb);
+    if (!rb_wait_mem32(GPU_TS5_PA, 5u, 200000u) || !rb_wait_idle(&rb, 100000u)) {
+        err = 0x0802u;
+        detail = gpu_r32(A6XX_RBBM_STATUS);
+        log_smmu_fault_if_any(logx);
+        goto fail;
+    }
+    uint64_t d1 = gpu_ticks();
+    ho->gpu_3d_us = (uint32_t)(((d1 - d0) * 1000000ull) / hz);
+    ho->gpu_rptr_wptr = (gpu_r32(A6XX_CP_RB_RPTR) << 16) | (rb.wptr & 0xffffu);
+
+    /* Stage 3C: Verify rendered BGRA8888 (0xAARRGGBB) pixels in Surf A. */
+    volatile uint32_t *s3 = (volatile uint32_t *)(uintptr_t)GPU_SURF_A_PA;
+    uint32_t px_bg  = s3[10u * GPU_W + 10u];
+    uint32_t px_c   = s3[1000u * GPU_W + 360u]; /* exact centroid (360, 1000): w=(1/3,1/3,1/3) */
+    uint32_t px_800 = s3[800u * GPU_W + 360u];  /* midpoint (360, 800): w=(1/2,1/4,1/4) */
+    uint32_t px_r   = s3[260u * GPU_W + 360u];  /* near top vertex (360, 200): Red */
+    uint32_t px_g   = s3[1340u * GPU_W + 120u]; /* near BL vertex (90, 1400): Green */
+    uint32_t px_b   = s3[1340u * GPU_W + 600u]; /* near BR vertex (630, 1400): Blue */
+
+    ho->gpu_3d_px_c = px_c;
+    ho->gpu_3d_px_r = px_r;
+    ho->gpu_3d_px_g = px_g;
+    ho->gpu_3d_px_b = px_b;
+    logx("gpu: 3d_us/bg     ", ((uint64_t)ho->gpu_3d_us << 32) | px_bg);
+    logx("gpu: 3d_c/m800    ", ((uint64_t)px_c << 32) | px_800);
+    logx("gpu: 3d_r/g       ", ((uint64_t)px_r << 32) | px_g);
+    logx("gpu: 3d_b         ", px_b);
+
+    /* Stage 3D: Blit rendered 3D RGB triangle directly onto live MDSS FB 0x5c000000! */
+    rb_emit(&rb, fg_pm4_pkt7(CP_SET_MARKER, 1u));
+    rb_emit(&rb, 12u); /* RM6_BLIT2DSCALE */
+    rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_GRAS_A2D_BLT_CNTL, 7u));
+    rb_emit(&rb, 0x00f03000u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_W - 1u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, GPU_H - 1u);
+    rb_emit(&rb, 0x00000000u);
+    rb_emit(&rb, ((GPU_H - 1u) << 16) | (GPU_W - 1u));
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_BLT_CNTL, 2u));
+    rb_emit(&rb, 0x00f03000u);
+    rb_emit(&rb, 0x00000000u);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_SP_A2D_OUTPUT_INFO, 1u));
+    rb_emit(&rb, 0x0000f180u);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_DEST_BUFFER_INFO, 4u));
+    rb_emit(&rb, 0x00000430u);
+    rb_emit(&rb, GPU_FB_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, (GPU_W * 4u) >> 6);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_TPL1_A2D_SRC_TEXTURE_INFO, 5u));
+    rb_emit(&rb, 0x00500430u);
+    rb_emit(&rb, (GPU_H << 15) | GPU_W);
+    rb_emit(&rb, GPU_SURF_A_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, ((GPU_W * 4u) >> 6) << 9);
+    rb_emit(&rb, fg_pm4_pkt4(A6XX_TPL1_A2D_SRC_FLAG_BASE, 3u));
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_BLIT, 1u));
+    rb_emit(&rb, 3u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x1du);
+    rb_emit(&rb, GPU_CCU_TS6_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 6u);
+    rb_emit(&rb, fg_pm4_pkt7(CP_WAIT_FOR_IDLE, 0u));
+    rb_emit(&rb, fg_pm4_pkt7(CP_EVENT_WRITE, 4u));
+    rb_emit(&rb, 0x04u);
+    rb_emit(&rb, GPU_TS6_PA);
+    rb_emit(&rb, 0u);
+    rb_emit(&rb, 6u);
+    rb_kick(&rb);
+    (void)rb_wait_mem32(GPU_TS6_PA, 6u, 200000u);
+    (void)rb_wait_idle(&rb, 100000u);
+    ho->gpu_rptr_wptr = (gpu_r32(A6XX_CP_RB_RPTR) << 16) | (rb.wptr & 0xffffu);
+
+    uint32_t c_r = (px_c >> 16) & 0xffu, c_g = (px_c >> 8) & 0xffu, c_b = px_c & 0xffu, c_a = px_c >> 24;
+    uint32_t r_r = (px_r >> 16) & 0xffu, r_g = (px_r >> 8) & 0xffu, r_b = px_r & 0xffu;
+    uint32_t g_r = (px_g >> 16) & 0xffu, g_g = (px_g >> 8) & 0xffu, g_b = px_g & 0xffu;
+    uint32_t b_r = (px_b >> 16) & 0xffu, b_g = (px_b >> 8) & 0xffu, b_b = px_b & 0xffu;
+
+    int tri_ok = (px_bg == FG_GPU_3D_BG_COLOR)
+              && (c_a == 0xffu && c_r >= 0x35u && c_r <= 0x75u && c_g >= 0x35u && c_g <= 0x75u && c_b >= 0x35u && c_b <= 0x75u)
+              && (r_r > 180u && r_g < 60u && r_b < 60u)
+              && (g_g > 180u && g_r < 60u && g_b < 60u)
+              && (b_b > 180u && b_r < 60u && b_g < 60u);
+    if (!tri_ok) {
+        err = 0x0803u;
+        detail = px_c;
+        goto fail;
+    }
+
+    ho->gpu_3d_ok = 1u;
     ho->gpu_err = 0u;
     ho->gpu_detail = 0u;
     __asm__ volatile("dsb sy" ::: "memory");
     ho->magic = FG_GPU_HANDOFF_MAGIC;
     __asm__ volatile("dsb sy" ::: "memory");
 
-    logx("gpu: fill_us(g/c) ", ((uint64_t)ho->gpu_fill_us << 32) | ho->gpu_cpu_fill_us);
-    logx("gpu: blit_us(g/c) ", ((uint64_t)ho->gpu_blit_us << 32) | ho->gpu_cpu_blit_us);
-    logx("gpu: stage1_2_ok  ", 1);
+    logx("gpu: stage1_3_ok  ", 1);
     return;
 
 fail:
