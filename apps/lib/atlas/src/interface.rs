@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use violet::{device, keyboard, Fonts, Screen};
 
 /// One frame while something moves.
-const FRAME: Duration = Duration::from_millis(12);
 
 enum View {
     Maps(Box<Maps>),
@@ -60,7 +59,7 @@ pub fn run(compass: bool) {
                 Err(_) => break,
             }
         } else {
-            match input.recv_timeout(if moving { FRAME.saturating_sub(now.elapsed()) } else { wait }) {
+            match input.recv_timeout(if moving { violet::frame::due() } else { wait }) {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(_) => break,

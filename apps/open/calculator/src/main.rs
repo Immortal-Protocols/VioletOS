@@ -32,7 +32,6 @@ const RIGHT: f32 = HANDSET.width - layout::INSET;
 const ROOM: f32 = HANDSET.width - 2.0 * layout::INSET;
 /// A sideways swipe across the display this long removes the last digit.
 const SWIPE: f32 = space::S24;
-const FRAME: Duration = Duration::from_millis(16);
 
 /// The cell of key `i` in the deck: x, y, width, height. The zero spans two columns.
 fn cell(i: usize) -> (f32, f32, f32, f32) {
@@ -387,7 +386,7 @@ fn main() {
     println!("calculator: ready");
     loop {
         let e = if face.scale.moving() {
-            match input.recv_timeout(FRAME) {
+            match input.recv_timeout(violet::frame::due()) {
                 Ok(e) => Some(e),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,

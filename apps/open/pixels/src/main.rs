@@ -746,7 +746,7 @@ fn main() {
         }
         let moving = app.moving();
         let next = if active && moving {
-            match events.recv_timeout(Duration::from_millis(8)) {
+            match events.recv_timeout(violet::frame::due()) {
                 Ok(e) => Some(e),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                 Err(_) => return,

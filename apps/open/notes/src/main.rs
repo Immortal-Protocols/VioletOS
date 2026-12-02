@@ -109,7 +109,6 @@ fn when(time: i64) -> String {
 const BASE: &str = "/data/notes.faceplate";
 const NOTE_MAX: usize = 65536;
 const SEARCH_MAX: usize = 96;
-const FRAME: Duration = Duration::from_millis(16);
 /// A notice stays this long (`duration: 4000` of os.notify in the reference).
 const NOTICE: Duration = Duration::from_millis(4000);
 /// A bar shows at most this many lines of how its note goes on.
@@ -834,7 +833,7 @@ impl Notes {
             || self.pane.as_ref().is_some_and(|p| !p.held)
             || self.notice.as_ref().is_some_and(|n| n.drop.moving());
         if moving {
-            return Some(FRAME);
+            return Some(violet::frame::due());
         }
         let now = Instant::now();
         let notice = self.notice.as_ref().filter(|n| !n.leaving).map(|n| (n.since + NOTICE).saturating_duration_since(now));

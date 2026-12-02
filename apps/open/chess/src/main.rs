@@ -652,7 +652,7 @@ fn main() {
         }
         // one frame at a time while something moves; else until the running clock shows its next second
         let wait = if moving {
-            Some(Duration::from_millis(8))
+            Some(violet::frame::due())
         } else {
             game.running().map(|used| Duration::from_nanos(1_000_000_000 - u64::from(used.subsec_nanos())) + Duration::from_millis(1))
         };

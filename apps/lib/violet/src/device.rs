@@ -89,6 +89,7 @@ impl Screen {
             bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
         }
         let _ = self.file.write_all(&bytes);
+        crate::frame::presented();
     }
 
     /// Wait until the panel starts its next frame (SCREEN_IOC_WAIT_VSYNC);

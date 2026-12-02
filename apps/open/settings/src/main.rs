@@ -409,7 +409,7 @@ fn main() {
         if app.section == Section::Menu {
             dirty |= app.menu.tick();
         }
-        let timeout = if dirty { Duration::from_millis(8) } else if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
+        let timeout = if dirty { violet::frame::due() } else if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
         let timeout = app.menu.wait().filter(|_| app.section == Section::Menu).map_or(timeout, |w| w.min(timeout));
         let mut next = match events.recv_timeout(timeout) {
             Ok(e) => Some(e),

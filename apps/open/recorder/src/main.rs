@@ -552,7 +552,7 @@ impl Recorder {
     fn rest(&self) -> Option<Duration> {
         let recording = self.capture.is_some() || self.stand_in.as_ref().is_some_and(|s| !self.paused && s.limit.is_none_or(|l| s.given < l));
         if self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() {
-            return Some(Duration::from_millis(8));
+            return Some(violet::frame::due());
         }
         let mut wait = if recording || self.player.is_some() { Some(Duration::from_millis(if self.player.is_some() { 33 } else { 50 })) } else { None };
         let mut sooner = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
@@ -1426,7 +1426,7 @@ fn main() {
             screen.show_all(&cv);
             dirty = false
         }
-        let wait = if arriving.is_some() { Some(Duration::from_millis(8)) } else { app.rest() };
+        let wait = if arriving.is_some() { Some(violet::frame::due()) } else { app.rest() };
         let event = match wait {
             Some(wait) => match input.recv_timeout(wait) {
                 Ok(e) => e,

@@ -1038,8 +1038,7 @@ fn main() {
             dirty = false;
         }
         // one frame at a time while something moves; else until the keyboard needs its time
-        let frame = Duration::from_millis(8);
-        let timeout = if active && moving { Some(frame) } else { app.wait().filter(|_| active) };
+        let timeout = if active && moving { Some(violet::frame::due()) } else { app.wait().filter(|_| active) };
         let mut next = match timeout {
             Some(wait) => match events.recv_timeout(wait) {
                 Ok(e) => Some(e),

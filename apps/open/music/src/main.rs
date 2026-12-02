@@ -486,7 +486,7 @@ fn main() {
             // behind another application: thirty times a second while it plays, for Home's tile
             Duration::from_millis(if is_playing { 33 } else { 500 })
         } else if face.native && (face.animating() || sliding.is_some()) {
-            Duration::from_millis(8)
+            violet::frame::due()
         } else if dragging || velocity.abs() > 0.4 || (face.native && (is_playing || held.is_some()) && view == View::NowPlaying) {
             Duration::from_millis(16)
         } else if is_playing && (view == View::NowPlaying || matches!(view, View::Playlist(_))) {
