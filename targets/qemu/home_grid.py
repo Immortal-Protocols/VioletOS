@@ -22,12 +22,12 @@ def titled(cpio):
 
 def apps(cpio):
     """Home's apps in its order (ui.rs `apps`): built-in order then installed;
-    hides `home` and `bitchat`, and prefers `locomo` over `music`."""
+    hides the system Agent and internal apps, and prefers `locomo` over `music`."""
     listed = []
     seen = set()
     for n in titled(cpio):
         n = n.strip()
-        if not n or n in ("home", "bitchat") or n in seen:
+        if not n or n in ("home", "bitchat", "agent") or n in seen:
             continue
         seen.add(n)
         listed.append(n)
@@ -126,6 +126,14 @@ def settings_open(label):
     tap(360, y)
 def open_icon(name):
     global _home_scroll
+    if name == "agent":
+        import time as _t
+        open_icon("settings")
+        _t.sleep(1.5)
+        tap(360, 936)
+        _t.sleep(.6)
+        tap(360, 1200)
+        return
     if name not in HOME_ICONS:
         fail(f"{name} is not on Home")
     x, y = HOME_ICONS[name]

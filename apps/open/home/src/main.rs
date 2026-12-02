@@ -23,7 +23,8 @@ struct Drag {
     grab_offset: Option<(i32, i32)>,
     exchanged: Option<(Instant, usize, i32, i32)>,
     start_scroll: f32,
-    start_p: f32,
+    search_pull: Option<f32>,
+    search_pull_blocked: bool,
     samples: std::collections::VecDeque<(Instant, i32)>,
     moved: bool,
 }
@@ -32,14 +33,14 @@ impl Drag {
     fn sample(&mut self, y: i32) -> f32 {
         let now = Instant::now();
         let window = Duration::from_millis(violet::faceplate::tokens::gesture::VELOCITY_WINDOW as u64);
-        while self.samples.front().is_some_and(|(at, _)| now.duration_since(*at)>window) {
+        self.samples.push_back((now, y));
+        while self.samples.len() > 2 && self.samples.front().is_some_and(|(at, _)| now.duration_since(*at) > window) {
             self.samples.pop_front();
         }
-        let speed = self.samples.front().map_or(0., |&(at, old)| {
-            (y-old) as f32 / violet::faceplate::SCALE / now.duration_since(at).as_secs_f32().max(0.001)
-        });
-        self.samples.push_back((now,y));
-        speed
+        self.samples.front().map_or(0., |&(at, old)| {
+            let dt = now.duration_since(at).as_secs_f32();
+            if dt == 0. { 0. } else { (y - old) as f32 / violet::faceplate::SCALE / dt }
+        })
     }
 }
 
@@ -324,8 +325,8 @@ fn main() {
                     screen.show(&c, area);
                     continue;
                 }
-                let start_p = pull.as_ref().map_or(if home.searching { 1. } else { 0. }, |p| p.position);
-                drag = Some(Drag { began:Instant::now(), grab_offset:None, exchanged:None, tile:home.hit(&s.apps,e.x,e.y).filter(|&i|i<s.apps.len()), start_x: e.x, start_y: e.y, start_scroll: home.scroll, start_p,
+                drag = Some(Drag { began:Instant::now(), grab_offset:None, exchanged:None, tile:home.hit(&s.apps,e.x,e.y).filter(|&i|i<s.apps.len()), start_x: e.x, start_y: e.y, start_scroll: home.scroll, search_pull: None,
+                    search_pull_blocked: home.searching || home.scroll > 0.,
                     samples: [(Instant::now(),e.y)].into_iter().collect(), moved: false });
                 if home.editing {s.pressed=None;continue;}
                 s.pressed = home.hit(&s.apps, e.x, e.y);
@@ -377,8 +378,16 @@ fn main() {
                         continue;
                     }
                     d.sample(e.y);
-                    if d.start_scroll == 0. && (pull.is_some() || (!home.searching && dy>0. && dy.abs() >= dx.abs())
-                            || (home.searching && dy<0. && dy.abs() >= dx.abs())) {
+                    // os/shell.js uses vertical slop of ten logical pixels for pull-to-search.
+                    const SEARCH_SLOP: f32 = 10.;
+                    if d.search_pull.is_none() && !d.search_pull_blocked && dx.hypot(dy) >= SEARCH_SLOP {
+                        if dy >= 0. && dy.abs() >= dx.abs() {
+                            d.search_pull = Some(dy.min(SEARCH_SLOP));
+                        } else {
+                            d.search_pull_blocked = true;
+                        }
+                    }
+                    if let Some(slop) = d.search_pull {
                         s.pressed = None;
                         let p = pull.get_or_insert_with(|| {
                             if let Some(tile) = home.hit(&s.apps, d.start_x, d.start_y).and_then(|i| home.tile_rect(i)).filter(|_| !home.searching) {
@@ -386,7 +395,7 @@ fn main() {
                             }
                             pull::Pull::begin(&mut home, &s, &fonts, &c)
                         });
-                        p.follow(d.start_p,dy);
+                        p.follow(dy - slop);
                         p.draw(&mut c, &mut home, &s, &fonts);
                         screen.show(&c,pull::area());
                     } else if !home.searching && dy.abs() >= dx.abs() && dy != 0. {
@@ -426,7 +435,7 @@ fn main() {
                 }
                 if let Some(mut d) = drag.take() {
                     if let Some(p) = pull.as_mut().filter(|p| p.target.is_none()) {
-                        if d.moved {
+                        if d.search_pull.is_some() {
                             p.release(d.sample(e.y));
                             home.searching = p.target == Some(1.);
                             if !home.searching { home.query.clear(); }

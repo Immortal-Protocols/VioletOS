@@ -29,6 +29,7 @@ pub struct Pull {
     velocity: f32,
     pub target: Option<f32>,
     keyboard: f32,
+    keyboard_velocity: f32,
     last: Instant,
 }
 
@@ -60,17 +61,19 @@ impl Pull {
             velocity: 0.,
             target: None,
             keyboard: p,
+            keyboard_velocity: 0.,
             last: Instant::now(),
         }
     }
-    pub fn follow(&mut self, start: f32, distance: f32) {
+    pub fn follow(&mut self, distance: f32) {
         self.target = None;
-        self.position = (start + distance / REACH).clamp(0., 1.);
+        self.position = (distance / REACH).clamp(0., 1.);
     }
     pub fn release(&mut self, speed: f32) {
         let projected =
             speed * gesture::DECELERATION_FAST / (1000. * (1. - gesture::DECELERATION_FAST));
-        self.settle(self.position + projected / REACH > 0.42, speed / REACH)
+        let open = self.position + projected / REACH > 0.42;
+        self.settle(open, if open { 0. } else { speed / REACH })
     }
     pub fn settle(&mut self, open: bool, velocity: f32) {
         self.target = Some(if open { 1. } else { 0. });
@@ -82,19 +85,25 @@ impl Pull {
             return false;
         };
         let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32();
+        let dt = now.duration_since(self.last).as_secs_f32().min(0.064);
         self.last = now;
-        let w = spring::SHEET.stiffness.sqrt();
+        let w = std::f32::consts::TAU / spring::SHEET.response;
         let decay = (-w * dt).exp();
-        let delta = self.position - target;
-        let c = self.velocity + w * delta;
-        self.position = target + (delta + c * dt) * decay;
-        self.velocity = (self.velocity - w * c * dt) * decay;
-        // The keyboard is its own sheet. A finger pulling down has not yet focused the field.
-        self.keyboard = target + (self.keyboard - target) * (-w * dt).exp();
-        (self.position - target).abs() < 0.002
-            && self.velocity.abs() < 0.02
-            && (self.keyboard - target).abs() < 0.002
+        let step = |position: &mut f32, velocity: &mut f32| {
+            let delta = *position - target;
+            let c = *velocity + w * delta;
+            *position = target + (delta + c * dt) * decay;
+            *velocity = (*velocity - w * c * dt) * decay;
+            if (*position - target).abs() < 0.002 && velocity.abs() < 0.04 {
+                *position = target;
+                *velocity = 0.;
+            }
+        };
+        // The reference focuses the field only after accepting the pull.
+        // That focus starts a separate sheet spring for the keyboard.
+        step(&mut self.position, &mut self.velocity);
+        step(&mut self.keyboard, &mut self.keyboard_velocity);
+        self.position == target && self.keyboard == target
     }
     pub fn draw(&mut self, cv: &mut Canvas, home: &mut Home, state: &State, fonts: &Fonts) {
         let top = area().y0 as usize;

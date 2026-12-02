@@ -150,8 +150,11 @@ def check_gestures():
     touch(359, 1584)
     time.sleep(.13)
     touch(359, 1578)
-    latency = wait_for("six physical pixels must move the app", lambda: base != bytes(ram[SCANOUT + 740*ROW:SCANOUT + 800*ROW:40]), 5)
-    metrics["calculator_first_six_px_ms"] = round(latency, 2)
+    time.sleep(.16)
+    assert base == bytes(ram[SCANOUT + 740*ROW:SCANOUT + 800*ROW:40]), "within the reference slop the app stays still"
+    touch(359, 1570)
+    latency = wait_for("crossing the reference slop must move the app", lambda: base != bytes(ram[SCANOUT + 740*ROW:SCANOUT + 800*ROW:40]), 5)
+    metrics["calculator_slop_crossing_ms"] = round(latency, 2)
     capture("swipe-first-move")
     touch(359, 1530)
     time.sleep(.24)
@@ -185,7 +188,7 @@ def check_gestures():
     capture("home-search-typed")
     tap(360, 560)
     time.sleep(2.0)
-    print(f"Six-pixel swipe response {latency:.1f} ms (QEMU host wall time). Short drag, return Home and pull-to-search passed.", file=sys.stderr, flush=True)
+    print(f"Swipe response after crossing the reference slop {latency:.1f} ms (QEMU host wall time). Short drag, return Home and pull-to-search passed.", file=sys.stderr, flush=True)
 
 
 def check_apps():

@@ -86,7 +86,12 @@ def viewer(ram):
 
         wait_for("Home", lambda: "home: ready" in guest_log())
         time.sleep(2)
-        tap(*icons["agent"])
+        tap(*icons["settings"])
+        wait_for("Settings", lambda: "settings: ready" in guest_log())
+        time.sleep(1)
+        tap(360, 936)
+        time.sleep(.6)
+        tap(360, 1200)
         code = wait_for("pairing invitation", lambda: re.search(r"agent: pairing code (\S+)", guest_log()))[1]
         env = dict(os.environ, VIOLET_REPO=str(base), VIOLET_AGENT_PROFILE=config["profile"])
         mac = subprocess.Popen([config["mac"], "-ApplePersistenceIgnoreState", "YES", "--no-speech", "--pair", code],

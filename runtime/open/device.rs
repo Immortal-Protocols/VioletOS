@@ -139,14 +139,14 @@ impl Surface {
 
 fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_motion::Motion, band: u32) {
     use super::app_motion::{H, W};
-    let p = motion.p.clamp(0.0, 1.04);
+    let p = motion.p;
     let tile = motion.tile;
     let rect = tile.at(p);
     let start = rect.x.clamp(0, W);
     let end = (rect.x + rect.w).clamp(start, W);
     let u = ((p - 0.2) / 0.5).clamp(0.0, 1.0);
     let cover = ((1.0 - u*u*(3.0-2.0*u))*256.0) as u32;
-    let rounded = (16.0*(1.0-p.clamp(0.0,1.0))) as i32;
+    let rounded = if p < 0.999 { 16 } else { 0 };
     let mut app_x = [0usize; WIDTH];
     let mut cover_x = [0usize; WIDTH];
     for x in start..end {
@@ -181,7 +181,7 @@ fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_
         copy_home(y as usize,0,left);
         copy_home(y as usize,right,WIDTH);
         let sy=((y-rect.y)*W/rect.w).clamp(0,H-1) as usize;
-        let cy=(tile.y+(y-rect.y)*tile.h/rect.h).clamp(0,H-1) as usize;
+        let cy = tile.face_row(rect, y).clamp(0, H - 1) as usize;
         let app_row=app.shown as usize*BUFFER_BYTES+sy*STRIDE;
         let cover_row=home.shown as usize*BUFFER_BYTES+cy*STRIDE;
         let row=(dst+y as usize*STRIDE) as *mut u32;
@@ -626,7 +626,7 @@ impl Runtime {
     }
 
     // Own the contact until release, including when the user catches an opening or returning app.
-    fn home_contact(&mut self, i: usize, y: i32, down: bool, now: u64) -> bool {
+    fn home_contact(&mut self, i: usize, x: i32, y: i32, down: bool, now: u64) -> bool {
         use super::app_motion::{Motion, Tile, EDGE, H};
         if self.home == Some(i) || !self.focused || super::trusted_ui::covers() { return false; }
         let Some(app) = self.apps[i].as_ref() else { return false };
@@ -634,16 +634,14 @@ impl Runtime {
         if down && !self.shell.held && y >= H - EDGE {
             if !self.shell.motion.is_some_and(|m| m.owner == owner) {
                 let tile = self.shell.origin.filter(|&(pid, _)| pid == owner).map_or(Tile::fallback(), |(_,t)| t);
-                let mut m = Motion::opening(owner, tile, now);
-                m.p = 1.0;
-                self.shell.motion = Some(m);
+                self.shell.motion = Some(Motion::opened(owner, tile, now));
             }
-            self.shell.motion.as_mut().unwrap().grab(y,now);
-        } else if let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == owner && m.dragging()) {
-            if down { m.moved(y,now); } else { m.release(self.shell.last_xy.1,now); }
+            self.shell.motion.as_mut().unwrap().grab(x, y, now);
+        } else if let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == owner && m.has_contact()) {
+            if down { m.moved(x, y, now); } else { m.release(now); }
         } else { return false; }
         self.shell.held = down;
-        self.shell.last_xy.1 = y;
+        self.shell.last_xy = (x, y);
         true
     }
 
@@ -668,7 +666,7 @@ impl Runtime {
             return;
         }
         let done = motion.advance(now);
-        if let (Some(app), Some(home)) = (app, home) {
+        if let (Some(app), Some(home), true) = (app, home, motion.dirty) {
             let band = super::sysui::BAND_H;
             let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {return};
             render_motion(dst, app, home, &motion, band);
@@ -713,7 +711,7 @@ impl Runtime {
             self.shell.held = down;
             return;
         };
-        if self.home_contact(i, y, down, sys::now_ns()) { return; }
+        if self.home_contact(i, x, y, down, sys::now_ns()) { return; }
         // Holding the top edge for a second returns to the app list.
         let now = sys::now_ns();
         if down && !self.shell.held {

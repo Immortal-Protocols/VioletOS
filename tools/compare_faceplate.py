@@ -50,9 +50,12 @@ def timings(folder):
         rows.append(f'<tr><th>{escape(name.title())}</th><td>{before_text}</td>'
                     f'<td>{value["mean_compositor_ms"]:.2f} ms</td><td>{value["compositions"]}</td>'
                     f'<td>{value["compositions_over_8_ms"]}</td></tr>')
-    latency = latest.get("calculator_first_six_px_ms")
-    gesture = (f"<p>A six-pixel upward drag first changed the captured app in {latency:.1f} ms of host wall time. "
-               "The short drag returned to Calculator and the full swipe settled on Home.</p>") if latency else ""
+    latency = latest.get("calculator_slop_crossing_ms")
+    gesture = ""
+    if latency is not None:
+        gesture = (f"<p>After crossing the reference’s four logical-pixel gesture threshold, "
+                   f"the swipe changed the captured app in {latency:.1f} ms of host wall time. "
+                   "The short drag returned to Calculator and the full swipe settled on Home.</p>")
     return ('<section><h2>Emulator gestures</h2>' + gesture +
             '<p>The table measures compositor work over the same bottom-edge input sequence on AArch64 QEMU. '
             'The stock build has its original navigation. The stock Agent opens on its pairing screen. '

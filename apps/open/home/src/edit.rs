@@ -37,6 +37,8 @@ impl Layout {
     pub fn visible(&self, installed: &[App], visit: usize) -> Vec<App> {
         let mut apps: Vec<_> = installed
             .iter()
+            // Faceplate opens the system Agent from the power key or Settings.
+            .filter(|a| a.name != "agent")
             .filter(|a| !self.hidden.contains(&a.name) || protected(&a.name))
             .cloned()
             .collect();
