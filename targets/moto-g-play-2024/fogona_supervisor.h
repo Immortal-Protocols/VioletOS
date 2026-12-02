@@ -419,6 +419,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
         p = fg_append_kv(dst, p, cap, dkeys[i], fg_accel_sample[15 + i]);
   }
   p = fg_append_kv(dst, p, cap, "reboot_error ", fg_reset_error);
+  p = fg_append_kv(dst, p, cap, "num_nodes    ", boot ? boot->numNodes : 0);
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
@@ -635,7 +636,9 @@ static void fg_handle_setup(void) {
       unsigned request = ((unsigned)wIdx << 16) | wVal;
       if (request == 0x04000000 || request == 0x04000001 || request == 0x06000002 || request == 0x06000000 || request == 0x07000000) {
         fg_wlan_status->audio_request = request;
-        __atomic_add_fetch(&fg_wlan_status->audio_serial, 1, __ATOMIC_RELEASE);
+        __asm__ volatile("dsb sy" ::: "memory");
+        fg_wlan_status->audio_serial = fg_wlan_status->audio_serial + 1u;
+        __asm__ volatile("dsb sy" ::: "memory");
         fg_ep0_state = 2;
         return;
       }

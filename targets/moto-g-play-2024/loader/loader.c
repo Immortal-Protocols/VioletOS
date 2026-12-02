@@ -31,6 +31,9 @@ typedef unsigned char u8;
 #ifndef ROOT_ENTRY
 #define ROOT_ENTRY 0x00100000ul
 #endif
+#ifndef VIOLET_CORES
+#define VIOLET_CORES 1
+#endif
 
 #define SCRATCH_PA   0xc5000000ul
 #define SCRATCH_SIZE 0x00900000ul
@@ -78,6 +81,8 @@ void psci_reset(void);
 u64 current_el(void);
 void drop_to_el1(void (*entry)(u64), u64 arg);
 void enter_kernel(u64, u64, u64, u64, u64, u64, u64 entry);
+long psci_cpu_on(u64 mpidr, u64 entry_pa, u64 context_id);
+void secondary_entry(void);
 
 extern const u8 kernel_elf[], kernel_elf_end[];
 extern const u8 root_bin[], root_bin_end[];
@@ -178,6 +183,53 @@ static u64 hi_l0[512] __attribute__((aligned(4096)));
 static u64 hi_l1[512] __attribute__((aligned(4096)));
 static u64 hi_l2[512] __attribute__((aligned(4096)));
 
+/* Per-core SMP boot handoff (shared with loader/head.S secondary_entry).
+ * Each CPU slot is padded to one 64-byte cache line to avoid false sharing. */
+struct fg_smp_cpu {
+    volatile u64 ready;
+    volatile u64 el;
+    volatile u64 mpidr;
+    volatile u64 midr;
+    u64 pad[4];
+};
+struct fg_smp_handoff {
+    u64 mair;
+    u64 tcr;
+    u64 ttbr0;
+    u64 ttbr1;
+    u64 k_entry;
+    u64 ui_p;
+    u64 ui_end;
+    u64 pv_off;
+    u64 ui_entry;
+    u64 pad[7];
+    struct fg_smp_cpu cpus[8];
+};
+_Static_assert(sizeof(struct fg_smp_cpu) == 64, "fg_smp_cpu must be 64B");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, mair) == 0x00, "mair offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, tcr) == 0x08, "tcr offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, ttbr0) == 0x10, "ttbr0 offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, ttbr1) == 0x18, "ttbr1 offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, k_entry) == 0x20, "k_entry offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, ui_p) == 0x28, "ui_p offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, ui_end) == 0x30, "ui_end offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, pv_off) == 0x38, "pv_off offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, ui_entry) == 0x40, "ui_entry offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, cpus) == 0x80, "cpus offset");
+
+struct fg_smp_handoff fg_smp_boot __attribute__((aligned(64)));
+
+/* BIG-first logical->MPIDR map on SM6225 (Khaje):
+ *   logical 0   = 0x0   (LITTLE 0, ABL boot core: OS services + OpenRT)
+ *   logical 1   = 0x100 (BIG 0, Kryo Gold / A73: foreground app + family)
+ *   logical 2   = 0x101 (BIG 1: Storage + Camera + bg apps)
+ *   logical 3   = 0x102 (BIG 2: Radio + bg apps)
+ *   logical 4   = 0x103 (BIG 3: dedicated bg apps)
+ *   logical 5-7 = 0x1-3 (LITTLE 1-3: bg apps / idle) */
+static const u64 fg_mpidr[8] = {
+    0x0ul, 0x100ul, 0x101ul, 0x102ul, 0x103ul, 0x1ul, 0x2ul, 0x3ul,
+};
+
 #define PTE_TABLE    3ul
 #define PTE_BLOCK    1ul
 #define PTE_AF       (1ul << 10)
@@ -207,7 +259,7 @@ static void el1_main(u64 unused) {
     hi_l0[(vgb >> 39) & 511] = (u64)hi_l1 | PTE_TABLE;
     hi_l1[(vgb >> 30) & 511] = (u64)hi_l2 | PTE_TABLE;
     for (u64 i = 0; i < 512; i++)
-        hi_l2[i] = (pgb + (i << 21)) | PTE_ATTR(4) | PTE_AF | PTE_BLOCK;
+        hi_l2[i] = (pgb + (i << 21)) | PTE_ATTR(4) | PTE_SH_INNER | PTE_AF | PTE_BLOCK;
 
     u64 mmfr0;
     __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
@@ -217,6 +269,24 @@ static void el1_main(u64 unused) {
               (16ul << 16) | (1ul << 24) | (1ul << 26) | (3ul << 28) | (2ul << 30) |
               (ips << 32) | ((((mmfr0 >> 4) & 0xf) == 2) ? (1ul << 36) : 0);
 
+    fg_smp_boot.mair = MAIR_VALUE;
+    fg_smp_boot.tcr = tcr;
+    fg_smp_boot.ttbr0 = (u64)lo_l0;
+    fg_smp_boot.ttbr1 = (u64)hi_l0;
+    fg_smp_boot.k_entry = k_entry;
+    fg_smp_boot.ui_p = ui_p;
+    fg_smp_boot.ui_end = ui_end;
+    fg_smp_boot.pv_off = pv_off;
+    fg_smp_boot.ui_entry = ui_entry;
+    for (u64 i = 0; i < 8; i++) {
+        fg_smp_boot.cpus[i].ready = 0;
+        fg_smp_boot.cpus[i].el = 0;
+        fg_smp_boot.cpus[i].mpidr = 0;
+        fg_smp_boot.cpus[i].midr = 0;
+    }
+
+    /* Invalidate all kernel/loader regions to PoC BEFORE releasing secondary cores,
+     * so core 0 never invalidates a dirty cache line written by a secondary core. */
     inv_range(k_pbase, ui_end);
     inv_range(SCRATCH_PA, SCRATCH_PA + SCRATCH_SIZE);
     inv_range(NET_PA, NET_PA + NET_SIZE);
@@ -228,6 +298,48 @@ static void el1_main(u64 unused) {
     inv_range(0xc6940000ul, 0xc6980000ul);
 #endif
     inv_range((u64)lo_l0, (u64)hi_l2 + 4096);
+    inv_range((u64)&fg_smp_boot, (u64)&fg_smp_boot + sizeof(fg_smp_boot));
+    __asm__ volatile("dsb sy" ::: "memory");
+
+#if VIOLET_CORES > 1
+    {
+        u64 mpidr0 = 0, midr0 = 0;
+        __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr0));
+        __asm__ volatile("mrs %0, midr_el1" : "=r"(midr0));
+        logx("smp: target_cores ", (u64)VIOLET_CORES);
+        logx("smp: cpu0 mpidr   ", mpidr0);
+        logx("smp: cpu0 midr    ", midr0);
+        for (u64 i = 1; i < (u64)VIOLET_CORES; i++) {
+            long ret = psci_cpu_on(fg_mpidr[i], (u64)secondary_entry, i);
+            if (ret != 0) {
+                logx("smp: cpu_on idx   ", i);
+                logx("smp: cpu_on mpidr ", fg_mpidr[i]);
+                logx("smp: cpu_on err   ", (u64)ret);
+                die("psci_cpu_on failed");
+            }
+        }
+        u64 hz = read_cntfrq();
+        if (hz < 1000000ul) hz = 19200000ul;
+        u64 start = read_counter();
+        for (u64 i = 1; i < (u64)VIOLET_CORES; i++) {
+            while (!fg_smp_boot.cpus[i].ready) {
+                if (read_counter() - start > hz) {
+                    logx("smp: timeout idx  ", i);
+                    logx("smp: timeout mpidr", fg_mpidr[i]);
+                    logx("smp: timeout el   ", fg_smp_boot.cpus[i].el);
+                    logx("smp: timeout midr ", fg_smp_boot.cpus[i].midr);
+                    die("smp secondary timeout");
+                }
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            /* Pack (idx<<40 | el<<32 | midr) alongside mpidr so pstore stays compact. */
+            logx("smp: online idx   ", i);
+            logx("smp:   mpidr      ", fg_smp_boot.cpus[i].mpidr);
+            logx("smp:   midr       ", fg_smp_boot.cpus[i].midr);
+            logx("smp:   el         ", fg_smp_boot.cpus[i].el);
+        }
+    }
+#endif
 
     __asm__ volatile(
         "dsb sy\n"

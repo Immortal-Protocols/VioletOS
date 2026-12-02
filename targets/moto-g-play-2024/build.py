@@ -89,7 +89,7 @@ def find_rustc(target):
     sys.exit(f"No rustc with target {target}: run `rustup target add {target}`")
 
 
-def build_kernel(out, timeout_sec=0):
+def build_kernel(out, timeout_sec=0, cores=8):
     """Build seL4 17.0.0 AArch64 for fogona with linux-svc + ellis-timer + fogona-reset patches."""
     parent = module("violet_kernel_build", REPO / "kernel/sel4/build.py")
     ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
@@ -155,6 +155,11 @@ def build_kernel(out, timeout_sec=0):
         f"#pragma once\n#undef VIOLET_FOGONA_EL1_TIMEOUT_TICKS\n#define VIOLET_FOGONA_EL1_TIMEOUT_TICKS {el1_ticks}\n".encode(),
     )
     kernel = out / "kernel"
+    cache = kernel / "CMakeCache.txt"
+    if cache.is_file():
+        m = re.search(r"^KernelMaxNumNodes:[^=]*=(\d+)$", cache.read_text(), re.M)
+        if not m or int(m.group(1)) != cores:
+            shutil.rmtree(kernel)
     subprocess.run(
         [
             "cmake", "-GNinja", "-S", src, "-B", kernel,
@@ -170,7 +175,7 @@ def build_kernel(out, timeout_sec=0):
             "-DKernelArmExportVCNTUser=ON",
             "-DKernelArmExportPTMRUser=OFF",
             "-DKernelAllowSMCCalls=ON",
-            "-DKernelMaxNumNodes=1",
+            f"-DKernelMaxNumNodes={cores}",
             "-DKernelRootCNodeSizeBits=16",
             "-DKernelArmHypervisorSupport=OFF",
         ],
@@ -224,7 +229,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -245,7 +250,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if not bearssl.is_dir():
         sys.exit(f"{bearssl} is missing: run `make qemu-image` once to fetch BearSSL")
 
-    kernel = build_kernel(out, timeout_sec=timeout_sec)
+    kernel = build_kernel(out, timeout_sec=timeout_sec, cores=cores)
     qemu64 = module("qemu64_image_build", REPO / "targets/qemu64/build.py")
     packages = module("violet_package_build", REPO / "image/packages/build.py")
     stack = module("qemu64_stack_build", REPO / "targets/qemu64/stack.py")
@@ -264,7 +269,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     defines = [
         "-DNDEBUG",
         f"-DROOT_BYTES={ROOT_BYTES:#x}",
-        "-DVIOLET_CORES=1",
+        f"-DVIOLET_CORES={cores}",
         "-DVIOLET_QEMU",
         "-DVIOLET_FOGONA",
         f"-DVIOLET_FOGONA_TIMEOUT_SEC={timeout_sec}",
@@ -492,6 +497,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
         "-mstrict-align", "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
+        f"-DVIOLET_CORES={cores}",
         f"-DROOT_PA={ROOT_PA:#x}ul", f"-DROOT_BYTES={ROOT_BYTES:#x}ul", f"-DROOT_ENTRY={root_entry:#x}ul",
     ]
     if wlan_firmware is not None:
@@ -548,13 +554,15 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         raise ValueError("missing loader build stamp")
     image_bytes = image_bytes[:72] + hashlib.sha256(image_bytes).digest() + image_bytes[104:]
     pack_boot_v4(image_bytes, boot_img)
-    print(f"fogona: built {boot_img} ({len(boot_img.read_bytes()):,} bytes, timeout={timeout_sec}s)")
+    print(f"fogona: built {boot_img} ({len(boot_img.read_bytes()):,} bytes, cores={cores}, timeout={timeout_sec}s)")
     return boot_img
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=REPO / "build/sel4/fogona")
+    p.add_argument("--cores", type=int, default=int(os.environ.get("VIOLET_CORES", "8")),
+                   help="CPU core count for seL4 SMP (1..8, default: VIOLET_CORES or 8)")
     p.add_argument("--timeout-sec", type=int, default=0,
                    help="Auto-reboot timeout in seconds (0 = disable the timeout)")
     p.add_argument("--skip-initfs", action="store_true",
@@ -567,13 +575,15 @@ def main():
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
     p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
     args = p.parse_args()
+    if not 1 <= args.cores <= 8:
+        p.error("--cores must be between 1 and 8")
     if args.no_radio:
         if any(getattr(args, name) is not None for name in CACHED):
             p.error("--no-radio takes no firmware")
     elif args.wlan_firmware is not None or args.audio_firmware is None:
         # The daily image, or a Wi-Fi trial: always with the audio DSP.
         daily_inputs(args)
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores)
 
 
 if __name__ == "__main__":
