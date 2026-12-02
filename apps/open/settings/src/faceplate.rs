@@ -341,6 +341,9 @@ pub struct Menu {
     pressed: Option<(usize, usize)>,
     /// The finger that is down came down on the keyboard.
     on_keys: bool,
+    /// The page's list: it follows the finger, is thrown, gives past its ends and springs
+    /// back (fp::scroll, as every list on the phone).
+    list: fp::scroll::Scroller,
 }
 
 struct Down {
@@ -349,6 +352,8 @@ struct Down {
     scroll: f32,
     dragged: bool,
     slider: bool,
+    /// The list was moving: this touch caught it, and presses nothing.
+    caught: bool,
 }
 
 impl Menu {
@@ -364,7 +369,16 @@ impl Menu {
             moving: RefCell::new(HashMap::new()),
             pressed: None,
             on_keys: false,
+            list: fp::scroll::Scroller::new(1.0, 0.0),
         }
+    }
+
+    /// The window the page's list scrolls in, and how far it scrolls at most.
+    fn range(&self, st: &Status) -> (f32, f32) {
+        let (top, bottom) = self.window();
+        let list = self.parts(st);
+        let (_, height) = self.place(&list);
+        (bottom - top, (height - (bottom - top)).max(0.0))
     }
 
     pub fn reset(&mut self) {
@@ -382,14 +396,22 @@ impl Menu {
     }
 
     pub fn animating(&self) -> bool {
-        self.moving.borrow().values().any(Motion::moving)
+        self.moving.borrow().values().any(Motion::moving) || self.list.moving()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
     /// True when the screen needs drawing; `wait` says how long it may sleep at most.
     pub fn tick(&mut self) -> bool {
+        let thrown = self.list.moving();
+        if thrown {
+            self.list.step(Instant::now());
+            let at = self.list.offset();
+            if let Some(page) = self.stack.last_mut() {
+                page.1 = at;
+            }
+        }
         if !self.typing {
-            return false;
+            return thrown;
         }
         let (keys, redraw) = self.keys.tick();
         let typed = !keys.is_empty();
@@ -699,6 +721,7 @@ impl Menu {
     pub fn back(&mut self) -> bool {
         if self.stack.len() > 1 {
             self.stack.pop();
+            self.list.set(self.scroll());
             self.slide = Some(false);
             return true;
         }
@@ -719,7 +742,17 @@ impl Menu {
         let (top, bottom) = self.window();
         if kind == TOUCH_DOWN {
             let slider = y >= top && self.slider_under(st, y).is_some();
-            self.down = Some(Down { x, y, scroll: self.scroll(), dragged: false, slider });
+            let (view, most) = self.range(st);
+            self.list.resize(view, most);
+            if !self.list.moving() {
+                self.list.set(self.scroll());
+            }
+            let caught = !slider && y >= top && self.list.down(y, Instant::now());
+            self.down = Some(Down { x, y, scroll: self.scroll(), dragged: false, slider, caught });
+            if caught {
+                self.pressed = None;
+                return None;
+            }
             self.pressed = self.hit(st, x, y).filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::UsePreset(_))).map(|(n, i, _)| (n, i));
             return if slider { self.slide_to(st, x, y) } else { None };
         }
@@ -740,13 +773,13 @@ impl Menu {
             if down.dragged {
                 self.pressed = None;
             }
-            let (dragged, from, began) = (down.dragged, down.scroll + down.y - y, down.y);
+            let (dragged, began) = (down.dragged, down.y);
+            let _ = bottom;
             if dragged && began >= top {
-                let list = self.parts(st);
-                let (_, height) = self.place(&list);
-                let most = (height - (bottom - top)).max(0.0);
+                self.list.moved(y, Instant::now());
+                let at = self.list.offset();
                 if let Some(page) = self.stack.last_mut() {
-                    page.1 = from.clamp(0.0, most);
+                    page.1 = at;
                 }
             }
             return None;
@@ -756,7 +789,12 @@ impl Menu {
         }
         let down = self.down.take()?;
         self.pressed = None;
-        if down.dragged || (x - down.x).abs() > fp::tokens::gesture::SLOP {
+        if down.dragged && down.y >= top {
+            // let go: the list goes on, or springs back from past an end
+            self.list.up(Instant::now());
+            return None;
+        }
+        if down.caught || down.dragged || (x - down.x).abs() > fp::tokens::gesture::SLOP {
             return None;
         }
         if self.page() != Page::Root && parts::back_hit(x, y) {
@@ -778,6 +816,7 @@ impl Menu {
             Act::Open(page) => {
                 self.search.clear();
                 self.stack.push((page, 0.0));
+                self.list.set(0.0);
                 self.slide = Some(true);
                 None
             }

@@ -9,6 +9,7 @@ pub mod looks;
 pub mod motes;
 pub mod orb;
 pub mod parts;
+pub mod scroll;
 pub mod spring;
 pub mod themes;
 pub mod tokens;
