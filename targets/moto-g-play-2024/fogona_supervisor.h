@@ -503,8 +503,9 @@ static bool fg_tsens_read_mc(unsigned sensor, int *out_mc) {
   for (unsigned tries = 0; tries < 16u; tries++) {
     unsigned v = fg_rd32(FG_VA_TSENS_TM + 0xa0ul + 4ul * sensor);
     if (v & (1u << 21)) {
-      int raw = (int)(v & 0x3ffu);
-      if (raw & 0x200) raw -= 0x400;
+      /* LAST_TEMP is bits 11:0, signed, in tenths of a degree. */
+      int raw = (int)(v & 0xfffu);
+      if (raw & 0x800) raw -= 0x1000;
       *out_mc = raw * 100;
       return true;
     }
