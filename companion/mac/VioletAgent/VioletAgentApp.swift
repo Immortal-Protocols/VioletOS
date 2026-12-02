@@ -148,9 +148,6 @@ struct ContentView: View {
                         AdvancedAgentOptions().environmentObject(model)
                     }
                 }
-                if let dashboard = model.dashboard.flatMap(URL.init(string:)) {
-                    Link("Rose’s dashboard", destination: dashboard).font(.callout)
-                }
                 if model.phone != nil {
                     Button("Unpair", action: model.unpair)
                 }

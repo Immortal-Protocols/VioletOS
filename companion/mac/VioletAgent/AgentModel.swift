@@ -54,8 +54,6 @@ final class AgentModel: ObservableObject {
     @Published var codexState = "Starting the builder…"
     @Published private(set) var codexSignIn: CodexSignIn = .checking
     @Published var speechState = "Starting Rose…"
-    /// Rose's own dashboard (her life, journal, tasks and transcripts) on this Mac.
-    @Published var dashboard: String?
     /// Rose's tasks (builds among them), newest last, as her bus reports them.
     @Published var tasks: [Int: [String: Any]] = [:]
     @Published var workspaceState = "Preparing the app workspace…"
@@ -430,7 +428,6 @@ final class AgentModel: ObservableObject {
         roseReady = false
         voiceStarting = false
         refreshRoseInstructions()
-        dashboard = nil
         backendKind = kind
         saved.backend = kind.rawValue
         Store.save(saved)
@@ -464,7 +461,7 @@ final class AgentModel: ObservableObject {
             self.building?.cancelled = true
             self.builder.interrupt()
         }
-        target.onDashboard = { [weak self] url in self?.dashboard = url; self?.log("\(label)'s dashboard: \(url)") }
+        target.onDashboard = { [weak self] url in self?.log("\(label)'s dashboard: \(url)") }
         target.onFailed = { [weak self, weak target] why in
             guard let self, let target, self.agent === target else { return }
             let wasReady = self.roseReady
@@ -494,7 +491,6 @@ final class AgentModel: ObservableObject {
         guard speechEnabled, backendKind == .rose, voiceModelsDownloaded, !downloadingVoiceModels else { return }
         agent.terminate()
         modelStartupDetail = "Loading models on this Mac…"
-        dashboard = nil
         roseReady = false
         let rose = RoseAgent()
         agent = rose
