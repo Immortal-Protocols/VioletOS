@@ -282,7 +282,9 @@ static void skipping_device_memory(void) {
   // The open-app pool: an untyped of the window itself, after its own fillers.
   seL4_CPtr pool = device_untyped(0x50000000, 27);
   EXPECT(caps[pool].kind == UNTYPED && caps[pool].paddr == 0x50000000 && caps[pool].bits == 27 && caps[pool].device);
-  // Above 4 GiB, in an untyped of 2^32 bytes: the cursor and the size are whole words.
+  // Above 4 GiB, in an untyped of 2^32 bytes: both device_untyped and map_device_rights take full 64-bit PAs.
+  seL4_CPtr high_pool = device_untyped(0x100000000ull, 29);
+  EXPECT(caps[high_pool].kind == UNTYPED && caps[high_pool].paddr == 0x100000000ull && caps[high_pool].bits == 29 && caps[high_pool].device);
   mapping = &process;
   EXPECT(map_device_rights(0x180000000ull, 0x20000000, 21, seL4_AllRights) == (void *)0x20000000);
   EXPECT(window_is(0x180000000ull, 0x20000000, 21) && window_count == 1);

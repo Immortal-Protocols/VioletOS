@@ -10,12 +10,17 @@
  * All physical addresses are consumed in strictly ascending order within each seL4
  * device-untyped range:
  *   Low MMIO  [0x00000000, 0x0f200000): TLMM GPIO80, QUPv3 SPI0, DWC3, QSCRATCH, IMEM
- *   Mid       [0x0f400000, 0xc0000000): MDSS Display FB (0x5c000000), pstore log (0xaf000000)
- *   High DRAM [0xc4000000, 0x100000000): open apps' sockets (0xc4000000..0xc424cfff),
- *                                        virtual devices + catalogs (0xc5000000..0xc58fffff),
- *                                        /apps initfs (0xd0000000..0xd5ffffff),
- *                                        Open Runtime pools (0xd8000000 128M, 0xe0000000 256M),
- *                                        Camera frames (0xf0000000 4M).
+ *   Mid       [0x0f400000, 0xc0000000): MDSS Display FB (0x5c000000),
+ *                                       Open Runtime pool piece 1 (0x80000000 512M),
+ *                                       pstore log (0xaf000000)
+ *   High DRAM [0xc4000000, 0xf4000000): open apps' sockets (0xc4000000..0xc424cfff),
+ *                                       virtual devices + catalogs (0xc5000000..0xc58fffff),
+ *                                       WLAN/ADSP/FastRPC windows (0xc5c01000..0xc77fffff),
+ *                                       Open Runtime pool piece 2 (0xc8000000 128M),
+ *                                       /apps initfs + surfaces (0xd0000000..0xd6ffffff),
+ *                                       Open Runtime pool pieces 3 & 0 (0xd8000000 128M, 0xe0000000 256M),
+ *                                       Camera frames + DMA (0xf0000000..0xf0ffffff)
+ *   Bank C Hi [0x100000000, 0x140000000): Open Runtime pool pieces 4 & 5 (2 x 512M).
  */
 
 #ifndef VIOLET_FOGONA_TIMEOUT_SEC
@@ -36,8 +41,6 @@ enum {
   FG_PA_ROOT_KEY    = 0xc5013000u,
   FG_PA_OPEN_LOG    = 0xc5220000u,
   FG_PA_APPS        = 0xd0000000u,
-  FG_PA_POOL0       = 0xd8000000u,
-  FG_PA_POOL1       = 0xe0000000u,
   FG_PA_CAMERA      = 0xf0000000u,
 
   /* Supervisor-private VAs (clear of 0x00100000..0x0c100000). */
@@ -1258,6 +1261,23 @@ static void fogona_map_devices(void) {
   fg_wire_stage = 5;
 }
 
+/* 2.0 GiB Open Runtime app RAM pool in 6 power-of-two pieces matching
+ * runtime/open/pages.rs BOARD_POOL_BITS_FOGONA (PROCMGR_BITS=20):
+ * piece 0 holds all three heaps (<= 256 MiB); piece 5 holds the unpacked /apps
+ * image at the top. Each piece sits in its own seL4 device-untyped window in
+ * strictly ascending order relative to every other Fogona mapping. */
+static const struct {
+  seL4_Word pa;
+  unsigned bits;
+} fg_pool[] = {
+  {0x0e0000000ull, 28},
+  {0x080000000ull, 29},
+  {0x0c8000000ull, 27},
+  {0x0d8000000ull, 27},
+  {0x100000000ull, 29},
+  {0x120000000ull, 29},
+};
+
 static void fogona_open_memory(struct task *t) {
   /* Power publishes gauge + charger telemetry; bootstrap writes word 16 (USB host configured). */
   seL4_CPtr gauge = create(ram, seL4_ARM_SmallPageObject);
@@ -1297,9 +1317,9 @@ static void fogona_open_memory(struct task *t) {
   /* Two 8 MiB compositor surfaces follow the 96 MiB initfs window. */
   open_surface(FG_PA_APPS + 0x06000000u, 0);
   open_surface(FG_PA_APPS + 0x06800000u, 1);
-  /* 128 MiB + 256 MiB app RAM pool = 384 MiB (matches PROCMGR_BITS=18). */
-  give_pm(PM_SLOT_POOL,     device_untyped(FG_PA_POOL0, 27));
-  give_pm(PM_SLOT_POOL + 1, device_untyped(FG_PA_POOL1, 28));
+  /* 2.0 GiB app RAM pool in 6 pieces (matches BOARD_POOL_BITS_FOGONA, PROCMGR_BITS=20). */
+  for (unsigned i = 0; i < sizeof(fg_pool) / sizeof(fg_pool[0]); i++)
+    give_pm(PM_SLOT_POOL + i, device_untyped(fg_pool[i].pa, fg_pool[i].bits));
   fg_wire_stage = 7;
   fg_bar(5, 0xff38df82u);
 }

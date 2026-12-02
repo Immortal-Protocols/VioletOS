@@ -197,13 +197,16 @@ static seL4_CPtr display_note;
 // (runtime/open/pages.rs POOL_CNODE_BITS, which must agree): 2^18 for the
 // emulator's 384 MiB pool (a 4 MiB table, 8 MiB on AArch64, whose slots are
 // 32 bytes), 2^17 for the 32-bit handset's 256 MiB (2 MiB), 2^20 for the
-// 64-bit handset's 2 GiB (32 MiB, from the kernel's RAM at 0x80000000,
-// platform/sel4/board/moto_pool.h). OPEN_BITS, the Open Runtime's own: 2^14
-// (pages.rs RUNTIME_CNODE_BITS), no pool page in it.
-#ifdef VIOLET_QEMU
+// 64-bit Moto G Pure's 2 GiB (32 MiB, from the kernel's RAM at 0x80000000,
+// platform/sel4/board/moto_pool.h), and 2^20 for Fogona's 2 GiB (32 MiB, from
+// 0xc2000000, targets/moto-g-play-2024/board.dts). OPEN_BITS, the Open
+// Runtime's own: 2^14 (pages.rs RUNTIME_CNODE_BITS), no pool page in it.
+#if defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA)
 enum { PROCMGR_BITS = 18 };
 #elif !VM_AARCH64
 enum { PROCMGR_BITS = 17 };
+#elif defined(VIOLET_MOTO)
+enum { PROCMGR_BITS = 20 };
 #else
 enum { PROCMGR_BITS = 20 };
 #endif
@@ -226,11 +229,12 @@ enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 1
 // objects: 8 MiB holds the Open Runtime's twelve app slices (runtime/open/mod.rs
 // MAX_APPS) on both boards. The Open Runtime carves as many as it is given, so
 // a phone without a spare 8 MiB untyped gets 4 MiB and seven apps instead.
-// The 64-bit handset: 64 MiB, twelve 4 MiB slices (an app's page tables for
-// up to about 2 GiB, system/procmgr/process.rs APP_KERNEL_BITS) after the
-// process manager's own tables for the 2 GiB pool (about 4 MiB). 64-bit QEMU
-// the same, from the 64 MiB its kernel has at 0x70000000 (qemu64-memory.dts).
-#if VM_AARCH64 && !defined(VIOLET_FOGONA)
+// The 64-bit handsets (Moto G Pure and Fogona): 64 MiB, twelve 4 MiB slices
+// (an app's page tables for up to about 2 GiB, system/procmgr/process.rs
+// APP_KERNEL_BITS) after the process manager's own tables for the 2 GiB pool
+// (about 4 MiB). 64-bit QEMU the same, from the 64 MiB its kernel has at
+// 0x70000000 (qemu64-memory.dts).
+#if VM_AARCH64
 enum { OPEN_KERNEL_BITS = 26 };
 #else
 enum { OPEN_KERNEL_BITS = 23 };
@@ -1306,11 +1310,11 @@ static void share_with_open(seL4_CPtr frame, unsigned va) {
 // other processes share, so its app objects never crowd them out; with
 // `shared`, the shared untyped last.
 static seL4_CPtr spare_ram_in(unsigned type, unsigned bits, bool shared) {
-#if VM_AARCH64 && !defined(VIOLET_FOGONA)
-  // The 64-bit handset: the smallest spare untyped first, so the process
-  // manager's 32 MiB CSpace takes the 32 MiB one at 0x8c000000 and leaves
-  // the 64 MiB one whole for the apps' kernel memory (OPEN_KERNEL_BITS).
-  // 64-bit QEMU the same, for its 0x70000000 range (qemu64-memory.dts).
+#if VM_AARCH64
+  // AArch64 boards: the smallest spare untyped first, so the process manager's
+  // 32 MiB CSpace takes a 32 MiB untyped (e.g. 0x8c000000 on Moto64, 0xc2000000
+  // on Fogona) and leaves the 64 MiB one whole for the apps' kernel memory
+  // (OPEN_KERNEL_BITS). 64-bit QEMU the same, for its 0x70000000 range.
   for (unsigned size = bits; size <= seL4_MaxUntypedBits; size++)
     for (unsigned i = 0; i < boot->untyped.end - boot->untyped.start; i++) {
       seL4_CPtr u = boot->untyped.start + i;
