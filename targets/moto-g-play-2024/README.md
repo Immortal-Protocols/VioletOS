@@ -578,7 +578,8 @@ The supervisor's USB worker offers a high-speed bulk OUT endpoint (EP1, 512-byte
 packets) alongside endpoint 0:
 1. The host sends request `0x4b`. The worker arms one 64 KiB bulk transfer as
    sixteen chained TRBs, one per page of the install window.
-2. The host sends the block. A short final block ends the transfer.
+2. The host sends the block. A short final block ends the transfer; if it
+   fills its last 512-byte packet, the host adds an empty packet to end it.
 3. The host commits the block with `0x49` (file offset, length and name), and
    reads `0x48` until the Open Runtime's done serial matches.
 

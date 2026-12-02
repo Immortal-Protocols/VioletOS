@@ -132,6 +132,12 @@ int main(int argc, char **argv) {
                 if (w < 0) { rc = w; break; }
                 w = libusb_bulk_transfer(h, 0x01, block, (int)n, &xfer, 5000);
                 if (w || xfer != (int)n) { fprintf(stderr, "\nbulk transfer failed (%d, %d of %zu)\n", w, xfer, n); rc = w ? w : LIBUSB_ERROR_IO; break; }
+                /* The handset's transfer ends at 64 KiB or at a short packet: a
+                 * shorter block that fills its last packet needs an empty one. */
+                if (n < sizeof block && !(n % 512)) {
+                    w = libusb_bulk_transfer(h, 0x01, block, 0, &xfer, 5000);
+                    if (w) { fprintf(stderr, "\nbulk end packet failed (%d)\n", w); rc = w; break; }
+                }
             }
             for (size_t at = 0; !bulk && at < n && rc >= 0; at += 4096) {
                 uint16_t len = n - at < 4096 ? (uint16_t)(n - at) : 4096;
