@@ -40,7 +40,7 @@ def recorder(settings=None, then=None, env=None):
     return make
 
 
-FIRST_BAR = (180, 139)      # the bar "Recording 2": 106 to 172
+FIRST_BAR = (180, 203)      # the bar "Recording 2": 170 to 236, under the search field
 RECORD = (180, 747)         # the key across the deck
 
 

@@ -11,7 +11,7 @@ shows there; the sound stops. What the grille shows at that moment is its own li
 from faceplate_scenes import app
 
 HOLD = {"VIOLET_MUSIC_HOLD": "3750"}
-FIRST_TAPE = (180, 178)                    # the tile "Field tape": 106 to 250
+FIRST_TAPE = (180, 242)                    # the tile "Field tape": 170 to 314, under the search field
 TRACK = lambda n: (180, 154 + 68 * (n - 1) + 32)   # a track of the tape, counted from 1
 CLOSE = (28, 60)                           # the square key at the top left of the player
 

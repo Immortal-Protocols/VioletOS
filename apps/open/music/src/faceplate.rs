@@ -7,7 +7,11 @@ use crate::{
     player::BANDS,
     ui::View,
 };
-use std::{collections::BTreeMap, f32::consts::PI, time::Instant};
+use std::{
+    collections::BTreeMap,
+    f32::consts::PI,
+    time::{Duration, Instant},
+};
 use violet::{
     device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
     faceplate::{
@@ -17,6 +21,7 @@ use violet::{
         tokens::{gesture, layout, press, size, space, spring},
         Hold, Style,
     },
+    keyboard::{self, Key, Keyboard},
     Canvas,
 };
 
@@ -69,6 +74,9 @@ pub enum Action {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
+    /// The search field, and the quiet key in it that clears it.
+    Search,
+    Clear,
     Tile(usize),
     Row(usize),
     Back,
@@ -226,15 +234,25 @@ pub struct Music {
     swing: Motion,
     leaving: Option<isize>,
     began: Instant,
+    /// What is typed into "Search music", and whether the field has the caret.
+    search: String,
+    typing: bool,
+    keys: Keyboard,
+    /// The finger that is down came down on the keyboard.
+    on_keys: bool,
+    /// How far the keyboard is up, 0 to 1: the deck rides on it and its key gives way.
+    lift: Motion,
+    stale: bool,
 }
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: Motion::at(0.), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now() }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: Motion::at(0.), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, lift: Motion::at(0.), stale: false }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
     pub fn enter(&mut self) {
+        self.set_typing(false);
         self.scroll.set(0.);
         self.swing.set(0.);
         self.leaving = None;
@@ -244,6 +262,7 @@ impl Music {
 
     /// The player comes or goes: nothing is held, and the list under it stays where it was.
     pub fn rest(&mut self) {
+        self.set_typing(false);
         self.swing.set(0.);
         self.leaving = None;
         self.pressed = None;
@@ -252,7 +271,48 @@ impl Music {
 
     /// Is something on the screen moving by itself.
     pub fn animating(&self) -> bool {
-        self.scroll.moving() || self.swing.moving()
+        self.scroll.moving() || self.swing.moving() || self.lift.moving()
+    }
+
+    fn set_typing(&mut self, on: bool) {
+        if on && !self.typing {
+            self.keys = Keyboard::with_action("search");
+        }
+        self.typing = on;
+        self.on_keys &= on;
+        self.lift.aim(if on { 1. } else { 0. });
+    }
+
+    /// A key of the keyboard, the screen's or one that is plugged in.
+    fn type_key(&mut self, key: Key) {
+        if key == Key::Go {
+            self.set_typing(false)
+        } else {
+            self.keys.press(key, &mut self.search, 64);
+            self.scroll.set(0.);
+        }
+    }
+
+    /// An event that is no touch: with the caret in the field, a key of a keyboard. True if it was taken.
+    pub fn key_event(&mut self, e: &violet::Event) -> bool {
+        let key = keyboard::from_event(e).filter(|_| self.typing);
+        key.map(|key| self.type_key(key)).is_some()
+    }
+
+    /// Has the keyboard changed what the screen shows since this was last asked.
+    pub fn stale(&mut self) -> bool {
+        std::mem::take(&mut self.stale)
+    }
+
+    /// How long the keyboard can wait before it wants its time (delete repeats while held).
+    pub fn wait(&self) -> Option<Duration> {
+        self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    /// The mixtapes on the shelf: all of them, or those the search finds by their name or by a track on them.
+    fn shown<'a>(&self, tracks: &'a [Track]) -> Vec<(&'a str, Vec<&'a Track>)> {
+        let q = self.search.trim().to_lowercase();
+        tapes(tracks).into_iter().filter(|(name, list)| q.is_empty() || name.to_lowercase().contains(&q) || list.iter().any(|t| t.title.to_lowercase().contains(&q))).collect()
     }
 
     /// Let what moves by itself move on. A grille thrown off the screen asks for its track.
@@ -260,6 +320,14 @@ impl Music {
         let now = Instant::now();
         self.scroll.advance(now, &spring::SETTLE, 0.05);
         self.swing.advance(now, &spring::THROW, 0.5);
+        self.lift.advance(now, &spring::MOVE, 0.002);
+        if self.typing {
+            let (keys, redraw) = self.keys.tick();
+            self.stale |= redraw || !keys.is_empty();
+            for key in keys {
+                self.type_key(key);
+            }
+        }
         let mut asked = Vec::new();
         if let Some(d) = self.leaving {
             let far = W + space::S48;
@@ -282,25 +350,43 @@ impl Music {
 
     /// The top of the deck's key, the top of the mini player if there is one, and the window
     /// the list scrolls in, on the shelf (a key one module high) or on a tape (a key of 64).
-    fn list_frame(s: &Scene) -> (f32, Option<f32>, (f32, f32)) {
+    fn list_frame(&self, s: &Scene) -> (f32, Option<f32>, (f32, f32)) {
         let page = matches!(s.view, View::Playlist(_));
-        let key = kit::foot() - if page { Size::Lg.height() } else { Size::Key.height() };
+        let key = if page { kit::foot() - Size::Lg.height() } else { self.deck_row() };
         let mini = Self::has_mini(s).then(|| key - layout::SEAM - row_height());
-        let top = parts::title_top(page) + fp::t().readout_md.line + layout::STACK_MD;
+        let head = parts::title_top(page) + fp::t().readout_md.line + layout::STACK_MD;
+        // on the shelf the search field stands under the headline, pinned with it
+        let top = if page { head } else { head + size::CONTROL_MD + layout::STACK_MD };
         (key, mini, (top, mini.unwrap_or(key) - layout::SEAM))
+    }
+
+    /// The top of the row of the shelf's deck: it rides on the keyboard and stays as high as it is.
+    fn deck_row(&self) -> f32 {
+        kit::foot() - keyboard::HEIGHT * self.lift.value.clamp(0., 1.) - Size::Key.height()
+    }
+
+    /// The key across that row: its top and its height. While the keyboard is up the key is
+    /// a control high, in the middle of its row (HANDOFF round 17; `notes-typing.json`).
+    fn key_frame(&self) -> (f32, f32) {
+        let h = Size::Key.height() + (size::CONTROL_MD - Size::Key.height()) * self.lift.value.clamp(0., 1.);
+        (self.deck_row() + (Size::Key.height() - h) / 2., h)
+    }
+
+    fn search_top() -> f32 {
+        parts::title_top(false) + fp::t().readout_md.line + layout::STACK_MD
     }
 
     fn step(s: &Scene) -> f32 {
         layout::SEAM + if matches!(s.view, View::Playlist(_)) { row_height() } else { tile_height() }
     }
 
-    fn count(s: &Scene) -> usize {
-        if matches!(s.view, View::Playlist(_)) { s.filtered.len() } else { tapes(s.tracks).len() }
+    fn count(&self, s: &Scene) -> usize {
+        if matches!(s.view, View::Playlist(_)) { s.filtered.len() } else { self.shown(s.tracks).len() }
     }
 
-    fn most_scroll(s: &Scene) -> f32 {
-        let (_, _, (top, bottom)) = Self::list_frame(s);
-        let height = Self::count(s) as f32 * Self::step(s) - layout::SEAM + space::S24;
+    fn most_scroll(&self, s: &Scene) -> f32 {
+        let (_, _, (top, bottom)) = self.list_frame(s);
+        let height = self.count(s) as f32 * Self::step(s) - layout::SEAM + space::S24;
         (height - (bottom - top)).max(0.)
     }
 
@@ -321,12 +407,16 @@ impl Music {
         if page && parts::back_hit(x, y) {
             return Some(Hit::Back);
         }
-        let (key, mini, (top, bottom)) = Self::list_frame(s);
+        let (key, mini, (top, bottom)) = self.list_frame(s);
         if !across {
             return None;
         }
-        if y >= key && y < kit::foot() {
+        let (key_top, key_h) = if page { (key, Size::Lg.height()) } else { self.key_frame() };
+        if y >= key_top && y < key_top + key_h {
             return Some(Hit::Generate);
+        }
+        if !page && y >= Self::search_top() && y < Self::search_top() + size::CONTROL_MD {
+            return Some(if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) { Hit::Clear } else { Hit::Search });
         }
         if let Some(my) = mini.filter(|my| y >= *my && y < my + row_height()) {
             let _ = my;
@@ -337,7 +427,7 @@ impl Music {
         }
         let at = y - top + self.scroll.value;
         let (step, n) = (Self::step(s), (at / Self::step(s)) as usize);
-        (n < Self::count(s) && at - n as f32 * step < step - layout::SEAM).then(|| if page { Hit::Row(n) } else { Hit::Tile(n) })
+        (n < self.count(s) && at - n as f32 * step < step - layout::SEAM).then(|| if page { Hit::Row(n) } else { Hit::Tile(n) })
     }
 
     fn drag_at(&self, s: &Scene, y: f32) -> Drag {
@@ -355,7 +445,7 @@ impl Music {
                 Drag::None
             };
         }
-        let (_, _, (top, bottom)) = Self::list_frame(s);
+        let (_, _, (top, bottom)) = self.list_frame(s);
         if y >= top && y < bottom { Drag::Scroll } else { Drag::None }
     }
 
@@ -365,6 +455,14 @@ impl Music {
 
     /// A touch on the Faceplate screens. Returns what it asks for.
     pub fn touch(&mut self, kind: u16, x: i32, y: i32, s: &Scene) -> Vec<Action> {
+        // a touch that begins on the keyboard is the keyboard's until it lifts
+        if self.typing && (self.on_keys || (kind == TOUCH_DOWN && y >= keyboard::TOP)) {
+            self.on_keys = kind != TOUCH_UP;
+            for key in self.keys.touch(kind, x, y, &self.search.clone()) {
+                self.type_key(key);
+            }
+            return Vec::new();
+        }
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let mut asked = Vec::new();
         let now = Instant::now();
@@ -382,7 +480,7 @@ impl Music {
                 }
             }
             TOUCH_MOVE => {
-                let most = Self::most_scroll(s);
+                let most = self.most_scroll(s);
                 let Some(down) = &mut self.down else { return asked };
                 let (dx, dy) = (x - down.x, y - down.y);
                 let dt = now.duration_since(down.last.2).as_secs_f32();
@@ -445,7 +543,7 @@ impl Music {
                     match down.drag {
                         Drag::Scroll => {
                             // let go, the list runs on by its momentum and settles
-                            let rest = (self.scroll.value + project(-vy, gesture::DECELERATION)).clamp(0., Self::most_scroll(s));
+                            let rest = (self.scroll.value + project(-vy, gesture::DECELERATION)).clamp(0., self.most_scroll(s));
                             self.scroll.to(rest, -vy);
                         }
                         Drag::Grille if self.leaving.is_none() => {
@@ -467,9 +565,30 @@ impl Music {
                     }
                     return asked;
                 }
-                let Some(hit) = pressed.filter(|p| self.hit(s, x, y) == Some(*p)) else { return asked };
+                let here = self.hit(s, x, y);
+                let Some(hit) = pressed.filter(|p| here == Some(*p)) else {
+                    // a touch on nothing takes the caret from the field, and the keyboard goes
+                    if here.is_none() {
+                        self.set_typing(false);
+                    }
+                    return asked;
+                };
+                match hit {
+                    Hit::Search => {
+                        self.set_typing(true);
+                        return asked;
+                    }
+                    Hit::Clear => {
+                        self.search.clear();
+                        self.scroll.set(0.);
+                        self.set_typing(true);
+                        return asked;
+                    }
+                    _ => self.set_typing(false),
+                }
                 asked.push(match hit {
-                    Hit::Tile(n) => match tapes(s.tracks).get(n) {
+                    Hit::Search | Hit::Clear => return asked,
+                    Hit::Tile(n) => match self.shown(s.tracks).get(n) {
                         Some((name, _)) => Action::OpenTape((*name).to_owned()),
                         None => return asked,
                     },
@@ -555,16 +674,26 @@ impl Music {
             View::NowPlaying => self.draw_player(cv, s),
             View::Generate => {}
         }
-        fp::home_indicator(cv)
+        if self.typing && *s.view == View::Stations {
+            self.keys.draw(cv, self.k.fonts())
+        } else {
+            fp::home_indicator(cv)
+        }
     }
 
     fn draw_shelf(&mut self, cv: &mut Canvas, s: &Scene) {
         parts::title(cv, &self.k.f, "Music", false);
-        let (key, mini, (top, bottom)) = Self::list_frame(s);
+        parts::search(cv, &self.k.f, layout::MARGIN, Self::search_top(), FULL, "Search music", &self.search, self.typing);
+        let (_, mini, (top, bottom)) = self.list_frame(s);
         let clip = cv.clip();
         cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
         let (bx, h) = (fp::b(), tile_height());
-        for (i, (name, list)) in tapes(s.tracks).iter().enumerate() {
+        let shown = self.shown(s.tracks);
+        if shown.is_empty() {
+            // nothing to show is one line
+            self.k.f.label(cv, fp::t().readout_sm, "Nothing found", layout::MARGIN + space::S4, top, fp::g().ink_1);
+        }
+        for (i, (name, list)) in shown.iter().enumerate() {
             let y = top + i as f32 * (h + layout::SEAM) - self.scroll.value;
             if y + h < top || y > bottom {
                 continue;
@@ -594,14 +723,17 @@ impl Music {
         if let Some(y) = mini {
             self.mini(cv, s, y)
         }
-        kit::key(cv, &self.k.f, layout::MARGIN, key, FULL, Size::Key, "Generate", Some("plus"), Tone::Accent, self.pressed == Some(Hit::Generate));
+        let held = self.pressed == Some(Hit::Generate);
+        let (fill, ink) = parts::key_tones(Tone::Accent, held);
+        let (key_top, key_h) = self.key_frame();
+        kit::key_in(cv, &self.k.f, layout::MARGIN, key_top, FULL, key_h, Size::Key, "Generate", Some("plus"), fill, ink, held);
     }
 
     fn draw_tape(&mut self, cv: &mut Canvas, s: &Scene) {
         let View::Playlist(kind) = s.view else { return };
         parts::back(cv, self.pressed == Some(Hit::Back));
         parts::title(cv, &self.k.f, kind.title(), true);
-        let (key, mini, (top, bottom)) = Self::list_frame(s);
+        let (key, mini, (top, bottom)) = self.list_frame(s);
         let clip = cv.clip();
         let window = clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top));
         cv.set_clip(window);
@@ -788,10 +920,18 @@ mod tests {
         let tracks = library();
         let (shelf, tape) = (View::Stations, View::Playlist(PlaylistKind::Tape("Field tape".into())));
         assert_eq!(tile_height(), 144.);
-        assert_eq!(Music::list_frame(&scene(&shelf, &tracks, &[], None)), (707., None, (106., 703.)));
-        assert_eq!(Music::list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], None)), (724., None, (154., 720.)));
+        let mut face = Music::new();
+        // on the shelf the search field stands at 106, the tiles a rhythm under it
+        assert_eq!((Music::search_top(), face.list_frame(&scene(&shelf, &tracks, &[], None))), (106., (707., None, (170., 703.))));
+        assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], None)), (724., None, (154., 720.)));
         // with something playing the mini player stands over the key, one seam apart
-        assert_eq!(Music::list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], Some(&tracks[2]))), (724., Some(656.), (154., 652.)));
+        assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], Some(&tracks[2]))), (724., Some(656.), (154., 652.)));
+        // the keyboard up: the shelf's key rides on it and is a control high (round 17)
+        face.set_typing(true);
+        face.lift.set(1.);
+        // (handoff/screens/notes-typing.json: the row at 475, the key at 491.5, 48 high)
+        assert_eq!((keyboard::HEIGHT, face.deck_row(), face.key_frame()), (232., 475., (491.5, 48.)));
+        assert_eq!(face.list_frame(&scene(&shelf, &tracks, &[], None)).2 .1, 471.);
         let p = player();
         assert_eq!((p.plate, p.scale, p.keys, p.bar), (535., 603., 655., 740.));
         // the grille: 80 % of the smaller of the face's width less 24 and its height, in the middle
@@ -810,8 +950,23 @@ mod tests {
         };
         let shelf = View::Stations;
         let s = scene(&shelf, &tracks, &[], None);
-        assert_eq!(tap(&mut face, &s, 180, 300), [Action::OpenTape("Night drive".into())]);
-        assert_eq!(tap(&mut face, &s, 180, 252), [], "the seam between two tiles is no tile");
+        assert_eq!(tap(&mut face, &s, 180, 364), [Action::OpenTape("Night drive".into())]);
+        assert_eq!(tap(&mut face, &s, 180, 316), [], "the seam between two tiles is no tile");
+        // a tape is found by its name or by a track on it; nothing found is one line and no tile
+        assert_eq!(tap(&mut face, &s, 100, 130), []);
+        assert!(face.typing);
+        for c in "solder".chars() {
+            face.type_key(Key::Char(c));
+        }
+        assert_eq!(face.shown(&tracks).iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["Workshop"]);
+        face.type_key(Key::Go);
+        assert!(!face.typing);
+        assert_eq!(tap(&mut face, &s, 180, 240), [Action::OpenTape("Workshop".into())]);
+        face.search = "night".into();
+        assert_eq!(face.shown(&tracks).len(), 1);
+        face.search = "zzz".into();
+        assert!(face.shown(&tracks).is_empty() && tap(&mut face, &s, 180, 240).is_empty());
+        face.search.clear();
         assert_eq!(tap(&mut face, &s, 180, 750), [Action::Ask("Make me a new mixtape".into())]);
         // nothing stands at the top right: the key that led to the older look is gone
         assert_eq!(tap(&mut face, &s, 332, 60), []);

@@ -45,6 +45,9 @@ enum Sheet {
 #[derive(Copy, Clone, PartialEq, Debug)]
 enum Hit {
     Back,
+    /// The search field, and the quiet key in it that clears it.
+    Search,
+    Clear,
     Record,
     Bar(usize),
     Deleted,
@@ -136,6 +139,11 @@ struct Recorder {
     position: usize,
     trim: Option<(usize, usize)>,
     name: String,
+    /// What is typed into "Search recordings", and whether the field has the caret.
+    search: String,
+    typing: bool,
+    /// How far the keyboard is up, 0 to 1: the deck rides on it and its key gives way.
+    lift: Motion,
     keyboard: Keyboard,
     on_keys: bool,
     notice: Option<Notice>,
@@ -281,6 +289,9 @@ impl Recorder {
             position: 0,
             trim: None,
             name: String::new(),
+            search: String::new(),
+            typing: false,
+            lift: Motion::at(0.),
             keyboard: Keyboard::with_action("done"),
             on_keys: false,
             notice: None,
@@ -295,6 +306,48 @@ impl Recorder {
 
     fn list(&self, deleted: bool) -> Vec<usize> {
         self.book.clips.iter().enumerate().filter(|(_, r)| r.deleted == deleted).map(|(i, _)| i).collect()
+    }
+
+    /// The recordings of the list: all of them, or those the search finds by name or by day.
+    fn shown(&self) -> Vec<usize> {
+        let q = self.search.trim().to_lowercase();
+        self.list(false).into_iter().filter(|&i| q.is_empty() || self.book.clips[i].title.to_lowercase().contains(&q) || day(self.book.clips[i].created).to_lowercase().contains(&q)).collect()
+    }
+
+    fn searching(&self) -> bool {
+        !self.search.trim().is_empty()
+    }
+
+    /// How far the keyboard is up under the first screen, 0 to 1.
+    fn lifted(&self) -> f32 {
+        if self.page == Page::Library { self.lift.value.clamp(0., 1.) } else { 0. }
+    }
+
+    /// The top of the deck's row on the first screen: it rides on the keyboard and stays as
+    /// high as it is.
+    fn deck_row(&self) -> f32 {
+        H - violet::keyboard::HEIGHT * self.lifted() - fp::tokens::device::HANDSET.safe_bottom - Size::Key.height()
+    }
+
+    /// The key across that row: its top and its height. While the keyboard is up the key is
+    /// a control high, in the middle of its row (HANDOFF round 17; `notes-typing.json`).
+    fn record_frame(&self) -> (f32, f32) {
+        let h = Size::Key.height() + (size::CONTROL_MD - Size::Key.height()) * self.lifted();
+        (self.deck_row() + (Size::Key.height() - h) / 2., h)
+    }
+
+    /// The search field under the headline, pinned with it.
+    fn search_top(&self) -> f32 {
+        parts::title_top(false) + fp::t().readout_md.line + layout::STACK_MD
+    }
+
+    fn set_typing(&mut self, on: bool) {
+        if on && !self.typing {
+            self.keyboard = Keyboard::with_action("search");
+        }
+        self.typing = on;
+        self.on_keys &= on;
+        self.lift.aim(if on { 1. } else { 0. });
     }
 
     fn say(&mut self, heading: &str, message: &str) {
@@ -480,7 +533,11 @@ impl Recorder {
             self.scroll.advance(Instant::now(), &spring::SETTLE, 0.05);
             changed = true;
         }
-        if self.sheet == Sheet::Rename {
+        if self.lift.moving() {
+            self.lift.advance(Instant::now(), &spring::MOVE, 0.002);
+            changed = true;
+        }
+        if self.sheet == Sheet::Rename || self.typing {
             let (keys, redraw) = self.keyboard.tick();
             changed |= redraw || !keys.is_empty();
             for key in keys {
@@ -493,7 +550,7 @@ impl Recorder {
     /// How long the screen may rest before something on it moves by itself.
     fn rest(&self) -> Option<Duration> {
         let recording = self.capture.is_some() || self.stand_in.as_ref().is_some_and(|s| !self.paused && s.limit.is_none_or(|l| s.given < l));
-        if self.swipe.animating() || self.scroll.moving() {
+        if self.swipe.animating() || self.scroll.moving() || self.lift.moving() {
             return Some(Duration::from_millis(8));
         }
         let mut wait = if recording || self.player.is_some() { Some(Duration::from_millis(if self.player.is_some() { 33 } else { 50 })) } else { None };
@@ -501,7 +558,7 @@ impl Recorder {
         if let Some(n) = &self.notice {
             sooner(n.until.saturating_duration_since(Instant::now()))
         }
-        if self.sheet == Sheet::Rename {
+        if self.sheet == Sheet::Rename || self.typing {
             if let Some(at) = self.keyboard.next_tick() {
                 sooner(at.saturating_duration_since(Instant::now()))
             }
@@ -513,8 +570,10 @@ impl Recorder {
 
     /// The window the list scrolls in: under the pinned head, over the deck.
     fn window(&self) -> (f32, f32) {
-        let head = if self.page == Page::Deleted { parts::title_top(true) + 2. * fp::t().readout_sm.line } else { parts::title_top(false) + fp::t().readout_md.line };
-        (head + layout::STACK_MD, kit::deck_top(1) - layout::SEAM)
+        if self.page == Page::Deleted {
+            return (parts::title_top(true) + 2. * fp::t().readout_sm.line + layout::STACK_MD, kit::deck_top(1) - layout::SEAM);
+        }
+        (self.search_top() + size::CONTROL_MD + layout::STACK_MD, self.deck_row() - layout::SEAM)
     }
 
     fn deleted_row(&self) -> Row {
@@ -524,11 +583,12 @@ impl Recorder {
     /// The tops of the bars of the list, the top of the row "Recently deleted" if it is there,
     /// and the height of it all; in the list's own coordinates.
     fn place(&self, k: &Kit) -> (Vec<f32>, Option<f32>, f32) {
-        let count = self.list(false).len();
+        let count = self.shown().len();
         let step = bar_height() + layout::SEAM;
         let tops: Vec<f32> = (0..count).map(|i| i as f32 * step).collect();
-        let mut foot = if count == 0 { 2. * layout::STACK_XL + size::ICON_XL + layout::STACK_MD + 2. * fp::t().readout_sm.line } else { count as f32 * step - layout::SEAM };
-        let deleted = (!self.list(true).is_empty()).then(|| {
+        // nothing to show is one line
+        let mut foot = if count == 0 { fp::t().readout_sm.line } else { count as f32 * step - layout::SEAM };
+        let deleted = (!self.list(true).is_empty() && !self.searching()).then(|| {
             let top = foot + layout::STACK_LG;
             foot = top + self.deleted_row().height(&k.f, FULL);
             top
@@ -650,7 +710,7 @@ impl Recorder {
                 kit::sheet(cv, k, &self.sheet_parts(), self.sheet_foot(), pressed, self.sheet != Sheet::Erase);
             }
         }
-        if self.sheet == Sheet::Rename {
+        if self.sheet == Sheet::Rename || (self.typing && self.page == Page::Library) {
             self.keyboard.draw(cv, fonts)
         } else {
             fp::home_indicator(cv)
@@ -675,14 +735,16 @@ impl Recorder {
     fn draw_library(&self, cv: &mut Canvas, k: &Kit) {
         let f = &k.f;
         parts::title(cv, f, "Recordings", false);
+        parts::search(cv, f, layout::MARGIN, self.search_top(), FULL, "Search recordings", &self.search, self.typing);
         let (top, bottom) = self.window();
         let clip = cv.clip();
         cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
-        let list = self.list(false);
+        let list = self.shown();
         let (tops, deleted, _) = self.place(k);
         let origin = top - self.scroll.value;
         if list.is_empty() {
-            kit::empty(cv, f, "mic", "No recordings", "Press Record to start one", layout::MARGIN + layout::PAD, origin + layout::STACK_XL);
+            let said = if self.searching() { "Nothing found" } else { "No recordings" };
+            f.label(cv, fp::t().readout_sm, said, layout::MARGIN + layout::PAD, origin, fp::g().ink_1);
         }
         for (&i, at) in list.iter().zip(&tops) {
             let y = origin + at;
@@ -699,7 +761,9 @@ impl Recorder {
         }
         cv.set_clip(clip);
         parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
-        kit::key(cv, f, layout::MARGIN, kit::deck_top(1), FULL, Size::Key, word("Record"), Some("record"), Tone::Accent, self.pressed == Some(Hit::Record));
+        let ((y, h), held) = (self.record_frame(), self.pressed == Some(Hit::Record));
+        let (fill, ink) = parts::key_tones(Tone::Accent, held);
+        kit::key_in(cv, f, layout::MARGIN, y, FULL, h, Size::Key, word("Record"), Some("record"), fill, ink, held);
     }
 
     fn draw_deleted(&self, cv: &mut Canvas, k: &Kit) {
@@ -847,8 +911,13 @@ impl Recorder {
         let (top, bottom) = self.window();
         match self.page {
             Page::Library => {
-                if in_deck {
+                let (ry, rh) = self.record_frame();
+                if y >= ry && y < ry + rh && (layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
                     return Some(Hit::Record);
+                }
+                let field = self.search_top();
+                if y >= field && y < field + size::CONTROL_MD && (layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
+                    return Some(if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) { Hit::Clear } else { Hit::Search });
                 }
                 if y < top || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
                     return None;
@@ -856,7 +925,7 @@ impl Recorder {
                 let at = y - top + self.scroll.value;
                 let (tops, deleted, _) = self.place(k);
                 if let Some(row) = tops.iter().position(|t| at >= *t && at < t + bar_height()) {
-                    return self.list(false).get(row).map(|&i| Hit::Bar(i));
+                    return self.shown().get(row).map(|&i| Hit::Bar(i));
                 }
                 deleted.filter(|t| at >= *t && at < t + self.deleted_row().height(&k.f, FULL)).map(|_| Hit::Deleted)
             }
@@ -961,7 +1030,7 @@ impl Recorder {
         let mut target = None;
         if self.page == Page::Library && self.sheet == Sheet::None && drag == Drag::Scroll {
             if let Some(Hit::Bar(i)) = hit {
-                let row = self.list(false).iter().position(|&c| c == i);
+                let row = self.shown().iter().position(|&c| c == i);
                 if let Some((bx, by, bw, bh)) = row.and_then(|row| self.bar_frame(k, row)) {
                     target = Some((i, fp::bounds(bx, by, bw, bh)));
                 }
@@ -1084,13 +1153,19 @@ impl Recorder {
             self.sheet = if self.sheet == Sheet::Erase { Sheet::Erase } else { Sheet::None };
             return;
         }
-        if let Some(hit) = pressed.filter(|p| here == Some(*p)) {
-            self.act(hit)
+        match pressed.filter(|p| here == Some(*p)) {
+            Some(hit) => self.act(hit),
+            None if here.is_none() => self.set_typing(false),
+            None => {}
         }
     }
 
     fn act(&mut self, hit: Hit) {
         let i = self.index;
+        // a touch on anything but the field takes the caret from it, and the keyboard goes
+        if !matches!(hit, Hit::Search | Hit::Clear) {
+            self.set_typing(false);
+        }
         match hit {
             Hit::Undo => {
                 if let Some(index) = self.notice.take().and_then(|n| n.undo) {
@@ -1099,6 +1174,12 @@ impl Recorder {
                     }
                     self.save();
                 }
+            }
+            Hit::Search => self.set_typing(true),
+            Hit::Clear => {
+                self.search.clear();
+                self.scroll.set(0.);
+                self.set_typing(true)
             }
             Hit::Record => self.rec(),
             Hit::Bar(index) => self.open(index),
@@ -1145,6 +1226,7 @@ impl Recorder {
                 match n {
                     0 => {
                         self.sheet = Sheet::Rename;
+                        self.set_typing(false);
                         self.name = self.book.clips[i].title.clone();
                         self.keyboard = Keyboard::with_action("done");
                     }
@@ -1269,7 +1351,15 @@ impl Recorder {
     }
 
     fn type_key(&mut self, key: Key) {
-        if key == Key::Go {
+        if self.sheet != Sheet::Rename {
+            // the search field: the list narrows at once, from its top
+            if key == Key::Go {
+                self.set_typing(false)
+            } else {
+                self.keyboard.press(key, &mut self.search, 64);
+                self.scroll.set(0.);
+            }
+        } else if key == Key::Go {
             self.rename()
         } else {
             self.keyboard.press(key, &mut self.name, 80);
@@ -1369,12 +1459,13 @@ fn main() {
         if !app.active {
             continue;
         }
-        if app.sheet == Sheet::Rename {
+        if app.sheet == Sheet::Rename || (app.typing && app.page == Page::Library) {
             // a touch that begins on the keyboard is the keyboard's until it lifts
             let touch = matches!(event.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP);
             if touch && (app.on_keys || (event.kind == device::TOUCH_DOWN && event.y >= violet::keyboard::TOP)) {
                 app.on_keys = event.kind != device::TOUCH_UP;
-                for key in app.keyboard.touch(event.kind, event.x, event.y, &app.name.clone()) {
+                let written = if app.sheet == Sheet::Rename { app.name.clone() } else { app.search.clone() };
+                for key in app.keyboard.touch(event.kind, event.x, event.y, &written) {
                     app.type_key(key);
                 }
                 dirty = true;
@@ -1417,8 +1508,10 @@ mod tests {
     fn the_screens_measure_as_the_reference_s() {
         let (app, k) = (app(), Kit::load());
         assert_eq!(bar_height(), 66.);
-        assert_eq!(app.window(), (106., 703.));
-        assert_eq!(app.bar_frame(&k, 1), Some((12., 176., 336., 66.)));
+        // the search field stands under the headline, the list a rhythm under it
+        assert_eq!((app.search_top(), app.window()), (106., (170., 703.)));
+        assert_eq!(app.bar_frame(&k, 1), Some((12., 240., 336., 66.)));
+        assert_eq!(app.record_frame(), (707., 81.));
         // a recording being made: the waveform at 187.25, 364.5 high, the time 16 under it
         assert_eq!(stage(false, 1, false), Stage { wave: 187.25, height: 364.5, clock: 567.75, overview: None });
         // one recording, under the bar with the back key
@@ -1446,21 +1539,53 @@ mod tests {
     #[test]
     fn a_touch_finds_what_is_under_it() {
         let (mut app, k) = (app(), Kit::load());
-        assert_eq!(app.hit(&k, 180., 140.), Some(Hit::Bar(0)));
-        assert_eq!(app.hit(&k, 180., 200.), Some(Hit::Bar(1)));
-        assert_eq!(app.hit(&k, 180., 174.), None, "the seam between two bars is no bar");
+        assert_eq!(app.hit(&k, 180., 204.), Some(Hit::Bar(0)));
+        assert_eq!(app.hit(&k, 180., 264.), Some(Hit::Bar(1)));
+        assert_eq!(app.hit(&k, 180., 238.), None, "the seam between two bars is no bar");
+        assert_eq!(app.hit(&k, 180., 130.), Some(Hit::Search));
         assert_eq!(app.hit(&k, 180., 750.), Some(Hit::Record));
         // deleted, a recording leaves the list, a row to what was deleted appears, and Undo brings it back
         app.delete_clip(0);
         assert_eq!(app.list(false), [1]);
-        assert_eq!(app.hit(&k, 180., 140.), Some(Hit::Bar(1)));
-        assert_eq!(app.hit(&k, 180., 106. + 66. + 24. + 20.), Some(Hit::Deleted));
+        assert_eq!(app.hit(&k, 180., 204.), Some(Hit::Bar(1)));
+        assert_eq!(app.hit(&k, 180., 170. + 66. + 24. + 20.), Some(Hit::Deleted));
         let (x, y, w, h) = app.notice_key(&k).unwrap();
         assert_eq!(app.hit(&k, x + w / 2., y + h / 2.), Some(Hit::Undo));
         app.act(Hit::Undo);
         assert_eq!(app.list(false), [0, 1]);
         // (where the library cannot be written, as in this test, a notice says so)
         assert!(app.notice.as_ref().is_none_or(|n| n.undo.is_none()));
+    }
+
+    /// HANDOFF round 17: found by name or by day; "Recently deleted" is not shown while
+    /// searching; one line when there is nothing; the key gives way to the keyboard.
+    #[test]
+    fn a_search_narrows_the_list_by_name_or_by_day() {
+        let (mut app, k) = (app(), Kit::load());
+        app.book.clips[1].deleted = true;
+        assert!(app.place(&k).1.is_some());
+        app.search = "ing 2".into();
+        assert_eq!(app.shown(), [0]);
+        assert_eq!(app.place(&k).1, None);
+        app.search = day(app.book.clips[0].created).to_uppercase();
+        assert_eq!(app.shown(), [0]);
+        app.search = "tape".into();
+        assert!(app.shown().is_empty());
+        assert_eq!(app.place(&k), (vec![], None, fp::t().readout_sm.line + layout::STACK_LG));
+        // the caret in the field brings the keyboard; the key rides on it, a control high
+        app.act(Hit::Search);
+        app.lift.set(1.);
+        assert!(app.typing);
+        // (handoff/screens/notes-typing.json: the row at 475, the key at 491.5, 48 high)
+        assert_eq!(violet::keyboard::HEIGHT, 232.);
+        assert_eq!((app.deck_row(), app.record_frame()), (475., (491.5, 48.)));
+        assert_eq!(app.window().1, 471.);
+        // typing writes into the field, and the action key puts the keyboard away
+        app.search.clear();
+        app.type_key(Key::Char('2'));
+        assert_eq!((app.search.as_str(), app.shown()), ("2", vec![0]));
+        app.type_key(Key::Go);
+        assert!(!app.typing);
     }
 
     #[test]

@@ -346,7 +346,7 @@ fn main() {
                 carry_out!(action);
                 dirty = true;
             }
-            dirty |= face.animating() || sliding.is_some() || held.is_some_and(|(.., since)| since.elapsed() < Duration::from_millis(2500));
+            dirty |= face.stale() || face.animating() || sliding.is_some() || held.is_some_and(|(.., since)| since.elapsed() < Duration::from_millis(2500));
         }
 
         // 1. Drain sync events from background worker
@@ -495,6 +495,9 @@ fn main() {
             Duration::from_millis(200)
         };
 
+        // the keyboard of the search field wants its own time (delete repeats while held)
+        let wait = if face.native { face.wait().map_or(wait, |w| w.min(wait)) } else { wait };
+
         // Process all pending events so touch moves stay silky smooth
         let mut first_ev = match events.recv_timeout(wait) {
             Ok(e) => Some(e),
@@ -512,6 +515,12 @@ fn main() {
             }
             if e.kind == LIFECYCLE && e.value == FOCUS_LOST {
                 focused = false;
+                continue;
+            }
+
+            // With the caret in the search field, a keyboard that is plugged in writes into it.
+            if face.native && face.key_event(&e) {
+                dirty = true;
                 continue;
             }
 

@@ -27,6 +27,11 @@ impl Kit {
         Self { f: Typography::load(), metrics: Fonts::faceplate() }
     }
 
+    /// The faces themselves, for the shared keyboard.
+    pub fn fonts(&self) -> &Fonts {
+        &self.metrics
+    }
+
     /// How far under the top of its line a style's baseline stands, as `Typography::label` sets it.
     pub fn baseline(&self, style: Style) -> f32 {
         let (ascent, descent) = self.metrics.regular(style.size * fp::SCALE).line_metrics();
