@@ -72,6 +72,51 @@ def _chat_completion(port: int, payload: dict, timeout: float = 60.0) -> dict:
         return json.load(r)
 
 
+def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], cancelled: Callable[[], bool],
+                 timeout: float = 60.0) -> tuple[str, list[dict]]:
+    """Stream SSE deltas from nanoattention for minimum time-to-first-spoken-word."""
+    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    stream_payload = dict(payload, stream=True)
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(stream_payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    full = []
+    tool_calls: dict[int, dict] = {}
+    with opener.open(req, timeout=timeout) as r:
+        for raw_line in r:
+            if cancelled():
+                break
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except ValueError:
+                continue
+            delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+            text_part = delta.get("content")
+            if text_part:
+                full.append(text_part)
+                on_delta(text_part)
+            for tc in delta.get("tool_calls") or []:
+                idx = tc.get("index", 0)
+                cur = tool_calls.setdefault(idx, {"id": tc.get("id", f"call_{idx}"), "type": "function",
+                                                  "function": {"name": "", "arguments": ""}})
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    cur["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    cur["function"]["arguments"] += fn["arguments"]
+    ordered_tools = [tool_calls[k] for k in sorted(tool_calls)]
+    return "".join(full).strip(), ordered_tools
+
+
 class LocalInklingChat:
     """Drop-in replacement for LocalChat (Qwen) using Inkling 2 Mini on nanoattention.
 
@@ -153,19 +198,29 @@ class LocalInklingChat:
                 payload = {
                     "model": self.model,
                     "messages": messages,
-                    "temperature": 0.4 if not tools else 0.0,
-                    "max_tokens": 240,
+                    "temperature": 0.0,
+                    "max_tokens": 96 if not tools else 160,
                 }
                 if tools:
                     payload["tools"] = tools
                 try:
-                    body = _chat_completion(self.port, payload, timeout=45.0)
+                    if not tools:
+                        # Pure conversation-only fast path: stream directly into TTS!
+                        content, tool_calls = _chat_stream(self.port, payload, on_piece, cancelled, timeout=45.0)
+                        msg = {"role": "assistant", "content": content}
+                    else:
+                        body = _chat_completion(self.port, payload, timeout=45.0)
+                        msg = body["choices"][0]["message"]
+                        tool_calls = msg.get("tool_calls") or []
+                        content = (msg.get("content") or "").strip()
+                        if not tool_calls and content and not cancelled():
+                            for piece in _chunk_speech(content):
+                                if cancelled():
+                                    break
+                                on_piece(piece)
                 except Exception as exc:
                     self.log(f"[violet] Inkling turn error: {exc}")
                     return None
-                msg = body["choices"][0]["message"]
-                tool_calls = msg.get("tool_calls") or []
-                content = (msg.get("content") or "").strip()
 
                 if tool_calls:
                     if not self.local_only or self.tool_executor is None:
@@ -205,12 +260,6 @@ class LocalInklingChat:
 
                 if cancelled():
                     return ""
-                if content:
-                    # Stream sentence/word chunks to Rose's TTS splitter
-                    for piece in _chunk_speech(content):
-                        if cancelled():
-                            break
-                        on_piece(piece)
                 self.history.append({"role": "user", "content": text.strip()})
                 self.history.append({"role": "assistant", "content": content})
                 self._trim()

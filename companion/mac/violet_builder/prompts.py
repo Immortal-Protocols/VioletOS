@@ -23,6 +23,7 @@ Violet Python SDK (already installed):
   - `ui.Canvas(height, draw_fn)`
   - `ui.run(title, store, view_fn, tick=None)` where `view_fn(state)` returns the root widget.
 - Put exact required status text in ONE `ui.BigNumber(...)` or `ui.Label(...)` call. Never play audio unless requested.
+- For internet APIs: include `"net"` in `"caps"`, call `status, body = violet.https_request("GET", url)` inside `try/except OSError`, and parse JSON with `json.loads(body.decode())`.
 
 Golden example:
 ```json
@@ -75,6 +76,7 @@ Violet Rust SDK (crate `violet` is in Cargo.toml):
   - `if ui.button("Reset") { ... }`
   - `if let Some(i) = ui.button_row(&[("A", true), ("B", false)]) { ... }`
 - Put exact required status text in `ui.card_stat(...)` or `ui.status(...)`. Keep code concise and borrow-checker clean.
+- For internet APIs: include `"net"` in `"caps"` and call `violet::http::get(url, &[])` -> `Ok(resp)` with `resp.text()` (handle `Err(_)` gracefully; parse JSON substrings with `std` since only `std` + `violet` are available).
 
 Golden example:
 ```json

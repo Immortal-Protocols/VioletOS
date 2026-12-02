@@ -36,6 +36,7 @@ class AppSpec:
     caps: tuple[str, ...] = ()
     allow_audio: bool = False
     seed_code: str | None = None
+    http_fixture: str | None = None
     notes: str = ""
 
 
@@ -396,6 +397,36 @@ def _rev_undo_step(st, b):
         st["n"] += 1
     elif b == "Undo":
         st["n"] = max(0, st["n"] - 1)
+
+
+def _weather_step(st, b):
+    if b == "Refresh":
+        st["status"] = "SF 18C Wind 12"
+
+
+def _fx_step(st, b):
+    if b == "Refresh":
+        st["status"] = "1 USD = 0.92 EUR"
+
+
+def _iss_step(st, b):
+    if b == "Refresh":
+        st["status"] = "ISS 37.8,-122.4"
+
+
+def _quote_step(st, b):
+    if b == "New Quote":
+        st["status"] = "Stay curious."
+
+
+def _forecast_step(st, b):
+    if b == "Refresh":
+        st["status"] = "NYC 14C"
+
+
+def _btc_step(st, b):
+    if b == "Refresh":
+        st["status"] = "BTC $95000"
 
 
 SEED_TALLY_PY = '''#!/bin/python3
@@ -805,6 +836,76 @@ APPS: tuple[AppSpec, ...] = (
         sessions=(("Fetch", "Fetch"),),
         caps=("net",),
     ),
+
+    # ==================== TIER 4 INTERNET FREE-API: TRAIN (4 apps: 2 Py, 2 Rs) ====================
+    AppSpec(
+        name="weather", title="SF Weather", split="train", tier=4, lang="python", target_s=15.0,
+        prompt="Build a weather app using the free Open-Meteo API: GET https://api.open-meteo.com/v1/forecast?latitude=37.77&longitude=-122.42&current_weather=true (requires caps: net). Start with status 'Tap Refresh'. Button 'Refresh' fetches JSON, reads current_weather['temperature'] and current_weather['windspeed'] (format integer/round, e.g. 'SF 18C Wind 12'), saves status in Journal, and shows 'Offline' on OSError.",
+        buttons=("Refresh",),
+        init_state=lambda: {"status": "Tap Refresh"},
+        step_fn=_weather_step,
+        status_fn=lambda s: s["status"],
+        sessions=(("Refresh",),),
+        caps=("net",),
+        http_fixture='{"current_weather":{"temperature":18,"windspeed":12}}',
+    ),
+    AppSpec(
+        name="fxrates", title="FX Rates", split="train", tier=4, lang="python", target_s=15.0,
+        prompt="Build a currency rate app using the free Frankfurter API: GET https://api.frankfurter.app/latest?from=USD&to=EUR (requires caps: net). Start with status 'Tap Refresh'. Button 'Refresh' fetches JSON, reads rates['EUR'], formats exact status '1 USD = {rate} EUR' (e.g. '1 USD = 0.92 EUR'), saves status in Journal, and shows 'Offline' on OSError.",
+        buttons=("Refresh",),
+        init_state=lambda: {"status": "Tap Refresh"},
+        step_fn=_fx_step,
+        status_fn=lambda s: s["status"],
+        sessions=(("Refresh",),),
+        caps=("net",),
+        http_fixture='{"amount":1.0,"base":"USD","rates":{"EUR":0.92}}',
+    ),
+    AppSpec(
+        name="isspos", title="ISS Tracker", split="train", tier=4, lang="rust", target_s=20.0,
+        prompt="Build a Rust ISS tracker using the free API GET https://api.wheretheiss.at/v1/satellites/25544 (requires caps: net). Start with status 'Tap Refresh'. Button 'Refresh' calls violet::http::get, parses the 'latitude' and 'longitude' numbers from the JSON body, formats exact status 'ISS {lat},{lon}' (e.g. 'ISS 37.8,-122.4'), persists status in Journal, and shows 'Offline' on error.",
+        buttons=("Refresh",),
+        init_state=lambda: {"status": "Tap Refresh"},
+        step_fn=_iss_step,
+        status_fn=lambda s: s["status"],
+        sessions=(("Refresh",),),
+        caps=("net",),
+        http_fixture='{"name":"iss","latitude":37.8,"longitude":-122.4}',
+    ),
+    AppSpec(
+        name="quotefeed", title="Daily Quote", split="train", tier=4, lang="rust", target_s=20.0,
+        prompt="Build a Rust advice/quote app using the free API GET https://api.adviceslip.com/advice (requires caps: net). Start with status 'Tap New Quote'. Button 'New Quote' calls violet::http::get, extracts the string value of '\"advice\":\"...\"' from the JSON response, displays that exact quote text as status, persists it in Journal, and shows 'Offline' on error.",
+        buttons=("New Quote",),
+        init_state=lambda: {"status": "Tap New Quote"},
+        step_fn=_quote_step,
+        status_fn=lambda s: s["status"],
+        sessions=(("New Quote",),),
+        caps=("net",),
+        http_fixture='{"slip":{"id":1,"advice":"Stay curious."}}',
+    ),
+
+    # ==================== TIER 4 INTERNET FREE-API: HOLDOUT (2 apps: 1 Py, 1 Rs) ====================
+    AppSpec(
+        name="forecast", title="NYC Weather", split="holdout", tier=4, lang="python", target_s=15.0,
+        prompt="Build a NYC weather app using the free Open-Meteo API: GET https://api.open-meteo.com/v1/forecast?latitude=40.71&longitude=-74.01&current_weather=true (requires caps: net). Start with status 'Tap Refresh'. Button 'Refresh' fetches JSON, reads current_weather['temperature'] (rounded int), formats exact status 'NYC {temp}C' (e.g. 'NYC 14C'), saves in Journal, and shows 'Offline' on OSError.",
+        buttons=("Refresh",),
+        init_state=lambda: {"status": "Tap Refresh"},
+        step_fn=_forecast_step,
+        status_fn=lambda s: s["status"],
+        sessions=(("Refresh",),),
+        caps=("net",),
+        http_fixture='{"current_weather":{"temperature":14,"windspeed":9}}',
+    ),
+    AppSpec(
+        name="btcprice", title="BTC Spot", split="holdout", tier=4, lang="rust", target_s=20.0,
+        prompt="Build a Rust Bitcoin spot price app using the free Coinbase API: GET https://api.coinbase.com/v2/prices/BTC-USD/spot (requires caps: net). Start with status 'Tap Refresh'. Button 'Refresh' calls violet::http::get, extracts the string value of '\"amount\":\"...\"' from the JSON body, formats exact status 'BTC ${amount}' (e.g. 'BTC $95000'), persists in Journal, and shows 'Offline' on error.",
+        buttons=("Refresh",),
+        init_state=lambda: {"status": "Tap Refresh"},
+        step_fn=_btc_step,
+        status_fn=lambda s: s["status"],
+        sessions=(("Refresh",),),
+        caps=("net",),
+        http_fixture='{"data":{"base":"BTC","currency":"USD","amount":"95000"}}',
+    ),
 )
 
 BY_NAME: dict[str, AppSpec] = {a.name: a for a in APPS}
@@ -828,8 +929,8 @@ if __name__ == "__main__":
     holdout = [a for a in APPS if a.split == "holdout"]
     py = [a for a in APPS if a.lang == "python"]
     rs = [a for a in APPS if a.lang == "rust"]
-    assert len(APPS) == 36, len(APPS)
-    assert len(train) == 24 and len(holdout) == 12
-    assert len(py) == 18 and len(rs) == 18
-    assert len(BY_NAME) == 36
+    assert len(APPS) == 42, len(APPS)
+    assert len(train) == 28 and len(holdout) == 14
+    assert len(py) == 21 and len(rs) == 21
+    assert len(BY_NAME) == 42
     print(f"Catalog OK: {len(APPS)} apps ({len(train)} train, {len(holdout)} holdout; {len(py)} Python, {len(rs)} Rust)")

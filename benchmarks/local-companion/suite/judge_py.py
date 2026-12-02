@@ -91,6 +91,8 @@ def judge_python(spec: AppSpec, work: Path) -> tuple[bool, str]:
             raise AssertionError("audio prohibited for silent app")
 
     def fake_https(*_a, **_kw):
+        if spec.http_fixture is not None:
+            return (200, spec.http_fixture.encode("utf-8"))
         raise OSError("offline test stub")
 
     class Display(real_screen):

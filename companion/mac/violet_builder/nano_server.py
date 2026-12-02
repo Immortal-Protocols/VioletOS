@@ -31,7 +31,44 @@ def main() -> int:
 
     inkling_adapter.EFFORT = effort
 
+    # When EFFORT == "none" and no tools are declared (pure chat or single-shot codegen),
+    # force-prefill `<|message_model|><|content_text|>` so Inkling skips `<|content_thinking|>`
+    # completely — cutting conversation-only latency to ~300-500ms and preventing thinking loops.
+    orig_init = inkling_adapter.InklingBackend.__init__
+
+    def patched_init(self, *a, **kw):
+        orig_init(self, *a, **kw)
+        orig_apply = self.tokenizer.apply_chat_template
+
+        def fast_apply(rendered, *ta, **tkw):
+            text = orig_apply(rendered, *ta, **tkw)
+            if (
+                inkling_adapter.EFFORT == "none"
+                and tkw.get("add_generation_prompt")
+                and not tkw.get("tools")
+                and isinstance(text, str)
+                and not text.endswith("<|content_text|>")
+            ):
+                text = text + "<|message_model|><|content_text|>"
+            return text
+
+        self.tokenizer.apply_chat_template = fast_apply
+
+    inkling_adapter.InklingBackend.__init__ = patched_init
+
+    # When we prefilled `<|message_model|><|content_text|>`, the model's completion starts
+    # directly with the text content and ends at `<|end_message|>`; normalize it for the parser.
+    orig_parse = inkling_adapter.base.parse_completion
+
+    def patched_parse(raw_text, *pa, **pkw):
+        if isinstance(raw_text, str) and "<|message_model|>" not in raw_text:
+            raw_text = "<|message_model|><|content_text|>" + raw_text
+        return orig_parse(raw_text, *pa, **pkw)
+
+    inkling_adapter.base.parse_completion = patched_parse
+
     # Allow per-request override via `"reasoning_effort": "none"|"minimal"|"low"|"medium"`
+    # and keep KV prefix cache aligned when `<|message_model|><|content_text|>` was prefilled.
     orig_execute = inkling_adapter.InklingBackend.execute
 
     def patched_execute(self, payload):
@@ -39,8 +76,16 @@ def main() -> int:
         prev = inkling_adapter.EFFORT
         if isinstance(req_effort, str) and req_effort in ("none", "minimal", "low", "medium", "high"):
             inkling_adapter.EFFORT = req_effort
+        prefilled = inkling_adapter.EFFORT == "none" and not payload.get("tools")
+        before = len(getattr(self, "records", ()))
         try:
-            return orig_execute(self, payload)
+            result = orig_execute(self, payload)
+            if prefilled and hasattr(self, "records") and len(self.records) > before:
+                rec = self.records[-1]
+                raw = rec.get("raw", "")
+                if isinstance(raw, str) and not raw.startswith("<|message_model|>"):
+                    rec["raw"] = "<|message_model|><|content_text|>" + raw
+            return result
         finally:
             inkling_adapter.EFFORT = prev
 

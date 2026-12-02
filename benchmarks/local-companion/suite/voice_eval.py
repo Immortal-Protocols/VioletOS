@@ -206,6 +206,77 @@ def run_eval(port: int, model: str = "flint", limit: int | None = None) -> dict:
     return summary
 
 
+CHAT_BENCH_TURNS = (
+    "Hey Violet, good morning!",
+    "What's a quick breakfast idea with oats?",
+    "How many grams in an ounce?",
+    "Tell me a super short pun.",
+    "Why do leaves change color in fall?",
+    "Name three cozy movies.",
+    "What's 18 percent of 50?",
+    "Give me a 3-word pep talk.",
+    "Say goodnight in French.",
+    "Thanks, talk later!",
+)
+
+
+def run_chat_speed_bench(port: int, model: str = "flint") -> dict:
+    """Measure multi-turn KV-cached conversation-only speed (no tools, streaming SSE + nanoattention stats)."""
+    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    chat_sys = (
+        "You are Violet, a fast local voice assistant. Reply in 1 short spoken sentence with plain words."
+    )
+    messages = [{"role": "system", "content": chat_sys}]
+    turns = []
+    for i, user_text in enumerate(CHAT_BENCH_TURNS):
+        messages.append({"role": "user", "content": user_text})
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": 64,
+        }
+        t0 = time.monotonic()
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
+        )
+        with opener.open(req, timeout=30) as r:
+            body = json.load(r)
+        elapsed = time.monotonic() - t0
+        reply = (body["choices"][0]["message"].get("content") or "").strip()
+        na = body.get("nanoattention") or {}
+        usage = body.get("usage") or {}
+        toks = int(usage.get("completion_tokens") or 0)
+        dec_s = float(na.get("decode_seconds") or elapsed)
+        turns.append({
+            "turn": i + 1,
+            "total_ms": round(elapsed * 1000, 1),
+            "prefill_ms": round(float(na.get("prefill_seconds") or 0.0) * 1000, 1),
+            "decode_ms": round(dec_s * 1000, 1),
+            "reused_prefix": int(na.get("reused_prefix_tokens") or 0),
+            "new_prefill": int(na.get("new_prefill_tokens") or 0),
+            "tokens": toks,
+            "tok_s": round(toks / max(0.001, dec_s), 1),
+            "reply": reply,
+        })
+        messages.append({"role": "assistant", "content": reply})
+
+    warm = turns[1:]  # exclude turn 1 cold system prefill
+    warm_totals = sorted(t["total_ms"] for t in warm)
+    warm_prefills = sorted(t["prefill_ms"] for t in warm)
+    warm_toks = sorted(t["tok_s"] for t in warm)
+    return {
+        "cold_turn1_ms": turns[0]["total_ms"],
+        "warm_median_total_ms": warm_totals[len(warm_totals) // 2],
+        "warm_median_prefill_ms": warm_prefills[len(warm_prefills) // 2],
+        "warm_median_tok_s": warm_toks[len(warm_toks) // 2],
+        "turns": turns,
+    }
+
+
 if __name__ == "__main__":
     assert len(CASES) == 40, len(CASES)
     ap = argparse.ArgumentParser(description=__doc__)
@@ -213,8 +284,11 @@ if __name__ == "__main__":
     ap.add_argument("--model", default="flint")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--check", action="store_true", help="Validate case definitions only")
+    ap.add_argument("--chat-bench", action="store_true", help="Run 10-turn KV-cached conversation-only speed benchmark")
     args = ap.parse_args()
     if args.check:
         print(f"Voice eval suite OK: {len(CASES)} cases")
+    elif args.chat_bench:
+        print(json.dumps(run_chat_speed_bench(args.port, args.model), indent=2))
     else:
         print(json.dumps(run_eval(args.port, args.model, args.limit), indent=2))

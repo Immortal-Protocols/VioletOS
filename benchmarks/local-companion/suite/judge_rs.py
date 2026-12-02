@@ -83,7 +83,8 @@ def judge_rust(spec: AppSpec, work: Path) -> tuple[bool, str]:
                                VIOLET_FAKE="1",
                                VIOLET_FAKE_DATA=str(data_dir),
                                VIOLET_FAKE_TRACE=str(trace),
-                               VIOLET_FAKE_EVENTS=ev_str)
+                               VIOLET_FAKE_EVENTS=ev_str,
+                               VIOLET_FAKE_HTTP=spec.http_fixture if spec.http_fixture is not None else "ERR")
                 p = subprocess.run([str(host_bin)], env=run_env, capture_output=True, text=True, timeout=10)
                 if p.returncode != 0:
                     raise AssertionError(f"Rust app exited {p.returncode}: {p.stderr[-400:]}")
