@@ -26,7 +26,7 @@ Set up Rose's Python environment and voice models with `companion/mac/violet_ros
 
 | | |
 | --- | --- |
-| [host.py](violet_rose/host.py) | runs Rose's own server (`rose.app.Server`: listener, speaker, the Codex conductor, tasks, identity, transcripts, life) for the phone, and serves her dashboard and HTTP API on 127.0.0.1 (the window links it) |
+| [host.py](violet_rose/host.py) | runs Rose's own server (`rose.app.Server`: listener, speaker, the Codex conductor, tasks, identity, transcripts, life) for the phone, and serves her dashboard and HTTP API on 127.0.0.1 |
 | [transport.py](violet_rose/transport.py) | Rose's audio transport with the phone at the far end: its microphone in, her speech to its player, the player's reports back |
 | [share.py](violet_rose/share.py) | `share_app`: publishes Python or Rust client sources and the app’s backend as a public GitHub repository with the `violetos` topic, through the Mac's `gh` sign-in |
 | [conductor.py](violet_rose/conductor.py) | her Codex conductor plus VioletOS's app tools (`build_app` as one of her tasks, `open_app`, `list_apps`, `remove_app`, `share_app`); it withholds the tools whose far end is Rose Agent on Android, and keeps her to one app task at a time |

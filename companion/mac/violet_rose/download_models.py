@@ -64,7 +64,7 @@ def main():
         ("mlx-community/parakeet-tdt-0.6b-v3", "Downloading transcription"),
     ):
         download(repo, title, 2)
-    download("gradium/phonon-31m-en", "Downloading voices", 3, ["*.json", "*.safetensors", "*.jinja"])
+    download("gradium/phonon-31m-en", "Downloading voices", 3, ["*.json", "*.safetensors", "*.jinja", "tokenizer.model"])
     download("gradium/phonon-voices", "Downloading voices", 3, [f"voices/{voice}.safetensors" for voice in VOICES])
     (environment / ".violet-voice-models-ready").touch()
     if not args.no_local_chat:
