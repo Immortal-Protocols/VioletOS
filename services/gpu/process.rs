@@ -1,0 +1,107 @@
+//! Isolated EL0 GPU service (component 30): owns Adreno GPU MMIO, SMMU CB0,
+//! and the 48 MiB GPU DRAM window, serving Open Runtime over one endpoint and
+//! a 64 KiB shared payload window.
+
+#[path = "proto.rs"]
+pub mod proto;
+
+use crate::gpu_backend;
+use crate::protocol::{Message, BUSY, DENIED, INVALID, OK};
+
+/// Capability slot of the service's own endpoint (supervisor.c `grant`).
+const SLOT_SERVER: u32 = 1;
+/// Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).
+const OPEN_RUNTIME_BADGE: u32 = 9;
+/// Bound GPU IRQ notification badge (supervisor.c GPU_IRQ_BADGE).
+const GPU_IRQ_BADGE: u32 = 1 << 24;
+/// 64 KiB shared window mapped at GPU_OPEN_WINDOW in supervisor.c.
+const WINDOW_VA: usize = 0x0930_0000;
+
+fn window() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, proto::WINDOW_BYTES) }
+}
+
+pub fn run() -> ! {
+    let mut gpu = gpu_backend::Gpu::init();
+    loop {
+        let (badge, req) = Message::receive(SLOT_SERVER);
+        if badge & GPU_IRQ_BADGE != 0 {
+            gpu.on_irq();
+            // A notification wakeup carries no caller reply cap.
+            if badge == GPU_IRQ_BADGE {
+                continue;
+            }
+        }
+        let reply = if (badge & !GPU_IRQ_BADGE) != OPEN_RUNTIME_BADGE {
+            Message::error(DENIED)
+        } else {
+            dispatch(&mut gpu, &req)
+        };
+        reply.reply();
+    }
+}
+
+fn dispatch(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
+    match req.op {
+        proto::OP_GET_PARAM => match gpu.get_param(req.key) {
+            Some(v) => Message::new(OK, req.key, v as u32).with_arg((v >> 32) as u32),
+            None => Message::error(INVALID),
+        },
+        proto::OP_GEM_NEW => match gpu.gem_new(req.key, req.value) {
+            Some((handle, iova, aligned_size)) => {
+                let mut m = Message::new(OK, handle, iova as u32).with_arg((iova >> 32) as u32);
+                m.data[0..4].copy_from_slice(&aligned_size.to_le_bytes());
+                m
+            }
+            None => Message::error(BUSY),
+        },
+        proto::OP_GEM_CLOSE => {
+            if gpu.gem_close(req.key) {
+                Message::new(OK, req.key, 0)
+            } else {
+                Message::error(INVALID)
+            }
+        }
+        proto::OP_BO_WRITE => {
+            let len = req.arg as usize;
+            if len > proto::WINDOW_BYTES {
+                return Message::error(INVALID);
+            }
+            let win = window();
+            if gpu.bo_write(req.key, req.value, &win[..len]) {
+                Message::new(OK, req.key, req.arg)
+            } else {
+                Message::error(INVALID)
+            }
+        }
+        proto::OP_BO_READ => {
+            let len = req.arg as usize;
+            if len > proto::WINDOW_BYTES {
+                return Message::error(INVALID);
+            }
+            let win = window();
+            if gpu.bo_read(req.key, req.value, &mut win[..len]) {
+                Message::new(OK, req.key, req.arg)
+            } else {
+                Message::error(INVALID)
+            }
+        }
+        proto::OP_SUBMIT => {
+            let nr_cmds = req.key as usize;
+            if nr_cmds == 0 || nr_cmds > proto::MAX_SUBMIT_CMDS {
+                return Message::error(INVALID);
+            }
+            let win = window();
+            match gpu.submit(&win[..nr_cmds * proto::SUBMIT_CMD_BYTES], nr_cmds) {
+                Ok((seqno, rptr_wptr, fsr)) => Message::new(OK, seqno, rptr_wptr).with_arg(fsr),
+                Err(code) => Message::error(code),
+            }
+        }
+        proto::OP_WAIT_FENCE => {
+            let (ok, done, status, fsr) = gpu.wait_fence(req.key, req.value);
+            let op = if ok { OK } else { BUSY };
+            Message::new(op, done, status).with_arg(fsr)
+        }
+        _ => Message::error(INVALID),
+    }
+}

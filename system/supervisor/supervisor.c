@@ -65,7 +65,7 @@ struct process {
 // Camera (25) serves the image sensors to the Open Runtime.
 enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = COUNT + 9,
        CAMERA = COUNT + 10,
-       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 5, LANE_BASE = 0x07400000,
+       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 6, LANE_BASE = 0x07400000,
        RUNTIME_AUDIO_SLOT = 2, AUDIO_POWER_SLOT = 6, CAMERA_POWER_SLOT = 6,
        // Badges 16 and up mean faults, so Audio's and Camera's supervisor
        // requests use app identities that never hold the lifecycle endpoint.
@@ -174,6 +174,14 @@ enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_SLOT_TCB = 12,
 enum { FILES = NET + 1, OPEN_SLOT_FILES = 27, FILES_SLOT_RUNTIME = 2, FILES_SLOT_TCB = 12, FILES_RUNTIME_BADGE = 3,
        FILES_WINDOW = 0x09300000, FILES_STORAGE_WINDOW = 0x09310000, OPEN_FILES_WINDOW = 0x091b0000,
        FILES_WINDOW_PAGES = 16 };
+// Optional EL0 GPU service (30, services/gpu/), AArch64 only when built with
+// a GPU backend (Fogona --gpu-firmware). Owns GPU MMIO, SMMU CB0, and the
+// 48 MiB GPU DRAM window; Open Runtime talks to it over OPEN_SLOT_GPU + a
+// 64 KiB shared window for /dev/dri/renderD128 (drm/msm).
+enum { GPU = FILES + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
+       GPU_IRQ_GIC = 209, GPU_IRQ_BADGE = 1u << 24,
+       GPU_OPEN_WINDOW = 0x09300000, OPEN_GPU_WINDOW = 0x091c0000,
+       GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
 // its image may run on up to 0x1a0000 (640 KiB), still below its IPC buffer
@@ -259,7 +267,7 @@ static void give_time(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep) {
 #endif
 // The Open Runtime's timer interrupt handler and Touch's (handset), deleted
 // before the system is rebuilt.
-static seL4_CPtr open_timer_handler, touch_irq_handler;
+static seL4_CPtr open_timer_handler, touch_irq_handler, gpu_irq_handler;
 // The supervisor's heartbeat, in the last word of Touch's ring page (mapped
 // here at 0x0970a000 while it exists): counted on every health tick, and
 // Touch kicks the SoC watchdog only while it moves (platform/sel4/include/
@@ -378,7 +386,7 @@ static unsigned package_version(const struct package *p) {
 // below the stack at 0x13e000 (Runtime: 0x38000, under its larger stack).
 static bool own_stack(unsigned id) {
   return id == TOUCH || id == DISPLAY || id == STORAGE || id == RADIO || id == POWER ||
-         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES;
+         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES || id == GPU;
 }
 static unsigned package_window(unsigned id) {
   return id == RUNTIME ? 0x38000 : id == OPEN_RT ? OPEN_WINDOW : own_stack(id) ? SERVICE_WINDOW : 0x3e000;
@@ -417,7 +425,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
   if (p->id == RADIO && p->abi == (5 | ABI_ARCH)) abi_ok = true;
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
-  allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT || p->id == FILES));
+  allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT || p->id == FILES || p->id == GPU));
 #ifdef VIOLET_MOTO
   allowed_id |= p->id == USB_DIAG;
 #endif
@@ -526,6 +534,7 @@ static bool parse(const struct archive *a, unsigned limit) {
   procs[NET].package = found[NET];
   procs[BT].package = found[BT];
   procs[FILES].package = found[FILES];
+  procs[GPU].package = found[GPU];
   return true;
 }
 static void grant(struct task *t, unsigned slot, seL4_CPtr ep, unsigned badge,
@@ -1174,6 +1183,7 @@ static const char *title(const struct package *p) {
   if (p->id == NET) return "NETWORK BRIDGE\0";
   if (p->id == BT) return "BLUETOOTH\0\0\0\0\0\0";
   if (p->id == FILES) return "FILE BRIDGE\0\0\0\0";
+  if (p->id == GPU) return "GPU\0\0\0\0\0\0\0\0\0\0\0\0";
   if (p->id == AUDIO) return audio_name;
   if (p->id == OPEN_RT) return open_name;
   return p->id >= 11 ? (const char *)p->bytes + p->size - 16 : names[p->id];
@@ -1192,7 +1202,7 @@ static bool update_catalog(unsigned id, bool remove) {
   if (remove && id >= STORAGE && id <= POWER) return false;
 #endif
   bool known = (id > 0 && id < COUNT && id != PACKAGES) || id == AUDIO || id == OPEN_RT || id == CAMERA;
-  known |= id == SENTINEL || id == PROCMGR || (VM_AARCH64 && (id == NET || id == BT || id == FILES));
+  known |= id == SENTINEL || id == PROCMGR || (VM_AARCH64 && (id == NET || id == BT || id == FILES || id == GPU));
   // The Open Runtime does not run without the Sentinel, the process manager
   // and (AArch64) the network bridge, the Bluetooth service and the file bridge (parse): they stay.
   if (remove && (id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES) && procs[OPEN_RT].package) return false;
@@ -1213,7 +1223,7 @@ static bool update_catalog(unsigned id, bool remove) {
     return false;
   unsigned count = 0, length = 0;
   for (unsigned i = 1; i < TOTAL; i++) {
-    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR && i != NET && i != BT && i != FILES) continue;
+    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR && i != NET && i != BT && i != FILES && i != GPU) continue;
     const struct package *p = i == id ? (remove ? 0 : inbox) : procs[i].package;
     if (!p || i == PACKAGES)
       continue;
@@ -2004,7 +2014,7 @@ static void wire(void) {
   // and become permanent (until power-off) once this one has run healthy.
   package_floor_begin();
   for (unsigned id = 1; id < TOTAL; id++)
-    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES) &&
+    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES || id == GPU) &&
         id != PACKAGES && procs[id].package)
       package_floor_ran(id, package_version(procs[id].package));
   if (source && catalog_floors)
@@ -2128,6 +2138,36 @@ static void wire(void) {
         unsigned frame = create(ram, seL4_ARM_SmallPageObject);
         map_shared(frame, &procs[FILES].task, FILES_WINDOW + i * PAGE, seL4_AllRights);
         map_shared(frame, &procs[OPEN_RT].task, OPEN_FILES_WINDOW + i * PAGE, seL4_AllRights);
+      }
+    }
+  }
+  if (procs[GPU].package && procs[OPEN_RT].package) {
+    prepare_process(GPU);
+    procs[GPU].ep = create(ram, seL4_EndpointObject);
+    grant(&procs[GPU].task, 1, procs[GPU].ep, 0, true);
+    check(seL4_TCB_SetPriority(procs[GPU].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+#ifdef VIOLET_FOGONA
+    seL4_CPtr gpu_note = create(ram, seL4_NotificationObject);
+    seL4_CPtr gpu_badged = next_slot++, gpu_irq = next_slot++;
+    check(seL4_CNode_Mint(seL4_CapInitThreadCNode, gpu_badged, SEL4_DEPTH,
+                          seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH,
+                          seL4_AllRights, GPU_IRQ_BADGE));
+    if (!seL4_IRQControl_GetTrigger(seL4_CapIRQControl, GPU_IRQ_GIC, 0,
+                                    seL4_CapInitThreadCNode, gpu_irq, SEL4_DEPTH)) {
+      gpu_irq_handler = gpu_irq;
+      if (!seL4_IRQHandler_SetNotification(gpu_irq, gpu_badged) &&
+          !seL4_TCB_BindNotification(procs[GPU].task.thread, gpu_note)) {
+        check(seL4_CNode_Copy(procs[GPU].task.caps, GPU_SLOT_IRQ, CAP_BITS,
+                              seL4_CapInitThreadCNode, gpu_irq, SEL4_DEPTH, seL4_AllRights));
+      }
+    }
+#endif
+    if (procs[OPEN_RT].task.pd) {
+      grant(&procs[OPEN_RT].task, OPEN_SLOT_GPU, procs[GPU].ep, OPEN_RUNTIME_BADGE, false);
+      for (unsigned i = 0; i < GPU_OPEN_PAGES; i++) {
+        unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+        map_shared(frame, &procs[GPU].task, GPU_OPEN_WINDOW + i * PAGE, seL4_AllRights);
+        map_shared(frame, &procs[OPEN_RT].task, OPEN_GPU_WINDOW + i * PAGE, seL4_AllRights);
       }
     }
   }
@@ -2644,6 +2684,10 @@ static void dismantle(void) {
   if (touch_irq_handler) {
     seL4_CNode_Delete(seL4_CapInitThreadCNode, touch_irq_handler, SEL4_DEPTH);
     touch_irq_handler = 0;
+  }
+  if (gpu_irq_handler) {
+    seL4_CNode_Delete(seL4_CapInitThreadCNode, gpu_irq_handler, SEL4_DEPTH);
+    gpu_irq_handler = 0;
   }
 #if defined(VIOLET_MOTO) && VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
   if (ovl_irq_handler) {

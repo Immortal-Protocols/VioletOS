@@ -341,6 +341,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         radio_backend=HERE / "radio.rs", radio_objects=radio_objects,
         audio_backend=HERE / "audio.rs" if daily_audio else None,
         camera_backend=HERE / "camera.rs",
+        gpu_backend=HERE / "gpu.rs" if gpu_firmware is not None else None,
     )
 
     # 2. Build the Supervisor root task with built-in catalog and Fogona board wiring.
@@ -393,14 +394,29 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     initfs_path = out / "initfs.cpio"
     if not (skip_initfs and initfs_path.exists()):
         saved_skip = os.environ.get("VIOLET_OPEN_SKIP")
+        saved_extra = os.environ.get("VIOLET_OPEN_EXTRA_APPS")
         if saved_skip is None:
             os.environ["VIOLET_OPEN_SKIP"] = "ladybird"
+        if gpu_firmware is not None:
+            gpu_apps = str(HERE / "gpu-apps")
+            os.environ["VIOLET_OPEN_EXTRA_APPS"] = (
+                f"{saved_extra}:{gpu_apps}" if saved_extra else gpu_apps
+            )
         try:
             from build_initfs import main as build_initfs
             build_initfs(initfs_path, arch=ARCH, bundle_python=True, compress=True)
         finally:
             if saved_skip is None:
                 os.environ.pop("VIOLET_OPEN_SKIP", None)
+            if gpu_firmware is not None:
+                if saved_extra is None:
+                    os.environ.pop("VIOLET_OPEN_EXTRA_APPS", None)
+                else:
+                    os.environ["VIOLET_OPEN_EXTRA_APPS"] = saved_extra
+        if gpu_firmware is not None:
+            built_gputest = out / "initfs-build/gputest"
+            if built_gputest.exists():
+                shutil.copy2(built_gputest, out / "gputest")
 
     # 4. Link the fogona ARM64 Image loader embedding kernel.elf, root.bin, initfs.cpio, vrk.bin,
     #    and (when extracted from stock firmware) the Chipone ICNL9916C SRAM touch firmware.

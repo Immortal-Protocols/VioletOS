@@ -326,14 +326,14 @@ impl Runtime {
     }
 
     // ---- app memory helpers ----
-    fn rd(&mut self, i: usize, va: Va, len: usize) -> Option<Vec<u8>> {
+    pub(super) fn rd(&mut self, i: usize, va: Va, len: usize) -> Option<Vec<u8>> {
         let app = self.apps[i].as_mut()?;
         // `len` is the app's word: checked against its regions before any
         // of the runtime's heap is spent on it (vma.rs `buffer`).
         let mut v = super::vma::buffer(&app.space.vmas, va, len)?;
         app.space.read(&mut self.k, &mut self.pool, va, &mut v).then_some(v)
     }
-    fn wr(&mut self, i: usize, va: Va, data: &[u8]) -> bool {
+    pub(super) fn wr(&mut self, i: usize, va: Va, data: &[u8]) -> bool {
         let app = self.apps[i].as_mut().unwrap();
         app.space.write(&mut self.k, &mut self.pool, va, data)
     }
@@ -938,6 +938,9 @@ impl Runtime {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
+                if matches!(p.as_str(), "/dev/dri/renderD128" | "/dev/violet/gpu") {
+                    return Done(if super::gpu::present() { 0 } else { ENOENT });
+                }
                 Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { 0 } else { ENOENT })
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
@@ -1485,6 +1488,22 @@ impl Runtime {
             "/dev/null" => Kind::Null,
             "/dev/urandom" | "/dev/random" => Kind::Random,
             "/dev/tty" | "/dev/stdout" | "/dev/stderr" | "/dev/console" => Kind::Log,
+            "/dev/dri/renderD128" | "/dev/violet/gpu" => {
+                if !super::gpu::present() {
+                    return Done(ENOENT);
+                }
+                Kind::Gpu(Rc::new(RefCell::new(super::gpu::GpuClient::new(i))))
+            }
+            "/dev/dri" => {
+                if flags & O_ACCMODE != 0 {
+                    return Done(EISDIR);
+                }
+                let mut entries = Vec::new();
+                if super::gpu::present() {
+                    entries.push((String::from("renderD128"), false));
+                }
+                Kind::Dir { path, entries, pos: 0 }
+            }
             "/proc/self/fd" => {
                 let entries: Vec<(String, bool)> = self.apps[i]
                     .as_ref()
@@ -1789,6 +1808,13 @@ impl Runtime {
     fn ioctl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32, ptr: Va) -> Outcome {
         let _ = arg;
         let Some(f) = self.file(i, fd) else { return Done(EBADF) };
+        let gpu_client = match &f.borrow().kind {
+            Kind::Gpu(client) => Some(client.clone()),
+            _ => None,
+        };
+        if let Some(client) = gpu_client {
+            return Done(client.borrow_mut().ioctl(self, i, cmd, ptr));
+        }
         let is_screen = matches!(f.borrow().kind, Kind::Screen);
         match cmd {
             0x5601 if is_screen => {
@@ -1949,6 +1975,27 @@ impl Runtime {
         }
         if flags & MAP_ANONYMOUS == 0 {
             let Some(f) = self.file(i, fd) else { return Done(EBADF) };
+            let gpu_shm = match &f.borrow().kind {
+                Kind::Gpu(client) => client.borrow().find_bo_by_offset(u64::from(offset)),
+                _ => None,
+            };
+            if let Some((shm, bo_off)) = gpu_shm {
+                let mapped = if bo_off % shm.page != 0 || start % shm.page != 0 {
+                    Err(EINVAL)
+                } else {
+                    let first = bo_off / shm.page;
+                    let count = len.div_ceil(shm.page).min(shm.size().div_ceil(shm.page).saturating_sub(first));
+                    let app = self.apps[i].as_mut().unwrap();
+                    if count == 0 { Ok(()) } else { app.space.map_shm(start, &shm, first, count) }
+                };
+                match mapped {
+                    Ok(()) => return address_answer(start),
+                    Err(e) => {
+                        self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, start, start + len);
+                        return Done(e);
+                    }
+                }
+            }
             let memfd = match &f.borrow().kind {
                 Kind::MemFd { shm, seals } => Some((shm.clone(), *seals.borrow())),
                 _ => None,
@@ -2118,6 +2165,13 @@ impl Runtime {
     fn stat_path(&mut self, i: usize, path: &str, buf: Va) -> i32 {
         if let Err(e) = self.path_allowed(i, path, false) {
             return e; // policy (manifest.rs): another app's files do not exist
+        }
+        if matches!(path, "/dev/dri/renderD128" | "/dev/violet/gpu") {
+            return if super::gpu::present() {
+                self.put_stat(i, fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: 0x6472_6980 }, buf)
+            } else {
+                ENOENT
+            };
         }
         match self.fs.stat_as(&self.who(i, path), path) {
             Some(st) => self.put_stat(i, st, buf),

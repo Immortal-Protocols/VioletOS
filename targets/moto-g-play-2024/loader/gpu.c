@@ -380,9 +380,9 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
         uint64_t attr = ((p >= 16u && p < 32u) || p >= 64u) ? page_rx : page_rw;
         l3_gpu0[p] = pa | attr;
     }
-    for (uint32_t b = 1u; b < 8u; ++b) {
+    for (uint32_t b = 1u; b < 24u; ++b) {
         uint64_t pa = 0xf1000000ull + ((uint64_t)b << 21);
-        l2_gpu[gpu_l2_idx + b] = pa | (3ull << 53) | blk_rw;
+        l2_gpu[gpu_l2_idx + b] = pa | blk_rw;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 

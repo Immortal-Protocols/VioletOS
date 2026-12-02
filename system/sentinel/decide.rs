@@ -190,7 +190,7 @@ pub fn ask(profile: &Profile, grants: &Grants, owner: &str, cap: Cap) -> Decisio
 pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
     let Some(node) = path.strip_prefix("/dev/violet/") else { return Ok(None) };
     match node {
-        "screen" | "events" | "sys" => Ok(None),
+        "screen" | "events" | "sys" | "gpu" => Ok(None),
         "audio" => Ok(Some(Cap::AudioOut)),
         "mic" => Ok(Some(Cap::Mic)),
         "camera" => Ok(Some(Cap::Camera)),
@@ -247,7 +247,7 @@ pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Res
     let under = |root: &str| path.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/'));
     if let Some(r) = under("/dev") {
         // Device nodes (which need `device_cap`); nothing new can be made here.
-        let node = matches!(r, "/null" | "/urandom" | "/random" | "/tty" | "/stdout" | "/stderr" | "/console") || r.starts_with("/violet/");
+        let node = matches!(r, "/null" | "/urandom" | "/random" | "/tty" | "/stdout" | "/stderr" | "/console" | "/dri/renderD128") || r.starts_with("/violet/");
         return if write && !node { refuse(true) } else { Ok(()) };
     }
     for root in ["/tmp", "/data"] {
