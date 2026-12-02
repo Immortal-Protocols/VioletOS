@@ -4,6 +4,7 @@
 pub mod art;
 pub mod look;
 pub mod looks;
+pub mod motes;
 pub mod orb;
 pub mod parts;
 pub mod spring;

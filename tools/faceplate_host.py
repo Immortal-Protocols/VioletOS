@@ -37,10 +37,10 @@ TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP, LIFECYCLE, TEXT = 1, 2, 3, 7, 8
 
 def reference_dir():
     # A copy of the handoff at the round that is being built (for example
-    # `git archive <commit> handoff/screens | tar -x -C build/faceplate-reference-0.16`)
+    # `git archive <commit> handoff/screens | tar -x -C build/faceplate-reference-0.17`)
     # comes before the design's working folder, whose pictures change as the design goes on.
     here = os.environ.get("FACEPLATE")
-    for candidate in ([Path(here)] if here else []) + [ROOT / "build/faceplate-reference-0.16", ROOT.parent / "faceplate", Path.home() / "Desktop/CLAUDE CODE/faceplate"]:
+    for candidate in ([Path(here)] if here else []) + [ROOT / "build/faceplate-reference-0.17", ROOT / "build/faceplate-reference-0.16", ROOT.parent / "faceplate", Path.home() / "Desktop/CLAUDE CODE/faceplate"]:
         if (candidate / "handoff/screens/index.json").exists():
             return candidate
     raise SystemExit("Set FACEPLATE to the faceplate repository")

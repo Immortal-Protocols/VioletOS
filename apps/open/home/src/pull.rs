@@ -55,6 +55,13 @@ pub fn drawn(d: f32) -> f32 {
     (if d <= free { d } else { free + rubberband(d - free, BAND) }) / r
 }
 
+/// How far Home has given way to what is found (`c` in os/shell.js, round 17): with the
+/// field pulled, already under the finger; with the field always there, only once search opens.
+pub fn gives_way(sp: f32, go: f32) -> f32 {
+    let go = go.clamp(0.0, 1.0);
+    if always() { go } else { go.max(smoothstep(0.3, 0.95, sp)) }
+}
+
 /// Does a release at `sp` with the finger's speed (px a second, downward) open search.
 pub fn opens(sp: f32, velocity: f32) -> bool {
     sp + project(velocity, gesture::DECELERATION_FAST) / reach() > threshold()
@@ -198,16 +205,23 @@ impl Pull {
         let bar_alpha = if pull { (256.0 * smoothstep(0.0, 0.4, v)).round() as u32 } else { 256 };
         let bar_shift = if pull { fp::px(y - reach()) } else { shift };
         let (bar_top, bar_bottom) = (fp::px(FIELD_Y), fp::px(FIELD_Y + size::CONTROL_MD));
-        // the tiles are drawn down with the field; when search opens they make room
+        // c: how far Home has given way to what is found. Round 17: not only once the finger
+        // has let go. While the field is pulled down the tiles already fade and the four small
+        // pictures under the field come, so at the mark where letting go opens search (0.62)
+        // Home is all but gone.
+        let c = gives_way(v, g);
+        // the tiles are drawn down with the field; they step back, drop away or are cut
         let mode = look.settings.get("searchMove");
         let (scale, tiles_shift, tile_alpha) = match mode {
-            "cut" => (1.0, shift, if g > 0.5 { 0 } else { 256 }),
+            "cut" => (1.0, shift, if c > 0.5 { 0 } else { 256 }),
             "drop" => (1.0, shift + fp::px(smoothstep(0.1, 1.0, g) * (device::HANDSET.height - 88.0)), 256),
-            _ => (1.0 - 0.06 * g, shift + fp::px(14.0 * g), (256.0 * (1.0 - smoothstep(0.05, 0.6, g))).round() as u32),
+            _ => (1.0 - 0.06 * c, shift + fp::px(14.0 * c), (256.0 * (1.0 - smoothstep(0.05, 0.6, c))).round() as u32),
         };
-        let tile_alpha = if g > 0.995 { 0 } else { tile_alpha };
-        let found_alpha = (256.0 * smoothstep(0.4, 1.0, g)).round() as u32;
-        let found_shift = fp::px((1.0 - smoothstep(0.2, 1.0, g)) * 16.0);
+        let tile_alpha = if c > 0.995 { 0 } else { tile_alpha };
+        // what is found hangs under the field and goes where the field goes: down past its
+        // place when Home is pulled far, up and away with it when search closes
+        let found_alpha = (256.0 * smoothstep(0.25, 0.85, c)).round() as u32;
+        let found_shift = fp::px((1.0 - smoothstep(0.2, 1.0, c)) * 16.0) + bar_shift;
         let kb_top = violet::keyboard::TOP;
         let kb_shift = ((H as i32 - kb_top) as f32 * (1.0 - self.keyboard.value.clamp(0.0, 1.0))).round() as i32;
         // the tiles step back about a point a fifth of the way down
@@ -284,6 +298,26 @@ mod tests {
         assert!((more - 100.0 * 260.0 * 0.55 / (260.0 + 55.0)).abs() < 1e-3);
         // and there is no stop
         assert!(drawn(r + 400.0) > drawn(r + 300.0));
+    }
+
+    #[test]
+    fn home_gives_way_under_the_finger() {
+        wear(settings_from(&[]));
+        // nothing yet for the first third of the pull …
+        assert_eq!(gives_way(0.3, 0.0), 0.0);
+        // … at the mark where letting go opens search the tiles are at about a tenth
+        let c = gives_way(0.62, 0.0);
+        let tiles = 1.0 - smoothstep(0.05, 0.6, c);
+        assert!((0.05..0.2).contains(&tiles), "{tiles}");
+        // … and the four small pictures a third in
+        let found = smoothstep(0.25, 0.85, c);
+        assert!((0.25..0.45).contains(&found), "{found}");
+        // once search is open it is open, wherever the field is on its way
+        assert_eq!(gives_way(0.1, 1.0), 1.0);
+        // with the field always on Home the tiles stay until search opens
+        wear(settings_from(&[("searchBar", "always")]));
+        assert_eq!(gives_way(0.9, 0.0), 0.0);
+        wear(settings_from(&[]));
     }
 
     #[test]

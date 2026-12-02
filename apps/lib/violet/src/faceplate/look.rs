@@ -36,7 +36,8 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("home", &["bento", "index"]),
     ("status", &["on", "off"]),
     ("agentLook", &["bars", "wave", "gauge", "lamp"]),
-    ("agentForm", &["voices", "line", "orb", "ring", "grain"]),
+    // (voices is the default; Settings lists them in the reference's order, motes first)
+    ("agentForm", &["voices", "motes", "line", "orb", "ring", "grain"]),
     ("agentShade", &["grey", "warm"]),
     ("switchStyle", &["ink", "tight", "slim", "soft"]),
     ("recKeys", &["words", "icons"]),

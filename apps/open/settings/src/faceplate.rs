@@ -258,7 +258,9 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         ],
         Page::AgentLook => vec![
             seg("agentLook", "Its voice is drawn as", Some("The agent is orange. Your own voice is ink.")),
-            seg("agentForm", "At the top it is", Some("Two voices, left and right; one line; or one figure of fine points that a voice runs over: a sphere, a ring of dust, a ball in halftone.")),
+            // (round 17: six forms, as a list, in the reference's order)
+            pick("agentForm", "At the top it is", ["motes", "voices", "line", "orb", "ring", "grain"].iter().map(|o| o.to_string()), s.get("agentForm")),
+            Part::Note("Motes: fine particles in the two top corners, the agent at the left in orange, you at the right. Voices: two voices, left and right. Or one line, or one figure of fine points that a voice runs over: a sphere, a ring of dust, a ball in halftone."),
             seg("agentShade", "The tone of its screen", None),
         ],
         Page::Parts => vec![
@@ -435,7 +437,7 @@ impl Menu {
                     (Row::new(name).value(value).trail(Trail::Chevron), Act::Open(at))
                 })
                 .collect();
-            return if rows.is_empty() { vec![Part::Note("No setting called that. Try a shorter word.")] } else { vec![Part::Rows { label: None, rows }] };
+            return if rows.is_empty() { vec![Part::Note("Nothing found")] } else { vec![Part::Rows { label: None, rows }] };
         }
         page(self.page(), st)
     }
