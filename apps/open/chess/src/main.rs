@@ -1,80 +1,291 @@
+//! Chess for two on one handset, as Faceplate draws it (os/apps/chess.js; HANDOFF 7, and
+//! round 14 for the two bars): Black's bar, the board, White's bar, centred in the height
+//! that is left; in the deck how the two sit and New game. The rules are in rules.rs.
+mod motion;
 mod rules;
+
+use motion::blend;
 use rules::{side, Move, Position};
 use std::time::{Duration, Instant};
 use violet::{
     device,
-    faceplate::{self as fp, Typography},
-    Canvas, Screen,
+    faceplate::{
+        self as fp,
+        parts::{self, Tone, FULL, H},
+        spring::Motion,
+        tokens::{self, layout, size, space, spring},
+        Style, Typography,
+    },
+    Canvas, Color, Rect, Screen,
 };
 
-const BOARD_Y: f32 = 176.;
-const CELL: f32 = 42.;
-fn square(x: f32, y: f32) -> Option<usize> {
-    ((12. ..348.).contains(&x) && (BOARD_Y..BOARD_Y + 8. * CELL).contains(&y))
-        .then(|| ((y - BOARD_Y) / CELL) as usize * 8 + ((x - 12.) / CELL) as usize)
+// ---------------------------------------------------------------- measures (chess.js)
+
+/// A piece on the board, as a share of its square.
+const ON_SQUARE: f32 = 0.76;
+/// A dot of a figure, as a share of its pitch (the radius the reference draws).
+const FIG_DOT: f32 = 0.38;
+/// The last move: how much orange the square it left and the square it reached take.
+const LAST_FROM: f32 = 0.20;
+const LAST_TO: f32 = 0.46;
+/// The name of the side to move is set a weight heavier.
+const NAME_LIT: u16 = 500;
+/// The bar over a piece that may be taken: this far in from either side of its square.
+const TAKE_INSET: f32 = 0.22;
+/// The pieces a pawn may become, in the order of the sheet.
+const BECOMES: [u8; 4] = *b"qrbn";
+/// The sheet's grab line, and how far beyond its own height it starts and ends (sheet.js).
+const GRAB: (f32, f32) = (space::S32, space::S4);
+const SHEET_BEYOND: f32 = space::S8;
+
+fn safe_bottom() -> f32 {
+    tokens::device::HANDSET.safe_bottom
 }
-fn center(sq: usize) -> (f32, f32) {
-    (
-        33. + (sq % 8) as f32 * CELL,
-        BOARD_Y + 21. + (sq / 8) as f32 * CELL,
-    )
+
+/// Where the parts of the screen stand: the tops of Black's bar, the board, White's bar,
+/// the choice of seats and New game.
+struct Table {
+    black: f32,
+    board: f32,
+    white: f32,
+    seats: f32,
+    new_game: f32,
+    /// The height of a bar and of New game; the side of a square.
+    bar: f32,
+    cell: f32,
 }
-fn fig(cv: &mut Canvas, piece: u8, cx: f32, cy: f32, size: f32, flip: bool, color: u32) {
-    let rows: [u16; 9] = match piece.to_ascii_lowercase() {
+
+fn table() -> Table {
+    let bar = fp::look().control_lg;
+    let new_game = H - safe_bottom() - bar;
+    let seats = new_game - layout::SEAM - size::CONTROL_MD;
+    // the display zone: 8 under the band, down to its own foot over the deck
+    let (top, foot) = (parts::TOP + space::S8, seats - layout::SEAM - layout::STACK_LG);
+    let high = bar + layout::SEAM + FULL + layout::SEAM + bar;
+    let black = top + (foot - top - high) / 2.0;
+    let board = black + bar + layout::SEAM;
+    Table { black, board, white: board + FULL + layout::SEAM, seats, new_game, bar, cell: FULL / 8.0 }
+}
+
+impl Table {
+    fn square(&self, x: f32, y: f32) -> Option<usize> {
+        let (left, top) = (layout::MARGIN, self.board);
+        ((left..left + FULL).contains(&x) && (top..top + FULL).contains(&y)).then(|| ((y - top) / self.cell) as usize * 8 + ((x - left) / self.cell) as usize)
+    }
+
+    fn center(&self, sq: usize) -> (f32, f32) {
+        (layout::MARGIN + ((sq % 8) as f32 + 0.5) * self.cell, self.board + ((sq / 8) as f32 + 0.5) * self.cell)
+    }
+
+    /// The top of the row of pieces a pawn may become, and the side of one of its keys.
+    fn becomes(&self, offset: f32) -> (f32, f32) {
+        let key = fp::look().key;
+        (H - safe_bottom().max(layout::MARGIN) - key + offset, (FULL - 3.0 * layout::SEAM) / 4.0)
+    }
+
+    /// How far the sheet travels to be gone.
+    fn sheet_travel(&self) -> f32 {
+        GRAB.1 + space::S4 + layout::SEAM_TIGHT + fp::look().key + safe_bottom().max(layout::MARGIN) + SHEET_BEYOND
+    }
+}
+
+/// The rook that moves with a king that castles: (from, to). The rules keep it to themselves.
+fn rook_of(piece: u8, m: Move) -> Option<(usize, usize)> {
+    (piece.to_ascii_lowercase() == b'k' && m.from.abs_diff(m.to) == 2).then(|| {
+        let row = m.from / 8 * 8;
+        (if m.to > m.from { row + 7 } else { row }, (m.from + m.to) / 2)
+    })
+}
+
+/// A figure in dots on a 9 by 9 matrix (`FIG` in chess.js), bit 0 the leftmost column.
+fn figure(piece: u8) -> Option<[u16; 9]> {
+    Some(match piece.to_ascii_lowercase() {
         b'p' => [0, 0, 16, 56, 56, 16, 56, 124, 254],
         b'r' => [0, 186, 254, 124, 124, 124, 124, 254, 511],
         b'n' => [24, 60, 126, 119, 243, 248, 252, 254, 511],
         b'b' => [16, 56, 108, 124, 56, 56, 124, 254, 511],
         b'q' => [341, 341, 254, 254, 124, 124, 254, 254, 511],
         b'k' => [16, 56, 16, 238, 511, 254, 124, 254, 511],
-        _ => return,
-    };
-    let lit = |x: i32, y: i32| {
-        (0..9).contains(&x) && (0..9).contains(&y) && rows[y as usize] & (1 << x) != 0
-    };
-    let pitch = size / 9.;
-    for y in 0..9 {
-        for x in 0..9 {
-            if !lit(x, y)
-                || (piece.is_ascii_uppercase()
-                    && lit(x - 1, y)
-                    && lit(x + 1, y)
-                    && lit(x, y - 1)
-                    && lit(x, y + 1))
-            {
+        _ => return None,
+    })
+}
+
+/// Is a dot of a figure drawn: black is the whole figure, white the same figure as its
+/// outline only (a dot is left out when all four of its neighbours are lit).
+fn dot(rows: &[u16; 9], white: bool, x: i32, y: i32) -> bool {
+    let lit = |x: i32, y: i32| (0..9).contains(&x) && (0..9).contains(&y) && rows[y as usize] & (1 << x) != 0;
+    lit(x, y) && !(white && lit(x - 1, y) && lit(x + 1, y) && lit(x, y - 1) && lit(x, y + 1))
+}
+
+/// A disc by the area of each pixel it covers, as the reference's browser fills a circle
+/// (device pixels). The canvas's own circle weighs a pixel by the distance of its middle,
+/// which leaves the outermost pixels of a lamp a shade short of its tone.
+fn disc(cv: &mut Canvas, cx: f32, cy: f32, r: f32, color: Color) {
+    const N: i32 = 4;
+    let reach = std::f32::consts::FRAC_1_SQRT_2;
+    let clip = cv.clip();
+    for y in ((cy - r).floor() as i32).max(clip.y0)..((cy + r).ceil() as i32).min(clip.y1) {
+        for x in ((cx - r).floor() as i32).max(clip.x0)..((cx + r).ceil() as i32).min(clip.x1) {
+            let d = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+            if d >= r + reach {
                 continue;
             }
-            let dir = if flip { -1. } else { 1. };
-            cv.circle(
-                (cx + dir * (x - 4) as f32 * pitch) * fp::SCALE,
-                (cy + dir * (y - 4) as f32 * pitch) * fp::SCALE,
-                0.38 * pitch * fp::SCALE,
-                color,
-            );
+            let covered = if d <= r - reach {
+                1.0
+            } else {
+                // the pixel is cut by the edge: count the points of a fine grid that lie inside
+                let inside = (0..N * N).filter(|i| {
+                    let (sx, sy) = (x as f32 + ((i % N) as f32 + 0.5) / N as f32, y as f32 + ((i / N) as f32 + 0.5) / N as f32);
+                    (sx - cx).powi(2) + (sy - cy).powi(2) <= r * r
+                });
+                inside.count() as f32 / (N * N) as f32
+            };
+            cv.blend(x, y, color, covered);
         }
     }
 }
+
+/// Draw a piece in a box `side` square round (cx, cy), at `scale` of its size about its
+/// middle; `turned` by half a turn to face Black. The box stands on whole device pixels, as
+/// the reference's browser sets a drawing; the dots in it do not.
+#[allow(clippy::too_many_arguments)]
+fn fig(cv: &mut Canvas, piece: u8, cx: f32, cy: f32, side: f32, scale: f32, turned: bool, color: Color) {
+    let Some(rows) = figure(piece) else { return };
+    let half = side * fp::SCALE / 2.0;
+    let (mx, my) = ((cx * fp::SCALE - half).round() + half, (cy * fp::SCALE - half).round() + half);
+    let pitch = side / 9.0 * scale * fp::SCALE;
+    let way = if turned { -1.0 } else { 1.0 };
+    for y in 0..9 {
+        for x in 0..9 {
+            if dot(&rows, piece.is_ascii_uppercase(), x, y) {
+                cv.circle(mx + way * (x - 4) as f32 * pitch, my + way * (y - 4) as f32 * pitch, FIG_DOT * pitch, color);
+            }
+        }
+    }
+}
+
+/// The scrim under the sheet, weighed as the reference's browser weighs it (both terms in
+/// whole 255ths, each rounded), so that what shows through has the reference's exact tones.
+fn veil(cv: &mut Canvas, area: Rect, tone: Color, share: f32) {
+    let a = (((tone >> 24) & 0xff) as f32 * share.clamp(0.0, 1.0)).round() as u32;
+    if a == 0 {
+        return;
+    }
+    let part = |v: u32, w: u32| (v * w + 127) / 255;
+    let over = [16, 8, 0].map(|shift| part((tone >> shift) & 0xff, a));
+    let area = area.intersect(cv.clip());
+    for y in area.y0..area.y1 {
+        let row = y as usize * violet::W;
+        for px in &mut cv.px[row + area.x0 as usize..row + area.x1 as usize] {
+            let under = *px;
+            let mut out = 0xff00_0000;
+            for (i, shift) in [16, 8, 0].into_iter().enumerate() {
+                out |= (over[i] + part((under >> shift) & 0xff, 255 - a)).min(255) << shift;
+            }
+            *px = out;
+        }
+    }
+}
+
+fn ms(since: Instant) -> f32 {
+    since.elapsed().as_secs_f32() * 1000.0
+}
+
+// ---------------------------------------------------------------- the game
+
+/// A bar on its way between put out (0) and lit (1).
+#[derive(Clone, Copy)]
+struct Fade {
+    from: f32,
+    to: f32,
+    at: Instant,
+}
+
+impl Fade {
+    fn at(value: f32) -> Self {
+        Self { from: value, to: value, at: Instant::now() }
+    }
+    fn value(&self) -> f32 {
+        self.from + (self.to - self.from) * motion::turn(ms(self.at))
+    }
+    fn aim(&mut self, to: f32) {
+        if self.to != to {
+            *self = Self { from: self.value(), to, at: Instant::now() };
+        }
+    }
+    fn moving(&self) -> bool {
+        self.from != self.to && ms(self.at) < motion::TURN_MS
+    }
+}
+
+/// A piece on its way to the square it now stands on.
+#[derive(Clone, Copy)]
+struct Flight {
+    sq: usize,
+    from: (f32, f32),
+    lift: f32,
+    /// It was carried there: it only settles to its size.
+    carried: bool,
+    at: Instant,
+}
+
+/// A piece that was taken, for the moment it is still seen.
+#[derive(Clone, Copy)]
+struct Taken {
+    piece: u8,
+    sq: usize,
+    waits: bool,
+    at: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Target {
+    Nothing,
+    Board(usize),
+    Seat(usize),
+    NewGame,
+    /// A piece a pawn may become.
+    Become(usize),
+    Scrim,
+}
+
 struct Game {
     pos: Position,
     legal: Vec<Move>,
     picked: Option<usize>,
+    /// Since when the points of the picked piece open.
+    picked_at: Instant,
     promotion: Option<Move>,
     last: Option<Move>,
     captured: Vec<u8>,
     face_to_face: bool,
     elapsed: [Duration; 2],
     turn_start: Instant,
+    /// Where the finger carries the picked piece.
     carry: Option<(f32, f32)>,
-    glide: Option<(Instant, (f32, f32))>,
+    flights: Vec<Flight>,
+    /// A carried piece that was let go where it may not stand: on its way back.
+    back: Option<Flight>,
+    taken: Option<Taken>,
+    /// How far each bar is lit: Black, White.
+    lit: [Fade; 2],
+    /// Where the thumb of the choice of seats stands.
+    seat: Motion,
+    /// The sheet "The pawn becomes": seen, and how far below its rest it stands.
+    sheet_shown: bool,
+    sheet: Motion,
+    pressed: bool,
 }
+
 impl Game {
     fn new(face_to_face: bool) -> Self {
         let pos = Position::default();
         let legal = pos.moves();
-        Self {
+        let mut game = Self {
             pos,
             legal,
             picked: None,
+            picked_at: Instant::now(),
             promotion: None,
             last: None,
             captured: Vec::new(),
@@ -82,297 +293,346 @@ impl Game {
             elapsed: [Duration::ZERO; 2],
             turn_start: Instant::now(),
             carry: None,
-            glide: None,
-        }
+            flights: Vec::new(),
+            back: None,
+            taken: None,
+            lit: [Fade::at(0.0); 2],
+            seat: Motion::at(if face_to_face { 1.0 } else { 0.0 }),
+            sheet_shown: false,
+            sheet: Motion::at(0.0),
+            pressed: false,
+        };
+        game.lit = [Fade::at(game.lit_now(-1)), Fade::at(game.lit_now(1))];
+        game
     }
+
+    /// A new game keeps how the two sit, and the bars change over as on any move.
+    fn fresh(&mut self) {
+        let (lit, seat) = (self.lit, self.seat);
+        *self = Self { lit, seat, ..Self::new(self.face_to_face) };
+    }
+
+    fn over(&self) -> bool {
+        self.legal.is_empty()
+    }
+
+    /// Is a side's bar lit: the side to move, and at the end the winner.
+    fn lit_now(&self, side_id: i8) -> f32 {
+        let mine = self.pos.turn == side_id;
+        let on = if self.over() { !mine && self.pos.check(self.pos.turn) } else { mine };
+        if on { 1.0 } else { 0.0 }
+    }
+
     fn clock(&self, side: i8) -> Duration {
-        let running = side == self.pos.turn && self.last.is_some() && !self.legal.is_empty();
-        self.elapsed[(side < 0) as usize]
-            + if running {
-                self.turn_start.elapsed()
-            } else {
-                Duration::ZERO
-            }
+        let running = side == self.pos.turn && self.last.is_some() && !self.over();
+        self.elapsed[(side < 0) as usize] + if running { self.turn_start.elapsed() } else { Duration::ZERO }
     }
-    fn make(&mut self, m: Move, piece: u8) {
+
+    /// The clock of the side to move, while it runs.
+    fn running(&self) -> Option<Duration> {
+        (self.last.is_some() && !self.over()).then(|| self.clock(self.pos.turn))
+    }
+
+    fn targets(&self) -> impl Iterator<Item = &Move> {
+        self.legal.iter().filter(|m| Some(m.from) == self.picked)
+    }
+
+    fn make(&mut self, m: Move, piece: u8, carried: bool) {
+        let t = table();
         self.elapsed[(self.pos.turn < 0) as usize] = self.clock(self.pos.turn);
-        let taken = self.pos.board[m.passing.unwrap_or(m.to)];
+        let moved = self.pos.board[m.from];
+        let hit = m.passing.unwrap_or(m.to);
+        let taken = self.pos.board[hit];
         if taken != b'.' {
             self.captured.push(taken);
             self.captured.sort_by_key(|p| -rules::worth(*p));
+            // it stays a moment where it stood, goes small and is gone
+            self.taken = Some(Taken { piece: taken, sq: hit, waits: !carried, at: Instant::now() });
         }
-        self.glide = Some((
-            Instant::now(),
-            self.carry.take().unwrap_or_else(|| center(m.from)),
-        ));
+        self.flights.clear();
+        self.flights.push(Flight { sq: m.to, from: t.center(m.from), lift: motion::GLIDE_LIFT, carried, at: Instant::now() });
+        if let Some((from, to)) = rook_of(moved, m) {
+            // in castling the rook glides too
+            self.flights.push(Flight { sq: to, from: t.center(from), lift: 1.0, carried: false, at: Instant::now() });
+        }
         self.pos = self.pos.play(m, piece);
         self.legal = self.pos.moves();
         self.last = Some(m);
         self.turn_start = Instant::now();
         self.picked = None;
+        self.carry = None;
+        self.back = None;
         self.promotion = None;
     }
-    fn select(&mut self, sq: usize) {
-        if let Some(m) = self
-            .legal
-            .iter()
-            .copied()
-            .find(|m| Some(m.from) == self.picked && m.to == sq)
-        {
-            if m.promote {
-                self.promotion = Some(m);
-                self.carry = None;
-            } else {
-                self.make(m, b'q')
-            }
-        } else {
-            self.picked = (side(self.pos.board[sq]) == self.pos.turn).then_some(sq);
+
+    fn choose(&mut self, sq: usize) {
+        self.picked = Some(sq);
+        self.picked_at = Instant::now();
+    }
+
+    /// A pawn that reaches the far row becomes the piece that is chosen.
+    fn go(&mut self, m: Move, carried: bool) {
+        if m.promote {
+            self.promotion = Some(m);
             self.carry = None;
+            self.sheet_shown = true;
+            self.sheet.set(table().sheet_travel());
+            self.sheet.to(0.0, 0.0);
+        } else {
+            self.make(m, b'q', carried)
         }
     }
-    fn tap(&mut self, x: f32, y: f32) {
-        if let Some(m) = self.promotion {
-            if (12. ..348.).contains(&x) && (700. ..781.).contains(&y) {
-                self.make(m, b"qrbn"[((x - 12.) / 85.) as usize]);
-            } else {
-                self.promotion = None;
-            }
-        } else if let Some(sq) = square(x, y) {
-            self.select(sq)
-        } else if (12. ..348.).contains(&x) && (672. ..720.).contains(&y) {
-            self.face_to_face = x >= 180.
-        } else if (12. ..348.).contains(&x) && (724. ..788.).contains(&y) {
-            *self = Self::new(self.face_to_face)
+
+    /// A touch on a square: the piece's point, a piece of the side to move, or nothing.
+    fn select(&mut self, sq: usize) {
+        let point = self.targets().copied().find(|m| m.to == sq);
+        if let Some(m) = point {
+            self.go(m, false)
+        } else if side(self.pos.board[sq]) == self.pos.turn {
+            self.choose(sq)
+        } else {
+            self.picked = None;
         }
+    }
+
+    fn close_sheet(&mut self) {
+        self.promotion = None;
+        self.sheet.to(table().sheet_travel(), 0.0);
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Target {
+        let t = table();
+        let across = (layout::MARGIN..layout::MARGIN + FULL).contains(&x);
+        if self.promotion.is_some() {
+            let (top, key) = t.becomes(self.sheet.value);
+            let i = ((x - layout::MARGIN) / (key + layout::SEAM)) as usize;
+            return if across && (top..top + fp::look().key).contains(&y) && i < BECOMES.len() { Target::Become(i) } else { Target::Scrim };
+        }
+        if let Some(sq) = t.square(x, y) {
+            Target::Board(sq)
+        } else if across && (t.seats..t.seats + size::CONTROL_MD).contains(&y) {
+            Target::Seat(parts::segment_at(x, layout::MARGIN, FULL, 2))
+        } else if across && (t.new_game..t.new_game + t.bar).contains(&y) {
+            Target::NewGame
+        } else {
+            Target::Nothing
+        }
+    }
+
+    fn tap(&mut self, target: Target) {
+        match target {
+            Target::Become(i) => {
+                if let Some(m) = self.promotion {
+                    self.close_sheet();
+                    self.make(m, BECOMES[i], false);
+                }
+            }
+            Target::Scrim => self.close_sheet(),
+            Target::Board(sq) => self.select(sq),
+            Target::Seat(i) => {
+                self.face_to_face = i == 1;
+                let velocity = self.seat.velocity;
+                self.seat.to(i as f32, velocity);
+            }
+            Target::NewGame => self.fresh(),
+            Target::Nothing => {}
+        }
+    }
+
+    /// Move what is on its way. True while anything still moves.
+    fn advance(&mut self) -> bool {
+        let now = Instant::now();
+        self.seat.advance(now, &spring::SNAP, 0.002);
+        self.sheet.advance(now, &spring::SHEET, 0.05);
+        if self.sheet_shown && self.promotion.is_none() && !self.sheet.moving() {
+            self.sheet_shown = false;
+        }
+        self.flights.retain(|f| if f.carried { motion::settle(ms(f.at)).is_some() } else { motion::glide(ms(f.at), f.lift).is_some() });
+        if self.back.is_some_and(|f| motion::settle(ms(f.at)).is_none()) {
+            self.back = None;
+        }
+        if self.taken.is_some_and(|g| motion::taken(ms(g.at), g.waits).is_none()) {
+            self.taken = None;
+        }
+        self.lit[0].aim(self.lit_now(-1));
+        self.lit[1].aim(self.lit_now(1));
+        let opening = self.picked.is_some_and(|from| {
+            let farthest = self.targets().map(|m| motion::far(from, m.to)).max();
+            farthest.is_some_and(|far| ms(self.picked_at) < motion::pop_ms(far))
+        });
+        self.seat.moving() || self.sheet.moving() || !self.flights.is_empty() || self.back.is_some() || self.taken.is_some() || self.lit.iter().any(Fade::moving) || opening
     }
 }
-fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, y: f32) {
+
+// ---------------------------------------------------------------- drawing
+
+fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, t: &Table, y: f32) {
+    let bx = fp::b();
     let mine = g.pos.turn == side_id;
-    let over = g.legal.is_empty();
-    let check = g.pos.check(g.pos.turn);
-    let on = if over { !mine && check } else { mine };
-    let ink = if on { fp::g().ink_1 } else { fp::g().ink_3 };
-    if on {
-        fp::plate(cv, fp::bounds(12., y, 336., 64.), fp::b().key)
+    let (over, check) = (g.over(), g.pos.check(g.pos.turn));
+    let fade = g.lit[(side_id > 0) as usize];
+    // both players have a box: the one who waits lies in a recess, the one to move is lit
+    let lit = fade.value();
+    let ink = blend(bx.ink_2, bx.ink_1, lit);
+    fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, t.bar), blend(bx.recess, bx.key, lit));
+    // face to face every black figure is turned, the one in Black's turned bar too
+    let turned = |piece: u8| g.face_to_face && side(piece) < 0;
+    let king = if side_id > 0 { b'K' } else { b'k' };
+    let left = layout::MARGIN + layout::PAD;
+    fig(cv, king, left + space::S32 / 2.0, y + t.bar / 2.0, space::S32, 1.0, turned(king), ink);
+    // the name over what the side has taken, the heaviest first, and by how much it leads
+    let label = fp::t().label;
+    let name = Style { weight: if fade.to > 0.0 { NAME_LIT } else { label.weight }, ..label };
+    let text = left + space::S32 + space::S12;
+    let top = y + (t.bar - (label.line + space::S2 + space::S16)) / 2.0;
+    f.label(cv, name, if side_id > 0 { "White" } else { "Black" }, text, top, ink);
+    let took: Vec<u8> = g.captured.iter().copied().filter(|p| side(*p) == -side_id).collect();
+    let lead: i32 = g.captured.iter().map(|p| -i32::from(side(*p) * side_id) * ((rules::worth(*p) as f32 / 100.0).round() as i32)).sum();
+    let row = top + label.line + space::S2;
+    let step = space::S16 - space::S4;
+    for (i, p) in took.iter().enumerate() {
+        fig(cv, *p, text + space::S16 / 2.0 + step * i as f32, row + space::S16 / 2.0, space::S16, 1.0, turned(*p), bx.ink_2);
     }
-    fig(
-        cv,
-        if side_id > 0 { b'K' } else { b'k' },
-        40.,
-        y + 32.,
-        32.,
-        false,
-        ink,
-    );
-    f.label(
-        cv,
-        fp::t().label,
-        if side_id > 0 { "White" } else { "Black" },
-        68.,
-        y + 13.,
-        ink,
-    );
-    let taken: Vec<_> = g
-        .captured
-        .iter()
-        .copied()
-        .filter(|p| side(*p) == -side_id)
-        .collect();
-    let lead: i32 = g
-        .captured
-        .iter()
-        .map(|p| -i32::from(side(*p) * side_id) * ((rules::worth(*p) as f32 / 100.).round() as i32))
-        .sum();
-    for (i, p) in taken.iter().enumerate() {
-        fig(cv, *p, 76. + 12. * i as f32, y + 45., 16., false, fp::g().ink_2)
-    }
+    let fine = fp::t().fine;
     if lead > 0 {
-        f.label(
-            cv,
-            fp::t().fine,
-            &format!("+{lead}"),
-            80. + 12. * taken.len() as f32,
-            y + 34.,
-            fp::g().ink_2,
-        )
+        f.label(cv, fine, &format!("+{lead}"), text + step * took.len() as f32 + space::S12, row + (space::S16 - fine.line) / 2.0, bx.ink_2);
     }
-    let seconds = g.clock(side_id).as_secs();
-    let timer = format!("{}:{:02}", seconds / 60, seconds % 60);
-    let x = 314. - f.width(fp::t().data, &timer);
-    f.label(cv, fp::t().data, &timer, x, y + 23., ink);
-    let word = if over && check {
-        if mine {
-            "mate"
-        } else {
-            "wins"
-        }
-    } else if over {
-        "no move left"
-    } else if mine && check {
-        "check"
-    } else {
-        ""
+    // at the right: a word when there is one, the clock, the lamp
+    let lamp = layout::MARGIN + FULL - layout::PAD_LG - size::LAMP_MD;
+    let on = if over { !mine && check } else { mine };
+    let tone = match (on, over) {
+        (true, true) => bx.active,
+        (true, false) => bx.accent,
+        _ => bx.lamp_off,
     };
-    f.label(
-        cv,
-        fp::t().fine,
-        word,
-        x - 12. - f.width(fp::t().fine, word),
-        y + 25.,
-        fp::g().ink_2,
-    );
-    cv.circle(
-        656.,
-        (y + 32.) * 2.,
-        8.,
-        if on {
-            if over {
-                fp::g().active
-            } else {
-                fp::g().accent
-            }
-        } else {
-            fp::g().lamp_off
-        },
-    );
+    disc(cv, (lamp + size::LAMP_MD / 2.0) * fp::SCALE, (y + t.bar / 2.0) * fp::SCALE, size::LAMP_MD / 2.0 * fp::SCALE, tone);
+    let seconds = g.clock(side_id).as_secs();
+    let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
+    let data = fp::t().data;
+    let clock_x = lamp - space::S8 - f.width(data, &clock);
+    f.label(cv, data, &clock, clock_x, y + (t.bar - data.line) / 2.0, ink);
+    let word = match (over, check, mine) {
+        (true, true, true) => "mate",
+        (true, true, false) => "wins",
+        (true, false, _) => "no move left",
+        (false, true, true) => "check",
+        _ => "",
+    };
+    f.label_end(cv, fine, word, clock_x - space::S12, y + (t.bar - fine.line) / 2.0, bx.ink_2);
     if side_id < 0 && g.face_to_face {
-        let left = fp::px(12.) as usize;
-        let top = fp::px(y) as usize;
-        let w = fp::px(336.) as usize;
-        let h = fp::px(64.) as usize;
+        // Black's bar is turned by half a turn, to face Black
+        let (x0, y0, w, h) = (fp::px(layout::MARGIN) as usize, fp::px(y) as usize, fp::px(FULL) as usize, fp::px(t.bar) as usize);
         for dy in 0..h / 2 {
             for dx in 0..w {
-                cv.px.swap(
-                    (top + dy) * violet::W + left + dx,
-                    (top + h - 1 - dy) * violet::W + left + w - 1 - dx,
-                )
+                cv.px.swap((y0 + dy) * violet::W + x0 + dx, (y0 + h - 1 - dy) * violet::W + x0 + w - 1 - dx)
             }
         }
     }
 }
-fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
-    cv.fill(cv.bounds(), fp::g().chassis);
-    draw_bar(g, cv, f, -1, 108.);
-    draw_bar(g, cv, f, 1, 516.);
+
+/// The tone of a square as it is now.
+fn square_tone(g: &Game, sq: usize, king: Option<usize>) -> Color {
+    let bx = fp::b();
+    // (a king in check keeps its square; the last move comes before the piece that is picked)
+    match g.last.filter(|_| king != Some(sq)) {
+        Some(m) if m.to == sq => blend(bx.key, bx.accent, LAST_TO),
+        Some(m) if m.from == sq => blend(bx.key, bx.accent, LAST_FROM),
+        _ if g.picked == Some(sq) => bx.level,
+        _ if (sq % 8 + sq / 8) % 2 == 1 => bx.level_soft,
+        _ => bx.key,
+    }
+}
+
+fn draw_board(g: &Game, cv: &mut Canvas, t: &Table) {
+    let bx = fp::b();
+    let piece_side = t.cell * ON_SQUARE;
+    let turned = |piece: u8| g.face_to_face && side(piece) < 0;
+    let king = g.pos.check(g.pos.turn).then(|| g.pos.board.iter().position(|&p| p.to_ascii_lowercase() == b'k' && side(p) == g.pos.turn)).flatten();
+    // the square under the finger while a piece is carried
+    let under = g.carry.and_then(|(x, y)| t.square(x, y));
+    let opened = ms(g.picked_at);
     for (sq, &piece) in g.pos.board.iter().enumerate() {
-        let (x, y) = center(sq);
-        let tone = if g.last.is_some_and(|m| m.from == sq) {
-            violet::canvas::mix(fp::b().key, fp::g().accent, 0.20)
-        } else if g.last.is_some_and(|m| m.to == sq) {
-            violet::canvas::mix(fp::b().key, fp::g().accent, 0.46)
-        } else if Some(sq) == g.picked {
-            fp::g().level
-        } else if (sq % 8 + sq / 8) % 2 == 1 {
-            fp::g().level_soft
-        } else {
-            fp::b().key
-        };
-        cv.fill(fp::bounds(x - 21., y - 21., 42., 42.), tone);
-        let floating = (g.carry.is_some() && g.picked == Some(sq))
-            || (g.glide.is_some() && g.last.is_some_and(|m| m.to == sq));
-        if !floating {
-            fig(
-                cv,
-                piece,
-                x,
-                y,
-                CELL * 0.76,
-                g.face_to_face && side(piece) < 0,
-                fp::g().ink_1,
-            )
-        }
-        if g.legal
-            .iter()
-            .any(|m| Some(m.from) == g.picked && m.to == sq)
-        {
+        let (cx, cy) = t.center(sq);
+        let (x, y) = (cx - t.cell / 2.0, cy - t.cell / 2.0);
+        cv.fill(fp::bounds(x, y, t.cell, t.cell), square_tone(g, sq, king));
+        // where the picked piece may go: a point, or a bar over a piece that would be taken
+        if let (Some(from), true) = (g.picked, g.targets().any(|m| m.to == sq)) {
+            let last = g.last.is_some_and(|m| m.from == sq || m.to == sq) && king != Some(sq);
+            let tone = if last { bx.ink_1 } else { bx.accent };
+            let k = motion::pop(opened, motion::far(from, sq)) * if under == Some(sq) { motion::POP_UNDER } else { 1.0 };
             if piece == b'.' {
-                cv.circle(x * 2., y * 2., 8., fp::g().accent)
-            } else {
-                cv.round_rect(fp::bounds(x - 12., y - 19., 24., 4.), 4., fp::g().accent)
+                disc(cv, cx * fp::SCALE, cy * fp::SCALE, space::S8 / 2.0 * k * fp::SCALE, tone);
+            } else if k > 0.0 {
+                let (w, h) = (t.cell * (1.0 - 2.0 * TAKE_INSET) * k, space::S4 * k);
+                fp::inner(cv, fp::bounds(cx - w / 2.0, y + space::S2 + (space::S4 - h) / 2.0, w, h), tone);
             }
         }
-        if piece.to_ascii_lowercase() == b'k'
-            && side(piece) == g.pos.turn
-            && g.pos.check(g.pos.turn)
-        {
-            cv.fill(fp::bounds(x - 17., y + 17., 34., 2.), fp::g().accent);
+        let afloat = (g.carry.is_some() && g.picked == Some(sq)) || g.flights.iter().any(|f| f.sq == sq) || g.back.is_some_and(|f| f.sq == sq);
+        if !afloat {
+            fig(cv, piece, cx, cy, piece_side, 1.0, turned(piece), bx.ink_1);
+        }
+        if king == Some(sq) {
+            // a king in check: an accent mark across the foot of its square
+            fp::inner(cv, fp::bounds(x + space::S4, y + t.cell - space::S2 - space::S2, t.cell - 2.0 * space::S4, space::S2), bx.accent);
+        }
+    }
+    // what is on its way stands over the board
+    for flight in g.flights.iter().chain(&g.back) {
+        let piece = g.pos.board[flight.sq];
+        let (cx, cy) = t.center(flight.sq);
+        let (to_go, scale) = match (flight.carried, g.back.is_some_and(|b| b.sq == flight.sq)) {
+            // set down on its point: it stands there already and only settles to its size
+            (true, false) => motion::settle(ms(flight.at)).map_or((0.0, 1.0), |(_, scale)| (0.0, scale)),
+            // let go elsewhere: back to its square
+            (true, true) => motion::settle(ms(flight.at)).unwrap_or((0.0, 1.0)),
+            _ => motion::glide(ms(flight.at), flight.lift).unwrap_or((0.0, 1.0)),
+        };
+        fig(cv, piece, cx + (flight.from.0 - cx) * to_go, cy + (flight.from.1 - cy) * to_go, piece_side, scale, turned(piece), bx.ink_1);
+    }
+    if let Some(gone) = g.taken {
+        if let Some((scale, seen)) = motion::taken(ms(gone.at), gone.waits) {
+            let (cx, cy) = t.center(gone.sq);
+            fig(cv, gone.piece, cx, cy, piece_side, scale, turned(gone.piece), blend(square_tone(g, gone.sq, king), bx.ink_1, seen));
         }
     }
     if let (Some(sq), Some((x, y))) = (g.picked, g.carry) {
-        let p = g.pos.board[sq];
-        fig(
-            cv,
-            p,
-            x,
-            y,
-            CELL * 0.76,
-            g.face_to_face && side(p) < 0,
-            fp::g().ink_1,
-        )
+        let piece = g.pos.board[sq];
+        fig(cv, piece, x, y - motion::CARRY_LIFT, piece_side, motion::CARRY_SCALE, turned(piece), bx.ink_1);
     }
-    if let (Some(m), Some((start, (sx, sy)))) = (g.last, g.glide) {
-        let (x, y) = center(m.to);
-        let t = (start.elapsed().as_secs_f32() / 0.22).min(1.);
-        let k = 1. - (1. - t).powi(3);
-        let p = g.pos.board[m.to];
-        fig(
-            cv,
-            p,
-            sx + (x - sx) * k,
-            sy + (y - sy) * k,
-            CELL * 0.76,
-            g.face_to_face && side(p) < 0,
-            fp::g().ink_1,
-        )
-    }
-    fp::plate(cv, fp::bounds(12., 672., 336., 48.), fp::g().recess);
-    cv.round_rect(
-        fp::bounds(if g.face_to_face { 180. } else { 16. }, 676., 164., 40.),
-        6.,
-        fp::b().key,
-    );
-    for (x, value) in [(98., "Side by side"), (262., "Face to face")] {
-        f.label(
-            cv,
-            fp::t().label,
-            value,
-            x - f.width(fp::t().label, value) / 2.,
-            686.,
-            fp::g().ink_1,
-        );
-    }
-    fp::plate(cv, fp::bounds(12., 724., 336., 64.), fp::g().strong);
-    f.label(
-        cv,
-        fp::t().label,
-        "New game",
-        180. - f.width(fp::t().label, "New game") / 2.,
-        746.,
-        fp::g().on_strong,
-    );
-    if g.promotion.is_some() {
-        fp::plate(cv, fp::bounds(8., 631., 344., 157.), fp::g().recess);
-        f.label(cv, fp::t().heading, "The pawn becomes", 24., 648., fp::g().ink_1);
-        for (i, p) in b"qrbn".iter().enumerate() {
-            let x = 12. + 85. * i as f32;
-            fp::plate(cv, fp::bounds(x, 700., 81., 81.), fp::b().key);
-            fig(
-                cv,
-                if g.pos.turn > 0 {
-                    p.to_ascii_uppercase()
-                } else {
-                    *p
-                },
-                x + 40.5,
-                740.5,
-                48.,
-                false,
-                fp::g().ink_1,
-            );
-        }
-    }
-    fp::home_indicator(cv);
 }
+
+/// The sheet "The pawn becomes": four keys, one for each piece.
+fn draw_sheet(g: &Game, cv: &mut Canvas, t: &Table) {
+    let (gr, bx) = (fp::g(), fp::b());
+    let shown = (1.0 - g.sheet.value / t.sheet_travel()).clamp(0.0, 1.0);
+    veil(cv, cv.bounds(), gr.scrim, shown);
+    let (top, key) = t.becomes(g.sheet.value);
+    let high = fp::look().key;
+    let grab = top - layout::SEAM_TIGHT - space::S4 - GRAB.1;
+    cv.round_rect_alpha(fp::bounds((tokens::device::HANDSET.width - GRAB.0) / 2.0, grab, GRAB.0, GRAB.1), fp::look().corner.inner * fp::SCALE, bx.key, shown);
+    // (the side that moved is the one whose pawn it is; after the choice the turn has passed)
+    let white = g.promotion.map_or(g.pos.turn < 0, |_| g.pos.turn > 0);
+    for (i, piece) in BECOMES.iter().enumerate() {
+        let x = layout::MARGIN + i as f32 * (key + layout::SEAM);
+        fp::plate(cv, fp::bounds(x, top, key, high), bx.key);
+        fig(cv, if white { piece.to_ascii_uppercase() } else { *piece }, x + key / 2.0, top + high / 2.0, size::CONTROL_MD, 1.0, false, bx.ink_1);
+    }
+}
+
+fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
+    let t = table();
+    parts::ground(cv);
+    draw_bar(g, cv, f, -1, &t, t.black);
+    draw_board(g, cv, &t);
+    draw_bar(g, cv, f, 1, &t, t.white);
+    parts::segmented(cv, f, layout::MARGIN, t.seats, FULL, &["Side by side", "Face to face"], g.seat.value, g.face_to_face as usize, false);
+    parts::key(cv, f, layout::MARGIN, t.new_game, FULL, t.bar, "New game", None, Tone::Strong, g.pressed);
+    fp::home_indicator(cv);
+    if g.sheet_shown {
+        draw_sheet(g, cv, &t);
+    }
+}
+
 fn main() {
     let mut screen = Screen::open().expect("display");
     let events = violet::events().expect("touch");
@@ -380,32 +640,26 @@ fn main() {
     let mut game = Game::new(false);
     let mut cv = screen.canvas();
     let mut active = true;
-    let mut down = None;
+    let mut down: Option<(f32, f32, Target)> = None;
     let mut dirty = true;
     println!("chess: ready");
     loop {
+        let moving = game.advance();
         if active && dirty {
             draw(&game, &mut cv, &fonts);
             screen.show_all(&cv);
             dirty = false;
         }
-        let delay = if game.glide.is_some() {
-            Some(Duration::from_millis(16))
-        } else if game.last.is_some() && !game.legal.is_empty() {
-            Some(Duration::from_secs(1))
+        // one frame at a time while something moves; else until the running clock shows its next second
+        let wait = if moving {
+            Some(Duration::from_millis(8))
         } else {
-            None
+            game.running().map(|used| Duration::from_nanos(1_000_000_000 - u64::from(used.subsec_nanos())) + Duration::from_millis(1))
         };
-        let event = if let Some(delay) = delay.filter(|_| active) {
-            match events.recv_timeout(delay) {
+        let event = if let Some(wait) = wait.filter(|_| active) {
+            match events.recv_timeout(wait) {
                 Ok(e) => e,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if game
-                        .glide
-                        .is_some_and(|(t, _)| t.elapsed() >= Duration::from_millis(220))
-                    {
-                        game.glide = None;
-                    }
                     dirty = true;
                     continue;
                 }
@@ -416,45 +670,197 @@ fn main() {
             e
         };
         if event.kind == device::LIFECYCLE {
-            active = event.focus_gained();
+            if event.focus_gained() {
+                active = true;
+                fp::refresh();
+                dirty = true;
+            } else if event.value == device::FOCUS_LOST {
+                active = false;
+            }
             game.carry = None;
+            game.pressed = false;
             down = None;
-            dirty |= active;
             continue;
         }
         if !active {
             continue;
         }
-        let (x, y) = (event.x as f32 / 2., event.y as f32 / 2.);
+        let (x, y) = (event.x as f32 / fp::SCALE, event.y as f32 / fp::SCALE);
         match event.kind {
-            device::TOUCH_DOWN => down = Some((x, y)),
+            device::TOUCH_DOWN => {
+                let target = game.hit(x, y);
+                game.pressed = target == Target::NewGame;
+                dirty |= game.pressed;
+                down = Some((x, y, target));
+            }
             device::TOUCH_MOVE => {
-                if let Some((sx, sy)) = down {
-                    if (x - sx).hypot(y - sy) > 4. && game.promotion.is_none() {
-                        if let Some(s) =
-                            square(sx, sy).filter(|s| side(game.pos.board[*s]) == game.pos.turn)
-                        {
-                            game.picked = Some(s);
-                            game.carry = Some((x, y));
-                            dirty = true;
+                let Some((sx, sy, target)) = down else { continue };
+                let gone = (x - sx).hypot(y - sy);
+                if game.pressed && gone > tokens::press::CANCEL_DISTANCE {
+                    game.pressed = false;
+                    dirty = true;
+                }
+                // a piece of the side to move can be picked up and carried
+                if let Target::Board(sq) = target {
+                    if game.carry.is_some() || (gone > motion::CARRY_SLOP && side(game.pos.board[sq]) == game.pos.turn) {
+                        if game.picked != Some(sq) {
+                            game.choose(sq);
                         }
+                        game.carry = Some((x, y));
+                        dirty = true;
                     }
                 }
             }
             device::TOUCH_UP => {
-                if let Some((sx, sy)) = down.take() {
-                    if game.carry.is_some() {
-                        if let Some(s) = square(x, y) {
-                            game.select(s);
-                        }
-                        game.carry = None;
-                    } else if (x - sx).hypot(y - sy) < 6. {
-                        game.tap(x, y);
+                let Some((sx, sy, target)) = down.take() else { continue };
+                let pressed = std::mem::take(&mut game.pressed);
+                if let (Some(from), Some(_)) = (game.picked, game.carry) {
+                    // set down on a point, or let go and back to its square
+                    let t = table();
+                    let point = t.square(x, y).and_then(|sq| game.targets().copied().find(|m| m.to == sq));
+                    match point {
+                        Some(m) => game.go(m, true),
+                        None => game.back = Some(Flight { sq: from, from: (x, y - motion::CARRY_LIFT), lift: motion::CARRY_SCALE, carried: true, at: Instant::now() }),
                     }
-                    dirty = true;
+                    game.carry = None;
+                } else if (x - sx).hypot(y - sy) < motion::CARRY_SLOP || (target == Target::NewGame && pressed) {
+                    game.tap(target);
                 }
+                dirty = true;
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use violet::faceplate::look::{settings_from, wear};
+
+    fn game() -> Game {
+        wear(settings_from(&[]));
+        Game::new(false)
+    }
+
+    fn at(name: &str) -> usize {
+        let b = name.as_bytes();
+        (b'8' - b[1]) as usize * 8 + (b[0] - b'a') as usize
+    }
+
+    /// A position with only these pieces on the board.
+    fn set(g: &mut Game, pieces: &[(&str, u8)]) {
+        g.pos.board = [b'.'; 64];
+        for (square, piece) in pieces {
+            g.pos.board[at(square)] = *piece;
+        }
+        g.legal = g.pos.moves();
+    }
+
+    #[test]
+    fn the_table_stands_where_the_reference_measures_it() {
+        wear(settings_from(&[]));
+        // handoff/screens/chess.json: Black's bar 108, the board 176, White's bar 516, the deck 672 and 724
+        let t = table();
+        assert_eq!((t.black, t.board, t.white, t.seats, t.new_game), (108.0, 176.0, 516.0, 672.0, 724.0));
+        assert_eq!((t.bar, t.cell), (64.0, 42.0));
+        assert_eq!(t.square(201.0, 449.0), Some(at("e2")));
+        assert_eq!(t.square(12.0, 176.0), Some(at("a8")));
+        assert_eq!(t.square(347.9, 511.9), Some(at("h1")));
+        assert_eq!(t.square(180.0, 175.0), None);
+        assert_eq!(t.center(at("e2")), (201.0, 449.0));
+    }
+
+    #[test]
+    fn the_bar_of_the_side_to_move_is_lit_and_at_the_end_the_winners() {
+        let mut g = game();
+        assert_eq!((g.lit_now(1), g.lit_now(-1)), (1.0, 0.0));
+        g.select(at("e2"));
+        g.select(at("e4"));
+        assert_eq!((g.lit_now(1), g.lit_now(-1)), (0.0, 1.0));
+        // the fool's mate: f3 e5 g4 Qh4
+        let mut g = game();
+        for (from, to) in [("f2", "f3"), ("e7", "e5"), ("g2", "g4"), ("d8", "h4")] {
+            g.select(at(from));
+            g.select(at(to));
+        }
+        assert!(g.over() && g.pos.check(g.pos.turn));
+        assert_eq!((g.lit_now(1), g.lit_now(-1)), (0.0, 1.0), "Black has won: its bar is lit");
+    }
+
+    #[test]
+    fn a_touch_picks_a_piece_and_a_second_moves_it() {
+        let mut g = game();
+        g.select(at("e2"));
+        assert_eq!(g.picked, Some(at("e2")));
+        assert_eq!(g.targets().map(|m| m.to).collect::<Vec<_>>(), vec![at("e3"), at("e4")]);
+        // a square it may not go to puts it down again; a piece of the other side cannot be picked
+        g.select(at("e6"));
+        assert_eq!(g.picked, None);
+        g.select(at("e7"));
+        assert_eq!(g.picked, None);
+        g.select(at("e2"));
+        g.select(at("e4"));
+        assert_eq!(g.pos.board[at("e4")], b'P');
+        assert_eq!(g.flights.len(), 1);
+        assert!(g.last.is_some_and(|m| m.from == at("e2") && m.to == at("e4")));
+    }
+
+    #[test]
+    fn what_is_taken_is_kept_and_glides_away() {
+        let mut g = game();
+        for (from, to) in [("e2", "e4"), ("d7", "d5"), ("e4", "d5")] {
+            g.select(at(from));
+            g.select(at(to));
+        }
+        assert_eq!(g.captured, vec![b'p']);
+        assert!(g.taken.is_some_and(|t| t.piece == b'p' && t.sq == at("d5") && t.waits));
+        // the square it left 20 % orange, the square it reached 46 %
+        let bx = fp::b();
+        assert_eq!(square_tone(&g, at("e4"), None), blend(bx.key, bx.accent, LAST_FROM));
+        assert_eq!(square_tone(&g, at("d5"), None), blend(bx.key, bx.accent, LAST_TO));
+    }
+
+    #[test]
+    fn in_castling_the_rook_glides_too() {
+        let king = |from: &str, to: &str| {
+            let mut g = game();
+            set(&mut g, &[("a8", b'r'), ("e8", b'k'), ("h8", b'r'), ("a1", b'R'), ("e1", b'K'), ("h1", b'R')]);
+            let m = g.legal.iter().copied().find(|m| m.from == at(from) && m.to == at(to)).expect("castling is legal");
+            (rook_of(g.pos.board[m.from], m), m)
+        };
+        assert_eq!(king("e1", "g1").0, Some((at("h1"), at("f1"))));
+        assert_eq!(king("e1", "c1").0, Some((at("a1"), at("d1"))));
+        // a king's single step and any other piece's move bring no rook
+        let (none, m) = king("e1", "e2");
+        assert_eq!(none, None);
+        assert_eq!(rook_of(b'R', m), None);
+    }
+
+    #[test]
+    fn white_is_the_outline_of_the_black_figure() {
+        let rook = figure(b'r').unwrap();
+        // the middle of the rook's body is lit all round: black draws it, white leaves it out
+        assert!(dot(&rook, false, 4, 4));
+        assert!(!dot(&rook, true, 4, 4));
+        // its edge is drawn by both
+        assert!(dot(&rook, false, 2, 4) && dot(&rook, true, 2, 4));
+        assert!(!dot(&rook, false, 0, 0));
+    }
+
+    #[test]
+    fn a_pawn_on_the_far_row_asks_what_it_becomes() {
+        let mut g = game();
+        set(&mut g, &[("e8", b'k'), ("a7", b'P'), ("e1", b'K')]);
+        g.select(at("a7"));
+        g.select(at("a8"));
+        assert!(g.promotion.is_some() && g.sheet_shown);
+        assert_eq!(g.pos.board[at("a7")], b'P', "nothing has moved yet");
+        // the second key of the sheet, where the sheet stands now (it is still rising): a rook
+        let (top, key) = table().becomes(g.sheet.value);
+        assert_eq!(g.hit(12.0 + key + 4.0 + 10.0, top + 10.0), Target::Become(1));
+        g.tap(Target::Become(1));
+        assert_eq!(g.pos.board[at("a8")], b'R');
+        assert!(g.promotion.is_none());
     }
 }
