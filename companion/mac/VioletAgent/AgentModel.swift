@@ -64,6 +64,25 @@ final class AgentModel: ObservableObject {
     private var started = false
     /// Active voice backend: Rose (local MLX + RoseOS) or Bro (pixel-voice).
     private var agent: any VoiceBackend = RoseAgent()
+    @Published var roseInstructions: RoseInstructionSnapshot?
+    @Published var roseInstructionError: String?
+    private func profileInstructions(_ operation: [String: Any]) {
+        do {
+            roseInstructions = try RoseInstructionSnapshot.profile(repo: repo, profile: roseProfile,
+                                                                  name: agentName, operation: operation)
+            roseInstructionError = nil
+            if roseReady { (agent as? RoseAgent)?.instructionSettings() }
+        } catch { roseInstructionError = error.localizedDescription }
+    }
+    func refreshRoseInstructions() { profileInstructions([:]) }
+    func saveRoseInstructions(_ fields: RoseInstructionFields?) {
+        if let fields {
+            profileInstructions(["save": ["style": fields.style, "followUp": fields.followUp, "workflow": fields.workflow]])
+        } else {
+            profileInstructions(["save": NSNull()])
+        }
+    }
+
     private var roseReady = false
     private let speechEnabled = !CommandLine.arguments.contains("--no-speech")
     private let codexHome: URL
@@ -73,10 +92,18 @@ final class AgentModel: ObservableObject {
     /// Apps: Codex writes, builds and installs them in the workspace, for a task Rose started.
     private var builder: Codex!
     /// The build Rose asked for: her task id, when it started, whether she stopped it.
-    private var building: (task: Int, started: Date, cancelled: Bool)?
+    private struct Build {
+        let task: Int
+        let started = Date()
+        var cancelled = false
+        var backend: (ok: Bool, text: String)?
+        var install: (ok: Bool, text: String)?
+    }
+    private var building: Build?
     private var builderReply = ""
     /// Whether the phone has Python (its hello says); nil until it says.
     private var phonePython: Bool?
+    private var phonePythonHTTPS: Bool?
     /// Python was installed but the phone unpacks it only at its next start
     /// (its heap still held the Python it replaced): don't send it again meanwhile.
     private var pythonRestartPeer: String?
@@ -88,6 +115,10 @@ final class AgentModel: ObservableObject {
     let support: URL
     let repo: URL
     let workspace: URL
+    private let trial: TrialRelease?
+    private let trialError: String?
+    private var trialAccount: String?
+    private var trialRevoked = false
     // Installs and the request they answer, for timing.
     private var requestAt: Date?
     /// Each reply's full text as Rose streams it (rose_partial), by reply id. Her
@@ -132,8 +163,15 @@ final class AgentModel: ObservableObject {
         let built = URL(fileURLWithPath: ProcessInfo.processInfo.environment["VIOLET_REPO"] ?? path).standardizedFileURL
         let fallback = URL(fileURLWithPath: NSHomeDirectory() + "/VioletOS")
         repo = fm.fileExists(atPath: built.appendingPathComponent("tools/agent_build.py").path) ? built : fallback
-        workspace = repo.appendingPathComponent("build/agent-workspace")
-        try? fm.createDirectory(at: workspace, withIntermediateDirectories: true)
+        do {
+            trial = try TrialRelease(repo: repo, environment: ProcessInfo.processInfo.environment)
+            trialError = nil
+        } catch {
+            trial = nil
+            trialError = error.localizedDescription
+        }
+        workspace = trial?.workspace ?? repo.appendingPathComponent("build/agent-workspace")
+        if trial == nil && trialError == nil { try? fm.createDirectory(at: workspace, withIntermediateDirectories: true) }
         link = PhoneLink(identity: identity) { [weak self] e in self?.on(e) }
         phone = saved.phones.first
         agentName = saved.name ?? "Violet"
@@ -196,8 +234,26 @@ final class AgentModel: ObservableObject {
         if speechEnabled && backendKind == .bro {
             startBro()
         }
-        prepareWorkspace()
-        startBuilder()
+        if let trialError {
+            workspaceState = trialError
+            codexState = "Trial builder unavailable"
+        } else if let trial {
+            let repo = self.repo
+            DispatchQueue.global().async {
+                do {
+                    try trial.prepare(repo: repo)
+                    DispatchQueue.main.async {
+                        self.workspaceState = "App workspace ready for " + trial.repository
+                        self.startBuilder()
+                    }
+                } catch {
+                    DispatchQueue.main.async { self.workspaceState = error.localizedDescription }
+                }
+            }
+        } else {
+            prepareWorkspace()
+            startBuilder()
+        }
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.checkTerminalLogin()
             self?.writeStatus()
@@ -237,6 +293,7 @@ final class AgentModel: ObservableObject {
         log("Switching voice backend from \(backendKind.rawValue) to \(kind.rawValue)")
         agent.terminate()
         roseReady = false
+        refreshRoseInstructions()
         dashboard = nil
         backendKind = kind
         saved.backend = kind.rawValue
@@ -274,6 +331,7 @@ final class AgentModel: ObservableObject {
         target.onFailed = { [weak self] why in
             guard let self else { return }
             self.roseReady = false
+            self.refreshRoseInstructions()
             self.speechState = why
             self.log("\(label): \(why)")
         }
@@ -294,7 +352,7 @@ final class AgentModel: ObservableObject {
         agent = rose
         wireBackend(rose, label: "Rose")
         speechState = "Starting Rose (her voice models and Codex)…"
-        if rose.start(repo: repo, profile: roseProfile, name: agentName, voice: saved.voice,
+        if rose.start(repo: repo, workspace: workspace, profile: roseProfile, name: agentName, voice: saved.voice,
                       log: support.appendingPathComponent("rose.log"), login: login) {
             rose.phone(online: online)
         }
@@ -316,8 +374,16 @@ final class AgentModel: ObservableObject {
     /// An event on the active backend's bus.
     private func bus(_ m: [String: Any]) {
         switch m["kind"] as? String {
+        case "instruction_settings":
+            guard let data = try? JSONSerialization.data(withJSONObject: m),
+                  let snapshot = try? JSONDecoder().decode(RoseInstructionSnapshot.self, from: data) else { return }
+            roseInstructions = snapshot
+            roseInstructionError = nil
+        case "instruction_error":
+            roseInstructionError = m["message"] as? String
         case "ready":
             roseReady = true
+            (agent as? RoseAgent)?.instructionSettings()
             if backendKind == .bro {
                 let modelLabel = m["model"] as? String ?? "Bro"
                 if let stateLabel = m["stateLabel"] as? String {
@@ -394,12 +460,10 @@ final class AgentModel: ObservableObject {
     You build apps for the user's VioletOS phone, following AGENTS.md in this workspace. Requests come from the \
     voice agent the user is talking with. To install an app from GitHub (a repository with the violetos topic), fetch it \
     with get_github_app and follow "Apps from GitHub" in AGENTS.md; otherwise write it. Build the app, install it with \
-    install_app, then reply with one short plain sentence saying what you made or installed and that it is on the phone, \
-    or what went wrong. Never ask questions; choose sensible defaults. You have no network and cannot publish: to share \
-    an app, it needs to be a Python app in python/NAME; the voice agent publishes it with share_app. A full-stack app \
-    (data shared between phones or people: a feed, chat, scores) is a Rust app plus a backend in servers/NAME/server.py: \
-    deploy the backend with deploy_backend, which puts it on Chariot and returns its HTTPS URL, then build the app to \
-    use that URL ("Full-stack apps" in AGENTS.md). Never say data is shared unless deploy_backend succeeded.
+    install_app, then report the result. Follow the owner's language choice and keep an existing app's language and \
+    name on edits. For shared data, follow "Full-stack apps" in AGENTS.md. Pass the deployed HTTPS route to the client \
+    build with VIOLET_APP_BASE_URL. Report backend deployment and client installation separately, including what \
+    succeeded if one failed. Keep sources in the workspace. Rose handles publication when the owner asks to share an app.
     """
 
     private static let builderTools: [[String: Any]] = [
@@ -475,22 +539,68 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    func stopBuilder() {
+        builder?.stop()
+        trial?.stopBroker()
+    }
+
+    func chariotAccountChanged(to identity: String?) {
+        guard trial != nil, let trialAccount, identity != trialAccount else { return }
+        trialRevoked = true
+        stopBuilder()
+        codexState = "The Chariot account changed. Select its test target and reopen the companion."
+    }
+
     private func startBuilder() {
+        guard let trial else { return launchBuilder(instructions: Self.builderInstructions) }
+        Task { @MainActor in
+            let account = await CompanionAccounts.command("trial-target", arguments: [trial.agent])
+            guard !trialRevoked else { return }
+            guard account.state == "ready", let cli = account.path, let identity = account.identity else {
+                codexState = account.message ?? "Open Settings, check Chariot sign-in and reopen the companion to start the trial."
+                return
+            }
+            do {
+                try trial.bind(account: identity)
+                trialAccount = identity
+                let instructions = try trial.startBroker(cli: cli, repo: repo, releaseResult: { [weak self] success in
+                    self?.building?.backend = success
+                        ? (true, "Released \(trial.app) at \(trial.url).")
+                        : (false, "The backend release for \(trial.app) failed.")
+                    Task { @MainActor in await CompanionAccounts.shared.refresh() }
+                }, exited: { [weak self] in
+                    self?.builder?.stop()
+                    self?.codexState = "The scoped release channel stopped. Reopen the companion to restart the trial."
+                })
+                launchBuilder(instructions: "Build VioletOS phone apps following this workspace's AGENTS.md. " + instructions)
+            } catch { codexState = error.localizedDescription }
+        }
+    }
+
+    private func launchBuilder(instructions: String) {
         codexSignIn = .checking
         codexState = "Checking ChatGPT sign-in…"
         guard let binary = Codex.binary() else {
             codexState = "Install Codex CLI 0.167.1 or later, then reopen Violet Agent."
             if speechEnabled { speechState = "Rose needs Codex CLI" }
+            trial?.stopBroker()
             return
         }
         let login = CodexLogin(home: codexHome, binary: binary)
         do { try login.prepare() } catch {
             codexState = "Could not prepare Codex sign-in: \(error.localizedDescription)"
             if speechEnabled { speechState = "Rose needs a writable Codex directory" }
+            trial?.stopBroker()
             return
         }
         self.login = login
-        let builder = Codex("builder", workspace: workspace, instructions: Self.builderInstructions, tools: Self.builderTools)
+        let tools = Self.builderTools.filter { trial == nil || $0["name"] as? String != "deploy_backend" }
+        let builder = Codex("builder", workspace: workspace, instructions: instructions, tools: tools)
+        if trial != nil { builder.trialRepo = repo }
+        builder.onStop = { [weak self, weak builder] in
+            guard let self, self.builder === builder else { return }
+            self.trial?.stopBroker()
+        }
         self.builder = builder
         builder.onLog = { [weak self] s in self?.log(s) }
         builder.onMessage = { [weak self] _, t in self?.builderReply = t }
@@ -506,19 +616,25 @@ final class AgentModel: ObservableObject {
                 if let b = self.building { self.agent.buildProgress(b.task, "Fetching \(repo) from GitHub.") }
                 let workspace = self.workspace
                 Task { @MainActor in
-                    let (ok, text) = await GitHubApps.fetch(repo, workspace: workspace)
+                    let (ok, text) = await GitHubApps.fetch(repo, workspace: workspace, sourceHelper:
+                        self.repo.appendingPathComponent("companion/mac/violet_rose/github_source.py"))
                     self.log("github \(repo): \(ok ? "fetched" : text)")
                     done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
                 }
                 return
             }
-            if tool == "deploy_backend" {
+            if tool == "deploy_backend", self.trial == nil {
                 let name = args["name"] as? String ?? ""
+                let task = self.building?.task
                 if let b = self.building { self.agent.buildProgress(b.task, "Deploying the \(name) backend on Chariot.") }
                 let (repo, workspace) = (self.repo, self.workspace)
                 Task { @MainActor in
                     let (ok, text) = await ChariotApps.deploy(name, repo: repo, workspace: workspace) { [weak self] s in
                         DispatchQueue.main.async { self?.log(s) }
+                    }
+                    if let task, self.building?.task == task {
+                        self.building?.backend = (ok, text)
+                        self.agent.buildProgress(task, text)
                     }
                     self.log("deploy_backend \(name): \(text)")
                     done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
@@ -529,7 +645,11 @@ final class AgentModel: ObservableObject {
                 return done(["success": false, "contentItems": [["type": "inputText", "text": "Unknown tool \(tool)"]]])
             }
             if let b = self.building { self.agent.buildProgress(b.task, "Installing \(args["title"] ?? "the app") on the phone.") }
-            self.install(args, fromBuilder: true) { ok, text in done(["success": ok, "contentItems": [["type": "inputText", "text": text]]]) }
+            let task = self.building?.task
+            self.install(args, fromBuilder: true) { ok, text in
+                if let task, self.building?.task == task { self.building?.install = (ok, text) }
+                done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
+            }
         }
         builder.onTurnEnd = { [weak self] ok in self?.buildEnded(ok) }
         builder.start(login: login, account: { [weak self] signedIn in
@@ -551,6 +671,7 @@ final class AgentModel: ObservableObject {
                     self.speechState = "Rose could not check ChatGPT sign-in"
                 }
                 builder.stop()
+                self.trial?.stopBroker()
             } else {
                 self.codexState = "Builder ready (\(builder.model))"
             }
@@ -559,14 +680,14 @@ final class AgentModel: ObservableObject {
 
     /// Rose started a build task: the builder takes it, and reports back to her task.
     private func startBuild(_ task: Int, _ request: String) {
-        guard builder.thread != nil else {
+        guard builder?.thread != nil else {
             return agent.buildDone(task, status: "failed", result: "The builder on the Mac isn't ready yet.")
         }
         if building != nil {
             builder.say(request)
             return
         }
-        building = (task, Date(), false)
+        building = Build(task: task)
         builderReply = ""
         log("build \(task): \(request)")
         builder.say(request)
@@ -576,8 +697,23 @@ final class AgentModel: ObservableObject {
         guard let b = building else { return }
         building = nil
         let reply = builderReply.trimmingCharacters(in: .whitespacesAndNewlines)
-        let status = b.cancelled ? "cancelled" : ok ? "done" : "failed"
-        let result = b.cancelled ? "Stopped the build." : reply.isEmpty ? (ok ? "The app is built." : "The build stopped before it finished.") : reply
+        let installed = b.install?.ok == true
+        let status = b.cancelled ? "cancelled" : (installed && b.backend?.ok != false ? "done" : "failed")
+        var outcomes: [String] = []
+        if b.cancelled { outcomes.append("Stopped the build.") }
+        if let backend = b.backend { outcomes.append(backend.text) }
+        if let install = b.install {
+            outcomes.append(install.text)
+        } else {
+            outcomes.append("The phone installation was not confirmed.")
+        }
+        // Direct deployments happen inside the builder. Keep its release result
+        // and add the independent install acknowledgement from the paired phone.
+        if (b.backend == nil || b.backend?.ok == false) && !b.cancelled && !reply.isEmpty {
+            outcomes.append(reply)
+        }
+        if !ok && reply.isEmpty && !b.cancelled { outcomes.append("The builder stopped before finishing.") }
+        let result = outcomes.joined(separator: " ")
         log("build \(b.task) \(status) in \(Int(Date().timeIntervalSince(b.started))) s: \(result)")
         agent.buildDone(b.task, status: status, result: result)
     }
@@ -690,6 +826,7 @@ final class AgentModel: ObservableObject {
                 installs.removeAll()
                 for (name, (_, done)) in interrupted { log("install of \(name) cut off"); done(["ok": false, "error": "the phone went offline during the transfer"]) }
                 phonePython = nil
+                phonePythonHTTPS = nil
                 phoneArch = nil
                 phoneChecksPython = false
                 phoneMulaw = false
@@ -912,6 +1049,7 @@ final class AgentModel: ObservableObject {
         switch o["t"] as? String {
         case "hello":
             if let arch = o["arch"] as? String, ["aarch32", "aarch64"].contains(arch) { phoneArch = arch }
+            if let https = o["python_https"] as? Bool { phonePythonHTTPS = https }
             if let checks = o["python_arch"] as? Bool { phoneChecksPython = checks }
             if let m = o["speech_mulaw"] as? Bool { phoneMulaw = m }
             if let listening = o["listening"] as? Bool {
@@ -1119,8 +1257,15 @@ final class AgentModel: ObservableObject {
         let name = args["name"] as? String ?? ""
         let title = args["title"] as? String ?? name
         let path = URL(fileURLWithPath: args["path"] as? String ?? "").standardizedFileURL
-        guard path.path.hasPrefix(workspace.appendingPathComponent("target").path) || pendingInstallAllowed(path),
-              let data = try? Data(contentsOf: path), !data.isEmpty else {
+        let artifact: Data?
+        if fromBuilder, let trial {
+            artifact = trial.installFile(path, app: name)
+        } else if path.path.hasPrefix(workspace.appendingPathComponent("target").path + "/") || pendingInstallAllowed(path) {
+            artifact = try? Data(contentsOf: path)
+        } else {
+            artifact = nil
+        }
+        guard let data = artifact, !data.isEmpty else {
             return done(false, "That program is not in the workspace's build output.")
         }
         if fromBuilder {
@@ -1179,7 +1324,10 @@ final class AgentModel: ObservableObject {
                 if self.phonePython == nil { self.phonePython = false }
                 self.install(args, fromBuilder: fromBuilder, done)
             }
-            appLists.append { o in proceed(o["python"] as? Bool) }
+            appLists.append { o in
+                if let https = o["python_https"] as? Bool { self.phonePythonHTTPS = https }
+                proceed(o["python"] as? Bool)
+            }
             link.send(["t": "apps"])
             DispatchQueue.main.asyncAfter(deadline: .now() + 15) { proceed(nil) }
             return
@@ -1190,7 +1338,8 @@ final class AgentModel: ObservableObject {
         }
         if python && pythonAfterRestart {
             send(name: name, title: title, data: data, timeout: 90) { ok, error in afterRestart(ok, error) }
-        } else if python && (phonePython != true || (!phoneChecksPython && !pythonCurrent())) {
+        } else if python && (phonePython != true || (!phoneChecksPython && !pythonCurrent()) ||
+                             (AppManifest.needsNetwork(data) && !(phonePythonHTTPS ?? pythonCurrent()))) {
             installPython { [weak self] ok, error in
                 guard ok else {
                     return finish(false, "Python could not be installed on the phone: \(error)" +
@@ -1212,7 +1361,7 @@ final class AgentModel: ObservableObject {
     private var pythonArch: String { phoneArch ?? ProcessInfo.processInfo.environment["VIOLET_ARCH"] ?? "aarch64" }
     private var pythonPackage: URL {
         let arch = pythonArch
-        return repo.appendingPathComponent(arch == "aarch32" ? "build/python-package.vgz" : "build/python-package-\(arch).vgz")
+        return repo.appendingPathComponent("build/python-package-https-v1-\(arch).vgz")
     }
 
     /// Which Python package (its SHA-256) this Mac last installed on each phone, by the phone's key.
@@ -1272,7 +1421,12 @@ final class AgentModel: ObservableObject {
                     self.log("python package: \(ok ? (error == "after-restart" ? "installed; the phone unpacks it at its next start" : "installed") : "failed \(error)") in \(Int(Date().timeIntervalSince(started))) s")
                     guard self.phone?.key == peer else { return done(false, "phone changed") }
                     if ok {
-                        if error == "after-restart" { self.pythonRestartPeer = peer } else { self.phonePython = true }
+                        if error == "after-restart" {
+                            self.pythonRestartPeer = peer
+                        } else {
+                            self.phonePython = true
+                            self.phonePythonHTTPS = true
+                        }
                         var sent = self.pythonSent()
                         sent[peer] = sha256(data).hex
                         if let json = try? JSONSerialization.data(withJSONObject: sent) { try? json.write(to: self.pythonSentFile) }

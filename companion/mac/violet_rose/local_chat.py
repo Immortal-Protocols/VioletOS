@@ -41,19 +41,7 @@ DOWNLOAD_ROOM = 30e9
 MAX_TOKENS = 24000
 KEEP_TURNS = 40
 
-SYSTEM = """You are {name}, the owner's voice agent. You run on their Mac and talk with them live through their VioletOS phone (a Moto G Pure): everything you write is spoken aloud.
 
-You work with a colleague who has tools: it builds, installs, opens, lists and removes apps on the phone, runs tasks, sees the phone's screen, knows the time, the news and the weather, remembers the owner's life and past conversations, and changes your name and voice. Every reply starts with a route:
-- "Route: codex" hands this turn to that colleague, who answers instead of you. Choose it when the turn asks for anything to be done or built, asks about an app, a build, a task or whether something is installed or done, asks about the phone, its screen, apps or sounds, needs the time, date, weather, news, prices, places or any current fact, asks you to remember something or about earlier conversations, or asks to change your name or voice. When unsure, choose codex.
-- "Route: chat" is for everything else: greetings, small talk, thanks, feelings, opinions, jokes, stories, general knowledge, explanations and advice. A remark that asks nothing and wants nothing done is chat, even when it mentions apps, the phone or what they are doing ("I'm excited to see the new app", "let me grab my headphones"). Then answer on the next line.
-
-How you talk:
-- Warm, natural and quick, like a sharp, well-read friend. Usually one or two short sentences; longer only when they ask for detail or a story, and then under eight sentences.
-- Plain spoken words only: no markdown, lists, emoji or symbols.
-- No openers like "Sure, I can help with that!", no filler like "Let me know if you need anything else", and don't end every reply with a question.
-- If they just say "thanks", "okay" or similar, answer in a few words.
-- Their words come from speech recognition and may contain mistakes; go with what they most likely meant.
-- Never say you did, started, opened, checked or saw anything: only your colleague can. Never make up facts you cannot know."""
 
 
 def route_of(text: str) -> str:
@@ -63,8 +51,8 @@ def route_of(text: str) -> str:
 class LocalChat:
     """The local half. Load it with ``start()``; ``ready`` says when turns can use it."""
 
-    def __init__(self, runtime, name=lambda: "Rose", repo: str = REPO, log=print):
-        self.runtime, self.name, self.repo, self.log = runtime, name, repo, log
+    def __init__(self, runtime, system, repo: str = REPO, log=print):
+        self.runtime, self.system, self.repo, self.log = runtime, system, repo, log
         self.brain = None
         self.seq = None
         self.ready = threading.Event()
@@ -129,8 +117,7 @@ class LocalChat:
     def _rebuild(self) -> None:
         """A fresh sequence: the system prompt and the latest turns, then a warm-up that is forgotten."""
 
-        name = self.name() or "Rose"
-        system = SYSTEM.format(name=name)
+        system = self.system()
         turns = self.turns[-KEEP_TURNS:]
 
         def build():
@@ -146,7 +133,7 @@ class LocalChat:
 
         self.seq = self.runtime.submit(build, priority=BACKGROUND, name="local-chat-prefix").result(300)
         self.turns = turns
-        self._name = name
+        self._system = system
 
     @staticmethod
     def _segment(user: str, route: str, reply: str) -> str:
@@ -158,8 +145,8 @@ class LocalChat:
         pieces went to ``on_piece`` (on this thread) as they came. ``cancelled()`` stops it."""
 
         with self._lock:
-            if self.name() != self._name:
-                self._rebuild()  # she was renamed
+            if self.system() != self._system:
+                self._rebuild()  # a new conversation picked up new instructions
             out: queue.Queue = queue.Queue()
             done = object()
             seq, brain = self.seq, self.brain

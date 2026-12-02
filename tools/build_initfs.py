@@ -154,7 +154,7 @@ def build_rust(source, out, arch="aarch32"):
                     *pie_flags(rustc, arch=arch), "-C", f"linker={lld}", "-C", "linker-flavor=ld.lld", source, "-o", out], check=True)
 
 
-def build_cargo(work, arch="aarch32"):
+def cargo_build_env(arch):
     """The Cargo workspace in apps/ (the built-in apps and their shared crate),
     for ARMv7 (or AArch64) musl. ring, under rustls, compiles a little C with the NDK's clang."""
     import shutil
@@ -179,6 +179,12 @@ def build_cargo(work, arch="aarch32"):
         "RUSTC": str(rustc),
     })
     env.setdefault("CARGO_HOME", str(ROOT / "build/cargo-home"))
+    return cargo, env
+
+
+def build_cargo(work, arch="aarch32"):
+    cargo, env = cargo_build_env(arch)
+    TARGET = ARCHES[arch]["target"]
     # Only the apps the image takes (VIOLET_OPEN_SKIP leaves some out: CI skips the slow ones).
     skip = {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
     listed = re.search(r"members\s*=\s*\[(.*?)\]", (ROOT / "apps/Cargo.toml").read_text(), re.S).group(1)
@@ -668,7 +674,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         from build_python_package import runtime_files
         target = build_python.TARGETS[arch]
         binary = target.pyroot / "bin/python3"
-        if not binary.exists() or build_python.stale(binary, not allow_fixed):
+        if not build_python.has_https(binary) or build_python.stale(binary, not allow_fixed):
             build_python.build_python(target)
         files.update(runtime_files(arch))
     # musl's dynamic loader, for dynamically linked programs (make test-abi).

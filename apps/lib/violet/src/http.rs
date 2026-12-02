@@ -84,7 +84,13 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
     let (host, path) = split(url)?;
     // A kept connection may have been closed by the server: retry once fresh.
     for attempt in 0..2 {
-        let kept = if attempt == 0 { pool().lock().unwrap().remove(host) } else { None };
+        // Only replay read-only requests. A lost reply to a POST may
+        // follow a committed write, so give writes a fresh connection.
+        let kept = if attempt == 0 && matches!(method, "GET" | "HEAD") {
+            pool().lock().unwrap().remove(host)
+        } else {
+            None
+        };
         let fresh = kept.is_none();
         let mut conn = match kept {
             Some(c) => c,
@@ -159,7 +165,7 @@ fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, hea
                 }
                 break;
             }
-            if body.len() + size > MAX_BODY {
+            if size > MAX_BODY - body.len() {
                 return Err(io::Error::other("response is too large"));
             }
             let at = body.len();
@@ -171,10 +177,13 @@ fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, hea
         reusable = !close;
     } else {
         // Until the server closes the connection; TLS close_notify may be missing.
-        match conn.read_to_end(&mut body) {
+        match conn.take(MAX_BODY as u64 + 1).read_to_end(&mut body) {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !body.is_empty() => {}
             Err(e) => return Err(e),
+        }
+        if body.len() > MAX_BODY {
+            return Err(io::Error::other("response is too large"));
         }
         reusable = false;
     }

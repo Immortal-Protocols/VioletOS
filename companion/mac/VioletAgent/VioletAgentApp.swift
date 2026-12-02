@@ -8,6 +8,8 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// One model for the app and its window (the window observes it for the Locomo tab).
     static let shared = AgentModel()
+    func applicationWillTerminate(_ notification: Notification) { AppDelegate.shared.stopBuilder() }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared.start()
     }
@@ -68,6 +70,7 @@ struct VioletAgentApp: App {
                 }
         }
         .windowResizability(.contentMinSize)
+        Settings { CompanionSettingsView().environmentObject(model) }
     }
 }
 

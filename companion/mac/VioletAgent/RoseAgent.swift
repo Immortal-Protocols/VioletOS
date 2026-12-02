@@ -34,7 +34,7 @@ final class RoseAgent: VoiceBackend {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("bin/python").path) }
     }
 
-    func start(repo: URL, profile: URL, name: String, voice: String?, log: URL, login: CodexLogin) -> Bool {
+    func start(repo: URL, workspace: URL, profile: URL, name: String, voice: String?, log: URL, login: CodexLogin) -> Bool {
         guard let env = RoseAgent.environment(repo: repo) else {
             onFailed("Rose's Python environment is missing: run companion/mac/violet_rose/setup.sh")
             return false
@@ -50,7 +50,7 @@ final class RoseAgent: VoiceBackend {
         environment["PYTHONUNBUFFERED"] = "1"
         environment["HF_HUB_OFFLINE"] = "1"
         // share_app publishes the builder's apps from here (violet_rose/share.py).
-        environment["VIOLET_WORKSPACE"] = repo.appendingPathComponent("build/agent-workspace").path
+        environment["VIOLET_WORKSPACE"] = workspace.path
         p.environment = environment
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
@@ -120,6 +120,7 @@ final class RoseAgent: VoiceBackend {
     func client(_ msg: [String: Any]) { command(["cmd": "client", "msg": msg]) }
     func text(_ t: String) { command(["cmd": "text", "text": t]) }
     func interrupt() { command(["cmd": "interrupt"]) }
+    func instructionSettings() { command(["cmd": "instructions"]) }
     func rename(_ name: String) { command(["cmd": "rename", "name": name]) }
     func answer(_ id: Int, _ result: [String: Any]) { command(["cmd": "answer", "id": id, "result": result]) }
     func buildProgress(_ task: Int, _ detail: String) { command(["cmd": "build_progress", "task": task, "detail": detail]) }

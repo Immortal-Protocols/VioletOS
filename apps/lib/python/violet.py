@@ -511,3 +511,18 @@ def beep(freq=880, ms=120, volume=0.3):
 def log(*args):
     """A line in the phone's log (USB: moto-package open-log)."""
     print(*args, flush=True)
+
+
+def https_request(method, url, body=b"", content_type="application/octet-stream"):
+    """Return (HTTP status, body bytes). Requires the app's network permission.
+
+    DNS, connection and certificate verification failures raise OSError. HTTP
+    error responses still carry their status and body. Pass bytes for body.
+    """
+    if not ask("net"):
+        raise PermissionError("network access denied")
+    try:
+        from _violet_https import request
+    except ImportError as error:
+        raise OSError("this Python runtime has no Violet HTTPS module") from error
+    return request(method, url, content_type, body)

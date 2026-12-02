@@ -94,6 +94,8 @@ def setup(work):
     servers = work / "servers/example"
     shutil.rmtree(servers, ignore_errors=True)
     shutil.copytree(TEMPLATE / "servers/example", servers)
+    rust_server = work / "servers/rust-example"
+    shutil.copytree(TEMPLATE / "servers/rust-example", rust_server, dirs_exist_ok=True)
     pylib = work / "pylib"
     pylib.mkdir(exist_ok=True)
     shutil.copy2(ROOT / "apps/lib/python/violet.py", pylib / "violet.py")
@@ -108,9 +110,10 @@ def setup(work):
     toml = (example / "Cargo.toml").read_text().replace('name = "stopwatch"', 'name = "example"')
     (example / "Cargo.toml").write_text(toml)
     (example / "app.txt").write_text("Example\n")
-    script = (work / "build").read_text().replace("@ROOT@", str(ROOT))
-    (work / "build").write_text(script)
-    (work / "build").chmod(0o755)
+    for command in ("build", "build-server", "release"):
+        script = work / command
+        script.write_text(script.read_text().replace("@ROOT@", str(ROOT)))
+        script.chmod(0o755)
     violet = os.path.relpath(ROOT / "apps/lib/violet", work)
     cargo_toml = (work / "Cargo.toml").read_text().replace("@VIOLET@", violet)
     (work / "Cargo.toml").write_text(cargo_toml)
@@ -127,16 +130,55 @@ def setup(work):
     if not lock.exists() and (ROOT / "apps/Cargo.lock").exists():
         shutil.copy2(ROOT / "apps/Cargo.lock", lock)
     subprocess.run([cargo, "fetch"], cwd=work, env=env, check=True)
+    if os.environ.get("VIOLET_TRIAL_AGENT"):
+        name = os.environ["VIOLET_TRIAL_APP"]
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,11}", name):
+            raise SystemExit("invalid trial app name")
+        # Only this app's own sources and build recipe belong in its repository.
+        (work / ".gitignore").write_text(
+            "/*\n!/.gitignore\n!/README.md\n" + "".join(
+                f"!/{group}/\n/{group}/*\n!/{group}/{name}/\n"
+                for group in ("apps", "python", "servers")
+            ) + "**/target/\n**/__pycache__/\n"
+        )
+        (work / "README.md").write_text(
+            f"# {name}\n\nBuild the server with `./build-server {name} ARCH`. "
+            "Submit its output with `./release BINARY --channel CHANNEL` using this app's grant. "
+            f"Build the client with `VIOLET_APP_BASE_URL=URL ./build {name}`.\n"
+        )
+        subprocess.run([sys.executable, ROOT / "tools/chariot-host/build_server.py", "--prepare",
+                        work, os.environ["VIOLET_TRIAL_ARCH"]], check=True)
+        subprocess.run(["git", "init", "-q", str(work)], check=True)
+        subprocess.run([cargo, "fetch", "--locked", "--manifest-path", rust_server / "Cargo.toml"],
+                       cwd=work, env=env, check=True)
     return build(work, "example")
+
+
+def endpoint_url():
+    url = os.environ.get("VIOLET_APP_BASE_URL")
+    if url is not None:
+        # This value becomes a string literal in the client. Allow an HTTPS
+        # origin and plain route segments, with no credentials, query or escape.
+        if not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:/[a-zA-Z0-9._~-]+)*/?", url):
+            raise SystemExit("VIOLET_APP_BASE_URL must be an HTTPS app route")
+        return url.rstrip("/")
 
 
 def build_python(work, name):
     """Check a Python app on this Mac, then write it as one file for /apps."""
     app = work / "python" / name
-    source = (app / "main.py").read_text()
-    start = time.monotonic()
+    check_script = app / "main.py"
+    source = check_script.read_text()
     out_dir = work / "target/python"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if "@VIOLET_APP_BASE_URL@" in source:
+        url = endpoint_url()
+        if not url:
+            raise SystemExit("Deploy this backend and set VIOLET_APP_BASE_URL when building its client")
+        source = source.replace("@VIOLET_APP_BASE_URL@", url)
+        check_script = out_dir / f"{name}.check.py"
+        check_script.write_text(source)
+    start = time.monotonic()
     title = (app / "app.txt").read_text().strip() if (app / "app.txt").exists() else name.title()
 
     def fail(text):
@@ -146,7 +188,7 @@ def build_python(work, name):
 
     if not Path(HOST_PYTHON).exists():
         return fail(f"Python 3.12 is not installed on this Mac ({HOST_PYTHON})\n")
-    r = subprocess.run([HOST_PYTHON, "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])", str(app / "main.py")],
+    r = subprocess.run([HOST_PYTHON, "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])", str(check_script)],
                        capture_output=True, text=True)
     if r.returncode:
         return fail(r.stderr)
@@ -158,7 +200,7 @@ def build_python(work, name):
                PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(work / "target/tmp"))
     (work / "target/tmp").mkdir(parents=True, exist_ok=True)
     try:
-        r = subprocess.run([HOST_PYTHON, str(app / "main.py")], cwd=data, env=env, capture_output=True, text=True,
+        r = subprocess.run([HOST_PYTHON, str(check_script)], cwd=data, env=env, capture_output=True, text=True,
                            timeout=CHECK_SECONDS)
         if r.returncode:
             return fail("The app failed its check run (a fake screen, taps across it):\n" + r.stderr)
@@ -203,6 +245,8 @@ def build(work, name):
     if not (app / "Cargo.toml").exists():
         raise SystemExit(f"no app at {app} (make python/{name}/main.py, or apps/{name}/Cargo.toml and src/main.rs)")
     cargo, env, arch = environment(work)
+    if (url := endpoint_url()) is not None:
+        env["VIOLET_APP_BASE_URL"] = url
     target = build_initfs.ARCHES[arch]["target"]
     start = time.monotonic()
     r = subprocess.run([cargo, "build", "--offline", "--profile", "agent", "--target", target, "-p", name],

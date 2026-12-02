@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from violet_rose import instructions
 from rose import builder_voice, composer, customization
 from rose.codex_conductor import CodexConductor, PhoneTaskError, TaskAnnouncement, tool
 from rose.transcripts import redact
@@ -74,7 +75,7 @@ VIOLET_TOOLS = [
     tool('list_apps', 'The apps installed on the VioletOS phone and the room left.'),
     _named('remove_app', 'Remove an installed app from the VioletOS phone. Only after the owner agreed to remove that app.'),
     {'type': 'function', 'name': 'share_app',
-     'description': 'Publish a Python app built for the phone as a public GitHub repository under the owner\'s account, '
+     'description': 'Publish an app built for the phone as a public GitHub repository under the owner\'s account, '
                     'with the topic that lists it in the VioletOS app store; sharing it again pushes its current code. '
                     'Only when the owner asked to share or publish that app.',
      'inputSchema': {'type': 'object', 'properties': {
@@ -82,26 +83,14 @@ VIOLET_TOOLS = [
          'description': {'type': 'string', 'description': 'One line for the repository, optional'}},
          'required': ['name'], 'additionalProperties': False}},
 ]
+# The editable defaults belong to the conversation. The runtime supplies tool
+# permissions and capabilities each time it opens a thread.
 VIOLET_POLICY = """
-Phone tasks here work on the screen the owner sees, one app at a time, by screenshots and touch. Apps on this phone
-have their own on-screen keys: there is no typing into fields from outside and no Back button.
-You live on the owner's VioletOS phone (a Moto G Pure running VioletOS), and run on their Mac.
-Apps for this phone are shared on GitHub as public repositories with the violetos topic: that is the main way you
-find apps to install. When the owner asks for an app, or what apps there are, call find_apps first (a few words of what
-they want, or empty to see them all). When one fits, name it and install it with build_app: "Install the VioletOS app
-from GitHub OWNER/REPO". Only when nothing found fits, or the owner asks you to make one, call build_app with what they
-asked for, in their words (say "in Python" when they asked for Python). For a change to an app, call build_app at once.
-Then say one short line. The build runs as a task: keep talking with the
-owner meanwhile, report it with list_tasks if asked, amend it with update_task, stop it with cancel_task. A build is
-done only when its task says installed.
-open_app opens an installed app; list_apps lists them with the room left. When an install fails for lack of room,
-offer to remove apps the owner no longer wants, and call remove_app only for apps the owner agreed to remove.
-When the owner asks to share or publish an app (on GitHub, in the app store), call share_app with its name: that is
-publishing the owner asked for, and the result gives the repository's link. Only Python apps can be shared: for another
-app, build_app first to convert it to Python, then share_app.
-A full-stack app (a feed, chat or scores shared between phones or people) is one build_app request: say it needs a
-shared backend. The builder deploys the backend on Chariot and gives its public URL. Its data is shared only when the
-build result names that URL; such an app stays Rust, so don't convert it to Python for share_app.
+You run on the owner's Mac and talk to them through their VioletOS phone.
+Phone tasks use one visible app at a time, screenshots and touch. The phone has on-screen keys and no Back button.
+open_app opens an installed app. list_apps reports apps and room left. Call remove_app only for apps the owner agreed to remove.
+Only when the owner explicitly asks to publish or share an app, use share_app. Give them the returned repository link.
+A build has installed an app only when its task reports installation. A working shared service requires a confirmed deployment URL.
 """
 # Rose's own policy forbids publishing: share_app is the one exception, when the owner asks.
 NO_PUBLISH = 'Never send messages, pay, publish,'
@@ -189,9 +178,11 @@ class VioletConductor(CodexConductor):
         hidden = ANDROID_ONLY | (set() if self.phone_control else PHONE_CONTROL)
         return [t for t in super()._conversation_tools() if t['name'] not in hidden] + VIOLET_TOOLS
 
-    def _policy(self):
+    def _runtime_policy(self):
         # The instructions for withheld tools go with them: Rose must not offer what this phone cannot do.
         policy = super()._policy()
+        policy = policy.replace(" Speak concisely in plain text.", "", 1)
+        policy = policy.replace(instructions.FOLLOW_UP_DEFAULT + "\n", "", 1)
         for line in (customization.POLICY_LINE, builder_voice.POLICY_LINE, composer.POLICY_LINE):
             policy = policy.replace(line.strip() + '\n', '')
         hidden = ANDROID_ONLY | (set() if self.phone_control else PHONE_CONTROL | {'update_task', 'cancel_task'})
@@ -201,6 +192,26 @@ class VioletConductor(CodexConductor):
         kept = [l + ' (Sharing an app the owner asked to share, with share_app, is allowed.)' if NO_PUBLISH in l else l
                 for l in kept]
         return '\n'.join(kept) + VIOLET_POLICY
+
+    @property
+    def instruction_file(self):
+        profile = os.environ.get('ROSE_CONFIG_DIR')
+        return (Path(profile) if profile else self.store.directory) / instructions.FILENAME
+
+    def instruction_settings(self):
+        return instructions.preview(self.instruction_file, self._runtime_policy(),
+                                    sorted(t['name'] for t in self._conversation_tools()), self.identity.name)
+
+    def _policy(self):
+        # A worker opened after an edit still belongs to its original conversation.
+        if self.__dict__.get('_instruction_conversation') != self.conversation or '_snapshot' not in self.__dict__:
+            self._snapshot = self.instruction_settings()
+            self._instruction_conversation = self.conversation
+        return self._snapshot['effective']
+
+    def local_system(self):
+        self._policy()
+        return self._snapshot['local']
 
     def start_phone(self, app, goal, **kw):
         # Rose's life can start app work by itself: never when phone control is off.

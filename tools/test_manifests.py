@@ -1,10 +1,12 @@
 """App manifests as the image build packs them (tools/build_initfs.py) and the
 Agent's build wraps them (tools/agent_build.py), for runtime/open/policy.rs.
 Part of `make test-unit` (well under a second)."""
+import os
 import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +24,27 @@ def folder(base, name, manifest=None):
 
 
 class Manifests(unittest.TestCase):
+    def test_python_https_preserves_consent_status_and_errors(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("violet", ROOT / "apps/lib/python/violet.py")
+        violet = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(violet)
+        native = Mock()
+        url = "https://example.test/feed"
+        with patch.dict(sys.modules, _violet_https=native), patch.object(violet, "ask") as consent:
+            consent.return_value = False
+            with self.assertRaises(PermissionError):
+                violet.https_request("GET", url)
+            native.request.assert_not_called()
+            consent.assert_called_once_with("net")
+            consent.return_value = True
+            native.request.return_value = (409, b"already present")
+            self.assertEqual(violet.https_request("POST", url, b"123", "text/plain"), (409, b"already present"))
+            native.request.assert_called_once_with("POST", url, "text/plain", b"123")
+            native.request.side_effect = OSError("certificate expired")
+            with self.assertRaisesRegex(OSError, "certificate expired"):
+                violet.https_request("GET", url)
+
     def test_checked_in_manifests_pass(self):
         # Every manifest in the tree packs, for the image and the test images.
         for top in ["apps/open", "apps/shield-demo", "targets/qemu/open-test-apps", "targets/qemu/memory-test-apps"]:
@@ -43,6 +66,25 @@ class Manifests(unittest.TestCase):
                 (app / manifest).write_text("caps: net\n")
                 with self.assertRaisesRegex(SystemExit, "manifest.txt"):
                     agent_build.build(work, "store")
+
+    def test_python_app_base_url_is_injected_only_in_install_artifact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "python" / "feed"
+            app.mkdir(parents=True)
+            source = 'base = "@VIOLET_APP_BASE_URL@"\nassert base.startswith("https://")\n'
+            (app / "main.py").write_text(source)
+            (app / "manifest.txt").write_text("caps: net")
+            url = "https://example.test/alice/feed"
+            with patch.dict(os.environ, VIOLET_APP_BASE_URL=url), patch.object(agent_build, "HOST_PYTHON", sys.executable):
+                self.assertEqual(agent_build.build(work, "feed"), 0)
+            binary = (work / "target/python/feed").read_bytes()
+            self.assertIn(url.encode(), binary)
+            self.assertTrue(binary.endswith(b"VMF1"))
+            self.assertEqual((app / "main.py").read_text(), source)
+            with patch.dict(os.environ, VIOLET_APP_BASE_URL="http://example.test"):
+                with self.assertRaisesRegex(SystemExit, "HTTPS"):
+                    agent_build.build(work, "feed")
 
     def test_pack_format(self):
         with tempfile.TemporaryDirectory() as t:

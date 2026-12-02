@@ -156,6 +156,11 @@ def stale(binary, pie):
     return info is None or info["pie"] != pie or (pie and not info["sealed"])
 
 
+def has_https(binary):
+    # The entry in CPython's built-in module table survives llvm-strip.
+    return binary.is_file() and b"_violet_https\x00" in binary.read_bytes()
+
+
 def host_python():
     for candidate in (os.environ.get("VIOLET_HOST_PYTHON312"), "/opt/homebrew/opt/python@3.12/bin/python3.12",
                       shutil.which("python3.12")):
@@ -175,6 +180,29 @@ def build_zlib(t=None):
     subprocess.run(["make", f"DESTDIR={t.sysroot}", "install"], cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
 
 
+def install_https_module(t, source, build):
+    import build_initfs
+    cargo, env = build_initfs.cargo_build_env(t.arch)
+    triple = build_initfs.ARCHES[t.arch]["target"]
+    subprocess.run([cargo, "rustc", "--locked", "--release", "--target", triple,
+                    "-p", "violet", "--lib", "--crate-type", "staticlib", "--features", "python-https"],
+                   cwd=ROOT / "apps", env=env, check=True)
+    library = Path(env["CARGO_TARGET_DIR"]) / triple / "release/libviolet.a"
+    # CPython's makesetup expects its C source in the extracted Modules directory.
+    binding = ROOT / "apps/lib/python/_violet_https.c"
+    dest = source / "Modules" / binding.name
+    if not dest.exists() or dest.read_bytes() != binding.read_bytes():
+        shutil.copyfile(binding, dest)
+    setup = build / "Modules/Setup.local"
+    setup.parent.mkdir(exist_ok=True)
+    rust_sysroot = subprocess.check_output([env["RUSTC"], "--print", "sysroot"], text=True).strip()
+    unwind = Path(rust_sysroot) / "lib/rustlib" / triple / "lib/self-contained/libunwind.a"
+    definition = f"*static*\n_violet_https {binding.name} {library} {unwind}\n"
+    if not setup.exists() or setup.read_text() != definition:
+        setup.write_text(definition)
+    return library
+
+
 def build_python(t=None):
     t = t or target()
     SYSROOT, PYROOT = t.sysroot, t.pyroot
@@ -187,6 +215,7 @@ def build_python(t=None):
     b = ndk_bin()
     build = t.python_build
     build.mkdir(exist_ok=True)
+    https_lib = install_https_module(t, source, build)
     site = build / "config.site"
     # Answers configure cannot find out by running target programs.
     # Modules a phone app does not need, left out so Python fits the handset's app
@@ -217,7 +246,8 @@ def build_python(t=None):
     # The objects are position-independent either way (clang's default for
     # this target); only the link differs, so a binary linked otherwise goes.
     for name in ("python", "python.exe"):   # python.exe on a case-insensitive disk
-        if stale(build / name, not fixed_allowed()):
+        if stale(build / name, not fixed_allowed()) or (
+                (build / name).is_file() and (build / name).stat().st_mtime < https_lib.stat().st_mtime):
             (build / name).unlink()
     subprocess.run(["make", f"-j{os.cpu_count()}", "python"], cwd=build, env=env, check=True)
     if PYROOT.exists():
@@ -225,6 +255,8 @@ def build_python(t=None):
     subprocess.run(["make", f"DESTDIR={PYROOT}", "libinstall", "bininstall"], cwd=build, env=env, check=True,
                    stdout=subprocess.DEVNULL)
     lib = PYROOT / "lib/python3.12"
+    shutil.copyfile(ROOT / "apps/lib/python/violet.py", lib / "violet.py")
+    (lib / "violet-https-v1").write_text("1\n")
     # Tests, IDLE and the Tk and Windows support are not needed on the phone.
     for name in ("test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "pydoc_data"):
         shutil.rmtree(lib / name, ignore_errors=True)
@@ -248,6 +280,8 @@ def build_python(t=None):
     sys.path.insert(0, str(ROOT / "tools"))
     import elf_check
     elf_check.check({"bin/python3": python.read_bytes()}, allow_fixed=elf_check.fixed_allowed())
+    if not has_https(python):
+        sys.exit("The linked Python is missing its built-in _violet_https module")
     size = sum(p.stat().st_size for p in PYROOT.rglob("*") if p.is_file())
     print(f"Python tree: {PYROOT} ({size >> 20} MiB)")
 
