@@ -56,8 +56,35 @@ pub const HEAP_PAGES: usize = if cfg!(fogona_board) {
 } * MIB_PAGES;
 /// The process manager's own heap: the pool pages after the runtime's (its
 /// page records, the frame ledger, a program's headers while it loads).
-/// Never mapped into an app or the runtime.
-pub const MANAGER_HEAP_PAGES: usize = 8 * MIB_PAGES;
+/// Never mapped into an app or the runtime. Sized for the most it can need
+/// (`manager_heap_bytes`), at least 8 MiB.
+pub const MANAGER_HEAP_PAGES: usize = {
+    let bytes = manager_heap_bytes(POOL_CNODE_BITS, POOL_PAGES);
+    let mib = (bytes + (1 << 20) - 1) >> 20;
+    (if mib > 8 { mib } else { 8 }) * MIB_PAGES
+};
+/// Heap bytes one app mapping costs the process manager at most: its page
+/// record (procmgr.rs `Page` in a space's BTreeMap, a node's share included,
+/// measured by tests/integration/scenarios/procmgr.rs) and its capability
+/// slot on the free list once it is let go (pool.rs `Kernel::release`).
+pub const MAPPING_BYTES: usize = if core::mem::size_of::<usize>() == 8 { 56 } else { 48 } + 4;
+/// The process manager's heap at its fullest. Every app mapping takes a
+/// capability slot (procmgr.rs `map`, `map_shared`), so the slots its CSpace
+/// has past the pool's own pages bound the mappings, however many apps map
+/// the same shared page (a library's page in the page cache is mapped once
+/// in every process that runs it, Ladybird's six included). Then the pool's
+/// free list and the frame ledger (a word per page each, reserved at boot so
+/// they never grow), its bitmap and the ledger's (frames.rs `code_ready`),
+/// and a sixteenth more: the margin below which
+/// a new mapping is refused (sys.rs `heap_low`) and the loader's buffers.
+/// With 8 MiB and the page cache, Ladybird's restart ran the 64-bit
+/// handset's process manager out of heap (an allocation failure is a fault
+/// there, which resets the phone).
+pub const fn manager_heap_bytes(cnode_bits: u32, pool_pages: usize) -> usize {
+    let mappings = (1usize << cnode_bits) - SLOT_DYNAMIC as usize - pool_pages;
+    let bytes = mappings * MAPPING_BYTES + pool_pages * 8 + pool_pages / 8 * 2;
+    bytes + bytes / 16
+}
 /// The file bridge's heap (services/files, component 29, AArch64 only):
 /// the pool pages after the process manager's, mapped into the bridge at
 /// FILES_HEAP_VA. Because large `/data` files (>64 KiB) are demand-paged

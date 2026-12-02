@@ -21,6 +21,14 @@ HEADER_SIZE = 64
 PAGE_ALIGN = 4096
 FLAG_REG = 0
 FLAG_EXEC = 1
+# Header flag: the metadata holds a SHA-256 for every CHUNK bytes of the
+# payload (from the 64 KiB-aligned end of the metadata to total_size), and
+# every file starts on a chunk. The sealed directory then holds the hash of
+# the metadata alone, and each chunk is checked when it is first read, so a
+# large bundle mounts at boot without hashing all of it.
+HDR_CHUNKED = 1
+CHUNK_SHIFT = 16
+CHUNK = 1 << CHUNK_SHIFT
 
 
 def align(n: int, boundary: int) -> int:
@@ -33,7 +41,7 @@ def valid_rel_path(path: str) -> bool:
     return all(seg and seg not in (".", "..") for seg in path.split("/"))
 
 
-def pack_bundle(root: Path, entry: str, manifest_text: str) -> bytes:
+def pack_bundle(root: Path, entry: str, manifest_text: str, chunked: bool = True) -> bytes:
     if not valid_rel_path(entry):
         raise ValueError(f"invalid entrypoint path: {entry!r}")
     files: list[tuple[str, int, bytes]] = []
@@ -64,26 +72,41 @@ def pack_bundle(root: Path, entry: str, manifest_text: str) -> bytes:
     index_offset = align(manifest_offset + manifest_len, 4)
 
     index_len = sum(16 + align(len(rel.encode("utf-8")), 4) for rel, _, _ in files)
-    meta_end = index_offset + index_len
-    cursor = align(meta_end, PAGE_ALIGN)
+    file_align = CHUNK if chunked else PAGE_ALIGN
 
-    offsets: list[int] = []
-    for _, _, data in files:
-        if not data:
-            offsets.append(0)
-        else:
-            offsets.append(cursor)
-            cursor = align(cursor + len(data), PAGE_ALIGN)
-    total_size = cursor
+    def layout(table_len: int) -> tuple[int, int, list[int], int]:
+        """Metadata end, payload start, file offsets and total size."""
+        meta_end = index_offset + index_len + table_len
+        start = align(meta_end, file_align)
+        cursor, offsets = start, []
+        for _, _, data in files:
+            if not data:
+                offsets.append(0)
+            else:
+                offsets.append(cursor)
+                cursor = align(cursor + len(data), file_align)
+        return meta_end, start, offsets, cursor
+
+    table_len = 0
+    if chunked:
+        # The table's length moves the payload; settle it (two rounds at most).
+        while True:
+            _, start, _, total = layout(table_len)
+            need = 32 * ((total - start) // CHUNK)
+            if need == table_len:
+                break
+            table_len = need
+    meta_end, payload_start, offsets, total_size = layout(table_len)
+    table_offset = index_offset + index_len
 
     out = bytearray(total_size)
     struct.pack_into(
-        "<8s10I",
+        "<8s10I4I",
         out,
         0,
         MAGIC,
         VERSION,
-        0,
+        HDR_CHUNKED if chunked else 0,
         len(files),
         index_offset,
         index_len,
@@ -92,6 +115,10 @@ def pack_bundle(root: Path, entry: str, manifest_text: str) -> bytes:
         entry_path_offset,
         entry_path_len,
         total_size,
+        table_offset if chunked else 0,
+        table_len,
+        CHUNK_SHIFT if chunked else 0,
+        0,
     )
     out[entry_path_offset : entry_path_offset + entry_path_len] = ep_bytes
     if manifest_bytes:
@@ -107,6 +134,12 @@ def pack_bundle(root: Path, entry: str, manifest_text: str) -> bytes:
         pos += align(len(rel_b), 4)
         if data:
             out[off : off + len(data)] = data
+
+    if chunked:
+        for k in range((total_size - payload_start) // CHUNK):
+            at = payload_start + k * CHUNK
+            out[table_offset + 32 * k : table_offset + 32 * (k + 1)] = hashlib.sha256(out[at : at + CHUNK]).digest()
+        assert meta_end == table_offset + table_len
 
     return bytes(out)
 
@@ -132,6 +165,13 @@ def inspect_bundle(path: Path) -> None:
     manifest = data[manifest_offset : manifest_offset + manifest_len].decode("utf-8") if manifest_len else ""
     digest = hashlib.sha256(data).hexdigest()
     print(f"VBDL1 v{version} flags={flags} entries={entry_count} size={total_size} sha256={digest}")
+    if flags & HDR_CHUNKED:
+        table_offset, table_len, shift, _ = struct.unpack_from("<4I", data, 48)
+        meta_end = table_offset + table_len
+        start = align(meta_end, 1 << shift)
+        bad = [k for k in range(table_len // 32)
+               if hashlib.sha256(data[start + (k << shift) : start + ((k + 1) << shift)]).digest() != data[table_offset + 32 * k : table_offset + 32 * (k + 1)]]
+        print(f"chunked: {table_len // 32} chunks of {1 << shift} bytes from 0x{start:x}; metadata sha256={hashlib.sha256(data[:meta_end]).hexdigest()}; {len(bad)} bad")
     print(f"entrypoint: {entry}")
     if manifest:
         print(f"manifest: {manifest.strip()!r}")
@@ -153,6 +193,7 @@ def main() -> None:
     p.add_argument("--manifest", type=Path, help="Optional VioletOS manifest file")
     p.add_argument("-o", "--out", type=Path, help="Output .vbdl path")
     p.add_argument("--inspect", type=Path, help="Inspect an existing .vbdl bundle")
+    p.add_argument("--whole-hash", action="store_true", help="no chunk table (checked whole at boot, as before)")
     args = p.parse_args()
 
     if args.inspect:
@@ -161,7 +202,7 @@ def main() -> None:
     if not args.dir or not args.entry or not args.out:
         p.error("--dir, --entry, and -o are required unless using --inspect")
     manifest_text = args.manifest.read_text("utf-8") if args.manifest else ""
-    blob = pack_bundle(args.dir, args.entry, manifest_text)
+    blob = pack_bundle(args.dir, args.entry, manifest_text, chunked=not args.whole_hash)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(blob)
     print(f"wrote {args.out} ({len(blob)} bytes, sha256={hashlib.sha256(blob).hexdigest()})")

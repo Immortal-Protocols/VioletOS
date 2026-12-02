@@ -33,11 +33,11 @@ use core::cell::RefCell;
 /// Bytes one direction of a connection holds.
 pub const CAP: usize = 32 << 10;
 /// Pipes on the phone, and pipes one app may have opened.
-pub const MAX_PIPES: usize = 32;
-pub const APP_PIPES: usize = 8;
+pub const MAX_PIPES: usize = 224;
+pub const APP_PIPES: usize = 64;
 /// What every app can open however busy the others are, and the pipes kept for that.
 pub const PIPE_FLOOR: usize = 2;
-pub const FLOOR_POOL: usize = 6;
+pub const FLOOR_POOL: usize = 16;
 /// How long a connection offered, or bytes sent, keep the receiving app running (ns).
 pub const WAKE_NS: u64 = 10_000_000_000;
 /// Manifest `serve:` words.
@@ -208,6 +208,10 @@ impl End {
         q.extend(data[..n].iter().copied());
         p.fed[o] = now;
         Ok(n)
+    }
+    /// Bytes waiting to be read here (FIONREAD).
+    pub fn pending(&self) -> usize {
+        self.pipe.borrow().to[self.side].len()
     }
     /// Bytes wait to be read here that were sent within WAKE_NS of `now`.
     pub fn wakes(&self, now: u64) -> bool {
@@ -407,11 +411,12 @@ mod tests {
         }
         assert_eq!(b.open("four").err(), Some(ENFILE));
         // The pool is for apps below their floor: each new app still gets its first pipes.
-        for owner in ["five", "six", "seven"] {
+        for n in 0..FLOOR_POOL / PIPE_FLOOR {
+            let owner = alloc::format!("floor{n}");
             for _ in 0..PIPE_FLOOR {
-                others.push(b.open(owner).unwrap());
+                others.push(b.open(&owner).unwrap());
             }
-            assert_eq!(b.open(owner).err(), Some(ENFILE));
+            assert_eq!(b.open(&owner).err(), Some(ENFILE));
         }
         assert_eq!(b.live(), MAX_PIPES);
         assert_eq!(b.open("eight").err(), Some(ENFILE));

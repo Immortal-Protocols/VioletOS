@@ -13,8 +13,11 @@ if(KernelPlatformEllis)
     # The same memory reservations as the 32-bit kernels, so one memory map serves both.
     list(APPEND KernelDTSList "src/plat/ellis/moto-radio-memory.dts")
     # The handset's 64-bit kernel also has 224 MiB at 0x80000000 (moto64-memory.dts).
+    # QEMU's has 64 MiB at 0x70000000 for the apps' kernel memory (qemu64-memory.dts).
     if(VioletHandsetBoard)
         list(APPEND KernelDTSList "src/plat/ellis/moto64-memory.dts")
+    else()
+        list(APPEND KernelDTSList "src/plat/ellis/qemu64-memory.dts")
     endif()
     # The generic timer: QEMU virt's runs at 62.5 MHz, the MT6765's at 13 MHz
     # (as the 32-bit handset kernel). MCS (off here) would convert ticks to

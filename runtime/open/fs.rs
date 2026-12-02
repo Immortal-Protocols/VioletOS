@@ -30,6 +30,7 @@ pub struct Layer {
     pub remote_size: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
 pub struct BundleBacking {
     /// First 512-byte sector of the bundle inside the app store extent.
     pub first_sector: u32,
@@ -303,6 +304,16 @@ impl Fs {
         self.hidden.insert(String::from(path));
         Ok(())
     }
+    /// Where an open file named `path` is after `from` was renamed to `to`:
+    /// the new name for `from` itself or anything under it (a directory),
+    /// None for anything else.
+    pub fn renamed_path(path: &str, from: &str, to: &str) -> Option<String> {
+        if path == from {
+            return Some(String::from(to));
+        }
+        path.strip_prefix(from).filter(|r| r.starts_with('/')).map(|rest| alloc::format!("{}{}", to, rest))
+    }
+
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
         if self.contents(from).is_none() {
             return Err(super::syscall::ENOENT);
@@ -426,6 +437,15 @@ impl Fs {
         }
         self.image.contains_key(path) || self.bundles.contains_key(path)
     }
+    /// The bytes of an immutable file of the system image (never a writable
+    /// layer copy), which live as long as this process: what a demand-paged
+    /// mapping of it reads (memory.rs `Source`).
+    pub fn image_bytes(&self, path: &str) -> Option<&'static [u8]> {
+        if self.hidden.contains(path) || self.layer.contains_key(path) {
+            return None;
+        }
+        self.image.get(path).map(|e| e.data)
+    }
     /// If `path` is backed by a mounted VBDL1 bundle on Storage, return its sector/offset/len.
     pub fn bundle_file(&self, path: &str) -> Option<&BundleBacking> {
         if self.hidden.contains(path) || self.layer.contains_key(path) {
@@ -437,5 +457,20 @@ impl Fs {
     /// (`/apps/<name>/<entrypoint>`).
     pub fn resolve_app_entry(&self, path: &str) -> Option<&str> {
         self.bundle_entries.get(path).map(|s| s.as_str())
+    }
+    /// Is a program running as `app_path` (App::path) the one started from
+    /// `path` (the /apps/NAME a tap or "open" names)? A bundle's app runs as
+    /// its entrypoint (mod.rs `launch`).
+    pub fn started_from(&self, app_path: &str, path: &str) -> bool {
+        app_path == path || self.resolve_app_entry(path) == Some(app_path)
+    }
+    /// The /apps/NAME that a program running as `app_path` was started
+    /// from: a bundle's entrypoint is its folder (what Home lists), any other
+    /// program itself.
+    pub fn started_as<'a>(&self, app_path: &'a str) -> &'a str {
+        match app_path.strip_prefix("/apps/").and_then(|r| r.find('/')).map(|n| &app_path[..6 + n]) {
+            Some(root) if self.resolve_app_entry(root) == Some(app_path) => root,
+            _ => app_path,
+        }
     }
 }

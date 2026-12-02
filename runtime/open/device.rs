@@ -50,8 +50,10 @@ pub enum Kind {
     /// entries (EPOLLET), the readiness last reported, so only changes wake.
     Epoll { interest: Vec<(i32, u32, u64)>, reported: Vec<(i32, u32)> },
     EventFd { count: u64 },
-    /// Anonymous memory-backed file (`memfd_create`) with Linux seal flags.
-    MemFd { data: Rc<RefCell<Vec<u8>>>, seals: Rc<RefCell<u32>> },
+    /// Anonymous memory-backed file (`memfd_create`) with Linux seal flags:
+    /// a shared memory object of the process manager's (memory.rs `Shm`),
+    /// which MAP_SHARED maps into every process that holds it.
+    MemFd { shm: Rc<super::memory::Shm>, seals: Rc<RefCell<u32>> },
     Pipe { buffer: Rc<RefCell<VecDeque<u8>>>, write: bool, peer_open: Rc<RefCell<u32>> },
     /// A TCP socket: its slot once connect (or a network listen) was called,
     /// the peer, the address it is bound to, whether it is AF_INET6, and, for
@@ -467,7 +469,7 @@ impl Runtime {
             let shown: String = title.as_deref().unwrap_or(name).chars().take(16).collect();
             let scale = if h == ROW_H { if title.is_some() { 5 } else { 4 } } else if h >= 52 { 4 } else { 3 };
             text(72, y + (h - 12 - 7 * scale) / 2, &shown, scale, INK);
-            match self.apps.iter().flatten().find(|a| a.path == *path) {
+            match (0..MAX_APPS).find(|&n| self.started_from(n, path)).and_then(|n| self.apps[n].as_ref()) {
                 Some(a) if a.frozen.is_some() => {
                     fill(42, y, 10, h - 12, ALERT);
                     if h == ROW_H {
@@ -520,7 +522,7 @@ impl Runtime {
         let row = (y - ROW_Y) / row_height(entries.len());
         let Some(path) = entries.into_iter().nth(row) else { return };
         crate::log!("app list: tap at {},{} -> {}", x, y, path);
-        if let Some(i) = (0..MAX_APPS).find(|&i| self.apps[i].as_ref().map_or(false, |a| a.path == path)) {
+        if let Some(i) = (0..MAX_APPS).find(|&i| self.started_from(i, &path)) {
             self.set_foreground(Some(i));
             self.refresh(i);
             self.lifecycle(i, LIFECYCLE_FOCUS_GAINED);
@@ -836,7 +838,8 @@ impl Runtime {
     /// Whether a wait can finish now, and with what result.
     pub fn ready(&mut self, i: usize, wait: &Wait) -> Option<i32> {
         match wait {
-            Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Signal => None,
+            // (Wait::Page: the loop wakes it when its fill lands, mod.rs `page_ins`.)
+            Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Signal | Wait::Page => None,
             Wait::Yield => Some(0),
             // Answered while its app was frozen (mod.rs `wake`); check_waiters skips frozen apps.
             Wait::Held { result } => Some(*result),
@@ -875,6 +878,10 @@ impl Runtime {
                 let r = self.recv_from(i, *fd, *buf, *len, *name, *name_len);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
+            Wait::RecvMsg { fd, msg, flags } => match self.message_call(i, *fd, *msg, *flags | 0x40, false) {
+                super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
+                _ => None,
+            },
             Wait::Accept { fd, addr, len, flags } => {
                 let r = self.accept_now(i, *fd, *addr, *len, *flags);
                 (r != super::syscall::EAGAIN).then_some(r)
@@ -1063,12 +1070,7 @@ impl Runtime {
                 let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
             }
-            Kind::MemFd { data, .. } => {
-                let d = data.borrow();
-                let start = usize::try_from(offset).unwrap_or(usize::MAX).min(d.len());
-                let end = start.saturating_add(len.min(RW_SLICE) as usize).min(d.len());
-                d[start..end].to_vec()
-            }
+            Kind::MemFd { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),
             Kind::Random => {
@@ -1283,7 +1285,7 @@ impl Runtime {
             // Bring an app to the front, starting it if it is not running.
             Some("open") => match words.next() {
                 Some(path) => {
-                    if let Some(n) = (0..MAX_APPS).find(|&n| self.apps[n].as_ref().map_or(false, |a| a.path == path)) {
+                    if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, path)) {
                         if self.foreground != Some(n) {
                             self.set_foreground(Some(n));
                             self.shield_fronted(i, n); // Violet Shield: who put it in front
@@ -1396,7 +1398,7 @@ impl Runtime {
                 let title: Vec<&str> = words.collect();
                 let now = (self.clock(0) / 1_000_000_000) as u32;
                 let _lowered = sys::Lowered::new();
-                let running = self.apps.iter().position(|app| app.as_ref().is_some_and(|a| a.path == installed));
+                let running = (0..MAX_APPS).find(|&n| self.started_from(n, &installed));
                 let r = if verb == "install" {
                     self.store.install(self.fs.local_mut(), &mut super::data::AppWindow, name, &title.join(" "), now).map(|(bytes, after_restart)| {
                         // A successful install invalidates only this app's old process.
@@ -1458,7 +1460,7 @@ impl Runtime {
             // its screen surface), in KiB. "@sys memory" over USB.
             Some("memory") => alloc::format!("{}\n", self.memory_report(i)),
             Some("running") => {
-                let paths: Vec<&str> = self.apps.iter().flatten().map(|a| a.path.as_str()).collect();
+                let paths: Vec<&str> = self.apps.iter().flatten().map(|a| self.started_as(&a.path)).collect();
                 alloc::format!("{}\n", paths.join(" "))
             }
             // Live voice glow state from the Agent app (or USB diagnostics):

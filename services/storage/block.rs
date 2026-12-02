@@ -186,25 +186,26 @@ impl Disk {
     pub fn adopt_userdata(&mut self) -> &'static [u8] {
         b"NO USERDATA"
     }
-    /// The installed apps' extent: sectors 4096 onward of a disk large enough
-    /// (tools/run.py makes it 16 MiB), up to 12 MiB.
+    /// The installed apps' extent (extent.rs `qemu_apps`): sectors 4096
+    /// onward of a disk large enough (tools/run.py makes it 16 MiB), up to
+    /// 12 MiB; on a gibibyte disk, 512 MiB past the boot slots.
     #[allow(dead_code)]
     pub fn app_sectors(&self) -> usize {
-        self.sectors.saturating_sub(APPS).min(APP_SECTORS)
+        extent::qemu_apps(self.sectors).1
     }
     #[allow(dead_code)]
     pub fn app_read(&mut self, index: usize) -> Result<Sector, ()> {
         if index >= self.app_sectors() {
             return Err(());
         }
-        self.read(APPS + index)
+        self.read(extent::qemu_apps(self.sectors).0 + index)
     }
     #[allow(dead_code)]
     pub fn app_write(&mut self, index: usize, bytes: &mut Sector) -> Result<(), ()> {
         if index >= self.app_sectors() {
             return Err(());
         }
-        self.write(APPS + index, bytes)
+        self.write(extent::qemu_apps(self.sectors).0 + index, bytes)
     }
     /// Where extent.rs would put a data volume on this disk.
     #[allow(dead_code)]
@@ -314,7 +315,3 @@ impl Disk {
         self.write(at, bytes)
     }
 }
-#[allow(dead_code)]
-const APPS: usize = extent::QEMU_APPS;
-#[allow(dead_code)]
-const APP_SECTORS: usize = extent::QEMU_APP_SECTORS;

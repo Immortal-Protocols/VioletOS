@@ -131,13 +131,22 @@ impl Runtime {
     /// (entropy.rs, vma.rs), and the shipped loader (procmgr.rs `load`). No
     /// app starts while the generator is unseeded.
     pub fn launch(&mut self, path: &str, caller: Option<usize>) -> Result<usize, String> {
-        let image = self.fs.contents(path).ok_or_else(|| alloc::format!("{} not found", path))?.to_vec();
+        // An installed bundle's folder runs its entrypoint, and runs as it
+        // (App::path: /proc/self/exe, musl's $ORIGIN); its files' bytes are
+        // read from Storage (`Store::bundled` here).
+        let program = String::from(self.fs.resolve_app_entry(path).unwrap_or(path));
+        let bundled = self.fs.bundle_file(&program).and_then(|_| self.store.bundled.iter().find(|(p, _)| *p == program)).map(|(_, b)| b.clone());
+        let bundled_file = bundled.is_some();
+        let image = match bundled {
+            Some(b) => b,
+            None => self.fs.contents(&program).ok_or_else(|| alloc::format!("{} not found", program))?.to_vec(),
+        };
         if !self.entropy.seeded() {
             return Err(String::from("the random generator is not seeded"));
         }
         let slot = (0..self.app_limit()).find(|&n| self.apps[n].is_none()).ok_or("too many apps")?;
         let digest = super::sha256(&image);
-        let new_hash = self.fs.from_layer(path);
+        let new_hash = self.fs.from_layer(&program) || bundled_file;
         let owner = self.shield_owner(path, &digest, caller);
         let (owner, new_hash) = match caller {
             Some(c) if self.system_caller(c) => (owner, new_hash),
@@ -169,7 +178,7 @@ impl Runtime {
             pid,
             ppid: caller.and_then(|c| self.apps[c].as_ref()).map_or(0, |a| a.pid),
             name,
-            path: String::from(path),
+            path: program,
             owner,
             digest,
             new_hash,

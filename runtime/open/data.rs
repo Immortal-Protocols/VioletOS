@@ -105,6 +105,7 @@ mod edge {
     /// Everything else that uses the window calls this first (appstore.rs,
     /// update.rs, the synchronous requests here).
     pub fn settle() {
+        settle_read();
         let Some(ticket) = (unsafe { TICKET.take() }) else { return };
         let p = loop {
             let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
@@ -202,10 +203,86 @@ mod edge {
     }
 
 
+    /// A read of the installed apps' extent asked for and not waited for
+    /// (`app_send`: a page-in or the bundle check, runtime/open/pagein.rs):
+    /// its Runtime ticket and sectors while Storage reads; its bytes (None:
+    /// it failed) if another use of the window had to wait for it first
+    /// (`settle`), until `app_take` takes them.
+    static mut READ: Option<(u32, u32)> = None;
+    static mut READ_LANDED: Option<Option<alloc::vec::Vec<u8>>> = None;
+    // The loop's thread alone touches them (as TICKET and LANDED).
+    fn read() -> &'static mut Option<(u32, u32)> {
+        unsafe { &mut *core::ptr::addr_of_mut!(READ) }
+    }
+    fn read_landed() -> &'static mut Option<Option<alloc::vec::Vec<u8>>> {
+        unsafe { &mut *core::ptr::addr_of_mut!(READ_LANDED) }
+    }
+
+    fn read_poll(ticket: u32) -> Message {
+        Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME)
+    }
+    fn read_bytes(p: &Message, count: u32, out: &mut alloc::vec::Vec<u8>) -> bool {
+        out.clear();
+        if p.op != OK {
+            return false;
+        }
+        out.extend_from_slice(unsafe { core::slice::from_raw_parts(WINDOW, count as usize * 512) });
+        true
+    }
+    /// Wait for the read on its way, if there is one, and keep its bytes.
+    fn settle_read() {
+        let Some((ticket, count)) = read().take() else { return };
+        let p = loop {
+            let p = read_poll(ticket);
+            if p.op != BUSY {
+                break p;
+            }
+            super::super::sys::pause();
+        };
+        let mut b = alloc::vec::Vec::new();
+        let ok = read_bytes(&p, count, &mut b);
+        *read_landed() = Some(ok.then_some(b));
+    }
+    /// Sectors [first, first + count) of the installed apps' extent asked
+    /// of Storage (through Runtime) and not waited for: `app_take` has them.
+    /// False while an earlier one is not taken.
+    pub fn app_send(first: u32, count: u32) -> bool {
+        if read().is_some() || read_landed().is_some() {
+            return false;
+        }
+        settle();
+        let r = Message::new(GET, APPSTORE, first).with_arg(count).call(super::super::sys::SLOT_RUNTIME);
+        if r.op == OK {
+            *read() = Some((r.value, count));
+        } else {
+            *read_landed() = Some(None);
+        }
+        true
+    }
+    /// The answer to `app_send`: None while Storage reads; Some(true) with
+    /// the sectors in `out`; Some(false) if the read failed or none was asked.
+    pub fn app_take(out: &mut alloc::vec::Vec<u8>) -> Option<bool> {
+        if let Some(got) = read_landed().take() {
+            return Some(got.map(|b| *out = b).is_some());
+        }
+        let Some((ticket, count)) = *read() else { return Some(false) };
+        let p = read_poll(ticket);
+        if p.op == BUSY {
+            return None;
+        }
+        *read() = None;
+        Some(read_bytes(&p, count, out))
+    }
+
     /// The window's answer to the write-back's last request is forgotten
-    /// (the file bridge starting again: data.rs `after_fault`).
+    /// (the file bridge starting again: data.rs `after_fault`), and a read's.
     pub fn forget_landed() {
-        unsafe { LANDED = None };
+        unsafe {
+            LANDED = None;
+            *read() = None;
+            // Not dropped: the bytes were on the heap that is forgotten.
+            core::ptr::write(core::ptr::addr_of_mut!(READ_LANDED), None);
+        }
     }
     /// Storage's window, for the file bridge's relayed requests (services/files).
     pub fn storage_window() -> &'static mut [u8] {

@@ -90,6 +90,12 @@ impl Kernel {
             self.release(slot);
         }
     }
+    /// Room on the free list for every slot it can ever hold, taken once
+    /// (the process manager, at boot): a slot let go never reallocates it,
+    /// so ending an app needs nothing of the heap.
+    pub fn reserve_slots(&mut self) {
+        self.free_slots.reserve_exact(LAST_SLOT.saturating_sub(self.next_slot) as usize);
+    }
     /// Return a slot that is already empty.
     pub fn release(&mut self, slot: u32) {
         if slot != LAST_SLOT {

@@ -299,13 +299,19 @@ pub struct Tier {
     pub budget_us: u32,
     pub period_us: u32,
     /// The core it runs on (docs/8ms-frame-pipeline-rfc.md): 0 holds the
-    /// services and this process, 1 the app in front, 2 and 3 the rest.
+    /// services and this process, 1 the app in front, the rest as cores.rs
+    /// places them.
     pub core: u32,
 }
 /// Apps in the background: round robin at 100, 10 ms slices, spread over the
 /// cores from 2 up (cores.rs).
 pub fn tier_background(app: usize) -> Tier {
     Tier { priority: PRIORITY, budget_us: 10_000, period_us: 10_000, core: super::cores::background(app, cores()) }
+}
+/// The app in front's other processes: as the background, but on core 1
+/// with it (cores.rs `family`).
+pub fn tier_family(app: usize) -> Tier {
+    Tier { core: super::cores::family(app, cores()), ..tier_background(app) }
 }
 /// The app in front, on its own core. With MCS also above the services, but
 /// at most 6 ms of every 8, so a busy app cannot starve Audio, Radio or Touch

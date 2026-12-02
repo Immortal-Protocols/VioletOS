@@ -94,6 +94,13 @@ impl Runtime {
     fn pid_of(&self, i: usize) -> u32 {
         self.quota_owner(i)
     }
+    /// What a new socket of app `i` is allotted against (net.rs `start`,
+    /// slots.rs `alloc`): the apps that may run, and `FRONT` for the app in
+    /// front and its other processes, which take what the others do not need.
+    fn net_apps(&self, i: usize) -> usize {
+        let front = self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner));
+        super::MAX_APPS | if front { super::slots::FRONT } else { 0 }
+    }
     /// The app (App::owner) app `i` is part of; forked children share it.
     fn owner_of(&self, i: usize) -> &str {
         self.apps[i].as_ref().map_or("", |a| a.owner.as_str())
@@ -382,7 +389,7 @@ impl Runtime {
                     }
                     // Datagrams to the port from the network: Radio binds it,
                     // and bind waits for its answer (connect_result).
-                    match self.net.udp_bind_for(self.pid_of(i), super::MAX_APPS, port) {
+                    match self.net.udp_bind_for(self.pid_of(i), self.net_apps(i), port) {
                         Ok(s) => slot = Some(s),
                         Err(e) => return Done(e),
                     }
@@ -434,7 +441,7 @@ impl Runtime {
             match self.offers_lan(i) {
                 // Through the network too: listen waits for Radio's answer
                 // (connect_result), so a port Radio cannot take is an error here.
-                Ok(true) => match self.net.listen_for(self.pid_of(i), super::MAX_APPS, local.1, listener.backlog() as u32) {
+                Ok(true) => match self.net.listen_for(self.pid_of(i), self.net_apps(i), local.1, listener.backlog() as u32) {
                     Ok(s) => {
                         crate::log!("net: {} (pid {}) listens on the network, port {}", self.owner_of(i), self.pid_of(i), local.1);
                         slot = Some(s)
@@ -512,7 +519,7 @@ impl Runtime {
             // The listening slot's owner (its pid) takes it: Radio hands a
             // listener's connections only to the owner, and a forked child
             // sharing the listener accepts for it.
-            match self.net.accept_for(net::owner(ls).unwrap_or(pid), super::MAX_APPS, ls) {
+            match self.net.accept_for(net::owner(ls).unwrap_or(pid), self.net_apps(i), ls) {
                 Ok(s) => l.accepting = Some(s),
                 Err(e) => return e,
             }
@@ -647,7 +654,7 @@ impl Runtime {
                 }
                 let mut file = f.borrow_mut();
                 let Kind::Tcp { slot, peer, .. } = &mut file.kind else { return Done(EBADF) };
-                match self.net.connect_for(self.pid_of(i), super::MAX_APPS, ip, port) {
+                match self.net.connect_for(self.pid_of(i), self.net_apps(i), ip, port) {
                     Ok(s) => {
                         *slot = Some(s);
                         *peer = (ip, port);
@@ -811,7 +818,7 @@ impl Runtime {
                         }
                         let s = match *slot {
                             Some(s) => s,
-                            None => match self.net.udp_bind_for(pid, super::MAX_APPS, local.1) {
+                            None => match self.net.udp_bind_for(pid, self.net_apps(i), local.1) {
                                 Ok(s) => {
                                     *slot = Some(s);
                                     s
@@ -933,7 +940,7 @@ impl Runtime {
     }
 
     /// sendmsg and recvmsg: the address and the first buffer of the vector.
-    fn message_call(&mut self, i: usize, fd: i32, msg: Va, flags: u32, send: bool) -> Outcome {
+    pub(super) fn message_call(&mut self, i: usize, fd: i32, msg: Va, flags: u32, send: bool) -> Outcome {
         // struct msghdr and struct iovec in the app's ABI (../arch/compat.rs):
         // an AArch64 app's are 64-bit, their addresses whole.
         use super::arch::compat;
@@ -963,11 +970,19 @@ impl Runtime {
                     Ok(v) => v,
                     Err(e) => return Done(e),
                 };
+                // The connection the descriptors travel on: its two queues.
+                let carrier = self.socket_file(i, fd).and_then(|s| s.borrow().unix_fds.clone());
                 for raw_fd in fds {
                     let Some(f) = self.file(i, raw_fd) else { return Done(EBADF) };
-                    // Reject passing AF_UNIX sockets that hold FD queues (prevents Rc cycles).
-                    if f.borrow().unix_fds.is_some() {
-                        return Done(EOPNOTSUPP);
+                    // An AF_UNIX socket may travel (Ladybird hands every new IPC
+                    // connection to the other process this way), but not into
+                    // its own connection: queued there, it would keep itself
+                    // alive (an Rc cycle Linux's garbage collector would find).
+                    if let (Some((tx, rx)), Some((ctx, crx))) = (f.borrow().unix_fds.as_ref(), carrier.as_ref()) {
+                        let same = |a: &super::device::FdQueue, b: &super::device::FdQueue| alloc::rc::Rc::ptr_eq(a, b);
+                        if same(tx, ctx) || same(tx, crx) || same(rx, ctx) || same(rx, crx) {
+                            return Done(EOPNOTSUPP);
+                        }
                     }
                     rights.push(f);
                 }
@@ -997,16 +1012,46 @@ impl Runtime {
             // msg_namelen follows msg_name (a word); msg_controllen and
             // msg_flags are words 5 and 6 (AArch32), or at 40 and 48 (AArch64).
             let r = self.recv_call(i, fd, base, len, flags, name, if name != 0 { msg + w } else { 0 });
+            if let Block(Wait::RecvFrom { .. }, deadline) = r {
+                return Block(Wait::RecvMsg { fd, msg, flags }, deadline);
+            }
             if let Done(k) = r {
                 if k >= 0 {
                     let mut out_ctrl_len: u64 = 0;
                     let mut out_flags: u32 = 0;
-                    let queued = self
-                        .socket_file(i, fd)
-                        .and_then(|s| s.borrow().unix_fds.as_ref().and_then(|(_, rx)| rx.borrow_mut().pop_front()));
+                    // Descriptors go with the bytes they were sent with. The
+                    // queue does not know where in the stream each batch was
+                    // sent, and these bytes may include several sends, so
+                    // every batch queued so far comes now, as many as fit;
+                    // the rest wait for the next recvmsg. (Early is safe for
+                    // a receiver that keeps a descriptor queue, as LibIPC
+                    // does; late breaks the frame that needed them.)
+                    let cap = if h.control != 0 { h.controllen as usize } else { 0 };
+                    let room = super::cmsg::max_fds(w as usize, cap);
+                    let queued = self.socket_file(i, fd).and_then(|s| {
+                        let s = s.borrow();
+                        let (_, rx) = s.unix_fds.as_ref()?;
+                        let mut rx = rx.borrow_mut();
+                        let mut files: Vec<super::FileRef> = Vec::new();
+                        while let Some(mut batch) = rx.pop_front() {
+                            if files.len() + batch.len() > room && !files.is_empty() {
+                                rx.push_front(batch);
+                                break;
+                            }
+                            if files.len() + batch.len() > room {
+                                // A batch larger than the room: what fits now, the rest next time.
+                                let rest = batch.split_off(room - files.len());
+                                files.append(&mut batch);
+                                if !rest.is_empty() {
+                                    rx.push_front(rest);
+                                }
+                                break;
+                            }
+                            files.append(&mut batch);
+                        }
+                        (!files.is_empty()).then_some(files)
+                    });
                     if let Some(files) = queued {
-                        let cap = if h.control != 0 { h.controllen as usize } else { 0 };
-                        let room = super::cmsg::max_fds(w as usize, cap);
                         let cloexec = flags & 0x4000_0000 != 0; // MSG_CMSG_CLOEXEC
                         let mut installed = Vec::new();
                         for f in files.iter().take(room) {
@@ -1088,7 +1133,7 @@ impl Runtime {
         let Kind::Udp { slot, .. } = &mut file.kind else { return None };
         if slot.is_none() {
             let pid = self.pid_of(i);
-            *slot = self.net.udp_open_for(pid, super::MAX_APPS).ok();
+            *slot = self.net.udp_open_for(pid, self.net_apps(i)).ok();
         }
         let (ip, port) = self.net.local((*slot)?);
         Some((if ip == 0 { 0x0a00_0002 } else { ip }, port))

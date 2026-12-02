@@ -9,6 +9,31 @@ import struct
 import subprocess
 
 
+
+# An Open Runtime panic logs, before its fault, the words on its stack (top
+# 0x02c00000, supervisor.c OPEN_STACK_TOP) that point into its code: return
+# addresses to give to llvm-addr2line with build/sel4/*/packages/open.elf.
+# Panic messages and locations would cost tens of KiB of the catalog's window.
+# Other components keep the bare udf.
+OPEN_PANIC = (
+    "#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{"
+    "let w=process::Log::write;let sp:usize;"
+    "unsafe{core::arch::asm!(\"mov {}, sp\",out(reg) sp)};"
+    "w(b\"[open] PANIC stack:\");"
+    "let hex=|v:usize|{let mut b=[b' ';9];for k in 0..8{let d=(v>>(28-4*k))&15;b[k+1]=if d<10{b'0'+d as u8}else{b'a'+d as u8-10};}b};"
+    "let mut n=0;let mut a=sp;"
+    "while a+8<=0x0280_0000+0x0040_0000&&n<24{let v=unsafe{(a as *const usize).read_volatile()};"
+    "if (0x0010_0000..0x0040_0000).contains(&v){w(&hex(v));n+=1;}a+=8;}"
+    "w(b\"\\n\");"
+    "unsafe{core::arch::asm!(\"udf #1\",options(noreturn))}}\n"
+)
+
+# A process manager panic (an allocation failure included) records the
+# return addresses on its stack before its fault (system/procmgr/process.rs
+# `panicked`); the supervisor keeps them as the last fault, which
+# `moto-debug` prints. A message would cost kilobytes of the catalog's window.
+PROCMGR_PANIC = "#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{process::panicked()}\n"
+
 def companion_key(repo, dest):
     """The iPhone companion's Shield-signing public key, pinned into the image.
 
@@ -309,7 +334,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             + "".join(
                 f"#[path={json.dumps(str(v))}] mod {k};\n" for k, v in modules.items()
             )
-            + '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n'
+            + (OPEN_PANIC if name == "open" else PROCMGR_PANIC if name == "procmgr" else '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n')
             + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;'
             + body
             + "}\n"
@@ -350,6 +375,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "open_runtime"] if name == "open" else []),
                 # The serve loop's meter (runtime/open/meter.rs): tools/loop_bench.py's images only.
                 *(["--cfg", "loop_meter"] if name == "open" and os.environ.get("VIOLET_LOOP_METER") == "1" else []),
+                # The process manager counts its heap's free bytes (heap.rs
+                # FREE, sys.rs `heap_low`); no other component pays for it.
+                *(["--cfg", "heap_free"] if name == "procmgr" else []),
                 # On AArch32 the Open Runtime, the process manager, the
                 # Sentinel and Runtime are Thumb-2 (a quarter smaller): the
                 # 32-bit handset's catalog has to hold the process manager
@@ -365,6 +393,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage") else []),
+                # QEMU's Mac install window (runtime/open/mod.rs usb_installs):
+                # 0x09500000 is a socket page on the Moto G Play 2024.
+                *(["--cfg", "qemu_board"] if target=="qemu" and name == "open" else []),
                 # The AArch64 handsets' wider socket rings (runtime/open/net.rs,
                 # Radio's VIOLET_WIDE_SOCKETS, the supervisor's mapping).
                 *(["--cfg", "wide_sockets"] if target in ("moto", "fogona") and name == "net" and arch == "aarch64" else []),
@@ -402,6 +433,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "files_fault_probe"] if name in ("open", "files") and target == "qemu" and arch == "aarch64"
                   and os.environ.get("VIOLET_RELEASE") != "1" else []),
                 *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
+                # 64-bit QEMU's catalog banks are the handset's size (catalog_volume.rs).
+                *(["--cfg", "large_catalog"] if target == "qemu" and arch == "aarch64" and name == "storage" else []),
+                # 64-bit QEMU's apps get 2 MiB kernel slices (process.rs APP_KERNEL_BITS).
+                *(["--cfg", "large_slices"] if target == "qemu" and arch == "aarch64" and name == "procmgr" else []),
                 # The handset has no root key from hardware: Storage keeps one on
                 # the eMMC (services/storage/mount.rs disk_root). QEMU's comes
                 # from the provisioning blob's page.

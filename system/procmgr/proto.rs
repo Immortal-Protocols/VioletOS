@@ -119,6 +119,62 @@ pub const POKE_CODE: u32 = 29;
 /// word (vdso64.rs `publish`) while the app may be reading it.
 pub const CLOCK64: u32 = 40;
 
+// ---- shared memory objects (memfd_create) ----
+// Pages the process manager keeps for no address space, which any number of
+// apps may map at once (MAP_SHARED): the Open Runtime's memfd descriptors,
+// passed between processes by fork, posix_spawn and SCM_RIGHTS. These name
+// no slot (`key` is ignored except by SHM_MAP).
+/// A new, empty object: answered `value` its id, words [the page size].
+pub const SHM_NEW: u32 = 30;
+/// Object `value` is words[0] pages long now (pages past it leave it).
+pub const SHM_SIZE: u32 = 31;
+/// Bytes of object `value` at offset words[0], words[1] long (at most the
+/// window), into or out of the window. A page never written reads as zeros.
+pub const SHM_READ: u32 = 32;
+pub const SHM_WRITE: u32 = 33;
+/// Pages [words[1], words[1] + words[2]) of object `value` mapped into slot
+/// `key` from words[0] on, inside its regions, with their rights.
+pub const SHM_MAP: u32 = 34;
+/// The Open Runtime let go of object `value`: its pages go back to the pool
+/// as soon as no app maps them.
+pub const SHM_FREE: u32 = 35;
+
+// ---- sealed file objects: the page cache of /lib and sealed bundle files ----
+// Objects like the ones above, which the Open Runtime makes for one
+// immutable file (runtime/open/memory.rs FileObj) and fills page by page as apps
+// first touch their mappings of it. A page is written once, and mapped only
+// read-only or read-execute: a writable private mapping (a library's data)
+// gets a copy of its own, and so does a later write to a page shared so far.
+// They count in no family; all together hold at most a quarter of the apps'
+// pages, apart from the memfd objects'. SHM_FREE lets one go.
+/// A new object of words[0] pages, none filled: answered as SHM_NEW.
+pub const FILE_NEW: u32 = 36;
+/// Pages [words[0], words[0] + words[1]) of object `value` from the window
+/// (whole pages, at most the window): pages already filled are left as they
+/// are. Answered `value` the pages written.
+pub const FILE_FILL: u32 = 37;
+/// Pages [words[0], words[0] + words[1]) of object `value` mapped into slot
+/// `key` from address words[2] on, where its regions are and no page is
+/// yet, then the fault at page words[3] (its address | its access: 0 read,
+/// 1 write, 2 execute) served from them: `value` 1 if it is.
+pub const FILE_MAP: u32 = 38;
+/// Pages [words[0], words[0] + words[1]) of file object `value` into the
+/// window (whole pages, at most the window), all of them filled already:
+/// a read(2) of a sealed file served from the page cache. ENOENT if one is
+/// not filled (the runtime reads the file then).
+pub const FILE_READ: u32 = 41;
+/// madvise(MADV_DONTNEED, MADV_FREE): slot `key`'s own pages in [words[0],
+/// words[1]) back to the pool, the regions kept; a later touch gets zeros
+/// (or, file-backed, the file's bytes again). Shared memory and the screen
+/// keep their pages, as on Linux; the trampoline keeps its own.
+pub const DISCARD: u32 = 39;
+/// FAULT's `value` | this: bring in only the page asked for (file-backed
+/// pages may follow, which only FILE_MAP fills).
+pub const FAULT_ALONE: u32 = 4;
+/// Shared memory objects at once, and errors only they answer.
+pub const SHM_OBJECTS: usize = 4096;
+pub const EFBIG: i32 = -27;
+
 /// LOAD steps. HEAD: the first bytes of image `arg` (0 the program, 1 its
 /// loader) in the window, words [the file's length, the bytes sent].
 /// BEGIN: the layout in the window (`encode_layout`): every region is
@@ -157,6 +213,14 @@ pub const ST_CAP: usize = 5;
 /// Requests answered and requests refused since boot.
 pub const ST_SERVED: usize = 6;
 pub const ST_DENIED: usize = 7;
+/// The process manager's free heap, KiB (its page records: sys.rs `heap_low`).
+pub const ST_HEAP_FREE: usize = 8;
+/// A panic of the process manager (process.rs `panicked`): PANIC_MAGIC, then
+/// four words of the return addresses on its stack, two to a word (the low
+/// half first), each as (address - 0x100000) / 4. The supervisor keeps the
+/// four as the last fault's message words (supervisor.c last_fault).
+pub const ST_PANIC: usize = 9;
+pub const PANIC_MAGIC: u32 = 0x434e_4150; // "PANC"
 /// Per slot, four words from ST_SLOTS: pool pages owned, page tables, its
 /// family's pages, and 1 while an address space is there.
 pub const ST_SLOTS: usize = 16;

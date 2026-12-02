@@ -174,6 +174,142 @@
       "rights": "rw"
     },
     {
+      "owner": "open_rt",
+      "pa": "0x49100000",
+      "va": "0x09500000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49101000",
+      "va": "0x09501000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49102000",
+      "va": "0x09502000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49103000",
+      "va": "0x09503000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49104000",
+      "va": "0x09504000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49105000",
+      "va": "0x09505000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49106000",
+      "va": "0x09506000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49107000",
+      "va": "0x09507000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49108000",
+      "va": "0x09508000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49109000",
+      "va": "0x09509000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x4910a000",
+      "va": "0x0950a000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x4910b000",
+      "va": "0x0950b000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x4910c000",
+      "va": "0x0950c000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x4910d000",
+      "va": "0x0950d000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x4910e000",
+      "va": "0x0950e000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x4910f000",
+      "va": "0x0950f000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49110000",
+      "va": "0x09510000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
       "owner": "storage",
       "pa": "0x49200000",
       "va": "0x0b000000",

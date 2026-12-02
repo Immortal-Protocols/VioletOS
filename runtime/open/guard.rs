@@ -48,9 +48,15 @@ impl Runtime {
     /// was started, whose it is, and whether its file is the boot image's.
     pub fn subject(&self, i: usize) -> Subject {
         let app = self.apps[i].as_ref().unwrap();
-        let shown = self.focused && self.foreground == Some(i);
-        let front = shield::in_front(shown, app.pid, self.shield.pushed, self.last_touch_ns);
+        let front = self.shield_front(&app.owner);
         Subject::derive(app.pid, &app.path, &app.owner, app.digest[..4].try_into().unwrap(), !app.new_hash, front)
+    }
+
+    /// Whether a program of `owner` is in front for the Shield: the app on
+    /// screen and its other processes (`shield::family_in_front`).
+    pub(super) fn shield_front(&self, owner: &str) -> bool {
+        let front = self.foreground.filter(|_| self.focused).and_then(|f| self.apps[f].as_ref()).map(|f| (f.owner.as_str(), f.pid));
+        shield::family_in_front(front, owner, self.shield.pushed, self.last_touch_ns)
     }
 
     /// The app a program about to start from `path` belongs to (`owner_of`):
@@ -325,13 +331,14 @@ impl Runtime {
 
     fn flush_tx(&mut self, slot: usize) {
         let now = sys::now_ns();
+        let Some((index, pid)) = self.tx_stats[slot].as_ref().map(|s| (s.index, s.pid)) else { return };
+        let background = self.apps[index].as_ref().map_or(false, |a| a.pid == pid && !self.shield_front(&a.owner));
         let Some(s) = self.tx_stats[slot].as_mut() else { return };
         if s.pending == 0 {
             return;
         }
         let mut flags = 0;
-        let shown = self.focused && self.foreground == Some(s.index);
-        if self.apps[s.index].as_ref().map_or(false, |a| a.pid == s.pid) && !shield::in_front(shown, s.pid, self.shield.pushed, self.last_touch_ns) {
+        if background {
             flags |= shield::FLAG_BACKGROUND;
         }
         let mut ev = TelemetryEvent::new(now, AppId(s.pid), EventKind::NetTxSummary, flags, s.host.as_bytes());

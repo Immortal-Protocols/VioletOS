@@ -15,6 +15,7 @@ from pathlib import Path
 import glob
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -300,6 +301,80 @@ def build_c(folder, out, arch="aarch32"):
 LOADER = "lib/ld-musl-armhf.so.1"
 
 
+# The loader maps a shared library's segments in 64 KiB units, not
+# AT_PAGESZ (4 KiB): the runtime's W^X rule (runtime/open/vma.rs) lets no
+# region but code into a 64 KiB window that holds code, and musl first
+# reserves a library's whole span with its first segment's rights (read and
+# execute for most libraries), so a data segment mapped over that span in
+# 4 KiB units would share a window with the leftover code mapping and be
+# refused (EACCES). Linkers already place segments 64 KiB apart and
+# congruent modulo 64 KiB (AArch64's max-page-size), so whole 64 KiB units
+# map the same bytes at the same addresses.
+LOADER_SEGMENTS = [
+    ("\taddr_max += PAGE_SIZE-1;\n\taddr_max &= -PAGE_SIZE;\n\taddr_min &= -PAGE_SIZE;\n\toff_start &= -PAGE_SIZE;\n",
+     "\taddr_max += SEG_ALIGN-1;\n\taddr_max &= -SEG_ALIGN;\n\taddr_min &= -SEG_ALIGN;\n\toff_start &= -SEG_ALIGN;\n"),
+    ("\t\tthis_min = ph->p_vaddr & -PAGE_SIZE;\n\t\tthis_max = ph->p_vaddr+ph->p_memsz+PAGE_SIZE-1 & -PAGE_SIZE;\n\t\toff_start = ph->p_offset & -PAGE_SIZE;\n",
+     "\t\tthis_min = ph->p_vaddr & -SEG_ALIGN;\n\t\tthis_max = ph->p_vaddr+ph->p_memsz+SEG_ALIGN-1 & -SEG_ALIGN;\n\t\toff_start = ph->p_offset & -SEG_ALIGN;\n"),
+    ("\t\tif ((ph->p_vaddr & -PAGE_SIZE) != addr_min || DL_NOMMU_SUPPORT)\n",
+     "\t\tif ((ph->p_vaddr & -SEG_ALIGN) != addr_min || DL_NOMMU_SUPPORT)\n"),
+    ("\t\t\tsize_t pgbrk = brk+PAGE_SIZE-1 & -PAGE_SIZE;\n\t\t\tmemset((void *)brk, 0, pgbrk-brk & PAGE_SIZE-1);\n",
+     "\t\t\tsize_t pgbrk = brk+SEG_ALIGN-1 & -SEG_ALIGN;\n\t\t\tmemset((void *)brk, 0, pgbrk-brk & SEG_ALIGN-1);\n"),
+]
+
+
+# pthread_getattr_np finds the main thread's stack by probing with mremap
+# one page at a time down to its end: about 3800 system calls (1.3 to 1.6 s
+# on the Moto) for each Ladybird process that asks (AK::StackInfo). Each
+# probe asks whether the page `l` bytes below the top is mapped, and the
+# answer turns from yes to no once, so the edge is found by doubling and
+# then halving: about 2 log2(pages) probes, the same answer.
+STACK_PROBE = (
+    "\t\twhile (mremap(p-l-PAGE_SIZE, PAGE_SIZE, 2*PAGE_SIZE, 0)==MAP_FAILED && errno==ENOMEM)\n"
+    "\t\t\tl += PAGE_SIZE;\n"
+    "\t\ta->_a_stacksize = l;\n",
+    "#define MAPPED(x) (mremap(p-(x)-PAGE_SIZE, PAGE_SIZE, 2*PAGE_SIZE, 0)==MAP_FAILED && errno==ENOMEM)\n"
+    "\t\tsize_t lo = 0, hi = l;\n"
+    "\t\twhile (hi < (uintptr_t)p && MAPPED(hi)) lo = hi, hi *= 2;\n"
+    "\t\twhile (hi - lo > PAGE_SIZE) {\n"
+    "\t\t\tsize_t mid = lo + (hi-lo)/2 & -PAGE_SIZE;\n"
+    "\t\t\tif (MAPPED(mid)) lo = mid; else hi = mid;\n"
+    "\t\t}\n"
+    "\t\ta->_a_stacksize = hi;\n",
+)
+# Changes with what the loader's source carries, so older builds are redone.
+LOADER_MARKER = ".violet-loader-2"
+
+
+def loader_source(source, copy):
+    """A copy of the musl source whose ldso/dynlink.c maps in 64 KiB units
+    (LOADER_SEGMENTS) and whose stack probe is a search (STACK_PROBE); the
+    static sysroot keeps building from `source`."""
+    marker = copy / LOADER_MARKER
+    if marker.exists():
+        return copy
+    if copy.exists():
+        shutil.rmtree(copy)
+    shutil.copytree(source, copy)
+    path = copy / "ldso/dynlink.c"
+    text = path.read_text()
+    for old, new in LOADER_SEGMENTS:
+        if text.count(old) != 1:
+            raise SystemExit(f"musl {path}: the map_library line to patch was not found once:\n{old}")
+        text = text.replace(old, new)
+    anchor = "static struct builtin_tls {"
+    if text.count(anchor) != 1:
+        raise SystemExit(f"musl {path}: no place for SEG_ALIGN")
+    text = text.replace(anchor, "#define SEG_ALIGN (PAGE_SIZE > 65536 ? PAGE_SIZE : 65536)\n\n" + anchor)
+    path.write_text(text)
+    path = copy / "src/thread/pthread_getattr_np.c"
+    text = path.read_text()
+    if text.count(STACK_PROBE[0]) != 1:
+        raise SystemExit(f"musl {path}: the stack probe to patch was not found once")
+    path.write_text(text.replace(STACK_PROBE[0], STACK_PROBE[1]))
+    marker.write_text("")
+    return copy
+
+
 def musl_loader(arch="aarch32"):
     """musl's shared libc.so, which is also its dynamic loader, built once
     (out of tree, from the musl source tools/build_python.py fetches) into
@@ -311,9 +386,13 @@ def musl_loader(arch="aarch32"):
     t = build_python.TARGETS[arch]
     work = t.work / "musl-shared"
     lib = work / "lib/libc.so"
-    if lib.exists():
+    built = work / LOADER_MARKER
+    if lib.exists() and built.exists():
         return lib
-    source = build_python.fetch(build_python.MUSL, t.work)
+    # A loader built before LOADER_SEGMENTS (or from other sources) is redone whole.
+    if work.exists():
+        shutil.rmtree(work)
+    source = loader_source(build_python.fetch(build_python.MUSL, t.work), t.work / "musl-loader-src")
     b = build_python.ndk_bin()
     builtins = build_python.builtins_for(t, b)
     tools = {"AR": str(b / "llvm-ar"), "RANLIB": str(b / "llvm-ranlib")}
@@ -323,6 +402,7 @@ def musl_loader(arch="aarch32"):
                    cwd=work, env=env, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["make", f"-j{os.cpu_count()}", *[f"{k}={v}" for k, v in tools.items()], f"LIBCC={builtins}", "lib/libc.so"],
                    cwd=work, check=True, stdout=subprocess.DEVNULL)
+    built.write_text("")
     return lib
 
 

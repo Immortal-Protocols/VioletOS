@@ -135,6 +135,10 @@ mod bridged {
         pub fn image_contents(&self, path: &str) -> Option<&'static [u8]> {
             self.local.image_contents(path)
         }
+        /// A file of a mounted VBDL1 bundle (fs.rs `bundle_file`); never /data.
+        pub fn bundle_file(&self, path: &str) -> Option<&super::super::fs::BundleBacking> {
+            self.local.bundle_file(path)
+        }
         /// The bytes of a file here; None for /data (`with`, `read_at_as`).
         pub fn contents(&self, path: &str) -> Option<&[u8]> {
             if bridged(path) { None } else { self.local.contents(path) }
@@ -257,6 +261,11 @@ mod bridged {
             }
             #[cfg(target_os = "none")]
             if let Some(b) = self.local.bundle_file(path) {
+                // Pages a mapping of the file brought in already (a library
+                // another process loaded): no Storage read, no chunk check.
+                if let Some(d) = super::super::memory::pagein::cached_bundle(b).and_then(|o| o.read_cached(offset, len)) {
+                    return Some(d);
+                }
                 return super::super::appstore::read_bundle_slice(&mut data::AppWindow, b, offset, len);
             }
             self.local.read_at(path, offset, len)

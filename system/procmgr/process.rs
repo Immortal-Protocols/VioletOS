@@ -56,8 +56,16 @@ pub const HEAP_PAGES: usize = sys::HEAP_PAGES;
 const OPEN_RUNTIME: u32 = 9;
 /// 512 KiB of kernel objects per app (the slices the Open Runtime made before);
 /// 4 MiB on the 64-bit handset, whose apps may map up to about 2 GiB (an
-/// app's page tables alone take 4 KiB per 2 MiB; supervisor.c OPEN_KERNEL_BITS).
-const APP_KERNEL_BITS: u32 = if cfg!(all(moto_board, target_arch = "aarch64")) { 22 } else { 19 };
+/// app's page tables alone take 4 KiB per 2 MiB; supervisor.c
+/// OPEN_KERNEL_BITS); 2 MiB on 64-bit QEMU (`large_slices`: about 1 GiB
+/// mapped, for twelve apps from the 32 MiB its kernel memory gives).
+const APP_KERNEL_BITS: u32 = if cfg!(all(moto_board, target_arch = "aarch64")) {
+    22
+} else if cfg!(all(large_slices, target_arch = "aarch64")) {
+    21
+} else {
+    19
+};
 /// Its own boot heap, before the pool is cut: nothing is allocated until
 /// its pool heap is there, but a failed step may log or free a slot.
 static mut BOOT_HEAP: [u64; 128] = [0; 128];
@@ -68,6 +76,48 @@ macro_rules! log {
     ($($arg:tt)*) => {{
         let _ = format_args!($($arg)*);
     }};
+}
+
+/// The panic handler (image/packages/build.py PROCMGR_PANIC): the return
+/// addresses on the stack (words pointing just past a call into this
+/// program's code), innermost first, eight at most, go to the status page
+/// (proto.rs ST_PANIC), where the supervisor finds them when it records the
+/// fault that follows. `llvm-addr2line -f -e .../packages/procmgr.elf` names
+/// them: past the panic machinery's own (core::panicking, alloc's error
+/// handler), the first is where it panicked.
+pub fn panicked() -> ! {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        extern "C" {
+            static image_end: u8;
+        }
+        // The code's start (component.ld) and the stack's top (supervisor.c OPEN_STACK_TOP).
+        const CODE: usize = 0x10_0000;
+        const STACK_TOP: usize = 0x02c0_0000;
+        let end = core::ptr::addr_of!(image_end) as usize;
+        let st = sys::STATUS_VA as *mut u32;
+        let mut sp: usize;
+        core::arch::asm!("mov {}, sp", out(reg) sp);
+        let mut words = [0u32; 4];
+        let mut n = 0;
+        while sp + 8 <= STACK_TOP && n < 8 {
+            let v = (sp as *const usize).read_volatile();
+            // After a BL or a BLR.
+            if v > CODE && v < end && v & 3 == 0 {
+                let i = ((v - 4) as *const u32).read_volatile();
+                if i >> 26 == 0b10_0101 || i & 0xffff_fc1f == 0xd63f_0000 {
+                    words[n / 2] |= (((v - CODE) >> 2) as u32 & 0xffff) << (16 * (n % 2));
+                    n += 1;
+                }
+            }
+            sp += 8;
+        }
+        for (k, w) in words.iter().enumerate() {
+            st.add(ST_PANIC + 1 + k).write_volatile(*w);
+        }
+        st.add(ST_PANIC).write_volatile(PANIC_MAGIC);
+    }
+    unsafe { core::arch::asm!("udf #1", options(noreturn)) }
 }
 
 fn status_page() -> &'static mut [u32] {
@@ -147,6 +197,10 @@ pub fn run() -> ! {
                     }
                     let n = slices.len() as u32;
                     let app_pages = pool.app_pages;
+                    // Every structure that would otherwise grow with use
+                    // takes its size now, in the fresh heap (pages.rs
+                    // `manager_heap_bytes`; frames.rs `limit` at SEAL).
+                    k.reserve_slots();
                     let s = server::Server::new(core::mem::replace(&mut k, Kernel::new()), pool, slices, app_pages);
                     let r = with_words(Message::new(0, 0, n), &[HEAP_PAGES as u64, app_pages as u64, POOL_PAGES as u64]);
                     server = Some(s);
@@ -183,6 +237,7 @@ pub fn run() -> ! {
             st[ST_TOTAL] = POOL_PAGES as u32;
             st[ST_APP_PAGES] = s.pool.app_pages as u32;
             st[ST_REFUSED] = s.pool.refused;
+            st[ST_HEAP_FREE] = (heap::HEAP.free() >> 10) as u32;
         }
         reply.reply();
     }

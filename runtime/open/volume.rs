@@ -45,7 +45,10 @@ impl super::super::appstore::Medium for AppWindow {
                 core::ptr::copy_nonoverlapping(chunk.as_ptr(), WINDOW, chunk.len());
                 core::ptr::write_bytes(WINDOW.add(chunk.len()), 0, n as usize * 512 - chunk.len());
             }
-            if app_call(EXECUTE, first + k as u32 * APP_WINDOW_SECTORS, n).op != OK {
+            let at = first + k as u32 * APP_WINDOW_SECTORS;
+            let r = app_call(EXECUTE, at, n);
+            if r.op != OK {
+                log!("installed apps: writing sectors {}+{} answered {} ({}, {})", at, n, r.op, r.value, r.arg);
                 return false;
             }
         }

@@ -68,19 +68,19 @@ impl Disk {
     }
     // The installed apps' extent, as block.rs has it.
     pub fn app_sectors(&self) -> usize {
-        self.sectors.saturating_sub(extent::QEMU_APPS).min(extent::QEMU_APP_SECTORS)
+        extent::qemu_apps(self.sectors).1
     }
     pub fn app_read(&mut self, index: usize) -> Result<Sector, ()> {
         if index >= self.app_sectors() {
             return Err(());
         }
-        self.read(extent::QEMU_APPS + index)
+        self.read(extent::qemu_apps(self.sectors).0 + index)
     }
     pub fn app_write(&mut self, index: usize, bytes: &mut Sector) -> Result<(), ()> {
         if index >= self.app_sectors() {
             return Err(());
         }
-        self.write(extent::QEMU_APPS + index, bytes)
+        self.write(extent::qemu_apps(self.sectors).0 + index, bytes)
     }    /// `buf.len() / 512` sectors of the data extent from `index` (counted in `runs`, for the tests of batching).
     #[allow(dead_code)]
     pub fn data_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {

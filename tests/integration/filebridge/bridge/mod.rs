@@ -86,6 +86,26 @@ pub mod host_storage {
         win[proto::REPLY..proto::REPLY + d.len()].copy_from_slice(d);
         a
     }
+    std::thread_local!(static READ: RefCell<Option<Option<Vec<u8>>>> = RefCell::new(None));
+    /// A read not waited for (SECTORS_SEND): here it is made at once and
+    /// its answer kept for `app_take`.
+    pub fn app_send(first: u32, count: u32) -> bool {
+        if READ.with(|r| r.borrow().is_some()) {
+            return false;
+        }
+        let got = (app_call(crate::protocol::GET, first, count).op == crate::protocol::OK).then(|| storage_window()[..count as usize * 512].to_vec());
+        READ.with(|r| *r.borrow_mut() = Some(got));
+        true
+    }
+    pub fn app_take(out: &mut Vec<u8>) -> Option<bool> {
+        match READ.with(|r| r.borrow_mut().take()) {
+            Some(Some(b)) => {
+                *out = b;
+                Some(true)
+            }
+            _ => Some(false),
+        }
+    }
     /// storage.rs `apps` through the window.
     pub fn app_call(op: u32, first: u32, count: u32) -> Message {
         match crate::storage::apps(op == EXECUTE, first as usize, count as usize, storage_window()) {

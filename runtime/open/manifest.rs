@@ -7,7 +7,8 @@
 //!   - the image's (/apps/.manifests, read from the image itself) when its
 //!     program is that app's file from the boot image, unchanged;
 //!   - the one installed with it (appstore.rs `Entry::manifest`) when it is
-//!     the Agent-installed /apps/NAME;
+//!     the Agent-installed /apps/NAME, or any file of the read-only bundle
+//!     installed as /apps/NAME (its entrypoint and the helpers it starts);
 //!   - none otherwise: its own /data, the screen and touch.
 use super::Files;
 use super::policy::{self, Cap, Decision, Grants, Origin, Profile};
@@ -73,8 +74,13 @@ impl Runtime {
                 None => Profile::minimal(Origin::Image),
             };
         }
+        // An installed program: /apps/NAME itself, or a file of NAME's sealed
+        // VBDL1 bundle (its entrypoint, and the helpers it starts from its
+        // own /apps/NAME/libexec): the bundle is one app with one manifest.
+        // Anything else under that name (a file written over a bundle path,
+        // another app's copy) keeps the minimal profile.
         match self.store.entries.iter().find(|e| e.name == app.owner && !e.package) {
-            Some(e) if app.path == own => Profile::parse(&e.manifest, Origin::Installed),
+            Some(e) if app.path == own || (e.bundle && self.fs.bundle_file(&app.path).is_some()) => Profile::parse(&e.manifest, Origin::Installed),
             _ => Profile::minimal(Origin::Other),
         }
     }

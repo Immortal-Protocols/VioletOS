@@ -105,6 +105,16 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
 #endif
        PM_WINDOW = 0x09300000, PM_STATUS = 0x09310000, OPEN_PM_WINDOW = 0x09180000,
        OPEN_PM_STATUS = 0x09170000, PM_WINDOW_PAGES = 16,
+       // The process manager's status page, read here too (AArch64): a panic
+       // there leaves its stack's return addresses at word PM_PANIC
+       // (system/procmgr/proto.rs ST_PANIC, PANIC_MAGIC), kept as the last fault.
+       // In QEMU at 0x0e000000: 0x09600000-0x09800000 is a catalog window there.
+#ifdef VIOLET_QEMU
+       PM_STATUS_VIEW = 0x0e000000,
+#else
+       PM_STATUS_VIEW = 0x09740000,
+#endif
+       PM_PANIC = 9, PM_PANIC_MAGIC = 0x434e4150,
        // The Open Runtime's own kernel objects: its endpoints, Reply objects
        // and threads (the apps' are the process manager's).
        OPEN_OWN_KERNEL_BITS = 20 };
@@ -166,10 +176,12 @@ enum { FILES = NET + 1, OPEN_SLOT_FILES = 27, FILES_SLOT_RUNTIME = 2, FILES_SLOT
        FILES_WINDOW_PAGES = 16 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
-// its image may run on up to 0x180000, well below its IPC buffer at 0x200000.
-// The services (own_stack) keep their stacks out of the image too, so they get
-// the same SERVICE_WINDOW.
-enum { OPEN_WINDOW = 0x80000, SERVICE_WINDOW = 0x80000 };
+// its image may run on up to 0x1a0000 (640 KiB), still below its IPC buffer
+// at 0x200000; nothing else of it is mapped there. The services (own_stack)
+// keep their stacks out of the image too, and get 512 KiB (SERVICE_WINDOW,
+// also the most a USB upload may be: only Radio and USB Diagnostics are
+// uploaded, never the Open Runtime).
+enum { OPEN_WINDOW = 0xa0000, SERVICE_WINDOW = 0x80000 };
 // Display's capabilities beside its endpoint (services/display/process.rs),
 // and the badge Touch's signal reaches it with (handset). Display's thread
 // has a notification of its own bound to it: the timekeeper's deadlines and
@@ -216,8 +228,9 @@ enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 1
 // a phone without a spare 8 MiB untyped gets 4 MiB and seven apps instead.
 // The 64-bit handset: 64 MiB, twelve 4 MiB slices (an app's page tables for
 // up to about 2 GiB, system/procmgr/process.rs APP_KERNEL_BITS) after the
-// process manager's own tables for the 2 GiB pool (about 4 MiB).
-#if defined(VIOLET_MOTO) && VM_AARCH64
+// process manager's own tables for the 2 GiB pool (about 4 MiB). 64-bit QEMU
+// the same, from the 64 MiB its kernel has at 0x70000000 (qemu64-memory.dts).
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
 enum { OPEN_KERNEL_BITS = 26 };
 #else
 enum { OPEN_KERNEL_BITS = 23 };
@@ -554,6 +567,10 @@ static void private_page(struct process *p, unsigned va,
 // SERVICE_STACK_TOP, clear of the private RAM at 0x02800000), so their
 // packages may use the whole SERVICE_WINDOW.
 enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 32 };
+// Storage's cipher scratch (services/storage/crypt/mod.rs SCRATCH, its
+// DATA_BATCH): zeroed private RAM outside its package, which as .bss would
+// count against the handset catalog's window.
+enum { STORAGE_SCRATCH = 0x02800000, STORAGE_SCRATCH_PAGES = 4 };
 enum { RADIO_STACK_TOP = 0x02600000, RADIO_STACK_PAGES = 8 };
 enum { SERVICE_STACK_TOP = 0x02a00000 };
 static unsigned stack_top(unsigned id) {
@@ -651,6 +668,8 @@ static void prepare_process(unsigned id) {
   if (id == STORAGE) {
     for (unsigned i = 1; i <= STORAGE_STACK_PAGES; i++)
       private_page(p, STORAGE_STACK_TOP - i * PAGE, 0, 0, false);
+    for (unsigned i = 0; i < STORAGE_SCRATCH_PAGES; i++)
+      private_page(p, STORAGE_SCRATCH + i * PAGE, 0, 0, false);
   } else if (id == RADIO) {
     for (unsigned i = 1; i <= RADIO_STACK_PAGES; i++)
       private_page(p, RADIO_STACK_TOP - i * PAGE, 0, 0, false);
@@ -1001,6 +1020,22 @@ static struct device_page devices[] = {
     {POWER, 0x49002000, 0x09000000, 0},
     // The device root key blob (tools/root_key.py), for Storage alone.
     {STORAGE, 0x49003000, 0x0b004000, 0},
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
+    // Not on Fogona, whose socket pages are at 0x09400000-0x0964d000.
+    // Installs from the Mac (tools/emulator_push.py, run.py
+    // VIOLET_EMULATOR_BUNDLE): the handset's USB install window, a control
+    // page and 64 KiB of data, at the same place in the Open Runtime
+    // (runtime/open/mod.rs `usb_installs`).
+    {OPEN_RT, 0x49100000, 0x09500000, 0}, {OPEN_RT, 0x49101000, 0x09501000, 0},
+    {OPEN_RT, 0x49102000, 0x09502000, 0}, {OPEN_RT, 0x49103000, 0x09503000, 0},
+    {OPEN_RT, 0x49104000, 0x09504000, 0}, {OPEN_RT, 0x49105000, 0x09505000, 0},
+    {OPEN_RT, 0x49106000, 0x09506000, 0}, {OPEN_RT, 0x49107000, 0x09507000, 0},
+    {OPEN_RT, 0x49108000, 0x09508000, 0}, {OPEN_RT, 0x49109000, 0x09509000, 0},
+    {OPEN_RT, 0x4910a000, 0x0950a000, 0}, {OPEN_RT, 0x4910b000, 0x0950b000, 0},
+    {OPEN_RT, 0x4910c000, 0x0950c000, 0}, {OPEN_RT, 0x4910d000, 0x0950d000, 0},
+    {OPEN_RT, 0x4910e000, 0x0950e000, 0}, {OPEN_RT, 0x4910f000, 0x0950f000, 0},
+    {OPEN_RT, 0x49110000, 0x09510000, 0},
+#endif
     {STORAGE, 0x49200000, 0x0b000000, 0},
     {RADIO, 0x49201000, 0x09002000, 0},   {RADIO, 0x49202000, 0x09005000, 0},
     {0, 0x49203000, 0x0b003000, 0},
@@ -1271,10 +1306,11 @@ static void share_with_open(seL4_CPtr frame, unsigned va) {
 // other processes share, so its app objects never crowd them out; with
 // `shared`, the shared untyped last.
 static seL4_CPtr spare_ram_in(unsigned type, unsigned bits, bool shared) {
-#if defined(VIOLET_MOTO) && VM_AARCH64
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
   // The 64-bit handset: the smallest spare untyped first, so the process
   // manager's 32 MiB CSpace takes the 32 MiB one at 0x8c000000 and leaves
   // the 64 MiB one whole for the apps' kernel memory (OPEN_KERNEL_BITS).
+  // 64-bit QEMU the same, for its 0x70000000 range (qemu64-memory.dts).
   for (unsigned size = bits; size <= seL4_MaxUntypedBits; size++)
     for (unsigned i = 0; i < boot->untyped.end - boot->untyped.start; i++) {
       seL4_CPtr u = boot->untyped.start + i;
@@ -1415,6 +1451,8 @@ static void open_surface(unsigned pa, unsigned n) {
 volatile unsigned open_setup[4], open_fault[6];
 #if VM_AARCH64
 volatile unsigned last_fault[6];
+// Whether this build mapped the process manager's status page at PM_STATUS_VIEW.
+static bool pm_status_view;
 #endif
 // Who maps the socket pages (NET_PAGES, less the Bluetooth pages): the
 // network bridge when it runs, otherwise the Open Runtime (`open`).
@@ -1473,6 +1511,12 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   unsigned status = create(ram, seL4_ARM_SmallPageObject);
   map_shared(status, pm, PM_STATUS, seL4_AllRights);
   map_shared(status, t, OPEN_PM_STATUS, seL4_CanRead);
+  // Not on Fogona: its supervisor's USB controller pages are at 0x0e000000
+  // (fogona_supervisor.h FG_VA_DWC3_C000) and its catalog at 0x09700000.
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
+  map_shared(status, &bootstrap, PM_STATUS_VIEW, seL4_CanRead);
+  pm_status_view = true;
+#endif
 }
 #ifdef VIOLET_FOGONA
 #include "fogona_supervisor.h"
@@ -2577,6 +2621,9 @@ static void dismantle(void) {
   loadmeter_stop();
 #endif
   display_note = 0;
+#if VM_AARCH64
+  pm_status_view = false; // its page goes with the revoke below
+#endif
   for (unsigned i = 1; i < TOTAL; i++)
     if (procs[i].task.thread)
       check(seL4_TCB_Suspend(procs[i].task.thread));
@@ -3358,6 +3405,14 @@ void root_main(seL4_BootInfo *bi) {
         last_fault[0] = (unsigned)badge - 16;
         last_fault[1] = seL4_MessageInfo_get_label(msg);
         for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = (unsigned)seL4_GetMR(i);
+        // A process manager panic: in place of the handler's pc and stack,
+        // the return addresses it found on its stack, two to a word
+        // ((address - 0x100000) / 4, low half first; README "Faults").
+        if (badge == 16 + PROCMGR && pm_status_view) {
+          volatile unsigned *pm = (void *)PM_STATUS_VIEW;
+          if (pm[PM_PANIC] == PM_PANIC_MAGIC)
+            for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = pm[PM_PANIC + 1 + i];
+        }
 #ifdef VIOLET_MOTO
         // For USB Diagnostics (request 0x59, "VAR1"), words 55-60.
         for (unsigned i = 0; i < 6; i++) ((volatile unsigned *)0x09202000)[55 + i] = last_fault[i];

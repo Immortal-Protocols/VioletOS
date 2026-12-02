@@ -57,6 +57,15 @@ pub fn pool_base() -> usize {
 pub const WINDOW_VA: usize = 0x0930_0000;
 pub const STATUS_VA: usize = 0x0931_0000;
 pub const PRIORITY: u32 = 100;
+
+/// Whether this process's heap is down to its margin (a sixteenth, pages.rs
+/// `manager_heap_bytes`): requests that would add page records, regions or
+/// objects are refused with ENOMEM from there, as a full pool refuses a
+/// page. An allocation that fails is a fault of this process, which resets
+/// the whole phone.
+pub fn heap_low() -> bool {
+    super::heap::HEAP.free() < MANAGER_HEAP_PAGES * PAGE / 16
+}
 pub const SCHED_CONTEXT_BITS: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

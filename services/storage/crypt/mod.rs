@@ -43,8 +43,15 @@ pub use sha::wipe;
 const BATCH: usize = 8 * SECTOR;
 pub const DATA_BATCH: usize = 32 * SECTOR;
 
+/// On target the scratch buffer is DATA_BATCH bytes of zeroed private RAM
+/// the supervisor maps at this address for Storage alone (supervisor.c
+/// STORAGE_SCRATCH). A static would still be in the package: a component's
+/// image runs to the end of its .bss, and the AArch64 handset's catalog is
+/// held to its 1.4375 MiB (package_format.HANDSET_LIMIT).
 #[cfg(target_os = "none")]
-static mut SCRATCH: [u8; DATA_BATCH] = [0; DATA_BATCH];
+const SCRATCH: *mut u8 = 0x0280_0000 as *mut u8;
+#[cfg(target_os = "none")]
+const _: () = assert!(DATA_BATCH == 4 * 4096, "supervisor.c STORAGE_SCRATCH_PAGES maps 16 KiB");
 
 /// The device above sees plaintext sectors `0..sectors()`; the device below
 /// holds their ciphertext from sector `base` on. A sector's number above is
@@ -138,7 +145,7 @@ impl<B: BlockDev, const BUF: usize> BlockDev for CryptDev<B, BUF> {
         let mut done = 0u64;
         for chunk in buf.chunks(BUF) {
             #[cfg(target_os = "none")]
-            let out = unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(SCRATCH) as *mut u8, chunk.len()) };
+            let out = unsafe { core::slice::from_raw_parts_mut(SCRATCH, chunk.len()) };
             #[cfg(not(target_os = "none"))]
             let out = &mut self.buf[..chunk.len()];
             out.copy_from_slice(chunk);

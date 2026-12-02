@@ -182,6 +182,15 @@ pub mod sys {
         pub fault_rights: Vec<u32>,
     }
     thread_local!(pub static HW: RefCell<Hardware> = RefCell::new(Hardware::default()));
+    thread_local!(static HEAP_LOW: core::cell::Cell<bool> = const { core::cell::Cell::new(false) });
+    /// The process manager's heap at its margin (system/procmgr/sys.rs
+    /// `heap_low`), as a test sets it.
+    pub fn heap_low() -> bool {
+        HEAP_LOW.with(|l| l.get())
+    }
+    pub fn set_heap_low(low: bool) {
+        HEAP_LOW.with(|l| l.set(low));
+    }
 
     pub fn now_ns() -> u64 {
         super::clock::now_ns()
@@ -202,9 +211,16 @@ pub mod sys {
     pub fn pt_map(_pt: u32, _pd: u32, _va: u64) -> Result<(), i32> {
         Ok(())
     }
+    /// As seL4: a copy into a slot that holds a capability fails (DeleteFirst).
     pub fn copy(dest: u32, src: u32) -> Result<(), i32> {
-        HW.with(|h| h.borrow_mut().frames.insert(dest, src));
-        Ok(())
+        HW.with(|h| {
+            let mut h = h.borrow_mut();
+            if h.frames.contains_key(&dest) {
+                return Err(-17);
+            }
+            h.frames.insert(dest, src);
+            Ok(())
+        })
     }
     pub fn page_map(frame: u32, pd: u32, va: u64, writable: bool, exec: bool) -> Result<(), i32> {
         assert!(!(writable && exec), "a page mapped writable and executable at {va:#x}");
@@ -232,6 +248,7 @@ pub mod sys {
     }
     pub fn delete(slot: u32) {
         page_unmap(slot);
+        HW.with(|h| h.borrow_mut().frames.remove(&slot));
     }
     // ---- the process manager's own calls (system/procmgr/sys.rs) ----
     pub fn revoke(slot: u32) {
@@ -310,18 +327,28 @@ pub mod pool {
             m.as_mut_ptr() as usize + index as usize * PAGE
         })
     }
+    /// Capability slots as runtime/open/pool.rs hands them out: a released
+    /// slot is the next one taken, so a slot released twice, or released
+    /// while still in use, shows as two holders of one slot (sys::copy fails).
     pub struct Kernel {
         next: u32,
+        free: Vec<u32>,
     }
     impl Kernel {
         pub fn new() -> Kernel {
-            Kernel { next: 1000 }
+            Kernel { next: 1000, free: Vec::new() }
         }
         pub fn slot(&mut self) -> u32 {
+            if let Some(s) = self.free.pop() {
+                return s;
+            }
             self.next += 1;
             self.next
         }
-        pub fn release(&mut self, _slot: u32) {}
+        pub fn release(&mut self, slot: u32) {
+            assert!(!self.free.contains(&slot), "slot {slot} released twice");
+            self.free.push(slot);
+        }
         pub fn object(&mut self, _untyped: u32, _o: Object, _bits: u32) -> Result<u32, i32> {
             Ok(self.slot())
         }
@@ -350,7 +377,9 @@ pub mod pool {
             unsafe { core::ptr::write_bytes(page_va(index) as *mut u8, 0, PAGE) };
             Some(index)
         }
+        /// The phone's pool refuses a page given back while free (lifecycle.rs PageMap).
         pub fn give_back(&mut self, index: u32) {
+            assert!(!self.free.contains(&index), "page {index} given back while free");
             self.free.push(index);
         }
     }
@@ -440,4 +469,5 @@ pub fn reset() {
     CALLS.with(|c| c.borrow_mut().clear());
     BADGES.with(|b| b.set(0));
     sys::HW.with(|h| *h.borrow_mut() = sys::Hardware::default());
+    sys::set_heap_low(false);
 }

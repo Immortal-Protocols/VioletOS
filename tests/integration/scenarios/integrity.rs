@@ -621,3 +621,305 @@ fn python_comes_back_after_a_restart_unpacked_before_the_other_programs_are_read
     assert!(!io.grew);
     assert!(store.list().contains("python\t"));
 }
+
+#[test]
+fn a_large_bundle_says_how_far_its_check_is_until_it_mounts() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let lib = vec![0x5a; appstore::EAGER_BUNDLE as usize + (1 << 20)];
+    let raw = crate::open::bundle::encode("bin/big", "", &[("bin/big", 0o755, b"\x7fELFbig"), ("lib/libbig.so", 0o644, &lib)]).unwrap();
+    let mut cursor = 0usize;
+    store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "big", "Big", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+    assert_eq!(store.checking("big"), None, "a fresh install is checked as it arrives");
+
+    // After a restart it is hashed in the background, and says so meanwhile.
+    let (image, kept, _disk) = off(w);
+    let mut w = on(&image, &kept, 30);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert!(store.verifying());
+    assert_eq!(store.checking("big"), Some(0));
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/big"), None);
+    let mut last = 0;
+    while store.verifying() {
+        store.verify_step(&mut w.rt.fs, &mut Io, 4);
+        if let Some(pct) = store.checking("big") {
+            assert!(pct >= last && pct < 100);
+            last = pct;
+        }
+    }
+    assert!(last > 0);
+    assert_eq!(store.checking("big"), None);
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/big"), Some("/apps/big/bin/big"));
+}
+
+#[test]
+fn a_chunked_bundle_checks_each_chunk_against_its_table() {
+    use crate::open::bundle::{self, CHUNK_SHIFT};
+    let big = (0..300_000u32).map(|i| (i * 7 + i / 300) as u8).collect::<Vec<u8>>();
+    let raw = bundle::encode_with("bin/app", "net\n", &[("bin/app", 0o755, b"\x7fELFapp"), ("lib/big.so", 0o644, &big)], true).unwrap();
+    let meta = bundle::parse_metadata(&raw).unwrap();
+    let h = &meta.header;
+    assert!(h.chunked());
+    let start = h.payload_start().unwrap();
+    assert_eq!(start % (1 << CHUNK_SHIFT), 0);
+    for f in meta.files.iter().filter(|f| f.len > 0) {
+        assert_eq!(f.offset % (1 << CHUNK_SHIFT), 0, "{} starts on a chunk", f.path);
+    }
+    let meta_bytes = &raw[..h.metadata_end().unwrap() as usize];
+    let chunks = h.chunk_table_len / 32;
+    assert_eq!(chunks, (h.total_size - start) >> CHUNK_SHIFT);
+    for k in 0..chunks {
+        let at = (start + (k << CHUNK_SHIFT)) as usize;
+        assert!(bundle::check_chunk(h, meta_bytes, k, &raw[at..at + (1 << CHUNK_SHIFT)]), "chunk {k}");
+    }
+    // A changed byte fails its chunk alone.
+    let lib = meta.files.iter().find(|f| f.path == "lib/big.so").unwrap();
+    let mut bad = raw.clone();
+    bad[lib.offset as usize + 70_000] ^= 1;
+    let k = bundle::chunk_of(h, lib.offset + 70_000).unwrap();
+    let at = (start + (k << CHUNK_SHIFT)) as usize;
+    assert!(!bundle::check_chunk(h, meta_bytes, k, &bad[at..at + (1 << CHUNK_SHIFT)]));
+    assert!(bundle::check_chunk(h, meta_bytes, k - 1, &bad[at - (1 << CHUNK_SHIFT)..at]));
+    // A table that does not cover the payload is refused.
+    let mut short = raw.clone();
+    short[52..56].copy_from_slice(&(h.chunk_table_len - 32).to_le_bytes());
+    assert_eq!(bundle::parse_header(&short), Err("bad bundle chunk table"));
+    // Unchunked bundles parse as before.
+    assert!(!bundle::parse_header(&bundle::encode("bin/app", "", &[("bin/app", 0o755, b"x")]).unwrap()).unwrap().chunked());
+}
+
+/// Installing a bundle over one whose files' pages are kept (the page cache
+/// of runtime/open/pagein.rs, kept after an app exits) forgets them, and so
+/// does removing it: a later launch reads what is installed now.
+#[test]
+fn a_bundle_installed_over_or_removed_forgets_the_pages_kept_for_its_files() {
+    use crate::open::memory::{pagein, Source};
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let push = |store: &mut Store, w: &mut World, byte: u8| {
+        let raw = crate::open::bundle::encode("bin/web", "", &[("bin/web", 0o755, b"\x7fELFweb"), ("lib/libweb.so", 0o644, &vec![byte; 8192])]).unwrap();
+        assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "web", "Web", 0, &raw, 0), Ok(false));
+        assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "web", "Web", raw.len() as u32, &[], 0), Ok(true));
+    };
+    push(&mut store, &mut w, 0xab);
+    let _manager = super::procmgr::manager(crate::open::pool::PAGES);
+    /// pagein.rs's reads, through the shipped Storage (data.rs `AppWindow`).
+    struct Extent;
+    impl pagein::Sectors for Extent {
+        fn read(&mut self, first: u32, count: u32, out: &mut Vec<u8>) -> bool {
+            Io.read(first, count, out)
+        }
+        fn send(&mut self, _: u32, _: u32) -> bool {
+            false
+        }
+        fn take(&mut self, _: &mut Vec<u8>) -> Option<bool> {
+            Some(false)
+        }
+    }
+    pagein::host::set(Box::new(Extent));
+    // An app mapped libweb.so (syscall.rs `file_object`'s key), touched a page, and exited.
+    let path = "/apps/web/lib/libweb.so";
+    let object = |w: &World| {
+        let b = *w.rt.fs.bundle_file(path).unwrap();
+        pagein::object(format!("{}\0bundle {} {} {}", path, b.first_sector, b.offset, b.len), u64::from(b.len), Source::Bundle(b)).unwrap()
+    };
+    let first_page = |o: &crate::open::memory::FileObj| {
+        let bytes = o.source.read(0, o.page as usize).unwrap();
+        let mut page = bytes.clone();
+        page.resize(o.page as usize, 0);
+        o.fill(0, &page).unwrap();
+        bytes[0]
+    };
+    let old = object(&w);
+    assert_eq!(first_page(&old), 0xab);
+    let id = old.id;
+    drop(old);
+    assert_eq!(pagein::kept(), (1, 1, 1));
+    assert_eq!(object(&w).id, id, "kept for the next launch");
+    // Installed over: forgotten, and the next launch reads the new build.
+    push(&mut store, &mut w, 0xcd);
+    assert_eq!(pagein::kept(), (0, 0, 0), "pages of the old build kept");
+    let new = object(&w);
+    assert_ne!(new.id, id);
+    assert_eq!(first_page(&new), 0xcd);
+    drop(new);
+    // Removed: forgotten too.
+    store.remove(&mut w.rt.fs, &mut Io, "web").unwrap();
+    assert_eq!(pagein::kept().0, 0);
+}
+
+/// The background check of a large bundle as the loop runs it (mod.rs
+/// `page_ins`): one window asked for at a time (`verify_next`), fed when
+/// Storage has read it (`verify_feed`); a window read for a copy that was
+/// installed over meanwhile is passed over, and a failed read drops it.
+#[test]
+fn a_large_bundle_is_checked_a_window_at_a_time_as_storage_reads_it() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let lib = vec![0x5a; appstore::EAGER_BUNDLE as usize + (1 << 20)];
+    let raw = crate::open::bundle::encode("bin/big", "", &[("bin/big", 0o755, b"\x7fELFbig"), ("lib/libbig.so", 0o644, &lib)]).unwrap();
+    let mut cursor = 0usize;
+    store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "big", "Big", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+    let (image, kept, _disk) = off(w);
+    let mut w = on(&image, &kept, 30);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert!(store.verifying());
+    let mut windows = 0;
+    while store.verifying() {
+        let (first, count) = store.verify_next().expect("a window to read");
+        assert_eq!(store.verify_next(), None, "a second window asked before the first was fed");
+        let mut buf = Vec::new();
+        assert!(Io.read(first, count, &mut buf));
+        store.verify_feed(&mut w.rt.fs, &mut Io, Some(&buf));
+        windows += 1;
+    }
+    assert_eq!(windows, raw.len().div_ceil(64 << 10));
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/big"), Some("/apps/big/bin/big"));
+
+    // Again after a restart: a read that fails refuses the bundle.
+    let (image, kept, _disk) = off(w);
+    let mut w = on(&image, &kept, 31);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let _ = store.verify_next().unwrap();
+    store.verify_feed(&mut w.rt.fs, &mut Io, None);
+    assert!(!store.verifying());
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/big"), None);
+
+    // And a window asked for a copy installed over meanwhile is not hashed into anything.
+    let (image, kept, _disk) = off(w);
+    let mut w = on(&image, &kept, 32);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let (first, count) = store.verify_next().unwrap();
+    let small = crate::open::bundle::encode("bin/big", "", &[("bin/big", 0o755, b"\x7fELFsmall")]).unwrap();
+    assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "big", "Big", 0, &small, 0), Ok(false));
+    assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "big", "Big", small.len() as u32, &[], 0), Ok(true));
+    let mut buf = Vec::new();
+    assert!(Io.read(first, count, &mut buf));
+    store.verify_feed(&mut w.rt.fs, &mut Io, Some(&buf));
+    assert!(!store.verifying());
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/big"), Some("/apps/big/bin/big"), "the new copy stays mounted");
+}
+
+/// A chunked bundle (bundle.rs HDR_CHUNKED) mounts at the next boot from its
+/// metadata alone, with nothing checked in the background, and each chunk
+/// is checked when read: a changed byte on the disk fails the reads of its
+/// chunk only.
+#[test]
+fn a_chunked_bundle_mounts_at_boot_and_a_changed_chunk_fails_its_reads_alone() {
+    use crate::open::bundle::{self, CHUNK_SHIFT};
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let disk = crate::storage::disk().unwrap();
+    let before = disk.image();
+    let lib: Vec<u8> = (0..300_000u32).map(|i| (i * 13 + i / 777) as u8).collect();
+    let raw = bundle::encode_with("bin/app", "", &[("bin/app", 0o755, b"\x7fELFapp"), ("lib/big.so", 0o644, &lib)], true).unwrap();
+    let mut cursor = 0usize;
+    store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "chunky", "Chunky", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+    let meta = bundle::parse_metadata(&raw).unwrap();
+    let end = meta.header.metadata_end().unwrap() as usize;
+    let _ = end;
+    let lib_backing = *w.rt.fs.bundle_file("/apps/chunky/lib/big.so").unwrap();
+    assert_eq!(appstore::read_bundle_slice(&mut Io, &lib_backing, 1000, 5000).unwrap(), lib[1000..6000].to_vec());
+    let after = disk.image();
+    let first = (APPS + 8..APPS + APP_SECTORS).find(|&s| before[s * 512..][..512] != after[s * 512..][..512]).unwrap();
+
+    // The next boot mounts it at once, nothing pending.
+    let lib_entry = meta.files.iter().find(|f| f.path == "lib/big.so").unwrap();
+    let (image, kept, disk) = off(w);
+    let bad_at = lib_entry.offset as usize + 140_000;
+    disk.0.borrow_mut().image[(first + bad_at / 512) * 512 + 3] ^= 0x10;
+    let mut w = on(&image, &kept, 4);
+    let store = Store::load(&mut w.rt.fs, &mut Io);
+    assert!(!store.verifying(), "nothing checked in the background");
+    assert_eq!(w.logged("installed apps: bundle chunky (2 files, entry bin/app, checked by chunk)"), 1, "{}", w.log());
+    let b = *w.rt.fs.bundle_file("/apps/chunky/lib/big.so").unwrap();
+    // Chunks 0 and 1 of the file read as installed; chunk 2 holds the change.
+    assert_eq!(appstore::read_bundle_slice(&mut Io, &b, 0, 70_000).unwrap(), lib[..70_000].to_vec());
+    assert_eq!(appstore::read_bundle_slice(&mut Io, &b, 140_000 - 10, 20), None, "the changed chunk is refused");
+    assert_eq!(appstore::read_bundle_slice(&mut Io, &b, (3 << CHUNK_SHIFT) as u64, 100).unwrap(), lib[3 << CHUNK_SHIFT..(3 << CHUNK_SHIFT) + 100].to_vec());
+}
+
+/// Io that counts the sectors read.
+struct Counted(u32);
+impl Medium for Counted {
+    fn sectors(&mut self) -> u32 {
+        Io.sectors()
+    }
+    fn read(&mut self, first: u32, count: u32, out: &mut Vec<u8>) -> bool {
+        self.0 += count;
+        Io.read(first, count, out)
+    }
+    fn write(&mut self, first: u32, data: &[u8]) -> bool {
+        Io.write(first, data)
+    }
+    fn flush(&mut self) -> bool {
+        Io.flush()
+    }
+    fn seal(&mut self, generation: u32, digest: &[u8; 32]) -> Option<[u8; 32]> {
+        Io.seal(generation, digest)
+    }
+    fn check(&mut self, generation: u32, digest: &[u8; 32], tag: Option<&[u8; 32]>) -> Option<(u64, u32, bool)> {
+        Io.check(generation, digest, tag)
+    }
+}
+
+#[test]
+fn a_chunked_file_read_a_little_at_a_time_reads_each_chunk_once() {
+    use crate::open::bundle::{self, sealed, CHUNK_SHIFT};
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let lib: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 333) as u8).collect();
+    let raw = bundle::encode_with("bin/app", "", &[("bin/app", 0o755, b"\x7fELFapp"), ("lib/big.so", 0o644, &lib)], true).unwrap();
+    let mut cursor = 0usize;
+    store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "pieces", "Pieces", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+    let b = *w.rt.fs.bundle_file("/apps/pieces/lib/big.so").unwrap();
+    // The whole file in 4 KiB reads, as a buffered reader asks for it.
+    let mut io = Counted(0);
+    let mut got = Vec::new();
+    while got.len() < lib.len() {
+        got.extend(appstore::read_bundle_slice(&mut io, &b, got.len() as u64, 4096).unwrap());
+    }
+    assert_eq!(got, lib);
+    let chunk = 1u32 << CHUNK_SHIFT;
+    let chunks = (lib.len() as u32).div_ceil(chunk) + 1; // the file need not start on a chunk
+    assert!(io.0 <= chunks * chunk / 512, "{} sectors read for {} chunks", io.0, chunks);
+    // Read again: all from the kept chunks while they fit.
+    assert!(chunks as usize <= sealed::KEPT);
+    let mut again = Counted(0);
+    assert_eq!(appstore::read_bundle_slice(&mut again, &b, 0, lib.len()).unwrap(), lib);
+    assert_eq!(again.0, 0);
+    // Removed while a program still holds the file: its extent is read no
+    // more, never read unchecked.
+    sealed::forget("pieces");
+    assert!(sealed::gone(b.first_sector) && sealed::checked(b.first_sector));
+    assert!(appstore::read_bundle_slice(&mut Counted(0), &b, 0, 4096).is_none());
+    assert!(!sealed::check(b.first_sector, 0, &[0; 65536]));
+}
