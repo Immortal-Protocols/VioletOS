@@ -3,25 +3,33 @@ tap them: the built-in apps in Home's order, then the image's other titled apps.
 
 BUILT_IN = ["ladybird", "agent", "music", "bitchat", "settings"]
 MAX_APPS = 20
-# Home's Swiss Editorial categorized grid (apps/open/home/src/ui.rs).
-PAD_X, COLS, TILE_SZ, COL_GAP = 34, 4, 136, 36
-ROW_STEP, SEC_HEADER_H, SEC_GAP = 182, 38, 16
+# Home's category shelves (apps/open/home/src/ui.rs `layout`): one row per
+# category with apps, each a horizontally scrollable shelf (unscrolled here).
+PAD_X, TILE_SZ, COL_GAP = 30, 128, 28
+SEC_HEADER_H, ROW_STRIDE, FIRST_ROW_Y = 30, 210, 128
 
-ENTERTAINMENT = {"locomo", "music", "afterglow"}
-GAMES = {"hypernova", "moonlander", "orbit", "stack", "skybreak", "violetcity"}
+CATEGORIES = [
+    {"locomo", "music", "afterglow", "kino", "podcasts", "books", "ladybird", "news", "radio", "wiki", "reader"},
+    {"hypernova", "moonlander", "orbit", "stack", "meld", "bastion", "skybreak", "violetcity", "dice", "scorekeeper"},
+    {"agent", "violet-repos", "notes", "calendar", "mail", "tasks", "docs", "terminal", "files", "calculator", "tips",
+     "wifispeed", "example"},
+    None,  # PERSONAL: everything else
+    {"buzz", "phone", "contacts", "messages", "signal", "social", "chat"},
+]
 RANKS = {
-    "locomo": 0, "music": 0, "afterglow": 1,
-    "hypernova": 0, "moonlander": 1, "orbit": 2, "stack": 3, "skybreak": 4, "violetcity": 5,
-    "violet-repos": 0, "agent": 1, "obskura": 2, "buzz": 3, "settings": 4,
+    "locomo": 0, "music": 0, "afterglow": 1, "kino": 2, "podcasts": 3, "books": 4, "ladybird": 5,
+    "hypernova": 0, "moonlander": 1, "orbit": 2, "stack": 3, "meld": 4, "bastion": 5, "skybreak": 6, "violetcity": 7,
+    "agent": 0, "violet-repos": 1, "notes": 2,
+    "obskura": 0, "settings": 1, "photosync": 2, "themes": 3, "sounds": 4,
+    "buzz": 0, "phone": 1, "contacts": 2,
 }
 
 
 def _category(name):
-    if name in ENTERTAINMENT:
-        return 0
-    if name in GAMES:
-        return 1
-    return 2
+    for k, names in enumerate(CATEGORIES):
+        if names is not None and name in names:
+            return k
+    return 3
 
 
 def titled(cpio):
@@ -56,24 +64,27 @@ def apps(cpio):
     return ([n for n in BUILT_IN if n in listed] + others)[:MAX_APPS]
 
 
+def row_scroll(index, names):
+    """How far the shelf holding app `index` scrolls (ui.rs `max_scroll_for`)."""
+    cat = _category(names[index])
+    n = sum(1 for m in names if _category(m) == cat)
+    return max(0, PAD_X + n * TILE_SZ + (n - 1) * COL_GAP + PAD_X - 720)
+
+
 def icon(index, names):
-    """The centre of an app's tile (ui.rs `layout` / `tile_rect`)."""
-    y = 120
-    for cat in (0, 1, 2):
+    """The centre of an app's tile (ui.rs `layout` / `tile_rect`), its shelf
+    not scrolled."""
+    y = FIRST_ROW_Y
+    for cat in range(len(CATEGORIES)):
         idxs = [i for i, n in enumerate(names) if _category(n) == cat]
         if not idxs:
             continue
-        idxs.sort(key=lambda i: (RANKS.get(names[i], 10), i))
-        y += SEC_HEADER_H
-        for slot, app_idx in enumerate(idxs):
-            if app_idx == index:
-                col, row = slot % COLS, slot // COLS
-                x0 = PAD_X + col * (TILE_SZ + COL_GAP)
-                y0 = y + row * ROW_STEP
-                return x0 + TILE_SZ // 2, y0 + TILE_SZ // 2
-        rows = (len(idxs) + COLS - 1) // COLS
-        y += rows * ROW_STEP + SEC_GAP
-    return PAD_X + TILE_SZ // 2, 120 + SEC_HEADER_H + TILE_SZ // 2
+        idxs.sort(key=lambda i: (RANKS.get(names[i], 20), i))
+        if index in idxs:
+            slot = idxs.index(index)
+            return PAD_X + slot * (TILE_SZ + COL_GAP) + TILE_SZ // 2, y + SEC_HEADER_H + TILE_SZ // 2
+        y += ROW_STRIDE
+    return PAD_X + TILE_SZ // 2, FIRST_ROW_Y + SEC_HEADER_H + TILE_SZ // 2
 
 
 # Helpers for the scripted viewers (tools/run.py runs them): put after the
@@ -89,11 +100,34 @@ def leave_to_home(press=lambda: tap(100, 113), timeout=10):
     n = home_shown()
     press()
     until("back on Home", lambda: home_shown() > n, timeout)
+HOME_ROWS = _json.loads(_os.environ.get("HOME_ROWS", "{}"))
+def _drag(x0, x1, y):
+    """A finger down at x0, moved to x1 and lifted: Home scrolls the shelf
+    there by x0 - x1 (main.rs TOUCH_MOVE)."""
+    import time as _t
+    for k in range(9):
+        x = x0 + (x1 - x0) * k // 8
+        _os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
+        _t.sleep(.05)
+    _os.write(1, bytes(6))
+    _t.sleep(.4)
 def open_icon(name):
-    """Tap an app's icon on Home."""
+    """Tap an app's icon on Home, scrolling its shelf first: back to its
+    start, then just far enough that the tile is whole on screen."""
     if name not in HOME_ICONS:
         fail(f"{name} is not on Home")
-    tap(*HOME_ICONS[name])
+    x, y = HOME_ICONS[name]
+    most = HOME_ROWS.get(name, 0)
+    if most:
+        for _ in range(most // 500 + 1):
+            _drag(100, 600, y)
+        want = min(most, max(0, x + 64 + 30 - 720))
+        while want > 0:
+            step = min(want, 500)
+            _drag(620, 620 - step, y)
+            x -= step
+            want -= step
+    tap(x, y)
 '''
 
 
@@ -103,6 +137,7 @@ def viewer(script, cpio):
     import os
     names = apps(cpio)
     os.environ["HOME_ICONS"] = json.dumps({n: icon(i, names) for i, n in enumerate(names)})
+    os.environ["HOME_ROWS"] = json.dumps({n: row_scroll(i, names) for i, n in enumerate(names)})
     lines = script.splitlines(keepends=True)
     at = max(i for i, l in enumerate(lines) if l.startswith("import ")) + 1
     return "".join(lines[:at]) + VIEWER + "".join(lines[at:])

@@ -274,7 +274,7 @@ time.sleep(2)
 open_icon("settings")
 until("Settings starts", lambda: "settings: ready" in everything(), 60)
 time.sleep(1)
-tap(360, 240 + 8 * 116 + 50)  # Updates, the menu's ninth row
+tap(360, 1192)  # Updates (settings pages.rs menu_rect(7): SYSTEM's second row)
 until("Updates opens", lambda: "settings: updates, system=Some(%s)" % os.environ["OTA_SYSTEM"] in everything(), 30)
 def install(name, expect, timeout):
     before = everything().count("settings: update ")
@@ -295,7 +295,7 @@ n = everything().count("settings: Menu")
 tap(108, 110)  # Back (apps/lib/violet HOME_BOX) to the Settings menu
 until("the Settings menu", lambda: everything().count("settings: Menu") > n, 10)
 time.sleep(0.5)
-tap(360, 240 + 6 * 116 + 50)  # Passcode, the menu's seventh row
+tap(360, 916)  # Passcode (settings pages.rs menu_rect(5): DEVICE's third row)
 until("the Passcode page", lambda: "settings: Passcode" in everything(), 10)
 time.sleep(0.5)
 tap(360, 1060)  # Set passcode (settings pages.rs PASS_SET)
@@ -762,7 +762,7 @@ print(f"AArch64 layer: an open app's frames reach scanout only through Display (
 # The lock screen is Display's: a passcode set on its pad, the power key
 # locks, the lock screen takes every touch, a wrong passcode is refused and
 # the right one unlocks.
-tap(360, 240 + 6 * 116 + 50)  # Passcode, the menu's seventh row
+tap(360, 916)  # Passcode (settings pages.rs menu_rect(5): DEVICE's third row)
 until("the Passcode page", lambda: "settings: Passcode" in everything()[start:], 15)
 time.sleep(0.5)
 tap(360, 1060)  # Set passcode (settings pages.rs PASS_SET)

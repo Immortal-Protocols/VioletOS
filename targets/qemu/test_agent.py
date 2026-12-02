@@ -190,7 +190,7 @@ leave_to_home()
 open_icon("settings")
 until("Settings", lambda: "settings: ready" in everything(), 60)
 time.sleep(1)
-tap(360, 240 + 5 * 116 + 50)
+tap(360, 1088)  # Agent Apps (settings pages.rs menu_rect(6): SYSTEM's first row)
 until("Agent Apps", lambda: "settings: AgentApps" in everything())
 time.sleep(1)
 # Example was the first installed app. The Python runtime is hidden.
