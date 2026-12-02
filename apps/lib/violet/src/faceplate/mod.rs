@@ -4,6 +4,8 @@
 pub mod art;
 pub mod look;
 pub mod looks;
+pub mod parts;
+pub mod spring;
 pub mod themes;
 pub mod tokens;
 
@@ -155,9 +157,11 @@ impl Typography {
     ) {
         let style = style.into();
         let face = self.face(&style);
-        let baseline = (px(top) as f32
-            + (style.line * SCALE + (face.ascent() + face.descent()) as f32) / 2.0)
-            .round() as i32;
+        // The line box as the reference's browser lays it out: ascent and descent rounded to
+        // whole logical pixels, the leading shared above and below, the upper half rounded down.
+        let (ascent, descent) = face.line_metrics();
+        let (ascent, descent) = ((ascent / SCALE).round(), (descent / SCALE).round());
+        let baseline = px(top + ((style.line - (ascent + descent)) / 2.0).floor() + ascent);
         face.draw_run(
             canvas,
             value,

@@ -111,6 +111,11 @@ impl Face {
         self.family.font.horizontal_line_metrics(self.size).map_or(-self.size * 0.2, |m| m.descent).round() as i32
     }
 
+    /// Ascent and descent (both positive) at this size, not rounded.
+    pub fn line_metrics(&self) -> (f32, f32) {
+        self.family.font.horizontal_line_metrics(self.size).map_or((self.size * 0.8, self.size * 0.2), |m| (m.ascent, -m.descent))
+    }
+
     /// Draw s with its baseline at y; returns the x where it ended.
     pub fn draw(&self, c: &mut Canvas, s: &str, x: i32, y: i32, color: Color) -> i32 {
         self.draw_run(c, s, x, y, color, 0.0, false)

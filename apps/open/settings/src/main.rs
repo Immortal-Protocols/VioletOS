@@ -232,7 +232,8 @@ impl App {
     /// True when the screen needs drawing.
     fn touch(&mut self, kind: u16, x: i32, y: i32) -> bool {
         if self.section==Section::Menu {
-            match self.menu.touch(kind,x,y) {
+            let status = self.status.clone();
+            match self.menu.touch(&status,kind,x,y) {
                 Some(faceplate::Action::System(section))=>self.go(section),
                 Some(faceplate::Action::Brightness(pct))=>self.set_brightness(pct),
                 Some(faceplate::Action::OpenAgent)=>{let _=violet::sys("open /apps/agent");},
@@ -382,6 +383,12 @@ fn main() {
                 slide(&mut screen, &mut c, &from_buf, &to_buf, push);
                 c.px.copy_from_slice(&to_buf.px);
                 last_section = app.section;
+            } else if let Some(push) = app.menu.take_slide().filter(|_| app.section == Section::Menu) {
+                // a page of Settings arrives from the right and leaves to the right
+                from_buf.px.copy_from_slice(&c.px);
+                draw(&mut to_buf, &app);
+                slide(&mut screen, &mut c, &from_buf, &to_buf, push);
+                c.px.copy_from_slice(&to_buf.px);
             } else {
                 draw(&mut c, &app);
                 screen.show_all(&c);
@@ -389,10 +396,14 @@ fn main() {
             }
             dirty = false;
         }
+        if app.section == Section::Menu && app.menu.animating() {
+            // a thumb is on its way: one frame at a time until it rests
+            dirty = true;
+        }
         let animating = (app.section == Section::Wifi && app.wifi.animating())
             || app.section == Section::Bluetooth
             || (app.section == Section::Updates && app.updates.animating());
-        let timeout = if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
+        let timeout = if dirty { Duration::from_millis(8) } else if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
         let mut next = match events.recv_timeout(timeout) {
             Ok(e) => Some(e),
             Err(RecvTimeoutError::Timeout) => None,
@@ -401,6 +412,7 @@ fn main() {
         // Handle everything that queued up, then draw once.
         while let Some(e) = next {
             if e.focus_gained() {
+                violet::faceplate::refresh();
                 app.pressed = None;
                 let section = app.section;
                 app.go(section);

@@ -295,6 +295,7 @@ def compare(scene, raw, reference, out):
         return far.point(lambda v: 255 if v > peak * .45 else 0).getbbox()
 
     placed = place_total = 0
+    offsets = []
     for part in info["parts"]:
         if part["kind"] not in ("text", "icon", "dots") or part.get("opacity", 1) < .99:
             continue
@@ -313,6 +314,7 @@ def compare(scene, raw, reference, out):
         slack = 2 if part["kind"] == "text" else 1
         wide = max(slack, round((a[2] - a[0]) * .02) + slack)
         off = (n[0] - a[0], n[1] - a[1], n[2] - a[2], n[3] - a[3])
+        offsets.append((part["kind"], part.get("size"), name, off))
         if abs(off[0]) <= slack and abs(off[1]) <= slack and abs(off[3]) <= slack and abs(off[2]) <= wide:
             placed += 1
         else:
@@ -330,6 +332,9 @@ def compare(scene, raw, reference, out):
     pair.save(out / f"{scene}-pair.png")
     record = dict(equal_pixels_pct=round(same, 2), edges=f"{edges}/{edge_total}", flat_colours=f"{flats}/{flat_total}",
                   placed=f"{placed}/{place_total}", faults=faults)
+    if os.environ.get("FACEPLATE_OFFSETS"):
+        for kind, size, name, off in offsets:
+            print(f"      {kind} {size or ''} “{str(name)[:28]}” left {off[0]:+d} top {off[1]:+d} right {off[2]:+d} bottom {off[3]:+d}")
     return record
 
 

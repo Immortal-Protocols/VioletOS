@@ -1,0 +1,502 @@
+//! The system's parts, as the reference draws them (src/components/*.js, src/patterns/screen.js).
+//! Every measure is a token or follows from the look in use; positions are logical pixels.
+//! A part that is a box (a list, a key, a field, a slider, a switch) is drawn in the roles of
+//! the boxes (`b()`); print that stands on the ground although its part is a box (the label
+//! over a list, the note under a choice) is printed in the ground's ink (`g()`).
+use super::tokens::{device::HANDSET, layout, size, space};
+use super::{b, bounds, g, icon, look, px, t, Roles, Style, Typography, SCALE};
+use crate::{Canvas, Color, Rect};
+
+pub const W: f32 = HANDSET.width;
+pub const H: f32 = HANDSET.height;
+/// Where a screen's own drawing begins: under the band.
+pub const TOP: f32 = HANDSET.safe_top;
+/// A part that spans the screen: the margin at either side.
+pub const FULL: f32 = W - 2.0 * layout::MARGIN;
+
+/// Break a text into lines no wider than `width`.
+pub fn wrap(f: &Typography, style: Style, text: &str, width: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let trial = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if !line.is_empty() && f.width(style, &trial) > width {
+                lines.push(std::mem::take(&mut line));
+                line = word.to_string();
+            } else {
+                line = trial;
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// A caption as the screens set it: the caption style with the tracking it inherits from the
+/// screen's own text (label), which is what the reference measures (−0.112 px at 12 px).
+pub fn caption_style() -> Style {
+    let (caption, label) = (t().caption, t().label);
+    Style { tracking_em: label.tracking_em * label.size / caption.size, ..caption }
+}
+
+/// The colour of a well: what `recess` means on the surface a control sits on. In a box it
+/// is the box's well, on the ground the ground's recess (`ctx('recess')` in the reference).
+pub fn well(on_box: bool) -> Color {
+    if on_box { b().key_well } else { g().recess }
+}
+
+// ---------------------------------------------------------------- the screen
+
+pub fn ground(cv: &mut Canvas) {
+    cv.fill(cv.bounds(), g().chassis);
+}
+
+/// The square key at the top left that goes back: 32 by 32, 8 under the band.
+pub const BACK: (f32, f32, f32) = (layout::MARGIN, TOP + space::S8, size::CONTROL_SM);
+
+pub fn back(cv: &mut Canvas, pressed: bool) {
+    square_key(cv, BACK.0, BACK.1, "chevron-left", pressed);
+}
+
+/// A touch counts on the key and on the minimum target round it.
+pub fn back_hit(x: f32, y: f32) -> bool {
+    let grow = (size::TARGET - BACK.2) / 2.0;
+    x >= BACK.0 - grow && x < BACK.0 + BACK.2 + grow + space::S16 && y >= TOP && y < BACK.1 + BACK.2 + grow
+}
+
+/// A small square key (32) with a 16 px icon: back, close, delete, more.
+pub fn square_key(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: bool) {
+    let side = size::CONTROL_SM;
+    super::plate(cv, bounds(x, y, side, side), if pressed { b().key_pressed } else { b().key });
+    icon(cv, name, x + (side - size::ICON_XS) / 2.0, y + (side - size::ICON_XS) / 2.0, size::ICON_XS, b().ink_1);
+}
+
+/// Where the name of a screen stands and where what follows it begins: on a first screen
+/// 16 under the band, on a page 16 under the bar that holds the back key.
+pub fn title_top(page: bool) -> f32 {
+    TOP + if page { size::CONTROL_MD } else { 0.0 } + layout::STACK_MD
+}
+
+/// The name of an application's screen, alone (`fp-heading kind="title"`). Returns its foot.
+pub fn title(cv: &mut Canvas, f: &Typography, text: &str, page: bool) -> f32 {
+    let (style, top) = (t().readout_md, title_top(page));
+    f.label(cv, style, text, layout::INSET, top, g().ink_1);
+    top + style.line
+}
+
+/// What scrolls is cut round: paint the four corners of a window back in the ground's tone
+/// after its content is drawn (a canvas clips to straight edges only).
+pub fn round_window(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32) {
+    let r = look().corner.plate * SCALE;
+    let frame = bounds(x, y, w, h).intersect(cv.bounds());
+    let ri = r.ceil() as i32;
+    let ground = g().chassis;
+    for (cx, cy, x0, y0) in [
+        (frame.x0 as f32 + r, frame.y0 as f32 + r, frame.x0, frame.y0),
+        (frame.x1 as f32 - r, frame.y0 as f32 + r, frame.x1 - ri, frame.y0),
+        (frame.x0 as f32 + r, frame.y1 as f32 - r, frame.x0, frame.y1 - ri),
+        (frame.x1 as f32 - r, frame.y1 as f32 - r, frame.x1 - ri, frame.y1 - ri),
+    ] {
+        for py in y0..y0 + ri {
+            for qx in x0..x0 + ri {
+                let d = ((qx as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt() - r;
+                let outside = (d + 0.5).clamp(0.0, 1.0);
+                if outside > 0.0 {
+                    cv.blend(qx, py, ground, outside);
+                }
+            }
+        }
+    }
+}
+
+/// A hairline between two rows of one plate.
+pub fn hairline(cv: &mut Canvas, x: f32, y: f32, w: f32, roles: &Roles) {
+    let tone = roles.line;
+    cv.round_rect_alpha(bounds(x, y - size::STROKE_HAIR, w, size::STROKE_HAIR), 0.0, tone, (tone >> 24) as f32 / 255.0);
+}
+
+// ---------------------------------------------------------------- rows and lists
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Trail {
+    None,
+    /// Opens a page.
+    Chevron,
+    /// The switch, with how far it is on (0 to 1).
+    Switch(f32),
+    /// One of several: the check, shown on the chosen one, its place kept on the others.
+    Check(bool),
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub label: String,
+    pub icon: Option<&'static str>,
+    pub caption: Option<String>,
+    pub value: Option<String>,
+    pub trail: Trail,
+    /// A low row (44): one of several options.
+    pub small: bool,
+    pub disabled: bool,
+}
+
+impl Row {
+    pub fn new(label: impl Into<String>) -> Self {
+        Self { label: label.into(), icon: None, caption: None, value: None, trail: Trail::None, small: false, disabled: false }
+    }
+    pub fn icon(mut self, name: &'static str) -> Self {
+        self.icon = Some(name);
+        self
+    }
+    pub fn caption(mut self, text: impl Into<String>) -> Self {
+        self.caption = Some(text.into());
+        self
+    }
+    pub fn value(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        self.value = (!text.is_empty()).then_some(text);
+        self
+    }
+    pub fn trail(mut self, trail: Trail) -> Self {
+        self.trail = trail;
+        self
+    }
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+
+    /// What is left for label and caption in a list `w` wide.
+    fn text_width(&self, f: &Typography, w: f32) -> f32 {
+        let mut width = w - 2.0 * layout::PAD_LG;
+        if self.icon.is_some() {
+            width -= size::ICON_MD + space::S12;
+        }
+        if let Some(value) = &self.value {
+            width -= f.width(t().label, value).min(w / 2.0) + space::S12;
+        }
+        width -= match self.trail {
+            Trail::None => 0.0,
+            Trail::Chevron => size::ICON_XS + space::S12,
+            Trail::Check(_) => size::ICON_SM + space::S12,
+            Trail::Switch(_) => switch_size().0 + space::S12,
+        };
+        width
+    }
+
+    pub fn height(&self, f: &Typography, w: f32) -> f32 {
+        let (min, pad) = if self.small { (size::ROW_SM, space::S4) } else { (look().row, space::S8) };
+        let caption = self.caption.as_ref().map_or(0.0, |c| wrap(f, t().caption, c, self.text_width(f, w)).len() as f32 * t().caption.line);
+        min.max(2.0 * pad + t().label.line + caption)
+    }
+}
+
+/// The height of a list of rows.
+pub fn list_height(f: &Typography, rows: &[Row], w: f32) -> f32 {
+    rows.iter().map(|r| r.height(f, w)).sum()
+}
+
+/// A list: one plate, its rows divided by hairlines. `pressed` is the row under the finger.
+/// Returns the top of each row and the foot of the list.
+pub fn list(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, rows: &[Row], pressed: Option<usize>) -> Vec<f32> {
+    let bx = b();
+    let total = list_height(f, rows, w);
+    super::tile(cv, bounds(x, y, w, total), bx.key);
+    let mut tops = Vec::with_capacity(rows.len() + 1);
+    let mut top = y;
+    for (i, row) in rows.iter().enumerate() {
+        let h = row.height(f, w);
+        tops.push(top);
+        if pressed == Some(i) {
+            // a pressed row takes the pressed tone inside the plate's own corners
+            let clip = cv.clip();
+            cv.set_clip(clip.intersect(bounds(x, top, w, h)));
+            super::tile(cv, bounds(x, y, w, total), bx.key_pressed);
+            cv.set_clip(clip);
+        }
+        let ink = if row.disabled { bx.ink_4 } else { bx.ink_1 };
+        let mut left = x + layout::PAD_LG;
+        if let Some(name) = row.icon {
+            icon(cv, name, left, top + (h - size::ICON_MD) / 2.0, size::ICON_MD, ink);
+            left += size::ICON_MD + space::S12;
+        }
+        let caption_lines = row.caption.as_ref().map(|c| wrap(f, t().caption, c, row.text_width(f, w))).unwrap_or_default();
+        let block = t().label.line + caption_lines.len() as f32 * t().caption.line;
+        let text_top = top + (h - block) / 2.0;
+        f.label(cv, t().label, &row.label, left, text_top, ink);
+        for (n, line) in caption_lines.iter().enumerate() {
+            f.label(cv, t().caption, line, left, text_top + t().label.line + n as f32 * t().caption.line, if row.disabled { bx.ink_4 } else { bx.ink_2 });
+        }
+        let mut right = x + w - layout::PAD_LG;
+        match row.trail {
+            Trail::None => {}
+            Trail::Chevron => {
+                icon(cv, "chevron-right", right - size::ICON_XS, top + (h - size::ICON_XS) / 2.0, size::ICON_XS, bx.ink_3);
+                right -= size::ICON_XS + space::S12;
+            }
+            Trail::Check(shown) => {
+                if shown {
+                    icon(cv, "check", right - size::ICON_SM, top + (h - size::ICON_SM) / 2.0, size::ICON_SM, bx.ink_1);
+                }
+                right -= size::ICON_SM + space::S12;
+            }
+            Trail::Switch(on) => {
+                let (sw, sh) = switch_size();
+                switch(cv, right - sw, top + (h - sh) / 2.0, on, false, true);
+                right -= sw + space::S12;
+            }
+        }
+        if let Some(value) = &row.value {
+            f.label_end(cv, t().label, value, right, top + (h - t().label.line) / 2.0, if row.disabled { bx.ink_4 } else { bx.ink_2 });
+        }
+        top += h;
+        if i + 1 < rows.len() {
+            hairline(cv, x + layout::PAD_LG, top, w - 2.0 * layout::PAD_LG, bx);
+        }
+    }
+    tops.push(top);
+    tops
+}
+
+/// The label over a list or a choice, or a note under one: a caption, 12 in from the part,
+/// printed in the ground's second ink. Returns its height.
+pub fn note(cv: &mut Canvas, f: &Typography, text: &str, x: f32, y: f32, w: f32) -> f32 {
+    let style = caption_style();
+    let lines = wrap(f, style, text, w - 2.0 * layout::PAD);
+    for (i, line) in lines.iter().enumerate() {
+        f.label(cv, style, line, x + layout::PAD, y + i as f32 * style.line, g().ink_2);
+    }
+    lines.len() as f32 * style.line
+}
+
+pub fn note_height(f: &Typography, text: &str, w: f32) -> f32 {
+    wrap(f, caption_style(), text, w - 2.0 * layout::PAD).len() as f32 * caption_style().line
+}
+
+// ---------------------------------------------------------------- the switch (HANDOFF 5.6)
+
+/// The cut of the ink switch: thumb width, thumb height, the air round it, its travel, and
+/// the slot's corner as a share of a key's (src/components/switch.js).
+fn switch_cut() -> (f32, f32, f32, f32, f32) {
+    match look().settings.get("switchStyle") {
+        "tight" => (space::S20 + space::S2, space::S20 + space::S2, size::STROKE_BOLD, space::S20 + space::S2, 0.5),
+        "slim" => (space::S20 + space::S2, space::S16 + space::S2, size::STROKE_BOLD, space::S20, 0.625),
+        "soft" => (space::S20, space::S20, space::S4, space::S20, 1.5),
+        _ => (space::S24, space::S20, space::S4, space::S20, 0.75),
+    }
+}
+
+pub fn switch_size() -> (f32, f32) {
+    let (tw, thumb, inset, travel, _) = switch_cut();
+    (tw + travel + 2.0 * inset, thumb + 2.0 * inset)
+}
+
+/// A slot that turns black when on, with a light knob in it. `on` runs from 0 to 1 with the
+/// knob; `on_box` says whether it sits in a box (a row) or on the ground.
+pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: bool, on_box: bool) {
+    let (tw, thumb, inset, travel, share) = switch_cut();
+    let (w, h) = switch_size();
+    let r = look().corner.key * share;
+    let bx = b();
+    let slot = bounds(x, y, w, h);
+    cv.round_rect(slot, r * SCALE, well(on_box));
+    cv.round_rect_alpha(slot, r * SCALE, bx.strong, on.clamp(0.0, 1.0));
+    let knob = bounds(x + inset + on.clamp(0.0, 1.0) * travel, y + inset, tw, thumb);
+    cv.round_rect(knob, (r - inset).max(size::STROKE_HAIR) * SCALE, if held { bx.key_pressed } else { bx.key });
+}
+
+// ---------------------------------------------------------------- one of a few (fp-segmented)
+
+/// A trough with one thumb. `at` is where the thumb stands, in segments (it glides between
+/// two when the choice changes); `chosen` whose word is printed in the first ink.
+#[allow(clippy::too_many_arguments)]
+pub fn segmented(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, options: &[&str], at: f32, chosen: usize, on_box: bool) {
+    let (h, inset) = (size::CONTROL_MD, space::S4);
+    let bx = b();
+    super::plate(cv, bounds(x, y, w, h), well(on_box));
+    let cell = (w - 2.0 * inset) / options.len() as f32;
+    super::inner(cv, bounds(x + inset + at * cell, y + inset, cell, h - 2.0 * inset), if on_box { bx.key } else { bx.key });
+    let (ink_on, ink_off) = if on_box { (bx.ink_1, bx.ink_2) } else { (bx.ink_1, g().ink_2) };
+    for (i, option) in options.iter().enumerate() {
+        let left = x + inset + i as f32 * cell;
+        f.label_mid(cv, t().label, option, left, left + cell, y + (h - t().label.line) / 2.0, if i == chosen { ink_on } else { ink_off });
+    }
+}
+
+pub fn segment_at(x: f32, left: f32, w: f32, count: usize) -> usize {
+    (((x - left - space::S4) / ((w - 2.0 * space::S4) / count as f32)).floor().max(0.0) as usize).min(count - 1)
+}
+
+// ---------------------------------------------------------------- fields
+
+/// A search field: 48 high, no icon; the placeholder says what it searches. With the caret
+/// in it the accent caret stands after what is typed.
+#[allow(clippy::too_many_arguments)]
+pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placeholder: &str, text: &str, caret: bool) {
+    let bx = b();
+    let h = size::CONTROL_MD;
+    super::plate(cv, bounds(x, y, w, h), bx.key);
+    let top = y + (h - t().label.line) / 2.0;
+    let left = x + space::S16;
+    if text.is_empty() {
+        f.label(cv, t().label, placeholder, left, top, bx.ink_4);
+    } else {
+        f.label(cv, t().label, &f.fit(t().label, text, w - space::S16 - size::CONTROL_MD), left, top, bx.ink_1);
+        // a quiet key that clears the field
+        icon(cv, "close", x + w - space::S4 - size::CONTROL_SM + (size::CONTROL_SM - size::ICON_XS) / 2.0, y + (h - size::ICON_XS) / 2.0, size::ICON_XS, bx.ink_2);
+    }
+    if caret {
+        let at = left + if text.is_empty() { 0.0 } else { f.width(t().label, text).min(w - space::S16 - size::CONTROL_MD) };
+        cv.fill(bounds(at, y + (h - t().label.line) / 2.0 - 1.0, size::STROKE_MARK / 2.0 + 0.5, t().label.line + 2.0), bx.accent);
+    }
+}
+
+/// Is a touch on the clear key of a search field that holds text.
+pub fn search_clear_hit(x: f32, field_x: f32, w: f32) -> bool {
+    x >= field_x + w - size::TARGET
+}
+
+// ---------------------------------------------------------------- keys (fp-button)
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tone {
+    Key,
+    Well,
+    Strong,
+    Accent,
+    Fault,
+    Quiet,
+}
+
+/// The fill and the print of a key in a tone.
+pub fn key_tones(tone: Tone, pressed: bool) -> (Option<Color>, Color) {
+    let bx = b();
+    match (tone, pressed) {
+        (Tone::Key, false) => (Some(bx.key), bx.ink_1),
+        (Tone::Key, true) => (Some(bx.key_pressed), bx.ink_1),
+        (Tone::Well, false) => (Some(g().recess), bx.ink_1),
+        (Tone::Well, true) => (Some(crate::mix(g().recess, g().ink_1, 0.3)), bx.ink_1),
+        (Tone::Strong, false) => (Some(bx.strong), bx.on_strong),
+        (Tone::Strong, true) => (Some(bx.strong_pressed), bx.on_strong),
+        (Tone::Accent, false) => (Some(bx.accent), bx.on_accent),
+        (Tone::Accent, true) => (Some(bx.accent_pressed), bx.on_accent),
+        (Tone::Fault, false) => (Some(bx.fault), bx.on_fault),
+        (Tone::Fault, true) => (Some(bx.fault_pressed), bx.on_fault),
+        (Tone::Quiet, false) => (None, g().ink_1),
+        (Tone::Quiet, true) => (Some(g().line), g().ink_1),
+    }
+}
+
+/// A key with a word, an icon, or both. A key one module high (a large key) sets its word in
+/// `title` (in `heading` when keys are compact); with `keys: split` the word stands at the
+/// left and the icon, a little smaller, at the right. A pressed key travels 2 px per edge.
+#[allow(clippy::too_many_arguments)]
+pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
+    let (fill, ink) = key_tones(tone, pressed);
+    let travel = if pressed { super::tokens::press::TRAVEL } else { 0.0 };
+    if let Some(fill) = fill {
+        super::plate(cv, bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
+    }
+    let large = h > size::CONTROL_LG || (h >= look().key && word.len() > 0 && h >= super::looks::COMPACT_KEY);
+    let style = if h <= size::CONTROL_SM { t().caption } else if large { look().key_text() } else { t().label };
+    let (pad, gap) = if h <= size::CONTROL_SM { (space::S12, space::S4) } else if h >= size::CONTROL_LG { (space::S24, space::S8) } else { (space::S20, space::S8) };
+    let side = if h <= size::CONTROL_SM { size::ICON_XS } else if large { size::ICON_MD } else { size::ICON_SM };
+    if word.is_empty() {
+        if let Some(name) = glyph {
+            icon(cv, name, x + (w - side) / 2.0, y + (h - side) / 2.0, side, ink);
+        }
+        return;
+    }
+    let text_w = f.width(style, word);
+    let top = y + (h - style.line) / 2.0;
+    match glyph {
+        None => f.label(cv, style, word, x + (w - text_w) / 2.0, top, ink),
+        Some(name) if look().is("keys", "split") && w > 2.0 * h => {
+            let small = side * look().key_icon_scale;
+            f.label(cv, style, word, x + pad, top, ink);
+            let right = x + w - pad - side;
+            icon(cv, name, right + (side - small) / 2.0, y + (h - small) / 2.0, small, ink);
+        }
+        Some(name) => {
+            let left = x + (w - side - gap - text_w) / 2.0;
+            icon(cv, name, left, y + (h - side) / 2.0, side, ink);
+            f.label(cv, style, word, left + side + gap, top, ink);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- how much (fp-slider, bar)
+
+/// The icon of a slider that follows its value (HANDOFF 4.4).
+pub fn following(name: &'static str, share: f32) -> &'static str {
+    let forms: &[&str] = match name {
+        "sun" => &["moon", "sun-dim", "sun-half", "sun"],
+        "volume" => &["volume-off", "volume-low", "volume"],
+        _ => return name,
+    };
+    if share <= 0.0 {
+        return forms[0];
+    }
+    let n = forms.len();
+    forms[(1 + (share * (n as f32 - 1.0) - 0.000001).floor() as usize).min(n - 1)]
+}
+
+/// A bar that fills from the left: the value at the left, the icon at the right.
+#[allow(clippy::too_many_arguments)]
+pub fn slider(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, value: &str, unit: &str, glyph: &'static str) {
+    let bx = b();
+    let h = size::CONTROL_LG;
+    let frame = bounds(x, y, w, h);
+    super::tile(cv, frame, bx.key);
+    let clip = cv.clip();
+    cv.set_clip(clip.intersect(Rect::new(frame.x0, frame.y0, px(x + w * share.clamp(0.0, 1.0)), frame.y1)));
+    super::tile(cv, frame, bx.level);
+    cv.set_clip(clip);
+    let top = y + (h - t().readout_sm.line) / 2.0;
+    f.label(cv, t().readout_sm, value, x + layout::PAD, top, bx.ink_1);
+    // the unit shares the figure's baseline
+    let unit_top = top + (t().readout_sm.line - t().micro.line) / 2.0 + (t().readout_sm.size - t().micro.size) * 0.36;
+    f.label(cv, t().micro, unit, x + layout::PAD + f.width(t().readout_sm, value) + space::S2, unit_top, bx.ink_1);
+    icon(cv, following(glyph, share), x + w - layout::PAD_LG - size::ICON_MD, y + (h - size::ICON_MD) / 2.0, size::ICON_MD, bx.ink_1);
+}
+
+// ---------------------------------------------------------------- small things
+
+/// A status dot.
+pub fn lamp(cv: &mut Canvas, cx: f32, cy: f32, side: f32, tone: Color) {
+    cv.circle(cx * SCALE, cy * SCALE, side / 2.0 * SCALE, tone);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::faceplate::look::{settings_from, wear};
+
+    #[test]
+    fn the_four_cuts_of_the_switch_measure_as_the_handoff_says() {
+        // ink 52 × 28 · tight 50 × 28 · slim 48 × 24 · soft 48 × 28 (HANDOFF 5.6)
+        for (cut, size) in [("ink", (52.0, 28.0)), ("tight", (50.0, 28.0)), ("slim", (48.0, 24.0)), ("soft", (48.0, 28.0))] {
+            wear(settings_from(&[("switchStyle", cut)]));
+            assert_eq!(switch_size(), size, "{cut}");
+        }
+        wear(settings_from(&[]));
+    }
+
+    #[test]
+    fn an_icon_follows_its_value() {
+        assert_eq!(following("sun", 0.0), "moon");
+        assert_eq!(following("sun", 0.2), "sun-dim");
+        assert_eq!(following("sun", 0.66), "sun-half");
+        assert_eq!(following("sun", 1.0), "sun");
+        assert_eq!(following("volume", 0.5), "volume-low");
+        assert_eq!(following("volume", 0.51), "volume");
+    }
+
+    #[test]
+    fn a_touch_finds_its_segment() {
+        assert_eq!(segment_at(20.0, 12.0, 336.0, 5), 0);
+        assert_eq!(segment_at(340.0, 12.0, 336.0, 5), 4);
+        assert_eq!(segment_at(181.0, 12.0, 336.0, 2), 1);
+    }
+}

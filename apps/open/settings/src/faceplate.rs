@@ -1,204 +1,327 @@
+//! Settings as Faceplate draws it (os/apps/settings.js): the pages are data, drawn by one
+//! function. The first page lists what VioletOS can set; "Appearance" gathers every choice
+//! of the reference's review panel (HANDOFF section 0, "Appearance on the handset"), each
+//! taking effect at once and kept in the shared settings (violet::faceplate::look).
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Instant;
+
 use super::pages::{Section, Status};
 use violet::{
-    faceplate::{self as fp, Typography},
-    keyboard::{Key, Keyboard, TOP},
+    faceplate::{
+        self as fp,
+        look::{self, Settings},
+        parts::{self, Row, Trail, FULL, H},
+        spring::Motion,
+        themes::{RAMP, THEMES},
+        tokens::{layout, size, space, spring},
+        Typography,
+    },
+    keyboard::{Key, Keyboard},
     Canvas, Fonts,
 };
-pub fn back_key(cv: &mut Canvas, ink: u32) {
-    fp::plate(cv, fp::bounds(12., 44., 32., 32.), fp::b().key);
-    fp::icon(cv, "chevron-left", 20., 52., 16., ink);
+
+/// The square key that goes back, for the pages VioletOS draws itself (Wi-Fi, Bluetooth …).
+pub fn back_key(cv: &mut Canvas, _ink: u32) {
+    parts::back(cv, false);
 }
-#[derive(Clone, Copy, PartialEq)]
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
     System(Section),
-    Agent,
     OpenAgent,
-    Home,
     Sound,
-    Display,
     Brightness(u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Page {
+    Root,
+    Appearance,
+    Look,
+    Colours,
+    Icons,
+    Home,
+    AgentLook,
+    Parts,
+    Agent,
+    Display,
+    Sound,
     Battery,
-    Unavailable,
 }
-struct Item {
-    group: u8,
-    label: &'static str,
-    icon: &'static str,
-    action: Action,
-}
-const ITEMS: [Item; 16] = {
-    use Action::*;
-    [
-        Item {
-            group: 0,
-            label: "Wi-Fi",
-            icon: "wifi",
-            action: System(Section::Wifi),
-        },
-        Item {
-            group: 0,
-            label: "Bluetooth",
-            icon: "bluetooth",
-            action: System(Section::Bluetooth),
-        },
-        Item {
-            group: 0,
-            label: "Hotspot",
-            icon: "link",
-            action: Unavailable,
-        },
-        Item {
-            group: 0,
-            label: "Flight mode",
-            icon: "plane",
-            action: Unavailable,
-        },
-        Item {
-            group: 1,
-            label: "Agent",
-            icon: "mic",
-            action: Agent,
-        },
-        Item {
-            group: 1,
-            label: "Applications",
-            icon: "grid",
-            action: System(Section::AgentApps),
-        },
-        Item {
-            group: 2,
-            label: "Display",
-            icon: "sun",
-            action: Display,
-        },
-        Item {
-            group: 2,
-            label: "Home screen",
-            icon: "home",
-            action: Home,
-        },
-        Item {
-            group: 2,
-            label: "Sound and touch",
-            icon: "volume",
-            action: Sound,
-        },
-        Item {
-            group: 3,
-            label: "Battery",
-            icon: "battery",
-            action: Battery,
-        },
-        Item {
-            group: 3,
-            label: "Phone Link",
-            icon: "link",
-            action: System(Section::PhoneLink),
-        },
-        Item {
-            group: 4,
-            label: "Passcode",
-            icon: "lock",
-            action: System(Section::Passcode),
-        },
-        Item {
-            group: 4,
-            label: "Date & Time",
-            icon: "clock",
-            action: System(Section::Time),
-        },
-        Item {
-            group: 5,
-            label: "Updates",
-            icon: "download",
-            action: System(Section::Updates),
-        },
-        Item {
-            group: 5,
-            label: "About",
-            icon: "info",
-            action: System(Section::About),
-        },
-        Item {
-            group: 5,
-            label: "Power",
-            icon: "power",
-            action: System(Section::Power),
-        },
-    ]
-};
-const DETAIL_SEARCH: [Item; 10] = [
-    Item {
-        group: 0,
-        label: "Dark appearance",
-        icon: "",
-        action: Action::Display,
-    },
-    Item {
-        group: 0,
-        label: "Brightness",
-        icon: "",
-        action: Action::Display,
-    },
-    Item {
-        group: 0,
-        label: "Appearance",
-        icon: "",
-        action: Action::Display,
-    },
-    Item {
-        group: 0,
-        label: "Theme",
-        icon: "",
-        action: Action::Display,
-    },
-    Item {
-        group: 0,
-        label: "Typeface",
-        icon: "",
-        action: Action::Display,
-    },
-    Item {
-        group: 0,
-        label: "Layout",
-        icon: "",
-        action: Action::Home,
-    },
-    Item {
-        group: 0,
-        label: "Edit Home",
-        icon: "",
-        action: Action::Home,
-    },
-    Item {
-        group: 0,
-        label: "Power key",
-        icon: "",
-        action: Action::Agent,
-    },
-    Item {
-        group: 0,
-        label: "Volume",
-        icon: "",
-        action: Action::Sound,
-    },
-    Item {
-        group: 0,
-        label: "Charge",
-        icon: "",
-        action: Action::Battery,
-    },
+
+const PAGES: [Page; 11] = [
+    Page::Appearance,
+    Page::Look,
+    Page::Colours,
+    Page::Icons,
+    Page::Home,
+    Page::AgentLook,
+    Page::Parts,
+    Page::Agent,
+    Page::Display,
+    Page::Sound,
+    Page::Battery,
 ];
 
-fn title(page: Action) -> &'static str {
+/// What a touch on a row or a field does.
+#[derive(Clone, PartialEq, Debug)]
+enum Act {
+    None,
+    Open(Page),
+    System(Section),
+    Set(&'static str, String),
+    UsePreset(usize),
+    SavePreset,
+    DropPreset(String),
+    OpenAgent,
+    TryAgent,
+}
+
+enum Part {
+    Rows { label: Option<&'static str>, rows: Vec<(Row, Act)> },
+    /// One of two to five, in a trough.
+    Seg { key: &'static str, label: &'static str, options: &'static [&'static str], caption: Option<&'static str> },
+    /// A grey ramp to choose from: the theme's own first, then its thirteen steps.
+    Ramp { key: &'static str, label: &'static str },
+    Presets { label: &'static str },
+    Themes { label: &'static str },
+    Slider { key: &'static str, glyph: &'static str },
+    Note(&'static str),
+}
+
+fn options(key: &str) -> &'static [&'static str] {
+    look::OPTIONS.iter().find(|(k, _)| *k == key).map(|(_, o)| *o).expect("a setting of Appearance")
+}
+
+fn seg(key: &'static str, label: &'static str, caption: Option<&'static str>) -> Part {
+    Part::Seg { key, label, options: options(key), caption }
+}
+
+/// One of several as a list of low rows, the chosen one checked (`pick` in the reference).
+fn pick(key: &'static str, label: &'static str, names: impl Iterator<Item = String>, chosen: &str) -> Part {
+    let rows = names
+        .map(|name| {
+            let on = name == chosen;
+            (Row::new(name.clone()).small().trail(Trail::Check(on)), Act::Set(key, name))
+        })
+        .collect();
+    Part::Rows { label: Some(label), rows }
+}
+
+fn capital(name: &str) -> String {
+    let mut chars = name.chars();
+    chars.next().map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
+}
+
+fn preset_name(s: &Settings) -> String {
+    s.presets().iter().find(|p| s.wears(p)).map_or("your own".into(), |p| p.name.clone())
+}
+
+fn look_name(s: &Settings) -> String {
+    if s.look == "own" { "your own".into() } else { s.look.clone() }
+}
+
+fn title(page: Page) -> &'static str {
     match page {
-        Action::Home => "Home screen",
-        Action::Agent => "Agent",
-        Action::Display => "Display",
-        Action::Sound => "Sound and touch",
-        Action::Battery => "Battery",
-        _ => "",
+        Page::Root => "Settings",
+        Page::Appearance => "Appearance",
+        Page::Look => "Look",
+        Page::Colours => "Colours",
+        Page::Icons => "Icons",
+        Page::Home => "Home",
+        Page::AgentLook => "Agent",
+        Page::Parts => "Parts",
+        Page::Agent => "Agent",
+        Page::Display => "Display",
+        Page::Sound => "Sound and touch",
+        Page::Battery => "Battery",
     }
+}
+
+/// The pages. Each is a function of the settings and the handset's state.
+fn page(page: Page, st: &Status) -> Vec<Part> {
+    let s = &fp::look().settings;
+    let nav = |label: &str, icon: &'static str, value: String, to: Act| (Row::new(label).icon(icon).value(value).trail(Trail::Chevron), to);
+    let info = |label: &str, value: &str| (Row::new(label).value(value), Act::None);
+    match page {
+        Page::Root => vec![
+            Part::Rows {
+                label: None,
+                rows: vec![
+                    nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
+                    nav("Bluetooth", "bluetooth", if st.bt_on { "On" } else { "Off" }.into(), Act::System(Section::Bluetooth)),
+                    // VioletOS has no hotspot and no flight mode yet: the rows say so and do nothing
+                    (Row::new("Hotspot").icon("link").value("Unavailable"), Act::None),
+                    (Row::new("Flight mode").icon("plane").value("Unavailable"), Act::None),
+                ],
+            },
+            Part::Rows {
+                label: None,
+                rows: vec![
+                    nav("Agent", "mic", if st.shield_linked { "Linked" } else { "Open" }.into(), Act::Open(Page::Agent)),
+                    nav("Applications", "grid", st.installed.len().to_string(), Act::System(Section::AgentApps)),
+                ],
+            },
+            Part::Rows {
+                label: None,
+                rows: vec![
+                    nav("Appearance", "sliders", look_name(s), Act::Open(Page::Appearance)),
+                    nav("Display", "sun", String::new(), Act::Open(Page::Display)),
+                    nav("Sound and touch", "volume", String::new(), Act::Open(Page::Sound)),
+                ],
+            },
+            Part::Rows {
+                label: None,
+                rows: vec![
+                    nav("Battery", "battery", if st.battery >= 0 { format!("{}%", st.battery) } else { String::new() }, Act::Open(Page::Battery)),
+                    nav("Phone Link", "link", String::new(), Act::System(Section::PhoneLink)),
+                ],
+            },
+            Part::Rows {
+                label: None,
+                rows: vec![
+                    nav("Passcode", "lock", String::new(), Act::System(Section::Passcode)),
+                    nav("Date & Time", "clock", String::new(), Act::System(Section::Time)),
+                ],
+            },
+            Part::Rows {
+                label: None,
+                rows: vec![
+                    nav("Updates", "download", String::new(), Act::System(Section::Updates)),
+                    nav("About", "info", String::new(), Act::System(Section::About)),
+                    nav("Power", "power", String::new(), Act::System(Section::Power)),
+                ],
+            },
+        ],
+        // Every choice of the reference's review panel, in the order of the handoff's table.
+        Page::Appearance => vec![Part::Rows {
+            label: None,
+            rows: vec![
+                nav("Look", "sliders", look_name(s), Act::Open(Page::Look)),
+                nav("Colours", "contrast", preset_name(s), Act::Open(Page::Colours)),
+                nav("Icons", "grid", s.get("iconTheme").into(), Act::Open(Page::Icons)),
+                nav("Home", "home", s.get("home").into(), Act::Open(Page::Home)),
+                nav("Agent", "mic", s.get("agentForm").into(), Act::Open(Page::AgentLook)),
+                nav("Parts", "keys", s.get("switchStyle").into(), Act::Open(Page::Parts)),
+            ],
+        }],
+        Page::Look => {
+            let mut names: Vec<String> = Settings::looks().map(String::from).collect();
+            if s.look == "own" {
+                names.push("your own".into());
+            }
+            vec![
+                pick("look", "Look", names.into_iter(), &look_name(s)),
+                seg("corner", "Corners", None),
+                seg("typeScale", "Type", Some("Small: every style one step down, the name of a screen a little less. Large: very large beside very small.")),
+                seg("keys", "Large keys", Some("Centre: icon and word in the middle. Split: the word at the left, the icon at the right.")),
+                seg("density", "Keys and rows inside applications", Some("Compact: the large keys at the foot of a screen are a third lower. Home stays as it is.")),
+                seg("fullIcon", "Picture on a full-width tile", None),
+                seg("depth", "Dark", Some("Lifted: the casing one step lighter, stone instead of night.")),
+            ]
+        }
+        Page::Colours => {
+            let own = s.presets().into_iter().find(|p| !p.fixed && s.wears(p));
+            let mut keep = vec![(Row::new("Keep these colours as a preset").icon("plus"), Act::SavePreset)];
+            if let Some(p) = own {
+                keep.push((Row::new(format!("Remove “{}”", p.name)).icon("trash"), Act::DropPreset(p.name)));
+            }
+            // (the first five parts stand as on the reference's own page "Colours")
+            vec![
+                Part::Presets { label: "Presets" },
+                Part::Ramp { key: "ground", label: "Ground" },
+                Part::Ramp { key: "box", label: "Boxes" },
+                Part::Note("The ground is what every screen stands on. The boxes are what is set into it: tiles, keys, rows, fields, the keyboard. Each is a step of the theme’s grey, from the lightest to the darkest; the first field is the theme’s own. Print and pictures take the tone that reads on it."),
+                Part::Rows { label: None, rows: keep },
+                seg("tones", "First tile on Home", Some("Lead: the first tile is black.")),
+                Part::Themes { label: "Theme" },
+                seg("appearance", "Appearance", None),
+            ]
+        }
+        Page::Icons => vec![
+            seg("iconTheme", "Icon theme", None),
+            seg("pixelGrid", "Pixel grid", Some("Fine: a grid twice as large, lines of one pixel. Coarse: the grid of the dots.")),
+            pick("notesIcon", "The picture of Notes", options("notesIcon").iter().map(|o| o.to_string()), s.get("notesIcon")),
+            seg("dots", "Shape of a dot", Some("Every dot of every icon. A dot always keeps a gap to its neighbours.")),
+            // "Where dots sit" (grid or free) is left out: free placement is not built on the handset.
+            pick("join", "Dots that melt into lines", options("join").iter().map(|o| o.to_string()), s.get("join")),
+            Part::Note("Dots side by side may become one line, as thick and as round as a dot. Chosen: each icon as suits it. Slots: along rows. Slats: down columns. Strokes: only long runs. Lines: every run."),
+            seg("icons", "Small icons", Some("In dots like the application icons, or drawn as lines.")),
+            seg("motion", "Home icons move", Some("Always: an icon plays, comes to rest, and plays again after three seconds.")),
+        ],
+        Page::Home => vec![
+            seg("searchBar", "The search field", Some("Pull: Home is tiles alone; pull it down and the field comes. Always: the field stands above the tiles.")),
+            seg("searchMove", "How Home makes room for search", None),
+            seg("home", "Layout", Some("Bento: tiles of the size you give each one (hold a tile on Home). Index: every application a row.")),
+            // "Status bar" (on or off) is left out: the band is drawn by Display, not by applications.
+        ],
+        Page::AgentLook => vec![
+            seg("agentLook", "Its voice is drawn as", Some("The agent is orange. Your own voice is ink.")),
+            seg("agentForm", "At the top it is", Some("Two voices, left and right; one line; or one figure of fine points that a voice runs over: a sphere, a ring of dust, a ball in halftone.")),
+            seg("agentShade", "The tone of its screen", None),
+        ],
+        Page::Parts => vec![
+            seg("switchStyle", "Switch", None),
+            Part::Rows { label: None, rows: vec![(Row::new("Shown here").trail(Trail::Switch(1.0)), Act::None)] },
+            // "Typeface" is left out: the handset carries one face.
+            seg("recKeys", "Recorder keys", None),
+        ],
+        Page::Agent => vec![
+            Part::Rows { label: None, rows: vec![(Row::new("Agent").caption("Answers when the power key is pressed twice"), Act::None)] },
+            Part::Rows {
+                label: Some("Summon"),
+                rows: vec![info("Power key", "press twice"), info("Send it away", "press twice again"), (Row::new("Try it now"), Act::TryAgent)],
+            },
+            Part::Rows { label: None, rows: vec![(Row::new("Open Agent").trail(Trail::Chevron), Act::OpenAgent)] },
+        ],
+        Page::Display => vec![Part::Slider { key: "brightness", glyph: "sun" }],
+        Page::Sound => vec![Part::Slider { key: "volume", glyph: "volume" }],
+        Page::Battery => {
+            let charge = if st.battery >= 0 { format!("{}%", st.battery) } else { "Unavailable".into() };
+            let source = if st.charge.is_empty() || st.charge == "none" { "Battery".to_string() } else { st.charge.clone() };
+            vec![Part::Rows { label: None, rows: vec![info("Charge", &charge), info("Power source", &source)] }]
+        }
+    }
+}
+
+/// Every name a search can find, with the page it is on (`found()` in the reference).
+fn names(st: &Status) -> Vec<(String, Page)> {
+    let mut out = Vec::new();
+    for at in PAGES {
+        out.push((title(at).to_string(), at));
+        for part in page(at, st) {
+            match part {
+                Part::Rows { label, rows } => {
+                    out.extend(label.map(|l| (l.to_string(), at)));
+                    out.extend(rows.into_iter().map(|(r, _)| (r.label, at)));
+                }
+                Part::Seg { label, options, .. } => {
+                    out.push((label.to_string(), at));
+                    out.extend(options.iter().map(|o| (o.to_string(), at)));
+                }
+                Part::Ramp { label, .. } | Part::Presets { label } | Part::Themes { label } => out.push((label.to_string(), at)),
+                Part::Slider { key, .. } => out.push((capital(key), at)),
+                Part::Note(_) => {}
+            }
+        }
+    }
+    out.dedup();
+    out
+}
+
+const GAP: f32 = layout::STACK_LG;
+const LABEL_GAP: f32 = space::S8;
+const RAMP_COLS: usize = 7;
+const CHIP_COLS: usize = 3;
+
+fn ramp_cell() -> f32 {
+    (FULL - (RAMP_COLS as f32 - 1.0) * layout::SEAM) / RAMP_COLS as f32
+}
+
+fn chip_size() -> (f32, f32) {
+    let w = (FULL - 2.0 * layout::PAD - (CHIP_COLS as f32 - 1.0) * layout::SEAM) / CHIP_COLS as f32;
+    (w, w * 3.0 / 4.0)
 }
 
 pub struct Menu {
@@ -206,11 +329,24 @@ pub struct Menu {
     keys: Keyboard,
     pub search: String,
     pub typing: bool,
-    scroll: f32,
-    down: Option<(f32, f32, f32)>,
-    pub detail: Option<Action>,
-    index: bool,
+    /// The open pages, the first page at the bottom, each with how far it is scrolled.
+    stack: Vec<(Page, f32)>,
+    down: Option<Down>,
+    /// A page was opened (true) or left (false): the next draw slides.
+    slide: Option<bool>,
+    /// Thumbs and knobs on their way, by the key of their setting.
+    moving: RefCell<HashMap<&'static str, Motion>>,
+    pressed: Option<(usize, usize)>,
 }
+
+struct Down {
+    x: f32,
+    y: f32,
+    scroll: f32,
+    dragged: bool,
+    slider: bool,
+}
+
 impl Menu {
     pub fn new() -> Self {
         Self {
@@ -218,408 +354,549 @@ impl Menu {
             keys: Keyboard::with_action("search"),
             search: String::new(),
             typing: false,
-            scroll: 0.,
+            stack: vec![(Page::Root, 0.0)],
             down: None,
-            detail: None,
-            index: violet::sys("get home.layout") == "index",
+            slide: None,
+            moving: RefCell::new(HashMap::new()),
+            pressed: None,
         }
     }
+
     pub fn reset(&mut self) {
-        self.detail = None;
-        self.scroll = 0.;
         self.search.clear();
-        self.typing = false
+        self.typing = false;
+        self.pressed = None;
+        self.down = None;
     }
-    fn rows(&self) -> Vec<(&Item, f32)> {
-        let mut rows = Vec::new();
-        let mut group = None;
-        let mut y = 188.;
+
+    /// Open a page by its name, for the tools that draw the reference's scenes.
+    pub fn open(&mut self, name: &str) {
+        if let Some(at) = PAGES.into_iter().find(|p| format!("{p:?}").eq_ignore_ascii_case(name)) {
+            self.stack.push((at, 0.0));
+        }
+    }
+
+    pub fn animating(&self) -> bool {
+        self.moving.borrow().values().any(Motion::moving)
+    }
+
+    /// True once after a page was opened, false once after one was left.
+    pub fn take_slide(&mut self) -> Option<bool> {
+        self.slide.take()
+    }
+
+    fn page(&self) -> Page {
+        self.stack.last().map_or(Page::Root, |(p, _)| *p)
+    }
+
+    fn scroll(&self) -> f32 {
+        self.stack.last().map_or(0.0, |(_, s)| *s)
+    }
+
+    /// Where the window of rows begins and ends.
+    fn window(&self) -> (f32, f32) {
+        let root = self.page() == Page::Root;
+        let head = parts::title_top(!root) + fp::t().readout_md.line + layout::STACK_MD;
+        let top = if root { head + size::CONTROL_MD + layout::STACK_MD } else { head };
+        let foot = if self.typing { violet::keyboard::TOP as f32 / fp::SCALE } else { H - fp::tokens::device::HANDSET.safe_bottom };
+        (top, foot)
+    }
+
+    fn parts(&self, st: &Status) -> Vec<Part> {
         let query = self.search.trim().to_lowercase();
-        for r in ITEMS
-            .iter()
-            .chain(DETAIL_SEARCH.iter().filter(|_| !query.is_empty()))
-        {
-            if !r.label.to_lowercase().contains(&query) {
-                continue;
-            }
-            if query.is_empty() && group.is_some_and(|g| g != r.group) {
-                y += 24.
-            }
-            group = Some(r.group);
-            rows.push((r, y));
-            y += 56.;
+        if self.page() == Page::Root && !query.is_empty() {
+            let rows: Vec<(Row, Act)> = names(st)
+                .into_iter()
+                .filter(|(name, _)| name.to_lowercase().contains(&query))
+                .take(12)
+                .map(|(name, at)| {
+                    let value = if name == title(at) { String::new() } else { title(at).to_string() };
+                    (Row::new(name).value(value).trail(Trail::Chevron), Act::Open(at))
+                })
+                .collect();
+            return if rows.is_empty() { vec![Part::Note("No setting called that. Try a shorter word.")] } else { vec![Part::Rows { label: None, rows }] };
         }
-        rows
+        page(self.page(), st)
     }
-    fn value(&self, row: &Item, s: &Status) -> String {
-        match row.action {
-            Action::System(Section::Wifi) => s.wifi.clone(),
-            Action::System(Section::Bluetooth) => if s.bt_on { "On" } else { "Off" }.into(),
-            Action::Unavailable => "Unavailable".into(),
-            Action::Home => if self.index { "index" } else { "bento" }.into(),
-            Action::Battery if s.battery >= 0 => format!("{}%", s.battery),
-            Action::Agent => if s.shield_linked { "Linked" } else { "Open" }.into(),
-            Action::System(Section::AgentApps) => s.installed.len().to_string(),
-            _ => String::new(),
-        }
-    }
-    pub fn draw(&self, cv: &mut Canvas, s: &Status, old: &Fonts) {
+
+    fn height(&self, part: &Part) -> f32 {
         let f = &self.fonts;
-        cv.fill(cv.bounds(), fp::g().chassis);
-        if let Some(page) = self.detail {
-            fp::plate(cv, fp::bounds(12., 44., 32., 32.), fp::b().key);
-            fp::icon(cv, "chevron-left", 20., 52., 16., fp::g().ink_1);
-            f.label(cv, fp::t().readout_md, title(page), 24., 100., fp::g().ink_1);
-            let info = |cv: &mut Canvas, name: &str, value: &str, y: f32| {
-                f.label(cv, fp::t().label, name, 28., y + 18., fp::g().ink_1);
-                f.label(
-                    cv,
-                    fp::t().label,
-                    value,
-                    320. - f.width(fp::t().label, value),
-                    y + 18.,
-                    fp::g().ink_2,
-                );
-            };
-            match page {
-                Action::Home => {
-                    f.label(cv, fp::t().caption, "Layout", 24., 172., fp::g().ink_2);
-                    fp::plate(cv, fp::bounds(12., 196., 336., 48.), fp::g().recess);
-                    for (i, name) in ["bento", "index"].iter().enumerate() {
-                        let x = 16. + 164. * i as f32;
-                        if self.index == (i == 1) {
-                            cv.round_rect(fp::bounds(x, 200., 164., 40.), 8., fp::b().key);
-                        }
-                        f.label(
-                            cv,
-                            fp::t().label,
-                            name,
-                            x + 82. - f.width(fp::t().label, name) / 2.,
-                            210.,
-                            fp::g().ink_1,
-                        )
-                    }
-                    f.label(
-                        cv,
-                        fp::t().caption,
-                        "Hold a tile on Home to change its size or move it.",
-                        24.,
-                        252.,
-                        fp::g().ink_2,
-                    );
-                    fp::plate(cv, fp::bounds(12., 292., 336., 56.), fp::b().key);
-                    f.label(cv, fp::t().label, "Edit Home", 28., 310., fp::g().ink_1);
-                    fp::icon(cv, "chevron-right", 316., 312., 16., fp::g().ink_2);
-                    fp::plate(cv, fp::bounds(12., 372., 336., 280.), fp::b().key);
-                    for (i, (name, value)) in [
-                        ("Shape of a dot", "Fine"),
-                        ("Where dots sit", "Grid"),
-                        ("Neighbouring dots", "Dots"),
-                        ("Small icons", "Dots"),
-                        ("Home icons move", "Always"),
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        info(cv, name, value, 372. + i as f32 * 56.)
-                    }
-                }
-                Action::Agent => {
-                    fp::plate(cv, fp::bounds(12., 172., 336., 68.), fp::b().key);
-                    f.label(cv, fp::t().label, "Agent", 28., 182., fp::g().ink_1);
-                    f.label(
-                        cv,
-                        fp::t().caption,
-                        "Answers when the power key",
-                        28.,
-                        203.,
-                        fp::g().ink_2,
-                    );
-                    f.label(cv, fp::t().caption, "is pressed twice", 28., 219., fp::g().ink_2);
-                    f.label(cv, fp::t().caption, "Summon", 24., 264., fp::g().ink_2);
-                    fp::plate(cv, fp::bounds(12., 288., 336., 168.), fp::b().key);
-                    info(cv, "Power key", "press twice", 288.);
-                    info(cv, "Send it away", "press twice again", 344.);
-                    f.label(cv, fp::t().label, "Try it now", 28., 418., fp::g().ink_1);
-                    f.label(
-                        cv,
-                        fp::t().caption,
-                        "Its voice is drawn as",
-                        24.,
-                        480.,
-                        fp::g().ink_2,
-                    );
-                    fp::plate(cv, fp::bounds(12., 504., 336., 48.), fp::b().key);
-                    f.label(cv, fp::t().label, "Bars", 28., 518., fp::g().ink_1);
-                    fp::plate(cv, fp::bounds(12., 576., 336., 56.), fp::b().key);
-                    info(cv, "Open Agent", "", 576.);
-                    fp::icon(cv, "chevron-right", 316., 596., 16., fp::g().ink_2);
-                }
-                Action::Display => {
-                    fp::plate(cv, fp::bounds(12., 172., 336., 64.), fp::b().key);
-                    cv.set_clip(fp::bounds(
-                        12.,
-                        172.,
-                        336. * s.brightness as f32 / 100.,
-                        64.,
-                    ));
-                    fp::plate(cv, fp::bounds(12., 172., 336., 64.), fp::g().level);
-                    cv.reset_clip();
-                    let value = s.brightness.to_string();
-                    f.label(cv, fp::t().readout_sm, &value, 24., 186., fp::g().ink_1);
-                    f.label(
-                        cv,
-                        fp::t().fine,
-                        "%",
-                        26. + f.width(fp::t().readout_sm, &value),
-                        204.,
-                        fp::g().ink_2,
-                    );
-                    fp::icon(cv, "sun", 308., 192., 24., fp::g().ink_1);
-                    fp::plate(cv, fp::bounds(12., 260., 336., 168.), fp::b().key);
-                    info(cv, "Appearance", "Light", 260.);
-                    info(cv, "Theme", "Ash", 316.);
-                    info(cv, "Typeface", fp::TYPEFACE, 372.);
-                }
-                Action::Sound => {
-                    let level = (s.volume.clamp(0, 15) * 100 + 7) / 15;
-                    fp::plate(cv, fp::bounds(12., 188., 336., 48.), fp::b().key);
-                    cv.set_clip(fp::bounds(12., 188., 336. * level as f32 / 100., 48.));
-                    fp::plate(cv, fp::bounds(12., 188., 336., 48.), fp::g().level);
-                    cv.reset_clip();
-                    f.label(cv, fp::t().title, &format!("{level}%"), 24., 198., fp::g().ink_1);
-                    fp::icon(cv, "volume", 312., 202., 20., fp::g().ink_1)
-                }
-                Action::Battery => {
-                    fp::plate(cv, fp::bounds(12., 188., 336., 112.), fp::b().key);
-                    f.label(cv, fp::t().label, "Charge", 28., 206., fp::g().ink_1);
-                    f.label(
-                        cv,
-                        fp::t().heading,
-                        &if s.battery >= 0 {
-                            format!("{}%", s.battery)
-                        } else {
-                            "Unavailable".into()
-                        },
-                        260.,
-                        204.,
-                        fp::g().ink_2,
-                    );
-                    f.label(cv, fp::t().label, "Power source", 28., 262., fp::g().ink_1);
-                    let v = if s.charge.is_empty() || s.charge == "none" {
-                        "Battery"
-                    } else {
-                        &s.charge
-                    };
-                    f.label(
-                        cv,
-                        fp::t().label,
-                        v,
-                        332. - f.width(fp::t().label, v),
-                        262.,
-                        fp::g().ink_2,
-                    )
-                }
-                _ => {}
+        let labelled = |inner: f32| parts::caption_style().line + LABEL_GAP + inner;
+        match part {
+            Part::Rows { label, rows } => {
+                let rows: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
+                label.map_or(0.0, |_| fp::t().caption.line + LABEL_GAP) + parts::list_height(f, &rows, FULL)
             }
-            fp::home_indicator(cv);
-            return;
-        }
-        f.label(cv, fp::t().readout_md, "Settings", 24., 52., fp::g().ink_1);
-        fp::plate(cv, fp::bounds(12., 116., 336., 48.), fp::b().key);
-        f.label(
-            cv,
-            fp::t().label,
-            if self.search.is_empty() {
-                "Search settings"
-            } else {
-                &self.search
-            },
-            28.,
-            130.,
-            if self.search.is_empty() {
-                fp::g().ink_3
-            } else {
-                fp::g().ink_1
-            },
-        );
-        let clip = fp::bounds(12., 180., 336., if self.typing { 392. } else { 620. });
-        cv.set_clip(clip);
-        let rows = self.rows();
-        let mut i = 0;
-        while i < rows.len() {
-            let first = i;
-            while i < rows.len() && rows[i].0.group == rows[first].0.group {
-                i += 1
+            Part::Seg { caption, .. } => labelled(size::CONTROL_MD) + caption.map_or(0.0, |c| LABEL_GAP + parts::note_height(f, c, FULL)),
+            Part::Ramp { .. } => labelled(2.0 * ramp_cell() + layout::SEAM),
+            Part::Presets { .. } => {
+                let count = fp::look().settings.presets().len();
+                let rows = count.div_ceil(CHIP_COLS) as f32;
+                labelled(rows * (chip_size().1 + space::S8 + fp::t().caption.line) + (rows - 1.0) * space::S16)
             }
-            let y = rows[first].1 - self.scroll;
-            fp::plate(
-                cv,
-                fp::bounds(12., y, 336., (i - first) as f32 * 56.),
-                fp::b().key,
-            );
+            Part::Themes { .. } => labelled(THEMES.len() as f32 * fp::look().row),
+            Part::Slider { .. } => size::CONTROL_LG,
+            Part::Note(text) => parts::note_height(f, text, FULL),
         }
-        for (row, base) in rows {
-            let y = base - self.scroll;
-            if y + 56. < 180. || y > 800. {
+    }
+
+    /// The top of every part, in the page's own coordinates, and the page's whole height.
+    fn place(&self, list: &[Part]) -> (Vec<f32>, f32) {
+        let mut tops = Vec::with_capacity(list.len());
+        let mut y = 0.0;
+        for (i, part) in list.iter().enumerate() {
+            if i > 0 {
+                y += GAP;
+            }
+            tops.push(y);
+            y += self.height(part);
+        }
+        (tops, y + space::S32)
+    }
+
+    fn seg_at(&self, key: &'static str, chosen: usize) -> f32 {
+        let mut moving = self.moving.borrow_mut();
+        let m = moving.entry(key).or_insert_with(|| Motion::at(chosen as f32));
+        m.aim(chosen as f32);
+        m.advance(Instant::now(), &spring::SNAP, 0.002);
+        m.value
+    }
+
+    pub fn draw(&self, cv: &mut Canvas, st: &Status, old: &Fonts) {
+        let f = &self.fonts;
+        let look = fp::look();
+        let s = &look.settings;
+        parts::ground(cv);
+        let root = self.page() == Page::Root;
+        if !root {
+            parts::back(cv, false);
+        }
+        let foot = parts::title(cv, f, title(self.page()), !root);
+        if root {
+            parts::search(cv, f, layout::MARGIN, foot + layout::STACK_MD, FULL, "Search settings", &self.search, self.typing);
+        }
+        let (top, bottom) = self.window();
+        let x = layout::MARGIN;
+        let list = self.parts(st);
+        let (tops, _) = self.place(&list);
+        let clip = cv.clip();
+        cv.set_clip(clip.intersect(fp::bounds(x, top, FULL, bottom - top)));
+        for (n, (part, at)) in list.iter().zip(&tops).enumerate() {
+            let y = top + at - self.scroll();
+            if y > bottom || y + self.height(part) < top {
                 continue;
             }
-            let nested = row.icon.is_empty();
-            if !nested {
-                fp::icon(cv, row.icon, 28., y + 16., 24., fp::g().ink_2);
-            }
-            f.label(
-                cv,
-                fp::t().label,
-                row.label,
-                if nested { 28. } else { 64. },
-                y + 18.,
-                fp::g().ink_1,
-            );
-            let value = if nested {
-                title(row.action).into()
-            } else {
-                self.value(row, s)
-            };
-            cv.set_clip(clip.intersect(fp::bounds(182., y, 124., 56.)));
-            f.label(
-                cv,
-                fp::t().label,
-                &value,
-                304. - f.width(fp::t().label, &value),
-                y + 18.,
-                fp::g().ink_2,
-            );
-            cv.set_clip(clip);
-            if row.action != Action::Unavailable {
-                fp::icon(cv, "chevron-right", 316., y + 20., 16., fp::g().ink_2)
+            match part {
+                Part::Rows { label, rows } => {
+                    let mut y = y;
+                    if let Some(label) = label {
+                        f.label(cv, fp::t().caption, label, x + layout::PAD, y, fp::g().ink_2);
+                        y += fp::t().caption.line + LABEL_GAP;
+                    }
+                    let rows: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
+                    parts::list(cv, f, x, y, FULL, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
+                }
+                Part::Seg { key, label, options, caption } => {
+                    let chosen = options.iter().position(|o| *o == s.get(key)).unwrap_or(0);
+                    let mut y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    parts::segmented(cv, f, x, y, FULL, options, self.seg_at(key, chosen), chosen, false);
+                    y += size::CONTROL_MD + LABEL_GAP;
+                    if let Some(caption) = caption {
+                        parts::note(cv, f, caption, x, y, FULL);
+                    }
+                }
+                Part::Ramp { key, label } => {
+                    let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    let chosen = if *key == "ground" { s.ground } else { s.boxes };
+                    let cell = ramp_cell();
+                    for i in 0..=RAMP.len() {
+                        let (cx, cy) = (x + (i % RAMP_COLS) as f32 * (cell + layout::SEAM), y + (i / RAMP_COLS) as f32 * (cell + layout::SEAM));
+                        // the first field is the theme's own; then one field a step
+                        let (fill, ink) = match i {
+                            0 => (look.ground.key, look.ground.ink_2),
+                            i => (look.theme.stone[i - 1], look.theme.stone[if i > 7 { 0 } else { 11 }]),
+                        };
+                        let field = fp::bounds(cx, cy, cell, cell);
+                        fp::inner(cv, field, fill);
+                        outline(cv, field, look.corner.inner, look.ground.line);
+                        if i == 0 {
+                            f.label_mid(cv, fp::t().fine, "auto", cx, cx + cell, cy + (cell - fp::t().fine.line) / 2.0, ink);
+                        }
+                        if chosen == i.checked_sub(1) {
+                            parts::lamp(cv, cx + cell / 2.0, cy + cell - space::S4 - space::S2, space::S4, ink);
+                        }
+                    }
+                }
+                Part::Presets { label } => {
+                    let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    let (w, h) = chip_size();
+                    let presets = s.presets();
+                    let worn = presets.iter().position(|p| s.wears(p));
+                    for (i, p) in presets.iter().enumerate() {
+                        let (cx, cy) = (
+                            x + layout::PAD + (i % CHIP_COLS) as f32 * (w + layout::SEAM),
+                            y + (i / CHIP_COLS) as f32 * (h + space::S8 + fp::t().caption.line + space::S16),
+                        );
+                        // a preset as a small picture of itself: its ground, and a box on it
+                        let theme = p.theme.map_or(look.theme, |t| &THEMES[t]);
+                        let dark = p.ground.map_or(look.dark && s.ground.is_none() || s.dark_appearance(), look::is_dark);
+                        let roles = if dark { &theme.dark } else { &theme.light };
+                        let chip = fp::bounds(cx, cy, w, h);
+                        fp::tile(cv, chip, p.ground.map_or(roles.chassis, |g| theme.stone[g]));
+                        outline(cv, chip, look.corner.plate, roles.line);
+                        let (bw, bh) = (w * 0.54, h * 0.46);
+                        fp::inner(cv, fp::bounds(cx + (w - bw) / 2.0, cy + (h - bh) / 2.0, bw, bh), p.boxes.map_or(roles.key, |b| theme.stone[b]));
+                        let on = worn == Some(i);
+                        let ink = if on { look.ground.ink_1 } else { look.ground.ink_2 };
+                        let mut tx = cx + space::S4;
+                        let ty = cy + h + space::S8;
+                        if on {
+                            parts::lamp(cv, tx + space::S2, ty + fp::t().caption.line / 2.0, space::S4, ink);
+                            tx += space::S4 + space::S4;
+                        }
+                        f.label(cv, parts::caption_style(), &f.fit(parts::caption_style(), &p.name, w - (tx - cx)), tx, ty, ink);
+                    }
+                }
+                Part::Themes { label } => {
+                    let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    let rows: Vec<Row> = THEMES.iter().map(|t| Row::new(capital(t.name)).trail(Trail::Check(false))).collect();
+                    let tops = parts::list(cv, f, x, y, FULL, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
+                    for (i, theme) in THEMES.iter().enumerate() {
+                        let roles = if look.dark { &theme.dark } else { &theme.light };
+                        let row = look.row;
+                        let right = x + FULL - layout::PAD_LG;
+                        if i == s.theme {
+                            fp::icon(cv, "check", right - size::ICON_SM, tops[i] + (row - size::ICON_SM) / 2.0, size::ICON_SM, look.boxes.ink_3);
+                        }
+                        let swatches = [roles.chassis, roles.strong, roles.accent, roles.active, roles.fault];
+                        let left = right - size::ICON_SM - space::S12 - (swatches.len() as f32 * space::S12 + (swatches.len() - 1) as f32 * space::S2);
+                        for (k, tone) in swatches.into_iter().enumerate() {
+                            fp::inner(cv, fp::bounds(left + k as f32 * (space::S12 + space::S2), tops[i] + (row - space::S12) / 2.0, space::S12, space::S12), tone);
+                        }
+                    }
+                }
+                Part::Slider { key, glyph } => {
+                    let share = slider_share(key, st);
+                    let value = ((share * 100.0).round() as u32).to_string();
+                    parts::slider(cv, f, x, y, FULL, share, &value, "%", glyph);
+                }
+                Part::Note(text) => {
+                    parts::note(cv, f, text, x, y, FULL);
+                }
             }
         }
-        cv.reset_clip();
+        cv.set_clip(clip);
+        parts::round_window(cv, x, top, FULL, bottom - top);
         if self.typing {
             self.keys.draw(cv, old)
         } else {
             fp::home_indicator(cv)
         }
     }
+
     pub fn key(&mut self, key: Key) {
         if key == Key::Go {
             self.typing = false
         } else {
             self.keys.press(key, &mut self.search, 128);
         }
-        self.scroll = 0.
+        if let Some(top) = self.stack.last_mut() {
+            top.1 = 0.0;
+        }
     }
-    pub fn touch(&mut self, kind: u16, x: i32, y: i32) -> Option<Action> {
-        use violet::device::*;
-        let (x, y) = (x as f32 / 2., y as f32 / 2.);
-        if kind == TOUCH_DOWN {
-            self.down = Some((x, y, self.scroll));
+
+    /// What is under a point of the window: the part, a row or field of it, and what it does.
+    fn hit(&self, st: &Status, x: f32, y: f32) -> Option<(usize, usize, Act)> {
+        let (top, bottom) = self.window();
+        if y < top || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
             return None;
         }
-        let Some((sx, sy, old)) = self.down else {
-            return None;
-        };
-        if kind == TOUCH_MOVE && self.detail.is_none() && sy >= 180. {
-            let max = self.rows().last().map_or(0., |(_, at)| {
-                (*at + 68. - if self.typing { 572. } else { 800. }).max(0.)
-            });
-            self.scroll = (old + sy - y).clamp(0., max);
-            return None;
-        }
-        if self.detail == Some(Action::Display)
-            && (172. ..236.).contains(&sy)
-            && matches!(kind, TOUCH_MOVE | TOUCH_UP)
-        {
-            if kind == TOUCH_UP {
-                self.down = None
+        let s = &fp::look().settings;
+        let f = &self.fonts;
+        let list = self.parts(st);
+        let (tops, _) = self.place(&list);
+        let cy = y - top + self.scroll();
+        for (n, (part, at)) in list.iter().zip(&tops).enumerate() {
+            if cy < *at || cy >= at + self.height(part) {
+                continue;
             }
-            return Some(Action::Brightness(
-                ((x - 12.).clamp(0., 336.) / 336. * 100.).round() as u8,
-            ));
+            let inner = cy - at;
+            let under_label = inner - parts::caption_style().line - LABEL_GAP;
+            return match part {
+                Part::Rows { label, rows } => {
+                    let mut edge = label.map_or(0.0, |_| fp::t().caption.line + LABEL_GAP);
+                    for (i, (row, act)) in rows.iter().enumerate() {
+                        let h = row.height(f, FULL);
+                        if inner >= edge && inner < edge + h {
+                            return (*act != Act::None).then(|| (n, i, act.clone()));
+                        }
+                        edge += h;
+                    }
+                    None
+                }
+                Part::Seg { key, options, .. } => (0.0..size::CONTROL_MD).contains(&under_label).then(|| {
+                    let i = parts::segment_at(x, layout::MARGIN, FULL, options.len());
+                    (n, i, Act::Set(key, options[i].to_string()))
+                }),
+                Part::Ramp { key, .. } => {
+                    let pitch = ramp_cell() + layout::SEAM;
+                    let (col, row) = (((x - layout::MARGIN) / pitch) as usize, (under_label / pitch).max(0.0) as usize);
+                    let i = row * RAMP_COLS + col.min(RAMP_COLS - 1);
+                    (under_label >= 0.0 && i <= RAMP.len()).then(|| (n, i, Act::Set(key, if i == 0 { "theme".into() } else { RAMP[i - 1].into() })))
+                }
+                Part::Presets { .. } => {
+                    let (w, h) = chip_size();
+                    let col = ((x - layout::MARGIN - layout::PAD) / (w + layout::SEAM)).max(0.0) as usize;
+                    let row = (under_label / (h + space::S8 + fp::t().caption.line + space::S16)).max(0.0) as usize;
+                    let i = row * CHIP_COLS + col.min(CHIP_COLS - 1);
+                    (under_label >= 0.0 && i < s.presets().len()).then_some((n, i, Act::UsePreset(i)))
+                }
+                Part::Themes { .. } => {
+                    let i = (under_label / fp::look().row).max(0.0) as usize;
+                    (under_label >= 0.0 && i < THEMES.len()).then(|| (n, i, Act::Set("theme", THEMES[i].name.into())))
+                }
+                Part::Slider { .. } | Part::Note(_) => None,
+            };
+        }
+        None
+    }
+
+    fn slider_under(&self, st: &Status, y: f32) -> Option<&'static str> {
+        let (top, _) = self.window();
+        let list = self.parts(st);
+        let (tops, _) = self.place(&list);
+        let cy = y - top + self.scroll();
+        list.iter().zip(&tops).find_map(|(part, at)| match part {
+            Part::Slider { key, .. } if cy >= *at && cy < at + size::CONTROL_LG => Some(*key),
+            _ => None,
+        })
+    }
+
+    /// Leave the page in view. False on the first page: there is nothing to go back to.
+    pub fn back(&mut self) -> bool {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+            self.slide = Some(false);
+            return true;
+        }
+        false
+    }
+
+    pub fn touch(&mut self, st: &Status, kind: u16, x: i32, y: i32) -> Option<Action> {
+        use violet::device::*;
+        let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        let (top, bottom) = self.window();
+        if kind == TOUCH_DOWN {
+            let slider = y >= top && self.slider_under(st, y).is_some();
+            self.down = Some(Down { x, y, scroll: self.scroll(), dragged: false, slider });
+            self.pressed = self.hit(st, x, y).filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::UsePreset(_))).map(|(n, i, _)| (n, i));
+            return if slider { self.slide_to(st, x, y) } else { None };
+        }
+        let Some(down) = self.down.as_mut() else { return None };
+        if down.slider {
+            let sy = down.y;
+            if kind == TOUCH_UP {
+                self.down = None;
+            }
+            return self.slide_to(st, x, sy);
+        }
+        if kind == TOUCH_MOVE {
+            if !down.dragged && (y - down.y).abs() > fp::tokens::gesture::SLOP / 2.0 {
+                down.dragged = true;
+            }
+            if down.dragged {
+                self.pressed = None;
+            }
+            let (dragged, from, began) = (down.dragged, down.scroll + down.y - y, down.y);
+            if dragged && began >= top {
+                let list = self.parts(st);
+                let (_, height) = self.place(&list);
+                let most = (height - (bottom - top)).max(0.0);
+                if let Some(page) = self.stack.last_mut() {
+                    page.1 = from.clamp(0.0, most);
+                }
+            }
+            return None;
         }
         if kind != TOUCH_UP {
             return None;
         }
-        self.down = None;
-        if self.detail == Some(Action::Sound) && sy >= 188. && sy <= 236. {
-            let level = ((x - 12.).clamp(0., 336.) / 336. * 15.).round() as u32;
-            let _ = violet::sys(&format!("volume {level}"));
-            return Some(Action::Sound);
-        }
-        if (x - sx).abs() > 7. || (y - sy).abs() > 7. {
+        let down = self.down.take()?;
+        self.pressed = None;
+        if down.dragged || (x - down.x).abs() > fp::tokens::gesture::SLOP {
             return None;
         }
-        if self.detail.is_some() {
-            if y < 84. {
-                self.detail = None
-            } else if self.detail == Some(Action::Agent) {
-                if (400. ..456.).contains(&y) {
-                    let phase = violet::sys("get agent.ui");
-                    if phase.starts_with("1|") {
-                        let seq = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis();
-                        let _ = violet::sys(&format!("set agent.cmd settings{seq}:talk"));
-                    } else {
-                        return Some(Action::OpenAgent);
-                    }
-                } else if (576. ..632.).contains(&y) {
-                    return Some(Action::OpenAgent);
-                }
-            } else if self.detail == Some(Action::Home) {
-                if (196. ..244.).contains(&y) {
-                    self.index = x >= 180.;
-                    let _ = violet::sys(if self.index {
-                        "set home.layout index"
-                    } else {
-                        "set home.layout bento"
-                    });
-                }
-                if (292. ..348.).contains(&y) {
-                    let _ = violet::sys("set home.edit on");
-                    violet::home();
-                }
-            }
-            return None;
-        }
-        if self.typing && y >= TOP as f32 / 2. {
-            if let Some(k) = self
-                .keys
-                .key_for_text((x * 2.) as i32, (y * 2.) as i32, &self.search)
-            {
+        if self.typing && y >= violet::keyboard::TOP as f32 / fp::SCALE {
+            if let Some(k) = self.keys.key_for_text((x * fp::SCALE) as i32, (y * fp::SCALE) as i32, &self.search) {
                 self.key(k)
             }
             return None;
         }
-        if (116. ..164.).contains(&y) {
+        if self.page() != Page::Root && parts::back_hit(x, y) {
+            self.back();
+            return None;
+        }
+        if self.page() == Page::Root && y >= top - layout::STACK_MD - size::CONTROL_MD && y < top - layout::STACK_MD {
+            if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) {
+                self.search.clear();
+            }
             self.typing = true;
             self.keys = Keyboard::with_action("search");
             return None;
         }
-        if y >= 180. {
-            if let Some(action) = self.rows().iter().find_map(|(row, at)| {
-                (y + self.scroll >= *at && y + self.scroll < *at + 56.).then_some(row.action)
-            }) {
-                if action == Action::Unavailable {
-                    return None;
+        let (_, _, act) = self.hit(st, x, y)?;
+        self.typing = false;
+        match act {
+            Act::None => None,
+            Act::Open(page) => {
+                self.search.clear();
+                self.stack.push((page, 0.0));
+                self.slide = Some(true);
+                None
+            }
+            Act::System(section) => Some(Action::System(section)),
+            Act::Set(key, value) => {
+                if !(key == "look" && value == "your own") {
+                    look::set(key, &value);
                 }
-                self.typing = false;
-                if matches!(
-                    action,
-                    Action::Home
-                        | Action::Agent
-                        | Action::Display
-                        | Action::Sound
-                        | Action::Battery
-                ) {
-                    self.detail = Some(action);
-                    return None;
+                None
+            }
+            Act::UsePreset(i) => {
+                if let Some(preset) = fp::look().settings.presets().get(i) {
+                    look::use_preset(preset);
                 }
-                return Some(action);
+                None
+            }
+            Act::SavePreset => {
+                look::save_preset();
+                None
+            }
+            Act::DropPreset(name) => {
+                look::drop_preset(&name);
+                None
+            }
+            Act::OpenAgent => Some(Action::OpenAgent),
+            Act::TryAgent => {
+                if violet::sys("get agent.ui").starts_with("1|") {
+                    let seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                    let _ = violet::sys(&format!("set agent.cmd settings{seq}:talk"));
+                    None
+                } else {
+                    Some(Action::OpenAgent)
+                }
             }
         }
-        None
+    }
+
+    /// A finger on a bar: the bar follows it.
+    fn slide_to(&mut self, st: &Status, x: f32, y: f32) -> Option<Action> {
+        let share = ((x - layout::MARGIN) / FULL).clamp(0.0, 1.0);
+        match self.slider_under(st, y)? {
+            "brightness" => Some(Action::Brightness((share * 100.0).round() as u8)),
+            "volume" => {
+                let _ = violet::sys(&format!("volume {}", (share * 15.0).round() as u32));
+                Some(Action::Sound)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn slider_share(key: &str, st: &Status) -> f32 {
+    match key {
+        "brightness" => st.brightness as f32 / 100.0,
+        _ => st.volume.clamp(0, 15) as f32 / 15.0,
+    }
+}
+
+/// The hairline the reference lays inside a colour field, so a field in the tone of what it
+/// stands on can still be seen (`box-shadow: inset 0 0 0 1px var(--fp-line)`).
+fn outline(cv: &mut Canvas, r: violet::Rect, radius: f32, line: u32) {
+    let alpha = (line >> 24) as f32 / 255.0;
+    let hair = fp::px(size::STROKE_HAIR).max(1);
+    let k = fp::px(radius);
+    if r.width() <= 2 * k || r.height() <= 2 * k {
+        return;
+    }
+    for (x0, y0, x1, y1) in [(r.x0 + k, r.y0, r.x1 - k, r.y0 + hair), (r.x0 + k, r.y1 - hair, r.x1 - k, r.y1), (r.x0, r.y0 + k, r.x0 + hair, r.y1 - k), (r.x1 - hair, r.y0 + k, r.x1, r.y1 - k)] {
+        cv.round_rect_alpha(violet::Rect::new(x0, y0, x1, y1), 0.0, line, alpha);
+    }
+    // the corners: a quarter ring each
+    let rf = k as f32;
+    let pi = std::f32::consts::PI;
+    for (cx, cy, from, to) in [
+        (r.x0 as f32 + rf, r.y0 as f32 + rf, pi / 2.0, pi),
+        (r.x1 as f32 - rf, r.y0 as f32 + rf, 0.0, pi / 2.0),
+        (r.x0 as f32 + rf, r.y1 as f32 - rf, -pi, -pi / 2.0),
+        (r.x1 as f32 - rf, r.y1 as f32 - rf, -pi / 2.0, 0.0),
+    ] {
+        let under = cv.get(cx as i32, cy as i32);
+        cv.arc(cx, cy, rf - hair as f32 / 2.0, hair as f32, from, to, violet::mix(under, line | 0xff00_0000, alpha));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HANDOFF section 0, "Appearance on the handset": every row of the table is a setting
+    /// under Appearance, with the reference's own options, except the three the handset
+    /// cannot do yet, which are left out rather than shown dead.
+    #[test]
+    fn appearance_holds_every_choice_of_the_review_panel() {
+        look::wear(Settings::default());
+        let table: &[(Page, &[&str])] = &[
+            (Page::Look, &["look", "corner", "typeScale", "keys", "density", "fullIcon", "depth"]),
+            (Page::Colours, &["presets", "ground", "box", "tones", "theme", "appearance"]),
+            (Page::Icons, &["iconTheme", "pixelGrid", "notesIcon", "dots", "join", "icons", "motion"]),
+            (Page::Home, &["searchBar", "searchMove", "home"]),
+            (Page::AgentLook, &["agentLook", "agentForm", "agentShade"]),
+            (Page::Parts, &["switchStyle", "recKeys"]),
+        ];
+        let st = Status::default();
+        for (at, keys) in table {
+            let found: Vec<&str> = page(*at, &st)
+                .iter()
+                .filter_map(|part| match part {
+                    Part::Seg { key, .. } | Part::Ramp { key, .. } => Some(*key),
+                    Part::Presets { .. } => Some("presets"),
+                    Part::Themes { .. } => Some("theme"),
+                    Part::Rows { rows, .. } => rows.iter().find_map(|(_, act)| match act {
+                        Act::Set(key, _) => Some(*key),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(&found, keys, "{at:?}");
+        }
+        // and each of the six groups is one row of the page "Appearance"
+        let Part::Rows { rows, .. } = &page(Page::Appearance, &st)[0] else { panic!() };
+        assert_eq!(rows.len(), table.len());
+    }
+
+    #[test]
+    fn a_search_finds_a_setting_by_its_name_and_says_where_it_is() {
+        look::wear(Settings::default());
+        let all = names(&Status::default());
+        assert!(all.contains(&("Corners".into(), Page::Look)));
+        assert!(all.contains(&("Shape of a dot".into(), Page::Icons)));
+        assert!(all.contains(&("diamond".into(), Page::Icons)));
+    }
+
+    #[test]
+    fn a_touch_on_a_field_of_the_ramp_names_its_step() {
+        look::wear(Settings::default());
+        let mut menu = Menu::new();
+        menu.open("colours");
+        let st = Status::default();
+        let (top, _) = menu.window();
+        // under the presets (two rows of chips) stands the ground's ramp: label (16) + 8, then two rows of seven fields
+        let chips = 16.0 + 8.0 + 2.0 * (chip_size().1 + 8.0 + 16.0) + 16.0;
+        let y = top + chips + 24.0 + 16.0 + 8.0 + ramp_cell() / 2.0;
+        let (_, _, act) = menu.hit(&st, 12.0 + ramp_cell() / 2.0, y).unwrap();
+        assert_eq!(act, Act::Set("ground", "theme".into()));
+        let (_, _, act) = menu.hit(&st, 12.0 + 4.5 * (ramp_cell() + 4.0), y + ramp_cell() + 4.0).unwrap();
+        assert_eq!(act, Act::Set("ground", "850".into()));
     }
 }

@@ -1,60 +1,12 @@
 //! One trailing delete action, shared by Notes and Recorder.
 use super::{
     bounds, icon, plate,
-    tokens::{layout, size, spring, Spring},
+    spring::Motion,
+    tokens::{layout, size, spring},
     SCALE,
 };
 use crate::{Canvas, Rect};
 use std::time::{Duration, Instant};
-
-#[derive(Default)]
-struct Motion {
-    value: f32,
-    velocity: f32,
-    target: f32,
-    at: Option<Instant>,
-}
-impl Motion {
-    fn set(&mut self, value: f32) {
-        *self = Self {
-            value,
-            target: value,
-            ..Self::default()
-        };
-    }
-    fn to(&mut self, target: f32, velocity: f32) {
-        self.target = target;
-        self.velocity = velocity;
-        self.at = Some(Instant::now());
-    }
-    // Solution of the damped oscillator from Faceplate's springAt.
-    fn advance(&mut self, now: Instant, preset: Spring, precision: f32) {
-        let Some(last) = self.at else { return };
-        let dt = now.saturating_duration_since(last).as_secs_f32();
-        let w = std::f32::consts::TAU / preset.response;
-        let d = self.value - self.target;
-        let a = w * preset.damping_ratio;
-        let decay = (-a * dt).exp();
-        let (x, v) = if preset.damping_ratio < 1. {
-            let b = w * (1. - preset.damping_ratio.powi(2)).sqrt();
-            let coeff = (self.velocity + a * d) / b;
-            let (s, c) = (b * dt).sin_cos();
-            (
-                d * c + coeff * s,
-                (coeff * b - a * d) * c - (a * coeff + d * b) * s,
-            )
-        } else {
-            let coeff = self.velocity + w * d;
-            (d + coeff * dt, coeff - w * (d + coeff * dt))
-        };
-        self.value = self.target + x * decay;
-        self.velocity = v * decay;
-        self.at = Some(now);
-        if (self.value - self.target).abs() < precision && self.velocity.abs() < precision * 10. {
-            self.set(self.target);
-        }
-    }
-}
 
 #[derive(Default)]
 pub struct SwipeRow {
@@ -75,15 +27,15 @@ impl SwipeRow {
         *self = Self::default();
     }
     pub fn animating(&self) -> bool {
-        self.offset.at.is_some() || self.expansion.at.is_some() || self.deleting.is_some()
+        self.offset.moving() || self.expansion.moving() || self.deleting.is_some()
     }
     pub fn committed(&self) -> Option<usize> {
         self.deleting.and(self.row.map(|(id, _)| id))
     }
     pub fn advance(&mut self) -> Option<usize> {
         let now = Instant::now();
-        self.offset.advance(now, spring::SNAP, 0.05);
-        self.expansion.advance(now, spring::MOVE, 0.002);
+        self.offset.advance(now, &spring::SNAP, 0.05);
+        self.expansion.advance(now, &spring::MOVE, 0.002);
         if self
             .deleting
             .is_some_and(|at| at.elapsed() >= Duration::from_millis(480))
