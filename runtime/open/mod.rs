@@ -340,6 +340,10 @@ pub struct Runtime {
     pub scorer: guard::ScoreLink,
     pub sentinel: sentinel::Sentinel,
     pub last_touch_ns: u64,
+    /// When the last USB install block was taken (`usb_installs`): the
+    /// runtime then polls every millisecond, so the next block is not held
+    /// up by the 16 or 50 ms poll.
+    pub usb_install_ns: u64,
     pub tx_stats: Vec<Option<TxStat>>,
     last_sentinel: u64,
     /// The "wifi" commands' running Radio requests.
@@ -597,6 +601,7 @@ impl Runtime {
                 sentinel::Sentinel::new(crate::companion_key::COMPANION_KEY, id)
             },
             last_touch_ns: 0,
+            usb_install_ns: 0,
             tx_stats: (0..net::SLOTS).map(|_| None).collect(),
             last_sentinel: 0,
             ephemeral_settings: alloc::collections::BTreeMap::new(),
@@ -1535,12 +1540,13 @@ impl Runtime {
         }
     }
 
-    /// Installs over USB (handset), or from the Mac (AArch64 QEMU, the same
+    /// Installs over USB (the G Pure through USB Diagnostics, the G Play
+    /// through its supervisor's USB worker), or from the Mac (AArch64 QEMU, the same
     /// window: tools/run.py `VIOLET_EMULATOR_BUNDLE`): append the 64 KiB
     /// window to /apps/NAME. Control words: 0 commit serial (USB), 1 done
     /// serial, 2 result; file offset at byte 16, length at 20, the name from
     /// byte 24.
-    #[cfg(any(moto_board, all(qemu_board, target_arch = "aarch64")))]
+    #[cfg(any(moto_board, fogona_board, all(qemu_board, target_arch = "aarch64")))]
     fn usb_installs(&mut self) {
         let control = 0x0950_0000 as *mut u32;
         let (commit, done) = unsafe { (control.read_volatile(), control.add(1).read_volatile()) };
@@ -1549,6 +1555,7 @@ impl Runtime {
         }
         let _lowered = sys::Lowered::new();
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        self.usb_install_ns = sys::now_ns();
         let (offset, len) = unsafe { (control.add(4).read_volatile() as usize, control.add(5).read_volatile() as usize) };
         let mut name = [0u8; 192];
         for (i, b) in name.iter_mut().enumerate() {
@@ -1681,7 +1688,7 @@ impl Runtime {
             control.add(1).write_volatile(commit);
         }
     }
-    #[cfg(not(any(moto_board, all(qemu_board, target_arch = "aarch64"))))]
+    #[cfg(not(any(moto_board, fogona_board, all(qemu_board, target_arch = "aarch64"))))]
     fn usb_installs(&mut self) {}
 
     fn poll_runtime(&mut self) {
@@ -1824,7 +1831,12 @@ impl Runtime {
     /// 4 ms while apps run and a finger is down or lifted under a second ago,
     /// 16 ms otherwise or when touch arrives by interrupt, 50 ms idle. (The
     /// first press after a quiet second waits up to 16 ms, like the ring's.)
+    /// Every millisecond for a second after a USB install block.
     fn poll_interval(&self, busy: bool) -> u64 {
+        // A USB install in progress: its next block within the millisecond.
+        if self.usb_install_ns != 0 && self.last_poll.wrapping_sub(self.usb_install_ns) < 1_000_000_000 {
+            return 1_000_000;
+        }
         // Every sample with a finger down moves last_touch_ns (device.rs).
         let touching = self.last_poll.wrapping_sub(self.last_touch_ns) < 1_000_000_000;
         match (busy, self.ring.live() || !touching) {
