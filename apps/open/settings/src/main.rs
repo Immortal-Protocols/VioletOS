@@ -239,7 +239,8 @@ impl App {
                 Some(faceplate::Action::OpenAgent)=>{let _=violet::sys("open /apps/agent");},
                 Some(faceplate::Action::Sound)=>self.refresh(), _=>{}
             }
-            return kind!=TOUCH_DOWN;
+            // (a touch-down is drawn too: a row or key shows its press the moment the finger lands)
+            return true;
         }
         if self.section == Section::Updates {
             self.updates.touch(kind, x, y);

@@ -936,9 +936,19 @@ impl Notes {
     /// A touch. True when the screen needs drawing.
     fn touch(&mut self, kind: u16, px: i32, py: i32) -> bool {
         use device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
-        // a note on its way is not to be caught; one drawn back by the finger follows it
+        // A note on its way is not dropped on the floor: a finger that comes down lands it at
+        // once where it was going, and the touch is answered by the page it arrived on (it
+        // used to be ignored for the whole slide, about 0.6 s). One drawn back by the finger
+        // follows it.
         if self.pane.as_ref().is_some_and(|p| !p.held) {
-            return false;
+            if kind != device::TOUCH_DOWN {
+                return false;
+            }
+            if let Some(pane) = self.pane.as_mut() {
+                let to = pane.at.target;
+                pane.at.set(to);
+            }
+            self.step();
         }
         if !self.typing {
             self.on_keys = false;

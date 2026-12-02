@@ -234,6 +234,9 @@ fn main() {
     let mut pull_needs_draw = false;
     let mut deferred_event = None;
     let mut on_keys = false;
+    // A finger that came down in the bottom edge while searching: where, and whether it has
+    // already closed the search (os/shell.js: the edge goes back to Home's tiles).
+    let mut edge: Option<(i32, i32, bool)> = None;
     let mut last_sound = Instant::now();
     loop {
         let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some())) {
@@ -349,6 +352,39 @@ fn main() {
                     None => {}
                 }
                 draw(&mut c, &mut s, &home, &glance, &mut screen);
+            }
+            // Searching, a swipe up from the bottom edge closes the search and goes back to the
+            // tiles, as a tap beside the field does. A tap there, or a slide sideways or down,
+            // is the keyboard's (space, 123, search are in that strip), from where it began.
+            Ok(e) if e.kind == TOUCH_DOWN && home.searching && e.y >= violet::H as i32 - violet::faceplate::px(violet::faceplate::tokens::gesture::EDGE_WIDTH) => {
+                edge = Some((e.x, e.y, false));
+            }
+            Ok(e) if edge.is_some() && e.kind != TOUCH_DOWN => {
+                let Some((ox, oy, closed)) = edge else { continue };
+                if closed {
+                    if e.kind == TOUCH_UP {
+                        edge = None;
+                    }
+                    continue;
+                }
+                let (dx, dy) = (e.x - ox, e.y - oy);
+                let slop = violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP);
+                if -dy > slop && -dy > dx.abs() {
+                    home.query.clear();
+                    let p = pull.get_or_insert_with(|| pull::Pull::begin(&mut home, &s, &fonts, &c));
+                    p.settle(false, 0.);
+                    home.searching = false;
+                    edge = if e.kind == TOUCH_UP { None } else { Some((ox, oy, true)) };
+                    continue;
+                }
+                if e.kind == TOUCH_MOVE && dx * dx + dy * dy < slop * slop {
+                    continue;
+                }
+                edge = None;
+                on_keys = e.kind != TOUCH_UP;
+                let mut keys = home.keyboard.touch(TOUCH_DOWN, ox, oy, &home.query.clone());
+                keys.extend(home.keyboard.touch(e.kind, e.x, e.y, &home.query.clone()));
+                typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
             }
             Ok(e) if e.kind == TOUCH_DOWN => {
                 if home.searching && e.y >= violet::keyboard::TOP {

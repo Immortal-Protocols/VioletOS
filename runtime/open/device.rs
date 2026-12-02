@@ -144,7 +144,7 @@ impl Surface {
 // of the 64 KiB stack (supervisor.c OPEN_STACK_PAGES) for every system call:
 // on the 64-bit handset "open /apps/NAME" from Home ran off its end.
 #[inline(never)]
-fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_motion::Motion, band: u32, corner: i32) {
+fn render_motion(dst: usize, app: Option<&Surface>, home: &Surface, motion: &super::app_motion::Motion, band: u32, corner: i32) {
     use super::app_motion::{H, W};
     let p = motion.p;
     let tile = motion.tile;
@@ -152,7 +152,10 @@ fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_
     let start = rect.x.clamp(0, W);
     let end = (rect.x + rect.w).clamp(start, W);
     let u = ((p - 0.2) / 0.5).clamp(0.0, 1.0);
-    let cover = ((1.0 - u*u*(3.0-2.0*u))*256.0) as u32;
+    // (before the app's first frame only the tile's face is drawn: motion_tick holds the
+    // movement at FACE_ONLY until there is an app to show through it)
+    let cover = if app.is_none() { 256 } else { ((1.0 - u*u*(3.0-2.0*u))*256.0) as u32 };
+    let app = app.unwrap_or(home);
     // The cut has the face's corner at every size (Faceplate round 18): the face is the tile
     // enlarged, so its corner is the tile's (`corner`, device pixels) grown with it. With a
     // smaller one the application's own ground showed round the tile while it closed.
@@ -664,11 +667,51 @@ impl Runtime {
             }
             self.shell.motion.as_mut().unwrap().grab(x, y, now);
         } else if let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == owner && m.has_contact()) {
+            let tap = (!down).then(|| m.pending_origin()).flatten();
             if down { m.moved(x, y, now); } else { m.release(now); }
+            // A contact in the edge strip that did not become the Home gesture is the app's: a
+            // tap there (space, 123, the action key in the keyboard's bottom padding) or a drag
+            // that went sideways or down. It reaches the app as it happened, from its start.
+            let handed = if down { m.let_go() } else { tap };
+            let closing = !down && m.goal == 0.0;
+            let idle = !m.has_contact() && m.p >= 1.0 && m.goal == 1.0;
+            if let Some((ox, oy)) = handed {
+                if idle {
+                    self.shell.motion = None;
+                }
+                self.shell.held = down;
+                self.shell.last_xy = (x, y);
+                let t = now / 1000;
+                self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_DOWN, code: 0, x: ox, y: oy, value: 0 });
+                self.event(i, InputEvent { timestamp_us: t, kind: if down { EVENT_TOUCH_MOVE } else { EVENT_TOUCH_UP }, code: 0, x, y, value: 0 });
+                return true;
+            }
+            if closing {
+                // Committed to Home: from now on every touch is Home's, while the closing
+                // movement goes on drawing (os/shell.js close(): `current` is cleared at once).
+                self.shell.held = false;
+                self.shell.last_xy = (x, y);
+                self.hand_to_home();
+                return true;
+            }
         } else { return false; }
         self.shell.held = down;
         self.shell.last_xy = (x, y);
         true
+    }
+
+    /// Make Home the app in front without ending the movement in progress: the app that is
+    /// closing loses focus, Home gains it and takes every touch, and motion_tick keeps
+    /// drawing the closing app's last frame over Home's live one until it lands.
+    fn hand_to_home(&mut self) {
+        let Some(h) = self.home.filter(|&h| self.apps[h].is_some()) else { return };
+        if self.foreground == Some(h) {
+            return;
+        }
+        let motion = self.shell.motion.take();
+        self.set_foreground(Some(h));
+        self.shell.motion = motion;
+        self.lifecycle(h, LIFECYCLE_FOCUS_GAINED);
     }
 
     pub(super) fn motion_deadline(&self, now: u64) -> Option<u64> {
@@ -679,33 +722,39 @@ impl Runtime {
     pub fn motion_tick(&mut self, now: u64) {
         use super::app_motion::{W, H};
         let Some(mut motion) = self.shell.motion else { return };
-        let front = self.foreground.and_then(|i| self.apps[i].as_ref());
-        if !self.focused || super::trusted_ui::covers() || !front.is_some_and(|a| a.pid == motion.owner) {
+        // The app the movement is about: in front while it opens or is dragged, behind Home
+        // once its closing is decided (hand_to_home).
+        let owner = self.apps.iter().flatten().find(|a| a.pid == motion.owner);
+        let front_pid = self.foreground.and_then(|i| self.apps[i].as_ref()).map(|a| a.pid);
+        let home_pid = self.home.and_then(|i| self.apps[i].as_ref()).map(|a| a.pid);
+        let in_place = front_pid == Some(motion.owner) || (motion.goal == 0.0 && front_pid.is_some() && front_pid == home_pid);
+        if !self.focused || super::trusted_ui::covers() || owner.is_none() || !in_place {
             self.shell.motion = None;
             return;
         }
         if motion.draw_deadline(now).is_none_or(|due| now < due) { return; }
         let period = (u64::from(self.beam.period_us()) * 1000).max(1_000_000);
-        let app = front.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
+        let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let home = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
-        // A cold app may take longer than the entire spring to publish its first frame.
-        // Keep the tile visible and start the opening clock when there is something to draw.
-        if app.is_none() && motion.goal == 1.0 && !motion.dragging() {
+        // A cold app may take longer than the whole spring to publish its first frame. The
+        // movement starts at the tap all the same (os/shell.js open()): the tile's face grows,
+        // and waits at the point where the app would begin to show through until it has drawn.
+        if app.is_none() && motion.goal == 1.0 && !motion.dragging() && motion.p >= super::app_motion::FACE_ONLY {
             motion.wait_for_surface(now);
             motion.retry_at(now);
             self.shell.motion = Some(motion);
             return;
         }
         let done = motion.advance(now);
-        if let (Some(app), Some(home), true) = (app, home, motion.dirty) {
+        if let (Some(home), true) = (home, motion.dirty) {
             let band = super::sysui::BAND_H;
             let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {
                 // Leave the last visible position and spring time intact while Display owns the buffer.
                 self.shell.motion.as_mut().unwrap().retry_at(now);
                 return;
             };
-            // the tile's corner: the system's 8, or the round look's 18 (apps/lib/violet faceplate/looks.rs ROUND_TILE)
-            let corner = if self.setting("fp.corner").as_deref() == Some("round") { 36 } else { 16 };
+            // the tile's corner: 8 in every look (os/shell.js uses 8 / s0 whatever the look says)
+            let corner = 16;
             render_motion(dst, app, home, &motion, band, corner);
             super::scanout::mark_dirty(0, band, W as u32, H as u32);
         }
@@ -713,8 +762,14 @@ impl Runtime {
         motion.painted(now, period);
         if done {
             self.shell.motion = None;
-            if motion.goal == 0.0 { self.show_home(); }
-            else if let Some(i) = self.foreground { self.refresh(i); }
+            if motion.goal == 0.0 {
+                // Home is in front already when the close was decided by a release: show
+                // its own frame over the last drawing of the movement
+                match (self.foreground, self.home) {
+                    (Some(f), Some(h)) if f == h => self.refresh(h),
+                    _ => self.show_home(),
+                }
+            } else if let Some(i) = self.foreground { self.refresh(i); }
         } else { self.shell.motion = Some(motion); }
     }
 
@@ -884,7 +939,7 @@ impl Runtime {
     }
 
     pub fn present(&mut self, i: usize, r: PresentRect) {
-        let on_screen = self.focused && self.foreground == Some(i) && self.shell.motion.is_none();
+        let on_screen = self.focused && self.foreground == Some(i) && self.shell.motion.is_none_or(|m| m.shows_app());
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return };
         if r.buffer_index > 1 {
             return;
@@ -921,7 +976,7 @@ impl Runtime {
     /// hardware layer Display changes surfaces between the panel's frames and
     /// the beam does not matter. True when nothing is left pending.
     pub fn flush_present(&mut self, i: usize) -> bool {
-        let on_screen = self.focused && self.foreground == Some(i) && self.shell.motion.is_none();
+        let on_screen = self.focused && self.foreground == Some(i) && self.shell.motion.is_none_or(|m| m.shows_app());
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return true };
         if s.pending.is_none() {
             return true;

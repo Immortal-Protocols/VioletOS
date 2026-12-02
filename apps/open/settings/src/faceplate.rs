@@ -732,7 +732,9 @@ impl Menu {
             return self.slide_to(st, x, sy);
         }
         if kind == TOUCH_MOVE {
-            if !down.dragged && (y - down.y).abs() > fp::tokens::gesture::SLOP / 2.0 {
+            // the system's slop (10) before the list takes the finger: half of it cancelled a
+            // tap after about a millimetre of a thumb's natural roll
+            if !down.dragged && (y - down.y).abs() > fp::tokens::gesture::SLOP {
                 down.dragged = true;
             }
             if down.dragged {

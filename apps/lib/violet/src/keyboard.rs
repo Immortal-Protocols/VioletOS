@@ -50,6 +50,8 @@ struct Held {
     aimed: bool,
     /// When delete repeats next.
     repeat: Option<Instant>,
+    /// It has slid off the top of the tray: nothing is written, even if it comes back.
+    gone: bool,
 }
 
 #[derive(Default)]
@@ -321,14 +323,17 @@ impl Keyboard {
     /// letter when the finger lifts (or when a second finger comes down), space, delete and
     /// the action key at once. Shift and the layer key are handled here and not returned.
     pub fn touch(&mut self, kind: u16, x: i32, y: i32, context: &str) -> Vec<Key> {
-        let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        // (read against the keys where they are drawn: while the tray rises they are lower)
+        let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE - self.drop());
         let mut out = Vec::new();
         let now = Instant::now();
         match kind {
             TOUCH_DOWN => self.down(x, y, context, now, &mut out),
             TOUCH_MOVE => {
                 let Some(held) = self.held else { return out };
-                if (x - held.last.0).hypot(y - held.last.1) > SECOND_FINGER {
+                // (only a touch that lands on the tray is a second thumb: one that jumps above it
+                // is the same finger sliding away, and types nothing)
+                if (x - held.last.0).hypot(y - held.last.1) > SECOND_FINGER && y >= tray_top() {
                     // a second thumb: the letter under the first is written at once
                     self.down(x, y, context, now, &mut out);
                     return out;
@@ -336,8 +341,9 @@ impl Keyboard {
                 let mut held = Held { last: (x, y), ..held };
                 if held.key.is_none_or(is_letter) && (held.aimed || (x - held.from.0).hypot(y - held.from.1) >= AIM) {
                     held.aimed = true;
-                    held.key = if y - tray_top() < -HEIGHT * 0.2 {
-                        None // off the top: nothing will be written
+                    held.gone |= y - tray_top() < -HEIGHT * 0.2;
+                    held.key = if held.gone {
+                        None // off the top: nothing will be written, even if it comes back
                     } else {
                         nearest(&keys(self.page, self.address), x, y, true)
                     };
@@ -372,7 +378,7 @@ impl Keyboard {
         // (what has just been written counts for the weighing of this touch)
         let written: String = out.iter().filter_map(|k| if let Key::Char(c) = k { Some(*c) } else { None }).collect();
         let Some(key) = self.read(x, y, &format!("{context}{written}")) else { return };
-        let mut held = Held { key: Some(key), from: (x, y), last: (x, y), aimed: false, repeat: None };
+        let mut held = Held { key: Some(key), from: (x, y), last: (x, y), aimed: false, repeat: None, gone: false };
         self.pressed = Some(key);
         self.shown = None;
         match key {
@@ -559,6 +565,41 @@ mod tests {
         assert_eq!((foot(0.0), foot(1.0)), (device::HANDSET.safe_bottom, 8.0));
         kb.hide();
         assert!(kb.moving() && kb.sunk.target == 1.0);
+    }
+
+    #[test]
+    fn a_finger_that_slides_off_the_top_writes_nothing_even_if_it_comes_back() {
+        let mut kb = Keyboard::default();
+        let (qx, qy) = at(Key::Char('g'));
+        kb.touch(TOUCH_DOWN, qx, qy, "");
+        // up and back down again, the way a finger slides: in small steps
+        let high = TOP - fp::px(120.0);
+        let steps = 40;
+        for k in (1..=steps).chain((0..steps).rev()) {
+            assert!(kb.touch(TOUCH_MOVE, qx, qy + (high - qy) * k / steps, "").is_empty());
+        }
+        assert!(kb.touch(TOUCH_UP, qx, qy, "").is_empty());
+    }
+
+    #[test]
+    fn a_jump_above_the_tray_is_not_a_second_thumb() {
+        let mut kb = Keyboard::default();
+        let (x, y) = at(Key::Char('v'));
+        kb.touch(TOUCH_DOWN, x, y, "");
+        // the swipe Home's finger leaving upward in one report
+        assert!(kb.touch(TOUCH_MOVE, x, TOP - fp::px(300.0), "").is_empty());
+        assert!(kb.touch(TOUCH_UP, x, TOP - fp::px(300.0), "").is_empty());
+    }
+
+    #[test]
+    fn while_it_rises_a_touch_is_read_where_the_keys_are_drawn() {
+        let mut kb = Keyboard::default();
+        kb.show();
+        kb.sunk.set(0.5);
+        let (x, y) = at(Key::Char('g'));
+        let drawn = y + fp::px(HEIGHT * 0.5);
+        kb.touch(TOUCH_DOWN, x, drawn, "");
+        assert_eq!(kb.touch(TOUCH_UP, x, drawn, ""), vec![Key::Char('g')]);
     }
 
     #[test]

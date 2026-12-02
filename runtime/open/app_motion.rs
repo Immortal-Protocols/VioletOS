@@ -8,6 +8,9 @@ mod math;
 mod tokens;
 use tokens::{gesture, layout, spring};
 
+/// Up to here the opening movement shows only the tile's face (render_motion's cover is
+/// whole until 0.2): it can run before the app has drawn anything.
+pub const FACE_ONLY: f32 = 0.2;
 pub const W: i32 = 720;
 pub const H: i32 = 1600;
 pub const EDGE: i32 = (gesture::EDGE_WIDTH * tokens::device::HANDSET.scale) as i32;
@@ -209,6 +212,12 @@ impl Motion {
         self.contact = Some(Contact::new(x, y, now));
     }
 
+    /// The app stands whole in its place: nothing of the movement is drawn (a finger waiting
+    /// in the edge strip, before it is the gesture), so the app's own frames reach the screen.
+    pub fn shows_app(&self) -> bool {
+        self.p >= 1.0 && self.goal == 1.0 && !self.dragging()
+    }
+
     pub fn has_contact(&self) -> bool {
         self.contact.is_some()
     }
@@ -218,6 +227,23 @@ impl Motion {
             .is_some_and(|c| matches!(c.drag, Drag::Vertical { .. }))
     }
 
+    /// Where a contact began, while it has not become the Home gesture.
+    pub fn pending_origin(&self) -> Option<(i32, i32)> {
+        self.contact.filter(|c| matches!(c.drag, Drag::Pending)).map(|c| c.origin)
+    }
+
+    /// Give up a contact that is not the Home gesture: the caller hands it to the app.
+    pub fn let_go(&mut self) -> Option<(i32, i32)> {
+        let origin = self.contact.filter(|c| !matches!(c.drag, Drag::Vertical { .. })).map(|c| c.origin);
+        if origin.is_some() {
+            self.contact = None;
+        }
+        origin
+    }
+
+    /// The finger moved. A contact that leaves the edge sideways or downward is not the Home
+    /// gesture: it is marked so, and `let_go` hands it to the app (a key in the keyboard's
+    /// bottom padding, a slider dragged along the foot).
     pub fn moved(&mut self, x: i32, y: i32, now: u64) {
         let Some(contact) = self.contact.as_mut() else {
             return;
@@ -230,7 +256,7 @@ impl Motion {
         let dx = x - contact.origin.0;
         let dy = y - contact.origin.1;
         if matches!(contact.drag, Drag::Pending) && dx * dx + dy * dy >= SLOP * SLOP {
-            contact.drag = if dx.abs() > dy.abs() {
+            contact.drag = if dx.abs() > dy.abs() || dy > 0 {
                 Drag::Across
             } else {
                 Drag::Vertical {
@@ -394,5 +420,31 @@ mod tests {
             m.advance(220_000_000 + i * 16_666_667);
         }
         assert_eq!(m.p, 1.0);
+    }
+    #[test]
+    fn a_tap_in_the_edge_strip_is_the_apps() {
+        // a key in the keyboard's bottom padding: down and up without leaving the slop
+        let mut m = opened();
+        m.grab(300, 1580, 0);
+        m.moved(302, 1582, 8_000_000);
+        assert_eq!(m.pending_origin(), Some((300, 1580)));
+        m.release(16_000_000);
+        assert!(!m.has_contact() && m.goal == 1.0 && m.shows_app());
+    }
+    #[test]
+    fn a_drag_sideways_or_down_from_the_edge_is_the_apps() {
+        for (x, y) in [(330, 1585), (300, 1599)] {
+            let mut m = opened();
+            m.grab(300, 1580, 0);
+            m.moved(x, y, 16_000_000);
+            assert!(!m.dragging());
+            assert_eq!(m.let_go(), Some((300, 1580)));
+            assert!(!m.has_contact() && m.shows_app());
+        }
+        // up is the Home gesture, and it is not let go
+        let mut m = opened();
+        m.grab(300, 1580, 0);
+        m.moved(300, 1560, 16_000_000);
+        assert!(m.dragging() && m.let_go().is_none() && !m.shows_app());
     }
 }
