@@ -51,8 +51,9 @@ def route_of(text: str) -> str:
 class LocalChat:
     """The local half. Load it with ``start()``; ``ready`` says when turns can use it."""
 
-    def __init__(self, runtime, system, repo: str = REPO, log=print):
+    def __init__(self, runtime, system, repo: str = REPO, log=print, *, codex_fallback=True):
         self.runtime, self.system, self.repo, self.log = runtime, system, repo, log
+        self.codex_fallback = codex_fallback
         self.brain = None
         self.seq = None
         self.ready = threading.Event()
@@ -61,7 +62,12 @@ class LocalChat:
         self._lock = threading.Lock()  # one turn or record at a time on the sequence
 
     # ------------------------------------------------------------ loading
-    def start(self) -> None:
+    def start(self, *, wait=False) -> None:
+        if wait:
+            self._load()
+            if not self.ready.is_set():
+                raise RuntimeError(self.failed or "Local model did not load")
+            return
         threading.Thread(target=self._load, name="local-chat-load", daemon=True).start()
 
     def _load(self) -> None:
@@ -81,7 +87,8 @@ class LocalChat:
             self._rebuild()
         except Exception as exc:  # Rose goes on with Codex for every turn
             self.failed = f"{type(exc).__name__}: {exc}"
-            self.log(f"[violet] local chat unavailable ({self.failed}); every turn goes to Codex")
+            fallback = "; every turn goes to Codex" if self.codex_fallback else ""
+            self.log(f"[violet] local chat unavailable ({self.failed}){fallback}")
             return
         self.ready.set()
         self.log(f"[violet] local chat ready ({self.repo.split('/')[-1]}) in {time.monotonic() - t:.1f} s")
@@ -100,8 +107,7 @@ class LocalChat:
             self.log(f"[violet] local chat: {self.repo} is not here and the disk has {free / 1e9:.0f} GB free "
                      f"(needs {DOWNLOAD_ROOM / 1e9:.0f}); every turn goes to Codex")
             return False
-        self.log(f"[violet] local chat: downloading {self.repo} ({type(why).__name__} loading it); "
-                 "Codex answers every turn until it is ready")
+        self.log(f"[violet] local chat: downloading {self.repo} ({type(why).__name__} loading it)")
         env = {k: v for k, v in os.environ.items() if k not in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")}
         t = time.monotonic()
         for attempt in range(3):
@@ -140,7 +146,7 @@ class LocalChat:
         return user_segment(user) + f"{GEN_FAST}{ROUTE_PROBE} {route}\n{reply.strip()}{IM_END}\n"
 
     # ------------------------------------------------------------- turns
-    def turn(self, text: str, on_piece, cancelled) -> str | None:
+    def turn(self, text: str, on_piece, cancelled, *, force_local=False) -> str | None:
         """Route one user turn. Returns None when it goes to Codex; otherwise the reply, whose
         pieces went to ``on_piece`` (on this thread) as they came. ``cancelled()`` stops it."""
 
@@ -154,16 +160,18 @@ class LocalChat:
             def gen():
                 mark = seq.mark()
                 try:
-                    yield from seq.append_text(user_segment(text) + GEN_FAST + ROUTE_PROBE)
-                    probe = []
-                    for tok in seq.generate(ROUTE_SAMPLING):
-                        probe.append(tok)
-                        yield None
-                        if "\n" in brain.decode(probe) or route_of(brain.decode(probe)) == "codex":
-                            break
-                    route = route_of(brain.decode(probe))
+                    route = "chat"
+                    if not force_local:
+                        yield from seq.append_text(user_segment(text) + GEN_FAST + ROUTE_PROBE)
+                        probe = []
+                        for tok in seq.generate(ROUTE_SAMPLING):
+                            probe.append(tok)
+                            yield None
+                            if "\n" in brain.decode(probe) or route_of(brain.decode(probe)) == "codex":
+                                break
+                        route = route_of(brain.decode(probe))
+                        seq.rewind(mark)
                     out.put(("route", route))
-                    seq.rewind(mark)
                     if route == "codex":
                         return
                     yield from seq.append_text(user_segment(text) + GEN_FAST + f"{ROUTE_PROBE} chat\n")
@@ -198,6 +206,11 @@ class LocalChat:
                 return None
             self._record(text, "chat", reply)
             return reply
+
+    def reset(self) -> None:
+        with self._lock:
+            self.turns.clear()
+            self._rebuild()
 
     def record(self, user: str, reply: str) -> None:
         """A turn Codex answered: the local model's context gets it too."""

@@ -21,6 +21,8 @@ final class RoseAgent: VoiceBackend {
     private var input: FileHandle?
     private var buffer = Data()
     private let queue = DispatchQueue(label: "rose-agent-in")
+    var onLocalProvider: (LocalCodexProvider) -> Void = { _ in }
+
     private(set) var ready = false
 
     /// Rose's Python environment (MLX, her models): ROSE_ENV, the checkout's build/rose-env
@@ -34,19 +36,30 @@ final class RoseAgent: VoiceBackend {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("bin/python").path) }
     }
 
-    func start(repo: URL, workspace: URL, profile: URL, name: String, voice: String?, log: URL, login: CodexLogin) -> Bool {
+    func start(repo: URL, workspace: URL, profile: URL, name: String, voice: String?, log: URL, login: CodexLogin?) -> Bool {
         guard let env = RoseAgent.environment(repo: repo) else {
-            onFailed("Rose's Python environment is missing: run companion/mac/violet_rose/setup.sh")
+            onFailed("Download models to run Rose on this Mac.")
             return false
         }
         let p = Process()
         p.executableURL = env.appendingPathComponent("bin/python")
         var args = [repo.appendingPathComponent("companion/mac/violet_rose/host.py").path, "--profile", profile.path, "--name", name]
         if let voice { args += ["--voice", voice] }
+        if login == nil { args.append("--local-only") }
         p.arguments = args
-        var environment = login.environment
-        environment["VIOLET_CODEX_BIN"] = login.binary
-        environment["PIXEL_CODEX_BIN"] = repo.appendingPathComponent("companion/mac/violet_rose/codex.sh").path
+        var environment = login?.environment ?? ProcessInfo.processInfo.environment
+        if let login {
+            environment["VIOLET_CODEX_BIN"] = login.binary
+            environment["PIXEL_CODEX_BIN"] = repo.appendingPathComponent("companion/mac/violet_rose/codex.sh").path
+        } else {
+            let codexHome = profile.appendingPathComponent("local-harness")
+            try? FileManager.default.createDirectory(at: codexHome, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            environment["CODEX_HOME"] = codexHome.path
+            environment["CODEX_SQLITE_HOME"] = nil
+            environment["VIOLET_CODEX_BIN"] = Codex.harnessBinary()
+        }
+        environment["VIOLET_GH_BIN"] = AgentSetupTool.githubCLI
         environment["PYTHONUNBUFFERED"] = "1"
         environment["HF_HUB_OFFLINE"] = "1"
         // share_app publishes the builder's apps from here (violet_rose/share.py).
@@ -161,6 +174,9 @@ final class RoseAgent: VoiceBackend {
             onBuildUpdate(e["task"] as? Int ?? 0, e["instruction"] as? String ?? "")
         case "build_cancel":
             onBuildCancel(e["task"] as? Int ?? 0)
+        case "local_provider":
+            if let url = e["url"] as? String, let token = e["token"] as? String,
+               let provider = LocalCodexProvider(url: url, token: token) { onLocalProvider(provider) }
         case "dashboard":
             onDashboard(e["url"] as? String ?? "")
         default:
