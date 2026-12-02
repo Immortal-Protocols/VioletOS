@@ -21,6 +21,7 @@ pub mod data;
 #[cfg(moto_board)]
 pub mod display;
 pub mod device;
+pub mod gpu;
 /// Open apps' PCM streams mixed into Audio's ring.
 pub mod pcmmix;
 pub mod flip;
@@ -2569,6 +2570,9 @@ pub fn run() -> ! {
     rt.audio = inventory.op == OK && inventory.value & (1 << AUDIO_COMPONENT) != 0;
     rt.camera = inventory.op == OK && inventory.value & (1 << CAMERA_COMPONENT) != 0;
     rt.fp = inventory.op == OK && inventory.value & (1 << 30) != 0;
+    if gpu::probe() {
+        log!("gpu: /dev/dri/renderD128 ready");
+    }
     log!(
         "ready: {} files in /apps image, {} MiB for apps",
         rt.fs.files(),

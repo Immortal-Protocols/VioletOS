@@ -1,5 +1,6 @@
 #pragma once
 #include "reset_trace.h"
+#include "gpu_handoff.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
 #endif
@@ -49,6 +50,7 @@ enum {
   FG_PA_CAMERA      = 0xf0000000u,
   FG_PA_FP_TA       = 0xf2000000u,
   FG_PA_FP_SHM      = 0xf2400000u,
+  FG_PA_GPU_HANDOFF = FG_GPU_HANDOFF_PA,
 
   /* Supervisor-private VAs (clear of 0x00100000..0x0c100000). */
   FG_VA_DWC3_C000   = 0x0e000000u,
@@ -72,6 +74,7 @@ enum {
   FG_VA_TSENS_SROT  = 0x0e072000u,
   FG_VA_TSENS_TM    = 0x0e073000u,
   FG_VA_INSTALL     = 0x0e100000u, /* 17 pages: install control + 64 KiB data */
+  FG_VA_GPU_HANDOFF = 0x0e074000u,
   FG_VA_FB_TOP      = 0x0e800000u,
 };
 
@@ -149,6 +152,20 @@ static struct device_page fg_low_devices[] = {
     {CAMERA, 0x05c72000u, 0x09018000u, 0}, /* TFE0 page 4 */
     {CAMERA, 0x05cb3000u, 0x09019000u, 0}, /* PPI0 bridge (CSIPHY0 -> TFE_CSID0) */
 };
+
+#ifdef FOGONA_GPU
+/* Adreno 610 MMIO (A610 core + GMU wrapper + kgsl-smmu CB0), strictly ascending
+ * between FG_PA_QSCRATCH (0x04ef8000) and CAMERA CCI0 (0x05c1b000). */
+static struct device_page fg_gpu_low_devices[] = {
+    {GPU, 0x05900000u, GPU_MMIO_VA + 0x00000u, 0, 16},
+    {GPU, 0x05910000u, GPU_MMIO_VA + 0x10000u, 0, 16},
+    {GPU, 0x05920000u, GPU_MMIO_VA + 0x20000u, 0, 16},
+    {GPU, 0x05930000u, GPU_MMIO_VA + 0x30000u, 0, 16},
+    {GPU, 0x0597e000u, GPU_MMIO_VA + 0x7e000u, 0},
+    {GPU, 0x0598e000u, GPU_MMIO_VA + 0x8e000u, 0},
+    {GPU, 0x059a8000u, GPU_MMIO_VA + 0xa8000u, 0},
+};
+#endif
 
 /* Virtual RAM-backed device pages (mirroring QEMU's devices[], mapped as Normal Cacheable
  * except the two UFS DMA pages). */
@@ -249,7 +266,7 @@ static struct device_page fg_ram_devices[] = {
 struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
 
 static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
-static volatile unsigned fg_osm_mapped, fg_tsens_mapped;
+static volatile unsigned fg_osm_mapped, fg_tsens_mapped, fg_gpu_mapped;
 static volatile unsigned fg_therm_little, fg_therm_big;
 static unsigned fg_osm_lut_little, fg_osm_lut_big;
 static unsigned long long fg_therm_last_tick;
@@ -687,6 +704,32 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
       p = fg_append_kv(dst, p, cap, "tsens_little_mc ", (unsigned)little_mc);
     p = fg_append_kv(dst, p, cap, "therm_state    ", (fg_therm_big << 8) | fg_therm_little);
   }
+#ifdef FOGONA_GPU
+  if (fg_gpu_mapped) {
+    const volatile struct FgGpuHandoff *gh = (const volatile struct FgGpuHandoff *)FG_VA_GPU_HANDOFF;
+    if (gh->magic == FG_GPU_HANDOFF_MAGIC) {
+      p = fg_append_kv(dst, p, cap, "gpu_chip_id  ", gh->gpu_chip_id);
+      p = fg_append_kv(dst, p, cap, "gpu_sqe_ver  ", gh->gpu_sqe_ver);
+      p = fg_append_kv(dst, p, cap, "gpu_sqe_ok   ", gh->gpu_sqe_ok);
+      p = fg_append_kv(dst, p, cap, "gpu_fence    ", gh->gpu_fence);
+      p = fg_append_kv(dst, p, cap, "gpu_rptr_wptr ", gh->gpu_rptr_wptr);
+      p = fg_append_kv(dst, p, cap, "gpu_2d_ok    ", gh->gpu_2d_ok);
+      p = fg_append_kv(dst, p, cap, "gpu_fill_us  ", gh->gpu_fill_us);
+      p = fg_append_kv(dst, p, cap, "gpu_blit_us  ", gh->gpu_blit_us);
+      p = fg_append_kv(dst, p, cap, "gpu_cpu_fill_us ", gh->gpu_cpu_fill_us);
+      p = fg_append_kv(dst, p, cap, "gpu_cpu_blit_us ", gh->gpu_cpu_blit_us);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_ok    ", gh->gpu_3d_ok);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_us    ", gh->gpu_3d_us);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_c  ", gh->gpu_3d_px_c);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_r  ", gh->gpu_3d_px_r);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_g  ", gh->gpu_3d_px_g);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_b  ", gh->gpu_3d_px_b);
+      p = fg_append_kv(dst, p, cap, "gpu_err      ", gh->gpu_err);
+      if (gh->gpu_err)
+        p = fg_append_kv(dst, p, cap, "gpu_detail   ", gh->gpu_detail);
+    }
+  }
+#endif
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
@@ -1444,6 +1487,7 @@ static void fogona_wire_devices(void) {
   fg_tsens_mapped = 0;
   fg_fp_status = 0;
   fg_fp_cmd = 0;
+  fg_gpu_mapped = 0;
   fg_wire_stage = 1;
 
   /* OSM CPUFREQ domains in Mid UT [0x0f400000, 0x0f800000), ascending, RW uncached Device. */
@@ -1502,6 +1546,18 @@ static void fogona_wire_devices(void) {
       device(0, FG_PA_DWC3_C000, FG_VA_DWC3_C000, 12);
       device(0, FG_PA_DWC3_D000, FG_VA_DWC3_D000, 12);
       device(0, FG_PA_QSCRATCH,  FG_VA_QSCRATCH,  12);
+#ifdef FOGONA_GPU
+      for (unsigned g = 0; g < sizeof(fg_gpu_low_devices) / sizeof(*fg_gpu_low_devices); g++) {
+        unsigned bits = fg_gpu_low_devices[g].bits ? fg_gpu_low_devices[g].bits : 12;
+        device(0, fg_gpu_low_devices[g].pa,
+               bits == 16 ? 0x0c0f0000u : 0x0c0e0000u + g * PAGE, bits);
+        fg_gpu_low_devices[g].frame = WINDOW_FIRST;
+        fg_gpu_low_devices[g].pieces = WINDOW_COUNT;
+        fg_gpu_low_devices[g].piece_bits = window_bits;
+        for (unsigned k = 0; k < fg_gpu_low_devices[g].pieces; k++)
+          check(seL4_ARM_Page_Unmap(fg_gpu_low_devices[g].frame + k));
+      }
+#endif
     }
     device(0, fg_low_devices[i].pa, 0x0c000000u + i * PAGE, 12);
     fg_low_devices[i].frame = WINDOW_FIRST;
@@ -1658,6 +1714,18 @@ static void fogona_map_devices(void) {
                               seL4_AllRights, seL4_ARM_ExecuteNever));
     }
   }
+#ifdef FOGONA_GPU
+  if (procs[GPU].task.pd) {
+    for (unsigned g = 0; g < sizeof(fg_gpu_low_devices) / sizeof(*fg_gpu_low_devices); g++) {
+      struct device_page d = fg_gpu_low_devices[g];
+      for (unsigned k = 0; k < d.pieces; k++) {
+        check(seL4_ARM_Page_Map(d.frame + k, procs[GPU].task.pd,
+                                d.va + ((seL4_Word)k << d.piece_bits),
+                                seL4_AllRights, seL4_ARM_ExecuteNever));
+      }
+    }
+  }
+#endif
   /* RAM-backed virtual devices (Normal Cacheable, non-exec so atomics work on Kryo silicon). */
   seL4_ARM_VMAttributes ram_attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
   for (unsigned i = 0; i < sizeof(fg_ram_devices) / sizeof(*fg_ram_devices); i++) {
@@ -1868,11 +1936,40 @@ static void fogona_display_map(void) {
   __asm__ volatile("dsb sy" ::: "memory");
   fg_trace->magic = FG_TRACE_MAGIC;
   fg_log_mapped = 1;
+#ifdef FOGONA_GPU
+  /* Map the GPU's DRAM uncached into the GPU service after Camera
+   * (0xf0000000..0xf0ffffff), strictly ascending: 0xf1000000..0xf1ffffff here and
+   * its buffer pool 0xf2c00000..0xf3ffffff below, around the Fingerprint service's
+   * 0xf2000000..0xf2bfffff, which the GPU service never maps. The 4 KiB handoff
+   * page (0xf103f000) is shared RO into bootstrap for USB diagnostics. */
+  if (procs[GPU].task.pd) {
+    mapping = &procs[GPU].task;
+    for (unsigned off = 0; off < 0x40000u; off += PAGE) {
+      map_device_rights(0xf1000000u + off, GPU_DRAM_VA + off, 12, seL4_AllRights);
+      if (0xf1000000u + off == FG_PA_GPU_HANDOFF) {
+        seL4_CPtr copy = next_slot++;
+        check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                              seL4_CapInitThreadCNode, WINDOW_FIRST, SEL4_DEPTH, seL4_CanRead));
+        check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_GPU_HANDOFF,
+                                seL4_CanRead, seL4_ARM_ExecuteNever));
+        fg_gpu_mapped = 1;
+      }
+    }
+    for (unsigned off = 0x40000u; off < 0x200000u; off += 0x10000u)
+      map_device_rights(0xf1000000u + off, GPU_DRAM_VA + off, 16, seL4_AllRights);
+    for (unsigned off = 0x200000u; off < 0x1000000u; off += 0x200000u)
+      map_device_rights(0xf1000000u + off, GPU_DRAM_VA + off, 21, seL4_AllRights);
+  } else {
+    mapping = &bootstrap;
+    map_device_rights(FG_PA_GPU_HANDOFF, FG_VA_GPU_HANDOFF, 12, seL4_CanRead);
+    fg_gpu_mapped = 1;
+  }
+#endif
 #ifdef FOGONA_FP_SERVICE
   if (procs[FINGERPRINT].task.pd) {
     /* Carve and map strictly ascending PA inside [0xf0000000, 0xf4000000) after
-     * Camera (0xf0000000..0xf0ffffff), leaving 0xf1000000..0xf1ffffff clear and
-     * staying below kernel RAM at 0xf4000000:
+     * Camera (0xf0000000..0xf0ffffff), between the GPU's 0xf1000000..0xf1ffffff and
+     * its buffer pool at 0xf2c00000..0xf3ffffff, below kernel RAM at 0xf4000000:
      *   0xf2000000..0xf23fffff (4 MiB RO cacheable): signed fpctzapp.fpta staged by loader
      *   0xf2400000..0xf2bfffff (8 MiB RW uncached):  SHMBridge DMA region */
     fg_fp_count = 0;
@@ -1889,6 +1986,13 @@ static void fogona_display_map(void) {
                                 fg_fp_windows[i].rights, fg_fp_windows[i].attrs));
       }
     }
+  }
+#endif
+#ifdef FOGONA_GPU
+  if (procs[GPU].task.pd) {
+    mapping = &procs[GPU].task;
+    for (unsigned off = 0x1c00000u; off < 0x3000000u; off += 0x200000u)
+      map_device_rights(0xf1000000u + off, GPU_DRAM_VA + off, 21, seL4_AllRights);
   }
 #endif
   fg_wire_stage = 9;

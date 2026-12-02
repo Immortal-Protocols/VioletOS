@@ -54,6 +54,14 @@ pub trait Hardware {
     /// Copy rectangle `r` of the Open Runtime's surface `buf` (0 or 1;
     /// 720 x 1600, the same coordinates) to scanout.
     fn open_rows(&mut self, _buf: usize, _r: Rect) {}
+    /// Record whether Open Runtime surface `buf` was written directly in DRAM
+    /// by GPU DMA (skipping CPU cache clean before hardware A2D blit).
+    fn set_open_gpu_dma(&mut self, _buf: usize, _gpu_dma: bool) {}
+    /// Optional hardware 2D blit of rectangle `r` from Open surface `buf`
+    /// directly to scanout. Returns true if handled; false falls back to CPU.
+    fn blit_open(&mut self, _buf: usize, _r: Rect) -> bool {
+        false
+    }
     /// Rows y0..y1 of scanout were written: write them back to memory, where
     /// the display engine reads them (scanout is mapped cached).
     fn clean(&mut self, _y0: u32, _y1: u32) {}
@@ -413,6 +421,9 @@ impl Compositor {
 /// Rectangle `r` of the Open Runtime's surface `buf` into scanout and to
 /// memory, OPEN_BAND rows at a time.
 fn copy_open(hw: &mut impl Hardware, buf: usize, r: Rect) {
+    if hw.blit_open(buf, r) {
+        return;
+    }
     let mut y = r.y0;
     while y < r.y1 {
         let end = (y + OPEN_BAND).min(r.y1);

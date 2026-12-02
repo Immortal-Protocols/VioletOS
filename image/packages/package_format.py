@@ -42,8 +42,8 @@ TRAILER = 80
 # fill 0x80000 bytes, the Open Runtime (24) 0xA0000 (supervisor.c
 # OPEN_WINDOW); Runtime (3) 0x38000; the rest 0x3E000.
 # supervisor.c TOTAL - 1: the most records a catalog may hold (parse).
-MAX_RECORDS = 30
-OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30)
+MAX_RECORDS = 31
+OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
 
 
 def package_window(identity):
@@ -127,9 +127,10 @@ def inspect(blob, keys=None, target=None, arch=None):
             and not (identity == 7 and arch == "aarch64" and abi == radio_abi(5, arch)))
         or not (1 <= identity <= 8 or 10 <= identity <= 14 or identity in (21, 22, 24, 25, 26, 27)
                 # The network bridge (services/net), the Bluetooth service
-                # (services/bluetooth), the file bridge (services/files) and the
-                # fingerprint service (services/fingerprint) are AArch64's alone.
-                or (identity in (23, 28, 29, 30) and arch == "aarch64"))
+                # (services/bluetooth), the file bridge (services/files), the
+                # fingerprint service (services/fingerprint) and the optional GPU
+                # service (services/gpu) are AArch64's alone.
+                or (identity in (23, 28, 29, 30, 31) and arch == "aarch64"))
     ):
         raise ValueError("unsupported package or ABI")
     window = package_window(identity)

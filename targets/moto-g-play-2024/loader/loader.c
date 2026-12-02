@@ -304,6 +304,9 @@ static void el1_main(u64 unused) {
 #ifdef FOGONA_FP_SERVICE
     inv_range(FP_TA_PA, FP_SHM_PA + 0x00800000ul);
 #endif
+#ifdef FOGONA_GPU
+    inv_range(0xf103f000ul, 0xf1040000ul);
+#endif
     inv_range((u64)lo_l0, (u64)hi_l2 + 4096);
     inv_range((u64)&fg_smp_boot, (u64)&fg_smp_boot + sizeof(fg_smp_boot));
     __asm__ volatile("dsb sy" ::: "memory");
@@ -804,6 +807,10 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     fast_zero(0xc6940000ul, 0x40000ul);
     extern u32 fogona_fastrpc_map(void);
     logx("fastrpc: SMMU SID 0x1c3..7 map ", fogona_fastrpc_map());
+#endif
+#ifdef FOGONA_GPU
+    extern void fogona_gpu_init(void (*)(const char *, u64));
+    fogona_gpu_init(logx);
 #endif
     u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);
     extern const u8 fogona_image_stamp[];

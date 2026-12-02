@@ -154,7 +154,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=()):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None):
     from package_format import package_abi, radio_abi
     # The architecture comes from VIOLET_ARCH (violet_arch.py): aarch32 unless set.
     # It decides the Rust target, the link, and the architecture recorded in
@@ -200,6 +200,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         "files": repo / "services/files/process.rs",
         "fingerprint": repo / "services/fingerprint/process.rs",
     }
+    if gpu_backend is not None:
+        scripts["gpu"] = repo / "services/gpu/process.rs"
     board = repo / "targets" / ("moto-g-pure" if target == "moto" else "qemu")
     if target == "moto":
         scripts["radio"] = board / "radio.rs"
@@ -231,6 +233,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         manifest.append({"id": 21, "name": "usb-diagnostics", "required": True})
     if fingerprint_backend is not None and arch == "aarch64":
         manifest.append({"id": 30, "name": "fingerprint", "required": False, "version": 1})
+    if gpu_backend is not None and arch == "aarch64":
+        manifest.append({"id": 31, "name": "gpu", "required": False})
     # The network bridge (services/net) and the file bridge (services/files)
     # are AArch64's: the 32-bit Open Runtime keeps its sockets
     # (runtime/open/net.rs) and /data (data.rs) itself, as its catalog window
@@ -299,6 +303,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 modules["sensor_tables"] = dest / "sensor_tables.rs"
         if name == "fingerprint":
             modules["fingerprint_backend"] = fingerprint_backend
+        if name == "gpu":
+            modules["gpu_backend"] = gpu_backend
         if name in scripts:
             modules["process"] = scripts[name]
         if name == "launcher" or "entry" in item:
@@ -400,6 +406,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage") else []),
                 *(["--cfg", "fogona_fp_rpmb"] if target=="fogona" and name == "storage" and fingerprint_backend else []),
+                *(["--cfg", "fogona_gpu"] if gpu_backend is not None and name == "display" else []),
                 # QEMU's Mac install window (runtime/open/mod.rs usb_installs):
                 # 0x09500000 is a socket page on the Moto G Play 2024.
                 *(["--cfg", "qemu_board"] if target=="qemu" and name == "open" else []),

@@ -130,6 +130,28 @@ static mut FLIP: Flip = Flip::new();
 /// The runtime drew rows itself (the app list, a black screen) since they
 /// were last shown.
 static mut DRAWN: bool = false;
+/// Whether each compositor surface was last written by GPU DMA (`target_gpu`)
+/// rather than the CPU (`target`), so CPU<->GPU transitions clean/invalidate once.
+static mut GPU_OWNED: [bool; 2] = [false, false];
+
+#[cfg(target_arch = "aarch64")]
+fn clean_invalidate_surface(buf: usize) {
+    let base = surface(buf & 1);
+    let end = base + 720 * 1600 * 4;
+    unsafe {
+        let ctr: u64;
+        core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
+        let line = 4usize << ((ctr >> 16) & 0xf);
+        let mut a = base & !(line - 1);
+        while a < end {
+            core::arch::asm!("dc civac, {0}", in(reg) a);
+            a += line;
+        }
+        core::arch::asm!("dsb sy");
+    }
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn clean_invalidate_surface(_buf: usize) {}
 /// The back surface was not ready since then (ns): a frame waits no longer
 /// than FLIP_WAIT_NS for it.
 static mut WAITING_SINCE: u64 = 0;
@@ -184,14 +206,53 @@ pub fn target(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<usize> {
         f.force();
     }
     unsafe { *core::ptr::addr_of_mut!(WAITING_SINCE) = 0 };
-    f.begin(Area::new(x0, y0, x1, y1), |from, to, a| {
+    let idx = f.begin(Area::new(x0, y0, x1, y1), |from, to, a| {
         let n = (a.x1 - a.x0) as usize * 4;
         for y in a.y0..a.y1 {
             let at = (y as usize * 720 + a.x0 as usize) * 4;
             sys::copy_words((surface(to) + at) as *mut u8, (surface(from) + at) as *const u8, n);
         }
-    })
-    .map(surface)
+    })?;
+    let owned = unsafe { &mut *core::ptr::addr_of_mut!(GPU_OWNED) };
+    if owned[idx & 1] {
+        clean_invalidate_surface(idx);
+        owned[idx & 1] = false;
+    }
+    Some(surface(idx))
+}
+
+/// Acquire the back surface index (0 or 1) for a zero-copy GPU DMA blit into
+/// rows `y0..y1`, cleaning+invalidating once when transitioning from CPU draws.
+pub fn target_gpu(y0: u32, y1: u32) -> Option<usize> {
+    let f = flip();
+    if !f.ready {
+        ask();
+    }
+    if !f.ready {
+        let now = sys::now_ns();
+        let since = unsafe { &mut *core::ptr::addr_of_mut!(WAITING_SINCE) };
+        if *since == 0 {
+            *since = now;
+        }
+        if now - *since < FLIP_WAIT_NS {
+            return None;
+        }
+        f.force();
+    }
+    unsafe { *core::ptr::addr_of_mut!(WAITING_SINCE) = 0 };
+    let idx = f.begin(Area::new(0, y0, 720, y1), |from, to, a| {
+        let n = (a.x1 - a.x0) as usize * 4;
+        for y in a.y0..a.y1 {
+            let at = (y as usize * 720 + a.x0 as usize) * 4;
+            sys::copy_words((surface(to) + at) as *mut u8, (surface(from) + at) as *const u8, n);
+        }
+    })?;
+    let owned = unsafe { &mut *core::ptr::addr_of_mut!(GPU_OWNED) };
+    if !owned[idx & 1] {
+        clean_invalidate_surface(idx);
+        owned[idx & 1] = true;
+    }
+    Some(idx)
 }
 
 /// x0..x1 of rows y0..y1 of the back surface were written (after `target`).
@@ -239,10 +300,21 @@ pub fn ask() {
 /// covers the screen, the runtime is not in front, or nothing was drawn).
 /// Display keeps it either way: it is the latest frame.
 pub fn show() -> Option<u32> {
+    show_with_flags(false)
+}
+
+/// Hand a GPU-DMA-written back surface to Display (`m.data[1] = 1` tells
+/// Display the rows are already in DRAM so it can skip CPU cache clean).
+pub fn show_gpu() -> Option<u32> {
+    show_with_flags(true)
+}
+
+fn show_with_flags(gpu_dma: bool) -> Option<u32> {
     let (buf, a) = flip().commit()?;
     let mut m = Message::new(EXECUTE, SCREEN_SHOW, a.x0 | a.y0 << 16);
     m.arg = a.x1 | a.y1 << 16;
     m.data[0] = buf as u8;
+    m.data[1] = gpu_dma as u8;
     let r = m.call(sys::SLOT_DISPLAY);
     super::trusted_ui::note_word(r.value);
     answered(&r);

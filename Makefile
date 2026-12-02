@@ -193,6 +193,8 @@ test-unit:
 	build/tests/power2/ssc_wire_test
 	cc -std=gnu11 -O1 -Wall -Wextra -Werror targets/moto-g-play-2024/fastrpc_vfs.c targets/moto-g-play-2024/test_fastrpc_vfs.c -o build/tests/power2/fastrpc_vfs_test
 	build/tests/power2/fastrpc_vfs_test
+	cc -std=gnu11 -O1 -Wall -Wextra -Werror targets/moto-g-play-2024/test_gpu_pm4.c -o build/tests/power2/gpu_pm4_test
+	build/tests/power2/gpu_pm4_test
 	python3 tools/test_cpu_dvfs_tables.py
 	@mkdir -p build/tests/memprot
 	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/memprot_host.rs -o build/tests/memprot/host
