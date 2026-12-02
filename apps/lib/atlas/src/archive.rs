@@ -77,7 +77,16 @@ impl Atlas {
             blocks,
         })
     }
+    /// Every shape and place within `radius` metres of a point, nearest places first.
     pub fn around(&self, center: Point, radius: f64) -> io::Result<Scene> {
+        self.read(center, radius, true, true)
+    }
+    /// The places alone: what Maps gathers and the Compass points to. They are asked for
+    /// about a fixed point, so the set does not change while the map is moved.
+    pub fn places(&self, center: Point, radius: f64) -> io::Result<Vec<Place>> {
+        Ok(self.read(center, radius, false, true)?.places)
+    }
+    fn read(&self, center: Point, radius: f64, shapes: bool, places: bool) -> io::Result<Scene> {
         let low = moved(center, -radius, -radius);
         let high = moved(center, radius, radius);
         let intervals = if low.lon <= high.lon {
@@ -121,14 +130,15 @@ impl Atlas {
                 }
                 let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
                 match kind {
-                    0 if scene.shapes.len() < 8192 => unpack(geo, |vertices| {
+                    0 if shapes && scene.shapes.len() < 8192 => unpack(geo, |vertices| {
                         scene.shapes.push(Shape {
                             layer: text(layer),
                             class: text(class),
+                            name: text(name),
                             vertices,
                         })
                     }),
-                    1 if scene.places.len() < 4096 => scene.places.push(Place {
+                    1 if places && scene.places.len() < 4096 => scene.places.push(Place {
                         kind: text(class),
                         name: text(name),
                         point: Point {

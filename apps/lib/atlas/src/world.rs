@@ -1,6 +1,7 @@
 pub use crate::archive::Atlas;
 #[cfg(test)]
 use std::path::Path;
+use violet::faceplate as fp;
 use violet::location::Point;
 
 pub const METRES_PER_DEGREE: f64 = std::f64::consts::PI * 6_371_000.0 / 180.0;
@@ -42,78 +43,138 @@ pub fn far(m: f64) -> String {
 pub struct Shape {
     pub layer: String,
     pub class: String,
+    /// A street's name; empty where the map set gives none.
+    pub name: String,
     pub vertices: Vec<Point>,
 }
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Place {
     pub kind: String,
     pub name: String,
     pub point: Point,
 }
+
+/// The layers of the map, as Lastbook has them: (its key in the design's data, its name,
+/// the figure of a kind that has none of its own).
+pub const LAYERS: [(&str, &str); 5] = [
+    ("help", "Help"),
+    ("water", "Water"),
+    ("supply", "Supplies"),
+    ("food", "Food"),
+    ("place", "Places"),
+];
+/// The layer of places that are shown for what they are, not for what they give.
+pub const PLACE: usize = 4;
+
+/// The design's word for a kind of point (os/world.js); Lastbook's own tags are read as these.
+fn word(kind: &str) -> &str {
+    match kind {
+        "drinking_water" | "water_tap" => "tap",
+        "water_well" => "pump",
+        "water_tower" => "water tower",
+        "doctors" => "doctor",
+        "fire_station" => "fire station",
+        "supermarket" | "convenience" => "food shop",
+        "camp_site" => "campsite",
+        "town_hall" => "town hall",
+        "community_centre" => "community building",
+        other => other,
+    }
+}
+
 impl Place {
+    /// What kind of point this is, in the design's words ("food shop", "tap").
+    pub fn kind_name(&self) -> String {
+        word(&self.kind).replace('_', " ")
+    }
+    /// `name || NAME[kind] || Kind` of os/world.js.
     pub fn label(&self) -> String {
-        if self.name.trim().is_empty() {
-            self.kind.replace('_', " ")
-        } else {
-            self.name.clone()
+        if !self.name.trim().is_empty() {
+            return self.name.clone();
+        }
+        match word(&self.kind) {
+            "tap" => "Drinking water".into(),
+            "pump" => "Well".into(),
+            other => {
+                let other = other.replace('_', " ");
+                let mut letters = other.chars();
+                match letters.next() {
+                    Some(first) => first.to_uppercase().chain(letters).collect(),
+                    None => other,
+                }
+            }
         }
     }
+    /// 0 help · 1 water · 2 supplies · 3 food · 4 places.
     pub fn layer(&self) -> usize {
-        match self.kind.as_str() {
-            "hospital" | "clinic" | "pharmacy" | "doctors" | "doctor" | "dentist"
-            | "fire_station" | "fire station" | "police" | "shelter" => 0,
-            "drinking_water" | "spring" | "water_well" | "water_tap" | "tap" | "pump"
-            | "reservoir" => 1,
-            "supermarket" | "convenience" | "hardware" | "fuel" | "camp_site" | "food shop" => 2,
+        match word(&self.kind) {
+            "hospital" | "clinic" | "pharmacy" | "doctor" | "dentist" | "fire station"
+            | "police" | "shelter" | "community building" => 0,
+            "tap" | "spring" | "pump" | "water tower" | "reservoir" => 1,
+            "food shop" | "hardware" | "fuel" | "campsite" => 2,
             "orchard" | "vineyard" | "berries" => 3,
-            _ => 4,
+            _ => PLACE,
         }
     }
+    /// The caution printed with a kind (CAUTION in os/world.js, after Lastbook).
     pub fn note(&self) -> Option<&'static str> {
-        match self.kind.as_str() {
+        match word(&self.kind) {
+            "pump" => Some("Untested water. Filter, then boil or disinfect before drinking."),
             "spring" => Some("Mapped spring. Treat the water before drinking."),
-            "tap" | "drinking_water" | "water_tap" => {
-                Some("Drinking-water tap. Check that it still runs.")
-            }
-            "pump" | "water_well" => Some("Untested water. Treat it before drinking."),
-            "orchard" => Some("From the land-use map. Check access locally."),
+            "tap" => Some("Drinking-water tap. Check that it still runs."),
+            "orchard" => Some("From the land-use map: usually right for large orchards."),
             "shelter" => Some("A structure for shelter. It may be locked or in use."),
-            "pharmacy" | "food shop" | "supermarket" | "convenience" => {
-                Some("Opening hours are not known offline.")
-            }
+            "pharmacy" | "food shop" => Some("Opening hours are not known offline."),
             _ => None,
         }
     }
+    /// The figure of dots that says what the point is: by its kind, else by its layer
+    /// (handoff/data/figures.json, through the shared table).
     pub fn figure(&self) -> &'static str {
-        match self.kind.as_str() {
-            "pharmacy" | "clinic" | "hospital" => "aid",
-            "fire station" | "fire_station" => "flame",
-            "police" => "lock",
-            "shelter" => "roof",
-            "food shop" | "supermarket" | "convenience" => "bag",
-            "fuel" => "fuel",
-            "campsite" | "camp_site" => "tent",
-            "castle" => "castle",
-            "viewpoint" => "eye",
-            "hill" => "arrow-up",
-            "water tower" | "water_tower" => "drop",
-            _ => LAYERS[self.layer()].1,
-        }
+        fp::art::figure(word(&self.kind))
+            .or_else(|| fp::art::layer_figure(LAYERS[self.layer()].0))
+            .unwrap_or("pin")
     }
+    /// The small icon of its layer (the Compass marks points by layer).
+    pub fn layer_icon(&self) -> &'static str {
+        fp::art::layer_figure(LAYERS[self.layer()].0).unwrap_or("pin")
+    }
+    /// A name on the map, not a point: a town, a part of one, a square.
     pub fn settlement(&self) -> bool {
         matches!(
             self.kind.as_str(),
-            "city" | "town" | "village" | "hamlet" | "suburb" | "settlement"
+            "city" | "town" | "village" | "hamlet" | "suburb" | "settlement" | "locality"
+                | "square" | "neighbourhood" | "quarter"
         )
     }
+    /// Towns, their parts and villages are named at every height; lesser names only close up.
+    pub fn large(&self) -> bool {
+        matches!(self.kind.as_str(), "city" | "town" | "suburb" | "village")
+    }
+    /// A landmark that stays on the map whatever layer is shown.
+    pub fn landmark(&self) -> bool {
+        matches!(word(&self.kind), "castle" | "station" | "town hall")
+    }
+    /// What the point is called by, so every list of points can be put in one order that
+    /// has nothing to do with the view: its name (or kind) and where it is.
+    pub fn id(&self) -> String {
+        let name = if self.name.trim().is_empty() { self.kind_name() } else { self.name.to_lowercase() };
+        let mut slug = String::with_capacity(name.len() + 24);
+        let mut gap = false;
+        for c in name.chars() {
+            if c.is_ascii_alphanumeric() {
+                if gap && !slug.is_empty() {
+                    slug.push('-');
+                }
+                slug.push(c);
+                gap = false;
+            } else {
+                gap = true;
+            }
+        }
+        format!("{slug}-{:.0}-{:.0}", self.point.lat * 1e6, self.point.lon * 1e6)
+    }
 }
-pub const LAYERS: [(&str, &str); 5] = [
-    ("Help", "plus"),
-    ("Water", "drop"),
-    ("Supplies", "box"),
-    ("Food", "tree"),
-    ("Places", "home"),
-];
 
 #[derive(Default)]
 pub struct Scene {
@@ -177,6 +238,48 @@ mod tests {
             assert!(!s.shapes.is_empty());
             assert!(s.places.iter().any(|p| !p.name.is_empty()));
         }
+    }
+    fn place(kind: &str, name: &str) -> Place {
+        Place { kind: kind.into(), name: name.into(), point: Point { lat: 50.18, lon: 8.51 } }
+    }
+    #[test]
+    fn a_kind_has_its_figure_its_layer_and_its_caution() {
+        // handoff/data/figures.json and os/world.js
+        for (kind, figure, layer) in [
+            ("pharmacy", "pill", 0), ("doctor", "plus", 0), ("dentist", "tooth", 0), ("fire station", "flame", 0), ("police", "shield", 0),
+            ("shelter", "roof", 0), ("community building", "people", 0), ("tap", "tap", 1), ("spring", "drop", 1), ("pump", "pump", 1),
+            ("food shop", "bag", 2), ("hardware", "box", 2), ("fuel", "fuel", 2), ("campsite", "tent", 2), ("orchard", "tree", 3),
+            ("castle", "castle", 4), ("viewpoint", "eye", 4), ("town hall", "flag", 4), ("school", "book", 4), ("church", "chapel", 4),
+            ("station", "train", 4), ("hill", "peak", 4),
+        ] {
+            let p = place(kind, "");
+            assert_eq!((p.figure(), p.layer()), (figure, layer), "{kind}");
+        }
+        // a kind that is not listed takes the figure of its layer
+        assert_eq!(place("vineyard", "").figure(), "tree");
+        assert_eq!(place("monument", "").figure(), "home");
+        assert_eq!(place("church", "").layer_icon(), "home");
+        // Lastbook's own tags are read as the design's kinds
+        assert_eq!((place("drinking_water", "").figure(), place("drinking_water", "").kind_name()), ("tap", "tap".to_string()));
+        assert_eq!((place("fire_station", "").figure(), place("supermarket", "").kind_name()), ("flame", "food shop".to_string()));
+        assert_eq!(place("spring", "").note(), Some("Mapped spring. Treat the water before drinking."));
+        assert_eq!(place("castle", "").note(), None);
+    }
+    #[test]
+    fn a_place_is_called_by_its_name_or_by_what_it_is() {
+        assert_eq!(place("pharmacy", "Hof-Apotheke").label(), "Hof-Apotheke");
+        assert_eq!(place("spring", "").label(), "Spring");
+        assert_eq!(place("tap", "").label(), "Drinking water");
+        assert_eq!(place("pump", " ").label(), "Well");
+        assert_eq!(place("food shop", "").label(), "Food shop");
+        // names on the map are not points: they are not gathered and not listed
+        assert!(place("town", "Kronberg im Taunus").settlement() && place("square", "Dorfplatz").settlement());
+        assert!(place("town", "").large() && !place("locality", "").large());
+        assert!(!place("castle", "Burg").settlement() && place("castle", "Burg").landmark());
+        // the identifier says nothing about the view, and two places never share one
+        assert_eq!(place("pharmacy", "Hof-Apotheke").id(), "hof-apotheke-50180000-8510000");
+        assert_eq!(place("spring", "").id(), "spring-50180000-8510000");
+        assert_eq!((far(704.9), far(1240.0), far(3.0)), ("700 m".to_string(), "1.2 km".to_string(), "10 m".to_string()));
     }
     #[test]
     fn malformed_geometry_and_antimeridian() {
