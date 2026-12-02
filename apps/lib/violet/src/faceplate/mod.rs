@@ -763,6 +763,7 @@ pub fn picture_name(name: &str) -> String {
 /// still picture; above, the film's frame `frame`. In the pixel theme it is cut in pixels.
 #[allow(clippy::too_many_arguments)]
 pub fn picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, hold: (Hold, Hold), color: Color, live: Option<&Live>) {
+    let own = look().own_icon(name).copied();
     let name = picture_name(name);
     let settings = &look().settings;
     let pixel = settings.is("iconTheme", "pixel") && name != "build";
@@ -779,6 +780,17 @@ pub fn picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, si
         let l = layout(how.shape, side, cols, rows.len());
         matrix(canvas, rows, cols, rx - (side - l.width) / 2.0, ry - (side - l.height) / 2.0, side, color, Dots { hold: (Hold::Grid, Hold::Grid), ..how });
     };
+    // a picture the owner has drawn (the Icons application) is shown everywhere: at nine dots
+    // it is the same picture read at every 16/9th place, above that its film
+    if let Some(own) = own {
+        if side <= size::ICON_LG {
+            let rows = own_small(&own);
+            at(&rows, &rows, 9);
+        } else {
+            at(&widen(&own_frame(&own, frame)), &widen(&own), 16);
+        }
+        return;
+    }
     if side <= size::ICON_LG {
         if let Some((_, frames)) = art::small_film(&name).filter(|_| frame > 0) {
             let (now, rest) = (widen(&frames[frame % frames.len()]), widen(&frames[0]));
@@ -812,6 +824,48 @@ pub fn picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, si
     }
 }
 
+/// The steps of the film the system makes for a picture of the owner's, and its pace.
+pub const OWN_STEPS: usize = 9;
+pub const OWN_FPS: f64 = 16.0;
+
+/// A frame of that film: the dots gather from the middle outward in nine steps, and it rests
+/// complete (frame 0). (`registerDotIcon` in the reference's src/components/dots.js.)
+pub fn own_frame(rows: &[u16; 16], frame: usize) -> [u16; 16] {
+    let frame = frame % (OWN_STEPS + 1);
+    if frame == 0 {
+        return *rows;
+    }
+    let mut lit: Vec<(usize, usize, f32)> = Vec::new();
+    for (y, row) in rows.iter().enumerate() {
+        for x in 0..16 {
+            if row >> x & 1 == 1 {
+                lit.push((x, y, (x as f32 - 7.5).hypot(y as f32 - 7.5)));
+            }
+        }
+    }
+    lit.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let count = (lit.len() * frame).div_ceil(OWN_STEPS);
+    let mut out = [0u16; 16];
+    for (x, y, _) in lit.into_iter().take(count) {
+        out[y] |= 1 << x;
+    }
+    out
+}
+
+/// The same picture at nine dots: read at every 16/9th place.
+pub fn own_small(rows: &[u16; 16]) -> [u32; 9] {
+    let at = |i: usize| ((((i as f32 + 0.5) * 16.0) / 9.0 - 0.5 + 0.5).floor() as usize).min(15);
+    let mut out = [0u32; 9];
+    for (j, row) in out.iter_mut().enumerate() {
+        for i in 0..9 {
+            if rows[at(j)] >> at(i) & 1 == 1 {
+                *row |= 1 << i;
+            }
+        }
+    }
+    out
+}
+
 /// An application's picture with its grid at (x, y), not moved: for boxes that centre it.
 pub fn application_picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, color: Color) {
     picture(canvas, name, frame, x, y, side, (Hold::Grid, Hold::Grid), color, None)
@@ -821,18 +875,23 @@ pub fn application_picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32
 /// rest pose and, on Home, waits `rest_ms` before playing again (3 s; 0 = once only).
 /// While its application is doing something it loops frames 1 … n − 1 at a constant rate.
 pub fn film_frame_with(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64) -> usize {
+    let own = look().own_icon(name).is_some();
     let name = picture_name(name);
-    let Some((fps, frames)) = art::film(&name) else {
-        return 0;
+    let (fps, count) = if own {
+        (OWN_FPS, OWN_STEPS + 1)
+    } else {
+        let Some((fps, frames)) = art::film(&name) else {
+            return 0;
+        };
+        (fps, frames.len())
     };
-    let count = frames.len();
     // with reduced motion a picture stays on its rest pose
     if count < 2 || elapsed_ms < 0.0 || look().settings.is("reduce", "on") {
         return 0;
     }
     let interval = 1000.0 / fps;
     // Two films never stop: the browser's globe and the picture of Notes (TURNING in os/shell.js).
-    if running || name.starts_with("notes") || name == "browser" {
+    if running || (!own && (name.starts_with("notes") || name == "browser")) {
         return 1 + (elapsed_ms / interval) as usize % (count - 1);
     }
     let duration = |i: usize| interval * (1.0 + 2.2 * (i as f64 / count as f64).powi(3));
@@ -855,6 +914,38 @@ pub fn film_frame(name: &str, elapsed_ms: f64, running: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_of_the_owners_gathers_from_the_middle_and_reads_small_at_nine_dots() {
+        // a frame round the board and a block in its middle
+        let mut rows = [0u16; 16];
+        rows[0] = 0xffff;
+        rows[15] = 0xffff;
+        for row in rows.iter_mut() {
+            *row |= 0x8001;
+        }
+        rows[7] |= 0x0180;
+        rows[8] |= 0x0180;
+        let all: u32 = rows.iter().map(|r| r.count_ones()).sum();
+        // it rests complete; the first step holds the dots nearest the middle
+        assert_eq!(own_frame(&rows, 0), rows);
+        let first = own_frame(&rows, 1);
+        assert_eq!(first.iter().map(|r| r.count_ones()).sum::<u32>(), all.div_ceil(9));
+        assert_eq!((first[7] & 0x0180, first[8] & 0x0180), (0x0180, 0x0180));
+        assert_eq!(own_frame(&rows, 9), rows);
+        let mut seen = 0;
+        for step in 1..=9 {
+            let now = own_frame(&rows, step).iter().map(|r| r.count_ones()).sum::<u32>();
+            assert!(now >= seen);
+            seen = now;
+        }
+        // at nine dots: places 0, 2, 4, 6, 8, 9, 11, 13, 15 of the sixteen
+        let small = own_small(&rows);
+        assert_eq!(small[0], 0x1ff);
+        assert_eq!(small[8], 0x1ff);
+        assert_eq!(small[4] & 0x10, 0x10, "the middle block is read at place 8");
+        assert_eq!(small[1], 0x101);
+    }
 
     #[test]
     fn square_dots_follow_the_examples_of_the_handoff() {

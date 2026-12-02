@@ -67,6 +67,9 @@ pub struct Settings {
     pub ground: Option<usize>,
     pub boxes: Option<usize>,
     pub own: Vec<Preset>,
+    /// Pictures the owner has drawn (the Icons application): an application's id and its
+    /// sixteen rows, bit 0 the leftmost place.
+    pub own_icons: Vec<(String, [u16; 16])>,
     values: Vec<(&'static str, usize)>,
 }
 
@@ -78,6 +81,7 @@ impl Default for Settings {
             ground: None,
             boxes: None,
             own: Vec::new(),
+            own_icons: Vec::new(),
             values: OPTIONS.iter().map(|(key, _)| (*key, 0)).collect(),
         };
         for (key, value) in LOOK_BASE {
@@ -318,6 +322,11 @@ impl Look {
         }
     }
 
+    /// The picture the owner has drawn for an application, if there is one.
+    pub fn own_icon(&self, id: &str) -> Option<&[u16; 16]> {
+        self.settings.own_icons.iter().find(|(name, _)| name == id).map(|(_, rows)| rows)
+    }
+
     /// The word of a large key: `heading` when keys are compact, else `title`.
     pub fn key_text(&self) -> Style {
         if self.settings.is("density", "compact") { self.text.heading } else { self.text.title }
@@ -382,7 +391,54 @@ pub fn read() -> Settings {
             });
         }
     }
+    for slot in 1..=OWN_ICONS {
+        let id = stored(&format!("icon{slot}"));
+        if id.is_empty() || id == "-" {
+            continue;
+        }
+        if let Some(rows) = icon_rows(&stored(&format!("iconpic{slot}"))) {
+            settings.own_icons.push((id, rows));
+        }
+    }
     settings
+}
+
+/// How many applications can carry a picture of the owner's (the reference keeps them as
+/// `ownIcons`; here each is two shared settings, an id and sixty-four hex digits).
+pub const OWN_ICONS: usize = 12;
+
+fn icon_rows(text: &str) -> Option<[u16; 16]> {
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    let mut rows = [0u16; 16];
+    for (i, row) in rows.iter_mut().enumerate() {
+        *row = u16::from_str_radix(&text[i * 4..i * 4 + 4], 16).ok()?;
+    }
+    Some(rows)
+}
+
+fn icon_text(rows: &[u16; 16]) -> String {
+    rows.iter().map(|r| format!("{r:04x}")).collect()
+}
+
+/// Give an application the owner's picture, or (`None`) the system's again. It holds at once
+/// and everywhere: Home, search, the Store, the face while it opens and closes. False when
+/// every place for a picture is taken.
+pub fn set_own_icon(id: &str, rows: Option<[u16; 16]>) -> bool {
+    let slots: Vec<String> = (1..=OWN_ICONS).map(|slot| stored(&format!("icon{slot}"))).collect();
+    let mine = slots.iter().position(|s| s == id);
+    match (rows, mine) {
+        (None, Some(i)) => store(&format!("icon{}", i + 1), "-"),
+        (None, None) => return true,
+        (Some(rows), at) => {
+            let Some(i) = at.or_else(|| slots.iter().position(|s| s.is_empty() || s == "-")) else { return false };
+            store(&format!("iconpic{}", i + 1), &icon_text(&rows));
+            store(&format!("icon{}", i + 1), id);
+        }
+    }
+    commit(read());
+    true
 }
 
 /// How many colour presets of their own an owner can keep.
@@ -473,6 +529,13 @@ pub fn wear(settings: Settings) -> &'static Look {
     install(current().map_or(0, |(rev, _)| *rev), Look::of(settings))
 }
 
+/// For tests and tools: the settings in use with one application's picture drawn by the owner.
+pub fn with_own_icon(mut settings: Settings, id: &str, rows: [u16; 16]) -> Settings {
+    settings.own_icons.retain(|(name, _)| name != id);
+    settings.own_icons.push((id.into(), rows));
+    settings
+}
+
 /// Settings from pairs of key and value, for tests and tools.
 pub fn settings_from(pairs: &[(&str, &str)]) -> Settings {
     let mut settings = Settings::default();
@@ -544,6 +607,21 @@ mod tests {
         // Mono and Pixel need faces the handset does not carry
         let names: Vec<_> = Settings::looks().collect();
         assert!(names.contains(&"Anthracite") && !names.contains(&"Mono") && !names.contains(&"Pixel"));
+    }
+
+    #[test]
+    fn a_picture_of_the_owners_is_kept_as_sixty_four_hex_digits() {
+        let mut rows = [0u16; 16];
+        rows[0] = 0x8001;
+        rows[7] = 0x0180;
+        rows[15] = 0xffff;
+        let text = icon_text(&rows);
+        assert_eq!((text.len(), &text[..4], &text[60..]), (64, "8001", "ffff"));
+        assert_eq!(icon_rows(&text), Some(rows));
+        assert_eq!(icon_rows("-"), None);
+        assert_eq!(icon_rows(&"g".repeat(64)), None);
+        let look = Look::of(with_own_icon(Settings::default(), "notes", rows));
+        assert_eq!((look.own_icon("notes"), look.own_icon("maps")), (Some(&rows), None));
     }
 
     #[test]

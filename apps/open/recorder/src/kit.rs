@@ -385,33 +385,9 @@ pub fn menu(cv: &mut Canvas, f: &Typography, items: &[Item], frame: (f32, f32, f
 }
 
 /// What the system has to say (os/isle.js): one line and, when something can be taken back,
-/// one key. In the reference it grows out of the island; the island is Display's, so here the
-/// same plate stands 4 under the band. Returns the frame of its key, if it has one.
+/// one key, in the tone of a pressed box (round 18; `parts::notice`). Returns its key's frame.
 pub fn notice(cv: &mut Canvas, f: &Typography, heading: &str, message: &str, action: Option<&str>, pressed: bool) -> Option<(f32, f32, f32, f32)> {
-    let roles = &fp::look().opposite;
-    let style = fp::t().label;
-    let (h, pad) = (size::CONTROL_MD - space::S8, space::S16);
-    let key_w = action.map_or(0.0, |word| f.width(style, word) + 2.0 * space::S12);
-    let trail = if action.is_some() { space::S16 + key_w + space::S4 } else { pad };
-    let room = parts::FULL - pad - trail;
-    let heading = f.fit(style, heading, room);
-    let said = f.width(style, &heading);
-    let message = if message.is_empty() { String::new() } else { f.fit(style, message, (room - said - f.width(style, " ")).max(0.0)) };
-    let text_w = said + if message.is_empty() || message == "…" { 0.0 } else { f.width(style, " ") + f.width(style, &message) };
-    let w = (pad + text_w + trail).ceil().min(parts::FULL);
-    let (x, y) = ((W - w) / 2.0, parts::TOP + space::S4);
-    cv.round_rect(fp::bounds(x, y, w, h), space::S12 * fp::SCALE, roles.key_well);
-    let top = y + (h - style.line) / 2.0;
-    f.label(cv, style, &heading, x + pad, top, roles.ink_1);
-    if text_w > said {
-        f.label(cv, style, &message, x + pad + said + f.width(style, " "), top, roles.ink_2);
-    }
-    action.map(|word| {
-        let frame = (x + w - space::S4 - key_w, y + (h - size::CONTROL_SM) / 2.0, key_w, size::CONTROL_SM);
-        cv.round_rect(fp::bounds(frame.0, frame.1, frame.2, frame.3), (space::S12 - space::S4) * fp::SCALE, if pressed { roles.level } else { roles.level_soft });
-        f.label_mid(cv, style, word, frame.0, frame.0 + key_w, frame.1 + (size::CONTROL_SM - style.line) / 2.0, roles.ink_1);
-        frame
-    })
+    parts::notice(cv, f, heading, message, action, pressed, parts::NOTICE_TOP)
 }
 
 /// Cut the corners of a rectangle (device pixels) round with the corner of a key, by painting

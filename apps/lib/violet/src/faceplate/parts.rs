@@ -357,6 +357,63 @@ pub fn search_clear_hit(x: f32, field_x: f32, w: f32) -> bool {
     x >= field_x + w - size::TARGET
 }
 
+// ---------------------------------------------------------------- the notice (os/isle.js)
+
+/// The tone of what comes out of the top edge (a notice, the agent's island): a box of the
+/// screen it stands on, one small step off (round 18). On a light screen the tone a box has
+/// while pressed; on a dark one darker than a box, 42 % of the box's tone and 58 % of the
+/// ground's.
+pub fn raised() -> Color {
+    if look().dark { crate::mix(g().chassis, b().key, 0.42) } else { b().key_pressed }
+}
+
+/// Where a notice stands at rest. The reference sets it 12 under the top edge (round 18);
+/// on the handset the top 36 are the band, which Display draws over every application, so
+/// here it stands 12 under the band.
+pub const NOTICE_TOP: f32 = TOP + space::S12;
+pub const NOTICE_HIGH: f32 = space::S40;
+
+/// The frames of a notice whose top is at `y`: its plate and its key, if it has one (logical
+/// pixels, (x, y, width, height)). One line and, when something can be taken back, one key.
+pub fn notice_frames(f: &Typography, heading: &str, message: &str, action: Option<&str>, y: f32) -> ((f32, f32, f32, f32), Option<(f32, f32, f32, f32)>) {
+    let style = t().label;
+    let pad = space::S16;
+    let key_w = action.map(|word| f.width(style, word) + 2.0 * space::S12);
+    let trail = key_w.map_or(pad, |w| space::S16 + w + space::S4);
+    let said = f.width(style, &f.fit(style, heading, FULL - pad - trail));
+    let text_w = if message.is_empty() { said } else { (said + f.width(style, " ") + f.width(style, message)).min(FULL - pad - trail) };
+    // (the plate is its content rounded up, and one more at each side, as the reference measures it)
+    let w = ((pad + text_w + trail).ceil() + 2.0).min(FULL);
+    let x = (W - w) / 2.0;
+    let key = key_w.map(|kw| (x + w - 1.0 - space::S4 - kw, y + (NOTICE_HIGH - size::CONTROL_SM) / 2.0, kw, size::CONTROL_SM));
+    ((x, y, w, NOTICE_HIGH), key)
+}
+
+/// Draw a notice with its top at `y` (`NOTICE_TOP` at rest; less while it comes in or goes).
+/// Returns its key's frame. Print `ink-1` and `ink-2` of the box, the key `level-soft`.
+#[allow(clippy::too_many_arguments)]
+pub fn notice(cv: &mut Canvas, f: &Typography, heading: &str, message: &str, action: Option<&str>, pressed: bool, y: f32) -> Option<(f32, f32, f32, f32)> {
+    let ((x, y, w, h), key) = notice_frames(f, heading, message, action, y);
+    let style = t().label;
+    let bx = b();
+    cv.round_rect(bounds(x, y, w, h), space::S12 * SCALE, raised());
+    let pad = space::S16;
+    let room = w - 2.0 - pad - key.map_or(pad, |(_, _, kw, _)| space::S16 + kw + space::S4);
+    let heading = f.fit(style, heading, room);
+    let top = y + (h - style.line) / 2.0;
+    let left = x + 1.0 + pad;
+    f.label(cv, style, &heading, left, top, bx.ink_1);
+    let said = f.width(style, &heading) + f.width(style, " ");
+    if !message.is_empty() && room - said > 0.0 {
+        f.label(cv, style, &f.fit(style, message, room - said), left + said, top, bx.ink_2);
+    }
+    if let (Some((kx, ky, kw, kh)), Some(word)) = (key, action) {
+        cv.round_rect(bounds(kx, ky, kw, kh), (space::S12 - space::S4) * SCALE, if pressed { bx.level } else { bx.level_soft });
+        f.label_mid(cv, style, word, kx, kx + kw, ky + (kh - style.line) / 2.0, bx.ink_1);
+    }
+    key
+}
+
 // ---------------------------------------------------------------- keys (fp-button)
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -474,6 +531,22 @@ pub fn lamp(cv: &mut Canvas, cx: f32, cy: f32, side: f32, tone: Color) {
 mod tests {
     use super::*;
     use crate::faceplate::look::{settings_from, wear};
+
+    #[test]
+    fn a_notice_measures_as_the_reference_and_takes_the_tone_of_a_pressed_box() {
+        crate::faceplate::look::wear(crate::faceplate::look::settings_from(&[]));
+        let f = Typography::load();
+        // handoff/screens/notice.json at 0.19: the plate 184 wide, the key 59.13 wide and 4 in
+        let ((x, _, w, h), key) = notice_frames(&f, "Note deleted", "", Some("Undo"), NOTICE_TOP);
+        let (kx, ky, kw, kh) = key.unwrap();
+        assert!((w - 184.0).abs() <= 1.0 && (x - 88.0).abs() <= 0.5 && h == 40.0, "{x} {w}");
+        assert!((kw - 59.13).abs() < 0.3 && (kx - 207.75).abs() < 1.0 && kh == 32.0, "{kx} {kw}");
+        assert_eq!(ky - NOTICE_TOP, 4.0);
+        assert_eq!(raised(), b().key_pressed);
+        crate::faceplate::look::wear(crate::faceplate::look::settings_from(&[("ground", "850"), ("box", "700")]));
+        assert_eq!(raised(), crate::mix(g().chassis, b().key, 0.42));
+        crate::faceplate::look::wear(crate::faceplate::look::settings_from(&[]));
+    }
 
     #[test]
     fn the_four_cuts_of_the_switch_measure_as_the_handoff_says() {

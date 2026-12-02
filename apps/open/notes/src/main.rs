@@ -618,40 +618,28 @@ impl Notes {
 
     // ------------------------------------------------------------ the notice
 
-    /// The notice: a plate, the words, and a key when something can be had back.
-    /// Returns the plate and the key, in logical pixels: (x, y, width, height) each.
+    /// The notice (`parts::notice`, round 18): a box in the tone of a pressed box, the words,
+    /// and a key when something can be had back. Returns the plate and the key, in logical
+    /// pixels: (x, y, width, height) each.
     fn notice_boxes(&self) -> Option<((f32, f32, f32, f32), Option<(f32, f32, f32, f32)>)> {
         let notice = self.notice.as_ref()?;
-        let f = &self.fonts;
-        let (words, key) = match notice.said {
+        let (words, key) = self.notice_words()?;
+        let rest = parts::NOTICE_TOP;
+        // it drops in from above the screen and leaves the same way
+        let y = rest - (1.0 - notice.drop.value) * (rest + parts::NOTICE_HIGH);
+        Some(parts::notice_frames(&self.fonts, words, "", key, y))
+    }
+
+    fn notice_words(&self) -> Option<(&'static str, Option<&'static str>)> {
+        Some(match self.notice.as_ref()?.said {
             Said::Deleted(..) => ("Note deleted", Some("Undo")),
             Said::Failed => ("Couldn’t save this change", None),
-        };
-        let high = space::S40;
-        let key_w = key.map(|word| (f.width(fp::t().caption, word) + 2.0 * space::S12).max(size::CONTROL_SM));
-        let width = space::S12 + f.width(fp::t().label, words) + space::S8 + key_w.map_or(0.0, |w| space::S8 + w) + space::S4;
-        let rest = TOP + space::S4;
-        // it drops in from above the screen and leaves the same way
-        let y = rest - (1.0 - notice.drop.value) * (rest + high);
-        let x = (W - width) / 2.0;
-        let key = key_w.map(|w| (x + width - space::S4 - w, y + (high - size::CONTROL_SM) / 2.0, w, size::CONTROL_SM));
-        Some(((x, y, width, high), key))
+        })
     }
 
     fn draw_notice(&self, cv: &mut Canvas) {
-        let Some(((x, y, w, h), key)) = self.notice_boxes() else { return };
-        let (f, g) = (&self.fonts, fp::g());
-        let words = match self.notice.as_ref().map(|n| &n.said) {
-            Some(Said::Deleted(..)) => "Note deleted",
-            _ => "Couldn’t save this change",
-        };
-        fp::plate(cv, fp::bounds(x, y, w, h), g.strong);
-        f.label(cv, fp::t().label, words, x + space::S12, y + (h - fp::t().label.line) / 2.0, g.on_strong);
-        if let Some((kx, ky, kw, kh)) = key {
-            let held = self.pressed == Some(Press::Undo);
-            fp::plate(cv, fp::bounds(kx, ky, kw, kh), if held { g.strong_pressed } else { g.strong_well });
-            f.label_mid(cv, fp::t().caption, "Undo", kx, kx + kw, ky + (kh - fp::t().caption.line) / 2.0, g.on_strong);
-        }
+        let (Some(((_, y, _, _), _)), Some((words, key))) = (self.notice_boxes(), self.notice_words()) else { return };
+        parts::notice(cv, &self.fonts, words, "", key, self.pressed == Some(Press::Undo), y);
     }
 
     fn undo_hit(&self, x: f32, y: f32) -> bool {
@@ -1295,11 +1283,11 @@ mod tests {
         notes.erase(1);
         assert_eq!(notes.book.notes.len(), 2);
         assert!(matches!(notes.notice.as_ref().map(|n| &n.said), Some(Said::Deleted(1, _))));
-        // once it has dropped in it stands 4 under the band, in the middle, with its key
+        // once it has dropped in it stands 12 under the band (round 18), in the middle, with its key
         notes.notice.as_mut().unwrap().drop.set(1.0);
         let ((x, y, w, _), key) = notes.notice_boxes().unwrap();
         assert!(key.is_some());
-        assert_eq!(y, TOP + space::S4);
+        assert_eq!(y, TOP + space::S12);
         assert!((x + w / 2.0 - W / 2.0).abs() < 0.01);
         assert!(notes.undo_hit(W / 2.0, y + 8.0));
         notes.undo();
