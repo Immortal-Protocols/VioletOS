@@ -348,6 +348,30 @@ def compare(scene, raw, reference, out):
     return record
 
 
+def index(results):
+    """One page with every pair that has been drawn and its numbers: build/faceplate-host/index.html."""
+    from html import escape
+    rows = []
+    for scene in sorted(results):
+        r = results[scene]
+        if not (OUT / f"{scene}-pair.png").exists():
+            continue
+        rows.append(f'<figure><a href="{escape(scene)}-pair.png"><img loading="lazy" src="{escape(scene)}-pair.png" alt="{escape(scene)}: reference, handset, differing pixels"></a>'
+                    f'<figcaption><b>{escape(scene)}</b><br>{r["equal_pixels_pct"]} % equal pixels · edges {r["edges"]} · flat colours {r["flat_colours"]} · placed {r["placed"]}'
+                    f'{"<br>" + str(len(r["faults"])) + " differences listed in measurements.json" if r["faults"] else ""}</figcaption></figure>')
+    (OUT / "index.html").write_text("""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Faceplate on VioletOS: reference and handset</title>
+<style>body{margin:2rem;background:#e0dfd8;color:#1f1d1c;font:15px/1.4 system-ui,sans-serif}h1{font-weight:400}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:1rem}figure{margin:0;padding:1rem;background:#f3f2ed;border-radius:8px}
+img{display:block;width:100%;height:auto}figcaption{margin-top:.75rem}p{max-width:70ch}</style>
+<h1>Faceplate on VioletOS</h1>
+<p>Each picture is three screens side by side: the reference (handoff/screens), the handset's own drawing code run on the Mac
+(tools/faceplate_host.py), and in red every pixel that differs. The top band (72 rows) is the system's and is not compared.
+Edges: measured box edges that land within one device pixel. Flat colours: sample points inside boxes whose colour is equal.
+Placed: text runs, icons and dot pictures whose drawn extent starts and ends where the reference's does.</p><main>"""
+        + "\n".join(rows) + "</main></html>\n")
+
+
 # ---------------------------------------------------------------- how much is drawn, and how often
 
 def measure():
@@ -448,6 +472,7 @@ def main():
             print(f"    … {len(record['faults']) - args.faults} more")
     OUT.mkdir(parents=True, exist_ok=True)
     results_file.write_text(json.dumps(results, indent=1) + "\n")
+    index(results)
     return 0
 
 
