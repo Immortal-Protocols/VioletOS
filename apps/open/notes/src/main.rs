@@ -376,6 +376,8 @@ struct Notes {
     /// while the keyboard is up, and back when the keyboard goes.
     /// The keyboard was asked up (it rises and falls by itself).
     kb_on: bool,
+    /// Where the foot of the list or the note stood in the last frame drawn.
+    drawn_foot: Option<f32>,
 }
 
 impl Notes {
@@ -401,6 +403,7 @@ impl Notes {
             down: None,
             pane: None,
             kb_on: false,
+            drawn_foot: None,
         }
     }
 
@@ -671,7 +674,36 @@ impl Notes {
         }
     }
 
+    /// Start the keyboard's rise or fall the moment the field is taken or left (also from
+    /// draw, so the first frame never shows it standing before it rises).
+    fn sync_keyboard(&mut self) -> bool {
+        if self.typing == self.kb_on {
+            return false;
+        }
+        if self.typing { self.keys.show() } else { self.keys.hide() }
+        self.kb_on = self.typing;
+        true
+    }
+
+    /// While only the keyboard moves (it rises or falls, and the key and the foot of the
+    /// list or the note follow it), only the part of the screen from the highest foot of this
+    /// frame and the last one down to the bottom changes: that part is drawn and shown, not
+    /// the whole screen. None: draw everything.
+    fn keyboard_damage(&mut self) -> Option<violet::Rect> {
+        let foot = match self.page {
+            Page::List => self.frame(self.typing).window.1,
+            Page::Edit(_) => page(self.up()).2,
+        };
+        let was = self.drawn_foot.replace(foot);
+        let alone = self.keys.moving() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating();
+        let was = was.filter(|_| alone)?;
+        // (from a little above, for the caret and the last line's descenders)
+        let top = fp::px(was.min(foot) - fp::t().heading.line).max(0);
+        Some(violet::Rect::new(0, top, violet::W as i32, violet::H as i32))
+    }
+
     fn draw(&mut self, cv: &mut Canvas) {
+        self.sync_keyboard();
         self.aim_key();
         if let Some(pane) = self.pane.take() {
             // the list, and over it the note as far as it has come in from the right
@@ -792,11 +824,7 @@ impl Notes {
             }
         }
         // the keyboard rises and falls by itself; the key and the layers that end at it follow
-        if self.typing != self.kb_on {
-            if self.typing { self.keys.show() } else { self.keys.hide() }
-            self.kb_on = self.typing;
-            dirty = true;
-        }
+        dirty |= self.sync_keyboard();
         if self.keys.moving() {
             self.keys.advance(now);
             dirty = true;
@@ -1127,8 +1155,19 @@ fn main() {
             next = input.try_recv().ok();
         }
         if dirty {
-            notes.draw(&mut cv);
-            screen.show_all(&cv);
+            match notes.keyboard_damage() {
+                Some(r) => {
+                    let clip = cv.clip();
+                    cv.set_clip(r);
+                    notes.draw(&mut cv);
+                    cv.set_clip(clip);
+                    screen.show(&cv, r);
+                }
+                None => {
+                    notes.draw(&mut cv);
+                    screen.show_all(&cv);
+                }
+            }
         }
     }
 }
