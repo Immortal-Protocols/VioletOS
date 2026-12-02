@@ -17,6 +17,7 @@ enum {
     PIXELS = W * H,
     RT_BYTES = (PIXELS * 4 + 4095) & ~4095,
     SCREEN_IOC_GET_INFO = 0x5601,
+    SCREEN_IOC_WAIT_VSYNC = 0x5604,
     MSM_PIPE_3D0 = 1,
     MSM_PARAM_GPU_ID = 0x01,
     MSM_PARAM_GMEM_SIZE = 0x02,
@@ -42,8 +43,10 @@ enum {
 #define DRM_IOCTL_MSM_GEM_SUBMIT     DRM_IOC(3, 0x46, sizeof(struct drm_msm_gem_submit))
 #define DRM_IOCTL_MSM_WAIT_FENCE     DRM_IOC(1, 0x47, sizeof(struct drm_msm_wait_fence))
 #define DRM_IOCTL_MSM_SUBMITQUEUE_NEW DRM_IOC(3, 0x4a, sizeof(struct drm_msm_submitqueue))
+#define DRM_IOCTL_VIOLET_PRESENT     DRM_IOC(1, 0x7f, sizeof(struct drm_violet_present))
 
 struct drm_msm_timespec { int64_t tv_sec, tv_nsec; };
+struct drm_violet_present { uint32_t handle, y, h, flags; };
 struct drm_version {
     int32_t major, minor, patch;
     uint32_t _pad;
@@ -274,18 +277,12 @@ int main(void) {
 
     int sfd = open("/dev/violet/screen", O_RDWR);
     if (sfd < 0) { perror("open /dev/violet/screen"); return 1; }
-    uint32_t sinfo[6] = {0};
-    if (ioctl(sfd, SCREEN_IOC_GET_INFO, sinfo) != 0) { perror("SCREEN_IOC_GET_INFO"); return 1; }
-    size_t buf_bytes = sinfo[5];
-    uint8_t *fb = mmap(NULL, buf_bytes * 2, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
-    if (fb == MAP_FAILED) { perror("mmap screen"); return 1; }
-
     int efd = open("/dev/violet/events", O_RDONLY | O_NONBLOCK);
 
     struct bo shader_vb = alloc_bo(gfd, 4096);
     struct bo ib1 = alloc_bo(gfd, 16384);
     struct bo rt = alloc_bo(gfd, RT_BYTES);
-    printf("gputest: BOs shader_vb=0x%llx ib1=0x%llx rt=0x%llx (%u KiB)\n",
+    printf("gputest: BOs shader_vb=0x%llx ib1=0x%llx rt=0x%llx (%u KiB) [zero-copy A2D present]\n",
            (unsigned long long)shader_vb.iova, (unsigned long long)ib1.iova,
            (unsigned long long)rt.iova, (unsigned)(RT_BYTES / 1024));
     fflush(stdout);
@@ -316,7 +313,8 @@ int main(void) {
     };
 
     float theta = 0.f;
-    uint64_t frame = 0, win_t0 = now_us(), win_frames = 0, win_gpu_us = 0;
+    uint64_t frame = 0, win_t0 = now_us(), win_frames = 0, win_gpu_us = 0, win_pres_us = 0;
+    uint32_t center_px = 0, bg_px = 0;
 
     for (;;) {
         uint64_t f0 = now_us();
@@ -334,29 +332,35 @@ int main(void) {
         if (ioctl(gfd, DRM_IOCTL_MSM_WAIT_FENCE, &wf) != 0) { perror("WAIT_FENCE"); return 1; }
         uint64_t gpu_us = now_us() - g0;
 
-        struct drm_msm_gem_cpu_prep prep = { .handle = rt.handle, .op = MSM_PREP_READ, .timeout = deadline_s(2) };
-        if (ioctl(gfd, DRM_IOCTL_MSM_GEM_CPU_PREP, &prep) != 0) { perror("CPU_PREP"); return 1; }
+        /* Verify exact pixel values once on frame 0 via CPU_PREP(READ). */
+        if (frame == 0) {
+            struct drm_msm_gem_cpu_prep prep = { .handle = rt.handle, .op = MSM_PREP_READ, .timeout = deadline_s(2) };
+            if (ioctl(gfd, DRM_IOCTL_MSM_GEM_CPU_PREP, &prep) == 0) {
+                center_px = ((const uint32_t *)rt.ptr)[800 * W + 360];
+                bg_px = ((const uint32_t *)rt.ptr)[10 * W + 10];
+            }
+        }
 
-        uint32_t buf_idx = (uint32_t)(frame & 1u);
-        memcpy(fb + buf_idx * buf_bytes, rt.ptr, PIXELS * 4);
-        uint32_t rect[6] = { 0, 0, W, H, buf_idx, 0 };
-        (void)write(sfd, rect, sizeof(rect));
-
-        uint32_t center_px = ((const uint32_t *)rt.ptr)[800 * W + 360];
-        uint32_t bg_px = ((const uint32_t *)rt.ptr)[10 * W + 10];
+        /* Zero-copy A2D GPU present: rt_bo -> Open back surface -> Display A2D scanout! */
+        uint64_t p0 = now_us();
+        struct drm_violet_present vp = { .handle = rt.handle, .y = 0, .h = H, .flags = 0 };
+        if (ioctl(gfd, DRM_IOCTL_VIOLET_PRESENT, &vp) != 0) { perror("VIOLET_PRESENT"); return 1; }
+        uint64_t pres_us = now_us() - p0;
 
         win_frames++;
         win_gpu_us += gpu_us;
-        if (frame == 0 || frame == 1 || frame == 10 || win_frames >= 30) {
+        win_pres_us += pres_us;
+        if (frame == 0 || frame == 1 || frame == 10 || win_frames >= 60) {
             uint64_t dt = now_us() - win_t0;
             double fps = dt ? (double)win_frames * 1e6 / (double)dt : 0.0;
             double frame_ms = (double)(now_us() - f0) / 1000.0;
-            printf("gputest: frame=%llu fence=%u theta=%.2f gpu_us=%llu frame_ms=%.1f fps=%.1f center=0x%08x bg=0x%08x\n",
+            printf("gputest: frame=%llu fence=%u theta=%.2f gpu_us=%llu pres_us=%llu frame_ms=%.1f fps=%.1f center=0x%08x bg=0x%08x\n",
                    (unsigned long long)frame, sub.fence, (double)theta,
                    (unsigned long long)(win_gpu_us / win_frames),
+                   (unsigned long long)(win_pres_us / win_frames),
                    frame_ms, fps, center_px, bg_px);
             fflush(stdout);
-            if (win_frames >= 30) { win_t0 = now_us(); win_frames = 0; win_gpu_us = 0; }
+            if (win_frames >= 60) { win_t0 = now_us(); win_frames = 0; win_gpu_us = 0; win_pres_us = 0; }
         }
 
         if (efd >= 0) {
@@ -373,8 +377,12 @@ int main(void) {
             }
         }
 
+        /* Pace cleanly to 60 Hz VSync so CPU stays cool and touch/USB stay responsive. */
+        uint32_t vsync[4] = {0};
+        (void)ioctl(sfd, SCREEN_IOC_WAIT_VSYNC, vsync);
+
         frame++;
-        theta += 0.10f;
+        theta += 0.04f;
         if (theta >= 6.2831853f) theta -= 6.2831853f;
     }
     return 0;

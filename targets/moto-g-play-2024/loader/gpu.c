@@ -372,6 +372,11 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
         uint64_t pa = 0x5c000000ull + ((uint64_t)b << 21);
         l2_fb[fb_l2_idx + b] = pa | (3ull << 53) | blk_rw;
     }
+    const uint32_t open_surf_l2_idx = (0xd6000000u >> 21) & 511u; /* 0x0b0 = 176 */
+    for (uint32_t b = 0u; b < 8u; ++b) {
+        uint64_t pa = 0xd6000000ull + ((uint64_t)b << 21);
+        l2_gpu[open_surf_l2_idx + b] = pa | (3ull << 53) | blk_rw;
+    }
     const uint32_t gpu_l2_idx = (0xf1000000u >> 21) & 511u; /* 0x188 */
     l2_gpu[gpu_l2_idx] = (uint64_t)GPU_PT_L3_GPU0_PA | 3ull;
     for (uint32_t p = 0; p < 512u; ++p) {

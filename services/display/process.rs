@@ -76,6 +76,8 @@ const SLOT_OPEN_WAKE: u32 = 7;
 /// Handset: the display engine's end-of-frame interrupt (DISP_OVL0's, GIC
 /// 249), for putting a surface on the hardware layer between frames.
 const SLOT_FRAME_IRQ: u32 = 8;
+/// Optional isolated GPU service endpoint (Fogona --gpu-firmware, supervisor.c DISPLAY_SLOT_GPU).
+const SLOT_GPU: u32 = 9;
 /// What wakes this thread besides a request, on the notification the
 /// supervisor binds to it: its timekeeper deadline, Touch's signal that a
 /// report is in the ring, and the end of the display engine's frame (handset).
@@ -137,6 +139,10 @@ struct Board {
     /// The status page: when it was written last, and how often.
     published_ns: u64,
     sequence: u32,
+    /// Optional GPU BLIT_2D offload state (0 = unprobed, 1 = active, 2 = unavailable).
+    gpu_state: u8,
+    /// Whether Open surface 0/1 was written directly to DRAM by GPU DMA.
+    gpu_dma: [bool; 2],
 }
 
 fn ovl(reg: usize) -> u32 {
@@ -391,6 +397,43 @@ impl Hardware for Board {
             }
         }
     }
+    fn set_open_gpu_dma(&mut self, buf: usize, gpu_dma: bool) {
+        self.gpu_dma[buf & 1] = gpu_dma;
+    }
+    fn blit_open(&mut self, buf: usize, r: Rect) -> bool {
+        if !cfg!(fogona_gpu) {
+            return false;
+        }
+        if self.gpu_state == 0 {
+            let rep = Message::new(0x01, 0x03, 0).call(SLOT_GPU); // OP_GET_PARAM(CHIP_ID)
+            self.gpu_state = if rep.op == OK && rep.value == 0x0601_0001 { 1 } else { 2 };
+        }
+        if self.gpu_state != 1 || r.x0 != 0 || r.x1 != W || r.y0 >= r.y1 || (r.y1 - r.y0) < 64 {
+            return false;
+        }
+        let idx = buf & 1;
+        if !self.gpu_dma[idx] {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let surface = OPEN_SURFACE[idx];
+                let (mut a, end) = (surface + (r.y0 * W) as usize * 4, surface + (r.y1 * W) as usize * 4);
+                unsafe {
+                    let ctr: u64;
+                    core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
+                    let line = 4usize << ((ctr >> 16) & 0xf);
+                    a &= !(line - 1);
+                    while a < end {
+                        core::arch::asm!("dc cvac, {0}", in(reg) a);
+                        a += line;
+                    }
+                    core::arch::asm!("dsb sy");
+                }
+            }
+        }
+        let h = r.y1 - r.y0;
+        let rep = Message::new(0x10, idx as u32, 2).with_arg((r.y0 << 16) | h).call(SLOT_GPU);
+        rep.op == OK
+    }
     fn clean(&mut self, y0: u32, y1: u32) {
         // QEMU models no cache: its viewer reads guest memory as written.
         if !cfg!(moto_board) {
@@ -601,6 +644,8 @@ pub fn run() -> ! {
         writable: false,
         published_ns: 0,
         sequence: 0,
+        gpu_state: 0,
+        gpu_dma: [false; 2],
     };
     board.probe();
     // The end-of-frame interrupt once, to see it come (the status page's count).

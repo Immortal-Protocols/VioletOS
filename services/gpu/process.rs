@@ -12,6 +12,8 @@ use crate::protocol::{Message, BUSY, DENIED, INVALID, OK};
 const SLOT_SERVER: u32 = 1;
 /// Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).
 const OPEN_RUNTIME_BADGE: u32 = 9;
+/// Display service's badge on this endpoint (supervisor.c DISPLAY).
+const DISPLAY_BADGE: u32 = 5;
 /// Bound GPU IRQ notification badge (supervisor.c GPU_IRQ_BADGE).
 const GPU_IRQ_BADGE: u32 = 1 << 24;
 /// 64 KiB shared window mapped at GPU_OPEN_WINDOW in supervisor.c.
@@ -32,16 +34,41 @@ pub fn run() -> ! {
                 continue;
             }
         }
-        let reply = if (badge & !GPU_IRQ_BADGE) != OPEN_RUNTIME_BADGE {
-            Message::error(DENIED)
+        let caller = badge & !GPU_IRQ_BADGE;
+        let reply = if caller == OPEN_RUNTIME_BADGE {
+            dispatch_open(&mut gpu, &req)
+        } else if caller == DISPLAY_BADGE {
+            dispatch_display(&mut gpu, &req)
         } else {
-            dispatch(&mut gpu, &req)
+            Message::error(DENIED)
         };
         reply.reply();
     }
 }
 
-fn dispatch(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
+fn dispatch_display(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
+    match req.op {
+        proto::OP_GET_PARAM => match gpu.get_param(req.key) {
+            Some(v) => Message::new(OK, req.key, v as u32).with_arg((v >> 32) as u32),
+            None => Message::error(INVALID),
+        },
+        proto::OP_BLIT_2D => {
+            // Display may ONLY blit Open surfaces (0/1) -> MDSS scanout (2).
+            let y0 = req.arg >> 16;
+            let h = req.arg & 0xffff;
+            if req.value != proto::BLIT_SCANOUT {
+                return Message::error(DENIED);
+            }
+            match gpu.blit_surface_to_scanout(req.key, y0, h) {
+                Ok(seqno) => Message::new(OK, seqno, 0),
+                Err(code) => Message::error(code),
+            }
+        }
+        _ => Message::error(DENIED),
+    }
+}
+
+fn dispatch_open(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
     match req.op {
         proto::OP_GET_PARAM => match gpu.get_param(req.key) {
             Some(v) => Message::new(OK, req.key, v as u32).with_arg((v >> 32) as u32),
@@ -101,6 +128,18 @@ fn dispatch(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
             let (ok, done, status, fsr) = gpu.wait_fence(req.key, req.value);
             let op = if ok { OK } else { BUSY };
             Message::new(op, done, status).with_arg(fsr)
+        }
+        proto::OP_BLIT_2D => {
+            // Open Runtime may ONLY blit a validated GEM BO -> Open surface 0 or 1.
+            let y0 = req.arg >> 16;
+            let h = req.arg & 0xffff;
+            if req.value > proto::BLIT_OPEN_SURF1 {
+                return Message::error(DENIED);
+            }
+            match gpu.blit_bo_to_surface(req.key, req.value, y0, h) {
+                Ok(seqno) => Message::new(OK, seqno, 0),
+                Err(code) => Message::error(code),
+            }
         }
         _ => Message::error(INVALID),
     }

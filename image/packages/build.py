@@ -400,6 +400,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage") else []),
+                *(["--cfg", "fogona_gpu"] if gpu_backend is not None and name == "display" else []),
                 # QEMU's Mac install window (runtime/open/mod.rs usb_installs):
                 # 0x09500000 is a socket page on the Moto G Play 2024.
                 *(["--cfg", "qemu_board"] if target=="qemu" and name == "open" else []),

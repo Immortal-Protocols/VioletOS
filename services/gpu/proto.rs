@@ -12,6 +12,12 @@ pub const OP_BO_WRITE: u32 = 0x04;
 pub const OP_BO_READ: u32 = 0x05;
 pub const OP_SUBMIT: u32 = 0x06;
 pub const OP_WAIT_FENCE: u32 = 0x07;
+pub const OP_BLIT_2D: u32 = 0x10;
+
+/// Validated target/source selectors for `OP_BLIT_2D` (callers never pass raw PAs).
+pub const BLIT_OPEN_SURF0: u32 = 0;
+pub const BLIT_OPEN_SURF1: u32 = 1;
+pub const BLIT_SCANOUT: u32 = 2;
 
 /// Maximum IB1 command buffers in a single SUBMIT call.
 pub const MAX_SUBMIT_CMDS: usize = 16;

@@ -56,8 +56,27 @@ const RBBM_INT_CP_CACHE_FLUSH_TS: u32 = 1 << 20;
 
 /// PM4 Type-7 packet opcodes.
 const CP_WAIT_FOR_IDLE: u32 = 0x26;
+const CP_BLIT: u32 = 0x2c;
 const CP_INDIRECT_BUFFER: u32 = 0x3f;
 const CP_EVENT_WRITE: u32 = 0x46;
+const CP_SET_MODE: u32 = 0x63;
+const CP_SET_MARKER: u32 = 0x65;
+
+/// Verified A610 A2D register dword offsets.
+const A6XX_GRAS_A2D_BLT_CNTL: u32 = 0x08400;
+const A6XX_RB_A2D_BLT_CNTL: u32 = 0x08c00;
+const A6XX_RB_A2D_DEST_BUFFER_INFO: u32 = 0x08c17;
+const A6XX_RB_CCU_CNTL: u32 = 0x08e07;
+const A6XX_SP_A2D_OUTPUT_INFO: u32 = 0x0acc0;
+const A6XX_TPL1_A2D_SRC_TEXTURE_INFO: u32 = 0x0b4c0;
+const A6XX_TPL1_A2D_SRC_FLAG_BASE: u32 = 0x0b4ca;
+
+/// Fogona display & Open Runtime compositor surface physical addresses (mapped 1:1 in CB0).
+const SCREEN_W: u32 = 720;
+const SCREEN_H: u32 = 1600;
+const SCREEN_STRIDE: u32 = SCREEN_W * 4; // 2880 B = 45 * 64 B (64-byte aligned per row!)
+const OPEN_SURF_PA: [u32; 2] = [0xd600_0000, 0xd680_0000];
+const SCANOUT_FB_PA: u32 = 0x5c00_0000;
 
 /// Adreno 610 hardware parameters reported via `DRM_IOCTL_MSM_GET_PARAM`.
 const A610_CHIP_ID: u64 = 0x0601_0001;
@@ -113,6 +132,15 @@ fn dram_w32(pa: u32, val: u32) {
 #[inline(always)]
 const fn pm4_parity(v: u32) -> u32 {
     (v.count_ones() ^ 1) & 1
+}
+
+#[inline(always)]
+const fn pm4_pkt4(reg: u32, cnt: u32) -> u32 {
+    (4u32 << 28)
+        | (pm4_parity(reg) << 27)
+        | ((reg & 0x3_ffff) << 8)
+        | (pm4_parity(cnt) << 7)
+        | (cnt & 0x7f)
 }
 
 #[inline(always)]
@@ -490,5 +518,121 @@ impl Gpu {
             }
             unsafe { yield_cpu() };
         }
+    }
+
+    /// Blit rows `[y0, y0 + h)` from a validated GEM BO (`bo.pa`) -> Open compositor surface `0` or `1`.
+    pub fn blit_bo_to_surface(&mut self, handle: u32, surf_idx: u32, y0: u32, h: u32) -> Result<u32, u32> {
+        if !self.ready {
+            return Err(OFFLINE);
+        }
+        if surf_idx > 1 || y0 >= SCREEN_H || h == 0 || y0.saturating_add(h) > SCREEN_H {
+            return Err(INVALID);
+        }
+        let Some(bo) = self.find_bo(handle) else {
+            return Err(INVALID);
+        };
+        let needed_bytes = (y0 + h).saturating_mul(SCREEN_STRIDE);
+        if bo.size < needed_bytes {
+            return Err(INVALID);
+        }
+        self.blit_a2d(bo.pa, OPEN_SURF_PA[surf_idx as usize], y0, h)
+    }
+
+    /// Blit rows `[y0, y0 + h)` from Open compositor surface `0` or `1` -> MDSS scanout FB (`0x5c00_0000`).
+    pub fn blit_surface_to_scanout(&mut self, surf_idx: u32, y0: u32, h: u32) -> Result<u32, u32> {
+        if !self.ready {
+            return Err(OFFLINE);
+        }
+        if surf_idx > 1 || y0 >= SCREEN_H || h == 0 || y0.saturating_add(h) > SCREEN_H {
+            return Err(INVALID);
+        }
+        self.blit_a2d(OPEN_SURF_PA[surf_idx as usize], SCANOUT_FB_PA, y0, h)
+    }
+
+    /// Hardware A2D linear BGRA8888 copy of `720 x h` starting at row `y0` (every row is 64-byte aligned).
+    fn blit_a2d(&mut self, src_base_pa: u32, dst_base_pa: u32, y0: u32, h: u32) -> Result<u32, u32> {
+        let row_off = y0 * SCREEN_STRIDE;
+        let src_pa = src_base_pa + row_off;
+        let dst_pa = dst_base_pa + row_off;
+        let pitch_units = SCREEN_STRIDE >> 6; // 2880 >> 6 = 45
+
+        let start = unsafe { ticks() };
+        let wait_ticks = 200u32.saturating_mul(unsafe { ticks_per_ms }.max(1));
+        while self.rb_free_dwords() < 64 {
+            if unsafe { ticks() }.wrapping_sub(start) >= wait_ticks {
+                return Err(BUSY);
+            }
+            unsafe { yield_cpu() };
+        }
+
+        self.next_seqno = self.next_seqno.wrapping_add(1).max(1);
+        let seqno = self.next_seqno;
+
+        // Invalidate UCHE L2 + CCU so A2D always reads fresh source pixels.
+        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
+        self.rb_emit(0x31); // CACHE_INVALIDATE
+        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
+        self.rb_emit(0x19); // PC_CCU_INVALIDATE_COLOR
+        self.rb_emit(pm4_pkt7(CP_SET_MODE, 1));
+        self.rb_emit(0);
+        self.rb_emit(pm4_pkt7(CP_SET_MARKER, 1));
+        self.rb_emit(12); // RM6_BLIT2DSCALE
+        self.rb_emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
+        self.rb_emit(pm4_pkt4(A6XX_RB_CCU_CNTL, 1));
+        self.rb_emit(0x0100_0001);
+
+        self.rb_emit(pm4_pkt4(A6XX_GRAS_A2D_BLT_CNTL, 7));
+        self.rb_emit(0x00f0_3000); // solid_color=0, fmt=0x30, mask=0xf
+        self.rb_emit(0);
+        self.rb_emit(SCREEN_W - 1);
+        self.rb_emit(0);
+        self.rb_emit(h - 1);
+        self.rb_emit(0);
+        self.rb_emit(((h - 1) << 16) | (SCREEN_W - 1));
+
+        self.rb_emit(pm4_pkt4(A6XX_RB_A2D_BLT_CNTL, 2));
+        self.rb_emit(0x00f0_3000);
+        self.rb_emit(0);
+        self.rb_emit(pm4_pkt4(A6XX_SP_A2D_OUTPUT_INFO, 1));
+        self.rb_emit(0x0000_f180);
+
+        self.rb_emit(pm4_pkt4(A6XX_RB_A2D_DEST_BUFFER_INFO, 4));
+        self.rb_emit(0x0000_0430); // WXYZ | FMT6_8_8_8_8_UNORM | LINEAR
+        self.rb_emit(dst_pa);
+        self.rb_emit(0);
+        self.rb_emit(pitch_units);
+
+        self.rb_emit(pm4_pkt4(A6XX_TPL1_A2D_SRC_TEXTURE_INFO, 5));
+        self.rb_emit(0x0050_0430);
+        self.rb_emit((h << 15) | SCREEN_W);
+        self.rb_emit(src_pa);
+        self.rb_emit(0);
+        self.rb_emit(pitch_units << 9);
+
+        self.rb_emit(pm4_pkt4(A6XX_TPL1_A2D_SRC_FLAG_BASE, 3));
+        self.rb_emit(0);
+        self.rb_emit(0);
+        self.rb_emit(0);
+
+        self.rb_emit(pm4_pkt7(CP_BLIT, 1));
+        self.rb_emit(3); // BLIT_OP_SCALE
+
+        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 4));
+        self.rb_emit(0x1d); // PC_CCU_FLUSH_COLOR_TS
+        self.rb_emit(CCU_TS_PA);
+        self.rb_emit(0);
+        self.rb_emit(seqno);
+        self.rb_emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
+        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 4));
+        self.rb_emit(0x8000_0004); // CACHE_FLUSH_TS | IRQ
+        self.rb_emit(FENCE_TS_PA);
+        self.rb_emit(0);
+        self.rb_emit(seqno);
+
+        dsb_sy();
+        mmio_w32(A6XX_CP_RB_WPTR, self.wptr);
+
+        let (ok, ..) = self.wait_fence(seqno, 500);
+        if ok { Ok(seqno) } else { Err(BUSY) }
     }
 }

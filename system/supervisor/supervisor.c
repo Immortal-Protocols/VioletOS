@@ -196,7 +196,7 @@ enum { OPEN_WINDOW = 0xa0000, SERVICE_WINDOW = 0x80000 };
 // Touch's signal end its receive, so the trusted UI's idle lock, passcode
 // check and touches under an overlay do not wait for the Open Runtime.
 enum { DISPLAY_SLOT_TOUCH = 4, DISPLAY_SLOT_STORAGE = 5, DISPLAY_SLOT_VSPACE = 6, DISPLAY_SLOT_OPEN_WAKE = 7,
-       DISPLAY_TOUCH_BADGE = 1u << 26 };
+       DISPLAY_SLOT_GPU = 9, DISPLAY_TOUCH_BADGE = 1u << 26 };
 static seL4_CPtr display_note;
 // The Open Runtime's CSpace and the capabilities the supervisor places in it.
 // Runtime knows it as client 9, an identity no catalog app uses.
@@ -2169,6 +2169,9 @@ static void wire(void) {
         map_shared(frame, &procs[GPU].task, GPU_OPEN_WINDOW + i * PAGE, seL4_AllRights);
         map_shared(frame, &procs[OPEN_RT].task, OPEN_GPU_WINDOW + i * PAGE, seL4_AllRights);
       }
+    }
+    if (procs[DISPLAY].task.pd) {
+      grant(&procs[DISPLAY].task, DISPLAY_SLOT_GPU, procs[GPU].ep, DISPLAY, false);
     }
   }
   if (procs[AUDIO].package) {

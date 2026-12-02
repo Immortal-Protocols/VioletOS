@@ -82,6 +82,8 @@ const NR_MSM_GEM_SUBMIT: u32 = 0x46;
 const NR_MSM_WAIT_FENCE: u32 = 0x47;
 const NR_MSM_SUBMITQUEUE_NEW: u32 = 0x4a;
 const NR_MSM_SUBMITQUEUE_CLOSE: u32 = 0x4b;
+/// VioletOS zero-copy present extension (`DRM_IOCTL_VIOLET_PRESENT = 0x4010647f`).
+const NR_VIOLET_PRESENT: u32 = 0x7f;
 
 const MSM_INFO_GET_OFFSET: u32 = 0;
 const MSM_INFO_GET_IOVA: u32 = 1;
@@ -242,6 +244,7 @@ impl GpuClient {
             NR_MSM_WAIT_FENCE => self.ioctl_wait_fence(rt, i, ptr),
             NR_MSM_SUBMITQUEUE_NEW => self.ioctl_submitqueue_new(rt, i, ptr),
             NR_MSM_SUBMITQUEUE_CLOSE => 0,
+            NR_VIOLET_PRESENT => self.ioctl_violet_present(rt, i, ptr),
             _ => ENOTTY,
         }
     }
@@ -522,6 +525,48 @@ impl GpuClient {
         self.next_queue = self.next_queue.wrapping_add(1).max(1);
         buf[8..12].copy_from_slice(&id.to_le_bytes());
         if rt.wr(i, ptr, &buf) { 0 } else { EFAULT }
+    }
+
+    fn ioctl_violet_present(&mut self, rt: &mut Runtime, i: usize, ptr: Va) -> i32 {
+        let Some(buf) = rt.rd(i, ptr, 16) else { return EFAULT };
+        let handle = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let y_req = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        let h_req = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+
+        let Some(bo) = self.bos.iter().find(|b| b.handle == handle) else {
+            return EINVAL;
+        };
+        if y_req >= 1600 {
+            return EINVAL;
+        }
+        let h = if h_req == 0 { 1600 - y_req } else { h_req.min(1600 - y_req) };
+        if h == 0 {
+            return EINVAL;
+        }
+        let needed = (y_req + h).saturating_mul(720 * 4);
+        if bo.size < needed {
+            return EINVAL;
+        }
+        // Drop off-screen presents cleanly (matching /dev/violet/screen present()).
+        if !(rt.focused && rt.foreground == Some(i)) {
+            return 0;
+        }
+        let Some(surf_idx) = super::scanout::target_gpu(y_req, y_req + h) else {
+            return EAGAIN;
+        };
+        let rep = ipc_call(
+            crate::protocol::Message::new(proto::OP_BLIT_2D, bo.handle, surf_idx as u32)
+                .with_arg((y_req << 16) | h),
+        );
+        if rep.op != crate::protocol::OK {
+            return EINVAL;
+        }
+        if rep.key > self.completed_fence {
+            self.completed_fence = rep.key;
+        }
+        super::scanout::wrote(0, y_req, 720, y_req + h);
+        let _ = super::scanout::show_gpu();
+        0
     }
 }
 
