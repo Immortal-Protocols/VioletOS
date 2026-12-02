@@ -37,7 +37,7 @@ impl Disk {
     pub fn open_checked() -> Result<Self, &'static [u8]> {
         let mut host = ufs::Host::open()?;
         let capacity = host.capacity();
-        let map = layout::find(|s| host.sector(s), capacity)?;
+        let map = layout::find_daily(|s| host.sector(s), capacity)?;
         Ok(Self {
             sectors: APP_FIRST,
             host,
@@ -96,7 +96,7 @@ impl Disk {
         self.host.flush()
     }
     pub fn app_sectors(&self) -> usize {
-        DATA_FIRST - APP_FIRST
+        self.map.data_offset() - APP_FIRST
     }
     pub fn app_read(&mut self, index: usize) -> Result<Sector, ()> {
         if index >= self.app_sectors() {
@@ -111,6 +111,9 @@ impl Disk {
         self.write_at(APP_FIRST + index, data)
     }
     pub fn data_offer(&self) -> extent::Place {
+        if let Some((first, count)) = self.map.userdata() {
+            return extent::Place { first, count, raw: true };
+        }
         extent::Place {
             first: DATA_FIRST as u32,
             count: layout::SECTORS as u32 - DATA_FIRST as u32,
@@ -131,13 +134,13 @@ impl Disk {
         if index >= self.data_sectors() {
             return Err(());
         }
-        self.read_at(self.data.first as usize + index)
+        self.read_at(self.map.data_offset() + index)
     }
     pub fn data_write(&mut self, index: usize, data: &mut Sector) -> Result<(), ()> {
         if index >= self.data_sectors() {
             return Err(());
         }
-        self.write_at(self.data.first as usize + index, data)
+        self.write_at(self.map.data_offset() + index, data)
     }
     // Validate the entire run before translating or writing its first sector.
     fn run_start(first: usize, count: usize, index: usize, bytes: usize) -> Result<usize, ()> {
@@ -206,11 +209,11 @@ impl Disk {
         Ok(())
     }
     pub fn data_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
-        let start = Self::run_start(self.data.first as usize, self.data_sectors(), index, buf.len())?;
+        let start = Self::run_start(self.map.data_offset(), self.data_sectors(), index, buf.len())?;
         self.read_run(start, buf)
     }
     pub fn data_write_run(&mut self, index: usize, buf: &[u8]) -> Result<(), ()> {
-        let start = Self::run_start(self.data.first as usize, self.data_sectors(), index, buf.len())?;
+        let start = Self::run_start(self.map.data_offset(), self.data_sectors(), index, buf.len())?;
         self.write_run(start, buf)
     }
     pub fn app_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
@@ -226,7 +229,16 @@ impl Disk {
     }
     pub fn mark_healthy_b(&mut self) -> Result<bool, ()> {
         let stamp = unsafe { &*(0x0b004080 as *const [u8;40]) };
-        self.host.on_boot_lun(|host| slot_health::mark(host, host.capacity(), stamp))
+        // RETUS places boot_b on LUN 5 and boot_a on LUN 3. mark checks
+        // the active flag and installed image stamp before changing either GPT.
+        for lun in [5, 3] {
+            if let Ok(changed) = self.host.on_boot_lun(lun, |host| {
+                slot_health::mark(host, host.capacity(), stamp)
+            }) {
+                return Ok(changed);
+            }
+        }
+        Err(())
     }
     pub fn slot_geometry(&self) -> Option<(u32, [u32; 2], u32)> {
         None
