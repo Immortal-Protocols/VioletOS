@@ -105,7 +105,9 @@ fn a_stream_that_fell_behind_rejoins_ahead_of_audio_and_loud_sums_saturate() {
     // `a` ran dry; Audio played everything. With nothing queued it appends.
     assert_eq!(ring.write(&mut b, &[30000; 5000]), 10000);
     assert_eq!(ring.write(&mut a, &[30000; 100]), 200);
-    assert_eq!(ring.frames[(100 + 960) as usize], [i16::MAX, i16::MAX], "summed, saturated, not wrapped");
+    let mixed = pcmmix::soft_mix(30000, 30000);
+    assert!(mixed > 30000 && mixed <= i16::MAX, "soft-limited above knee without wrapping");
+    assert_eq!(ring.frames[(100 + 960) as usize], [mixed, mixed], "summed, soft-limited, not wrapped");
     assert_eq!(a.at, Some(100 + 960 + 100));
     // Audio dropped the queue (no output): both rejoin at its new place.
     ring.played = ring.written;
