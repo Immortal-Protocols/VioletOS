@@ -584,8 +584,12 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         sys.exit("fogona loader Image missing ARM64 magic")
     if wlan_firmware or audio_firmware:
         extent, = struct.unpack_from("<Q", image_bytes, 16)
-        if max(len(image_bytes), extent) > 0x44dcc000 - 0x40000000:
-            raise ValueError("loader would overlap the stock device tree")
+        fdt_pa = 0x44bdf000
+        if max(len(image_bytes), extent) > fdt_pa - 0x40000000:
+            raise ValueError(
+                f"loader extent {0x40000000 + max(len(image_bytes), extent):#x} "
+                f"would overlap live ABL FDT at {fdt_pa:#x}"
+            )
     boot_img = out / "boot.img"
     if image_bytes[64:104] != b"FGIMAGE1" + bytes(32):
         raise ValueError("missing loader build stamp")
