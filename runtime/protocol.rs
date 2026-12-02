@@ -211,6 +211,8 @@ pub const WHOAMI: u32 = 15;
 pub const WIFI: u32 = 10;
 pub const NETWORK: u32 = 13;
 pub const RADIO_TEST: u32 = 14;
+/// Open Runtime to Radio, keyed by a foreground session. Zero ends acquisition.
+pub const LOCATION_FIX: u32 = 0x40a8;
 
 pub const FILE_LIST: u32 = 21;
 pub const FILE_READ: u32 = 22;

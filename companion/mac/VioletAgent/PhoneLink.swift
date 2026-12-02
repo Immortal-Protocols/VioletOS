@@ -12,6 +12,7 @@ final class PhoneLink {
         case online(Bool)
         case json([String: Any])
         case mic(Data)
+        case dictationAudio(UInt32, Data)
         case shield(Data)
         case note(String)
         /// The direct path opened (its address) or closed (nil).
@@ -248,6 +249,9 @@ final class PhoneLink {
             if let o = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
                 if o["t"] as? String == "direct" { onDirect(o) } else { onEvent(.json(o)) }
             }
+        case 0x25 where body.count > 4 && body.count <= 4100 && body.count.isMultiple(of: 2):
+            let id = body.prefix(4).enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << (8 * $1.offset) }
+            onEvent(.dictationAudio(id, Data(body.dropFirst(4))))
         case 0x20:
             onEvent(.mic(Data(body)))
         case 0x31 where body.count <= 1900:

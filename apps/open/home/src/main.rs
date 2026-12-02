@@ -1,5 +1,8 @@
-//! Home: the main screen. Swiss Editorial categorized grid + Pixel-style bottom Agent voice control.
+//! Home: installed applications, search, and the voice agent on the Faceplate tile grid.
+mod bento;
 mod clock;
+mod edit;
+mod pull;
 mod sheet;
 mod ui;
 
@@ -12,13 +15,32 @@ use violet::{
     Canvas, Fonts, Rect, Screen,
 };
 
-struct RowDrag {
-    cat: usize,
-    max_scroll: i32,
-    band: Rect,
+struct Drag {
     start_x: i32,
-    start_scroll: i32,
+    start_y: i32,
+    began: Instant,
+    tile: Option<usize>,
+    grab_offset: Option<(i32, i32)>,
+    exchanged: Option<(Instant, usize, i32, i32)>,
+    start_scroll: f32,
+    start_p: f32,
+    samples: std::collections::VecDeque<(Instant, i32)>,
     moved: bool,
+}
+
+impl Drag {
+    fn sample(&mut self, y: i32) -> f32 {
+        let now = Instant::now();
+        let window = Duration::from_millis(violet::faceplate::tokens::gesture::VELOCITY_WINDOW as u64);
+        while self.samples.front().is_some_and(|(at, _)| now.duration_since(*at)>window) {
+            self.samples.pop_front();
+        }
+        let speed = self.samples.front().map_or(0., |&(at, old)| {
+            (y-old) as f32 / violet::faceplate::SCALE / now.duration_since(at).as_secs_f32().max(0.001)
+        });
+        self.samples.push_back((now,y));
+        speed
+    }
 }
 
 use violet::CITIES;
@@ -47,6 +69,14 @@ fn fetch(name: &str) -> Result<Glance, String> {
 fn latest_notice(lines: &str) -> Option<String> {
     let (title, text) = lines.lines().filter_map(|l| l.split_once('\t')).last()?;
     Some(format!("{title} · {text}"))
+}
+
+fn open_agent_draft(request: &str) -> std::io::Result<()> {
+    violet::faceplate::write_agent_draft(request)?;
+    if violet::sys("open /apps/agent") != "ok" {
+        return Err(std::io::Error::other("Couldn’t open Agent"));
+    }
+    Ok(())
 }
 
 fn send_agent_cmd(seq: &mut u32, cmd: &str) {
@@ -78,7 +108,9 @@ fn main() {
         row_scroll: [0; ui::CATEGORY_COUNT],
         sheet: None,
     };
-    let mut drag: Option<RowDrag> = None;
+    let mut drag: Option<Drag> = None;
+    let mut home = bento::Home::new();
+    let mut pull: Option<pull::Pull> = None;
     let mut glance: Option<Glance> = None;
     let mut cmd_seq: u32 = 0;
     let (tx, glances) = mpsc::channel::<Result<Glance, String>>();
@@ -105,9 +137,8 @@ fn main() {
         s.agent = parsed;
     };
     let boot_at = Instant::now();
-    let status = |s: &mut ui::State, art: &mut ui::Art| {
+    let status = move |s: &mut ui::State| {
         s.apps = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
-        art.prepare(&fonts, &s.apps);
         let st = violet::fields(&violet::sys("status"));
         s.listening = st.get("listening").is_some_and(|v| v == "1");
         let st_batt = st.get("battery").and_then(|v| v.parse::<i32>().ok()).filter(|b| (0..=100).contains(b));
@@ -141,14 +172,29 @@ fn main() {
         };
         poll_agent(s, true);
     };
-    let draw = |c: &mut Canvas, s: &mut ui::State, art: &ui::Art, glance: &Option<Glance>, screen: &mut Screen| {
+    let draw = |c: &mut Canvas, s: &mut ui::State, home: &bento::Home, glance: &Option<Glance>, screen: &mut Screen| {
         s.now = glance.as_ref().and_then(|g| g.now());
-        ui::draw(c, &fonts, art, s);
+        home.draw(c, &fonts, s, c.bounds());
         screen.show_all(c);
     };
-    status(&mut s, &mut art);
+    status(&mut s);
+    let mut installed=s.apps.clone();
+    let mut visit=0usize;
+    home.index=violet::sys("get home.layout")=="index";
+    s.apps=home.layout.visible(&installed,visit);
+    art.prepare(&fonts, &s.apps);
+    let (requests, pending) = mpsc::channel::<(bool, ui::State)>();
+    let (updates, snapshots) = mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok((full, mut state)) = pending.recv() {
+            if full { status(&mut state) } else { poll_agent(&mut state, false) }
+            if updates.send((full, state)).is_err() { break; }
+        }
+    });
+    let mut polling = false;
+    home.arrange(&s.apps);
     refresh();
-    draw(&mut c, &mut s, &art, &glance, &mut screen);
+    draw(&mut c, &mut s, &home, &glance, &mut screen);
     println!("home: ready");
     let mut online = false;
     let mut last_fetch = Instant::now();
@@ -156,25 +202,74 @@ fn main() {
     let mut last_agent = Instant::now();
     let mut shown_tick = None;
     let mut focused = true;
+    let mut tremble=Instant::now();
+    let mut deferred_event = None;
     loop {
-        let timeout = if focused && s.agent.animating() {
+        let timeout = if focused && pull.as_ref().is_some_and(|p| p.target.is_some()) {
+            Duration::from_millis(8)
+        } else if focused && s.agent.animating() {
             Duration::from_millis(125)
         } else if focused && (s.agent.active() || s.wifi == ui::WifiStatus::Loading) {
             Duration::from_millis(140)
         } else if focused {
-            Duration::from_millis(160)
+            Duration::from_millis(45)
         } else {
             Duration::from_secs(1)
         };
-        match events.recv_timeout(timeout) {
+        // Paint the latest finger position. Keep the release, next press or
+        // lifecycle event in order, even when several moves arrive during a draw.
+        let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
+        if matches!(&event, Ok(e) if e.kind == TOUCH_MOVE) && drag.as_ref().is_some_and(|d| d.moved) {
+            while let Ok(next) = events.try_recv() {
+                if next.kind != TOUCH_MOVE {
+                    deferred_event = Some(next);
+                    break;
+                }
+                event = Ok(next);
+            }
+        }
+        match event {
             Ok(e) if e.focus_gained() => {
                 focused = true;
+                pull = None;
                 println!("home: shown");
                 s.pressed = None;
                 drag = None;
                 s.launch_error = None;
-                status(&mut s, &mut art);
-                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                last_status = Instant::now() - Duration::from_secs(2);
+                home.searching = false;
+                home.query.clear();
+                visit=visit.wrapping_add(1);
+                home.index=violet::sys("get home.layout")=="index";
+                home.editing=violet::sys("get home.edit")=="on";
+                if home.editing{let _=violet::sys("set home.edit off");}
+                let dismiss="/tmp/.faceplate-suggestion.dismiss";
+                if let Ok(id) = std::fs::read_to_string(dismiss) {
+                    let _ = std::fs::remove_file(dismiss);
+                    if matches!(id.as_str(),"weather"|"browser"|"camera"|"messages"|"calendar") {
+                        home.layout.hidden.insert(format!("{}{id}",edit::SUGGEST));
+                        if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
+                    }
+                }
+                let restore=violet::sys("get home.restore");
+                if home.layout.hidden.remove(&restore){if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}}
+                if !matches!(restore.trim(),""|"empty"|"-") && !restore.starts_with("error"){let _=violet::sys("set home.restore -");}
+                s.apps=home.layout.visible(&installed,visit);
+                home.lifted=None;home.over_remove=false;
+                home.arrange(&s.apps);
+                let open_request = violet::faceplate::OPEN_REQUEST;
+                if let Ok(name) = std::fs::read_to_string(open_request) {
+                    if std::fs::remove_file(open_request).is_ok() {
+                        let catalog = std::fs::read_to_string("/apps/.home").unwrap_or_default();
+                        let listed = catalog.lines().filter_map(|line| line.split_once('\t')).any(|(id, _)| id == name);
+                        if (listed || name == "agent") && name != "home" && !name.is_empty()
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                            if violet::sys(&format!("open /apps/{name}")) == "ok" { continue; }
+                            s.launch_error = Some(format!("Couldn’t open {name}"));
+                        }
+                    }
+                }
+                draw(&mut c, &mut s, &home, &glance, &mut screen);
                 if last_fetch.elapsed() > Duration::from_secs(120) || glance.as_ref().is_some_and(|g| g.city != city()) {
                     last_fetch = Instant::now();
                     refresh();
@@ -182,6 +277,7 @@ fn main() {
             }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                 focused = false;
+                pull = None;
                 drag = None;
                 s.sheet = None;
             }
@@ -189,8 +285,9 @@ fn main() {
                 println!("home: power sheet");
                 s.pressed = None;
                 drag = None;
+                pull = None;
                 s.sheet = Some(sheet::Sheet::default());
-                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                draw(&mut c, &mut s, &home, &glance, &mut screen);
             }
             Ok(e) if e.kind == TOUCH_DOWN && s.sheet.is_some() => {
                 let hit = sheet::sheet_hit(e.x, e.y);
@@ -199,13 +296,13 @@ fn main() {
                 } else if let Some(sheet) = &mut s.sheet {
                     sheet.pressed = hit;
                 }
-                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                draw(&mut c, &mut s, &home, &glance, &mut screen);
             }
             Ok(e) if e.kind == TOUCH_UP && s.sheet.is_some() => {
                 match s.sheet.as_mut().and_then(|sheet| sheet.pressed.take()) {
                     Some(sheet::SheetHit::Off) => {
                         s.sheet = Some(sheet::Sheet { pressed: None, going: true });
-                        draw(&mut c, &mut s, &art, &glance, &mut screen);
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
                         println!("home: powering off");
                         let answer = violet::sys("power off");
                         println!("home: power off -> {answer}");
@@ -217,52 +314,165 @@ fn main() {
                     Some(sheet::SheetHit::Cancel) => s.sheet = None,
                     None => {}
                 }
-                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                draw(&mut c, &mut s, &home, &glance, &mut screen);
             }
             Ok(e) if e.kind == TOUCH_DOWN => {
-                drag = ui::row_at(&s, e.y)
-                    .filter(|&(_, max_scroll, _)| max_scroll > 0)
-                    .map(|(cat, max_scroll, band)| RowDrag {
-                        cat,
-                        max_scroll,
-                        band,
-                        start_x: e.x,
-                        start_scroll: s.row_scroll[cat],
-                        moved: false,
-                    });
-                s.pressed = ui::hit(&s, e.x, e.y);
-                if let Some(i) = s.pressed {
-                    let r = ui::region(&s, i);
-                    ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                if home.searching && e.y >= violet::keyboard::TOP {
+                    home.keyboard.pressed = home.keyboard.key_for_text(e.x, e.y, &home.query);
+                    let area = Rect::new(0, violet::keyboard::TOP, violet::W as i32, violet::H as i32);
+                    home.draw(&mut c, &fonts, &s, area);
+                    screen.show(&c, area);
+                    continue;
+                }
+                let start_p = pull.as_ref().map_or(if home.searching { 1. } else { 0. }, |p| p.position);
+                drag = Some(Drag { began:Instant::now(), grab_offset:None, exchanged:None, tile:home.hit(&s.apps,e.x,e.y).filter(|&i|i<s.apps.len()), start_x: e.x, start_y: e.y, start_scroll: home.scroll, start_p,
+                    samples: [(Instant::now(),e.y)].into_iter().collect(), moved: false });
+                if home.editing {s.pressed=None;continue;}
+                s.pressed = home.hit(&s.apps, e.x, e.y);
+                if let Some(r) = s.pressed.and_then(|i| home.tile_rect(i)).filter(|_| !home.searching) {
+                    home.draw(&mut c, &fonts, &s, r);
                     screen.show(&c, r);
                 }
             }
             Ok(e) if e.kind == TOUCH_MOVE => {
-                if let Some(d) = drag.as_mut() {
-                    let dx = e.x - d.start_x;
-                    if !d.moved && dx.abs() >= 12 {
+                if let Some(d) = &mut drag {
+                    let dx = (e.x - d.start_x) as f32 / violet::faceplate::SCALE;
+                    let dy = (e.y - d.start_y) as f32 / violet::faceplate::SCALE;
+                    if !d.moved && dx.abs().max(dy.abs()) >= violet::faceplate::tokens::gesture::SLOP {
                         d.moved = true;
                         s.pressed = None;
                     }
-                    if d.moved {
-                        let next = (d.start_scroll - dx).clamp(0, d.max_scroll);
-                        if next != s.row_scroll[d.cat] {
-                            s.row_scroll[d.cat] = next;
-                            ui::draw_clipped(&mut c, &fonts, &art, &s, d.band);
-                            screen.show(&c, d.band);
+                    if home.editing {
+                        if d.moved && !home.index {
+                            if let Some(i)=d.tile.filter(|&i|i<s.apps.len()) {
+                                let offset = *d.grab_offset.get_or_insert_with(|| {
+                                    let r = home.tile_rect(i).unwrap();
+                                    (d.start_x - r.x0, d.start_y - r.y0)
+                                });
+                                let id=s.apps[i].name.clone();
+                                home.lifted=Some((id.clone(),e.x-offset.0,e.y-offset.1));
+                                home.over_remove=bento::Home::over_remove_key(e.x,e.y);
+                                if !home.over_remove {
+                                    if e.y<violet::faceplate::px(bento::GRID_Y+16.){home.scroll=(home.scroll-12.).max(0.)}
+                                    if e.y>violet::H as i32-96{home.scroll=(home.scroll+12.).min(home.max_scroll())}
+                                    let tile = home.tile_rect(i).unwrap();
+                                    let cx = e.x-offset.0+tile.width()/2;
+                                    let cy = e.y-offset.1+tile.height()/2;
+                                    let target = (0..s.apps.len()).filter(|&n| n!=i).find(|&n| {
+                                        let r=home.tile_rect(n).unwrap();
+                                        cx>=r.x0+r.width()/5 && cx<=r.x1-r.width()/5 && cy>=r.y0+r.height()/5 && cy<=r.y1-r.height()/5
+                                    });
+                                    if let Some(to)=target.filter(|&n| d.exchanged.is_none_or(|(at,undo,x,y)| {
+                                        at.elapsed()>=Duration::from_millis(280) && (n!=undo || ((cx-x) as f32).hypot((cy-y) as f32)>=violet::faceplate::SCALE*28.)
+                                    })) {
+                                        d.exchanged=Some((Instant::now(),i,cx,cy));
+                                        let item=s.apps.remove(i);s.apps.insert(to,item);d.tile=Some(to);
+                                        home.layout.order=s.apps.iter().map(|a|a.name.clone()).collect();
+                                        home.arrange(&s.apps);
+                                    }
+                                }
+                                draw(&mut c,&mut s,&home,&glance,&mut screen);
+                            }
                         }
+                        continue;
+                    }
+                    d.sample(e.y);
+                    if d.start_scroll == 0. && (pull.is_some() || (!home.searching && dy>0. && dy.abs() >= dx.abs())
+                            || (home.searching && dy<0. && dy.abs() >= dx.abs())) {
+                        s.pressed = None;
+                        let p = pull.get_or_insert_with(|| {
+                            if let Some(tile) = home.hit(&s.apps, d.start_x, d.start_y).and_then(|i| home.tile_rect(i)).filter(|_| !home.searching) {
+                                home.draw(&mut c, &fonts, &s, tile);
+                            }
+                            pull::Pull::begin(&mut home, &s, &fonts, &c)
+                        });
+                        p.follow(d.start_p,dy);
+                        p.draw(&mut c, &mut home, &s, &fonts);
+                        screen.show(&c,pull::area());
+                    } else if !home.searching && dy.abs() >= dx.abs() && dy != 0. {
+                        home.scroll = (d.start_scroll - dy).clamp(0.0, home.max_scroll());
+                        let r = Rect::new(0, violet::faceplate::px(bento::GRID_Y), violet::W as i32, violet::H as i32);
+                        home.draw(&mut c, &fonts, &s, r);
+                        screen.show(&c, r);
                     }
                 }
             }
+            Ok(e) if e.kind==TOUCH_UP && home.editing =>{
+                let lifted=home.lifted.take();
+                let d=drag.take();
+                if let Some((id,_,_))=lifted {
+                    if bento::Home::over_remove_key(e.x,e.y)&&!edit::protected(&id){home.layout.hidden.insert(id);s.apps=home.layout.visible(&installed,visit);}
+                    if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
+                }else if let Some(d)=d.filter(|d|!d.moved) {
+                    if bento::Home::done().contains(e.x,e.y)||d.tile.is_none(){home.editing=false;}
+                    else if !home.index && d.began.elapsed()<Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64){
+                        let i=d.tile.unwrap();
+                        if home.size_key(i).is_some_and(|r|r.inset(-16).contains(e.x,e.y)&&r.inset(-16).contains(d.start_x,d.start_y)){
+                            home.resize(&s.apps[i],i);if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
+                        }
+                    }
+                }
+                home.arrange(&s.apps);s.pressed=None;home.over_remove=false;
+                draw(&mut c,&mut s,&home,&glance,&mut screen);
+                continue;
+            }
             Ok(e) if e.kind == TOUCH_UP => {
-                if drag.take().is_some_and(|d| d.moved) {
-                    s.pressed = None;
+                if let Some(key) = home.keyboard.pressed.take() {
+                    if key == violet::keyboard::Key::Go {
+                        if let Some(i) = home.first_result(&s.apps) { if !edit::open_suggestion(&s.apps[i]){let _ = violet::sys(&format!("open {}", s.apps[i].path()));} }
+                    } else { home.keyboard.press(key, &mut home.query, 256); }
+                    draw(&mut c, &mut s, &home, &glance, &mut screen);
                     continue;
                 }
-                if let Some(i) = s.pressed.take() {
-                    let r = ui::region(&s, i);
-                    ui::draw_clipped(&mut c, &fonts, &art, &s, r);
-                    screen.show(&c, r);
+                if let Some(mut d) = drag.take() {
+                    if let Some(p) = pull.as_mut().filter(|p| p.target.is_none()) {
+                        if d.moved {
+                            p.release(d.sample(e.y));
+                            home.searching = p.target == Some(1.);
+                            if !home.searching { home.query.clear(); }
+                            continue;
+                        }
+                        pull = None;
+                        s.pressed = home.hit(&s.apps, d.start_x, d.start_y);
+                        draw(&mut c,&mut s,&home,&glance,&mut screen);
+                    }
+                    if d.moved { s.pressed = None; continue; }
+                }
+                let up = home.hit(&s.apps, e.x, e.y);
+                let pressed = s.pressed.take();
+                if pressed != up {
+                    if let Some(rect) = pressed.and_then(|i| home.tile_rect(i)) {
+                        home.draw(&mut c, &fonts, &s, rect);
+                        screen.show(&c, rect);
+                    }
+                }
+                if home.searching && pressed.is_none() && up.is_none() {
+                    home.query.clear();
+                    let p = pull.get_or_insert_with(|| pull::Pull::begin(&mut home,&s,&fonts,&c));
+                    p.settle(false,0.);
+                    home.searching = false;
+                    continue;
+                }
+                if let Some(i) = pressed.filter(|&i| up == Some(i)) {
+                    if i == bento::SEARCH {
+                        if !home.searching {
+                            let p = pull.get_or_insert_with(|| pull::Pull::begin(&mut home,&s,&fonts,&c));
+                            p.settle(true,0.);
+                            home.searching = true;
+                            continue;
+                        }
+                        home.searching = true;
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        continue;
+                    }
+                    if let Some(r) = home.tile_rect(i).filter(|_| !home.searching) {
+                        home.draw(&mut c, &fonts, &s, r);
+                        screen.show(&c, r);
+                    }
+                    if i == bento::ASK {
+                        if open_agent_draft(&home.query).is_err(){ s.launch_error=Some("Couldn’t open Agent".into()); }
+                        continue;
+                    }
                     if i == ui::LOCK {
                         println!("home: lock -> {}", violet::sys("lock").trim());
                         continue;
@@ -275,37 +485,37 @@ fn main() {
                                 } else {
                                     send_agent_cmd(&mut cmd_seq, "talk");
                                     s.agent.phase = ui::AgentPhase::Connecting;
-                                    let r = ui::region(&s, ui::MIC);
-                                    ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                                    let r = bento::mic();
+                                    home.draw(&mut c, &fonts, &s, r);
                                     screen.show(&c, r);
                                 }
                             }
                             ui::AgentPhase::Listening => {
                                 send_agent_cmd(&mut cmd_seq, "mute");
                                 s.agent.phase = ui::AgentPhase::Muted;
-                                let r = ui::region(&s, ui::MIC);
-                                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                                let r = bento::mic();
+                                home.draw(&mut c, &fonts, &s, r);
                                 screen.show(&c, r);
                             }
                             ui::AgentPhase::Muted => {
                                 send_agent_cmd(&mut cmd_seq, "talk");
                                 s.agent.phase = ui::AgentPhase::Listening;
-                                let r = ui::region(&s, ui::MIC);
-                                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                                let r = bento::mic();
+                                home.draw(&mut c, &fonts, &s, r);
                                 screen.show(&c, r);
                             }
                             ui::AgentPhase::Speaking => {
                                 send_agent_cmd(&mut cmd_seq, "barge");
                                 s.agent.phase = ui::AgentPhase::Listening;
-                                let r = ui::region(&s, ui::MIC);
-                                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                                let r = bento::mic();
+                                home.draw(&mut c, &fonts, &s, r);
                                 screen.show(&c, r);
                             }
                             ui::AgentPhase::Connecting => {
                                 send_agent_cmd(&mut cmd_seq, "end");
                                 s.agent.phase = ui::AgentPhase::Idle;
-                                let r = ui::region(&s, ui::MIC);
-                                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                                let r = bento::mic();
+                                home.draw(&mut c, &fonts, &s, r);
                                 screen.show(&c, r);
                             }
                         }
@@ -315,8 +525,8 @@ fn main() {
                         send_agent_cmd(&mut cmd_seq, "end");
                         s.agent.phase = ui::AgentPhase::Idle;
                         s.agent.line.clear();
-                        let r = ui::region(&s, ui::MIC);
-                        ui::draw_clipped(&mut c, &fonts, &art, &s, r);
+                        let r = bento::mic();
+                        home.draw(&mut c, &fonts, &s, r);
                         screen.show(&c, r);
                         continue;
                     }
@@ -328,18 +538,43 @@ fn main() {
                         Some(a) => (a.name.clone(), a.path()),
                         None => ("settings".to_string(), "/apps/settings".to_string()),
                     };
+                    if s.apps.get(i).is_some_and(edit::open_suggestion){continue;}
                     println!("home: opening {}", name);
-                    let answer = violet::sys(&format!("open {path}"));
+                    let origin = home.tile_rect(i).filter(|_| !home.searching);
+                    let command = origin.map_or_else(|| format!("open {path}"), |r|
+                        format!("open {path} {} {} {} {}", r.x0, r.y0, r.width(), r.height()));
+                    let answer = violet::sys(&command);
                     if answer != "ok" {
                         println!("home: open {} -> {}", path, answer);
                         let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
                         s.launch_error = Some(format!("Couldn’t open app · {reason}"));
-                        draw(&mut c, &mut s, &art, &glance, &mut screen);
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
                     }
                 }
             }
+            Ok(e) if home.searching && violet::keyboard::from_event(&e).is_some() => {
+                let key = violet::keyboard::from_event(&e).unwrap();
+                if key == violet::keyboard::Key::Go {
+                    if let Some(i) = home.first_result(&s.apps) { if !edit::open_suggestion(&s.apps[i]){let _ = violet::sys(&format!("open {}", s.apps[i].path()));} }
+                } else { home.keyboard.press(key, &mut home.query, 256); }
+                draw(&mut c, &mut s, &home, &glance, &mut screen);
+            }
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
+        }
+        if focused {
+            if let Some(p) = pull.as_mut() {
+                if p.target.is_some() {
+                    if p.step() {
+                        pull = None;
+                        draw(&mut c,&mut s,&home,&glance,&mut screen);
+                    } else {
+                        p.draw(&mut c, &mut home, &s, &fonts);
+                        screen.show(&c, pull::area());
+                    }
+                }
+                continue;
+            }
         }
         while let Ok(result) = glances.try_recv() {
             match result {
@@ -354,55 +589,45 @@ fn main() {
                 }
             }
             if focused {
-                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                draw(&mut c, &mut s, &home, &glance, &mut screen);
             }
         }
         if !focused {
             continue;
         }
-        // Sync with top-bar voice ear taps and live Agent audio levels every 120 ms while focused,
-        // keeping foreground redraws tiny (only the 244x244 halo at ~8 FPS) so background Agent audio
-        // gets full single-core CPU priority.
-        let mut dock_dirty = false;
-        let mut halo_dirty = false;
-        if last_agent.elapsed() >= Duration::from_millis(120) {
-            last_agent = Instant::now();
-            let prev_phase = s.agent.phase;
-            let prev_line = s.agent.line.clone();
-            let prev_level = s.agent.level;
-            poll_agent(&mut s, false);
-            if s.agent.phase != prev_phase || s.agent.line != prev_line {
-                dock_dirty = true;
-            } else if s.agent.level != prev_level {
-                halo_dirty = true;
+        // Poll handset services on the worker, away from finger tracking.
+        if !home.editing && !home.searching && drag.as_ref().is_some_and(|d| !d.moved && d.tile.is_some() && d.began.elapsed()>=Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64)){
+            home.editing=true;s.pressed=None;println!("home: editing");draw(&mut c,&mut s,&home,&glance,&mut screen);
+        }
+        if home.editing && home.lifted.is_none() && tremble.elapsed()>=Duration::from_millis(70){
+            tremble=Instant::now();home.motion_ms=boot_at.elapsed().as_secs_f64()*1000.;
+            let tiles=Rect::new(0,violet::faceplate::px(bento::GRID_Y),violet::W as i32,violet::H as i32);home.draw(&mut c,&fonts,&s,tiles);screen.show(&c,tiles);
+        }
+        if drag.is_some() || home.keyboard.pressed.is_some() { continue; }
+        if !polling {
+            let full = last_status.elapsed() >= Duration::from_secs(2);
+            if full || last_agent.elapsed() >= Duration::from_millis(if s.agent.active() { 120 } else { 500 }) {
+                if full { last_status = Instant::now(); }
+                last_agent = Instant::now();
+                polling = requests.send((full, s.clone())).is_ok();
             }
         }
-        if s.agent.animating() || s.wifi == ui::WifiStatus::Loading {
-            s.anim_tick = s.anim_tick.wrapping_add(1);
-            if s.agent.animating() {
-                halo_dirty = true;
+        if !home.searching && !home.editing && s.sheet.is_none() {
+            let before = home.motion_ms;
+            home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
+            for i in 0..s.apps.len() {
+                if let Some(r) = home.changed_picture(&s, i, before) {
+                    home.draw(&mut c, &fonts, &s, r);
+                    screen.show(&c, r);
+                }
             }
-            if s.wifi == ui::WifiStatus::Loading {
-                let r = ui::region(&s, ui::WIFI);
-                ui::draw_clipped(&mut c, &fonts, &art, &s, r);
-                screen.show(&c, r);
-            }
-        }
-        if dock_dirty {
-            let r = ui::region(&s, ui::MIC);
-            ui::draw_clipped(&mut c, &fonts, &art, &s, r);
-            screen.show(&c, r);
-        } else if halo_dirty {
-            let r = ui::mic_halo_region();
-            ui::draw_clipped(&mut c, &fonts, &art, &s, r);
-            screen.show(&c, r);
         }
         if last_fetch.elapsed() > Duration::from_secs(if online { 3600 } else { 60 }) {
             last_fetch = Instant::now();
             refresh();
         }
-        if last_status.elapsed() > Duration::from_secs(2) {
-            last_status = Instant::now();
+        if let Ok((full, update)) = snapshots.try_recv() {
+            polling = false;
             let (apps, running, shield, wifi, battery, charging, listening, notice, can_lock, agent) = (
                 s.apps.clone(),
                 s.running.clone(),
@@ -415,7 +640,21 @@ fn main() {
                 s.can_lock,
                 s.agent.clone(),
             );
-            status(&mut s, &mut art);
+            s.agent = update.agent;
+            if full {
+                installed=update.apps;
+                s.apps=home.layout.visible(&installed,visit);
+                s.running = update.running;
+                s.shield = update.shield;
+                s.wifi = update.wifi;
+                s.battery = update.battery;
+                s.charging = update.charging;
+                s.listening = update.listening;
+                s.notice = update.notice;
+                s.can_lock = update.can_lock;
+                if apps != s.apps { art.prepare(&fonts, &s.apps); }
+            }
+            if apps != s.apps { home.arrange(&s.apps); }
             if wifi != ui::WifiStatus::Connected && s.wifi == ui::WifiStatus::Connected && glance.is_none() {
                 last_fetch = Instant::now();
                 refresh();
@@ -434,7 +673,7 @@ fn main() {
                 || agent != s.agent
             {
                 shown_tick = tick;
-                draw(&mut c, &mut s, &art, &glance, &mut screen);
+                draw(&mut c, &mut s, &home, &glance, &mut screen);
             }
         }
     }
@@ -548,7 +787,7 @@ mod preview {
     fn grid_order() {
         let apps = ui::apps("scorekeeper\tScorekeeper\nsettings\tSettings\nhome\tHome\nmusic\tMusic\nladybird\tLadybird\n");
         let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["ladybird", "music", "settings", "scorekeeper"]);
-        assert_eq!(apps[2].title, "Settings");
+        assert_eq!(names, ["music", "settings", "ladybird", "scorekeeper"]);
+        assert_eq!(apps[1].title, "Settings");
     }
 }

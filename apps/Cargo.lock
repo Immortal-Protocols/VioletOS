@@ -36,6 +36,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
+name = "atlas"
+version = "0.1.0"
+dependencies = [
+ "violet",
+]
+
+[[package]]
 name = "bitchat"
 version = "0.1.0"
 dependencies = [
@@ -58,6 +65,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
+name = "calculator"
+version = "0.1.0"
+dependencies = [
+ "violet",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -72,6 +86,21 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "chess"
+version = "0.1.0"
+dependencies = [
+ "violet",
+]
+
+[[package]]
+name = "compass"
+version = "0.1.0"
+dependencies = [
+ "atlas",
+ "violet",
+]
 
 [[package]]
 name = "core_detect"
@@ -142,6 +171,14 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "faceplate-notes"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "violet",
+]
 
 [[package]]
 name = "fiat-crypto"
@@ -237,10 +274,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "health"
+version = "0.1.0"
+dependencies = [
+ "violet",
+]
+
+[[package]]
 name = "home"
 version = "0.1.0"
 dependencies = [
  "jpeg-decoder",
+ "serde",
+ "serde_json",
  "violet",
 ]
 
@@ -287,6 +333,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
 dependencies = [
  "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "maps"
+version = "0.1.0"
+dependencies = [
+ "atlas",
+ "violet",
 ]
 
 [[package]]
@@ -372,6 +426,16 @@ name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+
+[[package]]
+name = "recorder"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "violet",
+]
 
 [[package]]
 name = "ring"
@@ -524,6 +588,13 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sounds"
+version = "0.1.0"
+dependencies = [
+ "violet",
+]
+
+[[package]]
+name = "store"
 version = "0.1.0"
 dependencies = [
  "violet",

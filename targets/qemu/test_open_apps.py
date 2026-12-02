@@ -66,15 +66,6 @@ def count(line):
 def tap(x, y):
     os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
     time.sleep(.15); os.write(1, bytes(6)); time.sleep(.5)
-def menu(i):
-    # Settings' grouped Swiss menu rows (apps/open/settings/src/pages.rs menu_rect).
-    groups = [(0, 3), (3, 6), (6, 10)]
-    y = 236
-    for start, end in groups:
-        if start <= i < end:
-            tap(360, y + 40 + (i - start) * 104 + 52)
-            return
-        y += 40 + (end - start) * 104 + 28
 def back():
     tap(100, 113)
 def back_to_menu(what):
@@ -84,7 +75,7 @@ def back_to_menu(what):
 
 until("Home starts", lambda: "home: ready" in everything(), 90)
 time.sleep(2)
-tap(*ICONS["settings"])
+open_icon("settings")
 until("Settings starts", lambda: "settings: ready" in everything(), 60)
 if STAGE == "second":
     if "settings: ready, city=Tokyo" not in everything():
@@ -92,22 +83,22 @@ if STAGE == "second":
     print("settings: Tokyo kept across the restart", file=sys.stderr)
     sys.exit(0)
 time.sleep(1)
-menu(4)  # Date & Time
+settings_open("Date & Time")
 until("Date & Time opens", lambda: "settings: Time" in everything())
 tap(193, 280 + 8 * 112 + 49)  # Tokyo, the left column's ninth row (CITY_TOP=280, CITY_ROW=112)
 until("Tokyo chosen", lambda: "settings: time city Tokyo" in everything())
 back_to_menu("back on the menu")
-menu(0)  # Wi-Fi
+settings_open("Wi-Fi")
 until("Wi-Fi scans", lambda: "wifi: found" in everything(), 30)
 print("settings:", [l for l in everything().splitlines() if "wifi: found" in l][-1], file=sys.stderr)
 back_to_menu("back on the menu again")
-menu(6)  # Agent Apps (SYSTEM group index 6)
+settings_open("Applications")
 until("Agent Apps opens", lambda: "settings: AgentApps" in everything())
 back_to_menu("back on the menu once more")
-back()  # ‹ Home
+leave_to_home(lambda: _drag(1588, 840))
 time.sleep(1)
 if "music" in ICONS:
-    tap(*ICONS["music"])
+    open_icon("music")
     until("Music starts", lambda: "music: Locomo Music starting" in everything(), 60)
     print("music: started from Home", file=sys.stderr)
 time.sleep(2)  # the runtime writes /data back on its next pass
@@ -131,8 +122,6 @@ FILES = {"aarch32": ("zImage", "handoff.dtb", "entry.bin", "initfs.cpio"),
 
 with TemporaryDirectory() as tmp:
     viewer = Path(tmp) / "input.py"
-    viewer.write_text(SCRIPT)
-    viewer.chmod(0o755)
     original = run.IMAGES[ARCH]
     if not (original / "initfs.cpio").exists():
         raise SystemExit("Build the QEMU image first (make " + ("qemu-image)." if ARCH == "aarch64" else "qemu32-image)."))
@@ -146,6 +135,8 @@ with TemporaryDirectory() as tmp:
         run.IMAGE = image
     else:
         run.IMAGES[ARCH] = image
+    viewer.write_text(home_grid.viewer(SCRIPT, (original / "initfs.cpio").read_bytes()))
+    viewer.chmod(0o755)
     apps = home_grid.apps((original / "initfs.cpio").read_bytes())
     icons = {name: home_grid.icon(i, apps) for i, name in enumerate(apps)}
     os.environ["OPEN_ICONS"] = json.dumps(icons)

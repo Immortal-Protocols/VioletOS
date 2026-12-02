@@ -818,13 +818,13 @@ fn sync_voice(d: &mut Display, p: &mut Phone, flags: u32, title: &str, v_flags: 
 }
 
 #[test]
-fn voice_glow_renders_dual_ears_and_routes_short_taps() {
+fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
     let (mut d, mut p) = phone(None);
-    // Resting on Home: Display owns BAND_H with warm alabaster bg and crisp hairlines at y = 35.
+    // The resting band has no horizon lines across it.
     sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", 0, 0, 0);
     assert_eq!(p.pixel(150, 10), ui::HOME_BAND_BG);
-    assert_eq!(p.pixel(150, 35), ui::VOICE_REST_COLOR);
-    assert_eq!(p.pixel(560, 35), ui::VOICE_REST_COLOR);
+    assert_eq!(p.pixel(150, 35), ui::HOME_BAND_BG);
+    assert_eq!(p.pixel(560, 35), ui::HOME_BAND_BG);
     assert_eq!(p.pixel(360, 35), ui::HOME_BAND_BG, "center camera gap stays clear");
 
     // Dump preview band strips when DUMP_VOICE_GLOW_DIR is set for visual QA.
@@ -886,20 +886,16 @@ fn voice_glow_renders_dual_ears_and_routes_short_taps() {
         sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE, 210, 200);
     }
     assert!(d.next_tick_ms(p.now, false).is_some_and(|ms| ms <= 50), "animates smoothly while active");
-    let left_px = p.pixel(60, 12);
-    let right_px = p.pixel(660, 12);
-    let (lr, lg, lb) = ((left_px >> 16) & 0xff, (left_px >> 8) & 0xff, left_px & 0xff);
-    let (rr, rg, rb) = ((right_px >> 16) & 0xff, (right_px >> 8) & 0xff, right_px & 0xff);
-    assert!(lr > lg && lg > lb, "left ear should be warm orange-amber, got rgb({lr},{lg},{lb})");
-    assert!(rb > rg && rg > rr, "right ear should be cool cobalt-cyan, got rgb({rr},{rg},{rb})");
+    assert_eq!(p.pixel(160, 32), 0xffe0683a, "left bars use the agent's accent");
+    assert_eq!(p.pixel(668, 32), 0xff1e1e1d, "right bars use voice ink");
     assert_eq!(p.pixel(360, 12), ui::HOME_BAND_BG, "center camera cutout stays untouched");
     dump("voice_home_both", &p);
 
     // Muted: left ear stays warm orange, right ear collapses to resting hairline.
     p.now += 33_000_000;
     sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE | VOICE_MUTED, 210, 200);
-    assert_eq!(p.pixel(560, 35), ui::VOICE_REST_COLOR, "muted right ear shows resting hairline");
-    assert_eq!(p.pixel(660, 12), ui::HOME_BAND_BG, "muted right ear clears glow");
+    assert_eq!(p.pixel(560, 35), ui::HOME_BAND_BG, "muted right ear shows resting hairline");
+    assert_eq!(p.pixel(668, 32), ui::HOME_BAND_BG, "muted voice clears its bars");
     dump("voice_home_muted", &p);
 
     // Dark app with active dual glow: both glows render cleanly over dark BAND_BG.

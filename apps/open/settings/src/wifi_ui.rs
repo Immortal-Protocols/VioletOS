@@ -3,32 +3,33 @@
 use std::f32::consts::PI;
 
 use violet::wifi::{Network, Security};
-use violet::{mix, rgb, Canvas, Color, Fonts, Rect, H, W};
+use violet::{mix, Canvas, Color, Fonts, Rect, H, W};
 
 use violet::keyboard::{self, Keyboard};
 
 // Swiss Editorial Light palette
-const BACKGROUND: Color = rgb(246, 245, 241);
-const PANEL: Color = rgb(255, 255, 255);
-const CARD_BORDER: Color = rgb(231, 229, 222);
-const INK: Color = rgb(21, 21, 20);
-const MUTED: Color = rgb(109, 107, 100);
-const ACCENT: Color = rgb(43, 80, 216);
-const GREEN: Color = rgb(31, 122, 76);
-pub const ALERT: Color = rgb(200, 56, 56);
-const ROW_PRESSED: Color = rgb(234, 232, 225);
+const BACKGROUND: Color = violet::faceplate::palette::CHASSIS;
+const PANEL: Color = violet::faceplate::palette::KEY;
+const INK: Color = violet::faceplate::palette::INK_1;
+const MUTED: Color = violet::faceplate::palette::INK_2;
+const ACCENT: Color = violet::faceplate::palette::ACCENT;
+const GREEN: Color = violet::faceplate::palette::ACTIVE;
+pub const ALERT: Color = violet::faceplate::palette::FAULT;
+const ROW_PRESSED: Color = violet::faceplate::palette::KEY_PRESSED;
 
 fn swiss_slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
-    c.round_rect(r, radius, CARD_BORDER);
-    c.round_rect(r.inset(1), (radius - 1.0).max(1.0), bg);
+    c.round_rect(r, radius, bg);
 }
 
 // The list page.
-pub const CARD: Rect = Rect::new(40, 220, W as i32 - 40, 360);
-pub const LIST_TOP: i32 = 440;
+pub const CARD: Rect = Rect::new(24, 344, W as i32 - 24, 456);
+pub const LIST_TOP: i32 = 552;
 pub const LIST_BOTTOM: i32 = 1410;
-pub const ROW_H: i32 = 128;
-pub const SCAN: Rect = Rect::new(60, 1440, W as i32 - 60, 1550);
+pub const ROW_H: i32 = 112;
+pub fn scan_rect(count:usize)->Rect {
+    let y=(LIST_TOP + count.max(1) as i32*ROW_H).min(LIST_BOTTOM) + 48;
+    Rect::new(24,y,W as i32-24,y+112)
+}
 // The password page.
 pub const FIELD: Rect = Rect::new(40, 280, W as i32 - 40, 390);
 pub const SHOW: Rect = Rect::new(W as i32 - 170, 296, W as i32 - 56, 374);
@@ -141,7 +142,7 @@ impl View<'_> {
 
 pub fn row_rect(i: usize, scroll: i32) -> Rect {
     let y = LIST_TOP + i as i32 * ROW_H - scroll;
-    Rect::new(40, y, W as i32 - 40, y + ROW_H - 12)
+    Rect::new(24, y, W as i32 - 24, y + ROW_H)
 }
 
 pub fn max_scroll(rows: usize) -> i32 {
@@ -158,13 +159,10 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
     }
 }
 
-fn back(c: &mut Canvas, f: &Fonts, v: &View, label: &str) {
+fn back(c: &mut Canvas, _f: &Fonts, v: &View, _label: &str) {
     let ink = if v.pressed == Some(Hit::Home) { ACCENT } else { INK };
-    let clean = label.replace('‹', "<");
-    f.bold(24.0).draw(c, &clean, 34, 130, ink);
-    let badge = "VIOLET OS";
-    let bw = f.bold(18.0).width(badge);
-    f.bold(18.0).draw(c, badge, W as i32 - 34 - bw, 128, MUTED);
+    super::faceplate::back_key(c, ink);
+
 }
 
 /// Wi-Fi arcs around a dot at (cx, cy); `bars` of three are lit.
@@ -197,98 +195,53 @@ fn check(c: &mut Canvas, cx: f32, cy: f32, ink: Color) {
     c.line(cx - 4.0, cy + 10.0, cx + 16.0, cy - 12.0, 6.0, ink);
 }
 
-fn list(c: &mut Canvas, f: &Fonts, v: &View) {
-    let (name, sub) = (f.medium(34.0), f.regular(25.0));
-    // The rows first; the header and footer are drawn over whatever scrolled past.
-    for (i, n) in v.nets.iter().enumerate() {
-        let r = row_rect(i, v.scroll);
-        if r.y1 < LIST_TOP || r.y0 > LIST_BOTTOM {
-            continue;
+fn list(c: &mut Canvas, old: &Fonts, v: &View) {
+    use violet::faceplate::{self as fp, palette, tokens::text, Typography};
+    thread_local! { static TYPE: Typography = Typography::load(); }
+    TYPE.with(|f| {
+        back(c, old, v, "Settings");
+        f.label(c,text::READOUT_MD,"Wi-Fi",24.,96.,INK);
+        fp::plate(c,CARD,PANEL);
+        f.label(c,text::LABEL,"Wi-Fi",28.,190.,INK);
+        let status = if let Some(message)=v.message {message}
+            else if v.busy==Some("leaving") {"Disconnecting…"}
+            else if v.joining.is_some() {"Connecting…"}
+            else if v.hosting {"Phone Internet"}
+            else if v.state.connected!=0 {if v.connected_name.is_empty() {"Connected"} else {&v.connected_name}}
+            else {"Not connected"};
+        c.set_clip(fp::bounds(128.,172.,204.,56.));
+        f.label(c,text::CAPTION,status,(332.-f.width(text::CAPTION,status)).max(128.),192.,MUTED);
+        c.reset_clip();
+        f.label(c,text::CAPTION,"Networks",24.,251.,MUTED);
+        let bottom=(LIST_TOP+ROW_H*v.nets.len().max(1) as i32).min(LIST_BOTTOM);
+        let group=Rect::new(24,LIST_TOP,W as i32-24,bottom);
+        fp::plate(c,group,PANEL);
+        if v.nets.is_empty() {
+            f.label(c,text::LABEL,if v.busy==Some("scanning") {"Looking for networks…"} else {"No networks found"},28.,294.,MUTED);
         }
-        let pressed = v.pressed == Some(Hit::Row(i));
-        let bg = if pressed { ROW_PRESSED } else { PANEL };
-        swiss_slab(c, r, 22.0, bg);
-        let here = v.state.is_joined(n);
-        let joining = v.joining == Some(n.id);
-        let supported = n.security != Security::Other;
-        signal(c, 96.0, (r.y0 + 70) as f32, 0.9, 3, if here { ACCENT } else if supported { INK } else { MUTED }, mix(MUTED, bg, 0.5));
-        if n.security != Security::Open {
-            lock(c, 120.0, (r.y0 + 80) as f32, if supported { INK } else { MUTED }, bg);
+        for (i,net) in v.nets.iter().enumerate(){
+            let row=row_rect(i,v.scroll);
+            if !row.touches(group){continue;}
+            c.set_clip(row.intersect(group));
+            let y=row.y0 as f32 / 2.;
+            if v.pressed==Some(Hit::Row(i)){fp::plate(c,row,ROW_PRESSED);}
+            let joined=v.state.is_joined(net);
+            let ink=if net.security==Security::Other {MUTED}else{INK};
+            fp::icon(c,"wifi",28.,y+18.,20.,if joined{palette::ACTIVE}else{MUTED});
+            c.set_clip(group.intersect(fp::bounds(64.,y,172.,56.)));
+            f.label(c,text::LABEL,&net.name(),64.,y+18.,ink);
+            c.set_clip(row.intersect(group));
+            let detail=if joined {"Connected"} else if v.joining==Some(net.id) {"Joining…"} else if v.is_saved(&net.ssid) {"Saved"}
+                else if net.security==Security::Open {"open"} else {"secured"};
+            f.label(c,text::CAPTION,detail,304.-f.width(text::CAPTION,detail),y+20.,MUTED);
+            fp::icon(c,if joined{"check"}else{"chevron-right"},316.,y+20.,16.,MUTED);
         }
-        let x = 160;
-        name.draw(c, &name.fit(&n.name(), r.x1 - x - 90), x, r.y0 + 54, if supported { INK } else { MUTED });
-        let mut parts: Vec<&str> = Vec::new();
-        let state = if here {
-            "Connected"
-        } else if joining {
-            "Connecting…"
-        } else if v.is_saved(&n.ssid) {
-            "Saved"
-        } else {
-            ""
-        };
-        if !state.is_empty() {
-            parts.push(state);
-        }
-        parts.push(n.security.label());
-        if !n.band().is_empty() {
-            parts.push(n.band());
-        }
-        sub.draw(c, &parts.join(" · "), x, r.y0 + 94, if here { ACCENT } else { MUTED });
-        let (cx, cy) = ((r.x1 - 50) as f32, (r.y0 + r.height() / 2) as f32);
-        if joining {
-            spinner(c, cx, cy, 18.0, v.phase, ACCENT);
-        } else if here {
-            check(c, cx, cy, ACCENT);
-        } else if supported {
-            c.line(cx - 6.0, cy - 14.0, cx + 6.0, cy, 4.0, MUTED);
-            c.line(cx + 6.0, cy, cx - 6.0, cy + 14.0, 4.0, MUTED);
-        }
-    }
-    if v.nets.is_empty() {
-        let text = if v.busy == Some("scanning") { "Looking for networks…" } else { "No networks found" };
-        f.medium(30.0).centered(c, text, 0, W as i32, LIST_TOP + 120, MUTED);
-    }
-    c.fill(Rect::new(0, 0, W as i32, LIST_TOP - 6), BACKGROUND);
-    c.fill(Rect::new(0, LIST_BOTTOM + 6, W as i32, H as i32), BACKGROUND);
-    back(c, f, v, "‹ Settings");
-    f.regular(48.0).draw(c, "Wi-Fi", 40, 180, INK);
-
-    // The status card.
-    swiss_slab(c, CARD, 24.0, PANEL);
-    let (title, line) = (f.bold(34.0), f.medium(26.0));
-    let joining = v.joining.and_then(|id| v.nets.iter().find(|n| n.id == id));
-    let (head, detail, on) = if let Some(n) = joining {
-        ("Connecting…".to_string(), n.name(), true)
-    } else if v.busy == Some("leaving") {
-        ("Disconnecting…".to_string(), v.connected_name.clone(), true)
-    } else if v.hosting {
-        ("Phone Internet is on".to_string(), "Choose a network to use Wi-Fi instead".to_string(), true)
-    } else if v.state.connected != 0 {
-        let n = if v.connected_name.is_empty() { "Online".to_string() } else { v.connected_name.clone() };
-        ("Connected".to_string(), v.message.map_or(n, String::from), true)
-    } else {
-        ("Not connected".to_string(), v.message.unwrap_or("Choose a network below").to_string(), false)
-    };
-    signal(c, 112.0, 312.0, 1.3, if on { 3 } else { 0 }, if on { ACCENT } else { MUTED }, mix(MUTED, PANEL, 0.5));
-    if joining.is_some() || v.busy == Some("leaving") {
-        spinner(c, (CARD.x1 - 56) as f32, 290.0, 20.0, v.phase, ACCENT);
-    }
-    title.draw(c, &title.fit(&head, CARD.x1 - 200 - 100), 200, 280, INK);
-    let err = v.message.is_some() && joining.is_none() && v.state.connected == 0;
-    let tint = if err { ALERT } else if on && joining.is_none() { ACCENT } else { MUTED };
-    line.draw(c, &line.fit(&detail, CARD.x1 - 230), 200, 326, tint);
-
-    let small = f.medium(23.0);
-    small.draw(c, "NETWORKS", 48, LIST_TOP - 22, MUTED);
-    if v.busy == Some("scanning") {
-        spinner(c, (W - 62) as f32, (LIST_TOP - 31) as f32, 12.0, v.phase, MUTED);
-    }
-
-    let idle = v.busy.is_none();
-    let bg = if v.pressed == Some(Hit::Scan) { ROW_PRESSED } else { PANEL };
-    let label = if v.busy == Some("scanning") { "Scanning…" } else { "Scan again" };
-    violet::button(c, &f.bold(34.0), SCAN, label, bg, if idle { INK } else { MUTED });
+        c.reset_clip();
+        let scan=scan_rect(v.nets.len());
+        fp::plate(c,scan,if v.pressed==Some(Hit::Scan){ROW_PRESSED}else{PANEL});
+        f.label(c,text::LABEL,if v.busy==Some("scanning"){"Scanning…"}else{"Scan again"},28.,scan.y0 as f32/2.+18.,INK);
+        fp::home_indicator(c);
+    });
 }
 
 fn password(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, text: &str, show: bool, error: Option<&str>) {

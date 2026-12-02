@@ -85,10 +85,12 @@ pub enum Cap {
     /// between read+execute and read+write, never both (runtime/open/vma.rs
     /// PROT_JIT), as a JavaScript JIT needs.
     Jit = 10,
+    /// Foreground-only access to the handset location fix.
+    Location = 11,
 }
 
 /// Each capability and its word in a manifest.
-pub const CAPS: [(Cap, &str); 10] = [
+pub const CAPS: [(Cap, &str); 11] = [
     (Cap::Net, "net"),
     (Cap::AudioOut, "audio-out"),
     (Cap::Mic, "mic"),
@@ -99,6 +101,7 @@ pub const CAPS: [(Cap, &str); 10] = [
     (Cap::System, "system"),
     (Cap::InstallApps, "install-apps"),
     (Cap::Jit, "jit"),
+    (Cap::Location, "location"),
 ];
 
 impl Cap {
@@ -129,7 +132,8 @@ pub const CONSENT: u16 = 1 << Cap::InstallApps as u8
     | 1 << Cap::Mic as u8
     | 1 << Cap::Camera as u8
     | 1 << Cap::Bluetooth as u8
-    | 1 << Cap::Jit as u8;
+    | 1 << Cap::Jit as u8
+    | 1 << Cap::Location as u8;
 
 /// Where the running program's bytes came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,22 +1,21 @@
 //! Settings pages — Swiss Editorial Light design matching VioletOS Home & App Store.
-use violet::{mix, rgb, Canvas, Color, Fonts, Rect, CITIES, W};
+use violet::{mix, Canvas, Color, Fonts, Rect, CITIES, W};
 
 // Swiss Editorial Light tokens
-const BG_ALABASTER: Color = rgb(246, 245, 241);
-const CARD_WHITE: Color = rgb(255, 255, 255);
-const CARD_BORDER: Color = rgb(231, 229, 222);
-const DIVIDER: Color = rgb(228, 226, 218);
-const HERO_DARK: Color = rgb(28, 29, 34);
-const INK: Color = rgb(21, 21, 20);
-const INK_BODY: Color = rgb(71, 70, 66);
-const MUTED: Color = rgb(109, 107, 100);
-const DIM: Color = rgb(172, 170, 162);
-const OPEN_BG: Color = rgb(234, 232, 225);
-const COBALT: Color = rgb(43, 80, 216);
-const GOOD: Color = rgb(31, 122, 76);
-const AMBER: Color = rgb(224, 122, 22);
-const DANGER: Color = rgb(200, 56, 56);
-const VERMILION: Color = rgb(217, 83, 47);
+const BG_ALABASTER: Color = violet::faceplate::palette::CHASSIS;
+const CARD_WHITE: Color = violet::faceplate::palette::KEY;
+const DIVIDER: Color = violet::faceplate::palette::RECESS;
+const HERO_DARK: Color = violet::faceplate::palette::STRONG;
+const INK: Color = violet::faceplate::palette::INK_1;
+const INK_BODY: Color = violet::faceplate::palette::INK_2;
+const MUTED: Color = violet::faceplate::palette::INK_2;
+const DIM: Color = violet::faceplate::palette::INK_3;
+const OPEN_BG: Color = violet::faceplate::palette::KEY_PRESSED;
+const COBALT: Color = violet::faceplate::palette::ACCENT;
+const GOOD: Color = violet::faceplate::palette::ACTIVE;
+const AMBER: Color = violet::faceplate::palette::ACCENT;
+const DANGER: Color = violet::faceplate::palette::FAULT;
+const VERMILION: Color = violet::faceplate::palette::FAULT;
 
 const BACK_BOX: Rect = Rect::new(28, 92, 240, 146);
 
@@ -245,17 +244,14 @@ fn relay_usable(s: &Status) -> bool {
 }
 
 fn swiss_card(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
-    c.round_rect(r, radius, CARD_BORDER);
-    c.round_rect(r.inset(1), (radius - 1.0).max(1.0), bg);
+    c.round_rect(r, radius, bg);
 }
 
-fn header(c: &mut Canvas, f: &Fonts, v: &View, back: &str, title: &str) {
+fn header(c: &mut Canvas, f: &Fonts, v: &View, _back: &str, title: &str) {
     // Notch-safe top bar (y = 92..146, cleanly below teardrop camera at y = 0..84)
     let ink = if v.pressed == Some(Hit::Back) { COBALT } else { INK };
-    f.bold(24.0).draw(c, back, PAD_X, 130, ink);
-    let badge = "VIOLET OS";
-    let bw = f.bold(18.0).width(badge);
-    f.bold(18.0).draw(c, badge, W as i32 - PAD_X - bw, 128, MUTED);
+    super::faceplate::back_key(c, ink);
+
     f.bold(48.0).draw(c, title, PAD_X, 204, INK);
 }
 

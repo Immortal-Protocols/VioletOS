@@ -1,6 +1,92 @@
 // Common interface implemented by both RoseAgent (local MLX + RoseOS)
 // and BroAgent (pixel-voice / OpenAI Live + Codex over loopback WebSocket).
 import Foundation
+import AVFoundation
+import Speech
+
+/// Receives only PCM explicitly tagged for the phone's editable dictation field.
+final class HandsetDictation {
+    private var id: UInt32?
+    private var task: SFSpeechRecognitionTask?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var heard = ""
+    private var ending = false
+    private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)!
+
+    func cancel() {
+        id = nil
+        task?.cancel()
+        task = nil
+        request = nil
+        heard = ""
+        ending = false
+    }
+
+    func cancel(_ token: UInt32) {
+        if id == token { cancel() }
+    }
+
+    func begin(_ token: UInt32, reply: @escaping ([String: Any]) -> Void) {
+        cancel()
+        id = token
+        func finish(_ error: String? = nil) {
+            guard self.id == token else { return }
+            var packet: [String: Any] = ["t": "dictation", "id": token, "final": true, "text": self.heard]
+            if let error { packet["error"] = error }
+            self.cancel()
+            reply(packet)
+        }
+        SFSpeechRecognizer.requestAuthorization { status in
+            DispatchQueue.main.async {
+                guard self.id == token, !self.ending else { return }
+                guard status == .authorized, let recognizer = SFSpeechRecognizer(),
+                      recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
+                    finish("On-device dictation is unavailable on this Mac")
+                    return
+                }
+                let request = SFSpeechAudioBufferRecognitionRequest()
+                request.requiresOnDeviceRecognition = true
+                request.shouldReportPartialResults = true
+                self.request = request
+                self.task = recognizer.recognitionTask(with: request) { result, error in
+                    DispatchQueue.main.async {
+                        guard self.id == token else { return }
+                        if let result { self.heard = result.bestTranscription.formattedString }
+                        if result?.isFinal == true || error != nil {
+                            finish(error == nil || !self.heard.isEmpty ? nil : "Couldn’t transcribe this recording")
+                        } else {
+                            reply(["t": "dictation", "id": token, "text": self.heard])
+                        }
+                    }
+                }
+                reply(["t": "dictation", "id": token, "ready": true])
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90) { finish() }
+    }
+
+    func append(_ token: UInt32, pcm: Data) {
+        guard id == token, !ending, let request, !pcm.isEmpty,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(pcm.count / 2)),
+              let dest = buffer.int16ChannelData?.pointee else { return }
+        buffer.frameLength = buffer.frameCapacity
+        pcm.copyBytes(to: UnsafeMutableRawBufferPointer(start: dest, count: Int(buffer.frameLength) * 2))
+        request.append(buffer)
+    }
+
+    func end(_ token: UInt32, reply: @escaping ([String: Any]) -> Void) {
+        guard id == token, !ending else { return }
+        ending = true
+        request?.endAudio()
+        // Some local recognizers wait for silence after endAudio.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            guard self.id == token else { return }
+            let text = self.heard
+            self.cancel()
+            reply(["t": "dictation", "id": token, "final": true, "text": text])
+        }
+    }
+}
 
 enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
     case rose

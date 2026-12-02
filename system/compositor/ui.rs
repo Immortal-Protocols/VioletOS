@@ -15,8 +15,10 @@ pub const ACCENT: u32 = 0xffd1b0fe;
 pub const ALERT: u32 = 0xffff5a5f;
 pub const OK_GREEN: u32 = 0xff6ee7a8;
 pub const AMBER: u32 = 0xffeeb264;
-pub const BAND_BG: u32 = 0xff0c0a10;
-pub const HOME_BAND_BG: u32 = 0xfff6f5f1;
+#[path="status_band.rs"]
+mod status_band;
+pub const BAND_BG: u32 = status_band::colors::CHASSIS;
+pub const HOME_BAND_BG: u32 = BAND_BG;
 pub const HOME_MIC_GREEN: u32 = 0xff1f7a4c;
 /// Pixel V10 dual-ear top-band layout around the centered front camera cutout.
 pub const VOICE_LEFT_END: u32 = 304;
@@ -32,6 +34,8 @@ const VOICE_GRID_COLS: usize = (VOICE_EAR_W as usize / VOICE_CELL as usize) + 1;
 /// Voice glow parameters passed from Display to `band_app`.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct VoiceRender {
+    pub out_history: [u8; 12],
+    pub in_history: [u8; 12],
     pub active: bool,
     pub muted: bool,
     pub out_env: f32,
@@ -450,26 +454,9 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
     lamps(p, indicators, 290, 362);
 }
 
-/// The band over an app: its name as the Open Runtime gives it (the image's
-/// title, or its file name with INSTALLED for one the Agent installed),
-/// the Pixel V10 dual-ear voice glow / resting hairlines, and MIC and CAM.
-pub fn band_app<B: Hardware>(p: &mut Pen<B>, title: &[u8], installed: bool, indicators: u32, voice: &VoiceRender) {
-    if !installed && title.eq_ignore_ascii_case(b"Home") {
-        draw_voice_band(p, voice, 34, HOME_BAND_BG, VOICE_REST_COLOR);
-        if indicators & 1 != 0 {
-            p.text(W - 16 - 3 * 18, 44, b"MIC", 3, HOME_MIC_GREEN);
-        }
-        if indicators & 2 != 0 {
-            p.text(W - 16 - 7 * 18, 44, b"CAM", 3, ALERT);
-        }
-        return;
-    }
-    draw_voice_band(p, voice, 17, BAND_BG, VOICE_REST_DARK);
-    p.text(16, 44, title, 3, INK);
-    if installed {
-        p.text(16 + (title.len() as u32 + 1) * 18, 47, b"INSTALLED", 2, AMBER);
-    }
-    lamps(p, indicators, W - 16 - 3 * 18, W - 16 - 7 * 18);
+/// The app's name and origin are also retained for system permission prompts.
+pub fn band_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender) {
+    status_band::paint(p, status, indicators, voice);
 }
 
 /// The lock screen or the passcode pad, below the band. `wait`: seconds of

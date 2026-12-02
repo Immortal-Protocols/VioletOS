@@ -4,9 +4,11 @@
 //! and Mac-powered song generation.
 mod library;
 mod player;
+mod synth;
 mod style;
 mod sync;
 mod ui;
+mod faceplate;
 
 use library::{Track, STATIONS};
 use std::collections::HashSet;
@@ -43,6 +45,7 @@ fn compute_filtered(tracks: &[Track], view: &View, query: &str) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, tr)| {
             let matches_view = match view {
+                View::Playlist(PlaylistKind::Tape(name)) => tr.station == *name,
                 View::Playlist(PlaylistKind::Favorites) => tr.favorite,
                 View::Playlist(PlaylistKind::AllSongs) => true,
                 View::Playlist(PlaylistKind::Station(si)) => {
@@ -97,11 +100,13 @@ fn main() {
     let mut prefs = library::load_prefs();
     let mut tracks = library::load_index();
     let mut local_ids: HashSet<String> = library::scan_local_ids();
+    synth::include(&mut tracks,&mut local_ids);
     println!("music: loaded {} indexed tracks ({} local on Moto)", tracks.len(), local_ids.len());
 
     let (sync_tx, sync_rx) = sync::spawn();
     let mut player = player::Player::new().ok();
 
+    let mut face = faceplate::Music::new();
     let mut view = View::Stations;
     let mut prev_view = View::Stations;
     let mut scroll = 0.0f32;
@@ -111,6 +116,7 @@ fn main() {
     // Touch drag tracking
     let mut dragging = false;
     let mut drag_moved = false;
+    let mut tape_start = 0u64;
     let mut touch_start = (0i32, 0i32);
     let mut last_y = 0i32;
     let mut last_move = Instant::now();
@@ -156,7 +162,7 @@ fn main() {
         if let Some(tr) = tracks.iter_mut().find(|t| t.id == id) {
             tr.played = true;
         }
-        let _ = sync_tx.send(SyncCmd::MarkPlayed(id.clone()));
+        if synth::song(&id).is_none(){let _ = sync_tx.send(SyncCmd::MarkPlayed(id.clone()));}
         if local_ids.contains(&id) {
             *downloading_id = None;
             sync_msg.clear();
@@ -225,6 +231,7 @@ fn main() {
                     println!("music: synced {} tracks from Mac", new_tracks.len());
                     tracks = new_tracks;
                     local_ids = library::scan_local_ids();
+                    synth::include(&mut tracks,&mut local_ids);
                     filtered = compute_filtered(&tracks, &view, &query);
                     // Automatically sync Favorites over fast LAN on first connect!
                     if !auto_synced_favs && link == LinkMode::Lan {
@@ -326,7 +333,10 @@ fn main() {
         let has_mini = view != View::NowPlaying
             && keyboard.is_none()
             && (current_id.is_some() || downloading_id.is_some());
-        let max_sc = max_scroll_for(&view, filtered.len(), gen_picker, has_mini, keyboard.is_some());
+        let max_sc = if face.native && view == View::Stations {
+            (faceplate::tapes(&tracks).len() as f32 * 296. - if has_mini {1044.} else {1158.}).max(0.)
+        } else if face.native && matches!(view,View::Playlist(_)){(filtered.len() as f32*136. - if has_mini{976.}else{1112.}).max(0.)}
+        else {max_scroll_for(&view, filtered.len(), gen_picker, has_mini, keyboard.is_some())};
         if !dragging && velocity.abs() > 0.4 {
             let target = if view == View::Generate && gen_picker.is_some() {
                 &mut picker_scroll
@@ -347,7 +357,7 @@ fn main() {
         let is_playing = player.as_ref().is_some_and(|p| p.is_playing());
         let wait = if !focused {
             Duration::from_millis(500)
-        } else if dragging || velocity.abs() > 0.4 {
+        } else if dragging || velocity.abs() > 0.4 || (face.native && is_playing && view==View::NowPlaying) {
             Duration::from_millis(16)
         } else if is_playing && (view == View::NowPlaying || matches!(view, View::Playlist(_))) {
             Duration::from_millis(75)
@@ -375,13 +385,15 @@ fn main() {
 
             if e.kind == TOUCH_DOWN {
                 touch_start = (e.x, e.y);
+                tape_start=player.as_ref().map_or(0,|p|p.position_ms());
                 last_y = e.y;
                 last_move = Instant::now();
                 drag_moved = false;
                 velocity = 0.0;
-                vol_dragging = view == View::NowPlaying && ui::NP_VOL_BAR.inset(-16).contains(e.x, e.y);
+                let volume_bar = if face.native {violet::Rect::new(24,1480,696,1576)} else {ui::NP_VOL_BAR};
+                vol_dragging = view == View::NowPlaying && volume_bar.contains(e.x, e.y);
                 if vol_dragging {
-                    let frac = ((e.x - ui::NP_VOL_BAR.x0) as f32 / ui::NP_VOL_BAR.width() as f32).clamp(0.0, 1.0);
+                    let frac = ((e.x - if face.native {24}else{ui::NP_VOL_BAR.x0}) as f32 / if face.native {672.}else{ui::NP_VOL_BAR.width() as f32}).clamp(0.0, 1.0);
                     let lvl = (frac * 15.0).round() as u32;
                     if let Some(v) = set_volume(&format!("volume {lvl}")) {
                         volume = v;
@@ -400,7 +412,7 @@ fn main() {
                 }
             } else if e.kind == TOUCH_MOVE {
                 if vol_dragging {
-                    let frac = ((e.x - ui::NP_VOL_BAR.x0) as f32 / ui::NP_VOL_BAR.width() as f32).clamp(0.0, 1.0);
+                    let frac = ((e.x - if face.native {24}else{ui::NP_VOL_BAR.x0}) as f32 / if face.native {672.}else{ui::NP_VOL_BAR.width() as f32}).clamp(0.0, 1.0);
                     let lvl = (frac * 15.0).round() as u32;
                     if lvl != volume {
                         if let Some(v) = set_volume(&format!("volume {lvl}")) {
@@ -429,13 +441,63 @@ fn main() {
                     }
                 }
             } else if e.kind == TOUCH_UP {
+                if face.native && view==View::NowPlaying {
+                    let dx=e.x-touch_start.0;let dy=e.y-touch_start.1;
+                    if (1206..1302).contains(&touch_start.1) && dx.abs()>=4 {
+                        let duration=current_id.as_ref().and_then(|id|tracks.iter().find(|t|&t.id==id)).map_or(0,|t|t.duration_ms);
+                        let at=(tape_start as i64 - dx as i64*1000/16).clamp(0,duration as i64) as u64;
+                        if let Some(p)=&player{p.seek(at)}dirty=true;continue
+                    }
+                    if touch_start.1<1060 && dy>80 && dy.abs()>dx.abs(){view=prev_view.clone();dirty=true;continue}
+                    if (200..1020).contains(&touch_start.1) && dx.abs()>60 && dx.abs()>dy.abs(){
+                        if let Some(id)=pick_next(&queue,&current_id,prefs.shuffle,prefs.repeat,if dx<0{1}else{-1}){
+                            play_track(id,&mut tracks,&local_ids,&mut player,&mut current_id,&mut downloading_id,&sync_tx,&mut sync_msg)
+                        }dirty=true;continue;
+                    }
+                }
                 let was_tap = !drag_moved && !vol_dragging;
                 dragging = false;
                 vol_dragging = false;
                 if !was_tap {
                     continue;
                 }
-                let (x, y) = touch_start;
+                let (mut x, mut y) = touch_start;
+                if face.native && view != View::Generate {
+                    if (632..696).contains(&x) && (88..152).contains(&y) {face.native=false;dirty=true;continue}
+                    match &view {
+                        View::Stations => {
+                            if (1414..1576).contains(&y){let _=violet::faceplate::ask_agent("Generate a mixtape");continue}
+                            if has_mini && (1292..1404).contains(&y){
+                                if x>=584{if let Some(p)=player.as_mut(){p.paused.fetch_xor(true,Relaxed);}}
+                                else{prev_view=view.clone();view=View::NowPlaying}dirty=true;continue;
+                            }
+                            if y>=232 && y<1390 {
+                                let row=((y-232)as f32+scroll)as usize/296;
+                                if let Some((name,_))=faceplate::tapes(&tracks).get(row){
+                                    view=View::Playlist(PlaylistKind::Tape((*name).to_owned()));query.clear();filtered=compute_filtered(&tracks,&view,&query);scroll=0.;dirty=true
+                                }
+                            }continue
+                        }
+                        View::Playlist(_) => {
+                            if (88..152).contains(&y)&&x<100{view=View::Stations;scroll=0.;dirty=true;continue}
+                            if (1448..1576).contains(&y){let _=violet::faceplate::ask_agent(&format!("Generate a track for {}",if let View::Playlist(kind)=&view{kind.title()}else{""}));continue}
+                            if has_mini&&(1312..1440).contains(&y){if x>=584{if let Some(p)=player.as_mut(){p.paused.fetch_xor(true,Relaxed);}}else{prev_view=view.clone();view=View::NowPlaying}dirty=true;continue}
+                            if y>=328&&y<if has_mini{1304}else{1440}{if let Some(&i)=filtered.get(((y-328)as f32+scroll)as usize/136){
+                                queue=filtered.iter().map(|&j|tracks[j].id.clone()).collect();let id=tracks[i].id.clone();
+                                play_track(id,&mut tracks,&local_ids,&mut player,&mut current_id,&mut downloading_id,&sync_tx,&mut sync_msg);
+                                prev_view=view.clone();view=View::NowPlaying;dirty=true;
+                            }}continue
+                        }
+                        View::NowPlaying => {
+                            let key=if (88..152).contains(&y)&&x<100 {Some(ui::NP_COLLAPSE)}else if (1310..1472).contains(&y){
+                                Some(if x<186{ui::NP_PREV}else if x>=534{ui::NP_NEXT}else{ui::NP_PLAY})
+                            }else{None};
+                            if let Some(r)=key{x=(r.x0+r.x1)/2;y=(r.y0+r.y1)/2}else{continue}
+                        }
+                        _=>{}
+                    }
+                }
+                if !face.native && view == View::Stations && ui::HOME_BTN.contains(x,y){face.native=true;dirty=true;continue}
 
                 // Keyboard intercepts taps first
                 if let Some(kb) = keyboard.as_mut() {
@@ -609,7 +671,7 @@ fn main() {
                                     gen_picker = None;
                                     view = View::Generate;
                                 }
-                                PlaylistKind::AllSongs => {
+                                PlaylistKind::Tape(_) | PlaylistKind::AllSongs => {
                                     sync_msg = "Refreshing library…".into();
                                     let _ = sync_tx.send(SyncCmd::RefreshLibrary);
                                 }
@@ -732,7 +794,9 @@ fn main() {
         }
 
         let is_playing = player.as_ref().is_some_and(|p| p.is_playing());
-        if is_playing && last_draw.elapsed() >= Duration::from_millis(80) {
+        let player_interval=if face.native && view==View::NowPlaying{16}else{80};
+        let animate_only=!dirty && face.native && view==View::NowPlaying && is_playing;
+        if is_playing && last_draw.elapsed() >= Duration::from_millis(player_interval) {
             vinyl_angle = (vinyl_angle + 0.08) % std::f32::consts::TAU;
             eq_phase = eq_phase.wrapping_add(1);
             if view == View::NowPlaying || matches!(view, View::Playlist(_)) || current_id.is_some() {
@@ -740,7 +804,7 @@ fn main() {
             }
         }
 
-        if dirty && (dragging || velocity.abs() > 0.4 || last_draw.elapsed() >= Duration::from_millis(33)) {
+        if dirty && (dragging || velocity.abs() > 0.4 || last_draw.elapsed() >= Duration::from_millis(if face.native{16}else{33})) {
             let cur_track = current_id
                 .as_ref()
                 .and_then(|cid| tracks.iter().find(|t| &t.id == cid));
@@ -762,6 +826,7 @@ fn main() {
                 is_playing,
                 pos_ms,
                 bands,
+                level: player.as_ref().map_or(0., player::Player::level),
                 vinyl_angle,
                 eq_phase,
                 shuffle: prefs.shuffle,
@@ -777,8 +842,10 @@ fn main() {
                 gen_picker,
                 picker_scroll,
             };
-            ui::draw(&mut frame, &fonts, &state);
-            screen.show_all(&frame);
+            if animate_only{face.playback_frame(&mut frame,&state,&mut screen)}else{
+                if face.native && view != View::Generate {face.draw(&mut frame, &state)}else{ui::draw(&mut frame, &fonts, &state);}
+                screen.show_all(&frame);
+            }
             dirty = false;
             last_draw = Instant::now();
         }

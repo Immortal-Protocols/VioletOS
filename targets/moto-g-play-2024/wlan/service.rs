@@ -18,6 +18,7 @@ extern "C" {
     fn fg_platform_init() -> i32;
     fn fg_driver_start() -> i32;
     fn fg_driver_poll();
+    fn fg_location_query(owner: u32, out: *mut u8) -> i32;
     fn fg_driver_scan(start: i32) -> i32;
     fn fg_driver_join(id: u32, pmk: *const u8) -> i32;
     fn fg_driver_link() -> i32;
@@ -182,6 +183,14 @@ impl Radio {
 
     fn dispatch(&mut self, m: &Message) -> Message {
         match (m.op, m.key) {
+            (GET, LOCATION_FIX) => {
+                let mut fix = Message::result(0);
+                match unsafe { fg_location_query(m.value, fix.data.as_mut_ptr()) } {
+                    1 => { fix.value = 1; fix },
+                    0 => fix,
+                    _ => Message::error(OFFLINE),
+                }
+            }
             (GET, RADIO) => Message::result((self.available && self.enabled) as u32),
             (GET, PROFILE) => Message::result(self.connected).with_arg(self.enabled as u32),
             (GET, NETWORK) => {

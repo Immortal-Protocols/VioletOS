@@ -1,0 +1,3 @@
+caps: location
+data: lastbook-map.vmap
+tmp: .faceplate-target .faceplate-open

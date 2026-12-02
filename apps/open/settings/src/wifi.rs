@@ -481,7 +481,7 @@ impl App {
         }
         match &self.page {
             Page::List => {
-                if ui::SCAN.contains(x, y) {
+                if ui::scan_rect(self.nets.len()).contains(x, y) {
                     return Some(Hit::Scan);
                 }
                 if (ui::LIST_TOP..ui::LIST_BOTTOM).contains(&y) {

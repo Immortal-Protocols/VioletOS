@@ -115,7 +115,7 @@ mod tests {
                 // On its side: code columns run down the sensor's rows.
                 let (cx, cy) = (y as isize - y0 as isize, x as isize - x0 as isize);
                 let inside = (-12..(n * m) as isize + 12).contains(&cx) && (-12..(n * m) as isize + 12).contains(&cy);
-                let dark = inside && cx >= 0 && cy >= 0 && q.get_module((cx as usize / m) as i32, (n - 1 - cy as usize / m) as i32);
+                let dark = inside && cx >= 0 && cy >= 0 && q.get_module((cx as usize / m) as i32, n as i32 - 1 - (cy as usize / m) as i32);
                 seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
                 let noise = (seed >> 16) as i32 % 9 - 4;
                 let v = if !inside { light / 2 } else if dark { 18 } else { light + 40 };

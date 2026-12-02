@@ -1,35 +1,8 @@
-"""Where Home (apps/open/home/src/ui.rs) draws each app's icon, for tests that
-tap them: the built-in apps in Home's order, then the image's other titled apps."""
+"""Tap locations for the vertical Faceplate bento Home, in output pixels."""
 
-BUILT_IN = ["ladybird", "agent", "music", "bitchat", "settings"]
-MAX_APPS = 20
-# Home's category shelves (apps/open/home/src/ui.rs `layout`): one row per
-# category with apps, each a horizontally scrollable shelf (unscrolled here).
-PAD_X, TILE_SZ, COL_GAP = 30, 128, 28
-SEC_HEADER_H, ROW_STRIDE, FIRST_ROW_Y = 30, 210, 128
-
-CATEGORIES = [
-    {"locomo", "music", "afterglow", "kino", "podcasts", "books", "ladybird", "news", "radio", "wiki", "reader"},
-    {"hypernova", "moonlander", "orbit", "stack", "meld", "bastion", "skybreak", "violetcity", "dice", "scorekeeper"},
-    {"agent", "violet-repos", "notes", "calendar", "mail", "tasks", "docs", "terminal", "files", "calculator", "tips",
-     "wifispeed", "example"},
-    None,  # PERSONAL: everything else
-    {"buzz", "phone", "contacts", "messages", "signal", "social", "chat"},
-]
-RANKS = {
-    "locomo": 0, "music": 0, "afterglow": 1, "kino": 2, "podcasts": 3, "books": 4, "ladybird": 5,
-    "hypernova": 0, "moonlander": 1, "orbit": 2, "stack": 3, "meld": 4, "bastion": 5, "skybreak": 6, "violetcity": 7,
-    "agent": 0, "violet-repos": 1, "notes": 2,
-    "obskura": 0, "settings": 1, "photosync": 2, "themes": 3, "sounds": 4,
-    "buzz": 0, "phone": 1, "contacts": 2,
-}
-
-
-def _category(name):
-    for k, names in enumerate(CATEGORIES):
-        if names is not None and name in names:
-            return k
-    return 3
+ORDER = ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps",
+         "chess", "health", "violet-repos", "store", "settings", "ladybird"]
+STEP, LEFT, TOP, SEAM = 170, 24, 80, 8
 
 
 def titled(cpio):
@@ -60,31 +33,62 @@ def apps(cpio):
         listed.append(n)
     if "locomo" in listed:
         listed = [n for n in listed if n != "music"]
-    others = [n for n in listed if n not in BUILT_IN]
-    return ([n for n in BUILT_IN if n in listed] + others)[:MAX_APPS]
+    return [n for n in ORDER if n in listed] + [n for n in listed if n not in ORDER]
 
 
-def row_scroll(index, names):
-    """How far the shelf holding app `index` scrolls (ui.rs `max_scroll_for`)."""
-    cat = _category(names[index])
-    n = sum(1 for m in names if _category(m) == cat)
-    return max(0, PAD_X + n * TILE_SZ + (n - 1) * COL_GAP + PAD_X - 720)
+def cells(names):
+    """First-fit placement and the four hole-closing passes from Home."""
+    occupied = {}
+    tiles = []
+
+    def area(x, y, w, h):
+        return [(c, r) for r in range(y, y + h) for c in range(x, x + w)]
+
+    def place(i):
+        occupied.update((cell, i) for cell in area(*tiles[i]))
+
+    catalog = [("weather",), ("browser", "ladybird"), ("camera", "obskura"), ("messages", "buzz"), ("calendar",)]
+    suggested = any(not any(alias in names for alias in ids) for ids in catalog)
+    count = len(names) + int(suggested)
+    halves = 2 if count > 9 else 4
+    for i in range(count):
+        width, height = (4, 2) if i == 0 else (2, 2 if i <= halves else 1)
+        row, column = 0, 0
+        while any(cell in occupied for cell in area(column, row, width, height)):
+            column += 2
+            if column + width > 4:
+                column, row = 0, row + 1
+        tiles.append([column, row, width, height])
+        place(i)
+    rows = max((row + height for _, row, _, height in tiles), default=0)
+    for _ in range(4):
+        for y in range(rows):
+            for x in (0, 2):
+                if (x, y) in occupied:
+                    continue
+                above = occupied.get((x, y - 1))
+                if above is not None and tiles[above][2:] == [2, 1]:
+                    tiles[above][3] = 2
+                    place(above)
+                    continue
+                other = occupied.get((2-x, y))
+                if other is None:
+                    continue
+                _, r, width, height = tiles[other]
+                if width == 2 and all(cell not in occupied for cell in area(x, r, width, height)):
+                    tiles[other] = [0, r, 4, height]
+                    place(other)
+    return tiles
 
 
 def icon(index, names):
-    """The centre of an app's tile (ui.rs `layout` / `tile_rect`), its shelf
-    not scrolled."""
-    y = FIRST_ROW_Y
-    for cat in range(len(CATEGORIES)):
-        idxs = [i for i, n in enumerate(names) if _category(n) == cat]
-        if not idxs:
-            continue
-        idxs.sort(key=lambda i: (RANKS.get(names[i], 20), i))
-        if index in idxs:
-            slot = idxs.index(index)
-            return PAD_X + slot * (TILE_SZ + COL_GAP) + TILE_SZ // 2, y + SEC_HEADER_H + TILE_SZ // 2
-        y += ROW_STRIDE
-    return PAD_X + TILE_SZ // 2, FIRST_ROW_Y + SEC_HEADER_H + TILE_SZ // 2
+    x, y, w, h = cells(names)[index]
+    return LEFT + x * STEP + (w * STEP - SEAM) // 2, TOP + y * STEP + (h * STEP - SEAM) // 2
+
+
+def max_scroll(names):
+    rows = max((row + height for _, row, _, height in cells(names)), default=0)
+    return max(0, TOP + rows * STEP - SEAM + 24 - 1600)
 
 
 # Helpers for the scripted viewers (tools/run.py runs them): put after the
@@ -100,34 +104,37 @@ def leave_to_home(press=lambda: tap(100, 113), timeout=10):
     n = home_shown()
     press()
     until("back on Home", lambda: home_shown() > n, timeout)
-HOME_ROWS = _json.loads(_os.environ.get("HOME_ROWS", "{}"))
-def _drag(x0, x1, y):
-    """A finger down at x0, moved to x1 and lifted: Home scrolls the shelf
-    there by x0 - x1 (main.rs TOUCH_MOVE)."""
+HOME_SCROLL_LIMIT = int(_os.environ.get("HOME_SCROLL_LIMIT", "0"))
+_home_scroll = 0
+def _drag(y0, y1):
     import time as _t
+    x = 360
     for k in range(9):
-        x = x0 + (x1 - x0) * k // 8
+        y = y0 + (y1 - y0) * k // 8
         _os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
         _t.sleep(.05)
     _os.write(1, bytes(6))
-    _t.sleep(.4)
+    _t.sleep(.3)
+def settings_open(label):
+    # Geometry of the native grouped Settings menu, in scanout pixels.
+    centers = {"Wi-Fi": 432, "Bluetooth": 544, "Applications": 1040,
+               "Phone Link": 1696, "Date & Time": 1968, "Updates": 2128, "Passcode": 1856}
+    y = centers[label]
+    if y >= 1500:
+        _drag(1250, 450)
+        y -= 800
+    tap(360, y)
 def open_icon(name):
-    """Tap an app's icon on Home, scrolling its shelf first: back to its
-    start, then just far enough that the tile is whole on screen."""
+    global _home_scroll
     if name not in HOME_ICONS:
         fail(f"{name} is not on Home")
     x, y = HOME_ICONS[name]
-    most = HOME_ROWS.get(name, 0)
-    if most:
-        for _ in range(most // 500 + 1):
-            _drag(100, 600, y)
-        want = min(most, max(0, x + 64 + 30 - 720))
-        while want > 0:
-            step = min(want, 500)
-            _drag(620, 620 - step, y)
-            x -= step
-            want -= step
-    tap(x, y)
+    wanted = min(HOME_SCROLL_LIMIT, max(0, y - 800))
+    while abs(wanted - _home_scroll) >= 20:
+        step = max(-500, min(500, wanted - _home_scroll))
+        _drag(900, 900-step)
+        _home_scroll += step
+    tap(x, y - _home_scroll)
 '''
 
 
@@ -137,7 +144,7 @@ def viewer(script, cpio):
     import os
     names = apps(cpio)
     os.environ["HOME_ICONS"] = json.dumps({n: icon(i, names) for i, n in enumerate(names)})
-    os.environ["HOME_ROWS"] = json.dumps({n: row_scroll(i, names) for i, n in enumerate(names)})
+    os.environ["HOME_SCROLL_LIMIT"] = str(max_scroll(names))
     lines = script.splitlines(keepends=True)
     at = max(i for i, l in enumerate(lines) if l.startswith("import ")) + 1
     return "".join(lines[:at]) + VIEWER + "".join(lines[at:])

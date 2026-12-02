@@ -1,2 +1,3 @@
 # What Home may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
 caps: net system
+tmp: .faceplate-ask .faceplate-open .faceplate-suggestion

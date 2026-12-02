@@ -115,6 +115,7 @@ pub struct Surface {
     /// Pool pages: buffer 0 then buffer 1.
     pub pages: Vec<u32>,
     pub shown: u32,
+    pub has_frame: bool,
     /// Rows and columns presented but not yet shown, because the panel was
     /// reading them or the back surface was not free yet (scanout.rs): x0,
     /// y0, x1, y1, when it was first asked, and how long the copies took.
@@ -127,7 +128,87 @@ impl Surface {
         let page = self.pages[offset / PAGE];
         (super::pool::page_va(page) + offset % PAGE) as *mut u8
     }
+    fn copy_span(&self, mut offset:usize, mut dest:usize, mut bytes:usize){
+        while bytes!=0{
+            let chunk=(PAGE-offset%PAGE).min(bytes);
+            sys::copy_words(dest as *mut u8,self.byte(offset),chunk);
+            offset+=chunk;dest+=chunk;bytes-=chunk;
+        }
+    }
 }
+
+fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_motion::Motion, band: u32) {
+    use super::app_motion::{H, W};
+    let p = motion.p.clamp(0.0, 1.04);
+    let tile = motion.tile;
+    let rect = tile.at(p);
+    let start = rect.x.clamp(0, W);
+    let end = (rect.x + rect.w).clamp(start, W);
+    let u = ((p - 0.2) / 0.5).clamp(0.0, 1.0);
+    let cover = ((1.0 - u*u*(3.0-2.0*u))*256.0) as u32;
+    let rounded = (16.0*(1.0-p.clamp(0.0,1.0))) as i32;
+    let mut app_x = [0usize; WIDTH];
+    let mut cover_x = [0usize; WIDTH];
+    for x in start..end {
+        app_x[x as usize] = ((x-rect.x)*W/rect.w).clamp(0,W-1) as usize;
+        cover_x[x as usize] = (tile.x+(x-rect.x)*tile.w/rect.w).clamp(0,W-1) as usize;
+    }
+    let copy_home = |y:usize, x0:usize, x1:usize| {
+        let offset=y*STRIDE+x0*4;
+        home.copy_span(home.shown as usize*BUFFER_BYTES+offset,dst+offset,(x1-x0)*4);
+    };
+    // At the beginning of a swipe, most adjacent output pixels sample adjacent
+    // source pixels. Find those runs once per transform and bulk copy each row.
+    let mut run_end=[0u16;WIDTH];
+    let bulk=cover==0 && rect.w>=W*7/8;
+    if bulk {
+        for x in (start as usize..end as usize).rev(){
+            run_end[x]=if x+1<end as usize && app_x[x+1]==app_x[x]+1{run_end[x+1]}else{(x+1) as u16};
+        }
+    }
+    for y in band as i32..H {
+        if y<rect.y || y>=rect.y+rect.h || start>=end {
+            copy_home(y as usize,0,WIDTH);
+            continue;
+        }
+        let dy = (y-rect.y).min(rect.y+rect.h-1-y);
+        let mut inset=0;
+        if dy<rounded {
+            while inset<rounded && (rounded-inset)*(rounded-inset)+(rounded-dy)*(rounded-dy)>rounded*rounded {inset+=1;}
+        }
+        let left = (rect.x+inset).clamp(start,end) as usize;
+        let right = (rect.x+rect.w-inset).clamp(left as i32,end) as usize;
+        copy_home(y as usize,0,left);
+        copy_home(y as usize,right,WIDTH);
+        let sy=((y-rect.y)*W/rect.w).clamp(0,H-1) as usize;
+        let cy=(tile.y+(y-rect.y)*tile.h/rect.h).clamp(0,H-1) as usize;
+        let app_row=app.shown as usize*BUFFER_BYTES+sy*STRIDE;
+        let cover_row=home.shown as usize*BUFFER_BYTES+cy*STRIDE;
+        let row=(dst+y as usize*STRIDE) as *mut u32;
+        if bulk {
+            let mut x=left;
+            while x<right {
+                let stop=right.min(run_end[x] as usize);
+                app.copy_span(app_row+app_x[x]*4,row as usize+x*4,(stop-x)*4);
+                x=stop;
+            }
+            continue;
+        }
+        for x in left..right {
+            // All offsets are inside a retained application surface, on aligned four-byte pixels.
+            unsafe {
+                let pixel=app.byte(app_row+app_x[x]*4).cast::<u32>().read();
+                let out=if cover==0 {pixel} else {
+                    let face=home.byte(cover_row+cover_x[x]*4).cast::<u32>().read();
+                    let mix=|shift:u32| ((((face>>shift)&255)*cover+((pixel>>shift)&255)*(256-cover))>>8)<<shift;
+                    0xff00_0000|mix(16)|mix(8)|mix(0)
+                };
+                row.add(x).write(out);
+            }
+        }
+    }
+}
+
 
 impl Shell {
     /// Arm for taps now unless a finger is already down (it must lift first).
@@ -147,6 +228,8 @@ impl Shell {
 
 #[derive(Default)]
 pub struct Shell {
+    motion: Option<super::app_motion::Motion>,
+    origin: Option<(u32,super::app_motion::Tile)>,
     pub dirty: bool,
     /// A touch counts only after the finger has been lifted since coming to the front.
     pub armed: bool,
@@ -542,6 +625,73 @@ impl Runtime {
         }
     }
 
+    // Own the contact until release, including when the user catches an opening or returning app.
+    fn home_contact(&mut self, i: usize, y: i32, down: bool, now: u64) -> bool {
+        use super::app_motion::{Motion, Tile, EDGE, H};
+        if self.home == Some(i) || !self.focused || super::trusted_ui::covers() { return false; }
+        let Some(app) = self.apps[i].as_ref() else { return false };
+        let owner = app.pid;
+        if down && !self.shell.held && y >= H - EDGE {
+            if !self.shell.motion.is_some_and(|m| m.owner == owner) {
+                let tile = self.shell.origin.filter(|&(pid, _)| pid == owner).map_or(Tile::fallback(), |(_,t)| t);
+                let mut m = Motion::opening(owner, tile, now);
+                m.p = 1.0;
+                self.shell.motion = Some(m);
+            }
+            self.shell.motion.as_mut().unwrap().grab(y,now);
+        } else if let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == owner && m.dragging()) {
+            if down { m.moved(y,now); } else { m.release(self.shell.last_xy.1,now); }
+        } else { return false; }
+        self.shell.held = down;
+        self.shell.last_xy.1 = y;
+        true
+    }
+
+    /// Render Home under the foreground surface through the existing double-buffered display path.
+    pub fn motion_tick(&mut self, now: u64) {
+        use super::app_motion::{W, H};
+        let Some(mut motion) = self.shell.motion else { return };
+        let front = self.foreground.and_then(|i| self.apps[i].as_ref());
+        if !self.focused || super::trusted_ui::covers() || !front.is_some_and(|a| a.pid == motion.owner) {
+            self.shell.motion = None;
+            return;
+        }
+        if motion.last_draw.is_some_and(|t| now.saturating_sub(t) < u64::from(self.beam.period_us()) * 1000) { return; }
+        if motion.dragging() && !motion.dirty { return; }
+        let app = front.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
+        let home = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
+        // A cold app may take longer than the entire spring to publish its first frame.
+        // Keep the tile visible and start the opening clock when there is something to draw.
+        if app.is_none() && motion.goal == 1.0 && !motion.dragging() {
+            motion.wait_for_surface(now);
+            self.shell.motion = Some(motion);
+            return;
+        }
+        let done = motion.advance(now);
+        if let (Some(app), Some(home)) = (app, home) {
+            let band = super::sysui::BAND_H;
+            let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {return};
+            render_motion(dst, app, home, &motion, band);
+            super::scanout::mark_dirty(0, band, W as u32, H as u32);
+        }
+        motion.dirty = false;
+        motion.last_draw = Some(now);
+        if done {
+            self.shell.motion = None;
+            if motion.goal == 0.0 { self.show_home(); }
+            else if let Some(i) = self.foreground { self.refresh(i); }
+        } else { self.shell.motion = Some(motion); }
+    }
+
+    fn animate_open(&mut self, i: usize, tile: Option<super::app_motion::Tile>) -> bool {
+        let Some(tile) = tile else { return false };
+        let pid = self.apps[i].as_ref().unwrap().pid;
+        self.shell.origin = Some((pid,tile));
+        self.shell.motion = Some(super::app_motion::Motion::opening(pid,tile,sys::now_ns()));
+        true
+    }
+
+
     /// A touch change from Runtime or the interrupt ring, in screen pixels.
     pub fn touch(&mut self, x: i32, y: i32, down: bool) {
         // Display keeps every touch of a prompt, the passcode pad, the lock
@@ -563,6 +713,7 @@ impl Runtime {
             self.shell.held = down;
             return;
         };
+        if self.home_contact(i, y, down, sys::now_ns()) { return; }
         // Holding the top edge for a second returns to the app list.
         let now = sys::now_ns();
         if down && !self.shell.held {
@@ -619,6 +770,8 @@ impl Runtime {
     }
     /// Make `next` the app in front (None: the app list). The app that was in
     /// front hears FOCUS_LOST, so it stops drawing and recording.
+    pub(super) fn cancel_location(&mut self) { self.location.cancel(); }
+
     pub fn set_foreground(&mut self, next: Option<usize>) {
         if self.foreground == next {
             return;
@@ -633,6 +786,8 @@ impl Runtime {
         if let Some(app) = next.and_then(|n| self.apps[n].as_mut()) {
             app.used_ns = now;
         }
+        self.shell.motion = None;
+        self.location.cancel();
         self.foreground = next;
     }
     /// App memory in KiB: the pool left, and per running app its pages plus its
@@ -694,12 +849,13 @@ impl Runtime {
     }
 
     pub fn present(&mut self, i: usize, r: PresentRect) {
-        let on_screen = self.focused && self.foreground == Some(i);
+        let on_screen = self.focused && self.foreground == Some(i) && self.shell.motion.is_none();
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return };
         if r.buffer_index > 1 {
             return;
         }
         s.shown = r.buffer_index;
+        s.has_frame = true;
         if !on_screen {
             s.pending = None;
             s.copy = None;
@@ -730,7 +886,7 @@ impl Runtime {
     /// hardware layer Display changes surfaces between the panel's frames and
     /// the beam does not matter. True when nothing is left pending.
     pub fn flush_present(&mut self, i: usize) -> bool {
-        let on_screen = self.focused && self.foreground == Some(i);
+        let on_screen = self.focused && self.foreground == Some(i) && self.shell.motion.is_none();
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return true };
         if s.pending.is_none() {
             return true;
@@ -814,7 +970,7 @@ impl Runtime {
         let n = 2 * BUFFER_BYTES / PAGE;
         while self.pool.available() < n && self.foreground == Some(i) && self.reclaim(None) {}
         let pages = super::memory::surface(i, n).map_err(|_| super::syscall::ENOMEM)?;
-        self.apps[i].as_mut().unwrap().surface = Some(Surface { pages, shown: 0, pending: None, copy: None });
+        self.apps[i].as_mut().unwrap().surface = Some(Surface { pages, shown: 0, has_frame: false, pending: None, copy: None });
         Ok(())
     }
 
@@ -1266,6 +1422,8 @@ impl Runtime {
             // The list of every program in /apps.
             // "power off" (power.rs); plain "power" is Power's state (powerctl.rs, below).
             Some("power") if line.split_whitespace().nth(1) == Some("off") => self.power_command(i, &mut words),
+            Some("location") if words.next().is_none() && self.foreground == Some(i) && self.focused && !super::trusted_ui::covers() => self.location.read(i, sys::now_ns()),
+            Some("location") => String::from("unavailable\n"),
             Some("apps") => {
                 self.set_foreground(None);
                 self.shell.dirty = true;
@@ -1285,11 +1443,12 @@ impl Runtime {
             // Bring an app to the front, starting it if it is not running.
             Some("open") => match words.next() {
                 Some(path) => {
+                    let tile = if self.home == Some(i) && self.foreground == Some(i) && self.focused { super::app_motion::Tile::read(&mut words) } else { None };
                     if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, path)) {
                         if self.foreground != Some(n) {
                             self.set_foreground(Some(n));
                             self.shield_fronted(i, n); // Violet Shield: who put it in front
-                            self.refresh(n);
+                            if !self.animate_open(n, tile) { self.refresh(n); }
                             self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
                         }
                         return String::from("ok\n");
@@ -1298,7 +1457,7 @@ impl Runtime {
                         Ok(n) => {
                             self.set_foreground(Some(n));
                             self.shield_fronted(i, n); // Violet Shield: who put it in front
-                            fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1);
+                            if !self.animate_open(n, tile) { fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1); }
                             String::from("ok\n")
                         }
                         Err(e) => alloc::format!("error {}\n", e),

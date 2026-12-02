@@ -13,3 +13,4 @@ webpki-roots = "0.26"
 
 [features]
 python-https = []
+image-fonts = []

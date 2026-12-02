@@ -24,6 +24,8 @@ pub mod device;
 /// Open apps' PCM streams mixed into Audio's ring.
 pub mod pcmmix;
 pub mod flip;
+mod app_motion;
+mod location;
 pub mod frames;
 pub mod fs;
 pub mod fileops;
@@ -344,6 +346,7 @@ pub struct Runtime {
     last_sentinel: u64,
     /// The "wifi" commands' running Radio requests.
     pub wifi: wifi::Wifi,
+    location: location::Location,
     /// Present cost, input-to-frame latency and touch polling (frames.rs).
     pub frames: frames::Frames,
     /// The agent's finger in progress (frames.rs Gesture).
@@ -601,6 +604,7 @@ impl Runtime {
             last_sentinel: 0,
             ephemeral_settings: alloc::collections::BTreeMap::new(),
             wifi: wifi::Wifi::default(),
+            location: location::Location::default(),
             frames: frames::Frames::default(),
             gesture: None,
             beam: scanout::Beam::default(),
@@ -2025,6 +2029,8 @@ impl Runtime {
             self.gesture_tick(now);
             self.beam.tick();
             self.flush_presents();
+            self.location.tick(self.foreground.filter(|_| self.focused && !trusted_ui::covers()), now);
+            self.motion_tick(now);
             // What the runtime drew itself this pass, through Display.
             scanout::show_drawn();
             // Before the waiters: an app back in front runs again this pass.

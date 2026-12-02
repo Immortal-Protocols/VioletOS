@@ -115,8 +115,13 @@ class Manifests(unittest.TestCase):
     def test_reserved_tmp_names_are_declared_by_both_ends(self):
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])
         self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth\ndata: networks relay certificates\ntmp: .ota-chunk\n", text)
+        def tmp_names(app):
+            section = text.split(f"@{app}\n", 1)[1].split("@", 1)[0]
+            return {name for line in section.splitlines() if line.startswith("tmp:") for name in line[4:].split()}
         for app in ("agent", "music"):
-            self.assertIn("tmp: .locomo\n", text.split(f"@{app}\n", 1)[1].split("@", 1)[0], app)
+            self.assertIn(".locomo", tmp_names(app), app)
+        for app in ("agent", "home", "music", "store"):
+            self.assertIn(".faceplate-ask", tmp_names(app), app)
         # The two ends of the Locomo exchange (the music app's is in sync.rs since d774b54).
         for app, file in (("agent", "locomo.rs"), ("music", "sync.rs")):
             src = (ROOT / f"apps/open/{app}/src/{file}").read_text()

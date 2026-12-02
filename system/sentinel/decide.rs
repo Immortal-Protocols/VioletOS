@@ -173,10 +173,10 @@ pub fn ask(profile: &Profile, grants: &Grants, owner: &str, cap: Cap) -> Decisio
         return Decision::Deny;
     }
     match profile.origin {
-        Origin::Image => Decision::Allow,
+        Origin::Image if cap != Cap::Location => Decision::Allow,
         Origin::Installed if bit & PRIVILEGED != 0 => Decision::Deny,
         Origin::Installed if bit & CONSENT == 0 => Decision::Allow,
-        Origin::Installed => match grants.answer(owner, cap) {
+        Origin::Image | Origin::Installed => match grants.answer(owner, cap) {
             Some(true) => Decision::Allow,
             Some(false) => Decision::Deny,
             None => Decision::Ask,
@@ -209,6 +209,7 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
         ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) => Some(Cap::WifiAdmin),
         ("install-app", _) => Some(Cap::InstallApps),
         ("mic", _) => Some(Cap::Mic),
+        ("location", _) => Some(Cap::Location),
         ("sound" | "volume", _) => Some(Cap::AudioOut),
         _ => None,
     }

@@ -235,6 +235,8 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 }
 
 impl Wifi {
+    pub(super) fn linked(&self) -> bool { self.connected != 0 && self.connected != HOSTING }
+
     /// Advance the running request and start the next one.
     fn poll(&mut self) {
         loop {

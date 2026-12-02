@@ -3,6 +3,7 @@
 //! power off, and About.
 mod bluetooth;
 mod pages;
+mod faceplate;
 mod wifi;
 mod wifi_ui;
 mod fetch;
@@ -66,6 +67,7 @@ fn relay_state(s: &mut Status) {
 }
 
 struct App {
+    menu: faceplate::Menu,
     section: Section,
     status: Status,
     wifi: wifi::App,
@@ -102,6 +104,7 @@ impl App {
     fn go(&mut self, section: Section) {
         println!("settings: {:?}", section);
         self.section = section;
+        if section == Section::Menu {self.menu.reset();}
         self.confirm = None;
         self.note.clear();
         self.refresh();
@@ -228,6 +231,15 @@ impl App {
 
     /// True when the screen needs drawing.
     fn touch(&mut self, kind: u16, x: i32, y: i32) -> bool {
+        if self.section==Section::Menu {
+            match self.menu.touch(kind,x,y) {
+                Some(faceplate::Action::System(section))=>self.go(section),
+                Some(faceplate::Action::Brightness(pct))=>self.set_brightness(pct),
+                Some(faceplate::Action::OpenAgent)=>{let _=violet::sys("open /apps/agent");},
+                Some(faceplate::Action::Sound)=>self.refresh(), _=>{}
+            }
+            return kind!=TOUCH_DOWN;
+        }
         if self.section == Section::Updates {
             self.updates.touch(kind, x, y);
             if self.updates.exit {
@@ -282,13 +294,14 @@ impl App {
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let events = violet::events().expect("no events");
-    let fonts = Fonts::load();
+    let fonts = Fonts::faceplate();
     let mut c = screen.canvas();
     let saved = std::fs::read_to_string(RELAY_SAVED).unwrap_or_default();
     let mut words = saved.split_whitespace();
     let relay_on = words.next() == Some("on");
     let code = words.next().filter(|c| c.len() == 12).map(String::from).unwrap_or_else(new_code);
     let mut app = App {
+        menu: faceplate::Menu::new(),
         section: Section::Menu,
         status: status(),
         wifi: wifi::App::new(),
@@ -307,7 +320,7 @@ fn main() {
     relay_state(&mut app.status);
     println!("settings: ready, city={}", CITIES[app.status.city]);
     let draw = |c: &mut Canvas, app: &App| {
-        if app.section == Section::Wifi {
+        if app.section == Section::Menu {app.menu.draw(c,&app.status,&fonts)} else if app.section == Section::Wifi {
             app.wifi.draw(c, &fonts);
         } else if app.section == Section::Bluetooth {
             app.bt.draw(c, &fonts);
@@ -394,6 +407,7 @@ fn main() {
                 dirty = true;
             } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
                 dirty |= app.touch(e.kind, e.x, e.y);
+            } else if app.section==Section::Menu && app.menu.typing && violet::keyboard::from_event(&e).is_some(){app.menu.key(violet::keyboard::from_event(&e).unwrap()); dirty=true;
             } else if let (Section::Wifi, Some(k)) = (app.section, violet::keyboard::from_event(&e)) {
                 // A Bluetooth keyboard types the password too.
                 app.wifi.hardware_key(k);
@@ -472,7 +486,7 @@ mod preview {
     #[test]
     fn preview() {
         let Ok(dir) = std::env::var("SETTINGS_PREVIEW") else { return };
-        let fonts = Fonts::load();
+        let fonts = Fonts::faceplate();
         let s = status();
         let mut c = Canvas::new(violet::W, violet::H);
         for (name, section) in [("menu", Section::Menu), ("phone", Section::PhoneLink),

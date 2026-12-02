@@ -1,0 +1,1 @@
+caps: mic audio-out

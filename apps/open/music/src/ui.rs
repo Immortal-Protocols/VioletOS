@@ -109,11 +109,13 @@ pub enum PlaylistKind {
     Favorites,
     AllSongs,
     Station(usize),
+    Tape(String),
 }
 
 impl PlaylistKind {
     pub fn title(&self) -> &str {
         match self {
+            Self::Tape(name) => name,
             Self::Favorites => "Favorites",
             Self::AllSongs => "All Songs",
             Self::Station(i) => STATIONS.get(*i).copied().unwrap_or("Station"),
@@ -143,6 +145,7 @@ pub struct UiState<'a> {
     pub is_playing: bool,
     pub pos_ms: u64,
     pub bands: [f32; BANDS],
+    pub level: f32,
     pub vinyl_angle: f32,
     pub eq_phase: u32,
     pub shuffle: bool,
@@ -526,7 +529,7 @@ fn draw_playlist(c: &mut Canvas, f: &Fonts, s: &UiState, kind: &PlaylistKind) {
         let right_label = match kind {
             PlaylistKind::Favorites => "Save All",
             PlaylistKind::Station(_) => "+ Generate",
-            PlaylistKind::AllSongs => "Refresh",
+            PlaylistKind::Tape(_) | PlaylistKind::AllSongs => "Refresh",
         };
         style::outline(c, PL_ACTION_BTN, 20.0, t.border, t.card);
         f.bold(23.0).centered(c, right_label, PL_ACTION_BTN.x0, PL_ACTION_BTN.x1, PL_ACTION_BTN.y0 + 44, t.ink);

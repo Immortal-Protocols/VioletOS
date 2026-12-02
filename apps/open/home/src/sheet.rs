@@ -11,7 +11,7 @@ pub enum SheetHit {
 }
 
 /// The sheet the held power key brings up.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Sheet {
     pub pressed: Option<SheetHit>,
     /// Power off was chosen: the phone is going down.

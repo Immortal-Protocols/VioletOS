@@ -76,6 +76,7 @@ pub trait Board: Hardware {
 /// The band's content as the Open Runtime gave it last.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Band {
+    status: u32,
     title: [u8; TITLE],
     len: usize,
     app: bool,
@@ -93,6 +94,8 @@ struct BandPress {
 
 #[derive(Clone, Copy, Default)]
 struct VoiceState {
+    out_history: [u8; 12],
+    in_history: [u8; 12],
     active: bool,
     muted: bool,
     out_target: f32,
@@ -127,6 +130,15 @@ impl VoiceState {
             } else if muted {
                 self.in_env = 0.0;
             }
+        }
+        if active {
+            self.out_history.rotate_left(1);
+            self.out_history[11] = out_u8;
+            self.in_history.rotate_left(1);
+            self.in_history[11] = if muted { 0 } else { in_u8 };
+        } else {
+            self.out_history = [0; 12];
+            self.in_history = [0; 12];
         }
         self.active = active;
         self.muted = muted;
@@ -183,6 +195,8 @@ impl VoiceState {
 
     fn render(&self) -> ui::VoiceRender {
         ui::VoiceRender {
+            out_history: self.out_history,
+            in_history: self.in_history,
             active: self.active,
             muted: self.muted,
             out_env: self.out_env,
@@ -249,7 +263,7 @@ pub struct Display {
 
 impl Display {
     pub fn new() -> Display {
-        let band = Band { title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
+        let band = Band { status: 0, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
         Display {
             comp: Compositor::new(),
             ui: Ui::new(),
@@ -591,7 +605,7 @@ impl Display {
             self.ui.pass.lock();
         }
         let text = m.text();
-        let mut band = Band { title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
+        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
         band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1;
         for &b in text[..TITLE].iter().take_while(|&&b| b != 0) {
             band.title[band.len] = trusted::clean(b);
@@ -908,8 +922,7 @@ impl Display {
                 if mode != Mode::App {
                     ui::band_system(&mut pen, mode, self.band.indicators);
                 } else {
-                    let title = if self.band.app { &self.band.title[..self.band.len] } else { &[][..] };
-                    ui::band_app(&mut pen, title, self.band.installed && self.band.app, self.band.indicators, &self.voice.render());
+                    ui::band_app(&mut pen, self.band.status, self.band.indicators, &self.voice.render());
                 }
             }
             self.comp.finish(hw, t0, (W * BAND_H) as u64, 0, BAND_H);

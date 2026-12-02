@@ -44,6 +44,7 @@ pub const CAP_PAIR: u32 = 1 << 8;
 pub const CAP_INSTALL_APPS: u32 = 1 << 9;
 /// Code memory it writes itself (a JavaScript JIT): policy.rs `Cap::Jit`.
 pub const CAP_JIT: u32 = 1 << 10;
+pub const CAP_LOCATION: u32 = 1 << 11;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -55,6 +56,7 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
         CAP_CAMERA => "USE THE CAMERA",
         CAP_BLUETOOTH => "USE BLUETOOTH",
         CAP_JIT => "RUN CODE IT WRITES",
+        CAP_LOCATION => "Use your location",
         _ => return None,
     })
 }

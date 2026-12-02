@@ -215,6 +215,9 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    // This host runtime has no Radio service or outstanding location request.
+    fn cancel_location(&mut self) {}
+
     /// Who app `i` is to the Shield (guard.rs `subject`, as written there).
     pub fn subject(&self, i: usize) -> Subject {
         let app = self.apps[i].as_ref().unwrap();

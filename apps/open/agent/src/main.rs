@@ -6,6 +6,7 @@
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
 mod control;
+mod faceplate;
 mod direct;
 mod link;
 mod locomo;
@@ -131,6 +132,7 @@ struct Install {
 }
 
 struct Agent {
+    composer: faceplate::Composer,
     emulator: bool,
     local_pending: bool,
     /// The Mac offers Violet Shield (its hello).
@@ -213,6 +215,7 @@ impl Agent {
 
     /// (Re)connect to the room this phone belongs in.
     fn connect(&mut self) {
+        self.composer.dictation=None;
         self.locomo.set_available(false);
         self.generation += 1;
         self.session = None;
@@ -618,6 +621,7 @@ impl Agent {
                     self.status = s.to_string();
                 }
             }
+            "dictation" => self.dictation_reply(&v),
             "transcript" => {
                 let user = v["who"] == "user";
                 let words = text("text");
@@ -814,7 +818,7 @@ impl Agent {
     /// Listening whenever paired and not muted, in front or not: the runtime
     /// keeps the agent's microphone on in the background (Home shows a mic).
     fn update_mic(&mut self) {
-        let on = self.session.is_some() && !self.muted;
+        let on = self.session.is_some() && (!self.muted || (self.focused && self.composer.dictation.as_ref().is_some_and(|d|d.ready)));
         self.listening.store(on, Ordering::Relaxed);
     }
 
@@ -883,7 +887,8 @@ impl Agent {
         });
     }
 
-    fn tap(&mut self, x: i32, y: i32) {
+    fn tap(&mut self, x: i32, y: i32, f:&violet::faceplate::Typography) {
+        if self.paired() { self.compose_tap(x,y,f); return; }
         if violet::HOME_BOX.contains(x, y) {
             violet::home();
         } else if self.emulator && !self.paired() && !self.local_pending
@@ -899,9 +904,10 @@ impl Agent {
             } else {
                 self.start_scan();
             }
-        } else if self.paired() && UNPAIR_BOX.contains(x, y) {
-            self.unpair(true);
-        } else if self.paired() && ORB_BOX.contains(x, y) {
+        }
+        self.dirty = true;
+    }
+    fn toggle_voice(&mut self) {
             if self.speaking || self.activity == Activity::Speaking {
                 self.stop_speaking(true);
             } else {
@@ -912,9 +918,6 @@ impl Agent {
                 let listening = !self.muted;
                 self.send_json(json!({"t": "hello", "listening": listening}));
             }
-        } else if let Some((name, _)) = self.built.clone().filter(|_| OPEN_BOX.contains(x, y)) {
-            self.open_app(&name);
-        }
         self.dirty = true;
     }
 }
@@ -1072,6 +1075,7 @@ fn main() {
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
     let fonts = Fonts::load();
+    let typography = violet::faceplate::Typography::load();
     let (tx, rx) = mpsc::channel::<Msg>();
     {
         let tx = tx.clone();
@@ -1126,6 +1130,7 @@ fn main() {
     let status = violet::sys("status");
     let status = violet::fields(&status);
     let mut a = Agent {
+        composer: faceplate::Composer::new(),
         emulator: status.get("emulator").is_some_and(|v| v == "1"),
         local_pending: false,
         shield_requested: false,
@@ -1165,7 +1170,7 @@ fn main() {
         built: None,
         listening,
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
-        muted: status.get("focused").map_or(false, |v| v != "1"),
+        muted: true,
         home_session: false,
         pending_mic_wake: false,
         // Started behind Home at boot when paired, so not necessarily in front.
@@ -1181,6 +1186,8 @@ fn main() {
         silence: 0,
         since: Instant::now(),
     };
+    a.composer.receive();
+    let mut touch_start=None;
     a.connect();
     let mut c = screen.canvas();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
@@ -1203,15 +1210,31 @@ fn main() {
             match msg {
                 Msg::Ui(e) if e.focus_gained() => {
                     a.focused = true;
+                    if a.home_session && !a.muted {
+                        a.home_session = false;
+                        a.pending_mic_wake = false;
+                        a.muted = true;
+                        a.send_json(json!({"t":"mic","listening":false,"end":true}));
+                    }
+                    a.composer.receive();
                     a.update_mic();
                     a.dirty = true;
                 }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
+                    touch_start=None;
+                    a.cancel_dictation();
                     a.focused = false;
                     a.update_mic();
                 }
-                Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => a.tap(e.x, e.y),
+                Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => touch_start=Some((e.x,e.y)),
+                Msg::Ui(e) if e.kind == violet::device::TOUCH_MOVE => {
+                    if touch_start.is_some_and(|(x,y): (i32,i32)|(x-e.x).abs().max((y-e.y).abs())>violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)){touch_start=None}
+                }
+                Msg::Ui(e) if e.kind == violet::device::TOUCH_UP => {
+                    if touch_start.take().is_some_and(|(x,y)|(x-e.x).abs().max((y-e.y).abs())<=violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)){a.tap(e.x,e.y,&typography)}
+                }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => a.ensure_python(),
+                Msg::Ui(e) if a.paired() && a.composer.typing && violet::keyboard::from_event(&e).is_some() => a.typed_key(violet::keyboard::from_event(&e).unwrap()),
                 Msg::Ui(_) => {}
                 Msg::Net(gen, e) if gen == a.generation => a.on_net(e),
                 Msg::Net(..) => {}
@@ -1254,6 +1277,13 @@ fn main() {
         while let Ok(mic_msg) = mic_rx.try_recv() {
             match mic_msg {
                 voice::Mic::Samples(pcm, peak) => {
+                    if let Some(d)=&a.composer.dictation {
+                        if d.ready && a.focused && a.session.is_some(){
+                            a.level=(peak as f32/4800.).clamp(0.,1.);a.dirty=true;
+                            let mut packet=d.token.to_le_bytes().to_vec();packet.extend_from_slice(&pcm);a.send(0x25,&packet);
+                        }
+                        continue
+                    }
                     if a.session.is_some() && a.listening.load(Ordering::Relaxed) {
                         let level = playing.load(Ordering::Relaxed).min(u32::from(u16::MAX)) as u16;
                         match a.gate.feed(pcm, peak, level) {
@@ -1300,6 +1330,7 @@ fn main() {
                 }
             }
         }
+        if a.composer.dictation.as_ref().is_some_and(|d|d.began.elapsed()>Duration::from_secs(95)){a.cancel_dictation();a.composer.message="Dictation timed out".into();a.dirty=true;}
         a.poll_shield();
         // Home & top-band Pixel V10 voice IPC via /dev/violet/sys shared settings (agent.cmd / agent.ui / agent.line).
         // Poll every 100 ms so top-ear & bottom-mic controls stay snappy without starving single-core audio.
@@ -1449,7 +1480,7 @@ fn main() {
         if a.dirty && a.focused && last_draw.elapsed() > Duration::from_millis(60) {
             a.dirty = false;
             last_draw = Instant::now();
-            draw(&mut c, &fonts, &a);
+            if a.paired(){ faceplate::draw(&a,&mut c,&typography,&fonts) }else{ faceplate::pairing(&a,&mut c,&typography) }
             screen.show_all(&c);
         }
     }

@@ -17,22 +17,20 @@
 use std::sync::{Arc, Mutex};
 
 use violet::device::{TOUCH_DOWN, TOUCH_UP};
-use violet::{rgb, Canvas, Color, Fonts, Rect, HOME_BOX, W};
+use violet::{Canvas, Color, Fonts, Rect, HOME_BOX, W};
 
 // Swiss Editorial Light tokens
-const PAPER: Color = rgb(246, 245, 241);
-const PAPER_RAISED: Color = rgb(255, 255, 255);
-const PAPER_PRESSED: Color = rgb(234, 232, 225);
-const CARD_BORDER: Color = rgb(231, 229, 222);
-const CREAM: Color = rgb(21, 21, 20);
-const MUTED: Color = rgb(109, 107, 100);
-const VIOLET: Color = rgb(43, 80, 216);
-const GOOD: Color = rgb(31, 122, 76);
-const ALERT: Color = rgb(200, 56, 56);
+const PAPER: Color = violet::faceplate::palette::CHASSIS;
+const PAPER_RAISED: Color = violet::faceplate::palette::KEY;
+const PAPER_PRESSED: Color = violet::faceplate::palette::KEY_PRESSED;
+const CREAM: Color = violet::faceplate::palette::INK_1;
+const MUTED: Color = violet::faceplate::palette::INK_2;
+const VIOLET: Color = violet::faceplate::palette::ACCENT;
+const GOOD: Color = violet::faceplate::palette::ACTIVE;
+const ALERT: Color = violet::faceplate::palette::FAULT;
 
 fn slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
-    c.round_rect(r, radius, CARD_BORDER);
-    c.round_rect(r.inset(1), (radius - 1.0).max(1.0), bg);
+    c.round_rect(r, radius, bg);
 }
 
 pub const URL: Option<&str> = option_env!("VIOLET_UPDATE_URL");
@@ -237,8 +235,7 @@ impl App {
 pub fn draw(c: &mut Canvas, f: &Fonts, phase: &Phase, system: Option<u32>, slot: &str, pressed: bool) {
     c.fill(c.bounds(), PAPER);
     f.bold(24.0).draw(c, "< Settings", 34, 130, CREAM);
-    let bw = f.bold(18.0).width("VIOLET OS");
-    f.bold(18.0).draw(c, "VIOLET OS", W as i32 - 34 - bw, 128, MUTED);
+
     f.bold(48.0).draw(c, "Updates", 34, 204, CREAM);
     let card = Rect::new(40, 230, W as i32 - 40, 420);
     slab(c, card, 30.0, PAPER_RAISED);

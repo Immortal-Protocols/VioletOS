@@ -274,7 +274,7 @@ time.sleep(2)
 open_icon("settings")
 until("Settings starts", lambda: "settings: ready" in everything(), 60)
 time.sleep(1)
-tap(360, 1192)  # Updates (settings pages.rs menu_rect(7): SYSTEM's second row)
+settings_open("Updates")
 until("Updates opens", lambda: "settings: updates, system=Some(%s)" % os.environ["OTA_SYSTEM"] in everything(), 30)
 def install(name, expect, timeout):
     before = everything().count("settings: update ")
@@ -295,7 +295,7 @@ n = everything().count("settings: Menu")
 tap(108, 110)  # Back (apps/lib/violet HOME_BOX) to the Settings menu
 until("the Settings menu", lambda: everything().count("settings: Menu") > n, 10)
 time.sleep(0.5)
-tap(360, 916)  # Passcode (settings pages.rs menu_rect(5): DEVICE's third row)
+settings_open("Passcode")
 until("the Passcode page", lambda: "settings: Passcode" in everything(), 10)
 time.sleep(0.5)
 tap(360, 1060)  # Set passcode (settings pages.rs PASS_SET)
@@ -727,7 +727,7 @@ def budget():
     return w
 def px(x, y):
     return struct.unpack_from("<I", screen, (y * 720 + x) * 4)[0]
-BAND_BG, ACCENT, PANEL = 0xff0c0a10, 0xffd1b0fe, 0xff302a39
+BAND_BG, ACCENT, PANEL = 0xffdddddb, 0xffd1b0fe, 0xff302a39
 low = mmap.mmap(ram.fileno(), 0x4000, offset=0x49000000 - 0x40000000)
 def power():
     # targets/qemu/power.rs words 17 (held) and 18 (presses); 13 bit 0 the wake line.
@@ -754,7 +754,7 @@ time.sleep(1.5)
 after = budget()
 if after[2] <= before[2] or after[7] < before[7] + 700:
     fail(f"Settings' frames were not composed by Display (compositions {before[2]} -> {after[2]}, kilopixels {before[7]} -> {after[7]})")
-if px(2, 2) != BAND_BG or px(360, 700) == BAND_BG:
+if px(2, 2) != BAND_BG or px(360, 700) != 0xfff1f0ef:
     fail(f"the band is not Display's over Settings ({px(2, 2):#x} at the band, {px(360, 700):#x} below)")
 per = max(after[1], 1)
 print(f"AArch64 layer: an open app's frames reach scanout only through Display ({after[2] - before[2]} compositions, "
@@ -762,7 +762,7 @@ print(f"AArch64 layer: an open app's frames reach scanout only through Display (
 # The lock screen is Display's: a passcode set on its pad, the power key
 # locks, the lock screen takes every touch, a wrong passcode is refused and
 # the right one unlocks.
-tap(360, 916)  # Passcode (settings pages.rs menu_rect(5): DEVICE's third row)
+settings_open("Passcode")
 until("the Passcode page", lambda: "settings: Passcode" in everything()[start:], 15)
 time.sleep(0.5)
 tap(360, 1060)  # Set passcode (settings pages.rs PASS_SET)

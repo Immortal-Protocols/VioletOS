@@ -147,6 +147,7 @@ impl AgentUi {
     }
 }
 
+#[derive(Clone)]
 pub struct State {
     pub now: Option<Local>,
     pub apps: Vec<App>,
@@ -183,10 +184,11 @@ pub fn apps(listing: &str) -> Vec<App> {
     if found.iter().any(|a| a.name == "locomo") {
         found.retain(|a| a.name != "music");
     }
-    // Keep canonical order: built-ins in BUILT_IN order, then installed apps.
+    // Round-twelve Home order, followed by the handset's remaining applications.
     let mut out = Vec::with_capacity(found.len());
-    for &(bname, _) in &BUILT_IN {
-        if let Some(pos) = found.iter().position(|a| a.name == bname) {
+    for name in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "chess", "health",
+        "violet-repos", "store", "settings", "ladybird"] {
+        if let Some(pos) = found.iter().position(|a| a.name == name) {
             out.push(found.remove(pos));
         }
     }
@@ -195,7 +197,7 @@ pub fn apps(listing: &str) -> Vec<App> {
 }
 
 /// Editorial display label for known apps.
-fn display_label(a: &App) -> &str {
+pub fn display_label(a: &App) -> &str {
     match a.name.as_str() {
         "locomo" | "music" => "Music",
         "afterglow" => "TV",
@@ -210,7 +212,7 @@ fn display_label(a: &App) -> &str {
         "bastion" => "Bastion",
         "skybreak" => "Skybreak",
         "violetcity" => "Violet City",
-        "violet-repos" => "App Store",
+        "violet-repos" | "store" => "Store",
         "agent" => "Agent",
         "obskura" => "Camera",
         "buzz" => "Chat",
@@ -484,6 +486,8 @@ pub struct PhotoIcon {
     pub px: Vec<Color>,
 }
 
+const LOAD_PHOTO_ICONS: bool = false;
+
 pub struct Art {
     photos: HashMap<String, PhotoIcon>,
 }
@@ -520,6 +524,7 @@ impl Art {
     }
 
     pub fn prepare(&mut self, _fonts: &Fonts, apps: &[App]) {
+        if !LOAD_PHOTO_ICONS { return; }
         for a in apps {
             if self.photos.contains_key(&a.name) {
                 continue;

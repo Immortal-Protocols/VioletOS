@@ -10,6 +10,7 @@ pub struct Glance {
     pub city: String,
 }
 
+#[derive(Clone)]
 pub struct Local {
     pub hour: u32,
     pub minute: u32,

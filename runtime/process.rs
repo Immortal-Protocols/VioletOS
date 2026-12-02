@@ -30,7 +30,7 @@ fn service(key: u32) -> u32 {
     match key {
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => 6,
         PRESENT => 5,
-        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY | WIFI_SECRET => 7,
+        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY | WIFI_SECRET | LOCATION_FIX => 7,
         POWER | POWER_KEY => 8,
         CATALOG | INBOX | INSTALL | REMOVE => 9,
         _ => 0,
@@ -44,7 +44,7 @@ const STREAM_KEYS: [u32; STREAMS] = [CONTACT, RADIO, POWER, VOLUME, PLAYBACK, MI
 /// The component whose inventory bit gates a key.
 fn component(key: u32) -> u32 {
     match key {
-        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY | WIFI_SECRET => 7,
+        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY | WIFI_SECRET | LOCATION_FIX => 7,
         POWER | POWER_KEY => 8,
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => 6,
         VOLUME | PLAYBACK | MICROPHONE => AUDIO_COMPONENT,
@@ -305,6 +305,7 @@ impl Runtime {
             }
             // The Open Runtime's Wi-Fi settings (the "wifi" commands in
             // /dev/violet/sys, which only /apps/wifi may use to join or leave).
+            (GET, LOCATION_FIX) if who == OPEN_APPS && (m.value == 0 || (self.focus == who && !self.asleep && !self.locked)) => self.forward(who, 7, m),
             (GET, SCAN | PROFILE) | (EXECUTE, PROFILE) if who == OPEN_APPS => self.forward(who, 7, m),
             // A network's credential (WPA3 password, 802.1X sign-in) for its next join.
             (EXECUTE, WIFI_SECRET) if who == OPEN_APPS => self.forward(who, 7, m),

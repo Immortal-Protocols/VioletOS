@@ -63,7 +63,9 @@ struct State {
     /// The prompt Display was asked to show (pid, capability bit).
     asked: Option<(u32, u32)>,
     /// What the last SYNC said, to send another when it changes.
-    told: [u32; 7],
+    told: [u32; 8],
+    battery_checked: Option<u64>,
+    battery_present: bool,
     synced_ns: u64,
     /// The screen is off (power.rs): Display locks.
     asleep: bool,
@@ -84,7 +86,9 @@ fn st() -> &'static mut State {
             shown: Mode::App,
             front: 0,
             asked: None,
-            told: [u32::MAX; 7],
+            told: [u32::MAX; 8],
+            battery_checked: None,
+            battery_present: false,
             synced_ns: 0,
             asleep: false,
             usb: false,
@@ -357,7 +361,14 @@ impl Runtime {
         let key = sysui::band_key(Mode::App, app.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid), title.as_bytes(), flags);
         let (v_flags, v_out, v_in) = voice_pack(now);
         let voice_word = (v_flags as u32) | ((v_out as u32) << 8) | ((v_in as u32) << 16);
-        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word];
+        if st().battery_checked.is_none_or(|t| now.saturating_sub(t) >= 30_000_000_000) {
+            let battery = super::request(GET, POWER, 0);
+            st().battery_checked = Some(now);
+            st().battery_present = battery.op == OK && battery.value <= 100;
+        }
+        let minute = (super::timesync::wall_ns(now) / 60_000_000_000 % 1440) as u32;
+        let status = (1 << 31) | minute | ((self.wifi.linked() as u32) << 16) | ((st().battery_present as u32) << 17);
+        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status];
         let sync_period = if v_flags & VOICE_ACTIVE != 0 {
             if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }
         } else {
@@ -378,6 +389,7 @@ impl Runtime {
             let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
             m.arg = counts;
             put_title(&mut m, &title);
+            m.data[24..28].copy_from_slice(&status.to_le_bytes());
             // The app in front, which a pairing prompt is shown over (Display's rule).
             m.tail[..4].copy_from_slice(&st().front.to_le_bytes());
             m.tail[4] = v_flags;

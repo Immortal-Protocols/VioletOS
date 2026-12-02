@@ -1,6 +1,8 @@
 //! An on-screen keyboard for text fields: every printable ASCII character, on
 //! three pages (letters, numbers and symbols, more symbols).
-use crate::{colors::*, rgb, Canvas, Color, Face, Fonts, Rect, W};
+use std::cell::OnceCell;
+use crate::{Canvas, Fonts, Rect, W};
+use crate::faceplate::{self as fp, palette, tokens::{device, layout as grid, press, size, space, text}, Typography};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
@@ -34,21 +36,17 @@ pub enum Shift {
 #[derive(Default)]
 pub struct Keyboard {
     address: bool,
+    typeface: OnceCell<Typography>,
+    action: Option<&'static str>,
     pub page: Page,
     pub shift: Shift,
     /// The key under the finger.
     pub pressed: Option<Key>,
 }
 
-pub const TOP: i32 = 1040;
-const ROW_Y: [i32; 4] = [1072, 1192, 1312, 1432];
-const KEY_H: i32 = 104;
-const UNIT: f32 = 63.0;
-const GAP: f32 = 8.0;
-
-const BED: Color = rgb(0x1f, 0x1e, 0x1d);
-const LETTER: Color = rgb(0x43, 0x40, 0x3b);
-const SPECIAL: Color = rgb(0x30, 0x2e, 0x2b);
+const HEIGHT: f32 = 4.0 * size::TARGET + 5.0 * space::S8 + device::HANDSET.safe_bottom;
+pub const TOP: i32 = ((device::HANDSET.height - HEIGHT) * fp::SCALE) as i32;
+const WORDS: &str = include_str!("faceplate/keyboard_words.txt");
 
 fn chars(s: &str) -> Vec<(Key, f32)> {
     s.chars().map(|c| (Key::Char(c), 1.0)).collect()
@@ -61,7 +59,7 @@ fn rows(page: Page, address: bool) -> [Vec<(Key, f32)>; 4] {
             vec![(Key::Page(mode), 2.0), (Key::Space, 3.0), (Key::Char('.'), 1.0),
                  (Key::Char('/'), 1.0), (Key::Go, 2.0)]
         } else {
-            vec![(Key::Page(mode), 2.0), (Key::Space, 6.0), (Key::Char('.'), 1.5)]
+            vec![(Key::Page(mode), 2.0), (Key::Space, 1.0), (Key::Go, 2.5)]
         }
     };
     let punctuation = |mode: Page| {
@@ -84,37 +82,75 @@ fn rows(page: Page, address: bool) -> [Vec<(Key, f32)>; 4] {
 
 /// Every key on the page and where it is.
 fn layout(page: Page, address: bool) -> Vec<(Key, Rect)> {
+    let width = device::HANDSET.width - 2.0 * grid::SEAM_TIGHT;
+    let gap = grid::SEAM;
+    let unit = (width - 9.0 * gap) / 10.0;
     let mut out = Vec::new();
     for (row, keys) in rows(page, address).iter().enumerate() {
-        let units: f32 = keys.iter().map(|k| k.1).sum();
-        let width = units * UNIT + (keys.len() - 1) as f32 * GAP;
-        let mut x = (W as f32 - width) / 2.0;
-        for &(key, w) in keys {
-            let kw = w * UNIT;
-            out.push((key, Rect::new(x.round() as i32, ROW_Y[row], (x + kw).round() as i32, ROW_Y[row] + KEY_H)));
-            x += kw + GAP;
+        let widths: Vec<Option<f32>> = keys.iter().map(|&(key, _)| match key {
+            Key::Char(_) => Some(unit),
+            Key::Page(_) if row == 3 => Some(2.0 * unit + gap),
+            Key::Go => Some(2.5 * unit + 2.0 * gap),
+            _ => None,
+        }).collect();
+        let fixed_width = widths.iter().flatten().sum::<f32>() + gap * (keys.len() - 1) as f32;
+        let flex = widths.iter().filter(|w| w.is_none()).count();
+        let spare = width - fixed_width;
+        let mut x = grid::SEAM_TIGHT + if flex == 0 { spare / 2.0 } else { 0.0 };
+        let y = TOP as f32 / fp::SCALE + space::S8 + row as f32 * (size::TARGET + space::S8);
+        for (&(key, _), width) in keys.iter().zip(widths) {
+            let w = width.unwrap_or_else(|| spare / flex as f32);
+            out.push((key, fp::bounds(x, y, w, size::TARGET)));
+            x += w + gap;
         }
     }
     out
 }
 
 impl Keyboard {
-    /// The text keyboard with URL punctuation and a submit key on every page.
     pub fn address() -> Self {
-        Self { address: true, ..Self::default() }
+        Self { address: true, action: Some("go"), ..Self::default() }
     }
 
-    /// The key at a point, counting the gaps around keys as theirs.
+    pub fn with_action(label: &'static str) -> Self {
+        Self { action: Some(label), ..Self::default() }
+    }
+
+    /// Exact targets for passwords, codes, addresses and function keys.
     pub fn key_at(&self, x: i32, y: i32) -> Option<Key> {
-        if y < TOP {
-            return None;
+        if y < TOP { return None; }
+        layout(self.page, self.address).into_iter().find(|(_, r)| r.contains(x, y)).map(|(k, _)| k)
+    }
+
+    /// Natural-language input: settle ambiguous touches using the prefix at the caret.
+    pub fn key_for_text(&self, x: i32, y: i32, context: &str) -> Option<Key> {
+        let exact = self.key_at(x, y);
+        if y < TOP || self.page != Page::Letters || self.address || exact.is_some_and(|k| !matches!(k, Key::Char(_))) {
+            return exact;
         }
-        layout(self.page, self.address)
-            .into_iter()
-            .filter(|(_, r)| y >= r.y0 - GAP as i32 && y < r.y1 + GAP as i32)
-            .min_by_key(|(_, r)| if x < r.x0 { r.x0 - x } else if x >= r.x1 { x - r.x1 + 1 } else { 0 })
-            .filter(|(_, r)| x >= r.x0 - 2 * GAP as i32 && x < r.x1 + 2 * GAP as i32)
-            .map(|(k, _)| k)
+        let prefix = context.rsplit(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
+        let mut weights = [0.0f64; 26];
+        for (rank, word) in WORDS.split_ascii_whitespace().enumerate() {
+            if let Some(next) = word.strip_prefix(&prefix).and_then(|rest| rest.bytes().next()) {
+                weights[(next - b'a') as usize] += 1.0 / (rank + 12) as f64;
+            }
+        }
+        let total = weights.iter().sum::<f64>();
+        let mut best = None;
+        let mut top = 0.0;
+        let mut near_row = false;
+        for (key, r) in layout(Page::Letters, false) {
+            let Key::Char(ch) = key else { continue };
+            let dx = (x as f64 - (r.x0 + r.x1) as f64 / 2.0) / r.width() as f64;
+            let dy = (y as f64 - (r.y0 + r.y1) as f64 / 2.0) / r.height() as f64;
+            if dx.abs() < 0.28 && dy.abs() < 0.28 { return Some(key); }
+            near_row |= dx.abs() < 1.0 && dy.abs() < 1.0;
+            let prior = if total > 0.0 { weights[ch as usize - 'a' as usize] / total } else { 0.0 };
+            let near = (-dx * dx / (2.0 * 0.62 * 0.62) - dy * dy / (2.0 * 0.58 * 0.58)).exp();
+            let score = near * (0.35 + 2.4 * prior);
+            if score > top { best = Some(key); top = score; }
+        }
+        if exact.is_some() || near_row { best } else { None }
     }
 
     /// Apply a key to the text. Returns false for a key that changed nothing.
@@ -156,50 +192,47 @@ impl Keyboard {
         true
     }
 
-    pub fn draw(&self, c: &mut Canvas, f: &Fonts) {
+    pub fn draw(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, false); }
+    pub fn draw_dark(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, true); }
+    fn draw_with_appearance(&self, c: &mut Canvas, dark: bool) {
+        use fp::tokens::theme::ash::dark as night;
+        macro_rules! tone { ($name:ident) => { if dark {night::$name} else {palette::$name} }; }
         #[cfg(all(target_os = "macos", violet_mac_host))]
         mac_synth::record_draw(self.page, self.address, self.shift);
-        c.fill(Rect::new(0, TOP, W as i32, c.bounds().y1), BED);
-        let (big, small) = (f.medium(40.0), f.medium(28.0));
+        let fonts = self.typeface.get_or_init(Typography::load);
+        c.fill(Rect::new(0, TOP, W as i32, c.bounds().y1), if dark { night::CHASSIS } else { palette::RECESS });
         for (key, r) in layout(self.page, self.address) {
             let down = self.pressed == Some(key);
-            let special = !matches!(key, Key::Char(_) | Key::Space);
-            let lit = key == Key::Shift && self.shift != Shift::Off;
-            let bg = if down || key == Key::Go { ACCENT } else if lit { INK } else if special { SPECIAL } else { LETTER };
-            let ink = if down || lit || key == Key::Go { BACKGROUND } else { INK };
-            c.round_rect(r, 14.0, bg);
-            let mid_y = r.y0 + r.height() / 2;
-            let label = |c: &mut Canvas, face: &Face, s: &str| {
-                let base = mid_y + (face.ascent() + face.descent()) / 2;
-                face.centered(c, s, r.x0, r.x1, base, ink);
+            let strong = key == Key::Go || (key == Key::Shift && self.shift != Shift::Off);
+            let function = !matches!(key, Key::Char(_) | Key::Space);
+            let bg = match (strong, function, down) {
+                (true, _, true) => tone!(STRONG_PRESSED),
+                (true, _, _) => tone!(STRONG),
+                (_, true, true) => tone!(LEVEL_SOFT),
+                (_, _, true) => tone!(KEY_PRESSED),
+                (_, true, _) => tone!(CHASSIS),
+                _ => tone!(KEY),
             };
-            match key {
-                Key::Char(ch) => {
-                    let shown = if self.page == Page::Letters && self.shift != Shift::Off { ch.to_ascii_uppercase() } else { ch };
-                    label(c, &big, &shown.to_string());
-                }
-                Key::Space | Key::Typed(_) => label(c, &small, "space"),
-                Key::Go => label(c, &small, "Go"),
-                Key::Page(Page::Letters) => label(c, &small, "ABC"),
-                Key::Page(Page::Numbers) => label(c, &small, "123"),
-                Key::Page(Page::Symbols) => label(c, &small, "#+="),
-                Key::Shift => {
-                    let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0, mid_y as f32);
-                    c.triangle([[cx - 20.0, cy + 2.0], [cx + 20.0, cy + 2.0], [cx, cy - 22.0]], ink);
-                    c.fill(Rect::new(cx as i32 - 9, cy as i32, cx as i32 + 9, cy as i32 + 18), ink);
-                    if self.shift == Shift::Locked {
-                        c.fill(Rect::new(cx as i32 - 14, cy as i32 + 24, cx as i32 + 14, cy as i32 + 28), ink);
-                    }
-                }
-                Key::Back => {
-                    // A key cap pointing left with an x in it.
-                    let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0 + 6.0, mid_y as f32);
-                    c.triangle([[cx - 34.0, cy], [cx - 14.0, cy - 18.0], [cx - 14.0, cy + 18.0]], ink);
-                    c.fill(Rect::new(cx as i32 - 14, cy as i32 - 18, cx as i32 + 22, cy as i32 + 18), ink);
-                    c.line(cx - 6.0, cy - 8.0, cx + 10.0, cy + 8.0, 4.0, bg);
-                    c.line(cx - 6.0, cy + 8.0, cx + 10.0, cy - 8.0, 4.0, bg);
-                }
+            let ink = if strong { tone!(ON_STRONG) } else { tone!(INK_1) };
+            fp::plate(c, if down { r.inset(fp::px(press::TRAVEL)) } else { r }, bg);
+            let x = (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE);
+            let y = (r.y0 + r.y1) as f32 / (2.0 * fp::SCALE);
+            let symbol = match key { Key::Shift => Some("arrow-up"), Key::Back => Some("arrow-left"), _ => None };
+            if let Some(name) = symbol {
+                fp::icon(c, name, x - size::ICON_SM / 2.0, y - size::ICON_SM / 2.0, size::ICON_SM, ink);
+                continue;
             }
+            let label = match key {
+                Key::Char(ch) if self.shift != Shift::Off => ch.to_ascii_uppercase().to_string(),
+                Key::Char(ch) => ch.to_string(),
+                Key::Page(Page::Letters) => "abc".into(),
+                Key::Page(Page::Numbers) => "123".into(),
+                Key::Page(Page::Symbols) => "#+=".into(),
+                Key::Go => self.action.unwrap_or("return").into(),
+                _ => continue,
+            };
+            let style = || if function { text::CAPTION } else { text::BODY };
+            fonts.label(c, style(), &label, x - fonts.width(style(), &label) / 2.0, y - style().line / 2.0, ink);
         }
     }
 }
