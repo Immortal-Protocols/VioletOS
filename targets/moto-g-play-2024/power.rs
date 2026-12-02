@@ -251,21 +251,31 @@ impl Board for Hardware {
             if magic != ACCEL_MAGIC {
                 return None;
             }
-            let state = unsafe { base.add(1).read_volatile() };
-            let chip_id = unsafe { base.add(2).read_volatile() };
-            let seq = unsafe { base.add(3).read_volatile() };
-            let x = unsafe { base.add(4).read_volatile() } as i32;
-            let y = unsafe { base.add(5).read_volatile() } as i32;
-            let z = unsafe { base.add(6).read_volatile() } as i32;
-            return Some(AccelSample {
-                state,
-                chip: (chip_id >> 8) as u8,
-                id: chip_id as u8,
-                seq,
-                x_um_s2: x,
-                y_um_s2: y,
-                z_um_s2: z,
-            });
+            // Radio (core 3 under SMP) writes x/y/z/chip_id, fences, then increments seq.
+            // Retry briefly if a sample update races with our read on core 0.
+            for _ in 0..4 {
+                let seq1 = unsafe { base.add(3).read_volatile() };
+                unsafe { core::arch::asm!("dmb ishld", options(nostack, preserves_flags)) };
+                let state = unsafe { base.add(1).read_volatile() };
+                let chip_id = unsafe { base.add(2).read_volatile() };
+                let x = unsafe { base.add(4).read_volatile() } as i32;
+                let y = unsafe { base.add(5).read_volatile() } as i32;
+                let z = unsafe { base.add(6).read_volatile() } as i32;
+                unsafe { core::arch::asm!("dmb ishld", options(nostack, preserves_flags)) };
+                let seq2 = unsafe { base.add(3).read_volatile() };
+                if seq1 == seq2 {
+                    return Some(AccelSample {
+                        state,
+                        chip: (chip_id >> 8) as u8,
+                        id: chip_id as u8,
+                        seq: seq1,
+                        x_um_s2: x,
+                        y_um_s2: y,
+                        z_um_s2: z,
+                    });
+                }
+            }
+            return None;
         }
         #[cfg(not(daily_audio))]
         None
