@@ -144,7 +144,7 @@ impl Surface {
 // of the 64 KiB stack (supervisor.c OPEN_STACK_PAGES) for every system call:
 // on the 64-bit handset "open /apps/NAME" from Home ran off its end.
 #[inline(never)]
-fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_motion::Motion, band: u32) {
+fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_motion::Motion, band: u32, corner: i32) {
     use super::app_motion::{H, W};
     let p = motion.p;
     let tile = motion.tile;
@@ -153,7 +153,10 @@ fn render_motion(dst: usize, app: &Surface, home: &Surface, motion: &super::app_
     let end = (rect.x + rect.w).clamp(start, W);
     let u = ((p - 0.2) / 0.5).clamp(0.0, 1.0);
     let cover = ((1.0 - u*u*(3.0-2.0*u))*256.0) as u32;
-    let rounded = if p < 0.999 { 16 } else { 0 };
+    // The cut has the face's corner at every size (Faceplate round 18): the face is the tile
+    // enlarged, so its corner is the tile's (`corner`, device pixels) grown with it. With a
+    // smaller one the application's own ground showed round the tile while it closed.
+    let rounded = if p < 0.999 { (corner * rect.w / tile.w.max(1)).clamp(corner, H) } else { 0 };
     let mut app_x = [0usize; WIDTH];
     let mut cover_x = [0usize; WIDTH];
     for x in start..end {
@@ -701,7 +704,9 @@ impl Runtime {
                 self.shell.motion.as_mut().unwrap().retry_at(now);
                 return;
             };
-            render_motion(dst, app, home, &motion, band);
+            // the tile's corner: the system's 8, or the round look's 18 (apps/lib/violet faceplate/looks.rs ROUND_TILE)
+            let corner = if self.setting("fp.corner").as_deref() == Some("round") { 36 } else { 16 };
+            render_motion(dst, app, home, &motion, band, corner);
             super::scanout::mark_dirty(0, band, W as u32, H as u32);
         }
         motion.dirty = false;
