@@ -885,7 +885,7 @@ final class AgentModel: ObservableObject {
             lb.onLog = { [weak self] line in self?.log(line) }
             lb.onProgress = { [weak self] detail in
                 guard let self, let task = self.building?.task else { return }
-                self.agent.buildProgress(task, detail: detail)
+                self.agent.buildProgress(task, detail)
             }
             lb.onInstall = { [weak self] name, title, path in
                 guard let self else { return }

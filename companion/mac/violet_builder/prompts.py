@@ -70,7 +70,7 @@ Violet Rust SDK (crate `violet` is in Cargo.toml):
   - `App::run("Title", state, |ui, s| { ... });` (or `App::run_with_tick("Title", state, Some(100), |ui, s| { ... });`)
   - `ui.card_stat("Label", &status_str);`
   - `ui.status(&status_str);`
-  - `ui.canvas(260, |c, r| { c.circle(r.x0 + 120, r.y0 + 120, 40, violet::colors::ACCENT); });`
+  - `ui.canvas(260, |c, r| { c.circle((r.x0 + 120) as f32, (r.y0 + 120) as f32, 40.0, violet::colors::ACCENT); });` (note: `c.circle` takes `f32` coords and radius; `c.fill(Rect::new(...), color)` takes `i32`).
   - `if ui.primary_button("Add") { ... }`
   - `if ui.button("Reset") { ... }`
   - `if let Some(i) = ui.button_row(&[("A", true), ("B", false)]) { ... }`

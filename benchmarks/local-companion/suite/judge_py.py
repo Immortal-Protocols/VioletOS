@@ -144,9 +144,13 @@ def judge_python(spec: AppSpec, work: Path) -> tuple[bool, str]:
     if real_https is not None:
         violet.https_request = fake_https
 
-    script = work / "target" / "python" / spec.name
-    if not script.is_file():
-        script = work / "python" / spec.name / "main.py"
+    packaged = work / "target" / "python" / spec.name
+    if spec.caps and packaged.is_file():
+        raw_pkg = packaged.read_bytes()
+        if not raw_pkg.endswith(b"VMF1"):
+            return False, "Packaged Python app missing VMF1 manifest trailer"
+    # Always execute main.py directly (packaged file appends binary VMF1 manifest trailer for the phone)
+    script = work / "python" / spec.name / "main.py"
 
     def launch(actions: tuple[str, ...] | list[str], crash: bool = False):
         nonlocal seq
