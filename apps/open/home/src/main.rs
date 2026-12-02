@@ -417,8 +417,10 @@ fn main() {
                 if let Some(d) = &mut drag {
                     let dx = (e.x - d.start_x) as f32 / violet::faceplate::SCALE;
                     let dy = (e.y - d.start_y) as f32 / violet::faceplate::SCALE;
+                    let mut just_pressed = false;
                     if !d.moved && dx.abs().max(dy.abs()) >= violet::faceplate::tokens::gesture::SLOP {
                         d.moved = true;
+                        just_pressed = s.pressed.is_some();
                         s.pressed = None;
                     }
                     if home.editing {
@@ -476,9 +478,32 @@ fn main() {
                         p.follow(dy - slop);
                         pull_needs_draw = true;
                     } else if !home.searching && dy.abs() >= dx.abs() && dy != 0. {
+                        let was = home.scroll;
                         home.scroll = (d.start_scroll - dy).clamp(0.0, home.max_scroll());
                         let r = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
-                        home.draw(&mut c, &fonts, &s, r);
+                        // What is on screen moves with the finger; only the strip that comes
+                        // into view (and the mark at the foot, which stays) is drawn anew.
+                        // Drawing every tile for every move took most of a frame on the phone.
+                        let shift = violet::faceplate::px(home.scroll) - violet::faceplate::px(was);
+                        if just_pressed || shift.abs() >= r.height() / 2 || home.editing {
+                            home.draw(&mut c, &fonts, &s, r);
+                        } else if shift != 0 {
+                            let w = c.w;
+                            let (y0, y1) = (r.y0 as usize, r.y1 as usize);
+                            let n = shift.unsigned_abs() as usize;
+                            if shift > 0 {
+                                c.px.copy_within((y0 + n) * w..y1 * w, y0 * w);
+                            } else {
+                                c.px.copy_within(y0 * w..(y1 - n) * w, (y0 + n) * w);
+                            }
+                            let strip = if shift > 0 { Rect::new(0, r.y1 - n as i32, r.x1, r.y1) } else { Rect::new(0, r.y0, r.x1, r.y0 + n as i32) };
+                            let foot = Rect::new(0, r.y1 - violet::faceplate::px(violet::faceplate::tokens::gesture::EDGE_WIDTH + 4.), r.x1, r.y1);
+                            for part in [strip, foot] {
+                                c.set_clip(part);
+                                home.draw(&mut c, &fonts, &s, part);
+                            }
+                            c.set_clip(c.bounds());
+                        }
                         screen.show(&c, r);
                     }
                 }
