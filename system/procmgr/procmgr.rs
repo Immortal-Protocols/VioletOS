@@ -401,6 +401,11 @@ impl Space {
     pub fn capped(&self) -> bool {
         self.family.get() >= self.cap
     }
+    /// Its family's count, for a memfd object it made (server.rs `shared`):
+    /// that object's pages count in it.
+    pub fn family_count(&self) -> Rc<Cell<u32>> {
+        self.family.clone()
+    }
     /// A fault at `va` that failed for want of memory, not of rights: a
     /// region there allows `access` and no page is mapped (the pool, the
     /// cap, kernel memory or capability slots ran out). The runtime closes

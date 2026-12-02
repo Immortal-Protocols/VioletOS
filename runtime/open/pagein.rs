@@ -300,7 +300,7 @@ pub fn read_now(b: &super::super::fs::BundleBacking, off: u64, len: usize) -> Op
         at += n;
     }
     let abs = u64::from(first - b.first_sector) * 512;
-    if super::super::bundle::sealed::widen(b.first_sector, abs, 1).is_some() && !super::super::bundle::sealed::check(b.first_sector, abs, &out) {
+    if super::super::bundle::sealed::checked(b.first_sector) && !super::super::bundle::sealed::check(b.first_sector, abs, &out) {
         return None;
     }
     out.get(skip..skip + want).map(|b| b.to_vec())
@@ -438,7 +438,7 @@ fn land(j: &Job, buf: &mut Vec<u8>) -> bool {
     if let Source::Bundle(b) = &j.object.source {
         let read = (j.sectors as usize * 512).min(buf.len());
         let at = u64::from(j.sector - b.first_sector) * 512;
-        if super::super::bundle::sealed::widen(b.first_sector, at, 1).is_some() && !super::super::bundle::sealed::check(b.first_sector, at, &buf[..read]) {
+        if super::super::bundle::sealed::checked(b.first_sector) && !super::super::bundle::sealed::check(b.first_sector, at, &buf[..read]) {
             return false;
         }
     }

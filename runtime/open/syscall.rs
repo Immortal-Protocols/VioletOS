@@ -1209,7 +1209,7 @@ impl Runtime {
                     return Done(EINVAL);
                 }
                 let seals = if flags & 2 != 0 { 0u32 } else { 1u32 }; // F_SEAL_SEAL when sealing not requested
-                let shm = match super::memory::Shm::new() {
+                let shm = match super::memory::Shm::made_by(Some(self.apps[i].as_ref().unwrap().space.index)) {
                     Ok(s) => Rc::new(s),
                     Err(e) => return Done(e),
                 };
@@ -1875,10 +1875,21 @@ impl Runtime {
             });
         // Anonymous read+execute memory for an app holding `jit` (a JavaScript
         // JIT's code chunks): a JIT region (vma.rs PROT_JIT), whose pages it
-        // may switch between read+execute and read+write, never both.
-        let jit = flags & MAP_ANONYMOUS != 0
-            && prot & (super::vma::PROT_EXEC | super::vma::PROT_WRITE) == super::vma::PROT_EXEC
-            && self.holds(i, super::policy::Cap::Jit);
+        // may switch between read+execute and read+write, never both. `jit`
+        // is a consent capability for an installed app: the first such map
+        // asks the user and waits for the answer.
+        let wants_jit = flags & MAP_ANONYMOUS != 0 && prot & (super::vma::PROT_EXEC | super::vma::PROT_WRITE) == super::vma::PROT_EXEC;
+        // Only an app whose manifest lists jit is asked (or logged) about it.
+        let listed = wants_jit && {
+            let owner = self.apps[i].as_ref().map(|a| a.owner.clone()).unwrap_or_default();
+            super::policy::ask(&self.profile(i), &self.book.grants, &owner, super::policy::Cap::Jit) != super::policy::Decision::Deny
+        };
+        let jit = listed && self.may(i, super::policy::Cap::Jit);
+        if listed && !jit {
+            if let Some(w) = self.consent_wait(i, super::policy::Cap::Jit) {
+                return Block(w, None);
+            }
+        }
         let prot = if jit { (prot & 7) | super::vma::PROT_JIT } else { prot & 7 };
         if jit {
             let app = self.apps[i].as_ref().unwrap();

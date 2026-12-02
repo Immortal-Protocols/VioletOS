@@ -916,4 +916,10 @@ fn a_chunked_file_read_a_little_at_a_time_reads_each_chunk_once() {
     let mut again = Counted(0);
     assert_eq!(appstore::read_bundle_slice(&mut again, &b, 0, lib.len()).unwrap(), lib);
     assert_eq!(again.0, 0);
+    // Removed while a program still holds the file: its extent is read no
+    // more, never read unchecked.
+    sealed::forget("pieces");
+    assert!(sealed::gone(b.first_sector) && sealed::checked(b.first_sector));
+    assert!(appstore::read_bundle_slice(&mut Counted(0), &b, 0, 4096).is_none());
+    assert!(!sealed::check(b.first_sector, 0, &[0; 65536]));
 }

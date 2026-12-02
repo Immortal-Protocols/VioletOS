@@ -583,7 +583,7 @@ fn a_memfd_mapped_shared_is_the_same_memory_in_two_apps() {
     assert_eq!(&got, b"painted by app a");
     assert_eq!(shm.read(2 * page, 16), b"painted by app a");
     assert_eq!(shm.read(len - 4, 100).len(), 4, "a read stops at the end");
-    // Nobody's family pays for it, and its pages are no app's to MAP.
+    // The runtime's own: nobody's family pays for it, and its pages are no app's to MAP.
     assert_eq!((family(&phone, 0), family(&phone, 1)), (fa, fb));
     let shared = (0..PAGES as u32).find(|&i| procmgr::ledger().owner(i) == frames::SHARED).expect("a shared page");
     let mmap = 0x3000_0000;
@@ -613,6 +613,44 @@ fn a_memfd_mapped_shared_is_the_same_memory_in_two_apps() {
     memory::drop_slot(0);
     memory::drop_slot(1);
     let _ = free;
+}
+
+/// An app's memfd counts in its family, wherever it is mapped: one app
+/// cannot hold more than its share through shared memory either.
+#[test]
+fn an_apps_memfd_counts_in_its_family_and_under_its_cap() {
+    let phone = manager(PAGES);
+    let mut a = started(0, "a");
+    let mut b = started(1, "b");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let family = |j: usize| phone.borrow().server.spaces[j].as_ref().unwrap().family();
+    let (fa, fb) = (family(0), family(1));
+    let shm = memory::Shm::made_by(Some(0)).unwrap();
+    let page = shm.page;
+    shm.write(0, &vec![7; (2 * page) as usize]).unwrap();
+    assert_eq!((family(0), family(1)), (fa + 2, fb), "app a made it: a pays");
+    // Mapped in b too: still a's, once.
+    let at_b = b.free_range(2 * page).unwrap();
+    b.add(at_b, at_b + 2 * page, PROT_READ | PROT_WRITE);
+    b.map_shm(at_b, &shm, 0, 2).unwrap();
+    assert_eq!((family(0), family(1)), (fa + 2, fb));
+    // Shrinking it gives the page back to a's count.
+    shm.resize(page).unwrap();
+    assert_eq!(family(0), fa + 1);
+    // Up to a's cap and no further, though shared memory as a whole has room.
+    let cap = family(0) + 2;
+    phone.borrow_mut().server.spaces[0].as_mut().unwrap().cap = cap;
+    let big = memory::Shm::made_by(Some(0)).unwrap();
+    big.resize(4 * page).unwrap();
+    assert!(big.write(0, b"x").is_ok() && big.write(page, b"x").is_ok());
+    assert_eq!(big.write(2 * page, b"x"), Err(proto::ENOMEM), "app a went past its cap through a memfd");
+    assert_eq!(family(0), cap);
+    drop(big);
+    drop(shm);
+    b.remove(&mut k, &mut p, at_b, at_b + 2 * page);
+    assert_eq!(family(0), fa, "a's count back once its memfds are gone");
+    memory::drop_slot(0);
+    memory::drop_slot(1);
 }
 
 /// ftruncate shrinking a memfd zeroes what it cut off, an object never

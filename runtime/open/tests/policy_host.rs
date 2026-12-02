@@ -71,6 +71,23 @@ fn cap_bits_match_the_trusted_ui() {
 }
 
 #[test]
+fn jit_is_the_users_choice_for_an_installed_app() {
+    // W^X is lifted only by the image or by the user: an installed app
+    // (the Agent's included) that lists jit is asked about, never just let.
+    assert_ne!(CONSENT & Cap::Jit.bit(), 0);
+    let app = installed("caps: jit\n");
+    let mut g = Grants::default();
+    assert_eq!(ask(&app, &g, "web", Cap::Jit), Decision::Ask);
+    g.record("web", Cap::Jit, false);
+    assert_eq!(ask(&app, &g, "web", Cap::Jit), Decision::Deny);
+    g.record("web", Cap::Jit, true);
+    assert_eq!(ask(&app, &g, "web", Cap::Jit), Decision::Allow);
+    // Without it in the manifest, no answer grants it.
+    assert_eq!(ask(&installed("caps: net\n"), &g, "web", Cap::Jit), Decision::Deny);
+    assert_eq!(ask(&image("caps: jit\n"), &Grants::default(), "web", Cap::Jit), Decision::Allow);
+}
+
+#[test]
 fn image_table_finds_each_app() {
     let table = "@home\ncaps: net system\n@settings\ncaps: wifi-admin system\ndata: networks\n@music\ncaps: net audio-out\n";
     assert_eq!(image_manifest(table, "home"), Some("caps: net system\n"));

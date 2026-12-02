@@ -26,7 +26,9 @@ const _: () = assert!(vdso64::OFFSET as usize + vdso64::LEN <= super::signal64::
 const _: () = assert!(vdso64::VVAR & !0xfff == super::signal64::GATE_OFFSET & !0xfff);
 use crate::protocol::Message;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 /// A shared memory object's page that has no pool page yet.
 const NO_PAGE: u32 = u32::MAX;
@@ -71,9 +73,13 @@ pub struct Server {
     /// One app's most pages (procmgr.rs `Space::cap`).
     pub app_cap: u32,
     /// Shared memory objects (SHM_*): each one's pool pages, NO_PAGE for a
-    /// page not written or mapped yet. Their pages belong to no space and count
-    /// in no family; all of them together hold at most `shm_cap` pages.
+    /// page not written or mapped yet. Their pages belong to no space; all of
+    /// them together hold at most `shm_cap` pages.
     shm: BTreeMap<u32, Vec<u32>>,
+    /// The family a memfd object's pages count in, and its maker's cap,
+    /// which bounds them with the family's own pages: the app that made
+    /// it, wherever it is passed.
+    shm_family: BTreeMap<u32, (Rc<Cell<u32>>, u32)>,
     next_shm: u32,
     pub shm_cap: u32,
     /// The objects of `shm` that are sealed file objects (FILE_*): the page
@@ -102,6 +108,7 @@ impl Server {
             loadable: alloc::vec![false; n],
             app_cap: (app_pages - app_pages / 8) as u32,
             shm: BTreeMap::new(),
+            shm_family: BTreeMap::new(),
             next_shm: 1,
             shm_cap: (app_pages / 4) as u32,
             files: BTreeSet::new(),
@@ -618,6 +625,8 @@ impl Server {
     /// so only SHM_MAP maps them, and only into the slot the runtime names.
     fn shared(&mut self, j: usize, op: u32, id: u32, w: [u64; 4], window: &mut [u8]) -> Result<Ans, i32> {
         if op == SHM_NEW || op == FILE_NEW {
+            // SHM_NEW's value: the maker's slot + 1 (0: the runtime's own).
+            let maker = (id as usize).checked_sub(1).and_then(|o| self.spaces.get(o)?.as_ref()).map(|s| (s.family_count(), s.cap));
             // A file object is its file's length in pages from the start (at most one app's share).
             let n = if op == FILE_NEW { usize::try_from(w[0]).ok().filter(|&n| n <= self.app_cap as usize).ok_or(EFBIG)? } else { 0 };
             if self.shm.len() >= SHM_OBJECTS {
@@ -631,6 +640,8 @@ impl Server {
             self.shm.insert(id, alloc::vec![NO_PAGE; n]);
             if op == FILE_NEW {
                 self.files.insert(id);
+            } else if let Some(f) = maker {
+                self.shm_family.insert(id, f);
             }
             return Ok(Ans { value: id, arg: 0, word: sys::PAGE as u64 });
         }
@@ -643,13 +654,16 @@ impl Server {
             return self.file(j, op, id, w, window);
         }
         let cap = self.shm_cap;
+        let family = self.shm_family.get(&id).cloned();
+        let fam = (family.as_ref().map(|f| &f.0), family.as_ref().map_or(0, |f| f.1));
         let Some(pages) = self.shm.get_mut(&id) else { return Err(EINVAL) };
         let pool = &mut self.pool;
-        // A page of the object, taken from the pool the first time it is needed.
-        fn page(pool: &mut Pool, pages: &mut [u32], n: usize, cap: u32) -> Result<u32, i32> {
+        // A page of the object, taken from the pool the first time it is
+        // needed, and counted in its maker's family (`fam`: its count and cap).
+        fn page(pool: &mut Pool, pages: &mut [u32], n: usize, cap: u32, fam: (Option<&Rc<Cell<u32>>>, u32)) -> Result<u32, i32> {
             if pages[n] == NO_PAGE {
                 let ledger = procmgr::ledger();
-                if ledger.shared - ledger.sealed >= cap {
+                if ledger.shared - ledger.sealed >= cap || fam.0.is_some_and(|f| f.get() >= fam.1) {
                     return Err(ENOMEM);
                 }
                 let index = loop {
@@ -661,6 +675,9 @@ impl Server {
                 if procmgr::ledger().share(index).is_err() {
                     pool.give_back(index);
                     return Err(ENOMEM);
+                }
+                if let Some(f) = fam.0 {
+                    f.set(f.get() + 1);
                 }
                 pages[n] = index;
             }
@@ -675,8 +692,13 @@ impl Server {
                 }
                 if n < pages.len() {
                     for index in pages.drain(n..) {
-                        if index != NO_PAGE && procmgr::ledger().orphan(index) {
-                            pool.give_back(index);
+                        if index != NO_PAGE {
+                            if let Some(f) = fam.0 {
+                                f.set(f.get().saturating_sub(1));
+                            }
+                            if procmgr::ledger().orphan(index) {
+                                pool.give_back(index);
+                            }
                         }
                     }
                 } else {
@@ -697,7 +719,7 @@ impl Server {
                     let piece = (sys::PAGE - within).min(len - done);
                     let buf = &mut window[done..done + piece];
                     if op == SHM_WRITE {
-                        let index = page(pool, pages, n, cap)?;
+                        let index = page(pool, pages, n, cap, fam)?;
                         unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), (page_va(index) + within) as *mut u8, piece) };
                     } else if pages[n] == NO_PAGE {
                         buf.fill(0);
@@ -721,15 +743,22 @@ impl Server {
                     return Err(EFAULT);
                 }
                 for n in 0..count {
-                    let index = page(pool, pages, first + n, cap)?;
+                    let index = page(pool, pages, first + n, cap, fam)?;
                     s.map_shared(&mut self.k, pool, va + n as Va * page_bytes, index)?;
                 }
                 Ok(none)
             }
             SHM_FREE => {
                 self.files.remove(&id);
+                let family = self.shm_family.remove(&id);
                 for index in self.shm.remove(&id).unwrap_or_default() {
-                    if index != NO_PAGE && procmgr::ledger().orphan(index) {
+                    if index == NO_PAGE {
+                        continue;
+                    }
+                    if let Some((f, _)) = &family {
+                        f.set(f.get().saturating_sub(1));
+                    }
+                    if procmgr::ledger().orphan(index) {
                         self.pool.give_back(index);
                     }
                 }

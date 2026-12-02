@@ -393,6 +393,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage") else []),
+                # QEMU's Mac install window (runtime/open/mod.rs usb_installs):
+                # 0x09500000 is a socket page on the Moto G Play 2024.
+                *(["--cfg", "qemu_board"] if target=="qemu" and name == "open" else []),
                 # The AArch64 handsets' wider socket rings (runtime/open/net.rs,
                 # Radio's VIOLET_WIDE_SOCKETS, the supervisor's mapping).
                 *(["--cfg", "wide_sockets"] if target in ("moto", "fogona") and name == "net" and arch == "aarch64" else []),

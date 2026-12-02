@@ -323,11 +323,37 @@ pub mod sealed {
         MOUNTED.with(|m| unsafe { &mut *m.get() })
     }
 
+    // First sectors of chunked bundles unmounted since (installed over,
+    // removed): an app still running from one reads nothing more from that
+    // extent, rather than reading it unchecked. A new mount there clears it.
+    #[cfg(target_os = "none")]
+    static mut GONE: Vec<u32> = Vec::new();
+    #[cfg(target_os = "none")]
+    fn gone_list() -> &'static mut Vec<u32> {
+        unsafe { &mut *core::ptr::addr_of_mut!(GONE) }
+    }
+    #[cfg(not(target_os = "none"))]
+    std::thread_local!(static GONE: core::cell::UnsafeCell<Vec<u32>> = const { core::cell::UnsafeCell::new(Vec::new()) });
+    #[cfg(not(target_os = "none"))]
+    fn gone_list() -> &'static mut Vec<u32> {
+        GONE.with(|m| unsafe { &mut *m.get() })
+    }
+    /// The bundle at sector `first` was mounted as chunked and is no longer.
+    pub fn gone(first: u32) -> bool {
+        gone_list().contains(&first)
+    }
+    /// Whether reads of the bundle at sector `first` must pass `check`: it is
+    /// mounted as chunked, or was (and then every check fails).
+    pub fn checked(first: u32) -> bool {
+        mounted().iter().any(|m| m.first == first) || gone(first)
+    }
+
     /// Bundle `name` at sector `first` is mounted with metadata `meta` (its
     /// prefix up to metadata_end): checked reads from now on if it is chunked.
     pub fn register(name: &str, first: u32, meta: &[u8]) {
         forget(name);
         kept().retain(|k| k.0 != first);
+        gone_list().retain(|&g| g != first);
         let Ok(header) = super::parse_header(meta) else { return };
         let Some(end) = header.metadata_end().map(|e| e as usize) else { return };
         if header.chunked() && meta.len() >= end {
@@ -339,6 +365,10 @@ pub mod sealed {
         if let Some(m) = mounted().iter().find(|m| m.name == name) {
             let first = m.first;
             kept().retain(|k| k.0 != first);
+            let g = gone_list();
+            if !g.contains(&first) {
+                g.push(first);
+            }
         }
         mounted().retain(|m| m.name != name);
     }
@@ -390,9 +420,10 @@ pub mod sealed {
     }
     /// Whether `bytes`, read from bundle byte `abs` (on a chunk) of the
     /// bundle at sector `first`, are whole chunks that match its table. A
-    /// bundle not registered as chunked has nothing to check against: true.
+    /// chunked bundle since unmounted (`gone`) has no table left: false. One
+    /// never mounted as chunked has nothing to check against: true.
     pub fn check(first: u32, abs: u64, bytes: &[u8]) -> bool {
-        let Some(m) = mounted().iter().find(|m| m.first == first) else { return true };
+        let Some(m) = mounted().iter().find(|m| m.first == first) else { return !gone(first) };
         let chunk = 1usize << CHUNK_SHIFT;
         let Some(start) = m.header.payload_start() else { return false };
         if abs < u64::from(start) || (abs - u64::from(start)) % chunk as u64 != 0 || bytes.is_empty() || bytes.len() % chunk != 0 {

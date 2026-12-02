@@ -121,8 +121,15 @@ impl Cap {
 /// with it could pair, read every link's traffic and spoof the system's.
 pub const PRIVILEGED: u16 = 1 << Cap::WifiAdmin as u8 | 1 << Cap::System as u8 | 1 << Cap::Hci as u8;
 /// An Agent-built app gets these only with the user's consent (the trusted
-/// UI has a prompt for each: sysui.rs `Cap::words`).
-pub const CONSENT: u16 = 1 << Cap::InstallApps as u8 | 1 << Cap::Net as u8 | 1 << Cap::Mic as u8 | 1 << Cap::Camera as u8 | 1 << Cap::Bluetooth as u8;
+/// UI has a prompt for each: sysui.rs `Cap::words`). `jit` is one: it lifts
+/// W^X for the app's own code memory, so the user decides, the first time
+/// the app asks for a JIT region.
+pub const CONSENT: u16 = 1 << Cap::InstallApps as u8
+    | 1 << Cap::Net as u8
+    | 1 << Cap::Mic as u8
+    | 1 << Cap::Camera as u8
+    | 1 << Cap::Bluetooth as u8
+    | 1 << Cap::Jit as u8;
 
 /// Where the running program's bytes came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

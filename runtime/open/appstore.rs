@@ -1196,6 +1196,11 @@ pub fn read_bundle_slice(
     }
     let want = (file_len - offset).min(len as u64) as usize;
     let abs_start = u64::from(backing.offset) + offset;
+    // A chunked bundle since installed over or removed: nothing to check
+    // against, so nothing more is read from it (bundle.rs `sealed::gone`).
+    if super::bundle::sealed::gone(backing.first_sector) {
+        return None;
+    }
     // A chunked bundle: whole chunks, each checked against its table.
     if let Some((a, z)) = super::bundle::sealed::widen(backing.first_sector, abs_start, want as u64) {
         use super::bundle::{sealed, CHUNK_SHIFT};

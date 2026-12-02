@@ -889,8 +889,14 @@ pub struct Shm {
     size: core::cell::Cell<u64>,
 }
 impl Shm {
+    /// One of the runtime's own (its pages count in no app's family).
     pub fn new() -> Result<Shm, i32> {
-        let r = call(request(SHM_NEW, 0, 0, 0, &[]));
+        Shm::made_by(None)
+    }
+    /// One app `slot` makes (memfd_create): its pages count in that app's
+    /// family, under the same cap as the rest of its memory.
+    pub fn made_by(slot: Option<usize>) -> Result<Shm, i32> {
+        let r = call(request(SHM_NEW, 0, slot.map_or(0, |s| s as u32 + 1), 0, &[]));
         status(&r)?;
         Ok(Shm { id: r.value, page: words(&r)[0].max(1), size: core::cell::Cell::new(0) })
     }
