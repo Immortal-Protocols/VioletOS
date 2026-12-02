@@ -341,9 +341,14 @@ def compare(scene, raw, reference, out):
 # ---------------------------------------------------------------- scenes
 
 def scenes():
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import faceplate_scenes
-    return faceplate_scenes.SCENES
+    """The scenes of tools/faceplate_scenes.py and of every tools/faceplate_scenes_*.py beside it."""
+    import importlib
+    here = Path(__file__).resolve().parent
+    sys.path.insert(0, str(here))
+    table = {}
+    for file in sorted(here.glob("faceplate_scenes*.py")):
+        table.update(importlib.import_module(file.stem).SCENES)
+    return table
 
 
 def main():

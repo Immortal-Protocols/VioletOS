@@ -403,7 +403,11 @@ fn main() {
         let animating = (app.section == Section::Wifi && app.wifi.animating())
             || app.section == Section::Bluetooth
             || (app.section == Section::Updates && app.updates.animating());
+        if app.section == Section::Menu {
+            dirty |= app.menu.tick();
+        }
         let timeout = if dirty { Duration::from_millis(8) } else if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
+        let timeout = app.menu.wait().filter(|_| app.section == Section::Menu).map_or(timeout, |w| w.min(timeout));
         let mut next = match events.recv_timeout(timeout) {
             Ok(e) => Some(e),
             Err(RecvTimeoutError::Timeout) => None,

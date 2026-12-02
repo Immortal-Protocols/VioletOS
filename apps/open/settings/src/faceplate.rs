@@ -337,6 +337,8 @@ pub struct Menu {
     /// Thumbs and knobs on their way, by the key of their setting.
     moving: RefCell<HashMap<&'static str, Motion>>,
     pressed: Option<(usize, usize)>,
+    /// The finger that is down came down on the keyboard.
+    on_keys: bool,
 }
 
 struct Down {
@@ -359,6 +361,7 @@ impl Menu {
             slide: None,
             moving: RefCell::new(HashMap::new()),
             pressed: None,
+            on_keys: false,
         }
     }
 
@@ -378,6 +381,24 @@ impl Menu {
 
     pub fn animating(&self) -> bool {
         self.moving.borrow().values().any(Motion::moving)
+    }
+
+    /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
+    /// True when the screen needs drawing; `wait` says how long it may sleep at most.
+    pub fn tick(&mut self) -> bool {
+        if !self.typing {
+            return false;
+        }
+        let (keys, redraw) = self.keys.tick();
+        let typed = !keys.is_empty();
+        for key in keys {
+            self.key(key);
+        }
+        typed || redraw
+    }
+
+    pub fn wait(&self) -> Option<std::time::Duration> {
+        self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(Instant::now()))
     }
 
     /// True once after a page was opened, false once after one was left.
@@ -684,6 +705,14 @@ impl Menu {
 
     pub fn touch(&mut self, st: &Status, kind: u16, x: i32, y: i32) -> Option<Action> {
         use violet::device::*;
+        // a touch that begins on the keyboard is the keyboard's until it lifts
+        if self.typing && (self.on_keys || (kind == TOUCH_DOWN && y >= violet::keyboard::TOP)) {
+            self.on_keys = kind != TOUCH_UP;
+            for key in self.keys.touch(kind, x, y, &self.search.clone()) {
+                self.key(key);
+            }
+            return None;
+        }
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let (top, bottom) = self.window();
         if kind == TOUCH_DOWN {
@@ -724,12 +753,6 @@ impl Menu {
         let down = self.down.take()?;
         self.pressed = None;
         if down.dragged || (x - down.x).abs() > fp::tokens::gesture::SLOP {
-            return None;
-        }
-        if self.typing && y >= violet::keyboard::TOP as f32 / fp::SCALE {
-            if let Some(k) = self.keys.key_for_text((x * fp::SCALE) as i32, (y * fp::SCALE) as i32, &self.search) {
-                self.key(k)
-            }
             return None;
         }
         if self.page() != Page::Root && parts::back_hit(x, y) {

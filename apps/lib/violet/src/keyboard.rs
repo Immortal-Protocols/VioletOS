@@ -1,8 +1,14 @@
-//! An on-screen keyboard for text fields: every printable ASCII character, on
-//! three pages (letters, numbers and symbols, more symbols).
+//! The system's keyboard (HANDOFF 5.7; src/components/keyboard.js in the Faceplate
+//! reference): four rows on measured proportions, and a touch model in which no touch is
+//! lost, a touch is weighed rather than taken at its word, and a letter is written when
+//! the finger lifts. Every printable ASCII character can be typed: the reference's two
+//! layers and, behind the `#+=` key it draws, the signs they leave out.
 use std::cell::OnceCell;
+use std::time::{Duration, Instant};
+
+use crate::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+use crate::faceplate::{self as fp, tokens::{device, layout as grid, size, space}, Typography};
 use crate::{Canvas, Fonts, Rect, W};
-use crate::faceplate::{self as fp, tokens::{device, layout as grid, press, size, space}, Typography};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
@@ -28,9 +34,22 @@ pub enum Page {
 pub enum Shift {
     #[default]
     Off,
-    /// Capitalise the next letter.
+    /// The next letter is a capital. It lets go after one letter.
     Once,
-    Locked,
+}
+
+/// A finger that is down.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    /// The key it will write, or act on; none once it has slid off the top of the tray.
+    key: Option<Key>,
+    /// Where it came down and where it was last seen, in logical pixels of the tray.
+    from: (f32, f32),
+    last: (f32, f32),
+    /// It has slid: from then on it takes the letter under it, with no weighing.
+    aimed: bool,
+    /// When delete repeats next.
+    repeat: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -40,117 +59,289 @@ pub struct Keyboard {
     action: Option<&'static str>,
     pub page: Page,
     pub shift: Shift,
-    /// The key under the finger.
+    /// Take every touch at its word: codes and passwords.
+    pub exact: bool,
+    held: Option<Held>,
+    /// The letter above the finger stays a moment after the finger has lifted.
+    shown: Option<(Key, Instant)>,
+    /// The key under the finger, for applications that draw a press themselves.
     pub pressed: Option<Key>,
 }
 
-const HEIGHT: f32 = 4.0 * size::TARGET + 5.0 * space::S8 + device::HANDSET.safe_bottom;
+// The proportions (the reference's keyboard.js): the gap is a fifth of a key, rows are twice
+// the gap apart, the side padding is half a gap, so ten columns of key + gap fill the width.
+const GAP: f32 = grid::SEAM + grid::SEAM_TIGHT;
+const SIDE: f32 = GAP / 2.0;
+const KEY_W: f32 = (device::HANDSET.width - 2.0 * SIDE - 9.0 * GAP) / 10.0;
+const KEY_H: f32 = size::TARGET - grid::SEAM_TIGHT;
+const ROW_GAP: f32 = space::S12;
+const PAD_TOP: f32 = space::S8;
+pub const HEIGHT: f32 = PAD_TOP + 4.0 * KEY_H + 3.0 * ROW_GAP + space::S8 + device::HANDSET.safe_bottom;
 pub const TOP: i32 = ((device::HANDSET.height - HEIGHT) * fp::SCALE) as i32;
+/// A thumb lands a little under what it aims at: a touch is read this much higher than it fell.
+const LIFT: f32 = 2.0;
+/// A finger that has travelled this far since it came down is aiming again.
+const AIM: f32 = 6.0;
+/// The letter above the finger stays this long after the finger has lifted.
+const LINGER: Duration = Duration::from_millis(70);
+const REPEAT_AFTER: Duration = Duration::from_millis(400);
+const REPEAT_EVERY: Duration = Duration::from_millis(60);
+/// The handset's touch reports one finger. A second thumb that comes down while the first
+/// is still there shows as one jump of the point: farther than this in one step is taken as
+/// a second finger (two columns of keys; no finger slides that far between two reports).
+const SECOND_FINGER: f32 = 2.0 * (KEY_W + GAP);
 const WORDS: &str = include_str!("faceplate/keyboard_words.txt");
 
-fn chars(s: &str) -> Vec<(Key, f32)> {
-    s.chars().map(|c| (Key::Char(c), 1.0)).collect()
+fn tray_top() -> f32 {
+    device::HANDSET.height - HEIGHT
 }
 
-/// The keys of each row on a page, with their widths in key units.
-fn rows(page: Page, address: bool) -> [Vec<(Key, f32)>; 4] {
-    let bottom = |mode: Page| {
-        if address {
-            vec![(Key::Page(mode), 2.0), (Key::Space, 3.0), (Key::Char('.'), 1.0),
-                 (Key::Char('/'), 1.0), (Key::Go, 2.0)]
-        } else {
-            vec![(Key::Page(mode), 2.0), (Key::Space, 1.0), (Key::Go, 2.5)]
-        }
+/// Every key on a page and its rectangle in logical pixels of the screen.
+fn keys(page: Page, address: bool) -> Vec<(Key, f32, f32, f32, f32)> {
+    let letters: [&str; 3] = match page {
+        Page::Letters => ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+        Page::Numbers => ["1234567890", "-/:;()&@\"", ".,?!'#+"],
+        Page::Symbols => ["[]{}%^*=_\\", "|~<>$`", ".,?!'#+"],
     };
-    let punctuation = |mode: Page| {
-        let mut r = vec![(Key::Page(mode), 1.5)];
-        r.extend(chars(".,?!'"));
-        r.push((Key::Back, 1.5));
-        r
-    };
-    match page {
-        Page::Letters => {
-            let mut third = vec![(Key::Shift, 1.5)];
-            third.extend(chars("zxcvbnm"));
-            third.push((Key::Back, 1.5));
-            [chars("qwertyuiop"), chars("asdfghjkl"), third, bottom(Page::Numbers)]
-        }
-        Page::Numbers => [chars("1234567890"), chars("-/:;()$&@\""), punctuation(Page::Symbols), bottom(Page::Letters)],
-        Page::Symbols => [chars("[]{}#%^*+="), chars("_\\|~<>`"), punctuation(Page::Numbers), bottom(Page::Letters)],
-    }
-}
-
-/// Every key on the page and where it is.
-fn layout(page: Page, address: bool) -> Vec<(Key, Rect)> {
-    let width = device::HANDSET.width - 2.0 * grid::SEAM_TIGHT;
-    let gap = grid::SEAM;
-    let unit = (width - 9.0 * gap) / 10.0;
+    let width = device::HANDSET.width;
+    let row_y = |row: usize| tray_top() + PAD_TOP + row as f32 * (KEY_H + ROW_GAP);
     let mut out = Vec::new();
-    for (row, keys) in rows(page, address).iter().enumerate() {
-        let widths: Vec<Option<f32>> = keys.iter().map(|&(key, _)| match key {
-            Key::Char(_) => Some(unit),
-            Key::Page(_) if row == 3 => Some(2.0 * unit + gap),
-            Key::Go => Some(2.5 * unit + 2.0 * gap),
-            _ => None,
-        }).collect();
-        let fixed_width = widths.iter().flatten().sum::<f32>() + gap * (keys.len() - 1) as f32;
-        let flex = widths.iter().filter(|w| w.is_none()).count();
-        let spare = width - fixed_width;
-        let mut x = grid::SEAM_TIGHT + if flex == 0 { spare / 2.0 } else { 0.0 };
-        let y = TOP as f32 / fp::SCALE + space::S8 + row as f32 * (size::TARGET + space::S8);
-        for (&(key, _), width) in keys.iter().zip(widths) {
-            let w = width.unwrap_or_else(|| spare / flex as f32);
-            out.push((key, fp::bounds(x, y, w, size::TARGET)));
-            x += w + gap;
+    for (row, line) in letters.iter().enumerate().take(2) {
+        let count = line.chars().count() as f32;
+        let mut x = (width - count * KEY_W - (count - 1.0) * GAP) / 2.0;
+        for c in line.chars() {
+            out.push((Key::Char(c), x, row_y(row), KEY_W, KEY_H));
+            x += KEY_W + GAP;
         }
     }
+    // shift and delete: what the third row leaves, less twice the gap towards the letters
+    let side = 1.5 * KEY_W - 0.5 * GAP;
+    let left = match page {
+        Page::Letters => Key::Shift,
+        Page::Numbers => Key::Page(Page::Symbols),
+        Page::Symbols => Key::Page(Page::Numbers),
+    };
+    out.push((left, SIDE, row_y(2), side, KEY_H));
+    let mut x = SIDE + side + 2.0 * GAP;
+    for c in letters[2].chars() {
+        out.push((Key::Char(c), x, row_y(2), KEY_W, KEY_H));
+        x += KEY_W + GAP;
+    }
+    out.push((Key::Back, width - SIDE - side, row_y(2), side, KEY_H));
+    // the bottom row is symmetric: two and a half columns, what is left, two and a half
+    let wide = 2.5 * KEY_W + 1.5 * GAP;
+    let layer = Key::Page(if page == Page::Letters { Page::Numbers } else { Page::Letters });
+    out.push((layer, SIDE, row_y(3), wide, KEY_H));
+    let (space_x, mut space_w) = (SIDE + wide + GAP, width - 2.0 * SIDE - 2.0 * wide - 2.0 * GAP);
+    if address {
+        // a field for an address has the point and the stroke beside the space bar
+        space_w -= 2.0 * (KEY_W + GAP);
+        out.push((Key::Char('.'), space_x + space_w + GAP, row_y(3), KEY_W, KEY_H));
+        out.push((Key::Char('/'), space_x + space_w + 2.0 * GAP + KEY_W, row_y(3), KEY_W, KEY_H));
+    }
+    out.push((Key::Space, space_x, row_y(3), space_w, KEY_H));
+    out.push((Key::Go, width - SIDE - wide, row_y(3), wide, KEY_H));
     out
+}
+
+/// Every key on the page and where it is, in device pixels.
+fn layout(page: Page, address: bool) -> Vec<(Key, Rect)> {
+    keys(page, address).into_iter().map(|(key, x, y, w, h)| (key, fp::bounds(x, y, w, h))).collect()
+}
+
+fn is_letter(key: Key) -> bool {
+    matches!(key, Key::Char(_))
+}
+
+/// `nearest()` of the reference: the key the point is in, else the key whose edge is closest.
+/// With this no touch on the tray is lost.
+fn nearest(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, letters_only: bool) -> Option<Key> {
+    let mut best = None;
+    let mut top = f32::INFINITY;
+    for &(key, kx, ky, w, h) in keys {
+        if letters_only && !is_letter(key) {
+            continue;
+        }
+        let dx = (kx - x).max(0.0).max(x - (kx + w));
+        let dy = (ky - y).max(0.0).max(y - (ky + h));
+        let d = dx * dx + dy * dy;
+        if d < top {
+            top = d;
+            best = Some(key);
+        }
+    }
+    best
+}
+
+/// `likely()` of the reference: how likely each letter is to come next after what is
+/// written, from the most used words (most used first).
+fn likely(context: &str) -> Option<[f32; 26]> {
+    let prefix = context.rsplit(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
+    let mut weights = [0.0f32; 26];
+    for (rank, word) in WORDS.split_ascii_whitespace().enumerate() {
+        if let Some(next) = word.strip_prefix(prefix.as_str()).and_then(|rest| rest.bytes().next()).filter(u8::is_ascii_lowercase) {
+            weights[(next - b'a') as usize] += 1.0 / (rank + 12) as f32;
+        }
+    }
+    let total: f32 = weights.iter().sum();
+    (total > 0.0).then(|| weights.map(|w| w / total))
+}
+
+/// `meant()` of the reference: among the letter keys, the one that is nearest the touch and
+/// likeliest to come next. A touch within the middle 56 % of a key is that key.
+fn meant(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, prior: Option<&[f32; 26]>) -> Option<Key> {
+    let mut best = None;
+    let mut top = 0.0;
+    for &(key, kx, ky, w, h) in keys {
+        let Key::Char(ch) = key else { continue };
+        let (dx, dy) = ((x - (kx + w / 2.0)) / w, (y - (ky + h / 2.0)) / h);
+        if dx.abs() < 0.28 && dy.abs() < 0.28 {
+            return Some(key);
+        }
+        let near = (-(dx * dx) / (2.0 * 0.62 * 0.62) - (dy * dy) / (2.0 * 0.58 * 0.58)).exp();
+        let p = prior.filter(|_| ch.is_ascii_lowercase()).map_or(0.0, |p| p[ch as usize - 'a' as usize]);
+        let score = near * (0.35 + 2.4 * p);
+        if score > top {
+            top = score;
+            best = Some(key);
+        }
+    }
+    best
 }
 
 impl Keyboard {
     pub fn address() -> Self {
-        Self { address: true, action: Some("go"), ..Self::default() }
+        Self { address: true, action: Some("go"), exact: true, ..Self::default() }
     }
 
     pub fn with_action(label: &'static str) -> Self {
         Self { action: Some(label), ..Self::default() }
     }
 
-    /// Exact targets for passwords, codes, addresses and function keys.
+    /// Exact targets: the key under a point, with no weighing (device pixels).
     pub fn key_at(&self, x: i32, y: i32) -> Option<Key> {
-        if y < TOP { return None; }
-        layout(self.page, self.address).into_iter().find(|(_, r)| r.contains(x, y)).map(|(k, _)| k)
+        if y < TOP {
+            return None;
+        }
+        nearest(&keys(self.page, self.address), x as f32 / fp::SCALE, y as f32 / fp::SCALE, false)
     }
 
-    /// Natural-language input: settle ambiguous touches using the prefix at the caret.
+    /// The key a touch at a point means, given the text before the caret (device pixels).
     pub fn key_for_text(&self, x: i32, y: i32, context: &str) -> Option<Key> {
-        let exact = self.key_at(x, y);
-        if y < TOP || self.page != Page::Letters || self.address || exact.is_some_and(|k| !matches!(k, Key::Char(_))) {
-            return exact;
+        if y < TOP {
+            return None;
         }
-        let prefix = context.rsplit(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
-        let mut weights = [0.0f64; 26];
-        for (rank, word) in WORDS.split_ascii_whitespace().enumerate() {
-            if let Some(next) = word.strip_prefix(&prefix).and_then(|rest| rest.bytes().next()) {
-                weights[(next - b'a') as usize] += 1.0 / (rank + 12) as f64;
+        self.read(x as f32 / fp::SCALE, y as f32 / fp::SCALE, context)
+    }
+
+    /// Which key a touch that fell at (x, y) meant: steps 1 to 5 of HANDOFF 5.7.
+    fn read(&self, x: f32, y: f32, context: &str) -> Option<Key> {
+        let all = keys(self.page, self.address);
+        let y = if self.exact { y } else { y - LIFT };
+        let hit = nearest(&all, x, y, false)?;
+        if is_letter(hit) && self.page == Page::Letters && !self.exact {
+            return meant(&all, x, y, likely(context).as_ref()).or(Some(hit));
+        }
+        Some(hit)
+    }
+
+    /// A touch on the keyboard. Hand it every touch that begins on the tray (device pixels)
+    /// and the text before the caret; it returns the keys to apply with `press`, in order: a
+    /// letter when the finger lifts (or when a second finger comes down), space, delete and
+    /// the action key at once. Shift and the layer key are handled here and not returned.
+    pub fn touch(&mut self, kind: u16, x: i32, y: i32, context: &str) -> Vec<Key> {
+        let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        let mut out = Vec::new();
+        let now = Instant::now();
+        match kind {
+            TOUCH_DOWN => self.down(x, y, context, now, &mut out),
+            TOUCH_MOVE => {
+                let Some(held) = self.held else { return out };
+                if (x - held.last.0).hypot(y - held.last.1) > SECOND_FINGER {
+                    // a second thumb: the letter under the first is written at once
+                    self.down(x, y, context, now, &mut out);
+                    return out;
+                }
+                let mut held = Held { last: (x, y), ..held };
+                if held.key.is_none_or(is_letter) && (held.aimed || (x - held.from.0).hypot(y - held.from.1) >= AIM) {
+                    held.aimed = true;
+                    held.key = if y - tray_top() < -HEIGHT * 0.2 {
+                        None // off the top: nothing will be written
+                    } else {
+                        nearest(&keys(self.page, self.address), x, y, true)
+                    };
+                }
+                self.held = Some(held);
+                self.pressed = held.key;
+                if let Some(key) = held.key.filter(|k| is_letter(*k)) {
+                    self.shown = Some((key, now + Duration::from_secs(3600)));
+                } else if held.aimed {
+                    self.shown = None;
+                }
+            }
+            TOUCH_UP => {
+                if let Some(held) = self.held.take() {
+                    if let Some(key) = held.key.filter(|k| is_letter(*k)) {
+                        out.push(key);
+                        self.shown = Some((key, now + LINGER));
+                    }
+                }
+                self.pressed = None;
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn down(&mut self, x: f32, y: f32, context: &str, now: Instant, out: &mut Vec<Key>) {
+        // the letter still under a finger is written first, so fast typing never drops or swaps
+        if let Some(key) = self.held.take().and_then(|h| h.key).filter(|k| is_letter(*k)) {
+            out.push(key);
+        }
+        // (what has just been written counts for the weighing of this touch)
+        let written: String = out.iter().filter_map(|k| if let Key::Char(c) = k { Some(*c) } else { None }).collect();
+        let Some(key) = self.read(x, y, &format!("{context}{written}")) else { return };
+        let mut held = Held { key: Some(key), from: (x, y), last: (x, y), aimed: false, repeat: None };
+        self.pressed = Some(key);
+        self.shown = None;
+        match key {
+            Key::Shift => self.shift = if self.shift == Shift::Off { Shift::Once } else { Shift::Off },
+            Key::Page(page) => self.page = page,
+            Key::Char(_) => self.shown = Some((key, now + Duration::from_secs(3600))),
+            Key::Back => {
+                out.push(key);
+                held.repeat = Some(now + REPEAT_AFTER);
+            }
+            _ => out.push(key),
+        }
+        self.held = Some(held);
+    }
+
+    /// Call while the keyboard is up: delete repeats while it is held, and the letter above
+    /// the finger goes when its moment is over. Returns keys to apply, and whether the
+    /// keyboard needs to be drawn again.
+    pub fn tick(&mut self) -> (Vec<Key>, bool) {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        let mut redraw = false;
+        if let Some(held) = self.held.as_mut() {
+            while held.repeat.is_some_and(|at| at <= now) {
+                out.push(Key::Back);
+                held.repeat = held.repeat.map(|at| at + REPEAT_EVERY);
             }
         }
-        let total = weights.iter().sum::<f64>();
-        let mut best = None;
-        let mut top = 0.0;
-        let mut near_row = false;
-        for (key, r) in layout(Page::Letters, false) {
-            let Key::Char(ch) = key else { continue };
-            let dx = (x as f64 - (r.x0 + r.x1) as f64 / 2.0) / r.width() as f64;
-            let dy = (y as f64 - (r.y0 + r.y1) as f64 / 2.0) / r.height() as f64;
-            if dx.abs() < 0.28 && dy.abs() < 0.28 { return Some(key); }
-            near_row |= dx.abs() < 1.0 && dy.abs() < 1.0;
-            let prior = if total > 0.0 { weights[ch as usize - 'a' as usize] / total } else { 0.0 };
-            let near = (-dx * dx / (2.0 * 0.62 * 0.62) - dy * dy / (2.0 * 0.58 * 0.58)).exp();
-            let score = near * (0.35 + 2.4 * prior);
-            if score > top { best = Some(key); top = score; }
+        if self.held.is_none() && self.shown.is_some_and(|(_, until)| until <= now) {
+            self.shown = None;
+            redraw = true;
         }
-        if exact.is_some() || near_row { best } else { None }
+        (out, redraw)
+    }
+
+    /// When `tick` next has something to do, if it has.
+    pub fn next_tick(&self) -> Option<Instant> {
+        let repeat = self.held.and_then(|h| h.repeat);
+        let linger = self.shown.filter(|_| self.held.is_none()).map(|(_, until)| until);
+        [repeat, linger].into_iter().flatten().min()
     }
 
     /// Apply a key to the text. Returns false for a key that changed nothing.
@@ -162,9 +353,7 @@ impl Keyboard {
                 }
                 let upper = self.page == Page::Letters && self.shift != Shift::Off;
                 text.push(if upper { c.to_ascii_uppercase() } else { c });
-                if self.shift == Shift::Once {
-                    self.shift = Shift::Off;
-                }
+                self.shift = Shift::Off;
             }
             Key::Space => {
                 if text.len() >= max {
@@ -180,30 +369,27 @@ impl Keyboard {
             }
             Key::Back => return text.pop().is_some(),
             Key::Go => return false,
-            Key::Shift => {
-                self.shift = match self.shift {
-                    Shift::Off => Shift::Once,
-                    Shift::Once => Shift::Locked,
-                    Shift::Locked => Shift::Off,
-                }
-            }
+            Key::Shift => self.shift = if self.shift == Shift::Off { Shift::Once } else { Shift::Off },
             Key::Page(p) => self.page = p,
         }
         true
     }
 
     pub fn draw(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, false); }
+    /// Under the agent's screen the keyboard takes the agent's appearance.
     pub fn draw_dark(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, true); }
-    fn draw_with_appearance(&self, c: &mut Canvas, dark: bool) {
+    fn draw_with_appearance(&self, c: &mut Canvas, opposite: bool) {
         // Under chosen colours the tray is the ground's recess, the letter keys the box's key,
         // the function keys the ground; under the agent's screen all of it is the agent's dress.
         let look = fp::look();
-        let (ground, boxes) = if dark { (&look.opposite, &look.opposite) } else { (&look.ground, &look.boxes) };
+        let (ground, boxes) = if opposite { (&look.opposite, &look.opposite) } else { (&look.ground, &look.boxes) };
         #[cfg(all(target_os = "macos", violet_mac_host))]
         mac_synth::record_draw(self.page, self.address, self.shift);
         let fonts = self.typeface.get_or_init(Typography::load);
         c.fill(Rect::new(0, TOP, W as i32, c.bounds().y1), ground.recess);
-        for (key, r) in layout(self.page, self.address) {
+        let upper = self.page == Page::Letters && self.shift != Shift::Off;
+        let all = keys(self.page, self.address);
+        for &(key, x, y, w, h) in &all {
             let down = self.pressed == Some(key);
             let strong = key == Key::Go || (key == Key::Shift && self.shift != Shift::Off);
             let function = !matches!(key, Key::Char(_) | Key::Space);
@@ -216,25 +402,40 @@ impl Keyboard {
                 _ => boxes.key,
             };
             let ink = if strong { ground.on_strong } else if function { ground.ink_1 } else { boxes.ink_1 };
-            fp::plate(c, if down { r.inset(fp::px(press::TRAVEL)) } else { r }, bg);
-            let x = (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE);
-            let y = (r.y0 + r.y1) as f32 / (2.0 * fp::SCALE);
+            // a pressed key is drawn a little smaller and is still the same target
+            let k = if down { 0.94 } else { 1.0 };
+            c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), look.corner.key * fp::SCALE, bg);
+            let (mx, my) = (x + w / 2.0, y + h / 2.0);
             let symbol = match key { Key::Shift => Some("arrow-up"), Key::Back => Some("arrow-left"), _ => None };
             if let Some(name) = symbol {
-                fp::icon(c, name, x - size::ICON_SM / 2.0, y - size::ICON_SM / 2.0, size::ICON_SM, ink);
+                fp::icon(c, name, mx - size::ICON_SM / 2.0, my - size::ICON_SM / 2.0, size::ICON_SM, ink);
                 continue;
             }
             let label = match key {
-                Key::Char(ch) if self.shift != Shift::Off => ch.to_ascii_uppercase().to_string(),
+                Key::Char(ch) if upper => ch.to_ascii_uppercase().to_string(),
                 Key::Char(ch) => ch.to_string(),
                 Key::Page(Page::Letters) => "abc".into(),
                 Key::Page(Page::Numbers) => "123".into(),
                 Key::Page(Page::Symbols) => "#+=".into(),
-                Key::Go => self.action.unwrap_or("return").into(),
+                Key::Go => self.action.unwrap_or("return").to_ascii_lowercase(),
                 _ => continue,
             };
-            let style = || if function { fp::t().caption } else { fp::t().body };
-            fonts.label(c, style(), &label, x - fonts.width(style(), &label) / 2.0, y - style().line / 2.0, ink);
+            // a letter stands in the middle of its key by its body, not by its line: 1 px up
+            let (style, lift) = if function { (fp::t().caption, 0.0) } else { (fp::t().heading, grid::SEAM_TIGHT / 2.0) };
+            fonts.label_mid(c, style, &label, x, x + w, my - style.line / 2.0 - lift, ink);
+        }
+        // the letter under the finger, shown above it: the finger hides the key it is on
+        if let Some((key, _)) = self.shown {
+            if let Some(&(_, x, y, w, _)) = all.iter().find(|k| k.0 == key) {
+                let (pw, ph) = (KEY_H, size::TARGET + grid::SEAM);
+                let px = (x + w / 2.0 - pw / 2.0).clamp(SIDE, device::HANDSET.width - pw - SIDE);
+                let py = y - GAP - ph;
+                c.round_rect(fp::bounds(px, py, pw, ph), look.corner.key * fp::SCALE, ground.strong);
+                if let Key::Char(ch) = key {
+                    let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
+                    fonts.label_mid(c, fp::t().title, &text, px, px + pw, py + (ph - fp::t().title.line) / 2.0, ground.on_strong);
+                }
+            }
         }
     }
 }
@@ -242,6 +443,27 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(key: Key) -> (i32, i32) {
+        let (_, r) = layout(Page::Letters, false).into_iter().find(|(k, _)| *k == key).unwrap();
+        ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+    }
+
+    #[test]
+    fn the_keys_measure_as_the_handoff_says() {
+        // a letter 30 × 42, 6 apart, rows 12 apart, 3 at the sides, the tray 232 high (HANDOFF 5.7)
+        assert_eq!((KEY_W, KEY_H, GAP, SIDE, HEIGHT), (30.0, 42.0, 6.0, 3.0, 232.0));
+        let all = keys(Page::Letters, false);
+        let x_of = |key| all.iter().find(|k| k.0 == key).map(|k| (k.1, k.3)).unwrap();
+        assert_eq!(x_of(Key::Char('q')), (3.0, 30.0));
+        assert_eq!(x_of(Key::Char('a')), (21.0, 30.0));
+        assert_eq!(x_of(Key::Shift), (3.0, 42.0));
+        assert_eq!(x_of(Key::Char('z')), (57.0, 30.0));
+        assert_eq!(x_of(Key::Back), (315.0, 42.0));
+        assert_eq!(x_of(Key::Page(Page::Numbers)), (3.0, 84.0));
+        assert_eq!(x_of(Key::Space), (93.0, 174.0));
+        assert_eq!(x_of(Key::Go), (273.0, 84.0));
+    }
 
     #[test]
     fn every_printable_character_can_be_typed() {
@@ -271,6 +493,17 @@ mod tests {
     }
 
     #[test]
+    fn no_touch_on_the_tray_is_lost() {
+        let k = Keyboard::default();
+        // the gap between q and w, the room beside the second row, the padding at the foot
+        let (qx, qy) = at(Key::Char('q'));
+        assert!(matches!(k.key_at(qx + 32, qy), Some(Key::Char('q' | 'w'))));
+        let (ax, ay) = at(Key::Char('a'));
+        assert_eq!(k.key_at(ax - 60, ay), Some(Key::Char('a')));
+        assert_eq!(k.key_at(360, 1598), Some(Key::Space));
+    }
+
+    #[test]
     fn address_keys_are_visible_and_tappable_on_every_page() {
         for page in [Page::Letters, Page::Numbers, Page::Symbols] {
             let keyboard = Keyboard { page, ..Keyboard::address() };
@@ -283,15 +516,94 @@ mod tests {
     }
 
     #[test]
-    fn shift_capitalises_one_letter_unless_locked() {
+    fn shift_capitalises_one_letter_and_lets_go() {
         let mut k = Keyboard::default();
         let mut s = String::new();
-        for key in [Key::Shift, Key::Char('a'), Key::Char('b'), Key::Shift, Key::Shift, Key::Char('c'), Key::Char('d')] {
+        for key in [Key::Shift, Key::Char('a'), Key::Char('b'), Key::Shift, Key::Shift, Key::Char('c'), Key::Shift, Key::Char('d')] {
             k.press(key, &mut s, 63);
         }
-        assert_eq!(s, "AbCD");
+        assert_eq!(s, "AbcD");
         k.press(Key::Back, &mut s, 63);
-        assert_eq!(s, "AbC");
+        assert_eq!(s, "Abc");
+    }
+
+    #[test]
+    fn a_letter_is_written_when_the_finger_lifts() {
+        let mut k = Keyboard::default();
+        let (x, y) = at(Key::Char('h'));
+        assert!(k.touch(TOUCH_DOWN, x, y, "").is_empty());
+        assert_eq!(k.shown.map(|s| s.0), Some(Key::Char('h')), "the letter stands above the finger");
+        assert_eq!(k.touch(TOUCH_UP, x, y, ""), vec![Key::Char('h')]);
+        // space acts on touch-down
+        let (sx, sy) = at(Key::Space);
+        assert_eq!(k.touch(TOUCH_DOWN, sx, sy, "h"), vec![Key::Space]);
+        assert!(k.touch(TOUCH_UP, sx, sy, "h ").is_empty());
+    }
+
+    #[test]
+    fn a_finger_that_slides_is_aiming_again() {
+        let mut k = Keyboard::default();
+        let (x, y) = at(Key::Char('h'));
+        let (jx, jy) = at(Key::Char('j'));
+        k.touch(TOUCH_DOWN, x, y, "");
+        // under 6 px nothing changes
+        k.touch(TOUCH_MOVE, x + 8, y, "");
+        assert_eq!(k.pressed, Some(Key::Char('h')));
+        for step in 1..=6 {
+            k.touch(TOUCH_MOVE, x + (jx - x) * step / 6, jy, "");
+        }
+        assert_eq!(k.touch(TOUCH_UP, jx, jy, ""), vec![Key::Char('j')]);
+        // sliding off the top of the tray writes nothing
+        k.touch(TOUCH_DOWN, x, y, "");
+        for step in 1..=20 {
+            k.touch(TOUCH_MOVE, x, y - step * 40, "");
+        }
+        assert!(k.touch(TOUCH_UP, x, TOP - 400, "").is_empty());
+    }
+
+    #[test]
+    fn a_second_thumb_writes_the_first_letter_at_once() {
+        let mut k = Keyboard::default();
+        let (tx, ty) = at(Key::Char('t'));
+        let (hx, hy) = at(Key::Char('h'));
+        k.touch(TOUCH_DOWN, tx, ty, "");
+        // a second finger down while the first is still there
+        assert_eq!(k.touch(TOUCH_DOWN, hx, hy, ""), vec![Key::Char('t')]);
+        assert_eq!(k.touch(TOUCH_UP, hx, hy, "t"), vec![Key::Char('h')]);
+        // the same when the handset shows it as one jump of the point
+        let (ex, ey) = at(Key::Char('e'));
+        let (px, py) = at(Key::Char('p'));
+        k.touch(TOUCH_DOWN, ex, ey, "");
+        assert_eq!(k.touch(TOUCH_MOVE, px, py, ""), vec![Key::Char('e')]);
+        assert_eq!(k.touch(TOUCH_UP, px, py, "e"), vec![Key::Char('p')]);
+    }
+
+    #[test]
+    fn a_touch_is_weighed_by_what_is_likely_to_come_next() {
+        let k = Keyboard::default();
+        // on the edge between "r" and "e": after "wat" the likelier letter wins …
+        let (rx, ry) = at(Key::Char('r'));
+        let (ex, _) = at(Key::Char('e'));
+        let edge = (rx + ex) / 2 + 2;
+        assert_eq!(k.key_for_text(edge, ry, "wat"), Some(Key::Char('e')));
+        // … but a touch in the heart of a key is always that key, so any word can be written
+        assert_eq!(k.key_for_text(rx, ry, "wat"), Some(Key::Char('r')));
+        // and with `exact` (codes, passwords) nothing is weighed
+        let exact = Keyboard { exact: true, ..Keyboard::default() };
+        assert_eq!(exact.key_for_text(edge, ry, "wat"), Some(Key::Char('r')));
+    }
+
+    #[test]
+    fn delete_repeats_while_it_is_held() {
+        let mut k = Keyboard::default();
+        let (x, y) = at(Key::Back);
+        assert_eq!(k.touch(TOUCH_DOWN, x, y, "abc"), vec![Key::Back]);
+        assert!(k.next_tick().is_some());
+        k.held.as_mut().unwrap().repeat = Some(Instant::now() - Duration::from_millis(130));
+        let (keys, _) = k.tick();
+        assert_eq!(keys.len(), 3, "one at once and one every 60 ms since");
+        k.touch(TOUCH_UP, x, y, "");
+        assert!(k.tick().0.is_empty());
     }
 }
 
@@ -420,15 +732,7 @@ pub(crate) mod mac_synth {
                     if want_upper != (st.shift != Shift::Off) {
                         if let Some(sp) = key_center(Page::Letters, st.address, Key::Shift) {
                             taps.push(sp);
-                            st.shift = match st.shift {
-                                Shift::Off => Shift::Once,
-                                Shift::Once => Shift::Locked,
-                                Shift::Locked => Shift::Off,
-                            };
-                            if want_upper != (st.shift != Shift::Off) {
-                                taps.push(sp);
-                                st.shift = Shift::Off;
-                            }
+                            st.shift = if st.shift == Shift::Off { Shift::Once } else { Shift::Off };
                         }
                     }
                     if let Some(pt) = key_center(Page::Letters, st.address, Key::Char(ch.to_ascii_lowercase())) {
