@@ -9,7 +9,7 @@ the interpreter. When updating an older checkout, build once without
 `--skip-initfs` to replace the cached app image.
 
 
-Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. Files, installed apps and saved Wi-Fi live on the dedicated 500 MiB UFS logical partition, `violetdata`. See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
+Settings can scan for Wi-Fi and reconnect to a saved WPA2-Personal network. A VioletOS-only first install uses `violetdata` and the physical `userdata` partition together, with 10 GB for installed apps and the remainder for encrypted files and saved Wi-Fi. The smaller dual-boot layout keeps all three on `violetdata`. See [Storage](#storage). See the [migration procedure and handset verification](storage-migration.md) and [port rebase notes](../../docs/fogona-rebase.md).
 
 ## Factory ZIP and extracted firmware
 
@@ -134,6 +134,80 @@ The expected size is `0x1f400000`. Check the resulting extents in Android
 before the first VioletOS boot. A future Android OTA or factory restore may
 reclaim this space. Host integration tests exercise fragmented allocations,
 conflicting slot maps, missing backup metadata and damaged checksums.
+
+### VioletOS-only first install on a 64 GB G Play
+
+Use this layout before the first VioletOS boot on a phone whose owner has
+authorized erasing Android user data. Create and verify the 500 MiB
+`violetdata` allocation above. Its first MiB holds private records. The
+installed-app store spans the next 499 MiB and the first part of physical
+`userdata` after its 4 KiB ownership marker. The store totals 10,000,003,072
+bytes (10 GB rounded up to a UFS block). Encrypted VioletFS uses every
+remaining block of `userdata`. The driver checks the GPT name, bounds and
+overlaps, the marker, and a minimum of 50,000,000,000 bytes after the marker.
+An image upgrade honors the original v1 marker (499 MiB for apps) and
+the original dual-boot layout. A marker change alone cannot move a mounted filesystem. To repartition a
+previous VioletOS install, first export wanted files. With the owner's
+approval to erase all VioletOS files, apps, and settings, use stock
+fastbootd to erase `violetdata` and `userdata` before writing the v2 marker.
+Keep the existing logical partition allocation.
+
+On the tested 64 GB RETUS partition geometry, the v2 split leaves
+45,495,857,152 bytes for encrypted `/data` before filesystem overhead.
+The app store supports 31 entries and bundles up to 512 MiB apiece.
+
+On the unlocked XT2413-2, verify the serial, `product: fogona`, a successful
+Android A and the sizes of both partitions. From **userspace Fastboot**
+(`fastboot getvar is-userspace` returns `yes`), also verify
+`snapshot-update-status: none`. Set `serial` to the handset ID printed by
+`fastboot devices`. Build the daily image above with large-volume support.
+
+```sh
+fastboot -s "$serial" getvar partition-size:userdata
+fastboot -s "$serial" getvar partition-size:violetdata
+python3 -c 'from pathlib import Path; Path("build/fogona-userdata-claim.img").write_bytes(b"VioletOS XT2413-2 userdata v2\n".ljust(4096, b"\0"))'
+fastboot -s "$serial" flash userdata build/fogona-userdata-claim.img
+fastboot -s "$serial" reboot bootloader
+fastboot -s "$serial" boot build/sel4/fogona/boot.img
+```
+
+Writing the marker destroys Android user data. Keep the handset in Fastboot
+or VioletOS afterward. Stock Android and factory recovery can reformat
+`userdata`, destroying VioletOS files. An older VioletOS image or the legacy
+500 MiB backup tool cannot back up the large volume. Export files from the
+running large-volume system before returning to Android.
+
+Verify Home, the successful `/data` mount and the app store in USB diagnostics.
+Return to bootloader Fastboot with `fogona-host reboot-bootloader`, check
+the product and serial again, then install the exact image that passed the trial:
+
+```sh
+fastboot -s "$serial" flash boot_b build/sel4/fogona/boot.img
+fastboot -s "$serial" set_active b && fastboot -s "$serial" reboot
+```
+
+If Motorola reports that the bootloader images on B are invalid, leave A
+active and stop before rebooting. Repeating the activation command within
+30 seconds forces the switch to a slot the bootloader has rejected. On a
+dedicated handset whose owner authorizes replacing Android's boot image,
+verify that Fastboot still reports `current-slot: a`. Install the same
+trial-tested image on A and reboot directly using A's working bootloader.
+
+```sh
+fastboot -s "$serial" getvar current-slot
+fastboot -s "$serial" flash boot_a build/sel4/fogona/boot.img && fastboot -s "$serial" reboot
+```
+
+Check Home and storage again, then check the healthy-slot result. On a 64 GB RETUS handset running factory build `-14`, Fastboot reported
+54,972,624,896 bytes of physical userdata. With the earlier v1 marker, the trial boot created the
+encrypted volume, mounted it with status 0, and showed Home. That layout
+offered 54,972,620,800 bytes (51.20 GiB) to the data volume before filesystem
+overhead, plus 510,972 KiB initially free in the installed-app store.
+On that handset the installed A image reopened the volume and one saved
+file, displayed Home, and reported `mark_result 0x2`. Bootloader Fastboot
+then confirmed `current-slot: a` and `slot-successful:a: yes`.
+The physical capacity is shared under the normal VioletFS quotas. The current file bridge
+caches app files in RAM, which limits the working set apps can open.
 
 ## Power and Wi-Fi
 
@@ -495,7 +569,8 @@ and the [PMIC restart-reason encoding](https://github.com/MotorolaMobilityLLC/ke
 
 The supervisor waits for the healthy-boot interval and for Storage to
 serve before requesting a mark. Storage verifies the primary and backup GPT
-on UFS LUN 5, locates the active `boot_b`, and matches the installed ARM64
+on the boot partition’s UFS unit (LUN 5 for B, LUN 3 for A), locates the
+active boot entry, and matches the installed ARM64
 image’s build stamp against the one the loader passed to Storage. A RAM
 trial of a different image leaves the installed slot’s trial state intact.
 

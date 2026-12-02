@@ -44,7 +44,7 @@ fn overlaps(a: Span, b: Span) -> bool {
     a.first < b.end && b.first < a.end
 }
 
-fn super_partition(read: &mut impl FnMut(u64) -> Result<Sector>, capacity: u32) -> Result<Span> {
+fn partitions(read: &mut impl FnMut(u64) -> Result<Sector>, capacity: u32) -> Result<(Span, Option<Span>)> {
     let mut h = read(8)?; // native LBA 1
     let size = word(&h, 12) as usize;
     if &h[..8] != b"EFI PART"
@@ -74,6 +74,7 @@ fn super_partition(read: &mut impl FnMut(u64) -> Result<Sector>, capacity: u32) 
     let mut parts = [Span { first: 0, end: 0 }; 128];
     let mut used = 0;
     let mut found = None;
+    let mut userdata = None;
     let mut crc = !0u32;
     for sector in 0..n.div_ceil(4) {
         let entries = read(16 + u64::from(sector))?;
@@ -97,6 +98,9 @@ fn super_partition(read: &mut impl FnMut(u64) -> Result<Sector>, capacity: u32) 
             }
             parts[used] = s;
             used += 1;
+            if named(&e[56..128], b"u\0s\0e\0r\0d\0a\0t\0a\0") && userdata.replace(s).is_some() {
+                return Err(FORMAT);
+            }
             if named(&e[56..128], b"s\0u\0p\0e\0r\0") && found.replace(s).is_some() {
                 return Err(FORMAT);
             }
@@ -105,7 +109,7 @@ fn super_partition(read: &mut impl FnMut(u64) -> Result<Sector>, capacity: u32) 
     if !crc != word(&h, 88) {
         return Err(FORMAT);
     }
-    found.ok_or(FORMAT)
+    Ok((found.ok_or(FORMAT)?, userdata))
 }
 
 fn table<'a>(header: &[u8], body: &'a [u8], desc: usize, width: usize) -> Result<&'a [u8]> {
@@ -123,10 +127,26 @@ pub struct Allocation {
     spans: [Span; 32],
     count: usize,
     base: u64,
+    userdata: Option<Span>,
+    // Virtual sector where /data starts; the app store ends here.
+    data_offset: usize,
 }
 
 impl Allocation {
+    pub fn data_offset(&self) -> usize {
+        self.data_offset
+    }
+    pub fn userdata(&self) -> Option<(u32, u32)> {
+        let area = self.userdata?;
+        let first = area.first + (self.data_offset - SECTORS as usize) as u64;
+        Some((first as u32, (area.end - first) as u32))
+    }
     pub fn address(&self, mut sector: usize) -> Option<u64> {
+        if sector >= SECTORS as usize {
+            let area = self.userdata?;
+            let offset = (sector - SECTORS as usize) as u64;
+            return (offset < area.end - area.first).then(|| area.first + offset);
+        }
         for s in &self.spans[..self.count] {
             let length = (s.end - s.first) as usize;
             if sector < length {
@@ -197,6 +217,8 @@ fn metadata(
                 spans: [Span { first: 0, end: 0 }; 32],
                 count: 0,
                 base: 0,
+                userdata: None,
+                data_offset: DATA_FIRST,
             });
         }
     }
@@ -248,15 +270,16 @@ fn metadata(
     Ok(selected)
 }
 
-pub fn find(
+fn resolve(
     mut io: impl FnMut(u64) -> core::result::Result<Sector, ()>,
     capacity: u32,
+    daily: bool,
 ) -> Result<Allocation> {
     if capacity < 64 {
         return Err(FORMAT);
     }
     let mut read = |lba| io(lba).map_err(|_| IO);
-    let sup = super_partition(&mut read, capacity)?;
+    let (sup, userdata) = partitions(&mut read, capacity)?;
     let length = sup.end - sup.first;
     if length < SECTORS {
         return Err(FORMAT);
@@ -295,5 +318,38 @@ pub fn find(
     }
     let mut map = candidate.ok_or(FORMAT)?;
     map.base = sup.first;
+    if let Some(area) = userdata.filter(|_| daily) {
+        let marker = read(area.first)?;
+        let data_offset = if named(&marker, CLAIM) {
+            Some(APP_FIRST + APP_SECTORS)
+        } else if named(&marker, CLAIM_V1) {
+            Some(SECTORS as usize)
+        } else {
+            None
+        };
+        if let Some(data_offset) = data_offset {
+            let first = area.first + 8; // reserve the entire 4 KiB claim block
+            if area.end > u64::from(u32::MAX) || first >= area.end ||
+                (area.end - first) * 512 < 50_000_000_000 {
+                return Err(FORMAT);
+            }
+            map.data_offset = data_offset;
+            map.userdata = Some(Span { first, end: area.end });
+        }
+    }
     Ok(map)
+}
+
+// Ten decimal GB rounded up to an integral number of native UFS blocks.
+pub const APP_SECTORS: usize = (10_000_000_000u64.div_ceil(4096) * 8) as usize;
+pub const CLAIM: &[u8] = b"VioletOS XT2413-2 userdata v2\n";
+pub const CLAIM_V1: &[u8] = b"VioletOS XT2413-2 userdata v1\n";
+
+/// A legacy backup contains the logical partition only.
+pub fn find(io: impl FnMut(u64) -> core::result::Result<Sector, ()>, capacity: u32) -> Result<Allocation> {
+    resolve(io, capacity, false)
+}
+
+pub fn find_daily(io: impl FnMut(u64) -> core::result::Result<Sector, ()>, capacity: u32) -> Result<Allocation> {
+    resolve(io, capacity, true)
 }

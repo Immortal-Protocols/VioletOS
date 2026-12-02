@@ -98,10 +98,10 @@ impl Host {
             .ok_or(())
     }
 
-    pub fn on_boot_lun<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T, ()>) -> Result<T, ()> {
+    pub fn on_boot_lun<T>(&mut self, lun: u8, operation: impl FnOnce(&mut Self) -> Result<T, ()>) -> Result<T, ()> {
         let capacity = self.capacity;
         self.cached = None;
-        self.lun = 5;
+        self.lun = lun;
         let result = self.read_capacity().and_then(|n| {
             self.capacity = n;
             operation(self)

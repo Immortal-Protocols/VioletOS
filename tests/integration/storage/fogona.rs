@@ -152,3 +152,53 @@ fn corrupt_gpt_or_logical_partition_checksum_disables_writes() {
         assert!(disk.mount().is_none());
     }
 }
+
+#[test]
+fn daily_maps_only_explicitly_claimed_userdata_and_excludes_the_claim_block() {
+    use crate::fogona_layout::{find_daily, APP_FIRST, APP_SECTORS, CLAIM, CLAIM_V1};
+    // Sparse backing keeps the test's memory independent of advertised capacity.
+    let mut disk = Lun::new();
+    let capacity = 15_000_000;
+    let start = 220_000;
+    let last = capacity - 6;
+    let entries = disk.0.get_mut(&16).unwrap();
+    let userdata = &mut entries[128..256];
+    userdata[0] = 2;
+    le64(userdata, 32, start);
+    le64(userdata, 40, last);
+    userdata[56..72].copy_from_slice(b"u\0s\0e\0r\0d\0a\0t\0a\0");
+    let sum = crc32(entries);
+    let header = disk.0.get_mut(&8).unwrap();
+    le64(header, 32, capacity - 1);
+    le64(header, 48, last);
+    le32(header, 88, sum);
+    le32(header, 16, 0);
+    let sum = crc32(&header[..92]);
+    le32(header, 16, sum);
+
+    let daily = |d: &Lun| find_daily(|s| Ok(d.0.get(&s).copied().unwrap_or([0; 512])), capacity as u32).unwrap();
+    assert_eq!(daily(&disk).address(SECTORS as usize), None);
+    let mut marker = [0; 512];
+    marker[..CLAIM.len()].copy_from_slice(CLAIM);
+    disk.0.insert(start * 8, marker);
+    let map = daily(&disk);
+    let count = (last - start) * 8;
+    let data = start * 8 + 8 + (map.data_offset() as u64 - SECTORS);
+    assert_eq!(map.data_offset() - APP_FIRST, APP_SECTORS);
+    assert_eq!(APP_SECTORS as u64 * 512, 10_000_003_072);
+    assert_eq!(map.address(map.data_offset() - 1), Some(data - 1));
+    assert_eq!(map.address(map.data_offset()), Some(data));
+    assert_eq!(map.userdata(), Some((data as u32, ((last + 1) * 8 - data) as u32)));
+    assert_eq!(map.address(SECTORS as usize), Some(start * 8 + 8));
+    assert_eq!(map.address((SECTORS + count - 1) as usize), Some((last + 1) * 8 - 1));
+    assert_eq!(map.address((SECTORS + count) as usize), None);
+    let legacy = find(|s| Ok(disk.0.get(&s).copied().unwrap_or([0; 512])), capacity as u32).unwrap();
+    assert_eq!(legacy.address(SECTORS as usize), None);
+    marker[..CLAIM_V1.len()].copy_from_slice(CLAIM_V1);
+    disk.0.insert(start * 8, marker);
+    let v1 = daily(&disk);
+    assert_eq!(v1.data_offset(), SECTORS as usize);
+    assert_eq!(v1.userdata(), Some(((start * 8 + 8) as u32, count as u32)));
+    disk.0.get_mut(&(start * 8)).unwrap()[CLAIM.len()] = 1;
+    assert_eq!(daily(&disk).userdata(), None);
+}
