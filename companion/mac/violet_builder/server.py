@@ -1,0 +1,80 @@
+"""Stdio JSON-RPC builder server for Violet Agent (replaces `codex app-server` in local-only mode).
+
+Protocol (one JSON object per line on stdin/stdout):
+  Swift -> Server:
+    {"cmd": "build", "id": N, "request": "...", "lang": null|"python"|"rust"}
+    {"cmd": "cancel", "id": N}
+  Server -> Swift:
+    {"ev": "ready", "port": 8080, "model": "flint"}
+    {"ev": "progress", "id": N, "detail": "..."}
+    {"ev": "install", "id": N, "name": "...", "title": "...", "path": "..."}
+    {"ev": "done", "id": N, "ok": true|false, "summary": "...", "seconds": 4.2, "lang": "python"}
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from violet_builder.harness import build_app_local  # noqa: E402
+
+_emit_lock = threading.Lock()
+
+
+def emit(**data) -> None:
+    line = json.dumps(data, separators=(",", ":"))
+    with _emit_lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--workspace", type=Path, required=True)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("VIOLET_NANO_PORT", "8080")))
+    ap.add_argument("--model", default=os.environ.get("VIOLET_NANO_MODEL", "flint"))
+    ap.add_argument("--host-python", default=os.environ.get("VIOLET_HOST_PYTHON", "/opt/homebrew/bin/python3.12"))
+    args = ap.parse_args()
+
+    emit(ev="ready", port=args.port, model=args.model)
+
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            continue
+        cmd = msg.get("cmd")
+        req_id = msg.get("id", 0)
+        if cmd == "build":
+            request = str(msg.get("request") or "").strip()
+            lang = msg.get("lang")
+            res = build_app_local(
+                request,
+                args.workspace,
+                port=args.port,
+                model=args.model,
+                lang=lang,
+                host_python=args.host_python,
+                on_progress=lambda detail: emit(ev="progress", id=req_id, detail=detail),
+            )
+            if res.ok and res.path:
+                emit(ev="install", id=req_id, name=res.name, title=res.title, path=res.path)
+                emit(ev="done", id=req_id, ok=True, lang=res.lang, seconds=res.total_s,
+                     summary=f"Built {res.title} ({res.lang}) in {res.total_s:.1f}s.")
+            else:
+                emit(ev="done", id=req_id, ok=False, lang=res.lang, seconds=res.total_s,
+                     summary=f"Build failed for {res.name}: {res.error[:220]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

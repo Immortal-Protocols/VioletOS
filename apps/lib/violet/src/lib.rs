@@ -5,11 +5,14 @@ pub mod camera;
 pub mod canvas;
 pub mod compositor;
 pub mod device;
+#[cfg(feature = "net")]
 pub mod http;
 pub mod keyboard;
 pub mod paper;
+pub mod store;
 pub mod text;
 pub mod time;
+pub mod ui;
 pub mod wifi;
 
 pub use canvas::{mix, rgb, Canvas, Color, Rect};
