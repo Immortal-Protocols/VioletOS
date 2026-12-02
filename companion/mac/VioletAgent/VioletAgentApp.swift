@@ -20,7 +20,7 @@ struct VioletAgentApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var model: AgentModel
     @State private var tab = Tab.agent
-    private enum Tab { case agent, shield, locomo, add }
+    private enum Tab { case agent, apps, shield, locomo, add }
 
     init() {
         model = AppDelegate.shared
@@ -32,6 +32,11 @@ struct VioletAgentApp: App {
                 ContentView()
                     .tabItem { Label("Agent", systemImage: "waveform") }
                     .tag(Tab.agent)
+                PhoneAppsView(runner: model.macRunner) {
+                    tab = .agent
+                }
+                    .tabItem { Label("Apps", systemImage: "square.grid.2x2") }
+                    .tag(Tab.apps)
                 List { ShieldSection() }
                     .tabItem { Label("Violet Shield", systemImage: "shield") }
                     .tag(Tab.shield)
@@ -69,6 +74,7 @@ struct VioletAgentApp: App {
                     if app != nil && tab == .add { tab = .locomo }
                 }
         }
+        .defaultSize(width: 960, height: 820)
         .windowResizability(.contentMinSize)
         Settings { CompanionSettingsView().environmentObject(model) }
     }

@@ -1,15 +1,29 @@
 //! /dev/violet/screen, events and sys.
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::fs::File;
+use std::io::Read;
 use std::sync::mpsc;
 
+#[cfg(not(all(target_os = "macos", violet_mac_host)))]
+use std::fs::OpenOptions;
+#[cfg(not(all(target_os = "macos", violet_mac_host)))]
+use std::io::Write;
+#[cfg(not(all(target_os = "macos", violet_mac_host)))]
+use std::os::fd::AsRawFd;
+
+#[cfg(not(all(target_os = "macos", violet_mac_host)))]
 use crate::canvas::{Canvas, Rect};
+
+#[cfg(all(target_os = "macos", violet_mac_host))]
+#[path = "mac_host.rs"]
+mod mac_host;
+#[cfg(all(target_os = "macos", violet_mac_host))]
+pub use mac_host::{events, sys, Screen};
 
 pub const W: usize = 720;
 pub const H: usize = 1600;
 
 /// The app's mapped BGRA8888 surface.
+#[cfg(not(all(target_os = "macos", violet_mac_host)))]
 pub struct Screen {
     file: File,
     pix: *mut u32,
@@ -17,8 +31,10 @@ pub struct Screen {
 
 // The mapping lasts as long as the process; the compositor thread owns the
 // Screen it presents with.
+#[cfg(not(all(target_os = "macos", violet_mac_host)))]
 unsafe impl Send for Screen {}
 
+#[cfg(not(all(target_os = "macos", violet_mac_host)))]
 impl Screen {
     pub fn open() -> std::io::Result<Screen> {
         let file = OpenOptions::new().read(true).write(true).open("/dev/violet/screen")?;
@@ -137,6 +153,7 @@ impl Event {
 /// Events from /dev/violet/events, read on their own thread.
 pub type Events = mpsc::Receiver<Event>;
 
+#[cfg(not(all(target_os = "macos", violet_mac_host)))]
 pub fn events() -> std::io::Result<Events> {
     let mut f = File::open("/dev/violet/events")?;
     let (tx, rx) = mpsc::channel();
@@ -160,6 +177,7 @@ pub fn events() -> std::io::Result<Events> {
 }
 
 /// Send one command to /dev/violet/sys and return the answer line.
+#[cfg(not(all(target_os = "macos", violet_mac_host)))]
 pub fn sys(line: &str) -> String {
     let Ok(mut f) = OpenOptions::new().read(true).write(true).open("/dev/violet/sys") else {
         return String::new();

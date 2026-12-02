@@ -157,6 +157,8 @@ impl Keyboard {
     }
 
     pub fn draw(&self, c: &mut Canvas, f: &Fonts) {
+        #[cfg(all(target_os = "macos", violet_mac_host))]
+        mac_synth::record_draw(self.page, self.address, self.shift);
         c.fill(Rect::new(0, TOP, W as i32, c.bounds().y1), BED);
         let (big, small) = (f.medium(40.0), f.medium(28.0));
         for (key, r) in layout(self.page, self.address) {
@@ -262,12 +264,159 @@ mod tests {
 /// text field: a typed character (EVENT_TEXT), Backspace and Enter. Its
 /// other keys and every touch are None.
 pub fn from_event(e: &crate::Event) -> Option<Key> {
+    #[cfg(all(target_os = "macos", violet_mac_host))]
+    mac_synth::mark_handles_hw();
     use crate::device::{KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, TEXT};
     match (e.kind, e.code) {
         (TEXT, _) => char::from_u32(e.value as u32).filter(|c| !c.is_control()).map(Key::Typed),
         (KEY_DOWN, KEY_BACKSPACE) => Some(Key::Back),
         (KEY_DOWN, KEY_ENTER) => Some(Key::Go),
         _ => None,
+    }
+}
+
+#[cfg(all(target_os = "macos", violet_mac_host))]
+pub(crate) mod mac_synth {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    use super::{layout, Key, Page, Shift, TOP};
+    use crate::canvas::Rect;
+    use crate::device::{Event, KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, TEXT};
+
+    static HANDLES_HW: AtomicBool = AtomicBool::new(false);
+    static DREW_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+
+    struct DrawnKb {
+        page: Page,
+        address: bool,
+        shift: Shift,
+    }
+
+    static ACTIVE_KB: Mutex<Option<DrawnKb>> = Mutex::new(None);
+
+    pub fn mark_handles_hw() {
+        HANDLES_HW.store(true, Ordering::Relaxed);
+    }
+
+    pub fn record_draw(page: Page, address: bool, shift: Shift) {
+        DREW_THIS_FRAME.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = ACTIVE_KB.lock() {
+            *g = Some(DrawnKb { page, address, shift });
+        }
+    }
+
+    /// Called by `mac_host::Screen::show` after presenting a region.
+    /// If the keyboard area was redrawn without calling `Keyboard::draw`, clear `ACTIVE_KB`
+    /// so subsequent keystrokes never synthesize phantom touches after the keyboard closes.
+    pub fn on_present(r: Rect) {
+        let drew = DREW_THIS_FRAME.swap(false, Ordering::Relaxed);
+        if !drew && r.y0 <= TOP && r.y1 >= TOP + 200 {
+            if let Ok(mut g) = ACTIVE_KB.lock() {
+                *g = None;
+            }
+        }
+    }
+
+    fn key_center(page: Page, address: bool, target: Key) -> Option<(i32, i32)> {
+        layout(page, address)
+            .into_iter()
+            .find(|(k, _)| *k == target)
+            .map(|(_, r)| ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))
+    }
+
+    pub fn translate(e: &Event) -> Option<Vec<(i32, i32)>> {
+        if HANDLES_HW.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut guard = ACTIVE_KB.lock().ok()?;
+        let st = guard.as_mut()?;
+        let mut taps = Vec::new();
+
+        let switch_page = |cur: &mut DrawnKb, want: Page, out: &mut Vec<(i32, i32)>| -> bool {
+            if cur.page == want {
+                return true;
+            }
+            if let Some(pt) = key_center(cur.page, cur.address, Key::Page(want)) {
+                out.push(pt);
+                cur.page = want;
+                return true;
+            }
+            let mid = if cur.page == Page::Letters { Page::Numbers } else { Page::Letters };
+            if let Some(pt1) = key_center(cur.page, cur.address, Key::Page(mid)) {
+                out.push(pt1);
+                cur.page = mid;
+                if let Some(pt2) = key_center(cur.page, cur.address, Key::Page(want)) {
+                    out.push(pt2);
+                    cur.page = want;
+                    return true;
+                }
+            }
+            false
+        };
+
+        match (e.kind, e.code) {
+            (KEY_DOWN, KEY_BACKSPACE) => {
+                if let Some(pt) = key_center(st.page, st.address, Key::Back) {
+                    taps.push(pt);
+                    return Some(taps);
+                }
+                if switch_page(st, Page::Letters, &mut taps) {
+                    if let Some(pt) = key_center(st.page, st.address, Key::Back) {
+                        taps.push(pt);
+                        return Some(taps);
+                    }
+                }
+                None
+            }
+            (KEY_DOWN, KEY_ENTER) => {
+                key_center(st.page, st.address, Key::Go).map(|pt| vec![pt])
+            }
+            (TEXT, _) => {
+                let ch = char::from_u32(e.value as u32)?;
+                if ch == ' ' {
+                    return key_center(st.page, st.address, Key::Space).map(|pt| vec![pt]);
+                }
+                if ch.is_ascii_alphabetic() {
+                    if !switch_page(st, Page::Letters, &mut taps) {
+                        return None;
+                    }
+                    let want_upper = ch.is_ascii_uppercase();
+                    if want_upper != (st.shift != Shift::Off) {
+                        if let Some(sp) = key_center(Page::Letters, st.address, Key::Shift) {
+                            taps.push(sp);
+                            st.shift = match st.shift {
+                                Shift::Off => Shift::Once,
+                                Shift::Once => Shift::Locked,
+                                Shift::Locked => Shift::Off,
+                            };
+                            if want_upper != (st.shift != Shift::Off) {
+                                taps.push(sp);
+                                st.shift = Shift::Off;
+                            }
+                        }
+                    }
+                    if let Some(pt) = key_center(Page::Letters, st.address, Key::Char(ch.to_ascii_lowercase())) {
+                        taps.push(pt);
+                        if st.shift == Shift::Once {
+                            st.shift = Shift::Off;
+                        }
+                        return Some(taps);
+                    }
+                    return None;
+                }
+                for page in [st.page, Page::Numbers, Page::Symbols, Page::Letters] {
+                    if let Some(pt) = key_center(page, st.address, Key::Char(ch)) {
+                        if switch_page(st, page, &mut taps) {
+                            taps.push(pt);
+                            return Some(taps);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
     }
 }
 

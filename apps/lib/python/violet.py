@@ -53,9 +53,13 @@ WHITE = rgb(0xFF, 0xFF, 0xFF)
 #: 72 px band; apps/lib/violet/src/lib.rs HOME_BOX).
 HOME_BOX = (28, 84, 160, 58)
 
-FAKE = os.environ.get("VIOLET_FAKE") == "1" or not os.path.exists("/dev/violet/screen")
+FAKE = (os.environ.get("VIOLET_FAKE") == "1" or not os.path.exists("/dev/violet/screen")) and not os.environ.get("VIOLET_HOST_SESSION")
+_HOST_SESSION = os.environ.get("VIOLET_HOST_SESSION") or ""
 _EVENT = struct.Struct("<QHHiii")
 _PRESENT = struct.Struct("<6I")
+_HOST_PRESENT = struct.Struct("<4I")
+_present_sock = None
+_sys_sock = None
 
 
 def _px(color):
@@ -142,6 +146,13 @@ class Screen:
         if FAKE:
             self._fd = None
             self.fb = bytearray(W * H * 4)
+        elif _HOST_SESSION:
+            import socket
+            self._fd = os.open(os.path.join(_HOST_SESSION, "screen.bgra"), os.O_RDWR)
+            self.fb = mmap.mmap(self._fd, W * H * 4)
+            global _present_sock
+            _present_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            _present_sock.connect(os.path.join(_HOST_SESSION, "present.sock"))
         else:
             self._fd = os.open("/dev/violet/screen", os.O_RDWR)
             self.fb = mmap.mmap(self._fd, W * H * 4)
@@ -273,7 +284,10 @@ class Screen:
         """Put rows y .. y + h on the panel (all of them by default)."""
         if self._fd is not None:
             y, h = max(0, int(y)), int(min(H - max(0, int(y)), h))
-            os.write(self._fd, _PRESENT.pack(0, y, W, h, 0, 0))
+            if _HOST_SESSION and _present_sock is not None:
+                _present_sock.sendall(_HOST_PRESENT.pack(0, y, W, h))
+            else:
+                os.write(self._fd, _PRESENT.pack(0, y, W, h, 0, 0))
 
     def save_ppm(self, path):
         """The screen as a PPM image (used by ./build's check on the Mac)."""
@@ -343,6 +357,30 @@ def events(timeout=None):
     if FAKE:
         yield from _fake_events(timeout)
         return
+    if _HOST_SESSION:
+        import select, socket
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(os.path.join(_HOST_SESSION, "events.sock"))
+        p = select.poll()
+        p.register(sock.fileno(), select.POLLIN)
+        while True:
+            if timeout is not None and not p.poll(int(timeout * 1000)):
+                yield None
+                continue
+            raw = b""
+            while len(raw) < _EVENT.size:
+                chunk = sock.recv(_EVENT.size - len(raw))
+                if not chunk:
+                    return
+                raw += chunk
+            e = _decode(raw)
+            if e.kind == "quit":
+                return
+            if _home_tap(e):
+                if e.down:
+                    home()
+                continue
+            yield e
     fd = os.open("/dev/violet/events", os.O_RDONLY)
     import select
     p = select.poll()
@@ -389,6 +427,28 @@ def sys_command(line):
     """One command to /dev/violet/sys; returns its answer."""
     if FAKE:
         return ""
+    if _HOST_SESSION:
+        import socket
+        global _sys_sock
+        if _sys_sock is None:
+            _sys_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            _sys_sock.connect(os.path.join(_HOST_SESSION, "sys.sock"))
+        data = line.encode()
+        _sys_sock.sendall(struct.pack("<I", len(data)) + data)
+        hdr = b""
+        while len(hdr) < 4:
+            chunk = _sys_sock.recv(4 - len(hdr))
+            if not chunk:
+                return ""
+            hdr += chunk
+        (rlen,) = struct.unpack("<I", hdr)
+        body = b""
+        while len(body) < rlen:
+            chunk = _sys_sock.recv(rlen - len(body))
+            if not chunk:
+                break
+            body += chunk
+        return body.decode(errors="replace").strip()
     fd = os.open("/dev/violet/sys", os.O_RDWR)
     try:
         os.write(fd, (line + "\n").encode())
@@ -421,6 +481,11 @@ def ask(cap, timeout=120):
 def _data_dir():
     if FAKE:
         d = os.environ.get("VIOLET_FAKE_DATA") or os.path.join(os.environ.get("TMPDIR", "/tmp"), "violet-data")
+        os.makedirs(d, exist_ok=True)
+        return d
+    if _HOST_SESSION:
+        root = os.environ.get("VIOLET_HOST_DATA") or _HOST_SESSION
+        d = os.path.join(root, "data")
         os.makedirs(d, exist_ok=True)
         return d
     return "/data"
