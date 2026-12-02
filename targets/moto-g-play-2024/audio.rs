@@ -1,13 +1,23 @@
-//! Stereo s16 at 48 kHz. Audio produces four 16 KiB blocks; the DSP returns
-//! each block through Radio's GLINK transport before Audio can reuse it.
+//! Stereo s16 at 48 kHz. Audio produces eight 4 KiB (21.3 ms) blocks inside
+//! the 64 KiB DMA pool; Radio pipelines up to 3 in flight to the ADSP over GLINK
+//! so playback stays continuous with low start/barge-in latency.
 use crate::protocol::*;
 
 pub const INITIAL_VOLUME: u32 = 12;
 
+/// Perceptual Q15 volume curve for Fogona's AW88261 stereo amps (-2.375 dB RETUS preset)
+/// and WCD937x headphones (-6 dB digital): clearly audible from step 1, fuller default at 12 (-5 dB).
+pub const GAIN: [i32; 16] = [
+    0, 654, 924, 1305, 1843, 2603, 3471, 4629,
+    6173, 8231, 10976, 14637, 18426, 22668, 27571, 32767,
+];
+
 const CONTROL: *mut u32 = 0x09000000 as _;
 const PCM: *mut u32 = 0x09010000 as _;
-const BLOCK: usize = 4096;
-const SLOTS: u32 = 4;
+const BLOCK: usize = 1024;
+const SLOTS: u32 = 8;
+const SLOT_FRAMES_BASE: usize = 32;
+const SLOT_PEAK_BASE: usize = 40;
 static mut PEAK: u32 = 0;
 static mut AMPS_ON: bool = false;
 static mut USED: usize = 0;
@@ -26,8 +36,9 @@ fn flush() {
             return;
         }
         let head = read(1);
-        write_word(4 + (head % SLOTS) as usize, USED as u32);
-        write_word(9 + (head % SLOTS) as usize, PEAK);
+        let slot = (head % SLOTS) as usize;
+        write_word(SLOT_FRAMES_BASE + slot, USED as u32);
+        write_word(SLOT_PEAK_BASE + slot, PEAK);
         PEAK = 0;
         barrier();
         write_word(1, head.wrapping_add(1));
@@ -188,9 +199,12 @@ pub fn mic_read(samples: &mut [i16]) -> usize {
     unsafe {
         let n = samples.len().min(size.saturating_sub(MIC_OFFSET));
         let pcm = (0x09030000 as *const i16).add(slot * 1024 + MIC_OFFSET);
+        let analyze = (read(22) & 0xf) == MIC_RECORD;
         for (i, sample) in samples[..n].iter_mut().enumerate() {
             *sample = pcm.add(i).read_volatile();
-            observe_sample(*sample);
+            if analyze {
+                observe_sample(*sample);
+            }
             let peak = sample.unsigned_abs() as u32;
             if peak > read(23) { write_word(23, peak); }
         }

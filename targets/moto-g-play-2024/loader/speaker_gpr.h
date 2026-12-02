@@ -12,6 +12,7 @@ extern void fogona_output_disable(void);
 extern uint32_t fogona_i2s_pins(uint32_t enable);
 extern uint32_t fogona_speaker_clock(uint8_t address);
 extern uint32_t fogona_pcm_map(void);
+extern void fogona_cal_unmap(void);
 extern void fogona_pcm_unmap(void);
 /* Fold the serial voltage/current feedback by phase. A coherent component
  * at the test frequency survives averaging across 20 periods. Compare an

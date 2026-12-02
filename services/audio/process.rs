@@ -4,6 +4,8 @@
 use crate::{audio_backend as board, protocol::*};
 #[path = "mic.rs"]
 mod mic;
+#[path = "protect.rs"]
+mod protect;
 #[path = "synth.rs"]
 mod synth;
 
@@ -111,6 +113,9 @@ impl Button {
 
 /// The loop's period while idle, in milliseconds.
 const IDLE_MS: u32 = 4;
+/// Keep stream output amps warm across brief pauses between sentences/chunks so
+/// AW88261 power-up doesn't pop or clip the first syllable of speech.
+const STREAM_IDLE_MS: u32 = 750;
 
 struct Audio {
     caps: u32,
@@ -125,6 +130,8 @@ struct Audio {
     serial: u32,
     outcome: u32,
     output_on: bool,
+    /// When a drained SOUND_STREAM started its idle holdover before powering down amps.
+    stream_idle_since: Option<u32>,
     /// The Open Runtime's PCM ring is mapped.
     stream: bool,
     /// Developer override over USB: 0 follows the jack, 1 speaker, 2 headphones.
@@ -135,6 +142,8 @@ struct Audio {
     clip_peak: u32,
     /// Samples still to skip after power-up while the ADC and DC filter settle.
     settle: u32,
+    /// Speaker-only 200 Hz HPF + peak limiter (bypassed when ADSP Smart-PA IV-sense handles protection).
+    protect: protect::SpeakerProtect,
 }
 impl Audio {
     /// Where output goes: the jack decides unless a developer request forced it.
@@ -163,7 +172,13 @@ impl Audio {
     }
     /// The sound now playing: a built-in one, SOUND_STREAM for open apps' PCM, or 0.
     fn playing(&self) -> u32 {
-        if self.voice.is_some() || (self.output_on && self.sound == SOUND_STREAM) { self.sound } else { 0 }
+        if self.voice.is_some()
+            || (self.output_on && self.sound == SOUND_STREAM && self.stream_idle_since.is_none())
+        {
+            self.sound
+        } else {
+            0
+        }
     }
     fn playback(&self) -> Message {
         let mut r = Message::result(self.playing());
@@ -183,6 +198,7 @@ impl Audio {
         board::set_volume(self.level, self.to_headphones());
     }
     fn reroute(&mut self) {
+        self.protect.reset();
         if self.output_on {
             // Follow the plug. A path that is missing ends the sound.
             if self.caps & self.wanted_output() == 0 || !board::route(self.to_headphones()) {
@@ -209,6 +225,8 @@ impl Audio {
         }
     }
     fn finish(&mut self, outcome: u32) {
+        self.stream_idle_since = None;
+        self.protect.reset();
         if self.voice.take().is_some() || self.output_on {
             self.outcome = outcome;
         }
@@ -405,12 +423,23 @@ impl Audio {
         let queued = written.wrapping_sub(read).min(stream::FRAMES);
         if queued == 0 {
             if self.output_on && self.sound == SOUND_STREAM && board::drained() {
-                board::stop();
-                self.output_on = false;
-                self.sound = 0;
+                let now = unsafe { ticks() };
+                let ms = unsafe { ticks_per_ms };
+                match self.stream_idle_since {
+                    None => self.stream_idle_since = Some(now),
+                    Some(since) if now.wrapping_sub(since) >= STREAM_IDLE_MS * ms => {
+                        board::stop();
+                        self.protect.reset();
+                        self.output_on = false;
+                        self.sound = 0;
+                        self.stream_idle_since = None;
+                    }
+                    Some(_) => {}
+                }
             }
             return;
         }
+        self.stream_idle_since = None;
         if !self.output_on {
             if self.caps & self.wanted_output() == 0 || !board::start(self.to_headphones()) {
                 // Nowhere to play: drop it rather than stall the writer.
@@ -421,7 +450,8 @@ impl Audio {
             self.sound = SOUND_STREAM;
             board::set_volume(self.level, self.to_headphones());
         }
-        let gain = synth::GAIN[self.level as usize];
+        let gain = board::GAIN[self.level as usize];
+        let speaker = !self.to_headphones() && !cfg!(fogona_dsp_protect);
         let mut due = board::writable().min(queued as usize);
         let mut at = read;
         let mut block = [[0i16; 2]; CHUNK];
@@ -432,6 +462,9 @@ impl Audio {
                 *frame = [(i32::from(f[0]) * gain >> 15) as i16, (i32::from(f[1]) * gain >> 15) as i16];
                 at = at.wrapping_add(1);
             }
+            if speaker {
+                self.protect.process(&mut block[..n]);
+            }
             board::write(&block[..n]);
             due -= n;
         }
@@ -439,10 +472,11 @@ impl Audio {
     }
     fn pump(&mut self) {
         self.pump_stream();
+        let gain = board::GAIN[self.level as usize];
+        let speaker = !self.to_headphones() && !cfg!(fogona_dsp_protect);
         let Some(voice) = self.voice.as_mut() else {
             return;
         };
-        let gain = synth::GAIN[self.level as usize];
         let mut due = board::writable();
         let mut block = [[0i16; 2]; CHUNK];
         while due > 0 && !voice.done() {
@@ -450,6 +484,9 @@ impl Audio {
             for frame in block[..n].iter_mut() {
                 let s = (voice.next() * gain >> 15) as i16;
                 *frame = [s, s];
+            }
+            if speaker {
+                self.protect.process(&mut block[..n]);
             }
             board::write(&block[..n]);
             due -= n;
@@ -477,6 +514,7 @@ pub fn run() -> ! {
         serial: 0,
         outcome: 0,
         output_on: false,
+        stream_idle_since: None,
         stream: false,
         force: 0,
         mic_mode: MIC_OFF,
@@ -484,6 +522,7 @@ pub fn run() -> ! {
         clip_len: 0,
         clip_peak: 0,
         settle: 0,
+        protect: protect::SpeakerProtect::new(),
     };
     // The supervisor always maps the PCM ring; it stays empty without an Open Runtime.
     audio.stream = true;

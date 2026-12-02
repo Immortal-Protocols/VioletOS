@@ -38,6 +38,22 @@ pub fn room(at: Option<u32>, written: u32, played: u32, frames: u32) -> u32 {
     frames.saturating_sub(at.wrapping_sub(played))
 }
 
+/// C1-smooth soft-limiting sample mix: bit-exact linear sum below 75% full scale,
+/// smooth rational knee compression above 75% so overlapping Music + Agent voice
+/// never flat-top hard-clips.
+pub fn soft_mix(a: i16, b: i16) -> i16 {
+    let sum = i32::from(a) + i32::from(b);
+    let mag = sum.abs();
+    const KNEE: i32 = 24_576;
+    const HEAD: i32 = 32_767 - KNEE;
+    if mag <= KNEE {
+        return sum as i16;
+    }
+    let over = mag - KNEE;
+    let shaped = KNEE + (HEAD * over) / (over + HEAD);
+    if sum < 0 { -shaped as i16 } else { shaped as i16 }
+}
+
 /// Queue whole frames from `data` (after any partial frame left over in
 /// `pending`) for a stream of `channels` (1 or 2). Returns the bytes taken,
 /// which may be fewer than given when the stream's room runs out, and 0 when
@@ -70,11 +86,32 @@ pub fn write(
             *slot = [l, r];
             *written = written.wrapping_add(1);
         } else {
-            *slot = [slot[0].saturating_add(l), slot[1].saturating_add(r)];
+            *slot = [soft_mix(slot[0], l), soft_mix(slot[1], r)];
         }
         k = k.wrapping_add(1);
     }
     *at = Some(k);
     pending.drain(..whole * frame_bytes);
     take
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_mix_is_linear_below_knee_and_smooth_above() {
+        assert_eq!(soft_mix(10_000, 10_000), 20_000);
+        assert_eq!(soft_mix(-12_000, -12_000), -24_000);
+        // Full-scale + full-scale stays cleanly below 32767 without flat-top clipping.
+        let hi = soft_mix(32_767, 32_767);
+        assert!(hi > 30_000 && hi < 32_767, "hi={hi}");
+        assert_eq!(soft_mix(-32_767, -32_767), -hi);
+        // Strictly monotonic through and past the knee.
+        let a = soft_mix(24_576, 0);
+        let b = soft_mix(24_576, 2_000);
+        let c = soft_mix(24_576, 8_000);
+        let d = soft_mix(32_767, 32_767);
+        assert!(a < b && b < c && c < d, "{a} < {b} < {c} < {d}");
+    }
 }
