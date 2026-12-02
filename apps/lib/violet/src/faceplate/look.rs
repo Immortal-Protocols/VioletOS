@@ -40,6 +40,9 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("agentShade", &["grey", "warm"]),
     ("switchStyle", &["ink", "tight", "slim", "soft"]),
     ("recKeys", &["words", "icons"]),
+    // Not a row of Appearance (the reference keeps it under Sound and touch): parts change
+    // place without moving, and pictures stay on their rest pose.
+    ("reduce", &["off", "on"]),
 ];
 
 /// The one typeface on the handset. The reference offers others; none of them is installed,

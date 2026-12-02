@@ -46,10 +46,13 @@ def reference_dir():
 class Session:
     """One application in front of an in-memory handset."""
 
-    def __init__(self, app, settings=None, data=None, catalog=None, env=None):
+    def __init__(self, app, settings=None, data=None, catalog=None, env=None, files=None):
         self.dir = Path(tempfile.mkdtemp(prefix="fph-", dir="/tmp"))
         self.data = Path(data) if data else self.dir / "store"
         (self.data / "data").mkdir(parents=True, exist_ok=True)
+        # files the application finds in its /data when it starts: {name: text}
+        for name, text in (files or {}).items():
+            (self.data / "data" / name).write_text(text)
         (self.dir / "apps").mkdir()
         (self.dir / "tmp").mkdir()
         self.settings = dict(settings or {})

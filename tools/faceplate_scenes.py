@@ -8,7 +8,8 @@ CATALOG = [(n, n.capitalize()) for n in
 
 def app(name, settings=None, then=None, **more):
     def make(Session):
-        session = Session(name, settings=settings, catalog=CATALOG, **more)
+        # the reference's pictures show every icon at rest: reduced motion keeps films on frame 0
+        session = Session(name, settings={"fp.reduce": "on", **(settings or {})}, catalog=CATALOG, **more)
         session.settle()
         if then:
             then(session)
@@ -16,12 +17,60 @@ def app(name, settings=None, then=None, **more):
     return make
 
 
+def home(settings=None, sizes=None, order=None, then=None):
+    """Home, dressed by settings; `sizes` and `order` are the owner's layout (/data/home.layout)."""
+    import json
+    layout = {"order": order or [], "hidden": [], "sizes": {k: v.capitalize() for k, v in (sizes or {}).items()}}
+    return app("home", settings={f"fp.{k}": v for k, v in (settings or {}).items()}, then=then,
+               files={"home.layout": json.dumps(layout)})
+
+
+def pulled(typed=""):
+    """Pull Home down until search opens; then type."""
+    def then(session):
+        session.drag([(180, 300 + 12 * i) for i in range(12)])
+        session.settle(quiet=.6)
+        if typed:
+            session.text(typed)
+            session.settle()
+    return then
+
+
+def held(session):
+    """Hold a tile: Home is edited."""
+    session.tap(95, 300, hold=.75)
+    session.wait(.4)
+
+
 SCENES = {
-    "home-bento": app("home"),
-    "notes": app("notes"),
-    "calculator": app("calculator"),
+    "home-bento": home(),
+    "home-bar": home({"searchBar": "always"}),
+    "home-index": home({"home": "index"}),
+    "home-tones-lead": home({"tones": "lead"}),
+    "home-greys": home({"ground": "300", "box": "100"}),
+    "colours-graphite-home": home({"ground": "800", "box": "700"}),
+    "home-dark": home({"appearance": "dark"}),
+    "home-sizes": home(sizes={"recorder": "full", "compass": "quarter", "notes": "quarter", "calculator": "half", "maps": "half"}),
+    "home-search": home(then=pulled()),
+    "home-search-typed": home(then=pulled("co")),
+    "home-edit": home(then=held),
+    "icons-pixel": home({"iconTheme": "pixel"}),
+    "icons-pixel-coarse": home({"iconTheme": "pixel", "pixelGrid": "coarse"}),
+    "look-round": home({"corner": "round"}),
+    "look-split-keys": home({"keys": "split"}),
+    "look-large-type": home({"typeScale": "large", "fullIcon": "large"}),
+    "look-lead-tile": home({"tones": "lead"}),
+    "look-ash": home({"theme": "ash", "ground": "300", "box": "100"}),
+    "look-anthracite": home({"theme": "anthracite", "appearance": "dark", "depth": "lifted"}),
+    "home-concrete-dark": home({"theme": "concrete", "appearance": "dark"}),
+    "home-slate-dark": home({"theme": "slate", "appearance": "dark"}),
     "settings": app("settings"),
 }
+SCENES.update({f"home-{name}": home({"theme": name}) for name in "signal grey paper sand sage slate concrete fog ash".split()})
+SCENES.update({f"home-{shape}": home({"dots": shape}) for shape in "bold fine square diamond".split()})
+SCENES.update({f"home-{join}": home({"join": join}) for join in "chosen slots strokes lines".split()})
+SCENES.update({"home-line": home({"icons": "line"})})
+SCENES.update({f"notes-icon-{name}": home({"notesIcon": name}, sizes={"notes": "full"}, order=["notes"]) for name in "page pencil caret quill".split()})
 
 
 def settings_page(*path, settings=None):

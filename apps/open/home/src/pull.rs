@@ -1,6 +1,14 @@
-//! Receding tiles, arriving search results and the separately sliding keyboard.
+//! Pulling Home down for search (HANDOFF round 15, "Pull-down for search"; `shift()` and the
+//! drag on Home in os/shell.js, ported as written).
+//!
+//! Two numbers. `sp`: how far Home is drawn down, in heights of what a pull uncovers (the
+//! field and the seam under it: 1 = the field stands where it belongs). `go`: 0 Home, 1
+//! search (the tiles have made room, what was found stands there). While the finger is down
+//! the field and every tile move by the same amount, one to one until the field is down and
+//! then less and less (a rubber band); let go, and it springs to where it belongs with the
+//! speed the finger gave it.
 use crate::{
-    bento::{Home, FIELD_Y, GRID_Y},
+    bento::{Home, FIELD_Y},
     ui::State,
 };
 use std::time::Instant;
@@ -8,114 +16,167 @@ use violet::{
     canvas::mix_w,
     faceplate::{
         self as fp,
-        tokens::{gesture, spring},
+        spring::{project, rubberband, smoothstep, spring, Motion},
+        tokens::{device, gesture, layout, size, spring as named, Spring},
     },
     Canvas, Fonts, Rect, H, W,
 };
 
-const REACH: f32 = 280.;
-pub fn area() -> Rect {
-    Rect::new(0, fp::px(GRID_Y), W as i32, H as i32)
+/// Arriving after a pull: a little bounce. Let go early: back up, almost without one.
+const PULLED: Spring = spring(0.44, 0.74);
+const BACK: Spring = spring(0.36, 0.86);
+/// The size of the part a rubber band stretches against.
+const BAND: f32 = 260.0;
+
+/// What a pull has to uncover: the field and the seam under it.
+pub fn reach() -> f32 {
+    size::CONTROL_MD + layout::SEAM
 }
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0., 1.);
-    t * t * (3. - 2. * t)
+
+/// Is the field always there (above the tiles), or does it come only with a pull.
+fn always() -> bool {
+    fp::look().is("searchBar", "always")
+}
+
+/// Letting go past this opens search.
+fn threshold() -> f32 {
+    if always() { 0.5 } else { 0.62 }
+}
+
+/// Everything under the band is drawn by the pull while it lasts.
+pub fn area() -> Rect {
+    Rect::new(0, fp::px(device::HANDSET.safe_top), W as i32, H as i32)
+}
+
+/// How far Home is drawn down for a finger that has travelled `d` px (in heights of `reach`).
+pub fn drawn(d: f32) -> f32 {
+    let (r, d) = (reach(), d.max(0.0));
+    let free = if always() { 0.0 } else { r };
+    (if d <= free { d } else { free + rubberband(d - free, BAND) }) / r
+}
+
+/// Does a release at `sp` with the finger's speed (px a second, downward) open search.
+pub fn opens(sp: f32, velocity: f32) -> bool {
+    sp + project(velocity, gesture::DECELERATION_FAST) / reach() > threshold()
 }
 
 pub struct Pull {
     tiles: Canvas,
     results: Option<Canvas>,
-    pub position: f32,
-    velocity: f32,
+    sp: Motion,
+    go: Motion,
+    keyboard: Motion,
+    sp_spring: Spring,
+    /// Where search is going: Some(1.0) open, Some(0.0) Home; None while the finger leads.
     pub target: Option<f32>,
-    keyboard: f32,
-    keyboard_velocity: f32,
-    last: Instant,
+    /// Where `sp` was when the finger took hold of Home again.
+    from: f32,
+    /// Letting go here would open search: one tick each time that changes.
+    over: bool,
 }
 
 impl Pull {
     pub fn begin(home: &mut Home, state: &State, fonts: &Fonts, presented: &Canvas) -> Self {
         let opened = home.searching;
         let mut tiles = Canvas::new(W, H);
-        let results = if opened {
+        let mut released = state.clone();
+        released.pressed = None;
+        // the tiles as they stand on Home, without the field: the field is a layer of its own
+        home.searching = false;
+        home.bar_hidden = true;
+        home.draw(&mut tiles, fonts, &released, area());
+        home.bar_hidden = false;
+        home.searching = opened;
+        let results = opened.then(|| {
             let mut results = Canvas::new(W, H);
             results.copy_rows(presented, area().y0, H as i32);
-            home.searching = false;
-            home.draw(&mut tiles, fonts, state, area());
-            home.searching = true;
-            Some(results)
-        } else {
-            tiles.copy_rows(presented, area().y0, H as i32);
-            if let Some(rect) = state.pressed.and_then(|i| home.tile_rect(i)) {
-                let mut released = state.clone();
-                released.pressed = None;
-                home.draw(&mut tiles, fonts, &released, rect);
-            }
-            None
-        };
-        let p = if opened { 1. } else { 0. };
+            results
+        });
+        let p = if opened { 1.0 } else { 0.0 };
         Self {
             tiles,
             results,
-            position: p,
-            velocity: 0.,
+            sp: Motion::at(if always() { 0.0 } else { p }),
+            go: Motion::at(p),
+            keyboard: Motion::at(p),
+            sp_spring: named::SHEET,
             target: None,
-            keyboard: p,
-            keyboard_velocity: 0.,
-            last: Instant::now(),
+            from: 0.0,
+            over: false,
         }
     }
-    pub fn follow(&mut self, distance: f32) {
-        self.target = None;
-        self.position = (distance / REACH).clamp(0., 1.);
+
+    /// How far Home is drawn down now, in heights of what a pull uncovers.
+    pub fn position(&self) -> f32 {
+        self.sp.value
     }
+
+    /// The finger has travelled `distance` px down since it took hold. Returns true when it
+    /// crosses the point from which letting go would open search (one tick).
+    pub fn follow(&mut self, distance: f32) -> bool {
+        if self.target.is_some() {
+            // caught again while it was still springing back
+            self.from = self.sp.value * reach();
+            self.target = None;
+        }
+        self.sp.set(drawn(self.from + distance));
+        let now = self.sp.value > threshold();
+        let crossed = now != self.over;
+        self.over = now;
+        crossed
+    }
+
+    /// The finger has let go with a speed in px a second (downward positive).
     pub fn release(&mut self, speed: f32) {
-        let projected =
-            speed * gesture::DECELERATION_FAST / (1000. * (1. - gesture::DECELERATION_FAST));
-        let open = self.position + projected / REACH > 0.42;
-        self.settle(open, if open { 0. } else { speed / REACH })
+        if opens(self.sp.value, speed) {
+            self.open(speed / reach(), true)
+        } else {
+            self.close(speed / reach())
+        }
     }
+
+    fn open(&mut self, velocity: f32, pulled: bool) {
+        self.target = Some(1.0);
+        self.sp_spring = if pulled { PULLED } else { named::SHEET };
+        self.sp.to(if always() { 0.0 } else { 1.0 }, velocity);
+        self.go.to(1.0, 0.0);
+        self.keyboard.to(1.0, 0.0);
+    }
+
+    fn close(&mut self, velocity: f32) {
+        self.target = Some(0.0);
+        self.sp_spring = BACK;
+        self.sp.to(0.0, velocity);
+        self.go.to(0.0, 0.0);
+        self.keyboard.to(0.0, 0.0);
+    }
+
+    /// Open or close without a pull (a touch on the field, a touch beside the results).
     pub fn settle(&mut self, open: bool, velocity: f32) {
-        self.target = Some(if open { 1. } else { 0. });
-        self.velocity = velocity;
-        self.last = Instant::now();
+        if open { self.open(velocity, false) } else { self.close(velocity) }
     }
+
+    /// Advance the springs. True when everything has come to rest.
     pub fn step(&mut self) -> bool {
-        let Some(target) = self.target else {
+        if self.target.is_none() {
             return false;
-        };
+        }
         let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32().min(0.064);
-        self.last = now;
-        let w = std::f32::consts::TAU / spring::SHEET.response;
-        let decay = (-w * dt).exp();
-        let step = |position: &mut f32, velocity: &mut f32| {
-            let delta = *position - target;
-            let c = *velocity + w * delta;
-            *position = target + (delta + c * dt) * decay;
-            *velocity = (*velocity - w * c * dt) * decay;
-            if (*position - target).abs() < 0.002 && velocity.abs() < 0.04 {
-                *position = target;
-                *velocity = 0.;
-            }
-        };
-        // The reference focuses the field only after accepting the pull.
-        // That focus starts a separate sheet spring for the keyboard.
-        step(&mut self.position, &mut self.velocity);
-        step(&mut self.keyboard, &mut self.keyboard_velocity);
-        self.position == target && self.keyboard == target
+        self.sp.advance(now, &self.sp_spring, 0.002);
+        self.go.advance(now, &named::SHEET, 0.002);
+        self.keyboard.advance(now, &named::SHEET, 0.002);
+        !(self.sp.moving() || self.go.moving() || self.keyboard.moving())
     }
+
     pub fn draw(&mut self, cv: &mut Canvas, home: &mut Home, state: &State, fonts: &Fonts) {
         let top = area().y0 as usize;
-        let p = self.position.clamp(0., 1.);
-        let chassis = fp::g().chassis;
-        let scale = 1. - 0.06 * p;
-        let tile_alpha = (256. * (1. - smoothstep(0.05, 0.6, p))).round() as u32;
-        let found_alpha = (256. * smoothstep(0.4, 1., p)).round() as u32;
-        let bar_alpha = (256. * smoothstep(0.05, 0.55, p)).round() as u32;
-        let bar_offset = fp::px((1. - p) * 64.) as usize;
-        let bar_bottom = fp::px(FIELD_Y + fp::tokens::size::CONTROL_MD) as usize;
-        if self.results.is_none() && (bar_alpha > 0 || found_alpha > 0 || self.keyboard > 0.) {
+        let (v, g) = (self.sp.value, self.go.value.clamp(0.0, 1.0));
+        let look = fp::look();
+        let chassis = look.ground.chassis;
+        let y = v * reach();
+        let shift = fp::px(y);
+        if self.results.is_none() {
+            // what search looks like once it is open: the field, what was found, the keyboard
             let mut results = Canvas::new(W, H);
             let saved = home.searching;
             home.searching = true;
@@ -123,62 +184,111 @@ impl Pull {
             home.searching = saved;
             self.results = Some(results);
         }
-        let offset = fp::px((1. - smoothstep(0.2, 1., p)) * 16.) as usize;
-        let kb_top = violet::keyboard::TOP as usize;
-        let kb_offset = ((H - kb_top) as f32 * (1. - self.keyboard.clamp(0., 1.))).round() as usize;
+        let results = self.results.as_ref().unwrap();
+        // the field: with "pull" it comes down from under the top edge with the pull
+        let pull = !always();
+        let bar_alpha = if pull { (256.0 * smoothstep(0.0, 0.4, v)).round() as u32 } else { 256 };
+        let bar_shift = if pull { fp::px(y - reach()) } else { shift };
+        let (bar_top, bar_bottom) = (fp::px(FIELD_Y), fp::px(FIELD_Y + size::CONTROL_MD));
+        // the tiles are drawn down with the field; when search opens they make room
+        let mode = look.settings.get("searchMove");
+        let (scale, tiles_shift, tile_alpha) = match mode {
+            "cut" => (1.0, shift, if g > 0.5 { 0 } else { 256 }),
+            "drop" => (1.0, shift + fp::px(smoothstep(0.1, 1.0, g) * (device::HANDSET.height - 88.0)), 256),
+            _ => (1.0 - 0.06 * g, shift + fp::px(14.0 * g), (256.0 * (1.0 - smoothstep(0.05, 0.6, g))).round() as u32),
+        };
+        let tile_alpha = if g > 0.995 { 0 } else { tile_alpha };
+        let found_alpha = (256.0 * smoothstep(0.4, 1.0, g)).round() as u32;
+        let found_shift = fp::px((1.0 - smoothstep(0.2, 1.0, g)) * 16.0);
+        let kb_top = violet::keyboard::TOP;
+        let kb_shift = ((H as i32 - kb_top) as f32 * (1.0 - self.keyboard.value.clamp(0.0, 1.0))).round() as i32;
+        // the tiles step back about a point a fifth of the way down
         let anchor = (H as f32 - top as f32) * 0.2 + top as f32;
-        let xmap: [usize; W] = std::array::from_fn(|x| {
-            let sx = ((x as f32 + 0.5 - W as f32 * 0.5) / scale + W as f32 * 0.5).floor();
-            if sx >= 0. && sx < W as f32 {
-                sx as usize
-            } else {
-                W
-            }
-        });
-        for y in top..H {
-            let row = &mut cv.px[y * W..(y + 1) * W];
-            if y >= kb_top + kb_offset {
-                let start = (y - kb_offset) * W;
-                row.copy_from_slice(&self.results.as_ref().unwrap().px[start..start + W]);
+        let xmap: Vec<usize> = (0..W)
+            .map(|x| {
+                let sx = ((x as f32 + 0.5 - W as f32 * 0.5) / scale + W as f32 * 0.5).floor();
+                if sx >= 0.0 && sx < W as f32 { sx as usize } else { W }
+            })
+            .collect();
+        for row_y in top..H {
+            let yi = row_y as i32;
+            let row = &mut cv.px[row_y * W..(row_y + 1) * W];
+            if yi >= kb_top + kb_shift {
+                let start = (yi - kb_shift) as usize * W;
+                row.copy_from_slice(&results.px[start..start + W]);
                 continue;
             }
-            let sy = ((y as f32 + 0.5 - anchor - 14. * fp::SCALE * p) / scale + anchor).floor();
+            let sy = ((row_y as f32 + 0.5 - anchor - tiles_shift as f32) / scale + anchor).floor();
             if tile_alpha > 0 && sy >= top as f32 && sy < H as f32 {
                 let start = sy as usize * W;
-                for (dest, &x) in row.iter_mut().zip(&xmap) {
-                    *dest = if x >= W {
-                        chassis
-                    } else if tile_alpha == 256 {
-                        self.tiles.px[start + x]
-                    } else {
-                        mix_w(chassis, self.tiles.px[start + x], tile_alpha)
-                    };
+                if scale == 1.0 && tile_alpha == 256 {
+                    row.copy_from_slice(&self.tiles.px[start..start + W]);
+                } else {
+                    for (dest, &x) in row.iter_mut().zip(&xmap) {
+                        *dest = if x >= W {
+                            chassis
+                        } else if tile_alpha == 256 {
+                            self.tiles.px[start + x]
+                        } else {
+                            mix_w(chassis, self.tiles.px[start + x], tile_alpha)
+                        };
+                    }
                 }
             } else {
                 row.fill(chassis);
             }
-            if bar_alpha > 0 && y + bar_offset < bar_bottom {
-                let start = (y + bar_offset) * W;
-                for (dest, &src) in row
-                    .iter_mut()
-                    .zip(&self.results.as_ref().unwrap().px[start..start + W])
-                {
+            let from_bar = yi - bar_shift;
+            if bar_alpha > 0 && from_bar >= bar_top && from_bar < bar_bottom {
+                let start = from_bar as usize * W;
+                for (dest, &src) in row.iter_mut().zip(&results.px[start..start + W]) {
                     if src != chassis {
-                        *dest = mix_w(*dest, src, bar_alpha);
+                        *dest = if bar_alpha == 256 { src } else { mix_w(*dest, src, bar_alpha) };
                     }
                 }
             }
-            if found_alpha > 0 && y >= bar_bottom + offset && y - offset < kb_top {
-                let start = (y - offset) * W;
-                for (dest, &src) in row
-                    .iter_mut()
-                    .zip(&self.results.as_ref().unwrap().px[start..start + W])
-                {
+            let from_found = yi - found_shift;
+            if found_alpha > 0 && from_found >= bar_bottom && from_found < kb_top && from_bar >= bar_bottom {
+                let start = from_found as usize * W;
+                for (dest, &src) in row.iter_mut().zip(&results.px[start..start + W]) {
                     if src != chassis {
-                        *dest = mix_w(*dest, src, found_alpha);
+                        *dest = if found_alpha == 256 { src } else { mix_w(*dest, src, found_alpha) };
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use violet::faceplate::look::{settings_from, wear};
+
+    #[test]
+    fn home_follows_the_finger_one_to_one_and_then_gives_less_and_less() {
+        wear(settings_from(&[]));
+        let r = reach();
+        assert_eq!(r, 52.0);
+        // one to one until the field is all the way down
+        assert!((drawn(26.0) - 0.5).abs() < 1e-6 && (drawn(r) - 1.0).abs() < 1e-6);
+        // past that a rubber band: 100 px more move Home by 100 · 260 · 0.55 / (260 + 55)
+        let more = (drawn(r + 100.0) - 1.0) * r;
+        assert!((more - 100.0 * 260.0 * 0.55 / (260.0 + 55.0)).abs() < 1e-3);
+        // and there is no stop
+        assert!(drawn(r + 400.0) > drawn(r + 300.0));
+    }
+
+    #[test]
+    fn letting_go_opens_search_past_0_62_or_when_thrown() {
+        wear(settings_from(&[]));
+        assert!(!opens(0.6, 0.0) && opens(0.63, 0.0));
+        // a short pull that is thrown downward still opens: project(v) = v / 1000 · 0.99 / 0.01
+        assert!(opens(0.3, 200.0));
+        // thrown back up it does not
+        assert!(!opens(0.9, -300.0));
+        // with the field always there any pull past half opens
+        wear(settings_from(&[("searchBar", "always")]));
+        assert!(opens(0.51, 0.0) && (drawn(10.0) - rubberband(10.0, BAND) / reach()).abs() < 1e-6);
+        wear(settings_from(&[]));
     }
 }

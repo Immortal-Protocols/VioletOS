@@ -161,7 +161,8 @@ impl Typography {
         // whole logical pixels, the leading shared above and below, the upper half rounded down.
         let (ascent, descent) = face.line_metrics();
         let (ascent, descent) = ((ascent / SCALE).round(), (descent / SCALE).round());
-        let baseline = px(top + ((style.line - (ascent + descent)) / 2.0).floor() + ascent);
+        // A line that begins on half a pixel is set on the next whole one, as the browser sets it.
+        let baseline = px((top + ((style.line - (ascent + descent)) / 2.0).floor() + ascent + 0.5).floor());
         face.draw_run(
             canvas,
             value,
@@ -459,7 +460,17 @@ pub fn matrix(canvas: &mut Canvas, rows: &[u32], cols: usize, x: f32, y: f32, si
         Hold::Centre => (full - hi - lo) / 2.0,
         Hold::Grid => 0.0,
     };
-    let (mut ox, mut oy) = (x, y + (side - l.height) / 2.0);
+    // A grid on whole pixels (square dots, pixels) may be a little smaller or larger than its
+    // box: it keeps to the side it is held at, and is centred where it is not held.
+    let spare = side - l.width;
+    let (mut ox, mut oy) = (
+        x + match how.hold.0 {
+            Hold::Start => 0.0,
+            Hold::End => spare,
+            Hold::Centre | Hold::Grid => spare / 2.0,
+        },
+        y + (side - l.height) / 2.0,
+    );
     if let Some((x0, y0, x1, y1)) = ink {
         ox += one(how.hold.0, x0 as f32 * l.pitch + l.inset, (x1 + 1) as f32 * l.pitch - l.inset, l.width);
         oy += one(how.hold.1, y0 as f32 * l.pitch + l.inset, (y1 + 1) as f32 * l.pitch - l.inset, l.height);
@@ -678,9 +689,8 @@ pub fn icon(canvas: &mut Canvas, name: &str, x: f32, y: f32, side: f32, color: C
     let ox = half(((9.0 - (x1 - x0 + 1.0)) / 2.0 - x0) * l.pitch);
     let oy = half(((9.0 - (y1 - y0 + 1.0)) / 2.0 - y0) * l.pitch);
     // the grid may be smaller than the box (square dots): it is centred in it
-    let (gx, gy) = (x + (side - l.width) / 2.0 + ox, y + (side - l.height) / 2.0 + oy);
     let join = if settings.is("join", "dots") { "" } else { "lines" };
-    matrix(canvas, &rows, 9, gx, gy - (side - l.height) / 2.0, side, color, Dots { shape, join, hold: (Hold::Grid, Hold::Grid), live: None, alpha: 1.0 });
+    matrix(canvas, &rows, 9, x + ox, y + oy, side, color, Dots { shape, join, hold: (Hold::Grid, Hold::Grid), live: None, alpha: 1.0 });
 }
 
 /// The figure of a point on the map (round 16): the system's 9 by 9 glyph at a pitch of its
@@ -711,7 +721,8 @@ pub fn numerals(canvas: &mut Canvas, value: &str, mut x: f32, y: f32, height: f3
         let Some((width, rows)) = art::numeral(ch) else {
             continue;
         };
-        let (_, _, taken, _) = matrix(canvas, &widen(rows), width, x, y, height, color, Dots { shape, join: "", hold: (Hold::Grid, Hold::Grid), live: None, alpha: 1.0 });
+        let l = layout(shape, height, width, 7);
+        let (_, _, taken, _) = matrix(canvas, &widen(rows), width, x - (height - l.width) / 2.0, y, height, color, Dots { shape, join: "", hold: (Hold::Grid, Hold::Grid), live: None, alpha: 1.0 });
         x += taken / width as f32 * (width as f32 + 1.0);
     }
 }
@@ -748,7 +759,7 @@ pub fn picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, si
     let mut at = |rows: &[u32], rest: &[u32], cols: usize| {
         let (rx, ry, _, _) = matrix(&mut Canvas::new(1, 1), rest, cols, x, y, side, color, how);
         let l = layout(how.shape, side, cols, rows.len());
-        matrix(canvas, rows, cols, rx, ry - (side - l.height) / 2.0, side, color, Dots { hold: (Hold::Grid, Hold::Grid), ..how });
+        matrix(canvas, rows, cols, rx - (side - l.width) / 2.0, ry - (side - l.height) / 2.0, side, color, Dots { hold: (Hold::Grid, Hold::Grid), ..how });
     };
     if side <= size::ICON_LG {
         if let Some((_, frames)) = art::small_film(&name).filter(|_| frame > 0) {
@@ -797,7 +808,8 @@ pub fn film_frame_with(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64)
         return 0;
     };
     let count = frames.len();
-    if count < 2 || elapsed_ms < 0.0 {
+    // with reduced motion a picture stays on its rest pose
+    if count < 2 || elapsed_ms < 0.0 || look().settings.is("reduce", "on") {
         return 0;
     }
     let interval = 1000.0 / fps;

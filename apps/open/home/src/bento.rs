@@ -9,8 +9,18 @@ use violet::faceplate::{
 use violet::{Canvas, Rect};
 
 pub const FIELD_Y: f32 = device::HANDSET.safe_top + layout::SEAM;
-pub const GRID_Y: f32 = FIELD_Y;
 const RESULTS_Y: f32 = FIELD_Y + size::CONTROL_MD + layout::SEAM;
+
+/// Is the search field always on Home (above the tiles, scrolling away with them), or does
+/// it come only when Home is pulled down.
+pub fn bar_always() -> bool {
+    fp::look().is("searchBar", "always")
+}
+
+/// Where the tiles begin: 4 under the band, or under the search field when it is always there.
+pub fn grid_y() -> f32 {
+    if bar_always() { RESULTS_Y } else { FIELD_Y }
+}
 const WIDTH: f32 = device::HANDSET.width;
 const DECK: f32 = WIDTH - 2.0 * layout::MARGIN;
 const STEP: f32 = (DECK + layout::SEAM) / layout::COLS_COMPACT;
@@ -36,7 +46,7 @@ impl Cell {
     fn rect(self, scroll: f32) -> Rect {
         fp::bounds(
             layout::MARGIN + self.column as f32 * STEP,
-            GRID_Y + self.row as f32 * STEP - scroll,
+            grid_y() + self.row as f32 * STEP - scroll,
             self.width as f32 * STEP - layout::SEAM,
             self.height as f32 * STEP - layout::SEAM,
         )
@@ -158,6 +168,10 @@ pub struct Home {
     pub query: String,
     pub keyboard: violet::keyboard::Keyboard,
     pub motion_ms: f64,
+    /// Draw Home without its search field: the pull-down moves the field as a layer of its own.
+    pub bar_hidden: bool,
+    /// Tiles whose application makes or hears sound move with it (by the application's name).
+    pub live: HashMap<String, fp::Live>,
 }
 
 impl Home {
@@ -175,6 +189,8 @@ impl Home {
             query: String::new(),
             keyboard: violet::keyboard::Keyboard::with_action("search"),
             motion_ms: 0.0,
+            bar_hidden: false,
+            live: HashMap::new(),
         }
     }
 
@@ -232,7 +248,7 @@ impl Home {
             .map(|t| t.row + t.height)
             .max()
             .unwrap_or(0);
-        (GRID_Y + STEP * rows as f32 - layout::SEAM + device::HANDSET.safe_bottom
+        (grid_y() + STEP * rows as f32 - layout::SEAM + device::HANDSET.safe_bottom
             - device::HANDSET.height)
             .max(0.0)
     }
@@ -264,13 +280,17 @@ impl Home {
     }
 
     pub fn hit(&self, apps: &[App], x: i32, y: i32) -> Option<usize> {
-        if self.searching && field().contains(x, y) {
-            return Some(SEARCH);
+        // the field: where it stands in search, or above the tiles when it is always there
+        let bar = if self.searching { Some(0) } else if bar_always() && !self.editing { Some(-fp::px(self.scroll)) } else { None };
+        if let Some(dy) = bar {
+            if field().offset(0, dy).contains(x, y) {
+                return Some(SEARCH);
+            }
+            if mic().offset(0, dy).contains(x, y) {
+                return Some(crate::ui::MIC);
+            }
         }
-        if self.searching && mic().contains(x, y) {
-            return Some(crate::ui::MIC);
-        }
-        if y < fp::px(GRID_Y) {
+        if y < fp::px(FIELD_Y) {
             return None;
         }
         if self.searching {
@@ -301,9 +321,12 @@ impl Home {
         let previous = canvas.clip();
         canvas.set_clip(previous.intersect(clip));
         canvas.fill(canvas.clip(), fp::g().chassis);
+        let top_of_tiles = FIELD_Y;
+        let look = fp::look();
+        let (ground, boxes) = (&look.ground, &look.boxes);
         let visible = canvas.clip().intersect(Rect::new(
             0,
-            fp::px(GRID_Y),
+            fp::px(top_of_tiles),
             violet::W as i32,
             violet::H as i32,
         ));
@@ -314,19 +337,22 @@ impl Home {
                 if !r.touches(visible) {
                     continue;
                 }
-                fp::plate(canvas, r, fp::b().key);
+                let pressed = state.pressed == Some(i);
+                fp::tile(canvas, r, if pressed { boxes.key_pressed } else { boxes.key });
                 let top = r.y0 as f32 / fp::SCALE;
                 let center = (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE);
                 let title = crate::ui::display_label(&state.apps[i]);
                 let height = r.height() as f32 / fp::SCALE;
-                fp::application_picture(
+                fp::picture(
                     canvas,
                     picture(&state.apps[i].name),
                     0,
                     center - size::ICON_LG / 2.0,
                     top + (height - size::ICON_LG - layout::PAD_LG) / 2.0,
                     size::ICON_LG,
-                    fp::g().ink_2,
+                    (fp::Hold::Centre, fp::Hold::Grid),
+                    if pressed { boxes.ink_1 } else { boxes.ink_2 },
+                    None,
                 );
                 canvas.set_clip(visible.intersect(r.inset(fp::px(layout::SEAM))));
                 self.fonts.label(
@@ -335,37 +361,37 @@ impl Home {
                     title,
                     center - self.fonts.width(fp::t().fine, title) / 2.0,
                     top + height - space::S8 - fp::t().fine.line,
-                    fp::g().ink_2,
+                    boxes.ink_2,
                 );
                 canvas.set_clip(visible);
             }
             if !self.query.trim().is_empty() {
                 let rect = self.ask(self.results(&state.apps).len());
                 let y = rect.y0 as f32 / fp::SCALE;
-                fp::plate(canvas, rect, fp::g().level);
+                // one bar like the tiles above it, a light grey: the agent's mark, the words, what was typed
+                let asked = state.pressed == Some(ASK);
+                fp::tile(canvas, rect, if asked { boxes.level_soft } else if look.settings.ground.is_some() || look.settings.boxes.is_some() { boxes.key_pressed } else { boxes.level });
+                let left = layout::MARGIN + layout::PAD_LG;
+                let mid = y + size::CONTROL_LG / 2.0;
                 for (i, h) in [6., 12., 16., 9., 4.].iter().enumerate() {
                     canvas.round_rect(
-                        fp::bounds(28. + 4. * i as f32, y + 32. - h / 2., 2., *h),
-                        2.,
-                        fp::g().accent,
+                        fp::bounds(left + (layout::SEAM_TIGHT + space::S2) * i as f32, mid - h / 2., space::S2, *h),
+                        fp::SCALE,
+                        boxes.accent,
                     )
                 }
-                self.fonts.label(
-                    canvas,
-                    fp::t().label,
-                    "Ask the agent",
-                    58.,
-                    y + 22.,
-                    fp::g().ink_2,
-                );
+                let words = "Ask the agent";
+                let text_x = left + 5.0 * space::S2 + 4.0 * layout::SEAM_TIGHT + space::S12;
+                let text_top = mid - fp::t().label.line / 2.0;
+                self.fonts.label(canvas, fp::t().label, words, text_x, text_top, boxes.ink_2);
                 canvas.set_clip(visible.intersect(rect.inset(fp::px(layout::PAD_LG))));
                 self.fonts.label(
                     canvas,
                     fp::t().label,
                     &self.query,
-                    64. + self.fonts.width(fp::t().label, "Ask the agent"),
-                    y + 22.,
-                    fp::g().ink_1,
+                    text_x + self.fonts.width(fp::t().label, &format!("{words} ")),
+                    text_top,
+                    boxes.ink_1,
                 );
                 canvas.set_clip(visible);
             }
@@ -395,23 +421,22 @@ impl Home {
                     continue;
                 }
                 let pressed = state.pressed == Some(i);
-                let ink = if pressed {
-                    fp::g().ink_1
-                } else {
-                    fp::g().ink_2
+                // the first tile may lead: the black of a strong key, with light print
+                let lead = i == 0 && look.is("tones", "lead") && !self.index;
+                let (fill, ink) = match (lead, pressed) {
+                    (true, false) => (boxes.strong, boxes.on_strong),
+                    (true, true) => (boxes.strong_pressed, boxes.on_strong),
+                    (false, false) => (boxes.key, boxes.ink_2),
+                    (false, true) => (boxes.key_pressed, boxes.ink_1),
                 };
-                fp::plate(
+                fp::tile(
                     canvas,
                     if pressed {
                         r.inset(fp::px(fp::tokens::press::TRAVEL))
                     } else {
                         r
                     },
-                    if pressed {
-                        fp::b().key_pressed
-                    } else {
-                        fp::b().key
-                    },
+                    fill,
                 );
                 let x = r.x0 as f32 / fp::SCALE;
                 let y = r.y0 as f32 / fp::SCALE;
@@ -425,22 +450,13 @@ impl Home {
                 } else {
                     fp::t().heading
                 };
-                let side = if bar {
-                    size::ICON_LG
-                } else if cell.width == 4 {
-                    space::S64
+                let side = picture_side(cell);
+                // optical alignment: on a tile the picture meets the left and the bottom edge of
+                // the padding box by what is lit in it; in a row the right edge and the middle
+                let (pic_x, pic_y, hold) = if bar {
+                    (x + w - layout::PAD_LG - side, y + ((h - side) / 2.0).round(), (fp::Hold::End, fp::Hold::Centre))
                 } else {
-                    space::S48
-                };
-                let pic_x = if bar {
-                    x + w - layout::PAD_LG - side
-                } else {
-                    x + layout::PAD_LG
-                };
-                let pic_y = if bar {
-                    y + (h - side) / 2.0
-                } else {
-                    y + h - layout::PAD_LG - side
+                    (x + layout::PAD_LG, y + h - layout::PAD_LG - side, (fp::Hold::Start, fp::Hold::End))
                 };
                 let label_top = if bar {
                     y + (h - style.line) / 2.0
@@ -469,33 +485,37 @@ impl Home {
                         (x + w - layout::PAD_LG - lamp) * fp::SCALE,
                         (y + layout::PAD_LG + layout::SEAM + lamp) * fp::SCALE,
                         lamp * fp::SCALE,
-                        fp::g().accent,
+                        boxes.accent,
                     );
                 }
                 let name = picture(&app.name);
                 let frame = fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running);
                 if !(bar && self.editing && !self.index) {
-                    fp::application_picture(canvas, name, frame, pic_x, pic_y, side, ink);
+                    canvas.set_clip(visible.intersect(r));
+                    fp::picture(canvas, name, frame, pic_x, pic_y, side, hold, ink, self.live.get(&app.name));
+                    canvas.set_clip(visible);
                 }
                 if self.editing && self.lifted.is_none() && !self.index {
+                    // one quiet key on each tile: a small picture of Home's grid, the squares
+                    // this tile takes in the first ink
                     let key = self.size_key(i).unwrap();
-                    fp::plate(canvas, key, fp::g().chassis);
+                    fp::inner(canvas, key, ground.chassis);
                     let cell = self.cells[i];
                     for row in 0..2 {
                         for col in 0..4 {
                             let active = row < cell.height && col < cell.width;
                             let ink = if active {
-                                fp::g().ink_1
+                                ground.ink_1
                             } else {
                                 violet::canvas::mix(
-                                    fp::g().chassis,
-                                    fp::g().line_strong,
-                                    (fp::g().line_strong >> 24) as f32 / 255.,
+                                    ground.chassis,
+                                    ground.line_strong,
+                                    (ground.line_strong >> 24) as f32 / 255.,
                                 )
                             };
-                            let x = key.x0 as f32 / fp::SCALE + 4. + col as f32 * 6.;
-                            let y = key.y0 as f32 / fp::SCALE + 7. + row as f32 * 6.;
-                            canvas.round_rect(fp::bounds(x, y, 4., 4.), fp::SCALE, ink);
+                            let x = key.x0 as f32 / fp::SCALE + space::S4 + col as f32 * (space::S4 + space::S2);
+                            let y = key.y0 as f32 / fp::SCALE + (space::S24 - 2.0 * space::S4 - space::S2) / 2.0 + row as f32 * (space::S4 + space::S2);
+                            canvas.round_rect(fp::bounds(x, y, space::S4, space::S4), fp::SCALE, ink);
                         }
                     }
                 }
@@ -532,34 +552,48 @@ impl Home {
                 fp::g().ink_1,
             );
         }
-        if self.searching {
-            fp::plate(canvas, field(), fp::b().key);
+        // the field with the agent's key: in search, or above the tiles when it is always there
+        let bar_at = if self.searching {
+            Some(0)
+        } else if bar_always() && !self.bar_hidden {
+            Some(-fp::px(self.scroll))
+        } else {
+            None
+        };
+        if let Some(dy) = bar_at {
+            let field = field().offset(0, dy);
+            let top = field.y0 as f32 / fp::SCALE;
+            canvas.set_clip(previous.intersect(clip).intersect(Rect::new(0, fp::px(device::HANDSET.safe_top), violet::W as i32, violet::H as i32)));
+            fp::plate(canvas, field, boxes.key);
             let placeholder = self.query.is_empty();
+            let dim = if self.editing { 0.35 } else { 1.0 };
             self.fonts.label(
                 canvas,
                 fp::t().label,
-                if placeholder {
-                    "Search or ask"
-                } else {
-                    &self.query
-                },
-                layout::INSET,
-                FIELD_Y + (size::CONTROL_MD - fp::t().label.line) / 2.0,
-                if placeholder {
-                    fp::g().ink_3
-                } else {
-                    fp::g().ink_1
-                },
+                if placeholder { "Search or ask" } else { &self.query },
+                layout::MARGIN + space::S16,
+                top + (size::CONTROL_MD - fp::t().label.line) / 2.0,
+                violet::mix(boxes.key, if placeholder { boxes.ink_4 } else { boxes.ink_1 }, dim),
             );
-            fp::plate(canvas, mic(), fp::g().accent);
+            if !placeholder {
+                // a quiet key that clears the field
+                fp::icon(canvas, "close", field.x1 as f32 / fp::SCALE - space::S12 - size::ICON_XS, top + (size::CONTROL_MD - size::ICON_XS) / 2.0, size::ICON_XS, boxes.ink_1);
+            }
+            if self.searching {
+                let caret = layout::MARGIN + space::S16 + if placeholder { 0.0 } else { self.fonts.width(fp::t().label, &self.query) };
+                canvas.fill(fp::bounds(caret, top + (size::CONTROL_MD - fp::t().label.line) / 2.0 - 1.0, 1.5, fp::t().label.line + 2.0), boxes.accent);
+            }
+            let mic = mic().offset(0, dy);
+            fp::plate(canvas, mic, if state.pressed == Some(crate::ui::MIC) { boxes.accent_pressed } else { boxes.accent });
             fp::icon(
                 canvas,
                 "mic",
                 WIDTH - layout::MARGIN - (size::CONTROL_MD + size::ICON_SM) / 2.0,
-                FIELD_Y + (size::CONTROL_MD - size::ICON_SM) / 2.0,
+                top + (size::CONTROL_MD - size::ICON_SM) / 2.0,
                 size::ICON_SM,
-                fp::g().on_accent,
+                boxes.on_accent,
             );
+            canvas.set_clip(previous.intersect(clip));
         }
         if self.editing {
             let remove = self
@@ -568,22 +602,16 @@ impl Home {
                 .is_some_and(|(id, _, _)| !crate::edit::protected(id));
             let caption = if remove { "Remove" } else { "Done" };
             let key = Self::done();
-            fp::plate(
-                canvas,
-                key,
-                if remove {
-                    fp::g().fault
-                } else {
-                    fp::g().strong
-                },
-            );
+            // red and "Remove" for as long as a tile is carried; larger with the finger over it
+            let grown = if remove && self.over_remove { key.inset(-fp::px(size::CONTROL_MD * 0.06)) } else { key };
+            fp::plate(canvas, grown, if remove { ground.fault } else { ground.strong });
             self.fonts.label(
                 canvas,
                 fp::t().label,
                 caption,
                 (WIDTH - self.fonts.width(fp::t().label, caption)) / 2.,
                 key.y0 as f32 / fp::SCALE + (size::CONTROL_MD - fp::t().label.line) / 2.,
-                fp::g().on_strong,
+                if remove { ground.on_fault } else { ground.on_strong },
             );
         }
         if let Some(sheet) = &state.sheet {
@@ -619,16 +647,13 @@ impl Home {
             return None;
         }
         let r = cell.rect(self.scroll);
-        let side = fp::px(if cell.width == 4 {
-            space::S64
-        } else {
-            space::S48
-        });
-        let left = r.x0 + fp::px(layout::PAD_LG);
-        let bottom = r.y1 - fp::px(layout::PAD_LG);
-        let area = Rect::new(left, bottom - side, left + side, bottom).intersect(Rect::new(
+        let side = fp::px(picture_side(cell)) + 2;
+        // (the optical move may put the picture up to a dot's air outside its box)
+        let left = r.x0 + fp::px(layout::PAD_LG) - fp::px(space::S4);
+        let bottom = r.y1 - fp::px(layout::PAD_LG) + fp::px(space::S4);
+        let area = Rect::new(left, bottom - side - fp::px(space::S8), left + side + fp::px(space::S8), bottom).intersect(Rect::new(
             0,
-            fp::px(GRID_Y),
+            fp::px(FIELD_Y),
             violet::W as i32,
             violet::H as i32,
         ));
@@ -637,6 +662,18 @@ impl Home {
 
     pub fn tile_rect(&self, i: usize) -> Option<Rect> {
         self.cells.get(i).map(|cell| cell.rect(self.scroll))
+    }
+}
+
+/// The picture on a tile: 32 in a row, 48 on a tile, and on the full-width tile 48 or 64
+/// by the setting `fullIcon`.
+fn picture_side(cell: &Cell) -> f32 {
+    if cell.height == 1 {
+        size::ICON_LG
+    } else if cell.width == 4 && fp::look().is("fullIcon", "large") {
+        space::S64
+    } else {
+        space::S48
     }
 }
 

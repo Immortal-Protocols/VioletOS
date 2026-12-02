@@ -46,6 +46,31 @@ impl Drag {
 
 use violet::CITIES;
 
+/// Keys from the keyboard while Home searches: letters narrow what is found; the black key
+/// opens the first result, or asks the agent when nothing matches.
+fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>, c: &mut Canvas, fonts: &Fonts, screen: &mut Screen) {
+    let mut changed = false;
+    for key in keys {
+        if key == violet::keyboard::Key::Go {
+            if let Some(i) = home.first_result(&s.apps) {
+                if !edit::open_suggestion(&s.apps[i]) {
+                    let _ = violet::sys(&format!("open {}", s.apps[i].path()));
+                }
+            } else if !home.query.trim().is_empty() {
+                let _ = open_agent_draft(&home.query);
+            }
+        } else {
+            changed |= home.keyboard.press(key, &mut home.query, 256);
+        }
+    }
+    // what was typed changes the field and what is found; a held key only the keyboard and
+    // the letter that stands above the finger
+    let top = if changed { violet::faceplate::px(bento::FIELD_Y) } else { violet::keyboard::TOP - violet::faceplate::px(64.0) };
+    let area = Rect::new(0, top, violet::W as i32, violet::H as i32);
+    home.draw(c, fonts, s, area);
+    screen.show(c, area);
+}
+
 /// The city whose time Home shows: the shared setting time.city, chosen in Settings.
 fn city() -> &'static str {
     violet::sys("get time.city").parse::<usize>().ok().and_then(|n| CITIES.get(n).copied()).unwrap_or(CITIES[0])
@@ -181,7 +206,7 @@ fn main() {
     status(&mut s);
     let mut installed=s.apps.clone();
     let mut visit=0usize;
-    home.index=violet::sys("get home.layout")=="index";
+    home.index=violet::faceplate::look().is("home","index");
     s.apps=home.layout.visible(&installed,visit);
     art.prepare(&fonts, &s.apps);
     let (requests, pending) = mpsc::channel::<(bool, ui::State)>();
@@ -208,6 +233,7 @@ fn main() {
     let mut next_pull_draw = Instant::now();
     let mut pull_needs_draw = false;
     let mut deferred_event = None;
+    let mut on_keys = false;
     loop {
         let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some())) {
             next_pull_draw.saturating_duration_since(Instant::now())
@@ -220,6 +246,7 @@ fn main() {
         } else {
             Duration::from_secs(1)
         };
+        let timeout = home.keyboard.next_tick().filter(|_| home.searching).map_or(timeout, |at| timeout.min(at.saturating_duration_since(Instant::now())));
         // Paint the latest finger position. Keep the release, next press or
         // lifecycle event in order, even when several moves arrive during a draw.
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
@@ -244,7 +271,9 @@ fn main() {
                 home.searching = false;
                 home.query.clear();
                 visit=visit.wrapping_add(1);
-                home.index=violet::sys("get home.layout")=="index";
+                violet::faceplate::refresh();
+                home.index=violet::faceplate::look().is("home","index");
+                on_keys = false;
                 home.editing=violet::sys("get home.edit")=="on";
                 if home.editing{let _=violet::sys("set home.edit off");}
                 let dismiss="/tmp/.faceplate-suggestion.dismiss";
@@ -322,10 +351,10 @@ fn main() {
             }
             Ok(e) if e.kind == TOUCH_DOWN => {
                 if home.searching && e.y >= violet::keyboard::TOP {
-                    home.keyboard.pressed = home.keyboard.key_for_text(e.x, e.y, &home.query);
-                    let area = Rect::new(0, violet::keyboard::TOP, violet::W as i32, violet::H as i32);
-                    home.draw(&mut c, &fonts, &s, area);
-                    screen.show(&c, area);
+                    // a touch that begins on the keyboard is the keyboard's until it lifts
+                    on_keys = true;
+                    let keys = home.keyboard.touch(TOUCH_DOWN, e.x, e.y, &home.query.clone());
+                    typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
                     continue;
                 }
                 drag = Some(Drag { began:Instant::now(), grab_offset:None, exchanged:None, tile:home.hit(&s.apps,e.x,e.y).filter(|&i|i<s.apps.len()), start_x: e.x, start_y: e.y, start_scroll: home.scroll, search_pull: None,
@@ -337,6 +366,15 @@ fn main() {
                     home.draw(&mut c, &fonts, &s, r);
                     screen.show(&c, r);
                 }
+            }
+            Ok(e) if e.kind == TOUCH_MOVE && on_keys => {
+                let keys = home.keyboard.touch(TOUCH_MOVE, e.x, e.y, &home.query.clone());
+                typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
+            }
+            Ok(e) if e.kind == TOUCH_UP && on_keys => {
+                on_keys = false;
+                let keys = home.keyboard.touch(TOUCH_UP, e.x, e.y, &home.query.clone());
+                typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
             }
             Ok(e) if e.kind == TOUCH_MOVE => {
                 if let Some(d) = &mut drag {
@@ -357,7 +395,7 @@ fn main() {
                                 home.lifted=Some((id.clone(),e.x-offset.0,e.y-offset.1));
                                 home.over_remove=bento::Home::over_remove_key(e.x,e.y);
                                 if !home.over_remove {
-                                    if e.y<violet::faceplate::px(bento::GRID_Y+16.){home.scroll=(home.scroll-12.).max(0.)}
+                                    if e.y<violet::faceplate::px(bento::FIELD_Y+16.){home.scroll=(home.scroll-12.).max(0.)}
                                     if e.y>violet::H as i32-96{home.scroll=(home.scroll+12.).min(home.max_scroll())}
                                     let tile = home.tile_rect(i).unwrap();
                                     let cx = e.x-offset.0+tile.width()/2;
@@ -402,7 +440,7 @@ fn main() {
                         pull_needs_draw = true;
                     } else if !home.searching && dy.abs() >= dx.abs() && dy != 0. {
                         home.scroll = (d.start_scroll - dy).clamp(0.0, home.max_scroll());
-                        let r = Rect::new(0, violet::faceplate::px(bento::GRID_Y), violet::W as i32, violet::H as i32);
+                        let r = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
                         home.draw(&mut c, &fonts, &s, r);
                         screen.show(&c, r);
                     }
@@ -428,13 +466,6 @@ fn main() {
                 continue;
             }
             Ok(e) if e.kind == TOUCH_UP => {
-                if let Some(key) = home.keyboard.pressed.take() {
-                    if key == violet::keyboard::Key::Go {
-                        if let Some(i) = home.first_result(&s.apps) { if !edit::open_suggestion(&s.apps[i]){let _ = violet::sys(&format!("open {}", s.apps[i].path()));} }
-                    } else { home.keyboard.press(key, &mut home.query, 256); }
-                    draw(&mut c, &mut s, &home, &glance, &mut screen);
-                    continue;
-                }
                 if let Some(mut d) = drag.take() {
                     if let Some(p) = pull.as_mut().filter(|p| p.target.is_none()) {
                         if d.search_pull.is_some() {
@@ -565,10 +596,7 @@ fn main() {
             }
             Ok(e) if home.searching && violet::keyboard::from_event(&e).is_some() => {
                 let key = violet::keyboard::from_event(&e).unwrap();
-                if key == violet::keyboard::Key::Go {
-                    if let Some(i) = home.first_result(&s.apps) { if !edit::open_suggestion(&s.apps[i]){let _ = violet::sys(&format!("open {}", s.apps[i].path()));} }
-                } else { home.keyboard.press(key, &mut home.query, 256); }
-                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                typed(&mut home, &s, vec![key], &mut c, &fonts, &mut screen);
             }
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
@@ -617,9 +645,16 @@ fn main() {
         }
         if home.editing && home.lifted.is_none() && tremble.elapsed() >= DISPLAY_PERIOD{
             tremble=Instant::now();home.motion_ms=boot_at.elapsed().as_secs_f64()*1000.;
-            let tiles=Rect::new(0,violet::faceplate::px(bento::GRID_Y),violet::W as i32,violet::H as i32);home.draw(&mut c,&fonts,&s,tiles);screen.show(&c,tiles);
+            let tiles=Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32);home.draw(&mut c,&fonts,&s,tiles);screen.show(&c,tiles);
         }
-        if drag.is_some() || home.keyboard.pressed.is_some() { continue; }
+        if home.searching && pull.is_none() {
+            // the keyboard's own time: delete repeats while held, the letter above the finger goes
+            let (keys, redraw) = home.keyboard.tick();
+            if redraw || !keys.is_empty() {
+                typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
+            }
+        }
+        if drag.is_some() || on_keys { continue; }
         if !polling {
             let full = last_status.elapsed() >= Duration::from_secs(2);
             if full || last_agent.elapsed() >= Duration::from_millis(if s.agent.active() { 120 } else { 500 }) {
