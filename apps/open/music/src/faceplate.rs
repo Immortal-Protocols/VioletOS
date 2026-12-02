@@ -4,7 +4,7 @@ use crate::{
 };
 use std::{collections::BTreeMap, f32::consts::PI};
 use violet::{
-    faceplate::{self as fp, palette as c, tokens::text, Typography},
+    faceplate::{self as fp, Typography},
     Canvas,
 };
 pub fn tapes(tracks: &[Track]) -> Vec<(&str, Vec<&Track>)> {
@@ -182,12 +182,12 @@ impl Music {
         }
     }
     pub fn draw(&mut self, cv: &mut Canvas, s: &UiState) {
-        cv.fill(cv.bounds(), c::CHASSIS);
+        cv.fill(cv.bounds(), fp::g().chassis);
         match s.view {
             View::Stations => {
                 self.fonts
-                    .label(cv, text::READOUT_MD, "Music", 24., 52., c::INK_1);
-                key(cv, 316., 44., 32., 32., "more", c::KEY);
+                    .label(cv, fp::t().readout_md, "Music", 24., 52., fp::g().ink_1);
+                key(cv, 316., 44., 32., 32., "more", fp::b().key);
                 let tapes = tapes(s.tracks);
                 let bottom = if s.current_track.is_some() {
                     638.
@@ -197,14 +197,14 @@ impl Music {
                 cv.set_clip(fp::bounds(12., 116., 336., bottom - 116.));
                 if tapes.is_empty() {
                     self.fonts
-                        .label(cv, text::HEADING, "No mixtapes yet", 28., 140., c::INK_1);
+                        .label(cv, fp::t().heading, "No mixtapes yet", 28., 140., fp::g().ink_1);
                     self.fonts.label(
                         cv,
-                        text::LABEL,
+                        fp::t().label,
                         "Generate a track or sync your library.",
                         28.,
                         174.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     )
                 }
                 for (i, (name, list)) in tapes.iter().enumerate() {
@@ -212,9 +212,9 @@ impl Music {
                     if y + 144. < 116. || y > bottom {
                         continue;
                     }
-                    fp::plate(cv, fp::bounds(12., y, 336., 144.), c::KEY);
+                    fp::plate(cv, fp::bounds(12., y, 336., 144.), fp::b().key);
                     self.fonts
-                        .label(cv, text::TITLE, name, 28., y + 16., c::INK_2);
+                        .label(cv, fp::t().title, name, 28., y + 16., fp::g().ink_2);
                     let live = s
                         .current_track
                         .filter(|t| t.station == *name && s.is_playing);
@@ -226,10 +226,10 @@ impl Music {
                         y + 64.,
                         64.,
                         13,
-                        c::INK_2,
+                        fp::g().ink_2,
                     );
                     if live.is_some() {
-                        cv.circle(648., 2. * (y + 24.), 8., c::ACCENT)
+                        cv.circle(648., 2. * (y + 24.), 8., fp::g().accent)
                     }
                     let summary = format!(
                         "{} tracks · {}",
@@ -238,25 +238,25 @@ impl Music {
                     );
                     self.fonts.label(
                         cv,
-                        text::FINE,
+                        fp::t().fine,
                         &summary,
-                        332. - self.fonts.width(text::FINE, &summary),
+                        332. - self.fonts.width(fp::t().fine, &summary),
                         y + 115.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     )
                 }
                 cv.reset_clip();
-                fp::plate(cv, fp::bounds(12., 707., 336., 81.), c::ACCENT);
-                fp::icon(cv, "plus", 109., 731.5, 32., c::ON_ACCENT);
+                fp::plate(cv, fp::bounds(12., 707., 336., 81.), fp::g().accent);
+                fp::icon(cv, "plus", 109., 731.5, 32., fp::g().on_accent);
                 self.fonts
-                    .label(cv, text::TITLE, "Generate", 149., 733.5, c::ON_ACCENT);
+                    .label(cv, fp::t().title, "Generate", 149., 733.5, fp::g().on_accent);
                 self.mini(cv, s, 646.);
             }
             View::Playlist(kind) => {
-                key(cv, 12., 44., 32., 32., "chevron-left", c::KEY);
-                key(cv, 316., 44., 32., 32., "more", c::KEY);
+                key(cv, 12., 44., 32., 32., "chevron-left", fp::b().key);
+                key(cv, 316., 44., 32., 32., "more", fp::b().key);
                 self.fonts
-                    .label(cv, text::READOUT_MD, kind.title(), 24., 100., c::INK_1);
+                    .label(cv, fp::t().readout_md, kind.title(), 24., 100., fp::g().ink_1);
                 let bottom = if s.current_track.is_some() {
                     652.
                 } else {
@@ -269,8 +269,8 @@ impl Music {
                         continue;
                     }
                     let t = &s.tracks[i];
-                    fp::plate(cv, fp::bounds(12., y, 336., 64.), c::KEY);
-                    self.grille(cv, t, s, 24., y + 12., 40., 9, c::INK_2);
+                    fp::plate(cv, fp::bounds(12., y, 336., 64.), fp::b().key);
+                    self.grille(cv, t, s, 24., y + 12., 40., 9, fp::g().ink_2);
                     let len = time(t.duration_ms);
                     cv.set_clip(fp::bounds(76., y, 196., 64.).intersect(fp::bounds(
                         12.,
@@ -279,36 +279,36 @@ impl Music {
                         bottom - 164.,
                     )));
                     self.fonts
-                        .label(cv, text::LABEL, &t.title, 76., y + 23., c::INK_1);
+                        .label(cv, fp::t().label, &t.title, 76., y + 23., fp::g().ink_1);
                     cv.set_clip(fp::bounds(12., 164., 336., bottom - 164.));
                     self.fonts.label(
                         cv,
-                        text::DATA,
+                        fp::t().data,
                         &len,
-                        332. - self.fonts.width(text::DATA, &len),
+                        332. - self.fonts.width(fp::t().data, &len),
                         y + 24.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     )
                 }
                 cv.reset_clip();
                 self.mini(cv, s, 656.);
-                fp::plate(cv, fp::bounds(12., 724., 336., 64.), c::ACCENT);
-                fp::icon(cv, "plus", 97., 740., 32., c::ON_ACCENT);
+                fp::plate(cv, fp::bounds(12., 724., 336., 64.), fp::g().accent);
+                fp::icon(cv, "plus", 97., 740., 32., fp::g().on_accent);
                 self.fonts.label(
                     cv,
-                    text::LABEL,
+                    fp::t().label,
                     "Generate a track",
                     137.,
                     748.,
-                    c::ON_ACCENT,
+                    fp::g().on_accent,
                 );
             }
             View::NowPlaying => {
-                key(cv, 12., 44., 32., 32., "chevron-down", c::KEY);
-                key(cv, 316., 44., 32., 32., "more", c::KEY);
+                key(cv, 12., 44., 32., 32., "chevron-down", fp::b().key);
+                key(cv, 316., 44., 32., 32., "more", fp::b().key);
                 if let Some(t) = s.current_track {
-                    self.grille(cv, t, s, 45.6, 177., 268.8, 21, c::INK_1);
-                    fp::plate(cv, fp::bounds(12., 535., 336., 64.), c::KEY);
+                    self.grille(cv, t, s, 45.6, 177., 268.8, 21, fp::g().ink_1);
+                    fp::plate(cv, fp::bounds(12., 535., 336., 64.), fp::b().key);
                     let number = s
                         .tracks
                         .iter()
@@ -316,27 +316,27 @@ impl Music {
                         .position(|r| r.id == t.id)
                         .unwrap_or(0)
                         + 1;
-                    fp::numerals(cv, &format!("{number:02}"), 28., 551., 32., c::INK_2);
+                    fp::numerals(cv, &format!("{number:02}"), 28., 551., 32., fp::g().ink_2);
                     cv.set_clip(fp::bounds(94., 535., 191., 64.));
                     self.fonts
-                        .label(cv, text::HEADING, &t.title, 94., 546., c::INK_1);
+                        .label(cv, fp::t().heading, &t.title, 94., 546., fp::g().ink_1);
                     self.fonts
-                        .label(cv, text::FINE, &t.station, 94., 572., c::INK_2);
+                        .label(cv, fp::t().fine, &t.station, 94., 572., fp::g().ink_2);
                     cv.reset_clip();
                     for (v, y, st) in [
-                        (s.pos_ms, 550., text::DATA),
-                        (t.duration_ms, 570., text::FINE),
+                        (s.pos_ms, 550., fp::t().data),
+                        (t.duration_ms, 570., fp::t().fine),
                     ] {
                         let label = time(v);
-                        let width = self.fonts.width(fp::tokens::TextStyle { ..st }, &label);
-                        self.fonts.label(cv, st, &label, 332. - width, y, c::INK_2)
+                        let width = self.fonts.width(st, &label);
+                        self.fonts.label(cv, st, &label, 332. - width, y, fp::g().ink_2)
                     }
                     self.scale(cv, s, t);
                 } else {
                     self.fonts
-                        .label(cv, text::HEADING, "Choose a track", 24., 260., c::INK_2)
+                        .label(cv, fp::t().heading, "Choose a track", 24., 260., fp::g().ink_2)
                 }
-                key(cv, 12., 655., 81., 81., "previous", c::KEY);
+                key(cv, 12., 655., 81., 81., "previous", fp::b().key);
                 key(
                     cv,
                     97.,
@@ -344,25 +344,25 @@ impl Music {
                     166.,
                     81.,
                     if s.is_playing { "pause" } else { "play" },
-                    c::STRONG,
+                    fp::g().strong,
                 );
-                key(cv, 267., 655., 81., 81., "next", c::KEY);
-                fp::plate(cv, fp::bounds(12., 740., 336., 48.), c::KEY);
+                key(cv, 267., 655., 81., 81., "next", fp::b().key);
+                fp::plate(cv, fp::bounds(12., 740., 336., 48.), fp::b().key);
                 let percent = (s.volume.min(15) * 100 + 7) / 15;
                 let fraction = percent as f32 / 100.;
                 cv.set_clip(fp::bounds(12., 740., 336. * fraction, 48.));
-                fp::plate(cv, fp::bounds(12., 740., 336., 48.), c::LEVEL);
+                fp::plate(cv, fp::bounds(12., 740., 336., 48.), fp::g().level);
                 cv.reset_clip();
                 self.fonts
-                    .label(cv, text::TITLE, &format!("{percent}%"), 24., 750., c::INK_1);
-                fp::icon(cv, "volume", 309., 754., 20., c::INK_1)
+                    .label(cv, fp::t().title, &format!("{percent}%"), 24., 750., fp::g().ink_1);
+                fp::icon(cv, "volume", 309., 754., 20., fp::g().ink_1)
             }
             View::Generate => {}
         }
         fp::home_indicator(cv)
     }
     fn scale(&self, cv: &mut Canvas, s: &UiState, t: &Track) {
-        fp::plate(cv, fp::bounds(12., 603., 336., 48.), c::RECESS);
+        fp::plate(cv, fp::bounds(12., 603., 336., 48.), fp::g().recess);
         let at = s.pos_ms as f32 / 1000.;
         for sec in
             ((at - 21.).max(0.) as u32)..=((at + 21.) as u32).min((t.duration_ms / 1000) as u32)
@@ -377,37 +377,37 @@ impl Music {
             };
             cv.fill(
                 fp::bounds(x, 611., 1., h),
-                if sec as f32 <= at { c::INK_1 } else { c::LEVEL },
+                if sec as f32 <= at { fp::g().ink_1 } else { fp::g().level },
             );
             if sec % 15 == 0 {
                 let q = time(sec as u64 * 1000);
                 self.fonts.label(
                     cv,
-                    text::FINE,
+                    fp::t().fine,
                     &q,
-                    x - self.fonts.width(text::FINE, &q) / 2.,
+                    x - self.fonts.width(fp::t().fine, &q) / 2.,
                     630.,
-                    c::INK_2,
+                    fp::g().ink_2,
                 )
             }
         }
-        cv.fill(fp::bounds(179., 603., 2., 48.), c::ACCENT)
+        cv.fill(fp::bounds(179., 603., 2., 48.), fp::g().accent)
     }
     pub fn playback_frame(&mut self, cv: &mut Canvas, s: &UiState, screen: &mut violet::Screen) {
         if let Some(t) = s.current_track {
             let grille = fp::bounds(45., 176., 270., 270.);
-            cv.fill(grille, c::CHASSIS);
-            self.grille(cv, t, s, 45.6, 177., 268.8, 21, c::INK_1);
+            cv.fill(grille, fp::g().chassis);
+            self.grille(cv, t, s, 45.6, 177., 268.8, 21, fp::g().ink_1);
             let clock = fp::bounds(285., 546., 48., 22.);
-            cv.fill(clock, c::KEY);
+            cv.fill(clock, fp::b().key);
             let elapsed = time(s.pos_ms);
             self.fonts.label(
                 cv,
-                text::DATA,
+                fp::t().data,
                 &elapsed,
-                332. - self.fonts.width(text::DATA, &elapsed),
+                332. - self.fonts.width(fp::t().data, &elapsed),
                 550.,
-                c::INK_2,
+                fp::g().ink_2,
             );
             self.scale(cv, s, t);
             screen.show(cv, grille);
@@ -416,12 +416,12 @@ impl Music {
     }
     fn mini(&self, cv: &mut Canvas, s: &UiState, y: f32) {
         if let Some(t) = s.current_track {
-            fp::plate(cv, fp::bounds(12., y, 336., 64.), c::KEY);
-            fp::icon(cv, "wave", 28., y + 20., 24., c::INK_2);
+            fp::plate(cv, fp::bounds(12., y, 336., 64.), fp::b().key);
+            fp::icon(cv, "wave", 28., y + 20., 24., fp::g().ink_2);
             self.fonts
-                .label(cv, text::LABEL, &t.title, 68., y + 12., c::INK_1);
+                .label(cv, fp::t().label, &t.title, 68., y + 12., fp::g().ink_1);
             self.fonts
-                .label(cv, text::FINE, &t.station, 68., y + 32., c::INK_2);
+                .label(cv, fp::t().fine, &t.station, 68., y + 32., fp::g().ink_2);
             key(
                 cv,
                 292.,
@@ -429,7 +429,7 @@ impl Music {
                 48.,
                 48.,
                 if s.is_playing { "pause" } else { "play" },
-                c::STRONG,
+                fp::g().strong,
             )
         }
     }
@@ -443,10 +443,10 @@ fn key(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, icon: &str, fill: u32) {
         x + (w - size) / 2.,
         y + (h - size) / 2.,
         size,
-        if fill == c::STRONG {
-            c::ON_STRONG
+        if fill == fp::g().strong {
+            fp::g().on_strong
         } else {
-            c::INK_1
+            fp::g().ink_1
         },
     )
 }

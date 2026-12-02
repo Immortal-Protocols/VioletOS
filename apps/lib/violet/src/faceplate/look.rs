@@ -1,0 +1,554 @@
+//! How the whole system is dressed: the settings of Settings › Appearance and what follows
+//! from them (colours, type, corners, sizes). One table for every application.
+//!
+//! The settings are the ones of the Faceplate reference (os/shell.js: `defaults`, `LOOKS`,
+//! `colours()`), kept in the runtime's shared settings as `fp.<key>` so that they survive a
+//! restart and every application reads the same values. `fp.rev` counts changes: an
+//! application that comes to the front reads that one number and loads the rest only when
+//! it has moved.
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+use super::looks::{self, Style, Type, LOOKS, LOOK_BASE, PRESETS};
+use super::themes::{Roles, Theme, RAMP, THEMES};
+use super::tokens::{self, radius, size};
+use crate::Color;
+
+/// Every choice of the reference's review panel that the handset can make, with its options.
+/// The first option is the default. (HANDOFF section 0, "Appearance on the handset".)
+pub const OPTIONS: &[(&str, &[&str])] = &[
+    ("corner", &["system", "round"]),
+    ("typeScale", &["small", "large"]),
+    ("keys", &["centre", "split"]),
+    ("density", &["regular", "compact"]),
+    ("fullIcon", &["small", "large"]),
+    ("depth", &["deep", "lifted"]),
+    ("tones", &["one", "lead"]),
+    ("appearance", &["light", "dark"]),
+    ("iconTheme", &["dots", "pixel"]),
+    ("pixelGrid", &["fine", "coarse"]),
+    ("notesIcon", &["nib", "page", "pencil", "caret", "quill"]),
+    ("dots", &["round", "bold", "fine", "square", "diamond"]),
+    ("join", &["dots", "chosen", "slots", "slats", "strokes", "lines"]),
+    ("icons", &["dots", "line"]),
+    ("motion", &["always", "once"]),
+    ("searchBar", &["pull", "always"]),
+    ("searchMove", &["recede", "drop", "cut"]),
+    ("home", &["bento", "index"]),
+    ("status", &["on", "off"]),
+    ("agentLook", &["bars", "wave", "gauge", "lamp"]),
+    ("agentForm", &["voices", "line", "orb", "ring", "grain"]),
+    ("agentShade", &["grey", "warm"]),
+    ("switchStyle", &["ink", "tight", "slim", "soft"]),
+    ("recKeys", &["words", "icons"]),
+];
+
+/// The one typeface on the handset. The reference offers others; none of them is installed,
+/// so the row is left out of Settings (HANDOFF 10: keep the family a single constant).
+pub const TYPEFACE: &str = "Space Grotesk";
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Preset {
+    pub name: String,
+    pub theme: Option<usize>,
+    pub ground: Option<usize>,
+    pub boxes: Option<usize>,
+    pub fixed: bool,
+}
+
+/// The settings as they are stored: names and values are the reference's.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Settings {
+    pub look: String,
+    pub theme: usize,
+    pub ground: Option<usize>,
+    pub boxes: Option<usize>,
+    pub own: Vec<Preset>,
+    values: Vec<(&'static str, usize)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let mut settings = Self {
+            look: LOOKS[0].0.into(),
+            theme: 0,
+            ground: None,
+            boxes: None,
+            own: Vec::new(),
+            values: OPTIONS.iter().map(|(key, _)| (*key, 0)).collect(),
+        };
+        for (key, value) in LOOK_BASE {
+            settings.put(key, value);
+        }
+        settings
+    }
+}
+
+fn step(value: &str) -> Option<usize> {
+    RAMP.iter().position(|s| *s == value)
+}
+
+fn step_name(step: Option<usize>) -> &'static str {
+    step.map_or("theme", |i| RAMP[i])
+}
+
+impl Settings {
+    /// The chosen option of a setting that is one of several.
+    pub fn get(&self, key: &str) -> &'static str {
+        let at = OPTIONS.iter().position(|(k, _)| *k == key).expect("a setting of Appearance");
+        OPTIONS[at].1[self.values[at].1]
+    }
+
+    pub fn is(&self, key: &str, value: &str) -> bool {
+        self.get(key) == value
+    }
+
+    /// Any setting as text, as it is stored.
+    pub fn text(&self, key: &str) -> String {
+        match key {
+            "look" => self.look.clone(),
+            "theme" => THEMES[self.theme].name.into(),
+            "ground" => step_name(self.ground).into(),
+            "box" => step_name(self.boxes).into(),
+            _ => self.get(key).into(),
+        }
+    }
+
+    /// Take a stored value. One that names nothing the system has falls back to what was there.
+    fn put(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            "look" => self.look = value.replace('_', " "),
+            "theme" => match THEMES.iter().position(|t| t.name == value) {
+                Some(i) => self.theme = i,
+                None => return false,
+            },
+            "ground" => self.ground = step(value),
+            "box" => self.boxes = step(value),
+            // The reference keeps the face with the look; the handset has one.
+            "typeface" => return false,
+            _ => {
+                let Some(at) = OPTIONS.iter().position(|(k, _)| *k == key) else { return false };
+                let Some(choice) = OPTIONS[at].1.iter().position(|o| *o == value) else { return false };
+                self.values[at].1 = choice;
+            }
+        }
+        true
+    }
+
+    pub fn dark_appearance(&self) -> bool {
+        self.is("appearance", "dark")
+    }
+
+    /// The looks the handset can wear: those of the reference whose typeface is installed.
+    pub fn looks() -> impl Iterator<Item = &'static str> {
+        LOOKS.iter().filter(|(_, parts)| parts.iter().all(|(k, v)| *k != "typeface" || *v == TYPEFACE)).map(|(name, _)| *name)
+    }
+
+    /// The settings a look consists of, by name: the base with the look's own on top.
+    fn look_parts(name: &str) -> Option<Vec<(&'static str, &'static str)>> {
+        let (_, own) = LOOKS.iter().find(|(n, _)| *n == name)?;
+        Some(LOOK_BASE.iter().map(|(k, v)| (*k, own.iter().find(|(o, _)| o == k).map_or(*v, |(_, v)| *v))).collect())
+    }
+
+    /// The system's presets and then the owner's own.
+    pub fn presets(&self) -> Vec<Preset> {
+        let fixed = PRESETS.iter().map(|(name, ground, boxes)| Preset {
+            name: (*name).into(),
+            theme: None,
+            ground: step(ground),
+            boxes: step(boxes),
+            fixed: true,
+        });
+        fixed.chain(self.own.iter().cloned()).collect()
+    }
+
+    /// Is the system dressed in this preset now (`isPreset` in os/shell.js).
+    pub fn wears(&self, preset: &Preset) -> bool {
+        preset.ground == self.ground && preset.boxes == self.boxes && preset.theme.is_none_or(|t| t == self.theme)
+    }
+}
+
+/// Corner radii in logical pixels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Corners {
+    pub key: f32,
+    pub tile: f32,
+    pub plate: f32,
+    pub inner: f32,
+}
+
+/// Everything a screen needs to draw itself, worked out once per change of a setting.
+pub struct Look {
+    pub settings: Settings,
+    /// The roles of what stands on the ground: the casing, print on it, wells cut into it.
+    pub ground: Roles,
+    /// The roles of every box set into the ground and of what stands in a box.
+    pub boxes: Roles,
+    /// The agent's window, the island and a notice: the other appearance.
+    pub opposite: Roles,
+    /// Is the screen dark, as it is dressed now.
+    pub dark: bool,
+    pub theme: &'static Theme,
+    pub text: Type,
+    pub corner: Corners,
+    /// Inside applications (never on Home): a large key, a large control, a row.
+    pub key: f32,
+    pub control_lg: f32,
+    pub row: f32,
+    /// The share of its size at which a large key's icon is drawn.
+    pub key_icon_scale: f32,
+}
+
+fn with_alpha(color: Color, share: f32) -> Color {
+    (color & 0x00ff_ffff) | (((share * 255.0).round() as u32) << 24)
+}
+
+/// `inkOn` in os/shell.js: the three inks that read on a step of the ramp.
+fn ink_on(step: usize) -> [usize; 3] {
+    let at = |name: &str| RAMP.iter().position(|s| *s == name).unwrap();
+    match step {
+        0..=3 => [at("900"), at("600"), at("500")],
+        4 => [at("950"), at("700"), at("700")],
+        5 => [at("950"), at("800"), at("800")],
+        6 => [at("950"), at("900"), at("900")],
+        7 => [at("0"), at("200"), at("200")],
+        _ => [at("0"), at("300"), at("400")],
+    }
+}
+
+/// A step from 600 on is dark.
+pub fn is_dark(step: usize) -> bool {
+    step >= 7
+}
+
+/// `colours()` in os/shell.js, as written: given a ground and a box (each a step of the
+/// theme's grey ramp, or as the theme has it) the roles of the ground, the roles of the
+/// boxes, and whether the screen is dark.
+pub fn colours(theme: &Theme, dark_appearance: bool, lifted: bool, ground: Option<usize>, boxes: Option<usize>) -> (Roles, Roles, bool) {
+    let tone = |i: usize| theme.stone[i];
+    let step_from = |i: usize, d: i32| (i as i32 + d).clamp(0, RAMP.len() as i32 - 1) as usize;
+    let g_dark = ground.map_or(dark_appearance, is_dark);
+    let mut screen = if g_dark { theme.dark } else { theme.light };
+    // A dark that is stone, not night (os/looks.css): the casing takes the tone of a well.
+    if lifted && dark_appearance {
+        screen.chassis = screen.key_well;
+    }
+    if ground.is_none() && boxes.is_none() {
+        return (screen, screen, g_dark);
+    }
+    let ink = |roles: &mut Roles, step: usize| {
+        let [a, b, c] = ink_on(step);
+        roles.ink_1 = tone(a);
+        roles.ink_2 = tone(b);
+        roles.ink_3 = tone(c);
+        roles.line = with_alpha(tone(a), 0.13);
+        roles.line_strong = with_alpha(tone(a), 0.30);
+        roles.focus = tone(a);
+    };
+    let gi = ground.unwrap_or(if g_dark { 11 } else { 2 });
+    let mut g = screen;
+    if let Some(step) = ground {
+        if !(lifted && dark_appearance) {
+            g.chassis = tone(step);
+        }
+        g.recess = tone(if gi == 12 { 11 } else { step_from(gi, 1) });
+        g.level_soft = tone(step_from(gi, if g_dark { -3 } else { 1 }));
+        g.level = tone(step_from(gi, if g_dark { -4 } else { 2 }));
+        ink(&mut g, step);
+    }
+    let bi = boxes.unwrap_or_else(|| step_from(gi, if gi >= 2 { -2 } else { 2 }));
+    let b_dark = is_dark(bi);
+    // A box on the other side of the line between light and dark takes every role of the
+    // other appearance first.
+    let mut b = if b_dark != g_dark {
+        if b_dark { theme.dark } else { theme.light }
+    } else {
+        g
+    };
+    b.key = tone(bi);
+    b.key_pressed = tone(step_from(bi, if b_dark { -1 } else { 1 }));
+    b.key_well = tone(step_from(bi, if b_dark { 1 } else { 2 }));
+    b.level_soft = tone(step_from(bi, if b_dark { -1 } else { 3 }));
+    b.level = tone(step_from(bi, if b_dark { -2 } else { 4 }));
+    ink(&mut b, bi);
+    (g, b, g_dark)
+}
+
+/// The agent's window and the island: the opposite appearance. `grey` (the default) is a
+/// neutral grey one step lighter than the system's dark: the dark values of `ash`, its
+/// key-well as the casing, its level-soft as key, its level as the pressed key (HANDOFF 6).
+/// `warm` is the theme's own. On a dark screen it is the theme's light appearance.
+fn opposite(theme: &Theme, dark: bool, grey: bool) -> Roles {
+    if dark {
+        return theme.light;
+    }
+    if !grey {
+        return theme.dark;
+    }
+    let ash = THEMES.iter().find(|t| t.name == "ash").unwrap_or(theme).dark;
+    Roles { chassis: ash.key_well, key: ash.level_soft, key_pressed: ash.level, ..ash }
+}
+
+impl Look {
+    pub fn of(settings: Settings) -> Self {
+        let theme = &THEMES[settings.theme];
+        let (ground, boxes, dark) = colours(theme, settings.dark_appearance(), settings.is("depth", "lifted"), settings.ground, settings.boxes);
+        let round = settings.is("corner", "round");
+        let compact = settings.is("density", "compact");
+        Self {
+            ground,
+            boxes,
+            opposite: opposite(theme, dark, settings.is("agentShade", "grey")),
+            dark,
+            theme,
+            text: if settings.is("typeScale", "large") { looks::LARGE } else { looks::SMALL },
+            corner: if round {
+                Corners { key: looks::ROUND_KEY, tile: looks::ROUND_TILE, plate: looks::ROUND_PLATE, inner: looks::ROUND_INNER }
+            } else {
+                Corners { key: radius::BOX, tile: radius::BOX, plate: radius::BOX, inner: radius::INNER }
+            },
+            key: if compact { looks::COMPACT_KEY } else { tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) },
+            control_lg: if compact { looks::COMPACT_CONTROL_LG } else { size::CONTROL_LG },
+            row: if compact { looks::COMPACT_ROW_MD } else { size::ROW_MD },
+            key_icon_scale: if settings.is("keys", "split") { looks::SPLIT_ICON_SCALE } else { 1.0 },
+            settings,
+        }
+    }
+
+    /// The word of a large key: `heading` when keys are compact, else `title`.
+    pub fn key_text(&self) -> Style {
+        if self.settings.is("density", "compact") { self.text.heading } else { self.text.title }
+    }
+
+    pub fn is(&self, key: &str, value: &str) -> bool {
+        self.settings.is(key, value)
+    }
+}
+
+// ---------------------------------------------------------------- the one look in use
+
+static CURRENT: AtomicPtr<(u32, Look)> = AtomicPtr::new(std::ptr::null_mut());
+
+fn install(rev: u32, look: Look) -> &'static Look {
+    // A look is a few hundred bytes and changes only when a setting does: the old one is
+    // left where it is, so a reference taken before the change stays good.
+    let fresh = Box::leak(Box::new((rev, look)));
+    CURRENT.store(fresh, Ordering::Release);
+    &fresh.1
+}
+
+fn current() -> Option<&'static (u32, Look)> {
+    let at = CURRENT.load(Ordering::Acquire);
+    (!at.is_null()).then(|| unsafe { &*at })
+}
+
+fn stored(key: &str) -> String {
+    let value = crate::sys(&format!("get fp.{key}"));
+    if value.starts_with("error") { String::new() } else { value }
+}
+
+fn revision() -> u32 {
+    stored("rev").parse().unwrap_or(0)
+}
+
+/// Read every setting from the shared settings.
+pub fn read() -> Settings {
+    let mut settings = Settings::default();
+    let mut take = |key: &str| {
+        let value = stored(key);
+        if !value.is_empty() {
+            settings.put(key, &value);
+        }
+    };
+    for key in ["look", "theme", "ground", "box"] {
+        take(key);
+    }
+    for (key, _) in OPTIONS {
+        take(key);
+    }
+    for slot in 1..=OWN_PRESETS {
+        let value = stored(&format!("preset{slot}"));
+        let mut parts = value.split('.');
+        if let (Some(theme), Some(ground), Some(boxes)) = (parts.next(), parts.next(), parts.next()) {
+            settings.own.push(Preset {
+                name: format!("Preset {slot}"),
+                theme: THEMES.iter().position(|t| t.name == theme),
+                ground: step(ground),
+                boxes: step(boxes),
+                fixed: false,
+            });
+        }
+    }
+    settings
+}
+
+/// How many colour presets of their own an owner can keep.
+pub const OWN_PRESETS: usize = 6;
+
+/// The look in use. The first call reads the settings.
+pub fn look() -> &'static Look {
+    match current() {
+        Some((_, look)) => look,
+        None => install(revision(), Look::of(read())),
+    }
+}
+
+/// Call when the application comes to the front: true if a setting has changed since.
+pub fn refresh() -> bool {
+    let rev = revision();
+    if current().is_some_and(|(seen, _)| *seen == rev) {
+        return false;
+    }
+    install(rev, Look::of(read()));
+    true
+}
+
+fn store(key: &str, value: &str) {
+    let _ = crate::sys(&format!("set fp.{key} {value}"));
+}
+
+fn commit(settings: Settings) {
+    let rev = revision().wrapping_add(1);
+    store("rev", &rev.to_string());
+    install(rev, Look::of(settings));
+}
+
+/// Change one setting. It holds at once, here and (when they next come to the front) in
+/// every other application, and it is kept. A look is "own" once one of its parts is changed.
+pub fn set(key: &str, value: &str) {
+    let mut settings = look().settings.clone();
+    if key == "look" {
+        let Some(parts) = Settings::look_parts(value) else { return };
+        for (part, to) in parts {
+            if settings.put(part, to) {
+                store(part, to);
+            }
+        }
+        settings.look = value.into();
+        store("look", &value.replace(' ', "_"));
+    } else {
+        if !settings.put(key, value) || look().settings.text(key) == value {
+            return;
+        }
+        store(key, value);
+        if LOOK_BASE.iter().any(|(k, _)| *k == key) && settings.look != "own" {
+            settings.look = "own".into();
+            store("look", "own");
+        }
+    }
+    commit(settings);
+}
+
+/// Dress the system in a preset: its ground and box, and its theme if it keeps one.
+pub fn use_preset(preset: &Preset) {
+    if let Some(theme) = preset.theme {
+        set("theme", THEMES[theme].name);
+    }
+    set("ground", step_name(preset.ground));
+    set("box", step_name(preset.boxes));
+}
+
+/// Keep the colours worn now as a preset of the owner's. False when there is no room left.
+pub fn save_preset() -> bool {
+    let settings = &look().settings;
+    let Some(slot) = (1..=OWN_PRESETS).find(|slot| stored(&format!("preset{slot}")).split('.').count() != 3) else { return false };
+    store(&format!("preset{slot}"), &format!("{}.{}.{}", THEMES[settings.theme].name, step_name(settings.ground), step_name(settings.boxes)));
+    commit(read());
+    true
+}
+
+/// Remove one of the owner's presets, by its name.
+pub fn drop_preset(name: &str) {
+    if let Some(slot) = name.strip_prefix("Preset ").and_then(|n| n.parse::<usize>().ok()) {
+        store(&format!("preset{slot}"), "-");
+        commit(read());
+    }
+}
+
+/// For tests and tools: put a look in place without the shared settings.
+pub fn wear(settings: Settings) -> &'static Look {
+    install(current().map_or(0, |(rev, _)| *rev), Look::of(settings))
+}
+
+/// Settings from pairs of key and value, for tests and tools.
+pub fn settings_from(pairs: &[(&str, &str)]) -> Settings {
+    let mut settings = Settings::default();
+    for (key, value) in pairs {
+        settings.put(key, value);
+    }
+    settings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(c: Color) -> u32 {
+        c & 0x00ff_ffff
+    }
+
+    #[test]
+    fn the_default_is_the_theme_as_it_is() {
+        let look = Look::of(Settings::default());
+        assert_eq!(look.theme.name, "ivory");
+        assert_eq!(hex(look.ground.chassis), 0xE0DFD8);
+        assert_eq!(hex(look.boxes.key), 0xF3F2ED);
+        assert_eq!(look.text.heading.size, 17.0);
+        assert_eq!(look.corner.key, 8.0);
+        assert!(!look.dark);
+    }
+
+    /// handoff/screens/home-greys.json: ground 300, box 100 on ivory.
+    #[test]
+    fn stone_is_a_ground_of_300_with_boxes_of_100() {
+        let look = Look::of(settings_from(&[("ground", "300"), ("box", "100")]));
+        assert_eq!(hex(look.ground.chassis), 0xBEBDB4);
+        assert_eq!(hex(look.boxes.key), 0xE0DFD8);
+        // print on 300: 950 / 700; print on 100: 900 / 600
+        assert_eq!(hex(look.ground.ink_1), 0x131211);
+        assert_eq!(hex(look.ground.ink_2), 0x4B4A46);
+        assert_eq!(hex(look.boxes.ink_1), 0x1F1D1C);
+        assert_eq!(hex(look.boxes.ink_2), 0x5F5F59);
+        assert_eq!(hex(look.boxes.key_pressed), 0xD3D2CA);
+        assert_eq!(hex(look.ground.recess), 0xA5A49B);
+    }
+
+    #[test]
+    fn a_dark_ground_makes_the_screen_dark_and_a_light_box_keeps_dark_print() {
+        let look = Look::of(settings_from(&[("ground", "850"), ("box", "100")]));
+        assert!(look.dark);
+        assert_eq!(hex(look.ground.chassis), 0x2A2826);
+        assert_eq!(hex(look.ground.ink_1), 0xF3F2ED);
+        assert_eq!(hex(look.boxes.key), 0xE0DFD8);
+        assert_eq!(hex(look.boxes.ink_1), 0x1F1D1C);
+        // the box is light on a dark ground: its black key is the light appearance's
+        assert_eq!(hex(look.boxes.strong), 0x2A2826);
+        assert_eq!(hex(look.ground.strong), 0xBEBDB4);
+    }
+
+    #[test]
+    fn with_only_a_ground_the_boxes_are_two_steps_lighter() {
+        let look = Look::of(settings_from(&[("ground", "300")]));
+        assert_eq!(hex(look.boxes.key), 0xE0DFD8);
+        let look = Look::of(settings_from(&[("ground", "50")]));
+        assert_eq!(hex(look.boxes.key), 0xD3D2CA);
+    }
+
+    #[test]
+    fn a_look_is_its_base_with_its_own_parts() {
+        let parts = Settings::look_parts("Ash").unwrap();
+        assert!(parts.contains(&("theme", "ash")) && parts.contains(&("ground", "300")) && parts.contains(&("corner", "system")));
+        // Mono and Pixel need faces the handset does not carry
+        let names: Vec<_> = Settings::looks().collect();
+        assert!(names.contains(&"Anthracite") && !names.contains(&"Mono") && !names.contains(&"Pixel"));
+    }
+
+    #[test]
+    fn a_stored_value_that_names_nothing_is_ignored() {
+        let mut s = Settings::default();
+        assert!(!s.put("corner", "sharp"));
+        assert_eq!(s.get("corner"), "system");
+        assert!(s.put("theme", "anthracite") && s.put("appearance", "dark") && s.put("depth", "lifted"));
+        let look = Look::of(s);
+        assert_eq!(look.ground.chassis, look.theme.dark.key_well);
+    }
+}

@@ -1,5 +1,10 @@
 //! Shared Faceplate geometry, type and dot artwork. Public dimensions are logical pixels.
-mod art;
+//! Colours, type sizes and corners are those of the look in use (look.rs), never constants:
+//! `g()` gives the roles of the ground, `b()` those of a box, `t()` the text styles.
+pub mod art;
+pub mod look;
+pub mod looks;
+pub mod themes;
 pub mod tokens;
 
 pub mod swipe;
@@ -37,12 +42,35 @@ pub fn ask_agent(request: &str) -> std::io::Result<()> {
     write_agent_draft(request)?;
     request_open("agent")
 }
-pub use self::tokens::theme::ash::light as palette;
-use self::tokens::{device, radius, size, TextStyle};
+pub use self::look::{look, refresh, Look};
+pub use self::looks::{Style, Type};
+pub use self::themes::Roles;
+use self::tokens::{device, size, TextStyle};
 use crate::{Canvas, Color, Face, Rect};
 
-pub const TYPEFACE: &str = "Space Grotesk";
+pub const TYPEFACE: &str = look::TYPEFACE;
 pub const SCALE: f32 = device::HANDSET.scale;
+
+/// The roles of the ground: the casing, print that stands on it, wells cut into it.
+pub fn g() -> &'static Roles {
+    &look().ground
+}
+
+/// The roles of a box set into the ground (a tile, a key, a row, a field) and of what stands in it.
+pub fn b() -> &'static Roles {
+    &look().boxes
+}
+
+/// The text styles of the type scale in use.
+pub fn t() -> &'static Type {
+    &look().text
+}
+
+impl From<TextStyle> for Style {
+    fn from(s: TextStyle) -> Self {
+        Style { mono: s.mono, size: s.size, line: s.line, weight: s.weight, tracking_em: s.tracking_em, uppercase: s.uppercase }
+    }
+}
 
 pub fn px(logical: f32) -> i32 {
     (logical * SCALE).round() as i32
@@ -52,8 +80,19 @@ pub fn bounds(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::new(px(x), px(y), px(x + w), px(y + h))
 }
 
+/// A box: one rounded rectangle with the corner of a key (8, or 16 when corners are round).
 pub fn plate(canvas: &mut Canvas, rect: Rect, fill: Color) {
-    canvas.round_rect(rect, radius::BOX * SCALE, fill)
+    canvas.round_rect(rect, look().corner.key * SCALE, fill)
+}
+
+/// A tile or a plate: the same rectangle with the corner of a tile (8, or 18 when round).
+pub fn tile(canvas: &mut Canvas, rect: Rect, fill: Color) {
+    canvas.round_rect(rect, look().corner.tile * SCALE, fill)
+}
+
+/// A part nested in a box (a thumb, a tag, a fill): the inner corner.
+pub fn inner(canvas: &mut Canvas, rect: Rect, fill: Color) {
+    canvas.round_rect(rect, look().corner.inner * SCALE, fill)
 }
 
 /// Static fonts share a glyph cache across every point size within one application.
@@ -87,7 +126,7 @@ impl Typography {
         }
     }
 
-    fn face(&self, style: &TextStyle) -> Face {
+    fn face(&self, style: &Style) -> Face {
         let base = match (style.mono, style.weight) {
             (true, _) => &self.mono,
             (_, 300) => &self.light,
@@ -97,7 +136,8 @@ impl Typography {
         base.resized(style.size * SCALE)
     }
 
-    pub fn width(&self, style: TextStyle, value: &str) -> f32 {
+    pub fn width(&self, style: impl Into<Style>, value: &str) -> f32 {
+        let style = style.into();
         self.face(&style)
             .tracked_width(value, style.tracking_em * style.size * SCALE)
             / SCALE
@@ -107,12 +147,13 @@ impl Typography {
     pub fn label(
         &self,
         canvas: &mut Canvas,
-        style: TextStyle,
+        style: impl Into<Style>,
         value: &str,
         x: f32,
         top: f32,
         color: Color,
     ) {
+        let style = style.into();
         let face = self.face(&style);
         let baseline = (px(top) as f32
             + (style.line * SCALE + (face.ascent() + face.descent()) as f32) / 2.0)
@@ -127,6 +168,35 @@ impl Typography {
             true,
         );
     }
+
+    /// The same line set so that it ends at `right`.
+    pub fn label_end(&self, canvas: &mut Canvas, style: impl Into<Style>, value: &str, right: f32, top: f32, color: Color) {
+        let style = style.into();
+        self.label(canvas, style, value, right - self.width(style, value), top, color)
+    }
+
+    /// The same line centred between `left` and `right`.
+    pub fn label_mid(&self, canvas: &mut Canvas, style: impl Into<Style>, value: &str, left: f32, right: f32, top: f32, color: Color) {
+        let style = style.into();
+        self.label(canvas, style, value, (left + right - self.width(style, value)) / 2.0, top, color)
+    }
+
+    /// Shorten a line with an ellipsis until it is no wider than `width`.
+    pub fn fit(&self, style: impl Into<Style>, value: &str, width: f32) -> String {
+        let style = style.into();
+        if self.width(style, value) <= width {
+            return value.to_string();
+        }
+        let mut chars: Vec<char> = value.chars().collect();
+        while chars.len() > 1 {
+            chars.pop();
+            let trial = chars.iter().collect::<String>().trim_end().to_string() + "…";
+            if self.width(style, &trial) <= width {
+                return trial;
+            }
+        }
+        "…".into()
+    }
 }
 
 /// The 48 by 2 footer mark in the handset shell.
@@ -137,181 +207,671 @@ pub fn home_indicator(canvas: &mut Canvas) {
         tokens::space::S48,
         tokens::space::S2,
     );
-    let tone = palette::LINE_STRONG;
+    let tone = g().line_strong;
     canvas.round_rect_alpha(bounds, SCALE, tone, (tone >> 24) as f32 / 255.);
 }
 
-fn dots(canvas: &mut Canvas, rows: &[u16], x: f32, y: f32, side: f32, color: Color) {
-    let pitch = side * SCALE / rows.len() as f32;
-    let radius = pitch * art::FINE_DOT_DIAMETER / 2.0;
-    for (row, &mask) in rows.iter().enumerate() {
-        let mut lit = mask;
-        while lit != 0 {
-            let col = lit.trailing_zeros();
-            canvas.circle(
-                x * SCALE + (col as f32 + 0.5) * pitch,
-                y * SCALE + (row as f32 + 0.5) * pitch,
-                radius,
-                color,
-            );
-            lit &= lit - 1;
+// ---------------------------------------------------------------- the dot (HANDOFF 4.4)
+
+/// Where the drawn part of a picture (not its empty grid) meets its box, along one axis.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hold {
+    Grid,
+    Start,
+    Centre,
+    End,
+}
+
+/// `dotLayout` in src/components/dots.js: how a matrix is laid out in a box `side` high.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    pitch: f32,
+    width: f32,
+    height: f32,
+    size: f32,
+    inset: f32,
+    radius: f32,
+    /// A square on its point.
+    turn: bool,
+    /// Square pixels that touch.
+    fine: bool,
+    round: bool,
+}
+
+fn layout(shape: &str, side: f32, cols: usize, rows: usize) -> Layout {
+    let (c, r) = (cols as f32, rows as f32);
+    let round = |k: f32| {
+        let p = side / r;
+        Layout { pitch: p, width: c * p, height: side, size: k * p, inset: (1.0 - k) / 2.0 * p, radius: k / 2.0 * p, turn: false, fine: false, round: true }
+    };
+    match shape {
+        "bold" => round(art::DOT_BOLD),
+        "fine" => round(art::DOT_FINE),
+        "diamond" => {
+            let p = side / r;
+            let k = art::DOT_DIAMOND;
+            Layout { pitch: p, width: c * p, height: side, size: k * p, inset: (1.0 - k) / 2.0 * p, radius: 0.0, turn: true, fine: false, round: false }
+        }
+        "pixel" => {
+            let fine = rows == 31 || rows == 17;
+            let pitch = if fine { (((side / r) * 2.0).round() / 2.0).max(1.0) } else { (side / r).round().max(2.0) };
+            let size = if fine { pitch } else { pitch - if pitch >= 4.0 { 1.0 } else { 0.5 } };
+            Layout { pitch, width: c * pitch, height: r * pitch, size, inset: (pitch - size) / 2.0, radius: 0.0, turn: false, fine, round: false }
+        }
+        "square" => {
+            let pitch = (side / r).round().max(2.0);
+            let size = ((pitch * 0.64 * 2.0).round() / 2.0).min(pitch - 1.0).max(1.0);
+            let radius = if size >= 3.0 { 1.0 } else if size >= 2.0 { 0.5 } else { 0.0 };
+            Layout { pitch, width: c * pitch, height: r * pitch, size, inset: (pitch - size).floor() / 2.0, radius, turn: false, fine: false, round: false }
+        }
+        _ => round(art::DOT_ROUND),
+    }
+}
+
+/// `joinRuns` in src/components/dots.js, as written: which lit cells are drawn (1 = a dot or
+/// the head of a line, 2 = swallowed by a line) and how far each head reaches right and down.
+fn join_runs(lit: &dyn Fn(i32, i32) -> bool, w: usize, h: usize, mode: &str) -> (Vec<u8>, Vec<(i32, i32)>) {
+    let (wi, hi) = (w as i32, h as i32);
+    let on = |x: i32, y: i32| x >= 0 && y >= 0 && x < wi && y < hi && lit(x, y);
+    let mut state = vec![0u8; w * h];
+    let mut reach = vec![(0, 0); w * h];
+    let mut runs: Vec<(i32, i32, i32, i32, i32)> = Vec::new();
+    let (across, down, least) = (mode != "slats", mode != "slots", if mode == "strokes" { 4 } else { 2 });
+    for y in 0..hi {
+        for x in 0..wi {
+            if !on(x, y) {
+                continue;
+            }
+            state[(y * wi + x) as usize] = 1;
+            if across && !on(x - 1, y) {
+                let mut n = 1;
+                while on(x + n, y) {
+                    n += 1;
+                }
+                if n >= least {
+                    runs.push((n, x, y, 1, 0));
+                }
+            }
+            if down && !on(x, y - 1) {
+                let mut n = 1;
+                while on(x, y + n) {
+                    n += 1;
+                }
+                if n >= least {
+                    runs.push((n, x, y, 0, 1));
+                }
+            }
+        }
+    }
+    // JavaScript's sort is stable: the longest first, equal ones in the order they were found.
+    runs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut taken = vec![false; w * h];
+    for (n, x, y, dx, dy) in runs {
+        let mut s = -1;
+        for i in 0..=n {
+            let open = i < n && !taken[((y + dy * i) * wi + x + dx * i) as usize];
+            if open && s < 0 {
+                s = i;
+            }
+            if !open && s >= 0 {
+                if i - s >= least {
+                    for k in s..i {
+                        let at = ((y + dy * k) * wi + x + dx * k) as usize;
+                        taken[at] = true;
+                        if k > s {
+                            state[at] = 2;
+                        }
+                    }
+                    reach[((y + dy * s) * wi + x + dx * s) as usize] = (dx * (i - s - 1), dy * (i - s - 1));
+                }
+                s = -1;
+            }
+        }
+    }
+    (state, reach)
+}
+
+/// `fineGrid` in src/icons/dots.js, as written: a picture of dots set on a grid twice as fine.
+pub fn fine_grid(rows: &[u32], w: usize) -> Vec<u32> {
+    let h = rows.len();
+    let lit = |x: i32, y: i32| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && rows[y as usize] >> x & 1 == 1;
+    let deep = |x: i32, y: i32| (-1..=1).all(|dy| (-1..=1).all(|dx| lit(x + dx, y + dy)));
+    let edge = |x: i32, y: i32| lit(x, y) && !deep(x, y);
+    let mut out = vec![0u32; 2 * h - 1];
+    let mut set = |x: i32, y: i32| {
+        if x >= 0 && y >= 0 && (y as usize) < 2 * h - 1 && (x as usize) < 2 * w - 1 {
+            out[y as usize] |= 1 << x;
+        }
+    };
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            if !lit(x, y) {
+                continue;
+            }
+            set(2 * x, 2 * y);
+            if deep(x, y) {
+                continue;
+            }
+            let (r, d) = (edge(x + 1, y), edge(x, y + 1));
+            if r {
+                set(2 * x + 1, 2 * y);
+            }
+            if d {
+                set(2 * x, 2 * y + 1);
+            }
+            if edge(x + 1, y + 1) && r == d && lit(x + 1, y) == lit(x, y + 1) {
+                set(2 * x + 1, 2 * y + 1);
+            }
+            if edge(x - 1, y + 1) && !lit(x, y + 1) && !lit(x - 1, y) {
+                set(2 * x - 1, 2 * y + 1);
+            }
+        }
+    }
+    out
+}
+
+/// A picture that moves with a sound (`react` in src/components/dots.js): the eased level
+/// and its last 24 values, so a beat starts in the middle of the picture and runs outward.
+#[derive(Clone, Default)]
+pub struct Live {
+    history: [f32; 24],
+    at: usize,
+    eased: f32,
+    on: bool,
+}
+
+impl Live {
+    /// Hand it the level now (0 to 1) and the seconds since the last call.
+    pub fn push(&mut self, level: f32, dt: f32) {
+        let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+        let dt = dt.clamp(0.0, 0.1);
+        self.eased += (level - self.eased) * (1.0 - (-dt * if level > self.eased { 26.0 } else { 7.0 }).exp());
+        self.history[self.at] = self.eased;
+        self.at = (self.at + 1) % 24;
+        self.on = true;
+    }
+
+    pub fn stop(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn active(&self) -> bool {
+        self.on
+    }
+
+    fn past(&self, calls: f32) -> f32 {
+        let n = calls.round().clamp(0.0, 23.0) as usize;
+        self.history[(self.at + 48 - 1 - n) % 24]
+    }
+
+    /// The scale of a lit dot at `far` (0 the middle of the picture, 1 its corner).
+    fn swell(&self, far: f32) -> f32 {
+        0.7 + 0.56 * self.past(far * 7.0) * (1.0 - 0.25 * far)
+    }
+}
+
+/// How a matrix of dots is to be drawn.
+#[derive(Clone, Copy)]
+pub struct Dots<'a> {
+    /// The shape of a dot: the system's, or `pixel` for an application's picture in that theme.
+    pub shape: &'a str,
+    /// How dots melt into lines: "" or "dots" for none.
+    pub join: &'a str,
+    pub hold: (Hold, Hold),
+    pub live: Option<&'a Live>,
+    pub alpha: f32,
+}
+
+impl Dots<'_> {
+    /// As the system is set.
+    pub fn system() -> Dots<'static> {
+        let s = &look().settings;
+        Dots { shape: s.get("dots"), join: s.get("join"), hold: (Hold::Grid, Hold::Grid), live: None, alpha: 1.0 }
+    }
+}
+
+/// Draw a matrix of dots. `rows` are bit masks, bit 0 the leftmost column. (x, y) is the top
+/// left of a box `side` high in logical pixels. Returns the rectangle the grid took, after
+/// the optical move, in logical pixels: (x, y, width, height).
+pub fn matrix(canvas: &mut Canvas, rows: &[u32], cols: usize, x: f32, y: f32, side: f32, color: Color, how: Dots) -> (f32, f32, f32, f32) {
+    let h = rows.len();
+    let l = layout(how.shape, side, cols, h);
+    let lit = |cx: i32, cy: i32| rows[cy as usize] >> cx & 1 == 1;
+    // optical alignment: what is drawn in this frame's rest pose meets the edge asked for
+    let mut ink: Option<(usize, usize, usize, usize)> = None;
+    for (cy, row) in rows.iter().enumerate() {
+        if *row == 0 {
+            continue;
+        }
+        let (lo, hi) = (row.trailing_zeros() as usize, 31 - row.leading_zeros() as usize);
+        ink = Some(match ink {
+            None => (lo, cy, hi, cy),
+            Some((x0, y0, x1, _)) => (x0.min(lo), y0, x1.max(hi), cy),
+        });
+    }
+    let one = |hold: Hold, lo: f32, hi: f32, full: f32| match hold {
+        Hold::Start => -lo,
+        Hold::End => full - hi,
+        Hold::Centre => (full - hi - lo) / 2.0,
+        Hold::Grid => 0.0,
+    };
+    let (mut ox, mut oy) = (x, y + (side - l.height) / 2.0);
+    if let Some((x0, y0, x1, y1)) = ink {
+        ox += one(how.hold.0, x0 as f32 * l.pitch + l.inset, (x1 + 1) as f32 * l.pitch - l.inset, l.width);
+        oy += one(how.hold.1, y0 as f32 * l.pitch + l.inset, (y1 + 1) as f32 * l.pitch - l.inset, l.height);
+    }
+    if !l.round {
+        // square dots and pixels are cut on whole device pixels
+        ox = (ox * SCALE).round() / SCALE;
+        oy = (oy * SCALE).round() / SCALE;
+    }
+    let taken = (ox, oy, l.width, l.height);
+    if ink.is_none() {
+        return taken;
+    }
+    let ink_color = |c: Color| c;
+    let alpha = how.alpha;
+    let centre = ((cols as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
+    let reach_all = centre.0.hypot(centre.1).max(1.0);
+    let swell = |cx: usize, cy: usize| how.live.filter(|live| live.active()).map_or(1.0, |live| {
+        live.swell((cx as f32 - centre.0).hypot(cy as f32 - centre.1) / reach_all)
+    });
+    let dev = |v: f32| v * SCALE;
+    if l.fine {
+        // pixels that touch: runs along each row as one rectangle
+        for (cy, row) in rows.iter().enumerate() {
+            let mut cx = 0;
+            while cx < cols {
+                if row >> cx & 1 == 0 {
+                    cx += 1;
+                    continue;
+                }
+                let mut n = 1;
+                while cx + n < cols && row >> (cx + n) & 1 == 1 {
+                    n += 1;
+                }
+                let r = Rect::new(
+                    dev(ox + cx as f32 * l.pitch).round() as i32,
+                    dev(oy + cy as f32 * l.pitch).round() as i32,
+                    dev(ox + (cx + n) as f32 * l.pitch).round() as i32,
+                    dev(oy + (cy + 1) as f32 * l.pitch).round() as i32,
+                );
+                canvas.round_rect_alpha(r, 0.0, color, alpha);
+                cx += n;
+            }
+        }
+        return taken;
+    }
+    let joined = !matches!(how.join, "" | "dots") && !l.turn;
+    let (state, reach) = if joined { join_runs(&lit, cols, h, how.join) } else { (Vec::new(), Vec::new()) };
+    for cy in 0..h {
+        for cx in 0..cols {
+            if !lit(cx as i32, cy as i32) {
+                continue;
+            }
+            let at = cy * cols + cx;
+            let (rx, ry) = if joined {
+                if state[at] != 1 {
+                    continue;
+                }
+                reach[at]
+            } else {
+                (0, 0)
+            };
+            let k = swell(cx, cy);
+            let (left, top) = (ox + cx as f32 * l.pitch + l.inset, oy + cy as f32 * l.pitch + l.inset);
+            let (mx, my) = (left + l.size / 2.0, top + l.size / 2.0);
+            if l.round {
+                let radius = l.radius * k;
+                if rx == 0 && ry == 0 {
+                    if alpha >= 1.0 {
+                        canvas.circle(dev(mx), dev(my), dev(radius), ink_color(color));
+                    } else {
+                        disc_alpha(canvas, dev(mx), dev(my), dev(radius), color, alpha);
+                    }
+                } else {
+                    // a line as thick and as round as a dot, as long as the run
+                    canvas.line(dev(mx), dev(my), dev(mx + rx as f32 * l.pitch), dev(my + ry as f32 * l.pitch), dev(radius * 2.0), color);
+                }
+            } else if l.turn {
+                let half = l.size * k * std::f32::consts::FRAC_1_SQRT_2;
+                let p = |dx: f32, dy: f32| [dev(mx + dx * half), dev(my + dy * half)];
+                canvas.triangle([p(0.0, -1.0), p(1.0, 0.0), p(0.0, 1.0)], color);
+                canvas.triangle([p(0.0, -1.0), p(-1.0, 0.0), p(0.0, 1.0)], color);
+            } else {
+                let size = l.size * k;
+                let r = Rect::new(
+                    dev(mx - size / 2.0).round() as i32,
+                    dev(my - size / 2.0).round() as i32,
+                    dev(mx + size / 2.0 + rx as f32 * l.pitch).round() as i32,
+                    dev(my + size / 2.0 + ry as f32 * l.pitch).round() as i32,
+                );
+                canvas.round_rect_alpha(r, dev(l.radius), color, alpha);
+            }
+        }
+    }
+    taken
+}
+
+fn disc_alpha(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, color: Color, alpha: f32) {
+    let d = (r * 2.0).round().max(1.0) as i32;
+    let rect = Rect::new((cx - r).round() as i32, (cy - r).round() as i32, (cx - r).round() as i32 + d, (cy - r).round() as i32 + d);
+    canvas.round_rect_alpha(rect, r, color, alpha);
+}
+
+fn widen<const N: usize>(rows: &[u16; N]) -> [u32; N] {
+    rows.map(u32::from)
+}
+
+/// The stroke of a drawn icon by its size (--fp-icon-stroke-*): it does not scale with it.
+fn stroke(side: f32) -> f32 {
+    if side <= size::ICON_XS { 1.25 } else if side <= size::ICON_MD { size::STROKE_ICON } else if side <= size::ICON_LG { size::STROKE_MARK } else { 2.5 }
+}
+
+/// Draw operations of icons.json › line on a 24 by 24 field scaled to `side` (`op` in
+/// src/icons/icons.js). Angles are degrees clockwise from twelve o'clock.
+pub fn drawing(canvas: &mut Canvas, ops: &[(char, &[f32])], x: f32, y: f32, side: f32, width: f32, color: Color) {
+    let k = side / 24.0;
+    let at = |a: f32, b: f32| ((x + a * k) * SCALE, (y + b * k) * SCALE);
+    let w = width * SCALE;
+    let segment = |cv: &mut Canvas, a: (f32, f32), b: (f32, f32)| cv.line(a.0, a.1, b.0, b.1, w, color);
+    let sweep = |cv: &mut Canvas, cx: f32, cy: f32, r: f32, from: f32, to: f32| {
+        // as short straight pieces: the canvas's arc has no round ends, a line has
+        let total = ((to - from) % 360.0 + 360.0) % 360.0;
+        let total = if total == 0.0 && to != from { 360.0 } else { total };
+        let steps = ((total / 8.0).ceil() as usize).max(1);
+        let point = |deg: f32| {
+            let a = deg.to_radians();
+            at(cx + r * a.sin(), cy - r * a.cos())
+        };
+        for i in 0..steps {
+            let (a, b) = (from + total * i as f32 / steps as f32, from + total * (i + 1) as f32 / steps as f32);
+            cv.line(point(a).0, point(a).1, point(b).0, point(b).1, w, color);
+        }
+    };
+    for (op, a) in ops {
+        match op {
+            'l' => segment(canvas, at(a[0], a[1]), at(a[2], a[3])),
+            'p' | 'g' => {
+                let points: Vec<_> = a.chunks(2).map(|p| at(p[0], p[1])).collect();
+                for pair in points.windows(2) {
+                    segment(canvas, pair[0], pair[1]);
+                }
+                if *op == 'g' && points.len() > 2 {
+                    segment(canvas, points[points.len() - 1], points[0]);
+                }
+            }
+            'c' => {
+                let (cx, cy) = at(a[0], a[1]);
+                canvas.ring(cx, cy, a[2] * k * SCALE, w, color);
+            }
+            'a' => sweep(canvas, a[0], a[1], a[2], a[3], a[4]),
+            'r' => {
+                let (rx, ry, rw, rh, rr) = (a[0], a[1], a[2], a[3], a[4]);
+                segment(canvas, at(rx + rr, ry), at(rx + rw - rr, ry));
+                segment(canvas, at(rx + rw, ry + rr), at(rx + rw, ry + rh - rr));
+                segment(canvas, at(rx + rw - rr, ry + rh), at(rx + rr, ry + rh));
+                segment(canvas, at(rx, ry + rh - rr), at(rx, ry + rr));
+                if rr > 0.0 {
+                    sweep(canvas, rx + rw - rr, ry + rr, rr, 0.0, 90.0);
+                    sweep(canvas, rx + rw - rr, ry + rh - rr, rr, 90.0, 180.0);
+                    sweep(canvas, rx + rr, ry + rh - rr, rr, 180.0, 270.0);
+                    sweep(canvas, rx + rr, ry + rr, rr, 270.0, 360.0);
+                }
+            }
+            'd' => {
+                let (cx, cy) = at(a[0], a[1]);
+                canvas.circle(cx, cy, a[2] * k * SCALE, color);
+            }
+            'f' => canvas.round_rect(bounds(x + a[0] * k, y + a[1] * k, a[2] * k, a[3] * k), a[4] * k * SCALE, color),
+            't' => {
+                let p: Vec<_> = a.chunks(2).map(|p| at(p[0], p[1])).collect();
+                for i in 1..p.len().saturating_sub(1) {
+                    canvas.triangle([[p[0].0, p[0].1], [p[i].0, p[i].1], [p[i + 1].0, p[i + 1].1]], color);
+                }
+            }
+            'w' => {
+                let (cx, cy, r, from, to) = (a[0], a[1], a[2], a[3], a[4]);
+                let total = ((to - from) % 360.0 + 360.0) % 360.0;
+                let steps = ((total / 10.0).ceil() as usize).max(1);
+                let point = |deg: f32| {
+                    let rad = deg.to_radians();
+                    let (px, py) = at(cx + r * rad.sin(), cy - r * rad.cos());
+                    [px, py]
+                };
+                let (mx, my) = at(cx, cy);
+                for i in 0..steps {
+                    canvas.triangle([[mx, my], point(from + total * i as f32 / steps as f32), point(from + total * (i + 1) as f32 / steps as f32)], color);
+                }
+            }
+            _ => {}
         }
     }
 }
 
+/// A small icon (icons.json) in a box `side` square at (x, y): dots on a 9 by 9 matrix,
+/// centred on what is lit, or drawn lines when the system's icons are `line`. The transport
+/// symbols are always solid shapes.
 pub fn icon(canvas: &mut Canvas, name: &str, x: f32, y: f32, side: f32, color: Color) {
-    // Transport symbols use the filled primitives from src/icons/icons.js in every appearance.
-    let scale = side / 24.;
-    let point = |a: f32, b: f32| [(x + a * scale) * SCALE, (y + b * scale) * SCALE];
-    let triangle = |cv: &mut Canvas, a, b, c| cv.triangle([a, b, c], color);
-    let key = |cv: &mut Canvas, a, b, w, h, r| {
-        cv.round_rect(
-            bounds(x + a * scale, y + b * scale, w * scale, h * scale),
-            r * scale * SCALE,
-            color,
-        )
-    };
-    match name {
-        "play" => triangle(canvas, point(8., 5.), point(19., 12.), point(8., 19.)),
-        "pause" => {
-            key(canvas, 7., 5., 3.5, 14., 1.);
-            key(canvas, 13.5, 5., 3.5, 14., 1.);
-        }
-        "stop" => key(canvas, 6., 6., 12., 12., 2.),
-        "record" => {
-            let [cx, cy] = point(12., 12.);
-            canvas.circle(cx, cy, 6. * scale * SCALE, color);
-        }
-        "next" => {
-            triangle(canvas, point(5., 6.), point(14., 12.), point(5., 18.));
-            key(canvas, 16.5, 6., 2.5, 12., 1.);
-        }
-        "prev" | "previous" => {
-            triangle(canvas, point(19., 6.), point(10., 12.), point(19., 18.));
-            key(canvas, 5., 6., 2.5, 12., 1.);
-        }
-        "forward" | "rewind" => {
-            let (a, b) = if name == "forward" {
-                (3., 21.)
-            } else {
-                (21., 3.)
-            };
-            triangle(canvas, point(a, 6.), point(12., 12.), point(a, 18.));
-            triangle(canvas, point(12., 6.), point(b, 12.), point(12., 18.));
-        }
-        _ => {
-            if let Some(rows) = art::symbol(name) {
-                let columns = rows.iter().fold(0u16, |all, row| all | row);
-                if columns != 0 {
-                    let left = columns.trailing_zeros() as f32;
-                    let right = (15 - columns.leading_zeros()) as f32;
-                    let top = rows.iter().position(|&row| row != 0).unwrap() as f32;
-                    let bottom = rows.iter().rposition(|&row| row != 0).unwrap() as f32;
-                    let pitch = side / 9.;
-                    let shift = |first, last| {
-                        let delta = (4. - (first + last) * 0.5) * pitch;
-                        if pitch.fract() == 0. {
-                            f32::round(delta * 2.) / 2.
-                        } else {
-                            delta
-                        }
-                    };
-                    dots(
-                        canvas,
-                        rows,
-                        x + shift(left, right),
-                        y + shift(top, bottom),
-                        side,
-                        color,
-                    );
-                }
+    let name = if name == "previous" { "prev" } else { name };
+    let settings = &look().settings;
+    if art::SOLID.contains(&name) || (settings.is("icons", "line") && !art::line(name).is_empty()) {
+        drawing(canvas, art::line(name), x, y, side, stroke(side), color);
+        return;
+    }
+    let Some(rows) = art::symbol(name) else { return };
+    let rows = widen(rows);
+    let columns = rows.iter().fold(0u32, |all, row| all | row);
+    if columns == 0 {
+        return;
+    }
+    let shape = settings.get("dots");
+    let l = layout(shape, side, 9, 9);
+    let (x0, x1) = (columns.trailing_zeros() as f32, (31 - columns.leading_zeros()) as f32);
+    let y0 = rows.iter().position(|&row| row != 0).unwrap() as f32;
+    let y1 = rows.iter().rposition(|&row| row != 0).unwrap() as f32;
+    let half = |v: f32| if l.inset == 0.0 || l.pitch.fract() == 0.0 { (v * 2.0).round() / 2.0 } else { v };
+    let ox = half(((9.0 - (x1 - x0 + 1.0)) / 2.0 - x0) * l.pitch);
+    let oy = half(((9.0 - (y1 - y0 + 1.0)) / 2.0 - y0) * l.pitch);
+    // the grid may be smaller than the box (square dots): it is centred in it
+    let (gx, gy) = (x + (side - l.width) / 2.0 + ox, y + (side - l.height) / 2.0 + oy);
+    let join = if settings.is("join", "dots") { "" } else { "lines" };
+    matrix(canvas, &rows, 9, gx, gy - (side - l.height) / 2.0, side, color, Dots { shape, join, hold: (Hold::Grid, Hold::Grid), live: None, alpha: 1.0 });
+}
+
+/// The figure of a point on the map (round 16): the system's 9 by 9 glyph at a pitch of its
+/// own, each dot a disc, centred on (cx, cy). `pitch` 1.7 in a marker of 40, 2 when chosen.
+pub fn figure(canvas: &mut Canvas, name: &str, cx: f32, cy: f32, pitch: f32, color: Color) {
+    let Some(rows) = art::symbol(name) else { return };
+    let columns = rows.iter().fold(0u16, |all, row| all | row);
+    if columns == 0 {
+        return;
+    }
+    let (x0, x1) = (columns.trailing_zeros() as f32, (15 - columns.leading_zeros()) as f32);
+    let y0 = rows.iter().position(|&row| row != 0).unwrap() as f32;
+    let y1 = rows.iter().rposition(|&row| row != 0).unwrap() as f32;
+    let (left, top) = (cx - (x0 + x1 + 1.0) / 2.0 * pitch, cy - (y0 + y1 + 1.0) / 2.0 * pitch);
+    for (row, mask) in rows.iter().enumerate() {
+        for col in 0..9 {
+            if mask >> col & 1 == 1 {
+                canvas.circle((left + (col as f32 + 0.5) * pitch) * SCALE, (top + (row as f32 + 0.5) * pitch) * SCALE, pitch * art::DOT_ROUND / 2.0 * SCALE, color);
             }
         }
     }
 }
 
-/// Continuous marker drawings on the moving map use the handoff's 24-unit grid.
-pub fn map_symbol(cv: &mut Canvas, name: &str, x: f32, y: f32, side: f32, color: Color) {
-    let unit = side / 24.0;
-    let width = 1.9 * unit * SCALE / (unit * 1.6).sqrt();
-    for stroke in art::marker(name) {
-        for pair in stroke.windows(2) {
-            let point = |(a, b): (f32, f32)| {
-                (
-                    (x + (a - 12.) * unit) * SCALE,
-                    (y + (b - 12.) * unit) * SCALE,
-                )
-            };
-            let (ax, ay) = point(pair[0]);
-            let (bx, by) = point(pair[1]);
-            cv.line(ax, ay, bx, by, width, color);
-        }
-    }
-}
-
+/// Dot numerals (timers, counters): 7 rows, glyphs one column apart. They stay dots.
 pub fn numerals(canvas: &mut Canvas, value: &str, mut x: f32, y: f32, height: f32, color: Color) {
-    let pitch = height / 7.;
-    let radius = pitch * SCALE * art::FINE_DOT_DIAMETER / 2.;
+    let shape = look().settings.get("dots");
     for ch in value.chars() {
         let Some((width, rows)) = art::numeral(ch) else {
             continue;
         };
-        for (row, mask) in rows.iter().enumerate() {
-            for col in 0..width {
-                if mask & (1 << col) != 0 {
-                    canvas.circle(
-                        (x + (col as f32 + 0.5) * pitch) * SCALE,
-                        (y + (row as f32 + 0.5) * pitch) * SCALE,
-                        radius,
-                        color,
-                    )
-                }
-            }
-        }
-        x += (width as f32 + 1.) * pitch;
-    }
-}
-pub fn application_picture(
-    canvas: &mut Canvas,
-    name: &str,
-    frame: usize,
-    x: f32,
-    y: f32,
-    side: f32,
-    color: Color,
-) {
-    if side <= size::ICON_LG {
-        if let Some(rows) = art::small(name) {
-            dots(canvas, rows, x, y, side, color);
-            return;
-        }
-    }
-    if let Some((_, frames)) = art::film(name) {
-        dots(canvas, &frames[frame % frames.len()], x, y, side, color);
+        let (_, _, taken, _) = matrix(canvas, &widen(rows), width, x, y, height, color, Dots { shape, join: "", hold: (Hold::Grid, Hold::Grid), live: None, alpha: 1.0 });
+        x += taken / width as f32 * (width as f32 + 1.0);
     }
 }
 
-/// Play a tile's film once, slowing to rest. Home waits three seconds between plays.
-pub fn film_frame(name: &str, elapsed_ms: f64, running: bool) -> usize {
-    let Some((fps, frames)) = art::film(name) else {
+/// The width of a line of dot numerals `height` high.
+pub fn numerals_width(value: &str, height: f32) -> f32 {
+    let pitch = layout(look().settings.get("dots"), height, 5, 7).pitch;
+    let cols: usize = value.chars().filter_map(art::numeral).map(|(w, _)| w + 1).sum();
+    (cols.saturating_sub(1)) as f32 * pitch
+}
+
+/// The picture an application's name stands for now: Notes has five to choose from.
+pub fn picture_name(name: &str) -> String {
+    let choice = look().settings.get("notesIcon");
+    if name == "notes" && choice != "page" { format!("notes-{choice}") } else { name.to_string() }
+}
+
+/// An application's picture in a box `side` square whose top left is (x, y), held where
+/// `hold` says by what is lit in its rest frame. At 32 and under it is the 9 by 9 form, one
+/// still picture; above, the film's frame `frame`. In the pixel theme it is cut in pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, hold: (Hold, Hold), color: Color, live: Option<&Live>) {
+    let name = picture_name(name);
+    let settings = &look().settings;
+    let pixel = settings.is("iconTheme", "pixel") && name != "build";
+    let fine = pixel && settings.is("pixelGrid", "fine");
+    let join = match settings.get("join") {
+        "chosen" => art::join_chosen(&name),
+        other => other,
+    };
+    let how = Dots { shape: if pixel { "pixel" } else { settings.get("dots") }, join: if pixel { "" } else { join }, hold, live: if pixel { None } else { live }, alpha: 1.0 };
+    // The optical move is worked out once, from the rest frame, so a film does not wander:
+    // draw nothing for it, only measure, then draw the frame asked for at that place.
+    let mut at = |rows: &[u32], rest: &[u32], cols: usize| {
+        let (rx, ry, _, _) = matrix(&mut Canvas::new(1, 1), rest, cols, x, y, side, color, how);
+        let l = layout(how.shape, side, cols, rows.len());
+        matrix(canvas, rows, cols, rx, ry - (side - l.height) / 2.0, side, color, Dots { hold: (Hold::Grid, Hold::Grid), ..how });
+    };
+    if side <= size::ICON_LG {
+        if let Some((_, frames)) = art::small_film(&name).filter(|_| frame > 0) {
+            let (now, rest) = (widen(&frames[frame % frames.len()]), widen(&frames[0]));
+            if fine {
+                at(&fine_grid(&now, 9), &fine_grid(&rest, 9), 17);
+            } else {
+                at(&now, &rest, 9);
+            }
+            return;
+        }
+        if fine {
+            if let Some(rows) = art::pixel_small(&name) {
+                at(rows, rows, 17);
+                return;
+            }
+        }
+        if let Some(rows) = art::small(&name) {
+            let rows = widen(rows);
+            at(&rows, &rows, 9);
+            return;
+        }
+    }
+    if fine {
+        if let Some(frames) = art::pixel_film(&name) {
+            at(&frames[frame % frames.len()], &frames[0], 31);
+            return;
+        }
+    }
+    if let Some((_, frames)) = art::film(&name) {
+        at(&widen(&frames[frame % frames.len()]), &widen(&frames[0]), 16);
+    }
+}
+
+/// An application's picture with its grid at (x, y), not moved: for boxes that centre it.
+pub fn application_picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, color: Color) {
+    picture(canvas, name, frame, x, y, side, (Hold::Grid, Hold::Grid), color, None)
+}
+
+/// Which frame of a film shows `elapsed_ms` after it began. Played once it slows into its
+/// rest pose and, on Home, waits `rest_ms` before playing again (3 s; 0 = once only).
+/// While its application is doing something it loops frames 1 … n − 1 at a constant rate.
+pub fn film_frame_with(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64) -> usize {
+    let name = picture_name(name);
+    let Some((fps, frames)) = art::film(&name) else {
         return 0;
     };
     let count = frames.len();
     if count < 2 || elapsed_ms < 0.0 {
         return 0;
     }
-    let interval = 1000.0 / fps as f64;
-    if running || matches!(name, "notes" | "browser") {
+    let interval = 1000.0 / fps;
+    // Two films never stop: the browser's globe and the picture of Notes (TURNING in os/shell.js).
+    if running || name.starts_with("notes") || name == "browser" {
         return 1 + (elapsed_ms / interval) as usize % (count - 1);
     }
     let duration = |i: usize| interval * (1.0 + 2.2 * (i as f64 / count as f64).powi(3));
-    let cycle = (0..count).map(duration).sum::<f64>() + 3000.0;
-    let mut t = elapsed_ms % cycle;
-    for i in 0..count {
+    let once = (1..count).map(duration).sum::<f64>();
+    let mut t = if rest_ms > 0.0 { elapsed_ms % (once + rest_ms) } else { elapsed_ms };
+    for i in 1..count {
         t -= duration(i);
         if t < 0.0 {
             return i;
         }
     }
     0
+}
+
+pub fn film_frame(name: &str, elapsed_ms: f64, running: bool) -> usize {
+    let rest = if look().settings.is("motion", "always") { 3000.0 } else { 0.0 };
+    film_frame_with(name, elapsed_ms, running, rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn square_dots_follow_the_examples_of_the_handoff() {
+        // pitch 3 → 2, pitch 4 → 2.5, pitch 6 → 4 (HANDOFF 4.4). At pitch 2 the handoff's prose
+        // says 1.5; the reference's own rule (dotLayout: never more than pitch − 1) gives 1,
+        // and the reference pictures are drawn by that rule.
+        for (side, rows, pitch, dot) in [(32.0, 16, 2.0, 1.0), (48.0, 16, 3.0, 2.0), (64.0, 16, 4.0, 2.5), (96.0, 16, 6.0, 4.0)] {
+            let l = layout("square", side, 16, rows);
+            assert_eq!((l.pitch, l.size), (pitch, dot));
+        }
+        let round = layout("round", 48.0, 16, 16);
+        assert!((round.size - 2.16).abs() < 1e-4 && (round.inset - 0.42).abs() < 1e-4);
+    }
+
+    #[test]
+    fn runs_melt_into_lines_the_longest_first() {
+        // ####
+        // #...
+        let rows = [0b1111u32, 0b0001];
+        let lit = |x: i32, y: i32| rows[y as usize] >> x & 1 == 1;
+        let (state, reach) = join_runs(&lit, 4, 2, "lines");
+        assert_eq!(state, vec![1, 2, 2, 2, 1, 0, 0, 0]);
+        assert_eq!(reach[0], (3, 0));
+        // strokes take only runs of four or more; slats only columns
+        let (state, _) = join_runs(&lit, 4, 2, "slats");
+        assert_eq!(state, vec![1, 1, 1, 1, 2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_line_of_dots_is_a_line_of_pixels_on_the_fine_grid() {
+        assert_eq!(fine_grid(&[0b111], 3), vec![0b11111]);
+        // a diagonal stays a diagonal
+        assert_eq!(fine_grid(&[0b01, 0b10], 2), vec![0b001, 0b010, 0b100]);
+    }
+
+    #[test]
+    fn a_film_played_once_comes_to_rest_and_plays_again_after_three_seconds() {
+        look::wear(look::Settings::default());
+        assert_eq!(film_frame_with("music", 0.0, false, 3000.0), 1);
+        assert_eq!(film_frame_with("music", 1.0e5, false, 0.0), 0);
+        assert!(film_frame_with("music", 500.0, true, 0.0) >= 1);
+    }
+
+    #[test]
+    fn a_sound_runs_outward_through_a_picture() {
+        let mut live = Live::default();
+        for _ in 0..3 {
+            live.push(1.0, 0.033);
+        }
+        assert!(live.swell(0.0) > live.swell(1.0));
+        live.stop();
+        assert!(!live.active());
+    }
 }

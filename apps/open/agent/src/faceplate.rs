@@ -2,7 +2,7 @@ use super::{Activity, Agent};
 use violet::{
     faceplate::{
         self as fp,
-        tokens::{text, theme::ash::dark as c},
+        tokens,
         Typography,
     },
     keyboard::{Key, Keyboard},
@@ -81,7 +81,7 @@ impl Composer {
                 continue;
             }
             row.push(ch);
-            if f.width(text::BODY, &row) > 312. && row.len() > ch.len_utf8() {
+            if f.width(fp::t().body, &row) > 312. && row.len() > ch.len_utf8() {
                 row.pop();
                 if let Some(space) = row.rfind(' ') {
                     let tail = row.split_off(space + 1);
@@ -110,7 +110,7 @@ impl Composer {
         self.attachments
             .iter()
             .map(|&i| {
-                let w = f.width(text::CAPTION, ATTACHMENTS[i].1) + 26.;
+                let w = f.width(fp::t().caption, ATTACHMENTS[i].1) + 26.;
                 let pos = (i, x, w);
                 x += w + 4.;
                 pos
@@ -140,7 +140,7 @@ fn lines(f: &Typography, t: &str, width: f32) -> Vec<String> {
             } else {
                 format!("{line} {word}")
             };
-            if !line.is_empty() && f.width(text::BODY, &next) > width {
+            if !line.is_empty() && f.width(fp::t().body, &next) > width {
                 out.push(std::mem::take(&mut line));
                 line = word.into()
             } else {
@@ -152,14 +152,14 @@ fn lines(f: &Typography, t: &str, width: f32) -> Vec<String> {
     out
 }
 pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
-    cv.fill(cv.bounds(), c::KEY_WELL);
+    cv.fill(cv.bounds(), fp::look().opposite.key_well);
     f.label(
         cv,
-        text::READOUT_MD,
+        fp::t().readout_md,
         "Pair with your Mac",
         24.,
         52.,
-        c::INK_1,
+        fp::look().opposite.ink_1,
     );
     let relay = if a.relay_up {
         "Relay connected"
@@ -171,41 +171,41 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
     } else if let Some(inv) = &a.invitation {
         f.label(
             cv,
-            text::HEADING,
+            fp::t().heading,
             &format!("Pairing with {}", inv.name),
             24.,
             300.,
-            c::INK_1,
+            fp::look().opposite.ink_1,
         );
     } else {
         super::draw_qr(cv, &a.pairing_url(), fp::bounds(40., 150., 280., 280.));
         f.label(
             cv,
-            text::HEADING,
+            fp::t().heading,
             "Open Violet Agent on your Mac",
             24.,
             470.,
-            c::INK_1,
+            fp::look().opposite.ink_1,
         );
         f.label(
             cv,
-            text::BODY,
+            fp::t().body,
             "Show it this code to pair.",
             24.,
             505.,
-            c::INK_2,
+            fp::look().opposite.ink_2,
         );
     }
-    f.label(cv, text::CAPTION, relay, 24., 550., c::INK_2);
+    f.label(cv, fp::t().caption, relay, 24., 550., fp::look().opposite.ink_2);
     let button = |cv: &mut Canvas, r: violet::Rect, label: &str, fill, ink| {
         fp::plate(cv, r, fill);
-        let x = (r.x0 + r.x1) as f32 / (2. * fp::SCALE) - f.width(text::LABEL, label) / 2.;
+        let x = (r.x0 + r.x1) as f32 / (2. * fp::SCALE) - f.width(fp::t().label, label) / 2.;
         f.label(
             cv,
-            text::LABEL,
+            fp::t().label,
             label,
             x,
-            (r.y0 + r.y1) as f32 / (2. * fp::SCALE) - text::LABEL.line / 2.,
+            (r.y0 + r.y1) as f32 / (2. * fp::SCALE) - fp::t().label.line / 2.,
             ink,
         );
     };
@@ -218,8 +218,8 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
         } else {
             "Scan the Mac’s code"
         },
-        c::LEVEL_SOFT,
-        c::INK_1,
+        fp::look().opposite.level_soft,
+        fp::look().opposite.ink_1,
     );
     if a.emulator && !scan {
         button(
@@ -230,36 +230,36 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
             } else {
                 "Connect to this Mac"
             },
-            c::STRONG,
-            c::ON_STRONG,
+            fp::look().opposite.strong,
+            fp::look().opposite.on_strong,
         );
     }
     if !a.status.is_empty() {
         cv.set_clip(fp::bounds(24., 103., 312., 30.));
-        f.label(cv, text::CAPTION, &a.status, 24., 105., c::INK_2);
+        f.label(cv, fp::t().caption, &a.status, 24., 105., fp::look().opposite.ink_2);
         cv.reset_clip();
     }
 }
 pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
-    cv.fill(cv.bounds(), c::KEY_WELL);
+    cv.fill(cv.bounds(), fp::look().opposite.key_well);
     let edit = &a.composer;
     let rows = edit.field_rows(f);
     let top = edit.plate_y(rows.len());
     let tools_y = edit.tool_y();
     let field_y = edit.field_y(rows.len());
-    square(cv, 12., 40., 48., "chevron-up", c::LEVEL_SOFT, c::INK_1);
-    square(cv, 300., 40., 48., "plus", c::LEVEL_SOFT, c::INK_1);
+    square(cv, 12., 40., 48., "chevron-up", fp::look().opposite.level_soft, fp::look().opposite.ink_1);
+    square(cv, 300., 40., 48., "plus", fp::look().opposite.level_soft, fp::look().opposite.ink_1);
     if a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none() {
         let y = if edit.typing { 128. } else { 334. };
-        f.label(cv, text::READOUT_MD, "Ask,", 24., y, c::INK_1);
-        f.label(cv, text::READOUT_MD, "or say what", 24., y + 48., c::INK_3);
-        f.label(cv, text::READOUT_MD, "to build", 24., y + 96., c::INK_3);
+        f.label(cv, fp::t().readout_md, "Ask,", 24., y, fp::look().opposite.ink_1);
+        f.label(cv, fp::t().readout_md, "or say what", 24., y + 48., fp::look().opposite.ink_3);
+        f.label(cv, fp::t().readout_md, "to build", 24., y + 96., fp::look().opposite.ink_3);
         for (i, (one, two)) in TIPS.iter().enumerate() {
             let x = 12. + 170. * (i % 2) as f32;
             let sy = y + 160. + 85. * (i / 2) as f32;
-            fp::plate(cv, fp::bounds(x, sy, 166., 81.), c::LEVEL_SOFT);
-            f.label(cv, text::LABEL, one, x + 16., sy + 12., c::INK_1);
-            f.label(cv, text::LABEL, two, x + 16., sy + 32., c::INK_1)
+            fp::plate(cv, fp::bounds(x, sy, 166., 81.), fp::look().opposite.level_soft);
+            f.label(cv, fp::t().label, one, x + 16., sy + 12., fp::look().opposite.ink_1);
+            f.label(cv, fp::t().label, two, x + 16., sy + 32., fp::look().opposite.ink_1)
         }
     } else {
         let mut bottom = top - 20.;
@@ -278,16 +278,16 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
             bottom -= h;
             let left = if who { 68. } else { 24. };
             if who {
-                fp::plate(cv, fp::bounds(52., bottom, 296., h), c::LEVEL_SOFT)
+                fp::plate(cv, fp::bounds(52., bottom, 296., h), fp::look().opposite.level_soft)
             }
             for (i, row) in wrapped.iter().enumerate() {
                 f.label(
                     cv,
-                    text::BODY,
+                    fp::t().body,
                     row,
                     left,
                     bottom + 12. + i as f32 * 24.,
-                    c::INK_1,
+                    fp::look().opposite.ink_1,
                 )
             }
             bottom -= 8.;
@@ -297,18 +297,18 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         }
         cv.reset_clip();
     }
-    fp::plate(cv, fp::bounds(12., top, 336., tools_y + 40. - top), c::LEVEL_SOFT);
+    fp::plate(cv, fp::bounds(12., top, 336., tools_y + 40. - top), fp::look().opposite.level_soft);
     for (index, x, w) in edit.chips(f) {
-        fp::plate(cv, fp::bounds(x, top + 8., w, 24.), c::RECESS);
+        fp::plate(cv, fp::bounds(x, top + 8., w, 24.), fp::look().opposite.recess);
         f.label(
             cv,
-            text::CAPTION,
+            fp::t().caption,
             ATTACHMENTS[index].1,
             x + 6.,
             top + 11.,
-            c::INK_1,
+            fp::look().opposite.ink_1,
         );
-        fp::icon(cv, "close", x + w - 15., top + 14., 10., c::INK_2);
+        fp::icon(cv, "close", x + w - 15., top + 14., 10., fp::look().opposite.ink_2);
     }
     cv.set_clip(fp::bounds(24., field_y, 312., 24. * rows.len() as f32));
     let entry = edit
@@ -343,19 +343,19 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
             cv.round_rect(
                 fp::bounds(24. + 5. * i as f32, field_y + 12. - h / 2., 3., h),
                 3.,
-                c::INK_1,
+                fp::look().opposite.ink_1,
             );
         }
-        f.label(cv, text::CAPTION, entry, 90., field_y + 3., c::INK_1);
+        f.label(cv, fp::t().caption, entry, 90., field_y + 3., fp::look().opposite.ink_1);
     } else if edit.draft.is_empty() {
-        f.label(cv, text::BODY, entry, 24., field_y, c::INK_3)
+        f.label(cv, fp::t().body, entry, 24., field_y, fp::look().opposite.ink_3)
     } else {
         for (i, row) in rows.iter().enumerate() {
-            f.label(cv, text::BODY, row, 24., field_y + 24. * i as f32, c::INK_1);
+            f.label(cv, fp::t().body, row, 24., field_y + 24. * i as f32, fp::look().opposite.ink_1);
         }
     }
     cv.reset_clip();
-    square(cv, 20., tools_y, 32., "plus", c::RECESS, c::INK_1);
+    square(cv, 20., tools_y, 32., "plus", fp::look().opposite.recess, fp::look().opposite.ink_1);
     square(
         cv,
         272.,
@@ -367,14 +367,14 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
             "mic"
         },
         if edit.dictation.is_some() {
-            c::STRONG
+            fp::look().opposite.strong
         } else {
-            c::RECESS
+            fp::look().opposite.recess
         },
         if edit.dictation.is_some() {
-            c::ON_STRONG
+            fp::look().opposite.on_strong
         } else {
-            c::INK_1
+            fp::look().opposite.ink_1
         },
     );
     square(
@@ -387,12 +387,12 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         } else {
             "arrow-up"
         },
-        c::ACCENT,
-        c::ON_ACCENT,
+        fp::look().opposite.accent,
+        fp::look().opposite.on_accent,
     );
     if a.home_session || a.speaking {
         let center = if a.speaking { 104. } else { 207. };
-        let color = if a.speaking { c::ACCENT } else { c::INK_1 };
+        let color = if a.speaking { fp::look().opposite.accent } else { fp::look().opposite.ink_1 };
         for (i, k) in [0.4, 0.7, 1., 0.75, 0.5].iter().enumerate() {
             let h = 4.
                 + (a.level.clamp(0., 1.) * 28.
@@ -410,7 +410,7 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         }
     }
     if !edit.message.is_empty() {
-        f.label(cv, text::CAPTION, &edit.message, 24., top - 22., c::INK_2)
+        f.label(cv, fp::t().caption, &edit.message, 24., top - 22., fp::look().opposite.ink_2)
     }
     if edit.typing {
         edit.keys.draw_dark(cv, fonts)
@@ -418,21 +418,20 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         fp::home_indicator(cv)
     }
     if edit.attachment_menu {
-        use violet::faceplate::palette as light;
         let start = tools_y - 180.;
-        fp::plate(cv, fp::bounds(20., start, 190., 176.), light::KEY_PRESSED);
+        fp::plate(cv, fp::bounds(20., start, 190., 176.), fp::b().key_pressed);
         for (i, (name, _, icon)) in ATTACHMENTS.iter().enumerate() {
             let y = start + i as f32 * 44.;
-            fp::icon(cv, icon, 36., y + 12., 20., light::INK_1);
-            f.label(cv, text::LABEL, name, 68., y + 12., light::INK_1);
+            fp::icon(cv, icon, 36., y + 12., 20., fp::g().ink_1);
+            f.label(cv, fp::t().label, name, 68., y + 12., fp::g().ink_1);
         }
     }
     if edit.menu {
         let labels = menu(a);
         for (i, label) in labels.iter().enumerate() {
             let y = 97. + 52. * i as f32;
-            fp::plate(cv, fp::bounds(92., y, 256., 48.), c::LEVEL_SOFT);
-            f.label(cv, text::BODY, label, 108., y + 12., c::INK_1)
+            fp::plate(cv, fp::bounds(92., y, 256., 48.), fp::look().opposite.level_soft);
+            f.label(cv, fp::t().body, label, 108., y + 12., fp::look().opposite.ink_1)
         }
     }
 }

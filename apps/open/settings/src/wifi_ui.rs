@@ -8,14 +8,38 @@ use violet::{mix, Canvas, Color, Fonts, Rect, H, W};
 use violet::keyboard::{self, Keyboard};
 
 // Swiss Editorial Light palette
-const BACKGROUND: Color = violet::faceplate::palette::CHASSIS;
-const PANEL: Color = violet::faceplate::palette::KEY;
-const INK: Color = violet::faceplate::palette::INK_1;
-const MUTED: Color = violet::faceplate::palette::INK_2;
-const ACCENT: Color = violet::faceplate::palette::ACCENT;
-const GREEN: Color = violet::faceplate::palette::ACTIVE;
-pub const ALERT: Color = violet::faceplate::palette::FAULT;
-const ROW_PRESSED: Color = violet::faceplate::palette::KEY_PRESSED;
+#[allow(non_snake_case)]
+fn BACKGROUND() -> Color {
+    violet::faceplate::g().chassis
+}
+#[allow(non_snake_case)]
+fn PANEL() -> Color {
+    violet::faceplate::b().key
+}
+#[allow(non_snake_case)]
+fn INK() -> Color {
+    violet::faceplate::g().ink_1
+}
+#[allow(non_snake_case)]
+fn MUTED() -> Color {
+    violet::faceplate::g().ink_2
+}
+#[allow(non_snake_case)]
+fn ACCENT() -> Color {
+    violet::faceplate::g().accent
+}
+#[allow(non_snake_case)]
+fn GREEN() -> Color {
+    violet::faceplate::g().active
+}
+#[allow(non_snake_case)]
+pub fn ALERT() -> Color {
+    violet::faceplate::g().fault
+}
+#[allow(non_snake_case)]
+fn ROW_PRESSED() -> Color {
+    violet::faceplate::b().key_pressed
+}
 
 fn swiss_slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
     c.round_rect(r, radius, bg);
@@ -150,7 +174,7 @@ pub fn max_scroll(rows: usize) -> i32 {
 }
 
 pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
-    c.fill(c.bounds(), BACKGROUND);
+    c.fill(c.bounds(), BACKGROUND());
     match v.page {
         Page::List => list(c, f, v),
         Page::Password { net, text, show, error } => password(c, f, v, net, text, *show, error.as_deref()),
@@ -160,7 +184,7 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
 }
 
 fn back(c: &mut Canvas, _f: &Fonts, v: &View, _label: &str) {
-    let ink = if v.pressed == Some(Hit::Home) { ACCENT } else { INK };
+    let ink = if v.pressed == Some(Hit::Home) { ACCENT() } else { INK() };
     super::faceplate::back_key(c, ink);
 
 }
@@ -186,7 +210,7 @@ fn spinner(c: &mut Canvas, cx: f32, cy: f32, r: f32, phase: f32, ink: Color) {
     for k in 0..8 {
         let a = -(k as f32) * PI / 4.0;
         let age = (lead - k).rem_euclid(8) as f32;
-        c.circle(cx + a.cos() * r, cy - a.sin() * r, r * 0.2, mix(ink, PANEL, age / 9.0));
+        c.circle(cx + a.cos() * r, cy - a.sin() * r, r * 0.2, mix(ink, PANEL(), age / 9.0));
     }
 }
 
@@ -196,13 +220,13 @@ fn check(c: &mut Canvas, cx: f32, cy: f32, ink: Color) {
 }
 
 fn list(c: &mut Canvas, old: &Fonts, v: &View) {
-    use violet::faceplate::{self as fp, palette, tokens::text, Typography};
+    use violet::faceplate::{self as fp, Typography};
     thread_local! { static TYPE: Typography = Typography::load(); }
     TYPE.with(|f| {
         back(c, old, v, "Settings");
-        f.label(c,text::READOUT_MD,"Wi-Fi",24.,96.,INK);
-        fp::plate(c,CARD,PANEL);
-        f.label(c,text::LABEL,"Wi-Fi",28.,190.,INK);
+        f.label(c,fp::t().readout_md,"Wi-Fi",24.,96.,INK());
+        fp::plate(c,CARD,PANEL());
+        f.label(c,fp::t().label,"Wi-Fi",28.,190.,INK());
         let status = if let Some(message)=v.message {message}
             else if v.busy==Some("leaving") {"Disconnecting…"}
             else if v.joining.is_some() {"Connecting…"}
@@ -210,36 +234,36 @@ fn list(c: &mut Canvas, old: &Fonts, v: &View) {
             else if v.state.connected!=0 {if v.connected_name.is_empty() {"Connected"} else {&v.connected_name}}
             else {"Not connected"};
         c.set_clip(fp::bounds(128.,172.,204.,56.));
-        f.label(c,text::CAPTION,status,(332.-f.width(text::CAPTION,status)).max(128.),192.,MUTED);
+        f.label(c,fp::t().caption,status,(332.-f.width(fp::t().caption,status)).max(128.),192.,MUTED());
         c.reset_clip();
-        f.label(c,text::CAPTION,"Networks",24.,251.,MUTED);
+        f.label(c,fp::t().caption,"Networks",24.,251.,MUTED());
         let bottom=(LIST_TOP+ROW_H*v.nets.len().max(1) as i32).min(LIST_BOTTOM);
         let group=Rect::new(24,LIST_TOP,W as i32-24,bottom);
-        fp::plate(c,group,PANEL);
+        fp::plate(c,group,PANEL());
         if v.nets.is_empty() {
-            f.label(c,text::LABEL,if v.busy==Some("scanning") {"Looking for networks…"} else {"No networks found"},28.,294.,MUTED);
+            f.label(c,fp::t().label,if v.busy==Some("scanning") {"Looking for networks…"} else {"No networks found"},28.,294.,MUTED());
         }
         for (i,net) in v.nets.iter().enumerate(){
             let row=row_rect(i,v.scroll);
             if !row.touches(group){continue;}
             c.set_clip(row.intersect(group));
             let y=row.y0 as f32 / 2.;
-            if v.pressed==Some(Hit::Row(i)){fp::plate(c,row,ROW_PRESSED);}
+            if v.pressed==Some(Hit::Row(i)){fp::plate(c,row,ROW_PRESSED());}
             let joined=v.state.is_joined(net);
-            let ink=if net.security==Security::Other {MUTED}else{INK};
-            fp::icon(c,"wifi",28.,y+18.,20.,if joined{palette::ACTIVE}else{MUTED});
+            let ink=if net.security==Security::Other {MUTED()}else{INK()};
+            fp::icon(c,"wifi",28.,y+18.,20.,if joined{fp::g().active}else{MUTED()});
             c.set_clip(group.intersect(fp::bounds(64.,y,172.,56.)));
-            f.label(c,text::LABEL,&net.name(),64.,y+18.,ink);
+            f.label(c,fp::t().label,&net.name(),64.,y+18.,ink);
             c.set_clip(row.intersect(group));
             let detail=if joined {"Connected"} else if v.joining==Some(net.id) {"Joining…"} else if v.is_saved(&net.ssid) {"Saved"}
                 else if net.security==Security::Open {"open"} else {"secured"};
-            f.label(c,text::CAPTION,detail,304.-f.width(text::CAPTION,detail),y+20.,MUTED);
-            fp::icon(c,if joined{"check"}else{"chevron-right"},316.,y+20.,16.,MUTED);
+            f.label(c,fp::t().caption,detail,304.-f.width(fp::t().caption,detail),y+20.,MUTED());
+            fp::icon(c,if joined{"check"}else{"chevron-right"},316.,y+20.,16.,MUTED());
         }
         c.reset_clip();
         let scan=scan_rect(v.nets.len());
-        fp::plate(c,scan,if v.pressed==Some(Hit::Scan){ROW_PRESSED}else{PANEL});
-        f.label(c,text::LABEL,if v.busy==Some("scanning"){"Scanning…"}else{"Scan again"},28.,scan.y0 as f32/2.+18.,INK);
+        fp::plate(c,scan,if v.pressed==Some(Hit::Scan){ROW_PRESSED()}else{PANEL()});
+        f.label(c,fp::t().label,if v.busy==Some("scanning"){"Scanning…"}else{"Scan again"},28.,scan.y0 as f32/2.+18.,INK());
         fp::home_indicator(c);
     });
 }
@@ -247,11 +271,11 @@ fn list(c: &mut Canvas, old: &Fonts, v: &View) {
 fn password(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, text: &str, show: bool, error: Option<&str>) {
     back(c, f, v, "‹ Back");
     let title = f.bold(44.0);
-    title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 180, INK);
-    f.medium(26.0).draw(c, "Enter the network's password", 42, 240, MUTED);
+    title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 180, INK());
+    f.medium(26.0).draw(c, "Enter the network's password", 42, 240, MUTED());
 
-    c.round_rect(FIELD, 24.0, ACCENT);
-    c.round_rect(FIELD.inset(3), 22.0, PANEL);
+    c.round_rect(FIELD, 24.0, ACCENT());
+    c.round_rect(FIELD.inset(3), 22.0, PANEL());
     let face = f.medium(38.0);
     let shown: String = if show { text.to_string() } else { "•".repeat(text.chars().count()) };
     // Keep the end of a long password (where the caret is) in view.
@@ -262,22 +286,22 @@ fn password(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, text: &str, show
     }
     let visible: String = visible.into_iter().collect();
     let base = FIELD.y0 + 70;
-    let end = face.draw(c, &visible, FIELD.x0 + 28, base, INK);
+    let end = face.draw(c, &visible, FIELD.x0 + 28, base, INK());
     if v.joining.is_none() {
-        c.fill(Rect::new(end + 3, base - 36, end + 6, base + 8), ACCENT);
+        c.fill(Rect::new(end + 3, base - 36, end + 6, base + 8), ACCENT());
     }
-    let bg = if v.pressed == Some(Hit::Show) { ROW_PRESSED } else { BACKGROUND };
-    violet::button(c, &f.medium(26.0), SHOW, if show { "Hide" } else { "Show" }, bg, INK);
+    let bg = if v.pressed == Some(Hit::Show) { ROW_PRESSED() } else { BACKGROUND() };
+    violet::button(c, &f.medium(26.0), SHOW, if show { "Hide" } else { "Show" }, bg, INK());
 
     let n = text.len();
     // WPA3-only networks take shorter passwords; WPA2 (and transition mode,
     // which WPA2 devices join too) at least 8.
     let least = if net.security == Security::Wpa3 { 1 } else { 8 };
     let (hint, tint) = match error {
-        Some(e) => (e.to_string(), ALERT),
-        None if n > 0 && n < least => (format!("{} more character{} at least", least - n, if least - n == 1 { "" } else { "s" }), MUTED),
-        None if net.security == Security::Wpa3 => ("WPA3 network: up to 63 characters".to_string(), MUTED),
-        None => (format!("{} passwords have 8 to 63 characters", net.security.label()), MUTED),
+        Some(e) => (e.to_string(), ALERT()),
+        None if n > 0 && n < least => (format!("{} more character{} at least", least - n, if least - n == 1 { "" } else { "s" }), MUTED()),
+        None if net.security == Security::Wpa3 => ("WPA3 network: up to 63 characters".to_string(), MUTED()),
+        None => (format!("{} passwords have 8 to 63 characters", net.security.label()), MUTED()),
     };
     let small = f.medium(25.0);
     small.draw(c, &small.fit(&hint, W as i32 - 90), 44, 440, tint);
@@ -285,17 +309,17 @@ fn password(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, text: &str, show
     let ready = if net.security == Security::Wpa3 { violet::wifi::valid_sae_password(text) } else { violet::wifi::valid_passphrase(text) };
     let joining = v.joining.is_some();
     let (bg, ink) = if joining || !ready {
-        (PANEL, MUTED)
+        (PANEL(), MUTED())
     } else if v.pressed == Some(Hit::Connect) {
-        (mix(ACCENT, BACKGROUND, 0.25), BACKGROUND)
+        (mix(ACCENT(), BACKGROUND(), 0.25), BACKGROUND())
     } else {
-        (ACCENT, BACKGROUND)
+        (ACCENT(), BACKGROUND())
     };
     violet::button(c, &f.bold(36.0), CONNECT, if joining { "Connecting…" } else { "Connect" }, bg, ink);
     if joining {
-        spinner(c, (CONNECT.x1 - 60) as f32, (CONNECT.y0 + CONNECT.height() / 2) as f32, 20.0, v.phase, INK);
+        spinner(c, (CONNECT.x1 - 60) as f32, (CONNECT.y0 + CONNECT.height() / 2) as f32, 20.0, v.phase, INK());
         if let Some(m) = v.message {
-            small.centered(c, m, 0, W as i32, CONNECT.y1 + 50, MUTED);
+            small.centered(c, m, 0, W as i32, CONNECT.y1 + 50, MUTED());
         }
     }
     if keyboard::TOP > CONNECT.y1 {
@@ -306,13 +330,13 @@ fn password(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, text: &str, show
 fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     back(c, f, v, "‹ Back");
     let title = f.bold(44.0);
-    title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 180, INK);
+    title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 180, INK());
     let here = v.state.is_joined(net);
     let line = f.medium(30.0);
     let mut y = 270;
     let mut row = |c: &mut Canvas, label: &str, value: &str| {
-        f.medium(24.0).draw(c, label, 44, y, MUTED);
-        line.draw(c, &line.fit(value, W as i32 - 300), 260, y, INK);
+        f.medium(24.0).draw(c, label, 44, y, MUTED());
+        line.draw(c, &line.fit(value, W as i32 - 300), 260, y, INK());
         y += 64;
     };
     row(c, "Status", if here { "Connected" } else { "Not connected" });
@@ -323,19 +347,19 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     row(c, secret, if v.is_saved(&net.ssid) { "Saved on this phone" } else { "Not saved" });
     let busy = v.busy.is_some();
     if here {
-        let bg = if v.pressed == Some(Hit::Disconnect) { ROW_PRESSED } else { PANEL };
-        violet::button(c, &f.bold(34.0), DISCONNECT, if v.busy == Some("leaving") { "Disconnecting…" } else { "Disconnect" }, bg, if busy { MUTED } else { INK });
+        let bg = if v.pressed == Some(Hit::Disconnect) { ROW_PRESSED() } else { PANEL() };
+        violet::button(c, &f.bold(34.0), DISCONNECT, if v.busy == Some("leaving") { "Disconnecting…" } else { "Disconnect" }, bg, if busy { MUTED() } else { INK() });
     }
     if v.is_saved(&net.ssid) {
-        let bg = if v.pressed == Some(Hit::Forget) { ROW_PRESSED } else { PANEL };
-        violet::button(c, &f.bold(34.0), FORGET, "Forget network", bg, if busy { MUTED } else { ALERT });
+        let bg = if v.pressed == Some(Hit::Forget) { ROW_PRESSED() } else { PANEL() };
+        violet::button(c, &f.bold(34.0), FORGET, "Forget network", bg, if busy { MUTED() } else { ALERT() });
     }
 }
 
 fn enterprise(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, form: &Form, error: Option<&str>) {
     back(c, f, v, "‹ Back");
     let title = f.bold(44.0);
-    title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 168, INK);
+    title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 168, INK());
     let (label, value) = (f.medium(22.0), f.medium(32.0));
     let name = |i: Option<usize>| i.and_then(|i| form.certs.get(i)).map_or("None installed".to_string(), |c| c.name.clone());
     for (i, field) in FIELDS.iter().enumerate() {
@@ -343,10 +367,10 @@ fn enterprise(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, form: &Form, e
         let focused = form.focus == Some(*field);
         let pressed = v.pressed == Some(Hit::Field(i));
         if focused {
-            c.round_rect(r, 22.0, ACCENT);
-            c.round_rect(r.inset(3), 20.0, PANEL);
+            c.round_rect(r, 22.0, ACCENT());
+            c.round_rect(r.inset(3), 20.0, PANEL());
         } else {
-            swiss_slab(c, r, 20.0, if pressed { ROW_PRESSED } else { PANEL });
+            swiss_slab(c, r, 20.0, if pressed { ROW_PRESSED() } else { PANEL() });
         }
         let (caption, text, typed) = match field {
             Field::Method => ("METHOD · TAP TO CHANGE", if form.tls { "EAP-TLS (client certificate)".to_string() } else { "PEAP (identity and password)".to_string() }, false),
@@ -356,31 +380,31 @@ fn enterprise(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, form: &Form, e
             Field::Server => ("SERVER NAME (ON ITS CERTIFICATE)", form.server.clone(), true),
             Field::Authority => ("CERTIFICATE AUTHORITY · TAP FOR THE NEXT", name(form.authority), false),
         };
-        label.draw(c, caption, r.x0 + 24, r.y0 + 32, MUTED);
+        label.draw(c, caption, r.x0 + 24, r.y0 + 32, MUTED());
         let shown = value.fit(&text, r.width() - 60);
-        let end = value.draw(c, &shown, r.x0 + 24, r.y0 + 78, INK);
+        let end = value.draw(c, &shown, r.x0 + 24, r.y0 + 78, INK());
         if typed && focused && v.joining.is_none() {
-            c.fill(Rect::new(end + 3, r.y0 + 46, end + 6, r.y0 + 84), ACCENT);
+            c.fill(Rect::new(end + 3, r.y0 + 46, end + 6, r.y0 + 84), ACCENT());
         }
     }
     let small = f.medium(24.0);
     let hint = match error {
-        Some(e) => (e.to_string(), ALERT),
-        None if form.certs.is_empty() => ("Put the network's CA certificate in /data/certificates first".to_string(), ALERT),
-        None => ("The server must prove this name and authority".to_string(), MUTED),
+        Some(e) => (e.to_string(), ALERT()),
+        None if form.certs.is_empty() => ("Put the network's CA certificate in /data/certificates first".to_string(), ALERT()),
+        None => ("The server must prove this name and authority".to_string(), MUTED()),
     };
     small.draw(c, &small.fit(&hint.0, W as i32 - 90), 44, FORM_CONNECT.y0 - 22, hint.1);
     let joining = v.joining.is_some();
     let (bg, ink) = if joining || !form.ready() {
-        (PANEL, MUTED)
+        (PANEL(), MUTED())
     } else if v.pressed == Some(Hit::Connect) {
-        (mix(ACCENT, BACKGROUND, 0.25), BACKGROUND)
+        (mix(ACCENT(), BACKGROUND(), 0.25), BACKGROUND())
     } else {
-        (ACCENT, BACKGROUND)
+        (ACCENT(), BACKGROUND())
     };
     violet::button(c, &f.bold(36.0), FORM_CONNECT, if joining { "Connecting…" } else { "Connect" }, bg, ink);
     if joining {
-        spinner(c, (FORM_CONNECT.x1 - 60) as f32, (FORM_CONNECT.y0 + FORM_CONNECT.height() / 2) as f32, 20.0, v.phase, INK);
+        spinner(c, (FORM_CONNECT.x1 - 60) as f32, (FORM_CONNECT.y0 + FORM_CONNECT.height() / 2) as f32, 20.0, v.phase, INK());
     }
     if form.focus.is_some() {
         v.keyboard.draw(c, f);

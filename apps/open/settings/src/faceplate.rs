@@ -1,11 +1,11 @@
 use super::pages::{Section, Status};
 use violet::{
-    faceplate::{self as fp, palette as c, tokens::text, Typography},
+    faceplate::{self as fp, Typography},
     keyboard::{Key, Keyboard, TOP},
     Canvas, Fonts,
 };
 pub fn back_key(cv: &mut Canvas, ink: u32) {
-    fp::plate(cv, fp::bounds(12., 44., 32., 32.), c::KEY);
+    fp::plate(cv, fp::bounds(12., 44., 32., 32.), fp::b().key);
     fp::icon(cv, "chevron-left", 20., 52., 16., ink);
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -265,52 +265,52 @@ impl Menu {
     }
     pub fn draw(&self, cv: &mut Canvas, s: &Status, old: &Fonts) {
         let f = &self.fonts;
-        cv.fill(cv.bounds(), c::CHASSIS);
+        cv.fill(cv.bounds(), fp::g().chassis);
         if let Some(page) = self.detail {
-            fp::plate(cv, fp::bounds(12., 44., 32., 32.), c::KEY);
-            fp::icon(cv, "chevron-left", 20., 52., 16., c::INK_1);
-            f.label(cv, text::READOUT_MD, title(page), 24., 100., c::INK_1);
+            fp::plate(cv, fp::bounds(12., 44., 32., 32.), fp::b().key);
+            fp::icon(cv, "chevron-left", 20., 52., 16., fp::g().ink_1);
+            f.label(cv, fp::t().readout_md, title(page), 24., 100., fp::g().ink_1);
             let info = |cv: &mut Canvas, name: &str, value: &str, y: f32| {
-                f.label(cv, text::LABEL, name, 28., y + 18., c::INK_1);
+                f.label(cv, fp::t().label, name, 28., y + 18., fp::g().ink_1);
                 f.label(
                     cv,
-                    text::LABEL,
+                    fp::t().label,
                     value,
-                    320. - f.width(text::LABEL, value),
+                    320. - f.width(fp::t().label, value),
                     y + 18.,
-                    c::INK_2,
+                    fp::g().ink_2,
                 );
             };
             match page {
                 Action::Home => {
-                    f.label(cv, text::CAPTION, "Layout", 24., 172., c::INK_2);
-                    fp::plate(cv, fp::bounds(12., 196., 336., 48.), c::RECESS);
+                    f.label(cv, fp::t().caption, "Layout", 24., 172., fp::g().ink_2);
+                    fp::plate(cv, fp::bounds(12., 196., 336., 48.), fp::g().recess);
                     for (i, name) in ["bento", "index"].iter().enumerate() {
                         let x = 16. + 164. * i as f32;
                         if self.index == (i == 1) {
-                            cv.round_rect(fp::bounds(x, 200., 164., 40.), 8., c::KEY);
+                            cv.round_rect(fp::bounds(x, 200., 164., 40.), 8., fp::b().key);
                         }
                         f.label(
                             cv,
-                            text::LABEL,
+                            fp::t().label,
                             name,
-                            x + 82. - f.width(text::LABEL, name) / 2.,
+                            x + 82. - f.width(fp::t().label, name) / 2.,
                             210.,
-                            c::INK_1,
+                            fp::g().ink_1,
                         )
                     }
                     f.label(
                         cv,
-                        text::CAPTION,
+                        fp::t().caption,
                         "Hold a tile on Home to change its size or move it.",
                         24.,
                         252.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     );
-                    fp::plate(cv, fp::bounds(12., 292., 336., 56.), c::KEY);
-                    f.label(cv, text::LABEL, "Edit Home", 28., 310., c::INK_1);
-                    fp::icon(cv, "chevron-right", 316., 312., 16., c::INK_2);
-                    fp::plate(cv, fp::bounds(12., 372., 336., 280.), c::KEY);
+                    fp::plate(cv, fp::bounds(12., 292., 336., 56.), fp::b().key);
+                    f.label(cv, fp::t().label, "Edit Home", 28., 310., fp::g().ink_1);
+                    fp::icon(cv, "chevron-right", 316., 312., 16., fp::g().ink_2);
+                    fp::plate(cv, fp::bounds(12., 372., 336., 280.), fp::b().key);
                     for (i, (name, value)) in [
                         ("Shape of a dot", "Fine"),
                         ("Where dots sit", "Grid"),
@@ -325,77 +325,77 @@ impl Menu {
                     }
                 }
                 Action::Agent => {
-                    fp::plate(cv, fp::bounds(12., 172., 336., 68.), c::KEY);
-                    f.label(cv, text::LABEL, "Agent", 28., 182., c::INK_1);
+                    fp::plate(cv, fp::bounds(12., 172., 336., 68.), fp::b().key);
+                    f.label(cv, fp::t().label, "Agent", 28., 182., fp::g().ink_1);
                     f.label(
                         cv,
-                        text::CAPTION,
+                        fp::t().caption,
                         "Answers when the power key",
                         28.,
                         203.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     );
-                    f.label(cv, text::CAPTION, "is pressed twice", 28., 219., c::INK_2);
-                    f.label(cv, text::CAPTION, "Summon", 24., 264., c::INK_2);
-                    fp::plate(cv, fp::bounds(12., 288., 336., 168.), c::KEY);
+                    f.label(cv, fp::t().caption, "is pressed twice", 28., 219., fp::g().ink_2);
+                    f.label(cv, fp::t().caption, "Summon", 24., 264., fp::g().ink_2);
+                    fp::plate(cv, fp::bounds(12., 288., 336., 168.), fp::b().key);
                     info(cv, "Power key", "press twice", 288.);
                     info(cv, "Send it away", "press twice again", 344.);
-                    f.label(cv, text::LABEL, "Try it now", 28., 418., c::INK_1);
+                    f.label(cv, fp::t().label, "Try it now", 28., 418., fp::g().ink_1);
                     f.label(
                         cv,
-                        text::CAPTION,
+                        fp::t().caption,
                         "Its voice is drawn as",
                         24.,
                         480.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     );
-                    fp::plate(cv, fp::bounds(12., 504., 336., 48.), c::KEY);
-                    f.label(cv, text::LABEL, "Bars", 28., 518., c::INK_1);
-                    fp::plate(cv, fp::bounds(12., 576., 336., 56.), c::KEY);
+                    fp::plate(cv, fp::bounds(12., 504., 336., 48.), fp::b().key);
+                    f.label(cv, fp::t().label, "Bars", 28., 518., fp::g().ink_1);
+                    fp::plate(cv, fp::bounds(12., 576., 336., 56.), fp::b().key);
                     info(cv, "Open Agent", "", 576.);
-                    fp::icon(cv, "chevron-right", 316., 596., 16., c::INK_2);
+                    fp::icon(cv, "chevron-right", 316., 596., 16., fp::g().ink_2);
                 }
                 Action::Display => {
-                    fp::plate(cv, fp::bounds(12., 172., 336., 64.), c::KEY);
+                    fp::plate(cv, fp::bounds(12., 172., 336., 64.), fp::b().key);
                     cv.set_clip(fp::bounds(
                         12.,
                         172.,
                         336. * s.brightness as f32 / 100.,
                         64.,
                     ));
-                    fp::plate(cv, fp::bounds(12., 172., 336., 64.), c::LEVEL);
+                    fp::plate(cv, fp::bounds(12., 172., 336., 64.), fp::g().level);
                     cv.reset_clip();
                     let value = s.brightness.to_string();
-                    f.label(cv, text::READOUT_SM, &value, 24., 186., c::INK_1);
+                    f.label(cv, fp::t().readout_sm, &value, 24., 186., fp::g().ink_1);
                     f.label(
                         cv,
-                        text::FINE,
+                        fp::t().fine,
                         "%",
-                        26. + f.width(text::READOUT_SM, &value),
+                        26. + f.width(fp::t().readout_sm, &value),
                         204.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     );
-                    fp::icon(cv, "sun", 308., 192., 24., c::INK_1);
-                    fp::plate(cv, fp::bounds(12., 260., 336., 168.), c::KEY);
+                    fp::icon(cv, "sun", 308., 192., 24., fp::g().ink_1);
+                    fp::plate(cv, fp::bounds(12., 260., 336., 168.), fp::b().key);
                     info(cv, "Appearance", "Light", 260.);
                     info(cv, "Theme", "Ash", 316.);
                     info(cv, "Typeface", fp::TYPEFACE, 372.);
                 }
                 Action::Sound => {
                     let level = (s.volume.clamp(0, 15) * 100 + 7) / 15;
-                    fp::plate(cv, fp::bounds(12., 188., 336., 48.), c::KEY);
+                    fp::plate(cv, fp::bounds(12., 188., 336., 48.), fp::b().key);
                     cv.set_clip(fp::bounds(12., 188., 336. * level as f32 / 100., 48.));
-                    fp::plate(cv, fp::bounds(12., 188., 336., 48.), c::LEVEL);
+                    fp::plate(cv, fp::bounds(12., 188., 336., 48.), fp::g().level);
                     cv.reset_clip();
-                    f.label(cv, text::TITLE, &format!("{level}%"), 24., 198., c::INK_1);
-                    fp::icon(cv, "volume", 312., 202., 20., c::INK_1)
+                    f.label(cv, fp::t().title, &format!("{level}%"), 24., 198., fp::g().ink_1);
+                    fp::icon(cv, "volume", 312., 202., 20., fp::g().ink_1)
                 }
                 Action::Battery => {
-                    fp::plate(cv, fp::bounds(12., 188., 336., 112.), c::KEY);
-                    f.label(cv, text::LABEL, "Charge", 28., 206., c::INK_1);
+                    fp::plate(cv, fp::bounds(12., 188., 336., 112.), fp::b().key);
+                    f.label(cv, fp::t().label, "Charge", 28., 206., fp::g().ink_1);
                     f.label(
                         cv,
-                        text::HEADING,
+                        fp::t().heading,
                         &if s.battery >= 0 {
                             format!("{}%", s.battery)
                         } else {
@@ -403,9 +403,9 @@ impl Menu {
                         },
                         260.,
                         204.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     );
-                    f.label(cv, text::LABEL, "Power source", 28., 262., c::INK_1);
+                    f.label(cv, fp::t().label, "Power source", 28., 262., fp::g().ink_1);
                     let v = if s.charge.is_empty() || s.charge == "none" {
                         "Battery"
                     } else {
@@ -413,11 +413,11 @@ impl Menu {
                     };
                     f.label(
                         cv,
-                        text::LABEL,
+                        fp::t().label,
                         v,
-                        332. - f.width(text::LABEL, v),
+                        332. - f.width(fp::t().label, v),
                         262.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     )
                 }
                 _ => {}
@@ -425,11 +425,11 @@ impl Menu {
             fp::home_indicator(cv);
             return;
         }
-        f.label(cv, text::READOUT_MD, "Settings", 24., 52., c::INK_1);
-        fp::plate(cv, fp::bounds(12., 116., 336., 48.), c::KEY);
+        f.label(cv, fp::t().readout_md, "Settings", 24., 52., fp::g().ink_1);
+        fp::plate(cv, fp::bounds(12., 116., 336., 48.), fp::b().key);
         f.label(
             cv,
-            text::LABEL,
+            fp::t().label,
             if self.search.is_empty() {
                 "Search settings"
             } else {
@@ -438,9 +438,9 @@ impl Menu {
             28.,
             130.,
             if self.search.is_empty() {
-                c::INK_3
+                fp::g().ink_3
             } else {
-                c::INK_1
+                fp::g().ink_1
             },
         );
         let clip = fp::bounds(12., 180., 336., if self.typing { 392. } else { 620. });
@@ -456,7 +456,7 @@ impl Menu {
             fp::plate(
                 cv,
                 fp::bounds(12., y, 336., (i - first) as f32 * 56.),
-                c::KEY,
+                fp::b().key,
             );
         }
         for (row, base) in rows {
@@ -466,15 +466,15 @@ impl Menu {
             }
             let nested = row.icon.is_empty();
             if !nested {
-                fp::icon(cv, row.icon, 28., y + 16., 24., c::INK_2);
+                fp::icon(cv, row.icon, 28., y + 16., 24., fp::g().ink_2);
             }
             f.label(
                 cv,
-                text::LABEL,
+                fp::t().label,
                 row.label,
                 if nested { 28. } else { 64. },
                 y + 18.,
-                c::INK_1,
+                fp::g().ink_1,
             );
             let value = if nested {
                 title(row.action).into()
@@ -484,15 +484,15 @@ impl Menu {
             cv.set_clip(clip.intersect(fp::bounds(182., y, 124., 56.)));
             f.label(
                 cv,
-                text::LABEL,
+                fp::t().label,
                 &value,
-                304. - f.width(text::LABEL, &value),
+                304. - f.width(fp::t().label, &value),
                 y + 18.,
-                c::INK_2,
+                fp::g().ink_2,
             );
             cv.set_clip(clip);
             if row.action != Action::Unavailable {
-                fp::icon(cv, "chevron-right", 316., y + 20., 16., c::INK_2)
+                fp::icon(cv, "chevron-right", 316., y + 20., 16., fp::g().ink_2)
             }
         }
         cv.reset_clip();

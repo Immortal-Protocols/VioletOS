@@ -1,6 +1,6 @@
 //! One trailing delete action, shared by Notes and Recorder.
 use super::{
-    bounds, icon, palette, plate,
+    bounds, icon, plate,
     tokens::{layout, size, spring, Spring},
     SCALE,
 };
@@ -224,10 +224,10 @@ impl SwipeRow {
             let line = &mut cv.px[start..start + width];
             if offset < 0 {
                 line.copy_within(distance.., 0);
-                line[width - distance..].fill(palette::CHASSIS);
+                line[width - distance..].fill(super::g().chassis);
             } else {
                 line.copy_within(..width - distance, distance);
-                line[..distance].fill(palette::CHASSIS);
+                line[..distance].fill(super::g().chassis);
             }
         }
         if offset >= 0 {
@@ -235,14 +235,14 @@ impl SwipeRow {
         }
         let cut = (r.x1 + offset + (layout::SEAM * SCALE) as i32).clamp(r.x0, r.x1);
         let action = Rect::new(cut, r.y0, r.x1, r.y1);
-        plate(cv, action, palette::FAULT);
+        plate(cv, action, super::g().fault);
         let span = action.width() as f32 / SCALE;
         if span >= 24. {
             let mid = (span - 24.) / 2.;
             let left = cut as f32 / SCALE + mid + (mid.min(24.) - mid) * expansion;
             let top = (rect.y0 + rect.y1) as f32 / (2. * SCALE) - 12.;
             cv.set_clip(clip.intersect(bounds(left, top, 24., 24.)));
-            icon(cv, "trash", left, top, 24., palette::ON_FAULT);
+            icon(cv, "trash", left, top, 24., super::g().on_fault);
             cv.set_clip(clip);
         }
         if let Some(at) = self.deleting {
@@ -256,7 +256,7 @@ impl SwipeRow {
                 if y + removed < clip.y1 {
                     cv.px.copy_within(from..from + width, dest);
                 } else {
-                    cv.px[dest..dest + width].fill(palette::CHASSIS);
+                    cv.px[dest..dest + width].fill(super::g().chassis);
                 }
             }
         }

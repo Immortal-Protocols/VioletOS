@@ -2,8 +2,8 @@
 use crate::ui::{App, State, WifiStatus};
 use std::collections::HashMap;
 use violet::faceplate::{
-    self as fp, palette,
-    tokens::{device, layout, size, space, text},
+    self as fp,
+    tokens::{device, layout, size, space},
     Typography,
 };
 use violet::{Canvas, Rect};
@@ -300,7 +300,7 @@ impl Home {
     ) {
         let previous = canvas.clip();
         canvas.set_clip(previous.intersect(clip));
-        canvas.fill(canvas.clip(), palette::CHASSIS);
+        canvas.fill(canvas.clip(), fp::g().chassis);
         let visible = canvas.clip().intersect(Rect::new(
             0,
             fp::px(GRID_Y),
@@ -314,7 +314,7 @@ impl Home {
                 if !r.touches(visible) {
                     continue;
                 }
-                fp::plate(canvas, r, palette::KEY);
+                fp::plate(canvas, r, fp::b().key);
                 let top = r.y0 as f32 / fp::SCALE;
                 let center = (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE);
                 let title = crate::ui::display_label(&state.apps[i]);
@@ -326,46 +326,46 @@ impl Home {
                     center - size::ICON_LG / 2.0,
                     top + (height - size::ICON_LG - layout::PAD_LG) / 2.0,
                     size::ICON_LG,
-                    palette::INK_2,
+                    fp::g().ink_2,
                 );
                 canvas.set_clip(visible.intersect(r.inset(fp::px(layout::SEAM))));
                 self.fonts.label(
                     canvas,
-                    text::FINE,
+                    fp::t().fine,
                     title,
-                    center - self.fonts.width(text::FINE, title) / 2.0,
-                    top + height - space::S8 - text::FINE.line,
-                    palette::INK_2,
+                    center - self.fonts.width(fp::t().fine, title) / 2.0,
+                    top + height - space::S8 - fp::t().fine.line,
+                    fp::g().ink_2,
                 );
                 canvas.set_clip(visible);
             }
             if !self.query.trim().is_empty() {
                 let rect = self.ask(self.results(&state.apps).len());
                 let y = rect.y0 as f32 / fp::SCALE;
-                fp::plate(canvas, rect, palette::LEVEL);
+                fp::plate(canvas, rect, fp::g().level);
                 for (i, h) in [6., 12., 16., 9., 4.].iter().enumerate() {
                     canvas.round_rect(
                         fp::bounds(28. + 4. * i as f32, y + 32. - h / 2., 2., *h),
                         2.,
-                        palette::ACCENT,
+                        fp::g().accent,
                     )
                 }
                 self.fonts.label(
                     canvas,
-                    text::LABEL,
+                    fp::t().label,
                     "Ask the agent",
                     58.,
                     y + 22.,
-                    palette::INK_2,
+                    fp::g().ink_2,
                 );
                 canvas.set_clip(visible.intersect(rect.inset(fp::px(layout::PAD_LG))));
                 self.fonts.label(
                     canvas,
-                    text::LABEL,
+                    fp::t().label,
                     &self.query,
-                    64. + self.fonts.width(text::LABEL, "Ask the agent"),
+                    64. + self.fonts.width(fp::t().label, "Ask the agent"),
                     y + 22.,
-                    palette::INK_1,
+                    fp::g().ink_1,
                 );
                 canvas.set_clip(visible);
             }
@@ -396,9 +396,9 @@ impl Home {
                 }
                 let pressed = state.pressed == Some(i);
                 let ink = if pressed {
-                    palette::INK_1
+                    fp::g().ink_1
                 } else {
-                    palette::INK_2
+                    fp::g().ink_2
                 };
                 fp::plate(
                     canvas,
@@ -408,9 +408,9 @@ impl Home {
                         r
                     },
                     if pressed {
-                        palette::KEY_PRESSED
+                        fp::b().key_pressed
                     } else {
-                        palette::KEY
+                        fp::b().key
                     },
                 );
                 let x = r.x0 as f32 / fp::SCALE;
@@ -419,11 +419,11 @@ impl Home {
                 let h = r.height() as f32 / fp::SCALE;
                 let bar = cell.height == 1;
                 let style = if self.index {
-                    text::READOUT_SM
+                    fp::t().readout_sm
                 } else if !bar && cell.width == 4 {
-                    text::TITLE
+                    fp::t().title
                 } else {
-                    text::HEADING
+                    fp::t().heading
                 };
                 let side = if bar {
                     size::ICON_LG
@@ -469,7 +469,7 @@ impl Home {
                         (x + w - layout::PAD_LG - lamp) * fp::SCALE,
                         (y + layout::PAD_LG + layout::SEAM + lamp) * fp::SCALE,
                         lamp * fp::SCALE,
-                        palette::ACCENT,
+                        fp::g().accent,
                     );
                 }
                 let name = picture(&app.name);
@@ -479,18 +479,18 @@ impl Home {
                 }
                 if self.editing && self.lifted.is_none() && !self.index {
                     let key = self.size_key(i).unwrap();
-                    fp::plate(canvas, key, palette::CHASSIS);
+                    fp::plate(canvas, key, fp::g().chassis);
                     let cell = self.cells[i];
                     for row in 0..2 {
                         for col in 0..4 {
                             let active = row < cell.height && col < cell.width;
                             let ink = if active {
-                                palette::INK_1
+                                fp::g().ink_1
                             } else {
                                 violet::canvas::mix(
-                                    palette::CHASSIS,
-                                    palette::LINE_STRONG,
-                                    (palette::LINE_STRONG >> 24) as f32 / 255.,
+                                    fp::g().chassis,
+                                    fp::g().line_strong,
+                                    (fp::g().line_strong >> 24) as f32 / 255.,
                                 )
                             };
                             let x = key.x0 as f32 / fp::SCALE + 4. + col as f32 * 6.;
@@ -505,11 +505,11 @@ impl Home {
         if let Some(time) = &state.now {
             self.fonts.label(
                 canvas,
-                text::CAPTION,
+                fp::t().caption,
                 &format!("{}:{:02}", time.hour, time.minute),
                 layout::INSET,
                 space::S8,
-                palette::INK_1,
+                fp::g().ink_1,
             );
         }
         if state.wifi == WifiStatus::Connected {
@@ -519,7 +519,7 @@ impl Home {
                 WIDTH - layout::INSET - 2.0 * size::ICON_XS - space::S8,
                 space::S8,
                 size::ICON_XS,
-                palette::INK_1,
+                fp::g().ink_1,
             );
         }
         if state.battery >= 0 {
@@ -529,36 +529,36 @@ impl Home {
                 WIDTH - layout::INSET - size::ICON_XS,
                 space::S8,
                 size::ICON_XS,
-                palette::INK_1,
+                fp::g().ink_1,
             );
         }
         if self.searching {
-            fp::plate(canvas, field(), palette::KEY);
+            fp::plate(canvas, field(), fp::b().key);
             let placeholder = self.query.is_empty();
             self.fonts.label(
                 canvas,
-                text::LABEL,
+                fp::t().label,
                 if placeholder {
                     "Search or ask"
                 } else {
                     &self.query
                 },
                 layout::INSET,
-                FIELD_Y + (size::CONTROL_MD - text::LABEL.line) / 2.0,
+                FIELD_Y + (size::CONTROL_MD - fp::t().label.line) / 2.0,
                 if placeholder {
-                    palette::INK_3
+                    fp::g().ink_3
                 } else {
-                    palette::INK_1
+                    fp::g().ink_1
                 },
             );
-            fp::plate(canvas, mic(), palette::ACCENT);
+            fp::plate(canvas, mic(), fp::g().accent);
             fp::icon(
                 canvas,
                 "mic",
                 WIDTH - layout::MARGIN - (size::CONTROL_MD + size::ICON_SM) / 2.0,
                 FIELD_Y + (size::CONTROL_MD - size::ICON_SM) / 2.0,
                 size::ICON_SM,
-                palette::ON_ACCENT,
+                fp::g().on_accent,
             );
         }
         if self.editing {
@@ -572,18 +572,18 @@ impl Home {
                 canvas,
                 key,
                 if remove {
-                    palette::FAULT
+                    fp::g().fault
                 } else {
-                    palette::STRONG
+                    fp::g().strong
                 },
             );
             self.fonts.label(
                 canvas,
-                text::LABEL,
+                fp::t().label,
                 caption,
-                (WIDTH - self.fonts.width(text::LABEL, caption)) / 2.,
-                key.y0 as f32 / fp::SCALE + (size::CONTROL_MD - text::LABEL.line) / 2.,
-                palette::ON_STRONG,
+                (WIDTH - self.fonts.width(fp::t().label, caption)) / 2.,
+                key.y0 as f32 / fp::SCALE + (size::CONTROL_MD - fp::t().label.line) / 2.,
+                fp::g().on_strong,
             );
         }
         if let Some(sheet) = &state.sheet {

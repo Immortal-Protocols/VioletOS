@@ -2,7 +2,7 @@
 //! three pages (letters, numbers and symbols, more symbols).
 use std::cell::OnceCell;
 use crate::{Canvas, Fonts, Rect, W};
-use crate::faceplate::{self as fp, palette, tokens::{device, layout as grid, press, size, space, text}, Typography};
+use crate::faceplate::{self as fp, tokens::{device, layout as grid, press, size, space}, Typography};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
@@ -195,25 +195,27 @@ impl Keyboard {
     pub fn draw(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, false); }
     pub fn draw_dark(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, true); }
     fn draw_with_appearance(&self, c: &mut Canvas, dark: bool) {
-        use fp::tokens::theme::ash::dark as night;
-        macro_rules! tone { ($name:ident) => { if dark {night::$name} else {palette::$name} }; }
+        // Under chosen colours the tray is the ground's recess, the letter keys the box's key,
+        // the function keys the ground; under the agent's screen all of it is the agent's dress.
+        let look = fp::look();
+        let (ground, boxes) = if dark { (&look.opposite, &look.opposite) } else { (&look.ground, &look.boxes) };
         #[cfg(all(target_os = "macos", violet_mac_host))]
         mac_synth::record_draw(self.page, self.address, self.shift);
         let fonts = self.typeface.get_or_init(Typography::load);
-        c.fill(Rect::new(0, TOP, W as i32, c.bounds().y1), if dark { night::CHASSIS } else { palette::RECESS });
+        c.fill(Rect::new(0, TOP, W as i32, c.bounds().y1), ground.recess);
         for (key, r) in layout(self.page, self.address) {
             let down = self.pressed == Some(key);
             let strong = key == Key::Go || (key == Key::Shift && self.shift != Shift::Off);
             let function = !matches!(key, Key::Char(_) | Key::Space);
             let bg = match (strong, function, down) {
-                (true, _, true) => tone!(STRONG_PRESSED),
-                (true, _, _) => tone!(STRONG),
-                (_, true, true) => tone!(LEVEL_SOFT),
-                (_, _, true) => tone!(KEY_PRESSED),
-                (_, true, _) => tone!(CHASSIS),
-                _ => tone!(KEY),
+                (true, _, true) => ground.strong_pressed,
+                (true, _, _) => ground.strong,
+                (_, true, true) => ground.level_soft,
+                (_, _, true) => boxes.key_pressed,
+                (_, true, _) => ground.chassis,
+                _ => boxes.key,
             };
-            let ink = if strong { tone!(ON_STRONG) } else { tone!(INK_1) };
+            let ink = if strong { ground.on_strong } else if function { ground.ink_1 } else { boxes.ink_1 };
             fp::plate(c, if down { r.inset(fp::px(press::TRAVEL)) } else { r }, bg);
             let x = (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE);
             let y = (r.y0 + r.y1) as f32 / (2.0 * fp::SCALE);
@@ -231,7 +233,7 @@ impl Keyboard {
                 Key::Go => self.action.unwrap_or("return").into(),
                 _ => continue,
             };
-            let style = || if function { text::CAPTION } else { text::BODY };
+            let style = || if function { fp::t().caption } else { fp::t().body };
             fonts.label(c, style(), &label, x - fonts.width(style(), &label) / 2.0, y - style().line / 2.0, ink);
         }
     }

@@ -2,20 +2,62 @@
 use violet::{mix, Canvas, Color, Fonts, Rect, CITIES, W};
 
 // Swiss Editorial Light tokens
-const BG_ALABASTER: Color = violet::faceplate::palette::CHASSIS;
-const CARD_WHITE: Color = violet::faceplate::palette::KEY;
-const DIVIDER: Color = violet::faceplate::palette::RECESS;
-const HERO_DARK: Color = violet::faceplate::palette::STRONG;
-const INK: Color = violet::faceplate::palette::INK_1;
-const INK_BODY: Color = violet::faceplate::palette::INK_2;
-const MUTED: Color = violet::faceplate::palette::INK_2;
-const DIM: Color = violet::faceplate::palette::INK_3;
-const OPEN_BG: Color = violet::faceplate::palette::KEY_PRESSED;
-const COBALT: Color = violet::faceplate::palette::ACCENT;
-const GOOD: Color = violet::faceplate::palette::ACTIVE;
-const AMBER: Color = violet::faceplate::palette::ACCENT;
-const DANGER: Color = violet::faceplate::palette::FAULT;
-const VERMILION: Color = violet::faceplate::palette::FAULT;
+#[allow(non_snake_case)]
+fn BG_ALABASTER() -> Color {
+    violet::faceplate::g().chassis
+}
+#[allow(non_snake_case)]
+fn CARD_WHITE() -> Color {
+    violet::faceplate::b().key
+}
+#[allow(non_snake_case)]
+fn DIVIDER() -> Color {
+    violet::faceplate::g().recess
+}
+#[allow(non_snake_case)]
+fn HERO_DARK() -> Color {
+    violet::faceplate::g().strong
+}
+#[allow(non_snake_case)]
+fn INK() -> Color {
+    violet::faceplate::g().ink_1
+}
+#[allow(non_snake_case)]
+fn INK_BODY() -> Color {
+    violet::faceplate::g().ink_2
+}
+#[allow(non_snake_case)]
+fn MUTED() -> Color {
+    violet::faceplate::g().ink_2
+}
+#[allow(non_snake_case)]
+fn DIM() -> Color {
+    violet::faceplate::g().ink_3
+}
+#[allow(non_snake_case)]
+fn OPEN_BG() -> Color {
+    violet::faceplate::b().key_pressed
+}
+#[allow(non_snake_case)]
+fn COBALT() -> Color {
+    violet::faceplate::g().accent
+}
+#[allow(non_snake_case)]
+fn GOOD() -> Color {
+    violet::faceplate::g().active
+}
+#[allow(non_snake_case)]
+fn AMBER() -> Color {
+    violet::faceplate::g().accent
+}
+#[allow(non_snake_case)]
+fn DANGER() -> Color {
+    violet::faceplate::g().fault
+}
+#[allow(non_snake_case)]
+fn VERMILION() -> Color {
+    violet::faceplate::g().fault
+}
 
 const BACK_BOX: Rect = Rect::new(28, 92, 240, 146);
 
@@ -249,25 +291,25 @@ fn swiss_card(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
 
 fn header(c: &mut Canvas, f: &Fonts, v: &View, _back: &str, title: &str) {
     // Notch-safe top bar (y = 92..146, cleanly below teardrop camera at y = 0..84)
-    let ink = if v.pressed == Some(Hit::Back) { COBALT } else { INK };
+    let ink = if v.pressed == Some(Hit::Back) { COBALT() } else { INK() };
     super::faceplate::back_key(c, ink);
 
-    f.bold(48.0).draw(c, title, PAD_X, 204, INK);
+    f.bold(48.0).draw(c, title, PAD_X, 204, INK());
 }
 
 fn chevron(c: &mut Canvas, x: f32, y: f32) {
-    c.line(x - 5.0, y - 9.0, x + 4.0, y, 2.6, DIM);
-    c.line(x + 4.0, y, x - 5.0, y + 9.0, 2.6, DIM);
+    c.line(x - 5.0, y - 9.0, x + 4.0, y, 2.6, DIM());
+    c.line(x + 4.0, y, x - 5.0, y + 9.0, 2.6, DIM());
 }
 
 fn draw_row_badge(c: &mut Canvas, f: &Fonts, section: Section, x: i32, cy: i32) {
     let r = Rect::new(x, cy - 23, x + 46, cy + 23);
     let (tint, glyph_col) = match section {
-        Section::Wifi | Section::Bluetooth | Section::AgentApps => (mix(CARD_WHITE, COBALT, 0.11), COBALT),
-        Section::PhoneLink | Section::Updates => (mix(CARD_WHITE, GOOD, 0.11), GOOD),
-        Section::Display => (mix(CARD_WHITE, AMBER, 0.12), AMBER),
-        Section::Power => (mix(CARD_WHITE, VERMILION, 0.12), VERMILION),
-        _ => (OPEN_BG, INK_BODY),
+        Section::Wifi | Section::Bluetooth | Section::AgentApps => (mix(CARD_WHITE(), COBALT(), 0.11), COBALT()),
+        Section::PhoneLink | Section::Updates => (mix(CARD_WHITE(), GOOD(), 0.11), GOOD()),
+        Section::Display => (mix(CARD_WHITE(), AMBER(), 0.12), AMBER()),
+        Section::Power => (mix(CARD_WHITE(), VERMILION(), 0.12), VERMILION()),
+        _ => (OPEN_BG(), INK_BODY()),
     };
     c.round_rect(r, 12.0, tint);
     let cx = (r.x0 + r.x1) as f32 * 0.5;
@@ -413,7 +455,7 @@ pub fn menu_value(s: &Status, section: Section) -> (String, bool) {
 }
 
 pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
-    c.fill(c.bounds(), BG_ALABASTER);
+    c.fill(c.bounds(), BG_ALABASTER());
     let s = v.status;
     match v.section {
         Section::Menu => {
@@ -421,29 +463,29 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
             let (title, value) = (f.bold(28.0), f.regular(24.0));
             for (g, &(glabel, start, end)) in GROUPS.iter().enumerate() {
                 let gy = group_top(g);
-                f.bold(17.0).draw(c, glabel, PAD_X + 6, gy + 24, MUTED);
+                f.bold(17.0).draw(c, glabel, PAD_X + 6, gy + 24, MUTED());
                 let count = (end - start) as i32;
                 let card = Rect::new(PAD_X, gy + GROUP_LABEL_H, W as i32 - PAD_X, gy + GROUP_LABEL_H + count * ROW_H);
-                swiss_card(c, card, 22.0, CARD_WHITE);
+                swiss_card(c, card, 22.0, CARD_WHITE());
 
                 for i in start..end {
                     let (section, name) = MENU[i];
                     let r = menu_rect(i);
                     if v.pressed == Some(Hit::Row(i)) {
-                        c.round_rect(r.inset(2), 18.0, OPEN_BG);
+                        c.round_rect(r.inset(2), 18.0, OPEN_BG());
                     }
                     if i > start {
-                        c.fill(Rect::new(r.x0 + 86, r.y0, r.x1 - 20, r.y0 + 1), DIVIDER);
+                        c.fill(Rect::new(r.x0 + 86, r.y0, r.x1 - 20, r.y0 + 1), DIVIDER());
                     }
                     let cy = (r.y0 + r.y1) / 2;
                     draw_row_badge(c, f, section, r.x0 + 22, cy);
-                    let name_col = if section == Section::Power { VERMILION } else { INK };
+                    let name_col = if section == Section::Power { VERMILION() } else { INK() };
                     title.draw(c, name, r.x0 + 86, cy + 10, name_col);
                     let (text, lit) = menu_value(s, section);
                     if !text.is_empty() {
                         let fit = value.fit(&text, 250);
                         let w = value.width(&fit);
-                        value.draw(c, &fit, r.x1 - 48 - w, cy + 9, if lit { GOOD } else { MUTED });
+                        value.draw(c, &fit, r.x1 - 48 - w, cy + 9, if lit { GOOD() } else { MUTED() });
                     }
                     chevron(c, (r.x1 - 26) as f32, cy as f32);
                 }
@@ -453,16 +495,16 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
         Section::PhoneLink => {
             header(c, f, v, "< Settings", "Phone Link");
             let card = Rect::new(PAD_X, 244, W as i32 - PAD_X, 434);
-            swiss_card(c, card, 24.0, CARD_WHITE);
-            f.bold(18.0).draw(c, "VIOLET SHIELD", 66, 294, MUTED);
+            swiss_card(c, card, 24.0, CARD_WHITE());
+            f.bold(18.0).draw(c, "VIOLET SHIELD", 66, 294, MUTED());
             let (head, tint) = if !s.frozen.is_empty() {
-                (format!("Froze {}", s.frozen.join(", ")), DANGER)
+                (format!("Froze {}", s.frozen.join(", ")), DANGER())
             } else if s.shield_known && !s.shield_on {
-                ("Off".to_string(), MUTED)
+                ("Off".to_string(), MUTED())
             } else if s.shield_linked {
-                ("Linked to your Mac".to_string(), GOOD)
+                ("Linked to your Mac".to_string(), GOOD())
             } else {
-                ("Waiting for your Mac".to_string(), INK)
+                ("Waiting for your Mac".to_string(), INK())
             };
             let big = f.bold(32.0);
             big.draw(c, &big.fit(&head, SHIELD_BUTTON.x0 - 80), 66, 344, tint);
@@ -474,18 +516,18 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
             } else {
                 &rules
             };
-            f.regular(24.0).draw(c, line, 66, 392, MUTED);
+            f.regular(24.0).draw(c, line, 66, 392, MUTED());
             if s.shield_known {
                 let on = s.shield_on;
-                let bg = if v.pressed == Some(Hit::Shield) { DIVIDER } else if on { OPEN_BG } else { COBALT };
-                let fg = if on { INK } else { CARD_WHITE };
+                let bg = if v.pressed == Some(Hit::Shield) { DIVIDER() } else if on { OPEN_BG() } else { COBALT() };
+                let fg = if on { INK() } else { CARD_WHITE() };
                 c.round_rect(SHIELD_BUTTON, 18.0, bg);
                 f.bold(24.0).centered(c, if on { "Turn off" } else { "Turn on" }, SHIELD_BUTTON.x0, SHIELD_BUTTON.x1, SHIELD_BUTTON.y0 + 42, fg);
             }
 
             let card = Rect::new(PAD_X, 462, W as i32 - PAD_X, 970);
-            swiss_card(c, card, 24.0, CARD_WHITE);
-            f.bold(18.0).draw(c, "PHONE INTERNET", 66, 512, MUTED);
+            swiss_card(c, card, 24.0, CARD_WHITE());
+            f.bold(18.0).draw(c, "PHONE INTERNET", 66, 512, MUTED());
             let state = match s.relay.as_str() {
                 "online" => "Online through your phone",
                 "joined" => "Your phone joined",
@@ -496,148 +538,148 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
                 _ if v.relay_on && s.relay_failure != 0 => "Couldn't start",
                 _ => "Off",
             };
-            big.draw(c, state, 66, 562, if s.relay == "online" { GOOD } else { INK });
+            big.draw(c, state, 66, 562, if s.relay == "online" { GOOD() } else { INK() });
             let mut y = 626;
             if relay_usable(s) {
-                f.bold(18.0).draw(c, "PAIRING CODE", 66, y, MUTED);
+                f.bold(18.0).draw(c, "PAIRING CODE", 66, y, MUTED());
                 let spaced = if v.code.len() == 12 { format!("{} {} {}", &v.code[..4], &v.code[4..8], &v.code[8..]) } else { "—".into() };
-                f.bold(48.0).draw(c, &spaced, 66, y + 66, COBALT);
+                f.bold(48.0).draw(c, &spaced, 66, y + 66, COBALT());
                 y += 126;
             }
-            paragraph(c, &f.regular(24.0), "Open Violet Relay on your iPhone, enter the code and tap Join to share cellular internet.", 66, y, card.width() - 64, MUTED);
+            paragraph(c, &f.regular(24.0), "Open Violet Relay on your iPhone, enter the code and tap Join to share cellular internet.", 66, y, card.width() - 64, MUTED());
             if relay_usable(s) {
                 let on = v.relay_on;
-                let bg = if v.pressed == Some(Hit::Relay) { OPEN_BG } else if on { HERO_DARK } else { COBALT };
-                violet::button(c, &f.bold(30.0), RELAY_BUTTON, if on { "Turn off" } else { "Turn on" }, bg, CARD_WHITE);
+                let bg = if v.pressed == Some(Hit::Relay) { OPEN_BG() } else if on { HERO_DARK() } else { COBALT() };
+                violet::button(c, &f.bold(30.0), RELAY_BUTTON, if on { "Turn off" } else { "Turn on" }, bg, CARD_WHITE());
                 if !on {
-                    let bg = if v.pressed == Some(Hit::NewCode) { DIVIDER } else { OPEN_BG };
-                    violet::button(c, &f.bold(28.0), NEW_CODE, "New code", bg, INK);
+                    let bg = if v.pressed == Some(Hit::NewCode) { DIVIDER() } else { OPEN_BG() };
+                    violet::button(c, &f.bold(28.0), NEW_CODE, "New code", bg, INK());
                 }
             }
             if !v.note.is_empty() {
-                f.regular(24.0).centered(c, v.note, 0, W as i32, 1290, DANGER);
+                f.regular(24.0).centered(c, v.note, 0, W as i32, 1290, DANGER());
             }
         }
         Section::Time => {
             header(c, f, v, "< Settings", "Date & Time");
-            f.regular(24.0).draw(c, "Home shows the local time for your city", PAD_X, 250, MUTED);
+            f.regular(24.0).draw(c, "Home shows the local time for your city", PAD_X, 250, MUTED());
             let (now, note) = time_lines(s);
-            f.bold(28.0).draw(c, &now, PAD_X, 1476, if s.clock_set { INK } else { MUTED });
-            f.regular(22.0).draw(c, note, PAD_X, 1516, MUTED);
+            f.bold(28.0).draw(c, &now, PAD_X, 1476, if s.clock_set { INK() } else { MUTED() });
+            f.regular(22.0).draw(c, note, PAD_X, 1516, MUTED());
             let face = f.bold(26.0);
             for (i, city) in CITIES.iter().enumerate() {
                 let r = city_rect(i);
                 let chosen = s.city == i;
-                swiss_card(c, r, 20.0, if v.pressed == Some(Hit::City(i)) { OPEN_BG } else { CARD_WHITE });
-                face.draw(c, &face.fit(city, r.width() - 72), r.x0 + 24, r.y0 + r.height() / 2 + 9, if chosen { COBALT } else { INK });
+                swiss_card(c, r, 20.0, if v.pressed == Some(Hit::City(i)) { OPEN_BG() } else { CARD_WHITE() });
+                face.draw(c, &face.fit(city, r.width() - 72), r.x0 + 24, r.y0 + r.height() / 2 + 9, if chosen { COBALT() } else { INK() });
                 if chosen {
                     let (cx, cy) = ((r.x1 - 32) as f32, (r.y0 + r.height() / 2) as f32);
-                    c.line(cx - 10.0, cy, cx - 2.0, cy + 8.0, 4.0, COBALT);
-                    c.line(cx - 2.0, cy + 8.0, cx + 11.0, cy - 9.0, 4.0, COBALT);
+                    c.line(cx - 10.0, cy, cx - 2.0, cy + 8.0, 4.0, COBALT());
+                    c.line(cx - 2.0, cy + 8.0, cx + 11.0, cy - 9.0, 4.0, COBALT());
                 }
             }
         }
         Section::AgentApps => {
             header(c, f, v, "< Settings", "Agent Apps");
-            f.regular(24.0).draw(c, "Installed apps on this phone", PAD_X, 250, MUTED);
+            f.regular(24.0).draw(c, "Installed apps on this phone", PAD_X, 250, MUTED());
             if s.installed.is_empty() {
-                paragraph(c, &f.regular(28.0), "No installed apps yet. Open App Store or ask Violet Agent to build one.", PAD_X, 340, W as i32 - 68, MUTED);
+                paragraph(c, &f.regular(28.0), "No installed apps yet. Open App Store or ask Violet Agent to build one.", PAD_X, 340, W as i32 - 68, MUTED());
             }
             let (title, small) = (f.bold(28.0), f.regular(22.0));
             for (i, a) in s.installed.iter().take(MAX_LISTED).enumerate() {
                 let r = app_rect(i);
-                swiss_card(c, r, 22.0, CARD_WHITE);
+                swiss_card(c, r, 22.0, CARD_WHITE());
                 let d = delete_rect(i);
-                title.draw(c, &title.fit(&a.title, d.x0 - r.x0 - 50), r.x0 + 26, r.y0 + 46, INK);
-                small.draw(c, &format!("{} KB", (a.bytes + 1023) / 1024), r.x0 + 26, r.y0 + 82, MUTED);
+                title.draw(c, &title.fit(&a.title, d.x0 - r.x0 - 50), r.x0 + 26, r.y0 + 46, INK());
+                small.draw(c, &format!("{} KB", (a.bytes + 1023) / 1024), r.x0 + 26, r.y0 + 82, MUTED());
                 let confirm = v.confirm == Some(i);
-                let bg = if v.pressed == Some(Hit::Delete(i)) { DIVIDER } else if confirm { DANGER } else { OPEN_BG };
-                violet::button(c, &f.bold(24.0), d, if confirm { "Confirm" } else { "Delete" }, bg, if confirm { CARD_WHITE } else { DANGER });
+                let bg = if v.pressed == Some(Hit::Delete(i)) { DIVIDER() } else if confirm { DANGER() } else { OPEN_BG() };
+                violet::button(c, &f.bold(24.0), d, if confirm { "Confirm" } else { "Delete" }, bg, if confirm { CARD_WHITE() } else { DANGER() });
             }
             if s.installed.len() > MAX_LISTED {
-                small.draw(c, &format!("and {} more", s.installed.len() - MAX_LISTED), PAD_X, app_rect(MAX_LISTED).y0 + 28, MUTED);
+                small.draw(c, &format!("and {} more", s.installed.len() - MAX_LISTED), PAD_X, app_rect(MAX_LISTED).y0 + 28, MUTED());
             }
             if !s.installed.is_empty() {
                 let confirm = v.confirm == Some(usize::MAX);
-                let bg = if v.pressed == Some(Hit::DeleteAll) { DIVIDER } else if confirm { DANGER } else { CARD_WHITE };
+                let bg = if v.pressed == Some(Hit::DeleteAll) { DIVIDER() } else if confirm { DANGER() } else { CARD_WHITE() };
                 let label = if confirm { "Tap again to delete all".to_string() } else { format!("Delete all {}", s.installed.len()) };
-                violet::button(c, &f.bold(28.0), DELETE_ALL, &label, bg, if confirm { CARD_WHITE } else { DANGER });
+                violet::button(c, &f.bold(28.0), DELETE_ALL, &label, bg, if confirm { CARD_WHITE() } else { DANGER() });
             }
             if !v.note.is_empty() {
-                f.regular(24.0).centered(c, v.note, 0, W as i32, 1460, DANGER);
+                f.regular(24.0).centered(c, v.note, 0, W as i32, 1460, DANGER());
             }
         }
         Section::Passcode => {
             header(c, f, v, "< Settings", "Passcode");
             let card = Rect::new(PAD_X, 244, W as i32 - PAD_X, 412);
-            swiss_card(c, card, 24.0, CARD_WHITE);
-            f.bold(34.0).draw(c, if s.passcode { "On" } else { "Off" }, 66, 312, if s.passcode { GOOD } else { INK });
+            swiss_card(c, card, 24.0, CARD_WHITE());
+            f.bold(34.0).draw(c, if s.passcode { "On" } else { "Off" }, 66, 312, if s.passcode { GOOD() } else { INK() });
             let line = if s.passcode { "Required at start and when waking" } else { "Anyone holding the phone can use it" };
-            f.regular(24.0).draw(c, line, 66, 360, MUTED);
-            paragraph(c, &f.regular(25.0), "Passcodes are entered on the trusted system keypad (VIOLET SYSTEM) so no app ever sees your digits.", PAD_X, 476, W as i32 - 68, MUTED);
-            let bg = if v.pressed == Some(Hit::PassSet) { HERO_DARK } else { COBALT };
-            violet::button(c, &f.bold(30.0), PASS_SET, if s.passcode { "Change passcode" } else { "Set passcode" }, bg, CARD_WHITE);
+            f.regular(24.0).draw(c, line, 66, 360, MUTED());
+            paragraph(c, &f.regular(25.0), "Passcodes are entered on the trusted system keypad (VIOLET SYSTEM) so no app ever sees your digits.", PAD_X, 476, W as i32 - 68, MUTED());
+            let bg = if v.pressed == Some(Hit::PassSet) { HERO_DARK() } else { COBALT() };
+            violet::button(c, &f.bold(30.0), PASS_SET, if s.passcode { "Change passcode" } else { "Set passcode" }, bg, CARD_WHITE());
             if s.passcode {
-                let bg = if v.pressed == Some(Hit::PassOff) { DIVIDER } else { OPEN_BG };
-                violet::button(c, &f.bold(28.0), PASS_OFF, "Turn off", bg, DANGER);
+                let bg = if v.pressed == Some(Hit::PassOff) { DIVIDER() } else { OPEN_BG() };
+                violet::button(c, &f.bold(28.0), PASS_OFF, "Turn off", bg, DANGER());
             }
             if !v.note.is_empty() {
-                f.regular(24.0).centered(c, v.note, 0, W as i32, 1290, DANGER);
+                f.regular(24.0).centered(c, v.note, 0, W as i32, 1290, DANGER());
             }
         }
         Section::Power => {
             header(c, f, v, "< Settings", "Power");
             let card = Rect::new(PAD_X, 244, W as i32 - PAD_X, 504);
-            swiss_card(c, card, 24.0, CARD_WHITE);
+            swiss_card(c, card, 24.0, CARD_WHITE());
             let head = if s.battery >= 0 { format!("Battery {}%", s.battery) } else { "Power control".into() };
-            let end = f.bold(34.0).draw(c, &head, 66, 312, INK);
+            let end = f.bold(34.0).draw(c, &head, 66, 312, INK());
             if let Some(lbl) = charge_label(&s.charge) {
-                let col = if matches!(s.charge.as_str(), "charging" | "full") { GOOD } else { MUTED };
+                let col = if matches!(s.charge.as_str(), "charging" | "full") { GOOD() } else { MUTED() };
                 f.bold(24.0).draw(c, lbl, end + 22, 312, col);
             }
-            paragraph(c, &f.regular(25.0), "Press the power button to sleep or wake the display. Hold it on any screen to open the power sheet.", 66, 372, card.width() - 64, MUTED);
+            paragraph(c, &f.regular(25.0), "Press the power button to sleep or wake the display. Hold it on any screen to open the power sheet.", 66, 372, card.width() - 64, MUTED());
             let confirm = v.confirm == Some(CONFIRM_POWER);
-            let bg = if v.pressed == Some(Hit::PowerOff) { DIVIDER } else if confirm { DANGER } else { VERMILION };
-            violet::button(c, &f.bold(30.0), POWER_OFF, if confirm { "Tap again to power off" } else { "Power off" }, bg, CARD_WHITE);
+            let bg = if v.pressed == Some(Hit::PowerOff) { DIVIDER() } else if confirm { DANGER() } else { VERMILION() };
+            violet::button(c, &f.bold(30.0), POWER_OFF, if confirm { "Tap again to power off" } else { "Power off" }, bg, CARD_WHITE());
             if !v.note.is_empty() {
-                f.regular(24.0).centered(c, v.note, 0, W as i32, 720, DANGER);
+                f.regular(24.0).centered(c, v.note, 0, W as i32, 720, DANGER());
             }
         }
         Section::Display => {
             header(c, f, v, "< Settings", "Display");
             let card = Rect::new(PAD_X, 244, W as i32 - PAD_X, 408);
-            swiss_card(c, card, 24.0, CARD_WHITE);
-            f.bold(34.0).draw(c, &format!("Brightness · {}%", s.brightness), 66, 312, INK);
-            f.regular(24.0).draw(c, "Tap or drag the bar below to adjust backlight", 66, 362, MUTED);
+            swiss_card(c, card, 24.0, CARD_WHITE());
+            f.bold(34.0).draw(c, &format!("Brightness · {}%", s.brightness), 66, 312, INK());
+            f.regular(24.0).draw(c, "Tap or drag the bar below to adjust backlight", 66, 362, MUTED());
 
-            swiss_card(c, BRIGHTNESS_BAR, 24.0, CARD_WHITE);
+            swiss_card(c, BRIGHTNESS_BAR, 24.0, CARD_WHITE());
             let fill_w = ((BRIGHTNESS_BAR.width() as u32 * s.brightness.min(100) as u32) / 100).max(52) as i32;
             let fill = Rect::new(BRIGHTNESS_BAR.x0 + 2, BRIGHTNESS_BAR.y0 + 2, (BRIGHTNESS_BAR.x0 + fill_w).min(BRIGHTNESS_BAR.x1 - 2), BRIGHTNESS_BAR.y1 - 2);
-            c.round_rect(fill, 22.0, COBALT);
-            f.bold(28.0).centered(c, &format!("{}%", s.brightness), BRIGHTNESS_BAR.x0, BRIGHTNESS_BAR.x1, BRIGHTNESS_BAR.y0 + 58, if s.brightness > 48 { CARD_WHITE } else { INK });
+            c.round_rect(fill, 22.0, COBALT());
+            f.bold(28.0).centered(c, &format!("{}%", s.brightness), BRIGHTNESS_BAR.x0, BRIGHTNESS_BAR.x1, BRIGHTNESS_BAR.y0 + 58, if s.brightness > 48 { CARD_WHITE() } else { INK() });
 
             for (i, &pct) in BRIGHTNESS_PRESETS.iter().enumerate() {
                 let r = brightness_preset_rect(i);
                 let active = s.brightness == pct;
                 let bg = if v.pressed == Some(Hit::BrightnessPreset(pct)) {
-                    DIVIDER
+                    DIVIDER()
                 } else if active {
-                    HERO_DARK
+                    HERO_DARK()
                 } else {
-                    CARD_WHITE
+                    CARD_WHITE()
                 };
                 if !active {
                     swiss_card(c, r, 20.0, bg);
                 } else {
                     c.round_rect(r, 20.0, bg);
                 }
-                f.bold(26.0).centered(c, &format!("{pct}%"), r.x0, r.x1, r.y0 + 56, if active { CARD_WHITE } else { INK });
+                f.bold(26.0).centered(c, &format!("{pct}%"), r.x0, r.x1, r.y0 + 56, if active { CARD_WHITE() } else { INK() });
             }
         }
         Section::About => {
             header(c, f, v, "< Settings", "About");
             let card = Rect::new(PAD_X, 244, W as i32 - PAD_X, 710);
-            swiss_card(c, card, 24.0, CARD_WHITE);
+            swiss_card(c, card, 24.0, CARD_WHITE());
             let (label, value) = (f.regular(25.0), f.bold(26.0));
             let rows = [
                 ("System", "VioletOS".to_string()),
@@ -662,10 +704,10 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
             for (k, (name, val)) in rows.iter().chain(usb.iter()).enumerate() {
                 let y = 310 + k as i32 * 64;
                 if k > 0 {
-                    c.fill(Rect::new(66, y - 40, card.x1 - 32, y - 39), DIVIDER);
+                    c.fill(Rect::new(66, y - 40, card.x1 - 32, y - 39), DIVIDER());
                 }
-                label.draw(c, name, 66, y, MUTED);
-                value.draw(c, &value.fit(val, card.x1 - 32 - 260), 260, y, INK);
+                label.draw(c, name, 66, y, MUTED());
+                value.draw(c, &value.fit(val, card.x1 - 32 - 260), 260, y, INK());
             }
         }
     }

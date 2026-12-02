@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Run a Faceplate application on this Mac, touch it, and keep its picture.
+
+The applications are built for the host (VIOLET_MAC_HOST=1) and draw into a
+720 x 1600 BGRA file inside a session folder; this script is the other end of
+that session: the screen file, the touch events and the answers of
+/dev/violet/sys, with the shared settings ("get" and "set") kept in memory.
+It needs no emulator.
+
+  tools/faceplate_host.py SCENE [SCENE ...]      draw the scenes, compare each with the handoff
+  tools/faceplate_host.py --list
+
+Pictures and measurements go to build/faceplate-host/. The top 72 rows are the
+system band, which Display draws on the handset; they are left out of every
+comparison.
+"""
+import argparse
+import json
+import mmap
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+W, H, BAND = 720, 1600, 72
+BIN = ROOT / "build/open-cargo-host/release"
+OUT = ROOT / "build/faceplate-host"
+TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP, LIFECYCLE, TEXT = 1, 2, 3, 7, 8
+
+
+def reference_dir():
+    here = os.environ.get("FACEPLATE")
+    for candidate in ([Path(here)] if here else []) + [ROOT.parent / "faceplate", Path.home() / "Desktop/CLAUDE CODE/faceplate"]:
+        if (candidate / "handoff/screens/index.json").exists():
+            return candidate
+    raise SystemExit("Set FACEPLATE to the faceplate repository")
+
+
+class Session:
+    """One application in front of an in-memory handset."""
+
+    def __init__(self, app, settings=None, data=None, catalog=None, env=None):
+        self.dir = Path(tempfile.mkdtemp(prefix="fph-", dir="/tmp"))
+        self.data = Path(data) if data else self.dir / "store"
+        (self.data / "data").mkdir(parents=True, exist_ok=True)
+        (self.dir / "apps").mkdir()
+        (self.dir / "tmp").mkdir()
+        self.settings = dict(settings or {})
+        self.log = []
+        self.opened = []
+        self.presents = 0
+        self.frame_ns = []
+        self.catalog = catalog
+        if catalog:
+            (self.dir / "apps/.home").write_text("".join(f"{n}\t{t}\n" for n, t in catalog))
+            for name, _ in catalog:
+                (self.dir / "apps" / name).write_text("")
+        fb = self.dir / "screen.bgra"
+        with open(fb, "wb") as f:
+            f.truncate(W * H * 4)
+        self.fbfile = open(fb, "r+b")
+        self.fb = mmap.mmap(self.fbfile.fileno(), W * H * 4)
+        self.listen = {}
+        for name in ("present", "events", "sys"):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(str(self.dir / f"{name}.sock"))
+            s.listen(4)
+            self.listen[name] = s
+        self.events = None
+        self.alive = True
+        for name, serve in (("present", self._present), ("events", self._events), ("sys", self._sys)):
+            threading.Thread(target=self._accept, args=(name, serve), daemon=True).start()
+        environment = dict(os.environ, VIOLET_HOST_SESSION=str(self.dir), VIOLET_HOST_DATA=str(self.data),
+                           VIOLET_HOST_APP=app, DYLD_LIBRARY_PATH=str(BIN), **(env or {}))
+        binary = {"notes": "faceplate-notes"}.get(app, app)
+        self.child = subprocess.Popen([str(BIN / binary)], cwd=self.dir, env=environment,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        threading.Thread(target=self._drain, daemon=True).start()
+        deadline = time.time() + 8
+        while self.events is None and time.time() < deadline:
+            time.sleep(.01)
+            if self.child.poll() is not None:
+                break
+        if self.events is None:
+            time.sleep(.2)
+            raise SystemExit(f"{app} did not start: " + " | ".join(self.log[-4:]))
+        self.focus()
+
+    def _drain(self):
+        for line in self.child.stdout:
+            self.log.append(line.decode(errors="replace").rstrip())
+
+    def _accept(self, name, serve):
+        while self.alive:
+            try:
+                conn, _ = self.listen[name].accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(conn,), daemon=True).start()
+
+    def _present(self, conn):
+        last = time.perf_counter_ns()
+        while True:
+            data = conn.recv(16, socket.MSG_WAITALL)
+            if len(data) < 16:
+                return
+            now = time.perf_counter_ns()
+            self.frame_ns.append(now - last)
+            last = now
+            self.presents += 1
+
+    def _events(self, conn):
+        self.events = conn
+        while conn.recv(64):
+            pass
+
+    def _sys(self, conn):
+        def exact(n):
+            data = b""
+            while len(data) < n:
+                part = conn.recv(n - len(data))
+                if not part:
+                    raise EOFError
+                data += part
+            return data
+        try:
+            while True:
+                size = struct.unpack("<I", exact(4))[0]
+                line = exact(size).decode(errors="replace").strip()
+                answer = self.answer(line).encode()
+                conn.sendall(struct.pack("<I", len(answer)) + answer)
+        except (EOFError, OSError):
+            return
+
+    def answer(self, line):
+        words = line.split()
+        if not words:
+            return "error\n"
+        if words[0] == "get" and len(words) == 2:
+            return self.settings.get(words[1], "") + "\n"
+        if words[0] == "set" and len(words) == 3:
+            # The runtime's own limits (runtime/open/device.rs).
+            if len(words[1]) > 24 or len(words[2]) > 64:
+                return "error\n"
+            self.settings[words[1]] = words[2]
+            return "ok\n"
+        if words[0] == "open":
+            self.opened.append(words[1])
+            return "ok\n"
+        if words[0] == "log":
+            self.log.append(line[4:])
+            return "ok\n"
+        fixed = {
+            "time": "synced=1 age=0", "status": "listening=0 battery=91 wifi=up volume=12 headphones=0",
+            "power": "battery=91 charge=discharging", "brightness": "66", "running": "",
+            "wifi": "state=idle connected=1 ssid=53747564696f hosting=0 last=- keys=8 td=0",
+            "notifications": "", "passcode": "set=0", "shield": "", "installed": "", "memory": "",
+            "power accel": "x=0 y=0 z=980", "frames": "",
+        }
+        return fixed.get(line, "ok") + "\n"
+
+    def send(self, kind, x=0, y=0, value=0, code=0):
+        self.events.sendall(struct.pack("<QHHiii", 0, kind, code, int(x), int(y), int(value)))
+
+    def focus(self):
+        self.send(LIFECYCLE, value=1)
+
+    def down(self, x, y):
+        """Logical pixels, as in the handoff."""
+        self.send(TOUCH_DOWN, x * 2, y * 2)
+
+    def move(self, x, y):
+        self.send(TOUCH_MOVE, x * 2, y * 2)
+
+    def up(self, x, y):
+        self.send(TOUCH_UP, x * 2, y * 2)
+
+    def tap(self, x, y, hold=.06):
+        self.down(x, y)
+        time.sleep(hold)
+        self.up(x, y)
+
+    def drag(self, points, step=.016, hold=0.0, lift=True):
+        (x, y), rest = points[0], points[1:]
+        self.down(x, y)
+        time.sleep(hold or step)
+        for x, y in rest:
+            self.move(x, y)
+            time.sleep(step)
+        if lift:
+            self.up(x, y)
+
+    def text(self, value):
+        for ch in value:
+            self.send(TEXT, value=ord(ch))
+            time.sleep(.03)
+
+    def settle(self, quiet=.35, limit=6.0):
+        """Wait until nothing has been presented for `quiet` seconds."""
+        end = time.time() + limit
+        seen, since = self.presents, time.time()
+        while time.time() < end:
+            time.sleep(.02)
+            if self.presents != seen:
+                seen, since = self.presents, time.time()
+            elif time.time() - since >= quiet:
+                return
+        return
+
+    def wait(self, seconds):
+        time.sleep(seconds)
+
+    def picture(self):
+        return bytes(self.fb[:])
+
+    def close(self):
+        self.alive = False
+        self.child.kill()
+        self.child.wait()
+        for s in self.listen.values():
+            s.close()
+        self.fb.close()
+        self.fbfile.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- comparison
+
+def compare(scene, raw, reference, out):
+    """Measure a native picture against the handoff: flat colours, the edges of boxes,
+    and where text and pictures stand. Returns a record and writes the pair."""
+    from PIL import Image, ImageChops, ImageDraw
+    native = Image.frombytes("RGBA", (W, H), raw, "raw", "BGRA").convert("RGB")
+    ref = Image.open(reference / f"{scene}.png").convert("RGB")
+    info = json.loads((reference / f"{scene}.json").read_text())
+    below = (0, BAND, W, H)
+    diff = ImageChops.difference(ref.crop(below), native.crop(below)).convert("L").point(lambda v: 255 if v else 0)
+    same = diff.histogram()[0] * 100 / ((H - BAND) * W)
+    npx, rpx = native.load(), ref.load()
+
+    def rgb(text):
+        import re
+        m = re.fullmatch(r"rgb\((\d+), (\d+), (\d+)\)", text or "")
+        return tuple(int(v) for v in m.groups()) if m else None
+
+    faults = []
+    edges = edge_total = flats = flat_total = 0
+    for part in info["parts"]:
+        if part["kind"] != "box" or part.get("opacity", 1) != 1:
+            continue
+        fill = rgb(part.get("fill"))
+        if not fill:
+            continue
+        l, t, r, b = (round(v * 2) for v in (part["x"], part["y"], part["x"] + part["w"], part["y"] + part["h"]))
+        if b <= BAND:
+            continue
+        mx, my = (l + r) // 2, (t + b) // 2
+        for x, y, dx, dy in ((l, my, 1, 0), (r - 1, my, -1, 0), (mx, t, 0, 1), (mx, b - 1, 0, -1)):
+            if not (3 <= x < W - 3 and BAND + 3 <= y < H - 3):
+                continue
+            at = lambda image, o: image[x + dx * o, y + dy * o]
+            outside = at(rpx, -2)
+            if outside == fill or at(rpx, -1) != outside or at(rpx, 0) != fill or at(rpx, 1) != fill:
+                continue
+            edge_total += 1
+            ok = any(at(npx, s - 1) == outside and at(npx, s) == fill for s in (-1, 0, 1))
+            edges += ok
+            if not ok:
+                faults.append(f"edge {part.get('part', '')} at {x},{y}: reference {outside}->{fill}, native {at(npx, -1)}->{at(npx, 0)}")
+        # flat colour: every point of a coarse grid inside the box where the reference shows the fill
+        for gx in range(l + 6, r - 5, max(8, (r - l) // 12)):
+            for gy in range(max(t + 6, BAND), b - 5, max(8, (b - t) // 12)):
+                if 0 <= gx < W and 0 <= gy < H and rpx[gx, gy] == fill:
+                    flat_total += 1
+                    if npx[gx, gy] == fill:
+                        flats += 1
+                    elif len(faults) < 60:
+                        faults.append(f"colour {part.get('part', '')} at {gx},{gy}: reference {fill}, native {npx[gx, gy]}")
+
+    def ink(image, box):
+        crop = image.crop(box)
+        colours = crop.getcolors(1 << 20)
+        ground = max(colours)[1]
+        far = ImageChops.difference(crop, Image.new("RGB", crop.size, ground)).convert("L")
+        peak = far.getextrema()[1]
+        if peak < 24:
+            return None
+        return far.point(lambda v: 255 if v > peak * .45 else 0).getbbox()
+
+    placed = place_total = 0
+    for part in info["parts"]:
+        if part["kind"] not in ("text", "icon", "dots") or part.get("opacity", 1) < .99:
+            continue
+        box = tuple(max(0, round(v * 2)) for v in (part["x"] - 2, part["y"] - 2, part["x"] + part["w"] + 2, part["y"] + part["h"] + 2))
+        box = (box[0], max(box[1], BAND), min(box[2], W), min(box[3], H))
+        if box[3] - box[1] < 4 or box[2] - box[0] < 4:
+            continue
+        a, n = ink(ref, box), ink(native, box)
+        if a is None:
+            continue
+        place_total += 1
+        name = part.get("text") or part.get("name")
+        if n is None:
+            faults.append(f"{part['kind']} “{name}” missing at {box[0]},{box[1]}")
+            continue
+        slack = 2 if part["kind"] == "text" else 1
+        wide = max(slack, round((a[2] - a[0]) * .02) + slack)
+        off = (n[0] - a[0], n[1] - a[1], n[2] - a[2], n[3] - a[3])
+        if abs(off[0]) <= slack and abs(off[1]) <= slack and abs(off[3]) <= slack and abs(off[2]) <= wide:
+            placed += 1
+        else:
+            faults.append(f"{part['kind']} “{name}” off by left {off[0]} top {off[1]} right {off[2]} bottom {off[3]} device px")
+
+    pair = Image.new("RGB", (W * 3 + 40, H), "white")
+    pair.paste(ref, (0, 0))
+    pair.paste(native, (W + 20, 0))
+    marks = Image.new("RGB", (W, H), (255, 255, 255))
+    marks.paste(Image.new("RGB", (W, H - BAND), (200, 30, 30)), (0, BAND), diff)
+    pair.paste(marks, (2 * W + 40, 0))
+    ImageDraw.Draw(pair).rectangle((W + 20, 0, 2 * W + 19, BAND - 1), outline=(120, 120, 120))
+    out.mkdir(parents=True, exist_ok=True)
+    native.save(out / f"{scene}-native.png")
+    pair.save(out / f"{scene}-pair.png")
+    record = dict(equal_pixels_pct=round(same, 2), edges=f"{edges}/{edge_total}", flat_colours=f"{flats}/{flat_total}",
+                  placed=f"{placed}/{place_total}", faults=faults)
+    return record
+
+
+# ---------------------------------------------------------------- scenes
+
+def scenes():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import faceplate_scenes
+    return faceplate_scenes.SCENES
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("scene", nargs="*")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--faults", type=int, default=12, help="how many faults to print per scene")
+    args = parser.parse_args()
+    table = scenes()
+    if args.list:
+        print("\n".join(table))
+        return 0
+    reference = reference_dir() / "handoff/screens"
+    wanted = list(table) if args.all else args.scene
+    results_file = OUT / "measurements.json"
+    results = json.loads(results_file.read_text()) if results_file.exists() else {}
+    for name in wanted:
+        make = table[name]
+        session = None
+        try:
+            session = make(Session)
+            session.settle()
+            raw = session.picture()
+        finally:
+            if session:
+                log = session.log[-6:]
+                session.close()
+        record = compare(name, raw, reference, OUT)
+        results[name] = record
+        print(f"{name}: {record['equal_pixels_pct']}% equal · edges {record['edges']} · colours {record['flat_colours']} · placed {record['placed']}")
+        for fault in record["faults"][:args.faults]:
+            print("   ", fault)
+        if len(record["faults"]) > args.faults:
+            print(f"    … {len(record['faults']) - args.faults} more")
+    OUT.mkdir(parents=True, exist_ok=True)
+    results_file.write_text(json.dumps(results, indent=1) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

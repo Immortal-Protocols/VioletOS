@@ -1,6 +1,6 @@
 //! The note's first line is its title. Every edit is saved in the app's own data.
 use std::{fs, io, time::Instant};
-use violet::faceplate::{self as fp, palette as c, tokens::text, Typography};
+use violet::faceplate::{self as fp, Typography};
 use violet::{
     device,
     keyboard::{self, Key, Keyboard},
@@ -100,7 +100,7 @@ fn wrap(f: &Typography, s: &str, width: f32, body: bool) -> Vec<String> {
                 format!("{line} {word}")
             };
             if !line.is_empty()
-                && f.width(if body { text::HEADING } else { text::CAPTION }, &trial) > width
+                && f.width(if body { fp::t().heading } else { fp::t().caption }, &trial) > width
             {
                 lines.push(std::mem::take(&mut line));
                 line = word.into();
@@ -156,38 +156,38 @@ impl Notes {
         self.scroll = 0.;
     }
     fn draw(&mut self, cv: &mut Canvas, f: &Typography, legacy: &Fonts) {
-        cv.fill(cv.bounds(), c::CHASSIS);
+        cv.fill(cv.bounds(), fp::g().chassis);
         self.hits.clear();
         let b = |x, y, w, h| fp::bounds(x, y, w, h);
         if let Page::Edit(i) = self.page {
             for (x, icon) in [(12., "chevron-left"), (316., "trash")] {
-                fp::plate(cv, b(x, 44., 32., 32.), c::KEY);
-                fp::icon(cv, icon, x + 8., 52., 16., c::INK_1)
+                fp::plate(cv, b(x, 44., 32., 32.), fp::b().key);
+                fp::icon(cv, icon, x + 8., 52., 16., fp::g().ink_1)
             }
             let (made, _, s) = &self.book.notes[i];
             f.label(
                 cv,
-                text::FINE,
+                fp::t().fine,
                 &format!("made {}", when(*made)),
                 24.,
                 100.,
-                c::INK_2,
+                fp::g().ink_2,
             );
             cv.set_clip(b(24., 128., 312., if self.typing { 436. } else { 656. }));
             let lines = wrap(f, s, 312., true);
             for (i, l) in lines.iter().enumerate() {
                 f.label(
                     cv,
-                    text::HEADING,
+                    fp::t().heading,
                     l,
                     24.,
                     128. + 24. * i as f32 - self.scroll,
-                    c::INK_1,
+                    fp::g().ink_1,
                 );
             }
             if self.typing {
                 let last = lines.last().map(String::as_str).unwrap_or("");
-                let x = 24. + f.width(text::HEADING, last);
+                let x = 24. + f.width(fp::t().heading, last);
                 cv.fill(
                     fp::bounds(
                         x,
@@ -195,16 +195,16 @@ impl Notes {
                         2.,
                         24.,
                     ),
-                    c::ACCENT,
+                    fp::g().accent,
                 );
             }
             cv.reset_clip();
         } else {
-            f.label(cv, text::READOUT_MD, "Notes", 24., 52., c::INK_1);
-            fp::plate(cv, b(12., 116., 336., 48.), c::KEY);
+            f.label(cv, fp::t().readout_md, "Notes", 24., 52., fp::g().ink_1);
+            fp::plate(cv, b(12., 116., 336., 48.), fp::b().key);
             f.label(
                 cv,
-                text::BODY,
+                fp::t().body,
                 if self.search.is_empty() {
                     "Search notes"
                 } else {
@@ -212,7 +212,7 @@ impl Notes {
                 },
                 28.,
                 128.,
-                c::INK_2,
+                fp::g().ink_2,
             );
             let list = b(12., 180., 336., if self.typing { 385. } else { 515. });
             cv.set_clip(list);
@@ -234,22 +234,22 @@ impl Notes {
                 let height = 52. + rows as f32 * 16.;
                 let plate = b(12., y, 336., height);
                 if plate.touches(list) {
-                    fp::plate(cv, plate, c::KEY);
+                    fp::plate(cv, plate, fp::b().key);
                     self.hits.push((idx, plate.intersect(list)));
                     let date = when(*at);
-                    let dw = f.width(text::FINE, &date);
+                    let dw = f.width(fp::t().fine, &date);
                     cv.set_clip(list.intersect(b(28., y, 292. - dw, 39.)));
-                    f.label(cv, text::HEADING, title, 28., y + 12., c::INK_1);
+                    f.label(cv, fp::t().heading, title, 28., y + 12., fp::g().ink_1);
                     cv.set_clip(list);
-                    f.label(cv, text::FINE, &date, 332. - dw, y + 20., c::INK_2);
+                    f.label(cv, fp::t().fine, &date, 332. - dw, y + 20., fp::g().ink_2);
                     for (n, l) in summary.iter().take(rows).enumerate() {
                         f.label(
                             cv,
-                            text::CAPTION,
+                            fp::t().caption,
                             l,
                             28.,
                             y + 40. + n as f32 * 16.,
-                            c::INK_2,
+                            fp::g().ink_2,
                         );
                     }
                 }
@@ -258,46 +258,46 @@ impl Notes {
             self.swipe.draw(cv);
             cv.reset_clip();
             if !self.typing {
-                fp::plate(cv, b(12., 707., 336., 81.), c::STRONG);
-                let left = 180. - (f.width(text::TITLE, "New note") + 40.) / 2.;
-                fp::icon(cv, "plus", left, 735.5, 24., c::ON_STRONG);
-                f.label(cv, text::TITLE, "New note", left + 40., 733.5, c::ON_STRONG);
+                fp::plate(cv, b(12., 707., 336., 81.), fp::g().strong);
+                let left = 180. - (f.width(fp::t().title, "New note") + 40.) / 2.;
+                fp::icon(cv, "plus", left, 735.5, 24., fp::g().on_strong);
+                f.label(cv, fp::t().title, "New note", left + 40., 733.5, fp::g().on_strong);
             }
         }
         if self.typing {
             self.keys.draw(cv, legacy);
         }
         if matches!(self.page, Page::Delete(_)) {
-            fp::plate(cv, b(12., 615., 336., 173.), c::RECESS);
-            f.label(cv, text::HEADING, "Delete this note?", 28., 633., c::INK_1);
+            fp::plate(cv, b(12., 615., 336., 173.), fp::g().recess);
+            f.label(cv, fp::t().heading, "Delete this note?", 28., 633., fp::g().ink_1);
             for (j, s) in ["Cancel", "Delete"].iter().enumerate() {
                 let x = 24. + 158. * j as f32;
                 fp::plate(
                     cv,
                     b(x, 697., 150., 56.),
-                    if j == 0 { c::KEY } else { c::STRONG },
+                    if j == 0 { fp::b().key } else { fp::g().strong },
                 );
                 f.label(
                     cv,
-                    text::BODY,
+                    fp::t().body,
                     s,
-                    x + 75. - f.width(text::BODY, s) / 2.,
+                    x + 75. - f.width(fp::t().body, s) / 2.,
                     713.,
-                    if j == 0 { c::INK_1 } else { c::ON_STRONG },
+                    if j == 0 { fp::g().ink_1 } else { fp::g().on_strong },
                 );
             }
         }
         if matches!(self.page, Page::List) && self.undo.is_some() {
-            fp::plate(cv, b(66., 40., 228., 40.), c::STRONG);
-            f.label(cv, text::LABEL, "Note deleted", 82., 50., c::ON_STRONG);
-            f.label(cv, text::LABEL, "Undo", 232., 50., c::ON_STRONG);
+            fp::plate(cv, b(66., 40., 228., 40.), fp::g().strong);
+            f.label(cv, fp::t().label, "Note deleted", 82., 50., fp::g().on_strong);
+            f.label(cv, fp::t().label, "Undo", 232., 50., fp::g().on_strong);
         }
         if !self.typing {
             fp::home_indicator(cv);
         }
         if let Some(msg) = &self.err {
-            fp::plate(cv, b(12., 548., 336., 40.), c::RECESS);
-            f.label(cv, text::CAPTION, msg, 24., 560., c::INK_1);
+            fp::plate(cv, b(12., 548., 336., 40.), fp::g().recess);
+            f.label(cv, fp::t().caption, msg, 24., 560., fp::g().ink_1);
         }
     }
     fn input(&mut self, k: Key) {
@@ -404,14 +404,14 @@ fn main() {
             undo: None,
         },
         Err(_) => {
-            cv.fill(cv.bounds(), c::CHASSIS);
+            cv.fill(cv.bounds(), fp::g().chassis);
             f.label(
                 &mut cv,
-                text::BODY,
+                fp::t().body,
                 "Unable to read saved notes",
                 24.,
                 116.,
-                c::INK_1,
+                fp::g().ink_1,
             );
             screen.show_all(&cv);
             for _ in input {}

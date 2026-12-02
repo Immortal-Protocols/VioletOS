@@ -9,7 +9,7 @@ use std::{
 };
 use violet::{
     device,
-    faceplate::{self as fp, palette as c, tokens::text, Typography},
+    faceplate::{self as fp, Typography},
     keyboard::{Key, Keyboard, TOP},
     Canvas, Fonts, Screen,
 };
@@ -64,12 +64,12 @@ fn button(
 ) {
     let (x, y, w, h) = rect;
     fp::plate(cv, fp::bounds(x, y, w, h), fill);
-    let color = if fill == c::STRONG {
-        c::ON_STRONG
-    } else if fill == c::FAULT {
-        c::ON_FAULT
+    let color = if fill == fp::g().strong {
+        fp::g().on_strong
+    } else if fill == fp::g().fault {
+        fp::g().on_fault
     } else {
-        c::INK_1
+        fp::g().ink_1
     };
     let size = if h <= 40. {
         16.
@@ -78,13 +78,13 @@ fn button(
     } else {
         32.
     };
-    let style = if h >= 80. { text::TITLE } else { text::LABEL };
+    let style = if h >= 80. { fp::t().title } else { fp::t().label };
     let iw = if icon.is_empty() {
         0.
     } else {
         size + if label.is_empty() { 0. } else { 8. }
     };
-    let left = x + (w - iw - f.width(fp::tokens::TextStyle { ..style }, label)) / 2.;
+    let left = x + (w - iw - f.width(style, label)) / 2.;
     if !icon.is_empty() {
         fp::icon(cv, icon, left, y + (h - size) / 2., size, color)
     }
@@ -102,24 +102,24 @@ fn wave(cv: &mut Canvas, f: &Typography, levels: &[f32], time: f32, y: f32, h: f
         cv.round_rect(
             fp::bounds(x - 1., mid - bh, 2., bh * 2.),
             2.,
-            if x <= 180. { c::INK_1 } else { c::LEVEL },
+            if x <= 180. { fp::g().ink_1 } else { fp::g().level },
         );
     }
-    cv.fill(fp::bounds(0., y + base, 360., 1.), c::LEVEL_SOFT);
+    cv.fill(fp::bounds(0., y + base, 360., 1.), fp::g().level_soft);
     let first = ((time - 3.) * 2.).floor().max(0.) as usize;
     for i in first..=((time + 3.) * 2.).ceil() as usize {
         let sec = i as f32 / 2.;
         let x = (180. + (sec - time) * 60.).round();
         cv.fill(
             fp::bounds(x, y + base, 1., if i % 2 == 0 { 20. } else { 5. }),
-            c::LEVEL,
+            fp::g().level,
         );
         if i % 2 == 0 {
-            f.label(cv, text::FINE, &stamp(sec), x + 4., y + h - 17., c::INK_2)
+            f.label(cv, fp::t().fine, &stamp(sec), x + 4., y + h - 17., fp::g().ink_2)
         }
     }
-    cv.fill(fp::bounds(179., y, 2., base), c::ACCENT);
-    cv.circle(360., 2. * (y + base), 8., c::ACCENT);
+    cv.fill(fp::bounds(179., y, 2., base), fp::g().accent);
+    cv.circle(360., 2. * (y + base), 8., fp::g().accent);
 }
 impl Recorder {
     fn list(&self) -> Vec<usize> {
@@ -398,20 +398,20 @@ impl Recorder {
         self.save()
     }
     fn draw(&self, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
-        cv.fill(cv.bounds(), c::CHASSIS);
+        cv.fill(cv.bounds(), fp::g().chassis);
         match self.page {
             Page::Library | Page::Deleted => {
                 let deleted = self.page == Page::Deleted;
                 let y = if deleted { 164. } else { 116. };
                 if deleted {
-                    button(cv, f, (12., 44., 32., 32.), "chevron-left", "", c::KEY)
+                    button(cv, f, (12., 44., 32., 32.), "chevron-left", "", fp::b().key)
                 }
                 f.label(
                     cv,
                     if deleted {
-                        text::READOUT_SM
+                        fp::t().readout_sm
                     } else {
-                        text::READOUT_MD
+                        fp::t().readout_md
                     },
                     if deleted {
                         "Recently deleted"
@@ -420,7 +420,7 @@ impl Recorder {
                     },
                     24.,
                     if deleted { 100. } else { 52. },
-                    c::INK_1,
+                    fp::g().ink_1,
                 );
                 let order = self.list();
                 let visible = order.iter().skip(self.scroll).take(9).collect::<Vec<_>>();
@@ -428,45 +428,45 @@ impl Recorder {
                 for (k, &&i) in visible.iter().enumerate() {
                     let r = &self.book.clips[i];
                     let ry = y + k as f32 * CLIP_STEP;
-                    fp::plate(cv, fp::bounds(12., ry, 336., CLIP_HEIGHT), c::KEY);
+                    fp::plate(cv, fp::bounds(12., ry, 336., CLIP_HEIGHT), fp::b().key);
                     cv.set_clip(fp::bounds(28., ry, 214., CLIP_HEIGHT).intersect(fp::bounds(
                         12.,
                         y,
                         336.,
                         699. - y,
                     )));
-                    f.label(cv, text::HEADING, &r.title, 28., ry + 12., c::INK_1);
+                    f.label(cv, fp::t().heading, &r.title, 28., ry + 12., fp::g().ink_1);
                     cv.set_clip(fp::bounds(12., y, 336., 699. - y));
                     f.label(
                         cv,
-                        text::CAPTION,
+                        fp::t().caption,
                         &stamp(r.duration()),
                         28.,
                         ry + 40.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     );
                     if deleted {
-                        f.label(cv, text::LABEL, "Recover", 261., ry + 20., c::INK_1)
+                        f.label(cv, fp::t().label, "Recover", 261., ry + 20., fp::g().ink_1)
                     } else {
                         let date = day(r.created).to_lowercase();
-                        let dx = 332. - f.width(text::FINE, &date);
-                        f.label(cv, text::FINE, &date, dx, ry + 20., c::INK_2);
+                        let dx = 332. - f.width(fp::t().fine, &date);
+                        f.label(cv, fp::t().fine, &date, dx, ry + 20., fp::g().ink_2);
                         if r.favourite {
-                            fp::icon(cv, "star", dx - 24., ry + 20., 16., c::INK_2)
+                            fp::icon(cv, "star", dx - 24., ry + 20., 16., fp::g().ink_2)
                         }
                     }
                 }
                 self.swipe.draw(cv);
                 cv.reset_clip();
                 if !deleted && self.undo.is_some() {
-                    fp::plate(cv, fp::bounds(36., 40., 288., 40.), c::STRONG);
-                    f.label(cv, text::LABEL, "Recording deleted", 52., 50., c::ON_STRONG);
-                    f.label(cv, text::LABEL, "Undo", 264., 50., c::ON_STRONG);
+                    fp::plate(cv, fp::bounds(36., 40., 288., 40.), fp::g().strong);
+                    f.label(cv, fp::t().label, "Recording deleted", 52., 50., fp::g().on_strong);
+                    f.label(cv, fp::t().label, "Undo", 264., 50., fp::g().on_strong);
                 }
                 if visible.is_empty() {
                     f.label(
                         cv,
-                        text::HEADING,
+                        fp::t().heading,
                         if deleted {
                             "Nothing here"
                         } else {
@@ -474,7 +474,7 @@ impl Recorder {
                         },
                         28.,
                         y + 32.,
-                        c::INK_1,
+                        fp::g().ink_1,
                     )
                 }
                 if !deleted && self.book.clips.iter().any(|r| r.deleted) {
@@ -484,7 +484,7 @@ impl Recorder {
                         (12., y + CLIP_STEP * visible.len() as f32 + 24., 336., 56.),
                         "trash",
                         "Recently deleted",
-                        c::KEY,
+                        fp::b().key,
                     )
                 }
                 button(
@@ -493,19 +493,19 @@ impl Recorder {
                     (12., 707., 336., 81.),
                     if deleted { "" } else { "record" },
                     if deleted { "Delete all" } else { "Record" },
-                    if deleted { c::FAULT } else { c::ACCENT },
+                    if deleted { fp::g().fault } else { fp::g().accent },
                 )
             }
             Page::Live => {
                 f.label(
                     cv,
-                    text::READOUT_SM,
+                    fp::t().readout_sm,
                     &format!("Recording {}", self.book.next),
                     24.,
                     52.,
-                    c::INK_1,
+                    fp::g().ink_1,
                 );
-                f.label(cv, text::READOUT_SM, "today", 24., 88., c::INK_3);
+                f.label(cv, fp::t().readout_sm, "today", 24., 88., fp::g().ink_3);
                 let t = self.samples as f32 / RATE as f32;
                 wave(cv, f, &self.levels, t, 178.25, 364.5);
                 self.clock(cv, f, t, 568.);
@@ -515,22 +515,22 @@ impl Recorder {
                     (12., 707., 251., 81.),
                     if self.paused { "play" } else { "pause" },
                     if self.paused { "Resume" } else { "Pause" },
-                    c::KEY,
+                    fp::b().key,
                 );
-                button(cv, f, (267., 707., 81., 81.), "check", "", c::STRONG)
+                button(cv, f, (267., 707., 81., 81.), "check", "", fp::g().strong)
             }
             Page::Detail => {
                 let r = &self.book.clips[self.index];
                 let t = self.position as f32 / RATE as f32;
-                button(cv, f, (12., 44., 32., 32.), "chevron-left", "", c::KEY);
-                f.label(cv, text::READOUT_SM, &r.title, 24., 100., c::INK_1);
+                button(cv, f, (12., 44., 32., 32.), "chevron-left", "", fp::b().key);
+                f.label(cv, fp::t().readout_sm, &r.title, 24., 100., fp::g().ink_1);
                 f.label(
                     cv,
-                    text::READOUT_SM,
+                    fp::t().readout_sm,
                     &format!("{} · {}", day(r.created), stamp(r.duration())),
                     24.,
                     136.,
-                    c::INK_3,
+                    fp::g().ink_3,
                 );
                 if self.trim.is_some() {
                     wave(cv, f, &self.levels, t, 188., 162.);
@@ -540,33 +540,33 @@ impl Recorder {
                         let p = self.levels.get(pos / (RATE / 20)).copied().unwrap_or(0.);
                         let h = (p * 20.).max(1.);
                         let tone = if self.trim.is_some_and(|(a, b)| pos < a || pos > b) {
-                            c::LEVEL_SOFT
+                            fp::g().level_soft
                         } else if pos <= self.position {
-                            c::INK_1
+                            fp::g().ink_1
                         } else {
-                            c::LEVEL
+                            fp::g().level
                         };
                         cv.round_rect(fp::bounds(23. + x as f32, 466. - h, 2., h * 2.), 2., tone)
                     }
                     let loc = |p: usize| 24. + 312. * p as f32 / self.pcm.len().max(1) as f32;
                     cv.fill(
                         fp::bounds(loc(self.position) - 1., 442., 2., 48.),
-                        c::ACCENT,
+                        fp::g().accent,
                     );
                     if let Some((a, b)) = self.trim {
                         for p in [a, b] {
-                            fp::plate(cv, fp::bounds(loc(p) - 6., 442., 12., 48.), c::STRONG)
+                            fp::plate(cv, fp::bounds(loc(p) - 6., 442., 12., 48.), fp::g().strong)
                         }
                     }
-                    f.label(cv, text::CAPTION, &stamp(t), 24., 508., c::INK_2);
+                    f.label(cv, fp::t().caption, &stamp(t), 24., 508., fp::g().ink_2);
                     let end = stamp(r.duration());
                     f.label(
                         cv,
-                        text::CAPTION,
+                        fp::t().caption,
                         &end,
-                        336. - f.width(text::CAPTION, &end),
+                        336. - f.width(fp::t().caption, &end),
                         508.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     );
                 } else {
                     wave(cv, f, &self.levels, t, 194., 364.5);
@@ -584,10 +584,10 @@ impl Recorder {
                         (12., 622., 336., 81.),
                         play,
                         "Play selection",
-                        c::KEY,
+                        fp::b().key,
                     );
-                    button(cv, f, (12., 707., 166., 81.), "", "Cancel", c::KEY);
-                    button(cv, f, (182., 707., 166., 81.), "", "Trim", c::STRONG)
+                    button(cv, f, (12., 707., 166., 81.), "", "Cancel", fp::b().key);
+                    button(cv, f, (182., 707., 166., 81.), "", "Trim", fp::g().strong)
                 } else {
                     button(
                         cv,
@@ -599,41 +599,41 @@ impl Recorder {
                         } else {
                             "Play"
                         },
-                        c::KEY,
+                        fp::b().key,
                     );
-                    button(cv, f, (267., 707., 81., 81.), "more", "", c::STRONG);
+                    button(cv, f, (267., 707., 81., 81.), "more", "", fp::g().strong);
                 }
             }
         }
         if self.sheet == Sheet::Rename {
-            fp::plate(cv, fp::bounds(12., 394., 336., 164.), c::RECESS);
-            f.label(cv, text::HEADING, "Rename", 24., 410., c::INK_1);
-            f.label(cv, text::BODY, &self.name, 28., 451., c::INK_1);
-            button(cv, f, (24., 503., 150., 46.), "", "Cancel", c::KEY);
-            button(cv, f, (180., 503., 156., 46.), "", "Save", c::STRONG);
+            fp::plate(cv, fp::bounds(12., 394., 336., 164.), fp::g().recess);
+            f.label(cv, fp::t().heading, "Rename", 24., 410., fp::g().ink_1);
+            f.label(cv, fp::t().body, &self.name, 28., 451., fp::g().ink_1);
+            button(cv, f, (24., 503., 150., 46.), "", "Cancel", fp::b().key);
+            button(cv, f, (180., 503., 156., 46.), "", "Save", fp::g().strong);
             self.keyboard.draw(cv, fonts)
         } else {
             let rows = self.controls();
             let y = 788. - 56. * rows.len() as f32;
             for (i, r) in rows.iter().enumerate() {
-                button(cv, f, (12., y + i as f32 * 56., 336., 54.), "", r, c::KEY)
+                button(cv, f, (12., y + i as f32 * 56., 336., 54.), "", r, fp::b().key)
             }
             fp::home_indicator(cv)
         }
         if !self.message.is_empty() {
-            fp::plate(cv, fp::bounds(12., 570., 336., 42.), c::RECESS);
-            f.label(cv, text::CAPTION, &self.message, 24., 582., c::INK_1)
+            fp::plate(cv, fp::bounds(12., 570., 336., 42.), fp::g().recess);
+            f.label(cv, fp::t().caption, &self.message, 24., 582., fp::g().ink_1)
         }
     }
     fn clock(&self, cv: &mut Canvas, f: &Typography, t: f32, y: f32) {
         let s = format!("{}.{}", stamp(t), (t.fract() * 10.) as u32);
         f.label(
             cv,
-            text::READOUT_LG,
+            fp::t().readout_lg,
             &s,
-            180. - f.width(text::READOUT_LG, &s) / 2.,
+            180. - f.width(fp::t().readout_lg, &s) / 2.,
             y,
-            c::INK_1,
+            fp::g().ink_1,
         )
     }
     fn rename(&mut self) {
@@ -769,14 +769,14 @@ fn main() {
     let f = Typography::load();
     let fonts = Fonts::load();
     let Ok(book) = Library::open() else {
-        cv.fill(cv.bounds(), c::CHASSIS);
+        cv.fill(cv.bounds(), fp::g().chassis);
         f.label(
             &mut cv,
-            text::BODY,
+            fp::t().body,
             "Unable to read recordings",
             24.,
             116.,
-            c::INK_1,
+            fp::g().ink_1,
         );
         screen.show_all(&cv);
         for _ in input {}

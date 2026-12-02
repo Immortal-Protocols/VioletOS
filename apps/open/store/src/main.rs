@@ -3,7 +3,7 @@
 use std::fs;
 use violet::{
     device,
-    faceplate::{self as fp, palette as c, tokens::text, Typography},
+    faceplate::{self as fp, Typography},
     keyboard::{Key, Keyboard, TOP},
     Canvas, Fonts, Screen,
 };
@@ -141,33 +141,33 @@ impl Store {
         }
     }
     fn draw(&self, cv: &mut Canvas, f: &Typography, old: &Fonts) {
-        cv.fill(cv.bounds(), c::CHASSIS);
+        cv.fill(cv.bounds(), fp::g().chassis);
         if let Some(entry) = &self.suggestion {
-            fp::application_picture(cv, &entry.picture, 0, 24., 415., 96., c::INK_1);
-            f.label(cv, text::READOUT_SM, &entry.title, 24., 533., c::INK_1);
-            f.label(cv, text::READOUT_SM, "not built yet", 24., 569., c::INK_3);
+            fp::application_picture(cv, &entry.picture, 0, 24., 415., 96., fp::g().ink_1);
+            f.label(cv, fp::t().readout_sm, &entry.title, 24., 533., fp::g().ink_1);
+            f.label(cv, fp::t().readout_sm, "not built yet", 24., 569., fp::g().ink_3);
             f.label(
                 cv,
-                text::BODY,
+                fp::t().body,
                 "Ask the agent to build it: say what",
                 24.,
                 632.,
-                c::INK_2,
+                fp::g().ink_2,
             );
-            f.label(cv, text::BODY, "it should do.", 24., 656., c::INK_2);
-            fp::plate(cv, fp::bounds(12., 707., 251., 81.), c::STRONG);
-            fp::icon(cv, "mic", 40., 731.5, 32., c::ON_STRONG);
-            f.label(cv, text::TITLE, "Ask the agent", 80., 731.5, c::ON_STRONG);
-            fp::plate(cv, fp::bounds(267., 707., 81., 81.), c::ACCENT);
-            fp::icon(cv, "trash", 291.5, 731.5, 32., c::ON_ACCENT);
+            f.label(cv, fp::t().body, "it should do.", 24., 656., fp::g().ink_2);
+            fp::plate(cv, fp::bounds(12., 707., 251., 81.), fp::g().strong);
+            fp::icon(cv, "mic", 40., 731.5, 32., fp::g().on_strong);
+            f.label(cv, fp::t().title, "Ask the agent", 80., 731.5, fp::g().on_strong);
+            fp::plate(cv, fp::bounds(267., 707., 81., 81.), fp::g().accent);
+            fp::icon(cv, "trash", 291.5, 731.5, 32., fp::g().on_accent);
             fp::home_indicator(cv);
             return;
         }
-        f.label(cv, text::READOUT_MD, "Store", 24., 52., c::INK_1);
-        fp::plate(cv, fp::bounds(12., 116., 336., 48.), c::KEY);
+        f.label(cv, fp::t().readout_md, "Store", 24., 52., fp::g().ink_1);
+        fp::plate(cv, fp::bounds(12., 116., 336., 48.), fp::b().key);
         f.label(
             cv,
-            text::BODY,
+            fp::t().body,
             if self.query.is_empty() {
                 "Search applications"
             } else {
@@ -176,9 +176,9 @@ impl Store {
             28.,
             128.,
             if self.query.is_empty() {
-                c::INK_3
+                fp::g().ink_3
             } else {
-                c::INK_1
+                fp::g().ink_1
             },
         );
         let list = fp::bounds(12., 180., 336., if self.typing { 380. } else { 515. });
@@ -190,15 +190,15 @@ impl Store {
             if !list.touches(row) {
                 continue;
             }
-            fp::plate(cv, row, c::KEY);
-            fp::application_picture(cv, &r.picture, 0, 24., y + 16., 32., c::INK_2);
+            fp::plate(cv, row, fp::b().key);
+            fp::application_picture(cv, &r.picture, 0, 24., y + 16., 32., fp::g().ink_2);
             cv.set_clip(list.intersect(fp::bounds(72., y, 213., 64.)));
-            f.label(cv, text::HEADING, &r.title, 72., y + 20., c::INK_1);
+            f.label(cv, fp::t().heading, &r.title, 72., y + 20., fp::g().ink_1);
             cv.set_clip(list);
             fp::plate(
                 cv,
                 fp::bounds(292., y + 8., 48., 48.),
-                if r.installed { c::STRONG } else { c::CHASSIS },
+                if r.installed { fp::g().strong } else { fp::g().chassis },
             );
             fp::icon(
                 cv,
@@ -206,51 +206,51 @@ impl Store {
                 306.,
                 y + 22.,
                 20.,
-                if r.installed { c::ON_STRONG } else { c::INK_1 },
+                if r.installed { fp::g().on_strong } else { fp::g().ink_1 },
             )
         }
         if found.is_empty() && !self.query.trim().is_empty() {
-            fp::plate(cv, fp::bounds(12., 180., 336., 64.), c::KEY);
+            fp::plate(cv, fp::bounds(12., 180., 336., 64.), fp::b().key);
             f.label(
                 cv,
-                text::HEADING,
+                fp::t().heading,
                 &format!("Build “{}”", self.query),
                 24.,
                 198.,
-                c::INK_1,
+                fp::g().ink_1,
             );
-            fp::plate(cv, fp::bounds(224., 188., 116., 48.), c::STRONG);
-            f.label(cv, text::LABEL, "Ask the agent", 234., 202., c::ON_STRONG)
+            fp::plate(cv, fp::bounds(224., 188., 116., 48.), fp::g().strong);
+            f.label(cv, fp::t().label, "Ask the agent", 234., 202., fp::g().on_strong)
         }
         cv.reset_clip();
         if let Page::Add = self.page {
             let y = if self.typing { 393. } else { 621. };
-            cv.round_rect_alpha(cv.bounds(), 0., c::SCRIM, ((c::SCRIM >> 24) as f32) / 255.);
-            fp::plate(cv, fp::bounds(0., y, 360., 200.), c::CHASSIS);
-            fp::plate(cv, fp::bounds(164., y + 10., 32., 4.), c::KEY);
-            fp::plate(cv, fp::bounds(12., y + 20., 336., 64.), c::KEY);
-            f.label(cv, text::FINE, "GitHub", 24., y + 29., c::INK_2);
+            cv.round_rect_alpha(cv.bounds(), 0., fp::g().scrim, ((fp::g().scrim >> 24) as f32) / 255.);
+            fp::plate(cv, fp::bounds(0., y, 360., 200.), fp::g().chassis);
+            fp::plate(cv, fp::bounds(164., y + 10., 32., 4.), fp::b().key);
+            fp::plate(cv, fp::bounds(12., y + 20., 336., 64.), fp::b().key);
+            f.label(cv, fp::t().fine, "GitHub", 24., y + 29., fp::g().ink_2);
             cv.set_clip(fp::bounds(24., y + 46., 312., 34.));
             let (address, ink) = if self.address.is_empty() {
-                ("github.com/you/app", c::INK_3)
+                ("github.com/you/app", fp::g().ink_3)
             } else {
-                (self.address.as_str(), c::INK_1)
+                (self.address.as_str(), fp::g().ink_1)
             };
-            f.label(cv, text::BODY, address, 24., y + 47., ink);
+            f.label(cv, fp::t().body, address, 24., y + 47., ink);
             cv.reset_clip();
-            fp::plate(cv, fp::bounds(12., y + 86., 336., 81.), c::ACCENT);
+            fp::plate(cv, fp::bounds(12., y + 86., 336., 81.), fp::g().accent);
             f.label(
                 cv,
-                text::TITLE,
+                fp::t().title,
                 "Hand to the agent",
                 78.,
                 y + 110.,
-                c::ON_ACCENT,
+                fp::g().on_accent,
             );
         } else if !self.typing {
-            fp::plate(cv, fp::bounds(12., 707., 336., 81.), c::ACCENT);
-            fp::icon(cv, "plus", 97., 731.5, 32., c::ON_ACCENT);
-            f.label(cv, text::TITLE, "Add an app", 137., 733.5, c::ON_ACCENT)
+            fp::plate(cv, fp::bounds(12., 707., 336., 81.), fp::g().accent);
+            fp::icon(cv, "plus", 97., 731.5, 32., fp::g().on_accent);
+            f.label(cv, fp::t().title, "Add an app", 137., 733.5, fp::g().on_accent)
         }
         if self.typing {
             self.keyboard.draw(cv, old)
@@ -258,8 +258,8 @@ impl Store {
             fp::home_indicator(cv)
         }
         if !self.message.is_empty() {
-            fp::plate(cv, fp::bounds(12., 326., 336., 40.), c::RECESS);
-            f.label(cv, text::CAPTION, &self.message, 24., 337., c::INK_1)
+            fp::plate(cv, fp::bounds(12., 326., 336., 40.), fp::g().recess);
+            f.label(cv, fp::t().caption, &self.message, 24., 337., fp::g().ink_1)
         }
     }
     fn input(&mut self, k: Key) {

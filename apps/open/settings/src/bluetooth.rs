@@ -17,13 +17,34 @@ use std::io::{Read, Write};
 use violet::{Canvas, Color, Fonts, Rect, HOME_BOX, W};
 
 // Swiss Editorial Light tokens
-const PAPER: Color = violet::faceplate::palette::CHASSIS;
-const PAPER_RAISED: Color = violet::faceplate::palette::KEY;
-const PAPER_PRESSED: Color = violet::faceplate::palette::KEY_PRESSED;
-const CREAM: Color = violet::faceplate::palette::INK_1;
-const MUTED: Color = violet::faceplate::palette::INK_2;
-const VIOLET: Color = violet::faceplate::palette::ACCENT;
-const ALERT: Color = violet::faceplate::palette::FAULT;
+#[allow(non_snake_case)]
+fn PAPER() -> Color {
+    violet::faceplate::g().chassis
+}
+#[allow(non_snake_case)]
+fn PAPER_RAISED() -> Color {
+    violet::faceplate::b().key
+}
+#[allow(non_snake_case)]
+fn PAPER_PRESSED() -> Color {
+    violet::faceplate::b().key_pressed
+}
+#[allow(non_snake_case)]
+fn CREAM() -> Color {
+    violet::faceplate::g().ink_1
+}
+#[allow(non_snake_case)]
+fn MUTED() -> Color {
+    violet::faceplate::g().ink_2
+}
+#[allow(non_snake_case)]
+fn VIOLET() -> Color {
+    violet::faceplate::g().accent
+}
+#[allow(non_snake_case)]
+fn ALERT() -> Color {
+    violet::faceplate::g().fault
+}
 
 fn slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
     c.round_rect(r, radius, bg);
@@ -327,27 +348,27 @@ impl App {
 }
 
 pub fn draw(c: &mut Canvas, f: &Fonts, m: &Model, pressed: Option<Hit>, scanning: bool) {
-    c.fill(c.bounds(), PAPER);
-    let bg = |h: Hit| if pressed == Some(h) { PAPER_PRESSED } else { PAPER_RAISED };
+    c.fill(c.bounds(), PAPER());
+    let bg = |h: Hit| if pressed == Some(h) { PAPER_PRESSED() } else { PAPER_RAISED() };
     if let Some(i) = m.open {
         let Some(b) = m.bonds.get(i) else { return };
-        f.bold(24.0).draw(c, "< Bluetooth", 34, 130, if pressed == Some(Hit::Back) { VIOLET } else { CREAM });
+        f.bold(24.0).draw(c, "< Bluetooth", 34, 130, if pressed == Some(Hit::Back) { VIOLET() } else { CREAM() });
 
         let title = f.bold(48.0);
-        title.draw(c, &title.fit(&b.name, W as i32 - 68), 34, 204, CREAM);
+        title.draw(c, &title.fit(&b.name, W as i32 - 68), 34, 204, CREAM());
         let kind = if b.hid { "Keyboard or mouse · reconnects by itself" } else { "Paired" };
-        f.regular(25.0).draw(c, kind, 36, 256, MUTED);
-        f.regular(23.0).draw(c, &b.addr, 36, 298, MUTED);
+        f.regular(25.0).draw(c, kind, 36, 256, MUTED());
+        f.regular(23.0).draw(c, &b.addr, 36, 298, MUTED());
         slab(c, FORGET, 22.0, bg(Hit::Forget));
         let label = if m.confirm { "Tap again to forget" } else { "Forget this device" };
-        f.bold(30.0).centered(c, label, FORGET.x0, FORGET.x1, FORGET.y0 + 66, ALERT);
+        f.bold(30.0).centered(c, label, FORGET.x0, FORGET.x1, FORGET.y0 + 66, ALERT());
         return;
     }
-    f.bold(24.0).draw(c, "< Settings", 34, 130, if pressed == Some(Hit::Back) { VIOLET } else { CREAM });
+    f.bold(24.0).draw(c, "< Settings", 34, 130, if pressed == Some(Hit::Back) { VIOLET() } else { CREAM() });
 
-    f.bold(48.0).draw(c, "Bluetooth", 34, 204, CREAM);
+    f.bold(48.0).draw(c, "Bluetooth", 34, 204, CREAM());
     let card = Rect::new(40, 220, W as i32 - 40, 360);
-    slab(c, card, 30.0, PAPER_RAISED);
+    slab(c, card, 30.0, PAPER_RAISED());
     let (head, line) = if m.ready {
         ("On", if m.note.is_empty() { "Pair keyboards, mice and other devices below" } else { m.note.as_str() })
     } else if m.down {
@@ -355,36 +376,36 @@ pub fn draw(c: &mut Canvas, f: &Fonts, m: &Model, pressed: Option<Hit>, scanning
     } else {
         ("Starting…", if m.note.is_empty() { "" } else { m.note.as_str() })
     };
-    f.medium(36.0).draw(c, head, 80, 290, if m.ready { VIOLET } else { CREAM });
+    f.medium(36.0).draw(c, head, 80, 290, if m.ready { VIOLET() } else { CREAM() });
     let small = f.regular(25.0);
-    small.draw(c, &small.fit(line, card.width() - 80), 80, 334, if m.note_bad { ALERT } else { MUTED });
+    small.draw(c, &small.fit(line, card.width() - 80), 80, 334, if m.note_bad { ALERT() } else { MUTED() });
     let label = f.medium(23.0);
-    label.draw(c, "MY DEVICES", 48, LIST_TOP - 20, MUTED);
+    label.draw(c, "MY DEVICES", 48, LIST_TOP - 20, MUTED());
     let (name, sub) = (f.medium(33.0), f.regular(24.0));
     for (i, b) in m.bonds.iter().enumerate() {
         let r = row(i);
         slab(c, r, 24.0, bg(Hit::Bond(i)));
-        name.draw(c, &name.fit(&b.name, r.width() - 120), r.x0 + 32, r.y0 + 50, CREAM);
-        sub.draw(c, if b.hid { "Keyboard or mouse" } else { "Paired" }, r.x0 + 32, r.y0 + 88, MUTED);
+        name.draw(c, &name.fit(&b.name, r.width() - 120), r.x0 + 32, r.y0 + 50, CREAM());
+        sub.draw(c, if b.hid { "Keyboard or mouse" } else { "Paired" }, r.x0 + 32, r.y0 + 88, MUTED());
     }
     if m.bonds.is_empty() {
-        sub.draw(c, "None yet", 48, LIST_TOP + 40, MUTED);
+        sub.draw(c, "None yet", 48, LIST_TOP + 40, MUTED());
     }
     let top = near_row(m.bonds.len(), 0).y0;
-    label.draw(c, if scanning { "NEARBY · LOOKING…" } else { "NEARBY" }, 48, top - 20, MUTED);
+    label.draw(c, if scanning { "NEARBY · LOOKING…" } else { "NEARBY" }, 48, top - 20, MUTED());
     let shown = NEAR_SHOWN.saturating_sub(m.bonds.len().saturating_sub(1));
     for (i, n) in m.nearby.iter().take(shown).enumerate() {
         let r = near_row(m.bonds.len(), i);
         slab(c, r, 24.0, bg(Hit::Near(i)));
-        name.draw(c, &name.fit(&n.name, r.width() - 120), r.x0 + 32, r.y0 + 50, CREAM);
+        name.draw(c, &name.fit(&n.name, r.width() - 120), r.x0 + 32, r.y0 + 50, CREAM());
         let state = if m.pairing.as_deref() == Some(n.addr.as_str()) { "Pairing…" } else { "Tap to pair" };
-        sub.draw(c, state, r.x0 + 32, r.y0 + 88, if m.pairing.is_some() { VIOLET } else { MUTED });
+        sub.draw(c, state, r.x0 + 32, r.y0 + 88, if m.pairing.is_some() { VIOLET() } else { MUTED() });
     }
     if m.nearby.is_empty() && m.ready {
-        sub.draw(c, if scanning { "Looking for devices…" } else { "No devices found" }, 48, top + 44, MUTED);
+        sub.draw(c, if scanning { "Looking for devices…" } else { "No devices found" }, 48, top + 44, MUTED());
     }
     slab(c, SCAN, 30.0, bg(Hit::Scan));
-    f.bold(34.0).centered(c, if scanning { "Scanning…" } else { "Scan again" }, SCAN.x0, SCAN.x1, SCAN.y0 + 70, if scanning { MUTED } else { CREAM });
+    f.bold(34.0).centered(c, if scanning { "Scanning…" } else { "Scan again" }, SCAN.x0, SCAN.x1, SCAN.y0 + 70, if scanning { MUTED() } else { CREAM() });
 }
 
 #[cfg(test)]

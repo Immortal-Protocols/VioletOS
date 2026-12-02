@@ -7,7 +7,7 @@ use std::time::Instant;
 use violet::{
     canvas::mix_w,
     faceplate::{
-        self as fp, palette,
+        self as fp,
         tokens::{gesture, spring},
     },
     Canvas, Fonts, Rect, H, W,
@@ -108,7 +108,7 @@ impl Pull {
     pub fn draw(&mut self, cv: &mut Canvas, home: &mut Home, state: &State, fonts: &Fonts) {
         let top = area().y0 as usize;
         let p = self.position.clamp(0., 1.);
-        let chassis = palette::CHASSIS;
+        let chassis = fp::g().chassis;
         let scale = 1. - 0.06 * p;
         let tile_alpha = (256. * (1. - smoothstep(0.05, 0.6, p))).round() as u32;
         let found_alpha = (256. * smoothstep(0.4, 1., p)).round() as u32;

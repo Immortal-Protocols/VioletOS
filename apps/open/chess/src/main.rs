@@ -3,7 +3,7 @@ use rules::{side, Move, Position};
 use std::time::{Duration, Instant};
 use violet::{
     device,
-    faceplate::{self as fp, palette as c, tokens::text, Typography},
+    faceplate::{self as fp, Typography},
     Canvas, Screen,
 };
 
@@ -151,9 +151,9 @@ fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, y: f32) {
     let over = g.legal.is_empty();
     let check = g.pos.check(g.pos.turn);
     let on = if over { !mine && check } else { mine };
-    let ink = if on { c::INK_1 } else { c::INK_3 };
+    let ink = if on { fp::g().ink_1 } else { fp::g().ink_3 };
     if on {
-        fp::plate(cv, fp::bounds(12., y, 336., 64.), c::KEY)
+        fp::plate(cv, fp::bounds(12., y, 336., 64.), fp::b().key)
     }
     fig(
         cv,
@@ -166,7 +166,7 @@ fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, y: f32) {
     );
     f.label(
         cv,
-        text::LABEL,
+        fp::t().label,
         if side_id > 0 { "White" } else { "Black" },
         68.,
         y + 13.,
@@ -184,22 +184,22 @@ fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, y: f32) {
         .map(|p| -i32::from(side(*p) * side_id) * ((rules::worth(*p) as f32 / 100.).round() as i32))
         .sum();
     for (i, p) in taken.iter().enumerate() {
-        fig(cv, *p, 76. + 12. * i as f32, y + 45., 16., false, c::INK_2)
+        fig(cv, *p, 76. + 12. * i as f32, y + 45., 16., false, fp::g().ink_2)
     }
     if lead > 0 {
         f.label(
             cv,
-            text::FINE,
+            fp::t().fine,
             &format!("+{lead}"),
             80. + 12. * taken.len() as f32,
             y + 34.,
-            c::INK_2,
+            fp::g().ink_2,
         )
     }
     let seconds = g.clock(side_id).as_secs();
     let timer = format!("{}:{:02}", seconds / 60, seconds % 60);
-    let x = 314. - f.width(text::DATA, &timer);
-    f.label(cv, text::DATA, &timer, x, y + 23., ink);
+    let x = 314. - f.width(fp::t().data, &timer);
+    f.label(cv, fp::t().data, &timer, x, y + 23., ink);
     let word = if over && check {
         if mine {
             "mate"
@@ -215,11 +215,11 @@ fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, y: f32) {
     };
     f.label(
         cv,
-        text::FINE,
+        fp::t().fine,
         word,
-        x - 12. - f.width(text::FINE, word),
+        x - 12. - f.width(fp::t().fine, word),
         y + 25.,
-        c::INK_2,
+        fp::g().ink_2,
     );
     cv.circle(
         656.,
@@ -227,12 +227,12 @@ fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, y: f32) {
         8.,
         if on {
             if over {
-                c::ACTIVE
+                fp::g().active
             } else {
-                c::ACCENT
+                fp::g().accent
             }
         } else {
-            c::LAMP_OFF
+            fp::g().lamp_off
         },
     );
     if side_id < 0 && g.face_to_face {
@@ -251,21 +251,21 @@ fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, y: f32) {
     }
 }
 fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
-    cv.fill(cv.bounds(), c::CHASSIS);
+    cv.fill(cv.bounds(), fp::g().chassis);
     draw_bar(g, cv, f, -1, 108.);
     draw_bar(g, cv, f, 1, 516.);
     for (sq, &piece) in g.pos.board.iter().enumerate() {
         let (x, y) = center(sq);
         let tone = if g.last.is_some_and(|m| m.from == sq) {
-            violet::canvas::mix(c::KEY, c::ACCENT, 0.20)
+            violet::canvas::mix(fp::b().key, fp::g().accent, 0.20)
         } else if g.last.is_some_and(|m| m.to == sq) {
-            violet::canvas::mix(c::KEY, c::ACCENT, 0.46)
+            violet::canvas::mix(fp::b().key, fp::g().accent, 0.46)
         } else if Some(sq) == g.picked {
-            c::LEVEL
+            fp::g().level
         } else if (sq % 8 + sq / 8) % 2 == 1 {
-            c::LEVEL_SOFT
+            fp::g().level_soft
         } else {
-            c::KEY
+            fp::b().key
         };
         cv.fill(fp::bounds(x - 21., y - 21., 42., 42.), tone);
         let floating = (g.carry.is_some() && g.picked == Some(sq))
@@ -278,7 +278,7 @@ fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
                 y,
                 CELL * 0.76,
                 g.face_to_face && side(piece) < 0,
-                c::INK_1,
+                fp::g().ink_1,
             )
         }
         if g.legal
@@ -286,16 +286,16 @@ fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
             .any(|m| Some(m.from) == g.picked && m.to == sq)
         {
             if piece == b'.' {
-                cv.circle(x * 2., y * 2., 8., c::ACCENT)
+                cv.circle(x * 2., y * 2., 8., fp::g().accent)
             } else {
-                cv.round_rect(fp::bounds(x - 12., y - 19., 24., 4.), 4., c::ACCENT)
+                cv.round_rect(fp::bounds(x - 12., y - 19., 24., 4.), 4., fp::g().accent)
             }
         }
         if piece.to_ascii_lowercase() == b'k'
             && side(piece) == g.pos.turn
             && g.pos.check(g.pos.turn)
         {
-            cv.fill(fp::bounds(x - 17., y + 17., 34., 2.), c::ACCENT);
+            cv.fill(fp::bounds(x - 17., y + 17., 34., 2.), fp::g().accent);
         }
     }
     if let (Some(sq), Some((x, y))) = (g.picked, g.carry) {
@@ -307,7 +307,7 @@ fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
             y,
             CELL * 0.76,
             g.face_to_face && side(p) < 0,
-            c::INK_1,
+            fp::g().ink_1,
         )
     }
     if let (Some(m), Some((start, (sx, sy)))) = (g.last, g.glide) {
@@ -322,40 +322,40 @@ fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
             sy + (y - sy) * k,
             CELL * 0.76,
             g.face_to_face && side(p) < 0,
-            c::INK_1,
+            fp::g().ink_1,
         )
     }
-    fp::plate(cv, fp::bounds(12., 672., 336., 48.), c::RECESS);
+    fp::plate(cv, fp::bounds(12., 672., 336., 48.), fp::g().recess);
     cv.round_rect(
         fp::bounds(if g.face_to_face { 180. } else { 16. }, 676., 164., 40.),
         6.,
-        c::KEY,
+        fp::b().key,
     );
     for (x, value) in [(98., "Side by side"), (262., "Face to face")] {
         f.label(
             cv,
-            text::LABEL,
+            fp::t().label,
             value,
-            x - f.width(text::LABEL, value) / 2.,
+            x - f.width(fp::t().label, value) / 2.,
             686.,
-            c::INK_1,
+            fp::g().ink_1,
         );
     }
-    fp::plate(cv, fp::bounds(12., 724., 336., 64.), c::STRONG);
+    fp::plate(cv, fp::bounds(12., 724., 336., 64.), fp::g().strong);
     f.label(
         cv,
-        text::LABEL,
+        fp::t().label,
         "New game",
-        180. - f.width(text::LABEL, "New game") / 2.,
+        180. - f.width(fp::t().label, "New game") / 2.,
         746.,
-        c::ON_STRONG,
+        fp::g().on_strong,
     );
     if g.promotion.is_some() {
-        fp::plate(cv, fp::bounds(8., 631., 344., 157.), c::RECESS);
-        f.label(cv, text::HEADING, "The pawn becomes", 24., 648., c::INK_1);
+        fp::plate(cv, fp::bounds(8., 631., 344., 157.), fp::g().recess);
+        f.label(cv, fp::t().heading, "The pawn becomes", 24., 648., fp::g().ink_1);
         for (i, p) in b"qrbn".iter().enumerate() {
             let x = 12. + 85. * i as f32;
-            fp::plate(cv, fp::bounds(x, 700., 81., 81.), c::KEY);
+            fp::plate(cv, fp::bounds(x, 700., 81., 81.), fp::b().key);
             fig(
                 cv,
                 if g.pos.turn > 0 {
@@ -367,7 +367,7 @@ fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
                 740.5,
                 48.,
                 false,
-                c::INK_1,
+                fp::g().ink_1,
             );
         }
     }

@@ -2,8 +2,8 @@
 use violet::{
     device,
     faceplate::{
-        self as fp, palette as c,
-        tokens::{device::HANDSET, layout, text},
+        self as fp,
+        tokens::{device::HANDSET, layout},
         Typography,
     },
     Canvas, Rect, Screen,
@@ -181,29 +181,29 @@ impl Calc {
     }
     fn draw(&self, canvas: &mut Canvas, fonts: &Typography, down: Option<usize>, area: Rect) {
         canvas.set_clip(area);
-        canvas.fill(area, c::CHASSIS);
+        canvas.fill(area, fp::g().chassis);
         let value = group(&self.current);
         let right = HANDSET.width - layout::INSET;
-        let mut style = text::DISPLAY;
+        let mut style = fp::t().display;
         let scale =
-            ((right - layout::INSET) / fonts.width(text::DISPLAY, &value).max(1.0)).min(1.0);
+            ((right - layout::INSET) / fonts.width(fp::t().display, &value).max(1.0)).min(1.0);
         style.size *= scale;
         style.line *= scale;
         let bottom = TOP - layout::INSET - fp::tokens::space::S4;
-        let value_x = right - fonts.width(text::DISPLAY, &value) * scale;
+        let value_x = right - fonts.width(fp::t().display, &value) * scale;
         let value_y = bottom - style.line;
-        fonts.label(canvas, style, &value, value_x, value_y, c::INK_1);
+        fonts.label(canvas, style, &value, value_x, value_y, fp::g().ink_1);
         let tape = self.op.map_or_else(
             || self.tape.clone(),
             |op| format!("{} {op}", group(&number(self.accumulator))),
         );
         fonts.label(
             canvas,
-            text::DATA,
+            fp::t().data,
             &tape,
-            right - fonts.width(text::DATA, &tape),
-            bottom - text::DISPLAY.line - fp::tokens::space::S8 - text::DATA.line,
-            c::INK_2,
+            right - fonts.width(fp::t().data, &tape),
+            bottom - fp::t().display.line - fp::tokens::space::S8 - fp::t().data.line,
+            fp::g().ink_2,
         );
         for (i, k) in KEYS.iter().enumerate() {
             let r = key_rect(i);
@@ -211,19 +211,21 @@ impl Calc {
                 continue;
             }
             let (mut bg, ink) = match *k {
-                "AC" | "±" | "%" => (c::RECESS, c::INK_1),
-                "=" => (c::ACCENT, c::ON_ACCENT),
+                "AC" | "±" | "%" => (fp::g().recess, fp::g().ink_1),
+                "=" => (fp::g().accent, fp::g().on_accent),
                 "+" | "−" | "×" | "÷" if self.op != Some(*k) || !self.fresh => {
-                    (c::STRONG, c::ON_STRONG)
+                    (fp::g().strong, fp::g().on_strong)
                 }
-                _ => (c::KEY, c::INK_1),
+                _ => (fp::b().key, fp::g().ink_1),
             };
             let pressed = down == Some(i);
             if pressed {
-                bg = match bg {
-                    c::STRONG => c::STRONG_PRESSED,
-                    c::ACCENT => c::ACCENT_PRESSED,
-                    _ => c::KEY_PRESSED,
+                bg = if bg == fp::g().strong {
+                    fp::g().strong_pressed
+                } else if bg == fp::g().accent {
+                    fp::g().accent_pressed
+                } else {
+                    fp::b().key_pressed
                 }
             }
             fp::plate(
@@ -242,10 +244,10 @@ impl Calc {
             };
             fonts.label(
                 canvas,
-                text::TITLE,
+                fp::t().title,
                 label,
-                (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE) - fonts.width(text::TITLE, label) / 2.0,
-                (r.y0 + r.y1) as f32 / (2.0 * fp::SCALE) - text::TITLE.line / 2.0,
+                (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE) - fonts.width(fp::t().title, label) / 2.0,
+                (r.y0 + r.y1) as f32 / (2.0 * fp::SCALE) - fp::t().title.line / 2.0,
                 ink,
             );
         }

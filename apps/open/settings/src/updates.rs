@@ -20,14 +20,38 @@ use violet::device::{TOUCH_DOWN, TOUCH_UP};
 use violet::{Canvas, Color, Fonts, Rect, HOME_BOX, W};
 
 // Swiss Editorial Light tokens
-const PAPER: Color = violet::faceplate::palette::CHASSIS;
-const PAPER_RAISED: Color = violet::faceplate::palette::KEY;
-const PAPER_PRESSED: Color = violet::faceplate::palette::KEY_PRESSED;
-const CREAM: Color = violet::faceplate::palette::INK_1;
-const MUTED: Color = violet::faceplate::palette::INK_2;
-const VIOLET: Color = violet::faceplate::palette::ACCENT;
-const GOOD: Color = violet::faceplate::palette::ACTIVE;
-const ALERT: Color = violet::faceplate::palette::FAULT;
+#[allow(non_snake_case)]
+fn PAPER() -> Color {
+    violet::faceplate::g().chassis
+}
+#[allow(non_snake_case)]
+fn PAPER_RAISED() -> Color {
+    violet::faceplate::b().key
+}
+#[allow(non_snake_case)]
+fn PAPER_PRESSED() -> Color {
+    violet::faceplate::b().key_pressed
+}
+#[allow(non_snake_case)]
+fn CREAM() -> Color {
+    violet::faceplate::g().ink_1
+}
+#[allow(non_snake_case)]
+fn MUTED() -> Color {
+    violet::faceplate::g().ink_2
+}
+#[allow(non_snake_case)]
+fn VIOLET() -> Color {
+    violet::faceplate::g().accent
+}
+#[allow(non_snake_case)]
+fn GOOD() -> Color {
+    violet::faceplate::g().active
+}
+#[allow(non_snake_case)]
+fn ALERT() -> Color {
+    violet::faceplate::g().fault
+}
 
 fn slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
     c.round_rect(r, radius, bg);
@@ -233,24 +257,24 @@ impl App {
 }
 
 pub fn draw(c: &mut Canvas, f: &Fonts, phase: &Phase, system: Option<u32>, slot: &str, pressed: bool) {
-    c.fill(c.bounds(), PAPER);
-    f.bold(24.0).draw(c, "< Settings", 34, 130, CREAM);
+    c.fill(c.bounds(), PAPER());
+    f.bold(24.0).draw(c, "< Settings", 34, 130, CREAM());
 
-    f.bold(48.0).draw(c, "Updates", 34, 204, CREAM);
+    f.bold(48.0).draw(c, "Updates", 34, 204, CREAM());
     let card = Rect::new(40, 230, W as i32 - 40, 420);
-    slab(c, card, 30.0, PAPER_RAISED);
-    f.medium(23.0).draw(c, "THIS SYSTEM", 80, 284, MUTED);
+    slab(c, card, 30.0, PAPER_RAISED());
+    f.medium(23.0).draw(c, "THIS SYSTEM", 80, 284, MUTED());
     let version = system.map_or("VioletOS".to_string(), |v| format!("VioletOS, version {v}"));
-    f.medium(34.0).draw(c, &version, 80, 336, CREAM);
-    f.regular(26.0).draw(c, slot, 80, 382, MUTED);
+    f.medium(34.0).draw(c, &version, 80, 336, CREAM());
+    f.regular(26.0).draw(c, slot, 80, 382, MUTED());
     let (line, tint) = match phase {
-        Phase::Idle if URL.is_none() => ("This build has no update server".to_string(), MUTED),
-        Phase::Idle => ("Updates come signed by VioletOS's own key".to_string(), MUTED),
-        Phase::Checking => ("Checking the update…".to_string(), CREAM),
-        Phase::Downloading { done, total } => (format!("Downloading… {}%", done * 100 / (*total).max(1)), CREAM),
-        Phase::Verifying { done, total } => (format!("Verifying… {}%", u64::from(*done) * 100 / u64::from(*total).max(1)), CREAM),
-        Phase::Ready(v) => (format!("Version {v} is ready. Restart the phone to start it."), GOOD),
-        Phase::Failed(e) => (e.clone(), ALERT),
+        Phase::Idle if URL.is_none() => ("This build has no update server".to_string(), MUTED()),
+        Phase::Idle => ("Updates come signed by VioletOS's own key".to_string(), MUTED()),
+        Phase::Checking => ("Checking the update…".to_string(), CREAM()),
+        Phase::Downloading { done, total } => (format!("Downloading… {}%", done * 100 / (*total).max(1)), CREAM()),
+        Phase::Verifying { done, total } => (format!("Verifying… {}%", u64::from(*done) * 100 / u64::from(*total).max(1)), CREAM()),
+        Phase::Ready(v) => (format!("Version {v} is ready. Restart the phone to start it."), GOOD()),
+        Phase::Failed(e) => (e.clone(), ALERT()),
     };
     let face = f.regular(28.0);
     face.draw(c, &face.fit(&line, W as i32 - 88), 44, 500, tint);
@@ -261,8 +285,8 @@ pub fn draw(c: &mut Canvas, f: &Fonts, phase: &Phase, system: Option<u32>, slot:
     };
     if let Some(p) = fraction {
         let bar = Rect::new(44, 560, W as i32 - 44, 584);
-        c.round_rect(bar, 12.0, PAPER_RAISED);
-        c.round_rect(Rect::new(bar.x0, bar.y0, bar.x0 + ((bar.width() as f32) * p.clamp(0.0, 1.0)) as i32, bar.y1), 12.0, VIOLET);
+        c.round_rect(bar, 12.0, PAPER_RAISED());
+        c.round_rect(Rect::new(bar.x0, bar.y0, bar.x0 + ((bar.width() as f32) * p.clamp(0.0, 1.0)) as i32, bar.y1), 12.0, VIOLET());
     }
     let note = "The new system starts as a trial. It is kept once it has run without trouble; if it doesn't start properly, the phone goes back to this one by itself.";
     let small = f.regular(25.0);
@@ -271,18 +295,18 @@ pub fn draw(c: &mut Canvas, f: &Fonts, phase: &Phase, system: Option<u32>, slot:
     for word in note.split_whitespace() {
         let next = if text.is_empty() { word.to_string() } else { format!("{text} {word}") };
         if small.width(&next) > W as i32 - 88 && !text.is_empty() {
-            small.draw(c, &text, 44, y, MUTED);
+            small.draw(c, &text, 44, y, MUTED());
             y += 36;
             text = word.to_string();
         } else {
             text = next;
         }
     }
-    small.draw(c, &text, 44, y, MUTED);
+    small.draw(c, &text, 44, y, MUTED());
     if URL.is_some() && !matches!(phase, Phase::Ready(_)) {
         let busy = matches!(phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. });
-        let bg = if pressed { PAPER_PRESSED } else if busy { PAPER_RAISED } else { VIOLET };
-        violet::button(c, &f.medium(34.0), INSTALL, "Download and install", bg, if busy { MUTED } else { PAPER });
+        let bg = if pressed { PAPER_PRESSED() } else if busy { PAPER_RAISED() } else { VIOLET() };
+        violet::button(c, &f.medium(34.0), INSTALL, "Download and install", bg, if busy { MUTED() } else { PAPER() });
     }
 }
 

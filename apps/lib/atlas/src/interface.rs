@@ -5,8 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use violet::faceplate::{
-    self as fp, palette as c,
-    tokens::{text, TextStyle},
+    self as fp,
     Typography,
 };
 use violet::{
@@ -75,14 +74,14 @@ fn circle(cv: &mut Canvas, x: f32, y: f32, r: f32, color: Color) {
 fn centered(
     cv: &mut Canvas,
     fonts: &Typography,
-    style: TextStyle,
+    style: fp::Style,
     s: &str,
     mid: f32,
     y: f32,
     color: Color,
 ) {
-    // TextStyle is generated verbatim from the handoff and is moved into label.
-    let measure = TextStyle {
+    // fp::Style is generated verbatim from the handoff and is moved into label.
+    let measure = fp::Style {
         mono: style.mono,
         size: style.size,
         line: style.line,
@@ -250,7 +249,7 @@ impl View {
     }
     fn draw(&self, cv: &mut Canvas, f: &Typography, old: &Fonts) {
         let all = cv.bounds();
-        cv.fill(all, c::CHASSIS);
+        cv.fill(all, fp::g().chassis);
         if self.compass {
             self.draw_compass(cv, f);
         } else {
@@ -262,7 +261,7 @@ impl View {
     }
     fn draw_map(&self, cv: &mut Canvas, f: &Typography, old: &Fonts) {
         let tray = self.tray();
-        let land = violet::mix(c::CHASSIS, c::KEY, 0.45);
+        let land = violet::mix(fp::g().chassis, fp::b().key, 0.45);
         let clip = fp::bounds(0., 36., 360., tray - 36.);
         cv.set_clip(clip);
         cv.fill(clip, land);
@@ -295,7 +294,7 @@ impl View {
                             _ => continue,
                         },
                     };
-                    polygon(cv, &pts, clip, violet::mix(land, c::LEVEL, t));
+                    polygon(cv, &pts, clip, violet::mix(land, fp::g().level, t));
                 }
                 "road" | "roads" => {
                     let rank = match s.class.as_str() {
@@ -312,11 +311,11 @@ impl View {
                 _ => {
                     let weight = if s.class == "river" { 3. } else { 1.2 }
                         * (self.zoom as f32 / 0.3).clamp(0.7, 2.4);
-                    stroke(cv, &pts, weight, c::LEVEL, None);
+                    stroke(cv, &pts, weight, fp::g().level, None);
                 }
             }
         }
-        let casing = violet::mix(land, c::LEVEL, 0.8);
+        let casing = violet::mix(land, fp::g().level, 0.8);
         let grow = (self.zoom as f32 / 0.3).clamp(0.6, 3.6);
         let minimum = if self.zoom < 0.1 {
             3
@@ -338,14 +337,14 @@ impl View {
                 if edge && width < 1.7 {
                     continue;
                 }
-                let tone = if edge || width < 1.7 { casing } else { c::KEY };
+                let tone = if edge || width < 1.7 { casing } else { fp::b().key };
                 for pts in &roads[rank] {
                     stroke(cv, pts, if edge { width + 1.6 } else { width }, tone, None)
                 }
             }
         }
         for pts in &rails {
-            stroke(cv, pts, 1.2, c::INK_3, Some((6., 4.)))
+            stroke(cv, pts, 1.2, fp::g().ink_3, Some((6., 4.)))
         }
         let mut marks: Vec<(f32, f32)> = Vec::new();
         for place in self.scene.places.iter().filter(|p| p.settlement()) {
@@ -353,7 +352,7 @@ impl View {
             if !(0. ..360.).contains(&x) || y < 36. || y > tray {
                 continue;
             }
-            centered(cv, f, text::CAPTION, &place.label(), x, y - 8., c::INK_2);
+            centered(cv, f, fp::t().caption, &place.label(), x, y - 8., fp::g().ink_2);
             marks.push((x, y));
         }
         for p in self.list().filter(|p| {
@@ -374,8 +373,8 @@ impl View {
             {
                 continue;
             }
-            circle(cv, x, y, 11., c::STRONG);
-            fp::map_symbol(cv, p.figure(), x, y, 14., c::ON_STRONG);
+            circle(cv, x, y, 11., fp::g().strong);
+            fp::figure(cv, p.figure(), x, y, 1.7, fp::g().on_strong);
             marks.push((x, y));
             if marks.len() >= 60 {
                 break;
@@ -383,9 +382,9 @@ impl View {
         }
         if let Some(p) = self.gps {
             let (x, y) = self.projection(p);
-            cv.round_rect_alpha(fp::bounds(x - 22., y - 22., 44., 44.), 44., c::ACCENT, 0.22);
-            circle(cv, x, y, 9., c::KEY);
-            circle(cv, x, y, 6.5, c::ACCENT)
+            cv.round_rect_alpha(fp::bounds(x - 22., y - 22., 44., 44.), 44., fp::g().accent, 0.22);
+            circle(cv, x, y, 9., fp::b().key);
+            circle(cv, x, y, 6.5, fp::g().accent)
         }
         if let Some(p) = &self.selected {
             let (x, y) = self.projection(p.point);
@@ -397,21 +396,21 @@ impl View {
                     point(x, y),
                     point(x + 5., cy + 11.),
                 ],
-                c::ACCENT,
+                fp::g().accent,
             );
-            circle(cv, x, cy, 16., c::ACCENT);
-            fp::map_symbol(cv, p.figure(), x, cy, 20., c::ON_ACCENT);
+            circle(cv, x, cy, 16., fp::g().accent);
+            fp::figure(cv, p.figure(), x, cy, 1.7, fp::g().on_accent);
         }
         cv.reset_clip();
-        panel(cv, 300., 44., 48., 48., c::KEY);
-        fp::icon(cv, "locate", 314., 58., 20., c::INK_1);
+        panel(cv, 300., 44., 48., 48., fp::b().key);
+        fp::icon(cv, "locate", 314., 58., 20., fp::g().ink_1);
         if !self.status().is_empty() {
             let test =
                 matches!(self.location, Location::TestFix(_)) && !self.scene.shapes.is_empty();
             if test {
-                f.label(cv, text::FINE, self.status(), 12., 44., c::INK_2);
+                f.label(cv, fp::t().fine, self.status(), 12., 44., fp::g().ink_2);
             } else {
-                f.label(cv, text::BODY, self.status(), 16., 202., c::INK_2);
+                f.label(cv, fp::t().body, self.status(), 16., 202., fp::g().ink_2);
             }
         }
         if !self.scene.shapes.is_empty() {
@@ -421,21 +420,21 @@ impl View {
                 .unwrap_or(5000.);
             cv.fill(
                 fp::bounds(12., tray - 12., (scale * self.zoom) as f32, 2.),
-                c::INK_1,
+                fp::g().ink_1,
             );
-            f.label(cv, text::FINE, &far(scale), 12., tray - 29., c::INK_1);
+            f.label(cv, fp::t().fine, &far(scale), 12., tray - 29., fp::g().ink_1);
             let attribution = "© OpenStreetMap";
             f.label(
                 cv,
-                text::FINE,
+                fp::t().fine,
                 attribution,
-                348. - f.width(text::FINE, attribution),
+                348. - f.width(fp::t().fine, attribution),
                 tray - 22.,
-                c::INK_3,
+                fp::g().ink_3,
             );
         }
-        panel(cv, 0., tray, 360., 820. - tray, c::KEY);
-        let handle = c::LINE_STRONG;
+        panel(cv, 0., tray, 360., 820. - tray, fp::b().key);
+        let handle = fp::g().line_strong;
         cv.round_rect_alpha(
             fp::bounds(164., tray + 9., 32., 2.),
             fp::SCALE,
@@ -443,11 +442,11 @@ impl View {
             (handle >> 24) as f32 / 255.,
         );
         if let Some(p) = &self.selected {
-            f.label(cv, text::READOUT_SM, &p.label(), 16., tray + 28., c::INK_1);
+            f.label(cv, fp::t().readout_sm, &p.label(), 16., tray + 28., fp::g().ink_1);
             if let Some(origin) = self.gps {
                 f.label(
                     cv,
-                    text::CAPTION,
+                    fp::t().caption,
                     &format!(
                         "{} · {} · {:.0}° from you",
                         p.kind,
@@ -456,30 +455,30 @@ impl View {
                     ),
                     16.,
                     tray + 68.,
-                    c::INK_2,
+                    fp::g().ink_2,
                 );
             }
-            panel(cv, 296., tray + 28., 48., 48., c::KEY);
-            fp::icon(cv, "close", 310., tray + 42., 20., c::INK_1);
+            panel(cv, 296., tray + 28., 48., 48., fp::b().key);
+            fp::icon(cv, "close", 310., tray + 42., 20., fp::g().ink_1);
             if let Some(note) = p.note() {
-                panel(cv, 12., tray + 96., 336., 40., c::KEY_WELL);
-                f.label(cv, text::CAPTION, note, 28., tray + 108., c::INK_2);
+                panel(cv, 12., tray + 96., 336., 40., fp::b().key_well);
+                f.label(cv, fp::t().caption, note, 28., tray + 108., fp::g().ink_2);
             }
-            panel(cv, 12., tray + 144., 336., 81., c::STRONG);
+            panel(cv, 12., tray + 144., 336., 81., fp::g().strong);
             centered(
                 cv,
                 f,
-                text::TITLE,
+                fp::t().title,
                 "Guide me there",
                 180.,
                 tray + 172.,
-                c::ON_STRONG,
+                fp::g().on_strong,
             );
         } else {
-            panel(cv, 12., tray + 28., 336., 48., c::KEY_WELL);
+            panel(cv, 12., tray + 28., 336., 48., fp::b().key_well);
             f.label(
                 cv,
-                text::LABEL,
+                fp::t().label,
                 if self.search.is_empty() {
                     "Search the map"
                 } else {
@@ -488,47 +487,47 @@ impl View {
                 28.,
                 tray + 42.,
                 if self.search.is_empty() {
-                    c::INK_3
+                    fp::g().ink_3
                 } else {
-                    c::INK_1
+                    fp::g().ink_1
                 },
             );
-            panel(cv, 12., tray + 84., 336., 48., c::RECESS);
+            panel(cv, 12., tray + 84., 336., 48., fp::g().recess);
             for (i, title) in ["All", "Help", "Water", "Supplies", "Food"]
                 .iter()
                 .enumerate()
             {
                 let x = 16. + 65.6 * i as f32;
                 if i == self.filter {
-                    cv.round_rect(fp::bounds(x, tray + 88., 65.6, 40.), 4. * fp::SCALE, c::KEY);
+                    cv.round_rect(fp::bounds(x, tray + 88., 65.6, 40.), 4. * fp::SCALE, fp::b().key);
                 }
                 centered(
                     cv,
                     f,
-                    text::LABEL,
+                    fp::t().label,
                     title,
                     x + 32.8,
                     tray + 98.,
-                    if i == self.filter { c::INK_1 } else { c::INK_2 },
+                    if i == self.filter { fp::g().ink_1 } else { fp::g().ink_2 },
                 );
             }
             for (i, p) in self.list().skip(self.scroll).take(7).enumerate() {
                 let y = tray + 140. + i as f32 * 60.;
-                panel(cv, 12., y, 336., 56., c::KEY_WELL);
-                fp::icon(cv, LAYERS[p.layer()].1, 30., y + 18., 20., c::INK_1);
+                panel(cv, 12., y, 336., 56., fp::b().key_well);
+                fp::icon(cv, LAYERS[p.layer()].1, 30., y + 18., 20., fp::g().ink_1);
                 cv.set_clip(fp::bounds(63., y, 213., 56.));
-                f.label(cv, text::BODY, &p.label(), 64., y + 8., c::INK_1);
-                f.label(cv, text::CAPTION, &p.kind, 64., y + 30., c::INK_2);
+                f.label(cv, fp::t().body, &p.label(), 64., y + 8., fp::g().ink_1);
+                f.label(cv, fp::t().caption, &p.kind, 64., y + 30., fp::g().ink_2);
                 cv.reset_clip();
                 if let Some(origin) = self.gps {
                     let value = far(distance(origin, p.point));
                     f.label(
                         cv,
-                        text::CAPTION,
+                        fp::t().caption,
                         &value,
-                        332. - f.width(text::CAPTION, &value),
+                        332. - f.width(fp::t().caption, &value),
                         y + 20.,
-                        c::INK_2,
+                        fp::g().ink_2,
                     );
                 }
             }
@@ -539,12 +538,12 @@ impl View {
     }
     fn draw_compass(&self, cv: &mut Canvas, f: &Typography) {
         if let (Some(target), Some(origin)) = (&self.follow_target, self.gps) {
-            panel(cv, 12., 44., 48., 48., c::KEY);
-            fp::icon(cv, "arrow-left", 26., 58., 20., c::INK_1);
-            f.label(cv, text::BODY, &target.label(), 72., 48., c::INK_1);
+            panel(cv, 12., 44., 48., 48., fp::b().key);
+            fp::icon(cv, "arrow-left", 26., 58., 20., fp::g().ink_1);
+            f.label(cv, fp::t().body, &target.label(), 72., 48., fp::g().ink_1);
             f.label(
                 cv,
-                text::CAPTION,
+                fp::t().caption,
                 &format!(
                     "{} · {:.0}°",
                     far(distance(origin, target.point)),
@@ -552,7 +551,7 @@ impl View {
                 ),
                 72.,
                 72.,
-                c::INK_2,
+                fp::g().ink_2,
             );
         }
         let center = (180., 312.5);
@@ -577,25 +576,25 @@ impl View {
                 b.1,
                 if major { 2. } else { 1. },
                 if major {
-                    c::INK_1
+                    fp::g().ink_1
                 } else {
-                    violet::mix(c::CHASSIS, c::INK_1, (c::LINE_STRONG >> 24) as f32 / 255.)
+                    violet::mix(fp::g().chassis, fp::g().ink_1, (fp::g().line_strong >> 24) as f32 / 255.)
                 },
             );
             if major {
                 let (x, y) = xy(d as f64, 146.);
-                centered(cv, f, text::CAPTION, &d.to_string(), x, y - 8., c::INK_2);
+                centered(cv, f, fp::t().caption, &d.to_string(), x, y - 8., fp::g().ink_2);
             }
             if d % 90 == 0 {
                 let (x, y) = xy(d as f64, 70.);
                 centered(
                     cv,
                     f,
-                    text::HEADING,
+                    fp::t().heading,
                     ["N", "E", "S", "W"][d / 90],
                     x,
                     y - 12.,
-                    c::INK_1,
+                    fp::g().ink_1,
                 );
             }
         }
@@ -609,10 +608,10 @@ impl View {
                 [2. * (bx - dx), 2. * (by - dy)],
                 [2. * (bx + dx), 2. * (by + dy)],
             ],
-            c::INK_1,
+            fp::g().ink_1,
         );
-        let hair = violet::mix(c::CHASSIS, c::INK_1, (c::LINE_STRONG >> 24) as f32 / 255.);
-        circle(cv, center.0, center.1, 32., c::RECESS);
+        let hair = violet::mix(fp::g().chassis, fp::g().ink_1, (fp::g().line_strong >> 24) as f32 / 255.);
+        circle(cv, center.0, center.1, 32., fp::g().recess);
         segment(cv, 124., center.1, 236., center.1, 1., hair);
         segment(cv, 180., center.1 - 56., 180., center.1 + 56., 1., hair);
         segment(
@@ -622,26 +621,26 @@ impl View {
             180.,
             center.1 - 92.,
             3.,
-            c::ACCENT,
+            fp::g().accent,
         );
         let heading = self.bearing.round() as usize % 360;
         let dir = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][((heading + 22) / 45) % 8];
         let val = format!("{heading}°");
         let mid =
-            (360. - f.width(text::READOUT_LG, &val) - 12. - f.width(text::READOUT_LG, dir)) / 2.;
-        f.label(cv, text::READOUT_LG, &val, mid, 584., c::INK_1);
+            (360. - f.width(fp::t().readout_lg, &val) - 12. - f.width(fp::t().readout_lg, dir)) / 2.;
+        f.label(cv, fp::t().readout_lg, &val, mid, 584., fp::g().ink_1);
         f.label(
             cv,
-            text::READOUT_LG,
+            fp::t().readout_lg,
             dir,
-            mid + f.width(text::READOUT_LG, &val) + 12.,
+            mid + f.width(fp::t().readout_lg, &val) + 12.,
             584.,
-            c::INK_3,
+            fp::g().ink_3,
         );
         centered(
             cv,
             f,
-            text::CAPTION,
+            fp::t().caption,
             if self.status().is_empty() {
                 "Drag the dial to turn"
             } else {
@@ -649,7 +648,7 @@ impl View {
             },
             180.,
             664.,
-            c::INK_2,
+            fp::g().ink_2,
         );
         for (i, p) in [
             self.scene.places.iter().find(|p| p.layer() == 1),
@@ -662,7 +661,7 @@ impl View {
         .enumerate()
         {
             let x = 12. + 170. * i as f32;
-            panel(cv, x, 707., 166., 81., c::KEY);
+            panel(cv, x, 707., 166., 81., fp::b().key);
             let label = p.map(Place::label).unwrap_or_else(|| {
                 if i == 0 {
                     "Water".into()
@@ -671,19 +670,19 @@ impl View {
                 }
             });
             cv.set_clip(fp::bounds(x + 10., 712., 146., 70.));
-            f.label(cv, text::BODY, &label, x + 12., 715., c::INK_1);
+            f.label(cv, fp::t().body, &label, x + 12., 715., fp::g().ink_1);
             if let (Some(p), Some(origin)) = (p, self.gps) {
                 f.label(
                     cv,
-                    text::HEADING,
+                    fp::t().heading,
                     &far(distance(origin, p.point)),
                     x + 12.,
                     751.,
-                    c::INK_2,
+                    fp::g().ink_2,
                 );
                 cv.reset_clip();
                 let (m, n) = xy(bearing(origin, p.point), 94.);
-                fp::icon(cv, LAYERS[p.layer()].1, m - 8., n - 8., 16., c::INK_1);
+                fp::icon(cv, LAYERS[p.layer()].1, m - 8., n - 8., 16., fp::g().ink_1);
             }
             cv.reset_clip();
         }
