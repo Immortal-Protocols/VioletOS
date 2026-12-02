@@ -76,7 +76,7 @@ def _write_app_files(workspace: Path, name: str, title: str, lang: str, caps: li
         (app_dir / "app.txt").write_text(title + "\n")
         (app_dir / "src" / "main.rs").write_text(code)
         needs_net = "net" in caps
-        dep = 'violet = { workspace = true }' if needs_net else 'violet = { workspace = true, default-features = false }'
+        dep = 'violet = { workspace = true, features = ["net"] }' if needs_net else 'violet = { workspace = true }'
         cargo_toml = (
             f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n\n'
             f'[dependencies]\n{dep}\n'

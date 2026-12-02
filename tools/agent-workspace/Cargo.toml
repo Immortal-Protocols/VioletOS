@@ -5,7 +5,7 @@ resolver = "2"
 members = ["apps/*"]
 
 [workspace.dependencies]
-violet = { path = "@VIOLET@" }
+violet = { path = "@VIOLET@", default-features = false }
 
 [profile.release]
 panic = "abort"
