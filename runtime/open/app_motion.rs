@@ -13,11 +13,19 @@ use tokens::{gesture, layout, spring};
 pub const FACE_ONLY: f32 = 0.2;
 pub const W: i32 = 720;
 pub const H: i32 = 1600;
-pub const EDGE: i32 = (gesture::EDGE_WIDTH * tokens::device::HANDSET.scale) as i32;
+/// Where a swipe Home may begin: the bottom 34 logical px. The design's strip is 20
+/// (gesture::EDGE_WIDTH); the owner found it hard to aim at ("a swipe that starts a bit
+/// higher should still work"), and 34 is the bottom safe area iOS gives its home indicator
+/// on phones without a home button. A tap there that does not become the gesture is the
+/// application's all the same (device.rs `home_contact` hands it back).
+pub const EDGE: i32 = (34.0 * tokens::device::HANDSET.scale) as i32;
 const TRAVEL: f32 = H as f32 * 0.7;
 // The Home edge sets a 4 logical-pixel slop in os/shell.js.
 const SLOP: i32 = (4.0 * tokens::device::HANDSET.scale) as i32;
 const PRECISION: f32 = 0.0015;
+/// A flick upward faster than this (heights of TRAVEL a second, about 450 device px a
+/// second) closes the application whatever its length.
+const FLICK: f32 = 0.4;
 const ONE_TILE_ROW: i32 = (((tokens::device::HANDSET.width - 2.0 * layout::MARGIN + layout::SEAM)
     / layout::COLS_COMPACT
     - layout::SEAM)
@@ -282,9 +290,14 @@ impl Motion {
         contact.add(contact.last.1, now);
         self.initial = self.p;
         self.initial_velocity = contact.velocity();
-        let d = gesture::DECELERATION_FAST;
+        // Where the throw would end with the normal deceleration of a scroll (0.998 a ms, as
+        // iOS projects a gesture: WWDC 2018 "Designing Fluid Interfaces"), and a flick upward
+        // closes whatever its length: a swipe the finger meant was too often read as a small
+        // drag that went back (the fast deceleration, 0.99, made a 600 px/s flick a few px).
+        let d = gesture::DECELERATION;
         let projected = self.p + self.initial_velocity * d / (1000.0 * (1.0 - d));
-        self.goal = if projected < 0.6 { 0.0 } else { 1.0 };
+        let flick = self.initial_velocity < -FLICK && self.p < 0.985;
+        self.goal = if projected < 0.6 || flick { 0.0 } else { 1.0 };
         self.thrown = self.goal == 1.0 || self.initial_velocity.abs() > 0.5;
         self.elapsed = 0.0;
         self.stepped = now;
@@ -323,7 +336,10 @@ impl Motion {
             let e = math::expf(-w * t);
             (e * (d + c * t), e * (c - w * (d + c * t)))
         };
-        let done = position.abs() < PRECISION && velocity.abs() < PRECISION * 20.0;
+        // (closing, the movement has landed once the app is a hundredth of its height from its
+        // tile and slow: the rest of the spring's tail is not seen, and Home is shown sooner)
+        let landed = self.goal == 0.0 && position.abs() < 0.01 && velocity.abs() < 0.3;
+        let done = landed || (position.abs() < PRECISION && velocity.abs() < PRECISION * 20.0);
         let p = if done {
             self.goal
         } else {
@@ -446,5 +462,28 @@ mod tests {
         m.grab(300, 1580, 0);
         m.moved(300, 1560, 16_000_000);
         assert!(m.dragging() && m.let_go().is_none() && !m.shows_app());
+    }
+    #[test]
+    fn a_short_flick_up_closes_and_a_slow_short_drag_does_not() {
+        // 60 px up in 80 ms (750 px a second): closes
+        let mut m = opened();
+        m.grab(360, 1590, 0);
+        for k in 1..=8u64 {
+            m.moved(360, 1590 - (k as i32) * 8, k * 10_000_000);
+        }
+        m.release(80_000_000);
+        assert_eq!(m.goal, 0.0, "a flick closes");
+        // 40 px up over a second: goes back
+        let mut m = opened();
+        m.grab(360, 1590, 0);
+        for k in 1..=20u64 {
+            m.moved(360, 1590 - (k as i32) * 2, k * 50_000_000);
+        }
+        m.release(1_000_000_000);
+        assert_eq!(m.goal, 1.0, "a slow short drag goes back");
+    }
+    #[test]
+    fn a_swipe_can_begin_34_points_above_the_bottom() {
+        assert_eq!(EDGE, 68);
     }
 }

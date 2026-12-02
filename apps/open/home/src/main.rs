@@ -356,7 +356,7 @@ fn main() {
             // Searching, a swipe up from the bottom edge closes the search and goes back to the
             // tiles, as a tap beside the field does. A tap there, or a slide sideways or down,
             // is the keyboard's (space, 123, search are in that strip), from where it began.
-            Ok(e) if e.kind == TOUCH_DOWN && home.searching && e.y >= violet::H as i32 - violet::faceplate::px(violet::faceplate::tokens::gesture::EDGE_WIDTH) => {
+            Ok(e) if e.kind == TOUCH_DOWN && home.searching && e.y >= violet::H as i32 - violet::faceplate::px(34.0) => {
                 edge = Some((e.x, e.y, false));
             }
             Ok(e) if edge.is_some() && e.kind != TOUCH_DOWN => {
