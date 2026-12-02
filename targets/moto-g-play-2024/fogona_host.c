@@ -1,5 +1,11 @@
 /* Host USB diagnostics tool for VioletOS on Moto G Play 2024 (fogona, 1209:0001).
  * Build: cc -O2 fogona_host.c $(pkg-config --cflags --libs libusb-1.0) -o fogona-host
+ *
+ * Multi-handset targeting:
+ *   Pass `--location 0x04100000` (or env FOGONA_LOCATION=0x04100000) to select a
+ *   specific attached handset by macOS IOKit locationID (`bus<<24 | p0<<20 | p1<<16 ...`).
+ *   Use `fogona-host list` to print all attached VioletOS Fogona units and their locationIDs.
+ *   If >1 VioletOS Fogona units are connected without `--location`, refuses to proceed.
  */
 #include <libusb.h>
 #include <stdint.h>
@@ -8,6 +14,39 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+static uint32_t device_location_id(libusb_device *dev, char *path_out, size_t path_cap) {
+    uint8_t bus = libusb_get_bus_number(dev);
+    uint8_t ports[7] = {0};
+    int n = libusb_get_port_numbers(dev, ports, (int)sizeof(ports));
+    uint32_t loc = ((uint32_t)bus) << 24;
+    int pos = snprintf(path_out, path_cap, "%u", (unsigned)bus);
+    for (int i = 0; i < n && i < 6; i++) {
+        loc |= ((uint32_t)(ports[i] & 0x0fu)) << (20 - i * 4);
+        if (pos > 0 && (size_t)pos < path_cap) {
+            pos += snprintf(path_out + pos, path_cap - (size_t)pos, "%c%u", i == 0 ? '-' : '.', (unsigned)ports[i]);
+        }
+    }
+    return loc;
+}
+
+static int is_violet_fogona(libusb_device *dev, libusb_device_handle **out_handle) {
+    struct libusb_device_descriptor d;
+    if (libusb_get_device_descriptor(dev, &d) != 0) return 0;
+    if (d.idVendor != 0x1209 || d.idProduct != 0x0001) return 0;
+    libusb_device_handle *h = NULL;
+    if (libusb_open(dev, &h) != 0) return 0;
+    unsigned char prod[128] = {0};
+    int nprod = libusb_get_string_descriptor_ascii(h, d.iProduct, prod, sizeof(prod));
+    const char product[] = "VioletOS Fogona";
+    if (nprod == (int)sizeof(product) - 1 && memcmp(prod, product, (size_t)nprod) == 0) {
+        if (out_handle) *out_handle = h;
+        else libusb_close(h);
+        return 1;
+    }
+    libusb_close(h);
+    return 0;
+}
 
 static int dump_req(libusb_device_handle *h, uint8_t req) {
     unsigned char buf[3584];
@@ -23,36 +62,105 @@ static int dump_req(libusb_device_handle *h, uint8_t req) {
 }
 
 int main(int argc, char **argv) {
-    const char *cmd = argc > 1 ? argv[1] : "status";
+    int has_loc = 0;
+    uint32_t want_loc = 0;
+    const char *env_loc = getenv("FOGONA_LOCATION");
+    if (env_loc && env_loc[0]) {
+        want_loc = (uint32_t)strtoul(env_loc, NULL, 0);
+        has_loc = 1;
+    }
+
+    int argi = 1;
+    while (argi < argc) {
+        if (strcmp(argv[argi], "--location") == 0 && argi + 1 < argc) {
+            want_loc = (uint32_t)strtoul(argv[argi + 1], NULL, 0);
+            has_loc = 1;
+            argi += 2;
+        } else if (strncmp(argv[argi], "--location=", 11) == 0) {
+            want_loc = (uint32_t)strtoul(argv[argi] + 11, NULL, 0);
+            has_loc = 1;
+            argi += 1;
+        } else {
+            break;
+        }
+    }
+
+    const char *cmd = argi < argc ? argv[argi] : "status";
     libusb_context *ctx = NULL;
     if (libusb_init(&ctx) < 0) return 1;
 
-    libusb_device_handle *h = NULL;
-    for (int attempt = 0; attempt < 300 && !h; attempt++) {
+    if (strcmp(cmd, "list") == 0) {
         libusb_device **list = NULL;
         ssize_t n = libusb_get_device_list(ctx, &list);
+        int found = 0;
         for (ssize_t i = 0; i < n; i++) {
-            struct libusb_device_descriptor d;
-            if (libusb_get_device_descriptor(list[i], &d) == 0 &&
-                d.idVendor == 0x1209 && d.idProduct == 0x0001) {
-                if (libusb_open(list[i], &h) == 0) {
-                    unsigned char prod[128] = {0};
-                    int nprod = libusb_get_string_descriptor_ascii(h, d.iProduct, prod, sizeof(prod));
-                    const char product[] = "VioletOS Fogona";
-                    if (nprod == (int)sizeof(product) - 1 && memcmp(prod, product, nprod) == 0) {
-                        fprintf(stderr, "Connected: '%s' (%04x:%04x)\n", prod, d.idVendor, d.idProduct);
-                        break;
+            if (is_violet_fogona(list[i], NULL)) {
+                char path[64] = {0};
+                uint32_t loc = device_location_id(list[i], path, sizeof(path));
+                printf("VioletOS Fogona location=0x%08x (%u) port=%s\n", loc, loc, path);
+                found++;
+            }
+        }
+        libusb_free_device_list(list, 1);
+        libusb_exit(ctx);
+        return found > 0 ? 0 : 2;
+    }
+
+    libusb_device_handle *h = NULL;
+    int ambiguous = 0;
+    for (int attempt = 0; attempt < 300 && !h && !ambiguous; attempt++) {
+        libusb_device **list = NULL;
+        ssize_t n = libusb_get_device_list(ctx, &list);
+        int matches = 0;
+        libusb_device_handle *cand = NULL;
+        uint32_t cand_loc = 0;
+        char cand_path[64] = {0};
+
+        for (ssize_t i = 0; i < n; i++) {
+            char path[64] = {0};
+            uint32_t loc = device_location_id(list[i], path, sizeof(path));
+            if (has_loc && loc != want_loc) continue;
+            libusb_device_handle *tmp = NULL;
+            if (is_violet_fogona(list[i], &tmp)) {
+                matches++;
+                if (matches == 1) {
+                    cand = tmp;
+                    cand_loc = loc;
+                    snprintf(cand_path, sizeof(cand_path), "%s", path);
+                } else {
+                    if (matches == 2) {
+                        fprintf(stderr, "Multiple VioletOS Fogona devices connected; pass --location <hex>:\n");
+                        fprintf(stderr, "  location=0x%08x port=%s\n", cand_loc, cand_path);
                     }
-                    libusb_close(h);
-                    h = NULL;
+                    fprintf(stderr, "  location=0x%08x port=%s\n", loc, path);
+                    libusb_close(tmp);
                 }
             }
         }
         libusb_free_device_list(list, 1);
-        if (!h) usleep(100000);
+
+        if (matches == 1) {
+            h = cand;
+            fprintf(stderr, "Connected: 'VioletOS Fogona' (1209:0001, location=0x%08x, port=%s)\n",
+                    cand_loc, cand_path);
+        } else if (matches > 1) {
+            if (cand) libusb_close(cand);
+            ambiguous = 1;
+        } else {
+            usleep(100000);
+        }
+    }
+
+    if (ambiguous) {
+        libusb_exit(ctx);
+        return 3;
     }
     if (!h) {
-        fprintf(stderr, "Timed out waiting for VioletOS fogona (1209:0001)\n");
+        if (has_loc) {
+            fprintf(stderr, "Timed out waiting for VioletOS fogona at location=0x%08x\n", want_loc);
+        } else {
+            fprintf(stderr, "Timed out waiting for VioletOS fogona (1209:0001)\n");
+        }
         libusb_exit(ctx);
         return 2;
     }
@@ -68,10 +176,10 @@ int main(int argc, char **argv) {
             printf("\n=== Kernel/Loader Log ===\n");
             rc = dump_req(h, 0x52);
         }
-    } else if (strcmp(cmd, "touch") == 0 && argc >= 5) {
-        uint16_t x = (uint16_t)atoi(argv[2]);
-        uint16_t y = (uint16_t)atoi(argv[3]);
-        uint16_t down = (uint16_t)(atoi(argv[4]) ? 1 : 0);
+    } else if (strcmp(cmd, "touch") == 0 && argi + 3 < argc) {
+        uint16_t x = (uint16_t)atoi(argv[argi + 1]);
+        uint16_t y = (uint16_t)atoi(argv[argi + 2]);
+        uint16_t down = (uint16_t)(atoi(argv[argi + 3]) ? 1 : 0);
         rc = libusb_control_transfer(h, 0x40, 0x54, (uint16_t)((x & 0x7fff) | (down << 15)), y, NULL, 0, 1000);
         if (rc == 0) fprintf(stderr, "Injected touch (%u, %u, down=%u)\n", x, y, down);
     } else if (!strcmp(cmd, "route-speaker") || !strcmp(cmd, "route-auto")) {
@@ -80,9 +188,28 @@ int main(int argc, char **argv) {
         uint16_t op = !strcmp(cmd, "mic-play") ? 0x0700 : 0x0600;
         uint16_t arg = !strcmp(cmd, "mic-record") ? 2 : 0;
         rc = libusb_control_transfer(h, 0x40, 0x4e, arg, op, NULL, 0, 1000);
-    } else if (strcmp(cmd, "screenshot") == 0 && argc >= 3) {
-        FILE *f = fopen(argv[2], "wb");
-        if (!f) { perror(argv[2]); rc = -1; }
+    } else if (strcmp(cmd, "fp") == 0 && argi + 1 < argc) {
+        const char *sub = argv[argi + 1];
+        uint16_t op = 0, arg = 0;
+        if (!strcmp(sub, "wakeup")) op = 1;
+        else if (!strcmp(sub, "enrol")) op = 2;
+        else if (!strcmp(sub, "cancel")) op = 3;
+        else if (!strcmp(sub, "identify")) op = 4;
+        else if (!strcmp(sub, "stop")) op = 5;
+        else if (!strcmp(sub, "delete") && argi + 2 < argc) { op = 6; arg = (uint16_t)strtoul(argv[argi + 2], NULL, 0); }
+        else if (!strcmp(sub, "clear")) op = 7;
+        else if (!strcmp(sub, "sleep")) op = 8;
+        else if (!strcmp(sub, "ids")) op = 9;
+        if (op == 0) {
+            rc = LIBUSB_ERROR_INVALID_PARAM;
+            fprintf(stderr, "Usage: %s [--location HEX] fp [wakeup|enrol|cancel|identify|stop|delete ID|clear|sleep|ids]\n", argv[0]);
+        } else {
+            rc = libusb_control_transfer(h, 0x40, 0x56, op, arg, NULL, 0, 1000);
+            if (rc == 0) fprintf(stderr, "Sent fp cmd=%s (op=%u arg=%u)\n", sub, op, arg);
+        }
+    } else if (strcmp(cmd, "screenshot") == 0 && argi + 1 < argc) {
+        FILE *f = fopen(argv[argi + 1], "wb");
+        if (!f) { perror(argv[argi + 1]); rc = -1; }
         else {
             fprintf(f, "P6\n360 800\n255\n");
             unsigned char row[1080];
@@ -92,7 +219,7 @@ int main(int argc, char **argv) {
                 fwrite(row, 1, sizeof(row), f);
             }
             fclose(f);
-            if (rc == 0) fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[2]);
+            if (rc == 0) fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[argi + 1]);
         }
     } else if (!strncmp(cmd, "bundle-push=", 12)) {
         /* bundle-push=NAME[:TITLE] < FILE.vbdl, as moto-package's: each
@@ -180,7 +307,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [status|log|all|touch X Y DOWN|bundle-push=NAME[:TITLE] < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--location HEX] [list|status|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));

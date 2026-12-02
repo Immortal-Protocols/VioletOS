@@ -141,7 +141,7 @@ impl Fs {
             moved: BTreeSet::new(),
             dirs: BTreeSet::new(),
         };
-        for d in ["/", "/apps", "/bin", "/lib", "/tmp", "/data", "/dev", "/dev/violet", "/proc", "/proc/self", "/proc/self/fd", "/proc/self/task"] {
+        for d in ["/", "/apps", "/bin", "/lib", "/tmp", "/data", "/dev", "/dev/dri", "/dev/violet", "/proc", "/proc/self", "/proc/self/fd", "/proc/self/task"] {
             fs.dirs.insert(String::from(d));
         }
         fs.add_archive(image, |_| true);

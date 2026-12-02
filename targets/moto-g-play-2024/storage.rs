@@ -258,4 +258,22 @@ impl Disk {
     pub fn slot_write(&mut self, _: u32, _: &mut Sector) -> Result<(), ()> {
         Err(())
     }
+    #[cfg(fogona_fp_rpmb)]
+    pub fn rpmb_init(&mut self) -> Result<(u32, u32), ()> {
+        self.host.rpmb_init()
+    }
+    #[cfg(fogona_fp_rpmb)]
+    pub fn rpmb_read(&mut self, blk_cnt: usize, req: &[u8], rsp: &mut [u8]) -> Result<usize, ()> {
+        self.host.rpmb_read(blk_cnt, req, rsp)
+    }
+    #[cfg(fogona_fp_rpmb)]
+    pub fn rpmb_write(
+        &mut self,
+        blk_cnt: usize,
+        frames_per_op: usize,
+        req: &[u8],
+        rsp: &mut [u8; 512],
+    ) -> Result<usize, ()> {
+        self.host.rpmb_write(blk_cnt, frames_per_op, req, rsp)
+    }
 }

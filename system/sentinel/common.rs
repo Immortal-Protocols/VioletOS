@@ -85,10 +85,13 @@ pub enum Cap {
     /// between read+execute and read+write, never both (runtime/open/vma.rs
     /// PROT_JIT), as a JavaScript JIT needs.
     Jit = 10,
+    /// /dev/violet/bio: in-TrustZone fingerprint enrollment, identification,
+    /// and template management. Privileged: the boot image's apps only.
+    Biometrics = 11,
 }
 
 /// Each capability and its word in a manifest.
-pub const CAPS: [(Cap, &str); 10] = [
+pub const CAPS: [(Cap, &str); 11] = [
     (Cap::Net, "net"),
     (Cap::AudioOut, "audio-out"),
     (Cap::Mic, "mic"),
@@ -99,6 +102,7 @@ pub const CAPS: [(Cap, &str); 10] = [
     (Cap::System, "system"),
     (Cap::InstallApps, "install-apps"),
     (Cap::Jit, "jit"),
+    (Cap::Biometrics, "biometrics"),
 ];
 
 impl Cap {
@@ -119,7 +123,7 @@ impl Cap {
 
 /// Only the boot image's manifests can grant these. Raw HCI is one: an app
 /// with it could pair, read every link's traffic and spoof the system's.
-pub const PRIVILEGED: u16 = 1 << Cap::WifiAdmin as u8 | 1 << Cap::System as u8 | 1 << Cap::Hci as u8;
+pub const PRIVILEGED: u16 = 1 << Cap::WifiAdmin as u8 | 1 << Cap::System as u8 | 1 << Cap::Hci as u8 | 1 << Cap::Biometrics as u8;
 /// An Agent-built app gets these only with the user's consent (the trusted
 /// UI has a prompt for each: sysui.rs `Cap::words`). `jit` is one: it lifts
 /// W^X for the app's own code memory, so the user decides, the first time

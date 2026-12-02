@@ -1,5 +1,6 @@
 #pragma once
 #include "reset_trace.h"
+#include "gpu_handoff.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
 #endif
@@ -19,7 +20,8 @@
  *                                       Open Runtime pool piece 2 (0xc8000000 128M),
  *                                       /apps initfs + surfaces (0xd0000000..0xd6ffffff),
  *                                       Open Runtime pool pieces 3 & 0 (0xd8000000 128M, 0xe0000000 256M),
- *                                       Camera frames + DMA (0xf0000000..0xf0ffffff)
+ *                                       Camera frames + DMA (0xf0000000..0xf0ffffff),
+ *                                       Fingerprint TA + SHM (0xf2000000..0xf2bfffff)
  *   Bank C Hi [0x100000000, 0x140000000): Open Runtime pool pieces 4 & 5 (2 x 512M).
  */
 
@@ -46,6 +48,9 @@ enum {
   FG_PA_OPEN_LOG    = 0xc5220000u,
   FG_PA_APPS        = 0xd0000000u,
   FG_PA_CAMERA      = 0xf0000000u,
+  FG_PA_FP_TA       = 0xf2000000u,
+  FG_PA_FP_SHM      = 0xf2400000u,
+  FG_PA_GPU_HANDOFF = FG_GPU_HANDOFF_PA,
 
   /* Supervisor-private VAs (clear of 0x00100000..0x0c100000). */
   FG_VA_DWC3_C000   = 0x0e000000u,
@@ -59,6 +64,8 @@ enum {
   FG_VA_PHY_BUS     = 0x0e009000u,
   FG_VA_PHY_REF     = 0x0e00a000u,
   FG_VA_USB_PHY     = 0x0e00b000u,
+  FG_VA_FP_STATUS   = 0x0e00e000u,
+  FG_VA_FP_CMD      = 0x0e00f000u,
   FG_VA_OPEN_LOG    = 0x0e010000u,
   FG_VA_TOUCH_MBOX  = 0x0e011000u,
   FG_VA_LOG         = 0x0e020000u,
@@ -67,6 +74,7 @@ enum {
   FG_VA_TSENS_SROT  = 0x0e072000u,
   FG_VA_TSENS_TM    = 0x0e073000u,
   FG_VA_INSTALL     = 0x0e100000u, /* 17 pages: install control + 64 KiB data */
+  FG_VA_GPU_HANDOFF = 0x0e074000u,
   FG_VA_FB_TOP      = 0x0e800000u,
 };
 
@@ -95,6 +103,11 @@ static struct device_page fg_low_devices[] = {
     {CAMERA, 0x00541000u, 0x09000000u, 0}, /* GPIO 65: camera_ldo_50m_dvdd */
     {CAMERA, 0x00544000u, 0x0901b000u, 0}, /* GPIO 68: camera_ldo_8m_avdd (front) */
     {TOUCH, FG_PA_TLMM_GPIO80,        0x09003000u, 0},
+#ifdef FOGONA_FP_SERVICE
+    {FINGERPRINT, 0x00553000u,        0x09000000u, 0}, /* GPIO 83: FP IRQ */
+    {FINGERPRINT, 0x00968000u,        0x09001000u, 0}, /* GPIO 104: FP RST */
+    {FINGERPRINT, 0x0096c000u,        0x09002000u, 0}, /* GPIO 108: FP LDO_EN */
+#endif
     {CAMERA, 0x00d12000u, 0x09001000u, 0}, /* GPIO 18: CAM_RESET0 */
     {CAMERA, 0x00d13000u, 0x0901c000u, 0}, /* GPIO 19: CAM_RESET1 (front) */
     {CAMERA, 0x00d14000u, 0x09002000u, 0}, /* GPIO 20: CAMIF_MCLK0 */
@@ -139,6 +152,20 @@ static struct device_page fg_low_devices[] = {
     {CAMERA, 0x05c72000u, 0x09018000u, 0}, /* TFE0 page 4 */
     {CAMERA, 0x05cb3000u, 0x09019000u, 0}, /* PPI0 bridge (CSIPHY0 -> TFE_CSID0) */
 };
+
+#ifdef FOGONA_GPU
+/* Adreno 610 MMIO (A610 core + GMU wrapper + kgsl-smmu CB0), strictly ascending
+ * between FG_PA_QSCRATCH (0x04ef8000) and CAMERA CCI0 (0x05c1b000). */
+static struct device_page fg_gpu_low_devices[] = {
+    {GPU, 0x05900000u, GPU_MMIO_VA + 0x00000u, 0, 16},
+    {GPU, 0x05910000u, GPU_MMIO_VA + 0x10000u, 0, 16},
+    {GPU, 0x05920000u, GPU_MMIO_VA + 0x20000u, 0, 16},
+    {GPU, 0x05930000u, GPU_MMIO_VA + 0x30000u, 0, 16},
+    {GPU, 0x0597e000u, GPU_MMIO_VA + 0x7e000u, 0},
+    {GPU, 0x0598e000u, GPU_MMIO_VA + 0x8e000u, 0},
+    {GPU, 0x059a8000u, GPU_MMIO_VA + 0xa8000u, 0},
+};
+#endif
 
 /* Virtual RAM-backed device pages (mirroring QEMU's devices[], mapped as Normal Cacheable
  * except the two UFS DMA pages). */
@@ -239,7 +266,7 @@ static struct device_page fg_ram_devices[] = {
 struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
 
 static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
-static volatile unsigned fg_osm_mapped, fg_tsens_mapped;
+static volatile unsigned fg_osm_mapped, fg_tsens_mapped, fg_gpu_mapped;
 static volatile unsigned fg_therm_little, fg_therm_big;
 static unsigned fg_osm_lut_little, fg_osm_lut_big;
 static unsigned long long fg_therm_last_tick;
@@ -271,6 +298,9 @@ static unsigned fg_reset_error;
 static volatile unsigned fg_mark_attempts, fg_mark_result;
 static volatile unsigned *fg_power_sample;
 static volatile const unsigned *fg_accel_sample;
+static volatile const unsigned *fg_fp_status;
+static volatile unsigned *fg_fp_cmd;
+static unsigned fg_fp_usb_seq;
 static unsigned fg_usb_configured;
 static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
 /* The install window (fogona_open_memory): its data pages' addresses for
@@ -674,6 +704,32 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
       p = fg_append_kv(dst, p, cap, "tsens_little_mc ", (unsigned)little_mc);
     p = fg_append_kv(dst, p, cap, "therm_state    ", (fg_therm_big << 8) | fg_therm_little);
   }
+#ifdef FOGONA_GPU
+  if (fg_gpu_mapped) {
+    const volatile struct FgGpuHandoff *gh = (const volatile struct FgGpuHandoff *)FG_VA_GPU_HANDOFF;
+    if (gh->magic == FG_GPU_HANDOFF_MAGIC) {
+      p = fg_append_kv(dst, p, cap, "gpu_chip_id  ", gh->gpu_chip_id);
+      p = fg_append_kv(dst, p, cap, "gpu_sqe_ver  ", gh->gpu_sqe_ver);
+      p = fg_append_kv(dst, p, cap, "gpu_sqe_ok   ", gh->gpu_sqe_ok);
+      p = fg_append_kv(dst, p, cap, "gpu_fence    ", gh->gpu_fence);
+      p = fg_append_kv(dst, p, cap, "gpu_rptr_wptr ", gh->gpu_rptr_wptr);
+      p = fg_append_kv(dst, p, cap, "gpu_2d_ok    ", gh->gpu_2d_ok);
+      p = fg_append_kv(dst, p, cap, "gpu_fill_us  ", gh->gpu_fill_us);
+      p = fg_append_kv(dst, p, cap, "gpu_blit_us  ", gh->gpu_blit_us);
+      p = fg_append_kv(dst, p, cap, "gpu_cpu_fill_us ", gh->gpu_cpu_fill_us);
+      p = fg_append_kv(dst, p, cap, "gpu_cpu_blit_us ", gh->gpu_cpu_blit_us);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_ok    ", gh->gpu_3d_ok);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_us    ", gh->gpu_3d_us);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_c  ", gh->gpu_3d_px_c);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_r  ", gh->gpu_3d_px_r);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_g  ", gh->gpu_3d_px_g);
+      p = fg_append_kv(dst, p, cap, "gpu_3d_px_b  ", gh->gpu_3d_px_b);
+      p = fg_append_kv(dst, p, cap, "gpu_err      ", gh->gpu_err);
+      if (gh->gpu_err)
+        p = fg_append_kv(dst, p, cap, "gpu_detail   ", gh->gpu_detail);
+    }
+  }
+#endif
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
@@ -749,6 +805,21 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "touch_irq_lo ", tm[4]);
     p = fg_append_kv(dst, p, cap, "touch_xy     ", ((unsigned long)tm[5] << 16) | (tm[6] & 0xffffu));
     p = fg_append_kv(dst, p, cap, "touch_down   ", tm[7]);
+  }
+  if (fg_fp_status && fg_fp_status[0] == 0x31305046u) {
+    p = fg_append_kv(dst, p, cap, "fp_state     ", fg_fp_status[1]);
+    p = fg_append_kv(dst, p, cap, "fp_hwid      ", fg_fp_status[2]);
+    p = fg_append_kv(dst, p, cap, "fp_gpio83    ", fg_fp_status[3]);
+    p = fg_append_kv(dst, p, cap, "fp_touch_dn  ", fg_fp_status[4]);
+    p = fg_append_kv(dst, p, cap, "fp_touch_seq ", fg_fp_status[5]);
+    p = fg_append_kv(dst, p, cap, "fp_gesture   ", ((unsigned long)fg_fp_status[6] << 32) | fg_fp_status[7]);
+    p = fg_append_kv(dst, p, cap, "fp_enrolled  ", fg_fp_status[8]);
+    p = fg_append_kv(dst, p, cap, "fp_op_stat   ", ((unsigned long)fg_fp_status[15] << 32) | fg_fp_status[16]);
+    p = fg_append_kv(dst, p, cap, "fp_enrol_rem ", ((unsigned long)fg_fp_status[18] << 32) | fg_fp_status[17]);
+    p = fg_append_kv(dst, p, cap, "fp_last_id   ", fg_fp_status[19]);
+    p = fg_append_kv(dst, p, cap, "fp_db_bytes  ", ((unsigned long)fg_fp_status[22] << 32) | fg_fp_status[21]);
+    p = fg_append_kv(dst, p, cap, "fp_err       ", fg_fp_status[23]);
+    p = fg_append_kv(dst, p, cap, "fp_km_hat    ", ((unsigned long)fg_fp_status[25] << 16) | fg_fp_status[26]);
   }
   if (report) {
     p = fg_append_kv(dst, p, cap, "report[0]    ", report[0]);
@@ -960,6 +1031,15 @@ static void fg_handle_setup(void) {
         fg_ep0_trb(0, data ? fg_install_pa[at >> 12] : fg_pa_ep0 + 256, space, 5);
         return;
       }
+    }
+    if (bReq == 0x56) {
+      /* Fingerprint service control command: wVal = op, wIdx = arg. */
+      if (fg_fp_cmd) {
+        fg_fp_cmd[17] = wVal;
+        fg_fp_cmd[18] = wIdx;
+        __atomic_store_n((unsigned *)&fg_fp_cmd[16], ++fg_fp_usb_seq, __ATOMIC_RELEASE);
+      }
+      fg_ep0_state = 2; return;
     }
     if (bReq == 0x5e) { fg_reset_mode = 2; fg_ep0_state = 2; return; }
     if (bReq == 0x5f) { fg_reset_mode = 1; fg_ep0_state = 2; return; }
@@ -1356,6 +1436,46 @@ static void fg_radio_window(unsigned pa, unsigned bytes, seL4_CapRights_t rights
 }
 #endif
 
+#ifdef FOGONA_FP_SERVICE
+static struct {
+  unsigned pa, va, count, bits;
+  seL4_CPtr first;
+  seL4_CapRights_t rights;
+  seL4_ARM_VMAttributes attrs;
+} fg_fp_windows[8];
+static unsigned fg_fp_count;
+
+static void fg_fp_carve(unsigned pa, unsigned va, unsigned bytes,
+                        seL4_CapRights_t rights, seL4_ARM_VMAttributes attrs) {
+  mapping = &bootstrap;
+  while (bytes) {
+    unsigned bits = 21;
+    while ((1u << bits) > bytes || (pa & ((1u << bits) - 1))) --bits;
+    if (fg_fp_count == sizeof(fg_fp_windows) / sizeof(fg_fp_windows[0])) stop();
+    map_device_rights(pa, pa, bits, rights);
+    unsigned i = fg_fp_count++;
+    fg_fp_windows[i].pa = pa;
+    fg_fp_windows[i].va = va;
+    fg_fp_windows[i].first = WINDOW_FIRST;
+    fg_fp_windows[i].count = WINDOW_COUNT;
+    fg_fp_windows[i].bits = window_bits;
+    fg_fp_windows[i].rights = rights;
+    fg_fp_windows[i].attrs = attrs;
+    pa += 1u << bits;
+    va += 1u << bits;
+    bytes -= 1u << bits;
+  }
+}
+#endif
+
+static void fogona_fp_attach(seL4_CPtr state_frame, seL4_CPtr cmd_frame) {
+  map_shared(state_frame, &bootstrap, FG_VA_FP_STATUS, seL4_CanRead);
+  map_shared(cmd_frame, &bootstrap, FG_VA_FP_CMD, seL4_AllRights);
+  fg_fp_status = (volatile const unsigned *)FG_VA_FP_STATUS;
+  fg_fp_cmd = (volatile unsigned *)FG_VA_FP_CMD;
+  fg_fp_usb_seq = 0;
+}
+
 static void fogona_wire_devices(void) {
   fg_usb_ready = 0;
   fg_usb_polls = 0;
@@ -1365,6 +1485,9 @@ static void fogona_wire_devices(void) {
   fg_fb_top_mapped = 0;
   fg_osm_mapped = 0;
   fg_tsens_mapped = 0;
+  fg_fp_status = 0;
+  fg_fp_cmd = 0;
+  fg_gpu_mapped = 0;
   fg_wire_stage = 1;
 
   /* OSM CPUFREQ domains in Mid UT [0x0f400000, 0x0f800000), ascending, RW uncached Device. */
@@ -1423,6 +1546,18 @@ static void fogona_wire_devices(void) {
       device(0, FG_PA_DWC3_C000, FG_VA_DWC3_C000, 12);
       device(0, FG_PA_DWC3_D000, FG_VA_DWC3_D000, 12);
       device(0, FG_PA_QSCRATCH,  FG_VA_QSCRATCH,  12);
+#ifdef FOGONA_GPU
+      for (unsigned g = 0; g < sizeof(fg_gpu_low_devices) / sizeof(*fg_gpu_low_devices); g++) {
+        unsigned bits = fg_gpu_low_devices[g].bits ? fg_gpu_low_devices[g].bits : 12;
+        device(0, fg_gpu_low_devices[g].pa,
+               bits == 16 ? 0x0c0f0000u : 0x0c0e0000u + g * PAGE, bits);
+        fg_gpu_low_devices[g].frame = WINDOW_FIRST;
+        fg_gpu_low_devices[g].pieces = WINDOW_COUNT;
+        fg_gpu_low_devices[g].piece_bits = window_bits;
+        for (unsigned k = 0; k < fg_gpu_low_devices[g].pieces; k++)
+          check(seL4_ARM_Page_Unmap(fg_gpu_low_devices[g].frame + k));
+      }
+#endif
     }
     device(0, fg_low_devices[i].pa, 0x0c000000u + i * PAGE, 12);
     fg_low_devices[i].frame = WINDOW_FIRST;
@@ -1518,6 +1653,33 @@ static void fogona_map_devices(void) {
   /* seL4 checks a nonzero SMC badge against the requested function ID. */
   check(seL4_CNode_Mint(procs[POWER].task.caps, 14, CAP_BITS, seL4_CapInitThreadCNode,
                         seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0xc2000902u));
+#ifdef FOGONA_FP_SERVICE
+  if (procs[FINGERPRINT].task.pd) {
+    /* Least-privilege badged SMC caps for FINGERPRINT (slots 16..27 + 6..8;
+     * leaves FAULT_SLOT=15, FP_SLOT_STORAGE=5, TK_WAIT_SLOT=29, TK_KICK_SLOT=30, REPLY_SLOT=31 clear). */
+    static const struct { unsigned slot, id; } fp_smc_caps[14] = {
+      {16u, 0x00000001u}, /* QCOM_SCM_INTERRUPTED */
+      {17u, 0x42000c1cu}, /* SHMBRIDGE_ENABLE */
+      {18u, 0x42000c1eu}, /* SHMBRIDGE_CREATE */
+      {19u, 0x42000c1du}, /* SHMBRIDGE_DELETE */
+      {20u, 0x42002402u}, /* WAITQ_RESUME */
+      {21u, 0x42002403u}, /* WAITQ_ACK */
+      {22u, 0x72000101u}, /* QSEOS_APP_START */
+      {23u, 0x72000102u}, /* QSEOS_APP_SHUTDOWN */
+      {24u, 0x72000103u}, /* QSEOS_APP_LOOKUP */
+      {25u, 0x70000001u}, /* QSEOS_APP_SEND */
+      {26u, 0x70000006u}, /* QSEOS_APP_SEND_WL */
+      {27u, 0x72000203u}, /* QSEOS_LISTENER_RESP */
+      {6u,  0x72000201u}, /* QSEOS_LISTENER_REGISTER (legacy synchronous 0xEE02) */
+      {8u,  0x72000202u}, /* QSEOS_LISTENER_DEREGISTER */
+    };
+    for (unsigned s = 0; s < 14u; ++s) {
+      check(seL4_CNode_Mint(procs[FINGERPRINT].task.caps, fp_smc_caps[s].slot, CAP_BITS,
+                            seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                            seL4_AllRights, fp_smc_caps[s].id));
+    }
+  }
+#endif
   fg_wire_stage = 4;
   fg_bar(3, 0xff38df82u);
 #ifndef FOGONA_WLAN_LOADER
@@ -1552,6 +1714,18 @@ static void fogona_map_devices(void) {
                               seL4_AllRights, seL4_ARM_ExecuteNever));
     }
   }
+#ifdef FOGONA_GPU
+  if (procs[GPU].task.pd) {
+    for (unsigned g = 0; g < sizeof(fg_gpu_low_devices) / sizeof(*fg_gpu_low_devices); g++) {
+      struct device_page d = fg_gpu_low_devices[g];
+      for (unsigned k = 0; k < d.pieces; k++) {
+        check(seL4_ARM_Page_Map(d.frame + k, procs[GPU].task.pd,
+                                d.va + ((seL4_Word)k << d.piece_bits),
+                                seL4_AllRights, seL4_ARM_ExecuteNever));
+      }
+    }
+  }
+#endif
   /* RAM-backed virtual devices (Normal Cacheable, non-exec so atomics work on Kryo silicon). */
   seL4_ARM_VMAttributes ram_attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
   for (unsigned i = 0; i < sizeof(fg_ram_devices) / sizeof(*fg_ram_devices); i++) {
@@ -1762,6 +1936,65 @@ static void fogona_display_map(void) {
   __asm__ volatile("dsb sy" ::: "memory");
   fg_trace->magic = FG_TRACE_MAGIC;
   fg_log_mapped = 1;
+#ifdef FOGONA_GPU
+  /* Map the GPU's DRAM uncached into the GPU service after Camera
+   * (0xf0000000..0xf0ffffff), strictly ascending: 0xf1000000..0xf1ffffff here and
+   * its buffer pool 0xf2c00000..0xf3ffffff below, around the Fingerprint service's
+   * 0xf2000000..0xf2bfffff, which the GPU service never maps. The 4 KiB handoff
+   * page (0xf103f000) is shared RO into bootstrap for USB diagnostics. */
+  if (procs[GPU].task.pd) {
+    mapping = &procs[GPU].task;
+    for (unsigned off = 0; off < 0x40000u; off += PAGE) {
+      map_device_rights(0xf1000000u + off, GPU_DRAM_VA + off, 12, seL4_AllRights);
+      if (0xf1000000u + off == FG_PA_GPU_HANDOFF) {
+        seL4_CPtr copy = next_slot++;
+        check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                              seL4_CapInitThreadCNode, WINDOW_FIRST, SEL4_DEPTH, seL4_CanRead));
+        check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_GPU_HANDOFF,
+                                seL4_CanRead, seL4_ARM_ExecuteNever));
+        fg_gpu_mapped = 1;
+      }
+    }
+    for (unsigned off = 0x40000u; off < 0x200000u; off += 0x10000u)
+      map_device_rights(0xf1000000u + off, GPU_DRAM_VA + off, 16, seL4_AllRights);
+    for (unsigned off = 0x200000u; off < 0x1000000u; off += 0x200000u)
+      map_device_rights(0xf1000000u + off, GPU_DRAM_VA + off, 21, seL4_AllRights);
+  } else {
+    mapping = &bootstrap;
+    map_device_rights(FG_PA_GPU_HANDOFF, FG_VA_GPU_HANDOFF, 12, seL4_CanRead);
+    fg_gpu_mapped = 1;
+  }
+#endif
+#ifdef FOGONA_FP_SERVICE
+  if (procs[FINGERPRINT].task.pd) {
+    /* Carve and map strictly ascending PA inside [0xf0000000, 0xf4000000) after
+     * Camera (0xf0000000..0xf0ffffff), between the GPU's 0xf1000000..0xf1ffffff and
+     * its buffer pool at 0xf2c00000..0xf3ffffff, below kernel RAM at 0xf4000000:
+     *   0xf2000000..0xf23fffff (4 MiB RO cacheable): signed fpctzapp.fpta staged by loader
+     *   0xf2400000..0xf2bfffff (8 MiB RW uncached):  SHMBridge DMA region */
+    fg_fp_count = 0;
+    fg_fp_carve(FG_PA_FP_TA, 0x0a000000u, 0x00400000u,
+                seL4_CanRead, seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever);
+    fg_fp_carve(FG_PA_FP_SHM, 0x0b000000u, 0x00800000u,
+                seL4_AllRights, seL4_ARM_ExecuteNever);
+    for (unsigned i = 0; i < fg_fp_count; ++i) {
+      for (unsigned j = 0; j < fg_fp_windows[i].count; ++j) {
+        seL4_CPtr frame = fg_fp_windows[i].first + j;
+        unsigned va = fg_fp_windows[i].va + (j << fg_fp_windows[i].bits);
+        check(seL4_ARM_Page_Unmap(frame));
+        check(seL4_ARM_Page_Map(frame, procs[FINGERPRINT].task.pd, va,
+                                fg_fp_windows[i].rights, fg_fp_windows[i].attrs));
+      }
+    }
+  }
+#endif
+#ifdef FOGONA_GPU
+  if (procs[GPU].task.pd) {
+    mapping = &procs[GPU].task;
+    for (unsigned off = 0x1c00000u; off < 0x3000000u; off += 0x200000u)
+      map_device_rights(0xf1000000u + off, GPU_DRAM_VA + off, 21, seL4_AllRights);
+  }
+#endif
   fg_wire_stage = 9;
   fg_bar(6, 0xff38df82u);
 }
