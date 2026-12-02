@@ -40,7 +40,7 @@ def reference_dir():
     # `git archive <commit> handoff/screens | tar -x -C build/faceplate-reference-0.19`)
     # comes before the design's working folder, whose pictures change as the design goes on.
     here = os.environ.get("FACEPLATE")
-    for candidate in ([Path(here)] if here else []) + [ROOT / "build/faceplate-reference-0.19", ROOT / "build/faceplate-reference-0.17", ROOT / "build/faceplate-reference-0.16", ROOT.parent / "faceplate", Path.home() / "Desktop/CLAUDE CODE/faceplate"]:
+    for candidate in ([Path(here)] if here else []) + [ROOT / "build/faceplate-reference-0.19b", ROOT / "build/faceplate-reference-0.19", ROOT / "build/faceplate-reference-0.17", ROOT / "build/faceplate-reference-0.16", ROOT.parent / "faceplate", Path.home() / "Desktop/CLAUDE CODE/faceplate"]:
         if (candidate / "handoff/screens/index.json").exists():
             return candidate
     raise SystemExit("Set FACEPLATE to the faceplate repository")

@@ -325,14 +325,15 @@ impl Recorder {
     /// high as it is.
     fn deck_row(&self) -> f32 {
         // (the room under the deck closes to one small step as the keyboard comes up: round 18)
-        H - violet::keyboard::HEIGHT * self.lifted() - violet::keyboard::foot(self.lifted()) - Size::Key.height()
+        H - violet::keyboard::HEIGHT * self.lifted() - violet::keyboard::foot(self.lifted()) - violet::keyboard::key_height(Size::Key.height(), self.lifted())
     }
 
     /// The key across that row: its top and its height. While the keyboard is up the key is
     /// a control high, in the middle of its row (HANDOFF round 17; `notes-typing.json`).
     fn record_frame(&self) -> (f32, f32) {
+        // (the row gets low with the key: it ends 8 above the keyboard, design 2 December)
         let h = violet::keyboard::key_height(Size::Key.height(), self.lifted());
-        (self.deck_row() + (Size::Key.height() - h) / 2., h)
+        (self.deck_row(), h)
     }
 
     /// The search field under the headline, pinned with it.
@@ -1576,10 +1577,10 @@ mod tests {
         app.act(Hit::Search);
         app.keyboard.stand();
         assert!(app.typing);
-        // (handoff/screens/notes-typing.json at 0.19: the row at 479, the key at 495.5, 48 high)
+        // (handoff/screens/notes-typing.json, 2 December: the key at 512, 48 high, 8 above the keyboard)
         assert_eq!(violet::keyboard::HEIGHT, 232.);
-        assert_eq!((app.deck_row(), app.record_frame()), (479., (495.5, 48.)));
-        assert_eq!(app.window().1, 475.);
+        assert_eq!((app.deck_row(), app.record_frame()), (512., (512., 48.)));
+        assert_eq!(app.window().1, 508.);
         // typing writes into the field, and the action key puts the keyboard away
         app.search.clear();
         app.type_key(Key::Char('2'));

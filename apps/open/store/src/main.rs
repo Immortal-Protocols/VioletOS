@@ -335,7 +335,8 @@ struct Store {
     down: Option<Down>,
     pressed: Option<Target>,
     /// The height of the key that adds an application, on its way between a module and a control.
-    deck: Motion,
+    /// The keyboard was asked up (it rises and falls by itself; the key rides on it).
+    kb_on: bool,
     /// The sheet: asked for, still to be seen, and how far below its rest it stands.
     sheet_open: bool,
     sheet_shown: bool,
@@ -366,7 +367,7 @@ impl Store {
             message: String::new(),
             down: None,
             pressed: None,
-            deck: Motion::at(fp::look().key),
+            kb_on: false,
             sheet_open: false,
             sheet_shown: false,
             sheet: Motion::at(0.0),
@@ -443,15 +444,19 @@ impl Store {
         floor - screen().safe_bottom
     }
 
-    /// The key that adds an application is one control high while the keyboard is up (the
-    /// rule for every application since round 17) and while the search field holds text.
-    fn low(&self) -> bool {
-        self.typing.is_some() || !self.query.trim().is_empty()
+    /// How far the keyboard is up, 0 to 1.
+    fn up(&self) -> f32 {
+        if self.typing.is_some() || self.keyboard.moving() { self.keyboard.up() } else { 0.0 }
     }
 
-    /// The top and the height of the key that adds an application.
+    /// The top and the height of the key that adds an application. It follows the keyboard
+    /// like every key at the foot of a screen (the design's "key and keyboard, corrected", 2
+    /// December): its height is a function of the keyboard's place, worked out in the same
+    /// frame, and it ends 8 above the keyboard. No movement of its own.
     fn add_key(&self) -> (f32, f32) {
-        (self.foot() - self.deck.value, self.deck.value)
+        let up = self.up();
+        let h = keyboard::key_height(Self::key_h(), up);
+        (H - keyboard::HEIGHT * up - keyboard::foot(up) - h, h)
     }
 
     /// Where the window of the list begins and ends.
@@ -786,12 +791,12 @@ impl Store {
     /// Move what is on its way. True while anything still moves.
     fn advance(&mut self) -> bool {
         let now = Instant::now();
-        let want = if self.low() { size::CONTROL_MD } else { Self::key_h() };
-        if self.deck.target != want {
-            let velocity = self.deck.velocity;
-            self.deck.to(want, velocity);
+        let on = self.typing.is_some();
+        if on != self.kb_on {
+            if on { self.keyboard.show() } else { self.keyboard.hide() }
+            self.kb_on = on;
         }
-        self.deck.advance(now, &spring::MOVE, 0.05);
+        self.keyboard.advance(now);
         self.sheet.advance(now, if self.sheet_thrown { &spring::THROW } else { &spring::SHEET }, 0.05);
         if self.sheet_shown && !self.sheet_open && !self.sheet.moving() {
             self.sheet_shown = false;
@@ -800,7 +805,7 @@ impl Store {
         self.landed.retain(|_, at| held_ms().is_some() || since(*at) < motion::landing_ms());
         self.scroll = self.scroll.clamp(0.0, self.most_scroll());
         let clocks = held_ms().is_none() && (!self.fetching.is_empty() || !self.landed.is_empty() || self.building.is_some());
-        self.deck.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
+        self.keyboard.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
     }
 
     /// The keyboard's own time: delete repeats while it is held, the letter above the finger goes.
@@ -1007,7 +1012,7 @@ impl Store {
         if self.sheet_shown {
             self.draw_sheet(cv, f);
         }
-        if self.typing.is_some() {
+        if self.typing.is_some() || self.keyboard.moving() {
             self.keyboard.draw(cv, old)
         }
     }
@@ -1141,21 +1146,16 @@ mod tests {
     }
 
     #[test]
-    fn the_key_that_adds_is_a_control_high_while_the_keyboard_is_up_or_the_field_holds_text() {
+    fn the_key_that_adds_follows_the_keyboard_in_the_same_frame_and_nothing_else() {
         let mut s = store();
-        assert!(!s.low());
-        s.typing = Some(Field::Search);
-        assert!(s.low());
-        s.typing = None;
+        assert_eq!(s.add_key(), (707.0, 81.0));
+        // text in the field no longer lowers it (the design, 2 December: the Store has no rule of its own)
         s.query = "ca".into();
-        assert!(s.low());
-        s.query = "  ".into();
-        assert!(!s.low());
-        // the keyboard lowers it whatever is being typed in (round 17: the rule for every application)
-        s.typing = Some(Field::Address);
-        assert!(s.low());
-        s.typing = None;
-        assert!(!s.low());
+        assert_eq!(s.add_key(), (707.0, 81.0));
+        // with the keyboard up it is a control high, 8 above the keyboard
+        s.typing = Some(Field::Search);
+        s.keyboard.stand();
+        assert_eq!(s.add_key(), (512.0, 48.0));
     }
 
     #[test]
@@ -1185,7 +1185,6 @@ mod tests {
     fn nothing_found_makes_the_whole_row_the_key() {
         let mut s = store();
         s.query = "tides".into();
-        s.deck.set(size::CONTROL_MD);
         assert!(s.offers_build());
         assert_eq!(s.rows(), 1);
         assert_eq!(s.hit(40.0, 200.0), Target::Build);

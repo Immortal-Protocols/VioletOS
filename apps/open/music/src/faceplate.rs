@@ -369,7 +369,7 @@ impl Music {
     /// is, and the room under it closes to one small step (round 18).
     fn deck_row(&self) -> f32 {
         let up = self.up();
-        H - keyboard::foot(up) - keyboard::HEIGHT * up - Size::Key.height()
+        H - keyboard::foot(up) - keyboard::HEIGHT * up - keyboard::key_height(Size::Key.height(), up)
     }
 
     /// The key across that row: its top and its height. While the keyboard is up the key is
@@ -377,7 +377,8 @@ impl Music {
     /// (HANDOFF rounds 17 and 18; `notes-typing.json`).
     fn key_frame(&self) -> (f32, f32) {
         let h = keyboard::key_height(Size::Key.height(), self.up());
-        (self.deck_row() + (Size::Key.height() - h) / 2., h)
+        // (the row gets low with the key: the key ends 8 above the keyboard, design 2 December)
+        (self.deck_row(), h)
     }
 
     fn search_top() -> f32 {
@@ -939,9 +940,9 @@ mod tests {
         // (it starts from under the edge: nothing has moved yet)
         assert_eq!((face.deck_row(), face.key_frame()), (707., (707., 81.)));
         face.keys.stand();
-        // (handoff/screens/notes-typing.json at 0.19: the row at 479, the key at 495.5, 48 high)
-        assert_eq!((keyboard::HEIGHT, face.deck_row(), face.key_frame()), (232., 479., (495.5, 48.)));
-        assert_eq!(face.list_frame(&scene(&shelf, &tracks, &[], None)).2 .1, 475.);
+        // (handoff/screens/notes-typing.json, 2 December: the key at 512, 48 high, 8 above the keyboard)
+        assert_eq!((keyboard::HEIGHT, face.deck_row(), face.key_frame()), (232., 512., (512., 48.)));
+        assert_eq!(face.list_frame(&scene(&shelf, &tracks, &[], None)).2 .1, 508.);
         let p = player();
         assert_eq!((p.plate, p.scale, p.keys, p.bar), (535., 603., 655., 740.));
         // the grille: 80 % of the smaller of the face's width less 24 and its height, in the middle

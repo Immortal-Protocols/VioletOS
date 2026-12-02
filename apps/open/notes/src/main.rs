@@ -115,15 +115,16 @@ const NOTICE: Duration = Duration::from_millis(4000);
 /// A bar shows at most this many lines of how its note goes on.
 const MORE_LINES: usize = 2;
 
-/// How much of the screen the keyboard takes: every layer ends that far above the bottom.
-fn keyboard_height(typing: bool) -> f32 {
-    if typing { keyboard::HEIGHT } else { 0.0 }
+/// How much of the screen the keyboard takes when it is `up` (0 to 1): every layer ends
+/// that far above the bottom.
+fn keyboard_height(up: f32) -> f32 {
+    keyboard::HEIGHT * up
 }
 
 /// The room under the screen's own parts: the bottom safe area, which closes to one small
-/// step while the keyboard is up (round 18).
-fn foot_room(typing: bool) -> f32 {
-    keyboard::foot(if typing { 1.0 } else { 0.0 })
+/// step as the keyboard comes up (round 18).
+fn foot_room(up: f32) -> f32 {
+    keyboard::foot(up)
 }
 
 /// Where the parts of the first screen stand.
@@ -137,20 +138,23 @@ struct Frame {
     key: (f32, f32, f32, f32),
 }
 
-/// How high the large key at the foot is at rest: as high as the look says (lower when keys
-/// are compact), and a control's height while the keyboard is up (round 17).
-fn key_height(typing: bool) -> f32 {
-    if typing { size::CONTROL_MD } else { fp::look().key }
+/// How high the large key at the foot is with the keyboard `up` (0 to 1): as high as the
+/// look says at rest (lower when keys are compact), a control's height with the keyboard up,
+/// and between the two by the keyboard's own place (round 18, corrected 2 December).
+fn key_height(up: f32) -> f32 {
+    keyboard::key_height(fp::look().key, up)
 }
 
 /// The head is pinned: the title, 16 under it the search field, 16 under that the window.
-/// The deck is one module high and rides on the keyboard; its key, `high` now, stands in the
-/// middle of the module (as the reference's pictures measure it: `notes-typing`,
-/// `home-compact-apps`).
-fn frame(typing: bool, high: f32) -> Frame {
+/// The deck is one module high at rest and rides on the keyboard, getting low with its key
+/// (`81 − (81 − 48) · up`); the key, `high` now, stands in the middle of the row (as the
+/// reference's pictures measure it: `notes-typing`, `home-compact-apps`).
+fn frame(up: f32, high: f32) -> Frame {
     let search = parts::title_top(false) + fp::t().readout_md.line + layout::STACK_MD;
+    // (the row is as high as its key gets low: a key kept at its own height keeps its row)
     let module = tokens::module(W, layout::COLS_COMPACT);
-    let deck = H - keyboard_height(typing) - foot_room(typing) - module;
+    let module = if high < fp::look().key { keyboard::key_height(module, (fp::look().key - high) / (fp::look().key - size::CONTROL_MD)) } else { module };
+    let deck = H - keyboard_height(up) - foot_room(up) - module;
     let high = high.min(module);
     Frame {
         search,
@@ -160,10 +164,10 @@ fn frame(typing: bool, high: f32) -> Frame {
 }
 
 /// One note: where the day it was made and its text begin, and where the text ends.
-fn page(typing: bool) -> (f32, f32, f32) {
+fn page(up: f32) -> (f32, f32, f32) {
     let day = parts::title_top(true);
     let text = day + fp::t().fine.line + layout::STACK_MD;
-    (day, text, H - keyboard_height(typing) - foot_room(typing) - layout::STACK_LG)
+    (day, text, H - keyboard_height(up) - foot_room(up) - layout::STACK_LG)
 }
 
 /// The key at the top right of a note that deletes it: x, y, side.
@@ -371,7 +375,8 @@ struct Notes {
     pane: Option<Pane>,
     /// How high the large key is now: it moves to a control's height on the spring `move`
     /// while the keyboard is up, and back when the keyboard goes.
-    key_high: Motion,
+    /// The keyboard was asked up (it rises and falls by itself).
+    kb_on: bool,
 }
 
 impl Notes {
@@ -396,21 +401,25 @@ impl Notes {
             pressed: None,
             down: None,
             pane: None,
-            key_high: Motion::at(key_height(false)),
+            kb_on: false,
         }
     }
 
-    fn frame(&self, typing: bool) -> Frame {
-        frame(typing, self.key_high.value)
+    /// How far the keyboard is up, 0 to 1, as it is drawn now.
+    fn up(&self) -> f32 {
+        if self.typing || self.keys.moving() { self.keys.up() } else { 0.0 }
     }
 
-    /// The large key follows the keyboard: lower while it is up on the list.
-    fn aim_key(&mut self) {
-        let to = key_height(self.typing && self.page == Page::List && self.pane.is_none());
-        if self.key_high.target != to {
-            self.key_high.aim(to);
-        }
+    /// Where the parts of the list stand on this frame. The large key follows the keyboard
+    /// in the same frame: low while it is up on the list (in a note it keeps its height).
+    fn frame(&self, _typing: bool) -> Frame {
+        let up = self.up();
+        let key = if self.page == Page::List && self.pane.is_none() { up } else { 0.0 };
+        frame(up, key_height(key))
     }
+
+    /// (Kept for the callers: the key has no movement of its own any more.)
+    fn aim_key(&mut self) {}
 
     fn say(&mut self, said: Said) {
         let mut drop = Motion::at(0.0);
@@ -493,7 +502,7 @@ impl Notes {
     }
 
     fn most_text_scroll(&self) -> f32 {
-        let (_, top, foot) = page(self.typing);
+        let (_, top, foot) = page(self.up());
         (self.lines.len() as f32 * fp::t().heading.line - (foot - top)).max(0.0)
     }
 
@@ -592,7 +601,7 @@ impl Notes {
         let (x, y, _) = trash_key();
         parts::square_key(cv, x, y, "trash", self.pressed == Some(Press::Trash));
         let (made, _, text) = &self.book.notes[i];
-        let (day, top, foot) = page(typing);
+        let (day, top, foot) = page(if typing || self.keys.moving() { self.up() } else { 0.0 });
         f.label(cv, fp::t().fine, &format!("made {}", when(*made)), layout::INSET, day, fp::g().ink_2);
         let heading = fp::t().heading;
         let clip = cv.clip();
@@ -656,7 +665,7 @@ impl Notes {
             Page::List => self.draw_list(cv, self.typing),
             Page::Edit(i) => self.draw_note(cv, i, self.typing),
         }
-        if self.typing {
+        if self.typing || self.keys.moving() {
             self.keys.draw(cv, &self.legacy);
         } else {
             fp::home_indicator(cv);
@@ -783,8 +792,14 @@ impl Notes {
                 self.follow_caret();
             }
         }
-        if self.key_high.moving() {
-            self.key_high.advance(now, &spring::MOVE, 0.05);
+        // the keyboard rises and falls by itself; the key and the layers that end at it follow
+        if self.typing != self.kb_on {
+            if self.typing { self.keys.show() } else { self.keys.hide() }
+            self.kb_on = self.typing;
+            dirty = true;
+        }
+        if self.keys.moving() {
+            self.keys.advance(now);
             dirty = true;
         }
         if let Some(notice) = self.notice.as_mut() {
@@ -814,7 +829,8 @@ impl Notes {
     /// How long nothing needs doing. None: until something is touched.
     fn wait(&self) -> Option<Duration> {
         let moving = self.swipe.animating()
-            || self.key_high.moving()
+            || self.keys.moving()
+            || self.typing != self.kb_on
             || self.pane.as_ref().is_some_and(|p| !p.held)
             || self.notice.as_ref().is_some_and(|n| n.drop.moving());
         if moving {
@@ -984,7 +1000,7 @@ impl Notes {
                             let (top, foot) = self.frame(self.typing).window;
                             began >= top && began < foot
                         }
-                        Page::Edit(_) => began >= page(self.typing).1,
+                        Page::Edit(_) => began >= page(self.up()).1,
                     };
                     if within {
                         if let Some(down) = self.down.as_mut() {
@@ -1079,7 +1095,6 @@ fn main() {
                 if e.focus_gained() {
                     // a setting of Appearance may have changed while another application was in front
                     if fp::refresh() {
-                        notes.key_high.set(key_height(notes.typing && notes.page == Page::List));
                         notes.relay();
                         notes.scroll = notes.scroll.min(notes.most_scroll());
                         notes.text_scroll = notes.text_scroll.min(notes.most_text_scroll());
@@ -1172,7 +1187,7 @@ mod tests {
     fn the_first_screen_measures_as_the_reference_does() {
         let _look = dressed(&[]);
         let notes = fresh("measures");
-        let at = frame(false, key_height(false));
+        let at = frame(0.0, key_height(0.0));
         assert_eq!(at, Frame { search: 106.0, window: (170.0, 703.0), key: (12.0, 707.0, 336.0, 81.0) });
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
         assert_eq!(heights, [82.0, 66.0, 66.0]);
@@ -1180,7 +1195,7 @@ mod tests {
         let f = &notes.fonts;
         assert_eq!(baseline(f, fp::t().heading) - baseline(f, fp::t().fine), 8.0);
         // one note: its day 16 under the bar of the back key, its text 16 under that
-        assert_eq!(page(false), (100.0, 128.0, 764.0));
+        assert_eq!(page(0.0), (100.0, 128.0, 764.0));
         assert_eq!(trash_key(), (316.0, 44.0, 32.0));
         assert!(trash_hit(330.0, 60.0) && !trash_hit(180.0, 60.0) && !trash_hit(330.0, 120.0));
     }
@@ -1189,17 +1204,20 @@ mod tests {
     fn the_deck_rides_on_the_keyboard_and_a_compact_key_is_lower() {
         {
             let _look = dressed(&[]);
-            let typing = frame(true, key_height(true));
-            // the deck's module ends on the keyboard's safe area; the key stands in its middle
-            let module = tokens::module(W, layout::COLS_COMPACT);
-            assert_eq!(typing.key.1 + typing.key.3 / 2.0, H - keyboard::HEIGHT - 8.0 - module / 2.0);
-            assert_eq!(typing.window.1, H - keyboard::HEIGHT - 8.0 - module - layout::SEAM);
-            assert_eq!(page(true).2, H - keyboard::HEIGHT - 8.0 - layout::STACK_LG);
+            let typing = frame(1.0, key_height(1.0));
+            // the row gets low with its key: the key ends 8 above the keyboard (design, 2 December)
+            assert_eq!(typing.key.1 + typing.key.3, H - keyboard::HEIGHT - 8.0);
+            assert_eq!(typing.window.1, H - keyboard::HEIGHT - 8.0 - size::CONTROL_MD - layout::SEAM);
+            assert_eq!(page(1.0).2, H - keyboard::HEIGHT - 8.0 - layout::STACK_LG);
+            // half way up: the key's height and its place by the keyboard's own place, nothing else
+            let half = frame(0.5, key_height(0.5));
+            assert_eq!(half.key.3, 81.0 - (81.0 - 48.0) * 0.5);
+            assert_eq!(half.key.1 + half.key.3, H - keyboard::HEIGHT * 0.5 - keyboard::foot(0.5));
         }
         // handoff/screens/home-compact-apps.json: 56 high, in the middle of its module
         let _look = dressed(&[("density", "compact")]);
-        assert_eq!(frame(false, key_height(false)).key, (12.0, 719.5, 336.0, 56.0));
-        assert_eq!(frame(false, key_height(false)).window, (170.0, 703.0));
+        assert_eq!(frame(0.0, key_height(0.0)).key, (12.0, 719.5, 336.0, 56.0));
+        assert_eq!(frame(0.0, key_height(0.0)).window, (170.0, 703.0));
     }
 
     /// Round 17, handoff/screens/notes-typing.json: over the keyboard the key is a control high.
@@ -1207,18 +1225,18 @@ mod tests {
     fn over_the_keyboard_the_large_key_is_a_control_high() {
         let _look = dressed(&[]);
         let mut notes = fresh("typing");
-        // (at 0.19 the room under the deck is 8 while the keyboard is up: 4 lower than in round 17)
-        assert_eq!(frame(true, key_height(true)).key, (12.0, 495.5, 336.0, 48.0));
+        // (handoff/screens/notes-typing.json, 2 December: the key at 512, 8 above the keyboard)
+        assert_eq!(frame(1.0, key_height(1.0)).key, (12.0, 512.0, 336.0, 48.0));
         notes.typing = true;
-        notes.aim_key();
-        assert!(notes.key_high.moving() && notes.key_high.target == size::CONTROL_MD);
-        // in a note the keyboard is up too, but the key is the list's: it waits at its own height
+        notes.keys.stand();
+        assert_eq!(notes.frame(true).key, (12.0, 512.0, 336.0, 48.0));
+        // in a note the keyboard is up too, but the key is the list's: it keeps its own height
         notes.typing = false;
         notes.open(0);
         notes.pane = None;
         notes.typing = true;
-        notes.aim_key();
-        assert_eq!(notes.key_high.target, fp::look().key);
+        notes.keys.stand();
+        assert_eq!(notes.frame(true).key.3, fp::look().key);
     }
 
     #[test]
@@ -1248,8 +1266,8 @@ mod tests {
         // handoff/screens/look-large-type-notes.json
         let _look = dressed(&[("typeScale", "large")]);
         let notes = fresh("large");
-        assert_eq!(frame(false, key_height(false)).search, 116.0);
-        assert_eq!(frame(false, key_height(false)).window.0, 180.0);
+        assert_eq!(frame(0.0, key_height(0.0)).search, 116.0);
+        assert_eq!(frame(0.0, key_height(0.0)).window.0, 180.0);
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
         assert_eq!(heights, [84.0, 68.0, 68.0]);
         assert_eq!(baseline(&notes.fonts, fp::t().heading) - baseline(&notes.fonts, fp::t().fine), 10.0);
