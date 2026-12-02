@@ -810,9 +810,9 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit(&rb, fg_pm4_pkt4(A6XX_GRAS_A2D_BLT_CNTL, 7u));
     rb_emit(&rb, 0x00f03000u); /* solid_color=0 */
     rb_emit(&rb, 0u);
-    rb_emit(&rb, GPU_W - 1u);
+    rb_emit(&rb, (GPU_W - 1u) << 8); /* GRAS_A2D_SRC_XMAX (s16.8) */
     rb_emit(&rb, 0u);
-    rb_emit(&rb, GPU_H - 1u);
+    rb_emit(&rb, (GPU_H - 1u) << 8); /* GRAS_A2D_SRC_YMAX (s16.8) */
     rb_emit(&rb, 0x00000000u);
     rb_emit(&rb, ((GPU_H - 1u) << 16) | (GPU_W - 1u));
     rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_BLT_CNTL, 2u));
@@ -1281,9 +1281,9 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     rb_emit(&rb, fg_pm4_pkt4(A6XX_GRAS_A2D_BLT_CNTL, 7u));
     rb_emit(&rb, 0x00f03000u);
     rb_emit(&rb, 0u);
-    rb_emit(&rb, GPU_W - 1u);
+    rb_emit(&rb, (GPU_W - 1u) << 8); /* GRAS_A2D_SRC_XMAX (s16.8) */
     rb_emit(&rb, 0u);
-    rb_emit(&rb, GPU_H - 1u);
+    rb_emit(&rb, (GPU_H - 1u) << 8); /* GRAS_A2D_SRC_YMAX (s16.8) */
     rb_emit(&rb, 0x00000000u);
     rb_emit(&rb, ((GPU_H - 1u) << 16) | (GPU_W - 1u));
     rb_emit(&rb, fg_pm4_pkt4(A6XX_RB_A2D_BLT_CNTL, 2u));

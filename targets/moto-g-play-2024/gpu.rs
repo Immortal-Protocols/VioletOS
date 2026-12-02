@@ -584,9 +584,9 @@ impl Gpu {
         self.rb_emit(pm4_pkt4(A6XX_GRAS_A2D_BLT_CNTL, 7));
         self.rb_emit(0x00f0_3000); // solid_color=0, fmt=0x30, mask=0xf
         self.rb_emit(0);
-        self.rb_emit(SCREEN_W - 1);
+        self.rb_emit((SCREEN_W - 1) << 8); // GRAS_A2D_SRC_XMAX (s16.8 fixed point)
         self.rb_emit(0);
-        self.rb_emit(h - 1);
+        self.rb_emit((h - 1) << 8);        // GRAS_A2D_SRC_YMAX (s16.8 fixed point)
         self.rb_emit(0);
         self.rb_emit(((h - 1) << 16) | (SCREEN_W - 1));
 
