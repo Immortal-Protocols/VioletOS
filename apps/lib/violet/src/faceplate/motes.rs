@@ -1,22 +1,40 @@
-//! Motes (round 17; os/motes.js in the Faceplate reference, ported as written): the two
-//! sides of the two voices, said with dust. The agent at the left in accent, you at the
-//! right in ink. One field for both sides: the width of the screen, 96 high from the top
-//! edge. One loop over one array of at most 900 motes (about 200 most of the time), each a
-//! small filled square, two flat colours.
+//! Motes (round 19 as corrected the same evening; os/motes.js in the Faceplate reference,
+//! ported as written): dust that lies along the edge of the screen in each top corner. The
+//! agent at the left in accent, you at the right in the ink of the ground. One field for
+//! both: the width of the screen, 128 high from the top edge, over whatever is under it.
 //!
-//! At rest each corner keeps a slow swirl; a voice blows its corner out along the top edge
-//! (a syllable a puff, a pause a gap); while the agent thinks its corner turns as a vortex;
-//! while the island is pulled every mote is drawn toward it; a finger parts them.
+//! Every grain belongs to the edge: its home is a place along it (`s`: counted from the
+//! middle of the corner's arc, positive along the top, negative down the side) and a depth
+//! in from it (`d`), both drawn from exponential laws when the field is made, so the edge
+//! itself is always the densest place. A grain sways about its home by itself; the band's
+//! depth rises and falls like dunes; a voice runs along the edge from the corner outward
+//! and swells the band. The dust keeps to the edge's own room (26 in from the top, 8 in
+//! from the side, between the two round the corner) and goes out toward that limit, so it
+//! never lies over what an application shows. It does not answer a touch.
+//!
+//! Drawn point by point: each grain adds a little of its colour where it lies, shared
+//! between the four device pixels it lies between. Two flat colours.
 use super::SCALE;
 use crate::{Canvas, Color};
 
-const N: usize = 900;
-/// Motes a second kept in a corner at rest, and while thinking; the swirl's middle, from the corner.
-const REST: f32 = 16.0;
-const THINK: f32 = 64.0;
-const HOME: f32 = 19.0;
+/// Grains to a corner in the reference.
+pub const PER: usize = 14_000;
+/// How far along the top edge and down the side the grains lie (the mean of an exponential law).
+const TOP: f32 = 54.0;
+const SIDE: f32 = 30.0;
+/// Their depth in from the edge: four in five in a skin, one in five in a haze behind it.
+const SKIN: f32 = 2.3;
+const HAZE: f32 = 8.5;
+/// The deepest a grain may lie: in from the top edge, in from the side.
+pub const ROOM_TOP: f32 = 26.0;
+pub const ROOM_SIDE: f32 = 8.0;
+/// What a full voice adds to the lightest grains beyond the swelling of the band.
+const LIFT: f32 = 5.0;
+const HIST: usize = 128;
 /// The height of the field.
-pub const HEIGHT: f32 = 96.0;
+pub const HEIGHT: f32 = 128.0;
+/// The radius of the screen's corners the field follows.
+pub const RADIUS: f32 = 24.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Phase {
@@ -26,239 +44,276 @@ pub enum Phase {
     Speaking,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Rest,
-    Blown,
-    Turning,
+/// One side's voice: its level, the level followed (up at `rise` a second, down at `fall`),
+/// and what that was over the last frames.
+#[derive(Clone)]
+pub(super) struct Side {
+    pub level: f32,
+    pub eased: f32,
+    hist: [f32; HIST],
+    at: usize,
 }
 
-#[derive(Clone, Copy)]
-struct Mote {
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
-    age: f32,
-    life: f32,
-    size: f32,
-    kind: Kind,
-    /// 0 the agent, at the left · 1 you, at the right.
-    side: usize,
-    alive: bool,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Source {
-    level: f32,
-    eased: f32,
-    blown: f32,
-    rest: f32,
+impl Side {
+    pub fn new() -> Self {
+        Side { level: 0.0, eased: 0.0, hist: [0.0; HIST], at: 0 }
+    }
+    pub fn follow(&mut self, dt: f32, rise: f32, fall: f32) {
+        self.eased += (self.level - self.eased) * (1.0 - (-dt * if self.level > self.eased { rise } else { fall }).exp());
+        self.at = (self.at + 1) % HIST;
+        self.hist[self.at] = self.eased;
+    }
+    /// The level as it was when it left the corner: it runs along the edge at about 300 px a second.
+    pub fn heard(&self, along: f32) -> f32 {
+        self.hist[(self.at + HIST - ((along * 0.2) as usize).min(HIST - 1)) % HIST]
+    }
 }
 
 pub struct Motes {
-    motes: Vec<Mote>,
-    src: [Source; 2],
-    cursor: usize,
+    per: usize,
+    /// Per grain: its home along the edge and in from it, where it is now, its share of a
+    /// voice, its brightness, the pace and the phase of its sway.
+    s0: Vec<f32>,
+    d0: Vec<f32>,
+    s: Vec<f32>,
+    dp: Vec<f32>,
+    u: Vec<f32>,
+    b: Vec<f32>,
+    w: Vec<f32>,
+    ph: Vec<f32>,
+    lattice: Vec<f32>,
+    side: [Side; 2],
     t: f32,
+    born: f32,
     width: f32,
+    radius: f32,
     pub phase: Phase,
     /// How far the island is pulled down (0 to 1) and where the middle of its foot is.
     pub pull: (f32, f32, f32),
-    /// A finger on the strip, or none.
-    pub touch: Option<(f32, f32)>,
-    /// With reduced motion no motes are blown: the two swirls stand for the two sides.
+    /// With reduced motion the sway and the dunes run at a quarter.
     pub reduced: bool,
-    seed: u32,
+    /// What the grains have added to each device pixel (0 to 255), and whose colour it has.
+    sum: Vec<f32>,
+    whose: Vec<u8>,
+}
+
+struct Random(u32);
+impl Random {
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 >> 8) as f32 / (1u32 << 24) as f32
+    }
+    fn expo(&mut self, mean: f32) -> f32 {
+        -(1.0 - self.next() * 0.97).ln() * mean
+    }
 }
 
 impl Motes {
-    /// A field as wide as the screen (logical pixels).
+    /// A field as wide as the screen (logical pixels), with the reference's number of grains.
     pub fn new(width: f32) -> Self {
-        let none = Mote { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, age: 0.0, life: 1.0, size: 1.0, kind: Kind::Rest, side: 0, alive: false };
-        Self { motes: vec![none; N], src: [Source::default(); 2], cursor: 0, t: 0.0, width, phase: Phase::Idle, pull: (0.0, 0.0, 0.0), touch: None, reduced: false, seed: 0x9e37_79b9 }
+        Self::with(width, RADIUS, PER, 0x9e37_79b9)
     }
 
-    /// 0 … 1, as Math.random in the reference (which is not seeded either).
-    fn random(&mut self) -> f32 {
-        self.seed ^= self.seed << 13;
-        self.seed ^= self.seed >> 17;
-        self.seed ^= self.seed << 5;
-        (self.seed >> 8) as f32 / 16_777_216.0
+    /// The same with another corner radius or fewer grains (the handset draws as many as it
+    /// can at 60 frames a second; the look needs thousands, not hundreds).
+    pub fn with(width: f32, radius: f32, per: usize, seed: u32) -> Self {
+        let mut r = Random(seed | 1);
+        let n = per * 2;
+        let lattice = (0..64 * 64).map(|_| r.next()).collect();
+        let (mut s0, mut d0, mut u, mut b, mut w, mut ph) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for _ in 0..n {
+            // shared out so the field is as dense on both sides of the corner's middle
+            let s = if r.next() < TOP / (TOP + SIDE) { r.expo(TOP) } else { -r.expo(SIDE) };
+            let mean = if r.next() < 0.8 { SKIN } else { HAZE };
+            // a little deeper where the corner is
+            d0.push(0.35 + r.expo(mean) * (1.0 + 1.1 * (-s.abs() / 38.0).exp()));
+            s0.push(s);
+            u.push(r.next().powf(2.4));
+            b.push(0.35 + 0.65 * r.next().powf(1.5));
+            w.push(0.35 + r.next() * 0.9);
+            ph.push(r.next() * 6.2832);
+        }
+        let (pw, phh) = ((width * SCALE).round() as usize, (HEIGHT * SCALE).round() as usize);
+        Self {
+            per,
+            s: s0.clone(),
+            dp: d0.clone(),
+            s0,
+            d0,
+            u,
+            b,
+            w,
+            ph,
+            lattice,
+            side: [Side::new(), Side::new()],
+            t: 0.0,
+            born: 0.0,
+            width,
+            radius: radius.max(1.0),
+            phase: Phase::Idle,
+            pull: (0.0, 0.0, 0.0),
+            reduced: false,
+            sum: vec![0.0; pw * phh],
+            whose: vec![0; pw * phh],
+        }
+    }
+
+    /// The strip has come into view: the dust comes out of the corners and spreads along the edge.
+    pub fn start(&mut self) {
+        self.s.copy_from_slice(&self.s0);
+        self.dp.copy_from_slice(&self.d0);
+        self.born = 0.0;
+        self.side = [Side::new(), Side::new()];
     }
 
     /// The two levels of this moment, 0 to 1: the agent's voice and yours.
     pub fn push(&mut self, agent: f32, you: f32) {
-        self.src[0].level = if agent.is_finite() { agent.clamp(0.0, 1.0) } else { 0.0 };
-        self.src[1].level = if you.is_finite() { you.clamp(0.0, 1.0) } else { 0.0 };
+        self.side[0].level = if agent.is_finite() { agent.clamp(0.0, 1.0) } else { 0.0 };
+        self.side[1].level = if you.is_finite() { you.clamp(0.0, 1.0) } else { 0.0 };
     }
 
-    /// Let go of every mote.
-    pub fn clear(&mut self) {
-        for m in &mut self.motes {
-            m.alive = false;
-        }
+    /// Smooth value noise between 0 and 1, repeating every 64.
+    fn noise(&self, x: f32, y: f32) -> f32 {
+        let (xi, yi) = (x.floor(), y.floor());
+        let (fx, fy) = (x - xi, y - yi);
+        let (u, v) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+        let (xi, yi) = (xi as i32, yi as i32);
+        let (x0, x1) = ((xi & 63) as usize, ((xi + 1) & 63) as usize);
+        let (y0, y1) = (((yi & 63) as usize) << 6, (((yi + 1) & 63) as usize) << 6);
+        let (a, b, c, d) = (self.lattice[y0 | x0], self.lattice[y0 | x1], self.lattice[y1 | x0], self.lattice[y1 | x1]);
+        a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v
     }
 
-    pub fn count(&self) -> usize {
-        self.motes.iter().filter(|m| m.alive).count()
-    }
-
-    fn spawn(&mut self, side: usize, kind: Kind, e: f32) {
-        let mut found = None;
-        for _ in 0..N {
-            self.cursor = (self.cursor + 1) % N;
-            if !self.motes[self.cursor].alive {
-                found = Some(self.cursor);
-                break;
-            }
-        }
-        let Some(i) = found else { return };
-        let (dir, cx) = if side == 0 { (1.0, 0.0) } else { (-1.0, self.width) };
-        let mut m = Mote { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, age: 0.0, life: 1.0, size: 1.0, kind, side, alive: true };
-        if kind == Kind::Blown {
-            // blown out of the corner: mostly along the edge, a few a little downward
-            let a = self.random().powf(1.7) * 0.6;
-            let sp = (50.0 + 430.0 * e) * (0.5 + 0.5 * self.random());
-            m.x = cx + dir * (8.0 + self.random() * 12.0);
-            m.y = 7.0 + self.random() * 12.0;
-            m.vx = dir * a.cos() * sp;
-            m.vy = a.sin() * sp * 0.9;
-            m.life = 0.65 + self.random() * 0.8 + e * 0.5;
-            m.size = 0.8 + self.random() * (0.5 + e * 0.9);
-        } else {
-            // on a small circle in the corner
-            let r = if kind == Kind::Turning { 6.0 + self.random() * 10.0 } else { 3.0 + self.random() * 12.0 };
-            let a = self.random() * 6.283;
-            m.x = cx + dir * HOME + a.cos() * r;
-            m.y = HOME + a.sin() * r;
-            m.life = if kind == Kind::Turning { 0.9 + self.random() * 0.9 } else { 1.6 + self.random() * 1.6 };
-            m.size = 0.8 + self.random() * 0.6;
-        }
-        self.motes[i] = m;
-    }
-
-    /// Let `dt` seconds pass.
     pub fn step(&mut self, dt: f32) {
-        let dt = dt.clamp(0.0, 0.05);
         self.t += dt;
-        for s in 0..2 {
-            let thinking = s == 0 && self.phase == Phase::Thinking;
-            let src = &mut self.src[s];
-            // up at once, down slowly: a beat reads as a beat
-            src.eased += (src.level - src.eased) * (1.0 - (-dt * if src.level > src.eased { 34.0 } else { 7.0 }).exp());
-            let e = src.eased;
-            let mut born = Vec::new();
-            if self.phase != Phase::Idle {
-                src.rest += dt * if thinking { THINK } else { REST };
-                while src.rest >= 1.0 {
-                    src.rest -= 1.0;
-                    born.push((if thinking { Kind::Turning } else { Kind::Rest }, 0.0));
-                }
-            }
-            if e > 0.04 && !self.reduced {
-                src.blown += dt * (50.0 + 820.0 * e * e);
-                while src.blown >= 1.0 {
-                    src.blown -= 1.0;
-                    born.push((Kind::Blown, e));
-                }
-            }
-            for (kind, e) in born {
-                self.spawn(s, kind, e);
+        self.born = (self.born + dt / 0.8).min(1.0);
+        let calm = if self.reduced { 0.25 } else { 1.0 };
+        let t = self.t;
+        for side in 0..2 {
+            let thinking = side == 0 && self.phase == Phase::Thinking;
+            self.side[side].follow(dt, 34.0, 7.0);
+            let eased = self.side[side].eased;
+            let off = side as f32 * 9.1;
+            let (up, down) = (1.0 - (-dt * 26.0).exp(), 1.0 - (-dt * 5.5).exp());
+            for k in 0..self.per {
+                let i = side * self.per + k;
+                let along = self.s[i].abs();
+                let level = if self.phase == Phase::Idle {
+                    0.0
+                } else if thinking {
+                    0.5 + 0.5 * (t * 5.2 - along / 13.0).sin()
+                } else {
+                    self.side[side].heard(along)
+                };
+                // along the edge: each grain sways about its home at its own pace, so the field
+                // stays exactly as it was laid out; a voice draws it out a little
+                let s = self.s0[i] * (1.0 + 0.22 * eased) + (2.0 + 7.0 * self.u[i]) * (t * self.w[i] + self.ph[i]).sin() * calm * (1.0 + 0.8 * level);
+                self.s[i] = s;
+                // in from the edge: the band rises and falls like dunes, and the whole band
+                // swells with the voice, each grain by its own depth
+                let dune = 1.0 + (self.noise(s / 18.0 - t * 0.3 + off, 7.7) - 0.5) * 0.9 * calm;
+                let want = self.d0[i] * dune * (1.0 + if thinking { 0.8 } else { 2.4 } * level) + level * LIFT * self.u[i] * if thinking { 0.4 } else { 1.0 };
+                // thrown at once, sinking back slowly
+                self.dp[i] += (want - self.dp[i]) * if want > self.dp[i] { up } else { down };
             }
         }
-        let drag = (-dt * 2.3).exp();
-        let (pull, px, py) = self.pull;
-        let near = (pull * 3.0).min(1.0);
-        let (t, width, touch) = (self.t, self.width, self.touch);
-        let eased = [self.src[0].eased, self.src[1].eased];
-        for (i, m) in self.motes.iter_mut().enumerate() {
-            if !m.alive {
-                continue;
-            }
-            m.age += dt;
-            if m.age >= m.life {
-                m.alive = false;
-                continue;
-            }
-            let (dir, cx) = if m.side == 0 { (1.0, 0.0) } else { (-1.0, width) };
-            let (mut vx, mut vy) = (m.vx, m.vy);
-            if m.kind == Kind::Blown {
-                // smoke: a slow field turns each mote a little, differently in each place and at each moment
-                let f = ((m.x * 0.045 + t * 1.3 + m.side as f32 * 2.0).sin() + (m.y * 0.11 - t * 0.9).cos()) * 1.6;
-                vx += f.cos() * 46.0 * dt * dir;
-                vy += f.sin() * 46.0 * dt;
-                vy -= (m.y - 16.0) * 1.6 * dt; // it keeps to the edge: what sinks is drawn back up
-                vx *= drag;
-                vy *= drag;
-            } else {
-                // the swirl: round the corner's point and held to its circle. The thinking vortex turns faster and breathes
-                let (ox, turning) = (cx + dir * HOME, m.kind == Kind::Turning);
-                let (rx, ry) = (m.x - ox, m.y - HOME);
-                let r = rx.hypot(ry).max(1e-6);
-                let want = if turning { 9.0 + 3.5 * (t * 3.0 + i as f32).sin() } else { 9.0 };
-                let om = (if turning { 5.2 } else { 0.9 }) * dir;
-                vx = -ry * om + (rx / r) * (want - r) * 2.2;
-                vy = rx * om + (ry / r) * (want - r) * 2.2;
-                if m.kind == Kind::Rest && eased[m.side] > 0.08 {
-                    vx += dir * eased[m.side] * 160.0; // a voice from this corner takes its resting motes along
-                }
-            }
-            // (a blown mote has a speed that these change; a mote at rest is simply moved)
-            let gain = if m.kind == Kind::Blown { dt * 8.5 } else { 1.0 };
-            if near > 0.0 {
-                // pulled: into the island, and down with it
-                vx += (px - m.x) * 3.6 * near * gain;
-                vy += (py - m.y) * 3.6 * near * gain;
-            }
-            if let Some((tx, ty)) = touch {
-                // a finger parts them
-                let (dx, dy) = (m.x - tx, m.y - ty);
-                let d2 = dx * dx + dy * dy;
-                if d2 < 1600.0 {
-                    let d = d2.sqrt().max(1e-6);
-                    let k = (1.0 - d / 40.0) * 420.0 * gain;
-                    vx += dx / d * k;
-                    vy += dy / d * k;
-                }
-            }
-            m.x += vx * dt;
-            m.y += vy * dt;
-            if m.y < 1.0 {
-                m.y = 1.0;
-                vy = vy.abs() * 0.3;
-            }
-            if m.kind != Kind::Blown {
-                // a mote at rest has no speed of its own: it is placed anew each moment
-                vx = 0.0;
-                vy = 0.0;
-            }
-            m.vx = vx;
-            m.vy = vy;
+    }
+
+    /// Where a grain at `s` along the edge and `d` in from it lies, from the left corner.
+    fn place(&self, s: f32, d: f32) -> (f32, f32) {
+        let r = self.radius;
+        let arc = r * core::f32::consts::FRAC_PI_4;
+        if s > arc {
+            (r + (s - arc), d)
+        } else if s < -arc {
+            (d, r + (-s - arc))
+        } else {
+            let th = core::f32::consts::FRAC_PI_4 + s / r;
+            (r - th.cos() * (r - d), r - th.sin() * (r - d))
+        }
+    }
+
+    /// The deepest a grain at `s` may lie: deeper along the top than down the side, and
+    /// between the two round the corner.
+    fn room(&self, s: f32) -> f32 {
+        let arc = self.radius * core::f32::consts::FRAC_PI_4;
+        if s > arc {
+            ROOM_TOP
+        } else if s < -arc {
+            ROOM_SIDE
+        } else {
+            ROOM_SIDE + (ROOM_TOP - ROOM_SIDE) * ((s + arc) / (2.0 * arc))
         }
     }
 
     /// Draw the field with its top left at (0, top) in logical pixels, over whatever is there.
-    pub fn draw(&self, cv: &mut Canvas, top: f32, accent: Color, ink: Color) {
-        for m in self.motes.iter().filter(|m| m.alive) {
-            let u = m.age / m.life;
-            let blown = m.kind == Kind::Blown;
-            // it comes quickly and goes slowly
-            let a = if u < 0.12 { u / 0.12 } else { 1.0 - (u - 0.12) / 0.88 };
-            // nothing is cut at the foot of the field: it thins out
-            let foot = if m.y > HEIGHT - 24.0 { ((HEIGHT - m.y) / 24.0).max(0.0) } else { 1.0 };
-            let z = m.size * if blown { 0.75 + 0.5 * (1.0 - u) } else { 1.0 };
-            let alpha = (a * if blown { 0.95 } else { 0.62 } * foot).clamp(0.0, 1.0);
-            if alpha <= 0.0 {
-                continue;
+    pub fn draw(&mut self, cv: &mut Canvas, top: f32, accent: Color, ink: Color) {
+        if self.phase == Phase::Idle {
+            return;
+        }
+        let (w, h) = ((self.width * SCALE).round() as usize, (HEIGHT * SCALE).round() as usize);
+        self.sum.iter_mut().for_each(|v| *v = 0.0);
+        let near = (self.pull.0 * 3.0).min(1.0);
+        let fade = 1.0 - ((self.pull.0 - 0.45) * 3.0).clamp(0.0, 1.0);
+        let foot = h as f32 - 24.0 * SCALE;
+        let out = 0.15 + 0.85 * self.born;
+        let t = self.t;
+        for side in 0..2 {
+            let thinking = side == 0 && self.phase == Phase::Thinking;
+            for k in 0..self.per {
+                let i = side * self.per + k;
+                let sv = self.s[i] * out;
+                let along = sv.abs();
+                // its room: the depth closes in on a limit and never passes it
+                let room = self.room(sv);
+                let d = room * (1.0 - (-(self.dp[i] * out) / room).exp());
+                let (mut x, mut y) = self.place(sv, d);
+                if side == 1 {
+                    x = self.width - x;
+                }
+                if near > 0.0 {
+                    // pulled: toward the island
+                    let k = near * 0.6 * (0.35 + 0.65 * self.u[i]);
+                    x += (self.pull.1 - x) * k;
+                    y += (self.pull.2 - y) * k;
+                }
+                let (fx, fy) = (x * SCALE, y * SCALE);
+                if fx < 0.0 || fy < 0.0 {
+                    continue;
+                }
+                let (xi, yi) = (fx as usize, fy as usize);
+                if xi + 1 >= w || yi + 1 >= h {
+                    continue;
+                }
+                let level = if thinking { 0.5 + 0.5 * (t * 5.2 - along / 13.0).sin() } else { self.side[side].heard(along) };
+                // a grain that comes near the limit of its room goes out: the field ends softly
+                let near_limit = d / room;
+                let mut alpha = 80.0 * self.b[i] * (0.7 + 0.6 * level) * fade * self.born * (1.0 - near_limit * near_limit * near_limit);
+                if fy > foot {
+                    alpha *= ((h as f32 - fy) / (24.0 * SCALE)).max(0.0);
+                }
+                let (ux, uy) = (fx - xi as f32, fy - yi as f32);
+                let p = yi * w + xi;
+                // shared between the four points it lies between
+                for (o, share) in [(p, (1.0 - ux) * (1.0 - uy)), (p + 1, ux * (1.0 - uy)), (p + w, (1.0 - ux) * uy), (p + w + 1, ux * uy)] {
+                    let add = alpha * share;
+                    if add < 1.0 {
+                        continue;
+                    }
+                    self.whose[o] = side as u8;
+                    self.sum[o] = (self.sum[o] + add).min(255.0);
+                }
             }
-            let color = if m.side == 0 { accent } else { ink };
-            let (l, t, r, b) = ((m.x - z / 2.0) * SCALE, (top + m.y - z / 2.0) * SCALE, (m.x + z / 2.0) * SCALE, (top + m.y + z / 2.0) * SCALE);
-            for py in t.floor() as i32..b.ceil() as i32 {
-                let cover_y = ((py as f32 + 1.0).min(b) - (py as f32).max(t)).clamp(0.0, 1.0);
-                for px in l.floor() as i32..r.ceil() as i32 {
-                    let cover_x = ((px as f32 + 1.0).min(r) - (px as f32).max(l)).clamp(0.0, 1.0);
-                    cv.blend(px, py, color, cover_x * cover_y * alpha);
+        }
+        let top = (top * SCALE).round() as i32;
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let a = self.sum[row + x];
+                if a >= 1.0 {
+                    cv.blend8(x as i32, top + y as i32, if self.whose[row + x] == 0 { accent } else { ink }, a as u8);
                 }
             }
         }
@@ -269,62 +324,125 @@ impl Motes {
 mod tests {
     use super::*;
 
+    const ACCENT: Color = 0xffe0_683a;
+    const INK: Color = 0xff1f_1d1c;
+
     fn run(m: &mut Motes, seconds: f32) {
         for _ in 0..(seconds * 60.0) as usize {
             m.step(1.0 / 60.0);
         }
     }
 
-    #[test]
-    fn at_rest_each_corner_keeps_a_slow_swirl() {
-        let mut m = Motes::new(360.0);
-        run(&mut m, 2.0);
-        assert_eq!(m.count(), 0, "idle: the agent is not there");
-        m.phase = Phase::Listening;
-        run(&mut m, 4.0);
-        // 16 a second in each corner, living 1.6 to 3.2 s: about 38 a corner
-        assert!((50..110).contains(&m.count()), "{}", m.count());
-        // every one within reach of its corner's point
-        assert!(m.motes.iter().filter(|x| x.alive).all(|x| {
-            let ox = if x.side == 0 { HOME } else { 360.0 - HOME };
-            (x.x - ox).hypot(x.y - HOME) < 17.0
-        }));
+    fn lit(cv: &Canvas, x: usize, y: usize) -> bool {
+        cv.px[y * 720 + x] & 0x00ff_ffff != 0
     }
 
     #[test]
-    fn a_voice_blows_its_corner_out_along_the_top_edge() {
+    fn most_grains_lie_at_the_edge_itself() {
+        let m = Motes::new(360.0);
+        let n = m.d0.len() as f32;
+        // four in five in a skin of mean 2.3 (a little deeper at the corner): well over half within 4
+        let skin = m.d0.iter().filter(|d| **d < 4.0).count() as f32 / n;
+        assert!(skin > 0.55, "{skin}");
+        // as dense on both sides of the corner's middle: the shares are 54 and 30 of 84
+        let top = m.s0.iter().filter(|s| **s > 0.0).count() as f32 / n;
+        assert!((top - 54.0 / 84.0).abs() < 0.02, "{top}");
+        // fewer and fewer along the edge: more within the first 54 than in all the rest of the top
+        let near = m.s0.iter().filter(|s| **s > 0.0 && **s < 54.0).count();
+        let far = m.s0.iter().filter(|s| **s >= 54.0).count();
+        assert!(near > far);
+    }
+
+    #[test]
+    fn idle_draws_nothing_and_a_side_has_its_own_colour() {
         let mut m = Motes::new(360.0);
-        m.phase = Phase::Speaking;
-        m.push(0.8, 0.0);
+        let mut cv = Canvas::new(720, 256);
         run(&mut m, 1.0);
-        let blown: Vec<_> = m.motes.iter().filter(|x| x.alive && x.kind == Kind::Blown).collect();
-        assert!(blown.len() > 150 && blown.iter().all(|x| x.side == 0), "{}", blown.len());
-        assert!(blown.iter().any(|x| x.x > 100.0), "it travels along the edge");
-        assert!(blown.iter().all(|x| x.y >= 1.0 && x.y < HEIGHT));
-        // with reduced motion nothing is blown
-        let mut still = Motes::new(360.0);
-        still.reduced = true;
-        still.phase = Phase::Speaking;
-        still.push(0.8, 0.0);
-        run(&mut still, 1.0);
-        assert!(still.motes.iter().all(|x| !x.alive || x.kind != Kind::Blown));
-    }
-
-    #[test]
-    fn there_are_never_more_than_nine_hundred_and_they_draw_in_two_colours() {
-        let mut m = Motes::new(360.0);
-        m.phase = Phase::Speaking;
-        m.push(1.0, 1.0);
-        run(&mut m, 3.0);
-        assert!(m.count() <= N);
-        let mut cv = Canvas::new(720, 200);
-        m.draw(&mut cv, 0.0, 0xffe0_683a, 0xff1f_1d1c);
+        m.draw(&mut cv, 0.0, ACCENT, INK);
+        assert!(cv.px.iter().all(|p| p & 0x00ff_ffff == 0), "idle: the agent is not there");
+        m.phase = Phase::Listening;
+        m.start();
+        run(&mut m, 2.0);
+        m.draw(&mut cv, 0.0, ACCENT, INK);
         let (mut warm, mut dark) = (0, 0);
-        for (i, p) in cv.px.iter().enumerate() {
-            if *p & 0x00ff_ffff != 0 {
-                if i % 720 < 360 { warm += 1 } else { dark += 1 }
+        for y in 0..256 {
+            for x in 0..720 {
+                let p = cv.px[y * 720 + x];
+                if p & 0x00ff_ffff != 0 {
+                    // the agent's dust is orange (more red than blue), yours is ink
+                    if x < 360 { warm += ((p >> 16 & 0xff) > (p & 0xff) + 20) as usize } else { dark += 1 }
+                }
             }
         }
-        assert!(warm > 100 && dark > 100);
+        assert!(warm > 2000 && dark > 2000, "{warm} {dark}");
+    }
+
+    #[test]
+    fn the_dust_keeps_to_the_room_of_the_edge_however_loud_the_voice() {
+        let mut m = Motes::new(360.0);
+        m.phase = Phase::Speaking;
+        m.start();
+        m.push(1.0, 1.0);
+        run(&mut m, 3.0);
+        let mut cv = Canvas::new(720, 256);
+        m.draw(&mut cv, 0.0, ACCENT, INK);
+        // along the top never deeper than 26 (the status bar's room is 36); down the side never
+        // further in than 8 (the margin is 12): nothing lies over what an application shows
+        for y in 0..256 {
+            for x in 0..720 {
+                let (lx, ly) = (x as f32 / 2.0, y as f32 / 2.0);
+                let inside = ly > ROOM_TOP + 1.0 && lx > ROOM_SIDE + 1.0 && lx < 360.0 - ROOM_SIDE - 1.0;
+                let corner = lx < RADIUS + 2.0 && ly < RADIUS + 2.0 || lx > 360.0 - RADIUS - 2.0 && ly < RADIUS + 2.0;
+                assert!(!(inside && !corner && lit(&cv, x, y)), "a grain at {lx} {ly}");
+            }
+        }
+        // and in silence the edge is never empty: the first rows under the top edge are lit near both corners
+        let mut m = Motes::new(360.0);
+        m.phase = Phase::Listening;
+        m.start();
+        run(&mut m, 3.0);
+        let mut cv = Canvas::new(720, 256);
+        m.draw(&mut cv, 0.0, ACCENT, INK);
+        assert!((60..200).filter(|x| lit(&cv, *x, 1) || lit(&cv, *x, 2) || lit(&cv, *x, 3)).count() > 100);
+        assert!((520..660).filter(|x| lit(&cv, *x, 1) || lit(&cv, *x, 2) || lit(&cv, *x, 3)).count() > 100);
+    }
+
+    #[test]
+    fn a_voice_swells_the_band_and_every_grain_stays_about_its_home() {
+        let mut quiet = Motes::new(360.0);
+        quiet.phase = Phase::Listening;
+        quiet.start();
+        run(&mut quiet, 2.0);
+        let mut loud = Motes::new(360.0);
+        loud.phase = Phase::Listening;
+        loud.start();
+        loud.push(0.0, 1.0);
+        run(&mut loud, 2.0);
+        let mean = |m: &Motes, side: usize| m.dp[side * PER..(side + 1) * PER].iter().sum::<f32>() / PER as f32;
+        assert!(mean(&loud, 1) > mean(&quiet, 1) * 2.0, "{} {}", mean(&loud, 1), mean(&quiet, 1));
+        // the agent's side heard nothing
+        assert!((mean(&loud, 0) - mean(&quiet, 0)).abs() < 0.2);
+        // a grain sways about its home by at most 2 + 7 u, times 1.8 with a full voice
+        for i in 0..loud.s.len() {
+            let home = loud.s0[i] * (1.0 + 0.22 * loud.side[i / PER].eased);
+            assert!((loud.s[i] - home).abs() <= (2.0 + 7.0 * loud.u[i]) * 1.8 + 0.01);
+        }
+    }
+
+    #[test]
+    fn the_dust_comes_out_of_the_corner_and_goes_when_the_island_is_pulled() {
+        let mut m = Motes::new(360.0);
+        m.phase = Phase::Listening;
+        m.start();
+        m.step(1.0 / 60.0);
+        let mut cv = Canvas::new(720, 256);
+        m.draw(&mut cv, 0.0, ACCENT, INK);
+        // just arrived: scaled to 0.15, nothing as far as 120 along the top yet
+        assert!((0..256).all(|y| !lit(&cv, 2 * 120, y)));
+        run(&mut m, 2.0);
+        m.pull = (0.8, 180.0, 60.0);
+        let mut cv = Canvas::new(720, 256);
+        m.draw(&mut cv, 0.0, ACCENT, INK);
+        assert!(cv.px.iter().all(|p| p & 0x00ff_ffff == 0), "gone from 0.78");
     }
 }

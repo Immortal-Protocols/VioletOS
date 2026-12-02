@@ -259,8 +259,8 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         Page::AgentLook => vec![
             seg("agentLook", "Its voice is drawn as", Some("The agent is orange. Your own voice is ink.")),
             // (round 17: six forms, as a list, in the reference's order)
-            pick("agentForm", "At the top it is", ["motes", "voices", "line", "orb", "ring", "grain"].iter().map(|o| o.to_string()), s.get("agentForm")),
-            Part::Note("Motes: fine particles in the two top corners, the agent at the left in orange, you at the right. Voices: two voices, left and right. Or one line, or one figure of fine points that a voice runs over: a sphere, a ring of dust, a ball in halftone."),
+            pick("agentForm", "At the top it is", ["motes", "edge", "voices", "line", "orb", "ring", "grain"].iter().map(|o| o.to_string()), s.get("agentForm")),
+            Part::Note("Motes: dust that lies along the edge in the two top corners, the agent at the left in orange, you at the right; a voice lifts it. Edge: the same two sides as rows of dots along the edge. Voices: two voices, left and right. Or one line, or one figure of fine points that a voice runs over: a sphere, a ring of dust, a ball in halftone."),
             seg("agentShade", "The tone of its screen", None),
         ],
         Page::Parts => vec![
