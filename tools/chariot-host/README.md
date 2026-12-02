@@ -24,8 +24,12 @@ A binary rollback retains database and file changes. Use additive schema changes
 
 ## Trial results
 
-The live test account’s dedicated x86-64 Chariot served two independently built binaries. Both HTTPS routes read the profile and file written by the other. Scorekeeper answered continuously during the Sketch Feed upgrade. Retrying the same release returned the same digest. An unapproved binary and an unhealthy approved candidate both left the selected route serving. The trial’s SQLite backup and file also opened through both apps on a separate local host.
+The live test account’s dedicated x86-64 Chariot served two independently built binaries. Both HTTPS routes read the profile and file written by the other. Scorekeeper answered continuously during the Sketch Feed upgrade. Retrying the same release returned the same digest. An unapproved binary and an unhealthy approved candidate both left the selected route serving. The host rejected a truncated upload before activation and acknowledged the intact retry. The trial’s SQLite backup and file also opened through both apps on a separate local host.
 
 After explicit hibernation, an HTTPS GET returned 503 and the CLI still reported the host hibernating. An authenticated Chariot message woke the host. Both routes, the profile and the file returned. A production phone-only wake path remains an upstream or companion integration requirement.
 
 `make test-unit` exercises the router, release persistence, repository binding and failure recovery using local sockets. The same trial runs against real native Rust binaries by setting `VIOLET_SKETCH_BINARY`, `VIOLET_SCORE_BINARY` and `VIOLET_UPGRADE_BINARY` when invoking `python3 tools/chariot-host/test_host.py`. The isolated launcher also ran in a disposable AArch64 Linux VM.
+
+The Moto G Pure received the HTTPS-capable Python runtime and trial apps over its existing encrypted pairing. Refusing or timing out on the network prompt returned a recoverable permission error. After consent, it posted a record over HTTPS (201) and retrieved it (200). An independent Mac client retrieved the same record. Both AArch64 and ARMv7 runtime packages passed their ELF and size checks. The second supported handset still needs a physical cross-phone trial.
+
+A typed request to Rose built a Python Scorekeeper client and cross-compiled its Rust server in the app’s scoped workspace. The restricted pod refused the newly generated binary’s digest. The paired install succeeded against the previously verified Scorekeeper route, and Rose reported both outcomes. Python-first remains opt-in pending a host for arbitrary isolated releases and verification on both phones.
