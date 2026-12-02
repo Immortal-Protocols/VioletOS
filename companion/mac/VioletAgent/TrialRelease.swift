@@ -121,8 +121,9 @@ final class TrialRelease {
         process = p
         return """
         This session is the shared Chariot trial for \(repository), app \(app). Work in this app's folders on every edit.
-        Build its Rust backend using ./build-server \(app) \(arch). Deploy its binary with ./release BINARY --channel \(name).
-        Use the returned HTTPS URL with VIOLET_APP_BASE_URL=URL ./build \(app). Keep the repository reusable using the URL placeholder.
+        When creating or changing its Rust backend, use ./build-server \(app) \(arch), then ./release BINARY --channel \(name).
+        For a client-only edit to an app with a working backend, reuse its deployed route at \(url). Skip building and releasing its server.
+        Use VIOLET_APP_BASE_URL=URL ./build \(app) and install the client. Keep the repository reusable using the URL placeholder.
         Prefer Python for new phone clients, respect an explicit request for Rust and retain the client language on edits.
         Use install_app and report the release and phone install results separately. Publish only on an explicit user request through Rose.
         """
