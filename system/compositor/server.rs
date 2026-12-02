@@ -664,6 +664,7 @@ impl Display {
             return Message::error(DENIED);
         }
         let r = Rect::new(m.value & 0xffff, m.value >> 16, m.arg & 0xffff, m.arg >> 16);
+        hw.set_open_gpu_dma(buf, m.data[1] != 0);
         let before = self.comp.budget.frames;
         match self.comp.present_open(hw, OPEN, r, buf) {
             Ok(_) => {

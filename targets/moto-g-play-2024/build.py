@@ -89,7 +89,7 @@ def find_rustc(target):
     sys.exit(f"No rustc with target {target}: run `rustup target add {target}`")
 
 
-def build_kernel(out, timeout_sec=0):
+def build_kernel(out, timeout_sec=0, cores=8):
     """Build seL4 17.0.0 AArch64 for fogona with linux-svc + ellis-timer + fogona-reset patches."""
     parent = module("violet_kernel_build", REPO / "kernel/sel4/build.py")
     ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
@@ -155,6 +155,11 @@ def build_kernel(out, timeout_sec=0):
         f"#pragma once\n#undef VIOLET_FOGONA_EL1_TIMEOUT_TICKS\n#define VIOLET_FOGONA_EL1_TIMEOUT_TICKS {el1_ticks}\n".encode(),
     )
     kernel = out / "kernel"
+    cache = kernel / "CMakeCache.txt"
+    if cache.is_file():
+        m = re.search(r"^KernelMaxNumNodes:[^=]*=(\d+)$", cache.read_text(), re.M)
+        if not m or int(m.group(1)) != cores:
+            shutil.rmtree(kernel)
     subprocess.run(
         [
             "cmake", "-GNinja", "-S", src, "-B", kernel,
@@ -170,7 +175,7 @@ def build_kernel(out, timeout_sec=0):
             "-DKernelArmExportVCNTUser=ON",
             "-DKernelArmExportPTMRUser=OFF",
             "-DKernelAllowSMCCalls=ON",
-            "-DKernelMaxNumNodes=1",
+            f"-DKernelMaxNumNodes={cores}",
             "-DKernelRootCNodeSizeBits=16",
             "-DKernelArmHypervisorSupport=OFF",
         ],
@@ -224,7 +229,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, gpu_firmware=None, gpu_zap_dir=None):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -245,7 +250,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if not bearssl.is_dir():
         sys.exit(f"{bearssl} is missing: run `make qemu-image` once to fetch BearSSL")
 
-    kernel = build_kernel(out, timeout_sec=timeout_sec)
+    kernel = build_kernel(out, timeout_sec=timeout_sec, cores=cores)
     qemu64 = module("qemu64_image_build", REPO / "targets/qemu64/build.py")
     packages = module("violet_package_build", REPO / "image/packages/build.py")
     stack = module("qemu64_stack_build", REPO / "targets/qemu64/stack.py")
@@ -264,7 +269,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     defines = [
         "-DNDEBUG",
         f"-DROOT_BYTES={ROOT_BYTES:#x}",
-        "-DVIOLET_CORES=1",
+        f"-DVIOLET_CORES={cores}",
         "-DVIOLET_QEMU",
         "-DVIOLET_FOGONA",
         f"-DVIOLET_FOGONA_TIMEOUT_SEC={timeout_sec}",
@@ -293,6 +298,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         defines.append("-DFOGONA_AUDIO_BENCH")
     if daily_audio:
         defines.append("-DFOGONA_DAILY_AUDIO")
+    if gpu_firmware is not None:
+        defines.append("-DFOGONA_GPU")
     if wlan_firmware is not None:
         defines.append("-DFOGONA_WLAN_LOADER")
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))
@@ -334,6 +341,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         radio_backend=HERE / "radio.rs", radio_objects=radio_objects,
         audio_backend=HERE / "audio.rs" if daily_audio else None,
         camera_backend=HERE / "camera.rs",
+        gpu_backend=HERE / "gpu.rs" if gpu_firmware is not None else None,
     )
 
     # 2. Build the Supervisor root task with built-in catalog and Fogona board wiring.
@@ -386,14 +394,29 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     initfs_path = out / "initfs.cpio"
     if not (skip_initfs and initfs_path.exists()):
         saved_skip = os.environ.get("VIOLET_OPEN_SKIP")
+        saved_extra = os.environ.get("VIOLET_OPEN_EXTRA_APPS")
         if saved_skip is None:
             os.environ["VIOLET_OPEN_SKIP"] = "ladybird"
+        if gpu_firmware is not None:
+            gpu_apps = str(HERE / "gpu-apps")
+            os.environ["VIOLET_OPEN_EXTRA_APPS"] = (
+                f"{saved_extra}:{gpu_apps}" if saved_extra else gpu_apps
+            )
         try:
             from build_initfs import main as build_initfs
             build_initfs(initfs_path, arch=ARCH, bundle_python=True, compress=True)
         finally:
             if saved_skip is None:
                 os.environ.pop("VIOLET_OPEN_SKIP", None)
+            if gpu_firmware is not None:
+                if saved_extra is None:
+                    os.environ.pop("VIOLET_OPEN_EXTRA_APPS", None)
+                else:
+                    os.environ["VIOLET_OPEN_EXTRA_APPS"] = saved_extra
+        if gpu_firmware is not None:
+            built_gputest = out / "initfs-build/gputest"
+            if built_gputest.exists():
+                shutil.copy2(built_gputest, out / "gputest")
 
     # 4. Link the fogona ARM64 Image loader embedding kernel.elf, root.bin, initfs.cpio, vrk.bin,
     #    and (when extracted from stock firmware) the Chipone ICNL9916C SRAM touch firmware.
@@ -473,6 +496,20 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             path.write_bytes(data)
             audio_inc += (f'.balign 4\n.global speaker_music_{channel}\n'
                           f'speaker_music_{channel}: .incbin "{path}"\n')
+    gpu_inc = ""
+    if gpu_firmware is not None:
+        gpu_dir = Path(gpu_firmware).resolve()
+        zap_dir = Path(gpu_zap_dir).resolve() if gpu_zap_dir is not None else gpu_dir
+        for sym, base_dir, fname in (
+            ("gpu_sqe_blob", gpu_dir, "a630_sqe.fw"),
+            ("gpu_zap_mdt_blob", zap_dir, "a610_zap.mdt"),
+            ("gpu_zap_b02_blob", zap_dir, "a610_zap.b02"),
+        ):
+            fpath = base_dir / fname
+            if not fpath.is_file():
+                raise SystemExit(f"Missing Adreno 610 firmware blob: {fpath}")
+            gpu_inc += (f'.balign 16\n.global {sym},{sym}_end\n'
+                        f'{sym}: .incbin "{fpath}"\n{sym}_end:\n')
     (out / "loader-payload.S").write_text(
         '.section .payload,"a"\n'
         '.balign 16\n.global kernel_elf,kernel_elf_end\n'
@@ -486,12 +523,13 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         '.balign 16\n.global touch_fw_blob,touch_fw_blob_end\n'
         f'{touch_fw_inc}'
         '.balign 16\n.global modem_blob,modem_blob_end\n'
-        f'{modem_inc}{audio_inc}'
+        f'{modem_inc}{audio_inc}{gpu_inc}'
     )
     loader_flags = [
         cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
         "-mstrict-align", "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
+        f"-DVIOLET_CORES={cores}",
         f"-DROOT_PA={ROOT_PA:#x}ul", f"-DROOT_BYTES={ROOT_BYTES:#x}ul", f"-DROOT_ENTRY={root_entry:#x}ul",
     ]
     if wlan_firmware is not None:
@@ -506,6 +544,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         loader_flags += ["-DFOGONA_SPEAKER_GRAPH"]
     if audio_firmware is not None:
         loader_flags += ["-DFOGONA_AUDIO_PAYLOAD"]
+    if gpu_firmware is not None:
+        loader_flags += ["-DFOGONA_GPU"]
     run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
     run(loader_flags + ["-c", HERE / "loader/loader.c", "-o", "loader-main.o"])
     loader_objects = ["loader-modem.o", "loader-modem-smem.o"]
@@ -529,6 +569,9 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                  "--emit=obj", "--cfg", "fogona_speaker", "-Copt-level=s", "-Cpanic=abort", "-Ctarget-feature=+strict-align,-neon",
                  HERE / "loader/speaker.rs", "-o", "loader-speaker.o"])
             loader_objects.append("loader-speaker.o")
+    if gpu_firmware is not None:
+        run(loader_flags + ["-c", HERE / "loader/gpu.c", "-o", "loader-gpu.o"])
+        loader_objects.append("loader-gpu.o")
     run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
     run([
         ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
@@ -541,20 +584,26 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         sys.exit("fogona loader Image missing ARM64 magic")
     if wlan_firmware or audio_firmware:
         extent, = struct.unpack_from("<Q", image_bytes, 16)
-        if max(len(image_bytes), extent) > 0x44dcc000 - 0x40000000:
-            raise ValueError("loader would overlap the stock device tree")
+        fdt_pa = 0x44bdf000
+        if max(len(image_bytes), extent) > fdt_pa - 0x40000000:
+            raise ValueError(
+                f"loader extent {0x40000000 + max(len(image_bytes), extent):#x} "
+                f"would overlap live ABL FDT at {fdt_pa:#x}"
+            )
     boot_img = out / "boot.img"
     if image_bytes[64:104] != b"FGIMAGE1" + bytes(32):
         raise ValueError("missing loader build stamp")
     image_bytes = image_bytes[:72] + hashlib.sha256(image_bytes).digest() + image_bytes[104:]
     pack_boot_v4(image_bytes, boot_img)
-    print(f"fogona: built {boot_img} ({len(boot_img.read_bytes()):,} bytes, timeout={timeout_sec}s)")
+    print(f"fogona: built {boot_img} ({len(boot_img.read_bytes()):,} bytes, cores={cores}, timeout={timeout_sec}s)")
     return boot_img
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=REPO / "build/sel4/fogona")
+    p.add_argument("--cores", type=int, default=int(os.environ.get("VIOLET_CORES", "8")),
+                   help="CPU core count for seL4 SMP (1..8, default: VIOLET_CORES or 8)")
     p.add_argument("--timeout-sec", type=int, default=0,
                    help="Auto-reboot timeout in seconds (0 = disable the timeout)")
     p.add_argument("--skip-initfs", action="store_true",
@@ -566,14 +615,18 @@ def main():
     p.add_argument("--audio-bench", action="store_true", help="allow bounded microphone capture and route overrides over diagnostic USB")
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
     p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
+    p.add_argument("--gpu-firmware", type=Path, help="directory containing Adreno 610 SQE firmware (a630_sqe.fw, and default for a610_zap.{mdt,b02})")
+    p.add_argument("--gpu-zap-dir", type=Path, help="optional directory containing Motorola-signed a610_zap.{mdt,b02} (defaults to --gpu-firmware)")
     args = p.parse_args()
+    if not 1 <= args.cores <= 8:
+        p.error("--cores must be between 1 and 8")
     if args.no_radio:
         if any(getattr(args, name) is not None for name in CACHED):
             p.error("--no-radio takes no firmware")
     elif args.wlan_firmware is not None or args.audio_firmware is None:
         # The daily image, or a Wi-Fi trial: always with the audio DSP.
         daily_inputs(args)
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir)
 
 
 if __name__ == "__main__":

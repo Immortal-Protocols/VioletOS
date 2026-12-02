@@ -18,6 +18,7 @@ static void pstore_raw_putc(unsigned char c)
         n = 0;
     }
     data[n] = c;
+    __asm__ volatile("dmb ishst" ::: "memory");
     hdr[1] = n + 1;
     hdr[2] = n + 1;
     hdr[0] = PSTORE_SIG;

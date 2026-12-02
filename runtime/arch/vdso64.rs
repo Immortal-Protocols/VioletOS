@@ -133,18 +133,23 @@ const ADR_AT: usize = 5;
 const ADR: u32 = adr(10, -((CODE_AT + 4 * ADR_AT + VVAR_BYTES) as i32));
 
 /// `__kernel_clock_gettime(w0 clock, x1 ts)`. Scratch registers only
-/// (x8-x17, the flags). Index SVC is the system call.
-pub const CODE: [u32; 36] = [
+/// (x8-x17, the flags). Index SVC is the system call. Includes the 4-instruction
+/// Cortex-A73 Erratum 858921 dual-read guard on `cntvct_el0`.
+pub const CODE: [u32; 40] = [
     0x71001c1f, // cmp   w0, #7
-    0x54000408, // b.hi  syscall            (negative clocks too)
+    0x54000488, // b.hi  syscall            (negative clocks too)
     0x52801e69, // mov   w9, #SERVED (0xf3)
     0x1ac02529, // lsr   w9, w9, w0
-    0x360003a9, // tbz   w9, #0, syscall
+    0x36000429, // tbz   w9, #0, syscall
     ADR,        // adr   x10, VVAR
     0x88dffd4b, // ldar  w11, [x10]         (sequence)
     0xa940b54c, // ldp   x12, x13, [x10, #8] (hz, wall base)
     0xd5033fdf, // isb
     0xd53be04e, // mrs   x14, cntvct_el0
+    0xd53be04f, // mrs   x15, cntvct_el0    (Cortex-A73 Erratum 858921)
+    0xca0f01d0, // eor   x16, x14, x15
+    0xf260021f, // tst   x16, #(1 << 32)
+    0x9a8f11ce, // csel  x14, x14, x15, ne
     0xd50339bf, // dmb   ishld
     0xb940014f, // ldr   w15, [x10]
     0x6b0f017f, // cmp   w11, w15
@@ -172,7 +177,7 @@ pub const CODE: [u32; 36] = [
     0xd4000001, // svc   #0
     0xd65f03c0, // ret
 ];
-pub const SVC: usize = 34;
+pub const SVC: usize = 38;
 
 // ---- the image ----
 

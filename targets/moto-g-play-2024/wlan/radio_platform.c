@@ -12,9 +12,10 @@ static br_hmac_drbg_context rng;
 
 unsigned long read_counter(void)
 {
-    unsigned long count;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(count));
-    return count;
+    /* Cortex-A73 Erratum 858921 (SM6225 BIG core 3): dual-read rollover guard. */
+    unsigned long a, b;
+    __asm__ volatile("isb; mrs %0, cntvct_el0; mrs %1, cntvct_el0" : "=r"(a), "=r"(b));
+    return (((a ^ b) >> 32) & 1ul) ? a : b;
 }
 
 unsigned long read_cntfrq(void)

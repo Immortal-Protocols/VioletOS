@@ -31,6 +31,9 @@ typedef unsigned char u8;
 #ifndef ROOT_ENTRY
 #define ROOT_ENTRY 0x00100000ul
 #endif
+#ifndef VIOLET_CORES
+#define VIOLET_CORES 1
+#endif
 
 #define SCRATCH_PA   0xc5000000ul
 #define SCRATCH_SIZE 0x00900000ul
@@ -78,6 +81,8 @@ void psci_reset(void);
 u64 current_el(void);
 void drop_to_el1(void (*entry)(u64), u64 arg);
 void enter_kernel(u64, u64, u64, u64, u64, u64, u64 entry);
+long psci_cpu_on(u64 mpidr, u64 entry_pa, u64 context_id);
+void secondary_entry(void);
 
 extern const u8 kernel_elf[], kernel_elf_end[];
 extern const u8 root_bin[], root_bin_end[];
@@ -178,6 +183,53 @@ static u64 hi_l0[512] __attribute__((aligned(4096)));
 static u64 hi_l1[512] __attribute__((aligned(4096)));
 static u64 hi_l2[512] __attribute__((aligned(4096)));
 
+/* Per-core SMP boot handoff (shared with loader/head.S secondary_entry).
+ * Each CPU slot is padded to one 64-byte cache line to avoid false sharing. */
+struct fg_smp_cpu {
+    volatile u64 ready;
+    volatile u64 el;
+    volatile u64 mpidr;
+    volatile u64 midr;
+    u64 pad[4];
+};
+struct fg_smp_handoff {
+    u64 mair;
+    u64 tcr;
+    u64 ttbr0;
+    u64 ttbr1;
+    u64 k_entry;
+    u64 ui_p;
+    u64 ui_end;
+    u64 pv_off;
+    u64 ui_entry;
+    u64 pad[7];
+    struct fg_smp_cpu cpus[8];
+};
+_Static_assert(sizeof(struct fg_smp_cpu) == 64, "fg_smp_cpu must be 64B");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, mair) == 0x00, "mair offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, tcr) == 0x08, "tcr offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, ttbr0) == 0x10, "ttbr0 offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, ttbr1) == 0x18, "ttbr1 offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, k_entry) == 0x20, "k_entry offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, ui_p) == 0x28, "ui_p offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, ui_end) == 0x30, "ui_end offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, pv_off) == 0x38, "pv_off offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, ui_entry) == 0x40, "ui_entry offset");
+_Static_assert(__builtin_offsetof(struct fg_smp_handoff, cpus) == 0x80, "cpus offset");
+
+struct fg_smp_handoff fg_smp_boot __attribute__((aligned(64)));
+
+/* BIG-first logical->MPIDR map on SM6225 (Khaje):
+ *   logical 0   = 0x0   (LITTLE 0, ABL boot core: OS services + OpenRT)
+ *   logical 1   = 0x100 (BIG 0, Kryo Gold / A73: foreground app + family)
+ *   logical 2   = 0x101 (BIG 1: Storage + Camera + bg apps)
+ *   logical 3   = 0x102 (BIG 2: Radio + bg apps)
+ *   logical 4   = 0x103 (BIG 3: dedicated bg apps)
+ *   logical 5-7 = 0x1-3 (LITTLE 1-3: bg apps / idle) */
+static const u64 fg_mpidr[8] = {
+    0x0ul, 0x100ul, 0x101ul, 0x102ul, 0x103ul, 0x1ul, 0x2ul, 0x3ul,
+};
+
 #define PTE_TABLE    3ul
 #define PTE_BLOCK    1ul
 #define PTE_AF       (1ul << 10)
@@ -186,6 +238,8 @@ static u64 hi_l2[512] __attribute__((aligned(4096)));
 #define PTE_PXN      (1ul << 53)
 #define PTE_UXN      (1ul << 54)
 #define MAIR_VALUE   0x0000bbff440c0400ul
+
+static void fogona_log_osm_domain(const char *tag, u64 base);
 
 static void el1_main(u64 unused) {
     (void)unused;
@@ -207,7 +261,7 @@ static void el1_main(u64 unused) {
     hi_l0[(vgb >> 39) & 511] = (u64)hi_l1 | PTE_TABLE;
     hi_l1[(vgb >> 30) & 511] = (u64)hi_l2 | PTE_TABLE;
     for (u64 i = 0; i < 512; i++)
-        hi_l2[i] = (pgb + (i << 21)) | PTE_ATTR(4) | PTE_AF | PTE_BLOCK;
+        hi_l2[i] = (pgb + (i << 21)) | PTE_ATTR(4) | PTE_SH_INNER | PTE_AF | PTE_BLOCK;
 
     u64 mmfr0;
     __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
@@ -217,6 +271,24 @@ static void el1_main(u64 unused) {
               (16ul << 16) | (1ul << 24) | (1ul << 26) | (3ul << 28) | (2ul << 30) |
               (ips << 32) | ((((mmfr0 >> 4) & 0xf) == 2) ? (1ul << 36) : 0);
 
+    fg_smp_boot.mair = MAIR_VALUE;
+    fg_smp_boot.tcr = tcr;
+    fg_smp_boot.ttbr0 = (u64)lo_l0;
+    fg_smp_boot.ttbr1 = (u64)hi_l0;
+    fg_smp_boot.k_entry = k_entry;
+    fg_smp_boot.ui_p = ui_p;
+    fg_smp_boot.ui_end = ui_end;
+    fg_smp_boot.pv_off = pv_off;
+    fg_smp_boot.ui_entry = ui_entry;
+    for (u64 i = 0; i < 8; i++) {
+        fg_smp_boot.cpus[i].ready = 0;
+        fg_smp_boot.cpus[i].el = 0;
+        fg_smp_boot.cpus[i].mpidr = 0;
+        fg_smp_boot.cpus[i].midr = 0;
+    }
+
+    /* Invalidate all kernel/loader regions to PoC BEFORE releasing secondary cores,
+     * so core 0 never invalidates a dirty cache line written by a secondary core. */
     inv_range(k_pbase, ui_end);
     inv_range(SCRATCH_PA, SCRATCH_PA + SCRATCH_SIZE);
     inv_range(NET_PA, NET_PA + NET_SIZE);
@@ -227,7 +299,54 @@ static void el1_main(u64 unused) {
 #ifdef FOGONA_DAILY_AUDIO
     inv_range(0xc6940000ul, 0xc6980000ul);
 #endif
+#ifdef FOGONA_GPU
+    inv_range(0xf103f000ul, 0xf1040000ul);
+#endif
     inv_range((u64)lo_l0, (u64)hi_l2 + 4096);
+    inv_range((u64)&fg_smp_boot, (u64)&fg_smp_boot + sizeof(fg_smp_boot));
+    __asm__ volatile("dsb sy" ::: "memory");
+
+#if VIOLET_CORES > 1
+    {
+        u64 mpidr0 = 0, midr0 = 0;
+        __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr0));
+        __asm__ volatile("mrs %0, midr_el1" : "=r"(midr0));
+        logx("smp: target_cores ", (u64)VIOLET_CORES);
+        logx("smp: cpu0 mpidr   ", mpidr0);
+        logx("smp: cpu0 midr    ", midr0);
+        for (u64 i = 1; i < (u64)VIOLET_CORES; i++) {
+            long ret = psci_cpu_on(fg_mpidr[i], (u64)secondary_entry, i);
+            if (ret != 0) {
+                logx("smp: cpu_on idx   ", i);
+                logx("smp: cpu_on mpidr ", fg_mpidr[i]);
+                logx("smp: cpu_on err   ", (u64)ret);
+                die("psci_cpu_on failed");
+            }
+        }
+        u64 hz = read_cntfrq();
+        if (hz < 1000000ul) hz = 19200000ul;
+        u64 start = read_counter();
+        for (u64 i = 1; i < (u64)VIOLET_CORES; i++) {
+            while (!fg_smp_boot.cpus[i].ready) {
+                if (read_counter() - start > hz) {
+                    logx("smp: timeout idx  ", i);
+                    logx("smp: timeout mpidr", fg_mpidr[i]);
+                    logx("smp: timeout el   ", fg_smp_boot.cpus[i].el);
+                    logx("smp: timeout midr ", fg_smp_boot.cpus[i].midr);
+                    die("smp secondary timeout");
+                }
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            /* Pack (idx<<40 | el<<32 | midr) alongside mpidr so pstore stays compact. */
+            logx("smp: online idx   ", i);
+            logx("smp:   mpidr      ", fg_smp_boot.cpus[i].mpidr);
+            logx("smp:   midr       ", fg_smp_boot.cpus[i].midr);
+            logx("smp:   el         ", fg_smp_boot.cpus[i].el);
+        }
+        /* Re-probe BIG OSM read-only after psci_cpu_on (en flips 0 -> 1 once BIG wakes). */
+        fogona_log_osm_domain("big_on", 0x0f523000ul);
+    }
+#endif
 
     __asm__ volatile(
         "dsb sy\n"
@@ -545,6 +664,59 @@ static void boot_paged_modem(void) {
 }
 #endif
 
+static void fogona_log_osm_domain(const char *tag, u64 base) {
+    u32 en = mmio_r32(base + 0x000ul) & 1u;
+    u32 idx = mmio_r32(base + 0x920ul) & 0xffu;
+    u32 vote = mmio_r32(base + 0x704ul);
+    u32 min_l = 0, max_l = 0, prev_l = 0, lut_len = 0, cur_l = 0;
+    for (u32 i = 0; i < 12u; i++) {
+        u32 l = mmio_r32(base + 0x110ul + 0x20ul * i) & 0xffu;
+        if (!l || (i > 0u && l == prev_l)) break;
+        if (i == 0u || l < min_l) min_l = l;
+        if (l > max_l) max_l = l;
+        if (i == idx) cur_l = l;
+        prev_l = l;
+        lut_len++;
+    }
+    if (!cur_l && idx < 12u)
+        cur_l = mmio_r32(base + 0x110ul + 0x20ul * idx) & 0xffu;
+    u32 cur_mhz = (cur_l * 192u) / 10u;
+    u32 min_mhz = (min_l * 192u) / 10u;
+    u32 max_mhz = (max_l * 192u) / 10u;
+    log("osm: "); log(tag); logx(" en/idx/len ", ((u64)en << 32) | ((u64)idx << 16) | lut_len);
+    log("osm: "); log(tag); logx(" vote       ", vote);
+    log("osm: "); log(tag); logx(" mhz(c/n/x) ", ((u64)cur_mhz << 32) | ((u64)min_mhz << 16) | max_mhz);
+}
+
+static int fogona_tsens_mc(u32 sensor, int *out_mc) {
+    for (u32 tries = 0; tries < 16u; tries++) {
+        u32 v = mmio_r32(0x04411000ul + 0xa0ul + 4ul * sensor);
+        if (v & (1u << 21)) {
+            int raw = (int)(v & 0x3ffu);
+            if (raw & 0x200) raw -= 0x400;
+            *out_mc = raw * 100;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void fogona_log_clocks_and_thermals(void) {
+    fogona_log_osm_domain("little", 0x0f521000ul);
+    fogona_log_osm_domain("big   ", 0x0f523000ul);
+    logx("tsens: srot_ver   ", mmio_r32(0x04410000ul));
+    int big_max = -273000, big_ok = 0, little_mc = 0;
+    for (u32 s = 6u; s <= 9u; s++) {
+        int mc = 0;
+        if (fogona_tsens_mc(s, &mc)) {
+            if (!big_ok || mc > big_max) big_max = mc;
+            big_ok = 1;
+        }
+    }
+    if (big_ok) logx("tsens: big_mc     ", (u32)big_max);
+    if (fogona_tsens_mc(12u, &little_mc)) logx("tsens: little_mc  ", (u32)little_mc);
+}
+
 void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     (void)entry_ticks;
     loader_base = img0;
@@ -554,6 +726,7 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     logx("loader: FDT       ", fdt);
     logx("loader: image     ", img0);
     logx("loader: image_end ", img1);
+    fogona_log_clocks_and_thermals();
 
 #ifdef FOGONA_WLAN_LOADER
     volatile struct FgWlanHandoff *wlan = (void *)(uintptr_t)FG_WLAN_HANDOFF;
@@ -619,6 +792,10 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     fast_zero(0xc6940000ul, 0x40000ul);
     extern u32 fogona_fastrpc_map(void);
     logx("fastrpc: SMMU SID 0x1c3..7 map ", fogona_fastrpc_map());
+#endif
+#ifdef FOGONA_GPU
+    extern void fogona_gpu_init(void (*)(const char *, u64));
+    fogona_gpu_init(logx);
 #endif
     u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);
     extern const u8 fogona_image_stamp[];

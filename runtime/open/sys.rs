@@ -58,6 +58,15 @@ pub fn timer_ready() -> bool {
     TIMER.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the supervisor granted a GPU service capability in `SLOT_GPU`.
+pub fn gpu_probe() -> bool {
+    if copy(SLOT_PROBE, SLOT_GPU).is_err() {
+        return false;
+    }
+    delete(SLOT_PROBE);
+    true
+}
+
 /// Whether the supervisor gave us the timer and it fires: arm it for a
 /// millisecond and watch the notification for up to 50.
 pub fn timer_selftest() -> bool {
@@ -161,6 +170,8 @@ pub const SLOT_POOL: u32 = 16;
 /// Display's endpoint (system/compositor/server.rs): presents, touches and
 /// the trusted UI (trusted_ui.rs).
 pub const SLOT_DISPLAY: u32 = 14;
+/// Optional isolated GPU service endpoint (services/gpu, component 30).
+pub const SLOT_GPU: u32 = 28;
 /// Slots this process fills itself.
 pub const SLOT_FAULT_EP: u32 = 8;
 // The CSpace's size (CNODE_BITS, SLOTS: one capability for every pool
@@ -185,6 +196,7 @@ pub const LOG_PAGE: usize = 0x0900_0000;
 /// its own window with this process is FILES_WINDOW (datalink.rs).
 pub const STORAGE_WINDOW: usize = 0x0913_0000;
 pub const FILES_WINDOW: usize = 0x091b_0000;
+pub const GPU_WINDOW: usize = 0x091c_0000;
 pub const INITFS: usize = 0x1000_0000;
 pub const INITFS_BYTES: usize = 0x0600_0000;
 pub const POOL_VA: usize = 0x2000_0000;
