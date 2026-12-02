@@ -108,9 +108,18 @@ fn rmw(addr: usize, mask: u32, val: u32) {
 }
 
 fn ticks() -> u64 {
-    let t: u64;
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) t, options(nostack, preserves_flags)) };
-    t
+    // Cortex-A73 Erratum 858921 (SM6225 BIG core 2).
+    let (a, b): (u64, u64);
+    unsafe {
+        core::arch::asm!(
+            "mrs {a}, cntvct_el0",
+            "mrs {b}, cntvct_el0",
+            a = out(reg) a,
+            b = out(reg) b,
+            options(nostack, preserves_flags)
+        )
+    };
+    if ((a ^ b) >> 32) & 1 != 0 { a } else { b }
 }
 fn delay_us(us: u32) {
     // 19.2 MHz counter -> ~20 ticks/us

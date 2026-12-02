@@ -29,11 +29,15 @@
 
 enum {
   FG_PA_TLMM_GPIO80 = 0x00550000u,
+  FG_PA_TSENS_SROT  = 0x04410000u,
+  FG_PA_TSENS_TM    = 0x04411000u,
   FG_PA_QUP_SPI0    = 0x04a80000u,
   FG_PA_DWC3_C000   = 0x04e0c000u,
   FG_PA_DWC3_D000   = 0x04e0d000u,
   FG_PA_QSCRATCH    = 0x04ef8000u,
   FG_PA_IMEM        = 0x0c125000u,
+  FG_PA_OSM_LITTLE  = 0x0f521000u,
+  FG_PA_OSM_BIG     = 0x0f523000u,
   FG_PA_FB          = 0x5c000000u,
   FG_PA_LOG         = 0xaf000000u,
   FG_PA_NET         = 0xc4000000u,
@@ -58,6 +62,10 @@ enum {
   FG_VA_OPEN_LOG    = 0x0e010000u,
   FG_VA_TOUCH_MBOX  = 0x0e011000u,
   FG_VA_LOG         = 0x0e020000u,
+  FG_VA_OSM_LITTLE  = 0x0e070000u,
+  FG_VA_OSM_BIG     = 0x0e071000u,
+  FG_VA_TSENS_SROT  = 0x0e072000u,
+  FG_VA_TSENS_TM    = 0x0e073000u,
   FG_VA_FB_TOP      = 0x0e800000u,
 };
 
@@ -230,6 +238,7 @@ static struct device_page fg_ram_devices[] = {
 struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
 
 static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
+static volatile unsigned fg_osm_mapped, fg_tsens_mapped;
 static volatile unsigned fg_wire_stage, fg_tk_ticks, fg_started_mask;
 #ifdef FOGONA_WLAN_LOADER
 static volatile struct FgWlanHandoff *fg_wlan_status;
@@ -359,6 +368,36 @@ static unsigned fg_append_kv(unsigned char *dst, unsigned pos, unsigned cap, con
   return pos;
 }
 
+static unsigned fg_osm_read(unsigned long base, unsigned *opp_out) {
+  unsigned en = fg_rd32(base + 0x000ul) & 1u;
+  unsigned idx = fg_rd32(base + 0x920ul) & 0xffu;
+  unsigned vote = fg_rd32(base + 0x704ul);
+  unsigned cur_l = 0u, prev_l = 0u;
+  for (unsigned i = 0; i < 12u; i++) {
+    unsigned l = fg_rd32(base + 0x110ul + 0x20ul * i) & 0xffu;
+    if (!l || (i > 0u && l == prev_l)) break;
+    if (i == idx) cur_l = l;
+    prev_l = l;
+  }
+  if (!cur_l && idx < 12u)
+    cur_l = fg_rd32(base + 0x110ul + 0x20ul * idx) & 0xffu;
+  if (opp_out) *opp_out = (en << 24) | ((idx & 0xffu) << 16) | (vote & 0xffffu);
+  return en ? (cur_l * 192u) / 10u : 0u;
+}
+
+static bool fg_tsens_read_mc(unsigned sensor, int *out_mc) {
+  for (unsigned tries = 0; tries < 16u; tries++) {
+    unsigned v = fg_rd32(FG_VA_TSENS_TM + 0xa0ul + 4ul * sensor);
+    if (v & (1u << 21)) {
+      int raw = (int)(v & 0x3ffu);
+      if (raw & 0x200) raw -= 0x400;
+      *out_mc = raw * 100;
+      return true;
+    }
+  }
+  return false;
+}
+
 static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   unsigned p = 0;
   p = fg_append_str(dst, p, cap, "=== VioletOS AArch64 (fogona) ===\n");
@@ -420,6 +459,27 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   }
   p = fg_append_kv(dst, p, cap, "reboot_error ", fg_reset_error);
   p = fg_append_kv(dst, p, cap, "num_nodes    ", boot ? boot->numNodes : 0);
+  if (fg_osm_mapped) {
+    unsigned opp_l = 0, opp_b = 0;
+    p = fg_append_kv(dst, p, cap, "cpu_little_mhz ", fg_osm_read(FG_VA_OSM_LITTLE, &opp_l));
+    p = fg_append_kv(dst, p, cap, "cpu_little_opp ", opp_l);
+    p = fg_append_kv(dst, p, cap, "cpu_big_mhz    ", fg_osm_read(FG_VA_OSM_BIG, &opp_b));
+    p = fg_append_kv(dst, p, cap, "cpu_big_opp    ", opp_b);
+  }
+  if (fg_tsens_mapped) {
+    int big_max = -273000, little_mc = 0;
+    bool big_ok = false;
+    for (unsigned s = 6u; s <= 9u; s++) {
+      int mc = 0;
+      if (fg_tsens_read_mc(s, &mc)) {
+        if (!big_ok || mc > big_max) big_max = mc;
+        big_ok = true;
+      }
+    }
+    if (big_ok) p = fg_append_kv(dst, p, cap, "tsens_big_mc   ", (unsigned)big_max);
+    if (fg_tsens_read_mc(12u, &little_mc))
+      p = fg_append_kv(dst, p, cap, "tsens_little_mc ", (unsigned)little_mc);
+  }
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
@@ -1029,7 +1089,15 @@ static void fogona_wire_devices(void) {
   fg_open_log_mapped = 0;
   fg_touch_mbox_mapped = 0;
   fg_fb_top_mapped = 0;
+  fg_osm_mapped = 0;
+  fg_tsens_mapped = 0;
   fg_wire_stage = 1;
+
+  /* Read-only OSM CPUFREQ domains in Mid UT [0x0f400000, 0x0f800000), ascending. */
+  mapping = &bootstrap;
+  map_device_rights(FG_PA_OSM_LITTLE, FG_VA_OSM_LITTLE, 12, seL4_CanRead);
+  map_device_rights(FG_PA_OSM_BIG,    FG_VA_OSM_BIG,    12, seL4_CanRead);
+  fg_osm_mapped = 1;
 
 #ifdef FOGONA_WLAN_LOADER
   /* The previous generation's frame capabilities were revoked. */
@@ -1055,6 +1123,13 @@ static void fogona_wire_devices(void) {
   fg_radio_window(FG_WLAN_LOCK, PAGE, seL4_AllRights);
 #endif
   for (unsigned i = 0; i < sizeof(fg_low_devices) / sizeof(*fg_low_devices); i++) {
+    if (fg_low_devices[i].pa == 0x04804000u) {
+      /* Read-only TSENS v2.4 (SROT 0x04410000, TM 0x04411000): between PS_HOLD and RPM. */
+      mapping = &bootstrap;
+      map_device_rights(FG_PA_TSENS_SROT, FG_VA_TSENS_SROT, 12, seL4_CanRead);
+      map_device_rights(FG_PA_TSENS_TM,   FG_VA_TSENS_TM,   12, seL4_CanRead);
+      fg_tsens_mapped = 1;
+    }
 #ifdef FOGONA_WLAN_LOADER
     if (fg_low_devices[i].pa == 0x04804000u)
       fg_radio_window(FG_WLAN_RPM, 0x7000u, seL4_AllRights);

@@ -38,11 +38,19 @@ fn barrier() {
     unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) }
 }
 fn counter() -> u64 {
-    let value;
+    // Cortex-A73 Erratum 858921 (SM6225 BIG core 2): dual-read guard against
+    // ±2^32 tick glitch on 32-bit rollover (every 223.7s at 19.2 MHz).
+    let (a, b): (u64, u64);
     unsafe {
-        core::arch::asm!("mrs {}, cntvct_el0", out(reg) value, options(nostack, preserves_flags))
+        core::arch::asm!(
+            "mrs {a}, cntvct_el0",
+            "mrs {b}, cntvct_el0",
+            a = out(reg) a,
+            b = out(reg) b,
+            options(nostack, preserves_flags)
+        )
     }
-    value
+    if ((a ^ b) >> 32) & 1 != 0 { a } else { b }
 }
 
 pub struct Host {

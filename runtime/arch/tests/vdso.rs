@@ -130,7 +130,9 @@ fn vdso_image_is_found_as_musl_finds_it() {
     assert_eq!(OFFSET as i64 + CODE_AT as i64 + 20 + imm as i64, VVAR as i64, "adr x10 is the clock data");
     assert_eq!((CODE[SVC - 1], CODE[SVC]), (0xd2800e28, 0xd4000001), "mov x8, #113; svc #0");
     assert_eq!((CODE[2] >> 5) & 0xffff, SERVED, "the served clocks' mask");
-    assert_eq!((CODE[23] >> 5) & 0xffff, WALL, "the wall clocks' mask");
+    assert_eq!((CODE[27] >> 5) & 0xffff, WALL, "the wall clocks' mask");
+    // Cortex-A73 Erratum 858921 dual-read guard immediately follows mrs x14, cntvct_el0.
+    assert_eq!(&CODE[9..14], &[0xd53be04e, 0xd53be04f, 0xca0f01d0, 0xf260021f, 0x9a8f11ce]);
 }
 
 #[test]

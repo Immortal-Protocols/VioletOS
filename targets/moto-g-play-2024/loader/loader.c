@@ -657,6 +657,59 @@ static void boot_paged_modem(void) {
 }
 #endif
 
+static void fogona_log_osm_domain(const char *tag, u64 base) {
+    u32 en = mmio_r32(base + 0x000ul) & 1u;
+    u32 idx = mmio_r32(base + 0x920ul) & 0xffu;
+    u32 vote = mmio_r32(base + 0x704ul);
+    u32 min_l = 0, max_l = 0, prev_l = 0, lut_len = 0, cur_l = 0;
+    for (u32 i = 0; i < 12u; i++) {
+        u32 l = mmio_r32(base + 0x110ul + 0x20ul * i) & 0xffu;
+        if (!l || (i > 0u && l == prev_l)) break;
+        if (i == 0u || l < min_l) min_l = l;
+        if (l > max_l) max_l = l;
+        if (i == idx) cur_l = l;
+        prev_l = l;
+        lut_len++;
+    }
+    if (!cur_l && idx < 12u)
+        cur_l = mmio_r32(base + 0x110ul + 0x20ul * idx) & 0xffu;
+    u32 cur_mhz = (cur_l * 192u) / 10u;
+    u32 min_mhz = (min_l * 192u) / 10u;
+    u32 max_mhz = (max_l * 192u) / 10u;
+    log("osm: "); log(tag); logx(" en/idx/len ", ((u64)en << 32) | ((u64)idx << 16) | lut_len);
+    log("osm: "); log(tag); logx(" vote       ", vote);
+    log("osm: "); log(tag); logx(" mhz(c/n/x) ", ((u64)cur_mhz << 32) | ((u64)min_mhz << 16) | max_mhz);
+}
+
+static int fogona_tsens_mc(u32 sensor, int *out_mc) {
+    for (u32 tries = 0; tries < 16u; tries++) {
+        u32 v = mmio_r32(0x04411000ul + 0xa0ul + 4ul * sensor);
+        if (v & (1u << 21)) {
+            int raw = (int)(v & 0x3ffu);
+            if (raw & 0x200) raw -= 0x400;
+            *out_mc = raw * 100;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void fogona_log_clocks_and_thermals(void) {
+    fogona_log_osm_domain("little", 0x0f521000ul);
+    fogona_log_osm_domain("big   ", 0x0f523000ul);
+    logx("tsens: srot_ver   ", mmio_r32(0x04410000ul));
+    int big_max = -273000, big_ok = 0, little_mc = 0;
+    for (u32 s = 6u; s <= 9u; s++) {
+        int mc = 0;
+        if (fogona_tsens_mc(s, &mc)) {
+            if (!big_ok || mc > big_max) big_max = mc;
+            big_ok = 1;
+        }
+    }
+    if (big_ok) logx("tsens: big_mc     ", (u32)big_max);
+    if (fogona_tsens_mc(12u, &little_mc)) logx("tsens: little_mc  ", (u32)little_mc);
+}
+
 void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     (void)entry_ticks;
     loader_base = img0;
@@ -666,6 +719,7 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     logx("loader: FDT       ", fdt);
     logx("loader: image     ", img0);
     logx("loader: image_end ", img1);
+    fogona_log_clocks_and_thermals();
 
 #ifdef FOGONA_WLAN_LOADER
     volatile struct FgWlanHandoff *wlan = (void *)(uintptr_t)FG_WLAN_HANDOFF;
