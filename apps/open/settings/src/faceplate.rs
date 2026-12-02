@@ -898,6 +898,30 @@ mod tests {
         assert_eq!(rows.len(), table.len());
     }
 
+    /// How long one whole frame takes to draw on the processor (the software path), for
+    /// the report on smoothness: `cargo test -p settings --release -- --ignored --nocapture frame_time`.
+    #[test]
+    #[ignore]
+    fn frame_time() {
+        look::wear(Settings::default());
+        let st = Status::default();
+        let fonts = Fonts::faceplate();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        for (name, page) in [("first page", None), ("Appearance › Colours", Some("colours")), ("Appearance › Look", Some("look"))] {
+            let mut menu = Menu::new();
+            if let Some(page) = page {
+                menu.open(page);
+            }
+            menu.draw(&mut cv, &st, &fonts);
+            let start = Instant::now();
+            let frames = 200;
+            for _ in 0..frames {
+                menu.draw(&mut cv, &st, &fonts);
+            }
+            println!("Settings, {name}: {:.2} ms a frame (whole screen)", start.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        }
+    }
+
     #[test]
     fn a_search_finds_a_setting_by_its_name_and_says_where_it_is() {
         look::wear(Settings::default());

@@ -156,6 +156,14 @@ impl Pull {
         if open { self.open(velocity, false) } else { self.close(velocity) }
     }
 
+    /// Put the pull at a moment of its way, for measuring what a frame costs.
+    #[cfg(test)]
+    pub fn at(&mut self, sp: f32, go: f32) {
+        self.sp.set(sp);
+        self.go.set(go);
+        self.keyboard.set(go);
+    }
+
     /// Advance the springs. True when everything has come to rest.
     pub fn step(&mut self) -> bool {
         if self.target.is_none() {

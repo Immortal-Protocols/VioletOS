@@ -334,11 +334,11 @@ fn main() {
     let slide = |screen: &mut Screen, c: &mut Canvas, from: &Canvas, to: &Canvas, push: bool| {
         let w = violet::W;
         let h = violet::H;
-        let steps = 10;
+        // one frame for each frame of the panel, each drawn for the time that has passed
         let start = Instant::now();
         let dur = Duration::from_millis(190);
-        for step in 1..=steps {
-            let t = (step as f32 / steps as f32).clamp(0.0, 1.0);
+        loop {
+            let t = (start.elapsed().as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
             let e = 1.0 - (1.0 - t).powi(3); // ease-out cubic
             let (bg_src, fg_src, bg_off, fg_x) = if push {
                 // Outgoing menu glides -26% left; incoming subpage slides in from right
@@ -362,9 +362,11 @@ fn main() {
                 }
             }
             screen.show_all(c);
-            let target = dur.mul_f32(t);
-            if let Some(rem) = target.checked_sub(start.elapsed()) {
-                std::thread::sleep(rem);
+            if t >= 1.0 {
+                break;
+            }
+            if screen.wait_vsync().is_none() {
+                std::thread::sleep(Duration::from_millis(16));
             }
         }
     };

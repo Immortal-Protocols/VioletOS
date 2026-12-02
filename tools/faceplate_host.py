@@ -64,6 +64,7 @@ class Session:
         self.opened = []
         self.presents = 0
         self.frame_ns = []
+        self.frame_px = []
         self.catalog = catalog
         if catalog:
             (self.dir / "apps/.home").write_text("".join(f"{n}\t{t}\n" for n, t in catalog))
@@ -120,6 +121,8 @@ class Session:
                 return
             now = time.perf_counter_ns()
             self.frame_ns.append(now - last)
+            _, _, w, h = struct.unpack("<4I", data)
+            self.frame_px.append(w * h)
             last = now
             self.presents += 1
 
@@ -345,6 +348,55 @@ def compare(scene, raw, reference, out):
     return record
 
 
+# ---------------------------------------------------------------- how much is drawn, and how often
+
+def measure():
+    """Drive a few movements and report what the application presented: how many frames,
+    how far apart, and how much of the screen each one redrew. On the Mac the time between
+    frames is the host's pacing (60 a second), not the handset's drawing time: what carries
+    over to the handset is how much is redrawn, and how often."""
+    import statistics
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import faceplate_scenes as scenes_file
+
+    def run(label, app, settings, move, seconds=None):
+        session = Session(app, settings=settings, catalog=scenes_file.CATALOG)
+        try:
+            session.settle()
+            session.wait(.3)
+            start = len(session.frame_ns)
+            began = time.time()
+            move(session)
+            if seconds:
+                session.wait(seconds)
+            else:
+                session.settle(quiet=.25)
+            took = time.time() - began
+            gaps = [ns / 1e6 for ns in session.frame_ns[start + 1:]]
+            px = session.frame_px[start:]
+        finally:
+            session.close()
+        if not px:
+            print(f"{label}: nothing presented in {took:.1f} s")
+            return
+        gaps = gaps or [0]
+        ranked = sorted(gaps)
+        print(f"{label}: {len(px)} frames in {took:.1f} s · between frames median {statistics.median(gaps):.1f} ms, "
+              f"95th {ranked[int(len(ranked) * .95) - 1]:.1f} ms, longest {ranked[-1]:.1f} ms · "
+              f"redrawn per frame mean {100 * statistics.mean(px) / (W * H):.1f} %, most {100 * max(px) / (W * H):.1f} % of the screen")
+
+    still = {"fp.reduce": "on"}
+    run("Home at rest, icons moving (6 s)", "home", {}, lambda s: None, seconds=6)
+    run("Home at rest, reduced motion (6 s)", "home", still, lambda s: None, seconds=6)
+    run("Home, a tile pressed and let go beside it", "home", still, lambda s: (s.down(95, 300), s.wait(.2), s.move(95, 300), s.up(300, 700)))
+    run("Home, pulled down for search and let go", "home", still, lambda s: s.drag([(180, 300 + 6 * i) for i in range(24)]))
+    run("Home, pulled a little and let go (springs back)", "home", still, lambda s: s.drag([(180, 300 + 2 * i) for i in range(12)]))
+    run("Home, scrolled (index layout)", "home", {**still, "fp.home": "index"}, lambda s: s.drag([(180, 600 - 10 * i) for i in range(30)]))
+    run("Settings, the list scrolled", "settings", still, lambda s: s.drag([(180, 600 - 8 * i) for i in range(30)]))
+    run("Settings, a page opened", "settings", still, lambda s: s.tap(180, 582))
+    return 0
+
+
 # ---------------------------------------------------------------- scenes
 
 def scenes():
@@ -363,8 +415,11 @@ def main():
     parser.add_argument("scene", nargs="*")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--all", action="store_true")
+    parser.add_argument("--measure", action="store_true", help="drive a few movements and report frames and redrawn area")
     parser.add_argument("--faults", type=int, default=12, help="how many faults to print per scene")
     args = parser.parse_args()
+    if args.measure:
+        return measure()
     table = scenes()
     if args.list:
         print("\n".join(table))

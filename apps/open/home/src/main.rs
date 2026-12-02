@@ -614,6 +614,12 @@ fn main() {
                     } else {
                         p.draw(&mut c, &mut home, &s, &fonts);
                         screen.show(&c, pull::area());
+                        // one frame for each frame of the panel: wait for the next one to
+                        // begin instead of a timer that drifts against it (a timer where
+                        // the screen cannot say)
+                        if screen.wait_vsync().is_some() {
+                            next_pull_draw = Instant::now();
+                        }
                     }
                 }
                 continue;
@@ -735,6 +741,45 @@ fn main() {
 #[cfg(test)]
 mod preview {
     use super::ui;
+
+    /// How long one frame takes to draw on the processor (the software path), for the
+    /// report on smoothness: `cargo test -p home --release -- --ignored --nocapture frame_time`.
+    #[test]
+    #[ignore]
+    fn frame_time() {
+        use std::time::Instant;
+        use violet::{Canvas, Fonts, Rect, H, W};
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+        let fonts = Fonts::faceplate();
+        let s = state(0);
+        let mut home = super::bento::Home::new();
+        home.arrange(&s.apps);
+        let mut cv = Canvas::new(W, H);
+        let whole = Rect::new(0, 0, W as i32, H as i32);
+        home.draw(&mut cv, &fonts, &s, whole);
+        let time = |label: &str, frames: usize, mut frame: Box<dyn FnMut(usize) + '_>| {
+            let start = Instant::now();
+            for i in 0..frames {
+                frame(i);
+            }
+            println!("{label}: {:.2} ms a frame", start.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        };
+        time("Home, the whole screen drawn", 200, Box::new(|_| home.draw(&mut cv, &fonts, &s, whole)));
+        let tile = home.tile_rect(1).unwrap();
+        time("Home, one tile drawn (a press)", 2000, Box::new(|_| home.draw(&mut cv, &fonts, &s, tile)));
+        let presented = Canvas::new(W, H);
+        let mut pull = super::pull::Pull::begin(&mut home, &s, &fonts, &presented);
+        pull.follow(30.0);
+        pull.draw(&mut cv, &mut home, &s, &fonts);
+        time("Home pulled, following the finger (tiles and field moved)", 300, Box::new(|i| {
+            pull.follow(20.0 + (i % 60) as f32);
+            pull.draw(&mut cv, &mut home, &s, &fonts);
+        }));
+        time("Home making room for search (tiles receding and fading, results arriving)", 300, Box::new(|i| {
+            pull.at(1.0, 0.1 + 0.8 * (i % 30) as f32 / 30.0);
+            pull.draw(&mut cv, &mut home, &s, &fonts);
+        }));
+    }
 
     fn state(extra: usize) -> ui::State {
         let t = super::clock::parse_http_date("Thu, 26 Nov 2026 02:47:33 GMT");
