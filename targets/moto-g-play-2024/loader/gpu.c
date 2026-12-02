@@ -171,6 +171,11 @@ static int cbcr_is_on(uint32_t v) {
     return 0;
 }
 
+static void enable_cbcr_delay(uint64_t cbcr) {
+    rmw32(cbcr, 1u, 1u);
+    gpu_delay_us(10);
+}
+
 static int enable_cbcr(uint64_t cbcr, uint32_t timeout_us) {
     rmw32(cbcr, 1u, 1u);
     uint64_t wait = (gpu_cntfrq() * (uint64_t)timeout_us) / 1000000ull;
@@ -226,7 +231,7 @@ static int enable_gpucc_pll0_320mhz(void) {
 }
 
 static int gpu_power_and_clocks(void (*logx)(const char *, uint64_t), uint32_t *err_out, uint32_t *det_out) {
-    /* Step A: GCC config AHB + base votes (BEFORE touching GPUCC or MEMNOC). */
+    /* 1. GCC config AHB + base votes (BEFORE touching GPUCC or MEMNOC). */
     if (!enable_cbcr(0x01436004ul, 5000u)) { *err_out = 0x0101u; *det_out = r32(0x01436004ul); return 0; }
     rmw32(0x01479004ul, (1u << 15) | (1u << 16), (1u << 15) | (1u << 16));
     gpu_delay_us(10);
@@ -238,21 +243,17 @@ static int gpu_power_and_clocks(void (*logx)(const char *, uint64_t), uint32_t *
         while (!cbcr_is_on(r32(0x01436040ul)) && gpu_ticks() - start < wait) {}
     }
 
-    /* Step B: GPUCC probe + GDSCs (CX -> GX) + Zonda PLL0 (320 MHz) + RCGs + CBCRs.
-     * Must power up gpu_cx_gdsc & gpu_gx_gdsc BEFORE gcc_gpu_memnoc_gfx_clk (0x0143600c). */
+    /* 2. GPUCC probe keep-alive (gpu_cc_cxo_aon_clk is BRANCH_HALT_DELAY). */
     rmw32(FG_GPU_GPUCC_PA + 0x1060ul, 0x1u, 0x1u);     /* CXO AON keep-alive */
     rmw32(FG_GPU_GPUCC_PA + 0x1098ul, 0xff0u, 0xff0u); /* GMU CBCR hysteresis */
+    enable_cbcr_delay(FG_GPU_GPUCC_PA + 0x1004ul);     /* gpu_cc_cxo_aon_clk (DELAY) */
 
-    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x1004ul, 5000u)) { *err_out = 0x0201u; *det_out = r32(FG_GPU_GPUCC_PA + 0x1004ul); return 0; }
-    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x1078ul, 5000u)) { *err_out = 0x0202u; *det_out = r32(FG_GPU_GPUCC_PA + 0x1078ul); return 0; }
-
-    /* gpu_cx_gdsc (0x0599106c, status BIT(31) in 0x0599106c). */
+    /* 3. GDSCs FIRST (matching msm_kgsl enable_regulators() before kgsl_pwrctrl_clk()). */
     if (!enable_gdsc_at(FG_GPU_GPUCC_PA + 0x106cul, FG_GPU_GPUCC_PA + 0x106cul, 10000u)) {
         *err_out = 0x0203u;
         *det_out = r32(FG_GPU_GPUCC_PA + 0x106cul);
         return 0;
     }
-    /* gpu_gx_gdsc (0x0599100c, sw-reset 0x05991008, domain status BIT(31) in 0x05991508). */
     if (r32(FG_GPU_GPUCC_PA + 0x1008ul) & 1u) {
         w32(FG_GPU_GPUCC_PA + 0x1008ul, 0u);
         gpu_delay_us(2);
@@ -263,26 +264,28 @@ static int gpu_power_and_clocks(void (*logx)(const char *, uint64_t), uint32_t *
         return 0;
     }
 
+    /* 4. Zonda PLL0 (320 MHz) + RCGs (GMU 200 MHz = 0x505, GFX3D 320 MHz = 0x101). */
     if (!enable_gpucc_pll0_320mhz()) {
         *err_out = 0x0205u;
         *det_out = r32(FG_GPU_GPUCC_PA + 0x00u);
         return 0;
     }
-
-    /* RCGs: GMU 200 MHz (GPLL0/3 = 0x505), GFX3D 320 MHz (PLL0/1 = 0x101). */
     if (!config_rcg(FG_GPU_GPUCC_PA + 0x1120ul, 0x505u, 5000u)) { *err_out = 0x0206u; *det_out = r32(FG_GPU_GPUCC_PA + 0x1120ul); return 0; }
     if (!config_rcg(FG_GPU_GPUCC_PA + 0x101cul, 0x101u, 5000u)) { *err_out = 0x0207u; *det_out = r32(FG_GPU_GPUCC_PA + 0x101cul); return 0; }
 
+    /* 5. GPUCC branch clocks per verified gpucc-khaje halt_check flags. */
+    enable_cbcr_delay(FG_GPU_GPUCC_PA + 0x1078ul); /* gpu_cc_ahb_clk (DELAY) */
+    enable_cbcr_delay(FG_GPU_GPUCC_PA + 0x107cul); /* gpu_cc_crc_ahb_clk (DELAY) */
+    enable_cbcr_delay(FG_GPU_GPUCC_PA + 0x108cul); /* gpu_cc_cx_snoc_dvm_clk (DELAY) */
     if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x109cul, 5000u)) { *err_out = 0x0208u; *det_out = r32(FG_GPU_GPUCC_PA + 0x109cul); return 0; }
     if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x1098ul, 5000u)) { *err_out = 0x0209u; *det_out = r32(FG_GPU_GPUCC_PA + 0x1098ul); return 0; }
-    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x10a4ul, 5000u)) { *err_out = 0x020au; *det_out = r32(FG_GPU_GPUCC_PA + 0x10a4ul); return 0; }
-    if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x1054ul, 5000u)) { *err_out = 0x020bu; *det_out = r32(FG_GPU_GPUCC_PA + 0x1054ul); return 0; }
+    enable_cbcr_delay(FG_GPU_GPUCC_PA + 0x10a4ul); /* gpu_cc_cx_gfx3d_clk (DELAY) */
+    enable_cbcr_delay(FG_GPU_GPUCC_PA + 0x1054ul); /* gpu_cc_gx_gfx3d_clk (SKIP) */
     if (!enable_cbcr(FG_GPU_GPUCC_PA + 0x5000ul, 5000u)) { *err_out = 0x020cu; *det_out = r32(FG_GPU_GPUCC_PA + 0x5000ul); return 0; }
 
-    /* Step C: NOW enable GCC GPU NOC clocks with gpu_cx_gdsc & gpu_gx_gdsc ON. */
+    /* 6. GCC GPU NOC clocks (with CX/GX GDSCs + GPUCC AHB on). */
     if (!enable_cbcr(0x0143600cul, 5000u)) { *err_out = 0x0103u; *det_out = r32(0x0143600cul); return 0; }
-    rmw32(0x01436018ul, 1u, 1u); /* gcc_gpu_snoc_dvm_gfx_clk (halt_reg=0) */
-    gpu_delay_us(5);
+    enable_cbcr_delay(0x01436018ul); /* gcc_gpu_snoc_dvm_gfx_clk (halt_reg=0) */
 
     logx("gpu: pll0_mode    ", r32(FG_GPU_GPUCC_PA + 0x00u));
     logx("gpu: cx/gx gdsc   ", ((uint64_t)r32(FG_GPU_GPUCC_PA + 0x106cul) << 32) | r32(FG_GPU_GPUCC_PA + 0x1508ul));
