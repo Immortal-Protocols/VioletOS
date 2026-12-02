@@ -11,6 +11,8 @@ pub const DEV_SYS: &str = "/dev/violet/sys";
 pub const DEV_CAMERA: &str = "/dev/violet/camera";
 /// The microphone: `read` returns 16 kHz s16le mono samples as they arrive.
 pub const DEV_MIC: &str = "/dev/violet/mic";
+/// Biometrics control & status (Sentinel `biometrics` cap, image apps only).
+pub const DEV_BIO: &str = "/dev/violet/bio";
 
 // ---------- /dev/violet/screen ----------
 //
@@ -147,6 +149,8 @@ pub const KEY_HOME: u16 = 3;
 /// Sent to Home alone, with value 1, when the power key is held: it shows the
 /// power sheet. Short presses turn the screen off and on and reach no app.
 pub const KEY_POWER: u16 = 4;
+/// Capacitive fingerprint sensor button (down: value=1; up: x=gesture, value=hold_ms).
+pub const KEY_FINGER: u16 = 5;
 
 pub const LIFECYCLE_FOCUS_GAINED: i32 = 1;
 pub const LIFECYCLE_FOCUS_LOST: i32 = 2;

@@ -335,6 +335,9 @@ pub struct Runtime {
     pub audio: bool,
     /// The Camera service's page and frames are mapped.
     pub camera: bool,
+    /// The isolated Fingerprint service's state/command pages are mapped.
+    pub fp: bool,
+    fp_touch_seen: u32,
     pub net: net::Net,
     pub shield: ShieldPolicy,
     pub scorer: guard::ScoreLink,
@@ -584,6 +587,8 @@ impl Runtime {
             frozen_seen: 0,
             audio: false,
             camera: false,
+            fp: false,
+            fp_touch_seen: 0,
             // Radio (handset) or the emulator's host relay serves the socket
             // pages (on AArch64 to the network bridge, which this asks).
             net: net::Net::new(true),
@@ -2017,6 +2022,7 @@ impl Runtime {
                 self.meter.slowest_poll_ns = self.meter.slowest_poll_ns.max(took);
             }
             self.power_tick(now);
+            self.fp_tick();
             self.drain_touch();
             // The band, prompts, the passcode pad and the lock screen.
             self.ui_tick(now);
@@ -2550,6 +2556,7 @@ pub fn run() -> ! {
     let inventory = request(GET, INVENTORY, 0);
     rt.audio = inventory.op == OK && inventory.value & (1 << AUDIO_COMPONENT) != 0;
     rt.camera = inventory.op == OK && inventory.value & (1 << CAMERA_COMPONENT) != 0;
+    rt.fp = inventory.op == OK && inventory.value & (1 << 30) != 0;
     log!(
         "ready: {} files in /apps image, {} MiB for apps",
         rt.fs.files(),

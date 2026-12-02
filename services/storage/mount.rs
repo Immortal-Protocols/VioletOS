@@ -257,22 +257,17 @@ pub enum Caller {
     Runtime,
     /// Display, the trusted UI (system/compositor/server.rs), through its own page.
     Display,
+    /// The isolated Fingerprint service (services/fingerprint/), restricted to `.fp.db`.
+    Fingerprint,
 }
 
-/// May `who` send request `r`, with `data` bytes of data? The passcode's
-/// requests (UNLOCK with a secret, SETPIN) are Display's alone: the passcode
-/// is typed there, and the Open Runtime never has it, so it cannot guess one
-/// either. The Open Runtime keeps the boot's UNLOCK with no secret (it opens
-/// a volume that has no passcode, and makes a new one with its random
-/// bytes); Display may ask that too (it learns the key block's state), and
-/// nothing else. `Mount::serve` asks this of the request as it decoded it,
-/// once.
 pub fn may(who: Caller, r: &proto::Req, data: usize) -> bool {
     let key = r.op == proto::UNLOCK || r.op == proto::SETPIN;
     let apps = r.op == proto::APPS_SEAL || r.op == proto::APPS_CHECK || r.op == proto::DISK_INFO;
     match who {
         Caller::Display => key,
         Caller::Runtime => !key || (r.op == proto::UNLOCK && data == proto::ENTROPY) || apps,
+        Caller::Fingerprint => matches!(r.op, proto::HELLO | proto::STAT | proto::READ | proto::PUT | proto::REMOVE | proto::COMMIT),
     }
 }
 
@@ -348,7 +343,7 @@ impl Mount {
     /// (one rewritten into one in between is refused there, EINVAL).
     pub fn serve(&mut self, d: &mut Disk, win: &mut [u8], len: usize, now: u64, who: Caller) -> bool {
         let Some((r, parts)) = proto::decode(win, len) else {
-            if who == Caller::Display {
+            if who != Caller::Runtime {
                 return false;
             }
             self.lend(d, |m, _| m.vfs.serve(win, len));
@@ -357,6 +352,20 @@ impl Mount {
         let (a, b) = parts[3];
         if !may(who, &r, b - a) {
             return false;
+        }
+        if who == Caller::Fingerprint {
+            let path = &win[parts[0].0..parts[0].1];
+            let path2 = &win[parts[1].0..parts[1].1];
+            let caller_who = &win[parts[2].0..parts[2].1];
+            let ok_path = match r.op {
+                proto::HELLO | proto::COMMIT => path.is_empty(),
+                _ => path == b".fp.db",
+            };
+            if !ok_path || !path2.is_empty() || !caller_who.is_empty() {
+                return false;
+            }
+            self.lend(d, |m, _| m.vfs.serve(win, len));
+            return true;
         }
         if r.op == proto::DISK_INFO {
             win[proto::REPLY..proto::REPLY + 16].copy_from_slice(&d.card_info());
