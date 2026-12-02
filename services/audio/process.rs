@@ -4,6 +4,8 @@
 use crate::{audio_backend as board, protocol::*};
 #[path = "mic.rs"]
 mod mic;
+#[path = "protect.rs"]
+mod protect;
 #[path = "synth.rs"]
 mod synth;
 
@@ -140,6 +142,8 @@ struct Audio {
     clip_peak: u32,
     /// Samples still to skip after power-up while the ADC and DC filter settle.
     settle: u32,
+    /// Speaker-only 200 Hz HPF + smooth stereo-linked peak limiter (bypassed on headphones).
+    protect: protect::SpeakerProtect,
 }
 impl Audio {
     /// Where output goes: the jack decides unless a developer request forced it.
@@ -194,6 +198,7 @@ impl Audio {
         board::set_volume(self.level, self.to_headphones());
     }
     fn reroute(&mut self) {
+        self.protect.reset();
         if self.output_on {
             // Follow the plug. A path that is missing ends the sound.
             if self.caps & self.wanted_output() == 0 || !board::route(self.to_headphones()) {
@@ -221,6 +226,7 @@ impl Audio {
     }
     fn finish(&mut self, outcome: u32) {
         self.stream_idle_since = None;
+        self.protect.reset();
         if self.voice.take().is_some() || self.output_on {
             self.outcome = outcome;
         }
@@ -423,6 +429,7 @@ impl Audio {
                     None => self.stream_idle_since = Some(now),
                     Some(since) if now.wrapping_sub(since) >= STREAM_IDLE_MS * ms => {
                         board::stop();
+                        self.protect.reset();
                         self.output_on = false;
                         self.sound = 0;
                         self.stream_idle_since = None;
@@ -444,6 +451,7 @@ impl Audio {
             board::set_volume(self.level, self.to_headphones());
         }
         let gain = board::GAIN[self.level as usize];
+        let speaker = !self.to_headphones();
         let mut due = board::writable().min(queued as usize);
         let mut at = read;
         let mut block = [[0i16; 2]; CHUNK];
@@ -454,6 +462,9 @@ impl Audio {
                 *frame = [(i32::from(f[0]) * gain >> 15) as i16, (i32::from(f[1]) * gain >> 15) as i16];
                 at = at.wrapping_add(1);
             }
+            if speaker {
+                self.protect.process(&mut block[..n]);
+            }
             board::write(&block[..n]);
             due -= n;
         }
@@ -461,10 +472,11 @@ impl Audio {
     }
     fn pump(&mut self) {
         self.pump_stream();
+        let gain = board::GAIN[self.level as usize];
+        let speaker = !self.to_headphones();
         let Some(voice) = self.voice.as_mut() else {
             return;
         };
-        let gain = board::GAIN[self.level as usize];
         let mut due = board::writable();
         let mut block = [[0i16; 2]; CHUNK];
         while due > 0 && !voice.done() {
@@ -472,6 +484,9 @@ impl Audio {
             for frame in block[..n].iter_mut() {
                 let s = (voice.next() * gain >> 15) as i16;
                 *frame = [s, s];
+            }
+            if speaker {
+                self.protect.process(&mut block[..n]);
             }
             board::write(&block[..n]);
             due -= n;
@@ -507,6 +522,7 @@ pub fn run() -> ! {
         clip_len: 0,
         clip_peak: 0,
         settle: 0,
+        protect: protect::SpeakerProtect::new(),
     };
     // The supervisor always maps the PCM ring; it stays empty without an Open Runtime.
     audio.stream = true;
