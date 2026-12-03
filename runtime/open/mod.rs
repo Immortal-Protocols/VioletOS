@@ -2267,6 +2267,18 @@ impl Runtime {
         }
     }
 
+    /// The installed app whose program app `i` runs, if `i` is one of an
+    /// installed app's programs (not in the boot image): the Shield's owner,
+    /// which every program of a bundle shares, whatever path it was started
+    /// by (musl's loader). A browser's GPU, network and render processes may
+    /// not trace their parents back to the browser (a helper that started
+    /// them exited), but while the app is in front none of them is closed
+    /// for memory, or the page in front loses its renderer.
+    fn bundle_of(&self, i: usize) -> Option<&str> {
+        let a = self.apps[i].as_ref()?;
+        (a.new_hash && !a.owner.is_empty()).then_some(a.owner.as_str())
+    }
+
     /// The oldest ancestor of app `i` still running (lifecycle::root_of).
     fn root(&self, i: usize) -> usize {
         let index_of = |pid: u32| (0..MAX_APPS).find(|&p| pid != 0 && self.apps[p].as_ref().is_some_and(|q| q.pid == pid));
@@ -2280,12 +2292,14 @@ impl Runtime {
     fn candidates(&self, caller: Option<usize>) -> Vec<Option<lifecycle::Candidate>> {
         let now = sys::now_ns();
         let family = caller.map(|c| self.root(c));
+        let front_bundle = self.foreground.and_then(|f| self.bundle_of(f));
         (0..MAX_APPS)
             .map(|i| {
                 let app = self.apps[i].as_ref()?;
                 let f = self.life_facts(i, app, now);
                 let r = self.root(i);
-                let kept = self.foreground == Some(r) || self.home == Some(r) || Some(r) == family;
+                let kept = self.foreground == Some(r) || self.home == Some(r) || Some(r) == family
+                    || (front_bundle.is_some() && self.bundle_of(i) == front_bundle);
                 Some(lifecycle::Candidate {
                     state: lifecycle::next_state(&f, now, self.life.pressure),
                     protected: f.front || f.home || f.shield || kept || app.path == appstore::INSTALLER,
@@ -2308,7 +2322,9 @@ impl Runtime {
     /// children; only frozen and cached ones for anyone else.
     fn fault_victim_for(&self, i: usize) -> Option<usize> {
         let r = self.root(i);
-        let privileged = self.foreground == Some(r) || self.home == Some(r) || self.apps[r].as_ref().is_some_and(|a| a.path == appstore::INSTALLER);
+        let front_bundle = self.foreground.and_then(|f| self.bundle_of(f));
+        let privileged = self.foreground == Some(r) || self.home == Some(r) || self.apps[r].as_ref().is_some_and(|a| a.path == appstore::INSTALLER)
+            || (front_bundle.is_some() && self.bundle_of(i) == front_bundle);
         lifecycle::fault_victim(&self.candidates(Some(i)), privileged)
     }
 
