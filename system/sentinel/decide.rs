@@ -265,7 +265,7 @@ pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Res
         let name = rest.split('/').next().unwrap_or("");
         return if !name.starts_with('.') || image && profile.tmp.iter().any(|t| covers(t, name)) { Ok(()) } else { Err(ENOENT) };
     }
-    if path == "/data/.publish-code" {
+    if matches!(path, "/data/.publish-code" | "/data/.publish-key") {
         return if image && owner == "agent" && !write { Ok(()) } else { Err(ENOENT) };
     }
     if let Some(rest) = path.strip_prefix("/data/") {

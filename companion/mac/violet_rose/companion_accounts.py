@@ -72,20 +72,6 @@ def bundle(resources, archs):
         arch = {"x86_64": "amd64", "arm64": "arm64"}[architecture]
         bundle_github(resources, arch)
         bundle_codex(resources, {"arm64": "aarch64", "x86_64": "x86_64"}[architecture])
-        name = filename(VERSION, arch)
-        dest = resources / name
-        # Reuse a verified archive on a developer Mac or in a repeat Xcode build.
-        cached = [dest, *(Path.home() / "Library/Caches/Homebrew/downloads").glob("*--" + name)]
-        for path in cached:
-            if path.is_file():
-                data = path.read_bytes()
-                if hashlib.sha256(data).hexdigest() == PIN[arch]:
-                    if path != dest:
-                        atomic(dest, data)
-                    break
-        else:
-            data = checked(download(release_url(name, VERSION)), PIN[arch])
-            atomic(dest, data)
 
 
 def bundle_codex(resources, arch):

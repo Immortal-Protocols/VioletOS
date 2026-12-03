@@ -9,13 +9,15 @@ import sys
 
 def main():
     try:
-        code = json.load(sys.stdin)["code"]
+        request = json.load(sys.stdin)
+        code = request["code"]
+        target = ".publish-key" if request.get("kind") == "phone_key" else ".publish-code"
         if not isinstance(code, str) or not re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{32}", code):
             raise ValueError
         board = os.environ.get("VIOLET_PUBLISHER_BOARD", "ellis")
         host = {"ellis": "build/moto-package", "fogona": "build/sel4/fogona/fogona-host"}[board]
         binary = Path(__file__).resolve().parents[3] / host
-        subprocess.run([os.environ.get("VIOLET_MOTO_PACKAGE", str(binary)), "data-push=.publish-code"],
+        subprocess.run([os.environ.get("VIOLET_MOTO_PACKAGE", str(binary)), "data-push=" + target],
                        input=code.encode("ascii"), stdout=subprocess.DEVNULL, check=True, timeout=90)
     except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
         sys.exit("Publisher credential provisioning failed.")

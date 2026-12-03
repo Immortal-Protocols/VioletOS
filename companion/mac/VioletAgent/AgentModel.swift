@@ -37,7 +37,7 @@ final class AgentModel: ObservableObject {
     @Published private(set) var workspaceReady = false
     @Published private(set) var roseReady = false
     var workspaceFailed: Bool { !workspaceReady && !workspacePreparing }
-    var workspaceCanRetry: Bool { trial == nil && trialError == nil && workspaceFailed }
+    var workspaceCanRetry: Bool { workspaceFailed }
     var voiceCanStart: Bool { speechEnabled && backendKind == .rose && voiceModelsDownloaded && !roseReady && !voiceStarting }
 
     @Published var relayUp = false
@@ -193,11 +193,19 @@ final class AgentModel: ObservableObject {
     let support: URL
     let repo: URL
     let workspace: URL
-    private let trial: TrialRelease?
-    var usesChariotTrial: Bool { trial != nil }
-    private let trialError: String?
-    private var trialAccount: String?
-    private var trialRevoked = false
+    // PhoneLink delivers its connection and decrypted message callbacks on the main queue.
+    @MainActor lazy var publisher: Publisher = {
+        let client = Publisher()
+        client.send = { [weak self] in self?.link.send($0) }
+        return client
+    }()
+
+    private func disconnectPublisher() {
+        MainActor.assumeIsolated {
+            publisher.disconnect()
+            publisherAvailable = false
+        }
+    }
     // Installs and the request they answer, for timing.
     private var requestAt: Date?
     /// Each reply's full text as Rose streams it (rose_partial), by reply id. Her
@@ -247,15 +255,8 @@ final class AgentModel: ObservableObject {
         let built = URL(fileURLWithPath: ProcessInfo.processInfo.environment["VIOLET_REPO"] ?? path).standardizedFileURL
         let fallback = URL(fileURLWithPath: NSHomeDirectory() + "/VioletOS")
         repo = fm.fileExists(atPath: built.appendingPathComponent("tools/agent_build.py").path) ? built : fallback
-        do {
-            trial = try TrialRelease(repo: repo, environment: ProcessInfo.processInfo.environment)
-            trialError = nil
-        } catch {
-            trial = nil
-            trialError = error.localizedDescription
-        }
-        workspace = trial?.workspace ?? repo.appendingPathComponent("build/agent-workspace")
-        if trial == nil && trialError == nil { try? fm.createDirectory(at: workspace, withIntermediateDirectories: true) }
+        workspace = repo.appendingPathComponent("build/agent-workspace")
+        try? fm.createDirectory(at: workspace, withIntermediateDirectories: true)
         link = PhoneLink(identity: identity) { [weak self] e in self?.on(e) }
         phone = saved.phones.first
         phonesWithFirstApp = saved.phonesWithFirstApp ?? []
@@ -348,8 +349,7 @@ final class AgentModel: ObservableObject {
         }
         prepareWorkspace()
         if backendKind == .rose && !voiceModelsDownloaded { downloadVoiceModels() }
-        if trial == nil && trialError == nil { startBuilder() }
-        else { startVoiceModels() }
+        startBuilder()
     }
 
     func setupLog(_ name: String) -> URL { support.appendingPathComponent(name) }
@@ -360,32 +360,8 @@ final class AgentModel: ObservableObject {
     }
 
     private func prepareWorkspace() {
-        if let trialError {
-            workspacePreparing = false
-            workspaceState = trialError
-            codexState = "Trial builder unavailable"
-            return
-        }
         workspacePreparing = true
         workspaceState = "Preparing the app workspace…"
-        if let trial {
-            let repo = self.repo
-            DispatchQueue.global().async {
-                let result = Result { try trial.prepare(repo: repo) }
-                DispatchQueue.main.async {
-                    self.workspacePreparing = false
-                    switch result {
-                    case .success:
-                        self.workspaceReady = true
-                        self.workspaceState = "App workspace ready for " + trial.repository
-                        self.startBuilder()
-                    case .failure(let error):
-                        self.workspaceState = error.localizedDescription
-                    }
-                }
-            }
-            return
-        }
         let script = repo.appendingPathComponent("tools/agent_build.py")
         let started = Date()
         Task { @MainActor in
@@ -412,7 +388,7 @@ final class AgentModel: ObservableObject {
             builder?.stop()
             if speechEnabled && backendKind == .rose { startRose(login: nil) }
         }
-        if trialError == nil && (trial == nil || workspaceReady) { startBuilder() }
+        startBuilder()
     }
 
     func downloadVoiceModels() {
@@ -551,8 +527,7 @@ final class AgentModel: ObservableObject {
         agent = rose
         wireBackend(rose, label: "Rose")
         rose.onLocalProvider = { [weak self, weak rose] provider in
-            guard let self, let rose, self.agent === rose, self.activeLogin == nil,
-                  self.trial == nil && self.trialError == nil else { return }
+            guard let self, let rose, self.agent === rose, self.activeLogin == nil else { return }
             self.launchBuilder(instructions: Self.builderInstructions, provider: provider)
         }
         speechState = login == nil ? "Starting Rose on this Mac…" : "Starting Rose with Codex…"
@@ -700,7 +675,7 @@ final class AgentModel: ObservableObject {
             "path": ["type": "string", "description": "The path ./build printed"]],
                          "required": ["name", "title", "path"]]],
         ["type": "function", "name": "deploy_backend",
-         "description": "Deploy servers/NAME (server.py, standard-library Python) to its own Chariot agent and return its public HTTPS URL once /health answers. Redeploying keeps the server's DATA_DIR. Takes up to a few minutes.",
+         "description": "Publish servers/NAME/worker.mjs with the connected phone. Returns the revision and stable public HTTPS URL. Keep NAME and record IDs when revising the app.",
          "inputSchema": ["type": "object", "properties": [
             "name": ["type": "string", "description": "The folder in servers/ (lowercase letters, digits, hyphens)"]],
                          "required": ["name"]]],
@@ -784,14 +759,6 @@ final class AgentModel: ObservableObject {
 
     func stopBuilder() {
         builder?.stop()
-        trial?.stopBroker()
-    }
-
-    func chariotAccountChanged(to identity: String?) {
-        guard trial != nil, let trialAccount, identity != trialAccount else { return }
-        trialRevoked = true
-        stopBuilder()
-        codexState = "The Chariot account changed. Select its test target and reopen the companion."
     }
 
     private func startBuilder() {
@@ -799,29 +766,7 @@ final class AgentModel: ObservableObject {
             startLocalStack()
             return
         }
-        guard let trial else { return launchBuilder(instructions: Self.builderInstructions) }
-        Task { @MainActor in
-            let account = await CompanionAccounts.command("trial-target", arguments: [trial.agent])
-            guard !trialRevoked else { return }
-            guard account.state == "ready", let cli = account.path, let identity = account.identity else {
-                codexState = account.message ?? "Open Settings, check Chariot sign-in and reopen the companion to start the trial."
-                return
-            }
-            do {
-                try trial.bind(account: identity)
-                trialAccount = identity
-                let instructions = try trial.startBroker(cli: cli, repo: repo, releaseResult: { [weak self] success in
-                    self?.building?.backend = success
-                        ? (true, "Released \(trial.app) at \(trial.url).")
-                        : (false, "The backend release for \(trial.app) failed.")
-                    Task { @MainActor in await CompanionAccounts.shared.refresh() }
-                }, exited: { [weak self] in
-                    self?.builder?.stop()
-                    self?.codexState = "The scoped release channel stopped. Reopen the companion to restart the trial."
-                })
-                launchBuilder(instructions: "Build VioletOS phone apps following this workspace's AGENTS.md. " + instructions)
-            } catch { codexState = error.localizedDescription }
-        }
+        launchBuilder(instructions: Self.builderInstructions)
     }
 
     private func launchBuilder(instructions: String, provider: LocalCodexProvider? = nil) {
@@ -834,7 +779,6 @@ final class AgentModel: ObservableObject {
         guard let binary = executable else {
             codexState = "Install Codex CLI 0.167.1 or later."
             startVoiceModels()
-            trial?.stopBroker()
             return
         }
         let home = provider == nil ? codexHome : roseProfile.appendingPathComponent("local-builder")
@@ -842,15 +786,11 @@ final class AgentModel: ObservableObject {
         do { try login.prepare() } catch {
             codexState = "Could not prepare Codex sign-in: \(error.localizedDescription)"
             startVoiceModels()
-            trial?.stopBroker()
             return
         }
-        let tools = Self.builderTools.filter { trial == nil || $0["name"] as? String != "deploy_backend" }
-        let builder = Codex("builder", workspace: workspace, instructions: instructions, tools: tools)
-        if trial != nil { builder.trialRepo = repo }
+        let builder = Codex("builder", workspace: workspace, instructions: instructions, tools: Self.builderTools)
         builder.onStop = { [weak self, weak builder] in
             guard let self, self.builder === builder else { return }
-            self.trial?.stopBroker()
             if !self.localInkling { self.appCodex = nil; self.setAppBackend(nil, label: "") }
         }
         self.builder?.stop()
@@ -876,15 +816,12 @@ final class AgentModel: ObservableObject {
                 }
                 return
             }
-            if tool == "deploy_backend", self.trial == nil {
+            if tool == "deploy_backend" {
                 let name = args["name"] as? String ?? ""
                 let task = self.building?.task
                 if let b = self.building { self.agent.buildProgress(b.task, "Deploying the \(name) backend on Chariot.") }
-                let (repo, workspace) = (self.repo, self.workspace)
                 Task { @MainActor in
-                    let (ok, text) = await ChariotApps.deploy(name, repo: repo, workspace: workspace) { [weak self] s in
-                        DispatchQueue.main.async { self?.log(s) }
-                    }
+                    let (ok, text) = await ChariotApps.deploy(name, workspace: self.workspace, publisher: self.publisher)
                     if let task, self.building?.task == task {
                         self.building?.backend = (ok, text)
                         self.agent.buildProgress(task, text)
@@ -933,7 +870,6 @@ final class AgentModel: ObservableObject {
                     self.startVoiceModels()
                 }
                 builder.stop()
-                self.trial?.stopBroker()
             } else {
                 if provider == nil { self.codexState = "Builder ready (\(builder.model))" }
                 // Phone apps ask the same model as the builder.
@@ -1048,7 +984,7 @@ final class AgentModel: ObservableObject {
     private func offerCodex(for buildID: UUID) {
         guard let build = building, build.id == buildID, !build.cancelled,
               builder?.thread != nil,
-              trial == nil, !localInkling, activeLogin == nil,
+              !localInkling, activeLogin == nil,
               codexSignIn == .required || (!codexInstalled && codexSignIn == .checking),
               codexBuildOffers.recordOffer(at: Date()) else { return }
         if let data = try? JSONEncoder().encode(codexBuildOffers) {
@@ -1175,13 +1111,14 @@ final class AgentModel: ObservableObject {
     }
 
     func unpair() {
+        disconnectPublisher()
         link.send(["t": "unpair"])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
             link.stop()
             saved.phones = []
             Store.save(saved)
             phone = nil
-            publisherPeer = nil
+            disconnectPublisher()
             online = false
             phoneApps = []
             phoneAppsFreeBytes = nil
@@ -1198,7 +1135,7 @@ final class AgentModel: ObservableObject {
         case .relay(let up):
             relayUp = up
         case .paired(let p):
-            firstPublisherPeer = p.key
+            disconnectPublisher()
             localInvite = nil
             saved.phones = [p]
             Store.save(saved)
@@ -1219,7 +1156,7 @@ final class AgentModel: ObservableObject {
             if let session = shieldSession { Shield.shared.disconnectAgent(session) }
             shieldSession = up ? UUID() : nil
             if !up {
-                publisherPeer = nil
+                disconnectPublisher()
                 // A transfer in flight is lost with the link: fail it now rather than at its timeout.
                 let interrupted = installs
                 installs.removeAll()
@@ -1478,38 +1415,19 @@ final class AgentModel: ObservableObject {
         link.send(["t": "transcript", "who": "agent", "text": text, "final": true])
     }
 
-    @Published var publisherMessage = ""
-    private var publisherPeer: String?
-    private var firstPublisherPeer: String?
-    private var firstPublisherLink = false
-    func requestPublisherLink(firstPairing: Bool = false) {
-        guard online, let peer = phone?.key else { return }
-        publisherPeer = peer
-        firstPublisherLink = firstPairing
-        publisherMessage = "Waiting for phone credential…"
-        link.send(["t": "publisher_link_request"])
-    }
+    @Published private(set) var publisherAvailable = false
 
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
-        case "publisher_link_code":
-            guard let peer = publisherPeer, phone?.key == peer else { return }
-            publisherPeer = nil
-            let firstPairing = firstPublisherLink
-            guard let code = o["code"] as? String else {
-                publisherMessage = "This phone has no publishing code. Use its paper code instead."
-                return
-            }
-            Task {
-                do {
-                    try await Publisher.shared.link(code: code, firstPairing: firstPairing)
-                    publisherMessage = "This Mac is linked."
-                } catch { publisherMessage = error.localizedDescription }
-            }
+        case "publisher_proof":
+            guard online, let peer = phone?.key, let id = o["id"] as? String else { return }
+            MainActor.assumeIsolated { publisher.receive(peer: peer, id: id, proof: o["proof"] as? String) }
         case "hello":
-            if let peer = firstPublisherPeer, phone?.key == peer {
-                firstPublisherPeer = nil
-                if o["publisher_v1"] as? Bool == true { requestPublisherLink(firstPairing: true) }
+            if online, let peer = phone?.key, o["version"] != nil {
+                MainActor.assumeIsolated {
+                    publisher.connect(peer: peer, workspace: o["publisher_workspace"] as? String)
+                    publisherAvailable = publisher.connected
+                }
             }
             if let arch = o["arch"] as? String, ["aarch32", "aarch64"].contains(arch) { phoneArch = arch }
             if let https = o["python_https"] as? Bool { phonePythonHTTPS = https }
@@ -1621,7 +1539,7 @@ final class AgentModel: ObservableObject {
             saved.phones = []
             Store.save(saved)
             phone = nil
-            publisherPeer = nil
+            disconnectPublisher()
             online = false
         default:
             break
@@ -1735,9 +1653,7 @@ final class AgentModel: ObservableObject {
         let title = args["title"] as? String ?? name
         let path = URL(fileURLWithPath: args["path"] as? String ?? "").standardizedFileURL
         let artifact: Data?
-        if fromBuilder, let trial {
-            artifact = trial.installFile(path, app: name)
-        } else if path.path.hasPrefix(workspace.appendingPathComponent("target").path + "/") || pendingInstallAllowed(path) {
+        if path.path.hasPrefix(workspace.appendingPathComponent("target").path + "/") || pendingInstallAllowed(path) {
             artifact = try? Data(contentsOf: path)
         } else {
             artifact = nil

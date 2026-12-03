@@ -3,8 +3,14 @@ import SwiftUI
 enum AgentSetupTool {
     private static let paths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
 
+    static func withoutChariot(_ env: [String: String]) -> [String: String] {
+        env.filter { key, _ in
+            !key.hasPrefix("CHARIOT_") && !key.hasPrefix("VIOLET_CHARIOT") && !key.hasPrefix("VIOLET_TRIAL_")
+        }
+    }
+
     private static var environment: [String: String] {
-        var env = ProcessInfo.processInfo.environment
+        var env = withoutChariot(ProcessInfo.processInfo.environment)
         env["PATH"] = (paths + [env["PATH"] ?? ""]).joined(separator: ":")
         return env
     }

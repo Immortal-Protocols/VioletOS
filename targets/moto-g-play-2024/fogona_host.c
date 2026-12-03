@@ -221,14 +221,14 @@ int main(int argc, char **argv) {
             fclose(f);
             if (rc == 0) fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[argi + 1]);
         }
-    } else if (!strncmp(cmd, "bundle-push=", 12) || !strcmp(cmd, "data-push=.publish-code")) {
+    } else if (!strncmp(cmd, "bundle-push=", 12) || !strcmp(cmd, "data-push=.publish-code") || !strcmp(cmd, "data-push=.publish-key")) {
         /* bundle-push=NAME[:TITLE] < FILE.vbdl, as moto-package's: each
          * 64 KiB block as one bulk transfer on EP1 OUT after 0x4b (or, on an
          * image without the endpoint, as 4 KiB control writes, 0x4a), then a
          * commit (0x49) the Open Runtime acknowledges (0x48); an empty block
          * ends it. */
-        const int provisioning = !strcmp(cmd, "data-push=.publish-code");
-        const char *spec = provisioning ? ".publish-code" : cmd + 12, *colon = strchr(spec, ':');
+        const int provisioning = !strncmp(cmd, "data-push=", 10);
+        const char *spec = provisioning ? cmd + 10 : cmd + 12, *colon = strchr(spec, ':');
         char full[192];
         int fl = provisioning ? snprintf(full, sizeof full, "data/%s", spec)
                        : colon ? snprintf(full, sizeof full, "bundle/%.*s\t%s", (int)(colon - spec), spec, colon + 1)

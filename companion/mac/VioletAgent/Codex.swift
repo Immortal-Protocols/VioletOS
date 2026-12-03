@@ -58,7 +58,18 @@ final class Codex {
     var onStop: () -> Void = {}
     /// A question asked with `ask`: its last message, and who hears the answer.
     private var asking: (reply: String?, done: (String?, String?) -> Void)?
-    var trialRepo: URL?
+    private var isBuilder: Bool { label == "builder" }
+    private static let builderPermissions = "violet_phone_builder"
+
+    private var permissionArguments: [String] {
+        guard isBuilder else { return [] }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let cliHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot").path
+        let path = String(decoding: try! encoder.encode(cliHome), as: UTF8.self)
+        let profile = "permissions.\(Self.builderPermissions)={ extends = \":workspace\", filesystem = { \(path) = \"deny\" }, network = { enabled = false } }"
+        return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile]
+    }
     private let sandbox: String
     private let effort: String
     let label: String
@@ -103,17 +114,11 @@ final class Codex {
     func start(login: CodexLogin, provider: LocalCodexProvider? = nil, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: login.binary)
-        p.arguments = ["app-server"] + (trialRepo.map(TrialRelease.permissionArguments) ?? []) + (provider?.arguments ?? [])
+        p.arguments = ["app-server"] + permissionArguments + (provider?.arguments ?? [])
         p.currentDirectoryURL = workspace
-        if trialRepo != nil {
-            let names = ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR", "CODEX_HOME",
-                         "ANDROID_NDK_HOME", "VIOLET_SERVER_SYSROOT", "VIOLET_HOST_RUSTC", "VIOLET_ARCH", "VIOLET_HOST_PYTHON"]
-            p.environment = login.environment.filter { names.contains($0.key) }
-        } else {
-            var environment = login.environment
-            environment["VIOLET_LOCAL_TOKEN"] = provider?.token
-            p.environment = environment
-        }
+        var environment = AgentSetupTool.withoutChariot(login.environment)
+        environment["VIOLET_LOCAL_TOKEN"] = provider?.token
+        p.environment = environment
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
@@ -177,19 +182,19 @@ final class Codex {
             "model": model, "serviceTier": tier, "developerInstructions": instructions, "dynamicTools": tools,
         ]
         if model == LocalCodexProvider.model { params["modelProvider"] = "violet_local" }
-        if trialRepo != nil {
+        if isBuilder {
             params.removeValue(forKey: "sandbox")
-            params["permissions"] = TrialRelease.permissionID
+            params["permissions"] = Self.builderPermissions
             params["runtimeWorkspaceRoots"] = [workspace.path]
         }
         call("thread/start", params) { [weak self] r, err in
             guard let self else { return }
             if let err { return ready(err) }
-            if self.trialRepo != nil {
+            if self.isBuilder {
                 guard let active = r?["activePermissionProfile"] as? [String: Any],
-                      active["id"] as? String == TrialRelease.permissionID,
+                      active["id"] as? String == Self.builderPermissions,
                       r?["runtimeWorkspaceRoots"] as? [String] == [self.workspace.path] else {
-                    return ready("Codex did not activate the app-scoped trial permissions.")
+                    return ready("Codex did not activate the phone builder permissions.")
                 }
             }
             self.thread = (r?["thread"] as? [String: Any])?["id"] as? String
@@ -244,7 +249,7 @@ final class Codex {
         guard let thread else { return }
         onActivity("thinking")
         var params: [String: Any] = ["threadId": thread, "input": input, "effort": effort, "serviceTierForTurn": tier]
-        if trialRepo != nil { params["permissions"] = TrialRelease.permissionID }
+        if isBuilder { params["permissions"] = Self.builderPermissions }
         call("turn/start", params) { [weak self] r, err in
             if let err { self?.onLog("Codex \(self?.label ?? "") turn failed: \(err)"); self?.onActivity("idle"); self?.onTurnEnd(false); return }
             if let id = (r?["turn"] as? [String: Any])?["id"] as? String { self?.activeTurn = id }

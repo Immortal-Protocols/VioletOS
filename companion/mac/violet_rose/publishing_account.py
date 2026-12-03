@@ -32,3 +32,8 @@ def publishing_account(run=subprocess.run, gh=None):
         if result.returncode == 4 or any(s in error for s in ("http 401", "bad credentials", "gh auth login", "not logged in")):
             return {"state": "signed-out", "message": "GitHub CLI isn't signed in. Run gh auth login in Terminal."}
     return {"state": "unavailable", "message": "Could not reach the GitHub account. Try Refresh."}
+
+
+if __name__ == "__main__":
+    import json
+    print(json.dumps(publishing_account()))
