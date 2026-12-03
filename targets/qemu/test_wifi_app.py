@@ -115,12 +115,11 @@ if STAGE == "second":
         fail("the joined networks were not kept in /data")
     # Nobody taps anything: the runtime rejoins the most recently joined saved
     # network (the open VIOLET LAB) by itself, a few seconds after boot.
-    lab = "VIOLET LAB".encode().hex()
-    until("VIOLET LAB rejoins on its own", lambda: f"wifi: auto-join {lab} result 0" in everything(), 40)
+    until("VIOLET LAB rejoins on its own", lambda: "wifi: auto-join result 0" in everything(), 40)
     print("wifi: VIOLET LAB rejoined by itself after a restart", file=sys.stderr)
     time.sleep(1.5)  # the app notices and shows the list again
     tap(360, ROW(2))
-    until("VIOLET HOME joins with its saved key", lambda: "wifi: joined VIOLET HOME" in everything(), 30)
+    until("VIOLET HOME joins with its saved key", lambda: count(r"wifi: joined\b") >= 1, 30)
     print("wifi: VIOLET HOME joined with one tap after a restart", file=sys.stderr)
     time.sleep(1.5)
     sys.exit(0)
@@ -130,13 +129,11 @@ if STAGE == "weak":
     # survive the failure, and the app must not ask for the password.
     if "wifi: ready, 2 saved networks" not in everything():
         fail("the saved networks were lost before the weak-signal boot")
-    home = "VIOLET HOME".encode().hex()
-    lab = "VIOLET LAB".encode().hex()
-    until("VIOLET HOME (most recent) is tried on its own", lambda: f"wifi: auto-join {home} result 57" in everything(), 40)
-    until("then the next saved network, VIOLET LAB", lambda: f"wifi: auto-join {lab} result 0" in everything(), 20)
+    until("VIOLET HOME (most recent) is tried on its own", lambda: "wifi: auto-join result 57" in everything(), 40)
+    until("then the next saved network, VIOLET LAB", lambda: "wifi: auto-join result 0" in everything(), 20)
     time.sleep(1.5)
     tap(360, ROW(2))
-    until("a timeout is reported", lambda: "wifi: joining VIOLET HOME failed (57)" in everything(), 30)
+    until("a timeout is reported", lambda: "wifi: join failed (57)" in everything(), 30)
     time.sleep(1.5)
     print("wifi: a handshake timeout kept VIOLET HOME's key", file=sys.stderr)
     sys.exit(0)
@@ -151,17 +148,17 @@ tap(360, ROW(2))  # VIOLET HOME (WPA2): asks for the password
 time.sleep(.5)
 type_text("wrongpassword")
 tap(*CONNECT)
-until("a wrong password is refused", lambda: "wifi: joining VIOLET HOME failed (52)" in everything(), 20)
+until("a wrong password is refused", lambda: "wifi: join failed (52)" in everything(), 20)
 print("wifi: wrong password refused", file=sys.stderr)
 for _ in range(len("wrongpassword")):
     tap(*key_center("letters", "BACK"))
 type_text("violet-home")
 tap(*CONNECT)
-until("VIOLET HOME joins", lambda: "wifi: joined VIOLET HOME" in everything(), 20)
+until("VIOLET HOME joins", lambda: count(r"wifi: joined\b") >= 1, 20)
 print("wifi: joined VIOLET HOME with its password", file=sys.stderr)
 time.sleep(1)
 tap(360, ROW(0))  # VIOLET LAB (open): leave VIOLET HOME, scan, join
-until("VIOLET LAB joins", lambda: "wifi: joined VIOLET LAB" in everything(), 30)
+until("VIOLET LAB joins", lambda: count(r"wifi: joined\b") >= 2, 30)
 print("wifi: switched to the open network VIOLET LAB", file=sys.stderr)
 time.sleep(1.5)  # the runtime writes /data back on its next pass
 '''

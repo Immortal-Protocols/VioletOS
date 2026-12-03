@@ -34,8 +34,8 @@ pub const FIELD: Rect = Rect::new(40, 280, W as i32 - 40, 390);
 pub const SHOW: Rect = Rect::new(W as i32 - 170, 296, W as i32 - 56, 374);
 pub const CONNECT: Rect = Rect::new(40, 480, W as i32 - 40, 590);
 // The details page.
-pub const DISCONNECT: Rect = Rect::new(40, 620, W as i32 - 40, 730);
-pub const FORGET: Rect = Rect::new(40, 760, W as i32 - 40, 870);
+pub const DISCONNECT: Rect = Rect::new(40, 795, W as i32 - 40, 905);
+pub const FORGET: Rect = Rect::new(40, 935, W as i32 - 40, 1045);
 // The Enterprise page: one row per field, the Connect button, the keyboard below.
 pub const FORM_TOP: i32 = 214;
 pub const FORM_ROW: i32 = 112;
@@ -105,6 +105,8 @@ pub enum Hit {
     Home,
     Scan,
     Row(usize),
+    Inspect(usize),
+    Edit,
     Show,
     Connect,
     Disconnect,
@@ -211,7 +213,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         let here = v.state.is_joined(n);
         let joining = v.joining == Some(n.id);
         let supported = n.security != Security::Other;
-        signal(c, 96.0, (r.y0 + 70) as f32, 0.9, 3, if here { ACCENT } else if supported { INK } else { MUTED }, mix(MUTED, bg, 0.5));
+        signal(c, 96.0, (r.y0 + 70) as f32, 0.9, n.bars(), if here { ACCENT } else if supported { INK } else { MUTED }, mix(MUTED, bg, 0.5));
         if n.security != Security::Open {
             lock(c, 120.0, (r.y0 + 80) as f32, if supported { INK } else { MUTED }, bg);
         }
@@ -222,6 +224,8 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
             "Connected"
         } else if joining {
             "Connecting…"
+        } else if n.id == 0 {
+            "Saved · Out of range"
         } else if v.is_saved(&n.ssid) {
             "Saved"
         } else {
@@ -240,6 +244,8 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
             spinner(c, cx, cy, 18.0, v.phase, ACCENT);
         } else if here {
             check(c, cx, cy, ACCENT);
+        } else if v.is_saved(&n.ssid) {
+            sub.centered(c, "ⓘ", r.x1 - 92, r.x1, r.y0 + 68, INK);
         } else if supported {
             c.line(cx - 6.0, cy - 14.0, cx + 6.0, cy, 4.0, MUTED);
             c.line(cx + 6.0, cy, cx - 6.0, cy + 14.0, 4.0, MUTED);
@@ -260,8 +266,16 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     let joining = v.joining.and_then(|id| v.nets.iter().find(|n| n.id == id));
     let (head, detail, on) = if let Some(n) = joining {
         ("Connecting…".to_string(), n.name(), true)
+    } else if v.busy == Some("joining") {
+        ("Connecting…".to_string(), "Saved network".to_string(), true)
+    } else if v.busy == Some("scanning") {
+        ("Scanning…".to_string(), v.connected_name.clone(), v.state.connected != 0)
     } else if v.busy == Some("leaving") {
         ("Disconnecting…".to_string(), v.connected_name.clone(), true)
+    } else if v.state.link == "reconnecting" {
+        ("Reconnecting…".to_string(), String::new(), false)
+    } else if v.state.link == "unavailable" {
+        ("Wi-Fi unavailable".to_string(), String::new(), false)
     } else if v.hosting {
         ("Phone Internet is on".to_string(), "Choose a network to use Wi-Fi instead".to_string(), true)
     } else if v.state.connected != 0 {
@@ -270,8 +284,8 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     } else {
         ("Not connected".to_string(), v.message.unwrap_or("Choose a network below").to_string(), false)
     };
-    signal(c, 112.0, 312.0, 1.3, if on { 3 } else { 0 }, if on { ACCENT } else { MUTED }, mix(MUTED, PANEL, 0.5));
-    if joining.is_some() || v.busy == Some("leaving") {
+    signal(c, 112.0, 312.0, 1.3, if on { v.nets.iter().find(|n| v.state.is_joined(n)).map_or(2, Network::bars) } else { 0 }, if on { ACCENT } else { MUTED }, mix(MUTED, PANEL, 0.5));
+    if v.busy.is_some() || joining.is_some() {
         spinner(c, (CARD.x1 - 56) as f32, 290.0, 20.0, v.phase, ACCENT);
     }
     title.draw(c, &title.fit(&head, CARD.x1 - 200 - 100), 200, 280, INK);
@@ -285,7 +299,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         spinner(c, (W - 62) as f32, (LIST_TOP - 31) as f32, 12.0, v.phase, MUTED);
     }
 
-    let idle = v.busy.is_none();
+    let idle = v.busy.is_none() || v.state.auto;
     let bg = if v.pressed == Some(Hit::Scan) { ROW_PRESSED } else { PANEL };
     let label = if v.busy == Some("scanning") { "Scanning…" } else { "Scan again" };
     violet::button(c, &f.bold(34.0), SCAN, label, bg, if idle { INK } else { MUTED });
@@ -366,12 +380,20 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     row(c, "Security", net.security.name());
     let channel = if net.channel == 0 { "—".to_string() } else { format!("{} · {}", net.channel, net.band()) };
     row(c, "Channel", &channel);
+    if let Some(rssi) = if here { v.state.rssi.or(net.rssi) } else { net.rssi } { row(c, "Signal", &format!("{rssi} dBm")); }
     let secret = if net.security == Security::Enterprise { "Sign-in" } else { "Password" };
     row(c, secret, if v.is_saved(&net.ssid) { "Saved on this phone" } else { "Not saved" });
+    if here && v.state.rssi.is_some() {
+        row(c, "Group rekeys", &v.state.rekeys.to_string());
+        if v.state.deauth != 0 { row(c, "Last disconnect", &v.state.deauth.to_string()); }
+    }
     let busy = v.busy.is_some();
     if here {
         let bg = if v.pressed == Some(Hit::Disconnect) { ROW_PRESSED } else { PANEL };
         violet::button(c, &f.bold(34.0), DISCONNECT, if v.busy == Some("leaving") { "Disconnecting…" } else { "Disconnect" }, bg, if busy { MUTED } else { INK });
+    }
+    if !here && net.id != 0 && net.security.personal() {
+        violet::button(c, &f.bold(34.0), DISCONNECT, "Change password", PANEL, if busy { MUTED } else { INK });
     }
     if v.is_saved(&net.ssid) {
         let bg = if v.pressed == Some(Hit::Forget) { ROW_PRESSED } else { PANEL };

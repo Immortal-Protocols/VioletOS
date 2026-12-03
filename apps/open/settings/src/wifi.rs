@@ -215,10 +215,10 @@ pub struct App {
 
 impl App {
     pub fn new() -> App {
-        let app = App {
+        let mut app = App {
             exit: false,
             page: Page::List,
-            nets: wifi::networks(),
+            nets: Vec::new(),
             state: wifi::state(),
             saved: Saved::load(),
             joining: None,
@@ -232,6 +232,7 @@ impl App {
             held_back: None,
             started: Instant::now(),
         };
+        app.refresh_networks();
         println!("wifi: ready, {} saved networks", app.saved.0.len());
         app
     }
@@ -310,8 +311,27 @@ impl App {
         self.state.busy.is_some() || self.joining.is_some() || self.leaving || self.scanning
     }
 
+    fn refresh_networks(&mut self) {
+        self.nets = wifi::networks();
+        for (ssid, key) in &self.saved.0 {
+            if self.nets.iter().any(|n| n.ssid == *ssid) { continue; }
+            let security = match key {
+                Secret::Open => Security::Open,
+                Secret::Psk(_) => Security::Wpa2,
+                Secret::Sae(None, _) => Security::Wpa3,
+                Secret::Sae(Some(_), _) => Security::Wpa2Wpa3,
+                Secret::Eap(_) => Security::Enterprise,
+            };
+            self.nets.push(Network { id: 0, ssid: ssid.clone(), channel: 0, rssi: None, security });
+        }
+    }
+
+    fn user_busy(&self) -> bool {
+        self.joining.is_some() || self.leaving || self.scanning || (self.state.busy.is_some() && !self.state.auto)
+    }
+
     fn scan(&mut self) {
-        if self.busy() {
+        if self.user_busy() {
             return;
         }
         match wifi::scan() {
@@ -326,10 +346,10 @@ impl App {
     }
 
     fn join(&mut self, net: Network, key: Secret, typed: Option<String>, form: Option<Form>) {
-        if self.busy() {
+        if self.user_busy() {
             return;
         }
-        println!("wifi: joining {}", net.name());
+        println!("wifi: joining");
         match wifi::join(net.id, key.pmk().as_ref(), key.credential()) {
             Ok(()) => {
                 self.message = None;
@@ -344,10 +364,10 @@ impl App {
     /// A tap on a network in the list.
     fn choose(&mut self, i: usize) {
         let Some(net) = self.nets.get(i).cloned() else { return };
-        if self.busy() {
+        if self.user_busy() {
             return;
         }
-        if self.state.is_joined(&net) {
+        if self.state.is_joined(&net) || net.id == 0 {
             self.page = Page::Details { net };
             return;
         }
@@ -414,7 +434,7 @@ impl App {
         let mut changed = was != self.state;
         // Something else (the runtime rejoining a saved network) finished: show its scan.
         if finished && was.busy.is_some() && !self.scanning && self.joining.is_none() && !self.leaving {
-            self.nets = wifi::networks();
+            self.refresh_networks();
             self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             changed = true;
         }
@@ -426,13 +446,14 @@ impl App {
                 }
                 _ => {}
             }
-            self.nets = wifi::networks();
+            self.refresh_networks();
             self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             println!("wifi: found {} networks", self.nets.len());
             changed = true;
         }
         if finished && self.leaving {
             self.leaving = false;
+            self.refresh_networks();
             self.message = Some(if self.state.connected == 0 { "Disconnected".into() } else { "Couldn't disconnect".into() });
             if matches!(self.page, Page::Details { .. }) {
                 self.page = Page::List;
@@ -441,10 +462,12 @@ impl App {
         }
         if finished && self.joining.is_some() {
             let j = self.joining.take().unwrap();
+            self.refresh_networks();
+            self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             let ok = self.state.connected != 0
                 && matches!(&self.state.last, Some((what, true, _)) if what == "join");
             if ok {
-                println!("wifi: joined {}", j.net.name());
+                println!("wifi: joined");
                 let key = joined_key(j.key, self.state.keys, self.state.transition_disable);
                 self.saved.put_first(&j.net.ssid, key);
                 self.saved.store();
@@ -452,7 +475,7 @@ impl App {
                 self.page = Page::List;
             } else {
                 let code = self.state.last.as_ref().map_or(0, |l| l.2);
-                println!("wifi: joining {} failed ({code})", j.net.name());
+                println!("wifi: join failed ({code})");
                 let why = wifi::reason(code).to_string();
                 // Only a refused handshake (52) means the password may be wrong. The
                 // saved key stays saved either way: a timeout or a weak signal must
@@ -465,6 +488,8 @@ impl App {
                     if let Page::Password { error, text: t, .. } = &mut self.page {
                         *error = Some(why);
                         *t = text;
+                    } else {
+                        self.message = Some(why);
                     }
                 } else {
                     self.message = Some(why);
@@ -485,7 +510,11 @@ impl App {
                     return Some(Hit::Scan);
                 }
                 if (ui::LIST_TOP..ui::LIST_BOTTOM).contains(&y) {
-                    return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(Hit::Row);
+                    return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(|i| {
+                        if self.saved.contains(&self.nets[i].ssid) && x >= ui::row_rect(i, self.scroll).x1 - 96 {
+                            Hit::Inspect(i)
+                        } else { Hit::Row(i) }
+                    });
                 }
                 None
             }
@@ -506,7 +535,9 @@ impl App {
             }
             Page::Details { net } => {
                 let here = self.state.is_joined(net);
-                if here && ui::DISCONNECT.contains(x, y) {
+                if !here && net.id != 0 && net.security.personal() && ui::DISCONNECT.contains(x, y) {
+                    Some(Hit::Edit)
+                } else if here && ui::DISCONNECT.contains(x, y) {
                     Some(Hit::Disconnect)
                 } else if self.saved.contains(&net.ssid) && ui::FORGET.contains(x, y) {
                     Some(Hit::Forget)
@@ -527,6 +558,12 @@ impl App {
                 self.message = None;
                 self.scan();
             }
+            Hit::Inspect(i) => {
+                if let Some(net) = self.nets.get(i).cloned() { self.page = Page::Details { net }; }
+            }
+            Hit::Edit => {
+                if let Page::Details { net } = &self.page { self.ask_password(net.clone(), String::new(), None); }
+            }
             Hit::Row(i) => self.choose(i),
             Hit::Show => {
                 if let Page::Password { show, .. } = &mut self.page {
@@ -534,7 +571,7 @@ impl App {
                 }
             }
             Hit::Connect => {
-                if self.busy() {
+                if self.user_busy() {
                     return;
                 }
                 if let Page::Enterprise { net, form, error } = &mut self.page {
@@ -584,7 +621,7 @@ impl App {
                 }
             }
             Hit::Disconnect => {
-                if self.busy() {
+                if self.user_busy() {
                     return;
                 }
                 match wifi::leave() {
@@ -600,6 +637,7 @@ impl App {
                 let net = net.clone();
                 if self.saved.remove(&net.ssid) {
                     self.saved.store();
+                    self.refresh_networks();
                 }
                 if self.state.is_joined(&net) && !self.busy() && wifi::leave().is_ok() {
                     self.leaving = true;
@@ -713,7 +751,7 @@ mod tests {
     use super::*;
 
     fn net(security: Security) -> Network {
-        Network { id: 7, channel: 6, security, ssid: b"Home".to_vec() }
+        Network { id: 7, rssi: None, channel: 6, security, ssid: b"Home".to_vec() }
     }
 
     #[test]
@@ -791,7 +829,7 @@ mod preview {
     use crate::wifi_ui as ui;
 
     fn net(id: u32, name: &str, channel: u32, security: Security) -> Network {
-        Network { id, channel, security, ssid: name.as_bytes().to_vec() }
+        Network { id, channel, rssi: None, security, ssid: name.as_bytes().to_vec() }
     }
 
     #[test]
