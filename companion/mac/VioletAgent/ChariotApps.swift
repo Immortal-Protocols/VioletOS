@@ -8,7 +8,22 @@ import Foundation
 enum ChariotApps {
     /// Deploy workspace/servers/NAME. Returns the tool result text for the builder.
     static func deploy(_ name: String, repo: URL, workspace: URL, log: @escaping (String) -> Void) async -> (ok: Bool, text: String) {
+        guard name.range(of: #"^[a-zA-Z0-9_-]{1,80}$"#, options: .regularExpression) != nil else {
+            return (false, "Invalid backend app key.")
+        }
         let dir = workspace.appendingPathComponent("servers/\(name)")
+        let module = dir.appendingPathComponent("worker.mjs")
+        if FileManager.default.fileExists(atPath: module.path) {
+            do {
+                let expected = workspace.resolvingSymlinksInPath().appendingPathComponent("servers").appendingPathComponent(name).appendingPathComponent("worker.mjs")
+                guard module.resolvingSymlinksInPath().standardizedFileURL == expected.standardizedFileURL else {
+                    throw PublisherFailure("The module must be a file in this backend directory.")
+                }
+                let source = try String(contentsOf: module, encoding: .utf8)
+                let release = try await Publisher.shared.publish(key: name, source: source)
+                return (true, "Published backend revision \(release.revision) at " + release.url)
+            } catch { return (false, error.localizedDescription) }
+        }
         guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("server.py").path) else {
             return (false, "Write servers/\(name)/server.py first (start from servers/example).")
         }

@@ -221,15 +221,17 @@ int main(int argc, char **argv) {
             fclose(f);
             if (rc == 0) fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[argi + 1]);
         }
-    } else if (!strncmp(cmd, "bundle-push=", 12)) {
+    } else if (!strncmp(cmd, "bundle-push=", 12) || !strcmp(cmd, "data-push=.publish-code")) {
         /* bundle-push=NAME[:TITLE] < FILE.vbdl, as moto-package's: each
          * 64 KiB block as one bulk transfer on EP1 OUT after 0x4b (or, on an
          * image without the endpoint, as 4 KiB control writes, 0x4a), then a
          * commit (0x49) the Open Runtime acknowledges (0x48); an empty block
          * ends it. */
-        const char *spec = cmd + 12, *colon = strchr(spec, ':');
+        const int provisioning = !strcmp(cmd, "data-push=.publish-code");
+        const char *spec = provisioning ? ".publish-code" : cmd + 12, *colon = strchr(spec, ':');
         char full[192];
-        int fl = colon ? snprintf(full, sizeof full, "bundle/%.*s\t%s", (int)(colon - spec), spec, colon + 1)
+        int fl = provisioning ? snprintf(full, sizeof full, "data/%s", spec)
+                       : colon ? snprintf(full, sizeof full, "bundle/%.*s\t%s", (int)(colon - spec), spec, colon + 1)
                        : snprintf(full, sizeof full, "bundle/%s", spec);
         if (fl < 8 || fl >= (int)sizeof full) { fprintf(stderr, "bundle-push=NAME[:TITLE] < FILE.vbdl\n"); rc = LIBUSB_ERROR_INVALID_PARAM; }
         static unsigned char block[65536];
@@ -296,7 +298,8 @@ int main(int argc, char **argv) {
         }
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
-        if (rc >= 0) printf("\nInstalled bundle /apps/%.*s (%zu bytes in %.1f s, %.2f MB/s).\n",
+        if (rc >= 0 && provisioning) puts("Phone publishing code committed.");
+        else if (rc >= 0) printf("\nInstalled bundle /apps/%.*s (%zu bytes in %.1f s, %.2f MB/s).\n",
                             colon ? (int)(colon - spec) : (int)strlen(spec), spec, total, secs, secs > 0 ? total / secs / 1e6 : 0);
         if (bulk) libusb_release_interface(h, 0);
     } else if (strcmp(cmd, "reboot-bootloader") == 0) {

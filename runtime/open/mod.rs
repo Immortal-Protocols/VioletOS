@@ -1616,6 +1616,27 @@ impl Runtime {
             }
             return;
         }
+        // Station-only provisioning. Acknowledge only a committed, verified code.
+        // Old firmware rejects this hidden path instead of claiming success.
+        if name == "data/.publish-code" {
+            const PATH: &str = "/data/.publish-code";
+            let valid = data.len() == 65 && data[32] == b'.' && data.iter().enumerate().all(|(i,b)|
+                i == 32 || b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+            let ok = if len == 0 {
+                offset == 65
+            } else {
+                let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+                offset == 0 && valid && self.fs.replace(PATH, data, now)
+                    && data::sync(&mut self.fs)
+                    && self.fs.saved(PATH, data)
+            };
+            unsafe {
+                control.add(2).write_volatile(if ok { 0 } else { 1 });
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                control.add(1).write_volatile(commit);
+            }
+            return;
+        }
         // Developer USB push to /data/<rel>: streams directly into disk-backed /data and syncs on EOF.
         if let Some(rel) = name.strip_prefix("data/") {
             let valid_data = !rel.is_empty()

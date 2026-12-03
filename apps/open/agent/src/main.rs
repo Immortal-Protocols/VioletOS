@@ -467,7 +467,7 @@ impl Agent {
         self.status = format!("Connected to {}", self.mac_name());
         let listening = !self.muted;
         let device = if self.emulator { "VioletOS emulator" } else { "Moto G Pure" };
-        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on}));
+        self.send_json(json!({"t": "hello", "publisher_v1": true, "name": device, "version": 1, "listening": listening, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on}));
         if self.pending_mic_wake || (self.home_session && !self.muted) {
             self.pending_mic_wake = false;
             println!("agent: waking Mac voice session after handshake");
@@ -561,6 +561,10 @@ impl Agent {
         let t = v["t"].as_str().unwrap_or("");
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         match t {
+            "publisher_link_request" => {
+                let code = std::fs::read_to_string("/data/.publish-code").ok();
+                self.send_json(json!({"t":"publisher_link_code", "code":code}));
+            }
             "locomo_available" => {
                 self.locomo.set_available(v["enabled"].as_bool().unwrap_or(true));
                 self.locomo.set_endpoint(&v);
