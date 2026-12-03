@@ -6,7 +6,7 @@ mod math;
 #[allow(dead_code)]
 #[path = "../../apps/lib/violet/src/faceplate/tokens.rs"]
 mod tokens;
-use tokens::{gesture, layout, spring};
+use tokens::{gesture, layout};
 
 /// Up to here the opening movement shows only the tile's face (render_motion's cover is
 /// whole until 0.2): it can run before the app has drawn anything.
@@ -19,11 +19,19 @@ pub const H: i32 = 1600;
 /// A tap there that does not become the gesture is the application's all the same
 /// (device.rs `home_contact` hands it back), and so is a drag sideways or down.
 pub const EDGE: i32 = (56.0 * tokens::device::HANDSET.scale) as i32;
-/// The app goes home on a spring that keeps the finger's speed and gives a little as it
-/// lands in its tile (as an app on the iPhone settles into its icon); the design's MOVE and
-/// THROW were "meh" on the glass: the one stopped flat, the other swung.
-const CLOSE: tokens::Spring = tokens::Spring { response: 0.42, damping_ratio: 0.82, stiffness: 0.0, damping: 0.0 };
-const TRAVEL: f32 = H as f32 * 0.7;
+/// The tau of the glide from `d` (where it is, less where it goes) with the hand's `speed`
+/// (p a second; 0 when nothing threw it): the base tau, shortened when the hand is faster
+/// than the curve begins, never under glide::LEAST (Faceplate round 27, `glideTo()`).
+fn glide_tau(d: f32, speed: f32, opening: bool) -> f32 {
+    let base = if opening { tokens::glide::OPEN } else { tokens::glide::CLOSE };
+    let way = -d;
+    let along = if way >= 0.0 { speed } else { -speed };
+    let way = way.abs();
+    if way <= f32::EPSILON || along <= way / base {
+        return base;
+    }
+    (way / along).clamp(tokens::glide::LEAST, base)
+}
 // The Home edge sets a 4 logical-pixel slop in os/shell.js.
 const SLOP: i32 = (4.0 * tokens::device::HANDSET.scale) as i32;
 const PRECISION: f32 = 0.0015;
@@ -227,7 +235,6 @@ pub struct Motion {
     initial_velocity: f32,
     elapsed: f32,
     stepped: u64,
-    thrown: bool,
 }
 
 impl Motion {
@@ -244,7 +251,6 @@ impl Motion {
             initial_velocity: 0.0,
             elapsed: 0.0,
             stepped: now,
-            thrown: false,
         }
     }
 
@@ -368,7 +374,6 @@ impl Motion {
         let far = rise >= FAR;
         let _ = gesture::DECELERATION;
         self.goal = if !returning && (far || flick || projected < 0.8) { 0.0 } else { 1.0 };
-        self.thrown = self.goal == 1.0 || speed.abs() > 0.5 * TRAVEL;
         self.elapsed = 0.0;
         self.stepped = now;
         self.dirty = true;
@@ -380,34 +385,15 @@ impl Motion {
         }
         self.elapsed += (now.saturating_sub(self.stepped) as f32 * 1e-9).min(0.064);
         self.stepped = now;
-        let spring = if self.goal == 0.0 {
-            CLOSE
-        } else if self.thrown {
-            spring::THROW
-        } else {
-            spring::MOVE
-        };
+        // Round 27: one movement for everything that opens or closes, x(t) = 1 - e^(-t / tau),
+        // tau glide::OPEN (0.085 s) opening and glide::CLOSE (0.07 s) closing; let go by a
+        // hand faster than the curve begins (the way / tau), tau is shortened to way / speed,
+        // never under glide::LEAST. Full speed at the first frame, never past its place.
         let t = self.elapsed;
-        let w = core::f32::consts::TAU / spring.response;
         let d = self.initial - self.goal;
-        let v = self.initial_velocity;
-        let z = spring.damping_ratio;
-        let (position, velocity) = if z < 1.0 {
-            let a = z * w;
-            let wd = w * math::sqrtf(1.0 - z * z);
-            let c = (v + a * d) / wd;
-            let e = math::expf(-a * t);
-            let cos = math::sinf(wd * t + core::f32::consts::FRAC_PI_2);
-            let sin = math::sinf(wd * t);
-            (
-                e * (d * cos + c * sin),
-                e * ((c * wd - a * d) * cos - (a * c + d * wd) * sin),
-            )
-        } else {
-            let c = v + w * d;
-            let e = math::expf(-w * t);
-            (e * (d + c * t), e * (c - w * (d + c * t)))
-        };
+        let tau = glide_tau(d, self.initial_velocity, self.goal == 1.0);
+        let e = math::expf(-t / tau);
+        let (position, velocity) = (d * e, -d * e / tau);
         // (closing, the movement has landed once the app is a hundredth of its height from its
         // tile and slow: the rest of the spring's tail is not seen, and Home is shown sooner)
         let landed = self.goal == 0.0 && position.abs() < 0.01 && velocity.abs() < 0.3;
@@ -434,7 +420,32 @@ mod tests {
         let mut m = Motion::opening(1, Tile::fallback(), 0);
         m.wait_for_surface(2_000_000_000);
         assert!(!m.advance(2_016_000_000));
-        assert!(m.p > 0.0 && m.p < 0.1);
+        // round 27's glide: full speed from the first frame, 1 - e^(-0.016 / 0.085)
+        let want = 1.0 - (-0.016f32 / tokens::glide::OPEN).exp();
+        assert!((m.p - want).abs() < 0.01, "p {} want {want}", m.p);
+    }
+
+    #[test]
+    fn opening_and_closing_glide_and_never_pass_their_place() {
+        let mut m = Motion::opening(1, Tile::fallback(), 0);
+        let mut most: f32 = 0.0;
+        let mut t = 0;
+        while !m.advance(t) && t < 2_000_000_000 {
+            most = most.max(m.p);
+            t += 16_666_667;
+        }
+        assert!(most <= 1.0 && m.p == 1.0);
+        // 95 % of the way after three taus (255 ms)
+        // (stepped frame by frame: one step takes at most 64 ms, so a stall never jumps)
+        let mut m = Motion::opening(1, Tile::fallback(), 0);
+        for k in 1..=15 {
+            m.advance(k * 17_000_000);
+        }
+        assert!((m.p - 0.95).abs() < 0.01, "{}", m.p);
+        // a fast hand shortens tau, never under LEAST; a slow one leaves it
+        assert_eq!(glide_tau(-1.0, 0.5, false), tokens::glide::CLOSE);
+        assert!((glide_tau(1.0, -20.0, false) - 0.05).abs() < 1e-6);
+        assert_eq!(glide_tau(1.0, -1000.0, false), tokens::glide::LEAST);
     }
     #[test]
     fn first_move_and_velocity_survive_release() {
