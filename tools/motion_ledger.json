@@ -400,6 +400,11 @@
   "status": "todo",
   "where": ""
  },
+ "os/os.css .hs-ring {animation}": {
+  "value": "hs-ring 0.5s linear(0, 0.3, 0.51, 0.66, 0.76, 0.83, 0.88, 0.92, 0.94, 0.96, 0.97, 0.98, 0.99, 1) both",
+  "status": "todo",
+  "where": ""
+ },
  "os/os.css .os-agentwin[data-phase=\"thinking\"] .ag-says i {animation}": {
   "value": "ag-think 0.8s ease-in-out infinite alternate",
   "status": "todo",
@@ -475,6 +480,11 @@
  },
  "os/os.css @keyframes ag-think": {
   "value": "to { opacity: 0.25; }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css @keyframes hs-ring": {
+  "value": "from { opacity: 0; scale: 0.82; }",
   "status": "todo",
   "where": ""
  },
@@ -1218,6 +1228,11 @@
   "where": "apps/lib/violet/src/faceplate/parts.rs:449-456 (key), 69-72 (square_key), apps/open/home/src/bento.rs:441-447",
   "found": "partial",
   "note": "The port insets a pressed key 2 px per edge (press::TRAVEL) and darkens it, within one frame. It has no press spring (0.16/0.9) in or out, and spring::PRESS is unused. Also, the design scales uniformly by pressScale(min(w,h)) = clamp((side-4)/side, 0.9, 0.99) (spring.js:130). Wide keys therefore shrink much more horizontally in the design (e.g. 320x56: about 11 px each side), while the port is 2 px all round. square_key has no travel at all."
+ },
+ "src/motion/spring.js js: return value.to(target, { spring: { response: 2 * Math.PI * tau, dampingRatio: 1 }, velocity: way / tau });": {
+  "value": "return value.to(target, { spring: { response: 2 * Math.PI * tau, dampingRatio: 1 }, velocity: way / tau });",
+  "status": "todo",
+  "where": ""
  },
  "src/patterns/screen.js :host([data-fade]) {transition}": {
   "value": "background-color var(--fp-duration-slow) var(--fp-ease-standard)",

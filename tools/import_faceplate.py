@@ -28,6 +28,22 @@ def masks(rows):
     return "[" + ", ".join(hex(sum(1 << column for column, pixel in enumerate(row) if pixel == "#")) for row in rows) + "]"
 
 
+# Rust keywords that cannot even be raw identifiers (`r#crate` is refused): a theme of the
+# design named so (round 26: "crate") gets its module a trailing underscore here.
+KEYWORDS = {"crate", "self", "super", "Self"}
+RENAMED = {k + "_" for k in KEYWORDS}
+
+
+def rust_module(name):
+    return name + "_" if name in KEYWORDS else name
+
+
+def rust_safe(tokens):
+    """dist/tokens.rs with every `pub mod KEYWORD {` renamed (the design writes the theme's
+    name as it is; Rust refuses `mod crate`)."""
+    return re.sub(r"^(\s*pub mod )(" + "|".join(KEYWORDS) + r")( \{)", lambda m: m.group(1) + m.group(2) + "_" + m.group(3), tokens, flags=re.M)
+
+
 def themes(tokens):
     block = re.search(r"pub mod theme \{.*?pub mod (\w+) \{.*?pub mod light \{(.*?)\n        \}", tokens, re.S)
     roles = re.findall(r"pub const (\w+): Color", block.group(2))
@@ -45,9 +61,12 @@ def themes(tokens):
     lines += [f"            {r.lower()}: m::{r}," for r in roles]
     lines += ["        }", "    }};", "}", "", "pub const THEMES: [Theme; " + str(len(names)) + "] = ["]
     for name in names:
+        # (a theme whose name is a Rust keyword has its module renamed: see `rust_safe`)
+        name = name.removesuffix("_") if name in RENAMED else name
+        m = rust_module(name)
         lines += ["    Theme {", f'        name: "{name}",',
-                  "        stone: [" + ", ".join(f"theme::{name}::color::STONE_{s}" for s in stone) + "],",
-                  f"        light: roles!(theme::{name}::light),", f"        dark: roles!(theme::{name}::dark),", "    },"]
+                  "        stone: [" + ", ".join(f"theme::{m}::color::STONE_{s}" for s in stone) + "],",
+                  f"        light: roles!(theme::{m}::light),", f"        dark: roles!(theme::{m}::dark),", "    },"]
     lines += ["];", ""]
     (OUT / "themes.rs").write_text("\n".join(lines))
 
@@ -325,7 +344,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("faceplate", type=Path)
     repo = parser.parse_args().faceplate
-    tokens = (repo / "dist/tokens.rs").read_text()
+    tokens = rust_safe((repo / "dist/tokens.rs").read_text())
     (OUT / "tokens.rs").write_text(tokens)
     themes(tokens)
     looks(repo, tokens)

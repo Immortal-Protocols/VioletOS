@@ -216,8 +216,11 @@ impl Edge {
                     let lv = self.side[sd].ago(a / SPEED + row_f * 0.02);
                     (smooth((lv * 1.3 - far - row_f * 0.12) / 0.2), 0.62 + 0.38 * (lv * 1.4).min(1.0))
                 };
-                if sd == 0 {
-                    let here = edge_listening::BRIGHT * smooth((breath - far - edge_listening::INNER_ROW_LESS * row_f) / edge_listening::SOFT);
+                // round 27: while it listens only the outer row is lit, on its side and on yours
+                // (yours in ink, at you::BRIGHT); the rows further in are only marked
+                if row == 0 {
+                    let bright = if sd == 0 { edge_listening::BRIGHT } else { edge_listening::you::BRIGHT };
+                    let here = bright * smooth((breath - far) / edge_listening::SOFT);
                     if here > want * glow {
                         want = here;
                         glow = 1.0;

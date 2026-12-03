@@ -50,12 +50,15 @@ pub mod slide {
 pub mod soft_edge {
     #[allow(unused_imports)]
     use super::*;
-    pub const HEIGHT: f32 = 72.0;
-    pub const TINT: [[f32; 2]; 4] = [[0.0, 0.88], [0.3, 0.66], [0.62, 0.24], [1.0, 0.0]];
+    pub const HEIGHT: f32 = 80.0;
+    pub const REST: f32 = 36.0;
     pub const APPEARS: f32 = 24.0;
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Layer { pub blur: f32, pub solid_to: f32, pub gone_at: f32, }
-    pub const LAYERS: [Layer; 6] = [Layer { blur: 0.5, solid_to: 0.85, gone_at: 1.0 }, Layer { blur: 1.0, solid_to: 0.7, gone_at: 0.92 }, Layer { blur: 2.0, solid_to: 0.55, gone_at: 0.8 }, Layer { blur: 4.0, solid_to: 0.4, gone_at: 0.66 }, Layer { blur: 7.0, solid_to: 0.26, gone_at: 0.52 }, Layer { blur: 10.0, solid_to: 0.12, gone_at: 0.38 }];
+    pub const LAYERS: [Layer; 6] = [Layer { blur: 2.0, solid_to: 0.86, gone_at: 1.0 }, Layer { blur: 4.0, solid_to: 0.74, gone_at: 0.9 }, Layer { blur: 8.0, solid_to: 0.62, gone_at: 0.8 }, Layer { blur: 12.0, solid_to: 0.52, gone_at: 0.7 }, Layer { blur: 16.0, solid_to: 0.46, gone_at: 0.6 }, Layer { blur: 20.0, solid_to: 0.4, gone_at: 0.52 }];
+    pub const RADIUS_AT: [[f32; 2]; 7] = [[0.0, 30.0], [32.0, 30.0], [42.0, 22.0], [50.0, 14.0], [60.0, 8.0], [70.0, 3.0], [80.0, 0.0]];
+    pub const SATURATE: f32 = 1.2;
+    pub const TINT: [[f32; 2]; 3] = [[0.0, 0.46], [0.36, 0.3], [0.78, 0.0]];
 }
 pub mod meld {
     #[allow(unused_imports)]
@@ -90,6 +93,65 @@ pub mod meld {
         pub const ENDS: f32 = 2.2;
         pub const FORGIVES: f32 = 2.5;
     }
+    pub const COLOURS: [(&str, &str, &str, f32); 11] = [("#FFC1A8", "#E86D59", "#7A2823", 0.0), ("#FFA3B7", "#D83F60", "#6B142B", 0.0), ("#FFD693", "#F28E3D", "#843A11", 0.0), ("#FFF2B2", "#F2C947", "#896011", 0.05), ("#B7F4D1", "#56BC84", "#1E5B3D", 0.06), ("#A3EFF9", "#2DAABF", "#0F4F66", 0.08), ("#ADCCFF", "#3D70EA", "#162B7A", 0.1), ("#D6BCFF", "#8756E2", "#3D1E75", 0.12), ("#FFBCE5", "#DB4C9E", "#70194C", 0.15), ("#DBF2FF", "#E2E0D6", "#727A8E", 0.22), ("#FFF9D6", "#FFD151", "#AD5B0F", 0.34)];
+    pub mod look {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const LIGHT: [f32; 2] = [-0.36, -0.42];
+        pub const BODY: f32 = 0.46;
+        pub const REACH: f32 = 1.5;
+        pub mod grain {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const CELL: f32 = 0.7;
+            pub const LIGHT: f32 = 0.2;
+            pub const DARK: f32 = 0.16;
+        }
+        pub const GLOW: f32 = 1.38;
+    }
+    pub mod impact {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const GATHER: f32 = 0.11;
+        pub const HOLD: [f32; 4] = [0.04, 0.006, 0.012, 0.11];
+        pub mod pop {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FROM: f32 = 0.42;
+            pub const SPEED: f32 = 9.5;
+            pub const STIFFNESS: f32 = 420.0;
+            pub const DAMPING: f32 = 17.0;
+        }
+        pub const FLASH: f32 = 0.18;
+        pub mod ring {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FROM: f32 = 0.85;
+            pub const TO: f32 = 2.15;
+            pub const TIME: f32 = 0.42;
+            pub const WIDTH: f32 = 0.26;
+        }
+        pub mod nudge {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const REACH: f32 = 3.2;
+            pub const SPEED: [f32; 3] = [150.0, 30.0, 45.0];
+            pub const STIFFNESS: f32 = 340.0;
+            pub const DAMPING: f32 = 22.0;
+        }
+        pub const SHAKE: [f32; 4] = [2.0, 1.0, 1.6, 10.0];
+        pub const DROPS: [f32; 4] = [10.0, 2.0, 4.0, 36.0];
+    }
+    pub mod sound {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const HIGH: f32 = 392.0;
+        pub const STEPS: [f32; 6] = [0.0, 2.0, 4.0, 7.0, 9.0, 12.0];
+        pub const FROM: f32 = 1.7;
+        pub const FALLS: f32 = 0.05;
+        pub const TIME: f32 = 0.26;
+        pub const GAIN: f32 = 0.16;
+    }
     pub mod feel {
         #[allow(unused_imports)]
         use super::*;
@@ -101,6 +163,13 @@ pub mod meld {
         pub const LINE: &str = "warning";
         pub const END: &str = "error";
     }
+}
+pub mod glide {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const OPEN: f32 = 0.085;
+    pub const CLOSE: f32 = 0.07;
+    pub const LEAST: f32 = 0.04;
 }
 pub mod agent_open {
     #[allow(unused_imports)]
@@ -188,8 +257,40 @@ pub mod edge_listening {
     pub const SOFT: f32 = 0.3;
     pub const BREATH: f32 = 0.045;
     pub const PERIOD: f32 = 5.03;
-    pub const INNER_ROW_LESS: f32 = 0.1;
-    pub const MARKED: [f32; 2] = [0.56, 0.34];
+    pub const ROWS: f32 = 1.0;
+    pub const INNER: f32 = 0.8;
+    pub const MARKED: [f32; 3] = [0.56, 0.22, 0.14];
+    pub mod you {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const BRIGHT: f32 = 0.72;
+        pub const REACH: f32 = 0.8;
+        pub const MARKED: [f32; 3] = [0.5, 0.2, 0.12];
+    }
+}
+pub mod edge_rows {
+    #[allow(unused_imports)]
+    use super::*;
+    pub mod two {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const ROWS: f32 = 2.0;
+        pub const PITCH: f32 = 5.0;
+        pub const FIRST: f32 = 4.0;
+        pub const GAP: f32 = 4.5;
+        pub const REST: f32 = 0.6;
+        pub const LIT: f32 = 1.15;
+    }
+    pub mod three {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const ROWS: f32 = 3.0;
+        pub const PITCH: f32 = 4.2;
+        pub const FIRST: f32 = 3.2;
+        pub const GAP: f32 = 3.5;
+        pub const REST: f32 = 0.5;
+        pub const LIT: f32 = 0.95;
+    }
 }
 pub mod island {
     #[allow(unused_imports)]
