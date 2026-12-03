@@ -18,7 +18,7 @@ pub mod cmsg;
 // (component 29, services/files), which datalink.rs asks; on AArch32 here.
 #[cfg_attr(target_arch = "aarch64", path = "datalink.rs")]
 pub mod data;
-#[cfg(moto_board)]
+#[cfg(any(moto_board, fogona_board))]
 pub mod display;
 pub mod device;
 pub mod gpu;
@@ -116,12 +116,13 @@ pub const QUOTA_APPS: usize = 12;
 /// The app table: the most processes that may run at once on any board. How
 /// many actually may is `Runtime::app_limit`, set at boot from the kernel
 /// memory slices that fit and what the pool holds (lifecycle::app_limit).
-/// Fault badges are app << 12. The Moto G Play has up to 24 (the process
-/// manager's SLOTS; 22 kernel slices fit today): a browser alone runs
-/// eleven to fifteen (its own, and network, render, GPU, image, media,
-/// video and audio processes), and with twelve a new site's network
-/// process had no slot, so every page after a busy one failed to load.
+/// Fault badges are app << 12. The Moto G Play has up to 32 (the process
+/// manager's SLOTS; 32 x 4 MiB slices across PM_SLOT_KERNEL + KERNEL2..4):
+/// a browser alone runs eleven to fifteen processes, leaving plenty of room
+/// for Home, Agent, and background apps simultaneously.
 pub const MAX_APPS: usize = memory::proto::SLOTS;
+// `frozen_seen` packs one bit per app slot into a u32.
+const _: () = assert!(MAX_APPS <= 32);
 /// `wake`'s result for a thread in Wait::Page: an empty answer to its
 /// fault (no system call result is this).
 pub const PAGE_RESUME: i32 = i32::MIN;
@@ -302,6 +303,8 @@ pub struct App {
     pub life: lifecycle::Life,
     /// Signal actions, the parent and children, timers (signal.rs).
     pub sig: signal::Proc<syscall::CloseOnExec>,
+    /// Opted into multi-touch slot events (`MT_DOWN`/`MOVE`/`UP`) via /dev/violet/sys.
+    pub multitouch: bool,
 }
 
 /// Room the pool keeps for the app in front: a launch closes background apps
@@ -379,6 +382,11 @@ pub struct Runtime {
     /// Ephemeral RAM-only shared keys (e.g. `agent.*` live UI IPC) so high-frequency
     /// updates never thrash UFS flash storage.
     pub ephemeral_settings: alloc::collections::BTreeMap<String, String>,
+    /// Last time `poll_runtime` kicked idle `/data` write-back (`last_flush_ns`)
+    /// and polled `GET FOCUS` (`last_focus_ns`), plus the lock state sent.
+    last_flush_ns: u64,
+    last_focus_ns: u64,
+    focus_locked_sent: bool,
 }
 
 /// A request to Runtime, waiting for its ticket like the app SDK does.
@@ -387,8 +395,10 @@ pub fn request(op: u32, key: u32, value: u32) -> Message {
 }
 /// As `request`, with the argument word (a tone's pitch and length).
 pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
-    // A power key question still out holds Power's lane: its answer first.
-    key_settle();
+    // Only Power / power-key operations share Power's lane and need `key_settle`.
+    if matches!(key, POWER | POWER_KEY) {
+        key_settle();
+    }
     let r = Message::new(op, key, value).with_arg(arg).call(sys::SLOT_RUNTIME);
     if r.op != OK {
         return Message::error(r.op);
@@ -628,6 +638,9 @@ impl Runtime {
             power: power::Power::default(),
             // Requests made before this boot are not repeated.
             usb_serial: if cfg!(moto_board) { unsafe { (0x0900_1000 as *const u32).read_volatile() } } else { 0 },
+            last_flush_ns: 0,
+            last_focus_ns: 0,
+            focus_locked_sent: false,
         })
     }
 
@@ -759,10 +772,11 @@ impl Runtime {
         let image: &'static [u8] = unsafe { core::slice::from_raw_parts(image_slice.as_ptr(), image_slice.len()) };
 
         // A new foreground app needs both an app slot and room for its startup.
+        // Separate RAM pressure from app-slot pressure so full slots with ample
+        // pool RAM never wipe the sealed-file page cache or claim "low memory".
         let limit = self.app_limit.min(self.untypeds.len());
-        while (self.pool.available() < RESERVE_PAGES || self.apps[..limit].iter().all(Option::is_some))
-            && self.reclaim(caller)
-        {}
+        while self.pool.available() < RESERVE_PAGES && self.reclaim(caller) {}
+        while self.apps[..limit].iter().all(Option::is_some) && self.reclaim_for_slot(caller) {}
         let index = self.apps[..limit].iter().position(|a| a.is_none()).ok_or("too many apps running")?;
         // AT_RANDOM and a random address-space layout; without a seeded
         // generator nothing starts, rather than start predictably.
@@ -806,7 +820,6 @@ impl Runtime {
         let loaded = match procmgr::load(&mut space, k, &mut self.pool, image, interp, &argv, &env, random, layout) {
             Ok(l) => l,
             Err(e) => {
-                space.destroy(k, &mut self.pool);
                 self.release_objects(index, core::mem::take(&mut space.object_slots));
                 return Err(alloc::format!("{}: {}", program, e));
             }
@@ -820,7 +833,6 @@ impl Runtime {
         #[cfg(not(target_arch = "aarch64"))]
         let gate = true;
         let Some(_) = space.resolve(k, &mut self.pool, layout.stubs).filter(|_| gate) else {
-            space.destroy(k, &mut self.pool);
             self.release_objects(index, core::mem::take(&mut space.object_slots));
             return Err(String::from("out of memory"));
         };
@@ -845,6 +857,7 @@ impl Runtime {
             used_ns: sys::now_ns(),
             life: Default::default(),
             sig: signal::Proc::new(0),
+            multitouch: false,
         };
         for _ in 0..3 {
             app.fds.push(Some(Rc::new(RefCell::new(device::OpenFile::new(device::Kind::Log, 2)))));
@@ -1009,11 +1022,9 @@ impl Runtime {
         }
     }
 
-    /// Reclaim an app slot and memory: close a background app, frozen ones
-    /// first, then cached, then Settings, then visible ones, least recently
-    /// used first and an app with an audio stream last (lifecycle.rs).
+    /// Free pool pages for a pending allocation. Drop cached file pages before
+    /// closing an app, even if a large allocation exceeds the usual reserve.
     fn reclaim(&mut self, caller: Option<usize>) -> bool {
-        // The page cache kept for apps that ran goes before any app.
         if memory::pagein::release_all() > 0 {
             return true;
         }
@@ -1023,11 +1034,21 @@ impl Runtime {
         true
     }
 
+    /// Free an app slot while preserving cached pages. The lifecycle policy
+    /// prefers frozen and cached apps over visible ones.
+    fn reclaim_for_slot(&mut self, caller: Option<usize>) -> bool {
+        let Some(v) = self.victim(caller, 3) else { return false };
+        self.close_for_memory(v, "app slot limit");
+        true
+    }
+
     /// An app slot for a new process of app `caller`, the app in front:
     /// close one app behind it (never one of its own, Home or the agent:
-    /// `candidates`), frozen ones first.
+    /// `candidates`), frozen or cached ones first.
     pub(crate) fn reclaim_slot(&mut self, caller: usize) -> bool {
-        self.update_pressure(sys::now_ns());
+        if self.pool.available() < RESERVE_PAGES {
+            self.update_pressure(sys::now_ns());
+        }
         let Some(v) = self.victim(Some(caller), 3) else { return false };
         self.close_for_memory(v, "the app in front needed its slot");
         true
@@ -1069,8 +1090,9 @@ impl Runtime {
         }
         // Its page directory goes first (with its kernel objects), so giving
         // back each page costs no page-table walk or TLB flush of its own.
+        // `release_objects` (`DROP`) already destroyed the space and freed its
+        // pages/surfaces in `procmgr`, so no separate `DESTROY` IPC is needed.
         self.release_objects(index, core::mem::take(&mut app.space.object_slots));
-        app.space.destroy(&mut self.k, &mut self.pool);
         // (Its screen pages went back with the slot: release_objects.)
         app.surface = None;
         log!("{} (pid {}) exited with status {} ({} ms to end)", app.name, app.pid, app.exit_code.unwrap_or(-1), (sys::now_ns() - began) / 1_000_000);
@@ -1738,9 +1760,20 @@ impl Runtime {
 
     fn poll_runtime(&mut self) {
         let w = sys::now_ns();
-        data::flush(&mut self.fs);
+        // Do not synchronously ping FILES on every 4/8/16 ms touch poll when
+        // write-back is idle; run when work is active or periodically (250 ms)
+        // to notice new dirty /data entries.
+        let flushed = if data::busy() || data::waiting() || data::wanted() || w.wrapping_sub(self.last_flush_ns) >= 250_000_000 {
+            self.last_flush_ns = w;
+            data::flush(&mut self.fs);
+            true
+        } else {
+            false
+        };
         let t0 = sys::now_ns();
-        self.stats.step(3, t0.wrapping_sub(w));
+        if flushed {
+            self.stats.step(3, t0.wrapping_sub(w));
+        }
         self.wifi.tick(&self.fs, t0, timesync::wall_ns(t0) / 1_000_000_000);
         // Bluetooth sharing (hci.rs): its own clean-up after an app closed.
         hci::tick();
@@ -1761,22 +1794,38 @@ impl Runtime {
         // (A large bundle found at start is hashed a window at a time as
         // Storage reads it, and mounted once it checks out: `page_ins`.)
         let t1 = sys::now_ns();
-        // With the poll, whether the lock screen is up: Runtime then keeps the
-        // open apps in front, so no built-in screen is reachable behind it.
-        let focus = request(GET, FOCUS, trusted_ui::locked() as u32);
-        let t2 = sys::now_ns();
-        self.stats.step(0, t1 - t0);
-        self.stats.step(1, t2 - t1);
-        let focused = focus.op == OK && focus.value == OPEN_APPS;
-        // Runtime answers 0 while the phone sleeps: the screen is off, so lock.
-        if focus.op == OK && focus.value == 0 {
-            trusted_ui::screen_off();
-        } else if focus.op == OK && !self.power.asleep {
-            trusted_ui::screen_on();
-        }
-        if focused != self.focused {
-            log!("in front: {} (focus {} op {})", focused, focus.value, focus.op);
-        }
+        self.stats.step(0, t1.wrapping_sub(t0));
+        // Decouple GET FOCUS from 4/8 ms touch polls while focused & awake with
+        // no lock/power transition pending: poll RUNTIME at most every 50 ms so
+        // touch polls never spin behind prio-100 RUNTIME.
+        let locked = trusted_ui::locked();
+        let need_focus = !self.focused
+            || !self.home_tried
+            || self.power.asleep
+            || locked != self.focus_locked_sent
+            || t1.wrapping_sub(self.last_focus_ns) >= 50_000_000;
+        let focused = if need_focus {
+            // With the poll, whether the lock screen is up: Runtime then keeps the
+            // open apps in front, so no built-in screen is reachable behind it.
+            let focus = request(GET, FOCUS, locked as u32);
+            self.last_focus_ns = t1;
+            self.focus_locked_sent = locked;
+            let t2 = sys::now_ns();
+            self.stats.step(1, t2.wrapping_sub(t1));
+            // Runtime answers 0 while the phone sleeps: the screen is off, so lock.
+            if focus.op == OK && focus.value == 0 {
+                trusted_ui::screen_off();
+            } else if focus.op == OK && !self.power.asleep {
+                trusted_ui::screen_on();
+            }
+            let f = focus.op == OK && focus.value == OPEN_APPS;
+            if f != self.focused {
+                log!("in front: {} (focus {} op {})", f, focus.value, focus.op);
+            }
+            f
+        } else {
+            true
+        };
         // Not before /data is open: Home and every app see it whole.
         if focused && !self.home_tried && trusted_ui::opened() {
             // Home starts the first time the open apps come to the front, so it
@@ -1823,9 +1872,8 @@ impl Runtime {
         if sample || self.ring.signalled {
             let t = sys::now_ns();
             let (reports, n) = self.ring.take(sample);
-            for &(x, y, down) in &reports[..n] {
-                self.touch(x, y, down);
-            }
+            let mt = self.ring.multi.then(|| self.ring.take_slots());
+            self.apply_touch_batch(&reports[..n], mt.as_ref().map(|(s, m)| &s[..*m]), t);
             self.stats.step(2, sys::now_ns() - t);
         }
         if self.foreground.is_none() && self.shell.dirty {
@@ -1874,20 +1922,28 @@ impl Runtime {
 
     /// Runtime polls (focus, and touch without the interrupt ring): every
     /// 4 ms while apps run and a finger is down or lifted under a second ago,
-    /// 16 ms otherwise or when touch arrives by interrupt, 50 ms idle. (The
-    /// first press after a quiet second waits up to 16 ms, like the ring's.)
+    /// 8 ms while focused on a polling board without an IRQ ring, 16 ms
+    /// otherwise or when touch arrives by interrupt, 50 ms idle.
     /// Every millisecond for a second after a USB install block.
     fn poll_interval(&self, busy: bool) -> u64 {
         // A USB install in progress: its next block within the millisecond.
         if self.usb_install_ns != 0 && self.last_poll.wrapping_sub(self.usb_install_ns) < 1_000_000_000 {
             return 1_000_000;
         }
+        if !busy {
+            return 50_000_000;
+        }
+        if self.ring.live() {
+            return 16_000_000;
+        }
         // Every sample with a finger down moves last_touch_ns (device.rs).
-        let touching = self.last_poll.wrapping_sub(self.last_touch_ns) < 1_000_000_000;
-        match (busy, self.ring.live() || !touching) {
-            (false, _) => 50_000_000,
-            (true, true) => 16_000_000,
-            (true, false) => 4_000_000,
+        let touching = self.ring.down || self.last_poll.wrapping_sub(self.last_touch_ns) < 1_000_000_000;
+        if touching {
+            4_000_000
+        } else if self.focused {
+            8_000_000
+        } else {
+            16_000_000
         }
     }
 
@@ -1895,10 +1951,10 @@ impl Runtime {
     /// as Display routes them, to the app in front.
     fn drain_touch(&mut self) {
         while self.focused && self.ring.signalled {
+            let now = sys::now_ns();
             let (reports, n) = self.ring.take(false);
-            for &(x, y, down) in &reports[..n] {
-                self.touch(x, y, down);
-            }
+            let mt = self.ring.multi.then(|| self.ring.take_slots());
+            self.apply_touch_batch(&reports[..n], mt.as_ref().map(|(s, m)| &s[..*m]), now);
             if n < TOUCH_REPORTS {
                 break;
             }
@@ -2179,7 +2235,15 @@ impl Runtime {
                 // Just as the beam leaves the rows; or soon, while Display
                 // still shows the back surface (it wakes this loop too when
                 // it gives it back).
-                let wait = if scanout::ready() { self.beam.wait_ns(y0, y1).max(50_000) } else { 2_000_000 };
+                let wait = if scanout::ready() {
+                    if scanout::layered() || scanout::double_buffered() {
+                        0
+                    } else {
+                        self.beam.wait_ns(y0, y1).max(50_000)
+                    }
+                } else {
+                    2_000_000
+                };
                 wake = wake.min(now + wait);
             }
         }
@@ -2408,7 +2472,12 @@ impl Runtime {
             );
         }
         self.reap(i);
-        log!("low on app memory: closed {} {} ({} KiB free; it was {} with {} KiB: {})", name, place, self.pool.available() * sys::PAGE_KIB, state, pages * sys::PAGE_KIB, reason);
+        let prefix = if matches!(reason, "app slot limit" | "the app in front needed its slot") {
+            "app slot limit"
+        } else {
+            "low on app memory"
+        };
+        log!("{}: closed {} {} ({} KiB free; it was {} with {} KiB: {})", prefix, name, place, self.pool.available() * sys::PAGE_KIB, state, pages * sys::PAGE_KIB, reason);
         self.life.note(lifecycle::Closed { name, reason, kib: pages * sys::PAGE_KIB, at_s: sys::now_ns() / 1_000_000_000 });
         self.shell.dirty = true;
     }

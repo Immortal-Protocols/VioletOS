@@ -64,6 +64,22 @@ impl Rect {
     pub fn contains(&self, x: i32, y: i32) -> bool {
         x >= 0 && y >= 0 && (x as u32) >= self.x0 && (x as u32) < self.x1 && (y as u32) >= self.y0 && (y as u32) < self.y1
     }
+    /// The parts of `self` outside `cut`: up to four rectangles (above, below, left, right).
+    pub fn outside(self, cut: Rect) -> [Rect; 4] {
+        let y0 = cut.y0.clamp(self.y0, self.y1);
+        let y1 = cut.y1.clamp(self.y0, self.y1);
+        let x0 = cut.x0.clamp(self.x0, self.x1);
+        let x1 = cut.x1.clamp(self.x0, self.x1);
+        if cut.is_empty() || y0 >= y1 || x0 >= x1 {
+            return [self, Rect::default(), Rect::default(), Rect::default()];
+        }
+        [
+            Rect::new(self.x0, self.y0, self.x1, y0),
+            Rect::new(self.x0, y1, self.x1, self.y1),
+            Rect::new(self.x0, y0, x0, y1),
+            Rect::new(x1, y0, self.x1, y1),
+        ]
+    }
 }
 
 /// What has changed since the last composition.
@@ -150,6 +166,21 @@ impl Damage {
     pub fn take(&mut self) -> Damage {
         core::mem::replace(self, Damage::new())
     }
+    /// Remove `cut` from all rectangles in the set.
+    pub fn subtract(&mut self, cut: Rect) {
+        let cut = cut.intersect(&SCREEN);
+        if cut.is_empty() || self.n == 0 {
+            return;
+        }
+        let prev = self.take();
+        for i in 0..prev.len() {
+            for piece in prev.rect(i).outside(cut) {
+                if !piece.is_empty() {
+                    self.add(piece);
+                }
+            }
+        }
+    }
 }
 
 /// Why a submission changed nothing.
@@ -197,12 +228,22 @@ pub struct Scene {
     covered: bool,
     on: bool,
     grab: Grab,
+    slot_grabs: [Grab; 16],
     pub damage: Damage,
 }
 
 impl Scene {
     pub const fn new() -> Scene {
-        Scene { front: 0, scale: (1, 1), band: 0, covered: false, on: true, grab: Grab::None, damage: Damage::new() }
+        Scene {
+            front: 0,
+            scale: (1, 1),
+            band: 0,
+            covered: false,
+            on: true,
+            grab: Grab::None,
+            slot_grabs: [Grab::None; 16],
+            damage: Damage::new(),
+        }
     }
     pub fn front(&self) -> u32 {
         self.front
@@ -290,17 +331,25 @@ impl Scene {
             self.damage.add(SCREEN);
             if !on {
                 self.grab = Grab::None;
+                self.slot_grabs = [Grab::None; 16];
             }
         }
     }
 
     fn cancel_client_gesture(&mut self) -> Option<u32> {
+        let mut killed = None;
+        for g in self.slot_grabs.iter_mut() {
+            if let Grab::Client(c) = *g {
+                *g = Grab::Dead;
+                killed.get_or_insert(c);
+            }
+        }
         match self.grab {
             Grab::Client(c) => {
                 self.grab = Grab::Dead;
                 Some(c)
             }
-            _ => None,
+            _ => killed,
         }
     }
 
@@ -376,6 +425,63 @@ impl Scene {
             self.grab = Grab::None;
         }
         to
+    }
+
+    /// Route one multi-touch contact slot (`id`) enforcing the same security and
+    /// band boundaries as `route()`: system overlays and active `System` grabs
+    /// block all slots from reaching any client.
+    pub fn route_slot(&mut self, id: u8, x: i32, y: i32, down: bool) -> Route {
+        let system_busy = !self.on
+            || self.covered
+            || self.front == 0
+            || self.grab == Grab::System
+            || self.slot_grabs.iter().any(|&g| g == Grab::System);
+        let client_active = matches!(self.grab, Grab::Client(_))
+            || self.slot_grabs.iter().any(|&g| matches!(g, Grab::Client(_)));
+        let in_client = self.client_region().contains(x, y);
+        let front = self.front;
+        let Some(slot) = self.slot_grabs.get_mut(id as usize) else {
+            return if down && !system_busy && in_client {
+                Route::Client(front)
+            } else {
+                Route::Nowhere
+            };
+        };
+        if *slot == Grab::None {
+            if !down {
+                return Route::Nowhere;
+            }
+            *slot = if system_busy {
+                Grab::Dead
+            } else if in_client {
+                Grab::Client(front)
+            } else if client_active {
+                // Keep band touches dead while a client multi-touch gesture is underway.
+                Grab::Dead
+            } else {
+                Grab::System
+            };
+        } else if system_busy && matches!(*slot, Grab::Client(_)) {
+            *slot = Grab::Dead;
+        }
+        let to = match *slot {
+            Grab::System => Route::System,
+            Grab::Client(c) => Route::Client(c),
+            _ => Route::Nowhere,
+        };
+        if !down {
+            *slot = Grab::None;
+        }
+        to
+    }
+
+    /// Release grab state for slots absent from the current hardware packet.
+    pub fn clear_stale_slots(&mut self, present_mask: u16) {
+        for (id, g) in self.slot_grabs.iter_mut().enumerate() {
+            if (present_mask & (1u16 << id)) == 0 {
+                *g = Grab::None;
+            }
+        }
     }
 }
 

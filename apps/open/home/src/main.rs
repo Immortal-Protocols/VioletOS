@@ -240,7 +240,7 @@ fn main() {
             Ok(e) if e.kind == TOUCH_MOVE => {
                 if let Some(d) = drag.as_mut() {
                     let dx = e.x - d.start_x;
-                    if !d.moved && dx.abs() >= 12 {
+                    if !d.moved && dx.abs() > 28 {
                         d.moved = true;
                         s.pressed = None;
                     }

@@ -3744,6 +3744,7 @@ impl Runtime {
             used_ns: sys::now_ns(),
             life: Default::default(),
             sig,
+            multitouch: false,
         }
     }
 
@@ -4221,7 +4222,7 @@ impl Runtime {
             // gets EAGAIN, as fork does, and cannot end other apps.
             let limit = self.app_limit.min(self.untypeds.len());
             let system = self.holds(i, super::policy::Cap::System);
-            while system && self.apps[..limit].iter().all(Option::is_some) && self.reclaim(Some(i)) {}
+            while system && self.apps[..limit].iter().all(Option::is_some) && self.reclaim_for_slot(Some(i)) {}
             // The app in front (and its other processes) may close one app
             // behind it for the slot (mod.rs `reclaim_slot`): a browser
             // starts a process for a new site's network and images.

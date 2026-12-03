@@ -410,8 +410,9 @@ fn main() {
                     }
                 } else if dragging {
                     let dy = last_y - e.y;
-                    let total_dist = (e.x - touch_start.0).abs() + (e.y - touch_start.1).abs();
-                    if total_dist > 14 {
+                    let dx_total = (e.x - touch_start.0).abs();
+                    let dy_total = (e.y - touch_start.1).abs();
+                    if dx_total.max(dy_total) > 28 {
                         drag_moved = true;
                     }
                     if drag_moved && dy != 0 {
