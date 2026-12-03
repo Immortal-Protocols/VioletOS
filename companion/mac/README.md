@@ -117,7 +117,7 @@ In **Settings → Chariot**, sign in with the managed CLI. First pairing with a 
 
 To publish an existing ES module, enter its stable backend app key and choose **Publish JavaScript module**. The result is the app's HTTPS URL. The companion remembers the returned app revision. On a replacement Mac or after an edit elsewhere, supply the known current revision explicitly. A conflict leaves the deployment untouched. The existing deploy tool also accepts a prepared `servers/NAME/worker.mjs`. Python server projects retain their existing deployment flow.
 
-Published app URLs are intended for public clients. A VioletOS app can use its existing HTTPS client directly:
+Chariot forwards visitors to the published handler. Each app decides which routes are public and how to authenticate visitors on protected routes. A VioletOS app can call a public route with its existing HTTPS client:
 
 ```python
 import violet
@@ -125,4 +125,4 @@ origin = "https://<published-label>.apps.chariots.sh"
 status, data = violet.https_request("GET", origin + "/items")
 ```
 
-Rust apps use `violet::http::get` or `violet::http::request`. Only the publish and management operations carry publisher credentials. Public invocation requires the Chariot gateway rollout: a gateway still enforcing the earlier app-bearer contract returns HTTP 401.
+Rust apps use `violet::http::get` or `violet::http::request`. Keep publisher credentials in the companion. For a read-only production smoke test, send an ordinary GET to the [public Chariot checkpoint](https://af5e6395ec133947d0faa3e4dcbe1b6418725f119.apps.chariots.sh/checkpoint) and check for HTTP 200 and a checkpoint status of `Verified`.
