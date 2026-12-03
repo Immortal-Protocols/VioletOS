@@ -248,31 +248,6 @@ fn round_corner(cv: &mut Canvas, r: Rect, right: bool, bottom: bool) {
     }
 }
 
-/// The large key of a deck, with its picture and its word (`fp-button size="key"`): the
-/// plate, its tone and its travel are the shared key's. It keeps the large picture and the
-/// word of a large key at any height (over the keyboard it is a control high, and the shared
-/// key would then set it as a small one), and the word keeps the tracking of `title` at
-/// whatever size the look gives it, as in the reference. Centred, or with `keys: split` the word at the left and the picture, a little
-/// smaller, at the right.
-#[allow(clippy::too_many_arguments)]
-fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: bool) {
-    parts::key(cv, f, x, y, w, h, "", None, tone, pressed);
-    let ink = parts::key_tones(tone, pressed).1;
-    let look = fp::look();
-    let style = Style { tracking_em: fp::t().title.tracking_em, ..look.key_text() };
-    let (side, gap, pad) = (size::ICON_LG, space::S8, space::S24);
-    let top = y + (h - style.line) / 2.0;
-    if look.is("keys", "split") {
-        let small = side * look.key_icon_scale;
-        f.label(cv, style, word, x + pad, top, ink);
-        fp::icon(cv, glyph, x + w - pad - side + (side - small) / 2.0, y + (h - small) / 2.0, small, ink);
-    } else {
-        let left = x + (w - side - gap - f.width(style, word)) / 2.0;
-        fp::icon(cv, glyph, left, y + (h - side) / 2.0, side, ink);
-        f.label(cv, style, word, left + side + gap, top, ink);
-    }
-}
-
 // ---------------------------------------------------------------- the application
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -289,6 +264,8 @@ enum Press {
     Back,
     Trash,
     Undo,
+    /// The bar a search that found nothing offers: it hands the words to the agent.
+    Offer,
 }
 
 /// What the notice says.
@@ -351,6 +328,8 @@ struct Pane {
 struct Notes {
     /// The touch being handled was sampled at this time (`Event::t_us`): for the list's speed.
     stamp: u64,
+    /// The film of the bar that hands an empty search to the agent.
+    offer: parts::OfferClock,
     fonts: Typography,
     legacy: Fonts,
     base: String,
@@ -410,6 +389,7 @@ impl Notes {
             kb_on: false,
             drawn_foot: None,
             stamp: 0,
+            offer: Default::default(),
             flow: fp::scroll::Scroller::new(1.0, 0.0),
         }
     }
@@ -576,9 +556,13 @@ impl Notes {
             }
             y += bar.height + layout::SEAM;
         }
-        if bars.is_empty() {
+        let words = self.search.trim().to_string();
+        if self.offer.track((bars.is_empty() && !words.is_empty()).then_some(words.as_str())) {
+            // a search that found nothing offers to write it: the bar that hands it to the agent
+            parts::offer(cv, &self.fonts, layout::MARGIN, top - self.scroll, FULL, "Write", &words, self.offer.frame(), false, self.pressed == Some(Press::Offer));
+        } else if bars.is_empty() {
             // nothing here: one line, on the ground (round 17)
-            let words = if self.search.trim().is_empty() { "No notes" } else { "Nothing found" };
+            let words = "No notes";
             let style = fp::t().readout_sm;
             let mut line = top;
             for part in parts::wrap(&self.fonts, style, words, FULL - 2.0 * layout::PAD) {
@@ -609,7 +593,7 @@ impl Notes {
             parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
         }
         cv.set_clip(clip);
-        large_key(cv, &self.fonts, at.key, "New note", "plus", Tone::Strong, self.pressed == Some(Press::New));
+        parts::large_key(cv, &self.fonts, at.key, "New note", "plus", Tone::Strong, self.pressed == Some(Press::New));
     }
 
     // ------------------------------------------------------------ one note
@@ -725,7 +709,7 @@ impl Notes {
             Page::Edit(_) => page(self.up()).2,
         };
         let was = self.drawn_foot.replace(foot);
-        let alone = self.keys.moving() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating() && !self.flow.moving() && self.down.is_none();
+        let alone = self.keys.moving() && !self.offer.playing() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating() && !self.flow.moving() && self.down.is_none();
         let was = was.filter(|_| alone)?;
         // (from a little above, for the caret and the last line's descenders)
         let top = fp::px(was.min(foot) - fp::t().heading.line).max(0);
@@ -830,6 +814,11 @@ impl Notes {
     fn step(&mut self) -> bool {
         let now = Instant::now();
         let mut dirty = false;
+        // the bar's film plays while it is shown (an open note shows no list)
+        if self.page != Page::List {
+            self.offer.track(None);
+        }
+        dirty |= self.offer.playing();
         if self.swipe.animating() {
             if let Some(i) = self.swipe.advance() {
                 self.swiped = None;
@@ -891,6 +880,7 @@ impl Notes {
     /// How long nothing needs doing. None: until something is touched.
     fn wait(&self) -> Option<Duration> {
         let moving = self.swipe.animating()
+            || self.offer.playing()
             || self.keys.moving()
             || self.flow.moving()
             || self.typing != self.kb_on
@@ -947,6 +937,10 @@ impl Notes {
                 if x >= kx && x < kx + kw && y >= ky && y < ky + kh {
                     return Some(Press::New);
                 }
+                let (top, foot) = self.frame(self.typing).window;
+                if self.bars().is_empty() && !self.search.trim().is_empty() && y >= top && y < foot && parts::offer_hit(x, y, layout::MARGIN, top - self.scroll, FULL) {
+                    return Some(Press::Offer);
+                }
                 self.hits.iter().find(|(_, r)| r.contains(fp::px(x), fp::px(y))).map(|(i, _)| Press::Bar(*i))
             }
             Page::Edit(_) if parts::back_hit(x, y) => Some(Press::Back),
@@ -959,6 +953,9 @@ impl Notes {
     fn tap(&mut self, what: Option<Press>, x: f32, y: f32) {
         match what {
             Some(Press::Undo) => self.undo(),
+            Some(Press::Offer) => {
+                let _ = fp::ask_agent(&format!("Write a note: {}", self.search.trim()));
+            }
             Some(Press::New) => self.write_new(),
             Some(Press::Bar(i)) => self.open(i),
             Some(Press::Back) => self.close(0.0),
@@ -1353,9 +1350,11 @@ mod tests {
             let inked: Vec<i32> = (fp::px(top)..fp::px(foot)).filter(|&y| (0..violet::W as i32).any(|x| cv.get(x, y) | 0xff00_0000 != ground)).collect();
             (inked.len(), inked.last().map_or(0.0, |y| *y as f32 / fp::SCALE - top))
         };
+        // a search that finds nothing offers to write it: one bar, the height of a large control
         notes.search = "zz".into();
         let (rows, reach) = lines(&mut notes);
-        assert!(rows > 0 && reach <= fp::t().readout_sm.line, "one line only: {reach}");
+        assert!(rows > 0 && reach <= parts::offer_height(), "one bar only: {reach}");
+        assert_eq!(notes.press_at(180.0, notes.frame(false).window.0 + 10.0), Some(Press::Offer));
         notes.search.clear();
         notes.book.notes.clear();
         let (rows, reach) = lines(&mut notes);
