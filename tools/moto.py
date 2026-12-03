@@ -291,13 +291,21 @@ def touch(x, y, down):
     host("touch", round(float(x) * SCALE), round(float(y) * SCALE), 1 if down else 0, timeout=10)
 
 
+def hands_off():
+    """Never touch the phone for a test while someone is using it."""
+    if os.environ.get("MOTO_FORCE") != "1" and running() and in_use():
+        raise SystemExit("someone is using the phone (a finger moved in the last seconds): not touching it")
+
+
 def cmd_tap(x, y):
+    hands_off()
     touch(x, y, True)
     time.sleep(0.1)
     touch(x, y, False)
 
 
 def cmd_swipe(x0, y0, x1, y1, steps=10):
+    hands_off()
     x0, y0, x1, y1, steps = float(x0), float(y0), float(x1), float(y1), int(steps)
     for i in range(steps + 1):
         touch(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps, True)

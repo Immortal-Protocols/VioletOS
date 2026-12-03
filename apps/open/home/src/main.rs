@@ -276,13 +276,16 @@ fn main() {
     let mut last_sound = Instant::now();
     // edit mode: Home drawn once without the tremble, turned tile by tile each frame
     let mut flat: Option<Canvas> = None;
+    // frames, the time drawing them, the first and the last: for the log
+    let mut tremble_meter = (0u32, Duration::ZERO, Instant::now(), Instant::now());
     // the tiles' physics: thrown, and past the foot it gives and comes back (the top is the
     // way to search, so the tiles stop there)
     let mut grid = violet::faceplate::scroll::Scroller::new(grid_view(), 0.0);
     loop {
         let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some())) {
             next_pull_draw.saturating_duration_since(Instant::now())
-        } else if focused && grid.moving() {
+        } else if focused && (grid.moving() || (home.editing && home.lifted.is_none())) {
+            // a throw, or edit mode's tremble: a frame for every frame of the panel
             violet::frame::due()
         } else if focused && s.agent.animating() {
             Duration::from_millis(125)
@@ -784,6 +787,11 @@ fn main() {
         if !home.editing || home.lifted.is_some() {
             flat = None;
         }
+        if !home.editing && tremble_meter.0 > 0 {
+            let (n, drew, first, last) = tremble_meter;
+            println!("home: tremble {} frames, drawn avg {:.1} ms, a frame every {:.1} ms", n, drew.as_secs_f64() * 1000.0 / n as f64, last.duration_since(first).as_secs_f64() * 1000.0 / (n.max(2) - 1) as f64);
+            tremble_meter = (0, Duration::ZERO, Instant::now(), Instant::now());
+        }
         if home.editing && home.lifted.is_none() && tremble.elapsed() >= DISPLAY_PERIOD{
             tremble=Instant::now();home.motion_ms=boot_at.elapsed().as_secs_f64()*1000.;
             let tiles=Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32);
@@ -796,12 +804,17 @@ fn main() {
                 home.still = false;
                 flat = Some(still);
             }
+            let drawing = Instant::now();
             if let Some(still) = flat.as_ref() {
                 let rects: Vec<Rect> = (0..s.apps.len()).filter_map(|i| home.tile_rect(i)).collect();
                 tremble::compose(&mut c, still, &rects, tiles, home.motion_ms, violet::faceplate::g().chassis);
                 home.draw_done(&mut c);
             }
             screen.show(&c,tiles);
+            if tremble_meter.0 == 0 {
+                tremble_meter.2 = drawing;
+            }
+            tremble_meter = (tremble_meter.0 + 1, tremble_meter.1 + drawing.elapsed(), tremble_meter.2, Instant::now());
         }
         if home.searching && pull.is_none() {
             // the keyboard's own time: delete repeats while held, the letter above the finger goes
