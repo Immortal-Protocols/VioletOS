@@ -69,8 +69,32 @@ def detail(session):
 
 SIMULATED = {"VIOLET_RECORDER_INPUT": "simulated:4.2"}
 
+def held(ms, make):
+    """The bar's film held at the reference's moment (VIOLET_OFFER_HOLD_MS, read on the Mac)."""
+    import os
+    def m(Session):
+        os.environ["VIOLET_OFFER_HOLD_MS"] = str(ms)
+        try:
+            return make(Session)
+        finally:
+            os.environ.pop("VIOLET_OFFER_HOLD_MS", None)
+    return m
+
+
+def typed(x, y, words):
+    """Touch a search field and type, the keyboard staying up (round 20's scenes of a search
+    that finds nothing)."""
+    def then(session):
+        session.tap(x, y)
+        session.settle()
+        session.text(words)
+        session.settle()
+    return then
+
+
 SCENES = {
     "recorder-list": recorder(),
+    "recorder-none": held(1300, recorder(then=typed(120, 130, "harbour"))),
     "recorder-recording": recorder(then=record, env=SIMULATED),
     "recorder-recording-icons": recorder(settings={"fp.recKeys": "icons"}, then=record, env=SIMULATED),
     "recorder-detail": recorder(then=detail),

@@ -553,7 +553,8 @@ impl Recorder {
         }
         // the bar's film plays while a search finds nothing
         let words = (self.page == Page::Library && self.searching() && self.shown().is_empty()).then(|| self.search.trim().to_string());
-        changed |= self.offer.track(words.as_deref());
+        self.offer.track(words.as_deref());
+        changed |= self.offer.playing();
         changed
     }
 

@@ -499,7 +499,8 @@ impl Maps {
         self.seen.clear();
         // the bar's film plays while a search finds nothing
         let words = (self.picked.is_none() && !self.query.trim().is_empty() && self.results().is_empty()).then(|| self.query.trim().to_string());
-        moving |= self.offer.track(words.as_deref());
+        self.offer.track(words.as_deref());
+        moving |= self.offer.playing();
         if self.origin.is_none() || cam.z < 0.03 {
             return moving;
         }

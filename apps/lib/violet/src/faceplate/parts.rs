@@ -612,12 +612,26 @@ impl OfferClock {
     }
 
     pub fn frame(&self) -> usize {
-        self.0.as_ref().map_or(0, |(at, _)| offer_frame(at.elapsed().as_secs_f64() * 1000.0))
+        self.0.as_ref().map_or(0, |(at, _)| offer_frame(offer_held().unwrap_or_else(|| at.elapsed().as_secs_f64() * 1000.0)))
     }
 
+    /// The film is shown and moves (it needs a frame now and then).
     pub fn playing(&self) -> bool {
-        self.0.is_some()
+        self.0.is_some() && offer_held().is_none()
     }
+}
+
+/// For the pictures of the reference's scenes on the Mac: the film held at one moment
+/// (`VIOLET_OFFER_HOLD_MS`), so that the same frame is drawn every time and nothing moves.
+#[cfg(target_os = "macos")]
+fn offer_held() -> Option<f64> {
+    static HELD: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *HELD.get_or_init(|| std::env::var("VIOLET_OFFER_HOLD_MS").ok().and_then(|v| v.parse().ok()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn offer_held() -> Option<f64> {
+    None
 }
 
 // ---------------------------------------------------------------- how much (fp-slider, bar)

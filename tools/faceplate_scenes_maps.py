@@ -74,8 +74,32 @@ def card(session):
     session.settle(quiet=.6)
 
 
+def held(ms, make):
+    """The bar's film held at the reference's moment (VIOLET_OFFER_HOLD_MS, read on the Mac)."""
+    import os
+    def m(Session):
+        os.environ["VIOLET_OFFER_HOLD_MS"] = str(ms)
+        try:
+            return make(Session)
+        finally:
+            os.environ.pop("VIOLET_OFFER_HOLD_MS", None)
+    return m
+
+
+def typed(x, y, words):
+    """Touch a search field and type, the keyboard staying up (round 20's scenes of a search
+    that finds nothing)."""
+    def then(session):
+        session.tap(x, y)
+        session.settle()
+        session.text(words)
+        session.settle()
+    return then
+
+
 SCENES = {
     "maps": maps(),
+    "maps-none": held(1500, maps(then=typed(180, 700, "bakery"))),
     "maps-street": maps(then=street),
     "maps-water": maps(then=water),
     "maps-list": maps(then=pulled_up),

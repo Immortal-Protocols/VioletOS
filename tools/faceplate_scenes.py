@@ -86,6 +86,7 @@ def settings_page(*path, settings=None):
 
 
 SCENES.update({
+    "settings-none": app("settings", env={"VIOLET_OFFER_HOLD_MS": "1300"}, then=lambda session: (session.tap(120, 130), session.settle(), session.text("night shift"), session.settle())),
     "settings-colours": settings_page("Appearance", "Colours"),
     "settings-home": settings_page("Appearance", "Home"),
     "settings-display": settings_page("Display"),

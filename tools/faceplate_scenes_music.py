@@ -33,8 +33,32 @@ def play(number, then_close=False):
     return then
 
 
+def held(ms, make):
+    """The bar's film held at the reference's moment (VIOLET_OFFER_HOLD_MS, read on the Mac)."""
+    import os
+    def m(Session):
+        os.environ["VIOLET_OFFER_HOLD_MS"] = str(ms)
+        try:
+            return make(Session)
+        finally:
+            os.environ.pop("VIOLET_OFFER_HOLD_MS", None)
+    return m
+
+
+def typed(x, y, words):
+    """Touch a search field and type, the keyboard staying up (round 20's scenes of a search
+    that finds nothing)."""
+    def then(session):
+        session.tap(x, y)
+        session.settle()
+        session.text(words)
+        session.settle()
+    return then
+
+
 SCENES = {
     "music-shelf": app("music"),
+    "music-none": held(1300, app("music", then=typed(120, 130, "dsd"))),
     "music-tape": app("music", then=tape),
     "music-player": app("music", then=play(2), env=HOLD),
     "music-player-bars": app("music", then=play(1), env=HOLD),

@@ -70,11 +70,35 @@ def swipe_first(session):
     session.settle()
 
 
+def held(ms, make):
+    """The bar's film held at the reference's moment (VIOLET_OFFER_HOLD_MS, read on the Mac)."""
+    import os
+    def m(Session):
+        os.environ["VIOLET_OFFER_HOLD_MS"] = str(ms)
+        try:
+            return make(Session)
+        finally:
+            os.environ.pop("VIOLET_OFFER_HOLD_MS", None)
+    return m
+
+
+def typed(x, y, words):
+    """Touch a search field and type, the keyboard staying up (round 20's scenes of a search
+    that finds nothing)."""
+    def then(session):
+        session.tap(x, y)
+        session.settle()
+        session.text(words)
+        session.settle()
+    return then
+
+
 SCENES = {
     "notes": notes(),
     "notes-note": notes(then=open_first),
     "notes-swipe": notes(then=swipe_first),
     "notes-typing": notes(then=search),
+    "notes-none": held(1300, notes(then=typed(100, 130, "tide table"))),
     "colours-graphite-notes": notes({"fp.ground": "800", "fp.box": "700"}),
     "home-compact-apps": notes({"fp.density": "compact"}),
     "look-round-notes": notes({"fp.corner": "round"}),
