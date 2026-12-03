@@ -24,6 +24,9 @@ def main():
     progress_path = os.environ.get("VIOLET_MODEL_PROGRESS_PATH")
     path = Path(progress_path) if progress_path else None
     model = os.environ.get("VIOLET_ROSE_LOCAL_BRAIN", "mlx-community/Qwen3.5-35B-A3B-4bit")
+    inkling = os.environ.get("VIOLET_USE_QWEN") != "1" and "VIOLET_ROSE_LOCAL_BRAIN" not in os.environ
+    if inkling:
+        model = os.environ.get("VIOLET_INKLING_SNAPSHOT", "thinkingmachines/Inkling-2-Mini")
     environment = Path(sys.prefix)
     stages = 3 if args.no_local_chat else 4
 
@@ -55,7 +58,7 @@ def main():
 
         report(title, step)
         options = {"tqdm_class": DownloadProgress} if path is not None else {}
-        snapshot_download(repo, allow_patterns=patterns, **options)
+        return snapshot_download(repo, allow_patterns=patterns, **options)
 
     for repo, title in (
         ("mlx-community/silero-vad", "Downloading speech detection"),
@@ -68,7 +71,17 @@ def main():
     download("gradium/phonon-voices", "Downloading voices", 3, [f"voices/{voice}.safetensors" for voice in VOICES])
     (environment / ".violet-voice-models-ready").touch()
     if not args.no_local_chat:
-        if not Path(model).is_dir():
+        if inkling:
+            from inkling_runtime import install_runtime
+            report("Preparing the Inkling runtime", 4)
+            install_runtime(environment)
+            checkpoint = os.environ.get("VIOLET_INKLING_SNAPSHOT")
+            if checkpoint is None:
+                checkpoint = download(model, "Downloading Inkling 2 Mini", 4)
+            if not (Path(checkpoint) / "config.json").is_file():
+                raise ValueError(f"Inkling checkpoint missing at {checkpoint}")
+            (environment / ".violet-inkling-snapshot").write_text(str(Path(checkpoint).resolve()))
+        elif not Path(model).is_dir():
             download(model, "Downloading the conversation model", 4)
         (environment / ".violet-local-model-ready").write_text(model + "\n", encoding="utf-8")
 

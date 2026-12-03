@@ -144,7 +144,7 @@ struct ContentView: View {
                     advancedOptions.toggle()
                 }
                 .sheet(isPresented: $advancedOptions) {
-                    AgentModalPanel(title: "Advanced Options") {
+                    AgentModalPanel(title: "Advanced Options", width: 540) {
                         AdvancedAgentOptions().environmentObject(model)
                     }
                 }

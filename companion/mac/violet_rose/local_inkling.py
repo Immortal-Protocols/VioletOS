@@ -146,8 +146,17 @@ class LocalInklingChat:
         self.history: list[dict] = []
         self._lock = threading.Lock()
 
-    def start(self) -> None:
-        threading.Thread(target=self._probe, name="inkling-chat-probe", daemon=True).start()
+    def start(self, *, wait=False) -> None:
+        if wait:
+            self._probe()
+            if not self.ready.is_set():
+                raise RuntimeError(self.failed or "Inkling failed to start")
+        else:
+            threading.Thread(target=self._probe, name="inkling-chat-probe", daemon=True).start()
+
+    def reset(self):
+        with self._lock:
+            self.history.clear()
 
     def _probe(self) -> None:
         t0 = time.monotonic()
@@ -172,7 +181,7 @@ class LocalInklingChat:
         if len(self.history) > MAX_HISTORY_TURNS * 2:
             self.history = self.history[-MAX_HISTORY_TURNS * 2:]
 
-    def turn(self, text: str, on_piece: Callable[[str], None], cancelled: Callable[[], bool]) -> str | None:
+    def turn(self, text: str, on_piece: Callable[[str], None], cancelled: Callable[[], bool], *, force_local=False) -> str | None:
         """Handle one user turn on Inkling 2 Mini.
 
         Returns None only when `local_only=False` and the model requests a tool that
@@ -183,12 +192,6 @@ class LocalInklingChat:
             return None
         with self._lock:
             sys_prompt = self.system()
-            if self.local_only:
-                sys_prompt += (
-                    "\nReply in 1-2 short spoken sentences with plain words (no markdown or lists). "
-                    "When the user names an app to open, edit, or publish, call open_app, build_app, or share_app directly without calling list_apps first. "
-                    "Before calling remove_app, ask for spoken confirmation without calling any tool."
-                )
             messages = [{"role": "system", "content": sys_prompt}, *self.history, {"role": "user", "content": text.strip()}]
             tools = VIOLET_LOCAL_TOOLS if (self.local_only or self.tool_executor) else None
 

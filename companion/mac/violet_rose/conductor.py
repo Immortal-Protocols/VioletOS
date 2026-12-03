@@ -370,6 +370,25 @@ class LocalVioletConductor(VioletConductor):
         )
 
 
+class InklingConductor(LocalVioletConductor):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.model = "Inkling 2 Mini"
+
+    def instruction_settings(self):
+        from violet_rose.local_inkling import VIOLET_LOCAL_TOOLS
+        rules = (f"You are {self.identity.name}, the owner's voice agent on their VioletOS phone. "
+                 "Reply in short spoken sentences. Use the available tools when asked to act. "
+                 "Ask for confirmation before removing an app.")
+        result = instructions.preview(self.instruction_file, rules,
+                                      [tool["function"]["name"] for tool in VIOLET_LOCAL_TOOLS], self.identity.name)
+        result["local"] = result["effective"]
+        return result
+
+    def local_system(self):
+        return self._policy()
+
+
 class LocalHarnessConductor(VioletConductor):
     """Rose's conversation tools, with Codex connected only to the on-device model."""
     previous_conversation = ()

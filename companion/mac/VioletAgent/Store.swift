@@ -16,6 +16,7 @@ struct Saved: Codable {
     var name: String?    // what the user calls the agent; "Violet" when unset
     var voice: String?   // the RoseOS (Phonon) voice
     var backend: String? // "rose" (default) or "bro" (pixel-voice)
+    var useCodexStack: Bool?
     var phonesWithFirstApp: Set<String>?
 }
 
