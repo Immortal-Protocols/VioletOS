@@ -115,6 +115,10 @@ pub const SECTORS_SEND: u32 = 33;
 /// sectors in the window (words [bytes]), 2 if the read failed or none was
 /// asked (a bridge started again has none).
 pub const SECTORS_TAKE: u32 = 34;
+/// The bridge's own log lines since it was last asked (it has no log page):
+/// `value` bytes of text in the window. The Open Runtime asks after an
+/// answer that is an error and writes them to its log (datalink.rs `call`).
+pub const NOTES: u32 = 35;
 pub const UPDATE_INFO: u32 = 0;
 pub const UPDATE_HASH: u32 = 1;
 pub const UPDATE_WRITE: u32 = 2;

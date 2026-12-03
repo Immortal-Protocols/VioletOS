@@ -280,6 +280,10 @@ impl Space {
     pub fn usage(&self) -> (usize, usize) {
         (self.slot_word(0) as usize, self.slot_word(1) as usize)
     }
+    /// Pool pages its family (the app's processes) owns.
+    pub fn family(&self) -> usize {
+        self.slot_word(2) as usize
+    }
     /// At its family's cap: no new page.
     pub fn capped(&self) -> bool {
         self.slot_word(2) >= status_word(ST_CAP)

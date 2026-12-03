@@ -1197,6 +1197,18 @@ impl<D: BlockDev> Fs<D> {
 
     // ---- files ----
 
+    /// Tests only: an inode's block pointers (to damage what they name).
+    #[cfg(test)]
+    pub fn pointers(&mut self, ino: u32) -> Result<[u32; 15], Error> {
+        Ok(self.inode(ino)?.ptr)
+    }
+    /// Tests only: commit a word into a metadata block, as a bug would,
+    /// with its checksum and integrity tag made as for any change.
+    #[cfg(test)]
+    pub fn poke(&mut self, blk: u32, at: usize, v: u32) -> Result<(), Error> {
+        self.wr(blk, at, v)?;
+        self.commit_inner()
+    }
     pub fn stat(&mut self, ino: u32) -> Result<Inode, Error> {
         self.live()?;
         let r = self.inode(ino);

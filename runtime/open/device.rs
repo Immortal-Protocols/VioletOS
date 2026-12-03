@@ -74,6 +74,16 @@ pub enum Kind {
 /// Ancillary FD queue for AF_UNIX `SCM_RIGHTS` passing (`tx`, `rx`).
 pub type FdQueue = Rc<RefCell<VecDeque<Vec<Rc<RefCell<OpenFile>>>>>>;
 
+impl Kind {
+    /// The path of a file descriptor's file, for the log.
+    pub fn clone_path(&self) -> Option<alloc::string::String> {
+        match self {
+            Kind::File { path } => Some(path.clone()),
+            _ => None,
+        }
+    }
+}
+
 pub struct OpenFile {
     pub kind: Kind,
     pub offset: u64,
@@ -2104,6 +2114,9 @@ impl Runtime {
                 let slot = *slot;
                 let (state, error) = self.net.state(slot);
                 let got = self.net.recv(slot, len as usize);
+                if !got.is_empty() {
+                    super::sockets::touch(slot);
+                }
                 if got.is_empty() {
                     return match state {
                         super::net::PEER_CLOSED => 0,

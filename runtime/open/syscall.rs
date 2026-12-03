@@ -252,6 +252,14 @@ impl Runtime {
             }
             #[cfg(target_arch = "aarch64")]
             let o = self.after64(i, o);
+            // An I/O error, a full disk or a file too large is never
+            // silent: the call, who made it and the file its first argument
+            // names, a few times a second at most.
+            if let Done(r) = o {
+                if matches!(r, -5 | -27 | -28) {
+                    self.note_io_error(i, number, mrs[0] as i32, r);
+                }
+            }
             // (An exit ends the app: there is nothing left to trace.)
             if self.apps[i].as_ref().is_some_and(|a| traced(&a.path)) {
                 let pid = self.ident(i, Some(slot)).0;
@@ -275,6 +283,21 @@ impl Runtime {
         if swapped {
             self.vfork_swap(i, slot);
         }
+    }
+
+    fn note_io_error(&self, i: usize, number: u32, fd: i32, r: i32) {
+        static TOLD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        let now = super::sys::now_ns();
+        if now.wrapping_sub(TOLD.load(core::sync::atomic::Ordering::Relaxed)) < 250_000_000 {
+            return;
+        }
+        TOLD.store(now, core::sync::atomic::Ordering::Relaxed);
+        let Some(a) = self.apps[i].as_ref() else { return };
+        let path = match self.file(i, fd).map(|f| f.borrow().kind.clone_path()) {
+            Some(Some(p)) => p,
+            _ => String::new(),
+        };
+        crate::log!("io: {} (pid {}) call {} = errno {} {}", a.name, a.pid, number, -r, path);
     }
 
     /// Answer a system call: the result, or a signal handler first (signals,
@@ -1447,8 +1470,10 @@ impl Runtime {
             }
             "/dev/violet/audio" => {
                 if !super::device::audio_present(self.audio) {
+                    crate::log!("audio: no audio service for {} (pid {})", self.apps[i].as_ref().map_or("?", |a| a.name.as_str()), self.apps[i].as_ref().map_or(0, |a| a.pid));
                     return Done(ENODEV);
                 }
+                crate::log!("audio: {} (pid {}) opened the output", self.apps[i].as_ref().map_or("?", |a| a.name.as_str()), self.apps[i].as_ref().map_or(0, |a| a.pid));
                 Kind::Audio { channels: 2, pending: Vec::new(), at: None }
             }
             "/dev/violet/camera" => {

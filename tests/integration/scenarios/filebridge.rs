@@ -313,6 +313,49 @@ fn large_files_are_evicted_after_commit_and_streamed_from_storage() {
     assert_eq!(rt.fs.read_at_as(&me, path, 70_000, 8).as_deref(), Some(&b"VIOLETOS"[..]));
 }
 
+/// Ladybird's profile database on the Moto G Play: SQLite opens its file
+/// O_RDWR (no O_TRUNC) at every start. The file, over 64 KiB, had been
+/// evicted from the bridge's memory after a commit. That open used to mark
+/// the file changed with its empty in-memory buffer, so the write-back
+/// replaced it on the volume with nothing, while the bridge still gave its
+/// old size: reads past 0 came back short (SQLite's 522) and a rename found
+/// no bytes to bring in (EIO).
+#[test]
+fn opening_a_large_stored_file_keeps_its_bytes() {
+    let (mut rt, b) = fb::phone(vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let path = "/data/notes.db";
+    let payload: Vec<u8> = (0..80_000usize).map(|i| ((i * 13 + 5) & 0xff) as u8).collect();
+    assert!(rt.fs.create_as(&me, path, true, true, 1));
+    let mut off = 0u64;
+    for chunk in payload.chunks(32 * 1024) {
+        off = rt.fs.write_as(&me, path, off, false, chunk, 1).expect("write");
+    }
+    assert!(fb::data::sync(&mut rt.fs));
+    assert_eq!(b.borrow().server.fs.remote_size(path), Some(payload.len() as u64));
+    for round in 0..2 {
+        // open(O_RDWR | O_CREAT), then the write-back's passes and a sync.
+        assert!(rt.fs.create_as(&me, path, true, false, 2));
+        for _ in 0..8 {
+            fb::data::flush(&mut rt.fs);
+        }
+        assert!(fb::data::sync(&mut rt.fs));
+        let mut back = Vec::new();
+        while back.len() < payload.len() {
+            let part = rt.fs.read_at_as(&me, path, back.len() as u64, 40_000).expect("read");
+            assert!(!part.is_empty(), "round {round}: short read at {}", back.len());
+            back.extend_from_slice(&part);
+        }
+        assert_eq!(back, payload, "round {round}");
+        // SQLite's recovery renames a database it cannot read.
+        let broken = "/data/notes.db.broken";
+        assert_eq!(rt.fs.rename_as(&me, path, broken), Ok(()), "round {round}");
+        assert_eq!(rt.fs.rename_as(&me, broken, path), Ok(()), "round {round}");
+        assert!(fb::data::sync(&mut rt.fs));
+        fb::restart(&b, &mut rt);
+    }
+}
+
 #[test]
 fn open_files_follow_a_rename_of_their_file_or_its_directory() {
     use crate::open::fs::Fs;

@@ -119,11 +119,11 @@ pub const QUOTA_APPS: usize = 12;
 /// The app table: the most processes that may run at once on any board. How
 /// many actually may is `Runtime::app_limit`, set at boot from the kernel
 /// memory slices that fit and what the pool holds (lifecycle::app_limit).
-/// Fault badges are app << 12. The Moto G Play has up to 16 (the process
-/// manager's SLOTS; 14 kernel slices fit today): a browser alone runs
-/// eleven (its own, and network, render, GPU, image, media, video and
-/// audio processes), and with twelve a new site's network process had no
-/// slot, so every page after a busy one failed to load.
+/// Fault badges are app << 12. The Moto G Play has up to 24 (the process
+/// manager's SLOTS; 22 kernel slices fit today): a browser alone runs
+/// eleven to fifteen (its own, and network, render, GPU, image, media,
+/// video and audio processes), and with twelve a new site's network
+/// process had no slot, so every page after a busy one failed to load.
 pub const MAX_APPS: usize = memory::proto::SLOTS;
 /// `wake`'s result for a thread in Wait::Page: an empty answer to its
 /// fault (no system call result is this).
@@ -2448,6 +2448,18 @@ impl Runtime {
         let pages = app.space.usage().0 + app.surface.as_ref().map_or(0, |s| s.pages.len());
         let (name, state) = (app.name.clone(), app.life.state.name());
         let place = if self.foreground == Some(i) { "in front" } else { "in the background" };
+        // Which bound it met, for an app that ran out itself (procmgr.rs
+        // `starved`): its page tables (kernel memory), its family's pages
+        // against the cap, or the pool.
+        #[cfg(target_os = "none")]
+        if reason == "out of memory" {
+            let (owned, tables) = app.space.usage();
+            log!(
+                "memory: {} holds {} KiB in {} page tables; its app holds {} of a {} KiB cap; the pool has {} KiB",
+                name, owned * sys::PAGE_KIB, tables, app.space.family() * sys::PAGE_KIB,
+                self.pool.app_cap() as usize * sys::PAGE_KIB, self.pool.available() * sys::PAGE_KIB
+            );
+        }
         self.reap(i);
         log!("low on app memory: closed {} {} ({} KiB free; it was {} with {} KiB: {})", name, place, self.pool.available() * sys::PAGE_KIB, state, pages * sys::PAGE_KIB, reason);
         self.life.note(lifecycle::Closed { name, reason, kib: pages * sys::PAGE_KIB, at_s: sys::now_ns() / 1_000_000_000 });
