@@ -764,9 +764,19 @@ impl Home {
             crate::tile::draw_with(canvas, &self.fonts, r, (cell.width, cell.height), &face, visible, false);
         }
         if self.editing && !self.index {
-            // one quiet key on each tile: a small picture of Home's grid, the squares this
-            // tile takes in the first ink (shown while a tile is carried too, as the reference
-            // has it: home-edit-carry)
+            self.draw_key(canvas, r, cell, visible, key_scale);
+        }
+    }
+
+    /// Edit mode's key on the tile whose box is `r` (laid out for `cell`), within `visible`: one
+    /// quiet key on each tile, a small picture of Home's grid, the squares this tile takes in
+    /// the first ink (shown while a tile is carried too, as the reference has it:
+    /// home-edit-carry). It is the last thing drawn on a tile: laid over a tile drawn at rest it
+    /// makes the tile as edit mode draws it (still.rs).
+    pub fn draw_key(&self, canvas: &mut Canvas, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
+        let ground = &fp::look().ground;
+        canvas.set_clip(visible);
+        {
             let key = key_rect(r, cell);
             let (kx, ky) = (key.x0 as f32 / fp::SCALE, key.y0 as f32 / fp::SCALE);
             let (cx, cy) = ((key.x0 + key.x1) as f32 / (2.0 * fp::SCALE), (key.y0 + key.y1) as f32 / (2.0 * fp::SCALE));
@@ -910,6 +920,12 @@ impl Home {
         {
             return None;
         }
+        self.film_area(i)
+    }
+
+    /// Where the film of tile `i` is drawn (not a row's: its picture is still).
+    fn film_area(&self, i: usize) -> Option<Rect> {
+        let cell = self.cells.get(i)?;
         let r = cell.rect(self.scroll);
         let side = fp::px(picture_side(cell)) + 2;
         // (the optical move may put the picture up to a dot's air outside its box)
@@ -938,6 +954,22 @@ impl Home {
         };
         let area = area.intersect(r).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
         (!area.is_empty()).then_some(area)
+    }
+
+    /// Where the picture of tile `i` may show another frame than it did a moment ago: a film's
+    /// (its own picture's or the art's), or one that moves with a sound; none for a still
+    /// picture.
+    pub fn moving_picture(&self, state: &State, i: usize) -> Option<Rect> {
+        let app = state.apps.get(i)?;
+        if self.cells.get(i)?.height == 1 {
+            return None;
+        }
+        if self.live.contains_key(&app.name) {
+            return self.picture_rect(i);
+        }
+        let name = picture(&app.name);
+        let film = fp::look().own_icon(name).is_some() || fp::art::film(&fp::picture_name(name)).is_some();
+        if film { self.film_area(i) } else { None }
     }
 
     /// Is the tile `name` drawn apart (carried, or coming down where it belongs: carry.rs).

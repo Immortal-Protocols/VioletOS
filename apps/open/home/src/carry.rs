@@ -168,9 +168,10 @@ impl Carry {
         self.scale.value(now)
     }
 
-    /// The tile at its own size (to be put back where it belongs).
-    pub fn into_sprite(self) -> Canvas {
-        self.sprite
+    /// Where its pixels are (for tests).
+    #[cfg(test)]
+    pub fn sprite_at(&self) -> *const u32 {
+        self.sprite.px[..].as_ptr()
     }
 
     /// The tile at its own size, and the canvas it was drawn grown in (to be kept for the next).

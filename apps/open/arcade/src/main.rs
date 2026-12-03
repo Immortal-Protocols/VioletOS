@@ -159,6 +159,10 @@ struct Down {
     dragging: bool,
     /// held long enough to edit: its lift does nothing
     held: bool,
+    /// It came down in the tiles' window: only such a touch moves the list. (One that began on
+    /// the key at the foot never told the list where it came down: it would move it from
+    /// where an earlier touch came down, a jump past its end.)
+    on_list: bool,
 }
 
 struct Notice {
@@ -332,8 +336,9 @@ impl Arcade {
                     self.scroll.set(at);
                 }
                 // tiles still moving are caught where they are: that touch presses nothing
-                let caught = y >= a && y < b && self.scroll.down(y, t_us, now);
-                self.down = Some(Down { x, y, at: now, dragging: caught, held: false });
+                let on_list = y >= a && y < b;
+                let caught = on_list && self.scroll.down(y, t_us, now);
+                self.down = Some(Down { x, y, at: now, dragging: caught, held: false, on_list });
                 // (in edit mode a touch on a tile does not open it, nor press it)
                 self.pressed = if caught { None } else { self.hit(x, y).filter(|h| !(self.editing && matches!(h, Hit::Game(_)))) };
                 // the key at the foot (Done, strong; Make a game, accent) is felt as it goes down
@@ -351,11 +356,22 @@ impl Arcade {
                 if d.dragging || (y - d.y).abs() > gesture::SLOP || (x - d.x).abs() > gesture::SLOP {
                     d.dragging = true;
                     let was = self.pressed.take();
-                    self.scroll.moved(y, t_us);
-                    self.stale = true;
-                    return was.is_some() || self.reach() > 0.0;
+                    // (a finger that came down outside the window slides off what it pressed
+                    // and moves nothing)
+                    let on_list = d.on_list;
+                    if on_list {
+                        self.scroll.moved(y, t_us);
+                    }
+                    // (edit mode's still screen is drawn again only when something on it
+                    // changed: not for each move of a finger that moves nothing)
+                    if on_list || was.is_some() {
+                        self.stale = true;
+                    }
+                    return was.is_some() || (on_list && self.reach() > 0.0);
                 }
-                self.scroll.sample(y, t_us);
+                if d.on_list {
+                    self.scroll.sample(y, t_us);
+                }
                 false
             }
             device::TOUCH_UP => {
@@ -366,7 +382,11 @@ impl Arcade {
                     return true;
                 }
                 if d.dragging {
-                    self.scroll.up(t_us, now);
+                    // (a list still running on is left to run: a finger off the window did not
+                    // catch it)
+                    if d.on_list {
+                        self.scroll.up(t_us, now);
+                    }
                     self.pressed = None;
                     return true;
                 }
@@ -742,6 +762,64 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         assert!(!arcade.moving() && !arcade.advance(&drawn), "at rest it asks for no frames");
         assert_eq!(arcade.presses.travel(0, false), 0.0);
+    }
+
+    /// A drag that begins on the key at the foot slides off the key and moves nothing: the
+    /// list never learnt where that finger came down, so it would move from where the last
+    /// drag on it came down (180 px and more past its end, and back on the spring). A drag
+    /// in the window moves the list as before.
+    #[test]
+    fn a_drag_that_begins_on_the_key_at_the_foot_never_moves_the_list() {
+        wear(settings_from(&[]));
+        let mut arcade = Arcade::new();
+        arcade.games = (0..9).map(|i| Game { id: format!("g{i}"), name: format!("Game {i}") }).collect();
+        arcade.shown -= Duration::from_secs(10);
+        let (a, b) = window();
+        assert!(arcade.reach() > 0.0, "nine games scroll");
+        // a drag in the window: the list follows it (and is stopped where it is let go)
+        let (x, from) = (fp::px(180.0), 600.0);
+        arcade.touch(device::TOUCH_DOWN, x, fp::px(from));
+        for step in 1..=10 {
+            arcade.touch(device::TOUCH_MOVE, x, fp::px(from - 20.0 * step as f32));
+        }
+        let scrolled = arcade.scroll.offset();
+        assert!(scrolled > 100.0 && scrolled <= arcade.reach(), "the list follows the finger: {scrolled}");
+        arcade.touch(device::TOUCH_UP, x, fp::px(from - 200.0));
+        arcade.scroll.set(scrolled);
+        // a drag from the key at the foot up into the window
+        let (dy, dh) = deck();
+        let foot = dy + dh / 2.0;
+        assert!(foot >= b && from >= a);
+        arcade.touch(device::TOUCH_DOWN, x, fp::px(foot));
+        assert_eq!(arcade.pressed, Some(Hit::Foot));
+        let mut changed = false;
+        for step in 1..=15 {
+            if arcade.pressed.is_none() {
+                // (slid off the key: the moves after it change nothing on the screen)
+                arcade.stale = false;
+            }
+            changed |= arcade.touch(device::TOUCH_MOVE, x, fp::px(foot - 10.0 * step as f32));
+            assert_eq!(arcade.scroll.offset(), scrolled, "the list stays where it is");
+        }
+        assert!(changed, "the key it slid off is drawn again");
+        assert!(!arcade.stale, "and nothing is drawn again for the moves that change nothing");
+        assert_eq!(arcade.pressed, None, "it pressed nothing");
+        arcade.touch(device::TOUCH_UP, x, fp::px(foot - 150.0));
+        assert!(!arcade.scroll.moving() && arcade.scroll.offset() == scrolled, "and nothing springs back");
+        // a list running on when that finger came down runs on
+        arcade.stamp = 50_000_000;
+        arcade.touch(device::TOUCH_DOWN, x, fp::px(from));
+        for step in 1..=6 {
+            arcade.stamp += 8_000;
+            arcade.touch(device::TOUCH_MOVE, x, fp::px(from + 15.0 * step as f32));
+        }
+        arcade.stamp += 8_000;
+        arcade.touch(device::TOUCH_UP, x, fp::px(from + 90.0));
+        assert!(arcade.scroll.moving(), "thrown");
+        arcade.touch(device::TOUCH_DOWN, x, fp::px(foot));
+        arcade.touch(device::TOUCH_MOVE, x, fp::px(foot - 40.0));
+        arcade.touch(device::TOUCH_UP, x, fp::px(foot - 40.0));
+        assert!(arcade.scroll.moving(), "not caught by a finger off the window");
     }
 
     #[test]

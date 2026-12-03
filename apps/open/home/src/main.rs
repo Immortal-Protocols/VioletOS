@@ -12,6 +12,7 @@ mod land;
 mod press;
 mod pull;
 mod sheet;
+mod still;
 mod tile;
 mod tremble;
 mod ui;
@@ -119,7 +120,7 @@ fn fold_carry(cr: carry::Carry, home: &mut bento::Home, s: &ui::State, gliding: 
         match glide::draw_alone_in(home, s, i, stage.canvas(cell.width().max(1) as usize, cell.height().max(1) as usize)) {
             Some(sp) => sprite = sp,
             None => {
-                *flat = None;
+                drop_still(flat, stage);
                 return;
             }
         }
@@ -137,11 +138,16 @@ fn fold_carry(cr: carry::Carry, home: &mut bento::Home, s: &ui::State, gliding: 
 /// picture where it stands in it (a tile cut off by the glass's edge is drawn on its own), and
 /// its place in the still picture left as ground: the others tremble on under it. Only a still
 /// picture that does not have it where it stands is given up (drawn anew on the next frame).
-fn lift(home: &bento::Home, s: &ui::State, flat: &mut Option<glide::Still>, stage: &mut glide::Stage, i: usize, cell: Rect, tiles: Rect) -> Option<Canvas> {
+/// While the tiles glide its pixels are the glide's own (it stops drawing it: it is apart).
+#[allow(clippy::too_many_arguments)]
+fn lift(home: &bento::Home, s: &ui::State, flat: &mut Option<glide::Still>, gliding: &mut Option<glide::Glide>, stage: &mut glide::Stage, i: usize, cell: Rect, tiles: Rect) -> Option<Canvas> {
     let name = &s.apps.get(i)?.name;
     let alone = |stage: &mut glide::Stage| glide::draw_alone_in(home, s, i, stage.canvas(cell.width().max(1) as usize, cell.height().max(1) as usize));
+    if let Some(sprite) = gliding.as_mut().and_then(|g| g.take_sprite(name, cell)) {
+        return Some(sprite);
+    }
     let Some(st) = flat.as_mut().filter(|st| st.rects.get(name) == Some(&cell)) else {
-        *flat = None;
+        drop_still(flat, stage);
         return alone(stage);
     };
     let sprite = if tiles.intersect(cell) == cell { Some(glide::cut(stage, &st.canvas, cell)) } else { alone(stage) };
@@ -149,18 +155,78 @@ fn lift(home: &bento::Home, s: &ui::State, flat: &mut Option<glide::Still>, stag
         // (taken out of the still picture only when it is carried: a tile that could not be
         // drawn apart is not, and must not go missing from the picture)
         Some(_) => st.canvas.fill(cell.intersect(tiles), violet::faceplate::g().chassis),
-        None => *flat = None,
+        None => drop_still(flat, stage),
     }
     sprite
 }
 
+/// Edit mode's still picture is given up (drawn anew on the next frame): its canvas is kept
+/// for that (a new one is fresh memory, written page by page).
+fn drop_still(flat: &mut Option<glide::Still>, stage: &mut glide::Stage) {
+    if let Some(st) = flat.take() {
+        stage.keep_screen(st.canvas);
+    }
+}
+
 /// The tile carried (or coming down) is not drawn apart any more, nor put anywhere: what it
 /// stood in is drawn anew.
-fn drop_carry(carry: &mut Option<carry::Carry>, home: &mut bento::Home, flat: &mut Option<glide::Still>) {
+fn drop_carry(carry: &mut Option<carry::Carry>, home: &mut bento::Home, flat: &mut Option<glide::Still>, stage: &mut glide::Stage) {
     if let Some(cr) = carry.take() {
         home.apart.retain(|n| *n != cr.name);
     }
-    *flat = None;
+    drop_still(flat, stage);
+}
+
+/// Edit mode begins: `c` holds Home at rest (but in `redo`, drawn at rest here: a tile pressed
+/// or taking its landing); edit mode's marks are laid over it (still.rs) and its tiles' part is
+/// edit mode's still picture. `home.editing` is set.
+fn enter_edit(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fonts, stage: &mut glide::Stage, redo: &[Rect], tiles: Rect) -> glide::Still {
+    unblur(c);
+    c.reset_clip();
+    home.editing = false;
+    home.still = true;
+    for &r in redo {
+        home.draw(c, fonts, s, r);
+    }
+    home.still = false;
+    let all = c.bounds();
+    still::mark(c, home, s, fonts, all);
+    let mut canvas = stage.screen();
+    canvas.copy_rows(c, tiles.y0, tiles.y1);
+    glide::Still { canvas, rects: home.rects(&s.apps) }
+}
+
+/// Every tile of Home stands in `still` where it stands now (as far as it is in sight), and
+/// nothing else is in it.
+fn still_fits(still: &glide::Still, home: &bento::Home, s: &ui::State, tiles: Rect) -> bool {
+    let shown = |r: &Rect| r.touches(tiles);
+    s.apps.iter().enumerate().all(|(i, a)| home.tile_rect(i).is_none_or(|r| !shown(&r) || still.rects.get(&a.name) == Some(&r)))
+        && still.rects.iter().all(|(name, r)| !shown(r) || s.apps.iter().any(|a| a.name == *name))
+}
+
+/// Edit mode ends (Done): Home at rest made from its still picture (still.rs: the marks taken
+/// away); Home drawn whole was 50 ms on the phone. `home.editing` is cleared.
+fn leave_edit(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fonts, still: &glide::Still, tiles: Rect) {
+    unblur(c);
+    c.reset_clip();
+    c.copy_rows(&still.canvas, tiles.y0, tiles.y1);
+    let all = c.bounds();
+    still::unmark(c, home, s, fonts, all);
+    // the rows above the tiles' part, under the glass once Home has scrolled: edit mode's
+    // frames lay only the tiles' part, so tiles that changed places there without Home
+    // scrolling still stood where they were (a strip of the screen's width, a few rows tall)
+    if home.scroll > 0.0 && tiles.y0 > 0 {
+        let band = Rect::new(0, 0, c.w as i32, tiles.y0);
+        home.still = true;
+        home.draw(c, fonts, s, band);
+        home.still = false;
+        c.reset_clip();
+    }
+}
+
+/// Each tile's width and height (device px), for the canvases edit mode wants.
+fn tile_sizes(home: &bento::Home, s: &ui::State) -> Vec<(usize, usize)> {
+    (0..s.apps.len()).filter_map(|i| home.tile_rect(i)).map(|r| (r.width().max(0) as usize, r.height().max(0) as usize)).collect()
 }
 
 use violet::CITIES;
@@ -374,8 +440,10 @@ fn open_agent_draft(request: &str) -> std::io::Result<()> {
 /// A tile that went into the bin is taken off Home now, if its movement has not done it yet
 /// (edit mode ends, a tile is picked up, Home is shown anew), and the key at the foot is at
 /// rest.
-fn bin_now(home: &mut bento::Home, s: &mut ui::State, installed: &[ui::App], visit: usize, swallow: &mut Option<glide::Swallow>) {
+fn bin_now(home: &mut bento::Home, s: &mut ui::State, installed: &[ui::App], visit: usize, swallow: &mut Option<glide::Swallow>, stage: &mut glide::Stage) {
     if let Some(sw) = swallow.take() {
+        // (its canvas kept for the next tile picked up)
+        stage.keep(sw.sprite);
         if !sw.closed {
             // (a game goes back to being only in the Arcade: edit.rs `take_off`)
             home.layout.take_off(&sw.id);
@@ -388,6 +456,23 @@ fn bin_now(home: &mut bento::Home, s: &mut ui::State, installed: &[ui::App], vis
     home.gone = None;
     home.foot.reset();
     home.arrange(&s.apps);
+}
+
+/// A tile is taken hold of while another still goes into the bin: that one is gone now. If the
+/// gap it leaves had not begun to close (it is taken off Home here), the others close it from
+/// where they stand, on edit mode's curve, as they would have a moment later; one closing
+/// already goes on. (They were drawn whole in their new places, 50 ms on the phone, and
+/// jumped there.) `held`: the tile the finger came down on; its index now.
+#[allow(clippy::too_many_arguments)]
+fn bin_before_pick(home: &mut bento::Home, s: &mut ui::State, installed: &[ui::App], visit: usize, swallow: &mut Option<glide::Swallow>, gliding: &mut Option<glide::Glide>, flat: &mut Option<glide::Still>, was_flat: &mut Option<glide::Still>, stage: &mut glide::Stage, fonts: &Fonts, tiles: Rect, held: Option<String>, now: Instant) -> Option<usize> {
+    let closed = swallow.as_ref().is_none_or(|sw| sw.closed);
+    let from = gliding.as_ref().map_or_else(|| home.rects(&s.apps), |g| g.rects(home, s, now));
+    bin_now(home, s, installed, visit, swallow, stage);
+    if !closed {
+        let still = flat.take().or_else(|| was_flat.take());
+        *gliding = Some(glide::Glide::start(home, s, fonts, stage, tiles, from, None, still, gliding.take(), now));
+    }
+    held.and_then(|n| s.apps.iter().position(|a| a.name == n))
 }
 
 fn send_agent_cmd(seq: &mut u32, cmd: &str) {
@@ -540,6 +625,9 @@ fn main() {
     // edit mode's one movement (glide.rs): tiles going to new places and sizes; a tile going
     // into the bin
     let mut stage = glide::Stage::default();
+    // its canvases are made ahead while Home is at rest (not after memory ran low, until Home
+    // is shown anew)
+    let mut ahead = true;
     let mut gliding: Option<glide::Glide> = None;
     let mut swallow: Option<glide::Swallow> = None;
     // frames, the time drawing them, the first and the last: for the log
@@ -592,11 +680,14 @@ fn main() {
         // lifecycle event in order, even when several moves arrive during a draw.
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
         // something may change what Home shows: edit mode's still picture is drawn anew (the
-        // last one is kept for a glide to take its tiles from). Not for a touch in edit mode:
-        // what a finger changes there (a tile carried, places exchanged, a size) is moved or
-        // glided from the still picture itself, never drawn whole again under the finger.
-        let touch = matches!(&event, Ok(e) if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP));
-        if event.is_ok() && !(home.editing && touch) {
+        // last one is kept for a glide to take its tiles from). In edit mode only for Home
+        // shown anew or its applications changed: what a finger changes there (a tile carried,
+        // places exchanged, a size) is moved or glided from the still picture itself, never
+        // drawn whole again under the finger, and a key (the power key's sheet is laid over
+        // Home as it stands; the side sensor under the thumb holding the phone) changes nothing
+        // of it (each was Home drawn whole, 50 ms on the phone).
+        let lifecycle = matches!(&event, Ok(e) if e.kind == violet::device::LIFECYCLE);
+        if event.is_ok() && (!home.editing || lifecycle) {
             if let Some(f) = flat.take() {
                 was_flat = Some(f);
             }
@@ -621,6 +712,7 @@ fn main() {
         match event {
             Ok(e) if e.focus_gained() => {
                 focused = true;
+                ahead = true;
                 pull = None;
                 println!("home: shown");
                 s.pressed = None;
@@ -656,7 +748,7 @@ fn main() {
                 home.apart.clear();
                 press = None;
                 home.foot.place(home.editing);
-                bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
+                bin_now(&mut home, &mut s, &installed, visit, &mut swallow, &mut stage);
                 home.arrange(&s.apps);
                 let open_request = violet::faceplate::OPEN_REQUEST;
                 if let Ok(name) = std::fs::read_to_string(open_request) {
@@ -670,7 +762,26 @@ fn main() {
                         }
                     }
                 }
-                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                if home.editing && s.sheet.is_none() {
+                    // Home shown in edit mode (from Settings): Home at rest drawn whole once and
+                    // edit mode's still picture made from it (it was drawn whole again on the
+                    // next frame)
+                    s.now = glance.as_ref().and_then(|g| g.now());
+                    unblur(&mut c);
+                    home.editing = false;
+                    home.still = true;
+                    let all = c.bounds();
+                    home.draw(&mut c, &fonts, &s, all);
+                    home.still = false;
+                    drop_still(&mut flat, &mut stage);
+                    drop_still(&mut was_flat, &mut stage);
+                    let tiles = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
+                    flat = Some(enter_edit(&mut c, &mut home, &s, &fonts, &mut stage, &[], tiles));
+                    home.draw_done(&mut c);
+                    show(&mut c, &mut screen, all, &home, &s);
+                } else {
+                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                }
                 if last_fetch.elapsed() > Duration::from_secs(120) || glance.as_ref().is_some_and(|g| g.city != city()) {
                     last_fetch = Instant::now();
                     refresh();
@@ -687,6 +798,16 @@ fn main() {
                 // something came in front: the runtime is told where every tile stands now, so
                 // that whatever it is goes back into its own tile as Home shows it (land.rs)
                 land::publish(&home, &s);
+            }
+            // memory is low and Home is behind: the canvases made ahead for edit mode are let
+            // go (made again, one a frame, once Home is at rest in front)
+            Ok(e) if e.low_memory() => {
+                if !home.editing {
+                    drop_still(&mut flat, &mut stage);
+                    drop_still(&mut was_flat, &mut stage);
+                    stage = glide::Stage::default();
+                    ahead = false;
+                }
             }
             // an application closing has landed in its tile (the runtime's frame): the tile
             // gives way under it and comes back (land.rs)
@@ -736,7 +857,7 @@ fn main() {
                     if let Err(err) = home.layout.save() { println!("home: layout save: {err}") }
                     match (carry.as_mut().filter(|cr| cr.name == id), s.apps.iter().position(|a| a.name == id).and_then(|i| home.tile_rect(i))) {
                         (Some(cr), Some(cell)) => cr.land(cell, (0.0, 0.0), now),
-                        _ => drop_carry(&mut carry, &mut home, &mut flat),
+                        _ => drop_carry(&mut carry, &mut home, &mut flat, &mut stage),
                     }
                 }
             }
@@ -939,10 +1060,7 @@ fn main() {
                                         // (taking the tile off Home shifts the indices: the finger
                                         // keeps the tile it came down on, by name)
                                         let name = s.apps.get(i).map(|a| a.name.clone());
-                                        bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
-                                        d.tile = name.and_then(|n| s.apps.iter().position(|a| a.name == n));
-                                        gliding = None;
-                                        flat = None;
+                                        d.tile = bin_before_pick(&mut home, &mut s, &installed, visit, &mut swallow, &mut gliding, &mut flat, &mut was_flat, &mut stage, &fonts, tiles, name, Instant::now());
                                         let Some(j) = d.tile else { continue };
                                         i = j;
                                     }
@@ -975,7 +1093,7 @@ fn main() {
                                                 fold_carry(old, &mut home, &s, &mut gliding, &mut flat, &mut stage, tiles);
                                             }
                                         }
-                                        let Some(sprite) = lift(&home, &s, &mut flat, &mut stage, i, cell, tiles) else { continue };
+                                        let Some(sprite) = lift(&home, &s, &mut flat, &mut gliding, &mut stage, i, cell, tiles) else { continue };
                                         // (taken while it still glides to its place: where it is
                                         // drawn now, not where it is going)
                                         let drawn = gliding
@@ -1121,7 +1239,13 @@ fn main() {
                         if let Some(i)=s.apps.iter().position(|a|a.name==id) {
                             let r=home.tile_rect(i).unwrap();
                             let sprite = match carry.take().filter(|cr| cr.name == id) {
-                                Some(cr) => Some(cr.into_sprite()),
+                                Some(cr) => {
+                                    let (sprite, grown) = cr.into_canvases();
+                                    if let Some(g) = grown {
+                                        stage.keep(g);
+                                    }
+                                    Some(sprite)
+                                }
                                 None => glide::draw_alone(&home,&s,i,r.width(),r.height()),
                             };
                             if let Some(sprite)=sprite {
@@ -1132,7 +1256,9 @@ fn main() {
                         carry = None;
                         home.apart.retain(|n| *n != id);
                         home.gone=Some(id);
-                        gliding=None;
+                        // (tiles still gliding to their places go on: the glide leaves out the
+                        // one going into the bin; cut off, they were drawn whole in their places,
+                        // 50 ms on the phone, and jumped there)
                         s.pressed=None;
                         continue;
                     }
@@ -1151,7 +1277,7 @@ fn main() {
                             cr.follow(e.x, e.y);
                             cr.land(cell, velocity, Instant::now());
                         }
-                        _ => drop_carry(&mut carry, &mut home, &mut flat),
+                        _ => drop_carry(&mut carry, &mut home, &mut flat, &mut stage),
                     }
                     s.pressed=None;
                     continue;
@@ -1187,18 +1313,54 @@ fn main() {
                         }
                     }
                 }
+                // edit mode ended: its still picture as it stands, a glide under way ended at once
+                // (its tiles in their places) and the tiles drawn apart put in theirs
+                let mut left = None;
                 if !home.editing {
-                    gliding=None;
-                    carry=None;
-                    settling.clear();
+                    left = match gliding.take() {
+                        Some(g) => {
+                            drop_still(&mut flat, &mut stage);
+                            g.finish(&mut stage, &home, &s, tiles)
+                        }
+                        None => flat.take(),
+                    };
+                    for cr in carry.take().into_iter().chain(settling.drain(..)) {
+                        fold_carry(cr, &mut home, &s, &mut None, &mut left, &mut stage, tiles);
+                    }
                     home.apart.clear();
-                    bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
+                    bin_now(&mut home, &mut s, &installed, visit, &mut swallow, &mut stage);
                 }
                 home.arrange(&s.apps);s.pressed=None;home.over_remove=false;
-                // (still in edit mode nothing has changed: its frames go on; ended, Home is drawn
-                // whole once and the key at the foot goes down over it)
+                // (still in edit mode nothing has changed: its frames go on; ended, Home at rest
+                // is made from the still picture, if every tile stands in it where it stands now
+                // (else Home is drawn whole), and the key at the foot goes down over it)
                 if !home.editing {
-                    draw(&mut c,&mut s,&home,&glance,&mut screen);
+                    let began = Instant::now();
+                    match left {
+                        Some(st) if still_fits(&st, &home, &s, tiles) => {
+                            leave_edit(&mut c, &mut home, &s, &fonts, &st, tiles);
+                            stage.keep_screen(st.canvas);
+                            // (Home under the key at the foot, as it goes down)
+                            let r = bento::Home::foot_sweep();
+                            let mut under = foot_under.take().unwrap_or_else(|| stage.screen());
+                            under.reset_clip();
+                            under.copy_rows(&c, r.y0, r.y1);
+                            foot_under = Some(under);
+                            if home.foot.shown() {
+                                home.draw_done(&mut c);
+                            }
+                            let all = c.bounds();
+                            show(&mut c, &mut screen, all, &home, &s);
+                            println!("home: edit mode ended in {:.1} ms", began.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        other => {
+                            if let Some(st) = other {
+                                stage.keep_screen(st.canvas);
+                            }
+                            draw(&mut c,&mut s,&home,&glance,&mut screen);
+                            println!("home: edit mode ended in {:.1} ms (Home drawn whole)", began.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
                 }
                 continue;
             }
@@ -1467,10 +1629,36 @@ fn main() {
         }
         // Poll handset services on the worker, away from finger tracking.
         if !home.editing && !home.searching && drag.as_ref().is_some_and(|d| !d.moved && d.tile.is_some() && d.began.elapsed()>=Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64)){
-            home.editing=true;s.pressed=None;press=None;println!("home: editing");violet::haptic("commit");draw(&mut c,&mut s,&home,&glance,&mut screen);
+            println!("home: editing");violet::haptic("commit");
+            // what was pressed (or taking its landing) is drawn at rest, then edit mode's marks
+            // are laid over Home as it stands on the screen: that is its still picture (Home
+            // was drawn whole for the screen and again for the still picture, each about 50 ms
+            // on the phone); the tiles stand still for this frame and tremble from the next, as
+            // they did
+            let mut redo: Vec<Rect> = s.pressed.take().and_then(|i| home.tile_rect(i)).into_iter().chain(press.take().map(|p| p.rect)).collect();
+            if let Some(l) = landing.take() {
+                println!("{}", l.report());
+                redo.push(l.rect);
+            }
+            let tiles = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
+            if s.sheet.is_none() {
+                let began = Instant::now();
+                drop_still(&mut flat, &mut stage);
+                drop_still(&mut was_flat, &mut stage);
+                flat = Some(enter_edit(&mut c, &mut home, &s, &fonts, &mut stage, &redo, tiles));
+                home.draw_done(&mut c);
+                let all = c.bounds();
+                show(&mut c, &mut screen, all, &home, &s);
+                tremble = Instant::now();
+                println!("home: edit mode began in {:.1} ms", began.elapsed().as_secs_f64() * 1000.0);
+            } else {
+                home.editing = true;
+                draw(&mut c,&mut s,&home,&glance,&mut screen);
+            }
         }
         if !home.editing {
-            flat = None;
+            drop_still(&mut flat, &mut stage);
+            drop_still(&mut was_flat, &mut stage);
             carry = None;
             settling.clear();
             home.apart.clear();
@@ -1479,7 +1667,7 @@ fn main() {
             home.phases.clear();
             gliding = None;
             if swallow.is_some() || home.gone.is_some() {
-                bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
+                bin_now(&mut home, &mut s, &installed, visit, &mut swallow, &mut stage);
             }
         }
         if !home.editing && tremble_meter.0 > 0 {
@@ -1561,7 +1749,9 @@ fn main() {
                 }
                 if t >= edit_foot::bin::STAYS {
                     home.foot.rest(now);
-                    swallow = None;
+                    if let Some(sw) = swallow.take() {
+                        stage.keep(sw.sprite);
+                    }
                 }
             }
             // the tiles on their way down: once one is in its place it is part of the picture
@@ -1577,7 +1767,7 @@ fn main() {
                     None => {
                         let cr = settling.remove(k);
                         home.apart.retain(|n| *n != cr.name);
-                        flat = None;
+                        drop_still(&mut flat, &mut stage);
                     }
                 }
             }
@@ -1593,7 +1783,7 @@ fn main() {
                             carried = Some(cell);
                         }
                     }
-                    None => drop_carry(&mut carry, &mut home, &mut flat),
+                    None => drop_carry(&mut carry, &mut home, &mut flat, &mut stage),
                 }
             }
             let phases = home.phases_of(&s.apps);
@@ -1608,7 +1798,7 @@ fn main() {
                 // the reference's tremble: Home drawn once still, every tile turned on its middle
                 // each frame (tremble.rs)
                 if flat.is_none() {
-                    let mut still = was_flat.take().map(|f| f.canvas).filter(|c| c.w == violet::W && c.h == violet::H).unwrap_or_else(|| Canvas::new(violet::W, violet::H));
+                    let mut still = was_flat.take().map(|f| f.canvas).filter(|c| c.w == violet::W && c.h == violet::H).unwrap_or_else(|| stage.screen());
                     home.still = true;
                     home.draw(&mut still,&fonts,&s,tiles);
                     home.still = false;
@@ -1652,7 +1842,7 @@ fn main() {
             // key laid over a copy of that each frame: the tiles there were drawn anew every
             // frame)
             let under = foot_under.get_or_insert_with(|| {
-                let mut u = was_flat.take().map(|f| f.canvas).filter(|u| u.w == c.w && u.h == c.h).unwrap_or_else(|| Canvas::new(c.w, c.h));
+                let mut u = was_flat.take().map(|f| f.canvas).filter(|u| u.w == c.w && u.h == c.h).unwrap_or_else(|| stage.screen());
                 u.set_clip(r);
                 home.still = true;
                 home.draw(&mut u, &fonts, &s, r);
@@ -1664,8 +1854,12 @@ fn main() {
             home.draw_done(&mut c);
             show(&mut c, &mut screen, r, &home, &s);
         }
-        if home.editing || !home.foot.key_moving() {
-            foot_under = None;
+        // (kept while the key is on the glass: at Done it is still up and not yet moving, its
+        // spring set off at the top of the next pass, and Home under it was copied there)
+        if home.editing || !home.foot.shown() {
+            if let Some(u) = foot_under.take() {
+                stage.keep_screen(u);
+            }
         }
         // the power sheet coming up or going down, over Home as it stood
         if s.sheet.as_ref().is_some_and(|sh| sh.moving()) && sheet_drawn.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
@@ -1758,7 +1952,14 @@ fn main() {
         // search's picture, drawn ahead a strip a frame while nothing else moves, so the first
         // frame of a pull has it at hand (drawn there it held the finger 70 to 85 ms on the phone)
         if focused && pull.is_none() && landing.is_none() && !home.searching && !home.editing && s.sheet.is_none() {
-            pull::prepare(&mut home, &s, &fonts);
+            // and once it is there, every canvas edit mode will want, one a frame (glide.rs
+            // `Stage::prepare`): the first long press and the first carry find them made
+            // (not while the tiles coast or a finger is down: a canvas of the screen's size made
+            // is a few ms on the phone, kept out of the frames of a movement; nor after memory
+            // ran low, until Home is shown anew)
+            if pull::prepare(&mut home, &s, &fonts) && ahead && press.is_none() && drag.is_none() && !grid.moving() && !home.foot.key_moving() {
+                stage.prepare(&tile_sizes(&home, &s));
+            }
         }
         if !home.searching && !home.editing && s.sheet.is_none() {
             let pictures_began = Instant::now();
@@ -1867,7 +2068,22 @@ fn main() {
                 || agent != s.agent
             {
                 shown_tick = tick;
-                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                if home.editing && s.sheet.is_none() {
+                    // edit mode's frames draw the tiles: Home's rows above them are drawn here,
+                    // and its still picture anew only if the tiles show something else now (Home
+                    // drawn whole, every minute as the clock turned, was 50 ms on the phone)
+                    s.now = glance.as_ref().and_then(|g| g.now());
+                    if apps != s.apps || running != s.running {
+                        drop_still(&mut flat, &mut stage);
+                    }
+                    let band = Rect::new(0, 0, violet::W as i32, violet::faceplate::px(bento::FIELD_Y));
+                    home.still = true;
+                    home.draw(&mut c, &fonts, &s, band);
+                    home.still = false;
+                    show(&mut c, &mut screen, band, &home, &s);
+                } else {
+                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                }
                 // (a tile still taking its landing is drawn at its size of the moment again)
                 if let Some(l) = landing.as_mut() {
                     let r = l.rect;

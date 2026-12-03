@@ -179,6 +179,8 @@ struct Recorder {
     carry: Glide,
     /// The keys going down and coming back on the spring `press` (2 px an edge).
     presses: parts::Presses,
+    /// The page the keys were last drawn on: a page drawn anew has its keys at rest.
+    keys_page: std::cell::Cell<Option<Page>>,
     /// The hand that drew a page away: its speed and how far it had it (logical px), once.
     thrown: (f32, f32),
     /// The menu is drawn here at rest while it scales, then put on the screen.
@@ -345,6 +347,7 @@ impl Recorder {
             rise: Default::default(),
             carry: Glide::at(0.),
             presses: Default::default(),
+            keys_page: Default::default(),
             thrown: (0., 0.),
             pop: Default::default(),
             scratch: Default::default(),
@@ -640,7 +643,7 @@ impl Recorder {
             self.scroll.set(0.);
         }
         self.page = Page::Library;
-        self.draw(cv, k, fonts);
+        self.paint(cv, k, fonts);
         self.page = page;
         self.pressed = pressed;
         if let Some(scroll) = scroll {
@@ -858,7 +861,33 @@ impl Recorder {
 
     // ------------------------------------------------------------ drawing
 
+    /// The application went behind another, or came back: nothing is held, a bar swiped
+    /// away is gone, and a key held as it went is at rest when it is seen again.
+    fn let_go(&mut self) {
+        self.down = None;
+        self.pressed = None;
+        self.presses.clear();
+        if let Some(i) = self.swipe.committed() {
+            self.delete_clip(i);
+        }
+        self.swipe.clear();
+    }
+
     fn draw(&self, cv: &mut Canvas, k: &Kit, fonts: &Fonts) {
+        if self.keys_page.replace(Some(self.page)) != Some(self.page) {
+            // a page that comes into view has its keys at rest: a key let go as its page went
+            // (Back, Finish, Delete all) is only in that page's picture now, and the back key
+            // of the next page is the same key
+            self.presses.clear();
+        } else if self.pressed.is_none() {
+            // no finger on a key: every key still down comes back from where it is
+            self.presses.let_go();
+        }
+        self.paint(cv, k, fonts);
+    }
+
+    /// The page in view as it stands (the keys as their springs have them).
+    fn paint(&self, cv: &mut Canvas, k: &Kit, fonts: &Fonts) {
         parts::ground(cv);
         match self.page {
             Page::Library => self.draw_library(cv, k),
@@ -1850,12 +1879,7 @@ fn main() {
                 app.player = None;
                 app.finish();
             }
-            app.down = None;
-            app.pressed = None;
-            if let Some(i) = app.swipe.committed() {
-                app.delete_clip(i);
-            }
-            app.swipe.clear();
+            app.let_go();
             continue;
         }
         if !app.active {
@@ -2121,6 +2145,52 @@ mod tests {
         app.act(Hit::Row(0));
         assert_eq!(feel::take(), ["commit"]);
         feel::record(false);
+    }
+
+    /// Back held down on a recording and let go: the recordings come, and the back key of
+    /// Recently deleted (the same key) is at rest there, not springing up. A key held as the
+    /// Recorder goes behind is at rest when it comes back.
+    #[test]
+    fn a_key_let_go_as_its_page_goes_is_at_rest_on_the_next() {
+        let (mut app, k, fonts) = (app(), Kit::load(), Fonts::load());
+        let mut cv = Canvas::new(violet::W, violet::H);
+        app.page = Page::Detail;
+        app.draw(&mut cv, &k, &fonts);
+        let (x, y) = (parts::BACK.0 + parts::BACK.2 - 4., parts::BACK.1 + parts::BACK.2 / 2.);
+        assert!(x >= gesture::EDGE_WIDTH, "on the key, off the edge");
+        app.touch_down(&k, x, y, (fp::px(x), fp::px(y)));
+        assert_eq!(app.pressed, Some(Hit::Back));
+        app.draw(&mut cv, &k, &fonts);
+        assert!(app.presses.moving() && app.rest().is_some(), "frames while it goes down");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!app.presses.moving(), "held all the way down");
+        assert!(app.travel(Hit::Back) > 1.9);
+        app.touch_up(&k, x, y, (fp::px(x), fp::px(y)));
+        assert_eq!(app.page, Page::Library, "back to the recordings");
+        app.draw(&mut cv, &k, &fonts);
+        assert!(!app.presses.moving(), "no frames for a key no one sees");
+        app.page = Page::Deleted;
+        app.draw(&mut cv, &k, &fonts);
+        assert!(!app.presses.moving() && app.travel(Hit::Back) == 0., "at rest, not springing up");
+        // a key let go on its own page comes back there over frames, and frames are asked for
+        app.touch_down(&k, x, y, (fp::px(x), fp::px(y)));
+        app.draw(&mut cv, &k, &fonts);
+        std::thread::sleep(Duration::from_millis(300));
+        app.pressed = None;
+        app.down = None;
+        app.draw(&mut cv, &k, &fonts);
+        assert!(app.presses.moving() && app.rest().is_some_and(|w| w <= Duration::from_millis(17)), "frames while it comes back");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!app.presses.moving() && app.travel(Hit::Back) == 0.);
+        // held as the Recorder goes behind: at rest when it is seen again
+        app.touch_down(&k, x, y, (fp::px(x), fp::px(y)));
+        app.draw(&mut cv, &k, &fonts);
+        std::thread::sleep(Duration::from_millis(300));
+        app.let_go();
+        assert!(app.pressed.is_none() && app.down.is_none());
+        assert!(!app.presses.moving());
+        app.draw(&mut cv, &k, &fonts);
+        assert!(!app.presses.moving() && app.travel(Hit::Back) == 0.);
     }
 
     /// HANDOFF round 17: found by name or by day; "Recently deleted" is not shown while

@@ -369,6 +369,9 @@ impl Music {
         self.swing.set(0.);
         self.leaving = None;
         self.pressed = None;
+        // (its keys at rest: a key let go as the screen before went is only in that screen's
+        // picture now, and Back is one key on every page)
+        self.presses.clear();
         self.down = None;
         self.carry.set(0.);
     }
@@ -394,8 +397,18 @@ impl Music {
         self.swing.set(0.);
         self.leaving = None;
         self.pressed = None;
+        // (Close, let go as the player went, is at rest when the player is seen again)
+        self.presses.clear();
         self.down = None;
         self.carry.set(0.);
+    }
+
+    /// Music went behind another application, or came back: no key is held, and a key held
+    /// as it went is at rest when it is seen again (not springing up then, nor pressing
+    /// itself on a later lift).
+    pub fn leave(&mut self) {
+        self.pressed = None;
+        self.presses.clear();
     }
 
     /// Is something on the screen moving by itself.
@@ -425,7 +438,7 @@ impl Music {
         if let Some(&at) = self.kept.last().filter(|_| deeper) {
             self.scroll.set(at);
         }
-        self.draw(cv, s);
+        self.paint(cv, s);
         self.scroll = scroll;
         self.pressed = pressed;
     }
@@ -669,6 +682,16 @@ impl Music {
 
     /// A touch on the Faceplate screens. Returns what it asks for.
     pub fn touch(&mut self, kind: u16, x: i32, y: i32, s: &Scene) -> Vec<Action> {
+        let asked = self.touch_on(kind, x, y, s);
+        if self.pressed.is_none() {
+            // a key let go (or slid off) is on its way back from now: `animating` says so at
+            // once, and the loop draws it without waiting for the next touch
+            self.presses.let_go();
+        }
+        asked
+    }
+
+    fn touch_on(&mut self, kind: u16, x: i32, y: i32, s: &Scene) -> Vec<Action> {
         // a touch that begins on the keyboard is the keyboard's until it lifts
         if self.typing && (self.on_keys || (kind == TOUCH_DOWN && y >= keyboard::TOP)) {
             self.on_keys = kind != TOUCH_UP;
@@ -995,6 +1018,15 @@ impl Music {
     }
 
     pub fn draw(&mut self, cv: &mut Canvas, s: &Scene) {
+        if self.pressed.is_none() {
+            // no finger on a key: every key still down comes back from where it is
+            self.presses.let_go();
+        }
+        self.paint(cv, s);
+    }
+
+    /// The screen in view as it stands (its keys as their springs have them).
+    fn paint(&mut self, cv: &mut Canvas, s: &Scene) {
         parts::ground(cv);
         match s.view {
             View::Stations | View::Playlist(PlaylistKind::Genre(_)) => self.draw_shelf(cv, s),
@@ -1603,6 +1635,67 @@ mod tests {
         let caught = face.swing.value;
         face.touch(TOUCH_MOVE, 2 * 150, 2 * 300, &s);
         assert!((face.swing.value - (caught - 20.)).abs() < 0.01, "{} {caught}", face.swing.value);
+    }
+
+    /// Back held down on a tape and let go: it is on its way back at once (the loop is asked
+    /// for frames before anything is drawn), and the genre's page it goes back to has its
+    /// back key (the same key) at rest, not springing up. A key held as Music goes behind is
+    /// at rest when it comes back.
+    #[test]
+    fn a_key_let_go_as_its_screen_goes_is_at_rest_on_the_next() {
+        let _look = crate::kit::tests::wearing();
+        wear(settings_from(&[]));
+        let tracks = library();
+        let list = [0, 1, 2, 3];
+        let tape = View::Playlist(PlaylistKind::Tape("Lo-Fi Hip-Hop".into(), "Field tape".into()));
+        let genre = View::Playlist(PlaylistKind::Genre("Lo-Fi Hip-Hop".into()));
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let mut face = Music::new();
+        face.deeper();
+        face.deeper();
+        let s = scene(&tape, &tracks, &list, None);
+        let (x, y) = (parts::BACK.0 + parts::BACK.2 - 4., parts::BACK.1 + parts::BACK.2 / 2.);
+        let (dx, dy) = ((2. * x) as i32, (2. * y) as i32);
+        face.touch(TOUCH_DOWN, dx, dy, &s);
+        assert_eq!(face.pressed, Some(Hit::Back));
+        face.draw(&mut cv, &s);
+        assert!(face.animating(), "frames while it goes down");
+        std::thread::sleep(Duration::from_millis(300));
+        face.draw(&mut cv, &s);
+        assert!(!face.animating(), "held all the way down");
+        assert_eq!(face.touch(TOUCH_UP, dx, dy, &s), [Action::Back]);
+        assert!(face.animating(), "on its way back the moment it is let go");
+        face.back();
+        assert!(!face.animating(), "no frames for a key no one sees");
+        let s = scene(&genre, &tracks, &list, None);
+        face.draw(&mut cv, &s);
+        assert!(!face.animating() && face.travel(Hit::Back) == 0., "at rest, not springing up");
+        // the player: Play let go comes back on its own screen, frames asked for at once
+        let player = View::NowPlaying;
+        let s = scene(&player, &tracks, &list, Some(&tracks[1]));
+        face.rest();
+        let (px, py) = (0..180).flat_map(|x| (0..400).map(move |y| (2. * x as f32, 2. * y as f32))).find(|&(x, y)| face.hit(&s, x, y) == Some(Hit::Play)).expect("the play key");
+        let (dx, dy) = ((2. * px) as i32, (2. * py) as i32);
+        face.touch(TOUCH_DOWN, dx, dy, &s);
+        assert_eq!(face.pressed, Some(Hit::Play));
+        face.draw(&mut cv, &s);
+        std::thread::sleep(Duration::from_millis(300));
+        face.draw(&mut cv, &s);
+        assert!(!face.animating());
+        assert_eq!(face.touch(TOUCH_UP, dx, dy, &s), [Action::Toggle]);
+        assert!(face.animating(), "before it is drawn");
+        std::thread::sleep(Duration::from_millis(400));
+        face.draw(&mut cv, &s);
+        assert!(!face.animating() && face.travel(Hit::Play) == 0.);
+        // held as Music goes behind: at rest when it is seen again, and its lift presses nothing
+        face.touch(TOUCH_DOWN, dx, dy, &s);
+        face.draw(&mut cv, &s);
+        std::thread::sleep(Duration::from_millis(300));
+        face.leave();
+        assert!(face.pressed.is_none() && !face.animating());
+        face.draw(&mut cv, &s);
+        assert!(!face.animating() && face.travel(Hit::Play) == 0.);
+        assert!(face.touch(TOUCH_UP, dx, dy, &s).is_empty());
     }
 
     /// The tape's own rule, step by step: (second, at an end) after each place the finger asks for.

@@ -333,6 +333,13 @@ impl Face {
         Self { calc: Calc::new(), scale: Motion::at(1.0), held: None, presses: Default::default() }
     }
 
+    /// The calculator went behind another application (or came back): no key is held, and a
+    /// key held as it went is at rest when it is seen again, not springing up then.
+    fn let_go(&mut self) {
+        self.held = None;
+        self.presses.clear();
+    }
+
     /// The figure has changed: aim for the size it now needs.
     fn refit(&mut self, fonts: &Typography) {
         let to = fit(fonts, &self.calc.shown());
@@ -342,6 +349,11 @@ impl Face {
     }
 
     fn draw(&self, canvas: &mut Canvas, fonts: &Typography, area: Rect) {
+        if self.held.is_none() {
+            // no finger on a key: every key still down comes back from where it is, drawn in
+            // this area or not (each moving key asks for its own cell next frame)
+            self.presses.let_go();
+        }
         canvas.set_clip(area);
         canvas.fill(area, fp::g().chassis);
         if area.touches(display_rect()) {
@@ -448,7 +460,7 @@ fn main() {
             let before = face.held;
             let touched = if e.focus_gained() {
                 in_front = true;
-                face.held = None;
+                face.let_go();
                 start = None;
                 // a setting of Appearance may have changed while another application was in front
                 if fp::refresh() {
@@ -457,6 +469,9 @@ fn main() {
                 full
             } else if e.kind == device::LIFECYCLE && e.value == device::FOCUS_LOST {
                 in_front = false;
+                // (a key held as it went does not stay down, nor press itself on a later lift)
+                face.let_go();
+                start = None;
                 nothing
             } else if e.kind == device::TOUCH_DOWN {
                 let hit = key_at(e.x, e.y);
@@ -760,6 +775,56 @@ mod tests {
         assert!(!face.presses.moving());
         face.draw(&mut canvas, &fonts, all);
         assert_ne!(edge(&canvas), chassis, "back up");
+    }
+
+    /// A key held as the calculator goes behind another application is at rest when the
+    /// calculator is seen again: it does not stay down, spring up then, or press itself.
+    #[test]
+    fn a_key_held_as_the_calculator_goes_behind_is_at_rest_when_it_comes_back() {
+        let fonts = Typography::load();
+        let _look = dressed(&[]);
+        let mut canvas = Canvas::new(violet::W, violet::H);
+        let all = canvas.bounds();
+        let mut face = Face::new();
+        let (x, y, _, h) = cell(4);
+        let edge = |canvas: &Canvas| canvas.get(fp::px(x + 1.0), fp::px(y + h / 2.0)) | 0xff00_0000;
+        let chassis = fp::g().chassis | 0xff00_0000;
+        face.held = Some(4);
+        face.draw(&mut canvas, &fonts, all);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        face.draw(&mut canvas, &fonts, all);
+        assert_eq!(edge(&canvas), chassis, "held all the way down");
+        assert!(!face.presses.moving());
+        face.let_go();
+        assert_eq!(face.held, None);
+        assert!(!face.presses.moving(), "no frames are asked for behind another application");
+        face.draw(&mut canvas, &fonts, all);
+        assert_ne!(edge(&canvas), chassis, "seen again: at rest");
+        assert!(!face.presses.moving(), "not springing up");
+    }
+
+    /// A key let go is on its way back the moment it is let go, whether its cell is drawn
+    /// then or not: the loop asks for the next frame at once.
+    #[test]
+    fn a_key_let_go_asks_for_frames_until_it_is_back() {
+        let fonts = Typography::load();
+        let _look = dressed(&[]);
+        let mut canvas = Canvas::new(violet::W, violet::H);
+        let mut face = Face::new();
+        face.held = Some(4);
+        face.draw(&mut canvas, &fonts, cell_rect(4));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        face.draw(&mut canvas, &fonts, cell_rect(4));
+        assert!(!face.presses.moving(), "down and still");
+        face.held = None;
+        // only the figure is drawn this frame: the key comes back all the same
+        face.draw(&mut canvas, &fonts, display_rect());
+        assert!(face.presses.moving());
+        let mut drawn = Vec::new();
+        face.presses.each_moving(|i| drawn.push(i));
+        assert_eq!(drawn, [4], "and its cell is asked to be drawn");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!face.presses.moving());
     }
 
     #[test]

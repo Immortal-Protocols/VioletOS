@@ -562,6 +562,8 @@ fn main() {
             }
             if e.kind == LIFECYCLE && e.value == FOCUS_LOST {
                 focused = false;
+                // (a key held as Music went is at rest when it is seen again)
+                face.leave();
                 continue;
             }
 
