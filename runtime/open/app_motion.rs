@@ -603,6 +603,11 @@ impl Motion {
         self.elapsed = 0.0;
         self.stepped = now;
         self.dirty = true;
+        // the movement after the finger has its own grid, from the release's frame: the drag's
+        // frames came only as the finger moved, and on their grid the first frames after the
+        // release stood up to a refresh and a half apart (25 ms on the phone)
+        self.phase = None;
+        self.next_draw = None;
     }
 
     /// The swipe let go and the app is going back to fill the glass (for the log: "back").
@@ -761,6 +766,28 @@ mod tests {
         assert!(m.p < FACE_ONLY);
         m.surface(true);
         assert_eq!(m.cover_p(), m.p);
+    }
+
+    #[test]
+    fn the_movement_after_a_release_keeps_a_frame_a_refresh() {
+        let tile = Tile { x: 368, y: 1300, w: 328, h: 160 };
+        let mut m = Motion::opened(1, tile, 0);
+        m.grab(360, 1590, 0);
+        // the drag draws on its own grid, from its first frame
+        m.moved(360, 1500, 3_000_000);
+        let first = m.frame_at(3_000_000, PERIOD, PERIOD / 8, None);
+        m.advance(first);
+        m.painted(first, PERIOD, PERIOD / 2);
+        // let go 87 ms later, at no particular point of that grid
+        m.release(90_300_000);
+        let due = m.draw_deadline(90_300_000).unwrap();
+        assert_eq!(due, 90_300_000, "drawn at once");
+        let at = m.frame_at(due, PERIOD, PERIOD / 8, None);
+        assert!(at - due <= PERIOD / 8 + 1, "read where it is shown: {}", at - due);
+        m.advance(at);
+        m.painted(at, PERIOD, PERIOD / 2);
+        let next = m.frame_at(m.draw_deadline(0).unwrap(), PERIOD, PERIOD / 8, None);
+        assert_eq!(next - at, PERIOD, "a refresh apart");
     }
 
     #[test]
