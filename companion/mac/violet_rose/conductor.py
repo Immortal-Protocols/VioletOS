@@ -69,7 +69,7 @@ VIOLET_TOOLS = [
     tool('find_apps', 'Search GitHub for VioletOS apps: public repositories with the violetos topic. '
          'This is the main place apps for the phone come from. An empty query lists them all.', query='string'),
     tool('build_app', 'Install an app found with find_apps (say "Install the VioletOS app from GitHub OWNER/REPO"), '
-         'build a new app for the owner\'s VioletOS phone, or change one built before. '
+         'build a new app for the owner\'s VioletOS phone, finish or repair an unfinished build, or revise an existing app. '
          'Runs in the background as a task; its result is announced when it is installed.', request='string'),
     _named('open_app', 'Open an installed app on the VioletOS phone\'s screen.'),
     tool('list_apps', 'The apps installed on the VioletOS phone and the room left.'),
@@ -88,6 +88,7 @@ VIOLET_TOOLS = [
 VIOLET_POLICY = """
 You run on the owner's Mac and talk to them through their VioletOS phone.
 Phone tasks use one visible app at a time, screenshots and touch. The phone has on-screen keys and no Back button.
+Use build_app for requests to build, fix, finish, install or revise app source. An unfinished app can be in the Mac workspace before it appears on the phone. Use phone_task for interacting with an installed app.
 open_app opens an installed app. list_apps reports apps and room left. Call remove_app only for apps the owner agreed to remove.
 Only when the owner explicitly asks to publish or share an app, use share_app. Give them the returned repository link.
 A build has installed an app only when its task reports installation. A working shared service requires a confirmed deployment URL.
