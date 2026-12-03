@@ -6,12 +6,14 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{channel, Receiver},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 pub enum Update {
-    Samples(usize, f32),
+    /// The samples written so far, the peak of the last buffer, and when that buffer was read:
+    /// the waveform's clock is locked to these reports (perf-5), not to when they are handled.
+    Samples(usize, f32, Instant),
     Stopped(io::Result<usize>, Option<usize>),
 }
 pub struct Capture {
@@ -86,7 +88,7 @@ impl Capture {
                         .max()
                         .unwrap_or(0);
                     if tx
-                        .send(Update::Samples(total, (peak as f32 * 1.6 / 32768.).min(1.)))
+                        .send(Update::Samples(total, (peak as f32 * 1.6 / 32768.).min(1.), Instant::now()))
                         .is_err()
                     {
                         break;
@@ -122,14 +124,20 @@ impl Drop for Capture {
 pub struct Player {
     cancel: Arc<AtomicBool>,
     pub pos: Arc<AtomicUsize>,
+    /// Where it was and when, as it last told (after each chunk of 20 ms has been handed to
+    /// the output and waited for): the waveform's clock is locked to these reports (perf-5).
+    pub heard: Arc<Mutex<(usize, Instant)>>,
     pub done: Receiver<io::Result<()>>,
+    /// The output's samples per second of the recording's: its speed.
+    pub speed: f32,
 }
 impl Player {
     pub fn start(clip: &Clip, pcm: Arc<Vec<i16>>, start: usize, end: usize) -> Self {
         let pos = Arc::new(AtomicUsize::new(start));
+        let heard = Arc::new(Mutex::new((start, Instant::now())));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, done) = channel();
-        let (here, cancelled) = (pos.clone(), cancel.clone());
+        let (here, cancelled, told) = (pos.clone(), cancel.clone(), heard.clone());
         let (speed, skip, enhance) = (clip.speed, clip.skip, clip.enhance);
         std::thread::spawn(move || {
             let result = (|| -> io::Result<()> {
@@ -183,12 +191,20 @@ impl Player {
                     expected += Duration::from_secs_f64(n as f64 / 96000.);
                     std::thread::sleep(expected.saturating_duration_since(Instant::now()));
                     here.store((at as usize).min(end), Ordering::Release);
+                    if let Ok(mut told) = told.lock() {
+                        *told = ((at as usize).min(end), Instant::now());
+                    }
                 }
                 Ok(())
             })();
             let _ = tx.send(result);
         });
-        Self { cancel, pos, done }
+        Self { cancel, pos, heard, done, speed }
+    }
+
+    /// Where it was and when, as it last told.
+    pub fn heard(&self) -> (usize, Instant) {
+        self.heard.lock().map_or((self.pos.load(Ordering::Acquire), Instant::now()), |h| *h)
     }
 }
 impl Drop for Player {

@@ -104,6 +104,13 @@ pub fn px(logical: f32) -> i32 {
     (logical * SCALE).round() as i32
 }
 
+/// A logical position on the nearest whole device pixel: what a list's offset (or a sheet's,
+/// a panel's) is drawn at, so that everything in it moves by whole device pixels together
+/// with its text (`Canvas::shifted`). The physics keeps the exact value.
+pub fn snap(logical: f32) -> f32 {
+    (logical * SCALE).round() / SCALE
+}
+
 pub fn bounds(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::new(px(x), px(y), px(x + w), px(y + h))
 }
@@ -192,7 +199,13 @@ impl Typography {
         let (ascent, descent) = face.line_metrics();
         let (ascent, descent) = ((ascent / SCALE).round(), (descent / SCALE).round());
         // A line that begins on half a pixel is set on the next whole one, as the browser sets it.
-        let baseline = px((top + ((style.line - (ascent + descent)) / 2.0).floor() + ascent + 0.5).floor());
+        // That rule is applied where the line stands at rest, and the line is then moved by
+        // the canvas's whole-device-pixel shift (a list's snapped scroll, a sheet on its way):
+        // so it moves with its box pixel for pixel instead of in steps of a whole logical
+        // pixel (with no shift this is the rule as it was, bit for bit).
+        let shift = canvas.shift_y();
+        let rest = if shift == 0 { top } else { top - shift as f32 / SCALE };
+        let baseline = px((rest + ((style.line - (ascent + descent)) / 2.0).floor() + ascent + 0.5).floor()) + shift;
         face.draw_run(
             canvas,
             value,
@@ -305,12 +318,38 @@ fn layout(shape: &str, side: f32, cols: usize, rows: usize) -> Layout {
 
 /// `joinRuns` in src/components/dots.js, as written: which lit cells are drawn (1 = a dot or
 /// the head of a line, 2 = swallowed by a line) and how far each head reaches right and down.
+#[cfg(test)]
 fn join_runs(lit: &dyn Fn(i32, i32) -> bool, w: usize, h: usize, mode: &str) -> (Vec<u8>, Vec<(i32, i32)>) {
+    let mut j = Joined::default();
+    join_runs_in(lit, w, h, mode, &mut j);
+    (j.state, j.reach)
+}
+
+/// What `join_runs` works in: kept from one picture to the next, so a picture drawn every
+/// frame allocates nothing (perf-12).
+#[derive(Default)]
+struct Joined {
+    state: Vec<u8>,
+    reach: Vec<(i32, i32)>,
+    runs: Vec<(i32, i32, i32, i32, i32)>,
+    sorted: Vec<(i32, i32, i32, i32, i32)>,
+    taken: Vec<bool>,
+}
+
+thread_local! {
+    static JOINED: std::cell::RefCell<Joined> = const { std::cell::RefCell::new(Joined { state: Vec::new(), reach: Vec::new(), runs: Vec::new(), sorted: Vec::new(), taken: Vec::new() }) };
+}
+
+/// `join_runs` into `j` (its `state` and `reach`).
+fn join_runs_in(lit: &dyn Fn(i32, i32) -> bool, w: usize, h: usize, mode: &str, j: &mut Joined) {
     let (wi, hi) = (w as i32, h as i32);
     let on = |x: i32, y: i32| x >= 0 && y >= 0 && x < wi && y < hi && lit(x, y);
-    let mut state = vec![0u8; w * h];
-    let mut reach = vec![(0, 0); w * h];
-    let mut runs: Vec<(i32, i32, i32, i32, i32)> = Vec::new();
+    let Joined { state, reach, runs, sorted, taken } = j;
+    state.clear();
+    state.resize(w * h, 0);
+    reach.clear();
+    reach.resize(w * h, (0, 0));
+    runs.clear();
     let (across, down, least) = (mode != "slats", mode != "slots", if mode == "strokes" { 4 } else { 2 });
     for y in 0..hi {
         for x in 0..wi {
@@ -339,9 +378,33 @@ fn join_runs(lit: &dyn Fn(i32, i32) -> bool, w: usize, h: usize, mode: &str) -> 
         }
     }
     // JavaScript's sort is stable: the longest first, equal ones in the order they were found.
-    runs.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut taken = vec![false; w * h];
-    for (n, x, y, dx, dy) in runs {
+    // (counted by length into the buffer kept for it: no allocation, and linear)
+    let longest = runs.iter().map(|r| r.0).max().unwrap_or(0).max(0) as usize;
+    let mut at = [0usize; 33];
+    if longest < at.len() {
+        for r in runs.iter() {
+            at[r.0 as usize] += 1;
+        }
+        // where each length begins, the longest first
+        let mut place = 0;
+        for n in (0..=longest).rev() {
+            let count = at[n];
+            at[n] = place;
+            place += count;
+        }
+        sorted.clear();
+        sorted.resize(runs.len(), (0, 0, 0, 0, 0));
+        for &r in runs.iter() {
+            sorted[at[r.0 as usize]] = r;
+            at[r.0 as usize] += 1;
+        }
+        std::mem::swap(runs, sorted);
+    } else {
+        runs.sort_by(|a, b| b.0.cmp(&a.0));
+    }
+    taken.clear();
+    taken.resize(w * h, false);
+    for &(n, x, y, dx, dy) in runs.iter() {
         let mut s = -1;
         for i in 0..=n {
             let open = i < n && !taken[((y + dy * i) * wi + x + dx * i) as usize];
@@ -363,7 +426,6 @@ fn join_runs(lit: &dyn Fn(i32, i32) -> bool, w: usize, h: usize, mode: &str) -> 
             }
         }
     }
-    (state, reach)
 }
 
 /// `fineGrid` in src/icons/dots.js, as written: a picture of dots set on a grid twice as fine.
@@ -469,9 +531,23 @@ impl Dots<'_> {
 /// left of a box `side` high in logical pixels. Returns the rectangle the grid took, after
 /// the optical move, in logical pixels: (x, y, width, height).
 pub fn matrix(canvas: &mut Canvas, rows: &[u32], cols: usize, x: f32, y: f32, side: f32, color: Color, how: Dots) -> (f32, f32, f32, f32) {
+    let (taken, l, inked) = placed(rows, cols, x, y, side, how);
+    if !inked {
+        return taken;
+    }
+    draw_matrix(canvas, rows, cols, taken, l, color, how);
+    taken
+}
+
+/// Where `matrix` would put the grid (the rectangle it returns), without drawing it.
+pub fn matrix_place(rows: &[u32], cols: usize, x: f32, y: f32, side: f32, how: Dots) -> (f32, f32, f32, f32) {
+    placed(rows, cols, x, y, side, how).0
+}
+
+/// The grid's place after the optical move, its layout, and whether anything is lit.
+fn placed(rows: &[u32], cols: usize, x: f32, y: f32, side: f32, how: Dots) -> ((f32, f32, f32, f32), Layout, bool) {
     let h = rows.len();
     let l = layout(how.shape, side, cols, h);
-    let lit = |cx: i32, cy: i32| rows[cy as usize] >> cx & 1 == 1;
     // optical alignment: what is drawn in this frame's rest pose meets the edge asked for
     let mut ink: Option<(usize, usize, usize, usize)> = None;
     for (cy, row) in rows.iter().enumerate() {
@@ -510,10 +586,14 @@ pub fn matrix(canvas: &mut Canvas, rows: &[u32], cols: usize, x: f32, y: f32, si
         ox = (ox * SCALE).round() / SCALE;
         oy = (oy * SCALE).round() / SCALE;
     }
-    let taken = (ox, oy, l.width, l.height);
-    if ink.is_none() {
-        return taken;
-    }
+    ((ox, oy, l.width, l.height), l, ink.is_some())
+}
+
+/// Draw the lit cells of a grid placed at `taken` (from `placed`).
+fn draw_matrix(canvas: &mut Canvas, rows: &[u32], cols: usize, taken: (f32, f32, f32, f32), l: Layout, color: Color, how: Dots) {
+    let (ox, oy) = (taken.0, taken.1);
+    let h = rows.len();
+    let lit = |cx: i32, cy: i32| rows[cy as usize] >> cx & 1 == 1;
     let ink_color = |c: Color| c;
     let alpha = how.alpha;
     let centre = ((cols as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
@@ -545,10 +625,14 @@ pub fn matrix(canvas: &mut Canvas, rows: &[u32], cols: usize, x: f32, y: f32, si
                 cx += n;
             }
         }
-        return taken;
+        return;
     }
     let joined = !matches!(how.join, "" | "dots") && !l.turn;
-    let (state, reach) = if joined { join_runs(&lit, cols, h, how.join) } else { (Vec::new(), Vec::new()) };
+    JOINED.with_borrow_mut(|j| {
+    if joined {
+        join_runs_in(&lit, cols, h, how.join, j);
+    }
+    let (state, reach) = (&j.state, &j.reach);
     for cy in 0..h {
         for cx in 0..cols {
             if !lit(cx as i32, cy as i32) {
@@ -595,7 +679,7 @@ pub fn matrix(canvas: &mut Canvas, rows: &[u32], cols: usize, x: f32, y: f32, si
             }
         }
     }
-    taken
+    });
 }
 
 fn disc_alpha(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, color: Color, alpha: f32) {
@@ -694,11 +778,25 @@ pub fn drawing(canvas: &mut Canvas, ops: &[(char, &[f32])], x: f32, y: f32, side
     }
 }
 
+/// Whether a picture in a box `side` square at (x, y) may put ink in the canvas's clip: its
+/// box, with room for strokes and the optical move round it.
+fn beside_clip(canvas: &Canvas, x: f32, y: f32, side: f32) -> bool {
+    let room = (side * SCALE / 2.0).ceil() as i32 + 4;
+    bounds(x, y, side, side).inset(-room).touches(canvas.clip())
+}
+
 /// A small icon (icons.json) in a box `side` square at (x, y): dots on a 9 by 9 matrix,
 /// centred on what is lit, or drawn lines when the system's icons are `line`. The transport
 /// symbols are always solid shapes.
 pub fn icon(canvas: &mut Canvas, name: &str, x: f32, y: f32, side: f32, color: Color) {
     let name = if name == "previous" { "prev" } else { name };
+    // its box on whole device pixels: an icon carried by a spring (a sheet, a key, the
+    // keyboard) is the same raster wherever it stands, moved, and does not shimmer
+    let (x, y) = (snap(x), snap(y));
+    // nothing of it in what is drawn now (a frame that draws only some rows): no work
+    if !beside_clip(canvas, x, y, side) {
+        return;
+    }
     let settings = &look().settings;
     if art::SOLID.contains(&name) || (settings.is("icons", "line") && !art::line(name).is_empty()) {
         drawing(canvas, art::line(name), x, y, side, stroke(side), color);
@@ -785,10 +883,15 @@ pub fn picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, si
         other => other,
     };
     let how = Dots { shape: if pixel { "pixel" } else { settings.get("dots") }, join: if pixel { "" } else { join }, hold, live: if pixel { None } else { live }, alpha: 1.0 };
+    // (its box on whole device pixels, as an icon's; nothing done when it is outside the clip)
+    let (x, y) = (snap(x), snap(y));
+    if !beside_clip(canvas, x, y, side) {
+        return;
+    }
     // The optical move is worked out once, from the rest frame, so a film does not wander:
-    // draw nothing for it, only measure, then draw the frame asked for at that place.
+    // only measure it (nothing drawn, nothing allocated), then draw the frame asked for there.
     let mut at = |rows: &[u32], rest: &[u32], cols: usize| {
-        let (rx, ry, _, _) = matrix(&mut Canvas::new(1, 1), rest, cols, x, y, side, color, how);
+        let (rx, ry, _, _) = matrix_place(rest, cols, x, y, side, how);
         let l = layout(how.shape, side, cols, rows.len());
         matrix(canvas, rows, cols, rx - (side - l.width) / 2.0, ry - (side - l.height) / 2.0, side, color, Dots { hold: (Hold::Grid, Hold::Grid), ..how });
     };
@@ -986,6 +1089,87 @@ mod tests {
         assert_eq!(state, vec![1, 1, 1, 1, 2, 0, 0, 0]);
     }
 
+    /// perf-12: the runs joined in buffers kept from one picture to the next (no allocation,
+    /// a counting sort) are those of the reference's `joinRuns` as first written here, for
+    /// every mode, on many grids.
+    #[test]
+    fn joined_runs_are_the_reference_s_on_many_grids() {
+        fn reference(lit: &dyn Fn(i32, i32) -> bool, w: usize, h: usize, mode: &str) -> (Vec<u8>, Vec<(i32, i32)>) {
+            let (wi, hi) = (w as i32, h as i32);
+            let on = |x: i32, y: i32| x >= 0 && y >= 0 && x < wi && y < hi && lit(x, y);
+            let (mut state, mut reach, mut runs) = (vec![0u8; w * h], vec![(0, 0); w * h], Vec::new());
+            let (across, down, least) = (mode != "slats", mode != "slots", if mode == "strokes" { 4 } else { 2 });
+            for y in 0..hi {
+                for x in 0..wi {
+                    if !on(x, y) {
+                        continue;
+                    }
+                    state[(y * wi + x) as usize] = 1;
+                    if across && !on(x - 1, y) {
+                        let mut n = 1;
+                        while on(x + n, y) {
+                            n += 1;
+                        }
+                        if n >= least {
+                            runs.push((n, x, y, 1, 0));
+                        }
+                    }
+                    if down && !on(x, y - 1) {
+                        let mut n = 1;
+                        while on(x, y + n) {
+                            n += 1;
+                        }
+                        if n >= least {
+                            runs.push((n, x, y, 0, 1));
+                        }
+                    }
+                }
+            }
+            runs.sort_by(|a: &(i32, i32, i32, i32, i32), b| b.0.cmp(&a.0));
+            let mut taken = vec![false; w * h];
+            for (n, x, y, dx, dy) in runs {
+                let mut s = -1;
+                for i in 0..=n {
+                    let open = i < n && !taken[((y + dy * i) * wi + x + dx * i) as usize];
+                    if open && s < 0 {
+                        s = i;
+                    }
+                    if !open && s >= 0 {
+                        if i - s >= least {
+                            for k in s..i {
+                                let at = ((y + dy * k) * wi + x + dx * k) as usize;
+                                taken[at] = true;
+                                if k > s {
+                                    state[at] = 2;
+                                }
+                            }
+                            reach[((y + dy * s) * wi + x + dx * s) as usize] = (dx * (i - s - 1), dy * (i - s - 1));
+                        }
+                        s = -1;
+                    }
+                }
+            }
+            (state, reach)
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..300 {
+            let (w, h) = if round % 3 == 0 { (9, 9) } else if round % 3 == 1 { (16, 16) } else { (31, 31) };
+            let rows: Vec<u32> = (0..h)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let dense = (seed >> 32) as u32 | (seed as u32);
+                    dense & ((1u64 << w) - 1) as u32
+                })
+                .collect();
+            let lit = |x: i32, y: i32| rows[y as usize] >> x & 1 == 1;
+            for mode in ["lines", "slats", "slots", "strokes"] {
+                assert_eq!(join_runs(&lit, w, h, mode), reference(&lit, w, h, mode), "{mode} {round}");
+            }
+        }
+    }
+
     #[test]
     fn a_line_of_dots_is_a_line_of_pixels_on_the_fine_grid() {
         assert_eq!(fine_grid(&[0b111], 3), vec![0b11111]);
@@ -1000,6 +1184,67 @@ mod tests {
         assert_eq!(film_frame_with("music", 0.0, false, 3000.0), 1);
         assert_eq!(film_frame_with("music", 1.0e5, false, 0.0), 0);
         assert!(film_frame_with("music", 500.0, true, 0.0) >= 1);
+    }
+
+    /// diag-look (MISSED) and perf-2: a list scrolled by a snapped offset, its text shifted with
+    /// it (`Canvas::shifted`), moves text, boxes and dot pictures together by whole device
+    /// pixels: the distance from a plate's top to its label's ink never changes, and a picture
+    /// is the raster it is at rest, moved. Unshifted, the label stepped 41/42/43 against it.
+    #[test]
+    fn text_boxes_and_dots_move_together_by_whole_device_pixels() {
+        let _look = look::hold_look();
+        look::wear(look::settings_from(&[]));
+        let f = Typography::load();
+        let style = t().heading;
+        let first_ink = |cv: &Canvas, x0: i32, x1: i32| (0..cv.h as i32).find(|&y| (x0..x1).any(|x| cv.get(x, y) & 0xff < 0x80));
+        let draw = |scroll: f32, shifted: bool| {
+            let mut cv = Canvas::new(800, 600);
+            cv.fill(cv.bounds(), 0xffff_ffff);
+            let off = if shifted { snap(scroll) } else { scroll };
+            let y = 100.0 - off;
+            let plate = bounds(10.0, y, 150.0, 66.0);
+            cv.fill(plate, 0xffdd_dddd);
+            let dy = if shifted { -px(off) } else { 0 };
+            cv.shifted(dy, |cv| {
+                f.label(cv, style, "Recording 12", 30.0, y + 16.0, 0xff00_0000);
+                icon(cv, "trash", 250.0, y + 20.25, 20.0, 0xff00_0000);
+            });
+            (cv, plate.y0)
+        };
+        let mut distances = Vec::new();
+        let mut unshifted = Vec::new();
+        let (rest, top0) = draw(0.0, true);
+        let rest_icon = first_ink(&rest, 480, 560).unwrap();
+        for q in 0..9 {
+            let scroll = q as f32 * 0.25;
+            let (cv, top) = draw(scroll, true);
+            distances.push(first_ink(&cv, 60, 180).unwrap() - top);
+            // the picture: the rest raster moved by the plate's own whole-pixel move
+            let moved = top - top0;
+            assert_eq!(first_ink(&cv, 480, 560).unwrap() - rest_icon, moved, "the icon moves with its box at {scroll}");
+            for yy in 0..600 {
+                let from = yy - moved;
+                if (0..600).contains(&from) {
+                    for xx in 480..560 {
+                        // (the same raster, moved; a float's last bit may change one level of
+                        // an edge's anti-aliasing)
+                        let (a, b) = (cv.get(xx, yy), rest.get(xx, from));
+                        let near = (0..3).all(|c| (((a >> (8 * c)) & 0xff) as i32 - ((b >> (8 * c)) & 0xff) as i32).abs() <= 1);
+                        assert!(near, "icon raster at {scroll}: {xx},{yy}: {a:x} {b:x}");
+                    }
+                }
+            }
+            let (cv, top) = draw(scroll, false);
+            unshifted.push(first_ink(&cv, 60, 180).unwrap() - top);
+        }
+        assert!(distances.windows(2).all(|w| w[0] == w[1]), "{distances:?}");
+        assert!(unshifted.windows(2).any(|w| w[0] != w[1]), "the old rule stepped: {unshifted:?}");
+        // with no shift the rule is the one the reference scenes were measured with
+        let mut a = Canvas::new(300, 100);
+        let mut b = Canvas::new(300, 100);
+        f.label(&mut a, style, "Recording", 10.0, 20.5, 0xffff_ffff);
+        b.shifted(0, |b| f.label(b, style, "Recording", 10.0, 20.5, 0xffff_ffff));
+        assert!(a.px[..] == b.px[..]);
     }
 
     #[test]

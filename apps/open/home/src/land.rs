@@ -77,9 +77,13 @@ pub fn landed_at(now: Instant, clock_us: Option<u64>, t_us: u64) -> Instant {
     }
 }
 
-/// Home's tiles as the runtime reads them: "/apps/NAME x y w h" a line, device pixels.
+/// Home's tiles as the runtime reads them: "/apps/NAME x y w h" a line, device pixels, under a
+/// first line "ground 0xAARRGGBB", the tone of Home's ground (the look's `chassis`): the runtime
+/// fills the hole the closing application's tile leaves with it (round 4). The runtime finds an
+/// application's line by its first word, so the line is passed over by a reader that does not
+/// know it.
 pub fn list(home: &Home, s: &State) -> String {
-    let mut out = String::new();
+    let mut out = format!("ground 0x{:08X}\n", violet::faceplate::look().ground.chassis | 0xff00_0000);
     for (i, app) in s.apps.iter().enumerate() {
         if app.name.starts_with(crate::edit::SUGGEST) || home.gone.as_deref() == Some(app.name.as_str()) {
             continue;
@@ -316,7 +320,12 @@ mod tests {
         s.apps.push(crate::ui::App { name: format!("{}community", crate::edit::SUGGEST), title: "Community".into() });
         home.arrange(&s.apps);
         let text = list(&home, &s);
-        let lines: Vec<&str> = text.lines().collect();
+        // (round 4: the ground's tone first, then a line a tile)
+        let ground = format!("ground 0x{:08X}", violet::faceplate::look().ground.chassis | 0xff00_0000);
+        assert_eq!(text.lines().next(), Some(ground.as_str()));
+        let hex = ground.strip_prefix("ground 0x").unwrap();
+        assert_eq!(u32::from_str_radix(hex, 16).ok(), Some(violet::faceplate::look().ground.chassis | 0xff00_0000));
+        let lines: Vec<&str> = text.lines().skip(1).collect();
         assert_eq!(lines.len(), s.apps.len() - 1, "no line for a suggestion: {text}");
         for (i, line) in lines.iter().enumerate() {
             let r = home.tile_rect(i).unwrap();
@@ -326,7 +335,7 @@ mod tests {
         home.scroll = 40.0;
         let moved = list(&home, &s);
         let first = home.tile_rect(0).unwrap();
-        assert!(moved.lines().next().unwrap().ends_with(&format!("{} {} {} {}", first.x0, first.y0, first.width(), first.height())));
+        assert!(moved.lines().nth(1).unwrap().ends_with(&format!("{} {} {} {}", first.x0, first.y0, first.width(), first.height())));
         assert_ne!(moved, text);
     }
 }

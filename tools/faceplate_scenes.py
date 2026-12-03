@@ -2,9 +2,10 @@
 by tools/faceplate_host.py. A scene is a function that takes the Session class and
 returns a session whose screen shows that scene."""
 
-# (round 18: Icons, id `pixels`, stands after Health)
+# (round 18: Icons, id `pixels`, stands after Health; round 29: Community is installed, after
+# the Store and Settings)
 CATALOG = [(n, {"pixels": "Icons"}.get(n, n.capitalize())) for n in
-           "music recorder calculator compass notes maps arcade chess meld health pixels community store settings agent".split()]  # round 25 (os/shell.js CORE)
+           "music recorder calculator compass notes maps arcade chess meld health pixels store settings community agent".split()]  # round 25 (os/shell.js CORE), round 29
 
 
 def app(name, settings=None, then=None, **more):

@@ -396,6 +396,13 @@ struct Store {
     landed: HashMap<String, Instant>,
     /// Since when the build picture plays.
     building: Option<Instant>,
+    /// Only what moves by itself moves (see `clock_rows`), and the build film's frame drawn.
+    clocking: bool,
+    film_drawn: std::cell::Cell<usize>,
+    /// Nothing but what moves by itself moved in the frame before either: the frame in which
+    /// something else comes to rest (a sheet gone, the thumb or the keyboard landed) is drawn
+    /// whole, so nothing of it is left on the screen.
+    calm: bool,
     /// The words the build bar's film started for.
     built_for: String,
     /// The kind chosen under the search field (`KINDS`), and where its thumb stands.
@@ -435,6 +442,9 @@ impl Store {
             asked: HashSet::new(),
             landed: HashMap::new(),
             building: None,
+            clocking: false,
+            film_drawn: std::cell::Cell::new(usize::MAX),
+            calm: false,
             built_for: String::new(),
             kind: catalogue::TOP,
             thumb: Motion::at(catalogue::TOP as f32),
@@ -623,7 +633,8 @@ impl Store {
     }
 
     fn row_top(&self, i: usize) -> f32 {
-        self.window().0 + i as f32 * (row_h() + layout::SEAM) - self.scroll
+        // (at the list's offset on whole device pixels, as it is drawn)
+        self.window().0 + i as f32 * (row_h() + layout::SEAM) - fp::snap(self.scroll)
     }
 
     fn key_h() -> f32 {
@@ -1120,7 +1131,8 @@ impl Store {
 
     /// Move what is on its way. True while anything still moves.
     fn advance(&mut self) -> bool {
-        let now = Instant::now();
+        // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
+        let now = violet::frame::time();
         let on = self.typing.is_some();
         if on != self.kb_on {
             if on { self.keyboard.show() } else { self.keyboard.hide() }
@@ -1132,7 +1144,10 @@ impl Store {
             self.sheet_shown = false;
             self.sheet.set(0.0);
         }
+        let landing = self.landed.len();
         self.landed.retain(|_, at| held_ms().is_some() || since(*at) < motion::landing_ms());
+        // (an arrival that has landed shows its key's last picture: drawn whole once)
+        let landed = self.landed.len() != landing;
         let (top, foot) = self.window();
         self.list.resize(foot - top, self.most_scroll());
         let thrown = self.list.moving();
@@ -1176,7 +1191,58 @@ impl Store {
         let clocks = held_ms().is_none() && (!self.fetching.is_empty() || !self.landed.is_empty() || self.building.is_some());
         // (a key on its way down or back, drawn where its spring has it)
         let pressing = self.presses.moving();
-        pressing || thrown || paging || noticing || self.thumb.moving() || self.keyboard.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
+        let others = pressing || thrown || paging || noticing || landed || self.thumb.moving() || self.keyboard.moving() || self.sheet.moving();
+        // what moves by itself alone: fetches, arrivals, the build film (M5: they drew the
+        // whole screen at every frame of the panel); not in the frame something else came to
+        // rest in (its last step is drawn whole)
+        self.clocking = !others && self.calm && clocks && self.suggestion.is_none();
+        self.calm = !others;
+        others || (clocks && self.suggestion.is_none())
+    }
+
+    /// The rows that move by themselves when nothing else does (M5): those of the applications
+    /// being fetched or just come (their bar fills, their spinner turns, their check draws
+    /// itself), at the screen's width; and the build film's rows when a search found nothing,
+    /// only when it has stepped (12 a second). None when something else is on the screen over
+    /// the list (a page, the sheet, a notice, the keyboard).
+    fn clock_rows(&self) -> Option<Rect> {
+        if !self.clocking || self.page.is_some() || self.sheet_shown || self.notice.is_some() || self.typing.is_some() || self.keyboard.moving() {
+            return None;
+        }
+        let rows = |y0: f32, y1: f32| Rect::new(0, fp::px(y0), violet::W as i32, fp::px(y1));
+        let (top, foot) = self.window();
+        let mut r = Rect::new(0, 0, 0, 0);
+        if self.offers_build() {
+            if let Some(at) = self.building.filter(|_| self.film_step() != self.film_drawn.get()) {
+                let _ = at;
+                let film = parts::offer_film(layout::MARGIN, self.row_top(0));
+                r = r.union(Rect::new(0, film.y0, violet::W as i32, film.y1));
+            }
+        } else {
+            for (i, entry) in self.results().iter().enumerate() {
+                if self.fetching.contains_key(&entry.key) || self.landed.contains_key(&entry.key) {
+                    let y = self.row_top(i);
+                    r = r.union(rows(y, y + row_h()));
+                }
+            }
+        }
+        Some(r.intersect(rows(top, foot)))
+    }
+
+    /// Which frame the build film shows now (12 a second).
+    fn film_step(&self) -> usize {
+        parts::offer_frame(self.building.map_or(0.0, since) as f64)
+    }
+
+    /// How long until the build film steps, when it is all that moves (12 times a second, not
+    /// at every frame of the panel: perf-8).
+    fn film_wait(&self) -> Option<Duration> {
+        if !self.clocking || !self.fetching.is_empty() || !self.landed.is_empty() {
+            return None;
+        }
+        let ms = f64::from(self.building.map(since)?);
+        let step = 1000.0 / 12.0;
+        Some(Duration::from_secs_f64((((ms / step).floor() + 1.0) * step - ms) / 1000.0 + 0.0002))
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
@@ -1247,9 +1313,12 @@ impl Store {
         let outer = cv.clip();
         let window = outer.intersect(fp::bounds(x, top, FULL, foot - top));
         cv.set_clip(window);
+        // the list's words move with it by whole device pixels (diag-look)
+        let shift = cv.shift_by(-fp::px(fp::snap(self.scroll)));
         if self.offers_build() {
             // a search that found nothing offers to build it (os.offer, the system's bar)
-            let frame = parts::offer_frame(self.building.map_or(0.0, since) as f64);
+            let frame = self.film_step();
+            self.film_drawn.set(frame);
             parts::offer(cv, f, x, self.row_top(0), FULL, "Build", self.query.trim(), frame, false, self.pressed == Some(Target::Build));
         }
         let found = if self.offers_build() { Vec::new() } else { self.results() };
@@ -1307,6 +1376,7 @@ impl Store {
             let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
             self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, state, drawn, self.pressed == Some(Target::RowKey(i)), spun);
         }
+        cv.set_shift_y(shift);
         cv.set_clip(outer);
         parts::round_window(cv, x, top, FULL, foot - top);
     }
@@ -1385,6 +1455,9 @@ impl Store {
         let outer = cv.clip();
         cv.set_clip(outer.intersect(fp::bounds(0.0, top, W, foot - top)));
         let x = layout::MARGIN;
+        // the page at its offset on whole device pixels, its words moved with it (diag-look)
+        let scroll = fp::snap(scroll);
+        let shift = cv.shift_by(-fp::px(scroll));
         let mut y = top + space::S8 - scroll;
         picture(cv, &entry.picture, 0, layout::INSET, y, HERO, g.ink_1);
         y += HERO + layout::STACK_MD;
@@ -1433,6 +1506,7 @@ impl Store {
             y = *parts::list(cv, f, x, y, FULL, &rows, None).last().unwrap_or(&y);
         }
         let reach = y + scroll - top;
+        cv.set_shift_y(shift);
         cv.set_clip(outer);
         parts::round_window(cv, x, top, FULL, foot - top);
         parts::back_moving(cv, self.pressed == Some(Target::PageBack), self.travel(Target::PageBack));
@@ -1567,26 +1641,52 @@ fn main() {
     let mut dirty = true;
     // where the live grain of the accent keys stood when the screen was last drawn (round 25)
     let mut grain = parts::grain_step();
+    // nothing but what moves by itself asked for this frame (a timeout while it moved)
+    let mut clocks_only = false;
     println!("store: ready");
     loop {
         let moving = app.advance();
-        dirty |= app.tick();
+        if app.tick() {
+            dirty = true;
+            clocks_only = false;
+        }
         // every screen of the Store shows an accent key: drawn again when the live grain steps on
         if active && parts::grain_step() != grain {
             grain = parts::grain_step();
             dirty = true;
+            clocks_only = false;
         }
         if active && dirty {
-            app.draw(&mut cv, &f, &old);
-            scr.show_all(&cv);
+            match app.clock_rows().filter(|_| clocks_only) {
+                // only rows that move by themselves: those rows are drawn and shown
+                Some(rows) if !rows.is_empty() => {
+                    let clip = cv.clip();
+                    cv.set_clip(rows);
+                    app.draw(&mut cv, &f, &old);
+                    cv.set_clip(clip);
+                    if app.film_wait().is_some() {
+                        // (the build film's frame at its own 12 a second: not a movement for the meter)
+                        violet::frame::paced();
+                    }
+                    scr.show(&cv, rows);
+                }
+                // (the film has not stepped: nothing to show)
+                Some(_) => {}
+                None => {
+                    app.draw(&mut cv, &f, &old);
+                    scr.show_all(&cv);
+                }
+            }
             dirty = false;
         }
+        clocks_only = true;
         // a key is turned on its spring as it is drawn (let go, or the finger slid off it while
         // it stood all the way down): it moves from this frame on, so the next frame is asked
         // for now, not when the grain next steps
         let moving = moving || app.presses.moving();
-        // one frame at a time while something moves; else until the keyboard needs its time
-        let timeout = if active && moving { Some(violet::frame::due()) } else { app.wait().filter(|_| active) };
+        // one frame at a time while something moves (the build film alone: when it steps);
+        // else until the keyboard needs its time
+        let timeout = if active && moving { Some(app.film_wait().unwrap_or_else(violet::frame::due)) } else { app.wait().filter(|_| active) };
         // while in front, the live grain steps on the clock, eight times a second
         let timeout = match (timeout, parts::grain_wait().filter(|_| active)) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1635,6 +1735,8 @@ fn main() {
                 }
             }
             next = events.try_recv().ok();
+            // (an event may change anything: the next frame is drawn whole)
+            clocks_only = false;
         }
     }
 }
@@ -1652,6 +1754,99 @@ mod tests {
 
     fn index(s: &Store, id: &str) -> usize {
         s.entries.iter().position(|e| e.id == id).unwrap()
+    }
+
+    /// M5: while an application is fetched (its bar fills, its spinner turns) and nothing else
+    /// moves, only its row is drawn and shown, at the screen's width; with something else
+    /// moving (a scroll), the whole screen.
+    #[test]
+    fn a_fetch_alone_draws_only_its_row() {
+        let (f, old) = (Typography::load(), Fonts::load());
+        let mut s = store();
+        let first = s.results()[0].key.clone();
+        s.fetching.insert(first, Instant::now());
+        assert!(s.advance(), "the bar fills: frames");
+        // (the first frame is whole)
+        assert!(s.clock_rows().is_none());
+        let mut shown = Canvas::new(violet::W, violet::H);
+        s.draw(&mut shown, &f, &old);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(s.advance());
+        let rows = s.clock_rows().expect("only the row moves");
+        let y = s.row_top(0);
+        assert_eq!(rows, Rect::new(0, fp::px(y), violet::W as i32, fp::px(y + row_h())));
+        assert!(s.film_wait().is_none(), "a fill and a spinner want every frame");
+        // those rows drawn again over the screen as it was: the screen drawn whole
+        shown.set_clip(rows);
+        s.draw(&mut shown, &f, &old);
+        shown.set_clip(shown.bounds());
+        let mut whole = Canvas::new(violet::W, violet::H);
+        s.draw(&mut whole, &f, &old);
+        // (the two are drawn a moment apart: in the rows the fill and the spinner, which run on
+        // the clock, may stand a little further on; outside them nothing may differ)
+        let outside = (0..shown.px.len()).filter(|&i| shown.px[i] != whole.px[i]).map(|i| (i / violet::W) as i32).find(|&y| y < rows.y0 || y >= rows.y1);
+        assert_eq!(outside, None, "nothing outside the rows changed: the rows drawn alone are the screen");
+        // the list thrown: the whole screen, and the whole screen once more as it comes to rest
+        let (top, foot) = s.window();
+        s.list.resize(foot - top, 500.0);
+        s.list.down(400.0, 1_000, Instant::now());
+        s.list.moved(300.0, 17_000);
+        s.list.moved(200.0, 34_000);
+        s.list.up(40_000, Instant::now());
+        s.advance();
+        assert!(s.list.moving() && s.clock_rows().is_none());
+        while s.list.moving() {
+            std::thread::sleep(Duration::from_millis(16));
+            s.advance();
+        }
+        assert!(s.clock_rows().is_none(), "the frame it came to rest in is whole");
+        s.advance();
+        assert!(s.clock_rows().is_none(), "and the frame after it");
+        s.advance();
+        assert!(s.clock_rows().is_some(), "then the fetch's rows alone again");
+    }
+
+    /// The fetch ends while another goes on: the key that has landed is drawn whole once with
+    /// its last picture (Open), not left with the check it drew.
+    #[test]
+    fn an_arrival_that_has_landed_is_drawn_whole_once() {
+        let mut s = store();
+        let keys: Vec<String> = s.results().iter().take(2).map(|e| e.key.clone()).collect();
+        s.fetching.insert(keys[0].clone(), Instant::now());
+        s.landed.insert(keys[1].clone(), Instant::now());
+        s.advance();
+        s.advance();
+        assert!(s.clock_rows().is_some());
+        // the arrival's time is up
+        s.landed.insert(keys[1].clone(), Instant::now() - Duration::from_millis(motion::landing_ms() as u64 + 10));
+        s.advance();
+        assert!(s.clock_rows().is_none(), "drawn whole the frame it landed in");
+        s.advance();
+        s.advance();
+        assert!(s.clock_rows().is_some(), "then the fetch's row alone again");
+    }
+
+    /// perf-8: a search that found nothing shows the build bar; its film steps 12 times a
+    /// second, the Store waits for the step, and then only the film's rows are drawn.
+    #[test]
+    fn the_build_film_alone_asks_for_a_frame_when_it_steps() {
+        let mut s = store();
+        s.query = "a tide clock".into();
+        s.mark_build();
+        assert!(s.offers_build() && s.building.is_some());
+        assert!(s.advance());
+        // (the first frame is whole, then the film alone)
+        assert!(s.film_wait().is_none());
+        assert!(s.advance());
+        let wait = s.film_wait().expect("the film's step");
+        assert!(wait <= Duration::from_micros(83_600), "{wait:?}");
+        // drawn now: the rows show only once the film steps
+        s.film_drawn.set(s.film_step());
+        assert_eq!(s.clock_rows().map(|r| r.is_empty()), Some(true));
+        std::thread::sleep(wait);
+        let rows = s.clock_rows().expect("the film's rows");
+        assert_eq!(rows.height(), fp::px(size::ICON_LG));
+        assert_eq!((rows.x0, rows.x1), (0, violet::W as i32));
     }
 
     #[test]

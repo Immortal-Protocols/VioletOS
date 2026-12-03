@@ -411,9 +411,15 @@ impl Music {
         self.presses.clear();
     }
 
+    /// Only the offer's film has a new frame: nothing else on the screen moves.
+    pub fn film_only(&self) -> bool {
+        self.offer.changed() && !(self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.carry.moving() || self.presses.moving())
+    }
+
     /// Is something on the screen moving by itself.
     pub fn animating(&self) -> bool {
-        self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.offer.playing() || self.carry.moving() || self.presses.moving()
+        // (the offer's film steps 12 times a second: a frame when it has, not every frame, perf-8)
+        self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.offer.changed() || self.carry.moving() || self.presses.moving()
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
@@ -482,7 +488,9 @@ impl Music {
 
     /// How long the keyboard can wait before it wants its time (delete repeats while held).
     pub fn wait(&self) -> Option<Duration> {
-        self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(Instant::now()))
+        let keys = self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(Instant::now()));
+        // the offer's film, when it steps (perf-8)
+        [keys, self.offer.next_change()].into_iter().flatten().min()
     }
 
     /// What the first screen or a genre's screen shows, and where. The first screen: the
@@ -519,7 +527,8 @@ impl Music {
 
     /// Let what moves by itself move on. A grille thrown off the screen asks for its track.
     pub fn tick(&mut self) -> Vec<Action> {
-        let now = Instant::now();
+        // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
+        let now = violet::frame::time();
         self.scroll.step(now);
         self.swing.advance(now, &spring::THROW, 0.5);
         self.carry.advance(now);
@@ -978,8 +987,10 @@ impl Music {
             self.patterns.len() - 1
         });
         let state = &mut self.patterns[i];
-        let dt = if fresh { 0.016 } else { state.at.elapsed().as_secs_f32().min(0.05) };
-        state.at = Instant::now();
+        // (eased by the frames' own instants on the panel's grid: diag-perf M1)
+        let now = violet::frame::time();
+        let dt = if fresh { 0.016 } else { now.saturating_duration_since(state.at).as_secs_f32().min(0.05) };
+        state.at = now;
         let on = s.playing && s.current.is_some_and(|c| c.id == t.id);
         for i in 0..8 {
             // a band at full strength is rare, not the rule
@@ -1060,16 +1071,20 @@ impl Music {
         let shelf = self.shelf(s);
         let words = self.search.trim().to_string();
         let nothing = shelf.items.is_empty();
+        // the list stands at its offset on whole device pixels, its words moved with it
+        // (diag-look: they stepped a logical pixel at a time against their tiles)
+        let off = fp::snap(self.scroll.offset());
+        let shift = cv.shift_by(-fp::px(off));
         if self.offer.track((genre.is_none() && nothing && !words.is_empty()).then_some(words.as_str())) {
             // a search that found nothing offers to make it: the bar that hands it to the agent
-            parts::offer(cv, &self.k.f, layout::MARGIN, top - self.scroll.offset(), FULL, "Generate", &words, self.offer.frame(), false, self.pressed == Some(Hit::Offer));
+            parts::offer(cv, &self.k.f, layout::MARGIN, top - off, FULL, "Generate", &words, self.offer.frame(), false, self.pressed == Some(Hit::Offer));
         } else if genre.is_some() && nothing {
             // a genre with no tape: one line, on the ground (fp-empty, round 17)
             let style = fp::t().readout_sm;
-            self.k.f.label(cv, style, "No tapes", layout::MARGIN + layout::PAD, top - self.scroll.offset(), fp::g().ink_1);
+            self.k.f.label(cv, style, "No tapes", layout::MARGIN + layout::PAD, top - off, fp::g().ink_1);
         }
         for (n, &(item, x, y, w, h)) in shelf.items.iter().enumerate() {
-            let y = top + y - self.scroll.offset();
+            let y = top + y - off;
             if y + h < top || y > bottom {
                 continue;
             }
@@ -1080,6 +1095,7 @@ impl Music {
                 Item::Tape(t) => self.tape_tile(cv, s, &shelf.tapes[t], x, y, w, h, held, genre.is_none()),
             }
         }
+        cv.set_shift_y(shift);
         cv.set_clip(clip);
         parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
         if let Some(y) = mini {
@@ -1157,8 +1173,11 @@ impl Music {
         let window = clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top));
         cv.set_clip(window);
         let (bx, h) = (fp::b(), row_height());
+        // the list stands at its offset on whole device pixels, its words moved with it
+        let off = fp::snap(self.scroll.offset());
+        let shift = cv.shift_by(-fp::px(off));
         for (row, &i) in s.filtered.iter().enumerate() {
-            let y = top + row as f32 * (h + layout::SEAM) - self.scroll.offset();
+            let y = top + row as f32 * (h + layout::SEAM) - off;
             if y + h < top || y > bottom {
                 continue;
             }
@@ -1176,6 +1195,7 @@ impl Music {
             self.k.f.label(cv, name, &self.k.f.fit(name, &t.title, room), text_left, y + (h - name.line) / 2., bx.ink_1);
             self.k.f.label_end(cv, data, &length, right, y + (h - data.line) / 2., bx.ink_2);
         }
+        cv.set_shift_y(shift);
         cv.set_clip(clip);
         parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
         if let Some(y) = mini {
@@ -1247,7 +1267,8 @@ impl Music {
         let fine = Style { tracking_em: 0., ..fp::t().fine };
         let mut second = (now - cx / PIXELS_A_SECOND).floor().max(0.) as u32;
         while second as f32 <= length.min(now + cx / PIXELS_A_SECOND + 1.) {
-            let x = layout::MARGIN + (cx + (second as f32 - now) * PIXELS_A_SECOND).round();
+            // on a whole device pixel: the scale slides the same each frame (perf-9)
+            let x = layout::MARGIN + fp::snap(cx + (second as f32 - now) * PIXELS_A_SECOND);
             let (long, mid) = (second % 15 == 0, second % 5 == 0);
             let tick = if long { space::S12 + space::S2 } else if mid { space::S8 + size::STROKE_HAIR } else { space::S4 + size::STROKE_HAIR };
             cv.fill(fp::bounds(x, p.scale + space::S8, size::STROKE_HAIR, tick), if second as f32 <= now { bx.ink_1 } else { to_come });
@@ -1295,8 +1316,10 @@ impl Music {
         cv.set_clip(clip);
         self.plate(cv, s, t);
         self.scale(cv, s, t);
-        screen.show(cv, face);
-        screen.show(cv, fp::bounds(layout::MARGIN, p.plate, FULL, p.keys - layout::SEAM - p.plate));
+        // one band at the screen's width from the grille to the keys: one copy on the GPU
+        // (perf-9: the second rect began at the margin, so Display copied it with the CPU)
+        let band = fp::bounds(layout::MARGIN, p.plate, FULL, p.keys - layout::SEAM - p.plate).union(face);
+        screen.show(cv, violet::Rect::new(0, band.y0, cv.w as i32, band.y1));
     }
 
     /// The whole of what the player shows of a clip region, for the tests: the frame of its grille.

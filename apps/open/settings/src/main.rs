@@ -65,6 +65,8 @@ fn status() -> Status {
         installed: pages::parse_installed(&violet::sys("installed")),
         passcode: violet::fields(&violet::sys("passcode")).get("set").is_some_and(|v| v == "1"),
         update_ready: false,
+        agent_paired: violet::sys("get agent.ui").starts_with("1|"),
+        relay_at: faceplate::relay_host(&violet::sys("get relay")),
     }
 }
 
@@ -445,9 +447,17 @@ fn main() {
     let mut dirty = true;
     let mut last_poll = Instant::now();
     let mut wifi_poll = Instant::now();
+    // an event was handled since the last frame was drawn
+    let mut touched = true;
+    // something besides the offer's film asked for the next frame (a movement under way or just
+    // ended, a dialog's answer, a status that changed): it is drawn whole
+    let mut others = true;
+    // another application is in front
+    let mut behind = false;
     loop {
         if dirty || slide.is_some() {
-            let now = Instant::now();
+            // the instant of the frame being drawn, on the panel's grid (diag-perf M1)
+            let now = violet::frame::time();
             let asked = if !dirty {
                 None
             } else if app.section != last_section && (last_section == Section::Menu || app.section == Section::Menu) {
@@ -485,6 +495,7 @@ fn main() {
                     screen.show_all(&c);
                     // at rest the screen is the page the app shows: drawn whole once more
                     dirty = !s.x.moving();
+                    others = true;
                     if dirty {
                         slide = None;
                     }
@@ -494,11 +505,34 @@ fn main() {
                     compose(&mut c, &top, &under, edge.at.unwrap_or(0.0));
                     screen.show_all(&c);
                     dirty = false;
+                    others = true;
                 }
                 None => {
-                    draw(&mut c, &app);
-                    screen.show_all(&c);
+                    let alone = !touched && !others && app.section == Section::Menu;
+                    match alone.then(|| app.menu.film_rows(&app.status)).flatten() {
+                        // the offer's film alone (perf-8): drawn in its rows and only they are
+                        // shown, at its own 12 frames a second, not a movement for the meter
+                        Some(rows) => {
+                            c.set_clip(rows);
+                            draw(&mut c, &app);
+                            c.reset_clip();
+                            if !rows.is_empty() {
+                                violet::frame::paced();
+                                screen.show(&c, rows);
+                            }
+                        }
+                        None => {
+                            if alone && app.menu.film_only() {
+                                // (the film alone under something that stands still over it)
+                                violet::frame::paced();
+                            }
+                            draw(&mut c, &app);
+                            screen.show_all(&c);
+                        }
+                    }
                     dirty = false;
+                    touched = false;
+                    others = false;
                 }
             }
         }
@@ -512,28 +546,37 @@ fn main() {
         if moving {
             // a thumb or a key is on its way: one frame at a time until it rests
             dirty = true;
+            others = true;
         }
         let animating = (app.section == Section::Wifi && app.wifi.animating())
             || app.section == Section::Bluetooth
             || (app.section == Section::Updates && app.updates.animating());
         if app.section == Section::Menu {
-            dirty |= app.menu.tick();
+            let ticked = app.menu.tick();
+            // behind another application the offer's film does not play on: no frame, and no
+            // wake, for it alone (the search is cleared when Settings comes back)
+            dirty |= ticked && !(behind && app.menu.film_only());
             // a dialog's answer is done once the dialog has fallen away (round 27)
             if let Some(action) = app.menu.answered() {
                 app.act(action);
                 dirty = true;
+                others = true;
             }
         }
         let timeout = if dirty || slide.is_some() { violet::frame::due() } else if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
-        let timeout = app.menu.wait().filter(|_| app.section == Section::Menu).map_or(timeout, |w| w.min(timeout));
+        let timeout = app.menu.wait().filter(|_| app.section == Section::Menu && !behind).map_or(timeout, |w| w.min(timeout));
         let mut next = match events.recv_timeout(timeout) {
             Ok(e) => Some(e),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
         // Handle everything that queued up, then draw once.
+        touched |= next.is_some();
         while let Some(e) = next {
-            if e.focus_gained() {
+            if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
+                behind = true;
+            } else if e.focus_gained() {
+                behind = false;
                 violet::faceplate::refresh();
                 let section = app.section;
                 app.go(section);
@@ -634,7 +677,10 @@ fn main() {
             last_poll = Instant::now();
             let before = app.status.clone();
             app.refresh();
-            dirty |= before != app.status;
+            if before != app.status {
+                dirty = true;
+                others = true;
+            }
         }
     }
 }
@@ -652,6 +698,8 @@ mod preview {
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
             passcode: true,
             update_ready: false,
+            agent_paired: false,
+            relay_at: "relay.chariots.sh".into(),
         }
     }
 

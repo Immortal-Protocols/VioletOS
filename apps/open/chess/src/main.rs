@@ -222,8 +222,9 @@ fn veil(cv: &mut Canvas, area: Rect, tone: Color, share: f32) {
     }
 }
 
+/// Milliseconds since `since`, at the frame being drawn (on the panel's grid, diag-perf M1).
 fn ms(since: Instant) -> f32 {
-    since.elapsed().as_secs_f32() * 1000.0
+    violet::frame::time().saturating_duration_since(since).as_secs_f32() * 1000.0
 }
 
 // ---------------------------------------------------------------- the game
@@ -647,8 +648,9 @@ impl Game {
 
     /// Move what is on its way, and let the phone answer. True while anything still moves.
     fn advance(&mut self) -> bool {
-        let now = Instant::now();
-        self.answer(now);
+        // (the phone answers on the clock; what moves, at the frame's instant: diag-perf M1)
+        self.answer(Instant::now());
+        let now = violet::frame::time();
         self.seat.advance(now, &spring::SNAP, 0.002);
         self.sheet.advance(now);
         if self.sheet_shown && self.promotion.is_none() && !self.sheet.moving() {

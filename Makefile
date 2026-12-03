@@ -177,6 +177,11 @@ test-unit:
 	build/tests/power_motor
 	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/haptic.rs -o build/tests/haptic_host
 	build/tests/haptic_host
+	@# How an opening or closing app is drawn, and the fogona scan-line beam and scanout caching.
+	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/motion_draw.rs -o build/tests/motion_draw
+	build/tests/motion_draw
+	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/test_intf_beam.rs -o build/tests/intf_beam
+	build/tests/intf_beam
 	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code runtime/open/tests/powerctl_host.rs -o build/tests/powerctl_host
 	build/tests/powerctl_host
 	@mkdir -p build/tests/power2

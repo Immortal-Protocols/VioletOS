@@ -78,9 +78,6 @@ impl AgentUi {
     pub fn active(&self) -> bool {
         self.phase != AgentPhase::Idle
     }
-    pub fn animating(&self) -> bool {
-        matches!(self.phase, AgentPhase::Connecting | AgentPhase::Listening | AgentPhase::Speaking)
-    }
     pub fn parse(ui_val: &str, line_val: &str, linked_fallback: bool) -> Self {
         let mut parts = ui_val.trim().split('|');
         let paired_s = parts.next().unwrap_or("");
@@ -142,10 +139,12 @@ pub fn apps(listing: &str) -> Vec<App> {
         found.retain(|a| a.name != "music");
     }
     // Home's order (round 25: the Arcade after Maps, its games after it when their owner puts
-    // them on Home, Community after Icons), followed by the handset's remaining applications.
+    // them on Home; round 29: Community is installed, not the system's own, so it comes after
+    // the Store and Settings, as os/shell.js's CORE leaves it out), followed by the handset's
+    // remaining applications.
     let mut out = Vec::with_capacity(found.len());
     for name in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
-        "community", "violet-repos", "store", "settings", "ladybird"] {
+        "violet-repos", "store", "settings", "community", "ladybird"] {
         if let Some(pos) = found.iter().position(|a| a.name == name) {
             out.push(found.remove(pos));
         }

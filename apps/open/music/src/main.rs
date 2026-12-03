@@ -191,6 +191,11 @@ fn main() {
     let mut sounding = false;
     let mut dirty = true;
     let mut last_draw = Instant::now() - Duration::from_secs(1);
+    let mut momentum_at = Instant::now();
+    // whether the last pass drew its frame (one that waits is drawn when it is due)
+    let mut drew = true;
+    // an event was handled since the last frame was drawn
+    let mut touched = true;
 
     let mut filtered = compute_filtered(&tracks, &view, &query);
 
@@ -263,12 +268,17 @@ fn main() {
         }
     };
 
+    // Where the track is shown to be: a clock locked to the frames while it plays (the
+    // player's position steps with each chunk it writes; perf-9), and its last report.
+    let mut play_clock = violet::frame::Readout::default();
+    let mut play_raw: Option<u64> = None;
+    let mut play_ms: u64 = 0;
     // What the Faceplate screens are shown: the library, what plays, how it sounds now.
     macro_rules! scene {
         () => {{
             let playing = player.as_ref().is_some_and(|p| p.is_playing());
             let (pos_ms, bands, level) = (
-                player.as_ref().map_or(0, |p| p.position_ms()),
+                player.as_ref().map_or(0, |p| if p.is_playing() { play_ms } else { p.position_ms() }),
                 player.as_ref().map_or([0.0; player::BANDS], |p| p.bands()),
                 player.as_ref().map_or(0., player::Player::level),
             );
@@ -385,6 +395,26 @@ fn main() {
             for action in face.tick() {
                 carry_out!(action);
                 dirty = true;
+            }
+            // where the track is shown at this frame (on the panel's grid, diag-perf M1)
+            match player.as_ref().filter(|p| p.is_playing()) {
+                Some(p) => {
+                    let raw = p.position_ms();
+                    if play_raw != Some(raw) {
+                        play_raw = Some(raw);
+                        // (shown 60 ms behind what was written: the writes come in bursts of
+                        // 12 to 24 ms and are seen at the next frame, so a late one never holds
+                        // the scale still)
+                        play_clock.report(raw as f64 / 1000.0, Instant::now(), 1.0, 0.06);
+                    }
+                    play_ms = (play_clock.frame(violet::frame::time()) * 1000.0) as u64;
+                }
+                None => {
+                    let raw = player.as_ref().map_or(0, |p| p.position_ms());
+                    play_raw = None;
+                    play_clock.reset(raw as f64 / 1000.0);
+                    play_ms = raw;
+                }
             }
             dirty |= face.stale() || face.animating() || held.is_some_and(|(.., since)| since.elapsed() < Duration::from_millis(2500));
         }
@@ -504,19 +534,22 @@ fn main() {
             }
         }
 
-        // 3. Scroll momentum physics
+        // 3. Scroll momentum physics (the old screens'): by the time gone, not by the pass, so
+        // it runs the same at any frame rate (perf-9: it decayed per pass of the loop)
         let has_mini = view != View::NowPlaying
             && keyboard.is_none()
             && (current_id.is_some() || downloading_id.is_some());
         let max_sc = max_scroll_for(&view, filtered.len(), gen_picker, has_mini, keyboard.is_some());
+        let passes = (momentum_at.elapsed().as_secs_f32() * 60.0).clamp(0.0, 4.0);
+        momentum_at = Instant::now();
         if !dragging && velocity.abs() > 0.4 {
             let target = if view == View::Generate && gen_picker.is_some() {
                 &mut picker_scroll
             } else {
                 &mut scroll
             };
-            *target = (*target + velocity).clamp(0.0, max_sc);
-            velocity *= 0.88;
+            *target = (*target + velocity * passes).clamp(0.0, max_sc);
+            velocity *= 0.88f32.powf(passes);
             if *target <= 0.0 || *target >= max_sc {
                 velocity = 0.0;
             }
@@ -527,12 +560,18 @@ fn main() {
 
         // 4. Event wait (16ms when animating/scrolling, 80ms when playing, 250ms idle)
         let is_playing = player.as_ref().is_some_and(|p| p.is_playing());
+        // (a frame said due here is drawn this pass: `due` says "now" once a frame)
+        let mut grid_due = false;
         let wait = if !focused {
             // behind another application: thirty times a second while it plays, for Home's tile
             Duration::from_millis(if is_playing { 33 } else { 500 })
-        } else if face.native && (face.animating() || sliding.is_some()) {
-            violet::frame::due()
-        } else if dragging || velocity.abs() > 0.4 || (face.native && (is_playing || held.is_some()) && view == View::NowPlaying) {
+        } else if face.native && (face.animating() || sliding.is_some() || ((is_playing || held.is_some()) && view == View::NowPlaying) || (dirty && !drew)) {
+            // what moves, the player's reels and scale included, on the panel's grid (perf-9:
+            // a fixed 16 ms beat against it, frames came 16 ms plus the drawing apart)
+            let due = violet::frame::due();
+            grid_due = due.is_zero();
+            due
+        } else if dragging || velocity.abs() > 0.4 {
             Duration::from_millis(16)
         } else if is_playing && (view == View::NowPlaying || matches!(view, View::Playlist(_))) {
             Duration::from_millis(75)
@@ -552,6 +591,7 @@ fn main() {
             Err(_) => return,
         };
         while let Some(e) = first_ev.take().or_else(|| events.try_recv().ok()) {
+            touched = true;
             if e.focus_gained() {
                 focused = true;
                 volume = read_volume();
@@ -972,11 +1012,14 @@ fn main() {
                 dirty = true;
             }
         }
-        let player_interval = if faceplate_drawn && view == View::NowPlaying { 16 } else { 80 };
+        let player_interval = if faceplate_drawn && view == View::NowPlaying { 0 } else { 80 };
         let animate_only = !dirty && faceplate_drawn && view == View::NowPlaying && is_playing && sliding.is_none() && !face.animating();
         if is_playing && last_draw.elapsed() >= Duration::from_millis(player_interval) {
-            vinyl_angle = (vinyl_angle + 0.08) % std::f32::consts::TAU;
-            eq_phase = eq_phase.wrapping_add(1);
+            // (the old screens' record and meter turn with the track's own time, not by the
+            // frames drawn: one radian a second, a step of the meter every 80 ms; perf-9)
+            let at_ms = player.as_ref().map_or(0, |p| p.position_ms());
+            vinyl_angle = (at_ms as f32 / 1000.0) % std::f32::consts::TAU;
+            eq_phase = (at_ms / 80) as u32;
             if view == View::NowPlaying || matches!(view, View::Playlist(_)) || current_id.is_some() {
                 dirty = true;
             }
@@ -986,7 +1029,12 @@ fn main() {
         // arriving screen is drawn once, and again only while something on it is live)
         let page_dirty = dirty;
         dirty |= sliding.is_some();
-        if dirty && (dragging || velocity.abs() > 0.4 || sliding.is_some() || face.animating() || last_draw.elapsed() >= Duration::from_millis(if face.native { 16 } else { 33 })) {
+        // the Faceplate screens draw what changed by itself when the panel's next frame is due
+        // (asked once a pass), not after a fixed 16 ms
+        let due_now = dirty && face.native && (grid_due || violet::frame::due().is_zero());
+        drew = false;
+        if dirty && (dragging || velocity.abs() > 0.4 || sliding.is_some() || face.animating() || due_now || (!face.native && last_draw.elapsed() >= Duration::from_millis(33))) {
+            drew = true;
             if faceplate_drawn {
                 // going deeper arrives from the right, the player from the bottom; leaving retraces it
                 let depth = |v: &View| match v {
@@ -1004,7 +1052,8 @@ fn main() {
                     // the finger left it at the hand's speed (device px, a second)
                     let (speed, carried_to) = face.take_thrown();
                     let (speed, carried_to) = (speed * violet::faceplate::SCALE, carried_to * violet::faceplate::SCALE);
-                    let now = Instant::now();
+                    // (the frame's instant on the panel's grid, as it is advanced: diag-perf M1)
+                    let now = violet::frame::time();
                     match sliding.as_mut().filter(|sl| sl.from == view && sl.from_right == from_right) {
                         // sent back while it still moves: the same movement turns, with the
                         // speed it has; the screen that was drawn live becomes the picture
@@ -1038,7 +1087,9 @@ fn main() {
                         if fresh || page_dirty {
                             face.draw(&mut stage, &scene);
                         }
-                        sl.pos.advance(Instant::now());
+                        // (at the frame's instant on the panel's grid: a page moving 4000 px a
+                        // second moved 12 px more or less with the wake's jitter, diag-perf M1)
+                        sl.pos.advance(violet::frame::time());
                         if sl.opening {
                             kit::slide(&mut frame, &shot, &stage.px, sl.pos.value.round() as i32, sl.from_right)
                         } else {
@@ -1072,6 +1123,11 @@ fn main() {
                     }
                     None => {
                         carry_shown = false;
+                        if !touched && face.film_only() {
+                            // (the offer's film alone, at its own 12 a second: not a movement
+                            // for the meter)
+                            violet::frame::paced();
+                        }
                         face.draw(&mut frame, &scene);
                         screen.show_all(&frame);
                     }
@@ -1116,6 +1172,7 @@ fn main() {
                 screen.show_all(&frame);
             }
             dirty = false;
+            touched = false;
             last_draw = Instant::now();
         }
     }

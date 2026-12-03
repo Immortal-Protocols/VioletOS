@@ -1,4 +1,5 @@
-//! How the whole system is dressed: the settings of Settings › Appearance and what follows
+//! How the whole system is dressed: the settings of Settings › Look, Colours, Display, Home
+//! screen and Sound and touch (the reference's review panel), and what follows
 //! from them (colours, type, corners, sizes). One table for every application.
 //!
 //! The settings are the ones of the Faceplate reference (os/shell.js: `defaults`, `LOOKS`,
@@ -40,8 +41,9 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // round 20: edge is the agent's form and the default; motes are gone; the others stay
     ("agentForm", &["edge", "voices", "line", "orb", "ring", "grain"]),
     ("agentShade", &["grey", "warm"]),
-    // round 22: what stands in the middle of the top edge while the agent is there (with the
-    // edge or the voices; a lamp and a word in use)
+    // round 22: what stood in the middle of the top edge while the agent was there. Withdrawn
+    // in round 31 (no island; Display draws none): kept only so a stored value still reads, and
+    // no page of Settings offers it.
     ("agentIsle", &["word", "tab", "hidden", "line"]),
     // the agent's edge (`interactions::edge_rows`; Settings › Look › The agent's edge): round
     // 32, two rows, or three as a ramp (round 27's "three" is now the ramp)
@@ -55,13 +57,18 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("switchStyle", &["ink", "tight", "slim", "soft"]),
     ("recKeys", &["words", "icons"]),
     // round 25: the accent key flat, lit from its corner with a grain, or that grain never
-    // still (os/os.css, `accentKey`); in the reference's order, its default `grain` (DEFAULTS)
+    // still (os/os.css, `accentKey`). Withdrawn in round 29 (an accent key is the accent, flat:
+    // `parts::grained` is false whatever is stored): kept only so a stored value still reads,
+    // and no page of Settings offers it.
     ("accentKey", &["plain", "grain", "live"]),
     // round 25: how the map is drawn (os/apps/maps.js SHEETS, chosen in Maps itself)
     ("mapStyle", &["system", "line", "survey", "chart", "blueprint"]),
-    // Not a row of Appearance (the reference keeps it under Sound and touch): parts change
-    // place without moving, and pictures stay on their rest pose.
+    // Settings › Sound and touch › Reduce motion: parts change place without moving, and
+    // pictures stay on their rest pose.
     ("reduce", &["off", "on"]),
+    // Settings › Sound and touch › Touch signals (os/shell.js `haptics: true`): off, nothing
+    // asks the motor for a signal (`crate::haptic`).
+    ("haptics", &["on", "off"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in

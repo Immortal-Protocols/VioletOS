@@ -26,6 +26,8 @@ pub mod gpu;
 pub mod pcmmix;
 pub mod flip;
 mod app_motion;
+/// One frame of an app's movement, drawn (device.rs `render_motion`).
+mod motion_draw;
 pub mod haptic;
 mod location;
 pub mod frames;
@@ -1865,10 +1867,7 @@ impl Runtime {
         let sample = !self.ring.live() || stuck || liveness;
         if sample || self.ring.signalled {
             let t = sys::now_ns();
-            let (reports, n) = self.ring.take(sample);
-            for &(x, y, down) in &reports[..n] {
-                self.touch(x, y, down);
-            }
+            self.take_touches(sample);
             self.stats.step(2, sys::now_ns() - t);
         }
         if self.foreground.is_none() && self.shell.dirty {
@@ -1937,19 +1936,41 @@ impl Runtime {
     /// Reports Touch has put in the ring since the last pass (it signalled),
     /// as Display routes them, to the app in front.
     fn drain_touch(&mut self) {
-        while self.focused && self.ring.signalled {
-            // (the ring carries no time: a batch that waited behind a frame is spread back at
-            // the controller's pace, so the Home gesture reads the finger's own speed)
-            let prev = self.ring.last_ns;
-            let (reports, n) = self.ring.take(false);
-            let now = sys::now_ns();
-            for (k, &(x, y, down)) in reports[..n].iter().enumerate() {
-                self.touch_at(x, y, down, app_motion::report_time(prev, now, k, n));
+        if self.focused && self.ring.signalled {
+            self.take_touches(false);
+        }
+    }
+
+    /// Every report Display has for this process (`sample`: and the controller's state now), in
+    /// order, the poll's and the signal's alike: a full batch is followed by the next in the same
+    /// pass (a lift waiting behind six moves once waited for the 200 ms `stuck` sample, and the
+    /// swipe read no speed). The ring carries no time: a batch that waited behind a frame is
+    /// spread back at the controller's pace (app_motion `report_time`), so the Home gesture reads
+    /// the finger's own speed. Once all are taken, Display's word that no finger is down while
+    /// the shell holds one means its lift was lost (Display took the touch away): the shell lets
+    /// it go (device.rs `touch_lost`).
+    fn take_touches(&mut self, sample: bool) {
+        // (at most eight batches: drain_reports)
+        let mut reports = [(0i32, 0i32, false, false); 8 * TOUCH_REPORTS];
+        let prev = self.ring.last_ns;
+        let (n, all) = app_motion::drain_reports(TOUCH_REPORTS, &mut reports, |first| self.ring.take(sample && first));
+        let now = sys::now_ns();
+        for (k, &(x, y, down, cancel)) in reports[..n].iter().enumerate() {
+            if cancel {
+                // a lift Display owes for a contact it took away: the contact ends, nothing of it
+                // is decided (touch.rs `Report`)
+                self.touch_lost("Display took the contact away");
+                continue;
             }
-            if n < TOUCH_REPORTS {
-                break;
-            }
+            self.touch_at(x, y, down, app_motion::report_time(prev, now, k, n));
+        }
+        if !all {
+            // (more than eight batches waited: the rest on the next pass, not after the next signal)
             self.ring.signalled = true;
+        }
+        // (synthetic touches, the agent's `gesture` and `bench press`, never reach Display)
+        if all && !self.ring.down && self.gesture.is_none() && self.frames.bench.is_none() {
+            self.touch_lost("the lift never came");
         }
     }
 

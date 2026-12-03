@@ -8,11 +8,22 @@ that session: the screen file, the touch events and the answers of
 It needs no emulator.
 
   tools/faceplate_host.py SCENE [SCENE ...]      draw the scenes, compare each with the handoff
+  tools/faceplate_host.py --all                  every scene; one that fails is noted and the run goes on
   tools/faceplate_host.py --list
 
 Pictures and measurements go to build/faceplate-host/. The top 72 rows are the
 system band, which Display draws on the handset; they are left out of every
 comparison.
+
+  FACEPLATE_HOST_BIN   where the host build is (default build/open-cargo-host/release)
+  FACEPLATE_HOST_OUT   where pictures and measurements.json go (default build/faceplate-host)
+
+A scene whose picture the reference no longer has (withdrawn in a later round) is skipped
+with a note. A picture is kept only after the application has presented and two reads of
+the screen a moment apart are the same, so a frame still being drawn is never measured.
+Beside exact equality each scene has a second figure: pixels within two levels of the
+reference on every channel (a scrim rounded one level the other way is not a difference
+anyone can see).
 """
 import argparse
 import json
@@ -30,9 +41,18 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 W, H, BAND = 720, 1600, 72
-BIN = ROOT / "build/open-cargo-host/release"
-OUT = ROOT / "build/faceplate-host"
+# (absolute: an application is started from its session's own folder, so a path given relative
+# to where the tool was run from would not be found)
+BIN = Path(os.environ.get("FACEPLATE_HOST_BIN") or ROOT / "build/open-cargo-host/release").resolve()
+OUT = Path(os.environ.get("FACEPLATE_HOST_OUT") or ROOT / "build/faceplate-host").resolve()
 TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP, LIFECYCLE, TEXT = 1, 2, 3, 7, 8
+# How far a channel may be from the reference's and still count in `near_pixels_pct`.
+NEAR = 2
+# Reference pictures known to be wrong (the scene's own words say one thing, the picture
+# shows another): their scores say nothing about the handset. Re-shoot them on the design side.
+REFERENCE_DEFECTS = {
+    "store-games": "the picture's own 'about' says one kind, Games, but it shows the Top tab and a ranked list",
+}
 
 
 def reference_dir():
@@ -50,8 +70,13 @@ def reference_dir():
 class Session:
     """One application in front of an in-memory handset."""
 
+    # every session not yet closed: a scene that fails half-way is cleaned up by the runner
+    live = []
+
     def __init__(self, app, settings=None, data=None, catalog=None, env=None, files=None):
         self.dir = Path(tempfile.mkdtemp(prefix="fph-", dir="/tmp"))
+        self.child = None
+        Session.live.append(self)
         self.data = Path(data) if data else self.dir / "store"
         (self.data / "data").mkdir(parents=True, exist_ok=True)
         # files the application finds in its /data when it starts: {name: text}
@@ -102,7 +127,9 @@ class Session:
                 break
         if self.events is None:
             time.sleep(.2)
-            raise SystemExit(f"{app} did not start: " + " | ".join(self.log[-4:]))
+            said = " | ".join(self.log[-4:])
+            self.close()
+            raise SystemExit(f"{app} did not start: " + said)
         self.focus()
 
     def _drain(self):
@@ -217,8 +244,11 @@ class Session:
             time.sleep(.03)
 
     def settle(self, quiet=.35, limit=6.0):
-        """Wait until nothing has been presented for `quiet` seconds."""
+        """Wait until the application has presented at least once and then nothing has been
+        presented for `quiet` seconds."""
         end = time.time() + limit
+        while self.presents == 0 and time.time() < end:
+            time.sleep(.02)
         seen, since = self.presents, time.time()
         while time.time() < end:
             time.sleep(.02)
@@ -234,14 +264,33 @@ class Session:
     def picture(self):
         return bytes(self.fb[:])
 
+    def steady(self, gap=.12, tries=12):
+        """The screen once it holds still: two reads `gap` apart that are the same, with no
+        present between them. The application draws straight into the shared screen, so a
+        read taken while it is drawing would keep half a frame."""
+        last, seen = self.picture(), self.presents
+        for _ in range(tries):
+            time.sleep(gap)
+            now = self.picture()
+            if now == last and self.presents == seen:
+                return now
+            last, seen = now, self.presents
+        return last
+
     def close(self):
+        if self not in Session.live:
+            return
+        Session.live.remove(self)
         self.alive = False
-        self.child.kill()
-        self.child.wait()
-        for s in self.listen.values():
+        if self.child:
+            self.child.kill()
+            self.child.wait()
+        # (a session whose start failed half-way has only some of these)
+        for s in getattr(self, "listen", {}).values():
             s.close()
-        self.fb.close()
-        self.fbfile.close()
+        for f in (getattr(self, "fb", None), getattr(self, "fbfile", None)):
+            if f:
+                f.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
@@ -255,8 +304,15 @@ def compare(scene, raw, reference, out):
     ref = Image.open(reference / f"{scene}.png").convert("RGB")
     info = json.loads((reference / f"{scene}.json").read_text())
     below = (0, BAND, W, H)
-    diff = ImageChops.difference(ref.crop(below), native.crop(below)).convert("L").point(lambda v: 255 if v else 0)
+    difference = ImageChops.difference(ref.crop(below), native.crop(below))
+    # (as every earlier run measured it, so the figures stay comparable: the difference seen
+    # as one grey, in which one level of blue alone rounds away)
+    diff = difference.convert("L").point(lambda v: 255 if v else 0)
     same = diff.histogram()[0] * 100 / ((H - BAND) * W)
+    # and within NEAR levels on every channel: the largest of the three channels' differences
+    r_, g_, b_ = difference.split()
+    widest = ImageChops.lighter(ImageChops.lighter(r_, g_), b_)
+    near = sum(widest.histogram()[:NEAR + 1]) * 100 / ((H - BAND) * W)
     npx, rpx = native.load(), ref.load()
 
     def rgb(text):
@@ -344,8 +400,10 @@ def compare(scene, raw, reference, out):
     out.mkdir(parents=True, exist_ok=True)
     native.save(out / f"{scene}-native.png")
     pair.save(out / f"{scene}-pair.png")
-    record = dict(equal_pixels_pct=round(same, 2), edges=f"{edges}/{edge_total}", flat_colours=f"{flats}/{flat_total}",
+    record = dict(equal_pixels_pct=round(same, 2), near_pixels_pct=round(near, 2), edges=f"{edges}/{edge_total}", flat_colours=f"{flats}/{flat_total}",
                   placed=f"{placed}/{place_total}", faults=faults)
+    if scene in REFERENCE_DEFECTS:
+        record["reference_defect"] = REFERENCE_DEFECTS[scene]
     if os.environ.get("FACEPLATE_OFFSETS"):
         for kind, size, name, off in offsets:
             print(f"      {kind} {size or ''} “{str(name)[:28]}” left {off[0]:+d} top {off[1]:+d} right {off[2]:+d} bottom {off[3]:+d}")
@@ -358,11 +416,13 @@ def index(results):
     rows = []
     for scene in sorted(results):
         r = results[scene]
-        if not (OUT / f"{scene}-pair.png").exists():
+        if "equal_pixels_pct" not in r or not (OUT / f"{scene}-pair.png").exists():
             continue
+        near = f' ({r["near_pixels_pct"]} % within {NEAR} levels)' if "near_pixels_pct" in r else ""
+        defect = f'<br>The reference picture is wrong: {escape(r["reference_defect"])}' if r.get("reference_defect") else ""
         rows.append(f'<figure><a href="{escape(scene)}-pair.png"><img loading="lazy" src="{escape(scene)}-pair.png" alt="{escape(scene)}: reference, handset, differing pixels"></a>'
-                    f'<figcaption><b>{escape(scene)}</b><br>{r["equal_pixels_pct"]} % equal pixels · edges {r["edges"]} · flat colours {r["flat_colours"]} · placed {r["placed"]}'
-                    f'{"<br>" + str(len(r["faults"])) + " differences listed in measurements.json" if r["faults"] else ""}</figcaption></figure>')
+                    f'<figcaption><b>{escape(scene)}</b><br>{r["equal_pixels_pct"]} % equal pixels{near} · edges {r["edges"]} · flat colours {r["flat_colours"]} · placed {r["placed"]}'
+                    f'{"<br>" + str(len(r["faults"])) + " differences listed in measurements.json" if r["faults"] else ""}{defect}</figcaption></figure>')
     (OUT / "index.html").write_text("""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Faceplate on VioletOS: reference and handset</title>
 <style>body{margin:2rem;background:#e0dfd8;color:#1f1d1c;font:15px/1.4 system-ui,sans-serif}h1{font-weight:400}
@@ -454,29 +514,56 @@ def main():
         return 0
     reference = reference_dir() / "handoff/screens"
     wanted = list(table) if args.all else args.scene
+    unknown = [name for name in wanted if name not in table]
+    if unknown:
+        raise SystemExit(f"no such scene: {', '.join(unknown)} (see --list)")
     results_file = OUT / "measurements.json"
     results = json.loads(results_file.read_text()) if results_file.exists() else {}
+    OUT.mkdir(parents=True, exist_ok=True)
+    skipped, failed = [], []
     for name in wanted:
+        # a picture withdrawn by a later round of the design: nothing to measure against
+        if not (reference / f"{name}.png").exists() or not (reference / f"{name}.json").exists():
+            print(f"{name}: skipped, the reference has no picture of it (withdrawn)")
+            results.pop(name, None)
+            skipped.append(name)
+            continue
         make = table[name]
         session = None
         try:
             session = make(Session)
             session.settle()
-            raw = session.picture()
+            raw = session.steady()
+        except (Exception, SystemExit) as e:
+            # one scene that cannot be drawn does not stop the others
+            print(f"{name}: failed, {type(e).__name__}: {e}")
+            if session:
+                for line in session.log[-4:]:
+                    print("   ", line)
+            results[name] = dict(failed=f"{type(e).__name__}: {e}")
+            failed.append(name)
+            continue
         finally:
             if session:
-                log = session.log[-6:]
                 session.close()
+            for left in list(Session.live):
+                left.close()
         record = compare(name, raw, reference, OUT)
         results[name] = record
-        print(f"{name}: {record['equal_pixels_pct']}% equal · edges {record['edges']} · colours {record['flat_colours']} · placed {record['placed']}")
+        print(f"{name}: {record['equal_pixels_pct']}% equal ({record['near_pixels_pct']}% within {NEAR}) · edges {record['edges']} · colours {record['flat_colours']} · placed {record['placed']}"
+              + (" · REFERENCE DEFECT" if "reference_defect" in record else ""))
         for fault in record["faults"][:args.faults]:
             print("   ", fault)
         if len(record["faults"]) > args.faults:
             print(f"    … {len(record['faults']) - args.faults} more")
-    OUT.mkdir(parents=True, exist_ok=True)
+        # kept after every scene, so a run that is stopped still leaves what it measured
+        results_file.write_text(json.dumps(results, indent=1) + "\n")
     results_file.write_text(json.dumps(results, indent=1) + "\n")
     index(results)
+    if skipped:
+        print(f"skipped {len(skipped)} withdrawn: {', '.join(skipped)}")
+    if failed:
+        print(f"failed {len(failed)}: {', '.join(failed)}")
     return 0
 
 

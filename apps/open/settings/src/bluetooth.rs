@@ -19,7 +19,6 @@
 //! the device is only opened in `App::enter`.
 use std::fs::File;
 use std::io::{Read, Write};
-use std::time::Instant;
 
 use super::faceplate::{self as fpage, Dialog, Lamp, Notice};
 use violet::faceplate::{
@@ -281,7 +280,7 @@ impl App {
             self.notice = Some(Notice::new(self.model.note.clone(), "", self.notice.take()));
         }
         // it comes out of the island and goes back on the glide (round 27)
-        changed |= self.notice.as_mut().is_some_and(|n| n.step(Instant::now()));
+        changed |= self.notice.as_mut().is_some_and(|n| n.step(violet::frame::time()));
         if self.notice.as_ref().is_some_and(Notice::gone) {
             self.notice = None;
             changed = true;

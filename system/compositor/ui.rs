@@ -20,6 +20,7 @@ mod status_band;
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
 pub use status_band::paint_droplet;
+pub use status_band::{band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, LIGHT_INK};
 pub use status_band::{IslandView, ISLE_WORD, PHASE_SPEAKING, PHASE_THINKING};
 pub const BAND_BG: u32 = status_band::colors::CHASSIS;
 pub const HOME_BAND_BG: u32 = BAND_BG;
@@ -48,6 +49,11 @@ pub struct VoiceRender {
     /// Brief tactile tap-confirmation flash (ear 1 = left, 2 = right, env 0..1).
     pub flash_ear: u8,
     pub flash_env: f32,
+}
+
+impl VoiceRender {
+    /// No voice.
+    pub const ZERO: VoiceRender = VoiceRender { out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
 }
 
 /// Which voice ear `x` falls in (1: left/agent, 2: right/mic, 0: center camera gap).
@@ -349,21 +355,56 @@ fn draw_voice_band<B: Hardware>(p: &mut Pen<B>, voice: &VoiceRender, rest_y: u32
     }
 }
 
-/// Drawing clipped to `clip`, straight into scanout.
+/// Drawing clipped to `clip`: straight into scanout, or (`row`) into one screen row being
+/// composed in Display's own memory (server.rs `print_overlays`: the band and the liquid are
+/// laid over the app's pixels there and the row written to scanout once, never read back).
 pub struct Pen<'a, B: Hardware> {
     pub hw: &'a mut B,
     pub clip: Rect,
+    /// The row composed (its screen row, and its W pixels), or None: scanout.
+    pub row: Option<(u32, &'a mut [u32])>,
 }
 
-impl<B: Hardware> Pen<'_, B> {
+impl<'a, B: Hardware> Pen<'a, B> {
+    /// Drawing into scanout.
+    pub fn new(hw: &'a mut B, clip: Rect) -> Self {
+        Pen { hw, clip, row: None }
+    }
+
+    /// Columns x0..x1 of row y as far as the clip lets them be drawn: the first column and
+    /// the pixels (None: none of them).
+    pub fn span(&mut self, y: u32, x0: u32, x1: u32) -> Option<(u32, &mut [u32])> {
+        let c = self.clip;
+        let (a, b) = (x0.max(c.x0), x1.min(c.x1).min(W));
+        if y < c.y0 || y >= c.y1 || a >= b {
+            return None;
+        }
+        match &mut self.row {
+            Some((ry, buf)) => {
+                if y != *ry {
+                    return None;
+                }
+                buf.get_mut(a as usize..b as usize).map(|s| (a, s))
+            }
+            None => self.hw.scanout().get_mut((y * W + a) as usize..(y * W + b) as usize).map(|s| (a, s)),
+        }
+    }
+
+    /// The pixel (x, y), if the clip lets it be drawn.
+    pub fn px(&mut self, x: i32, y: i32) -> Option<&mut u32> {
+        if x < 0 || y < 0 {
+            return None;
+        }
+        self.span(y as u32, x as u32, x as u32 + 1).and_then(|(_, s)| s.first_mut())
+    }
+
     pub fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
         let r = Rect::new(x, y, x.saturating_add(w), y.saturating_add(h)).intersect(&self.clip);
         if r.is_empty() {
             return;
         }
-        let screen = self.hw.scanout();
         for row in r.y0..r.y1 {
-            if let Some(d) = screen.get_mut((row * W + r.x0) as usize..(row * W + r.x1) as usize) {
+            if let Some((_, d)) = self.span(row, r.x0, r.x1) {
                 super::blit::fill(d, color);
             }
         }
@@ -413,13 +454,13 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
     lamps(p, indicators, 290, 362);
 }
 
-/// The band over the app's own pixels: the time, the charge and the lamps, in an ink that
-/// reads on what lies under them, and no ground.
-pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, island: &IslandView, edge: Option<&Edge>) {
+/// The band over the app's own pixels: the time, the charge and the lamps in `ink`, an ink that
+/// reads on what lies under them (`band_ink`), and no ground.
+pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, island: &IslandView, edge: Option<&Edge>, ink: u32) {
     match edge {
         // the agent's strip: its two sides as dots along the edge and the island between them
-        Some(e) => status_band::paint_edge(p, e),
-        None => status_band::paint_over(p, status, indicators, voice),
+        Some(e) => status_band::paint_edge(p, e, ink),
+        None => status_band::paint_over(p, status, indicators, voice, ink),
     }
     status_band::island(p, island);
 }

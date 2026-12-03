@@ -11,6 +11,12 @@
 use super::sys;
 use crate::protocol::*;
 
+/// A report as Display hands it over: x, y, down, and `cancel`: a lift Display owes this process
+/// for a contact it took away under it (the agent's liquid covering its rows: server.rs
+/// `lift_owed`). That is not the finger's release, and nothing is decided by it (device.rs
+/// `touch_lost`): a window held from the bottom edge goes back, never home.
+pub type Report = (i32, i32, bool, bool);
+
 #[derive(Default)]
 pub struct Ring {
     /// Display says Touch's interrupt ring runs (handset).
@@ -31,9 +37,9 @@ impl Ring {
     }
 
     /// The reports Display has for this process (`sample`: and the
-    /// controller's state now), in order: x, y, down.
-    pub fn take(&mut self, sample: bool) -> ([(i32, i32, bool); TOUCH_REPORTS], usize) {
-        let mut out = [(0, 0, false); TOUCH_REPORTS];
+    /// controller's state now), in order: x, y, down, cancel (`Report`).
+    pub fn take(&mut self, sample: bool) -> ([Report; TOUCH_REPORTS], usize) {
+        let mut out = [(0, 0, false, false); TOUCH_REPORTS];
         let r = Message::new(EXECUTE, SCREEN_TOUCH, sample as u32 * TOUCH_SAMPLE).call(sys::SLOT_DISPLAY);
         super::trusted_ui::note_word(r.value);
         self.signalled = false;
@@ -49,7 +55,8 @@ impl Ring {
         let n = (r.arg as usize).min(TOUCH_REPORTS);
         for (k, o) in out.iter_mut().enumerate().take(n) {
             let b = &text[k * 6..k * 6 + 6];
-            *o = (u16::from_le_bytes([b[0], b[1]]) as i32, u16::from_le_bytes([b[2], b[3]]) as i32, b[4] != 0);
+            // (b[5]: 1 on a lift Display owes for a contact it cancelled; 0 from older Displays)
+            *o = (u16::from_le_bytes([b[0], b[1]]) as i32, u16::from_le_bytes([b[2], b[3]]) as i32, b[4] != 0, b[4] == 0 && b[5] != 0);
         }
         if n > 0 {
             self.last_ns = sys::now_ns();

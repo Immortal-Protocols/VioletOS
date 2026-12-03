@@ -166,52 +166,103 @@ impl Pop {
 }
 
 /// How much of a pixel at (x, y) (device px) a rounded rectangle covers, softened over `soft`.
+/// (The square root is taken only in the corners: along the sides and inside, the distance
+/// to the edge is one subtraction; perf-6.)
 fn covers(r: Rect, radius: f32, x: f32, y: f32, soft: f32) -> f32 {
     let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
     let (hw, hh) = (r.width() as f32 / 2.0, r.height() as f32 / 2.0);
     let radius = radius.min(hw).min(hh);
     let (qx, qy) = ((x - cx).abs() - (hw - radius), (y - cy).abs() - (hh - radius));
-    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
+    let outside = if qx > 0.0 && qy > 0.0 { (qx * qx + qy * qy).sqrt() } else { qx.max(qy).max(0.0) + qx.max(qy).min(0.0) } - radius;
     (0.5 - outside / soft).clamp(0.0, 1.0)
+}
+
+/// Where the plate (device px) lands at `scale` round `anchor`: the pixels `scaled` touches.
+pub fn scaled_area(plate: Rect, anchor: (f32, f32), scale: f32) -> Rect {
+    if scale <= 0.0 {
+        return Rect::new(0, 0, 0, 0);
+    }
+    let place = |x: i32, y: i32| (anchor.0 + (x as f32 - anchor.0) * scale, anchor.1 + (y as f32 - anchor.1) * scale);
+    let (x0, y0) = place(plate.x0, plate.y0);
+    let (x1, y1) = place(plate.x1, plate.y1);
+    Rect::new(x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.ceil() as i32)
 }
 
 /// Put what `src` holds inside `plate` (device px, corners of `radius` device px) onto `dst`
 /// at `scale` round `anchor` (device px) and at `alpha`: a menu drawn at rest into `src`,
 /// where its movement has it now. Only the pixels the scaled plate covers are touched.
+/// Bilinear in fixed point (three packed blends a pixel; perf-6: per channel in floats it was
+/// most of a menu frame).
 pub fn scaled(dst: &mut Canvas, src: &Canvas, plate: Rect, radius: f32, anchor: (f32, f32), scale: f32, alpha: f32) {
-    if alpha <= 0.0 || scale <= 0.0 {
+    if alpha <= 0.0 || scale <= 0.0 || plate.is_empty() {
         return;
     }
-    let place = |x: i32, y: i32| (anchor.0 + (x as f32 - anchor.0) * scale, anchor.1 + (y as f32 - anchor.1) * scale);
-    let (x0, y0) = place(plate.x0, plate.y0);
-    let (x1, y1) = place(plate.x1, plate.y1);
-    let area = Rect::new(x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.ceil() as i32).intersect(dst.clip()).intersect(src.bounds());
-    let at = |px: i32, py: i32| src.get(px.clamp(plate.x0, plate.x1 - 1), py.clamp(plate.y0, plate.y1 - 1));
-    let sample = |x: f32, y: f32| {
-        // bilinear, inside the plate
-        let (x, y) = (x - 0.5, y - 0.5);
-        let (fx, fy) = (x.floor(), y.floor());
-        let (tx, ty) = (x - fx, y - fy);
-        let (a, b) = (at(fx as i32, fy as i32), at(fx as i32 + 1, fy as i32));
-        let (c, d) = (at(fx as i32, fy as i32 + 1), at(fx as i32 + 1, fy as i32 + 1));
-        let ch = |v: u32, s: u32| ((v >> s) & 0xff) as f32;
-        let mixed = |s: u32| {
-            let top = ch(a, s) + (ch(b, s) - ch(a, s)) * tx;
-            let low = ch(c, s) + (ch(d, s) - ch(c, s)) * tx;
-            (top + (low - top) * ty).round().clamp(0.0, 255.0) as u32
-        };
-        0xff00_0000 | mixed(16) << 16 | mixed(8) << 8 | mixed(0)
-    };
-    for y in area.y0..area.y1 {
-        for x in area.x0..area.x1 {
-            // the point of the menu at rest that lands on this pixel's middle
-            let (sx, sy) = (anchor.0 + (x as f32 + 0.5 - anchor.0) / scale, anchor.1 + (y as f32 + 0.5 - anchor.1) / scale);
-            let cover = covers(plate, radius, sx, sy, 1.0 / scale);
-            if cover > 0.0 {
-                dst.blend(x, y, sample(sx, sy), cover * alpha);
+    let area = scaled_area(plate, anchor, scale).intersect(dst.clip()).intersect(dst.bounds()).intersect(src.bounds());
+    if area.is_empty() {
+        return;
+    }
+    let mix = violet::canvas::mix_w;
+    let soft = 1.0 / scale;
+    // inside the plate's straight middle band (away from its rounded corners) a pixel is
+    // covered whole as far as half a pixel (of the plate at rest) from its side
+    let (cx, cy) = ((plate.x0 + plate.x1) as f32 / 2.0, (plate.y0 + plate.y1) as f32 / 2.0);
+    let (hw, hh) = (plate.width() as f32 / 2.0, plate.height() as f32 / 2.0);
+    let corner = radius.min(hw).min(hh);
+    let (solid_x0, solid_x1) = (cx - hw + 0.5 * soft, cx + hw - 0.5 * soft);
+    let whole = (alpha * 256.0).round() as u32;
+    let (sw, dw) = (src.w, dst.w);
+    let column = |ix: i32| ix.clamp(plate.x0, plate.x1 - 1) as usize;
+    let inv = 1.0 / scale;
+    let first_x = anchor.0 + (area.x0 as f32 + 0.5 - anchor.0) * inv;
+    // (the left neighbour's column of the first pixel, and the step, in 16.16 fixed point)
+    let (base, step) = (((first_x - 0.5) * 65536.0).floor() as i64, (inv * 65536.0).round() as i64);
+    let (sp, dp): (&[u32], &mut [u32]) = (&src.px, &mut dst.px);
+    let width = area.width() as usize;
+    // every row samples the same columns: their two neighbours and weight, worked out once; a
+    // row is then mixed between its two source rows first (once a column), and across after
+    // (kept from one frame to the next: nothing allocated while the menu scales)
+    thread_local! {
+        static COLUMNS: std::cell::RefCell<(Vec<(u32, u32, u32)>, Vec<u32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    COLUMNS.with_borrow_mut(|(cols, mixed)| {
+        cols.clear();
+        cols.extend((0..width).map(|n| {
+            let fx = base + n as i64 * step;
+            let (ix, tx) = ((fx >> 16) as i32, ((fx >> 8) & 0xff) as u32);
+            (column(ix) as u32, column(ix + 1) as u32, tx)
+        }));
+        let (lo, hi) = (cols.first().map_or(0, |c| c.0) as usize, cols.last().map_or(0, |c| c.1) as usize);
+        mixed.clear();
+        mixed.resize(hi + 1, 0);
+        for y in area.y0..area.y1 {
+            // the row of the menu at rest that lands on this row's middle, and its two neighbours
+            let sy = anchor.1 + (y as f32 + 0.5 - anchor.1) * inv;
+            let fy = sy - 0.5;
+            let iy = fy.floor();
+            let ty = ((fy - iy) * 256.0) as u32;
+            let (r0, r1) = ((iy as i32).clamp(plate.y0, plate.y1 - 1) as usize * sw, (iy as i32 + 1).clamp(plate.y0, plate.y1 - 1) as usize * sw);
+            for c in lo..=hi {
+                mixed[c] = mix(sp[r0 + c], sp[r1 + c], ty);
+            }
+            let middle = (sy - cy).abs() <= hh - corner.max(0.5 * soft);
+            let row = &mut dp[y as usize * dw + area.x0 as usize..y as usize * dw + area.x1 as usize];
+            // the columns whose point of the menu lies in its solid middle (covered whole)
+            let (solid_from, solid_to) = if middle {
+                (((solid_x0 - first_x) / inv).ceil().max(0.0) as usize, (((solid_x1 - first_x) / inv).floor() + 1.0).clamp(0.0, row.len() as f32) as usize)
+            } else {
+                (0, 0)
+            };
+            for (n, (d, &(c0, c1, tx))) in row.iter_mut().zip(cols.iter()).enumerate() {
+                let cover = if n >= solid_from && n < solid_to { 1.0 } else { covers(plate, radius, first_x + n as f32 * inv, sy, soft) };
+                if cover <= 0.0 {
+                    continue;
+                }
+                let colour = mix(mixed[c0 as usize], mixed[c1 as usize], tx);
+                let w = if cover >= 1.0 { whole } else { (cover * alpha * 256.0) as u32 };
+                *d = if w >= 256 { colour | 0xff00_0000 } else { mix(*d, colour, w) };
             }
         }
-    }
+    });
 }
 
 #[cfg(test)]

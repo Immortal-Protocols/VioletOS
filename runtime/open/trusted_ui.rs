@@ -80,6 +80,8 @@ struct State {
     pub(super) drop_top: Option<bool>,
     battery_checked: Option<u64>,
     battery_present: bool,
+    /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
+    battery_percent: u32,
     synced_ns: u64,
     /// The screen is off (power.rs): Display locks.
     asleep: bool,
@@ -109,6 +111,7 @@ fn st() -> &'static mut State {
             drop_top: None,
             battery_checked: None,
             battery_present: false,
+            battery_percent: 0,
             synced_ns: 0,
             asleep: false,
             usb: false,
@@ -235,6 +238,14 @@ fn demo_wave(ms: u64, period: u64) -> f32 {
     let p = (ms % period) as f32 / (period as f32);
     let tri = if p < 0.5 { p * 2.0 } else { (1.0 - p) * 2.0 };
     tri * tri * (3.0 - 2.0 * tri)
+}
+
+/// The band's status word (system/compositor/status_band.rs `paint_over`): bit 31 valid, bits
+/// 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge in percent (the
+/// battery pill prints it: bars.js `.bat`; Display draws it again whenever the word changes).
+fn band_status(minute: u32, wifi: bool, battery: bool, percent: u32) -> u32 {
+    let charge = if battery { percent.min(100) << 18 } else { 0 };
+    (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge
 }
 
 /// Pack `(VOICE_* flags, out_u8, in_u8)` for `SCREEN_SYNC` request `tail[4..7]`.
@@ -409,9 +420,10 @@ impl Runtime {
             let battery = super::request(GET, POWER, 0);
             st().battery_checked = Some(now);
             st().battery_present = battery.op == OK && battery.value <= 100;
+            st().battery_percent = if st().battery_present { battery.value } else { 0 };
         }
         let minute = (super::timesync::wall_ns(now) / 60_000_000_000 % 1440) as u32;
-        let status = (1 << 31) | minute | ((self.wifi.linked() as u32) << 16) | ((st().battery_present as u32) << 17);
+        let status = band_status(minute, self.wifi.linked(), st().battery_present, st().battery_percent);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         if st().drop_top.is_none() {
             st().drop_top = Some(self.setting("fp.agentDrop").is_some_and(|v| v.trim() == "top"));
@@ -598,7 +610,7 @@ impl Runtime {
             "line" => 4,
             _ => 0,
         };
-        let tone = parts.next().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0x00d0_cfcd) & 0x00ff_ffff;
+        let tone = parts.next().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0x0000_0000) & 0x00ff_ffff; // (until the agent has said its page's colour the liquid pours black, never a light grey)
         let thinking = parts.next() == Some("1");
         let edged = parts.next() == Some("edge");
         let speaking = self.ephemeral_settings.get("agent.ui").is_some_and(|u| u.split('|').nth(1) == Some("speaking"));

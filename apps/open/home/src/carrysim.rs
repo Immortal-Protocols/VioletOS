@@ -43,6 +43,8 @@ pub struct Sim {
     pub parts: BTreeMap<&'static str, (u32, Duration)>,
     /// how often edit mode's still picture was drawn anew, Home whole
     pub drawn_anew: u32,
+    /// the exact way Home has scrolled under a carried tile (drawn on a whole device pixel)
+    auto_scroll: Option<f32>,
 }
 
 fn part(parts: &mut BTreeMap<&'static str, (u32, Duration)>, name: &'static str, since: Instant) {
@@ -70,6 +72,7 @@ impl Sim {
         Sim {
             home, s, fonts, cv: Canvas::new(W, H), stage: Default::default(), gliding: None, flat: None, was_flat: None, carry: None,
             settling: Vec::new(), drag: None, tiles, last: now, paced, t0: now, frame_no: 0, events: Vec::new(), event_time: Duration::ZERO, frozen: false, touch_parts: Vec::new(), parts: BTreeMap::new(), drawn_anew: 0,
+            auto_scroll: None,
         }
     }
 
@@ -149,7 +152,7 @@ impl Sim {
         let tile = self.home.hit(&self.s.apps, x, y).filter(|&i| i < self.s.apps.len());
         let t_us = now.duration_since(self.t0).as_micros() as u64 + 1_000_000;
         self.drag = Some(Drag { began: now, grab_offset: None, exchanged: None, tile, start_x: x, start_y: y, start_scroll: self.home.scroll, search_pull: None,
-            search_pull_blocked: true, trail: carry::Trail::new(x, y, t_us), at: (x, y), moved: false });
+            search_pull_blocked: true, stretch: false, trail: carry::Trail::new(x, y, t_us), at: (x, y), moved: false });
     }
 
     /// The finger moves, past the slop (main.rs, TOUCH_MOVE in edit mode).
@@ -234,13 +237,20 @@ impl Sim {
         }
         let mut kind = None;
         let mut shown = tiles;
+        if home.lifted.is_none() || self.drag.is_none() {
+            self.auto_scroll = None;
+        }
         if let (Some(cr), Some(d)) = (self.carry.as_mut().filter(|_| home.lifted.is_some()), self.drag.as_mut()) {
             let depth = if home.over_remove { 0.0 } else { carry::scroll_depth(d.at.1) };
             let by = cr.scroll_by(depth, dt, now);
             if by != 0.0 {
                 let was = home.scroll;
-                home.scroll = (home.scroll + by).clamp(0.0, home.max_scroll());
-                if home.scroll == was {
+                // (as main.rs: the exact way kept, Home drawn on its whole device pixel)
+                let max = home.max_scroll();
+                let exact = (self.auto_scroll.unwrap_or(was) + by).clamp(0.0, max);
+                self.auto_scroll = Some(exact);
+                home.scroll = bento::snap_within(exact, max);
+                if (by < 0.0 && exact <= 0.0) || (by > 0.0 && exact >= max) {
                     cr.stop_scrolling();
                 }
                 let shift = violet::faceplate::px(home.scroll) - violet::faceplate::px(was);

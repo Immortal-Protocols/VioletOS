@@ -135,6 +135,34 @@ impl Scroller {
         self.offset
     }
 
+    /// Where the list is drawn now: `offset` on the nearest whole device pixel. Everything in
+    /// the list then moves by whole device pixels together, frame after frame (a list moved
+    /// by the strip that comes into view, Home's tiles, is the same picture as one drawn
+    /// whole); the physics keeps the exact offset (diag-perf perf-2/perf-3).
+    pub fn shown(&self) -> f32 {
+        (self.offset * super::SCALE).round() / super::SCALE
+    }
+
+    /// Take hold of something another movement was moving, drawn at `offset` now, with a
+    /// finger at `y` (at `t_us`): the list is the finger from here, with no slop and no jump
+    /// (inside the rubber band too: the finger's travel there is read back through it). A
+    /// pull of Home's that was still opening is caught this way as search's own stretch.
+    pub fn grab(&mut self, offset: f32, y: f32, t_us: u64) {
+        self.offset = offset;
+        self.coast_until = None;
+        self.down_y = y;
+        self.down_raw = self.raw(offset);
+        self.raw_now = self.down_raw;
+        self.trail.clear();
+        self.trail.push((t_us, y));
+        self.phase = Phase::Tracking { y, from: self.down_raw };
+    }
+
+    /// The finger leads the list now.
+    pub fn tracking(&self) -> bool {
+        matches!(self.phase, Phase::Tracking { .. })
+    }
+
     /// How far the list has left its start, 0 to 1 over the first 24 (round 23's measure of
     /// the window's soft edge, which round 27 withdrew: nothing is drawn by it).
     pub fn edge(&self) -> f32 {
@@ -442,8 +470,10 @@ fn coast(x0: f32, v: f32, t: f32) -> (f32, f32) {
 }
 
 /// Past an end: how far (outward positive) and how fast (ds/dt), `t` s after it was `s0` with
-/// velocity term `u0`.
-fn bounce(s0: f32, u0: f32, t: f32) -> (f32, f32) {
+/// velocity term `u0` (pt and pt/s). UIKit's own way back, which leaves at full speed and
+/// never swings: shared with what else comes back from a rubber band the way a list does
+/// (Home's pull to search let go past the field).
+pub fn bounce(s0: f32, u0: f32, t: f32) -> (f32, f32) {
     let (k1, k2) = (k1(), k2());
     let (e1, e2) = ((-k1 * t).exp(), (-k2 * t).exp());
     let s = s0 * e1 + u0 * (e1 - e2) / (k2 - k1);
@@ -451,8 +481,14 @@ fn bounce(s0: f32, u0: f32, t: f32) -> (f32, f32) {
     (s, ds)
 }
 
+/// A bounce `s` past its end moving at `speed` (pt, pt/s) has come back: within a quarter of
+/// a point, slower than a throw that has stopped.
+pub fn bounced(s: f32, speed: f32) -> bool {
+    s < SETTLED && speed.abs() < REST
+}
+
 /// When a bounce that is past zero at `t` crossed it (bisection).
-fn crossing(s0: f32, u0: f32, t: f32) -> f32 {
+pub fn crossing(s0: f32, u0: f32, t: f32) -> f32 {
     let (mut lo, mut hi) = (0.0f32, t);
     for _ in 0..30 {
         let mid = (lo + hi) / 2.0;
@@ -700,6 +736,59 @@ mod tests {
         s.moved(260.0, 1_032_000);
         assert_eq!(s.offset(), 0.0);
         assert!((s.past_start() - (60.0 - 10.0 - 30.0)).abs() < 1e-3, "{}", s.past_start());
+    }
+
+    /// Where a list is drawn is its offset on a whole device pixel; the physics keeps the exact
+    /// one (a coast is the same coast).
+    #[test]
+    fn a_list_is_drawn_on_whole_device_pixels() {
+        let t0 = Instant::now();
+        let mut s = Scroller::new(800.0, 5000.0);
+        s.set(1000.0);
+        flick(&mut s, t0, 600.0, -20.0, 10);
+        let mut now = t0 + Duration::from_millis(88);
+        for _ in 0..40 {
+            now += Duration::from_micros(16_667);
+            s.step(now);
+            let px = s.shown() * super::super::SCALE;
+            assert_eq!(px, px.round());
+            assert!((s.shown() - s.offset()).abs() <= 0.25 + 1e-4);
+        }
+    }
+
+    /// Taken hold of where something else was moving it, inside the rubber band too: the list
+    /// is the finger from there, no slop, no jump.
+    #[test]
+    fn a_grab_leads_from_where_it_is_drawn() {
+        let mut s = Scroller::new(260.0, 0.0);
+        for at in [-30.0f32, -4.0, 0.0, 12.0] {
+            s.grab(at, 400.0, 1_000_000);
+            assert!(s.tracking() && s.offset() == at);
+            s.moved(400.0, 1_008_000);
+            assert!((s.offset() - at).abs() < 1e-3, "{at}: {}", s.offset());
+            s.moved(401.0, 1_016_000);
+            assert!((s.offset() - at).abs() < 1.0 && s.offset() < at, "{at}: {}", s.offset());
+            s.up(1_100_000, Instant::now());
+            assert!(s.moving() || s.offset() == 0.0);
+        }
+    }
+
+    /// The bounce shared with Home's pull: let go still it leaves at once, never past its end.
+    #[test]
+    fn the_shared_bounce_leaves_at_once_and_never_swings() {
+        let (s0, frame) = (30.0f32, 1.0 / 60.0);
+        let (s, _) = bounce(s0, 0.0, frame);
+        assert!(1.0 - s / s0 > 0.15, "{}", 1.0 - s / s0);
+        let mut t = 0.0;
+        while t < 2.0 {
+            let (s, ds) = bounce(s0, 0.0, t);
+            assert!(s >= 0.0);
+            if bounced(s, ds) {
+                break;
+            }
+            t += frame;
+        }
+        assert!(t < 0.8, "{t}");
     }
 
     #[test]

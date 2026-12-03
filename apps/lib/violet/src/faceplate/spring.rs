@@ -27,11 +27,12 @@ impl Motion {
         *self = Self::at(value);
     }
 
-    /// Go to a target from where it is, with a velocity in units a second.
+    /// Go to a target from where it is, with a velocity in units a second, from the frame
+    /// being drawn (`frame::time`: it is advanced on the same clock).
     pub fn to(&mut self, target: f32, velocity: f32) {
         self.target = target;
         self.velocity = velocity;
-        self.at = Some(Instant::now());
+        self.at = Some(crate::frame::time());
     }
 
     /// Go to a target, keeping the velocity it has.
@@ -197,10 +198,10 @@ impl Glide {
         self.speed_at(now.saturating_duration_since(t0).as_secs_f32())
     }
 
-    /// Its speed now, units a second.
+    /// Its speed now (at the frame being drawn), units a second.
     pub fn velocity(&self) -> f32 {
         let Some(t0) = self.at else { return 0.0 };
-        let t = Instant::now().saturating_duration_since(t0).as_secs_f32();
+        let t = crate::frame::time().saturating_duration_since(t0).as_secs_f32();
         self.speed_at(t)
     }
 

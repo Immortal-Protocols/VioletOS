@@ -674,7 +674,8 @@ impl Icons {
 
     /// The top of the label "Applications" and of an application's row, as they scroll.
     fn caption_y(&self) -> f32 {
-        window(self.up()).0 - self.scroll.offset()
+        // (at the list's offset on whole device pixels, as it is drawn)
+        window(self.up()).0 - fp::snap(self.scroll.offset())
     }
     fn row_y(&self, i: usize) -> f32 {
         self.caption_y() + parts::caption_style().line + layout::STACK_SM + i as f32 * (ROW + layout::SEAM)
@@ -1163,7 +1164,8 @@ impl Icons {
 
     /// One frame of what moves by itself. True when the screen changed.
     fn advance(&mut self) -> bool {
-        let now = Instant::now();
+        // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
+        let now = violet::frame::time();
         let mut changed = self.moving();
         let on = self.typing.is_some();
         if on != self.kb_on {
@@ -1324,6 +1326,8 @@ impl Icons {
         let side = size::ICON_LG;
         let chevron = W - layout::MARGIN - space::S12 - size::ICON_SM;
         let name_x = lead + space::S40 + space::S12;
+        // the list's words move with it by whole device pixels (diag-look)
+        let shift = cv.shift_by(-fp::px(fp::snap(self.scroll.offset())));
         // the label of the group (`.app-cap`: the list's own), then the applications
         f.label(cv, parts::caption_style(), "Applications", layout::MARGIN + layout::PAD, self.caption_y(), fp::g().ink_2);
         for (i, app) in self.apps.iter().enumerate() {
@@ -1344,6 +1348,7 @@ impl Icons {
             }
             fp::icon(cv, "chevron-right", chevron, y + (ROW - size::ICON_SM) / 2.0, size::ICON_SM, bx.ink_3);
         }
+        cv.set_shift_y(shift);
         cv.set_clip(clip);
         parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
         // at the foot the key that opens an empty board, in the accent

@@ -147,10 +147,18 @@ impl Glass {
             return 0;
         }
         let h = height(scroll);
-        self.shrink(src, w, n);
-        self.blur(w / QUARTER, n.div_ceil(QUARTER));
-        self.saturate();
-        self.compose(src, dst, w, n, h);
+        if plain(&src[..n * w]) {
+            // nothing but one tone under the edge (Home at rest, search, a pull whose field is
+            // below the status bar): the glass of it is that tone, exactly. Blurred, the
+            // integer sums and the saturation moved it a level (e0dfd8 to e0dfd7 on half the
+            // strip, a faint step at its foot), and it cost the whole blur for nothing.
+            dst[..n * w].copy_from_slice(&src[..n * w]);
+        } else {
+            self.shrink(src, w, n);
+            self.blur(w / QUARTER, n.div_ceil(QUARTER));
+            self.saturate();
+            self.compose(src, dst, w, n, h);
+        }
         if let Some(c) = tint {
             let fade = grown(scroll);
             for y in 0..n {
@@ -299,6 +307,20 @@ impl Glass {
             dst[line + qw * QUARTER..line + w].copy_from_slice(&src[line + qw * QUARTER..line + w]);
         }
     }
+}
+
+/// Every pixel of `strip` is the same (an empty strip is).
+pub fn plain(strip: &[u32]) -> bool {
+    let Some(&first) = strip.first() else { return true };
+    // (eight at a time: the strip is 52 thousand pixels at rest, and most strips that are not
+    // plain differ early)
+    let mut chunks = strip.chunks_exact(8);
+    for c in &mut chunks {
+        if c.iter().fold(0, |acc, &p| acc | (p ^ first)) != 0 {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&p| p == first)
 }
 
 /// Between two pixels' colours, `t` of the way (in 256ths): red and blue at once, then green.
@@ -451,6 +473,26 @@ mod tests {
         }
     }
 
+    /// One tone under the edge (Home at rest, search, a pull's field below the bar) is that
+    /// tone exactly, every pixel: blurred it moved a level and showed a faint step at the
+    /// edge's foot (diag-look look-2).
+    #[test]
+    fn a_plain_strip_is_left_exactly_as_it_is() {
+        let w = 720;
+        for (ground, scroll) in [(0xffe0_dfd8u32, 0.0f32), (0xff1f_1d1c, 0.0), (0xffe0_dfd8, 40.0)] {
+            let src = vec![ground; w * rows()];
+            let mut dst = vec![0; w * rows()];
+            let n = Glass::new().draw(&src, &mut dst, w, scroll, None);
+            assert!(dst[..n * w].iter().all(|&p| p == ground), "{ground:08x}");
+        }
+        assert!(plain(&[]) && plain(&[5; 37]) && !plain(&[5, 5, 5, 5, 5, 5, 5, 5, 5, 6]));
+        // frost still lays its tone once Home has scrolled
+        let src = vec![0xffff_ffffu32; w * rows()];
+        let mut dst = vec![0; w * rows()];
+        Glass::new().draw(&src, &mut dst, w, 96.0, Some(0xff00_0000));
+        assert!(grey(dst[0]) < 200);
+    }
+
     #[test]
     fn at_rest_it_is_the_status_bars_height_and_already_blurs() {
         // round 27: never faded; a Home that scrolls by less than 24 is blurred at once
@@ -482,7 +524,9 @@ mod tests {
     fn colour_is_stronger_under_the_bar() {
         let w = 720;
         let n = rows();
-        let src = vec![0xffc0_8080u32; w * n];
+        // (one speck in a corner: a strip of one tone alone is left as it is, round 4)
+        let mut src = vec![0xffc0_8080u32; w * n];
+        src[w * n - 1] = 0xffc0_8081;
         let mut dst = vec![0; w * n];
         Glass::new().draw(&src, &mut dst, w, 96.0, None);
         let p = dst[10 * w + 360];

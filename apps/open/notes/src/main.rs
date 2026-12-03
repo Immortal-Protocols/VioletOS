@@ -111,8 +111,10 @@ const NOTE_MAX: usize = 65536;
 const SEARCH_MAX: usize = 96;
 /// A notice stays this long (`duration: 4000` of os.notify in the reference).
 const NOTICE: Duration = Duration::from_millis(4000);
-/// A bar shows at most this many lines of how its note goes on.
-const MORE_LINES: usize = 2;
+/// A bar shows this many lines of how its note goes on: one, cut with an ellipsis where it
+/// runs out of room (os/apps/notes.js: `<span class="clip">`, white-space nowrap and
+/// text-overflow ellipsis, since Faceplate 0.8), so every bar is the same height.
+const MORE_LINES: usize = 1;
 
 /// How much of the screen the keyboard takes when it is `up` (0 to 1): every layer ends
 /// that far above the bottom.
@@ -590,19 +592,25 @@ impl Notes {
         let clip = cv.clip();
         cv.set_clip(clip.intersect(window));
         let bars = self.bars();
-        let mut y = top - self.scroll;
-        for bar in &bars {
-            let plate = fp::bounds(layout::MARGIN, y, FULL, bar.height);
-            if plate.touches(window) {
-                self.draw_bar(cv, bar, y);
-                self.hits.push((bar.index, plate.intersect(window)));
+        // the list stands at its offset on whole device pixels, its words moved with it
+        // (diag-look: they stepped a logical pixel at a time against their bars)
+        let off = fp::snap(self.scroll);
+        let mut y = top - off;
+        cv.shifted(-fp::px(off), |cv| {
+            for bar in &bars {
+                let plate = fp::bounds(layout::MARGIN, y, FULL, bar.height);
+                if plate.touches(window) {
+                    self.draw_bar(cv, bar, y);
+                    self.hits.push((bar.index, plate.intersect(window)));
+                }
+                y += bar.height + layout::SEAM;
             }
-            y += bar.height + layout::SEAM;
-        }
+        });
         let words = self.search.trim().to_string();
         if self.offer.track((bars.is_empty() && !words.is_empty()).then_some(words.as_str())) {
             // a search that found nothing offers to write it: the bar that hands it to the agent
-            parts::offer(cv, &self.fonts, layout::MARGIN, top - self.scroll, FULL, "Write", &words, self.offer.frame(), false, self.pressed == Some(Press::Offer));
+            let frame = self.offer.frame();
+            cv.shifted(-fp::px(off), |cv| parts::offer(cv, &self.fonts, layout::MARGIN, top - off, FULL, "Write", &words, frame, false, self.pressed == Some(Press::Offer)));
         } else if bars.is_empty() {
             // nothing here: one line, on the ground (round 17)
             let words = "No notes";
@@ -670,14 +678,18 @@ impl Notes {
             f.label(cv, heading, "Write", layout::INSET, top, fp::g().ink_4);
         }
         let mut caret = (layout::INSET, top);
-        for (n, &(from, to)) in self.lines.iter().enumerate() {
-            let line = top + n as f32 * heading.line - self.text_scroll;
-            let shown = &text[from.min(text.len())..to.min(text.len())];
-            if line + heading.line > top && line < foot {
-                f.label(cv, heading, shown, layout::INSET, line, fp::g().ink_1);
+        // the text stands at its offset on whole device pixels, its lines moved with it
+        let off = fp::snap(self.text_scroll);
+        cv.shifted(-fp::px(off), |cv| {
+            for (n, &(from, to)) in self.lines.iter().enumerate() {
+                let line = top + n as f32 * heading.line - off;
+                let shown = &text[from.min(text.len())..to.min(text.len())];
+                if line + heading.line > top && line < foot {
+                    f.label(cv, heading, shown, layout::INSET, line, fp::g().ink_1);
+                }
+                caret = ((layout::INSET + f.width(heading, shown)).min(W - layout::INSET), line);
             }
-            caret = ((layout::INSET + f.width(heading, shown)).min(W - layout::INSET), line);
-        }
+        });
         if typing {
             // no line round the field: the caret alone says where the text goes on
             cv.fill(fp::bounds(caret.0, caret.1, size::STROKE_HAIR, heading.line), fp::g().accent);
@@ -758,6 +770,26 @@ impl Notes {
         // (from a little above, for the caret and the last line's descenders)
         let top = fp::px(was.min(foot) - fp::t().heading.line).max(0);
         Some(violet::Rect::new(0, top, violet::W as i32, violet::H as i32))
+    }
+
+    /// The rows of the offer's film, when it is all that moves on the list (perf-8: the film
+    /// square at the screen's width, 64 rows twelve times a second instead of the whole
+    /// screen). None while anything else moves or is held; empty when it is out of sight.
+    fn film_damage(&self) -> Option<violet::Rect> {
+        let alone = self.page == Page::List
+            && self.offer.playing()
+            && self.pane.is_none()
+            && self.notice.is_none()
+            && self.down.is_none()
+            && self.typing == self.kb_on
+            && !(self.keys.moving() || self.swipe.animating() || self.flow.moving() || self.presses.moving());
+        if !alone {
+            return None;
+        }
+        let (top, foot) = self.frame(self.typing).window;
+        let film = parts::offer_film(layout::MARGIN, top - fp::snap(self.scroll));
+        let rows = |y0: i32, y1: i32| violet::Rect::new(0, y0, violet::W as i32, y1);
+        Some(rows(film.y0, film.y1).intersect(rows(fp::px(top), fp::px(foot))))
     }
 
     fn draw(&mut self, cv: &mut Canvas) {
@@ -873,13 +905,16 @@ impl Notes {
 
     /// Move what is moving. True when the screen needs drawing.
     fn step(&mut self) -> bool {
-        let now = Instant::now();
+        // everything is brought to the instant of the frame to be drawn, on the panel's grid
+        // (diag-perf M1), not to the moment the loop woke
+        let now = violet::frame::time();
         let mut dirty = false;
-        // the bar's film plays while it is shown (an open note shows no list)
+        // the bar's film plays while it is shown (an open note shows no list): a frame when it
+        // steps, 12 a second, not at every frame of the panel (perf-8)
         if self.page != Page::List {
             self.offer.track(None);
         }
-        dirty |= self.offer.playing();
+        dirty |= self.offer.changed();
         if self.swipe.animating() {
             if let Some(i) = self.swipe.advance() {
                 self.swiped = None;
@@ -942,10 +977,10 @@ impl Notes {
         dirty
     }
 
-    /// How long nothing needs doing. None: until something is touched.
+    /// How long nothing needs doing. None: until something is touched. Zero while something
+    /// moves: the loop then draws when the next frame is due (`frame::due`, asked once a frame).
     fn wait(&self) -> Option<Duration> {
         let moving = self.swipe.animating()
-            || self.offer.playing()
             || self.keys.moving()
             || self.flow.moving()
             || self.typing != self.kb_on
@@ -953,12 +988,13 @@ impl Notes {
             || self.notice.as_ref().is_some_and(|n| n.drop.moving())
             || self.presses.moving();
         if moving {
-            return Some(violet::frame::due());
+            return Some(Duration::ZERO);
         }
         let now = Instant::now();
         let notice = self.notice.as_ref().filter(|n| !n.leaving).map(|n| (n.since + NOTICE).saturating_duration_since(now));
         let keys = self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(now));
-        [notice, keys].into_iter().flatten().min()
+        // the offer's film, when it steps
+        [notice, keys, self.offer.next_change()].into_iter().flatten().min()
     }
 
     // ------------------------------------------------------------ keys
@@ -1276,8 +1312,11 @@ fn main() {
     notes.draw(&mut cv);
     screen.show_all(&cv);
     println!("notes: ready");
+    // a frame that is wanted before it is due waits for it: frames are drawn on the panel's
+    // grid, once a frame, however fast the events come (perf-4's pattern)
+    let mut pending: Option<Duration> = None;
     loop {
-        let mut next = match notes.wait() {
+        let mut next = match pending.or_else(|| notes.wait()) {
             Some(timeout) => match input.recv_timeout(timeout) {
                 Ok(e) => Some(e),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -1288,7 +1327,11 @@ fn main() {
                 Err(_) => return,
             },
         };
-        let mut dirty = notes.step();
+        // (a frame for the offer's film alone, with nothing else moving and nothing touched, is
+        // paced at the film's 12 a second: not a movement for the meter)
+        let film_only = notes.offer.changed() && notes.wait() != Some(Duration::ZERO) && next.is_none();
+        let mut dirty = notes.step() || pending.is_some();
+        pending = None;
         // handle everything that queued up, then draw once
         while let Some(e) = next {
             if e.kind == device::LIFECYCLE {
@@ -1320,7 +1363,21 @@ fn main() {
             next = input.try_recv().ok();
         }
         if dirty {
-            match notes.keyboard_damage() {
+            let due = violet::frame::due();
+            if !due.is_zero() {
+                pending = Some(due);
+                continue;
+            }
+            // the offer's film alone: its rows only (out of sight, nothing), at its own 12
+            // frames a second, which is not a movement for the meter
+            let film = notes.film_damage().filter(|_| film_only);
+            if film.is_some_and(|r| !r.is_empty()) {
+                violet::frame::paced();
+            }
+            match film.or_else(|| notes.keyboard_damage()) {
+                Some(r) if r.is_empty() => {
+                    notes.offer.frame();
+                }
                 Some(r) => {
                     let clip = cv.clip();
                     cv.set_clip(r);
@@ -1385,7 +1442,9 @@ mod tests {
         let bars = notes.bars();
         let firsts: Vec<&str> = bars.iter().map(|b| b.first.as_str()).collect();
         assert_eq!(firsts, ["Water", "Radio", "Tape for Sunday"]);
-        assert_eq!(bars[0].more, ["Pump behind the school works again. Bring the blue", "canister."]);
+        // one line of how it goes on, cut where it runs out of room (notes.js `.clip`)
+        assert_eq!(bars[0].more.len(), 1);
+        assert!(bars[0].more[0].starts_with("Pump behind the school works again. Bring the bl") && bars[0].more[0].ends_with('\u{2026}'), "{:?}", bars[0].more);
         assert_eq!(bars[1].more, ["News on 102.4 at seven and at nineteen."]);
         assert_eq!(bars[2].more, ["Side A, Grey room, Line out"]);
         // five hours, two days and six days old, as the reference seeds them
@@ -1402,8 +1461,9 @@ mod tests {
         let notes = fresh("measures");
         let at = frame(0.0, key_height(0.0));
         assert_eq!(at, Frame { search: 98.0, window: (162.0, 703.0), key: (12.0, 707.0, 336.0, 81.0) });
+        // every bar 66, a note that goes on for long one line too (notes.json: 162, 232, 302)
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
-        assert_eq!(heights, [82.0, 66.0, 66.0]);
+        assert_eq!(heights, [66.0, 66.0, 66.0]);
         // the day stands on the baseline of the first line: 8 lower in small type
         let f = &notes.fonts;
         assert_eq!(baseline(f, fp::t().heading) - baseline(f, fp::t().fine), 8.0);
@@ -1558,6 +1618,33 @@ mod tests {
         assert!(rows > 0 && reach <= fp::t().readout_sm.line, "one line only: {reach}");
     }
 
+    /// perf-8: a search that found nothing shows the bar that hands it to the agent; when its
+    /// film steps and nothing else moves, only the film's rows (full width) are drawn again,
+    /// and they make the screen drawn whole; with a finger down, the whole screen.
+    #[test]
+    fn the_offer_s_film_alone_draws_only_its_rows() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("film");
+        notes.search = "zz".into();
+        let mut shown = Canvas::new(violet::W, violet::H);
+        notes.draw(&mut shown);
+        assert!(notes.offer.playing() && !notes.offer.changed());
+        let wait = notes.wait().expect("the film's next step");
+        assert!(wait > Duration::ZERO && wait <= Duration::from_micros(83_600), "{wait:?}");
+        std::thread::sleep(wait);
+        assert!(notes.step(), "the film stepped");
+        let rows = notes.film_damage().expect("the film alone");
+        assert_eq!((rows.x0, rows.x1, rows.height()), (0, violet::W as i32, fp::px(size::ICON_LG)));
+        shown.set_clip(rows);
+        notes.draw(&mut shown);
+        shown.set_clip(shown.bounds());
+        let mut whole = Canvas::new(violet::W, violet::H);
+        notes.draw(&mut whole);
+        assert!(shown.px[..] == whole.px[..], "the rows drawn alone are the screen drawn whole");
+        notes.down = Some(Down { x: 0.0, y: 0.0, scroll: 0.0, moved: false, scrolling: false, edge: false });
+        assert!(notes.film_damage().is_none());
+    }
+
     #[test]
     fn large_type_moves_the_head_and_raises_the_bars() {
         // handoff/screens/look-large-type-notes.json (Round 23): the field 108, the first bar 172
@@ -1566,7 +1653,7 @@ mod tests {
         assert_eq!(frame(0.0, key_height(0.0)).search, 108.0);
         assert_eq!(frame(0.0, key_height(0.0)).window.0, 172.0);
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
-        assert_eq!(heights, [84.0, 68.0, 68.0]);
+        assert_eq!(heights, [68.0, 68.0, 68.0]);
         assert_eq!(baseline(&notes.fonts, fp::t().heading) - baseline(&notes.fonts, fp::t().fine), 10.0);
     }
 

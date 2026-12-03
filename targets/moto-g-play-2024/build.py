@@ -341,6 +341,16 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         fp_objects.append(fp_smc_obj)
     if gpu_firmware is not None:
         defines.append("-DFOGONA_GPU")
+    # The panel's beam (intf_beam.rs): the supervisor maps the DSI timing engine's page
+    # (MDSS INTF_1) read-only into Display and the Open Runtime, which hold presents for
+    # it; image/packages/build.py gives them `fogona_beam` under the same switch, so a
+    # build never reads a page it was not given. VIOLET_FOGONA_BEAM=0 builds without it.
+    if os.environ.get("VIOLET_FOGONA_BEAM") != "0":
+        defines.append("-DFOGONA_BEAM")
+    # Display's scanout mapped cached (Display cleans what it writes: `fogona_cached_scanout`
+    # in image/packages/build.py, the same switch). VIOLET_FOGONA_CACHED_SCANOUT=0: Device memory.
+    if os.environ.get("VIOLET_FOGONA_CACHED_SCANOUT") != "0":
+        defines.append("-DFOGONA_CACHED_SCANOUT")
     if wlan_firmware is not None:
         defines.append("-DFOGONA_WLAN_LOADER")
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))

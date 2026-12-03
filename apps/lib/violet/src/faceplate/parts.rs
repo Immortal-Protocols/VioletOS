@@ -94,7 +94,8 @@ impl Presses {
     pub fn travel(&self, id: u64, held: bool) -> f32 {
         use super::tokens::{press, spring};
         let to = if held { 1.0 } else { 0.0 };
-        let now = std::time::Instant::now();
+        // (the frame being drawn: keys move on the same clock as everything else)
+        let now = crate::frame::time();
         let mut keys = self.keys.borrow_mut();
         let at = match keys.iter_mut().find(|(k, _)| *k == id) {
             Some((_, m)) => {
@@ -124,7 +125,8 @@ impl Presses {
     /// frames.
     pub fn moving(&self) -> bool {
         use super::tokens::spring;
-        let now = std::time::Instant::now();
+        // (the frame being drawn: keys move on the same clock as everything else)
+        let now = crate::frame::time();
         let mut keys = self.keys.borrow_mut();
         for (_, m) in keys.iter_mut() {
             m.advance(now, &spring::PRESS, 0.001);
@@ -139,7 +141,8 @@ impl Presses {
     /// seen again. A screen calls this as it draws with nothing held.)
     pub fn let_go(&self) {
         use super::tokens::spring;
-        let now = std::time::Instant::now();
+        // (the frame being drawn: keys move on the same clock as everything else)
+        let now = crate::frame::time();
         let mut keys = self.keys.borrow_mut();
         for (_, m) in keys.iter_mut() {
             m.advance(now, &spring::PRESS, 0.001);
@@ -908,7 +911,9 @@ pub fn grained() -> bool {
 /// Does the grain move now (live, and motion not reduced): an application that shows an
 /// accent key then draws it again at every step (`grain_wait`, `grain_step`).
 pub fn grain_live() -> bool {
-    look().is("accentKey", "live") && !look().is("reduce", "on")
+    // (no grain is drawn since round 29: a live one would only ask six applications for eight
+    // frames a second in which nothing changes, perf-11)
+    grained() && look().is("accentKey", "live") && !look().is("reduce", "on")
 }
 
 /// The clock of the live grain, in milliseconds since an accent key first asked for it.
@@ -1216,29 +1221,76 @@ pub fn offer_hit(x: f32, y: f32, bar_x: f32, bar_y: f32, w: f32) -> bool {
     x >= bar_x && x < bar_x + w && y >= bar_y && y < bar_y + offer_height()
 }
 
+/// Where the bar's film stands in a bar whose top left is (x, y): the only part of the bar
+/// that moves by itself (device px). An application redraws and shows only this square when
+/// the film steps (perf-8).
+pub fn offer_film(x: f32, y: f32) -> Rect {
+    let (square, gap, side) = (space::S40, space::S12, size::ICON_LG);
+    bounds(x + gap + (square - side) / 2.0, y + (offer_height() - side) / 2.0, side, side)
+}
+
 /// The bar's film: started when the bar appears, and again whenever its words change (the
-/// reference draws the bar anew on every input; fp-dots then starts at frame 0).
+/// reference draws the bar anew on every input; fp-dots then starts at frame 0). It plays at
+/// the film's own 12 frames a second: an application waits for `next_change` and draws again
+/// when `changed`, not at every frame of the panel (perf-8).
 #[derive(Default, Debug)]
-pub struct OfferClock(Option<(std::time::Instant, String)>);
+pub struct OfferClock(Option<(std::time::Instant, String)>, std::cell::Cell<Option<usize>>, std::cell::Cell<Option<usize>>);
 
 impl OfferClock {
     /// `Some(words)` while the bar is shown, `None` when it is not. True while it plays.
     pub fn track(&mut self, words: Option<&str>) -> bool {
         self.0 = match (words, self.0.take()) {
             (Some(w), Some((at, old))) if old == w => Some((at, old)),
-            (Some(w), _) => Some((std::time::Instant::now(), w.to_string())),
-            (None, _) => None,
+            (Some(w), _) => {
+                self.1.set(None);
+                self.2.set(None);
+                Some((std::time::Instant::now(), w.to_string()))
+            }
+            (None, _) => {
+                self.1.set(None);
+                self.2.set(None);
+                None
+            }
         };
         self.0.is_some()
     }
 
+    /// The frame of the film now, for drawing it (it is remembered as the one drawn).
     pub fn frame(&self) -> usize {
+        let frame = self.now();
+        self.1.set(Some(frame));
+        frame
+    }
+
+    fn now(&self) -> usize {
         self.0.as_ref().map_or(0, |(at, _)| offer_frame(offer_held().unwrap_or_else(|| at.elapsed().as_secs_f64() * 1000.0)))
     }
 
-    /// The film is shown and moves (it needs a frame now and then).
+    /// The film is shown and moves (it needs a frame now and then: see `next_change`).
     pub fn playing(&self) -> bool {
         self.0.is_some() && offer_held().is_none()
+    }
+
+    /// The film shows another frame than the one last drawn (`frame`).
+    pub fn changed(&self) -> bool {
+        self.playing() && self.1.get() != Some(self.now())
+    }
+
+    /// How long until the film steps to its next frame, or None when it is not shown or held
+    /// still: an application with nothing else moving waits this long for its next event.
+    /// A frame not drawn yet is asked for at once, once: a bar scrolled out of sight, whose
+    /// frame is never drawn, does not keep its application awake.
+    pub fn next_change(&self) -> Option<std::time::Duration> {
+        let (at, _) = self.0.as_ref().filter(|_| self.playing())?;
+        let (fps, _) = art::small_film("build")?;
+        if self.changed() && self.2.replace(Some(self.now())) != Some(self.now()) {
+            return Some(std::time::Duration::ZERO);
+        }
+        let ms = at.elapsed().as_secs_f64() * 1000.0;
+        let step = 1000.0 / fps;
+        let next = ((ms / step).floor() + 1.0) * step;
+        // (a hair past the step, so the frame it wakes for has changed)
+        Some(std::time::Duration::from_secs_f64((next - ms) / 1000.0 + 0.0002))
     }
 }
 
@@ -1411,6 +1463,41 @@ mod tests {
         c.track(Some("tide"));
         assert!(c.0.as_ref().unwrap().0 > first, "other words: it starts again");
         assert!(!c.track(None) && !c.playing());
+    }
+
+    /// perf-8: the film steps 12 times a second, so an application waits for its next step
+    /// (83.3 ms apart), never for every frame of the panel, and draws again only when it has
+    /// stepped.
+    #[test]
+    fn the_offer_film_asks_for_a_frame_only_when_it_steps() {
+        use std::time::{Duration, Instant};
+        let mut c = OfferClock::default();
+        assert_eq!(c.next_change(), None, "not shown: nothing to wait for");
+        c.track(Some("tides"));
+        assert!(c.changed(), "never drawn: it wants drawing");
+        assert_eq!(c.next_change(), Some(Duration::ZERO));
+        let first = c.frame();
+        assert!(!c.changed(), "drawn: nothing until it steps");
+        let wait = c.next_change().unwrap();
+        assert!(wait > Duration::ZERO && wait <= Duration::from_micros(83_600), "{wait:?}");
+        // at that moment the frame has changed
+        std::thread::sleep(wait);
+        assert!(c.changed());
+        assert_ne!(c.frame(), first);
+        // and the steps after it are a twelfth of a second apart
+        let t0 = Instant::now();
+        let wait = c.next_change().unwrap();
+        assert!(wait >= Duration::from_millis(40) && wait <= Duration::from_micros(83_600), "{wait:?}");
+        assert!(t0.elapsed() < Duration::from_millis(20));
+        // gone: nothing to draw, nothing to wait for
+        c.track(None);
+        assert!(!c.changed() && c.next_change().is_none());
+        // a frame that is never drawn (the bar out of sight) is asked for once, not again and
+        // again: the loop then waits for the step after it
+        c.track(Some("tides"));
+        assert_eq!(c.next_change(), Some(Duration::ZERO));
+        assert!(c.changed());
+        assert!(c.next_change().unwrap() > Duration::from_millis(40));
     }
 
     use super::*;
@@ -1697,21 +1784,17 @@ mod tests {
         wear(settings_from(&[]));
     }
 
+    /// The live grain would step eight times a second; since round 29 no grain is drawn at all
+    /// (`grained` is false), so even with `accentKey: live` it steps nowhere and asks no
+    /// application for frames (perf-11: six applications redrew eight times a second for a
+    /// grain that was not there). Round 4 changed this test: it asked for the old steps.
     #[test]
     fn the_live_grain_steps_eight_times_a_second_unless_motion_is_reduced() {
         let _look = hold_look();
         assert_eq!(GRAIN_PLACES.len() as u64 * GRAIN_STEP_MS, 500);
         wear(settings_from(&[("accentKey", "live")]));
-        assert!(grain_live());
-        let first = grain_step();
-        std::thread::sleep(std::time::Duration::from_millis(GRAIN_STEP_MS + 5));
-        assert_ne!(grain_step(), first);
-        // the wait runs to the next step of the clock, never longer than one step
-        let wait = grain_wait().unwrap();
-        assert!(wait > std::time::Duration::ZERO && wait <= std::time::Duration::from_millis(GRAIN_STEP_MS));
-        let before = grain_step();
-        std::thread::sleep(wait + std::time::Duration::from_millis(3));
-        assert_ne!(grain_step(), before);
+        assert!(!grained());
+        assert!(!grain_live() && grain_wait().is_none() && grain_step() == 0);
         wear(settings_from(&[("accentKey", "live"), ("reduce", "on")]));
         assert!(!grain_live() && grain_step() == 0 && grain_wait().is_none());
         wear(settings_from(&[]));

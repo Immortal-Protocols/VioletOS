@@ -2,7 +2,6 @@
 //! the result allows, the sum above it, and a tight deck of keys: digits grey-white,
 //! functions recessed, operations black, equals the one orange key.
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Instant;
 
 use violet::{
     device,
@@ -45,6 +44,20 @@ fn cell(i: usize) -> (f32, f32, f32, f32) {
         if i == 16 { CELL * 2.0 + GAP } else { CELL },
         CELL,
     )
+}
+
+/// A key of the deck: a module (81) square (calculator.json: 12.75, 368.25, 81 by 81 in
+/// cells of 82.5, `shape="square"`), the zero as wide as its two cells and as high as the
+/// others. Each edge stands on the device pixel the reference's own picture has it on: a key
+/// that begins on half a pixel begins on the even one (12.75 at 26, 97.25 at 194).
+const KEY: f32 = (HANDSET.width - 2.0 * layout::MARGIN - (COLS - 1.0) * layout::SEAM) / COLS;
+
+/// The key `i` itself in its cell: x, y, width, height, centred.
+fn key(i: usize) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = cell(i);
+    let (kx, kw) = if i == 16 { (x, w) } else { (x + (w - KEY) / 2.0, KEY) };
+    let even = |v: f32| (v * fp::SCALE).round_ties_even() / fp::SCALE;
+    (even(kx), even(y + (h - KEY) / 2.0), kw, KEY)
 }
 
 fn cell_rect(i: usize) -> Rect {
@@ -381,8 +394,9 @@ impl Face {
             // travel; it would set the word smaller when keys are compact, so the word is
             // printed here.
             let (x, y, w, h) = cell(i);
+            let (kx, ky, kw, kh) = key(i);
             let pressed = self.held == Some(i);
-            parts::key_moving(canvas, fonts, x, y, w, h, "", None, tone, pressed, self.presses.travel(i as u64, pressed));
+            parts::key_moving(canvas, fonts, kx, ky, kw, kh, "", None, tone, pressed, self.presses.travel(i as u64, pressed));
             let style = fp::t().title;
             fonts.label_mid(canvas, style, word, x, x + w, y + (h - style.line) / 2.0, parts::key_tones(tone, pressed).1);
         }
@@ -444,7 +458,7 @@ fn main() {
         };
         let mut area = nothing;
         if face.scale.moving() {
-            face.scale.advance(Instant::now(), &spring::SNAP, 0.001);
+            face.scale.advance(violet::frame::time(), &spring::SNAP, 0.001);
             area = display_rect();
         }
         // each key on its way down or back is drawn where its spring has it
@@ -632,6 +646,34 @@ mod tests {
         assert_eq!(cell(18).1 + cell(18).3, HANDSET.height - HANDSET.safe_bottom);
     }
 
+    /// The keys are 81 squares centred in the 82.5 cells (calculator.json), on the device pixels
+    /// the reference's picture has them: columns 26-188, 194-356, 364-526, 532-694 and rows
+    /// 736-898, 906-1068, 1074-1236, 1244-1406, 1412-1574; the zero 24-358.
+    #[test]
+    fn a_key_is_a_module_square_centred_in_its_cell() {
+        let _look = dressed(&[]);
+        let device = |i: usize| {
+            let (x, y, w, h) = key(i);
+            fp::bounds(x, y, w, h)
+        };
+        let cols: Vec<(i32, i32)> = (4..8).map(|i| (device(i).x0, device(i).x1)).collect();
+        assert_eq!(cols, [(26, 188), (194, 356), (364, 526), (532, 694)]);
+        let rows: Vec<(i32, i32)> = [1, 5, 9, 13, 17].iter().map(|&i| (device(i).y0, device(i).y1)).collect();
+        assert_eq!(rows, [(736, 898), (906, 1068), (1074, 1236), (1244, 1406), (1412, 1574)]);
+        assert_eq!((device(16).x0, device(16).x1, device(16).y0, device(16).y1), (24, 358, 1412, 1574));
+        // drawn so: the ground shows in the cell's rim, the key inside it
+        let fonts = Typography::load();
+        let mut canvas = Canvas::new(violet::W, violet::H);
+        let all = canvas.bounds();
+        Face::new().draw(&mut canvas, &fonts, all);
+        let chassis = fp::g().chassis | 0xff00_0000;
+        let key = fp::b().key | 0xff00_0000;
+        let mid = (906 + 1068) / 2;
+        assert_eq!((canvas.get(25, mid) | 0xff00_0000, canvas.get(26, mid) | 0xff00_0000), (chassis, key));
+        assert_eq!((canvas.get(193, mid) | 0xff00_0000, canvas.get(194, mid) | 0xff00_0000), (chassis, key));
+        assert_eq!((canvas.get(355, mid) | 0xff00_0000, canvas.get(356, mid) | 0xff00_0000), (key, chassis));
+    }
+
     #[test]
     fn the_figure_is_scaled_to_its_width_about_the_bottom_right_corner_of_its_line() {
         let fonts = Typography::load();
@@ -732,12 +774,12 @@ mod tests {
             canvas.px.to_vec()
         };
         assert!(picture(&[]) == picture(&[("density", "compact")]));
-        // and a key fills its cell: the first one is a module of the tight deck
+        // and a key is a module square in its cell, compact or not
         let _look = dressed(&[("density", "compact")]);
         let mut canvas = Canvas::new(violet::W, violet::H);
         let all = canvas.bounds();
         Face::new().draw(&mut canvas, &fonts, all);
-        let (x, y, w, h) = cell(4);
+        let (x, y, w, h) = key(4);
         let key = fp::b().key | 0xff00_0000;
         for (px, py) in [(x + 1.0, y + h / 2.0), (x + w - 1.0, y + h / 2.0), (x + w / 2.0, y + 1.0), (x + w / 2.0, y + h - 1.0)] {
             assert_eq!(canvas.get(fp::px(px), fp::px(py)) | 0xff00_0000, key);

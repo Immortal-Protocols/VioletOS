@@ -89,6 +89,134 @@ pub trait Hardware {
     fn want_frame_done(&mut self, _on: bool) {}
     /// Set panel backlight brightness (0..=100 percent; 0 turns backlight off).
     fn set_brightness(&mut self, _percent: u8) {}
+    /// The Open Runtime's surface `buf` (720 x 1600, the screen's coordinates) as Display may
+    /// read it, on a board that maps it so (read-only, cached): the band and the liquid are then
+    /// composed over its pixels in Display's own memory and each row written to scanout once,
+    /// never read back (scanout is device memory on the Moto G Play: every read is a bus
+    /// transaction). None: they are painted in scanout over a copy of the rows, as before.
+    fn open_surface(&mut self, _buf: usize) -> Option<&[u32]> {
+        None
+    }
+    /// Write `px` into scanout's row `y` from column `x0` on (one store a pixel, in order: scanout
+    /// may be device memory, where every access must be aligned to its own size).
+    fn put_row(&mut self, y: u32, x0: u32, px: &[u32]) {
+        let at = (y * W + x0) as usize;
+        if let Some(d) = self.scanout().get_mut(at..at + px.len()) {
+            blit::copy(d, px);
+        }
+    }
+}
+
+/// The panel's scan line, as a board reads it (server.rs `Board::scan_line`): the line now and
+/// the lines a frame (blanking included). None: no beam to race (QEMU, or a board whose line
+/// counter is not mapped), and rows are written whenever they are asked for, as before.
+pub type Beam<H> = fn(&mut H) -> Option<(u32, u32)>;
+
+/// Rows ahead of the scan line the display engine has fetched already (runtime/open/scanout.rs
+/// MARGIN), and how far ahead of it, past those, a write that outruns it starts.
+pub const BEAM_MARGIN: u32 = 32;
+const BEAM_LEAD: u32 = 16;
+/// A write never waits longer than this for the beam to leave the rows it was on.
+const BEAM_WAIT_MS: u32 = 2;
+
+/// The line from which rows y0..y1 may be written top down behind the beam (scanout.rs
+/// `leave_line`): it leaves them before the writer, five times its speed, catches it up.
+pub fn leave_line(y0: u32, y1: u32) -> u32 {
+    y1 - (y1 - y0) * 3 / 20
+}
+
+/// Rows y0..y1 may be written top down now with the panel never showing a row of them half
+/// changed: the beam is above them (the writer outruns it) or past their leave line.
+pub fn beam_clear(line: u32, y0: u32, y1: u32) -> bool {
+    y0 >= y1 || line >= leave_line(y0, y1) || line + BEAM_MARGIN < y0
+}
+
+/// Rows y0..y1 written top down from now, the beam on `line` of `lines` a frame (`line_ns` each),
+/// the writer needing a lead of `need` ns on a beam that set out from y0 with it never to be
+/// caught up (`beam_need`): None, they reach the panel whole in one frame if written now; else
+/// how long to wait (ns) for a moment they would. Either the beam reaches y0 next far enough
+/// behind the writer (above them, or gone round past them: what it scans next frame is all new),
+/// or, while it is on them, once it has left their last row. A write no moment could keep ahead
+/// of is let go as soon as the beam is off its rows (it catches the writer up at worst, never a
+/// row the writer is on).
+pub fn beam_fit(line: u32, lines: u32, line_ns: u64, y0: u32, y1: u32, need: u64) -> Option<u64> {
+    if y0 >= y1 {
+        return None;
+    }
+    let lines = lines.max(y1 + BEAM_MARGIN + 1);
+    let line = line % lines;
+    let fits = |d: u32| d as u64 * line_ns >= BEAM_MARGIN as u64 * line_ns + need;
+    let on = line < y1 && line + BEAM_MARGIN >= y0;
+    if !on {
+        // lines until it next reaches y0
+        let d = if line < y0 { y0 - line } else { lines - line + y0 };
+        if fits(d) {
+            return None;
+        }
+    }
+    // the best moment there is: the beam just past their last row
+    if !fits(lines - y1 + y0) {
+        return if on { Some((y1 - line) as u64 * line_ns) } else { None };
+    }
+    Some(if line < y1 { y1 - line } else { lines - line + y1 } as u64 * line_ns)
+}
+
+/// The lead (ns) a top-down writer of rows y0.. needs on a beam that sets out from y0 with it, never
+/// to be caught up: row k (from y0) takes `cost(k)` ns to write, and the beam reaches it k lines in.
+pub fn beam_need(line_ns: u64, mut cost: impl FnMut(u32) -> u64, rows: u32) -> u64 {
+    let (mut t, mut need) = (0u64, 0u64);
+    for k in 0..rows {
+        t += cost(k);
+        need = need.max(t.saturating_sub(k as u64 * line_ns));
+    }
+    need
+}
+
+/// The order to write rows y0..y1 in with the beam at `line` (the rows it has just passed
+/// painted, never the rows it is about to scan): top down at once when it is clear of them;
+/// else first the rows ahead of it from past its margin (outrun: on the screen this frame),
+/// then the rows it has passed (on the screen next frame), and last the rows it was on, once it
+/// has left them. Each run is top down; empty ones are (0, 0).
+pub fn beam_runs(line: Option<u32>, y0: u32, y1: u32) -> [(u32, u32); 3] {
+    match line {
+        Some(l) if !beam_clear(l, y0, y1) => {
+            let ahead = (l + BEAM_MARGIN + BEAM_LEAD).clamp(y0, y1);
+            let passed = l.clamp(y0, y1);
+            [(ahead, y1), (y0, passed), (passed, ahead)]
+        }
+        _ => [(y0, y1), (0, 0), (0, 0)],
+    }
+}
+
+/// Wait (at most BEAM_WAIT_MS) until the beam has left rows y0..y1: past y1, or round to the
+/// top of the next frame above y0.
+pub fn beam_leave<H: Hardware>(hw: &mut H, beam: Beam<H>, y0: u32, y1: u32) {
+    let (t0, per) = (hw.ticks(), hw.ticks_per_ms().max(1));
+    loop {
+        let Some((line, _)) = beam(hw) else { return };
+        if line >= y1 || line + BEAM_MARGIN < y0 || hw.ticks().wrapping_sub(t0) >= BEAM_WAIT_MS * per {
+            return;
+        }
+    }
+}
+
+/// Rows y0..y1 by `write(hw, a, b)` (rows a..b, top down) in the beam's order (`beam_runs`).
+pub fn beam_write<H: Hardware>(hw: &mut H, beam: Beam<H>, y0: u32, y1: u32, mut write: impl FnMut(&mut H, u32, u32)) {
+    let runs = beam_runs(beam(hw).map(|(l, _)| l), y0, y1);
+    for (k, &(a, b)) in runs.iter().enumerate() {
+        if a >= b {
+            continue;
+        }
+        if k == 2 {
+            beam_leave(hw, beam, a, b);
+        }
+        write(hw, a, b);
+    }
+}
+
+/// No beam: the board cannot read one.
+pub fn no_beam<H: Hardware>(_: &mut H) -> Option<(u32, u32)> {
+    None
 }
 
 /// What the Open Runtime may draw into: its back surface, and whether
@@ -137,13 +265,16 @@ pub struct Compositor {
     pub top_wanted: bool,
     /// How far down the band's print reaches over the app (the band, or the agent's edge).
     pub top_rows: u32,
-    /// Rows and columns the system draws over the app (the power key's droplet): the app's
-    /// pixels there are copied by the processor and the droplet drawn over them at once.
+    /// Rows and columns the system draws over the app (the power key's droplet, as it stands
+    /// and as it was last printed): the composition never copies the app's pixels there bare,
+    /// even for an instant (the panel would show the app without the liquid over it: the owner,
+    /// 3 December, "the screen flashes and glitches as if broken"); it leaves them to the
+    /// overlay's print (`overlay_left`), which gives them back with the liquid over them in one
+    /// write.
     pub overlay: Rect,
     pub overlay_wanted: bool,
-    /// The overlay's own print gives its pixels back (the agent's screen as the liquid's
-    /// outline): the composition leaves them to it rather than copying them bare first.
-    pub overlay_own: bool,
+    /// What of the app's frames the composition left to the overlay's print since its last.
+    pub overlay_left: Rect,
 }
 
 impl Compositor {
@@ -162,7 +293,7 @@ impl Compositor {
             top_rows: 0,
             overlay: Rect::new(0, 0, 0, 0),
             overlay_wanted: false,
-            overlay_own: false,
+            overlay_left: Rect::new(0, 0, 0, 0),
         }
     }
 
@@ -264,6 +395,9 @@ impl Compositor {
 
     /// Built-in app `client` (in front: Runtime forwards a present from no
     /// other, runtime/process.rs) changed rows first..end of its surface.
+    // (never inlined: its two rows, 3.8 KB, would be in the frame of whatever took it in, Display's
+    // serve loop, and so under every other path on Display's two pages of stack)
+    #[inline(never)]
     pub fn present_classic(&mut self, hw: &mut impl Hardware, client: u32, first: u32, end: u32) -> Result<Rect, Refusal> {
         // A built-in app repaints itself when it comes to the front, so the
         // rows it did not name stay as they are.
@@ -314,7 +448,12 @@ impl Compositor {
     /// rows come from it when they may). Who is in front is not the client's
     /// to say: `scene.set_front` is called for it when Runtime has put it
     /// there (server.rs).
-    pub fn present_open(&mut self, hw: &mut impl Hardware, client: u32, r: Rect, buf: usize) -> Result<Rect, Refusal> {
+    pub fn present_open<H: Hardware>(&mut self, hw: &mut H, client: u32, r: Rect, buf: usize) -> Result<Rect, Refusal> {
+        self.present_open_with(hw, client, r, buf, no_beam::<H>)
+    }
+
+    /// The same, its rows written in the order of the panel's beam (`beam_write`).
+    pub fn present_open_with<H: Hardware>(&mut self, hw: &mut H, client: u32, r: Rect, buf: usize, beam: Beam<H>) -> Result<Rect, Refusal> {
         if buf > 1 {
             return Err(Refusal::Invalid);
         }
@@ -328,7 +467,7 @@ impl Compositor {
         self.hand_over(hw, buf);
         let shown = self.scene.submit(client, r)?;
         self.sync_layer(hw, client);
-        self.compose_open(hw);
+        self.compose_open_with(hw, beam);
         Ok(shown)
     }
 
@@ -336,7 +475,12 @@ impl Compositor {
     /// (never a system row: each rectangle is cut to the client's region
     /// first). With the layer on, the rows of the surface waiting to go on
     /// it are cleaned to memory instead.
-    pub fn compose_open(&mut self, hw: &mut impl Hardware) {
+    pub fn compose_open<H: Hardware>(&mut self, hw: &mut H) {
+        self.compose_open_with(hw, no_beam::<H>)
+    }
+
+    /// The same, each rectangle's rows written in the order of the panel's beam.
+    pub fn compose_open_with<H: Hardware>(&mut self, hw: &mut H, beam: Beam<H>) {
         let Some(buf) = self.pending.map(|(b, _)| b).or(self.front) else {
             // Nothing handed over yet: scanout keeps what it shows.
             self.scene.damage.clear();
@@ -361,38 +505,31 @@ impl Compositor {
             if r.is_empty() {
                 continue;
             }
-            // the rows the droplet stands on are copied by the processor (never the GPU's copy:
-            // the droplet is drawn over them by the processor right after)
-            let ov = self.overlay;
-            if layer.is_none() && !ov.is_empty() && r.y0 < ov.y1 && ov.y0 < r.y1 {
-                self.overlay_wanted = true;
-                let mid = Rect::new(r.x0, r.y0.max(ov.y0), r.x1, r.y1.min(ov.y1));
-                for part in [Rect::new(r.x0, r.y0, r.x1, mid.y0), Rect::new(r.x0, mid.y1, r.x1, r.y1)] {
-                    if !part.is_empty() {
-                        copy_open(hw, buf, part);
-                    }
-                }
-                if self.overlay_own {
-                    // only beside it: under it the overlay's print gives the pixels back
-                    for side in [Rect::new(mid.x0, mid.y0, mid.x1.min(ov.x0), mid.y1), Rect::new(mid.x0.max(ov.x1), mid.y0, mid.x1, mid.y1)] {
-                        if side.x0 < side.x1 {
-                            copy_rows(hw, buf, side);
-                        }
-                    }
-                } else {
-                    copy_rows(hw, buf, mid);
-                }
-                pixels += r.area();
-                lo = lo.min(r.y0);
-                hi = hi.max(r.y1);
-                continue;
-            }
             if layer.is_some() {
                 hw.clean_open(buf, r);
                 pixels += r.area();
                 continue;
             }
-            copy_open(hw, buf, r);
+            // under the liquid nothing is copied: the overlay's print gives those pixels back
+            // with the liquid over them, in one write, straight after (never the app bare)
+            let mid = r.intersect(&self.overlay);
+            if !mid.is_empty() {
+                self.overlay_wanted = true;
+                self.overlay_left = self.overlay_left.bound(&mid);
+                let parts = [
+                    Rect::new(r.x0, r.y0, r.x1, mid.y0),
+                    Rect::new(r.x0, mid.y1, r.x1, r.y1),
+                    Rect::new(r.x0, mid.y0, mid.x0, mid.y1),
+                    Rect::new(mid.x1, mid.y0, r.x1, mid.y1),
+                ];
+                for part in parts {
+                    if !part.is_empty() {
+                        copy_beamed(hw, beam, buf, part);
+                    }
+                }
+            } else {
+                copy_beamed(hw, beam, buf, r);
+            }
             pixels += r.area();
             lo = lo.min(r.y0);
             hi = hi.max(r.y1);
@@ -422,6 +559,17 @@ impl Compositor {
     /// There is a surface of the app's to give rows back from.
     pub fn has_surface(&self) -> bool {
         self.pending.is_some() || self.front.is_some()
+    }
+
+    /// The surface the app's latest frame is in (what is given back from).
+    pub fn shown_buf(&self) -> Option<usize> {
+        self.pending.map(|(b, _)| b).or(self.front)
+    }
+
+    /// A print of the system's own that wrote `pixels` of rows y0..y1 from counter reading t0,
+    /// its rows cleaned as it went: recorded against the frame budget (and the viewer told).
+    pub fn noted(&mut self, hw: &mut impl Hardware, t0: u32, pixels: u64, y0: u32, y1: u32) {
+        self.record(hw, t0, pixels, y0, y1, false);
     }
 
     /// The app's own pixels in `r` again, by the processor (the droplet is drawn over them).
@@ -497,6 +645,11 @@ impl Compositor {
             }
         }
     }
+}
+
+/// Rectangle `r` of the Open Runtime's surface `buf` into scanout, its rows in the beam's order.
+fn copy_beamed<H: Hardware>(hw: &mut H, beam: Beam<H>, buf: usize, r: Rect) {
+    beam_write(hw, beam, r.y0, r.y1, |hw, a, b| copy_open(hw, buf, Rect::new(r.x0, a, r.x1, b)));
 }
 
 /// Rectangle `r` of the Open Runtime's surface `buf` into scanout and to

@@ -436,7 +436,8 @@ impl Arcade {
 
     /// One frame of what moves by itself. True when the screen changed.
     fn advance(&mut self, drawn: &[usize]) -> bool {
-        let now = Instant::now();
+        // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
+        let now = violet::frame::time();
         let mut changed = self.editing;
         if self.presses.moving() {
             // the key at the foot on its way down or back (in edit mode the still screen it
@@ -483,7 +484,10 @@ impl Arcade {
         let (a, b) = window();
         let clip = cv.clip();
         let visible = clip.intersect(fp::bounds(0.0, a, parts::W, b - a));
-        let at = self.scroll.offset();
+        // the tiles at the list's offset on whole device pixels, their words moved with them
+        // (diag-look: they stepped a logical pixel at a time against their tiles)
+        let at = fp::snap(self.scroll.offset());
+        let shift = cv.shift_by(-fp::px(at));
         let ground = &look().ground;
         for (i, game) in self.games.iter().enumerate() {
             let (x, y, w, h) = tile_frame(i, at);
@@ -526,6 +530,7 @@ impl Arcade {
                 fp::icon(cv, if on { "check" } else { "plus" }, kx + (kw - size::ICON_SM) / 2.0, ky + (kh - size::ICON_SM) / 2.0, size::ICON_SM, ink);
             }
         }
+        cv.set_shift_y(shift);
         cv.set_clip(clip);
         // the window is cut by its round corners and nothing else (round 27: no blurred edge)
         parts::round_window(cv, layout::MARGIN, a, FULL, b - a);
@@ -581,14 +586,15 @@ impl Arcade {
             }
             let (a, b) = window();
             let area = fp::bounds(0.0, a, parts::W, b - a).intersect(cv.bounds());
-            let at = self.scroll.offset();
+            let at = fp::snap(self.scroll.offset());
             let rects: Vec<Rect> = (0..self.games.len())
                 .map(|i| {
                     let (x, y, w, h) = tile_frame(i, at);
                     fp::bounds(x, y, w, h)
                 })
                 .collect();
-            let t_ms = self.edit_began.elapsed().as_secs_f64() * 1000.0;
+            // (the tremble at the frame's own instant, on the panel's grid: diag-perf M1)
+            let t_ms = violet::frame::time().saturating_duration_since(self.edit_began).as_secs_f64() * 1000.0;
             tremble::compose_with(cv, &flat, &rects, area, look().ground.chassis, |i| turn(i, t_ms));
             self.flat = Some(flat);
             // (the window's corners stay round over the turning tiles)

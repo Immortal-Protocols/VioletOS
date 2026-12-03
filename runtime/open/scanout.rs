@@ -19,6 +19,19 @@
 //! In QEMU there is no beam: presents never wait and VSync is a 60 Hz clock
 //! (Display tells the Mac viewer which rows changed).
 //!
+//! The Moto G Play 2024 (`fogona_beam`): the DSI timing engine's line
+//! counter (targets/moto-g-play-2024/intf_beam.rs, MDSS INTF_1 mapped
+//! read-only at 0x09804000). Its frame is 1600 rows and then a long blanking
+//! (about 2900 lines a frame at 60 Hz): a present whose rows contain the beam
+//! waits, as on the Pure, by the same rule with the margins of that engine
+//! (intf_beam.rs `clear`). The counter is believed only after it checked out
+//! (a burst at the first read, three later reads); until then, or if it is
+//! refused, presents never wait and VSync is the 60 Hz clock, as before. One
+//! log line says which ("scanout: beam ..."). There Display copies the rows
+//! with the GPU, so the surface's rows not yet in memory are cleaned here,
+//! before the beam is read (`clear_of`), and Display is told it need not
+//! (only when every row of the surface is in memory: `UNCLEAN`).
+//!
 //! There are two surfaces (flip.rs): each frame is drawn into the back one
 //! (`target`) and handed over whole (`show`). When Display shows the front
 //! surface as the handset's hardware layer, the panel reads the surface
@@ -29,9 +42,31 @@ use super::flip::{Area, Flip};
 use super::sys;
 use crate::protocol::*;
 
+/// The Moto G Play 2024's beam (the timing engine's line counter).
+#[cfg(fogona_beam)]
+#[path = "../../targets/moto-g-play-2024/intf_beam.rs"]
+mod intf;
+
+/// Which rows of the two surfaces may not be in memory yet (Display's GPU
+/// copy reads memory).
+#[cfg(fogona_beam)]
+#[path = "../../targets/moto-g-play-2024/surface_clean.rs"]
+mod surface_clean;
+
+/// Where the supervisor maps INTF_1's page, read-only (fogona_supervisor.h).
+#[cfg(fogona_beam)]
+const INTF: usize = 0x0980_4000 + intf::INTF_IN_PAGE;
+
+#[cfg(fogona_beam)]
+fn intf_reg(off: usize) -> u32 {
+    unsafe { ((INTF + off) as *const u32).read_volatile() }
+}
+
 /// Rows ahead of the scan line the display engine has already fetched.
+#[cfg(not(fogona_beam))]
 const MARGIN: u32 = 32;
 /// A scan line that has not moved for this long means the panel is off.
+#[cfg(not(fogona_beam))]
 const STALLED_NS: u64 = 5_000_000;
 /// A present never waits longer than this, whatever the beam says.
 pub const MAX_WAIT_NS: u64 = 40_000_000;
@@ -47,6 +82,20 @@ pub struct Beam {
     pub frame_ns: u64,
     /// Measured frame period.
     pub period_ns: u64,
+    /// Fogona: the counter (believed or not yet), the frame's lines and a
+    /// line's length once believed, and whether the clock counted the last
+    /// frames (the beam's next frame then takes over from it).
+    #[cfg(fogona_beam)]
+    scan: intf::Scanner,
+    #[cfg(fogona_beam)]
+    vtotal: u32,
+    #[cfg(fogona_beam)]
+    line_ps: u64,
+    /// Fogona: lines before row 0 the engine starts fetching a frame.
+    #[cfg(fogona_beam)]
+    lead: u32,
+    #[cfg(fogona_beam)]
+    clocked: bool,
 }
 
 impl Beam {
@@ -72,7 +121,63 @@ impl Beam {
         }
         (now - self.moved_ns < STALLED_NS).then_some(line)
     }
-    #[cfg(not(moto_board))]
+    /// Fogona: the line since row 0 began (rows 0..1600, then the blanking
+    /// up to `vtotal`), once the counter is believed and moving; otherwise
+    /// None and the frames counted from the clock, as in QEMU.
+    #[cfg(all(fogona_beam, not(moto_board)))]
+    fn read(&mut self, now: u64) -> Option<u32> {
+        let (pos, event) = self.scan.step(&mut intf_reg, &mut sys::now_ns);
+        match event {
+            intf::Event::Nothing => {}
+            intf::Event::On { t, line_ps, c } => {
+                let period = t.period_ns(line_ps);
+                crate::log!(
+                    "scanout: beam on: INTF_1 line counter at 0x5e6b800, {} lines a frame (row 0 on line {}, {} clocks a line), {}.{:03} ms a frame ({}.{:02} Hz), line {}.{:03} us, count_en {:#x}, fetch {} (start {:#x}: from {} lines before row 0), burst {} lines in {} reads, {} wraps, frame counter {}; presents now wait for the beam",
+                    t.vtotal, t.vstart, t.htotal, period / 1_000_000, period / 1000 % 1000,
+                    100_000_000_000u64 / period.max(1) / 100, 100_000_000_000u64 / period.max(1) % 100,
+                    line_ps / 1_000_000, line_ps / 1000 % 1000, self.scan.regs.count_en, t.fetch as u8,
+                    self.scan.regs.fetch_start, t.lead,
+                    c.lines, c.samples, c.wraps, match (t.frames, c.wraps, c.frames) {
+                        (false, ..) => "off",
+                        (_, 0, _) => "not seen to wrap",
+                        (_, _, true) => "counts",
+                        _ => "still",
+                    },
+                );
+            }
+            intf::Event::Off(why) => {
+                let g = self.scan.regs;
+                crate::log!(
+                    "scanout: beam refused: {:?}; INTF_1 en {:#x} config {:#x} hsync {:#x} vperiod {:#x} vpulse {:#x} vstart {:#x} vend {:#x} skew {:#x} count_en {:#x} frame {} line {} fetch_start {:#x}; presents keep the 60 Hz clock and never wait",
+                    why, g.en, g.config, g.hsync, g.vperiod, g.vpulse, g.vstart, g.vend, g.skew, g.count_en, g.frame, g.line, g.fetch_start,
+                );
+            }
+        }
+        match pos {
+            Some(p) => {
+                let fresh = core::mem::replace(&mut self.clocked, false);
+                self.period_ns = p.period_ns();
+                self.vtotal = p.vtotal;
+                self.line_ps = p.line_ps;
+                self.lead = p.lead;
+                intf::frame_step(&mut self.frame, &mut self.frame_ns, &p, fresh);
+                self.line = p.line;
+                self.moved_ns = p.at;
+                Some(p.line)
+            }
+            None => {
+                // Not believed (yet), or stopped: the clock keeps VSync going,
+                // at the measured period once there is one.
+                self.clocked = true;
+                if !self.scan.on() || self.period_ns == 0 {
+                    self.period_ns = QEMU_PERIOD_NS;
+                }
+                intf::clock_step(&mut self.frame, &mut self.frame_ns, self.period_ns, now);
+                None
+            }
+        }
+    }
+    #[cfg(not(any(moto_board, fogona_beam)))]
     fn read(&mut self, now: u64) -> Option<u32> {
         let frame = now / QEMU_PERIOD_NS;
         if frame != self.frame {
@@ -94,15 +199,31 @@ impl Beam {
     /// copy, top down, stays ahead of it), or near enough their end that it
     /// leaves them before the copy, at about five times its speed, reaches
     /// the rows it has left. Call it just before `show`, with nothing slow
-    /// in between (the copy to the surface comes first).
+    /// in between (the copy to the surface comes first). Fogona: the frame's
+    /// rows go to memory first (`clean_back`), so Display's copy starts at
+    /// once after the check.
     pub fn clear_of(&mut self, y0: u32, y1: u32) -> bool {
+        #[cfg(fogona_beam)]
+        if self.scan.on() {
+            clean_back();
+        }
         match self.read(sys::now_ns()) {
-            Some(line) => line >= Self::leave_line(y0, y1) || line + MARGIN < y0,
+            Some(line) => self.clear(line, y0, y1),
             None => true,
         }
     }
 
+    #[cfg(not(fogona_beam))]
+    fn clear(&self, line: u32, y0: u32, y1: u32) -> bool {
+        line >= Self::leave_line(y0, y1) || line + MARGIN < y0
+    }
+    #[cfg(fogona_beam)]
+    fn clear(&self, line: u32, y0: u32, y1: u32) -> bool {
+        intf::clear(line, self.vtotal, self.lead, y0, y1)
+    }
+
     /// The line from which a copy of y0..y1 may start behind the beam.
+    #[cfg(not(fogona_beam))]
     fn leave_line(y0: u32, y1: u32) -> u32 {
         y1 - (y1 - y0) * 3 / 20
     }
@@ -111,13 +232,20 @@ impl Beam {
     /// the beam needs to reach their leave line.
     pub fn wait_ns(&mut self, y0: u32, y1: u32) -> u64 {
         let Some(line) = self.read(sys::now_ns()) else { return 0 };
-        let leave = Self::leave_line(y0, y1);
-        if line >= leave || line + MARGIN < y0 {
-            return 0;
+        #[cfg(fogona_beam)]
+        {
+            u64::from(intf::wait_lines(line, self.vtotal, self.lead, y0, y1)) * self.line_ps / 1000
         }
-        // About 1640 lines a frame, counting the blanking.
-        let per_line = if self.period_ns == 0 { 10_200 } else { self.period_ns / 1640 };
-        u64::from(leave - line) * per_line
+        #[cfg(not(fogona_beam))]
+        {
+            let leave = Self::leave_line(y0, y1);
+            if line >= leave || line + MARGIN < y0 {
+                return 0;
+            }
+            // About 1640 lines a frame, counting the blanking.
+            let per_line = if self.period_ns == 0 { 10_200 } else { self.period_ns / 1640 };
+            u64::from(leave - line) * per_line
+        }
     }
 
     pub fn period_us(&self) -> u32 {
@@ -133,6 +261,35 @@ static mut DRAWN: bool = false;
 /// Whether each compositor surface was last written by GPU DMA (`target_gpu`)
 /// rather than the CPU (`target`), so CPU<->GPU transitions clean/invalidate once.
 static mut GPU_OWNED: [bool; 2] = [false, false];
+
+/// Rows y0..y1 of surface `buf` cleaned to memory (whole rows), and with
+/// `invalidate` out of every cache too (Display's included: by address, the
+/// clean reaches every core).
+#[cfg(target_arch = "aarch64")]
+fn maintain_rows(buf: usize, y0: u32, y1: u32, invalidate: bool) {
+    let base = surface(buf & 1);
+    let (mut a, end) = (base + y0.min(LINES) as usize * 720 * 4, base + y1.min(LINES) as usize * 720 * 4);
+    unsafe {
+        let ctr: u64;
+        core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
+        let line = 4usize << ((ctr >> 16) & 0xf);
+        a &= !(line - 1);
+        if invalidate {
+            while a < end {
+                core::arch::asm!("dc civac, {0}", in(reg) a);
+                a += line;
+            }
+        } else {
+            while a < end {
+                core::arch::asm!("dc cvac, {0}", in(reg) a);
+                a += line;
+            }
+        }
+        core::arch::asm!("dsb sy");
+    }
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn maintain_rows(_buf: usize, _y0: u32, _y1: u32, _invalidate: bool) {}
 
 #[cfg(target_arch = "aarch64")]
 fn clean_invalidate_surface(buf: usize) {
@@ -152,6 +309,52 @@ fn clean_invalidate_surface(buf: usize) {
 }
 #[cfg(not(target_arch = "aarch64"))]
 fn clean_invalidate_surface(_buf: usize) {}
+
+/// Fogona: the rows of each surface the processor wrote that may not be in
+/// memory yet (surface_clean.rs). Only when none are may SCREEN_SHOW tell
+/// Display the surface is in memory (data[1], `show_with_flags`): Display
+/// keeps that word and copies any of the surface's rows by the GPU on it.
+#[cfg(fogona_beam)]
+static mut UNCLEAN: surface_clean::Unclean = surface_clean::Unclean::new(LINES);
+
+#[cfg(fogona_beam)]
+fn unclean() -> &'static mut surface_clean::Unclean {
+    unsafe { &mut *core::ptr::addr_of_mut!(UNCLEAN) }
+}
+
+/// Rows y0..y1 of surface `buf` were written by the processor.
+fn dirtied(buf: usize, y0: u32, y1: u32) {
+    #[cfg(fogona_beam)]
+    unclean().dirtied(buf, y0, y1.min(LINES));
+    let _ = (buf, y0, y1);
+}
+
+/// Every row of surface `buf` is in memory (cleaned whole, or written only
+/// by the GPU since).
+fn all_clean(buf: usize) {
+    #[cfg(fogona_beam)]
+    unclean().all_clean(buf);
+    let _ = buf;
+}
+
+/// Fogona: before a frame Display will copy with the GPU, the surface's rows
+/// not yet in memory (this frame's, and any an earlier frame left), cleaned
+/// to memory. Done before the beam is read, so Display's copy (told the
+/// surface is in memory, `show_with_flags`) starts right after the check
+/// instead of after a clean of up to 4.6 MB; at most once a frame (a check
+/// again finds nothing left). A frame Display copies by the processor is
+/// left to it: its rows stay counted (and Display is not told).
+#[cfg(fogona_beam)]
+fn clean_back() {
+    let f = flip();
+    let w = f.written();
+    if w.is_empty() || !surface_clean::gpu_sized(w.x0, w.y0, w.x1, w.y1.min(LINES), 720) {
+        return;
+    }
+    if let Some((y0, y1)) = unclean().take(f.back) {
+        maintain_rows(f.back, y0, y1, false);
+    }
+}
 /// The back surface was not ready since then (ns): a frame waits no longer
 /// than FLIP_WAIT_NS for it.
 static mut WAITING_SINCE: u64 = 0;
@@ -212,11 +415,13 @@ pub fn target(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<usize> {
             let at = (y as usize * 720 + a.x0 as usize) * 4;
             sys::copy_words((surface(to) + at) as *mut u8, (surface(from) + at) as *const u8, n);
         }
+        dirtied(to, a.y0, a.y1);
     })?;
     let owned = unsafe { &mut *core::ptr::addr_of_mut!(GPU_OWNED) };
     if owned[idx & 1] {
         clean_invalidate_surface(idx);
         owned[idx & 1] = false;
+        all_clean(idx);
     }
     Some(surface(idx))
 }
@@ -240,24 +445,44 @@ pub fn target_gpu(y0: u32, y1: u32) -> Option<usize> {
         f.force();
     }
     unsafe { *core::ptr::addr_of_mut!(WAITING_SINCE) = 0 };
+    let mut carried = Area::EMPTY;
     let idx = f.begin(Area::new(0, y0, 720, y1), |from, to, a| {
         let n = (a.x1 - a.x0) as usize * 4;
         for y in a.y0..a.y1 {
             let at = (y as usize * 720 + a.x0 as usize) * 4;
             sys::copy_words((surface(to) + at) as *mut u8, (surface(from) + at) as *const u8, n);
         }
+        carried = carried.union(a);
     })?;
     let owned = unsafe { &mut *core::ptr::addr_of_mut!(GPU_OWNED) };
     if !owned[idx & 1] {
         clean_invalidate_surface(idx);
         owned[idx & 1] = true;
+        all_clean(idx);
+    } else if cfg!(fogona_board) {
+        // The GPU's already. The rows carried over by the processor go to
+        // memory (Display, told the frame is in DRAM, has the GPU copy them
+        // without a clean); and Display read the rows the GPU is about to
+        // write two frames ago (the band's, a copy by the processor): its
+        // cache must not keep them, or it reads them back stale
+        // (services/display/process.rs `open_surface`).
+        if !carried.is_empty() {
+            maintain_rows(idx, carried.y0, carried.y1, false);
+        }
+        maintain_rows(idx, y0, y1, true);
+        all_clean(idx);
     }
     Some(idx)
 }
 
-/// x0..x1 of rows y0..y1 of the back surface were written (after `target`).
+/// x0..x1 of rows y0..y1 of the back surface were written (after `target`;
+/// or by the GPU, after `target_gpu`: those rows are in memory).
 pub fn wrote(x0: u32, y0: u32, x1: u32, y1: u32) {
-    flip().wrote(Area::new(x0, y0, x1, y1.min(LINES)));
+    let f = flip();
+    if !unsafe { (*core::ptr::addr_of!(GPU_OWNED))[f.back & 1] } {
+        dirtied(f.back, y0, y1);
+    }
+    f.wrote(Area::new(x0, y0, x1, y1.min(LINES)));
 }
 
 /// What the frame being drawn has written so far: x0, y0, x1, y1 (None: nothing).
@@ -311,6 +536,10 @@ pub fn show_gpu() -> Option<u32> {
 
 fn show_with_flags(gpu_dma: bool) -> Option<u32> {
     let (buf, a) = flip().commit()?;
+    // Fogona: a surface whose every row is in memory (`clean_back`) needs no
+    // clean in Display either (the same word: its rows are in DRAM).
+    #[cfg(fogona_beam)]
+    let gpu_dma = gpu_dma || unclean().is_clean(buf);
     let mut m = Message::new(EXECUTE, SCREEN_SHOW, a.x0 | a.y0 << 16);
     m.arg = a.x1 | a.y1 << 16;
     m.data[0] = buf as u8;

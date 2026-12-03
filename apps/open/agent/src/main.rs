@@ -213,6 +213,73 @@ struct Agent {
     since: Instant,
 }
 
+/// An agent for the host tests: unpaired, in front, the relay not reached, no link and no
+/// microphone (nothing is started; what it would send goes nowhere).
+#[cfg(test)]
+pub(crate) fn test_agent() -> Agent {
+    let (tx, _) = mpsc::channel();
+    let (speech, _) = mpsc::channel();
+    let seed = [7; 32];
+    Agent {
+        composer: faceplate::Composer::new(),
+        emulator: false,
+        local_pending: false,
+        shield_requested: false,
+        shield_polled: None,
+        shield_on: false,
+        shield_checked: None,
+        me: Identity::from_seed(seed),
+        saved: Saved { seed, peer: None, peer_name: String::new(), name: "Violet".into(), relay: None },
+        relay: RELAY.into(),
+        relay_set: false,
+        using: RELAY.into(),
+        invitation: None,
+        scanning: None,
+        preview: None,
+        camera_failed: false,
+        notice: None,
+        direct: None,
+        direct_gen: 0,
+        direct_key: [0; 32],
+        direct_up: None,
+        direct_next: None,
+        direct_fails: 0,
+        stun: Vec::new(),
+        generation: 0,
+        link: None,
+        room: [0; 16],
+        secret: Some([3; 32]),
+        offer: None,
+        session: None,
+        relay_up: false,
+        status: String::new(),
+        activity: Activity::Listening,
+        level: 0.0,
+        out_level: 0.0,
+        lines: Vec::new(),
+        partial: None,
+        install: None,
+        python_requested: None,
+        locomo: locomo::Locomo::default(),
+        built: None,
+        listening: Arc::new(AtomicBool::new(false)),
+        muted: true,
+        home_session: false,
+        pending_mic_wake: false,
+        focused: true,
+        speech,
+        speaking: false,
+        tx,
+        shots: Default::default(),
+        dirty: true,
+        mic_bytes: 0,
+        gate: voice::Gate::default(),
+        offered: Instant::now(),
+        silence: 0,
+        since: Instant::now(),
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -1337,6 +1404,8 @@ fn main() {
                 }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                     touch_start=None;
+                    // a finger on it when it went: no key left down, nothing left held
+                    a.let_go();
                     a.cancel_dictation();
                     a.focused = false;
                     a.update_mic();
@@ -1547,7 +1616,7 @@ fn main() {
             let ui_pub = format!("{}|{}|{}", if a.paired() { 1 } else { 0 }, phase, lvl);
             // the island in the band (round 22): its version, its tone and whether the agent
             // thinks; Display draws it from these (runtime/open/trusted_ui.rs `island_word`)
-            let isle = island_word(a.activity == Activity::Thinking);
+            let isle = island_word(a.activity == Activity::Thinking, a.paired());
             if isle != last_isle {
                 last_isle = isle.clone();
                 let _ = violet::sys(&format!("set agent.isle {isle}"));
@@ -1611,9 +1680,14 @@ fn main() {
         // and while something opens or closes (round 27: the glide). Whatever moves is drawn on
         // every frame of the panel (display-agent-6: it was drawn at 16 to 30 a second, and the
         // keyboard, the menus and the scroll under the finger stepped)
+        // (round 4: the pairing screen drew itself whole 30 times a second for its small ring
+        // while the relay was being reached, "agent: movement 537 frames in 16289 ms, gap avg
+        // 30.4"; now only the parts that move are drawn and presented, the rest once: there,
+        // and for the ring where the answer will stand while the agent thinks)
         let opening = a.composer.moving() || a.notice.as_ref().is_some_and(|n| n.moving());
-        let moving = a.focused && (opening || if a.paired() { a.composer.lively() } else { faceplate::pairing_lively(&a) });
-        if moving {
+        let motion = faceplate::motion(&a);
+        let moving = a.focused && (opening || motion != faceplate::Motion::Still);
+        if a.focused && (opening || motion == faceplate::Motion::Whole) {
             a.dirty = true;
         }
         // the live grain of the orange key steps on eight times a second
@@ -1627,19 +1701,63 @@ fn main() {
         }
         a.out_level = (playing.load(Ordering::Relaxed).min(32767) as f32 / 7500.0).clamp(0.0, 1.0);
         wait = Duration::from_millis(20);
-        if a.dirty && a.focused && frame_wanted(moving || touched, last_draw.elapsed()) {
+        let draw = to_draw(a.focused, a.dirty, moving);
+        if draw != Draw::Nothing && frame_wanted(moving || touched, last_draw.elapsed()) {
             // on the panel's grid: one period after the last frame shown, whatever drawing took
             let due = violet::frame::due();
             if due.is_zero() {
-                a.dirty = false;
                 touched = false;
                 last_draw = Instant::now();
-                faceplate::frame(&a, &mut c, &typography, &fonts);
-                screen.show_all(&c);
+                // only the parts that move, over the last whole frame the surface still holds;
+                // the screen whole when there is news (or the parts cannot be drawn alone)
+                let parts = if draw == Draw::Parts { faceplate::parts(&a, &mut c, &typography, last_draw) } else { None };
+                match parts {
+                    Some(rects) => {
+                        for r in rects {
+                            screen.show(&c, r);
+                        }
+                    }
+                    None => {
+                        a.dirty = false;
+                        faceplate::frame(&a, &mut c, &typography, &fonts);
+                        screen.show_all(&c);
+                    }
+                }
+                // still moving: the next frame of the grid is asked for at once, not after the
+                // 20 ms that wait for news (perf-7: frames were the drawing plus 20 ms apart,
+                // about 30 a second on the phone)
+                if moving {
+                    wait = Duration::ZERO;
+                }
             } else {
                 wait = due.min(wait);
             }
         }
+    }
+}
+
+/// What a pass of the loop draws.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Draw {
+    /// Nothing: the screen is not in front, or nothing is new and nothing moves.
+    Nothing,
+    /// Only the parts that move (`faceplate::parts`).
+    Parts,
+    /// The screen whole: there is news, or what moves needs it.
+    Whole,
+}
+
+/// `dirty`: there is news (or what moves needs the whole screen); `moving`: something moves on
+/// the screen in front. Idle (nothing new, nothing moving) draws nothing at all.
+fn to_draw(focused: bool, dirty: bool, moving: bool) -> Draw {
+    if !focused {
+        Draw::Nothing
+    } else if dirty {
+        Draw::Whole
+    } else if moving {
+        Draw::Parts
+    } else {
+        Draw::Nothing
     }
 }
 
@@ -1670,6 +1788,36 @@ mod tests {
         assert!(super::frame_wanted(false, Duration::from_millis(33)));
         // and the voice reaches the edge as often as the design feeds it
         assert_eq!(super::VOICE_LEVEL_EVERY, Duration::from_millis(33));
+    }
+
+    #[test]
+    fn idle_draws_nothing_news_draws_whole_and_what_moves_draws_its_parts() {
+        use super::{to_draw, Draw};
+        // in front, nothing new and nothing moving: no frame at all (round 4: the pairing
+        // screen drew itself whole 30 times a second while it waited for the relay)
+        assert_eq!(to_draw(true, false, false), Draw::Nothing);
+        // only the parts that move (the pairing screen's small ring, its ring, its code)
+        assert_eq!(to_draw(true, false, true), Draw::Parts);
+        // news: whole, moving or not
+        assert_eq!(to_draw(true, true, false), Draw::Whole);
+        assert_eq!(to_draw(true, true, true), Draw::Whole);
+        // behind another screen: never
+        assert_eq!(to_draw(false, true, true), Draw::Nothing);
+    }
+
+    #[test]
+    fn the_liquid_pours_in_the_tone_of_the_agents_own_page() {
+        // Display's liquid gives way to this tone as the agent's screen pours out; it is the
+        // page's own ground, paired or not (round 4: it was the island's light stone over the
+        // dark page, a light flash over the whole screen)
+        for paired in [false, true] {
+            let word = super::island_word(false, paired);
+            let tone = word.split('|').nth(1).and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap();
+            assert_eq!(tone, super::faceplate::page_ground(paired) & 0x00ff_ffff, "{word}");
+            // the agent's page is the other appearance of a light phone: a dark tone
+            let luma = ((tone >> 16 & 255) * 3 + (tone >> 8 & 255) * 6 + (tone & 255)) / 10;
+            assert_eq!(luma < 128, !violet::faceplate::look().dark, "{word}");
+        }
     }
 
     #[test]
@@ -1708,15 +1856,22 @@ mod tests {
     }
 }
 
-/// The island Display draws in the band while the agent is there (Faceplate 0.22): its version
-/// (agentIsle) with the edge or the two voices, none with a figure; its tone, `raised` in
-/// os/agent.js (the boxes' pressed key on a light screen, their key mixed 42 % into the ground
-/// on a dark one); and whether the agent thinks. "word|rrggbb|1".
-fn island_word(thinking: bool) -> String {
+/// What Display is told of the agent's island and liquid (runtime/open/trusted_ui.rs
+/// `island_word`): the island's version (agentIsle) with the edge or the two voices, none with a
+/// figure; a tone; whether the agent thinks; its form. "word|rrggbb|1|edge".
+///
+/// The tone is the agent's page's own ground (`faceplate::page_ground`). Round 31 took the
+/// island out of the band (Display's NO_ISLAND), and Display uses this tone for one thing: the
+/// liquid's black gives way to it as the agent's screen pours out (and back as it runs in),
+/// "the tone of the agent's screen" (status_band.rs `Droplet::colour`). It was the island's
+/// `raised` tone, a light stone on the light phone: the pour turned the screen light grey and
+/// then faded to the dark page over about 220 ms, the lip and the closing blanked the dark page
+/// to light grey (round 4: "the screen flashes and glitches as if it were broken").
+fn island_word(thinking: bool, paired: bool) -> String {
     let look = violet::faceplate::look();
     let form = look.settings.get("agentForm");
     let style = if matches!(form, "edge" | "voices") { look.settings.get("agentIsle") } else { "" };
-    let tone = if look.dark { mix(look.ground.chassis, look.boxes.key, 0.42) } else { look.boxes.key_pressed };
+    let tone = faceplate::page_ground(paired);
     format!("{style}|{:06x}|{}|{form}", tone & 0x00ff_ffff, thinking as u8)
 }
 

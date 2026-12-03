@@ -131,6 +131,10 @@ pub struct Status {
     pub passcode: bool,
     /// An update is staged: the next start runs it (Settings › Updates).
     pub update_ready: bool,
+    /// The agent is paired with a Mac (it says so in "agent.ui": "1|…").
+    pub agent_paired: bool,
+    /// The relay the agent reaches its Mac through, as a host name (Settings › Agent › Relay).
+    pub relay_at: String,
 }
 
 /// The days and months as Faceplate's Date and time page writes them (en-GB, lowercase by

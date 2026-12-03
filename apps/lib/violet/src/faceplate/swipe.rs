@@ -39,6 +39,11 @@ impl SwipeRow {
             self.let_go(0.);
         }
     }
+    /// A row is under a finger, open, on its way or being deleted: what it shows may change
+    /// with any touch or frame (a screen that draws only what moved draws its row then).
+    pub fn engaged(&self) -> bool {
+        self.dragging || self.animating() || self.offset.value != 0. || self.expansion.value != 0.
+    }
     pub fn animating(&self) -> bool {
         self.offset.moving() || self.expansion.moving() || self.deleting.is_some() || self.closing.is_some()
     }
@@ -46,7 +51,7 @@ impl SwipeRow {
         self.deleting.and(self.row.map(|(id, _)| id))
     }
     pub fn advance(&mut self) -> Option<usize> {
-        let now = Instant::now();
+        let now = crate::frame::time();
         self.offset.advance(now, &spring::SNAP, 0.05);
         self.expansion.advance(now, &spring::MOVE, 0.002);
         if let Some((_, _, offset, expansion)) = self.closing.as_mut() {

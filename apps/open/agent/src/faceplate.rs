@@ -50,9 +50,10 @@ impl Ring {
     pub fn new(points: usize) -> Self {
         Ring { dust: dust::Dust::new(points), points, drawn: std::time::Instant::now(), shown: false }
     }
-    /// Move it on to now in `mode` with the voice at `level`; it is about to be drawn.
-    fn step(&mut self, mode: dust::Mode, level: f32) {
-        let now = std::time::Instant::now();
+    /// Move it on to `now` (the frame's time) in `mode` with the voice at `level`; it is about
+    /// to be drawn. (Stepped on the frame's own time, a frame that draws only the ring and one
+    /// that draws the screen whole at the same time draw the same ring.)
+    fn step(&mut self, mode: dust::Mode, level: f32, now: Instant) {
         if !self.shown {
             self.dust = dust::Dust::new(self.points);
             self.drawn = now;
@@ -60,14 +61,18 @@ impl Ring {
         self.shown = true;
         self.dust.mode = mode;
         self.dust.push(level);
-        self.dust.advance(now.duration_since(self.drawn).as_secs_f32());
+        self.dust.advance(now.saturating_duration_since(self.drawn).as_secs_f32());
         self.drawn = now;
     }
-    /// It is not on the screen: it rests until it comes again.
+    /// It is not on the screen: it rests until it comes again (with nothing of a voice left in
+    /// it to fall back, which would ask for frames it is not drawn in).
     fn hide(&mut self) {
         self.shown = false;
-        self.dust.mode = dust::Mode::Idle;
-        self.dust.push(0.);
+        self.dust.rest();
+    }
+    /// It is on the screen and moves without news (`Dust::lively`).
+    fn lively(&self) -> bool {
+        self.shown && self.dust.lively()
     }
 }
 /// The ring over the first words of an empty conversation: 128 across (`.ag-first`).
@@ -171,6 +176,29 @@ pub struct Composer {
     you_in: Cell<Option<(usize, Instant)>>,
     ring_in: Cell<Option<Instant>>,
     key_pop: Cell<(&'static str, Option<Instant>)>,
+    /// Where the ring where the answer will stand was drawn in the last whole frame on the
+    /// screen, come in and at rest, and the ring over the first words. While only they move,
+    /// only their squares are drawn (`parts`).
+    pending_drawn: Cell<Option<RingDrawn>>,
+    first_drawn: Cell<Option<RingDrawn>>,
+}
+/// Where a ring of the conversation stood in the last whole frame: its box's top left and side,
+/// and the window that cuts it (logical px: x, y, w, h), whose corners are painted back over it
+/// (the log's round window; the first screen's window has none).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct RingDrawn {
+    x: f32,
+    y: f32,
+    side: f32,
+    window: (f32, f32, f32, f32),
+    corners: bool,
+}
+impl RingDrawn {
+    /// Its square as the window cuts it (device px).
+    fn square(&self) -> violet::Rect {
+        let (wx, wy, ww, wh) = self.window;
+        fp::bounds(self.x, self.y, self.side, self.side).intersect(fp::bounds(wx, wy, ww, wh))
+    }
 }
 /// What moves on the pairing screen (round 26): the code arriving ring by ring since it was
 /// shown, and the agent's ring of fine dust in the plate while it pairs.
@@ -179,13 +207,16 @@ pub struct PairView {
     /// When the code was last shown (another state in between shows it anew).
     code_shown: std::cell::Cell<Option<std::time::Instant>>,
     /// The code's modules for the address they were made from: encoded once, not at every
-    /// frame (the screen is drawn 30 times a second while the code arrives or the relay is
-    /// being reached, and choosing a code's mask is the costly part on the phone).
+    /// frame (its square is drawn at every frame of the panel while the code arrives, and
+    /// choosing a code's mask is the costly part on the phone).
     code: RefCell<Option<(String, Option<super::code::Code>)>>,
+    /// Where the screen's moving parts stood when it was last drawn whole on the screen (None:
+    /// it was not, or something else was drawn since): what a frame that draws only them needs.
+    drawn: Cell<Option<PairDrawn>>,
 }
 impl PairView {
     fn new() -> Self {
-        PairView { ring: std::cell::RefCell::new(Ring::new(dust::PAIRING_POINTS)), code_shown: std::cell::Cell::new(None), code: RefCell::new(None) }
+        PairView { ring: std::cell::RefCell::new(Ring::new(dust::PAIRING_POINTS)), code_shown: std::cell::Cell::new(None), code: RefCell::new(None), drawn: Cell::new(None) }
     }
     /// The code for `url`, made again only when the address changes.
     fn code(&self, url: &str) -> std::cell::Ref<'_, Option<super::code::Code>> {
@@ -194,9 +225,13 @@ impl PairView {
         }
         std::cell::Ref::map(self.code.borrow(), |c| &c.as_ref().unwrap().1)
     }
-    /// The code is still arriving (and motion is not reduced).
-    fn arriving(&self) -> bool {
-        !fp::look().is("reduce", "on") && self.code_shown.get().is_some_and(|t| t.elapsed().as_secs_f32() < super::code::arrival())
+    /// How long ago the code was shown at `now`, as it is drawn (None: it stands whole, as with
+    /// reduced motion).
+    fn code_age(&self, now: Instant) -> Option<f32> {
+        if fp::look().is("reduce", "on") {
+            return None;
+        }
+        self.code_shown.get().map(|t| now.saturating_duration_since(t).as_secs_f32())
     }
 }
 impl Composer {
@@ -232,6 +267,8 @@ impl Composer {
             you_in: Cell::new(None),
             ring_in: Cell::new(None),
             key_pop: Cell::new(("", None)),
+            pending_drawn: Cell::new(None),
+            first_drawn: Cell::new(None),
         }
     }
     /// The live grain of the orange key has stepped on since it was drawn (eight times a
@@ -308,7 +345,7 @@ impl Composer {
     }
     /// Is the ring moving: the screen is then drawn again without waiting for news.
     pub fn lively(&self) -> bool {
-        self.first_ring.borrow().dust.lively() || self.pending_ring.borrow().dust.lively() || self.log.borrow().scroll.moving() || (!self.sides_off.get() && self.sides.borrow().edge.phase != fp::edge::Phase::Idle)
+        self.first_ring.borrow().lively() || self.pending_ring.borrow().lively() || self.log.borrow().scroll.moving() || (!self.sides_off.get() && self.sides.borrow().edge.phase != fp::edge::Phase::Idle)
     }
     /// The row of keys in the text box: the plate stands 12 over the bottom edge, or over the
     /// keyboard while it is up, and its keys 8 above its foot.
@@ -415,6 +452,11 @@ const HEAD_KEY: (f32, f32, f32) = (tokens::layout::MARGIN, 40., tokens::size::CO
 /// top can be removed"), and no row for them: the conversation's window begins at the top,
 /// between the two corners of dots (agent-app-typing at 71cbb77: the ring at 64, 32 under it).
 const WINDOW_TOP: f32 = tokens::space::S32;
+/// Where the pairing screen's display begins: under its key that closes and the 8 below it
+/// (handset.js `pairing` keeps `.ag-top`: the key at 40, 48 high, then 8; pair-code.json). Round
+/// 35 took the keys off the conversation only; the pairing screen keeps its own top (round 4 of
+/// the port: with WINDOW_TOP its heading stood on the key and everything under it 64 too high).
+const PAIR_TOP: f32 = HEAD_KEY.1 + HEAD_KEY.2 + tokens::space::S8;
 const FULL: f32 = tokens::device::HANDSET.width - 2. * tokens::layout::MARGIN;
 /// How wide the field's text may run: the plate less 16 at each side.
 const FIELD_W: f32 = FULL - 2. * tokens::space::S16;
@@ -529,7 +571,7 @@ fn round_corners(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, ground
 /// padded 12 and 16; the agent's at the window's inset (12), at most 92 % wide. Short, it rests
 /// at the foot; long, it scrolls and stays at its end while words come. While the agent thinks
 /// the ring stands where its answer will be; while it speaks the ring stays over its words.
-fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
+fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) {
     let dress = &fp::look().opposite;
     let (x, w) = (tokens::layout::MARGIN, FULL);
     let foot = top - tokens::layout::SEAM;
@@ -550,7 +592,6 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
     let total = gap + items.iter().map(high).sum::<f32>() + gap * items.len().saturating_sub(1) as f32 + gap + tokens::layout::STACK_LG;
     let most = (total - view).max(0.);
     let mut log = a.composer.log.borrow_mut();
-    let now = std::time::Instant::now();
     // your words just sent come in (the conversation's jump to its end is covered by them)
     if let Some(seen) = a.composer.lines_seen.replace(Some(a.lines.len())) {
         if a.lines.len() > seen && a.lines.last().is_some_and(|l| l.0) {
@@ -614,9 +655,8 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
     let mut ring = a.composer.pending_ring.borrow_mut();
     match ring_at {
         Some(ry) => {
-            let speaking = a.speaking || a.activity == Activity::Speaking;
-            let (mode, level) = if a.activity == Activity::Thinking || !speaking { (dust::Mode::Think, 0.) } else { (dust::Mode::Speak, a.out_level) };
-            ring.step(mode, level);
+            let (mode, level) = pending_state(a);
+            ring.step(mode, level, now);
             // it comes in: 12 below its place and clear, after 120 ms on the ease-out (agent.js:192)
             let came = match a.composer.ring_in.get() {
                 Some(at) => at,
@@ -629,6 +669,9 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
             let ry = ry + 12. * (1. - e);
             if e > 0. && ry + PENDING_SIDE > WINDOW_TOP && ry < foot {
                 ring.dust.draw(cv, x + pad, ry, PENDING_SIDE, violet::mix(dress.chassis, dress.accent, e));
+                if e >= 1. {
+                    a.composer.pending_drawn.set(Some(RingDrawn { x: x + pad, y: ry, side: PENDING_SIDE, window: (x, WINDOW_TOP, w, view), corners: true }));
+                }
             }
         }
         None => {
@@ -639,6 +682,98 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
     drop(ring);
     cv.reset_clip();
     round_corners(cv, x, WINDOW_TOP, w, view, fp::look().corner.plate, dress.chassis);
+}
+
+/// The ring where the answer will stand: its comet while the agent thinks (or has not begun to
+/// speak), the agent's voice in it while it speaks.
+fn pending_state(a: &Agent) -> (dust::Mode, f32) {
+    let speaking = a.speaking || a.activity == Activity::Speaking;
+    if a.activity == Activity::Thinking || !speaking { (dust::Mode::Think, 0.) } else { (dust::Mode::Speak, a.out_level) }
+}
+
+/// What moves on the conversation now. Only its rings (the one where the answer will stand while
+/// the agent thinks or speaks into it, the one over the first words while a voice is in it):
+/// their own squares; the conversation scrolling on, the two sides along the top edge, or a menu
+/// or line over the window: whole.
+fn conversation_motion(a: &Agent) -> Motion {
+    let edit = &a.composer;
+    if !edit.lively() {
+        return Motion::Still;
+    }
+    let sides = !edit.sides_off.get() && edit.sides.borrow().edge.phase != fp::edge::Phase::Idle;
+    if sides || edit.log.borrow().scroll.moving() {
+        return Motion::Whole;
+    }
+    let over = edit.menu || edit.attachment_menu || !edit.message.is_empty();
+    // (a ring that moves but was not drawn whole at rest in the last frame, coming in say: whole)
+    let drawn = |ring: &RefCell<Ring>, at: &Cell<Option<RingDrawn>>| !ring.borrow().lively() || at.get().is_some();
+    if !over && drawn(&edit.first_ring, &edit.first_drawn) && drawn(&edit.pending_ring, &edit.pending_drawn) {
+        Motion::Parts
+    } else {
+        Motion::Whole
+    }
+}
+
+/// The conversation's rings that move, alone over the last whole frame: each square in the
+/// casing, the ring stepped on and drawn as a whole frame would draw it, the window's corners
+/// painted back over it.
+fn conversation_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
+    let edit = &a.composer;
+    let dress = &fp::look().opposite;
+    let (first_mode, first_level, accent) = first_state(a);
+    let (pending_mode, pending_level) = pending_state(a);
+    let rings = [
+        (&edit.first_ring, edit.first_drawn.get(), first_mode, first_level, if accent { dress.accent } else { dress.ink_1 }),
+        (&edit.pending_ring, edit.pending_drawn.get(), pending_mode, pending_level, dress.accent),
+    ];
+    let moving: Vec<_> = rings.into_iter().filter(|(ring, ..)| ring.borrow().lively()).collect();
+    let mut squares = Vec::with_capacity(moving.len());
+    for (_, drawn, ..) in &moving {
+        squares.push(drawn.as_ref()?.square());
+    }
+    if notice_over(a, f, &squares) {
+        return None;
+    }
+    let corner = fp::look().corner.plate;
+    for ((ring, drawn, mode, level, ink), &square) in moving.into_iter().zip(&squares) {
+        let Some(at) = drawn else { continue };
+        cv.set_clip(square);
+        cv.fill(square, dress.chassis);
+        let mut ring = ring.borrow_mut();
+        ring.step(mode, level, now);
+        ring.dust.draw(cv, at.x, at.y, at.side, ink);
+        let (wx, wy, ww, wh) = at.window;
+        // (only when the square reaches a corner's rows; its columns are the ring's anyway)
+        if at.corners && (at.y < wy + corner || at.y + at.side > wy + wh - corner) {
+            round_corners(cv, wx, wy, ww, wh, corner, dress.chassis);
+        }
+    }
+    cv.reset_clip();
+    Some(squares.into_iter().filter(|r| !r.is_empty()).collect())
+}
+
+/// What moves on the agent's screen in front: the conversation once paired, else the pairing
+/// screen (`Motion`).
+pub fn motion(a: &Agent) -> Motion {
+    if a.paired() { conversation_motion(a) } else { pairing_motion(a) }
+}
+
+/// Draw only what moves (`motion` said Parts) over the last whole frame the canvas still holds,
+/// and say which rectangles to present (device px); None: draw the screen whole instead.
+pub fn parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
+    if motion(a) != Motion::Parts {
+        return None;
+    }
+    if a.paired() { conversation_parts(a, cv, f, now) } else { pairing_parts(a, cv, f, now) }
+}
+
+/// A notice stands over one of these rectangles (or comes out of the island over it): the
+/// screen is drawn whole, the notice over everything.
+fn notice_over(a: &Agent, f: &Typography, parts: &[violet::Rect]) -> bool {
+    let Some(n) = a.notice.as_ref() else { return false };
+    let ((x, y, w, h), _) = fp::parts::notice_frames(f, &n.heading, &n.message, None, fp::parts::NOTICE_TOP);
+    let over = fp::bounds(x, y - 44., w, h + 44.);
+    parts.iter().any(|r| r.touches(over))
 }
 
 /// How high an item of the conversation is: your words in their box, padded 12 above and
@@ -788,19 +923,165 @@ pub fn pair_hit(a: &Agent, f: &Typography, x: f32, y: f32) -> Option<Press> {
     }
 }
 
-/// The pairing screen moves: the code arriving, the agent's ring while it pairs, a small ring
-/// while the relay is being reached.
-pub fn pairing_lively(a: &Agent) -> bool {
-    !fp::look().is("reduce", "on") && (pair_mode(a) == Pairing::Pairing || !a.relay_shown() || a.composer.pair.arriving())
+/// What the next frame of an agent's screen has to draw when nothing new is to be said: nothing
+/// (it is still), only the parts that move (the pairing screen's small ring, its ring of dust
+/// while it pairs, its code arriving: as fp-spinner and the CSS animations of the reference,
+/// which repaint their own element and nothing else), or the screen whole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Motion {
+    Still,
+    Parts,
+    Whole,
+}
+
+/// Where the pairing screen's moving parts stood when it was last drawn whole (logical px).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PairDrawn {
+    mode: Pairing,
+    /// The plate's top, and how high it is (the code's plate 3.6 modules, else square).
+    plate: f32,
+    high: f32,
+    /// The relay's row: its top and height.
+    relay: f32,
+    row: f32,
+    /// Where the display is cut over the deck's key (None while it pairs: no key there).
+    cut: Option<f32>,
+    /// The relay was being reached: the small ring turned in its row.
+    spinning: bool,
+    /// The code stood whole (it had arrived, or motion is reduced).
+    code_whole: bool,
+}
+
+impl PairDrawn {
+    /// The small ring's own square in the relay's row: fp-spinner sm, 20 across, centred 16 in
+    /// from the row's right edge, with a point of room round its stroke's caps.
+    fn spinner(&self) -> (f32, f32, violet::Rect) {
+        let (cx, cy) = (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - SPINNER / 2., self.relay + self.row / 2.);
+        let half = SPINNER / 2. + 1.;
+        (cx, cy, fp::bounds(cx - half, cy - half, 2. * half, 2. * half))
+    }
+    /// The small ring can be seen: its square is not under the deck's cut (Scan: the relay's
+    /// row begins under it, as in pair-scan).
+    fn spinner_seen(&self) -> bool {
+        self.spinning && !self.spinner().2.intersect(self.clip()).is_empty()
+    }
+    /// The ring of dust while it pairs: 96 across in the middle of the plate (its top left, and
+    /// its box: the dust is cut at the box, as the reference's canvas cuts it).
+    fn ring_at(&self) -> (f32, f32) {
+        (tokens::layout::MARGIN + (FULL - PAIRING_RING) / 2., self.plate + (self.high - PAIRING_RING) / 2.)
+    }
+    fn ring(&self) -> violet::Rect {
+        let (x, y) = self.ring_at();
+        fp::bounds(x, y, PAIRING_RING, PAIRING_RING)
+    }
+    /// The code's square on its plate (the plate's corners lie outside it).
+    fn code(&self) -> (f32, f32, f32) {
+        (tokens::layout::MARGIN + (FULL - self.high) / 2., self.plate, self.high)
+    }
+    /// Where drawing is cut: over the deck's key, or nowhere.
+    fn clip(&self) -> violet::Rect {
+        self.cut.map_or(fp::bounds(0., 0., tokens::device::HANDSET.width, tokens::device::HANDSET.height), |cut| fp::bounds(0., 0., tokens::device::HANDSET.width, cut))
+    }
+}
+
+/// fp-spinner sm: 20 across.
+const SPINNER: f32 = tokens::size::ICON_SM;
+/// The agent's ring of fine dust in the plate while it pairs (handset.js: `.hs-ringing`, 96).
+const PAIRING_RING: f32 = tokens::space::S96;
+
+/// What moves on the pairing screen now: the code arriving, the agent's ring while it pairs and
+/// the small ring while the relay is being reached are its parts; the two sides along the top
+/// edge (drawn by this screen only where Display's edge is not there) move the screen whole, as
+/// on the conversation. News the screen has not drawn yet (its mode, the relay reached or lost)
+/// asks for it whole.
+fn pairing_motion(a: &Agent) -> Motion {
+    let edit = &a.composer;
+    if !edit.sides_off.get() && edit.sides.borrow().edge.phase != fp::edge::Phase::Idle {
+        return Motion::Whole;
+    }
+    let Some(d) = edit.pair.drawn.get() else { return Motion::Whole };
+    if d.mode != pair_mode(a) || d.spinning == a.relay_shown() {
+        return Motion::Whole;
+    }
+    if fp::look().is("reduce", "on") {
+        return Motion::Still;
+    }
+    if d.mode == Pairing::Pairing || d.spinner_seen() || (d.mode == Pairing::Code && !d.code_whole) {
+        Motion::Parts
+    } else {
+        Motion::Still
+    }
+}
+
+/// Draw only what moves on the pairing screen at `now` over its last whole frame, which the
+/// canvas still holds, and say which rectangles of the screen (device px) to present. None when
+/// the screen must be drawn whole instead (it was not drawn whole last, or a notice stands over
+/// a part).
+fn pairing_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
+    let view = &a.composer.pair;
+    let mut laid = view.drawn.get()?;
+    let d = pair_dress();
+    let clip = laid.clip();
+    let ring = (laid.mode == Pairing::Pairing).then(|| laid.ring());
+    let code = (laid.mode == Pairing::Code && !laid.code_whole).then(|| laid.code());
+    let spinner = laid.spinner_seen().then(|| laid.spinner());
+    let mut parts: Vec<violet::Rect> = Vec::with_capacity(3);
+    parts.extend(ring);
+    parts.extend(code.map(|(x, y, side)| fp::bounds(x, y, side, side)));
+    parts.extend(spinner.map(|(_, _, r)| r));
+    let parts: Vec<violet::Rect> = parts.into_iter().map(|r| r.intersect(clip)).filter(|r| !r.is_empty()).collect();
+    if notice_over(a, f, &parts) {
+        return None;
+    }
+    if let Some(r) = ring {
+        cv.set_clip(r.intersect(clip));
+        cv.fill(r, d.key);
+        let mut dust = view.ring.borrow_mut();
+        let (x, y) = laid.ring_at();
+        dust.step(dust::Mode::Think, 0., now);
+        dust.dust.draw(cv, x, y, PAIRING_RING, d.accent);
+    }
+    if let Some((x, y, side)) = code {
+        let light = pair_theme().light;
+        let square = fp::bounds(x, y, side, side);
+        cv.set_clip(square.intersect(clip));
+        cv.fill(square, light.key);
+        let shown = view.code_age(now);
+        if let Some(code) = view.code(&a.pairing_url()).as_ref() {
+            code.draw(cv, x, y, side, light.ink_1, light.key, shown);
+        }
+        laid.code_whole = shown.is_none_or(|t| t >= super::code::arrival());
+    }
+    if let Some((cx, cy, r)) = spinner {
+        cv.set_clip(r.intersect(clip));
+        cv.fill(r, d.key);
+        spinner_at(cv, cx, cy, &d, spin_time(now));
+    }
+    cv.reset_clip();
+    view.drawn.set(Some(laid));
+    Some(parts)
+}
+
+/// The spinner's time at `now`: seconds since it first turned (0 with reduced motion: it
+/// stands, as fp-spinner does then).
+fn spin_time(now: Instant) -> f32 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    if fp::look().is("reduce", "on") {
+        return 0.;
+    }
+    now.saturating_duration_since(*EPOCH.get_or_init(Instant::now)).as_secs_f32()
+}
+
+/// fp-spinner sm at (cx, cy) in the relay's row: r 9 of 24, 2 thick, its track the print at 0.2.
+fn spinner_at(cv: &mut Canvas, cx: f32, cy: f32, d: &fp::Roles, t: f32) {
+    turning(cv, cx, cy, SPINNER * 9. / 24., tokens::size::STROKE_MARK, violet::mix(d.key, d.ink_1, 0.2), d.ink_1, t);
 }
 
 /// A turning quarter of a ring on a track (fp-progress ring indeterminate, fp-spinner): the
-/// arc starts at the top and turns clockwise once in 800 ms (`--fp-loop-spin`), still with
-/// reduced motion.
-fn turning(cv: &mut Canvas, cx: f32, cy: f32, r: f32, width: f32, track: u32, ink: u32) {
+/// arc starts at the top and turns clockwise once in 800 ms (`--fp-loop-spin`), `t` seconds on.
+#[allow(clippy::too_many_arguments)]
+fn turning(cv: &mut Canvas, cx: f32, cy: f32, r: f32, width: f32, track: u32, ink: u32, t: f32) {
     use std::f32::consts::{FRAC_PI_2, PI, TAU};
-    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let t = if fp::look().is("reduce", "on") { 0. } else { EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() };
     let (cx, cy, r, width) = (cx * fp::SCALE, cy * fp::SCALE, r * fp::SCALE, width * fp::SCALE);
     cv.ring(cx, cy, r, width, track);
     // (angles: 0 at the right, positive up; clockwise on the screen is falling)
@@ -834,21 +1115,32 @@ fn balanced(f: &Typography, style: fp::Style, text: &str, width: f32) -> Vec<Str
     fp::parts::wrap(f, style, text, hi)
 }
 
+/// The steps' words start here: the row's 12, the figure's column of 24, then 12.
+const STEP_LEFT: f32 = tokens::layout::MARGIN + tokens::layout::PAD + tokens::space::S24 + tokens::space::S12;
+
+/// Each step's words in lines (wrapped when they need two).
+fn step_rows(f: &Typography, list: &[&str]) -> Vec<Vec<String>> {
+    let room = tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - STEP_LEFT;
+    list.iter().map(|words| fp::parts::wrap(f, fp::t().label, words, room)).collect()
+}
+
+/// A step's row is as high as its lines and 8 above and below, at least a control.
+fn step_height(lines: &[String]) -> f32 {
+    (fp::t().label.line * lines.len() as f32 + 2. * tokens::space::S8).max(tokens::size::CONTROL_MD)
+}
+
 /// The steps counted in a box (`.hs-steps`, round 26): one row a step, at least a control
 /// high, the figure in `data` type and `ink-3` in a column of 24, the words in `label` 12
-/// after it (wrapped when they need two lines), a hairline between the rows. Returns its height.
-fn steps(cv: &mut Canvas, f: &Typography, d: &fp::Roles, y: f32, list: &[&str]) -> f32 {
+/// after it (wrapped when they need two lines), a hairline between the rows.
+fn steps(cv: &mut Canvas, f: &Typography, d: &fp::Roles, y: f32, rows: &[Vec<String>]) {
     let (label, data) = (fp::t().label, fp::t().data);
-    let (pad, column, gap) = (tokens::layout::PAD, tokens::space::S24, tokens::space::S12);
-    let left = tokens::layout::MARGIN + pad + column + gap;
-    let room = tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - left;
-    let rows: Vec<Vec<String>> = list.iter().map(|words| fp::parts::wrap(f, label, words, room)).collect();
-    let tall = |lines: &Vec<String>| (label.line * lines.len() as f32 + 2. * tokens::space::S8).max(tokens::size::CONTROL_MD);
-    let height = rows.iter().map(tall).sum();
+    let (pad, column) = (tokens::layout::PAD, tokens::space::S24);
+    let left = STEP_LEFT;
+    let height = rows.iter().map(|r| step_height(r)).sum();
     fp::plate(cv, fp::bounds(tokens::layout::MARGIN, y, FULL, height), d.key);
     let mut top = y;
     for (i, lines) in rows.iter().enumerate() {
-        let h = tall(lines);
+        let h = step_height(lines);
         if i > 0 {
             // `box-shadow: inset 0 1px 0 var(--fp-line)`: the row's own top pixel
             fp::parts::hairline(cv, tokens::layout::MARGIN, top + tokens::size::STROKE_HAIR, FULL, d);
@@ -861,7 +1153,69 @@ fn steps(cv: &mut Canvas, f: &Typography, d: &fp::Roles, y: f32, list: &[&str]) 
         }
         top += h;
     }
-    height
+}
+
+/// Where the pairing screen's parts stand (logical px), from what it says: the heading 16 under
+/// its top, the plate 16 under the heading, the steps 16 under the plate, the relay's row 16
+/// under the steps (handset.js `pairing`: fp-display gap md), the display cut a seam over the
+/// deck's key. pair-code: heading 112, plate 204, steps 511.59, relay 623.59; pair-scan: plate
+/// 242 (two lines under "Scan"), steps 594, relay 706, under the cut at 703; pair-pairing: plate
+/// 204 (square), steps 556, relay 668.
+#[derive(Clone, Debug, PartialEq)]
+struct PairLayout {
+    /// The heading's first line box, and the lines of its second tone.
+    head: f32,
+    rows: Vec<String>,
+    plate: f32,
+    high: f32,
+    steps: f32,
+    step_rows: Vec<Vec<String>>,
+    steps_high: f32,
+    relay: f32,
+    row: f32,
+    cut: Option<f32>,
+}
+
+fn pair_layout(f: &Typography, mode: Pairing, secondary: &str, list: &[&str]) -> PairLayout {
+    let head = fp::t().readout_md;
+    let top = PAIR_TOP + tokens::layout::STACK_MD;
+    let rows = balanced(f, head, secondary, tokens::device::HANDSET.width - 2. * tokens::layout::INSET);
+    let plate = top + head.line * (1 + rows.len()) as f32 + tokens::layout::STACK_MD;
+    // square, but for the code: 3.6 modules high
+    let high = if mode == Pairing::Code { tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) * super::code::PLATE_MODULES } else { FULL };
+    let steps = plate + high + tokens::layout::STACK_MD;
+    let step_rows = step_rows(f, list);
+    let steps_high = step_rows.iter().map(|r| step_height(r)).sum::<f32>();
+    let relay = steps + steps_high + tokens::layout::STACK_MD;
+    // the display ends a seam over the deck's key (fp-screen no-scroll: what does not fit is cut
+    // there, as the relay's row is while the camera's view stands)
+    let cut = (mode != Pairing::Pairing).then(|| foot_key().1 - tokens::layout::SEAM);
+    PairLayout { head: top, rows, plate, high, steps, step_rows, steps_high, relay, row: fp::look().row, cut }
+}
+
+/// What the pairing screen says in `mode`: its heading's two tones and its two steps.
+fn pair_words(mode: Pairing, name: &str) -> (&'static str, String, [String; 2]) {
+    let (primary, secondary) = match mode {
+        Pairing::Code => ("Pair", "with your Mac".to_string()),
+        Pairing::Scan | Pairing::NoCamera => ("Scan", "the code on your Mac".to_string()),
+        Pairing::Pairing => ("Pairing", format!("with {name}")),
+    };
+    // (handoff round 26: the words are the phone's own states)
+    let list = match mode {
+        Pairing::Code => ["Open Violet Agent on your Mac".to_string(), "Show it this code to pair".to_string()],
+        Pairing::Scan => ["Open Violet Agent on your Mac".to_string(), "Point the camera at the code it shows".to_string()],
+        Pairing::NoCamera => ["The camera did not start".to_string(), "Show your own code instead".to_string()],
+        Pairing::Pairing => [format!("Found {name}"), "Keys are being exchanged".to_string()],
+    };
+    (primary, secondary, list)
+}
+
+/// The agent's page's own ground (the conversation's casing once paired, else the pairing
+/// screen's): Display pours the agent's screen out of the droplet in it and runs it back in in
+/// it, so it must be the page's own tone, not the island's (which is out of use) and never a
+/// light grey over a dark page (round 4: "the screen flashes as if it were broken").
+pub fn page_ground(paired: bool) -> u32 {
+    if paired { fp::look().opposite.chassis } else { pair_dress().chassis }
 }
 
 /// The camera's picture, turned upright (the sensor lies on its side), filling the square and
@@ -901,8 +1255,9 @@ fn corner_marks(cv: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
 /// Pairing the agent with a Mac (HANDOFF round 26, os/apps/handset.js `pairing`): the key that
 /// closes, a two-line heading, the plate (the code in dots on a light plate 3.6 modules high,
 /// the camera's view, or the agent's ring while it pairs), the steps counted in a box, the
-/// relay's state in a list of one row, and at the foot one key.
-pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
+/// relay's state in a list of one row, and at the foot one key. Drawn whole at `now`; what it
+/// drew where is returned for the frames that draw only its moving parts (`pairing_parts`).
+fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairDrawn {
     let d = pair_dress();
     let theme = pair_theme();
     let mode = pair_mode(a);
@@ -916,53 +1271,43 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
         f.label_mid(cv, fp::t().label, local_word(a), x, x + w, y + (h - fp::t().label.line) / 2., d.ink_1);
     }
     let name = a.invitation.as_ref().map_or(String::new(), |i| i.name.clone());
-    let (primary, secondary) = match mode {
-        Pairing::Code => ("Pair", "with your Mac".to_string()),
-        Pairing::Scan | Pairing::NoCamera => ("Scan", "the code on your Mac".to_string()),
-        Pairing::Pairing => ("Pairing", format!("with {name}")),
-    };
-    // the heading (fp-heading size lg) 16 under the keys, at the inset
+    let (primary, secondary, list) = pair_words(mode, &name);
+    let laid = pair_layout(f, mode, &secondary, &[list[0].as_str(), list[1].as_str()]);
+    // the heading (fp-heading size lg) 16 under the key, at the inset
     let head = fp::t().readout_md;
-    let top = WINDOW_TOP + tokens::layout::STACK_MD;
-    let rows = balanced(f, head, &secondary, tokens::device::HANDSET.width - 2. * tokens::layout::INSET);
-    f.label(cv, head, primary, tokens::layout::INSET, top, d.ink_1);
-    for (i, row) in rows.iter().enumerate() {
-        f.label(cv, head, row, tokens::layout::INSET, top + head.line * (i + 1) as f32, d.ink_3);
+    f.label(cv, head, primary, tokens::layout::INSET, laid.head, d.ink_1);
+    for (i, row) in laid.rows.iter().enumerate() {
+        f.label(cv, head, row, tokens::layout::INSET, laid.head + head.line * (i + 1) as f32, d.ink_3);
     }
     // the plate: as wide as the boxes, corner 8; square, but for the code 3.6 modules high
-    let (px, side) = (tokens::layout::MARGIN, FULL);
-    let py = top + head.line * (1 + rows.len()) as f32 + tokens::layout::STACK_MD;
+    let (px, py, side) = (tokens::layout::MARGIN, laid.plate, FULL);
     let corner = fp::look().corner.tile;
     let view = &a.composer.pair;
-    let reduced = fp::look().is("reduce", "on");
     if mode == Pairing::Code {
         if view.code_shown.get().is_none() {
-            view.code_shown.set(Some(std::time::Instant::now()));
+            view.code_shown.set(Some(now));
         }
     } else {
         view.code_shown.set(None);
     }
+    let up = a.relay_shown();
+    let mut drawn = PairDrawn { mode, plate: py, high: laid.high, relay: laid.relay, row: laid.row, cut: laid.cut, spinning: !up, code_whole: true };
     let mut ring = view.ring.borrow_mut();
     if mode != Pairing::Pairing {
         ring.hide();
     }
-    // the display ends a seam over the deck's key (fp-screen no-scroll: what does not fit is
-    // cut there, as the relay's row is while the camera's view stands)
-    let deck = mode != Pairing::Pairing;
-    if deck {
-        cv.set_clip(fp::bounds(0., 0., tokens::device::HANDSET.width, foot_key().1 - tokens::layout::SEAM));
-    }
-    let high = match mode {
+    cv.set_clip(drawn.clip());
+    match mode {
         Pairing::Code => {
             // always light, whatever the screen's colours: a scanner needs dark on light
-            let high = tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) * super::code::PLATE_MODULES;
             let light = theme.light;
-            fp::tile(cv, fp::bounds(px, py, side, high), light.key);
+            fp::tile(cv, fp::bounds(px, py, side, laid.high), light.key);
+            let shown = view.code_age(now);
             if let Some(code) = view.code(&a.pairing_url()).as_ref() {
-                let shown = if reduced { None } else { view.code_shown.get().map(|t| t.elapsed().as_secs_f32()) };
-                code.draw(cv, px + (side - high) / 2., py, high, light.ink_1, light.key, shown);
+                let (x, y, high) = drawn.code();
+                code.draw(cv, x, y, high, light.ink_1, light.key, shown);
             }
-            high
+            drawn.code_whole = shown.is_none_or(|t| t >= super::code::arrival());
         }
         Pairing::Scan | Pairing::NoCamera => {
             let dark = theme.dark;
@@ -975,33 +1320,22 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
                 f.label_mid(cv, style, "No camera here", px, px + side, py + (side - style.line) / 2., dark.ink_2);
             }
             corner_marks(cv, px, py, side, dark.ink_1);
-            side
         }
         Pairing::Pairing => {
             fp::tile(cv, fp::bounds(px, py, side, side), d.key);
             // the agent's ring of fine dust, 96 across, in the accent, its brighter part
             // running round (`createOrb(…, { points: 640, form: 'ring', fine: true })`, think)
-            let across = tokens::space::S96;
-            ring.step(dust::Mode::Think, 0.);
-            ring.dust.draw(cv, px + (side - across) / 2., py + (side - across) / 2., across, d.accent);
-            side
+            let (x, y) = drawn.ring_at();
+            ring.step(dust::Mode::Think, 0., now);
+            ring.dust.draw(cv, x, y, PAIRING_RING, d.accent);
         }
-    };
+    }
     drop(ring);
-    // the steps, counted (handoff round 26: the words are the phone's own states)
-    let found = format!("Found {name}");
-    let list: [&str; 2] = match mode {
-        Pairing::Code => ["Open Violet Agent on your Mac", "Show it this code to pair"],
-        Pairing::Scan => ["Open Violet Agent on your Mac", "Point the camera at the code it shows"],
-        Pairing::NoCamera => ["The camera did not start", "Show your own code instead"],
-        Pairing::Pairing => [&found, "Keys are being exchanged"],
-    };
-    let ly = py + high + tokens::layout::STACK_MD;
-    let box_h = steps(cv, f, &d, ly, &list);
+    // the steps, counted
+    steps(cv, f, &d, laid.steps, &laid.step_rows);
     // the relay's state: a list of one row with a lamp, or a small ring while it is reached
     let label = fp::t().label;
-    let up = a.relay_shown();
-    let (ry, rh) = (ly + box_h + tokens::layout::STACK_MD, fp::look().row);
+    let (ry, rh) = (laid.relay, laid.row);
     fp::tile(cv, fp::bounds(tokens::layout::MARGIN, ry, FULL, rh), d.key);
     f.label(cv, label, if up { "Relay connected" } else { "Connecting to the relay" }, tokens::layout::MARGIN + tokens::layout::PAD_LG, ry + (rh - label.line) / 2., d.ink_1);
     let right = tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG;
@@ -1009,17 +1343,17 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
         let lamp = tokens::size::LAMP_MD;
         fp::parts::lamp(cv, right - lamp / 2., ry + rh / 2., lamp, d.active);
     } else {
-        // fp-spinner sm: 20 across (r 9 of 24), 2 thick, its track the print at 0.2
-        let s = tokens::size::ICON_SM;
-        turning(cv, right - s / 2., ry + rh / 2., s * 9. / 24., tokens::size::STROKE_MARK, violet::mix(d.key, d.ink_1, 0.2), d.ink_1);
+        let (cx, cy, _) = drawn.spinner();
+        spinner_at(cv, cx, cy, &d, spin_time(now));
     }
     cv.reset_clip();
-    if deck {
+    if laid.cut.is_some() {
         let (word, glyph) = if mode == Pairing::Code { ("Scan the Mac’s code", "camera") } else { ("Show my code instead", "qr") };
         large_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot), &d);
     }
     draw_sides(a, cv, &d);
     draw_notice(a, cv, f, &d, !fp::look().dark);
+    drawn
 }
 
 /// The large key of a deck in a dress of its own (parts::large_key takes the phone's boxes):
@@ -1046,10 +1380,13 @@ fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32)
         f.label(cv, style, word, left + side + gap, top, d.ink_1);
     }
 }
-pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
+/// The conversation as it stands at `now` (the frame's time).
+fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
     cv.fill(cv.bounds(), fp::look().opposite.chassis);
     let edit = &a.composer;
-    let now = Instant::now();
+    // (the log and the first screen say again where their rings stand, if they stand)
+    edit.pending_drawn.set(None);
+    edit.first_drawn.set(None);
     let up = edit.keyboard_at(now);
     let rows = edit.field_rows(f);
     let top = edit.plate_y(rows.len());
@@ -1062,17 +1399,22 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         // the first screen: the agent's figure at rest, the heading, four suggestions
         let first = edit.first(f);
         let style = fp::t().readout_md;
-        let room = fp::parts::TOP + tokens::size::CONTROL_MD + tokens::space::S8;
+        // what stands above the conversation's window is cut (round 35: no keys over it, so
+        // the window's own top: with the keyboard up the ring stands at 64, agent-app-typing)
+        let room = WINDOW_TOP;
         // all of it inside the conversation's window: what passes its foot is cut there
-        cv.set_clip(fp::bounds(0., WINDOW_TOP, tokens::device::HANDSET.width, (top - tokens::layout::SEAM - WINDOW_TOP).max(0.)));
+        let window = (0., WINDOW_TOP, tokens::device::HANDSET.width, (top - tokens::layout::SEAM - WINDOW_TOP).max(0.));
+        cv.set_clip(fp::bounds(window.0, window.1, window.2, window.3));
         // the ring of fine dust, whatever form stands at the top edge; while you talk here it
         // gives way (one figure at a time)
         let mut ring = edit.first_ring.borrow_mut();
         if first.ring >= room && !talking(a) {
             let (mode, level, accent) = first_state(a);
-            ring.step(mode, level);
+            ring.step(mode, level, now);
             let dress = &fp::look().opposite;
-            ring.dust.draw(cv, tokens::layout::MARGIN + FIRST_INSET, first.ring, FIRST_SIDE, if accent { dress.accent } else { dress.ink_1 });
+            let x = tokens::layout::MARGIN + FIRST_INSET;
+            ring.dust.draw(cv, x, first.ring, FIRST_SIDE, if accent { dress.accent } else { dress.ink_1 });
+            edit.first_drawn.set(Some(RingDrawn { x, y: first.ring, side: FIRST_SIDE, window, corners: false }));
         } else {
             ring.hide();
         }
@@ -1100,7 +1442,7 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         cv.reset_clip();
     } else {
         edit.first_ring.borrow_mut().hide();
-        draw_log(a, cv, f, top);
+        draw_log(a, cv, f, top, now);
     }
     fp::plate(cv, fp::bounds(12., top, 336., tools_y + 40. - top), fp::look().opposite.key);
     for (index, x, w) in edit.chips(f) {
@@ -1307,9 +1649,12 @@ fn popped(edit: &Composer, cv: &mut Canvas, plates: &[(violet::Rect, f32, u32)],
 /// round 27: on the glide). Pairing done, it goes down off the conversation (the last picture
 /// of it); unpaired, it comes up over the conversation, both drawn as they are.
 pub fn frame(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
+    frame_at(a, cv, f, fonts, Instant::now())
+}
+
+fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
     let edit = &a.composer;
     let paired = a.paired();
-    let now = Instant::now();
     let mut pane = edit.pane.get();
     match edit.pane_was.replace(Some(paired)) {
         None => pane.set(if paired { 0. } else { 1. }),
@@ -1333,18 +1678,27 @@ pub fn frame(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     if !pane.moving() {
         edit.pane_under.borrow_mut().take();
     }
-    if !pane.moving() {
-        if paired { draw(a, cv, f, fonts) } else { pairing(a, cv, f) }
+    // (a screen's parts are drawn alone only over that screen drawn whole and uncovered on the
+    // screen itself: not while the pairing pane moves over the conversation)
+    let mut drawn = None;
+    let alone = !pane.moving();
+    if alone {
+        if paired { draw(a, cv, f, fonts, now) } else { drawn = Some(pairing_at(a, cv, f, now)) }
     } else if paired {
-        draw(a, cv, f, fonts);
+        draw(a, cv, f, fonts, now);
         if let Some(last) = edit.pane_under.borrow().as_ref() {
             motion::lowered(cv, last, 0, down);
         }
     } else {
-        draw(a, cv, f, fonts);
+        draw(a, cv, f, fonts, now);
         let mut s = edit.scratch(cv.w, cv.h);
-        pairing(a, &mut s, f);
+        pairing_at(a, &mut s, f, now);
         motion::lowered(cv, &s, 0, down);
+    }
+    edit.pair.drawn.set(drawn);
+    if !(alone && paired) {
+        edit.pending_drawn.set(None);
+        edit.first_drawn.set(None);
     }
 }
 
@@ -1496,6 +1850,24 @@ impl Agent {
             log.scroll.cancel(now);
         }
         touch.caught
+    }
+
+    /// The screen lost the front with a finger on it (Home's gesture took the touch, or the
+    /// screen went behind another): no lift will come. No key stays drawn down, and the
+    /// conversation is let go as by a lift with no speed (it comes back from past an end), so the
+    /// screen is not found pressed or held when it comes back.
+    pub fn let_go(&mut self) {
+        let edit = &mut self.composer;
+        let pressed = edit.press.take().is_some() | edit.keys.pressed.take().is_some();
+        if let Some(touch) = edit.touch.take() {
+            if touch.scrolling {
+                edit.log.borrow_mut().scroll.cancel(Instant::now());
+            }
+            self.dirty = true;
+        }
+        if pressed {
+            self.dirty = true;
+        }
     }
 
     pub fn cancel_dictation(&mut self) {
@@ -1802,5 +2174,554 @@ mod tests {
         assert_eq!(up.tips, 304.);
         assert_eq!(up.heading - up.ring, first.heading - first.ring);
         assert_eq!(up.tips - up.ring, first.tips - first.ring);
+    }
+
+    // ------------------------------------------------------------ the agent's own screens, round 4
+
+    use std::time::Duration;
+
+    fn screen() -> Canvas {
+        Canvas::new(720, 1600)
+    }
+
+    fn copy(from: &Canvas) -> Canvas {
+        let mut c = Canvas::new(from.w, from.h);
+        c.copy_rows(from, 0, from.h as i32);
+        c
+    }
+
+    /// The box round every pixel that differs (None: the two are the same).
+    fn differ(a: &Canvas, b: &Canvas) -> Option<violet::Rect> {
+        let mut out: Option<violet::Rect> = None;
+        for y in 0..a.h as i32 {
+            for x in 0..a.w as i32 {
+                if a.get(x, y) != b.get(x, y) {
+                    let px = violet::Rect::new(x, y, x + 1, y + 1);
+                    out = Some(out.map_or(px, |o| o.union(px)));
+                }
+            }
+        }
+        out
+    }
+
+    fn inside(inner: violet::Rect, outer: violet::Rect) -> bool {
+        inner.x0 >= outer.x0 && inner.y0 >= outer.y0 && inner.x1 <= outer.x1 && inner.y1 <= outer.y1
+    }
+
+    /// The design's picture of a scene (handoff/screens/SCENE.json), when the design is here:
+    /// FACEPLATE, the repository's pinned copy (build/faceplate-reference-current, 3909347), or
+    /// the design's own folder.
+    fn reference(scene: &str) -> Option<serde_json::Value> {
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let home = std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join("Desktop/CLAUDE CODE/faceplate"));
+        let dirs = [std::env::var("FACEPLATE").ok().map(std::path::PathBuf::from), Some(here.join("../../../build/faceplate-reference-current")), home];
+        dirs.into_iter().flatten().find_map(|d| std::fs::read_to_string(d.join("handoff/screens").join(format!("{scene}.json"))).ok()).and_then(|t| serde_json::from_str(&t).ok())
+    }
+
+    /// A part of a reference picture: the first box of `part` (and `w`, when given), or the text
+    /// that says `text`; (x, y, w, h), a text's y being its line box's top.
+    fn part(scene: &serde_json::Value, part: &str, w: Option<f32>) -> (f32, f32, f32, f32) {
+        let parts = scene["parts"].as_array().unwrap();
+        let n = |p: &serde_json::Value, k: &str| p[k].as_f64().unwrap() as f32;
+        let p = parts
+            .iter()
+            .find(|p| if p["kind"] == "text" { p["text"] == part } else { p["part"] == part && w.is_none_or(|w| (n(p, "w") - w).abs() < 0.5) })
+            .unwrap_or_else(|| panic!("{} has no {part}", scene["scene"]));
+        let y = if p["kind"] == "text" { n(p, "y") + (n(p, "h") - n(p, "line") * (n(p, "h") / n(p, "line")).floor()) / 2. } else { n(p, "y") };
+        (n(p, "x"), y, n(p, "w"), n(p, "h"))
+    }
+
+    fn near(port: f32, design: f32, what: &str) {
+        assert!((port - design).abs() <= 0.501, "{what}: the port has {port}, the design {design}");
+    }
+
+    #[test]
+    fn the_pairing_screen_stands_where_the_design_has_it() {
+        let f = Typography::load();
+        // (scene, mode, heading, plate top and height, steps, relay) as handoff/screens has them
+        let scenes = [
+            ("pair-code", Pairing::Code, 112., 204., 291.59, 511.59, 623.59),
+            ("pair-relay", Pairing::Code, 112., 204., 291.59, 511.59, 623.59),
+            ("pair-scan", Pairing::Scan, 112., 242., 336., 594., 706.),
+            ("pair-nocam", Pairing::NoCamera, 112., 242., 336., 594., 706.),
+            ("pair-pairing", Pairing::Pairing, 112., 204., 336., 556., 668.),
+        ];
+        for (scene, mode, head, plate, high, steps, relay) in scenes {
+            let (primary, secondary, list) = pair_words(mode, "Studio Mac");
+            let laid = pair_layout(&f, mode, &secondary, &[list[0].as_str(), list[1].as_str()]);
+            // the heading under the key that closes and the 8 under it, never on it (round 35
+            // put it at 48, over the key at 40 to 88)
+            assert!(laid.head >= HEAD_KEY.1 + HEAD_KEY.2 + tokens::space::S8, "{scene}");
+            near(laid.head, head, scene);
+            near(laid.plate, plate, scene);
+            near(laid.high, high, scene);
+            near(laid.steps, steps, scene);
+            near(laid.steps_high, 96., scene);
+            near(laid.relay, relay, scene);
+            near(laid.row, 56., scene);
+            // the deck's key, and the cut a seam over it; while it pairs there is no key
+            assert_eq!(foot_key(), (12., 707., 336., 81.));
+            assert_eq!(laid.cut, (mode != Pairing::Pairing).then_some(703.), "{scene}");
+            // with the camera's view the relay's row lies under the cut (pair-scan: hidden)
+            assert_eq!(laid.cut.is_some_and(|cut| laid.relay >= cut), matches!(mode, Pairing::Scan | Pairing::NoCamera), "{scene}");
+            let Some(design) = reference(scene) else { continue };
+            // and against the design's own picture, part by part
+            assert_eq!(part(&design, "fp-button.press", Some(48.)), (HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, HEAD_KEY.2), "{scene}: the key that closes");
+            let (x, y, _, _) = part(&design, primary, None);
+            near(x, tokens::layout::INSET, scene);
+            near(laid.head, y, &format!("{scene}: {primary}"));
+            let (_, y, _, _) = part(&design, &laid.rows.join(" "), None);
+            near(laid.head + fp::t().readout_md.line, y, &format!("{scene}: {secondary}"));
+            let (_, y, _, h) = part(&design, "div.hs-plate", None);
+            near(laid.plate, y, &format!("{scene}: plate"));
+            near(laid.high, h, &format!("{scene}: plate's height"));
+            let (_, y, _, h) = part(&design, "div.hs-steps", None);
+            near(laid.steps, y, &format!("{scene}: steps"));
+            near(laid.steps_high, h, &format!("{scene}: steps' height"));
+            let mut top = laid.steps;
+            for (words, lines) in list.iter().zip(&laid.step_rows) {
+                let (x, y, _, _) = part(&design, words, None);
+                near(STEP_LEFT, x, &format!("{scene}: {words}"));
+                near(top + (step_height(lines) - fp::t().label.line) / 2., y, &format!("{scene}: {words}"));
+                top += step_height(lines);
+            }
+            let (_, y, _, h) = part(&design, "fp-list.plate", None);
+            near(laid.relay, y, &format!("{scene}: relay"));
+            near(laid.row, h, &format!("{scene}: relay's height"));
+            let said = if scene == "pair-relay" { "Connecting to the relay" } else { "Relay connected" };
+            let (x, y, _, _) = part(&design, said, None);
+            near(tokens::layout::MARGIN + tokens::layout::PAD_LG, x, &format!("{scene}: {said}"));
+            near(laid.relay + (laid.row - fp::t().label.line) / 2., y, &format!("{scene}: {said}"));
+            if scene != "pair-relay" {
+                let (x, y, w, h) = part(&design, "fp-lamp", None);
+                let drawn = PairDrawn { mode, plate: laid.plate, high: laid.high, relay: laid.relay, row: laid.row, cut: laid.cut, spinning: false, code_whole: true };
+                let (cx, cy, _) = drawn.spinner();
+                // the lamp stands where the small ring turns: 16 in from the row's right edge
+                near(cx + SPINNER / 2. - tokens::size::LAMP_MD / 2., x + w / 2., &format!("{scene}: lamp"));
+                near(cy, y + h / 2., &format!("{scene}: lamp"));
+            }
+            if mode != Pairing::Pairing {
+                let (x, y, w, h) = part(&design, "fp-button.press", Some(336.));
+                assert_eq!(foot_key(), (x, y, w, h), "{scene}: the deck's key");
+            }
+            if mode == Pairing::Pairing {
+                let ring = PairDrawn { mode, plate: laid.plate, high: laid.high, relay: laid.relay, row: laid.row, cut: None, spinning: false, code_whole: true };
+                let (x, y) = ring.ring_at();
+                let p = design["parts"].as_array().unwrap().iter().find(|p| p["w"] == 96 && p["h"] == 96).expect("the ring's canvas");
+                assert_eq!((x, y), (p["x"].as_f64().unwrap() as f32, p["y"].as_f64().unwrap() as f32), "{scene}: the ring");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_of_the_heading_stands_on_the_key_that_closes() {
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let a = crate::test_agent();
+        let mut cv = screen();
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        let chassis = pair_dress().chassis;
+        // the rows of the key (40 to 88): right of it nothing at all but the casing (round 35's
+        // heading stood there, its "P" over the key)
+        let key = fp::bounds(HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, HEAD_KEY.2);
+        for y in key.y0..key.y1 {
+            for x in key.x1..720 {
+                assert_eq!(cv.get(x, y), chassis, "({x}, {y}) is drawn on");
+            }
+        }
+        // and the heading's own print begins under it
+        let lit = (key.y1..400).find(|&y| (0..720).any(|x| cv.get(x, y) != chassis && !(key.x0..key.x1).contains(&x)));
+        assert!(lit.is_some_and(|y| y >= fp::px(PAIR_TOP)), "{lit:?}");
+    }
+
+    /// The five pairing scenes as the port draws them, to set beside handoff/screens/pair-*.png:
+    /// `AGENT_SCREEN_OUT=dir cargo test -p agent pictures` writes dir/pair-*.ppm. Each is drawn
+    /// whole; the casing shows round every part and the deck's key stands at 707.
+    #[test]
+    fn pictures_of_the_pairing_screen() {
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let long_ago = Instant::now() - Duration::from_secs(5);
+        let scenes: [(&str, fn(&mut crate::Agent)); 5] = [
+            ("pair-code", |a| a.relay_up = true),
+            ("pair-relay", |_| {}),
+            ("pair-scan", |a| {
+                a.relay_up = true;
+                a.scanning = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            }),
+            ("pair-nocam", |a| {
+                a.relay_up = true;
+                a.scanning = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                a.camera_failed = true;
+            }),
+            ("pair-pairing", |a| {
+                a.relay_up = true;
+                a.invitation = Some(crate::secure::Invitation { relay: String::new(), key: [0; 32], secret: [1; 32], name: "Studio Mac".into(), from_mac: true });
+            }),
+        ];
+        for (scene, set) in scenes {
+            let mut a = crate::test_agent();
+            set(&mut a);
+            a.composer.pair.code_shown.set(Some(long_ago));
+            let mut cv = screen();
+            frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+            let d = pair_dress();
+            assert_eq!(cv.get(4, 1000), d.chassis, "{scene}");
+            if scene != "pair-pairing" {
+                // the deck's key: its plate from 707 (the large key's tone), the casing above it
+                assert_eq!(cv.get(360, fp::px(707.) + 4), d.key, "{scene}");
+                assert_eq!(cv.get(360, fp::px(707.) - 2), d.chassis, "{scene}");
+            }
+            picture(&cv, scene);
+        }
+    }
+
+    /// With AGENT_SCREEN_OUT=dir, the screen as dir/SCENE.ppm, to set beside the design's picture.
+    fn picture(cv: &Canvas, scene: &str) {
+        let Ok(dir) = std::env::var("AGENT_SCREEN_OUT") else { return };
+        let mut ppm = format!("P6\n{} {}\n255\n", cv.w, cv.h).into_bytes();
+        for y in 0..cv.h as i32 {
+            for x in 0..cv.w as i32 {
+                let p = cv.get(x, y);
+                ppm.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+            }
+        }
+        std::fs::write(std::path::Path::new(&dir).join(format!("{scene}.ppm")), ppm).unwrap();
+    }
+
+    #[test]
+    fn the_waiting_pairing_screen_draws_only_its_small_ring_and_idle_draws_nothing() {
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut a = crate::test_agent();
+        let t0 = Instant::now() + Duration::from_secs(10);
+        // the code shown long ago, the relay reached: nothing moves, no frame is asked for
+        a.relay_up = true;
+        a.composer.pair.code_shown.set(Some(t0 - Duration::from_secs(5)));
+        let mut cv = screen();
+        frame_at(&a, &mut cv, &f, &fonts, t0);
+        assert_eq!(motion(&a), Motion::Still);
+        // the relay is lost: news, drawn whole once
+        a.relay_up = false;
+        assert_eq!(motion(&a), Motion::Whole);
+        frame_at(&a, &mut cv, &f, &fonts, t0);
+        assert_eq!(motion(&a), Motion::Parts);
+        // a tenth of a second on: the small ring alone, in its own square of the relay's row
+        let t1 = t0 + Duration::from_millis(100);
+        let mut parts = copy(&cv);
+        let shown = super::parts(&a, &mut parts, &f, t1).expect("the parts alone");
+        assert_eq!(shown.len(), 1);
+        let r = shown[0];
+        assert!(r.width() <= 48 && r.height() <= 48, "{r:?}");
+        let row = fp::bounds(tokens::layout::MARGIN, 623.59, FULL, 56.);
+        assert!(inside(r, row), "{r:?} in {row:?}");
+        // what changed lies in it, and the screen is then exactly as if drawn whole at t1
+        let changed = differ(&cv, &parts).expect("the ring turned");
+        assert!(inside(changed, r), "{changed:?} outside {r:?}");
+        let mut whole = screen();
+        frame_at(&a, &mut whole, &f, &fonts, t1);
+        assert_eq!(differ(&parts, &whole), None, "the parts are the whole frame");
+        assert_eq!(motion(&a), Motion::Parts);
+        // with the camera's view the relay's row is under the deck's cut: nothing turns there
+        a.scanning = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        assert_eq!(motion(&a), Motion::Whole);
+        frame_at(&a, &mut cv, &f, &fonts, t1);
+        assert_eq!(motion(&a), Motion::Still);
+    }
+
+    #[test]
+    fn the_code_arrives_in_its_square_and_then_stands() {
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut a = crate::test_agent();
+        a.relay_up = true;
+        let t0 = Instant::now() + Duration::from_secs(10);
+        let mut cv = screen();
+        // shown now: it arrives ring by ring (handset.js `.hs-ring`)
+        frame_at(&a, &mut cv, &f, &fonts, t0);
+        assert_eq!(motion(&a), Motion::Parts);
+        let t1 = t0 + Duration::from_millis(300);
+        let mut parts = copy(&cv);
+        let shown = super::parts(&a, &mut parts, &f, t1).unwrap();
+        let side = tokens::module(360., 4.) * super::super::code::PLATE_MODULES;
+        assert_eq!(shown, vec![fp::bounds(tokens::layout::MARGIN + (FULL - side) / 2., 204., side, side)]);
+        let mut whole = screen();
+        frame_at(&a, &mut whole, &f, &fonts, t1);
+        assert_eq!(differ(&parts, &whole), None, "the parts are the whole frame");
+        // arrived: drawn once more whole in its square, then nothing
+        let t2 = t0 + Duration::from_secs_f32(super::super::code::arrival() + 0.05);
+        assert!(super::parts(&a, &mut parts, &f, t2).is_some());
+        assert_eq!(motion(&a), Motion::Still);
+        let mut rest = screen();
+        frame_at(&a, &mut rest, &f, &fonts, t2 + Duration::from_secs(1));
+        assert_eq!(differ(&parts, &rest), None, "it stands as it arrived");
+    }
+
+    #[test]
+    fn while_it_pairs_only_the_ring_moves() {
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut a = crate::test_agent();
+        a.relay_up = true;
+        a.invitation = Some(crate::secure::Invitation { relay: String::new(), key: [0; 32], secret: [1; 32], name: "Studio Mac".into(), from_mac: true });
+        let t0 = Instant::now();
+        let mut cv = screen();
+        frame_at(&a, &mut cv, &f, &fonts, t0);
+        assert_eq!(motion(&a), Motion::Parts);
+        let t1 = t0 + Duration::from_millis(50);
+        let mut parts = copy(&cv);
+        let shown = super::parts(&a, &mut parts, &f, t1).unwrap();
+        // the ring's own 96 (pair-pairing: 132, 324), 192 device px square
+        assert_eq!(shown, vec![fp::bounds(132., 324., 96., 96.)]);
+        let changed = differ(&cv, &parts).expect("the comet ran on");
+        assert!(inside(changed, shown[0]), "{changed:?}");
+        // and the screen is then exactly as if drawn whole at that time
+        let mut whole = screen();
+        frame_at(&a, &mut whole, &f, &fonts, t1);
+        assert_eq!(differ(&parts, &whole), None, "the parts are the whole frame");
+    }
+
+    #[test]
+    fn while_it_thinks_only_the_ring_where_the_answer_will_stand_is_drawn() {
+        // perf-7: the conversation was drawn whole at every frame while the agent thought (its
+        // comet); with Display's edge over the screen (a voice is live) only the ring moves
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        a.composer.edge_by_display = true;
+        a.home_session = true;
+        a.muted = false;
+        a.lines = vec![(true, "Build a weather application".into())];
+        a.activity = crate::Activity::Thinking;
+        // (it has come in: agent.js's 120 ms and 260 ms are long past)
+        a.composer.ring_in.set(Some(Instant::now() - Duration::from_secs(2)));
+        let mut cv = screen();
+        let t0 = Instant::now();
+        frame_at(&a, &mut cv, &f, &fonts, t0);
+        assert_eq!(motion(&a), Motion::Parts);
+        let RingDrawn { x, y, .. } = a.composer.pending_drawn.get().expect("the ring stands in the window");
+        let t1 = t0 + Duration::from_millis(50);
+        let mut over = copy(&cv);
+        let shown = super::parts(&a, &mut over, &f, t1).unwrap();
+        // its own 48 (96 device px square), at the window's 12 in, where its answer will be
+        assert_eq!(shown, vec![fp::bounds(x, y, PENDING_SIDE, PENDING_SIDE)]);
+        assert_eq!(x, tokens::layout::MARGIN + tokens::layout::PAD);
+        let changed = differ(&cv, &over).expect("the comet ran on");
+        assert!(inside(changed, shown[0]), "{changed:?}");
+        // and the screen is then exactly as if drawn whole at that time (its casing, its
+        // window's corners, its tone)
+        let mut whole = screen();
+        frame_at(&a, &mut whole, &f, &fonts, t1);
+        assert_eq!(differ(&over, &whole), None, "the parts are the whole frame");
+        // a menu over the window, or the conversation scrolling: whole frames
+        a.composer.menu = true;
+        assert_eq!(motion(&a), Motion::Whole);
+        a.composer.menu = false;
+        // done thinking, nothing moves: no frames
+        a.activity = crate::Activity::Listening;
+        a.home_session = false;
+        a.muted = true;
+        a.composer.pending_ring.borrow_mut().hide();
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        assert_eq!(a.composer.pending_drawn.get(), None);
+        assert_eq!(motion(&a), Motion::Still);
+    }
+
+    #[test]
+    fn the_pages_ground_is_what_the_liquid_pours_in() {
+        // the liquid gives way to the agent's page's own casing (main.rs `island_word`)
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut a = crate::test_agent();
+        let mut cv = screen();
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        assert_eq!(cv.get(4, 800), page_ground(false));
+        a.saved.peer = Some([9; 32]);
+        a.composer = Composer::new();
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        assert_eq!(cv.get(4, 800), page_ground(true));
+    }
+
+    #[test]
+    fn the_ring_of_dust_stays_while_the_keyboard_is_up() {
+        // agent-app-typing: the ring at 16, 64, 128 across over "Ask," with the keyboard up
+        // (design-parity-6: it was hidden, under room for keys round 35 took away)
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        a.composer.typing = true;
+        a.composer.kb.set(motion::Slide::at(1.));
+        a.composer.kb_on.set(true);
+        let mut cv = screen();
+        draw(&a, &mut cv, &f, &fonts, Instant::now());
+        picture(&cv, "agent-app-typing");
+        assert_eq!(a.composer.first(&f).ring, 64.);
+        let ground = fp::look().opposite.chassis;
+        let ring = fp::bounds(tokens::layout::MARGIN + FIRST_INSET, 64., FIRST_SIDE, FIRST_SIDE);
+        let dust = (ring.y0..ring.y1).flat_map(|y| (ring.x0..ring.x1).map(move |x| (x, y))).filter(|&(x, y)| cv.get(x, y) != ground).count();
+        assert!(dust > 1000, "{dust} grains' pixels");
+        // nothing over the window's top
+        assert!((0..fp::px(WINDOW_TOP)).all(|y| (0..720).all(|x| cv.get(x, y) == ground)));
+    }
+
+    /// What a frame costs on this Mac, whole and its moving part alone: the waiting pairing
+    /// screen (its small ring) and the thinking conversation (the ring where the answer will
+    /// stand). `cargo test --release -p agent alone_cost -- --nocapture`.
+    #[test]
+    fn the_moving_parts_alone_cost_a_fraction_of_the_whole_screen() {
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let waiting = crate::test_agent();
+        waiting.composer.pair.code_shown.set(Some(Instant::now() - Duration::from_secs(5)));
+        let mut thinking = crate::test_agent();
+        thinking.saved.peer = Some([9; 32]);
+        thinking.composer.edge_by_display = true;
+        (thinking.home_session, thinking.muted) = (true, false);
+        thinking.lines = vec![(true, "Build a weather application".into())];
+        thinking.activity = crate::Activity::Thinking;
+        thinking.composer.ring_in.set(Some(Instant::now() - Duration::from_secs(2)));
+        let mut speaking = crate::test_agent();
+        speaking.saved.peer = Some([9; 32]);
+        speaking.composer.edge_by_display = true;
+        (speaking.activity, speaking.speaking, speaking.out_level) = (crate::Activity::Speaking, true, 0.7);
+        for (screen_is, a, part) in [("pairing screen", &waiting, "its small ring"), ("thinking conversation", &thinking, "its ring"), ("first words, speaking", &speaking, "the ring over them")] {
+            let mut cv = screen();
+            let runs = 40;
+            let mut whole = Vec::new();
+            for _ in 0..runs {
+                let t = Instant::now();
+                frame_at(a, &mut cv, &f, &fonts, t);
+                whole.push(t.elapsed());
+            }
+            let mut parts = Vec::new();
+            let mut area = 0;
+            for _ in 0..runs {
+                let t = Instant::now();
+                let shown = super::parts(a, &mut cv, &f, t).unwrap();
+                parts.push(t.elapsed());
+                area = shown.iter().map(|r| r.width() * r.height()).sum::<i32>();
+            }
+            whole.sort();
+            parts.sort();
+            let (w, p) = (whole[runs / 2], parts[runs / 2]);
+            println!("{screen_is} on this Mac: whole frame {w:?}, {part} alone {p:?} (medians of {runs}); presented {area} px a frame, not 1,152,000");
+            assert!(p < w, "{screen_is}: whole {w:?}, parts {p:?}");
+            // what Display composes a frame: a small part of the screen (the ring over the first
+            // words, 256 device px square, is the largest: under 6 %)
+            assert!(area * 100 < 6 * 720 * 1600, "{screen_is}: {area} px");
+        }
+    }
+
+    #[test]
+    fn while_it_speaks_over_the_first_words_only_that_ring_is_drawn() {
+        // the ring over the first words with the agent's voice in it (it speaks before anything
+        // was asked here): its own 128 square, exactly as a whole frame draws it
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        a.composer.edge_by_display = true;
+        (a.activity, a.speaking, a.out_level) = (crate::Activity::Speaking, true, 0.7);
+        let mut cv = screen();
+        let t0 = Instant::now();
+        frame_at(&a, &mut cv, &f, &fonts, t0);
+        assert_eq!(motion(&a), Motion::Parts);
+        let at = a.composer.first_drawn.get().expect("the ring over the first words");
+        assert_eq!((at.x, at.side), (tokens::layout::MARGIN + FIRST_INSET, FIRST_SIDE));
+        let t1 = t0 + Duration::from_millis(50);
+        let mut over = copy(&cv);
+        let shown = super::parts(&a, &mut over, &f, t1).unwrap();
+        assert_eq!(shown, vec![fp::bounds(at.x, at.y, FIRST_SIDE, FIRST_SIDE)]);
+        let changed = differ(&cv, &over).expect("the voice moved it");
+        assert!(inside(changed, shown[0]), "{changed:?}");
+        let mut whole = screen();
+        frame_at(&a, &mut whole, &f, &fonts, t1);
+        assert_eq!(differ(&over, &whole), None, "the parts are the whole frame");
+        // 256 device px square: about 6 % of the screen, not all of it
+        assert!(shown[0].width() * shown[0].height() * 100 < 6 * 720 * 1600);
+    }
+
+    #[test]
+    fn a_finger_taken_away_leaves_no_key_down_and_nothing_held() {
+        // focus lost with a finger on the screen (Home's gesture took the touch): no lift comes
+        let f = Typography::load();
+        let mut a = crate::test_agent();
+        let (kx, ky, kw, kh) = foot_key();
+        a.touch_down(fp::px(kx + kw / 2.), fp::px(ky + kh / 2.), 1_000, &f);
+        assert_eq!(a.composer.press, Some(Press::Foot));
+        a.dirty = false;
+        a.let_go();
+        assert_eq!(a.composer.press, None);
+        assert!(a.composer.touch.is_none());
+        assert!(a.dirty, "drawn again without the key down");
+        // the conversation held by a finger: let go as by a lift with no speed
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        a.lines = (0..30).map(|i| (i % 2 == 0, format!("line {i} of a long conversation"))).collect();
+        let fonts = Fonts::load();
+        let mut cv = screen();
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        let (x, y) = (fp::px(180.), fp::px(300.));
+        a.touch_down(x, y, 1_000, &f);
+        assert!(a.composer.touch.is_some_and(|t| t.scrolling));
+        for i in 1..6 {
+            a.touch_move(x, y + fp::px(12. * i as f32), 1_000 + 8_000 * i as u64);
+        }
+        assert!(a.composer.log.borrow().scroll.tracking());
+        a.let_go();
+        assert!(a.composer.touch.is_none());
+        assert!(!a.composer.log.borrow().scroll.tracking(), "not held when it comes back");
+    }
+
+    #[test]
+    fn the_small_ring_turns_only_where_it_can_be_seen() {
+        // its square, not its row's top, decides: a row that begins over the cut but whose ring
+        // stands under it asks for no frames
+        let at = |relay: f32| PairDrawn { mode: Pairing::Code, plate: 204., high: 291.59, relay, row: 56., cut: Some(703.), spinning: true, code_whole: true };
+        assert!(at(623.59).spinner_seen());
+        assert!(!at(690.).spinner_seen());
+        assert!(!at(706.).spinner_seen());
+        assert!(!PairDrawn { spinning: false, ..at(623.59) }.spinner_seen());
+    }
+
+    #[test]
+    fn a_ring_put_away_while_its_voice_still_falls_asks_for_no_frames() {
+        // round 4 review: the ring where the answer will stand, put away the moment the agent
+        // has said it, kept its voice's last level (nothing moved it on while it was away) and
+        // with it `lively`: the conversation was drawn whole at every frame from then on
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        a.lines = vec![(true, "Build a weather application".into())];
+        a.composer.ring_in.set(Some(Instant::now() - Duration::from_secs(2)));
+        (a.activity, a.speaking, a.out_level) = (crate::Activity::Speaking, true, 1.);
+        let mut cv = screen();
+        for _ in 0..8 {
+            frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+            std::thread::sleep(Duration::from_millis(17));
+        }
+        assert!(a.composer.pending_ring.borrow().dust.lively());
+        // said: the ring goes with the next frame, its voice still falling off
+        (a.activity, a.speaking, a.out_level) = (crate::Activity::Listening, false, 0.);
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        assert_eq!(motion(&a), Motion::Still, "idle after the answer: no frames");
+        // the same for the ring over the first words, put away while you talk here
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        (a.activity, a.speaking, a.out_level) = (crate::Activity::Speaking, true, 1.);
+        for _ in 0..8 {
+            frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+            std::thread::sleep(Duration::from_millis(17));
+        }
+        assert!(a.composer.first_ring.borrow().dust.lively());
+        (a.activity, a.speaking, a.out_level) = (crate::Activity::Listening, false, 0.);
+        (a.home_session, a.muted) = (true, false);
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        // (Display's edge carries the voice now; this screen's own sides are not drawn)
+        a.composer.sides_off.set(true);
+        assert_eq!(motion(&a), Motion::Still, "the first ring away while you talk: no frames");
     }
 }

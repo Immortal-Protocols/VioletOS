@@ -1,7 +1,12 @@
 //! Settings as Faceplate draws it (os/apps/settings.js): the pages are data, drawn by one
-//! function. The first page lists what VioletOS can set; "Appearance" gathers every choice
-//! of the reference's review panel (HANDOFF section 0, "Appearance on the handset"), each
-//! taking effect at once and kept in the shared settings (violet::faceplate::look).
+//! function. The first page lists what VioletOS can set, in the reference's order: Look,
+//! Colours, Display, Home screen and Sound and touch hold every choice of the reference's
+//! review panel (HANDOFF section 0, "Appearance on the handset") where the reference's own
+//! pages put them, each taking effect at once and kept in the shared settings
+//! (violet::faceplate::look). The choices only the review panel has (the tone of the agent's
+//! screen, the Recorder's keys, how Home makes room for search) stand at the end of the page
+//! of their kind. Withdrawn choices (the accent key, round 29; the island, round 31) have no
+//! row.
 //!
 //! The pages the phone had and Faceplate did not (design fcf999b, os/apps/handset.js) are
 //! pages of the same menu: Phone Link, Passcode, Date and time, Power, About and
@@ -59,13 +64,10 @@ pub enum Action {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Page {
     Root,
-    Appearance,
     Look,
     Colours,
-    Icons,
+    /// "Home screen".
     Home,
-    AgentLook,
-    Parts,
     Agent,
     Display,
     Sound,
@@ -80,24 +82,22 @@ pub enum Page {
     App,
 }
 
-const PAGES: [Page; 17] = [
-    Page::Appearance,
+/// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
+/// pages handset.js adds: its own pages keep the place of the ones they replace).
+const PAGES: [Page; 13] = [
+    Page::Agent,
+    Page::Apps,
+    Page::Display,
     Page::Look,
     Page::Colours,
-    Page::Icons,
     Page::Home,
-    Page::AgentLook,
-    Page::Parts,
-    Page::Agent,
-    Page::Display,
     Page::Sound,
     Page::Battery,
-    Page::Link,
     Page::Passcode,
     Page::Time,
-    Page::Power,
     Page::About,
-    Page::Apps,
+    Page::Link,
+    Page::Power,
 ];
 
 /// What a touch on a row or a field does.
@@ -107,6 +107,9 @@ enum Act {
     Open(Page),
     System(Section),
     Set(&'static str, String),
+    /// A switch on a setting of the look: thrown, the setting takes the other value (`on` when
+    /// it stands at `off`, and back). Dark appearance, Touch signals, Reduce motion.
+    Switch { key: &'static str, on: &'static str, off: &'static str },
     UsePreset(usize),
     SavePreset,
     DropPreset(String),
@@ -204,6 +207,23 @@ fn seg(key: &'static str, label: &'static str, caption: Option<&'static str>) ->
     Part::Seg { key, label, options: options(key), caption }
 }
 
+/// A row with a switch on a setting of the look: on while it stands at `on`.
+fn switch(label: &'static str, caption: Option<&'static str>, key: &'static str, on: &'static str, off: &'static str) -> (Row, Act) {
+    let row = Row::new(label).trail(Trail::Switch(if fp::look().settings.is(key, on) { 1.0 } else { 0.0 }));
+    (if let Some(c) = caption { row.caption(c) } else { row }, Act::Switch { key, on, off })
+}
+
+/// The relay the agent reaches its Mac through, as a host name: the shared setting "relay"
+/// when it names one, else the agent's built-in one (apps/open/agent/src/main.rs `RELAY`).
+pub fn relay_host(setting: &str) -> String {
+    let relay = match setting.trim() {
+        "" | "error" | "default" => option_env!("VIOLET_AGENT_RELAY").unwrap_or("https://relay.chariots.sh"),
+        s => s,
+    };
+    let host = relay.split("://").last().unwrap_or(relay);
+    host.trim_end_matches('/').to_string()
+}
+
 /// One of several as a list of low rows, the chosen one checked (`pick` in the reference).
 fn pick(key: &'static str, label: &'static str, names: impl Iterator<Item = String>, chosen: &str) -> Part {
     let rows = names
@@ -231,13 +251,9 @@ fn look_name(s: &Settings) -> String {
 fn title(page: Page) -> &'static str {
     match page {
         Page::Root => "Settings",
-        Page::Appearance => "Appearance",
         Page::Look => "Look",
         Page::Colours => "Colours",
-        Page::Icons => "Icons",
-        Page::Home => "Home",
-        Page::AgentLook => "Agent",
-        Page::Parts => "Parts",
+        Page::Home => "Home screen",
         Page::Agent => "Agent",
         Page::Display => "Display",
         Page::Sound => "Sound and touch",
@@ -266,6 +282,10 @@ fn the_app(st: &Status) -> Option<(usize, &pages::Installed)> {
     st.installed.iter().enumerate().find(|(_, a)| &a.name == name)
 }
 
+/// The ways dots melt into lines as Home screen offers them (settings.js `home`): the phone's
+/// look also knows "slats", which the reference's page does not offer.
+const JOIN: &[&str] = &["dots", "chosen", "slots", "strokes", "lines"];
+
 /// The keys of the switches of "It may use", for their glide (`seg_at`).
 const MAY_KEYS: [&str; pages::MAY.len()] = ["may:net", "may:location", "may:mic", "may:camera", "may:bluetooth", "may:install-apps"];
 
@@ -291,16 +311,20 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 lamps: Vec::new(),
                 label: None,
                 rows: vec![
-                    nav("Agent", "mic", if st.shield_linked { "Linked" } else { "Open" }.into(), Act::Open(Page::Agent)),
+                    // (settings.js: the agent On or Off; on the phone it always answers the power key)
+                    nav("Agent", "mic", "On".into(), Act::Open(Page::Agent)),
                     nav("Applications", "grid", st.installed.len().to_string(), Act::Open(Page::Apps)),
                 ],
             },
+            // (settings.js `root`: Look, Colours, Display, Home screen, Sound and touch)
             Part::Rows {
                 lamps: Vec::new(),
                 label: None,
                 rows: vec![
-                    nav("Appearance", "sliders", look_name(s), Act::Open(Page::Appearance)),
+                    nav("Look", "sliders", look_name(s), Act::Open(Page::Look)),
+                    nav("Colours", "contrast", preset_name(s), Act::Open(Page::Colours)),
                     nav("Display", "sun", String::new(), Act::Open(Page::Display)),
+                    nav("Home screen", "home", s.get("home").into(), Act::Open(Page::Home)),
                     nav("Sound and touch", "volume", String::new(), Act::Open(Page::Sound)),
                 ],
             },
@@ -332,101 +356,109 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 ],
             },
         ],
-        // Every choice of the reference's review panel, in the order of the handoff's table.
-        Page::Appearance => vec![Part::Rows {
-            lamps: Vec::new(),
-            label: None,
-            rows: vec![
-                nav("Look", "sliders", look_name(s), Act::Open(Page::Look)),
-                nav("Colours", "contrast", preset_name(s), Act::Open(Page::Colours)),
-                nav("Icons", "grid", s.get("iconTheme").into(), Act::Open(Page::Icons)),
-                nav("Home", "home", s.get("home").into(), Act::Open(Page::Home)),
-                nav("Agent", "mic", s.get("agentForm").into(), Act::Open(Page::AgentLook)),
-                nav("Parts", "keys", s.get("switchStyle").into(), Act::Open(Page::Parts)),
-            ],
-        }],
+        // settings.js `look` (round 35, with handset.js): the looks, the parts of a look, the
+        // icons, the switch and the agent at the top. Then the two choices of the review panel
+        // that no page of the reference has: the tone of the agent's screen, Recorder's keys.
         Page::Look => {
             let mut names: Vec<String> = Settings::looks().map(String::from).collect();
             if s.look == "own" {
                 names.push("your own".into());
             }
             vec![
-                pick("look", "Look", names.into_iter(), &look_name(s)),
+                pick("look", "Looks", names.into_iter(), &look_name(s)),
                 seg("corner", "Corners", None),
                 seg("typeScale", "Type", Some("Small: every style one step down, the name of a screen a little less. Large: very large beside very small.")),
                 seg("keys", "Large keys", Some("Centre: icon and word in the middle. Split: the word at the left, the icon at the right.")),
                 seg("density", "Keys and rows inside applications", Some("Compact: the large keys at the foot of a screen are a third lower. Home stays as it is.")),
+                rows(None, vec![(Row::new("Colours").value(preset_name(s)).trail(Trail::Chevron), Act::Open(Page::Colours))]),
+                seg("tones", "First tile on Home", Some("Lead: the first tile is black.")),
                 seg("fullIcon", "Picture on a full-width tile", None),
-                seg("depth", "Dark", Some("Lifted: the casing one step lighter, stone instead of night.")),
+                seg("depth", "Dark appearance", Some("Lifted: the casing one step lighter, stone instead of night.")),
+                seg("iconTheme", "Icons", None),
+                seg("pixelGrid", "Pixel grid", Some("Fine: a grid twice as large, lines of one pixel. Coarse: the grid of the dots.")),
+                pick("notesIcon", "The picture of Notes", options("notesIcon").iter().map(|o| o.to_string()), s.get("notesIcon")),
+                pick("switchStyle", "Switch", options("switchStyle").iter().map(|o| o.to_string()), s.get("switchStyle")),
+                pick("agentForm", "The agent at the top", options("agentForm").iter().map(|o| o.to_string()), s.get("agentForm")),
+                seg("agentDrop", "The agent\u{2019}s liquid", Some("The black liquid the agent\u{2019}s screen is pulled out of. Side: beside the power key. Top: over the front camera, pulled down.")),
+                seg("edgeRows", "The agent\u{2019}s edge", Some("The rows of dots in the top corners while the agent is there. Two rows, or three that thin out toward the screen.")),
+                Part::Note("Edge: two rows of fine dots along the edge in the two top corners, the agent at the left in orange, you at the right; a voice runs along them. Voices: two voices, left and right. Or one line, or one figure of fine points that a voice runs over: a sphere, a ring of dust, a ball in halftone."),
+                // (the review panel's, HANDOFF section 0: no page of the reference has them)
+                seg("agentShade", "The tone of its screen", None),
+                seg("recKeys", "Recorder keys", None),
             ]
         }
+        // settings.js `colours`: the presets, the two ramps, what they are, keep and remove
         Page::Colours => {
             let own = s.presets().into_iter().find(|p| !p.fixed && s.wears(p));
             let mut keep = vec![(Row::new("Keep these colours as a preset").icon("plus"), Act::SavePreset)];
             if let Some(p) = own {
                 keep.push((Row::new(format!("Remove “{}”", p.name)).icon("trash"), Act::DropPreset(p.name)));
             }
-            // (the first five parts stand as on the reference's own page "Colours")
             vec![
                 Part::Presets { label: "Presets" },
                 Part::Ramp { key: "ground", label: "Ground" },
                 Part::Ramp { key: "box", label: "Boxes" },
                 Part::Note("The ground is what every screen stands on. The boxes are what is set into it: tiles, keys, rows, fields, the keyboard. Each is a step of the theme’s grey, from the lightest to the darkest; the first field is the theme’s own. Print and pictures take the tone that reads on it."),
                 rows(None, keep),
-                seg("tones", "First tile on Home", Some("Lead: the first tile is black.")),
-                Part::Themes { label: "Theme" },
-                seg("appearance", "Appearance", None),
             ]
         }
-        Page::Icons => vec![
-            seg("iconTheme", "Icon theme", None),
-            seg("pixelGrid", "Pixel grid", Some("Fine: a grid twice as large, lines of one pixel. Coarse: the grid of the dots.")),
-            pick("notesIcon", "The picture of Notes", options("notesIcon").iter().map(|o| o.to_string()), s.get("notesIcon")),
-            seg("dots", "Shape of a dot", Some("Every dot of every icon. A dot always keeps a gap to its neighbours.")),
-            // "Where dots sit" (grid or free) is left out: free placement is not built on the handset.
-            pick("join", "Dots that melt into lines", options("join").iter().map(|o| o.to_string()), s.get("join")),
-            Part::Note("Dots side by side may become one line, as thick and as round as a dot. Chosen: each icon as suits it. Slots: along rows. Slats: down columns. Strokes: only long runs. Lines: every run."),
-            seg("icons", "Small icons", Some("In dots like the application icons, or drawn as lines.")),
-            seg("motion", "Home icons move", Some("Always: an icon plays, comes to rest, and plays again after three seconds.")),
-        ],
+        // settings.js `home` ("Home screen"). "Where dots sit" (grid or free) is left out: free
+        // placement is not built on the handset. Then the review panel's own choice of how
+        // Home makes room for search.
         Page::Home => vec![
-            seg("searchBar", "The search field", Some("Pull: Home is tiles alone; pull it down and the field comes. Always: the field stands above the tiles.")),
-            seg("searchMove", "How Home makes room for search", None),
             seg("home", "Layout", Some("Bento: tiles of the size you give each one (hold a tile on Home). Index: every application a row.")),
-            // (round 26, settings.js `home`: the phone's `topEdge` and `accentKey` had no row)
+            seg("searchBar", "Search field", Some("Pull: Home is tiles alone; pull it down and the field comes. Always: the field stands above the tiles.")),
             seg("topEdge", "The top edge", Some("What passes under the status bar is out of focus. Glass: nothing but that. Frost: the ground\u{2019}s tone thinly over it as well.")),
-            seg("accentKey", "The accent key", Some("The key that makes something. Plain: one colour. Grain: lit from its corner, with a grain. Live: the grain is never still.")),
-            // "Status bar" (on or off) is left out: the band is drawn by Display, not by applications.
+            seg("dots", "Shape of a dot", Some("Every dot of every icon. A dot always keeps a gap to its neighbours.")),
+            Part::Seg { key: "join", label: "Dots melt into lines", options: JOIN, caption: Some("Dots side by side may become one line, as thick and as round as a dot. Chosen: each icon as suits it. Slots: along rows. Strokes: only long runs. Lines: every run.") },
+            seg("icons", "Small icons", Some("In dots like the application icons, or drawn as lines.")),
+            seg("motion", "Icon motion", Some("Always: an icon plays, comes to rest, and plays again after three seconds.")),
+            seg("searchMove", "How Home makes room for search", None),
         ],
-        Page::AgentLook => vec![
-            seg("agentLook", "Its voice is drawn as", Some("The agent is orange. Your own voice is ink.")),
-            // (round 20: the edge is the form, motes are gone; the reference's order)
-            pick("agentForm", "At the top it is", ["edge", "voices", "line", "orb", "ring", "grain"].iter().map(|o| o.to_string()), s.get("agentForm")),
-            // (round 27, settings.js `look`: the edge's rows, right after the form at the top)
-            seg("agentDrop", "The agent\u{2019}s liquid", Some("The black liquid the agent\u{2019}s screen is pulled out of. Side: beside the power key. Top: over the front camera, pulled down.")),
-            seg("edgeRows", "The agent\u{2019}s edge", Some("The rows of dots in the top corners while the agent is there. Two rows, or three that thin out toward the screen.")),
-            // (round 22, settings.js at 8727d28: the island, right after the form at the top)
-            seg("agentIsle", "The island", Some("What stands in the middle of the top edge while the agent is there. Word: a lamp and a word for what it is doing. Tab: a grip hanging from the edge. Hidden: nothing until there is an answer. Line: one line that grows with a voice.")),
-            Part::Note("Edge: two rows of fine dots along the edge in the two top corners, the agent at the left in orange, you at the right; a voice runs along them. Voices: two voices, left and right. Or one line, or one figure of fine points that a voice runs over: a sphere, a ring of dust, a ball in halftone."),
-            seg("agentShade", "The tone of its screen", None),
+        // settings.js `agent` with handset.js's "Your Mac". The phone's agent always answers
+        // the power key (there is no switch that could turn it off), and it has no voices to
+        // choose and no permissions of its own here: those rows are left out.
+        Page::Agent => {
+            let mac = if st.agent_paired {
+                vec![(Row::new("Your Mac").caption("Paired"), Act::OpenAgent, Lamp::On), (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None)]
+            } else {
+                vec![
+                    (Row::new("Pair with your Mac").icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None),
+                    (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None),
+                ]
+            };
+            vec![
+                rows(None, vec![(Row::new("Agent").caption("Answers when the power key is pressed twice"), Act::None)]),
+                lit(Some("Your Mac"), mac),
+                Part::Rows {
+                    lamps: Vec::new(),
+                    label: Some("Summon"),
+                    rows: vec![info("Power key", "press twice"), info("Send it away", "press twice again"), (Row::new("Try it now"), Act::TryAgent)],
+                },
+                seg("agentLook", "Its voice is drawn as", Some("The agent is orange, at the left of the band. Your own voice is ink, at the right.")),
+            ]
+        }
+        // settings.js `display`: the brightness, dark appearance, the theme. "Adapt to the light"
+        // is left out (VioletOS reads no light sensor), as are the typeface (the handset
+        // carries one) and the status bar (Display draws the band, not an application).
+        Page::Display => vec![
+            Part::Slider { key: "brightness", glyph: "sun" },
+            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
+            Part::Themes { label: "Theme" },
         ],
-        Page::Parts => vec![
-            seg("switchStyle", "Switch", None),
-            rows(None, vec![(Row::new("Shown here").trail(Trail::Switch(1.0)), Act::None)]),
-            // "Typeface" is left out: the handset carries one face.
-            seg("recKeys", "Recorder keys", None),
+        // settings.js `sound`: the volume, touch signals and reduced motion. "Key click" is left
+        // out: the system's click is played by the one sound service and would stop a sound
+        // that is playing.
+        Page::Sound => vec![
+            Part::Slider { key: "volume", glyph: "volume" },
+            rows(
+                None,
+                vec![
+                    switch("Touch signals", Some("The handset answers a press with a tap"), "haptics", "on", "off"),
+                    switch("Reduce motion", Some("Parts change place without moving"), "reduce", "on", "off"),
+                ],
+            ),
         ],
-        Page::Agent => vec![
-            rows(None, vec![(Row::new("Agent").caption("Answers when the power key is pressed twice"), Act::None)]),
-            Part::Rows {
-                lamps: Vec::new(),
-                label: Some("Summon"),
-                rows: vec![info("Power key", "press twice"), info("Send it away", "press twice again"), (Row::new("Try it now"), Act::TryAgent)],
-            },
-            rows(None, vec![(Row::new("Open Agent").trail(Trail::Chevron), Act::OpenAgent)]),
-        ],
-        Page::Display => vec![Part::Slider { key: "brightness", glyph: "sun" }],
-        Page::Sound => vec![Part::Slider { key: "volume", glyph: "volume" }],
         Page::Battery => {
             let charge = if st.battery >= 0 { format!("{}%", st.battery) } else { "Unavailable".into() };
             let source = if st.charge.is_empty() || st.charge == "none" { "Battery".to_string() } else { st.charge.clone() };
@@ -827,7 +859,9 @@ impl Notice {
     }
 
     pub fn draw(&self, cv: &mut Canvas, f: &Typography) {
-        parts::notice(cv, f, &self.heading, &self.message, None, false, self.top());
+        // on its way, on whole device pixels, its words moved with it (no shimmer)
+        let top = fp::snap(self.top());
+        cv.shifted(fp::px(top) - fp::px(parts::NOTICE_TOP), |cv| parts::notice(cv, f, &self.heading, &self.message, None, false, top));
     }
 }
 
@@ -890,14 +924,19 @@ impl Dialog {
     pub fn draw(&self, cv: &mut Canvas, f: &Typography) {
         let p = {
             let mut rise = self.rise.borrow_mut();
-            rise.advance(Instant::now());
+            rise.advance(violet::frame::time());
             rise.value.clamp(0.0, 1.0)
         };
         let g = fp::g();
         let scrim = g.scrim;
         cv.round_rect_alpha(cv.bounds(), 0.0, scrim, (scrim >> 24) as f32 / 255.0 * p.min(1.0));
         let (top, keys) = self.frames(f);
-        let drop = (1.0 - p) * (H - top);
+        // on its way, on whole device pixels, its words moved with it (no shimmer)
+        let drop = fp::snap((1.0 - p) * (H - top));
+        cv.shifted(fp::px(drop), |cv| self.draw_at(cv, f, top, keys, drop));
+    }
+
+    fn draw_at(&self, cv: &mut Canvas, f: &Typography, top: f32, keys: [f32; 2], drop: f32) {
         let x = layout::MARGIN;
         let bx = fp::b();
         let plate = self.plate_height(f);
@@ -1023,6 +1062,10 @@ pub struct Menu {
     app: Option<String>,
     /// The steps of the bar under the finger, felt (slider.js).
     notches: fp::feel::Notches,
+    /// The last `tick` found nothing to draw but the offer's film (no key typed or repeating, no
+    /// letter going, no lamp blinking, no notice, no list or keyboard on its way): its next
+    /// frame may be drawn in the film's rows alone (`film_rows`).
+    film_alone: bool,
 }
 
 struct Down {
@@ -1067,6 +1110,7 @@ impl Menu {
             presses: parts::Presses::default(),
             app: None,
             notches: fp::feel::Notches::default(),
+            film_alone: false,
         }
     }
 
@@ -1197,12 +1241,34 @@ impl Menu {
         self.presses.travel(h.finish(), held)
     }
 
+    /// Only the offer's film has a new frame: nothing else moves, is typed or blinks (the
+    /// keyboard may stand open and still: the search that found nothing is usually still being
+    /// typed).
+    pub fn film_only(&self) -> bool {
+        self.film_alone && self.offer.borrow().changed() && !self.animating()
+    }
+
+    /// perf-8: the rows the offer's film stands in, when its next frame is all there is to draw
+    /// (`film_only`, and no dialog or notice over the page): the film square at the screen's
+    /// width, inside the list's window, empty when it is out of sight. The frame is then drawn
+    /// in these rows alone and only they are shown, 64 rows twelve times a second instead of
+    /// the whole screen. None: draw the whole screen.
+    pub fn film_rows(&self, st: &Status) -> Option<violet::Rect> {
+        if !self.film_only() || self.dialog.is_some() || self.closing.is_some() || self.notice.is_some() || !self.adding(st) {
+            return None;
+        }
+        let (top, bottom) = self.window(st);
+        // (the bar is the list's one part, at its top: `adding`)
+        let film = parts::offer_film(layout::MARGIN, top - fp::snap(self.scroll()));
+        let rows = |y0: i32, y1: i32| violet::Rect::new(0, y0, violet::W as i32, y1);
+        Some(rows(film.y0, film.y1).intersect(rows(fp::px(top), fp::px(bottom))))
+    }
+
     pub fn animating(&self) -> bool {
         self.presses.moving()
             || self.moving.borrow().values().any(Motion::moving)
             || self.keys.moving()
             || self.list.moving()
-            || self.offer.borrow().playing()
             || self.dialog.as_ref().is_some_and(|(d, _)| d.moving())
             || self.closing.is_some()
             || self.notice.as_ref().is_some_and(Notice::moving)
@@ -1211,7 +1277,8 @@ impl Menu {
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
     /// True when the screen needs drawing; `wait` says how long it may sleep at most.
     pub fn tick(&mut self) -> bool {
-        let now = Instant::now();
+        // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
+        let now = violet::frame::time();
         // a notice comes and goes on the glide; while it stands nothing is drawn for it
         let mut noticed = self.notice.as_mut().is_some_and(|n| n.step(now));
         if self.notice.as_ref().is_some_and(Notice::gone) {
@@ -1227,9 +1294,11 @@ impl Menu {
         }
         // a busy lamp steps twice a second: one frame then, none between
         let blinked = self.blinking.get() && blink_lit() != self.blink_drawn.get();
+        // the offer's film: a frame when it steps, 12 a second, not every frame (perf-8)
+        let filmed = self.offer.borrow().changed();
         let thrown = self.list.moving();
         if thrown {
-            self.list.step(Instant::now());
+            self.list.step(now);
             let at = self.list.offset();
             if let Some(page) = self.stack.last_mut() {
                 page.1 = at;
@@ -1237,24 +1306,30 @@ impl Menu {
         }
         let rising = self.keys.moving();
         if rising {
-            self.keys.advance(Instant::now());
+            self.keys.advance(now);
         }
-        if !self.typing {
-            return thrown || rising || blinked || noticed;
-        }
-        let (keys, redraw) = self.keys.tick();
-        let typed = !keys.is_empty();
-        for key in keys {
-            self.key(key);
-        }
-        typed || redraw || rising || blinked || noticed
+        let (typed, redraw) = if self.typing {
+            let (keys, redraw) = self.keys.tick();
+            let typed = !keys.is_empty();
+            for key in keys {
+                self.key(key);
+            }
+            (typed, redraw)
+        } else {
+            (false, false)
+        };
+        let others = typed || redraw || rising || blinked || noticed || thrown;
+        self.film_alone = filmed && !others;
+        others || filmed
     }
 
     pub fn wait(&self) -> Option<std::time::Duration> {
         let keys = self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(Instant::now()));
         let blink = self.blinking.get().then(blink_due);
         let notice = self.notice.as_ref().and_then(|n| n.due(Instant::now()));
-        [keys, blink, notice].into_iter().flatten().min()
+        // the offer's film, when it steps (perf-8)
+        let film = self.offer.borrow().next_change();
+        [keys, blink, notice, film].into_iter().flatten().min()
     }
 
     /// True once after a page was opened, false once after one was left.
@@ -1353,7 +1428,7 @@ impl Menu {
         let mut moving = self.moving.borrow_mut();
         let m = moving.entry(key).or_insert_with(|| Motion::at(chosen as f32));
         m.aim(chosen as f32);
-        m.advance(Instant::now(), &spring::SNAP, 0.002);
+        m.advance(violet::frame::time(), &spring::SNAP, 0.002);
         m.value
     }
 
@@ -1382,9 +1457,19 @@ impl Menu {
         let (tops, _) = self.place(&list);
         let clip = cv.clip();
         cv.set_clip(clip.intersect(fp::bounds(x, top, FULL, bottom - top)));
+        // the list stands at its offset on whole device pixels, its words moved with it
+        // (diag-look: they stepped a logical pixel at a time against their boxes)
+        let off = fp::snap(self.scroll());
+        cv.shifted(-fp::px(off), |cv| {
         for (n, (part, at)) in list.iter().zip(&tops).enumerate() {
-            let y = top + at - self.scroll();
+            let y = top + at - off;
             if y > bottom || y + self.height(part) < top {
+                if matches!(part, Part::Offer) {
+                    // (out of sight its film's frame counts as drawn: it asks for no frames)
+                    let mut clock = self.offer.borrow_mut();
+                    clock.track(Some(self.search.trim()));
+                    clock.frame();
+                }
                 continue;
             }
             match part {
@@ -1399,6 +1484,7 @@ impl Menu {
                         .iter()
                         .map(|(r, act)| match act {
                             Act::Shield(to) => r.clone().trail(Trail::Switch(self.seg_at("shield", !*to as usize))),
+                            Act::Switch { key, on, .. } => r.clone().trail(Trail::Switch(self.seg_at(key, s.is(key, on) as usize))),
                             Act::Relay(to) => r.clone().trail(Trail::Switch(self.seg_at("relay", !*to as usize))),
                             Act::May(k, to) => r.clone().trail(Trail::Switch(self.seg_at(MAY_KEYS[*k], !*to as usize))),
                             _ => r.clone(),
@@ -1567,6 +1653,7 @@ impl Menu {
                 }
             }
         }
+        });
         if !list.iter().any(|p| matches!(p, Part::Offer)) {
             self.offer.borrow_mut().track(None);
         }
@@ -1756,7 +1843,7 @@ impl Menu {
             // (a choice, a switch: what changes is the choice itself, not the row)
             self.pressed = self
                 .hit(st, x, y)
-                .filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::Relay(_) | Act::May(..) | Act::Choose(..)))
+                .filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::Relay(_) | Act::May(..) | Act::Choose(..)))
                 .map(|(n, i, _)| (n, i));
             // a strong or accent key is felt as it goes down (fp-button)
             if let Some((n, _)) = self.pressed {
@@ -1908,6 +1995,10 @@ impl Menu {
                 self.keys_go_with_the_page();
                 Some(Action::System(section))
             }
+            Act::Switch { key, on, off } => {
+                look::set(key, if fp::look().settings.is(key, on) { off } else { on });
+                None
+            }
             Act::Set(key, value) => {
                 if !(key == "look" && value == "your own") {
                     look::set(key, &value);
@@ -1947,9 +2038,12 @@ impl Menu {
                 None
             }
             Act::AskPowerOff => {
-                // (the design brings the power sheet here, held for three seconds; that sheet
-                // is deferred, so until it is built the row asks as every irreversible step does)
-                self.dialog = Some((Dialog::new("Power off?", "", "Power off", Tone::Fault), Action::PowerOff));
+                // handset.js `poweroff`: the same sheet the held power key brings (Home's; to
+                // power off is to slide). A system that cannot bring it yet answers otherwise,
+                // and the row asks as every irreversible step does.
+                if !power_sheet() {
+                    self.dialog = Some((Dialog::new("Power off?", "", "Power off", Tone::Fault), Action::PowerOff));
+                }
                 None
             }
             Act::Build => {
@@ -1989,7 +2083,7 @@ impl Menu {
     /// handing words to the agent presses.
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
-            Act::Shield(_) | Act::Relay(_) | Act::May(..) | Act::Release(_) => Some("commit"),
+            Act::Shield(_) | Act::Relay(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
             Act::NewCode => Some("tick"),
             Act::Ask => Some("press"),
             Act::Set(..) | Act::Choose(..) => {
@@ -2048,6 +2142,16 @@ impl Menu {
     }
 }
 
+/// Ask the system for the power sheet (runtime/open/power.rs, the sheet the held power key
+/// brings on Home). True when it said it is coming; on the Mac, and on a system that does not
+/// know the word yet, false.
+fn power_sheet() -> bool {
+    if cfg!(any(test, target_os = "macos")) {
+        return false;
+    }
+    violet::sys("power sheet") == "ok"
+}
+
 fn slider_share(key: &str, st: &Status) -> f32 {
     match key {
         "brightness" => st.brightness as f32 / 100.0,
@@ -2090,40 +2194,178 @@ fn outline(cv: &mut Canvas, r: violet::Rect, radius: f32, line: u32) {
 mod tests {
     use super::*;
 
-    /// HANDOFF section 0, "Appearance on the handset": every row of the table is a setting
-    /// under Appearance, with the reference's own options, except the three the handset
-    /// cannot do yet, which are left out rather than shown dead.
+    /// The keys a page sets, in order (segmented controls, ramps, presets, themes, picks and
+    /// switches of the look).
+    fn keys_of(at: Page, st: &Status) -> Vec<&'static str> {
+        page(at, st)
+            .iter()
+            .flat_map(|part| match part {
+                Part::Seg { key, .. } | Part::Ramp { key, .. } => vec![*key],
+                Part::Presets { .. } => vec!["presets"],
+                Part::Themes { .. } => vec!["theme"],
+                Part::Rows { rows, .. } => {
+                    let mut keys: Vec<&'static str> = Vec::new();
+                    for (_, act) in rows {
+                        let key = match act {
+                            Act::Set(key, _) => Some(*key),
+                            Act::Switch { key, .. } => Some(*key),
+                            _ => None,
+                        };
+                        if let Some(key) = key.filter(|k| !keys.contains(k)) {
+                            keys.push(key);
+                        }
+                    }
+                    keys
+                }
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// HANDOFF section 0, "Appearance on the handset": every choice of the review panel is a
+    /// setting, on the page of the reference's Settings that has it (settings.js at 3909347:
+    /// Look, Colours, Display, Home screen, Agent), in the reference's order; the three that no
+    /// page of the reference has stand at the end of the page of their kind; what the handset
+    /// cannot do is left out rather than shown dead.
     #[test]
-    fn appearance_holds_every_choice_of_the_review_panel() {
+    fn every_choice_stands_on_the_reference_s_page_for_it() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
-        let table: &[(Page, &[&str])] = &[
-            (Page::Look, &["look", "corner", "typeScale", "keys", "density", "fullIcon", "depth"]),
-            (Page::Colours, &["presets", "ground", "box", "tones", "theme", "appearance"]),
-            (Page::Icons, &["iconTheme", "pixelGrid", "notesIcon", "dots", "join", "icons", "motion"]),
-            (Page::Home, &["searchBar", "searchMove", "home", "topEdge", "accentKey"]),
-            (Page::AgentLook, &["agentLook", "agentForm", "agentDrop", "edgeRows", "agentIsle", "agentShade"]),
-            (Page::Parts, &["switchStyle", "recKeys"]),
-        ];
         let st = Status::default();
+        let table: &[(Page, &[&str])] = &[
+            (Page::Look, &["look", "corner", "typeScale", "keys", "density", "tones", "fullIcon", "depth", "iconTheme", "pixelGrid", "notesIcon", "switchStyle", "agentForm", "agentDrop", "edgeRows", "agentShade", "recKeys"]),
+            (Page::Colours, &["presets", "ground", "box"]),
+            (Page::Display, &["appearance", "theme"]),
+            (Page::Home, &["home", "searchBar", "topEdge", "dots", "join", "icons", "motion", "searchMove"]),
+            (Page::Agent, &["agentLook"]),
+            (Page::Sound, &["haptics", "reduce"]),
+        ];
         for (at, keys) in table {
-            let found: Vec<&str> = page(*at, &st)
-                .iter()
-                .filter_map(|part| match part {
-                    Part::Seg { key, .. } | Part::Ramp { key, .. } => Some(*key),
-                    Part::Presets { .. } => Some("presets"),
-                    Part::Themes { .. } => Some("theme"),
-                    Part::Rows { rows, .. } => rows.iter().find_map(|(_, act)| match act {
-                        Act::Set(key, _) => Some(*key),
-                        _ => None,
-                    }),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(&found, keys, "{at:?}");
+            assert_eq!(&keys_of(*at, &st), keys, "{at:?}");
         }
-        // and each of the six groups is one row of the page "Appearance"
-        let Part::Rows { rows, .. } = &page(Page::Appearance, &st)[0] else { panic!() };
-        assert_eq!(rows.len(), table.len());
+        assert_eq!(title(Page::Home), "Home screen");
+    }
+
+    /// design-parity-9: the accent key (withdrawn in round 29) and the island (round 31) are
+    /// offered by no page, and no search finds them.
+    #[test]
+    fn withdrawn_choices_are_offered_nowhere() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let st = Status::default();
+        for at in PAGES.into_iter().chain([Page::Root]) {
+            let keys = keys_of(at, &st);
+            assert!(!keys.contains(&"accentKey") && !keys.contains(&"agentIsle"), "{at:?}: {keys:?}");
+        }
+        let all = names(&st);
+        // ("grain" stays: it is also a form of the agent at the top)
+        for gone in ["The accent key", "The island", "plain", "live", "tab", "hidden"] {
+            assert!(!all.iter().any(|(name, _)| name == gone), "{gone}");
+        }
+    }
+
+    /// settings.js `root`: the third group is Look, Colours, Display, Home screen, Sound and
+    /// touch (there was one door, "Appearance"); the agent's row says On.
+    #[test]
+    fn the_first_page_has_the_reference_s_rows() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let st = Status::default();
+        let root = page(Page::Root, &st);
+        assert_eq!(row_labels(&root[1]), ["Agent", "Applications"]);
+        let Part::Rows { rows, .. } = &root[1] else { panic!() };
+        assert_eq!(rows[0].0.value.as_deref(), Some("On"));
+        assert_eq!(row_labels(&root[2]), ["Look", "Colours", "Display", "Home screen", "Sound and touch"]);
+        let Part::Rows { rows, .. } = &root[2] else { panic!() };
+        let acts: Vec<&Act> = rows.iter().map(|(_, a)| a).collect();
+        assert_eq!(acts, [&Act::Open(Page::Look), &Act::Open(Page::Colours), &Act::Open(Page::Display), &Act::Open(Page::Home), &Act::Open(Page::Sound)]);
+        assert_eq!(rows[3].0.value.as_deref(), Some("bento"));
+    }
+
+    /// settings.js `sound` and `display`: Touch signals and Reduce motion are switches under the
+    /// volume; Dark appearance a switch under the brightness, the themes under it. A switch
+    /// thrown sets its setting to the other value at once, and is felt as a commit.
+    #[test]
+    fn sound_and_display_have_their_switches() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let st = Status::default();
+        let sound = page(Page::Sound, &st);
+        assert!(matches!(sound[0], Part::Slider { key: "volume", .. }));
+        assert_eq!(row_labels(&sound[1]), ["Touch signals", "Reduce motion"]);
+        let Part::Rows { rows, .. } = &sound[1] else { panic!() };
+        assert_eq!(rows[0].0.trail, Trail::Switch(1.0), "touch signals on by default");
+        assert_eq!(rows[1].0.trail, Trail::Switch(0.0), "motion not reduced by default");
+        assert_eq!(rows[0].0.caption.as_deref(), Some("The handset answers a press with a tap"));
+        let display = page(Page::Display, &st);
+        assert!(matches!(display[0], Part::Slider { key: "brightness", .. }));
+        assert_eq!(row_labels(&display[1]), ["Dark appearance"]);
+        assert!(matches!(display[2], Part::Themes { label: "Theme" }));
+        // thrown: the setting takes the other value
+        let mut menu = Menu::new();
+        menu.open("sound");
+        let (top, _) = menu.window(&st);
+        let list = menu.parts(&st);
+        let (tops, _) = menu.place(&list);
+        let y = top + tops[1] + 10.0;
+        let (_, _, act) = menu.hit(&st, 300.0, y).unwrap();
+        assert_eq!(act, Act::Switch { key: "haptics", on: "on", off: "off" });
+        assert_eq!(menu.tap_feel(&st, 1, 0, &act), Some("commit"));
+        use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
+        assert_eq!(menu.pressed, None, "a switch: the row is not pressed");
+        touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
+        assert!(fp::look().is("haptics", "off"), "turned off");
+        touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
+        touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
+        assert!(fp::look().is("haptics", "on"), "and on again");
+        look::wear(Settings::default());
+    }
+
+    /// handset.js `agent`: under the agent's row, "Your Mac" with Pair with your Mac (the
+    /// agent's own pairing) and the relay it reaches the Mac through; then Summon, then how its
+    /// voice is drawn.
+    #[test]
+    fn the_agent_page_has_your_mac() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let st = Status { relay_at: "relay.chariots.sh".into(), ..Status::default() };
+        let parts = page(Page::Agent, &st);
+        assert_eq!(row_labels(&parts[0]), ["Agent"]);
+        let Part::Rows { label, rows, .. } = &parts[1] else { panic!() };
+        assert_eq!(*label, Some("Your Mac"));
+        assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Pair with your Mac", "Relay"]);
+        assert_eq!((&rows[0].1, rows[1].0.value.as_deref()), (&Act::OpenAgent, Some("relay.chariots.sh")));
+        assert!(matches!(&parts[2], Part::Rows { label: Some("Summon"), .. }));
+        assert!(matches!(&parts[3], Part::Seg { key: "agentLook", .. }));
+        let paired = page(Page::Agent, &Status { agent_paired: true, ..st.clone() });
+        let Part::Rows { rows, lamps, .. } = &paired[1] else { panic!() };
+        assert_eq!((rows[0].0.label.as_str(), lamps[0]), ("Your Mac", Lamp::On));
+        // the relay as a host name: the setting's, else the agent's own
+        assert_eq!(relay_host("https://relay.chariots.sh/"), "relay.chariots.sh");
+        assert_eq!(relay_host("192.168.1.20:8787"), "192.168.1.20:8787");
+        assert!(!relay_host("").is_empty() && !relay_host("").contains("://"));
+    }
+
+    /// handset.js `poweroff` brings the power sheet; where the system cannot (here, and on a
+    /// system that does not know the word), Power off asks first in a dialog.
+    #[test]
+    fn power_off_asks_first_where_there_is_no_sheet() {
+        use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let st = Status { battery: 91, ..Status::default() };
+        let mut menu = Menu::new();
+        menu.open("power");
+        let (top, _) = menu.window(&st);
+        let list = menu.parts(&st);
+        let (tops, _) = menu.place(&list);
+        let y = top + tops[list.len() - 1] + 10.0;
+        assert_eq!(menu.hit(&st, 100.0, y).map(|(_, _, a)| a), Some(Act::AskPowerOff));
+        touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
+        touch_at(&mut menu, &st, TOUCH_UP, 100.0, y);
+        let (d, then) = menu.dialog.as_ref().expect("a dialog");
+        assert_eq!((d.heading.as_str(), then), ("Power off?", &Action::PowerOff));
     }
 
     /// How long one whole frame takes to draw on the processor (the software path), for
@@ -2135,7 +2377,7 @@ mod tests {
         let st = Status::default();
         let fonts = Fonts::faceplate();
         let mut cv = Canvas::new(violet::W, violet::H);
-        for (name, page) in [("first page", None), ("Appearance › Colours", Some("colours")), ("Appearance › Look", Some("look"))] {
+        for (name, page) in [("first page", None), ("Colours", Some("colours")), ("Look", Some("look"))] {
             let mut menu = Menu::new();
             if let Some(page) = page {
                 menu.open(page);
@@ -2148,26 +2390,43 @@ mod tests {
             }
             println!("Settings, {name}: {:.2} ms a frame (whole screen)", start.elapsed().as_secs_f64() * 1000.0 / frames as f64);
         }
+        // a search that found nothing, the keyboard open: the whole screen, and the film's rows
+        // alone (perf-8)
+        let mut menu = Menu::new();
+        menu.search = "zz".into();
+        menu.typing = true;
+        menu.draw(&mut cv, &st, &fonts);
+        let (top, _) = menu.window(&st);
+        let film = parts::offer_film(layout::MARGIN, top);
+        let rows = violet::Rect::new(0, film.y0, violet::W as i32, film.y1);
+        for (name, clip) in [("whole screen", cv.bounds()), ("the film's rows alone", rows)] {
+            cv.set_clip(clip);
+            let start = Instant::now();
+            let frames = 200;
+            for _ in 0..frames {
+                menu.draw(&mut cv, &st, &fonts);
+            }
+            println!("Settings, the offer's film, {name}: {:.3} ms a frame", start.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        }
+        cv.reset_clip();
     }
 
-    /// Round 22 (settings.js at 8727d28): the island is chosen right after the form at the
-    /// top, with the design's four options and its caption. Round 27 (settings.js at a445383):
-    /// the rows of the edge stand between the two.
+    /// settings.js `look` (rounds 27, 32, 34): right after the form at the top, the agent's
+    /// liquid, then the rows of its edge, with the design's words. Round 31: no island after
+    /// them.
     #[test]
-    fn the_island_is_chosen_after_the_form_at_the_top() {
+    fn the_liquid_and_the_edge_follow_the_form_at_the_top() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
-        let parts = page(Page::AgentLook, &Status::default());
-        let form = parts.iter().position(|p| matches!(p, Part::Rows { label: Some("At the top it is"), .. })).unwrap();
-        // round 34: the agent's liquid, side or top, first (settings.js at a601680)
+        let parts = page(Page::Look, &Status::default());
+        let form = parts.iter().position(|p| matches!(p, Part::Rows { label: Some("The agent at the top"), .. })).unwrap();
         let Part::Seg { key, label, options, caption } = &parts[form + 1] else { panic!("the liquid after the form") };
         assert_eq!((*key, *label, *options), ("agentDrop", "The agent\u{2019}s liquid", &["side", "top"][..]));
         assert_eq!(caption.unwrap(), "The black liquid the agent\u{2019}s screen is pulled out of. Side: beside the power key. Top: over the front camera, pulled down.");
         let Part::Seg { key, label, options, caption } = &parts[form + 2] else { panic!("the edge's rows after the liquid") };
         assert_eq!((*key, *label, *options), ("edgeRows", "The agent\u{2019}s edge", &["two", "ramp"][..]));
         assert_eq!(caption.unwrap(), "The rows of dots in the top corners while the agent is there. Two rows, or three that thin out toward the screen.");
-        let Part::Seg { key, label, options, caption } = &parts[form + 3] else { panic!("the island after the edge's rows") };
-        assert_eq!((*key, *label, *options), ("agentIsle", "The island", &["word", "tab", "hidden", "line"][..]));
-        assert!(caption.unwrap().starts_with("What stands in the middle of the top edge while the agent is there. Word: a lamp"));
+        assert!(matches!(&parts[form + 3], Part::Note(t) if t.starts_with("Edge: two rows of fine dots")), "the words on the forms, and no island");
     }
 
     fn touch_at(menu: &mut Menu, st: &Status, kind: u16, x: f32, y: f32) -> Option<Action> {
@@ -2364,8 +2623,10 @@ mod tests {
         look::wear(Settings::default());
         let all = names(&Status::default());
         assert!(all.contains(&("Corners".into(), Page::Look)));
-        assert!(all.contains(&("Shape of a dot".into(), Page::Icons)));
-        assert!(all.contains(&("diamond".into(), Page::Icons)));
+        assert!(all.contains(&("Shape of a dot".into(), Page::Home)));
+        assert!(all.contains(&("diamond".into(), Page::Home)));
+        assert!(all.contains(&("Touch signals".into(), Page::Sound)));
+        assert!(all.contains(&("Dark appearance".into(), Page::Display)));
     }
 
     #[test]
@@ -2389,6 +2650,49 @@ mod tests {
         assert!(!menu.adding(&st), "something found: no key");
     }
 
+    /// perf-8: a search that found nothing shows the bar that hands it to the agent. When its
+    /// film steps and nothing else moves (the keyboard may stand open and still), only the
+    /// film's rows, at the screen's width, are drawn again, and they make the screen drawn
+    /// whole; with a dialog over the page, the whole screen is drawn.
+    #[test]
+    fn the_offer_s_film_alone_draws_only_its_rows() {
+        use std::time::Duration;
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let st = Status::default();
+        let fonts = Fonts::faceplate();
+        let mut menu = Menu::new();
+        menu.search = "zz".into();
+        menu.typing = true;
+        let mut shown = Canvas::new(violet::W, violet::H);
+        menu.draw(&mut shown, &st, &fonts);
+        assert!(menu.film_rows(&st).is_none(), "nothing new to show yet");
+        let wait = menu.wait().expect("the film's next step");
+        assert!(wait > Duration::ZERO && wait <= Duration::from_micros(83_600), "{wait:?}");
+        std::thread::sleep(wait);
+        assert!(menu.tick(), "the film stepped");
+        let rows = menu.film_rows(&st).expect("the film alone, the keyboard open and still");
+        assert_eq!((rows.x0, rows.x1, rows.height()), (0, violet::W as i32, fp::px(size::ICON_LG)));
+        shown.set_clip(rows);
+        menu.draw(&mut shown, &st, &fonts);
+        shown.reset_clip();
+        let mut whole = Canvas::new(violet::W, violet::H);
+        menu.draw(&mut whole, &st, &fonts);
+        assert!(shown.px[..] == whole.px[..], "the rows drawn alone are the screen drawn whole");
+        assert!(menu.film_rows(&st).is_none(), "drawn: nothing new until its next step");
+        // its next step, under a dialog: the whole screen
+        std::thread::sleep(menu.wait().expect("the next step"));
+        assert!(menu.tick());
+        assert!(menu.film_rows(&st).is_some());
+        menu.dialog = Some((Dialog::new("Power off?", "", "Power off", Tone::Fault), Action::PowerOff));
+        assert!(menu.film_rows(&st).is_none(), "a dialog over the page");
+        menu.dialog = None;
+        // a key typed with it: the whole screen
+        menu.search.push('q');
+        menu.film_alone = false;
+        assert!(menu.film_rows(&st).is_none(), "a key typed");
+    }
+
     /// handset.js and the shared parts: a switch thrown commits, a new choice of a segmented
     /// control ticks (the one already chosen does not), the back key presses on touch-down,
     /// and a touch beside a dialog that must be answered warns.
@@ -2399,7 +2703,7 @@ mod tests {
         look::wear(Settings::default());
         let st = Status::default();
         let mut menu = Menu::new();
-        menu.open("Parts");
+        menu.open("Look");
         let list = menu.parts(&st);
         let (n, chosen, count) = list
             .iter()
@@ -2408,7 +2712,7 @@ mod tests {
                 Part::Seg { key, options, .. } => Some((n, options.iter().position(|o| *o == fp::look().settings.get(key)).unwrap_or(0), options.len())),
                 _ => None,
             })
-            .expect("a segmented control on Parts");
+            .expect("a segmented control on Look");
         assert_eq!(menu.tap_feel(&st, n, chosen, &Act::Set("switchStyle", String::new())), None);
         assert_eq!(menu.tap_feel(&st, n, (chosen + 1) % count, &Act::Set("switchStyle", String::new())), Some("tick"));
         assert_eq!(menu.tap_feel(&st, 0, 0, &Act::Shield(true)), Some("commit"));
@@ -2648,10 +2952,11 @@ mod tests {
         assert_eq!(row_labels(&off[1]), ["Set passcode"]);
     }
 
-    /// Round 26 (settings.js `home`): Home's top edge and the accent key, with the design's
-    /// words.
+    /// Round 26 (settings.js `home`): Home screen's top edge with the design's words; the accent
+    /// key, withdrawn in round 29, is not there.
     #[test]
-    fn home_has_the_top_edge_and_the_accent_key() {
+    fn home_screen_has_the_top_edge_and_no_accent_key() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let parts = page(Page::Home, &Status::default());
         let segs: Vec<(&str, &str, &[&str])> = parts
@@ -2662,7 +2967,8 @@ mod tests {
             })
             .collect();
         assert!(segs.contains(&("topEdge", "The top edge", &["glass", "frost"][..])));
-        assert!(segs.contains(&("accentKey", "The accent key", &["plain", "grain", "live"][..])));
+        assert!(segs.contains(&("join", "Dots melt into lines", &["dots", "chosen", "slots", "strokes", "lines"][..])));
+        assert!(!segs.iter().any(|(key, ..)| *key == "accentKey"));
     }
 
     /// Round 27: a dialog rises on the glide: never past its place.

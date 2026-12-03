@@ -243,11 +243,43 @@ pub fn empty(cv: &mut Canvas, f: &Typography, glyph: &str, primary: &str, second
 
 // ---------------------------------------------------------------- what lies over a screen
 
-/// The scrim under a sheet.
-pub fn scrim(cv: &mut Canvas, share: f32) {
+/// The scrim's tone (opaque) and its weight for `mix_w` (0 to 256) when it is `share` of the
+/// way in: the tone's own opacity times the share, rounded to eight bits as a canvas holds it.
+pub fn scrim_weight(share: f32) -> (Color, u32) {
     let tone = fp::g().scrim;
     let alpha = ((tone >> 24) as f32 * share.clamp(0.0, 1.0)).round() as u32;
-    tint(cv, cv.bounds(), (tone & 0x00ff_ffff) | alpha << 24);
+    (tone | 0xff00_0000, (alpha * 256 + 127) / 255)
+}
+
+/// The scrim under a sheet, laid over what is drawn (within the clip): one packed blend a
+/// pixel (perf-6: `tint` took six divisions a pixel, 0.67 ms a screen on the Mac against
+/// 0.18). It differs from laying the tone with `over` by at most one level a channel.
+pub fn scrim(cv: &mut Canvas, share: f32) {
+    let (tone, w) = scrim_weight(share);
+    if w == 0 {
+        return;
+    }
+    let r = cv.clip().intersect(cv.bounds());
+    let width = cv.w;
+    for y in r.y0..r.y1 {
+        let row = y as usize * width;
+        for px in &mut cv.px[row + r.x0 as usize..row + r.x1.max(r.x0) as usize] {
+            *px = violet::canvas::mix_w(*px, tone, w);
+        }
+    }
+}
+
+/// The page under a sheet put on the screen with the scrim laid over it, in one pass that is
+/// also the copy (perf-6): the page does not change while the sheet moves over it.
+pub fn scrim_over(cv: &mut Canvas, page: &Canvas, share: f32) {
+    let (tone, w) = scrim_weight(share);
+    if w == 0 {
+        cv.px.copy_from_slice(&page.px);
+        return;
+    }
+    for (d, s) in cv.px.iter_mut().zip(page.px.iter()) {
+        *d = violet::canvas::mix_w(*s, tone, w);
+    }
 }
 
 /// One part of a sheet: sheets are stacks of ordinary parts, 2 apart, with no box round them.
@@ -263,14 +295,28 @@ pub enum Part {
     Key { word: &'static str, tone: Tone },
 }
 
-fn message_lines(f: &Typography, text: &str) -> Vec<String> {
-    parts::wrap(f, fp::t().label, text, parts::FULL - 2.0 * layout::PAD_LG)
+/// The lines of a message, wrapped once for as long as its text and the look stay (a sheet is
+/// drawn every frame it moves: perf-12 wrapped it twice a part a frame).
+fn message_lines<R>(f: &Typography, text: &str, read: impl FnOnce(&[String]) -> R) -> R {
+    thread_local! {
+        static LAST: std::cell::RefCell<(String, f32, f32, Vec<String>)> = const { std::cell::RefCell::new((String::new(), 0.0, 0.0, Vec::new())) };
+    }
+    let style = fp::t().label;
+    LAST.with_borrow_mut(|(said, size, line, lines)| {
+        if said != text || *size != style.size || *line != style.line || (lines.is_empty() && !text.is_empty()) {
+            *lines = parts::wrap(f, style, text, parts::FULL - 2.0 * layout::PAD_LG);
+            said.clear();
+            said.push_str(text);
+            (*size, *line) = (style.size, style.line);
+        }
+        read(lines)
+    })
 }
 
 impl Part {
     pub fn height(&self, f: &Typography) -> f32 {
         match self {
-            Part::Message { text, .. } => 2.0 * space::S24 + fp::t().title.line + layout::STACK_SM + message_lines(f, text).len() as f32 * fp::t().label.line,
+            Part::Message { text, .. } => 2.0 * space::S24 + fp::t().title.line + layout::STACK_SM + message_lines(f, text, |l| l.len()) as f32 * fp::t().label.line,
             Part::Field { .. } => size::CONTROL_LG,
             Part::Bar { .. } => size::CONTROL_MD,
             Part::Rows(rows) => parts::list_height(f, rows, parts::FULL),
@@ -329,9 +375,11 @@ pub fn sheet(cv: &mut Canvas, k: &Kit, parts_: &[Part], foot: f32, pressed: Opti
             Part::Message { title, text } => {
                 fp::tile(cv, fp::bounds(x, top, parts::FULL, part.height(f)), bx.key);
                 f.label(cv, fp::t().title, title, x + layout::PAD_LG, top + space::S24, bx.ink_1);
-                for (n, line) in message_lines(f, text).iter().enumerate() {
-                    f.label(cv, fp::t().label, line, x + layout::PAD_LG, top + space::S24 + fp::t().title.line + layout::STACK_SM + n as f32 * fp::t().label.line, bx.ink_2);
-                }
+                message_lines(f, text, |lines| {
+                    for (n, line) in lines.iter().enumerate() {
+                        f.label(cv, fp::t().label, line, x + layout::PAD_LG, top + space::S24 + fp::t().title.line + layout::STACK_SM + n as f32 * fp::t().label.line, bx.ink_2);
+                    }
+                });
             }
             Part::Field { label, value } => {
                 let h = part.height(f);
@@ -501,6 +549,37 @@ mod tests {
         let (x, y, w, h) = menu_frame(&f, &items, (267.0, 707.0, 81.0, 81.0));
         assert_eq!((w, h), (166.0, 88.0));
         assert_eq!((x + w, y + h), (348.0, 703.0));
+    }
+
+    /// perf-6: the scrim laid with one packed blend a pixel (and laid while the page is copied)
+    /// is the scrim laid with `over`, within one level a channel.
+    #[test]
+    fn the_quick_scrim_is_the_scrim() {
+        wear(settings_from(&[]));
+        let mut page = Canvas::new(64, 64);
+        for (i, p) in page.px.iter_mut().enumerate() {
+            *p = 0xff00_0000 | (i as u32).wrapping_mul(2_654_435_761) & 0x00ff_ffff;
+        }
+        for share in [0.0, 0.1, 0.37, 0.5, 0.92, 1.0] {
+            let tone = fp::g().scrim;
+            let alpha = ((tone >> 24) as f32 * share).round() as u32;
+            let mut slow = Canvas::new(64, 64);
+            slow.px.copy_from_slice(&page.px);
+            let all = slow.bounds();
+            tint(&mut slow, all, (tone & 0x00ff_ffff) | alpha << 24);
+            let mut quick = Canvas::new(64, 64);
+            quick.px.copy_from_slice(&page.px);
+            scrim(&mut quick, share);
+            let mut over_copy = Canvas::new(64, 64);
+            scrim_over(&mut over_copy, &page, share);
+            assert!(quick.px[..] == over_copy.px[..]);
+            for (a, b) in slow.px.iter().zip(quick.px.iter()) {
+                for shift in [0, 8, 16] {
+                    let (a, b) = ((a >> shift) & 0xff, (b >> shift) & 0xff);
+                    assert!(a.abs_diff(b) <= 1, "{share}: {a} {b}");
+                }
+            }
+        }
     }
 
     #[test]

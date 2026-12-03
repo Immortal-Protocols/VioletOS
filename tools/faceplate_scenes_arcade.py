@@ -7,9 +7,10 @@ the shared one with the Arcade, Meld and Community in it.
 """
 import json
 
-# the round's catalogue: the Arcade after Maps, its games after it, Community after Icons
+# the round's catalogue: the Arcade after Maps, its games after it; Community (installed,
+# round 29) after the Store and Settings
 ROUND = [(n, {"pixels": "Icons"}.get(n, n.capitalize())) for n in
-         "music recorder calculator compass notes maps arcade chess meld health pixels community store settings agent".split()]
+         "music recorder calculator compass notes maps arcade chess meld health pixels store settings community agent".split()]
 
 
 def session(name, catalog=None, settings=None, files=None, then=None):

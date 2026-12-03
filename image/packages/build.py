@@ -404,7 +404,17 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
                 *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
-                *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage") else []),
+                *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage", "display") else []),
+                # The Moto G Play 2024's beam (targets/moto-g-play-2024/intf_beam.rs): the Open
+                # Runtime holds presents for it and Display reads it (`scan_line`), from the DSI
+                # timing engine's page, which the supervisor maps under the same switch
+                # (FOGONA_BEAM, targets/moto-g-play-2024/build.py). VIOLET_FOGONA_BEAM=0: neither.
+                *(["--cfg", "fogona_beam"] if target == "fogona" and name in ("open", "display")
+                  and os.environ.get("VIOLET_FOGONA_BEAM") != "0" else []),
+                # Display's scanout mapped cached, Display cleaning what it writes (the supervisor's
+                # FOGONA_CACHED_SCANOUT, the same switch). VIOLET_FOGONA_CACHED_SCANOUT=0: Device memory.
+                *(["--cfg", "fogona_cached_scanout"] if target == "fogona" and name == "display"
+                  and os.environ.get("VIOLET_FOGONA_CACHED_SCANOUT") != "0" else []),
                 # The app's own pixels reach the top of the glass and Display prints the band over
                 # them (system/compositor/server.rs `over_app`): the handset, and the emulator when
                 # it is to look like the handset (tools/sim.py sets VIOLET_PHONE_BAND=1).

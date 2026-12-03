@@ -255,7 +255,7 @@ impl Keyboard {
     /// Up (0) opens, down (1) closes; asked again for where it is already going, it goes on.
     fn glide(&mut self, to: f32) {
         if self.sunk.target != to || (!self.sunk.moving() && self.sunk.value != to) {
-            self.sunk.to(to, to == 0.0, 0.0, Instant::now());
+            self.sunk.to(to, to == 0.0, 0.0, crate::frame::time());
         }
     }
 
@@ -478,7 +478,10 @@ impl Keyboard {
         #[cfg(all(target_os = "macos", violet_mac_host))]
         mac_synth::record_draw(self.page, self.address, self.shift);
         let fonts = self.typeface.get_or_init(Typography::load);
-        let drop = self.drop();
+        // on its way up or down on whole device pixels, its letters moved with their keys pixel
+        // for pixel (diag-look: they stepped a logical pixel at a time against them)
+        let drop = fp::snap(self.drop());
+        let shift = c.shift_by(fp::px(drop));
         c.fill(Rect::new(0, TOP + (drop * fp::SCALE) as i32, W as i32, c.bounds().y1), ground.recess);
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
         let all = keys(self.page, self.address);
@@ -507,18 +510,25 @@ impl Keyboard {
                 fp::icon(c, name, mx - size::ICON_SM / 2.0, my - size::ICON_SM / 2.0, size::ICON_SM, ink);
                 continue;
             }
-            let label = match key {
-                Key::Char(ch) if upper => ch.to_ascii_uppercase().to_string(),
-                Key::Char(ch) => ch.to_string(),
-                Key::Page(Page::Letters) => "abc".into(),
-                Key::Page(Page::Numbers) => "123".into(),
-                Key::Page(Page::Symbols) => "#+=".into(),
-                Key::Go => self.action.unwrap_or("return").to_ascii_lowercase(),
+            // (a letter is written into a small buffer: the keyboard is drawn at every frame it
+            // rises or falls, and a string a key was thirty allocations a frame, perf-12)
+            let mut one = [0u8; 4];
+            let go;
+            let label: &str = match key {
+                Key::Char(ch) if upper => ch.to_ascii_uppercase().encode_utf8(&mut one),
+                Key::Char(ch) => ch.encode_utf8(&mut one),
+                Key::Page(Page::Letters) => "abc",
+                Key::Page(Page::Numbers) => "123",
+                Key::Page(Page::Symbols) => "#+=",
+                Key::Go => {
+                    go = self.action.unwrap_or("return").to_ascii_lowercase();
+                    &go
+                }
                 _ => continue,
             };
             // a letter stands in the middle of its key by its body, not by its line: 1 px up
             let (style, lift) = if function { (fp::t().caption, 0.0) } else { (fp::t().heading, grid::SEAM_TIGHT / 2.0) };
-            fonts.label_mid(c, style, &label, x, x + w, my - style.line / 2.0 - lift, ink);
+            fonts.label_mid(c, style, label, x, x + w, my - style.line / 2.0 - lift, ink);
         }
         // the letter under the finger, shown above it: the finger hides the key it is on
         if let Some((key, _)) = self.shown {
@@ -533,6 +543,7 @@ impl Keyboard {
                 }
             }
         }
+        c.set_shift_y(shift);
     }
 }
 

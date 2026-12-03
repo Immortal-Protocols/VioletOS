@@ -114,6 +114,16 @@ impl Dust {
         matches!(self.mode, Mode::Think | Mode::Speak) || self.eased > 0.004 || self.level > 0.
     }
 
+    /// It is off the screen: no voice in it and nothing of one left to fall back. (A ring put
+    /// away while its voice still eased off kept `eased` over the mark, since nothing moved it on
+    /// while it was away: it asked for frames forever, round 4.)
+    pub fn rest(&mut self) {
+        self.mode = Mode::Idle;
+        self.level = 0.;
+        self.eased = 0.;
+        self.hist = [0.; HIST];
+    }
+
     /// Let `dt` seconds pass (at most a twentieth, as orb.js).
     pub fn advance(&mut self, dt: f32) {
         let dt = dt.clamp(0., 0.05);
@@ -290,5 +300,9 @@ mod tests {
         }
         // the top hears it now, the bottom not yet
         assert!(d.past(0.) > 0.5 && d.past(1.) == 0.);
+        // put away with its voice still in it: it asks for nothing more
+        d.rest();
+        assert!(!d.lively());
+        assert_eq!(d.past(0.), 0.);
     }
 }
