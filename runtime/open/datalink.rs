@@ -121,6 +121,17 @@ fn raw(m: Message) -> Message {
 /// what fsync said was stored is not.
 fn call(m: Message) -> Message {
     let r = raw(m);
+    // An error: what the bridge logged about it (it has no log page).
+    if r.op != 0 && m.op != NOTES {
+        let n = raw(request(NOTES, 0, 0, &[])).value as usize;
+        if n > 0 {
+            window(|win| {
+                for line in String::from_utf8_lossy(&win[..n.min(win.len())]).lines() {
+                    crate::log!("files: {}", line);
+                }
+            });
+        }
+    }
     let s = state();
     if r.arg != s.starts {
         let first = s.starts == 0;

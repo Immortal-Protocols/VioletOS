@@ -69,11 +69,12 @@ pub mod sys {
     }
 }
 
-/// The Open Runtime's log line, written on its side (datalink.rs): none here.
+/// A log line: kept for the Open Runtime, which writes it to its log after
+/// an error answer (server.rs `note`, proto.rs `NOTES`).
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => {{
-        let _ = format_args!($($arg)*);
+        $crate::process::server::note(format_args!($($arg)*));
     }};
 }
 

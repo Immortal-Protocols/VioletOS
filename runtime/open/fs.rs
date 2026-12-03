@@ -258,6 +258,13 @@ impl Fs {
         if l.mode & S_IFMT == S_IFDIR {
             return None;
         }
+        // A file whose bytes are on the volume only (`loaded_remote`,
+        // `evict_clean`) has no bytes here to change: they are brought in
+        // first (data.rs `materialize`). Its empty buffer must never be
+        // taken for its contents, or the write-back replaces it with nothing.
+        if l.remote_size.is_some() && !truncate {
+            return None;
+        }
         if truncate {
             l.data.clear();
             l.remote_size = None;
@@ -326,6 +333,11 @@ impl Fs {
         }
         // Move a file from the layer without copying it (installs are
         // megabytes), with its mode and time.
+        // Bytes on the volume only are brought in first (data.rs
+        // `materialize`): the new name is sent whole.
+        if self.layer.get(from).is_some_and(|l| l.remote_size.is_some()) {
+            return Err(-5);
+        }
         let (data, mode, mtime, remote_size) = match self.layer.remove(from) {
             Some(l) => (l.data, l.mode, l.mtime, l.remote_size),
             None => match self.image.get(from) {
