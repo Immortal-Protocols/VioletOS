@@ -69,7 +69,7 @@ fn main() {
         notice: None,
         can_lock: false,
         shield: Default::default(),
-        wifi: ui::WifiStatus::Loading,
+        wifi: ui::WifiStatus::Off,
         battery: -1,
         charging: false,
         listening: false,
@@ -130,14 +130,7 @@ fn main() {
             linked: sh.get("linked").is_some_and(|v| v == "1"),
             warnings: sh.get("warnings").and_then(|v| v.parse().ok()).unwrap_or(0),
         };
-        let w = violet::wifi::state();
-        s.wifi = if w.connected != 0 {
-            ui::WifiStatus::Connected(violet::wifi::signal_bars(w.rssi))
-        } else if w.busy.is_some() || w.link == "reconnecting" {
-            ui::WifiStatus::Loading
-        } else {
-            ui::WifiStatus::Off
-        };
+        s.wifi = ui::WifiStatus::from_radio(&violet::wifi::state());
         poll_agent(s, true);
     };
     let draw = |c: &mut Canvas, s: &mut ui::State, art: &ui::Art, glance: &Option<Glance>, screen: &mut Screen| {
@@ -158,7 +151,7 @@ fn main() {
     loop {
         let timeout = if focused && s.agent.animating() {
             Duration::from_millis(125)
-        } else if focused && (s.agent.active() || s.wifi == ui::WifiStatus::Loading) {
+        } else if focused && (s.agent.active() || s.wifi.animating()) {
             Duration::from_millis(140)
         } else if focused {
             Duration::from_millis(160)
@@ -376,12 +369,12 @@ fn main() {
                 halo_dirty = true;
             }
         }
-        if s.agent.animating() || s.wifi == ui::WifiStatus::Loading {
+        if s.agent.animating() || s.wifi.animating() {
             s.anim_tick = s.anim_tick.wrapping_add(1);
             if s.agent.animating() {
                 halo_dirty = true;
             }
-            if s.wifi == ui::WifiStatus::Loading {
+            if s.wifi.animating() {
                 let r = ui::region(&s, ui::WIFI);
                 ui::draw_clipped(&mut c, &fonts, &art, &s, r);
                 screen.show(&c, r);
@@ -468,6 +461,18 @@ mod preview {
             row_scroll: [0; ui::CATEGORY_COUNT],
             sheet: None,
         }
+    }
+
+    #[test]
+    fn wifi_badge_shows_recovery_and_switching_even_with_a_cached_connection() {
+        let mut w = violet::wifi::State { connected: 7, rssi: Some(-50), ..Default::default() };
+        assert!(ui::WifiStatus::from_radio(&w) == ui::WifiStatus::Connected(3));
+        w.busy = Some("joining".into());
+        assert!(ui::WifiStatus::from_radio(&w) == ui::WifiStatus::Connecting);
+        w.link = "reconnecting".into();
+        assert!(ui::WifiStatus::from_radio(&w) == ui::WifiStatus::Reconnecting);
+        w.link = "unavailable".into();
+        assert!(ui::WifiStatus::from_radio(&w) == ui::WifiStatus::Off);
     }
 
     #[test]

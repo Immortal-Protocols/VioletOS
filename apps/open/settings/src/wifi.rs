@@ -324,9 +324,16 @@ impl App {
         dirty | self.busy()
     }
 
-    /// The joined network's name, or Phone Internet, for the Settings menu.
+    /// The current Wi-Fi state for the Settings menu.
     pub fn summary() -> String {
         let s = wifi::state();
+        match s.link.as_str() {
+            "unavailable" => return "Wi-Fi unavailable".into(),
+            "off" => return "Wi-Fi off".into(),
+            "reconnecting" => return "Reconnecting…".into(),
+            "connecting" => return "Connecting…".into(),
+            _ => {}
+        }
         if s.hosting {
             "Phone Internet".into()
         } else if s.connected != 0 && !s.ssid.is_empty() {
@@ -481,8 +488,10 @@ impl App {
         let was = std::mem::replace(&mut self.state, s);
         let finished = self.state.busy.is_none();
         let mut changed = was != self.state;
-        // Something else (the runtime rejoining a saved network) finished: show its scan.
-        if finished && was.busy.is_some() && !self.scanning && self.joining.is_none() && !self.leaving {
+        // An auto-scan may go straight into a join between two UI refreshes.
+        let auto_target_changed = self.state.target.is_some() && self.state.target != was.target;
+        if (auto_target_changed || (finished && was.busy.is_some())) &&
+            !self.scanning && self.joining.is_none() && !self.leaving {
             self.refresh_networks();
             self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             changed = true;

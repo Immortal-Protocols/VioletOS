@@ -93,6 +93,8 @@ pub struct State {
     /// "scanning", "joining" or "leaving" while a request runs.
     pub busy: Option<String>,
     pub auto: bool,
+    /// Visible saved profile being auto-joined. Only Settings receives this ID.
+    pub target: Option<u32>,
     pub link: String,
     pub channel: u32,
     pub rssi: Option<i8>,
@@ -132,6 +134,7 @@ pub fn state() -> State {
         rekeys: get("rekeys").parse().unwrap_or(0),
         deauth: get("deauth").parse().unwrap_or(0),
         auto: get("auto") == "1",
+        target: get("target").parse().ok().filter(|&id| id != 0),
         busy: Some(get("state")).filter(|s| !s.is_empty() && *s != "idle").map(String::from),
         connected: get("connected").parse().unwrap_or(0),
         ssid: unhex(get("ssid")).unwrap_or_default(),

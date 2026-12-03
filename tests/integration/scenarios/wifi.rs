@@ -666,6 +666,49 @@ fn settings_leave_supersedes_a_busy_auto_check_without_starting_its_scan() {
 }
 
 #[test]
+fn status_distinguishes_fogona_radio_off_from_loss_of_transport_and_legacy_idle() {
+    for (arg, available, expected) in [
+        (PROFILE_SWITCH, 1, "off"), (PROFILE_SWITCH | 1, 1, "down"),
+        (PROFILE_SWITCH, 0, "unavailable"), (0, 0, "down")
+    ] {
+        serve_through_runtime(move |_| {
+            let mut r = Message::result(0).with_arg(arg);
+            r.data[3] = available;
+            r
+        });
+        let status = Wifi::default().command(false, &mut "state".split_whitespace());
+        assert!(status.split_whitespace().any(|s| s.strip_prefix("link=") == Some(expected)));
+    }
+}
+
+#[test]
+fn only_settings_sees_the_saved_target_while_an_auto_join_is_pending() {
+    let mut reply = Message::result(0);
+    kernel::ipc::serve(kernel::sys::SLOT_RUNTIME, move |m| {
+        if m.op == POLL { return reply; }
+        reply = match (m.op, m.key, m.value) {
+            (GET, SCAN, 0) => {
+                let mut row = Message::result(7).with_arg(SCAN_OPEN | 6);
+                row.put_text(b"A");
+                row
+            }
+            (EXECUTE, PROFILE, 7) => Message::error(BUSY),
+            _ => Message::result(0),
+        };
+        Message::result(1)
+    });
+    let mut wifi = Wifi::default();
+    let mut fs = Fs::new(&[]);
+    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    run_for(&mut wifi, &fs, 12);
+    for (admin, expected) in [(true, "target=7"), (false, "target=0")] {
+        let status = wifi.command(admin, &mut "state".split_whitespace());
+        assert!(status.contains("state=joining"));
+        assert!(status.split_whitespace().any(|field| field == expected));
+    }
+}
+
+#[test]
 fn failed_direct_switch_reports_the_error_while_the_old_link_is_active() {
     let mut wifi = Wifi::default();
     let commands = Rc::new(RefCell::new(Vec::new()));

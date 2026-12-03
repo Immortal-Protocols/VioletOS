@@ -107,6 +107,7 @@ pub struct Wifi {
     scan_rows: Vec<Message>,
     has_scan: bool,
     diagnostic: Option<[u8; 12]>,
+    radio_enabled: bool,
     auto: Auto,
     /// Phone Internet: Radio's last answer (op, state, failure code), and
     /// whether the saved choice was restored after boot.
@@ -139,8 +140,8 @@ struct Auto {
     /// point also repeats its first message when our answer was lost, so one 52
     /// does not prove the key is wrong (seen on the handset after a reboot).
     skip: Vec<String>,
-    /// The network a running auto-join is for (its SSID in hex).
-    target: String,
+    /// Profile ID and hex SSID of the saved network being joined.
+    target: (u32, String),
     /// An auto scan finished: choose a network on the next tick.
     scanned: bool,
 }
@@ -279,6 +280,7 @@ impl Wifi {
                 }
                 if matches!(step, Step::Check | Step::Snapshot | Step::PrepareJoin) && p.op == OK {
                     self.connected = p.value;
+                    self.radio_enabled = p.arg & 1 != 0;
                     self.diagnostic = (p.arg & PROFILE_SWITCH != 0).then(|| p.data[..12].try_into().unwrap());
                     self.observed_at = Some(sys::now_ns());
                 }
@@ -356,7 +358,7 @@ impl Wifi {
             }
             self.queue.clear();
             self.superseded = true;
-            self.auto.target.clear();
+            self.auto.target = Default::default();
             self.auto.next_ns = sys::now_ns() + WATCH_NS;
         }
         self.last = None;
@@ -442,7 +444,7 @@ impl Wifi {
             self.auto.next_ns = now + backoff_ns(self.auto.tries);
             return;
         };
-        self.auto.target = String::from(ssid);
+        self.auto.target = (id, String::from(ssid));
         self.queue.extend(before_join(credential.as_deref()));
         self.auto_start(Step::Join, join_message(id, key, self.wall_s));
     }
@@ -450,7 +452,7 @@ impl Wifi {
     /// An auto-connector request finished.
     fn auto_done(&mut self, step: Step, ok: bool, reason: u32) {
         let now = sys::now_ns();
-        let name = core::mem::take(&mut self.auto.target);
+        let (_, name) = core::mem::take(&mut self.auto.target);
         if matches!(step, Step::Join | Step::Secret) {
             log!("wifi: auto-join result {}", reason);
         }
@@ -531,13 +533,16 @@ impl Wifi {
                 let (keys, td) = if self.connected != 0 { self.keys } else { (0, 0) };
                 let link = if self.diagnostic.is_some_and(|d| d[3] == 0) { "unavailable" }
                     else if self.diagnostic.is_some_and(|d| d[2] != 0) { "reconnecting" }
+                    else if state == "joining" { "connecting" }
                     else if self.connected != 0 { "up" }
-                    else if state == "joining" { "connecting" } else { "down" };
+                    else if self.diagnostic.is_some() && !self.radio_enabled { "off" }
+                    else { "down" };
+                let target = if admin && self.auto_job && state == "joining" { self.auto.target.0 } else { 0 };
                 let d = self.diagnostic.unwrap_or_default();
                 format!(
-                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={}\n",
+                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={} target={}\n",
                     state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td, self.auto_job as u8, link,
-                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap())
+                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target
                 )
             }
             Some("scan") => self.start(admin, &[(Step::Scan, Message::new(EXECUTE, RADIO, 1))]),

@@ -266,7 +266,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     // The status card.
     swiss_slab(c, CARD, 24.0, PANEL);
     let (title, line) = (f.bold(34.0), f.medium(26.0));
-    let joining = v.joining.and_then(|id| v.nets.iter().find(|n| n.id == id));
+    let joining = v.joining.or(v.state.target).and_then(|id| v.nets.iter().find(|n| n.id == id));
     let (head, detail, on) = if let Some(n) = joining {
         ("Connecting…".to_string(), n.name(), true)
     } else if v.busy == Some("joining") {
@@ -279,6 +279,8 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         ("Reconnecting…".to_string(), String::new(), false)
     } else if v.state.link == "unavailable" {
         ("Wi-Fi unavailable".to_string(), String::new(), false)
+    } else if v.state.link == "off" {
+        ("Wi-Fi off".to_string(), String::new(), false)
     } else if v.hosting {
         ("Phone Internet is on".to_string(), "Choose a network to use Wi-Fi instead".to_string(), true)
     } else if v.state.connected != 0 {
