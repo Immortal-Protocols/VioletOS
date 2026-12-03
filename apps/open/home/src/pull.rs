@@ -77,6 +77,17 @@ thread_local! {
     static AHEAD: std::cell::RefCell<Ahead> = const { std::cell::RefCell::new(Ahead { cv: None, next: 0, query: String::new() }) };
 }
 
+thread_local! {
+    /// Full-screen canvases a pull draws from, kept between pulls: made new for each pull (9 MB,
+    /// mapped page by page) the first frame of a pull took twice as long as the others.
+    static SPARE: std::cell::RefCell<Vec<Canvas>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A full-screen canvas from the spares (its pixels whatever they were).
+fn spare() -> Canvas {
+    SPARE.with(|s| s.borrow_mut().pop()).unwrap_or_else(|| Canvas::new(W, H))
+}
+
 /// Rows of search's picture drawn in one idle frame (about 4 ms on the phone).
 const ROWS: i32 = 96;
 
@@ -121,7 +132,7 @@ fn ready(query: &str) -> Option<Canvas> {
             return None;
         }
         let cv = a.cv.as_ref()?;
-        let mut copy = Canvas::new(W, H);
+        let mut copy = spare();
         copy.px.copy_from_slice(&cv.px);
         Some(copy)
     })
@@ -154,7 +165,7 @@ fn hold() -> Option<std::time::Duration> {
 impl Pull {
     pub fn begin(home: &mut Home, state: &State, fonts: &Fonts, presented: &Canvas) -> Self {
         let opened = home.searching;
-        let mut tiles = Canvas::new(W, H);
+        let mut tiles = spare();
         let mut released = state.clone();
         released.pressed = None;
         // the tiles as they stand on Home, without the field: the field is a layer of its own.
@@ -178,7 +189,7 @@ impl Pull {
             home.searching = opened;
         }
         let results = opened.then(|| {
-            let mut results = Canvas::new(W, H);
+            let mut results = spare();
             results.copy_rows(presented, area().y0, H as i32);
             results
         });
@@ -303,7 +314,8 @@ impl Pull {
             // what search looks like once it is open: the field, what was found, the keyboard;
             // drawn ahead while Home was idle (`prepare`), or now if it was not ready
             self.results = Some(ready(&home.query).unwrap_or_else(|| {
-                let mut results = Canvas::new(W, H);
+                let mut results = spare();
+                results.fill(results.bounds(), fp::look().ground.chassis);
                 let saved = home.searching;
                 home.searching = true;
                 home.draw(&mut results, fonts, state, area());
@@ -390,6 +402,23 @@ impl Pull {
                 }
             }
         }
+    }
+}
+
+impl Drop for Pull {
+    /// Its canvases go back to the spares for the next pull.
+    fn drop(&mut self) {
+        let tiles = std::mem::replace(&mut self.tiles, Canvas::new(0, 0));
+        SPARE.with(|s| {
+            let mut s = s.borrow_mut();
+            if tiles.w == W && tiles.h == H {
+                s.push(tiles);
+            }
+            if let Some(r) = self.results.take() {
+                s.push(r);
+            }
+            s.truncate(2);
+        });
     }
 }
 

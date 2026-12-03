@@ -297,6 +297,10 @@ fn main() {
     let mut drag: Option<Drag> = None;
     let mut home = bento::Home::new();
     let mut pull: Option<pull::Pull> = None;
+    // the pull's frames for the log (how many, the first's time and the longest, ms), and when
+    // Home is drawn whole again after it (its last frame is already what Home shows)
+    let mut pull_meter = (0u32, 0.0f32, 0.0f32);
+    let mut redraw_after: Option<Instant> = None;
     let mut glance: Option<Glance> = None;
     let mut cmd_seq: u32 = 0;
     let (tx, glances) = mpsc::channel::<Result<Glance, String>>();
@@ -1014,10 +1018,22 @@ fn main() {
                     pull_needs_draw = false;
                     if settling && p.step() {
                         pull = None;
-                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        // its last frame is what Home draws now (pull_film): Home is drawn whole
+                        // again only once all is still (it took a frame and a half at the end
+                        // of every pull)
+                        redraw_after = Some(Instant::now() + Duration::from_millis(150));
+                        println!("home: pull {} frames, first {:.1} ms, longest {:.1} ms", pull_meter.0, pull_meter.1, pull_meter.2);
+                        pull_meter = (0, 0.0, 0.0);
                     } else {
+                        let drawing = Instant::now();
                         p.draw(&mut c, &mut home, &s, &fonts);
                         show(&mut c, &mut screen, pull::area(), &home, &s);
+                        let ms = drawing.elapsed().as_secs_f32() * 1000.0;
+                        pull_meter.0 += 1;
+                        if pull_meter.0 == 1 {
+                            pull_meter.1 = ms;
+                        }
+                        pull_meter.2 = pull_meter.2.max(ms);
                         // one frame for each frame of the panel: wait for the next one to
                         // begin instead of a timer that drifts against it (a timer where
                         // the screen cannot say)
@@ -1200,6 +1216,11 @@ fn main() {
                 last_agent = Instant::now();
                 polling = requests.send((full, s.clone())).is_ok();
             }
+        }
+        // Home whole again a moment after a pull (see above), when nothing moves
+        if redraw_after.is_some_and(|at| Instant::now() >= at) && pull.is_none() && landing.is_none() {
+            redraw_after = None;
+            draw(&mut c, &mut s, &home, &glance, &mut screen);
         }
         // search's picture, drawn ahead a strip a frame while nothing else moves, so the first
         // frame of a pull has it at hand (drawn there it held the finger 70 to 85 ms on the phone)
