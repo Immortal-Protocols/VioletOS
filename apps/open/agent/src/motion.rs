@@ -142,6 +142,60 @@ impl Pop {
     }
 }
 
+/// cubic-bezier(x1, y1, x2, y2) at `t` (0 to 1): the curve's x(s) = t found by halving, then
+/// y(s), as a browser eases an animation.
+pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let bez = |s: f32, a: f32, b: f32| 3.0 * (1.0 - s) * (1.0 - s) * s * a + 3.0 * (1.0 - s) * s * s * b + s * s * s;
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if bez(mid, x1, x2) < t { lo = mid } else { hi = mid }
+    }
+    bez((lo + hi) / 2.0, y1, y2)
+}
+
+/// The entrances of the conversation (os/agent.js): your words rise 36 from 0.92 of their size
+/// and fade in, 340 ms on cubic-bezier(0.2, 0.9, 0.25, 1) round their bottom right corner
+/// (`.ag-you` transform-origin 100 % 100 %); the ring where the answer will stand rises 12 and
+/// fades in, 260 ms on (0.2, 0, 0, 1) after 120 ms; the orange key pops 0.8 → 1.08 → 1 over
+/// 240 ms on (0.2, 0, 0, 1) when its glyph changes.
+pub const YOU_IN: f32 = 0.34;
+pub const RING_IN: (f32, f32) = (0.12, 0.26);
+pub const KEY_POP: f32 = 0.24;
+
+/// Your words `t` s after they were sent: how far in (0 to 1), from which (rise, scale,
+/// opacity) follow.
+pub fn you_in(t: f32) -> f32 {
+    if reduced() {
+        return 1.0;
+    }
+    cubic_bezier(0.2, 0.9, 0.25, 1.0, t / YOU_IN)
+}
+
+/// The ring where the answer will stand, `t` s after it came: how far in (0 to 1).
+pub fn ring_in(t: f32) -> f32 {
+    if reduced() {
+        return 1.0;
+    }
+    cubic_bezier(0.2, 0.0, 0.0, 1.0, (t - RING_IN.0) / RING_IN.1)
+}
+
+/// The orange key's scale `t` s after its glyph changed: the keyframes 0.8, 1.08, 1 at 0, ½
+/// and 1 of the eased time (a WAAPI easing runs over the whole of the keyframes).
+pub fn key_pop(t: f32) -> f32 {
+    if reduced() || t >= KEY_POP {
+        return 1.0;
+    }
+    let p = cubic_bezier(0.2, 0.0, 0.0, 1.0, t / KEY_POP);
+    if p < 0.5 { 0.8 + 0.28 * (p / 0.5) } else { 1.08 - 0.08 * ((p - 0.5) / 0.5) }
+}
+
 /// A rounded rectangle (device px) and how much of a point it covers.
 fn covers(r: Rect, radius: f32, x: f32, y: f32, soft: f32) -> f32 {
     let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
@@ -295,6 +349,31 @@ mod tests {
         assert!(s > 0.999 && a == 1.0);
         p.hide(t0 + Duration::from_millis(400));
         assert!(p.frame(t0 + Duration::from_millis(2000)).is_none());
+    }
+
+    #[test]
+    fn the_conversations_entrances_are_the_designs_curves() {
+        // display-agent-12: os/agent.js:192, 200, 306
+        assert_eq!(cubic_bezier(0.2, 0.9, 0.25, 1.0, 0.0), 0.0);
+        assert_eq!(cubic_bezier(0.2, 0.9, 0.25, 1.0, 1.0), 1.0);
+        // your words: quick off the mark (y1 0.9) and never past their place
+        let mut last = 0.0;
+        for i in 1..=34 {
+            let e = you_in(i as f32 * 0.01);
+            assert!(e >= last && e <= 1.0, "{e}");
+            last = e;
+        }
+        assert!(you_in(0.034) > 0.25, "a tenth of its time in, a quarter of the way: {}", you_in(0.034));
+        assert_eq!(you_in(YOU_IN), 1.0);
+        // the ring waits 120 ms, then comes in on the ease-out over 260
+        assert_eq!(ring_in(0.1), 0.0);
+        assert!(ring_in(0.12 + 0.065) > 0.5, "{}", ring_in(0.185));
+        assert_eq!(ring_in(0.38), 1.0);
+        // the key: 0.8, past its size to 1.08, and back to 1
+        assert!((key_pop(0.0) - 0.8).abs() < 1e-4);
+        let most = (0..240).map(|ms| key_pop(ms as f32 / 1000.0)).fold(0.0, f32::max);
+        assert!((most - 1.08).abs() < 0.005, "{most}");
+        assert_eq!(key_pop(KEY_POP), 1.0);
     }
 
     #[test]

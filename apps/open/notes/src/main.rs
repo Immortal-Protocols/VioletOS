@@ -8,7 +8,7 @@ use std::{fs, io};
 use violet::faceplate::{
     self as fp,
     parts::{self, Tone, FULL, H, TOP, W},
-    spring::{project, rubberband, Glide},
+    spring::{project, rubberband, Glide, Tracker},
     swipe::SwipeRow,
     tokens::{self, gesture, layout, size, space},
     Style, Typography,
@@ -334,7 +334,18 @@ struct Pane {
     way: Way,
     /// The finger holds it.
     held: bool,
-    trail: Vec<(Instant, f32)>,
+    /// Where it stood when the finger took it, and the slop taken out once the drag was
+    /// recognised (gesture.js drag: so it does not jump as the drag starts).
+    start: f32,
+    ox: Option<f32>,
+    /// The finger's samples by the touch's own times (gesture.js Tracker).
+    trail: Tracker,
+}
+
+impl Pane {
+    fn new(shot: Canvas, at: Glide, way: Way) -> Self {
+        Self { shot, at, way, held: false, start: 0.0, ox: None, trail: Tracker::default() }
+    }
 }
 
 struct Notes {
@@ -374,6 +385,12 @@ struct Notes {
     /// The list, or a long note, as it moves on its own (fp::scroll: thrown, past an end and
     /// back, caught by a finger).
     flow: fp::scroll::Scroller,
+    /// The note drawn ready for a back-swipe from the edge, on the touch-down in the strip
+    /// (one canvas, kept between swipes).
+    spare: Option<Canvas>,
+    /// The spare shows the note as it stands for this touch (drawn on its touch-down); any
+    /// other picture in it (a note that landed while the finger was down) is drawn again.
+    spare_ready: bool,
 }
 
 impl Notes {
@@ -403,6 +420,8 @@ impl Notes {
             stamp: 0,
             offer: Default::default(),
             flow: fp::scroll::Scroller::new(1.0, 0.0),
+            spare: None,
+            spare_ready: false,
         }
     }
 
@@ -757,13 +776,19 @@ impl Notes {
     /// The note as it stands, for the pane that carries it.
     fn shot(&self, i: usize, typing: bool) -> Canvas {
         let mut shot = Canvas::new(violet::W, violet::H);
-        self.draw_note(&mut shot, i, typing);
-        if typing {
-            self.keys.draw(&mut shot, &self.legacy);
-        } else {
-            fp::home_indicator(&mut shot);
-        }
+        self.shot_into(&mut shot, i, typing);
         shot
+    }
+
+    /// The same, into a canvas already made (the edge's spare, so the first frame of a
+    /// back-swipe neither allocates nor draws the note).
+    fn shot_into(&self, shot: &mut Canvas, i: usize, typing: bool) {
+        self.draw_note(shot, i, typing);
+        if typing {
+            self.keys.draw(shot, &self.legacy);
+        } else {
+            fp::home_indicator(shot);
+        }
     }
 
     // ------------------------------------------------------------ moving between the two
@@ -778,10 +803,11 @@ impl Notes {
         self.swiped = None;
         self.keys = Keyboard::with_action("return");
         self.relay();
-        let shot = self.shot(i, false);
+        let mut shot = self.spare.take().unwrap_or_else(|| Canvas::new(violet::W, violet::H));
+        self.shot_into(&mut shot, i, false);
         let mut at = Glide::at(W);
         at.to(0.0, true, 0.0, Instant::now());
-        self.pane = Some(Pane { shot, at, way: Way::In, held: false, trail: Vec::new() });
+        self.pane = Some(Pane::new(shot, at, Way::In));
     }
 
     fn write_new(&mut self) {
@@ -797,7 +823,7 @@ impl Notes {
         let Page::Edit(i) = self.page else { return };
         let mut pane = self.pane.take().unwrap_or_else(|| {
             let shot = self.shot(i, self.typing);
-            Pane { shot, at: Glide::at(0.0), way: Way::Out, held: false, trail: Vec::new() }
+            Pane::new(shot, Glide::at(0.0), Way::Out)
         });
         pane.way = Way::Out;
         pane.held = false;
@@ -853,7 +879,9 @@ impl Notes {
             }
         }
         if let Some(way) = landed {
-            self.pane = None;
+            if let Some(pane) = self.pane.take() {
+                self.spare = Some(pane.shot);
+            }
             if way == Way::In {
                 // the field takes the caret and the keyboard comes up
                 self.typing = true;
@@ -1008,31 +1036,30 @@ impl Notes {
         }
     }
 
-    /// The finger's speed along x over the last moments, in logical pixels a second.
-    fn pane_speed(trail: &[(Instant, f32)]) -> f32 {
-        let window = Duration::from_millis(gesture::VELOCITY_WINDOW as u64);
-        let Some(&(last, x1)) = trail.last() else { return 0.0 };
-        let Some(&(first, x0)) = trail.iter().find(|(at, _)| last.duration_since(*at) <= window) else { return 0.0 };
-        let dt = last.duration_since(first).as_secs_f32();
-        if dt > 0.0 { (x1 - x0) / dt } else { 0.0 }
-    }
 
     /// A touch. True when the screen needs drawing.
     fn touch(&mut self, kind: u16, px: i32, py: i32) -> bool {
         use device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
-        // A note on its way is not dropped on the floor: a finger that comes down lands it at
-        // once where it was going, and the touch is answered by the page it arrived on (it
-        // used to be ignored for the whole slide, about 0.6 s). One drawn back by the finger
-        // follows it.
-        if self.pane.as_ref().is_some_and(|p| !p.held) {
-            if kind != device::TOUCH_DOWN {
-                return false;
+        // A note on its way is never landed by a touch (os/pane.js): it glides on, and the
+        // touch is answered by the page it is going to. A finger on its grip, the 20 px strip
+        // at its left edge, catches it where it is; the finger then carries it, and lets it go
+        // with its own speed. (Only a note arriving or coming back: one leaving is the list's.)
+        let stamp = fp::scroll::stamp(self.stamp, Instant::now());
+        if kind == TOUCH_DOWN {
+            self.spare_ready = false;
+            let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
+            if let (Some(pane), Page::Edit(_)) = (self.pane.as_mut(), self.page) {
+                if !pane.held && pane.way != Way::Out && y >= TOP && x >= pane.at.value && x < pane.at.value + gesture::EDGE_WIDTH {
+                    pane.at.set(pane.at.value);
+                    pane.held = true;
+                    pane.start = pane.at.value;
+                    pane.ox = None;
+                    pane.trail.start(stamp, x, y);
+                    self.pressed = None;
+                    self.down = Some(Down { x, y, scroll: self.text_scroll, moved: false, scrolling: false, edge: true });
+                    return true;
+                }
             }
-            if let Some(pane) = self.pane.as_mut() {
-                let to = pane.at.target;
-                pane.at.set(to);
-            }
-            self.step();
         }
         if !self.typing {
             self.on_keys = false;
@@ -1076,7 +1103,17 @@ impl Notes {
                     let (top, foot) = self.frame(self.typing).window;
                     let target = self.hits.iter().copied().find(|(_, r)| y >= top && y < foot && r.contains(px, py));
                     self.swiped = target.map(|(_, r)| r);
-                    self.swipe.begin(target, px, py);
+                    self.swipe.begin(target, px, py, stamp);
+                }
+                if let (true, Page::Edit(i), None) = (edge, self.page, self.pane.as_ref()) {
+                    // the note the edge may draw back is drawn now, while nothing moves, as it
+                    // will look once the drag takes the press away
+                    let mut spare = self.spare.take().unwrap_or_else(|| Canvas::new(violet::W, violet::H));
+                    let pressed = self.pressed.take();
+                    self.shot_into(&mut spare, i, self.typing);
+                    self.pressed = pressed;
+                    self.spare = Some(spare);
+                    self.spare_ready = true;
                 }
                 true
             }
@@ -1088,18 +1125,39 @@ impl Notes {
                     self.pressed = None;
                 }
                 let (moved, edge, scrolling, began, from) = (down.moved, down.edge, down.scrolling, down.y, down.scroll);
-                if let Some(pane) = self.pane.as_mut() {
-                    // drawn back by the finger one to one; the wrong way it resists
-                    pane.at.set(if dx < 0.0 { rubberband(dx, W) } else { dx });
-                    pane.trail.push((Instant::now(), x));
+                if let Some(pane) = self.pane.as_mut().filter(|p| p.held) {
+                    // drawn back by the finger one to one from where it was taken, the slop
+                    // taken out; the wrong way it resists
+                    pane.trail.add(stamp, x, y);
+                    if !moved {
+                        return true;
+                    }
+                    let ox = *pane.ox.get_or_insert(dx.signum() * gesture::SLOP.min(dx.abs()));
+                    let v = pane.start + dx - ox;
+                    pane.at.set(if v < 0.0 { rubberband(v, W) } else { v });
                     return true;
                 }
-                if let (true, true, Page::Edit(i)) = (edge, moved && dx > 0.0 && dx.abs() > dy.abs(), self.page) {
-                    let shot = self.shot(i, self.typing);
-                    self.pane = Some(Pane { shot, at: Glide::at(dx), way: Way::Back, held: true, trail: vec![(Instant::now(), x)] });
+                if let (true, true, Page::Edit(i), true) = (edge, moved && dx > 0.0 && dx.abs() > dy.abs(), self.page, self.pane.is_none()) {
+                    let shot = match (self.spare.take(), std::mem::take(&mut self.spare_ready)) {
+                        // drawn on the touch-down: the first frame is only put together
+                        (Some(shot), true) => shot,
+                        // (a picture from before, a note that landed under the finger: drawn
+                        // again as the note stands now)
+                        (Some(mut shot), false) => {
+                            self.shot_into(&mut shot, i, self.typing);
+                            shot
+                        }
+                        (None, _) => self.shot(i, self.typing),
+                    };
+                    let ox = gesture::SLOP.min(dx);
+                    let mut pane = Pane::new(shot, Glide::at(dx - ox), Way::Back);
+                    pane.held = true;
+                    pane.ox = Some(ox);
+                    pane.trail.start(stamp, x, y);
+                    self.pane = Some(pane);
                     return true;
                 }
-                if self.page == Page::List && self.swipe.follow(px, py) {
+                if self.page == Page::List && self.swipe.follow(px, py, stamp) {
                     self.pressed = None;
                     return true;
                 }
@@ -1132,10 +1190,16 @@ impl Notes {
                     self.flow.up(fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
                     self.take_flow();
                 }
-                if let Some(pane) = self.pane.as_mut() {
-                    // where its momentum points decides: past half the width it leaves
-                    let speed = Self::pane_speed(&pane.trail);
+                if let Some(pane) = self.pane.as_mut().filter(|p| p.held) {
                     pane.held = false;
+                    if !down.moved {
+                        // caught and let go without moving it: it goes on to its place
+                        pane.at.to(0.0, pane.way == Way::In, 0.0, Instant::now());
+                        return true;
+                    }
+                    // where its momentum points decides: past half the width it leaves
+                    pane.trail.add(stamp, x, y);
+                    let speed = pane.trail.velocity().0;
                     if pane.at.value + project(speed, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
                         // let go far enough: the page goes (pane.js)
                         fp::feel::haptic("tick");
@@ -1146,7 +1210,7 @@ impl Notes {
                     }
                     return true;
                 }
-                let swiped = self.page == Page::List && self.swipe.release(px, py);
+                let swiped = self.page == Page::List && self.swipe.release(px, py, stamp);
                 if !swiped && !down.moved {
                     self.tap(held, x, y);
                 }
@@ -1502,6 +1566,76 @@ mod tests {
         assert_eq!((notes.page, notes.book.notes.len()), (Page::List, 2));
         assert!(matches!(notes.notice.as_ref().map(|n| &n.said), Some(Said::Deleted(0, _))));
         assert!(notes.pane.as_ref().is_some_and(|p| p.way == Way::Out));
+    }
+
+    /// A note on its way is never landed by a touch: a tap elsewhere lets it glide on, a
+    /// finger on its left edge catches it where it is and carries it from there (the slop
+    /// taken out), and a still release lets it go on to its place.
+    #[test]
+    fn a_note_on_its_way_is_caught_by_its_edge_and_never_landed() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("catch");
+        notes.open(0);
+        let t0 = Instant::now();
+        let mid = notes.pane.as_mut().unwrap().at.advance(t0 + Duration::from_millis(120));
+        assert!(mid > 40.0 && mid < W - 40.0, "{mid}");
+        let d = |v: f32| (v * fp::SCALE) as i32;
+        // a touch on the note, away from its edge: it is not landed
+        notes.stamp = 1_000;
+        notes.touch(device::TOUCH_DOWN, d(mid + 100.0), d(400.0));
+        let pane = notes.pane.as_ref().expect("still on its way");
+        assert!(!pane.held && pane.at.moving() && pane.at.value == mid);
+        notes.touch(device::TOUCH_UP, d(mid + 100.0), d(400.0));
+        // a finger on its edge catches it where it is
+        notes.stamp = 200_000;
+        notes.touch(device::TOUCH_DOWN, d(mid + 5.0), d(400.0));
+        let pane = notes.pane.as_ref().unwrap();
+        assert!(pane.held && !pane.at.moving() && pane.at.value == mid);
+        // under the slop it stays; past it, it follows from where it was, without the slop
+        notes.stamp = 216_000;
+        notes.touch(device::TOUCH_MOVE, d(mid + 5.0 + 6.0), d(400.0));
+        assert_eq!(notes.pane.as_ref().unwrap().at.value, mid);
+        notes.stamp = 232_000;
+        notes.touch(device::TOUCH_MOVE, d(mid + 5.0 + 30.0), d(400.0));
+        let v = notes.pane.as_ref().unwrap().at.value;
+        assert!((v - (mid + 20.0)).abs() < 1.0, "{v} {mid}");
+        // let go still where it was caught: it goes on in
+        let mut notes = fresh("catch-still");
+        notes.open(0);
+        let mid = notes.pane.as_mut().unwrap().at.advance(Instant::now() + Duration::from_millis(120));
+        notes.stamp = 1_000;
+        notes.touch(device::TOUCH_DOWN, d(mid + 5.0), d(400.0));
+        notes.stamp = 60_000;
+        notes.touch(device::TOUCH_UP, d(mid + 5.0), d(400.0));
+        let pane = notes.pane.as_ref().unwrap();
+        assert!(!pane.held && pane.at.moving() && pane.at.target == 0.0 && pane.way == Way::In);
+    }
+
+    /// The note drawn back by its edge is the note as it stands: a picture left over from a
+    /// note that landed while the finger was down is drawn again, never shown stale.
+    #[test]
+    fn a_back_swipe_never_shows_a_stale_picture_of_the_note() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("stale");
+        notes.open(0);
+        let d = |v: f32| (v * fp::SCALE) as i32;
+        // a finger in the strip while the note is still on its way (far from its edge)
+        notes.stamp = 1_000;
+        notes.touch(device::TOUCH_DOWN, d(5.0), d(400.0));
+        assert!(notes.pane.as_ref().is_some_and(|p| !p.held));
+        // the note lands under the finger: its picture is kept as the spare
+        notes.pane.as_mut().unwrap().at.set(0.0);
+        notes.step();
+        assert!(notes.pane.is_none() && notes.spare.is_some());
+        // and what it shows changes (without its keyboard here, so the picture holds still)
+        notes.typing = false;
+        notes.keys = Keyboard::with_action("return");
+        notes.book.notes[0].2 = "Something else entirely".into();
+        notes.stamp = 20_000;
+        notes.touch(device::TOUCH_MOVE, d(40.0), d(402.0));
+        let pane = notes.pane.as_ref().expect("drawn back by the edge");
+        assert!(pane.held);
+        assert!(pane.shot.px[..] == notes.shot(0, false).px[..], "the picture is the note as it stands");
     }
 
     #[test]

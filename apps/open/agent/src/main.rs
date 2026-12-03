@@ -1280,6 +1280,8 @@ fn main() {
         silence: 0,
         since: Instant::now(),
     };
+    // one edge on a phone whose band Display prints over the app: Display's (display-agent-8)
+    a.composer.edge_by_display = status.get("band").is_some_and(|v| v == "over");
     a.composer.receive();
     let mut touch_start=None;
     a.connect();
@@ -1303,8 +1305,13 @@ fn main() {
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
     let mut last_line_pub = String::new();
+    // How long the loop may wait for news: 20 ms, or less when a frame is due sooner on the
+    // panel's grid (violet::frame::due); and a finger's news, drawn on the next frame of the
+    // grid, not after the gate for other news (display-agent-6)
+    let mut wait = Duration::from_millis(20);
+    let mut touched = false;
     loop {
-        let mut first = match rx.recv_timeout(Duration::from_millis(20)) {
+        let mut first = match rx.recv_timeout(wait) {
             Ok(m) => Some(m),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(_) => return,
@@ -1334,12 +1341,14 @@ fn main() {
                     a.focused = false;
                     a.update_mic();
                 }
-                Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => { touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, &typography); }
+                Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => { touched = true; touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, &typography); }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_MOVE => {
+                    touched = true;
                     if touch_start.is_some_and(|(x,y): (i32,i32)|(x-e.x).abs().max((y-e.y).abs())>violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)){touch_start=None}
                     a.touch_move(e.x, e.y, e.t_us);
                 }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_UP => {
+                    touched = true;
                     // a touch the conversation took for a scroll presses nothing
                     let taken = a.touch_up(e.t_us);
                     if touch_start.take().is_some_and(|(x,y)|(x-e.x).abs().max((y-e.y).abs())<=violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)) && !taken {a.tap(e.x,e.y,&typography)}
@@ -1562,10 +1571,12 @@ fn main() {
                 let _ = violet::sys(&format!("set agent.line {clean_line}"));
             }
         }
-        // Push live audio levels to Display's Pixel V10 dual-ear top glow (~12.5 Hz; Display smooths at 20 FPS).
+        // Push live audio levels to Display's edge and band (every 33 ms while a voice is live, as
+        // os/agent.js feeds its edge: at 80 ms the light running out along the edge went in
+        // stair-steps of 26 px, display-agent-18; Display's 40 ms attack follows each).
         if !a.emulator || a.paired() {
             let voice_active = a.home_session || !a.muted || a.speaking || a.activity == Activity::Speaking;
-            let interval = if voice_active { Duration::from_millis(80) } else { Duration::from_millis(500) };
+            let interval = if voice_active { VOICE_LEVEL_EVERY } else { Duration::from_millis(500) };
             if voice_active != last_voice_active || (voice_active && last_voice_pub.elapsed() >= interval) {
                 last_voice_active = voice_active;
                 last_voice_pub = Instant::now();
@@ -1597,9 +1608,12 @@ fn main() {
             a.since = Instant::now();
         }
         // the agent's figure moves with a voice and while it thinks: drawn again without news
-        // and while something opens or closes (round 27: the glide)
+        // and while something opens or closes (round 27: the glide). Whatever moves is drawn on
+        // every frame of the panel (display-agent-6: it was drawn at 16 to 30 a second, and the
+        // keyboard, the menus and the scroll under the finger stepped)
         let opening = a.composer.moving() || a.notice.as_ref().is_some_and(|n| n.moving());
-        if a.focused && (opening || if a.paired() { a.composer.lively() } else { faceplate::pairing_lively(&a) }) && last_draw.elapsed() > Duration::from_millis(33) {
+        let moving = a.focused && (opening || if a.paired() { a.composer.lively() } else { faceplate::pairing_lively(&a) });
+        if moving {
             a.dirty = true;
         }
         // the live grain of the orange key steps on eight times a second
@@ -1612,17 +1626,52 @@ fn main() {
             a.dirty = true;
         }
         a.out_level = (playing.load(Ordering::Relaxed).min(32767) as f32 / 7500.0).clamp(0.0, 1.0);
-        if a.dirty && a.focused && last_draw.elapsed() > Duration::from_millis(if a.composer.lively() { 30 } else { 60 }) {
-            a.dirty = false;
-            last_draw = Instant::now();
-            faceplate::frame(&a, &mut c, &typography, &fonts);
-            screen.show_all(&c);
+        wait = Duration::from_millis(20);
+        if a.dirty && a.focused && frame_wanted(moving || touched, last_draw.elapsed()) {
+            // on the panel's grid: one period after the last frame shown, whatever drawing took
+            let due = violet::frame::due();
+            if due.is_zero() {
+                a.dirty = false;
+                touched = false;
+                last_draw = Instant::now();
+                faceplate::frame(&a, &mut c, &typography, &fonts);
+                screen.show_all(&c);
+            } else {
+                wait = due.min(wait);
+            }
         }
     }
 }
 
+/// While a voice is live its levels go to Display this often (os/agent.js `setInterval(tick, 33)`).
+const VOICE_LEVEL_EVERY: Duration = Duration::from_millis(33);
+/// News that moves nothing (a line of text arriving) is drawn at most this often; what moves,
+/// or answers a finger, on every frame of the panel.
+const NEWS_EVERY: Duration = Duration::from_millis(33);
+
+/// Whether a dirty screen is drawn now (on the panel's grid, `violet::frame::due`): at once
+/// when something moves or a finger has just done something; other news no sooner than
+/// NEWS_EVERY after the last frame, as it was.
+fn frame_wanted(moving: bool, since: Duration) -> bool {
+    moving || since >= NEWS_EVERY
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_moves_is_drawn_on_every_frame_of_the_panel() {
+        use std::time::Duration;
+        // display-agent-6: a glide, a ring or the scroll under the finger was drawn 33 to 60 ms
+        // apart; now nothing holds a moving frame back but the panel's own grid
+        assert!(super::frame_wanted(true, Duration::from_millis(1)));
+        assert!(super::frame_wanted(true, Duration::ZERO));
+        // news that moves nothing still waits its 33 ms
+        assert!(!super::frame_wanted(false, Duration::from_millis(16)));
+        assert!(super::frame_wanted(false, Duration::from_millis(33)));
+        // and the voice reaches the edge as often as the design feeds it
+        assert_eq!(super::VOICE_LEVEL_EVERY, Duration::from_millis(33));
+    }
+
     #[test]
     fn only_installed_programs_can_request_python() {
         let list = "native\t32\tNative\npython\t64\tPython\tpackage\ntally\t37\tTally\n.free\t0";

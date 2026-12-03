@@ -75,6 +75,75 @@ pub fn back(cv: &mut Canvas, pressed: bool) {
     square_key(cv, BACK.0, BACK.1, "chevron-left", pressed);
 }
 
+/// The back key gone down `travel` (from `Presses::travel`: on the spring `press`).
+pub fn back_moving(cv: &mut Canvas, pressed: bool, travel: f32) {
+    square_key_moving(cv, BACK.0, BACK.1, "chevron-left", pressed, travel);
+}
+
+/// How far each key that was touched has gone down: it goes down under the finger and comes
+/// back on its own spring, `press` (0.16 s, 0.9; gesture.js `pressable`), by
+/// `press::TRAVEL` (2 px) on each edge, not in one frame. A key is named by an id of the
+/// caller's choosing. Asked for while drawing; `moving` says when frames are still needed.
+#[derive(Default, Debug)]
+pub struct Presses {
+    keys: std::cell::RefCell<Vec<(u64, super::spring::Motion)>>,
+}
+
+impl Presses {
+    /// How far key `id` stands down now (logical px, 0 to `press::TRAVEL`), held or not.
+    pub fn travel(&self, id: u64, held: bool) -> f32 {
+        use super::tokens::{press, spring};
+        let to = if held { 1.0 } else { 0.0 };
+        let now = std::time::Instant::now();
+        let mut keys = self.keys.borrow_mut();
+        let at = match keys.iter_mut().find(|(k, _)| *k == id) {
+            Some((_, m)) => {
+                // (where it has got to by now first, then turned with the speed it has there)
+                m.advance(now, &spring::PRESS, 0.001);
+                if m.target != to {
+                    let v = m.velocity;
+                    m.to(to, v);
+                }
+                m.value
+            }
+            None if held => {
+                let mut m = super::spring::Motion::at(0.0);
+                m.to(1.0, 0.0);
+                keys.push((id, m));
+                0.0
+            }
+            None => 0.0,
+        };
+        // a key back at rest is forgotten
+        keys.retain(|(_, m)| m.moving() || m.value != 0.0);
+        press::TRAVEL * at.clamp(0.0, 1.2)
+    }
+
+    /// A key is still on its way down or back. Each is stepped here too, so a key that is no
+    /// longer drawn (its page went while it moved) still comes to rest and stops asking for
+    /// frames.
+    pub fn moving(&self) -> bool {
+        use super::tokens::spring;
+        let now = std::time::Instant::now();
+        let mut keys = self.keys.borrow_mut();
+        for (_, m) in keys.iter_mut() {
+            m.advance(now, &spring::PRESS, 0.001);
+        }
+        keys.retain(|(_, m)| m.moving() || m.value != 0.0);
+        keys.iter().any(|(_, m)| m.moving())
+    }
+
+    /// Each key still on its way down or back, by its id (for a screen that draws only what
+    /// changed); call after `moving`.
+    pub fn each_moving(&self, mut f: impl FnMut(u64)) {
+        for (id, m) in self.keys.borrow().iter() {
+            if m.moving() {
+                f(*id);
+            }
+        }
+    }
+}
+
 /// A touch counts on the key and on the minimum target round it.
 pub fn back_hit(x: f32, y: f32) -> bool {
     let grow = (size::TARGET - BACK.2) / 2.0;
@@ -85,8 +154,12 @@ pub fn back_hit(x: f32, y: f32) -> bool {
 /// 2 px per edge (fp-button shape="square" travels as every key does) and its icon shrinks
 /// with it round the same middle (as `key`; the owner, 3 December).
 pub fn square_key(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: bool) {
+    square_key_moving(cv, x, y, name, pressed, if pressed { super::tokens::press::TRAVEL } else { 0.0 });
+}
+
+/// The same key gone down `travel` (from `Presses::travel`: on the spring `press`).
+pub fn square_key_moving(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: bool, travel: f32) {
     let side = size::CONTROL_SM;
-    let travel = if pressed { super::tokens::press::TRAVEL } else { 0.0 };
     super::plate(cv, bounds(x + travel, y + travel, side - 2.0 * travel, side - 2.0 * travel), if pressed { b().key_pressed } else { b().key });
     let small = size::ICON_XS * (side - 2.0 * travel) / side;
     icon(cv, name, x + (side - small) / 2.0, y + (side - small) / 2.0, small, b().ink_1);
@@ -497,6 +570,65 @@ pub fn raised() -> Color {
 pub const NOTICE_TOP: f32 = TOP + space::S12;
 pub const NOTICE_HIGH: f32 = space::S40;
 
+/// A notice's way in and out (os/system.js notify, as Settings, Notes and the Arcade bring
+/// theirs): it drops in from above the screen on the opening glide, stands for its time, and
+/// goes back up on the closing one. A new one while one stands is taken over from where it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Dropping {
+    since: std::time::Instant,
+    stay: std::time::Duration,
+    /// How far it has come out: 0 above the screen, 1 in its place.
+    drop: super::spring::Glide,
+    leaving: bool,
+}
+
+impl Dropping {
+    pub fn new(stay: std::time::Duration, was: Option<Dropping>, now: std::time::Instant) -> Self {
+        let mut drop = was.map_or(super::spring::Glide::at(0.0), |n| n.drop);
+        drop.to(1.0, true, 0.0, now);
+        Self { since: now, stay, drop, leaving: false }
+    }
+
+    /// Its top now (logical px).
+    pub fn top(&self) -> f32 {
+        NOTICE_TOP - (1.0 - self.drop.value) * (NOTICE_TOP + NOTICE_HIGH)
+    }
+
+    /// On its way in or out: a frame for each frame (standing, it needs none).
+    pub fn moving(&self) -> bool {
+        self.drop.moving()
+    }
+
+    /// It has gone back up.
+    pub fn gone(&self) -> bool {
+        self.leaving && !self.drop.moving()
+    }
+
+    /// One step of its time; `stay` false keeps it where it is (a picture held for a scene).
+    pub fn step(&mut self, now: std::time::Instant, stay: bool) {
+        if !self.leaving && !stay && now.saturating_duration_since(self.since) >= self.stay {
+            self.leaving = true;
+            self.drop.to(0.0, false, 0.0, now);
+        }
+        if self.drop.moving() {
+            self.drop.advance(now);
+        }
+    }
+
+    /// Sent away before its time (touched): it goes back up from where it is.
+    pub fn leave(&mut self, now: std::time::Instant) {
+        if !self.leaving {
+            self.leaving = true;
+            self.drop.to(0.0, false, 0.0, now);
+        }
+    }
+
+    /// While it stands: how long until it leaves.
+    pub fn due(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        (!self.leaving && !self.drop.moving()).then(|| (self.since + self.stay).saturating_duration_since(now))
+    }
+}
+
 /// The frames of a notice whose top is at `y`: its plate and its key, if it has one (logical
 /// pixels, (x, y, width, height)). One line and, when something can be taken back, one key.
 pub fn notice_frames(f: &Typography, heading: &str, message: &str, action: Option<&str>, y: f32) -> ((f32, f32, f32, f32), Option<(f32, f32, f32, f32)>) {
@@ -880,8 +1012,14 @@ pub fn key_plate(cv: &mut Canvas, frame: Rect, tone: Tone, pressed: bool) {
 /// same middle (the owner, 3 December: the press "doesn't apply to icon and text inside").
 #[allow(clippy::too_many_arguments)]
 pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
+    key_moving(cv, f, x, y, w, h, word, glyph, tone, pressed, if pressed { super::tokens::press::TRAVEL } else { 0.0 })
+}
+
+/// The same key gone down `travel` (from `Presses::travel`: on the spring `press`), what is
+/// on it shrinking with it.
+#[allow(clippy::too_many_arguments)]
+pub fn key_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool, travel: f32) {
     let ink = key_tones(tone, pressed).1;
-    let travel = if pressed { super::tokens::press::TRAVEL } else { 0.0 };
     key_plate(cv, bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
     // what the key is (its style, its icon's size) is decided at rest; pressed, all of it is
     // drawn `k` the size round the key's middle
@@ -891,7 +1029,9 @@ pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word
     // the icon by the key's size, as the reference measures it: 32 in a large key, 24 in a
     // 64 key, 20 in a 48 key, 16 in a small one
     let side = if h <= size::CONTROL_SM { size::ICON_XS } else if large { size::ICON_LG } else if h >= size::CONTROL_LG { size::ICON_MD } else { size::ICON_SM };
-    let k = if pressed { (h - 2.0 * travel) / h } else { 1.0 };
+    // (with the travel as its spring has it: the glyph cache keeps sizes by the quarter
+    // point, so the few between are all it ever holds for a key)
+    let k = (h - 2.0 * travel) / h;
     let (x, y, w, h) = (x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k);
     let style = Style { size: style.size * k, line: style.line * k, ..style };
     let (pad, gap, side) = (pad * k, gap * k, side * k);
@@ -1127,6 +1267,62 @@ pub fn lamp(cv: &mut Canvas, cx: f32, cy: f32, side: f32, tone: Color) {
 
 #[cfg(test)]
 mod tests {
+
+    /// A key goes down on the spring `press` and comes back on it, not in one frame.
+    #[test]
+    fn a_key_goes_down_and_comes_back_on_the_press_spring() {
+        use super::Presses;
+        use crate::faceplate::tokens::press::TRAVEL;
+        let p = Presses::default();
+        assert_eq!(p.travel(7, true), 0.0, "the first frame it has not moved yet");
+        assert!(p.moving());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let part = p.travel(7, true);
+        assert!(part > 0.0 && part < TRAVEL * 1.05, "{part}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let down = p.travel(7, true);
+        assert!((down - TRAVEL).abs() < 0.05 && !p.moving(), "{down}");
+        // let go: it comes back over frames
+        let first = p.travel(7, false);
+        assert!(first > TRAVEL * 0.9 && p.moving(), "{first}");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(p.travel(7, false), 0.0);
+        assert!(!p.moving());
+        // a key never touched stands still
+        assert_eq!(p.travel(9, false), 0.0);
+        // a key let go and then no longer drawn (its page went) still comes to rest: the
+        // screen is not kept drawing for it
+        let first = p.travel(9, true);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        p.travel(9, false);
+        assert!(first == 0.0 && p.moving());
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!p.moving(), "it settled without being drawn");
+    }
+
+    /// A notice drops in on the opening glide from above the screen, stands for its time
+    /// without asking for frames, and goes back up on the closing glide.
+    #[test]
+    fn a_notice_drops_in_stands_and_goes_back_up() {
+        use super::{Dropping, NOTICE_HIGH, NOTICE_TOP};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut n = Dropping::new(Duration::from_millis(1800), None, t0);
+        assert!(n.moving() && (n.top() + NOTICE_HIGH).abs() < 1e-3, "it starts above the screen");
+        n.step(t0 + Duration::from_millis(16), false);
+        assert!(n.top() > -NOTICE_HIGH && n.top() < NOTICE_TOP);
+        n.step(t0 + Duration::from_millis(1500), false);
+        assert!(!n.moving() && n.top() == NOTICE_TOP);
+        assert_eq!(n.due(t0 + Duration::from_millis(1500)), Some(Duration::from_millis(300)));
+        n.step(t0 + Duration::from_millis(1800), false);
+        assert!(n.moving() && !n.gone());
+        n.step(t0 + Duration::from_millis(3800), false);
+        assert!(n.gone());
+        // held for a picture, it stays
+        let mut n = Dropping::new(Duration::from_millis(1800), None, t0);
+        n.step(t0 + Duration::from_secs(9), true);
+        assert!(!n.gone() && n.top() == NOTICE_TOP);
+    }
 
     #[test]
     fn the_offer_film_shows_its_rest_pose_first_then_loops_past_it() {

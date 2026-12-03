@@ -162,6 +162,14 @@ pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, size: Size, 
     key_toned(cv, f, x, y, w, size.height(), size, word, glyph, tone, pressed)
 }
 
+/// The same key gone down `travel` (fp::parts::Presses: on the spring `press`).
+#[allow(clippy::too_many_arguments)]
+pub fn key_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, size: Size, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool, travel: f32) {
+    let h = size.height();
+    parts::key_plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
+    key_in_moving(cv, f, x, y, w, h, size, word, glyph, None, parts::key_tones(tone, pressed).1, travel)
+}
+
 /// A key in a tone, `h` high: its plate is the system's own (`parts::key_plate`), so the
 /// accent key is lit from its corner and grained as the look has it (round 25, `accentKey`).
 #[allow(clippy::too_many_arguments)]
@@ -174,7 +182,12 @@ pub fn key_toned(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32
 /// The same key in tones of the caller's choosing (a key set into a box, a key that cannot be pressed).
 #[allow(clippy::too_many_arguments)]
 pub fn key_in(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, size: Size, word: &str, glyph: Option<&str>, fill: Option<Color>, ink: Color, pressed: bool) {
-    let travel = if pressed { press::TRAVEL } else { 0.0 };
+    key_in_moving(cv, f, x, y, w, h, size, word, glyph, fill, ink, if pressed { press::TRAVEL } else { 0.0 })
+}
+
+/// The same key gone down `travel` (fp::parts::Presses: on the spring `press`).
+#[allow(clippy::too_many_arguments)]
+pub fn key_in_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, size: Size, word: &str, glyph: Option<&str>, fill: Option<Color>, ink: Color, travel: f32) {
     if let Some(fill) = fill {
         fp::plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
     }

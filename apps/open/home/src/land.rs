@@ -30,6 +30,52 @@ const OMEGA: f32 = 22.0;
 const SETTLE: f32 = 0.30;
 /// The most it may give way, whatever the runtime says.
 const MOST: f32 = 0.05;
+/// One frame of the panel (s): a frame drawn now is on the glass this much later, so it is
+/// drawn for then.
+const LEAD: f32 = 1.0 / 60.0;
+/// The landing's own time is believed this far back at most (s): a frame and a half, and the
+/// time the event took to come.
+const LATE_MOST: f32 = 0.05;
+
+/// The phone's CLOCK_MONOTONIC in µs: the clock the runtime stamps its events with
+/// (runtime/open/sys.rs `now_ns`, which the applications' own clock reads too). None where
+/// it is not that clock (the Mac).
+fn monotonic_us() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Timespec {
+            sec: i64,
+            nsec: i64,
+        }
+        extern "C" {
+            fn clock_gettime(clock: i32, at: *mut Timespec) -> i32;
+        }
+        let mut at = Timespec { sec: 0, nsec: 0 };
+        // (CLOCK_MONOTONIC is 1 on Linux)
+        if unsafe { clock_gettime(1, &mut at) } == 0 && at.sec >= 0 {
+            return Some(at.sec as u64 * 1_000_000 + at.nsec as u64 / 1000);
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// When the app landed, on this process's clock: the event's own stamp (`t_us`, the runtime's
+/// frame of the landing) read against the clock now, believed up to `LATE_MOST` back; `now`
+/// where there is no stamp to read.
+pub fn landed_at(now: Instant, clock_us: Option<u64>, t_us: u64) -> Instant {
+    match clock_us {
+        Some(c) if t_us != 0 && c >= t_us => {
+            let late = std::time::Duration::from_micros(c - t_us).min(std::time::Duration::from_secs_f32(LATE_MOST));
+            now.checked_sub(late).unwrap_or(now)
+        }
+        _ => now,
+    }
+}
 
 /// Home's tiles as the runtime reads them: "/apps/NAME x y w h" a line, device pixels.
 pub fn list(home: &Home, s: &State) -> String {
@@ -78,9 +124,12 @@ pub struct Landing {
 }
 
 impl Landing {
-    /// The app landed in the tile whose middle is (`x`, `y`): the tile there, if it is the same
-    /// (its middle within two pixels: Home did not move it meanwhile).
-    pub fn start(home: &Home, s: &State, x: i32, y: i32, code: u16) -> Option<Landing> {
+    /// The app landed in the tile whose middle is (`x`, `y`), at `t_us` (the event's own
+    /// stamp): the tile there, if it is the same (its middle within two pixels: Home did not
+    /// move it meanwhile). Its clock starts at the landing itself, not when Home has the event
+    /// and has drawn the tile: the tile gives way at the rate the app was shrinking, one
+    /// movement, instead of standing a frame or two and then dipping.
+    pub fn start(home: &Home, s: &State, x: i32, y: i32, code: u16, t_us: u64) -> Option<Landing> {
         let i = home.hit(&s.apps, x, y).filter(|&i| i < s.apps.len())?;
         let rect = home.tile_rect(i)?;
         if ((rect.x0 + rect.x1) / 2 - x).abs() > 2 || ((rect.y0 + rect.y1) / 2 - y).abs() > 2 {
@@ -88,16 +137,30 @@ impl Landing {
         }
         let sprite = crate::glide::draw_alone(home, s, i, rect.width(), rect.height())?;
         let now = Instant::now();
-        Some(Landing { name: s.apps[i].name.clone(), rect, sprite, began: now, depth: (code as f32 / 10_000.0).clamp(0.0, MOST), drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() })
+        let began = landed_at(now, monotonic_us(), t_us);
+        Some(Landing { name: s.apps[i].name.clone(), rect, sprite, began, depth: (code as f32 / 10_000.0).clamp(0.0, MOST), drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() })
+    }
+
+    /// Seconds into the landing for a frame drawn at `now`: the time it will be on the glass.
+    fn t(&self, now: Instant) -> f32 {
+        now.saturating_duration_since(self.began).as_secs_f32() + LEAD
     }
 
     pub fn over(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.began).as_secs_f32() >= SETTLE
+        self.t(now) >= SETTLE
     }
 
     /// Its size at `now`, a part of its own.
     pub fn scale(&self, now: Instant) -> f32 {
-        1.0 - give(self.depth, now.saturating_duration_since(self.began).as_secs_f32())
+        1.0 - give(self.depth, self.t(now))
+    }
+
+    /// How fast its size changes at `now` (a part of its own a second; below 0 while it gives
+    /// way).
+    pub fn rate(&self, now: Instant) -> f32 {
+        let t = self.t(now);
+        let h = 0.001;
+        (give(self.depth, t) - give(self.depth, t + h)) / h
     }
 
     /// One frame into `out`: the ground of its box, and the tile in it at its size of the moment.
@@ -129,7 +192,12 @@ impl Landing {
 /// `sprite` (the size of `rect`) into `out` at `rect`, `k` times its size about its middle,
 /// sampled between pixels; the rest of the box is `ground`.
 pub fn scaled(out: &mut Canvas, sprite: &Canvas, rect: Rect, k: f32, ground: u32) {
-    let area = rect.intersect(Rect::new(0, 0, out.w as i32, out.h as i32));
+    scaled_in(out, sprite, rect, k, ground, Rect::new(0, 0, out.w as i32, out.h as i32));
+}
+
+/// `scaled`, only within `clip`.
+pub fn scaled_in(out: &mut Canvas, sprite: &Canvas, rect: Rect, k: f32, ground: u32, clip: Rect) {
+    let area = rect.intersect(Rect::new(0, 0, out.w as i32, out.h as i32)).intersect(clip);
     if area.is_empty() || sprite.w == 0 || sprite.h == 0 {
         return;
     }
@@ -177,6 +245,25 @@ mod tests {
         assert!(give(depth, 0.25) * 330.0 < 0.75, "{}", give(depth, 0.25) * 330.0);
         assert!(give(depth, SETTLE) * 330.0 < 0.34);
         assert_eq!(give(depth, 0.0), 0.0, "it starts from its own size");
+    }
+
+    /// The landing's clock is the event's: a landing Home hears of 30 ms late, and draws for
+    /// the next refresh, is already well into giving way on its first frame (it stood still
+    /// for a frame or two, then dipped) (runtime-app-motion-4).
+    #[test]
+    fn the_landing_starts_at_the_landing_not_when_home_hears_of_it() {
+        let now = Instant::now();
+        let began = landed_at(now, Some(10_030_000), 10_000_000);
+        assert_eq!(now.duration_since(began).as_micros(), 30_000);
+        // never further back than LATE_MOST, nor with no clock or no stamp
+        let began = landed_at(now, Some(20_000_000), 10_000_000);
+        assert_eq!(now.duration_since(began).as_secs_f32(), LATE_MOST);
+        assert_eq!(landed_at(now, None, 10_000_000), now);
+        assert_eq!(landed_at(now, Some(10_000_000), 0), now);
+        // the first frame drawn the moment Home has it is drawn for the glass: given way
+        let l = Landing { name: "a".into(), rect: Rect::new(0, 0, 10, 10), sprite: Canvas::new(10, 10), began: now, depth: 0.03, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() };
+        assert!(1.0 - l.scale(now) > 0.5 * 0.03, "{}", 1.0 - l.scale(now));
+        assert!(l.rate(now) < 0.0, "still giving way (its size going down)");
     }
 
     #[test]

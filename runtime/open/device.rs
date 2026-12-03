@@ -145,28 +145,38 @@ impl Surface {
 // event loop's own frame (Runtime::run), which with `run`'s 36 KiB left 7 KiB
 // of the 64 KiB stack (supervisor.c OPEN_STACK_PAGES) for every system call:
 // on the 64-bit handset "open /apps/NAME" from Home ran off its end.
+// `home` is what is drawn round the movement (Home, or the app that opened this one) and where
+// its face comes from; `over`: the rows round it are drawn already (an app still closing under
+// this one), and only the cut is drawn.
 #[inline(never)]
-fn render_motion(dst: usize, app: Option<&Surface>, home: &Surface, motion: &super::app_motion::Motion, band: u32, corner: i32) {
+fn render_motion(dst: usize, app: Option<&Surface>, home: &Surface, motion: &super::app_motion::Motion, band: u32, corner: i32, over: bool) {
     use super::app_motion::{H, W};
     let p = motion.p;
     let tile = motion.tile;
     let rect = tile.at(p);
     let start = rect.x.clamp(0, W);
     let end = (rect.x + rect.w).clamp(start, W);
-    let u = ((p - 0.2) / 0.5).clamp(0.0, 1.0);
-    // (before the app's first frame only the tile's face is drawn: motion_tick holds the
-    // movement at FACE_ONLY until there is an app to show through it)
+    let u = ((motion.cover_p() - 0.2) / 0.5).clamp(0.0, 1.0);
+    // (before the app's first frame only the tile's face is drawn, growing on as designed; a
+    // frame that comes late shows through as the face fades from there, app_motion `surface`)
     let cover = if app.is_none() { 256 } else { ((1.0 - u*u*(3.0-2.0*u))*256.0) as u32 };
     let app = app.unwrap_or(home);
+    // With no tile of its own on the glass (the middle: an app opened from search, the agent or
+    // another app, or one whose tile is scrolled away) there is no face to enlarge: what is round
+    // it shows through in place instead (os/shell.js draws the app's own face there, which this
+    // cannot), so the app fades from and into exactly what is under it, never into an enlarged
+    // crop of other tiles.
+    let in_place = !motion.at_home;
     // The cut has the face's corner at every size (Faceplate round 18): the face is the tile
     // enlarged, so its corner is the tile's (`corner`, device pixels) grown with it. With a
-    // smaller one the application's own ground showed round the tile while it closed.
-    let rounded = if p < 0.999 { (corner * rect.w / tile.w.max(1)).clamp(corner, H) } else { 0 };
+    // smaller one the application's own ground showed round the tile while it closed. Never
+    // rounder than the glass.
+    let rounded = tile.cut_corner(rect, p, corner);
     let mut app_x = [0usize; WIDTH];
     let mut cover_x = [0usize; WIDTH];
     for x in start..end {
         app_x[x as usize] = ((x-rect.x)*W/rect.w).clamp(0,W-1) as usize;
-        cover_x[x as usize] = (tile.x+(x-rect.x)*tile.w/rect.w).clamp(0,W-1) as usize;
+        cover_x[x as usize] = if in_place { x as usize } else { (tile.x+(x-rect.x)*tile.w/rect.w).clamp(0,W-1) as usize };
     }
     let copy_home = |y:usize, x0:usize, x1:usize| {
         let offset=y*STRIDE+x0*4;
@@ -185,7 +195,7 @@ fn render_motion(dst: usize, app: Option<&Surface>, home: &Surface, motion: &sup
     let mut face_samples = [0u32; WIDTH];
     for y in band as i32..H {
         if y<rect.y || y>=rect.y+rect.h || start>=end {
-            copy_home(y as usize,0,WIDTH);
+            if !over { copy_home(y as usize,0,WIDTH); }
             continue;
         }
         let dy = (y-rect.y).min(rect.y+rect.h-1-y);
@@ -195,10 +205,15 @@ fn render_motion(dst: usize, app: Option<&Surface>, home: &Surface, motion: &sup
         }
         let left = (rect.x+inset).clamp(start,end) as usize;
         let right = (rect.x+rect.w-inset).clamp(left as i32,end) as usize;
-        copy_home(y as usize,0,left);
-        copy_home(y as usize,right,WIDTH);
+        if !over {
+            copy_home(y as usize,0,left);
+            copy_home(y as usize,right,WIDTH);
+        }
+        if left >= right {
+            continue;
+        }
         let sy=((y-rect.y)*W/rect.w).clamp(0,H-1) as usize;
-        let cy = tile.face_row(rect, y).clamp(0, H - 1) as usize;
+        let cy = if in_place { y as usize } else { tile.face_row(rect, y).clamp(0, H - 1) as usize };
         let app_row=app.shown as usize*BUFFER_BYTES+sy*STRIDE;
         let cover_row=home.shown as usize*BUFFER_BYTES+cy*STRIDE;
         let row=(dst+y as usize*STRIDE) as *mut u32;
@@ -211,11 +226,20 @@ fn render_motion(dst: usize, app: Option<&Surface>, home: &Surface, motion: &sup
             }
             continue;
         }
+        // Only the columns sampled: the app's from its first to its last, the face's over the
+        // tile's own width (not whole rows of both, every row).
         if cover < 256 {
-            app.copy_span(app_row, app_samples.as_mut_ptr() as usize, STRIDE);
+            let (a0, a1) = (app_x[left], app_x[right - 1] + 1);
+            app.copy_span(app_row + a0 * 4, app_samples.as_mut_ptr() as usize + a0 * 4, (a1 - a0) * 4);
         }
         if cover > 0 {
-            home.copy_span(cover_row, face_samples.as_mut_ptr() as usize, STRIDE);
+            let (c0, c1) = (cover_x[left], cover_x[right - 1] + 1);
+            if in_place && over {
+                // what is under it in place is what the closing below drew into this row
+                unsafe { core::ptr::copy_nonoverlapping((row as *const u32).add(c0), face_samples.as_mut_ptr().add(c0), c1 - c0) };
+            } else {
+                home.copy_span(cover_row + c0 * 4, face_samples.as_mut_ptr() as usize + c0 * 4, (c1 - c0) * 4);
+            }
         }
         // row belongs to the writable back buffer. The column maps were
         // clamped to these scratch rows when they were prepared above.
@@ -290,11 +314,16 @@ struct MotionMeter {
 }
 
 impl MotionMeter {
-    fn frame(&mut self, at: u64, drew: u64) {
-        if self.wait_from != 0 {
-            self.waited += at.saturating_sub(self.wait_from);
+    /// Whether the app in front has drawn yet (the movement goes on while it has not).
+    fn app_drawn(&mut self, drawn: bool, now: u64) {
+        if !drawn && self.wait_from == 0 {
+            self.wait_from = now;
+        } else if drawn && self.wait_from != 0 {
+            self.waited += now.saturating_sub(self.wait_from);
             self.wait_from = 0;
         }
+    }
+    fn frame(&mut self, at: u64, drew: u64) {
         if self.busy_from != 0 {
             self.busy_max = self.busy_max.max(at.saturating_sub(self.busy_from));
             self.busy_from = 0;
@@ -368,6 +397,9 @@ const LIFECYCLE_LANDED: i32 = 6;
 #[derive(Default)]
 pub struct Shell {
     motion: Option<super::app_motion::Motion>,
+    /// An app still closing into its tile when another was opened (os/shell.js: the old one's
+    /// glide goes on while the new one opens): drawn under `motion` until it lands.
+    closing: Option<super::app_motion::Motion>,
     meter: MotionMeter,
     origin: Option<(u32,super::app_motion::Tile)>,
     pub dirty: bool,
@@ -908,13 +940,7 @@ impl Runtime {
         let agent = cfg!(band_over_app) && self.started_from(i, "/apps/agent");
         if down && !self.shell.held && y >= H - EDGE {
             if !self.shell.motion.is_some_and(|m| m.owner == owner) {
-                // Into the tile Home shows for it now (its list, written whenever something came
-                // in front of it: after a scroll, a resize in edit mode, for an app opened from
-                // search, the agent or another app); else the tile it was opened from; else the
-                // middle of the glass.
-                let listed = self.fs.with(HOME_TILES, |d| Tile::from_home(core::str::from_utf8(d).unwrap_or(""), |path| self.started_from(i, path))).flatten();
-                let opened_from = self.shell.origin.filter(|&(pid, t)| pid == owner && t.on_glass()).map(|(_, t)| t);
-                let tile = listed.or(opened_from);
+                let tile = self.home_tile(i, owner);
                 let mut motion = Motion::opened(owner, tile.unwrap_or(Tile::fallback()), now);
                 motion.at_home = tile.is_some();
                 self.shell.motion = Some(motion);
@@ -983,10 +1009,60 @@ impl Runtime {
         if self.foreground == Some(h) {
             return;
         }
-        let motion = self.shell.motion.take();
-        self.set_foreground(Some(h));
-        self.shell.motion = motion;
+        // (it goes into Home: Home is drawn round it from now on, not the app that opened it)
+        if let Some(m) = self.shell.motion.as_mut() {
+            m.under = None;
+        }
+        self.front(Some(h), true);
         self.lifecycle(h, LIFECYCLE_FOCUS_GAINED);
+    }
+
+    /// The tile an app goes home into: the one Home shows for it now (its list, written whenever
+    /// something came in front of it: after a scroll, a resize in edit mode, for an app opened
+    /// from search, the agent or another app); else the tile it was opened from; None: the
+    /// middle of the glass.
+    fn home_tile(&self, i: usize, owner: u32) -> Option<super::app_motion::Tile> {
+        use super::app_motion::Tile;
+        let listed = self.fs.with(HOME_TILES, |d| Tile::from_home(core::str::from_utf8(d).unwrap_or(""), |path| self.started_from(i, path))).flatten();
+        let opened_from = self.shell.origin.filter(|&(pid, t)| pid == owner && t.on_glass()).map(|(_, t)| t);
+        listed.or(opened_from)
+    }
+
+    /// Home's surface, once it has drawn.
+    fn home_surface(&self) -> Option<&Surface> {
+        self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame)
+    }
+
+    /// Send the app in front home on the closing movement, as a swipe's release does (its spring
+    /// into its tile, the landing felt, the tile giving way): the band held for a second and
+    /// `home` are os/shell.js close() as well. An opening still under way turns back from where
+    /// it is, at its speed. False when there is nothing to move (Home in front, no Home, the
+    /// agent's screen, which Display takes away): the caller goes home at once.
+    #[inline(never)]
+    pub(super) fn close_to_home(&mut self) -> bool {
+        use super::app_motion::{Motion, Tile};
+        let Some(i) = self.foreground else { return false };
+        if self.home == Some(i) || !self.focused || super::trusted_ui::covers() || self.home_surface().is_none() {
+            return false;
+        }
+        if self.started_from(i, "/apps/agent") {
+            return false;
+        }
+        let Some(owner) = self.apps[i].as_ref().map(|a| a.pid) else { return false };
+        let now = sys::now_ns();
+        match self.shell.motion.as_mut().filter(|m| m.owner == owner) {
+            Some(m) => m.retarget(0.0, true, now),
+            None => {
+                let tile = self.home_tile(i, owner);
+                self.shell.motion = Some(Motion::closing(owner, tile.unwrap_or(Tile::fallback()), now));
+                if let Some(m) = self.shell.motion.as_mut() {
+                    m.at_home = tile.is_some();
+                }
+            }
+        }
+        self.shell.meter = MotionMeter::default();
+        self.hand_to_home();
+        true
     }
 
     pub(super) fn motion_deadline(&self, now: u64) -> Option<u64> {
@@ -1004,9 +1080,15 @@ impl Runtime {
         self.shell.motion.is_none_or(|m| m.shows_app())
     }
 
+    // Never inlined: its movements (a KiB each, the finger's samples) stay out of the event
+    // loop's own frame (see render_motion).
+    #[inline(never)]
     pub fn motion_tick(&mut self, now: u64) {
         use super::app_motion::{W, H};
-        let Some(mut motion) = self.shell.motion else { return };
+        let Some(mut motion) = self.shell.motion else {
+            self.shell.closing = None;
+            return;
+        };
         // The app the movement is about: in front while it opens or is dragged, behind Home
         // once its closing is decided (hand_to_home).
         let owner = self.apps.iter().flatten().find(|a| a.pid == motion.owner);
@@ -1015,31 +1097,45 @@ impl Runtime {
         let in_place = front_pid == Some(motion.owner) || (motion.goal == 0.0 && front_pid.is_some() && front_pid == home_pid);
         if !self.focused || super::trusted_ui::covers() || owner.is_none() || !in_place {
             self.shell.motion = None;
+            self.shell.closing = None;
             return;
         }
         if motion.draw_deadline(now).is_none_or(|due| now < due) { return; }
         let period = (u64::from(self.beam.period_us()) * 1000).max(1_000_000);
+        // The movement is read at the refresh its frame is shown on, on the panel's own grid, not
+        // whenever the loop reaches this (after the poll, the touches and the band, which wander
+        // by milliseconds from frame to frame): it wakes half a refresh ahead to draw (budget),
+        // and a frame begun with less than a quarter of one left is the next refresh's.
+        let budget = period / 2;
+        let vsync = (self.beam.frame_ns != 0).then_some(self.beam.frame_ns);
+        let at = motion.frame_at(now, period, period / 4, vsync);
+        let drawn = |pid: u32| self.apps.iter().flatten().find(|a| a.pid == pid).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
-        let home = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
-        // A cold app may take longer than the whole spring to publish its first frame. The
-        // movement starts at the tap all the same (os/shell.js open()): the tile's face grows,
-        // and waits at the point where the app would begin to show through until it has drawn.
+        let home_surface = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
+        // round it: Home, or the app that opened it while that one is still there to draw
+        let home = motion.under.and_then(|pid| drawn(pid)).or(home_surface);
         // (counted from when the movement shows: a finger resting in the edge strip, a tap there
         // that goes to the app, is not a movement; it once read as a close begun 35 s early)
         if self.shell.meter.began == 0 && !motion.shows_app() {
             self.shell.meter = MotionMeter { began: now, ..Default::default() };
         }
-        if app.is_none() && motion.goal == 1.0 && !motion.dragging() && motion.p >= super::app_motion::FACE_ONLY {
-            if self.shell.meter.wait_from == 0 {
-                self.shell.meter.wait_from = now;
-            }
-            motion.wait_for_surface(now);
-            motion.retry_at(now);
-            self.shell.motion = Some(motion);
-            return;
+        // A cold app may take longer than the whole spring to publish its first frame. The
+        // movement starts at the tap all the same (os/shell.js open()) and runs as designed: the
+        // tile's face grows alone, and the app shows through once it has drawn.
+        motion.surface(app.is_some());
+        if motion.goal == 1.0 {
+            self.shell.meter.app_drawn(app.is_some(), now);
         }
-        let done = motion.advance(now);
-        if let (Some(home), true) = (home, motion.dirty) {
+        let done = motion.advance(at);
+        // An app still closing under this one goes on into its tile, read at the same refresh
+        // (in place: read twice at one refresh, as after a retry, it does not move).
+        let closing_app = self.shell.closing.as_ref().and_then(|c| drawn(c.owner));
+        if closing_app.is_none() {
+            self.shell.closing = None;
+        }
+        let closing_done = self.shell.closing.as_mut().is_some_and(|c| c.advance(at));
+        let under = self.shell.closing.as_ref().filter(|_| !closing_done).zip(closing_app);
+        if let (Some(home), true) = (home, motion.dirty || under.is_some()) {
             // (on the Moto G Play the app's top rows are its own, under the band drawn over them)
             let band = if cfg!(band_over_app) { 0 } else { super::sysui::BAND_H };
             let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {
@@ -1053,25 +1149,36 @@ impl Runtime {
             // the tile's corner: 8 in every look (os/shell.js uses 8 / s0 whatever the look says)
             let corner = 16;
             let t0 = sys::now_ns();
-            render_motion(dst, app, home, &motion, band, corner);
+            match (under, home_surface) {
+                (Some((c, c_app)), Some(h)) => {
+                    render_motion(dst, Some(c_app), h, c, band, corner, false);
+                    render_motion(dst, app, home, &motion, band, corner, true);
+                }
+                _ => render_motion(dst, app, home, &motion, band, corner, false),
+            }
             super::scanout::mark_dirty(0, band, W as u32, H as u32);
             self.shell.meter.frame(now, sys::now_ns().saturating_sub(t0));
         }
         motion.dirty = false;
-        motion.painted(now, period);
+        motion.painted(at, period, budget);
+        if let Some(c) = self.shell.closing.as_mut() {
+            c.dirty = false;
+            c.painted(at, period, budget);
+        }
+        if closing_done {
+            let landing = self.shell.closing.as_ref().filter(|c| c.landed()).map(|c| (c.at_home, c.tile, c.nudge()));
+            self.shell.closing = None;
+            if let Some((at_home, tile, nudge)) = landing {
+                self.landed_in_tile(at_home, tile, nudge, now);
+            }
+        }
         if done {
             self.shell.motion = None;
+            // (an app closing under it is covered now)
+            self.shell.closing = None;
             if motion.landed() {
-                // The app is in its tile on this frame: felt now (not when the finger let go),
-                // and Home's tile gives way under it (os/shell.js plays `commit` for an
-                // application closing to Home; the owner, 3 December: at the landing).
-                super::haptic::play("commit");
                 self.shell.meter.nudge = if motion.at_home { motion.nudge() } else { 0.0 };
-                if let (true, Some(h)) = (motion.at_home, self.home.filter(|&h| self.apps[h].is_some())) {
-                    let (x, y) = motion.tile.centre();
-                    let code = (motion.nudge() * 10_000.0) as u16;
-                    self.event(h, InputEvent { timestamp_us: now / 1000, kind: EVENT_LIFECYCLE, code, x, y, value: LIFECYCLE_LANDED });
-                }
+                self.landed_in_tile(motion.at_home, motion.tile, motion.nudge(), now);
             }
             self.shell.meter.report(if motion.goal == 0.0 { "close" } else if motion.went_back() { "back" } else { "open" });
             self.shell.meter = MotionMeter::default();
@@ -1086,20 +1193,91 @@ impl Runtime {
         } else { self.shell.motion = Some(motion); }
     }
 
-    fn animate_open(&mut self, i: usize, tile: Option<super::app_motion::Tile>) -> bool {
-        let Some(tile) = tile else { return false };
-        let pid = self.apps[i].as_ref().unwrap().pid;
-        self.shell.origin = Some((pid,tile));
-        let mut motion = super::app_motion::Motion::opening(pid,tile,sys::now_ns());
-        // (Home's own tile: caught while it opens and swiped home, it lands back in it)
-        motion.at_home = true;
-        self.shell.motion = Some(motion);
+    /// The app is in its tile on this frame: felt now (not when the finger let go), and Home's
+    /// tile gives way under it (os/shell.js plays `commit` for an application closing to Home;
+    /// the owner, 3 December: at the landing).
+    fn landed_in_tile(&mut self, at_home: bool, tile: super::app_motion::Tile, nudge: f32, now: u64) {
+        super::haptic::play("commit");
+        if let (true, Some(h)) = (at_home, self.home.filter(|&h| self.apps[h].is_some())) {
+            let (x, y) = tile.centre();
+            let code = (nudge * 10_000.0) as u16;
+            self.event(h, InputEvent { timestamp_us: now / 1000, kind: EVENT_LIFECYCLE, code, x, y, value: LIFECYCLE_LANDED });
+        }
+    }
+
+    /// Bring `n` to the front for `i` (`open`) with a movement. An app still closing into Home
+    /// that is opened again turns back from where it is, at the speed it has (os/shell.js would
+    /// start it again from its tile; the owner's rule: a movement caught in flight keeps its
+    /// speed). Any other grows from `tile` (else the middle) while the one still closing goes on
+    /// into its tile under it. False: no movement (the caller shows the app at once). (Never
+    /// inlined, and the movements changed where they are: the `open` command's frame is the one
+    /// that once ran off the stack.)
+    #[inline(never)]
+    fn bring_moving(&mut self, i: usize, n: usize, tile: Option<super::app_motion::Tile>) -> bool {
+        let opener = self.foreground;
+        let pid = self.apps[n].as_ref().map(|a| a.pid);
+        let closing = self.shell.motion.is_some_and(|m| m.goal == 0.0 && !m.has_contact());
+        let again = closing && self.shell.motion.is_some_and(|m| Some(m.owner) == pid);
+        self.front(Some(n), true);
+        self.shield_fronted(i, n); // Violet Shield: who put it in front
+        if again {
+            self.shell.closing = None;
+            if let Some(m) = self.shell.motion.as_mut() {
+                m.retarget(1.0, false, sys::now_ns());
+            }
+            self.shell.meter = MotionMeter::default();
+            return true;
+        }
+        self.shell.closing = if closing { self.shell.motion.take() } else { None };
+        self.shell.motion = None;
+        if !self.animate_open(n, tile, opener) {
+            self.shell.closing = None;
+            return false;
+        }
+        true
+    }
+
+    /// Grow `i` from `tile`, Home's own for it; or, without one (from search, the agent, another
+    /// app, a request), from the middle of the glass as os/shell.js rectOf() does, over the app
+    /// that opened it (`opener`) if that was not Home. Every open moves on the same spring.
+    fn animate_open(&mut self, i: usize, tile: Option<super::app_motion::Tile>, opener: Option<usize>) -> bool {
+        use super::app_motion::{Motion, Tile};
+        // (Home is drawn round the movement: without it there is nothing to draw it over; the
+        // agent's own screen comes in on Display's liquid, its one movement)
+        if self.home_surface().is_none() || self.started_from(i, "/apps/agent") {
+            return false;
+        }
+        let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return false };
+        let under = opener
+            .filter(|&o| o != i && Some(o) != self.home)
+            .and_then(|o| self.apps[o].as_ref())
+            .filter(|a| a.surface.as_ref().is_some_and(|s| s.has_frame))
+            .map(|a| a.pid);
+        match tile {
+            Some(tile) => self.shell.origin = Some((pid, tile)),
+            None if self.shell.origin.is_some_and(|(p, _)| p == pid) => self.shell.origin = None,
+            None => {}
+        }
+        self.shell.motion = Some(Motion::opening(pid, tile.unwrap_or(Tile::fallback()), sys::now_ns()));
+        if let Some(m) = self.shell.motion.as_mut() {
+            // (Home's own tile: caught while it opens and swiped home, it lands back in it)
+            m.at_home = tile.is_some();
+            m.under = if tile.is_some() { None } else { under };
+        }
+        self.shell.meter = MotionMeter::default();
         true
     }
 
 
     /// A touch change from Runtime or the interrupt ring, in screen pixels.
     pub fn touch(&mut self, x: i32, y: i32, down: bool) {
+        self.touch_at(x, y, down, sys::now_ns());
+    }
+
+    /// A touch change, and when it was most likely made (`at`: a batch of reports read together
+    /// is spread back at the controller's pace, app_motion `report_time`): the Home gesture
+    /// reads the finger's speed from these times.
+    pub fn touch_at(&mut self, x: i32, y: i32, down: bool, at: u64) {
         // Display keeps every touch of a prompt, the passcode pad, the lock
         // screen and the band (system/compositor/server.rs): this is one of
         // the app's or the app list's.
@@ -1119,7 +1297,7 @@ impl Runtime {
             self.shell.held = down;
             return;
         };
-        if self.home_contact(i, x, y, down, sys::now_ns()) { return; }
+        if self.home_contact(i, x, y, down, at) { return; }
         // Holding the top edge for a second returns to the app list.
         let now = sys::now_ns();
         if down && !self.shell.held {
@@ -1146,6 +1324,10 @@ impl Runtime {
             if sy < 48 && now - t > 1_000_000_000 {
                 self.shell.held = false;
                 self.shell.down_at = None;
+                // On the closing movement into its tile (os/shell.js: the band held, close()).
+                if self.close_to_home() {
+                    return;
+                }
                 // Through set_foreground, so the app's grace counts from now (lifecycle.rs).
                 if self.foreground != Some(i) {
                     self.lifecycle(i, LIFECYCLE_FOCUS_LOST);
@@ -1182,6 +1364,11 @@ impl Runtime {
     pub(super) fn cancel_location(&mut self) { self.location.cancel(); }
 
     pub fn set_foreground(&mut self, next: Option<usize>) {
+        self.front(next, false);
+    }
+
+    /// set_foreground; `keep`: the movements under way go on (they are the caller's to end).
+    fn front(&mut self, next: Option<usize>, keep: bool) {
         if self.foreground == next {
             return;
         }
@@ -1197,7 +1384,10 @@ impl Runtime {
             // opened: from now on it is running for Home
             app.warm = false;
         }
-        self.shell.motion = None;
+        if !keep {
+            self.shell.motion = None;
+            self.shell.closing = None;
+        }
         self.location.cancel();
         self.foreground = next;
     }
@@ -1819,8 +2009,11 @@ impl Runtime {
             Some("home") => {
                 // set_foreground: the app leaving hears FOCUS_LOST and its grace counts from now.
                 if self.home.is_some() && self.home != Some(i) {
-                    self.set_foreground(None);
-                    self.show_home();
+                    // on the closing movement into its tile (os/shell.js os.home: close())
+                    if !self.close_to_home() {
+                        self.set_foreground(None);
+                        self.show_home();
+                    }
                     return String::from("ok\n");
                 }
                 if self.foreground == Some(i) {
@@ -1857,18 +2050,16 @@ impl Runtime {
                     let tile = if self.home == Some(i) && self.foreground == Some(i) && self.focused { super::app_motion::Tile::read(&mut words) } else { None };
                     if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, path)) {
                         if self.foreground != Some(n) {
-                            self.set_foreground(Some(n));
-                            self.shield_fronted(i, n); // Violet Shield: who put it in front
-                            if !self.animate_open(n, tile) { self.refresh(n); }
+                            // in front, with Violet Shield told who put it there
+                            if !self.bring_moving(i, n, tile) { self.refresh(n); }
                             self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
                         }
                         return String::from("ok\n");
                     }
                     match self.launch(path, &[], Some(i)) {
                         Ok(n) => {
-                            self.set_foreground(Some(n));
-                            self.shield_fronted(i, n); // Violet Shield: who put it in front
-                            if !self.animate_open(n, tile) { fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1); }
+                            // in front, with Violet Shield told who put it there
+                            if !self.bring_moving(i, n, tile) { fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1); }
                             String::from("ok\n")
                         }
                         Err(e) => alloc::format!("error {}\n", e),
@@ -2116,13 +2307,16 @@ impl Runtime {
                 let volume = request(GET, VOLUME, 0);
                 // listening=1 while the agent holds the microphone (in front or not).
                 alloc::format!(
-                    "battery={} volume={} headphones={} focused={} listening={} emulator={}{}\n",
+                    "battery={} volume={} headphones={} focused={} listening={} emulator={}{}{}\n",
                     if power.op == OK { power.value as i32 } else { -1 },
                     if volume.op == OK { volume.value as i32 } else { -1 },
                     (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u32,
                     (self.focused && self.foreground == Some(i)) as u32,
                     self.background_listener().is_some() as u32,
                     (!cfg!(any(moto_board, fogona_board))) as u32,
+                    // Display prints the band (and the agent's edge) over the app's own top rows:
+                    // an app leaves its own edge to it (the agent's screen)
+                    if cfg!(band_over_app) { " band=over" } else { "" },
                     {
                         #[cfg(fogona_usb_status)]
                         { alloc::format!(" usb_phase={}", unsafe { (0x09b10000 as *const u32).read_volatile() }) }

@@ -1,11 +1,13 @@
 //! Home: installed applications, search, and the voice agent on the Faceplate tile grid.
 mod bento;
+mod carry;
 mod clock;
 mod edit;
 mod foot;
 mod games;
 mod glide;
 mod land;
+mod press;
 mod pull;
 mod sheet;
 mod tile;
@@ -31,23 +33,106 @@ struct Drag {
     start_scroll: f32,
     search_pull: Option<f32>,
     search_pull_blocked: bool,
-    samples: std::collections::VecDeque<(Instant, i32)>,
+    /// the finger's samples by the touch's own time, for the speed it lets go with
+    trail: carry::Trail,
+    /// where the finger is now (device px)
+    at: (i32, i32),
     moved: bool,
 }
 
-impl Drag {
-    fn sample(&mut self, y: i32) -> f32 {
-        let now = Instant::now();
-        let window = Duration::from_millis(violet::faceplate::tokens::gesture::VELOCITY_WINDOW as u64);
-        self.samples.push_back((now, y));
-        while self.samples.len() > 2 && self.samples.front().is_some_and(|(at, _)| now.duration_since(*at) > window) {
-            self.samples.pop_front();
+/// The touch's own time of an event (µs), as the Scroller reads it.
+fn stamp(e: &violet::Event) -> u64 {
+    violet::faceplate::scroll::stamp(e.t_us, Instant::now())
+}
+
+/// The carried tile's middle is well inside another tile (its inner 60 %) and the last
+/// exchange has settled (280 ms, or the tile has moved on by 28): the two change places and
+/// every other tile glides to where it now stands on edit mode's curve (os/shell.js › carry:
+/// `state.order = ids; save(); glide(relayout)`); the carried one is drawn apart over them.
+#[allow(clippy::too_many_arguments)]
+fn exchange(home: &mut bento::Home, s: &mut ui::State, d: &mut Drag, grab: (i32, i32), fonts: &Fonts, stage: &mut glide::Stage, gliding: &mut Option<glide::Glide>, flat: &mut Option<glide::Still>, was_flat: &mut Option<glide::Still>) {
+    let Some(i) = d.tile.filter(|&i| i < s.apps.len()) else { return };
+    let Some(tile) = home.tile_rect(i) else { return };
+    let cx = d.at.0 - grab.0 + tile.width() / 2;
+    let cy = d.at.1 - grab.1 + tile.height() / 2;
+    let target = (0..s.apps.len()).filter(|&n| n != i).find(|&n| {
+        let r = home.tile_rect(n).unwrap();
+        cx >= r.x0 + r.width() / 5 && cx <= r.x1 - r.width() / 5 && cy >= r.y0 + r.height() / 5 && cy <= r.y1 - r.height() / 5
+    });
+    let Some(to) = target.filter(|&n| d.exchanged.is_none_or(|(at, undo, x, y)| {
+        at.elapsed() >= Duration::from_millis(280) && (n != undo || ((cx - x) as f32).hypot((cy - y) as f32) >= violet::faceplate::SCALE * 28.)
+    })) else { return };
+    d.exchanged = Some((Instant::now(), i, cx, cy));
+    let now = Instant::now();
+    let from = gliding.as_ref().map_or_else(|| home.rects(&s.apps), |g| g.rects(home, s, now));
+    let item = s.apps.remove(i);
+    s.apps.insert(to, item);
+    d.tile = Some(to);
+    home.layout.order = s.apps.iter().map(|a| a.name.clone()).collect();
+    home.arrange(&s.apps);
+    let tiles = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
+    let still = flat.take().or_else(|| was_flat.take());
+    *gliding = Some(glide::Glide::start(home, s, fonts, stage, tiles, from, None, still, gliding.take()));
+    // the others make room
+    violet::haptic("tick");
+}
+
+/// Home scrolled by `shift` device px (positive: the tiles went up) under a carried tile: edit
+/// mode's still picture is moved with it and only the strip that comes into view is drawn.
+fn shift_still(st: &mut glide::Still, shift: i32, home: &mut bento::Home, s: &ui::State, fonts: &Fonts, tiles: Rect) {
+    let c = &mut st.canvas;
+    let w = c.w;
+    let (y0, y1) = (tiles.y0 as usize, tiles.y1 as usize);
+    let n = shift.unsigned_abs() as usize;
+    let strip = if n >= y1 - y0 {
+        tiles
+    } else if shift > 0 {
+        c.px.copy_within((y0 + n) * w..y1 * w, y0 * w);
+        Rect::new(0, tiles.y1 - n as i32, tiles.x1, tiles.y1)
+    } else {
+        c.px.copy_within(y0 * w..(y1 - n) * w, (y0 + n) * w);
+        Rect::new(0, tiles.y0, tiles.x1, tiles.y0 + n as i32)
+    };
+    home.still = true;
+    c.set_clip(strip);
+    home.draw(c, fonts, s, strip);
+    c.reset_clip();
+    home.still = false;
+    st.rects = home.rects(&s.apps);
+}
+
+/// The tile drawn apart has come down where it belongs (or has to be put there now): it goes
+/// back into edit mode's still picture, or into the glide under way.
+fn fold_carry(cr: carry::Carry, home: &mut bento::Home, s: &ui::State, gliding: &mut Option<glide::Glide>, flat: &mut Option<glide::Still>, tiles: Rect) {
+    home.apart.retain(|n| *n != cr.name);
+    let name = cr.name.clone();
+    let Some(i) = s.apps.iter().position(|a| a.name == name) else { return };
+    let Some(cell) = home.tile_rect(i) else { return };
+    let mut sprite = cr.into_sprite();
+    if (sprite.w as i32, sprite.h as i32) != (cell.width(), cell.height()) {
+        match glide::draw_alone(home, s, i, cell.width(), cell.height()) {
+            Some(sp) => sprite = sp,
+            None => {
+                *flat = None;
+                return;
+            }
         }
-        self.samples.front().map_or(0., |&(at, old)| {
-            let dt = now.duration_since(at).as_secs_f32();
-            if dt == 0. { 0. } else { (y - old) as f32 / violet::faceplate::SCALE / dt }
-        })
     }
+    if let Some(g) = gliding.as_mut() {
+        g.adopt(&name, sprite);
+    } else if let Some(st) = flat.as_mut() {
+        glide::blit(&mut st.canvas, &sprite, cell.x0, cell.y0, tiles);
+        st.rects.insert(name, cell);
+    }
+}
+
+/// The tile carried (or coming down) is not drawn apart any more, nor put anywhere: what it
+/// stood in is drawn anew.
+fn drop_carry(carry: &mut Option<carry::Carry>, home: &mut bento::Home, flat: &mut Option<glide::Still>) {
+    if let Some(cr) = carry.take() {
+        home.apart.retain(|n| *n != cr.name);
+    }
+    *flat = None;
 }
 
 use violet::CITIES;
@@ -189,7 +274,9 @@ fn grid_view() -> f32 {
     violet::H as f32 / violet::faceplate::SCALE - bento::FIELD_Y
 }
 
-fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>, c: &mut Canvas, fonts: &Fonts, screen: &mut Screen) {
+/// While the pull still moves (search opening, the keyboard rising) what was typed is drawn into
+/// the pull's own picture, which its next frame shows where it is on its way: true then.
+fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>, c: &mut Canvas, fonts: &Fonts, screen: &mut Screen, pull: Option<&mut pull::Pull>) -> bool {
     let mut changed = false;
     for key in keys {
         if key == violet::keyboard::Key::Go {
@@ -208,8 +295,13 @@ fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>
     // the letter that stands above the finger
     let top = if changed { violet::faceplate::px(bento::FIELD_Y) } else { violet::keyboard::TOP - violet::faceplate::px(64.0) };
     let area = Rect::new(0, top, violet::W as i32, violet::H as i32);
+    if let Some(p) = pull {
+        p.redraw_results(home, s, fonts, area);
+        return true;
+    }
     home.draw(c, fonts, s, area);
     show(c, screen, area, home, s);
+    false
 }
 
 /// The city whose time Home shows: the shared setting time.city, chosen in Settings.
@@ -301,6 +393,9 @@ fn main() {
     // Home is drawn whole again after it (its last frame is already what Home shows)
     let mut pull_meter = (0u32, 0.0f32, 0.0f32);
     let mut redraw_after: Option<Instant> = None;
+    // an app chosen from search: search closes first, and the app opens out of its tile on Home
+    // a moment later (os/shell.js: `closeSearch(); setTimeout(() => os.open(id), 240)`)
+    let mut pending_open: Option<(String, String, usize, Instant)> = None;
     let mut glance: Option<Glance> = None;
     let mut cmd_seq: u32 = 0;
     let (tx, glances) = mpsc::channel::<Result<Glance, String>>();
@@ -364,8 +459,8 @@ fn main() {
     };
     let draw = |c: &mut Canvas, s: &mut ui::State, home: &bento::Home, glance: &Option<Glance>, screen: &mut Screen| {
         s.now = glance.as_ref().and_then(|g| g.now());
-        // what Home shows may have changed: search's picture is drawn ahead again
-        pull::forget();
+        // (search's picture drawn ahead is drawn again only when what it shows changes:
+        // pull.rs `results_sig`)
         let all = c.bounds();
         home.draw(c, &fonts, s, all);
         show(c, screen, all, home, s);
@@ -418,22 +513,37 @@ fn main() {
     let mut tremble_meter = (0u32, Duration::ZERO, Instant::now(), Instant::now());
     // the tiles' physics: thrown, and past the foot it gives and comes back (the top is the
     // way to search, so the tiles stop there)
-    let mut grid = violet::faceplate::scroll::Scroller::new(grid_view(), 0.0);
+    let mut grid = violet::faceplate::scroll::Scroller::new(grid_view(), 0.0).hard_start(true);
     // frames of a coast, its first and last, the longest gap
     let mut coast = (0u32, Instant::now(), Instant::now(), Duration::ZERO);
     // an application that has just landed in its tile: the tile giving way and coming back
     let mut landing: Option<land::Landing> = None;
+    // a tile pressed, going down and coming back on the press spring (press.rs)
+    let mut press: Option<press::Press> = None;
+    // edit mode's tile carried, or coming down where it belongs (carry.rs)
+    let mut carry: Option<carry::Carry> = None;
+    // tiles let go before it and still coming down where they belong, each on its own springs
+    // (os/shell.js: every cell has its own `back`); drawn under the one carried
+    let mut settling: Vec<carry::Carry> = Vec::new();
+    // Home as it stood when the power sheet came, sharp: the sheet's frames are laid over it
+    let mut sheet_under: Option<Canvas> = None;
+    let mut sheet_drawn = Instant::now();
+    // Home under the key at the foot while the key goes down after edit mode, without it
+    let mut foot_under: Option<Canvas> = None;
     // a tile let go into the bin: whether its lid has been felt landing yet
     let mut clacked = true;
     loop {
-        let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some() && !p.held())) {
+        // (the key at the foot comes up with edit mode and goes down after it)
+        home.foot.show(home.editing);
+        let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.gliding() && !p.held())) {
             next_pull_draw.saturating_duration_since(Instant::now())
-        } else if focused && (grid.moving() || (home.editing && (home.lifted.is_none() || home.foot.moving(Instant::now())))) {
-            // a throw, or edit mode's tremble (or the bin in the key at the foot while a tile is
-            // carried): a frame for every frame of the panel
+        } else if focused && (grid.moving() || home.editing || home.foot.key_moving()) {
+            // a throw, or edit mode (its tremble, a carried tile, the key at the foot), or that
+            // key going down after it: a frame for every frame of the panel
             violet::frame::due()
-        } else if focused && landing.is_some() {
-            // the tile an application landed in: a frame for every frame of the panel
+        } else if focused && (landing.is_some() || press.as_ref().is_some_and(|p| p.moving()) || s.sheet.as_ref().is_some_and(|sh| sh.moving())) {
+            // the tile an application landed in, a tile pressed: a frame for every frame of the
+            // panel
             violet::frame::due()
         } else if focused && s.agent.animating() {
             Duration::from_millis(125)
@@ -448,16 +558,19 @@ fn main() {
         // Paint the latest finger position. Keep the release, next press or
         // lifecycle event in order, even when several moves arrive during a draw.
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
-        if event.is_ok() {
-            // something may change what Home shows: edit mode's still picture is drawn anew (the
-            // last one is kept for a glide to take its tiles from)
+        // something may change what Home shows: edit mode's still picture is drawn anew (the
+        // last one is kept for a glide to take its tiles from). Not for a touch in edit mode:
+        // what a finger changes there (a tile carried, places exchanged, a size) is moved or
+        // glided from the still picture itself, never drawn whole again under the finger.
+        let touch = matches!(&event, Ok(e) if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP));
+        if event.is_ok() && !(home.editing && touch) {
             if let Some(f) = flat.take() {
                 was_flat = Some(f);
             }
         }
-        // a finger on the glass while a tile still takes its landing: it is whole at once (the
-        // tiles may move under the finger, and they are moved as they stand on the screen)
-        if matches!(&event, Ok(e) if e.kind == TOUCH_DOWN || e.focus_gained()) {
+        // Home shown anew while a tile still takes its landing: it is whole at once (a finger
+        // on the glass lets it finish; it ends when the tiles move under the finger)
+        if matches!(&event, Ok(e) if e.focus_gained()) {
             if let Some(l) = landing.take() {
                 home.draw(&mut c, &fonts, &s, l.rect);
                 show(&mut c, &mut screen, l.rect, &home, &s);
@@ -505,6 +618,11 @@ fn main() {
                 s.apps=home.layout.visible(&installed,visit);
                 home.lifted=None;home.over_remove=false;
                 gliding = None;
+                carry = None;
+                settling.clear();
+                home.apart.clear();
+                press = None;
+                home.foot.place(home.editing);
                 bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
                 home.arrange(&s.apps);
                 let open_request = violet::faceplate::OPEN_REQUEST;
@@ -530,7 +648,9 @@ fn main() {
                 pull = None;
                 drag = None;
                 s.sheet = None;
+                sheet_under = None;
                 landing = None;
+                press = None;
                 // something came in front: the runtime is told where every tile stands now, so
                 // that whatever it is goes back into its own tile as Home shows it (land.rs)
                 land::publish(&home, &s);
@@ -539,7 +659,7 @@ fn main() {
             // gives way under it and comes back (land.rs)
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == land::LANDED => {
                 if focused && !home.editing && !home.searching && s.sheet.is_none() && drag.is_none() && pull.is_none() {
-                    landing = land::Landing::start(&home, &s, e.x, e.y, e.code);
+                    landing = land::Landing::start(&home, &s, e.x, e.y, e.code, e.t_us);
                     if let Some(l) = landing.as_mut() {
                         let r = l.rect;
                         l.frame(&mut c, Instant::now());
@@ -549,38 +669,94 @@ fn main() {
             }
             Ok(e) if e.kind == KEY_DOWN && e.code == KEY_POWER => {
                 println!("home: power sheet");
-                s.pressed = None;
                 drag = None;
                 pull = None;
-                s.sheet = Some(sheet::Sheet::default());
-                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                let now = Instant::now();
+                match s.sheet.as_mut() {
+                    // on its way down: up again from where it is
+                    Some(sh) => sh.reopen(now),
+                    None => {
+                        // (a pressed tile lets go first: Home as it stands, sharp, under the sheet)
+                        if let Some(r) = s.pressed.take().and_then(|i| home.tile_rect(i)) {
+                            home.draw(&mut c, &fonts, &s, r);
+                        }
+                        // (and a tile still taking its landing, or coming back from a press, is
+                        // whole: nothing draws over the sheet's frames, and Home under it is
+                        // Home at rest)
+                        for r in landing.take().map(|l| l.rect).into_iter().chain(press.take().map(|p| p.rect)) {
+                            home.draw(&mut c, &fonts, &s, r);
+                        }
+                        unblur(&mut c);
+                        let mut under = sheet_under.take().filter(|u| u.w == c.w && u.h == c.h).unwrap_or_else(|| Canvas::new(c.w, c.h));
+                        under.copy_rows(&c, 0, c.h as i32);
+                        sheet_under = Some(under);
+                        s.sheet = Some(sheet::Sheet::rising(now));
+                    }
+                }
+                press = None;
+                sheet_drawn = now - DISPLAY_PERIOD;
+                // a tile carried in edit mode is let go where it is: it comes down in its place
+                // (the finger's touch is the sheet's from here on)
+                if let Some((id, _, _)) = home.lifted.take() {
+                    home.over_remove = false;
+                    home.foot.hover(false, now);
+                    if let Err(err) = home.layout.save() { println!("home: layout save: {err}") }
+                    match (carry.as_mut().filter(|cr| cr.name == id), s.apps.iter().position(|a| a.name == id).and_then(|i| home.tile_rect(i))) {
+                        (Some(cr), Some(cell)) => cr.land(cell, (0.0, 0.0), now),
+                        _ => drop_carry(&mut carry, &mut home, &mut flat),
+                    }
+                }
             }
             Ok(e) if e.kind == TOUCH_DOWN && s.sheet.is_some() => {
-                let hit = sheet::sheet_hit(e.x, e.y);
-                if hit.is_none() && !sheet::CARD.contains(e.x, e.y) {
-                    s.sheet = None;
-                } else if let Some(sheet) = &mut s.sheet {
-                    sheet.pressed = hit;
+                // (on its way up or down a touch on the sheet does nothing)
+                let now = Instant::now();
+                if s.sheet.as_ref().is_some_and(|sh| !sh.moving() && !sh.closing && !sh.going) {
+                    let hit = sheet::sheet_hit(e.x, e.y);
+                    if let Some(sh) = s.sheet.as_mut() {
+                        if hit.is_none() && !sheet::CARD.contains(e.x, e.y) {
+                            // a touch beside it: it goes down
+                            sh.close(now);
+                            sheet_drawn = now - DISPLAY_PERIOD;
+                        } else {
+                            sh.pressed = hit;
+                        }
+                    }
+                    // a key pressed: the card alone, over Home as it was
+                    if let (Some(sh), Some(under)) = (s.sheet.as_ref().filter(|sh| !sh.closing), sheet_under.as_ref()) {
+                        sheet::frame(&mut c, under, &fonts, sh, sheet::CARD);
+                        show(&mut c, &mut screen, sheet::CARD, &home, &s);
+                    }
                 }
-                draw(&mut c, &mut s, &home, &glance, &mut screen);
             }
             Ok(e) if e.kind == TOUCH_UP && s.sheet.is_some() => {
+                let now = Instant::now();
                 match s.sheet.as_mut().and_then(|sheet| sheet.pressed.take()) {
                     Some(sheet::SheetHit::Off) => {
-                        s.sheet = Some(sheet::Sheet { pressed: None, going: true });
+                        s.sheet = Some(sheet::Sheet { pressed: None, going: true, ..Default::default() });
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
                         println!("home: powering off");
                         let answer = violet::sys("power off");
                         println!("home: power off -> {answer}");
                         if answer != "ok" {
                             s.sheet = None;
+                            sheet_under = None;
                             s.launch_error = Some("Couldn’t power off".into());
+                            draw(&mut c, &mut s, &home, &glance, &mut screen);
                         }
                     }
-                    Some(sheet::SheetHit::Cancel) => s.sheet = None,
+                    Some(sheet::SheetHit::Cancel) => {
+                        if let Some(sh) = s.sheet.as_mut() {
+                            sh.close(now);
+                        }
+                        sheet_drawn = now - DISPLAY_PERIOD;
+                    }
                     None => {}
                 }
-                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                // (a key let go: the card alone again, its key in its own tone)
+                if let (Some(sh), Some(under)) = (s.sheet.as_ref().filter(|sh| !sh.moving() && !sh.going), sheet_under.as_ref()) {
+                    sheet::frame(&mut c, under, &fonts, sh, sheet::CARD);
+                    show(&mut c, &mut screen, sheet::CARD, &home, &s);
+                }
             }
             // Searching, a swipe up from the bottom edge closes the search and goes back to the
             // tiles, as a tap beside the field does. A tap there, or a slide sideways or down,
@@ -611,16 +787,19 @@ fn main() {
                 }
                 edge = None;
                 on_keys = e.kind != TOUCH_UP;
-                let mut keys = home.keyboard.touch(TOUCH_DOWN, ox, oy, &home.query.clone());
-                keys.extend(home.keyboard.touch(e.kind, e.x, e.y, &home.query.clone()));
-                typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
+                let kb = pull.as_ref().map_or(0, |p| p.kb_shift());
+                let mut keys = home.keyboard.touch(TOUCH_DOWN, ox, oy - kb, &home.query.clone());
+                keys.extend(home.keyboard.touch(e.kind, e.x, e.y - kb, &home.query.clone()));
+                pull_needs_draw |= typed(&mut home, &s, keys, &mut c, &fonts, &mut screen, pull.as_mut());
             }
             Ok(e) if e.kind == TOUCH_DOWN => {
-                if home.searching && e.y >= violet::keyboard::TOP {
+                // (the keyboard still rising with search is touched where it is drawn)
+                let kb = pull.as_ref().map_or(0, |p| p.kb_shift());
+                if home.searching && e.y >= violet::keyboard::TOP + kb {
                     // a touch that begins on the keyboard is the keyboard's until it lifts
                     on_keys = true;
-                    let keys = home.keyboard.touch(TOUCH_DOWN, e.x, e.y, &home.query.clone());
-                    typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
+                    let keys = home.keyboard.touch(TOUCH_DOWN, e.x, e.y - kb, &home.query.clone());
+                    pull_needs_draw |= typed(&mut home, &s, keys, &mut c, &fonts, &mut screen, pull.as_mut());
                     continue;
                 }
                 // tiles still moving are caught where they are: that touch presses nothing
@@ -634,59 +813,183 @@ fn main() {
                 if caught {
                     home.scroll = grid.offset().max(0.0);
                 }
-                drag = Some(Drag { began:Instant::now(), grab_offset:None, exchanged:None, tile:home.hit(&s.apps,e.x,e.y).filter(|&i|i<s.apps.len()), start_x: e.x, start_y: e.y, start_scroll: home.scroll, search_pull: None,
+                let mut tile = home.hit(&s.apps, e.x, e.y).filter(|&i| i < s.apps.len());
+                // (a tile coming down where it belongs is taken where it is drawn)
+                // (the last one let go lies over the others, so it is the one found first)
+                let on = |cr: &carry::Carry| home.editing && cr.landing() && cr.drawn.is_some_and(|r| r.contains(e.x, e.y));
+                if let Some(cr) = carry.as_ref().filter(|cr| on(cr)) {
+                    tile = s.apps.iter().position(|a| a.name == cr.name);
+                } else if let Some(cr) = settling.iter().rev().find(|cr| on(cr)) {
+                    tile = s.apps.iter().position(|a| a.name == cr.name);
+                }
+                drag = Some(Drag { began:Instant::now(), grab_offset:None, exchanged:None, tile, start_x: e.x, start_y: e.y, start_scroll: home.scroll, search_pull: None,
                     search_pull_blocked: home.searching || home.scroll > 0. || caught,
-                    samples: [(Instant::now(),e.y)].into_iter().collect(), moved: caught });
-                if home.editing || caught {s.pressed=None;continue;}
+                    trail: carry::Trail::new(e.x, e.y, stamp(&e)), at: (e.x, e.y), moved: caught });
+                // (search still opening or closing: the touch presses nothing, as a touch that
+                // catches a coasting list; drawing the tile pressed at rest over the moving frame
+                // was a flash)
+                if home.editing || caught || pull.is_some() {s.pressed=None;continue;}
                 s.pressed = home.hit(&s.apps, e.x, e.y);
-                if let Some(r) = s.pressed.and_then(|i| home.tile_rect(i)).filter(|_| !home.searching) {
+                if let Some(i) = s.pressed.filter(|&i| i < s.apps.len() && !home.searching) {
+                    // pressed: the tile goes down on the press spring (press.rs); a tile still
+                    // taking its landing hands over its size and the way it is going
+                    // (as does the same tile still coming back from a tap a moment ago; another
+                    // one still coming back is whole at once, a few hundredths of its size)
+                    let again = match press.take() {
+                        Some(p) if p.name == s.apps[i].name => Some(p.size()),
+                        Some(p) => {
+                            home.draw(&mut c, &fonts, &s, p.rect);
+                            show(&mut c, &mut screen, p.rect, &home, &s);
+                            None
+                        }
+                        None => None,
+                    };
+                    let (from, speed) = match landing.take_if(|l| l.name == s.apps[i].name) {
+                        Some(l) => {
+                            let now = Instant::now();
+                            (l.scale(now), l.rate(now))
+                        }
+                        None => again.unwrap_or((1.0, 0.0)),
+                    };
+                    press = press::Press::start(&home, &s, i, from, speed);
+                    if let Some(p) = press.as_mut() {
+                        let r = p.rect;
+                        p.frame(&mut c, Instant::now());
+                        show(&mut c, &mut screen, r, &home, &s);
+                    }
+                } else if let Some(r) = s.pressed.and_then(|i| home.tile_rect(i)).filter(|_| !home.searching) {
                     home.draw(&mut c, &fonts, &s, r);
                     show(&mut c, &mut screen, r, &home, &s);
                 }
             }
             Ok(e) if e.kind == TOUCH_MOVE && on_keys => {
-                let keys = home.keyboard.touch(TOUCH_MOVE, e.x, e.y, &home.query.clone());
-                typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
+                let kb = pull.as_ref().map_or(0, |p| p.kb_shift());
+                let keys = home.keyboard.touch(TOUCH_MOVE, e.x, e.y - kb, &home.query.clone());
+                pull_needs_draw |= typed(&mut home, &s, keys, &mut c, &fonts, &mut screen, pull.as_mut());
             }
             Ok(e) if e.kind == TOUCH_UP && on_keys => {
                 on_keys = false;
-                let keys = home.keyboard.touch(TOUCH_UP, e.x, e.y, &home.query.clone());
-                typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
+                let kb = pull.as_ref().map_or(0, |p| p.kb_shift());
+                let keys = home.keyboard.touch(TOUCH_UP, e.x, e.y - kb, &home.query.clone());
+                pull_needs_draw |= typed(&mut home, &s, keys, &mut c, &fonts, &mut screen, pull.as_mut());
             }
             Ok(e) if e.kind == TOUCH_MOVE => {
                 if let Some(d) = &mut drag {
                     let dx = (e.x - d.start_x) as f32 / violet::faceplate::SCALE;
                     let dy = (e.y - d.start_y) as f32 / violet::faceplate::SCALE;
+                    d.trail.push(e.x, e.y, stamp(&e));
+                    d.at = (e.x, e.y);
                     let mut unpressed: Option<usize> = None;
+                    // a press the finger has slid off: it comes back up on its spring if the
+                    // tiles stay where they are (below), else it is drawn whole where it stands
+                    let mut slid: Option<press::Press> = None;
                     if !d.moved && dx.abs().max(dy.abs()) >= violet::faceplate::tokens::gesture::SLOP {
                         d.moved = true;
                         unpressed = s.pressed.take();
+                        // the tiles are about to move under the finger: a tile still taking its
+                        // landing is whole now, where it stands (the tiles are moved as they
+                        // stand on the screen)
+                        if let Some(l) = landing.take() {
+                            home.draw(&mut c, &fonts, &s, l.rect);
+                            show(&mut c, &mut screen, l.rect, &home, &s);
+                        }
+                        slid = press.take();
                     }
                     if home.editing {
                         if d.moved && !home.index {
                             if let Some(i)=d.tile.filter(|&i|i<s.apps.len()) {
-                                let offset = *d.grab_offset.get_or_insert_with(|| {
-                                    let r = home.tile_rect(i).unwrap();
-                                    (d.start_x - r.x0, d.start_y - r.y0)
-                                });
+                                let tiles = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
                                 if home.lifted.is_none() {
-                                    // picked up: a tile still going into the bin is gone now, the
-                                    // others stand where they are going
+                                    // picked up: a tile still going into the bin is gone now
+                                    let mut i = i;
                                     if swallow.is_some() {
                                         // (taking the tile off Home shifts the indices: the finger
                                         // keeps the tile it came down on, by name)
                                         let name = s.apps.get(i).map(|a| a.name.clone());
                                         bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
                                         d.tile = name.and_then(|n| s.apps.iter().position(|a| a.name == n));
+                                        gliding = None;
+                                        flat = None;
+                                        let Some(j) = d.tile else { continue };
+                                        i = j;
                                     }
-                                    gliding = None;
                                     home.foot.carry();
                                     // taken hold of (os/shell.js carry onStart)
                                     violet::haptic("press");
+                                    let now = Instant::now();
+                                    let name = s.apps[i].name.clone();
+                                    let Some(cell) = home.tile_rect(i) else { continue };
+                                    // (one let go before the last and still coming down is the one
+                                    // taken: it is caught as the last one would be)
+                                    if carry.as_ref().is_none_or(|cr| cr.name != name) {
+                                        if let Some(k) = settling.iter().position(|cr| cr.name == name) {
+                                            let cr = settling.remove(k);
+                                            if let Some(old) = carry.replace(cr) {
+                                                settling.push(old);
+                                            }
+                                        }
+                                    }
+                                    if let Some(cr) = carry.as_mut().filter(|cr| cr.name == name) {
+                                        // taken again on its way down: where it is now
+                                        let (x, y) = cr.top_left(cell);
+                                        cr.catch(cell, (e.x - x.round() as i32, e.y - y.round() as i32), now);
+                                    } else {
+                                        // (another still coming down goes on coming down, under it)
+                                        if let Some(old) = carry.take() {
+                                            if old.landing() {
+                                                settling.push(old);
+                                            } else {
+                                                fold_carry(old, &mut home, &s, &mut gliding, &mut flat, tiles);
+                                            }
+                                        }
+                                        // its pixels from edit mode's still picture, where it stood
+                                        // in it, and taken out of it: the others tremble on under it
+                                        let from_still = flat.as_ref().filter(|st| st.rects.get(&name) == Some(&cell) && tiles.intersect(cell) == cell).map(|st| {
+                                            let mut sp = Canvas::new(cell.width() as usize, cell.height() as usize);
+                                            let w = cell.width() as usize;
+                                            for y in 0..cell.height() as usize {
+                                                let at = (cell.y0 as usize + y) * st.canvas.w + cell.x0 as usize;
+                                                sp.px[y * w..(y + 1) * w].copy_from_slice(&st.canvas.px[at..at + w]);
+                                            }
+                                            sp
+                                        });
+                                        let sprite = match from_still {
+                                            Some(sp) => {
+                                                if let Some(st) = flat.as_mut() {
+                                                    st.canvas.fill(cell, violet::faceplate::g().chassis);
+                                                }
+                                                Some(sp)
+                                            }
+                                            None => {
+                                                // (not in the still picture as it stands: drawn anew
+                                                // without it on the next frame)
+                                                flat = None;
+                                                glide::draw_alone(&home, &s, i, cell.width(), cell.height())
+                                            }
+                                        };
+                                        let Some(sprite) = sprite else { continue };
+                                        // (taken while it still glides to its place: where it is
+                                        // drawn now, not where it is going)
+                                        let drawn = gliding
+                                            .as_ref()
+                                            .and_then(|g| g.rects(&home, &s, now).get(&name).copied())
+                                            .filter(|r| (r.width(), r.height()) == (cell.width(), cell.height()))
+                                            .unwrap_or(cell);
+                                        // (held where the finger is as it takes it, past the slop: the
+                                        // tile does not jump to the finger, os/shell.js onStart)
+                                        carry = Some(carry::Carry::pick(name.clone(), sprite, (drawn.x0, drawn.y0), (e.x - drawn.x0, e.y - drawn.y0), now));
+                                    }
+                                    if !home.is_apart(&name) {
+                                        home.apart.push(name);
+                                    }
                                 }
                                 let Some(i) = d.tile.filter(|&i| i < s.apps.len()) else { continue };
+                                let Some(cr) = carry.as_mut() else { continue };
+                                cr.follow(e.x, e.y);
+                                let grab = cr.grab;
+                                d.grab_offset = Some(grab);
                                 let id=s.apps[i].name.clone();
-                                home.lifted=Some((id.clone(),e.x-offset.0,e.y-offset.1));
+                                home.lifted=Some((id.clone(),e.x-grab.0,e.y-grab.1));
                                 let was_over = home.over_remove && !edit::protected(&id);
                                 home.over_remove=bento::Home::over_remove_key(e.x,e.y);
                                 // the bin opens under it: felt; and felt when it is taken away again
@@ -696,32 +999,14 @@ fn main() {
                                 // over the key at the foot the bin comes in, its lid open
                                 home.foot.hover(home.over_remove && !edit::protected(&id), Instant::now());
                                 if !home.over_remove {
-                                    if e.y<violet::faceplate::px(bento::FIELD_Y+16.){home.scroll=(home.scroll-12.).max(0.)}
-                                    if e.y>violet::H as i32-96{home.scroll=(home.scroll+12.).min(home.max_scroll())}
-                                    let tile = home.tile_rect(i).unwrap();
-                                    let cx = e.x-offset.0+tile.width()/2;
-                                    let cy = e.y-offset.1+tile.height()/2;
-                                    let target = (0..s.apps.len()).filter(|&n| n!=i).find(|&n| {
-                                        let r=home.tile_rect(n).unwrap();
-                                        cx>=r.x0+r.width()/5 && cx<=r.x1-r.width()/5 && cy>=r.y0+r.height()/5 && cy<=r.y1-r.height()/5
-                                    });
-                                    if let Some(to)=target.filter(|&n| d.exchanged.is_none_or(|(at,undo,x,y)| {
-                                        at.elapsed()>=Duration::from_millis(280) && (n!=undo || ((cx-x) as f32).hypot((cy-y) as f32)>=violet::faceplate::SCALE*28.)
-                                    })) {
-                                        d.exchanged=Some((Instant::now(),i,cx,cy));
-                                        let item=s.apps.remove(i);s.apps.insert(to,item);d.tile=Some(to);
-                                        home.layout.order=s.apps.iter().map(|a|a.name.clone()).collect();
-                                        home.arrange(&s.apps);
-                                        // the others make room
-                                        violet::haptic("tick");
-                                    }
+                                    exchange(&mut home, &mut s, d, grab, &fonts, &mut stage, &mut gliding, &mut flat, &mut was_flat);
                                 }
-                                draw(&mut c,&mut s,&home,&glance,&mut screen);
+                                // (edit mode's frames draw it where the finger is: nothing of Home
+                                // is drawn here)
                             }
                         }
                         continue;
                     }
-                    d.sample(e.y);
                     // os/shell.js uses vertical slop of ten logical pixels for pull-to-search.
                     const SEARCH_SLOP: f32 = 10.;
                     if d.search_pull.is_none() && !d.search_pull_blocked && dx.hypot(dy) >= SEARCH_SLOP {
@@ -746,9 +1031,22 @@ fn main() {
                         pull_needs_draw = true;
                     } else if !home.searching && dy.abs() >= dx.abs() && dy != 0. {
                         let was = home.scroll;
-                        // one to one with the finger; past the foot it gives
-                        grid.moved(e.y as f32 / violet::faceplate::SCALE, violet::faceplate::scroll::stamp(e.t_us, Instant::now()));
+                        // one to one with the finger; past the foot it gives; the top is a stop
+                        grid.moved(e.y as f32 / violet::faceplate::SCALE, stamp(&e));
                         home.scroll = grid.offset().max(0.0);
+                        // the tile the finger came down on lets go of its press where it stood
+                        // (or, slid off sideways first, the press still coming back up on its
+                        // spring), then everything moves together (was: the whole of Home
+                        // drawn, 53 ms); the tiles are moved as they stand on the glass
+                        if home.scroll != was {
+                            let redo = unpressed.or_else(|| press.take().and_then(|p| s.apps.iter().position(|a| a.name == p.name)));
+                            if let Some(r) = redo.and_then(|i| { let now = home.scroll; home.scroll = was; let r = home.tile_rect(i); home.scroll = now; r }) {
+                                let now = home.scroll;
+                                home.scroll = was;
+                                home.draw(&mut c, &fonts, &s, r);
+                                home.scroll = now;
+                            }
+                        }
                         // reached the top and still pulling down: the same drag becomes the pull to
                         // search, from where the finger is (the owner, 3 December: "when I reach the
                         // top and keep pulling, the home screen should stretch with my finger and
@@ -756,9 +1054,10 @@ fn main() {
                         // that began scrolled, or caught the tiles coasting, was barred from the
                         // pull and stopped dead at the top.
                         if home.scroll <= 0.0 && was > 0.0 && dy > 0. && d.search_pull.is_none() && !home.editing {
-                            // the finger's travel so far, less what it took to reach the top
-                            let used = (dy - (dy - d.start_scroll).max(0.0)).max(0.0);
-                            d.search_pull = Some(used);
+                            // the finger's travel past the top, exactly as the tiles' physics has
+                            // it (the slop it took out included): the pull starts there, no jump
+                            let past = grid.past_start();
+                            d.search_pull = Some(dy - past);
                             d.search_pull_blocked = false;
                             grid.set(0.0);
                             scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
@@ -766,45 +1065,60 @@ fn main() {
                                 pull = Some(pull::Pull::begin(&mut home, &s, &fonts, &c));
                             }
                             if let Some(p) = pull.as_mut() {
-                                p.follow(dy - used);
+                                p.follow(past);
                             }
                             pull_needs_draw = true;
                             continue;
                         }
-                        // the tile the finger came down on lets go of its press where it stood, then
-                        // everything moves together (was: the whole of Home drawn, 53 ms)
-                        if let Some(r) = unpressed.and_then(|i| { let now = home.scroll; home.scroll = was; let r = home.tile_rect(i); home.scroll = now; r }) {
-                            let now = home.scroll;
-                            home.scroll = was;
-                            home.draw(&mut c, &fonts, &s, r);
-                            home.scroll = now;
-                        }
                         scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
                     } else {
-                        grid.sample(e.y as f32 / violet::faceplate::SCALE, violet::faceplate::scroll::stamp(e.t_us, Instant::now()));
+                        grid.sample(e.y as f32 / violet::faceplate::SCALE, stamp(&e));
+                    }
+                    // a press the finger slid off without scrolling (sideways): it comes back up
+                    if unpressed.is_some() {
+                        if let Some(r) = unpressed.and_then(|i| home.tile_rect(i)).filter(|_| d.search_pull.is_none() && home.scroll == d.start_scroll && !home.searching) {
+                            match slid.take().filter(|p| p.rect == r) {
+                                // (from where it is, with the speed it has: no snap to full size)
+                                Some(mut p) => {
+                                    p.release(&home, &s);
+                                    press = Some(p);
+                                }
+                                None => {
+                                    home.draw(&mut c, &fonts, &s, r);
+                                    show(&mut c, &mut screen, r, &home, &s);
+                                }
+                            }
+                        }
                     }
                 }
             }
             Ok(e) if e.kind==TOUCH_UP && home.editing =>{
                 grid.set(home.scroll);
                 let lifted=home.lifted.take();
-                let d=drag.take();
+                let mut d=drag.take();
                 let tiles=Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32);
                 if let Some((id,lx,ly))=lifted {
                     if bento::Home::over_remove_key(e.x,e.y)&&!edit::protected(&id){
                         // into the bin (Round 24): the tile goes small toward the middle of the
                         // key, the lid shuts on it, then the others close up; edit mode's frames
-                        // draw all of it
+                        // draw all of it (from the size it was carried at)
                         home.foot.drop(Instant::now());
                         violet::haptic("commit");
                         clacked = false;
                         home.over_remove=false;
                         if let Some(i)=s.apps.iter().position(|a|a.name==id) {
                             let r=home.tile_rect(i).unwrap();
-                            if let Some(sprite)=glide::draw_alone(&home,&s,i,r.width(),r.height()) {
-                                swallow=Some(glide::Swallow { id:id.clone(), sprite, from:((lx+r.width()/2) as f32,(ly+r.height()/2) as f32), closed:false });
+                            let sprite = match carry.take().filter(|cr| cr.name == id) {
+                                Some(cr) => Some(cr.into_sprite()),
+                                None => glide::draw_alone(&home,&s,i,r.width(),r.height()),
+                            };
+                            if let Some(sprite)=sprite {
+                                let (w, h) = (sprite.w as i32, sprite.h as i32);
+                                swallow=Some(glide::Swallow { id:id.clone(), sprite, from:((lx+w/2) as f32,(ly+h/2) as f32), closed:false });
                             }
                         }
+                        carry = None;
+                        home.apart.retain(|n| *n != id);
                         home.gone=Some(id);
                         gliding=None;
                         s.pressed=None;
@@ -816,6 +1130,19 @@ fn main() {
                     home.over_remove=false;
                     violet::haptic("commit");
                     if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
+                    // it comes down where it belongs at the speed it was let go (os/shell.js:
+                    // `back[0/1].to(0, { velocity })` on the move spring, `.os-land`); edit
+                    // mode's frames draw it, nothing is drawn whole here
+                    let velocity = d.as_mut().map_or((0.0, 0.0), |d| d.trail.release(e.x, e.y, stamp(&e)));
+                    match (carry.as_mut().filter(|cr| cr.name == id), s.apps.iter().position(|a| a.name == id).and_then(|i| home.tile_rect(i))) {
+                        (Some(cr), Some(cell)) => {
+                            cr.follow(e.x, e.y);
+                            cr.land(cell, velocity, Instant::now());
+                        }
+                        _ => drop_carry(&mut carry, &mut home, &mut flat),
+                    }
+                    s.pressed=None;
+                    continue;
                 }else if let Some(d)=d.filter(|d|!d.moved) {
                     if bento::Home::done().contains(e.x,e.y)||d.tile.is_none(){home.editing=false;violet::haptic("tick");}
                     else if !home.index && d.began.elapsed()<Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64){
@@ -850,10 +1177,17 @@ fn main() {
                 }
                 if !home.editing {
                     gliding=None;
+                    carry=None;
+                    settling.clear();
+                    home.apart.clear();
                     bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
                 }
                 home.arrange(&s.apps);s.pressed=None;home.over_remove=false;
-                draw(&mut c,&mut s,&home,&glance,&mut screen);
+                // (still in edit mode nothing has changed: its frames go on; ended, Home is drawn
+                // whole once and the key at the foot goes down over it)
+                if !home.editing {
+                    draw(&mut c,&mut s,&home,&glance,&mut screen);
+                }
                 continue;
             }
             Ok(e) if e.kind == TOUCH_UP => {
@@ -869,7 +1203,9 @@ fn main() {
                 if let Some(mut d) = drag.take() {
                     if let Some(p) = pull.as_mut().filter(|p| p.target.is_none()) {
                         if d.search_pull.is_some() {
-                            p.release(d.sample(e.y));
+                            // (the speed by the touch's own times: the pull's frames wait for the
+                            // panel, so the times the events were handled lag in bunches)
+                            p.release(d.trail.release(e.x, e.y, stamp(&e)).1);
                             home.searching = p.target == Some(1.);
                             if !home.searching { home.query.clear(); }
                             continue;
@@ -882,7 +1218,15 @@ fn main() {
                 }
                 let up = home.hit(&s.apps, e.x, e.y);
                 let pressed = s.pressed.take();
-                if pressed != up {
+                // a pressed tile let go comes back up on the press spring, from where it is,
+                // in its own tones at once (press.rs)
+                let pressed_name = pressed.and_then(|i| s.apps.get(i)).map(|a| a.name.clone());
+                let mut released = false;
+                if let Some(p) = press.as_mut().filter(|p| p.down && pressed_name.as_deref() == Some(p.name.as_str())) {
+                    p.release(&home, &s);
+                    released = true;
+                }
+                if pressed != up && !released {
                     if let Some(rect) = pressed.and_then(|i| home.tile_rect(i)) {
                         home.draw(&mut c, &fonts, &s, rect);
                         show(&mut c, &mut screen, rect, &home, &s);
@@ -913,7 +1257,7 @@ fn main() {
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
                         continue;
                     }
-                    if let Some(r) = home.tile_rect(i).filter(|_| !home.searching) {
+                    if let Some(r) = home.tile_rect(i).filter(|_| !home.searching && !released) {
                         home.draw(&mut c, &fonts, &s, r);
                         show(&mut c, &mut screen, r, &home, &s);
                     }
@@ -989,6 +1333,14 @@ fn main() {
                     // (os/shell.js open(); the Community tile too, which opens its page in the Store)
                     violet::haptic("press");
                     if s.apps.get(i).is_some_and(edit::open_suggestion){continue;}
+                    if home.searching {
+                        home.query.clear();
+                        let p = pull.get_or_insert_with(|| pull::Pull::begin(&mut home, &s, &fonts, &c));
+                        p.settle(false, 0.);
+                        home.searching = false;
+                        pending_open = Some((name, path, i, Instant::now() + Duration::from_millis(240)));
+                        continue;
+                    }
                     println!("home: opening {}", name);
                     let origin = home.tile_rect(i).filter(|_| !home.searching);
                     let command = origin.map_or_else(|| format!("open {path}"), |r|
@@ -1004,15 +1356,28 @@ fn main() {
             }
             Ok(e) if home.searching && violet::keyboard::from_event(&e).is_some() => {
                 let key = violet::keyboard::from_event(&e).unwrap();
-                typed(&mut home, &s, vec![key], &mut c, &fonts, &mut screen);
+                pull_needs_draw |= typed(&mut home, &s, vec![key], &mut c, &fonts, &mut screen, pull.as_mut());
             }
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
         }
+        if pending_open.as_ref().is_some_and(|o| Instant::now() >= o.3) {
+            let (name, path, i, _) = pending_open.take().unwrap();
+            println!("home: opening {} (from search)", name);
+            let command = home.tile_rect(i).map_or_else(|| format!("open {path}"), |r|
+                format!("open {path} {} {} {} {}", r.x0, r.y0, r.width(), r.height()));
+            let answer = violet::sys(&command);
+            if answer != "ok" {
+                println!("home: open {} -> {}", path, answer);
+                let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
+                s.launch_error = Some(format!("Couldn’t open app · {reason}"));
+            }
+        }
         if focused {
             if let Some(p) = pull.as_mut() {
                 let now = Instant::now();
-                let settling = p.target.is_some();
+                // (`go` and the keyboard go on closing while a finger holds Home again)
+                let settling = p.gliding();
                 if now >= next_pull_draw && ((settling && !p.held()) || pull_needs_draw) {
                     next_pull_draw = now + DISPLAY_PERIOD;
                     pull_needs_draw = false;
@@ -1020,8 +1385,12 @@ fn main() {
                         pull = None;
                         // its last frame is what Home draws now (pull_film): Home is drawn whole
                         // again only once all is still (it took a frame and a half at the end
-                        // of every pull)
-                        redraw_after = Some(Instant::now() + Duration::from_millis(150));
+                        // of every pull), and not at all when search came to rest open (its last
+                        // frame is search; drawn whole it held the keyboard 70 to 85 ms just as
+                        // typing began)
+                        if !home.searching {
+                            redraw_after = Some(Instant::now() + Duration::from_millis(150));
+                        }
                         println!("home: pull {} frames, first {:.1} ms, longest {:.1} ms", pull_meter.0, pull_meter.1, pull_meter.2);
                         pull_meter = (0, 0.0, 0.0);
                     } else {
@@ -1086,10 +1455,13 @@ fn main() {
         }
         // Poll handset services on the worker, away from finger tracking.
         if !home.editing && !home.searching && drag.as_ref().is_some_and(|d| !d.moved && d.tile.is_some() && d.began.elapsed()>=Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64)){
-            home.editing=true;s.pressed=None;println!("home: editing");violet::haptic("commit");draw(&mut c,&mut s,&home,&glance,&mut screen);
+            home.editing=true;s.pressed=None;press=None;println!("home: editing");violet::haptic("commit");draw(&mut c,&mut s,&home,&glance,&mut screen);
         }
-        if !home.editing || home.lifted.is_some() {
+        if !home.editing {
             flat = None;
+            carry = None;
+            settling.clear();
+            home.apart.clear();
         }
         if !home.editing {
             home.phases.clear();
@@ -1098,13 +1470,6 @@ fn main() {
                 bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
             }
         }
-        // the bin while a tile is carried and the finger rests: the key alone, drawn anew
-        if home.editing && home.lifted.is_some() && home.foot.moving(Instant::now()) && tremble.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
-            tremble = Instant::now();
-            let r = bento::Home::foot_area();
-            home.draw(&mut c, &fonts, &s, r);
-            show(&mut c, &mut screen, r, &home, &s);
-        }
         if !home.editing && tremble_meter.0 > 0 {
             let (n, drew, first, last) = tremble_meter;
             println!("home: tremble {} frames, drawn avg {:.1} ms, a frame every {:.1} ms", n, drew.as_secs_f64() * 1000.0 / n as f64, last.duration_since(first).as_secs_f64() * 1000.0 / (n.max(2) - 1) as f64);
@@ -1112,10 +1477,49 @@ fn main() {
         }
         // (the frame clock wakes Home on the panel's grid: a frame is due when most of a period has
         // passed; a whole one, measured to the nanosecond, was missed by a hair every other frame)
-        if home.editing && home.lifted.is_none() && tremble.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
+        // Edit mode, every frame of the panel: the still picture turned tile by tile (or the tiles
+        // gliding to new places), a tile carried over them, the key at the foot. A carried tile
+        // is not a reason to draw Home whole: it was, on every move of the finger (53 to 85 ms).
+        // (not under the power sheet: its frames are laid over Home as it stood)
+        if home.editing && s.sheet.is_none() && tremble.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
+            let dt = tremble.elapsed().as_secs_f32().min(0.05);
             tremble=Instant::now();home.motion_ms=boot_at.elapsed().as_secs_f64()*1000.;
             let now = Instant::now();
             let tiles=Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32);
+            let mut shown = tiles;
+            let deleting = home.deleting();
+            home.foot.step(deleting, now);
+            // a tile held at the top or the foot: Home scrolls under it, at a speed that comes
+            // and goes on a spring, a little every frame (not twelve a move of the finger)
+            if let (Some(cr), Some(d)) = (carry.as_mut().filter(|_| home.lifted.is_some()), drag.as_mut()) {
+                let depth = if home.over_remove { 0.0 } else { carry::scroll_depth(d.at.1) };
+                let by = cr.scroll_by(depth, dt, now);
+                if by != 0.0 {
+                    let was = home.scroll;
+                    home.scroll = (home.scroll + by).clamp(0.0, home.max_scroll());
+                    if home.scroll == was {
+                        cr.stop_scrolling();
+                    }
+                    let shift = violet::faceplate::px(home.scroll) - violet::faceplate::px(was);
+                    if shift != 0 {
+                        grid.set(home.scroll);
+                        if let Some(st) = flat.as_mut() {
+                            shift_still(st, shift, &mut home, &s, &fonts, tiles);
+                        }
+                        if let Some(g) = gliding.as_mut() {
+                            g.shift(-shift, &home, &s, &fonts, &mut stage, tiles, now);
+                        }
+                        // the rows above the tiles, under the status band, scroll too
+                        let band = Rect::new(0, 0, violet::W as i32, tiles.y0);
+                        home.still = true;
+                        home.draw(&mut c, &fonts, &s, band);
+                        home.still = false;
+                        shown = shown.union(band);
+                        let grab = cr.grab;
+                        exchange(&mut home, &mut s, d, grab, &fonts, &mut stage, &mut gliding, &mut flat, &mut was_flat);
+                    }
+                }
+            }
             // a tile let go into the bin: once the lid is shut the others close up, on the
             // curve of edit mode; `stays` after the drop the key says Done again
             if let Some(t) = home.foot.since_drop(now) {
@@ -1148,6 +1552,38 @@ fn main() {
                     swallow = None;
                 }
             }
+            // the tiles on their way down: once one is in its place it is part of the picture
+            let cell_of = |home: &bento::Home, name: &str| s.apps.iter().position(|a| a.name == name).and_then(|i| home.tile_rect(i));
+            let mut k = 0;
+            while k < settling.len() {
+                match cell_of(&home, &settling[k].name) {
+                    Some(_) if settling[k].landing() && !settling[k].step(now) => k += 1,
+                    Some(_) => {
+                        let cr = settling.remove(k);
+                        fold_carry(cr, &mut home, &s, &mut gliding, &mut flat, tiles);
+                    }
+                    None => {
+                        let cr = settling.remove(k);
+                        home.apart.retain(|n| *n != cr.name);
+                        flat = None;
+                    }
+                }
+            }
+            let mut carried = None;
+            if let Some(name) = carry.as_ref().map(|cr| cr.name.clone()) {
+                match cell_of(&home, &name) {
+                    Some(cell) => {
+                        if carry.as_mut().is_some_and(|cr| cr.step(now)) {
+                            if let Some(cr) = carry.take() {
+                                fold_carry(cr, &mut home, &s, &mut gliding, &mut flat, tiles);
+                            }
+                        } else {
+                            carried = Some(cell);
+                        }
+                    }
+                    None => drop_carry(&mut carry, &mut home, &mut flat),
+                }
+            }
             let phases = home.phases_of(&s.apps);
             let drawing = Instant::now();
             if let Some(g) = gliding.as_mut() {
@@ -1169,7 +1605,7 @@ fn main() {
                 if let Some(still) = flat.as_ref() {
                     let mut rects = vec![Rect::new(0, 0, 0, 0); phases.iter().map(|p| p + 1).max().unwrap_or(0)];
                     for (i, app) in s.apps.iter().enumerate() {
-                        if home.gone.as_deref() == Some(app.name.as_str()) { continue; }
+                        if home.gone.as_deref() == Some(app.name.as_str()) || home.is_apart(&app.name) { continue; }
                         if let (Some(r), Some(&p)) = (home.tile_rect(i), phases.get(i)) { rects[p] = r; }
                     }
                     tremble::compose(&mut c, &still.canvas, &rects, tiles, home.motion_ms, violet::faceplate::g().chassis);
@@ -1178,18 +1614,103 @@ fn main() {
             if let (Some(sw), Some(t)) = (swallow.as_ref(), home.foot.since_drop(now)) {
                 sw.draw(&mut c, t, tiles);
             }
+            // the carried tile over the others (os.css: `.os-lift` z-index 3, the key 4)
+            for cr in settling.iter_mut() {
+                if let Some(cell) = cell_of(&home, &cr.name) {
+                    cr.draw(&mut c, cell, tiles, violet::faceplate::g().chassis, now);
+                }
+            }
+            if let (Some(cr), Some(cell)) = (carry.as_mut(), carried) {
+                cr.draw(&mut c, cell, tiles, violet::faceplate::g().chassis, now);
+            }
             home.draw_done(&mut c);
-            show(&mut c, &mut screen, tiles, &home, &s);
+            show(&mut c, &mut screen, shown, &home, &s);
             if tremble_meter.0 == 0 {
                 tremble_meter.2 = drawing;
             }
             tremble_meter = (tremble_meter.0 + 1, tremble_meter.1 + drawing.elapsed(), tremble_meter.2, Instant::now());
         }
+        // edit mode has ended: the key at the foot goes down over Home, the strip it passes
+        // through drawn anew each frame (os.css `.os-done` on the snap spring)
+        if !home.editing && s.sheet.is_none() && home.foot.key_moving() && tremble.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
+            tremble = Instant::now();
+            home.foot.step(false, Instant::now());
+            let r = bento::Home::foot_sweep();
+            // (Home under the key is drawn once, without it — `still` leaves it out —, and the
+            // key laid over a copy of that each frame: the tiles there were drawn anew every
+            // frame)
+            let under = foot_under.get_or_insert_with(|| {
+                let mut u = was_flat.take().map(|f| f.canvas).filter(|u| u.w == c.w && u.h == c.h).unwrap_or_else(|| Canvas::new(c.w, c.h));
+                u.set_clip(r);
+                home.still = true;
+                home.draw(&mut u, &fonts, &s, r);
+                home.still = false;
+                u.reset_clip();
+                u
+            });
+            c.copy_rows(under, r.y0, r.y1);
+            home.draw_done(&mut c);
+            show(&mut c, &mut screen, r, &home, &s);
+        }
+        if home.editing || !home.foot.key_moving() {
+            foot_under = None;
+        }
+        // the power sheet coming up or going down, over Home as it stood
+        if s.sheet.as_ref().is_some_and(|sh| sh.moving()) && sheet_drawn.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
+            sheet_drawn = Instant::now();
+            let all = c.bounds();
+            let gone = match s.sheet.as_mut() {
+                Some(sh) => {
+                    sh.y.advance(sheet_drawn);
+                    sh.closing && !sh.moving()
+                }
+                None => false,
+            };
+            if gone {
+                // down: Home as it was under it (with its glass again), or drawn whole if it
+                // was not kept
+                s.sheet = None;
+                match sheet_under.take() {
+                    Some(under) => {
+                        c.copy_rows(&under, 0, c.h as i32);
+                        show(&mut c, &mut screen, all, &home, &s);
+                    }
+                    None => draw(&mut c, &mut s, &home, &glance, &mut screen),
+                }
+            } else if let (Some(sh), Some(under)) = (s.sheet.as_ref(), sheet_under.as_ref()) {
+                sheet::frame(&mut c, under, &fonts, sh, all);
+                show(&mut c, &mut screen, all, &home, &s);
+            } else {
+                draw(&mut c, &mut s, &home, &glance, &mut screen);
+            }
+        }
+        // a tile pressed, going down or coming back up on the press spring
+        if let Some(p) = press.as_mut() {
+            let now = Instant::now();
+            // (the tiles moved under it, a scroll begun after the finger slid off sideways: they
+            // are drawn where they now stand, and the press is over)
+            let moved = s.apps.iter().position(|a| a.name == p.name).and_then(|i| home.tile_rect(i)) != Some(p.rect);
+            if home.editing || home.searching || pull.is_some() || grid.moving() || moved {
+                press = None;
+            } else if p.moving() && now.saturating_duration_since(p.drawn) >= DISPLAY_PERIOD - Duration::from_millis(4) {
+                let r = p.rect;
+                p.frame(&mut c, now);
+                show(&mut c, &mut screen, r, &home, &s);
+                if p.over() {
+                    // back at its size: the tile as Home draws it
+                    press = None;
+                    home.draw(&mut c, &fonts, &s, r);
+                    show(&mut c, &mut screen, r, &home, &s);
+                }
+            } else if p.over() {
+                press = None;
+            }
+        }
         if home.searching && pull.is_none() {
             // the keyboard's own time: delete repeats while held, the letter above the finger goes
             let (keys, redraw) = home.keyboard.tick();
             if redraw || !keys.is_empty() {
-                typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
+                typed(&mut home, &s, keys, &mut c, &fonts, &mut screen, None);
             }
         }
         // the tile an application landed in, a frame each frame of the panel; whole again at the end
@@ -1241,8 +1762,9 @@ fn main() {
             }
             for i in 0..s.apps.len() {
                 let name = s.apps[i].name.clone();
-                // (the tile an application is landing in is drawn by its landing)
-                if landing.as_ref().is_some_and(|l| l.name == name) {
+                // (the tile an application is landing in is drawn by its landing; one going down
+                // or up under a finger by its press)
+                if landing.as_ref().is_some_and(|l| l.name == name) || press.as_ref().is_some_and(|p| p.moving() && p.name == name) {
                     continue;
                 }
                 // (only the applications whose picture moves with a sound tell one: Music and

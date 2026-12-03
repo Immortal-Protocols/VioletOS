@@ -19,7 +19,7 @@ use violet::{
     faceplate::{
         self as fp,
         parts::{self, Tone, FULL},
-        spring::{project, smoothstep, Motion},
+        spring::{project, rubberband, smoothstep, Glide, Motion, Tracker},
         tokens::{gesture, layout, press, size, space, spring},
         Hold, Style,
     },
@@ -115,7 +115,7 @@ pub enum Action {
     Ask(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Hit {
     /// The search field, and the quiet key in it that clears it.
     Search,
@@ -146,6 +146,9 @@ enum Drag {
     Grille,
     /// The top of the player, pulled down to put it away.
     Handle,
+    /// The strip at the left edge of a page that came in from the right: it draws the page
+    /// back (os/pane.js grip). True when the list lies under it (a vertical move scrolls it).
+    Edge(bool),
 }
 
 struct Down {
@@ -153,8 +156,12 @@ struct Down {
     y: f32,
     drag: Drag,
     moved: bool,
-    last: (f32, f32, Instant),
-    speed: (f32, f32),
+    /// The finger's samples by the touch's own times (gesture.js Tracker).
+    trail: Tracker,
+    /// Where the part it carries stood when the finger came down (it may have been caught
+    /// mid-flight), and the slop taken out once the drag was recognised.
+    from: f32,
+    ox: f32,
     /// Winding: the second under the line when it was last felt, and whether the tape stood
     /// at one of its ends.
     wound: (u64, bool),
@@ -335,16 +342,23 @@ pub struct Music {
     /// Where the lists under the screen in view stood when it was opened over them: going
     /// back finds each where it was left.
     kept: Vec<f32>,
-    /// The speed (logical px a second, downward) of the hand that threw the player shut: the
-    /// glide it leaves on begins at that speed (round 27, `glide`).
-    thrown: f32,
+    /// The speed (logical px a second) of the hand that threw the player or a page shut, and
+    /// how far it had carried it: the glide it leaves on begins there, at that speed.
+    thrown: (f32, f32),
+    /// The player pulled down by its top, or a page drawn back by its edge, logical px: it
+    /// follows the finger one to one and, let go short of leaving, glides back with the
+    /// hand's speed (os/pane.js). `carry_right`: a page from the right (else the player).
+    carry: Glide,
+    carry_right: bool,
+    /// The keys going down and coming back on the spring `press` (2 px an edge).
+    presses: parts::Presses,
     /// The volume bar's steps under the finger: a tick at each, a commit at either end.
     notches: fp::feel::Notches,
 }
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new(), thrown: 0., notches: Default::default() }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new(), thrown: (0., 0.), carry: Glide::at(0.), carry_right: false, presses: Default::default(), notches: Default::default() }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
@@ -356,6 +370,7 @@ impl Music {
         self.leaving = None;
         self.pressed = None;
         self.down = None;
+        self.carry.set(0.);
     }
 
     /// A page opens over the screen in view (a genre, a tape): its list starts at its top,
@@ -380,11 +395,39 @@ impl Music {
         self.leaving = None;
         self.pressed = None;
         self.down = None;
+        self.carry.set(0.);
     }
 
     /// Is something on the screen moving by itself.
     pub fn animating(&self) -> bool {
-        self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.offer.playing()
+        self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.offer.playing() || self.carry.moving() || self.presses.moving()
+    }
+
+    /// How far a key stands down now, held or not (on the spring `press`).
+    fn travel(&self, hit: Hit) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hit.hash(&mut h);
+        self.presses.travel(h.finish(), self.pressed == Some(hit))
+    }
+
+    /// The player or the page in view as a finger carries it (or as it glides back): how far
+    /// it is from its place (logical px) and whether it is a page from the right (drawn back
+    /// to the right) or the player (pulled down). None while it stands in its place.
+    pub fn carried(&self) -> Option<(f32, bool)> {
+        (self.carry.value != 0. || self.carry.moving()).then_some((self.carry.value, self.carry_right))
+    }
+
+    /// Draw the screen under the one in view (`s.view` names it): the player's, as it is, or
+    /// the page under a page from the right, its list where it was left.
+    pub fn draw_under(&mut self, cv: &mut Canvas, s: &Scene, deeper: bool) {
+        let (scroll, pressed) = (self.scroll.clone(), self.pressed.take());
+        if let Some(&at) = self.kept.last().filter(|_| deeper) {
+            self.scroll.set(at);
+        }
+        self.draw(cv, s);
+        self.scroll = scroll;
+        self.pressed = pressed;
     }
 
     fn set_typing(&mut self, on: bool) {
@@ -418,8 +461,9 @@ impl Music {
         std::mem::take(&mut self.stale)
     }
 
-    /// The speed of the hand that threw the player shut, once (0 when a key closed it).
-    pub fn take_thrown(&mut self) -> f32 {
+    /// The speed of the hand that threw the player or a page shut, and how far it had
+    /// carried it (logical px), once ((0, 0) when a key closed it).
+    pub fn take_thrown(&mut self) -> (f32, f32) {
         std::mem::take(&mut self.thrown)
     }
 
@@ -465,6 +509,7 @@ impl Music {
         let now = Instant::now();
         self.scroll.step(now);
         self.swing.advance(now, &spring::THROW, 0.5);
+        self.carry.advance(now);
         self.keys.advance(now);
         if self.typing {
             let (keys, redraw) = self.keys.tick();
@@ -638,11 +683,15 @@ impl Music {
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.hit(s, x, y);
-                let drag = self.drag_at(s, y);
+                let mut drag = self.drag_at(s, y);
+                // a page from the right is drawn back by the strip at its left edge
+                if matches!(s.view, View::Playlist(_)) && x < gesture::EDGE_WIDTH && y >= parts::TOP && matches!(drag, Drag::Scroll | Drag::None) {
+                    drag = Drag::Edge(drag == Drag::Scroll);
+                }
                 let t_us = fp::scroll::stamp(self.stamp, now);
                 // a list still moving is caught where it is: that touch presses nothing
                 let mut caught = false;
-                if drag == Drag::Scroll {
+                if matches!(drag, Drag::Scroll | Drag::Edge(true)) {
                     let (_, _, (top, bottom)) = self.list_frame(s);
                     self.scroll.resize(bottom - top, self.most_scroll(s));
                     caught = self.scroll.down(y, t_us, now);
@@ -652,15 +701,25 @@ impl Music {
                 }
                 if caught {
                     self.pressed = None;
+                    drag = Drag::Scroll;
                 }
                 // a key is felt as it goes down, on the frame it is drawn down
                 if let Some(kind) = self.pressed.and_then(press_feel) {
                     fp::feel::haptic(kind);
                 }
+                // the grille, the player or a page on its way back is caught where it is
+                let mut from = 0.;
                 if drag == Drag::Grille && self.leaving.is_none() {
                     self.swing.set(self.swing.value);
+                    from = self.swing.value;
                 }
-                self.down = Some(Down { x, y, drag, moved: caught, last: (x, y, now), speed: (0., 0.), wound: (s.pos_ms / 1000, false) });
+                if matches!(drag, Drag::Handle | Drag::Edge(_)) && self.carry.moving() {
+                    self.carry.set(self.carry.value);
+                    from = self.carry.value;
+                }
+                let mut trail = Tracker::default();
+                trail.start(t_us, x, y);
+                self.down = Some(Down { x, y, drag, moved: caught, trail, from, ox: 0., wound: (s.pos_ms / 1000, false) });
                 if drag == Drag::Volume {
                     // the bar answers where the finger comes down: a step is felt (slider.js onTap)
                     let level = Self::volume_at(x);
@@ -673,11 +732,7 @@ impl Music {
                 let t_us = fp::scroll::stamp(self.stamp, now);
                 let Some(down) = &mut self.down else { return asked };
                 let (dx, dy) = (x - down.x, y - down.y);
-                let dt = now.duration_since(down.last.2).as_secs_f32();
-                if dt > 0.004 {
-                    down.speed = ((x - down.last.0) / dt, (y - down.last.1) / dt);
-                    down.last = (x, y, now);
-                }
+                down.trail.add(t_us, x, y);
                 if dx.abs().max(dy.abs()) > press::CANCEL_DISTANCE {
                     self.pressed = None;
                 }
@@ -718,15 +773,49 @@ impl Music {
                     Drag::Grille => {
                         if !down.moved && dx.abs() > gesture::SLOP && dx.abs() > dy.abs() {
                             down.moved = true;
+                            // the slop is taken out: it does not jump as the drag starts
+                            down.ox = dx.signum() * gesture::SLOP;
                         }
                         if down.moved && self.leaving.is_none() {
-                            self.swing.set(dx);
+                            self.swing.set(down.from + dx - down.ox);
                         }
                     }
                     Drag::Handle => {
-                        if dy > gesture::SLOP && dy > dx.abs() {
+                        if !down.moved && dy > gesture::SLOP && dy > dx.abs() {
                             down.moved = true;
                             self.pressed = None;
+                            down.ox = gesture::SLOP;
+                        }
+                        if down.moved {
+                            // the player follows the finger one to one; upward it resists
+                            let v = down.from + dy - down.ox;
+                            self.carry.set(if v < 0. { rubberband(v, H) } else { v });
+                            self.carry_right = false;
+                        }
+                    }
+                    Drag::Edge(list) => {
+                        if !down.moved && dx.hypot(dy) > gesture::SLOP {
+                            if dx > 0. && dx > dy.abs() {
+                                down.moved = true;
+                                self.pressed = None;
+                                down.ox = gesture::SLOP.min(dx);
+                            } else if list && dy.abs() >= dx.abs() {
+                                // it was the list the finger meant
+                                down.drag = Drag::Scroll;
+                                down.moved = true;
+                                self.pressed = None;
+                                self.scroll.moved(y, t_us);
+                            } else {
+                                down.drag = Drag::None;
+                            }
+                        } else if list && !down.moved {
+                            self.scroll.sample(y, t_us);
+                        }
+                        if down.moved && down.drag == Drag::Edge(list) {
+                            // the page follows the finger one to one; leftward it resists
+                            let v = down.from + dx - down.ox;
+                            self.carry.set(if v < 0. { rubberband(v, W) } else { v });
+                            self.carry_right = true;
                         }
                     }
                     Drag::None => {}
@@ -734,12 +823,21 @@ impl Music {
             }
             TOUCH_UP => {
                 let pressed = self.pressed.take();
-                let Some(down) = self.down.take() else { return asked };
-                if down.drag == Drag::Scroll && !down.moved {
+                let Some(mut down) = self.down.take() else { return asked };
+                if matches!(down.drag, Drag::Scroll | Drag::Edge(true)) && !down.moved {
                     self.scroll.cancel(now);
                 }
-                let fresh = down.last.2.elapsed().as_millis() < gesture::VELOCITY_WINDOW as u128;
-                let (vx, vy) = if fresh { down.speed } else { (0., 0.) };
+                down.trail.add(fp::scroll::stamp(self.stamp, now), x, y);
+                let (vx, vy) = down.trail.velocity();
+                if !down.moved {
+                    // caught on its way back and let go still: it goes on to its place
+                    if matches!(down.drag, Drag::Handle | Drag::Edge(_)) && self.carry.value != 0. {
+                        self.carry.to(0., true, 0., now);
+                    }
+                    if down.drag == Drag::Grille && self.leaving.is_none() && self.swing.value != 0. {
+                        self.swing.to(0., 0.);
+                    }
+                }
                 if down.moved {
                     match down.drag {
                         Drag::Scroll => {
@@ -759,11 +857,25 @@ impl Music {
                             }
                         }
                         Drag::Handle => {
-                            if y - down.y + project(vy, gesture::DECELERATION_FAST) > H * gesture::DISMISS_FRACTION {
-                                self.thrown = vy.max(0.);
-                                // let go far enough: it goes (os/pane.js: haptic('tick'))
+                            let at = self.carry.value;
+                            if at + project(vy, gesture::DECELERATION_FAST) > H * gesture::DISMISS_FRACTION {
+                                // let go far enough: it goes from where the finger left it
+                                // (os/pane.js: haptic('tick'))
+                                self.thrown = (vy.max(0.), at.max(0.));
                                 fp::feel::haptic("tick");
                                 asked.push(Action::ClosePlayer);
+                            } else {
+                                self.carry.to(0., true, vy, now);
+                            }
+                        }
+                        Drag::Edge(_) => {
+                            let at = self.carry.value;
+                            if at + project(vx, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
+                                self.thrown = (vx.max(0.), at.max(0.));
+                                fp::feel::haptic("tick");
+                                asked.push(Action::Back);
+                            } else {
+                                self.carry.to(0., true, vx, now);
                             }
                         }
                         _ => {}
@@ -902,7 +1014,7 @@ impl Music {
         let genre = genre_page(s.view);
         match genre {
             Some(g) => {
-                parts::back(cv, self.pressed == Some(Hit::Back));
+                parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
                 parts::title(cv, &self.k.f, g, true);
             }
             None => {
@@ -945,7 +1057,7 @@ impl Music {
         let (key_top, key_h, size) = self.key_box(s);
         let word = if genre.is_some() { "Generate a tape" } else { "Generate" };
         // the accent key: lit from its corner and grained (round 25, `parts::key_plate`)
-        kit::key_toned(cv, &self.k.f, layout::MARGIN, key_top, FULL, key_h, size, word, Some("plus"), Tone::Accent, held);
+        kit::key_toned_moving(cv, &self.k.f, layout::MARGIN, key_top, FULL, key_h, size, word, Some("plus"), Tone::Accent, held, self.travel(Hit::Generate));
     }
 
     /// A genre: Home's own square half tile (`fp-app span="2" rows="2" wrap`). Its name at
@@ -1006,7 +1118,7 @@ impl Music {
 
     fn draw_tape(&mut self, cv: &mut Canvas, s: &Scene) {
         let View::Playlist(kind) = s.view else { return };
-        parts::back(cv, self.pressed == Some(Hit::Back));
+        parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
         parts::title(cv, &self.k.f, kind.title(), true);
         let (key, mini, (top, bottom)) = self.list_frame(s);
         let clip = cv.clip();
@@ -1057,7 +1169,7 @@ impl Music {
         f.label(cv, tape, &f.fit(tape, &tapes::tape_of(t), room), text_left, top + name.line, bx.ink_2);
         // a key set into a key: the well, and the recess while it is held
         let held = self.pressed == Some(Hit::MiniKey);
-        kit::key_in(cv, f, key, y + (h - side) / 2., side, side, Size::Md, "", Some(if s.playing { "pause" } else { "play" }), Some(if held { bx.recess } else { bx.key_well }), bx.ink_1, held);
+        kit::key_in_moving(cv, f, key, y + (h - side) / 2., side, side, Size::Md, "", Some(if s.playing { "pause" } else { "play" }), Some(if held { bx.recess } else { bx.key_well }), bx.ink_1, self.travel(Hit::MiniKey));
     }
 
     /// The loudspeaker, carried by the finger or standing still: where it is and how clear.
@@ -1120,7 +1232,7 @@ impl Music {
 
     fn draw_player(&mut self, cv: &mut Canvas, s: &Scene) {
         let p = player();
-        parts::square_key(cv, layout::MARGIN, parts::TOP + (size::CONTROL_MD - size::CONTROL_SM) / 2., "chevron-down", self.pressed == Some(Hit::Close));
+        parts::square_key_moving(cv, layout::MARGIN, parts::TOP + (size::CONTROL_MD - size::CONTROL_SM) / 2., "chevron-down", self.pressed == Some(Hit::Close), self.travel(Hit::Close));
         if let Some(t) = s.current {
             self.face(cv, s, t);
             self.plate(cv, s, t);
@@ -1128,9 +1240,13 @@ impl Music {
         }
         let f = &self.k.f;
         let ((x1, w1), (x2, w2), (x3, w3)) = (kit::columns(0, 1), kit::columns(1, 2), kit::columns(3, 1));
-        kit::key(cv, f, x1, p.keys, w1, Size::Key, "", Some("prev"), Tone::Key, self.pressed == Some(Hit::Prev));
-        kit::key(cv, f, x2, p.keys, w2, Size::Key, "", Some(if s.playing { "pause" } else { "play" }), Tone::Strong, self.pressed == Some(Hit::Play));
-        kit::key(cv, f, x3, p.keys, w3, Size::Key, "", Some("next"), Tone::Key, self.pressed == Some(Hit::Next));
+        let h = Size::Key.height();
+        let key = |cv: &mut Canvas, x: f32, w: f32, glyph: &str, tone: Tone, hit: Hit| {
+            kit::key_toned_moving(cv, f, x, p.keys, w, h, Size::Key, "", Some(glyph), tone, self.pressed == Some(hit), self.travel(hit))
+        };
+        key(cv, x1, w1, "prev", Tone::Key, Hit::Prev);
+        key(cv, x2, w2, if s.playing { "pause" } else { "play" }, Tone::Strong, Hit::Play);
+        key(cv, x3, w3, "next", Tone::Key, Hit::Next);
         let share = s.volume.min(15) as f32 / 15.;
         kit::bar(cv, f, layout::MARGIN, p.bar, FULL, share, &format!("{}", (share * 100.).round()), "%", "volume", &self.k);
     }
@@ -1414,6 +1530,79 @@ mod tests {
         assert_eq!(face.touch(TOUCH_UP, 2 * 180, 2 * 600, &s), [Action::ClosePlayer]);
         assert_eq!(feel::take(), ["tick"]);
         feel::record(false);
+    }
+
+    /// The player pulled down by its top follows the finger one to one (the slop taken out),
+    /// glides back with the hand's speed when let go short, and, let go far enough, leaves
+    /// from where the finger left it; a page from the right is drawn back by its edge the
+    /// same way. A grille caught on its way back and let go still goes on home.
+    #[test]
+    fn the_player_and_a_page_follow_the_finger_and_leave_from_where_it_left_them() {
+        let _look = crate::kit::tests::wearing();
+        wear(settings_from(&[]));
+        let tracks = library();
+        let list = [0, 1, 2, 3];
+        let player = View::NowPlaying;
+        let s = scene(&player, &tracks, &list, Some(&tracks[1]));
+        let mut face = Music::new();
+        let at = |face: &mut Music, kind, x: f32, y: f32, ms: u64| {
+            face.stamp = 1_000 + ms * 1_000;
+            face.touch(kind, (2. * x) as i32, (2. * y) as i32, &s)
+        };
+        at(&mut face, TOUCH_DOWN, 180., 70., 0);
+        at(&mut face, TOUCH_MOVE, 180., 76., 16);
+        assert!(face.carried().is_none(), "under the slop nothing moves");
+        at(&mut face, TOUCH_MOVE, 180., 130., 32);
+        assert_eq!(face.carried(), Some((50., false)), "60 down, less the slop");
+        at(&mut face, TOUCH_MOVE, 180., 150., 48);
+        assert_eq!(face.carried(), Some((70., false)));
+        // let go short, moving down slowly: back up, setting off at the hand's speed
+        assert!(at(&mut face, TOUCH_UP, 180., 151., 64).is_empty());
+        assert!(face.carry.moving() && face.carry.target == 0. && face.carried().is_some());
+        // pulled far and let go: it goes, from where it was
+        at(&mut face, TOUCH_DOWN, 180., 70., 1000);
+        assert!(!face.carry.moving(), "caught on its way back");
+        for (n, y) in [120., 250., 400., 520.].into_iter().enumerate() {
+            at(&mut face, TOUCH_MOVE, 180., y, 1016 + 16 * n as u64);
+        }
+        let held = face.carried().unwrap().0;
+        assert_eq!(at(&mut face, TOUCH_UP, 180., 520., 1080), [Action::ClosePlayer]);
+        let (speed, from) = face.take_thrown();
+        assert!(from == held && speed > 1000., "{from} {held} {speed}");
+        // a tape page: drawn back by its left edge, and let go far enough it is the way back
+        let tape = View::Playlist(PlaylistKind::Tape("Lo-Fi Hip-Hop".into(), "Field tape".into()));
+        let s = scene(&tape, &tracks, &list, Some(&tracks[2]));
+        let mut face = Music::new();
+        let at = |face: &mut Music, kind, x: f32, y: f32, ms: u64| {
+            face.stamp = 1_000 + ms * 1_000;
+            face.touch(kind, (2. * x) as i32, (2. * y) as i32, &s)
+        };
+        at(&mut face, TOUCH_DOWN, 8., 300., 0);
+        at(&mut face, TOUCH_MOVE, 40., 302., 16);
+        assert_eq!(face.carried(), Some((22., true)));
+        at(&mut face, TOUCH_MOVE, 260., 302., 48);
+        assert_eq!(at(&mut face, TOUCH_UP, 262., 302., 64), [Action::Back]);
+        assert_eq!(face.take_thrown().1, 242.);
+        // from the same strip, a vertical move is the list's
+        let mut face = Music::new();
+        at(&mut face, TOUCH_DOWN, 8., 300., 0);
+        at(&mut face, TOUCH_MOVE, 9., 340., 16);
+        assert!(face.carried().is_none());
+        assert_eq!(face.down.as_ref().unwrap().drag, Drag::Scroll);
+        // the grille caught as it springs back, let go without moving: it goes on home
+        let s = scene(&player, &tracks, &list, Some(&tracks[1]));
+        let mut face = Music::new();
+        face.swing.set(40.);
+        face.swing.to(0., 0.);
+        face.touch(TOUCH_DOWN, 2 * 180, 2 * 300, &s);
+        assert!(!face.swing.moving() && face.swing.value == 40.);
+        face.touch(TOUCH_UP, 2 * 180, 2 * 300, &s);
+        assert!(face.swing.moving() && face.swing.target == 0.);
+        // caught and carried, it goes on from where it was caught, not from the finger
+        face.touch(TOUCH_DOWN, 2 * 180, 2 * 300, &s);
+        let caught = face.swing.value;
+        face.touch(TOUCH_MOVE, 2 * 150, 2 * 300, &s);
+        assert!((face.swing.value - (caught - 20.)).abs() < 0.01, "{} {caught}", face.swing.value);
     }
 
     /// The tape's own rule, step by step: (second, at an end) after each place the finger asks for.

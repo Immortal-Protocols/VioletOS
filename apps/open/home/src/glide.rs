@@ -55,7 +55,7 @@ pub fn between(a: Rect, b: Rect, k: f32) -> Rect {
 }
 
 /// Copy `sprite` with its top left at (`x`, `y`) into `out`, within `area`.
-fn blit(out: &mut Canvas, sprite: &Canvas, x: i32, y: i32, area: Rect) {
+pub fn blit(out: &mut Canvas, sprite: &Canvas, x: i32, y: i32, area: Rect) {
     let dst = Rect::new(x, y, x + sprite.w as i32, y + sprite.h as i32).intersect(area);
     if dst.is_empty() {
         return;
@@ -88,7 +88,9 @@ impl Glide {
         let mut sprites = HashMap::new();
         let mut sized = Vec::new();
         for (i, app) in s.apps.iter().enumerate() {
-            if home.gone.as_deref() == Some(app.name.as_str()) {
+            // (a tile carried, or coming down where it belongs, is drawn apart over the glide:
+            // os/shell.js glide() leaves `.os-lift` out)
+            if home.gone.as_deref() == Some(app.name.as_str()) || home.is_apart(&app.name) {
                 continue;
             }
             let Some(to) = home.tile_rect(i) else { continue };
@@ -146,6 +148,59 @@ impl Glide {
         Glide { began: Instant::now(), from, sized, sprites, pulse, frames: 0, drawing: Default::default(), longest: Default::default() }
     }
 
+    /// A tile drawn apart until now (carry.rs) has come down in its place: from here on it is
+    /// the glide's, where it stands, with its pixels.
+    pub fn adopt(&mut self, name: &str, sprite: Canvas) {
+        self.from.remove(name);
+        self.sized.retain(|n| n != name);
+        self.sprites.insert(name.to_string(), sprite);
+    }
+
+    /// Home scrolled by `dy` device px while the glide goes on (a carried tile at the edge):
+    /// where the tiles set off from moves with it. A tile that was out of sight all the way
+    /// when the glide began had no pixels taken: one that comes into view now is drawn on its
+    /// own (it was missing from every frame, and from the still picture the glide hands back
+    /// at its end, so it stayed missing). The ground under the tiles is laid again for where
+    /// Home now stands (the field, when it is always there, scrolls with the tiles).
+    #[allow(clippy::too_many_arguments)]
+    pub fn shift(&mut self, dy: i32, home: &Home, s: &State, fonts: &violet::Fonts, stage: &mut Stage, area: Rect, now: Instant) {
+        if dy == 0 {
+            return;
+        }
+        for r in self.from.values_mut() {
+            *r = r.offset(0, dy);
+        }
+        let k = self.progress(now);
+        for (i, app) in s.apps.iter().enumerate() {
+            if home.gone.as_deref() == Some(app.name.as_str()) || home.is_apart(&app.name) {
+                continue;
+            }
+            if self.sprites.contains_key(&app.name) || self.sized.contains(&app.name) {
+                continue;
+            }
+            let Some(to) = home.tile_rect(i) else { continue };
+            let r = self.from.get(&app.name).map_or(to, |was| between(*was, to, k));
+            // (in sight now, or on its way into sight before the glide ends)
+            if !r.touches(area) && !to.touches(area) {
+                continue;
+            }
+            if let Some(c) = draw_alone(home, s, i, to.width(), to.height()) {
+                self.sprites.insert(app.name.clone(), c);
+            }
+        }
+        if crate::bento::bar_always() && !home.searching {
+            if let Some(base) = stage.base.as_mut() {
+                base.set_clip(area);
+                base.fill(area, violet::faceplate::g().chassis);
+                let field = crate::bento::field().union(crate::bento::mic()).offset(0, -violet::faceplate::px(home.scroll)).intersect(area);
+                if !field.is_empty() {
+                    home.draw(base, fonts, s, field);
+                }
+                base.reset_clip();
+            }
+        }
+    }
+
     /// How far along the curve it is.
     pub fn progress(&self, now: Instant) -> f32 {
         crate::foot::expo(now.saturating_duration_since(self.began).as_secs_f32())
@@ -185,7 +240,7 @@ impl Glide {
         let mut over = Vec::new();
         let mut rects = HashMap::new();
         for (i, app) in s.apps.iter().enumerate() {
-            if home.gone.as_deref() == Some(app.name.as_str()) {
+            if home.gone.as_deref() == Some(app.name.as_str()) || home.is_apart(&app.name) {
                 continue;
             }
             let Some(to) = home.tile_rect(i) else { continue };
@@ -237,6 +292,9 @@ impl Glide {
     }
 }
 
+/// The size a tile goes into the bin from: the size it was carried at (os.css `.os-lift`).
+pub const SWALLOW_FROM: f32 = crate::carry::LIFT;
+
 /// A tile going into the bin (os/shell.js › carry › onEnd): from where it was let go it goes
 /// small toward the middle of the key and is gone in `swallow` seconds.
 pub struct Swallow {
@@ -258,8 +316,9 @@ impl Swallow {
         let k = crate::foot::swallow(t / span);
         let (kx, ky) = Home::foot_middle();
         let (cx, cy) = (self.from.0 + (kx - self.from.0) * k, self.from.1 + (ky - self.from.1) * k);
-        // (the reference's keyframes: from its size to 0.12 of it, from seen to gone)
-        let scale = 1.0 + (0.12 - 1.0) * k;
+        // (the reference's keyframes: from its lifted size, 1.04, to 0.12 of it, from seen to
+        // gone)
+        let scale = SWALLOW_FROM + (0.12 - SWALLOW_FROM) * k;
         let alpha = ((1.0 - k) * 256.0) as u32;
         let (w, h) = (self.sprite.w as f32 * scale, self.sprite.h as f32 * scale);
         let dst = Rect::new((cx - w / 2.0).round() as i32, (cy - h / 2.0).round() as i32, (cx + w / 2.0).round() as i32, (cy + h / 2.0).round() as i32).intersect(area);
@@ -301,5 +360,41 @@ mod tests {
         }
         assert_eq!(between(a, b, 0.5).height(), 490);
         assert_eq!(between(a, b, 1.0), b);
+    }
+
+    /// Home scrolls under a carried tile while the others glide (home-20 with home-3): a tile
+    /// that was below the glass when the glide began, and so had no pixels taken, is drawn
+    /// when it comes into view, and it is in the still picture the glide hands back.
+    #[test]
+    fn a_tile_that_comes_into_view_under_a_glide_is_there() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+        let mut s = crate::pull::tests::state();
+        // (enough tiles to go past the foot of the glass)
+        let more: Vec<crate::ui::App> = (0..4).flat_map(|k| s.apps.iter().map(move |a| crate::ui::App { name: format!("{}{k}", a.name), title: a.title.clone() })).collect();
+        s.apps.extend(more);
+        let mut home = Home::new();
+        home.editing = true;
+        home.arrange(&s.apps);
+        let fonts = violet::Fonts::faceplate();
+        let area = Rect::new(0, violet::faceplate::px(crate::bento::FIELD_Y), violet::W as i32, violet::H as i32);
+        let Some(hidden) = (0..s.apps.len()).rev().find(|&i| home.tile_rect(i).unwrap().y0 >= area.y1) else {
+            panic!("a tile below the glass: max scroll {}", home.max_scroll());
+        };
+        let name = s.apps[hidden].name.clone();
+        let mut stage = Stage::default();
+        let mut g = Glide::start(&home, &s, &fonts, &mut stage, area, home.rects(&s.apps), None, None, None);
+        assert!(!g.sprites.contains_key(&name));
+        let was = violet::faceplate::px(home.scroll);
+        home.scroll = home.max_scroll();
+        let shift = violet::faceplate::px(home.scroll) - was;
+        let to = home.tile_rect(hidden).unwrap();
+        assert!(to.touches(area), "{to:?}");
+        g.shift(-shift, &home, &s, &fonts, &mut stage, area, Instant::now());
+        assert!(g.sprites.contains_key(&name));
+        let mut out = Canvas::new(violet::W, violet::H);
+        let still = g.frame(&mut out, &mut stage, &home, &s, area, &[], 0.0, Instant::now() + std::time::Duration::from_secs(2)).expect("over");
+        let (cx, cy) = ((to.x0 + to.x1) / 2, ((to.y0 + to.y1) / 2).min(area.y1 - 1));
+        assert_ne!(still.canvas.get(cx, cy), violet::faceplate::g().chassis, "the tile is in the still picture");
     }
 }

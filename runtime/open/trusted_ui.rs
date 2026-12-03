@@ -531,13 +531,16 @@ impl Runtime {
             self.open_data();
         }
         if events & EV_HOME != 0 && self.focused && !covers() {
-            // The band held for a second: the app list (device.rs `touch`
-            // does the same for a press just below it).
-            if let Some(i) = self.foreground {
-                self.lifecycle(i, super::abi::LIFECYCLE_FOCUS_LOST);
+            // The band held for a second: Home (device.rs `touch` does the
+            // same for a press just below it), the app closing into its tile
+            // on the closing movement, as os/shell.js's band hold calls close().
+            if !self.close_to_home() {
+                if let Some(i) = self.foreground {
+                    self.lifecycle(i, super::abi::LIFECYCLE_FOCUS_LOST);
+                }
+                self.set_foreground(None);
+                self.show_home();
             }
-            self.set_foreground(None);
-            self.show_home();
         }
         if (events & (EV_VOICE_LEFT | EV_VOICE_RIGHT) != 0) && self.focused && !covers() {
             // Pixel V10 AgentStatusControls:

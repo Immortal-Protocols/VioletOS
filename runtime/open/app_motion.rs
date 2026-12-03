@@ -11,8 +11,17 @@ use tokens::{gesture, layout, spring};
 /// Up to here the opening movement shows only the tile's face (render_motion's cover is
 /// whole until 0.2): it can run before the app has drawn anything.
 pub const FACE_ONLY: f32 = 0.2;
+/// From here on the face is gone and the app alone is drawn (the end of os/shell.js place()'s
+/// `1 - smooth(0.2, 0.7, p)`).
+const FACE_GONE: f32 = 0.7;
 pub const W: i32 = 720;
 pub const H: i32 = 1600;
+/// The glass's own corner (device px): the cut's corner grows with the app no further than it,
+/// so at full size the cut is the screen's own rounding rather than a larger one that pops away.
+pub const SCREEN_CORNER: i32 = (tokens::device::HANDSET.corner * tokens::device::HANDSET.scale) as i32;
+/// The pace of the touch controller's reports (ns, about 250 a second): a batch of them taken
+/// together is spread back from the moment it was taken at this pace (`report_time`).
+const REPORT_GAP: u64 = 4_000_000;
 /// Where a swipe Home may begin: the bottom 56 logical px. The design's strip is 20
 /// (gesture::EDGE_WIDTH), made for a mouse; on the glass the owner found 20 and then 34
 /// hard to aim at ("very finicky to hit that sweet spot ... there should be more allowance").
@@ -211,12 +220,25 @@ impl Tile {
         let scale = lerp(self.w as f32 / W as f32, 1.0);
         let visible = lerp(self.h as f32 * W as f32 / self.w as f32, H as f32).min(H as f32);
         let round = |n: f32| (n + if n < 0.0 { -0.5 } else { 0.5 }) as i32;
+        // Each edge rounded where it is, not the place and the size apart: rounded apart, the far
+        // edge (round(x) + round(w)) stepped back a pixel on some frames while it moved on.
+        let (x, y) = (lerp(self.x as f32, 0.0), lerp(self.y as f32, 0.0));
+        let (x0, y0) = (round(x), round(y));
         Self {
-            x: round(lerp(self.x as f32, 0.0)),
-            y: round(lerp(self.y as f32, 0.0)),
-            w: round(W as f32 * scale).max(1),
-            h: round(visible * scale).max(1),
+            x: x0,
+            y: y0,
+            w: (round(x + W as f32 * scale) - x0).max(1),
+            h: (round(y + visible * scale) - y0).max(1),
         }
+    }
+
+    /// The corner of the cut at `rect` (device px), the tile's `corner` grown with the app, as
+    /// os/shell.js place() does, but never rounder than the glass itself; none at full size.
+    pub fn cut_corner(self, rect: Self, p: f32, corner: i32) -> i32 {
+        if p >= 0.999 {
+            return 0;
+        }
+        (corner * rect.w / self.w.max(1)).clamp(corner, SCREEN_CORNER.max(corner))
     }
 
     /// The tile face grows without stretching its contents: rows center the
@@ -306,6 +328,11 @@ pub struct Motion {
     pub goal: f32,
     pub dirty: bool,
     next_draw: Option<u64>,
+    /// One of the panel's refreshes (ns), taken at the movement's first frame: every frame of
+    /// it is read on this grid (`frame_at`).
+    phase: Option<u64>,
+    /// Display still held the buffer: the same frame is tried again then.
+    retry: Option<u64>,
     contact: Option<Contact>,
     initial: f32,
     initial_velocity: f32,
@@ -318,6 +345,14 @@ pub struct Motion {
     pub at_home: bool,
     /// How fast the app was going as it landed in its tile (p a second, 0 until it has).
     landing: f32,
+    /// The app has not drawn its first frame: only the face is drawn (`surface`).
+    face_only: bool,
+    /// The app's first frame came after the face had grown past FACE_ONLY: the face fades from
+    /// there on a MOVE spring of its own, from rest at FACE_ONLY (its time, s, and its p).
+    reveal: Option<(f32, f32)>,
+    /// The app drawn round the movement (its pid): the one that opened this one, so it does not
+    /// vanish while the new one grows over it. None: Home.
+    pub under: Option<u32>,
 }
 
 impl Motion {
@@ -329,6 +364,8 @@ impl Motion {
             goal: 1.0,
             dirty: true,
             next_draw: None,
+            phase: None,
+            retry: None,
             contact: None,
             initial: 0.0,
             initial_velocity: 0.0,
@@ -337,6 +374,9 @@ impl Motion {
             released: false,
             at_home: false,
             landing: 0.0,
+            face_only: false,
+            reveal: None,
+            under: None,
         }
     }
 
@@ -349,24 +389,105 @@ impl Motion {
         }
     }
 
-    pub fn wait_for_surface(&mut self, now: u64) {
-        self.stepped = now;
+    /// The app in front sent home without a finger (the band held for a second, `home`):
+    /// os/shell.js close(), on the closing spring into its tile, from rest.
+    pub fn closing(owner: u32, tile: Tile, now: u64) -> Self {
+        let mut motion = Self::opened(owner, tile, now);
+        motion.retarget(0.0, true, now);
+        motion
+    }
+
+    /// Turn the movement toward `goal` from where it is, at the speed it has now (an app still
+    /// closing that is opened again turns back from there, as a spring caught in flight does):
+    /// `released` picks the back spring over the opening's for a goal of 1.
+    pub fn retarget(&mut self, goal: f32, released: bool, now: u64) {
+        let velocity = self.velocity();
+        self.contact = None;
+        self.initial = self.p;
+        self.initial_velocity = velocity;
+        self.goal = goal;
+        self.released = released;
+        self.elapsed = 0.0;
+        // (p and its speed are the last frame's, read at the refresh it is shown on, which may
+        // be ahead of `now`: the new spring starts there, or that time would be counted twice
+        // and the first step after the turn would jump)
+        self.stepped = now.max(self.stepped);
+        self.landing = 0.0;
+        self.dirty = true;
+    }
+
+    /// How fast it goes now (p a second).
+    fn velocity(&self) -> f32 {
+        let d = self.initial - self.goal;
+        if self.dragging() || (d == 0.0 && self.initial_velocity == 0.0) || self.p == self.goal {
+            return 0.0;
+        }
+        spring_at(&self.spring(), d, self.initial_velocity, self.elapsed).1
+    }
+
+    /// Opening from a tap: the earlier spring (the owner's, 3 December); going home and going
+    /// back after a swipe: iPhone's.
+    fn spring(&self) -> tokens::Spring {
+        if self.goal == 0.0 {
+            self.tile.close_spring()
+        } else if self.released {
+            self.tile.back_spring()
+        } else {
+            spring::MOVE
+        }
+    }
+
+    /// Whether the app has a frame to show. Before its first one the movement runs on as
+    /// designed with the face alone (render_motion draws only the face without an app), and
+    /// if the face has grown past FACE_ONLY by the time the frame comes, the app shows through
+    /// as the face fades on a MOVE spring of its own from FACE_ONLY: nothing stops and starts.
+    pub fn surface(&mut self, ready: bool) {
+        if !ready {
+            self.face_only |= self.goal == 1.0;
+            return;
+        }
+        if core::mem::take(&mut self.face_only) && self.p > FACE_ONLY && self.reveal.is_none() {
+            self.reveal = Some((0.0, FACE_ONLY));
+            self.dirty = true;
+        }
+    }
+
+    /// The p the face's fade (`1 - smooth(0.2, 0.7, p)`) is read at: the movement's own, or,
+    /// while an app that drew late shows through, the slower of it and the reveal's.
+    pub fn cover_p(&self) -> f32 {
+        self.reveal.map_or(self.p, |(_, r)| r.min(self.p))
     }
 
     /// The runtime must wake for the next display frame independently of its service poll.
     pub fn draw_deadline(&self, now: u64) -> Option<u64> {
-        (!self.dragging() || self.dirty).then_some(self.next_draw.unwrap_or(now))
+        (!self.dragging() || self.dirty).then_some(self.retry.or(self.next_draw).unwrap_or(now))
     }
 
-    /// Keep a steady frame phase even when a frame is late.
-    pub fn painted(&mut self, now: u64, period: u64) {
-        let due = self.next_draw.unwrap_or(now);
-        let periods = now.saturating_sub(due) / period + 1;
-        self.next_draw = Some(due + periods * period);
+    /// The refresh a frame drawn at `now` is shown on, the time the movement is read at: the
+    /// first of the panel's refreshes at least `least` (the least time to draw it and for
+    /// Display's copy) after `now`. The grid is the panel's (`vsync`, one of its refreshes, when
+    /// it is known), taken at the first frame and kept: however late the loop wakes within a
+    /// frame, the positions stand an even period apart, as the panel shows them.
+    pub fn frame_at(&mut self, now: u64, period: u64, least: u64, vsync: Option<u64>) -> u64 {
+        let period = period.max(1);
+        let ready = now + least;
+        let phase = *self.phase.get_or_insert(vsync.unwrap_or(ready));
+        if ready <= phase {
+            phase - (phase - ready) / period * period
+        } else {
+            phase + (ready - phase).div_ceil(period) * period
+        }
+    }
+
+    /// The frame for the refresh `at` is drawn: the next is drawn `budget` before the refresh
+    /// after it.
+    pub fn painted(&mut self, at: u64, period: u64, budget: u64) {
+        self.next_draw = Some(at + period - budget.min(period));
+        self.retry = None;
     }
 
     pub fn retry_at(&mut self, now: u64) {
-        self.next_draw = Some(now + 1_000_000);
+        self.retry = Some(now + 1_000_000);
     }
 
     pub fn grab(&mut self, x: i32, y: i32, now: u64) {
@@ -376,7 +497,7 @@ impl Motion {
     /// The app stands whole in its place: nothing of the movement is drawn (a finger waiting
     /// in the edge strip, before it is the gesture), so the app's own frames reach the screen.
     pub fn shows_app(&self) -> bool {
-        self.p >= 1.0 && self.goal == 1.0 && !self.dragging()
+        self.p >= 1.0 && self.goal == 1.0 && !self.dragging() && !self.face_only && self.reveal.is_none()
     }
 
     pub fn has_contact(&self) -> bool {
@@ -509,17 +630,20 @@ impl Motion {
         if self.dragging() {
             return false;
         }
-        self.elapsed += (now.saturating_sub(self.stepped) as f32 * 1e-9).min(0.064);
+        // (never back in time: a frame read before the release or the tap does not move it)
+        let now = now.max(self.stepped);
+        let dt = ((now - self.stepped) as f32 * 1e-9).min(0.064);
+        self.elapsed += dt;
         self.stepped = now;
-        // opening from a tap: the earlier spring (the owner's, 3 December); going home and
-        // going back after a swipe: iPhone's
-        let spring = if self.goal == 0.0 {
-            self.tile.close_spring()
-        } else if self.released {
-            self.tile.back_spring()
-        } else {
-            spring::MOVE
-        };
+        if let Some((t, _)) = self.reveal {
+            let t = t + dt;
+            let (position, velocity) = spring_at(&spring::MOVE, FACE_ONLY - 1.0, 0.0, t);
+            let r = 1.0 + position;
+            let over = r >= FACE_GONE || (position.abs() < PRECISION && velocity.abs() < PRECISION * 20.0);
+            self.reveal = (!over).then_some((t, r));
+            self.dirty = true;
+        }
+        let spring = self.spring();
         let d = self.initial - self.goal;
         let (position, velocity) = spring_at(&spring, d, self.initial_velocity, self.elapsed);
         // Never past its place: the app lands in its tile the moment it reaches it (what is left
@@ -534,9 +658,24 @@ impl Motion {
         let p = if done { self.goal } else { self.goal + position };
         self.dirty |= self.p != p;
         self.p = p;
+        // An app that has not drawn yet waits whole, its face filling the glass at rest (nothing
+        // moves, so nothing stops); one that drew late is over once its face has faded.
+        let waiting = self.goal == 1.0 && (self.face_only || self.reveal.is_some());
         // A finger waiting to cross the edge slop still owns its contact when the app settles.
-        done && !self.has_contact()
+        done && !waiting && !self.has_contact()
     }
+}
+
+/// When the `k`th of `n` touch reports taken together at `now` was most likely made: the ring
+/// carries no time, and a batch waits while a frame is drawn, so its reports are spread back
+/// from `now` at the controller's pace, never before the batch before it (`prev`). Read with
+/// one time for all, the finger's speed at the release was misjudged by the wait.
+pub fn report_time(prev: u64, now: u64, k: usize, n: usize) -> u64 {
+    if n <= 1 || k + 1 >= n {
+        return now;
+    }
+    let step = (now.saturating_sub(prev) / n as u64).min(REPORT_GAP);
+    now - (n - 1 - k) as u64 * step
 }
 
 /// A spring of `s`'s response and damping ratio, let go `d` from its rest at speed `v` (toward
@@ -571,12 +710,102 @@ mod tests {
     fn opened() -> Motion {
         Motion::opened(1, Tile::fallback(), 0)
     }
+    const PERIOD: u64 = 16_666_667;
+
     #[test]
-    fn a_cold_open_starts_with_the_first_surface_frame() {
-        let mut m = Motion::opening(1, Tile::fallback(), 0);
-        m.wait_for_surface(2_000_000_000);
-        assert!(!m.advance(2_016_000_000));
-        assert!(m.p > 0.0 && m.p < 0.1);
+    fn a_cold_open_grows_on_without_a_stop_and_its_face_fades_when_the_app_draws() {
+        // (the movement used to freeze at FACE_ONLY until the first frame, from about 6.5 p a
+        // second, and start again at that speed)
+        let tile = Tile { x: 368, y: 1300, w: 328, h: 160 };
+        let mut cold = Motion::opening(1, tile, 0);
+        let mut warm = Motion::opening(1, tile, 0);
+        let mut steps = Vec::new();
+        let mut last = 0.0f32;
+        for k in 1..=40u64 {
+            cold.surface(false);
+            warm.surface(true);
+            let done = cold.advance(k * PERIOD);
+            warm.advance(k * PERIOD);
+            assert_eq!(cold.p, warm.p, "the face grows on the designed curve");
+            assert!(!done, "it waits whole for the app");
+            steps.push(cold.p - last);
+            last = cold.p;
+        }
+        // through FACE_ONLY without a stop: every step until it is nearly there moves it on
+        let through = steps.iter().take_while(|_| true).position(|&s| s <= 0.0).unwrap_or(steps.len());
+        assert!(cold.p == 1.0 && through >= 10, "{steps:?}");
+        assert!(!cold.shows_app(), "the face, not the app, fills the glass");
+        // the app draws: its face fades from FACE_ONLY's cover, on a spring from rest
+        cold.surface(true);
+        assert!((cold.cover_p() - FACE_ONLY).abs() < 1e-6);
+        let mut was = cold.cover_p();
+        let mut first = None;
+        let mut n = 0;
+        for k in 41..100u64 {
+            n += 1;
+            let done = cold.advance(k * PERIOD);
+            let c = cold.cover_p();
+            assert!(c >= was - 1e-6, "the face only fades: {was} then {c}");
+            first.get_or_insert(c - was);
+            was = c;
+            if done {
+                break;
+            }
+        }
+        assert!(first.unwrap() < 0.05, "from rest: {first:?}");
+        assert!(cold.shows_app() && n <= 20, "faded within a third of a second: {n} frames");
+        // an app that draws before the face has grown that far needs no fade of its own
+        let mut m = Motion::opening(1, tile, 0);
+        m.surface(false);
+        m.advance(PERIOD);
+        assert!(m.p < FACE_ONLY);
+        m.surface(true);
+        assert_eq!(m.cover_p(), m.p);
+    }
+
+    #[test]
+    fn frames_are_read_on_the_panels_grid_however_late_the_loop_wakes() {
+        // (the spring used to be read whenever the loop reached motion_tick, which wandered by
+        // milliseconds from frame to frame)
+        let tile = Tile { x: 368, y: 1300, w: 328, h: 160 };
+        let budget = PERIOD / 2;
+        let least = PERIOD / 4;
+        let vsync = 3_000_000;
+        let mut steady = Motion::opening(1, tile, 1_000_000);
+        let mut jittery = Motion::opening(1, tile, 1_000_000);
+        // woken up to 4 ms late (poll_runtime, the touches, the band before motion_tick)
+        let jitter = [0u64, 3_100_000, 700_000, 3_900_000, 1_200_000, 2_400_000, 0, 4_000_000];
+        let mut shown = Vec::new();
+        for k in 0..24usize {
+            let due = |m: &Motion| m.draw_deadline(1_000_000).unwrap();
+            let (a, b) = (due(&steady), due(&jittery));
+            let at_a = steady.frame_at(a, PERIOD, least, Some(vsync));
+            let at_b = jittery.frame_at(b + jitter[k % jitter.len()], PERIOD, least, Some(vsync + 7 * PERIOD));
+            assert_eq!(at_a, at_b, "frame {k}: the same refresh");
+            assert_eq!((at_a - vsync) % PERIOD, 0, "on the panel's refreshes");
+            steady.advance(at_a);
+            jittery.advance(at_b);
+            assert_eq!(steady.p, jittery.p, "frame {k}: the same position");
+            steady.painted(at_a, PERIOD, budget);
+            jittery.painted(at_b, PERIOD, budget);
+            shown.push(at_a);
+        }
+        assert!(shown.windows(2).all(|w| w[1] - w[0] == PERIOD), "an even period apart: {shown:?}");
+        // the next frame is drawn the budget before the refresh after it
+        assert_eq!(steady.draw_deadline(0), Some(shown[23] + PERIOD - budget));
+        // a frame the loop reaches too late for its refresh is read at the next, still on the grid
+        let late = shown[23] + PERIOD - least + 1;
+        assert_eq!(steady.frame_at(late, PERIOD, least, None), shown[23] + 2 * PERIOD);
+        // Display held the buffer: tried again a millisecond later, for the same refresh
+        steady.retry_at(shown[23] + PERIOD - budget);
+        assert_eq!(steady.draw_deadline(0), Some(shown[23] + PERIOD - budget + 1_000_000));
+        assert_eq!(steady.frame_at(shown[23] + PERIOD - budget + 1_000_000, PERIOD, least, None), shown[23] + PERIOD);
+        // the first frame of an open already moves: it is read at the refresh it is shown on
+        let mut m = Motion::opening(1, tile, 10_000_000);
+        let at = m.frame_at(10_000_000, PERIOD, least, Some(vsync));
+        assert!(at >= 10_000_000 + least && at < 10_000_000 + least + PERIOD);
+        m.advance(at);
+        assert!(m.p > 0.0);
     }
     #[test]
     fn first_move_and_velocity_survive_release() {
@@ -602,15 +831,170 @@ mod tests {
     }
     #[test]
     fn frame_deadlines_do_not_drift_to_the_service_poll() {
+        // (the grid is now the panel's refreshes, a frame drawn the budget before each)
         let mut m = opened();
-        let period = 16_666_667;
+        let (period, budget) = (16_666_667, 8_000_000);
         assert_eq!(m.draw_deadline(0), Some(0));
-        m.painted(0, period);
-        assert_eq!(m.draw_deadline(16_000_000), Some(period));
-        m.painted(period + 1_000_000, period);
-        assert_eq!(m.draw_deadline(period + 1_000_000), Some(2 * period));
-        m.painted(4 * period + 500_000, period);
-        assert_eq!(m.draw_deadline(4 * period + 500_000), Some(5 * period));
+        let at = m.frame_at(0, period, 4_000_000, Some(period));
+        assert_eq!(at, period);
+        m.painted(at, period, budget);
+        assert_eq!(m.draw_deadline(16_000_000), Some(2 * period - budget));
+        // woken a millisecond late: the same refresh, and the next wake stays on the grid
+        let at = m.frame_at(2 * period - budget + 1_000_000, period, 4_000_000, None);
+        assert_eq!(at, 2 * period);
+        m.painted(at, period, budget);
+        assert_eq!(m.draw_deadline(0), Some(3 * period - budget));
+        // woken frames late: the next refresh it can make
+        let at = m.frame_at(4 * period + 500_000, period, 4_000_000, None);
+        assert_eq!(at, 5 * period);
+        m.painted(at, period, budget);
+        assert_eq!(m.draw_deadline(0), Some(6 * period - budget));
+    }
+
+    #[test]
+    fn an_app_closing_that_is_opened_again_turns_back_without_a_jump() {
+        for tile in TILES {
+            let mut m = Motion::opened(1, tile, 0);
+            let at = swipe(&mut m, 10, 12, 16_666_667);
+            assert_eq!(m.goal, 0.0);
+            // two frames into the close, its tile is tapped
+            let mut t = at;
+            let mut ps = vec![m.p];
+            for _ in 0..2 {
+                t += PERIOD;
+                m.advance(t);
+                ps.push(m.p);
+            }
+            assert!(m.p > 0.0 && m.p < 1.0, "{ps:?}");
+            let speed = (ps[2] - ps[1]) / (PERIOD as f32 * 1e-9);
+            m.retarget(1.0, false, t);
+            assert_eq!((m.goal, m.went_back(), m.landed()), (1.0, false, false));
+            // it goes on the way it was going for a moment, turning, never jumping
+            t += PERIOD;
+            m.advance(t);
+            let first = m.p - ps[2];
+            assert!(first.abs() <= speed.abs() * PERIOD as f32 * 1e-9 * 1.2 + 1e-3, "no jump: {first} after a speed of {speed}");
+            assert!(first < 0.0 || speed >= 0.0, "it keeps its speed: {first} after {speed}");
+            let fr = frames(&mut m, t);
+            assert_eq!(fr.last().unwrap().0, 1.0, "it opens again: {fr:?}");
+            assert!(fr.iter().all(|&(p, _)| p >= 0.0 && p <= 1.0), "{fr:?}");
+            assert!(m.shows_app());
+        }
+    }
+
+    #[test]
+    fn a_turn_between_frames_starts_from_the_last_frames_time() {
+        // A frame is read at the refresh it is shown on, ahead of the loop's clock: a turn
+        // (`home`, the band held, the tile tapped again) taken before that refresh starts the
+        // new spring from it, exactly as a turn taken at that refresh would.
+        let tile = TILES[2];
+        let shown = 5 * PERIOD;
+        let mut a = Motion::opening(1, tile, 0);
+        a.advance(shown);
+        let mut b = a;
+        a.retarget(0.0, true, shown - 12_000_000);
+        b.retarget(0.0, true, shown);
+        for k in 1..=4u64 {
+            a.advance(shown + k * PERIOD);
+            b.advance(shown + k * PERIOD);
+            assert_eq!(a.p, b.p, "frame {k}");
+        }
+    }
+
+    #[test]
+    fn a_band_hold_closes_on_the_close_spring_into_the_tile() {
+        for tile in TILES {
+            let mut m = Motion::closing(1, tile, 0);
+            assert!(m.goal == 0.0 && m.p == 1.0 && !m.shows_app());
+            let fr = frames(&mut m, 0);
+            assert!(m.landed() && fr.iter().all(|&(p, _)| p >= 0.0), "{fr:?}");
+            // from rest: the first frame barely moves
+            assert!(1.0 - fr[0].0 < 0.05, "{fr:?}");
+            assert!(fr.len() <= 36, "{} frames", fr.len());
+            assert!((NUDGE_LEAST..=NUDGE_MOST).contains(&m.nudge()));
+        }
+        // an opening caught by it turns back from where it is, at its speed
+        let mut m = Motion::opening(1, TILES[1], 0);
+        for k in 1..=5u64 {
+            m.advance(k * PERIOD);
+        }
+        let (p, was) = (m.p, m.velocity());
+        assert!(was > 0.0);
+        m.retarget(0.0, true, 5 * PERIOD);
+        m.advance(6 * PERIOD);
+        assert!(m.p > p, "still going up a moment: {p} then {}", m.p);
+        let fr = frames(&mut m, 6 * PERIOD);
+        assert!(m.landed(), "{fr:?}");
+    }
+
+    #[test]
+    fn the_cut_edges_never_step_against_the_way_they_move() {
+        // each edge is its true place rounded, so it never steps back a pixel while the true
+        // edge moves on (the right edge was round(x) + round(w))
+        for tile in TILES.iter().copied().chain([Tile::fallback()]) {
+            let right = |p: f32| tile.x as f32 * (1.0 - p) + W as f32 * (tile.w as f32 / W as f32 + (1.0 - tile.w as f32 / W as f32) * p);
+            let mut was = tile.at(0.0);
+            assert_eq!((was.x, was.y, was.w, was.h), (tile.x, tile.y, tile.w, tile.h));
+            for k in 1..=2000 {
+                let (p0, p) = ((k - 1) as f32 / 2000.0, k as f32 / 2000.0);
+                let r = tile.at(p);
+                assert!(r.x <= was.x && r.y.abs() <= was.y.abs(), "the top left goes to the glass's corner: {k}");
+                assert!(((r.x + r.w) - was.x - was.w) as f32 * (right(p) - right(p0)) >= 0.0, "the right edge: {k}");
+                assert!(((r.y + r.h) - was.y - was.h) as f32 * (tile.foot_at(p) - tile.foot_at(p0)) >= 0.0, "the foot: {k}");
+                assert!(((r.y + r.h) as f32 - tile.foot_at(p)).abs() <= 0.5 + 1e-3, "the foot where it is: {k}");
+                was = r;
+            }
+            assert_eq!((was.x, was.y, was.w, was.h), (0, 0, W, H));
+        }
+    }
+
+    #[test]
+    fn the_cut_is_never_rounder_than_the_glass() {
+        assert_eq!(SCREEN_CORNER, 48);
+        for tile in TILES.iter().copied().chain([Tile::fallback()]) {
+            let mut was = 0;
+            for k in 0..=1000 {
+                let p = k as f32 / 1000.0;
+                let c = tile.cut_corner(tile.at(p), p, 16);
+                if p < 0.999 {
+                    assert!((16..=SCREEN_CORNER).contains(&c) && c >= was, "{p}: {c}");
+                    was = c;
+                } else {
+                    assert_eq!(c, 0);
+                }
+            }
+        }
+        // a small tile keeps its own corner
+        let t = Tile { x: 24, y: 160, w: 672, h: 330 };
+        assert_eq!(t.cut_corner(t.at(0.0), 0.0, 16), 16);
+    }
+
+    #[test]
+    fn a_batch_of_touches_is_spread_back_at_the_controllers_pace() {
+        assert_eq!(report_time(0, 100_000_000, 0, 1), 100_000_000);
+        // three reports waiting behind a frame: 4 ms apart, the last now
+        let t: Vec<u64> = (0..3).map(|k| report_time(80_000_000, 100_000_000, k, 3)).collect();
+        assert_eq!(t, [92_000_000, 96_000_000, 100_000_000]);
+        // never before the batch before
+        let t: Vec<u64> = (0..4).map(|k| report_time(98_000_000, 100_000_000, k, 4)).collect();
+        assert!(t[0] > 98_000_000 && t.windows(2).all(|w| w[0] < w[1]) && t[3] == 100_000_000, "{t:?}");
+        // a finger going up 3750 px a second, reported every 4 ms, read three at a time every
+        // 12 ms (the loop drawing meanwhile): its speed is the finger's, not a third more
+        let speed = |spread: bool| {
+            let mut m = opened();
+            m.grab(360, 1590, 0);
+            let mut y = 1590;
+            for batch in 1..=6u64 {
+                let now = batch * 12_000_000;
+                for k in 0..3 {
+                    y -= 15;
+                    m.moved(360, y, if spread { report_time(now - 12_000_000, now, k, 3) } else { now });
+                }
+            }
+            m.contact.unwrap().velocity()
+        };
+        assert!((speed(true) + 3750.0).abs() < 50.0, "{}", speed(true));
+        assert!((speed(false) + 3750.0).abs() > 500.0, "(read at once: {})", speed(false));
     }
 
     #[test]

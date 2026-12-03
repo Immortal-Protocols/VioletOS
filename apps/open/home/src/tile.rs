@@ -56,11 +56,20 @@ pub fn tones(lead: bool, pressed: bool) -> (Color, Color) {
 /// Draw the tile whose box is `r`, laid out for `width` columns and `height` rows (a row of
 /// one module or a tile of two), within `visible`. The box changes its real width and height
 /// as it is given; the name and the picture stay in their corners.
-pub fn draw(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): (usize, usize), face: &Face, visible: Rect) {
+#[allow(dead_code)]
+pub fn draw(canvas: &mut Canvas, fonts: &Typography, r: Rect, dims: (usize, usize), face: &Face, visible: Rect) {
+    draw_with(canvas, fonts, r, dims, face, visible, face.pressed)
+}
+
+/// `draw`, the box drawn in by the press's travel or not (`inset`): Home's pressed tile has
+/// the pressed tones in its full box, and the whole of it is made smaller by the press spring
+/// (home's press.rs), as the reference's `pressable` scales the whole key.
+#[allow(dead_code)]
+pub fn draw_with(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): (usize, usize), face: &Face, visible: Rect, inset: bool) {
     let boxes = &fp::look().boxes;
     let (fill, ink) = tones(face.lead, face.pressed);
     canvas.set_clip(visible);
-    fp::tile(canvas, if face.pressed { r.inset(fp::px(fp::tokens::press::TRAVEL)) } else { r }, fill);
+    fp::tile(canvas, if inset { r.inset(fp::px(fp::tokens::press::TRAVEL)) } else { r }, fill);
     let x = r.x0 as f32 / fp::SCALE;
     let y = r.y0 as f32 / fp::SCALE;
     let w = r.width() as f32 / fp::SCALE;

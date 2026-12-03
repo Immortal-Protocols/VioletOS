@@ -21,7 +21,14 @@
 //!   It is not a spring and never swings. A list let go past an end comes back the same way,
 //!   leaving at full speed.
 //! - **Catch.** A finger that comes down on a moving list stops it where it is drawn (no jump,
-//!   also mid-bounce); that touch presses nothing (`down` says so).
+//!   also mid-bounce): where the last step left it, which is the frame on the glass, not where
+//!   the clock says it would be by now; that touch presses nothing (`down` says so).
+//! - **A hard start** (`hard_start`, Home's tiles: the top is the way to search). The start is
+//!   a stop: no rubber band above it, and a throw that reaches it stops there on the frame it
+//!   arrives, still, instead of bouncing out of sight (a hidden bounce kept the list "moving",
+//!   so the next touch was a catch that pressed nothing and could not pull search down). The
+//!   finger's travel past it is kept (`past_start`), so a drag can hand it on to something
+//!   else (Home's pull to search) from exactly where the finger is.
 //!
 //! Offsets are logical pixels, 0 at the top; `max` is how far the list scrolls at most.
 use super::tokens::gesture;
@@ -95,12 +102,32 @@ pub struct Scroller {
     /// A throw handed to the bounce ahead of time: the coast it is until it reaches the end
     /// (from `x0` at `v`, since the instant).
     coast_until: Option<(f32, f32, Instant)>,
+    /// The start is a stop (see the module's notes).
+    hard_start: bool,
+    /// While the finger leads: its raw offset (negative past a hard start).
+    raw_now: f32,
 }
 
 impl Scroller {
     /// A window `view` high over a list that scrolls `max` at most.
     pub fn new(view: f32, max: f32) -> Self {
-        Self { offset: 0.0, max: max.max(0.0), view: view.max(1.0), phase: Phase::Still, trail: Vec::new(), down_y: 0.0, down_raw: 0.0, coast_until: None }
+        Self { offset: 0.0, max: max.max(0.0), view: view.max(1.0), phase: Phase::Still, trail: Vec::new(), down_y: 0.0, down_raw: 0.0, coast_until: None, hard_start: false, raw_now: 0.0 }
+    }
+
+    /// The start is a stop: nothing past it, and a throw ends there (Home's tiles).
+    pub fn hard_start(mut self, on: bool) -> Self {
+        self.hard_start = on;
+        self
+    }
+
+    /// How far the finger has gone past a hard start while it leads (logical px, 0 when it
+    /// has not): what it would have pulled the list past its top.
+    pub fn past_start(&self) -> f32 {
+        if self.hard_start && matches!(self.phase, Phase::Tracking { .. }) {
+            (-self.raw_now).max(0.0)
+        } else {
+            0.0
+        }
     }
 
     /// Where the list stands now (as of the last step or move).
@@ -117,6 +144,7 @@ impl Scroller {
     /// Put the list somewhere at once (a page opened, its own scroll restored).
     pub fn set(&mut self, offset: f32) {
         self.offset = offset;
+        self.raw_now = offset;
         self.phase = Phase::Still;
         self.trail.clear();
         self.coast_until = None;
@@ -154,6 +182,9 @@ impl Scroller {
         if raw > self.max {
             self.max + self.band(raw - self.max)
         } else if raw < 0.0 {
+            if self.hard_start {
+                return 0.0;
+            }
             -self.band(-raw)
         } else {
             raw
@@ -175,13 +206,14 @@ impl Scroller {
     /// caught where it is drawn, and this touch only stops it (it presses nothing); the list is
     /// the finger from now on, with no slop.
     pub fn down(&mut self, y: f32, t_us: u64, now: Instant) -> bool {
+        let _ = now;
         let was = self.moving();
-        if was {
-            self.offset = self.at(now);
-        }
+        // (where the last step left it is the frame on the glass: `at(now)` would be up to a
+        // frame further on, a jump the moment the finger lands)
         self.coast_until = None;
         self.down_y = y;
         self.down_raw = self.raw(self.offset);
+        self.raw_now = self.down_raw;
         self.trail.clear();
         self.trail.push((t_us, y));
         self.phase = if was { Phase::Tracking { y, from: self.down_raw } } else { Phase::Pressed };
@@ -214,7 +246,8 @@ impl Scroller {
             }
             _ => return,
         };
-        self.offset = self.drawn(from + (fy - y));
+        self.raw_now = from + (fy - y);
+        self.offset = self.drawn(self.raw_now);
     }
 
     /// The finger's speed at the lift, in offset pt/s (positive when the list goes down).
@@ -290,6 +323,12 @@ impl Scroller {
 
     fn release(&mut self, v: f32, now: Instant) {
         let x = self.offset;
+        if self.hard_start && x <= 0.0 && v <= 0.0 {
+            // at a hard start, let go toward it: it stays
+            self.offset = 0.0;
+            self.phase = Phase::Still;
+            return;
+        }
         if x > self.max || x < 0.0 {
             let (edge, side) = if x > self.max { (self.max, 1.0) } else { (0.0, -1.0) };
             let s0 = (x - edge) * side;
@@ -310,6 +349,10 @@ impl Scroller {
     /// A coast that will cross an end becomes a bounce at the moment it crosses.
     fn hand_over(&mut self, _now: Instant) {
         let Phase::Coast { x0, v, at } = self.phase else { return };
+        if self.hard_start && v < 0.0 {
+            // a hard start is not bounced against: the coast stops there (`step`)
+            return;
+        }
         let tau = tau();
         let edge = if v > 0.0 { self.max } else { 0.0 };
         let q = (edge - x0) / (v * tau);
@@ -327,7 +370,10 @@ impl Scroller {
     /// Where the list is drawn at `now` (a pure function of the phase).
     pub fn at(&self, now: Instant) -> f32 {
         match self.phase {
-            Phase::Coast { x0, v, at } => coast(x0, v, now.saturating_duration_since(at).as_secs_f32()).0,
+            Phase::Coast { x0, v, at } => {
+                let x = coast(x0, v, now.saturating_duration_since(at).as_secs_f32()).0;
+                if self.hard_start { x.max(0.0) } else { x }
+            }
             Phase::Edge { edge, side, s0, u0, at } => {
                 if now < at {
                     if let Some((x0, v, from)) = self.coast_until {
@@ -346,6 +392,11 @@ impl Scroller {
             Phase::Coast { x0, v, at } => {
                 let (x, speed) = coast(x0, v, now.saturating_duration_since(at).as_secs_f32());
                 self.offset = x.clamp(0.0, self.max);
+                if self.hard_start && x <= 0.0 {
+                    // it has reached a hard start: it stops there, on this frame
+                    self.phase = Phase::Still;
+                    return false;
+                }
                 if speed.abs() < REST {
                     self.phase = Phase::Still;
                     return false;
@@ -584,6 +635,71 @@ mod tests {
         }
         let end = from + Duration::from_millis(1000);
         assert!((a.at(end) - b.at(end)).abs() < 0.5, "{} vs {}", a.at(end), b.at(end));
+    }
+
+    /// A catch stops the list on the frame that is on the glass: where the last step left it,
+    /// not where the clock says it would be a moment later (home-9).
+    #[test]
+    fn a_catch_keeps_the_frame_on_the_glass() {
+        let t0 = Instant::now();
+        let mut s = Scroller::new(800.0, 5000.0);
+        s.set(1000.0);
+        let (lift, _) = flick(&mut s, t0, 600.0, -20.0, 10);
+        let drawn_at = lift + Duration::from_millis(50);
+        s.step(drawn_at);
+        let drawn = s.offset();
+        // the finger lands 15 ms after that frame: the list would be some way further by now
+        let later = drawn_at + Duration::from_millis(15);
+        assert!((s.at(later) - drawn).abs() > 5.0);
+        assert!(s.down(400.0, 3_000_000, later));
+        assert_eq!(s.offset(), drawn);
+    }
+
+    /// Home's tiles: the top is a stop. A throw toward it ends there, still, on the frame it
+    /// arrives (no bounce out of sight that would keep it "moving"); the next touch is a touch.
+    #[test]
+    fn a_throw_into_a_hard_start_stops_there_still() {
+        let t0 = Instant::now();
+        let mut s = Scroller::new(800.0, 3000.0).hard_start(true);
+        s.set(600.0);
+        // the finger goes down fast: the list coasts toward its start and reaches it
+        let (lift, t_up) = flick(&mut s, t0, 300.0, 24.0, 8);
+        assert!(s.offset() > 300.0 && s.moving());
+        let mut now = lift;
+        let mut frames = 0;
+        while s.moving() && frames < 400 {
+            now += Duration::from_micros(16_667);
+            s.step(now);
+            assert!(s.offset() >= 0.0 && s.at(now) >= 0.0, "never past the start: {}", s.offset());
+            frames += 1;
+        }
+        assert!(!s.moving() && s.offset() == 0.0, "{}", s.offset());
+        // it came to rest on the frame it reached the top, not half a second later
+        assert!(frames < 30, "{frames}");
+        assert!(!s.down(400.0, t_up + 1_000_000, now + Duration::from_millis(5)), "a touch, not a catch");
+        // pulled down past the start the list stays at 0 and the finger's travel past it is kept
+        s.moved(400.0 + 40.0, t_up + 1_016_000);
+        assert_eq!(s.offset(), 0.0);
+        assert!((s.past_start() - 30.0).abs() < 1e-3, "{}", s.past_start());
+        // let go there: it stays
+        s.up(t_up + 1_030_000, now + Duration::from_millis(40));
+        assert!(!s.moving() && s.offset() == 0.0);
+    }
+
+    /// A drag from part way down, past the hard start: the finger's travel beyond it is the
+    /// travel less what it took to reach the top and the slop (Home hands exactly that on).
+    #[test]
+    fn past_a_hard_start_the_fingers_travel_is_kept() {
+        let t0 = Instant::now();
+        let mut s = Scroller::new(800.0, 3000.0).hard_start(true);
+        s.set(30.0);
+        assert!(!s.down(200.0, 1_000_000, t0));
+        s.moved(230.0, 1_016_000);
+        assert_eq!(s.offset(), 10.0, "the slop is taken out");
+        assert_eq!(s.past_start(), 0.0);
+        s.moved(260.0, 1_032_000);
+        assert_eq!(s.offset(), 0.0);
+        assert!((s.past_start() - (60.0 - 10.0 - 30.0)).abs() < 1e-3, "{}", s.past_start());
     }
 
     #[test]

@@ -11,6 +11,25 @@ const INSET: u32 = (tokens::layout::INSET * SCALE) as u32;
 const GAP: u32 = (tokens::space::S8 * SCALE) as u32;
 const ICON: u32 = (tokens::size::ICON_XS * SCALE) as u32;
 
+/// The design's own easing for colour, opacity and size, cubic-bezier(0.2, 0, 0, 1) (faceplate
+/// spring.rs `ease`): the bezier's x(s) = t found by halving, then y(s). Strong from the start,
+/// a long soft end; never the symmetric smoothstep.
+pub fn ease_out(t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let bez = |s: f32, a: f32, b: f32| 3.0 * (1.0 - s) * (1.0 - s) * s * a + 3.0 * (1.0 - s) * s * s * b + s * s * s;
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..20 {
+        let mid = (lo + hi) * 0.5;
+        if bez(mid, 0.2, 0.0) < t { lo = mid } else { hi = mid }
+    }
+    bez((lo + hi) * 0.5, 0.0, 1.0)
+}
+
 fn glyph(p: &mut Pen<impl Hardware>, offset: usize, width: usize, x: u32, y: u32) {
     let dest = p.hw.scanout();
     for row in 0..32 {
@@ -392,6 +411,8 @@ pub mod edge {
     const MEMORY: usize = 256;
     const RATE: f32 = 120.0;
     const MAX: usize = 128;
+    /// How long the edge takes to come into view (os/edge.js `born`, 0.45 s), on the ease-out.
+    const BORN_S: f32 = 0.45;
 
     pub const IDLE: u8 = 0;
     pub const LISTENING: u8 = 1;
@@ -556,7 +577,7 @@ pub mod edge {
         pub fn step(&mut self, dt: f32) {
             let dt = dt.clamp(0.0, 0.05);
             self.t += dt;
-            self.born = (self.born + dt / 0.45).min(1.0);
+            self.born = (self.born + dt / BORN_S).min(1.0);
             if self.phase == IDLE {
                 return;
             }
@@ -598,13 +619,20 @@ pub mod edge {
             }
         }
 
+        /// How far it has come into view, 0 to 1: its BORN_S clock on the design's ease-out
+        /// (0.2, 0, 0, 1), strong from the first frame. (os/edge.js has smoothstep here, a slow
+        /// symmetric start; the owner's rule for motion overrides it in the port, 3 December.)
+        pub fn shown(&self) -> f32 {
+            super::ease_out(self.born)
+        }
+
         /// Each dot: its middle and radius in device px, and how much it shows (0 to 1), the
         /// agent's side first (`left` true).
         pub fn each(&self, mut f: impl FnMut(f32, f32, f32, f32, bool)) {
             if self.phase == IDLE {
                 return;
             }
-            let show = smooth(self.born);
+            let show = self.shown();
             let data = data();
             for sd in 0..2 {
                 for i in 0..self.n {
@@ -704,6 +732,34 @@ pub mod droplet {
     /// at full speed from the first frame, x = e^(−t / tau): 63 % of the way back after 75 ms,
     /// 95 % after 225. One movement, and nothing follows it (no wobble).
     const CLOSE_TAU: f32 = 0.075;
+    /// The glide's shortest tau (tokens::glide::LEAST): let go by a hand faster than the
+    /// curve begins, its tau is shortened to the hand's, never below this (spring.js glideTo).
+    const LEAST_TAU: f32 = 0.04;
+    /// interactions::agent_open seen_from and whole_at: the agent's page is seen from 0.88 of
+    /// the pour and whole at 0.995 (agent.js `app.style.opacity`).
+    const SEEN_FROM: f32 = 0.88;
+    const WHOLE_AT: f32 = 0.995;
+    /// tokens::duration::QUICK (140 ms): the page arrived after the pour had passed SEEN_FROM,
+    /// it comes in over this on the design's ease-out.
+    const QUICK: f32 = 0.14;
+    /// interactions::droplet hint (0.4, 1) and hintBy 10: when the agent has answered and its
+    /// page is closed the plateau swells by HINT_BY and back, with a beckon (agent.js `hint`).
+    const HINT: (f32, f32) = (0.4, 1.0);
+    const HINT_BY: f32 = 10.0;
+    /// The first beckon comes this long after it appears (agent.js `beckonAt = born + 1400`).
+    const FIRST_BECKON: f32 = 1.4;
+    /// A press that moved less than this is a tap (the drag helper's slop, 3): it kicks the
+    /// liquid by TAP_KICK beckons (agent.js `onTap`).
+    const TAP_SLOP: f32 = 3.0;
+    const TAP_KICK: f32 = 1.4;
+    /// Springs come to rest within these of their place, in the value's own units (position
+    /// px and px/s; the pour's progress and progress/s), never a share of the target.
+    const PX: (f32, f32) = (0.01, 0.1);
+    const UNIT: (f32, f32) = (0.0005, 0.01);
+    /// The finger's speed is forgotten when it stops: after IDLE_GRACE s without a move it
+    /// fades on IDLE_TAU (a pull held still and then let go is no flick).
+    const IDLE_GRACE: f32 = 0.03;
+    const IDLE_TAU: f32 = 0.03;
     /// The power key on the Moto G Play 2024: logical rows 261 to 334 at the right edge
     /// (measured from Motorola's renders, ±5).
     pub const KEY_Y: f32 = 297.5;
@@ -791,7 +847,7 @@ pub mod droplet {
         fn at(x: f32) -> Self {
             Spr { x, v: 0.0, to: x }
         }
-        fn step(&mut self, dt: f32, (response, ratio): (f32, f32)) -> bool {
+        fn step(&mut self, dt: f32, (response, ratio): (f32, f32), (near, slow): (f32, f32)) -> bool {
             if self.x == self.to && self.v == 0.0 {
                 return false;
             }
@@ -803,8 +859,9 @@ pub mod droplet {
                 self.v += a * h;
                 self.x += self.v * h;
             }
-            let scale = self.to.abs().max(1.0);
-            if (self.x - self.to).abs() < 0.002 * scale && self.v.abs() < 0.02 * scale {
+            // at rest within its own units (round 35 audit: a share of `to` let the liquid's
+            // middle, 297.5 along, settle with a jump of more than a device pixel)
+            if (self.x - self.to).abs() < near && self.v.abs() < slow {
                 self.x = self.to;
                 self.v = 0.0;
             }
@@ -828,15 +885,32 @@ pub mod droplet {
         pour: Spr,
         from: (f32, f32, f32, f32),
         alpha: f32,
+        /// The agent's page is in front (it fades in once the pour has passed SEEN_FROM); in
+        /// FADE, how long it has faded and whether by time (the page came late) or by the pour.
+        arrived: bool,
+        fade_t: f32,
+        late: bool,
         /// Closing: how long it has run, and whether the liquid goes into the edge with it (the
-        /// agent goes) or stays (round 34).
+        /// agent goes) or stays (round 34); `waiting`: held whole until the app under it has
+        /// handed over a frame (Display lets it go).
         close_t: f32,
         going: bool,
+        waiting: bool,
+        /// Leaving into the edge (the agent went with its page closed): on the closing curve,
+        /// from (out, plateau) as they stood, on `leave_tau` (shorter if pushed away faster).
+        leaving: bool,
+        leave_t: f32,
+        leave_tau: f32,
+        leave_from: (f32, f32),
+        /// The answered swell (agent.js `grow2`), and whether the agent had answered.
+        hint: Spr,
+        answered: bool,
         /// The finger, in the edge's terms (along it, in from it): where it came down, how far
-        /// in it has pulled, its speed in.
+        /// in it has pulled, how far it has moved at most, its speed in.
         start: (f32, f32),
         held_cy: f32,
         pull: f32,
+        moved: f32,
         last: (f32, f32),
         speed: f32,
         t: f32,
@@ -875,8 +949,10 @@ pub mod droplet {
         pub fn new() -> Self {
             Droplet {
                 phase: HIDDEN, top: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
-                pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, close_t: 0.0, going: false, start: (0.0, 0.0), held_cy: KEY_Y,
-                pull: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, beckon_in: BECKON_EVERY, tone: 0xff00_0000,
+                pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, arrived: false, fade_t: 0.0, late: false,
+                close_t: 0.0, going: false, waiting: false, leaving: false, leave_t: 0.0, leave_tau: CLOSE_TAU, leave_from: (0.0, 0.0),
+                hint: Spr::at(0.0), answered: false, start: (0.0, 0.0), held_cy: KEY_Y,
+                pull: 0.0, moved: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, beckon_in: BECKON_EVERY, tone: 0xff00_0000,
             }
         }
 
@@ -895,17 +971,26 @@ pub mod droplet {
             if self.top { (x, y) } else { (y, W - x) }
         }
 
+        /// A new droplet that keeps what is not its own movement: the tone, the edge it is on,
+        /// its clock and whether the agent had answered.
+        fn fresh(&self) -> Droplet {
+            let mut d = Droplet::new();
+            (d.tone, d.top, d.t, d.answered) = (self.tone, self.top, self.t, self.answered);
+            d
+        }
+
         /// At the top edge or beside the power key (`agentDrop`): taken at once, unless it is
-        /// pouring, closing or held (then when it is next at rest).
+        /// pouring, closing, leaving or held (then when it is next at rest).
         pub fn set_top(&mut self, top: bool) {
-            if top == self.top || matches!(self.phase, HELD | LAUNCH | FADE | CLOSING) {
+            if top == self.top || self.leaving || matches!(self.phase, HELD | LAUNCH | FADE | CLOSING) {
                 return;
             }
-            let (phase, tone, t) = (self.phase, self.tone, self.t);
-            *self = Droplet::new();
-            (self.top, self.tone, self.t) = (top, tone, t);
+            let phase = self.phase;
+            *self = self.fresh();
+            self.top = top;
             let g = self.g();
             self.cy = Spr::at(g.mid);
+            self.held_cy = g.mid;
             self.plateau = Spr::at(g.plateau);
             if phase != HIDDEN {
                 self.phase = SHOWN;
@@ -918,30 +1003,58 @@ pub mod droplet {
         }
 
         /// It comes out of the edge (the agent has come): a wide, shallow bulge that gathers
-        /// into its shape on its own spring.
+        /// into its shape on its own spring. Called back while it is still leaving, it turns
+        /// round from where it is at the speed it has (agent.js `out.to(G().out)` keeps the
+        /// spring's place and speed).
         pub fn show(&mut self) {
             if self.phase != HIDDEN {
                 return;
             }
-            let (tone, top) = (self.tone, self.top);
-            *self = Droplet::new();
-            (self.tone, self.top) = (tone, top);
             let g = self.g();
+            if self.visible() {
+                self.leaving = false;
+                self.phase = SHOWN;
+                self.out.to = g.out;
+                self.plateau.to = g.plateau;
+                self.cy.to = g.mid;
+                self.beckon_in = FIRST_BECKON;
+                return;
+            }
+            *self = self.fresh();
             self.phase = SHOWN;
             self.cy = Spr::at(g.mid);
             self.held_cy = g.mid;
             self.plateau = Spr { x: g.plateau * 1.7, v: 0.0, to: g.plateau };
             self.out.to = g.out;
+            self.beckon_in = FIRST_BECKON;
         }
 
-        /// It goes back into the edge.
+        /// It goes back into the edge: on the closing curve, at full speed from the first
+        /// frame, without a wobble (agent.js `hide`: `bump.set(0); glideTo(out, 0, { kind:
+        /// 'close', tau: closeTau })`).
         pub fn hide(&mut self) {
             if matches!(self.phase, SHOWN | HELD) {
-                self.phase = HIDDEN;
-                self.out.to = 0.0;
-                self.plateau.to = self.g().plateau * 0.6;
-                self.wobble.to = 0.0;
+                self.leave(0.0);
             }
+        }
+
+        /// Into the edge from where it stands: what shows of the wobble, the breath and the
+        /// answered swell is folded into the start, so nothing jumps. `push`: the finger's
+        /// speed toward the edge (px/s of `out`); faster than the curve begins, tau is
+        /// shortened to it, never below LEAST_TAU (spring.js `glideTo`).
+        fn leave(&mut self, push: f32) {
+            let o0 = self.shape().0.max(0.0);
+            let tau = if push > 0.0 && o0 > 0.0 { (o0 / push).clamp(LEAST_TAU, CLOSE_TAU) } else { CLOSE_TAU };
+            let p0 = self.plateau.x + self.hint.x;
+            self.phase = HIDDEN;
+            self.wobble = Spr::at(0.0);
+            self.hint = Spr::at(0.0);
+            self.leaving = o0 > 0.3;
+            self.leave_t = 0.0;
+            self.leave_tau = tau;
+            self.leave_from = (o0, p0);
+            self.out = if self.leaving { Spr { x: o0, v: -o0 / tau, to: 0.0 } } else { Spr::at(0.0) };
+            self.plateau = Spr { x: p0, v: 0.0, to: self.g().plateau * 0.6 };
         }
 
         /// The agent's screen has left: it runs back into the liquid on the closing curve
@@ -949,9 +1062,7 @@ pub mod droplet {
         /// has gone too) and the liquid runs back into the edge on the same curve from the same
         /// moment, so everything goes into the edge without a stop on the way.
         pub fn close(&mut self, going: bool) {
-            let (tone, top, t) = (self.tone, self.top, self.t);
-            *self = Droplet::new();
-            (self.tone, self.top, self.t) = (tone, top, t);
+            *self = self.fresh();
             let g = self.g();
             self.phase = CLOSING;
             self.going = going;
@@ -962,11 +1073,37 @@ pub mod droplet {
             self.held_cy = g.mid;
         }
 
+        /// Held whole, the closing not begun, until `go`: Display waits for the app under it to
+        /// hand over a frame, so the screen never runs back over the agent's last one.
+        pub fn hold(&mut self) {
+            if self.phase == CLOSING {
+                self.waiting = true;
+            }
+        }
+
+        pub fn go(&mut self) {
+            self.waiting = false;
+        }
+
+        pub fn waiting(&self) -> bool {
+            self.phase == CLOSING && self.waiting
+        }
+
         /// The agent has gone while its screen runs back: the liquid goes with it.
         pub fn go_too(&mut self) {
             if self.phase == CLOSING {
                 self.going = true;
             }
+        }
+
+        /// Whether the agent has answered. When it has, with its page closed, the liquid swells
+        /// once by HINT_BY and back and beckons (agent.js `hint`).
+        pub fn set_answered(&mut self, on: bool) {
+            if on && !self.answered && matches!(self.phase, SHOWN | HELD) {
+                self.hint = Spr { x: self.hint.x, v: self.hint.v, to: HINT_BY };
+                self.wobble.v += BECKON;
+            }
+            self.answered = on;
         }
 
         /// How much of the screen the closing still fills (1 to 0).
@@ -990,16 +1127,19 @@ pub mod droplet {
                 return pour(self.from, self.pour.x.clamp(0.0, 1.05));
             }
             let g = self.g();
+            let breath = BREATH * sinf(self.t * BREATH_RATE);
             if self.phase == CLOSING {
-                // the outline of opening, run back from the whole screen to the liquid at rest;
-                // going, from a liquid that is itself running back into the edge
+                // the outline of opening, run back from the whole screen to the liquid at rest,
+                // breathing as it will at rest (agent.js keeps `idle` while it closes: the liquid
+                // it ends in is the one that goes on, no step); going, from a liquid that is
+                // itself running back into the edge
                 let p = self.closing();
-                let o = if self.going { g.out * p } else { g.out };
+                let o = if self.going { g.out * p } else { g.out + breath };
                 return pour((o, g.plateau / 2.0, g.mid, g.shoulder + g.grows * o), p);
             }
-            let alive = if self.phase == SHOWN { BREATH * sinf(self.t * BREATH_RATE) } else { 0.0 };
-            let o = (self.out.x + self.wobble.x + if self.out.x > 0.5 { alive } else { 0.0 }).max(0.0);
-            (o, self.plateau.x / 2.0, self.cy.x, g.shoulder + g.grows * o)
+            let alive = if self.phase == SHOWN && self.out.x > 0.5 { breath } else { 0.0 };
+            let o = (self.out.x + self.wobble.x + alive).max(0.0);
+            (o, (self.plateau.x + self.hint.x) / 2.0, self.cy.x, g.shoulder + g.grows * o)
         }
 
         /// How far in from its edge the droplet reaches at `a` along it (logical px; 0: not
@@ -1029,7 +1169,7 @@ pub mod droplet {
             0xff00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0)
         }
 
-        /// A finger lands at (x, y), logical px: true if it takes the droplet.
+        /// A finger lands at (x, y), logical px, at `t` s: true if it takes the droplet.
         pub fn press(&mut self, x: f32, y: f32, t: f32) -> bool {
             if self.phase != SHOWN {
                 return false;
@@ -1043,21 +1183,35 @@ pub mod droplet {
             self.start = (a, d);
             self.held_cy = self.cy.x;
             self.pull = 0.0;
+            self.moved = 0.0;
             self.last = (d, t);
             self.speed = 0.0;
+            // (as agent.js onStart: `bump.set(0)`, and held it does not breathe)
             self.wobble = Spr::at(0.0);
             true
         }
 
-        /// The finger moved: the droplet follows it in, one to one; its middle follows it along
-        /// the edge by half, and its plateau grows by a quarter of the pull.
+        /// The finger's speed is forgotten once it has stopped: Touch reports changes only, so
+        /// a finger held still says nothing, and its last moving speed must not outlive it.
+        fn forget(&mut self, t: f32) {
+            let idle = t - self.last.1 - IDLE_GRACE;
+            if idle > 0.0 {
+                self.speed *= expf(-idle / IDLE_TAU);
+            }
+        }
+
+        /// The finger moved: the droplet follows it in, one to one (pushed back toward the edge
+        /// it gives half as much and keeps 3, agent.js onMove); its middle follows it along the
+        /// edge by half, and its plateau grows by a quarter of the pull.
         pub fn drag(&mut self, x: f32, y: f32, t: f32) {
             if self.phase != HELD {
                 return;
             }
             let g = self.g();
             let (a, d) = self.edge_xy(x, y);
-            self.pull = (d - self.start.1).max(-g.out);
+            self.pull = d - self.start.1;
+            self.moved = self.moved.max((a - self.start.0).abs()).max(self.pull.abs());
+            self.forget(t);
             let dt = t - self.last.1;
             if dt > 0.004 {
                 let v = (d - self.last.0) / dt;
@@ -1065,51 +1219,68 @@ pub mod droplet {
                 self.last = (d, t);
             }
             let follow = (a - self.start.0).clamp(-70.0, 70.0) * FOLLOWS;
-            for (s, to) in [(&mut self.out, g.out + self.pull), (&mut self.plateau, g.plateau + self.pull.max(0.0) / 4.0), (&mut self.cy, self.held_cy + follow)] {
+            let out = if self.pull >= 0.0 { g.out + self.pull } else { (g.out + self.pull * 0.5).max(3.0) };
+            for (s, to) in [(&mut self.out, out), (&mut self.plateau, g.plateau + self.pull.max(0.0) / 4.0), (&mut self.cy, self.held_cy + follow)] {
                 s.to = to;
                 s.x = to;
                 s.v = 0.0;
             }
         }
 
-        /// The finger lifted: OPEN if the agent's page is to open, AWAY if it was pushed back
-        /// into the edge, else NOTHING (it returns on its own spring with the finger's speed).
-        pub fn release(&mut self) -> u8 {
+        /// The finger lifted at `t` s: OPEN if the agent's page is to open, AWAY if it was
+        /// pushed back into the edge, else NOTHING (it returns on its own spring with the
+        /// finger's speed; a tap kicks it in).
+        pub fn release(&mut self, t: f32) -> u8 {
             if self.phase != HELD {
                 return NOTHING;
             }
             let g = self.g();
+            self.forget(t);
             // (os/agent.js: pulled `commit − out` from where it stands, or flicked in)
             if self.pull >= COMMIT - g.out || self.speed >= FLICK {
                 self.launch();
                 return OPEN;
             }
             if self.pull <= -PUSH_AWAY + 0.5 {
-                self.phase = SHOWN;
-                self.hide();
+                // into the edge at the speed it was pushed (it moved at half the finger's)
+                self.leave((-self.speed * 0.5).max(0.0));
                 return AWAY;
             }
             self.phase = SHOWN;
             self.out.to = g.out;
-            self.out.v = self.speed.clamp(-2000.0, 2000.0);
+            self.out.v = (if self.pull < 0.0 { self.speed * 0.5 } else { self.speed }).clamp(-2000.0, 2000.0);
             self.plateau.to = g.plateau;
             self.cy.to = g.mid;
             self.beckon_in = BECKON_EVERY;
+            if self.moved < TAP_SLOP {
+                // a tap: it is kicked in as by a beckon, stronger (agent.js onTap)
+                self.out.v = 0.0;
+                self.wobble.v += TAP_KICK * BECKON;
+            }
             NOTHING
         }
 
         /// The agent's screen pours out of it (round 32): cut by the same outline as it grows
-        /// on Apple's cover spring.
+        /// on Apple's cover spring. Thrown open, the pour keeps the finger's speed (agent.js
+        /// `grow(v / depth())`), in progress a second over the way the outline runs; never more
+        /// than the spring's own w, so the critically damped pour cannot pass 1 (nothing under
+        /// it is given back while it pours).
         fn launch(&mut self) {
             self.from = self.shape();
             self.phase = LAUNCH;
-            self.pour = Spr { x: 0.0, v: 0.0, to: 1.0 };
+            let way = (self.depth() + SWEEP - self.from.0).max(1.0);
+            let w = core::f32::consts::TAU / OPEN_RESPONSE;
+            self.pour = Spr { x: 0.0, v: (self.speed.max(0.0) / way).min(w), to: 1.0 };
         }
 
-        /// The agent's page is in front: what filled the screen goes.
+        /// The agent's page is in front: it is seen from SEEN_FROM of the pour and whole at
+        /// WHOLE_AT (agent.js `app.style.opacity`), and what filled the screen goes.
         pub fn fade(&mut self) {
-            if self.phase == LAUNCH {
-                self.phase = FADE;
+            if self.phase == LAUNCH && !self.arrived {
+                self.arrived = true;
+                // (it came after the pour had passed where it is first seen: it comes in on its
+                // own short ease, not cut in at the pour's place)
+                self.late = self.pour.x >= SEEN_FROM;
             }
         }
 
@@ -1117,14 +1288,17 @@ pub mod droplet {
         pub fn step(&mut self, dt: f32) -> bool {
             let dt = dt.clamp(0.0, 0.05);
             self.t += dt;
-            let mut moving = false;
             if self.phase == CLOSING {
+                if self.waiting {
+                    // held whole: nothing moves, nothing to print again until it goes
+                    return false;
+                }
                 self.close_t += dt;
-                if self.closing() < 0.002 {
-                    let (tone, top, t) = (self.tone, self.top, self.t);
+                // (ended where what is left of the way, 0.0005 of 405, is a fifth of a point:
+                // the liquid at rest it hands over to shows no step)
+                if self.closing() < 0.0005 {
                     let going = self.going;
-                    *self = Droplet::new();
-                    (self.tone, self.top, self.t) = (tone, top, t);
+                    *self = self.fresh();
                     if !going {
                         // the liquid at rest, and still (round 34: no wobble after it)
                         let g = self.g();
@@ -1137,14 +1311,42 @@ pub mod droplet {
                 }
                 return true;
             }
+            if self.leaving {
+                // x = x0 · e^(−t / tau): the closing's own curve, at full speed from the first frame
+                self.leave_t += dt;
+                let k = expf(-self.leave_t / self.leave_tau);
+                let ((o0, p0), tau, p_to) = (self.leave_from, self.leave_tau, self.g().plateau * 0.6);
+                self.out = Spr { x: o0 * k, v: -o0 * k / tau, to: 0.0 };
+                self.plateau = Spr { x: p_to + (p0 - p_to) * k, v: -(p0 - p_to) * k / tau, to: p_to };
+                self.cy.step(dt, SHAPE, PX);
+                if self.out.x < 0.3 {
+                    self.leaving = false;
+                    self.out = Spr::at(0.0);
+                    self.plateau = Spr::at(p_to);
+                }
+                return true;
+            }
+            let mut moving = false;
             if matches!(self.phase, LAUNCH | FADE) {
-                moving |= self.pour.step(dt, (OPEN_RESPONSE, 1.0));
+                moving |= self.pour.step(dt, (OPEN_RESPONSE, 1.0), UNIT);
+                if self.phase == LAUNCH && self.arrived && self.pour.x >= SEEN_FROM {
+                    // seen from here on the pour's own progress (or, `late`, on its own ease):
+                    // decided when the page came, never by how far one frame's step went past
+                    self.phase = FADE;
+                    self.fade_t = 0.0;
+                }
             } else {
-                moving |= self.out.step(dt, SHAPE);
-                moving |= self.plateau.step(dt, SHAPE);
-                moving |= self.cy.step(dt, SHAPE);
-                moving |= self.wobble.step(dt, WOBBLE);
-                if self.phase == SHOWN && !self.out.moving() {
+                moving |= self.out.step(dt, SHAPE, PX);
+                moving |= self.plateau.step(dt, SHAPE, PX);
+                moving |= self.cy.step(dt, SHAPE, PX);
+                moving |= self.wobble.step(dt, WOBBLE, PX);
+                moving |= self.hint.step(dt, HINT, PX);
+                if self.hint.to > 0.0 && !self.hint.moving() {
+                    // swelled: and back (agent.js `grow2.to(hintBy).then(() => grow2.to(0))`)
+                    self.hint.to = 0.0;
+                    moving = true;
+                }
+                if self.phase == SHOWN {
                     // it says it can be pulled: once every few seconds it bulges in
                     self.beckon_in -= dt;
                     if self.beckon_in <= 0.0 {
@@ -1154,11 +1356,14 @@ pub mod droplet {
                 }
             }
             if self.phase == FADE {
-                self.alpha = (self.alpha - dt / 0.18).max(0.0);
+                self.fade_t += dt;
+                self.alpha = if self.late {
+                    1.0 - super::ease_out(self.fade_t / QUICK)
+                } else {
+                    1.0 - ((self.pour.x - SEEN_FROM) / (WHOLE_AT - SEEN_FROM)).clamp(0.0, 1.0)
+                };
                 if self.alpha <= 0.0 {
-                    let (tone, top) = (self.tone, self.top);
-                    *self = Droplet::new();
-                    (self.tone, self.top) = (tone, top);
+                    *self = self.fresh();
                     return true;
                 }
                 moving = true;
@@ -1216,15 +1421,31 @@ pub mod droplet {
             self.alpha
         }
 
+        /// Its middle along the edge now (logical px).
+        pub fn middle(&self) -> f32 {
+            self.shape().2
+        }
+
         /// The three loading dots (round 33), device px: their middles and radii, while it has
         /// not been pulled.
         pub fn dots(&self, mut f: impl FnMut(f32, f32, f32)) {
-            if !matches!(self.phase, SHOWN | HELD) {
-                return;
-            }
+            // poured out they go with the screen, and they come back as it runs in: gone past a
+            // twelfth of the way (agent.js `clamp(1 − p · 12)`), so they never pop in at the end
+            // of a closing. Where they stand is the liquid's own place, not the pour's outline
             let g = self.g();
-            let (o, _, cy, _) = self.shape();
-            let seen = (1.0 - self.pull.max(0.0) / DOT_GONE_AT).clamp(0.0, 1.0) * (self.out.x / g.out).clamp(0.0, 1.0);
+            let (p, (o, cy), going) = match self.phase {
+                SHOWN | HELD => {
+                    let (o, _, cy, _) = self.shape();
+                    (0.0, (o, cy), 1.0)
+                }
+                LAUNCH | FADE => (self.pour.x, (self.from.0, self.from.2), 1.0),
+                CLOSING => {
+                    let p = self.closing();
+                    if self.going { (p, (g.out * p, g.mid), p) } else { (p, (g.out + BREATH * sinf(self.t * BREATH_RATE), g.mid), 1.0) }
+                }
+                _ => return,
+            };
+            let seen = (1.0 - self.pull.max(0.0) / DOT_GONE_AT).clamp(0.0, 1.0) * (1.0 - p * 12.0).clamp(0.0, 1.0) * (self.out.x / g.out).clamp(0.0, 1.0) * going;
             if seen < 0.02 {
                 return;
             }

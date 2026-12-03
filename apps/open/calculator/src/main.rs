@@ -323,11 +323,14 @@ struct Face {
     /// How large the figure stands now: it moves to its new size on the spring `snap`.
     scale: Motion,
     held: Option<usize>,
+    /// The keys going down and coming back on the spring `press` (2 px an edge), not in one
+    /// frame; a key is named by its place in the deck.
+    presses: parts::Presses,
 }
 
 impl Face {
     fn new() -> Self {
-        Self { calc: Calc::new(), scale: Motion::at(1.0), held: None }
+        Self { calc: Calc::new(), scale: Motion::at(1.0), held: None, presses: Default::default() }
     }
 
     /// The figure has changed: aim for the size it now needs.
@@ -367,7 +370,7 @@ impl Face {
             // printed here.
             let (x, y, w, h) = cell(i);
             let pressed = self.held == Some(i);
-            parts::key(canvas, fonts, x, y, w, h, "", None, tone, pressed);
+            parts::key_moving(canvas, fonts, x, y, w, h, "", None, tone, pressed, self.presses.travel(i as u64, pressed));
             let style = fp::t().title;
             fonts.label_mid(canvas, style, word, x, x + w, y + (h - style.line) / 2.0, parts::key_tones(tone, pressed).1);
         }
@@ -408,7 +411,8 @@ fn main() {
     // while another application is in front its grain is not seen: the calculator sleeps
     let mut in_front = true;
     loop {
-        let wait = if face.scale.moving() {
+        // (a key on its way down or back asks for frames as the figure does)
+        let wait = if face.scale.moving() || face.presses.moving() {
             Some(violet::frame::due())
         } else if in_front {
             // the live grain steps on the clock, eight times a second
@@ -430,6 +434,10 @@ fn main() {
         if face.scale.moving() {
             face.scale.advance(Instant::now(), &spring::SNAP, 0.001);
             area = display_rect();
+        }
+        // each key on its way down or back is drawn where its spring has it
+        if face.presses.moving() {
+            face.presses.each_moving(|i| area = area.union(cell_rect(i as usize)));
         }
         // the grain of the equals key steps on while it is live
         if parts::grain_step() != grain {
@@ -719,6 +727,39 @@ mod tests {
         for (px, py) in [(x + 1.0, y + h / 2.0), (x + w - 1.0, y + h / 2.0), (x + w / 2.0, y + 1.0), (x + w / 2.0, y + h - 1.0)] {
             assert_eq!(canvas.get(fp::px(px), fp::px(py)) | 0xff00_0000, key);
         }
+    }
+
+    /// A key goes down on the spring `press` and comes back on it: at its edge (where a key
+    /// 2 px down shows the chassis) it is still the key the frame it is touched, the chassis
+    /// once its spring has taken it down, and the key again once it has come back.
+    #[test]
+    fn a_key_goes_down_and_comes_back_on_the_press_spring() {
+        let fonts = Typography::load();
+        let _look = dressed(&[]);
+        let mut canvas = Canvas::new(violet::W, violet::H);
+        let all = canvas.bounds();
+        let mut face = Face::new();
+        let (x, y, _, h) = cell(4);
+        let edge = |canvas: &Canvas| canvas.get(fp::px(x + 1.0), fp::px(y + h / 2.0)) | 0xff00_0000;
+        let chassis = fp::g().chassis | 0xff00_0000;
+        face.held = Some(4);
+        face.draw(&mut canvas, &fonts, all);
+        assert_ne!(edge(&canvas), chassis, "not down in one frame");
+        assert!(face.presses.moving());
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        face.draw(&mut canvas, &fonts, all);
+        assert_eq!(edge(&canvas), chassis, "down");
+        // let go: it comes back over frames, and only that key is asked to be drawn again
+        face.held = None;
+        face.draw(&mut canvas, &fonts, all);
+        assert!(face.presses.moving());
+        let mut drawn = Vec::new();
+        face.presses.each_moving(|i| drawn.push(i));
+        assert_eq!(drawn, [4]);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!face.presses.moving());
+        face.draw(&mut canvas, &fonts, all);
+        assert_ne!(edge(&canvas), chassis, "back up");
     }
 
     #[test]

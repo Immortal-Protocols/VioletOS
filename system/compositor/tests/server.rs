@@ -1209,7 +1209,8 @@ fn the_liquid_at_the_top_edge_hangs_over_the_camera_and_is_pulled_down() {
     let mut d = Droplet::new();
     d.set_top(true);
     d.show();
-    step(&mut d, 1500);
+    // (at rest before its first beckon, 1.4 s after it appears: agent.js `beckonAt`)
+    step(&mut d, 1300);
     // it hangs from the middle of the top edge about 39 down, past the camera's hole (an
     // estimate: middle 180 across and 18 down, radius 10), and is about 100 across at the edge
     let (x0, y0, x1, y1) = d.bounds();
@@ -1229,12 +1230,563 @@ fn the_liquid_at_the_top_edge_hangs_over_the_camera_and_is_pulled_down() {
     for k in 1..=12 {
         d.drag(180.0, 20.0 + k as f32 * 5.0, k as f32 * 0.05);
     }
-    assert_eq!(d.release(), droplet::OPEN);
+    assert_eq!(d.release(0.6), droplet::OPEN);
     // beside the power key it is not where the top one is
     let mut side = Droplet::new();
     side.show();
     step(&mut side, 1500);
     assert!(side.cover(715, 595) > 0.99 && side.cover(360, 40) == 0.0);
+}
+
+// ---- the motion audit of 3 December (display-agent-*): every movement one strong movement
+
+/// `ms` of frames of 4 ms.
+fn steps(d: &mut ui::Droplet, ms: u32) {
+    for _ in 0..ms / 4 {
+        d.step(0.004);
+    }
+}
+
+/// The liquid beside the key, come out and at rest (before its first beckon at 1.4 s).
+fn rested() -> ui::Droplet {
+    let mut d = ui::Droplet::new();
+    d.show();
+    steps(&mut d, 1300);
+    d
+}
+
+#[test]
+fn thrown_open_the_pour_keeps_the_fingers_speed_and_never_passes_the_screen() {
+    // display-agent-1: agent.js `grow(v / depth())`. A flick: 12 px a frame of 16 ms (750 px/s),
+    // 48 in, short of the line but past FLICK
+    use ui::droplet;
+    let mut d = rested();
+    assert!(d.press(355.0, 297.5, 0.0));
+    for k in 1..=4 {
+        d.drag(355.0 - 12.0 * k as f32, 297.5, 0.016 * k as f32);
+    }
+    let o0 = d.reach_at(297.5);
+    assert_eq!(d.release(0.064), droplet::OPEN);
+    d.step(0.004);
+    let v = (d.reach_at(297.5) - o0) / 0.004;
+    assert!(v > 600.0, "the edge goes on at the finger's speed, not from rest: {v} px/s");
+    // critically damped and never given more than its own w: it never passes the far side
+    let mut most = 0.0f32;
+    for _ in 0..300 {
+        d.step(0.004);
+        most = most.max(d.reach_at(297.5));
+    }
+    assert!(most <= 420.0 + 0.01, "it never passes 1: {most}");
+    // a throw far past any hand's speed is capped the same way
+    let mut d = rested();
+    assert!(d.press(355.0, 297.5, 0.0));
+    for k in 1..=4 {
+        d.drag(355.0 - 30.0 * k as f32, 297.5, 0.004 * k as f32);
+    }
+    assert_eq!(d.release(0.016), droplet::OPEN);
+    let mut most = 0.0f32;
+    for _ in 0..300 {
+        d.step(0.004);
+        most = most.max(d.reach_at(297.5));
+    }
+    assert!(most <= 420.0 + 0.01, "capped at w: {most}");
+}
+
+#[test]
+fn a_pull_held_still_and_then_let_go_is_no_flick() {
+    // display-agent-2: Touch reports changes only; a finger that stops says nothing. 10 px a
+    // frame (600 px/s) to 40 in: let go at once it is a flick; held half a second first, not
+    use ui::droplet;
+    let pull = |hold: f32| {
+        let mut d = rested();
+        assert!(d.press(355.0, 297.5, 0.0));
+        for k in 1..=4 {
+            d.drag(355.0 - 10.0 * k as f32, 297.5, 0.016 * k as f32);
+        }
+        (d.release(0.064 + hold), d)
+    };
+    assert_eq!(pull(0.0).0, droplet::OPEN, "flicked");
+    let (r, mut d) = pull(0.5);
+    assert_eq!(r, droplet::NOTHING, "held still, then let go: it goes back");
+    // and back on its own spring, not thrown in by a speed nobody gave it
+    let mut most = 0.0f32;
+    for _ in 0..100 {
+        d.step(0.004);
+        most = most.max(d.reach_at(297.5));
+    }
+    assert!(most < 15.0 + 40.0 + 2.0, "{most}");
+}
+
+#[test]
+fn on_the_handset_a_flick_is_a_flick_after_days_of_uptime() {
+    // display-agent-3: the gesture's clock counts from the press. As an f32 of nanoseconds
+    // since boot it stepped 33 ms after four days, and a flick read as a slow pull
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.now = 4 * 86_400 * 1_000_000_000 + 123_456_789;
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]);
+    }
+    // three frames of 10 in (600 px/s), 30 in: far short of the line, a flick
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..=3 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 20, 595, true);
+    }
+    finger(&mut d, &mut p, 652, 595, false);
+    let ev = sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]).arg;
+    assert_eq!(ev & EV_AGENT_OPEN, EV_AGENT_OPEN, "flicked in: the agent's page");
+}
+
+#[test]
+fn the_liquid_leaves_into_the_edge_on_the_closing_curve_without_a_wobble() {
+    // display-agent-4: agent.js `hide`: `bump.set(0); glideTo(out, 0, { kind: 'close', tau:
+    // closeTau })`. Its first beckon (1.4 s) is in flight: folded into the start, not played on
+    use ui::droplet;
+    let mut d = rested();
+    steps(&mut d, 160);
+    let o0 = d.reach_at(297.5);
+    assert!(o0 > 15.0 + 2.0, "a beckon is in flight: {o0}");
+    d.hide();
+    assert_eq!(d.phase, droplet::HIDDEN);
+    assert!((d.reach_at(297.5) - o0).abs() < 0.01, "no jump as it begins");
+    let (mut last, mut ms) = (o0, 0);
+    while d.visible() {
+        d.step(0.004);
+        ms += 4;
+        let r = d.reach_at(297.5);
+        assert!(r <= last + 1e-4, "only ever in, no bounce: {last} {r} at {ms} ms");
+        if ms == 4 {
+            assert!(o0 - r > 0.04 * o0, "at full speed from the first frame: {o0} {r}");
+        }
+        if ms == 76 {
+            assert!((r / o0 - (-76.0f32 / 75.0).exp()).abs() < 0.03, "e^-1 left after 75 ms: {}", r / o0);
+        }
+        last = r;
+    }
+    assert!(ms <= 340, "gone within a third of a second: {ms} ms");
+    // pushed back into the edge (display-agent-15: half as far as the finger, 3 kept) and let
+    // go fast, it goes faster than the curve begins: tau shortened to the hand's
+    let mut d = rested();
+    assert!(d.press(345.0, 297.5, 0.0));
+    d.drag(349.0, 297.5, 0.016);
+    assert!((d.reach_at(297.5) - 13.0).abs() < 0.01, "4 out: half of it: {}", d.reach_at(297.5));
+    for k in 2..=3 {
+        d.drag(345.0 + 6.0 * k as f32, 297.5, 0.016 * k as f32);
+    }
+    let o0 = d.reach_at(297.5);
+    assert!((o0 - 6.0).abs() < 0.01, "18 out: 9 of it: {o0}");
+    assert_eq!(d.release(0.048), droplet::AWAY);
+    steps(&mut d, 40);
+    assert!(d.reach_at(297.5) < 0.45 * o0, "on the hand's tau (0.04), not 0.075: {}", d.reach_at(297.5));
+    let mut d = rested();
+    assert!(d.press(345.0, 297.5, 0.0));
+    d.drag(375.0, 297.5, 0.1);
+    assert!((d.reach_at(297.5) - 3.0).abs() < 0.01, "pushed far it keeps 3: {}", d.reach_at(297.5));
+}
+
+fn sync_titled(d: &mut Display, p: &mut Phone, title: &str, isle: [u8; 4]) -> Message {
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    m.put_text(title.as_bytes());
+    m.tail[4] = VOICE_ACTIVE;
+    m.data[28..32].copy_from_slice(&isle);
+    d.call(p, OPEN, m)
+}
+
+#[test]
+fn on_the_handset_the_edge_leaves_nothing_behind_below_the_band() {
+    // display-agent-7: its dots reach about 110 rows down, the band's print 72. When it goes,
+    // its rows are given back at once (os/edge.js stop() clears its canvas)
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xff13_1211);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..60 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3 | 0x40]);
+    }
+    let lit = |p: &Phone| (BAND_H..ui::edge::ROWS).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) != 0xff13_1211).count();
+    assert!(lit(&p) > 0, "the edge's side rows reach below the band");
+    // the edge is not the agent's form any more: one pass, and nothing of it is left
+    p.now += 16_700_000;
+    sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3]);
+    assert_eq!(lit(&p), 0, "no dots left frozen below the band");
+}
+
+#[test]
+fn the_closing_ends_in_the_breathing_liquid_and_its_dots_without_a_step() {
+    // display-agent-9: agent.js keeps the breath while it closes, and fades the dots in with
+    // clamp(1 − p · 12); the port added the breath and the dots back at the end, at once
+    use ui::{droplet, Droplet};
+    for wait in [1000, 1150, 1310] {
+        let mut d = Droplet::new();
+        d.show();
+        steps(&mut d, wait);
+        d.close(false);
+        let dot = |d: &Droplet| {
+            let mut r = 0.0f32;
+            d.dots(|_, _, rad| r = r.max(rad));
+            r
+        };
+        let (mut reach, mut size, mut ended) = (d.reach_at(297.5), dot(&d), false);
+        for _ in 0..250 {
+            d.step(0.004);
+            let (r, s) = (d.reach_at(297.5), dot(&d));
+            if d.phase == droplet::SHOWN && !ended {
+                ended = true;
+                assert!((r - reach).abs() < 0.25, "the liquid at its end: {reach} then {r}");
+                assert!((s - size).abs() < 0.3, "its dots at its end: {size} then {s}");
+            }
+            if ended {
+                assert!(s > 0.5, "the dots are there at rest");
+            }
+            (reach, size) = (r, s);
+        }
+        assert!(ended);
+    }
+}
+
+#[test]
+fn the_agents_page_is_seen_from_088_of_the_pour_and_a_late_one_comes_in_on_the_ease() {
+    // display-agent-10: interactions.agentOpen seenFrom 0.88, wholeAt 0.995 (agent.js
+    // `app.style.opacity`), not a linear 0.18 s fade from whenever the page said so
+    use ui::{droplet, Droplet};
+    let open = || {
+        let mut d = rested();
+        assert!(d.press(355.0, 297.5, 0.0));
+        for k in 1..=12 {
+            d.drag(355.0 - 10.0 * k as f32, 297.5, 0.05 * k as f32);
+        }
+        assert_eq!(d.release(0.6), droplet::OPEN);
+        d
+    };
+    // the page is in front at once: nothing of it shows while the pour is short of 0.88
+    let mut d: Droplet = open();
+    d.fade();
+    steps(&mut d, 140);
+    assert_eq!((d.phase, d.alpha()), (droplet::LAUNCH, 1.0), "still pouring, nothing of the page yet");
+    let (mut faded, mut last) = (false, 1.0);
+    for _ in 0..200 {
+        d.step(0.004);
+        if d.phase == droplet::FADE {
+            faded = true;
+            assert!(d.alpha() <= last && d.alpha() > 0.0);
+            last = d.alpha();
+        }
+    }
+    assert!(faded);
+    assert_eq!(d.phase, droplet::HIDDEN, "whole: what filled the screen has gone");
+    // the page came after the pour had settled: on (0.2, 0, 0, 1) over 140 ms, no cut
+    let mut d = open();
+    steps(&mut d, 800);
+    d.fade();
+    d.step(0.004);
+    assert_eq!(d.phase, droplet::FADE);
+    assert!(d.alpha() > 0.95, "no cut: {}", d.alpha());
+    steps(&mut d, 32);
+    assert!(d.alpha() < 0.5, "strong from the start (the ease-out): {}", d.alpha());
+    steps(&mut d, 108);
+    assert_eq!(d.phase, droplet::HIDDEN);
+}
+
+#[test]
+fn a_page_that_came_while_it_poured_is_seen_on_the_pours_progress_whatever_the_frame() {
+    // review of display-agent-10: whether the page fades on the pour's progress or on its own
+    // ease is decided when it comes, not by how far past 0.88 one frame's step landed (at 60 Hz
+    // a step there is up to 0.028 of the pour). On the progress, from 0.88 to 0.995 it takes
+    // about 200 ms; on the late ease, 140
+    use ui::droplet;
+    for frame in [0.0167f32, 0.018, 0.019, 0.02, 0.021, 0.022, 0.023, 0.025, 0.027, 0.03, 0.033] {
+        let mut d = rested();
+        assert!(d.press(355.0, 297.5, 0.0));
+        for k in 1..=12 {
+            d.drag(355.0 - 10.0 * k as f32, 297.5, 0.05 * k as f32);
+        }
+        assert_eq!(d.release(0.6), droplet::OPEN);
+        d.fade();
+        let (mut fading, mut last) = (0.0f32, 1.0f32);
+        for _ in 0..200 {
+            d.step(frame);
+            if d.phase == droplet::FADE {
+                fading += frame;
+                assert!(d.alpha() <= last);
+                last = d.alpha();
+            }
+            if d.phase == droplet::HIDDEN {
+                break;
+            }
+        }
+        assert_eq!(d.phase, droplet::HIDDEN);
+        assert!(fading > 0.17, "on the pour's own progress at frames of {frame}: {fading} s");
+    }
+}
+
+#[test]
+fn on_the_handset_the_closing_waits_for_the_app_under_it_to_hand_over_a_frame() {
+    // display-agent-13: what is given back around the liquid comes from the app's surface,
+    // which holds the agent's last frame until the app now in front hands one over
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let tick = |d: &mut Display, p: &mut Phone, title: &str, n: usize| {
+        for _ in 0..n {
+            p.now += 16_700_000;
+            sync_titled(d, p, title, isle);
+        }
+    };
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    tick(&mut d, &mut p, "Home", 40);
+    // the agent's page in front
+    tick(&mut d, &mut p, "AGENT", 1);
+    p.surface.fill(0xff20_2020);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    tick(&mut d, &mut p, "AGENT", 30);
+    assert_eq!(p.pixel(100, 1200), 0xff20_2020, "the agent's page");
+    // it leaves: Home is in front but has drawn nothing yet. The closing is held whole (the
+    // agent's tone over all), never the agent's stale page given back around a liquid running in
+    // (x 20: 350 in from the key's edge, which a liquid running in leaves within 17 ms)
+    tick(&mut d, &mut p, "Home", 1);
+    assert_eq!(p.pixel(20, 1200), 0xffd8_d7d0, "whole, in the agent's tone");
+    tick(&mut d, &mut p, "Home", 1);
+    assert_eq!(p.pixel(20, 1200), 0xffd8_d7d0, "held: no frame of Home's yet");
+    // Home's frame: the closing runs from this instant, and Home is what it gives back
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    tick(&mut d, &mut p, "Home", 10);
+    assert_eq!(p.pixel(100, 1200), 0xfff3_f2ed, "Home, where the liquid has left");
+    // without a frame it waits two panel frames at most
+    tick(&mut d, &mut p, "AGENT", 2);
+    p.surface.fill(0xff20_2020);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    tick(&mut d, &mut p, "AGENT", 30);
+    tick(&mut d, &mut p, "Home", 12);
+    assert_eq!(p.pixel(100, 1200), 0xff20_2020, "it ran in all the same");
+}
+
+#[test]
+fn on_the_handset_the_pour_is_printed_once_a_panel_frame() {
+    // display-agent-11: every request settles the droplet; while it pours it is printed at most
+    // once in a panel frame, not at each
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, isle);
+    }
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..14 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 20, 595, true);
+    }
+    finger(&mut d, &mut p, 452, 595, false);
+    // (below the band and the edge, which are printed on their own)
+    let below = |p: &Phone| p.screen[(300 * W) as usize..(H * W) as usize].to_vec();
+    p.now += 16_700_000;
+    sync_island(&mut d, &mut p, isle);
+    let a = below(&p);
+    p.now += 4_000_000;
+    sync_island(&mut d, &mut p, isle);
+    assert!(a == below(&p), "not printed twice in one panel frame");
+    // and the print held back is made as soon as it may be (15 ms after the last), not on the
+    // timer's next 16 ms from this pass (prints 20 ms apart)
+    let next = d.next_tick_ms(p.now, true).unwrap();
+    assert!(next <= 11, "the held print is due in {next} ms");
+    p.now += 12_700_000;
+    sync_island(&mut d, &mut p, isle);
+    assert!(a != below(&p), "printed again on the next");
+}
+
+#[test]
+fn on_the_handset_the_band_printed_between_two_pour_frames_keeps_the_pour_over_it() {
+    // review of display-agent-11: the band (and the edge) is printed at every pass while the
+    // edge is on, its rows given back from the app's surface. The pour over them is printed at
+    // most once a panel frame: the band's own print must lay the liquid over its rows again, or
+    // the app shows through the top of the pour until the next frame
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, isle);
+    }
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..14 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 20, 595, true);
+    }
+    finger(&mut d, &mut p, 452, 595, false);
+    // the pour fills the screen, the band's rows with it
+    for _ in 0..30 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, isle);
+    }
+    assert!(p.pixel(20, 1200) != 0xfff3_f2ed, "pouring, the screen nearly filled");
+    let app = |p: &Phone| (BAND_H..ui::edge::ROWS).filter(|&y| p.pixel(300, y) == 0xfff3_f2ed).count();
+    assert_eq!(app(&p), 0, "poured over the band's rows");
+    // a pass 4 ms later: the band is printed, the pour is not (once a panel frame)
+    p.now += 4_000_000;
+    sync_island(&mut d, &mut p, isle);
+    assert_eq!(app(&p), 0, "the app never shows through the top of the pour");
+}
+
+#[test]
+fn on_the_handset_what_a_release_starts_begins_at_the_lift() {
+    // display-agent-14: the pour starts at the finger's lift, not at the last pass before it
+    // (the time between, up to 50 ms, was given to its first frame)
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, isle);
+    }
+    // a flick, 20 in a frame (1200 px/s), 60 in; let go 40 ms after the last move
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..=3 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 40, 595, true);
+    }
+    p.now += 40_000_000;
+    finger(&mut d, &mut p, 592, 595, false);
+    let ev = sync_island(&mut d, &mut p, isle).arg;
+    assert_eq!(ev & EV_AGENT_OPEN, EV_AGENT_OPEN, "flicked open");
+    // the liquid stood 75 in (150 device px): at the lift it is still about there, not 40 ms on
+    // into its pour (which would have it 150 in)
+    assert!(p.pixel(720 - 140, 595) != 0xfff3_f2ed, "the liquid, 70 in");
+    assert_eq!(p.pixel(720 - 200, 595), 0xfff3_f2ed, "the app, 100 in: the pour has only begun");
+}
+
+#[test]
+fn the_liquid_comes_to_rest_without_a_last_jump() {
+    // display-agent-16: at rest within 0.01 px, not within 0.002 of its place along the edge
+    // (0.6 px at 297.5)
+    use ui::droplet;
+    let mut d = rested();
+    assert!(d.press(350.0, 297.5, 0.0));
+    d.drag(350.0, 357.5, 0.1);
+    assert_eq!(d.release(0.1), droplet::NOTHING);
+    let (mut last, mut jump) = (d.middle(), 0.0f32);
+    for _ in 0..500 {
+        d.step(0.004);
+        let m = d.middle();
+        if m != last {
+            jump = (m - last).abs();
+        }
+        last = m;
+    }
+    assert_eq!(last, 297.5);
+    assert!(jump < 0.02, "the last step to rest: {jump}");
+}
+
+#[test]
+fn the_edge_comes_into_view_on_the_strong_ease_out() {
+    // display-agent-17: the owner's rule overrides os/edge.js's smoothstep in the port: on
+    // (0.2, 0, 0, 1) over its 0.45 s it is half in after a fifth of it (smoothstep: 0.13)
+    let mut e = ui::edge::Edge::new();
+    e.start();
+    e.phase = ui::edge::LISTENING;
+    let mut last = e.shown();
+    assert_eq!(last, 0.0);
+    for k in 1..=30 {
+        e.step(1.0 / 60.0);
+        assert!(e.shown() >= last);
+        last = e.shown();
+        if k == 6 {
+            assert!(last > 0.45, "{last}");
+        }
+    }
+    assert!(last >= 0.999);
+}
+
+#[test]
+fn called_back_while_it_leaves_it_turns_round_where_it_is() {
+    // display-agent-19: agent.js `out.to(G().out)` keeps the spring's place and speed
+    use ui::droplet;
+    let mut d = rested();
+    d.hide();
+    steps(&mut d, 40);
+    let r0 = d.reach_at(297.5);
+    assert!(r0 > 3.0 && r0 < 12.0, "on its way into the edge: {r0}");
+    d.show();
+    assert_eq!(d.phase, droplet::SHOWN);
+    let mut least = r0;
+    for _ in 0..100 {
+        d.step(0.004);
+        least = least.min(d.reach_at(297.5));
+        assert!(d.reach_at(297.5) > 0.0, "never snapped back into the edge");
+    }
+    assert!(r0 - least < r0, "{r0} {least}");
+    assert!((d.reach_at(297.5) - 15.0).abs() < 3.0, "out again: {}", d.reach_at(297.5));
+}
+
+#[test]
+fn it_swells_when_the_agent_has_answered_and_a_tap_kicks_it() {
+    // display-agent-20: agent.js `hint` (plateau + 10 on 0.4/1 and back, with a beckon),
+    // `onTap` (a kick of 1.4 beckons), and the first beckon 1.4 s after it appears
+    use ui::{droplet, Droplet};
+    // the first beckon
+    let mut d = Droplet::new();
+    d.show();
+    steps(&mut d, 1300);
+    let rest = d.reach_at(297.5);
+    let mut most = 0.0f32;
+    for _ in 0..50 {
+        d.step(0.004);
+        most = most.max(d.reach_at(297.5));
+    }
+    assert!(most > rest + 3.0, "it beckons 1.4 s after it came: {rest} {most}");
+    // answered: the plateau swells by 10 (5 a side) and back, beside a twin that was not told
+    let (mut d, mut twin) = (rested(), rested());
+    let edge = 297.5 + 23.0 + 20.0;
+    d.set_answered(true);
+    let mut most = 0.0f32;
+    for _ in 0..100 {
+        d.step(0.004);
+        twin.step(0.004);
+        most = most.max(d.reach_at(edge) - twin.reach_at(edge));
+    }
+    assert!(most > 3.0, "it swells: {most}");
+    steps(&mut d, 2000);
+    steps(&mut twin, 2000);
+    // (told again, it has answered already: nothing more)
+    d.set_answered(true);
+    steps(&mut d, 200);
+    steps(&mut twin, 200);
+    assert!((d.reach_at(edge) - twin.reach_at(edge)).abs() < 0.3, "and back, once: {} {}", d.reach_at(edge), twin.reach_at(edge));
+    // a tap: kicked in
+    let mut d = rested();
+    let rest = d.reach_at(297.5);
+    assert!(d.press(352.0, 297.5, 0.0));
+    assert_eq!(d.release(0.08), droplet::NOTHING);
+    let mut most = 0.0f32;
+    for _ in 0..40 {
+        d.step(0.004);
+        most = most.max(d.reach_at(297.5));
+    }
+    assert!(most > rest + 4.0, "a tap kicks it: {rest} {most}");
 }
 
 #[test]

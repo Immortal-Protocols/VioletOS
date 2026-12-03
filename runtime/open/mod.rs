@@ -1933,9 +1933,13 @@ impl Runtime {
     /// as Display routes them, to the app in front.
     fn drain_touch(&mut self) {
         while self.focused && self.ring.signalled {
+            // (the ring carries no time: a batch that waited behind a frame is spread back at
+            // the controller's pace, so the Home gesture reads the finger's own speed)
+            let prev = self.ring.last_ns;
             let (reports, n) = self.ring.take(false);
-            for &(x, y, down) in &reports[..n] {
-                self.touch(x, y, down);
+            let now = sys::now_ns();
+            for (k, &(x, y, down)) in reports[..n].iter().enumerate() {
+                self.touch_at(x, y, down, app_motion::report_time(prev, now, k, n));
             }
             if n < TOUCH_REPORTS {
                 break;

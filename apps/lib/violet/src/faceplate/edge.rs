@@ -93,6 +93,9 @@ impl Default for Memory {
     }
 }
 
+/// How long the edge takes to come into view (os/edge.js `born`, 0.45 s), on the ease-out.
+const BORN_S: f32 = 0.45;
+
 /// `x²(3 − 2x)` on 0 … 1 (`smooth` in os/edge.js).
 pub fn smooth(x: f32) -> f32 {
     super::spring::smoothstep(0.0, 1.0, x)
@@ -251,7 +254,7 @@ impl Edge {
     pub fn step(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.05);
         self.t += dt;
-        self.born = (self.born + dt / 0.45).min(1.0);
+        self.born = (self.born + dt / BORN_S).min(1.0);
         if self.phase == Phase::Idle {
             return;
         }
@@ -294,13 +297,20 @@ impl Edge {
         }
     }
 
+    /// How far it has come into view, 0 to 1: its BORN_S clock on the design's ease-out
+    /// (0.2, 0, 0, 1), strong from the first frame. (os/edge.js has smoothstep here, a slow
+    /// symmetric start; the owner's rule for motion overrides it in the port, 3 December.)
+    pub fn shown(&self) -> f32 {
+        super::spring::ease(self.born)
+    }
+
     /// Draw the rows with the field's top left at (0, top) in logical pixels: filled circles,
     /// `accent` at the left, `ink` (the print of what lies under them, `ink-1`) at the right.
     pub fn draw(&self, cv: &mut Canvas, top: f32, accent: Color, ink: Color) {
         if self.phase == Phase::Idle {
             return;
         }
-        let show = smooth(self.born);
+        let show = self.shown();
         let Rows { min, max, .. } = self.rows;
         for sd in 0..2 {
             let color = if sd == 0 { accent } else { ink };
@@ -535,5 +545,29 @@ mod tests {
         let mut cv = Canvas::new(720, 128);
         e.draw(&mut cv, 0.0, ACCENT, INK);
         assert!(cv.px.iter().any(|p| p & 0x00ff_ffff != 0));
+    }
+
+    #[test]
+    fn it_comes_into_view_on_the_strong_ease_out_not_smoothstep() {
+        // the owner's rule (3 December): no symmetric ease-in-out. On (0.2, 0, 0, 1) it is half
+        // in after a fifth of its 0.45 s and wholly in at the end, rising every frame
+        let mut e = Edge::with(360.0, RADIUS);
+        e.phase = Phase::Listening;
+        e.start();
+        let mut last = e.shown();
+        assert!(last < 1e-6, "{last}");
+        let mut at_100ms = 0.0;
+        for k in 1..=30 {
+            e.step(1.0 / 60.0);
+            let s = e.shown();
+            assert!(s >= last, "it never goes back: {last} {s}");
+            if k == 6 {
+                // 100 ms: smoothstep has only 0.13 here
+                at_100ms = s;
+            }
+            last = s;
+        }
+        assert!(at_100ms > 0.45, "half in within a fifth of its time: {at_100ms}");
+        assert!(e.shown() >= 0.999, "{}", e.shown());
     }
 }

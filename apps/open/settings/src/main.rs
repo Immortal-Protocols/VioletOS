@@ -290,26 +290,100 @@ impl App {
 }
 
 /// A page drawn back by the finger from the left edge (Faceplate round 21, pane.js; as
-/// Notes does): it follows the finger one to one, the wrong way it resists; let go, it
-/// leaves when its momentum points past half the width; it glides there (round 27).
+/// Notes does): it follows the finger one to one from where it stood, the slop taken out, the
+/// wrong way it resists; let go, it leaves when its momentum points past half the width, and
+/// glides there with the hand's speed.
+#[derive(Default)]
 struct EdgeDrag {
-    /// Where a finger came down in the strip at the left edge, on a page that can go back.
+    /// Where a finger came down in the strip at the left edge, on a page that can go back
+    /// (logical px).
     from: Option<(f32, f32)>,
-    /// The page's left edge, in the panel's pixels, while it is held; with its trail of
-    /// (time, finger x in logical pixels) for the speed.
+    /// The page's left edge, in the panel's pixels, while it is held.
     at: Option<f32>,
-    trail: Vec<(Instant, f32)>,
+    /// Where the page stood when the finger took it (panel px: 0, or where a page on its way
+    /// was caught), and the slop taken out once the drag was recognised (logical px).
+    start: f32,
+    ox: Option<f32>,
+    /// It was caught on its way; and whether the finger has moved it since.
+    caught: bool,
+    moved: bool,
+    /// The finger's samples by the touch's own times (gesture.js Tracker).
+    trail: violet::faceplate::spring::Tracker,
 }
 
 impl EdgeDrag {
-    /// How fast the finger went over the last 100 ms (gesture.VELOCITY_WINDOW), logical px/s.
-    fn speed(&self) -> f32 {
-        use violet::faceplate::tokens::gesture;
-        let window = Duration::from_millis(gesture::VELOCITY_WINDOW as u64);
-        let Some(&(last, x1)) = self.trail.last() else { return 0.0 };
-        let Some(&(first, x0)) = self.trail.iter().find(|(at, _)| last.duration_since(*at) <= window) else { return 0.0 };
-        let dt = last.duration_since(first).as_secs_f32();
-        if dt > 0.0 { (x1 - x0) / dt } else { 0.0 }
+    /// The finger at (lx, ly) logical px, at `t_us`: the page's new left edge (panel px) once
+    /// it is the finger's, else None.
+    fn follow(&mut self, lx: f32, ly: f32, t_us: u64) -> Option<f32> {
+        use violet::faceplate::{spring::rubberband, tokens::gesture, SCALE};
+        let (sx, sy) = self.from?;
+        let (dx, dy) = (lx - sx, ly - sy);
+        self.trail.add(t_us, lx, ly);
+        self.moved |= dx.hypot(dy) > gesture::SLOP;
+        let ox = match self.ox {
+            Some(ox) => ox,
+            None if dx > gesture::SLOP && dx > dy.abs() => *self.ox.insert(gesture::SLOP.min(dx)),
+            None => {
+                // another way past the slop: it is not the edge's (gesture.js drag, axis x)
+                if dx.hypot(dy) > gesture::SLOP {
+                    self.from = None;
+                }
+                return None;
+            }
+        };
+        let v = self.start / SCALE + dx - ox;
+        let v = if v < 0.0 { rubberband(v, violet::W as f32 / SCALE) } else { v };
+        self.at = Some(v * SCALE);
+        self.at
+    }
+
+    /// Let go at `at` (panel px): whether the page leaves, and the speed it goes with
+    /// (logical px a second). Caught on its way and let go without moving it, it goes on to
+    /// its place.
+    fn release(&mut self, at: f32) -> (bool, f32) {
+        use violet::faceplate::{interactions::push, spring::project, tokens::gesture, SCALE};
+        if self.caught && !self.moved {
+            return (false, 0.0);
+        }
+        let speed = self.trail.velocity().0;
+        let w = violet::W as f32 / SCALE;
+        (at / SCALE + project(speed, gesture::DECELERATION_FAST) > w * push::DISMISS, speed)
+    }
+}
+
+/// A page on its way from the right or back to it, drawn over the page under it: its left
+/// edge (panel px) on the one movement (spring::Glide), and whether the page on top is the one
+/// the app shows (it arrives, or comes back) or the one under it (the top one leaves).
+struct Slide {
+    x: violet::faceplate::spring::Glide,
+    on_top: bool,
+}
+
+impl Slide {
+    fn arrive(from: f32, speed: f32, now: Instant) -> Self {
+        let mut x = violet::faceplate::spring::Glide::at(from);
+        x.to(0.0, true, speed, now);
+        Slide { x, on_top: true }
+    }
+    fn leave(from: f32, speed: f32, now: Instant) -> Self {
+        let mut x = violet::faceplate::spring::Glide::at(from);
+        x.to(violet::W as f32, false, speed, now);
+        Slide { x, on_top: false }
+    }
+    /// The page arriving is sent back at once: the same movement turns, with the speed it has.
+    fn turn_back(&mut self, now: Instant) {
+        self.on_top = false;
+        self.x.to(violet::W as f32, false, 0.0, now);
+    }
+    /// A finger at `lx` (logical px) on the strip at the left edge of a page that arrives or
+    /// comes back: it is caught where it is (its left edge, panel px).
+    fn catch(&mut self, lx: f32) -> Option<f32> {
+        use violet::faceplate::{tokens::gesture, SCALE};
+        let left = self.x.value / SCALE;
+        (self.on_top && lx >= left && lx < left + gesture::EDGE_WIDTH).then(|| {
+            self.x.set(self.x.value);
+            self.x.value
+        })
     }
 }
 
@@ -359,64 +433,74 @@ fn main() {
             Section::Updates => app.updates.draw(c, &fonts),
         }
     };
-    // A page from the right, and back (Faceplate round 27, the one movement): the page glides,
-    // x(t) = 1 − e^(−t / tau), tau 0.085 s coming in and 0.07 s going out (spring::Glide),
-    // full speed at the first frame and never past its place; what lies under it gives way
-    // the other way by 0.3 of its travel (interactions.push.under). One frame for each frame
-    // of the panel.
-    let slide = |screen: &mut Screen, c: &mut Canvas, from: &Canvas, to: &Canvas, push: bool| {
-        use violet::faceplate::{interactions, spring::Glide};
-        let (w, h) = (violet::W, violet::H);
-        // the page's left edge, in device pixels: from the right edge in, or out to it
-        let mut x = Glide::at(if push { w as f32 } else { 0.0 });
-        x.to(if push { 0.0 } else { w as f32 }, push, 0.0, Instant::now());
-        let (page, under) = if push { (to, from) } else { (from, to) };
-        loop {
-            x.advance(Instant::now());
-            let split = (x.value.round().max(0.0) as usize).min(w);
-            let shift = ((w - split) as f32 * interactions::push::UNDER).round() as usize;
-            for y in 0..h {
-                let row = y * w;
-                c.px[row..row + split].copy_from_slice(&under.px[row + shift..row + shift + split]);
-                c.px[row + split..row + w].copy_from_slice(&page.px[row..row + w - split]);
-            }
-            screen.show_all(c);
-            if !x.moving() {
-                break;
-            }
-            if screen.wait_vsync().is_none() {
-                std::thread::sleep(Duration::from_millis(16));
-            }
-        }
-    };
-    let mut edge = EdgeDrag { from: None, at: None, trail: Vec::new() };
-    let mut from_buf = Canvas::new(violet::W, violet::H);
-    let mut to_buf = Canvas::new(violet::W, violet::H);
+    // A page from the right, and back (spring::Glide, the one movement): it is drawn one frame
+    // at a time in the loop, so the touches go on being read while it moves; what lies under it
+    // gives way the other way by 0.3 of its travel (interactions.push.under). `top` is the
+    // page that moves, `under` the one it moves over.
+    let mut slide: Option<Slide> = None;
+    let mut edge = EdgeDrag::default();
+    let mut top = Canvas::new(violet::W, violet::H);
+    let mut under = Canvas::new(violet::W, violet::H);
     let mut last_section = app.section;
     let mut dirty = true;
     let mut last_poll = Instant::now();
     let mut wifi_poll = Instant::now();
     loop {
-        if dirty {
-            if app.section != last_section && (last_section == Section::Menu || app.section == Section::Menu) {
-                let push = last_section == Section::Menu;
-                from_buf.px.copy_from_slice(&c.px);
-                draw(&mut to_buf, &app);
-                slide(&mut screen, &mut c, &from_buf, &to_buf, push);
-                c.px.copy_from_slice(&to_buf.px);
-                last_section = app.section;
-            } else if let Some(push) = app.menu.take_slide().filter(|_| app.section == Section::Menu) {
-                // a page of Settings arrives from the right and leaves to the right
-                from_buf.px.copy_from_slice(&c.px);
-                draw(&mut to_buf, &app);
-                slide(&mut screen, &mut c, &from_buf, &to_buf, push);
-                c.px.copy_from_slice(&to_buf.px);
+        if dirty || slide.is_some() {
+            let now = Instant::now();
+            let asked = if !dirty {
+                None
+            } else if app.section != last_section && (last_section == Section::Menu || app.section == Section::Menu) {
+                Some(last_section == Section::Menu)
             } else {
-                draw(&mut c, &app);
-                screen.show_all(&c);
-                last_section = app.section;
+                // a page of Settings arrives from the right and leaves to the right
+                app.menu.take_slide().filter(|_| app.section == Section::Menu)
+            };
+            match (asked, slide.as_mut()) {
+                // the page that is arriving is sent back: it turns where it is
+                (Some(false), Some(s)) if s.on_top => {
+                    draw(&mut under, &app);
+                    s.turn_back(now);
+                }
+                (Some(push), _) => {
+                    if push {
+                        under.px.copy_from_slice(&c.px);
+                        draw(&mut top, &app);
+                        slide = Some(Slide::arrive(violet::W as f32, 0.0, now));
+                    } else {
+                        top.px.copy_from_slice(&c.px);
+                        draw(&mut under, &app);
+                        slide = Some(Slide::leave(0.0, 0.0, now));
+                    }
+                }
+                // what the app shows changed while a page moves: that page is drawn again
+                (None, Some(s)) if dirty => draw(if s.on_top { &mut top } else { &mut under }, &app),
+                _ => {}
             }
-            dirty = false;
+            last_section = app.section;
+            match slide.as_mut() {
+                Some(s) => {
+                    s.x.advance(now);
+                    compose(&mut c, &top, &under, s.x.value.clamp(0.0, violet::W as f32));
+                    screen.show_all(&c);
+                    // at rest the screen is the page the app shows: drawn whole once more
+                    dirty = !s.x.moving();
+                    if dirty {
+                        slide = None;
+                    }
+                }
+                // a page the finger holds stays where the finger has it
+                None if edge.at.is_some() => {
+                    compose(&mut c, &top, &under, edge.at.unwrap_or(0.0));
+                    screen.show_all(&c);
+                    dirty = false;
+                }
+                None => {
+                    draw(&mut c, &app);
+                    screen.show_all(&c);
+                    dirty = false;
+                }
+            }
         }
         if (app.section == Section::Menu && app.menu.animating()) || (app.section == Section::Bluetooth && app.bt.moving()) {
             // a thumb is on its way: one frame at a time until it rests
@@ -433,7 +517,7 @@ fn main() {
                 dirty = true;
             }
         }
-        let timeout = if dirty { violet::frame::due() } else if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
+        let timeout = if dirty || slide.is_some() { violet::frame::due() } else if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
         let timeout = app.menu.wait().filter(|_| app.section == Section::Menu).map_or(timeout, |w| w.min(timeout));
         let mut next = match events.recv_timeout(timeout) {
             Ok(e) => Some(e),
@@ -456,64 +540,70 @@ fn main() {
                 }
                 dirty = true;
             } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
-                use violet::faceplate::{interactions::push, spring::{project, rubberband, Glide}, tokens::gesture, SCALE};
+                use violet::faceplate::{tokens::gesture, SCALE};
                 app.menu.stamp = e.t_us;
+                let now = Instant::now();
+                let t_us = violet::faceplate::scroll::stamp(e.t_us, now);
                 let (lx, ly) = (e.x as f32 / SCALE, e.y as f32 / SCALE);
+                let deep = app.section == Section::Menu && app.menu.deep();
                 if e.kind == TOUCH_DOWN {
-                    edge.from = (app.section == Section::Menu && app.menu.deep() && lx < gesture::EDGE_WIDTH).then_some((lx, ly));
-                    edge.at = None;
-                }
-                if let (TOUCH_MOVE, Some((sx, sy))) = (e.kind, edge.from) {
-                    let (dx, dy) = (lx - sx, ly - sy);
-                    if edge.at.is_none() && dx > gesture::SLOP && dx > dy.abs() {
-                        // the page lets go of the touch and follows the finger
-                        app.menu.cancel_touch();
-                        draw(&mut from_buf, &app);
-                        let st = app.status.clone();
-                        app.menu.draw_under(&mut to_buf, &st, &fonts);
-                        edge.trail.clear();
+                    edge = EdgeDrag::default();
+                    match slide.as_mut() {
+                        // a page on its way in (or back) is caught by the strip at its left
+                        // edge, where it is; the finger then carries it
+                        Some(s) if deep => {
+                            if let Some(x) = s.catch(lx) {
+                                slide = None;
+                                app.menu.cancel_touch();
+                                edge = EdgeDrag { from: Some((lx, ly)), at: Some(x), start: x, ox: Some(0.0), caught: true, ..EdgeDrag::default() };
+                                edge.trail.start(t_us, lx, ly);
+                                compose(&mut c, &top, &under, x);
+                                screen.show_all(&c);
+                                next = events.try_recv().ok();
+                                continue;
+                            }
+                        }
+                        Some(_) => {}
+                        None if deep && lx < gesture::EDGE_WIDTH => {
+                            edge.from = Some((lx, ly));
+                            edge.trail.start(t_us, lx, ly);
+                            // the page and the one under it are drawn now, while nothing moves,
+                            // so the first frame of the drag is only put together
+                            let st = app.status.clone();
+                            app.menu.draw_unpressed(&mut top, &st, &fonts);
+                            app.menu.draw_under(&mut under, &st, &fonts);
+                        }
+                        None => {}
                     }
-                    if edge.at.is_some() || (dx > gesture::SLOP && dx > dy.abs()) {
-                        let x = if dx < 0.0 { rubberband(dx, violet::W as f32 / SCALE) } else { dx };
-                        edge.at = Some(x * SCALE);
-                        edge.trail.push((Instant::now(), lx));
-                        compose(&mut c, &from_buf, &to_buf, x * SCALE);
+                }
+                if let (TOUCH_MOVE, Some(_)) = (e.kind, edge.from) {
+                    let held = edge.at.is_some();
+                    if let Some(at) = edge.follow(lx, ly, t_us) {
+                        if !held {
+                            // the page lets go of the touch and follows the finger
+                            app.menu.cancel_touch();
+                        }
+                        compose(&mut c, &top, &under, at);
                         screen.show_all(&c);
                         next = events.try_recv().ok();
                         continue;
                     }
                 }
                 if let (TOUCH_UP, Some(at)) = (e.kind, edge.at) {
-                    edge.from = None;
-                    edge.at = None;
-                    let speed = edge.speed();
-                    let w = violet::W as f32;
-                    let leave = at / SCALE + project(speed, gesture::DECELERATION_FAST) > w / SCALE * push::DISMISS;
-                    // let go far enough: the page goes, and that is felt (pane.js)
+                    edge.trail.add(t_us, lx, ly);
+                    let (leave, speed) = edge.release(at);
+                    edge = EdgeDrag::default();
+                    // let go far enough: the page goes, and that is felt (pane.js); it glides
+                    // out (closing) or back (opening) from where it is, at the hand's speed
                     if leave {
                         violet::faceplate::feel::haptic("tick");
-                    }
-                    // round 27: let go, the page glides out (closing) or back (opening); a hand
-                    // faster than the curve begins shortens it, so nothing jumps and nothing
-                    // passes its place (the bouncing `push.thrown` is gone)
-                    let mut m = Glide::at(at);
-                    m.to(if leave { w } else { 0.0 }, !leave, speed * SCALE, Instant::now());
-                    loop {
-                        m.advance(Instant::now());
-                        compose(&mut c, &from_buf, &to_buf, m.value.clamp(0.0, w));
-                        screen.show_all(&c);
-                        if !m.moving() {
-                            break;
-                        }
-                        if screen.wait_vsync().is_none() {
-                            std::thread::sleep(Duration::from_millis(16));
-                        }
-                    }
-                    if leave {
                         app.menu.back();
                         let _ = app.menu.take_slide();
+                        last_section = app.section;
+                        slide = Some(Slide::leave(at, speed * SCALE, now));
+                    } else {
+                        slide = Some(Slide::arrive(at, speed * SCALE, now));
                     }
-                    dirty = true;
                     next = events.try_recv().ok();
                     continue;
                 }
@@ -556,6 +646,58 @@ mod preview {
             passcode: true,
             update_ready: false,
         }
+    }
+
+    /// A page drawn back by the edge follows from where it stood, the slop taken out; its
+    /// speed is read from the touch's own times; caught on its way and let go still, it goes
+    /// on to its place.
+    #[test]
+    fn the_edge_drag_takes_the_slop_out_and_reads_the_touch_times() {
+        use violet::faceplate::SCALE;
+        let mut e = EdgeDrag { from: Some((10.0, 400.0)), ..EdgeDrag::default() };
+        e.trail.start(0, 10.0, 400.0);
+        assert_eq!(e.follow(16.0, 401.0, 16_000), None, "under the slop");
+        let at = e.follow(40.0, 402.0, 32_000).unwrap();
+        assert!((at / SCALE - 20.0).abs() < 1e-3, "{}", at / SCALE);
+        let at = e.follow(110.0, 402.0, 64_000).unwrap();
+        assert!((at / SCALE - 90.0).abs() < 1e-3);
+        // 100 logical px in 64 ms, read from the stamps, not from when they were handled
+        e.trail.add(64_000, 110.0, 402.0);
+        let (leave, speed) = e.release(at);
+        assert!((speed - 100.0 / 0.064).abs() < 1.0 && leave, "{speed}");
+        // a vertical start is not the edge's, even if it turns sideways later
+        let mut e = EdgeDrag { from: Some((10.0, 400.0)), ..EdgeDrag::default() };
+        assert_eq!(e.follow(12.0, 430.0, 16_000), None);
+        assert_eq!(e.follow(60.0, 432.0, 32_000), None);
+        // caught on its way in at 200 panel px and let go still: on to its place
+        let mut s = Slide::arrive(violet::W as f32, 0.0, Instant::now());
+        s.x.set(200.0);
+        s.x.to(0.0, true, 0.0, Instant::now());
+        assert_eq!(s.catch(50.0), None, "away from its edge");
+        let x = s.catch(105.0).expect("on its edge");
+        assert!(x == 200.0 && !s.x.moving());
+        let mut e = EdgeDrag { from: Some((105.0, 400.0)), at: Some(x), start: x, ox: Some(0.0), caught: true, ..EdgeDrag::default() };
+        e.trail.start(0, 105.0, 400.0);
+        e.follow(106.0, 400.0, 16_000);
+        assert_eq!(e.release(e.at.unwrap()), (false, 0.0));
+        // a page leaving cannot be caught: the app already shows the one under it
+        let mut s = Slide::leave(100.0, 0.0, Instant::now());
+        assert_eq!(s.catch(55.0), None);
+    }
+
+    /// A page sent back while it still arrives turns where it is, with the speed it has.
+    #[test]
+    fn a_page_sent_back_on_its_way_turns_with_its_speed() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let mut s = Slide::arrive(violet::W as f32, 0.0, t0);
+        let t1 = t0 + Duration::from_millis(80);
+        let at = s.x.advance(t1);
+        s.turn_back(t1);
+        assert!(!s.on_top && s.x.target == violet::W as f32);
+        // it carries on a moment the way it was going, then turns: no jump, no stop
+        let next = s.x.advance(t1 + Duration::from_millis(8));
+        assert!(next < at && at - next < 40.0, "{at} {next}");
     }
 
     #[test]

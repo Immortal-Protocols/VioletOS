@@ -171,6 +171,8 @@ struct Touch {
     slid: bool,
     /// The tray's height or the list's place when the finger came down.
     from: f32,
+    /// The slop taken out once the tray's drag was recognised (so it does not jump).
+    ox: f32,
     trail: Trail,
 }
 
@@ -216,7 +218,10 @@ pub struct Maps {
     /// The tray's height: a sheet, so it opens and closes on the one movement of round 27
     /// (`spring::Glide`), rising opening and falling closing, a throw shortening it.
     tray: glides::Glide,
-    scroll: Sprung,
+    /// The list of what a search or a layer finds: the shared list physics (fp::scroll, as
+    /// Music, Notes, the Store and Pixels): one to one under the finger with the slop taken
+    /// out, a throw that slows by UIScrollView's 0.998 at full speed, rubber past its ends.
+    scroll: fp::scroll::Scroller,
     /// The places the layer shows (indices of sites) and the same as spots of the ground.
     shown: Vec<usize>,
     spots: Vec<Spot>,
@@ -272,7 +277,7 @@ impl Maps {
             offer: Default::default(),
             grown: Sprung::at(0.0, &named::SNAP, 0.002),
             tray: glides::Glide::at(PEEK),
-            scroll: Sprung::at(0.0, &named::SETTLE, 0.2),
+            scroll: fp::scroll::Scroller::new(1.0, 0.0),
             shown: Vec::new(),
             spots: Vec::new(),
             gathering: Gathering::default(),
@@ -572,8 +577,12 @@ impl Maps {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
         let mut moving = false;
-        for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown, &mut self.scroll] {
+        for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown] {
             moving |= sprung.advance(now);
+        }
+        if self.scroll.moving() {
+            self.scroll.step(now);
+            moving = true;
         }
         if self.tray.moving() {
             self.tray.advance(now);
@@ -1024,7 +1033,7 @@ impl Maps {
         }
         let (row, caption) = (self.row(), parts::caption_style());
         for (i, &index) in results.iter().enumerate() {
-            let y = list_top + i as f32 * (row + layout::SEAM) - self.scroll.value();
+            let y = list_top + i as f32 * (row + layout::SEAM) - self.scroll.offset();
             if y + row < list_top || y > foot {
                 continue;
             }
@@ -1071,6 +1080,7 @@ impl Maps {
     pub fn down(&mut self, x: f32, y: f32, now: Instant) {
         let top = self.tray_top();
         let mut from = 0.0;
+        let mut caught = false;
         // while the list is open a touch on it is for a row; anywhere else it closes the list
         // without choosing and goes on to what it touches, as fp-menu's pointerdown outside does
         // (on the pen: closed and opened again)
@@ -1125,12 +1135,15 @@ impl Maps {
             } else if y >= list_top && y < foot && results.is_empty() && !self.query.trim().is_empty() {
                 if parts::offer_hit(x, y, layout::MARGIN, list_top, parts::FULL) { Hold::Offer } else { Hold::Nothing }
             } else if y >= list_top && y < foot {
-                from = self.scroll.value();
-                self.scroll.set(from);
+                // a list still moving is caught where it is: that touch presses nothing
+                let (_, _, most) = self.list_window(results.len());
+                self.scroll.resize(foot - list_top, most);
+                caught = self.scroll.down(y, fp::scroll::stamp(0, now), now);
+                from = self.scroll.offset();
                 let pitch = self.row() + layout::SEAM;
                 let at = y - list_top + from;
                 let row = (at / pitch) as usize;
-                Hold::List((at >= 0.0 && at - row as f32 * pitch < self.row() && row < results.len() && x >= layout::MARGIN && x < WIDTH - layout::MARGIN).then_some(row))
+                Hold::List((!caught && at >= 0.0 && at - row as f32 * pitch < self.row() && row < results.len() && x >= layout::MARGIN && x < WIDTH - layout::MARGIN).then_some(row))
             } else {
                 Hold::Nothing
             }
@@ -1140,7 +1153,7 @@ impl Maps {
         if let Some(feel) = key_feel(hold) {
             fp::feel::haptic(feel);
         }
-        self.touch = Some(Touch { hold, start: (x, y), last: (x, y), way: 0.0, slid: false, from, trail: Trail::default() });
+        self.touch = Some(Touch { hold, start: (x, y), last: (x, y), way: 0.0, slid: caught, from, ox: 0.0, trail: Trail::default() });
     }
 
     pub fn moved(&mut self, x: f32, y: f32, now: Instant) {
@@ -1161,20 +1174,24 @@ impl Maps {
                 }
             }
             Hold::Grab => {
-                touch.slid |= (y - touch.start.1).abs() > 4.0;
+                if !touch.slid && (y - touch.start.1).abs() > 4.0 {
+                    touch.slid = true;
+                    touch.ox = (y - touch.start.1).signum() * 4.0;
+                }
                 if touch.slid {
-                    self.tray.set((touch.from - (y - touch.start.1)).clamp(40.0, TRAY + 12.0));
+                    self.tray.set((touch.from - (y - touch.start.1 - touch.ox)).clamp(40.0, TRAY + 12.0));
                     touch.trail.push(now, x, y);
                 }
             }
             Hold::List(row) => {
                 touch.slid |= (y - touch.start.1).abs() > gesture::SLOP;
+                let t_us = fp::scroll::stamp(0, now);
                 if touch.slid {
-                    let (_, _, most) = self.list_window(self.results().len());
-                    self.scroll.set((touch.from - (y - touch.start.1)).clamp(0.0, most));
-                    touch.trail.push(now, x, y);
+                    // one to one with the finger, and it gives past its ends
+                    self.scroll.moved(y, t_us);
                     touch.hold = Hold::List(None);
                 } else {
+                    self.scroll.sample(y, t_us);
                     touch.hold = Hold::List(row);
                 }
             }
@@ -1263,16 +1280,12 @@ impl Maps {
                 }
             }
             Hold::List(row) => {
+                // let go: the list runs on by its momentum, or comes back from past an end
+                self.scroll.up(fp::scroll::stamp(0, now), now);
                 if let Some(site) = row.filter(|_| !touch.slid).and_then(|row| self.results().get(row).copied()) {
                     self.query.clear();
                     self.scroll.set(0.0);
                     self.pick(Some(site), true);
-                } else if touch.slid {
-                    if let Some((_, speed)) = touch.trail.speed(now) {
-                        let (_, _, most) = self.list_window(self.results().len());
-                        let to = (self.scroll.value() - project(speed, gesture::DECELERATION)).clamp(0.0, most);
-                        self.scroll.thrown(to, -speed, &named::SETTLE);
-                    }
                 }
             }
             Hold::Close => self.pick(None, false),
@@ -1576,6 +1589,50 @@ mod tests {
             least = least.min(maps.tray.advance(t1 + Duration::from_millis(ms)));
         }
         assert!(least >= PEEK && maps.tray.value == PEEK && !maps.tray.moving());
+    }
+
+    /// The list under the finger is the shared list physics: one to one with the slop taken
+    /// out, and let go moving it slows from the first frame (a decay, never a spring aimed
+    /// ahead that speeds it up after the finger has gone).
+    #[test]
+    fn the_list_follows_the_finger_and_a_throw_only_slows() {
+        let mut maps = town();
+        maps.settle(TRAY, 0.0);
+        let t0 = Instant::now();
+        maps.tray.advance(t0 + Duration::from_secs(2));
+        let (top, foot, most) = maps.list_window(maps.results().len());
+        assert!(most > 100.0, "{most}");
+        let y0 = (top + foot) / 2.0;
+        maps.down(200.0, y0, t0);
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        maps.moved(200.0, y0 - 6.0, ms(8));
+        assert_eq!(maps.scroll.offset(), 0.0, "under the slop");
+        maps.moved(200.0, y0 - 30.0, ms(16));
+        let first = maps.scroll.offset();
+        assert!(first > 0.0 && first < 30.0, "the slop is taken out: {first}");
+        for (n, dy) in [50.0, 70.0, 90.0].into_iter().enumerate() {
+            maps.moved(200.0, y0 - dy, ms(24 + 8 * n as u64));
+        }
+        let held = maps.scroll.offset();
+        assert!((held - (first + 60.0)).abs() < 0.5, "one to one: {held} {first}");
+        maps.up(200.0, y0 - 90.0, ms(48));
+        assert!(maps.scroll.moving());
+        // frame by frame, each step is no longer than the one before
+        let (mut last, mut step) = (held, f32::MAX);
+        for n in 1..30u64 {
+            maps.scroll.step(ms(48 + 16 * n));
+            let now = maps.scroll.offset();
+            assert!(now - last <= step + 0.01, "it sped up at frame {n}: {} after {step}", now - last);
+            step = now - last;
+            last = now;
+        }
+        // and drawn past its top it gives like rubber, not a hard stop
+        maps.scroll.set(0.0);
+        maps.down(200.0, y0, ms(1000));
+        maps.moved(200.0, y0 + 20.0, ms(1008));
+        maps.moved(200.0, y0 + 120.0, ms(1016));
+        let past = maps.scroll.offset();
+        assert!(past < 0.0 && past > -100.0, "{past}");
     }
 
     #[test]

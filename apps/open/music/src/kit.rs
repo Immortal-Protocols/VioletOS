@@ -131,15 +131,20 @@ pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, size: Size, 
 /// accent key is lit from its corner and grained as the look has it (round 25, `accentKey`).
 #[allow(clippy::too_many_arguments)]
 pub fn key_toned(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, size: Size, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
-    let travel = if pressed { press::TRAVEL } else { 0.0 };
-    parts::key_plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
-    key_in(cv, f, x, y, w, h, size, word, glyph, None, parts::key_tones(tone, pressed).1, pressed)
+    key_toned_moving(cv, f, x, y, w, h, size, word, glyph, tone, pressed, if pressed { press::TRAVEL } else { 0.0 })
 }
 
-/// The same key in tones of the caller's choosing (a key set into a box, a key that cannot be pressed).
+/// The same key gone down `travel` (fp::parts::Presses: on the spring `press`).
 #[allow(clippy::too_many_arguments)]
-pub fn key_in(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, size: Size, word: &str, glyph: Option<&str>, fill: Option<Color>, ink: Color, pressed: bool) {
-    let travel = if pressed { press::TRAVEL } else { 0.0 };
+pub fn key_toned_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, size: Size, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool, travel: f32) {
+    parts::key_plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
+    key_in_moving(cv, f, x, y, w, h, size, word, glyph, None, parts::key_tones(tone, pressed).1, travel)
+}
+
+/// The same key in tones of the caller's choosing (a key set into a box, a key that cannot be
+/// pressed), gone down `travel` (fp::parts::Presses: on the spring `press`).
+#[allow(clippy::too_many_arguments)]
+pub fn key_in_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, size: Size, word: &str, glyph: Option<&str>, fill: Option<Color>, ink: Color, travel: f32) {
     if let Some(fill) = fill {
         fp::plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
     }
@@ -192,9 +197,26 @@ pub fn bar(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, 
 /// the bottom when it is a task. `shown` is the screen as it stood, `pane` the one arriving
 /// or leaving, `offset` how far the pane still is from its place, in device pixels. What lies
 /// under a page from the right gives way by 0.3 of the page's travel, one movement with it
-/// (HANDOFF Round 21, `interactions.push`).
+/// (HANDOFF Round 21, `interactions.push`). A negative `offset` is a pane drawn the wrong way
+/// by a finger (it resists, os/pane.js's rubber band): it is drawn that far past its place,
+/// and the edge it uncovers shows what lies under it there.
 pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: i32, from_right: bool) {
     let (w, h) = (cv.w, cv.h);
+    if offset < 0 {
+        if from_right {
+            let o = (offset.unsigned_abs() as usize).min(w);
+            for y in 0..h {
+                let row = y * w;
+                cv.px[row..row + w - o].copy_from_slice(&pane[row + o..row + w]);
+                cv.px[row + w - o..row + w].copy_from_slice(&under[row + w - o..row + w]);
+            }
+        } else {
+            let o = (offset.unsigned_abs() as usize).min(h);
+            cv.px[..(h - o) * w].copy_from_slice(&pane[o * w..]);
+            cv.px[(h - o) * w..].copy_from_slice(&under[(h - o) * w..]);
+        }
+        return;
+    }
     if from_right {
         let off = offset.clamp(0, w as i32) as usize;
         let give = ((w - off) as f32 * 0.3).round() as usize;
@@ -219,6 +241,29 @@ pub(crate) mod tests {
     pub fn wearing() -> std::sync::MutexGuard<'static, ()> {
         static LOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Pulled the wrong way (up, or to the left) a pane is drawn that far past its place, as
+    /// the finger's rubber band has it, with what lies under it in the edge it uncovers.
+    #[test]
+    fn a_pane_drawn_the_wrong_way_is_drawn_past_its_place() {
+        let mut cv = Canvas::new(8, 6);
+        let under: Vec<Color> = (0..48).map(|i| 1000 + i).collect();
+        let pane: Vec<Color> = (0..48).map(|i| i).collect();
+        // up by 2 rows: the pane's third row is at the top, the under's last two at the foot
+        slide(&mut cv, &under, &pane, -2, false);
+        assert_eq!(cv.px[0], pane[16]);
+        assert_eq!(cv.px[3 * 8 + 5], pane[5 * 8 + 5]);
+        assert_eq!(cv.px[4 * 8], under[4 * 8]);
+        assert_eq!(cv.px[47], under[47]);
+        // left by 3 columns: each row starts with the pane's fourth pixel, ends with the under's
+        slide(&mut cv, &under, &pane, -3, true);
+        assert_eq!(cv.px[8], pane[8 + 3]);
+        assert_eq!(cv.px[8 + 4], pane[8 + 7]);
+        assert_eq!(cv.px[8 + 5], under[8 + 5]);
+        // and at or past its place as it was
+        slide(&mut cv, &under, &pane, 0, false);
+        assert!(cv.px[..] == pane[..]);
     }
 
     #[test]

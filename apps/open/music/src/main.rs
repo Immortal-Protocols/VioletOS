@@ -129,7 +129,21 @@ fn main() {
     // A screen is drawn here first when it arrives over the one before it (os/pane.js).
     let mut stage = violet::Canvas::new(frame.w, frame.h);
     let mut shown_view: Option<View> = None;
-    let mut sliding: Option<(Vec<u32>, violet::faceplate::spring::Glide, bool, bool)> = None;
+    // A screen that arrives or leaves: where the moving one stands (device px from its place),
+    // from the right or from below, arriving or leaving, and the screen it came from. The
+    // picture it moves over (or the one leaving) is kept in `shot`, one buffer for every slide.
+    struct Slide {
+        pos: violet::faceplate::spring::Glide,
+        from_right: bool,
+        opening: bool,
+        from: View,
+    }
+    let mut sliding: Option<Slide> = None;
+    let mut shot: Vec<u32> = Vec::new();
+    // The player pulled down, or a page drawn back by its edge: the screen in view is drawn
+    // here, and the one under it into `stage` once, while the finger carries it.
+    let mut pane_cv: Option<violet::Canvas> = None;
+    let mut carry_shown = false;
     // where the live grain of the accent key stood when the screen was last drawn (round 25)
     let mut grain = violet::faceplate::parts::grain_step();
     let mut view = View::Stations;
@@ -372,7 +386,7 @@ fn main() {
                 carry_out!(action);
                 dirty = true;
             }
-            dirty |= face.stale() || face.animating() || sliding.is_some() || held.is_some_and(|(.., since)| since.elapsed() < Duration::from_millis(2500));
+            dirty |= face.stale() || face.animating() || held.is_some_and(|(.., since)| since.elapsed() < Duration::from_millis(2500));
         }
 
         // 1. Drain sync events from background worker
@@ -966,6 +980,10 @@ fn main() {
             }
         }
 
+        // what the screen in view shows has changed (a slide alone does not change it: the
+        // arriving screen is drawn once, and again only while something on it is live)
+        let page_dirty = dirty;
+        dirty |= sliding.is_some();
         if dirty && (dragging || velocity.abs() > 0.4 || sliding.is_some() || face.animating() || last_draw.elapsed() >= Duration::from_millis(if face.native { 16 } else { 33 })) {
             if faceplate_drawn {
                 // going deeper arrives from the right, the player from the bottom; leaving retraces it
@@ -975,37 +993,83 @@ fn main() {
                     View::NowPlaying => 3,
                     _ => 2,
                 };
+                let mut fresh = false;
                 if let Some(before) = shown_view.as_ref().filter(|before| **before != view && **before != View::Generate) {
                     let from_right = !(view == View::NowPlaying || *before == View::NowPlaying);
                     let opening = depth(&view) > depth(before);
                     let far = if from_right { frame.w } else { frame.h } as f32;
-                    // round 27: one movement for all that opens and closes, x(t) = 1 − e^(−t/tau),
-                    // tau 0.085 s opening and 0.07 closing; the player thrown shut leaves at the
-                    // hand's speed (device px a second)
-                    let thrown = face.take_thrown() * violet::faceplate::SCALE;
-                    let mut pos = violet::faceplate::spring::Glide::at(if opening { far } else { 0. });
-                    pos.to(if opening { 0. } else { far }, opening, if opening { 0. } else { thrown }, Instant::now());
-                    sliding = Some((frame.px.to_vec(), pos, from_right, opening));
+                    // the player thrown shut, or a page drawn back and let go, leaves from where
+                    // the finger left it at the hand's speed (device px, a second)
+                    let (speed, carried_to) = face.take_thrown();
+                    let (speed, carried_to) = (speed * violet::faceplate::SCALE, carried_to * violet::faceplate::SCALE);
+                    let now = Instant::now();
+                    match sliding.as_mut().filter(|sl| sl.from == view && sl.from_right == from_right) {
+                        // sent back while it still moves: the same movement turns, with the
+                        // speed it has; the screen that was drawn live becomes the picture
+                        Some(sl) => {
+                            shot.copy_from_slice(&stage.px);
+                            sl.opening = !sl.opening;
+                            sl.from = before.clone();
+                            sl.pos.to(if sl.opening { 0. } else { far }, sl.opening, 0., now);
+                        }
+                        None => {
+                            // the picture of what was shown: the screen alone if a finger carried it
+                            let was = match pane_cv.as_ref().filter(|_| carry_shown) {
+                                Some(pane) => &pane.px,
+                                None => &frame.px,
+                            };
+                            shot.resize(was.len(), 0);
+                            shot.copy_from_slice(was);
+                            let mut pos = violet::faceplate::spring::Glide::at(if opening { far } else { carried_to.clamp(0., far) });
+                            pos.to(if opening { 0. } else { far }, opening, if opening { 0. } else { speed }, now);
+                            sliding = Some(Slide { pos, from_right, opening, from: before.clone() });
+                        }
+                    }
+                    carry_shown = false;
+                    fresh = true;
                 }
                 shown_view = Some(view.clone());
                 let scene = scene!();
+                let carried = face.carried().filter(|_| sliding.is_none());
                 match &mut sliding {
-                    Some((shot, pos, from_right, opening)) => {
-                        face.draw(&mut stage, &scene);
-                        pos.advance(Instant::now());
-                        if *opening {
-                            kit::slide(&mut frame, shot, &stage.px, pos.value.round() as i32, *from_right)
-                        } else {
-                            kit::slide(&mut frame, &stage.px, shot, pos.value.round() as i32, *from_right)
+                    Some(sl) => {
+                        if fresh || page_dirty {
+                            face.draw(&mut stage, &scene);
                         }
-                        if !pos.moving() {
+                        sl.pos.advance(Instant::now());
+                        if sl.opening {
+                            kit::slide(&mut frame, &shot, &stage.px, sl.pos.value.round() as i32, sl.from_right)
+                        } else {
+                            kit::slide(&mut frame, &stage.px, &shot, sl.pos.value.round() as i32, sl.from_right)
+                        }
+                        if !sl.pos.moving() {
                             frame.px.copy_from_slice(&stage.px);
                             sliding = None;
                         }
                         screen.show_all(&frame);
                     }
-                    None if animate_only => face.playback_frame(&mut frame, &scene, &mut screen),
+                    // the player pulled down by its top, or a page drawn back by its edge: the
+                    // screen in view over the one under it, where the finger has it
+                    None if carried.is_some() => {
+                        let (off, from_right) = carried.unwrap_or_default();
+                        let pane = pane_cv.get_or_insert_with(|| violet::Canvas::new(frame.w, frame.h));
+                        face.draw(pane, &scene);
+                        if !carry_shown {
+                            let under = if from_right { trail.last().cloned().unwrap_or(View::Stations) } else { prev_view.clone() };
+                            let mut below = scene!();
+                            below.view = &under;
+                            face.draw_under(&mut stage, &below, from_right);
+                            carry_shown = true;
+                        }
+                        kit::slide(&mut frame, &stage.px, &pane.px, (off * violet::faceplate::SCALE).round() as i32, from_right);
+                        screen.show_all(&frame);
+                    }
+                    None if animate_only => {
+                        carry_shown = false;
+                        face.playback_frame(&mut frame, &scene, &mut screen)
+                    }
                     None => {
+                        carry_shown = false;
                         face.draw(&mut frame, &scene);
                         screen.show_all(&frame);
                     }

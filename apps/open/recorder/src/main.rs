@@ -43,7 +43,7 @@ enum Sheet {
 }
 
 /// What a finger can be on.
-#[derive(Copy, Clone, PartialEq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 enum Hit {
     Back,
     /// The bar a search that found nothing offers: it hands the words to the agent.
@@ -85,6 +85,12 @@ enum Drag {
     Handle(bool),
     /// The bar of the playback speed.
     Speed,
+    /// A sheet pulled down by the finger (sheet.js): where it stood (a share of its way) and
+    /// its way (logical px).
+    Sheet { from: f32, travel: f32 },
+    /// The strip at the left edge of a page from the right (the recently deleted, a
+    /// recording): it draws the page back (os/pane.js grip). True when the list lies under it.
+    Edge(bool),
 }
 
 struct Down {
@@ -92,6 +98,10 @@ struct Down {
     y: f32,
     drag: Drag,
     moved: bool,
+    /// The slop taken out once a sheet's drag was recognised.
+    oy: f32,
+    /// The finger's samples by the touch's own times (gesture.js Tracker).
+    trail: fp::spring::Tracker,
 }
 
 /// A stand-in for the microphone where there is none (the Mac host), as the reference has
@@ -164,6 +174,13 @@ struct Recorder {
     /// they come and go on the glide).
     rise: motion::Rise,
     pop: motion::Pop,
+    /// A page from the right drawn back by its edge (logical px from its place): one to one
+    /// with the finger, gliding back with the hand's speed when let go short (os/pane.js).
+    carry: Glide,
+    /// The keys going down and coming back on the spring `press` (2 px an edge).
+    presses: parts::Presses,
+    /// The hand that drew a page away: its speed and how far it had it (logical px), once.
+    thrown: (f32, f32),
     /// The menu is drawn here at rest while it scales, then put on the screen.
     scratch: std::cell::RefCell<Option<Canvas>>,
 }
@@ -326,6 +343,9 @@ impl Recorder {
             down: None,
             drawn: Sheet::None,
             rise: Default::default(),
+            carry: Glide::at(0.),
+            presses: Default::default(),
+            thrown: (0., 0.),
             pop: Default::default(),
             scratch: Default::default(),
         }
@@ -584,13 +604,54 @@ impl Recorder {
         self.offer.track(words.as_deref());
         changed |= self.offer.playing();
         changed |= self.settle(Instant::now());
+        if self.carry.moving() {
+            self.carry.advance(Instant::now());
+            changed = true;
+        }
+        // a key on its way down or back (drawn where its spring has it)
+        changed |= self.presses.moving();
         changed
+    }
+
+    /// How far a key stands down now, held or not (on the spring `press`).
+    fn travel(&self, hit: Hit) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hit.hash(&mut h);
+        self.presses.travel(h.finish(), self.pressed == Some(hit))
+    }
+
+    /// The page from the right as a finger draws it back (or as it glides back): how far it
+    /// stands from its place, logical px. None while it is in its place.
+    fn carried(&self) -> Option<f32> {
+        (self.carry.value != 0. || self.carry.moving()).then_some(self.carry.value)
+    }
+
+    /// The hand that drew the page away: its speed and how far it had it, once.
+    fn take_thrown(&mut self) -> (f32, f32) {
+        std::mem::take(&mut self.thrown)
+    }
+
+    /// The page under a page from the right (the recordings, as going back finds them).
+    fn draw_under(&mut self, cv: &mut Canvas, k: &Kit, fonts: &Fonts) {
+        let (page, pressed) = (self.page, self.pressed.take());
+        let scroll = (page == Page::Deleted).then(|| self.scroll.clone());
+        if scroll.is_some() {
+            self.scroll.set(0.);
+        }
+        self.page = Page::Library;
+        self.draw(cv, k, fonts);
+        self.page = page;
+        self.pressed = pressed;
+        if let Some(scroll) = scroll {
+            self.scroll = scroll;
+        }
     }
 
     /// How long the screen may rest before something on it moves by itself.
     fn rest(&self) -> Option<Duration> {
         let recording = self.capture.is_some() || self.stand_in.as_ref().is_some_and(|s| !self.paused && s.limit.is_none_or(|l| s.given < l));
-        if self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() || self.offer.playing() || self.rise.moving() || self.pop.moving() {
+        if self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() || self.offer.playing() || self.rise.moving() || self.pop.moving() || self.carry.moving() || self.presses.moving() {
             return Some(violet::frame::due());
         }
         let mut wait = if recording || self.player.is_some() { Some(Duration::from_millis(if self.player.is_some() { 33 } else { 50 })) } else { None };
@@ -882,7 +943,7 @@ impl Recorder {
 
     fn draw_deleted(&self, cv: &mut Canvas, k: &Kit) {
         let f = &k.f;
-        parts::back(cv, self.pressed == Some(Hit::Back));
+        parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
         kit::heading(cv, f, "Recently deleted", "kept until you clear them", page_top());
         let (top, bottom) = self.window();
         let rows = self.deleted_rows();
@@ -907,7 +968,7 @@ impl Recorder {
             // nothing to delete: the key lies in the recess and cannot be pressed
             kit::key_in(cv, f, layout::MARGIN, y, FULL, Size::Key.height(), Size::Key, "Delete all", None, Some(fp::b().recess), fp::b().ink_4, false);
         } else {
-            kit::key(cv, f, layout::MARGIN, y, FULL, Size::Key, "Delete all", None, Tone::Fault, self.pressed == Some(Hit::Erase));
+            kit::key_moving(cv, f, layout::MARGIN, y, FULL, Size::Key, "Delete all", None, Tone::Fault, self.pressed == Some(Hit::Erase), self.travel(Hit::Erase));
         }
     }
 
@@ -938,15 +999,15 @@ impl Recorder {
         let y = kit::deck_top(1);
         let ((x, w), (x2, w2)) = (kit::columns(0, 3), kit::columns(3, 1));
         let (label, glyph) = if self.paused { ("Resume", "play") } else { ("Pause", "pause") };
-        kit::key(cv, f, x, y, w, Size::Key, word(label), Some(glyph), Tone::Key, self.pressed == Some(Hit::Pause));
-        kit::key(cv, f, x2, y, w2, Size::Key, "", Some("check"), Tone::Strong, self.pressed == Some(Hit::Finish));
+        kit::key_moving(cv, f, x, y, w, Size::Key, word(label), Some(glyph), Tone::Key, self.pressed == Some(Hit::Pause), self.travel(Hit::Pause));
+        kit::key_moving(cv, f, x2, y, w2, Size::Key, "", Some("check"), Tone::Strong, self.pressed == Some(Hit::Finish), self.travel(Hit::Finish));
     }
 
     fn draw_detail(&self, cv: &mut Canvas, k: &Kit) {
         let f = &k.f;
         let r = &self.book.clips[self.index];
         let t = self.position as f32 / RATE as f32;
-        parts::back(cv, self.pressed == Some(Hit::Back));
+        parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
         kit::heading(cv, f, &r.title, &format!("{} · {}", day(r.created), short(r.duration())), page_top());
         let stage = self.stage();
         wave(cv, k, &self.levels, t, stage.wave, stage.height);
@@ -967,16 +1028,16 @@ impl Recorder {
             let tags: Vec<String> = [(r.speed != 1.).then(|| format!("{}×", r.speed)), r.skip.then(|| "skip silence".to_string()), r.enhance.then(|| "enhanced".to_string())].into_iter().flatten().collect();
             f.label_mid(cv, data, &tags.join(" · "), x, x + w, line, fp::g().ink_2);
             let (top, low) = (kit::deck_top(2), kit::deck_top(1));
-            kit::key(cv, f, layout::MARGIN, top, FULL, Size::Key, if playing { "Pause" } else { "Play selection" }, Some(glyph), Tone::Key, self.pressed == Some(Hit::Play));
+            kit::key_moving(cv, f, layout::MARGIN, top, FULL, Size::Key, if playing { "Pause" } else { "Play selection" }, Some(glyph), Tone::Key, self.pressed == Some(Hit::Play), self.travel(Hit::Play));
             let ((x1, w1), (x2, w2)) = (kit::columns(0, 2), kit::columns(2, 2));
-            kit::key(cv, f, x1, low, w1, Size::Key, "Cancel", None, Tone::Key, self.pressed == Some(Hit::CancelTrim));
-            kit::key(cv, f, x2, low, w2, Size::Key, "Trim", None, Tone::Strong, self.pressed == Some(Hit::ApplyTrim));
+            kit::key_moving(cv, f, x1, low, w1, Size::Key, "Cancel", None, Tone::Key, self.pressed == Some(Hit::CancelTrim), self.travel(Hit::CancelTrim));
+            kit::key_moving(cv, f, x2, low, w2, Size::Key, "Trim", None, Tone::Strong, self.pressed == Some(Hit::ApplyTrim), self.travel(Hit::ApplyTrim));
         } else {
             // the same two keys as while recording: the wide one runs it, the black one holds everything else
             let y = kit::deck_top(1);
             let ((x, w), (x2, w2)) = (kit::columns(0, 3), kit::columns(3, 1));
-            kit::key(cv, f, x, y, w, Size::Key, word(if playing { "Pause" } else { "Play" }), Some(glyph), Tone::Key, self.pressed == Some(Hit::Play));
-            kit::key(cv, f, x2, y, w2, Size::Key, "", Some("more"), Tone::Strong, self.pressed == Some(Hit::More));
+            kit::key_moving(cv, f, x, y, w, Size::Key, word(if playing { "Pause" } else { "Play" }), Some(glyph), Tone::Key, self.pressed == Some(Hit::Play), self.travel(Hit::Play));
+            kit::key_moving(cv, f, x2, y, w2, Size::Key, "", Some("more"), Tone::Strong, self.pressed == Some(Hit::More), self.travel(Hit::More));
         }
     }
 
@@ -1091,12 +1152,27 @@ impl Recorder {
         if self.sheet == Sheet::Options {
             let list = self.sheet_parts();
             let tops = kit::sheet_tops(&k.f, &list, self.sheet_foot());
-            return if y >= tops[0] && y < tops[0] + list[0].height(&k.f) { Drag::Speed } else { Drag::None };
+            if y >= tops[0] && y < tops[0] + list[0].height(&k.f) {
+                return Drag::Speed;
+            }
+        }
+        // a sheet with a grab line follows a finger that pulls it down (sheet.js); "Delete
+        // all for good?" must be answered, and Rename stands on the keyboard
+        if matches!(self.sheet, Sheet::Options | Sheet::Trim) && self.drawn == self.sheet {
+            let (list, foot) = (self.sheet_parts(), self.sheet_foot());
+            let top = kit::sheet_tops(&k.f, &list, foot).first().copied().unwrap_or(foot) - 2. * space::S4;
+            if y >= top {
+                return Drag::Sheet { from: self.rise.value(), travel: H - top };
+            }
         }
         if self.sheet != Sheet::None {
             return Drag::None;
         }
         let (top, bottom) = self.window();
+        // a page from the right is drawn back by the strip at its left edge (pane.js grip)
+        if matches!(self.page, Page::Deleted | Page::Detail) && x < gesture::EDGE_WIDTH && y >= parts::TOP {
+            return Drag::Edge(self.page == Page::Deleted && y >= top && y < bottom);
+        }
         match self.page {
             Page::Library | Page::Deleted if y >= top && y < bottom => Drag::Scroll,
             Page::Detail => {
@@ -1171,23 +1247,39 @@ impl Recorder {
             }
         }
         self.swiped = target.map(|(_, frame)| frame);
-        self.swipe.begin(target, device.0, device.1);
+        self.swipe.begin(target, device.0, device.1, fp::scroll::stamp(self.stamp, now));
         // a list still moving is caught where it is: that touch presses nothing
         let mut caught = false;
-        if drag == Drag::Scroll {
+        let mut drag = drag;
+        if matches!(drag, Drag::Scroll | Drag::Edge(true)) {
             let (top, bottom) = self.window();
             self.scroll.resize(bottom - top, self.most_scroll(k));
             caught = self.scroll.down(y, fp::scroll::stamp(self.stamp, now), now);
+            if caught {
+                drag = Drag::Scroll;
+            }
         } else if self.scroll.moving() {
             let at = self.scroll.offset();
             self.scroll.set(at);
         }
         if caught {
             self.pressed = None;
-            self.swipe.clear();
+            self.swipe.close();
             self.swiped = None;
         }
-        self.down = Some(Down { x, y, drag, moved: caught });
+        let mut trail = fp::spring::Tracker::default();
+        trail.start(fp::scroll::stamp(self.stamp, now), x, y);
+        if let Drag::Sheet { from, .. } = drag {
+            // a sheet on its way is caught where it is
+            self.rise.hold(from);
+        }
+        let mut from = 0.;
+        if matches!(drag, Drag::Edge(_)) && self.carry.moving() {
+            // a page on its way back is caught where it is
+            self.carry.set(self.carry.value);
+            from = self.carry.value;
+        }
+        self.down = Some(Down { x, y, drag, moved: caught, oy: from, trail });
         match drag {
             Drag::Speed => self.speed_at(x),
             Drag::Overview => self.seek(self.overview_at(x)),
@@ -1196,7 +1288,7 @@ impl Recorder {
     }
 
     fn touch_move(&mut self, _k: &Kit, x: f32, y: f32, device: (i32, i32)) -> bool {
-        if self.swipe.follow(device.0, device.1) {
+        if self.swipe.follow(device.0, device.1, fp::scroll::stamp(self.stamp, Instant::now())) {
             self.pressed = None;
             if let Some(down) = &mut self.down {
                 down.moved = true;
@@ -1205,6 +1297,7 @@ impl Recorder {
         }
         let t_us = fp::scroll::stamp(self.stamp, Instant::now());
         let Some(down) = &mut self.down else { return false };
+        down.trail.add(t_us, x, y);
         let (dx, dy) = (x - down.x, y - down.y);
         let mut changed = false;
         if dx.abs().max(dy.abs()) > press::CANCEL_DISTANCE && self.pressed.take().is_some() {
@@ -1215,7 +1308,7 @@ impl Recorder {
                 if !down.moved && dy.abs() > gesture::SLOP && dy.abs() >= dx.abs() {
                     down.moved = true;
                     self.pressed = None;
-                    self.swipe.clear();
+                    self.swipe.close();
                 }
                 if down.moved {
                     // one to one with the finger, and it gives past its ends
@@ -1260,6 +1353,48 @@ impl Recorder {
                 self.speed_at(x);
                 changed = true;
             }
+            Drag::Edge(list) => {
+                if !down.moved && dx.hypot(dy) > gesture::SLOP {
+                    if dx > 0. && dx > dy.abs() {
+                        down.moved = true;
+                        self.pressed = None;
+                        // (oy holds where the page was caught; the slop is taken out with it)
+                        down.oy -= gesture::SLOP.min(dx);
+                    } else if list && dy.abs() >= dx.abs() {
+                        // it was the list the finger meant
+                        down.drag = Drag::Scroll;
+                        down.moved = true;
+                        self.pressed = None;
+                        self.scroll.moved(y, t_us);
+                        return true;
+                    } else {
+                        down.drag = Drag::None;
+                    }
+                } else if list && !down.moved {
+                    self.scroll.sample(y, t_us);
+                }
+                if down.moved && down.drag == Drag::Edge(list) {
+                    // the page follows the finger one to one; leftward it resists
+                    let v = down.oy + dx;
+                    self.carry.set(if v < 0. { fp::spring::rubberband(v, W) } else { v });
+                    changed = true;
+                }
+            }
+            Drag::Sheet { from, travel } => {
+                if !down.moved && dy.abs() > gesture::SLOP && dy.abs() > dx.abs() {
+                    down.moved = true;
+                    self.pressed = None;
+                    // the slop is taken out, so the sheet does not jump as it starts
+                    down.oy = dy.signum() * gesture::SLOP;
+                }
+                if down.moved {
+                    // one to one with the finger; upward, past its place, it resists
+                    let to = from * travel + dy - down.oy;
+                    let to = if to < 0. { fp::spring::rubberband(to, travel) } else { to };
+                    self.rise.hold(to / travel);
+                    changed = true;
+                }
+            }
             _ => {}
         }
         changed
@@ -1267,11 +1402,51 @@ impl Recorder {
 
     fn touch_up(&mut self, k: &Kit, x: f32, y: f32, device: (i32, i32)) {
         let pressed = self.pressed.take();
-        let Some(down) = self.down.take() else { return };
+        let Some(mut down) = self.down.take() else { return };
+        let now = Instant::now();
+        down.trail.add(fp::scroll::stamp(self.stamp, now), x, y);
+        if let Drag::Edge(_) = down.drag {
+            let vx = down.trail.velocity().0;
+            if down.moved {
+                // let go: the page goes if where its momentum points is past half the width
+                let at = self.carry.value;
+                if at + fp::spring::project(vx, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
+                    fp::feel::haptic("tick");
+                    self.thrown = (vx.max(0.), at.max(0.));
+                    self.carry.set(0.);
+                    self.act(Hit::Back);
+                } else {
+                    self.carry.to(0., true, vx, now);
+                }
+                return;
+            }
+            if self.carry.value != 0. {
+                // caught on its way back and let go still: it goes on to its place
+                self.carry.to(0., true, 0., now);
+            }
+        }
+        if let Drag::Sheet { travel, .. } = down.drag {
+            let vy = down.trail.velocity().1;
+            if down.moved {
+                // let go: it goes if where its momentum points is past half its way (sheet.js),
+                // at the hand's speed; else back up with it
+                let gone = self.rise.value() * travel + fp::spring::project(vy, gesture::DECELERATION_FAST) > travel * gesture::DISMISS_FRACTION;
+                if gone && vy.abs() > gesture::FLICK_VELOCITY {
+                    fp::feel::haptic("commit");
+                }
+                self.rise.throw(gone, vy / travel, now);
+                if gone {
+                    self.sheet = Sheet::None;
+                }
+                return;
+            }
+            // caught (or only touched) and let go still: it goes on to its place
+            self.rise.throw(false, 0., now);
+        }
         if down.drag == Drag::Scroll && !down.moved {
             self.scroll.cancel(Instant::now());
         }
-        if self.swipe.release(device.0, device.1) {
+        if self.swipe.release(device.0, device.1, fp::scroll::stamp(self.stamp, Instant::now())) {
             return;
         }
         match down.drag {
@@ -1551,7 +1726,14 @@ fn main() {
     // a page is drawn here first, so that it can arrive over the one before it (os/pane.js)
     let mut page = Canvas::new(cv.w, cv.h);
     let mut shown = app.page;
-    let mut arriving: Option<(Vec<u32>, Glide, bool, bool)> = None;
+    // a page that arrives or leaves: where the moving one stands, from the right or from
+    // below, arriving or leaving, and the page it came from; the picture it moves over (or
+    // the one leaving) is kept in `shot`, one buffer for every slide
+    let mut arriving: Option<(Glide, bool, bool, Page)> = None;
+    let mut shot: Vec<u32> = Vec::new();
+    // a page from the right drawn back by its edge: the page under it, drawn once per drag
+    let mut under: Option<Canvas> = None;
+    let mut carry_shown = false;
     let mut dirty = true;
     // where the live grain of the accent key stood when the page was last drawn (round 25)
     let mut grain = parts::grain_step();
@@ -1570,33 +1752,72 @@ fn main() {
             dirty = true;
         }
         if app.active && (dirty || arriving.is_some()) {
+            let mut fresh = false;
             if app.page != shown {
                 // going deeper arrives from the right, a task from the bottom; leaving retraces it
                 let from_right = !(app.page == Page::Live || shown == Page::Live);
                 let opening = shown == Page::Library;
                 let far = if from_right { cv.w } else { cv.h } as f32;
-                // round 27: one movement for all that opens and closes, x(t) = 1 − e^(−t/tau),
-                // tau 0.085 s opening and 0.07 closing, never past its place
-                let mut pos = Glide::at(if opening { far } else { 0. });
-                pos.to(if opening { 0. } else { far }, opening, 0., Instant::now());
-                arriving = Some((cv.px.to_vec(), pos, from_right, opening));
+                let now = Instant::now();
+                match arriving.as_mut().filter(|(_, right, _, from)| *from == app.page && *right == from_right) {
+                    // sent back while it still moves: the same movement turns with the speed it
+                    // has, and the page that was drawn live becomes the picture
+                    Some((pos, _, opening, from)) => {
+                        shot.copy_from_slice(&page.px);
+                        *opening = !*opening;
+                        *from = shown;
+                        pos.to(if *opening { 0. } else { far }, *opening, 0., now);
+                    }
+                    // one movement for all that opens and closes (spring::Glide), from rest; a
+                    // page drawn back and let go leaves from where the finger left it, at the
+                    // hand's speed
+                    None => {
+                        let (speed, carried_to) = app.take_thrown();
+                        // the picture of what was shown: the page alone if a finger carried it
+                        let was = if carry_shown { &page.px } else { &cv.px };
+                        shot.resize(was.len(), 0);
+                        shot.copy_from_slice(was);
+                        let mut pos = Glide::at(if opening { far } else { (carried_to * fp::SCALE).clamp(0., far) });
+                        pos.to(if opening { 0. } else { far }, opening, if opening { 0. } else { speed * fp::SCALE }, now);
+                        arriving = Some((pos, from_right, opening, shown));
+                    }
+                }
                 shown = app.page;
+                fresh = true;
+                carry_shown = false;
             }
-            app.draw(&mut page, &k, &fonts);
+            // the page in view is drawn when it changed (it is live while it records or plays)
+            if dirty || fresh || arriving.is_none() {
+                app.draw(&mut page, &k, &fonts);
+            }
             match &mut arriving {
-                Some((shot, pos, from_right, opening)) => {
+                Some((pos, from_right, opening, _)) => {
                     pos.advance(Instant::now());
                     if *opening {
-                        kit::slide(&mut cv, shot, &page.px, pos.value.round() as i32, *from_right)
+                        kit::slide(&mut cv, &shot, &page.px, pos.value.round() as i32, *from_right)
                     } else {
-                        kit::slide(&mut cv, &page.px, shot, pos.value.round() as i32, *from_right)
+                        kit::slide(&mut cv, &page.px, &shot, pos.value.round() as i32, *from_right)
                     }
                     if !pos.moving() {
                         arriving = None;
                         cv.px.copy_from_slice(&page.px);
                     }
                 }
-                None => cv.px.copy_from_slice(&page.px),
+                None => match app.carried() {
+                    // the page where the finger has it, over the recordings
+                    Some(off) => {
+                        let under = under.get_or_insert_with(|| Canvas::new(cv.w, cv.h));
+                        if !carry_shown {
+                            app.draw_under(under, &k, &fonts);
+                            carry_shown = true;
+                        }
+                        kit::slide(&mut cv, &under.px, &page.px, (off * fp::SCALE).round() as i32, true);
+                    }
+                    None => {
+                        carry_shown = false;
+                        cv.px.copy_from_slice(&page.px)
+                    }
+                },
             }
             screen.show_all(&cv);
             dirty = false
@@ -1701,6 +1922,87 @@ mod tests {
         // trimming takes room: the waveform gives way, but never under two modules
         let trim = stage(true, 2, true);
         assert!(trim.height >= 162. && trim.height < 364.5 && trim.overview.is_some());
+    }
+
+    /// A sheet with a grab line follows the finger that pulls it down (the slop taken out),
+    /// comes back up with the hand when let go short, and goes when thrown past half its way.
+    #[test]
+    fn a_sheet_follows_the_finger_down_and_is_thrown_away() {
+        // (the look as it is: wearing one here would race the tests that wear their own)
+        let (mut app, k) = (Recorder::new(Library::examples(1_796_000_000), None), Kit::load());
+        app.page = Page::Detail;
+        app.sheet = Sheet::Options;
+        let now = Instant::now();
+        app.settle(now);
+        app.rise.advance(now + Duration::from_secs(2));
+        assert!(app.rise.value() == 0. && !app.rise.moving());
+        let (list, foot) = (app.sheet_parts(), app.sheet_foot());
+        let top = kit::sheet_tops(&k.f, &list, foot)[0] - 2. * space::S4;
+        let travel = H - top;
+        let y0 = top + 4.;
+        let d = |v: f32| (v * fp::SCALE) as i32;
+        let at = |app: &mut Recorder, kind: u16, y: f32, ms: u64| {
+            app.stamp = 1_000 + ms * 1_000;
+            match kind {
+                device::TOUCH_DOWN => app.touch_down(&k, 180., y, (d(180.), d(y))),
+                device::TOUCH_MOVE => {
+                    app.touch_move(&k, 180., y, (d(180.), d(y)));
+                }
+                _ => app.touch_up(&k, 180., y, (d(180.), d(y))),
+            }
+        };
+        at(&mut app, device::TOUCH_DOWN, y0, 0);
+        assert!(matches!(app.down.as_ref().unwrap().drag, Drag::Sheet { .. }));
+        at(&mut app, device::TOUCH_MOVE, y0 + 40., 16);
+        assert!((app.rise.value() * travel - 30.).abs() < 0.01, "{}", app.rise.value() * travel);
+        // held, it is not sent back up by itself
+        app.settle(Instant::now());
+        assert!(app.rise.value() > 0. && app.drawn == Sheet::Options);
+        // let go short and slowly: back up
+        at(&mut app, device::TOUCH_UP, y0 + 41., 300);
+        assert!(app.rise.moving() && app.rise.opening() && app.sheet == Sheet::Options);
+        // thrown down: it goes, and the sheet is let go
+        app.rise.hold(0.);
+        at(&mut app, device::TOUCH_DOWN, y0, 1000);
+        for (n, dy) in [30., 80., 140.].into_iter().enumerate() {
+            at(&mut app, device::TOUCH_MOVE, y0 + dy, 1016 + 16 * n as u64);
+        }
+        at(&mut app, device::TOUCH_UP, y0 + 150., 1064);
+        assert_eq!(app.sheet, Sheet::None);
+        assert!(app.rise.moving() && !app.rise.opening());
+    }
+
+    /// The recently deleted page is drawn back by its left edge one to one (the slop taken
+    /// out), glides back when let go short, and drawn far, it is the way back to the list.
+    #[test]
+    fn a_page_from_the_right_is_drawn_back_by_its_edge() {
+        // (the look as it is: wearing one here would race the tests that wear their own)
+        let (mut app, k) = (Recorder::new(Library::examples(1_796_000_000), None), Kit::load());
+        app.page = Page::Deleted;
+        let d = |v: f32| (v * fp::SCALE) as i32;
+        let at = |app: &mut Recorder, kind: u16, x: f32, ms: u64| {
+            app.stamp = 1_000 + ms * 1_000;
+            match kind {
+                device::TOUCH_DOWN => app.touch_down(&k, x, 400., (d(x), d(400.))),
+                device::TOUCH_MOVE => {
+                    app.touch_move(&k, x, 400., (d(x), d(400.)));
+                }
+                _ => app.touch_up(&k, x, 400., (d(x), d(400.))),
+            }
+        };
+        at(&mut app, device::TOUCH_DOWN, 6., 0);
+        at(&mut app, device::TOUCH_MOVE, 50., 16);
+        assert_eq!(app.carried(), Some(34.));
+        at(&mut app, device::TOUCH_UP, 51., 400);
+        assert!(app.carry.moving() && app.carry.target == 0. && app.page == Page::Deleted);
+        at(&mut app, device::TOUCH_DOWN, 6., 1000);
+        for (n, x) in [60., 150., 240.].into_iter().enumerate() {
+            at(&mut app, device::TOUCH_MOVE, x, 1016 + 16 * n as u64);
+        }
+        at(&mut app, device::TOUCH_UP, 250., 1064);
+        assert_eq!(app.page, Page::Library);
+        let (speed, from) = app.take_thrown();
+        assert!(speed > 1000. && from > 200., "{speed} {from}");
     }
 
     #[test]
@@ -1811,7 +2113,7 @@ mod tests {
         app.pressed = None;
         app.sheet = Sheet::Erase;
         assert_eq!(app.key_feel(Hit::Part(1)), None, "Delete all is a fault key, not a strong one");
-        app.down = Some(Down { x: 180., y: 20., drag: Drag::None, moved: false });
+        app.down = Some(Down { x: 180., y: 20., drag: Drag::None, moved: false, oy: 0., trail: Default::default() });
         app.touch_up(&k, 180., 20., (fp::px(180.), fp::px(20.)));
         assert_eq!(app.sheet, Sheet::Erase);
         assert_eq!(feel::take(), ["warning"]);

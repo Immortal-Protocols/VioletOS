@@ -18,7 +18,7 @@ use violet::{
         self as fp,
         look::{self, Settings},
         parts::{self, Row, Tone, Trail, FULL, H},
-        spring::{Glide, Motion},
+        spring::{rubberband, Glide, Motion},
         themes::{RAMP, THEMES},
         tokens::{device::HANDSET, layout, press, size, space, spring},
         Typography,
@@ -1018,7 +1018,11 @@ struct Down {
     x: f32,
     y: f32,
     dragged: bool,
-    slider: bool,
+    /// It came down on a bar (brightness, volume): which, and its share then. The bar is
+    /// dragged by the finger's travel from there, not set to where the finger is (slider.js).
+    slider: Option<(&'static str, f32)>,
+    /// The slop taken out once the bar's drag was recognised (logical px).
+    ox: Option<f32>,
     /// The list was moving: this touch caught it, and presses nothing.
     caught: bool,
     /// It came down on the key at the foot.
@@ -1103,10 +1107,19 @@ impl Menu {
         self.adding_pressed = false;
     }
 
+    /// Draw the page in view as it will look once a drag from the edge takes the press away
+    /// (drawn on the touch-down in the strip, before the finger has moved).
+    pub fn draw_unpressed(&mut self, cv: &mut Canvas, st: &Status, old: &Fonts) {
+        let kept = (self.pressed.take(), std::mem::take(&mut self.back_pressed), std::mem::take(&mut self.adding_pressed));
+        self.draw(cv, st, old);
+        (self.pressed, self.back_pressed, self.adding_pressed) = kept;
+    }
+
     /// Draw the page under the one in view, as it stands (for the drag back from the edge).
     pub fn draw_under(&mut self, cv: &mut Canvas, st: &Status, old: &Fonts) {
         if let Some(top) = self.stack.pop() {
-            self.draw(cv, st, old);
+            // (a press on the page in view is no press on the page under it)
+            self.draw_unpressed(cv, st, old);
             self.stack.push(top);
         }
     }
@@ -1509,7 +1522,8 @@ impl Menu {
                 Part::Slider { key, glyph } => {
                     let share = slider_share(key, st);
                     let value = ((share * 100.0).round() as u32).to_string();
-                    parts::slider(cv, f, x, y, FULL, share, &value, "%", glyph);
+                    let (shown, shift) = self.bar_at(key, share);
+                    parts::slider(cv, f, x + shift, y, FULL, shown, &value, "%", glyph);
                 }
                 Part::Note(text) => {
                     parts::note(cv, f, text, x, y, FULL);
@@ -1689,19 +1703,20 @@ impl Menu {
                 self.adding_pressed = true;
                 // "Add a setting" is an accent key: felt as it goes down
                 fp::feel::haptic("press");
-                self.down = Some(Down { x, y, dragged: false, slider: false, caught: false, foot: true });
+                self.down = Some(Down { x, y, dragged: false, slider: None, ox: None, caught: false, foot: true });
                 return None;
             }
         }
         if kind == TOUCH_DOWN {
-            let slider = y >= top && self.slider_under(st, y).is_some();
+            let slider = if y >= top { self.slider_under(st, y).map(|key| (key, slider_share(key, st))) } else { None };
             let (view, most) = self.range(st);
             self.list.resize(view, most);
             if !self.list.moving() {
                 self.list.set(self.scroll());
             }
-            let caught = !slider && y >= top && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
-            self.down = Some(Down { x, y, dragged: false, slider, caught, foot: false });
+            // (on a bar too: a vertical move that starts there is the list's)
+            let caught = y >= top && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
+            self.down = Some(Down { x, y, dragged: false, slider: slider.filter(|_| !caught), ox: None, caught, foot: false });
             if caught {
                 self.pressed = None;
                 return None;
@@ -1717,11 +1732,10 @@ impl Menu {
                     fp::feel::haptic("press");
                 }
             }
-            if slider {
-                if let Some(key) = self.slider_under(st, y) {
-                    self.notches.start(slider_share(key, st));
-                }
-                return self.slide_to(st, x, y);
+            // a bar changes nothing as the finger comes down: a drag moves it from where it
+            // is, a tap sets it there (slider.js)
+            if let Some((_, share)) = slider {
+                self.notches.start(share);
             }
             return None;
         }
@@ -1743,12 +1757,50 @@ impl Menu {
             }
             return None;
         }
-        if down.slider {
-            let sy = down.y;
-            if kind == TOUCH_UP {
-                self.down = None;
+        if let Some((key, start)) = down.slider {
+            use fp::tokens::gesture::SLOP;
+            let (dx, dy) = (x - down.x, y - down.y);
+            if down.ox.is_none() && kind == TOUCH_MOVE {
+                if dx.hypot(dy) <= SLOP {
+                    return None;
+                }
+                if dy.abs() > dx.abs() {
+                    // up or down: the list scrolls, the bar is let be
+                    down.slider = None;
+                    down.dragged = true;
+                    if down.y >= top {
+                        self.list.moved(y, fp::scroll::stamp(self.stamp, Instant::now()));
+                        let at = self.list.offset();
+                        if let Some(page) = self.stack.last_mut() {
+                            page.1 = at;
+                        }
+                    }
+                    return None;
+                }
+                // the slop is taken out, so the bar does not jump as the drag starts
+                down.ox = Some(dx.signum() * SLOP);
             }
-            return self.slide_to(st, x, sy);
+            return match (kind, down.ox) {
+                (TOUCH_MOVE, Some(ox)) => {
+                    // the finger's travel over the bar's width; past an end it gives a little
+                    let raw = start + (dx - ox) / FULL;
+                    let over = if raw < 0.0 { raw } else if raw > 1.0 { raw - 1.0 } else { 0.0 };
+                    self.shift(key).set(rubberband(over * FULL, FULL) / 10.0);
+                    self.set_share(key, raw.clamp(0.0, 1.0))
+                }
+                (TOUCH_UP, Some(_)) => {
+                    self.down = None;
+                    self.shift(key).to(0.0, 0.0);
+                    None
+                }
+                (TOUCH_UP, None) => {
+                    // a tap: the bar is set there, and its fill goes there on `snap`
+                    self.down = None;
+                    let _ = start;
+                    self.set_share(key, ((x - layout::MARGIN) / FULL).clamp(0.0, 1.0))
+                }
+                _ => None,
+            };
         }
         if kind == TOUCH_MOVE {
             // the system's slop (10) before the list takes the finger: half of it cancelled a
@@ -1921,10 +1973,35 @@ impl Menu {
         }
     }
 
-    /// A finger on a bar: the bar follows it.
-    fn slide_to(&mut self, st: &Status, x: f32, y: f32) -> Option<Action> {
-        let share = ((x - layout::MARGIN) / FULL).clamp(0.0, 1.0);
-        let key = self.slider_under(st, y)?;
+    /// A bar's fill as it is drawn and how far it gives past an end (logical px), each on
+    /// `snap` (slider.js `_shown`, `_shift`).
+    fn shift(&self, key: &'static str) -> std::cell::RefMut<'_, Motion> {
+        let name = if key == "brightness" { "shift:brightness" } else { "shift:volume" };
+        std::cell::RefMut::map(self.moving.borrow_mut(), |m| m.entry(name).or_insert_with(|| Motion::at(0.0)))
+    }
+
+    /// The fill of a bar where it is drawn: one to one with a finger dragging it, else on
+    /// `snap` toward its value (a tap, or a change made elsewhere); and how far it gives.
+    fn bar_at(&self, key: &'static str, share: f32) -> (f32, f32) {
+        let dragging = self.down.as_ref().is_some_and(|d| d.slider.is_some_and(|(k, _)| k == key) && d.ox.is_some());
+        let (fill, shift) = if key == "brightness" { ("fill:brightness", "shift:brightness") } else { ("fill:volume", "shift:volume") };
+        let mut moving = self.moving.borrow_mut();
+        let now = Instant::now();
+        let f = moving.entry(fill).or_insert_with(|| Motion::at(share));
+        if dragging {
+            f.set(share);
+        } else {
+            f.aim(share);
+            f.advance(now, &spring::SNAP, 0.0005);
+        }
+        let shown = f.value;
+        let s = moving.entry(shift).or_insert_with(|| Motion::at(0.0));
+        s.advance(now, &spring::SNAP, 0.05);
+        (shown, s.value)
+    }
+
+    /// The bar `key` set to `share` (0 to 1).
+    fn set_share(&mut self, key: &'static str, share: f32) -> Option<Action> {
         // a step of the bar is felt, a firmer one at either end (slider.js)
         let steps = if key == "brightness" { 100.0 } else { 15.0 };
         self.notches.moved((share * steps).round() / steps);
@@ -2063,6 +2140,50 @@ mod tests {
 
     fn touch_at(menu: &mut Menu, st: &Status, kind: u16, x: f32, y: f32) -> Option<Action> {
         menu.touch(st, kind, (x * fp::SCALE) as i32, (y * fp::SCALE) as i32)
+    }
+
+    /// The brightness bar is dragged by the finger's travel from where it stood (the slop
+    /// taken out), never jumps to the finger as it comes down, gives a little past its end and
+    /// springs back; a vertical move that starts on it is the list's; a tap sets it there.
+    #[test]
+    fn a_bar_follows_the_finger_from_where_it_stood_and_lets_the_list_scroll() {
+        use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+        look::wear(Settings::default());
+        let st = Status { brightness: 50, ..Status::default() };
+        let mut menu = Menu::new();
+        menu.stack.push((Page::Display, 0.0));
+        let mut c = Canvas::new(violet::W, violet::H);
+        menu.draw(&mut c, &st, &Fonts::faceplate());
+        let y = (0..800).map(|y| y as f32).find(|&y| menu.slider_under(&st, y).is_some()).expect("a bar") + 10.0;
+        let x0 = layout::MARGIN + FULL * 0.8;
+        // down far from where the fill ends: nothing changes
+        assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, x0, y), None);
+        assert_eq!(touch_at(&mut menu, &st, TOUCH_MOVE, x0 + 4.0, y), None, "under the slop");
+        // 10 of slop then 0.1 of the width: from 50 to 60, not to where the finger is (80+)
+        let to = touch_at(&mut menu, &st, TOUCH_MOVE, x0 + 10.0 + FULL * 0.1, y);
+        assert!(matches!(to, Some(Action::Brightness(60))), "{to:?}");
+        // past the end it gives a little, a tenth of the rubber band
+        let to = touch_at(&mut menu, &st, TOUCH_MOVE, x0 + 10.0 + FULL * 0.7, y);
+        assert!(matches!(to, Some(Action::Brightness(100))));
+        let give = menu.shift("brightness").value;
+        assert!(give > 0.0 && give < FULL * 0.2 / 10.0 + 0.01, "{give}");
+        touch_at(&mut menu, &st, TOUCH_UP, x0 + 10.0 + FULL * 0.7, y);
+        assert!(menu.shift("brightness").moving() && menu.shift("brightness").target == 0.0);
+        // a vertical move that starts on the bar is the list's: the bar is let be
+        assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, x0, y), None);
+        assert_eq!(touch_at(&mut menu, &st, TOUCH_MOVE, x0 + 2.0, y + 30.0), None);
+        assert!(menu.down.as_ref().is_some_and(|d| d.slider.is_none() && d.dragged));
+        touch_at(&mut menu, &st, TOUCH_UP, x0 + 2.0, y + 30.0);
+        // a tap sets it where it is touched; the fill goes there on `snap`, not in one frame
+        // (on a list at rest: the one just let go past its end is still coming back)
+        let mut menu = Menu::new();
+        menu.stack.push((Page::Display, 0.0));
+        menu.draw(&mut c, &st, &Fonts::faceplate());
+        assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, layout::MARGIN + FULL * 0.2, y), None);
+        let to = touch_at(&mut menu, &st, TOUCH_UP, layout::MARGIN + FULL * 0.2, y);
+        assert!(matches!(to, Some(Action::Brightness(20))), "{to:?}");
+        let (shown, _) = menu.bar_at("brightness", 0.2);
+        assert!(shown > 0.45, "{shown}");
     }
 
     /// The row of the application's own page that deletes asks first, in a dialog, and nothing

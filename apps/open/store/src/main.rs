@@ -342,20 +342,22 @@ struct Down {
     target: Target,
     x: f32,
     y: f32,
-    /// Where the sheet stood, or the page.
+    /// Where the sheet stood, or the page (caught where it was, if it was on its way).
     sheet: f32,
     dragged: bool,
-    /// The last places of the finger, for its speed when it lifts.
-    trail: Vec<(Instant, f32, f32)>,
+    /// The slop taken out once the drag was recognised, along the way it is drawn.
+    ox: f32,
+    /// The sheet or the page was caught on its way: where it was going, and whether that was
+    /// opening, so a touch that lets go without moving it lets it go on.
+    resume: Option<(f32, bool)>,
+    /// The finger's samples by the touch's own times (gesture.js Tracker).
+    trail: springs::Tracker,
 }
 
 impl Down {
     /// The finger's speed when it lifts, across and down, in px a second.
-    fn speed(&self, now: Instant, x: f32, y: f32) -> (f32, f32) {
-        self.trail.first().filter(|(at, ..)| now > *at).map_or((0.0, 0.0), |(at, fx, fy)| {
-            let dt = now.duration_since(*at).as_secs_f32();
-            ((x - fx) / dt, (y - fy) / dt)
-        })
+    fn speed(&self) -> (f32, f32) {
+        self.trail.velocity()
     }
 }
 
@@ -400,8 +402,9 @@ struct Store {
     page: Option<Page>,
     /// Where the page is drawn while it moves over the list.
     shot: Option<Canvas>,
-    /// A game that has arrived is in the Arcade, and a notice says so (its name, until when).
-    notice: Option<(String, Instant)>,
+    /// A game that has arrived is in the Arcade, and a notice says so: its name, and its way
+    /// in and out (it drops in on the glide and goes back up, as every notice does).
+    notice: Option<(String, parts::Dropping)>,
 }
 
 impl Store {
@@ -476,7 +479,8 @@ impl Store {
             self.fetching.remove(&id);
             // a game goes to the Arcade (round 25); the Arcade holds it from here
             if let Some(game) = self.entries.iter().find(|e| e.key == id && e.game()) {
-                self.notice = Some((game.title.clone(), Instant::now() + NOTICE));
+                let was = self.notice.take().map(|(_, n)| n);
+                self.notice = Some((game.title.clone(), parts::Dropping::new(NOTICE, was, Instant::now())));
             }
             self.landed.insert(id, Instant::now());
         }
@@ -951,7 +955,19 @@ impl Store {
                 let (page_top, page_foot) = self.page_window();
                 let page_most = self.page_most_scroll();
                 let mut from = self.sheet.value;
+                let mut resume = None;
+                if matches!(target, Target::Sheet | Target::SheetField | Target::SheetKey) && self.sheet.moving() {
+                    // a sheet on its way is caught where it is, so what the finger carries is
+                    // what is on the screen
+                    resume = Some((self.sheet.target, self.sheet.target <= 0.0));
+                    self.sheet.set(from);
+                }
                 if let Some(page) = self.page.as_mut().filter(|_| matches!(target, Target::PageBody | Target::PageGrip)) {
+                    if target == Target::PageGrip && page.at.moving() {
+                        // so is a page on its way, by its grip
+                        resume = Some((page.at.target, page.at.target <= 0.0));
+                        page.at.set(page.at.value);
+                    }
                     from = page.at.value;
                     if target == Target::PageBody {
                         // what scrolls on a page is caught as the list is
@@ -970,20 +986,22 @@ impl Store {
                     (true, _) => Target::List,
                     (false, t) => t,
                 };
-                self.down = Some(Down { target, x, y, sheet: from, dragged: caught, trail: vec![(now, x, y)] });
+                let mut trail = springs::Tracker::default();
+                trail.start(t_us, x, y);
+                self.down = Some(Down { target, x, y, sheet: from, dragged: caught, ox: 0.0, resume, trail });
                 self.pressed.is_some() || caught
             }
             TOUCH_MOVE => {
                 let travel = self.sheet_travel();
                 let t_us = fp::scroll::stamp(self.stamp, now);
                 let Some(down) = self.down.as_mut() else { return false };
-                down.trail.push((now, x, y));
-                let window = Duration::from_millis(gesture::VELOCITY_WINDOW as u64);
-                down.trail.retain(|(at, ..)| now.duration_since(*at) <= window);
+                down.trail.add(t_us, x, y);
                 // the strip at a page's left edge is drawn across; everything else up and down
                 let moved = if down.target == Target::PageGrip { x - down.x } else { y - down.y };
                 if !down.dragged && moved.abs() > gesture::SLOP {
                     down.dragged = true;
+                    // the slop is taken out: what the finger carries does not jump as it starts
+                    down.ox = moved.signum() * gesture::SLOP;
                 }
                 let away = (x - down.x).hypot(y - down.y) > tokens::press::CANCEL_DISTANCE;
                 let mut redraw = false;
@@ -1008,13 +1026,13 @@ impl Store {
                     }
                     Target::Sheet | Target::SheetField | Target::SheetKey => {
                         // so does the sheet, downward; upward it resists
-                        let to = down.sheet + y - down.y;
+                        let to = down.sheet + y - down.y - down.ox;
                         self.sheet.set(if to < 0.0 { springs::rubberband(to, travel) } else { to });
                         true
                     }
                     Target::PageGrip => {
                         // the page follows the finger to the right; to the left of its place it resists
-                        let to = down.sheet + x - down.x;
+                        let to = down.sheet + x - down.x - down.ox;
                         if let Some(page) = self.page.as_mut() {
                             page.at.set(if to < 0.0 { springs::rubberband(to, W) } else { to });
                         }
@@ -1031,8 +1049,21 @@ impl Store {
                 }
             }
             TOUCH_UP => {
-                let Some(down) = self.down.take() else { return false };
+                let Some(mut down) = self.down.take() else { return false };
+                down.trail.add(fp::scroll::stamp(self.stamp, now), x, y);
                 self.pressed = None;
+                if !down.dragged {
+                    // caught on its way and let go without moving it: it goes on where it was going
+                    match (down.resume, down.target) {
+                        (Some((to, opening)), Target::PageGrip) => {
+                            if let Some(page) = self.page.as_mut() {
+                                page.at.to(to, opening, 0.0, now);
+                            }
+                        }
+                        (Some((to, opening)), _) => self.sheet.to(to, opening, 0.0, now),
+                        _ => {}
+                    }
+                }
                 if matches!(down.target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build) {
                     // let go: the list goes on, or comes back from past an end
                     self.list.up(fp::scroll::stamp(self.stamp, now), now);
@@ -1048,7 +1079,7 @@ impl Store {
                 }
                 if down.target == Target::PageGrip {
                     // let go: the page leaves if where its momentum points is past half the screen
-                    let velocity = down.speed(now, x, y).0;
+                    let velocity = down.speed().0;
                     let gone = self.page.as_ref().is_some_and(|p| p.at.value + springs::project(velocity, gesture::DECELERATION_FAST) > W * interactions::push::DISMISS);
                     if gone {
                         // let go far enough: the page goes (pane.js)
@@ -1060,7 +1091,7 @@ impl Store {
                 }
                 if matches!(down.target, Target::Sheet | Target::SheetField | Target::SheetKey) {
                     // let go: it leaves if where its momentum points is past half its way
-                    let velocity = down.speed(now, x, y).1;
+                    let velocity = down.speed().1;
                     let travel = self.sheet_travel();
                     if self.sheet.value + springs::project(velocity, gesture::DECELERATION_FAST) > travel * gesture::DISMISS_FRACTION {
                         // flicked away (sheet.js)
@@ -1125,11 +1156,18 @@ impl Store {
         if self.page.as_ref().is_some_and(|p| p.leaving && !p.at.moving()) {
             self.page = None;
         }
-        if self.notice.as_ref().is_some_and(|(_, until)| now >= *until && held_ms().is_none()) {
+        // the notice moves only on its way in and out: standing, it asks for no frames
+        if let Some((_, notice)) = self.notice.as_mut() {
+            notice.step(now, held_ms().is_some());
+        }
+        let gone = self.notice.as_ref().is_some_and(|(_, n)| n.gone());
+        if gone {
             self.notice = None;
         }
+        // (and the frame it has gone in, drawn without it)
+        let noticing = gone || self.notice.as_ref().is_some_and(|(_, n)| n.moving());
         let clocks = held_ms().is_none() && (!self.fetching.is_empty() || !self.landed.is_empty() || self.building.is_some());
-        thrown || paging || self.notice.is_some() || self.thumb.moving() || self.keyboard.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
+        thrown || paging || noticing || self.thumb.moving() || self.keyboard.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
     }
 
     /// The keyboard's own time: delete repeats while it is held, the letter above the finger goes.
@@ -1146,7 +1184,11 @@ impl Store {
     }
 
     fn wait(&self) -> Option<Duration> {
-        self.keyboard.next_tick().filter(|_| self.typing.is_some()).map(|at| at.saturating_duration_since(Instant::now()))
+        let now = Instant::now();
+        let keys = self.keyboard.next_tick().filter(|_| self.typing.is_some()).map(|at| at.saturating_duration_since(now));
+        // a notice that stands wakes the screen when it is time for it to go
+        let notice = self.notice.as_ref().and_then(|(_, n)| n.due(now)).filter(|_| held_ms().is_none());
+        [keys, notice].into_iter().flatten().min()
     }
 
     // ---------------------------------------------------------------- drawing
@@ -1409,8 +1451,8 @@ impl Store {
     /// in from the right; what lies under gives way by 0.3 of the page's travel (`push`).
     fn draw(&mut self, cv: &mut Canvas, f: &Typography, old: &Fonts) {
         self.draw_screen(cv, f, old);
-        if let Some((name, _)) = &self.notice {
-            parts::notice(cv, f, name, "is in the Arcade", None, false, parts::NOTICE_TOP);
+        if let Some((name, n)) = &self.notice {
+            parts::notice(cv, f, name, "is in the Arcade", None, false, n.top());
         }
     }
 
@@ -1833,6 +1875,9 @@ mod tests {
         }
         s.arrivals();
         assert_eq!(s.notice.as_ref().map(|(name, _)| name.as_str()), Some("Moon Lander"));
+        // it drops in from above on the glide, and standing it asks for no frames
+        let n = s.notice.as_ref().unwrap().1;
+        assert!(n.moving() && n.top() < parts::NOTICE_TOP);
         // nothing is said of Weather: on the handset Home shows only what is built for it
         s.notice = None;
         s.asked.insert("weather".into());
@@ -1900,7 +1945,8 @@ mod tests {
         let up = |s: &mut Store, x: f32| s.touch(device::TOUCH_UP, (x * fp::SCALE) as i32, 800);
         down(&mut s, 8.0);
         mv(&mut s, 60.0);
-        assert!((s.page.as_ref().unwrap().at.value - 52.0).abs() < 0.01, "it follows the finger");
+        // (from where the drag is recognised: the slop is taken out)
+        assert!((s.page.as_ref().unwrap().at.value - 42.0).abs() < 0.01, "it follows the finger");
         std::thread::sleep(Duration::from_millis(120));
         mv(&mut s, 61.0);
         std::thread::sleep(Duration::from_millis(120));

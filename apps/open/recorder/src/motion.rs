@@ -26,17 +26,20 @@ fn reduced() -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct Rise {
     glide: Glide,
+    /// A finger holds it (it is open, wherever the finger has it).
+    held: bool,
 }
 
 impl Default for Rise {
     fn default() -> Self {
-        Rise { glide: Glide::at(1.0) }
+        Rise { glide: Glide::at(1.0), held: false }
     }
 }
 
 impl Rise {
     /// Up from under the edge to its place.
     pub fn open(&mut self, now: Instant) {
+        self.held = false;
         if reduced() {
             self.glide.set(0.0);
         } else {
@@ -49,10 +52,28 @@ impl Rise {
 
     /// Back down under the edge.
     pub fn close(&mut self, now: Instant) {
+        self.held = false;
         if reduced() {
             self.glide.set(1.0);
         } else {
             self.glide.to(1.0, false, 0.0, now);
+        }
+    }
+
+    /// Held by a finger at `share` of its way (sheet.js: it follows the finger one to one).
+    pub fn hold(&mut self, share: f32) {
+        self.held = true;
+        self.glide.set(share);
+    }
+
+    /// Let go by a finger: back up to its place, or down under the edge, setting off at the
+    /// hand's `speed` (shares of its way a second, downward positive).
+    pub fn throw(&mut self, down: bool, speed: f32, now: Instant) {
+        self.held = false;
+        if reduced() {
+            self.glide.set(if down { 1.0 } else { 0.0 });
+        } else {
+            self.glide.to(if down { 1.0 } else { 0.0 }, !down, speed, now);
         }
     }
 
@@ -71,12 +92,12 @@ impl Rise {
 
     /// It is on its way up or at its place (not going down, not gone).
     pub fn opening(&self) -> bool {
-        self.glide.target <= 0.0
+        self.held || self.glide.target <= 0.0
     }
 
     /// It has gone down and come to rest.
     pub fn gone(&self) -> bool {
-        !self.glide.moving() && self.glide.value >= 1.0
+        !self.held && !self.glide.moving() && self.glide.value >= 1.0
     }
 }
 

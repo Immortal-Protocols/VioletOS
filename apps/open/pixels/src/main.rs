@@ -41,7 +41,7 @@ use violet::{
     faceplate::{
         self as fp, art, look,
         parts::{self, Tone, FULL, H, TOP, W},
-        spring::{project, rubberband, Glide, Motion},
+        spring::{project, rubberband, Glide, Motion, Tracker},
         tokens::{gesture, layout, size, space, spring},
         Typography,
     },
@@ -550,7 +550,14 @@ enum Field {
 struct Notice {
     heading: String,
     message: &'static str,
-    until: Instant,
+    /// It drops in from above on the glide and goes back up after its time.
+    drop: parts::Dropping,
+}
+
+impl Notice {
+    fn new(heading: String, message: &'static str, was: Option<Notice>) -> Self {
+        Self { heading, message, drop: parts::Dropping::new(Duration::from_millis(2000), was.map(|n| n.drop), Instant::now()) }
+    }
 }
 
 struct Icons {
@@ -572,7 +579,12 @@ struct Icons {
     /// The finger that is down came down at the builder's left edge: it draws the builder back
     /// until it lifts, wherever it goes (past the middle too).
     pulling: bool,
-    trail: Vec<(f32, Instant)>,
+    /// The finger's samples by the touch's own times (gesture.js Tracker), along the way it
+    /// drags.
+    trail: Tracker,
+    /// The sheet or the builder was caught on its way by this touch: where it was going, and
+    /// whether that was opening; let go without moving it, it goes on there.
+    resume: Option<(f32, bool)>,
     notice: Option<Notice>,
     keyboard: Keyboard,
     /// The keyboard was asked up (it rises and falls by itself).
@@ -606,7 +618,8 @@ impl Icons {
             pressed: None,
             down: None,
             pulling: false,
-            trail: Vec::new(),
+            trail: Tracker::default(),
+            resume: None,
             notice: None,
             // the fields hand words to the agent: the keyboard's black key says send
             keyboard: Keyboard::with_action("send"),
@@ -761,7 +774,7 @@ impl Icons {
             return Some((0..self.apps.len()).find(|i| inside(self.cell(*i))).map_or(Hit::Scrim, Hit::Cell));
         }
         if let Some(n) = &self.notice {
-            let ((nx, ny, nw, nh), _) = parts::notice_frames(&self.f, &n.heading, n.message, None, parts::NOTICE_TOP);
+            let ((nx, ny, nw, nh), _) = parts::notice_frames(&self.f, &n.heading, n.message, None, n.drop.top());
             if inside((nx, ny, nw, nh)) {
                 return Some(Hit::Notice);
             }
@@ -812,7 +825,11 @@ impl Icons {
             Hit::Row(i) => self.open(Some(i), ""),
             Hit::Create => self.open(None, ""),
             Hit::Back => self.close(),
-            Hit::Notice => self.notice = None,
+            Hit::Notice => {
+                if let Some(n) = self.notice.as_mut() {
+                    n.drop.leave(Instant::now());
+                }
+            }
             Hit::System => self.editor.as_mut().map_or((), |e| e.system()),
             Hit::Undo => self.editor.as_mut().map_or((), |e| e.undo()),
             Hit::Clear => self.editor.as_mut().map_or((), |e| e.clear()),
@@ -903,12 +920,12 @@ impl Icons {
         let rows = e.grid.rows();
         let same = rows == system_picture(&app);
         if !look::set_own_icon(&app.id, (!same).then_some(rows)) {
-            self.notice = Some(Notice { heading: app.name, message: "has no room for another picture", until: Instant::now() + Duration::from_millis(2000) });
+            self.notice = Some(Notice::new(app.name, "has no room for another picture", self.notice.take()));
             return;
         }
         // a picture given to an application
         fp::feel::haptic("success");
-        self.notice = Some(Notice { heading: app.name, message: if same { "has the system’s picture" } else { "has your picture" }, until: Instant::now() + Duration::from_millis(2000) });
+        self.notice = Some(Notice::new(app.name, if same { "has the system’s picture" } else { "has your picture" }, self.notice.take()));
         self.close();
     }
 
@@ -942,23 +959,41 @@ impl Icons {
             device::TOUCH_DOWN => {
                 self.trail.clear();
                 self.pulling = false;
+                self.resume = None;
                 if self.sheet_shown {
                     // the sheet follows a finger that drags it; a touch on a cell or the scrim is a key
                     self.down = Some((x, y, self.sheet.value, false, now));
+                    self.trail.start(t_us, y, 0.0);
+                    // caught on its way, where it is (and sent on if the touch lets go still)
+                    if self.sheet.moving() {
+                        self.resume = Some((self.sheet.target, self.sheet.target <= 0.0));
+                    }
                     self.sheet.set(self.sheet.value);
                     self.pressed = self.hit(x, y);
                     return true;
                 }
                 if self.editing() {
                     let at = self.builder();
-                    if let Some(e) = self.editor.as_mut() {
+                    // the strip at the builder's left edge, where it stands (on its way in, it
+                    // is the strip's before it is the board's). One leaving is let go: the app has
+                    // gone back to the list, and a finger there does not catch it (unfrozen it
+                    // would run on under the finger and jump back as the drag began)
+                    let leaving = self.slide.moving() && self.slide.target > 0.0;
+                    let strip = !leaving && x >= self.slide.value && x < self.slide.value + gesture::EDGE_WIDTH;
+                    if let Some(e) = self.editor.as_mut().filter(|_| !(strip && self.slide.value >= 1.0)) {
                         // a stroke on the board is never the gesture that draws the pane back
                         if e.begin(&at, x, y) {
                             return true;
                         }
                     }
-                    if x < gesture::EDGE_WIDTH {
+                    if strip {
+                        if self.slide.moving() && self.slide.target <= 0.0 {
+                            // caught on its way in, where it is
+                            self.resume = Some((0.0, true));
+                            self.slide.set(self.slide.value);
+                        }
                         self.down = Some((x, y, self.slide.value, false, now));
+                        self.trail.start(t_us, x, 0.0);
                         self.pulling = true;
                         return false;
                     }
@@ -993,10 +1028,12 @@ impl Icons {
                 }
                 let Some((x0, y0, from, dragging, at)) = self.down else { return false };
                 if self.sheet_shown {
+                    self.trail.add(t_us, y, 0.0);
                     if dragging || (y - y0).abs() > gesture::SLOP {
+                        // the slop is taken out where the drag is recognised (gesture.js)
+                        let y0 = if dragging { y0 } else { y0 + (y - y0).signum() * gesture::SLOP };
                         self.down = Some((x0, y0, from, true, at));
                         self.pressed = None;
-                        self.trail.push((y, now));
                         let to = from + (y - y0);
                         let travel = self.sheet_grid().1;
                         self.sheet.set(if to < 0.0 { rubberband(to, travel) } else { to });
@@ -1007,11 +1044,14 @@ impl Icons {
                 if self.pulling {
                     // the builder drawn back from the left edge (past the middle too: the
                     // finger keeps it until it lifts)
+                    self.trail.add(t_us, x, 0.0);
                     if dragging || (x - x0).abs() > gesture::SLOP {
+                        let x0 = if dragging { x0 } else { x0 + (x - x0).signum() * gesture::SLOP };
                         self.down = Some((x0, y0, from, true, at));
                         self.pressed = None;
-                        self.trail.push((x, now));
-                        self.slide.set((from + (x - x0)).clamp(0.0, W));
+                        let to = from + (x - x0);
+                        // to the left of its place it resists
+                        self.slide.set(if to < 0.0 { rubberband(to, W) } else { to.min(W) });
                         return true;
                     }
                     return false;
@@ -1036,7 +1076,21 @@ impl Icons {
                     return true;
                 }
                 let down = self.down.take();
-                let speed = self.speed(now);
+                // the last sample, along the way it was dragged
+                if self.sheet_shown {
+                    self.trail.add(t_us, y, 0.0);
+                } else if self.pulling {
+                    self.trail.add(t_us, x, 0.0);
+                }
+                let speed = self.trail.velocity().0;
+                // caught on its way and let go without moving it: it goes on where it was going
+                if let (Some((to, opening)), Some((_, _, _, false, _))) = (self.resume.take(), down) {
+                    if self.sheet_shown {
+                        self.sheet.to(to, opening, 0.0, now);
+                    } else if self.pulling {
+                        self.slide.to(to, opening, 0.0, now);
+                    }
+                }
                 if self.sheet_shown {
                     if let Some((_, _, _, true, _)) = down {
                         let travel = self.sheet_grid().1;
@@ -1090,20 +1144,11 @@ impl Icons {
         }
     }
 
-    /// The finger's speed at the end, in logical pixels a second.
-    fn speed(&self, now: Instant) -> f32 {
-        let recent: Vec<_> = self.trail.iter().filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(100)).collect();
-        match (recent.first(), recent.last()) {
-            (Some(a), Some(b)) if b.1 > a.1 => (b.0 - a.0) / b.1.duration_since(a.1).as_secs_f32(),
-            _ => 0.0,
-        }
-    }
-
     fn moving(&self) -> bool {
         self.scroll.moving()
             || self.slide.moving()
             || self.editor.as_ref().is_some_and(|e| e.moving())
-            || self.notice.is_some()
+            || self.notice.as_ref().is_some_and(|n| n.drop.moving())
             || self.keyboard.moving()
             || self.sheet.moving()
             || self.giving.is_some()
@@ -1148,9 +1193,12 @@ impl Icons {
             self.editor = None;
             changed = true;
         }
-        if self.notice.as_ref().is_some_and(|n| now >= n.until) {
-            self.notice = None;
-            changed = true;
+        if let Some(n) = self.notice.as_mut() {
+            n.drop.step(now, false);
+            if n.drop.gone() {
+                self.notice = None;
+                changed = true;
+            }
         }
         changed
     }
@@ -1169,7 +1217,11 @@ impl Icons {
     }
 
     fn wait(&self) -> Option<Duration> {
-        self.keyboard.next_tick().filter(|_| self.typing.is_some()).map(|at| at.saturating_duration_since(Instant::now()))
+        let now = Instant::now();
+        let keys = self.keyboard.next_tick().filter(|_| self.typing.is_some()).map(|at| at.saturating_duration_since(now));
+        // a notice that stands wakes the screen when it is time for it to go
+        let notice = self.notice.as_ref().and_then(|n| n.drop.due(now));
+        [keys, notice].into_iter().flatten().min()
     }
 
     // ------------------------------------------------------------ drawing
@@ -1206,7 +1258,7 @@ impl Icons {
             self.draw_sheet(cv);
         }
         if let Some(n) = &self.notice {
-            parts::notice(cv, &self.f, &n.heading, n.message, None, false, parts::NOTICE_TOP);
+            parts::notice(cv, &self.f, &n.heading, n.message, None, false, n.drop.top());
         }
         // (a keyboard never asked up or down stands: it is drawn only while typing or moving)
         if self.typing.is_some() || self.keyboard.moving() {
@@ -1574,8 +1626,9 @@ mod tests {
         for x in [30.0, 120.0, 200.0, 260.0] {
             icons.touch(device::TOUCH_MOVE, dev(x), y);
         }
-        // past the middle it is still the finger's: it stands where the finger is
-        assert!((icons.slide.value - 256.0).abs() < 1.0, "{}", icons.slide.value);
+        // past the middle it is still the finger's: it stands where the finger is, from where
+        // the drag was recognised (the slop, 10, is taken out: 260 − 4 − 10)
+        assert!((icons.slide.value - 246.0).abs() < 1.0, "{}", icons.slide.value);
         icons.touch(device::TOUCH_UP, dev(260.0), y);
         // let go past the middle, it goes on to the right on the closing glide
         assert_eq!(icons.slide.target, W);
@@ -1589,6 +1642,46 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(120));
         icons.touch(device::TOUCH_UP, dev(40.0), y);
         assert_eq!(icons.slide.target, 0.0);
+    }
+
+    /// The builder on its way in is caught by its left edge where it is; let go without
+    /// moving it, it goes on in. A sheet caught on its way and let go on nothing goes on too.
+    #[test]
+    fn the_builder_and_the_sheet_caught_on_their_way_go_on_when_let_go() {
+        let _look = wearing();
+        wear(settings_from(&[]));
+        let mut icons = Icons::new();
+        icons.open(None, "");
+        let t0 = Instant::now();
+        let at = icons.slide.advance(t0 + std::time::Duration::from_millis(200));
+        assert!(at > 1.0 && at < 0.5 * W, "{at}");
+        let dev = |v: f32| (v * fp::SCALE) as i32;
+        icons.touch(device::TOUCH_DOWN, dev(at + 5.0), dev(400.0));
+        assert!(!icons.slide.moving() && icons.slide.value == at, "caught where it is");
+        icons.touch(device::TOUCH_UP, dev(at + 5.0), dev(400.0));
+        assert!(icons.slide.moving() && icons.slide.target == 0.0, "and it goes on in");
+        // one on its way out is not caught by a finger on its edge: it goes on out
+        icons.slide.set(0.0);
+        icons.close();
+        let t1 = Instant::now();
+        let at = icons.slide.advance(t1 + std::time::Duration::from_millis(40));
+        assert!(at > 1.0 && at < 0.5 * W && icons.editing(), "{at}");
+        icons.touch(device::TOUCH_DOWN, dev(at + 5.0), dev(400.0));
+        assert!(!icons.pulling && icons.slide.moving() && icons.slide.target == W);
+        icons.touch(device::TOUCH_UP, dev(at + 5.0), dev(400.0));
+        // the sheet
+        let mut icons = Icons::new();
+        icons.sheet_shown = true;
+        icons.sheet_open = true;
+        icons.sheet.set(300.0);
+        icons.sheet.to(0.0, true, 0.0, Instant::now());
+        let at = icons.sheet.advance(Instant::now() + std::time::Duration::from_millis(60));
+        icons.touch(device::TOUCH_DOWN, dev(180.0), dev(790.0));
+        assert!(!icons.sheet.moving() && icons.sheet.value == at);
+        // (let go off what it pressed: nothing is done)
+        icons.pressed = None;
+        icons.touch(device::TOUCH_UP, dev(180.0), dev(790.0));
+        assert!(icons.sheet.moving() && icons.sheet.target == 0.0);
     }
 
     #[test]

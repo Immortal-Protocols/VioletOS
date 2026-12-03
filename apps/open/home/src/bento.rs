@@ -224,6 +224,10 @@ pub struct Home {
     pub live: HashMap<String, fp::Live>,
     /// A tile on its way into the bin: not drawn in its place (its movement is drawn apart).
     pub gone: Option<String>,
+    /// The tiles drawn apart in edit mode, over the others (the one carried, and any still
+    /// coming down where they belong: carry.rs): not part of edit mode's still picture, nor of
+    /// a glide.
+    pub apart: Vec<String>,
     /// The key at the foot of edit mode: its bin and its lid (foot.rs).
     pub foot: crate::foot::Foot,
     /// Each tile's place in the tremble, by name, kept for as long as Home is edited: a tile
@@ -250,6 +254,7 @@ impl Home {
             bar_hidden: false,
             live: HashMap::new(),
             gone: None,
+            apart: Vec::new(),
             foot: Default::default(),
             phases: Vec::new(),
         }
@@ -591,19 +596,20 @@ impl Home {
                 .filter(|i| Some(*i) != lifted)
                 .chain(lifted)
             {
-                // (a tile going into the bin is drawn by the bin's own movement, not here)
-                if self.gone.as_deref() == Some(state.apps[i].name.as_str()) {
+                // (a tile going into the bin is drawn by the bin's own movement, not here; nor,
+                // in edit mode's still picture, one drawn apart over it)
+                if self.gone.as_deref() == Some(state.apps[i].name.as_str())
+                    || (self.still && self.is_apart(&state.apps[i].name))
+                {
                     continue;
                 }
                 let cell = self.cells[i];
                 let mut r = cell.rect(self.scroll);
+                // (edit mode's tremble is tremble.rs's, every frame, over the still picture: a
+                // whole drawing of Home stands the tiles straight)
                 if lifted == Some(i) {
                     let (_, x, y) = self.lifted.as_ref().unwrap();
                     r = r.offset(x - r.x0, y - r.y0);
-                } else if self.editing && !self.still {
-                    let phase =
-                        (self.motion_ms + i as f64 * 37.0) / (if i % 2 == 0 { 140. } else { 160. });
-                    r = r.offset(0, (phase * std::f64::consts::PI).sin().round() as i32);
                 }
                 if !r.touches(visible) {
                     continue;
@@ -698,7 +704,7 @@ impl Home {
             );
             canvas.set_clip(previous.intersect(clip));
         }
-        if self.editing && !self.still {
+        if !self.still && (self.editing || self.foot.shown()) {
             self.draw_done(canvas);
         }
         if let Some(sheet) = &state.sheet {
@@ -713,6 +719,17 @@ impl Home {
     /// corners. `key_scale`: the size key's own size (it starts larger when it is touched).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_tile(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
+        self.tile_in(canvas, state, i, r, cell, visible, key_scale, state.pressed == Some(i), true)
+    }
+
+    /// The tile in its full box, in its pressed tones or not (press.rs draws it smaller).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_tile_with(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, pressed: bool) {
+        self.tile_in(canvas, state, i, r, cell, visible, 1.0, pressed, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tile_in(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, key_scale: f32, pressed: bool, shrink: bool) {
         let look = fp::look();
         let ground = &look.ground;
         let app = &state.apps[i];
@@ -721,25 +738,31 @@ impl Home {
         let name = picture(&app.name);
         // the box, the name, the lamp and the picture are the tile's own (tile.rs, which the
         // Arcade draws its tiles with too)
-        crate::tile::draw(
-            canvas,
-            &self.fonts,
-            r,
-            (cell.width, cell.height),
-            &crate::tile::Face {
-                label: crate::ui::display_label(app),
-                picture: name,
-                frame: fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running),
-                live: self.live.get(&app.name),
-                pressed: state.pressed == Some(i),
-                // the first tile may lead: the black of a strong key, with light print
-                lead: i == 0 && look.is("tones", "lead") && !self.index,
-                running,
-                index: self.index,
-                bare: bar && self.editing && !self.index,
-            },
-            visible,
-        );
+        let face = crate::tile::Face {
+            label: crate::ui::display_label(app),
+            picture: name,
+            frame: fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running),
+            live: self.live.get(&app.name),
+            pressed,
+            // the first tile may lead: the black of a strong key, with light print
+            lead: i == 0 && look.is("tones", "lead") && !self.index,
+            running,
+            index: self.index,
+            bare: bar && self.editing && !self.index,
+        };
+        if pressed && shrink && !self.editing && r.width() > 0 && r.height() > 0 {
+            // pressed, the whole tile is smaller about its middle (the press spring's rest,
+            // press.rs), its box in the pressed tones
+            let mut sprite = Canvas::new(r.width() as usize, r.height() as usize);
+            let local = sprite.bounds();
+            sprite.fill(local, ground.chassis);
+            crate::tile::draw_with(&mut sprite, &self.fonts, local, (cell.width, cell.height), &face, local, false);
+            let clip = visible.intersect(canvas.clip());
+            crate::land::scaled_in(canvas, &sprite, r, crate::press::rest(r), ground.chassis, clip);
+            canvas.set_clip(visible);
+        } else {
+            crate::tile::draw_with(canvas, &self.fonts, r, (cell.width, cell.height), &face, visible, false);
+        }
         if self.editing && !self.index {
             // one quiet key on each tile: a small picture of Home's grid, the squares this
             // tile takes in the first ink (shown while a tile is carried too, as the reference
@@ -793,9 +816,10 @@ impl Home {
         // .os-done: at least one module and a half wide, 32 of padding either side
         let w = (1.5 * (STEP - layout::SEAM)).max(2.0 * space::S32 + content);
         let x = (WIDTH - w) / 2.0;
-        let y = base.y0 as f32 / fp::SCALE;
+        // (it comes up from its height and 32 below its place, os.css `.os-done`)
+        let y = base.y0 as f32 / fp::SCALE + self.foot.rise() * (h + space::S32);
         let left = WIDTH / 2.0 - content / 2.0;
-        FootFrame { x, y, w, h, scale: 1.0 + (edit_foot::OVER - 1.0) * self.foot.grown(now), word, delete, bin, bin_left: left, word_left: left + (bin_w + space::S12) * bin }
+        FootFrame { x, y, w, h, scale: 1.0 + (edit_foot::OVER - 1.0) * self.foot.grown(now), word, tone: self.foot.tone(now), bin, bin_left: left, word_left: left + (bin_w + space::S12) * bin }
     }
 
     /// Edit mode's key at the foot, over the tiles (interactions.editFoot): "Done"; red
@@ -806,7 +830,11 @@ impl Home {
         let ground = &fp::look().ground;
         let now = Instant::now();
         let f = self.foot_frame(now);
-        let (fill, ink) = if f.delete { (ground.fault, ground.on_fault) } else { (ground.strong, ground.on_strong) };
+        if f.y >= device::HANDSET.height {
+            return;
+        }
+        // (the word changes at once; the tone goes from Done's to Delete's and back)
+        let (fill, ink) = (violet::mix(ground.strong, ground.fault, f.tone), violet::mix(ground.on_strong, ground.on_fault, f.tone));
         // everything about the key's middle, `scale` times its size (CSS `scale`)
         let (cx, cy) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
         let k = f.scale;
@@ -841,6 +869,13 @@ impl Home {
         let key = Self::done();
         let grow = fp::px(size::CONTROL_MD * (edit_foot::OVER - 1.0)) + 2;
         Rect::new(0, key.y0 - grow, violet::W as i32, (key.y1 + grow).min(violet::H as i32))
+    }
+
+    /// Where the key at the foot can be while it comes up or goes down: from the top of its
+    /// largest to the foot of the glass.
+    pub fn foot_sweep() -> Rect {
+        let r = Self::foot_area();
+        Rect::new(0, r.y0, violet::W as i32, violet::H as i32)
     }
 
     /// The middle of the key at the foot (device pixels): where a tile goes into the bin.
@@ -905,6 +940,11 @@ impl Home {
         (!area.is_empty()).then_some(area)
     }
 
+    /// Is the tile `name` drawn apart (carried, or coming down where it belongs: carry.rs).
+    pub fn is_apart(&self, name: &str) -> bool {
+        self.apart.iter().any(|n| n == name)
+    }
+
     pub fn tile_rect(&self, i: usize) -> Option<Rect> {
         self.cells.get(i).map(|cell| cell.rect(self.scroll))
     }
@@ -925,7 +965,7 @@ struct FootFrame {
     h: f32,
     scale: f32,
     word: &'static str,
-    delete: bool,
+    tone: f32,
     bin: f32,
     bin_left: f32,
     word_left: f32,

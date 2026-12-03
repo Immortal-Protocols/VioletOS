@@ -129,6 +129,13 @@ pub struct Composer {
     pub pending_ring: std::cell::RefCell<Ring>,
     pub log: std::cell::RefCell<Log>,
     pub sides: std::cell::RefCell<Sides>,
+    /// Display prints the agent's edge over every app on this phone, the agent's own page
+    /// included (its band over the app: `band=over` in the runtime's status). There is then
+    /// one edge, Display's, continuous across opening and closing (os/agent.js has one edge
+    /// canvas); this screen draws its own only where Display's is not there.
+    pub edge_by_display: bool,
+    /// Display's edge was the one at the last frame (this screen drew none).
+    sides_off: Cell<bool>,
     pub press: Option<Press>,
     pub touch: Option<Touch>,
     pub attachment_menu: bool,
@@ -157,6 +164,13 @@ pub struct Composer {
     pane_under: RefCell<Option<Canvas>>,
     /// A screen to draw a part at rest into, before it is put where its movement has it.
     scratch: RefCell<Option<Canvas>>,
+    /// The conversation's entrances (os/agent.js, display-agent-12): how many lines it had at
+    /// the last frame (None before the first), your newest words and when they came, when the
+    /// ring where the answer will stand came, and the orange key's glyph and when it changed.
+    lines_seen: Cell<Option<usize>>,
+    you_in: Cell<Option<(usize, Instant)>>,
+    ring_in: Cell<Option<Instant>>,
+    key_pop: Cell<(&'static str, Option<Instant>)>,
 }
 /// What moves on the pairing screen (round 26): the code arriving ring by ring since it was
 /// shown, and the agent's ring of fine dust in the plate while it pairs.
@@ -192,6 +206,8 @@ impl Composer {
             pending_ring: std::cell::RefCell::new(Ring::new(dust::PENDING_POINTS)),
             log: std::cell::RefCell::new(Log { scroll: fp::scroll::Scroller::new(1., 0.), height: 0., view: 0., at_end: true }),
             sides: std::cell::RefCell::new(Sides { edge: fp::edge::Edge::new(tokens::device::HANDSET.width), stepped: std::time::Instant::now(), was: fp::edge::Phase::Idle }),
+            edge_by_display: false,
+            sides_off: Cell::new(false),
             press: None,
             touch: None,
             attachment_menu: false,
@@ -212,6 +228,10 @@ impl Composer {
             pane_was: Cell::new(None),
             pane_under: RefCell::new(None),
             scratch: RefCell::new(None),
+            lines_seen: Cell::new(None),
+            you_in: Cell::new(None),
+            ring_in: Cell::new(None),
+            key_pop: Cell::new(("", None)),
         }
     }
     /// The live grain of the orange key has stepped on since it was drawn (eight times a
@@ -273,7 +293,14 @@ impl Composer {
     }
     /// Something on the agent's screens opens or closes now: it is drawn again at every frame.
     pub fn moving(&self) -> bool {
-        self.menu_pop.get().moving() || self.attach_pop.get().moving() || self.kb.get().moving() || self.kb_on.get() != self.typing || self.pane.get().moving()
+        self.menu_pop.get().moving() || self.attach_pop.get().moving() || self.kb.get().moving() || self.kb_on.get() != self.typing || self.pane.get().moving() || self.entering()
+    }
+    /// An entrance of the conversation is under way: drawn on every frame.
+    fn entering(&self) -> bool {
+        let under = |at: Instant, long: f32| at.elapsed().as_secs_f32() < long;
+        self.you_in.get().is_some_and(|(_, at)| under(at, motion::YOU_IN))
+            || self.ring_in.get().is_some_and(|at| under(at, motion::RING_IN.0 + motion::RING_IN.1))
+            || self.key_pop.get().1.is_some_and(|at| under(at, motion::KEY_POP))
     }
     /// The screen-sized canvas to draw a part at rest into.
     fn scratch(&self, w: usize, h: usize) -> std::cell::RefMut<'_, Canvas> {
@@ -281,7 +308,7 @@ impl Composer {
     }
     /// Is the ring moving: the screen is then drawn again without waiting for news.
     pub fn lively(&self) -> bool {
-        self.first_ring.borrow().dust.lively() || self.pending_ring.borrow().dust.lively() || self.log.borrow().scroll.moving() || self.sides.borrow().edge.phase != fp::edge::Phase::Idle
+        self.first_ring.borrow().dust.lively() || self.pending_ring.borrow().dust.lively() || self.log.borrow().scroll.moving() || (!self.sides_off.get() && self.sides.borrow().edge.phase != fp::edge::Phase::Idle)
     }
     /// The row of keys in the text box: the plate stands 12 over the bottom edge, or over the
     /// keyboard while it is up, and its keys 8 above its foot.
@@ -524,6 +551,13 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
     let most = (total - view).max(0.);
     let mut log = a.composer.log.borrow_mut();
     let now = std::time::Instant::now();
+    // your words just sent come in (the conversation's jump to its end is covered by them)
+    if let Some(seen) = a.composer.lines_seen.replace(Some(a.lines.len())) {
+        if a.lines.len() > seen && a.lines.last().is_some_and(|l| l.0) {
+            a.composer.you_in.set(Some((a.lines.len() - 1, now)));
+        }
+    }
+    let entering = a.composer.you_in.get().map(|(i, at)| (i, motion::you_in(now.saturating_duration_since(at).as_secs_f32())));
     let held = a.composer.touch.is_some_and(|t| t.scrolling);
     log.scroll.resize(view.max(1.), most);
     if log.scroll.moving() {
@@ -541,7 +575,7 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
     drop(log);
     cv.set_clip(fp::bounds(x, WINDOW_TOP, w, view));
     let mut ring_at = None;
-    for item in &items {
+    for (n, item) in items.iter().enumerate() {
         let h = high(item);
         let (you, ring, rows) = item;
         if *ring {
@@ -551,9 +585,21 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
             if *you {
                 let text_w = rows.iter().map(|r| f.width(body, r)).fold(0., f32::max);
                 let bw = (text_w + 2. * pad_lg).ceil().min(0.8 * w);
-                fp::plate(cv, fp::bounds(x + w - bw, y, bw, h), dress.key);
-                for (i, row) in rows.iter().enumerate() {
-                    f.label(cv, body, row, x + w - bw + pad_lg, y + pad + body.line * i as f32, dress.ink_1);
+                let words = |cv: &mut Canvas, y: f32| {
+                    fp::plate(cv, fp::bounds(x + w - bw, y, bw, h), dress.key);
+                    for (i, row) in rows.iter().enumerate() {
+                        f.label(cv, body, row, x + w - bw + pad_lg, y + pad + body.line * i as f32, dress.ink_1);
+                    }
+                };
+                match entering {
+                    // just sent: they rise 36 from 0.92 of their size round their bottom right
+                    // corner and fade in (agent.js:200)
+                    Some((i, e)) if i == n && e < 1. => {
+                        let y = y + 36. * (1. - e);
+                        let frame = fp::bounds(x + w - bw, y, bw, h);
+                        popped(&a.composer, cv, &[(frame, fp::look().corner.key, dress.key)], (x + w, y + h), 0.92 + 0.08 * e, e, |s| words(s, y));
+                    }
+                    _ => words(cv, y),
                 }
             } else {
                 let words = if *ring { y + PENDING_SIDE + tokens::space::S8 } else { y };
@@ -571,11 +617,24 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
             let speaking = a.speaking || a.activity == Activity::Speaking;
             let (mode, level) = if a.activity == Activity::Thinking || !speaking { (dust::Mode::Think, 0.) } else { (dust::Mode::Speak, a.out_level) };
             ring.step(mode, level);
-            if ry + PENDING_SIDE > WINDOW_TOP && ry < foot {
-                ring.dust.draw(cv, x + pad, ry, PENDING_SIDE, dress.accent);
+            // it comes in: 12 below its place and clear, after 120 ms on the ease-out (agent.js:192)
+            let came = match a.composer.ring_in.get() {
+                Some(at) => at,
+                None => {
+                    a.composer.ring_in.set(Some(now));
+                    now
+                }
+            };
+            let e = motion::ring_in(now.saturating_duration_since(came).as_secs_f32());
+            let ry = ry + 12. * (1. - e);
+            if e > 0. && ry + PENDING_SIDE > WINDOW_TOP && ry < foot {
+                ring.dust.draw(cv, x + pad, ry, PENDING_SIDE, violet::mix(dress.chassis, dress.accent, e));
             }
         }
-        None => ring.hide(),
+        None => {
+            a.composer.ring_in.set(None);
+            ring.hide()
+        }
     }
     drop(ring);
     cv.reset_clip();
@@ -628,6 +687,16 @@ fn has_talk(a: &Agent) -> bool {
 fn draw_sides(a: &Agent, cv: &mut Canvas, dress: &fp::Roles) {
     let look = fp::look();
     let mut sides = a.composer.sides.borrow_mut();
+    // Display's edge is over this screen: none of its own under it, out of step with it
+    // (display-agent-8). Its own comes into view afresh if Display's goes.
+    let off = display_edge(a);
+    a.composer.sides_off.set(off);
+    if off {
+        sides.was = fp::edge::Phase::Idle;
+        sides.edge.phase = fp::edge::Phase::Idle;
+        sides.stepped = std::time::Instant::now();
+        return;
+    }
     let phase = if look.is("agentForm", "edge") { phase(a) } else { fp::edge::Phase::Idle };
     let now = std::time::Instant::now();
     let dt = now.duration_since(sides.stepped).as_secs_f32();
@@ -1135,12 +1204,22 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     let (kx, side) = (308., tokens::size::CONTROL_SM);
     let step = fp::parts::grain_step();
     edit.grain_drawn.set(step);
+    // its glyph changed: it pops, 0.8 → 1.08 → 1 round its middle (agent.js:306)
+    let (was, _) = edit.key_pop.get();
+    if was != glyph {
+        edit.key_pop.set((glyph, if was.is_empty() { None } else { Some(now) }));
+    }
+    let pop = edit.key_pop.get().1.map_or(1., |at| motion::key_pop(now.saturating_duration_since(at).as_secs_f32()));
     // pressed, it travels 2 px per edge in the accent's pressed tone, its icon with it
     let travel = if send { tokens::press::TRAVEL } else { 0. };
     let fill = if send { dress.accent_pressed } else { dress.accent };
-    fp::parts::grain_surface(cv, fp::bounds(kx + travel, tools_y + travel, side - 2. * travel, side - 2. * travel), fp::look().corner.key * fp::SCALE, fill, step);
+    let key = fp::bounds(kx + travel, tools_y + travel, side - 2. * travel, side - 2. * travel);
     let small = tokens::size::ICON_XS * (side - 2. * travel) / side;
-    fp::icon(cv, glyph, kx + (side - small) / 2., tools_y + (side - small) / 2., small, dress.on_accent);
+    let orange = |cv: &mut Canvas| {
+        fp::parts::grain_surface(cv, key, fp::look().corner.key * fp::SCALE, fill, step);
+        fp::icon(cv, glyph, kx + (side - small) / 2., tools_y + (side - small) / 2., small, dress.on_accent);
+    };
+    popped(edit, cv, &[(key, fp::look().corner.key, fill)], (kx + side / 2., tools_y + side / 2.), pop, 1., orange);
     if !edit.message.is_empty() {
         f.label(cv, fp::t().caption, &edit.message, 24., top - 22., fp::look().opposite.ink_2)
     }
@@ -1209,7 +1288,8 @@ fn draw_attach_menu(cv: &mut Canvas, f: &Typography, start: f32) {
 /// round `anchor` (logical px) and at `alpha`, cut by its plates (frame, corner, tone).
 #[allow(clippy::too_many_arguments)]
 fn popped(edit: &Composer, cv: &mut Canvas, plates: &[(violet::Rect, f32, u32)], anchor: (f32, f32), scale: f32, alpha: f32, draw: impl FnOnce(&mut Canvas)) {
-    if scale >= 0.999 && alpha >= 0.999 {
+    // (at its size: drawn as it is; a pop past its size, 1.08, is scaled too)
+    if (scale - 1.).abs() < 0.001 && alpha >= 0.999 {
         draw(cv);
         return;
     }
@@ -1284,6 +1364,13 @@ fn first_state(a: &Agent) -> (dust::Mode, f32, bool) {
     } else {
         (dust::Mode::Listen, if talking(a) { a.level } else { 0. }, false)
     }
+}
+
+/// Display prints the agent's edge now: on a phone whose band lies over the app, while the
+/// agent's voice is live (Display's edge is on with the voice: `voice` with its first word 1,
+/// main.rs) and the edge is the agent's form.
+fn display_edge(a: &Agent) -> bool {
+    a.composer.edge_by_display && fp::look().is("agentForm", "edge") && (a.home_session || !a.muted || a.speaking || a.activity == Activity::Speaking)
 }
 
 /// What the agent is doing, as the two sides along the top edge show it.

@@ -54,6 +54,11 @@ const COVERED_RING_MS: u32 = 250;
 const CHECKING_MS: u32 = 8;
 const VOICE_ANIM_MS: u32 = 50;
 const ISLAND_ANIM_MS: u32 = 16;
+/// The droplet is printed at most once in this (a panel frame is 16.7 ms; the timer's 16 ms
+/// passes it).
+const DROPLET_FRAME_NS: u64 = 15_000_000;
+/// A closing waits at most two panel frames for the app under it to hand over a frame.
+const CLOSE_WAIT_NS: u64 = 33_400_000;
 /// The top strip's pull (device px): down 28 (or a flick of 12 in under a quarter second)
 /// opens the agent's screen, up 14 sends the agent away (os/agent.js: dy < -14).
 const PULL_OPEN: i32 = 56;
@@ -367,9 +372,21 @@ pub struct Display {
     edge: ui::Edge,
     edge_on: bool,
     edge_ns: u64,
+    /// The edge has just gone: its rows below the band (its dots reach about 110 down, the
+    /// band's print 72) are given back once with the band's next print.
+    edge_left: bool,
     /// The liquid edge beside the power key: there while the agent is, pulled to open its page.
     droplet: ui::Droplet,
     droplet_ns: u64,
+    /// When the finger took the droplet: its gesture's clock counts from here (an f32 of the
+    /// nanoseconds since boot steps 8 ms after a day of uptime).
+    droplet_t0: u64,
+    /// A closing held whole until the app under it hands over a frame, at most until then.
+    close_wait: u64,
+    /// When the droplet was last printed (once a panel frame), and a print that may not wait
+    /// (a finger on it, a change of what it covers).
+    droplet_printed: u64,
+    droplet_force: bool,
     /// What it covered when it was last drawn (to give those pixels back as it moves).
     droplet_drawn: Rect,
     droplet_dirty: bool,
@@ -441,8 +458,13 @@ impl Display {
             edge: ui::Edge::new(),
             edge_on: false,
             edge_ns: 0,
+            edge_left: false,
             droplet: ui::Droplet::new(),
             droplet_ns: 0,
+            droplet_t0: 0,
+            close_wait: 0,
+            droplet_printed: 0,
+            droplet_force: false,
             droplet_drawn: Rect::new(0, 0, 0, 0),
             droplet_dirty: false,
             droplet_cover: false,
@@ -683,6 +705,12 @@ impl Display {
         // the island's dip and its answer spring move at the panel's rate
         if self.focused && !self.off && self.over_app && (self.droplet.visible() || self.droplet_dirty) {
             at(ISLAND_ANIM_MS);
+            // a print held back (once a panel frame) is made as soon as it may be: a pass that
+            // came early must not push it to the timer's next 16 ms (prints 20 to 30 ms apart)
+            if self.droplet_dirty {
+                let left = (self.droplet_printed + DROPLET_FRAME_NS).saturating_sub(now);
+                at((left.div_ceil(1_000_000) as u32).max(1));
+            }
         }
         if !covered && self.focused && !self.off && self.over_app && (self.island.animating() || self.edge_on) {
             at(ISLAND_ANIM_MS);
@@ -857,6 +885,12 @@ impl Display {
         let before = self.comp.budget.frames;
         match self.comp.present_open(hw, OPEN, r, buf) {
             Ok(_) => {
+                // a closing held for this frame: the app under it is in surface now, the liquid
+                // runs back from this instant
+                if self.droplet.waiting() {
+                    self.droplet.go();
+                    self.droplet_ns = hw.now_ns();
+                }
                 // its top rows and the band over them, in the same step
                 if self.over_app {
                     self.print_band(hw, Mode::App);
@@ -1128,8 +1162,15 @@ impl Display {
             self.edge.start();
             self.edge_ns = now;
         }
+        if self.edge_on && !edge_on {
+            // its dots below the band would stay frozen on a still app: those rows are given
+            // back once, the band printed over them without the edge (os/edge.js stop() clears
+            // its whole canvas at once)
+            self.edge_left = true;
+            self.comp.top_wanted = true;
+        }
         self.edge_on = edge_on;
-        self.comp.top_rows = if edge_on { ui::edge::ROWS } else { 0 };
+        self.comp.top_rows = if edge_on || self.edge_left { ui::edge::ROWS } else { 0 };
         if edge_on {
             let dt = (now.saturating_sub(self.edge_ns) as f32 * 1e-9).clamp(0.0, 0.05);
             self.edge_ns = now;
@@ -1164,9 +1205,21 @@ impl Display {
         // too (rounds 33 and 34)
         if self.agent_was_front && !agent_front && self.over_app && self.focused && !self.off && mode == Mode::App {
             self.droplet.close(!self.voice.active);
+            // held whole until the app now in front has handed over a frame (what is given back
+            // around the liquid comes from its surface, which until then holds the agent's last
+            // frame), two panel frames at most; then it runs from its first instant (`go`)
+            self.droplet.hold();
+            self.close_wait = now + CLOSE_WAIT_NS;
+            self.droplet_ns = now;
             self.droplet_dirty = true;
+            self.droplet_force = true;
+        }
+        if self.droplet.waiting() && now >= self.close_wait {
+            self.droplet.go();
+            self.droplet_ns = now;
         }
         self.agent_was_front = agent_front;
+        self.droplet.set_answered(self.island.answered);
         if !self.voice.active {
             self.droplet.go_too();
         }
@@ -1190,6 +1243,7 @@ impl Display {
             self.droplet_cover = cover;
             self.comp.scene.set_cover(cover || mode != Mode::App);
             self.droplet_dirty = true;
+            self.droplet_force = true;
         }
         let claim = self.droplet.hit().map_or(Rect::new(0, 0, 0, 0), |(x0, y0, x1, y1)| Rect::new(x0, y0, x1, y1));
         self.comp.scene.set_claim(claim);
@@ -1202,23 +1256,30 @@ impl Display {
         if self.band_press.is_some() {
             return false;
         }
-        let (lx, ly, t) = (x as f32 / 2.0, y as f32 / 2.0, now as f32 * 1e-9);
+        let (lx, ly) = (x as f32 / 2.0, y as f32 / 2.0);
         if self.droplet.phase == ui::droplet::HELD {
+            // seconds since the press, exact whatever the uptime
+            let t = now.saturating_sub(self.droplet_t0) as f32 * 1e-9;
             if down {
                 self.droplet.drag(lx, ly, t);
             } else {
-                match self.droplet.release() {
+                match self.droplet.release(t) {
                     ui::droplet::OPEN => self.events |= EV_AGENT_OPEN,
                     // pushed back into the edge (round 32): the agent goes away
                     ui::droplet::AWAY => self.events |= EV_AGENT_AWAY,
                     _ => {}
                 }
+                // what it does now (pour, leave, return) begins at the lift, not at the last pass
+                self.droplet_ns = now;
             }
             self.droplet_dirty = true;
+            self.droplet_force = true;
             return true;
         }
-        if down && self.droplet.press(lx, ly, t) {
+        if down && self.droplet.press(lx, ly, 0.0) {
+            self.droplet_t0 = now;
             self.droplet_dirty = true;
+            self.droplet_force = true;
             return true;
         }
         false
@@ -1230,6 +1291,15 @@ impl Display {
         if !(self.droplet_dirty || self.comp.overlay_wanted) {
             return;
         }
+        // once a panel frame: every request settles it (a SYNC, each touch, the timer), and
+        // printing at each would paint the whole screen several times a frame while it pours.
+        // The app's pixels newly under it (`overlay_wanted`) and a finger on it never wait
+        let now = hw.now_ns();
+        if !self.comp.overlay_wanted && !self.droplet_force && now.saturating_sub(self.droplet_printed) < DROPLET_FRAME_NS {
+            return;
+        }
+        self.droplet_printed = now;
+        self.droplet_force = false;
         let (x0, y0, x1, y1) = self.droplet.bounds();
         let now_rect = Rect::new(x0, y0, x1, y1);
         let area = if self.droplet.visible() { now_rect.bound(&self.droplet_drawn) } else { self.droplet_drawn };
@@ -1280,10 +1350,11 @@ impl Display {
         if !(self.comp.top_wanted || self.drawn_band != Some(band) || self.voice.dirty || self.island.dirty) {
             return;
         }
-        let rows = if self.edge_on { ui::edge::ROWS } else { BAND_H };
+        let rows = if self.edge_on || self.edge_left { ui::edge::ROWS } else { BAND_H };
         if !self.comp.has_surface() {
             return;
         }
+        self.edge_left = false;
         self.drawn_band = Some(band);
         self.voice.dirty = false;
         self.island.dirty = false;
@@ -1299,8 +1370,10 @@ impl Display {
             let mut pen = Pen { hw: &mut *hw, clip: strip };
             let edge = self.edge_on.then_some(&self.edge);
             ui::band_over_app(&mut pen, self.band.status, self.band.indicators, &voice, &island, edge);
-            // the liquid at the top edge lies over the band: printed with it, never erased by it
-            if self.droplet.visible() && !self.droplet.covers() {
+            // the liquid at the top edge lies over the band: printed with it, never erased by it;
+            // so does the pour over these rows, whose own print comes once a panel frame (the app
+            // would show through its top until then)
+            if self.droplet.visible() {
                 ui::paint_droplet(&mut pen, &self.droplet);
             }
             y = strip.y1;

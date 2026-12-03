@@ -264,6 +264,36 @@ struct Flight {
     at: Instant,
 }
 
+/// A carried piece let go where it may not stand, on its way back to its square: where it is
+/// (logical px) and its size, each on the spring `move` (0.35 s, 1.0), the way setting off at
+/// the hand's speed (HANDOFF: a thing carried and let go goes back on `move`).
+#[derive(Clone, Copy)]
+struct Return {
+    sq: usize,
+    x: Motion,
+    y: Motion,
+    scale: Motion,
+}
+
+impl Return {
+    /// Let go at (x, y) (where the piece is drawn) at the hand's speed, toward `to`.
+    fn new(sq: usize, at: (f32, f32), speed: (f32, f32), to: (f32, f32)) -> Self {
+        let (mut x, mut y, mut scale) = (Motion::at(at.0), Motion::at(at.1), Motion::at(motion::CARRY_SCALE));
+        x.to(to.0, speed.0);
+        y.to(to.1, speed.1);
+        scale.to(1.0, 0.0);
+        Return { sq, x, y, scale }
+    }
+
+    /// One step; true while it is still on its way.
+    fn advance(&mut self, now: Instant) -> bool {
+        self.x.advance(now, &spring::MOVE, 0.05);
+        self.y.advance(now, &spring::MOVE, 0.05);
+        self.scale.advance(now, &spring::MOVE, 0.001);
+        self.x.moving() || self.y.moving() || self.scale.moving()
+    }
+}
+
 /// A piece that was taken, for the moment it is still seen.
 #[derive(Clone, Copy)]
 struct Taken {
@@ -341,7 +371,7 @@ struct Game {
     carry: Option<(f32, f32)>,
     flights: Vec<Flight>,
     /// A carried piece that was let go where it may not stand: on its way back.
-    back: Option<Flight>,
+    back: Option<Return>,
     taken: Option<Taken>,
     /// How far each bar is lit: Black, White.
     lit: [Fade; 2],
@@ -621,7 +651,7 @@ impl Game {
             self.sheet_shown = false;
         }
         self.flights.retain(|f| if f.carried { motion::settle(ms(f.at)).is_some() } else { motion::glide(ms(f.at), f.lift).is_some() });
-        if self.back.is_some_and(|f| motion::settle(ms(f.at)).is_none()) {
+        if self.back.as_mut().is_some_and(|b| !b.advance(now)) {
             self.back = None;
         }
         if self.taken.is_some_and(|g| motion::taken(ms(g.at), g.waits).is_none()) {
@@ -760,17 +790,20 @@ fn draw_board(g: &Game, cv: &mut Canvas, t: &Table) {
         }
     }
     // what is on its way stands over the board
-    for flight in g.flights.iter().chain(&g.back) {
+    for flight in &g.flights {
         let piece = g.pos.board[flight.sq];
         let (cx, cy) = t.center(flight.sq);
-        let (to_go, scale) = match (flight.carried, g.back.is_some_and(|b| b.sq == flight.sq)) {
+        let (to_go, scale) = if flight.carried {
             // set down on its point: it stands there already and only settles to its size
-            (true, false) => motion::settle(ms(flight.at)).map_or((0.0, 1.0), |(_, scale)| (0.0, scale)),
-            // let go elsewhere: back to its square
-            (true, true) => motion::settle(ms(flight.at)).unwrap_or((0.0, 1.0)),
-            _ => motion::glide(ms(flight.at), flight.lift).unwrap_or((0.0, 1.0)),
+            motion::settle(ms(flight.at)).map_or((0.0, 1.0), |(_, scale)| (0.0, scale))
+        } else {
+            motion::glide(ms(flight.at), flight.lift).unwrap_or((0.0, 1.0))
         };
         fig(cv, piece, cx + (flight.from.0 - cx) * to_go, cy + (flight.from.1 - cy) * to_go, piece_side, scale, bx.ink_1);
+    }
+    // let go elsewhere: back to its square on `move`, from the hand's speed
+    if let Some(b) = g.back {
+        fig(cv, g.pos.board[b.sq], b.x.value, b.y.value, piece_side, b.scale.value, bx.ink_1);
     }
     if let Some(gone) = g.taken {
         if let Some((scale, seen)) = motion::taken(ms(gone.at), gone.waits) {
@@ -825,6 +858,8 @@ fn main() {
     let mut cv = screen.canvas();
     let mut active = true;
     let mut down: Option<(f32, f32, Target)> = None;
+    // the finger's samples by the touch's own times, for the speed a piece is let go with
+    let mut trail = fp::spring::Tracker::default();
     let mut dirty = true;
     // woken by the timer, not by a touch; whether the last frame was still moving; what the
     // clocks and the lamp showed when the screen was last drawn
@@ -894,9 +929,11 @@ fn main() {
                     fp::feel::key_down(Tone::Strong, false);
                 }
                 down = Some((x, y, target));
+                trail.start(fp::scroll::stamp(event.t_us, Instant::now()), x, y);
             }
             device::TOUCH_MOVE => {
                 let Some((sx, sy, target)) = down else { continue };
+                trail.add(fp::scroll::stamp(event.t_us, Instant::now()), x, y);
                 let gone = (x - sx).hypot(y - sy);
                 if game.pressed && gone > tokens::press::CANCEL_DISTANCE {
                     game.pressed = false;
@@ -922,7 +959,10 @@ fn main() {
                     let point = t.square(x, y).and_then(|sq| game.targets().copied().find(|m| m.to == sq));
                     match point {
                         Some(m) => game.go(m, true),
-                        None => game.back = Some(Flight { sq: from, from: (x, y - motion::CARRY_LIFT), lift: motion::CARRY_SCALE, carried: true, at: Instant::now() }),
+                        None => {
+                            trail.add(fp::scroll::stamp(event.t_us, Instant::now()), x, y);
+                            game.back = Some(Return::new(from, (x, y - motion::CARRY_LIFT), trail.velocity(), t.center(from)));
+                        }
                     }
                     game.carry = None;
                 } else if (x - sx).hypot(y - sy) < motion::CARRY_SLOP || (target == Target::NewGame && pressed) {
@@ -957,6 +997,29 @@ mod tests {
             g.pos.board[at(square)] = *piece;
         }
         g.legal = g.pos.moves();
+    }
+
+    /// A carried piece let go off a point goes back on the spring `move` from where it was
+    /// let go, setting off with the hand's speed (no fixed tween), and settles to its size.
+    #[test]
+    fn a_piece_let_go_off_a_point_goes_back_on_move_with_the_hands_speed() {
+        let t0 = Instant::now();
+        let mut b = Return::new(3, (200.0, 300.0), (900.0, -400.0), (60.0, 500.0));
+        assert_eq!((b.x.velocity, b.y.velocity), (900.0, -400.0));
+        assert_eq!(b.scale.value, motion::CARRY_SCALE);
+        // a moment on it has gone on the way the hand threw it before it turns back
+        let mut x = b.x;
+        x.step(0.016, &spring::MOVE, 0.05);
+        assert!(x.value > 200.0, "{}", x.value);
+        // and in the end it stands on its square at its size
+        let mut going = true;
+        for ms in (16..3000).step_by(16) {
+            going = b.advance(t0 + Duration::from_millis(ms));
+            if !going {
+                break;
+            }
+        }
+        assert!(!going && b.x.value == 60.0 && b.y.value == 500.0 && b.scale.value == 1.0);
     }
 
     #[test]
