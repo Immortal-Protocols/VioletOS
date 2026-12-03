@@ -1560,7 +1560,11 @@ impl Runtime {
     /// tile gives way under it (os/shell.js plays `commit` for an application closing to Home;
     /// the owner, 3 December: at the landing).
     fn landed_in_tile(&mut self, at_home: bool, tile: super::app_motion::Tile, nudge: f32, now: u64) {
-        super::haptic::play("commit");
+        // (unless the owner turned touch signals off: Settings › Sound and touch, `fp.haptics`,
+        // as every app's own signals are, violet::haptic::allowed)
+        if self.setting("fp.haptics").map_or(true, |v| v.trim() != "off") {
+            super::haptic::play("commit");
+        }
         if let (true, Some(h)) = (at_home, self.home.filter(|&h| self.apps[h].is_some())) {
             let (x, y) = tile.centre();
             let code = (nudge * 10_000.0) as u16;
@@ -2536,10 +2540,19 @@ impl Runtime {
                 String::from("ok\n")
             }
             // The list of every program in /apps.
-            // "power off" (power.rs); plain "power" is Power's state (powerctl.rs, below).
-            Some("power") if line.split_whitespace().nth(1) == Some("off") => self.power_command(i, &mut words),
+            // "power off" and "power sheet" (power.rs); plain "power" is Power's state
+            // (powerctl.rs, below).
+            Some("power") if matches!(line.split_whitespace().nth(1), Some("off" | "sheet")) => self.power_command(i, &mut words),
             Some("location") if words.next().is_none() && self.foreground == Some(i) && self.focused && !super::trusted_ui::covers() => self.location.read(i, sys::now_ns()),
             Some("location") => String::from("unavailable\n"),
+            // What the phone is (Settings › About › Device).
+            Some("device") if words.next().is_none() => String::from(if cfg!(fogona_board) {
+                "Moto G Play (2024)\n"
+            } else if cfg!(moto_board) {
+                "Moto G Pure (XT2163DL)\n"
+            } else {
+                "QEMU\n"
+            }),
             Some("apps") => {
                 self.set_foreground(None);
                 self.shell.dirty = true;

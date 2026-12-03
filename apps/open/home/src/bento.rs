@@ -705,7 +705,7 @@ impl Home {
             self.draw_done(canvas);
         }
         if let Some(sheet) = &state.sheet {
-            crate::sheet::draw_sheet(canvas, legacy_fonts, sheet);
+            crate::sheet::draw_sheet(canvas, &self.fonts, sheet, sheet.bar(std::time::Instant::now()));
         }
         canvas.set_clip(previous);
     }

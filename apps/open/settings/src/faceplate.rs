@@ -516,7 +516,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 second.push(info("USB startup", &usb_line(phase)));
             }
             vec![
-                rows(None, vec![info("System", "VioletOS"), info("Device", "Moto G Pure (XT2163DL)"), info("Kernel", "seL4 · AArch64")]),
+                rows(None, vec![info("System", "VioletOS"), info("Device", &device_name()), info("Kernel", "seL4 · AArch64")]),
                 rows(None, second),
             ]
         }
@@ -2145,6 +2145,17 @@ impl Menu {
 /// Ask the system for the power sheet (runtime/open/power.rs, the sheet the held power key
 /// brings on Home). True when it said it is coming; on the Mac, and on a system that does not
 /// know the word yet, false.
+/// What the phone is, as the system says (Settings › About; HANDOFF section 8: it was fixed in
+/// the code as the Moto G Pure, also on the Moto G Play).
+fn device_name() -> String {
+    if cfg!(any(test, target_os = "macos")) {
+        return "Moto G Play (2024)".into();
+    }
+    let name = violet::sys("device");
+    let name = name.trim();
+    if name.is_empty() || name.starts_with("error") { "This phone".into() } else { name.into() }
+}
+
 fn power_sheet() -> bool {
     if cfg!(any(test, target_os = "macos")) {
         return false;

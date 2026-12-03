@@ -1,30 +1,64 @@
-//! Home's power sheet, which the held power key brings up (runtime/open/power.rs
-//! sends KEY_POWER to Home), in the look's own tones.
+//! Home's power sheet, which the held power key brings up (runtime/open/power.rs sends
+//! KEY_POWER to Home): the design's hold to power off (Faceplate round 23, `os.system.power()`;
+//! `interactions.power`, `hold`). One row over the scrim: a key in the full red, its words at
+//! its left and the power icon at its right, and beside it a square key with a cross, which is
+//! Cancel (no word Cancel). Held, a bar in a deeper red grows over the key from its left edge,
+//! a straight line because it shows time: `press` when it is taken, `tick` at one and at two
+//! seconds; at three `success`, "Powering off", the full bar stands 0.35 s, the sheet leaves
+//! and the phone powers off. Let go before (or slid off the key): `tick`, the bar is gone in
+//! 0.2 s on the design's ease-out, nothing else happens. (The old card with "Power off" and
+//! "Cancel" words is gone; the owner, rounds 21 to 23: "hold it for 3 seconds and it becomes
+//! more red ... then it shuts down", "just put the X there".)
 use std::time::Instant;
-use violet::faceplate::spring::Glide;
-use violet::{Canvas, Fonts, Rect, H, W};
-
-use crate::ui::center_baseline;
+use violet::faceplate::{
+    self as fp,
+    interactions::{hold, power},
+    spring::{ease, Glide},
+    Typography,
+};
+use violet::{Canvas, Rect, H, W};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SheetHit {
+    /// The red key (held).
     Off,
     Cancel,
 }
 
+/// What a frame of the hold asks for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Held {
+    /// Nothing to tell.
+    On,
+    /// A whole second passed while held (1 or 2): `tick`.
+    Tick,
+    /// Held to the end: `success`, "Powering off".
+    Done,
+    /// The full bar has stood its while: the sheet leaves and the phone powers off.
+    PowerOff,
+}
+
 /// The sheet the held power key brings up. It rises from below the glass over its scrim and
 /// goes down again on the one movement of what opens and closes (`spring::Glide`, 0.35 s
-/// opening, 0.32 s closing, no bounce); the scrim comes and goes with where the card is, not
+/// opening, 0.32 s closing, no bounce); the scrim comes and goes with where the row is, not
 /// on a clock of its own (fp-sheet: "the scrim fades with the position").
 #[derive(Clone, Default)]
 pub struct Sheet {
     pub pressed: Option<SheetHit>,
-    /// Power off was chosen: the phone is going down.
+    /// Held to the end: the phone is going down.
     pub going: bool,
-    /// Where the card is: 0 standing, 1 gone below the glass.
+    /// Where the row is: 0 standing, 1 gone below the glass.
     pub y: Glide,
     /// On its way down: once there, the sheet is gone.
     pub closing: bool,
+    /// When the red key was taken (it is held).
+    pub held_at: Option<Instant>,
+    /// The whole seconds told so far while held.
+    told: u32,
+    /// Let go before the end: the bar goes from this share at this time.
+    back: Option<(Instant, f32)>,
+    /// Held to the end at this time.
+    done_at: Option<Instant>,
 }
 
 impl Sheet {
@@ -39,6 +73,8 @@ impl Sheet {
     pub fn close(&mut self, now: Instant) {
         self.closing = true;
         self.pressed = None;
+        self.held_at = None;
+        self.back = None;
         self.y.to(1.0, false, 0.0, now);
     }
 
@@ -52,9 +88,101 @@ impl Sheet {
         self.y.moving()
     }
 
-    /// How far below its place the card is drawn (device px).
+    /// The red key taken by a finger: the bar begins to grow (`press`).
+    pub fn take(&mut self, now: Instant) {
+        if self.done_at.is_some() {
+            return;
+        }
+        self.held_at = Some(now);
+        self.told = 0;
+        self.back = None;
+        self.pressed = Some(SheetHit::Off);
+    }
+
+    /// The finger let go of the red key, or slid off it, before the end: the bar goes back
+    /// (`tick`). True if it was held.
+    pub fn let_go(&mut self, now: Instant) -> bool {
+        let Some(at) = self.held_at.take() else { return false };
+        if self.done_at.is_some() {
+            return false;
+        }
+        self.pressed = None;
+        self.back = Some((now, Self::share_since(at, now)));
+        true
+    }
+
+    fn share_since(at: Instant, now: Instant) -> f32 {
+        (now.saturating_duration_since(at).as_secs_f32() / hold::SECONDS).clamp(0.0, 1.0)
+    }
+
+    /// How much of the key the bar covers now (0 to 1).
+    pub fn bar(&self, now: Instant) -> f32 {
+        if self.done_at.is_some() {
+            return 1.0;
+        }
+        if let Some(at) = self.held_at {
+            return Self::share_since(at, now);
+        }
+        match self.back {
+            Some((at, from)) => {
+                let t = now.saturating_duration_since(at).as_secs_f32() / hold::BACK;
+                from * (1.0 - ease(t))
+            }
+            None => 0.0,
+        }
+    }
+
+    /// The bar is moving (held, or going back): a frame every frame of the panel.
+    pub fn animating(&self, now: Instant) -> bool {
+        self.held_at.is_some()
+            || self.done_at.is_some_and(|d| !self.going || now.saturating_duration_since(d).as_secs_f32() < power::HOLD_AT_END)
+            || self.back.is_some_and(|(at, _)| now.saturating_duration_since(at).as_secs_f32() < hold::BACK)
+    }
+
+    /// A frame on: a whole second (`Tick`), the end (`Done`), or the full bar has stood its
+    /// while (`PowerOff`).
+    pub fn step(&mut self, now: Instant) -> Held {
+        if let Some(d) = self.done_at {
+            if !self.going && now.saturating_duration_since(d).as_secs_f32() >= power::HOLD_AT_END {
+                self.going = true;
+                return Held::PowerOff;
+            }
+            return Held::On;
+        }
+        if self.back.is_some_and(|(at, _)| now.saturating_duration_since(at).as_secs_f32() >= hold::BACK) {
+            self.back = None;
+        }
+        let Some(at) = self.held_at else { return Held::On };
+        let p = Self::share_since(at, now);
+        if p >= 1.0 {
+            self.done_at = Some(now);
+            self.held_at = None;
+            return Held::Done;
+        }
+        let s = (p * hold::SECONDS) as u32;
+        if s > self.told {
+            self.told = s;
+            if hold::TICKS.contains(&(s as f32)) {
+                return Held::Tick;
+            }
+        }
+        Held::On
+    }
+
+    /// The words on the key now.
+    pub fn word(&self) -> &'static str {
+        if self.done_at.is_some() {
+            hold::WORDS[2]
+        } else if self.held_at.is_some() {
+            hold::WORDS[1]
+        } else {
+            hold::WORDS[0]
+        }
+    }
+
+    /// How far below its place the row is drawn (device px).
     pub fn drop_px(&self) -> i32 {
-        (self.y.value.clamp(0.0, 1.0) * (H as i32 - CARD.y0) as f32).round() as i32
+        (self.y.value.clamp(0.0, 1.0) * (H as i32 - GRAB.y0) as f32).round() as i32
     }
 
     /// How much of the scrim is laid, 0 to 1.
@@ -63,12 +191,18 @@ impl Sheet {
     }
 }
 
-pub const CARD: Rect = Rect::new(56, 520, W as i32 - 56, 1000);
-pub const OFF: Rect = Rect::new(96, 700, W as i32 - 96, 804);
-pub const CANCEL: Rect = Rect::new(96, 836, W as i32 - 96, 940);
+/// The row as the reference lays it out (logical px, `power-sheet`): the key 12 from the left,
+/// 251 wide, 81 high (`power.height`), its foot 12 over the glass's; the square Cancel key of
+/// the same height 4 beside it; the sheet's grab 10 over them.
+const ROW_Y: f32 = 707.0;
+pub const KEY: Rect = Rect::new(24, 1414, 24 + 502, 1414 + 162);
+pub const CANCEL: Rect = Rect::new(534, 1414, 534 + 162, 1414 + 162);
+const GRAB: Rect = Rect::new(328, 1394, 328 + 64, 1394 + 8);
+/// What a frame of the sheet at rest redraws: the grab, the key and Cancel.
+pub const CARD: Rect = Rect::new(0, 1380, W as i32, H as i32);
 
 pub fn sheet_hit(x: i32, y: i32) -> Option<SheetHit> {
-    if OFF.contains(x, y) {
+    if KEY.contains(x, y) {
         Some(SheetHit::Off)
     } else if CANCEL.contains(x, y) {
         Some(SheetHit::Cancel)
@@ -77,40 +211,44 @@ pub fn sheet_hit(x: i32, y: i32) -> Option<SheetHit> {
     }
 }
 
-pub fn draw_sheet(c: &mut Canvas, f: &Fonts, s: &Sheet) {
-    // in the look's own tones, light or dark (the design's hold-to-power-off sheet of 0.22 is
-    // still to come): the scrim, a box with no line round it, the fault key and a plain key
-    let fp = violet::faceplate::look();
-    let (g, b) = (&fp.ground, &fp.boxes);
+/// The sheet over the scrim, with the bar at `bar` of the key.
+pub fn draw_sheet(c: &mut Canvas, f: &Typography, s: &Sheet, bar: f32) {
+    let look = fp::look();
+    let (g, b) = (&look.ground, &look.boxes);
     c.round_rect_alpha(Rect::new(0, 0, W as i32, H as i32), 0.0, g.scrim | 0xff00_0000, (g.scrim >> 24) as f32 / 255.0 * s.scrim());
-    if s.going {
-        f.bold(40.0).centered(c, "Powering off…", 0, W as i32, H as i32 / 2, g.ink_1);
-        return;
-    }
     let dy = s.drop_px();
-    let (card, off, cancel) = (CARD.offset(0, dy), OFF.offset(0, dy), CANCEL.offset(0, dy));
-    if card.y0 >= H as i32 {
+    let (key, cancel, grab) = (KEY.offset(0, dy), CANCEL.offset(0, dy), GRAB.offset(0, dy));
+    if grab.y0 >= H as i32 {
         return;
     }
-    c.round_rect(card, 32.0, b.key);
-    f.bold(44.0).centered(c, "Power", card.x0, card.x1, card.y0 + 114, b.ink_1);
-
-    let face = f.bold(30.0);
-    let pressed = |h| s.pressed == Some(h);
-
-    let off_bg = if pressed(SheetHit::Off) { b.fault_pressed } else { b.fault };
-    c.round_rect(off, 16.0, off_bg);
-    face.centered(c, "Power off", off.x0, off.x1, center_baseline(&face, off), b.on_fault);
-
-    let cancel_bg = if pressed(SheetHit::Cancel) { b.key_pressed } else { b.key_well };
-    c.round_rect(cancel, 16.0, cancel_bg);
-    face.centered(c, "Cancel", cancel.x0, cancel.x1, center_baseline(&face, cancel), b.ink_1);
+    let corner = 8.0 * fp::SCALE;
+    c.round_rect(grab, 3.0 * fp::SCALE, b.key);
+    // the key in the full red, and over it from its left edge the deeper red bar, the key's
+    // corners cutting it (its right edge straight: it shows time)
+    c.round_rect(key, corner, b.fault);
+    let reach = (bar.clamp(0.0, 1.0) * key.width() as f32).round() as i32;
+    if reach > 0 {
+        let was = c.clip();
+        c.set_clip(Rect::new(key.x0, key.y0, key.x0 + reach, key.y1).intersect(was));
+        c.round_rect(key, corner, b.fault_level);
+        c.set_clip(was);
+    }
+    let top = ROW_Y + dy as f32 / fp::SCALE;
+    let style = fp::t().title;
+    let line = style.line;
+    f.label(c, style, s.word(), 28.0, top + (power::HEIGHT - line) / 2.0, b.on_fault);
+    let icon = 32.0;
+    fp::icon(c, "power", 263.0 - 16.0 - icon, top + (power::HEIGHT - icon) / 2.0, icon, b.on_fault);
+    // Cancel: a square key in the boxes' tone with the cross
+    let pressed = s.pressed == Some(SheetHit::Cancel);
+    c.round_rect(cancel, corner, if pressed { b.key_pressed } else { b.key });
+    fp::icon(c, "close", 267.0 + (power::HEIGHT - icon) / 2.0, top + (power::HEIGHT - icon) / 2.0, icon, b.ink_1);
 }
 
 /// A frame of the sheet over `under` (Home as it stood when the sheet came, sharp), within
 /// `clip`: nothing of Home is drawn anew (a whole drawing for every touch on the sheet held
 /// its keys' press 70 to 85 ms).
-pub fn frame(c: &mut Canvas, under: &Canvas, f: &Fonts, s: &Sheet, clip: Rect) {
+pub fn frame(c: &mut Canvas, under: &Canvas, f: &Typography, s: &Sheet, clip: Rect, now: Instant) {
     let clip = clip.intersect(c.bounds()).intersect(under.bounds());
     if clip.is_empty() || under.w != c.w {
         return;
@@ -122,23 +260,23 @@ pub fn frame(c: &mut Canvas, under: &Canvas, f: &Fonts, s: &Sheet, clip: Rect) {
         let row = y * c.w;
         c.px[row + x0..row + x1].copy_from_slice(&under.px[row + x0..row + x1]);
     }
-    draw_sheet(c, f, s);
+    draw_sheet(c, f, s, s.bar(now));
     c.reset_clip();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// It rises from below the glass on the glide with its scrim coming as it comes, and goes
     /// down again the same way (home-17).
     #[test]
     fn the_sheet_rises_with_its_scrim_and_goes_down_again() {
-        use std::time::Duration;
         let t0 = Instant::now();
         let mut s = Sheet::rising(t0);
         assert!(s.moving());
-        assert_eq!((s.drop_px(), s.scrim()), (H as i32 - CARD.y0, 0.0));
+        assert_eq!((s.drop_px(), s.scrim()), (H as i32 - GRAB.y0, 0.0));
         let mut last = s.drop_px();
         for ms in (16..1000).step_by(16) {
             s.y.advance(t0 + Duration::from_millis(ms));
@@ -156,31 +294,97 @@ mod tests {
         assert!(!s.moving() && s.scrim() == 0.0);
     }
 
-    /// A key pressed on the sheet at rest redraws the card alone over Home as it was, and
-    /// nothing beside the card: the rows beside it keep their scrim.
+    /// Held three seconds: a tick at one and at two, the bar growing straight with time, then
+    /// "Powering off" with the full bar standing 0.35 s before the phone powers off.
     #[test]
-    fn a_frame_of_the_card_leaves_what_is_beside_it() {
+    fn held_three_seconds_it_powers_off() {
+        let t0 = Instant::now();
+        let mut s = Sheet::default();
+        assert_eq!(s.word(), "Hold to power off");
+        s.take(t0);
+        assert_eq!(s.word(), "Keep holding");
+        let mut ticks = Vec::new();
+        let mut done = None;
+        for ms in (0..=3400).step_by(16) {
+            let now = t0 + Duration::from_millis(ms);
+            if ms <= 2990 {
+                assert!((s.bar(now) - ms as f32 / 3000.0).abs() < 1e-3, "straight with time at {ms}");
+            }
+            match s.step(now) {
+                Held::Tick => ticks.push(ms),
+                Held::Done => done = Some(ms),
+                Held::PowerOff => {
+                    let d = done.expect("the end first");
+                    assert!((ms - d) as f32 >= power::HOLD_AT_END * 1000.0 - 1.0 && (ms - d) <= 370, "{ms} after {d}");
+                    assert_eq!(s.word(), "Powering off");
+                    assert_eq!(s.bar(now), 1.0);
+                    assert_eq!(ticks.len(), 2);
+                    assert!((1000..1016).contains(&ticks[0]) && (2000..2016).contains(&ticks[1]), "{ticks:?}");
+                    return;
+                }
+                Held::On => {}
+            }
+        }
+        panic!("never powered off: {ticks:?} {done:?}");
+    }
+
+    /// Let go before the end: nothing happens, the bar is gone in 0.2 s, and the words return.
+    #[test]
+    fn let_go_before_the_end_nothing_happens() {
+        let t0 = Instant::now();
+        let mut s = Sheet::default();
+        s.take(t0);
+        let t1 = t0 + Duration::from_millis(1500);
+        assert_eq!(s.step(t1), Held::Tick);
+        assert!(s.let_go(t1));
+        assert_eq!(s.word(), "Hold to power off");
+        assert!((s.bar(t1) - 0.5).abs() < 1e-3);
+        let mid = s.bar(t1 + Duration::from_millis(60));
+        assert!(mid < 0.5 && mid > 0.0);
+        assert_eq!(s.bar(t1 + Duration::from_millis(200)), 0.0);
+        for ms in (0..2000).step_by(16) {
+            assert_ne!(s.step(t1 + Duration::from_millis(ms)), Held::PowerOff);
+        }
+        assert!(!s.going && !s.animating(t1 + Duration::from_millis(300)));
+    }
+
+    /// A key pressed on the sheet at rest redraws the row alone over Home as it was, and
+    /// nothing beside it: the rows above keep their scrim.
+    #[test]
+    fn a_frame_of_the_row_leaves_what_is_above_it() {
         let _look = violet::faceplate::look::hold_worn();
-        let fonts = Fonts::faceplate();
+        let fonts = Typography::load();
         let mut c = Canvas::new(W, H);
         c.fill(c.bounds(), 0xff11_2233);
         let mut under = Canvas::new(W, H);
         under.fill(under.bounds(), 0xffaa_bbcc);
         let mut s = Sheet::default();
         s.pressed = Some(SheetHit::Cancel);
-        frame(&mut c, &under, &fonts, &s, CARD);
-        let mid = (CARD.y0 + CARD.y1) / 2;
-        assert_eq!(c.get(10, mid), 0xff11_2233, "beside the card");
+        frame(&mut c, &under, &fonts, &s, CARD, Instant::now());
         assert_eq!(c.get(W as i32 / 2, CARD.y0 - 10), 0xff11_2233, "above it");
-        assert_ne!(c.get(W as i32 / 2, mid), 0xff11_2233, "the card");
+        // (in the key's padding, left of its words)
+        assert_ne!(c.get(KEY.x0 + 12, (KEY.y0 + KEY.y1) / 2), 0xff11_2233, "the key");
+        assert_eq!(c.get(KEY.x0 + 12, (KEY.y0 + KEY.y1) / 2), fp::look().boxes.fault, "in the full red");
+    }
+
+    /// The bar covers the key from its left as far as it has come, in the deeper red.
+    #[test]
+    fn the_bar_grows_from_the_keys_left_edge() {
+        let _look = violet::faceplate::look::hold_worn();
+        let fonts = Typography::load();
+        let mut c = Canvas::new(W, H);
+        let s = Sheet { y: Glide::at(0.0), ..Default::default() };
+        draw_sheet(&mut c, &fonts, &s, 0.5);
+        let (mid_y, b) = ((KEY.y0 + KEY.y1) / 2 + 30, &fp::look().boxes);
+        assert_eq!(c.get(KEY.x0 + 12, mid_y), b.fault_level);
+        assert_eq!(c.get(KEY.x0 + KEY.width() / 2 + 20, mid_y), b.fault);
     }
 
     #[test]
     fn sheet_buttons() {
-        let _look = violet::faceplate::look::hold_worn();
-        assert_eq!(sheet_hit(360, 750), Some(SheetHit::Off));
-        assert_eq!(sheet_hit(360, 888), Some(SheetHit::Cancel));
+        assert_eq!(sheet_hit(200, 1490), Some(SheetHit::Off));
+        assert_eq!(sheet_hit(600, 1490), Some(SheetHit::Cancel));
         assert_eq!(sheet_hit(360, 300), None);
-        assert!(OFF.y1 < CANCEL.y0 && CANCEL.y1 < CARD.y1);
+        assert!(KEY.x1 < CANCEL.x0 && CANCEL.x1 <= W as i32 - 24);
     }
 }

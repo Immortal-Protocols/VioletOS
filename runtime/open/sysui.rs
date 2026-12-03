@@ -230,7 +230,7 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.
-        ("power", Some("off")) => FRONT | NOT_LOCKED,
+        ("power", Some("off" | "sheet")) => FRONT | NOT_LOCKED,
         ("location", _) => FRONT | NOT_LOCKED | NOT_COVERED,
         // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.
         ("power", Some("dvfs" | "hw" | "spm" | "watch" | "suspend" | "spm-firmware" | "spm-start" | "spm-park" | "spm-mcdi")) => SYSTEM | USB,

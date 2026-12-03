@@ -725,7 +725,7 @@ fn main() {
             // a throw, or edit mode (its tremble, a carried tile, the key at the foot), or that
             // key going down after it: a frame for every frame of the panel
             violet::frame::due()
-        } else if focused && (landing.is_some() || press.as_ref().is_some_and(|p| p.moving()) || s.sheet.as_ref().is_some_and(|sh| sh.moving())) {
+        } else if focused && (landing.is_some() || press.as_ref().is_some_and(|p| p.moving()) || s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(Instant::now()))) {
             // the tile an application landed in, a tile pressed: a frame for every frame of the
             // panel
             violet::frame::due()
@@ -946,37 +946,41 @@ fn main() {
                 if s.sheet.as_ref().is_some_and(|sh| !sh.moving() && !sh.closing && !sh.going) {
                     let hit = sheet::sheet_hit(e.x, e.y);
                     if let Some(sh) = s.sheet.as_mut() {
-                        if hit.is_none() && !sheet::CARD.contains(e.x, e.y) {
-                            // a touch beside it: it goes down
-                            sh.close(now);
-                            sheet_drawn = now - DISPLAY_PERIOD;
-                        } else {
-                            sh.pressed = hit;
+                        match hit {
+                            // a touch beside the row: it goes down
+                            None if !sheet::CARD.contains(e.x, e.y) => {
+                                sh.close(now);
+                                sheet_drawn = now - DISPLAY_PERIOD;
+                            }
+                            // the red key taken: held, the bar grows (`press`)
+                            Some(sheet::SheetHit::Off) => {
+                                sh.take(now);
+                                violet::haptic("press");
+                            }
+                            hit => sh.pressed = hit,
                         }
                     }
-                    // a key pressed: the card alone, over Home as it was
+                    // a key pressed: the row alone, over Home as it was
                     if let (Some(sh), Some(under)) = (s.sheet.as_ref().filter(|sh| !sh.closing), sheet_under.as_ref()) {
-                        sheet::frame(&mut c, under, &fonts, sh, sheet::CARD);
+                        sheet::frame(&mut c, under, &home.fonts, sh, sheet::CARD, now);
                         show(&mut c, &mut screen, sheet::CARD, &home, &s);
                     }
                 }
             }
+            // a finger holding the red key slides off it: it has let go (`tick`, the bar goes back)
+            Ok(e) if e.kind == TOUCH_MOVE && s.sheet.as_ref().is_some_and(|sh| sh.held_at.is_some()) && !sheet::KEY.contains(e.x, e.y) => {
+                if s.sheet.as_mut().is_some_and(|sh| sh.let_go(Instant::now())) {
+                    violet::haptic("tick");
+                }
+            }
             Ok(e) if e.kind == TOUCH_UP && s.sheet.is_some() => {
                 let now = Instant::now();
+                // the red key let go before the end: nothing happens, the bar goes back
+                if s.sheet.as_mut().is_some_and(|sh| sh.let_go(now)) {
+                    violet::haptic("tick");
+                }
                 match s.sheet.as_mut().and_then(|sheet| sheet.pressed.take()) {
-                    Some(sheet::SheetHit::Off) => {
-                        s.sheet = Some(sheet::Sheet { pressed: None, going: true, ..Default::default() });
-                        draw(&mut c, &mut s, &home, &glance, &mut screen);
-                        println!("home: powering off");
-                        let answer = violet::sys("power off");
-                        println!("home: power off -> {answer}");
-                        if answer != "ok" {
-                            s.sheet = None;
-                            sheet_under = None;
-                            s.launch_error = Some("Couldn’t power off".into());
-                            draw(&mut c, &mut s, &home, &glance, &mut screen);
-                        }
-                    }
+                    Some(sheet::SheetHit::Off) => {}
                     Some(sheet::SheetHit::Cancel) => {
                         if let Some(sh) = s.sheet.as_mut() {
                             sh.close(now);
@@ -985,9 +989,9 @@ fn main() {
                     }
                     None => {}
                 }
-                // (a key let go: the card alone again, its key in its own tone)
+                // (a key let go: the row alone again, its key in its own tone)
                 if let (Some(sh), Some(under)) = (s.sheet.as_ref().filter(|sh| !sh.moving() && !sh.going), sheet_under.as_ref()) {
-                    sheet::frame(&mut c, under, &fonts, sh, sheet::CARD);
+                    sheet::frame(&mut c, under, &home.fonts, sh, sheet::CARD, now);
                     show(&mut c, &mut screen, sheet::CARD, &home, &s);
                 }
             }
@@ -2003,9 +2007,28 @@ fn main() {
             }
         }
         // the power sheet coming up or going down, over Home as it stood
-        if s.sheet.as_ref().is_some_and(|sh| sh.moving()) && sheet_drawn.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
+        if s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(Instant::now())) && sheet_drawn.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
             sheet_drawn = Instant::now();
             let all = c.bounds();
+            // the hold on the red key: a tick at one and at two seconds, the end, and after
+            // the full bar has stood its while the phone powers off
+            let held = s.sheet.as_mut().map_or(sheet::Held::On, |sh| sh.step(sheet_drawn));
+            match held {
+                sheet::Held::Tick => violet::haptic("tick"),
+                sheet::Held::Done => violet::haptic("success"),
+                sheet::Held::PowerOff => {
+                    println!("home: powering off");
+                    let answer = violet::sys("power off");
+                    println!("home: power off -> {answer}");
+                    if let Some(sh) = s.sheet.as_mut() {
+                        sh.close(sheet_drawn);
+                    }
+                    if answer != "ok" {
+                        s.launch_error = Some("Couldn’t power off".into());
+                    }
+                }
+                sheet::Held::On => {}
+            }
             let gone = match s.sheet.as_mut() {
                 Some(sh) => {
                     sh.y.advance(sheet_drawn);
@@ -2025,7 +2048,7 @@ fn main() {
                     None => draw(&mut c, &mut s, &home, &glance, &mut screen),
                 }
             } else if let (Some(sh), Some(under)) = (s.sheet.as_ref(), sheet_under.as_ref()) {
-                sheet::frame(&mut c, under, &fonts, sh, all);
+                sheet::frame(&mut c, under, &home.fonts, sh, all, sheet_drawn);
                 show(&mut c, &mut screen, all, &home, &s);
             } else {
                 draw(&mut c, &mut s, &home, &glance, &mut screen);

@@ -196,6 +196,11 @@ impl Runtime {
             return String::from("error not allowed\n");
         }
         match (words.next(), words.next()) {
+            // Settings › Power › Power off: the sheet the held key brings (hold to power off)
+            (Some("sheet"), None) => {
+                self.power_sheet();
+                String::from("ok\n")
+            }
             (Some("off"), None) => {
                 log!("powering off");
                 // Everything apps saved goes to Storage first, and is
