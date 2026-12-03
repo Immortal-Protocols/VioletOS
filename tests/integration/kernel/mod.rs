@@ -211,6 +211,9 @@ pub mod sys {
     pub fn pt_map(_pt: u32, _pd: u32, _va: u64) -> Result<(), i32> {
         Ok(())
     }
+    pub fn pt_unmap(_pt: u32) -> Result<(), i32> {
+        Ok(())
+    }
     /// As seL4: a copy into a slot that holds a capability fails (DeleteFirst).
     pub fn copy(dest: u32, src: u32) -> Result<(), i32> {
         HW.with(|h| {

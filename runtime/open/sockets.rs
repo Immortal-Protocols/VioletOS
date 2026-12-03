@@ -29,6 +29,18 @@ const SOCK_NONBLOCK: u32 = 0o4000;
 const O_NONBLOCK: u32 = 0o4000;
 const MSG_DONTWAIT: u32 = 0x40;
 const EMFILE: i32 = -24;
+
+/// When each socket slot last moved data or was connected (ns), for
+/// `reclaim_idle`. The runtime is one thread.
+static mut LAST: [u64; net::SLOTS] = [0; net::SLOTS];
+pub(super) fn touch(slot: usize) {
+    if slot < net::SLOTS {
+        unsafe { (*core::ptr::addr_of_mut!(LAST))[slot] = super::sys::now_ns() };
+    }
+}
+fn last(slot: usize) -> u64 {
+    if slot < net::SLOTS { unsafe { (*core::ptr::addr_of!(LAST))[slot] } } else { u64::MAX }
+}
 const EAFNOSUPPORT: i32 = -97;
 const EPROTONOSUPPORT: i32 = -93;
 const EOPNOTSUPP: i32 = -95;
@@ -271,6 +283,46 @@ impl Runtime {
             _ => return EPROTONOSUPPORT,
         };
         self.add_fd(i, file)
+    }
+
+    /// The app in front has no socket slot left (slots.rs): close the
+    /// connection of its own that has been quiet longest, if one is open
+    /// with nothing unread and has moved no data for IDLE_NS, and say
+    /// whether one was. A browser keeps a connection to every host a page
+    /// named, for reuse; after a few pages those held every slot it may
+    /// take and each new host failed with "unable to connect". The closed
+    /// descriptor answers ENOTCONN, as a connection its server dropped
+    /// while idle would fail: HTTP clients connect again. Only for the app
+    /// in front; an app behind keeps its share and its EMFILE.
+    fn reclaim_idle(&mut self, i: usize) -> bool {
+        const IDLE_NS: u64 = 2_000_000_000;
+        if !self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner)) {
+            return false;
+        }
+        let (owner, now) = (self.pid_of(i), super::sys::now_ns());
+        let mut oldest: Option<(u64, usize, alloc::rc::Rc<core::cell::RefCell<OpenFile>>)> = None;
+        for j in 0..self.apps.len() {
+            if self.apps[j].is_none() || self.pid_of(j) != owner {
+                continue;
+            }
+            for f in self.apps[j].as_ref().unwrap().fds.iter().flatten() {
+                let Kind::Tcp { slot: Some(s), lo: None, .. } = f.borrow().kind else { continue };
+                let at = last(s);
+                if self.net.state(s).0 != net::OPEN || self.net.rx_ready(s) != 0 || now.saturating_sub(at) < IDLE_NS {
+                    continue;
+                }
+                if oldest.as_ref().map_or(true, |o| at < o.0) {
+                    oldest = Some((at, s, f.clone()));
+                }
+            }
+        }
+        let Some((at, s, f)) = oldest else { return false };
+        if let Kind::Tcp { slot, .. } = &mut f.borrow_mut().kind {
+            *slot = None;
+        }
+        net::close(s);
+        crate::log!("net: closed owner {}'s connection idle for {} s (slot {}) for a new one", owner, now.saturating_sub(at) / 1_000_000_000, s);
+        true
     }
 
     /// A loopback connection for app `i` (loopback.rs `Budget`): the app in
@@ -676,10 +728,20 @@ impl Runtime {
                 }
                 let mut file = f.borrow_mut();
                 let Kind::Tcp { slot, peer, .. } = &mut file.kind else { return Done(EBADF) };
-                match self.net.connect_for(self.pid_of(i), self.net_apps(i), ip, port) {
+                drop(file);
+                let mut made = self.net.connect_for(self.pid_of(i), self.net_apps(i), ip, port);
+                // No slot left for the app in front: its longest idle
+                // connection gives up its own (`reclaim_idle`), once.
+                if matches!(made, Err(e) if e == EMFILE || e == super::slots::ENFILE) && self.reclaim_idle(i) {
+                    made = self.net.connect_for(self.pid_of(i), self.net_apps(i), ip, port);
+                }
+                let mut file = f.borrow_mut();
+                let Kind::Tcp { slot, peer, .. } = &mut file.kind else { return Done(EBADF) };
+                match made {
                     Ok(s) => {
                         *slot = Some(s);
                         *peer = (ip, port);
+                        touch(s);
                     }
                     Err(e) => return Done(e),
                 }
@@ -877,6 +939,9 @@ impl Runtime {
                 }
                 let n = self.net.send(slot, &data);
                 drop(file);
+                if n != 0 {
+                    touch(slot);
+                }
                 self.count_sent(slot, n);
                 if n == 0 { EAGAIN } else { n as i32 }
             }

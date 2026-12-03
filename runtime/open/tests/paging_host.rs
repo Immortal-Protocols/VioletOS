@@ -120,6 +120,8 @@ mod sys {
         /// Bytes carved from each pool untyped.
         carved: Vec<usize>,
         tables: BTreeSet<(u32, u64)>,
+        /// Where each page table capability is mapped, and how many were ever made.
+        table_at: BTreeMap<u32, (u32, u64)>,
         /// (pd, va) -> the slot of the capability mapped there.
         mapped: BTreeMap<(u32, u64), u32>,
         memory: Vec<u8>,
@@ -137,6 +139,7 @@ mod sys {
                 caps: BTreeMap::new(),
                 carved: vec![0; POOL_BITS.len()],
                 tables: BTreeSet::new(),
+                table_at: BTreeMap::new(),
                 mapped: BTreeMap::new(),
                 memory: vec![0u8; POOL_PAGES * PAGE],
                 retypes: 0,
@@ -206,8 +209,29 @@ mod sys {
             Ok(())
         })
     }
-    pub fn pt_map(_pt: u32, pd: u32, va: u64) -> Result<(), i32> {
-        with(|m| if m.tables.insert((pd, va >> 20)) { Ok(()) } else { Err(8) })
+    pub fn pt_map(pt: u32, pd: u32, va: u64) -> Result<(), i32> {
+        with(|m| {
+            assert!(!m.table_at.contains_key(&pt), "a page table mapped twice");
+            if m.tables.insert((pd, va >> 20)) {
+                m.table_at.insert(pt, (pd, va >> 20));
+                Ok(())
+            } else {
+                Err(8)
+            }
+        })
+    }
+    /// As seL4: the table leaves the address space (and would take any page
+    /// still mapped through it along, which the caller must not leave).
+    pub fn pt_unmap(pt: u32) -> Result<(), i32> {
+        with(|m| {
+            let Some((pd, mib)) = m.table_at.remove(&pt) else { return Err(8) };
+            assert!(!m.mapped.keys().any(|&(d, va)| d == pd && va >> 20 == mib), "a page table unmapped with pages under it");
+            m.tables.remove(&(pd, mib));
+            Ok(())
+        })
+    }
+    pub fn tables_mapped() -> usize {
+        with(|m| m.tables.len())
     }
     pub fn asid_assign(_pd: u32) -> Result<(), i32> {
         Ok(())
@@ -569,6 +593,36 @@ fn mprotect_of_one_page_is_enforced_for_that_page_only() {
     assert!(a.space.refuses(at, at + 0x1000, RX));
     assert!(sys::touch(a.space.pd, at, Access::Exec).is_none());
     mappings_follow_regions(&a);
+    w.accounted(&[&a]);
+}
+
+#[test]
+fn a_page_table_left_without_pages_is_mapped_again_elsewhere() {
+    let mut w = world();
+    let mut a = w.app(900);
+    // One lazy region of 64 MiB; a 64 KiB piece of each MiB is touched and
+    // unmapped in turn, as a program that maps and unmaps all over a sparse
+    // address space does.
+    let at = w.mmap(&mut a, 64 << 20, RW);
+    let start = sys::tables_mapped();
+    let mut most = 0;
+    for mib in 0..64u64 {
+        let va = at + (mib << 20);
+        assert!(w.store(&mut a, va, mib as u8), "MiB {mib}");
+        most = most.max(sys::tables_mapped() - start);
+        w.munmap(&mut a, va, 0x10000);
+    }
+    // Each MiB needed a table while its page was there; none is held once
+    // its last page went, so the 64 took at most two at a time, not 64.
+    assert!(most <= 2, "{most} page tables mapped at once");
+    assert!(sys::tables_mapped() - start <= 1, "tables still mapped with no page under them");
+    // The spare tables serve new addresses, and pages under a table keep it.
+    for mib in [3u64, 40, 41] {
+        assert!(w.store(&mut a, at + (mib << 20) + 0x20000, 7));
+    }
+    w.munmap(&mut a, at + (40 << 20) + 0x20000, 0x10000);
+    assert_eq!(w.fetch(&mut a, at + (3 << 20) + 0x20000), Some(7));
+    assert_eq!(w.fetch(&mut a, at + (41 << 20) + 0x20000), Some(7));
     w.accounted(&[&a]);
 }
 

@@ -191,10 +191,14 @@ pub fn run() -> ! {
                 Ok(pool) => {
                     // The apps' kernel memory, as many slices (APP_KERNEL_BITS) as it holds.
                     let mut slices = alloc::vec::Vec::new();
-                    while slices.len() < SLOTS {
-                        match k.object(sys::SLOT_KERNEL, Object::Untyped, APP_KERNEL_BITS) {
-                            Ok(u) => slices.push(u),
-                            Err(_) => break,
+                    // (From the second untyped too, where there is one: a
+                    // retype of an empty slot fails like one that is used up.)
+                    for from in [sys::SLOT_KERNEL, sys::SLOT_KERNEL_MORE] {
+                        while slices.len() < SLOTS {
+                            match k.object(from, Object::Untyped, APP_KERNEL_BITS) {
+                                Ok(u) => slices.push(u),
+                                Err(_) => break,
+                            }
                         }
                     }
                     let n = slices.len() as u32;
