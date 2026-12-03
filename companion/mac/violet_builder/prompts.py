@@ -291,6 +291,9 @@ Your reply was cut off. Continue the python code from exactly where it stopped. 
 {last}
 Output only the remaining lines in one ```python block, starting with the line after that one. Do not repeat earlier lines and do not explain.'''
 
+RUNAWAY_PROMPT = '''\
+That reply was a list of data that went on until it was cut off, with entries repeating, and never reached the program. Write the complete app again with at most 30 entries in any list of data (cards, words, questions), then the functions. Output one ```python block starting with #!/bin/python3, and nothing else.'''
+
 COMPACT_PROMPT = '''\
 That was too long to finish. Write the complete app again more compactly: keep every rule, but share drawing code in small helpers, drop comments and keep it under {lines} lines. Output one ```python block and nothing else.'''
 

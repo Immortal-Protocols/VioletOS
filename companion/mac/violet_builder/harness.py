@@ -54,6 +54,9 @@ TEST_ROUNDS = 1
 # answer stands. A few missing are only a warning: measured on tic tac toe, the one "missing"
 # behaviour was the brief's own mistake and adding it broke the game.
 REVIEWS, REVIEW_TOKENS = 2, 400
+# The lane reads 32768 tokens. Code and word lists run near 2.5 characters a token (measured: 63,000
+# characters of a Spanish word list no longer fitted with 4,096 to write).
+CONTEXT_TOKENS, CHARS_PER_TOKEN = 31000, 2.4
 # Every turn of a build runs at one effort: the effort line sits right after the system prompt in
 # Inkling's template, so a repair at another effort would make the lane re-read the whole build.
 # "none" (the answer starts at once) is what all of this was measured with.
@@ -234,6 +237,9 @@ class _Run:
         if self.cancel is not None and self.cancel.is_set():
             raise Cancelled()
         messages.append({"role": "user", "content": ask})
+        if sum(len(m["content"]) for m in messages) / CHARS_PER_TOKEN + max_tokens > CONTEXT_TOKENS:
+            # Never send what cannot fit: the lane answers 400 and has then stopped answering at all.
+            raise ModelError("the conversation about this app grew longer than the local model can read")
         reply = self.llm(messages, max_tokens=max_tokens, effort=effort, phase=phase)
         messages.append({"role": "assistant", "content": reply.text})
         self.llm_s += reply.seconds
@@ -523,7 +529,13 @@ def _python_blocks(text: str) -> str:
     return "\n\n\n".join(b.strip("\n") for b in blocks)
 
 
-def _write_code(run: _Run, app: _App, ask: str, phase: str, attempt: int, max_tokens: int) -> str | None:
+def _runaway(code: str) -> bool:
+    """Is this cut-off program a list of data that never ended? Its last 80 lines hold no statement."""
+    lines = [l for l in code.splitlines() if l.strip()]
+    return len(lines) >= 120 and not any(re.match(r"\s*(def|class|if|for|while|return|elif|else|fn|let|match)\b", l) for l in lines[-80:])
+
+
+def _write_code(run: _Run, app: _App, ask: str, phase: str, attempt: int, max_tokens: int, again: bool = True) -> str | None:
     """A turn that must return the whole program. A reply cut off at the token cap is continued;
     a reply with no code is recorded as that. Returns the error, or None with app.code set."""
     fence = "python" if app.lang == "python" else "rust"
@@ -531,6 +543,14 @@ def _write_code(run: _Run, app: _App, ask: str, phase: str, attempt: int, max_to
     text = reply.text
     parsed = parse_model_output(text, app.lang, app.name, app.title)
     code = parsed.code
+    if again and reply.finish == "length" and _runaway(code):
+        # Measured (flashcards for Spanish): a word list that went round and round to the token cap, was
+        # continued twice, written again and continued, until the conversation no longer fitted the model
+        # (228 s, and the lane died). Continuing a list that does not end only makes more of it: keep its
+        # start in the conversation and ask for the app again with a short list.
+        entry["parser"] = "a list that did not end"
+        app.messages[-1]["content"] = text[:1200] + "\n(the list went on like this to the end of the reply)"
+        return _write_code(run, app, prompts.RUNAWAY_PROMPT.replace("python", fence), phase, attempt, max_tokens, again=False)
     for _ in range(2):
         if reply.finish != "length" or not code:
             break

@@ -439,6 +439,21 @@ class StagedBuild(Workspace):
         from violet_builder.linter import fix_structure
         self.assertIn('ink=0xFFFFFFFF, bg=0xFF1A2B3C)', fix_structure(LIGHTS + "\ndef f(s):\n    s.text(0, 0, 'x', 40, ink=\"#FFFFFF\", bg='#1a2b3c')\n"))
 
+    def test_a_list_that_never_ends_is_not_continued(self):
+        words = "```python\n#!/bin/python3\nimport violet\nCARDS = [\n" + "".join('    ("palabra %d", "word"),\n' % (n % 40) for n in range(400))
+        llm = Script(brief=[BRIEF], code=[Reply(text=words, finish="length", tokens=4096), code_reply(LIGHTS)], tests=[TESTS])
+        res = self.build("lights out please", llm)
+        self.assertTrue(res.ok, res.error)
+        asks = [c["ask"] for c in llm.asked("code")]
+        self.assertEqual(len(asks), 2)
+        self.assertIn("at most 30 entries", asks[1])
+
+    def test_a_conversation_too_long_for_the_model_is_not_sent(self):
+        llm = Script(brief=[BRIEF], code=[code_reply(LIGHTS)])
+        res = self.build("lights out please " + "x" * 80000, llm)
+        self.assertFalse(res.ok)
+        self.assertEqual(llm.calls, [])
+
     def test_one_missing_behaviour_is_a_warning_that_is_not_said(self):
         review = "**1. DONE**: flip\n2. MISSING: there is no New game button"
         llm = Script(brief=[BRIEF], code=[code_reply(LIGHTS)], tests=[TESTS], review=[review], repair=["It is there already."])
