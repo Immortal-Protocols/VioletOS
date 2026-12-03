@@ -332,38 +332,28 @@ fn main() {
             pages::draw(c, &fonts, &app.view());
         }
     };
+    // A page from the right, and back (Faceplate round 21, interactions.push): the page moves
+    // on Apple's push, response 0.35 and critically damped (UIKit's
+    // _UINavigationParallaxTransition); what lies under it gives way the other way by 0.3 of
+    // its travel. One frame for each frame of the panel.
     let slide = |screen: &mut Screen, c: &mut Canvas, from: &Canvas, to: &Canvas, push: bool| {
-        let w = violet::W;
-        let h = violet::H;
-        // one frame for each frame of the panel, each drawn for the time that has passed
-        let start = Instant::now();
-        let dur = Duration::from_millis(190);
+        use violet::faceplate::{interactions, spring::Motion};
+        let (w, h) = (violet::W, violet::H);
+        // the page's left edge, in device pixels: from the right edge in, or out to it
+        let mut x = Motion::at(if push { w as f32 } else { 0.0 });
+        x.to(if push { 0.0 } else { w as f32 }, 0.0);
+        let (page, under) = if push { (to, from) } else { (from, to) };
         loop {
-            let t = (start.elapsed().as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
-            let e = 1.0 - (1.0 - t).powi(3); // ease-out cubic
-            let (bg_src, fg_src, bg_off, fg_x) = if push {
-                // Outgoing menu glides -26% left; incoming subpage slides in from right
-                (from, to, -((e * (w as f32 * 0.26)) as isize), ((1.0 - e) * w as f32) as usize)
-            } else {
-                // Outgoing subpage slides out right; incoming menu glides in from -26%
-                (to, from, -(((1.0 - e) * (w as f32 * 0.26)) as isize), (e * w as f32) as usize)
-            };
-            let split = fg_x.min(w);
+            x.advance(Instant::now(), &interactions::push::SPRING, 0.5);
+            let split = (x.value.round().max(0.0) as usize).min(w);
+            let shift = ((w - split) as f32 * interactions::push::UNDER).round() as usize;
             for y in 0..h {
                 let row = y * w;
-                // Left portion: parallax background screen
-                for x in 0..split {
-                    let sx = (x as isize - bg_off).clamp(0, (w - 1) as isize) as usize;
-                    c.px[row + x] = bg_src.px[row + sx];
-                }
-                // Right portion: sliding foreground screen
-                if split < w {
-                    let count = w - split;
-                    c.px[row + split..row + w].copy_from_slice(&fg_src.px[row..row + count]);
-                }
+                c.px[row..row + split].copy_from_slice(&under.px[row + shift..row + shift + split]);
+                c.px[row + split..row + w].copy_from_slice(&page.px[row..row + w - split]);
             }
             screen.show_all(c);
-            if t >= 1.0 {
+            if !x.moving() {
                 break;
             }
             if screen.wait_vsync().is_none() {

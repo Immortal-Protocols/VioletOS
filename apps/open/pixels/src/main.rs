@@ -528,6 +528,8 @@ struct Icons {
     editor: Option<Editor>,
     /// How far the builder is from its place at the right, 0 (in place) to 1 (gone).
     slide: Motion,
+    /// Let go fast: the builder goes on the thrown spring (round 21's push).
+    slide_thrown: bool,
     pressed: Option<Hit>,
     /// A finger on the list, at the builder's left edge or on the sheet: where it began, the
     /// value then, and whether it drags.
@@ -564,6 +566,7 @@ impl Icons {
             stamp: 0,
             editor: None,
             slide: Motion::at(1.0),
+            slide_thrown: false,
             pressed: None,
             down: None,
             trail: Vec::new(),
@@ -631,10 +634,12 @@ impl Icons {
         e.words = words.to_string();
         self.editor = Some(e);
         self.slide.set(1.0);
-        self.slide.aim(0.0);
+        self.slide_thrown = false;
+        self.slide.to(0.0, 0.0);
     }
 
     fn close(&mut self) {
+        self.slide_thrown = false;
         self.typing = None;
         if let Some(e) = self.editor.as_mut() {
             e.arriving = None;
@@ -985,8 +990,19 @@ impl Icons {
                 }
                 if let Some((_, _, _, true, _)) = down {
                     if self.editing() || self.slide.target == 0.0 && self.editor.is_some() && self.slide.value > 0.0 {
+                        // round 21 (interactions.push): it leaves if where it would come to rest
+                        // is past half the width; let go faster than `flick` it is thrown
+                        let push = &fp::interactions::push::DISMISS;
                         let k = self.slide.value + project(speed, gesture::DECELERATION_FAST) / W;
-                        if k > gesture::DISMISS_FRACTION { self.close() } else { self.slide.aim(0.0) }
+                        let thrown = speed.abs() > fp::interactions::push::FLICK;
+                        if k > *push {
+                            self.close();
+                            self.slide_thrown = thrown;
+                            self.slide.to(1.0, speed / W);
+                        } else {
+                            self.slide_thrown = thrown;
+                            self.slide.to(0.0, speed / W);
+                        }
                     } else {
                         // let go: the list goes on, or comes back from past an end
                         self.scroll.up(t_us, now);
@@ -1043,7 +1059,9 @@ impl Icons {
         if self.scroll.moving() {
             self.scroll.step(now);
         }
-        self.slide.advance(now, &spring::SHEET, 0.0005);
+        // a page from the right moves on Apple's push (round 21: response 0.35, damping 1)
+        let push = if self.slide_thrown { &fp::interactions::push::THROWN } else { &fp::interactions::push::SPRING };
+        self.slide.advance(now, push, 0.0005);
         self.sheet.advance(now, if self.sheet_thrown { &spring::THROW } else { &spring::SHEET }, 0.05);
         if self.sheet_shown && !self.sheet_open && !self.sheet.moving() {
             self.sheet_shown = false;
@@ -1108,9 +1126,11 @@ impl Icons {
                 });
                 let (w, h) = (cv.w, cv.h);
                 let off = (off as usize).min(w);
+                // what lies under gives way: it moves the other way by 0.3 of the page's travel
+                let shift = ((w - off) as f32 * fp::interactions::push::UNDER).round() as usize;
                 for y in 0..h {
                     let row = y * w;
-                    cv.px[row..row + off].copy_from_slice(&under.px[row..row + off]);
+                    cv.px[row..row + off].copy_from_slice(&under.px[row + shift..row + shift + off]);
                     cv.px[row + off..row + w].copy_from_slice(&pane.px[row..row + w - off]);
                 }
             }

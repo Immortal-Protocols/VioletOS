@@ -724,8 +724,14 @@ impl Notes {
             self.draw_list(cv, false);
             fp::home_indicator(cv);
             let off = (fp::px(pane.at.value).max(0) as usize).min(cv.w);
+            // what lies under gives way: it moves the other way by 0.3 of the note's travel
+            // (round 21's push)
+            let shift = ((cv.w - off) as f32 * fp::interactions::push::UNDER).round() as usize;
             for row in 0..cv.h.min(pane.shot.h) {
                 let (to, from) = (row * cv.w, row * pane.shot.w);
+                if shift > 0 {
+                    cv.px.copy_within(to + shift..to + shift + off, to);
+                }
                 cv.px[to + off..to + cv.w].copy_from_slice(&pane.shot.px[from..from + cv.w - off]);
             }
             self.pane = Some(pane);
@@ -762,7 +768,7 @@ impl Notes {
         let shot = self.shot(i, false);
         let mut at = Motion::at(W);
         at.to(0.0, 0.0);
-        self.pane = Some(Pane { shot, at, spring: spring::SHEET, way: Way::In, held: false, trail: Vec::new() });
+        self.pane = Some(Pane { shot, at, spring: fp::interactions::push::SPRING, way: Way::In, held: false, trail: Vec::new() });
     }
 
     fn write_new(&mut self) {
@@ -778,11 +784,11 @@ impl Notes {
         let Page::Edit(i) = self.page else { return };
         let mut pane = self.pane.take().unwrap_or_else(|| {
             let shot = self.shot(i, self.typing);
-            Pane { shot, at: Motion::at(0.0), spring: spring::SHEET, way: Way::Out, held: false, trail: Vec::new() }
+            Pane { shot, at: Motion::at(0.0), spring: fp::interactions::push::SPRING, way: Way::Out, held: false, trail: Vec::new() }
         });
         pane.way = Way::Out;
         pane.held = false;
-        pane.spring = if velocity.abs() > gesture::FLICK_VELOCITY { spring::THROW } else { spring::SHEET };
+        pane.spring = if velocity.abs() > fp::interactions::push::FLICK { fp::interactions::push::THROWN } else { fp::interactions::push::SPRING };
         pane.at.to(W, velocity);
         if self.book.notes[i].2.trim().is_empty() {
             self.book.notes.remove(i);
@@ -1068,7 +1074,7 @@ impl Notes {
                 }
                 if let (true, true, Page::Edit(i)) = (edge, moved && dx > 0.0 && dx.abs() > dy.abs(), self.page) {
                     let shot = self.shot(i, self.typing);
-                    self.pane = Some(Pane { shot, at: Motion::at(dx), spring: spring::SHEET, way: Way::Back, held: true, trail: vec![(Instant::now(), x)] });
+                    self.pane = Some(Pane { shot, at: Motion::at(dx), spring: fp::interactions::push::SPRING, way: Way::Back, held: true, trail: vec![(Instant::now(), x)] });
                     return true;
                 }
                 if self.page == Page::List && self.swipe.follow(px, py) {
@@ -1108,10 +1114,10 @@ impl Notes {
                     // where its momentum points decides: past half the width it leaves
                     let speed = Self::pane_speed(&pane.trail);
                     pane.held = false;
-                    if pane.at.value + project(speed, gesture::DECELERATION_FAST) > W * gesture::DISMISS_FRACTION {
+                    if pane.at.value + project(speed, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
                         self.close(speed);
                     } else {
-                        pane.spring = if speed.abs() > gesture::FLICK_VELOCITY { spring::THROW } else { spring::SHEET };
+                        pane.spring = if speed.abs() > fp::interactions::push::FLICK { fp::interactions::push::THROWN } else { fp::interactions::push::SPRING };
                         pane.way = Way::Back;
                         pane.at.to(0.0, speed);
                     }
