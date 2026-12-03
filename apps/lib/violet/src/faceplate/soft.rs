@@ -96,14 +96,13 @@ pub fn frost(t: f32) -> f32 {
     0.0
 }
 
-/// The blurs the glass mixes between, each laid over the one before so that their spreads add:
-/// the half-width of the box in pixels of the small picture, and its passes. The last is the
-/// strong blur under the status bar (about the reference's 30); the two before it are what
-/// the rows further down mix toward, so that a row of radius 5 is blurred by 5 and not a sixth
-/// of the way to 30 (the sharp picture would show through it).
-pub const LEVELS: [(usize, usize); 3] = [(1, PASSES), (3, PASSES), (BOX_STRONG, PASSES)];
-/// The strong blur's box at a quarter (with the two before it: a spread of 24.2 logical, round
-/// 30's 24, the early builds' blur; round 29's 19 took a box of 8, round 27's 30 one of 14).
+/// The three stronger layers of `softEdge.layers` (4, 10 and 22 over what is behind them: about
+/// 4.3, 10.9 and 24.5 in all), each made from the one before so that their spreads add: the
+/// half-width of the box in pixels of the small picture, and its passes (spreads 4.0, 11.3 and
+/// 25.6 logical). The lightest (1.5) is finer than a small pixel: it is made at full size
+/// (`fine_row`).
+pub const LEVELS: [(usize, usize); 3] = [(2, 2), (6, 2), (BOX_STRONG, PASSES)];
+/// The strong blur's box at a quarter.
 pub const BOX_STRONG: usize = 11;
 
 /// The spread (logical) of the blur `LEVELS[k]` with the ones before it.
@@ -129,7 +128,12 @@ pub struct Glass {
     sums: Vec<u32>,
     /// One row of a blur between two of its rows, its colours packed as a pixel's; for the
     /// two pictures a row mixes.
-    packed: [Vec<u32>; 2],
+    packed: [Vec<u32>; 3],
+    /// The sums of the sharp strip from the top-left (one plane a colour, a row and a column of
+    /// zeros first), over the rows where the blur is smaller than the small picture can hold.
+    sat: [Vec<u32>; 3],
+    /// One row of the sharp strip blurred at full size by a box of its own radius.
+    fine: Vec<u32>,
 }
 
 impl Glass {
@@ -244,8 +248,15 @@ impl Glass {
         }
     }
 
-    /// Every row of the edge: between the two pictures whose spreads its radius lies between
-    /// (the sharp strip, then the blurs enlarged again), mixed by where it lies.
+    /// Every row of the edge as the reference's four layers make it (`softEdge.layers`, each a
+    /// blur over what is behind it, masked from the top: solid to `solid_to` of the height, gone
+    /// at `gone_at`, every layer keeping its share of whatever height the edge has): the sharp
+    /// strip, then the lightest blur (made at full size) faded over it, then the three stronger
+    /// ones (the small pictures enlarged again) each faded over what is under it. So the light
+    /// haze reaches all the way down and each stronger blur only as far as its own mask: what
+    /// comes in at the foot goes out of focus little by little (round 30; the single radius per
+    /// row before it erased detail above a line and left it crisp just under it, the owner's
+    /// "hard edge", 3 December).
     fn compose(&mut self, src: &[u32], dst: &mut [u32], w: usize, n: usize, h: f32) {
         let (qw, qh) = (w / QUARTER, n.div_ceil(QUARTER));
         // the four columns of the panel over a small column i lie 0.375 and 0.125 before its
@@ -255,56 +266,125 @@ impl Glass {
         for p in self.packed.iter_mut() {
             p.resize(qw, 0);
         }
-        let spreads: Vec<f32> = (0..LEVELS.len()).map(level_radius).collect();
+        let layers = soft_edge::LAYERS;
+        self.sums(src, w, n, 0);
+        self.fine.resize(w, 0);
         // a small pixel holds 16 pixels' sum and the weight between two rows is in 256ths
         let shift = 4 + 8;
         for y in 0..n {
-            let r = row_radius((y as f32 + 0.5) / SCALE, h);
             let line = y * w;
-            if r <= 0.0 {
+            let t = (y as f32 + 0.5) / SCALE / h.max(1.0);
+            let weight = |l: &soft_edge::Layer| -> u32 {
+                let a = if t <= l.solid_to { 1.0 } else if t >= l.gone_at { 0.0 } else { (l.gone_at - t) / (l.gone_at - l.solid_to) };
+                (a * 256.0).round() as u32
+            };
+            let a = [weight(&layers[0]), weight(&layers[1]), weight(&layers[2]), weight(&layers[3])];
+            if a == [0; 4] {
                 dst[line..line + w].copy_from_slice(&src[line..line + w]);
                 continue;
             }
-            // the pictures below and above the row's radius (None: the sharp strip) and the
-            // share of the one above
-            let above = spreads.iter().position(|&s| r < s);
-            let (lower, upper, k) = match above {
-                None => (None, LEVELS.len() - 1, 256),
-                Some(0) => (None, 0, (256.0 * r / spreads[0]).round() as u32),
-                Some(i) => (Some(i - 1), i, (256.0 * (r - spreads[i - 1]) / (spreads[i] - spreads[i - 1])).round() as u32),
-            };
+            // the strongest layer that covers the row whole: nothing under it is seen
+            let from = (0..4).rev().find(|&k| a[k] >= 256).unwrap_or(0);
+            if from == 0 && a[0] > 0 {
+                self.fine_row(w, n, 0, y, layers[0].blur * SCALE);
+            }
             let fy = ((y as f32 + 0.5) / QUARTER as f32 - 0.5).max(0.0);
             let j0 = (fy as usize).min(qh - 1);
             let j1 = (j0 + 1).min(qh - 1);
             let wy = ((fy - j0 as f32) * 256.0) as u32;
-            // the row of each picture between its two small rows, packed as pixels
-            for (slot, level) in [(0, lower), (1, Some(upper))] {
-                let Some(level) = level else { continue };
-                let [pr, pg, pb] = &self.levels[level];
-                let (a, b) = (j0 * qw, j1 * qw);
-                let between = |p: &[u32], i: usize| ((p[a + i] * (256 - wy) + p[b + i] * wy + (1 << (shift - 1))) >> shift).min(255);
-                for (i, out) in self.packed[slot].iter_mut().enumerate() {
+            // the row of each small picture seen in it, between its two small rows, packed
+            for k in 1..4 {
+                if k < from || a[k] == 0 {
+                    continue;
+                }
+                let [pr, pg, pb] = &self.levels[k - 1];
+                let (ja, jb) = (j0 * qw, j1 * qw);
+                let between = |p: &[u32], i: usize| ((p[ja + i] * (256 - wy) + p[jb + i] * wy + (1 << (shift - 1))) >> shift).min(255);
+                for (i, out) in self.packed[k - 1].iter_mut().enumerate() {
                     *out = (between(pr, i) << 16) | (between(pg, i) << 8) | between(pb, i);
                 }
             }
-            let [lo_row, hi_row] = &self.packed;
+            let fine = &self.fine;
+            let packed = &self.packed;
             let (row_out, row_in) = (&mut dst[line..line + qw * QUARTER], &src[line..line + qw * QUARTER]);
             for (i, (outs, sharps)) in row_out.chunks_exact_mut(QUARTER).zip(row_in.chunks_exact(QUARTER)).enumerate() {
                 let (before, after) = (i.saturating_sub(1), (i + 1).min(qw - 1));
                 for d in 0..QUARTER {
-                    let (a, b) = if d < QUARTER / 2 { (before, i) } else { (i, after) };
-                    let hi = lerp(hi_row[a], hi_row[b], TOWARD[d]);
-                    outs[d] = 0xff00_0000
-                        | if k >= 256 {
-                            hi
-                        } else {
-                            let lo = if lower.is_some() { lerp(lo_row[a], lo_row[b], TOWARD[d]) } else { sharps[d] };
-                            lerp(lo, hi, k)
-                        };
+                    let (pa, pb) = if d < QUARTER / 2 { (before, i) } else { (i, after) };
+                    let mut px = if from == 0 {
+                        let sharp = sharps[d] & 0x00ff_ffff;
+                        if a[0] > 0 { lerp(sharp, fine[i * QUARTER + d], a[0].min(256)) } else { sharp }
+                    } else {
+                        0
+                    };
+                    for k in from.max(1)..4 {
+                        if a[k] == 0 {
+                            continue;
+                        }
+                        let up = lerp(packed[k - 1][pa], packed[k - 1][pb], TOWARD[d]);
+                        px = if a[k] >= 256 { up } else { lerp(px, up, a[k]) };
+                    }
+                    outs[d] = 0xff00_0000 | px;
                 }
             }
             // (a width that is not four times the small one keeps its last columns sharp)
             dst[line + qw * QUARTER..line + w].copy_from_slice(&src[line + qw * QUARTER..line + w]);
+        }
+    }
+}
+
+
+/// The half-width (device px, fractional) of the box whose spread is `sigma` (device px): a box
+/// 2b + 1 wide has a variance of ((2b + 1)² − 1) / 12.
+fn box_half(sigma: f32) -> f32 {
+    ((12.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0
+}
+
+impl Glass {
+    /// The sums of the sharp strip `src` (`w` wide, `n` rows) from row `top` down.
+    fn sums(&mut self, src: &[u32], w: usize, n: usize, top: usize) {
+        let rows = n.saturating_sub(top);
+        for plane in self.sat.iter_mut() {
+            plane.clear();
+            plane.resize((rows + 1) * (w + 1), 0);
+        }
+        let stride = w + 1;
+        for j in 0..rows {
+            let line = &src[(top + j) * w..(top + j + 1) * w];
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for (i, &p) in line.iter().enumerate() {
+                r += (p >> 16) & 0xff;
+                g += (p >> 8) & 0xff;
+                b += p & 0xff;
+                let at = (j + 1) * stride + i + 1;
+                let above = j * stride + i + 1;
+                let [sr, sg, sb] = &mut self.sat;
+                sr[at] = sr[above] + r;
+                sg[at] = sg[above] + g;
+                sb[at] = sb[above] + b;
+            }
+        }
+    }
+
+    /// Row `y` of the strip blurred at full size with a spread of `sigma` device px: the box of
+    /// that spread (between the two whole boxes about it), clamped to the strip, into `fine`.
+    fn fine_row(&mut self, w: usize, n: usize, top: usize, y: usize, sigma: f32) {
+        let half = box_half(sigma.max(0.0));
+        let b0 = half.floor() as usize;
+        let t = ((half - b0 as f32) * 256.0) as u32;
+        let stride = w + 1;
+        let [sr, sg, sb] = &self.sat;
+        let box_at = |x: usize, b: usize| -> u32 {
+            let (x0, x1) = (x.saturating_sub(b), (x + b + 1).min(w));
+            let (y0, y1) = (y.saturating_sub(b).max(top) - top, (y + b + 1).min(n) - top);
+            let count = ((x1 - x0) * (y1 - y0)) as u32;
+            let sum = |p: &[u32]| p[y1 * stride + x1] + p[y0 * stride + x0] - p[y0 * stride + x1] - p[y1 * stride + x0];
+            let ch = |p: &[u32]| (sum(p) + count / 2) / count;
+            0xff00_0000 | (ch(sr) << 16) | (ch(sg) << 8) | ch(sb)
+        };
+        for x in 0..w {
+            let a = box_at(x, b0);
+            self.fine[x] = if t == 0 { a } else { lerp(a, box_at(x, b0 + 1), t) };
         }
     }
 }
