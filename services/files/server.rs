@@ -124,6 +124,7 @@ impl Server {
             SECTORS => self.sectors(m, win),
             // A page-in's read, made while the Open Runtime serves on: the
             // bridge waits for nothing here (data.rs `app_send`, `app_take`).
+            NOTES => answer(Ok(take_notes(win) as u32)),
             SECTORS_SEND if m.arg == 0 || m.arg > 128 || m.value & (vfs::VFS | SLOT | HASH) != 0 => answer(Err(EINVAL)),
             SECTORS_SEND => answer(Ok(super::data::app_send(m.value, m.arg) as u32)),
             SECTORS_TAKE => {
@@ -321,4 +322,32 @@ impl Server {
         };
         with_words(answer(Ok(sectors)), &[r.op, r.value, r.arg])
     }
+}
+
+/// The bridge's log lines not yet taken (process.rs `log!`): one process,
+/// one thread, so a plain buffer. Full, the newest line is dropped.
+static mut NOTES_BUF: [u8; 1024] = [0; 1024];
+static mut NOTES_LEN: usize = 0;
+/// Keep a log line for the Open Runtime (`NOTES`).
+pub fn note(args: core::fmt::Arguments) {
+    struct W;
+    impl core::fmt::Write for W {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let (buf, len) = unsafe { (&mut *core::ptr::addr_of_mut!(NOTES_BUF), &mut *core::ptr::addr_of_mut!(NOTES_LEN)) };
+            let k = s.len().min(buf.len() - *len);
+            buf[*len..*len + k].copy_from_slice(&s.as_bytes()[..k]);
+            *len += k;
+            Ok(())
+        }
+    }
+    let _ = core::fmt::write(&mut W, args);
+    let _ = core::fmt::Write::write_str(&mut W, "\n");
+}
+/// The lines kept, into `win`: their length. Taken: kept no more.
+fn take_notes(win: &mut [u8]) -> usize {
+    let (buf, len) = unsafe { (&*core::ptr::addr_of!(NOTES_BUF), &mut *core::ptr::addr_of_mut!(NOTES_LEN)) };
+    let n = (*len).min(win.len());
+    win[..n].copy_from_slice(&buf[..n]);
+    *len = 0;
+    n
 }
