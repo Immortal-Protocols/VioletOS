@@ -617,7 +617,7 @@ static unsigned htc_credit, htt_version_sent, htt_version_seen, htt_rx_posted, w
 enum { WMI_SCAN_REQUESTOR = 0xa001 };
 static unsigned wmi_scan_id = WMI_SCAN_REQUESTOR;
 #ifdef FOGONA_RADIO
-static unsigned wlan_vdev_created, wlan_scan_requested, wlan_scan_failed, station_stopped;
+static unsigned wlan_vdev_created, wlan_scan_requested, wlan_scan_failed, station_stopped, stop_pending;
 #endif
 static unsigned wmi_service_ready, wmi_init_sent, wmi_scan_stage, wmi_beacons, htt_beacons;
 static unsigned long wmi_scan_due;
@@ -1008,7 +1008,7 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
             }
 #ifdef FOGONA_JOIN
 #ifdef FOGONA_RADIO
-            if (message == 0x5002 && tag == 41 && size >= 8 && !wlan_dma_load32(p + i + 4))
+            if (message == 0x5002 && tag == 41 && size >= 8 && stop_pending && !wlan_dma_load32(p + i + 4))
                 station_stopped = 1;
 #endif
             if (message==0x5001 && tag==40 && size>=16 && station_stage==JOIN_WAIT_VDEV) {
@@ -1968,7 +1968,12 @@ int fg_driver_leave(void)
     }
     if (vdev_started) {
         if (!station_stopped) {
-            if (!fg_station_command(0x5006, 0x5d, 4)) return 0;
+            // A delayed reply has no transaction ID. Keep only one STOP in
+            // flight so its acknowledgment can never apply to a subsequent link.
+            if (!stop_pending) {
+                if (!fg_station_command(0x5006, 0x5d, 4)) return 0;
+                stop_pending = 1;
+            }
             unsigned long until = read_counter() + read_cntfrq();
             while (!station_stopped && read_counter() < until && discovery.running) {
                 fg_driver_poll();
@@ -1984,7 +1989,7 @@ int fg_driver_leave(void)
         // queued on HTT must not free the next link's frame at the same slot.
         station_tx_in_use = 0;
         station_tx_base = (station_tx_base + 16) % 1024;
-        vdev_started = station_stopped = 0;
+        vdev_started = station_stopped = stop_pending = 0;
     }
     station_open = auth_refused = eapol_m1_count = 0;
     station_selected = supplicant_state = station_tries = offered_assoc_len = station_descriptor = 0;
