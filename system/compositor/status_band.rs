@@ -764,6 +764,10 @@ pub mod droplet {
             }
             if self.pull >= COMMIT || (self.speed >= FLICK && self.pull >= 20.0) {
                 self.launch();
+                // thrown open it keeps the finger's speed (Faceplate round 25, the agent: "Thrown
+                // open it keeps the finger's speed"); a touch alone never opens it here, so
+                // interactions::agent_open's 1 - e^(-t / 0.085) has no case on the phone
+                self.out.v = self.speed.clamp(0.0, 3000.0);
                 return true;
             }
             self.phase = SHOWN;

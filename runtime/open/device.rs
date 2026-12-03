@@ -270,6 +270,16 @@ struct MotionMeter {
     /// While the movement waits for a cold app's first frame: since when.
     wait_from: u64,
     first: u64,
+    /// Where the longest gap ended (a frame's number) and where the finger let go of a
+    /// closing (0: it did not): a stall before the release is the finger's (the cable's
+    /// moves), at or after it the hand-over to Home's.
+    gap_at: u32,
+    released: u32,
+    /// The longest time the display held the buffer, a frame retried meanwhile.
+    busy_from: u64,
+    busy_max: u64,
+    /// The time the hand-over to Home took (its focus and the closing app's loss of it).
+    handed: u64,
 }
 
 impl MotionMeter {
@@ -278,10 +288,17 @@ impl MotionMeter {
             self.waited += at.saturating_sub(self.wait_from);
             self.wait_from = 0;
         }
+        if self.busy_from != 0 {
+            self.busy_max = self.busy_max.max(at.saturating_sub(self.busy_from));
+            self.busy_from = 0;
+        }
         if self.frames == 0 {
             self.first = at.saturating_sub(self.began);
         } else {
             let gap = at.saturating_sub(self.last);
+            if gap > self.gap_max {
+                self.gap_at = self.frames;
+            }
             self.gap_max = self.gap_max.max(gap);
             if gap > 20_000_000 {
                 self.over += 1;
@@ -309,6 +326,14 @@ impl MotionMeter {
             self.over,
             self.draw_ns as f64 / self.frames as f64 / 1e6,
             self.draw_max as f64 / 1e6,
+        );
+        crate::log!(
+            "{what}: longest gap at frame {} of {}, let go at {}, display held {:.1} ms, hand-over {:.1} ms",
+            self.gap_at,
+            self.frames,
+            self.released,
+            self.busy_max as f64 / 1e6,
+            self.handed as f64 / 1e6,
         );
     }
 }
@@ -884,7 +909,10 @@ impl Runtime {
                 // movement goes on drawing (os/shell.js close(): `current` is cleared at once).
                 self.shell.held = false;
                 self.shell.last_xy = (x, y);
+                let t0 = sys::now_ns();
                 self.hand_to_home();
+                self.shell.meter.released = self.shell.meter.frames;
+                self.shell.meter.handed = sys::now_ns().saturating_sub(t0);
                 return true;
             }
         } else { return false; }
@@ -962,6 +990,9 @@ impl Runtime {
             let band = if cfg!(band_over_app) { 0 } else { super::sysui::BAND_H };
             let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {
                 // Leave the last visible position and spring time intact while Display owns the buffer.
+                if self.shell.meter.busy_from == 0 {
+                    self.shell.meter.busy_from = now;
+                }
                 self.shell.motion.as_mut().unwrap().retry_at(now);
                 return;
             };
