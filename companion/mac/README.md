@@ -108,3 +108,21 @@ The smoke test uses a separate pairing and disposable QEMU disk. Build the Mac c
 ```sh
 make test-locomo LOCOMO_APP="/Applications/Locomo Music.app"
 ```
+
+## Metered Chariot publishing
+
+The fulfillment station can use `services/usb-diagnostics/host/provision-publisher` as its handset adapter with the private Chariot station tool. Build the matching handset image and host USB tool first. Moto G Pure uses `build/moto-package` and supports `VIOLET_USB_PORT`. For Moto G Play 2024 set `VIOLET_PUBLISHER_BOARD=fogona` and build `build/sel4/fogona/fogona-host` per the board guide. Select a handset with `FOGONA_LOCATION` when several are connected. The adapter accepts the station JSON on stdin. The handset verifies the stored code and waits for the storage commit before acknowledging the write. Flash each phone with the common image before provisioning its individual code.
+
+In **Settings → Chariot**, sign in with the managed CLI. First pairing with a provisioned phone can claim an unused workspace for the signed-in publisher. Under **App publishing**, link again using the paired phone, or scan/type the paper recovery code. Relinking replaces the previous companion grant. Both codes remain reusable. A failed exchange can be retried with the same code. The companion keeps the publishing grant and pending request identity in the login Keychain under the signed-in publisher's identity.
+
+To publish an existing ES module, enter its stable backend app key and choose **Publish JavaScript module**. The result is the app's HTTPS URL. The companion remembers the returned app revision. On a replacement Mac or after an edit elsewhere, supply the known current revision explicitly. A conflict leaves the deployment untouched. The existing deploy tool also accepts a prepared `servers/NAME/worker.mjs`. Python server projects retain their existing deployment flow.
+
+Published app URLs are intended for public clients. A VioletOS app can use its existing HTTPS client directly:
+
+```python
+import violet
+origin = "https://<published-label>.apps.chariots.sh"
+status, data = violet.https_request("GET", origin + "/items")
+```
+
+Rust apps use `violet::http::get` or `violet::http::request`. Only the publish and management operations carry publisher credentials. Public invocation requires the Chariot gateway rollout: a gateway still enforcing the earlier app-bearer contract returns HTTP 401.

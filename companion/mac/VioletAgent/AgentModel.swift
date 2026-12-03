@@ -1047,6 +1047,7 @@ final class AgentModel: ObservableObject {
             saved.phones = []
             Store.save(saved)
             phone = nil
+            publisherPeer = nil
             online = false
             phoneApps = []
             phoneAppsFreeBytes = nil
@@ -1063,6 +1064,7 @@ final class AgentModel: ObservableObject {
         case .relay(let up):
             relayUp = up
         case .paired(let p):
+            firstPublisherPeer = p.key
             localInvite = nil
             saved.phones = [p]
             Store.save(saved)
@@ -1083,6 +1085,7 @@ final class AgentModel: ObservableObject {
             if let session = shieldSession { Shield.shared.disconnectAgent(session) }
             shieldSession = up ? UUID() : nil
             if !up {
+                publisherPeer = nil
                 // A transfer in flight is lost with the link: fail it now rather than at its timeout.
                 let interrupted = installs
                 installs.removeAll()
@@ -1337,9 +1340,39 @@ final class AgentModel: ObservableObject {
         link.send(["t": "transcript", "who": "agent", "text": text, "final": true])
     }
 
+    @Published var publisherMessage = ""
+    private var publisherPeer: String?
+    private var firstPublisherPeer: String?
+    private var firstPublisherLink = false
+    func requestPublisherLink(firstPairing: Bool = false) {
+        guard online, let peer = phone?.key else { return }
+        publisherPeer = peer
+        firstPublisherLink = firstPairing
+        publisherMessage = "Waiting for phone credential…"
+        link.send(["t": "publisher_link_request"])
+    }
+
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
+        case "publisher_link_code":
+            guard let peer = publisherPeer, phone?.key == peer else { return }
+            publisherPeer = nil
+            let firstPairing = firstPublisherLink
+            guard let code = o["code"] as? String else {
+                publisherMessage = "This phone has no publishing code. Use its paper code instead."
+                return
+            }
+            Task {
+                do {
+                    try await Publisher.shared.link(code: code, firstPairing: firstPairing)
+                    publisherMessage = "This Mac is linked."
+                } catch { publisherMessage = error.localizedDescription }
+            }
         case "hello":
+            if let peer = firstPublisherPeer, phone?.key == peer {
+                firstPublisherPeer = nil
+                if o["publisher_v1"] as? Bool == true { requestPublisherLink(firstPairing: true) }
+            }
             if let arch = o["arch"] as? String, ["aarch32", "aarch64"].contains(arch) { phoneArch = arch }
             if let https = o["python_https"] as? Bool { phonePythonHTTPS = https }
             if let checks = o["python_arch"] as? Bool { phoneChecksPython = checks }
@@ -1446,6 +1479,7 @@ final class AgentModel: ObservableObject {
             saved.phones = []
             Store.save(saved)
             phone = nil
+            publisherPeer = nil
             online = false
         default:
             break
