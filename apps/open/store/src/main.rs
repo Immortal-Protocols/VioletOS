@@ -331,6 +331,10 @@ struct Store {
     /// The finger that is down came down on the keyboard.
     on_keys: bool,
     scroll: f32,
+    /// The list's physics (thrown, past its ends and back): `scroll` follows it.
+    list: fp::scroll::Scroller,
+    /// The touch being handled was sampled at this time (`Event::t_us`).
+    stamp: u64,
     message: String,
     down: Option<Down>,
     pressed: Option<Target>,
@@ -364,6 +368,8 @@ impl Store {
             keyboard: Keyboard::with_action("search"),
             on_keys: false,
             scroll: 0.0,
+            list: fp::scroll::Scroller::new(1.0, 0.0),
+            stamp: 0,
             message: String::new(),
             down: None,
             pressed: None,
@@ -638,6 +644,7 @@ impl Store {
         };
         if self.keyboard.press(key, text, 256) && field == Field::Search {
             self.scroll = 0.0;
+            self.list.set(0.0);
             self.mark_build();
         }
     }
@@ -653,6 +660,7 @@ impl Store {
                 if target == Target::Clear {
                     self.query.clear();
                     self.scroll = 0.0;
+            self.list.set(0.0);
                     self.mark_build();
                 }
                 if self.typing != Some(Field::Search) {
@@ -724,12 +732,27 @@ impl Store {
                         self.pressed = None;
                     }
                 }
-                self.down = Some(Down { target, x, y, scroll: self.scroll, sheet: self.sheet.value, dragged: false, trail: vec![(now, y)] });
-                self.pressed.is_some()
+                // a list still moving is caught where it is: that touch presses nothing
+                let t_us = fp::scroll::stamp(self.stamp, now);
+                let (top, foot) = self.window();
+                let mut caught = false;
+                if matches!(target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build) {
+                    self.list.resize(foot - top, self.most_scroll());
+                    if !self.list.moving() {
+                        self.list.set(self.scroll);
+                    }
+                    caught = self.list.down(y, t_us, now);
+                    if caught {
+                        self.scroll = self.list.offset();
+                        self.pressed = None;
+                    }
+                }
+                self.down = Some(Down { target: if caught { Target::List } else { target }, x, y, scroll: self.scroll, sheet: self.sheet.value, dragged: caught, trail: vec![(now, y)] });
+                self.pressed.is_some() || caught
             }
             TOUCH_MOVE => {
-                let most = self.most_scroll();
                 let travel = self.sheet_travel();
+                let t_us = fp::scroll::stamp(self.stamp, now);
                 let Some(down) = self.down.as_mut() else { return false };
                 down.trail.push((now, y));
                 let window = Duration::from_millis(gesture::VELOCITY_WINDOW as u64);
@@ -743,12 +766,14 @@ impl Store {
                     redraw = true;
                 }
                 if !down.dragged {
+                    self.list.sample(y, t_us);
                     return redraw;
                 }
                 match down.target {
                     Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build => {
-                        // the list follows the finger one to one
-                        self.scroll = (down.scroll + down.y - y).clamp(0.0, most);
+                        // the list follows the finger one to one, and gives past its ends
+                        self.list.moved(y, t_us);
+                        self.scroll = self.list.offset();
                         true
                     }
                     Target::Sheet | Target::SheetField | Target::SheetKey => {
@@ -763,6 +788,10 @@ impl Store {
             TOUCH_UP => {
                 let Some(down) = self.down.take() else { return false };
                 self.pressed = None;
+                if matches!(down.target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build) {
+                    // let go: the list goes on, or comes back from past an end
+                    self.list.up(fp::scroll::stamp(self.stamp, now), now);
+                }
                 if !down.dragged {
                     if (x - down.x).hypot(y - down.y) <= gesture::SLOP {
                         self.tap(down.target);
@@ -803,9 +832,17 @@ impl Store {
             self.sheet.set(0.0);
         }
         self.landed.retain(|_, at| held_ms().is_some() || since(*at) < motion::landing_ms());
-        self.scroll = self.scroll.clamp(0.0, self.most_scroll());
+        let (top, foot) = self.window();
+        self.list.resize(foot - top, self.most_scroll());
+        let thrown = self.list.moving();
+        if thrown {
+            self.list.step(now);
+            self.scroll = self.list.offset();
+        } else if !self.down.as_ref().is_some_and(|d| d.dragged) {
+            self.scroll = self.scroll.clamp(0.0, self.most_scroll());
+        }
         let clocks = held_ms().is_none() && (!self.fetching.is_empty() || !self.landed.is_empty() || self.building.is_some());
-        self.keyboard.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
+        thrown || self.keyboard.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
     }
 
     /// The keyboard's own time: delete repeats while it is held, the letter above the finger goes.
@@ -1072,6 +1109,7 @@ fn main() {
                 }
             } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
                 if active {
+                    app.stamp = e.t_us;
                     dirty |= app.touch(e.kind, e.x, e.y);
                 }
             } else if let Some(key) = keyboard::from_event(&e) {
