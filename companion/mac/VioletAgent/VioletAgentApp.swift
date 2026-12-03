@@ -1,6 +1,6 @@
 // Violet Agent for macOS: pairs with the VioletOS phone by its QR code and
-// runs its agent, Rose (RoseAgent.swift), who hears the phone, talks, and has
-// the apps she is asked for built and installed. See companion/mac/README.md.
+// runs the local voice server (VoiceAgent.swift), which hears the phone, talks,
+// and has the apps asked for built and installed. See companion/mac/README.md.
 import SwiftUI
 
 /// Starts the agent when the app launches, whether or not a window appears

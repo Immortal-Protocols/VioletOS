@@ -12,11 +12,11 @@ final class CodexAnswerer: AppAnswerer {
     private var failed: String?
     var label: String { "Codex (\(codex.model))" }
 
-    init(login: CodexLogin, provider: LocalCodexProvider?, workspace: URL, log: @escaping (String) -> Void) {
+    init(login: CodexLogin, workspace: URL, log: @escaping (String) -> Void) {
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         codex = Codex("apps", workspace: workspace, instructions: AppModelText.instructions, tools: [], sandbox: "read-only", effort: "low")
         codex.onLog = log
-        codex.start(login: login, provider: provider, account: { _ in }, ready: { [weak self] error in
+        codex.start(login: login, account: { _ in }, ready: { [weak self] error in
             guard let self else { return }
             self.ready = error == nil
             self.failed = error

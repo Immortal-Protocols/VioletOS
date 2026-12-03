@@ -14,8 +14,8 @@ struct Saved: Codable {
     var seed: String     // the Mac's Ed25519 seed, hex
     var phones: [PairedPhone]
     var name: String?    // what the user calls the agent; "Violet" when unset
-    var voice: String?   // the RoseOS (Phonon) voice
-    var backend: String? // "rose" (default) or "bro" (pixel-voice)
+    var voice: String?   // the Phonon voice
+    var backend: String? // "local" (default) or "bro" (pixel-voice)
     var phonesWithFirstApp: Set<String>?
     var appModel: Bool?  // phone apps may ask the build model (on unless false)
 }

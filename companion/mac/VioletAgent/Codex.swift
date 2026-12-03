@@ -3,35 +3,6 @@
 // builds apps there with the workspace-write sandbox and no approvals.
 import Foundation
 
-struct LocalCodexProvider {
-    static let model = "violet-local"
-    let url: String
-    let token: String
-
-    init?(url: String, token: String) {
-        guard let parts = URLComponents(string: url), parts.scheme == "http", parts.host == "127.0.0.1",
-              let port = parts.port, (1...65535).contains(port), parts.path.isEmpty,
-              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
-              token.range(of: #"\A[A-Za-z0-9_-]{32,128}\z"#, options: .regularExpression) != nil else { return nil }
-        self.url = url
-        self.token = token
-    }
-
-    var arguments: [String] {
-        ["-c", "model_provider=\"violet_local\"", "-c", "model=\"violet-local\"",
-         "-c", "model_context_window=65536", "-c", "model_providers.violet_local.name=\"Violet local model\"",
-         "-c", "model_providers.violet_local.base_url=\"\(url)\"",
-         "-c", "model_providers.violet_local.wire_api=\"responses\"",
-         "-c", "model_providers.violet_local.env_key=\"VIOLET_LOCAL_TOKEN\"",
-         "-c", "model_providers.violet_local.supports_websockets=false",
-         "-c", "web_search=\"disabled\"", "-c", "features.multi_agent=false",
-         "-c", "sandbox_workspace_write.network_access=false",
-         "-c", "shell_environment_policy.exclude=[\"VIOLET_LOCAL_TOKEN\"]",
-         "-c", "features.hooks=false", "-c", "features.apps=false", "-c", "features.plugins=false",
-         "-c", "cli_auth_credentials_store=\"ephemeral\""]
-    }
-}
-
 final class Codex {
     var onDelta: (String, String) -> Void = { _, _ in }       // item id, text
     var onMessage: (String, String) -> Void = { _, _ in }     // item id, full text
@@ -103,22 +74,16 @@ final class Codex {
         return nil
     }
 
-    static func harnessBinary() -> String? {
-        bundledBinary() ?? binary()
-    }
-
     static func cloudBinary() -> String? {
         return binary() ?? bundledBinary()
     }
 
-    func start(login: CodexLogin, provider: LocalCodexProvider? = nil, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
+    func start(login: CodexLogin, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: login.binary)
-        p.arguments = ["app-server"] + permissionArguments + (provider?.arguments ?? [])
+        p.arguments = ["app-server"] + permissionArguments
         p.currentDirectoryURL = workspace
-        var environment = AgentSetupTool.withoutChariot(login.environment)
-        environment["VIOLET_LOCAL_TOKEN"] = provider?.token
-        p.environment = environment
+        p.environment = AgentSetupTool.withoutChariot(login.environment)
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
@@ -150,12 +115,6 @@ final class Codex {
             guard let self else { return }
             if let err { return ready(err) }
             self.write(["method": "initialized", "params": [String: Any]()])
-            if provider != nil {
-                self.model = LocalCodexProvider.model
-                self.tier = "default"
-                self.newThread(ready)
-                return
-            }
             self.call("account/read", ["refreshToken": true]) { r, err in
                 if let err {
                     account(false)
@@ -181,7 +140,6 @@ final class Codex {
             "cwd": workspace.path, "approvalPolicy": "never", "sandbox": sandbox,
             "model": model, "serviceTier": tier, "developerInstructions": instructions, "dynamicTools": tools,
         ]
-        if model == LocalCodexProvider.model { params["modelProvider"] = "violet_local" }
         if isBuilder {
             params.removeValue(forKey: "sandbox")
             params["permissions"] = Self.builderPermissions
@@ -207,11 +165,10 @@ final class Codex {
     /// AppModel.swift): the final message, or an error. `schema` constrains
     /// the final message (the turn's outputSchema). One at a time.
     func ask(_ input: [[String: Any]], schema: [String: Any]?, done: @escaping (String?, String?) -> Void) {
-        var params: [String: Any] = [
+        let params: [String: Any] = [
             "cwd": workspace.path, "approvalPolicy": "never", "sandbox": sandbox, "ephemeral": true,
             "model": model, "serviceTier": tier, "developerInstructions": instructions,
         ]
-        if model == LocalCodexProvider.model { params["modelProvider"] = "violet_local" }
         call("thread/start", params) { [weak self] r, err in
             guard let self else { return }
             guard err == nil, let id = (r?["thread"] as? [String: Any])?["id"] as? String else { return done(nil, err ?? "Codex did not start a thread") }

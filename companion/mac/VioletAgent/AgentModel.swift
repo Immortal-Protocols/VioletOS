@@ -1,6 +1,6 @@
-// Violet Agent's state: the paired phone and its encrypted link, the agent
-// (Rose, RoseAgent.swift: her voice, conversation, tasks, identity and life),
-// the builder that makes the apps she is asked for, and their installs.
+// Violet Agent's state: the paired phone and its encrypted link, the voice
+// backend (VoiceAgent for Local Inkling / Inkling + Codex CLI, or BroAgent),
+// the app builder (LocalInklingBuilder or Codex), and phone installs.
 // Everything runs on the main queue.
 import CryptoKit
 import Foundation
@@ -32,13 +32,13 @@ final class AgentModel: ObservableObject {
     @Published private(set) var modelDownloadProgress: ModelDownloadProgress?
     @Published private(set) var modelStartupDetail: String?
     private var modelProgressPath: URL?
-    var canCompose: Bool { roseReady && (backendKind == .bro || voiceModelsDownloaded) }
+    var canCompose: Bool { voiceReady && (backendKind == .bro || voiceModelsDownloaded) }
     @Published private(set) var workspacePreparing = true
     @Published private(set) var workspaceReady = false
-    @Published private(set) var roseReady = false
+    @Published private(set) var voiceReady = false
     var workspaceFailed: Bool { !workspaceReady && !workspacePreparing }
     var workspaceCanRetry: Bool { workspaceFailed }
-    var voiceCanStart: Bool { speechEnabled && backendKind == .rose && voiceModelsDownloaded && !roseReady && !voiceStarting }
+    var voiceCanStart: Bool { speechEnabled && backendKind == .local && voiceModelsDownloaded && !voiceReady && !voiceStarting }
 
     @Published var relayUp = false
     @Published var online = false
@@ -65,8 +65,8 @@ final class AgentModel: ObservableObject {
         }
         return history
     }()
-    @Published var speechState = "Starting Rose…"
-    /// Rose's tasks (builds among them), newest last, as her bus reports them.
+    @Published var speechState = "Starting Violet…"
+    /// Active tasks (app builds and phone tasks), newest last, as reported by the voice bus.
     @Published var tasks: [Int: [String: Any]] = [:]
     @Published var workspaceState = "Preparing the app workspace…"
     @Published var activity = "idle"
@@ -86,7 +86,7 @@ final class AgentModel: ObservableObject {
     }()
     @Published var lastTiming: String?
     @Published var agentName = "Violet"
-    @Published var backendKind: AgentBackendKind = .rose
+    @Published var backendKind: AgentBackendKind = .local
 
     @Published var locomoStatus = "Downloads Locomo Music and prepares its local models."
     @Published private(set) var locomoApp: URL?
@@ -112,20 +112,20 @@ final class AgentModel: ObservableObject {
     private var localInvite: UUID?
     private var shieldSession: UUID?
     private var started = false
-    /// Active voice backend: Rose (local MLX + RoseOS) or Bro (pixel-voice).
-    private var agent: any VoiceBackend = RoseAgent()
-    @Published var roseInstructions: RoseInstructionSnapshot?
-    @Published var roseInstructionError: String?
+    /// Active voice backend: VoiceAgent (Local Inkling / Inkling + Codex) or BroAgent (pixel-voice).
+    private var agent: any VoiceBackend = VoiceAgent()
+    @Published var voiceInstructions: VoiceInstructionSnapshot?
+    @Published var voiceInstructionError: String?
     private func profileInstructions(_ operation: [String: Any]) {
         do {
-            roseInstructions = try RoseInstructionSnapshot.profile(repo: repo, profile: roseProfile,
-                                                                  name: agentName, operation: operation)
-            roseInstructionError = nil
-            if roseReady { (agent as? RoseAgent)?.instructionSettings() }
-        } catch { roseInstructionError = error.localizedDescription }
+            voiceInstructions = try VoiceInstructionSnapshot.profile(repo: repo, profile: voiceProfile,
+                                                                     name: agentName, operation: operation)
+            voiceInstructionError = nil
+            if voiceReady { (agent as? VoiceAgent)?.instructionSettings() }
+        } catch { voiceInstructionError = error.localizedDescription }
     }
-    func refreshRoseInstructions() { profileInstructions([:]) }
-    func saveRoseInstructions(_ fields: RoseInstructionFields?) {
+    func refreshVoiceInstructions() { profileInstructions([:]) }
+    func saveVoiceInstructions(_ fields: VoiceInstructionFields?) {
         if let fields {
             profileInstructions(["save": ["style": fields.style, "followUp": fields.followUp, "workflow": fields.workflow]])
         } else {
@@ -141,7 +141,7 @@ final class AgentModel: ObservableObject {
             text.localizedCaseInsensitiveContains("could not") ||
             text.localizedCaseInsensitiveContains("stopped") ? text : nil
     }
-    private let localInkling = CommandLine.arguments.contains("--local-inkling")
+    private let forceLocalInkling = CommandLine.arguments.contains("--local-inkling")
         || CommandLine.arguments.contains("--local-only")
         || ProcessInfo.processInfo.environment["VIOLET_LOCAL_INKLING"] == "1"
         || ProcessInfo.processInfo.environment["VIOLET_LOCAL_ONLY"] == "1"
@@ -149,8 +149,8 @@ final class AgentModel: ObservableObject {
     private var localBuilder: LocalInklingBuilder?
     /// Phone apps' questions (AppModel.swift), answered by the builder's model.
     private let appModel = AppModelService()
-    /// The sign-in (and local provider) the builder runs on, for the apps' Codex.
-    private var appCodex: (login: CodexLogin, provider: LocalCodexProvider?)?
+    /// The sign-in the Codex builder runs on, for the apps' Codex.
+    private var appCodex: CodexLogin?
     /// Phone apps may use the model (Saved.appModel).
     @Published var appModelEnabled = true {
         didSet {
@@ -166,9 +166,9 @@ final class AgentModel: ObservableObject {
     private var activeLogin: CodexLogin?
     private var terminalLogin: (command: CodexLogin.TerminalCommand, deadline: Date, restart: Bool)?
     private var refreshBuilderAfterBuild = false
-    /// Apps: Codex writes, builds and installs them in the workspace, for a task Rose started.
+    /// Optional Codex app builder (when signed into ChatGPT).
     private var builder: Codex!
-    /// The build Rose asked for: her task id, when it started, whether she stopped it.
+    /// The build in flight: its task id, when it started, whether it was cancelled.
     private struct Build {
         let id = UUID()
         let task: Int
@@ -208,11 +208,11 @@ final class AgentModel: ObservableObject {
     }
     // Installs and the request they answer, for timing.
     private var requestAt: Date?
-    /// Each reply's full text as Rose streams it (rose_partial), by reply id. Her
-    /// rose_turn carries only what the phone reported playing, which a late or
+    /// Each reply's full text as the voice server streams it (assistant_partial), by reply id.
+    /// assistant_turn carries only what the phone reported playing, which a late or
     /// lost play report over the relay cuts short or empties.
     private var replyText: [String: String] = [:]
-    /// The phone takes Rose's speech as µ-law (record 0x24, half the bytes of
+    /// The phone takes Violet's speech as µ-law (record 0x24, half the bytes of
     /// 0x21's s16le), which matters through a relay: "speech_mulaw" in its hello.
     private var phoneMulaw = false
     private var request = ""
@@ -221,7 +221,7 @@ final class AgentModel: ObservableObject {
     private var appLists: [([String: Any]) -> Void] = []
     private var removals: [String: ([String: Any]) -> Void] = [:]
     private var opens: [String: (UUID, ([String: Any]) -> Void)] = [:]
-    /// Rose's phone commands (screenshots, touches, opening apps) waiting for the phone's answer.
+    /// Pending phone commands (screenshots, touches, opening apps) waiting for the phone's answer.
     private var phoneCalls: [Int: ([String: Any]) -> Void] = [:]
     private var nextPhoneCall = 1
     private var timing: [String: Any] = [:]
@@ -261,14 +261,16 @@ final class AgentModel: ObservableObject {
         phone = saved.phones.first
         phonesWithFirstApp = saved.phonesWithFirstApp ?? []
         agentName = saved.name ?? "Violet"
-        if let raw = saved.backend, let kind = AgentBackendKind(rawValue: raw) {
+        if let kind = AgentBackendKind.parse(saved.backend) {
             backendKind = kind
         }
-        if let environment = RoseAgent.environment(repo: repo) {
-            let selected = ProcessInfo.processInfo.environment["VIOLET_ROSE_LOCAL_BRAIN"] ?? "mlx-community/Qwen3.5-35B-A3B-4bit"
-            let receipt = try? String(contentsOf: environment.appendingPathComponent(".violet-local-model-ready"), encoding: .utf8)
-            voiceModelsDownloaded = receipt?.trimmingCharacters(in: .newlines) == selected &&
-                fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
+        let legacyProfile = support.appendingPathComponent("rose")
+        let currentProfile = support.appendingPathComponent("voice")
+        if !fm.fileExists(atPath: currentProfile.path), fm.fileExists(atPath: legacyProfile.path) {
+            try? fm.moveItem(at: legacyProfile, to: currentProfile)
+        }
+        if let environment = VoiceAgent.environment(repo: repo) {
+            voiceModelsDownloaded = fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
         }
         loadCachedPhoneApps()
         appModelEnabled = saved.appModel ?? true
@@ -282,7 +284,7 @@ final class AgentModel: ObservableObject {
                 return ChatCompletionsAnswerer(port: port)
             case .codex:
                 guard let codex = self.appCodex else { return nil }
-                return CodexAnswerer(login: codex.login, provider: codex.provider,
+                return CodexAnswerer(login: codex,
                                      workspace: self.support.appendingPathComponent("app-model"), log: { [weak self] s in self?.log(s) })
             }
         }
@@ -305,7 +307,7 @@ final class AgentModel: ObservableObject {
         for (i, a) in args.enumerated() where a == "--say-after-install" && i + 1 < args.count { afterInstall.append(args[i + 1]) }
         if args.contains("--record-mic") { recording = Data() }
         if let i = args.firstIndex(of: "--name"), i + 1 < args.count { agentName = args[i + 1]; saved.name = agentName; Store.save(saved) }
-        if let i = args.firstIndex(of: "--backend"), i + 1 < args.count, let kind = AgentBackendKind(rawValue: args[i + 1]) {
+        if let i = args.firstIndex(of: "--backend"), i + 1 < args.count, let kind = AgentBackendKind.parse(args[i + 1]) {
             backendKind = kind
             saved.backend = kind.rawValue
             Store.save(saved)
@@ -343,12 +345,12 @@ final class AgentModel: ObservableObject {
                       .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
             enableLocomo(app)
         }
-        speechState = speechEnabled ? (backendKind == .bro ? "Connecting to Bro (pixel-voice)…" : "Rose is checking ChatGPT sign-in…") : "No agent (--no-speech)"
+        speechState = speechEnabled ? (backendKind == .bro ? "Connecting to Bro (pixel-voice)…" : "Starting Violet…") : "No agent (--no-speech)"
         if speechEnabled && backendKind == .bro {
             startBro()
         }
         prepareWorkspace()
-        if backendKind == .rose && !voiceModelsDownloaded { downloadVoiceModels() }
+        if backendKind == .local && !voiceModelsDownloaded { downloadVoiceModels() }
         startBuilder()
     }
 
@@ -386,24 +388,24 @@ final class AgentModel: ObservableObject {
         if !found {
             activeLogin = nil
             builder?.stop()
-            if speechEnabled && backendKind == .rose { startRose(login: nil) }
+            if speechEnabled && backendKind == .local { startLocalInklingStack() }
         }
         startBuilder()
     }
 
     func downloadVoiceModels() {
-        guard modelSetupEnabled, backendKind == .rose, !downloadingVoiceModels else { return }
+        guard modelSetupEnabled, backendKind == .local, !downloadingVoiceModels else { return }
         downloadingVoiceModels = true
         modelSetupMessage = nil
-        modelDownloadProgress = ModelDownloadProgress(title: "Preparing model setup", step: 1, stages: 4)
+        modelDownloadProgress = ModelDownloadProgress(title: "Preparing voice model setup", step: 1, stages: 3)
         let progress = support.appendingPathComponent("model-progress-" + UUID().uuidString + ".json")
         modelProgressPath = progress
-        let script = repo.appendingPathComponent("companion/mac/violet_rose/setup.sh")
+        let script = repo.appendingPathComponent("companion/mac/voice/setup.sh")
         Task { @MainActor in
             let output = support.appendingPathComponent("model-setup.log")
             let env = ProcessInfo.processInfo.environment
             var packages: [String] = []
-            if env["ROSE_PYTHON"] == nil && AgentSetupTool.executable("python3.12") == nil {
+            if env["VOICE_PYTHON"] == nil && env["ROSE_PYTHON"] == nil && AgentSetupTool.executable("python3.12") == nil {
                 packages.append("python@3.12")
             }
             defer {
@@ -444,28 +446,32 @@ final class AgentModel: ObservableObject {
 
     func startVoiceModels() {
         guard voiceCanStart, !downloadingVoiceModels else { return }
-        startRose(login: activeLogin)
+        if !forceLocalInkling, let activeLogin {
+            startVoice(login: activeLogin, nanoPort: nanoServer?.ready == true ? nanoServer?.port : nil)
+        } else {
+            startLocalInklingStack()
+        }
     }
 
-    // MARK: the agent (Rose or Bro)
+    // MARK: voice backend (Local Inkling / Inkling + Codex / Bro)
 
-    /// Rose keeps her state with this profile: her name and voice, her life and journal, transcripts.
-    var roseProfile: URL { support.appendingPathComponent("rose") }
+    /// Voice server state for this profile: identity, journal, transcripts, instructions.
+    var voiceProfile: URL { support.appendingPathComponent("voice") }
 
     func setBackend(_ kind: AgentBackendKind) {
         guard kind != backendKind else { return }
         log("Switching voice backend from \(backendKind.rawValue) to \(kind.rawValue)")
         agent.terminate()
-        roseReady = false
+        voiceReady = false
         voiceStarting = false
-        refreshRoseInstructions()
+        refreshVoiceInstructions()
         backendKind = kind
         saved.backend = kind.rawValue
         Store.save(saved)
         switch kind {
         case .bro:
             if speechEnabled { startBro() }
-        case .rose:
+        case .local:
             if voiceModelsDownloaded { startVoiceModels() }
             else { downloadVoiceModels() }
         }
@@ -485,23 +491,24 @@ final class AgentModel: ObservableObject {
         target.onBuildUpdate = { [weak self] task, instruction in
             guard let self, self.building?.task == task else { return }
             self.log("build \(task): more from the owner: \(instruction)")
-            self.builder.say(instruction)
+            if self.useCodexBuilder { self.builder?.say(instruction) }
+            else { self.localBuilder?.build(instruction) }
         }
         target.onBuildCancel = { [weak self] task in
             guard let self, self.building?.task == task else { return }
             self.building?.cancelled = true
-            self.builder.interrupt()
+            if self.useCodexBuilder { self.builder?.interrupt() }
+            else { self.localBuilder?.cancel() }
         }
-        target.onDashboard = { [weak self] url in self?.log("\(label)'s dashboard: \(url)") }
         target.onFailed = { [weak self, weak target] why in
             guard let self, let target, self.agent === target else { return }
-            let wasReady = self.roseReady
-            self.roseReady = false
+            let wasReady = self.voiceReady
+            self.voiceReady = false
             if wasReady {
                 self.sendPhoneVoiceNotice("Voice stopped. Check Violet on your Mac.")
             }
             self.voiceStarting = false
-            self.refreshRoseInstructions()
+            self.refreshVoiceInstructions()
             self.speechState = why
             self.log("\(label): \(why)")
         }
@@ -518,23 +525,19 @@ final class AgentModel: ObservableObject {
         }
     }
 
-    private func startRose(login: CodexLogin?) {
-        guard speechEnabled, backendKind == .rose, voiceModelsDownloaded, !downloadingVoiceModels else { return }
+    private func startVoice(login: CodexLogin?, nanoPort: Int?) {
+        guard speechEnabled, backendKind == .local, voiceModelsDownloaded, !downloadingVoiceModels else { return }
         agent.terminate()
-        modelStartupDetail = "Loading models on this Mac…"
-        roseReady = false
-        let rose = RoseAgent()
-        agent = rose
-        wireBackend(rose, label: "Rose")
-        rose.onLocalProvider = { [weak self, weak rose] provider in
-            guard let self, let rose, self.agent === rose, self.activeLogin == nil else { return }
-            self.launchBuilder(instructions: Self.builderInstructions, provider: provider)
-        }
-        speechState = login == nil ? "Starting Rose on this Mac…" : "Starting Rose with Codex…"
+        modelStartupDetail = "Loading voice models on this Mac…"
+        voiceReady = false
+        let voice = VoiceAgent()
+        agent = voice
+        wireBackend(voice, label: "Violet")
+        speechState = login == nil ? "Starting Violet (Local Inkling)…" : "Starting Violet (Inkling + Codex)…"
         voiceStarting = true
-        if rose.start(repo: repo, workspace: workspace, profile: roseProfile, name: agentName, voice: saved.voice,
-                      log: support.appendingPathComponent("rose.log"), login: login) {
-            rose.phone(online: online)
+        if voice.start(repo: repo, workspace: workspace, profile: voiceProfile, name: agentName, voice: saved.voice,
+                       log: support.appendingPathComponent("voice.log"), login: login, nanoPort: nanoPort) {
+            voice.phone(online: online)
         }
     }
 
@@ -564,18 +567,18 @@ final class AgentModel: ObservableObject {
             lines.insert(contentsOf: history, at: 0)
         case "instruction_settings":
             guard let data = try? JSONSerialization.data(withJSONObject: m),
-                  let snapshot = try? JSONDecoder().decode(RoseInstructionSnapshot.self, from: data) else { return }
-            roseInstructions = snapshot
-            roseInstructionError = nil
+                  let snapshot = try? JSONDecoder().decode(VoiceInstructionSnapshot.self, from: data) else { return }
+            voiceInstructions = snapshot
+            voiceInstructionError = nil
         case "instruction_error":
-            roseInstructionError = m["message"] as? String
+            voiceInstructionError = m["message"] as? String
         case "ready":
             modelStartupDetail = nil
             voiceStarting = false
-            roseReady = true
+            voiceReady = true
             lastPhoneVoiceNotice = nil
-            if backendKind == .rose { voiceModelsDownloaded = true }
-            (agent as? RoseAgent)?.instructionSettings()
+            if backendKind == .local { voiceModelsDownloaded = true }
+            (agent as? VoiceAgent)?.instructionSettings()
             if backendKind == .bro {
                 let modelLabel = m["model"] as? String ?? "Bro"
                 if let stateLabel = m["stateLabel"] as? String {
@@ -585,8 +588,8 @@ final class AgentModel: ObservableObject {
                 }
                 log("Bro ready (\(modelLabel))")
             } else {
-                speechState = "Rose is listening (ready in \(m["seconds"] ?? "?") s)"
-                log("Rose ready")
+                speechState = "Violet is listening (ready in \(m["seconds"] ?? "?") s)"
+                log("Violet voice server ready")
             }
             sayPending()
         case "status":
@@ -594,7 +597,7 @@ final class AgentModel: ObservableObject {
                 modelStartupDetail = detail
             }
             setActivity(m["state"] as? String ?? "listening")
-        case "rose_audio_start":
+        case "assistant_audio_start":
             setActivity("speaking")
         case "partial":
             heard = m["text"] as? String ?? ""
@@ -609,11 +612,11 @@ final class AgentModel: ObservableObject {
                 request = t
                 timing = ["request": t, "at": ISO8601DateFormatter().string(from: Date())]
             }
-        case "rose_partial":
+        case "assistant_partial":
             let t = m["text"] as? String ?? ""
             replyText["\(m["id"] ?? "")"] = t
             link.send(["t": "transcript", "who": "agent", "text": t, "final": false])
-        case "rose_turn":
+        case "assistant_turn":
             let heardText = (m["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let full = (replyText.removeValue(forKey: "\(m["id"] ?? "")") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let interrupted = m["interrupted"] as? Bool ?? false
@@ -640,12 +643,12 @@ final class AgentModel: ObservableObject {
             saved.voice = m["voice"] as? String
             Store.save(saved)
         case "barge", "speech_start", "turn_end", "warning":
-            log("Rose \(m["kind"] ?? ""): \(m["stage"] ?? m["text"] ?? m["message"] ?? "") \(m["reason"] ?? "")")
+            log("Voice \(m["kind"] ?? ""): \(m["stage"] ?? m["text"] ?? m["message"] ?? "") \(m["reason"] ?? "")")
         case "error":
-            log("Rose: \(m["message"] ?? "")")
-            if !roseReady {
+            log("Voice: \(m["message"] ?? "")")
+            if !voiceReady {
                 voiceStarting = false
-                speechState = "Rose could not start: \(m["message"] ?? "")"
+                speechState = "Violet could not start: \(m["message"] ?? "")"
             } else {
                 sendPhoneVoiceNotice("Voice hit an error. Try again or check your Mac.")
             }
@@ -654,7 +657,7 @@ final class AgentModel: ObservableObject {
         }
     }
 
-    // MARK: building the apps Rose is asked for
+    // MARK: app builder
 
     private static let builderInstructions = """
     You build apps for the user's VioletOS phone, following AGENTS.md in this workspace. Requests come from the \
@@ -663,7 +666,7 @@ final class AgentModel: ObservableObject {
     install_app, then report the result. Follow the owner's language choice and keep an existing app's language and \
     name on edits. For shared data, follow "Full-stack apps" in AGENTS.md. Pass the deployed HTTPS route to the client \
     build with VIOLET_APP_BASE_URL. Report backend deployment and client installation separately, including what \
-    succeeded if one failed. Keep sources in the workspace. Rose handles publication when the owner asks to share an app.
+    succeeded if one failed. Keep sources in the workspace. Violet handles publication when the owner asks to share an app.
     """
 
     private static let builderTools: [[String: Any]] = [
@@ -757,41 +760,43 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    private var useCodexBuilder: Bool { !forceLocalInkling && activeLogin != nil && builder?.thread != nil }
+
     func stopBuilder() {
         builder?.stop()
+        localBuilder?.stop()
+        nanoServer?.stop()
     }
 
     private func startBuilder() {
-        if localInkling {
-            startLocalStack()
+        if forceLocalInkling {
+            startLocalInklingStack()
             return
         }
         launchBuilder(instructions: Self.builderInstructions)
     }
 
-    private func launchBuilder(instructions: String, provider: LocalCodexProvider? = nil) {
-        if provider == nil {
-            codexSignIn = .checking
-            codexState = "Checking ChatGPT sign-in…"
-            codexInstalled = Codex.cloudBinary() != nil
-        }
-        let executable = provider == nil ? Codex.cloudBinary() : Codex.harnessBinary()
-        guard let binary = executable else {
-            codexState = "Install Codex CLI 0.167.1 or later."
-            startVoiceModels()
+    private func launchBuilder(instructions: String) {
+        codexSignIn = .checking
+        codexState = "Checking ChatGPT sign-in…"
+        codexInstalled = Codex.cloudBinary() != nil
+        guard let binary = Codex.cloudBinary() else {
+            codexSignIn = .required
+            codexState = "Using Local Inkling (install Codex CLI to add ChatGPT mode)."
+            startLocalInklingStack()
             return
         }
-        let home = provider == nil ? codexHome : roseProfile.appendingPathComponent("local-builder")
-        let login = CodexLogin(home: home, binary: binary)
+        let login = CodexLogin(home: codexHome, binary: binary)
         do { try login.prepare() } catch {
-            codexState = "Could not prepare Codex sign-in: \(error.localizedDescription)"
-            startVoiceModels()
+            codexSignIn = .required
+            codexState = "Using Local Inkling (Codex setup: \(error.localizedDescription))."
+            startLocalInklingStack()
             return
         }
         let builder = Codex("builder", workspace: workspace, instructions: instructions, tools: Self.builderTools)
         builder.onStop = { [weak self, weak builder] in
             guard let self, self.builder === builder else { return }
-            if !self.localInkling { self.appCodex = nil; self.setAppBackend(nil, label: "") }
+            if self.useCodexBuilder { self.appCodex = nil; self.setAppBackend(nil, label: "") }
         }
         self.builder?.stop()
         self.builder = builder
@@ -810,7 +815,7 @@ final class AgentModel: ObservableObject {
                 let workspace = self.workspace
                 Task { @MainActor in
                     let (ok, text) = await GitHubApps.fetch(repo, workspace: workspace, sourceHelper:
-                        self.repo.appendingPathComponent("companion/mac/violet_rose/github_source.py"))
+                        self.repo.appendingPathComponent("companion/mac/scripts/github_source.py"))
                     self.log("github \(repo): \(ok ? "fetched" : text)")
                     done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
                 }
@@ -842,7 +847,7 @@ final class AgentModel: ObservableObject {
             }
         }
         builder.onTurnEnd = { [weak self] ok in self?.buildEnded(ok) }
-        builder.start(login: login, provider: provider, account: { [weak self] signedIn in
+        builder.start(login: login, account: { [weak self] signedIn in
             guard let self else { return }
             self.codexSignIn = signedIn ? .signedIn : .required
             if signedIn {
@@ -851,30 +856,32 @@ final class AgentModel: ObservableObject {
                     self.reportCodexConnection("ChatGPT connected.")
                 }
                 self.dismissCodexBuildOffer()
-            } else if self.codexConnectionMessage != nil {
-                self.reportCodexConnection("Could not confirm ChatGPT sign-in. Try again.")
-            }
-            guard self.speechEnabled, self.backendKind == .rose else { return }
-            if signedIn {
-                self.startRose(login: login)
+                guard self.speechEnabled, self.backendKind == .local else { return }
+                self.startHybridInklingAndCodex(login: login)
             } else {
+                if self.codexConnectionMessage != nil {
+                    self.reportCodexConnection("Could not confirm ChatGPT sign-in. Try again.")
+                }
                 self.activeLogin = nil
-                self.startVoiceModels()
+                self.startLocalInklingStack()
             }
         }, ready: { [weak self, weak builder] error in
             guard let self, let builder, self.builder === builder else { return }
             if let error {
-                if provider == nil { self.codexState = error }
-                self.log("builder: \(error)")
-                if self.speechEnabled, self.codexSignIn == .checking {
-                    self.startVoiceModels()
+                if self.codexSignIn == .checking {
+                    self.codexSignIn = .required
+                    self.codexState = "Using Local Inkling."
+                    self.startLocalInklingStack()
+                } else if self.codexSignIn == .signedIn {
+                    self.codexState = error
                 }
+                self.log("builder: \(error)")
                 builder.stop()
             } else {
-                if provider == nil { self.codexState = "Builder ready (\(builder.model))" }
+                self.codexState = "Codex builder ready (\(builder.model))"
                 // Phone apps ask the same model as the builder.
-                self.appCodex = (login, provider)
-                self.setAppBackend(.codex(home: login.home.path, provider: provider?.url), label: provider == nil ? "Codex (\(builder.model))" : "Inkling through Codex")
+                self.appCodex = login
+                self.setAppBackend(.codex(home: login.home.path, provider: nil), label: "Codex (\(builder.model))")
             }
         })
     }
@@ -890,19 +897,29 @@ final class AgentModel: ObservableObject {
         if online { link.send(["t": "llm_available", "enabled": appModel.available]) }
     }
 
-    /// Rose started a build task: the builder takes it, and reports back to her task.
-    private func startLocalStack() {
-        codexSignIn = .signedIn
-        codexState = "Starting local Inkling 2 Mini server…"
+    /// Mode B: Local Inkling (fast local chat when available) + Codex CLI (tools, builds, journal).
+    private func startHybridInklingAndCodex(login: CodexLogin) {
+        if let existing = nanoServer, existing.ready {
+            startVoice(login: login, nanoPort: existing.port)
+            return
+        }
         let server = NanoServer()
         server.onLog = { [weak self] line in self?.log(line) }
         server.onReady = { [weak self] ok in
+            guard let self, self.backendKind == .local, self.activeLogin != nil else { return }
+            self.startVoice(login: login, nanoPort: ok ? server.port : nil)
+        }
+        nanoServer = server
+        server.start(repo: repo)
+    }
+
+    /// Mode A (default): 100%-local Inkling 2 Mini for voice conversation, tools, and app builds.
+    private func startLocalInklingStack() {
+        if codexSignIn != .signedIn {
+            codexState = "Starting Local Inkling 2 Mini server…"
+        }
+        let startWithServer: (NanoServer) -> Void = { [weak self] server in
             guard let self else { return }
-            guard ok else {
-                self.codexState = "Local Inkling server unavailable on port \(server.port)"
-                self.setAppBackend(nil, label: "")
-                return
-            }
             self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
             let lb = LocalInklingBuilder(repo: self.repo, workspace: self.workspace, port: server.port)
             lb.onLog = { [weak self] line in self?.log(line) }
@@ -921,6 +938,7 @@ final class AgentModel: ObservableObject {
                 self.builderReply = summary
                 self.buildEnded(ok)
             }
+            self.localBuilder?.stop()
             self.localBuilder = lb
             lb.start { [weak self] err in
                 guard let self else { return }
@@ -929,46 +947,52 @@ final class AgentModel: ObservableObject {
                     return
                 }
                 self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
-                if self.speechEnabled && self.backendKind == .rose {
-                    let rose = RoseAgent()
-                    self.agent = rose
-                    self.wireBackend(rose, label: "Rose (Local)")
-                    self.speechState = "Starting Rose (Inkling 2 Mini local)…"
-                    if rose.startLocal(repo: self.repo, workspace: self.workspace, profile: self.roseProfile,
-                                       name: self.agentName, voice: self.saved.voice,
-                                       log: self.support.appendingPathComponent("rose.log"),
-                                       nanoPort: server.port) {
-                        rose.phone(online: self.online)
-                    }
+                if self.speechEnabled && self.backendKind == .local {
+                    self.startVoice(login: nil, nanoPort: server.port)
                 }
             }
+        }
+        if let existing = nanoServer, existing.ready {
+            startWithServer(existing)
+            return
+        }
+        let server = NanoServer()
+        server.onLog = { [weak self] line in self?.log(line) }
+        server.onReady = { [weak self] ok in
+            guard let self else { return }
+            guard ok else {
+                self.codexState = "Local Inkling server unavailable on port \(server.port)"
+                self.setAppBackend(nil, label: "")
+                if self.speechEnabled && self.backendKind == .local {
+                    self.speechState = "Start Inkling 2 Mini on port \(server.port), or sign in with ChatGPT in Advanced Options."
+                }
+                return
+            }
+            startWithServer(server)
         }
         nanoServer = server
         server.start(repo: repo)
     }
 
     private func startBuild(_ task: Int, _ request: String) {
-        if localInkling {
-            guard let lb = localBuilder, lb.ready else {
-                return agent.buildDone(task, status: "failed", result: "The local Inkling builder isn't ready yet.")
+        if useCodexBuilder {
+            if building != nil {
+                builder.say(request)
+                return
             }
             beginBuild(task)
             builderReply = ""
-            log("local build \(task): \(request)")
-            lb.build(request)
-            return
-        }
-        guard builder?.thread != nil else {
-            return agent.buildDone(task, status: "failed", result: "The builder on the Mac isn't ready yet.")
-        }
-        if building != nil {
+            log("build \(task): \(request)")
             builder.say(request)
             return
         }
+        guard let lb = localBuilder, lb.ready else {
+            return agent.buildDone(task, status: "failed", result: "The local Inkling builder isn't ready yet.")
+        }
         beginBuild(task)
         builderReply = ""
-        log("build \(task): \(request)")
-        builder.say(request)
+        log("local build \(task): \(request)")
+        lb.build(request)
     }
 
     private func beginBuild(_ task: Int) {
@@ -983,8 +1007,7 @@ final class AgentModel: ObservableObject {
 
     private func offerCodex(for buildID: UUID) {
         guard let build = building, build.id == buildID, !build.cancelled,
-              builder?.thread != nil,
-              !localInkling, activeLogin == nil,
+              !forceLocalInkling, activeLogin == nil,
               codexSignIn == .required || (!codexInstalled && codexSignIn == .checking),
               codexBuildOffers.recordOffer(at: Date()) else { return }
         if let data = try? JSONEncoder().encode(codexBuildOffers) {
@@ -992,8 +1015,8 @@ final class AgentModel: ObservableObject {
         }
         showingCodexBuildOffer = true
         let text = "This build is taking a while. Sign in with ChatGPT for faster builds next time."
-        if online, roseReady, let rose = agent as? RoseAgent {
-            rose.announceSlowBuild(build.task, text: text)
+        if online, voiceReady, let voice = agent as? VoiceAgent {
+            voice.announceSlowBuild(build.task, text: text)
         } else {
             lines.append(Line(user: false, text: text))
             sendPhoneVoiceNotice(text)
@@ -1056,7 +1079,7 @@ final class AgentModel: ObservableObject {
     }
 
     private func sayPending() {
-        guard let s = pendingSays.first, online, roseReady else { return }
+        guard let s = pendingSays.first, online, voiceReady else { return }
         pendingSays.removeFirst()
         log("typed request: \(s)")
         agent.text(s)
@@ -1393,8 +1416,8 @@ final class AgentModel: ObservableObject {
     }
 
     private var phoneVoiceUnavailable: String? {
-        guard !roseReady else { return nil }
-        if backendKind == .rose && !voiceModelsDownloaded {
+        guard !voiceReady else { return nil }
+        if backendKind == .local && !voiceModelsDownloaded {
             if downloadingVoiceModels { return "Downloading voice models on your Mac…" }
             if modelSetupMessage != nil { return "Model download failed. Check Violet on your Mac." }
             return "Voice models need setup. Open Violet on your Mac."
@@ -1546,9 +1569,9 @@ final class AgentModel: ObservableObject {
         }
     }
 
-    // MARK: Rose's calls for the phone
+    // MARK: voice tool calls for the phone
 
-    /// open_app, list_apps, remove_app from Rose's conversation, answered from the phone.
+    /// open_app, list_apps, remove_app from the conversation, answered from the phone.
     private func call(_ id: Int, _ name: String, _ args: [String: Any]) {
         let answer: ([String: Any]) -> Void = { [weak self] result in self?.agent.answer(id, result) }
         guard online else { return answer(["ok": false, "reason": "The phone is offline."]) }
@@ -1603,7 +1626,7 @@ final class AgentModel: ObservableObject {
     }
 
     /// What the window and the phone show for a finished reply: the whole reply
-    /// Rose wrote, unless what she reports heard is longer (a spoken message
+    /// Violet wrote, unless what is reported heard is longer (a spoken message
     /// that never streamed, such as a failure).
     static func shownReply(heard: String, full: String) -> String {
         full.count > heard.count ? full : heard
@@ -1639,7 +1662,7 @@ final class AgentModel: ObservableObject {
         }
     }
 
-    /// Rose's state, shown on the phone: listening, thinking, speaking, or building while she listens.
+    /// Agent state shown on the phone: listening, thinking, speaking, or building while listening.
     private func setActivity(_ a: String) {
         var state = a == "idle" ? "listening" : a
         if state == "listening" && building != nil { state = "building" }
@@ -1845,7 +1868,7 @@ final class AgentModel: ObservableObject {
         let packed = (try? (data as NSData).compressed(using: .zlib) as Data) ?? data
         let deflated = packed.count < data.count * 9 / 10
         let wire = deflated ? packed : data
-        // Bulk, in pieces of a dozen fragments: Rose's speech, stops and
+        // Bulk, in pieces of a dozen fragments: Violet's speech, stops and
         // replies go between them instead of waiting for the whole app.
         link.send(["t": "install", "name": name, "request": request.uuidString, "title": title, "size": wire.count, "bytes": data.count,
                    "encoding": deflated ? "deflate" : "none", "sha256": sha256(data).hex], bulk: true)

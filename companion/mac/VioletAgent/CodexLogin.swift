@@ -1,6 +1,6 @@
 import Foundation
 
-/// The companion uses one Codex login across phone profiles. Rose supplies its own
+/// The companion uses one Codex login across phone profiles. The voice server supplies its own
 /// permission profile, which can conflict with the user's regular Codex settings.
 struct CodexLogin {
     let home: URL

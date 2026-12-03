@@ -140,7 +140,7 @@ struct AdvancedAgentOptions: View {
             Divider()
 
             Text("Codex").fontWeight(.semibold)
-            Text(signedIn ? model.codexState : "Rose uses the local model by default. Sign in to use a ChatGPT model.")
+            Text(signedIn ? model.codexState : "Violet uses Local Inkling by default. Sign in to add Codex CLI for complex turns and app builds.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if !model.codexInstalled {
@@ -511,7 +511,7 @@ struct AgentModelStatusView: View {
                 ProgressView().controlSize(.mini)
             }
             Text(status)
-            if model.backendKind == .rose || !model.roseReady {
+            if model.backendKind == .local || !model.voiceReady {
                 Button("Details") { details.toggle() }
                     .buttonStyle(.borderless)
                     .foregroundStyle(TileWall.ink)
@@ -527,7 +527,7 @@ struct AgentModelStatusView: View {
     }
 
     private var status: String {
-        if model.roseReady {
+        if model.voiceReady {
             return model.activity == "idle" || model.activity == "listening" ? "Violet is ready" : model.activity.capitalized
         }
         if model.downloadingVoiceModels { return "Downloading models…" }

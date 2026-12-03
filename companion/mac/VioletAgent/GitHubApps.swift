@@ -1,5 +1,5 @@
 // Apps shared on GitHub: public repositories with the violetos topic. Violet
-// finds them (violet_rose/conductor.py find_apps); the builder fetches one here
+// finds them (voice/violet_voice/conductor.py find_apps); the builder fetches one here
 // into the workspace's github/ folder, then builds and installs it per AGENTS.md.
 // The builder's sandbox has no network, so the download happens on this side.
 import Foundation

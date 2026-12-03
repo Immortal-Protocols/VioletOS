@@ -17,7 +17,6 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     var onBuild: (Int, String) -> Void = { _, _ in }
     var onBuildUpdate: (Int, String) -> Void = { _, _ in }
     var onBuildCancel: (Int) -> Void = { _ in }
-    var onDashboard: (String) -> Void = { _ in }
     var onFailed: (String) -> Void = { _ in }
     private(set) var ready = false
 
@@ -265,7 +264,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         let trimmed = assistantBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         assistantBuffer = ""
-        onBus(["kind": "rose_turn", "id": currentReplyId, "text": trimmed, "interrupted": interrupted])
+        onBus(["kind": "assistant_turn", "id": currentReplyId, "text": trimmed, "interrupted": interrupted])
     }
 
     private func flushUplinkChunks() {
@@ -507,7 +506,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             speakerReleaseWork?.cancel()
             speakerReleaseWork = nil
             speaking = true
-            onBus(["kind": "rose_audio_start"])
+            onBus(["kind": "assistant_audio_start"])
         }
 
         downlinkBuffer.append(boostDownlinkPCM(pcm24k))
@@ -609,7 +608,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             let now = Date()
             if now.timeIntervalSince(lastPartialSentAt) >= 0.25 {
                 lastPartialSentAt = now
-                onBus(["kind": "rose_partial", "id": currentReplyId, "text": assistantBuffer])
+                onBus(["kind": "assistant_partial", "id": currentReplyId, "text": assistantBuffer])
             }
 
         case "watch.progress":
