@@ -657,7 +657,11 @@ static int wlan_htc_send(unsigned endpoint, const uint8_t *message, unsigned byt
     unsigned tx=htc_tx_next[index];
     unsigned hardware_read=*word(base+0x44)&(CE_RX_COUNT-1);
     unsigned next=(tx+1)&(CE_RX_COUNT-1);
-    if (next==hardware_read || (endpoint && tx!=hardware_read)) return 0;
+    // CE4 owns a distinct 4 KiB staging buffer per HTT ring slot.
+    // Keep control commands serialized and reserve two entries for CE4.
+    unsigned used = (tx - hardware_read) & (CE_RX_COUNT - 1);
+    if (next == hardware_read || (index == 4 ? used >= CE_RX_COUNT - 2 : endpoint && used))
+        return 0;
     unsigned offset=(0xd0000+(index==3?0x10000:index==4?0x20000:0))+tx*CE_RX_BYTES;
     volatile uint8_t *wire=(volatile uint8_t *)(unsigned long)(WLAN_DMA_PA+offset);
     wire[0]=endpoint; wire[1]=0; wire[2]=bytes; wire[3]=bytes>>8;
@@ -778,13 +782,13 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
     if (!wlan_scan_requested) return;
 #endif
     if (wmi_scan_stage<1 || wmi_scan_stage>3 || read_counter()<wmi_scan_due || !htt_aggregation_sent) return;
-    /* US 2.4 GHz, then 5 GHz with the DFS channels 52-64 and 100-144:
+    /* Non-DFS 5 GHz, US 2.4 GHz, then DFS channels 52-64 and 100-144:
        dual-band access points often put their 5 GHz radio on one, and a scan
        without them left the phone on the slower 2.4 GHz radio. The scan is
        passive, so a DFS channel is only listened to. */
     static const unsigned channels[]={
-        2412,2417,2422,2427,2432,2437,2442,2447,2452,2457,2462,
         5180,5200,5220,5240,5745,5765,5785,5805,5825,
+        2412,2417,2422,2427,2432,2437,2442,2447,2452,2457,2462,
         5260,5280,5300,5320,
         5500,5520,5540,5560,5580,5600,5620,5640,5660,5680,5700,5720,
     };
@@ -816,7 +820,7 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
         count=7;
     } else {
         static const unsigned fields[]={
-            WMI_SCAN_REQUESTOR,WMI_SCAN_REQUESTOR,0,1,0x11f,50,150,50,500,0,0,0,20000,5,0x31,
+            WMI_SCAN_REQUESTOR,WMI_SCAN_REQUESTOR,0,1,0x17f,50,150,50,500,0,0,0,20000,5,0x31,
             0,count_channels,1,0,0,0,0,0,0,0,
         };
         words[0]=0x3001;
@@ -912,6 +916,7 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
             unsigned offset=12;
 #ifdef FOGONA_JOIN
             unsigned frame_size=0;
+            int rssi = 0;
 #endif
             if (verbose) log_value("wlan RF: WMI management event bytes ",bytes);
             while (offset+4<=bytes+8) {
@@ -923,11 +928,15 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                     if (tag==17 && length) log_value("wlan RF: management frame type ",p[offset]);
                 }
 #ifdef FOGONA_JOIN
-                if (tag==44 && length>=24) frame_size=wlan_dma_load32(p+offset+16);
+                if (tag==44 && length>=24) {
+                    frame_size=wlan_dma_load32(p+offset+16);
+                    unsigned snr = wlan_dma_load32(p+offset+4);
+                    rssi = snr && snr < 95 ? (int)snr - 95 : 0;
+                }
                 if (tag==17 && frame_size>=24 && frame_size<=length && frame_size<=768) {
                     uint8_t frame[768];
                     for (unsigned j=0;j<frame_size;++j) frame[j]=p[offset+j];
-                    station_accept_management(frame,frame_size,log_value);
+                    station_accept_management(frame,frame_size,rssi,log_value);
                 }
 #endif
                 if (tag==17 && length>=24 && (p[offset]&0xfc)==0x80) {
@@ -1005,6 +1014,9 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
             if (message==0x5001 && tag==40 && size>=16 && station_stage==JOIN_WAIT_VDEV) {
                 unsigned status=wlan_dma_load32(p+i+12);
                 log_value("wlan join: station start status ",status);
+#ifdef FOGONA_RADIO
+                if (status) vdev_started = 0;
+#endif
                 station_stage=status?JOIN_FAILED:JOIN_PEER;
             }
 #endif
@@ -1014,6 +1026,7 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                 unsigned mac = 0;
                 while (mac < 6 && p[i + 4 + mac] == station_bssid[mac]) ++mac;
                 if (mac == 6) {
+                    fg_wifi_event(FG_LINK_LOST, 0);
                     peer_authorized = 0;
                     station_stage = JOIN_FAILED;
                 }
@@ -1057,7 +1070,7 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                 if (request==WMI_SCAN_REQUESTOR && scan==wmi_scan_id) {
                     log_value("wlan RF: scan event and reason ",((unsigned long)kind<<32)|reason);
                     if (kind==8) log_value("wlan RF: scanned frequency ",wlan_dma_load32(p+i+8));
-                    if (kind&0x42) {
+                    if (kind&0x72) {
 #ifndef FOGONA_WPA
                         wmi_scan_stats_pending=1;
 #endif
@@ -1065,6 +1078,7 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                         if (kind==2 && !reason) station_scan_done=1;
 #ifdef FOGONA_RADIO
                         else wlan_scan_failed=1;
+                        fg_wifi_event(wlan_scan_failed ? FG_SCAN_FAIL : FG_SCAN_OK, reason);
 #endif
 #endif
                         log_value("wlan RF: beacon frames received ",wmi_beacons);
@@ -1625,7 +1639,7 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
     unsigned hdr=peek(rx,tail), value=peek(rx,tail+4);
     unsigned command=hdr&65535u, channel=hdr>>16;
     if (command==GLINK_INTENT) {
-        if (value>256) return 0;
+        if (value > (rx.size - 8) / 8) return 0;
         length+=8*value;
         if (used<length) return 1;
         if (channel==remote) {
@@ -1813,8 +1827,8 @@ void fogona_modem_glink(void (*log_value)(const char *, unsigned long))
 #ifdef FOGONA_RADIO
 extern void fg_radio_log(const char *, unsigned long);
 extern void delay_ms(unsigned);
-extern void fg_station_clear(void);
-extern unsigned fg_station_pick(unsigned, uint8_t *, unsigned *, uint8_t *);
+extern void fg_station_clear(unsigned);
+extern unsigned fg_station_pick(uint8_t *, unsigned *, uint8_t *);
 extern void station_wpa_close(void);
 
 int fg_driver_start(void)
@@ -1874,17 +1888,22 @@ void fg_driver_poll(void)
         notify_pending = 0;
         notify_glink();
     }
+    if (!running) fg_wifi_event(FG_TRANSPORT_LOST, 0);
     discovery.running = running;
     status->poll_exit = status->poll_enter;
 }
+
+int fg_driver_available(void) { return discovery.running && wlfw_stage != WLFW_FAILED; }
+
+int fg_driver_scan_started(void) { return wmi_scan_stage == 4; }
 
 int fg_driver_scan(int start)
 {
     if (!discovery.running || wlfw_stage == WLFW_FAILED) return -1;
     if (start) wlan_scan_requested = 1;
-    if (start && (station_scan_done || wlan_scan_failed) && station_stage == JOIN_IDLE) {
-        fg_station_clear();
-        security_count = wmi_aps = wmi_beacons = station_scan_done = wlan_scan_failed = 0;
+    if (start && (station_scan_done || wlan_scan_failed) && (station_stage == JOIN_IDLE || station_stage == JOIN_ASSOCIATED)) {
+        fg_station_clear(station_stage == JOIN_ASSOCIATED);
+        wmi_aps = wmi_beacons = station_scan_done = wlan_scan_failed = 0;
         wmi_scan_id = 0xa000u | ((wmi_scan_id + 1) & 0xfffu);
         wmi_scan_stage = wlan_vdev_created ? 3 : 1;
         wmi_scan_due = read_counter();
@@ -1892,12 +1911,13 @@ int fg_driver_scan(int start)
     return wlan_scan_failed ? -1 : station_scan_done;
 }
 
-int fg_driver_join(unsigned id, const uint8_t pmk[32])
+int fg_driver_join(const uint8_t pmk[32], unsigned open)
 {
-    if (!station_scan_done || station_stage != JOIN_IDLE || !discovery.running) return 0;
-    station_ssid_len = fg_station_pick(id, station_bssid, &station_freq, station_ssid);
+    if (station_stage != JOIN_IDLE || !discovery.running) return 0;
+    station_ssid_len = fg_station_pick(station_bssid, &station_freq, station_ssid);
     if (!station_ssid_len) return 0;
     for (unsigned i = 0; i < 32; ++i) station_secret[i] = pmk[i];
+    station_open = open;
     secret_ready = station_selected = 1;
     station_stage = JOIN_VDEV;
     return 1;
@@ -1905,10 +1925,9 @@ int fg_driver_join(unsigned id, const uint8_t pmk[32])
 
 int fg_driver_link(void)
 {
-    if (peer_authorized) return 1;
-    if (supplicant_state == 3) return -2;
+    if (supplicant_state == 3) return auth_refused || eapol_m1_count >= 3 ? -3 : -2;
     if (!discovery.running || station_stage == JOIN_FAILED) return -1;
-    return 0;
+    return peer_authorized != 0;
 }
 
 static int fg_station_command(unsigned cmd, unsigned tag, unsigned count)
@@ -1939,15 +1958,35 @@ int fg_driver_leave(void)
     station_wipe(eapol_out, sizeof(eapol_out));
     key_head = key_tail = key_installed = eapol_length = secret_ready = 0;
     ethernet_head = ethernet_tail = 0;
-    station_stopped = 0;
-    if (!fg_station_command(0x5007, 0x5e, 4) || !fg_station_command(0x6002, 0x62, 12) ||
-        !fg_station_command(0x5006, 0x5d, 4)) return 0;
-    unsigned long until = read_counter() + read_cntfrq();
-    while (!station_stopped && read_counter() < until && discovery.running) {
-        fg_driver_poll();
-        live_usb_poll();
+    if (vdev_up) {
+        if (!fg_station_command(0x5007, 0x5e, 4)) return 0;
+        vdev_up = 0;
     }
-    if (!station_stopped) return 0;
+    if (peer_created) {
+        if (!fg_station_command(0x6002, 0x62, 12)) return 0;
+        peer_created = 0;
+    }
+    if (vdev_started) {
+        if (!station_stopped) {
+            if (!fg_station_command(0x5006, 0x5d, 4)) return 0;
+            unsigned long until = read_counter() + read_cntfrq();
+            while (!station_stopped && read_counter() < until && discovery.running) {
+                fg_driver_poll();
+                live_usb_poll();
+            }
+            if (!station_stopped) {
+                fg_wifi_event(FG_STOP_TIMEOUT, 0);
+                fg_radio_log("wlan: station stop timed out ", 1);
+                return 0;
+            }
+        }
+        // The stopped VDEV has released the DMA frames. A completion still
+        // queued on HTT must not free the next link's frame at the same slot.
+        station_tx_in_use = 0;
+        station_tx_base = (station_tx_base + 16) % 1024;
+        vdev_started = station_stopped = 0;
+    }
+    station_open = auth_refused = eapol_m1_count = 0;
     station_selected = supplicant_state = station_tries = offered_assoc_len = station_descriptor = 0;
     station_stage = JOIN_IDLE;
     return 1;
@@ -1955,16 +1994,16 @@ int fg_driver_leave(void)
 
 int radio_l2_send(const uint8_t *data, size_t size)
 {
-    if (!peer_authorized || size < 14 || size > 1518) return -1;
-    return station_send_data(data, (unsigned)data[12] << 8 | data[13], data+14, size-14, 0) ? 0 : -1;
+    if (station_stage != JOIN_ASSOCIATED || !peer_authorized || size < 14 || size > 1518) return -1;
+    return station_send_data(data, (unsigned)data[12] << 8 | data[13], data+14, size-14, station_open) ? 0 : -1;
 }
 
 int radio_l2_recv(uint8_t *out, size_t capacity)
 {
-    if (!peer_authorized) return -1;
+    if (station_stage != JOIN_ASSOCIATED || !peer_authorized) return -1;
     if (ethernet_head == ethernet_tail) {
         fg_driver_poll();
-        if (!peer_authorized) return -1;
+        if (station_stage != JOIN_ASSOCIATED || !peer_authorized) return -1;
         /* Empty: no nap here (it cost a millisecond after every batch of
          * frames). Radio's loop naps when a pass took no frames
          * (service.rs); lwIP's own waits poll again, as on the Moto G Pure. */

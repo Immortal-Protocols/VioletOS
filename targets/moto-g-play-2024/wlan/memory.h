@@ -29,6 +29,9 @@ struct FgWlanBlob {
 
 enum { FG_WLAN_FSG, FG_WLAN_DSP, FG_WLAN_BOARD, FG_WLAN_REGDB, FG_WLAN_BLOBS };
 
+enum FgWifiEvent { FG_SCAN_OK = 1, FG_SCAN_FAIL, FG_LINK_LOST, FG_STOP_TIMEOUT,
+                   FG_KEY_RENEWED, FG_AUTH_FAIL, FG_DHCP_OK, FG_DHCP_FAIL, FG_TRANSPORT_LOST };
+struct FgWifiEventRecord { uint32_t ms, code, detail; };
 struct FgWlanHandoff {
     uint32_t ready, stage;
     uint64_t detail;
@@ -39,8 +42,14 @@ struct FgWlanHandoff {
     uint32_t poll_enter, poll_exit, modem_sampled, modem_state, modem_changes;
     uint32_t audio_blocks, audio_frames, audio_errors, audio_peak, audio_volume;
     uint32_t codec_ready, jack_sample, headphone_on, hp_wcd_irq, hp_lane, mic_frames, mic_error, mic_peak, mic_mode, audio_request, audio_serial, mic_lane, mic_band[6];
+    uint32_t wifi_head, wifi_rekeys, wifi_reason, wifi_stop_failures;
+    struct FgWifiEventRecord wifi_events[16];
 };
 
+_Static_assert(sizeof(struct FgWlanHandoff) <= 4096, "WLAN handoff exceeds its page");
+#ifdef FOGONA_RADIO
+void fg_wifi_event(unsigned code, unsigned detail);
+#endif
 static inline const uint8_t *fg_wlan_blob(unsigned id)
 {
     const struct FgWlanHandoff *handoff = (void *)(uintptr_t)FG_WLAN_HANDOFF;

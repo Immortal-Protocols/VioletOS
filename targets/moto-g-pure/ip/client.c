@@ -123,6 +123,7 @@ extern void station_wpa_poll(void);
 // Frames the last station_net_poll took: Radio's loop sleeps only when none
 // came (radio.rs), so a download is not paced by its 1 ms naps.
 static unsigned frames_taken;
+int station_net_has_address(void) { return attached && !hosting && dhcp_supplied_address(&iface); }
 unsigned station_net_frames(void) { return frames_taken; }
 void station_net_poll(void) {
   frames_taken = 0;
