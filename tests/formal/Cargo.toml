@@ -1,0 +1,15 @@
+[package]
+name = "violetos-formal"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Formal verification harnesses (Kani + exhaustive model checking) for VioletOS pure-Rust enforcement boundaries"
+
+[lib]
+path = "src/lib.rs"
+
+# Ensure Cargo builds without searching parent directories for a workspace.
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

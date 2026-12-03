@@ -1,0 +1,385 @@
+"""Unit tests and live source-mutation tests for tools/cap_verify.
+
+Run cleanly from the repository root in <2s:
+    python3 -m unittest tools/cap_verify/test_cap_verify.py
+    python3 -m unittest discover -s tools/cap_verify -p 'test_*.py'
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import re
+import tempfile
+import unittest
+
+from tools.cap_verify.capdl import export_capdl
+from tools.cap_verify.extract import FogonaConfig, eval_c_expr, extract_fogona_graph, preprocess_c
+from tools.cap_verify.model import ObjectKind, Rights
+from tools.cap_verify.verify import AUTH_CONTROL, AUTH_READ, AUTH_WRITE, main as cli_main, verify_fogona
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SUPERVISOR_C = REPO_ROOT / "system/supervisor/supervisor.c"
+FOGONA_H = REPO_ROOT / "targets/moto-g-play-2024/fogona_supervisor.h"
+COMMITTED_CDL = Path(__file__).resolve().parent / "fogona.cdl"
+
+
+def _write_temp(tmpdir: str, name: str, content: str) -> Path:
+    p = Path(tmpdir) / name
+    p.write_text(content, encoding="utf-8")
+    return p
+
+
+class TestPreprocessorAndExpr(unittest.TestCase):
+    """Low-level tests for C preprocessor and safe constant expression evaluator."""
+
+    def test_preprocess_preserves_line_numbers(self) -> None:
+        src = (
+            "int a = 1;\n"
+            "#ifdef ENABLED\n"
+            "int b = 2;\n"
+            "#else\n"
+            "int b = 99;\n"
+            "#endif\n"
+            "/* multi\n"
+            "   line comment */\n"
+            "int c = 3;\n"
+        )
+        pp, _, _ = preprocess_c(src, {"ENABLED": 1})
+        lines = pp.splitlines()
+        self.assertEqual(lines[0], "int a = 1;")
+        self.assertEqual(lines[2], "int b = 2;")
+        self.assertEqual(lines[4], "")
+        self.assertEqual(lines[8], "int c = 3;")
+
+    def test_eval_c_expr_operators(self) -> None:
+        env = {"PAGE": 4096, "BASE": 0x100000, "VM_AARCH64": 1}
+        self.assertEqual(eval_c_expr("BASE + 4u * PAGE", env), 0x104000)
+        self.assertEqual(eval_c_expr("VM_AARCH64 ? 21 : 20", env), 21)
+        self.assertEqual(eval_c_expr("1u << 26", env), 1 << 26)
+        self.assertEqual(eval_c_expr("!0", env), 1)
+        self.assertEqual(eval_c_expr("!1", env), 0)
+
+    def test_sel4_cap_rights_new_bit_order(self) -> None:
+        # seL4_CapRights_new(allowGrantReply, allowGrant, allowRead, allowWrite)
+        self.assertEqual(Rights.from_sel4_new(0, 0, 1, 0), Rights.READ)
+        self.assertEqual(Rights.from_sel4_new(0, 0, 0, 1), Rights.WRITE)
+        self.assertEqual(Rights.from_sel4_new(1, 0, 0, 1), Rights.SEND_CALL)
+        self.assertEqual(Rights.from_sel4_new(0, 1, 0, 0), Rights.GRANT)
+        self.assertEqual(Rights.from_sel4_new(1, 1, 1, 1), Rights.ALL)
+
+
+class TestRealFogonaExtraction(unittest.TestCase):
+    """Verify exact extraction directly from shipped fogona_supervisor.h & supervisor.c."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.full_report = verify_fogona(REPO_ROOT, FogonaConfig.full())
+        cls.daily_report = verify_fogona(REPO_ROOT, FogonaConfig.daily())
+        cls.minimal_report = verify_fogona(REPO_ROOT, FogonaConfig.minimal())
+
+    def test_full_profile_components_and_assets(self) -> None:
+        graph = self.full_report.graph
+        expected_comps = {
+            "SUPERVISOR",
+            "LAUNCHER",
+            "WATCH",
+            "RUNTIME",
+            "TOUCH",
+            "DISPLAY",
+            "STORAGE",
+            "RADIO",
+            "POWER",
+            "PACKAGES",
+            "WIFI",
+            "AUDIO",
+            "BT",
+            "OPEN_RT",
+            "CAMERA",
+            "SENTINEL",
+            "PROCMGR",
+            "NET",
+            "FILES",
+            "FINGERPRINT",
+            "GPU",
+            "OPEN_APP",
+        }
+        self.assertTrue(expected_comps.issubset(set(graph.components.keys())))
+
+        # Verify exact 2.0 GiB fg_pool[] extraction (6 pieces)
+        pools = graph.objects_by_tag("app_pool")
+        self.assertEqual(len(pools), 6)
+        total_pool_bytes = sum(o.size_bytes or 0 for o in pools)
+        self.assertEqual(total_pool_bytes, 2 * 1024 * 1024 * 1024)
+
+        # Verify FG_PA_ROOT_KEY is RO in STORAGE and SENTINEL only
+        rks = graph.objects_by_tag("root_key")
+        self.assertEqual(len(rks), 1)
+        self.assertEqual(rks[0].paddr, 0xC5013000)
+        rk_holders = graph.holders_of_object(rks[0].obj_id)
+        self.assertEqual(rk_holders, {"STORAGE": Rights.READ, "SENTINEL": Rights.READ})
+
+        # Verify Fingerprint 14 badged SMC caps + Power 1 badged SMC cap
+        smc_edges = [e for e in graph.edges if e.obj_id == "smc_root" and e.subject != "SUPERVISOR"]
+        fp_smcs = [e for e in smc_edges if e.subject == "FINGERPRINT"]
+        pwr_smcs = [e for e in smc_edges if e.subject == "POWER"]
+        self.assertEqual(len(fp_smcs), 14)
+        self.assertEqual(len(pwr_smcs), 1)
+        self.assertEqual(pwr_smcs[0].badge, 0xC2000902)
+
+        # Verify open_surface RW in OPEN_RT and RO in DISPLAY
+        surfs = graph.objects_by_tag("open_surface")
+        self.assertEqual(len(surfs), 2)
+        for s in surfs:
+            h = graph.holders_of_object(s.obj_id)
+            self.assertEqual(h.get("OPEN_RT"), Rights.READ_WRITE)
+            self.assertEqual(h.get("DISPLAY"), Rights.READ)
+
+    def test_conditional_profiles_exclude_disabled_services(self) -> None:
+        daily = self.daily_report.graph
+        self.assertNotIn("FINGERPRINT", daily.components)
+        self.assertNotIn("GPU", daily.components)
+        self.assertGreater(len(daily.objects_by_tag("radio_window")), 5)
+
+        minimal = self.minimal_report.graph
+        self.assertNotIn("FINGERPRINT", minimal.components)
+        self.assertNotIn("GPU", minimal.components)
+        self.assertEqual(len(minimal.objects_by_tag("radio_window")), 0)
+
+    def test_real_fogona_all_theorems_pass(self) -> None:
+        """All 6 theorems (A, B, C, D1, D, E) must PASS across full, daily, and minimal profiles."""
+        for report in (self.full_report, self.daily_report, self.minimal_report):
+            self.assertTrue(
+                report.all_passed,
+                f"{report.profile}: expected all theorems PASS, failed: {[t.theorem_id for t in report.theorems if not t.passed]}",
+            )
+            for tid in ("A", "B", "C", "D1", "D", "E"):
+                self.assertTrue(report.theorem(tid).passed, f"{report.profile}: Theorem {tid} failed")
+            # Verify exact least-privilege rights on ep_fault_ep (no Grant on either side, no Read on PROCMGR)
+            fep_holders = report.graph.holders_of_object("ep_fault_ep")
+            self.assertEqual(fep_holders["OPEN_RT"], Rights.READ | Rights.WRITE | Rights.GRANT_REPLY)
+            self.assertEqual(fep_holders["PROCMGR"], Rights.WRITE | Rights.GRANT_REPLY)
+            self.assertFalse(report.closure.has("OPEN_RT", AUTH_READ, "phys_0xc5013000_0x1000"))
+
+    def test_mutation_fault_ep_all_rights_regression_caught(self) -> None:
+        """Regression test: reverting procmgr_setup() to copy fault_ep with seL4_AllRights must fail Theorem D."""
+        src = SUPERVISOR_C.read_text(encoding="utf-8")
+        old = (
+            "  check(seL4_CNode_Copy(t->caps, OPEN_SLOT_FAULT_EP, OPEN_BITS, seL4_CapInitThreadCNode, fault_ep, SEL4_DEPTH,\n"
+            "                        seL4_CapRights_new(1, 0, 1, 1)));\n"
+            "  check(seL4_CNode_Copy(pm->caps, PM_SLOT_FAULT_EP, PROCMGR_BITS, seL4_CapInitThreadCNode, fault_ep, SEL4_DEPTH,\n"
+            "                        seL4_CapRights_new(1, 0, 0, 1)));"
+        )
+        regression = (
+            "  give_open(OPEN_SLOT_FAULT_EP, fault_ep);\n"
+            "  give_pm(PM_SLOT_FAULT_EP, fault_ep);"
+        )
+        self.assertIn(old, src)
+        with tempfile.TemporaryDirectory() as tmp:
+            sup_regressed = _write_temp(tmp, "supervisor.c", src.replace(old, regression, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), supervisor_path=sup_regressed)
+            self.assertFalse(report.all_passed)
+            t_d = report.theorem("D")
+            self.assertFalse(t_d.passed)
+            self.assertEqual({v.obj_id for v in t_d.violations}, {"ep_fault_ep"})
+            self.assertEqual({v.subject for v in t_d.violations}, {"OPEN_RT", "PROCMGR"})
+
+
+class TestLiveSourceMutationDetection(unittest.TestCase):
+    """Negative/mutation tests proving the verifier catches real leaks injected into
+    copies of fogona_supervisor.h and supervisor.c (no hardcoded graphs!)."""
+
+    def test_mutation_1a_grant_in_grant_helper_caught(self) -> None:
+        """Injecting Grant into supervisor.c grant() must fail D1, D, B (via DISPLAY), and C (via SENTINEL)."""
+        src = SUPERVISOR_C.read_text(encoding="utf-8")
+        old = "seL4_CapRights_new(!server, 0, server, !server)"
+        new = "seL4_CapRights_new(!server, 1, server, !server)"
+        self.assertIn(old, src)
+        with tempfile.TemporaryDirectory() as tmp:
+            sup = _write_temp(tmp, "supervisor.c", src.replace(old, new, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), supervisor_path=sup)
+            self.assertFalse(report.theorem("D1").passed)
+            self.assertFalse(report.theorem("D").passed)
+            # Transitive Take-Grant via DISPLAY & SENTINEL must ALSO break B & C!
+            self.assertFalse(report.theorem("B").passed)
+            self.assertFalse(report.theorem("C").passed)
+
+    def test_mutation_1b_grant_on_sentinel_endpoint_caught(self) -> None:
+        """Giving OPEN_RT Grant on procs[SENTINEL].ep must fail D1, D, AND C (transitive root key leak!)."""
+        src = SUPERVISOR_C.read_text(encoding="utf-8")
+        old = "grant(&procs[OPEN_RT].task, OPEN_SLOT_SENTINEL, procs[SENTINEL].ep, OPEN_RUNTIME_BADGE, false);"
+        new = "give_open(OPEN_SLOT_SENTINEL, procs[SENTINEL].ep);"
+        self.assertIn(old, src)
+        with tempfile.TemporaryDirectory() as tmp:
+            sup = _write_temp(tmp, "supervisor.c", src.replace(old, new, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), supervisor_path=sup)
+            self.assertFalse(report.theorem("D1").passed)
+            self.assertTrue(any(v.obj_id == "ep_sentinel" for v in report.theorem("D1").violations))
+            self.assertFalse(report.theorem("C").passed)
+            self.assertTrue(
+                any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+            )
+
+    def test_mutation_2a_root_key_mapped_into_open_rt_code_caught(self) -> None:
+        """Mapping FG_PA_ROOT_KEY into OPEN_RT inside fogona_map_devices() must fail Theorem C."""
+        hdr = FOGONA_H.read_text(encoding="utf-8")
+        anchor = "if (d.pa == FG_PA_ROOT_KEY && procs[SENTINEL].task.pd) {"
+        leak = (
+            "if (d.pa == FG_PA_ROOT_KEY && procs[OPEN_RT].task.pd) {\n"
+            "      seL4_CPtr leak_copy = next_slot++;\n"
+            "      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, leak_copy, SEL4_DEPTH,\n"
+            "                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));\n"
+            "      check(seL4_ARM_Page_Map(leak_copy, procs[OPEN_RT].task.pd, 0x09320000,\n"
+            "                              seL4_CanRead, ram_attrs));\n"
+            "    }\n    "
+            + anchor
+        )
+        self.assertIn(anchor, hdr)
+        with tempfile.TemporaryDirectory() as tmp:
+            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
+            self.assertFalse(report.theorem("C").passed)
+            self.assertTrue(
+                any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+            )
+
+    def test_mutation_2b_root_key_in_fg_ram_devices_table_caught(self) -> None:
+        """Adding {OPEN_RT, FG_PA_ROOT_KEY, ...} into fg_ram_devices[] must fail Theorem C."""
+        hdr = FOGONA_H.read_text(encoding="utf-8")
+        anchor = "{STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},"
+        leak = anchor + "\n    {OPEN_RT, FG_PA_ROOT_KEY, 0x09320000u, 0},"
+        self.assertIn(anchor, hdr)
+        with tempfile.TemporaryDirectory() as tmp:
+            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
+            self.assertFalse(report.theorem("C").passed)
+            self.assertTrue(
+                any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+            )
+
+    def test_mutation_3a_duplicate_mmio_owner_in_fg_low_devices_caught(self) -> None:
+        """Mapping UFSHCI (0x04804000) into both STORAGE and DISPLAY in fg_low_devices[] must fail Theorem A."""
+        hdr = FOGONA_H.read_text(encoding="utf-8")
+        anchor = "{STORAGE, 0x04804000u,           0x0a004000u, 0},"
+        leak = anchor + "\n    {DISPLAY, 0x04804000u,           0x09850000u, 0},"
+        self.assertIn(anchor, hdr)
+        with tempfile.TemporaryDirectory() as tmp:
+            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
+            self.assertFalse(report.theorem("A").passed)
+            self.assertTrue(
+                any("0x4804000" in v.summary and "DISPLAY" in v.summary and "STORAGE" in v.summary for v in report.theorem("A").violations)
+            )
+
+    def test_mutation_3b_duplicate_mmio_owner_via_map_code_caught(self) -> None:
+        """Sharing Touch SPI MMIO (FG_PA_QUP_SPI0) with OPEN_RT in fogona_map_devices() must fail A & C."""
+        hdr = FOGONA_H.read_text(encoding="utf-8")
+        anchor = "check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),"
+        leak = (
+            "if (d.pa == FG_PA_QUP_SPI0) {\n"
+            "        seL4_CPtr mmio_leak = next_slot++;\n"
+            "        check(seL4_CNode_Copy(seL4_CapInitThreadCNode, mmio_leak, SEL4_DEPTH,\n"
+            "                              seL4_CapInitThreadCNode, d.frame + k, SEL4_DEPTH, seL4_AllRights));\n"
+            "        check(seL4_ARM_Page_Map(mmio_leak, procs[OPEN_RT].task.pd, 0x09900000u,\n"
+            "                                seL4_AllRights, seL4_ARM_ExecuteNever));\n"
+            "      }\n      "
+            + anchor
+        )
+        self.assertIn(anchor, hdr)
+        with tempfile.TemporaryDirectory() as tmp:
+            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
+            self.assertFalse(report.theorem("A").passed)
+            self.assertFalse(report.theorem("C").passed)
+
+    def test_mutation_4_scanout_fb_write_to_open_rt_caught(self) -> None:
+        """Giving OPEN_RT write access to FG_PA_FB inside fogona_display_map() must fail Theorem B."""
+        hdr = FOGONA_H.read_text(encoding="utf-8")
+        anchor = "check(seL4_ARM_Page_Map(copy, disp->pd, 0x08000000u + k * fg_fb_step,"
+        leak = (
+            "seL4_CPtr fb_leak = next_slot++;\n"
+            "    check(seL4_CNode_Copy(seL4_CapInitThreadCNode, fb_leak, SEL4_DEPTH,\n"
+            "                          seL4_CapInitThreadCNode, fg_fb_first + k, SEL4_DEPTH, seL4_AllRights));\n"
+            "    check(seL4_ARM_Page_Map(fb_leak, procs[OPEN_RT].task.pd, 0x09a00000u,\n"
+            "                            seL4_AllRights, seL4_ARM_ExecuteNever));\n    "
+            + anchor
+        )
+        self.assertIn(anchor, hdr)
+        with tempfile.TemporaryDirectory() as tmp:
+            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
+            self.assertFalse(report.theorem("B").passed)
+            self.assertTrue(
+                any(v.subject == "OPEN_RT" and "Write" in v.summary for v in report.theorem("B").violations)
+            )
+
+    def test_mutation_5_passcode_page_leak_to_open_rt_caught(self) -> None:
+        """Mapping Display<->Storage passcode page into OPEN_RT must fail Theorem C."""
+        src = SUPERVISOR_C.read_text(encoding="utf-8")
+        anchor = "map_shared(window, d, 0x09810000, seL4_AllRights);"
+        leak = anchor + "\n      map_shared(window, &procs[OPEN_RT].task, 0x09810000, seL4_CanRead);"
+        self.assertIn(anchor, src)
+        with tempfile.TemporaryDirectory() as tmp:
+            sup = _write_temp(tmp, "supervisor.c", src.replace(anchor, leak, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), supervisor_path=sup)
+            self.assertFalse(report.theorem("C").passed)
+            self.assertTrue(
+                any("passcode page" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+            )
+
+    def test_mutation_6_pool_overlap_with_root_key_caught(self) -> None:
+        """Overlapping fg_pool[] untyped with FG_PA_ROOT_KEY must fail Theorems C and E."""
+        hdr = FOGONA_H.read_text(encoding="utf-8")
+        old = "{0x0c8000000ull, 27},"
+        new = "{0x0c4000000ull, 27},"  # overlaps 0xc4000000..0xc7ffffff including FG_PA_ROOT_KEY!
+        self.assertIn(old, hdr)
+        with tempfile.TemporaryDirectory() as tmp:
+            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(old, new, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
+            self.assertFalse(report.theorem("E").passed)
+            self.assertFalse(report.theorem("C").passed)
+
+
+class TestCapDLExportAndCLI(unittest.TestCase):
+    """Validate CapDL (.cdl) export syntax, referential integrity, and CLI."""
+
+    def test_capdl_referential_integrity_and_freshness(self) -> None:
+        graph = extract_fogona_graph(REPO_ROOT, FogonaConfig.full())
+        cdl = export_capdl(graph)
+        self.assertIn("arch aarch64", cdl)
+        self.assertIn("objects {", cdl)
+        self.assertIn("caps {", cdl)
+
+        objs = set(re.findall(r"^\s{2}([A-Za-z_]\w*)\s*=", cdl, re.M))
+        caps_section = cdl.split("caps {", 1)[1]
+        refs = set(
+            re.findall(r"^\s{4}(?:0x[0-9a-fA-F]+|cspace|vspace|bound_notification):\s*([A-Za-z_]\w*)", caps_section, re.M)
+        )
+        containers = set(re.findall(r"^\s{2}([A-Za-z_]\w*)\s*\{", caps_section, re.M))
+        self.assertEqual(refs - objs, set(), "CapDL references undeclared objects")
+        self.assertEqual(containers - objs, set(), "CapDL uses undeclared containers")
+        self.assertEqual(re.findall(r"^\s{4}0x00000000:.*", caps_section, re.M), [], "Found unresolved 0x0 VAs in CapDL")
+        # Every extracted graph object must appear in CapDL
+        self.assertEqual(len(objs), len(graph.objects))
+        # Committed fogona.cdl must stay in sync with real sources
+        self.assertTrue(COMMITTED_CDL.is_file(), "tools/cap_verify/fogona.cdl missing")
+        self.assertEqual(COMMITTED_CDL.read_text(encoding="utf-8"), cdl)
+
+    def test_cli_json_and_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            json_out = Path(tmp) / "report.json"
+            cdl_out = Path(tmp) / "out.cdl"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main(["--repo", str(REPO_ROOT), "--profile", "full", "--json", str(json_out), "--capdl", str(cdl_out)])
+            self.assertEqual(rc, 0)  # all 6 theorems PASS on patched repo
+            self.assertIn("[PASS] Theorem D:", buf.getvalue())
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(data["target"], "moto-g-play-2024-fogona")
+            self.assertTrue(data["all_passed"])
+            self.assertTrue(cdl_out.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

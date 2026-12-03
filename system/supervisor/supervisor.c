@@ -1524,11 +1524,16 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   give_pm(PM_SLOT_AUTHORITY, pm->thread);
   // It runs while the Open Runtime waits for its answer: at the runtime's priority.
   check(seL4_TCB_SetPriority(pm->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
-  // The endpoint app threads fault to: the Open Runtime receives on it, the
-  // process manager mints a badged copy into each app's CNode.
+  // The endpoint app threads fault to: the Open Runtime receives on it (and
+  // mints badged Write|GrantReply copies under MCS), while the process manager
+  // only mints badged Write|GrantReply copies into each app's CNode. Neither
+  // gets Grant (preventing capability smuggling across the trust boundary),
+  // and the process manager gets no Read right.
   seL4_CPtr fault_ep = create(ram, seL4_EndpointObject);
-  give_open(OPEN_SLOT_FAULT_EP, fault_ep);
-  give_pm(PM_SLOT_FAULT_EP, fault_ep);
+  check(seL4_CNode_Copy(t->caps, OPEN_SLOT_FAULT_EP, OPEN_BITS, seL4_CapInitThreadCNode, fault_ep, SEL4_DEPTH,
+                        seL4_CapRights_new(1, 0, 1, 1)));
+  check(seL4_CNode_Copy(pm->caps, PM_SLOT_FAULT_EP, PROCMGR_BITS, seL4_CapInitThreadCNode, fault_ep, SEL4_DEPTH,
+                        seL4_CapRights_new(1, 0, 0, 1)));
   give_pm(PM_SLOT_RT_CNODE, t->caps);
   give_pm(PM_SLOT_RT_PD, t->pd);
   // The file bridge's heap is the process manager's to map (pages.rs FILES_HEAP_PAGES).
