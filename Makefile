@@ -295,6 +295,7 @@ endif
 	build/tests/sentinel/sentinel_host
 	python3 tools/test_manifests.py
 	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --lib --bins -p violet -p home -p settings -p bitchat --target-dir ../build/host-tests
+	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --no-default-features --lib -p violet --target-dir ../build/host-tests -- wifi::tests::pmk_matches_ieee_test_vector
 
 # Storage on the host, longer than CI's run (local, about a minute): more
 # power-cut images per cut point and more random operations against the model.
