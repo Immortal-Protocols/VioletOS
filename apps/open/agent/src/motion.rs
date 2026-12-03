@@ -224,42 +224,63 @@ mod tests {
             assert!(v >= last && v <= 1.0);
             last = v;
         }
-        // 63 % of the way after one tau (0.085 s)
+        // from rest it starts gently: under a tenth of the way at the first frame (16 ms), at
+        // least nine tenths after one response (0.35 s opening)
+        let (open, close) = (fp::spring::GLIDE_OPEN, fp::spring::GLIDE_CLOSE);
         let mut s = Slide::at(0.0);
         s.go(true, t0);
-        let v = s.at_now(t0 + Duration::from_secs_f32(fp::tokens::glide::OPEN));
-        assert!((v - 0.632).abs() < 0.01, "{v}");
-        // closing is quicker: tau 0.07
+        let v = s.at_now(t0 + Duration::from_millis(16));
+        assert!(v > 0.0 && v < 0.1, "{v}");
+        let v = s.at_now(t0 + Duration::from_secs_f32(open));
+        assert!(v >= 0.9 && v <= 1.0, "{v}");
+        // closing the same way, on its own response (0.32 s)
         s.set(1.0);
         s.go(false, t0);
-        let v = s.at_now(t0 + Duration::from_secs_f32(fp::tokens::glide::CLOSE));
-        assert!((v - 0.368).abs() < 0.01, "{v}");
+        let v = s.at_now(t0 + Duration::from_millis(16));
+        assert!(v < 1.0 && v > 0.9, "{v}");
+        let v = s.at_now(t0 + Duration::from_secs_f32(close));
+        assert!(v <= 0.1 && v >= 0.0, "{v}");
     }
 
     /// No jump at the end: with a hundredth of the way left (a pane the screen's height: 16
-    /// device px) it is still gliding, and it comes to rest only within 0.05 % of its place.
+    /// device px) it is still gliding, and it comes to rest only within 0.05 % of its place,
+    /// in under two responses.
     #[test]
     fn a_slide_comes_to_rest_without_a_jump() {
         let t0 = Instant::now();
-        let tau = fp::tokens::glide::OPEN;
+        let open = fp::spring::GLIDE_OPEN;
         let mut s = Slide::at(0.0);
         s.go(true, t0);
-        let v = s.at_now(t0 + Duration::from_secs_f32(tau * 100f32.ln() * 1.01));
-        assert!(s.moving() && v < 0.995 && v > 0.985, "{v}");
+        // the first frame with less than a hundredth of the way left
+        let mut t = 0.0;
+        let mut v = 0.0;
+        while v < 0.99 {
+            t += 1.0 / 60.0;
+            v = s.at_now(t0 + Duration::from_secs_f32(t));
+        }
+        assert!(s.moving() && v < 0.995, "{v}");
+        let mut step = f32::MAX;
         let mut last = v;
-        let mut t = tau * 100f32.ln();
         while s.moving() {
             t += 1.0 / 60.0;
             let v = s.at_now(t0 + Duration::from_secs_f32(t));
-            assert!(v - last < 0.0025, "a step of {} at {t}", v - last);
+            if s.moving() {
+                // on its way each step is smaller than the one before
+                assert!(v >= last && v - last <= step, "a step of {} at {t}", v - last);
+            } else {
+                // and the step onto its place is no jump
+                assert!(v - last < 0.001, "the last step {}", v - last);
+            }
+            step = v - last;
             last = v;
         }
         assert_eq!(s.value(), 1.0);
-        // a menu's scale, 0.92 to 1: still on its way with a tenth of it left
+        assert!(t < 2.0 * open, "at rest after {t} s");
+        // a menu's scale, 0.92 to 1: still on its way with about a tenth of it left (220 ms in)
         let mut p = Pop::default();
         p.show(t0);
-        let (scale, _) = p.frame(t0 + Duration::from_secs_f32(tau * 10f32.ln())).unwrap();
-        assert!((scale - 0.992).abs() < 0.001 && p.moving(), "{scale}");
+        let (scale, _) = p.frame(t0 + Duration::from_millis(220)).unwrap();
+        assert!(scale > 0.99 && scale < 0.995 && p.moving(), "{scale}");
     }
 
     #[test]

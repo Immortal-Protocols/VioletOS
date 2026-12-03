@@ -29,7 +29,7 @@ use violet::{
 /// A piece on the board, as a share of its square (round 25: 82 %).
 const ON_SQUARE: f32 = 0.82;
 /// A dot of a figure, as a share of its pitch (the radius the reference draws).
-const FIG_DOT: f32 = 0.4;
+const FIG_DOT: f32 = 0.38;
 /// Dots across a figure (round 25: 13 × 13).
 const GRID: usize = interactions::chess::GRID as usize;
 /// The phone waits so long before it thinks, so the eye can follow your move, and its answer
@@ -115,16 +115,17 @@ fn rook_of(piece: u8, m: Move) -> Option<(usize, usize)> {
 
 type Rows = [&'static str; GRID];
 
-/// A figure in dots on a 13 by 13 matrix (`FIG` in chess.js, round 25), row by row from the
-/// top, '#' a dot.
+/// A figure in dots on a 9 by 9 matrix (`FIG` in chess.js at 6c4c3f4: round 30 brings back
+/// the nine-dot figures; round 25's finer ones on 13 are withdrawn), row by row from the top,
+/// '#' a dot.
 fn figure(piece: u8) -> Option<Rows> {
     Some(match piece.to_ascii_lowercase() {
-        b'p' => [".............", ".............", ".....###.....", "....#####....", "....#####....", ".....###.....", "....#####....", ".....###.....", ".....###.....", "....#####....", "...#######...", "..#########..", "..#########.."],
-        b'r' => [".............", "..##.###.##..", "..##.###.##..", "..#########..", "...#######...", "....#####....", "....#####....", "....#####....", "....#####....", "....#####....", "...#######...", "..#########..", ".###########."],
-        b'n' => [".............", ".....##.#....", "....######...", "...########..", "..###.######.", "..##..######.", ".....######..", "....######...", "....#####....", "...######....", "...#######...", "..#########..", ".###########."],
-        b'b' => ["......#......", ".....###.....", "....###.#....", "....##.##....", "....#.###....", ".....###.....", "...#######...", ".....###.....", ".....###.....", "....#####....", "...#######...", "..#########..", ".###########."],
-        b'q' => [".............", ".#..#.#.#..#.", ".#..#.#.#..#.", ".##.#####.##.", "..#########..", "..#########..", "...#######...", "....#####....", "....#####....", "...#######...", "...#######...", "..#########..", ".###########."],
-        b'k' => ["......#......", ".....###.....", "......#......", "..###.#.###..", ".#####.#####.", ".###########.", "..#########..", "...#######...", "....#####....", "...#######...", "...#######...", "..#########..", ".###########."],
+        b'p' => [".........", ".........", "....#....", "...###...", "...###...", "....#....", "...###...", "..#####..", ".#######."],
+        b'r' => [".........", ".#.###.#.", ".#######.", "..#####..", "..#####..", "..#####..", "..#####..", ".#######.", "#########"],
+        b'n' => ["...##....", "..####...", ".######..", "###.###..", "##..####.", "...#####.", "..######.", ".#######.", "#########"],
+        b'b' => ["....#....", "...###...", "..##.##..", "..#####..", "...###...", "...###...", "..#####..", ".#######.", "#########"],
+        b'q' => ["#.#.#.#.#", "#.#.#.#.#", ".#######.", ".#######.", "..#####..", "..#####..", ".#######.", ".#######.", "#########"],
+        b'k' => ["....#....", "...###...", "....#....", ".###.###.", "#########", ".#######.", "..#####..", ".#######.", "#########"],
         _ => return None,
     })
 }
@@ -1013,16 +1014,17 @@ mod tests {
     fn white_is_the_outline_of_the_black_figure() {
         let rook = figure(b'r').unwrap();
         // the middle of the rook's body is lit all round: black draws it, white leaves it out
-        assert!(dot(&rook, false, 6, 7));
-        assert!(!dot(&rook, true, 6, 7));
+        assert!(dot(&rook, false, 4, 7));
+        assert!(!dot(&rook, true, 4, 7));
         // its edge is drawn by both
-        assert!(dot(&rook, false, 4, 7) && dot(&rook, true, 4, 7));
+        assert!(dot(&rook, false, 1, 7) && dot(&rook, true, 1, 7));
         assert!(!dot(&rook, false, 0, 0));
     }
 
     #[test]
-    fn the_pieces_are_thirteen_dots_square() {
-        assert_eq!(GRID, 13);
+    fn the_pieces_are_nine_dots_square() {
+        // round 30: the nine-dot figures again (round 25's thirteen are withdrawn)
+        assert_eq!(GRID, 9);
         for piece in *b"prnbqk" {
             let rows = figure(piece).unwrap();
             assert!(rows.iter().all(|r| r.len() == GRID), "{}", piece as char);
@@ -1030,7 +1032,7 @@ mod tests {
             assert!(rows[GRID - 1].contains('#'));
         }
         // the king's cross: one dot at the top, in the middle
-        assert_eq!(figure(b'k').unwrap()[0], "......#......");
+        assert_eq!(figure(b'k').unwrap()[0], "....#....");
         assert!(figure(b'x').is_none());
     }
 
@@ -1176,7 +1178,9 @@ mod tests {
         g.tap(Target::Become(1));
         assert_eq!(g.pos.board[at("a8")], b'R');
         assert!(g.promotion.is_none());
-        // the sheet goes down on the closing glide: at the curve's own speed, never past its place
+        // the sheet goes down on the closing glide from where it stands, never past its place
+        // (turned back in the first instant of its rise it can stand a rounding, a hundred
+        // thousandth of a point, under the foot)
         let travel = table().sheet_travel();
         assert!(g.sheet.target == travel && g.sheet.moving());
         let t0 = Instant::now();
@@ -1184,7 +1188,7 @@ mod tests {
         for ms in (0..1000).step_by(8) {
             most = most.max(g.sheet.advance(t0 + Duration::from_millis(ms)));
         }
-        assert!(most <= travel && !g.sheet.moving());
+        assert!(most <= travel + 1e-3 && !g.sheet.moving(), "{most}");
     }
 
     #[test]
@@ -1192,8 +1196,23 @@ mod tests {
         let mut g = game();
         set(&mut g, &[("e8", b'k'), ("a7", b'P'), ("e1", b'K')]);
         g.select(at("a7"));
+        let before = Instant::now();
         g.select(at("a8"));
+        let t0 = Instant::now();
         let travel = table().sheet_travel();
-        assert!(g.sheet.target == 0.0 && (g.sheet.velocity() + travel / tokens::glide::OPEN).abs() < 0.5);
+        assert!(g.sheet.target == 0.0 && g.sheet.moving());
+        // from rest under the foot: under a tenth of the way at the first frame, nine tenths or
+        // more after one response, at rest within two, never past its place
+        assert!(g.sheet.advance(before + Duration::from_millis(16)) > 0.9 * travel);
+        assert!(g.sheet.advance(t0 + Duration::from_secs_f32(violet::faceplate::spring::GLIDE_OPEN)) <= 0.1 * travel);
+        let (mut least, mut last) = (f32::MAX, travel);
+        for ms in (0..700).step_by(8) {
+            let v = g.sheet.advance(t0 + Duration::from_millis(ms));
+            // (at its very start a rounding may put it a hundred thousandth of a point back)
+            assert!(v <= last + 1e-3, "{v} after {last}");
+            least = least.min(v);
+            last = v;
+        }
+        assert!(least >= 0.0 && g.sheet.value == 0.0 && !g.sheet.moving());
     }
 }

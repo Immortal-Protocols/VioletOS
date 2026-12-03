@@ -1690,14 +1690,19 @@ mod tests {
         a.settle(t0);
         assert_eq!(a.drawn, Sheet::Erase);
         assert!(a.rise.moving() && a.rise.value() > 0.99, "it starts under the edge");
-        a.settle(later(85));
-        assert!((a.rise.value() - (-1f32).exp()).abs() < 0.02, "63 % of the way after tau: {}", a.rise.value());
+        let (open, close) = ((fp::spring::GLIDE_OPEN * 1000.).round() as u64, (fp::spring::GLIDE_CLOSE * 1000.).round() as u64);
+        a.settle(later(16));
+        assert!(a.rise.value() > 0.9, "from rest, under a tenth of the way at the first frame: {}", a.rise.value());
+        a.settle(later(open));
+        assert!(a.rise.value() <= 0.1, "nine tenths of the way after one response: {}", a.rise.value());
         assert!(!a.settle(later(2000)) && a.rise.value() == 0.0, "at rest at its place");
         a.sheet = Sheet::None;
         assert!(a.settle(later(2000)));
         assert_eq!(a.drawn, Sheet::Erase, "going down it is still drawn");
-        a.settle(later(2070));
-        assert!((a.rise.value() - (1. - (-1f32).exp())).abs() < 0.02, "closing, tau 0.07: {}", a.rise.value());
+        a.settle(later(2016));
+        assert!(a.rise.value() < 0.1, "closing from rest: {}", a.rise.value());
+        a.settle(later(2000 + close));
+        assert!(a.rise.value() >= 0.9, "closing, nine tenths after its response: {}", a.rise.value());
         a.settle(later(4000));
         assert_eq!(a.drawn, Sheet::None, "gone");
         // the menu

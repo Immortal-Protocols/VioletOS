@@ -898,23 +898,31 @@ mod tests {
 
     #[test]
     fn a_page_let_go_leaves_where_its_momentum_points() {
-        use violet::faceplate::tokens::glide;
+        use std::time::Duration;
+        use violet::faceplate::spring::{GLIDE_CLOSE, GLIDE_OPEN};
         let w = violet::W as f32;
         let page = |at: f32| Sliding::new(Glide::at(at), Vec::new(), Vec::new());
         let now = Instant::now();
-        // slow, short of half: back to its place, opening (the curve's own speed: way / tau)
+        let ms = |n: u64| now + Duration::from_millis(n);
+        // slow, short of half: back to its place, opening, from rest: under a tenth of the way
+        // at the first frame, nine tenths or more after one response
         let mut s = page(100.0);
         assert!(!let_go(&mut s, 0.0, now));
-        assert!(s.pos.target == 0.0 && (s.pos.velocity() + 100.0 / glide::OPEN).abs() < 1e-2);
-        // slow, past half: it leaves, closing
+        assert_eq!(s.pos.target, 0.0);
+        assert!(s.pos.advance(ms(16)) > 90.0);
+        assert!(s.pos.advance(now + Duration::from_secs_f32(GLIDE_OPEN)) <= 10.0);
+        // slow, past half: it leaves, closing, the same way
         let mut s = page(w * 0.6);
         assert!(let_go(&mut s, 0.0, now) && s.pos.target == w);
-        assert!((s.pos.velocity() - (w * 0.4) / glide::CLOSE).abs() < 1e-2);
-        // flicked from near its place: it leaves, and a hand faster than the curve begins
-        // shortens it so that it goes on at the hand's speed (no jump, nothing past its place)
+        assert!(s.pos.advance(ms(16)) < w * 0.6 + 0.1 * w * 0.4);
+        assert!(s.pos.advance(now + Duration::from_secs_f32(GLIDE_CLOSE)) >= w - 0.1 * w * 0.4);
+        // flicked from near its place: it leaves at the hand's speed, further on after 100 ms
+        // than one let go still (no jump, nothing past its place)
         let mut s = page(40.0);
         assert!(let_go(&mut s, 8000.0, now));
-        assert!((s.pos.velocity() - 8000.0 * fp::SCALE).abs() < 1.0, "{}", s.pos.velocity());
+        let mut still = Glide::at(40.0);
+        still.to(w, false, 0.0, now);
+        assert!(s.pos.advance(ms(100)) > still.advance(ms(100)), "{} {}", s.pos.value, still.value);
         let mut most: f32 = 0.0;
         for ms in (0..1000).step_by(8) {
             most = most.max(s.pos.advance(now + std::time::Duration::from_millis(ms)));
@@ -927,13 +935,22 @@ mod tests {
         use std::time::Duration;
         let now = Instant::now();
         let w = violet::W as f32;
-        // a page from the right: 95 % of the way after three taus, never past its place
+        use violet::faceplate::spring::{GLIDE_CLOSE, GLIDE_OPEN};
+        // a page from the right, from rest: under a tenth of the way at the first frame, nine
+        // tenths or more after one response, at rest within two, never past its place
         let mut s = Sliding::opening(Vec::new(), Vec::new(), now);
-        let at = s.pos.advance(now + Duration::from_millis(255));
-        assert!((at - w * 0.05).abs() < 4.0 && at >= 0.0, "{at}");
+        assert!(s.pos.advance(now + Duration::from_millis(16)) > w * 0.9);
+        let at = s.pos.advance(now + Duration::from_secs_f32(GLIDE_OPEN));
+        assert!(at <= w * 0.1 && at >= 0.0, "{at}");
+        let at = s.pos.advance(now + Duration::from_secs_f32(2.0 * GLIDE_OPEN));
+        assert!(at == 0.0 && !s.pos.moving(), "{at}");
+        // and back to the right on the closing one
         let mut s = Sliding::closing(Vec::new(), Vec::new(), now);
-        let at = s.pos.advance(now + Duration::from_millis(210));
-        assert!((at - w * 0.95).abs() < 4.0 && at <= w, "{at}");
+        assert!(s.pos.advance(now + Duration::from_millis(16)) < w * 0.1);
+        let at = s.pos.advance(now + Duration::from_secs_f32(GLIDE_CLOSE));
+        assert!(at >= w * 0.9 && at <= w, "{at}");
+        let at = s.pos.advance(now + Duration::from_secs_f32(2.0 * GLIDE_CLOSE));
+        assert!(at == w && !s.pos.moving(), "{at}");
     }
 
     #[test]

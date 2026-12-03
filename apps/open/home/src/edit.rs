@@ -74,6 +74,12 @@ impl Layout {
                 .position(|n| n == &a.name)
                 .unwrap_or(usize::MAX)
         });
+        // round 29: Community is not built (taken off); its tile stays on Home and opens its
+        // page in the Store, "not built yet · Ask the agent", until an application of that name
+        // is installed
+        if PHONE && !installed.iter().any(|a| a.name == "community") && !self.hidden.contains(&format!("{SUGGEST}community")) {
+            apps.push(App { name: format!("{SUGGEST}community"), title: "Community".to_string() });
+        }
         // (on the phone no tile offers an application that is not built: the Store has them)
         let options: Vec<_> = CATALOG
             .iter()

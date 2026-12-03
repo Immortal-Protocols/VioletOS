@@ -56,7 +56,8 @@ def load(args):
     else:
         by_key = data["marks"]
         marks = {name: by_key[key(name)] for name in STATIONS if key(name) in by_key}
-    grid = data.get("grid", 48)
+    # the grid: the data's own word for it, else the marks' own size (48 in round 27, 40 from 29)
+    grid = data.get("grid") or len(next(iter(marks.values())))
     # the radius of a full dot, as a share of the pitch: the design's (os/data/genre-marks.json
     # "full", which genres.json does not repeat)
     full = data.get("full")

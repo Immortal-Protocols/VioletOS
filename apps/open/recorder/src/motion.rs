@@ -204,19 +204,25 @@ mod tests {
         let mut r = Rise::default();
         assert!(r.gone());
         r.open(t0);
-        // opening, tau 0.085 s: 63 % of the way after one tau, 95 % after three
-        assert!((r.advance(t0 + Duration::from_millis(85)) - (-1.0f32).exp()).abs() < 0.01);
-        assert!((r.advance(t0 + Duration::from_millis(255)) - 0.05).abs() < 0.01);
-        let mut least = f32::MAX;
-        for ms in (0..2000).step_by(8) {
-            least = least.min(r.advance(t0 + Duration::from_millis(ms)));
+        // opening, from rest: under a tenth of the way at the first frame (16 ms), nine tenths
+        // or more after one response (0.35 s), at rest within two
+        let (open, close) = (fp::spring::GLIDE_OPEN, fp::spring::GLIDE_CLOSE);
+        assert!(r.advance(t0 + Duration::from_millis(16)) > 0.9);
+        assert!(r.advance(t0 + Duration::from_secs_f32(open)) <= 0.1);
+        let (mut least, mut last) = (f32::MAX, 1.0);
+        for ms in (0..(2000.0 * open) as u64).step_by(8) {
+            let v = r.advance(t0 + Duration::from_millis(ms));
+            assert!(v <= last, "{v} after {last}");
+            least = least.min(v);
+            last = v;
         }
         assert!(least >= 0.0 && !r.moving() && r.value() == 0.0);
-        // closing, tau 0.07 s: 63 % of the way down after 70 ms, then gone
+        // closing the same way on its own response (0.32 s), then gone
         let t1 = Instant::now();
         r.close(t1);
-        assert!((r.advance(t1 + Duration::from_millis(70)) - (1.0 - (-1.0f32).exp())).abs() < 0.01);
-        assert!(r.advance(t1 + Duration::from_secs(2)) <= 1.0 && r.gone());
+        assert!(r.advance(t1 + Duration::from_millis(16)) < 0.1);
+        assert!(r.advance(t1 + Duration::from_secs_f32(close)) >= 0.9);
+        assert!(r.advance(t1 + Duration::from_secs_f32(2.0 * close)) <= 1.0 && r.gone());
     }
 
     #[test]

@@ -1491,28 +1491,57 @@ mod tests {
         assert!((cam.z - 0.8).abs() < 1e-3);
         let (px, py) = cam.to_px(maps.sites[site].x, maps.sites[site].y);
         assert!((px - WIDTH / 2.0).abs() < 0.5 && (py - (TOP + (HEIGHT - card) / 2.0)).abs() < 0.5, "{px},{py}");
-        // let go, the tray is search and kinds again: it falls on the closing glide, at the
-        // curve's own speed, and never below its place
+        // let go, the tray is search and kinds again: it falls on the closing glide, from rest,
+        // and never below its place
+        let before = Instant::now();
         maps.pick(None, false);
-        assert_eq!(maps.tray.target, PEEK);
-        assert!((maps.tray.velocity() - (PEEK - card) / fp::tokens::glide::CLOSE).abs() < 0.5);
         let t0 = Instant::now();
-        let mut least = f32::MAX;
+        assert_eq!(maps.tray.target, PEEK);
+        let way = card - PEEK;
+        assert!(maps.tray.advance(before + Duration::from_millis(16)) > card - 0.1 * way);
+        assert!(maps.tray.advance(t0 + Duration::from_secs_f32(fp::spring::GLIDE_CLOSE)) <= PEEK + 0.1 * way);
+        let (mut least, mut last) = (f32::MAX, card);
         for ms in (0..1000).step_by(8) {
-            least = least.min(maps.tray.advance(t0 + Duration::from_millis(ms)));
+            let v = maps.tray.advance(t0 + Duration::from_millis(ms));
+            // (at its very start a rounding may put it a hundred thousandth of a point back)
+            assert!(v <= last + 1e-3, "{v} after {last}");
+            least = least.min(v);
+            last = v;
         }
         assert!(least >= PEEK && !maps.tray.moving());
     }
 
     #[test]
-    fn the_tray_pulled_up_rises_on_the_opening_glide_and_a_throw_shortens_it() {
+    fn the_tray_pulled_up_rises_on_the_opening_glide_and_a_throw_carries_it_further() {
+        let open = fp::spring::GLIDE_OPEN;
         let mut maps = town();
+        // from rest: under a tenth of the way at the first frame, nine tenths after one
+        // response, at rest within two, never past its place
+        let before = Instant::now();
         maps.settle(TRAY, 0.0);
-        assert!(maps.tray.target == TRAY && (maps.tray.velocity() - (TRAY - PEEK) / fp::tokens::glide::OPEN).abs() < 0.5);
-        // thrown down faster than the curve begins: it goes on at the hand's speed
-        maps.tray.set(TRAY);
+        let t0 = Instant::now();
+        let way = TRAY - PEEK;
+        assert_eq!(maps.tray.target, TRAY);
+        assert!(maps.tray.advance(before + Duration::from_millis(16)) < PEEK + 0.1 * way);
+        assert!(maps.tray.advance(t0 + Duration::from_secs_f32(open)) >= PEEK + 0.9 * way);
+        let mut most: f32 = 0.0;
+        for ms in (0..(2000.0 * open) as u64).step_by(8) {
+            most = most.max(maps.tray.advance(t0 + Duration::from_millis(ms)));
+        }
+        assert!(most <= TRAY && maps.tray.value == TRAY && !maps.tray.moving());
+        // thrown down: it goes on at the hand's speed, so it is further down 100 ms in than
+        // one let go still, and it still never passes its place
+        let mut still = glides::Glide::at(TRAY);
+        still.to(PEEK, false, 0.0, Instant::now());
+        let t1 = Instant::now();
         maps.settle(PEEK, -6000.0);
-        assert!((maps.tray.velocity() + 6000.0).abs() < 1.0, "{}", maps.tray.velocity());
+        let at = t1 + Duration::from_millis(100);
+        assert!(maps.tray.advance(at) < still.advance(at), "{} {}", maps.tray.value, still.value);
+        let mut least = f32::MAX;
+        for ms in (0..1000).step_by(8) {
+            least = least.min(maps.tray.advance(t1 + Duration::from_millis(ms)));
+        }
+        assert!(least >= PEEK && maps.tray.value == PEEK && !maps.tray.moving());
     }
 
     #[test]
@@ -1536,23 +1565,32 @@ mod tests {
         let pen = (PEN.0 + PEN.2 / 2.0, PEN.1 + PEN.2 / 2.0);
         maps.down(pen.0, pen.1, t0);
         maps.up(pen.0, pen.1, t0);
-        // it begins small and unseen, and grows at the opening curve's own speed
+        // it begins small and unseen, and grows on the opening glide from rest: under a tenth
+        // of the way at the first frame, nine tenths or more after one response
         assert!(maps.styles_open && maps.list_scale.value == LIST_FROM && maps.list_shown < 1e-6);
-        assert!((maps.list_scale.velocity() - (1.0 - LIST_FROM) / fp::tokens::glide::OPEN).abs() < 1e-3);
+        let way = 1.0 - LIST_FROM;
+        let open = (fp::spring::GLIDE_OPEN * 1000.0).ceil() as u64;
         let mut last = LIST_FROM;
         for n in (8..800).step_by(8) {
             maps.advance(ms(n));
             let s = maps.list_scale.value;
             assert!(s >= last && s <= 1.0, "{s} after {last}");
+            if n == 16 {
+                assert!(s < LIST_FROM + 0.1 * way, "{s}");
+            }
+            if (open..open + 8).contains(&n) {
+                assert!(s >= LIST_FROM + 0.9 * way, "{s}");
+            }
             last = s;
         }
         assert!(maps.list_scale.value == 1.0 && !maps.list_scale.moving() && maps.list_shown == 1.0 && maps.list_fade.is_none());
-        // a touch beside it closes it: it shrinks on the closing glide and fades over the quick
-        // duration, and once faded it is gone
+        // a touch beside it closes it: it shrinks on the closing glide, from rest, and fades over
+        // the quick duration, and once faded it is gone
         maps.down(60.0, 400.0, ms(1000));
         maps.up(60.0, 400.0, ms(1000));
         assert!(!maps.styles_open && maps.list_scale.target == LIST_FROM);
-        assert!((maps.list_scale.velocity() + (1.0 - LIST_FROM) / fp::tokens::glide::CLOSE).abs() < 1e-3);
+        maps.advance(ms(1016));
+        assert!(maps.list_scale.value > 1.0 - 0.1 * way && maps.list_scale.value < 1.0, "{}", maps.list_scale.value);
         maps.advance(ms(1070));
         assert!(maps.list_shown > 0.0 && maps.list_shown < 1.0 && maps.list_scale.value < 1.0);
         maps.advance(ms(1000 + fp::tokens::duration::QUICK as u64 + 8));

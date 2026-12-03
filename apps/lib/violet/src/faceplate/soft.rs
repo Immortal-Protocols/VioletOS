@@ -7,13 +7,13 @@
 //!
 //! Round 27: the edge is **never faded in**. It is always there on Home and its height follows
 //! the scrolling: `soft_edge::REST` (36, the status bar alone, where no tile is at rest) at rest,
-//! growing to `soft_edge::HEIGHT` (80) over the first `soft_edge::APPEARS` (24) of scrolling.
+//! growing to `soft_edge::HEIGHT` (64) over the first `soft_edge::APPEARS` (24) of scrolling.
 //! The radius of a row is `radiusAt(row × 80 / the height now)`.
 //!
 //! The phone's recipe (HANDOFF round 26, "How to afford it"): take the strip of the composed
 //! Home under the edge, reduce it to a quarter, blur it there with three passes of a box of 7,
 //! and draw each row as a mix of the sharp strip and the blurred one enlarged again, the
-//! blurred one's share being `radius / 30`. Like a backdrop filter, the blur reads only what is
+//! blurred one's share being `radius / 24`. Like a backdrop filter, the blur reads only what is
 //! inside the strip (its edges held beyond it), so the top of the screen does not darken.
 //!
 //! Round 23's soft edge of a window is withdrawn (round 27): it lived in `window.rs`, not here.
@@ -102,8 +102,9 @@ pub fn frost(t: f32) -> f32 {
 /// the rows further down mix toward, so that a row of radius 5 is blurred by 5 and not a sixth
 /// of the way to 30 (the sharp picture would show through it).
 pub const LEVELS: [(usize, usize); 3] = [(1, PASSES), (3, PASSES), (BOX_STRONG, PASSES)];
-/// The strong blur's box at a quarter (with the two before it: a spread of 29 logical).
-pub const BOX_STRONG: usize = 14;
+/// The strong blur's box at a quarter (with the two before it: a spread of 24.2 logical, round
+/// 30's 24, the early builds' blur; round 29's 19 took a box of 8, round 27's 30 one of 14).
+pub const BOX_STRONG: usize = 11;
 
 /// The spread (logical) of the blur `LEVELS[k]` with the ones before it.
 pub fn level_radius(k: usize) -> f32 {
@@ -372,33 +373,34 @@ mod tests {
 
     #[test]
     fn its_height_follows_the_scrolling_and_it_is_never_faded() {
-        // round 27: the status bar's 36 at rest, 80 after 24 of scrolling, straight between
+        // round 30: the status bar's 36 at rest, 64 after 24 of scrolling, straight between
         assert_eq!(height(0.0), 36.0);
-        assert_eq!(height(12.0), 58.0);
-        assert_eq!(height(24.0), 80.0);
-        assert_eq!(height(500.0), 80.0);
+        assert_eq!(height(12.0), 50.0);
+        assert_eq!(height(24.0), 64.0);
+        assert_eq!(height(500.0), 64.0);
         assert_eq!(rows_at(0.0), 72);
         assert_eq!(rows_at(96.0), rows());
-        // Home scrolled by 14 (home-scrolled-little): already there, 61.7 high
-        assert!((height(14.0) - (36.0 + 44.0 * 14.0 / 24.0)).abs() < 1e-4);
+        // Home scrolled by 14 (home-scrolled-little): already there, 52.3 high
+        assert!((height(14.0) - (36.0 + 28.0 * 14.0 / 24.0)).abs() < 1e-4);
     }
 
     #[test]
     fn a_row_has_the_radius_of_its_share_of_the_height() {
-        assert_eq!(radius_at(0.0), 30.0);
-        assert_eq!(radius_at(32.0), 30.0);
-        assert_eq!(radius_at(42.0), 22.0);
-        assert_eq!(radius_at(46.0), 18.0);
-        assert_eq!(radius_at(65.0), 5.5);
-        assert_eq!(radius_at(80.0), 0.0);
+        // round 30 (the early builds' blur): [[0, 24], [8, 24], [18, 16], [29, 6.5], [41, 2.4],
+        // [52, 0.7], [64, 0]]: strong only in the top 18, barely anything at the band's foot
+        assert_eq!(radius_at(0.0), 24.0);
+        assert_eq!(radius_at(8.0), 24.0);
+        assert_eq!(radius_at(13.0), 20.0);
+        assert_eq!(radius_at(29.0), 6.5);
+        assert_eq!(radius_at(64.0), 0.0);
         assert_eq!(radius_at(90.0), 0.0);
         // the whole height: a row by its own distance
-        assert_eq!(row_radius(50.0, 80.0), 14.0);
-        // at rest (36 high) the middle of the band is where 40 of the 80 is
-        assert!((row_radius(18.0, 36.0) - radius_at(40.0)).abs() < 1e-4);
+        assert_eq!(row_radius(41.0, 64.0), 2.4);
+        // at rest (36 high) the middle of the band is where 32 of the 64 is
+        assert!((row_radius(18.0, 36.0) - radius_at(32.0)).abs() < 1e-4);
         assert_eq!(row_radius(36.0, 36.0), 0.0);
-        assert_eq!(share(30.0), 1.0);
-        assert_eq!(share(15.0), 0.5);
+        assert_eq!(share(24.0), 1.0);
+        assert_eq!(share(12.0), 0.5);
         assert_eq!(share(0.0), 0.0);
     }
 
@@ -477,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn colour_is_a_fifth_stronger_under_the_bar() {
+    fn colour_is_stronger_under_the_bar() {
         let w = 720;
         let n = rows();
         let src = vec![0xffc0_8080u32; w * n];
@@ -485,9 +487,10 @@ mod tests {
         Glass::new().draw(&src, &mut dst, w, 96.0, None);
         let p = dst[10 * w + 360];
         let (r, g) = ((p >> 16) & 0xff, (p >> 8) & 0xff);
-        // luminance about 0x8d: red 0x8d + 1.2 × (0xc0 − 0x8d), green 0x8d − 1.2 × (0x8d − 0x80)
-        assert!(r > 0xc6 && g < 0x7e, "{p:08x}");
-        // and next to none at the foot (its radius is 0.08 of 30)
+        // round 30's saturation, 1.1: luminance about 0x8d, red 0x8d + 1.1 × (0xc0 − 0x8d),
+        // green 0x8d − 1.1 × (0x8d − 0x80)
+        assert!(r > 0xc2 && g < 0x80, "{p:08x}");
+        // and next to none at the foot
         let foot = dst[(n - 1) * w + 360];
         assert!(((foot >> 16) & 0xff) >= 0xbf && ((foot >> 8) & 0xff) <= 0x81, "{foot:08x}");
     }

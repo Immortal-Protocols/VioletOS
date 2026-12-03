@@ -563,25 +563,33 @@ mod tests {
         let t0 = Instant::now();
         kb.show();
         assert!(kb.up() < 0.01);
+        let (open, close) = (fp::spring::GLIDE_OPEN, fp::spring::GLIDE_CLOSE);
         let (mut last, mut t) = (0.0, 0.0);
-        let mut at_tau = 0.0;
+        let (mut first, mut at_response) = (None, None);
         while kb.moving() && t < 2.0 {
             t += 1.0 / 120.0;
             kb.advance(t0 + Duration::from_secs_f32(t));
             assert!(kb.up() >= last && kb.up() <= 1.0, "no bounce");
-            if t <= fp::tokens::glide::OPEN {
-                at_tau = kb.up();
+            if first.is_none() && t >= 1.0 / 60.0 {
+                first = Some(kb.up());
+            }
+            if at_response.is_none() && t >= open {
+                at_response = Some(kb.up());
             }
             last = kb.up();
         }
-        // the exponential: 63 % of the way after tau (0.085 s), all of it in well under a second
-        assert!((at_tau - 0.632).abs() < 0.06, "{at_tau}");
-        assert!(kb.up() == 1.0 && t < 0.9, "{t}");
-        // down on the closing tau, quicker
+        // from rest: under a tenth of the way at the first frame, nine tenths or more after one
+        // response (0.35 s), all of it within two
+        assert!(first.is_some_and(|v| v < 0.1), "{first:?}");
+        assert!(at_response.is_some_and(|v| v >= 0.9), "{at_response:?}");
+        assert!(kb.up() == 1.0 && t < 2.0 * open, "{t}");
+        // down on the closing glide, on its own response (0.32 s)
         let t1 = Instant::now();
         kb.hide();
-        kb.advance(t1 + Duration::from_secs_f32(fp::tokens::glide::CLOSE));
-        assert!((kb.up() - (-1.0f32).exp()).abs() < 0.06, "{}", kb.up());
+        kb.advance(t1 + Duration::from_millis(16));
+        assert!(kb.up() > 0.9 && kb.up() < 1.0, "{}", kb.up());
+        kb.advance(t1 + Duration::from_secs_f32(close));
+        assert!(kb.up() <= 0.1 && kb.moving(), "{}", kb.up());
         // asked again on its way, it does not begin again
         let mid = kb.up();
         kb.hide();

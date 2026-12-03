@@ -1610,11 +1610,14 @@ mod tests {
         assert_eq!(first.ring, 254.);
         assert_eq!(first.heading - first.ring, 147.5);
         c.typing = true;
-        // the keyboard glides up (round 27); once there, the text box rides on it
+        // the keyboard glides up; once there, the text box rides on it
         let now = Instant::now();
         assert_eq!(c.keyboard_at(now), 0.);
-        let half = c.keyboard_at(now + std::time::Duration::from_secs_f32(tokens::glide::OPEN));
-        assert!((half - 0.632).abs() < 0.01 && c.tool_y() < 748. && c.tool_y() > 516.);
+        let rising = c.keyboard_at(now + std::time::Duration::from_millis(16));
+        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 516., "{rising}");
+        // nine tenths of the way or more after one response, not yet at rest
+        let most = c.keyboard_at(now + std::time::Duration::from_secs_f32(fp::spring::GLIDE_OPEN));
+        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 516., "{most}");
         c.keyboard_at(now + std::time::Duration::from_secs(2));
         assert_eq!(c.tool_y(), 516.);
         let up = c.first(&f);

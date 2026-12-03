@@ -739,7 +739,9 @@ fn soft_light_table() -> &'static [u8] {
 /// Is the accent key grained in the look in use (grain or live). Never in `internet`
 /// (round 28): its accent is white, and a white key shaded and grained reads as a grey one.
 pub fn grained() -> bool {
-    !look().is("accentKey", "plain") && look().settings.text("theme") != "internet"
+    // round 29 and the owner on the phone, 3 December: "remove the grain and noise from the
+    // buttons ... it looks awful": an accent key is the accent, flat; nothing has a texture
+    false
 }
 
 /// Does the grain move now (live, and motion not reduced): an application that shows an
@@ -869,18 +871,26 @@ pub fn key_plate(cv: &mut Canvas, frame: Rect, tone: Tone, pressed: bool) {
 
 /// A key with a word, an icon, or both. A key one module high (a large key) sets its word in
 /// `title` (in `heading` when keys are compact); with `keys: split` the word stands at the
-/// left and the icon, a little smaller, at the right. A pressed key travels 2 px per edge.
+/// left and the icon, a little smaller, at the right. A pressed key travels 2 px per edge,
+/// and what is on it goes with it: its word and its icon shrink by the same ratio round the
+/// same middle (the owner, 3 December: the press "doesn't apply to icon and text inside").
 #[allow(clippy::too_many_arguments)]
 pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
     let ink = key_tones(tone, pressed).1;
     let travel = if pressed { super::tokens::press::TRAVEL } else { 0.0 };
     key_plate(cv, bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
+    // what the key is (its style, its icon's size) is decided at rest; pressed, all of it is
+    // drawn `k` the size round the key's middle
     let large = h > size::CONTROL_LG || (h >= look().key && word.len() > 0 && h >= super::looks::COMPACT_KEY);
     let style = if h <= size::CONTROL_SM { t().caption } else if large { look().key_text() } else { t().label };
     let (pad, gap) = if h <= size::CONTROL_SM { (space::S12, space::S4) } else if h >= size::CONTROL_LG { (space::S24, space::S8) } else { (space::S20, space::S8) };
     // the icon by the key's size, as the reference measures it: 32 in a large key, 24 in a
     // 64 key, 20 in a 48 key, 16 in a small one
     let side = if h <= size::CONTROL_SM { size::ICON_XS } else if large { size::ICON_LG } else if h >= size::CONTROL_LG { size::ICON_MD } else { size::ICON_SM };
+    let k = if pressed { (h - 2.0 * travel) / h } else { 1.0 };
+    let (x, y, w, h) = (x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k);
+    let style = Style { size: style.size * k, line: style.line * k, ..style };
+    let (pad, gap, side) = (pad * k, gap * k, side * k);
     if word.is_empty() {
         if let Some(name) = glyph {
             icon(cv, name, x + (w - side) / 2.0, y + (h - side) / 2.0, side, ink);
@@ -916,8 +926,12 @@ pub fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, 
     key(cv, f, x, y, w, h, "", None, tone, pressed);
     let ink = key_tones(tone, pressed).1;
     let look = look();
-    let style = Style { tracking_em: t().title.tracking_em, ..look.key_text() };
-    let (side, gap, pad) = (size::ICON_LG, space::S8, space::S24);
+    // pressed, the picture and the word go with the plate (as in `key`)
+    let k = if pressed { (h - 2.0 * super::tokens::press::TRAVEL) / h } else { 1.0 };
+    let (x, y, w, h) = (x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k);
+    let base = look.key_text();
+    let style = Style { tracking_em: t().title.tracking_em, size: base.size * k, line: base.line * k, ..base };
+    let (side, gap, pad) = (size::ICON_LG * k, space::S8 * k, space::S24 * k);
     let top = y + (h - style.line) / 2.0;
     if look.is("keys", "split") {
         let small = side * look.key_icon_scale;
@@ -1361,46 +1375,20 @@ mod tests {
     }
 
     #[test]
-    fn the_accent_key_is_lit_from_its_corner_and_grained_or_flat() {
+    fn the_accent_key_is_the_accent_flat_whatever_was_chosen() {
+        // round 29 and the owner, 3 December: no grain and no light on keys; a look that still
+        // says grain or live draws the accent flat all the same
         let _look = hold_look();
         let frame = Rect::new(20, 20, 692, 182);
-        // plain: the accent, flat, cut as any plate
-        wear(settings_from(&[("accentKey", "plain")]));
-        let accent = b().accent | 0xff00_0000;
-        let mut flat = Canvas::new(720, 200);
-        accent_surface(&mut flat, frame, 16.0, 0);
-        let mut plate = Canvas::new(720, 200);
-        plate.round_rect(frame, 16.0, accent);
-        assert!(flat.px.iter().eq(plate.px.iter()));
-        // grain (in use): lighter at the top left, deeper at the bottom right, the accent's hue
-        wear(settings_from(&[]));
-        assert!(grained() && !grain_live() && grain_step() == 0);
-        let mut cv = Canvas::new(720, 200);
-        accent_surface(&mut cv, frame, 16.0, 0);
-        let (tl, br) = (mean(&cv, Rect::new(30, 30, 130, 80)), mean(&cv, Rect::new(582, 122, 682, 172)));
-        assert!(tl.iter().sum::<f32>() > br.iter().sum::<f32>() + 60.0, "{tl:?} {br:?}");
-        let middle = mean(&cv, Rect::new(300, 80, 420, 120));
-        let ch = |c: Color, at: u32| ((c >> at) & 0xff) as f32;
-        assert!(middle[0] > middle[1] && middle[1] > middle[2] && (middle[0] - ch(accent, 16)).abs() < 30.0, "{middle:?}");
-        // the grain is in it: neighbours differ
-        let rough = (40..680).filter(|&x| cv.get(x, 100) != cv.get(x + 1, 100)).count();
-        assert!(rough > 500, "{rough}");
-        // the corners are cut as a plate's: outside them the ground stays, inside it is the key
-        assert_eq!(cv.get(20, 20), plate.get(20, 20));
-        assert_eq!(cv.get(21, 100) >> 24, 0xff);
-        assert_eq!(cv.get(19, 100), plate.get(19, 100));
-        // drawn only inside the clip
-        let mut clipped = Canvas::new(720, 200);
-        clipped.set_clip(Rect::new(0, 0, 360, 200));
-        accent_surface(&mut clipped, frame, 16.0, 0);
-        assert_eq!(clipped.get(400, 100), plate.get(0, 0));
-        assert_eq!(clipped.get(300, 100), cv.get(300, 100));
-        // another step of the live grain moves the tile, and not the light
-        let mut moved = Canvas::new(720, 200);
-        accent_surface(&mut moved, frame, 16.0, 1);
-        assert!(moved.get(300, 100) != cv.get(300, 100) || moved.get(301, 100) != cv.get(301, 100));
-        let m = mean(&moved, Rect::new(30, 30, 130, 80));
-        assert!((m[0] - tl[0]).abs() < 8.0);
+        for chosen in ["plain", "grain", "live"] {
+            wear(settings_from(&[("accentKey", chosen)]));
+            assert!(!grained());
+            let mut key = Canvas::new(720, 200);
+            key_plate(&mut key, frame, Tone::Accent, false);
+            let mut flat = Canvas::new(720, 200);
+            super::super::plate(&mut flat, frame, b().accent | 0xff00_0000);
+            assert!(key.px[..] == flat.px[..], "{chosen}");
+        }
         wear(settings_from(&[]));
     }
 

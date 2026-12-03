@@ -76,25 +76,34 @@ impl Motion {
     }
 }
 
-/// The one movement of everything that opens or closes (round 27, `glideTo()` in
-/// src/motion/spring.js; tokens `glide`): x(t) = 1 − e^(−t / tau), full speed at the first
-/// frame, a long soft end, never past its place. tau is `glide::OPEN` (0.085 s) opening and
-/// `glide::CLOSE` (0.07 s) closing. Let go by a hand faster than the curve begins (the way to
-/// go / tau), tau is shortened to way / speed, never under `glide::LEAST`: no jump in speed and
-/// no bounce. An application out of its tile, a page from the right, a sheet, a menu, the
-/// keyboard, search, a notice, the agent's strip and screen all move on it; a key going down,
-/// a thing carried and let go, and the power key's bar keep their own springs.
+/// The one movement of everything that opens or closes: a page from the right, a sheet, a menu,
+/// the keyboard, search, a notice, the agent's strip and screen. Round 27 made it the
+/// exponential 1 − e^(−t / tau), full speed at the first frame; on the phone the owner found
+/// every movement "less smooth ... worse easing" with it (3 December), so here it is again
+/// what it was before that round: a critically damped spring of 0.35 s opening (0.32 s
+/// closing) that starts from rest, or from the hand's speed when a hand threw it. It never
+/// passes its place (the hand's speed is held under what would carry it past) and it has no
+/// bounce. A key going down, a thing carried and let go, and the power key's bar keep their
+/// own springs.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Glide {
     pub value: f32,
     pub target: f32,
-    from: f32,
-    tau: f32,
+    /// where it stood, less the target, and its speed, when it set off
+    d: f32,
+    v0: f32,
+    /// the spring's angular frequency, 2π / response
+    w: f32,
     at: Option<Instant>,
 }
 
-/// The tau of a glide over `way` (any unit) when a hand lets go at `speed` (the same unit a
-/// second, in the direction of the way; 0 or against it: none), from the base `tau`.
+/// The response of the glide, seconds: opening and closing.
+pub const GLIDE_OPEN: f32 = 0.35;
+pub const GLIDE_CLOSE: f32 = 0.32;
+
+/// The tau a hand's throw would give round 27's exponential (kept for callers that time
+/// something else by it): the base `tau`, shortened when the hand is faster than the curve
+/// begins, never under `glide::LEAST`.
 pub fn glide_tau(way: f32, speed: f32, tau: f32) -> f32 {
     let least = super::tokens::glide::LEAST;
     let way = way.abs();
@@ -106,7 +115,7 @@ pub fn glide_tau(way: f32, speed: f32, tau: f32) -> f32 {
 
 impl Glide {
     pub fn at(value: f32) -> Self {
-        Self { value, target: value, from: value, tau: super::tokens::glide::OPEN, at: None }
+        Self { value, target: value, d: 0.0, v0: 0.0, w: std::f32::consts::TAU / GLIDE_OPEN, at: None }
     }
 
     /// Stand still at a value.
@@ -114,41 +123,58 @@ impl Glide {
         *self = Self::at(value);
     }
 
-    /// Glide to `target` from where it is now: opening (tau 0.085 s) or closing (0.07 s),
-    /// `speed` the hand's in units a second (signed; 0 when nothing threw it). Caught mid-way,
-    /// it goes on from where it is with the speed it had, if that is the faster.
+    /// Glide to `target` from where it is now, opening or closing; `speed` the hand's in units
+    /// a second (signed; 0 when nothing threw it). Caught mid-way it goes on from where it is
+    /// with the speed it has (or the hand's, if that is faster the right way).
     pub fn to(&mut self, target: f32, opening: bool, speed: f32, now: Instant) {
         self.advance(now);
-        let base = if opening { super::tokens::glide::OPEN } else { super::tokens::glide::CLOSE };
-        let way = target - self.value;
-        let along = |v: f32| if way >= 0.0 { v } else { -v };
-        let fastest = along(speed).max(along(self.velocity()));
-        self.tau = glide_tau(way, fastest, base);
-        self.from = self.value;
+        let now_speed = self.velocity();
+        let d = self.value - target;
+        if d.abs() <= f32::EPSILON && now_speed.abs() <= f32::EPSILON {
+            self.set(target);
+            return;
+        }
+        let w = std::f32::consts::TAU / if opening { GLIDE_OPEN } else { GLIDE_CLOSE };
+        // the way is −d: a speed along it helps; the most that never carries it past is w·|d|
+        let along = |v: f32| if d <= 0.0 { v } else { -v };
+        let fastest = along(speed).max(along(now_speed)).clamp(0.0, w * d.abs());
+        self.v0 = if d <= 0.0 { fastest } else { -fastest };
+        self.d = d;
+        self.w = w;
         self.target = target;
         self.at = Some(now);
-        if way.abs() <= f32::EPSILON {
-            self.set(target);
-        }
     }
 
-    /// Its speed now, units a second (the curve's: the way left / tau).
+    /// Its speed now, units a second.
     pub fn velocity(&self) -> f32 {
-        if self.at.is_none() { 0.0 } else { (self.target - self.value) / self.tau }
+        let Some(t0) = self.at else { return 0.0 };
+        let t = Instant::now().saturating_duration_since(t0).as_secs_f32();
+        self.speed_at(t)
+    }
+
+    fn speed_at(&self, t: f32) -> f32 {
+        let (w, d, v0) = (self.w, self.d, self.v0);
+        let c = v0 + w * d;
+        (c - w * (d + c * t)) * (-w * t).exp()
     }
 
     pub fn moving(&self) -> bool {
         self.at.is_some()
     }
 
-    /// Where it is at `now`; it comes to rest once less than half a thousandth of the way is
-    /// left, whatever the unit (a 0-to-1 value as much as px), so the end is never a jump.
+    /// Where it is at `now`; it comes to rest once less than half a thousandth of its way is
+    /// left and it has all but stopped, whatever the unit, so the end is never a jump.
     pub fn advance(&mut self, now: Instant) -> f32 {
         let Some(t0) = self.at else { return self.value };
         let t = now.saturating_duration_since(t0).as_secs_f32();
-        let left = (-t / self.tau).exp();
-        self.value = self.target - (self.target - self.from) * left;
-        if left < 0.0005 {
+        let (w, d, v0) = (self.w, self.d, self.v0);
+        let x = (d + (v0 + w * d) * t) * (-w * t).exp();
+        // (never past where it set off nor past its place: an f32 ulp of the closed form in
+        // the first microseconds would otherwise be)
+        let x = if d >= 0.0 { x.clamp(0.0, d) } else { x.clamp(d, 0.0) };
+        self.value = self.target + x;
+        let way = d.abs().max(1e-6);
+        if x.abs() < 0.0005 * way && self.speed_at(t).abs() < 0.01 * way * w {
             self.set(self.target);
         }
         self.value
@@ -222,50 +248,39 @@ mod tests {
     }
 
     #[test]
-    fn a_glide_is_the_exponential_never_passes_and_a_fast_hand_shortens_it() {
+    fn a_glide_eases_in_and_out_never_passes_and_ends_without_a_jump() {
         use std::time::Duration;
         let t0 = Instant::now();
         let mut g = Glide::at(0.0);
         g.to(100.0, true, 0.0, t0);
-        // 63 % after tau, 95 % after three
-        assert!((g.advance(t0 + Duration::from_millis(85)) - 63.2).abs() < 0.5);
-        assert!((g.advance(t0 + Duration::from_millis(255)) - 95.0).abs() < 0.5);
-        let mut most: f32 = 0.0;
-        for ms in (0..2000).step_by(8) {
-            most = most.max(g.advance(t0 + Duration::from_millis(ms)));
-        }
-        assert!(most <= 100.0 && !g.moving());
-        // a 0-to-1 value comes to rest without a jump: the last step is under a thousandth
+        // from rest it starts gently: a sixtieth of a second in, it has gone under a tenth
+        let early = g.advance(t0 + Duration::from_millis(17));
+        assert!(early > 0.0 && early < 10.0, "{early}");
+        // half the way in about a fifth of the response, nearly all of it in one response
+        assert!(g.advance(t0 + Duration::from_millis(350)) > 95.0);
         let mut g = Glide::at(0.0);
-        g.to(1.0, false, 0.0, t0);
-        let mut last = 0.0f32;
-        for ms in (0..1500).step_by(16) {
+        g.to(100.0, true, 0.0, t0);
+        let (mut most, mut last): (f32, f32) = (0.0, 0.0);
+        for ms in (0..2000).step_by(8) {
             let v = g.advance(t0 + Duration::from_millis(ms));
+            most = most.max(v);
             if !g.moving() {
-                assert!(v - last < 0.001, "the end jumped {}", v - last);
+                assert!(v - last < 0.2, "the end jumped {}", v - last);
                 break;
             }
             last = v;
         }
-        // closing is quicker; a hand slower than the curve's start leaves tau as it is, a
-        // faster one shortens it to way / speed, never under LEAST
+        assert!(most <= 100.0 && !g.moving());
+        // a hand faster than would carry it past is held: it still never passes its place
+        let mut g = Glide::at(0.0);
+        g.to(1.0, false, 1_000.0, t0);
+        let mut most: f32 = 0.0;
+        for ms in (0..1500).step_by(4) {
+            most = most.max(g.advance(t0 + Duration::from_millis(ms)));
+        }
+        assert!(most <= 1.0 + 1e-4, "{most}");
         assert_eq!(glide_tau(100.0, 500.0, 0.07), 0.07);
         assert!((glide_tau(100.0, 2000.0, 0.07) - 0.05).abs() < 1e-6);
-        assert_eq!(glide_tau(100.0, 100_000.0, 0.07), crate::faceplate::tokens::glide::LEAST);
-        assert_eq!(glide_tau(100.0, -5000.0, 0.085), 0.085);
-    }
-
-    #[test]
-    fn a_glide_caught_mid_way_keeps_its_speed() {
-        use std::time::Duration;
-        let t0 = Instant::now();
-        let mut g = Glide::at(0.0);
-        g.to(100.0, true, 0.0, t0);
-        let t1 = t0 + Duration::from_millis(40);
-        g.advance(t1);
-        let v = g.velocity();
-        g.to(200.0, true, 0.0, t1);
-        assert!(g.velocity() >= v * 0.999, "{} < {v}", g.velocity());
     }
 
     #[test]

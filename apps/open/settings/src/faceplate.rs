@@ -2050,26 +2050,31 @@ mod tests {
         menu.answered()
     }
 
-    /// Round 27: answered, the dialog falls back on the glide (closing tau), never past the
-    /// foot, and nothing under it is touched until it has gone; Cancel asks for nothing.
+    /// Answered, the dialog falls back on the closing glide, from rest, never past the foot,
+    /// and nothing under it is touched until it has gone; Cancel asks for nothing.
     #[test]
     fn a_dialog_falls_away_on_the_glide() {
+        use std::time::Duration;
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
-        use violet::faceplate::tokens::glide;
+        use violet::faceplate::spring::GLIDE_CLOSE;
         look::wear(Settings::default());
         let st = Status::default();
         let mut menu = Menu::new();
         menu.dialog = Some((Dialog::new("Power off?", "", "Power off", Tone::Fault), Action::PowerOff));
-        menu.dialog.as_ref().unwrap().0.rise.borrow_mut().advance(Instant::now() + std::time::Duration::from_secs(2));
+        menu.dialog.as_ref().unwrap().0.rise.borrow_mut().advance(Instant::now() + Duration::from_secs(2));
         let (_, keys) = menu.dialog.as_ref().unwrap().0.frames(&menu.fonts);
         touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[0] + 10.0);
+        let before = Instant::now();
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[0] + 10.0), None);
         let (d, then) = menu.closing.as_ref().unwrap();
         assert_eq!(then, &Some(Action::PowerOff));
-        // one closing tau in, 1/e of the way is left
+        // under a tenth of the way at the first frame; one closing response in, nine tenths
+        // or more of it gone, but still on its way
         let at = Instant::now();
-        let p = d.rise.borrow_mut().advance(at + std::time::Duration::from_secs_f32(glide::CLOSE));
-        assert!(p > 0.3 && p < 0.42, "{p}");
+        let p = d.rise.borrow_mut().advance(before + Duration::from_millis(16));
+        assert!(p > 0.9 && p <= 1.0, "{p}");
+        let p = d.rise.borrow_mut().advance(at + Duration::from_secs_f32(GLIDE_CLOSE));
+        assert!(p >= 0.0 && p <= 0.1, "{p}");
         assert!(!menu.deep() && menu.animating());
         // a touch now presses nothing
         assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, 300.0), None);

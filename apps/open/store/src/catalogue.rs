@@ -92,6 +92,9 @@ const KNOWN: &[Known] = &[
     Known { title: "Browser", picture: "browser", ids: &["ladybird", "browser"], kind: Kind::Tools, maker: "LadybirdBrowser", line: "The web, drawn by Ladybird.", uses: &["net"], from: Some("github.com/LadybirdBrowser/ladybird") },
     Known { title: "Camera", picture: "camera", ids: &["obskura", "camera"], kind: Kind::Media, maker: AGENT, line: "Stills from the lens at the back, kept on the phone.", uses: &["camera"], from: None },
     Known { title: "Messages", picture: "messages", ids: &["buzz", "messages"], kind: Kind::Tools, maker: AGENT, line: "Letters to people near you, from phone to phone, without a network.", uses: &["net"], from: None },
+    // round 29: Community is not built yet (its first version was taken off); its tile on Home
+    // opens its page here, "not built yet", and the agent's key
+    Known { title: "Community", picture: "community", ids: &["community"], kind: Kind::Tools, maker: AGENT, line: "The people who build the system: where they are, who is at work now, and what each has given.", uses: &["net"], from: None },
     Known { title: "Calendar", picture: "calendar", ids: &["calendar"], kind: Kind::Tools, maker: AGENT, line: "Days and what is planned for them.", uses: &[], from: None },
     Known { title: "Moon Lander", picture: "moonlander", ids: &["moonlander"], kind: Kind::Games, maker: WONDERDAWG, line: "Bring the lander down on the pad with the fuel you have.", uses: &[], from: Some("github.com/wonderdawg/violetos-moonlander") },
     Known { title: "Hypernova", picture: "hypernova", ids: &["hypernova"], kind: Kind::Games, maker: WONDERDAWG, line: "Hold out as the star comes apart around you.", uses: &[], from: None },
@@ -306,7 +309,7 @@ mod tests {
     fn the_catalogue_is_the_designs_in_its_order_then_what_is_here() {
         let all = build(HOME, MANIFESTS);
         let ids: Vec<_> = all.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(&ids[..7], ["weather", "ladybird", "camera", "messages", "calendar", "moonlander", "hypernova"]);
+        assert_eq!(&ids[..8], ["weather", "ladybird", "camera", "messages", "community", "calendar", "moonlander", "hypernova"]);
         assert_eq!(ids.last(), Some(&"music"), "the handset's own applications come after the catalogue");
         assert!(!ids.contains(&"home") && !ids.contains(&"store") && !ids.contains(&".free"));
         let browser = &all[1];
@@ -341,7 +344,7 @@ mod tests {
         let names = |q: &str, k: usize| shown(&all, q, k).0.iter().map(|e| e.title.clone()).collect::<Vec<_>>();
         assert_eq!(names("", 1), ["Moon Lander", "Hypernova", "Orbit", "Stack", "Bastion", "Skybreak", "Violet City"]);
         assert_eq!(names("", 3), ["Camera"]);
-        assert_eq!(names("", 2).len(), 6);
+        assert_eq!(names("", 2).len(), 7, "Tools: and Community, not built yet (round 29)");
         assert_eq!(names("", TOP), names("", 4), "no counts on the handset: Top keeps the catalogue's order");
         assert!(shown(&all, "", TOP).1 && !shown(&all, "", 4).1 && !shown(&all, "", 1).1);
         // a search ignores the kind, and its bars carry no place
@@ -361,9 +364,9 @@ mod tests {
     #[test]
     fn typing_narrows_the_list_the_earlier_match_first() {
         let all = build("", "");
-        let five = &all[..5];
+        let five = &all[..6];
         let names = |q: &str| narrowed(five, q).iter().map(|e| e.title.as_str()).collect::<Vec<_>>();
-        assert_eq!(names(""), ["Weather", "Browser", "Camera", "Messages", "Calendar"]);
+        assert_eq!(names(""), ["Weather", "Browser", "Camera", "Messages", "Community", "Calendar"]);
         assert_eq!(names("ca"), ["Camera", "Calendar"]);
         assert_eq!(names("e"), ["Weather", "Messages", "Camera", "Calendar", "Browser"]);
         assert!(names("tides").is_empty());

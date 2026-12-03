@@ -1617,7 +1617,7 @@ mod tests {
     fn a_kind_narrows_the_list_and_a_search_looks_through_everything() {
         let mut s = store();
         assert!(s.ranked());
-        assert_eq!(s.results().len(), 14);
+        assert_eq!(s.results().len(), 15);
         s.tap(Target::Kind(1));
         assert_eq!((s.kind, s.ranked()), (1, false));
         assert_eq!(s.results()[0].title, "Moon Lander");
@@ -1679,18 +1679,26 @@ mod tests {
     #[test]
     fn the_sheet_and_the_page_glide_and_never_pass_their_place() {
         use std::time::Duration;
-        // round 27: one movement, x(t) = 1 − e^(−t/tau); 95 % of the way after three tau
+        use violet::faceplate::spring::{GLIDE_CLOSE, GLIDE_OPEN};
+        // one movement, a spring without a bounce: from rest under a tenth of the way at the
+        // first frame (16 ms), nine tenths or more after one response, at rest within two
         let mut s = store();
+        let before = Instant::now();
         s.show_sheet();
         let (travel, t0) = (s.sheet_travel(), Instant::now());
         let mut sheet = s.sheet;
-        assert!((sheet.advance(t0 + Duration::from_millis(255)) - travel * 0.05).abs() < travel * 0.02);
-        let mut least = f32::MAX;
-        for ms in (0..1500).step_by(8) {
-            least = least.min(sheet.advance(t0 + Duration::from_millis(ms)));
+        assert!(sheet.advance(before + Duration::from_millis(16)) > travel * 0.9);
+        assert!(sheet.advance(t0 + Duration::from_secs_f32(GLIDE_OPEN)) <= travel * 0.1);
+        let (mut least, mut last) = (f32::MAX, travel);
+        for ms in (0..(2000.0 * GLIDE_OPEN) as u64).step_by(8) {
+            let v = sheet.advance(t0 + Duration::from_millis(ms));
+            // (at its very start a rounding may put it a hundred thousandth of a point back)
+            assert!(v <= last + 1e-3, "{v} after {last}");
+            least = least.min(v);
+            last = v;
         }
         assert!(least >= 0.0 && !sheet.moving(), "the sheet passed its place: {least}");
-        // flicked down it leaves at the finger's speed: further after 30 ms than when let go still
+        // flicked down it leaves at the finger's speed: further after 100 ms than when let go still
         s.sheet.set(0.0);
         s.hide_sheet(0.0);
         let (mut still, t1) = (s.sheet, Instant::now());
@@ -1698,18 +1706,26 @@ mod tests {
         s.sheet.set(0.0);
         s.hide_sheet(9000.0);
         let mut flicked = s.sheet;
-        let at = |g: &mut Glide, t: Instant| g.advance(t + Duration::from_millis(30));
+        let at = |g: &mut Glide, t: Instant| g.advance(t + Duration::from_millis(100));
         assert!(at(&mut flicked, t1) > at(&mut still, t1));
+        let mut most: f32 = 0.0;
+        for ms in (0..1000).step_by(8) {
+            most = most.max(flicked.advance(t1 + Duration::from_millis(ms)));
+        }
+        assert!(most <= travel && flicked.value == travel && !flicked.moving(), "{most}");
         // a page comes in from the right on the opening glide and goes on the closing one
+        let before = Instant::now();
         let mut page = Page::new("weather", W);
         let t2 = Instant::now();
-        assert!((page.at.advance(t2 + Duration::from_millis(255)) - W * 0.05).abs() < W * 0.02);
+        assert!(page.at.advance(before + Duration::from_millis(16)) > W * 0.9);
+        assert!(page.at.advance(t2 + Duration::from_secs_f32(GLIDE_OPEN)) <= W * 0.1);
         page.at.set(0.0);
+        let before = Instant::now();
         page.send(W, 0.0);
         let t3 = Instant::now();
-        // closing, tau 0.07: 1 − e^(−1) of the way after 70 ms
-        assert!((page.at.advance(t3 + Duration::from_millis(70)) - W * 0.632).abs() < W * 0.02);
-        assert!(page.at.advance(t3 + Duration::from_secs(2)) <= W && !page.at.moving());
+        assert!(page.at.advance(before + Duration::from_millis(16)) < W * 0.1);
+        assert!(page.at.advance(t3 + Duration::from_secs_f32(GLIDE_CLOSE)) >= W * 0.9);
+        assert!(page.at.advance(t3 + Duration::from_secs_f32(2.0 * GLIDE_CLOSE)) == W && !page.at.moving());
     }
 
     #[test]

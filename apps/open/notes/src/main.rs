@@ -1470,26 +1470,42 @@ mod tests {
         let mut notes = fresh("glide");
         notes.open(0);
         let t0 = Instant::now();
-        // in from the right: never past its place, and at rest in the end
+        // in from the right: never past its place, and at rest in the end (at its very start a
+        // rounding may put it a hundred thousandth of a point back)
         let pane = notes.pane.as_mut().unwrap();
         let mut last = W;
         for ms in (0..1200).step_by(8) {
             let at = pane.at.advance(t0 + Duration::from_millis(ms));
-            assert!(at >= 0.0 && at <= last, "{at} after {last}");
+            assert!(at >= 0.0 && at <= last + 1e-3, "{at} after {last}");
             last = at;
         }
         assert!(!pane.at.moving());
-        // drawn back and thrown out faster than the curve begins: it goes on at the hand's speed
-        notes.pane = None;
+        // drawn back and thrown out: it goes on at the hand's speed, further on after 100 ms
+        // than one let go still, and never past its place (the pane at rest is taken as it is,
+        // so it sets off at once)
+        let before = Instant::now();
+        let mut still = Glide::at(0.0);
+        still.to(W, false, 0.0, before);
         notes.close(8000.0);
-        let pane = notes.pane.as_ref().unwrap();
-        assert!(pane.at.target == W && (pane.at.velocity() - 8000.0).abs() < 1.0, "{}", pane.at.velocity());
-        // the notice drops in on the opening glide, at the curve's own speed
+        let pane = notes.pane.as_mut().unwrap();
+        assert_eq!(pane.at.target, W);
+        let at = before + Duration::from_millis(100);
+        assert!(pane.at.advance(at) > still.advance(at), "{} {}", pane.at.value, still.value);
+        let mut most: f32 = 0.0;
+        for ms in (0..1000).step_by(8) {
+            most = most.max(pane.at.advance(before + Duration::from_millis(ms)));
+        }
+        assert!(most <= W && pane.at.value == W && !pane.at.moving());
+        // the notice drops in on the opening glide, from rest: under a tenth of the way at the
+        // first frame, nine tenths or more after one response
         notes.pane = None;
+        let before = Instant::now();
         notes.say(Said::Failed);
-        let drop = &notes.notice.as_ref().unwrap().drop;
+        let t1 = Instant::now();
+        let mut drop = notes.notice.as_ref().unwrap().drop;
         assert!(drop.target == 1.0 && drop.moving());
-        assert!((drop.velocity() - 1.0 / tokens::glide::OPEN).abs() < 0.05);
+        assert!(drop.advance(before + Duration::from_millis(16)) < 0.1);
+        assert!(drop.advance(t1 + Duration::from_secs_f32(fp::spring::GLIDE_OPEN)) >= 0.9);
     }
 
     #[test]

@@ -371,16 +371,18 @@ mod tests {
     fn search_glides_open_and_shut_and_never_passes_its_place() {
         let _look = violet::faceplate::look::hold_worn();
         use std::time::Duration;
-        use violet::faceplate::tokens::glide;
+        use violet::faceplate::spring::{GLIDE_CLOSE, GLIDE_OPEN};
         wear(settings_from(&[]));
-        // let go past the mark, still: opening on tau 0.085 s
+        // let go past the mark, still: opening on the glide (response 0.35 s), from rest
         let mut p = pull_at(0.7, 0.0);
         let t0 = Instant::now();
         p.release(0.0);
         assert_eq!(p.target, Some(1.0));
         let mut last = (p.sp.value, p.go.value, p.keyboard.value);
-        let mut at_tau = None;
+        let mut first = None;
+        let mut at_response = None;
         let mut rest = None;
+        let open = (GLIDE_OPEN * 1000.0).round() as u64;
         for ms in (5..1000).step_by(5) {
             let now = t0 + Duration::from_millis(ms);
             let done = p.step_at(now);
@@ -388,43 +390,54 @@ mod tests {
             assert!(p.sp.value >= last.0 && p.go.value >= last.1 && p.keyboard.value >= last.2);
             assert!(p.sp.value <= 1.0 && p.go.value <= 1.0 && p.keyboard.value <= 1.0);
             last = (p.sp.value, p.go.value, p.keyboard.value);
-            if ms == (glide::OPEN * 1000.0) as u64 {
-                at_tau = Some(p.go.value);
+            if ms == 15 {
+                first = Some(p.go.value);
+            }
+            if ms == open {
+                at_response = Some(p.go.value);
             }
             if done {
                 rest = Some(ms);
                 break;
             }
         }
-        // 63 % of the way after one tau (the step's own clock is a hair behind t0)
-        let g = at_tau.unwrap();
-        assert!((0.6..0.66).contains(&g), "{g}");
-        assert!(rest.is_some_and(|ms| ms < 700), "{rest:?}");
+        // under a tenth of the way at the first frame, nine tenths or more after one response
+        // (the step's own clock is a hair behind t0), at rest within two
+        let g = first.unwrap();
+        assert!(g > 0.0 && g < 0.1, "{g}");
+        let g = at_response.unwrap();
+        assert!(g >= 0.9, "{g}");
+        assert!(rest.is_some_and(|ms| ms < 2 * open), "{rest:?}");
         assert_eq!((p.sp.value, p.go.value, p.keyboard.value), (1.0, 1.0, 1.0));
-        // closed: the quicker tau, down to 0 and not past it
+        // closed: on its own response (0.32 s), down to 0 and not past it
         let t1 = Instant::now();
         p.settle(false, 0.0);
-        p.step_at(t1 + Duration::from_millis((glide::CLOSE * 1000.0) as u64));
-        assert!((0.34..0.4).contains(&p.go.value), "{}", p.go.value);
+        p.step_at(t1 + Duration::from_millis(15));
+        assert!(p.go.value > 0.9 && p.go.value < 1.0, "{}", p.go.value);
+        p.step_at(t1 + Duration::from_secs_f32(GLIDE_CLOSE));
+        assert!((0.0..=0.1).contains(&p.go.value), "{}", p.go.value);
         p.step_at(t1 + Duration::from_secs(2));
         assert_eq!((p.sp.value, p.go.value, p.keyboard.value), (0.0, 0.0, 0.0));
     }
 
     #[test]
-    fn a_throw_shortens_the_glide_and_does_not_overshoot() {
+    fn a_throw_carries_the_glide_further_and_does_not_overshoot() {
         let _look = violet::faceplate::look::hold_worn();
         use std::time::Duration;
         wear(settings_from(&[]));
-        // a short pull thrown down hard: the field starts at the hand's speed, not past 1
-        let mut p = pull_at(0.3, 0.0);
+        // a short pull thrown down hard: the field starts at the hand's speed, not past 1, so
+        // 100 ms in it is further down than one opened still
         let t0 = Instant::now();
+        let mut still = pull_at(0.3, 0.0);
+        still.settle(true, 0.0);
+        let mut p = pull_at(0.3, 0.0);
         p.release(2000.0);
         assert_eq!(p.target, Some(1.0));
-        p.step_at(t0 + Duration::from_millis(40));
+        p.step_at(t0 + Duration::from_millis(100));
+        still.step_at(t0 + Duration::from_millis(100));
         let early = p.sp.value;
-        // way 0.7 at 2000 / 52 = 38 heights a second: tau 0.04 (the least), 63 % in 40 ms
-        assert!(early > 0.3 + 0.7 * 0.55, "{early}");
-        for ms in (45..800).step_by(5) {
+        assert!(early > still.sp.value, "{early} {}", still.sp.value);
+        for ms in (105..800).step_by(5) {
             p.step_at(t0 + Duration::from_millis(ms));
             assert!(p.sp.value <= 1.0);
         }

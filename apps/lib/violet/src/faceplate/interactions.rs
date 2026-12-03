@@ -50,14 +50,14 @@ pub mod slide {
 pub mod soft_edge {
     #[allow(unused_imports)]
     use super::*;
-    pub const HEIGHT: f32 = 60.0;
+    pub const HEIGHT: f32 = 64.0;
     pub const REST: f32 = 36.0;
     pub const APPEARS: f32 = 24.0;
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Layer { pub blur: f32, pub solid_to: f32, pub gone_at: f32, }
-    pub const LAYERS: [Layer; 6] = [Layer { blur: 2.0, solid_to: 0.86, gone_at: 1.0 }, Layer { blur: 3.0, solid_to: 0.74, gone_at: 0.9 }, Layer { blur: 5.0, solid_to: 0.62, gone_at: 0.8 }, Layer { blur: 8.0, solid_to: 0.52, gone_at: 0.7 }, Layer { blur: 10.0, solid_to: 0.46, gone_at: 0.6 }, Layer { blur: 12.0, solid_to: 0.4, gone_at: 0.52 }];
-    pub const RADIUS_AT: [[f32; 2]; 7] = [[0.0, 19.0], [24.0, 19.0], [32.0, 14.0], [38.0, 9.0], [45.0, 5.0], [52.0, 2.0], [60.0, 0.0]];
-    pub const SATURATE: f32 = 1.2;
+    pub const LAYERS: [Layer; 4] = [Layer { blur: 1.5, solid_to: 0.62, gone_at: 1.0 }, Layer { blur: 4.0, solid_to: 0.44, gone_at: 0.82 }, Layer { blur: 10.0, solid_to: 0.28, gone_at: 0.64 }, Layer { blur: 22.0, solid_to: 0.12, gone_at: 0.46 }];
+    pub const RADIUS_AT: [[f32; 2]; 7] = [[0.0, 24.0], [8.0, 24.0], [18.0, 16.0], [29.0, 6.5], [41.0, 2.4], [52.0, 0.7], [64.0, 0.0]];
+    pub const SATURATE: f32 = 1.1;
     pub const TINT: [[f32; 2]; 3] = [[0.0, 0.46], [0.36, 0.3], [0.78, 0.0]];
 }
 pub mod meld {
@@ -185,7 +185,7 @@ pub mod chess {
     pub const DEPTH: f32 = 3.0;
     pub const PAUSE: f32 = 0.26;
     pub const LEAST: f32 = 0.52;
-    pub const GRID: f32 = 13.0;
+    pub const GRID: f32 = 9.0;
 }
 pub mod resize {
     #[allow(unused_imports)]

@@ -773,7 +773,7 @@ mod tests {
     /// never past its place.
     #[test]
     fn the_notice_comes_and_goes_on_the_glide() {
-        use violet::faceplate::tokens::glide;
+        use violet::faceplate::spring::{GLIDE_CLOSE, GLIDE_OPEN};
         wear(settings_from(&[]));
         let mut arcade = Arcade::new();
         let now = Instant::now();
@@ -781,20 +781,31 @@ mod tests {
         drop.to(1.0, true, 0.0, now);
         let n = Notice { heading: "Chess".into(), message: "is on Home as well", until: now + NOTICE, drop, leaving: false };
         assert_eq!(n.top(), -parts::NOTICE_HIGH, "above the screen at first");
-        assert!((n.drop.velocity() - 1.0 / glide::OPEN).abs() < 1e-3);
+        // from rest: under a tenth of the way at the first frame, nine tenths after one response
         let mut d = n.drop;
+        assert!(d.advance(now + Duration::from_millis(16)) < 0.1);
+        assert!(d.advance(now + Duration::from_secs_f32(GLIDE_OPEN)) >= 0.9);
         let mut most: f32 = 0.0;
+        let mut last: f32 = 0.0;
         for ms in (0..1000).step_by(8) {
-            most = most.max(d.advance(now + Duration::from_millis(ms)));
+            let v = d.advance(now + Duration::from_millis(ms));
+            assert!(v >= last, "{v} after {last}");
+            most = most.max(v);
+            last = v;
         }
         assert!(most <= 1.0 && !d.moving());
         arcade.notice = Some(Notice { drop: d, ..n });
         assert_eq!(arcade.notice.as_ref().unwrap().top(), parts::NOTICE_TOP);
-        // its time up, it leaves closing, and is gone once it is back in the island
+        // its time up, it leaves closing, from where it stands, and is gone once it is back in
+        // the island
         arcade.notice.as_mut().unwrap().until = now;
         assert!(arcade.advance(&[]));
+        let t1 = Instant::now();
         let n = arcade.notice.as_ref().unwrap();
-        assert!(n.leaving && n.drop.target == 0.0 && (n.drop.velocity() + 1.0 / glide::CLOSE).abs() < 0.05);
+        assert!(n.leaving && n.drop.target == 0.0 && n.drop.moving() && n.drop.value == 1.0);
+        let mut d = n.drop;
+        assert!(d.advance(t1 + Duration::from_secs_f32(GLIDE_CLOSE)) <= 0.1);
+        assert!(d.advance(t1 + Duration::from_secs_f32(2.0 * GLIDE_CLOSE)) == 0.0 && !d.moving());
         arcade.notice.as_mut().unwrap().drop.set(0.0);
         arcade.advance(&[]);
         assert!(arcade.notice.is_none());

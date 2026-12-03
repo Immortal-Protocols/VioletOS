@@ -263,12 +263,14 @@ impl Edge {
                     (wave.powi(5) * (1.0 - far).max(0.0).powf(0.7) * if row > 0 { 0.7 } else { 1.0 }, 1.0)
                 } else {
                     // what the voice was when it left the corner; the inner row a moment later
+                    // round 29: the inner rows reach nearly as far (0.04 less a row; was 0.12)
                     let lv = self.side[sd].ago(a / SPEED + row_f * 0.02);
-                    (smooth((lv * 1.3 - far - row_f * 0.12) / 0.2), 0.62 + 0.38 * (lv * 1.4).min(1.0))
+                    (smooth((lv * 1.3 - far - row_f * 0.04) / 0.2), 0.62 + 0.38 * (lv * 1.4).min(1.0))
                 };
                 // round 27: while it listens only the outer row is lit, on its side and on yours
-                // (yours in ink, at you::BRIGHT); the rows further in are only marked
-                if (row as f32) < edge_listening::ROWS {
+                // (yours in ink, at you::BRIGHT); the rows further in are only marked. Round 29:
+                // while the agent speaks every row of its side is lit, the voice running through
+                if (row as f32) < edge_listening::ROWS || (sd == 0 && self.phase == Phase::Speaking) {
                     let bright = if sd == 0 { edge_listening::BRIGHT } else { edge_listening::you::BRIGHT };
                     let here = bright * smooth((breath - far) / edge_listening::SOFT);
                     if here > want * glow {

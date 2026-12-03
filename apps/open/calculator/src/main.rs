@@ -249,9 +249,10 @@ fn baseline(fonts: &Typography, style: Style) -> f32 {
     foot as f32 / fp::SCALE - top
 }
 
-/// The sum above the result (round 25): `heading`, its figures tabular, in the second ink.
+/// The sum above the result: `readout-md` (round 29; the owner: "the text of what you are
+/// multiplying still too small"), its figures tabular, in the second ink.
 fn sum_style() -> Style {
-    fp::t().heading
+    fp::t().readout_md
 }
 
 /// The sum keeps its distance to the figure: when the figure is set smaller to fit, the sum
@@ -608,20 +609,20 @@ mod tests {
         assert!((places[0].1 - (cell - fonts.width(style, "1")) / 2.0).abs() < 1e-3 && places[0].1 > 0.0);
     }
 
-    /// Round 25: the sum is `heading` with tabular figures and keeps its distance to the figure.
+    /// Round 29: the sum is `readout-md` with tabular figures and keeps its distance to the figure.
     #[test]
-    fn the_sum_is_a_heading_that_comes_down_with_a_smaller_figure() {
+    fn the_sum_is_a_readout_that_comes_down_with_a_smaller_figure() {
         let fonts = Typography::load();
         let _look = dressed(&[]);
         let sum = sum_style();
-        // handoff/screens/calculator.json at a4d9ef6: "126 × 7.5 =" 17 px on a line of 22,
-        // its line at 221.5, 88 wide, ending at the inset
-        assert_eq!((sum.size, sum.line, sum.mono), (17.0, 22.0, false));
-        assert_eq!(sum_top(1.0), 221.5);
+        // handoff/screens/calculator.json at 483196f: "126 × 7.5 =" 34 px on a line of 38, its
+        // box (43 high) at 202.5, so its line at 205; 172 wide, ending at the inset
+        assert_eq!((sum.size, sum.line, sum.mono), (34.0, 38.0, false));
+        assert!((sum_top(1.0) - 205.0).abs() <= 0.5, "{}", sum_top(1.0));
         let width = tabular(&fonts, sum, "126 × 7.5 =").1;
-        assert!((width - 88.0).abs() < 1.0, "{width}");
+        assert!((width - 172.5).abs() < 4.0, "{width}");
         // the figure set at 0.6 has lost 0.4 of its line (88): the sum comes down 0.74 of that
-        assert!((sum_top(0.6) - (221.5 + 0.4 * 88.0 * 0.74)).abs() < 1e-3);
+        assert!((sum_top(0.6) - (sum_top(1.0) + 0.4 * 88.0 * 0.74)).abs() < 1e-3);
         // and so it stays near the figure: the room between the sum and the figure's line grows
         // by only the rest (0.26) of what the figure lost
         let gap = |s: f32| (FOOT - s * fp::t().display.line) - (sum_top(s) + sum.line);

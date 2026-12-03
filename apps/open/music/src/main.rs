@@ -102,6 +102,8 @@ fn main() {
     let events = violet::events().expect("no events");
     let fonts = Fonts::load();
     let mut frame = screen.canvas();
+    // the genres' marks, made before they are scrolled into view (marks.rs `warm`)
+    marks::warm(kit::module() + violet::faceplate::tokens::space::S4);
 
     // the days that name the tapes are the days of the city Settings has chosen
     tapes::set_city(violet::sys("get time.city").trim().parse().unwrap_or(0));

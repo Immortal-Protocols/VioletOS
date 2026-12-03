@@ -5,7 +5,7 @@
 //! amplifier, a safety pin, a boombox, a cassette, a hat, a saxophone ...; CC0). The owner,
 //! round 27: "you did a bad job at one to one translating the Locomo SVGs into the dotted
 //! design, try that again." Dots that are on or off cannot carry these drawings, so a dot has
-//! a size: every mark is 48 rows of 48 figures, 0 (no dot) to 9 (a full one, radius 0.46 of
+//! a size: every mark is GRID rows of GRID figures (40 from round 29), 0 (no dot) to 9 (a full one, radius 0.46 of
 //! the pitch), the design's own (os/data/genre-marks.json, handoff/data/genres.json), brought
 //! here by tools/genre_marks.py (marks_data.rs). On a genre's tile the mark is 85 across (pitch
 //! 1.77), drawn in the tile's ink as round dots whatever shape of dot Settings chooses (the
@@ -18,7 +18,7 @@
 //! A genre that is not one of the eighteen takes one of the six earlier station emblems
 //! (style.rs `station_emblem`), its dots all full.
 use crate::marks_data::{FULL, MARKS};
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{collections::HashMap, sync::{Arc, Mutex}};
 use violet::faceplate as fp;
 use violet::{Canvas, Color};
 
@@ -164,14 +164,42 @@ pub fn mask_of(figures: &Figures, side: usize) -> Mask {
     Mask { side, rows }
 }
 
-thread_local! {
-    /// The masks drawn so far, by genre and size in device pixels.
-    static MASKS: RefCell<HashMap<(usize, usize), Rc<Mask>>> = RefCell::new(HashMap::new());
+/// The masks drawn so far, by genre and size in device pixels: one store for the app, so the
+/// masks can be made on a thread of their own before they are needed (`warm`).
+static MASKS: Mutex<Option<HashMap<(usize, usize), Arc<Mask>>>> = Mutex::new(None);
+
+fn kept(index: usize, side: usize) -> Option<Arc<Mask>> {
+    MASKS.lock().ok()?.as_ref()?.get(&(index, side)).cloned()
 }
 
-/// The mask of genre `index` at `side` device pixels, drawn the first time it is asked for.
-pub fn mask(index: usize, side: usize) -> Rc<Mask> {
-    MASKS.with_borrow_mut(|all| all.entry((index, side)).or_insert_with(|| Rc::new(mask_of(&figures(index), side))).clone())
+fn keep(index: usize, side: usize, mask: Arc<Mask>) {
+    if let Ok(mut all) = MASKS.lock() {
+        all.get_or_insert_with(HashMap::new).insert((index, side), mask);
+    }
+}
+
+/// The mask of genre `index` at `side` device pixels, made the first time it is asked for.
+pub fn mask(index: usize, side: usize) -> Arc<Mask> {
+    if let Some(m) = kept(index, side) {
+        return m;
+    }
+    let m = Arc::new(mask_of(&figures(index), side));
+    keep(index, side, m.clone());
+    m
+}
+
+/// Make the masks of the eighteen genres at a tile's size on a thread of their own, when
+/// Music starts: made while a tile scrolled into view, each cost the scroll its frames (the
+/// owner's phone, 3 December: Music moved at about 50 a second, frames up to 64 ms late).
+pub fn warm(side: f32) {
+    let n = fp::px(side).max(1) as usize;
+    let _ = std::thread::Builder::new().name("marks".into()).spawn(move || {
+        for index in 0..MARKS.len() {
+            if kept(index, n).is_none() {
+                keep(index, n, Arc::new(mask_of(&figures(index), n)));
+            }
+        }
+    });
 }
 
 /// Draw the mark of genre `index` in a square `side` logical px at (x, y), in `color`.
@@ -197,7 +225,7 @@ mod tests {
         let all: Vec<_> = (0..18).map(figures).collect();
         for (i, a) in all.iter().enumerate() {
             let n = dots(a);
-            assert!((200..2304).contains(&n), "mark {i}: {n} dots");
+            assert!((150..GRID * GRID).contains(&n), "mark {i}: {n} dots");
             assert!(a.iter().flatten().all(|&c| c <= 9));
             for b in &all[i + 1..] {
                 assert_ne!(a, b);
@@ -212,12 +240,12 @@ mod tests {
 
     #[test]
     fn the_marks_are_the_design_s() {
-        // handoff/data/genres.json at a445383: Boom Bap's boombox, its handle at row 9 from
-        // column 11, and its first row of dots at row 13 (the top of the body)
+        // handoff/data/genres.json at 483196f (round 29, 40 x 40): Boom Bap's boombox, its
+        // handle the first row of dots, at row 8 from column 9, and the body's edge at row 13
         let boom = figures(7);
-        assert!(boom[..9].iter().flatten().all(|&c| c == 0));
-        assert_eq!(&boom[9][9..14], &[0, 0, 4, 5, 5]);
-        assert_eq!(&boom[14][..4], &[5, 8, 7, 7]);
+        assert!(boom[..8].iter().flatten().all(|&c| c == 0));
+        assert_eq!(&boom[8][9..14], &[7, 9, 9, 9, 9]);
+        assert_eq!(&boom[13][..2], &[6, 0]);
     }
 
     #[test]
@@ -236,12 +264,12 @@ mod tests {
 
     #[test]
     fn a_dot_is_as_large_as_its_figure() {
-        // one full dot and one of figure 3 in a mark 48 device px across (pitch 1): the full
+        // one full dot and one of figure 3 in a mark GRID device px across (pitch 1): the full
         // one covers about π 0.46², the small one a ninth of that
         let mut f = [[0u8; GRID]; GRID];
         f[10][10] = 9;
         f[20][20] = 3;
-        let m = mask_of(&f, 48 * 8);
+        let m = mask_of(&f, GRID * 8);
         let area = |r0: usize, c0: usize| -> f32 { (r0 * 8..r0 * 8 + 8).flat_map(|y| (c0 * 8..c0 * 8 + 8).map(move |x| (y, x))).map(|(y, x)| m.rows[y * m.side + x] as f32 / 255.0).sum::<f32>() / 64.0 };
         let full = core::f32::consts::PI * FULL * FULL;
         assert!((area(10, 10) - full).abs() < 0.03, "{}", area(10, 10));
@@ -253,9 +281,9 @@ mod tests {
     fn a_mask_is_made_once_per_size() {
         let a = mask(3, 170);
         let b = mask(3, 170);
-        assert!(Rc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(a.rows.len(), 170 * 170);
-        assert!(!Rc::ptr_eq(&a, &mask(3, 96)));
+        assert!(!Arc::ptr_eq(&a, &mask(3, 96)));
     }
 
     /// The marks as text, to look at: `cargo test -p music marks -- --ignored --nocapture`.
