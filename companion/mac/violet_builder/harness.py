@@ -217,6 +217,7 @@ class _Run:
         self.repairs = 0                            # repair rounds asked of the model
         self.disk: dict[Path, str] = {}             # app folder -> the source this build last wrote there
         self.before: dict[Path, dict | None] = {}   # app folder -> its files before this build touched it
+        self.additions = None                       # () -> what the person said since the build began, taken once
 
     def say(self, phase: str, attempt: int, detail: str) -> None:
         if self.cancel is not None and self.cancel.is_set():
@@ -265,6 +266,8 @@ class _App:
     reviews: int = 0             # times the model was asked which behaviours are missing
     missing: list[str] = field(default_factory=list)     # its last answer
     rewritten: bool = False      # written again from the start since the last review
+    missing_asked: bool = False  # the one round to add what the review found missing was spent
+    reviewed_again: bool = True  # False after that round: the review is asked once more
     untested: str = ""           # every test written for it was dropped as unable to run: why (a warning)
 
 
@@ -607,7 +610,8 @@ def _tests_of(text: str, app: _App, entry: dict) -> str:
 def _write_tests(run: _Run, app: _App, attempt: int) -> None:
     """The model's own rule tests for the brief's checks. Tests that use a name nobody defines (measured:
     a third of builds call a tap-point helper the app does not have) get one turn to define it."""
-    reply, entry = run.ask("tests", attempt, app.messages, prompts.TESTS_PROMPT, TESTS_TOKENS)
+    ask = prompts.EDIT_TESTS_PROMPT if app.mode == "edit" else prompts.TESTS_PROMPT
+    reply, entry = run.ask("tests", attempt, app.messages, ask, TESTS_TOKENS)
     tests = _tests_of(reply.text, app, entry)
     entry["parser"] = entry["parser"] or (f"{len(test_names(tests))} tests" if test_names(tests) else f"no tests: {reply.text.strip()[:200]!r}")
     app.tests = tests if test_names(tests) else ""
@@ -753,6 +757,7 @@ def _ratchet(app: _App, test_part: str) -> tuple[str, list[str]]:
 _QUOTED_RE = re.compile(r"(?<![A-Za-z0-9])'[^']{1,40}'(?![A-Za-z])|\"[^\"]{1,40}\"")
 _REFERS = ("the", "my", "that", "this", "our", "in", "to", "on", "of", "from",
            "change", "update", "edit", "fix", "modify", "tweak", "improve")
+_NEW = ("a", "an", "another", "new", "second", "different")
 _GENERIC = ("calculator", "tracker", "counter", "timer", "list", "game", "app", "notes", "simple", "quick")
 
 
@@ -775,7 +780,13 @@ def _existing_app(request: str, workspace: Path) -> tuple[str, str, str] | None:
         for phrase in phrases:
             for m in re.finditer(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", low):
                 lead = low[:m.start()].split()
-                if lead and lead[-1] in _REFERS and "like" not in lead[-2:] and "as" not in lead[-2:-1]:
+                if "like" in lead[-2:] or "as" in lead[-2:-1]:
+                    continue
+                if lead and lead[-1] in _REFERS:
+                    return name, title, main.read_text()
+                # The app's own whole title of two words or more ("make Stock Watch update by itself") is the
+                # app that is there, unless a new one is asked for ("a stock watch", "another stock watch").
+                if phrase == title.lower() and len(phrase.split()) >= 2 and (not lead or lead[-1] not in _NEW):
                     return name, title, main.read_text()
     return None
 
@@ -807,6 +818,7 @@ def build_app_local(
     on_event: Callable[[dict], None] | None = None,
     cancel: threading.Event | None = None,
     llm: Callable[..., Reply] | None = None,
+    additions: Callable[[], list[str]] | None = None,
 ) -> BuildResult:
     """Build (or change) a VioletOS app for `request` in `workspace` and return what happened.
 
@@ -824,6 +836,7 @@ def build_app_local(
         def llm(messages, *, max_tokens, effort, phase):
             return call_model(port, messages, model=model, max_tokens=max_tokens, effort=effort, cancel=cancel)
     run = _Run(llm, on_progress, on_event, cancel)
+    run.additions = additions
     app = _App(name=forced_name or "app", title=forced_title or "App", lang=chosen)
     best: dict = {}
     error = ""
@@ -880,7 +893,7 @@ def build_app_local(
     ok = bool(meta.get("path")) and not hard and not cancelled
     if not ok:
         _put_back(run, workspace, host_python)
-    elif app.mode == "staged":
+    elif app.mode == "staged" or (app.mode == "edit" and best.get("tests")):
         tests = app_dir / "tests.py"
         tests.write_text(best["tests"]) if best.get("tests") else tests.unlink(missing_ok=True)
     warnings = [PLAIN[f.kind] for f in fails] if ok else []
@@ -937,7 +950,14 @@ def _start_staged(run: _Run, app: _App, request: str, forced_name, forced_title)
         entry["parser"] = "notes" if reply.text.strip() else "empty"
         kit_doc = prompts.CARDS_KIT_REMINDER if app.kit else ""
     run.say("code", 0, f"Writing {app.title}.")
-    return _write_code(run, app, kit_doc + prompts.CODE_PROMPT.format(title=app.title), "code", 0, CODE_TOKENS)
+    # What the person went on to say while the brief was being worked out ("I like Meta and NVIDIA"):
+    # part of this app from its first line, not a change made to it afterwards.
+    said_since = [a.strip() for a in (run.additions() if run.additions else []) if a.strip()]
+    more = ("While you were deciding, the person added: " + " ".join(f'"{a}"' for a in said_since)
+            + " Include that.\n\n") if said_since else ""
+    if said_since:
+        run.trace.append({"phase": "additions", "parser": f"{len(said_since)} folded into the code turn"})
+    return _write_code(run, app, kit_doc + prompts.CODE_PROMPT.format(title=app.title, more=more), "code", 0, CODE_TOKENS)
 
 
 def _start_direct(run: _Run, app: _App, request: str, forced_name, forced_title, seed_code) -> str | None:
@@ -994,7 +1014,7 @@ def _check_and_repair(run: _Run, app: _App, best: dict, workspace: Path, host_py
     current: list[_Fail] = []      # what the last check found wrong with app.code as it is now
     checked: set[tuple[str, str]] = set()
     fence = "python" if app.lang == "python" else "rust"
-    for attempt in range(max_repairs + 1):
+    for attempt in range(max_repairs + 2):     # the last one is only for what the review found missing
         unusable = unusable + 1 if error else 0
         if error:
             fails, meta, counts = [_Fail("reply", error)], {}, {}
@@ -1005,15 +1025,15 @@ def _check_and_repair(run: _Run, app: _App, best: dict, workspace: Path, host_py
             if app.structured:
                 app.code = fix_structure(app.code)
             checked.add((app.code, app.tests))
-            if app.mode == "staged" and not app.tests_asked and lint_structure(app.code) is None:
+            if app.mode in ("staged", "edit") and app.structured and not app.tests_asked and lint_structure(app.code) is None:
                 app.tests_asked = True
                 _write_tests(run, app, attempt)
             fails, meta, counts = _check(run, app, workspace, host_python, extra_check)
             checked.add((app.code, app.tests))
             if app.mode == "staged" and not any(f.kind in HARD for f in fails):
-                if app.reviews == 0 or (app.rewritten and app.reviews < REVIEWS):
+                if app.reviews == 0 or (app.rewritten and app.reviews < REVIEWS) or not app.reviewed_again:
                     app.reviews += 1
-                    app.rewritten = False
+                    app.rewritten, app.reviewed_again = False, True
                     app.missing = _review(run, app, attempt)
                 if app.missing:
                     hollow = 2 * len(app.missing) > len(app.brief["behaviours"])     # most of what was asked for
@@ -1051,7 +1071,13 @@ def _check_and_repair(run: _Run, app: _App, best: dict, workspace: Path, host_py
         # behaviour the review found missing, and the last review of a hollow app stands.
         fail = next((f for f in fails if not (f.kind == "tests" and app.test_rounds >= TEST_ROUNDS)
                      and f.kind not in ("missing", "untested") and not (f.kind == "hollow" and app.reviews >= REVIEWS)), None)
-        if fail is None or fail.kind == "setup" or attempt == max_repairs or (unusable >= 2 and best.get("meta")):
+        if fail is None and not app.missing_asked and not error:
+            # Everything else passes and the review names a thing or two the app does not do (measured: a
+            # stock tracker that fetched prices on Refresh and never on opening): one round to add them,
+            # kept only if the app is no worse for it.
+            fail = next((f for f in fails if f.kind == "missing"), None)
+        if fail is None or fail.kind == "setup" or attempt > max_repairs or (attempt == max_repairs and fail.kind != "missing") \
+                or (unusable >= 2 and best.get("meta")):
             break               # passed, nothing the model can fix, out of rounds, or it keeps sending a fix that cannot be used
         app.test_rounds += fail.kind == "tests"
         asked = fail.kind
@@ -1065,6 +1091,9 @@ def _check_and_repair(run: _Run, app: _App, best: dict, workspace: Path, host_py
             if not error and app.messages[-1]["content"] == app.messages[-3]["content"]:
                 run.trace[-1]["parser"] = "the same code again"
                 break           # it answers a failure with what it wrote before: more rounds would be the same
+        elif fail.kind == "missing":
+            app.missing_asked, app.reviewed_again = True, False
+            error = _fix(run, app, attempt + 1, prompts.MISSING_PROMPT.format(failure=fail.text), REPAIR_TOKENS)
         elif app.mode == "staged" and fail.kind == "reply" and (not app.code.strip() or "cut off" in fail.text):
             ask = prompts.NO_CODE_PROMPT if not app.code.strip() else prompts.COMPACT_PROMPT.format(lines=350)
             error = _write_code(run, app, ask, "code", attempt + 1, CODE_TOKENS)
@@ -1074,7 +1103,7 @@ def _check_and_repair(run: _Run, app: _App, best: dict, workspace: Path, host_py
             app.tests, app.tests_asked = "", False
             failure = "It does not do most of what was asked. Missing:\n" + fail.text if fail.kind == "hollow" else fail.text
             error = _write_code(run, app, prompts.REGENERATE_PROMPT.format(failure=failure[:900]), "repair", attempt + 1, CODE_TOKENS)
-        elif app.mode == "staged" and fail.kind == "layout" and app.layout_rounds and not app.relaid \
+        elif app.mode in ("staged", "edit") and app.structured and fail.kind == "layout" and app.layout_rounds and not app.relaid \
                 and re.search(r"outside the 720x1600|painted over|overlap|over the header", fail.text):
             # One fix did not put things where they fit (measured: a 4-row key grid the model took for 2 rows,
             # nudged up 20 px a round; a keypad under a results panel, sent back four times with the same
@@ -1091,3 +1120,9 @@ def _check_and_repair(run: _Run, app: _App, best: dict, workspace: Path, host_py
             names = ", ".join(n for n in where if n != "main") or "draw"
             app.layout_rounds += fail.kind == "layout"
             error = _fix(run, app, attempt + 1, undone + ask.format(failure=fail.text, names=names), REPAIR_TOKENS)
+        said = [m["content"] for m in app.messages if m["role"] == "assistant"]
+        if len(said) >= 2 and said[-1] == said[-2]:
+            # Word for word what it sent before (measured: the same 123 characters four times, and the same
+            # layout fix twice): another round would be the same. Ship the best version there is.
+            run.trace.append({"phase": "repair", "attempt": attempt + 1, "parser": "the same reply again: stopped"})
+            break

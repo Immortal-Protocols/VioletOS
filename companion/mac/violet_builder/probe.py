@@ -43,7 +43,13 @@ def _no_network():
     def refuse(*_a, **_k):
         raise OSError("no network in the check run")
 
-    socket.socket = refuse
+    class NoSocket(socket.socket):
+        """Still a class, so ssl and http.client (which subclass socket.socket) import; it cannot be opened."""
+
+        def __init__(self, *_a, **_k):
+            refuse()
+
+    socket.socket = NoSocket
     socket.create_connection = refuse
 
 
@@ -378,7 +384,17 @@ def _told(found, drawn):
         boxes = [b for _, b in items if b]
         gone = [b for b in boxes if b[0] >= W or b[1] >= H or b[0] + b[2] <= 0 or b[1] + b[3] <= 0]
         severity += WEIGHT[rec["kind"]] * min(n, 4) + 2 * min(len(gone), 4)
-        if rec["kind"] == "outside" and len(boxes) > 1:
+        wide = max((b[2] for b in boxes), default=0) if rec["noun"] == "text" else 0
+        if rec["kind"] == "outside" and wide > W - 16:
+            # One text wider than the screen (measured: "Could not fetch: META, NVDA, ..." at 913 px, moved
+            # about for four rounds): where it is drawn is not the mistake, what it says is too long.
+            text = (f"{text.split(' is outside')[0]} is {wide} px wide, wider than the 720 px screen, so no position fits it. "
+                    f"Say less (about {max(8, int(680 / (0.5 * max(b[3] for b in boxes))))} characters fit across at this size: "
+                    "for a list of names show the first two and '+N more'), or split it "
+                    "over two lines, or use a smaller size. Fix the string where it is made, not the layout")
+            if n > 1:
+                text += f" ({n} texts from this line are like it)"
+        elif rec["kind"] == "outside" and len(boxes) > 1:
             total = max(drawn.get((rec["line"], rec["noun"]), 0), n)
             x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
             x1, y1 = max(b[0] + b[2] for b in boxes), max(b[1] + b[3] for b in boxes)

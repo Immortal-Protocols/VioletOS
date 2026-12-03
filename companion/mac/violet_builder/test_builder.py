@@ -57,6 +57,8 @@ class Script:
         self.calls.append({"phase": phase, "effort": effort, "ask": messages[-1]["content"], "turns": len(messages)})
         if phase == "review" and not self.by_phase.get("review"):
             return Reply(text="1. DONE: flip, the lights\n2. DONE: on_tap, New game")
+        if phase == "tests" and not self.by_phase.get("tests"):
+            return Reply(text="I have no tests to add.")
         got = self.by_phase[phase].pop(0)
         if isinstance(got, Exception):
             raise got
@@ -351,12 +353,56 @@ class StagedBuild(Workspace):
         self.assertIn("the left side is 3, the right side is 4", llm.asked("repair")[0]["ask"])
         self.assertEqual(len(llm.asked("repair")), harness.TEST_ROUNDS)
 
+    def test_what_was_said_during_the_brief_is_part_of_the_first_code_turn(self):
+        # Measured: "I like Meta, NVIDIA", "Anthropic", "SpaceX and Tesla" were three edit passes after the build.
+        said = [["I like Meta and NVIDIA", "and Tesla"]]
+        llm = Script(brief=[BRIEF], code=[code_reply(LIGHTS)], tests=[TESTS])
+        res = self.build("lights out please", llm, additions=lambda: said.pop() if said else [])
+        self.assertTrue(res.ok, res.error)
+        ask = llm.asked("code")[0]["ask"]
+        self.assertIn('the person added: "I like Meta and NVIDIA" "and Tesla"', ask)
+        self.assertEqual(said, [])
+
+    def test_text_too_long_for_the_screen_is_a_wording_mistake(self):
+        long = LIGHTS.replace('s.text_center(0, 290, 720, status', 's.text_center(0, 290, 720, "Could not fetch: " + ", ".join(["META", "NVDA", "TSLA", "AAPL", "MSFT", "GOOG", "AMZN"])')
+        llm = Script(brief=[BRIEF], code=[code_reply(long)], tests=[TESTS], repair=["```python\n" + LIGHTS + "```"])
+        res = self.build("lights out please", llm)
+        ask = llm.asked("repair")[0]["ask"]
+        self.assertIn("wider than the 720 px screen, so no position fits it", ask)
+        self.assertNotIn("count across again", ask)
+        self.assertTrue(res.ok, res.error)
+
+    def test_the_same_reply_twice_ends_the_repairs(self):
+        # Measured: the same 123 characters four times in a row, a round each.
+        high = LIGHTS.replace("s.text_center(0, 290, 720, status", "s.text_center(0, 150, 720, status")
+        llm = Script(brief=[BRIEF], code=[code_reply(high)], tests=[TESTS], repair=["```python\nimport violet\n```"] * 4)
+        res = self.build("lights out please", llm)
+        self.assertEqual(len(llm.asked("repair")), 2)
+        self.assertIn("the same reply again: stopped", [t.get("parser") for t in res.trace])
+
+    def test_app_that_goes_to_the_internet_by_itself_is_told_the_one_way(self):
+        # Measured: `import urllib.request` crashed the check run with a TypeError about code objects.
+        net = LIGHTS.replace("import violet\n", "import violet\nimport urllib.request\n", 1)
+        llm = Script(brief=[BRIEF], code=[code_reply(net)], tests=[TESTS], repair=["```python\n" + LIGHTS + "```"])
+        res = self.build("lights out please", llm)
+        self.assertTrue(res.ok, res.error)
+        self.assertIn("violet.https_request", llm.asked("repair")[0]["ask"])
+        self.assertIn("imports urllib", llm.asked("repair")[0]["ask"])
+
+    def test_check_run_refuses_the_network_without_breaking_imports(self):
+        import subprocess
+        code = ("import sys; sys.path.insert(0, %r); import probe; probe._no_network(); import ssl, http.client\n"
+                "try:\n    http.client.HTTPSConnection('example.com', timeout=1).request('GET', '/')\n"
+                "except OSError as e:\n    print('refused', e)") % str(Path(harness.__file__).parent)
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertIn("refused no network in the check run", out.stdout, out.stderr)
+
     def test_useless_fixes_stop_after_two(self):
         high = LIGHTS.replace("s.text_center(0, 290, 720, status", "s.text_center(0, 150, 720, status")
         llm = Script(brief=[BRIEF], code=[code_reply(high)], tests=[TESTS], repair=["```python\nN = 4\n```"] * 4)
         res = self.build("lights out please", llm)
         self.assertEqual(len([c for c in llm.calls if c["phase"] == "repair"]), 2)
-        self.assertIn("Fix them in draw and the layout constants", llm.calls[-2]["ask"])
+        self.assertIn("Fix them in draw, the layout constants", llm.calls[-2]["ask"])
         # A fix that came back unchanged is not asked for again in the same words: the screen is laid out again.
         self.assertTrue(llm.calls[-1]["ask"].startswith("That reply could not be used (The fix changed nothing). The screen is still drawn wrongly:"))
         self.assertIn("main.py line", llm.calls[-1]["ask"])
@@ -389,14 +435,27 @@ class StagedBuild(Workspace):
                       llm.calls[-3]["ask"])
         self.assertIn("Write the complete app again", llm.calls[-3]["ask"])
 
+    def test_colour_written_as_a_hex_string_becomes_the_number(self):
+        from violet_builder.linter import fix_structure
+        self.assertIn('ink=0xFFFFFFFF, bg=0xFF1A2B3C)', fix_structure(LIGHTS + "\ndef f(s):\n    s.text(0, 0, 'x', 40, ink=\"#FFFFFF\", bg='#1a2b3c')\n"))
+
     def test_one_missing_behaviour_is_a_warning_that_is_not_said(self):
         review = "**1. DONE**: flip\n2. MISSING: there is no New game button"
-        llm = Script(brief=[BRIEF], code=[code_reply(LIGHTS)], tests=[TESTS], review=[review])
+        llm = Script(brief=[BRIEF], code=[code_reply(LIGHTS)], tests=[TESTS], review=[review], repair=["It is there already."])
         res = self.build("lights out please", llm)
         self.assertTrue(res.ok, res.error)
-        self.assertEqual((res.warnings, res.repairs), (["it does not do everything yet"], 0))
+        self.assertEqual((res.warnings, res.repairs), (["it does not do everything yet"], 1))    # asked once, no more
         self.assertEqual(res.summary, "Lights Out is ready: a puzzle of lights to turn off.")
-        self.assertIn("New game deals a board (there is no New game button)", res.trace[-1]["error"])
+        self.assertIn("it does not yet do this:\n- New game deals a board (there is no New game button)", llm.asked("repair")[0]["ask"])
+
+    def test_missing_behaviour_is_added_in_one_round_and_reviewed_again(self):
+        review = "1. DONE: flip\n2. MISSING: there is no New game button"
+        fix = "```python\n" + LIGHTS[LIGHTS.index("def solved("):LIGHTS.index("def draw(")].replace("def solved(state):", "def solved(state):\n    state = dict(state)") + "```"
+        llm = Script(brief=[BRIEF], code=[code_reply(LIGHTS)], tests=[TESTS], review=[review, "1. DONE: flip\n2. DONE: New game"],
+                     repair=[fix])
+        res = self.build("lights out please", llm)
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual((res.warnings, res.repairs, len(llm.asked("review"))), ([], 1, 2))
 
     def test_model_error_after_a_good_build_keeps_it(self):
         wrong = TESTS.replace("== 3", "== 4")
@@ -935,6 +994,10 @@ class OtherBuilds(Workspace):
             "the 2048 game should have an undo button": "g2048",
             "in tic tac toe make X red": "tictactoe",
             "add a New Game button to timer": "timer",
+            "Make Tip Calculator just work out the tip automatically and remove the split button": "tipcalc",
+            "Klondike Solitaire needs bigger cards": "klondike",
+            "make another grocery list for my wife": None,
+            "build a tip calculator": None,
             "fix the solitaire game, I can't move cards from the waste": "klondike",
             "I want a timer I can add laps to": None,
             "a workout timer that lets me add rest in the middle": None,
@@ -1061,6 +1124,17 @@ class Protocol(unittest.TestCase):
         self.assertTrue(self.wait("done", 2)["ok"])
         s.handle({"cmd": "update", "id": 9, "instruction": "x"})
         self.assertEqual(self.wait("done", 3)["summary"], "I couldn't find that build to change.")
+
+    def test_several_updates_are_one_change(self):
+        self.gate.clear()
+        s = self.server()
+        s.handle({"cmd": "build", "id": 1, "request": "dice"})
+        self.wait("progress")
+        for more in ("two dice", "make them red", "and bigger"):
+            s.handle({"cmd": "update", "id": 1, "instruction": more})
+        self.gate.set()
+        self.wait("install")
+        self.assertEqual([b["request"] for b in self.builds], ["dice", "two dice Also: make them red Also: and bigger"])
 
     def test_update_while_the_phone_installs_is_made_and_sent_again(self):
         s = self.server()

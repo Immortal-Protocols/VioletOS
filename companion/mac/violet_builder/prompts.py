@@ -142,7 +142,8 @@ for e in violet.events(): ...         # e.down: finger down at e.x, e.y; e.focus
 for e in violet.events(timeout=0.5): ...   # e is None every 0.5 s without a touch (timers, animation)
 violet.save("key", value)             # small JSON value kept across restarts (key up to 16 characters, value up to 4 KiB)
 violet.load("key", default)
-status, body = violet.https_request("GET", url)   # needs "net" in caps; raises OSError when offline; body is bytes
+status, body = violet.https_request("GET", url)   # the ONLY way to the internet (no urllib, socket or requests); needs "net" in caps; raises OSError when offline; body is bytes
+violet.beep(freq=880, ms=120, volume=0.3)         # a short tone on the speaker. An alarm, a timer that ends or a reminder MUST sound: beep several times, and again on each tick while it rings
 
 Drawing rules:
 - Draw only inside x 0..720 and y 260..1600. The header owns everything above y=260.
@@ -258,7 +259,7 @@ A person said this to their phone's voice assistant:
 
 "{request}"
 
-Decide what app to build, following the system rules above. People ask vaguely and expect the real, complete thing: "solitaire" means playable Klondike with a stock, a waste whose top card can be played to a pile or a foundation, seven tableau piles whose face-down cards turn over as they are uncovered, runs or parts of runs that move together, empty piles that take only a king and four foundations, not a demo or a simplified model.
+Decide what app to build, following the system rules above. Anything the world decides (stock or crypto prices, weather, scores, exchange rates, news) is fetched from the internet by the app itself, on opening and on a Refresh button, with kind "net": never typed in by hand unless the person asks for that. The particular things the person names (their stocks, their cities, their items) are what the app starts with. People ask vaguely and expect the real, complete thing: "solitaire" means playable Klondike with a stock, a waste whose top card can be played to a pile or a foundation, seven tableau piles whose face-down cards turn over as they are uncovered, runs or parts of runs that move together, empty piles that take only a king and four foundations, not a demo or a simplified model.
 
 Reply with ONE ```json block and nothing else. Its keys:
 - "name": 1 to 12 characters, a-z and 0-9
@@ -283,7 +284,7 @@ Write the design notes for this app before any code, as plain text of at most 30
 No code yet.'''
 
 CODE_PROMPT = '''\
-Now write {title}. Follow the program structure exactly and implement every behaviour in full: no placeholders, no "TODO", no simplified rules. Output one ```python block with the complete main.py, starting with #!/bin/python3, and nothing else.'''
+{more}Now write {title}. Follow the program structure exactly and implement every behaviour in full: no placeholders, no "TODO", no simplified rules. Output one ```python block with the complete main.py, starting with #!/bin/python3, and nothing else.'''
 
 CONTINUE_PROMPT = '''\
 Your reply was cut off. Continue the python code from exactly where it stopped. The last complete line was:
@@ -299,17 +300,28 @@ Now write tests that would catch a wrong rule in the logic you just wrote: 5 to 
 - Test whole actions, not only yes/no helpers: most tests must call on_tap or the function that performs a complete move or update, then check the state after it. Include: an allowed action; a refused action that must leave the state unchanged; an action on several items at once if the app has one (a group, a run, a row, a whole list); what follows an action (score, turn, uncovered or new items, totals, win or end).
 Keep each test under 12 lines. Output one ```python block and nothing else.'''
 
+EDIT_TESTS_PROMPT = '''\
+Now write tests that would catch a wrong rule in the app as it is after that change: 4 to 6 functions named test_..., using plain assert statements, at least two of them about what was just changed. The app's names are already in scope: no imports, no draw, no main, no violet, no network. Only the names main.py defines exist: a helper a test needs is defined in this same block, above the tests.
+- Each test builds a state with new_state(), sets only the fields it needs to a position that can really happen in use, acts by calling on_tap or the function that performs a complete action, and asserts what must result. Above each assert put a comment naming the rule.
+Keep each test under 12 lines. Output one ```python block and nothing else.'''
+
 REPAIR_PROMPT = '''\
 The app failed a check:
 {failure}
 
 Find the cause in main.py and fix it. Reply with one ```python block holding ONLY the corrected top-level definitions (whole functions or constants, with their unchanged names), not the whole file. No explanation.'''
 
+MISSING_PROMPT = '''\
+The app runs and draws correctly, but it does not yet do this:
+{failure}
+
+Add it. Reply with one ```python block holding ONLY the top-level definitions that change or are new (whole functions or constants; main too if it changes), not the whole file. Change nothing else. No explanation.'''
+
 DRAWING_PROMPT = '''\
 The app draws some things wrongly:
 {failure}
 
-Fix them in {names} and the layout constants. Reply with one ```python block holding ONLY what changes: the whole corrected {names} and the constants whose values change. Do not begin with #!/bin/python3 or the imports and do not send functions that stay as they are: a reply that repeats the file is cut off before the part that matters. No explanation.'''
+Fix them in {names}, the layout constants, and any helper that works out a rectangle or a row's position (a number written inside such a helper is not changed by changing a constant). Reply with one ```python block holding ONLY what changes: the whole corrected {names}, such helpers, and the constants whose values change. Do not begin with #!/bin/python3 or the imports and do not send functions that stay as they are: a reply that repeats the file is cut off before the part that matters. No explanation.'''
 
 REPAIR_TESTS_PROMPT = '''\
 Some of your tests fail against your app:

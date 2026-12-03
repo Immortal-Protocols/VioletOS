@@ -54,6 +54,10 @@ def _sleep(seconds):
 
 
 time.time = time.monotonic = time.perf_counter = _now
+_localtime, _gmtime, _strftime = time.localtime, time.gmtime, time.strftime
+time.localtime = lambda secs=None: _localtime(_now() if secs is None else secs)     # an alarm reads the wall clock
+time.gmtime = lambda secs=None: _gmtime(_now() if secs is None else secs)
+time.strftime = lambda fmt, t=None: _strftime(fmt, time.localtime() if t is None else t)
 time.time_ns = time.monotonic_ns = time.perf_counter_ns = lambda: int(_now() * 1e9)
 time.sleep = _sleep
 random.seed(int(os.environ.get("VIOLET_PLAY_SEED", "7")))
@@ -70,6 +74,7 @@ class R:
     done = False
     home = False
     urls = []
+    beeps = 0
     written = []        # texts drawn since the last show()
     hidden = {}         # how much of each (by its place in `written`) later shapes cover, in pixels
     lost = []           # texts of the frame now on the screen that a later shape painted over: nobody ever saw them
@@ -159,7 +164,7 @@ class Screen(violet.Screen):
 
 def observe():
     sig = zlib.crc32(json.dumps(R.items).encode(), zlib.crc32(R.screen.fb) if R.screen is not None else 0)
-    return {"sig": f"{sig:08x}", "items": R.items, "shows": R.shows, "home": R.home, "urls": R.urls, "lost": R.lost}
+    return {"sig": f"{sig:08x}", "items": R.items, "shows": R.shows, "home": R.home, "urls": R.urls, "beeps": R.beeps, "lost": R.lost}
 
 
 def _pixel(x, y):
@@ -234,6 +239,13 @@ def https_request(method, url, body=b"", content_type="application/octet-stream"
 violet.Screen = Screen
 violet.events = events
 violet.https_request = https_request
+
+
+def _sound(*args, **kwargs):
+    R.beeps += 1
+
+
+violet.beep = violet.play = _sound
 violet.home = lambda: setattr(R, "home", True)
 
 

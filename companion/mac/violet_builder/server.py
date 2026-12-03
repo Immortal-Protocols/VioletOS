@@ -98,7 +98,14 @@ class Server:
         else:
             extra = dict(lang=job.lang)
         return self.build(request, self.workspace, port=self.port, model=self.model, host_python=self.host_python,
-                          cancel=job.cancel, on_event=lambda e: self.emit(ev="progress", id=job.id, **e), **extra)
+                          cancel=job.cancel, on_event=lambda e: self.emit(ev="progress", id=job.id, **e),
+                          additions=None if previous is not None else lambda: self._take_updates(job), **extra)
+
+    def _take_updates(self, job: Job) -> list[str]:
+        """What was asked for since the build began, for the build to include as it writes the app."""
+        with self.lock:
+            taken, job.updates[:] = list(job.updates), []
+        return taken
 
     def _work(self, job: Job, instruction: str | None) -> None:
         start = time.monotonic()
@@ -147,7 +154,9 @@ class Server:
                 with self.lock:
                     if not job.updates:
                         break
-                    instruction = job.updates.pop(0)
+                    # Everything asked for meanwhile is one change, not a pass each.
+                    instruction = " Also: ".join(job.updates)
+                    job.updates.clear()
                 changed = self._build(job, instruction, res)
                 if changed.ok or changed.cancelled:
                     res, note = changed, ""

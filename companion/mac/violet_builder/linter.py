@@ -105,7 +105,8 @@ def lint_and_fix_python(code: str, caps: list[str]) -> tuple[str, list[str], str
     caps_out = list(dict.fromkeys(caps))
     if "https_request" in fixed and "net" not in caps_out:
         caps_out.append("net")
-    if ("violet.beep(" in fixed or "violet.play(" in fixed) and "audio-out" not in caps_out:
+    if ("violet.beep(" in fixed or "violet.play(" in fixed
+            or re.search(r"(?m)^from\s+violet\s+import\b.*\b(beep|play)\b", fixed)) and "audio-out" not in caps_out:
         caps_out.append("audio-out")
 
     # 3. Fast AST syntax validation
@@ -126,6 +127,11 @@ def lint_and_fix_python(code: str, caps: list[str]) -> tuple[str, list[str], str
     except SyntaxError as exc:
         return fixed, caps_out, f"SyntaxError at line {exc.lineno}: {exc.msg}"
 
+    net = re.search(r"(?m)^\s*(?:import|from)\s+(urllib|requests|socket|http\.client|httpx|aiohttp|ssl)\b", fixed)
+    if net:
+        return fixed, caps_out, (f"main.py imports {net.group(1)}, which the phone does not allow. The only way to the internet is "
+                                 "status, body = violet.https_request(\"GET\", url) (body is bytes; it raises OSError when "
+                                 "offline). Remove that import and use violet.https_request.")
     return fixed, caps_out, None
 
 
@@ -186,7 +192,10 @@ def lint_structure(code: str) -> str | None:
 
 def fix_structure(code: str) -> str:
     """The two slips of the program structure that need no model turn: the event loop written under
-    `if __name__ == "__main__":` instead of in main(), and a main() that nothing calls."""
+    `if __name__ == "__main__":` instead of in main(), and a main() that nothing calls. And a colour
+    written as "#RRGGBB" (measured: a stock tracker's white button label, a crash and two repair
+    rounds): colours are numbers, so it becomes the number."""
+    code = re.sub(r"""(["'])#([0-9A-Fa-f]{6})\1""", lambda m: "0xFF" + m.group(2).upper(), code)
     try:
         tree = ast.parse(code)
     except SyntaxError:

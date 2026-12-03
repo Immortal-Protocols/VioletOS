@@ -245,15 +245,21 @@ def explore(app: App, read: Callable[[Play], set]) -> set:
             seen |= read(p)
         for x, y in p.targets((4, 6))[:50]:
             p.tap(x, y)
-            seen |= read(p)
+            seen |= read(p) | worked_out(p, read)
     with app.play() as p:
         rng = random.Random(6)
         for _ in range(80):
             if not p.alive:
                 break
             p.tap(*rng.choice(p.targets((4, 6))))
-            seen |= read(p)
+            seen |= read(p) | worked_out(p, read)
     return seen
+
+
+def worked_out(p: Play, read: Callable[[Play], set]) -> set:
+    """What the screen shows once its Calculate button is tapped, in an app that answers only then
+    (the local model built a tip calculator that clears its answer at every key)."""
+    return read(p) if p.alive and p.tap_text(r"calculate|compute|convert|work it out|^=$", exact=False) else set()
 
 
 def patch(p: Play, x: float, y: float, reach: int = 60) -> tuple:
@@ -1136,6 +1142,65 @@ def weather(app: App, r: Report) -> None:
         r.soft("shows the reading", {37.0, 98.6, 99.0, 98.0} & set(p.numbers()), f"numbers on the screen: {p.numbers()[:6]}")
 
 
+# One answer in the shapes the price services give (a chart, a quote list, a flat quote), and a CSV line.
+PRICES = {"chart": {"result": [{"meta": {"symbol": "META", "regularMarketPrice": 123.45, "previousClose": 120.0, "chartPreviousClose": 120.0},
+                                "indicators": {"quote": [{"close": [120.0, 123.45]}]}}], "error": None},
+          "quoteResponse": {"result": [{"symbol": s, "regularMarketPrice": 123.45, "regularMarketChange": 3.45,
+                                        "regularMarketChangePercent": 2.87} for s in ("META", "NVDA", "TSLA", "AAPL")]},
+          "Global Quote": {"01. symbol": "META", "05. price": "123.45", "09. change": "3.45", "10. change percent": "2.87%"},
+          "c": 123.45, "pc": 120.0, "price": 123.45, "close": 123.45, "symbol": "META"}
+PRICE_URL = r"financ|stock|quote|chart|ticker|symbol|stooq|price|market|equit|share"
+
+
+def stocks(app: App, r: Report) -> None:
+    """Prices are fetched, never typed in: an app with a pad for today's price is not a stock tracker."""
+    r.hard("asks for the network", re.search(r"^\s*caps\s*:.*\bnet\b", app.manifest, re.M), f"manifest: {app.manifest.strip()!r}")
+    with app.play() as p:
+        for x, y in p.targets((3, 4))[:6]:
+            p.tap(x, y)
+        p.idle(5)
+        r.hard("works offline", p.alive and len(p.texts()) >= 2, (p.error or "still on the screen")[-120:])
+    http = {"rules": [[".csv", "Symbol,Date,Time,Open,High,Low,Close,Volume\nMETA.US,2026-12-01,22:00:00,120,124,119,123.45,1000\n"]],
+            "default": json.dumps(PRICES)}
+    with app.play(http=http) as p:
+        p.idle(2)
+        opened = list(p.urls)
+        for pattern in (r"refresh|update|reload|fetch|get prices", ):
+            if not p.urls:
+                p.tap_text(pattern)
+        for x, y in p.targets((3, 4))[:6]:
+            if p.urls:
+                break
+            p.tap(x, y)
+        p.idle(5)
+        asked = [u for u in p.urls if re.search(PRICE_URL, u, re.I)]
+        r.hard("fetches prices", asked, f"requests: {p.urls[:2]}")
+        r.soft("fetches on opening", opened, "nothing was asked for until a tap")
+        r.soft("shows the price", 123.45 in p.numbers() or p.said(r"123\.45"), f"numbers on the screen: {p.numbers()[:6]}")
+        r.soft("starts with the stocks that were named", len({m.upper() for t in p.texts() for m in re.findall(r"META|NVDA|NVIDIA|TSLA|TESLA", t, re.I)}) >= 2,
+               f"on the screen: {p.texts()[:8]}")
+
+
+def alarm(app: App, r: Report) -> None:
+    """An alarm clock shows the time, may make sound, and rings: a silent alarm wakes nobody."""
+    r.hard("asks for sound", re.search(r"^\s*caps\s*:.*\baudio-out\b", app.manifest, re.M), f"manifest: {app.manifest.strip()!r}")
+    clock = r"\b\d{1,2}:\d{2}\b"
+    with app.play() as p:
+        r.hard("shows a time", p.said(clock), f"on the screen: {p.texts()[:8]}")
+        before = p.texts()
+        if not p.tap_text(r"\badd\b|new alarm|set alarm|^\+$|^set$"):
+            for x, y in p.targets((3, 4))[:4]:
+                p.tap(x, y)
+        p.tap_text(r"save|done|^ok$|^set$|set alarm|confirm")
+        r.hard("an alarm can be set", p.alive and (p.texts() != before or p.beeps), (p.error or "the screen did not change")[-120:])
+        for _ in range(24 * 60 + 5):        # a day and a bit, a minute at a time: an alarm set for any minute comes round
+            if p.beeps or not p.idle(60):
+                break
+        r.hard("survives a day", p.alive, (p.error or "")[-120:])
+        r.soft("rings", p.beeps, "a day went by without a sound")
+        r.soft("says it is ringing", not p.beeps or p.said(r"ring|wake|alarm!|dismiss|snooze|stop|time.s up"), f"on the screen: {p.texts()[:8]}")
+
+
 def snake(app: App, r: Report) -> None:
     arrows = {(0, -1): r"up|↑|\^|▲", (0, 1): r"down|↓|v|▼"}
 
@@ -1182,6 +1247,7 @@ class Ask:
     judge: Callable[[App, Report], None]
     split: str = "train"
     regions: int = 1        # how many separate places must answer a tap (a counter has one)
+    added: tuple = ()       # what the person adds while it is being built (the builder folds it into the app)
     lang: str = "python"    # what the builder chooses today (--list shows it; a Rust app is only checked to run): no ask is Rust now
 
 
@@ -1212,6 +1278,10 @@ ASKS: tuple[Ask, ...] = (
     Ask("eightball", "magic eight ball", eightball, "holdout"),
     Ask("breathing", "a breathing exercise app", breathing, "holdout", regions=0),
     Ask("doodle", "let me doodle with my finger", doodle, "holdout", regions=0),
+    # From a real session (December 2026): live data with names added while it was building, and an alarm that must sound.
+    Ask("stocks", "Build an app that tracks the prices of my favorite stocks", stocks, "holdout", regions=0,
+        added=("I like Meta, NVIDIA", "um and uh Tesla.")),
+    Ask("alarm", "Build me an alarm clock app", alarm, "holdout", regions=0),
 )
 BY_NAME = {a.name: a for a in ASKS}
 
@@ -1406,7 +1476,9 @@ def run(args) -> int:
             t0 = time.monotonic()
             more = {"built": False, "total_s": 0.0}
             try:
-                res = build_app_local(ask.said, work, port=args.build_port, host_python=args.host_python)
+                added = list(ask.added)
+                extra = dict(additions=lambda: [added.pop(0) for _ in list(added)]) if added else {}
+                res = build_app_local(ask.said, work, port=args.build_port, host_python=args.host_python, **extra)
                 more = dict(built=bool(res.ok), name=res.name, title=res.title, lang=res.lang, total_s=round(res.total_s, 1),
                             repairs=res.repairs, error=(res.error or "")[:300])
                 which, report, source = judge_built(ask, res, work, args.host_python) if res.ok else ("none", None, None)

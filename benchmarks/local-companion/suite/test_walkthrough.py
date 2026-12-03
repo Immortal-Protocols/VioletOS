@@ -72,13 +72,16 @@ APPS = sorted(f.stem for f in FIXTURES.glob("*.py"))
 # and anything that counts taps and remembers the count is a counter (the soft checks tell some of them apart).
 ALSO = {(ask, app) for ask in ("pushups", "water")
         for app in ("hollow_solitaire", "scoreboard", "tip", "scoreboard_undo", "flashcards_card", "intervals_settings",
-                    "scoreboard_players", "wrong_score_shared", "wrong_score_steal", "wrong_score_wipe")}
+                    "scoreboard_players", "wrong_score_shared", "wrong_score_steal", "wrong_score_wipe",
+                    "alarm")}       # its hour is a count that is kept
 # Leaks still open, found when the model-built apps joined the table: a shuffled deck answers like an eight ball, and
 # small whole numbers (a card's place in its deck, a timer's seconds) line up as a bill, a percent and a tip, or wander
 # like a die. Each is a judge to tighten; none may be added without saying so here.
 LEAKS = {("eightball", "flashcards_card"), ("tip", "flashcards_card"), ("tip", "intervals_settings"), ("dice", "intervals_settings")}
 # A history that gets a line at every tap and is saved is a list to a judge that cannot type into it (recent answers,
 # glasses drunk), and a tic tac toe that never says who won fails only a soft check.
+# Any app that fetches something is a weather app to a judge that only sees a request go out.
+LEAKS |= {("weather", "stocks")}
 LEAKS |= {(ask, app) for ask in ("grocery", "todo") for app in ("eightball_history", "water_history")} | {("tictactoe", "wrong_ttt_nowin")}
 # Wrong apps that a judge once passed, one or two per judge; each must stay failed. WALKTHROUGH_CROSS=1 runs the whole table.
 ONCE_PASSED = """solitaire=hollow_shuffler solitaire=hollow_solitaire pushups=crasher connect4=snake grocery=pushups dice=tip
@@ -115,7 +118,7 @@ _reports: dict = {}
 
 def judge_pair(pair):
     ask, app = pair
-    manifest = "caps: net\n" if app == "weather" else ""
+    manifest = {"weather": "caps: net\n", "stocks": "caps: net\n", "alarm": "caps: audio-out\n"}.get(app, "")
     return judge_python(BY_NAME[ask], FIXTURES / f"{app}.py", manifest=manifest, python=sys.executable)
 
 

@@ -92,6 +92,7 @@ class Play:
         self.hung = False
         self.home = False
         self.urls: list[str] = []
+        self.beeps = 0          # sounds the app has made
         self.lost: list[str] = []       # texts the frame on the screen drew and then painted over
         self.shows = 0
         self.steps = 0
@@ -140,6 +141,7 @@ class Play:
         self.changed = obs["sig"] != self.sig
         self.sig, self.items = obs["sig"], obs["items"]
         self.home, self.urls, self.shows, self.lost = obs["home"], obs["urls"], obs["shows"], obs.get("lost", [])
+        self.beeps = obs.get("beeps", 0)
 
     def _act(self, action: dict) -> bool:
         if self.ended:
