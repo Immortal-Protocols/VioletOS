@@ -248,7 +248,10 @@ enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 1
 // The 64-bit handsets (Moto G Pure and Fogona): 64 MiB, twelve 4 MiB slices
 // (an app's page tables for up to about 2 GiB, system/procmgr/process.rs
 // APP_KERNEL_BITS) after the process manager's own tables for the 2 GiB pool
-// (about 4 MiB). 64-bit QEMU the same, from the 64 MiB its kernel has at
+// (about 4 MiB). Fogona's process manager cuts every slice the 64 MiB
+// holds, 14 (proto.rs SLOTS): a browser alone runs eleven processes. More
+// needs a second untyped: seL4's boot objects sit at the top of the 128 MiB
+// at 0xf8000000, so no untyped there is larger than 64 MiB. 64-bit QEMU the same, from the 64 MiB its kernel has at
 // 0x70000000 (qemu64-memory.dts).
 #if VM_AARCH64
 enum { OPEN_KERNEL_BITS = 26 };
@@ -3477,9 +3480,13 @@ void root_main(seL4_BootInfo *bi) {
       // An Open Runtime fault stops open apps only: record it and suspend. A
       // just-installed catalog still rolls back, as for any other component.
       if (badge == 16 + OPEN_RT && source != 1) {
+        // The first fault's label and words are kept: the runtime's own stop
+        // after a fault it cannot contain (label 0) would hide them.
+        if (!open_fault[0] || seL4_MessageInfo_get_label(msg)) {
+          open_fault[1] = seL4_MessageInfo_get_label(msg);
+          for (unsigned i = 0; i < 4; i++) open_fault[2 + i] = seL4_GetMR(i);
+        }
         open_fault[0] = 0x544c4146; // "FALT"
-        open_fault[1] = seL4_MessageInfo_get_label(msg);
-        for (unsigned i = 0; i < 4; i++) open_fault[2 + i] = seL4_GetMR(i);
 #ifdef VIOLET_MOTO
         for (unsigned i = 0; i < 6; i++) ((volatile unsigned *)0x09202000)[40 + i] = open_fault[i];
 #endif

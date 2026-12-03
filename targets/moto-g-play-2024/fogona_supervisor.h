@@ -754,6 +754,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   p = fg_append_kv(dst, p, cap, "open_fault1  ", open_fault[1]);
   p = fg_append_kv(dst, p, cap, "open_fault2  ", open_fault[2]);
   p = fg_append_kv(dst, p, cap, "open_fault3  ", open_fault[3]);
+  p = fg_append_kv(dst, p, cap, "open_fault4  ", open_fault[4]);
+  p = fg_append_kv(dst, p, cap, "open_fault5  ", open_fault[5]);
 #ifdef FOGONA_WLAN_LOADER
   if (fg_wlan_status) {
     p = fg_append_kv(dst, p, cap, "radio_enter  ", fg_wlan_status->poll_enter);

@@ -22,7 +22,7 @@ pub mod proto;
 pub mod server;
 pub use crate::protocol::Message;
 
-/// Apps the Open Runtime can run at once (runtime/open/mod.rs MAX_APPS):
+/// Apps the Open Runtime can run at once (runtime/open/mod.rs QUOTA_APPS: apps, not their processes):
 /// every one keeps its floor of slots (slots.rs).
 pub const MAX_APPS: usize = 12;
 /// The Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).

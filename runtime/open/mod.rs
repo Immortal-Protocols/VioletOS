@@ -109,11 +109,19 @@ use pool::Kernel;
 use procmgr::Space;
 use sys::Object;
 
-/// The app table: the most apps that may run at once on any board. How many
-/// actually may is `Runtime::app_limit`, set at boot from the kernel memory
-/// slices that fit and what the pool holds (lifecycle::app_limit). Socket
-/// floors (slots.rs) are kept for this many. Fault badges are app << 12.
-pub const MAX_APPS: usize = 12;
+/// Apps the socket and name quotas are kept for (slots.rs floors, Radio's
+/// name questions; tools/test_net_layout.py checks they add up). An app is
+/// its owner, however many processes it runs.
+pub const QUOTA_APPS: usize = 12;
+/// The app table: the most processes that may run at once on any board. How
+/// many actually may is `Runtime::app_limit`, set at boot from the kernel
+/// memory slices that fit and what the pool holds (lifecycle::app_limit).
+/// Fault badges are app << 12. The Moto G Play has up to 16 (the process
+/// manager's SLOTS; 14 kernel slices fit today): a browser alone runs
+/// eleven (its own, and network, render, GPU, image, media, video and
+/// audio processes), and with twelve a new site's network process had no
+/// slot, so every page after a busy one failed to load.
+pub const MAX_APPS: usize = memory::proto::SLOTS;
 /// `wake`'s result for a thread in Wait::Page: an empty answer to its
 /// fault (no system call result is this).
 pub const PAGE_RESUME: i32 = i32::MIN;
@@ -1012,6 +1020,16 @@ impl Runtime {
         self.update_pressure(sys::now_ns());
         let Some(v) = self.victim(caller, 3) else { return false };
         self.close_for_memory(v, "low memory");
+        true
+    }
+
+    /// An app slot for a new process of app `caller`, the app in front:
+    /// close one app behind it (never one of its own, Home or the agent:
+    /// `candidates`), frozen ones first.
+    pub(crate) fn reclaim_slot(&mut self, caller: usize) -> bool {
+        self.update_pressure(sys::now_ns());
+        let Some(v) = self.victim(Some(caller), 3) else { return false };
+        self.close_for_memory(v, "the app in front needed its slot");
         true
     }
 
@@ -2570,6 +2588,18 @@ pub fn run() -> ! {
             rt.run()
         }
     }
+    let rt = boot();
+    contain::STATE.settle(rt as *mut Runtime as usize);
+    rt.run()
+}
+
+/// The runtime, made and moved to the heap for good, so a restart after a
+/// fault finds it (contain.rs). In a function of its own: `Runtime` is
+/// built on the stack (the app table alone is tens of KiB),
+/// and in `run`, which never returns, that copy stayed for the life of the
+/// process and left the serve loop too little of its 64 KiB stack.
+#[inline(never)]
+fn boot() -> &'static mut Runtime {
     Log::init();
     unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 128 * 8) };
     let mut rt = match Runtime::new() {
@@ -2609,8 +2639,5 @@ pub fn run() -> ! {
         _ if cores::BIG_FIRST && n >= 8 => log!("scheduling: {}, {} cores online (this process and the services that wait on it on core 1, the app in front on 4, its other processes on 2-3, Storage, Radio and others on 5-7)", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n),
         _ => log!("scheduling: {}, {} cores online (this process and the services on core 0, the app in front and its other processes on core 1, others on 2-{})", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n, n - 1),
     }
-    // On the heap for good, so a restart after a fault finds it (contain.rs).
-    let rt = alloc::boxed::Box::leak(alloc::boxed::Box::new(rt));
-    contain::STATE.settle(rt as *mut Runtime as usize);
-    rt.run()
+    alloc::boxed::Box::leak(alloc::boxed::Box::new(rt))
 }

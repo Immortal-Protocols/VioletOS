@@ -99,7 +99,7 @@ impl Runtime {
     /// front and its other processes, which take what the others do not need.
     fn net_apps(&self, i: usize) -> usize {
         let front = self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner));
-        super::MAX_APPS | if front { super::slots::FRONT } else { 0 }
+        super::QUOTA_APPS | if front { super::slots::FRONT } else { 0 }
     }
     /// The app (App::owner) app `i` is part of; forked children share it.
     fn owner_of(&self, i: usize) -> &str {
