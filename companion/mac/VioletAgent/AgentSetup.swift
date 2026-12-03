@@ -100,10 +100,10 @@ struct AgentModalPanel<Content: View>: View {
         }
         .padding(24)
         .frame(width: width)
-        .foregroundStyle(AgentGraphite.ink)
-        .tint(AgentGraphite.accent)
-        .environment(\.colorScheme, .dark)
-        .presentationBackground(AgentGraphite.background)
+        .foregroundStyle(TileWall.ink)
+        .tint(TileWall.ink)
+        .environment(\.colorScheme, .light)
+        .presentationBackground(TileWall.tile)
     }
 }
 
@@ -178,27 +178,17 @@ struct AdvancedAgentOptions: View {
     }
 }
 
-enum AgentGraphite {
-    static let background = Color(red: 0.096, green: 0.10, blue: 0.112)
-    static let panel = Color(red: 0.14, green: 0.145, blue: 0.161)
-    static let rule = Color.white.opacity(0.13)
-    static let gold = Color(red: 0.83, green: 0.67, blue: 0.34)
-    static let accent = Color(red: 0.58, green: 0.76, blue: 0.99)
-    static let flower = Color(red: 0.67, green: 0.55, blue: 0.96)
-    static let ink = Color(red: 0.92, green: 0.89, blue: 0.86)
-}
-
 struct VioletTitleMark: View {
     var body: some View {
         ZStack {
             ForEach(0..<5) { index in
-                Ellipse().fill(AgentGraphite.flower)
+                Ellipse().fill(TileWall.ink)
                     .frame(width: 6.5, height: 8)
                     .offset(y: -5)
                     .rotationEffect(.degrees(Double(index) * 72))
             }
             Circle()
-                .fill(AgentGraphite.background)
+                .fill(TileWall.ground)
                 .frame(width: 2.6, height: 2.6)
         }
         .frame(width: 21, height: 21)
@@ -212,78 +202,79 @@ struct AgentSetupView: View {
     let useIdea: (String) -> Void
 
     var body: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 18) {
-                VStack(alignment: .leading, spacing: 15) {
-                    Text("Make your first phone app")
-                        .font(.system(size: 33, weight: .bold))
-                        .tracking(-0.8)
+        TileWallRow(firstFraction: 0.61) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Make your first phone app")
+                    .font(.system(size: 37, weight: .medium))
+                    .tracking(-1.2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                if let phone = model.phone {
+                    Label(model.online ? "\(phone.name) connected" : "Paired with \(phone.name)",
+                          systemImage: model.online ? "checkmark.circle.fill" : "iphone")
+                        .font(.callout)
+                        .foregroundStyle(TileWall.muted)
+                } else {
+                    Button("Pair my phone") { model.scanning = true }
+                        .buttonStyle(TileWallButton(primary: true))
+                        .disabled(!model.pairingKeysAvailable)
+                    if !model.pairingKeysAvailable {
+                        Text("Violet couldn’t access its pairing keys.")
+                            .font(.caption)
+                            .foregroundStyle(TileWall.muted)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Try saying").font(.caption).foregroundStyle(TileWall.muted)
+                    Text("“\(sample.prompt)”")
+                        .font(.title3)
                         .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.isHeader)
-                    if let phone = model.phone {
-                        Label(model.online ? "\(phone.name) connected" : "Paired with \(phone.name)",
-                              systemImage: model.online ? "checkmark.circle.fill" : "iphone")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button("Pair my phone") { model.scanning = true }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
-                            .tint(AgentGraphite.accent)
-                            .disabled(!model.pairingKeysAvailable)
-                        if !model.pairingKeysAvailable {
-                            Text("Violet couldn’t access its pairing keys.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                        .accessibilityLabel("Example prompt: \(sample.prompt)")
+                    if model.phone != nil && model.canCompose {
+                        Button("Use this idea") { useIdea(sample.prompt) }
+                            .buttonStyle(TileWallButton())
                     }
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("Try saying").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        Text("“\(sample.prompt)”")
-                            .font(.title3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("Example prompt: \(sample.prompt)")
-                        if model.phone != nil && model.canCompose {
-                            Button("Use this idea") { useIdea(sample.prompt) }.buttonStyle(.borderless)
-                        }
-                    }
-                    .padding(.top, 8)
                 }
-                .frame(maxWidth: 445, alignment: .leading)
-
-                Image(systemName: "arrow.right")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
                 Spacer(minLength: 0)
-                examplePhone
-            }
-            .padding(.horizontal, 12)
-
-            HStack(spacing: 13) {
-                Button("Previous example", systemImage: "chevron.left") { move(-1) }
-                    .labelStyle(.iconOnly)
-                ForEach(FirstAppExample.allCases, id: \.self) { item in
-                    Button {
-                        sample = item
-                    } label: {
-                        Circle()
-                            .fill(sample == item ? AgentGraphite.accent : AgentGraphite.rule)
-                            .frame(width: 6, height: 6)
-                            .frame(width: 15, height: 22)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(item.title)
-                    .accessibilityAddTraits(sample == item ? .isSelected : [])
+                HStack(alignment: .bottom) {
+                    sample.glyph.frame(width: 55, height: 55)
+                    Spacer(minLength: 0)
+                    examplePicker
                 }
-                Button("Next example", systemImage: "chevron.right") { move(1) }
-                    .labelStyle(.iconOnly)
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(AgentGraphite.ink)
+            .padding(21)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(TileWall.tile, in: TileWall.shape)
+
+            examplePhone
+                .padding(18)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(TileWall.tile, in: TileWall.shape)
         }
-        .padding(.vertical, 10)
-        .frame(maxWidth: 750)
-        .frame(maxWidth: .infinity)
+    }
+
+    private var examplePicker: some View {
+        HStack(spacing: 5) {
+            Button("Previous example", systemImage: "chevron.left") { move(-1) }
+                .labelStyle(.iconOnly)
+            ForEach(FirstAppExample.allCases, id: \.self) { item in
+                Button {
+                    sample = item
+                } label: {
+                    Circle()
+                        .fill(sample == item ? TileWall.signal : TileWall.muted.opacity(0.56))
+                        .frame(width: 7, height: 7)
+                        .frame(width: 19, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(item.title)
+                .accessibilityAddTraits(sample == item ? .isSelected : [])
+            }
+            Button("Next example", systemImage: "chevron.right") { move(1) }
+                .labelStyle(.iconOnly)
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(TileWall.ink)
     }
 
     private var examplePhone: some View {
@@ -293,11 +284,10 @@ struct AgentSetupView: View {
                 Spacer()
                 Image(systemName: "battery.100percent").font(.system(size: 8))
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(TileWall.muted)
 
             Text(sample.title)
-                .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(AgentGraphite.ink)
+                .font(.system(size: 17, weight: .medium))
                 .padding(.top, 8)
             switch sample {
             case .plants:
@@ -314,29 +304,27 @@ struct AgentSetupView: View {
                 phoneRow("Toothbrush", icon: "square")
             }
             Spacer(minLength: 0)
-            Capsule().fill(AgentGraphite.ink.opacity(0.6))
+            Capsule().fill(TileWall.muted)
                 .frame(width: 40, height: 3)
                 .frame(maxWidth: .infinity)
         }
         .padding(11)
-        .frame(width: 152, height: 251)
-        .background(Color(red: 0.083, green: 0.091, blue: 0.11), in: RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.black, lineWidth: 3))
-        .padding(3)
-        .overlay(RoundedRectangle(cornerRadius: 23).strokeBorder(Color.white.opacity(0.4), lineWidth: 1))
+        .frame(width: 146, height: 236)
+        .background(TileWall.ground, in: RoundedRectangle(cornerRadius: 19))
+        .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(TileWall.ink, lineWidth: 2))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Example on a VioletOS phone: \(sample.title)")
     }
 
     private func phoneRow(_ title: String, icon: String) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: icon).foregroundStyle(AgentGraphite.accent)
+            Image(systemName: icon).foregroundStyle(TileWall.muted)
             Text(title)
             Spacer(minLength: 0)
         }
         .font(.system(size: 10, weight: .medium))
         .padding(7)
-        .background(AgentGraphite.panel, in: RoundedRectangle(cornerRadius: 6))
+        .background(TileWall.tile, in: RoundedRectangle(cornerRadius: 6))
     }
 
     private func scoreTile(_ title: String, score: Int) -> some View {
@@ -345,10 +333,9 @@ struct AgentSetupView: View {
             Text(score.formatted()).font(.title3.bold()).monospacedDigit()
             Image(systemName: "plus").font(.system(size: 8))
         }
-        .foregroundStyle(AgentGraphite.ink)
         .padding(5)
         .frame(maxWidth: .infinity)
-        .background(AgentGraphite.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
+        .background(TileWall.tile, in: RoundedRectangle(cornerRadius: 6))
     }
 
     private func move(_ offset: Int) {
@@ -360,6 +347,14 @@ struct AgentSetupView: View {
 
 private enum FirstAppExample: CaseIterable {
     case plants, score, packing
+
+    var glyph: TileWallGlyph {
+        switch self {
+        case .plants: .leaf
+        case .score: .score
+        case .packing: .checklist
+        }
+    }
 
     var title: String {
         switch self {
@@ -379,20 +374,15 @@ private enum FirstAppExample: CaseIterable {
 }
 
 struct GitHubSharingCard: View {
-    var pinned = false
     var dismiss: (() -> Void)?
 
     var body: some View {
         AgentSetupCard(title: "Share your app",
                        detail: "Publish your app’s code so others can find it and build on it.",
-                       pinned: pinned) {
-            GitHubSetupButton()
-            if let dismiss {
-                Button(action: dismiss) {
-                    Label("Dismiss GitHub suggestion", systemImage: "xmark").labelStyle(.iconOnly)
-                }
-                .buttonStyle(.borderless)
-            }
+                       glyph: .share,
+                       dismissLabel: "Dismiss GitHub suggestion",
+                       dismiss: dismiss) {
+            GitHubSetupButton(tileWall: true)
         }
     }
 }
@@ -400,28 +390,43 @@ struct GitHubSharingCard: View {
 struct AgentSetupCard<Actions: View>: View {
     let title: String
     let detail: String
-    let pinned: Bool
+    let glyph: TileWallGlyph
+    let dismissLabel: LocalizedStringKey
+    let dismiss: (() -> Void)?
     @ViewBuilder let actions: Actions
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.callout.weight(.semibold))
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Text(title)
+                    .font(.title3.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                if let dismiss {
+                    Circle().fill(TileWall.signal)
+                        .frame(width: 8, height: 8)
+                        .padding(.top, 6)
+                        .accessibilityHidden(true)
+                    Button(dismissLabel, systemImage: "xmark", action: dismiss)
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                }
             }
-            Spacer(minLength: 8)
-            actions
+            Text(detail)
+                .font(.callout)
+                .foregroundStyle(TileWall.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            HStack(alignment: .bottom, spacing: 8) {
+                glyph.frame(width: 43, height: 43)
+                Spacer(minLength: 0)
+                actions
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(AgentGraphite.panel, in: RoundedRectangle(cornerRadius: 11))
-        .overlay {
-            RoundedRectangle(cornerRadius: 11)
-                .strokeBorder(pinned ? AgentGraphite.gold : AgentGraphite.rule, lineWidth: pinned ? 1.5 : 1)
-                .allowsHitTesting(false)
-        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(TileWall.tile, in: TileWall.shape)
     }
 }
 
@@ -429,18 +434,16 @@ struct GitHubSetupButton: View {
     @ObservedObject private var accounts = CompanionAccounts.shared
     @State private var showingSetup = false
     @State private var signInMessage: String?
+    var tileWall = false
 
     var body: some View {
-        Button {
-            showingSetup = true
-        } label: {
-            if accounts.github.username != nil {
-                Label("GitHub connected", systemImage: "checkmark.circle")
+        Group {
+            if tileWall {
+                setupButton.buttonStyle(TileWallButton())
             } else {
-                Text("Set up GitHub")
+                setupButton.buttonStyle(.bordered)
             }
         }
-        .buttonStyle(.bordered)
         .sheet(isPresented: $showingSetup) {
             AgentModalPanel(title: accounts.github.username == nil ? "Set up GitHub" : "Share with GitHub") {
                 VStack(alignment: .leading, spacing: 10) {
@@ -465,6 +468,18 @@ struct GitHubSetupButton: View {
                 }
             }
             .task { await accounts.refreshGitHub() }
+        }
+    }
+
+    private var setupButton: some View {
+        Button {
+            showingSetup = true
+        } label: {
+            if accounts.github.username != nil {
+                Label("GitHub connected", systemImage: "checkmark.circle")
+            } else {
+                Text("Set up GitHub")
+            }
         }
     }
 
@@ -493,7 +508,7 @@ struct AgentModelStatusView: View {
             if model.backendKind == .rose || !model.roseReady {
                 Button("Details") { details.toggle() }
                     .buttonStyle(.borderless)
-                    .foregroundStyle(AgentGraphite.accent)
+                    .foregroundStyle(TileWall.ink)
                     .sheet(isPresented: $details) {
                         AgentModalPanel(title: "Local models") {
                             AgentModelDetailsView(model: model)
