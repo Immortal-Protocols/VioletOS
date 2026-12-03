@@ -584,9 +584,16 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     skip = set(skip) | {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
     apps = sorted((a for d in folders for a in d.iterdir()), key=lambda a: a.name)
     fonts = ROOT / "apps/lib/violet/fonts"
+    # each font with the outlines no system text reaches emptied (tools/font_trim.py): every
+    # application parses the outlines of the fonts it draws with when it starts
+    sys.path.insert(0, str(ROOT / "tools"))
+    from font_trim import trim as trim_font
     for asset in sorted(fonts.rglob("*")):
         if asset.is_file():
-            files[f"etc/fonts/{asset.relative_to(fonts)}"] = (asset.read_bytes(), 0o100444)
+            data = asset.read_bytes()
+            if asset.suffix == ".ttf":
+                data = trim_font(data)
+            files[f"etc/fonts/{asset.relative_to(fonts)}"] = (data, 0o100444)
     # Ship the handoff’s real neighbourhood as the default offline region.
     # A regional Lastbook import can replace it without changing the apps.
     map_file = os.environ.get("VIOLET_LASTBOOK_MAP", ROOT / "apps/lib/atlas/maps/kronberg.vmap")

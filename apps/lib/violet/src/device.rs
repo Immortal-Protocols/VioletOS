@@ -56,6 +56,7 @@ impl Screen {
         if map == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
+        crate::frame::start_mark("screen");
         Ok(Screen { file, pix: map as *mut u32 })
     }
 
@@ -90,6 +91,7 @@ impl Screen {
         }
         let _ = self.file.write_all(&bytes);
         crate::frame::presented();
+        crate::frame::start_mark("first frame");
     }
 
     /// Wait until the panel starts its next frame (SCREEN_IOC_WAIT_VSYNC);

@@ -4,6 +4,7 @@ mod clock;
 mod edit;
 mod pull;
 mod sheet;
+mod tremble;
 mod ui;
 
 use std::sync::mpsc;
@@ -273,6 +274,8 @@ fn main() {
     // already closed the search (os/shell.js: the edge goes back to Home's tiles).
     let mut edge: Option<(i32, i32, bool)> = None;
     let mut last_sound = Instant::now();
+    // edit mode: Home drawn once without the tremble, turned tile by tile each frame
+    let mut flat: Option<Canvas> = None;
     // the tiles' physics: thrown, and past the foot it gives and comes back (the top is the
     // way to search, so the tiles stop there)
     let mut grid = violet::faceplate::scroll::Scroller::new(grid_view(), 0.0);
@@ -294,6 +297,10 @@ fn main() {
         // Paint the latest finger position. Keep the release, next press or
         // lifecycle event in order, even when several moves arrive during a draw.
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
+        if event.is_ok() {
+            // something may change what Home shows: edit mode's still picture is drawn anew
+            flat = None;
+        }
         if matches!(&event, Ok(e) if e.kind == TOUCH_MOVE) && drag.as_ref().is_some_and(|d| d.moved) {
             while let Ok(next) = events.try_recv() {
                 if next.kind != TOUCH_MOVE {
@@ -774,9 +781,27 @@ fn main() {
         if !home.editing && !home.searching && drag.as_ref().is_some_and(|d| !d.moved && d.tile.is_some() && d.began.elapsed()>=Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64)){
             home.editing=true;s.pressed=None;println!("home: editing");draw(&mut c,&mut s,&home,&glance,&mut screen);
         }
+        if !home.editing || home.lifted.is_some() {
+            flat = None;
+        }
         if home.editing && home.lifted.is_none() && tremble.elapsed() >= DISPLAY_PERIOD{
             tremble=Instant::now();home.motion_ms=boot_at.elapsed().as_secs_f64()*1000.;
-            let tiles=Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32);home.draw(&mut c,&fonts,&s,tiles);screen.show(&c,tiles);
+            let tiles=Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32);
+            // the reference's tremble: Home drawn once still, every tile turned on its middle
+            // each frame (tremble.rs)
+            if flat.is_none() {
+                let mut still = Canvas::new(violet::W, violet::H);
+                home.still = true;
+                home.draw(&mut still,&fonts,&s,tiles);
+                home.still = false;
+                flat = Some(still);
+            }
+            if let Some(still) = flat.as_ref() {
+                let rects: Vec<Rect> = (0..s.apps.len()).filter_map(|i| home.tile_rect(i)).collect();
+                tremble::compose(&mut c, still, &rects, tiles, home.motion_ms, violet::faceplate::g().chassis);
+                home.draw_done(&mut c);
+            }
+            screen.show(&c,tiles);
         }
         if home.searching && pull.is_none() {
             // the keyboard's own time: delete repeats while held, the letter above the finger goes
@@ -796,6 +821,7 @@ fn main() {
             }
         }
         if !home.searching && !home.editing && s.sheet.is_none() {
+            let pictures_began = Instant::now();
             let before = home.motion_ms;
             home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
             let mut dirty = Rect::new(0, 0, 0, 0);
@@ -808,7 +834,11 @@ fn main() {
             }
             for i in 0..s.apps.len() {
                 let name = s.apps[i].name.clone();
-                let sounding = listen && s.running.contains(&s.apps[i].path());
+                // (only the applications whose picture moves with a sound tell one: Music and
+                // Recorder; asking every running application thirty times a second cost Home
+                // its frames after an app closed)
+                let tells = matches!(name.to_lowercase().as_str(), "music" | "recorder" | "locomo");
+                let sounding = listen && tells && s.running.contains(&s.apps[i].path());
                 let level = if sounding { violet::faceplate::sound_of(&name) } else { None };
                 let moved = match level {
                     Some(level) => {
@@ -825,6 +855,10 @@ fn main() {
                 }
             }
             screen.show(&c, dirty);
+            let took = pictures_began.elapsed();
+            if took > Duration::from_millis(12) {
+                println!("home: pictures took {} ms ({} running, area {}x{})", took.as_millis(), s.running.len(), dirty.width(), dirty.height());
+            }
         }
         if last_fetch.elapsed() > Duration::from_secs(if online { 3600 } else { 60 }) {
             last_fetch = Instant::now();

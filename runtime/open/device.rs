@@ -255,9 +255,62 @@ impl Shell {
     }
 }
 
+/// How the last open or close went, for the log (`tools/moto.py meter`): when it began, how
+/// many frames, the time drawing them, the gaps between them, the wait for a cold app.
+#[derive(Default, Clone, Copy)]
+struct MotionMeter {
+    began: u64,
+    frames: u32,
+    draw_ns: u64,
+    draw_max: u64,
+    last: u64,
+    gap_max: u64,
+    over: u32,
+    waited: u64,
+    first: u64,
+}
+
+impl MotionMeter {
+    fn frame(&mut self, at: u64, drew: u64) {
+        if self.frames == 0 {
+            self.first = at.saturating_sub(self.began);
+        } else {
+            let gap = at.saturating_sub(self.last);
+            self.gap_max = self.gap_max.max(gap);
+            if gap > 20_000_000 {
+                self.over += 1;
+            }
+        }
+        self.last = at;
+        self.frames += 1;
+        self.draw_ns += drew;
+        self.draw_max = self.draw_max.max(drew);
+    }
+    fn report(&self, what: &str) {
+        if self.frames == 0 {
+            return;
+        }
+        let span = self.last.saturating_sub(self.began);
+        let gaps = self.frames.saturating_sub(1).max(1) as u64;
+        crate::log!(
+            "{what}: movement {} frames in {} ms, first after {} ms (waited for the app {} ms), gap avg {:.1} max {:.1} ms, over 20 ms {}, draw avg {:.1} max {:.1} ms",
+            self.frames,
+            span / 1_000_000,
+            self.first / 1_000_000,
+            self.waited / 1_000_000,
+            (self.last.saturating_sub(self.began).saturating_sub(self.first)) as f64 / gaps as f64 / 1e6,
+            self.gap_max as f64 / 1e6,
+            self.over,
+            self.draw_ns as f64 / self.frames as f64 / 1e6,
+            self.draw_max as f64 / 1e6,
+        );
+    }
+}
+
 #[derive(Default)]
 pub struct Shell {
     motion: Option<super::app_motion::Motion>,
+    meter: MotionMeter,
     origin: Option<(u32,super::app_motion::Tile)>,
     pub dirty: bool,
     /// A touch counts only after the finger has been lifted since coming to the front.
@@ -853,6 +906,11 @@ impl Runtime {
     }
 
     /// Render Home under the foreground surface through the existing double-buffered display path.
+    /// An opening or closing is under way.
+    pub fn shell_moving(&self) -> bool {
+        self.shell.motion.is_some()
+    }
+
     pub fn motion_tick(&mut self, now: u64) {
         use super::app_motion::{W, H};
         let Some(mut motion) = self.shell.motion else { return };
@@ -873,7 +931,13 @@ impl Runtime {
         // A cold app may take longer than the whole spring to publish its first frame. The
         // movement starts at the tap all the same (os/shell.js open()): the tile's face grows,
         // and waits at the point where the app would begin to show through until it has drawn.
+        if self.shell.meter.began == 0 {
+            self.shell.meter = MotionMeter { began: now, ..Default::default() };
+        }
         if app.is_none() && motion.goal == 1.0 && !motion.dragging() && motion.p >= super::app_motion::FACE_ONLY {
+            if self.shell.meter.last != 0 {
+                self.shell.meter.waited += now.saturating_sub(self.shell.meter.last.max(self.shell.meter.began));
+            }
             motion.wait_for_surface(now);
             motion.retry_at(now);
             self.shell.motion = Some(motion);
@@ -889,13 +953,17 @@ impl Runtime {
             };
             // the tile's corner: 8 in every look (os/shell.js uses 8 / s0 whatever the look says)
             let corner = 16;
+            let t0 = sys::now_ns();
             render_motion(dst, app, home, &motion, band, corner);
             super::scanout::mark_dirty(0, band, W as u32, H as u32);
+            self.shell.meter.frame(now, sys::now_ns().saturating_sub(t0));
         }
         motion.dirty = false;
         motion.painted(now, period);
         if done {
             self.shell.motion = None;
+            self.shell.meter.report(if motion.goal == 0.0 { "close" } else { "open" });
+            self.shell.meter = MotionMeter::default();
             if motion.goal == 0.0 {
                 // Home is in front already when the close was decided by a release: show
                 // its own frame over the last drawing of the movement
@@ -1009,6 +1077,8 @@ impl Runtime {
         }
         if let Some(app) = next.and_then(|n| self.apps[n].as_mut()) {
             app.used_ns = now;
+            // opened: from now on it is running for Home
+            app.warm = false;
         }
         self.shell.motion = None;
         self.location.cancel();
@@ -1843,7 +1913,8 @@ impl Runtime {
             // its screen surface), in KiB. "@sys memory" over USB.
             Some("memory") => alloc::format!("{}\n", self.memory_report(i)),
             Some("running") => {
-                let paths: Vec<&str> = self.apps.iter().flatten().map(|a| self.started_as(&a.path)).collect();
+                // (an app warmed behind Home and never opened is not running for it)
+                let paths: Vec<&str> = self.apps.iter().flatten().filter(|a| !a.warm).map(|a| self.started_as(&a.path)).collect();
                 alloc::format!("{}\n", paths.join(" "))
             }
             // Live voice glow state from the Agent app (or USB diagnostics):

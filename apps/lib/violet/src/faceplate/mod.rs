@@ -128,24 +128,28 @@ pub struct Typography {
 macro_rules! handoff_face {
     ($name:literal) => {{
         #[cfg(feature = "image-fonts")]
-        let face = Face::from_bytes(
-            &std::fs::read(concat!("/etc/fonts/faceplate/", $name))
-                .expect(concat!("missing ", $name)),
-        );
+        let face = Face::named(concat!("/etc/fonts/faceplate/", $name), || {
+            std::borrow::Cow::Owned(std::fs::read(concat!("/etc/fonts/faceplate/", $name)).expect(concat!("missing ", $name)))
+        });
         #[cfg(not(feature = "image-fonts"))]
-        let face = Face::from_bytes(include_bytes!(concat!("../../fonts/faceplate/", $name)));
+        let face = Face::named(concat!("/etc/fonts/faceplate/", $name), || {
+            std::borrow::Cow::Borrowed(&include_bytes!(concat!("../../fonts/faceplate/", $name))[..])
+        });
         face
     }};
 }
 
 impl Typography {
     pub fn load() -> Self {
-        Self {
+        crate::frame::start_mark("fonts begin");
+        let me = Self {
             light: handoff_face!("SpaceGrotesk-Light.ttf"),
             regular: handoff_face!("SpaceGrotesk-Regular.ttf"),
             medium: handoff_face!("SpaceGrotesk-Medium.ttf"),
             mono: handoff_face!("GeistMono-Regular.ttf"),
-        }
+        };
+        crate::frame::start_mark("faceplate fonts");
+        me
     }
 
     fn face(&self, style: &Style) -> Face {

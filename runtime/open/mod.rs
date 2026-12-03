@@ -272,6 +272,9 @@ pub struct Thread {
 pub type FileRef = Rc<RefCell<device::OpenFile>>;
 
 pub struct App {
+    /// Started behind Home so that its first open is as quick as the next (`warm_tick`), and
+    /// not yet opened: Home does not count it as running.
+    pub warm: bool,
     pub pid: u32,
     pub name: String,
     pub path: String,
@@ -346,6 +349,9 @@ pub struct Runtime {
     pub scorer: guard::ScoreLink,
     pub sentinel: sentinel::Sentinel,
     pub last_touch_ns: u64,
+    /// When `warm_tick` looks next, and the apps it could not start.
+    warm_next: u64,
+    warm_failed: Vec<String>,
     /// When the last USB install block was taken (`usb_installs`): the
     /// runtime then polls every millisecond, so the next block is not held
     /// up by the 16 or 50 ms poll.
@@ -610,6 +616,8 @@ impl Runtime {
                 sentinel::Sentinel::new(crate::companion_key::COMPANION_KEY, id)
             },
             last_touch_ns: 0,
+            warm_next: 0,
+            warm_failed: Vec::new(),
             usb_install_ns: 0,
             tx_stats: (0..net::SLOTS).map(|_| None).collect(),
             last_sentinel: 0,
@@ -662,6 +670,50 @@ impl Runtime {
     /// The /apps/NAME a program running as `path` was started from (fs.rs).
     pub fn started_as<'a>(&self, path: &'a str) -> &'a str {
         self.fs.local().started_as(path)
+    }
+
+    /// Start Home's applications behind it, one at a time while nothing else happens, so that
+    /// the first open of each is as quick as the next (a cold start drew its first frame after
+    /// a quarter to half a second, and the opening waited for it). Only while Home is in front,
+    /// untouched for a second and a half, with no movement; one at a time, 0.4 s apart; only
+    /// into a free slot with another left over and room to spare in the pool: nothing is
+    /// closed for it. Such an app is not "running" for Home until it is opened.
+    fn warm_tick(&mut self, now: u64) {
+        /// Home's own applications (the Faceplate ones); a browser or a test is not warmed.
+        const WARM: [&str; 13] = ["music", "locomo", "notes", "settings", "recorder", "store", "calculator", "compass", "maps", "chess", "health", "pixels", "fingerid"];
+        if now < self.warm_next {
+            return;
+        }
+        self.warm_next = now + 400_000_000;
+        let Some(h) = self.home else { return };
+        if self.foreground != Some(h) || !self.focused || self.shell_moving() || trusted_ui::covers() {
+            return;
+        }
+        if now.saturating_sub(self.last_touch_ns) < 1_500_000_000 || self.apps[h].as_ref().is_none_or(|a| a.surface.as_ref().is_none_or(|s| !s.has_frame)) {
+            return;
+        }
+        let limit = self.app_limit.min(self.untypeds.len());
+        if self.apps[..limit].iter().filter(|a| a.is_none()).count() < 2 || self.pool.available() < 4 * RESERVE_PAGES {
+            return;
+        }
+        let running: Vec<String> = self.apps.iter().flatten().map(|a| String::from(self.started_as(&a.path))).collect();
+        let next = self.app_entries().into_iter().find(|p| {
+            let name = p.strip_prefix("/apps/").unwrap_or(p);
+            WARM.contains(&name) && !running.iter().any(|r| r == p) && !self.warm_failed.contains(p)
+        });
+        let Some(path) = next else { return };
+        match self.launch(&path, &[], None) {
+            Ok(i) => {
+                if let Some(app) = self.apps[i].as_mut() {
+                    app.warm = true;
+                }
+                log!("warmed {} behind Home", path);
+            }
+            Err(e) => {
+                log!("could not warm {}: {}", path, e);
+                self.warm_failed.push(path);
+            }
+        }
     }
 
     /// Start a program from the file system. Scripts name their interpreter
@@ -841,6 +893,7 @@ impl Runtime {
             used_ns: sys::now_ns(),
             life: Default::default(),
             sig: signal::Proc::new(0),
+            warm: false,
         };
         for _ in 0..3 {
             app.fds.push(Some(Rc::new(RefCell::new(device::OpenFile::new(device::Kind::Log, 2)))));
@@ -2048,6 +2101,7 @@ impl Runtime {
             self.gesture_tick(now);
             self.beam.tick();
             self.motion_tick(sys::now_ns());
+            self.warm_tick(now);
             self.flush_presents();
             self.location.tick(self.foreground.filter(|_| self.focused && !trusted_ui::covers()), now);
             // What the runtime drew itself this pass, through Display.

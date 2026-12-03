@@ -127,3 +127,19 @@ mod tests {
         assert!(next_after(5 * ms, 9_000 * ms) <= 9_000 * ms);
     }
 }
+
+/// How an application's start went, for the log: each step as it ends, counted from the
+/// first (the moment the application first used this library); the first frame ends it.
+pub fn start_mark(what: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.load(Ordering::Relaxed) {
+        return;
+    }
+    let t0 = *T0.get_or_init(std::time::Instant::now);
+    if what == "first frame" {
+        DONE.store(true, Ordering::Relaxed);
+    }
+    println!("start: {what} at {} ms", t0.elapsed().as_millis());
+}

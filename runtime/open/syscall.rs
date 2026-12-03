@@ -3689,6 +3689,7 @@ impl Runtime {
             frozen: None,
             used_ns: sys::now_ns(),
             life: Default::default(),
+            warm: false,
             sig,
         }
     }

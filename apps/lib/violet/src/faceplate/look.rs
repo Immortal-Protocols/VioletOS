@@ -444,7 +444,12 @@ pub const OWN_PRESETS: usize = 6;
 pub fn look() -> &'static Look {
     match current() {
         Some((_, look)) => look,
-        None => install(revision(), Look::of(read())),
+        None => {
+            crate::frame::start_mark("look begin");
+            let look = install(revision(), Look::of(read()));
+            crate::frame::start_mark("look");
+            look
+        }
     }
 }
 

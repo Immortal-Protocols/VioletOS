@@ -162,6 +162,8 @@ pub struct Home {
     pub cells: Vec<Cell>,
     pub layout: crate::edit::Layout,
     pub editing: bool,
+    /// Draw edit mode without each tile's own movement (tremble.rs turns them afterwards).
+    pub still: bool,
     pub lifted: Option<(String, i32, i32)>,
     pub over_remove: bool,
     pub index: bool,
@@ -183,6 +185,7 @@ impl Home {
             cells: Vec::new(),
             layout: crate::edit::Layout::load(),
             editing: false,
+            still: false,
             lifted: None,
             over_remove: false,
             index: false,
@@ -418,7 +421,7 @@ impl Home {
                 if lifted == Some(i) {
                     let (_, x, y) = self.lifted.as_ref().unwrap();
                     r = r.offset(x - r.x0, y - r.y0);
-                } else if self.editing {
+                } else if self.editing && !self.still {
                     let phase =
                         (self.motion_ms + i as f64 * 37.0) / (if i % 2 == 0 { 140. } else { 160. });
                     r = r.offset(0, (phase * std::f64::consts::PI).sin().round() as i32);
@@ -602,29 +605,35 @@ impl Home {
             );
             canvas.set_clip(previous.intersect(clip));
         }
-        if self.editing {
-            let remove = self
-                .lifted
-                .as_ref()
-                .is_some_and(|(id, _, _)| !crate::edit::protected(id));
-            let caption = if remove { "Remove" } else { "Done" };
-            let key = Self::done();
-            // red and "Remove" for as long as a tile is carried; larger with the finger over it
-            let grown = if remove && self.over_remove { key.inset(-fp::px(size::CONTROL_MD * 0.06)) } else { key };
-            fp::plate(canvas, grown, if remove { ground.fault } else { ground.strong });
-            self.fonts.label(
-                canvas,
-                fp::t().label,
-                caption,
-                (WIDTH - self.fonts.width(fp::t().label, caption)) / 2.,
-                key.y0 as f32 / fp::SCALE + (size::CONTROL_MD - fp::t().label.line) / 2.,
-                if remove { ground.on_fault } else { ground.on_strong },
-            );
+        if self.editing && !self.still {
+            self.draw_done(canvas);
         }
         if let Some(sheet) = &state.sheet {
             crate::sheet::draw_sheet(canvas, legacy_fonts, sheet);
         }
         canvas.set_clip(previous);
+    }
+
+    /// Edit mode's key at the foot, over the tiles: "Done", or red "Remove" for as long as a
+    /// tile is carried (larger with the finger over it). It does not tremble.
+    pub fn draw_done(&self, canvas: &mut Canvas) {
+        let ground = &fp::look().ground;
+        let remove = self
+            .lifted
+            .as_ref()
+            .is_some_and(|(id, _, _)| !crate::edit::protected(id));
+        let caption = if remove { "Remove" } else { "Done" };
+        let key = Self::done();
+        let grown = if remove && self.over_remove { key.inset(-fp::px(size::CONTROL_MD * 0.06)) } else { key };
+        fp::plate(canvas, grown, if remove { ground.fault } else { ground.strong });
+        self.fonts.label(
+            canvas,
+            fp::t().label,
+            caption,
+            (WIDTH - self.fonts.width(fp::t().label, caption)) / 2.,
+            key.y0 as f32 / fp::SCALE + (size::CONTROL_MD - fp::t().label.line) / 2.,
+            if remove { ground.on_fault } else { ground.on_strong },
+        );
     }
 
     fn ask(&self, count: usize) -> Rect {
