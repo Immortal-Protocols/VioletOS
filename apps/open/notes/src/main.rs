@@ -378,6 +378,9 @@ struct Notes {
     kb_on: bool,
     /// Where the foot of the list or the note stood in the last frame drawn.
     drawn_foot: Option<f32>,
+    /// The list, or a long note, as it moves on its own (fp::scroll: thrown, past an end and
+    /// back, caught by a finger).
+    flow: fp::scroll::Scroller,
 }
 
 impl Notes {
@@ -404,6 +407,7 @@ impl Notes {
             pane: None,
             kb_on: false,
             drawn_foot: None,
+            flow: fp::scroll::Scroller::new(1.0, 0.0),
         }
     }
 
@@ -501,6 +505,29 @@ impl Notes {
     fn most_scroll(&self) -> f32 {
         let (top, foot) = self.frame(self.typing && self.page == Page::List).window;
         (Self::list_height(&self.bars()) - (foot - top)).max(0.0)
+    }
+
+    /// The window of what scrolls on this page, and how far it scrolls at most.
+    fn flow_range(&self) -> (f32, f32) {
+        match self.page {
+            Page::List => {
+                let (top, foot) = self.frame(self.typing).window;
+                (foot - top, self.most_scroll())
+            }
+            Page::Edit(_) => {
+                let (_, top, foot) = page(self.up());
+                (foot - top, self.most_text_scroll())
+            }
+        }
+    }
+
+    /// The page takes where the moving list stands now.
+    fn take_flow(&mut self) {
+        let at = self.flow.offset();
+        match self.page {
+            Page::List => self.scroll = at,
+            Page::Edit(_) => self.text_scroll = at,
+        }
     }
 
     fn most_text_scroll(&self) -> f32 {
@@ -695,7 +722,7 @@ impl Notes {
             Page::Edit(_) => page(self.up()).2,
         };
         let was = self.drawn_foot.replace(foot);
-        let alone = self.keys.moving() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating();
+        let alone = self.keys.moving() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating() && !self.flow.moving() && self.down.is_none();
         let was = was.filter(|_| alone)?;
         // (from a little above, for the caret and the last line's descenders)
         let top = fp::px(was.min(foot) - fp::t().heading.line).max(0);
@@ -825,6 +852,11 @@ impl Notes {
         }
         // the keyboard rises and falls by itself; the key and the layers that end at it follow
         dirty |= self.sync_keyboard();
+        if self.flow.moving() && self.down.is_none() {
+            self.flow.step(now);
+            self.take_flow();
+            dirty = true;
+        }
         if self.keys.moving() {
             self.keys.advance(now);
             dirty = true;
@@ -857,6 +889,7 @@ impl Notes {
     fn wait(&self) -> Option<Duration> {
         let moving = self.swipe.animating()
             || self.keys.moving()
+            || self.flow.moving()
             || self.typing != self.kb_on
             || self.pane.as_ref().is_some_and(|p| !p.held)
             || self.notice.as_ref().is_some_and(|n| n.drop.moving());
@@ -998,7 +1031,19 @@ impl Notes {
                 self.pressed = self.press_at(x, y);
                 let edge = matches!(self.page, Page::Edit(_)) && x < gesture::EDGE_WIDTH && y >= TOP;
                 let scroll = if self.page == Page::List { self.scroll } else { self.text_scroll };
-                self.down = Some(Down { x, y, scroll, moved: false, scrolling: false, edge });
+                // a list that is still moving is caught where it is; that touch presses nothing
+                let (view, most) = self.flow_range();
+                self.flow.resize(view, most);
+                if !self.flow.moving() {
+                    self.flow.set(scroll);
+                }
+                let caught = self.flow.down(y, Instant::now());
+                self.down = Some(Down { x, y, scroll, moved: caught, scrolling: false, edge });
+                if caught {
+                    self.pressed = None;
+                    self.swiped = None;
+                    return true;
+                }
                 if self.page == Page::List && self.pressed != Some(Press::Undo) {
                     let (top, foot) = self.frame(self.typing).window;
                     let target = self.hits.iter().copied().find(|(_, r)| y >= top && y < foot && r.contains(px, py));
@@ -1044,10 +1089,9 @@ impl Notes {
                             down.scrolling = true;
                         }
                         self.swiped = None;
-                        match self.page {
-                            Page::List => self.scroll = (from - dy).clamp(0.0, self.most_scroll()),
-                            Page::Edit(_) => self.text_scroll = (from - dy).clamp(0.0, self.most_text_scroll()),
-                        }
+                        let _ = (from, dy);
+                        self.flow.moved(y, Instant::now());
+                        self.take_flow();
                     }
                 }
                 true
@@ -1055,6 +1099,11 @@ impl Notes {
             TOUCH_UP => {
                 let Some(down) = self.down.take() else { return false };
                 let held = self.pressed.take();
+                if down.scrolling {
+                    // let go: the list goes on, or springs back from past an end
+                    self.flow.up(Instant::now());
+                    self.take_flow();
+                }
                 if let Some(pane) = self.pane.as_mut() {
                     // where its momentum points decides: past half the width it leaves
                     let speed = Self::pane_speed(&pane.trail);
