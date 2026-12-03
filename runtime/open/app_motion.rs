@@ -99,7 +99,26 @@ const FLICK_RISE: f32 = 4.0 * PX_MM;
 const FAR: f32 = 64.0 * tokens::device::HANDSET.scale;
 const CARRY: f32 = 0.099;
 
-// ---- the window held (SBHomeGestureSwitcherModifier, from an app)
+// ---- the window held
+
+/// Which window the finger holds. The owner, 3 December, on round four's iPhone card: swipe
+/// home "is now more reliable, which is great, but the animation was better" in the morning's
+/// build (5804372): the window on its own opening path toward its tile, its foot one to one under
+/// the finger, the tile's face coming in as it shrinks, Home lit behind it, and one spring on that
+/// path carrying the finger's speed into the tile. That is the window again (`Mode::Follow`),
+/// with round four's recognition (`touch`, `decide`). Built with `--cfg swipe_card`: round
+/// four's card (SBHomeGestureSwitcherModifier, below), kept to compare.
+const SWIPE_CARD: bool = cfg!(swipe_card);
+/// The morning's window at its smallest on its path: about its tile.
+const SMALLEST: f32 = 0.02;
+/// At its smallest the window no longer follows the finger: a throw there reaches the tile in at
+/// most this (s), from rest it settles.
+const LAST_REACH: f32 = 0.04;
+/// The throw into the tile is the finger's speed over its last 50 ms, its lift counted where it
+/// was last (the morning's: a finger held still before it lets go throws nothing).
+const RECENT: u64 = 50_000_000;
+
+// ---- round four's card (SBHomeGestureSwitcherModifier, from an app; SWIPE_CARD)
 
 /// The finger's travel for the whole of the scale (`_distanceYToMaxTranslation`: H/2 −
 /// round(−0.2·H) = 0.7·H): the window's scale is 1 − rise / TRAVEL.
@@ -283,6 +302,38 @@ impl Tile {
         let scale = lerp(self.w as f32 / W as f32, 1.0);
         let visible = lerp(self.visible(), H as f32).min(H as f32);
         lerp(self.y as f32, 0.0) + visible * scale
+    }
+
+    /// The `p` at which the app's foot has risen `rise` rows from the bottom of the glass: the
+    /// app follows the finger one to one (it ran ahead of the finger, or fell behind it, by
+    /// as much as the tile was low or high on Home). Below the glass's foot it gives way, a
+    /// quarter as much.
+    pub fn p_for_rise(self, rise: f32) -> f32 {
+        if rise <= 0.0 {
+            return (1.0 - rise / H as f32 * 0.25).min(1.04);
+        }
+        let want = H as f32 - rise;
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        if self.foot_at(lo) >= want {
+            return SMALLEST;
+        }
+        for _ in 0..24 {
+            let mid = (lo + hi) / 2.0;
+            if self.foot_at(mid) < want {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        ((lo + hi) / 2.0).max(SMALLEST)
+    }
+
+    /// How far the app's foot has risen at `p`.
+    pub fn rise_at(self, p: f32) -> f32 {
+        if p > 1.0 {
+            return -(p - 1.0) * H as f32 * 4.0;
+        }
+        H as f32 - self.foot_at(p)
     }
 
     /// The app on the opening's path at `p` (0 the tile, 1 the glass): os/shell.js place().
@@ -543,6 +594,19 @@ impl Contact {
         d > JUMP as f32 && d * 1e9 > JUMP_SPEED * now.saturating_sub(self.last_t) as f32
     }
 
+    /// The finger's speed into the tile as the morning's window took it (device px a second, y,
+    /// down positive): from its report RECENT before the last to its lift, counted where it was
+    /// last, so a finger that stood still before it let go throws nothing.
+    fn throw(&self, lift: u64) -> f32 {
+        let lift = lift.max(self.last_t);
+        let from = (0..self.count).find(|&k| lift.saturating_sub(self.samples[k].2) <= RECENT).unwrap_or(self.count.saturating_sub(1));
+        let (_, y, t) = self.samples[from];
+        if lift <= t {
+            return 0.0;
+        }
+        (self.last.1 - y) as f32 * 1e9 / (lift - t) as f32
+    }
+
     /// The finger's speed (device px a second, x and y, down positive): the least-squares line
     /// through its reports over the last 1/24 s, at least 8 ms of them. `lift`: it let go then,
     /// counted where it was last if it had stood still before (STILL).
@@ -783,8 +847,12 @@ impl Flight {
 
 #[derive(Clone, Copy)]
 enum Mode {
-    /// On the opening's path (a tap's opening, a band hold's closing): `p` on its spring.
+    /// On the opening's path (a tap's opening, a band hold's closing, a swipe let go): `p` on its
+    /// spring.
     Path,
+    /// Held by the finger on that path (the morning's window, `SWIPE_CARD` false): `p` puts its
+    /// foot under the finger, from where it was (`initial`) when the finger took it.
+    Follow { initial: f32 },
     /// Held by the finger.
     Held(Track),
     /// Let go.
@@ -903,6 +971,13 @@ impl Motion {
     /// `released` picks the back spring over the opening's for a goal of 1.
     pub fn retarget(&mut self, goal: f32, released: bool, now: u64) {
         let now = now.max(self.stepped);
+        if let Mode::Follow { .. } = self.mode {
+            // (held on its path: it turns from where it stands, from rest)
+            self.mode = Mode::Path;
+            self.initial = self.p;
+            self.initial_velocity = 0.0;
+            self.elapsed = 0.0;
+        }
         if let Mode::Path = self.mode {
             let velocity = self.velocity();
             self.contact = None;
@@ -951,6 +1026,7 @@ impl Motion {
                 Card::path(self.tile, self.p + self.velocity() * h).less(Card::path(self.tile, self.p)).scaled(1.0 / h)
             }
             Mode::Held(t) => t.speed(now, t.v),
+            Mode::Follow { .. } => Card::ZERO,
             Mode::Flight(f) => {
                 let h = 0.002;
                 f.at(f.t).0.less(f.at((f.t - h).max(0.0)).0).scaled(1.0 / h)
@@ -961,7 +1037,7 @@ impl Motion {
     /// The window as it is drawn now.
     fn current(&self) -> Card {
         match self.mode {
-            Mode::Path => Card::path(self.tile, self.p),
+            Mode::Path | Mode::Follow { .. } => Card::path(self.tile, self.p),
             _ => self.card,
         }
     }
@@ -998,6 +1074,7 @@ impl Motion {
     pub fn cover_p(&self) -> f32 {
         match self.mode {
             Mode::Path => self.reveal.map_or(self.p, |(_, r)| r.min(self.p)),
+            Mode::Follow { .. } => self.p,
             _ => self.card.a,
         }
     }
@@ -1013,6 +1090,8 @@ impl Motion {
     pub fn draw_deadline(&self, now: u64) -> Option<u64> {
         let held_still = match self.mode {
             Mode::Held(t) => !t.catching(now) && !t.settling(now),
+            // (the morning's window is drawn where a report put it: a frame only when one moved it)
+            Mode::Follow { .. } => true,
             _ => false,
         };
         let idle = self.shows_app() && self.retry.is_none();
@@ -1052,7 +1131,7 @@ impl Motion {
 
     /// A finger came down in the strip (or the margin above it): undecided until it moves.
     pub fn grab(&mut self, x: i32, y: i32, now: u64) {
-        if let Mode::Held(_) = self.mode {
+        if let Mode::Held(_) | Mode::Follow { .. } = self.mode {
             // a contact whose lift never came: the window goes back from where it is (and this
             // contact may catch it)
             self.retarget(1.0, true, now);
@@ -1095,7 +1174,7 @@ impl Motion {
     /// window goes back to its app, never home; nothing else of the contact happens.
     pub fn cancel(&mut self, now: u64) {
         if self.contact.take().is_some() {
-            if let Mode::Held(_) = self.mode {
+            if let Mode::Held(_) | Mode::Follow { .. } = self.mode {
                 self.retarget(1.0, true, now);
             }
         }
@@ -1165,6 +1244,14 @@ impl Motion {
             self.hold(&c, now);
             return Edge::Began;
         }
+        if let (Mode::Follow { initial }, Drag::Vertical { from_y, .. }) = (self.mode, c.drag) {
+            // the app's foot under the finger: where it was when the finger took it, and as far
+            // again as the finger has risen since
+            let rise = self.tile.rise_at(initial) - (y - from_y) as f32;
+            let p = self.tile.p_for_rise(rise).clamp(SMALLEST, 1.04);
+            self.dirty |= p != self.p;
+            self.p = p;
+        }
         if let Mode::Held(mut t) = self.mode {
             let v = c.velocity(None);
             t.off_x += (x - was_x) as f32 * follow(-t.v.1);
@@ -1182,6 +1269,24 @@ impl Motion {
     /// the speed it had (CATCH).
     fn hold(&mut self, c: &Contact, now: u64) {
         let Drag::Vertical { from_y, .. } = c.drag else { return };
+        if !SWIPE_CARD {
+            // the morning's window: it stops where it is (an opening, a swipe going back) and its
+            // foot follows the finger from there, already for the report that made it the gesture
+            let initial = match self.mode {
+                Mode::Path | Mode::Follow { .. } => self.p,
+                _ => self.card.a.clamp(SMALLEST, 1.0),
+            };
+            self.mode = Mode::Follow { initial };
+            let rise = self.tile.rise_at(initial) - (c.last.1 - from_y) as f32;
+            self.p = self.tile.p_for_rise(rise).clamp(SMALLEST, 1.04);
+            self.goal = 1.0;
+            self.released = false;
+            self.reveal = None;
+            self.landing = 0.0;
+            self.dirty = true;
+            self.stepped = now.max(self.stepped);
+            return;
+        }
         let moving = !matches!(self.mode, Mode::Path) || self.p < 1.0 || self.goal != 1.0;
         let was = self.current();
         let was_v = if moving { self.card_speed(now) } else { Card::ZERO };
@@ -1217,6 +1322,9 @@ impl Motion {
     pub fn release(&mut self, now: u64) -> bool {
         let Some(c) = self.contact.take() else { return false };
         let Drag::Vertical { peak, .. } = c.drag else { return false };
+        if let Mode::Follow { .. } = self.mode {
+            return self.let_go_on_path(&c, peak, now);
+        }
         let Mode::Held(t) = self.mode else { return false };
         let d = decide(&c, peak, now);
         self.decided = Some(d);
@@ -1230,6 +1338,43 @@ impl Motion {
         // the movement after the finger has its own grid, from the release's frame: the drag's
         // frames came only as the finger moved, and on their grid the first frames after the
         // release stood up to a refresh and a half apart (25 ms on the phone)
+        self.phase = None;
+        self.next_draw = None;
+        d.home
+    }
+
+    /// The morning's window let go: home or back as `decide` says, on one spring along its path
+    /// from where it stands, the finger's speed turned into the path's (rows a second into p a
+    /// second where it is), so its foot goes on at the finger's speed. True: home.
+    fn let_go_on_path(&mut self, c: &Contact, peak: i32, now: u64) -> bool {
+        let d = decide(c, peak, now);
+        self.decided = Some(d);
+        let speed = c.throw(now);
+        let now = now.max(self.stepped);
+        let rise = self.tile.rise_at(self.p);
+        let mut per_row = self.tile.p_for_rise(rise + 1.0) - self.tile.p_for_rise(rise);
+        // At its smallest (the finger has gone on above the foot of a tile low on Home) the app no
+        // longer follows the finger, and its speed read through it was 0: there it goes on at the
+        // finger's speed as the whole way home measures it (the foot from the glass's to the
+        // tile's), so a flick lands within four frames, and a finger held still lets it settle.
+        let smallest = self.p <= SMALLEST + 1e-4;
+        if smallest {
+            per_row = -1.0 / (H as f32 - self.tile.foot_at(0.0)).max(EDGE as f32);
+        }
+        self.mode = Mode::Path;
+        self.initial = self.p;
+        self.initial_velocity = -speed * per_row;
+        if smallest {
+            let most = self.p / LAST_REACH;
+            self.initial_velocity = self.initial_velocity.clamp(-most, most);
+        }
+        self.goal = if d.home { 0.0 } else { 1.0 };
+        self.released = true;
+        self.landing = 0.0;
+        self.elapsed = 0.0;
+        self.stepped = now;
+        self.dirty = true;
+        // the movement after the finger has its own grid, from the release's frame
         self.phase = None;
         self.next_draw = None;
         d.home
@@ -1303,7 +1448,7 @@ impl Motion {
     pub fn look(&self, corner: i32) -> Look {
         let tile = self.tile;
         let (card, rect, rounded) = match self.mode {
-            Mode::Path => {
+            Mode::Path | Mode::Follow { .. } => {
                 let rect = tile.at(self.p);
                 (Card::path(tile, self.p), rect, tile.cut_corner(rect, self.p, corner))
             }
@@ -1320,13 +1465,16 @@ impl Motion {
         };
         let u = ((self.cover_p() - FACE_ONLY) / (FACE_GONE - FACE_ONLY)).clamp(0.0, 1.0);
         let cover = ((1.0 - u * u * (3.0 - 2.0 * u)) * 256.0) as u32;
+        // On its path (an opening, the morning's window held and let go) Home stays lit and the
+        // tile stays where it is to land on; round four's card dims Home and leaves a hole.
+        let on_path = matches!(self.mode, Mode::Path | Mode::Follow { .. });
         let a = card.a.clamp(0.0, 1.0);
-        let dim = a * (DIM * card.s.min(1.0)).max(DIM_LEAST);
+        let dim = if on_path { 0.0 } else { a * (DIM * card.s.min(1.0)).max(DIM_LEAST) };
         let keep = 32 - round(dim * 32.0).clamp(0, 32) as u32;
-        let away = rect != tile;
-        // (a swipe's window only: an opening's grows out of the face, and the app it shows is
+        let away = rect != tile && !on_path;
+        // (a swipe's card only: an opening's grows out of the face, and the app it shows is
         // still drawing its first frames)
-        let swiped = !matches!(self.mode, Mode::Path);
+        let swiped = !on_path;
         Look {
             rect,
             corner: rounded,
@@ -1350,6 +1498,8 @@ impl Motion {
                 self.p = card.a;
                 return false;
             }
+            // (the morning's window is where the reports put it)
+            Mode::Follow { .. } => return false,
             Mode::Flight(f) => return self.fly_on(f, now),
             Mode::Path => {}
         }
@@ -2089,6 +2239,7 @@ mod tests {
         assert_eq!(m.goal, 1.0, "a slow short drag goes back");
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn the_foot_is_under_the_finger_wherever_the_tile_is() {
         // (was the_app_follows_the_finger_one_to_one_wherever_its_tile_is, which let a tile low
@@ -2133,6 +2284,7 @@ mod tests {
         }
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn the_point_under_the_finger_stays_under_it() {
         for x0 in [60, 360, 660] {
@@ -2150,6 +2302,7 @@ mod tests {
         }
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn the_card_follows_the_finger_sideways() {
         // slowly: one to one
@@ -2182,6 +2335,7 @@ mod tests {
         assert!((m.card.cx - was - 30.0).abs() <= 2.0, "{}", m.card.cx - was);
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn pushing_down_grows_the_card_about_its_centre() {
         let mut m = opened();
@@ -2275,11 +2429,159 @@ mod tests {
         Tile { x: 368, y: 1300, w: 328, h: 160 },
         Tile { x: 368, y: -120, w: 328, h: 330 },
     ];
+    // ---- the morning's window (the default; round four's card: --cfg swipe_card)
+
+    #[cfg(not(swipe_card))]
+    #[test]
+    fn the_window_follows_the_finger_one_to_one_wherever_its_tile_is() {
+        for tile in [Tile { x: 24, y: 160, w: 672, h: 330 }, Tile { x: 368, y: 1300, w: 328, h: 160 }, Tile::fallback()] {
+            let mut m = Motion::opened(1, tile, 0);
+            m.grab(360, 1590, 0);
+            m.moved(360, 1582, 8_000_000);
+            for (k, y) in [1500, 1300, 1000, 700].iter().enumerate() {
+                m.moved(360, *y, 16_000_000 * (k as u64 + 2));
+                let rise = m.tile.rise_at(m.p);
+                let want = (1582 - y) as f32;
+                // a tile high on Home: its foot reaches where the finger is; one low on Home is
+                // reached once the app is that small
+                assert!((rise - want).abs() < 0.5 || m.p <= SMALLEST + 1e-4, "tile {:?}: rise {rise} for {want}", (tile.y, tile.h));
+            }
+        }
+    }
+    #[cfg(not(swipe_card))]
+    #[test]
+    fn the_window_lands_exactly_in_its_tile_and_never_past_it() {
+        for tile in TILES {
+            for (steps, dy, dt) in [(4u64, 60, 12_000_000u64), (20, 14, 16_000_000), (40, 12, 30_000_000)] {
+                let mut m = Motion::opened(1, tile, 0);
+                let at = swipe(&mut m, steps, dy, dt);
+                assert_eq!(m.goal, 0.0);
+                let fr = frames(&mut m, at);
+                let (last, done) = *fr.last().unwrap();
+                assert!(done && last == 0.0 && m.landed(), "lands: {fr:?}");
+                assert!(fr.iter().all(|&(p, _)| p >= 0.0), "never smaller than its tile: {fr:?}");
+                // the frame it lands on is the first at its tile
+                assert_eq!(fr.iter().position(|&(p, _)| p == 0.0), Some(fr.len() - 1));
+                assert_eq!(m.look(16).rect, tile, "its exact place");
+                // a close takes about as long as iPhone's: under half a second from the release
+                assert!(fr.len() <= 30, "{} frames", fr.len());
+            }
+        }
+    }
+    #[cfg(not(swipe_card))]
+    #[test]
+    fn the_window_keeps_the_fingers_speed_into_its_tile_without_a_jump() {
+        for tile in TILES {
+            let mut m = Motion::opened(1, tile, 0);
+            m.grab(360, 1590, 0);
+            let mut last = m.p;
+            let mut step = 0.0f32;
+            for k in 1..=10u64 {
+                m.moved(360, 1590 - k as i32 * 30, k * 16_666_667);
+                step = last - m.p;
+                last = m.p;
+            }
+            m.release(10 * 16_666_667 + 2_000_000);
+            m.advance(11 * 16_666_667);
+            let first = last - m.p;
+            assert!(first > 0.0 && first < step * 2.0 + 0.01, "the first frame after the release goes on as the finger did: {first} after {step}");
+        }
+    }
+    #[cfg(not(swipe_card))]
+    #[test]
+    fn under_the_window_home_stays_lit_and_its_tile_in_place() {
+        // the morning's window: no dimming, no hole, never sampled small, the tile's face coming in
+        let tile = TILES[1];
+        let mut m = Motion::opened(1, tile, 0);
+        m.ground = Some(0xffe0_dfd8);
+        m.at_home = true;
+        m.grab(360, 1590, 0);
+        let mut faces = Vec::new();
+        for k in 1..=24u64 {
+            m.moved(360, 1590 - k as i32 * 30, k * 16_666_667);
+            let look = m.look(16);
+            assert_eq!(look.keep, 32, "Home lit");
+            assert_eq!(look.hole, None, "the tile stays to land on");
+            assert!(!look.small && !look.small_soon, "sampled whole");
+            faces.push(look.cover);
+        }
+        assert!(faces.first() == Some(&0) && faces.last() == Some(&256), "the face comes in as it shrinks: {faces:?}");
+        assert!(faces.windows(2).all(|w| w[1] >= w[0]), "{faces:?}");
+    }
+    #[cfg(not(swipe_card))]
+    #[test]
+    fn a_window_dragged_back_down_glides_back_without_a_jump_or_a_swing() {
+        for tile in TILES {
+            // up, then back down before the finger lifts
+            let mut m = Motion::opened(1, tile, 0);
+            m.grab(360, 1590, 0);
+            let ys = [1560, 1480, 1380, 1300, 1340, 1420, 1500];
+            let mut step = 0.0f32;
+            for (k, y) in ys.iter().enumerate() {
+                let was = m.p;
+                m.moved(360, *y, 16_666_667 * (k as u64 + 1));
+                step = m.p - was;
+            }
+            let at = 16_666_667 * ys.len() as u64 + 3_000_000;
+            let before = m.p;
+            m.release(at);
+            assert_eq!(m.goal, 1.0);
+            assert!(m.went_back());
+            let fr = frames(&mut m, at);
+            // no jump: the first frame goes on at about the finger's last step, no further
+            assert!(fr[0].0 - before <= step * 1.3 + 0.005, "no jump: {before} then {} (the finger's step {step})", fr[0].0);
+            let mut was = before;
+            for &(p, _) in &fr {
+                assert!(p >= was - 1e-6 && p <= 1.0, "straight back, never past the glass: {fr:?}");
+                was = p;
+            }
+            assert_eq!(fr.last().unwrap().0, 1.0);
+            assert!(fr.len() <= 30, "back within half a second: {}", fr.len());
+            assert!(m.shows_app());
+        }
+    }
+    #[cfg(not(swipe_card))]
+    #[test]
+    fn a_flick_past_a_low_tile_keeps_its_speed_and_lands_at_once() {
+        // the finger rises above the foot of a row low on Home: the app is at its smallest under
+        // it, and the flick's speed must not be lost there
+        let tile = TILES[2];
+        let mut m = Motion::opened(1, tile, 0);
+        let at = swipe(&mut m, 4, 60, 12_000_000);
+        assert!(m.p <= SMALLEST + 1e-4 && m.goal == 0.0, "{}", m.p);
+        let fr = frames(&mut m, at);
+        assert!(fr.len() <= 5 && m.landed(), "a flick lands within five frames: {fr:?}");
+        // easing in: each frame a smaller step than the last, the first no jump from rest
+        let mut was = m.tile.at(SMALLEST).y;
+        let mut last_step = i32::MAX;
+        for &(p, _) in &fr {
+            assert!(p >= 0.0);
+            let y = m.tile.at(p).y;
+            assert!(y - was <= last_step && y - was <= 14, "{fr:?}");
+            last_step = y - was;
+            was = y;
+        }
+    }
+    #[cfg(not(swipe_card))]
+    #[test]
+    fn a_window_pushed_down_comes_back_up_to_its_place() {
+        let mut m = opened();
+        m.grab(360, 1560, 0);
+        m.moved(360, 1540, 10_000_000);
+        m.moved(360, 1599, 30_000_000);
+        assert!(m.p > 1.0);
+        m.release(60_000_000);
+        let fr = frames(&mut m, 60_000_000);
+        assert!(fr.iter().all(|&(p, _)| p >= 1.0), "{fr:?}");
+        assert_eq!(fr.last().unwrap().0, 1.0);
+    }
+
     /// Every tile an app may go home into: those, one on the bottom row, and the middle.
     fn all_tiles() -> Vec<Tile> {
         TILES.iter().copied().chain([Tile { x: 24, y: 1420, w: 328, h: 160 }, Tile { x: 368, y: 1100, w: 328, h: 330 }, Tile::fallback()]).collect()
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn the_app_lands_exactly_in_its_tile_on_contact_and_never_past_it() {
         for tile in all_tiles() {
@@ -2312,6 +2614,7 @@ mod tests {
         }
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn the_release_keeps_every_parts_speed() {
         for tile in all_tiles() {
@@ -2336,6 +2639,7 @@ mod tests {
         }
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn a_cancelled_swipe_glides_back_without_a_jump_or_a_swing() {
         for tile in all_tiles() {
@@ -2369,6 +2673,7 @@ mod tests {
         }
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn a_flick_into_a_low_tile_flies_without_a_jump() {
         // (was a_flick_past_a_low_tile_keeps_its_speed_and_lands_at_once, where the window had
@@ -2464,6 +2769,7 @@ mod tests {
         assert!(m.p == 1.0 && !m.went_back() && !m.landed());
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn catching_an_opening_does_not_jump() {
         for tile in all_tiles() {
@@ -2494,6 +2800,7 @@ mod tests {
         }
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn the_card_has_the_glass_corner_while_held() {
         let mut m = opened();
@@ -2534,6 +2841,7 @@ mod tests {
         }
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn home_is_dimmed_by_the_windows_scale_and_lit_as_it_lands() {
         let mut m = opened();
@@ -2565,6 +2873,7 @@ mod tests {
         }
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn the_window_is_drawn_where_the_finger_is_at_the_refresh() {
         // a finger at a steady 2000 px a second, its reports 4 ms apart give or take a ms and a
@@ -2594,6 +2903,7 @@ mod tests {
         assert!(steps.iter().all(|s| (s - mean).abs() <= 1.5), "{steps:?}");
     }
 
+    #[cfg(swipe_card)]
     #[test]
     fn a_window_drawn_ahead_comes_back_under_a_finger_that_stopped() {
         // a finger at 2000 px a second stops dead (the controller then reports nothing): the
