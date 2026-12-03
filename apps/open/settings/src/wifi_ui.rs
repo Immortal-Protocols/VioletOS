@@ -65,6 +65,7 @@ pub fn field_rect(i: usize) -> Rect {
 /// What the Enterprise page holds while it is filled in.
 #[derive(Clone, Debug, Default)]
 pub struct Form {
+    pub save_only: bool,
     /// EAP-TLS instead of PEAP.
     pub tls: bool,
     pub identity: String,
@@ -398,8 +399,8 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     if !here && net.id != 0 && v.is_saved(&net.ssid) {
         violet::button(c, &f.bold(34.0), DISCONNECT, "Connect", PANEL, if busy { MUTED } else { INK });
     }
-    if v.is_saved(&net.ssid) && net.security.personal() {
-        violet::button(c, &f.bold(34.0), EDIT, "Change password", PANEL, if busy { MUTED } else { INK });
+    if v.is_saved(&net.ssid) && (net.security.personal() || net.security == violet::wifi::Security::Enterprise) {
+        violet::button(c, &f.bold(34.0), EDIT, if net.security.personal() { "Change password" } else { "Edit sign-in" }, PANEL, if busy { MUTED } else { INK });
     }
     if v.is_saved(&net.ssid) {
         let bg = if v.pressed == Some(Hit::Forget) { ROW_PRESSED } else { PANEL };
@@ -453,7 +454,7 @@ fn enterprise(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, form: &Form, e
     } else {
         (ACCENT, BACKGROUND)
     };
-    violet::button(c, &f.bold(36.0), FORM_CONNECT, if joining { "Connecting…" } else { "Connect" }, bg, ink);
+    violet::button(c, &f.bold(36.0), FORM_CONNECT, if joining { "Connecting…" } else if form.save_only { "Save sign-in" } else { "Connect" }, bg, ink);
     if joining {
         spinner(c, (FORM_CONNECT.x1 - 60) as f32, (FORM_CONNECT.y0 + FORM_CONNECT.height() / 2) as f32, 20.0, v.phase, INK);
     }

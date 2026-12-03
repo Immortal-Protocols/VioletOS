@@ -20,6 +20,8 @@ enum {
     GLINK_VERSION = 0,
     GLINK_VERSION_ACK = 1,
     GLINK_OPEN = 2,
+    GLINK_CLOSE = 3,
+    GLINK_CLOSE_ACK = 11,
     GLINK_OPEN_ACK = 4,
     GLINK_INTENT = 5,
     GLINK_RX_DONE = 6,
@@ -617,6 +619,7 @@ static unsigned htc_credit, htt_version_sent, htt_version_seen, htt_rx_posted, w
 enum { WMI_SCAN_REQUESTOR = 0xa001 };
 static unsigned wmi_scan_id = WMI_SCAN_REQUESTOR;
 #ifdef FOGONA_RADIO
+static unsigned keepalive_supported, keepalive_configured, no_ack_streak;
 static unsigned wlan_vdev_created, wlan_scan_requested, wlan_scan_failed, station_stopped, stop_pending;
 #endif
 static unsigned wmi_service_ready, wmi_init_sent, wmi_scan_stage, wmi_beacons, htt_beacons;
@@ -847,6 +850,12 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
 }
 
 #ifdef FOGONA_JOIN
+#ifdef FOGONA_RADIO
+#define FG_WIFI_METRICS (fg_wifi_totals((volatile struct FgWlanHandoff *)(uintptr_t)FG_WLAN_HANDOFF))
+#define FG_WIFI_COUNT(field) (++FG_WIFI_METRICS->field)
+#else
+#define FG_WIFI_COUNT(field) ((void)0)
+#endif
 #include "fogona-station-wire.inc"
 #ifdef FOGONA_WPA
 #include "fogona-wpa-wire.inc"
@@ -972,11 +981,14 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                 }
             }
             if (message==1 && tag==16 && size>=80) {
-                static const unsigned services[]={1,61,65,76};
+                static const unsigned services[]={1,29,61,65,76};
                 for (unsigned j=0;j<sizeof(services)/sizeof(services[0]);++j) {
                     unsigned id=services[j];
                     unsigned set=(wlan_dma_load32(p+i+4*(id/4))>>(id%4))&1;
                     log_value("wlan WMI: service ID and enabled ",((unsigned long)id<<32)|set);
+#ifdef FOGONA_RADIO
+                    if (id==29) keepalive_supported=set; // WMI_TLV_SERVICE_STA_KEEP_ALIVE
+#endif
                     if (id==61) extscan_available=set;
                 }
             }
@@ -1027,6 +1039,7 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                 unsigned mac = 0;
                 while (mac < 6 && p[i + 4 + mac] == station_bssid[mac]) ++mac;
                 if (mac == 6) {
+                    FG_WIFI_COUNT(kickout);
                     fg_wifi_event(FG_LINK_LOST, 0);
                     peer_authorized = 0;
                     station_stage = JOIN_FAILED;
@@ -1037,7 +1050,7 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                 unsigned result=wlan_dma_load32(p+i+20);
                 log_value("wlan WPA2: key install status ",result);
                 if (!result) ++key_installed;
-                else supplicant_state=3;
+                else { FG_WIFI_COUNT(key_install_fail); supplicant_state=3; }
             }
 #endif
             if (message==0x4002 && tag==38 && size>=36) {
@@ -1661,10 +1674,10 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
             }
             if (!deferred[value - 1].bytes) discovery.rx_credit = value;
         }
-    } else if (command==GLINK_INTENT_REQUEST && channel==remote) {
-        if (!send(ctrl,tx,GLINK_INTENT_REQUEST_ACK,QRTR_CHANNEL,0)) return 1;
-    } else if (command==GLINK_INTENT_REQUEST_ACK && channel==remote) {
-        if (!value) {
+    } else if (command==GLINK_INTENT_REQUEST) {
+        if (channel == remote && !send(ctrl,tx,GLINK_INTENT_REQUEST_ACK,QRTR_CHANNEL,0)) return 1;
+    } else if (command==GLINK_INTENT_REQUEST_ACK) {
+        if (channel == remote && !value) {
             log_value("modem: TFTP receive intent rejected, bytes ", pending_tftp.bytes);
             pending_tftp.bytes = 0;
             discovery.intent_requested = 0;
@@ -1682,7 +1695,16 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
                     discovery.intents.sizes[i] = discovery.intents.assigned[i];
                     break;
                 }
-    } else if (command!=GLINK_READ_NOTIF && command!=GLINK_SIGNALS) {
+    } else if (command==GLINK_CLOSE) {
+        if (!send(ctrl,tx,GLINK_CLOSE_ACK,channel,0)) return 1;
+        if (channel == remote) {
+            // Our QRTR session is gone. Never reuse channel-owned intents.
+            ctrl[RX_TAIL]=(tail+length)%rx.size;
+            fence();
+            return 0;
+        }
+    } else if (command!=GLINK_READ_NOTIF && command!=GLINK_SIGNALS &&
+               command!=GLINK_OPEN_ACK && command!=GLINK_CLOSE_ACK) {
         log_value("modem: QRTR paused at GLINK command ",hdr);
         return 0;
     }
@@ -1889,6 +1911,18 @@ void fg_driver_poll(void)
         notify_pending = 0;
         notify_glink();
     }
+    // WMI_TLV_STA_KEEPALIVE_CMDID, firmware NULL-frame method, VDEV 0.
+    // The second TLV is mandatory; its unused ARP fields remain zero.
+    if (running && keepalive_supported && peer_authorized && station_stage == JOIN_ASSOCIATED && !keepalive_configured) {
+        uint8_t command[44] = {0};
+        wlfw_put(command, 0x1c005, 4);
+        wlfw_put(command + 4, (0x7fu << 16) | 16, 4);
+        wlfw_put(command + 12, 1, 4);
+        wlfw_put(command + 16, 1, 4);
+        wlfw_put(command + 20, 30, 4);
+        wlfw_put(command + 24, (0x80u << 16) | 16, 4);
+        keepalive_configured = wlan_htc_send(wmi_endpoint, command, sizeof(command)) != 0;
+    }
     if (!running) fg_wifi_event(FG_TRANSPORT_LOST, 0);
     discovery.running = running;
     status->poll_exit = status->poll_enter;
@@ -1933,32 +1967,35 @@ int fg_driver_link(void)
 
 static int fg_station_command(unsigned cmd, unsigned tag, unsigned count)
 {
-    unsigned long until = read_counter() + read_cntfrq() / 4;
     uint8_t packet[20] = {0};
     wlfw_put(packet, cmd, 4);
     wlfw_put(packet+4, tag << 16 | count, 4);
     if (count == 12)
         for (unsigned i = 0; i < 6; ++i) packet[12+i] = station_bssid[i];
-    do {
-        if (wlan_htc_send(wmi_endpoint, packet, 8+count)) return 1;
-        fg_driver_poll();
-        live_usb_poll();
-    } while (read_counter() < until && discovery.running);
-    return 0;
+    return wlan_htc_send(wmi_endpoint, packet, 8+count);
 }
 
-int fg_driver_leave(void)
+// Advance teardown once. Firmware-owned DMA is reusable only after STOPPED.
+// A late acknowledgment can finish cleanup even after the requesting job ends.
+int fg_driver_leave_step(void)
 {
+    static unsigned leaving, stop_reported;
+    static unsigned long stop_due;
     if (!station_selected) return 1;
-    peer_authorized = 0;
-    supplicant_state = 3;
-    station_stage = JOIN_FAILED;
-    station_wpa_close();
-    station_wipe(station_secret, sizeof(station_secret));
-    station_wipe(driver_key, sizeof(driver_key));
-    station_wipe(eapol_out, sizeof(eapol_out));
-    key_head = key_tail = key_installed = eapol_length = secret_ready = 0;
-    ethernet_head = ethernet_tail = 0;
+    if (!leaving) {
+        leaving = 1;
+        keepalive_configured = no_ack_streak = 0;
+        peer_authorized = 0;
+        supplicant_state = 3;
+        station_stage = JOIN_FAILED;
+        station_wpa_close();
+        station_wipe(station_secret, sizeof(station_secret));
+        station_wipe(driver_key, sizeof(driver_key));
+        station_wipe(eapol_out, sizeof(eapol_out));
+        key_head = key_tail = key_installed = eapol_length = secret_ready = 0;
+        ethernet_head = ethernet_tail = 0;
+    }
+    if (!discovery.running) return -1;
     if (vdev_up) {
         if (!fg_station_command(0x5007, 0x5e, 4)) return 0;
         vdev_up = 0;
@@ -1974,24 +2011,22 @@ int fg_driver_leave(void)
             if (!stop_pending) {
                 if (!fg_station_command(0x5006, 0x5d, 4)) return 0;
                 stop_pending = 1;
+                stop_due = read_counter() + read_cntfrq();
             }
-            unsigned long until = read_counter() + read_cntfrq();
-            while (!station_stopped && read_counter() < until && discovery.running) {
-                fg_driver_poll();
-                live_usb_poll();
-            }
-            if (!station_stopped) {
+            if (!stop_reported && read_counter() >= stop_due) {
+                stop_reported = 1;
                 fg_wifi_event(FG_STOP_TIMEOUT, 0);
-                fg_radio_log("wlan: station stop timed out ", 1);
-                return 0;
             }
+            return 0;
         }
         // The stopped VDEV has released the DMA frames. A completion still
         // queued on HTT must not free the next link's frame at the same slot.
         station_tx_in_use = 0;
+        FG_WIFI_METRICS->tx_slots = 0;
         station_tx_base = (station_tx_base + 16) % 1024;
         vdev_started = station_stopped = stop_pending = 0;
     }
+    leaving = stop_reported = 0;
     station_open = auth_refused = eapol_m1_count = 0;
     station_selected = supplicant_state = station_tries = offered_assoc_len = station_descriptor = 0;
     station_stage = JOIN_IDLE;

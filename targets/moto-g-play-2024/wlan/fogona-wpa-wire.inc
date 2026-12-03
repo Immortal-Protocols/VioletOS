@@ -109,7 +109,7 @@ static int station_send_data(const uint8_t *destination, unsigned ether_type,
     if (count>TX_LEN-32) return 0;
     unsigned id=0;
     while (id<TX_COUNT && (station_tx_in_use&(1u<<id))) ++id;
-    if (id==TX_COUNT) return 0;
+    if (id==TX_COUNT) { FG_WIFI_COUNT(tx_busy); return 0; }
     unsigned offset=TX_ARENA+id*TX_LEN, frame_io=WLAN_DMA_IOVA+offset;
     unsigned cookie=station_tx_base+id;
     unsigned desc=HTT_TX_BANK+cookie*72;
@@ -139,8 +139,12 @@ static int station_send_data(const uint8_t *destination, unsigned ether_type,
     wlfw_put(p+16,0xffff,4);
     unsigned prefetch=frame_size<50?frame_size:50;
     for (unsigned i=0;i<prefetch;++i) p[20+i]=frame[i];
-    if (!wlan_htc_send(htt_endpoint,p,20+((prefetch+3)&~3u))) return 0;
+    if (!wlan_htc_send(htt_endpoint,p,20+((prefetch+3)&~3u))) { FG_WIFI_COUNT(tx_busy); return 0; }
     station_tx_in_use|=1u<<id;
+    FG_WIFI_COUNT(tx_submitted);
+#ifdef FOGONA_RADIO
+    FG_WIFI_METRICS->tx_slots = station_tx_in_use;
+#endif
     return 1;
 }
 
@@ -154,10 +158,11 @@ static unsigned ethernet_head, ethernet_tail;
 
 static void station_ether_rx(const volatile uint8_t *frame, unsigned hdr, unsigned n)
 {
-    if (ethernet_tail - ethernet_head >= FG_RX_DEPTH || (frame[4] & 1) == 0) {
+    if (ethernet_tail - ethernet_head >= FG_RX_DEPTH) { FG_WIFI_COUNT(rx_queue_full); return; }
+    if ((frame[4] & 1) == 0) {
         unsigned i = 0;
         while (i < 6 && frame[4 + i] == wmi_mac[i]) ++i;
-        if (i < 6 || ethernet_tail - ethernet_head >= FG_RX_DEPTH) return;
+        if (i < 6) return;
     }
     unsigned len = 14 + n - hdr - 8;
     if (len > sizeof(ethernet_rx[0].data)) return;
@@ -170,6 +175,7 @@ static void station_ether_rx(const volatile uint8_t *frame, unsigned hdr, unsign
     for (unsigned i = 12; i < len; ++i) out[i] = frame[hdr + i - 6];
     ethernet_rx[slot].len = len;
     ++ethernet_tail;
+    FG_WIFI_COUNT(rx_delivered);
 }
 #else
 #include "fogona-dhcp.inc"
@@ -208,10 +214,15 @@ static void station_data_rx(const volatile uint8_t *p, unsigned n,
     int result=station_wpa_rx(data,count);
     log_value("wlan WPA2: EAPOL RX result plus two ",(unsigned)(result+2));
 #ifdef FOGONA_RADIO
-    if (supplicant_state == 1 && result == -1) auth_refused = 1;
+    if (supplicant_state == 1 && result == -1) {
+        if (!auth_refused) FG_WIFI_COUNT(eapol_fail);
+        auth_refused = 1;
+    }
     if (supplicant_state == 1 && result == 0 && count >= 99 && data[1] == 3 &&
-        ((((unsigned)data[5] << 8 | data[6]) & 0x03c8) == 0x0088))
+        ((((unsigned)data[5] << 8 | data[6]) & 0x03c8) == 0x0088)) {
         ++eapol_m1_count;
+        FG_WIFI_COUNT(eapol_m1);
+    }
 #endif
     if (result==1) supplicant_state=2;
     else if (result==-1) supplicant_state=3;
@@ -227,7 +238,20 @@ static void station_htt_event(const volatile uint8_t *p, unsigned n,
         for (unsigned i=0;i<count;++i) {
             unsigned id=p[4+2*i]|(unsigned)p[5+2*i]<<8;
             unsigned slot = id - station_tx_base;
-            if (slot < 16) station_tx_in_use &= ~(1u << slot);
+            if (slot >= 16 || !(station_tx_in_use & (1u << slot))) continue;
+            station_tx_in_use &= ~(1u << slot);
+#ifdef FOGONA_RADIO
+            FG_WIFI_METRICS->tx_slots = station_tx_in_use;
+            unsigned status = p[1] & 7;
+            if (status == 2) FG_WIFI_COUNT(tx_no_ack); // HTT_DATA_TX_STATUS_NO_ACK
+            if (peer_authorized && station_stage == JOIN_ASSOCIATED) {
+                if (status == 0) no_ack_streak = 0;
+                else if (status == 2 && ++no_ack_streak == 16) {
+                    fg_wifi_event(FG_LINK_LOST, 0);
+                    station_stage = JOIN_FAILED;
+                }
+            }
+#endif
         }
         log_value("wlan WPA2: HTT TX status ",p[1]&7);
         return;
@@ -306,6 +330,9 @@ static void station_wpa_tick(void (*log_value)(const char *, unsigned long))
     }
     if (supplicant_state==1 && read_counter()>=eapol_deadline) {
         supplicant_state=3;
+#ifdef FOGONA_RADIO
+        if (!auth_refused) FG_WIFI_COUNT(eapol_fail);
+#endif
         log_value("wlan WPA2: key exchange timed out ",1);
         return;
     }
@@ -339,6 +366,9 @@ static void station_wpa_tick(void (*log_value)(const char *, unsigned long))
         wlfw_put(p+20,3,4);
         wlfw_put(p+24,1,4);
         peer_authorized=wlan_htc_send(wmi_endpoint,p,sizeof(p));
+#ifdef FOGONA_RADIO
+        if (!station_open && peer_authorized) FG_WIFI_COUNT(eapol_ok);
+#endif
         if (peer_authorized) log_value("wlan WPA2: key exchange complete and peer authorized ",1);
     }
 #ifndef FOGONA_RADIO

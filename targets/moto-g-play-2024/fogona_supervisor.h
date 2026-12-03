@@ -683,6 +683,21 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "wifi_dhcp_ok ", totals->dhcp_ok);
     p = fg_append_kv(dst, p, cap, "wifi_dhcp_fail ", totals->dhcp_fail);
     p = fg_append_kv(dst, p, cap, "wifi_transport_lost ", totals->transport_lost);
+    p = fg_append_kv(dst, p, cap, "wifi_beacons ", totals->beacons);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_submitted ", totals->tx_submitted);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_busy ", totals->tx_busy);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_no_ack ", totals->tx_no_ack);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_delivered ", totals->rx_delivered);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_queue_full ", totals->rx_queue_full);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_slots ", totals->tx_slots);
+    p = fg_append_kv(dst, p, cap, "wifi_assoc_fail ", totals->assoc_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_m1 ", totals->eapol_m1);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_ok ", totals->eapol_ok);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_fail ", totals->eapol_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_peer_disconnect ", totals->peer_disconnect);
+    p = fg_append_kv(dst, p, cap, "wifi_kickout ", totals->kickout);
+    p = fg_append_kv(dst, p, cap, "wifi_key_install_fail ", totals->key_install_fail);
+    p = fg_append_kv(dst, p, cap, "modem_state_changes ", fg_wlan_status->modem_changes);
     unsigned head = fg_wlan_status->wifi_head;
     for (unsigned n = head < 16 ? head : 16; n; --n) {
       volatile const struct FgWifiEventRecord *e = &fg_wlan_status->wifi_events[(head - n) % 16];
@@ -1047,7 +1062,7 @@ static void fg_handle_setup(void) {
   } else if ((bmReq & 0x60) == 0x40) {
 #ifdef FOGONA_WLAN_LOADER
     if (bmReq == 0xc0 && bReq == 0x57) {
-      static unsigned char health[2048];
+      static unsigned char health[3072];
       unsigned len = fg_wifi_health(health, wLen < sizeof(health) ? wLen : sizeof(health));
       for (unsigned i = 0; i < len; ++i) fg_ep0_data_buf[i] = health[i];
       fg_ep0_tx_len = len; fg_ep0_state = 1;

@@ -142,25 +142,37 @@ fn execute(lane: u32, owner: u32, mut m: Message) -> Message {
     }
 }
 pub fn work(lane: u32) -> ! {
+    let mut pending_radio = None;
     loop {
         unsafe {
-            worker_wait(14);
+            if pending_radio.is_some() { delay_ms(2); } else { worker_wait(14); }
         }
         for i in 0..32 {
             let c = cell(lane, i);
             if c.state.load(Acquire) != 1 {
                 continue;
             }
+            let request = unsafe { *c.message.get() };
+            if lane == 7 && pending_radio.is_some() && request.op == EXECUTE {
+                continue;
+            }
             let mark = (BASE + (lane - 4) as usize * 4096 + 4080) as *const AtomicU32;
             unsafe {
                 (*mark).store(ticks() | 1, Release);
             }
-            let r = unsafe { execute(lane, *c.owner.get(), *c.message.get()) };
+            let r = unsafe { execute(lane, *c.owner.get(), request) };
             unsafe {
                 *c.message.get() = r;
                 (*mark).store(0, Release);
             }
-            c.state.store(2, Release);
+            if lane == 7 && r.op == RADIO_PENDING {
+                // The cell now holds only the continuation token. Also service
+                // other cells in this pass, including reads during DHCP.
+                pending_radio = Some(i);
+            } else {
+                if pending_radio == Some(i) { pending_radio = None; }
+                c.state.store(2, Release);
+            }
         }
     }
 }

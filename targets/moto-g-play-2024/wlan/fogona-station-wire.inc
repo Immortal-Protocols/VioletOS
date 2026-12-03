@@ -120,6 +120,7 @@ static void station_accept_management(const uint8_t *f, unsigned count, int rssi
                                       void (*log_value)(const char *, unsigned long))
 {
     if (f[0]==0x80 || f[0]==0x50) {
+        if (f[0]==0x80) FG_WIFI_COUNT(beacons);
 #ifdef FOGONA_RADIO
         if ((station_stage==JOIN_IDLE || station_stage==JOIN_ASSOCIATED) && wmi_scan_stage == 4 && !station_scan_done) {
 #else
@@ -146,6 +147,7 @@ static void station_accept_management(const uint8_t *f, unsigned count, int rssi
             local &= f[4+i] == wmi_mac[i];
         }
         if (local || broadcast) {
+            FG_WIFI_COUNT(peer_disconnect);
             fg_wifi_event(FG_LINK_LOST, f[24] | (unsigned)f[25] << 8);
             log_value("wlan: AP disconnected station, reason ", f[24] | (unsigned)f[25] << 8);
             station_stage = JOIN_FAILED;
@@ -160,6 +162,7 @@ static void station_accept_management(const uint8_t *f, unsigned count, int rssi
     log_value(assoc ? "wlan join: association accepted " : "wlan join: authentication accepted ",
               outcome!=~0u);
     if (outcome==~0u) {
+        if (assoc) FG_WIFI_COUNT(assoc_fail);
         station_stage=JOIN_FAILED;
         return;
     }

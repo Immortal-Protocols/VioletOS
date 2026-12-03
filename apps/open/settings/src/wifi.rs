@@ -108,7 +108,7 @@ impl Saved {
         }
     }
     /// Commit a user-requested replacement without changing join priority.
-    fn edit_password(&mut self, ssid: &[u8], key: Secret, write: impl FnOnce(&str) -> std::io::Result<()>) -> std::io::Result<()> {
+    fn edit_profile(&mut self, ssid: &[u8], key: Secret, write: impl FnOnce(&str) -> std::io::Result<()>) -> std::io::Result<()> {
         let mut next = self.clone();
         let entry = next.0.iter_mut().find(|(name, _)| name == ssid)
             .ok_or(std::io::ErrorKind::NotFound)?;
@@ -118,6 +118,15 @@ impl Saved {
                 let flags = credential::parse(old).ok_or(std::io::ErrorKind::InvalidData)?.flags;
                 let record = wifi::with_flags(&record, flags).ok_or(std::io::ErrorKind::InvalidData)?;
                 Secret::Sae(pmk, record)
+            }
+            (Secret::Eap(old), Secret::Eap(record)) => {
+                let previous = credential::parse(old).ok_or(std::io::ErrorKind::InvalidData)?;
+                let next = credential::parse(&record).ok_or(std::io::ErrorKind::InvalidData)?;
+                if previous.ssid != ssid || next.ssid != ssid ||
+                    !matches!(next.method, credential::METHOD_TLS | credential::METHOD_PEAP) {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                }
+                Secret::Eap(wifi::with_flags(&record, previous.flags).ok_or(std::io::ErrorKind::InvalidData)?)
             }
             _ => return Err(std::io::ErrorKind::InvalidInput.into()),
         };
@@ -153,6 +162,17 @@ impl Saved {
         self.0.retain(|(s, _)| s != ssid);
         self.0.len() != before
     }
+}
+
+fn current_target(selected: &Network, rows: Vec<Network>) -> Option<Network> {
+    rows.into_iter().find(|row| row.id != 0 && row.ssid == selected.ssid && row.security == selected.security)
+}
+
+fn persist_edit(contents: &str) -> std::io::Result<()> {
+    let staging = "/data/settings.wifi-edit";
+    let result = std::fs::write(staging, contents).and_then(|()| std::fs::rename(staging, SAVED));
+    if result.is_err() { let _ = std::fs::remove_file(staging); }
+    result
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -372,6 +392,12 @@ impl App {
         if self.user_busy() {
             return;
         }
+        let Some(net) = current_target(&net, wifi::networks()) else {
+            self.page = Page::List;
+            self.refresh_networks();
+            self.message = Some("Network changed or is out of range. Scan again.".into());
+            return;
+        };
         println!("wifi: joining");
         match wifi::join(net.id, key.pmk().as_ref(), key.credential()) {
             Ok(()) => {
@@ -558,7 +584,7 @@ impl App {
             }
             Page::Details { net } => {
                 let here = self.state.is_joined(net);
-                if self.saved.contains(&net.ssid) && net.security.personal() && ui::EDIT.contains(x, y) {
+                if self.saved.contains(&net.ssid) && (net.security.personal() || net.security == Security::Enterprise) && ui::EDIT.contains(x, y) {
                     Some(Hit::Edit)
                 } else if !here && net.id != 0 && self.saved.contains(&net.ssid) && ui::DISCONNECT.contains(x, y) {
                     Some(Hit::ConnectSaved)
@@ -598,6 +624,23 @@ impl App {
                 if let Page::Details { net } = &self.page {
                     let save_only = net.id == 0 || self.state.is_joined(net);
                     let mut net = net.clone();
+                    if net.security == Security::Enterprise {
+                        let Some(Secret::Eap(record)) = self.saved.get(&net.ssid) else { return };
+                        let Some(profile) = credential::parse(record) else { return };
+                        let certs = wifi::certificates();
+                        let form = Form {
+                            save_only: true,
+                            tls: profile.method == credential::METHOD_TLS,
+                            identity: String::from_utf8_lossy(profile.identity).into_owned(),
+                            server: String::from_utf8_lossy(profile.server).into_owned(),
+                            authority: certs.iter().position(|c| c.der == profile.ca),
+                            client: certs.iter().position(|c| c.der == profile.cert && c.key.as_deref() == Some(profile.key)),
+                            certs, focus: Some(Field::Identity), ..Default::default()
+                        };
+                        self.keyboard = Keyboard::default();
+                        self.page = Page::Enterprise { net, form, error: None };
+                        return;
+                    }
                     if save_only {
                         let Some(key) = self.saved.get(&net.ssid) else { return };
                         net.security = key.security();
@@ -625,6 +668,15 @@ impl App {
                         *error = Some("Those details don't fit: a name has at most 64 characters".into());
                         return;
                     };
+                    if form.save_only {
+                        if self.saved.edit_profile(&net.ssid, Secret::Eap(record), persist_edit).is_err() {
+                            *error = Some("Couldn't save sign-in details. Try again.".into());
+                            return;
+                        }
+                        self.page = Page::List;
+                        self.message = Some("Sign-in details saved for the next connection".into());
+                        return;
+                    }
                     let (net, form) = (net.clone(), form.clone());
                     self.join(net, Secret::Eap(record), None, Some(form));
                     return;
@@ -639,13 +691,7 @@ impl App {
                 };
                 *error = None;
                 if *save_only {
-                    let result = self.saved.edit_password(&net.ssid, key, |contents| {
-                        // The staging name is private to Settings under the existing file policy.
-                        let staging = "/data/settings.wifi-edit";
-                        let result = std::fs::write(staging, contents).and_then(|()| std::fs::rename(staging, SAVED));
-                        if result.is_err() { let _ = std::fs::remove_file(staging); }
-                        result
-                    });
+                    let result = self.saved.edit_profile(&net.ssid, key, persist_edit);
                     if result.is_err() {
                         *error = Some("Couldn't save the password. Try again.".into());
                         return;
@@ -819,15 +865,47 @@ mod tests {
         saved.put_first(b"offline", Secret::Psk([1; 32]));
         saved.put_first(b"current", Secret::Psk([2; 32]));
         let before = saved.text();
-        assert!(saved.edit_password(b"offline", Secret::Psk([3; 32]), |_| Err(std::io::ErrorKind::Other.into())).is_err());
+        assert!(saved.edit_profile(b"offline", Secret::Psk([3; 32]), |_| Err(std::io::ErrorKind::Other.into())).is_err());
         assert_eq!(saved.text(), before);
-        saved.edit_password(b"offline", Secret::Psk([3; 32]), |s| {
+        saved.edit_profile(b"offline", Secret::Psk([3; 32]), |s| {
             let parsed = Saved::parse(s);
             assert_eq!(parsed.0[0].0, b"current");
             assert_eq!(parsed.get(b"offline"), Some(&Secret::Psk([3; 32])));
             Ok(())
         }).unwrap();
         assert_eq!(saved.get(b"offline"), Some(&Secret::Psk([3; 32])));
+    }
+
+    #[test]
+    fn selection_survives_rescans_and_rejects_reused_ids_or_security_changes() {
+        let selected = net(Security::Wpa2);
+        let reused = Network { ssid: b"Other".to_vec(), ..selected.clone() };
+        let changed = Network { security: Security::Open, ..selected.clone() };
+        let current = Network { id: 42, ..selected.clone() };
+        assert!(current_target(&selected, vec![reused.clone(), changed.clone()]).is_none());
+        assert_eq!(current_target(&selected, vec![changed, reused, current]).unwrap().id, 42);
+    }
+
+    #[test]
+    fn enterprise_edit_checks_profile_identity_and_preserves_the_previous_record_on_failure() {
+        let selected = net(Security::Enterprise);
+        let mut form = Form {
+            identity: "user".into(), password: "example".into(), server: "server.test".into(),
+            certs: vec![wifi::Certificate { name: "test".into(), der: vec![1, 2], key: None }],
+            authority: Some(0), ..Default::default()
+        };
+        let old = App::sign_in(&selected, &form).unwrap();
+        let mut saved = Saved::default();
+        saved.put_first(&selected.ssid, Secret::Eap(old.clone()));
+        form.password = "replacement".into();
+        let next = App::sign_in(&selected, &form).unwrap();
+        assert!(saved.edit_profile(&selected.ssid, Secret::Eap(next.clone()), |_| Err(std::io::ErrorKind::Other.into())).is_err());
+        assert_eq!(saved.get(&selected.ssid), Some(&Secret::Eap(old)));
+        let other = Network { ssid: b"Other".to_vec(), ..selected.clone() };
+        let mismatch = App::sign_in(&other, &form).unwrap();
+        assert!(saved.edit_profile(&selected.ssid, Secret::Eap(mismatch), |_| panic!()).is_err());
+        saved.edit_profile(&selected.ssid, Secret::Eap(next.clone()), |_| Ok(())).unwrap();
+        assert_eq!(saved.get(&selected.ssid), Some(&Secret::Eap(next)));
     }
 
     #[test]

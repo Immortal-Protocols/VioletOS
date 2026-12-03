@@ -124,6 +124,9 @@ pub const RADIO_MEMORY: u32 = 0x4058;
 pub const RADIO_PREPARE_POWER: u32 = 0x4052;
 pub const RADIO_RELEASE_POWER:u32=0x405f;
 pub const RADIO_RETAIN_POWER:u32=0x4053;
+// Radio lane worker protocol. Long Fogona operations yield a token; the
+// worker keeps the original caller's ticket pending until the result is ready.
+pub const RADIO_PENDING: u32 = 0x40e0;
 pub const RADIO_DIAGNOSTIC: u32 = 1 << 31;
 pub const POWER_MILLIVOLTS: u32 = 1 << 31;
 // Power sub-requests in `value` under the POWER key (services/power/process.rs).

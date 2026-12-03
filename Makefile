@@ -148,6 +148,8 @@ test-unit:
 	@# tests inside inflate.rs, slots.rs, names.rs, loopback.rs, sockaddr.rs,
 	@# sntp.rs, lifecycle.rs and the other modules open/mod.rs there builds.
 	HOST_RUSTC="$(HOST_RUSTC)" tests/integration/run.sh
+	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/wlan/service_host.rs -o build/tests/fogona-radio
+	build/tests/fogona-radio
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/mic.rs -o build/tests/mic
 	build/tests/mic
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/protect.rs -o build/tests/protect
