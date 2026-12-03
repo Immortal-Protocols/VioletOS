@@ -551,10 +551,14 @@ pub mod edge {
                         let f = (1.0 - far).max(0.0);
                         (w2 * w2 * wave * sqrtf(f) * sqrtf(sqrtf(f)) * if row > 0 { 0.7 } else { 1.0 }, 1.0)
                     } else {
+                        // round 29: the inner rows reach nearly as far as the outer (0.04 of the
+                        // length less for each row; it was 0.12)
                         let lv = data.side[sd].ago(a / SPEED + row_f * 0.02);
-                        (smooth((lv * 1.3 - far - row_f * 0.12) / 0.2), 0.62 + 0.38 * (lv * 1.4).min(1.0))
+                        (smooth((lv * 1.3 - far - row_f * 0.04) / 0.2), 0.62 + 0.38 * (lv * 1.4).min(1.0))
                     };
-                    if row == 0 {
+                    // one row lit is for listening; while the agent speaks every row of its side is
+                    // lit at least as while listening, the voice running through them (round 29)
+                    if row == 0 || (sd == 0 && self.phase == SPEAKING) {
                         let here = if sd == 0 { BRIGHT } else { YOU_BRIGHT } * smooth((breath - far) / SOFT);
                         if here > want * glow {
                             want = here;
@@ -647,8 +651,8 @@ pub mod droplet {
 
     const SCALE: f32 = 2.0;
     const W: f32 = 360.0;
-    /// tokens::glide::OPEN: what opens moves on 1 - e^(-t / 0.085) (round 27).
-    const GLIDE_OPEN: f32 = 0.085;
+    /// interactions::agent_open::TAU: the agent's screen opens on 1 - e^(-t / 0.12) (round 29).
+    const AGENT_OPEN_TAU: f32 = 0.12;
     const H: f32 = 800.0;
     /// The power key on the Moto G Play 2024: logical rows 261 to 334 at the right edge
     /// (measured from Motorola's renders, ±5).
@@ -724,11 +728,15 @@ pub mod droplet {
         last: (f32, f32),
         speed: f32,
         t: f32,
+        /// The agent's screen opening (round 29, interactions::agent_open): one progress on
+        /// the exponential curve, and where each part stood when it set off.
+        lp: f32,
+        from: [f32; 6],
     }
 
     impl Droplet {
         pub fn new() -> Self {
-            Droplet { phase: HIDDEN, out: Spr::at(0.0), len: Spr::at(KEY_LEN), cy: Spr::at(KEY_Y), depth: Spr::at(DEPTH), corner: Spr::at(CORNER), fillet: Spr::at(FILLET), swell: Spr::at(0.2), alpha: 1.0, pulse: 0.0, start: 0.0, pull: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0 }
+            Droplet { phase: HIDDEN, out: Spr::at(0.0), len: Spr::at(KEY_LEN), cy: Spr::at(KEY_Y), depth: Spr::at(DEPTH), corner: Spr::at(CORNER), fillet: Spr::at(FILLET), swell: Spr::at(0.2), alpha: 1.0, pulse: 0.0, start: 0.0, pull: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, lp: 0.0, from: [0.0; 6] }
         }
 
         /// It comes out of the edge (the agent has come).
@@ -805,8 +813,6 @@ pub mod droplet {
             }
             if self.pull >= COMMIT || (self.speed >= FLICK && self.pull >= 20.0) {
                 self.launch();
-                // thrown open faster than the glide begins, it keeps the finger's speed
-                self.out.v = self.out.v.max(self.speed.clamp(0.0, 3000.0));
                 return true;
             }
             self.phase = SHOWN;
@@ -826,11 +832,9 @@ pub mod droplet {
             self.corner.to = SCREEN_CORNER;
             self.fillet.to = 0.0;
             self.swell.to = 1.0;
-            // each at the speed the glide begins with (the way to go / tau): with exactly that
-            // speed the critically damped spring is the exponential (Faceplate round 27)
-            for s in [&mut self.out, &mut self.depth, &mut self.len, &mut self.cy] {
-                s.v = (s.to - s.x) / GLIDE_OPEN;
-            }
+            // round 29: two movements on one progress; step() moves every part from here
+            self.lp = 0.0;
+            self.from = [self.out.x, self.depth.x, self.len.x, self.cy.x, self.corner.x, self.fillet.x];
         }
 
         /// The agent's page is in front: the black that filled the screen goes.
@@ -850,16 +854,38 @@ pub mod droplet {
                     self.swell.to = 1.0;
                 }
             }
-            // the agent's screen opens on round 27's one movement: the glide 1 - e^(-t / 0.085)
-            // as a spring (response 2π·tau, damping 1, started at way / tau: launch())
-            let (pos, ratio) = if matches!(self.phase, LAUNCH | FADE) { (core::f32::consts::TAU * GLIDE_OPEN, 1.0) } else { (0.3, 0.7) };
             let mut moving = false;
-            moving |= self.out.step(dt, pos, ratio);
-            moving |= self.depth.step(dt, pos, ratio);
-            moving |= self.len.step(dt, pos, ratio);
-            moving |= self.cy.step(dt, pos, ratio);
-            moving |= self.corner.step(dt, 0.3, 1.0);
-            moving |= self.fillet.step(dt, 0.3, 1.0);
+            if matches!(self.phase, LAUNCH | FADE) {
+                // the agent's screen opens in two movements on one progress p (round 29,
+                // interactions::agent_open, os/agent.js place()): p on the exponential curve,
+                // tau 0.12; across (how far in from the edge) and the corners follow
+                // 1 - (1 - p)^3 and lead, so it is a band across first; down (its length)
+                // follows p, so the sheet then pours and slows into its place
+                self.lp = 1.0 - (1.0 - self.lp) * expf(-dt / AGENT_OPEN_TAU);
+                if self.lp > 0.999 {
+                    self.lp = 1.0;
+                }
+                let (p, q) = (self.lp, 1.0 - (1.0 - self.lp) * (1.0 - self.lp) * (1.0 - self.lp));
+                let f = self.from;
+                let go = |s: &mut Spr, from: f32, k: f32| {
+                    s.x = from + (s.to - from) * k;
+                    s.v = 0.0;
+                };
+                go(&mut self.out, f[0], q);
+                go(&mut self.depth, f[1], q);
+                go(&mut self.len, f[2], p);
+                go(&mut self.cy, f[3], p);
+                go(&mut self.corner, f[4], q);
+                go(&mut self.fillet, f[5], q);
+                moving |= self.lp < 1.0;
+            } else {
+                moving |= self.out.step(dt, 0.3, 0.7);
+                moving |= self.depth.step(dt, 0.3, 0.7);
+                moving |= self.len.step(dt, 0.3, 0.7);
+                moving |= self.cy.step(dt, 0.3, 0.7);
+                moving |= self.corner.step(dt, 0.3, 1.0);
+                moving |= self.fillet.step(dt, 0.3, 1.0);
+            }
             moving |= self.swell.step(dt, 0.4, 1.0);
             if self.phase == FADE {
                 self.alpha = (self.alpha - dt / 0.18).max(0.0);
