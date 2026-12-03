@@ -55,9 +55,18 @@ void fg_wifi_event(unsigned code, unsigned detail)
     s->wifi_events[head % 16] = (struct FgWifiEventRecord){
         read_counter() / (read_cntfrq() / 1000), code, detail
     };
-    if (code == FG_KEY_RENEWED) ++s->wifi_rekeys;
-    if (code == FG_LINK_LOST) s->wifi_reason = detail;
-    if (code == FG_STOP_TIMEOUT) ++s->wifi_stop_failures;
+    volatile struct FgWifiTotals *totals = fg_wifi_totals(s);
+    switch (code) {
+    case FG_SCAN_OK:        ++totals->scan_ok; break;
+    case FG_SCAN_FAIL:      ++totals->scan_fail; break;
+    case FG_LINK_LOST:      ++totals->link_lost; s->wifi_reason = detail; break;
+    case FG_STOP_TIMEOUT:   ++s->wifi_stop_failures; break;
+    case FG_KEY_RENEWED:    ++s->wifi_rekeys; break;
+    case FG_AUTH_FAIL:      ++totals->auth_fail; break;
+    case FG_DHCP_OK:        ++totals->dhcp_ok; break;
+    case FG_DHCP_FAIL:      ++totals->dhcp_fail; break;
+    case FG_TRANSPORT_LOST: ++totals->transport_lost; break;
+    }
     __asm__ volatile("dmb ishst" ::: "memory");
     s->wifi_head = head + 1;
 }
@@ -92,6 +101,7 @@ int fg_platform_init(void)
     br_hmac_drbg_init(&rng, &br_sha256_vtable, handoff->seed, sizeof(handoff->seed));
     volatile uint8_t *seed = handoff->seed;
     for (unsigned i = 0; i < sizeof(handoff->seed); ++i) seed[i] = 0;
+    *fg_wifi_totals(handoff) = (struct FgWifiTotals){0};
     handoff->wifi_head = handoff->wifi_rekeys = handoff->wifi_reason = handoff->wifi_stop_failures = 0;
     handoff->poll_enter = handoff->poll_exit = 0;
     handoff->modem_sampled = handoff->modem_state = handoff->modem_changes = 0;

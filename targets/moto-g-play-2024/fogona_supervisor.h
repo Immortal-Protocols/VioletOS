@@ -675,6 +675,14 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
     p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
     p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
+    volatile const struct FgWifiTotals *totals = fg_wifi_totals(fg_wlan_status);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_ok ", totals->scan_ok);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_fail ", totals->scan_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_link_lost ", totals->link_lost);
+    p = fg_append_kv(dst, p, cap, "wifi_auth_fail ", totals->auth_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_dhcp_ok ", totals->dhcp_ok);
+    p = fg_append_kv(dst, p, cap, "wifi_dhcp_fail ", totals->dhcp_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_transport_lost ", totals->transport_lost);
     unsigned head = fg_wlan_status->wifi_head;
     for (unsigned n = head < 16 ? head : 16; n; --n) {
       volatile const struct FgWifiEventRecord *e = &fg_wlan_status->wifi_events[(head - n) % 16];

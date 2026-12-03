@@ -32,6 +32,9 @@ enum { FG_WLAN_FSG, FG_WLAN_DSP, FG_WLAN_BOARD, FG_WLAN_REGDB, FG_WLAN_BLOBS };
 enum FgWifiEvent { FG_SCAN_OK = 1, FG_SCAN_FAIL, FG_LINK_LOST, FG_STOP_TIMEOUT,
                    FG_KEY_RENEWED, FG_AUTH_FAIL, FG_DHCP_OK, FG_DHCP_FAIL, FG_TRANSPORT_LOST };
 struct FgWifiEventRecord { uint32_t ms, code, detail; };
+struct FgWifiTotals {
+    uint32_t scan_ok, scan_fail, link_lost, auth_fail, dhcp_ok, dhcp_fail, transport_lost;
+};
 struct FgWlanHandoff {
     uint32_t ready, stage;
     uint64_t detail;
@@ -46,7 +49,14 @@ struct FgWlanHandoff {
     struct FgWifiEventRecord wifi_events[16];
 };
 
-_Static_assert(sizeof(struct FgWlanHandoff) <= 4096, "WLAN handoff exceeds its page");
+// The audio DSP link occupies the region beginning at byte 512 of this page.
+#define FG_WIFI_TOTALS_OFFSET 1024u
+_Static_assert(sizeof(struct FgWlanHandoff) <= 512, "WLAN header overlaps audio link");
+_Static_assert(FG_WIFI_TOTALS_OFFSET + sizeof(struct FgWifiTotals) <= 4096, "Wi-Fi totals exceed handoff page");
+static inline volatile struct FgWifiTotals *fg_wifi_totals(volatile struct FgWlanHandoff *header)
+{
+    return (volatile struct FgWifiTotals *)((uintptr_t)header + FG_WIFI_TOTALS_OFFSET);
+}
 #ifdef FOGONA_RADIO
 void fg_wifi_event(unsigned code, unsigned detail);
 #endif

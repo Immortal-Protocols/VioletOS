@@ -91,8 +91,9 @@ build/sel4/fogona/fogona-host status
 ```
 
 For Wi-Fi trials, use `fogona-host wifi-health`. It requests only the radio
-stage, group-key reply count, last AP disconnect reason, stop timeouts and
-the last 16 Wi-Fi events. Each record carries the time in milliseconds since
+stage, last AP disconnect reason, per-boot totals for each event type, and
+the last 16 Wi-Fi events. Totals continue accumulating after older events
+leave the ring. Each record carries the time in milliseconds since
 boot and an event code in the high 32 bits of `wifi_event_code_detail`.
 Codes 1–9 indicate scan completion, scan failure, AP disconnect or kickout,
 station-stop timeout, group-key reply sent, authentication failure, DHCP
