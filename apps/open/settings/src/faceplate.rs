@@ -11,7 +11,7 @@ use violet::{
     faceplate::{
         self as fp,
         look::{self, Settings},
-        parts::{self, Row, Trail, FULL, H},
+        parts::{self, Row, Tone, Trail, FULL, H},
         spring::Motion,
         themes::{RAMP, THEMES},
         tokens::{layout, size, space, spring},
@@ -76,6 +76,8 @@ enum Act {
     DropPreset(String),
     OpenAgent,
     TryAgent,
+    /// Hand the search that found nothing to the agent: "Add a setting: …".
+    Ask,
 }
 
 enum Part {
@@ -88,6 +90,8 @@ enum Part {
     Themes { label: &'static str },
     Slider { key: &'static str, glyph: &'static str },
     Note(&'static str),
+    /// A search that found nothing: the bar that hands it to the agent (os.offer).
+    Offer,
 }
 
 fn options(key: &str) -> &'static [&'static str] {
@@ -304,7 +308,7 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                 }
                 Part::Ramp { label, .. } | Part::Presets { label } | Part::Themes { label } => out.push((label.to_string(), at)),
                 Part::Slider { key, .. } => out.push((capital(key), at)),
-                Part::Note(_) => {}
+                Part::Note(_) | Part::Offer => {}
             }
         }
     }
@@ -346,6 +350,10 @@ pub struct Menu {
     /// The page's list: it follows the finger, is thrown, gives past its ends and springs
     /// back (fp::scroll, as every list on the phone).
     list: fp::scroll::Scroller,
+    /// The film of the bar that hands an empty search to the agent (drawing is `&self`).
+    offer: RefCell<parts::OfferClock>,
+    /// The key at the foot, "Add a setting", is held.
+    adding_pressed: bool,
 }
 
 struct Down {
@@ -356,6 +364,8 @@ struct Down {
     slider: bool,
     /// The list was moving: this touch caught it, and presses nothing.
     caught: bool,
+    /// It came down on the key at the foot.
+    foot: bool,
 }
 
 impl Menu {
@@ -373,12 +383,28 @@ impl Menu {
             pressed: None,
             on_keys: false,
             list: fp::scroll::Scroller::new(1.0, 0.0),
+            offer: RefCell::new(parts::OfferClock::default()),
+            adding_pressed: false,
         }
+    }
+
+    /// A search on the first page that found nothing: the list offers the agent, and a key at
+    /// the foot says it too (Settings has no key of its own there).
+    fn adding(&self, st: &Status) -> bool {
+        self.page() == Page::Root && matches!(self.parts(st).as_slice(), [Part::Offer])
+    }
+
+    /// The key at the foot, "Add a setting": the rule of every key at the foot, a module high
+    /// at rest, a control high and 8 above the keyboard while it is up. Its top and height.
+    fn add_key(&self) -> (f32, f32) {
+        let up = if self.typing { 1.0 } else { 0.0 };
+        let h = violet::keyboard::key_height(fp::look().key, up);
+        (H - violet::keyboard::HEIGHT * up - violet::keyboard::foot(up) - h, h)
     }
 
     /// The window the page's list scrolls in, and how far it scrolls at most.
     fn range(&self, st: &Status) -> (f32, f32) {
-        let (top, bottom) = self.window();
+        let (top, bottom) = self.window(st);
         let list = self.parts(st);
         let (_, height) = self.place(&list);
         (bottom - top, (height - (bottom - top)).max(0.0))
@@ -389,6 +415,7 @@ impl Menu {
         self.typing = false;
         self.pressed = None;
         self.down = None;
+        self.adding_pressed = false;
     }
 
     /// Open a page by its name, for the tools that draw the reference's scenes.
@@ -399,7 +426,7 @@ impl Menu {
     }
 
     pub fn animating(&self) -> bool {
-        self.moving.borrow().values().any(Motion::moving) || self.list.moving()
+        self.moving.borrow().values().any(Motion::moving) || self.list.moving() || self.offer.borrow().playing()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -442,7 +469,15 @@ impl Menu {
     }
 
     /// Where the window of rows begins and ends.
-    fn window(&self) -> (f32, f32) {
+    fn window(&self, st: &Status) -> (f32, f32) {
+        let (top, foot) = self.bare_window();
+        if self.adding(st) {
+            return (top, self.add_key().0 - layout::SEAM);
+        }
+        (top, foot)
+    }
+
+    fn bare_window(&self) -> (f32, f32) {
         let root = self.page() == Page::Root;
         let head = parts::title_top(!root) + fp::t().readout_md.line + layout::STACK_MD;
         let top = if root { head + size::CONTROL_MD + layout::STACK_MD } else { head };
@@ -462,7 +497,7 @@ impl Menu {
                     (Row::new(name).value(value).trail(Trail::Chevron), Act::Open(at))
                 })
                 .collect();
-            return if rows.is_empty() { vec![Part::Note("Nothing found")] } else { vec![Part::Rows { label: None, rows }] };
+            return if rows.is_empty() { vec![Part::Offer] } else { vec![Part::Rows { label: None, rows }] };
         }
         page(self.page(), st)
     }
@@ -485,6 +520,7 @@ impl Menu {
             Part::Themes { .. } => labelled(THEMES.len() as f32 * fp::look().row),
             Part::Slider { .. } => size::CONTROL_LG,
             Part::Note(text) => parts::note_height(f, text, FULL),
+            Part::Offer => parts::offer_height(),
         }
     }
 
@@ -523,7 +559,7 @@ impl Menu {
         if root {
             parts::search(cv, f, layout::MARGIN, foot + layout::STACK_MD, FULL, "Search settings", &self.search, self.typing);
         }
-        let (top, bottom) = self.window();
+        let (top, bottom) = self.window(st);
         let x = layout::MARGIN;
         let list = self.parts(st);
         let (tops, _) = self.place(&list);
@@ -631,10 +667,23 @@ impl Menu {
                 Part::Note(text) => {
                     parts::note(cv, f, text, x, y, FULL);
                 }
+                Part::Offer => {
+                    let mut clock = self.offer.borrow_mut();
+                    clock.track(Some(self.search.trim()));
+                    parts::offer(cv, f, x, y, FULL, "Add", self.search.trim(), clock.frame(), false, self.pressed == Some((n, 0)));
+                }
             }
+        }
+        if !list.iter().any(|p| matches!(p, Part::Offer)) {
+            self.offer.borrow_mut().track(None);
         }
         cv.set_clip(clip);
         parts::round_window(cv, x, top, FULL, bottom - top);
+        if self.adding(st) {
+            // the key at the foot says it too, over the keyboard while it is up
+            let (ky, kh) = self.add_key();
+            parts::large_key(cv, f, (layout::MARGIN, ky, FULL, kh), "Add a setting", "plus", Tone::Accent, self.adding_pressed);
+        }
         if self.typing {
             self.keys.draw(cv, old)
         } else {
@@ -655,7 +704,7 @@ impl Menu {
 
     /// What is under a point of the window: the part, a row or field of it, and what it does.
     fn hit(&self, st: &Status, x: f32, y: f32) -> Option<(usize, usize, Act)> {
-        let (top, bottom) = self.window();
+        let (top, bottom) = self.window(st);
         if y < top || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
             return None;
         }
@@ -703,6 +752,7 @@ impl Menu {
                     let i = (under_label / fp::look().row).max(0.0) as usize;
                     (under_label >= 0.0 && i < THEMES.len()).then(|| (n, i, Act::Set("theme", THEMES[i].name.into())))
                 }
+                Part::Offer => Some((n, 0, Act::Ask)),
                 Part::Slider { .. } | Part::Note(_) => None,
             };
         }
@@ -710,7 +760,7 @@ impl Menu {
     }
 
     fn slider_under(&self, st: &Status, y: f32) -> Option<&'static str> {
-        let (top, _) = self.window();
+        let (top, _) = self.window(st);
         let list = self.parts(st);
         let (tops, _) = self.place(&list);
         let cy = y - top + self.scroll();
@@ -742,7 +792,16 @@ impl Menu {
             return None;
         }
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
-        let (top, bottom) = self.window();
+        let (top, bottom) = self.window(st);
+        if kind == TOUCH_DOWN && self.adding(st) {
+            // the key at the foot, "Add a setting": a key, never the list's
+            let (ky, kh) = self.add_key();
+            if (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= ky && y < ky + kh {
+                self.adding_pressed = true;
+                self.down = Some(Down { x, y, scroll: self.scroll(), dragged: false, slider: false, caught: false, foot: true });
+                return None;
+            }
+        }
         if kind == TOUCH_DOWN {
             let slider = y >= top && self.slider_under(st, y).is_some();
             let (view, most) = self.range(st);
@@ -751,7 +810,7 @@ impl Menu {
                 self.list.set(self.scroll());
             }
             let caught = !slider && y >= top && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
-            self.down = Some(Down { x, y, scroll: self.scroll(), dragged: false, slider, caught });
+            self.down = Some(Down { x, y, scroll: self.scroll(), dragged: false, slider, caught, foot: false });
             if caught {
                 self.pressed = None;
                 return None;
@@ -760,6 +819,23 @@ impl Menu {
             return if slider { self.slide_to(st, x, y) } else { None };
         }
         let Some(down) = self.down.as_mut() else { return None };
+        if down.foot {
+            let away = (x - down.x).hypot(y - down.y) > fp::tokens::press::CANCEL_DISTANCE;
+            if kind == TOUCH_MOVE {
+                self.adding_pressed &= !away;
+                return None;
+            }
+            if kind == TOUCH_UP {
+                self.down = None;
+                let (ky, kh) = self.add_key();
+                let inside = (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= ky && y < ky + kh;
+                if std::mem::take(&mut self.adding_pressed) && inside {
+                    self.typing = false;
+                    let _ = fp::ask_agent(&format!("Add a setting: {}", self.search.trim()));
+                }
+            }
+            return None;
+        }
         if down.slider {
             let sy = down.y;
             if kind == TOUCH_UP {
@@ -816,6 +892,10 @@ impl Menu {
         self.typing = false;
         match act {
             Act::None => None,
+            Act::Ask => {
+                let _ = fp::ask_agent(&format!("Add a setting: {}", self.search.trim()));
+                None
+            }
             Act::Open(page) => {
                 self.search.clear();
                 self.stack.push((page, 0.0));
@@ -978,12 +1058,33 @@ mod tests {
     }
 
     #[test]
+    fn a_search_that_finds_nothing_offers_the_agent_and_a_key_at_the_foot() {
+        look::wear(Settings::default());
+        let mut menu = Menu::new();
+        let st = Status::default();
+        menu.search = "night shift".into();
+        assert!(menu.adding(&st));
+        let (top, bottom) = menu.window(&st);
+        let (ky, kh) = menu.add_key();
+        assert!((bottom - (ky - layout::SEAM)).abs() < 0.01, "the list stops over the key");
+        assert!((kh - fp::look().key).abs() < 0.01, "a module high at rest");
+        let (_, _, act) = menu.hit(&st, 100.0, top + 10.0).unwrap();
+        assert_eq!(act, Act::Ask);
+        menu.typing = true;
+        let (ky, kh) = menu.add_key();
+        let kb = H - violet::keyboard::HEIGHT;
+        assert!((kb - (ky + kh) - 8.0).abs() < 0.5, "8 over the keyboard: {}", kb - (ky + kh));
+        menu.search = "wi".into();
+        assert!(!menu.adding(&st), "something found: no key");
+    }
+
+    #[test]
     fn a_touch_on_a_field_of_the_ramp_names_its_step() {
         look::wear(Settings::default());
         let mut menu = Menu::new();
         menu.open("colours");
         let st = Status::default();
-        let (top, _) = menu.window();
+        let (top, _) = menu.window(&st);
         // under the presets (two rows of chips) stands the ground's ramp: label (16) + 8, then two rows of seven fields
         let chips = 16.0 + 8.0 + 2.0 * (chip_size().1 + 8.0 + 16.0) + 16.0;
         let y = top + chips + 24.0 + 16.0 + 8.0 + ramp_cell() / 2.0;
