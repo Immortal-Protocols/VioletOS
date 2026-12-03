@@ -1572,9 +1572,13 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
         edit.keys.draw_dark(cv, fonts)
     } else if up > 0. {
         // the keyboard drawn standing, then put as far down as it still is
+        let down = fp::px((1. - up) * violet::keyboard::HEIGHT);
         let mut s = edit.scratch(cv.w, cv.h);
+        // what lies under the tray's round top corners where it will stand (the page): lifted
+        // into the scratch first, or its leftovers showed in the corners as it rose and fell
+        motion::raised(&mut s, cv, violet::keyboard::TOP, down, violet::keyboard::TRAY_CORNER);
         edit.keys.draw_dark(&mut s, fonts);
-        motion::lowered(cv, &s, violet::keyboard::TOP, fp::px((1. - up) * violet::keyboard::HEIGHT));
+        motion::lowered(cv, &s, violet::keyboard::TOP, down);
     }
     // the menu of the plus key opens above it, from its corner by the key
     let mut pop = edit.attach_pop.get();

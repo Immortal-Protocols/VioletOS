@@ -247,6 +247,20 @@ pub fn scaled(dst: &mut Canvas, src: &Canvas, shapes: &[(Rect, f32)], anchor: (f
     }
 }
 
+/// The `rows` rows of `src` from `y0 + down` copied onto `dst` from `y0` (`lowered` the other
+/// way): what a part drawn apart and then put `down` rows lower will stand over.
+pub fn raised(dst: &mut Canvas, src: &Canvas, y0: i32, down: i32, rows: i32) {
+    let w = dst.w.min(src.w);
+    for y in y0.max(0)..(y0 + rows).min(dst.h as i32) {
+        let from = y + down.max(0);
+        if from < 0 || from >= src.h as i32 {
+            continue;
+        }
+        let (a, b) = (y as usize * dst.w, from as usize * src.w);
+        dst.px[a..a + w].copy_from_slice(&src.px[b..b + w]);
+    }
+}
+
 /// Copy rows of `src` onto `dst` `down` rows lower: `src`'s rows from `y0` (device px) land
 /// from `y0 + down` to the foot of `dst` (both canvases the screen's size).
 pub fn lowered(dst: &mut Canvas, src: &Canvas, y0: i32, down: i32) {

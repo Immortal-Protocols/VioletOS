@@ -85,6 +85,10 @@ const ROW_GAP: f32 = space::S12;
 const PAD_TOP: f32 = space::S8;
 pub const HEIGHT: f32 = PAD_TOP + 4.0 * KEY_H + 3.0 * ROW_GAP + space::S8 + device::HANDSET.safe_bottom;
 pub const TOP: i32 = ((device::HANDSET.height - HEIGHT) * fp::SCALE) as i32;
+/// The tray's two top corners (device px): a key's corner plus the room between the keys and
+/// the tray's edge (Faceplate c4a31a6). What is under them is whatever the keyboard is drawn
+/// over: a keyboard drawn apart and put in place must have that under its corners first.
+pub const TRAY_CORNER: i32 = ((CORNER + PAD_TOP) * fp::SCALE) as i32;
 /// A thumb lands a little under what it aims at: a touch is read this much higher than it fell.
 const LIFT: f32 = 2.0;
 /// A finger that has travelled this far since it came down is aiming again.
@@ -487,9 +491,9 @@ impl Keyboard {
         // between the keys and the tray's edge, so the tray's corner and the first key's corner
         // are concentric
         let top = TOP + (drop * fp::SCALE) as i32;
-        let r = (CORNER + PAD_TOP) * fp::SCALE;
-        c.round_rect(Rect::new(0, top, W as i32, top + 2 * r as i32), r, ground.recess);
-        c.fill(Rect::new(0, top + r as i32, W as i32, c.bounds().y1), ground.recess);
+        let r = TRAY_CORNER;
+        c.round_rect(Rect::new(0, top, W as i32, top + 2 * r), r as f32, ground.recess);
+        c.fill(Rect::new(0, top + r, W as i32, c.bounds().y1), ground.recess);
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
         let all = keys(self.page, self.address);
         for &(key, x, y, w, h) in &all {

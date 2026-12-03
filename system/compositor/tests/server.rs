@@ -537,6 +537,9 @@ fn touches_on_the_band_never_reach_the_open_runtime_and_holding_it_goes_home() {
         p.now += 1_200_000_000;
         assert_eq!(finger(&mut d, &mut p, 364, 400, false), vec![(364, 400, false)]);
         assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_HOME, 0);
+        // and the next tap on the app's rows is the app's (the band's hold on the gesture ended
+        // with the pull: left behind, it swallowed this tap)
+        assert_eq!(tap(&mut d, &mut p, 300, 900), vec![(300, 900, true), (300, 900, false)]);
         // Sideways it stays the band's, and held still a second it goes Home.
         finger(&mut d, &mut p, 360, 5, true);
         assert!(finger(&mut d, &mut p, 460, 30, true).is_empty());

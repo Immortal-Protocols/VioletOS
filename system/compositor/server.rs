@@ -1451,9 +1451,14 @@ impl Display {
             self.touched_ns = now;
         }
         self.down = down;
-        // a press on the band handed to the app: the app's until it lifts
+        // a press on the band handed to the app: the app's until it lifts (and then the band's
+        // hold on the gesture ends too: its press was the system's when it came down, and a
+        // grab left behind swallowed the next tap)
         if self.band_handed {
             self.band_handed = down;
+            if !down {
+                self.comp.scene.route(x, y, false, false, false);
+            }
             return self.focused.then_some((x, y, down));
         }
         if let Some(p) = self.band_press.filter(|_| down && cfg!(band_over_app) && self.focused && self.ui.mode() == Mode::App) {
