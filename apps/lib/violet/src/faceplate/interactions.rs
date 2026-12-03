@@ -172,12 +172,27 @@ pub mod glide {
 pub mod agent_open {
     #[allow(unused_imports)]
     use super::*;
-    pub const TAU: f32 = 0.12;
-    pub const CLOSE: f32 = 0.09;
-    pub const WIDTH_LEADS: f32 = 3.0;
-    pub const RISE: f32 = 28.0;
+    pub const SPRING: Spring = spring(0.344, 1.0);
+    pub const SEEN_FROM: f32 = 0.88;
+    pub const WHOLE_AT: f32 = 0.995;
     pub const SCALE_FROM: f32 = 0.96;
-    pub const SEEN_FROM: f32 = 0.22;
+    pub const MEASURED: [[f32; 2]; 15] = [[0.0, 0.08], [17.0, 0.19], [33.0, 0.3], [50.0, 0.42], [67.0, 0.52], [83.0, 0.6], [100.0, 0.68], [133.0, 0.79], [167.0, 0.87], [200.0, 0.92], [250.0, 0.962], [300.0, 0.983], [350.0, 0.992], [400.0, 0.996], [483.0, 1.0]];
+}
+pub mod droplet {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const KEY_Y: f32 = 297.5;
+    pub const KEY_LEN: f32 = 72.0;
+    pub const OUT: f32 = 16.0;
+    pub const CORNER: f32 = 14.0;
+    pub const FILLET: f32 = 12.0;
+    pub const SWELL: f32 = 0.25;
+    pub const COMMIT: f32 = 96.0;
+    pub const FLICK: f32 = 550.0;
+    pub const PUSH_AWAY: f32 = 14.0;
+    pub const SHAPE: Spring = spring(0.3, 0.7);
+    pub const HINT: Spring = spring(0.4, 1.0);
+    pub const HINT_BY: f32 = 10.0;
 }
 pub mod chess {
     #[allow(unused_imports)]
@@ -260,15 +275,16 @@ pub mod edge_listening {
     pub const SOFT: f32 = 0.3;
     pub const BREATH: f32 = 0.045;
     pub const PERIOD: f32 = 5.03;
-    pub const ROWS: f32 = 1.0;
-    pub const INNER: f32 = 0.8;
-    pub const MARKED: [f32; 3] = [0.56, 0.22, 0.14];
+    pub const ROWS: f32 = 3.0;
+    pub const ROW_BRIGHT: [f32; 3] = [1.0, 0.84, 0.68];
+    pub const INNER: f32 = 0.86;
+    pub const MARKED: [f32; 3] = [0.56, 0.42, 0.32];
     pub mod you {
         #[allow(unused_imports)]
         use super::*;
-        pub const BRIGHT: f32 = 0.72;
+        pub const BRIGHT: f32 = 0.74;
         pub const REACH: f32 = 0.8;
-        pub const MARKED: [f32; 3] = [0.5, 0.2, 0.12];
+        pub const MARKED: [f32; 3] = [0.5, 0.38, 0.28];
     }
 }
 pub mod edge_rows {
@@ -288,11 +304,11 @@ pub mod edge_rows {
         #[allow(unused_imports)]
         use super::*;
         pub const ROWS: f32 = 3.0;
-        pub const PITCH: f32 = 4.2;
-        pub const FIRST: f32 = 3.2;
-        pub const GAP: f32 = 3.5;
-        pub const REST: f32 = 0.5;
-        pub const LIT: f32 = 0.95;
+        pub const PITCH: f32 = 4.4;
+        pub const FIRST: f32 = 3.4;
+        pub const GAP: f32 = 3.8;
+        pub const REST: f32 = 0.62;
+        pub const LIT: f32 = 1.05;
     }
 }
 pub mod island {

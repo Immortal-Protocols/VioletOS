@@ -604,7 +604,8 @@ impl Runtime {
         // the edge in three rows (round 27's `edgeRows`, a look setting kept in /data/settings):
         // read once, and again whenever it is set (device.rs "set")
         if s.edge_rows.is_none() {
-            s.edge_rows = Some(self.setting("fp.edgeRows").is_some_and(|v| v.trim() == "three"));
+            // round 31: three rows the form in use; two only when chosen
+            s.edge_rows = Some(self.setting("fp.edgeRows").is_none_or(|v| v.trim() != "two"));
         }
         let three = s.edge_rows == Some(true);
         tone << 8 | (three as u32) << 7 | (edged as u32) << 6 | style << 3 | (s.answered as u32) << 2 | phase

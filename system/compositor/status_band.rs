@@ -360,17 +360,22 @@ pub mod edge {
         lit: f32,
     }
     const TWO: Rows = Rows { n: 2, pitch: 5.0, first: 4.0, gap: 4.5, rest: 0.6, lit: 1.15 };
-    const THREE: Rows = Rows { n: 3, pitch: 4.2, first: 3.2, gap: 3.5, rest: 0.5, lit: 0.95 };
+    // round 31: three rows the form in use: pitch 4.4, rows 3.4 / 7.2 / 11.0 in
+    const THREE: Rows = Rows { n: 3, pitch: 4.4, first: 3.4, gap: 3.8, rest: 0.62, lit: 1.05 };
     // interactions::edge_listening (round 27): while it only listens the outer row alone is
     // lit (BRIGHT over REACH of its length, breathing); the rows further in are only marked,
     // and every row's dots are INNER the size of the row outside it; your side the same way in
     // the print of what lies under (ink-1), its outer row lit at YOU_BRIGHT
+    // round 31 (interactions::edge_listening): while it listens ALL its rows are lit, each a
+    // little less than the one outside it (ROW_BRIGHT), and each row's dots INNER the size of
+    // the row outside it; yours the same way at YOU_BRIGHT (round 27's one row was a misreading)
     const BRIGHT: f32 = 0.94;
     const REACH: f32 = 0.8;
-    const INNER: f32 = 0.8;
-    const MARKED: [f32; 3] = [0.56, 0.22, 0.14];
-    const YOU_BRIGHT: f32 = 0.72;
-    const YOU_MARKED: [f32; 3] = [0.5, 0.2, 0.12];
+    const INNER: f32 = 0.86;
+    const ROW_BRIGHT: [f32; 3] = [1.0, 0.84, 0.68];
+    const MARKED: [f32; 3] = [0.56, 0.42, 0.32];
+    const YOU_BRIGHT: f32 = 0.74;
+    const YOU_MARKED: [f32; 3] = [0.5, 0.38, 0.28];
     const SOFT: f32 = 0.3;
     const BREATH: f32 = 0.045;
     const PERIOD: f32 = 5.03;
@@ -558,8 +563,8 @@ pub mod edge {
                     };
                     // one row lit is for listening; while the agent speaks every row of its side is
                     // lit at least as while listening, the voice running through them (round 29)
-                    if row == 0 || (sd == 0 && self.phase == SPEAKING) {
-                        let here = if sd == 0 { BRIGHT } else { YOU_BRIGHT } * smooth((breath - far) / SOFT);
+                    {
+                        let here = if sd == 0 { BRIGHT } else { YOU_BRIGHT } * ROW_BRIGHT[(row as usize).min(2)] * smooth((breath - far) / SOFT);
                         if here > want * glow {
                             want = here;
                             glow = 1.0;
@@ -651,8 +656,9 @@ pub mod droplet {
 
     const SCALE: f32 = 2.0;
     const W: f32 = 360.0;
-    /// interactions::agent_open::TAU: the agent's screen opens on 1 - e^(-t / 0.12) (round 29).
-    const AGENT_OPEN_TAU: f32 = 0.12;
+    /// interactions::agent_open::spring (round 31): iOS's full-screen cover, response 0.344 s,
+    /// damping ratio 1.
+    const AGENT_OPEN_RESPONSE: f32 = 0.344;
     const H: f32 = 800.0;
     /// The power key on the Moto G Play 2024: logical rows 261 to 334 at the right edge
     /// (measured from Motorola's renders, ±5).
@@ -728,15 +734,11 @@ pub mod droplet {
         last: (f32, f32),
         speed: f32,
         t: f32,
-        /// The agent's screen opening (round 29, interactions::agent_open): one progress on
-        /// the exponential curve, and where each part stood when it set off.
-        lp: f32,
-        from: [f32; 6],
     }
 
     impl Droplet {
         pub fn new() -> Self {
-            Droplet { phase: HIDDEN, out: Spr::at(0.0), len: Spr::at(KEY_LEN), cy: Spr::at(KEY_Y), depth: Spr::at(DEPTH), corner: Spr::at(CORNER), fillet: Spr::at(FILLET), swell: Spr::at(0.2), alpha: 1.0, pulse: 0.0, start: 0.0, pull: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, lp: 0.0, from: [0.0; 6] }
+            Droplet { phase: HIDDEN, out: Spr::at(0.0), len: Spr::at(KEY_LEN), cy: Spr::at(KEY_Y), depth: Spr::at(DEPTH), corner: Spr::at(CORNER), fillet: Spr::at(FILLET), swell: Spr::at(0.2), alpha: 1.0, pulse: 0.0, start: 0.0, pull: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0 }
         }
 
         /// It comes out of the edge (the agent has come).
@@ -832,9 +834,10 @@ pub mod droplet {
             self.corner.to = SCREEN_CORNER;
             self.fillet.to = 0.0;
             self.swell.to = 1.0;
-            // round 29: two movements on one progress; step() moves every part from here
-            self.lp = 0.0;
-            self.from = [self.out.x, self.depth.x, self.len.x, self.cy.x, self.corner.x, self.fillet.x];
+            // round 31: every part from rest on the cover spring (step())
+            for s in [&mut self.out, &mut self.depth, &mut self.len, &mut self.cy, &mut self.corner, &mut self.fillet] {
+                s.v = 0.0;
+            }
         }
 
         /// The agent's page is in front: the black that filled the screen goes.
@@ -856,28 +859,18 @@ pub mod droplet {
             }
             let mut moving = false;
             if matches!(self.phase, LAUNCH | FADE) {
-                // the agent's screen opens in two movements on one progress p (round 29,
-                // interactions::agent_open, os/agent.js place()): p on the exponential curve,
-                // tau 0.12; across (how far in from the edge) and the corners follow
-                // 1 - (1 - p)^3 and lead, so it is a band across first; down (its length)
-                // follows p, so the sheet then pours and slows into its place
-                self.lp = 1.0 - (1.0 - self.lp) * expf(-dt / AGENT_OPEN_TAU);
-                if self.lp > 0.999 {
-                    self.lp = 1.0;
-                }
-                let (p, q) = (self.lp, 1.0 - (1.0 - self.lp) * (1.0 - self.lp) * (1.0 - self.lp));
-                let f = self.from;
-                let go = |s: &mut Spr, from: f32, k: f32| {
-                    s.x = from + (s.to - from) * k;
-                    s.v = 0.0;
-                };
-                go(&mut self.out, f[0], q);
-                go(&mut self.depth, f[1], q);
-                go(&mut self.len, f[2], p);
-                go(&mut self.cy, f[3], p);
-                go(&mut self.corner, f[4], q);
-                go(&mut self.fillet, f[5], q);
-                moving |= self.lp < 1.0;
+                // round 31: one rectangle, every side on iOS's own full-screen cover spring,
+                // measured in the simulator (CASpringAnimation mass 3, stiffness 1000, damping
+                // 500: critically damped, response 0.344 s): 68 % after 100 ms, 99 % after 350
+                // (interactions::agent_open; rounds 29-30's two movements on tau 0.12 were slow
+                // at their end)
+                let (r, z) = (AGENT_OPEN_RESPONSE, 1.0);
+                moving |= self.out.step(dt, r, z);
+                moving |= self.depth.step(dt, r, z);
+                moving |= self.len.step(dt, r, z);
+                moving |= self.cy.step(dt, r, z);
+                moving |= self.corner.step(dt, r, z);
+                moving |= self.fillet.step(dt, r, z);
             } else {
                 moving |= self.out.step(dt, 0.3, 0.7);
                 moving |= self.depth.step(dt, 0.3, 0.7);

@@ -951,7 +951,7 @@ fn sync_island(d: &mut Display, p: &mut Phone, isle: [u8; 4]) -> Message {
 }
 
 #[test]
-fn on_the_handset_the_island_stands_in_the_band() {
+fn on_the_handset_there_is_no_island_in_the_band() {
     if !cfg!(band_over_app) {
         return;
     }
@@ -973,11 +973,9 @@ fn on_the_handset_the_island_stands_in_the_band() {
         }
         std::fs::write(format!("{dir}/island_word.ppm"), out).unwrap();
     }
-    // the box: 192 wide at 12, centred; its tone a little inside its left edge
-    assert_eq!(p.pixel(360 - 90, 30), 0xff3a_3835, "the island's box");
-    assert_eq!(p.pixel(360 - 110, 30), 0xff13_1211, "the app's own ground beside it");
-    // a lamp and a word in it: lighter print somewhere in the middle
-    assert!((300..420).any(|x| (p.pixel(x, 36) >> 16) & 255 > 0x80), "the word is printed");
+    // round 31: no island, whatever version the agent asks for; the app's own ground there
+    assert_eq!(p.pixel(360 - 90, 30), 0xff13_1211, "no island's box");
+    assert!((300..420).all(|x| (p.pixel(x, 36) >> 16) & 255 < 0x40), "no word printed");
     // the strip is no longer the agent's handle: the power key's droplet is
     p.now += 900_000_000;
     finger(&mut d, &mut p, 360, 20, true);
@@ -1033,40 +1031,40 @@ fn on_the_handset_the_agents_edge_lights_the_top_corners_over_any_app() {
 }
 
 #[test]
-fn the_edge_listening_lights_only_its_outer_row_and_three_rows_are_smaller() {
-    // round 27: while it only listens the outer row alone is lit; the rows further in are
-    // marked, their dots 0.8 the size of the row outside; three rows of smaller dots to try
+fn the_edge_listening_lights_all_three_rows_each_a_little_less_inside() {
+    // round 31: while it listens every row is lit, each a little less than the one outside
+    // it, and each row's dots 0.86 the size of the row outside; three rows the form in use
     let mut e = ui::edge::Edge::new();
+    e.set_rows(true);
+    assert_eq!(e.rows(), 3);
     e.start();
     e.phase = ui::edge::LISTENING;
     for _ in 0..90 {
         e.push(0.0, 0.0);
         e.step(1.0 / 60.0);
     }
-    let (mut outer, mut inner) = (0.0f32, 0.0f32);
-    let mut biggest_inner = 0.0f32;
+    // the agent's side along the top, near its corner: the rows by their height (3.4, 7.2, 11
+    // logical in: 6.8, 14.4, 22 device)
+    let mut rows = [(0.0f32, 0.0f32); 3];
     e.each(|x, y, r, a, left| {
-        // the outer row stands 4 logical in from the top (8 device): the agent's side near
-        // the top-left corner, along the top
         if left && x > 80.0 && x < 200.0 {
-            if (y - 8.0).abs() < 1.0 { outer = outer.max(a); } else { inner = inner.max(a); biggest_inner = biggest_inner.max(r); }
+            let k = if y < 10.0 { 0 } else if y < 18.0 { 1 } else { 2 };
+            rows[k] = (rows[k].0.max(a), rows[k].1.max(r));
         }
     });
-    assert!(outer > 0.8, "the outer row is lit: {outer}");
-    assert!(inner < 0.4, "the inner row is only marked: {inner}");
-    assert!(biggest_inner <= 0.6 * 0.8 * 2.0 + 0.01, "inner dots 0.8 the size: {biggest_inner}");
+    assert!(rows.iter().all(|&(a, _)| a > 0.5), "every row is lit: {rows:?}");
+    assert!(rows[0].0 >= rows[1].0 && rows[1].0 >= rows[2].0, "each a little less inside: {rows:?}");
+    assert!(rows[1].1 < rows[0].1 && rows[2].1 < rows[1].1, "each row's dots smaller inside: {rows:?}");
+    assert!(rows[0].1 <= 1.05 * 2.0 + 0.01, "the outer dots at most 1.05 lit: {rows:?}");
+    // two rows when chosen: fewer dots
     let count = |e: &ui::edge::Edge| { let mut n = 0; e.each(|_, _, _, _, _| n += 1); n };
-    let two = count(&e);
-    e.set_rows(true);
-    assert_eq!(e.rows(), 3);
+    let three = count(&e);
+    e.set_rows(false);
     for _ in 0..90 {
         e.push(0.0, 0.0);
         e.step(1.0 / 60.0);
     }
-    let mut largest = 0.0f32;
-    e.each(|_, _, r, _, _| largest = largest.max(r));
-    assert!(count(&e) > two, "three rows have more dots");
-    assert!(largest <= 0.95 * 2.0 + 0.01, "three rows' dots are smaller: {largest}");
+    assert!(count(&e) < three, "two rows have fewer dots");
 }
 
 #[test]

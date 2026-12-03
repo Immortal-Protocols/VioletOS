@@ -138,6 +138,9 @@ impl Sprung {
 /// the agent's phase and whether it has answered), the answer spring `e` (0.4, 0.88), the dip
 /// that says "pull me" (on the snap spring: 9 when the agent comes, 7 when it answers) and the
 /// lamp that breathes while it thinks (1 to 0.25 and back in 1.6 s).
+/// Faceplate round 31: the island is out of use (interactions.island, islandLine, agentIsle).
+const NO_ISLAND: bool = true;
+
 #[derive(Clone, Copy, Default)]
 struct IslandState {
     style: u8,
@@ -160,7 +163,9 @@ struct IslandState {
 impl IslandState {
     fn update(&mut self, word: [u8; 4], active: bool) {
         let flags = word[3];
-        let style = if active { (flags >> 3) & 7 } else { 0 };
+        // round 31: no island in the band; the edge and the droplet are the agent's (the word,
+        // tab, hidden and line versions are out of use)
+        let style = if active && !NO_ISLAND { (flags >> 3) & 7 } else { 0 };
         let phase = flags & 3;
         let answered = flags & 4 != 0;
         let tone = 0xff00_0000 | (word[0] as u32) << 16 | (word[1] as u32) << 8 | word[2] as u32;
