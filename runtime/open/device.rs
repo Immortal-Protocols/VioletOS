@@ -267,11 +267,17 @@ struct MotionMeter {
     gap_max: u64,
     over: u32,
     waited: u64,
+    /// While the movement waits for a cold app's first frame: since when.
+    wait_from: u64,
     first: u64,
 }
 
 impl MotionMeter {
     fn frame(&mut self, at: u64, drew: u64) {
+        if self.wait_from != 0 {
+            self.waited += at.saturating_sub(self.wait_from);
+            self.wait_from = 0;
+        }
         if self.frames == 0 {
             self.first = at.saturating_sub(self.began);
         } else {
@@ -935,8 +941,8 @@ impl Runtime {
             self.shell.meter = MotionMeter { began: now, ..Default::default() };
         }
         if app.is_none() && motion.goal == 1.0 && !motion.dragging() && motion.p >= super::app_motion::FACE_ONLY {
-            if self.shell.meter.last != 0 {
-                self.shell.meter.waited += now.saturating_sub(self.shell.meter.last.max(self.shell.meter.began));
+            if self.shell.meter.wait_from == 0 {
+                self.shell.meter.wait_from = now;
             }
             motion.wait_for_surface(now);
             motion.retry_at(now);

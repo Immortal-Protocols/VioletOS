@@ -14,6 +14,8 @@ What it does, in order:
  3. imports the values, themes, icons and looks (tools/import_faceplate.py) from a clean
     export of COMMIT, never from the design's working folder (which may hold work in
     progress); git diff then shows exactly what the new values change;
+ 1b. lists every movement of the design (keyframes, transitions, springs, timers) that is new
+    or changed against tools/motion_ledger.json (tools/faceplate_motion.py);
  4. builds the applications for the Mac and compares every scene with the pictures of COMMIT
     (tools/faceplate_host.py --all), then lists, against the last sync, every scene whose
     numbers got worse or better: build/faceplate-host/sync-<commit>.log.
@@ -81,6 +83,11 @@ def main(argv):
         scenes = [l for l in git("diff", "--name-status", f"{since}..{target}", "--", "handoff/screens").splitlines() if l.endswith(".json")]
         if scenes:
             print("\nscenes added (A) or re-shot (M):\n  " + " ".join(f"{l.split()[0]}:{Path(l.split()[-1]).stem}" for l in scenes))
+
+    # 1b. every movement of the design against the motion ledger: what moves anew, or
+    # differently, is work before anything goes to the phone (tools/faceplate_motion.py)
+    motion = sh(f"/usr/bin/python3 tools/faceplate_motion.py {target}")
+    print("\nmovements:\n" + "\n".join("  " + l for l in (motion.stdout + motion.stderr).strip().splitlines()))
 
     # 2. the pictures of the target
     pinned = ROOT / f"build/faceplate-reference-{target}"

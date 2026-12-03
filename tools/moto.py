@@ -10,6 +10,7 @@
     tools/moto.py shot NAME        a picture of the screen: build/phone/NAME.png
     tools/moto.py tap X Y          a tap, in logical pixels (360 x 800)
     tools/moto.py swipe X0 Y0 X1 Y1 [STEPS]   a drag, in logical pixels
+    tools/moto.py smooth           a measured tour: opens, closes, throws, the tremble, against 16.7 ms
 
 Rules it keeps, whatever it is asked: only slot A is ever written, never slot B; an image is
 installed only after the same bytes started and showed Home from memory; nothing is written
@@ -312,8 +313,102 @@ def cmd_swipe(x0, y0, x1, y1, steps=10):
     touch(x1, y1, False)
 
 
+# ---------------------------------------------------------------- how smooth it is
+
+# what a frame may take: the panel's 60 a second, with a little room
+BUDGET = {"gap avg": 17.5, "over 20 ms": 1, "waited": 0}
+
+
+def _new_lines(before):
+    """The log lines that came after `before` (the log keeps only the last few)."""
+    now = log_lines(status())
+    for k in range(min(len(before), len(now)), 0, -1):
+        if before[-k:] == now[:k]:
+            return now[k:]
+    return now
+
+
+def _measure(name, act, settle=2.5, kinds=(" movement ", "tremble ")):
+    before = log_lines(status())
+    act()
+    time.sleep(settle)
+    lines = [l for l in _new_lines(before) if any(k in l for k in kinds)]
+    return [(name, l) for l in lines[-1:]]
+
+
+def _number(line, key):
+    import re
+    m = re.search(re.escape(key) + r" ([0-9.]+)", line)
+    return float(m.group(1)) if m else None
+
+
+def _home_at_top():
+    """Home in front, its tiles at the top, search closed."""
+    cmd_swipe(180, 796, 180, 300, 30)          # whatever is open goes (on Home: nothing much)
+    time.sleep(2)
+    cmd_swipe(180, 250, 180, 750, 12)          # the tiles to the top (or search comes down)
+    time.sleep(2)
+    out = ROOT / "build/phone/smooth-check.png"
+    cmd_shot("smooth-check")
+    try:
+        from PIL import Image
+        im = Image.open(out).convert("RGB")
+        # the keyboard's tray at the foot: search is open; the edge closes it
+        if sum(im.getpixel((360, 1560))) < sum(im.getpixel((360, 900))) - 20:
+            cmd_swipe(180, 796, 180, 400, 30)
+            time.sleep(2)
+    except Exception:
+        pass
+
+
+def cmd_smooth():
+    """A tour of the interactions on the phone through the cable, each measured by the
+    phone's own meters: opening and closing applications (the runtime's), throws (each
+    application's), Home's tremble. Every line against the budget: a frame every 16.7 ms,
+    none over 20, no wait for an application's first frame. Nothing is installed or written.
+    The phone must be idle (no finger in the last seconds)."""
+    hands_off()
+    # from here the touches are the tour's own: it does not stop for its own finger
+    os.environ["MOTO_FORCE"] = "1"
+    _home_at_top()
+    results = []
+    for name, x, y in (("Notes", 265, 420), ("Compass", 60, 420), ("Settings", 265, 676)):
+        results += _measure(f"open {name}", lambda: cmd_tap(x, y), settle=1.5, kinds=("open: movement",))
+        if name == "Settings":
+            results += _measure("throw Settings", lambda: cmd_swipe(180, 650, 180, 250, 6))
+        results += _measure(f"close {name}", lambda: cmd_swipe(180, 796, 180, 300, 30), kinds=("close: movement",))
+    results += _measure("throw Home", lambda: (cmd_swipe(180, 650, 180, 350, 5), time.sleep(2), cmd_swipe(180, 300, 180, 600, 5)), settle=2, kinds=("home: movement",))
+    def tremble():
+        host("touch", 530, 840, 1, timeout=10)
+        time.sleep(1.2)
+        host("touch", 530, 840, 0, timeout=10)
+        time.sleep(3)
+        cmd_tap(180, 756)
+    results += _measure("tremble", tremble, settle=1.5, kinds=("tremble ",))
+    failed = 0
+    print(f"{'':16} {'frames':>6} {'gap avg':>8} {'max':>6} {'over 20':>8} {'waited':>7}  verdict")
+    for name, line in results:
+        frames = _number(line, "movement") or _number(line, "tremble")
+        avg = _number(line, "gap avg") or _number(line, "every")
+        mx = _number(line, "max")
+        over = _number(line, "over 20 ms") or 0
+        waited = _number(line, "waited for the app") or 0
+        ok = avg is not None and avg <= BUDGET["gap avg"] and over <= BUDGET["over 20 ms"] and waited <= BUDGET["waited"]
+        # a throw's own frames while the cable's finger is down come as the cable sends them
+        # (30 to 80 ms apart): only its average is held to the budget, loosely
+        cable = name.startswith("throw") and not ok and avg is not None and avg <= 19.0 and waited == 0
+        failed += not (ok or cable)
+        verdict = "ok" if ok else "ok (cable)" if cable else "SLOW"
+        print(f"{name:16} {frames or 0:6.0f} {avg or 0:8.1f} {mx or 0:6.1f} {over:8.0f} {waited:7.0f}  {verdict}")
+    if not results:
+        print("nothing measured: was the phone on Home?")
+    print(f"\n{len(results) - failed} of {len(results)} within the budget (a frame every 16.7 ms, none over 20 ms, no waiting)")
+    if failed:
+        raise SystemExit(1)
+
+
 COMMANDS = {"ship": cmd_ship, "build": cmd_build, "try": cmd_try, "install": cmd_install, "meter": cmd_meter,
-            "status": cmd_status, "shot": cmd_shot, "tap": cmd_tap, "swipe": cmd_swipe}
+            "status": cmd_status, "shot": cmd_shot, "tap": cmd_tap, "swipe": cmd_swipe, "smooth": cmd_smooth}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:

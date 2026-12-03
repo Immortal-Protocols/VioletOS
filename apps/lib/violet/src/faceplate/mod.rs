@@ -4,6 +4,7 @@
 pub mod art;
 pub mod colours;
 pub mod edge;
+pub mod interactions;
 pub mod look;
 pub mod looks;
 pub mod orb;

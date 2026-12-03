@@ -680,7 +680,8 @@ impl Runtime {
     /// closed for it. Such an app is not "running" for Home until it is opened.
     fn warm_tick(&mut self, now: u64) {
         /// Home's own applications (the Faceplate ones); a browser or a test is not warmed.
-        const WARM: [&str; 13] = ["music", "locomo", "notes", "settings", "recorder", "store", "calculator", "compass", "maps", "chess", "health", "pixels", "fingerid"];
+        /// In the order they are warmed: the most used first (there are not slots for all).
+        const WARM: [&str; 13] = ["settings", "notes", "music", "locomo", "recorder", "store", "calculator", "compass", "maps", "health", "chess", "pixels", "fingerid"];
         if now < self.warm_next {
             return;
         }
@@ -697,9 +698,9 @@ impl Runtime {
             return;
         }
         let running: Vec<String> = self.apps.iter().flatten().map(|a| String::from(self.started_as(&a.path))).collect();
-        let next = self.app_entries().into_iter().find(|p| {
-            let name = p.strip_prefix("/apps/").unwrap_or(p);
-            WARM.contains(&name) && !running.iter().any(|r| r == p) && !self.warm_failed.contains(p)
+        let entries = self.app_entries();
+        let next = WARM.iter().map(|name| alloc::format!("/apps/{}", name)).find(|p| {
+            entries.contains(p) && !running.iter().any(|r| r == p) && !self.warm_failed.contains(p)
         });
         let Some(path) = next else { return };
         match self.launch(&path, &[], None) {

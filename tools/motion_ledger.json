@@ -1,0 +1,777 @@
+{
+ "os/agent.js js: const e = new SpringValue(0, { spring: { response: 0.4, dampingRatio: 0.88 }, precision: 0.002, onUpdate: () => place() }); // 0 the island · 1 the island showi": {
+  "value": "const e = new SpringValue(0, { spring: { response: 0.4, dampingRatio: 0.88 }, precision: 0.002, onUpdate: () => place() }); // 0 the island · 1 the island showing its pull line",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: const nod = new SpringValue(0, { spring: 'snap', onUpdate: () => place() }); // the small dip that says \"pull me\"": {
+  "value": "const nod = new SpringValue(0, { spring: 'snap', onUpdate: () => place() }); // the small dip that says \"pull me\"",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: const p = new SpringValue(0, { spring: 'sheet', precision: 0.0015, onUpdate: () => place() }); // 0 the island · 1 the whole screen": {
+  "value": "const p = new SpringValue(0, { spring: 'sheet', precision: 0.0015, onUpdate: () => place() }); // 0 the island · 1 the whole screen",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: const ready = () => { const has = field.value.trim() || attached.length, icon = has ? 'arrow-up' : talking ? 'stop' : 'wave'; if (sendKey.getAttribute('icon') !": {
+  "value": "const ready = () => { const has = field.value.trim() || attached.length, icon = has ? 'arrow-up' : talking ? 'stop' : 'wave'; if (sendKey.getAttribute('icon') !== icon) { sendKey.setAttribute('icon', icon); sendKey.animate([{ scale: 0.8 }, { scale: 1.08 }, { scale: 1 }], { duration: 240, easing: 'cubic-bezier(0.2, 0, 0, 1)' }); } sendKey.setAttribute('label', has ? 'Send' : talking ? 'Stop talking' : 'Speak with the agent'); };",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: const sy = new SpringValue(-1, { spring: 'snap', precision: 0.002, onUpdate: (v) => { strip.style.transform = `translateY(${v * 100}%)`; place(); } });": {
+  "value": "const sy = new SpringValue(-1, { spring: 'snap', precision: 0.002, onUpdate: (v) => { strip.style.transform = `translateY(${v * 100}%)`; place(); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: const was = open; open = false; closing = true; p.to(0, { spring: QUICK }); e.to(0, { spring: QUICK });": {
+  "value": "const was = open; open = false; closing = true; p.to(0, { spring: QUICK }); e.to(0, { spring: QUICK });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: d.animate([{ transform: 'translateY(36px) scale(0.92)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 340, easing: 'cubic-bezier(0.2, 0.9, 0.25,": {
+  "value": "d.animate([{ transform: 'translateY(36px) scale(0.92)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 340, easing: 'cubic-bezier(0.2, 0.9, 0.25, 1)' });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); p.to(1, { spring: Math.abs(velocity) > 0.": {
+  "value": "function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); p.to(1, { spring: Math.abs(velocity) > 0.4 ? 'throw' : 'sheet', velocity }).then(() => { if (open) e.set(0); }); scrollEnd(); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: function shrink(velocity = 0) { talkHere(false); open = false; closing = true; field.blur(); p.to(0, { spring: Math.abs(velocity) > 0.4 ? { response: 0.3, dampi": {
+  "value": "function shrink(velocity = 0) { talkHere(false); open = false; closing = true; field.blur(); p.to(0, { spring: Math.abs(velocity) > 0.4 ? { response: 0.3, dampingRatio: 0.9 } : CLOSE, velocity }).then((done) => { if (done) closing = false; }); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: function talkHere(on) { if (talking === on || (on && !active)) return; talking = on; win.toggleAttribute('data-talking', on); const box = $('[data-listen]'); bo": {
+  "value": "function talkHere(on) { if (talking === on || (on && !active)) return; talking = on; win.toggleAttribute('data-talking', on); const box = $('[data-listen]'); box.hidden = !on || taped; /* (with the grille on screen there is no second figure: the grille is where a voice shows) */ if (on) { field.blur(); box.animate([{ opacity: 0, transform: 'translateY(16px) scale(0.9)' }, { opacity: 1, transform: 'none' }], { duration: 300, easing: 'cubic-bezier(0.2, 0.9, 0.25, 1)' }); haptic('commit'); set('listening'); } ready(); scrollEnd(); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: pending.animate([{ transform: 'translateY(12px)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 260, delay: 120, easing: 'cubic-bezier(0.2, 0, 0": {
+  "value": "pending.animate([{ transform: 'translateY(12px)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 260, delay: 120, easing: 'cubic-bezier(0.2, 0, 0, 1)', fill: 'backwards' });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: setTimeout(() => { if (active) return; sy.to(-1, { spring: QUICK, velocity: -2 }).then((done) => { closing = false; if (done && !active) { strip.hidden = true; ": {
+  "value": "setTimeout(() => { if (active) return; sy.to(-1, { spring: QUICK, velocity: -2 }).then((done) => { closing = false; if (done && !active) { strip.hidden = true; win.hidden = true; sides?.stop(); pulse.stop(); tape2.stop(); tape1?.stop(); } }); }, was ? 140 : 70);",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/calculator.js js: const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; } });": {
+  "value": "const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/chess.js .ch-side {transition}": {
+  "value": "background-color var(--fp-duration-base) var(--fp-ease-standard), color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/chess.js /* where the piece may go: points that open one after the other, the nearest first */ .ch-sq[data-to]::before {animation}": {
+  "value": "ch-pop var(--fp-duration-quick) var(--fp-ease-standard) backwards",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/chess.js @keyframes ch-pop": {
+  "value": "from { scale: 0; }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/chess.js js: fig.animate([{ translate: `${(a.left - b.left) / k}px ${(a.top - b.top) / k}px`, scale: lift }, { translate: '0px 0px', scale: 1 }], { duration: 260, easing: 'c": {
+  "value": "fig.animate([{ translate: `${(a.left - b.left) / k}px ${(a.top - b.top) / k}px`, scale: lift }, { translate: '0px 0px', scale: 1 }], { duration: 260, easing: 'cubic-bezier(0.2, 0, 0, 1)' }).finished.then(() => cell.removeAttribute('data-top'), () => {}); };",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/chess.js js: ghost?.animate([{ scale: 1, opacity: 1 }, { scale: 0.3, opacity: 0 }], { duration: 220, delay: wasCarried ? 0 : 110, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill:": {
+  "value": "ghost?.animate([{ scale: 1, opacity: 1 }, { scale: 0.3, opacity: 0 }], { duration: 220, delay: wasCarried ? 0 : 110, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }).finished.then(() => ghost.remove(), () => ghost.remove());",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/chess.js js: if (wasCarried) sq(m.to).querySelector('.ch-fig')?.animate([{ scale: 1.35 }, { scale: 1 }], { duration: 200, easing: 'cubic-bezier(0.2, 0, 0, 1)' }); else glide": {
+  "value": "if (wasCarried) sq(m.to).querySelector('.ch-fig')?.animate([{ scale: 1.35 }, { scale: 1 }], { duration: 200, easing: 'cubic-bezier(0.2, 0, 0, 1)' }); else glide(m.to, from, 1.2);",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/compass.js .cp-row [data-arrow] {transition}": {
+  "value": "color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/compass.js js: const heading = new SpringValue(324, { spring: 'move', precision: 0.02, onUpdate: draw });": {
+  "value": "const heading = new SpringValue(324, { spring: 'move', precision: 0.02, onUpdate: draw });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/compass.js js: onEnd: ({ vx }) => { dragging = false; heading.to(heading.value - (project(vx, G.deceleration) * 0.5) / 3, { spring: 'settle', velocity: -vx * 0.5 }); },": {
+  "value": "onEnd: ({ vx }) => { dragging = false; heading.to(heading.value - (project(vx, G.deceleration) * 0.5) / 3, { spring: 'settle', velocity: -vx * 0.5 }); },",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/maps.js js: const fly = (x, y, z) => { wrap(); fineness(); vx.to(x, { spring: TURNING }); vy.to(y, { spring: TURNING }); lz.to(Math.log2(z), { spring: FLY }); };": {
+  "value": "const fly = (x, y, z) => { wrap(); fineness(); vx.to(x, { spring: TURNING }); vy.to(y, { spring: TURNING }); lz.to(Math.log2(z), { spring: FLY }); };",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/maps.js js: const gl = new SpringValue(0, { spring: { response: 0.6, dampingRatio: 1 }, precision: 0.0004, onUpdate: (u) => { if (!glide) return; const l = glide.l0 + (glid": {
+  "value": "const gl = new SpringValue(0, { spring: { response: 0.6, dampingRatio: 1 }, precision: 0.0004, onUpdate: (u) => { if (!glide) return; const l = glide.l0 + (glide.l1 - glide.l0) * u, z = 2 ** l; lz.set(l); vx.set(glide.ax - (glide.ox / z) * glide.e); vy.set(clamp(glide.ay + glide.oy / z, YMIN, YMAX)); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/maps.js js: const grown = new SpringValue(0, { spring: 'snap', onUpdate: () => ask() }); // how far the chosen marker has grown into its balloon": {
+  "value": "const grown = new SpringValue(0, { spring: 'snap', onUpdate: () => ask() }); // how far the chosen marker has grown into its balloon",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/maps.js js: const home = () => { const a = Math.log2(whole()), b = Math.log2(closest()); if (lz.target < a - 0.001) lz.to(a, { spring: 'snap' }); else if (lz.target > b + 0": {
+  "value": "const home = () => { const a = Math.log2(whole()), b = Math.log2(closest()); if (lz.target < a - 0.001) lz.to(a, { spring: 'snap' }); else if (lz.target > b + 0.001) lz.to(b, { spring: 'snap' }); }; // pulled out past the whole Earth, or closer than there is ground to show: it comes back",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/maps.js js: const lz = new SpringValue(Math.log2(view.z), { spring: 'move', precision: 0.0004, onUpdate: (v) => { view.z = 2 ** v; ask(); } });": {
+  "value": "const lz = new SpringValue(Math.log2(view.z), { spring: 'move', precision: 0.0004, onUpdate: (v) => { view.z = 2 ** v; ask(); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/maps.js js: const tv = new SpringValue(PEEK, { spring: 'sheet', onUpdate: (v) => { tray.style.transform = `translateY(${Math.max(0, trayH - v)}px)`; ask(); } });": {
+  "value": "const tv = new SpringValue(PEEK, { spring: 'sheet', onUpdate: (v) => { tray.style.transform = `translateY(${Math.max(0, trayH - v)}px)`; ask(); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/maps.js js: const vx = new SpringValue(0, { spring: 'settle', onUpdate: (v) => { view.x = v; ask(); } }), vy = new SpringValue(0, { spring: 'settle', onUpdate: (v) => { vie": {
+  "value": "const vx = new SpringValue(0, { spring: 'settle', onUpdate: (v) => { view.x = v; ask(); } }), vy = new SpringValue(0, { spring: 'settle', onUpdate: (v) => { view.y = clamp(v, YMIN, YMAX); ask(); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/maps.js js: cv.addEventListener('wheel', (e) => { e.preventDefault(); const [px, py] = at(e); zoomAt(px, py, Math.exp(-e.deltaY * (e.ctrlKey ? 0.012 : 0.0024)), false); cle": {
+  "value": "cv.addEventListener('wheel', (e) => { e.preventDefault(); const [px, py] = at(e); zoomAt(px, py, Math.exp(-e.deltaY * (e.ctrlKey ? 0.012 : 0.0024)), false); clearTimeout(back); back = setTimeout(home, 160); }, { passive: false });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/maps.js js: if (e.target.closest?.('[data-globe]')) { haptic('commit'); if (EARTH * 2 ** lz.target > mp.clientWidth * 3) { pick(null); lz.to(Math.log2(whole()), { spring: F": {
+  "value": "if (e.target.closest?.('[data-globe]')) { haptic('commit'); if (EARTH * 2 ** lz.target > mp.clientWidth * 3) { pick(null); lz.to(Math.log2(whole()), { spring: FLY }); } else fly(0, 0, 0.24); } // out to the whole Earth, or back from it",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/music.js js: const x = new SpringValue(0, { spring: 'throw', onUpdate: (v) => { stage.style.transform = `translateX(${v}px)`; stage.style.opacity = String(1 - Math.min(1, Ma": {
+  "value": "const x = new SpringValue(0, { spring: 'throw', onUpdate: (v) => { stage.style.transform = `translateX(${v}px)`; stage.style.opacity = String(1 - Math.min(1, Math.abs(v) / 320) * 0.7); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/music.js js: if (Math.abs(rest) > w / 2) { const d = rest < 0 ? 1 : -1; haptic('tick'); x.to(-d * (w + 48), { velocity: vx }).then(() => { step(d); x.set(d * (w + 48)); x.to": {
+  "value": "if (Math.abs(rest) > w / 2) { const d = rest < 0 ? 1 : -1; haptic('tick'); x.to(-d * (w + 48), { velocity: vx }).then(() => { step(d); x.set(d * (w + 48)); x.to(0, { spring: 'throw' }); }); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/pixels.js .px-board i::before {transition}": {
+  "value": "scale var(--fp-spring-snap-duration) var(--fp-spring-snap), opacity var(--fp-duration-fast) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/pixels.js js: const step = () => { for (let i = 0; i < N * N; i++) if (far(i) === ring && grid[i] !== next[i]) { grid[i] = next[i]; cells[i].toggleAttribute('data-on', !!next": {
+  "value": "const step = () => { for (let i = 0; i < N * N; i++) if (far(i) === ring && grid[i] !== next[i]) { grid[i] = next[i]; cells[i].toggleAttribute('data-on', !!next[i]); } haptic('tick'); if (++ring < 8) busy = setTimeout(step, 46); else { board.removeAttribute('data-busy'); haptic('success'); show(); } };",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/settings.js js: os.on((k) => { if (STRUCTURE.has(k)) { clearTimeout(later); later = setTimeout(refresh, 280); } });": {
+  "value": "os.on((k) => { if (STRUCTURE.has(k)) { clearTimeout(later); later = setTimeout(refresh, 280); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/store.js .st-key > * {transition}": {
+  "value": "opacity var(--fp-duration-fast) var(--fp-ease-standard), scale var(--fp-spring-move-duration) var(--fp-spring-move)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/store.js /* a bar. The picture and the key each stand in a square of 40, 12 from the top, the bottom and their side */ .st-item {transition}": {
+  "value": "color var(--fp-duration-slow) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/store.js @keyframes st-check": {
+  "value": "from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/store.js js: fill.animate([{ opacity: 1, clipPath: 'inset(0 0 0 0)' }, { opacity: 0.6, clipPath: 'inset(0 0 0 100%)' }], { duration: 360 * k, easing: 'cubic-bezier(0.3, 0, 0": {
+  "value": "fill.animate([{ opacity: 1, clipPath: 'inset(0 0 0 0)' }, { opacity: 0.6, clipPath: 'inset(0 0 0 100%)' }], { duration: 360 * k, easing: 'cubic-bezier(0.3, 0, 0, 1)' }).finished.then(() => { fill.style.width = '0'; }, () => {});",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/store.js om left to right, stands a moment, and gives way to the open mark */ .st-item[data-state=\"done\"] .st-key [data-p=\"done\"] {animation}": {
+  "value": "st-check var(--fp-duration-slow) var(--fp-ease-standard) both",
+  "status": "todo",
+  "where": ""
+ },
+ "os/isle.js js: const g = new SpringValue(0, { spring: OPEN, precision: 0.001, onUpdate: place });": {
+  "value": "const g = new SpringValue(0, { spring: OPEN, precision: 0.001, onUpdate: place });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/isle.js js: function hide(velocity = 0) { clearTimeout(timer); if (!shown) return; shown = false; g.to(0, { spring: CLOSE, velocity }).then((done) => { if (done && !shown) ": {
+  "value": "function hide(velocity = 0) { clearTimeout(timer); if (!shown) return; shown = false; g.to(0, { spring: CLOSE, velocity }).then((done) => { if (done && !shown) el.hidden = true; }); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/isle.js js: onEnd: ({ vy }) => { if (g.value < 0.6 || vy < -260) hide(vy / 70); else { g.to(1, { spring: OPEN }); timer = setTimeout(() => hide(), 2400); } } });": {
+  "value": "onEnd: ({ vy }) => { if (g.value < 0.6 || vy < -260) hide(vy / 70); else { g.to(1, { spring: OPEN }); timer = setTimeout(() => hide(), 2400); } } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/isle.js js: shown = true; g.to(1, { spring: OPEN }); timer = setTimeout(() => hide(), duration);": {
+  "value": "shown = true; g.to(1, { spring: OPEN }); timer = setTimeout(() => hide(), duration);",
+  "status": "todo",
+  "where": ""
+ },
+ "os/looks.css yle sheet: the roles on the screen and the roles on everything that is a box. Nothing of it is here. */ .os-band::before {transition}": {
+  "value": "background-color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .ag-isle > .ag-orb, .ag-isle > .ag-line {transition}": {
+  "value": "color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .ag-listen canvas {transition}": {
+  "value": "color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .ag-said .ag-orb-s, .ag-said .ag-line-s {transition}": {
+  "value": "color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .ag-tip {animation}": {
+  "value": "ag-rise var(--fp-duration-slow) var(--fp-ease-standard) backwards",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .os-cell {transition}": {
+  "value": "scale var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .os-done {transition}": {
+  "value": "translate var(--fp-spring-snap-duration) var(--fp-spring-snap), background-color var(--fp-duration-quick) var(--fp-ease-standard), scale var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .os-editing .os-cell {animation}": {
+  "value": "os-tremble 0.14s ease-in-out infinite alternate",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .os-screen::after {transition}": {
+  "value": "opacity var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .os-searchbar > * {transition}": {
+  "value": "opacity var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .os-sz i {transition}": {
+  "value": "background-color var(--fp-duration-base, 200ms) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css /* Home runs through to the top edge: there the status bar has no casing behind it (shell: through) */ .os-band::before {transition}": {
+  "value": "opacity var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css /* an empty conversation: the sphere at rest, and what could be asked rising into place */ .ag-first {transition}": {
+  "value": "color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css @keyframes ag-rise": {
+  "value": "from { opacity: 0; translate: 0 var(--fp-space-16); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css @keyframes os-tremble": {
+  "value": "from { rotate: -0.7deg; } to { rotate: 0.7deg; }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css o sides stand in the corners the status bar's time and charge step back, so nothing is printed through them) */ .os-band {transition}": {
+  "value": "opacity var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/pane.js js: const pos = new SpringValue(size(), { spring: 'sheet', onUpdate: (v) => { el.style.transform = horizontal ? `translateX(${v}px)` : `translateY(${v}px)`; } });": {
+  "value": "const pos = new SpringValue(size(), { spring: 'sheet', onUpdate: (v) => { el.style.transform = horizontal ? `translateX(${v}px)` : `translateY(${v}px)`; } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/pane.js js: else pos.to(0, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : 'sheet', velocity: v });": {
+  "value": "else pos.to(0, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : 'sheet', velocity: v });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/pane.js js: pos.to(size(), { spring: Math.abs(velocity) > G['flick-velocity'] ? 'throw' : 'sheet', velocity }).then((done) => { if (done) { el.remove(); } });": {
+  "value": "pos.to(size(), { spring: Math.abs(velocity) > G['flick-velocity'] ? 'throw' : 'sheet', velocity }).then((done) => { if (done) { el.remove(); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: bar.style.visibility = 'visible'; sp.to(state.searchBar === 'pull' ? 1 : 0, { spring: pulled ? PULLED : 'sheet', velocity }); go.to(1);": {
+  "value": "bar.style.visibility = 'visible'; sp.to(state.searchBar === 'pull' ? 1 : 0, { spring: pulled ? PULLED : 'sheet', velocity }); go.to(1);",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: c.animate([{ transformOrigin: '0 0', transform: `translate(${a.left - b.left}px, ${a.top - b.top}px) scale(${a.width / b.width}, ${a.height / b.height})` }, { t": {
+  "value": "c.animate([{ transformOrigin: '0 0', transform: `translate(${a.left - b.left}px, ${a.top - b.top}px) scale(${a.width / b.width}, ${a.height / b.height})` }, { transformOrigin: '0 0', transform: 'none' }], { duration: 320 / motion.timeScale, easing: 'cubic-bezier(0.2, 0, 0, 1)' });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: cell.animate([{ scale: 1.04, opacity: 1 }, { scale: 0.3, opacity: 0 }], { duration: 180 / motion.timeScale, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forward": {
+  "value": "cell.animate([{ scale: 1.04, opacity: 1 }, { scale: 0.3, opacity: 0 }], { duration: 180 / motion.timeScale, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }).finished.then(() => glide(() => { if (catalogue.some((e) => e.id === id) && !state.installed.includes(id)) os.dismiss(id); else os.remove(id); }));",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: const back = [new SpringValue(0, { spring: 'move', onUpdate: (v) => { tx = v; show(); } }), new SpringValue(0, { spring: 'move', onUpdate: (v) => { ty = v; show": {
+  "value": "const back = [new SpringValue(0, { spring: 'move', onUpdate: (v) => { tx = v; show(); } }), new SpringValue(0, { spring: 'move', onUpdate: (v) => { ty = v; show(); } })];",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: const go = new SpringValue(0, { spring: 'sheet', precision: 0.002, onUpdate: () => shift() });": {
+  "value": "const go = new SpringValue(0, { spring: 'sheet', precision: 0.002, onUpdate: () => shift() });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: const ky = new SpringValue(1, { spring: RISE, precision: 0.0015, onUpdate: (v) => { kb.style.transform = `translateY(${v * 100}%)`; kbTell(v); } });": {
+  "value": "const ky = new SpringValue(1, { spring: RISE, precision: 0.0015, onUpdate: (v) => { kb.style.transform = `translateY(${v * 100}%)`; kbTell(v); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: const sp = new SpringValue(0, { spring: 'sheet', precision: 0.002, onUpdate: () => shift() });": {
+  "value": "const sp = new SpringValue(0, { spring: 'sheet', precision: 0.002, onUpdate: () => shift() });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: if (rest < 0.6) { haptic('commit'); close(v); } else m.p.to(1, { spring: 'throw', velocity: v });": {
+  "value": "if (rest < 0.6) { haptic('commit'); close(v); } else m.p.to(1, { spring: 'throw', velocity: v });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: if (sz) { const id = sz.dataset.sz, now = Object.keys(SIZE).find((k) => { const c = sz.parentElement.querySelector('fp-app'); return SIZE[k][0] === +c.getAttrib": {
+  "value": "if (sz) { const id = sz.dataset.sz, now = Object.keys(SIZE).find((k) => { const c = sz.parentElement.querySelector('fp-app'); return SIZE[k][0] === +c.getAttribute('span') && SIZE[k][1] === +c.getAttribute('rows'); }) || 'half', next = { quarter: 'half', half: 'full', full: 'quarter' }[now]; glide(() => { os.set('sizes', { ...state.sizes, [id]: next }); relayout(); }); haptic('tick'); sz.animate([{ scale: 1 }, { scale: 1.25 }, { scale: 1 }], { duration: 260, easing: 'cubic-bezier(0.2, 0, 0, 1)' }); return; }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: kb.setAttribute('layer', 'letters'); kb.context = before(); kb.hidden = false; kbH = kb.offsetHeight || kbH; kbTell(); ky.to(0, { spring: RISE }); screen.setAtt": {
+  "value": "kb.setAttribute('layer', 'letters'); kb.context = before(); kb.hidden = false; kbH = kb.offsetHeight || kbH; kbTell(); ky.to(0, { spring: RISE }); screen.setAttribute('data-typing', '');",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: m.p = new SpringValue(0, { spring: 'move', precision: 0.0015, onUpdate: (p) => place(m, p) });": {
+  "value": "m.p = new SpringValue(0, { spring: 'move', precision: 0.0015, onUpdate: (p) => place(m, p) });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: m.p.set(0); m.p.to(1, { spring: 'move' }).then(() => m.api.onOpen?.());": {
+  "value": "m.p.set(0); m.p.to(1, { spring: 'move' }).then(() => m.api.onOpen?.());",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: m.p.to(0, { spring: Math.abs(velocity) > 0.5 ? 'throw' : 'move', velocity }).then((done) => { if (done && current !== m) m.host.hidden = true; });": {
+  "value": "m.p.to(0, { spring: Math.abs(velocity) > 0.5 ? 'throw' : 'move', velocity }).then((done) => { if (done && current !== m) m.host.hidden = true; });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: review.querySelector('#pw').addEventListener('click', () => { power(); setTimeout(power, 120); });": {
+  "value": "review.querySelector('#pw').addEventListener('click', () => { power(); setTimeout(power, 120); });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: screen.addEventListener('focusout', () => setTimeout(() => { if (isText(deepActive())) return; typingIn = null; screen.removeAttribute('data-typing'); ky.to(1, ": {
+  "value": "screen.addEventListener('focusout', () => setTimeout(() => { if (isText(deepActive())) return; typingIn = null; screen.removeAttribute('data-typing'); ky.to(1, { spring: FALL }).then((done) => { if (done && !typingIn) kb.hidden = true; }); }, 0));",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: sp.to(0, { spring: BACK, velocity: v }); go.to(0).then((done) => { if (done && !searching) search.hidden = true; });": {
+  "value": "sp.to(0, { spring: BACK, velocity: v }); go.to(0).then((done) => { if (done && !searching) search.hidden = true; });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/world.js js: const FIGURE = { tap: 'tap', spring: 'drop', pump: 'pump', 'water tower': 'drop', hospital: 'aid', clinic: 'aid', pharmacy: 'pill', doctor: 'plus', dentist: 'to": {
+  "value": "const FIGURE = { tap: 'tap', spring: 'drop', pump: 'pump', 'water tower': 'drop', hospital: 'aid', clinic: 'aid', pharmacy: 'pill', doctor: 'plus', dentist: 'tooth', 'fire station': 'flame', police: 'shield', shelter: 'roof', 'community building': 'people',",
+  "status": "todo",
+  "where": ""
+ },
+ "os/world.js js: const NAME = { tap: 'Drinking water', spring: 'Spring', pump: 'Well', orchard: 'Orchard', shelter: 'Shelter', viewpoint: 'Viewpoint', church: 'Church', school: ": {
+  "value": "const NAME = { tap: 'Drinking water', spring: 'Spring', pump: 'Well', orchard: 'Orchard', shelter: 'Shelter', viewpoint: 'Viewpoint', church: 'Church', school: 'School', 'food shop': 'Food shop', doctor: 'Doctor', pharmacy: 'Pharmacy', fuel: 'Fuel', 'fire station': 'Fire station', 'community building': 'Community building' };",
+  "status": "todo",
+  "where": ""
+ },
+ "os/world.js js: spring: 'Mapped spring. Treat the water before drinking.',": {
+  "value": "spring: 'Mapped spring. Treat the water before drinking.',",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/bars.js $ {transition}": {
+  "value": "background-color var(--fp-duration-base) var(--fp-ease-standard), color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/bars.js $ {transition} #2": {
+  "value": "color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/button.js $ {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard), color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/checkbox.js .dot {transition}": {
+  "value": "scale var(--fp-spring-snap-duration) var(--fp-spring-snap)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/checkbox.js background: $ {transition}": {
+  "value": "background-color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/checkbox.js path {transition}": {
+  "value": "stroke-dashoffset var(--fp-spring-snap-duration) var(--fp-spring-snap)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/data.js .dots i {transition}": {
+  "value": "background-color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/data.js js: _settle() { const w = this.$('.view').clientWidth; this._x.to(-this.get('index') * w, { spring: 'throw', velocity: this._v || 0 }); this._v = 0; }": {
+  "value": "_settle() { const w = this.$('.view').clientWidth; this._x.to(-this.get('index') * w, { spring: 'throw', velocity: this._v || 0 }); this._v = 0; }",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/data.js js: this._ms = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_ms', v.toFixed(3)) });": {
+  "value": "this._ms = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_ms', v.toFixed(3)) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/data.js js: this._mv = new SpringValue(0, { spring: 'snap', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_mv', v.toFixed(4)) });": {
+  "value": "this._mv = new SpringValue(0, { spring: 'snap', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_mv', v.toFixed(4)) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/data.js js: this._mx = new SpringValue(0, { spring: 'snap', onUpdate: (v) => this.style.setProperty('--_mx', `${v.toFixed(2)}px`) });": {
+  "value": "this._mx = new SpringValue(0, { spring: 'snap', onUpdate: (v) => this.style.setProperty('--_mx', `${v.toFixed(2)}px`) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/data.js js: this._x = new SpringValue(0, { spring: 'throw', onUpdate: (x) => this.style.setProperty('--_x', `${x.toFixed(2)}px`) });": {
+  "value": "this._x = new SpringValue(0, { spring: 'throw', onUpdate: (x) => this.style.setProperty('--_x', `${x.toFixed(2)}px`) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/dial.js .disc {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/dial.js button {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/dial.js js: this._a = new SpringValue(0, { spring: 'snap', precision: 0.05, onUpdate: (a) => this.style.setProperty('--_a', `${a.toFixed(2)}deg`) });": {
+  "value": "this._a = new SpringValue(0, { spring: 'snap', precision: 0.05, onUpdate: (a) => this.style.setProperty('--_a', `${a.toFixed(2)}deg`) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/dots.js button {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard), color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/dots.js ce, without the spring of a dot that switches on */ :host([data-live]) rect[data-on], :host([data-live]) circle[data-on] {transition}": {
+  "value": "scale calc(var(--fp-duration-quick) / 2) linear",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/dots.js js: parts.forEach((el, i) => el.animate(el.classList.contains('f') ? [{ opacity: 0 }, { opacity: 1 }] : [{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], { durati": {
+  "value": "parts.forEach((el, i) => el.animate(el.classList.contains('f') ? [{ opacity: 0 }, { opacity: 1 }] : [{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], { duration: 520 * k, delay: i * 90 * k, easing: 'cubic-bezier(0.3, 0, 0, 1)', fill: 'backwards' }));",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/dots.js rect, circle {transition}": {
+  "value": "scale var(--fp-duration-quick) var(--fp-ease-standard), width var(--fp-duration-quick) var(--fp-ease-standard), height var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/dots.js rect[data-on], circle[data-on] {transition}": {
+  "value": "scale var(--fp-spring-snap-duration) var(--fp-spring-snap), width var(--fp-duration-base) var(--fp-ease-standard), height var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js .fill {transition}": {
+  "value": "width var(--fp-spring-move-duration) var(--fp-spring-move)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js .v {transition}": {
+  "value": "stroke-dashoffset var(--fp-spring-move-duration) var(--fp-spring-move)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js :host([indeterminate]) .fill {animation}": {
+  "value": "run var(--fp-loop-run) linear infinite",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js :host([indeterminate]) svg {animation}": {
+  "value": "turn var(--fp-loop-spin) linear infinite",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js @keyframes run": {
+  "value": "from { translate: -100% 0; } to { translate: 334% 0; }",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js @keyframes turn": {
+  "value": "from { rotate: -90deg; } to { rotate: 270deg; }",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js @keyframes wait": {
+  "value": "to { opacity: var(--fp-opacity-breathe); }",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js i {animation}": {
+  "value": "wait var(--fp-loop-breathe) var(--fp-ease-standard) infinite alternate",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js js: onEnd: ({ vy }) => { const y = this._y.value; if (y + project(vy, G['deceleration-fast']) < -plate.offsetHeight * G['dismiss-fraction']) { this._v = vy; this.hi": {
+  "value": "onEnd: ({ vy }) => { const y = this._y.value; if (y + project(vy, G['deceleration-fast']) < -plate.offsetHeight * G['dismiss-fraction']) { this._v = vy; this.hide('swipe'); } else { this._y.to(0, { spring: 'throw', velocity: vy }); this._arm(); } },",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js js: setup() { this._y = new SpringValue(0, { spring: 'move', onUpdate: (y) => this.style.setProperty('--_y', `${y.toFixed(2)}px`) }); }": {
+  "value": "setup() { this._y = new SpringValue(0, { spring: 'move', onUpdate: (y) => this.style.setProperty('--_y', `${y.toFixed(2)}px`) }); }",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js js: this._y.to(0, { spring: 'move' });": {
+  "value": "this._y.to(0, { spring: 'move' });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/feedback.js js: this._y.to(off, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : 'move', velocity: v }).then((done) => { if (done && !this.get('open')) { this.removeAttr": {
+  "value": "this._y.to(off, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : 'move', velocity: v }).then((done) => { if (done && !this.get('open')) { this.removeAttribute('data-show'); this.emit('close', { by }); if (this._transient) this.remove(); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/keyboard.js js: if (isLetter(d.k || ' ') && !down.size) { for (const b of this.$$('button')) b.removeAttribute('data-pressed'); clearTimeout(this._gone); this._gone = setTimeou": {
+  "value": "if (isLetter(d.k || ' ') && !down.size) { for (const b of this.$$('button')) b.removeAttribute('data-pressed'); clearTimeout(this._gone); this._gone = setTimeout(paint, 70); } else paint();",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/lamp.js :host([state=\"busy\"]) i {animation}": {
+  "value": "blink var(--fp-loop-blink) steps(2, jump-none) infinite",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/lamp.js @keyframes blink": {
+  "value": "50% { background: var(--fp-line-strong); }",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/lamp.js i {transition}": {
+  "value": "background-color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/list.js .row {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/media.js button.hub {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/media.js js: this._h = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => this.style.setProperty('--_h', v.toFixed(4)) });": {
+  "value": "this._h = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => this.style.setProperty('--_h', v.toFixed(4)) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/media.js js: this._s = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });": {
+  "value": "this._s = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/menu.js $ {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/menu.js .plate {transition}": {
+  "value": "opacity var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/menu.js button {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/menu.js js: this._s = new SpringValue(1, { spring: 'move', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)), onRest: () => { if (!this.get('o": {
+  "value": "this._s = new SpringValue(1, { spring: 'move', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)), onRest: () => { if (!this.get('open') && !this.get('static')) { this.removeAttribute('data-show'); this.emit('close'); } } });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/readout.js js: this._spring ??= new SpringValue(this._num, { spring: 'settle', precision: 10 ** -decimals / 4, onUpdate: (v) => { el.isConnected ? (el.textContent = v.toFixed(": {
+  "value": "this._spring ??= new SpringValue(this._num, { spring: 'settle', precision: 10 ** -decimals / 4, onUpdate: (v) => { el.isConnected ? (el.textContent = v.toFixed(this._dec)) : null; } });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/segmented.js $ {transition}": {
+  "value": "color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/segmented.js js: this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });": {
+  "value": "this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/segmented.js js: this._w = new SpringValue(0, { spring: 'snap', onUpdate: set('--_w') });": {
+  "value": "this._w = new SpringValue(0, { spring: 'snap', onUpdate: set('--_w') });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/segmented.js js: this._x = new SpringValue(0, { spring: 'snap', onUpdate: set('--_x') });": {
+  "value": "this._x = new SpringValue(0, { spring: 'snap', onUpdate: set('--_x') });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/sheet.js js: else this._y.to(0, { spring: flick ? 'throw' : 'sheet', velocity: vy });": {
+  "value": "else this._y.to(0, { spring: flick ? 'throw' : 'sheet', velocity: vy });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/sheet.js js: this._y = new SpringValue(0, { spring: 'sheet', onUpdate: (y) => { this.style.setProperty('--_y', `${y.toFixed(2)}px`); const h = this._h || 1; this.style.setPr": {
+  "value": "this._y = new SpringValue(0, { spring: 'sheet', onUpdate: (y) => { this.style.setProperty('--_y', `${y.toFixed(2)}px`); const h = this._h || 1; this.style.setProperty('--_o', clamp(1 - y / h, 0, 1).toFixed(3)); } });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/sheet.js js: this._y.to(0, { spring: 'sheet' }).then((done) => { if (done && this.get('open')) this.emit('open'); });": {
+  "value": "this._y.to(0, { spring: 'sheet' }).then((done) => { if (done && this.get('open')) this.emit('open'); });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/sheet.js js: this._y.to(this._h, { spring: v > G['flick-velocity'] ? 'throw' : 'sheet', velocity: v }).then((done) => {": {
+  "value": "this._y.to(this._h, { spring: v > G['flick-velocity'] ? 'throw' : 'sheet', velocity: v }).then((done) => {",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/sheet.js js: this.on(this.$('.scrim'), 'click', () => { if (this.get('modal')) { this._y.to(0, { spring: 'throw', velocity: 600 }); haptic('warning'); } else this.hide('scri": {
+  "value": "this.on(this.$('.scrim'), 'click', () => { if (this.get('modal')) { this._y.to(0, { spring: 'throw', velocity: 600 }); haptic('warning'); } else this.hide('scrim'); });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/slider.js js: this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(3)) });": {
+  "value": "this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(3)) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/slider.js js: this._shift = new SpringValue(0, { spring: 'snap', onUpdate: (v) => this.style.setProperty('--_shift', `${v.toFixed(2)}px`) });": {
+  "value": "this._shift = new SpringValue(0, { spring: 'snap', onUpdate: (v) => this.style.setProperty('--_shift', `${v.toFixed(2)}px`) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/slider.js js: this._shown = new SpringValue(0, { spring: 'snap', precision: 0.0005, onUpdate: (p) => this.style.setProperty('--_p', `${(p * 100).toFixed(3)}%`) });": {
+  "value": "this._shown = new SpringValue(0, { spring: 'snap', precision: 0.0005, onUpdate: (p) => this.style.setProperty('--_p', `${(p * 100).toFixed(3)}%`) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/spinner.js @keyframes blink": {
+  "value": "50% { opacity: var(--fp-opacity-breathe); }",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/spinner.js @keyframes turn": {
+  "value": "to { rotate: 360deg; }",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/spinner.js @media (prefers-reduced-motion: reduce) { svg {animation}": {
+  "value": "blink var(--fp-loop-blink) steps(2, jump-none) infinite !important",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/spinner.js svg {animation}": {
+  "value": "turn var(--fp-loop-spin) linear infinite",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/swipe.js js: const a = this.animate([{ height: `${h}px`, marginBottom: '0px', opacity: 1 }, { height: '0px', marginBottom: `${-seam}px`, opacity: 0 }], { duration: 300, easi": {
+  "value": "const a = this.animate([{ height: `${h}px`, marginBottom: '0px', opacity: 1 }, { height: '0px', marginBottom: `${-seam}px`, opacity: 0 }], { duration: 300, easing: 'cubic-bezier(0.2, 0, 0, 1)', fill: 'forwards' });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/swipe.js js: this._ex = new SpringValue(0, { spring: 'move', precision: 0.002, onUpdate: place });": {
+  "value": "this._ex = new SpringValue(0, { spring: 'move', precision: 0.002, onUpdate: place });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/swipe.js js: this._x = new SpringValue(0, { spring: 'snap', precision: 0.05, onUpdate: place });": {
+  "value": "this._x = new SpringValue(0, { spring: 'snap', precision: 0.05, onUpdate: place });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/switch.js js: this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });": {
+  "value": "this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/switch.js js: this._x = new SpringValue(0, { spring: 'snap', precision: 0.002, onUpdate: (v) => this.style.setProperty('--_x', v.toFixed(4)) });": {
+  "value": "this._x = new SpringValue(0, { spring: 'snap', precision: 0.002, onUpdate: (v) => this.style.setProperty('--_x', v.toFixed(4)) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/tile.js .surface {transition}": {
+  "value": "background-color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/voice.js .bars i {transition}": {
+  "value": "height var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/voice.js .gauge b, .edge b {transition}": {
+  "value": "width var(--fp-duration-flash) linear",
+  "status": "todo",
+  "where": ""
+ },
+ "src/components/voice.js .lamp {transition}": {
+  "value": "scale var(--fp-duration-flash) linear",
+  "status": "todo",
+  "where": ""
+ },
+ "src/motion/gesture.js js: const scale = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => surface.style.setProperty('--fp-press-scale', v.toFixed(4)) });": {
+  "value": "const scale = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => surface.style.setProperty('--fp-press-scale', v.toFixed(4)) });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/patterns/screen.js :host([data-fade]) {transition}": {
+  "value": "background-color var(--fp-duration-slow) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ }
+}

@@ -10,6 +10,9 @@ Everything written here is generated; no value is typed by hand:
                                             and the looks (LOOKS in os/shell.js)
   apps/lib/violet/src/faceplate/art.rs      dot icons and films, small icons as dots and as lines,
                                             numerals, the pixel theme's pictures, the map's figures
+  apps/lib/violet/src/faceplate/interactions.rs  the numbers of every interaction (handoff/data/
+                                            interactions.json, from os/interactions.js): springs,
+                                            thresholds, times, sizes
 """
 import argparse
 import json
@@ -186,6 +189,73 @@ def art(repo):
     (OUT / "art.rs").write_text("\n".join(lines))
 
 
+def _snake(name):
+    return re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", name).lower()
+
+
+def interactions(repo):
+    """handoff/data/interactions.json (round 21: the numbers of every interaction as data, read
+    by the reference itself) as Rust: a module per interaction, a spring as a `Spring`, a number
+    as f32, a list of numbers as an array, a list of objects as an array of a struct."""
+    src = repo / "handoff/data/interactions.json"
+    if not src.exists():
+        return
+    data = json.loads(src.read_text())
+    lines = [HEAD.replace("from the Faceplate repository", "from handoff/data/interactions.json"),
+             "//! The numbers of the interactions, as the design states them (os/interactions.js says where",
+             "//! each was measured and what it means). Springs are response (s) and damping ratio; lengths",
+             "//! logical px on 360 x 800; speeds px a second. Use these, never a copy of the number.",
+             "#![allow(dead_code)]", "use super::spring::spring;", "use super::tokens::Spring;", ""]
+
+    def is_spring(v):
+        return isinstance(v, dict) and set(v) == {"response", "dampingRatio"}
+
+    def num(v):
+        return f"{float(v)!r}_f32".replace("_f32", "") if False else repr(float(v))
+
+    def emit(obj, indent):
+        pad = "    " * indent
+        out = []
+        for key, value in obj.items():
+            if key == "note":
+                continue
+            const = _snake(key).upper()
+            if is_spring(value):
+                out.append(f"{pad}pub const {const}: Spring = spring({num(value['response'])}, {num(value['dampingRatio'])});")
+            elif isinstance(value, bool):
+                out.append(f"{pad}pub const {const}: bool = {str(value).lower()};")
+            elif isinstance(value, (int, float)):
+                out.append(f"{pad}pub const {const}: f32 = {num(value)};")
+            elif isinstance(value, str):
+                out.append(f"{pad}pub const {const}: &str = {json.dumps(value)};")
+            elif isinstance(value, list) and value and all(isinstance(v, (int, float)) for v in value):
+                out.append(f"{pad}pub const {const}: [f32; {len(value)}] = [{', '.join(num(v) for v in value)}];")
+            elif isinstance(value, list) and value and all(isinstance(v, list) for v in value):
+                n = len(value[0])
+                rows = ", ".join("[" + ", ".join(num(x) for x in row) + "]" for row in value)
+                out.append(f"{pad}pub const {const}: [[f32; {n}]; {len(value)}] = [{rows}];")
+            elif isinstance(value, list) and value and all(isinstance(v, dict) for v in value):
+                struct = "".join(w.capitalize() for w in _snake(key).split("_"))
+                struct = struct[:-1] if struct.endswith("s") else struct
+                fields = list(value[0])
+                out.append(f"{pad}#[derive(Clone, Copy, Debug, PartialEq)]")
+                out.append(f"{pad}pub struct {struct} {{ " + " ".join(f"pub {_snake(f)}: f32," for f in fields) + " }")
+                items = ", ".join(f"{struct} {{ " + ", ".join(f"{_snake(f)}: {num(v[f])}" for f in fields) + " }" for v in value)
+                out.append(f"{pad}pub const {const}: [{struct}; {len(value)}] = [{items}];")
+            elif isinstance(value, dict):
+                out.append(f"{pad}pub mod {_snake(key)} {{")
+                out.append(f"{pad}    #[allow(unused_imports)]")
+                out.append(f"{pad}    use super::*;")
+                out += emit(value, indent + 1)
+                out.append(f"{pad}}}")
+            else:
+                raise SystemExit(f"interactions.json: {key} is of a shape the importer does not know")
+        return out
+
+    lines += emit(data, 0)
+    (OUT / "interactions.rs").write_text("\n".join(lines) + "\n")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("faceplate", type=Path)
@@ -195,3 +265,4 @@ if __name__ == "__main__":
     themes(tokens)
     looks(repo, tokens)
     art(repo)
+    interactions(repo)
