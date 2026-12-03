@@ -54,6 +54,33 @@ class TestLocalInklingSanitizer(unittest.TestCase):
         s.flush()
         self.assertEqual("".join(out), "")
 
+    def test_build_request_reaches_executor_once_before_acknowledgment(self):
+        from unittest.mock import Mock
+        from violet_rose.local_inkling import LocalInklingChat, _BUILD_COMMAND
+        for text in ("Can you build me a solitaire game?", "Build a solitaire game for me."):
+            executor = Mock(return_value={"ok": True, "task_id": 7})
+            chat = LocalInklingChat(lambda: "", local_only=True, tool_executor=executor)
+            chat.ready.set()
+            spoken = []
+            chat.turn(text, spoken.append, lambda: False)
+            executor.assert_called_once_with("build_app", {"request": text})
+            self.assertIn("Task 7", "".join(spoken))
+        self.assertIsNone(_BUILD_COMMAND.fullmatch("How do I build a solitaire game?"))
+
+    def test_busy_voice_turn_explains_contention(self):
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        from violet_rose.local_inkling import LocalInklingChat
+        chat = LocalInklingChat(lambda: "", local_only=True)
+        chat.ready.set()
+        busy = HTTPError("http://localhost", 429, "busy", {}, None)
+        for call, text in (("_chat_stream", "Thanks"), ("_chat_completion", "List apps")):
+            with patch("violet_rose.local_inkling." + call, side_effect=busy):
+                spoken = []
+                reply = chat.turn(text, spoken.append, lambda: False)
+                self.assertIn("busy", reply)
+                self.assertEqual(spoken, [reply])
+
     def test_needs_tools_fast_chat_routing(self):
         self.assertFalse(needs_tools("Hey there."))
         self.assertFalse(needs_tools("I wanna rename you. Can I rename you to my dude?"))

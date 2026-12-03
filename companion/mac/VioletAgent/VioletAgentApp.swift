@@ -144,10 +144,11 @@ struct ContentView: View {
                     advancedOptions.toggle()
                 }
                 .sheet(isPresented: $advancedOptions) {
-                    AgentModalPanel(title: "Advanced Options") {
+                    AgentModalPanel(title: "Advanced Options", width: 540) {
                         AdvancedAgentOptions().environmentObject(model)
                     }
                 }
+                Button("Re-pair phone…", action: model.beginPhonePairing)
                 if model.phone != nil {
                     Button("Unpair", action: model.unpair)
                 }
@@ -254,6 +255,12 @@ struct ContentView: View {
         .task { await accounts.refreshGitHub() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await accounts.refreshGitHub() }
+        }
+        .alert("Phone pairing", isPresented: Binding(get: { model.pairingError != nil },
+                                                     set: { if !$0 { model.pairingError = nil } })) {
+            Button("OK") { model.pairingError = nil }
+        } message: {
+            Text(model.pairingError ?? "")
         }
         .sheet(isPresented: $model.scanning) {
             PairSheet().environmentObject(model)

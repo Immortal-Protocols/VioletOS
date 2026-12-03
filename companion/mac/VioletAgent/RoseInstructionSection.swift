@@ -53,7 +53,7 @@ struct RoseInstructionSection: View {
                         model.saveRoseInstructions(nil)
                     }
                 }
-                DisclosureGroup(snapshot.runtime == nil ? "Saved conversation instructions" : "Effective Codex instructions") {
+                DisclosureGroup(snapshot.runtime == nil ? "Saved conversation instructions" : "Effective conversation instructions") {
                     Text(snapshot.effective).textSelection(.enabled)
                 }
                 DisclosureGroup("Effective local voice instructions") {

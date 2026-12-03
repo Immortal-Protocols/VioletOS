@@ -181,7 +181,7 @@ def main() -> int:
                 print(f"[violet] {data.get('message')}:\n{cause}", file=sys.stderr, flush=True)
         return emit(self, kind, **data)
     rose.bus.Bus.emit = emit_with_cause
-    from violet_rose.conductor import LocalHarnessConductor, LocalVioletConductor, VioletConductor
+    from violet_rose.conductor import InklingConductor, LocalHarnessConductor, LocalVioletConductor, VioletConductor
     from violet_rose.phone import VioletPhone
     from violet_rose.transport import PhoneTransport
 
@@ -190,7 +190,10 @@ def main() -> int:
     phone = VioletPhone(lambda name, args: bridge.call(name, args, timeout=25))
 
     base = VioletConductor
-    if a.local_only:
+    use_inkling = nano_port and os.environ.get("VIOLET_USE_QWEN") != "1"
+    if local_only and use_inkling:
+        base = InklingConductor
+    elif a.local_only:
         binary = os.environ.get("VIOLET_CODEX_BIN")
         base = LocalHarnessConductor if binary and os.access(binary, os.X_OK) else LocalVioletConductor
     class Conductor(base):
@@ -211,15 +214,14 @@ def main() -> int:
         def _start_conductor(self):
             if local_only or (not a.no_local_chat and os.environ.get("VIOLET_ROSE_LOCAL_CHAT", "1") != "0"):
                 conductor = self.conductor
-                if nano_port and os.environ.get("VIOLET_USE_QWEN", "0") != "1":
+                if use_inkling:
                     from violet_rose.local_inkling import LocalInklingChat
                     import base64
 
                     def exec_tool(name, args):
                         if name == "look_at_screen":
                             try:
-                                shot = phone.look()
-                                png = shot.get("png") if isinstance(shot, dict) else None
+                                png = phone.screenshot_png()
                                 if png:
                                     return {"ok": True, "png_b64": base64.b64encode(png).decode("ascii")}
                                 return {"ok": False, "error": "No screenshot available"}
@@ -241,7 +243,7 @@ def main() -> int:
                                                 log=lambda line: print(line, flush=True),
                                                 codex_fallback=not local_only)
             super()._start_conductor()
-            if self.conductor.local is not None and (nano_port or not local_only):
+            if self.conductor.local is not None and not local_only:
                 self.conductor.local.start()
 
         def _make_transport(self):

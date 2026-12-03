@@ -32,15 +32,16 @@ final class NanoServer {
 
     private func launch(repo: URL) {
         let env = ProcessInfo.processInfo.environment
-        guard let adapter = env["VIOLET_NANO_ADAPTER"],
-              let binary = env["VIOLET_NANO_BINARY"],
-              let checkpoint = env["VIOLET_INKLING_SNAPSHOT"] else {
-            onLog("NanoServer: set VIOLET_NANO_ADAPTER, VIOLET_NANO_BINARY, and VIOLET_INKLING_SNAPSHOT (or start nanoattention on port \(port))")
-            onReady(false)
-            return
+        guard let runtime = RoseAgent.environment(repo: repo) else { return onReady(false) }
+        let nano = runtime.appendingPathComponent("nanoattention-0.3.4")
+        let adapter = env["VIOLET_NANO_ADAPTER"] ?? repo.appendingPathComponent("companion/mac/violet_builder/nano_server.py").path
+        let binary = env["VIOLET_NANO_BINARY"] ?? nano.appendingPathComponent("nano").path
+        let receipt = runtime.appendingPathComponent(".violet-inkling-snapshot")
+        guard let checkpoint = env["VIOLET_INKLING_SNAPSHOT"] ?? (try? String(contentsOf: receipt, encoding: .utf8)) else {
+            onLog("NanoServer: Inkling checkpoint missing. Run model setup.")
+            return onReady(false)
         }
-        let python = env["VIOLET_NANO_PYTHON"]
-            ?? repo.appendingPathComponent("build/rose-env/bin/python").path
+        let python = env["VIOLET_NANO_PYTHON"] ?? runtime.appendingPathComponent("bin/python").path
         var args = [
             adapter, checkpoint,
             "--engine", "native",
@@ -62,6 +63,7 @@ final class NanoServer {
         p.executableURL = URL(fileURLWithPath: python)
         p.arguments = args
         var childEnv = env
+        childEnv["VIOLET_NANO_TOOLS"] = env["VIOLET_NANO_TOOLS"] ?? nano.appendingPathComponent("tools").path
         childEnv["HF_HUB_OFFLINE"] = "1"
         childEnv["TRANSFORMERS_OFFLINE"] = "1"
         childEnv["PYTHONUNBUFFERED"] = "1"
@@ -109,11 +111,13 @@ final class NanoServer {
     }
 
     private func checkHealth(_ done: @escaping (Bool) -> Void) {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/v1/models") else { return done(false) }
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return done(false) }
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.5
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
-            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let health = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let expected = ProcessInfo.processInfo.environment["VIOLET_NANO_MODEL"] ?? "flint"
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && health?["model"] as? String == expected
             DispatchQueue.main.async { done(ok) }
         }.resume()
     }

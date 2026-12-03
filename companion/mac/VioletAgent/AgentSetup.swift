@@ -115,7 +115,7 @@ struct AdvancedAgentOptions: View {
     private var signedIn: Bool { model.codexSignIn == .signedIn }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        Form {
             Picker("Voice Backend", selection: Binding(get: { model.backendKind }, set: model.setBackend)) {
                 ForEach(AgentBackendKind.allCases) { backend in
                     Text(backend.label).tag(backend)
@@ -133,24 +133,46 @@ struct AdvancedAgentOptions: View {
 
             Divider()
 
-            Text("Codex").fontWeight(.semibold)
-            Text(signedIn ? model.codexState : "Rose uses the local model by default. Sign in to use a ChatGPT model.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            if !model.codexInstalled {
-                Button(installing ? "Installing Codex…" : "Install Codex") { installCodex() }
-                    .disabled(installing)
-            } else if model.codexSignIn == .required || model.codexSignIn == .inTerminal {
-                Button(model.codexSignIn == .inTerminal ? "Restart sign-in…" : "Sign in with ChatGPT…",
-                       action: model.signInToCodex)
-            } else if !signedIn {
-                Text(model.codexState).font(.caption).foregroundStyle(.secondary)
+            Section("Codex") {
+                Toggle("Use the Codex setup on next launch", isOn: $model.useCodexNextLaunch)
+                if !model.localInkling {
+                    Text(signedIn ? model.codexState : "Rose uses the local model by default. Sign in to use a ChatGPT model.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if !model.codexInstalled {
+                        Button(installing ? "Installing Codex…" : "Install Codex") { installCodex() }
+                            .disabled(installing)
+                    } else if model.codexSignIn == .required || model.codexSignIn == .inTerminal {
+                        Button(model.codexSignIn == .inTerminal ? "Restart sign-in…" : "Sign in with ChatGPT…",
+                               action: model.signInToCodex)
+                    } else if !signedIn {
+                        Text(model.codexState).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let installError {
+                        Text(installError).font(.callout).foregroundStyle(.secondary)
+                    }
+                }
             }
-            if let installError {
-                Text(installError).font(.callout).foregroundStyle(.secondary)
+            Section("Connection diagnostics") {
+                LabeledContent("Phone", value: model.phone?.name ?? "Unpaired")
+                LabeledContent("Active route", value: connectionRoute)
+                LabeledContent("Relay", value: model.relayUp ? "Connected" : "Disconnected")
+                if model.online, let address = model.directPath {
+                    LabeledContent("Direct endpoint") { Text(address).textSelection(.enabled) }
+                }
             }
+            RoseInstructionSection()
         }
+        .formStyle(.grouped)
+        .frame(height: 420)
         .onAppear { model.recheckCodexInstallation() }
+    }
+
+    private var connectionRoute: String {
+        guard model.phone != nil else { return "No paired phone" }
+        guard model.online else { return "Phone offline" }
+        if model.phone?.relay == LocalCompanion.relay { return "Local emulator" }
+        return model.directPath == nil ? "Through the relay" : "Direct to phone"
     }
 
     private func installCodex() {
@@ -219,11 +241,10 @@ struct AgentSetupView: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     } else {
-                        Button("Pair my phone") { model.scanning = true }
+                        Button("Pair my phone", action: model.beginPhonePairing)
                             .buttonStyle(.borderedProminent)
                             .controlSize(.large)
                             .tint(AgentGraphite.accent)
-                            .disabled(!model.pairingKeysAvailable)
                         if !model.pairingKeysAvailable {
                             Text("Violet couldn’t access its pairing keys.")
                                 .font(.caption).foregroundStyle(.secondary)

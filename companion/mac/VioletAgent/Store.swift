@@ -16,13 +16,14 @@ struct Saved: Codable {
     var name: String?    // what the user calls the agent; "Violet" when unset
     var voice: String?   // the RoseOS (Phonon) voice
     var backend: String? // "rose" (default) or "bro" (pixel-voice)
+    var useCodexStack: Bool?
     var phonesWithFirstApp: Set<String>?
 }
 
 enum Store {
     private static let service = "com.immortal.violet.agent"
     /// VIOLET_AGENT_PROFILE keeps a separate identity and pairing (the QEMU test uses "test").
-    private static var account: String {
+    private static var profileAccount: String {
         let p = ProcessInfo.processInfo.environment["VIOLET_AGENT_PROFILE"] ?? ""
         return p.isEmpty ? "identity" : "identity-\(p)"
     }
@@ -30,7 +31,20 @@ enum Store {
     // The login keychain uses legacy access controls. Disable their prompts
     // before any companion keychain access, including the Shield signer.
     private static let noninteractive = SecKeychainSetUserInteractionAllowed(false) == errSecSuccess
-    static let initial = load()
+    private static var selectionKey: String { "pairing-account." + profileAccount }
+    private static var account: String { UserDefaults.standard.string(forKey: selectionKey) ?? profileAccount }
+    static private(set) var initial = load()
+
+    static func createReplacement(_ saved: Saved) -> OSStatus {
+        guard noninteractive else { return errSecInteractionNotAllowed }
+        let replacement = profileAccount + "-" + UUID().uuidString
+        let status = add(saved, account: replacement)
+        if status == errSecSuccess {
+            UserDefaults.standard.set(replacement, forKey: selectionKey)
+            initial = saved
+        }
+        return status
+    }
 
     private static var item: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -79,9 +93,10 @@ enum Store {
     }
 
     @discardableResult
-    private static func add(_ saved: Saved) -> OSStatus {
+    private static func add(_ saved: Saved, account: String = account) -> OSStatus {
         guard let data = try? JSONEncoder().encode(saved) else { return errSecParam }
         var attributes = item
+        attributes[kSecAttrAccount as String] = account
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         attributes[kSecAttrLabel as String] = "Violet Agent pairing keys"

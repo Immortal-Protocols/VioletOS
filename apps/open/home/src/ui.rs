@@ -113,6 +113,7 @@ pub enum AgentPhase {
 pub struct AgentUi {
     pub paired: bool,
     pub phase: AgentPhase,
+    pub building: bool,
     pub level: u8,
     pub line: String,
 }
@@ -143,7 +144,7 @@ impl AgentUi {
         };
         let level = level_s.parse::<u8>().unwrap_or(0).min(100);
         let line = line_val.trim().replace('~', " ");
-        Self { paired, phase, level, line }
+        Self { paired, phase, level, line, building: parts.next() == Some("1") }
     }
 }
 
@@ -818,6 +819,7 @@ fn draw_agent_dock(c: &mut Canvas, f: &Fonts, s: &State) {
             }
         };
         let tag = match phase {
+            _ if s.agent.building => "AGENT · BUILDING",
             AgentPhase::Connecting => "AGENT · CONNECTING",
             AgentPhase::Listening => "BRO · LISTENING",
             AgentPhase::Muted => "BRO · MUTED",
@@ -908,6 +910,7 @@ fn draw_agent_dock(c: &mut Canvas, f: &Fonts, s: &State) {
     let label = match phase {
         AgentPhase::Idle => "TAP TO TALK",
         AgentPhase::Connecting => "CONNECTING...",
+        AgentPhase::Listening if s.agent.building => "BUILDING  ·  TAP TO MUTE",
         AgentPhase::Listening => "LISTENING  ·  TAP TO MUTE",
         AgentPhase::Muted => "MUTED  ·  TAP TO UNMUTE",
         AgentPhase::Speaking => "BRO SPEAKING  ·  TAP TO INTERRUPT",
