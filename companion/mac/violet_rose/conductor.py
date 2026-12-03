@@ -109,6 +109,7 @@ class VioletConductor(CodexConductor):
     provider_ready = None
     local = None  # local_chat.LocalChat: conversation turns answered on this Mac
     local_only = False
+    queues_builds = False  # the builder takes a second build as a task of its own, to start after the first
 
     @property
     def _codex_turns(self):
@@ -271,27 +272,40 @@ class VioletConductor(CodexConductor):
             return None
         return t if t is not None and t.kind == 'build' else None
 
-    def start_build(self, request):
-        """A build is one of Rose's tasks: in her feed, listed, amended, stopped and announced like hers."""
+    def start_build(self, request, change_of=None):
+        """A build is one of Rose's tasks: in her feed, listed, amended, stopped and announced like hers.
+        change_of: the finished build task whose app this one changes (the local builder edits that app)."""
         from rose.tasks import Task
         with self._lock:
             running = next((t for t in self.tasks.values() if t.kind == 'build' and t.status == 'running'), None)
-        if running is not None:
+        if running is not None and not self.queues_builds:
             # One builder: more for the app being built joins that build.
             self.update_build(running.id, request)
             return running
         with self._lock:
             task = Task(next(self._ids), 'build', request)
-            task.detail = 'Starting the build.'
+            task.queued = running is not None  # until the builder reports a phase of it
+            task.detail = 'Waiting for the build before it.' if task.queued else 'Starting the build.'
             self.tasks[task.id] = task
         self._publish(task)
-        self.bridge.send('build', task=task.id, request=request)
+        if change_of is None:
+            self.bridge.send('build', task=task.id, request=request)
+        else:
+            self.bridge.send('build', task=task.id, request=request, change_of=change_of)
         return task
 
     def update_build(self, task_id, instruction):
         t = self._build(task_id)
-        if t is None or t.status != 'running':
-            return bool(t and self.start_build(instruction))
+        if t is None:
+            return False
+        if t.status != 'running':
+            if not self.queues_builds:
+                return bool(self.start_build(instruction))
+            if t.status == 'done':
+                # The app exists: the builder changes it, as a task of its own.
+                return bool(self.start_build(instruction, change_of=t.id))
+            # Nothing was built: ask again with the change added.
+            return bool(self.start_build(f'{t.goal}. Also: {instruction}'))
         t.updates.append(instruction)
         self.bridge.send('build_update', task=t.id, instruction=instruction)
         return True
@@ -305,10 +319,11 @@ class VioletConductor(CodexConductor):
         self.bridge.send('build_cancel', task=t.id)
         return True
 
-    def build_progress(self, task_id, detail):
+    def build_progress(self, task_id, detail, phase=None, attempt=None):
         t = self._build(task_id)
         if t is not None and t.status == 'running':
-            t.detail = str(detail)[:200]
+            t.detail, t.phase, t.attempt = str(detail)[:200], phase, attempt
+            t.queued = getattr(t, 'queued', False) and phase is None
             t.steps.append({'n': len(t.steps) + 1, 'what': 'build', 'actions': [{'ok': True, 'result': t.detail}]})
             self._publish(t)
 
@@ -371,23 +386,78 @@ class LocalVioletConductor(VioletConductor):
 
 
 class InklingConductor(LocalVioletConductor):
+    """Inkling 2 Mini answers every turn and calls the app and build tools itself (local_inkling.py)."""
+    STATUS_FINISHED_S = 10 * 60  # a finished build stays in the status note this long
+    queues_builds = True  # Violet Agent's local builder: one build at a time, the rest wait (AgentModel.startBuild)
+
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.model = "Inkling 2 Mini"
+        kwargs.update(model='Inkling 2 Mini', client_factory=LocalConversationClient, life=None, computer_link=None)
+        VioletConductor.__init__(self, *args, **kwargs)
 
     def instruction_settings(self):
         from violet_rose.local_inkling import VIOLET_LOCAL_TOOLS
-        rules = (f"You are {self.identity.name}, the owner's voice agent on their VioletOS phone. "
-                 "Reply in one short spoken sentence with plain words, without markdown, lists or follow-up questions. "
-                 "When the user names an app to open, edit or publish, call open_app, build_app or share_app directly. "
-                 "Ask for confirmation before removing an app.")
-        result = instructions.preview(self.instruction_file, rules,
-                                      [tool["function"]["name"] for tool in VIOLET_LOCAL_TOOLS], self.identity.name)
-        result["local"] = result["effective"]
-        return result
+        return instructions.inkling_preview(self.instruction_file, self.identity.name,
+                                            [t['function']['name'] for t in VIOLET_LOCAL_TOOLS])
 
     def local_system(self):
         return self._policy()
+
+    def voice_tool(self, name, a):
+        """One tool call from the model, answered with what it needs to speak truthfully and no more."""
+        from violet_rose.local_inkling import VIOLET_LOCAL_TOOLS
+        if name not in {t['function']['name'] for t in VIOLET_LOCAL_TOOLS}:
+            return {'ok': False, 'error': 'No such tool.'}
+        if name == 'build_app':
+            request = str(a.get('request', '')).strip()
+            if not request:
+                return {'ok': False, 'error': 'Say what to build.'}
+            running = [t for t in list(self.tasks.values()) if t.kind == 'build' and t.status == 'running']
+            same = next((t for t in running if t.goal.casefold() == request.casefold()), None)
+            if same is not None:  # asked twice: not two builds of it
+                return {'ok': True, 'task_id': same.id, 'status': 'already asked for, not finished'}
+            task = self.start_build(request)
+            if not running:
+                return {'ok': True, 'task_id': task.id, 'status': 'building in the background, not finished'}
+            # A second app is its own build, and the model must not say it has started.
+            return {'ok': True, 'task_id': task.id,
+                    'status': f'waiting, not started: one app builds at a time, and this one starts when the build '
+                              f'"{running[-1].goal[:60]}" ends'}
+        if name == 'list_tasks':
+            super()._conversation_tool(name, a)  # Rose's own: what is reported here is not announced again
+            now = time.time()
+            return {'tasks': [self._build_line(t, now) for t in list(self.tasks.values())[-5:] if t.kind == 'build']}
+        if name in ('update_task', 'cancel_task'):
+            t = self._build(a.get('task_id'))
+            if t is None or (t.status != 'running' and name == 'cancel_task'):
+                return {'ok': False, 'error': 'No build is running with that task id.'}
+            if t.status != 'running':
+                ok = self.update_build(t.id, str(a.get('instruction', '')))
+                return {'ok': ok, 'status': 'that build had finished, so the change is a new build in the background, not finished'}
+        return self._conversation_tool(name, a)[0]
+
+    def _build_line(self, t, now):
+        """One build task as the model may state it: no claim beyond the task's own status and result."""
+        what = f'the build "{t.goal[:80]}" (task {t.id})'
+        if t.status == 'running' and getattr(t, 'queued', False):
+            return f'{what} is waiting for the build before it, not started'
+        if t.status == 'running':
+            attempt = getattr(t, 'attempt', None)
+            doing = t.detail or getattr(t, 'phase', None) or 'starting'
+            return (f'{what} is running, not finished, {round(now - t.started)} seconds so far: {doing}'
+                    + (f' (attempt {attempt})' if isinstance(attempt, int) and attempt > 1 else ''))
+        if t.status == 'cancelled':
+            return f'{what} was cancelled'
+        return f'{what} {"finished" if t.status == "done" else "failed"}: {t.result[:300]}'
+
+    def build_status(self, now=None):
+        """The note that ends the owner's message while a build runs or has just finished: the facts the
+        model may state about it. Empty when there is nothing to tell."""
+        now = now or time.time()
+        builds = [t for t in list(self.tasks.values()) if t.kind == 'build' and (
+            t.status == 'running' or now - (t.finished or now) < self.STATUS_FINISHED_S)]
+        if not builds:
+            return ''
+        return '[status note: ' + '; '.join(self._build_line(t, now) for t in builds[-2:]) + ']'
 
 
 class LocalHarnessConductor(VioletConductor):

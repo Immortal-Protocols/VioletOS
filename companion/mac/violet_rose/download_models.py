@@ -38,7 +38,7 @@ def main():
         temporary.write_text(json.dumps(payload), encoding="utf-8")
         temporary.replace(path)
 
-    def download(repo, title, step, patterns=None):
+    def download(repo, title, step, patterns=None, revision=None):
         class DownloadProgress(tqdm):
             def __init__(self, *args, **kwargs):
                 # The app captures stderr in a log. Keep progress callbacks
@@ -58,7 +58,7 @@ def main():
 
         report(title, step)
         options = {"tqdm_class": DownloadProgress} if path is not None else {}
-        return snapshot_download(repo, allow_patterns=patterns, **options)
+        return snapshot_download(repo, revision=revision, allow_patterns=patterns, **options)
 
     for repo, title in (
         ("mlx-community/silero-vad", "Downloading speech detection"),
@@ -72,6 +72,7 @@ def main():
     (environment / ".violet-voice-models-ready").touch()
     if not args.no_local_chat:
         if inkling:
+            from inkling_launch import CHECKPOINT_RECEIPT, DRAFT_FILES, DRAFT_RECEIPT, DRAFT_REPO, DRAFT_REVISION
             from inkling_runtime import install_runtime
             report("Preparing the Inkling runtime", 4)
             install_runtime(environment)
@@ -80,7 +81,15 @@ def main():
                 checkpoint = download(model, "Downloading Inkling 2 Mini", 4)
             if not (Path(checkpoint) / "config.json").is_file():
                 raise ValueError(f"Inkling checkpoint missing at {checkpoint}")
-            (environment / ".violet-inkling-snapshot").write_text(str(Path(checkpoint).resolve()))
+            (environment / CHECKPOINT_RECEIPT).write_text(str(Path(checkpoint).resolve()))
+            # The drafter the server decodes with (inkling_launch.py refuses to start without it).
+            draft = os.environ.get("VIOLET_DFLASH_SNAPSHOT")
+            if draft is None:
+                draft = download(DRAFT_REPO, "Downloading the Inkling drafter", 4, list(DRAFT_FILES), DRAFT_REVISION)
+            missing = [name for name in DRAFT_FILES if not (Path(draft) / name).is_file()]
+            if missing:
+                raise ValueError(f"Inkling drafter at {draft} is missing {', '.join(missing)}")
+            (environment / DRAFT_RECEIPT).write_text(str(Path(draft).resolve()))
         elif not Path(model).is_dir():
             download(model, "Downloading the conversation model", 4)
         (environment / ".violet-local-model-ready").write_text(model + "\n", encoding="utf-8")

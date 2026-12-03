@@ -19,7 +19,7 @@ Frames on stdin/stdout (frames.py). Commands, Swift to Rose:
   {"cmd":"interrupt"}                  the owner tapped the phone to stop Rose speaking
   {"cmd":"rename","name":"..."}        the owner renamed the agent in the Mac window
   {"cmd":"answer","id":N,"result":{}}  Violet Agent's answer to a call
-  {"cmd":"build_progress","task":N,"detail":"..."}
+  {"cmd":"build_progress","task":N,"detail":"...","phase":"...","attempt":K}   (phase and attempt optional)
   {"cmd":"build_done","task":N,"status":"done|failed|cancelled","result":"..."}
 Events, Rose to Swift: {"ev":"bus","msg":{...}} for every event on Rose's bus
 (status, partial, user_turn, rose_turn, task, assistant_name, voice, ready,
@@ -137,7 +137,8 @@ def main() -> int:
     ap.add_argument("--local-only", action="store_true",
                     help="Use the local model (Inkling 2 Mini when --nano-port is set, else local MLX) for every turn")
     ap.add_argument("--nano-port", type=int, default=int(os.environ.get("VIOLET_NANO_PORT", "0")),
-                    help="loopback port of the local nanoattention Inkling 2 Mini server")
+                    help="loopback port of the voice lane: the Inkling 2 Mini server that only answers "
+                         "conversation (builds have their own)")
     a = ap.parse_args()
     local_only = a.local_only or os.environ.get("VIOLET_LOCAL_ONLY", "0") == "1"
     nano_port = a.nano_port or (int(os.environ.get("VIOLET_NANO_PORT", "0")))
@@ -216,25 +217,15 @@ def main() -> int:
                 conductor = self.conductor
                 if use_inkling:
                     from violet_rose.local_inkling import LocalInklingChat
-                    import base64
 
-                    def exec_tool(name, args):
-                        if name == "look_at_screen":
-                            try:
-                                png = phone.screenshot_png()
-                                if png:
-                                    return {"ok": True, "png_b64": base64.b64encode(png).decode("ascii")}
-                                return {"ok": False, "error": "No screenshot available"}
-                            except Exception as exc:
-                                return {"ok": False, "error": str(exc)}
-                        res, _ = conductor._conversation_tool(name, args)
-                        return res
-
+                    # Inkling calls the app and build tools itself when it answers every turn.
+                    own_tools = local_only and isinstance(conductor, InklingConductor)
                     conductor.local = LocalInklingChat(
                         system=conductor.local_system,
                         port=nano_port,
                         local_only=local_only,
-                        tool_executor=exec_tool if local_only else None,
+                        tool_executor=conductor.voice_tool if own_tools else None,
+                        status=conductor.build_status if own_tools else None,
                         log=lambda line: print(line, flush=True),
                     )
                 else:
@@ -290,7 +281,7 @@ def main() -> int:
             elif cmd == "answer":
                 bridge.answer(c.get("id"), c.get("result") or {})
             elif cmd == "build_progress" and conductor is not None:
-                conductor.build_progress(c.get("task"), c.get("detail", ""))
+                conductor.build_progress(c.get("task"), c.get("detail", ""), c.get("phase"), c.get("attempt"))
             elif cmd == "build_done" and conductor is not None:
                 conductor.build_done(c.get("task"), c.get("status", "failed"), c.get("result", ""))
         # Violet Agent closed the link: stop Rose.

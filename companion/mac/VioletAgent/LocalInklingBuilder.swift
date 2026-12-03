@@ -1,26 +1,40 @@
-// Local Inkling 2 Mini app builder bridge (replaces Codex.swift in local-only mode).
-// Speaks newline-delimited JSON over stdio to `companion/mac/violet_builder/server.py`.
+// The local Inkling 2 Mini app builder (in place of Codex.swift when everything runs on this Mac).
+// Newline-delimited JSON over stdio with companion/mac/violet_builder/server.py:
+//   to the server: build, update, cancel, installed (the phone's install acknowledgement)
+//   from it: ready, progress, install (it then waits for "installed"), done
 import Foundation
 
 final class LocalInklingBuilder {
-    var onProgress: (String) -> Void = { _ in }
-    var onInstall: (String, String, String) -> Void = { _, _, _ in }  // name, title, path
-    var onDone: (Bool, String) -> Void = { _, _ in }                  // ok, summary
+    struct Progress {
+        let phase: String   // brief, design, code, check, repair, install
+        let attempt: Int
+        let detail: String  // one sentence for the owner
+    }
+
+    var onProgress: (Int, Progress) -> Void = { _, _ in }                // build id
+    var onInstall: (Int, String, String, String) -> Void = { _, _, _, _ in }  // build id, name, title, path
+    var onDone: (Int, Bool, String) -> Void = { _, _, _ in }             // build id, ok, summary
+    var onStopped: (String) -> Void = { _ in }                           // the server exited
     var onLog: (String) -> Void = { _ in }
 
     private let repo: URL
     private let workspace: URL
     private let port: Int
+    private let logFile: URL
     private var process: Process?
     private var stdin: FileHandle?
     private var buffer = Data()
     private var nextID = 1
     private(set) var ready = false
+    /// It answered "ready" at some point: an exit after that is a crash, not a failed start.
+    private(set) var wasReady = false
 
-    init(repo: URL, workspace: URL, port: Int) {
+    /// `port` is the build lane's server; the builder's stderr goes to `log`.
+    init(repo: URL, workspace: URL, port: Int, log: URL) {
         self.repo = repo
         self.workspace = workspace
         self.port = port
+        logFile = log
     }
 
     func start(_ onReady: @escaping (String?) -> Void) {
@@ -28,11 +42,11 @@ final class LocalInklingBuilder {
         let server = repo.appendingPathComponent("companion/mac/violet_builder/server.py")
         guard FileManager.default.isExecutableFile(atPath: py),
               FileManager.default.fileExists(atPath: server.path) else {
-            return onReady("LocalInklingBuilder: missing python3.12 or violet_builder/server.py")
+            return onReady("The local builder needs \(py) and violet_builder/server.py.")
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: py)
-        p.arguments = [server.path, "--workspace", workspace.path, "--port", String(port)]
+        p.arguments = [server.path, "--workspace", workspace.path, "--port", String(port), "--host-python", py]
         p.currentDirectoryURL = workspace
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
@@ -40,21 +54,27 @@ final class LocalInklingBuilder {
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = FileHandle.nullDevice
+        FileManager.default.createFile(atPath: logFile.path, contents: nil)
+        p.standardError = (try? FileHandle(forWritingTo: logFile)) ?? FileHandle.nullDevice
         var signalled = false
+        let signal: (String?) -> Void = { err in
+            if !signalled { signalled = true; onReady(err) }
+        }
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
             if d.isEmpty { h.readabilityHandler = nil; return }
-            DispatchQueue.main.async {
-                self?.received(d) { err in
-                    if !signalled { signalled = true; onReady(err) }
-                }
-            }
+            DispatchQueue.main.async { self?.received(d, onReady: signal) }
         }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
-                self?.ready = false
-                self?.onLog("LocalInklingBuilder stopped (status \(proc.terminationStatus))")
+                guard let self, self.process === proc else { return }
+                self.process = nil
+                self.stdin = nil
+                self.ready = false
+                let why = "The local builder stopped (status \(proc.terminationStatus)); see \(self.logFile.lastPathComponent)."
+                self.onLog(why)
+                signal(why)
+                self.onStopped(why)
             }
         }
         do {
@@ -62,27 +82,29 @@ final class LocalInklingBuilder {
             process = p
             stdin = inPipe.fileHandleForWriting
         } catch {
-            onReady("Could not start LocalInklingBuilder: \(error.localizedDescription)")
+            signal("Could not start the local builder: \(error.localizedDescription)")
         }
     }
 
-    func build(_ request: String, lang: String? = nil) {
+    /// Start a build; its id names it in the callbacks and in update, cancel and installed.
+    func build(_ request: String, lang: String? = nil) -> Int {
         let id = nextID
         nextID += 1
-        var payload: [String: Any] = ["cmd": "build", "id": id, "request": request]
-        if let lang { payload["lang"] = lang }
-        send(payload)
+        send(["cmd": "build", "id": id, "request": request, "lang": lang ?? NSNull()])
+        return id
     }
 
-    func cancel() {
-        send(["cmd": "cancel", "id": max(1, nextID - 1)])
-    }
+    func update(_ id: Int, _ instruction: String) { send(["cmd": "update", "id": id, "instruction": instruction]) }
+    func cancel(_ id: Int) { send(["cmd": "cancel", "id": id]) }
+    /// The phone's answer to the build's install event; the server waits for it before "done".
+    func installed(_ id: Int, ok: Bool, text: String) { send(["cmd": "installed", "id": id, "ok": ok, "text": text]) }
 
     func stop() {
-        if process?.isRunning == true { process?.terminate() }
+        let p = process
         process = nil
         stdin = nil
         ready = false
+        if p?.isRunning == true { p?.terminate() }
     }
 
     private func send(_ obj: [String: Any]) {
@@ -100,23 +122,27 @@ final class LocalInklingBuilder {
             buffer.removeSubrange(...nl)
             guard let msg = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
                   let ev = msg["ev"] as? String else { continue }
+            let id = msg["id"] as? Int ?? 0
             switch ev {
             case "ready":
                 ready = true
-                onLog("LocalInklingBuilder ready on 127.0.0.1:\(port)")
+                wasReady = true
+                onLog("LocalInklingBuilder ready, building on 127.0.0.1:\(port)")
                 onReady(nil)
             case "progress":
-                if let detail = msg["detail"] as? String { onProgress(detail) }
+                if let detail = msg["detail"] as? String {
+                    onProgress(id, Progress(phase: msg["phase"] as? String ?? "", attempt: msg["attempt"] as? Int ?? 1,
+                                            detail: detail))
+                }
             case "install":
-                if let name = msg["name"] as? String,
-                   let title = msg["title"] as? String,
-                   let path = msg["path"] as? String {
-                    onInstall(name, title, path)
+                if let name = msg["name"] as? String, let path = msg["path"] as? String {
+                    onInstall(id, name, msg["title"] as? String ?? name, path)
+                } else {
+                    installed(id, ok: false, text: "The builder's install request had no app name or path.")
                 }
             case "done":
                 let ok = msg["ok"] as? Bool ?? false
-                let summary = msg["summary"] as? String ?? (ok ? "Build finished." : "Build failed.")
-                onDone(ok, summary)
+                onDone(id, ok, msg["summary"] as? String ?? (ok ? "Build finished." : "Build failed."))
             default:
                 break
             }

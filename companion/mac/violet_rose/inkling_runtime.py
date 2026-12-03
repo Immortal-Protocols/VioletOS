@@ -30,7 +30,8 @@ def unpack(url, digest, directory, destination, prefix, include):
 
 
 def install_runtime(environment):
-    if os.environ.get("VIOLET_NANO_BINARY") and os.environ.get("VIOLET_NANO_ADAPTER"):
+    # inkling_launch.py takes both from these when set: nothing to install.
+    if os.environ.get("VIOLET_NANO_BINARY") and os.environ.get("VIOLET_NANO_TOOLS"):
         return
     runtime = environment / f"nanoattention-{VERSION}"
     if runtime.is_dir():

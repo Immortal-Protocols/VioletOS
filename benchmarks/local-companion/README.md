@@ -19,6 +19,57 @@ Qwen built the better counter. Its counting, undo and persistence worked when th
 
 The harder round required separate domain and UI source files. The harness assembled them into the single script consumed by the Violet packager. Inkling repaired missing imports on the last two tasks. Qwen first packaged stock, ledger and dispatch at 55.48, 96.16 and 79.56 seconds. Its stock and ledger failed to consume the input sequence; dispatch timed out. A separate holdout exercised both alternating journal slots, a second tap sequence, relaunch, and migration of legacy dispatch data. All three final Inkling packages passed. Journal slot *names* were not graded: Inkling used journal_a and journal_b on two apps. All scores describe synthetic checks on the Mac, including simulated power loss and delivery acknowledgements.
 
+## Evals of the companion as people use it
+
+The tables above measure a standalone coding harness on specified tasks. The suite directory also measures the companion itself: the builder the Mac app runs, given what a person says, and conversation while it builds.
+
+```sh
+SUITE=benchmarks/local-companion/suite
+python3.12 $SUITE/walkthrough.py --build-port 8081 --out build/evals/walkthrough.jsonl
+python3.12 $SUITE/talk_eval.py --voice-port 8080 --build-port 8081 --out build/evals/talk.jsonl
+python3.12 $SUITE/summary.py build/evals/*.jsonl
+python3.12 $SUITE/test_walkthrough.py                             # the judges themselves; no model
+```
+
+**Servers.** Each suite takes a port per lane. If nothing answers on a port, the suite starts a server there through [inkling_launch.py](../../companion/mac/violet_rose/inkling_launch.py), which the Mac app also uses, and stops it at the end (`--environment DIR` names the model environment). If a server already answers, it is used as it is, and the results record its flags as unknown. `--no-launch` never starts one. Each server holds about 18 GB. A started server is sent one small request before anything is measured, because it answers `/health` before the model is loaded, and it stops by itself if the suite is killed.
+
+**Results are comparable only between servers started with the same flags.** With two loop passes Inkling's output is degenerate (empty code fences up to the token limit, garbled tool calls). Without the DFlash2 drafter it decodes about ten times slower (about 17 tokens/s against 90 to 180). The first line of each results file says whether the suite started the server and with which flags. Treat numbers from a server of unknown flags as a smoke test.
+
+**Walkthrough** ([walkthrough.py](suite/walkthrough.py)). 28 asks the way a person says them ("Build a solitaire app for me?", "coin flip", "something to track how much water I drink"), 17 for tuning and 11 held out (`--split`). Two of the held-out asks come from a real session on December 2, 2026: a stock tracker whose stocks are named while it is being built (the ask carries those additions, and its judge wants prices fetched, not typed in), and an alarm clock, which must ask for sound and ring within a day of the fake clock. The builder gets only those words, in a workspace the walkthrough makes for itself (`build/walkthrough-workspace`) and empties of earlier apps before every ask, so no ask is taken for a change to an app already there. The source of each built app is kept next to the results (`walkthrough-apps/`). A judge then plays the app on the fake screen ([play.py](suite/play.py)): it taps, drags and lets time pass on a fake clock, and reads back the texts, buttons, shapes and pixels on the screen. It does not read the code.
+
+| Column | Meaning |
+| --- | --- |
+| built | The builder returned ok. Its own check passed. |
+| played | Built Python apps: the ones the ask's own judge played. hard, soft and hollow count only these. |
+| hard | Every hard check held. Hard checks use only the screen: the app starts, answers taps, survives 60 seeded random taps after a relaunch, and behaves as the app the ask names (tic tac toe marks stay where they were put and the game ends with a result, whether two people take turns or the phone plays the other side; a tip equals bill times percent wherever the bill goes; solitaire cards stay put unless moved; a die's faces come back, where a count only climbs). |
+| soft | Every soft check held too. Soft checks assume more than the ask says: a labelled control, a Klondike rule, a win said exactly when three marks line up. Two are about the drawing: nothing is cut off by the screen's edge, and no text is written and then painted over in the same frame. A tap or a key off the screen's edge is never delivered, so an app cannot pass on a control nobody could press. |
+| hollow | Played but not hard: an app that runs and is not what was asked for. This is the number to drive to zero. |
+| rust runs | Rust apps that run, of the Rust apps built. A Rust app (the builder writes one only when Rust or its hardware is asked for; no ask here is) has no player yet: it is built for the Mac and fed 40 scripted taps, on its own buttons and elsewhere, and passes when it survives them and its frames change. A frame is its words and buttons only: what it draws on a canvas, and what a tick moves, is not seen (`violet::ui`'s fake mode would have to trace them). That cannot tell a snake game from a counter, or a snake that is drawn from one that is not, so these are never counted as hard or hollow. |
+| unjudged | Built apps nothing here could judge: a Rust app on a Mac without the Rust toolchain. |
+
+Every ask has a hand-written reference app in [suite/fixtures](suite/fixtures), and eleven more are apps the local model built that a judge once got wrong: tic tac toe and connect four against the phone, flashcards turned by tapping the card, a to-do list typed on a keyboard, a scoreboard with an undo count, an interval timer with settings, a to-do list whose field is tapped to bring up small letters, a water tracker that adds a history line per glass, a scoreboard with "PLAYER 1" over each score, a tip calculator that draws its chosen field a second time, an eight ball with a list of recent answers. Seven `ok_*` apps are right in a way a judge once failed: a count whose word follows it ("1 glass", "2 glasses"), flashcards whose second tap goes on to the next card, a tic tac toe that lights up the last move, a connect four whose disc is drawn falling. Seventeen `wrong_*` apps are wrong in one way a judge once passed (a point that wipes the other side's score, marks that vanish or are replaced by a tap on a taken cell, discs that stack from the top or all land in the bottom row, words with no backs, a list or a count that saves only a setting, the first item or one tap late, a list that shows something other than what was typed on its keys): each must fail the check named for it in the test. The host test proves that each judge passes its own apps, and fails two hollow solitaires (a counter with that title, and a screen of cards that only reshuffles), an app that raises on a tap, one that hangs, 23 pairings of an app with an ask it is not, and built apps with their fault put back (a row of three that goes unnoticed, a list that is not saved, a count painted over). `WALKTHROUGH_CROSS=1` runs the whole table, all 62 apps against all 26 asks, in about two minutes. The apps that pass an ask not their own are counters to a judge ("a counter for my pushups" asks for nothing a judge could hold against a tip calculator, a scoreboard or a deck's tally), and nine leaks the test lists as `LEAKS` until their judges are tightened: the built flashcards as an eight ball and a tip calculator, the built interval timer as a tip calculator and a die, the eight ball's and the water tracker's saved histories as lists (the judge cannot type into them), and a tic tac toe that never says who won (that check is soft). `walkthrough.py --judge ASK FILE` judges any Python app file. A judged app runs sandboxed: no network, writes only in its data directory, and no reads under `/Users` beyond its own files. An app that hangs fails after one 20-second wait; no app is judged for more than four minutes.
+
+**Talk while building** ([talk_eval.py](suite/talk_eval.py)). One long build runs on the build lane (a 1500-token generation, or a real build with `--build-ask`). Meanwhile short chat turns go to the voice lane. A server takes one request at a time and answers HTTP 429 otherwise, so a refused turn is sent again until it is answered. Its latency is the whole wait. A turn is answered when the reply has words in it. The run passes when every turn was answered first try and the build completed. Give both lanes the same port to measure one lane. `--effort none` sends `reasoning_effort` with every request, as the companion does; nanoattention's own adapter refuses the field.
+
+Measurements, December 2, 2026, M4 Max, servers started by hand with three passes and the drafter (flags not recorded by the suite, other work sharing both servers and the machine, so read them as a smoke test):
+
+| Mode | Turns during the build | Answered first try | Median | p90 | Build |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Two lanes | 8 | 8 | 0.45 s | 0.64 s | 1500 tokens in 15.7 s |
+| One lane | 1 | 0 | 11.6 s | 11.6 s | 1500 tokens in 11.2 s |
+
+Final run, December 2, 2026, M4 Max (128 GB), both lanes started through `inkling_launch.py` (three passes, drafter, the companion's `nano_server.py`), nothing else using them:
+
+| Run | Result |
+| --- | --- |
+| Walkthrough, 26 asks | 26 built, 26 passed every hard check, 22 every soft check; median 49 s, p90 111 s per app (solitaire 111 s) |
+| Talk while building, two lanes, a real solitaire build (139 s) | 8 of 8 turns answered first try, median 0.59 s, p90 2.58 s |
+| Talk while building, one lane | the only turn refused 11 times, answered after 16.1 s |
+
+The first walkthrough the same day, before the judges and the builder were corrected from it, built 24 and passed 17. The 9 held-out asks were read during that correction, so they no longer count as unseen.
+
+With one lane the only turn was refused 9 times and answered after the build. An earlier pair of runs the same day gave 0.51 s and 0.69 s on two lanes, and one turn after 46.0 s on one lane. The older suites ([runner.py](suite/runner.py), [voice_eval.py](suite/voice_eval.py)) take `--port` as before and start a server the same way when none answers.
+
 ## Evidence
 
 The [first round](ladder/) and [harder round](hard/) contain identical prompts for both models, final submitted sources, independent judges and per-turn JSONL records. The summary rows include first edit, first packaging and elapsed time. The hard-round clock used a 12-turn limit and a 160-second soft budget checked between turns. The first round used 240 seconds. Original time limits allowed an in-flight request or build to finish. Paths and incidental macOS cache diagnostics in traces have been normalized. Historical driver snapshots preserve the original experiment structure.

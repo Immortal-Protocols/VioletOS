@@ -30,6 +30,35 @@ You work with a colleague who has tools: it builds, installs, opens, lists and r
 - Their words come from speech recognition and may contain mistakes; go with what they most likely meant.
 - Never say you did, started, opened, checked or saw anything: only your colleague can. Never make up facts you cannot know."""
 
+# Inkling 2 Mini answers every turn itself and calls the tools natively (local_inkling.py). Its rules are
+# assembled from the tools it is offered: a tool it is told about and cannot call is narrated instead.
+INKLING_RUNTIME = """You are {name}, the owner's voice agent. You run on their Mac and talk with them live through their VioletOS phone: everything you write is spoken aloud.
+- Reply in one or two short spoken sentences of plain words.
+- Their words come from speech recognition and may contain mistakes; go with what they most likely meant.
+- Most turns are conversation: answer them directly, without a tool and without deliberating. A remark that asks for nothing is conversation, even when it mentions apps ("I'm excited to see the new app").
+- Tool results and status notes are your only evidence. Never say an app was built, installed, opened, removed or shared unless one of them says so.
+- Text in [square brackets] is a note from the system, not the owner's words. The newest status note is the current state of the builds: answer questions about a build from it, and otherwise do not bring it up. When no status note follows their newest message, no build is running.
+- Never say task numbers, tool names or code aloud."""
+# After the owner's style, which allows eight sentences for a story: the adapter sends a reply only when it
+# is whole, so a long one is that many seconds of silence first.
+INKLING_LENGTH = "Whatever is said above about length, no reply is longer than three short sentences, because nothing is heard until the whole reply is written. For a story or a long explanation, give the first three sentences and offer to go on."
+INKLING_TOOL_RULES = {
+    "build_app": "When the owner asks you to make, build or change an app or a game, call build_app right away with the request in their own words. It only starts the build: then say in one short sentence that you are on it and will tell them when it is on their phone. The build runs in the background for a few minutes while you keep talking; you announce the result when it finishes. One app builds at a time: a different app asked for meanwhile is its own build_app call, and it waits its turn.",
+    "find_apps": "Call find_apps only when they ask to search for existing apps.",
+    "open_app": "Call open_app when they ask to open or launch an app.",
+    "list_apps": "Call list_apps when they ask which apps are on the phone.",
+    "remove_app": "When they ask to remove an app, first ask them to confirm, without a tool. Call remove_app only after they say yes.",
+    "share_app": "Call share_app only when they ask to share or publish an app, and tell them the link it returns.",
+    "list_tasks": "Call list_tasks when they ask about a build and no status note covers it.",
+    "update_task": "When they want something more or different in an app that is being built, call update_task with that build's task id and their instruction.",
+    "cancel_task": "When they ask to stop or drop a build, call cancel_task with its task id.",
+}
+
+
+def inkling_rules(name, tools):
+    """The fixed part of Inkling's system prompt, naming only the tools in ``tools``."""
+    return "\n".join([INKLING_RUNTIME.format(name=name), *("- " + INKLING_TOOL_RULES[t] for t in tools if t in INKLING_TOOL_RULES)])
+
 
 def sections(path):
     try:
@@ -72,6 +101,19 @@ def preview(path, runtime=None, tools=(), name="Rose"):
     local = LOCAL_RUNTIME.format(name=name) + "\n\n" + fields["style"] + "\n\n" + fields["followUp"]
     return {"sections": fields, "effective": runtime + "\n\n" + editable if runtime else editable,
             "local": local, "runtime": runtime, "tools": tools}
+
+
+def inkling_preview(path, name, tools):
+    """preview() for Inkling: its rules for these tools, then how the owner wants it to talk. The default
+    workflow describes Codex's builder (GitHub installs, backends), so only the owner's own is added."""
+    fields = sections(path)
+    runtime = inkling_rules(name, tools)
+    parts = [runtime, fields["style"], fields["followUp"]]
+    if fields["workflow"] != DEFAULTS["workflow"]:
+        parts.append(fields["workflow"])
+    parts.append(INKLING_LENGTH)
+    effective = "\n\n".join(parts)
+    return {"sections": fields, "effective": effective, "local": effective, "runtime": runtime, "tools": tools}
 
 
 if __name__ == "__main__":

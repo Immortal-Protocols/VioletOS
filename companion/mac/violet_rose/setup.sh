@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rose's Python environment for Violet Agent, from the copy in companion/mac/roseos:
-#   companion/mac/violet_rose/setup.sh                 build/rose-env, Rose's voice models and her local chat model (~19 GB)
+#   companion/mac/violet_rose/setup.sh                 build/rose-env, Rose's voice models, her local chat model and its drafter (~20 GB)
 #   companion/mac/violet_rose/setup.sh --no-local-chat without downloading the local conversation model
 # Models go to the Hugging Face cache (~/.cache/huggingface), shared with RoseOS.
 # Rose's conversation uses Codex (Sign in with ChatGPT: `codex login`) and Node (brew install node).
