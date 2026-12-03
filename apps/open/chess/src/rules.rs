@@ -126,7 +126,15 @@ impl Position {
             .position(|&piece| piece == king)
             .is_none_or(|sq| self.attacked(sq, -colour))
     }
+    /// Every move the side to play may make.
     pub fn moves(&self) -> Vec<Move> {
+        let mut out = self.pseudo();
+        out.retain(|m| !self.play(*m, b'q').check(self.turn));
+        out
+    }
+    /// The moves before it is asked whether they leave the king to be taken (`moves(pos,
+    /// false)` in chess.js): what the phone searches, as the reference's think() does.
+    pub fn pseudo(&self) -> Vec<Move> {
         let mut out = Vec::new();
         for (from, &c) in self.board.iter().enumerate() {
             if side(c) != self.turn {
@@ -218,8 +226,13 @@ impl Position {
                 }
             }
         }
-        out.retain(|m| !self.play(*m, b'q').check(self.turn));
         out
+    }
+    /// A position with only these pieces, `board` written from a8 to h1 as in chess.js
+    /// (capitals are White), no castling and nothing to take in passing.
+    #[cfg(test)]
+    pub fn of(board: &str, turn: i8) -> Self {
+        Self { board: board.as_bytes().try_into().expect("64 squares"), turn, castle: 0, ep: None }
     }
     pub fn play(&self, m: Move, promotion: u8) -> Self {
         let mut next = self.clone();
@@ -275,5 +288,30 @@ mod tests {
             (count(&initial, 1), count(&initial, 2), count(&initial, 3)),
             (20, 400, 8902)
         );
+    }
+    #[test]
+    fn a_position_with_castling_and_taking_in_passing_counts_as_known() {
+        // "Kiwipete" (r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq -):
+        // 48, 2039 and 97862 positions one, two and three moves on (none of them promote)
+        let p = Position {
+            board: *b"r...k..rp.ppqpb.bn..pnp....PN....p..P.....N..Q.pPPPBBPPPR...K..R",
+            turn: 1,
+            castle: 15,
+            ep: None,
+        };
+        assert_eq!((count(&p, 1), count(&p, 2), count(&p, 3)), (48, 2039, 97862));
+    }
+    #[test]
+    fn the_moves_are_the_searched_moves_that_keep_the_king() {
+        let p = Position::default();
+        let pseudo = p.pseudo();
+        assert_eq!(pseudo.len(), 20);
+        let mut q = Position::default();
+        for m in [(52, 36), (12, 28), (59, 31), (11, 19)] {
+            let m = q.moves().into_iter().find(|x| (x.from, x.to) == m).unwrap();
+            q = q.play(m, b'q');
+        }
+        // Qh5 pins f7; every legal move is among the searched ones
+        assert!(q.moves().iter().all(|m| q.pseudo().iter().any(|s| (s.from, s.to) == (m.from, m.to))));
     }
 }

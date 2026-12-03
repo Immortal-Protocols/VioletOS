@@ -14,7 +14,8 @@ use super::tokens::{self, radius, size};
 use crate::Color;
 
 /// Every choice of the reference's review panel that the handset can make, with its options.
-/// The first option is the default. (HANDOFF section 0, "Appearance on the handset".)
+/// The first option is the default, unless `DEFAULTS` names another. (HANDOFF section 0,
+/// "Appearance on the handset".)
 pub const OPTIONS: &[(&str, &[&str])] = &[
     ("corner", &["system", "round"]),
     ("typeScale", &["small", "large"]),
@@ -46,10 +47,19 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("topEdge", &["frost", "blur"]),
     ("switchStyle", &["ink", "tight", "slim", "soft"]),
     ("recKeys", &["words", "icons"]),
+    // round 25: the accent key flat, lit from its corner with a grain, or that grain never
+    // still (os/os.css, `accentKey`); in the reference's order, its default `grain` (DEFAULTS)
+    ("accentKey", &["plain", "grain", "live"]),
+    // round 25: how the map is drawn (os/apps/maps.js SHEETS, chosen in Maps itself)
+    ("mapStyle", &["system", "line", "survey", "chart", "blueprint"]),
     // Not a row of Appearance (the reference keeps it under Sound and touch): parts change
     // place without moving, and pictures stay on their rest pose.
     ("reduce", &["off", "on"]),
 ];
+
+/// The settings whose default is not their first option: the reference lists the options in
+/// one order and uses another (`defaults` in os/shell.js). The same on the phone.
+pub const DEFAULTS: &[(&str, &str)] = &[("accentKey", "grain")];
 
 /// The one typeface on the handset. The reference offers others; none of them is installed,
 /// so the row is left out of Settings (HANDOFF 10: keep the family a single constant).
@@ -89,7 +99,7 @@ impl Default for Settings {
             own_icons: Vec::new(),
             values: OPTIONS.iter().map(|(key, _)| (*key, 0)).collect(),
         };
-        for (key, value) in LOOK_BASE {
+        for (key, value) in LOOK_BASE.iter().chain(DEFAULTS) {
             settings.put(key, value);
         }
         settings
@@ -620,6 +630,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_accent_key_is_grained_unless_chosen_otherwise() {
+        // round 25: plain · grain · live, in that order, grain in use
+        let mut s = Settings::default();
+        assert_eq!(s.get("accentKey"), "grain");
+        assert_eq!(OPTIONS.iter().find(|(k, _)| *k == "accentKey").unwrap().1, &["plain", "grain", "live"]);
+        assert!(s.put("accentKey", "live") && s.is("accentKey", "live"));
+        assert!(!s.put("accentKey", "noise") && s.is("accentKey", "live"));
+        // the other defaults are untouched: the first option of each
+        let d = Settings::default();
+        assert!(OPTIONS.iter().filter(|(k, _)| *k != "accentKey" && !LOOK_BASE.iter().any(|(b, _)| b == k)).all(|(k, o)| d.get(k) == o[0]));
+    }
 
     fn hex(c: Color) -> u32 {
         c & 0x00ff_ffff

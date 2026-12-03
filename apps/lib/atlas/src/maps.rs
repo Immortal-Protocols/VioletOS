@@ -6,6 +6,7 @@ use super::camera::{self, Camera, Sprung, Trail, BOTTOM, HEIGHT, MIDDLE, PEEK, T
 use super::draw;
 use super::gather::{self, Gathering, Glide, Glides, Spot};
 use super::ground::{self, Ground, Taken, Tones};
+use super::sheets::{self, STYLES};
 use super::world::*;
 use std::path::Path;
 use std::time::Instant;
@@ -22,6 +23,24 @@ pub const TRAY: f32 = 502.0;
 const GRAB: f32 = 20.0;
 /// The key that floats at the top right: 12 from the edge, 8 under the band.
 const KEY: (f32, f32, f32) = (WIDTH - layout::MARGIN - size::CONTROL_MD, TOP + space::S8, size::CONTROL_MD);
+/// The pen under it, a tight seam apart (round 25: how the map is drawn). The reference has
+/// the globe between the two; the Earth beyond the town is not built here, and nor is its key.
+const PEN: (f32, f32, f32) = (KEY.0, KEY.1 + KEY.2 + layout::SEAM_TIGHT, KEY.2);
+/// How far under the pen the list is opened (`openAt({ x, y: bottom + 6 })` in maps.js).
+const UNDER_PEN: f32 = 6.0;
+
+/// The list the pen opens (`fp-menu`, opened at a point `openAt` in src/components/menu.js):
+/// two modules and a seam wide, a row of 44 for each way, a seam under the point; where it
+/// would run past the margin it ends at the point instead (here: its right edge is the pen's
+/// left), and where there is no room under the point it stands over it.
+pub fn list_frame() -> (f32, f32, f32, f32) {
+    let w = 2.0 * fp::tokens::module(WIDTH, layout::COLS_COMPACT) + layout::SEAM;
+    let h = STYLES.len() as f32 * size::ROW_SM;
+    let (ax, ay) = (PEN.0, PEN.1 + PEN.2 + UNDER_PEN);
+    let x = (if ax + w <= WIDTH - layout::MARGIN { ax } else { ax - w }).clamp(layout::MARGIN, (WIDTH - layout::MARGIN - w).max(layout::MARGIN));
+    let y = if ay + layout::SEAM + h <= parts::H - layout::MARGIN { ay + layout::SEAM } else { (ay - layout::SEAM - h).max(layout::MARGIN) };
+    (x, y, w, h)
+}
 /// The spring the map comes closer on by itself (round 18).
 const GLIDE: fp::tokens::Spring = fp::spring::spring(0.6, 1.0);
 
@@ -77,6 +96,10 @@ struct Seen {
 enum Hold {
     Map,
     Locate,
+    /// The pen: the list of the ways the map is drawn.
+    Pen,
+    /// One of the rows of the list while it is open.
+    Ways(usize),
     Grab,
     Search,
     Layers,
@@ -123,6 +146,10 @@ pub struct Maps {
     glide: Option<Closer>,
     panned: bool,
     pub layer: usize,
+    /// How the map is drawn: an index of `sheets::STYLES` (the setting `mapStyle`).
+    pub style: usize,
+    /// The list of the ways is open.
+    pub styles_open: bool,
     query: String,
     typing: bool,
     keys: Keyboard,
@@ -175,6 +202,8 @@ impl Maps {
             glide: None,
             panned: false,
             layer: 0,
+            style: sheets::chosen(),
+            styles_open: false,
             query: String::new(),
             typing: false,
             keys: Keyboard::with_action("Search"),
@@ -561,7 +590,7 @@ impl Maps {
     // ---------------------------------------------------------------- drawing
 
     pub fn draw(&mut self, cv: &mut Canvas, old: &Fonts) {
-        let tones = Tones::now();
+        let tones = Tones::drawn(STYLES[self.style].sheet.as_ref());
         let cam = self.camera();
         let map = fp::bounds(0.0, TOP, WIDTH, HEIGHT);
         // the ground is laid aside first: the screen itself is only touched for a moment
@@ -586,6 +615,10 @@ impl Maps {
         let travel = if pressed == Some(Hold::Locate) { fp::tokens::press::TRAVEL } else { 0.0 };
         fp::plate(cv, fp::bounds(KEY.0 + travel, KEY.1 + travel, KEY.2 - 2.0 * travel, KEY.2 - 2.0 * travel), if travel > 0.0 { b.key_pressed } else { b.key });
         fp::icon(cv, "locate", KEY.0 + (KEY.2 - size::ICON_SM) / 2.0, KEY.1 + (KEY.2 - size::ICON_SM) / 2.0, size::ICON_SM, b.ink_1);
+        // the pen under it: how the map is drawn
+        let travel = if pressed == Some(Hold::Pen) { fp::tokens::press::TRAVEL } else { 0.0 };
+        fp::plate(cv, fp::bounds(PEN.0 + travel, PEN.1 + travel, PEN.2 - 2.0 * travel, PEN.2 - 2.0 * travel), if travel > 0.0 { b.key_pressed } else { b.key });
+        fp::icon(cv, "edit", PEN.0 + (PEN.2 - size::ICON_SM) / 2.0, PEN.1 + (PEN.2 - size::ICON_SM) / 2.0, size::ICON_SM, b.ink_1);
         let status = self.status();
         if !status.is_empty() {
             if matches!(self.location, Location::TestFix(_)) && !self.ground.is_empty() {
@@ -597,10 +630,58 @@ impl Maps {
         cv.set_clip(map);
         self.draw_tray(cv, pressed);
         cv.reset_clip();
+        if self.styles_open {
+            self.draw_ways(cv, pressed);
+        }
         if self.typing {
             self.keys.draw(cv, old);
         } else {
             fp::home_indicator(cv);
+        }
+    }
+
+    /// The list of the ways the map is drawn (`fp-menu`): what floats is the strong surface,
+    /// with no scrim and no shadow; a row of 44 for each, its name in `label` 16 from the
+    /// edge, a hairline between them; a row darkens while it is pressed.
+    fn draw_ways(&self, cv: &mut Canvas, pressed: Option<Hold>) {
+        let (f, b, t) = (&self.fonts, fp::b(), fp::t());
+        let (x, y, w, h) = list_frame();
+        let plate = fp::bounds(x, y, w, h);
+        fp::tile(cv, plate, b.strong);
+        let clip = cv.clip();
+        for (i, style) in STYLES.iter().enumerate() {
+            let top = y + i as f32 * size::ROW_SM;
+            if pressed == Some(Hold::Ways(i)) {
+                cv.set_clip(clip.intersect(fp::bounds(x, top, w, size::ROW_SM)));
+                fp::tile(cv, plate, b.strong_well);
+                cv.set_clip(clip);
+            }
+            f.label(cv, t.label, style.name, x + layout::PAD_LG, top + (size::ROW_SM - t.label.line) / 2.0, b.on_strong);
+            if i + 1 < STYLES.len() {
+                let hair = fp::bounds(x, top + size::ROW_SM - size::STROKE_HAIR, w, size::STROKE_HAIR).intersect(clip);
+                let alpha = (b.strong_line >> 24) as f32 / 255.0;
+                for py in hair.y0..hair.y1 {
+                    for px in hair.x0..hair.x1 {
+                        cv.blend(px, py, b.strong_line, alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The row of the list under a point, if the point is on the list.
+    fn way_at(x: f32, y: f32) -> Option<usize> {
+        let (lx, ly, w, h) = list_frame();
+        inside(x, y, lx, ly, w, h).then(|| (((y - ly) / size::ROW_SM) as usize).min(STYLES.len() - 1))
+    }
+
+    /// Draw the map another way, and keep the choice.
+    pub fn draw_as(&mut self, style: usize) {
+        let style = style.min(STYLES.len() - 1);
+        if style != self.style {
+            self.style = style;
+            sheets::keep(style);
+            self.stamp += 1;
         }
     }
 
@@ -836,7 +917,16 @@ impl Maps {
     pub fn down(&mut self, x: f32, y: f32, _now: Instant) {
         let top = self.tray_top();
         let mut from = 0.0;
-        let hold = if self.typing && y * fp::SCALE >= keyboard::TOP as f32 {
+        // while the list is open a touch on it is for a row; anywhere else it closes the list
+        // without choosing and goes on to what it touches, as fp-menu's pointerdown outside does
+        // (on the pen: closed and opened again)
+        let way = if self.styles_open { Self::way_at(x, y) } else { None };
+        if way.is_none() {
+            self.styles_open = false;
+        }
+        let hold = if let Some(row) = way {
+            Hold::Ways(row)
+        } else if self.typing && y * fp::SCALE >= keyboard::TOP as f32 {
             let context = self.query.clone();
             for key in self.keys.touch(device::TOUCH_DOWN, (x * fp::SCALE) as i32, (y * fp::SCALE) as i32, &context) {
                 self.key(key);
@@ -844,6 +934,8 @@ impl Maps {
             Hold::Keys
         } else if inside(x, y, KEY.0, KEY.1, KEY.2, KEY.2) {
             Hold::Locate
+        } else if inside(x, y, PEN.0, PEN.1, PEN.2, PEN.2) {
+            Hold::Pen
         } else if y >= BOTTOM || self.origin.is_none() && y < top {
             Hold::Nothing
         } else if y < top {
@@ -933,7 +1025,13 @@ impl Maps {
                     self.key(key);
                 }
             }
-            Hold::Locate | Hold::Search | Hold::Layers | Hold::Close | Hold::Guide | Hold::Offer => {
+            Hold::Ways(row) => {
+                // a row is let go once the finger has left it; the list stays
+                if Self::way_at(x, y) != Some(row) {
+                    touch.hold = Hold::Nothing;
+                }
+            }
+            Hold::Locate | Hold::Pen | Hold::Search | Hold::Layers | Hold::Close | Hold::Guide | Hold::Offer => {
                 // a press is let go once the finger has left the part
                 if off > fp::tokens::press::CANCEL_DISTANCE + size::CONTROL_MD / 2.0 {
                     touch.hold = Hold::Nothing;
@@ -948,6 +1046,14 @@ impl Maps {
         let Some(touch) = self.touch.take() else { return };
         match touch.hold {
             Hold::Map => self.lift(&touch, x, y, now),
+            Hold::Pen => {
+                self.styles_open = true;
+                self.typing = false;
+            }
+            Hold::Ways(row) => {
+                self.draw_as(row);
+                self.styles_open = false;
+            }
             Hold::Locate => {
                 // back to where you are, at the first scale
                 self.fly(self.you.0, self.you.1, camera::FIRST);
@@ -1070,6 +1176,7 @@ impl Maps {
     /// The application leaves the front: nothing of where the handset was is kept.
     pub fn leave(&mut self) {
         self.touch = None;
+        self.styles_open = false;
         self.last_tap = None;
         self.location = Location::Acquiring;
         self.forget();
@@ -1078,6 +1185,7 @@ impl Maps {
     /// The application comes to the front: the look may have changed.
     pub fn arrive(&mut self) {
         fp::refresh();
+        self.style = sheets::chosen();
         self.stamp += 1;
         self.frame = None;
     }
@@ -1236,6 +1344,7 @@ mod tests {
 
     #[test]
     fn the_card_is_as_high_as_it_needs() {
+        let _look = crate::worn();
         fp::look::wear(fp::look::settings_from(&[]));
         let maps = town();
         let spring = Place { kind: "spring".into(), name: String::new(), point: HOME };
@@ -1244,6 +1353,54 @@ mod tests {
         let hall = Place { kind: "town hall".into(), name: "Rathaus".into(), point: HOME };
         assert_eq!(maps.card_height(&hall), 179.0, "no caution, no plate for it");
         assert_eq!(maps.stops(), vec![PEEK, TRAY]);
+    }
+
+    #[test]
+    fn the_pen_opens_the_five_ways_and_a_row_draws_the_map_so() {
+        // handoff/screens/maps-styles.json: the list is 166 wide, five rows of 44, its right
+        // edge on the pen's left, a seam under the point 6 below the pen
+        let (x, y, w, h) = list_frame();
+        assert_eq!((x, w, h), (PEN.0 - 166.0, 166.0, 220.0));
+        assert_eq!(y, PEN.1 + PEN.2 + 6.0 + 4.0);
+        assert_eq!(PEN.1, KEY.1 + KEY.2 + 2.0, "a tight seam under the first key");
+        let mut maps = town();
+        let at = Instant::now();
+        let tap = |maps: &mut Maps, px: f32, py: f32| {
+            maps.down(px, py, at);
+            maps.up(px, py, at);
+        };
+        let pen = (PEN.0 + PEN.2 / 2.0, PEN.1 + PEN.2 / 2.0);
+        assert_eq!((maps.style, maps.styles_open), (0, false));
+        tap(&mut maps, pen.0, pen.1);
+        assert!(maps.styles_open);
+        // the fourth row: the sea chart; the list closes
+        let stamp = maps.stamp;
+        tap(&mut maps, x + w / 2.0, y + 3.5 * 44.0);
+        assert_eq!((maps.style, maps.styles_open), (3, false));
+        assert!(maps.stamp > stamp, "the ground is drawn anew");
+        // a touch beside the list closes it and chooses nothing, and goes on to what it
+        // touches (fp-menu's pointerdown outside): here the map, which follows the finger
+        tap(&mut maps, pen.0, pen.1);
+        let cam = maps.camera();
+        maps.down(60.0, 400.0, at);
+        assert!(!maps.styles_open);
+        maps.moved(90.0, 430.0, at);
+        maps.moved(120.0, 460.0, at);
+        maps.up(120.0, 460.0, at);
+        assert_eq!((maps.style, maps.styles_open), (3, false));
+        assert!(maps.camera() != cam, "the map was moved");
+        // the pen while the list is open: closed and opened again, as the reference does
+        tap(&mut maps, pen.0, pen.1);
+        tap(&mut maps, pen.0, pen.1);
+        assert!(maps.styles_open);
+        // a finger that leaves its row chooses nothing, and the list stays
+        tap(&mut maps, pen.0, pen.1);
+        maps.down(x + 20.0, y + 10.0, at);
+        maps.moved(x + 20.0, y + 60.0, at);
+        maps.up(x + 20.0, y + 60.0, at);
+        assert_eq!((maps.style, maps.styles_open), (3, true));
+        tap(&mut maps, x + 20.0, y + 10.0);
+        assert_eq!((maps.style, maps.styles_open), (0, false), "System, the map as it was");
     }
 
     #[test]

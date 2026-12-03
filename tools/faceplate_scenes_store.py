@@ -1,8 +1,8 @@
 """Scenes of Store for tools/faceplate_host.py (see tools/faceplate_scenes.py).
 
-The reference's Store lists five applications that could exist and none of the handset's
-own; a session without a catalogue shows the same five. `installed` names those that are
-on the handset. Two scenes are pictures of something that moves (a fetch half way, the
+The reference's Store lists the design's catalogue (extra.js) and none of the handset's own;
+a session without a catalogue shows the same, in the catalogue's order (the handset has no
+count of fetches to order Top by). `installed` names those that are on the handset. Two scenes are pictures of something that moves (a fetch half way, the
 build film playing): for those the Store's clocks are stopped at one moment with
 STORE_SCENE_MS, which only the Mac build of the Store reads.
 """
@@ -10,9 +10,9 @@ STORE_SCENE_MS, which only the Mac build of the Store reads.
 KEY_DOWN, KEY_ENTER = 4, 0x100 | 0x28
 LIFECYCLE, APPS_CHANGED = 7, 5
 NAMES = {"weather": "Weather", "browser": "Browser", "camera": "Camera", "messages": "Messages", "calendar": "Calendar"}
-# round 23 (handoff/screens/store.json): the field at 98, 48 high; rows 64 high and 4 apart
-# from 162 down; the key is the square of 40 at the right end
-ROW = lambda i: 162 + 68 * i + 32
+# round 25 (handoff/screens/store.json): the field at 98, 48 high; the kinds at 154; bars 64
+# high and 4 apart from 218 down; the key is the square of 40 at the right end
+ROW = lambda i: 218 + 68 * i + 32
 KEY_X, FIELD = 316, (120, 122)
 
 

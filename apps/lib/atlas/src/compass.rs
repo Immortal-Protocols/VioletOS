@@ -503,6 +503,7 @@ mod tests {
 
     #[test]
     fn the_dial_stands_in_the_middle_of_what_the_heading_leaves() {
+        let _look = crate::worn();
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
         let at = layout(false);
         // handoff/screens/compass.json: the heading's line at 580, rows at 656 and 724, 64 high

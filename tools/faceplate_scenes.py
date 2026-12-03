@@ -4,7 +4,7 @@ returns a session whose screen shows that scene."""
 
 # (round 18: Icons, id `pixels`, stands after Health)
 CATALOG = [(n, {"pixels": "Icons"}.get(n, n.capitalize())) for n in
-           "music recorder calculator compass notes maps chess health pixels store settings agent".split()]
+           "music recorder calculator compass notes maps arcade chess meld health pixels community store settings agent".split()]  # round 25 (os/shell.js CORE)
 
 
 def app(name, settings=None, then=None, **more):

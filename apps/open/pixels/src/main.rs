@@ -31,6 +31,9 @@
 //! the sixteen rows the design has come back have no way back yet (no message of the agent's
 //! protocol carries a picture), so the board waits for the hand. The Mac build draws the
 //! reference's own stand-in (`conjure`), as its scenes do.
+#[allow(dead_code)]
+#[path = "../../home/src/games.rs"]
+mod games;
 use std::fs;
 use std::time::{Duration, Instant};
 use violet::{
@@ -244,13 +247,19 @@ impl App {
     }
 }
 
-/// The applications on Home, in Home's order (`/apps/.home`, "name<TAB>title" lines).
+/// The applications on Home, in Home's order (`/apps/.home`, "name<TAB>title" lines). A game
+/// is among them only if its owner put it on Home (round 25: games live in the Arcade).
 fn applications(catalog: &str) -> Vec<App> {
+    applications_with(catalog, &games::read())
+}
+
+fn applications_with(catalog: &str, games_on_home: &[String]) -> Vec<App> {
     let mut found: Vec<App> = Vec::new();
     for line in catalog.lines() {
         let Some((id, name)) = line.split_once('\t') else { continue };
         let (id, name) = (id.trim(), name.trim());
-        if id.is_empty() || id == "home" || id == "bitchat" || id == "agent" || found.iter().any(|a| a.id == id) {
+        if id.is_empty() || id == "home" || id == "bitchat" || id == "agent" || found.iter().any(|a| a.id == id)
+            || (games::is_game(id) && !games_on_home.iter().any(|g| g == id)) {
             continue;
         }
         found.push(App { id: id.into(), name: name.into() });
@@ -259,7 +268,7 @@ fn applications(catalog: &str) -> Vec<App> {
         found.retain(|a| a.id != "music");
     }
     let mut out = Vec::with_capacity(found.len());
-    for id in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "chess", "health", "pixels", "violet-repos", "store", "settings", "ladybird"] {
+    for id in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "community", "violet-repos", "store", "settings", "ladybird"] {
         if let Some(at) = found.iter().position(|a| a.id == id) {
             out.push(found.remove(at));
         }
@@ -1456,8 +1465,17 @@ mod tests {
 
     #[test]
     fn the_applications_stand_in_homes_order() {
-        let ids: Vec<String> = applications(catalog()).into_iter().map(|a| a.id).collect();
+        let ids: Vec<String> = applications_with(catalog(), &[]).into_iter().map(|a| a.id).collect();
         assert_eq!(ids, ["music", "notes", "health", "pixels", "store", "settings", "weather"]);
+    }
+
+    #[test]
+    fn a_game_is_listed_only_when_it_is_on_home() {
+        let catalog = "chess\tChess\narcade\tArcade\nmeld\tMeld\nmusic\tMusic\ncommunity\tCommunity\n";
+        let ids: Vec<String> = applications_with(catalog, &[]).into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["music", "arcade", "community"]);
+        let ids: Vec<String> = applications_with(catalog, &["meld".into()]).into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["music", "arcade", "meld", "community"]);
     }
 
     #[test]
@@ -1467,7 +1485,7 @@ mod tests {
         // "Applications" at 162, the first application at 186, 64 high and 4 apart; the window
         // ends a seam over the key "Create your own icon" (12, 707, 336, 81)
         let mut icons = Icons::new();
-        icons.apps = applications(catalog());
+        icons.apps = applications_with(catalog(), &[]);
         assert_eq!(front_y(), 98.0);
         assert_eq!(window(0.0), (162.0, 703.0));
         assert_eq!((icons.caption_y(), icons.row_y(0), icons.row_y(1)), (162.0, 186.0, 254.0));

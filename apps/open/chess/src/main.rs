@@ -1,16 +1,21 @@
-//! Chess for two on one handset, as Faceplate draws it (os/apps/chess.js; HANDOFF 7, and
-//! round 14 for the two bars): Black's bar, the board, White's bar, centred in the height
-//! that is left; in the deck how the two sit and New game. The rules are in rules.rs.
+//! Chess, against a friend on one handset or against the phone, as Faceplate draws it
+//! (os/apps/chess.js; HANDOFF 7, round 14 for the two bars, round 25 for the phone): Black's
+//! bar, the board, White's bar, centred in the height that is left; in the deck who the other
+//! side is (A friend · The phone) and New game. The rules are in rules.rs, how the phone
+//! plays in think.rs.
 mod motion;
 mod rules;
+mod think;
 
 use motion::blend;
 use rules::{side, Move, Position};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use violet::{
     device,
     faceplate::{
         self as fp,
+        interactions,
         parts::{self, Tone, FULL, H},
         spring::Motion,
         tokens::{self, layout, size, space, spring},
@@ -21,10 +26,21 @@ use violet::{
 
 // ---------------------------------------------------------------- measures (chess.js)
 
-/// A piece on the board, as a share of its square.
-const ON_SQUARE: f32 = 0.76;
+/// A piece on the board, as a share of its square (round 25: 82 %).
+const ON_SQUARE: f32 = 0.82;
 /// A dot of a figure, as a share of its pitch (the radius the reference draws).
-const FIG_DOT: f32 = 0.38;
+const FIG_DOT: f32 = 0.4;
+/// Dots across a figure (round 25: 13 × 13).
+const GRID: usize = interactions::chess::GRID as usize;
+/// The phone waits so long before it thinks, so the eye can follow your move, and its answer
+/// takes at least so long from then.
+const PAUSE: Duration = Duration::from_millis((interactions::chess::PAUSE * 1000.0) as u64);
+const LEAST: Duration = Duration::from_millis((interactions::chess::LEAST * 1000.0) as u64);
+/// One on-off cycle of a busy lamp, in two hard steps (tokens/motion.json `loop.blink`; the
+/// loop durations are not among the imported tokens yet).
+const BLINK_MS: u128 = 1000;
+/// The shared setting that keeps who the other side is.
+const PHONE_SETTING: &str = "chess.phone";
 /// The last move: how much orange the square it left and the square it reached take.
 const LAST_FROM: f32 = 0.20;
 const LAST_TO: f32 = 0.46;
@@ -43,7 +59,7 @@ fn safe_bottom() -> f32 {
 }
 
 /// Where the parts of the screen stand: the tops of Black's bar, the board, White's bar,
-/// the choice of seats and New game.
+/// the choice of the other side and New game.
 struct Table {
     black: f32,
     board: f32,
@@ -97,23 +113,28 @@ fn rook_of(piece: u8, m: Move) -> Option<(usize, usize)> {
     })
 }
 
-/// A figure in dots on a 9 by 9 matrix (`FIG` in chess.js), bit 0 the leftmost column.
-fn figure(piece: u8) -> Option<[u16; 9]> {
+type Rows = [&'static str; GRID];
+
+/// A figure in dots on a 13 by 13 matrix (`FIG` in chess.js, round 25), row by row from the
+/// top, '#' a dot.
+fn figure(piece: u8) -> Option<Rows> {
     Some(match piece.to_ascii_lowercase() {
-        b'p' => [0, 0, 16, 56, 56, 16, 56, 124, 254],
-        b'r' => [0, 186, 254, 124, 124, 124, 124, 254, 511],
-        b'n' => [24, 60, 126, 119, 243, 248, 252, 254, 511],
-        b'b' => [16, 56, 108, 124, 56, 56, 124, 254, 511],
-        b'q' => [341, 341, 254, 254, 124, 124, 254, 254, 511],
-        b'k' => [16, 56, 16, 238, 511, 254, 124, 254, 511],
+        b'p' => [".............", ".............", ".....###.....", "....#####....", "....#####....", ".....###.....", "....#####....", ".....###.....", ".....###.....", "....#####....", "...#######...", "..#########..", "..#########.."],
+        b'r' => [".............", "..##.###.##..", "..##.###.##..", "..#########..", "...#######...", "....#####....", "....#####....", "....#####....", "....#####....", "....#####....", "...#######...", "..#########..", ".###########."],
+        b'n' => [".............", ".....##.#....", "....######...", "...########..", "..###.######.", "..##..######.", ".....######..", "....######...", "....#####....", "...######....", "...#######...", "..#########..", ".###########."],
+        b'b' => ["......#......", ".....###.....", "....###.#....", "....##.##....", "....#.###....", ".....###.....", "...#######...", ".....###.....", ".....###.....", "....#####....", "...#######...", "..#########..", ".###########."],
+        b'q' => [".............", ".#..#.#.#..#.", ".#..#.#.#..#.", ".##.#####.##.", "..#########..", "..#########..", "...#######...", "....#####....", "....#####....", "...#######...", "...#######...", "..#########..", ".###########."],
+        b'k' => ["......#......", ".....###.....", "......#......", "..###.#.###..", ".#####.#####.", ".###########.", "..#########..", "...#######...", "....#####....", "...#######...", "...#######...", "..#########..", ".###########."],
         _ => return None,
     })
 }
 
 /// Is a dot of a figure drawn: black is the whole figure, white the same figure as its
 /// outline only (a dot is left out when all four of its neighbours are lit).
-fn dot(rows: &[u16; 9], white: bool, x: i32, y: i32) -> bool {
-    let lit = |x: i32, y: i32| (0..9).contains(&x) && (0..9).contains(&y) && rows[y as usize] & (1 << x) != 0;
+fn dot(rows: &Rows, white: bool, x: i32, y: i32) -> bool {
+    let lit = |x: i32, y: i32| {
+        (0..GRID as i32).contains(&x) && (0..GRID as i32).contains(&y) && rows[y as usize].as_bytes()[x as usize] == b'#'
+    };
     lit(x, y) && !(white && lit(x - 1, y) && lit(x + 1, y) && lit(x, y - 1) && lit(x, y + 1))
 }
 
@@ -146,19 +167,18 @@ fn disc(cv: &mut Canvas, cx: f32, cy: f32, r: f32, color: Color) {
 }
 
 /// Draw a piece in a box `side` square round (cx, cy), at `scale` of its size about its
-/// middle; `turned` by half a turn to face Black. The box stands on whole device pixels, as
-/// the reference's browser sets a drawing; the dots in it do not.
-#[allow(clippy::too_many_arguments)]
-fn fig(cv: &mut Canvas, piece: u8, cx: f32, cy: f32, side: f32, scale: f32, turned: bool, color: Color) {
+/// middle. The box stands on whole device pixels, as the reference's browser sets a drawing;
+/// the dots in it do not.
+fn fig(cv: &mut Canvas, piece: u8, cx: f32, cy: f32, side: f32, scale: f32, color: Color) {
     let Some(rows) = figure(piece) else { return };
     let half = side * fp::SCALE / 2.0;
     let (mx, my) = ((cx * fp::SCALE - half).round() + half, (cy * fp::SCALE - half).round() + half);
-    let pitch = side / 9.0 * scale * fp::SCALE;
-    let way = if turned { -1.0 } else { 1.0 };
-    for y in 0..9 {
-        for x in 0..9 {
+    let pitch = side / GRID as f32 * scale * fp::SCALE;
+    let middle = (GRID / 2) as i32;
+    for y in 0..GRID as i32 {
+        for x in 0..GRID as i32 {
             if dot(&rows, piece.is_ascii_uppercase(), x, y) {
-                cv.circle(mx + way * (x - 4) as f32 * pitch, my + way * (y - 4) as f32 * pitch, FIG_DOT * pitch, color);
+                cv.circle(mx + (x - middle) as f32 * pitch, my + (y - middle) as f32 * pitch, FIG_DOT * pitch, color);
             }
         }
     }
@@ -238,11 +258,48 @@ struct Taken {
     at: Instant,
 }
 
+/// The phone's answer on its way: it waits PAUSE after your move so the eye can follow it,
+/// then thinks on a thread of its own (so the frame loop is never held), and moves no sooner
+/// than LEAST after it began to think.
+struct Reply {
+    /// Since when it is the phone's turn (its lamp blinks from here).
+    asked: Instant,
+    /// When it began to think, and where its move will come from.
+    thinking: Option<(Instant, Receiver<Option<Move>>)>,
+    answer: Option<Move>,
+}
+
+/// One on-off step of a busy lamp, `ms` into its cycle: lit for the first and last quarter,
+/// put out in the middle (`steps(2, jump-none)` between the keyframes 0 %, 50 %, 100 %).
+fn blink_lit(ms: u128) -> bool {
+    let at = ms % BLINK_MS;
+    at < BLINK_MS / 4 || at >= BLINK_MS * 3 / 4
+}
+
+/// When a busy lamp that began at `since` next changes.
+fn blink_next(since: Instant, now: Instant) -> Instant {
+    let ms = now.saturating_duration_since(since).as_millis();
+    let (cycle, at) = (ms / BLINK_MS, ms % BLINK_MS);
+    let edge = [BLINK_MS / 4, BLINK_MS * 3 / 4, BLINK_MS + BLINK_MS / 4].into_iter().find(|&e| e > at).unwrap_or(BLINK_MS);
+    since + Duration::from_millis((cycle * BLINK_MS + edge) as u64)
+}
+
+/// A seed for the phone's chances. On the Mac a scene may fix it (CHESS_SEED), so that a
+/// picture of the phone's answer can be made again.
+fn seed() -> u64 {
+    #[cfg(target_os = "macos")]
+    if let Some(seed) = std::env::var("CHESS_SEED").ok().and_then(|v| v.parse().ok()) {
+        return seed;
+    }
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Target {
     Nothing,
     Board(usize),
-    Seat(usize),
+    /// The other side: a friend (0) or the phone (1).
+    Other(usize),
     NewGame,
     /// A piece a pawn may become.
     Become(usize),
@@ -258,7 +315,11 @@ struct Game {
     promotion: Option<Move>,
     last: Option<Move>,
     captured: Vec<u8>,
-    face_to_face: bool,
+    /// The phone plays Black.
+    phone: bool,
+    reply: Option<Reply>,
+    /// The phone's chances, carried from game to game.
+    chance: think::Chance,
     elapsed: [Duration; 2],
     turn_start: Instant,
     /// Where the finger carries the picked piece.
@@ -269,7 +330,7 @@ struct Game {
     taken: Option<Taken>,
     /// How far each bar is lit: Black, White.
     lit: [Fade; 2],
-    /// Where the thumb of the choice of seats stands.
+    /// Where the thumb of the choice of the other side stands.
     seat: Motion,
     /// The sheet "The pawn becomes": seen, and how far below its rest it stands.
     sheet_shown: bool,
@@ -278,7 +339,7 @@ struct Game {
 }
 
 impl Game {
-    fn new(face_to_face: bool) -> Self {
+    fn new(phone: bool) -> Self {
         let pos = Position::default();
         let legal = pos.moves();
         let mut game = Self {
@@ -289,7 +350,9 @@ impl Game {
             promotion: None,
             last: None,
             captured: Vec::new(),
-            face_to_face,
+            phone,
+            reply: None,
+            chance: think::Chance::new(seed()),
             elapsed: [Duration::ZERO; 2],
             turn_start: Instant::now(),
             carry: None,
@@ -297,7 +360,7 @@ impl Game {
             back: None,
             taken: None,
             lit: [Fade::at(0.0); 2],
-            seat: Motion::at(if face_to_face { 1.0 } else { 0.0 }),
+            seat: Motion::at(if phone { 1.0 } else { 0.0 }),
             sheet_shown: false,
             sheet: Motion::at(0.0),
             pressed: false,
@@ -306,10 +369,91 @@ impl Game {
         game
     }
 
-    /// A new game keeps how the two sit, and the bars change over as on any move.
+    /// A new game keeps who the other side is, and the bars change over as on any move. A
+    /// move the phone is still thinking of is forgotten.
     fn fresh(&mut self) {
         let (lit, seat) = (self.lit, self.seat);
-        *self = Self { lit, seat, ..Self::new(self.face_to_face) };
+        let chance = std::mem::replace(&mut self.chance, think::Chance::new(1));
+        *self = Self { lit, seat, chance, ..Self::new(self.phone) };
+    }
+
+    /// Is it the phone's turn: it is the other side, Black is to move and has a move.
+    fn its_turn(&self) -> bool {
+        self.phone && self.pos.turn < 0 && !self.over()
+    }
+
+    /// The phone's part, at `now`: it is asked when its turn comes, begins to think after
+    /// PAUSE, and moves once it has its move and LEAST has passed. True when it moved.
+    fn answer(&mut self, now: Instant) -> bool {
+        if !self.its_turn() {
+            self.reply = None;
+            return false;
+        }
+        let reply = self.reply.get_or_insert(Reply { asked: now, thinking: None, answer: None });
+        if reply.thinking.is_none() {
+            if now < reply.asked + PAUSE {
+                return false;
+            }
+            let (tx, rx) = mpsc::channel();
+            let (pos, seed) = (self.pos.clone(), (f64::from(self.chance.next()) * u64::MAX as f64) as u64);
+            std::thread::spawn(move || {
+                let mut chance = think::Chance::new(seed);
+                let _ = tx.send(think::think(&pos, think::DEPTH, &mut || chance.next()));
+            });
+            reply.thinking = Some((now, rx));
+        }
+        let Some((began, rx)) = &reply.thinking else { return false };
+        if reply.answer.is_none() {
+            match rx.try_recv() {
+                Ok(m) => reply.answer = m,
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    self.reply = None;
+                    return false;
+                }
+            }
+        }
+        if now < *began + LEAST {
+            return false;
+        }
+        let Some(m) = reply.answer else { return false };
+        self.reply = None;
+        // its pawn on the far row becomes a queen
+        self.make(m, b'q', false);
+        true
+    }
+
+    /// When the phone's part next needs a look, while it is its turn: the end of the pause,
+    /// the end of LEAST, the next step of its busy lamp; a frame from now while its move is
+    /// still being found.
+    fn reply_due(&self, now: Instant) -> Option<Instant> {
+        let reply = self.reply.as_ref().filter(|_| self.its_turn())?;
+        let blink = blink_next(reply.asked, now);
+        let part = match &reply.thinking {
+            None => reply.asked + PAUSE,
+            Some((_, _)) if reply.answer.is_none() => now + violet::frame::due(),
+            Some((began, _)) => *began + LEAST,
+        };
+        Some(part.min(blink))
+    }
+
+    /// What time alone changes on the screen, outside any motion: the seconds of the two
+    /// clocks and the step of the phone's busy lamp. While the phone's move is being found the
+    /// loop looks every frame, but draws only when this has changed.
+    fn face(&self) -> (u64, u64, Option<bool>) {
+        let busy = self.reply.as_ref().filter(|_| self.its_turn()).map(|r| blink_lit(r.asked.elapsed().as_millis()));
+        (self.clock(1).as_secs(), self.clock(-1).as_secs(), busy)
+    }
+
+    /// Choose who the other side is. Chosen while it is Black's move, the phone answers.
+    fn set_other(&mut self, phone: bool) {
+        if self.phone != phone {
+            self.phone = phone;
+            self.reply = None;
+            self.picked = None;
+            self.carry = None;
+            let _ = violet::sys(&format!("set {PHONE_SETTING} {}", if phone { "on" } else { "off" }));
+        }
     }
 
     fn over(&self) -> bool {
@@ -409,9 +553,10 @@ impl Game {
             return if across && (top..top + fp::look().key).contains(&y) && i < BECOMES.len() { Target::Become(i) } else { Target::Scrim };
         }
         if let Some(sq) = t.square(x, y) {
-            Target::Board(sq)
+            // while the phone thinks the board takes no touch
+            if self.its_turn() { Target::Nothing } else { Target::Board(sq) }
         } else if across && (t.seats..t.seats + size::CONTROL_MD).contains(&y) {
-            Target::Seat(parts::segment_at(x, layout::MARGIN, FULL, 2))
+            Target::Other(parts::segment_at(x, layout::MARGIN, FULL, 2))
         } else if across && (t.new_game..t.new_game + t.bar).contains(&y) {
             Target::NewGame
         } else {
@@ -429,8 +574,8 @@ impl Game {
             }
             Target::Scrim => self.close_sheet(),
             Target::Board(sq) => self.select(sq),
-            Target::Seat(i) => {
-                self.face_to_face = i == 1;
+            Target::Other(i) => {
+                self.set_other(i == 1);
                 let velocity = self.seat.velocity;
                 self.seat.to(i as f32, velocity);
             }
@@ -439,9 +584,10 @@ impl Game {
         }
     }
 
-    /// Move what is on its way. True while anything still moves.
+    /// Move what is on its way, and let the phone answer. True while anything still moves.
     fn advance(&mut self) -> bool {
         let now = Instant::now();
+        self.answer(now);
         self.seat.advance(now, &spring::SNAP, 0.002);
         self.sheet.advance(now, &spring::SHEET, 0.05);
         if self.sheet_shown && self.promotion.is_none() && !self.sheet.moving() {
@@ -466,6 +612,30 @@ impl Game {
 
 // ---------------------------------------------------------------- drawing
 
+/// What a side is called: White and Black between friends; against the phone, You and The phone.
+fn name(phone: bool, side_id: i8) -> &'static str {
+    match (phone, side_id > 0) {
+        (false, true) => "White",
+        (false, false) => "Black",
+        (true, true) => "You",
+        (true, false) => "The phone",
+    }
+}
+
+/// The word at the right of a side's bar, before its clock.
+fn word(g: &Game, side_id: i8) -> &'static str {
+    let mine = g.pos.turn == side_id;
+    match (g.over(), g.pos.check(g.pos.turn), mine) {
+        (true, true, true) => "mate",
+        (true, true, false) => "wins",
+        (true, false, _) => "no move left",
+        (false, true, true) => "check",
+        // the phone, while it is its move
+        (false, false, true) if g.phone && side_id < 0 => "thinking",
+        _ => "",
+    }
+}
+
 fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, t: &Table, y: f32) {
     let bx = fp::b();
     let mine = g.pos.turn == side_id;
@@ -474,24 +644,23 @@ fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, t: &Table, y
     // both players have a box: the one who waits lies in a recess, the one to move is lit
     let lit = fade.value();
     let ink = blend(bx.ink_2, bx.ink_1, lit);
-    fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, t.bar), blend(bx.recess, bx.key, lit));
-    // face to face every black figure is turned, the one in Black's turned bar too
-    let turned = |piece: u8| g.face_to_face && side(piece) < 0;
+    let fill = blend(bx.recess, bx.key, lit);
+    fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, t.bar), fill);
     let king = if side_id > 0 { b'K' } else { b'k' };
     let left = layout::MARGIN + layout::PAD;
-    fig(cv, king, left + space::S32 / 2.0, y + t.bar / 2.0, space::S32, 1.0, turned(king), ink);
+    fig(cv, king, left + space::S32 / 2.0, y + t.bar / 2.0, space::S32, 1.0, ink);
     // the name over what the side has taken, the heaviest first, and by how much it leads
     let label = fp::t().label;
     let name = Style { weight: if fade.to > 0.0 { NAME_LIT } else { label.weight }, ..label };
     let text = left + space::S32 + space::S12;
     let top = y + (t.bar - (label.line + space::S2 + space::S16)) / 2.0;
-    f.label(cv, name, if side_id > 0 { "White" } else { "Black" }, text, top, ink);
+    f.label(cv, name, self::name(g.phone, side_id), text, top, ink);
     let took: Vec<u8> = g.captured.iter().copied().filter(|p| side(*p) == -side_id).collect();
     let lead: i32 = g.captured.iter().map(|p| -i32::from(side(*p) * side_id) * ((rules::worth(*p) as f32 / 100.0).round() as i32)).sum();
     let row = top + label.line + space::S2;
     let step = space::S16 - space::S4;
     for (i, p) in took.iter().enumerate() {
-        fig(cv, *p, text + space::S16 / 2.0 + step * i as f32, row + space::S16 / 2.0, space::S16, 1.0, turned(*p), bx.ink_2);
+        fig(cv, *p, text + space::S16 / 2.0 + step * i as f32, row + space::S16 / 2.0, space::S16, 1.0, bx.ink_2);
     }
     let fine = fp::t().fine;
     if lead > 0 {
@@ -500,9 +669,13 @@ fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, t: &Table, y
     // at the right: a word when there is one, the clock, the lamp
     let lamp = layout::MARGIN + FULL - layout::PAD_LG - size::LAMP_MD;
     let on = if over { !mine && check } else { mine };
-    let tone = match (on, over) {
-        (true, true) => bx.active,
-        (true, false) => bx.accent,
+    // the phone's lamp is busy while it is its move: ink, put out in the middle of each second
+    let busy = g.reply.as_ref().filter(|_| on && !over && g.its_turn() && side_id < 0);
+    let tone = match (on, over, busy) {
+        (true, false, Some(reply)) if !blink_lit(reply.asked.elapsed().as_millis()) => blend(fill, bx.line_strong | 0xff00_0000, ((bx.line_strong >> 24) & 0xff) as f32 / 255.0),
+        (true, false, Some(_)) => bx.ink_1,
+        (true, true, _) => bx.active,
+        (true, false, None) => bx.accent,
         _ => bx.lamp_off,
     };
     disc(cv, (lamp + size::LAMP_MD / 2.0) * fp::SCALE, (y + t.bar / 2.0) * fp::SCALE, size::LAMP_MD / 2.0 * fp::SCALE, tone);
@@ -511,23 +684,7 @@ fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, t: &Table, y
     let data = fp::t().data;
     let clock_x = lamp - space::S8 - f.width(data, &clock);
     f.label(cv, data, &clock, clock_x, y + (t.bar - data.line) / 2.0, ink);
-    let word = match (over, check, mine) {
-        (true, true, true) => "mate",
-        (true, true, false) => "wins",
-        (true, false, _) => "no move left",
-        (false, true, true) => "check",
-        _ => "",
-    };
-    f.label_end(cv, fine, word, clock_x - space::S12, y + (t.bar - fine.line) / 2.0, bx.ink_2);
-    if side_id < 0 && g.face_to_face {
-        // Black's bar is turned by half a turn, to face Black
-        let (x0, y0, w, h) = (fp::px(layout::MARGIN) as usize, fp::px(y) as usize, fp::px(FULL) as usize, fp::px(t.bar) as usize);
-        for dy in 0..h / 2 {
-            for dx in 0..w {
-                cv.px.swap((y0 + dy) * violet::W + x0 + dx, (y0 + h - 1 - dy) * violet::W + x0 + w - 1 - dx)
-            }
-        }
-    }
+    f.label_end(cv, fine, word(g, side_id), clock_x - space::S12, y + (t.bar - fine.line) / 2.0, bx.ink_2);
 }
 
 /// The tone of a square as it is now.
@@ -546,7 +703,6 @@ fn square_tone(g: &Game, sq: usize, king: Option<usize>) -> Color {
 fn draw_board(g: &Game, cv: &mut Canvas, t: &Table) {
     let bx = fp::b();
     let piece_side = t.cell * ON_SQUARE;
-    let turned = |piece: u8| g.face_to_face && side(piece) < 0;
     let king = g.pos.check(g.pos.turn).then(|| g.pos.board.iter().position(|&p| p.to_ascii_lowercase() == b'k' && side(p) == g.pos.turn)).flatten();
     // the square under the finger while a piece is carried
     let under = g.carry.and_then(|(x, y)| t.square(x, y));
@@ -569,7 +725,7 @@ fn draw_board(g: &Game, cv: &mut Canvas, t: &Table) {
         }
         let afloat = (g.carry.is_some() && g.picked == Some(sq)) || g.flights.iter().any(|f| f.sq == sq) || g.back.is_some_and(|f| f.sq == sq);
         if !afloat {
-            fig(cv, piece, cx, cy, piece_side, 1.0, turned(piece), bx.ink_1);
+            fig(cv, piece, cx, cy, piece_side, 1.0, bx.ink_1);
         }
         if king == Some(sq) {
             // a king in check: an accent mark across the foot of its square
@@ -587,17 +743,17 @@ fn draw_board(g: &Game, cv: &mut Canvas, t: &Table) {
             (true, true) => motion::settle(ms(flight.at)).unwrap_or((0.0, 1.0)),
             _ => motion::glide(ms(flight.at), flight.lift).unwrap_or((0.0, 1.0)),
         };
-        fig(cv, piece, cx + (flight.from.0 - cx) * to_go, cy + (flight.from.1 - cy) * to_go, piece_side, scale, turned(piece), bx.ink_1);
+        fig(cv, piece, cx + (flight.from.0 - cx) * to_go, cy + (flight.from.1 - cy) * to_go, piece_side, scale, bx.ink_1);
     }
     if let Some(gone) = g.taken {
         if let Some((scale, seen)) = motion::taken(ms(gone.at), gone.waits) {
             let (cx, cy) = t.center(gone.sq);
-            fig(cv, gone.piece, cx, cy, piece_side, scale, turned(gone.piece), blend(square_tone(g, gone.sq, king), bx.ink_1, seen));
+            fig(cv, gone.piece, cx, cy, piece_side, scale, blend(square_tone(g, gone.sq, king), bx.ink_1, seen));
         }
     }
     if let (Some(sq), Some((x, y))) = (g.picked, g.carry) {
         let piece = g.pos.board[sq];
-        fig(cv, piece, x, y - motion::CARRY_LIFT, piece_side, motion::CARRY_SCALE, turned(piece), bx.ink_1);
+        fig(cv, piece, x, y - motion::CARRY_LIFT, piece_side, motion::CARRY_SCALE, bx.ink_1);
     }
 }
 
@@ -615,7 +771,7 @@ fn draw_sheet(g: &Game, cv: &mut Canvas, t: &Table) {
     for (i, piece) in BECOMES.iter().enumerate() {
         let x = layout::MARGIN + i as f32 * (key + layout::SEAM);
         fp::plate(cv, fp::bounds(x, top, key, high), bx.key);
-        fig(cv, if white { piece.to_ascii_uppercase() } else { *piece }, x + key / 2.0, top + high / 2.0, size::CONTROL_MD, 1.0, false, bx.ink_1);
+        fig(cv, if white { piece.to_ascii_uppercase() } else { *piece }, x + key / 2.0, top + high / 2.0, size::CONTROL_MD, 1.0, bx.ink_1);
     }
 }
 
@@ -625,7 +781,7 @@ fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
     draw_bar(g, cv, f, -1, &t, t.black);
     draw_board(g, cv, &t);
     draw_bar(g, cv, f, 1, &t, t.white);
-    parts::segmented(cv, f, layout::MARGIN, t.seats, FULL, &["Side by side", "Face to face"], g.seat.value, g.face_to_face as usize, false);
+    parts::segmented(cv, f, layout::MARGIN, t.seats, FULL, &["A friend", "The phone"], g.seat.value, g.phone as usize, false);
     parts::key(cv, f, layout::MARGIN, t.new_game, FULL, t.bar, "New game", None, Tone::Strong, g.pressed);
     fp::home_indicator(cv);
     if g.sheet_shown {
@@ -637,30 +793,45 @@ fn main() {
     let mut screen = Screen::open().expect("display");
     let events = violet::events().expect("touch");
     let fonts = Typography::load();
-    let mut game = Game::new(false);
+    // who the other side is, as it was chosen last
+    let mut game = Game::new(violet::sys(&format!("get {PHONE_SETTING}")).trim() == "on");
     let mut cv = screen.canvas();
     let mut active = true;
     let mut down: Option<(f32, f32, Target)> = None;
     let mut dirty = true;
+    // woken by the timer, not by a touch; whether the last frame was still moving; what the
+    // clocks and the lamp showed when the screen was last drawn
+    let (mut woke, mut was_moving, mut drawn) = (false, false, None);
     println!("chess: ready");
     loop {
         let moving = game.advance();
+        // a timer's wake draws only when something moves (or has just come to rest) or what
+        // time shows has changed: not on every look for the phone's move
+        if std::mem::take(&mut woke) && (moving || was_moving || drawn != Some(game.face())) {
+            dirty = true;
+        }
+        was_moving = moving;
         if active && dirty {
             draw(&game, &mut cv, &fonts);
             screen.show_all(&cv);
+            drawn = Some(game.face());
             dirty = false;
         }
-        // one frame at a time while something moves; else until the running clock shows its next second
+        // one frame at a time while something moves; else until the running clock shows its
+        // next second, or the phone's part (its pause, its answer, its lamp) needs a look
         let wait = if moving {
             Some(violet::frame::due())
         } else {
-            game.running().map(|used| Duration::from_nanos(1_000_000_000 - u64::from(used.subsec_nanos())) + Duration::from_millis(1))
+            let now = Instant::now();
+            let clock = game.running().map(|used| Duration::from_nanos(1_000_000_000 - u64::from(used.subsec_nanos())) + Duration::from_millis(1));
+            let reply = game.reply_due(now).map(|at| at.saturating_duration_since(now) + Duration::from_millis(1));
+            clock.into_iter().chain(reply).min()
         };
         let event = if let Some(wait) = wait.filter(|_| active) {
             match events.recv_timeout(wait) {
                 Ok(e) => e,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    dirty = true;
+                    woke = true;
                     continue;
                 }
                 Err(_) => return,
@@ -841,11 +1012,153 @@ mod tests {
     fn white_is_the_outline_of_the_black_figure() {
         let rook = figure(b'r').unwrap();
         // the middle of the rook's body is lit all round: black draws it, white leaves it out
-        assert!(dot(&rook, false, 4, 4));
-        assert!(!dot(&rook, true, 4, 4));
+        assert!(dot(&rook, false, 6, 7));
+        assert!(!dot(&rook, true, 6, 7));
         // its edge is drawn by both
-        assert!(dot(&rook, false, 2, 4) && dot(&rook, true, 2, 4));
+        assert!(dot(&rook, false, 4, 7) && dot(&rook, true, 4, 7));
         assert!(!dot(&rook, false, 0, 0));
+    }
+
+    #[test]
+    fn the_pieces_are_thirteen_dots_square() {
+        assert_eq!(GRID, 13);
+        for piece in *b"prnbqk" {
+            let rows = figure(piece).unwrap();
+            assert!(rows.iter().all(|r| r.len() == GRID), "{}", piece as char);
+            // every figure stands on its foot: the last row is lit
+            assert!(rows[GRID - 1].contains('#'));
+        }
+        // the king's cross: one dot at the top, in the middle
+        assert_eq!(figure(b'k').unwrap()[0], "......#......");
+        assert!(figure(b'x').is_none());
+    }
+
+    /// Make a move by two touches, as a player does.
+    fn touch(g: &mut Game, from: &str, to: &str) {
+        g.select(at(from));
+        g.select(at(to));
+    }
+
+    /// Let the phone think, from `asked`, until it has its move (the thread is waited for).
+    fn thought(g: &mut Game, asked: Instant) -> Instant {
+        g.answer(asked);
+        let began = asked + PAUSE;
+        g.answer(began);
+        let until = Instant::now() + Duration::from_secs(60);
+        while g.reply.as_ref().is_some_and(|r| r.answer.is_none()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            g.answer(began);
+        }
+        began
+    }
+
+    #[test]
+    fn the_other_side_is_a_friend_or_the_phone() {
+        let mut g = game();
+        assert_eq!((name(false, 1), name(false, -1)), ("White", "Black"));
+        assert_eq!((name(true, 1), name(true, -1)), ("You", "The phone"));
+        // the deck: A friend at the left, The phone at the right (handoff/screens/chess-phone.json)
+        let t = table();
+        assert_eq!(g.hit(96.0, t.seats + 24.0), Target::Other(0));
+        assert_eq!(g.hit(262.0, t.seats + 24.0), Target::Other(1));
+        g.tap(Target::Other(1));
+        assert!(g.phone);
+        // a new game keeps it
+        g.fresh();
+        assert!(g.phone && g.pos.turn == 1);
+    }
+
+    #[test]
+    fn the_phone_waits_thinks_and_answers_no_sooner_than_it_should() {
+        let mut g = game();
+        g.phone = true;
+        touch(&mut g, "e2", "e4");
+        assert!(g.its_turn());
+        assert_eq!(word(&g, -1), "thinking");
+        assert_eq!(word(&g, 1), "");
+        // the board takes no touch while it is the phone's move
+        assert_eq!(g.hit(201.0, 260.0), Target::Nothing);
+        let asked = Instant::now();
+        // in the pause it has not begun to think
+        assert!(!g.answer(asked));
+        assert!(!g.answer(asked + PAUSE - Duration::from_millis(1)));
+        assert!(g.reply.as_ref().is_some_and(|r| r.thinking.is_none()));
+        assert_eq!(g.reply_due(asked), Some(asked + Duration::from_millis(250)), "first its lamp steps");
+        let began = thought(&mut g, asked);
+        assert!(g.reply.as_ref().is_some_and(|r| r.answer.is_some()), "it has found its move");
+        // found, it still waits until LEAST from when it began to think
+        assert_eq!(g.reply_due(began), Some((began + LEAST).min(blink_next(asked, began))));
+        assert!(!g.answer(began + LEAST - Duration::from_millis(1)));
+        assert_eq!(g.pos.turn, -1);
+        assert!(g.answer(began + LEAST));
+        assert_eq!(g.pos.turn, 1, "it has moved; it is your move");
+        assert!(!g.its_turn() && g.reply.is_none());
+        assert!(g.last.is_some_and(|m| side(g.pos.board[m.to]) < 0), "it moved a piece of Black's");
+        assert_eq!(word(&g, -1), "");
+        // the board is yours again
+        assert_eq!(g.hit(201.0, 449.0 - 42.0), Target::Board(at("e3")));
+    }
+
+    #[test]
+    fn a_new_game_or_a_friend_forgets_the_move_the_phone_was_finding() {
+        let mut g = game();
+        g.phone = true;
+        touch(&mut g, "e2", "e4");
+        let asked = Instant::now();
+        thought(&mut g, asked);
+        g.set_other(false);
+        assert!(!g.answer(asked + Duration::from_secs(5)));
+        assert_eq!(g.pos.turn, -1, "Black is a friend now: nothing moved");
+        assert_eq!(g.hit(201.0, 260.0), Target::Board(at("e6")));
+        // chosen again while it is Black's move, the phone answers
+        g.set_other(true);
+        let asked = Instant::now();
+        let began = thought(&mut g, asked);
+        assert!(g.answer(began + LEAST));
+        assert_eq!(g.pos.turn, 1);
+        // and a new game in the middle of its thinking starts clean
+        touch(&mut g, "d2", "d4");
+        let asked = Instant::now();
+        thought(&mut g, asked);
+        g.fresh();
+        assert!(!g.answer(asked + Duration::from_secs(5)));
+        assert_eq!(g.pos.board, Position::default().board);
+    }
+
+    #[test]
+    fn the_phones_lamp_blinks_in_two_hard_steps() {
+        // lit for the first quarter of a second, put out for half, lit again
+        assert!(blink_lit(0) && blink_lit(249));
+        assert!(!blink_lit(250) && !blink_lit(749));
+        assert!(blink_lit(750) && blink_lit(1000) && !blink_lit(1300));
+        let t = Instant::now();
+        assert_eq!(blink_next(t, t), t + Duration::from_millis(250));
+        assert_eq!(blink_next(t, t + Duration::from_millis(250)), t + Duration::from_millis(750));
+        assert_eq!(blink_next(t, t + Duration::from_millis(900)), t + Duration::from_millis(1250));
+        assert_eq!(blink_next(t, t + Duration::from_millis(1800)), t + Duration::from_millis(2250));
+    }
+
+    #[test]
+    fn while_the_phone_thinks_only_its_lamp_and_the_clocks_ask_for_a_drawing() {
+        let mut g = game();
+        assert_eq!(g.face(), (0, 0, None), "between friends there is no busy lamp");
+        g.phone = true;
+        touch(&mut g, "e2", "e4");
+        g.answer(Instant::now());
+        // lit for the first quarter of a second: nothing new to draw until it is put out
+        assert_eq!(g.face().2, Some(true));
+        assert_eq!(g.face(), g.face());
+        g.reply.as_mut().unwrap().asked = Instant::now() - Duration::from_millis(300);
+        assert_eq!(g.face().2, Some(false), "its step has changed");
+        // its clock's seconds count too
+        g.turn_start = Instant::now() - Duration::from_millis(1100);
+        assert_eq!(g.face().1, 1);
+    }
+
+    #[test]
+    fn the_phone_waits_the_handoffs_times() {
+        assert_eq!(PAUSE, Duration::from_millis(260));
+        assert_eq!(LEAST, Duration::from_millis(520));
     }
 
     #[test]

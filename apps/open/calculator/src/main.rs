@@ -2,7 +2,7 @@
 //! the result allows, the sum above it, and a tight deck of keys: digits grey-white,
 //! functions recessed, operations black, equals the one orange key.
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use violet::{
     device,
@@ -19,6 +19,8 @@ use violet::{
 const KEYS: [&str; 19] = [
     "AC", "±", "%", "÷", "7", "8", "9", "×", "4", "5", "6", "−", "1", "2", "3", "+", "0", ".", "=",
 ];
+/// The equals key, the one accent key.
+const EQUALS: usize = 18;
 /// The deck is one control group: its keys stand a tight seam apart.
 const GAP: f32 = layout::SEAM_TIGHT;
 const COLS: f32 = layout::COLS_COMPACT;
@@ -247,11 +249,21 @@ fn baseline(fonts: &Typography, style: Style) -> f32 {
     foot as f32 / fp::SCALE - top
 }
 
-/// The sum above the result: the mono style of data, with the tracking it inherits from
-/// the screen's own text (label), as the reference sets it.
-fn strip_style() -> Style {
-    let (data, label) = (fp::t().data, fp::t().label);
-    Style { tracking_em: label.tracking_em * label.size / data.size, ..data }
+/// The sum above the result (round 25): `heading`, its figures tabular, in the second ink.
+fn sum_style() -> Style {
+    fp::t().heading
+}
+
+/// The sum keeps its distance to the figure: when the figure is set smaller to fit, the sum
+/// comes down by this share of the height the figure lost (os/apps/calculator.js,
+/// `(1 − v) × out.offsetHeight × 0.74`, the figure's line box being its height).
+const SUM_FOLLOWS: f32 = 0.74;
+
+/// Where the sum's line begins with the figure at `scale`: at full size `stack-sm` over the
+/// figure's line, and lower by what the figure lost, times `SUM_FOLLOWS`.
+fn sum_top(scale: f32) -> f32 {
+    let (display, sum) = (fp::t().display, sum_style());
+    FOOT - display.line - layout::STACK_SM - sum.line + (1.0 - scale) * display.line * SUM_FOLLOWS
 }
 
 /// A figure space is as wide as a tabular figure.
@@ -333,15 +345,12 @@ impl Face {
             for (ch, at) in tabular(fonts, style, &value).0 {
                 fonts.label(canvas, style, ch.encode_utf8(&mut one), x + at, top, fp::g().ink_1);
             }
-            let strip = strip_style();
-            fonts.label_end(
-                canvas,
-                strip,
-                &self.calc.strip(),
-                RIGHT,
-                FOOT - fp::t().display.line - layout::STACK_SM - strip.line,
-                fp::g().ink_2,
-            );
+            // the sum moves with the figure: the same scale, on the same spring
+            let sum = sum_style();
+            let (places, width) = tabular(fonts, sum, &self.calc.strip());
+            for (ch, at) in places {
+                fonts.label(canvas, sum, ch.encode_utf8(&mut one), RIGHT - width + at, sum_top(scale), fp::g().ink_2);
+            }
         }
         for i in 0..KEYS.len() {
             if !cell_rect(i).touches(area) {
@@ -384,9 +393,21 @@ fn main() {
     face.draw(&mut canvas, &fonts, full);
     screen.show_all(&canvas);
     println!("calculator: ready");
+    // which place of the grain the equals key was last drawn with (accentKey live)
+    let mut grain = parts::grain_step();
+    // while another application is in front its grain is not seen: the calculator sleeps
+    let mut in_front = true;
     loop {
-        let e = if face.scale.moving() {
-            match input.recv_timeout(violet::frame::due()) {
+        let wait = if face.scale.moving() {
+            Some(violet::frame::due())
+        } else if in_front {
+            // the live grain steps on the clock, eight times a second
+            parts::grain_wait()
+        } else {
+            None
+        };
+        let e = if let Some(wait) = wait {
+            match input.recv_timeout(wait) {
                 Ok(e) => Some(e),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -400,9 +421,15 @@ fn main() {
             face.scale.advance(Instant::now(), &spring::SNAP, 0.001);
             area = display_rect();
         }
+        // the grain of the equals key steps on while it is live
+        if parts::grain_step() != grain {
+            grain = parts::grain_step();
+            area = area.union(cell_rect(EQUALS));
+        }
         if let Some(e) = e {
             let before = face.held;
             let touched = if e.focus_gained() {
+                in_front = true;
                 face.held = None;
                 start = None;
                 // a setting of Appearance may have changed while another application was in front
@@ -410,6 +437,9 @@ fn main() {
                     face.scale.set(fit(&fonts, &face.calc.shown()));
                 }
                 full
+            } else if e.kind == device::LIFECYCLE && e.value == device::FOCUS_LOST {
+                in_front = false;
+                nothing
             } else if e.kind == device::TOUCH_DOWN {
                 let hit = key_at(e.x, e.y);
                 face.held = hit;
@@ -576,6 +606,52 @@ mod tests {
         assert_eq!(places[1].1, cell);
         assert!((width - (2.0 * cell + comma)).abs() < 1e-3);
         assert!((places[0].1 - (cell - fonts.width(style, "1")) / 2.0).abs() < 1e-3 && places[0].1 > 0.0);
+    }
+
+    /// Round 25: the sum is `heading` with tabular figures and keeps its distance to the figure.
+    #[test]
+    fn the_sum_is_a_heading_that_comes_down_with_a_smaller_figure() {
+        let fonts = Typography::load();
+        let _look = dressed(&[]);
+        let sum = sum_style();
+        // handoff/screens/calculator.json at a4d9ef6: "126 × 7.5 =" 17 px on a line of 22,
+        // its line at 221.5, 88 wide, ending at the inset
+        assert_eq!((sum.size, sum.line, sum.mono), (17.0, 22.0, false));
+        assert_eq!(sum_top(1.0), 221.5);
+        let width = tabular(&fonts, sum, "126 × 7.5 =").1;
+        assert!((width - 88.0).abs() < 1.0, "{width}");
+        // the figure set at 0.6 has lost 0.4 of its line (88): the sum comes down 0.74 of that
+        assert!((sum_top(0.6) - (221.5 + 0.4 * 88.0 * 0.74)).abs() < 1e-3);
+        // and so it stays near the figure: the room between the sum and the figure's line grows
+        // by only the rest (0.26) of what the figure lost
+        let gap = |s: f32| (FOOT - s * fp::t().display.line) - (sum_top(s) + sum.line);
+        assert_eq!(gap(1.0), layout::STACK_SM);
+        assert!((gap(0.6) - gap(1.0) - 0.4 * 88.0 * (1.0 - SUM_FOLLOWS)).abs() < 1e-3);
+        // the sum's figures take the same room each
+        assert_eq!(tabular(&fonts, sum, "111 +").1, tabular(&fonts, sum, "808 +").1);
+    }
+
+    #[test]
+    fn the_sum_is_drawn_lower_when_the_figure_is_long() {
+        let fonts = Typography::load();
+        let _look = dressed(&[]);
+        let ink = fp::g().ink_2 | 0xff00_0000;
+        // the first row of the display that holds the sum's ink
+        let first_row = |keys: &[&'static str]| {
+            let mut face = Face::new();
+            for k in keys {
+                face.calc.press(k);
+            }
+            face.scale = Motion::at(fit(&fonts, &face.calc.shown()));
+            let mut canvas = Canvas::new(violet::W, violet::H);
+            let all = canvas.bounds();
+            face.draw(&mut canvas, &fonts, all);
+            (0..fp::px(FOOT)).find(|&y| (fp::px(layout::INSET)..fp::px(RIGHT)).any(|x| canvas.get(x, y) | 0xff00_0000 == ink))
+        };
+        let short = first_row(&["1", "2", "+"]).unwrap();
+        let long = first_row(&["1", "2", "3", "4", "5", "6", "7", "8", "9", "+"]).unwrap();
+        let lost = (1.0 - fit(&fonts, "123,456,789")) * fp::t().display.line * SUM_FOLLOWS;
+        assert!(((long - short) as f32 / fp::SCALE - lost).abs() <= 1.0, "{short} {long} {lost}");
     }
 
     /// Round 17: the Calculator is never compact. Its keys stay a module each.

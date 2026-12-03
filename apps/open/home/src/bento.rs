@@ -705,84 +705,32 @@ impl Home {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_tile(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
         let look = fp::look();
-        let (ground, boxes) = (&look.ground, &look.boxes);
+        let ground = &look.ground;
         let app = &state.apps[i];
-        let pressed = state.pressed == Some(i);
-        // the first tile may lead: the black of a strong key, with light print
-        let lead = i == 0 && look.is("tones", "lead") && !self.index;
-        let (fill, ink) = match (lead, pressed) {
-            (true, false) => (boxes.strong, boxes.on_strong),
-            (true, true) => (boxes.strong_pressed, boxes.on_strong),
-            (false, false) => (boxes.key, boxes.ink_2),
-            (false, true) => (boxes.key_pressed, boxes.ink_1),
-        };
-        canvas.set_clip(visible);
-        fp::tile(
-            canvas,
-            if pressed {
-                r.inset(fp::px(fp::tokens::press::TRAVEL))
-            } else {
-                r
-            },
-            fill,
-        );
-        let x = r.x0 as f32 / fp::SCALE;
-        let y = r.y0 as f32 / fp::SCALE;
-        let w = r.width() as f32 / fp::SCALE;
-        let h = r.height() as f32 / fp::SCALE;
         let bar = cell.height == 1;
-        let style = if self.index {
-            fp::t().readout_sm
-        } else if !bar && cell.width == 4 {
-            fp::t().title
-        } else {
-            fp::t().heading
-        };
-        let side = picture_side(&cell);
-        // optical alignment: on a tile the picture meets the left and the bottom edge of
-        // the padding box by what is lit in it; in a row the right edge and the middle
-        let (pic_x, pic_y, hold) = if bar {
-            (x + w - layout::PAD_LG - side, y + ((h - side) / 2.0).round(), (fp::Hold::End, fp::Hold::Centre))
-        } else {
-            (x + layout::PAD_LG, y + h - layout::PAD_LG - side, (fp::Hold::Start, fp::Hold::End))
-        };
-        let label_top = if bar {
-            y + (h - style.line) / 2.0
-        } else {
-            y + layout::PAD_LG
-        };
-        let label_edge = if bar {
-            fp::px(pic_x - layout::SEAM)
-        } else {
-            r.x1 - fp::px(layout::PAD_LG)
-        };
-        canvas.set_clip(visible.intersect(Rect::new(r.x0, r.y0, label_edge, r.y1)));
-        self.fonts.label(
-            canvas,
-            style,
-            crate::ui::display_label(app),
-            x + layout::PAD_LG,
-            label_top,
-            ink,
-        );
-        canvas.set_clip(visible);
         let running = state.running.contains(&app.path());
-        if running && !bar {
-            let lamp = size::LAMP_MD / 2.0;
-            canvas.circle(
-                (x + w - layout::PAD_LG - lamp) * fp::SCALE,
-                (y + layout::PAD_LG + layout::SEAM + lamp) * fp::SCALE,
-                lamp * fp::SCALE,
-                boxes.accent,
-            );
-        }
         let name = picture(&app.name);
-        let frame = fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running);
-        if !(bar && self.editing && !self.index) {
-            canvas.set_clip(visible.intersect(r));
-            fp::picture(canvas, name, frame, pic_x, pic_y, side, hold, ink, self.live.get(&app.name));
-            canvas.set_clip(visible);
-        }
+        // the box, the name, the lamp and the picture are the tile's own (tile.rs, which the
+        // Arcade draws its tiles with too)
+        crate::tile::draw(
+            canvas,
+            &self.fonts,
+            r,
+            (cell.width, cell.height),
+            &crate::tile::Face {
+                label: crate::ui::display_label(app),
+                picture: name,
+                frame: fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running),
+                live: self.live.get(&app.name),
+                pressed: state.pressed == Some(i),
+                // the first tile may lead: the black of a strong key, with light print
+                lead: i == 0 && look.is("tones", "lead") && !self.index,
+                running,
+                index: self.index,
+                bare: bar && self.editing && !self.index,
+            },
+            visible,
+        );
         if self.editing && !self.index {
             // one quiet key on each tile: a small picture of Home's grid, the squares this
             // tile takes in the first ink (shown while a tile is carried too, as the reference
@@ -974,16 +922,9 @@ struct FootFrame {
     word_left: f32,
 }
 
-/// The picture on a tile: 32 in a row, 48 on a tile, and on the full-width tile 48 or 64
-/// by the setting `fullIcon`.
+/// The picture on a tile (tile.rs).
 fn picture_side(cell: &Cell) -> f32 {
-    if cell.height == 1 {
-        size::ICON_LG
-    } else if cell.width == 4 && fp::look().is("fullIcon", "large") {
-        space::S64
-    } else {
-        space::S48
-    }
+    crate::tile::picture_side(cell.width, cell.height)
 }
 
 fn picture(id: &str) -> &str {

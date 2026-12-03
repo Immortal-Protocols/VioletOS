@@ -1,4 +1,4 @@
-use super::{Activity, Agent};
+use super::{dust, Activity, Agent};
 use violet::{
     faceplate::{
         self as fp,
@@ -27,22 +27,43 @@ const ATTACHMENTS: [(&str, &str, &str); 4] = [
     ("A file", "File", "file"),
     ("What is on screen", "This screen", "copy"),
 ];
-/// The agent as a figure: the chosen form, fed with its voice, and when it was last drawn.
-pub struct Figure {
-    orb: fp::orb::Orb,
-    voice: fp::voice::Voice,
+/// The agent on its own screen (round 25): the ring of fine dust, when it was last moved on,
+/// and whether it stood on the screen then (a ring that comes again starts afresh, as
+/// agent.js makes a new one each time).
+pub struct Ring {
+    pub dust: dust::Dust,
+    points: usize,
     drawn: std::time::Instant,
+    shown: bool,
 }
-/// A grille (round 20) and when it was last moved on.
-pub struct Grille {
-    pub tape: fp::tape::Tape,
-    stepped: std::time::Instant,
-}
-impl Grille {
-    pub fn new(w: f32, h: f32) -> Self {
-        Grille { tape: fp::tape::Tape::new(w, h), stepped: std::time::Instant::now() }
+impl Ring {
+    pub fn new(points: usize) -> Self {
+        Ring { dust: dust::Dust::new(points), points, drawn: std::time::Instant::now(), shown: false }
+    }
+    /// Move it on to now in `mode` with the voice at `level`; it is about to be drawn.
+    fn step(&mut self, mode: dust::Mode, level: f32) {
+        let now = std::time::Instant::now();
+        if !self.shown {
+            self.dust = dust::Dust::new(self.points);
+            self.drawn = now;
+        }
+        self.shown = true;
+        self.dust.mode = mode;
+        self.dust.push(level);
+        self.dust.advance(now.duration_since(self.drawn).as_secs_f32());
+        self.drawn = now;
+    }
+    /// It is not on the screen: it rests until it comes again.
+    fn hide(&mut self) {
+        self.shown = false;
+        self.dust.mode = dust::Mode::Idle;
+        self.dust.push(0.);
     }
 }
+/// The ring over the first words of an empty conversation: 128 across (`.ag-first`).
+pub const FIRST_SIDE: f32 = tokens::space::S96 + tokens::space::S32;
+/// The ring where the answer will stand while it thinks: 48 across (`.ag-pend`).
+pub const PENDING_SIDE: f32 = tokens::space::S48;
 /// The conversation as a round window under the two keys (round 21, "no cut edges"): what
 /// scrolls, how high its words stood when last drawn, and whether it rests at its end.
 pub struct Log {
@@ -75,10 +96,11 @@ pub struct Touch {
     moved: bool,
 }
 pub struct Composer {
-    pub figure: std::cell::RefCell<Figure>,
-    /// The agent's screen with the edge or voices chosen: the grille, large over an empty
-    /// conversation. (Round 21: nothing stands between the two keys at the top.)
-    pub grille: std::cell::RefCell<Grille>,
+    /// The ring over the first words of an empty conversation (round 25: the grille and the
+    /// chosen figure are gone from the agent's own screen).
+    pub first_ring: std::cell::RefCell<Ring>,
+    /// The ring where the answer will stand, while the agent thinks and speaks.
+    pub pending_ring: std::cell::RefCell<Ring>,
     pub log: std::cell::RefCell<Log>,
     pub sides: std::cell::RefCell<Sides>,
     pub press: Option<Press>,
@@ -91,17 +113,14 @@ pub struct Composer {
     pub menu: bool,
     pub keys: Keyboard,
     pub message: String,
+    /// Where the live grain of the orange key stood when it was last drawn (`grain_step`).
+    grain_drawn: std::cell::Cell<usize>,
 }
 impl Composer {
     pub fn new() -> Self {
         Self {
-            // 420 points on the first screen (HANDOFF, the agent's forms)
-            figure: std::cell::RefCell::new(Figure {
-                orb: fp::orb::Orb::new(420, fp::orb::Form::Orb),
-                voice: fp::voice::Voice::default(),
-                drawn: std::time::Instant::now(),
-            }),
-            grille: std::cell::RefCell::new(Grille::new(336., 88.)),
+            first_ring: std::cell::RefCell::new(Ring::new(dust::FIRST_POINTS)),
+            pending_ring: std::cell::RefCell::new(Ring::new(dust::PENDING_POINTS)),
             log: std::cell::RefCell::new(Log { scroll: fp::scroll::Scroller::new(1., 0.), height: 0., view: 0., at_end: true }),
             sides: std::cell::RefCell::new(Sides { edge: fp::edge::Edge::new(tokens::device::HANDSET.width), stepped: std::time::Instant::now(), was: fp::edge::Phase::Idle }),
             press: None,
@@ -114,7 +133,13 @@ impl Composer {
             menu: false,
             keys: Keyboard::with_action("send"),
             message: String::new(),
+            grain_drawn: std::cell::Cell::new(0),
         }
+    }
+    /// The live grain of the orange key has stepped on since it was drawn (eight times a
+    /// second): the screen is drawn again then, not at every frame.
+    pub fn grain_due(&self) -> bool {
+        fp::parts::grain_live() && fp::parts::grain_step() != self.grain_drawn.get()
     }
     pub fn receive(&mut self) {
         let path = "/tmp/.faceplate-ask";
@@ -127,15 +152,18 @@ impl Composer {
         }
     }
 }
-/// Where the first screen stands: the figure, the heading, the four suggestions. All of it
+/// Where the first screen stands: the ring, the heading, the four suggestions. All of it
 /// rides on the text box, which rides on the keyboard.
 struct First {
-    figure: f32,
+    ring: f32,
     heading: f32,
     lines: Vec<String>,
     tips: f32,
 }
-const FIGURE: f32 = 96.;
+/// The ring stands 4 in from the window's edge and 4 over the heading, which the log sets 16
+/// further down (`.ag-first` margin 0 4 4 in `.ag-log`, gap 16).
+const FIRST_INSET: f32 = tokens::space::S4;
+const FIRST_GAP: f32 = tokens::space::S16 + tokens::space::S4;
 impl Composer {
     fn first(&self, f: &Typography) -> First {
         let rows = self.field_rows(f).len();
@@ -143,20 +171,24 @@ impl Composer {
         let tips = self.plate_y(rows) - tokens::layout::STACK_XL - tokens::layout::SEAM - 2. * module - tokens::layout::SEAM;
         let style = fp::t().readout_md;
         let lines = fp::parts::wrap(f, style, "or say what to build", tokens::device::HANDSET.width - 2. * tokens::layout::INSET);
-        let heading = tips - tokens::layout::STACK_MD - 0.5 - style.line * (1 + lines.len()) as f32;
-        First { figure: (heading - tokens::space::S20 - FIGURE).ceil(), heading, lines, tips }
+        // the heading's box (its text set half a point higher, as the type sits in it)
+        let words = tips - tokens::layout::STACK_MD - style.line * (1 + lines.len()) as f32;
+        let heading = words - 0.5;
+        // too tall for the window (the keyboard is up): it starts at the window's top instead
+        // and the window cuts it at its foot (agent-app-typing: the ring at 128)
+        let ring = words - FIRST_GAP - FIRST_SIDE;
+        let down = (WINDOW_TOP + tokens::space::S32 - ring).max(0.);
+        First { ring: ring + down, heading: heading + down, lines, tips: tips + down }
     }
-    /// Is the figure moving: the screen is then drawn again without waiting for news.
+    /// Is the ring moving: the screen is then drawn again without waiting for news.
     pub fn lively(&self) -> bool {
-        let figure = self.figure.borrow();
-        figure.orb.lively() || figure.voice.lively() || self.grille.borrow().tape.lively() || self.log.borrow().scroll.moving() || self.sides.borrow().edge.phase != fp::edge::Phase::Idle
+        self.first_ring.borrow().dust.lively() || self.pending_ring.borrow().dust.lively() || self.log.borrow().scroll.moving() || self.sides.borrow().edge.phase != fp::edge::Phase::Idle
     }
+    /// The row of keys in the text box: the plate stands 12 over the bottom edge, or over the
+    /// keyboard while it is up, and its keys 8 above its foot.
     fn tool_y(&self) -> f32 {
-        if self.typing {
-            520.
-        } else {
-            748.
-        }
+        let floor = tokens::device::HANDSET.height - if self.typing { violet::keyboard::HEIGHT } else { 0. };
+        floor - tokens::layout::MARGIN - tokens::space::S8 - tokens::size::CONTROL_SM
     }
     fn field_rows(&self, f: &Typography) -> Vec<String> {
         if self.draft.is_empty() || self.dictation.is_some() {
@@ -170,7 +202,7 @@ impl Composer {
                 continue;
             }
             row.push(ch);
-            if f.width(fp::t().body, &row) > 312. && row.len() > ch.len_utf8() {
+            if f.width(fp::t().body, &row) > FIELD_W && row.len() > ch.len_utf8() {
                 row.pop();
                 if let Some(space) = row.rfind(' ') {
                     let tail = row.split_off(space + 1);
@@ -187,6 +219,11 @@ impl Composer {
             rows.drain(..rows.len() - 4);
         }
         rows
+    }
+    /// The field's text: the plate's 8 and the field's own 8 in from the plate's edge
+    /// (`.ag-comp` padding 8, its textarea padding 0 8).
+    fn field_x() -> f32 {
+        tokens::layout::MARGIN + tokens::space::S16
     }
     fn field_y(&self, rows: usize) -> f32 {
         self.tool_y() - 8. - 24. * rows.max(1) as f32
@@ -247,6 +284,8 @@ const NEW_KEY: (f32, f32, f32) = (tokens::device::HANDSET.width - tokens::layout
 /// Where what scrolls begins: under the two keys and the 8 below them (`.ag-top`).
 const WINDOW_TOP: f32 = 40. + tokens::size::CONTROL_MD + tokens::space::S8;
 const FULL: f32 = tokens::device::HANDSET.width - 2. * tokens::layout::MARGIN;
+/// How wide the field's text may run: the plate less 16 at each side.
+const FIELD_W: f32 = FULL - 2. * tokens::space::S16;
 
 fn in_key(k: (f32, f32, f32), x: f32, y: f32) -> bool {
     x >= k.0 && x < k.0 + k.2 && y >= k.1 && y < k.1 + k.2
@@ -316,7 +355,8 @@ fn round_corners(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, ground
 /// (margin to margin, corner 8) from under the two keys to the seam over the text box. In it
 /// 16 above and below and 16 between: your words in a key box at the right, at most 80 % wide,
 /// padded 12 and 16; the agent's at the window's inset (12), at most 92 % wide. Short, it rests
-/// at the foot; long, it scrolls and stays at its end while words come.
+/// at the foot; long, it scrolls and stays at its end while words come. While the agent thinks
+/// the ring stands where its answer will be; while it speaks the ring stays over its words.
 fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
     let dress = &fp::look().opposite;
     let (x, w) = (tokens::layout::MARGIN, FULL);
@@ -324,15 +364,18 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
     let view = (foot - WINDOW_TOP).max(0.);
     let body = fp::t().body;
     let (pad, pad_lg, gap) = (tokens::layout::PAD, tokens::layout::PAD_LG, tokens::space::S16);
-    let items: Vec<(bool, Vec<String>)> = a
-        .lines
+    let said: Vec<(bool, &str)> = a.lines.iter().map(|(b, v)| (*b, v.as_str())).chain(a.partial.as_deref().map(|s| (false, s))).collect();
+    let ringed = pending(a, &said);
+    let items: Vec<(bool, bool, Vec<String>)> = said
         .iter()
-        .map(|(b, v)| (*b, v.as_str()))
-        .chain(a.partial.as_deref().map(|s| (false, s)))
-        .map(|(you, text)| (you, lines(f, text, if you { 0.8 * w - 2. * pad_lg } else { 0.92 * w - 2. * pad })))
+        .map(|&(you, text)| (you, false, lines(f, text, if you { 0.8 * w - 2. * pad_lg } else { 0.92 * w - 2. * pad })))
+        .chain(std::iter::once((false, true, Vec::new())).filter(|_| ringed == Some(said.len())))
+        .enumerate()
+        .map(|(i, (you, ring, rows))| (you, ring || ringed == Some(i), rows))
         .collect();
-    let high = |(you, rows): &(bool, Vec<String>)| body.line * rows.len() as f32 + if *you { 2. * pad } else { 0. };
-    let total = gap + items.iter().map(high).sum::<f32>() + gap * items.len().saturating_sub(1) as f32 + gap;
+    let high = |&(you, ring, ref rows): &(bool, bool, Vec<String>)| item_height(you, ring, rows.len());
+    // the log's own 16 above and below, and under it the display zone's 24 (fp-display, window)
+    let total = gap + items.iter().map(high).sum::<f32>() + gap * items.len().saturating_sub(1) as f32 + gap + tokens::layout::STACK_LG;
     let most = (total - view).max(0.);
     let mut log = a.composer.log.borrow_mut();
     let now = std::time::Instant::now();
@@ -352,9 +395,13 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
     let mut y = WINDOW_TOP + (view - total).max(0.) - log.scroll.offset() + gap;
     drop(log);
     cv.set_clip(fp::bounds(x, WINDOW_TOP, w, view));
+    let mut ring_at = None;
     for item in &items {
         let h = high(item);
-        let (you, rows) = item;
+        let (you, ring, rows) = item;
+        if *ring {
+            ring_at = Some(y);
+        }
         if y + h > WINDOW_TOP && y < foot {
             if *you {
                 let text_w = rows.iter().map(|r| f.width(body, r)).fold(0., f32::max);
@@ -364,15 +411,65 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32) {
                     f.label(cv, body, row, x + w - bw + pad_lg, y + pad + body.line * i as f32, dress.ink_1);
                 }
             } else {
+                let words = if *ring { y + PENDING_SIDE + tokens::space::S8 } else { y };
                 for (i, row) in rows.iter().enumerate() {
-                    f.label(cv, body, row, x + pad, y + body.line * i as f32, dress.ink_1);
+                    f.label(cv, body, row, x + pad, words + body.line * i as f32, dress.ink_1);
                 }
             }
         }
         y += h + gap;
     }
+    // the ring where the answer will stand: in the accent, its comet running while it thinks
+    let mut ring = a.composer.pending_ring.borrow_mut();
+    match ring_at {
+        Some(ry) => {
+            let speaking = a.speaking || a.activity == Activity::Speaking;
+            let (mode, level) = if a.activity == Activity::Thinking || !speaking { (dust::Mode::Think, 0.) } else { (dust::Mode::Speak, a.out_level) };
+            ring.step(mode, level);
+            if ry + PENDING_SIDE > WINDOW_TOP && ry < foot {
+                ring.dust.draw(cv, x + pad, ry, PENDING_SIDE, dress.accent);
+            }
+        }
+        None => ring.hide(),
+    }
+    drop(ring);
     cv.reset_clip();
     round_corners(cv, x, WINDOW_TOP, w, view, fp::look().corner.plate, dress.chassis);
+}
+
+/// How high an item of the conversation is: your words in their box, padded 12 above and
+/// below; the agent's words as they are, under the ring (48, then 8) while it thinks or speaks.
+fn item_height(you: bool, ring: bool, rows: usize) -> f32 {
+    let words = fp::t().body.line * rows as f32;
+    if you {
+        words + 2. * tokens::layout::PAD
+    } else if ring {
+        PENDING_SIDE + if rows > 0 { tokens::space::S8 + words } else { 0. }
+    } else {
+        words
+    }
+}
+
+/// Which item of what was said carries the ring (an index one past the end: the ring alone,
+/// after everything). While the agent thinks: alone, where its answer will be. While it
+/// speaks: over the words it is saying (the partial line, or its last line if that is the
+/// agent's), else alone. Otherwise none.
+fn pending(a: &Agent, said: &[(bool, &str)]) -> Option<usize> {
+    let speaking = a.speaking || a.activity == Activity::Speaking;
+    pending_index(a.activity == Activity::Thinking, speaking, said)
+}
+
+fn pending_index(thinking: bool, speaking: bool, said: &[(bool, &str)]) -> Option<usize> {
+    if thinking {
+        Some(said.len())
+    } else if speaking {
+        match said.last() {
+            Some((false, _)) => Some(said.len() - 1),
+            _ => Some(said.len()),
+        }
+    } else {
+        None
+    }
 }
 
 /// Is there a conversation (the first screen shows what could be asked instead).
@@ -731,14 +828,21 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         let first = edit.first(f);
         let style = fp::t().readout_md;
         let room = fp::parts::TOP + tokens::size::CONTROL_MD + tokens::space::S8;
-        if taped() {
-            // the grille, large over the empty conversation
-            if first.figure >= room {
-                draw_tape(a, cv, &edit.grille, tokens::layout::MARGIN, first.figure, true);
-            }
-        } else if first.figure >= room {
-            draw_figure(a, cv, tokens::layout::MARGIN, first.figure, FIGURE);
+        // all of it inside the conversation's window: what passes its foot is cut there
+        cv.set_clip(fp::bounds(0., WINDOW_TOP, tokens::device::HANDSET.width, (top - tokens::layout::SEAM - WINDOW_TOP).max(0.)));
+        // the ring of fine dust, whatever form stands at the top edge; while you talk here it
+        // gives way (one figure at a time)
+        let mut ring = edit.first_ring.borrow_mut();
+        if first.ring >= room && !talking(a) {
+            let (mode, level, accent) = first_state(a);
+            ring.step(mode, level);
+            let dress = &fp::look().opposite;
+            ring.dust.draw(cv, tokens::layout::MARGIN + FIRST_INSET, first.ring, FIRST_SIDE, if accent { dress.accent } else { dress.ink_1 });
+        } else {
+            ring.hide();
         }
+        drop(ring);
+        edit.pending_ring.borrow_mut().hide();
         if first.heading >= room {
             f.label(cv, style, "Ask,", tokens::layout::INSET, first.heading, fp::look().opposite.ink_1);
             for (i, line) in first.lines.iter().enumerate() {
@@ -758,7 +862,9 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
                 f.label(cv, fp::t().label, line, x + tokens::layout::PAD_LG, sy + tokens::layout::PAD + fp::t().label.line * n as f32, fp::look().opposite.ink_1);
             }
         }
+        cv.reset_clip();
     } else {
+        edit.first_ring.borrow_mut().hide();
         draw_log(a, cv, f, top);
     }
     fp::plate(cv, fp::bounds(12., top, 336., tools_y + 40. - top), fp::look().opposite.key);
@@ -774,7 +880,8 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         );
         fp::icon(cv, "close", x + w - 15., top + 14., 10., fp::look().opposite.ink_2);
     }
-    cv.set_clip(fp::bounds(24., field_y, 312., 24. * rows.len() as f32));
+    let field_x = Composer::field_x();
+    cv.set_clip(fp::bounds(field_x, field_y, FIELD_W, 24. * rows.len() as f32));
     let entry = edit
         .dictation
         .as_ref()
@@ -782,7 +889,7 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
             if !d.heard.is_empty() {
                 d.heard.as_str()
             } else if d.ready {
-                "Listening…"
+                "Listening"
             } else if d.finishing {
                 "Transcribing…"
             } else {
@@ -805,17 +912,21 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
                 .map_or(0., |_| a.level);
             let h = (20. * amplitude * (0.25 + 0.75 * ((i as f32 * 2.3).sin()).abs())).max(2.);
             cv.round_rect(
-                fp::bounds(24. + 5. * i as f32, field_y + 12. - h / 2., 3., h),
+                fp::bounds(field_x + 5. * i as f32, field_y + 12. - h / 2., 3., h),
                 3.,
                 fp::look().opposite.ink_1,
             );
         }
-        f.label(cv, fp::t().caption, entry, 90., field_y + 3., fp::look().opposite.ink_1);
+        // what was heard, 12 after the voice (58 wide, 20 high round the field's middle) and
+        // centred on it, in the second ink until there are words
+        let ink = if edit.dictation.as_ref().is_some_and(|d| !d.heard.is_empty()) { fp::look().opposite.ink_1 } else { fp::look().opposite.ink_2 };
+        let caption = fp::t().caption;
+        f.label(cv, caption, entry, field_x + 58. + tokens::space::S12, field_y + 12. - caption.line / 2., ink);
     } else if edit.draft.is_empty() {
-        f.label(cv, fp::t().body, entry, 24., field_y, fp::look().opposite.ink_3)
+        f.label(cv, fp::t().body, entry, field_x, field_y, fp::look().opposite.ink_3)
     } else {
         for (i, row) in rows.iter().enumerate() {
-            f.label(cv, fp::t().body, row, 24., field_y + 24. * i as f32, fp::look().opposite.ink_1);
+            f.label(cv, fp::t().body, row, field_x, field_y + 24. * i as f32, fp::look().opposite.ink_1);
         }
     }
     cv.reset_clip();
@@ -841,32 +952,22 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
             fp::look().opposite.ink_1
         },
     );
-    square(
-        cv,
-        308.,
-        tools_y,
-        32.,
-        if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
-            "arrow-up"
-        } else if taped() && a.home_session && !a.muted {
-            // talking with it: the key stops (the grille is where the voice shows)
-            "stop"
-        } else {
-            "wave"
-        },
-        fp::look().opposite.accent,
-        fp::look().opposite.on_accent,
-    );
-    // with the edge or voices, your voice shows in the grille: no figure over the text box
-    let over_box = if taped() { a.speaking || a.activity == Activity::Speaking || a.activity == Activity::Thinking } else { a.home_session || a.speaking || a.activity == Activity::Thinking };
-    if over_box {
-        // the agent's voice where its words will be: the chosen form, orange while it
-        // thinks and speaks, ink while it listens
-        let has_talk = !(a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none());
-        if has_talk {
-            draw_figure(a, cv, tokens::layout::INSET, top - tokens::space::S16 - fp::voice::HEIGHT - tokens::space::S24, tokens::space::S24 + fp::voice::HEIGHT);
-        }
-    }
+    // the orange key: the accent of the agent's dress, lit from its corner and grained as
+    // every accent key is (the library's surface, round 25)
+    let glyph = if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
+        "arrow-up"
+    } else if talking(a) {
+        // talking with it here: the key stops
+        "stop"
+    } else {
+        "wave"
+    };
+    let (kx, side) = (308., tokens::size::CONTROL_SM);
+    let step = fp::parts::grain_step();
+    edit.grain_drawn.set(step);
+    fp::parts::grain_surface(cv, fp::bounds(kx, tools_y, side, side), fp::look().corner.key * fp::SCALE, fp::look().opposite.accent, step);
+    let small = tokens::size::ICON_XS;
+    fp::icon(cv, glyph, kx + (side - small) / 2., tools_y + (side - small) / 2., small, fp::look().opposite.on_accent);
     if !edit.message.is_empty() {
         f.label(cv, fp::t().caption, &edit.message, 24., top - 22., fp::look().opposite.ink_2)
     }
@@ -879,11 +980,19 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         let start = tools_y - 180.;
         // the menu is the strong plate with its own print (os/menu.js), in the agent's dress
         let dress = &fp::look().opposite;
-        fp::plate(cv, fp::bounds(20., start, 190., 176.), dress.strong);
+        let (row, label, icon_side) = (tokens::size::ROW_SM, fp::t().label, tokens::size::ICON_SM);
+        let menu_w = attach_menu_w(f);
+        fp::plate(cv, fp::bounds(20., start, menu_w, 176.), dress.strong);
         for (i, (name, _, icon)) in ATTACHMENTS.iter().enumerate() {
-            let y = start + i as f32 * 44.;
-            fp::icon(cv, icon, 36., y + 12., 20., dress.on_strong);
-            f.label(cv, fp::t().label, name, 68., y + 12., dress.on_strong);
+            let y = start + i as f32 * row;
+            let lead = 20. + tokens::layout::PAD_LG;
+            fp::icon(cv, icon, lead, y + (row - icon_side) / 2., icon_side, dress.on_strong);
+            f.label(cv, label, name, lead + icon_side + tokens::space::S12, y + (row - label.line) / 2., dress.on_strong);
+            // rows of 44 separated by a hairline (fp-menu-item), the last without
+            if i + 1 < ATTACHMENTS.len() {
+                let hair = tokens::size::STROKE_HAIR;
+                cv.round_rect_alpha(fp::bounds(20., y + row - hair, menu_w, hair), 0., dress.strong_line, (dress.strong_line >> 24) as f32 / 255.);
+            }
         }
     }
     if edit.menu {
@@ -899,14 +1008,25 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     draw_sides(a, cv, &dress);
     draw_notice(a, cv, f, &dress, !fp::look().dark);
 }
-/// The edge or voices chosen: the agent's own screen shows its voice and yours in the grille
-/// (`taped` in os/agent.js).
-fn taped() -> bool {
-    let look = fp::look();
-    look.is("agentForm", "edge") || look.is("agentForm", "voices")
+/// Talking with the agent here, on its own screen (a voice session while the screen is open).
+fn talking(a: &Agent) -> bool {
+    a.home_session && !a.muted
 }
 
-/// What the agent is doing, as the grille shows it.
+/// The ring over the first words: ink while it listens, the accent while it thinks and speaks.
+/// The screen open, the agent is with you: at rest it listens (agent.js `set('listening')`),
+/// with your voice in it only while you talk here.
+fn first_state(a: &Agent) -> (dust::Mode, f32, bool) {
+    if a.activity == Activity::Thinking {
+        (dust::Mode::Think, 0., true)
+    } else if a.speaking || a.activity == Activity::Speaking {
+        (dust::Mode::Speak, a.out_level, true)
+    } else {
+        (dust::Mode::Listen, if talking(a) { a.level } else { 0. }, false)
+    }
+}
+
+/// What the agent is doing, as the two sides along the top edge show it.
 fn phase(a: &Agent) -> fp::edge::Phase {
     if a.activity == Activity::Thinking {
         fp::edge::Phase::Thinking
@@ -919,68 +1039,12 @@ fn phase(a: &Agent) -> fp::edge::Phase {
     }
 }
 
-/// Move a grille on with the two voices and, if `visible`, draw it at `x`, `y`.
-fn draw_tape(a: &Agent, cv: &mut Canvas, grille: &std::cell::RefCell<Grille>, x: f32, y: f32, visible: bool) {
-    let phase = phase(a);
-    let agent = if phase == fp::edge::Phase::Speaking { a.out_level } else { 0. };
-    let you = if phase == fp::edge::Phase::Listening && a.composer.dictation.is_none() { a.level } else { 0. };
-    let mut g = grille.borrow_mut();
-    let now = std::time::Instant::now();
-    let dt = now.duration_since(g.stepped).as_secs_f32().min(0.05);
-    g.stepped = now;
-    g.tape.phase = phase;
-    g.tape.reduced = fp::look().is("reduce", "on");
-    g.tape.push(agent, you);
-    g.tape.step(dt);
-    if visible {
-        let look = fp::look();
-        g.tape.draw(cv, x, y, look.opposite.ink_1, look.opposite.accent);
-    }
+/// The menu of the plus key is as wide as its longest line: the picture's 48 before it, 16
+/// after (agent-app-attach: 182).
+fn attach_menu_w(f: &Typography) -> f32 {
+    48. + ATTACHMENTS.iter().map(|(name, _, _)| f.width(fp::t().label, name)).fold(0., f32::max) + tokens::space::S16
 }
 
-/// The agent in its chosen form (`agentForm`): two voices and the line are drawn as a voice,
-/// the three figures as a figure of fine points. One colour: ink while it listens, accent
-/// while it thinks and speaks.
-fn draw_figure(a: &Agent, cv: &mut Canvas, x: f32, y: f32, side: f32) {
-    let look = fp::look();
-    let mut figure = a.composer.figure.borrow_mut();
-    let now = std::time::Instant::now();
-    let dt = now.duration_since(figure.drawn).as_secs_f32();
-    figure.drawn = now;
-    let (thinking, speaking) = (a.activity == Activity::Thinking, a.speaking || a.activity == Activity::Speaking);
-    let listening = a.home_session && !a.muted && !speaking && !thinking;
-    let color = if thinking || speaking { look.opposite.accent } else { look.opposite.ink_1 };
-    let level = if thinking { 0. } else { a.level };
-    match fp::orb::Form::chosen() {
-        // the first screen always shows a figure: with voices or the line chosen, the sphere
-        Some(_) | None if side >= FIGURE => {
-            let form = fp::orb::Form::chosen().unwrap_or(fp::orb::Form::Orb);
-            figure.orb.form = form;
-            figure.orb.mode = if thinking { fp::orb::Mode::Think } else if speaking { fp::orb::Mode::Speak } else if listening { fp::orb::Mode::Listen } else { fp::orb::Mode::Idle };
-            figure.orb.push(level);
-            figure.orb.advance(dt);
-            figure.orb.draw(cv, x, y, side, side, color);
-        }
-        Some(form) => {
-            figure.orb.form = form;
-            figure.orb.mode = if thinking { fp::orb::Mode::Think } else if speaking { fp::orb::Mode::Speak } else { fp::orb::Mode::Listen };
-            figure.orb.push(level);
-            figure.orb.advance(dt);
-            figure.orb.draw(cv, x, y, side, side, color);
-        }
-        None => {
-            figure.voice.mode = if thinking { fp::voice::Mode::Think } else { fp::voice::Mode::Wave };
-            figure.voice.push(level);
-            figure.voice.advance(dt);
-            let top = y + (side - fp::voice::HEIGHT) / 2.;
-            if look.is("agentForm", "line") {
-                figure.voice.wave(cv, x, top, fp::voice::WAVE_W, color, false);
-            } else {
-                figure.voice.draw(cv, x, top, color, false, &look.opposite);
-            }
-        }
-    }
-}
 fn menu(a: &Agent) -> Vec<String> {
     let mut rows = vec!["New conversation".into()];
     if let Some((_, title)) = &a.built {
@@ -1185,7 +1249,7 @@ impl Agent {
         if edit.attachment_menu {
             edit.attachment_menu = false;
             let start = edit.tool_y() - 180.;
-            if (20. ..210.).contains(&lx) && (start..start + 176.).contains(&ly) {
+            if (20. ..20. + attach_menu_w(f)).contains(&lx) && (start..start + 176.).contains(&ly) {
                 let i = ((ly - start) / 44.) as usize;
                 if !edit.attachments.contains(&i) {
                     edit.attachments.push(i);
@@ -1199,8 +1263,7 @@ impl Agent {
             let n = ((ly - 97.) / 52.).floor() as i32;
             if lx >= 92. && ly >= 97. {
                 if n == 0 {
-                    // a new conversation: a new grille (the reference draws the log anew)
-                    *edit.grille.borrow_mut() = Grille::new(336., 88.);
+                    // a new conversation (the reference draws the log anew)
                     edit.log.borrow_mut().at_end = true;
                     edit.draft.clear();
                     edit.attachments.clear();
@@ -1273,5 +1336,66 @@ impl Agent {
             }
         }
         self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ring_stands_where_the_answer_will_be() {
+        let asked = [(true, "Build a weather application")];
+        // thinking: alone, after everything
+        assert_eq!(pending_index(true, false, &asked), Some(1));
+        // speaking with nothing of its words yet: alone; with its words: over them
+        assert_eq!(pending_index(false, true, &asked), Some(1));
+        let saying = [(true, "Build a weather application"), (false, "I would write")];
+        assert_eq!(pending_index(false, true, &saying), Some(1));
+        // thinking again after an answer: a new place under it
+        assert_eq!(pending_index(true, false, &saying), Some(2));
+        // listening: none
+        assert_eq!(pending_index(false, false, &saying), None);
+    }
+
+    #[test]
+    fn an_item_is_as_high_as_its_ring_and_words() {
+        let line = fp::t().body.line;
+        assert_eq!(item_height(false, true, 0), PENDING_SIDE);
+        assert_eq!(item_height(false, true, 2), PENDING_SIDE + tokens::space::S8 + 2. * line);
+        assert_eq!(item_height(false, false, 3), 3. * line);
+        assert_eq!(item_height(true, false, 1), line + 2. * tokens::layout::PAD);
+    }
+
+    #[test]
+    fn a_still_grain_asks_for_no_frames() {
+        // the grain moves only when it is live: otherwise the key alone never wakes the screen
+        let c = Composer::new();
+        assert_eq!(c.grain_due(), fp::parts::grain_live() && fp::parts::grain_step() != 0);
+        c.grain_drawn.set(fp::parts::grain_step());
+        assert!(!c.grain_due());
+    }
+
+    #[test]
+    fn the_first_ring_rides_on_the_text_box() {
+        let f = Typography::load();
+        let mut c = Composer::new();
+        // the text box's keys 12 + 8 over the bottom edge, or over the keyboard
+        assert_eq!(c.tool_y(), 748.);
+        let first = c.first(&f);
+        // 128 across, 4 over the heading and the log's 16: at (16, 254) over the tips at 494
+        // (agent-app), on whole points
+        assert_eq!(FIRST_SIDE, 128.);
+        assert_eq!(first.tips, 494.);
+        assert_eq!(first.ring, 254.);
+        assert_eq!(first.heading - first.ring, 147.5);
+        c.typing = true;
+        assert_eq!(c.tool_y(), 516.);
+        let up = c.first(&f);
+        // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing)
+        assert_eq!(up.ring, WINDOW_TOP + 32.);
+        assert_eq!(up.tips, 368.);
+        assert_eq!(up.heading - up.ring, first.heading - first.ring);
+        assert_eq!(up.tips - up.ring, first.tips - first.ring);
     }
 }

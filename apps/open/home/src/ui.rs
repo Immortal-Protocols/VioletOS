@@ -141,10 +141,11 @@ pub fn apps(listing: &str) -> Vec<App> {
     if found.iter().any(|a| a.name == "locomo") {
         found.retain(|a| a.name != "music");
     }
-    // Round-twelve Home order, followed by the handset's remaining applications.
+    // Home's order (round 25: the Arcade after Maps, its games after it when their owner puts
+    // them on Home, Community after Icons), followed by the handset's remaining applications.
     let mut out = Vec::with_capacity(found.len());
-    for name in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "chess", "health", "pixels",
-        "violet-repos", "store", "settings", "ladybird"] {
+    for name in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
+        "community", "violet-repos", "store", "settings", "ladybird"] {
         if let Some(pos) = found.iter().position(|a| a.name == name) {
             out.push(found.remove(pos));
         }
@@ -161,19 +162,13 @@ pub fn display_label(a: &App) -> &str {
         "kino" => "Kino",
         "podcasts" => "Podcasts",
         "books" => "Books",
-        "hypernova" => "Hypernova",
-        "moonlander" => "Moon Lander",
-        "orbit" => "Orbit",
-        "stack" => "Stack",
-        "meld" => "Meld",
-        "bastion" => "Bastion",
-        "skybreak" => "Skybreak",
-        "violetcity" => "Violet City",
         "violet-repos" | "store" => "Store",
         "agent" => "Agent",
         "obskura" => "Camera",
         "buzz" => "Chat",
         "settings" => "Settings",
+        // the games' names, as the Arcade prints them (games.rs)
+        game if crate::games::is_game(game) => crate::games::name(game).unwrap_or(&a.title),
         _ => &a.title,
     }
 }

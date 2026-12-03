@@ -8,8 +8,16 @@
 //! turns) from the touch until the Agent has the screen, and when the application has
 //! arrived the fill lets go toward the key and a check mark draws itself in the key
 //! (round 17), which then shows the open mark.
+//!
+//! Round 25 (HANDOFF section 0, "The Store"): under the search field, pinned with it, the
+//! kinds Top · Games · Tools · Media · All; in a kind each bar says who made it; a bar of an
+//! application that is not here, touched anywhere but its key, opens its page from the right:
+//! its picture large, its name and maker, three figures, a line about it, what it may use,
+//! its kind and where it comes from, and at the foot Get and the agent's key.
+mod catalogue;
 mod motion;
 
+use catalogue::{Entry, KINDS};
 use motion::KeyState;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -17,91 +25,45 @@ use std::time::{Duration, Instant};
 use violet::{
     device,
     faceplate::{
-        self as fp, art,
-        parts::{self, Tone, FULL, H},
+        self as fp, art, interactions,
+        parts::{self, Row, Tone, FULL, H, W},
         spring::{self as springs, Motion},
-        tokens::{self, gesture, layout, size, space, spring},
+        tokens::{self, gesture, layout, size, space, spring, Spring},
         Hold, Typography,
     },
     keyboard::{self, Key, Keyboard},
     Canvas, Color, Fonts, Rect, Screen,
 };
 
-#[derive(Clone)]
-struct Entry {
-    id: String,
-    title: String,
-    picture: String,
-    installed: bool,
-}
-
+/// The catalogue as the handset has it now: what is here and what the image's manifests say.
 fn catalog() -> Vec<Entry> {
-    let mut entries = Vec::new();
-    for row in fs::read_to_string("/apps/.home")
-        .unwrap_or_default()
-        .lines()
-    {
-        let Some((id, title)) = row.split_once('\t') else {
-            continue;
-        };
-        if id.is_empty()
-            || id == "home"
-            || id == "store"
-            || id.starts_with('.')
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            continue;
-        }
-        if !entries.iter().any(|entry: &Entry| entry.id == id) {
-            entries.push(Entry {
-                id: id.into(),
-                title: title.into(),
-                picture: id.into(),
-                installed: true,
-            })
-        }
-    }
-    entries.sort_by_key(|e| e.title.to_lowercase());
-    let mut catalog = Vec::new();
-    for (title, picture, ids) in [
-        ("Weather", "weather", &["weather"][..]),
-        ("Browser", "browser", &["ladybird", "browser"][..]),
-        ("Camera", "camera", &["obskura", "camera"][..]),
-        ("Messages", "messages", &["buzz", "messages"][..]),
-        ("Calendar", "calendar", &["calendar"][..]),
-    ] {
-        let entry = entries
-            .iter()
-            .position(|e| ids.contains(&e.id.as_str()) || e.title.eq_ignore_ascii_case(title));
-        let mut item = entry.map(|i| entries.remove(i)).unwrap_or_else(|| Entry {
-            id: picture.into(),
-            title: title.into(),
-            picture: picture.into(),
-            installed: false,
-        });
-        item.title = title.into();
-        item.picture = picture.into();
-        catalog.push(item);
-    }
-    catalog.extend(entries);
-    catalog
+    let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
+    catalogue::build(&read("/apps/.home"), &read("/apps/.manifests"))
 }
 
-/// The entries a search shows: those whose name holds what is typed, the earlier it stands
-/// in the name the higher (`draw` in store.js); then those found by their identifier only.
-fn narrowed<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return entries.iter().collect();
+/// An application's picture in a box `side` square at (x, y): the system's, or for an
+/// application of the catalogue the system has no picture of, the 16 by 16 dots extra.js
+/// draws for it, held the way the system holds an owner's own picture (nine dots at 32 and
+/// under, read at every 16/9th place; cut in pixels in the pixel theme).
+fn picture(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, color: Color) {
+    let look = fp::look();
+    let Some(rows) = catalogue::rule_picture(name).filter(|_| look.own_icon(name).is_none()) else {
+        fp::picture(cv, name, frame, x, y, side, (Hold::Grid, Hold::Grid), color, None);
+        return;
+    };
+    let settings = &look.settings;
+    let pixel = settings.is("iconTheme", "pixel");
+    let join = match settings.get("join") {
+        "chosen" => art::join_chosen(name),
+        other => other,
+    };
+    let how = fp::Dots { shape: if pixel { "pixel" } else { settings.get("dots") }, join: if pixel { "" } else { join }, hold: (Hold::Grid, Hold::Grid), live: None, alpha: 1.0 };
+    let (grid, cols): (Vec<u32>, usize) = if side <= size::ICON_LG { (fp::own_small(&rows).to_vec(), 9) } else { (rows.iter().map(|&r| u32::from(r)).collect(), 16) };
+    if pixel && settings.is("pixelGrid", "fine") {
+        fp::matrix(cv, &fp::fine_grid(&grid, cols), 2 * cols - 1, x, y, side, color, how);
+    } else {
+        fp::matrix(cv, &grid, cols, x, y, side, color, how);
     }
-    let mut found: Vec<(usize, &Entry)> = entries
-        .iter()
-        .filter_map(|e| e.title.to_lowercase().find(&q).or_else(|| e.id.contains(&q).then_some(usize::MAX)).map(|at| (at, e)))
-        .collect();
-    found.sort_by_key(|(at, _)| *at);
-    found.into_iter().map(|(_, e)| e).collect()
 }
 
 /// What the owner typed as a GitHub address, as "owner/repository"; None if it is not one.
@@ -114,6 +76,23 @@ fn repository(address: &str) -> Option<String> {
     let parts: Vec<_> = repo.split('/').collect();
     let sound = |p: &&str| !p.is_empty() && *p != "." && *p != ".." && p.bytes().all(|v| v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_'));
     (parts.len() == 2 && parts.iter().all(sound)).then(|| repo.to_string())
+}
+
+/// A long address as the reference's browser sets it in a caption: where the whole does not
+/// fit, it breaks after the last hyphen (or else slash) that leaves a first line that fits.
+/// (`parts::wrap` breaks only at spaces; a line ended by `\n` stands alone in `parts::list`.)
+fn break_address(text: &str, fits: impl Fn(&str) -> bool) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while !fits(rest) {
+        let after = |mark: char| rest.char_indices().filter(move |(_, c)| *c == mark).map(|(i, _)| i + 1).filter(|&i| i < rest.len() && fits(&rest[..i])).last();
+        let Some(at) = after('-').or_else(|| after('/')) else { break };
+        out.push_str(&rest[..at]);
+        out.push('\n');
+        rest = &rest[at..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The tool that draws the reference's scenes on the Mac (tools/faceplate_scenes_store.py)
@@ -137,6 +116,9 @@ fn since(start: Instant) -> f32 {
 
 // ---------------------------------------------------------------- measures (store.js, screen.js)
 
+/// The design's sign for a figure that is missing (store.js: `e.size || '–'`).
+const MISSING: &str = "\u{2013}";
+
 /// The square the picture and the key each stand in, and what lies between picture, name and key.
 const SQUARE: f32 = space::S40;
 const BETWEEN: f32 = space::S12;
@@ -155,10 +137,64 @@ fn screen() -> &'static tokens::Profile {
     &tokens::device::HANDSET
 }
 
-/// Where the search field stands, and where the window of the list begins under it (Round 23,
-/// the pattern's head: the title, 8, the field, 16).
-fn head() -> (f32, f32) {
-    (parts::head_follows(false), parts::head_foot(false, size::CONTROL_MD))
+/// Where the search field stands, where the kinds stand under it, and where the window of the
+/// list begins (Round 23, the pattern's head: the title, 8, the field; round 25: 8, the kinds
+/// pinned with it, 16).
+fn head() -> (f32, f32, f32) {
+    let field = parts::head_follows(false);
+    let kinds = field + size::CONTROL_MD + layout::STACK_SM;
+    (field, kinds, parts::head_foot(false, kinds + size::CONTROL_MD - field))
+}
+
+/// How long the notice that a game has arrived stands (store.js `os.notify`, 1800 ms).
+const NOTICE: Duration = Duration::from_millis(1800);
+
+/// The column of a bar's place in Top, and the gap after it.
+const PLACE: f32 = space::S16;
+
+// ---------------------------------------------------------------- the page of one application
+
+/// Where the parts of a page stand, from the top of what scrolls on it (store.js `inspect`):
+/// its window begins under the bar of the back key; the picture 8 into it.
+fn page_top() -> f32 {
+    parts::title_top(true)
+}
+
+/// The picture of an application on its page (`fp-dots size="xl"`).
+const HERO: f32 = space::S96;
+
+/// A box of one figure: its name in fine print over the figure, 12 round them.
+fn fact_h() -> f32 {
+    layout::PAD + fp::t().fine.line + space::S4 + fp::t().title.line + layout::PAD
+}
+
+/// The page of one application, coming in from the right (`pane` in os/pane.js) or there.
+struct Page {
+    id: String,
+    /// How far right of its place the page stands.
+    at: Motion,
+    spring: &'static Spring,
+    /// It was sent away: it goes on to the right and is gone.
+    leaving: bool,
+    scroll: f32,
+    list: fp::scroll::Scroller,
+    /// How far what scrolls reaches, as last drawn.
+    content: f32,
+}
+
+impl Page {
+    /// A page that comes in from `from` (the right edge, or where one on its way out stood).
+    fn new(id: &str, from: f32) -> Self {
+        let mut at = Motion::at(from);
+        at.to(0.0, 0.0);
+        Self { id: id.into(), at, spring: &interactions::push::SPRING, leaving: false, scroll: 0.0, list: fp::scroll::Scroller::new(1.0, 0.0), content: 0.0 }
+    }
+
+    /// Thrown pages keep the finger's speed on the spring a throw has.
+    fn send(&mut self, to: f32, velocity: f32) {
+        self.spring = if velocity.abs() > interactions::push::FLICK { &interactions::push::THROWN } else { &interactions::push::SPRING };
+        self.at.to(to, velocity);
+    }
 }
 
 /// A key a module high as the reference's `fp-button size="key"` draws it: the word in the
@@ -275,17 +311,36 @@ enum Target {
     Scrim,
     Ask,
     Dismiss,
+    /// One of the kinds under the search field.
+    Kind(usize),
+    /// On a page: its back key, Get, the agent's key, the strip at its left edge that draws
+    /// it back, and the rest of it.
+    PageBack,
+    PageGet,
+    PageAsk,
+    PageGrip,
+    PageBody,
 }
 
 struct Down {
     target: Target,
     x: f32,
     y: f32,
-    /// Where the sheet stood.
+    /// Where the sheet stood, or the page.
     sheet: f32,
     dragged: bool,
     /// The last places of the finger, for its speed when it lifts.
-    trail: Vec<(Instant, f32)>,
+    trail: Vec<(Instant, f32, f32)>,
+}
+
+impl Down {
+    /// The finger's speed when it lifts, across and down, in px a second.
+    fn speed(&self, now: Instant, x: f32, y: f32) -> (f32, f32) {
+        self.trail.first().filter(|(at, ..)| now > *at).map_or((0.0, 0.0), |(at, fx, fy)| {
+            let dt = now.duration_since(*at).as_secs_f32();
+            ((x - fx) / dt, (y - fy) / dt)
+        })
+    }
 }
 
 struct Store {
@@ -324,6 +379,15 @@ struct Store {
     building: Option<Instant>,
     /// The words the build bar's film started for.
     built_for: String,
+    /// The kind chosen under the search field (`KINDS`), and where its thumb stands.
+    kind: usize,
+    thumb: Motion,
+    /// The page of one application, if one is open or on its way.
+    page: Option<Page>,
+    /// Where the page is drawn while it moves over the list.
+    shot: Option<Canvas>,
+    /// A game that has arrived is in the Arcade, and a notice says so (its name, until when).
+    notice: Option<(String, Instant)>,
 }
 
 impl Store {
@@ -352,6 +416,11 @@ impl Store {
             landed: HashMap::new(),
             building: None,
             built_for: String::new(),
+            kind: catalogue::TOP,
+            thumb: Motion::at(catalogue::TOP as f32),
+            page: None,
+            shot: None,
+            notice: None,
         }
     }
 
@@ -365,22 +434,33 @@ impl Store {
             self.suggestion = self
                 .entries
                 .iter()
-                .find(|entry| !entry.installed && entry.id == id)
+                .find(|entry| !entry.installed && (entry.key == id || entry.id == id))
                 .cloned();
         }
         if self.suggestion.is_some() {
             self.typing = None;
+            self.page = None;
+        }
+        // a page of an application that is no longer in the catalogue closes
+        if self.page.as_ref().is_some_and(|p| !self.entries.iter().any(|e| e.key == p.id)) {
+            self.page = None;
         }
         self.mark_build();
     }
 
     /// What was asked for and is on the handset now has arrived: its fetch is over, and the
     /// fill lets go, the check mark draws itself and the picture takes its ink from this moment.
+    /// (Asking, fetching and landing go by the catalogue's name, `key`: an application may
+    /// arrive under a name of its own.)
     fn arrivals(&mut self) {
-        let here: Vec<String> = self.entries.iter().filter(|e| e.installed && self.asked.contains(&e.id)).map(|e| e.id.clone()).collect();
+        let here: Vec<String> = self.entries.iter().filter(|e| e.installed && self.asked.contains(&e.key)).map(|e| e.key.clone()).collect();
         for id in here {
             self.asked.remove(&id);
             self.fetching.remove(&id);
+            // a game goes to the Arcade (round 25); the Arcade holds it from here
+            if let Some(game) = self.entries.iter().find(|e| e.key == id && e.game()) {
+                self.notice = Some((game.title.clone(), Instant::now() + NOTICE));
+            }
             self.landed.insert(id, Instant::now());
         }
     }
@@ -395,8 +475,25 @@ impl Store {
         self.on_keys = false;
     }
 
+    /// What the list shows: the search's finds, or the chosen kind.
     fn results(&self) -> Vec<&Entry> {
-        narrowed(&self.entries, &self.query)
+        catalogue::shown(&self.entries, &self.query, self.kind).0
+    }
+
+    /// The bars carry their place (Top, not searching).
+    fn ranked(&self) -> bool {
+        catalogue::shown(&self.entries, &self.query, self.kind).1
+    }
+
+    /// The entry whose page is open.
+    fn page_entry(&self) -> Option<&Entry> {
+        let id = &self.page.as_ref()?.id;
+        self.entries.iter().find(|e| &e.key == id)
+    }
+
+    /// The page takes the touches: it is open or coming, not on its way out.
+    fn on_page(&self) -> bool {
+        self.page.as_ref().is_some_and(|p| !p.leaving)
     }
 
     /// Nothing matches what is typed: the row that offers to have it built is shown.
@@ -417,7 +514,7 @@ impl Store {
     }
 
     fn state(&self, entry: &Entry) -> KeyState {
-        KeyState::of(entry.installed, self.fetching.contains_key(&entry.id), self.landed.get(&entry.id).map(|at| since(*at)))
+        KeyState::of(entry.installed, self.fetching.contains_key(&entry.key), self.landed.get(&entry.key).map(|at| since(*at)))
     }
 
     // ---------------------------------------------------------------- where things stand
@@ -445,7 +542,45 @@ impl Store {
 
     /// Where the window of the list begins and ends.
     fn window(&self) -> (f32, f32) {
-        (head().1, self.add_key().0 - layout::SEAM)
+        (head().2, self.add_key().0 - layout::SEAM)
+    }
+
+    /// The deck of a page: its top, Get's width, and where the agent's square key begins
+    /// (`.st-get`: Get across what is left of the square, a seam apart).
+    fn page_deck(&self) -> (f32, f32, f32) {
+        let h = Self::key_h();
+        let get_w = FULL - layout::SEAM - h;
+        (self.foot() - h, get_w, layout::MARGIN + get_w + layout::SEAM)
+    }
+
+    /// The window of what scrolls on a page: under the bar of its back key, over its deck.
+    fn page_window(&self) -> (f32, f32) {
+        (page_top(), self.page_deck().0 - layout::SEAM)
+    }
+
+    fn page_most_scroll(&self) -> f32 {
+        let (top, foot) = self.page_window();
+        self.page.as_ref().map_or(0.0, |p| (p.content + layout::STACK_LG - (foot - top)).max(0.0))
+    }
+
+    fn page_hit(&self, x: f32, y: f32) -> Target {
+        if parts::back_hit(x, y) {
+            return Target::PageBack;
+        }
+        let (deck, get_w, ask_x) = self.page_deck();
+        if (deck..deck + Self::key_h()).contains(&y) {
+            if (layout::MARGIN..layout::MARGIN + get_w).contains(&x) {
+                return Target::PageGet;
+            }
+            if (ask_x..layout::MARGIN + FULL).contains(&x) {
+                return Target::PageAsk;
+            }
+        }
+        // the strip at the left edge draws the page back (os/pane.js, the grip)
+        if x < space::S20 {
+            return Target::PageGrip;
+        }
+        Target::PageBody
     }
 
     fn rows(&self) -> usize {
@@ -517,7 +652,10 @@ impl Store {
                 Target::Sheet
             };
         }
-        let (field, _) = head();
+        if self.on_page() {
+            return self.page_hit(x, y);
+        }
+        let (field, kinds, _) = head();
         let (top, foot) = self.window();
         let (add_top, add_h) = self.add_key();
         if !across {
@@ -525,6 +663,9 @@ impl Store {
         }
         if (field..field + size::CONTROL_MD).contains(&y) {
             return if !self.query.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) { Target::Clear } else { Target::Search };
+        }
+        if (kinds..kinds + size::CONTROL_MD).contains(&y) {
+            return Target::Kind(parts::segment_at(x, layout::MARGIN, FULL, KINDS.len()));
         }
         if y >= add_top && y < add_top + add_h {
             return Target::Add;
@@ -566,14 +707,32 @@ impl Store {
 
     /// Fetch an application that is not on the handset: the Agent is asked to find or build it.
     fn fetch(&mut self, entry: &Entry) {
-        if entry.installed || self.fetching.contains_key(&entry.id) {
+        if entry.installed || self.fetching.contains_key(&entry.key) {
             return;
         }
-        self.fetching.insert(entry.id.clone(), Instant::now());
+        self.fetching.insert(entry.key.clone(), Instant::now());
         if self.ask(&format!("Find or build the {} application for this phone", entry.title)) {
-            self.asked.insert(entry.id.clone());
+            self.asked.insert(entry.key.clone());
         } else {
-            self.fetching.remove(&entry.id);
+            self.fetching.remove(&entry.key);
+        }
+    }
+
+    /// Open the page of one application: it comes in from the right on the spring pages move on.
+    fn inspect(&mut self, id: &str) {
+        if self.page.as_ref().is_some_and(|p| !p.leaving) {
+            return;
+        }
+        self.typing = None;
+        let from = self.page.as_ref().map_or(W, |p| p.at.value);
+        self.page = Some(Page::new(id, from));
+    }
+
+    /// Send the page away to the right, with the speed of the finger that drew it back if one did.
+    fn close_page(&mut self, velocity: f32) {
+        if let Some(page) = self.page.as_mut() {
+            page.leaving = true;
+            page.send(W, velocity);
         }
     }
 
@@ -653,12 +812,46 @@ impl Store {
             }
             Target::Row(i) | Target::RowKey(i) => {
                 let Some(entry) = self.results().get(i).map(|e| (*e).clone()) else { return };
-                if entry.installed {
+                let state = self.state(&entry);
+                if matches!(target, Target::RowKey(_)) {
+                    if entry.installed {
+                        self.open(&entry.id);
+                    } else {
+                        self.fetch(&entry);
+                    }
+                } else if entry.installed && state == KeyState::Open {
                     self.open(&entry.id);
-                } else if matches!(target, Target::RowKey(_)) {
+                } else {
+                    // anywhere but its key: its page, from the right
+                    self.inspect(&entry.key);
+                }
+            }
+            Target::Kind(i) => {
+                if i != self.kind {
+                    self.kind = i;
+                    let velocity = self.thumb.velocity;
+                    self.thumb.to(i as f32, velocity);
+                    self.scroll = 0.0;
+                    self.list.set(0.0);
+                    self.mark_build();
+                }
+            }
+            Target::PageBack => self.close_page(0.0),
+            Target::PageGet => {
+                let Some(entry) = self.page_entry().cloned() else { return };
+                if entry.installed {
+                    // (a game opens over the Arcade there; the Arcade is its own application)
+                    self.open(&entry.id);
+                } else {
                     self.fetch(&entry);
                 }
             }
+            Target::PageAsk => {
+                if let Some(entry) = self.page_entry().cloned() {
+                    self.ask(&format!("Tell me about {}", entry.title));
+                }
+            }
+            Target::PageGrip | Target::PageBody => {}
             Target::SheetField => {
                 if self.typing != Some(Field::Address) {
                     self.typing = Some(Field::Address);
@@ -703,12 +896,15 @@ impl Store {
         match kind {
             TOUCH_DOWN => {
                 let target = self.hit(x, y);
-                self.pressed = matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss).then_some(target);
-                if let Target::RowKey(i) = target {
-                    // only a key that does something answers a touch
-                    if self.results().get(i).is_some_and(|e| self.state(e) == KeyState::Busy) {
-                        self.pressed = None;
-                    }
+                self.pressed = matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk).then_some(target);
+                // only a key that does something answers a touch
+                let busy = match target {
+                    Target::RowKey(i) => self.results().get(i).is_some_and(|e| self.state(e) == KeyState::Busy),
+                    Target::PageGet => self.page_entry().is_some_and(|e| self.state(e) == KeyState::Busy),
+                    _ => false,
+                };
+                if busy {
+                    self.pressed = None;
                 }
                 // a list still moving is caught where it is: that touch presses nothing
                 let t_us = fp::scroll::stamp(self.stamp, now);
@@ -725,17 +921,41 @@ impl Store {
                         self.pressed = None;
                     }
                 }
-                self.down = Some(Down { target: if caught { Target::List } else { target }, x, y, sheet: self.sheet.value, dragged: caught, trail: vec![(now, y)] });
+                let (page_top, page_foot) = self.page_window();
+                let page_most = self.page_most_scroll();
+                let mut from = self.sheet.value;
+                if let Some(page) = self.page.as_mut().filter(|_| matches!(target, Target::PageBody | Target::PageGrip)) {
+                    from = page.at.value;
+                    if target == Target::PageBody {
+                        // what scrolls on a page is caught as the list is
+                        page.list.resize(page_foot - page_top, page_most);
+                        if !page.list.moving() {
+                            page.list.set(page.scroll);
+                        }
+                        if page.list.down(y, t_us, now) {
+                            page.scroll = page.list.offset();
+                            caught = true;
+                        }
+                    }
+                }
+                let target = match (caught, target) {
+                    (true, Target::PageBody) => Target::PageBody,
+                    (true, _) => Target::List,
+                    (false, t) => t,
+                };
+                self.down = Some(Down { target, x, y, sheet: from, dragged: caught, trail: vec![(now, x, y)] });
                 self.pressed.is_some() || caught
             }
             TOUCH_MOVE => {
                 let travel = self.sheet_travel();
                 let t_us = fp::scroll::stamp(self.stamp, now);
                 let Some(down) = self.down.as_mut() else { return false };
-                down.trail.push((now, y));
+                down.trail.push((now, x, y));
                 let window = Duration::from_millis(gesture::VELOCITY_WINDOW as u64);
-                down.trail.retain(|(at, _)| now.duration_since(*at) <= window);
-                if !down.dragged && (y - down.y).abs() > gesture::SLOP {
+                down.trail.retain(|(at, ..)| now.duration_since(*at) <= window);
+                // the strip at a page's left edge is drawn across; everything else up and down
+                let moved = if down.target == Target::PageGrip { x - down.x } else { y - down.y };
+                if !down.dragged && moved.abs() > gesture::SLOP {
                     down.dragged = true;
                 }
                 let away = (x - down.x).hypot(y - down.y) > tokens::press::CANCEL_DISTANCE;
@@ -744,7 +964,12 @@ impl Store {
                     redraw = true;
                 }
                 if !down.dragged {
-                    self.list.sample(y, t_us);
+                    // only what scrolls under the finger keeps its samples (not the page's grip)
+                    match (down.target, self.page.as_mut()) {
+                        (Target::PageBody, Some(page)) => page.list.sample(y, t_us),
+                        (Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build, _) => self.list.sample(y, t_us),
+                        _ => {}
+                    }
                     return redraw;
                 }
                 match down.target {
@@ -760,6 +985,21 @@ impl Store {
                         self.sheet.set(if to < 0.0 { springs::rubberband(to, travel) } else { to });
                         true
                     }
+                    Target::PageGrip => {
+                        // the page follows the finger to the right; to the left of its place it resists
+                        let to = down.sheet + x - down.x;
+                        if let Some(page) = self.page.as_mut() {
+                            page.at.set(if to < 0.0 { springs::rubberband(to, W) } else { to });
+                        }
+                        true
+                    }
+                    Target::PageBody => {
+                        if let Some(page) = self.page.as_mut() {
+                            page.list.moved(y, t_us);
+                            page.scroll = page.list.offset();
+                        }
+                        true
+                    }
                     _ => redraw,
                 }
             }
@@ -770,15 +1010,28 @@ impl Store {
                     // let go: the list goes on, or comes back from past an end
                     self.list.up(fp::scroll::stamp(self.stamp, now), now);
                 }
+                if let (Target::PageBody, Some(page)) = (down.target, self.page.as_mut()) {
+                    page.list.up(fp::scroll::stamp(self.stamp, now), now);
+                }
                 if !down.dragged {
                     if (x - down.x).hypot(y - down.y) <= gesture::SLOP {
                         self.tap(down.target);
                     }
                     return true;
                 }
+                if down.target == Target::PageGrip {
+                    // let go: the page leaves if where its momentum points is past half the screen
+                    let velocity = down.speed(now, x, y).0;
+                    let gone = self.page.as_ref().is_some_and(|p| p.at.value + springs::project(velocity, gesture::DECELERATION_FAST) > W * interactions::push::DISMISS);
+                    if gone {
+                        self.close_page(velocity);
+                    } else if let Some(page) = self.page.as_mut() {
+                        page.send(0.0, velocity);
+                    }
+                }
                 if matches!(down.target, Target::Sheet | Target::SheetField | Target::SheetKey) {
                     // let go: it leaves if where its momentum points is past half its way
-                    let velocity = down.trail.first().filter(|(at, _)| now > *at).map_or(0.0, |(at, from)| (y - from) / now.duration_since(*at).as_secs_f32());
+                    let velocity = down.speed(now, x, y).1;
                     let travel = self.sheet_travel();
                     if self.sheet.value + springs::project(velocity, gesture::DECELERATION_FAST) > travel * gesture::DISMISS_FRACTION {
                         self.hide_sheet(velocity);
@@ -819,8 +1072,32 @@ impl Store {
         } else if !self.down.as_ref().is_some_and(|d| d.dragged) {
             self.scroll = self.scroll.clamp(0.0, self.most_scroll());
         }
+        // the thumb of the kinds glides to the one chosen
+        self.thumb.advance(now, &spring::SNAP, 0.002);
+        // the page: on its way in or out, and what scrolls on it
+        let (page_top, page_foot) = self.page_window();
+        let page_most = self.page_most_scroll();
+        let dragging = self.down.as_ref().is_some_and(|d| d.dragged);
+        let mut paging = false;
+        if let Some(page) = self.page.as_mut() {
+            page.at.advance(now, page.spring, 0.05);
+            page.list.resize(page_foot - page_top, page_most);
+            if page.list.moving() {
+                page.list.step(now);
+                page.scroll = page.list.offset();
+            } else if !dragging {
+                page.scroll = page.scroll.clamp(0.0, page_most);
+            }
+            paging = page.at.moving() || page.list.moving();
+        }
+        if self.page.as_ref().is_some_and(|p| p.leaving && !p.at.moving()) {
+            self.page = None;
+        }
+        if self.notice.as_ref().is_some_and(|(_, until)| now >= *until && held_ms().is_none()) {
+            self.notice = None;
+        }
         let clocks = held_ms().is_none() && (!self.fetching.is_empty() || !self.landed.is_empty() || self.building.is_some());
-        thrown || self.keyboard.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
+        thrown || paging || self.notice.is_some() || self.thumb.moving() || self.keyboard.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
     }
 
     /// The keyboard's own time: delete repeats while it is held, the letter above the finger goes.
@@ -867,10 +1144,14 @@ impl Store {
         let (top, foot) = self.window();
         let x = layout::MARGIN;
         let h = row_h();
-        let heading = fp::t().heading;
-        let name_x = x + BETWEEN + SQUARE + BETWEEN;
-        let name_w = FULL - 2.0 * (BETWEEN + SQUARE + BETWEEN);
+        let (heading, fine) = (fp::t().heading, fp::t().fine);
+        // in Top a bar has its place at the left, in a column of its own (`data-rank`)
+        let ranked = self.ranked();
+        let place = if ranked { PLACE + BETWEEN } else { 0.0 };
+        let picture_x = x + BETWEEN + place;
+        let name_x = picture_x + SQUARE + BETWEEN;
         let key_x = x + FULL - BETWEEN - SQUARE;
+        let name_w = key_x - BETWEEN - name_x;
         let inset = (SQUARE - size::ICON_LG) / 2.0;
         let outer = cv.clip();
         let window = outer.intersect(fp::bounds(x, top, FULL, foot - top));
@@ -889,9 +1170,9 @@ impl Store {
             let row = fp::bounds(x, y, FULL, h);
             fp::plate(cv, row, bx.key);
             let state = self.state(entry);
-            let landing = self.landed.get(&entry.id).map(|at| since(*at));
+            let landing = self.landed.get(&entry.key).map(|at| since(*at));
             // what filled the bar: growing while it is fetched, cut away toward the key when it has come
-            let filled = match (self.fetching.get(&entry.id), landing.and_then(motion::wipe)) {
+            let filled = match (self.fetching.get(&entry.key), landing.and_then(motion::wipe)) {
                 (Some(began), _) => Some((0.0, motion::fill(since(*began)), 1.0)),
                 (None, Some((cut, tone))) => Some((cut, 1.0, tone)),
                 _ => None,
@@ -913,13 +1194,26 @@ impl Store {
                 (Some(ms), Some((fps, frames))) => motion::film_once(fps, frames.len(), ms as f64),
                 _ => 0,
             };
-            fp::picture(cv, &entry.picture, frame, x + BETWEEN + inset, y + (h - size::ICON_LG) / 2.0, size::ICON_LG, (Hold::Grid, Hold::Grid), ink, None);
-            f.label(cv, heading, &f.fit(heading, &entry.title, name_w), name_x, y + (h - heading.line) / 2.0, bx.ink_1);
+            if ranked {
+                let data = fp::t().data;
+                f.label_mid(cv, data, &(i + 1).to_string(), x + BETWEEN, x + BETWEEN + PLACE, y + (h - data.line) / 2.0, bx.ink_3);
+            }
+            picture(cv, &entry.picture, frame, picture_x + inset, y + (h - size::ICON_LG) / 2.0, size::ICON_LG, ink);
+            // its name, and under it in fine print who made it (in Top the design's count of
+            // fetches stands there; the handset has none, so the name stands alone)
+            match catalogue::under_name(entry, ranked) {
+                Some(line) => {
+                    let name_y = y + (h - heading.line - fine.line) / 2.0;
+                    parts::clip(cv, f, heading, &entry.title, name_x, name_y, name_w, bx.ink_1);
+                    parts::clip(cv, f, fine, &line, name_x, name_y + heading.line, name_w, bx.ink_2);
+                }
+                None => parts::clip(cv, f, heading, &entry.title, name_x, y + (h - heading.line) / 2.0, name_w, bx.ink_1),
+            }
             let drawn = match (state, landing) {
                 (KeyState::Done, Some(ms)) => motion::check(ms),
                 _ => 1.0,
             };
-            let spun = self.fetching.get(&entry.id).map_or(0.0, |began| since(*began));
+            let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
             self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, state, drawn, self.pressed == Some(Target::RowKey(i)), spun);
         }
         cv.set_clip(outer);
@@ -941,7 +1235,7 @@ impl Store {
         f.label(cv, name, &entry.title, layout::INSET, y, g.ink_1);
         f.label(cv, name, "not built yet", layout::INSET, y + name.line, g.ink_3);
         y -= layout::STACK_LG + space::S96;
-        fp::application_picture(cv, &entry.picture, 0, layout::INSET, y, space::S96, g.ink_1);
+        picture(cv, &entry.picture, 0, layout::INSET, y, HERO, g.ink_1);
         let h = Self::key_h();
         block_key(cv, f, ask_x, keys, ask_w, h, "Ask the agent", Some("mic"), false, Tone::Strong, self.pressed == Some(Target::Ask));
         block_key(cv, f, drop_x, keys, layout::MARGIN + FULL - drop_x, h, "", Some("trash"), false, Tone::Accent, self.pressed == Some(Target::Dismiss));
@@ -989,14 +1283,159 @@ impl Store {
         cv.set_clip(clip);
     }
 
-    fn draw(&self, cv: &mut Canvas, f: &Typography, old: &Fonts) {
+    /// The page of one application (store.js `inspect`): the back key; its picture large over
+    /// its name and who made it; three boxes of figures; a box with a line about it; what it
+    /// may use, its kind and where it comes from; at the foot Get and the agent's key.
+    /// Returns how far what scrolls reaches, from the top of its window.
+    fn draw_page(&self, cv: &mut Canvas, f: &Typography, entry: &Entry, scroll: f32) -> f32 {
+        let (g, bx, t) = (fp::g(), fp::b(), fp::t());
+        parts::ground(cv);
+        let (top, foot) = self.page_window();
+        let outer = cv.clip();
+        cv.set_clip(outer.intersect(fp::bounds(0.0, top, W, foot - top)));
+        let x = layout::MARGIN;
+        let mut y = top + space::S8 - scroll;
+        picture(cv, &entry.picture, 0, layout::INSET, y, HERO, g.ink_1);
+        y += HERO + layout::STACK_MD;
+        // the name over who made it (`fp-heading` primary and secondary)
+        let name = t.readout_sm;
+        parts::clip(cv, f, name, &entry.title, layout::INSET, y, FULL - 2.0 * layout::PAD, g.ink_1);
+        y += name.line;
+        if let Some(maker) = &entry.maker {
+            parts::clip(cv, f, name, &format!("by {maker}"), layout::INSET, y, FULL - 2.0 * layout::PAD, g.ink_3);
+            y += name.line;
+        }
+        y += layout::STACK_MD;
+        // fetched, size, version: the handset has none of these figures, and where a figure is
+        // missing the design prints its own sign for it
+        let fact_w = (FULL - 2.0 * layout::SEAM) / 3.0;
+        for (i, label) in ["fetched", "size", "version"].iter().enumerate() {
+            let fx = x + i as f32 * (fact_w + layout::SEAM);
+            fp::plate(cv, fp::bounds(fx, y, fact_w, fact_h()), bx.key);
+            f.label(cv, t.fine, label, fx + layout::PAD, y + layout::PAD, bx.ink_2);
+            f.label(cv, t.title, MISSING, fx + layout::PAD, y + layout::PAD + t.fine.line + space::S4, bx.ink_1);
+        }
+        y += fact_h() + layout::STACK_MD;
+        // a line about it
+        if let Some(line) = &entry.line {
+            let lines = parts::wrap(f, t.body, line, FULL - 2.0 * layout::PAD_LG);
+            let h = 2.0 * layout::PAD_LG + lines.len() as f32 * t.body.line;
+            fp::plate(cv, fp::bounds(x, y, FULL, h), bx.key);
+            for (n, text) in lines.iter().enumerate() {
+                f.label(cv, t.body, text, x + layout::PAD_LG, y + layout::PAD_LG + n as f32 * t.body.line, bx.ink_1);
+            }
+            y += h + layout::STACK_MD;
+        }
+        // what of the phone it may use, its kind, where it comes from
+        let mut rows: Vec<Row> = entry.uses.iter().map(|cap| catalogue::use_row(cap)).map(|(icon, label)| Row::new(label).icon(icon)).collect();
+        if let Some(kind) = entry.kind {
+            rows.push(Row::new("Kind").value(kind.name()));
+        }
+        if let Some(from) = &entry.from {
+            // what a row with its icon leaves for its words (fp-row: 16, the icon, 12, the words, 16)
+            let room = FULL - 2.0 * layout::PAD_LG - size::ICON_MD - space::S12;
+            rows.push(Row::new("From").caption(break_address(from, |part| f.width(t.caption, part) <= room)).icon("link"));
+        }
+        let label = if entry.uses.is_empty() { "It uses nothing of the phone" } else { "It may use" };
+        y = parts::group_label(cv, f, label, x, y, FULL);
+        if !rows.is_empty() {
+            y = *parts::list(cv, f, x, y, FULL, &rows, None).last().unwrap_or(&y);
+        }
+        let reach = y + scroll - top;
+        cv.set_clip(outer);
+        parts::scroll_window(cv, x, top, FULL, foot - top, scroll);
+        parts::back(cv, self.pressed == Some(Target::PageBack));
+        // the deck: Get (strong; the spinner while it is fetched, then Open) and the agent's key
+        let (deck, get_w, ask_x) = self.page_deck();
+        let h = Self::key_h();
+        let state = self.state(entry);
+        if state == KeyState::Busy {
+            block_key(cv, f, x, deck, get_w, h, "", None, false, Tone::Strong, false);
+            let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
+            spinner(cv, x + get_w / 2.0, deck + h / 2.0, size::ICON_MD, motion::spin(spun), bx.on_strong, bx.strong);
+        } else {
+            let (word, glyph) = if entry.installed { ("Open", "arrow-up-right") } else { ("Get", "download") };
+            block_key(cv, f, x, deck, get_w, h, word, Some(glyph), false, Tone::Strong, self.pressed == Some(Target::PageGet));
+        }
+        block_key(cv, f, ask_x, deck, h, h, "", Some("mic"), false, Tone::Accent, self.pressed == Some(Target::PageAsk));
+        if !self.message.is_empty() {
+            self.draw_message(cv, f, foot);
+        }
+        fp::home_indicator(cv);
+        reach
+    }
+
+    /// Something could not be done: said on the strong surface, its foot at `foot`.
+    fn draw_message(&self, cv: &mut Canvas, f: &Typography, foot: f32) {
+        let (h, label) = (size::CONTROL_MD, fp::t().label);
+        let y = foot - h;
+        fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, h), fp::b().strong);
+        f.label(cv, label, &f.fit(label, &self.message, FULL - 2.0 * layout::PAD_LG), layout::MARGIN + layout::PAD_LG, y + (h - label.line) / 2.0, fp::b().on_strong);
+    }
+
+    /// The screen: the Store, and over it the page of an application as far as it has come
+    /// in from the right; what lies under gives way by 0.3 of the page's travel (`push`).
+    fn draw(&mut self, cv: &mut Canvas, f: &Typography, old: &Fonts) {
+        self.draw_screen(cv, f, old);
+        if let Some((name, _)) = &self.notice {
+            parts::notice(cv, f, name, "is in the Arcade", None, false, parts::NOTICE_TOP);
+        }
+    }
+
+    fn draw_screen(&mut self, cv: &mut Canvas, f: &Typography, old: &Fonts) {
+        let Some((at, scroll)) = self.page.as_ref().map(|p| (p.at.value, p.scroll)) else {
+            self.draw_store(cv, f, old);
+            return;
+        };
+        let Some(entry) = self.page_entry().cloned() else {
+            self.draw_store(cv, f, old);
+            return;
+        };
+        let off = (fp::px(at).max(0) as usize).min(cv.w);
+        if off == 0 {
+            let reach = self.draw_page(cv, f, &entry, scroll);
+            if let Some(page) = self.page.as_mut() {
+                page.content = reach;
+            }
+            return;
+        }
+        self.draw_store(cv, f, old);
+        let mut shot = self.shot.take().unwrap_or_else(|| Canvas::new(violet::W, violet::H));
+        let reach = self.draw_page(&mut shot, f, &entry, scroll);
+        if let Some(page) = self.page.as_mut() {
+            page.content = reach;
+        }
+        let shift = ((cv.w - off) as f32 * interactions::push::UNDER).round() as usize;
+        for row in 0..cv.h.min(shot.h) {
+            let (to, from) = (row * cv.w, row * shot.w);
+            if shift > 0 {
+                cv.px.copy_within(to + shift..to + shift + off, to);
+            }
+            cv.px[to + off..to + cv.w].copy_from_slice(&shot.px[from..from + cv.w - off]);
+        }
+        self.shot = Some(shot);
+    }
+
+    fn draw_store(&self, cv: &mut Canvas, f: &Typography, old: &Fonts) {
         parts::ground(cv);
         if let Some(entry) = &self.suggestion {
             self.draw_suggestion(cv, f, entry);
             return;
         }
         parts::title(cv, f, "Store", false);
-        parts::search(cv, f, layout::MARGIN, head().0, FULL, "Search applications", &self.query, self.typing == Some(Field::Search));
+        let (field, kinds, _) = head();
+        parts::search(cv, f, layout::MARGIN, field, FULL, "Search applications", &self.query, self.typing == Some(Field::Search));
+        // the kinds: the trough and its thumb are the system's; their words are set here in the
+        // inks of the boxes the trough belongs to. (parts::segmented prints the words not chosen in
+        // the ground's second ink, which vanishes on the trough where ground and boxes are far
+        // apart, as in colours-inverse-store; the reference prints them in the boxes' second ink.)
+        parts::segmented(cv, f, layout::MARGIN, kinds, FULL, &[""; KINDS.len()], self.thumb.value, self.kind, false);
+        let (bx, label) = (fp::b(), fp::t().label);
+        let cell = (FULL - 2.0 * space::S4) / KINDS.len() as f32;
+        for (i, word) in KINDS.iter().enumerate() {
+            let left = layout::MARGIN + space::S4 + i as f32 * cell;
+            f.label_mid(cv, label, word, left, left + cell, kinds + (size::CONTROL_MD - label.line) / 2.0, if i == self.kind { bx.ink_1 } else { bx.ink_2 });
+        }
         self.draw_rows(cv, f);
         // while the sheet is up the large key under it is out of sight; it is back the moment
         // the sheet starts to leave
@@ -1006,11 +1445,7 @@ impl Store {
         }
         if !self.message.is_empty() && !self.sheet_shown {
             // something could not be done: said on the strong surface, over the foot of the list
-            let (_, window_foot) = self.window();
-            let (h, label) = (size::CONTROL_MD, fp::t().label);
-            let y = window_foot - h;
-            fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, h), fp::b().strong);
-            f.label(cv, label, &f.fit(label, &self.message, FULL - 2.0 * layout::PAD_LG), layout::MARGIN + layout::PAD_LG, y + (h - label.line) / 2.0, fp::b().on_strong);
+            self.draw_message(cv, f, self.window().1);
         }
         if self.typing.is_none() {
             fp::home_indicator(cv)
@@ -1097,30 +1532,14 @@ mod tests {
     use super::*;
     use violet::faceplate::look::{settings_from, wear};
 
-    fn entry(id: &str, title: &str, installed: bool) -> Entry {
-        Entry { id: id.into(), title: title.into(), picture: id.into(), installed }
-    }
-
-    fn five() -> Vec<Entry> {
-        [("weather", "Weather"), ("browser", "Browser"), ("camera", "Camera"), ("messages", "Messages"), ("calendar", "Calendar")]
-            .into_iter()
-            .map(|(id, title)| entry(id, title, false))
-            .collect()
-    }
-
+    /// The design's catalogue with nothing of it on the handset, as the reference shows it.
     fn store() -> Store {
         wear(settings_from(&[]));
-        Store { entries: five(), ..Store::new() }
+        Store { entries: catalogue::build("", ""), ..Store::new() }
     }
 
-    #[test]
-    fn typing_narrows_the_list_the_earlier_match_first() {
-        let all = five();
-        let names = |q: &str| narrowed(&all, q).iter().map(|e| e.title.as_str()).collect::<Vec<_>>();
-        assert_eq!(names(""), ["Weather", "Browser", "Camera", "Messages", "Calendar"]);
-        assert_eq!(names("ca"), ["Camera", "Calendar"]);
-        assert_eq!(names("e"), ["Weather", "Messages", "Camera", "Calendar", "Browser"]);
-        assert!(names("tides").is_empty());
+    fn index(s: &Store, id: &str) -> usize {
+        s.entries.iter().position(|e| e.id == id).unwrap()
     }
 
     #[test]
@@ -1134,21 +1553,71 @@ mod tests {
     }
 
     #[test]
+    fn a_long_address_breaks_after_a_hyphen_as_the_reference_sets_it() {
+        // handoff/screens/store-page.json: "github.com/wonderdawg/violetos-" over "moonlander"
+        let fits = |n: usize| move |s: &str| s.chars().count() <= n;
+        let from = "github.com/wonderdawg/violetos-moonlander";
+        assert_eq!(break_address(from, fits(40)), "github.com/wonderdawg/violetos-\nmoonlander");
+        assert_eq!(break_address(from, fits(41)), from, "what fits stays on one line");
+        // with no hyphen that fits it breaks after a slash, and a word too long for any line is left whole
+        assert_eq!(break_address(from, fits(25)), "github.com/wonderdawg/\nvioletos-moonlander");
+        assert_eq!(break_address(from, fits(12)), "github.com/\nwonderdawg/\nvioletos-\nmoonlander");
+        assert_eq!(break_address("abcdefgh", fits(4)), "abcdefgh");
+    }
+
+    #[test]
+    fn an_application_that_arrives_under_its_own_name_lands_and_its_page_stays() {
+        let mut s = store();
+        // Browser is asked for from its page; it arrives as `ladybird`
+        let b = index(&s, "browser");
+        s.tap(Target::Row(b));
+        s.fetching.insert("browser".into(), Instant::now());
+        s.asked.insert("browser".into());
+        s.entries = catalogue::build("ladybird\tLadybird\n", "");
+        s.arrivals();
+        assert!(s.landed.contains_key("browser") && s.asked.is_empty() && s.fetching.is_empty());
+        let page = s.page_entry().expect("its page is still there");
+        assert_eq!((page.id.as_str(), page.installed), ("ladybird", true), "Get is Open now, and opens it by its own name");
+        assert_eq!(s.state(&page.clone()), KeyState::Done);
+    }
+
+    #[test]
     fn the_parts_stand_where_the_reference_measures_them() {
         let s = store();
-        // handoff/screens/store.json (Round 23): the field 98, the first row 162, the key 707 × 81
-        assert_eq!(head(), (98.0, 162.0));
+        // handoff/screens/store.json (round 25): the field 98, the kinds 154, the first bar 218,
+        // the key 707 × 81
+        assert_eq!(head(), (98.0, 154.0, 218.0));
         assert_eq!(s.add_key(), (707.0, 81.0));
-        assert_eq!(s.window(), (162.0, 703.0));
-        assert_eq!(s.row_top(1), 230.0);
-        assert_eq!(s.most_scroll(), 0.0, "five rows fit");
-        // the key's square and its target at the end of the row
-        assert_eq!(s.hit(316.0, 194.0), Target::RowKey(0));
-        assert_eq!(s.hit(290.0, 164.0), Target::RowKey(0));
-        assert_eq!(s.hit(200.0, 194.0), Target::Row(0));
-        assert_eq!(s.hit(200.0, 228.0), Target::List, "the seam between two rows");
+        assert_eq!(s.window(), (218.0, 703.0));
+        assert_eq!(s.row_top(1), 286.0);
+        assert!(s.most_scroll() > 0.0, "fourteen bars do not fit");
+        // the key's square and its target at the end of the bar
+        assert_eq!(s.hit(316.0, 250.0), Target::RowKey(0));
+        assert_eq!(s.hit(290.0, 220.0), Target::RowKey(0));
+        assert_eq!(s.hit(200.0, 250.0), Target::Row(0));
+        assert_eq!(s.hit(200.0, 284.0), Target::List, "the seam between two bars");
         assert_eq!(s.hit(200.0, 122.0), Target::Search);
         assert_eq!(s.hit(200.0, 750.0), Target::Add);
+        // the kinds: five cells across the trough
+        assert_eq!(s.hit(40.0, 178.0), Target::Kind(0));
+        assert_eq!(s.hit(114.0, 178.0), Target::Kind(1));
+        assert_eq!(s.hit(330.0, 178.0), Target::Kind(4));
+    }
+
+    #[test]
+    fn a_kind_narrows_the_list_and_a_search_looks_through_everything() {
+        let mut s = store();
+        assert!(s.ranked());
+        assert_eq!(s.results().len(), 14);
+        s.tap(Target::Kind(1));
+        assert_eq!((s.kind, s.ranked()), (1, false));
+        assert_eq!(s.results()[0].title, "Moon Lander");
+        assert_eq!(s.results().len(), 7);
+        assert_eq!(s.thumb.value, 0.0, "the thumb glides there");
+        s.query = "ca".into();
+        assert_eq!(s.results().iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Camera", "Calendar"]);
+        s.tap(Target::Clear);
+        assert_eq!(s.results().len(), 7, "the kind is kept under a search");
     }
 
     #[test]
@@ -1193,8 +1662,8 @@ mod tests {
         s.query = "tides".into();
         assert!(s.offers_build());
         assert_eq!(s.rows(), 1);
-        assert_eq!(s.hit(40.0, 200.0), Target::Build);
-        assert_eq!(s.hit(320.0, 200.0), Target::Build);
+        assert_eq!(s.hit(40.0, 250.0), Target::Build);
+        assert_eq!(s.hit(320.0, 250.0), Target::Build);
         assert_eq!(s.hit(40.0, 300.0), Target::List);
     }
 
@@ -1217,23 +1686,115 @@ mod tests {
     #[test]
     fn a_fetch_is_remembered_until_the_application_is_here() {
         let mut s = store();
+        let b = index(&s, "browser");
         s.fetching.insert("browser".into(), Instant::now());
         s.asked.insert("browser".into());
-        assert_eq!(s.state(&s.entries[1].clone()), KeyState::Busy);
+        assert_eq!(s.state(&s.entries[b].clone()), KeyState::Busy);
         // the agent takes the screen: the bar is at rest again, the asking is kept
         s.leave();
-        assert_eq!(s.state(&s.entries[1].clone()), KeyState::Get);
+        assert_eq!(s.state(&s.entries[b].clone()), KeyState::Get);
         assert!(s.asked.contains("browser"));
         // nothing has come yet: nothing lands
         s.arrivals();
         assert!(s.landed.is_empty());
         // the application is on the handset when the Store is seen again: it lands, once
-        s.entries[1].installed = true;
+        s.entries[b].installed = true;
         s.arrivals();
         assert!(s.landed.contains_key("browser") && s.asked.is_empty());
-        assert_eq!(s.state(&s.entries[1].clone()), KeyState::Done, "for a moment the key shows the check mark");
+        assert_eq!(s.state(&s.entries[b].clone()), KeyState::Done, "for a moment the key shows the check mark");
         s.landed.clear();
         s.arrivals();
         assert!(s.landed.is_empty(), "an application that was here before does not land again");
+    }
+
+    #[test]
+    fn a_game_that_arrives_is_in_the_arcade_and_a_notice_says_so() {
+        let mut s = store();
+        for id in ["moonlander", "weather"] {
+            s.asked.insert(id.into());
+            let i = index(&s, id);
+            s.entries[i].installed = true;
+        }
+        s.arrivals();
+        assert_eq!(s.notice.as_ref().map(|(name, _)| name.as_str()), Some("Moon Lander"));
+        // nothing is said of Weather: on the handset Home shows only what is built for it
+        s.notice = None;
+        s.asked.insert("weather".into());
+        s.arrivals();
+        assert!(s.notice.is_none());
+    }
+
+    #[test]
+    fn a_bar_away_from_its_key_opens_the_page_of_what_is_not_here() {
+        let mut s = store();
+        // Weather is the first bar and not on the handset
+        s.tap(Target::Row(0));
+        let page = s.page.as_ref().expect("its page");
+        assert_eq!(page.id, "weather");
+        assert_eq!((page.at.value, page.leaving), (W, false), "it comes from the right edge");
+        assert!(s.on_page());
+        // while it is open the touches are the page's
+        assert_eq!(s.hit(28.0, 60.0), Target::PageBack);
+        assert_eq!(s.hit(100.0, 740.0), Target::PageGet);
+        assert_eq!(s.hit(300.0, 740.0), Target::PageAsk);
+        assert_eq!(s.hit(8.0, 400.0), Target::PageGrip);
+        assert_eq!(s.hit(200.0, 400.0), Target::PageBody);
+        // back: it leaves to the right, and the list takes the touches again at once
+        s.tap(Target::PageBack);
+        assert!(s.page.as_ref().unwrap().leaving && !s.on_page());
+        assert_eq!(s.hit(200.0, 250.0), Target::Row(0));
+        // a bar's key fetches and opens no page
+        s.page = None;
+        let entry = s.entries[0].clone();
+        s.tap(Target::RowKey(0));
+        assert!(s.page.is_none());
+        assert!(s.fetching.contains_key(&entry.id) || !s.message.is_empty());
+    }
+
+    #[test]
+    fn an_application_that_is_here_opens_and_has_no_page() {
+        let mut s = store();
+        let w = index(&s, "weather");
+        s.entries[w].installed = true;
+        s.tap(Target::Row(0));
+        assert!(s.page.is_none());
+    }
+
+    #[test]
+    fn the_deck_of_a_page_stands_where_the_reference_measures_it() {
+        let mut s = store();
+        // handoff/screens/store-page.json: Get 12, 707, 251 × 81; the agent's key 267, 707, 81 × 81
+        assert_eq!(s.page_deck(), (707.0, 251.0, 267.0));
+        assert_eq!(s.page_window(), (100.0, 703.0));
+        assert_eq!(fact_h(), 64.0);
+        // the page scrolls only when what it holds is longer than its window
+        s.page = Some(Page::new("weather", 0.0));
+        s.page.as_mut().unwrap().content = 300.0;
+        assert_eq!(s.page_most_scroll(), 0.0);
+        s.page.as_mut().unwrap().content = 700.0;
+        assert_eq!(s.page_most_scroll(), 700.0 + layout::STACK_LG - 603.0);
+    }
+
+    #[test]
+    fn a_page_drawn_back_past_half_the_screen_leaves_and_short_of_it_returns() {
+        let mut s = store();
+        s.page = Some(Page::new("weather", 0.0));
+        let down = |s: &mut Store, x: f32| s.touch(device::TOUCH_DOWN, (x * fp::SCALE) as i32, 800);
+        let mv = |s: &mut Store, x: f32| s.touch(device::TOUCH_MOVE, (x * fp::SCALE) as i32, 800);
+        let up = |s: &mut Store, x: f32| s.touch(device::TOUCH_UP, (x * fp::SCALE) as i32, 800);
+        down(&mut s, 8.0);
+        mv(&mut s, 60.0);
+        assert!((s.page.as_ref().unwrap().at.value - 52.0).abs() < 0.01, "it follows the finger");
+        std::thread::sleep(Duration::from_millis(120));
+        mv(&mut s, 61.0);
+        std::thread::sleep(Duration::from_millis(120));
+        up(&mut s, 61.0);
+        assert!(!s.page.as_ref().unwrap().leaving, "a short, slow draw lets it come back");
+        s.page = Some(Page::new("weather", 0.0));
+        down(&mut s, 8.0);
+        mv(&mut s, 150.0);
+        mv(&mut s, 250.0);
+        up(&mut s, 250.0);
+        assert!(s.page.as_ref().unwrap().leaving, "drawn past half the screen it goes");
     }
 }

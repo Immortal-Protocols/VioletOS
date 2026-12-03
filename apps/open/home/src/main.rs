@@ -3,9 +3,11 @@ mod bento;
 mod clock;
 mod edit;
 mod foot;
+mod games;
 mod glide;
 mod pull;
 mod sheet;
+mod tile;
 mod tremble;
 mod ui;
 
@@ -225,7 +227,8 @@ fn open_agent_draft(request: &str) -> std::io::Result<()> {
 fn bin_now(home: &mut bento::Home, s: &mut ui::State, installed: &[ui::App], visit: usize, swallow: &mut Option<glide::Swallow>) {
     if let Some(sw) = swallow.take() {
         if !sw.closed {
-            home.layout.hidden.insert(sw.id);
+            // (a game goes back to being only in the Arcade: edit.rs `take_off`)
+            home.layout.take_off(&sw.id);
             if let Err(err) = home.layout.save() {
                 println!("home: layout save: {err}")
             }
@@ -448,6 +451,8 @@ fn main() {
                         if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
                     }
                 }
+                // the games their owner put on Home in the Arcade (or took off) since
+                home.layout.games=games::read();
                 let restore=violet::sys("get home.restore");
                 if home.layout.hidden.remove(&restore){if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}}
                 if !matches!(restore.trim(),""|"empty"|"-") && !restore.starts_with("error"){let _=violet::sys("set home.restore -");}
@@ -1008,7 +1013,7 @@ fn main() {
                     let from = gliding.as_ref().map_or_else(|| home.rects(&s.apps), |g| g.rects(&home, &s, now));
                     // (a finger already down on a tile keeps that tile, by name, as the indices shift)
                     let held = drag.as_ref().and_then(|d| d.tile).and_then(|i| s.apps.get(i)).map(|a| a.name.clone());
-                    home.layout.hidden.insert(sw.id.clone());
+                    home.layout.take_off(&sw.id);
                     if let Err(err) = home.layout.save() { println!("home: layout save: {err}") }
                     s.apps = home.layout.visible(&installed, visit);
                     if let Some(d) = drag.as_mut() {

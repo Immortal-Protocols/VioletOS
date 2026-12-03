@@ -118,6 +118,24 @@ def looks(repo, tokens):
     (OUT / "looks.rs").write_text("\n".join(lines))
 
 
+def registered_icons(repo):
+    """(id, sixteen rows of '#' and '.') for each one-line `registerDotIcon('id', EXPR);` in
+    the reference's applications, EXPR evaluated by node (it uses only Array and Math)."""
+    import subprocess
+    out = []
+    for js in sorted((repo / "os/apps").glob("*.js")):
+        for line in js.read_text().splitlines():
+            m = re.match(r"\s*registerDotIcon\('([\w-]+)',\s*(.*)\);\s*$", line)
+            if not m:
+                continue
+            rows = json.loads(subprocess.run(["node", "-e", f"console.log(JSON.stringify({m.group(2)}))"],
+                                             capture_output=True, text=True, check=True).stdout)
+            if len(rows) != 16 or any(len(r) != 16 or set(r) - {"#", "."} for r in rows):
+                raise SystemExit(f"{js.name}: registerDotIcon('{m.group(1)}') is not 16 rows of 16")
+            out.append((m.group(1), rows))
+    return out
+
+
 def art(repo):
     data = repo / "handoff/data"
     dots = json.loads((data / "dots.json").read_text())
@@ -128,6 +146,12 @@ def art(repo):
     for name, film in dots["icons"].items():
         frames = ",\n            ".join(masks(rows) for rows in film["frames"])
         lines.append(f'        "{name}" => ({float(film["fps"])}, &[\n            {frames},\n        ]),')
+    # pictures an application registers itself (round 25: the Arcade, Community, Meld:
+    # registerDotIcon(id, rows) in os/apps/*.js) are not in handoff/data/dots.json: their rows
+    # are worked out in the reference's own code, so node evaluates that one expression
+    for name, rows in registered_icons(repo):
+        if name not in dots["icons"]:
+            lines.append(f'        "{name}" => (0.0, &[\n            {masks(rows)},\n        ]),')
     lines += ["        _ => return None,", "    })", "}"]
     for label, dataset in [("small", dots["small"]["icons"]), ("symbol", icons["icons"])]:
         lines += ["", "#[rustfmt::skip]", f"pub fn {label}(name: &str) -> Option<&'static [u16; 9]> {{", "    Some(match name {"]

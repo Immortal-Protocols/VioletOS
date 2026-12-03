@@ -546,16 +546,315 @@ pub fn key_tones(tone: Tone, pressed: bool) -> (Option<Color>, Color) {
     }
 }
 
+// ---------------------------------------------------------------- the accent key (round 25)
+//
+// os/os.css at a4d9ef6, `accentKey`: plain is the accent, flat. grain (in use) is the accent
+// lit from its top left corner, a gradient at 135° (the accent mixed 18 % with white, itself at
+// 40 %, mixed 10 % with black at the bottom right), with one tile of grey noise laid over it in
+// soft light (`feTurbulence fractalNoise`, base frequency 1.1, two octaves, stitched, turned
+// grey by `feColorMatrix`). live: the tile steps to another place eight times a second. On
+// every accent key and on the key of the bar that offers the agent: the one place in the
+// system with a gradient and a texture.
+
+/// The side of the tile of grain, in logical pixels (`background-size: 96px`).
+pub const GRAIN_TILE: f32 = 96.0;
+/// The noise: `baseFrequency`, per logical pixel, and `numOctaves`.
+const GRAIN_FREQUENCY: f64 = 1.1;
+const GRAIN_OCTAVES: usize = 2;
+/// The noise made grey: each of red, green and blue becomes 1.5 × (r + g + b) − 1.75.
+const GRAIN_GAIN: f32 = 1.5;
+const GRAIN_BIAS: f32 = -1.75;
+/// The light: the accent mixed with white at the top left, where the accent itself stands
+/// along the way, and the accent mixed with black at the bottom right.
+const GRAIN_LIGHT: f32 = 0.18;
+const GRAIN_MIDDLE: f32 = 0.40;
+const GRAIN_DEEP: f32 = 0.10;
+/// live (`@keyframes os-grain`, 0.5 s in four steps): where the tile stands, in logical pixels,
+/// and how long it stands there.
+pub const GRAIN_PLACES: [(f32, f32); 4] = [(0.0, 0.0), (37.0, 11.0), (13.0, 43.0), (51.0, 29.0)];
+pub const GRAIN_STEP_MS: u64 = 125;
+
+/// The noise of `feTurbulence` as the SVG specification gives it in code (Filter Effects,
+/// "feTurbulence"): seed 0, stitched to a tile. Deterministic, so every key has the same grain.
+struct Turbulence {
+    lattice: [usize; 2 * 256 + 2],
+    gradient: [[[f64; 2]; 2 * 256 + 2]; 4],
+}
+
+impl Turbulence {
+    fn new(seed: i64) -> Self {
+        const M: i64 = 2147483647;
+        let random = |s: i64| {
+            let r = 16807 * (s % 127773) - 2836 * (s / 127773);
+            if r <= 0 { r + M } else { r }
+        };
+        let mut seed = if seed <= 0 { -(seed % (M - 1)) + 1 } else { seed };
+        if seed > M - 1 {
+            seed = M - 1;
+        }
+        let mut t = Self { lattice: [0; 514], gradient: [[[0.0; 2]; 514]; 4] };
+        for k in 0..4 {
+            for i in 0..256 {
+                t.lattice[i] = i;
+                for j in 0..2 {
+                    seed = random(seed);
+                    t.gradient[k][i][j] = ((seed % 512) - 256) as f64 / 256.0;
+                }
+                let s = (t.gradient[k][i][0].powi(2) + t.gradient[k][i][1].powi(2)).sqrt();
+                t.gradient[k][i][0] /= s;
+                t.gradient[k][i][1] /= s;
+            }
+        }
+        for i in (1..256).rev() {
+            seed = random(seed);
+            let j = (seed % 256) as usize;
+            t.lattice.swap(i, j);
+        }
+        for i in 0..258 {
+            t.lattice[256 + i] = t.lattice[i];
+            for k in 0..4 {
+                t.gradient[k][256 + i] = t.gradient[k][i];
+            }
+        }
+        t
+    }
+
+    /// `noise2`, stitched: the lattice wraps after `size` cells, which it reaches at `wrap`
+    /// (both counted from the specification's offset of 4096).
+    fn noise(&self, channel: usize, x: f64, y: f64, size: i64, wrap: i64) -> f64 {
+        let (tx, ty) = (x + PERLIN_N, y + PERLIN_N);
+        let lattice = |t: f64| {
+            let (mut b0, mut b1) = (t as i64, t as i64 + 1);
+            // (wrapped before the lattice is masked, as browsers do it: the specification's
+            // own code masks first and so never stitches)
+            if b0 >= wrap {
+                b0 -= size;
+            }
+            if b1 >= wrap {
+                b1 -= size;
+            }
+            ((b0 & 255) as usize, (b1 & 255) as usize)
+        };
+        let ((bx0, bx1), (by0, by1)) = (lattice(tx), lattice(ty));
+        let (rx0, ry0) = (tx - tx.trunc(), ty - ty.trunc());
+        let (rx1, ry1) = (rx0 - 1.0, ry0 - 1.0);
+        let (i, j) = (self.lattice[bx0], self.lattice[bx1]);
+        let (b00, b10, b01, b11) = (self.lattice[i + by0], self.lattice[j + by0], self.lattice[i + by1], self.lattice[j + by1]);
+        let curve = |t: f64| t * t * (3.0 - 2.0 * t);
+        let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
+        let (sx, sy) = (curve(rx0), curve(ry0));
+        let g = &self.gradient[channel];
+        let a = lerp(sx, rx0 * g[b00][0] + ry0 * g[b00][1], rx1 * g[b10][0] + ry0 * g[b10][1]);
+        let b = lerp(sx, rx0 * g[b01][0] + ry1 * g[b01][1], rx1 * g[b11][0] + ry1 * g[b11][1]);
+        lerp(sy, a, b)
+    }
+
+    /// `turbulence` as fractal noise over a square tile `side` wide, at a point of it.
+    fn fractal(&self, channel: usize, x: f64, y: f64, side: f64) -> f64 {
+        // the frequency is moved to the nearer one that fits the tile a whole number of times
+        let (lo, hi) = ((side * GRAIN_FREQUENCY).floor() / side, (side * GRAIN_FREQUENCY).ceil() / side);
+        let frequency = if GRAIN_FREQUENCY / lo < hi / GRAIN_FREQUENCY { lo } else { hi };
+        let mut size = (side * frequency + 0.5) as i64;
+        let mut wrap = PERLIN_N as i64 + size;
+        let (mut vx, mut vy, mut ratio, mut sum) = (x * frequency, y * frequency, 1.0, 0.0);
+        for _ in 0..GRAIN_OCTAVES {
+            sum += self.noise(channel, vx, vy, size, wrap) / ratio;
+            vx *= 2.0;
+            vy *= 2.0;
+            ratio *= 2.0;
+            size *= 2;
+            wrap = 2 * wrap - PERLIN_N as i64;
+        }
+        sum
+    }
+}
+
+const PERLIN_N: f64 = 4096.0;
+
+/// The tile of grain in device pixels: one grey value (0 to 255) a pixel, row by row. Made
+/// once, the first time an accent key is drawn.
+fn grain_tile() -> &'static (usize, Vec<u8>) {
+    static TILE: std::sync::OnceLock<(usize, Vec<u8>)> = std::sync::OnceLock::new();
+    TILE.get_or_init(|| {
+        let noise = Turbulence::new(0);
+        let n = px(GRAIN_TILE) as usize;
+        let side = GRAIN_TILE as f64;
+        let mut tile = Vec::with_capacity(n * n);
+        for y in 0..n {
+            for x in 0..n {
+                // the middle of the device pixel, in the tile's own (logical) units
+                let (ux, uy) = ((x as f64 + 0.5) / SCALE as f64, (y as f64 + 0.5) / SCALE as f64);
+                let sum: f32 = (0..3).map(|c| (((noise.fractal(c, ux, uy, side) + 1.0) / 2.0) as f32).clamp(0.0, 1.0)).sum();
+                tile.push(((GRAIN_GAIN * sum + GRAIN_BIAS).clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+        (n, tile)
+    })
+}
+
+/// `soft-light` (Compositing and Blending): the backdrop `b` under the source `s`, both 0 to 255.
+/// A grey of one half leaves the backdrop as it is; lighter lightens it, darker darkens it.
+fn soft_light(s: f32, b: f32) -> f32 {
+    if s <= 0.5 {
+        b - (1.0 - 2.0 * s) * b * (1.0 - b)
+    } else {
+        let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() };
+        b + (2.0 * s - 1.0) * (d - b)
+    }
+}
+
+/// Every pair of a grain value and a channel of the gradient, blended: 256 × 256, made once.
+fn soft_light_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = Vec::with_capacity(256 * 256);
+        for s in 0..256 {
+            for b in 0..256 {
+                table.push((soft_light(s as f32 / 255.0, b as f32 / 255.0) * 255.0).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        table
+    })
+}
+
+/// Is the accent key grained in the look in use (grain or live).
+pub fn grained() -> bool {
+    !look().is("accentKey", "plain")
+}
+
+/// Does the grain move now (live, and motion not reduced): an application that shows an
+/// accent key then draws it again at every step (`grain_wait`, `grain_step`).
+pub fn grain_live() -> bool {
+    look().is("accentKey", "live") && !look().is("reduce", "on")
+}
+
+/// The clock of the live grain, in milliseconds since an accent key first asked for it.
+fn grain_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Which of `GRAIN_PLACES` the tile stands at now: always the first unless the grain is live.
+pub fn grain_step() -> usize {
+    if !grain_live() {
+        return 0;
+    }
+    ((grain_clock() / GRAIN_STEP_MS) % GRAIN_PLACES.len() as u64) as usize
+}
+
+/// How long until the live grain steps to its next place (None when it is still): an
+/// application that shows an accent key waits at most this long for its next event, then draws
+/// the key again if `grain_step` has changed. Steps keep to the clock, eight a second, however
+/// late an event wakes the application.
+pub fn grain_wait() -> Option<std::time::Duration> {
+    grain_live().then(|| std::time::Duration::from_millis(GRAIN_STEP_MS - grain_clock() % GRAIN_STEP_MS))
+}
+
+/// The three stops of the light along the key's diagonal: (where, red, green, blue).
+fn grain_stops(accent: Color) -> [(f32, [f32; 3]); 3] {
+    let ch = |c: Color, at: u32| ((c >> at) & 0xff) as f32;
+    let rgb = |f: &dyn Fn(f32) -> f32| [f(ch(accent, 16)), f(ch(accent, 8)), f(ch(accent, 0))];
+    [
+        (0.0, rgb(&|v| v * (1.0 - GRAIN_LIGHT) + 255.0 * GRAIN_LIGHT)),
+        (GRAIN_MIDDLE, rgb(&|v| v)),
+        (1.0, rgb(&|v| v * (1.0 - GRAIN_DEEP))),
+    ]
+}
+
+/// The surface of an accent key in `frame` (device pixels) with corners of `radius` (device
+/// pixels), as the look has it: flat in the accent when plain, lit and grained otherwise, the
+/// grain's tile at `step` of `GRAIN_PLACES` (from `grain_step`). The corners are those of
+/// `Canvas::round_rect`.
+pub fn accent_surface(cv: &mut Canvas, frame: Rect, radius: f32, step: usize) {
+    grain_surface(cv, frame, radius, b().accent, step);
+}
+
+/// `accent_surface` in an accent of another dress (the agent's window, whose roles are the
+/// look's `opposite`): the same light and grain over `accent`.
+pub fn grain_surface(cv: &mut Canvas, frame: Rect, radius: f32, accent: Color, step: usize) {
+    if !grained() {
+        cv.round_rect(frame, radius, accent);
+        return;
+    }
+    let area = frame.intersect(cv.clip());
+    if area.is_empty() {
+        return;
+    }
+    // the light runs at 135°: it depends on x + y only, so it is worked out once per diagonal,
+    // into a buffer kept from one key to the next (no allocation while a key is redrawn)
+    thread_local! {
+        static LIGHT: std::cell::RefCell<Vec<[u8; 3]>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let (w, h) = (frame.width(), frame.height());
+    let stops = grain_stops(accent);
+    LIGHT.with_borrow_mut(|light| {
+        light.clear();
+        light.extend((0..(w + h).max(1)).map(|d| {
+            // a pixel's middle, from the middle of the frame, along the gradient's line
+            let t = (0.5 + (d as f32 + 1.0 - (w + h) as f32 / 2.0) / (w + h) as f32).clamp(0.0, 1.0);
+            let ((t0, c0), (t1, c1)) = if t <= stops[1].0 { (stops[0], stops[1]) } else { (stops[1], stops[2]) };
+            let k = (t - t0) / (t1 - t0);
+            [0, 1, 2].map(|i| (c0[i] + (c1[i] - c0[i]) * k).round().clamp(0.0, 255.0) as u8)
+        }));
+        let (n, tile) = grain_tile();
+        let n = *n;
+        let table = soft_light_table();
+        let (ox, oy) = GRAIN_PLACES[step % GRAIN_PLACES.len()];
+        let (ox, oy) = (px(ox), px(oy));
+        // the corners, as `Canvas::round_rect` cuts them
+        let ri = (radius.ceil() as i32).min(w / 2).min(h / 2).max(0);
+        let radius = radius.min(ri as f32);
+        for y in area.y0..area.y1 {
+            let row = &tile[(y - frame.y0 - oy).rem_euclid(n as i32) as usize * n..][..n];
+            let corner_y = if y < frame.y0 + ri { Some(frame.y0 as f32 + radius) } else if y >= frame.y1 - ri { Some(frame.y1 as f32 - radius) } else { None };
+            // the tile's column and the diagonal of the first pixel, then one step at a time
+            let mut tx = (area.x0 - frame.x0 - ox).rem_euclid(n as i32) as usize;
+            let mut d = ((area.x0 - frame.x0) + (y - frame.y0)) as usize;
+            let line = y as usize * cv.w;
+            for x in area.x0..area.x1 {
+                let s = row[tx] as usize * 256;
+                let c = light[d];
+                let colour = 0xff00_0000 | (table[s + c[0] as usize] as u32) << 16 | (table[s + c[1] as usize] as u32) << 8 | table[s + c[2] as usize] as u32;
+                let corner_x = if x < frame.x0 + ri { Some(frame.x0 as f32 + radius) } else if x >= frame.x1 - ri { Some(frame.x1 as f32 - radius) } else { None };
+                match (corner_x, corner_y) {
+                    (Some(cx), Some(cy)) => {
+                        let e = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() - radius;
+                        cv.blend(x, y, colour, (0.5 - e).clamp(0.0, 1.0));
+                    }
+                    _ => cv.px[line + x as usize] = colour,
+                }
+                tx += 1;
+                if tx == n {
+                    tx = 0;
+                }
+                d += 1;
+            }
+        }
+    });
+}
+
+/// The plate of a key in a tone, as `key` draws it (the travel of a pressed key is the
+/// caller's): for every tone but the accent a plate in its fill; the accent key is
+/// `accent_surface`, pressed or not (in the reference the grain lies over the pressed tone too:
+/// a pressed accent key shows its travel). An application that draws its own key with
+/// `key_tones` takes its plate from here.
+pub fn key_plate(cv: &mut Canvas, frame: Rect, tone: Tone, pressed: bool) {
+    let (fill, _) = key_tones(tone, pressed);
+    match (tone, fill) {
+        (Tone::Accent, _) if grained() => accent_surface(cv, frame, look().corner.key * SCALE, grain_step()),
+        (_, Some(fill)) => super::plate(cv, frame, fill),
+        _ => {}
+    }
+}
+
 /// A key with a word, an icon, or both. A key one module high (a large key) sets its word in
 /// `title` (in `heading` when keys are compact); with `keys: split` the word stands at the
 /// left and the icon, a little smaller, at the right. A pressed key travels 2 px per edge.
 #[allow(clippy::too_many_arguments)]
 pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
-    let (fill, ink) = key_tones(tone, pressed);
+    let ink = key_tones(tone, pressed).1;
     let travel = if pressed { super::tokens::press::TRAVEL } else { 0.0 };
-    if let Some(fill) = fill {
-        super::plate(cv, bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
-    }
+    key_plate(cv, bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
     let large = h > size::CONTROL_LG || (h >= look().key && word.len() > 0 && h >= super::looks::COMPACT_KEY);
     let style = if h <= size::CONTROL_SM { t().caption } else if large { look().key_text() } else { t().label };
     let (pad, gap) = if h <= size::CONTROL_SM { (space::S12, space::S4) } else if h >= size::CONTROL_LG { (space::S24, space::S8) } else { (space::S20, space::S8) };
@@ -670,9 +969,9 @@ pub fn offer_frame(elapsed_ms: f64) -> usize {
 /// What a search that found nothing offers instead (os.offer in os/shell.js, .os-offer in
 /// os/os.css), in every application: one bar that hands the words to the agent, the whole of
 /// it the key. At the left the build picture playing, then the verb in ink-2 and the words in
-/// quotation marks in ink-1, at the right a key-well key with the arrow. `in_tray`: set into a
-/// box (Maps' tray), the bar is key-well and its key key. `pressed`: the small key takes
-/// recess; the bar does not move.
+/// quotation marks in ink-1, at the right the accent key with the arrow (round 25: whatever
+/// leads to the agent is in the accent). `in_tray`: set into a box (Maps' tray), the bar is
+/// key-well. `pressed`: the small key takes the pressed accent; the bar does not move.
 #[allow(clippy::too_many_arguments)]
 pub fn offer(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, verb: &str, words: &str, frame: usize, in_tray: bool, pressed: bool) {
     let bx = b();
@@ -686,9 +985,20 @@ pub fn offer(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, verb: &str
     let lead = f.width(heading, &format!("{verb} "));
     f.label(cv, heading, &f.fit(heading, &format!("\u{201c}{words}\u{201d}"), room - lead), text_x + lead, top, bx.ink_1);
     let (kx, ky) = (x + w - gap - square, y + (h - square) / 2.0);
-    plate(cv, bounds(kx, ky, square, square), if pressed { sunk() } else if in_tray { bx.key } else { bx.key_well });
+    offer_key(cv, bounds(kx, ky, square, square), pressed);
     let glyph = size::ICON_SM;
-    icon(cv, "arrow-right", kx + (square - glyph) / 2.0, ky + (square - glyph) / 2.0, glyph, bx.ink_1);
+    icon(cv, "arrow-right", kx + (square - glyph) / 2.0, ky + (square - glyph) / 2.0, glyph, bx.on_accent);
+}
+
+/// The bar's own key, which leads to the agent: in the accent, in every application and every
+/// theme, and grained as an accent key is (round 25, `.os-offer-key`); pressed it is the
+/// pressed accent, flat (`.os-offer:active .os-offer-key` sets the background whole).
+fn offer_key(cv: &mut Canvas, frame: Rect, pressed: bool) {
+    if pressed {
+        plate(cv, frame, b().accent_pressed);
+    } else {
+        accent_surface(cv, frame, look().corner.key * SCALE, grain_step());
+    }
 }
 
 /// The whole bar is its key.
@@ -807,8 +1117,16 @@ mod tests {
     use super::*;
     use crate::faceplate::look::{settings_from, wear};
 
+    /// The look is one for the whole process: a test of these parts that wears one holds this
+    /// meanwhile, so another does not change it under it.
+    static LOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn hold_look() -> std::sync::MutexGuard<'static, ()> {
+        LOOK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn a_notice_measures_as_the_reference_and_takes_the_tone_of_a_pressed_box() {
+        let _look = hold_look();
         crate::faceplate::look::wear(crate::faceplate::look::settings_from(&[]));
         let f = Typography::load();
         // handoff/screens/notice.json at 0.19: the plate 184 wide, the key 59.13 wide and 4 in
@@ -825,6 +1143,7 @@ mod tests {
 
     #[test]
     fn the_head_is_title_8_field_16_as_the_reference_measures_it() {
+        let _look = hold_look();
         wear(settings_from(&[]));
         // handoff/screens/settings.json at f0176a7: the field at 98, the first plate at 162
         assert_eq!(head_follows(false), 98.0);
@@ -835,6 +1154,7 @@ mod tests {
 
     #[test]
     fn a_group_label_is_a_caption_8_over_its_group() {
+        let _look = hold_look();
         wear(settings_from(&[]));
         let f = Typography::load();
         // handoff/screens/icons.json at f0176a7: "Applications" at 162, 16 high, its group at 186
@@ -845,6 +1165,7 @@ mod tests {
 
     #[test]
     fn the_search_field_is_a_shade_off_the_boxes() {
+        let _look = hold_look();
         // the light default: stone 50 where a box is #F3F2ED; the dark: stone 850 where a box is 800
         wear(settings_from(&[]));
         assert_eq!(field_tone(), b().key_pressed);
@@ -861,6 +1182,7 @@ mod tests {
     #[test]
     #[ignore]
     fn draw_a_scrolled_window() {
+        let _look = hold_look();
         let Ok(out) = std::env::var("VIOLET_DRAW_TO") else { return };
         let pairs: &[(&str, &str)] = match std::env::var("VIOLET_DRAW_LOOK").as_deref() {
             Ok("dark") => &[("appearance", "dark"), ("ground", "950"), ("box", "900")],
@@ -896,6 +1218,7 @@ mod tests {
     #[test]
     #[ignore]
     fn print_the_field_tone_of_chosen_colours() {
+        let _look = hold_look();
         // os/colours.js: key-field is the pressed step under light boxes, the well's under dark
         for pairs in [&[("ground", "100"), ("box", "0")][..], &[("appearance", "dark"), ("ground", "950"), ("box", "900")][..], &[("ground", "800"), ("box", "700")][..], &[("ground", "300"), ("box", "100")][..], &[("ground", "600"), ("box", "400")][..], &[("ground", "850"), ("box", "100")][..]] {
             wear(settings_from(pairs));
@@ -905,8 +1228,158 @@ mod tests {
         wear(settings_from(&[]));
     }
 
+    /// The mean of each channel over a part of a canvas.
+    fn mean(cv: &Canvas, r: Rect) -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let c = cv.get(x, y);
+                for (i, at) in [16, 8, 0].iter().enumerate() {
+                    sum[i] += ((c >> at) & 0xff) as f32;
+                }
+            }
+        }
+        sum.map(|s| s / (r.width() * r.height()) as f32)
+    }
+
+    #[test]
+    fn the_grain_is_one_stitched_tile_of_grey_noise_lying_about_the_middle() {
+        let (n, tile) = grain_tile();
+        assert_eq!((*n, tile.len()), (192, 192 * 192));
+        // the same every time (seed 0)
+        assert_eq!(Turbulence::new(0).fractal(1, 3.25, 7.5, 96.0), Turbulence::new(0).fractal(1, 3.25, 7.5, 96.0));
+        // grey about the middle, lightening and darkening
+        let mean = tile.iter().map(|&v| v as f32).sum::<f32>() / tile.len() as f32;
+        assert!((mean - 128.0).abs() < 20.0, "{mean}");
+        assert!(tile.iter().any(|&v| v < 64) && tile.iter().any(|&v| v > 192));
+        // stitched: the noise one tile further on is the noise here (the lattice wraps once:
+        // within the last cell of the next tile it no longer would, nor need it)
+        let t = Turbulence::new(0);
+        for (x, y) in [(0.25, 10.0), (40.5, 3.0), (90.0, 60.0)] {
+            assert!((t.fractal(0, x, y, 96.0) - t.fractal(0, x + 96.0, y, 96.0)).abs() < 1e-9);
+            assert!((t.fractal(2, x, y, 96.0) - t.fractal(2, x, y + 96.0, 96.0)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn soft_light_lightens_and_darkens_and_a_middle_grey_changes_nothing() {
+        for b in [0.1, 0.35, 0.8] {
+            assert!((soft_light(0.5, b) - b).abs() < 1e-6);
+            assert!(soft_light(0.9, b) > b && soft_light(0.1, b) < b);
+        }
+        assert_eq!(soft_light(1.0, 1.0), 1.0);
+        assert_eq!(soft_light(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn the_accent_key_is_lit_from_its_corner_and_grained_or_flat() {
+        let _look = hold_look();
+        let frame = Rect::new(20, 20, 692, 182);
+        // plain: the accent, flat, cut as any plate
+        wear(settings_from(&[("accentKey", "plain")]));
+        let accent = b().accent | 0xff00_0000;
+        let mut flat = Canvas::new(720, 200);
+        accent_surface(&mut flat, frame, 16.0, 0);
+        let mut plate = Canvas::new(720, 200);
+        plate.round_rect(frame, 16.0, accent);
+        assert!(flat.px.iter().eq(plate.px.iter()));
+        // grain (in use): lighter at the top left, deeper at the bottom right, the accent's hue
+        wear(settings_from(&[]));
+        assert!(grained() && !grain_live() && grain_step() == 0);
+        let mut cv = Canvas::new(720, 200);
+        accent_surface(&mut cv, frame, 16.0, 0);
+        let (tl, br) = (mean(&cv, Rect::new(30, 30, 130, 80)), mean(&cv, Rect::new(582, 122, 682, 172)));
+        assert!(tl.iter().sum::<f32>() > br.iter().sum::<f32>() + 60.0, "{tl:?} {br:?}");
+        let middle = mean(&cv, Rect::new(300, 80, 420, 120));
+        let ch = |c: Color, at: u32| ((c >> at) & 0xff) as f32;
+        assert!(middle[0] > middle[1] && middle[1] > middle[2] && (middle[0] - ch(accent, 16)).abs() < 30.0, "{middle:?}");
+        // the grain is in it: neighbours differ
+        let rough = (40..680).filter(|&x| cv.get(x, 100) != cv.get(x + 1, 100)).count();
+        assert!(rough > 500, "{rough}");
+        // the corners are cut as a plate's: outside them the ground stays, inside it is the key
+        assert_eq!(cv.get(20, 20), plate.get(20, 20));
+        assert_eq!(cv.get(21, 100) >> 24, 0xff);
+        assert_eq!(cv.get(19, 100), plate.get(19, 100));
+        // drawn only inside the clip
+        let mut clipped = Canvas::new(720, 200);
+        clipped.set_clip(Rect::new(0, 0, 360, 200));
+        accent_surface(&mut clipped, frame, 16.0, 0);
+        assert_eq!(clipped.get(400, 100), plate.get(0, 0));
+        assert_eq!(clipped.get(300, 100), cv.get(300, 100));
+        // another step of the live grain moves the tile, and not the light
+        let mut moved = Canvas::new(720, 200);
+        accent_surface(&mut moved, frame, 16.0, 1);
+        assert!(moved.get(300, 100) != cv.get(300, 100) || moved.get(301, 100) != cv.get(301, 100));
+        let m = mean(&moved, Rect::new(30, 30, 130, 80));
+        assert!((m[0] - tl[0]).abs() < 8.0);
+        wear(settings_from(&[]));
+    }
+
+    #[test]
+    fn every_accent_key_takes_the_grain_and_the_bar_that_offers_the_agent_too() {
+        let _look = hold_look();
+        wear(settings_from(&[]));
+        let f = Typography::load();
+        let accent = b().accent | 0xff00_0000;
+        // a key in the accent tone is the grained surface; other tones stay flat
+        let mut cv = Canvas::new(720, 300);
+        key(&mut cv, &f, 12.0, 10.0, 336.0, 64.0, "", None, Tone::Accent, false);
+        let mut surface = Canvas::new(720, 300);
+        accent_surface(&mut surface, bounds(12.0, 10.0, 336.0, 64.0), look().corner.key * SCALE, 0);
+        assert!(cv.px.iter().eq(surface.px.iter()));
+        let mut strong = Canvas::new(720, 300);
+        key(&mut strong, &f, 12.0, 10.0, 336.0, 64.0, "", None, Tone::Strong, false);
+        assert_eq!(strong.get(px(180.0), px(40.0)), b().strong | 0xff00_0000);
+        // the offer's own key: the accent, grained, the arrow in the print on the accent
+        let mut bar = Canvas::new(720, 300);
+        let (x, y, w) = (layout::MARGIN, 20.0, FULL);
+        offer(&mut bar, &f, x, y, w, "Build", "tides", 0, false, false);
+        let h = offer_height();
+        let (kx, ky) = (x + w - space::S12 - space::S40, y + (h - space::S40) / 2.0);
+        let mut key_alone = Canvas::new(720, 300);
+        accent_surface(&mut key_alone, bounds(kx, ky, space::S40, space::S40), look().corner.key * SCALE, 0);
+        assert_eq!(bar.get(px(kx + 3.0), px(ky + 3.0)), key_alone.get(px(kx + 3.0), px(ky + 3.0)));
+        // in the tray too
+        let mut tray = Canvas::new(720, 300);
+        offer(&mut tray, &f, x, y, w, "Build", "tides", 0, true, false);
+        assert_eq!(tray.get(px(kx + 3.0), px(ky + 3.0)), key_alone.get(px(kx + 3.0), px(ky + 3.0)));
+        // pressed, the pressed accent, flat
+        let mut held = Canvas::new(720, 300);
+        offer(&mut held, &f, x, y, w, "Build", "tides", 0, false, true);
+        assert_eq!(held.get(px(kx + 3.0), px(ky + 3.0)), b().accent_pressed | 0xff00_0000);
+        // and plain, the accent flat
+        wear(settings_from(&[("accentKey", "plain")]));
+        let mut plain = Canvas::new(720, 300);
+        offer(&mut plain, &f, x, y, w, "Build", "tides", 0, false, false);
+        assert_eq!(plain.get(px(kx + 3.0), px(ky + 3.0)), accent);
+        wear(settings_from(&[]));
+    }
+
+    #[test]
+    fn the_live_grain_steps_eight_times_a_second_unless_motion_is_reduced() {
+        let _look = hold_look();
+        assert_eq!(GRAIN_PLACES.len() as u64 * GRAIN_STEP_MS, 500);
+        wear(settings_from(&[("accentKey", "live")]));
+        assert!(grain_live());
+        let first = grain_step();
+        std::thread::sleep(std::time::Duration::from_millis(GRAIN_STEP_MS + 5));
+        assert_ne!(grain_step(), first);
+        // the wait runs to the next step of the clock, never longer than one step
+        let wait = grain_wait().unwrap();
+        assert!(wait > std::time::Duration::ZERO && wait <= std::time::Duration::from_millis(GRAIN_STEP_MS));
+        let before = grain_step();
+        std::thread::sleep(wait + std::time::Duration::from_millis(3));
+        assert_ne!(grain_step(), before);
+        wear(settings_from(&[("accentKey", "live"), ("reduce", "on")]));
+        assert!(!grain_live() && grain_step() == 0 && grain_wait().is_none());
+        wear(settings_from(&[]));
+        assert!(grain_wait().is_none());
+        wear(settings_from(&[]));
+    }
+
     #[test]
     fn the_four_cuts_of_the_switch_measure_as_the_handoff_says() {
+        let _look = hold_look();
         // ink 52 × 28 · tight 50 × 28 · slim 48 × 24 · soft 48 × 28 (HANDOFF 5.6)
         for (cut, size) in [("ink", (52.0, 28.0)), ("tight", (50.0, 28.0)), ("slim", (48.0, 24.0)), ("soft", (48.0, 28.0))] {
             wear(settings_from(&[("switchStyle", cut)]));

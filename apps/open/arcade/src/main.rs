@@ -1,2 +1,742 @@
-//! arcade: being ported from Faceplate round 25 (os/apps/arcade.js).
-fn main() {}
+//! The Arcade (Faceplate round 25, os/apps/arcade.js): where the games live.
+//!
+//!   the games     Home's own tiles (home/src/tile.rs): the game played last across the full
+//!                 width (4 × 2), the others half as wide (2 × 2). A touch opens the game
+//!   hold a game   the tiles tremble as on Home (home/src/tremble.rs) and each carries one key
+//!                 in its corner, where Home's size key is: a plus, "Add to Home". Touched, the
+//!                 game also has a tile on Home (`homeGames`, home/src/games.rs), the key is
+//!                 strong with a check and a notice says so; touched again it is taken off
+//!                 Home. Done, or a touch beside the tiles, ends it
+//!   make a game   the key at the foot, in the accent: the agent is asked
+//!
+//! Home's tiles, its tremble and the list of games are Home's files, taken in here as they are.
+#[path = "../../home/src/games.rs"]
+mod games;
+#[path = "../../home/src/tile.rs"]
+mod tile;
+#[path = "../../home/src/tremble.rs"]
+mod tremble;
+
+use std::time::{Duration, Instant};
+use violet::{
+    device,
+    faceplate::{
+        self as fp, look,
+        parts::{self, Tone, FULL, H},
+        scroll::Scroller,
+        tokens::{gesture, layout, size, space},
+        Typography,
+    },
+    keyboard, Canvas, Rect, Screen,
+};
+
+/// The game played last first, kept in the Arcade's own /data (`recentGames`).
+const RECENT: &str = "/data/arcade.recent";
+const RECENT_MAX: usize = 8;
+/// What the agent is asked by "Make a game".
+const MAKE: &str = "Make me a new game";
+/// How long the notice "is on Home as well" stands.
+const NOTICE: Duration = Duration::from_millis(1800);
+/// A column of the grid (Home's: four columns, 4 apart).
+const STEP: f32 = (FULL + layout::SEAM) / 4.0;
+
+// ---------------------------------------------------------------- where everything stands
+
+/// Where the tiles begin: 16 under the title (`fp-display flush`).
+fn top() -> f32 {
+    parts::head_foot(false, 0.0)
+}
+
+/// The key at the foot: its top and its height (a module, over the safe foot).
+fn deck() -> (f32, f32) {
+    let h = keyboard::key_height(look().key, 0.0);
+    (H - keyboard::foot(0.0) - h, h)
+}
+
+/// The window the tiles scroll in: from under the title to a seam over the key at the foot.
+fn window() -> (f32, f32) {
+    (top(), deck().0 - layout::SEAM)
+}
+
+/// The place of game `i` in the grid of four columns: the first across the width, the
+/// others half as wide, two by two. (column, row, columns, rows)
+fn cell(i: usize) -> (usize, usize, usize, usize) {
+    if i == 0 {
+        (0, 0, 4, 2)
+    } else {
+        let k = i - 1;
+        ((k % 2) * 2, 2 + (k / 2) * 2, 2, 2)
+    }
+}
+
+/// How high the tiles of `n` games are, with the 24 under them.
+fn content(n: usize) -> f32 {
+    if n == 0 {
+        return 0.0;
+    }
+    let rows = 2 + 2 * (n - 1).div_ceil(2);
+    rows as f32 * STEP - layout::SEAM + space::S24
+}
+
+/// Game `i`'s tile with the list scrolled by `scroll` (logical: x, y, width, height).
+fn tile_frame(i: usize, scroll: f32) -> (f32, f32, f32, f32) {
+    let (column, row, w, h) = cell(i);
+    (layout::MARGIN + column as f32 * STEP, top() + row as f32 * STEP - scroll, w as f32 * STEP - layout::SEAM, h as f32 * STEP - layout::SEAM)
+}
+
+/// The key in the corner of a tile in edit mode: 32 square, 8 inside its top right corner.
+fn key_frame(i: usize, scroll: f32) -> (f32, f32, f32, f32) {
+    let (x, y, w, _) = tile_frame(i, scroll);
+    (x + w - space::S8 - size::CONTROL_SM, y + space::S8, size::CONTROL_SM, size::CONTROL_SM)
+}
+
+/// Edit mode's tremble is Home's (tremble.rs), and every second tile of the Arcade turns the
+/// other way first and a little slower (os/apps/arcade.js: `.ar-cell:nth-child(even)` is
+/// `alternate-reverse` over 0.16 s).
+const EVEN_WAY_S: f64 = 0.16;
+
+/// The turn of game `i`'s tile `t_ms` after edit mode began, in radians.
+fn turn(i: usize, t_ms: f64) -> f64 {
+    if i % 2 == 1 {
+        tremble::turn(i, t_ms, EVEN_WAY_S, true)
+    } else {
+        tremble::angle(i, t_ms)
+    }
+}
+
+fn inside((x, y, w, h): (f32, f32, f32, f32), px: f32, py: f32, grow: f32) -> bool {
+    px >= x - grow && px < x + w + grow && py >= y - grow && py < y + h + grow
+}
+
+// ---------------------------------------------------------------- the games
+
+#[derive(Clone, Debug, PartialEq)]
+struct Game {
+    id: String,
+    name: String,
+}
+
+/// The games on the handset, from its catalogue ("name<TAB>title" lines): the game played
+/// last first, then the others in the order of games.rs.
+fn games_of(listing: &str, recent: &[String]) -> Vec<Game> {
+    let mut found: Vec<Game> = Vec::new();
+    for line in listing.lines() {
+        let Some((id, title)) = line.split_once('\t') else { continue };
+        let id = id.trim();
+        if games::is_game(id) && !found.iter().any(|g| g.id == id) {
+            found.push(Game { id: id.to_string(), name: games::name(id).unwrap_or(title.trim()).to_string() });
+        }
+    }
+    found.sort_by_key(|g| (recent.iter().position(|r| *r == g.id).unwrap_or(usize::MAX), games::rank(&g.id)));
+    found
+}
+
+/// `recent` with `id` played now.
+fn played(recent: &[String], id: &str) -> Vec<String> {
+    std::iter::once(id.to_string()).chain(recent.iter().filter(|r| *r != id).cloned()).take(RECENT_MAX).collect()
+}
+
+fn read_recent() -> Vec<String> {
+    std::fs::read_to_string(RECENT).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+}
+
+// ---------------------------------------------------------------- the screen
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hit {
+    Game(usize),
+    /// the key in a tile's corner (edit mode)
+    Key(usize),
+    /// the key at the foot: Make a game, or Done
+    Foot,
+}
+
+struct Down {
+    x: f32,
+    y: f32,
+    at: Instant,
+    dragging: bool,
+    /// held long enough to edit: its lift does nothing
+    held: bool,
+}
+
+struct Notice {
+    heading: String,
+    message: &'static str,
+    until: Instant,
+}
+
+struct Arcade {
+    f: Typography,
+    games: Vec<Game>,
+    recent: Vec<String>,
+    on_home: Vec<String>,
+    scroll: Scroller,
+    editing: bool,
+    /// when edit mode began (the tremble's own time)
+    edit_began: Instant,
+    pressed: Option<Hit>,
+    down: Option<Down>,
+    notice: Option<Notice>,
+    /// when the Arcade came to the front: the pictures' films play once from then
+    shown: Instant,
+    stamp: u64,
+    /// edit mode's screen without the tremble (each frame turns its tiles): one buffer for as
+    /// long as edit mode lasts, drawn again only when `stale`
+    flat: Option<Canvas>,
+    stale: bool,
+}
+
+impl Arcade {
+    fn new() -> Self {
+        let (a, b) = window();
+        Self {
+            f: Typography::load(),
+            games: Vec::new(),
+            recent: Vec::new(),
+            on_home: Vec::new(),
+            scroll: Scroller::new(b - a, 0.0),
+            editing: false,
+            edit_began: Instant::now(),
+            pressed: None,
+            down: None,
+            notice: None,
+            shown: Instant::now(),
+            stamp: 0,
+            flat: None,
+            stale: true,
+        }
+    }
+
+    /// Everything read anew: the games on the handset, the one played last, those on Home.
+    fn read(&mut self) {
+        self.recent = read_recent();
+        self.games = games_of(&std::fs::read_to_string("/apps/.home").unwrap_or_default(), &self.recent);
+        self.on_home = games::read();
+        let (a, b) = window();
+        self.scroll.resize(b - a, self.reach());
+        self.stale = true;
+    }
+
+    fn reach(&self) -> f32 {
+        let (a, b) = window();
+        (content(self.games.len()) - (b - a)).max(0.0)
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        let (dy, dh) = deck();
+        if inside((layout::MARGIN, dy, FULL, dh), x, y, 0.0) {
+            return Some(Hit::Foot);
+        }
+        let (a, b) = window();
+        if y < a || y >= b {
+            return None;
+        }
+        let at = self.scroll.offset();
+        if self.editing {
+            // the key's touch reaches 8 further on every side
+            if let Some(i) = (0..self.games.len()).find(|&i| inside(key_frame(i, at), x, y, space::S8)) {
+                return Some(Hit::Key(i));
+            }
+        }
+        (0..self.games.len()).find(|&i| inside(tile_frame(i, at), x, y, 0.0)).map(Hit::Game)
+    }
+
+    fn edit(&mut self, on: bool) {
+        if self.editing != on {
+            self.editing = on;
+            self.edit_began = Instant::now();
+            self.stale = true;
+            if !on {
+                // (the still screen's buffer is let go with edit mode)
+                self.flat = None;
+            }
+        }
+    }
+
+    /// The key in a game's corner: the game has a tile on Home, or has none any more.
+    fn toggle(&mut self, i: usize) {
+        let Some(game) = self.games.get(i) else { return };
+        let on = !self.on_home.contains(&game.id);
+        let next = games::with(&self.on_home, &game.id, on);
+        if !games::write(&next) {
+            println!("arcade: {} could not be kept on Home", game.id);
+            return;
+        }
+        self.on_home = next;
+        self.stale = true;
+        self.notice = Some(Notice { heading: game.name.clone(), message: if on { "is on Home as well" } else { "is off Home" }, until: Instant::now() + NOTICE });
+        println!("arcade: {} {}", game.id, if on { "on Home" } else { "off Home" });
+    }
+
+    fn act(&mut self, hit: Hit) {
+        match hit {
+            Hit::Key(i) => self.toggle(i),
+            Hit::Foot if self.editing => self.edit(false),
+            Hit::Foot => {
+                if let Err(err) = fp::ask_agent(MAKE) {
+                    println!("arcade: the agent: {err}");
+                }
+            }
+            Hit::Game(_) if self.editing => {}
+            Hit::Game(i) => {
+                let Some(game) = self.games.get(i) else { return };
+                // the game played last is the wide one, the next time the Arcade is shown
+                self.recent = played(&self.recent, &game.id);
+                if let Err(err) = std::fs::write(RECENT, self.recent.join("\n") + "\n") {
+                    println!("arcade: recent: {err}");
+                }
+                println!("arcade: opening {}", game.id);
+                if let Err(err) = fp::request_open(&game.id) {
+                    println!("arcade: open {}: {err}", game.id);
+                }
+            }
+        }
+        self.stale = true;
+    }
+
+    fn touch(&mut self, kind: u16, px: i32, py: i32) -> bool {
+        let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
+        let now = Instant::now();
+        let t_us = fp::scroll::stamp(self.stamp, now);
+        match kind {
+            device::TOUCH_DOWN => {
+                let (a, b) = window();
+                self.scroll.resize(b - a, self.reach());
+                if !self.scroll.moving() {
+                    let at = self.scroll.offset();
+                    self.scroll.set(at);
+                }
+                // tiles still moving are caught where they are: that touch presses nothing
+                let caught = y >= a && y < b && self.scroll.down(y, t_us, now);
+                self.down = Some(Down { x, y, at: now, dragging: caught, held: false });
+                // (in edit mode a touch on a tile does not open it, nor press it)
+                self.pressed = if caught { None } else { self.hit(x, y).filter(|h| !(self.editing && matches!(h, Hit::Game(_)))) };
+                self.stale = true;
+                true
+            }
+            device::TOUCH_MOVE => {
+                let Some(d) = self.down.as_mut() else { return false };
+                if d.held {
+                    return false;
+                }
+                if d.dragging || (y - d.y).abs() > gesture::SLOP || (x - d.x).abs() > gesture::SLOP {
+                    d.dragging = true;
+                    let was = self.pressed.take();
+                    self.scroll.moved(y, t_us);
+                    self.stale = true;
+                    return was.is_some() || self.reach() > 0.0;
+                }
+                self.scroll.sample(y, t_us);
+                false
+            }
+            device::TOUCH_UP => {
+                let Some(d) = self.down.take() else { return false };
+                self.stale = true;
+                if d.held {
+                    self.pressed = None;
+                    return true;
+                }
+                if d.dragging {
+                    self.scroll.up(t_us, now);
+                    self.pressed = None;
+                    return true;
+                }
+                self.scroll.cancel(now);
+                let pressed = self.pressed.take();
+                match (pressed, self.hit(x, y)) {
+                    (Some(p), Some(h)) if p == h => self.act(p),
+                    // a touch beside the tiles ends edit mode
+                    (None, None) if self.editing => self.edit(false),
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A finger held on a game long enough: edit mode. True when it began.
+    fn hold(&mut self) -> bool {
+        if self.hold_due() != Some(Duration::ZERO) {
+            return false;
+        }
+        if let Some(d) = self.down.as_mut() {
+            d.held = true;
+        }
+        self.pressed = None;
+        self.edit(true);
+        println!("arcade: editing");
+        true
+    }
+
+    /// How long until the finger now down on a game is held long enough.
+    fn hold_due(&self) -> Option<Duration> {
+        let d = self.down.as_ref().filter(|d| !d.held && !d.dragging && !self.editing && matches!(self.pressed, Some(Hit::Game(_))))?;
+        Some(Duration::from_millis(gesture::LONG_PRESS as u64).saturating_sub(d.at.elapsed()))
+    }
+
+    /// The pictures' films play once after the Arcade is shown, a tile 60 ms after the one before.
+    fn frames(&self) -> Vec<usize> {
+        let ms = self.shown.elapsed().as_secs_f64() * 1000.0;
+        self.games.iter().enumerate().map(|(i, g)| fp::film_frame_with(&g.id, ms - 60.0 * i as f64, false, 0.0)).collect()
+    }
+
+    fn moving(&self) -> bool {
+        self.editing || self.scroll.moving() || self.notice.is_some() || self.shown.elapsed() < Duration::from_secs(4)
+    }
+
+    /// One frame of what moves by itself. True when the screen changed.
+    fn advance(&mut self, drawn: &[usize]) -> bool {
+        let now = Instant::now();
+        let mut changed = self.editing;
+        if self.scroll.moving() {
+            self.scroll.step(now);
+            self.stale = true;
+            changed = true;
+        }
+        if self.notice.as_ref().is_some_and(|n| now >= n.until) {
+            self.notice = None;
+            self.stale = true;
+            changed = true;
+        }
+        if self.frames() != drawn {
+            self.stale = true;
+            changed = true;
+        }
+        changed
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    /// The ground, the title and the tiles, each with its key in edit mode: what trembles, and
+    /// what stands still round it.
+    fn draw_tiles(&self, cv: &mut Canvas, frames: &[usize]) {
+        parts::ground(cv);
+        parts::title(cv, &self.f, "Arcade", false);
+        let (a, b) = window();
+        let clip = cv.clip();
+        let visible = clip.intersect(fp::bounds(0.0, a, parts::W, b - a));
+        let at = self.scroll.offset();
+        let ground = &look().ground;
+        for (i, game) in self.games.iter().enumerate() {
+            let (x, y, w, h) = tile_frame(i, at);
+            if y + h < a || y > b {
+                continue;
+            }
+            let (_, _, cols, rows) = cell(i);
+            tile::draw(
+                cv,
+                &self.f,
+                fp::bounds(x, y, w, h),
+                (cols, rows),
+                &tile::Face {
+                    label: &game.name,
+                    picture: &game.id,
+                    frame: frames.get(i).copied().unwrap_or(0),
+                    live: None,
+                    pressed: self.pressed == Some(Hit::Game(i)),
+                    lead: false,
+                    running: false,
+                    index: false,
+                    bare: false,
+                },
+                visible,
+            );
+            if self.editing {
+                // the key: a plus on the ground's tone; a check on the strong tone once the
+                // game is on Home; pressed, a step deeper
+                let (kx, ky, kw, kh) = key_frame(i, at);
+                let on = self.on_home.contains(&game.id);
+                let pressed = self.pressed == Some(Hit::Key(i));
+                let (fill, ink) = match (on, pressed) {
+                    (true, false) => (ground.strong, ground.on_strong),
+                    (true, true) => (ground.strong_pressed, ground.on_strong),
+                    (false, false) => (ground.chassis, ground.ink_1),
+                    (false, true) => (ground.recess, ground.ink_1),
+                };
+                cv.set_clip(visible);
+                fp::inner(cv, fp::bounds(kx, ky, kw, kh), fill);
+                fp::icon(cv, if on { "check" } else { "plus" }, kx + (kw - size::ICON_SM) / 2.0, ky + (kh - size::ICON_SM) / 2.0, size::ICON_SM, ink);
+            }
+        }
+        cv.set_clip(clip);
+        parts::scroll_window(cv, layout::MARGIN, a, FULL, b - a, at);
+    }
+
+    /// What stands over the tiles: the key at the foot, a notice, the mark at the foot.
+    fn draw_over(&self, cv: &mut Canvas) {
+        let (y, h) = deck();
+        let pressed = self.pressed == Some(Hit::Foot);
+        if self.editing {
+            // Done: the strong key, its word set as a large key sets it
+            parts::key(cv, &self.f, layout::MARGIN, y, FULL, h, "", None, Tone::Strong, pressed);
+            let style = fp::Style { tracking_em: fp::t().title.tracking_em, ..look().key_text() };
+            let ink = parts::key_tones(Tone::Strong, pressed).1;
+            self.f.label_mid(cv, style, "Done", layout::MARGIN, layout::MARGIN + FULL, y + (h - style.line) / 2.0, ink);
+        } else {
+            // Make a game: the accent, as everything that leads to the agent
+            parts::large_key(cv, &self.f, (layout::MARGIN, y, FULL, h), "Make a game", "plus", Tone::Accent, pressed);
+        }
+        if let Some(n) = &self.notice {
+            parts::notice(cv, &self.f, &n.heading, n.message, None, false, parts::NOTICE_TOP);
+        }
+        fp::home_indicator(cv);
+    }
+
+    /// Draw the screen; returns the films' frames it shows.
+    fn draw(&mut self, cv: &mut Canvas) -> Vec<usize> {
+        let frames = self.frames();
+        if self.editing {
+            // edit mode: the screen drawn once still (what stands over the tiles too), every
+            // tile turned on its middle each frame. (The canvas is the screen's own surface:
+            // only the tiles' window is drawn again each frame, so nothing over or under it is
+            // ever seen half drawn.)
+            // (one buffer for the whole of edit mode: a scroll or a touch draws it again, it is
+            // not made anew each frame)
+            let mut flat = match self.flat.take() {
+                Some(flat) if flat.w == cv.w && flat.h == cv.h => flat,
+                _ => {
+                    self.stale = true;
+                    Canvas::new(cv.w, cv.h)
+                }
+            };
+            if self.stale {
+                self.draw_tiles(&mut flat, &frames);
+                self.draw_over(&mut flat);
+                cv.px.copy_from_slice(&flat.px);
+                self.stale = false;
+            }
+            let (a, b) = window();
+            let area = fp::bounds(0.0, a, parts::W, b - a).intersect(cv.bounds());
+            let at = self.scroll.offset();
+            let rects: Vec<Rect> = (0..self.games.len())
+                .map(|i| {
+                    let (x, y, w, h) = tile_frame(i, at);
+                    fp::bounds(x, y, w, h)
+                })
+                .collect();
+            let t_ms = self.edit_began.elapsed().as_secs_f64() * 1000.0;
+            tremble::compose_with(cv, &flat, &rects, area, look().ground.chassis, |i| turn(i, t_ms));
+            self.flat = Some(flat);
+            // (the window's corners stay round over the turning tiles)
+            parts::round_window(cv, layout::MARGIN, a, FULL, b - a);
+        } else {
+            self.stale = true;
+            self.draw_tiles(cv, &frames);
+            self.draw_over(cv);
+        }
+        frames
+    }
+}
+
+fn main() {
+    let mut screen = Screen::open().expect("display");
+    let mut cv = screen.canvas();
+    let events = violet::events().expect("input");
+    let mut app = Arcade::new();
+    app.read();
+    let mut active = true;
+    let mut dirty = true;
+    let mut drawn: Vec<usize> = Vec::new();
+    println!("arcade: ready");
+    loop {
+        if active {
+            dirty |= app.hold();
+            dirty |= app.advance(&drawn);
+        }
+        if active && dirty {
+            drawn = app.draw(&mut cv);
+            screen.show_all(&cv);
+            dirty = false;
+        }
+        let timeout = if !active {
+            None
+        } else if app.moving() {
+            Some(violet::frame::due())
+        } else {
+            app.hold_due()
+        };
+        let first = match timeout {
+            Some(wait) => match events.recv_timeout(wait) {
+                Ok(e) => Some(e),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(_) => return,
+            },
+            None => match events.recv() {
+                Ok(e) => Some(e),
+                Err(_) => return,
+            },
+        };
+        let mut next = first;
+        while let Some(e) = next {
+            if e.kind == device::LIFECYCLE && e.value == device::FOCUS_LOST {
+                active = false;
+                app.edit(false);
+                app.down = None;
+                app.pressed = None;
+            } else if e.focus_gained() {
+                active = true;
+                fp::refresh();
+                app.read();
+                app.shown = Instant::now();
+                dirty = true;
+            } else if e.kind == device::LIFECYCLE && e.value == device::APPS_CHANGED {
+                // a game fetched from the Store comes to the Arcade
+                app.read();
+                dirty = true;
+            } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) && active {
+                app.stamp = e.t_us;
+                dirty |= app.touch(e.kind, e.x, e.y);
+            }
+            next = events.try_recv().ok();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use violet::faceplate::look::{settings_from, wear};
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// handoff/screens/arcade.json: the title, then Chess across the width (12, 106, 336 × 166),
+    /// Meld half as wide under it (12, 276, 166 × 166), "Make a game" (12, 707, 336 × 81).
+    #[test]
+    fn the_arcade_is_laid_out_as_the_reference_measures_it() {
+        wear(settings_from(&[]));
+        assert_eq!(top(), 106.0);
+        assert_eq!(deck(), (707.0, 81.0));
+        assert_eq!(window(), (106.0, 703.0));
+        assert_eq!(tile_frame(0, 0.0), (12.0, 106.0, 336.0, 166.0));
+        assert_eq!(tile_frame(1, 0.0), (12.0, 276.0, 166.0, 166.0));
+        assert_eq!(tile_frame(2, 0.0), (182.0, 276.0, 166.0, 166.0));
+        assert_eq!(tile_frame(3, 0.0), (12.0, 446.0, 166.0, 166.0));
+        // arcade-edit.json: the key 8 inside the tile's top right corner, 32 square
+        assert_eq!(key_frame(0, 0.0), (308.0, 114.0, 32.0, 32.0));
+        assert_eq!(key_frame(1, 0.0), (138.0, 284.0, 32.0, 32.0));
+        // nine games are more than the window holds: it scrolls, and ends 24 under the last row
+        assert_eq!(content(2), 4.0 * 85.0 - 4.0 + 24.0);
+        assert_eq!(content(9), 10.0 * 85.0 - 4.0 + 24.0);
+        assert!(content(9) > 703.0 - 106.0);
+    }
+
+    #[test]
+    fn the_games_are_the_handsets_games_the_one_played_last_first() {
+        let listing = "music\tMusic\nmeld\tMeld\narcade\tArcade\nmoonlander\tMoonlander\nchess\tChess\nstore\tStore\nhypernova\tHypernova\n";
+        let names = |recent: &[String]| games_of(listing, recent).into_iter().map(|g| g.name).collect::<Vec<_>>();
+        assert_eq!(names(&[]), ["Chess", "Meld", "Moon Lander", "Hypernova"]);
+        let recent = played(&played(&[], "chess"), "moonlander");
+        assert_eq!(recent, ids(&["moonlander", "chess"]));
+        assert_eq!(names(&recent), ["Moon Lander", "Chess", "Meld", "Hypernova"]);
+        // played again it comes first again, and only once
+        assert_eq!(played(&recent, "chess"), ids(&["chess", "moonlander"]));
+        let many = (0..20).fold(Vec::new(), |r, i| played(&r, &format!("g{i}")));
+        assert_eq!(many.len(), RECENT_MAX);
+    }
+
+    #[test]
+    fn held_the_tiles_carry_their_key_and_a_touch_on_it_is_the_key_not_the_tile() {
+        wear(settings_from(&[]));
+        let mut arcade = Arcade::new();
+        arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
+        assert_eq!(arcade.hit(320.0, 130.0), Some(Hit::Game(0)), "at rest no key");
+        assert_eq!(arcade.hit(180.0, 747.0), Some(Hit::Foot));
+        assert_eq!(arcade.hit(100.0, 350.0), Some(Hit::Game(1)));
+        assert_eq!(arcade.hit(260.0, 350.0), None, "beside the tiles");
+        arcade.edit(true);
+        assert_eq!(arcade.hit(320.0, 130.0), Some(Hit::Key(0)));
+        // its touch reaches 8 further
+        assert_eq!(arcade.hit(302.0, 110.0), Some(Hit::Key(0)));
+        assert_eq!(arcade.hit(154.0, 300.0), Some(Hit::Key(1)));
+        assert_eq!(arcade.hit(60.0, 200.0), Some(Hit::Game(0)));
+    }
+
+    #[test]
+    fn a_long_hold_on_a_game_begins_edit_mode_and_a_touch_beside_the_tiles_ends_it() {
+        wear(settings_from(&[]));
+        let mut arcade = Arcade::new();
+        arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
+        let (x, y) = (fp::px(100.0), fp::px(350.0));
+        arcade.touch(device::TOUCH_DOWN, x, y);
+        assert_eq!(arcade.pressed, Some(Hit::Game(1)));
+        assert!(arcade.hold_due().is_some_and(|d| d > Duration::ZERO));
+        assert!(!arcade.hold(), "not yet");
+        arcade.down.as_mut().unwrap().at -= Duration::from_millis(gesture::LONG_PRESS as u64);
+        assert!(arcade.hold());
+        assert!(arcade.editing);
+        // the lift of the finger that held opens nothing
+        arcade.touch(device::TOUCH_UP, x, y);
+        assert!(arcade.editing && arcade.pressed.is_none());
+        // a touch on a tile in edit mode does nothing; beside the tiles it ends edit mode
+        arcade.touch(device::TOUCH_DOWN, x, y);
+        arcade.touch(device::TOUCH_UP, x, y);
+        assert!(arcade.editing);
+        arcade.touch(device::TOUCH_DOWN, fp::px(260.0), fp::px(350.0));
+        arcade.touch(device::TOUCH_UP, fp::px(260.0), fp::px(350.0));
+        assert!(!arcade.editing);
+    }
+
+    /// os/apps/arcade.js: the tiles tremble as Home's, every second one (`nth-child(even)`, the
+    /// second, fourth ... game) `alternate-reverse` over 0.16 s.
+    #[test]
+    fn every_second_tile_trembles_the_other_way_first_and_slower() {
+        assert_eq!(turn(0, 50.0), tremble::angle(0, 50.0));
+        assert_eq!(turn(2, 50.0), tremble::angle(2, 50.0));
+        let deg = |i, t: f64| turn(i, t).to_degrees();
+        // (each tile is 37 ms ahead of the one before: the second starts its first way at −37 ms)
+        assert!((deg(1, -37.0) - 0.7).abs() < 1e-6, "from 0.7°");
+        assert!((deg(1, 160.0 - 37.0) + 0.7).abs() < 1e-6, "to −0.7° in 0.16 s");
+        assert!((deg(3, 320.0 - 3.0 * 37.0) - 0.7).abs() < 1e-6);
+    }
+
+    /// Edit mode draws its still screen into one buffer and turns the tiles from it: a frame
+    /// that has to draw it again (a scroll, a touch) does not make a new one.
+    #[test]
+    fn edit_mode_keeps_one_still_buffer_and_lets_it_go_when_it_ends() {
+        wear(settings_from(&[]));
+        let mut arcade = Arcade::new();
+        arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
+        let mut cv = Canvas::new(violet::W, violet::H);
+        arcade.edit(true);
+        arcade.draw(&mut cv);
+        let first = arcade.flat.as_ref().map(|f| f.px.as_ptr()).expect("the still screen");
+        assert!(!arcade.stale);
+        arcade.touch(device::TOUCH_DOWN, fp::px(100.0), fp::px(350.0));
+        assert!(arcade.stale);
+        arcade.draw(&mut cv);
+        assert_eq!(arcade.flat.as_ref().map(|f| f.px.as_ptr()), Some(first), "the same buffer, drawn again");
+        arcade.edit(false);
+        assert!(arcade.flat.is_none());
+    }
+
+    /// The key at the foot is the accent ("Make a game") and, held, the strong "Done"; held,
+    /// each tile carries its key on the ground's tone, and a game on Home has it strong.
+    #[test]
+    fn the_foot_is_the_accent_at_rest_and_done_while_held() {
+        wear(settings_from(&[]));
+        let mut arcade = Arcade::new();
+        arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
+        arcade.shown -= Duration::from_secs(10);
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let at = |cv: &Canvas, x: f32, y: f32| cv.get(fp::px(x), fp::px(y)) | 0xff00_0000;
+        arcade.draw(&mut cv);
+        // (the accent key is the shared key's: lit from its corner and grained, as the look has it)
+        let foot = at(&cv, 180.0, 720.0);
+        let (r, b) = (foot >> 16 & 0xff, foot & 0xff);
+        assert!(r > 0xc0 && b < 0x60, "the accent: {foot:08x}");
+        assert_eq!(at(&cv, 330.0, 120.0), look().boxes.key | 0xff00_0000, "no key at rest");
+        arcade.edit(true);
+        arcade.on_home = vec!["meld".into()];
+        for _ in 0..2 {
+            arcade.draw(&mut cv);
+            assert_eq!(at(&cv, 30.0, 720.0), look().ground.strong | 0xff00_0000);
+        }
+        // (the keys' corners, which the tremble barely moves)
+        assert_eq!(at(&cv, 324.0, 117.0), look().ground.chassis | 0xff00_0000);
+        assert_eq!(at(&cv, 154.0, 287.0), look().ground.strong | 0xff00_0000);
+    }
+}

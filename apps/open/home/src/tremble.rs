@@ -34,20 +34,33 @@ fn ease_in_out(x: f64) -> f64 {
 
 /// The turn of tile `i` at `t_ms` after the trembling began, in radians.
 pub fn angle(i: usize, t_ms: f64) -> f64 {
+    turn(i, t_ms, WAY_S, false)
+}
+
+/// The turn of tile `i` at `t_ms` when one way takes `way_s`; `reverse` is CSS
+/// `alternate-reverse`, the first way from 0.7° to −0.7° (the Arcade's every second tile).
+pub fn turn(i: usize, t_ms: f64, way_s: f64, reverse: bool) -> f64 {
     let t = t_ms / 1000.0 + STAGGER_S * i as f64;
-    let ways = t / WAY_S;
+    let ways = t / way_s;
     let n = ways.floor();
     let mut k = ways - n;
-    if (n as i64).rem_euclid(2) == 1 {
+    if ((n as i64).rem_euclid(2) == 1) != reverse {
         k = 1.0 - k;
     }
     (-TURN + 2.0 * TURN * ease_in_out(k)).to_radians()
 }
 
-/// Draw into `out` the area `area` of `flat` with every tile of `tiles` turned by its angle.
+/// Draw into `out` the area `area` of `flat` with every tile of `tiles` turned by its angle
+/// (Home's: `angle(i, t_ms)`).
+#[allow(dead_code)]
+pub fn compose(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, t_ms: f64, ground: u32) {
+    compose_with(out, flat, tiles, area, ground, |i| angle(i, t_ms))
+}
+
+/// Draw into `out` the area `area` of `flat` with the tile `i` of `tiles` turned by `angle(i)`.
 /// (Bilinear in whole numbers, two channels at a time; the inside of a tile, where no sample
 /// can fall outside it, without a test per pixel: 43 ms a frame on the phone became a few.)
-pub fn compose(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, t_ms: f64, ground: u32) {
+pub fn compose_with(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, ground: u32, angle: impl Fn(usize) -> f64) {
     let w = out.w;
     for y in area.y0..area.y1 {
         let row = y as usize * w;
@@ -59,7 +72,7 @@ pub fn compose(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, t_ms
         if room.is_empty() {
             continue;
         }
-        let a = angle(i, t_ms);
+        let a = angle(i);
         let (s, c) = (a.sin() as f32, a.cos() as f32);
         let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
         // the part of the tile every sample stays in: its own rows and columns less the most
@@ -128,6 +141,18 @@ mod tests {
         assert!((deg(1, 0.0) - deg(0, 37.0)).abs() < 1e-9);
         // ease-in-out: slow at the ends
         assert!(deg(0, 14.0) < -0.6);
+    }
+
+    /// The Arcade's every second tile (os/apps/arcade.js): `alternate-reverse` over 0.16 s,
+    /// from 0.7° to −0.7° first; the same tile on the plain way as Home's at 0.14 s.
+    #[test]
+    fn a_reversed_tile_turns_the_other_way_first() {
+        let deg = |i, t, way, rev| turn(i, t, way, rev).to_degrees();
+        assert!((deg(0, 0.0, 0.16, true) - 0.7).abs() < 1e-6);
+        assert!((deg(0, 160.0, 0.16, true) + 0.7).abs() < 1e-6);
+        assert!((deg(0, 320.0, 0.16, true) - 0.7).abs() < 1e-6);
+        assert!((deg(1, 50.0, 0.14, false) - angle(1, 50.0).to_degrees()).abs() < 1e-12);
+        assert!((deg(1, 0.0, 0.16, true) - deg(0, 37.0, 0.16, true)).abs() < 1e-9, "37 ms ahead");
     }
 
     #[test]

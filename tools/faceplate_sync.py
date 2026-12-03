@@ -103,7 +103,7 @@ def main(argv):
 
     # 3. values from a clean export of the target
     with tempfile.TemporaryDirectory() as tmp:
-        archive = subprocess.run(["git", "-C", str(DESIGN), "archive", target, "dist", "handoff/data", "os/looks.css", "os/shell.js", "tokens"], capture_output=True, check=True).stdout
+        archive = subprocess.run(["git", "-C", str(DESIGN), "archive", target, "dist", "handoff/data", "os/looks.css", "os/shell.js", "os/apps", "tokens"], capture_output=True, check=True).stdout
         subprocess.run(["tar", "-x", "-C", tmp], input=archive, check=True)
         r = sh(f"/usr/bin/python3 tools/import_faceplate.py '{tmp}'")
         if r.returncode:

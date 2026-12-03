@@ -6,6 +6,7 @@
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
 mod control;
+mod dust;
 mod faceplate;
 mod direct;
 mod link;
@@ -942,14 +943,19 @@ impl Agent {
 }
 
 /// On the Mac only: the agent's phase for a picture (`VIOLET_AGENT_PHASE`), set again when the
-/// screen comes to the front (which otherwise ends a voice session).
+/// screen comes to the front (which otherwise ends a voice session). `thinking` is the agent
+/// thinking about a written request (no voice session: the orange key still speaks); with
+/// `VIOLET_AGENT_DICTATING=1` the text box is dictating, as if the Mac had said it is ready.
 #[cfg(target_os = "macos")]
 fn host_phase(a: &mut Agent) {
     match std::env::var("VIOLET_AGENT_PHASE").as_deref() {
         Ok("listening") => { a.home_session = true; a.muted = false; }
-        Ok("thinking") => { a.home_session = true; a.muted = false; a.activity = Activity::Thinking; }
+        Ok("thinking") => { a.activity = Activity::Thinking; }
         Ok("speaking") => { a.home_session = true; a.muted = false; a.speaking = true; a.activity = Activity::Speaking; }
         _ => {}
+    }
+    if std::env::var("VIOLET_AGENT_DICTATING").as_deref() == Ok("1") && a.composer.dictation.is_none() {
+        a.composer.dictation = Some(faceplate::Dictation { token: 0, ready: true, finishing: false, heard: String::new(), began: Instant::now() });
     }
 }
 
@@ -1260,7 +1266,6 @@ fn main() {
                     violet::faceplate::refresh();
                     a.dirty = true;
                     a.focused = true;
-                    a.composer.grille.borrow_mut().tape.start();
                     if a.home_session && !a.muted {
                         a.home_session = false;
                         a.pending_mic_wake = false;
@@ -1542,6 +1547,10 @@ fn main() {
         }
         // the agent's figure moves with a voice and while it thinks: drawn again without news
         if a.focused && (if a.paired() { a.composer.lively() } else { faceplate::pairing_lively(&a) }) && last_draw.elapsed() > Duration::from_millis(33) {
+            a.dirty = true;
+        }
+        // the live grain of the orange key steps on eight times a second
+        if a.focused && a.paired() && a.composer.grain_due() {
             a.dirty = true;
         }
         // a notice goes when its time is up

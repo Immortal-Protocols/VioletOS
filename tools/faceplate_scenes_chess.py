@@ -42,13 +42,10 @@ def played(session):
     time.sleep(max(0.0, 2.1 - (reply - first) - (time.monotonic() - taken)))
 
 
-def face(session):
-    session.tap(262, 696)               # "Face to face"
-
-
 SCENES = {
     "chess": chess(),
     "chess-move": chess(touched),
     "chess-played": chess(played),
-    "chess-face": chess(face),
+    # (round 25: face to face is gone, and with it chess-face; the phone's scenes are in
+    # tools/faceplate_scenes_chess25.py)
 }

@@ -84,7 +84,50 @@ pub fn figure(cv: &mut Canvas, name: &str, cx: f32, cy: f32, pitch: f32, colour:
 }
 
 fn segment(cv: &mut Canvas, a: (f32, f32), b: (f32, f32), width: f32, colour: Color) {
-    cv.line(a.0 * S, a.1 * S, b.0 * S, b.1 * S, width * S, colour)
+    line(cv, (a.0 * S, a.1 * S), (b.0 * S, b.1 * S), width * S, colour)
+}
+
+/// A segment with round ends in device pixels: the canvas's own `line`, pixel for pixel, but
+/// each row is looked at only where the segment can reach it, not across the whole box a
+/// long slanting segment stands in (the map's roads, shores and outlines are mostly such).
+pub fn line(cv: &mut Canvas, a: (f32, f32), b: (f32, f32), width: f32, colour: Color) {
+    let (x0, y0, x1, y1) = (a.0, a.1, b.0, b.1);
+    let area = Rect::new((x0.min(x1) - width) as i32, (y0.min(y1) - width) as i32, (x0.max(x1) + width) as i32 + 1, (y0.max(y1) + width) as i32 + 1).intersect(cv.clip());
+    if area.is_empty() {
+        return;
+    }
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let l2 = dx * dx + dy * dy;
+    // every pixel that is covered at all lies within this of the segment's line
+    let reach = width / 2.0 + 1.0;
+    for y in area.y0..area.y1 {
+        let py = y as f32 + 0.5;
+        let (from, to) = crossing(a, b, reach, py, area.x0, area.x1);
+        for x in from..to {
+            let px = x as f32 + 0.5;
+            let t = if l2 > 0.0 { (((px - x0) * dx + (py - y0) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            let d = (px - x0 - t * dx).hypot(py - y0 - t * dy) - width / 2.0;
+            let cover = (0.5 - d).clamp(0.0, 1.0);
+            if cover > 0.0 {
+                cv.blend(x, y, colour, cover);
+            }
+        }
+    }
+}
+
+/// The pixels of a row (centres at `py`, from `x0` to before `x1`) that may lie within `reach`
+/// of the segment a–b: where the band of that width about its line crosses the row. (A
+/// segment's box holds far more than it reaches when it runs slanting.)
+pub fn crossing(a: (f32, f32), b: (f32, f32), reach: f32, py: f32, x0: i32, x1: i32) -> (i32, i32) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length = dx.hypot(dy);
+    if length == 0.0 || dy.abs() <= 1e-3 || dx.abs() <= 1e-6 * length {
+        return (x0, x1);
+    }
+    let (nx, ny) = (-dy / length, dx / length);
+    let (p, q) = ((-reach - ny * (py - a.1)) / nx, (reach - ny * (py - a.1)) / nx);
+    let (lo, hi) = (a.0 + p.min(q), a.0 + p.max(q));
+    (x0.max((lo - 0.5).floor() as i32), x1.min((hi - 0.5).ceil() as i32 + 1))
 }
 
 /// A line through points, round at its ends and joints, dashed if asked (on, off).
@@ -267,6 +310,25 @@ impl Mask {
             }
             x = next;
         }
+    }
+
+    /// Hand every pixel that was laid in to `at` with how much of it is covered (device
+    /// pixels, 0 … 1), and forget it: for what is drawn with the shapes as its window.
+    pub fn each(&mut self, mut at: impl FnMut(i32, i32, f32)) {
+        for y in self.rows.0..self.rows.1.min(self.h) {
+            let row = y * self.stride;
+            let py = self.y0 + y as i32;
+            let mut sum = 0.0f32;
+            for x in 0..self.w {
+                sum += self.acc[row + x];
+                let cover = sum.abs().min(1.0);
+                if cover > 0.004 {
+                    at(self.x0 + x as i32, py, if cover >= 0.998 { 1.0 } else { cover });
+                }
+            }
+            self.acc[row..row + self.stride].fill(0.0);
+        }
+        self.rows = (self.h, 0);
     }
 
     /// Fill what was laid in, and forget it.
@@ -472,6 +534,16 @@ mod tests {
         assert_eq!(cv.get(2, 17), 0xffff_ffff);
         assert_eq!(cv.get(17, 2) & 0xff, 0);
         assert!((cv.get(10, 10) & 0xff).abs_diff(0x80) <= 2);
+    }
+
+    #[test]
+    fn a_line_is_the_canvas_line_pixel_for_pixel() {
+        for (a, b, w) in [((10.0, 12.0), (190.0, 140.0), 1.4), ((30.5, 100.0), (31.0, 10.0), 5.0), ((5.0, 50.0), (195.0, 50.3), 2.2), ((100.0, 100.0), (100.0, 100.0), 6.0), ((180.0, 20.0), (20.0, 170.0), 0.9)] {
+            let (mut ours, mut theirs) = (Canvas::new(200, 200), Canvas::new(200, 200));
+            line(&mut ours, a, b, w, 0xffff_ffff);
+            theirs.line(a.0, a.1, b.0, b.1, w, 0xffff_ffff);
+            assert!(ours.px[..] == theirs.px[..], "{a:?} {b:?} {w}");
+        }
     }
 
     #[test]
