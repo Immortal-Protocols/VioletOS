@@ -13,6 +13,8 @@ use scan::passive_scan;
 
 const SOCKETS: *mut u8 = 0x0b00_0000 as *mut u8;
 static mut RESULTS: Results = unsafe { core::mem::zeroed() };
+static mut PREVIOUS: [scan::ScanIdentity; 64] = unsafe { core::mem::zeroed() };
+static mut PREVIOUS_COUNT: usize = 0;
 static mut SELECTED: AccessPoint = unsafe { core::mem::zeroed() };
 
 extern "C" {
@@ -53,6 +55,10 @@ unsafe extern "C" fn fogona_station_beacon(data: *const u8, count: usize, rssi: 
 #[no_mangle]
 unsafe extern "C" fn fg_station_clear(connected: u32) {
     let results = &mut *addr_of_mut!(RESULTS);
+    PREVIOUS_COUNT = results.ap_count;
+    for (slot, ap) in (*addr_of_mut!(PREVIOUS)).iter_mut().zip(&results.aps[..results.ap_count]) {
+        *slot = scan::ScanIdentity::from_ap(ap);
+    }
     results.clear();
     if connected != 0 {
         let ap = &*addr_of_mut!(SELECTED);
@@ -215,7 +221,8 @@ impl Radio {
     }
 
     fn join(&mut self, id: u32, pmk: &[u8; 32]) -> Message {
-        let Some((candidate, _)) = select(unsafe { &*addr_of_mut!(RESULTS) }, id) else {
+        let (results, previous) = unsafe { (&*addr_of_mut!(RESULTS), &(&*addr_of_mut!(PREVIOUS))[..PREVIOUS_COUNT]) };
+        let Some((candidate, id)) = select(results, previous, id) else {
             return join_error(OFFLINE, JOIN_NOT_FOUND);
         };
         if candidate.open != (*pmk == [0; 32]) {
