@@ -66,7 +66,9 @@ Final run, December 2, 2026, M4 Max (128 GB), both lanes started through `inklin
 | Talk while building, two lanes, a real solitaire build (139 s) | 8 of 8 turns answered first try, median 0.59 s, p90 2.58 s |
 | Talk while building, one lane | the only turn refused 11 times, answered after 16.1 s |
 
-The first walkthrough the same day, before the judges and the builder were corrected from it, built 24 and passed 17. The 9 held-out asks were read during that correction, so they no longer count as unseen.
+Run of December 3, 2026, after the builder's prompts changed for the session described above (the network call, sound, additions), on a lane of its own while another companion was running on the same Mac: 28 asks, 28 built, 23 passed every hard check, 20 every soft check; median 73 s, p90 135 s (stocks 298 s, alarm 242 s). The two new asks passed. Five that passed on December 2 did not: memory (a tap turned a different card than the one tapped), connect four (taps on the board dropped nothing), scoreboard and solitaire failed their judges on what the app did, and the interval timer shows its phase by which of two buttons is lit, which its judge cannot read. No builder check caught the four real ones. The December 2 score was reached by correcting the builder against that run's own apps, so a change of prompt that makes the model write different apps is the fairer measure: about four in five.
+
+The first walkthrough on December 2, before the judges and the builder were corrected from it, built 24 and passed 17. The 9 held-out asks were read during that correction, so they no longer count as unseen.
 
 With one lane the only turn was refused 9 times and answered after the build. An earlier pair of runs the same day gave 0.51 s and 0.69 s on two lanes, and one turn after 46.0 s on one lane. The older suites ([runner.py](suite/runner.py), [voice_eval.py](suite/voice_eval.py)) take `--port` as before and start a server the same way when none answers.
 

@@ -238,7 +238,7 @@ class _Run:
             raise Cancelled()
         messages.append({"role": "user", "content": ask})
         if sum(len(m["content"]) for m in messages) / CHARS_PER_TOKEN + max_tokens > CONTEXT_TOKENS:
-            # Never send what cannot fit: the lane answers 400 and has then stopped answering at all.
+            # Never send what cannot fit: the lane only answers 400.
             raise ModelError("the conversation about this app grew longer than the local model can read")
         reply = self.llm(messages, max_tokens=max_tokens, effort=effort, phase=phase)
         messages.append({"role": "assistant", "content": reply.text})
@@ -546,7 +546,7 @@ def _write_code(run: _Run, app: _App, ask: str, phase: str, attempt: int, max_to
     if again and reply.finish == "length" and _runaway(code):
         # Measured (flashcards for Spanish): a word list that went round and round to the token cap, was
         # continued twice, written again and continued, until the conversation no longer fitted the model
-        # (228 s, and the lane died). Continuing a list that does not end only makes more of it: keep its
+        # (228 s). Continuing a list that does not end only makes more of it: keep its
         # start in the conversation and ask for the app again with a short list.
         entry["parser"] = "a list that did not end"
         app.messages[-1]["content"] = text[:1200] + "\n(the list went on like this to the end of the reply)"
