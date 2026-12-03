@@ -72,6 +72,30 @@ fn take(used: &mut Vec<[Option<usize>; 4]>, tile: Cell, i: usize) {
     }
 }
 
+/// The phone's own Home at first (the owner, 3 December): five tiles the full width, spread
+/// down the page, and of the others seven in ten half the width and two rows high, the rest a
+/// quarter (in pairs, so the rows close). The design's (one full, a few halves) stays on the
+/// Mac, where its scenes are drawn. A tile the owner has sized keeps its size.
+pub fn phone_size(i: usize, n: usize) -> TileSize {
+    let full = n.min(5);
+    let at_full = |k: usize| k * n / full.max(1);
+    if (0..full).any(|k| at_full(k) == i) {
+        return TileSize::Full;
+    }
+    let rest = n - full;
+    let mut half = ((rest as f32 * 0.7).round() as usize).min(rest);
+    if half % 2 == 1 && half < rest {
+        half += 1;
+    }
+    // this tile's place among the ones that are not full
+    let before = i - (0..full).filter(|&k| at_full(k) < i).count();
+    if before < half {
+        TileSize::Half
+    } else {
+        TileSize::Quarter
+    }
+}
+
 /// First fit, followed by the four hole-closing passes from os/shell.js.
 pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec<Cell> {
     let halves = if apps.len() > 9 { 2 } else { 4 };
@@ -87,7 +111,9 @@ pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec
             });
             continue;
         }
-        let default = if i == 0 {
+        let default = if !cfg!(target_os = "macos") {
+            phone_size(i, apps.len())
+        } else if i == 0 {
             TileSize::Full
         } else if i <= halves {
             TileSize::Half
@@ -735,5 +761,22 @@ mod tests {
         home.query = "wet".into();
         assert_eq!(home.hit(&[], right, mid), Some(CLEAR));
         assert_eq!(home.hit(&[], left, mid), Some(SEARCH));
+    }
+}
+
+
+#[cfg(test)]
+mod phone_tests {
+    use super::*;
+
+    #[test]
+    fn the_phone_starts_with_five_full_seven_tenths_half_and_the_rest_quarter() {
+        let n = 14;
+        let sizes: Vec<TileSize> = (0..n).map(|i| phone_size(i, n)).collect();
+        assert_eq!(sizes.iter().filter(|s| **s == TileSize::Full).count(), 5);
+        let half = sizes.iter().filter(|s| **s == TileSize::Half).count();
+        let quarter = sizes.iter().filter(|s| **s == TileSize::Quarter).count();
+        assert_eq!((half, quarter), (6, 3), "{sizes:?}");
+        assert_eq!(sizes[0], TileSize::Full);
     }
 }

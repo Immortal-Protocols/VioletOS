@@ -91,6 +91,22 @@ impl Default for Settings {
     }
 }
 
+/// The phone's own defaults over the design's (the owner, 3 December): dark, the ground the
+/// darkest step of the ramp and the boxes the second darkest, the large keys split, small type.
+pub const PHONE_BASE: &[(&str, &str)] = &[("appearance", "dark"), ("ground", "950"), ("box", "900"), ("keys", "split"), ("typeScale", "small")];
+
+/// The light preset of the phone, "Elfenbein": the ivory theme on its own ground and boxes, as
+/// the owner's picture of the light phone shows it. Switching Appearance to light dresses the
+/// phone in it; switching back to dark, in the phone's dark default.
+pub fn elfenbein() -> Preset {
+    Preset { name: "Elfenbein".into(), theme: THEMES.iter().position(|t| t.name == "ivory"), ground: None, boxes: None, fixed: true }
+}
+
+/// The phone's dark default as a preset.
+pub fn night() -> Preset {
+    Preset { name: "Night".into(), theme: None, ground: step("950"), boxes: step("900"), fixed: true }
+}
+
 fn step(value: &str) -> Option<usize> {
     RAMP.iter().position(|s| *s == value)
 }
@@ -166,7 +182,10 @@ impl Settings {
             boxes: step(boxes),
             fixed: true,
         });
-        fixed.chain(self.own.iter().cloned()).collect()
+        // on the phone its two first: its light (Elfenbein) and its dark default (the Mac build
+        // keeps the reference's list, which its scenes are compared with)
+        let phone: Vec<Preset> = if cfg!(target_os = "macos") { Vec::new() } else { vec![elfenbein(), night()] };
+        phone.into_iter().chain(fixed).chain(self.own.iter().cloned()).collect()
     }
 
     /// Is the system dressed in this preset now (`isPreset` in os/shell.js).
@@ -374,6 +393,15 @@ pub fn read() -> Settings {
         store("agentForm", "edge");
         store("v", "12");
     }
+    // version 13 (3 December): a new phone, and every phone once, takes the phone's defaults
+    // (PHONE_BASE). The Mac build, which draws the reference's scenes, keeps the design's.
+    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 13 {
+        for (key, value) in PHONE_BASE {
+            settings.put(key, value);
+            store(key, value);
+        }
+        store("v", "13");
+    }
     for slot in 1..=OWN_PRESETS {
         let value = stored(&format!("preset{slot}"));
         let mut parts = value.split('.');
@@ -497,6 +525,10 @@ pub fn set(key: &str, value: &str) {
         }
     }
     commit(settings);
+    // light dresses the phone in Elfenbein, dark in its dark default
+    if key == "appearance" {
+        use_preset(&if value == "light" { elfenbein() } else { night() });
+    }
 }
 
 /// Dress the system in a preset: its ground and box, and its theme if it keeps one.

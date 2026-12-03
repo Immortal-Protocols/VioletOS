@@ -13,12 +13,16 @@ use tokens::{gesture, layout, spring};
 pub const FACE_ONLY: f32 = 0.2;
 pub const W: i32 = 720;
 pub const H: i32 = 1600;
-/// Where a swipe Home may begin: the bottom 34 logical px. The design's strip is 20
-/// (gesture::EDGE_WIDTH); the owner found it hard to aim at ("a swipe that starts a bit
-/// higher should still work"), and 34 is the bottom safe area iOS gives its home indicator
-/// on phones without a home button. A tap there that does not become the gesture is the
-/// application's all the same (device.rs `home_contact` hands it back).
-pub const EDGE: i32 = (34.0 * tokens::device::HANDSET.scale) as i32;
+/// Where a swipe Home may begin: the bottom 56 logical px. The design's strip is 20
+/// (gesture::EDGE_WIDTH), made for a mouse; on the glass the owner found 20 and then 34
+/// hard to aim at ("very finicky to hit that sweet spot ... there should be more allowance").
+/// A tap there that does not become the gesture is the application's all the same
+/// (device.rs `home_contact` hands it back), and so is a drag sideways or down.
+pub const EDGE: i32 = (56.0 * tokens::device::HANDSET.scale) as i32;
+/// The app goes home on a spring that keeps the finger's speed and gives a little as it
+/// lands in its tile (as an app on the iPhone settles into its icon); the design's MOVE and
+/// THROW were "meh" on the glass: the one stopped flat, the other swung.
+const CLOSE: tokens::Spring = tokens::Spring { response: 0.42, damping_ratio: 0.82, stiffness: 0.0, damping: 0.0 };
 const TRAVEL: f32 = H as f32 * 0.7;
 // The Home edge sets a 4 logical-pixel slop in os/shell.js.
 const SLOP: i32 = (4.0 * tokens::device::HANDSET.scale) as i32;
@@ -264,7 +268,9 @@ impl Motion {
         let dx = x - contact.origin.0;
         let dy = y - contact.origin.1;
         if matches!(contact.drag, Drag::Pending) && dx * dx + dy * dy >= SLOP * SLOP {
-            contact.drag = if dx.abs() > dy.abs() || dy > 0 {
+            // upward is any drag that rises more than half as much as it goes sideways (a thumb
+            // swipes up on a slant): only a drag that goes mostly across, or down, is the app's
+            contact.drag = if dy >= 0 || 2 * dy.abs() < dx.abs() {
                 Drag::Across
             } else {
                 Drag::Vertical {
@@ -310,7 +316,9 @@ impl Motion {
         }
         self.elapsed += (now.saturating_sub(self.stepped) as f32 * 1e-9).min(0.064);
         self.stepped = now;
-        let spring = if self.thrown {
+        let spring = if self.goal == 0.0 {
+            CLOSE
+        } else if self.thrown {
             spring::THROW
         } else {
             spring::MOVE
@@ -375,12 +383,13 @@ mod tests {
         m.moved(359, 1460, 16_000_000);
         m.release(18_000_000);
         assert_eq!(m.goal, 0.0);
-        // Faceplate springAt(0.4, 0.8, 1 - 122/1120, 0, -130/.018/1120, t).
+        // the closing spring, response 0.42 and damping 0.82, from 1 - 122/1120 at the finger's
+        // -130 px in 18 ms: it lands a hundredth past the tile and settles
         for (ms, expected) in [
-            (16, 0.782414),
-            (64, 0.456226),
-            (125, 0.167663),
-            (188, 0.029743),
+            (16, 0.784164),
+            (64, 0.471273),
+            (125, 0.191389),
+            (188, 0.048662),
         ] {
             m.advance(18_000_000 + ms * 1_000_000);
             assert!((m.p - expected).abs() < 0.0003, "t={ms}, p={}", m.p);
@@ -484,6 +493,6 @@ mod tests {
     }
     #[test]
     fn a_swipe_can_begin_34_points_above_the_bottom() {
-        assert_eq!(EDGE, 68);
+        assert_eq!(EDGE, 112);
     }
 }

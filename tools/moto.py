@@ -175,7 +175,7 @@ def hardware():
 def cmd_build(name=None):
     name = name or "fogona-faceplate-" + time.strftime("%m%d-%H%M")
     out = ROOT / "build/sel4" / name
-    env = (f"cd '{ROOT}' && source ../violet-build-env.sh && VIOLET_OPEN_NO_PYTHON=1 python3 targets/moto-g-play-2024/build.py "
+    env = (f"cd '{ROOT}' && source ../violet-build-env.sh && VIOLET_OPEN_SKIP=ladybird,gputest VIOLET_OPEN_NO_PYTHON=1 python3 targets/moto-g-play-2024/build.py "
            f"--out '{out}' --wlan-firmware '{FIRMWARE}/wlan-firmware-efs.tar' --audio-firmware '{FIRMWARE}/audio-dsp.tar' "
            f"--speaker-acdb '{FIRMWARE}/service-ref/vendor-files/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb' "
            f"--speaker-profile '{FIRMWARE}/service-ref/vendor-files/firmware/aw882xx_acf.bin'"
