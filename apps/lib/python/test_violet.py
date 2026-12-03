@@ -1,4 +1,5 @@
 """The violet Python module against its fake screen (make test-unit; no phone needed)."""
+import json
 import os
 import sys
 import tempfile
@@ -94,6 +95,66 @@ class Violet(unittest.TestCase):
                 violet._file("longer-key")
         finally:
             violet.FAKE, sys.argv = fake, argv
+
+
+class Llm(unittest.TestCase):
+    """violet.llm against a stand-in Agent on a socket pair."""
+
+    def agent(self, replies):
+        import socket
+        import threading
+        app, agent = socket.socketpair()
+        self.seen = {}
+
+        def serve():
+            def frame():
+                n = int.from_bytes(agent.recv(4, socket.MSG_WAITALL), "little")
+                return agent.recv(n, socket.MSG_WAITALL)
+            self.seen["header"] = json.loads(frame())
+            self.seen["images"] = [frame() for _ in self.seen["header"]["images"]]
+            for r in replies:
+                b = json.dumps(r).encode()
+                agent.sendall(len(b).to_bytes(4, "little") + b)
+            agent.close()
+        threading.Thread(target=serve, daemon=True).start()
+        fd = os.dup(app.fileno())
+        app.close()
+        violet._agent_open = lambda: fd
+
+    def tearDown(self):
+        violet._agent_open = self.real
+
+    def setUp(self):
+        self.real = violet._agent_open
+
+    def test_text_and_status(self):
+        heard = []
+        self.agent([{"t": "status", "message": "Asking Codex"}, {"t": "done", "text": "Hello"}])
+        self.assertEqual(violet.llm("hi", system="be brief", on_status=heard.append), "Hello")
+        self.assertEqual(heard, ["Asking Codex"])
+        self.assertEqual(self.seen["header"], {"prompt": "hi", "system": "be brief", "images": []})
+
+    def test_schema_answers_json_and_images_follow(self):
+        schema = {"type": "object", "properties": {"kcal": {"type": "number"}}}
+        self.agent([{"t": "done", "text": "{\"kcal\": 210}", "json": {"kcal": 210}}])
+        jpeg = b"\xff\xd8\xff\xe0rest"
+        got = violet.llm("eggs", images=[jpeg, (2, 1, bytes(6))], schema=schema)
+        self.assertEqual(got, {"kcal": 210})
+        self.assertEqual(self.seen["header"]["images"], [{"type": "jpeg", "width": 0, "height": 0, "bytes": 8},
+                                                         {"type": "rgb", "width": 2, "height": 1, "bytes": 6}])
+        self.assertEqual(self.seen["images"], [jpeg, bytes(6)])
+
+    def test_errors(self):
+        self.agent([{"t": "error", "code": "offline", "message": "not connected"}])
+        with self.assertRaises(violet.AgentError) as e:
+            violet.llm("hi")
+        self.assertEqual(e.exception.code, "offline")
+        with self.assertRaises(ValueError):
+            violet.llm("hi", images=[b"GIF89a"])
+        violet._agent_open = self.real
+        with self.assertRaises(violet.AgentError) as e:
+            violet.llm("hi")
+        self.assertEqual(e.exception.code, "unavailable", "the fake screen has no Agent")
 
 
 if __name__ == "__main__":

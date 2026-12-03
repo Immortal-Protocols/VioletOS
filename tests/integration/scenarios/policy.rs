@@ -375,3 +375,28 @@ fn a_sentinel_with_no_key_asks_every_boot_and_never_empties_the_store() {
     let notes = w.open_app("notes");
     assert_eq!(w.app(notes).socket(AF_INET, SOCK_STREAM), Err(EAGAIN), "an unsealed answer was kept");
 }
+
+#[test]
+fn the_agents_model_needs_llm_and_the_users_yes() {
+    // /dev/violet/agent (Sentinel decide.rs: capability `llm`): refused to an
+    // app that does not declare it; an installed app that does asks the user.
+    let mut w = World::boot(Image::new());
+    w.install("notes", "caps: net\n");
+    w.install("meals", "caps: llm\n");
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).open("/dev/violet/agent", O_RDWR), Err(EACCES), "not in its manifest");
+    assert_eq!(w.app(notes).sys("consent llm"), "deny");
+    let meals = w.open_app("meals");
+    assert_eq!(w.app(meals).sys("consent llm"), "pending");
+    assert!(w.logged("trusted ui: prompt") >= 1, "the user is asked\n{}", w.log());
+    w.answer_prompt(true);
+    assert_eq!(w.app(meals).sys("consent llm"), "allow");
+    assert!(w.app(meals).open("/dev/violet/agent", O_RDWR).is_ok());
+    // A no is kept: the app cannot reach the model.
+    w.install("snaps", "caps: llm camera\n");
+    let snaps = w.open_app("snaps");
+    assert_eq!(w.app(snaps).sys("consent llm"), "pending");
+    w.answer_prompt(false);
+    assert_eq!(w.app(snaps).sys("consent llm"), "deny");
+    assert_eq!(w.app(snaps).open("/dev/violet/agent", O_RDWR), Err(EACCES));
+}

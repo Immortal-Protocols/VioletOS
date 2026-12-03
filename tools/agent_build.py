@@ -14,15 +14,15 @@ offline and writes only inside DIR, so it runs inside Codex's workspace-write
 sandbox. It prints a JSON line: the program's path, size and build time.
 
 An app's manifest.txt (next to its app.txt) says what it may use on the
-phone ("caps: net mic camera audio-out bluetooth"; runtime/open/policy.rs;
+phone ("caps: net mic camera audio-out bluetooth llm"; runtime/open/policy.rs;
 raw "hci" is for the boot image's apps only). The
 program at `path` then ends with it (the manifest, its length, "VMF1"),
 which the phone splits off at install.
 
 Native apps are built for the phone's architecture: AArch64 by default,
 VIOLET_ARCH=aarch32 for the 32-bit system (tools/build_initfs.py ARCHES). Without one the app gets only its
-own /data, the screen and touch. Net, the microphone and the camera are
-asked of the user the first time the app uses them.
+own /data, the screen and touch. Net, the microphone, the camera and the
+Agent's model (llm) are asked of the user the first time the app uses them.
 
 A folder python/NAME with main.py is a Python app: `build` checks it with this Mac's
 Python 3.12, runs it once against a fake screen with taps across it (errors

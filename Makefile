@@ -251,6 +251,9 @@ ifeq ($(shell uname -s),Darwin)
 	@mkdir -p build/tests/companion-publisher
 	swiftc companion/mac/VioletAgent/Publisher.swift companion/mac/Tests/PublisherHost.swift -o build/tests/companion-publisher/host
 	build/tests/companion-publisher/host
+	@mkdir -p build/tests/companion-app-model
+	swiftc companion/mac/VioletAgent/AppModel.swift companion/mac/Tests/AppModelHost.swift -o build/tests/companion-app-model/host
+	build/tests/companion-app-model/host
 endif
 	python3 companion/mac/violet_rose/test_share.py
 	python3 companion/mac/violet_rose/test_companion_accounts.py

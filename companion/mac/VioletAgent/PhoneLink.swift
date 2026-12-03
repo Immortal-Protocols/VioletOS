@@ -13,6 +13,8 @@ final class PhoneLink {
         case json([String: Any])
         case mic(Data)
         case shield(Data)
+        /// A piece of an image for an app's request to the model (0x40, AppModel.swift `part`).
+        case appImage(Data)
         case note(String)
         /// The direct path opened (its address) or closed (nil).
         case direct(String?)
@@ -252,6 +254,8 @@ final class PhoneLink {
             onEvent(.mic(Data(body)))
         case 0x31 where body.count <= 1900:
             onEvent(.shield(Data(body)))
+        case 0x40 where body.count <= 16 * 1024:
+            onEvent(.appImage(Data(body)))
         case 0x22:
             // µ-law (G.711) at 16 kHz.
             var out = Data(capacity: body.count * 2)

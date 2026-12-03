@@ -135,6 +135,21 @@ final class AgentModel: ObservableObject {
         || ProcessInfo.processInfo.environment["VIOLET_LOCAL_ONLY"] == "1"
     private var nanoServer: NanoServer?
     private var localBuilder: LocalInklingBuilder?
+    /// Phone apps' questions (AppModel.swift), answered by the builder's model.
+    private let appModel = AppModelService()
+    /// The sign-in (and local provider) the builder runs on, for the apps' Codex.
+    private var appCodex: (login: CodexLogin, provider: LocalCodexProvider?)?
+    /// Phone apps may use the model (Saved.appModel).
+    @Published var appModelEnabled = true {
+        didSet {
+            guard appModelEnabled != oldValue else { return }
+            saved.appModel = appModelEnabled
+            Store.save(saved)
+            appModel.enabled = appModelEnabled
+            appModelChanged()
+        }
+    }
+    @Published private(set) var appModelState = "Waiting for the builder's model…"
     private let codexHome: URL
     private var login: CodexLogin?
     private var activeLogin: CodexLogin?
@@ -240,6 +255,21 @@ final class AgentModel: ObservableObject {
                 fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
         }
         loadCachedPhoneApps()
+        appModelEnabled = saved.appModel ?? true
+        appModel.enabled = appModelEnabled
+        appModel.log = { [weak self] s in self?.log(s) }
+        appModel.send = { [weak self] m in self?.link.send(m) }
+        appModel.make = { [weak self] backend in
+            guard let self else { return nil }
+            switch backend {
+            case .chat(let port):
+                return ChatCompletionsAnswerer(port: port)
+            case .codex:
+                guard let codex = self.appCodex else { return nil }
+                return CodexAnswerer(login: codex.login, provider: codex.provider,
+                                     workspace: self.support.appendingPathComponent("app-model"), log: { [weak self] s in self?.log(s) })
+            }
+        }
         log("Violet Agent started; Mac key \(identity.publicKey.rawRepresentation.hex.prefix(16)); repo \(repo.path); backend \(backendKind.rawValue)")
     }
 
@@ -785,6 +815,7 @@ final class AgentModel: ObservableObject {
         builder.onStop = { [weak self, weak builder] in
             guard let self, self.builder === builder else { return }
             self.trial?.stopBroker()
+            if !self.localInkling { self.appCodex = nil; self.setAppBackend(nil, label: "") }
         }
         self.builder?.stop()
         self.builder = builder
@@ -861,8 +892,22 @@ final class AgentModel: ObservableObject {
                 self.trial?.stopBroker()
             } else {
                 if provider == nil { self.codexState = "Builder ready (\(builder.model))" }
+                // Phone apps ask the same model as the builder.
+                self.appCodex = (login, provider)
+                self.setAppBackend(.codex(home: login.home.path, provider: provider?.url), label: provider == nil ? "Codex (\(builder.model))" : "Inkling through Codex")
             }
         })
+    }
+
+    /// The model phone apps ask (AppModel.swift): the builder's, as it becomes ready.
+    private func setAppBackend(_ backend: AppModelService.Backend?, label: String) {
+        appModel.setBackend(backend)
+        appModelState = backend == nil ? "No model for apps" : "Apps ask \(label)"
+        appModelChanged()
+    }
+
+    private func appModelChanged() {
+        if online { link.send(["t": "llm_available", "enabled": appModel.available]) }
     }
 
     /// Rose started a build task: the builder takes it, and reports back to her task.
@@ -875,8 +920,10 @@ final class AgentModel: ObservableObject {
             guard let self else { return }
             guard ok else {
                 self.codexState = "Local Inkling server unavailable on port \(server.port)"
+                self.setAppBackend(nil, label: "")
                 return
             }
+            self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
             let lb = LocalInklingBuilder(repo: self.repo, workspace: self.workspace, port: server.port)
             lb.onLog = { [weak self] line in self?.log(line) }
             lb.onProgress = { [weak self] detail in
@@ -1096,11 +1143,13 @@ final class AgentModel: ObservableObject {
                 phoneArch = nil
                 phoneChecksPython = false
                 phoneMulaw = false
+                if let key = phone?.key { appModel.drop(phone: key) }
             }
             agent.phone(online: up)
             if up {
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
-                                            "agent_name": agentName, "shield": true, "locomo": locomoApp != nil]
+                                            "agent_name": agentName, "shield": true, "locomo": locomoApp != nil,
+                                            "llm": appModel.available]
                 if locomoApp != nil {
                     hello["locomo_lan"] = LocomoServer.shared.urls
                     hello["locomo_token"] = LocomoServer.shared.token
@@ -1144,6 +1193,8 @@ final class AgentModel: ObservableObject {
                 recording!.append(pcm)
                 if recording!.count % (32000 * 5) < pcm.count { saveRecording() }
             }
+        case .appImage(let data):
+            appModel.part(data)
         case .shield(let data):
             guard let session = shieldSession else { return }
             Shield.shared.receiveAgent(data, session: session) { [weak self] warning in
@@ -1423,6 +1474,10 @@ final class AgentModel: ObservableObject {
                     self.link.send(["t": "locomo_control_status", "message": message])
                 }
             }
+        case "llm":
+            appModel.receive(o, phone: phone?.key ?? "")
+        case "llm_cancel":
+            if let id = o["id"] as? Int { appModel.cancel(id: id, phone: phone?.key ?? "") }
         case "locomo_browse":
             receiveLocomoBrowse(o)
         case "locomo_make":

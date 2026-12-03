@@ -1462,6 +1462,11 @@ impl Runtime {
             }
             "/dev/violet/events" => Kind::Events,
             "/dev/violet/sys" => Kind::Sys { pending: Vec::new() },
+            // The paired Agent's model (capability `llm`): a socket to the Agent.
+            "/dev/violet/agent" => match self.agent_channel(i) {
+                Ok(k) => k,
+                Err(e) => return Done(e),
+            },
             "/dev/violet/bio" => {
                 if !super::device::fp::present(self.fp) {
                     return Done(ENODEV);

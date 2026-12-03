@@ -17,6 +17,7 @@ struct Saved: Codable {
     var voice: String?   // the RoseOS (Phonon) voice
     var backend: String? // "rose" (default) or "bro" (pixel-voice)
     var phonesWithFirstApp: Set<String>?
+    var appModel: Bool?  // phone apps may ask the build model (on unless false)
 }
 
 enum Store {
