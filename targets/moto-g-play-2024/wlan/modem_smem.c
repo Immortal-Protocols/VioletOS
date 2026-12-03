@@ -1008,7 +1008,8 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
             }
 #ifdef FOGONA_JOIN
 #ifdef FOGONA_RADIO
-            if (message == 0x5002 && tag == 41 && size >= 8 && stop_pending && !wlan_dma_load32(p + i + 4))
+            // The stopped-event payload is a single little-endian vdev_id.
+            if (message == 0x5002 && tag == 41 && size >= 4 && stop_pending && !wlan_dma_load32(p + i))
                 station_stopped = 1;
 #endif
             if (message==0x5001 && tag==40 && size>=16 && station_stage==JOIN_WAIT_VDEV) {
