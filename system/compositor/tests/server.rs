@@ -1032,8 +1032,8 @@ fn on_the_handset_the_agents_edge_lights_the_top_corners_over_any_app() {
 
 #[test]
 fn the_edge_listening_lights_all_three_rows_each_a_little_less_inside() {
-    // round 31: while it listens every row is lit, each a little less than the one outside
-    // it, and each row's dots 0.86 the size of the row outside; three rows the form in use
+    // rounds 31-32: while it listens every row is lit, each a little less than the one outside
+    // it, each row's dots 0.82 the size of the row outside; the ramp of three rows
     let mut e = ui::edge::Edge::new();
     e.set_rows(true);
     assert_eq!(e.rows(), 3);
@@ -1043,11 +1043,12 @@ fn the_edge_listening_lights_all_three_rows_each_a_little_less_inside() {
         e.push(0.0, 0.0);
         e.step(1.0 / 60.0);
     }
-    // the agent's side along the top, near its corner: the rows by their height (3.4, 7.2, 11
-    // logical in: 6.8, 14.4, 22 device)
+    // the agent's side along the top, near its corner, where the ramp's three rows all run
+    // (its inner rows end at 0.68 and 0.4 of the length): the rows by their height (3.8, 7.7,
+    // 11.6 logical in: 7.6, 15.4, 23.2 device)
     let mut rows = [(0.0f32, 0.0f32); 3];
     e.each(|x, y, r, a, left| {
-        if left && x > 80.0 && x < 200.0 {
+        if left && x > 50.0 && x < 90.0 {
             let k = if y < 10.0 { 0 } else if y < 18.0 { 1 } else { 2 };
             rows[k] = (rows[k].0.max(a), rows[k].1.max(r));
         }
@@ -1055,7 +1056,9 @@ fn the_edge_listening_lights_all_three_rows_each_a_little_less_inside() {
     assert!(rows.iter().all(|&(a, _)| a > 0.5), "every row is lit: {rows:?}");
     assert!(rows[0].0 >= rows[1].0 && rows[1].0 >= rows[2].0, "each a little less inside: {rows:?}");
     assert!(rows[1].1 < rows[0].1 && rows[2].1 < rows[1].1, "each row's dots smaller inside: {rows:?}");
-    assert!(rows[0].1 <= 1.05 * 2.0 + 0.01, "the outer dots at most 1.05 lit: {rows:?}");
+    assert!(rows[0].1 <= 1.2 * 2.0 + 0.01, "the outer dots at most 1.2 (the ramp's max): {rows:?}");
+    // round 32: solid dots, their middles on half pixels
+    e.each(|x, y, _, a, _| assert!(a == 1.0 && (x * 2.0).fract() == 0.0 && (y * 2.0).fract() == 0.0, "{x} {y} {a}"));
     // two rows when chosen: fewer dots
     let count = |e: &ui::edge::Edge| { let mut n = 0; e.each(|_, _, _, _, _| n += 1); n };
     let three = count(&e);

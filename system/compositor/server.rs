@@ -138,6 +138,10 @@ impl Sprung {
 /// the agent's phase and whether it has answered), the answer spring `e` (0.4, 0.88), the dip
 /// that says "pull me" (on the snap spring: 9 when the agent comes, 7 when it answers) and the
 /// lamp that breathes while it thinks (1 to 0.25 and back in 1.6 s).
+/// Rows given back and painted over at once (the band, the droplet): small enough that the
+/// panel, reading the memory as it is written, never catches a strip half done.
+const STRIP: u32 = 4;
+
 /// Faceplate round 31: the island is out of use (interactions.island, islandLine, agentIsle).
 const NO_ISLAND: bool = true;
 
@@ -1121,6 +1125,8 @@ impl Display {
         if agent_front {
             self.droplet.fade();
         }
+        // the black gives way to the agent's screen's tone as it pours (the tone the agent tells)
+        self.droplet.tone = self.island.tone;
         let dt = if self.droplet_ns == 0 { 0.016 } else { (now.saturating_sub(self.droplet_ns) as f32 * 1e-9).clamp(0.0, 0.05) };
         self.droplet_ns = now;
         if self.droplet.visible() && self.droplet.step(dt) {
@@ -1146,9 +1152,14 @@ impl Display {
         let (lx, ly, t) = (x as f32 / 2.0, y as f32 / 2.0, now as f32 * 1e-9);
         if self.droplet.phase == ui::droplet::HELD {
             if down {
-                self.droplet.drag(lx, t);
-            } else if self.droplet.release() {
-                self.events |= EV_AGENT_OPEN;
+                self.droplet.drag(lx, ly, t);
+            } else {
+                match self.droplet.release() {
+                    ui::droplet::OPEN => self.events |= EV_AGENT_OPEN,
+                    // pushed back into the edge (round 32): the agent goes away
+                    ui::droplet::AWAY => self.events |= EV_AGENT_AWAY,
+                    _ => {}
+                }
             }
             self.droplet_dirty = true;
             return true;
@@ -1176,14 +1187,22 @@ impl Display {
         }
         let t0 = hw.ticks();
         // filling the screen it only grows: what is under it stays covered; fading, and at the
-        // edge, the app's pixels come first
+        // edge, the app's pixels come first. Strip by strip (STRIP rows): each strip given back
+        // and painted at once, so the panel, which reads this memory while it is written, never
+        // shows the app's pixels without the droplet over them (the owner, 3 December: "the
+        // whole screen glitches and flashes")
         let launching = self.droplet.phase == ui::droplet::LAUNCH;
-        if !launching {
-            self.comp.recopy(hw, area);
-        }
-        if self.droplet.visible() {
-            let mut pen = Pen { hw: &mut *hw, clip: area };
-            ui::paint_droplet(&mut pen, &self.droplet);
+        let mut y = area.y0;
+        while y < area.y1 {
+            let strip = Rect::new(area.x0, y, area.x1, (y + STRIP).min(area.y1));
+            if !launching {
+                self.comp.recopy(hw, strip);
+            }
+            if self.droplet.visible() {
+                let mut pen = Pen { hw: &mut *hw, clip: strip };
+                ui::paint_droplet(&mut pen, &self.droplet);
+            }
+            y = strip.y1;
         }
         self.comp.finish(hw, t0, area.area(), area.y0, area.y1);
         self.droplet_drawn = if self.droplet.visible() { now_rect } else { Rect::new(0, 0, 0, 0) };
@@ -1200,19 +1219,27 @@ impl Display {
             return;
         }
         let rows = if self.edge_on { ui::edge::ROWS } else { BAND_H };
-        if !self.comp.recopy_top(hw, rows) {
+        if !self.comp.has_surface() {
             return;
         }
         self.drawn_band = Some(band);
         self.voice.dirty = false;
         self.island.dirty = false;
         let t0 = hw.ticks();
-        {
-            let mut pen = Pen { hw: &mut *hw, clip: Rect::new(0, 0, W, rows) };
-            let level = self.voice.out_env.max(self.voice.in_env);
+        // strip by strip: the app's rows given back and the band printed over them at once, so
+        // the panel never reads a strip without its band (the edge flashed: "super flashy")
+        let level = self.voice.out_env.max(self.voice.in_env);
+        let (voice, island) = (self.voice.render(), self.island.view(level));
+        let mut y = 0;
+        while y < rows {
+            let strip = Rect::new(0, y, W, (y + STRIP).min(rows));
+            self.comp.recopy(hw, strip);
+            let mut pen = Pen { hw: &mut *hw, clip: strip };
             let edge = self.edge_on.then_some(&self.edge);
-            ui::band_over_app(&mut pen, self.band.status, self.band.indicators, &self.voice.render(), &self.island.view(level), edge);
+            ui::band_over_app(&mut pen, self.band.status, self.band.indicators, &voice, &island, edge);
+            y = strip.y1;
         }
+        self.comp.top_wanted = false;
         self.comp.finish(hw, t0, (W * rows) as u64, 0, rows);
     }
 

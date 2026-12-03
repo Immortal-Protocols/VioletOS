@@ -406,6 +406,11 @@ impl Compositor {
         true
     }
 
+    /// There is a surface of the app's to give rows back from.
+    pub fn has_surface(&self) -> bool {
+        self.pending.is_some() || self.front.is_some()
+    }
+
     /// The app's own pixels in `r` again, by the processor (the droplet is drawn over them).
     pub fn recopy(&mut self, hw: &mut impl Hardware, r: Rect) -> bool {
         let Some(buf) = self.pending.map(|(b, _)| b).or(self.front) else { return false };

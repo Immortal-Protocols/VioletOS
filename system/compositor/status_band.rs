@@ -69,8 +69,14 @@ fn ink_over(p: &mut Pen<impl Hardware>) -> u32 {
 }
 
 fn glyph_over(p: &mut Pen<impl Hardware>, offset: usize, width: usize, x: u32, y: u32, ink: u32) {
+    // within the pen's clip (the band is painted strip by strip)
+    let clip = p.clip;
     let dest = p.hw.scanout();
     for row in 0..32 {
+        let at_y = y + row as u32;
+        if at_y < clip.y0 || at_y >= clip.y1 {
+            continue;
+        }
         for col in 0..width {
             let a = u32::from(ATLAS[offset + row * width + col]);
             if a == 0 {
@@ -356,12 +362,16 @@ pub mod edge {
         pitch: f32,
         first: f32,
         gap: f32,
-        rest: f32,
-        lit: f32,
+        /// A dot's radius from MIN (hardly lit) to MAX (wholly): round 32's solid dots carry
+        /// their strength in their size, never their transparency.
+        min: f32,
+        max: f32,
+        /// How far along its length each row runs (the ramp's inner rows end sooner).
+        reach: [f32; 3],
     }
-    const TWO: Rows = Rows { n: 2, pitch: 5.0, first: 4.0, gap: 4.5, rest: 0.6, lit: 1.15 };
-    // round 31: three rows the form in use: pitch 4.4, rows 3.4 / 7.2 / 11.0 in
-    const THREE: Rows = Rows { n: 3, pitch: 4.4, first: 3.4, gap: 3.8, rest: 0.62, lit: 1.05 };
+    // interactions::edge_rows (round 32): two rows in use; the other choice a ramp of three
+    const TWO: Rows = Rows { n: 2, pitch: 5.0, first: 4.0, gap: 4.6, min: 0.5, max: 1.3, reach: [1.0, 1.0, 1.0] };
+    const THREE: Rows = Rows { n: 3, pitch: 4.6, first: 3.8, gap: 3.9, min: 0.46, max: 1.2, reach: [1.0, 0.68, 0.4] };
     // interactions::edge_listening (round 27): while it only listens the outer row alone is
     // lit (BRIGHT over REACH of its length, breathing); the rows further in are only marked,
     // and every row's dots are INNER the size of the row outside it; your side the same way in
@@ -371,11 +381,11 @@ pub mod edge {
     // the row outside it; yours the same way at YOU_BRIGHT (round 27's one row was a misreading)
     const BRIGHT: f32 = 0.94;
     const REACH: f32 = 0.8;
-    const INNER: f32 = 0.86;
+    const INNER: f32 = 0.82;
     const ROW_BRIGHT: [f32; 3] = [1.0, 0.84, 0.68];
-    const MARKED: [f32; 3] = [0.56, 0.42, 0.32];
-    const YOU_BRIGHT: f32 = 0.74;
-    const YOU_MARKED: [f32; 3] = [0.5, 0.38, 0.28];
+    const MARKED: [f32; 3] = [0.2, 0.14, 0.1];
+    const YOU_BRIGHT: f32 = 0.8;
+    const YOU_MARKED: [f32; 3] = [0.2, 0.14, 0.1];
     const SOFT: f32 = 0.3;
     const BREATH: f32 = 0.045;
     const PERIOD: f32 = 5.03;
@@ -391,6 +401,11 @@ pub mod edge {
     fn smooth(x: f32) -> f32 {
         let t = x.clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
+    }
+    /// The nearest half pixel to `v` (device px, not negative): a dot's middle lies on one, so
+    /// every dot is the same crisp disc (round 32).
+    fn floor_half(v: f32) -> f32 {
+        ((v * 2.0 + 0.5) as i32) as f32 / 2.0
     }
     fn cosf(x: f32) -> f32 {
         sinf(x + core::f32::consts::FRAC_PI_2)
@@ -511,7 +526,11 @@ pub mod edge {
                         (r_screen - cosf(th) * r, r_screen - sinf(th) * r, n / r * r_screen)
                     };
                     let a = if s < 0.0 { -s } else { s };
-                    let far = a / if s > 0.0 { TOP } else { SIDE };
+                    let far = a / (if s > 0.0 { TOP } else { SIDE } * e.rows.reach[(row as usize).min(2)]);
+                    if far > 1.0 {
+                        u += pitch;
+                        continue;
+                    }
                     data.dots[e.n] = Dot { a, far, row, x, y, end: ((1.0 - far) / 0.2).min(1.0) };
                     e.n += 1;
                     u += pitch;
@@ -541,7 +560,7 @@ pub mod edge {
             if self.phase == IDLE {
                 return;
             }
-            let breath = REACH + BREATH * sinf(self.t * core::f32::consts::TAU / PERIOD);
+            let _ = PERIOD;
             let data = data();
             for sd in 0..2 {
                 data.side[sd].step(dt);
@@ -564,7 +583,9 @@ pub mod edge {
                     // one row lit is for listening; while the agent speaks every row of its side is
                     // lit at least as while listening, the voice running through them (round 29)
                     {
-                        let here = if sd == 0 { BRIGHT } else { YOU_BRIGHT } * ROW_BRIGHT[(row as usize).min(2)] * smooth((breath - far) / SOFT);
+                        // each side breathes on its own (design: sin(t · 1.25 + side · 1.6))
+                        let breath = REACH + BREATH * sinf(self.t * 1.25 + sd as f32 * 1.6);
+                        let here = if sd == 0 { BRIGHT } else { YOU_BRIGHT } * ROW_BRIGHT[(row as usize).min(2)] * smooth((breath - far - row_f * 0.03) / SOFT);
                         if here > want * glow {
                             want = here;
                             glow = 1.0;
@@ -589,24 +610,26 @@ pub mod edge {
                 for i in 0..self.n {
                     let dot = data.dots[i];
                     let on = data.lit[sd][i];
-                    // rest marks (no powf here): yours (1 − far)^1.2 and ^1.6 as ^1.25 and ^1.5;
-                    // the agent's MARKED · (1 − far)^0.9 and ^1.2 as ^0.875 and ^1.25
+                    // round 32: solid dots. How lit a dot is, is its size (MIN to MAX, × INNER a
+                    // row inward), never its transparency; its middle on a half pixel
+                    let row = (dot.row as usize).min(2);
+                    let marked = if sd == 0 { MARKED } else { YOU_MARKED }[row];
                     let f1 = (1.0 - dot.far).max(0.0);
-                    let marked = if sd == 0 { MARKED } else { YOU_MARKED }[(dot.row as usize).min(2)];
-                    let rest = marked * if dot.row == 0 {
-                        if f1 > 0.0 { f1 / sqrtf(sqrtf(sqrtf(f1))) } else { 0.0 }
-                    } else {
-                        f1 * sqrtf(sqrtf(f1))
-                    };
-                    let alpha = (rest + on * data.glow[sd][i]).min(1.0) * show * dot.end;
-                    if alpha < 0.02 {
+                    // (1 − far)^(0.9 + 0.3 row) without powf: 0.9 as f·f^-0.1, 1.2 and 1.5 near
+                    let fall = match row { 0 => f1 / sqrtf(sqrtf(sqrtf(f1.max(1e-6)))), 1 => f1 * sqrtf(sqrtf(f1)), _ => f1 * sqrtf(f1) };
+                    let level = (marked * fall + on * data.glow[sd][i]).min(1.0) * dot.end;
+                    let Rows { min, max, .. } = self.rows;
+                    let mut inner = 1.0;
+                    for _ in 0..row {
+                        inner *= INNER;
+                    }
+                    let rad = (min + (max - min) * level) * inner * (0.35 + 0.65 * show);
+                    if level < 0.04 || rad < 0.3 {
                         continue;
                     }
                     let x = if sd == 1 { WIDTH - dot.x } else { dot.x };
-                    // every row's dots INNER the size of the row outside it, lit or not
-                    let size = match dot.row { 0 => 1.0, 1 => INNER, _ => INNER * INNER };
-                    let Rows { rest: r0, lit: r1, .. } = self.rows;
-                    f(x * SCALE, dot.y * SCALE, (r0 + (r1 - r0) * on) * size * SCALE, alpha, sd == 0);
+                    let half = |v: f32| floor_half(v * SCALE);
+                    f(half(x), half(dot.y), rad * SCALE, (show * 1.5).min(1.0), sd == 0);
                 }
             }
         }
@@ -624,10 +647,27 @@ pub fn paint_edge(p: &mut Pen<impl Hardware>, e: &edge::Edge) {
 
 /// A dot, cut by the rows the edge owns.
 fn disc_rows(p: &mut Pen<impl Hardware>, cx: f32, cy: f32, r: f32, color: u32, alpha: f32, rows: i32) {
-    for py in floor(cy - r - 1.0).max(0)..=ceil(cy + r + 1.0).min(rows - 1) {
-        for px in floor(cx - r - 1.0).max(0)..=ceil(cx + r + 1.0).min(W as i32 - 1) {
+    // within the pen's clip: the band is painted strip by strip, each strip only its own rows
+    let clip = p.clip;
+    let (top, foot) = ((clip.y0 as i32).max(0), (clip.y1 as i32).min(rows) - 1);
+    let (left, right) = ((clip.x0 as i32).max(0), (clip.x1 as i32).min(W as i32) - 1);
+    for py in floor(cy - r - 1.0).max(top)..=ceil(cy + r + 1.0).min(foot) {
+        for px in floor(cx - r - 1.0).max(left)..=ceil(cx + r + 1.0).min(right) {
             let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
-            let cover = (r + 0.5 - super::sqrtf(dx * dx + dy * dy)).clamp(0.0, 1.0);
+            // a small dot (a few pixels across, round 32's solid dots) by how many of 16 points
+            // in the pixel lie inside it, so it stays round; a larger one by its distance
+            let cover = if r < 2.5 {
+                let mut n = 0;
+                for k in 0..16 {
+                    let (sx, sy) = (dx - 0.5 + ((k & 3) as f32 + 0.5) / 4.0, dy - 0.5 + ((k >> 2) as f32 + 0.5) / 4.0);
+                    if sx * sx + sy * sy <= r * r {
+                        n += 1;
+                    }
+                }
+                n as f32 / 16.0
+            } else {
+                (r + 0.5 - super::sqrtf(dx * dx + dy * dy)).clamp(0.0, 1.0)
+            };
             if cover > 0.0 {
                 let dest = p.hw.scanout();
                 let at = py as usize * W as usize + px as usize;
@@ -652,35 +692,62 @@ fn disc_rows(p: &mut Pen<impl Hardware>, cx: f32, cy: f32, r: f32, color: u32, a
 /// response 0.3 (the button hints); the swell on 1.0 and 0.4; the zoom to the whole screen on
 /// 1.1 and 0.424 (the camera's launch from its button).
 pub mod droplet {
-    use super::super::{sqrtf, expf};
+    use super::super::sinf;
 
     const SCALE: f32 = 2.0;
     const W: f32 = 360.0;
+    const H: f32 = 800.0;
     /// interactions::agent_open::spring (round 31): iOS's full-screen cover, response 0.344 s,
     /// damping ratio 1.
-    const AGENT_OPEN_RESPONSE: f32 = 0.344;
-    const H: f32 = 800.0;
+    const OPEN_RESPONSE: f32 = 0.344;
     /// The power key on the Moto G Play 2024: logical rows 261 to 334 at the right edge
     /// (measured from Motorola's renders, ±5).
     pub const KEY_Y: f32 = 297.5;
     pub const KEY_LEN: f32 = 72.0;
-    /// At rest: how far it stands out of the edge, the corner of its box, its fillet.
-    const OUT: f32 = 16.0;
-    const CORNER: f32 = 14.0;
-    const FILLET: f32 = 12.0;
-    /// Its box, most of it beyond the edge.
-    const DEPTH: f32 = 50.0;
-    /// Pulled this far in (or flicked in), it opens the agent's page.
+    // interactions::droplet (round 32): a liquid, not a box with fillets. From the edge an S
+    // down to a flat middle, the middle, an S back: the plateau PLATEAU long, OUT out at rest;
+    // each shoulder SHOULDER + SHOULDER_GROWS per px it stands out, one cubic with its first
+    // handle on the edge EASE.0 of the shoulder before its end and its second on the plateau's
+    // line EASE.1 before its end (tangent at both ends: no corner)
+    const OUT: f32 = 15.0;
+    const PLATEAU: f32 = 46.0;
+    const SHOULDER: f32 = 30.0;
+    const SHOULDER_GROWS: f32 = 0.9;
+    const EASE: (f32, f32) = (0.42, 0.62);
+    /// Alive: it breathes, and every BECKON_EVERY s it bulges in once (a kick of BECKON px/s on
+    /// the wobble spring) to say it can be pulled.
+    const BREATH: f32 = 1.6;
+    const BREATH_RATE: f32 = 2.1;
+    const BECKON_EVERY: f32 = 3.2;
+    const BECKON: f32 = 150.0;
+    const WOBBLE: (f32, f32) = (0.5, 0.42);
+    /// Its own shape's spring (it comes, it returns).
+    const SHAPE: (f32, f32) = (0.34, 0.62);
+    /// Pulled: its middle follows the finger along the edge by FOLLOWS, the plateau grows by a
+    /// quarter of the pull.
+    const FOLLOWS: f32 = 0.5;
+    /// Pulled this far in (or flicked in), it opens the agent's page; pushed back this far
+    /// toward the edge, the agent goes away.
     pub const COMMIT: f32 = 96.0;
     const FLICK: f32 = 550.0;
-    /// The rim of the screen's own corners.
-    const SCREEN_CORNER: f32 = 24.0;
+    pub const PUSH_AWAY: f32 = 14.0;
+    /// The agent's screen poured out of it: out to W + SWEEP, the plateau's half to H/2 + SWEEP,
+    /// the shoulders longer by WAVE·sin(πp); its black gives way to the screen's tone over the
+    /// first MELTS of the way.
+    const SWEEP: f32 = 60.0;
+    const WAVE: f32 = 150.0;
+    const MELTS: f32 = 0.25;
 
     pub const HIDDEN: u8 = 0;
     pub const SHOWN: u8 = 1;
     pub const HELD: u8 = 2;
     pub const LAUNCH: u8 = 3;
     pub const FADE: u8 = 4;
+
+    /// What a release did.
+    pub const NOTHING: u8 = 0;
+    pub const OPEN: u8 = 1;
+    pub const AWAY: u8 = 2;
 
     #[derive(Clone, Copy, Default)]
     struct Spr {
@@ -693,7 +760,7 @@ pub mod droplet {
         fn at(x: f32) -> Self {
             Spr { x, v: 0.0, to: x }
         }
-        fn step(&mut self, dt: f32, response: f32, ratio: f32) -> bool {
+        fn step(&mut self, dt: f32, (response, ratio): (f32, f32)) -> bool {
             if self.x == self.to && self.v == 0.0 {
                 return false;
             }
@@ -720,52 +787,122 @@ pub mod droplet {
     pub struct Droplet {
         pub phase: u8,
         out: Spr,
-        len: Spr,
+        plateau: Spr,
         cy: Spr,
-        depth: Spr,
-        corner: Spr,
-        fillet: Spr,
-        swell: Spr,
+        wobble: Spr,
+        /// The pour: its progress on the cover spring, and the shape it started from (out,
+        /// plateau's half, middle, shoulder).
+        pour: Spr,
+        from: (f32, f32, f32, f32),
         alpha: f32,
-        pulse: f32,
-        /// The finger: where it came down (x), how far in it has pulled, its speed in.
-        start: f32,
+        /// The finger: where it came down, how far in it has pulled, its speed in.
+        start: (f32, f32),
+        held_cy: f32,
         pull: f32,
         last: (f32, f32),
         speed: f32,
         t: f32,
+        beckon_in: f32,
+        /// The tone of the agent's screen, which the droplet's black gives way to as it pours.
+        pub tone: u32,
+    }
+
+    /// One shoulder's curve at parameter `u` (0 at the edge, 1 at the plateau): how far out it
+    /// stands (a share of `out`) and how far along it is (a share of the shoulder).
+    fn cubic(u: f32) -> (f32, f32) {
+        let (a, b) = (1.0 - u, u);
+        let out = 3.0 * a * b * b + b * b * b;
+        let along = 3.0 * a * a * b * EASE.0 + 3.0 * a * b * b * (1.0 - (1.0 - EASE.1)) + b * b * b;
+        (out, along)
+    }
+
+    /// How far out the shoulder stands at `along` (0 to 1 of its length from the edge), a share
+    /// of the droplet's out: the curve's parameter found by halving (it rises with `along`).
+    fn shoulder_at(along: f32) -> f32 {
+        if along <= 0.0 {
+            return 0.0;
+        }
+        if along >= 1.0 {
+            return 1.0;
+        }
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..14 {
+            let mid = (lo + hi) * 0.5;
+            if cubic(mid).1 < along { lo = mid } else { hi = mid }
+        }
+        cubic((lo + hi) * 0.5).0
     }
 
     impl Droplet {
         pub fn new() -> Self {
-            Droplet { phase: HIDDEN, out: Spr::at(0.0), len: Spr::at(KEY_LEN), cy: Spr::at(KEY_Y), depth: Spr::at(DEPTH), corner: Spr::at(CORNER), fillet: Spr::at(FILLET), swell: Spr::at(0.2), alpha: 1.0, pulse: 0.0, start: 0.0, pull: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0 }
+            Droplet {
+                phase: HIDDEN, out: Spr::at(0.0), plateau: Spr::at(PLATEAU), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
+                pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SHOULDER), alpha: 1.0, start: (0.0, 0.0), held_cy: KEY_Y,
+                pull: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, beckon_in: BECKON_EVERY, tone: 0xff00_0000,
+            }
         }
 
-        /// It comes out of the edge (the agent has come).
+        /// It comes out of the edge (the agent has come): a wide, shallow bulge that gathers
+        /// into its shape on its own spring.
         pub fn show(&mut self) {
             if self.phase != HIDDEN {
                 return;
             }
+            let tone = self.tone;
             *self = Droplet::new();
+            self.tone = tone;
             self.phase = SHOWN;
-            // it comes as Apple's does (measured from Apple's film of Camera Control): a wide,
-            // shallow bulge of the edge that deepens and gathers into its shape, nine tenths
-            // there in about 0.17 s; then a little swell past its size and back
-            self.len.x = KEY_LEN * 1.7;
-            self.swell.x = 1.0;
+            self.plateau.x = PLATEAU * 1.7;
             self.out.to = OUT;
-            self.swell.to = 1.08;
-            self.pulse = 0.2;
         }
 
         /// It goes back into the edge.
         pub fn hide(&mut self) {
             if matches!(self.phase, SHOWN | HELD) {
-                // back into the edge, drawing in toward the key's middle as it sinks
                 self.phase = HIDDEN;
                 self.out.to = 0.0;
-                self.len.to = KEY_LEN * 0.6;
+                self.plateau.to = PLATEAU * 0.6;
+                self.wobble.to = 0.0;
             }
+        }
+
+        /// The shape now: out, the plateau's half, the middle, the shoulder (logical px).
+        fn shape(&self) -> (f32, f32, f32, f32) {
+            if matches!(self.phase, LAUNCH | FADE) {
+                let p = self.pour.x.clamp(0.0, 1.05);
+                let (o, half, cy, sh) = self.from;
+                let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
+                return (
+                    lerp(o, W + SWEEP, p),
+                    lerp(half, H / 2.0 + SWEEP, (1.2 * p).min(1.0)),
+                    lerp(cy, H / 2.0, p),
+                    sh + WAVE * sinf(core::f32::consts::PI * p.min(1.0)),
+                );
+            }
+            let alive = if self.phase == SHOWN { BREATH * sinf(self.t * BREATH_RATE) } else { 0.0 };
+            let o = (self.out.x + self.wobble.x + if self.out.x > 0.5 { alive } else { 0.0 }).max(0.0);
+            (o, self.plateau.x / 2.0, self.cy.x, SHOULDER + SHOULDER_GROWS * o)
+        }
+
+        /// How far in from the right edge the droplet reaches on logical row `y` (0: not there).
+        pub fn reach_at(&self, y: f32) -> f32 {
+            let (o, half, cy, sh) = self.shape();
+            let d = (y - cy).abs();
+            if d <= half {
+                return o;
+            }
+            o * shoulder_at(1.0 - (d - half) / sh.max(0.01))
+        }
+
+        /// The colour it is drawn in now: black, giving way to the agent's screen's tone over
+        /// the first quarter of the pour.
+        pub fn colour(&self) -> u32 {
+            if !matches!(self.phase, LAUNCH | FADE) {
+                return 0xff00_0000;
+            }
+            let k = (self.pour.x / MELTS).clamp(0.0, 1.0);
+            let ch = |s: u32| (((self.tone >> s) & 255) as f32 * k) as u32;
+            0xff00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0)
         }
 
         /// A finger lands at (x, y), logical px: true if it takes the droplet.
@@ -773,74 +910,74 @@ pub mod droplet {
             if self.phase != SHOWN {
                 return false;
             }
-            let s = self.swell.x.max(0.5);
-            let half = self.len.x * s / 2.0 + 24.0;
-            if x < W - (self.out.x * s + 30.0) || (y - self.cy.x).abs() > half {
+            let (o, half, cy, sh) = self.shape();
+            if x < W - (o + 30.0) || (y - cy).abs() > half + sh * 0.5 + 24.0 {
                 return false;
             }
             self.phase = HELD;
-            self.start = x;
+            self.start = (x, y);
+            self.held_cy = self.cy.x;
             self.pull = 0.0;
             self.last = (x, t);
             self.speed = 0.0;
-            self.swell.to = 1.15;
+            self.wobble = Spr::at(0.0);
             true
         }
 
-        /// The finger moved: the droplet follows it in, one to one, and swells a little as it
-        /// is drawn out (Apple's rubber band: ln(1 + d/100) / (1 + ln(1 + d/100))).
-        pub fn drag(&mut self, x: f32, t: f32) {
+        /// The finger moved: the droplet follows it in, one to one; its middle follows it along
+        /// the edge by half, and its plateau grows by a quarter of the pull.
+        pub fn drag(&mut self, x: f32, y: f32, t: f32) {
             if self.phase != HELD {
                 return;
             }
-            self.pull = (self.start - x).max(-OUT);
+            self.pull = (self.start.0 - x).max(-OUT);
             let dt = t - self.last.1;
             if dt > 0.004 {
                 let v = (self.last.0 - x) / dt;
                 self.speed = self.speed * 0.4 + v * 0.6;
                 self.last = (x, t);
             }
-            let d = self.pull.max(0.0);
-            let l = ln1p(d / 100.0);
-            self.out.to = OUT + self.pull;
-            self.out.x = self.out.to;
-            self.out.v = 0.0;
-            self.swell.to = 1.15 + 0.2 * l / (1.0 + l);
-        }
-
-        /// The finger lifted: true if the agent's page is to open.
-        pub fn release(&mut self) -> bool {
-            if self.phase != HELD {
-                return false;
-            }
-            if self.pull >= COMMIT || (self.speed >= FLICK && self.pull >= 20.0) {
-                self.launch();
-                return true;
-            }
-            self.phase = SHOWN;
-            self.out.to = OUT;
-            self.out.v = -self.speed.min(2000.0);
-            self.swell.to = 1.0;
-            false
-        }
-
-        /// The droplet becomes the screen (Apple's camera, launched from its button).
-        fn launch(&mut self) {
-            self.phase = LAUNCH;
-            self.out.to = W + 40.0;
-            self.depth.to = W + 80.0;
-            self.len.to = H + 40.0;
-            self.cy.to = H / 2.0;
-            self.corner.to = SCREEN_CORNER;
-            self.fillet.to = 0.0;
-            self.swell.to = 1.0;
-            // round 31: every part from rest on the cover spring (step())
-            for s in [&mut self.out, &mut self.depth, &mut self.len, &mut self.cy, &mut self.corner, &mut self.fillet] {
+            for (s, to) in [(&mut self.out, OUT + self.pull), (&mut self.plateau, PLATEAU + self.pull.max(0.0) / 4.0), (&mut self.cy, self.held_cy + (y - self.start.1) * FOLLOWS)] {
+                s.to = to;
+                s.x = to;
                 s.v = 0.0;
             }
         }
 
-        /// The agent's page is in front: the black that filled the screen goes.
+        /// The finger lifted: OPEN if the agent's page is to open, AWAY if it was pushed back
+        /// into the edge, else NOTHING (it returns on its own spring with the finger's speed).
+        pub fn release(&mut self) -> u8 {
+            if self.phase != HELD {
+                return NOTHING;
+            }
+            if self.pull >= COMMIT || (self.speed >= FLICK && self.pull >= 20.0) {
+                self.launch();
+                return OPEN;
+            }
+            if self.pull <= -PUSH_AWAY + 0.5 {
+                self.phase = SHOWN;
+                self.hide();
+                return AWAY;
+            }
+            self.phase = SHOWN;
+            self.out.to = OUT;
+            self.out.v = self.speed.clamp(-2000.0, 2000.0);
+            self.plateau.to = PLATEAU;
+            self.cy.to = KEY_Y;
+            self.beckon_in = BECKON_EVERY;
+            NOTHING
+        }
+
+        /// The agent's screen pours out of it (round 32): cut by the same outline as it grows
+        /// on Apple's cover spring.
+        fn launch(&mut self) {
+            let (o, half, cy, sh) = self.shape();
+            self.from = (o, half, cy, sh);
+            self.phase = LAUNCH;
+            self.pour = Spr { x: 0.0, v: 0.0, to: 1.0 };
+        }
+
+        /// The agent's page is in front: what filled the screen goes.
         pub fn fade(&mut self) {
             if self.phase == LAUNCH {
                 self.phase = FADE;
@@ -851,44 +988,35 @@ pub mod droplet {
         pub fn step(&mut self, dt: f32) -> bool {
             let dt = dt.clamp(0.0, 0.05);
             self.t += dt;
-            if self.pulse > 0.0 {
-                self.pulse -= dt;
-                if self.pulse <= 0.0 && self.phase == SHOWN {
-                    self.swell.to = 1.0;
-                }
-            }
             let mut moving = false;
             if matches!(self.phase, LAUNCH | FADE) {
-                // round 31: one rectangle, every side on iOS's own full-screen cover spring,
-                // measured in the simulator (CASpringAnimation mass 3, stiffness 1000, damping
-                // 500: critically damped, response 0.344 s): 68 % after 100 ms, 99 % after 350
-                // (interactions::agent_open; rounds 29-30's two movements on tau 0.12 were slow
-                // at their end)
-                let (r, z) = (AGENT_OPEN_RESPONSE, 1.0);
-                moving |= self.out.step(dt, r, z);
-                moving |= self.depth.step(dt, r, z);
-                moving |= self.len.step(dt, r, z);
-                moving |= self.cy.step(dt, r, z);
-                moving |= self.corner.step(dt, r, z);
-                moving |= self.fillet.step(dt, r, z);
+                moving |= self.pour.step(dt, (OPEN_RESPONSE, 1.0));
             } else {
-                moving |= self.out.step(dt, 0.3, 0.7);
-                moving |= self.depth.step(dt, 0.3, 0.7);
-                moving |= self.len.step(dt, 0.3, 0.7);
-                moving |= self.cy.step(dt, 0.3, 0.7);
-                moving |= self.corner.step(dt, 0.3, 1.0);
-                moving |= self.fillet.step(dt, 0.3, 1.0);
+                moving |= self.out.step(dt, SHAPE);
+                moving |= self.plateau.step(dt, SHAPE);
+                moving |= self.cy.step(dt, SHAPE);
+                moving |= self.wobble.step(dt, WOBBLE);
+                if self.phase == SHOWN && !self.out.moving() {
+                    // it says it can be pulled: once every few seconds it bulges in
+                    self.beckon_in -= dt;
+                    if self.beckon_in <= 0.0 {
+                        self.beckon_in = BECKON_EVERY;
+                        self.wobble.v += BECKON;
+                    }
+                }
             }
-            moving |= self.swell.step(dt, 0.4, 1.0);
             if self.phase == FADE {
                 self.alpha = (self.alpha - dt / 0.18).max(0.0);
                 if self.alpha <= 0.0 {
+                    let tone = self.tone;
                     *self = Droplet::new();
+                    self.tone = tone;
                     return true;
                 }
                 moving = true;
             }
-            moving || self.phase == HELD
+            // it breathes while it is out: always a frame to draw
+            moving || self.phase == HELD || self.phase == SHOWN
         }
 
         /// Shown at all (or on its way in or out).
@@ -903,12 +1031,12 @@ pub mod droplet {
 
         /// The device rows and columns it can reach this frame (x0, y0, x1, y1).
         pub fn bounds(&self) -> (u32, u32, u32, u32) {
-            let s = self.swell.x;
-            let reach = self.out.x * s + self.fillet.x * 2.0 + 2.0;
-            let half = self.len.x * s / 2.0 + self.fillet.x * 2.0 + 2.0;
+            let (o, half, cy, sh) = self.shape();
+            let reach = o + BREATH + 2.0;
+            let half = half + sh + 1.0;
             let x0 = ((W - reach).max(0.0) * SCALE) as u32;
-            let y0 = ((self.cy.x - half).max(0.0) * SCALE) as u32;
-            let y1 = ((self.cy.x + half).min(H) * SCALE) as u32;
+            let y0 = ((cy - half).max(0.0) * SCALE) as u32;
+            let y1 = ((cy + half).min(H) * SCALE) as u32;
             (x0, y0, (W * SCALE) as u32, y1.max(y0))
         }
 
@@ -917,59 +1045,48 @@ pub mod droplet {
             if self.phase != SHOWN {
                 return None;
             }
-            let half = self.len.x / 2.0 + 24.0;
-            let x0 = ((W - (self.out.x + 30.0)).max(0.0) * SCALE) as u32;
-            Some((x0, ((self.cy.x - half).max(0.0) * SCALE) as u32, (W * SCALE) as u32, ((self.cy.x + half).min(H) * SCALE) as u32))
+            let (o, half, cy, sh) = self.shape();
+            let half = half + sh * 0.5 + 24.0;
+            let x0 = ((W - (o + 30.0)).max(0.0) * SCALE) as u32;
+            Some((x0, ((cy - half).max(0.0) * SCALE) as u32, (W * SCALE) as u32, ((cy + half).min(H) * SCALE) as u32))
         }
 
         /// How much of the device pixel (px, py) the droplet covers, 0 to 1.
         pub fn cover(&self, px: u32, py: u32) -> f32 {
-            let (x, y) = ((px as f32 + 0.5) / SCALE, (py as f32 + 0.5) / SCALE);
-            let s = self.swell.x;
-            let (out, len, depth) = (self.out.x * s, self.len.x * s, self.depth.x.max(self.out.x * s + 4.0));
-            let r = self.corner.x.min(len / 2.0).min(depth / 2.0).max(0.0);
-            // the box: its middle beyond the edge, `out` of it inside the screen
-            let (cx, cy) = (W + depth / 2.0 - out, self.cy.x);
-            let (qx, qy) = ((x - cx).abs() - depth / 2.0 + r, (y - cy).abs() - len / 2.0 + r);
-            let outside = sqrtf(qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0));
-            let boxd = outside + qx.max(qy).min(0.0) - r;
-            // the half-plane beyond the edge, joined to the box with a fillet of the droplet's
-            // radius (a polynomial smooth minimum)
-            let edge = W - x;
-            let k = self.fillet.x * 2.0;
-            let d = if k > 0.01 {
-                let h = (k - (boxd - edge).abs()).max(0.0) / k;
-                boxd.min(edge) - h * h * k / 4.0
-            } else {
-                boxd.min(edge)
-            };
-            // (into device px: a soft rim one pixel wide)
-            (0.5 - d * SCALE).clamp(0.0, 1.0) * self.alpha
+            let reach = self.reach_at((py as f32 + 0.5) / SCALE) * SCALE;
+            let edge = W * SCALE - reach;
+            ((px as f32 + 1.0 - edge).clamp(0.0, 1.0)) * self.alpha
         }
-    }
 
-    /// ln(1 + x) for x ≥ 0 (Display has no logarithm): x / (1 + x/2) refined by Newton on exp.
-    fn ln1p(x: f32) -> f32 {
-        let mut y = x / (1.0 + x * 0.5);
-        for _ in 0..3 {
-            let e = expf(y);
-            y -= (e - 1.0 - x) / e;
+        pub fn alpha(&self) -> f32 {
+            self.alpha
         }
-        y
     }
 }
 
-/// The droplet over what is under it, inside its bounds: always black.
+/// The droplet over what is under it, inside its bounds: each row a span from the edge, its
+/// inner end the only pixel that is mixed.
 pub fn paint_droplet(p: &mut Pen<impl Hardware>, d: &droplet::Droplet) {
     let (x0, y0, x1, y1) = d.bounds();
-    for py in y0..y1.min(super::H) {
-        for px in x0..x1.min(W) {
-            let a = d.cover(px, py);
-            if a > 0.0 {
-                let dest = p.hw.scanout();
-                let at = py as usize * W as usize + px as usize;
-                dest[at] = if a >= 1.0 { 0xff00_0000 } else { mix(dest[at], 0, a) };
+    let colour = d.colour() & 0x00ff_ffff;
+    let alpha = d.alpha();
+    let clip = p.clip;
+    for py in y0.max(clip.y0)..y1.min(super::H).min(clip.y1) {
+        let reach = d.reach_at((py as f32 + 0.5) / 2.0) * 2.0;
+        if reach <= 0.0 {
+            continue;
+        }
+        let edge = W as f32 - reach;
+        let first = (floor(edge).max(x0 as i32).max(clip.x0 as i32)) as u32;
+        let dest = p.hw.scanout();
+        let row = py as usize * W as usize;
+        for px in first..x1.min(W).min(clip.x1) {
+            let a = ((px as f32 + 1.0 - edge).clamp(0.0, 1.0)) * alpha;
+            if a <= 0.0 {
+                continue;
             }
+            let at = row + px as usize;
+            dest[at] = if a >= 1.0 { 0xff00_0000 | colour } else { mix(dest[at], colour, a) };
         }
     }
 }
