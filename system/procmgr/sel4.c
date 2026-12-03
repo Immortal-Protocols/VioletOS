@@ -44,6 +44,7 @@ int pm_page_unify(unsigned frame, unsigned bytes) { return seL4_ARM_Page_Unify_I
 int pm_pt_map(unsigned pt, unsigned pd, unsigned long va) {
   return seL4_ARM_PageTable_Map(pt, pd, va, seL4_ARM_Default_VMAttributes);
 }
+int pm_pt_unmap(unsigned pt) { return seL4_ARM_PageTable_Unmap(pt); }
 int pm_asid_assign(unsigned pool, unsigned pd) { return seL4_ARM_ASIDPool_Assign(pool, pd); }
 int pm_cnode_copy(unsigned root, unsigned dest, unsigned bits, unsigned src_root, unsigned src, unsigned src_bits) {
   return seL4_CNode_Copy(root, dest, bits, src_root, src, src_bits, seL4_AllRights);

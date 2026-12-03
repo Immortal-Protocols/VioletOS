@@ -63,6 +63,10 @@ pub struct Space {
     pub pd: u32,
     pub untyped: u32,
     tables: BTreeMap<u64, u32>,
+    /// Page tables unmapped when the last page under them went (`unmap_page`),
+    /// to map at the next address that needs one: a table's memory cannot
+    /// go back to the slice while the process lives.
+    spare_tables: Vec<u32>,
     pages: BTreeMap<u64, Page>,
     pub vmas: Vec<Vma>,
     pub brk_start: Va,
@@ -216,6 +220,7 @@ impl Space {
             pd,
             untyped,
             tables: BTreeMap::new(),
+            spare_tables: Vec::new(),
             pages: BTreeMap::new(),
             vmas: Vec::new(),
             brk_start: 0,
@@ -243,10 +248,48 @@ impl Space {
         if self.tables.contains_key(&mib) {
             return Ok(());
         }
-        let pt = self.object(k, Object::PageTable, 0)?;
-        sys::pt_map(pt, self.pd, mib << 20)?;
+        let pt = self.new_table(k)?;
+        if let Err(e) = sys::pt_map(pt, self.pd, mib << 20) {
+            self.spare_tables.push(pt);
+            return Err(e);
+        }
         self.tables.insert(mib, pt);
         Ok(())
+    }
+    /// A page table to map: one kept from an address that no longer has
+    /// pages, or a new one from the slice.
+    fn new_table(&mut self, k: &mut Kernel) -> Result<u32, i32> {
+        match self.spare_tables.pop() {
+            Some(pt) => Ok(pt),
+            None => self.object(k, Object::PageTable, 0),
+        }
+    }
+    /// The last-level table over `va`: its key in `tables`, and the pages
+    /// (first, one past the last) it maps: 2 MiB on AArch64, 1 MiB on AArch32.
+    fn leaf(va: Va) -> (u64, u64, u64) {
+        let (key, bits) = if vma::WIDE { (1 << 60 | va >> 21, 21) } else { (va >> 20, 20) };
+        let first = (va >> bits) << (bits - PAGE_BITS);
+        (key, first, first + (1 << (bits - PAGE_BITS)))
+    }
+    /// The page at `va` went: if it was the last one under its last-level
+    /// table, the table is unmapped and kept (`spare_tables`). A browser's
+    /// render process maps and unmaps regions all over a sparse 47-bit
+    /// layout; with every table it ever needed still held, 317 MiB of pages
+    /// took 988 tables, the whole 4 MiB slice, and the next fault was "out
+    /// of memory" with 1.2 GiB free.
+    fn retire_table(&mut self, va: Va) {
+        let (key, first, end) = Self::leaf(va);
+        if self.pages.range(first..end).next().is_some() {
+            return;
+        }
+        if let Some(pt) = self.tables.remove(&key) {
+            match sys::pt_unmap(pt) {
+                Ok(()) => self.spare_tables.push(pt),
+                Err(_) => {
+                    self.tables.insert(key, pt);
+                }
+            }
+        }
     }
     /// AArch64 (4 KiB granule, 48-bit address space): below the root, one
     /// table per 512 GiB, one per GiB and one per 2 MiB. Made top down, each
@@ -255,8 +298,11 @@ impl Space {
     fn tables64(&mut self, k: &mut Kernel, va: Va) -> Result<(), i32> {
         for key in [3 << 60 | va >> 39, 2 << 60 | va >> 30, 1 << 60 | va >> 21] {
             if !self.tables.contains_key(&key) {
-                let pt = self.object(k, Object::PageTable, 0)?;
-                sys::pt_map(pt, self.pd, va)?;
+                let pt = self.new_table(k)?;
+                if let Err(e) = sys::pt_map(pt, self.pd, va) {
+                    self.spare_tables.push(pt);
+                    return Err(e);
+                }
                 self.tables.insert(key, pt);
             }
         }
@@ -361,6 +407,7 @@ impl Space {
         if let Some(page) = self.pages.remove(&p) {
             sys::delete(page.cap);
             k.release(page.cap);
+            self.retire_table(p << PAGE_BITS);
             if page.shared {
                 return give_shared(pool, page.pool);
             }
