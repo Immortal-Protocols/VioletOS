@@ -45,6 +45,8 @@ enum Sheet {
 #[derive(Copy, Clone, PartialEq, Debug)]
 enum Hit {
     Back,
+    /// The bar a search that found nothing offers: it hands the words to the agent.
+    Offer,
     /// The search field, and the quiet key in it that clears it.
     Search,
     Clear,
@@ -147,6 +149,8 @@ struct Recorder {
     scroll: fp::scroll::Scroller,
     /// The touch being handled was sampled at this time (`Event::t_us`).
     stamp: u64,
+    /// The film of the bar that hands an empty search to the agent.
+    offer: fp::parts::OfferClock,
     active: bool,
     swipe: fp::swipe::SwipeRow,
     /// The frame of the bar that may be swiped aside, as it stood when the finger came down.
@@ -295,6 +299,7 @@ impl Recorder {
             notice: None,
             scroll: fp::scroll::Scroller::new(1.0, 0.0),
             stamp: 0,
+            offer: Default::default(),
             active: true,
             swipe: Default::default(),
             swiped: None,
@@ -546,13 +551,16 @@ impl Recorder {
                 self.type_key(key);
             }
         }
+        // the bar's film plays while a search finds nothing
+        let words = (self.page == Page::Library && self.searching() && self.shown().is_empty()).then(|| self.search.trim().to_string());
+        changed |= self.offer.track(words.as_deref());
         changed
     }
 
     /// How long the screen may rest before something on it moves by itself.
     fn rest(&self) -> Option<Duration> {
         let recording = self.capture.is_some() || self.stand_in.as_ref().is_some_and(|s| !self.paused && s.limit.is_none_or(|l| s.given < l));
-        if self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() {
+        if self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() || self.offer.playing() {
             return Some(violet::frame::due());
         }
         let mut wait = if recording || self.player.is_some() { Some(Duration::from_millis(if self.player.is_some() { 33 } else { 50 })) } else { None };
@@ -589,7 +597,7 @@ impl Recorder {
         let step = bar_height() + layout::SEAM;
         let tops: Vec<f32> = (0..count).map(|i| i as f32 * step).collect();
         // nothing to show is one line
-        let mut foot = if count == 0 { fp::t().readout_sm.line } else { count as f32 * step - layout::SEAM };
+        let mut foot = if count == 0 && self.searching() { fp::parts::offer_height() } else if count == 0 { fp::t().readout_sm.line } else { count as f32 * step - layout::SEAM };
         let deleted = (!self.list(true).is_empty() && !self.searching()).then(|| {
             let top = foot + layout::STACK_LG;
             foot = top + self.deleted_row().height(&k.f, FULL);
@@ -744,9 +752,11 @@ impl Recorder {
         let list = self.shown();
         let (tops, deleted, _) = self.place(k);
         let origin = top - self.scroll.offset();
-        if list.is_empty() {
-            let said = if self.searching() { "Nothing found" } else { "No recordings" };
-            f.label(cv, fp::t().readout_sm, said, layout::MARGIN + layout::PAD, origin, fp::g().ink_1);
+        if list.is_empty() && self.searching() {
+            // a search that found nothing offers to look further: the bar that hands it to the agent
+            fp::parts::offer(cv, f, layout::MARGIN, origin, FULL, "Ask the agent", self.search.trim(), self.offer.frame(), false, self.pressed == Some(Hit::Offer));
+        } else if list.is_empty() {
+            f.label(cv, fp::t().readout_sm, "No recordings", layout::MARGIN + layout::PAD, origin, fp::g().ink_1);
         }
         for (&i, at) in list.iter().zip(&tops) {
             let y = origin + at;
@@ -926,6 +936,9 @@ impl Recorder {
                 }
                 let at = y - top + self.scroll.offset();
                 let (tops, deleted, _) = self.place(k);
+                if self.searching() && self.shown().is_empty() && at >= 0. && at < fp::parts::offer_height() {
+                    return Some(Hit::Offer);
+                }
                 if let Some(row) = tops.iter().position(|t| at >= *t && at < t + bar_height()) {
                     return self.shown().get(row).map(|&i| Hit::Bar(i));
                 }
@@ -1181,6 +1194,9 @@ impl Recorder {
             self.set_typing(false);
         }
         match hit {
+            Hit::Offer => {
+                let _ = fp::ask_agent(&format!("Find in my recordings: {}", self.search.trim()));
+            }
             Hit::Undo => {
                 if let Some(index) = self.notice.take().and_then(|n| n.undo) {
                     if let Some(clip) = self.book.clips.get_mut(index) {
@@ -1586,7 +1602,8 @@ mod tests {
         assert_eq!(app.shown(), [0]);
         app.search = "tape".into();
         assert!(app.shown().is_empty());
-        assert_eq!(app.place(&k), (vec![], None, fp::t().readout_sm.line + layout::STACK_LG));
+        // nothing found: the bar that hands the search to the agent stands in the list
+        assert_eq!(app.place(&k), (vec![], None, fp::parts::offer_height() + layout::STACK_LG));
         // the caret in the field brings the keyboard; the key rides on it, a control high
         app.act(Hit::Search);
         app.keyboard.stand();
