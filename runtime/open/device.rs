@@ -280,6 +280,11 @@ struct MotionMeter {
     busy_max: u64,
     /// The time the hand-over to Home took (its focus and the closing app's loss of it).
     handed: u64,
+    /// When the finger let go of a closing, and the time before it when nothing was due to be
+    /// drawn (the finger held still, the movement at rest under it): that wait is the finger's,
+    /// not a slow frame, so the gap across the release is counted from the release.
+    release_at: u64,
+    still: u64,
 }
 
 impl MotionMeter {
@@ -295,7 +300,13 @@ impl MotionMeter {
         if self.frames == 0 {
             self.first = at.saturating_sub(self.began);
         } else {
-            let gap = at.saturating_sub(self.last);
+            let from = if self.release_at > self.last {
+                self.still += self.release_at - self.last;
+                self.release_at
+            } else {
+                self.last
+            };
+            let gap = at.saturating_sub(from);
             if gap > self.gap_max {
                 self.gap_at = self.frames;
             }
@@ -321,17 +332,18 @@ impl MotionMeter {
             span / 1_000_000,
             self.first / 1_000_000,
             self.waited / 1_000_000,
-            (self.last.saturating_sub(self.began).saturating_sub(self.first)) as f64 / gaps as f64 / 1e6,
+            (self.last.saturating_sub(self.began).saturating_sub(self.first).saturating_sub(self.still)) as f64 / gaps as f64 / 1e6,
             self.gap_max as f64 / 1e6,
             self.over,
             self.draw_ns as f64 / self.frames as f64 / 1e6,
             self.draw_max as f64 / 1e6,
         );
         crate::log!(
-            "{what}: longest gap at frame {} of {}, let go at {}, display held {:.1} ms, hand-over {:.1} ms",
+            "{what}: longest gap at frame {} of {}, let go at {} after {:.0} ms still, display held {:.1} ms, hand-over {:.1} ms",
             self.gap_at,
             self.frames,
             self.released,
+            self.still as f64 / 1e6,
             self.busy_max as f64 / 1e6,
             self.handed as f64 / 1e6,
         );
@@ -912,6 +924,7 @@ impl Runtime {
                 let t0 = sys::now_ns();
                 self.hand_to_home();
                 self.shell.meter.released = self.shell.meter.frames;
+                self.shell.meter.release_at = now;
                 self.shell.meter.handed = sys::now_ns().saturating_sub(t0);
                 return true;
             }
