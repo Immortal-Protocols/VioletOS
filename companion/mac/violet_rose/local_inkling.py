@@ -9,10 +9,74 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import threading
 import time
 import urllib.request
 from typing import Callable
+
+_THINK_BLOCK_RE = re.compile(r"<\|content_thinking\|>.*?(?:<\|end_message\|>|$)", re.DOTALL)
+_CTRL_TAG_RE = re.compile(r"<\|[^|>]+\|>")
+
+
+def sanitize_inkling_text(text: str) -> str:
+    """Strip any leaked Inkling `<|content_thinking|>...` blocks or `<|...|>` control tokens."""
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _CTRL_TAG_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+class _StreamSanitizer:
+    """Incrementally strips `<|content_thinking|>...` and `<|...|>` tokens from SSE deltas."""
+
+    def __init__(self, emit: Callable[[str], None]):
+        self._emit = emit
+        self._buf = ""
+        self._in_thinking = False
+
+    def feed(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._buf += chunk
+        while self._buf:
+            if self._in_thinking:
+                end = self._buf.find("<|end_message|>")
+                if end != -1:
+                    self._buf = self._buf[end + len("<|end_message|>"):]
+                    self._in_thinking = False
+                    continue
+                # Hold back potential partial `<|end_message|>` suffix
+                keep = self._buf[-15:]
+                self._buf = keep if "<" in keep else ""
+                return
+            tag_start = self._buf.find("<|")
+            if tag_start == -1:
+                # Hold back trailing '<' in case a tag starts on the next chunk
+                if self._buf.endswith("<"):
+                    safe, self._buf = self._buf[:-1], "<"
+                else:
+                    safe, self._buf = self._buf, ""
+                if safe:
+                    self._emit(safe)
+                return
+            if tag_start > 0:
+                self._emit(self._buf[:tag_start])
+                self._buf = self._buf[tag_start:]
+            tag_end = self._buf.find("|>")
+            if tag_end == -1:
+                # Wait for closing `|>`
+                return
+            tag = self._buf[:tag_end + 2]
+            self._buf = self._buf[tag_end + 2:]
+            if tag == "<|content_thinking|>":
+                self._in_thinking = True
+
+    def flush(self) -> None:
+        if not self._in_thinking and self._buf and not self._buf.startswith("<|"):
+            self._emit(self._buf)
+        self._buf = ""
 
 DEFAULT_PORT = int(os.environ.get("VIOLET_NANO_PORT", "8080"))
 DEFAULT_MODEL = os.environ.get("VIOLET_NANO_MODEL", "flint")
@@ -85,6 +149,7 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     full = []
     tool_calls: dict[int, dict] = {}
+    sanitizer = _StreamSanitizer(lambda s: (full.append(s), on_delta(s)))
     with opener.open(req, timeout=timeout) as r:
         for raw_line in r:
             if cancelled():
@@ -102,8 +167,7 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
             delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
             text_part = delta.get("content")
             if text_part:
-                full.append(text_part)
-                on_delta(text_part)
+                sanitizer.feed(text_part)
             for tc in delta.get("tool_calls") or []:
                 idx = tc.get("index", 0)
                 cur = tool_calls.setdefault(idx, {"id": tc.get("id", f"call_{idx}"), "type": "function",
@@ -113,8 +177,9 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
                     cur["function"]["name"] += fn["name"]
                 if fn.get("arguments"):
                     cur["function"]["arguments"] += fn["arguments"]
+    sanitizer.flush()
     ordered_tools = [tool_calls[k] for k in sorted(tool_calls)]
-    return "".join(full).strip(), ordered_tools
+    return sanitize_inkling_text("".join(full)), ordered_tools
 
 
 class LocalInklingChat:
@@ -199,7 +264,7 @@ class LocalInklingChat:
                     "model": self.model,
                     "messages": messages,
                     "temperature": 0.0,
-                    "max_tokens": 96 if not tools else 160,
+                    "max_tokens": 96 if not tools else 256,
                 }
                 if tools:
                     payload["tools"] = tools
@@ -212,8 +277,19 @@ class LocalInklingChat:
                         body = _chat_completion(self.port, payload, timeout=45.0)
                         msg = body["choices"][0]["message"]
                         tool_calls = msg.get("tool_calls") or []
-                        content = (msg.get("content") or "").strip()
-                        if not tool_calls and content and not cancelled():
+                        content = sanitize_inkling_text(msg.get("content") or "")
+                        if not tool_calls and not content and not cancelled():
+                            # Model got truncated inside thinking on a tool turn: retry once on
+                            # the fast zero-think chat path so the user always gets a clean reply.
+                            fast_payload = {
+                                "model": self.model,
+                                "messages": messages,
+                                "temperature": 0.0,
+                                "max_tokens": 96,
+                            }
+                            content, tool_calls = _chat_stream(self.port, fast_payload, on_piece, cancelled, timeout=45.0)
+                            msg = {"role": "assistant", "content": content}
+                        elif not tool_calls and content and not cancelled():
                             for piece in _chunk_speech(content):
                                 if cancelled():
                                     break
