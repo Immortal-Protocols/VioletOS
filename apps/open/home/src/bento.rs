@@ -954,6 +954,7 @@ mod tests {
 
     #[test]
     fn the_cross_in_the_field_clears_it_and_the_rest_of_the_field_is_the_field() {
+        let _look = violet::faceplate::look::hold_worn();
         let mut home = Home::new();
         home.searching = true;
         let f = field();
@@ -966,6 +967,7 @@ mod tests {
 
     #[test]
     fn at_the_end_the_last_row_rests_twenty_eight_above_the_edge() {
+        let _look = violet::faceplate::look::hold_worn();
         assert_eq!(Home::foot(), 28.0);
         let mut home = Home::new();
         home.cells = (0..24).map(|i| Cell { column: (i % 2) * 2, row: i / 2, width: 2, height: 1 }).collect();
@@ -997,6 +999,7 @@ mod resize_tests {
     /// tiles of the other column do not move; none crosses another.
     #[test]
     fn a_tile_given_another_size_keeps_its_place_and_the_other_column_stays() {
+        let _look = violet::faceplate::look::hold_worn();
         let mut home = Home::new();
         home.layout = Default::default();
         let list = apps(&[]);
@@ -1033,6 +1036,7 @@ mod resize_tests {
 
     #[test]
     fn a_tile_made_full_begins_at_the_left_and_keeps_its_row() {
+        let _look = violet::faceplate::look::hold_worn();
         let mut home = Home::new();
         home.layout = Default::default();
         let list = apps(&[]);
@@ -1053,6 +1057,7 @@ mod phone_tests {
 
     #[test]
     fn the_phone_starts_with_five_full_seven_tenths_half_and_the_rest_quarter() {
+        let _look = violet::faceplate::look::hold_worn();
         let n = 14;
         let sizes: Vec<TileSize> = (0..n).map(|i| phone_size(i, n)).collect();
         assert_eq!(sizes.iter().filter(|s| **s == TileSize::Full).count(), 5);

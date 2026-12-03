@@ -63,6 +63,7 @@ mod tests {
 
     #[test]
     fn sheet_buttons() {
+        let _look = violet::faceplate::look::hold_worn();
         assert_eq!(sheet_hit(360, 750), Some(SheetHit::Off));
         assert_eq!(sheet_hit(360, 888), Some(SheetHit::Cancel));
         assert_eq!(sheet_hit(360, 300), None);

@@ -18,7 +18,8 @@ def lofi(session):
     session.settle()
 
 
-THEMES = {"honey": "light", "leaf": "light", "et66": "dark", "lichen": "light", "lilac": "light", "mauve": "light", "crate": "light", "poster": "light"}
+# round 28 (dfeb4b9): the eight of round 26 are gone; four from the owner's pictures, all fields
+THEMES = {"plan": "light", "navy": "light", "internet": "light", "print": "light"}
 
 
 def dressed(name):

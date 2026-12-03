@@ -1215,6 +1215,7 @@ mod preview {
 
     #[test]
     fn the_glass_is_on_home_once_scrolled_and_frost_alone_lays_the_tone() {
+        let _look = violet::faceplate::look::hold_worn();
         // round 27: always there on Home (edit mode too) once it has scrolled; not under search
         // or the power sheet; at 0 only the ground lies under the status bar
         let mut s = state(0);
@@ -1385,6 +1386,7 @@ mod preview {
 
     #[test]
     fn five_categories_and_horizontal_row_scroll() {
+        let _look = violet::faceplate::look::hold_worn();
         let listing = concat!(
             "locomo\tLocomo\n",
             "afterglow\tAfterglow\n",
@@ -1437,6 +1439,7 @@ mod preview {
 
     #[test]
     fn notices() {
+        let _look = violet::faceplate::look::hold_worn();
         assert_eq!(super::latest_notice("DICE\trolled 6\nCHAT\tnew message\n").as_deref(), Some("CHAT · new message"));
         assert_eq!(super::latest_notice("error not allowed"), None);
         assert_eq!(super::latest_notice(""), None);
@@ -1444,6 +1447,7 @@ mod preview {
 
     #[test]
     fn lock_button() {
+        let _look = violet::faceplate::look::hold_worn();
         let mut s = state(3);
         let r = ui::lock_rect();
         let (x, y) = ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
@@ -1458,6 +1462,7 @@ mod preview {
 
     #[test]
     fn grid_order() {
+        let _look = violet::faceplate::look::hold_worn();
         let apps = ui::apps("scorekeeper\tScorekeeper\nsettings\tSettings\nhome\tHome\nmusic\tMusic\nladybird\tLadybird\n");
         let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["music", "settings", "ladybird", "scorekeeper"]);

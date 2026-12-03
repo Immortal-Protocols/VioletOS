@@ -104,6 +104,7 @@ mod tests {
     use super::*;
     #[test]
     fn dates() {
+        let _look = violet::faceplate::look::hold_worn();
         let t = parse_http_date("Tue, 24 Nov 2026 02:47:33 GMT").unwrap();
         let g = Glance { utc: Some(t), offset: parse_offset("18:47:32-0800"), at: Instant::now(), city: String::new() };
         let l = g.now().unwrap();

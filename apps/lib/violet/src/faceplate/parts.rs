@@ -736,9 +736,10 @@ fn soft_light_table() -> &'static [u8] {
     })
 }
 
-/// Is the accent key grained in the look in use (grain or live).
+/// Is the accent key grained in the look in use (grain or live). Never in `internet`
+/// (round 28): its accent is white, and a white key shaded and grained reads as a grey one.
 pub fn grained() -> bool {
-    !look().is("accentKey", "plain")
+    !look().is("accentKey", "plain") && look().settings.text("theme") != "internet"
 }
 
 /// Does the grain move now (live, and motion not reduced): an application that shows an

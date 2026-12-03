@@ -329,6 +329,7 @@ mod tests {
 
     #[test]
     fn home_follows_the_finger_one_to_one_and_then_gives_less_and_less() {
+        let _look = violet::faceplate::look::hold_worn();
         wear(settings_from(&[]));
         let r = reach();
         assert_eq!(r, 52.0);
@@ -343,6 +344,7 @@ mod tests {
 
     #[test]
     fn home_gives_way_under_the_finger() {
+        let _look = violet::faceplate::look::hold_worn();
         wear(settings_from(&[]));
         // nothing yet for the first third of the pull …
         assert_eq!(gives_way(0.3, 0.0), 0.0);
@@ -367,6 +369,7 @@ mod tests {
 
     #[test]
     fn search_glides_open_and_shut_and_never_passes_its_place() {
+        let _look = violet::faceplate::look::hold_worn();
         use std::time::Duration;
         use violet::faceplate::tokens::glide;
         wear(settings_from(&[]));
@@ -409,6 +412,7 @@ mod tests {
 
     #[test]
     fn a_throw_shortens_the_glide_and_does_not_overshoot() {
+        let _look = violet::faceplate::look::hold_worn();
         use std::time::Duration;
         wear(settings_from(&[]));
         // a short pull thrown down hard: the field starts at the hand's speed, not past 1
@@ -429,6 +433,7 @@ mod tests {
 
     #[test]
     fn letting_go_opens_search_past_0_62_or_when_thrown() {
+        let _look = violet::faceplate::look::hold_worn();
         wear(settings_from(&[]));
         assert!(!opens(0.6, 0.0) && opens(0.63, 0.0));
         // a short pull that is thrown downward still opens: project(v) = v / 1000 · 0.99 / 0.01

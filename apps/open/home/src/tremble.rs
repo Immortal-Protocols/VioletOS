@@ -132,6 +132,7 @@ mod tests {
 
     #[test]
     fn a_tile_turns_seven_tenths_of_a_degree_each_way_in_014_s() {
+        let _look = violet::faceplate::look::hold_worn();
         let deg = |i, t| angle(i, t).to_degrees();
         assert!((deg(0, 0.0) + 0.7).abs() < 1e-6);
         assert!((deg(0, 140.0) - 0.7).abs() < 1e-6);
@@ -147,6 +148,7 @@ mod tests {
     /// from 0.7° to −0.7° first; the same tile on the plain way as Home's at 0.14 s.
     #[test]
     fn a_reversed_tile_turns_the_other_way_first() {
+        let _look = violet::faceplate::look::hold_worn();
         let deg = |i, t, way, rev| turn(i, t, way, rev).to_degrees();
         assert!((deg(0, 0.0, 0.16, true) - 0.7).abs() < 1e-6);
         assert!((deg(0, 160.0, 0.16, true) + 0.7).abs() < 1e-6);
@@ -157,6 +159,7 @@ mod tests {
 
     #[test]
     fn a_turned_tile_keeps_its_middle_and_moves_its_corners() {
+        let _look = violet::faceplate::look::hold_worn();
         let mut flat = Canvas::new(violet::W, violet::H);
         flat.fill(flat.bounds(), 0xff20_2020);
         let tile = Rect::new(100, 300, 440, 560);

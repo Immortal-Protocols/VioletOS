@@ -291,6 +291,7 @@ mod tests {
 
     #[test]
     fn a_box_on_its_way_keeps_its_top_left_and_changes_its_real_size() {
+        let _look = violet::faceplate::look::hold_worn();
         let a = Rect::new(48, 760, 710, 1080);
         let b = Rect::new(48, 760, 710, 1420);
         for k in [0.0, 0.3, 0.63, 1.0] {

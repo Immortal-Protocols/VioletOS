@@ -149,6 +149,7 @@ mod games_tests {
 
     #[test]
     fn chess_and_the_stores_games_are_games_and_the_rest_are_not() {
+        let _look = violet::faceplate::look::hold_worn();
         for id in ["chess", "meld", "moonlander", "hypernova", "orbit", "stack", "bastion", "skybreak", "violetcity"] {
             assert!(is_game(id), "{id}");
         }
@@ -162,6 +163,7 @@ mod games_tests {
 
     #[test]
     fn the_games_on_home_are_kept_in_parts_of_at_most_sixty_four_and_read_back() {
+        let _look = violet::faceplate::look::hold_worn();
         assert_eq!(split(&[]).unwrap(), ["-", "-", "-", "-"]);
         assert!(parse(&["-", "-", "", "error"]).is_empty());
         let every: Vec<String> = GAMES.iter().map(|(g, _)| g.to_string()).collect();
@@ -177,6 +179,7 @@ mod games_tests {
 
     #[test]
     fn a_game_is_put_on_home_once_and_taken_off_again() {
+        let _look = violet::faceplate::look::hold_worn();
         let on = with(&ids(&["meld"]), "chess", true);
         assert_eq!(on, ids(&["meld", "chess"]));
         assert_eq!(with(&on, "chess", true), ids(&["meld", "chess"]), "not twice");
@@ -191,6 +194,7 @@ mod first_tests {
 
     #[test]
     fn never_stored_is_the_owners_first_pick_on_the_phone_and_stored_none_is_none() {
+        let _look = violet::faceplate::look::hold_worn();
         let never = stored_or_first(&["", "error unknown", "", ""]);
         if cfg!(target_os = "macos") {
             assert!(never.is_empty());

@@ -124,6 +124,7 @@ mod tests {
     use super::*;
     #[test]
     fn hides_and_restores_without_reinstalling() {
+        let _look = violet::faceplate::look::hold_worn();
         let installed: Vec<_> = ["notes", "settings", "weather", "music"]
             .iter()
             .map(|n| App {
@@ -157,6 +158,7 @@ mod tests {
 
     #[test]
     fn on_the_phone_home_keeps_the_designs_apps_the_arcade_and_community_and_no_game() {
+        let _look = violet::faceplate::look::hold_worn();
         let installed = listed(&["music", "meld", "moonlander", "hypernova", "orbit", "ladybird", "bitchat", "fingerid", "chess", "arcade", "community"]);
         let mut names: Vec<_> = installed.iter().filter(|a| on_home(&a.name)).map(|a| a.name.clone()).collect();
         names.sort();
@@ -167,6 +169,7 @@ mod tests {
     /// its tile had been taken off before; taken off Home it is only in the Arcade again.
     #[test]
     fn a_game_has_a_tile_on_home_only_while_its_owner_keeps_it_there() {
+        let _look = violet::faceplate::look::hold_worn();
         let installed = listed(&["music", "arcade", "chess", "meld", "moonlander", "settings"]);
         let mut layout = Layout::default();
         let names = |layout: &Layout| -> Vec<String> { layout.visible(&installed, 0).into_iter().map(|a| a.name).filter(|n| !n.starts_with(SUGGEST)).collect() };

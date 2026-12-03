@@ -139,7 +139,8 @@ fn step(value: &str) -> Option<usize> {
 /// The themes that are a field (round 26, `FIELD` in os/shell.js): in light appearance the
 /// ground is a mid tone of the theme's ramp and the boxes a step lighter, unless the owner has
 /// chosen steps of their own. The theme, its ground and its boxes.
-pub const FIELD: &[(&str, &str, &str)] = &[("lichen", "300", "200"), ("lilac", "300", "200"), ("mauve", "300", "200")];
+// round 28 (FIELD in os/shell.js at dfeb4b9): the four themes from the owner's pictures
+pub const FIELD: &[(&str, &str, &str)] = &[("plan", "400", "300"), ("navy", "300", "200"), ("internet", "500", "600"), ("print", "500", "600")];
 
 /// Stored values of round 25 and earlier that are now another (round 26: the top edge's "blur"
 /// is glass; frost stays frost).
@@ -629,12 +630,18 @@ pub fn drop_preset(name: &str) {
     }
 }
 
-/// The look is one for the whole process: a test that wears one holds this meanwhile, so a
-/// test in another module does not change it under it.
-#[cfg(test)]
-pub(crate) fn hold_look() -> std::sync::MutexGuard<'static, ()> {
+/// The look is one for the whole process: a test that wears one (or reads it) holds this
+/// meanwhile, so a test in another module, or another crate's test of the library, does not
+/// change it under it. For tests only.
+#[doc(hidden)]
+pub fn hold_worn() -> std::sync::MutexGuard<'static, ()> {
     static LOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOOK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn hold_look() -> std::sync::MutexGuard<'static, ()> {
+    hold_worn()
 }
 
 /// For tests and tools: put a look in place without the shared settings.
@@ -788,7 +795,12 @@ mod round26_tests {
             assert!(!s.put("theme", gone), "{gone}");
             assert_eq!(THEMES[s.theme].name, THEMES[Settings::default().theme].name);
         }
-        for new in ["honey", "leaf", "et66", "lichen", "lilac", "mauve", "crate", "poster"] {
+        // round 28: the eight of round 26 are gone too, four from the owner's pictures stand
+        for gone in ["honey", "leaf", "et66", "lichen", "lilac", "mauve", "crate", "poster"] {
+            let mut s = Settings::default();
+            assert!(!s.put("theme", gone), "{gone}");
+        }
+        for new in ["plan", "navy", "internet", "print"] {
             let s = settings_from(&[("theme", new)]);
             assert_eq!(THEMES[s.theme].name, new);
             assert_eq!(s.text("theme"), new);
@@ -815,15 +827,15 @@ mod round26_tests {
     }
 
     #[test]
-    fn a_field_is_its_ramps_300_with_boxes_of_200_in_light_appearance() {
-        for (name, _, _) in FIELD {
+    fn a_field_is_its_ramps_steps_in_light_appearance() {
+        for &(name, g, b) in FIELD {
             let look = Look::of(settings_from(&[("theme", name)]));
             let ramp = super::super::colours::Ramp::of(&look.theme.stone);
             let at = |s: &str| ramp.colour(super::super::colours::place(RAMP.iter().position(|r| *r == s).unwrap()));
-            assert_eq!(hex(look.ground.chassis), hex(at("300")), "{name}");
-            assert_eq!(hex(look.boxes.key), hex(at("200")), "{name}");
+            assert_eq!(hex(look.ground.chassis), hex(at(g)), "{name}");
+            assert_eq!(hex(look.boxes.key), hex(at(b)), "{name}");
             // the same engine as a chosen pair: the print reads on both
-            let chosen = Look::of(settings_from(&[("theme", name), ("ground", "300"), ("box", "200")]));
+            let chosen = Look::of(settings_from(&[("theme", name), ("ground", g), ("box", b)]));
             assert_eq!((look.ground.ink_1, look.boxes.ink_1, look.boxes.key_field), (chosen.ground.ink_1, chosen.boxes.ink_1, chosen.boxes.key_field));
             // the search field is never the ground's own tone (os/colours.js, round 26)
             assert_ne!(hex(look.boxes.key_field), hex(look.ground.chassis), "{name}");
@@ -835,17 +847,17 @@ mod round26_tests {
             assert!(dark.dark && dark.ground.chassis == dark.theme.dark.chassis);
         }
         // a theme that is not a field keeps its own ground
-        let honey = Look::of(settings_from(&[("theme", "honey")]));
-        assert_eq!(honey.ground.chassis, honey.theme.light.chassis);
-        assert_eq!(settings_from(&[("theme", "honey")]).chosen(), (None, None));
+        let paper = Look::of(settings_from(&[("theme", "paper")]));
+        assert_eq!(paper.ground.chassis, paper.theme.light.chassis);
+        assert_eq!(settings_from(&[("theme", "paper")]).chosen(), (None, None));
         // a field counts as a chosen dress (`data-colours`), in light appearance only; an
         // owner's own steps always do
-        assert!(settings_from(&[("theme", "lichen")]).dressed());
-        assert!(!settings_from(&[("theme", "lichen"), ("appearance", "dark")]).dressed());
-        assert!(!settings_from(&[("theme", "honey")]).dressed());
-        assert!(settings_from(&[("theme", "honey"), ("box", "100")]).dressed());
+        assert!(settings_from(&[("theme", "navy")]).dressed());
+        assert!(!settings_from(&[("theme", "navy"), ("appearance", "dark")]).dressed());
+        assert!(!settings_from(&[("theme", "paper")]).dressed());
+        assert!(settings_from(&[("theme", "paper"), ("box", "100")]).dressed());
         // a chosen ground alone keeps the field's boxes (chosen() in os/shell.js, key by key)
-        assert_eq!(settings_from(&[("theme", "mauve"), ("ground", "400")]).chosen(), (step("400"), step("200")));
+        assert_eq!(settings_from(&[("theme", "navy"), ("ground", "400")]).chosen(), (step("400"), step("200")));
     }
 
     #[test]

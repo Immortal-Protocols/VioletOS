@@ -112,6 +112,6 @@ SCENES = {
     "settings-agent": handset(then=tap((180, ROOT["Agent"]))),
 }
 # the eight themes of round 26, on the first page
-# (et66 is the charcoal one, for the dark: its picture is in the dark appearance)
-SCENES.update({f"theme-{name}-settings": app("settings", settings={"fp.theme": name, **({"fp.appearance": "dark"} if name == "et66" else {})})
-               for name in "honey leaf et66 lichen lilac mauve crate poster".split()})
+# round 28's four themes (the eight of round 26 are gone)
+SCENES.update({f"theme-{name}-settings": app("settings", settings={"fp.theme": name})
+               for name in "plan navy internet print".split()})

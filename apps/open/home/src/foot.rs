@@ -236,6 +236,7 @@ mod tests {
 
     #[test]
     fn the_bin_has_a_lid_of_twelve_dots_and_a_body_of_thirty() {
+        let _look = violet::faceplate::look::hold_worn();
         assert_eq!(BIN.iter().filter(|d| d.2).count(), 12);
         assert_eq!(BIN.iter().filter(|d| !d.2).count(), 30);
         assert!(BIN.iter().all(|&(c, r, _)| c < edit_foot::bin::COLS && r < edit_foot::bin::ROWS));
@@ -243,6 +244,7 @@ mod tests {
 
     #[test]
     fn the_curve_is_63_percent_of_the_way_after_one_tau_and_ends_at_one() {
+        let _look = violet::faceplate::look::hold_worn();
         assert!((expo(resize::TAU) - 0.632).abs() < 0.01, "{}", expo(resize::TAU));
         assert!(expo(3.0 * resize::TAU) > 0.94);
         assert_eq!(expo(resize::DURATION), 1.0);
@@ -256,6 +258,7 @@ mod tests {
 
     #[test]
     fn over_the_key_the_lid_opens_and_let_go_it_shuts_in_three_tenths_after_a_tenth() {
+        let _look = violet::faceplate::look::hold_worn();
         let t0 = Instant::now();
         let at = |s: f32| t0 + Duration::from_secs_f32(s);
         let mut f = Foot::default();

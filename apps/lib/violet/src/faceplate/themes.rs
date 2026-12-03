@@ -118,7 +118,7 @@ macro_rules! roles {
     }};
 }
 
-pub const THEMES: [Theme; 22] = [
+pub const THEMES: [Theme; 18] = [
     Theme {
         name: "ivory",
         stone: [theme::ivory::color::STONE_0, theme::ivory::color::STONE_50, theme::ivory::color::STONE_100, theme::ivory::color::STONE_200, theme::ivory::color::STONE_300, theme::ivory::color::STONE_400, theme::ivory::color::STONE_500, theme::ivory::color::STONE_600, theme::ivory::color::STONE_700, theme::ivory::color::STONE_800, theme::ivory::color::STONE_850, theme::ivory::color::STONE_900, theme::ivory::color::STONE_950],
@@ -204,51 +204,27 @@ pub const THEMES: [Theme; 22] = [
         dark: roles!(theme::anthracite::dark),
     },
     Theme {
-        name: "honey",
-        stone: [theme::honey::color::STONE_0, theme::honey::color::STONE_50, theme::honey::color::STONE_100, theme::honey::color::STONE_200, theme::honey::color::STONE_300, theme::honey::color::STONE_400, theme::honey::color::STONE_500, theme::honey::color::STONE_600, theme::honey::color::STONE_700, theme::honey::color::STONE_800, theme::honey::color::STONE_850, theme::honey::color::STONE_900, theme::honey::color::STONE_950],
-        light: roles!(theme::honey::light),
-        dark: roles!(theme::honey::dark),
+        name: "plan",
+        stone: [theme::plan::color::STONE_0, theme::plan::color::STONE_50, theme::plan::color::STONE_100, theme::plan::color::STONE_200, theme::plan::color::STONE_300, theme::plan::color::STONE_400, theme::plan::color::STONE_500, theme::plan::color::STONE_600, theme::plan::color::STONE_700, theme::plan::color::STONE_800, theme::plan::color::STONE_850, theme::plan::color::STONE_900, theme::plan::color::STONE_950],
+        light: roles!(theme::plan::light),
+        dark: roles!(theme::plan::dark),
     },
     Theme {
-        name: "leaf",
-        stone: [theme::leaf::color::STONE_0, theme::leaf::color::STONE_50, theme::leaf::color::STONE_100, theme::leaf::color::STONE_200, theme::leaf::color::STONE_300, theme::leaf::color::STONE_400, theme::leaf::color::STONE_500, theme::leaf::color::STONE_600, theme::leaf::color::STONE_700, theme::leaf::color::STONE_800, theme::leaf::color::STONE_850, theme::leaf::color::STONE_900, theme::leaf::color::STONE_950],
-        light: roles!(theme::leaf::light),
-        dark: roles!(theme::leaf::dark),
+        name: "navy",
+        stone: [theme::navy::color::STONE_0, theme::navy::color::STONE_50, theme::navy::color::STONE_100, theme::navy::color::STONE_200, theme::navy::color::STONE_300, theme::navy::color::STONE_400, theme::navy::color::STONE_500, theme::navy::color::STONE_600, theme::navy::color::STONE_700, theme::navy::color::STONE_800, theme::navy::color::STONE_850, theme::navy::color::STONE_900, theme::navy::color::STONE_950],
+        light: roles!(theme::navy::light),
+        dark: roles!(theme::navy::dark),
     },
     Theme {
-        name: "et66",
-        stone: [theme::et66::color::STONE_0, theme::et66::color::STONE_50, theme::et66::color::STONE_100, theme::et66::color::STONE_200, theme::et66::color::STONE_300, theme::et66::color::STONE_400, theme::et66::color::STONE_500, theme::et66::color::STONE_600, theme::et66::color::STONE_700, theme::et66::color::STONE_800, theme::et66::color::STONE_850, theme::et66::color::STONE_900, theme::et66::color::STONE_950],
-        light: roles!(theme::et66::light),
-        dark: roles!(theme::et66::dark),
+        name: "internet",
+        stone: [theme::internet::color::STONE_0, theme::internet::color::STONE_50, theme::internet::color::STONE_100, theme::internet::color::STONE_200, theme::internet::color::STONE_300, theme::internet::color::STONE_400, theme::internet::color::STONE_500, theme::internet::color::STONE_600, theme::internet::color::STONE_700, theme::internet::color::STONE_800, theme::internet::color::STONE_850, theme::internet::color::STONE_900, theme::internet::color::STONE_950],
+        light: roles!(theme::internet::light),
+        dark: roles!(theme::internet::dark),
     },
     Theme {
-        name: "lichen",
-        stone: [theme::lichen::color::STONE_0, theme::lichen::color::STONE_50, theme::lichen::color::STONE_100, theme::lichen::color::STONE_200, theme::lichen::color::STONE_300, theme::lichen::color::STONE_400, theme::lichen::color::STONE_500, theme::lichen::color::STONE_600, theme::lichen::color::STONE_700, theme::lichen::color::STONE_800, theme::lichen::color::STONE_850, theme::lichen::color::STONE_900, theme::lichen::color::STONE_950],
-        light: roles!(theme::lichen::light),
-        dark: roles!(theme::lichen::dark),
-    },
-    Theme {
-        name: "lilac",
-        stone: [theme::lilac::color::STONE_0, theme::lilac::color::STONE_50, theme::lilac::color::STONE_100, theme::lilac::color::STONE_200, theme::lilac::color::STONE_300, theme::lilac::color::STONE_400, theme::lilac::color::STONE_500, theme::lilac::color::STONE_600, theme::lilac::color::STONE_700, theme::lilac::color::STONE_800, theme::lilac::color::STONE_850, theme::lilac::color::STONE_900, theme::lilac::color::STONE_950],
-        light: roles!(theme::lilac::light),
-        dark: roles!(theme::lilac::dark),
-    },
-    Theme {
-        name: "mauve",
-        stone: [theme::mauve::color::STONE_0, theme::mauve::color::STONE_50, theme::mauve::color::STONE_100, theme::mauve::color::STONE_200, theme::mauve::color::STONE_300, theme::mauve::color::STONE_400, theme::mauve::color::STONE_500, theme::mauve::color::STONE_600, theme::mauve::color::STONE_700, theme::mauve::color::STONE_800, theme::mauve::color::STONE_850, theme::mauve::color::STONE_900, theme::mauve::color::STONE_950],
-        light: roles!(theme::mauve::light),
-        dark: roles!(theme::mauve::dark),
-    },
-    Theme {
-        name: "crate",
-        stone: [theme::crate_::color::STONE_0, theme::crate_::color::STONE_50, theme::crate_::color::STONE_100, theme::crate_::color::STONE_200, theme::crate_::color::STONE_300, theme::crate_::color::STONE_400, theme::crate_::color::STONE_500, theme::crate_::color::STONE_600, theme::crate_::color::STONE_700, theme::crate_::color::STONE_800, theme::crate_::color::STONE_850, theme::crate_::color::STONE_900, theme::crate_::color::STONE_950],
-        light: roles!(theme::crate_::light),
-        dark: roles!(theme::crate_::dark),
-    },
-    Theme {
-        name: "poster",
-        stone: [theme::poster::color::STONE_0, theme::poster::color::STONE_50, theme::poster::color::STONE_100, theme::poster::color::STONE_200, theme::poster::color::STONE_300, theme::poster::color::STONE_400, theme::poster::color::STONE_500, theme::poster::color::STONE_600, theme::poster::color::STONE_700, theme::poster::color::STONE_800, theme::poster::color::STONE_850, theme::poster::color::STONE_900, theme::poster::color::STONE_950],
-        light: roles!(theme::poster::light),
-        dark: roles!(theme::poster::dark),
+        name: "print",
+        stone: [theme::print::color::STONE_0, theme::print::color::STONE_50, theme::print::color::STONE_100, theme::print::color::STONE_200, theme::print::color::STONE_300, theme::print::color::STONE_400, theme::print::color::STONE_500, theme::print::color::STONE_600, theme::print::color::STONE_700, theme::print::color::STONE_800, theme::print::color::STONE_850, theme::print::color::STONE_900, theme::print::color::STONE_950],
+        light: roles!(theme::print::light),
+        dark: roles!(theme::print::dark),
     },
 ];
