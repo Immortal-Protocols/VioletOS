@@ -325,13 +325,13 @@ pub fn tier_background(app: usize) -> Tier {
 pub fn tier_family(app: usize) -> Tier {
     Tier { core: super::cores::family(app, cores()), ..tier_background(app) }
 }
-/// The app in front, on its own core. With MCS also above the services, but
+/// The app in front, on its own core (cores.rs `front`). With MCS also above the services, but
 /// at most 6 ms of every 8, so a busy app cannot starve Audio, Radio or Touch
 /// when cores are short (the RFC's MCS budget). Without MCS budgets nothing
 /// bounds it, so it keeps the services' priority and relies on its own core.
 pub fn tier_foreground() -> Tier {
     let priority = if mcs() { 120 } else { PRIORITY };
-    Tier { priority, budget_us: 6_000, period_us: 8_000, core: 1 }
+    Tier { priority, budget_us: 6_000, period_us: 8_000, core: super::cores::front(cores()) }
 }
 /// SchedControl capabilities for cores 1-7 (supervisor.c): slots 20 to 26.
 const SLOT_SCHED_CORES: u32 = 20;

@@ -2606,6 +2606,7 @@ pub fn run() -> ! {
     match n {
         1 => log!("scheduling: {}, 1 core", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
         2 => log!("scheduling: {}, 2 cores online (the app in front on core 1, others share both)", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
+        _ if cores::BIG_FIRST && n >= 8 => log!("scheduling: {}, {} cores online (this process and the services that wait on it on core 1, the app in front on 4, its other processes on 2-3, Storage, Radio and others on 5-7)", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n),
         _ => log!("scheduling: {}, {} cores online (this process and the services on core 0, the app in front and its other processes on core 1, others on 2-{})", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n, n - 1),
     }
     // On the heap for good, so a restart after a fault finds it (contain.rs).
