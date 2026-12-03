@@ -120,14 +120,6 @@ pub fn spin(elapsed_ms: f32) -> f32 {
     (elapsed_ms.max(0.0) / SPIN_MS).fract()
 }
 
-/// A film that loops while something is being done: frames 1 … n − 1 at a constant rate.
-pub fn film_loop(fps: f64, frames: usize, elapsed_ms: f64) -> usize {
-    if frames < 2 || elapsed_ms < 0.0 {
-        return 0;
-    }
-    1 + (elapsed_ms * fps / 1000.0) as usize % (frames - 1)
-}
-
 /// A film played once: frame i of n is held for (1000 / fps) × (1 + 2.2 (i / n)³) ms, so it
 /// slows into its rest pose; then frame 0 (HANDOFF 4.4).
 pub fn film_once(fps: f64, frames: usize, elapsed_ms: f64) -> usize {
@@ -214,16 +206,6 @@ mod tests {
         assert!((spin(200.0) - 0.25).abs() < 1e-6);
         assert!((spin(1000.0) - 0.25).abs() < 1e-6);
         assert!((SPIN_ARC - 0.25).abs() < 0.001, "the arc is a quarter of the ring");
-    }
-
-    #[test]
-    fn the_build_film_loops_past_its_rest_pose() {
-        // 49 frames at 12 a second: frames 1 … 48, never 0
-        assert_eq!(film_loop(12.0, 49, 0.0), 1);
-        assert_eq!(film_loop(12.0, 49, 84.0), 2);
-        assert_eq!(film_loop(12.0, 49, 48.0 * 1000.0 / 12.0 + 1.0), 1);
-        assert!((0..8000).all(|ms| (1..49).contains(&film_loop(12.0, 49, ms as f64))));
-        assert_eq!(film_loop(12.0, 1, 500.0), 0);
     }
 
     #[test]

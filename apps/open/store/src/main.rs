@@ -146,9 +146,6 @@ const LIST_FOOT: f32 = space::S24 + layout::STACK_LG;
 const GRAB: (f32, f32) = (space::S32, space::S4);
 /// How far below its rest the sheet starts and ends, beyond its own height (sheet.js).
 const SHEET_BEYOND: f32 = space::S8;
-/// A dot of the build picture is as large as it is surrounded: by none, one … four lit
-/// neighbours (`soft` in src/components/dots.js).
-const SOFT: [f32; 5] = [0.5, 0.64, 0.8, 0.96, 1.1];
 
 fn row_h() -> f32 {
     fp::look().control_lg
@@ -224,35 +221,6 @@ fn spinner(cv: &mut Canvas, cx: f32, cy: f32, side: f32, turn: f32, ink: Color, 
     }
 }
 
-/// The build picture, playing: the film on nine dots, every dot as large as it is surrounded.
-/// The shared pictures have no such dot, so the round shapes are drawn here; any other shape
-/// of dot is left to the shared picture.
-fn build_picture(cv: &mut Canvas, frame: usize, x: f32, y: f32, side: f32, color: Color) {
-    let share = match fp::look().settings.get("dots") {
-        "round" => art::DOT_ROUND,
-        "bold" => art::DOT_BOLD,
-        "fine" => art::DOT_FINE,
-        _ => 0.0,
-    };
-    let Some((_, frames)) = art::small_film("build").filter(|_| share > 0.0) else {
-        fp::picture(cv, "build", frame, x, y, side, (Hold::Grid, Hold::Grid), color, None);
-        return;
-    };
-    let rows = &frames[frame % frames.len()];
-    let lit = |cx: i32, cy: i32| (0..9).contains(&cx) && (0..9).contains(&cy) && rows[cy as usize] >> cx & 1 == 1;
-    let pitch = side / 9.0;
-    for cy in 0..9 {
-        for cx in 0..9 {
-            if !lit(cx, cy) {
-                continue;
-            }
-            let near = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().filter(|(dx, dy)| lit(cx + dx, cy + dy)).count();
-            let r = share * pitch / 2.0 * SOFT[near];
-            cv.circle((x + (cx as f32 + 0.5) * pitch) * fp::SCALE, (y + (cy as f32 + 0.5) * pitch) * fp::SCALE, r * fp::SCALE, color);
-        }
-    }
-}
-
 /// The scrim under a sheet: a tone laid over what is there, weighed as the reference's
 /// browser weighs it (both terms in whole 255ths, each rounded), so that what shows through
 /// has the reference's exact tones. The canvas's own blend is a step off in places.
@@ -313,7 +281,6 @@ struct Down {
     target: Target,
     x: f32,
     y: f32,
-    scroll: f32,
     /// Where the sheet stood.
     sheet: f32,
     dragged: bool,
@@ -355,6 +322,8 @@ struct Store {
     landed: HashMap<String, Instant>,
     /// Since when the build picture plays.
     building: Option<Instant>,
+    /// The words the build bar's film started for.
+    built_for: String,
 }
 
 impl Store {
@@ -382,6 +351,7 @@ impl Store {
             asked: HashSet::new(),
             landed: HashMap::new(),
             building: None,
+            built_for: String::new(),
         }
     }
 
@@ -434,8 +404,16 @@ impl Store {
         !self.query.trim().is_empty() && self.results().is_empty()
     }
 
+    /// The build bar's film starts when the bar appears and again when the words change (the
+    /// reference draws the bar anew on every input).
     fn mark_build(&mut self) {
-        self.building = if self.offers_build() { self.building.or(Some(Instant::now())) } else { None };
+        let q = self.query.trim().to_lowercase();
+        self.building = match (self.offers_build(), self.building) {
+            (false, _) => None,
+            (true, Some(at)) if self.built_for == q => Some(at),
+            _ => Some(Instant::now()),
+        };
+        self.built_for = q;
     }
 
     fn state(&self, entry: &Entry) -> KeyState {
@@ -747,7 +725,7 @@ impl Store {
                         self.pressed = None;
                     }
                 }
-                self.down = Some(Down { target: if caught { Target::List } else { target }, x, y, scroll: self.scroll, sheet: self.sheet.value, dragged: caught, trail: vec![(now, y)] });
+                self.down = Some(Down { target: if caught { Target::List } else { target }, x, y, sheet: self.sheet.value, dragged: caught, trail: vec![(now, y)] });
                 self.pressed.is_some() || caught
             }
             TOUCH_MOVE => {
@@ -867,22 +845,20 @@ impl Store {
     /// The key of a row: one quiet square in every state; only the picture in it changes.
     /// `drawn` is how much of that picture is drawn, from its left (the check mark draws itself).
     #[allow(clippy::too_many_arguments)]
-    fn row_key(&self, cv: &mut Canvas, x: f32, y: f32, state: Option<KeyState>, drawn: f32, pressed: bool, spun: f32) {
+    fn row_key(&self, cv: &mut Canvas, x: f32, y: f32, state: KeyState, drawn: f32, pressed: bool, spun: f32) {
         let bx = fp::b();
         let fill = if pressed { bx.recess } else { bx.key_well };
         fp::plate(cv, fp::bounds(x, y, SQUARE, SQUARE), fill);
         let glyph = size::ICON_SM;
         let (gx, gy) = (x + (SQUARE - glyph) / 2.0, y + (SQUARE - glyph) / 2.0);
-        match state.map(KeyState::glyph) {
-            // the row that builds: the arrow
-            None => fp::icon(cv, "arrow-right", gx, gy, glyph, bx.ink_1),
-            Some(Some(name)) => {
+        match state.glyph() {
+            Some(name) => {
                 let clip = cv.clip();
                 cv.set_clip(clip.intersect(fp::bounds(gx, gy, glyph * drawn.clamp(0.0, 1.0), glyph)));
                 fp::icon(cv, name, gx, gy, glyph, bx.ink_1);
                 cv.set_clip(clip);
             }
-            Some(None) => spinner(cv, x + SQUARE / 2.0, y + SQUARE / 2.0, glyph, motion::spin(spun), bx.ink_1, fill),
+            None => spinner(cv, x + SQUARE / 2.0, y + SQUARE / 2.0, glyph, motion::spin(spun), bx.ink_1, fill),
         }
     }
 
@@ -900,16 +876,9 @@ impl Store {
         let window = outer.intersect(fp::bounds(x, top, FULL, foot - top));
         cv.set_clip(window);
         if self.offers_build() {
-            let y = self.row_top(0);
-            fp::plate(cv, fp::bounds(x, y, FULL, h), bx.key);
-            let frame = art::small_film("build").map_or(0, |(fps, frames)| motion::film_loop(fps, frames.len(), self.building.map_or(0.0, since) as f64));
-            build_picture(cv, frame, x + BETWEEN + inset, y + (h - size::ICON_LG) / 2.0, size::ICON_LG, bx.ink_1);
-            let text_top = y + (h - heading.line) / 2.0;
-            f.label(cv, heading, "Build", name_x, text_top, bx.ink_2);
-            let lead = f.width(heading, "Build ");
-            let wanted = format!("“{}”", self.query.trim());
-            f.label(cv, heading, &f.fit(heading, &wanted, name_w - lead), name_x + lead, text_top, bx.ink_1);
-            self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, None, 1.0, self.pressed == Some(Target::Build), 0.0);
+            // a search that found nothing offers to build it (os.offer, the system's bar)
+            let frame = parts::offer_frame(self.building.map_or(0.0, since) as f64);
+            parts::offer(cv, f, x, self.row_top(0), FULL, "Build", self.query.trim(), frame, false, self.pressed == Some(Target::Build));
         }
         let found = if self.offers_build() { Vec::new() } else { self.results() };
         for (i, entry) in found.iter().enumerate() {
@@ -951,7 +920,7 @@ impl Store {
                 _ => 1.0,
             };
             let spun = self.fetching.get(&entry.id).map_or(0.0, |began| since(*began));
-            self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, Some(state), drawn, self.pressed == Some(Target::RowKey(i)), spun);
+            self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, state, drawn, self.pressed == Some(Target::RowKey(i)), spun);
         }
         cv.set_clip(outer);
         parts::round_window(cv, x, top, FULL, foot - top);

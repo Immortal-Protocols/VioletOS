@@ -4,7 +4,7 @@
 //! the boxes (`b()`); print that stands on the ground although its part is a box (the label
 //! over a list, the note under a choice) is printed in the ground's ink (`g()`).
 use super::tokens::{device::HANDSET, layout, size, space};
-use super::{b, bounds, g, icon, look, px, t, Roles, Style, Typography, SCALE};
+use super::{art, b, bounds, g, icon, look, picture, plate, px, t, Hold, Roles, Style, Typography, SCALE};
 use crate::{Canvas, Color, Rect};
 
 pub const W: f32 = HANDSET.width;
@@ -485,6 +485,141 @@ pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word
     }
 }
 
+/// The large key of a deck, with its picture and its word (`fp-button size="key"`): the
+/// plate, its tone and its travel are the shared key's. It keeps the large picture and the
+/// word of a large key at any height (over the keyboard it is a control high, and the shared
+/// key would then set it as a small one), and the word keeps the tracking of `title` at
+/// whatever size the look gives it, as in the reference. Centred, or with `keys: split` the
+/// word at the left and the picture, a little smaller, at the right.
+#[allow(clippy::too_many_arguments)]
+pub fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: bool) {
+    key(cv, f, x, y, w, h, "", None, tone, pressed);
+    let ink = key_tones(tone, pressed).1;
+    let look = look();
+    let style = Style { tracking_em: t().title.tracking_em, ..look.key_text() };
+    let (side, gap, pad) = (size::ICON_LG, space::S8, space::S24);
+    let top = y + (h - style.line) / 2.0;
+    if look.is("keys", "split") {
+        let small = side * look.key_icon_scale;
+        f.label(cv, style, word, x + pad, top, ink);
+        icon(cv, glyph, x + w - pad - side + (side - small) / 2.0, y + (h - small) / 2.0, small, ink);
+    } else {
+        let left = x + (w - side - gap - f.width(style, word)) / 2.0;
+        icon(cv, glyph, left, y + (h - side) / 2.0, side, ink);
+        f.label(cv, style, word, left + side + gap, top, ink);
+    }
+}
+
+// ---------------------------------------------------------------- the bar that hands a search to the agent (os.offer)
+
+/// A dot of the build picture is as large as it is surrounded: by none, one … four lit
+/// neighbours (`soft` in src/components/dots.js).
+const SOFT: [f32; 5] = [0.5, 0.64, 0.8, 0.96, 1.1];
+
+/// The build picture, playing: the film on nine dots, every dot as large as it is surrounded.
+/// The shared pictures have no such dot, so the round shapes are drawn here; any other shape
+/// of dot is left to the shared picture.
+fn build_picture(cv: &mut Canvas, frame: usize, x: f32, y: f32, side: f32, color: Color) {
+    let share = match look().settings.get("dots") {
+        "round" => art::DOT_ROUND,
+        "bold" => art::DOT_BOLD,
+        "fine" => art::DOT_FINE,
+        _ => 0.0,
+    };
+    let Some((_, frames)) = art::small_film("build").filter(|_| share > 0.0) else {
+        picture(cv, "build", frame, x, y, side, (Hold::Grid, Hold::Grid), color, None);
+        return;
+    };
+    let rows = &frames[frame % frames.len()];
+    let lit = |cx: i32, cy: i32| (0..9).contains(&cx) && (0..9).contains(&cy) && rows[cy as usize] >> cx & 1 == 1;
+    let pitch = side / 9.0;
+    for cy in 0..9 {
+        for cx in 0..9 {
+            if !lit(cx, cy) {
+                continue;
+            }
+            let near = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().filter(|(dx, dy)| lit(cx + dx, cy + dy)).count();
+            let r = share * pitch / 2.0 * SOFT[near];
+            cv.circle((x + (cx as f32 + 0.5) * pitch) * SCALE, (y + (cy as f32 + 0.5) * pitch) * SCALE, r * SCALE, color);
+        }
+    }
+}
+
+/// How high the bar is: the look's large control (64; 52 when compact).
+pub fn offer_height() -> f32 {
+    look().control_lg
+}
+
+/// The frame of the build film `elapsed_ms` after the bar appeared (`fp-dots playing`): frame 0
+/// first, then 1 … n − 1 looped at the film's 12 a second.
+pub fn offer_frame(elapsed_ms: f64) -> usize {
+    let Some((fps, frames)) = art::small_film("build") else { return 0 };
+    let n = frames.len();
+    if n < 2 || elapsed_ms < 0.0 {
+        return 0;
+    }
+    let i = (elapsed_ms * fps / 1000.0) as usize;
+    if i == 0 {
+        0
+    } else {
+        1 + (i - 1) % (n - 1)
+    }
+}
+
+/// What a search that found nothing offers instead (os.offer in os/shell.js, .os-offer in
+/// os/os.css), in every application: one bar that hands the words to the agent, the whole of
+/// it the key. At the left the build picture playing, then the verb in ink-2 and the words in
+/// quotation marks in ink-1, at the right a key-well key with the arrow. `in_tray`: set into a
+/// box (Maps' tray), the bar is key-well and its key key. `pressed`: the small key takes
+/// recess; the bar does not move.
+#[allow(clippy::too_many_arguments)]
+pub fn offer(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, verb: &str, words: &str, frame: usize, in_tray: bool, pressed: bool) {
+    let bx = b();
+    let h = offer_height();
+    let (square, gap, side) = (space::S40, space::S12, size::ICON_LG);
+    plate(cv, bounds(x, y, w, h), if in_tray { bx.key_well } else { bx.key });
+    build_picture(cv, frame, x + gap + (square - side) / 2.0, y + (h - side) / 2.0, side, bx.ink_1);
+    let heading = t().heading;
+    let (text_x, room, top) = (x + gap + square + gap, w - 2.0 * (gap + square + gap), y + (h - heading.line) / 2.0);
+    f.label(cv, heading, verb, text_x, top, bx.ink_2);
+    let lead = f.width(heading, &format!("{verb} "));
+    f.label(cv, heading, &f.fit(heading, &format!("\u{201c}{words}\u{201d}"), room - lead), text_x + lead, top, bx.ink_1);
+    let (kx, ky) = (x + w - gap - square, y + (h - square) / 2.0);
+    plate(cv, bounds(kx, ky, square, square), if pressed { bx.recess } else if in_tray { bx.key } else { bx.key_well });
+    let glyph = size::ICON_SM;
+    icon(cv, "arrow-right", kx + (square - glyph) / 2.0, ky + (square - glyph) / 2.0, glyph, bx.ink_1);
+}
+
+/// The whole bar is its key.
+pub fn offer_hit(x: f32, y: f32, bar_x: f32, bar_y: f32, w: f32) -> bool {
+    x >= bar_x && x < bar_x + w && y >= bar_y && y < bar_y + offer_height()
+}
+
+/// The bar's film: started when the bar appears, and again whenever its words change (the
+/// reference draws the bar anew on every input; fp-dots then starts at frame 0).
+#[derive(Default, Debug)]
+pub struct OfferClock(Option<(std::time::Instant, String)>);
+
+impl OfferClock {
+    /// `Some(words)` while the bar is shown, `None` when it is not. True while it plays.
+    pub fn track(&mut self, words: Option<&str>) -> bool {
+        self.0 = match (words, self.0.take()) {
+            (Some(w), Some((at, old))) if old == w => Some((at, old)),
+            (Some(w), _) => Some((std::time::Instant::now(), w.to_string())),
+            (None, _) => None,
+        };
+        self.0.is_some()
+    }
+
+    pub fn frame(&self) -> usize {
+        self.0.as_ref().map_or(0, |(at, _)| offer_frame(at.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    pub fn playing(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 // ---------------------------------------------------------------- how much (fp-slider, bar)
 
 /// The icon of a slider that follows its value (HANDOFF 4.4).
@@ -529,6 +664,31 @@ pub fn lamp(cv: &mut Canvas, cx: f32, cy: f32, side: f32, tone: Color) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_offer_film_shows_its_rest_pose_first_then_loops_past_it() {
+        // 49 frames at 12 a second: frame 0 first, then 1 … 48 and round again, never 0
+        assert_eq!(offer_frame(0.0), 0);
+        assert_eq!(offer_frame(84.0), 1);
+        assert_eq!(offer_frame(4001.0), 48);
+        assert_eq!(offer_frame(4085.0), 1);
+        assert!((84..8000).all(|ms| (1..49).contains(&offer_frame(ms as f64))));
+    }
+
+    #[test]
+    fn the_offer_clock_starts_again_when_the_words_change() {
+        let mut c = OfferClock::default();
+        assert!(!c.playing());
+        assert!(c.track(Some("tides")));
+        let first = c.0.as_ref().unwrap().0;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        c.track(Some("tides"));
+        assert_eq!(c.0.as_ref().unwrap().0, first, "the same words: the film goes on");
+        c.track(Some("tide"));
+        assert!(c.0.as_ref().unwrap().0 > first, "other words: it starts again");
+        assert!(!c.track(None) && !c.playing());
+    }
+
     use super::*;
     use crate::faceplate::look::{settings_from, wear};
 

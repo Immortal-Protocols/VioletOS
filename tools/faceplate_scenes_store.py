@@ -76,7 +76,7 @@ SCENES = {
     "store-search": store(then=search("ca")),
     # the reference's picture shows frame 10 of the build film (12 a second: 750 to 833 ms;
     # its measurements, taken a moment later, list frame 11)
-    "store-none": store(then=search("tides"), held_ms=790),
+    "store-none": store(then=search("tides"), held_ms=900),
     "store-add": store(then=add),
     "colours-inverse-store": store(settings={"fp.ground": "850", "fp.box": "100"}),
     # an application that could exist, opened from its tile on Home: on the handset the Store draws it

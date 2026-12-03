@@ -84,6 +84,8 @@ enum Hit {
     Mini,
     MiniKey,
     Generate,
+    /// The bar a search that found nothing offers: it hands the words to the agent.
+    Offer,
     Prev,
     Play,
     Next,
@@ -231,6 +233,8 @@ pub struct Music {
     scroll: fp::scroll::Scroller,
     /// The touch being handled was sampled at this time (`Event::t_us`).
     pub stamp: u64,
+    /// The film of the bar that hands an empty search to the agent.
+    offer: parts::OfferClock,
     pressed: Option<Hit>,
     down: Option<Down>,
     /// How far the grille is carried to the side, and the track it is leaving for.
@@ -249,12 +253,13 @@ pub struct Music {
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
     pub fn enter(&mut self) {
         self.set_typing(false);
+        self.offer.track(None);
         self.scroll.set(0.);
         self.swing.set(0.);
         self.leaving = None;
@@ -265,6 +270,7 @@ impl Music {
     /// The player comes or goes: nothing is held, and the list under it stays where it was.
     pub fn rest(&mut self) {
         self.set_typing(false);
+        self.offer.track(None);
         self.swing.set(0.);
         self.leaving = None;
         self.pressed = None;
@@ -273,7 +279,7 @@ impl Music {
 
     /// Is something on the screen moving by itself.
     pub fn animating(&self) -> bool {
-        self.scroll.moving() || self.swing.moving() || self.keys.moving()
+        self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.offer.playing()
     }
 
     fn set_typing(&mut self, on: bool) {
@@ -436,6 +442,9 @@ impl Music {
         }
         if y < top || y >= bottom {
             return None;
+        }
+        if !page && self.shown(s.tracks).is_empty() && parts::offer_hit(x, y, layout::MARGIN, top - self.scroll.offset(), FULL) {
+            return Some(Hit::Offer);
         }
         let at = y - top + self.scroll.offset();
         let (step, n) = (Self::step(s), (at / Self::step(s)) as usize);
@@ -629,6 +638,8 @@ impl Music {
                     Hit::MiniKey | Hit::Play => Action::Toggle,
                     Hit::Prev => Action::Step(-1),
                     Hit::Next => Action::Step(1),
+                    // the search found nothing: the agent makes it (os.offer)
+                    Hit::Offer => Action::Ask(format!("Make me a mixtape: {}", self.search.trim())),
                     Hit::Generate => Action::Ask(match s.view {
                         View::Playlist(kind) => format!("Make a new track for the mixtape “{}”", kind.title()),
                         _ => "Make me a new mixtape".into(),
@@ -719,9 +730,10 @@ impl Music {
         cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
         let (bx, h) = (fp::b(), tile_height());
         let shown = self.shown(s.tracks);
-        if shown.is_empty() {
-            // nothing to show is one line
-            self.k.f.label(cv, fp::t().readout_sm, "Nothing found", layout::MARGIN + space::S4, top, fp::g().ink_1);
+        let words = self.search.trim().to_string();
+        if self.offer.track(shown.is_empty().then_some(words.as_str())) {
+            // a search that found nothing offers to make it: the bar that hands it to the agent
+            parts::offer(cv, &self.k.f, layout::MARGIN, top - self.scroll.offset(), FULL, "Generate", &words, self.offer.frame(), false, self.pressed == Some(Hit::Offer));
         }
         for (i, (name, list)) in shown.iter().enumerate() {
             let y = top + i as f32 * (h + layout::SEAM) - self.scroll.offset();
@@ -998,6 +1010,8 @@ mod tests {
         assert_eq!(face.shown(&tracks).len(), 1);
         face.search = "zzz".into();
         assert!(face.shown(&tracks).is_empty() && tap(&mut face, &s, 180, 240).is_empty());
+        // the search found nothing: the bar under it hands the words to the agent
+        assert_eq!(tap(&mut face, &s, 180, 200), [Action::Ask("Make me a mixtape: zzz".into())]);
         face.search.clear();
         assert_eq!(tap(&mut face, &s, 180, 750), [Action::Ask("Make me a new mixtape".into())]);
         // nothing stands at the top right: the key that led to the older look is gone
