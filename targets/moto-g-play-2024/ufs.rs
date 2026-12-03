@@ -20,7 +20,8 @@ const UCD: usize = DMA + 1024;
 const RESPONSE: usize = UCD + 512;
 const PRDT: usize = UCD + 1024;
 const BUF: usize = DMA + BLOCK;
-/// The run buffer: 64 KiB at RUN_PA (fogona_supervisor.h), uncached.
+/// The run buffer: 64 KiB at RUN_PA (fogona_supervisor.h), cacheable in the
+/// daily system: every access goes through copy_to_device / copy_from_device.
 #[cfg(not(fogona_backup))]
 const RUN: usize = 0x0a010000;
 #[cfg(fogona_backup)]
@@ -53,6 +54,29 @@ fn counter() -> u64 {
     if ((a ^ b) >> 32) & 1 != 0 { a } else { b }
 }
 
+/// One UniPro attribute by a UIC DME_GET (UFSHCI 3.0 5.6): issued only
+/// while no transfer runs (at open), and only read, so the link is left as
+/// the bootloader set it. None: the controller did not take or answer it.
+fn dme_get(attr: u16) -> Option<u32> {
+    const IS: usize = HCI + 0x20;
+    const UCCS: u32 = 1 << 10;
+    let start = counter();
+    while read(HCI + 0x30) & (1 << 3) == 0 {
+        if counter().wrapping_sub(start) > 19_200 { return None; }
+    }
+    write(IS, UCCS);
+    write(HCI + 0x94, u32::from(attr) << 16);
+    write(HCI + 0x98, 0);
+    write(HCI + 0x9c, 0);
+    barrier();
+    write(HCI + 0x90, 0x01);
+    while read(IS) & UCCS == 0 {
+        if counter().wrapping_sub(start) > 19_200 { return None; }
+    }
+    write(IS, UCCS);
+    (read(HCI + 0x98) & 0xff == 0).then(|| read(HCI + 0x9c))
+}
+
 pub struct Host {
     lun: u8,
     usable: bool,
@@ -60,6 +84,7 @@ pub struct Host {
     capacity: u32,
     #[cfg(fogona_fp_rpmb)]
     rpmb_info: Option<(u32, u32)>,
+    link: [u8; 8],
 }
 
 impl Host {
@@ -87,6 +112,7 @@ impl Host {
             capacity: 0,
             #[cfg(fogona_fp_rpmb)]
             rpmb_info: None,
+            link: [0xff; 8],
         };
         let mut inquiry = [0u8; 16];
         inquiry[0] = 0x12;
@@ -94,7 +120,37 @@ impl Host {
         host.command(&inquiry, 36, false)
             .map_err(|_| b"UFS INQUIRY" as &[u8])?;
         host.capacity = host.read_capacity().map_err(|_| b"UFS CAPACITY" as &[u8])?;
+        host.link = host.measure_link();
         Ok(host)
+    }
+
+    /// The link as the bootloader left it and what one read costs, for the
+    /// runtime's storage line (storage.rs `card_info`): RX and TX gear,
+    /// active RX and TX lanes, power mode ((RX << 4) | TX: 1 fast, 2 slow,
+    /// 4 fast auto, 5 slow auto), HS series (1 A, 2 B), then one 4 KiB and
+    /// one 64 KiB read of LBA 0 in units of 10 µs. 0xff: not read.
+    fn measure_link(&mut self) -> [u8; 8] {
+        let mut l = [0xffu8; 8];
+        for (k, attr) in [0x1583u16, 0x1568, 0x1580, 0x1560, 0x1571, 0x156a].into_iter().enumerate() {
+            if let Some(v) = dme_get(attr) {
+                l[k] = v.min(0xfe) as u8;
+            }
+        }
+        let tens_of_us = |t: u64| (t / 192).min(0xfe) as u8; // 19.2 MHz
+        let t = counter();
+        if self.transfer(0, false).is_ok() {
+            l[6] = tens_of_us(counter() - t);
+        }
+        self.cached = None;
+        let t = counter();
+        if self.run_command(0, RUN_BLOCKS as u32, false).is_ok() {
+            l[7] = tens_of_us(counter() - t);
+        }
+        l
+    }
+
+    pub fn link(&self) -> [u8; 8] {
+        self.link
     }
 
     fn read_capacity(&mut self) -> Result<u32, ()> {
@@ -250,6 +306,7 @@ impl Host {
     /// `out.len() / 4096` blocks (1..=RUN_BLOCKS) from block `lba`, in one command.
     pub fn read_blocks(&mut self, lba: u32, out: &mut [u8]) -> Result<(), ()> {
         let n = self.run_check(lba, out.len())?;
+        before_read(RUN, out.len());
         self.run_command(lba, n, false)?;
         copy_from_device(RUN, out);
         Ok(())
@@ -570,8 +627,54 @@ impl Host {
     }
 }
 
-/// Copies to and from the uncached run buffer in aligned 8-byte accesses
-/// (device memory: no unaligned access, no gathering by memcpy).
+/// The A53's and A73's data cache line.
+#[allow(dead_code)]
+const LINE: usize = 64;
+
+/// Cleans and invalidates `len` bytes at `va` to the point of coherency
+/// (the UFS controller does not snoop the CPU caches). EL0 may do this:
+/// seL4 sets SCTLR_EL1.UCI, as the G Pure's eMMC DMA relies on too.
+#[allow(dead_code)]
+fn civac(va: usize, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut a = va & !(LINE - 1);
+        while a < va + len {
+            unsafe { core::arch::asm!("dc civac, {}", in(reg) a, options(nostack, preserves_flags)) };
+            a += LINE;
+        }
+    }
+    let _ = (va, len);
+    barrier();
+}
+
+/// In the daily system the run buffer is cacheable (fogona_supervisor.h maps
+/// it so). Before a read the buffer's lines are cleaned and invalidated, so
+/// no dirty line can be written over the controller's data; after it,
+/// invalidated again, so no line the CPU fetched meanwhile hides what came
+/// in. Then a plain memory copy, at memory speed: the old aligned 8-byte
+/// device loads held reads to about 29 MB/s.
+#[cfg(not(fogona_backup))]
+fn copy_from_device(from: usize, out: &mut [u8]) {
+    civac(from, out.len());
+    let run = unsafe { core::slice::from_raw_parts(from as *const u8, out.len()) };
+    out.copy_from_slice(run);
+}
+#[cfg(not(fogona_backup))]
+fn before_read(at: usize, len: usize) {
+    civac(at, len);
+}
+/// A write's data is cleaned to memory before the controller reads it.
+#[cfg(not(fogona_backup))]
+fn copy_to_device(data: &[u8], to: usize) {
+    let run = unsafe { core::slice::from_raw_parts_mut(to as *mut u8, data.len()) };
+    run.copy_from_slice(data);
+    civac(to, data.len());
+}
+
+/// The backup tool reaches the buffer by its physical address, possibly as
+/// device memory: aligned 8-byte accesses only, no gathering by memcpy.
+#[cfg(fogona_backup)]
 fn copy_from_device(from: usize, out: &mut [u8]) {
     for (k, chunk) in out.chunks_exact_mut(8).enumerate() {
         let v = unsafe { read_volatile((from + 8 * k) as *const u64) };
@@ -579,6 +682,9 @@ fn copy_from_device(from: usize, out: &mut [u8]) {
     }
     barrier();
 }
+#[cfg(fogona_backup)]
+fn before_read(_: usize, _: usize) {}
+#[cfg(fogona_backup)]
 fn copy_to_device(data: &[u8], to: usize) {
     for (k, chunk) in data.chunks_exact(8).enumerate() {
         let v = u64::from_le_bytes(chunk.try_into().unwrap());

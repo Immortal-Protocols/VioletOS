@@ -244,7 +244,7 @@ static struct device_page fg_ram_devices[] = {
     {STORAGE, 0xc5009000u, 0x0a009000u, 0}, /* UFS 4 KiB native block */
     {TOUCH,   0xc5010000u, 0x09005000u, 0},
     {STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},   /* Device root key blob (RO) */
-    {STORAGE, 0xc5100000u, 0x0a010000u, 0, 16},  /* UFS runs: 64 KiB, uncached (ufs.rs RUN) */
+    {STORAGE, 0xc5100000u, 0x0a010000u, 0, 16},  /* UFS runs: 64 KiB, cached (ufs.rs RUN, `civac`) */
     {STORAGE, 0xc5200000u, 0x0b000000u, 0},
     {0,       0xc5203000u, 0x0b003000u, 0},
     {AUDIO,   0xc5204000u, 0x09000000u, 0}, {AUDIO, 0xc5205000u, 0x09001000u, 0},
@@ -833,6 +833,10 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "disk_rd_ms   ", storage_ready[2]);
     p = fg_append_kv(dst, p, cap, "disk_wr_sect ", storage_ready[3]);
     p = fg_append_kv(dst, p, cap, "disk_wr_ms   ", storage_ready[4]);
+    /* ufs.rs `link`: RX gear, TX gear, RX lanes, TX lanes; power mode,
+       HS series, one 4 KiB and one 64 KiB read (10 us units). */
+    p = fg_append_kv(dst, p, cap, "ufs_link     ", storage_ready[5]);
+    p = fg_append_kv(dst, p, cap, "ufs_mode_lat ", storage_ready[6]);
   }
   if (fg_open_log_mapped) {
     volatile unsigned *ring = (volatile unsigned *)FG_VA_OPEN_LOG;
@@ -1735,7 +1739,10 @@ static void fogona_map_devices(void) {
     if (d.id == OPEN_RT && bt_page(d.va)) t = bt_task(t);
     if (!t || !t->pd) continue;
     seL4_CapRights_t rights = d.pa == FG_PA_ROOT_KEY ? seL4_CanRead : seL4_AllRights;
-    seL4_ARM_VMAttributes attrs = d.id == STORAGE && (d.pa == 0xc5008000u || d.pa == 0xc5009000u || d.pa == 0xc5100000u)
+    /* The UFS descriptors and single block stay uncached; the 64 KiB run
+       buffer (0xc5100000) is cacheable and ufs.rs cleans and invalidates
+       it around each transfer, so its copies run at memory speed. */
+    seL4_ARM_VMAttributes attrs = d.id == STORAGE && (d.pa == 0xc5008000u || d.pa == 0xc5009000u)
                                    ? seL4_ARM_ExecuteNever : ram_attrs;
 #ifdef FOGONA_DAILY_AUDIO
     if (d.id == AUDIO && d.pa == 0xc5221000u) rights = seL4_CanRead;

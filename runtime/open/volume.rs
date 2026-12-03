@@ -195,9 +195,14 @@ fn rate_line(c: &[u8]) {
     }
     *last = now;
     let kib_s = |sectors: u32, ms: u32| sectors as u64 * 512 * 1000 / 1024 / ms.max(1) as u64;
+    // And what checking installed bundles' chunks cost (bundle.rs `hashed`).
+    #[cfg(target_os = "none")]
+    let (bytes, ns) = super::super::bundle::sealed::hashed();
+    #[cfg(not(target_os = "none"))]
+    let (bytes, ns) = (0u64, 0u64);
     log!(
-        "storage: eMMC runs read {} KiB in {} ms ({} KiB/s), wrote {} KiB in {} ms ({} KiB/s)",
-        now[0] / 2, now[1], kib_s(now[0], now[1]), now[2] / 2, now[3], kib_s(now[2], now[3])
+        "storage: eMMC runs read {} KiB in {} ms ({} KiB/s), wrote {} KiB in {} ms ({} KiB/s); bundle chunks checked {} KiB in {} ms",
+        now[0] / 2, now[1], kib_s(now[0], now[1]), now[2] / 2, now[3], kib_s(now[2], now[3]), bytes / 1024, ns / 1_000_000
     );
 }
 
