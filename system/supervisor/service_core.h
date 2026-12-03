@@ -28,9 +28,28 @@
 // Pure, so a host test can include it (tests/service_core_test.c, make test-unit).
 #pragma once
 
-enum { SERVICE_CORE_STORAGE = 2, SERVICE_CORE_RADIO = 3, SERVICE_CORES_NEEDED = 4 };
+#ifdef VIOLET_FOGONA
+// The Moto G Play's SM6225 starts its Cortex-A73s first (loader head.S:
+// logical cores 1-4; 0 and 5-7 are Cortex-A53s). Storage and Radio go to the
+// A53s 5 and 6, so the app in front's processes get the A73s 2-4
+// (runtime/open/cores.rs `BIG_FIRST`). With fewer than seven cores they fold
+// to core 0 like any service.
+//
+// The Open Runtime's loop answers every call and page fault of every app, so
+// there it runs on the A73 1, and with it every service that works only
+// while the loop waits for it (Touch, Display, Files, the process manager,
+// the network bridge, Bluetooth, the Sentinel): on the A53 0 the loop was
+// the browser's bottleneck. Core 0 keeps this supervisor, Power and Audio.
+// The app in front then runs on the A73 4 (runtime/open/sys.rs).
+enum { SERVICE_CORE_STORAGE = 5, SERVICE_CORE_RADIO = 6, SERVICE_CORE_RUNTIME = 1,
+       SERVICE_CORES_NEEDED = 4, SERVICE_RUNTIME_CORES_NEEDED = 8 };
+#else
+enum { SERVICE_CORE_STORAGE = 2, SERVICE_CORE_RADIO = 3, SERVICE_CORE_RUNTIME = 0,
+       SERVICE_CORES_NEEDED = 4, SERVICE_RUNTIME_CORES_NEEDED = 4 };
+#endif
 
 // `wanted` (0, or one of the cores above) on a kernel running `cores` cores.
 static inline unsigned service_core(unsigned wanted, unsigned cores) {
+  if (wanted && wanted == SERVICE_CORE_RUNTIME && cores < SERVICE_RUNTIME_CORES_NEEDED) return 0;
   return cores >= SERVICE_CORES_NEEDED && wanted < cores ? wanted : 0;
 }

@@ -445,6 +445,12 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             os.environ["VIOLET_OPEN_EXTRA_APPS"] = (
                 f"{saved_extra}:{gpu_apps}" if saved_extra else gpu_apps
             )
+        # Bundles installed over USB (fogona-host bundle-push), such as
+        # upstream Ladybird, are dynamically linked: their programs start
+        # through musl's loader, which only the system image may carry.
+        saved_ldso = os.environ.get("VIOLET_OPEN_LDSO")
+        if saved_ldso is None:
+            os.environ["VIOLET_OPEN_LDSO"] = "1"
         try:
             from build_initfs import main as build_initfs
             build_initfs(initfs_path, arch=ARCH, bundle_python=True, compress=True)
@@ -456,6 +462,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                     os.environ.pop("VIOLET_OPEN_EXTRA_APPS", None)
                 else:
                     os.environ["VIOLET_OPEN_EXTRA_APPS"] = saved_extra
+            if saved_ldso is None:
+                os.environ.pop("VIOLET_OPEN_LDSO", None)
         if gpu_firmware is not None:
             built_gputest = out / "initfs-build/gputest"
             if built_gputest.exists():

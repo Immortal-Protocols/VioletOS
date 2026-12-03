@@ -711,8 +711,11 @@ static void prepare_process(unsigned id) {
   grant(t, FAULT_SLOT, life, 16 + id, false);
   // Storage and Radio on cores of their own when there are enough, and USB
   // Diagnostics and Camera beside Storage (service_core.h).
+  // The rest go with the Open Runtime (core 0, or the Moto G Play's A73 1),
+  // but Power and Audio, which stay with this supervisor on core 0.
   unsigned core = service_core(id == STORAGE || id == USB_DIAG || id == CAMERA ? SERVICE_CORE_STORAGE
-                               : id == RADIO ? SERVICE_CORE_RADIO : 0,
+                               : id == RADIO ? SERVICE_CORE_RADIO
+                               : id == POWER || id == AUDIO ? 0 : SERVICE_CORE_RUNTIME,
                                (unsigned)boot->numNodes);
   (void)core;
   seL4_Word guard = seL4_CNode_CapData_new(0, SEL4_DEPTH - t->cap_bits).words[0];

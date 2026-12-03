@@ -24,6 +24,33 @@ pub const CLUSTER: u32 = 4;
 /// there are more apps than cores for them. (With four cores this is the
 /// earlier rule, 2 or 3 by the app's low bit.)
 pub fn background(app: usize, cores: u32) -> u32 {
+    background_on(app, cores, BIG_FIRST)
+}
+
+/// The Moto G Play's SM6225 starts its four Cortex-A73s first (its loader's
+/// head.S: logical cores 1-4; 0 and 5-7 are Cortex-A53s). There this
+/// process and the services that wait on it run on the A73 1 and Storage
+/// and Radio on the A53s 5 and 6 (system/supervisor/service_core.h); the
+/// app in front on the A73 4 (`front`), its other processes on the A73s 2
+/// and 3, and background apps on the A53s 5-7. On core 1 alone, Ladybird's
+/// browser, renderer, GPU, network and image processes took turns on one
+/// core while three A73s idled, and this process answered them from an A53.
+pub const BIG_FIRST: bool = cfg!(fogona_board);
+
+/// The app in front's core: 1, or 4 on a big-first CPU with all eight
+/// cores (this process has the A73 1 there).
+pub fn front(cores: u32) -> u32 {
+    front_on(cores, BIG_FIRST)
+}
+pub fn front_on(cores: u32, big_first: bool) -> u32 {
+    if big_first && cores >= 8 { 4 } else { 1 }
+}
+
+/// `background` for a CPU that starts its big cores first (`BIG_FIRST`).
+pub fn background_on(app: usize, cores: u32, big_first: bool) -> u32 {
+    if big_first && cores >= 8 {
+        return 5 + app as u32 % 3;
+    }
     let spare = cores.clamp(1, MAX).saturating_sub(2);
     if spare == 0 {
         // One or two cores: the tier's nominal core, folded by the caller.
@@ -38,7 +65,15 @@ pub fn background(app: usize, cores: u32) -> u32 {
 /// helpers loaded one shared library every 0.3 s, and Ladybird's second
 /// process started 16 s after its first; on core 1, 1 s after.
 pub fn family(app: usize, cores: u32) -> u32 {
-    let _ = (app, cores);
+    family_on(app, cores, BIG_FIRST)
+}
+
+/// `family` for a CPU that starts its big cores first (`BIG_FIRST`): the
+/// two big cores between this process's and the app in front's, in turn.
+pub fn family_on(app: usize, cores: u32, big_first: bool) -> u32 {
+    if big_first && cores >= 8 {
+        return 2 + app as u32 % 2;
+    }
     1
 }
 
@@ -79,6 +114,28 @@ mod tests {
         }
         assert_eq!(seen, [0, 0, 2, 2, 1, 1, 1, 1]);
         assert_eq!(helpers, [0, 8, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_big_first_cpu_gives_the_app_in_fronts_processes_the_other_big_cores() {
+        let (mut seen, mut helpers) = ([0u32; 8], [0u32; 8]);
+        for app in 0..12 {
+            seen[background_on(app, 8, true) as usize] += 1;
+            helpers[family_on(app, 8, true) as usize] += 1;
+        }
+        // Background apps on the little cores 5-7 (Storage and Radio's too),
+        // the app in front on the big core 4 and its other processes on the
+        // big cores 2 and 3: never 0 (Power, Audio) or 1 (this process).
+        assert_eq!(seen, [0, 0, 0, 0, 0, 4, 4, 4]);
+        assert_eq!(helpers, [0, 0, 6, 6, 0, 0, 0, 0]);
+        assert_eq!(front_on(8, true), 4);
+        // Fewer cores than the layout needs: the earlier placement.
+        for app in 0..12 {
+            assert_eq!(front_on(4, true), 1);
+            assert_eq!(front_on(8, false), 1);
+            assert_eq!(family_on(app, 4, true), 1);
+            assert_eq!(background_on(app, 4, true), background_on(app, 4, false));
+        }
     }
 
     #[test]

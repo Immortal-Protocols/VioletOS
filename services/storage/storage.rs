@@ -340,6 +340,16 @@ pub extern "C" fn storage_task() {
                 let w = u32::from_le_bytes([r[4 * k], r[4 * k + 1], r[4 * k + 2], r[4 * k + 3]]);
                 unsafe { READY_PAGE.add(1 + k).write_volatile(w) };
             }
+            // And DISK_INFO's first 8 bytes (on the Moto G Play: the UFS
+            // link and one read's cost, targets/moto-g-play-2024/ufs.rs `link`).
+            #[cfg(fogona_board)]
+            {
+                let c = d.card_info();
+                for k in 0..2 {
+                    let w = u32::from_le_bytes([c[4 * k], c[4 * k + 1], c[4 * k + 2], c[4 * k + 3]]);
+                    unsafe { READY_PAGE.add(5 + k).write_volatile(w) };
+                }
+            }
         }
         let (badge, m) = Message::receive(2);
         // Fogona uses the Motorola GPT attributes for this request.
