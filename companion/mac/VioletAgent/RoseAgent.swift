@@ -12,6 +12,8 @@ final class RoseAgent: VoiceBackend {
     var onPCM: (UInt32, Data) -> Void = { _, _ in }        // segment, 24 kHz s16
     var onCall: (Int, String, [String: Any]) -> Void = { _, _, _ in }  // id, name, args: answer(id, result)
     var onBuild: (Int, String) -> Void = { _, _ in }       // task, request
+    /// A build task that changes the app an earlier, finished build task made: new task -> that task.
+    var buildChangeOf: [Int: Int] = [:]
     var onBuildUpdate: (Int, String) -> Void = { _, _ in } // task, instruction
     var onBuildCancel: (Int) -> Void = { _ in }
     var onDashboard: (String) -> Void = { _ in }
@@ -181,6 +183,10 @@ final class RoseAgent: VoiceBackend {
     func rename(_ name: String) { command(["cmd": "rename", "name": name]) }
     func answer(_ id: Int, _ result: [String: Any]) { command(["cmd": "answer", "id": id, "result": result]) }
     func buildProgress(_ task: Int, _ detail: String) { command(["cmd": "build_progress", "task": task, "detail": detail]) }
+    /// Progress from the local builder, with where the build is (brief, design, code, check, repair, install).
+    func buildProgress(_ task: Int, _ detail: String, phase: String, attempt: Int) {
+        command(["cmd": "build_progress", "task": task, "detail": detail, "phase": phase, "attempt": attempt])
+    }
     func buildDone(_ task: Int, status: String, result: String) {
         command(["cmd": "build_done", "task": task, "status": status, "result": result])
     }
@@ -213,7 +219,9 @@ final class RoseAgent: VoiceBackend {
         case "call":
             onCall(e["id"] as? Int ?? 0, e["name"] as? String ?? "", e["args"] as? [String: Any] ?? [:])
         case "build":
-            onBuild(e["task"] as? Int ?? 0, e["request"] as? String ?? "")
+            let task = e["task"] as? Int ?? 0
+            if let old = e["change_of"] as? Int { buildChangeOf[task] = old }
+            onBuild(task, e["request"] as? String ?? "")
         case "build_update":
             onBuildUpdate(e["task"] as? Int ?? 0, e["instruction"] as? String ?? "")
         case "build_cancel":

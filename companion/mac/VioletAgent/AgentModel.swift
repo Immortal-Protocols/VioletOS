@@ -145,8 +145,22 @@ final class AgentModel: ObservableObject {
         return !launchedWithCodex && trial == nil && trialError == nil && env["VIOLET_USE_QWEN"] != "1"
             && env["VIOLET_ROSE_LOCAL_BRAIN"] == nil
     }
-    private var nanoServer: NanoServer?
+    /// The local Inkling servers: the conversation's and the builder's. With one lane
+    /// (less than 64 GB of memory, or VIOLET_INKLING_LANES=1) both are the same server.
+    private var voiceLane: NanoServer?
+    private var buildLane: NanoServer?
     private var localBuilder: LocalInklingBuilder?
+    /// Builds Rose started while the local builder was busy, oldest first.
+    private var queuedBuilds: [(task: Int, request: String)] = []
+    /// Finished local build tasks and the builder job that holds each one's app, for later changes.
+    private var localBuildJobs: [Int: Int] = [:]
+    /// The voice lane has loaded its weights (or 30 s passed), so Rose may start on it.
+    private var voiceLaneWarm = false
+    private var lastLocalRestart: Date?
+    /// What the startup self-test measured on each lane, for status.json.
+    private var inklingStatus: [String: Any] = [:]
+    /// A lane that failed its startup self-test (slow, or no reply): shown, never blocking.
+    @Published private(set) var inklingWarning: String?
     private let codexHome: URL
     private var login: CodexLogin?
     private var activeLogin: CodexLogin?
@@ -160,6 +174,12 @@ final class AgentModel: ObservableObject {
         var cancelled = false
         var backend: (ok: Bool, text: String)?
         var install: (ok: Bool, text: String)?
+        /// The local builder's id for this build, and where it is.
+        var local: Int?
+        var progress: LocalInklingBuilder.Progress?
+        /// The phone has not answered the install yet; the builder's "done" that arrived meanwhile.
+        var installing = false
+        var finished: Bool?
     }
     private var voiceActivity = "listening"
     private var building: Build? {
@@ -256,8 +276,10 @@ final class AgentModel: ObservableObject {
             let selected = localInkling ? (env["VIOLET_INKLING_SNAPSHOT"] ?? "thinkingmachines/Inkling-2-Mini")
                 : (env["VIOLET_ROSE_LOCAL_BRAIN"] ?? "mlx-community/Qwen3.5-35B-A3B-4bit")
             let receipt = try? String(contentsOf: environment.appendingPathComponent(".violet-local-model-ready"), encoding: .utf8)
+            // Inkling also needs its drafter: an environment set up before it was added downloads it now.
             voiceModelsDownloaded = receipt?.trimmingCharacters(in: .newlines) == selected &&
-                fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
+                fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path) &&
+                (!localInkling || NanoServer.missingModel(environment: environment) == nil)
         }
         loadCachedPhoneApps()
         log("Violet Agent started; Mac key \(identity.publicKey.rawRepresentation.hex.prefix(16)); repo \(repo.path); backend \(backendKind.rawValue)")
@@ -479,14 +501,36 @@ final class AgentModel: ObservableObject {
         target.onCall = { [weak self] id, name, args in self?.call(id, name, args) }
         target.onBuild = { [weak self] task, request in self?.startBuild(task, request) }
         target.onBuildUpdate = { [weak self] task, instruction in
-            guard let self, self.building?.task == task else { return }
+            guard let self else { return }
+            if let i = self.queuedBuilds.firstIndex(where: { $0.task == task }) {
+                self.queuedBuilds[i].request += "\n" + instruction
+                return
+            }
+            guard self.building?.task == task else { return }
             self.log("build \(task): more from the owner: \(instruction)")
-            self.builder.say(instruction)
+            if let local = self.building?.local {
+                self.localBuilder?.update(local, instruction)
+            } else {
+                self.builder?.say(instruction)
+            }
         }
         target.onBuildCancel = { [weak self] task in
-            guard let self, self.building?.task == task else { return }
+            guard let self else { return }
+            if let i = self.queuedBuilds.firstIndex(where: { $0.task == task }) {
+                self.queuedBuilds.remove(at: i)
+                return self.agent.buildDone(task, status: "cancelled", result: "Stopped the build before it started.")
+            }
+            guard self.building?.task == task else { return }
             self.building?.cancelled = true
-            self.builder.interrupt()
+            guard let local = self.building?.local else { return self.builder.interrupt() }
+            self.log("build \(task): cancelled by the owner")
+            self.localBuilder?.cancel(local)
+            // The builder answers a cancel with "done"; if its model call is stuck, don't wait for it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                guard let self, self.building?.local == local else { return }
+                self.log("build \(task): the builder did not confirm the cancel")
+                self.buildEnded(false)
+            }
         }
         target.onDashboard = { [weak self] url in self?.log("\(label)'s dashboard: \(url)") }
         target.onFailed = { [weak self, weak target] why in
@@ -738,6 +782,7 @@ final class AgentModel: ObservableObject {
 
     func stopBuilder() {
         builder?.stop()
+        localBuilder?.stop()
         trial?.stopBroker()
     }
 
@@ -886,75 +931,279 @@ final class AgentModel: ObservableObject {
         })
     }
 
-    /// Rose started a build task: the builder takes it, and reports back to her task.
+    /// Start the local Inkling servers, then the builder on the build lane, check both lanes
+    /// with a short request each, and start Rose on the voice lane.
     private func startLocalStack() {
         guard voiceCanStart, !downloadingVoiceModels else { return }
-        if let server = nanoServer, server.ready, localBuilder?.ready == true {
-            startInklingVoice(port: server.port)
+        if let voice = voiceLane, voice.ready, voiceLaneWarm {
+            startInklingVoice(port: voice.port)
             return
         }
-        guard nanoServer == nil else { return }
         voiceStarting = true
-        speechState = "Starting Inkling 2 Mini…"
-        codexState = "Starting local Inkling 2 Mini server…"
-        let server = NanoServer()
-        server.onLog = { [weak self] line in self?.log(line) }
-        server.onReady = { [weak self] ok in
-            guard let self else { return }
-            guard ok else {
-                self.nanoServer?.stop()
-                self.nanoServer = nil
-                self.voiceStarting = false
-                self.speechState = "Inkling could not start. See agent.log."
-                self.codexState = self.speechState
-                return
+        guard voiceLane == nil else { return }  // still starting: Rose follows when the voice lane is warm
+        voiceLaneWarm = false
+        let ports = NanoServer.configuredPorts()
+        let two = NanoServer.laneCount() == 2 && ports.voice != ports.build
+        speechState = "Starting Inkling 2 Mini (\(two ? "voice and build lanes" : "one shared lane"))…"
+        modelStartupDetail = speechState
+        codexState = speechState
+        inklingWarning = nil
+        inklingStatus = [:]
+        let voice = NanoServer(lane: "voice", port: ports.voice, support: support)
+        let build = two ? NanoServer(lane: "build", port: ports.build, support: support) : voice
+        voiceLane = voice
+        buildLane = build
+        var waiting = two ? 2 : 1
+        var buildFailure: String?
+        for server in two ? [voice, build] : [voice] {
+            server.onLog = { [weak self] line in self?.log(line) }
+            server.onStopped = { [weak self, weak server] why in
+                guard let self, let server, self.voiceLane === server || self.buildLane === server else { return }
+                self.localPartStopped(why, voice: self.voiceLane === server)
             }
-            let lb = LocalInklingBuilder(repo: self.repo, workspace: self.workspace, port: server.port)
-            lb.onLog = { [weak self] line in self?.log(line) }
-            lb.onProgress = { [weak self] detail in
-                guard let self, let task = self.building?.task else { return }
-                self.agent.buildProgress(task, detail)
-            }
-            lb.onInstall = { [weak self] name, title, path in
-                guard let self else { return }
-                self.install(["name": name, "title": title, "path": path], fromBuilder: true) { ok, text in
-                    self.building?.install = (ok, text)
+            server.onReady = { [weak self, weak server, weak voice] ok, why in
+                guard let self, let server, let voice, self.voiceLane === voice else { return }
+                if !ok {
+                    if server === voice { return self.stopLocalStack("Inkling could not start. " + why) }
+                    buildFailure = why
                 }
-            }
-            lb.onDone = { [weak self] ok, summary in
-                guard let self else { return }
-                self.builderReply = summary
-                self.buildEnded(ok)
-            }
-            self.localBuilder = lb
-            lb.start { [weak self] err in
-                guard let self else { return }
-                if let err {
-                    self.nanoServer?.stop()
-                    self.nanoServer = nil
-                    self.localBuilder?.stop()
-                    self.localBuilder = nil
-                    self.voiceStarting = false
-                    self.speechState = "Inkling builder could not start. " + err
-                    self.codexState = err
-                    return
+                waiting -= 1
+                guard waiting == 0 else { return }
+                if let buildFailure {
+                    // The conversation still works: builds share its server and it waits while one runs.
+                    self.buildLane = voice
+                    self.inklingWarning = "The build lane could not start, so builds share the voice lane and the conversation waits on them. " + buildFailure
+                    self.log("inkling: \(self.inklingWarning ?? "")")
                 }
-                self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
-                if self.speechEnabled && self.backendKind == .rose {
-                    self.startInklingVoice(port: server.port)
-                }
+                self.startLocalBuilder(first: true)
+            }
+            server.start(repo: repo)
+        }
+    }
+
+    /// Stop the lanes and the builder; `state` says why, and "Retry startup" starts them again.
+    private func stopLocalStack(_ state: String) {
+        let lanes = [voiceLane, buildLane]
+        voiceLane = nil
+        buildLane = nil
+        lanes.forEach { $0?.stop() }
+        localBuilder?.stop()
+        localBuilder = nil
+        localBuildJobs = [:]
+        voiceStarting = false
+        modelStartupDetail = nil
+        codexState = state
+        if backendKind == .rose { speechState = state }
+        log("inkling: \(state)")
+    }
+
+    /// End the running local build and the queued ones with `why`.
+    private func failLocalBuilds(_ why: String) {
+        let waiting = queuedBuilds
+        queuedBuilds = []
+        if building?.local != nil {
+            builderReply = why
+            buildEnded(false)
+        }
+        waiting.forEach { agent.buildDone($0.task, status: "failed", result: why) }
+    }
+
+    /// A lane or the builder exited after startup. The builds end with the reason. The build
+    /// side restarts on its own while the conversation goes on; without the voice lane the
+    /// whole stack restarts. A second exit within two minutes is not restarted: the build
+    /// side stays down (the conversation goes on), the voice lane waits for "Retry startup".
+    private func localPartStopped(_ why: String, voice: Bool) {
+        log("inkling: \(why)")
+        failLocalBuilds(why)
+        let restart = lastLocalRestart.map { Date().timeIntervalSince($0) > 120 } ?? true
+        lastLocalRestart = Date()
+        if !voice {
+            localBuilder?.stop()
+            localBuilder = nil
+            localBuildJobs = [:]
+            if restart { return restartBuildSide(why) }
+            codexState = "The app builder stopped again. Quit and reopen Violet Agent to build apps. " + why
+            inklingWarning = codexState
+            return
+        }
+        let onInkling = backendKind == .rose && agent is RoseAgent
+        if onInkling {
+            agent.terminate()
+            if roseReady && !restart { sendPhoneVoiceNotice("Voice stopped. Check Violet on your Mac.") }
+            roseReady = false
+            refreshRoseInstructions()
+        }
+        stopLocalStack("Inkling stopped. " + why)
+        if restart { startVoiceModels() }
+        inklingWarning = (restart ? "Inkling was restarted. " : "") + why
+    }
+
+    private func restartBuildSide(_ why: String) {
+        guard let build = buildLane else { return }
+        inklingWarning = "The app builder was restarted. " + why
+        codexState = "Restarting the app builder…"
+        if build.ready { return startLocalBuilder(first: false) }  // only the builder process exited
+        build.onReady = { [weak self, weak build] ok, failure in
+            guard let self, let build, self.buildLane === build, let voice = self.voiceLane else { return }
+            if !ok {
+                self.buildLane = voice
+                self.inklingWarning = "The build lane could not restart, so builds share the voice lane and the conversation waits on them. " + failure
+                self.log("inkling: \(self.inklingWarning ?? "")")
+            }
+            self.startLocalBuilder(first: false)
+        }
+        build.start(repo: repo)
+    }
+
+    private var inklingMode: String {
+        guard let voice = voiceLane, let build = buildLane else { return "" }
+        return voice === build ? "one shared lane (port \(voice.port))"
+            : "two lanes (voice port \(voice.port), build port \(build.port))"
+    }
+
+    /// Start the builder on the build lane; the `first` time, also check the lanes and start Rose.
+    private func startLocalBuilder(first: Bool) {
+        guard let voice = voiceLane, let build = buildLane else { return }
+        let lb = LocalInklingBuilder(repo: repo, workspace: workspace, port: build.port,
+                                     log: support.appendingPathComponent("builder.log"))
+        lb.onLog = { [weak self] line in self?.log(line) }
+        lb.onProgress = { [weak self] id, progress in
+            guard let self, let b = self.building, b.local == id else { return }
+            self.log("local build \(b.task) [\(progress.phase) \(progress.attempt)]: \(progress.detail)")
+            self.building?.progress = progress
+            self.publishActivity()
+            if let rose = self.agent as? RoseAgent {
+                rose.buildProgress(b.task, progress.detail, phase: progress.phase, attempt: progress.attempt)
+            } else {
+                self.agent.buildProgress(b.task, progress.detail)
             }
         }
-        nanoServer = server
-        server.start(repo: repo)
+        lb.onInstall = { [weak self, weak lb] id, name, title, path in
+            guard let self, let b = self.building, b.local == id else {
+                lb?.installed(id, ok: false, text: "That build is no longer running.")
+                return
+            }
+            self.building?.installing = true  // the builder has already said it is sending the app
+            self.install(["name": name, "title": title, "path": path], fromBuilder: true) { ok, text in
+                lb?.installed(id, ok: ok, text: text)
+                guard self.building?.local == id else { return }
+                self.building?.install = (ok, text)
+                self.building?.installing = false
+                if let finished = self.building?.finished { self.buildEnded(finished) }
+            }
+        }
+        lb.onDone = { [weak self] id, ok, summary in
+            guard let self, self.building?.local == id else { return }
+            self.builderReply = summary
+            // The builder waits for the phone's answer before "done"; if it did not, wait here.
+            if self.building?.installing == true { self.building?.finished = ok } else { self.buildEnded(ok) }
+        }
+        lb.onStopped = { [weak self, weak lb] why in
+            guard let self, let lb, self.localBuilder === lb, lb.wasReady else { return }
+            self.localPartStopped(why, voice: false)
+        }
+        localBuilder = lb
+        lb.start { [weak self, weak lb] err in
+            guard let self, let lb, self.localBuilder === lb else { return }
+            if let err, first { return self.stopLocalStack("Inkling could not start. The local builder could not start. " + err) }
+            if let err {
+                self.localBuilder = nil
+                self.localBuildJobs = [:]
+                self.codexState = "The app builder could not restart. " + err
+                self.inklingWarning = self.codexState
+                return self.log("inkling: \(self.codexState)")
+            }
+            self.codexState = "Inkling 2 Mini is running: \(self.inklingMode)"
+            self.inklingStatus["mode"] = self.inklingMode
+            self.log("inkling: \(self.inklingMode); 3 loop passes with the DFlash2 drafter")
+            guard first else { return self.writeStatus() }
+            self.speechState = "Warming Inkling 2 Mini…"
+            self.modelStartupDetail = "Loading Inkling 2 Mini (\(voice === build ? "one shared lane" : "two lanes"))…"
+            self.checkLanes(voice: voice, build: build) { [weak self] in
+                guard let self, self.voiceLane === voice else { return }
+                self.voiceLaneWarm = true
+                // voiceStarting is false if the owner switched to Bro meanwhile or Rose is already up.
+                guard self.speechEnabled, self.backendKind == .rose, self.voiceStarting, !self.roseReady else { return }
+                self.startInklingVoice(port: voice.port)
+            }
+        }
+    }
+
+    /// The startup self-test. One throwaway request loads each lane's weights, then a short
+    /// chat request on the voice lane and a short code request on the build lane are measured.
+    /// It never holds Rose back for long: `voiceWarm` runs once the voice lane has answered
+    /// its first request, or after 30 s, and the measurements go on beside her (the lane
+    /// answers 429 while busy and both sides retry).
+    private func checkLanes(voice: NanoServer, build: NanoServer, voiceWarm: @escaping () -> Void) {
+        func measure(_ server: NanoServer, _ lane: String, _ prompt: String, _ tokens: Int, again: Bool = true,
+                     _ done: @escaping () -> Void) {
+            server.canary(prompt, maxTokens: tokens) { [weak self] result in
+                if result.isSlow, again {
+                    // The other lane or the voice models may be loading: one more try.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { measure(server, lane, prompt, tokens, again: false, done) }
+                    return
+                }
+                self?.laneChecked(lane, port: server.port, result)
+                done()
+            }
+        }
+        func warm(_ server: NanoServer, _ done: @escaping () -> Void) {
+            server.canary("Say hi.", maxTokens: 16, timeout: 300) { _ in done() }
+        }
+        let voicePrompt = "Say hello and tell me one thing you can help with, in one sentence."
+        let buildPrompt = "Write a Python function is_prime(n) with a one-line docstring. Code only."
+        var opened = false
+        let open = {
+            guard !opened else { return }
+            opened = true
+            voiceWarm()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: open)
+        warm(voice) {
+            open()
+            measure(voice, "voice", voicePrompt, 40) {
+                let checkBuild = { measure(build, "build", buildPrompt, 48) {} }
+                if voice === build { checkBuild() } else { warm(build, checkBuild) }
+            }
+        }
+    }
+
+    /// Record a lane's test request in agent.log and status.json, and warn when it shows a
+    /// broken setup (NanoServer.Canary.problem); a slow answer alone is recorded, not warned.
+    private func laneChecked(_ lane: String, port: Int, _ result: NanoServer.Canary) {
+        let speed = Int(result.tokensPerSecond.rounded())
+        let acceptance = result.acceptance.map { Int(($0 * 100).rounded()) }
+        let slow = result.isSlow
+        let problem = result.problem
+        var entry: [String: Any] = [
+            "port": port, "ok": problem == nil, "slow": slow, "tok_s": (result.tokensPerSecond * 10).rounded() / 10,
+            "tokens": result.tokens, "seconds": (result.seconds * 100).rounded() / 100, "reply": String(result.reply.prefix(120)),
+        ]
+        if let acceptance { entry["speculative_acceptance"] = Double(acceptance) / 100 }
+        if let problem { entry["problem"] = problem }
+        inklingStatus[lane] = entry
+        inklingStatus["mode"] = inklingMode
+        log("inkling canary \(lane) lane (port \(port)): \(speed) tok/s, \(result.tokens) tokens, drafter acceptance " +
+            "\(acceptance.map { "\($0)%" } ?? "none") in \(String(format: "%.2f", result.seconds)) s" +
+            (problem.map { "; WARNING: the \(lane) lane \($0)" } ?? (slow ? "; slow for now (the Mac is busy), the drafter works" : "")) +
+            "; reply: \(result.reply.prefix(80))")
+        if let problem {
+            let warning = "Inkling's \(lane) lane \(problem). See nano-\(lane).log."
+            inklingWarning = inklingWarning.map { $0 + " " + warning } ?? warning
+        }
+        writeStatus()
     }
 
     private func startInklingVoice(port: Int) {
+        agent.terminate()
+        roseReady = false
         voiceStarting = true
         let rose = RoseAgent()
         agent = rose
         wireBackend(rose, label: "Rose (Local)")
         speechState = "Starting Rose with Inkling 2 Mini…"
+        modelStartupDetail = "Loading the voice models…"
+        localBuildJobs = [:]  // Rose numbers her tasks from 1 again
         if rose.startLocal(repo: repo, workspace: workspace, profile: roseProfile,
                            name: agentName, voice: saved.voice, log: support.appendingPathComponent("rose.log"),
                            nanoPort: port) {
@@ -965,12 +1214,29 @@ final class AgentModel: ObservableObject {
     private func startBuild(_ task: Int, _ request: String) {
         if localInkling {
             guard let lb = localBuilder, lb.ready else {
-                return agent.buildDone(task, status: "failed", result: "The local Inkling builder isn't ready yet.")
+                let stranded = [(task, request)] + queuedBuilds
+                queuedBuilds = []
+                return stranded.forEach {
+                    agent.buildDone($0.0, status: "failed", result: "The local Inkling builder isn't running. Check Violet on your Mac.")
+                }
             }
-            building = Build(task: task)
+            if building != nil {
+                // One build at a time on the build lane: this one starts when the current one ends.
+                log("local build \(task) queued: \(request)")
+                queuedBuilds.append((task, request))
+                return agent.buildProgress(task, "Waiting for the current build to finish.")
+            }
+            var build = Build(task: task)
+            // A change to an app an earlier task built goes to that builder job, which edits the app.
+            if let old = (agent as? RoseAgent)?.buildChangeOf[task], let job = localBuildJobs[old] {
+                lb.update(job, request)
+                build.local = job
+            } else {
+                build.local = lb.build(request)
+            }
+            building = build
             builderReply = ""
-            log("local build \(task): \(request)")
-            lb.build(request)
+            log("local build \(task) (builder id \(build.local ?? 0)): \(request)")
             return
         }
         guard builder?.thread != nil else {
@@ -989,6 +1255,7 @@ final class AgentModel: ObservableObject {
     private func buildEnded(_ ok: Bool) {
         guard let b = building else { return }
         building = nil
+        if let job = b.local, ok, !b.cancelled { localBuildJobs[b.task] = job }
         let reply = builderReply.trimmingCharacters(in: .whitespacesAndNewlines)
         let installed = b.install?.ok == true
         let status = b.cancelled ? "cancelled" : (installed && b.backend?.ok != false ? "done" : "failed")
@@ -997,18 +1264,26 @@ final class AgentModel: ObservableObject {
         if let backend = b.backend { outcomes.append(backend.text) }
         if let install = b.install {
             outcomes.append(install.text)
-        } else {
+        } else if ok && !b.cancelled {
             outcomes.append("The phone installation was not confirmed.")
         }
         // Direct deployments happen inside the builder. Keep its release result
         // and add the independent install acknowledgement from the paired phone.
-        if (b.backend == nil || b.backend?.ok == false) && !b.cancelled && !reply.isEmpty {
+        // The phone's answer stands for a local build's install. The builder's summary is added
+        // only when both went well: otherwise it repeats the phone's error, or was written without
+        // the answer (the builder stopped waiting for a slow install).
+        let stale = b.local != nil && b.install.map { !($0.ok && ok) } == true
+        if (b.backend == nil || b.backend?.ok == false) && !b.cancelled && !reply.isEmpty && !stale {
             outcomes.append(reply)
         }
         if !ok && reply.isEmpty && !b.cancelled { outcomes.append("The builder stopped before finishing.") }
         let result = outcomes.joined(separator: " ")
         log("build \(b.task) \(status) in \(Int(Date().timeIntervalSince(b.started))) s: \(result)")
         agent.buildDone(b.task, status: status, result: result)
+        if !queuedBuilds.isEmpty {
+            let next = queuedBuilds.removeFirst()
+            startBuild(next.task, next.request)
+        }
     }
 
     /// Process queued installs once online; with --wait-direct, once the direct
@@ -1613,21 +1888,32 @@ final class AgentModel: ObservableObject {
     private func publishActivity() {
         let isBuilding = building != nil
         activity = isBuilding ? "building" : voiceActivity
-        link.send(["t": "state", "state": activity, "voice": voiceActivity, "building": isBuilding])
+        var state: [String: Any] = ["t": "state", "state": activity, "voice": voiceActivity, "building": isBuilding]
+        if let progress = building?.progress {
+            state["build_phase"] = progress.phase
+            state["build_attempt"] = progress.attempt
+            state["build_detail"] = progress.detail
+        }
+        link.send(state)
         macRunner.updateAgentState(ui: hostAgentUIString(), line: hostAgentLineString())
     }
 
     private func install(_ args: [String: Any], fromBuilder: Bool = false, _ done: @escaping (Bool, String) -> Void) {
         let name = args["name"] as? String ?? ""
         let title = args["title"] as? String ?? name
-        let path = URL(fileURLWithPath: args["path"] as? String ?? "").standardizedFileURL
+        let reported = args["path"] as? String ?? ""
+        let path = URL(fileURLWithPath: reported).standardizedFileURL
         let artifact: Data?
         if fromBuilder, let trial {
             artifact = trial.installFile(path, app: name)
-        } else if path.path.hasPrefix(workspace.appendingPathComponent("target").path + "/") || pendingInstallAllowed(path) {
+        } else if let built = BuildOutput.file(reported, workspace: workspace) {
+            // In the workspace's target directory, links resolved: the builder reports resolved paths.
+            artifact = try? Data(contentsOf: built)
+            if let problem = BuildOutput.problem(artifact, at: built.path) { return done(false, problem) }
+        } else if pendingInstallAllowed(path) {
             artifact = try? Data(contentsOf: path)
         } else {
-            artifact = nil
+            return done(false, "That program is not in the workspace's build output.")
         }
         guard let data = artifact, !data.isEmpty else {
             return done(false, "That program is not in the workspace's build output.")
@@ -1891,6 +2177,7 @@ final class AgentModel: ObservableObject {
             "direct": directPath ?? "", "showing_code": showingCode != nil,
             "speech": speechState, "workspace": workspaceState, "activity": activity,
             "last_timing": lastTiming ?? "", "lines": lines.suffix(8).map { ($0.user ? "user: " : "agent: ") + $0.text },
+            "inkling": inklingStatus, "inkling_warning": inklingWarning ?? "",
         ]
         if let d = try? JSONSerialization.data(withJSONObject: s, options: .prettyPrinted) {
             try? d.write(to: support.appendingPathComponent("status.json"))

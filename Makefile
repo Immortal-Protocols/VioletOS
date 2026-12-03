@@ -249,6 +249,9 @@ test-unit:
 	companion/mac/Tests/shield_host.sh
 	python3 companion/mac/violet_rose/test_share.py
 	python3 companion/mac/violet_rose/test_companion_accounts.py
+	python3 companion/mac/violet_rose/test_local_inkling.py
+	python3 companion/mac/violet_rose/test_inkling_launch.py
+	python3 companion/mac/violet_builder/test_builder.py
 	python3 tools/test_chariot_app.py
 	python3 tools/chariot-host/test_host.py
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_pairing.sh

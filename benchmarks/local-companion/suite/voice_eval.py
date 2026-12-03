@@ -12,6 +12,7 @@ import argparse
 import json
 import re
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
@@ -154,6 +155,30 @@ def _is_spoken_clean(text: str) -> bool:
     return len(text.split()) <= 55
 
 
+BUSY_RETRIES = [0]     # turns sent again because the lane was busy with someone else's request (HTTP 429)
+
+
+def _post(opener, url: str, payload: dict, timeout: float) -> tuple[dict, float]:
+    """The reply and the seconds its own request took; waits while the lane answers 429."""
+    wait = 0.5
+    while True:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
+        )
+        t0 = time.monotonic()
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return json.load(r), time.monotonic() - t0
+        except urllib.error.HTTPError as error:
+            if error.code != 429:
+                raise
+        BUSY_RETRIES[0] += 1
+        time.sleep(wait)
+        wait = min(wait * 1.6, 8.0)
+
+
 def run_eval(port: int, model: str = "flint", limit: int | None = None) -> dict:
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -168,15 +193,7 @@ def run_eval(port: int, model: str = "flint", limit: int | None = None) -> dict:
             "temperature": 0.0,
             "max_tokens": 160,
         }
-        t0 = time.monotonic()
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
-        )
-        with opener.open(req, timeout=60) as r:
-            body = json.load(r)
-        elapsed = time.monotonic() - t0
+        body, elapsed = _post(opener, url, payload, 60)
         msg = body["choices"][0]["message"]
         calls = [tc["function"]["name"] for tc in (msg.get("tool_calls") or [])]
         content = (msg.get("content") or "").strip()
@@ -239,15 +256,7 @@ def run_chat_speed_bench(port: int, model: str = "flint") -> dict:
             "temperature": 0.0,
             "max_tokens": 64,
         }
-        t0 = time.monotonic()
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
-        )
-        with opener.open(req, timeout=30) as r:
-            body = json.load(r)
-        elapsed = time.monotonic() - t0
+        body, elapsed = _post(opener, url, payload, 30)
         reply = (body["choices"][0]["message"].get("content") or "").strip()
         na = body.get("nanoattention") or {}
         usage = body.get("usage") or {}
@@ -280,9 +289,15 @@ def run_chat_speed_bench(port: int, model: str = "flint") -> dict:
 
 
 if __name__ == "__main__":
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from lanes import Lane, add_arguments
+
     assert len(CASES) == 40, len(CASES)
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--port", type=int, default=8080, help="the voice lane (started through inkling_launch.py if nothing answers)")
+    add_arguments(ap)
     ap.add_argument("--model", default="flint")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--check", action="store_true", help="Validate case definitions only")
@@ -290,7 +305,7 @@ if __name__ == "__main__":
     args = ap.parse_args()
     if args.check:
         print(f"Voice eval suite OK: {len(CASES)} cases")
-    elif args.chat_bench:
-        print(json.dumps(run_chat_speed_bench(args.port, args.model), indent=2))
-    else:
-        print(json.dumps(run_eval(args.port, args.model, args.limit), indent=2))
+        sys.exit(0)
+    with Lane(args.port, launch=not args.no_launch, environment=args.environment) as lane:
+        out = run_chat_speed_bench(args.port, args.model) if args.chat_bench else run_eval(args.port, args.model, args.limit)
+        print(json.dumps({"lane": lane.meta(), "busy_retries": BUSY_RETRIES[0], **out}, indent=2))

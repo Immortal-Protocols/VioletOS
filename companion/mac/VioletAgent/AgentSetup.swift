@@ -135,7 +135,12 @@ struct AdvancedAgentOptions: View {
 
             Section("Codex") {
                 Toggle("Use the Codex setup on next launch", isOn: $model.useCodexNextLaunch)
-                if !model.localInkling {
+                if model.localInkling {
+                    Text(model.codexState).font(.callout).foregroundStyle(.secondary)
+                    if let warning = model.inklingWarning {
+                        Label(warning, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
+                    }
+                } else {
                     Text(signedIn ? model.codexState : "Rose uses the local model by default. Sign in to use a ChatGPT model.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -515,6 +520,9 @@ private struct AgentModelDetailsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let warning = model.inklingWarning {
+                Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            }
             if let progress = model.modelDownloadProgress {
                 Text(progress.title)
                 if let bytes = progress.bytes, let total = progress.totalBytes, total > 0 {
