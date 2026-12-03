@@ -1,6 +1,7 @@
 #pragma once
 #include "reset_trace.h"
 #include "gpu_handoff.h"
+#include "usb_schedule.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
 #endif
@@ -2112,7 +2113,9 @@ static void fogona_usb_start(void) {
   if (!fg_usb_thread || !fg_usb_notify) stop();
   check(seL4_TCB_Configure(fg_usb_thread, 0, seL4_CapInitThreadCNode, 0,
                            seL4_CapInitThreadVSpace, 0, 0, 0));
-  check(seL4_TCB_SetPriority(fg_usb_thread, seL4_CapInitThreadTCB, 160));
+  /* Timekeeper setup has finished; teardown suspends USB before stopping it. */
+  check(seL4_TCB_SetPriority(fg_usb_thread, seL4_CapInitThreadTCB,
+                            fg_usb_priority(tk_ready, TK_GUARD_PRIORITY)));
   seL4_UserContext regs = {.pc = (seL4_Word)fg_usb_main,
                            .sp = (seL4_Word)(fg_usb_stack + sizeof(fg_usb_stack))};
   fg_boot_start = vm_counter();

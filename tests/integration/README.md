@@ -33,6 +33,8 @@ The **shipped sources**, pulled in by `#[path]` and compiled unchanged for this 
 | The Open Runtime's Wi-Fi commands and auto-connector (`wifi`) | [runtime/open/wifi.rs](../../runtime/open/wifi.rs) |
 | Radio's handset Wi-Fi station: the scan, station frames, driver, frame protection, SAE, EAP with its BearSSL TLS client, the credential record and join.rs (the whole join radio.rs runs for a network with a credential, its rejoin, and its answer to `WIFI_SECRET`), against the firmware's register model (`test_radio_bus.rs`); radio.rs's message loop itself is not built here | [targets/moto-g-pure](../../targets/moto-g-pure) (list: [radio/mod.rs](radio/mod.rs)) |
 
+The core 0 scenarios also compile Fogona's shipped [USB priority policy](../../targets/moto-g-play-2024/usb_schedule.h) through a C bridge. They check that polling without the timekeeper lets the supervisor and services run, while notification-driven USB retains priority over busy services.
+
 Compiling those modules with `--test` also runs the unit tests inside them, which is why `make test-unit` no longer builds `inflate.rs`, `slots.rs`, `names.rs`, `loopback.rs`, `sockaddr.rs`, `sntp.rs` and `lifecycle.rs` one by one.
 
 | Fake ([kernel/mod.rs](kernel/mod.rs)) | Stands in for |
