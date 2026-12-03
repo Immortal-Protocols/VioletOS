@@ -16,11 +16,12 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
-
-from PIL import Image
+from typing import TYPE_CHECKING, Any
 
 from .tasks import _final_control
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 MODEL = "VioletOS Phone"
 APPS_TTL_S = 30
@@ -149,6 +150,8 @@ def _ws_why(r: dict, label: str | None = None) -> str:
 
 
 def decode_screenshot(r: dict) -> tuple[Image.Image | None, dict]:
+    from PIL import Image
+
     info = {
         k: r.get(k)
         for k in ("status", "errorCode", "width", "height", "displayWidth", "displayHeight", "packageName")
