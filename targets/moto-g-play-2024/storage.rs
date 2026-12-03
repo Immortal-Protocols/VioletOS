@@ -56,9 +56,15 @@ impl Disk {
             spent: [0; 2],
         })
     }
-    // The card-info ABI reports eMMC EXT_CSD fields. This handset uses UFS.
+    /// Bytes 0-7: the UFS link and one read's cost (ufs.rs `link`, shown in
+    /// the runtime's EXT_CSD fields); 14: the runs move by DMA (1); 15: XTS
+    /// uses the AES instructions (1) or the bitsliced code (0).
     pub fn card_info(&self) -> [u8; 16] {
-        [0; 16]
+        let mut c = [0u8; 16];
+        c[..8].copy_from_slice(&self.host.link());
+        c[14] = 1;
+        c[15] = self.cpu_has_aes() as u8;
+        c
     }
     /// What the runs moved and how long they took, as DISK_INFO's second
     /// 16 bytes (as the eMMC driver reports them): read sectors, read ms,
