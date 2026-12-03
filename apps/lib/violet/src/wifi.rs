@@ -1,5 +1,6 @@
 //! Wi-Fi through the "wifi" commands in /dev/violet/sys (runtime/open/wifi.rs).
 //! Anyone may scan and read the state; only /apps/wifi may join or leave.
+#[cfg(feature = "net")]
 use std::num::NonZeroU32;
 
 use crate::device::{fields, sys};
@@ -307,6 +308,7 @@ fn answer(a: String) -> Result<(), String> {
 
 /// The WPA2 pairwise master key: PBKDF2-HMAC-SHA1 of the passphrase, salted
 /// with the SSID, 4096 rounds (IEEE 802.11i). The password never leaves the app.
+#[cfg(feature = "net")]
 pub fn pmk(ssid: &[u8], passphrase: &str) -> [u8; 32] {
     let mut key = [0u8; 32];
     ring::pbkdf2::derive(
@@ -350,6 +352,7 @@ pub fn reason(code: u32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "net")]
     #[test]
     fn pmk_matches_ieee_test_vector() {
         // IEEE 802.11i-2004, H.4.1: "password" and "IEEE".

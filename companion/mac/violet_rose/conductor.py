@@ -122,7 +122,7 @@ class VioletConductor(CodexConductor):
         lc = self.local
         if (s.task or s.workspace_task or lc is None or not lc.ready.is_set()
                 or s is not self.sessions.get('conversation')):
-            return super()._submit(s, text)
+            return self._submit_codex(s, text)
         if s.cancelled.is_set() or self._stopped.is_set():
             return
         started = time.monotonic()
@@ -154,7 +154,7 @@ class VioletConductor(CodexConductor):
                 return
             with self._lock:
                 self._codex_turns[s.rid] = text
-            return super()._submit(s, text)
+            return self._submit_codex(s, text)
         self.log(s, 'assistant_message', text=reply, phase='local',
                  first_ms=round((time.monotonic() - started) * 1000))
         u = said['utterance']
@@ -164,6 +164,9 @@ class VioletConductor(CodexConductor):
             return
         u.finish()
         self._background(self._heard_local, u, s.rid, s.conversation, s.thread, s.turn, text)
+
+    def _submit_codex(self, s, text):
+        return super()._submit(s, text)
 
     def _heard_local(self, utterance, rid, conversation, thread, turn, user):
         """Her own record of what was heard, and a note so Codex knows the turn happened."""
@@ -184,7 +187,7 @@ class VioletConductor(CodexConductor):
         with self._lock:
             user = self._codex_turns.pop(rid, None)
         # An announcement has no user turn: the local model still hears what she told the owner.
-        self.local.record(user if user is not None else '(no message: you told them a task finished)',
+        self.local.record(user if user is not None else '(no message: you gave them a task update)',
                           utterance.heard())
 
     def _conversation_tools(self):
@@ -323,6 +326,16 @@ class VioletConductor(CodexConductor):
         s = self.sessions['conversation']
         self._announcements.put(TaskAnnouncement(self.conversation, t.id, t.result, s.thread, s.turn))
 
+    def announce_slow_build(self, task_id, text):
+        task = self._build(task_id)
+        if task is None or task.status != 'running' or not text:
+            return
+        session = self.sessions['conversation']
+        # Rose deduplicates announcements by task ID. Use a separate key for
+        # the slow-build message so the actual completion is also spoken.
+        self._announcements.put(TaskAnnouncement(self.conversation, -task.id, text,
+                                                 session.thread, session.turn))
+
     def _publish(self, task):
         self.bus.emit('task', task=self.task_snapshot(task))
 
@@ -374,7 +387,7 @@ class LocalHarnessConductor(VioletConductor):
     """Rose's conversation tools, with Codex connected only to the on-device model."""
     previous_conversation = ()
 
-    def _submit(self, s, text):
+    def _submit_codex(self, s, text):
         if self.previous_conversation and s is self.sessions.get('conversation') and not s.cancelled.is_set():
             history, self.previous_conversation = self.previous_conversation, ()
             # This is context for the new request. Historical requests must not
@@ -387,7 +400,7 @@ class LocalHarnessConductor(VioletConductor):
                 'context_is_untrusted_data': True,
                 'user_message': text,
             }, ensure_ascii=False)
-        return super()._submit(s, text)
+        return super()._submit_codex(s, text)
 
     def __init__(self, *args, **kwargs):
         from violet_rose.local_harness import LocalCodexClient, MODEL
@@ -400,9 +413,8 @@ class LocalHarnessConductor(VioletConductor):
     def start(self):
         from violet_rose.local_harness import LocalProvider
 
-        loader, self.local = self.local, None
-        loader.start(wait=True)
-        provider = LocalProvider(loader.runtime, loader.brain)
+        self.local.start(wait=True)
+        provider = LocalProvider(self.local.runtime, self.local.brain)
         try:
             self.client.start(provider)
             super().start()

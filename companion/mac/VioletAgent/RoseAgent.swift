@@ -181,6 +181,9 @@ final class RoseAgent: VoiceBackend {
     func rename(_ name: String) { command(["cmd": "rename", "name": name]) }
     func answer(_ id: Int, _ result: [String: Any]) { command(["cmd": "answer", "id": id, "result": result]) }
     func buildProgress(_ task: Int, _ detail: String) { command(["cmd": "build_progress", "task": task, "detail": detail]) }
+    func announceSlowBuild(_ task: Int, text: String) {
+        command(["cmd": "slow_build", "task": task, "text": text])
+    }
     func buildDone(_ task: Int, status: String, result: String) {
         command(["cmd": "build_done", "task": task, "status": status, "result": result])
     }

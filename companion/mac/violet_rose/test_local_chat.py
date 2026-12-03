@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 from rose.bus import Bus  # noqa: E402
 from rose.tests.test_codex import FakeCodex, FakeSpeaker  # noqa: E402
 from rose.transcripts import Transcripts  # noqa: E402
-from violet_rose.conductor import LocalVioletConductor, VioletConductor, github_search  # noqa: E402
+from violet_rose.conductor import LocalHarnessConductor, LocalVioletConductor, VioletConductor, github_search  # noqa: E402
 from violet_rose.local_chat import route_of  # noqa: E402
 from violet_rose.local_harness import prompt_messages, tool_arguments, tools_for_template  # noqa: E402
 
@@ -77,6 +77,18 @@ class LocalChatTest(unittest.TestCase):
 
     def submits(self):
         return [p["text"] for op, _, p in self.engine.client.calls if op == "submit"]
+
+    def test_slow_build_and_completion_are_both_spoken(self):
+        with patch.object(self.engine, "bridge"):
+            task = self.engine.start_build("Make a scorekeeper.")
+        self.engine.announce_slow_build(task.id, "You can connect Codex for future builds.")
+        self.engine.build_done(task.id, "done", "Your scorekeeper is ready.")
+        self.engine.announce_slow_build(task.id, "This build is already finished.")
+        self.assertTrue(wait(lambda: len(self.speaker.utterances) >= 2))
+        self.assertEqual([u.text.strip() for u in self.speaker.utterances], [
+            "You can connect Codex for future builds.",
+            "Your scorekeeper is ready.",
+        ])
 
     def test_chat_stays_here_and_codex_hears_of_it(self):
         self.engine.inject_text_turn("How was your evening?")
@@ -159,6 +171,45 @@ class LocalOnlyTest(unittest.TestCase):
 
 
 class LocalHarnessProtocolTest(unittest.TestCase):
+    def test_chat_uses_warm_model_and_builds_keep_the_harness(self):
+        class FakeLocalHarness(FakeCodex):
+            def start(self, provider):
+                pass
+
+            def request(self, op, session, **params):
+                result = super().request(op, session, **params)
+                if op == "open":
+                    result.update(model=params["model"], authMode="local")
+                return result
+
+        with tempfile.TemporaryDirectory() as directory:
+            store, bus, speaker = Transcripts(directory), Bus(), FakeSpeaker()
+            events = []
+            bus.subscribe(events.append)
+            engine = LocalHarnessConductor(None, bus, speaker, store)
+            local = FakeLocal({"Hello.": "Hi, I’m here."})
+            local.runtime = local.brain = None
+            engine.local = local
+            engine.client = FakeLocalHarness(engine._events.put)
+            engine.provider_ready = lambda **_: None
+            engine.previous_conversation = [{"user": True, "text": "Earlier context"}]
+            with patch("violet_rose.local_harness.LocalProvider"):
+                engine.start()
+            try:
+                engine.inject_text_turn("Hello.")
+                self.assertTrue(wait(lambda: any(e["kind"] == "rose_turn" for e in events)))
+                self.assertEqual(speaker.utterances[-1].text.strip(), "Hi, I’m here.")
+                self.assertFalse(any(op == "submit" for op, _, _ in engine.client.calls))
+                engine.inject_text_turn("Build a stopwatch app.")
+                def submits():
+                    return [p["text"] for op, _, p in engine.client.calls if op == "submit"]
+                self.assertTrue(wait(submits))
+                self.assertIn('"user_message": "Build a stopwatch app."', submits()[0])
+                self.assertIn("Earlier context", submits()[0])
+            finally:
+                engine.stop()
+                store.close()
+
     def test_functions_keep_schema_namespace_and_typed_arguments(self):
         schema = {"type": "object", "properties": {"count": {"type": "integer"}, "path": {"type": "string"}}}
         definitions = tools_for_template([{"type": "namespace", "name": "workspace", "tools": [

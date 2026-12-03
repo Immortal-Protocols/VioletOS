@@ -81,7 +81,7 @@ final class Codex {
         return (override + installed + onPath).first { $0.hasPrefix("/") && fm.isExecutableFile(atPath: $0) }
     }
 
-    static func harnessBinary() -> String? {
+    private static func bundledBinary() -> String? {
         #if arch(arm64)
         let architecture = "aarch64"
         #else
@@ -89,7 +89,15 @@ final class Codex {
         #endif
         if let executable = Bundle.main.url(forResource: "codex-" + architecture, withExtension: nil),
            FileManager.default.isExecutableFile(atPath: executable.path) { return executable.path }
-        return binary()
+        return nil
+    }
+
+    static func harnessBinary() -> String? {
+        bundledBinary() ?? binary()
+    }
+
+    static func cloudBinary() -> String? {
+        return binary() ?? bundledBinary()
     }
 
     func start(login: CodexLogin, provider: LocalCodexProvider? = nil, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
