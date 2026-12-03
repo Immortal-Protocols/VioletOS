@@ -109,6 +109,21 @@ pub fn takes_datagram(local: (u32, u16), peer: Option<(u32, u16)>, port: u16, fr
         && peer.map_or(true, |p| (p.0 == 0 || is_loopback(p.0)) && p.1 == from_port)
 }
 
+/// The loopback port the Agent (appstore::INSTALLER) serves its model on.
+/// Below 1024, so no other app can bind it, and not `serve: apps`, so no
+/// app can connect to it: an app reaches it only by opening
+/// /dev/violet/agent (capability `llm`), which the runtime turns into a
+/// connection to this port that starts with `agent_hello`.
+pub const AGENT_PORT: u16 = 1000;
+
+/// The first bytes the Agent reads on a connection from /dev/violet/agent:
+/// the caller's app name (App::owner), written by the runtime before the
+/// app can write anything, so the Agent knows who asks.
+pub fn agent_hello(owner: &str) -> Vec<u8> {
+    let name: String = owner.chars().filter(|c| !c.is_control() && *c != ' ').take(64).collect();
+    alloc::format!("violet-agent 1 {}\n", name).into_bytes()
+}
+
 /// Whether an app (`system`: the runtime itself) may bind `port`.
 pub fn may_bind(port: u16, system: bool) -> Result<(), i32> {
     if port != 0 && port < 1024 && !system { Err(EACCES) } else { Ok(()) }
@@ -482,6 +497,9 @@ mod tests {
 
     #[test]
     fn manifests_say_who_may_be_served() {
+        assert_eq!(agent_hello("meals"), b"violet-agent 1 meals\n");
+        assert_eq!(agent_hello("a b\nc"), b"violet-agent 1 abc\n");
+        assert_eq!(may_bind(AGENT_PORT, false), Err(EACCES));
         assert_eq!(serve_words("caps: net\n"), 0);
         assert_eq!(serve_words("caps: net\nserve: lan\n"), SERVE_LAN);
         assert_eq!(serve_words("serve: apps, lan # both\n"), SERVE_LAN | SERVE_APPS);

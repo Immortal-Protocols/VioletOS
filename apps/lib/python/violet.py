@@ -478,6 +478,112 @@ def ask(cap, timeout=120):
         time.sleep(0.2)
 
 
+# ---- The paired Agent's model ----
+
+class AgentError(Exception):
+    """A request to the Agent's model failed. `code`: 'unavailable' (no model
+    on the Mac, or no Agent), 'offline' (the phone is not connected to the
+    Mac), 'busy', 'denied' (the user said no to `llm`), 'too_large',
+    'invalid', 'timeout' or 'failed'."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _agent_open():
+    """A connection to the Agent (/dev/violet/agent: the runtime connects the
+    app to the Agent and tells it the app's name). Tests replace this."""
+    if FAKE or _HOST_SESSION:
+        raise AgentError("unavailable", "The Agent's model is only on the phone.")
+    try:
+        return os.open("/dev/violet/agent", os.O_RDWR)
+    except PermissionError:
+        raise AgentError("denied", "This app may not use the Agent's model (manifest 'caps: llm', and the user's yes).")
+    except FileNotFoundError:
+        raise AgentError("unavailable", "This phone has no Agent model service.")
+    except ConnectionRefusedError:
+        raise AgentError("unavailable", "The Agent is not running.")
+
+
+def _write_all(fd, data):
+    while data:
+        n = os.write(fd, data)
+        data = data[n:]
+
+
+def _read_exact(fd, n):
+    out = b""
+    while len(out) < n:
+        part = os.read(fd, n - len(out))
+        if not part:
+            raise AgentError("offline", "The Agent closed the connection.")
+        out += part
+    return out
+
+
+def _image(img):
+    """(type, width, height, bytes) for one image: JPEG or PNG bytes, or a
+    (width, height, rgb_bytes) tuple of 8-bit RGB (the Agent scales it down)."""
+    if isinstance(img, tuple):
+        w, h, data = img
+        data = bytes(data)
+        if len(data) != w * h * 3:
+            raise ValueError("an RGB image needs width * height * 3 bytes")
+        return ("rgb", w, h, data)
+    data = bytes(img)
+    if data[:3] == b"\xff\xd8\xff":
+        return ("jpeg", 0, 0, data)
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ("png", 0, 0, data)
+    raise ValueError("an image must be JPEG or PNG bytes, or (width, height, rgb_bytes)")
+
+
+def llm(prompt, system=None, images=None, schema=None, max_tokens=None, on_status=None):
+    """Ask the paired Mac's model (the one Violet Agent builds apps with).
+    Needs `caps: llm` in manifest.txt; call violet.ask("llm") first.
+
+    prompt: the question. system: extra instructions for this app's requests.
+    images: JPEG/PNG bytes or (width, height, rgb_bytes) tuples, at most 4;
+    keep them small, they travel to the Mac. schema: a JSON Schema (a dict);
+    the answer is then the parsed JSON value matching it, else the text.
+    on_status(message) hears progress. Raises AgentError.
+
+        meal = violet.llm("2 eggs and toast with butter", schema={
+            "type": "object", "required": ["kcal", "protein_g", "carbs_g", "fat_g"],
+            "properties": {k: {"type": "number"} for k in ("kcal", "protein_g", "carbs_g", "fat_g")}})
+    """
+    pics = [_image(i) for i in (images or [])]
+    header = {"prompt": prompt or ""}
+    if system:
+        header["system"] = system
+    if schema is not None:
+        header["schema"] = schema
+    if max_tokens:
+        header["max_tokens"] = int(max_tokens)
+    header["images"] = [{"type": t, "width": w, "height": h, "bytes": len(d)} for t, w, h, d in pics]
+    fd = _agent_open()
+    try:
+        body = json.dumps(header).encode()
+        out = struct.pack("<I", len(body)) + body
+        for _, _, _, d in pics:
+            out += struct.pack("<I", len(d)) + d
+        _write_all(fd, out)
+        while True:
+            (n,) = struct.unpack("<I", _read_exact(fd, 4))
+            msg = json.loads(_read_exact(fd, n))
+            t = msg.get("t")
+            if t == "done":
+                return msg.get("json", msg.get("text", "")) if schema is not None else msg.get("text", "")
+            if t == "error":
+                raise AgentError(msg.get("code", "failed"), msg.get("message", "The Agent could not answer."))
+            if t == "status" and on_status:
+                on_status(msg.get("message", ""))
+    finally:
+        os.close(fd)
+
+
 def _data_dir():
     if FAKE:
         d = os.environ.get("VIOLET_FAKE_DATA") or os.path.join(os.environ.get("TMPDIR", "/tmp"), "violet-data")

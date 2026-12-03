@@ -68,6 +68,7 @@ A plaintext is a kind byte and a body:
 | `0x24` | Mac → phone | speech as `0x21`, but G.711 µ-law samples (half the bytes); only to a phone whose hello has `"speech_mulaw": true` |
 | `0x30` | Mac → phone | app install data: offset (u32 LE), then bytes |
 | `0x33` | Mac → device | Locomo MP3 data: offset (u32 LE), then bytes |
+| `0x40` | phone → Mac | an image for an app's `llm` request: request id (u32 LE), image index (u8), offset (u32 LE), then up to 12 KB |
 
 **Microphone.** The phone's uplink through a relay cannot carry 32 KB/s, and silence needs none: a noise gate sends µ-law around speech (320 ms before it, 600 ms after) and a count of silent samples every 200 ms otherwise, so the Mac's endpointing, which counts samples, still sees time pass.
 
@@ -75,7 +76,7 @@ A plaintext is a kind byte and a body:
 
 JSON messages carry `"t"`:
 
-- phone → Mac: `hello` (name, version, `listening`, `python`: whether `/bin/python3` is there), `stop` (the user tapped to interrupt), `audio_report`, `installed` (`name`, `ok`, `error`, `ms`), `apps` (`apps`: `name`, `title`, `bytes` stored; `free` bytes; `python`), `uninstalled` (`name`, `ok`, `error`), `phone_result` (`id`, `result`), `opened` (`name`), `unpair`, `direct` (below).
+- phone → Mac (and `llm`, `llm_cancel`: Apps and the model): `hello` (name, version, `listening`, `python`: whether `/bin/python3` is there), `stop` (the user tapped to interrupt), `audio_report`, `installed` (`name`, `ok`, `error`, `ms`), `apps` (`apps`: `name`, `title`, `bytes` stored; `free` bytes; `python`), `uninstalled` (`name`, `ok`, `error`), `phone_result` (`id`, `result`), `opened` (`name`), `unpair`, `direct` (below).
 - Mac → phone: `direct` (below), `hello` (`name`: the Mac's, `agent_name`: what the user calls the agent, "Violet" by default), `state` (`thinking`, `speaking`, `listening`, `building`), `transcript` (`who`: `user` or `agent`, `text`, `final`), `audio`, `say_stop`, `install` (`name`, `title`, `size` on the wire, `bytes` and `sha256` of the program, `encoding`: `deflate` or `none`), `install_end`, `apps` (list them), `uninstall` (`name`), `phone` (`id`, `action`: `screenshot`, `gesture` with `points` in display pixels, `open_app`, `home` or `list_apps`, `args`: Rose's eyes and hands, apps/open/agent/src/control.rs), `open` (`name`), `unpair`.
 
 An install arrives (raw DEFLATE when `encoding` says so), is inflated and checked against its length and SHA-256, written to `/apps/NAME` (a deflated program as `VZ1`, its length and the DEFLATE, which the Open Runtime keeps compressed and runs inflated), and then the agent asks the Open Runtime (`install NAME TITLE` in `/dev/violet/sys`) to keep it on disk. Only an authenticated session can deliver one, so the phone accepts installs only from its paired Mac.
@@ -91,6 +92,18 @@ The Agent also checks installed scripts on connection and after a catalog change
 The device sends `locomo_browse` with `request` (u32 correlation ID), `query`, `page` (zero-based), and `favorites`. The Mac answers with `locomo_library` containing the same `request`, up to eight `tracks` (`id`, `title`, `station`, `duration_ms`, `favorite`), and `more` for pagination. An optional `error` describes a failed browse request.
 
 The device can send `locomo_control` with `control` set to `stop` for continuous generation or `disarm` for the overnight batch. The Mac reports the outcome in `locomo_control_status` with a `message`.
+
+## Apps and the model
+
+Phone apps can ask the model the Mac builds apps with: Codex when ChatGPT sign-in is set up there, otherwise the local Inkling server ([AppModel.swift](../companion/mac/VioletAgent/AppModel.swift)). Uses: filling in a meal's macronutrients from a description, saying what is in a photo, any short question.
+
+**On the phone.** An app whose manifest has `caps: llm` (asked of the user once, like `net`) opens `/dev/violet/agent`. The Open Runtime connects it to the Agent's listener on loopback port 1000 (`loopback::AGENT_PORT`: below 1024, so only the Agent from the boot image may bind it, and not `serve: apps`, so no app can connect to it directly) and writes `violet-agent 1 APP\n` first, APP being the caller's name, so an app cannot ask as another ([sockets.rs](../runtime/open/sockets.rs) `agent_channel`). Frames both ways are a u32 LE length and bytes. The app sends a JSON request, `prompt`, optional `system`, `schema` (a JSON Schema object), `max_tokens` and `images` (`type`: `jpeg`, `png` or `rgb`; `width`, `height` for `rgb`; `bytes`), then a frame for each image. It reads JSON answers: `status` (`message`), then `done` (`text`, `json` when there was a schema, `model`) or `error` (`code`: `unavailable`, `offline`, `busy`, `denied`, `too_large`, `invalid`, `timeout` or `failed`; `message`). Closing the connection cancels. The SDKs wrap this: `violet.llm(prompt, images=..., schema=...)` in Python, `violet::agent::Ask` in Rust.
+
+**The Agent** ([llm.rs](../apps/open/agent/src/llm.rs)) checks the request (at most 4 images, 4 MB each as sent, 1.5 MB in all after raw frames are scaled to 768 pixels on the longer side), allows each app two requests at once, and answers `offline` without a session and `unavailable` when the Mac's hello did not say `llm: true`. It gives up after 180 s.
+
+**Between them:** phone → Mac `llm` (`id`, `app`, `prompt`, `system`, `schema`, `max_tokens`, `images` with their sizes), the images as `0x40` records, and `llm_cancel` (`id`); Mac → phone `llm_status` (`id`, `message`), `llm_result` (`id`, `ok`, `text`, `json`, `model`, or `code` and `error`), and `llm_available` (`enabled`) when the model comes or goes; the Mac's `hello` carries `llm`.
+
+**The Mac** answers one request at a time, keeps at most eight waiting and gives each 150 s. A request is a question alone: no tools, a read-only sandbox for Codex on an ephemeral thread of its own, nothing of Rose's conversation. With a schema the reply must parse and match it (type, properties, required, additionalProperties, items, enum, minimum, maximum); the model is asked once more, told what was wrong, and otherwise the app gets `invalid`. Codex is also given the schema as the turn's `outputSchema` when it is one strict structured output takes. The user can turn apps' access off in the Mac window (Codex, *Phone apps may ask this model*).
 
 ## Direct path
 
