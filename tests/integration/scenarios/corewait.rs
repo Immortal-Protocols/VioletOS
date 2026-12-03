@@ -141,6 +141,34 @@ fn drbg() -> Drbg {
     Drbg::new(crate::open::sha256)
 }
 
+extern "C" {
+    fn violet_fogona_usb_priority(timekeeper_ready: u32, polling_priority: u32) -> u32;
+}
+
+#[test]
+fn fogona_usb_without_the_timekeeper_lets_the_supervisor_and_services_run() {
+    // Timer probe/resource failure and VIOLET_TIMEKEEPER=0 all leave USB
+    // polling with seL4_Yield. A priority-160 poller would starve this tier.
+    let mut core = Core0::new(vec![service("supervisor", 1), service("storage", 2), busy("runtime-lane")]);
+    core.set_priority(unsafe { violet_fogona_usb_priority(0, 100) });
+    for _ in 0..3 {
+        core.yield_now();
+    }
+    for name in ["supervisor", "storage"] {
+        assert!(core.other(name).done_ns.is_some(), "{name} starved by USB polling");
+    }
+    assert_eq!(core.other("runtime-lane").turns, 3);
+}
+
+#[test]
+fn fogona_usb_with_the_timekeeper_preempts_busy_services_until_it_blocks() {
+    let mut core = Core0::new(vec![Other { priority: 150, ..hog("open-runtime") }]);
+    core.set_priority(unsafe { violet_fogona_usb_priority(1, 100) });
+    core.yield_now();
+    assert_eq!(core.other("open-runtime").turns, 0, "USB must keep its low-latency priority when it can block");
+    assert!(core.priority < 255, "the timekeeper must still preempt USB");
+}
+
 #[test]
 fn the_bluetooth_seed_lets_the_services_on_its_core_run_and_gathers_their_jitter() {
     // At start: USB Diagnostics has the host's 0x6c to pass on, the

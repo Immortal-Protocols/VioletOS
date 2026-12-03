@@ -101,30 +101,29 @@ struct CompanionSettingsView: View {
 
     var body: some View {
         Form {
-            if model.usesChariotTrial {
-                Section("Chariot") {
-                    if let version = accounts.chariot.version { LabeledContent("CLI version", value: version) }
-                    if let identity = accounts.chariot.identity { LabeledContent("Account", value: identity) }
-                    if let target = accounts.chariot.target { LabeledContent("Shared host", value: target) }
-                    if let credits = accounts.chariot.credits { LabeledContent("Credits", value: credits) }
-                    if let time = accounts.chariot.timestamp {
-                        LabeledContent("Last checked", value: Date(timeIntervalSince1970: time).formatted())
-                    }
-                    switch accounts.chariot.state {
-                    case "ready": Text(accounts.chariot.status == "active" ? "Ready" : (accounts.chariot.status ?? "Signed in"))
-                    case "signed-out": Text("Sign in to view your account.")
-                    case "unavailable": Text("Could not refresh the Chariot account.")
-                    case "error": Text(accounts.chariot.message ?? "Chariot is unavailable.")
-                    default: EmptyView()
-                    }
-                    HStack {
-                        Button("Sign In…") { Task { await accounts.refresh("login") } }
-                        Button("Update CLI") { Task { await accounts.refresh("update") } }
-                    }
-                    .disabled(accounts.busy)
-                    if let message = accounts.actionMessage { Text(message) }
+            Section("Chariot") {
+                if let version = accounts.chariot.version { LabeledContent("CLI version", value: version) }
+                if let identity = accounts.chariot.identity { LabeledContent("Account", value: identity) }
+                if model.usesChariotTrial, let target = accounts.chariot.target { LabeledContent("Shared host", value: target) }
+                if let credits = accounts.chariot.credits { LabeledContent("Credits", value: credits) }
+                if let time = accounts.chariot.timestamp {
+                    LabeledContent("Last checked", value: Date(timeIntervalSince1970: time).formatted())
                 }
+                switch accounts.chariot.state {
+                case "ready": Text(accounts.chariot.status == "active" ? "Ready" : (accounts.chariot.status ?? "Signed in"))
+                case "signed-out": Text("Sign in to view your account.")
+                case "unavailable": Text("Could not refresh the Chariot account.")
+                case "error": Text(accounts.chariot.message ?? "Chariot is unavailable.")
+                default: EmptyView()
+                }
+                HStack {
+                    Button("Sign In…") { Task { await accounts.refresh("login") } }
+                    Button("Update CLI") { Task { await accounts.refresh("update") } }
+                }
+                .disabled(accounts.busy)
+                if let message = accounts.actionMessage { Text(message) }
             }
+            PublisherSettings()
             Section("GitHub") {
                 GitHubSetupButton()
             }
@@ -133,11 +132,7 @@ struct CompanionSettingsView: View {
         .formStyle(.grouped)
         .frame(minWidth: 520, minHeight: 520)
         .task {
-            if model.usesChariotTrial {
-                await accounts.refresh()
-            } else {
-                await accounts.refreshGitHub()
-            }
+            await accounts.refresh()
         }
     }
 }

@@ -34,8 +34,8 @@ pub const BAND: u16 = 10;
 /// as a scroll, so the app should not treat it as a tap.
 pub const SCROLLING: u16 = 1;
 
-/// How far a finger moves before a press becomes a drag.
-const SLOP: i32 = 12;
+/// How far a finger moves (raw px; 28 px = 14 pt on 2x handset glass) before a press becomes a drag.
+const SLOP: i32 = 28;
 /// Fling friction: velocity falls by e every TAU seconds.
 const TAU: f32 = 0.325;
 const STOP_SPEED: f32 = 30.0;
@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn a_tap_is_not_a_scroll() {
         let mut s = shared(view(Rect::new(0, 100, 720, 1600), 6000, 0, 5000));
-        for (kind, y) in [(TOUCH_DOWN, 500), (TOUCH_MOVE, 505), (TOUCH_UP, 505)] {
+        for (kind, y) in [(TOUCH_DOWN, 500), (TOUCH_MOVE, 520), (TOUCH_UP, 520)] {
             let mut e = touch(kind, y);
             input(&mut s, &mut e);
             assert_eq!(e.code, 0);

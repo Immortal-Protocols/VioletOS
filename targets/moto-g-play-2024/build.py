@@ -89,6 +89,18 @@ def find_rustc(target):
     sys.exit(f"No rustc with target {target}: run `rustup target add {target}`")
 
 
+def cmake_cache_matches(cache, expected):
+    """Return True if CMakeCache.txt exists and every expected option matches."""
+    if not cache.is_file():
+        return False
+    text = cache.read_text()
+    for key, value in expected.items():
+        m = re.search(rf"^{re.escape(key)}:[^=]*=(.*)$", text, re.M)
+        if not m or m.group(1).strip() != value:
+            return False
+    return True
+
+
 def build_kernel(out, timeout_sec=0, cores=8):
     """Build seL4 17.0.0 AArch64 for fogona with linux-svc + ellis-timer + fogona-reset patches."""
     parent = module("violet_kernel_build", REPO / "kernel/sel4/build.py")
@@ -156,28 +168,38 @@ def build_kernel(out, timeout_sec=0, cores=8):
     )
     kernel = out / "kernel"
     cache = kernel / "CMakeCache.txt"
-    if cache.is_file():
-        m = re.search(r"^KernelMaxNumNodes:[^=]*=(\d+)$", cache.read_text(), re.M)
-        if not m or int(m.group(1)) != cores:
-            shutil.rmtree(kernel)
+    kernel_options = {
+        "KernelPlatform": "fogona",
+        "KernelSel4Arch": "aarch64",
+        "KernelIsMCS": "OFF",
+        "KernelPrinting": "ON",
+        "KernelDebugBuild": "OFF",
+        "KernelVerificationBuild": "OFF",
+        "KernelIRQReporting": "ON",
+        "KernelColourPrinting": "OFF",
+        "KernelArmExportVCNTUser": "ON",
+        "KernelArmExportPTMRUser": "OFF",
+        "KernelAllowSMCCalls": "ON",
+        "KernelMaxNumNodes": str(cores),
+        "KernelRootCNodeSizeBits": "16",
+        "KernelArmHypervisorSupport": "OFF",
+    }
+    watched_keys = (
+        "KernelMaxNumNodes",
+        "KernelDebugBuild",
+        "KernelPrinting",
+        "KernelIRQReporting",
+        "KernelColourPrinting",
+    )
+    if cache.is_file() and not cmake_cache_matches(cache, {k: kernel_options[k] for k in watched_keys}):
+        shutil.rmtree(kernel)
     subprocess.run(
         [
             "cmake", "-GNinja", "-S", src, "-B", kernel,
             "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
             "-DTRIPLE=aarch64-none-elf",
             "-DPYTHON3=" + str(py),
-            "-DKernelPlatform=fogona",
-            "-DKernelSel4Arch=aarch64",
-            "-DKernelIsMCS=OFF",
-            "-DKernelPrinting=ON",
-            "-DKernelDebugBuild=ON",
-            "-DKernelVerificationBuild=OFF",
-            "-DKernelArmExportVCNTUser=ON",
-            "-DKernelArmExportPTMRUser=OFF",
-            "-DKernelAllowSMCCalls=ON",
-            f"-DKernelMaxNumNodes={cores}",
-            "-DKernelRootCNodeSizeBits=16",
-            "-DKernelArmHypervisorSupport=OFF",
+            *[f"-D{k}={v}" for k, v in kernel_options.items()],
         ],
         env=env,
         check=True,
@@ -341,16 +363,6 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         fp_objects.append(fp_smc_obj)
     if gpu_firmware is not None:
         defines.append("-DFOGONA_GPU")
-    # The panel's beam (intf_beam.rs): the supervisor maps the DSI timing engine's page
-    # (MDSS INTF_1) read-only into Display and the Open Runtime, which hold presents for
-    # it; image/packages/build.py gives them `fogona_beam` under the same switch, so a
-    # build never reads a page it was not given. VIOLET_FOGONA_BEAM=0 builds without it.
-    if os.environ.get("VIOLET_FOGONA_BEAM") != "0":
-        defines.append("-DFOGONA_BEAM")
-    # Display's scanout mapped cached (Display cleans what it writes: `fogona_cached_scanout`
-    # in image/packages/build.py, the same switch). VIOLET_FOGONA_CACHED_SCANOUT=0: Device memory.
-    if os.environ.get("VIOLET_FOGONA_CACHED_SCANOUT") != "0":
-        defines.append("-DFOGONA_CACHED_SCANOUT")
     if wlan_firmware is not None:
         defines.append("-DFOGONA_WLAN_LOADER")
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))

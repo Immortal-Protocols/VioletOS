@@ -255,9 +255,10 @@ static void timekeeper_start(void) {
   tk_root_kick = tk_ntfn ? tk_mint(tk_ntfn, seL4_AllRights, 1u << 0) : 0;
   if (!tcb || !irq_badged || !root_badged || !tk_root_kick || boot->empty.end - next_slot <= TK_SLOT_RESERVE) return;
   seL4_CPtr handler = next_slot++;
+  // Mask CNTP before unmasking OPEN_TIMER_IRQ in GICR so stale loader state cannot fire.
+  tk_program(0);
   if (seL4_IRQControl_Get(seL4_CapIRQControl, OPEN_TIMER_IRQ, seL4_CapInitThreadCNode, handler, SEL4_DEPTH)) return;
   tk_irq = handler;
-  tk_program(0);
   bool ok = !seL4_IRQHandler_SetNotification(handler, irq_badged);
 #ifdef CONFIG_KERNEL_MCS
   ok = ok && !seL4_TCB_Configure(tcb, seL4_CapInitThreadCNode, 0, seL4_CapInitThreadVSpace, 0, 0, 0);

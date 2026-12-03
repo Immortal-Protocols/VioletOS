@@ -54,6 +54,7 @@ const SMMU_CB0_FSR_OFF: usize = 0x000a_8058;
 const SMMU_FSR_FAULT_MASK: u32 = 0x0000_01fe;
 
 /// `RBBM_INT_0` bit 20 = `CP_CACHE_FLUSH_TS`.
+#[allow(dead_code)]
 const RBBM_INT_CP_CACHE_FLUSH_TS: u32 = 1 << 20;
 
 /// PM4 Type-7 packet opcodes.
@@ -78,7 +79,7 @@ const SCREEN_W: u32 = 720;
 const SCREEN_H: u32 = 1600;
 const SCREEN_STRIDE: u32 = SCREEN_W * 4; // 2880 B = 45 * 64 B (64-byte aligned per row!)
 const OPEN_SURF_PA: [u32; 2] = [0xd600_0000, 0xd680_0000];
-const SCANOUT_FB_PA: u32 = 0x5c00_0000;
+const SCANOUT_FB_PA: [u32; 2] = [0x5c00_0000, 0x5c60_0000];
 
 /// Adreno 610 hardware parameters reported via `DRM_IOCTL_MSM_GET_PARAM`.
 const A610_CHIP_ID: u64 = 0x0601_0001;
@@ -247,7 +248,9 @@ impl Gpu {
             dram_w32(FENCE_TS_PA, 0);
             dram_w32(CCU_TS_PA, 0);
             mmio_w32(A6XX_RBBM_INT_CLEAR_CMD, 0xffff_ffff);
-            mmio_w32(A6XX_RBBM_INT_0_MASK, RBBM_INT_CP_CACHE_FLUSH_TS);
+            // Fences poll FENCE_TS_PA in DRAM synchronously; keep RBBM INT_0 masked
+            // so polled completion never raises level-sensitive SPI 209 to race wait_fence.
+            mmio_w32(A6XX_RBBM_INT_0_MASK, 0);
             unsafe { irq_ack(GPU_SLOT_IRQ) };
         }
         Self {
@@ -415,6 +418,24 @@ impl Gpu {
         RB_DWORDS - 1 - used
     }
 
+    /// Flush CCU color -> WFI -> polled `CACHE_FLUSH_TS` (no IRQ) and kick `WPTR`.
+    fn emit_fence_and_kick(&mut self, seqno: u32) {
+        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 4));
+        self.rb_emit(0x1d); // PC_CCU_FLUSH_COLOR_TS
+        self.rb_emit(CCU_TS_PA);
+        self.rb_emit(0);
+        self.rb_emit(seqno);
+        self.rb_emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
+        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 4));
+        self.rb_emit(0x0000_0004); // CACHE_FLUSH_TS (polled via FENCE_TS_PA; no IRQ)
+        self.rb_emit(FENCE_TS_PA);
+        self.rb_emit(0);
+        self.rb_emit(seqno);
+
+        dsb_sy();
+        mmio_w32(A6XX_CP_RB_WPTR, self.wptr);
+    }
+
     pub fn submit(&mut self, cmd_bytes: &[u8], nr_cmds: usize) -> Result<(u32, u32, u32), u32> {
         if !self.ready {
             return Err(OFFLINE);
@@ -472,22 +493,7 @@ impl Gpu {
             self.rb_emit(dwords);
         }
 
-        // Flush CCU color -> WFI -> CACHE_FLUSH_TS with IRQ bit set.
-        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 4));
-        self.rb_emit(0x1d); // PC_CCU_FLUSH_COLOR_TS
-        self.rb_emit(CCU_TS_PA);
-        self.rb_emit(0);
-        self.rb_emit(seqno);
-        self.rb_emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
-        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 4));
-        self.rb_emit(0x8000_0004); // CACHE_FLUSH_TS | IRQ
-        self.rb_emit(FENCE_TS_PA);
-        self.rb_emit(0);
-        self.rb_emit(seqno);
-
-        // Kick SQE!
-        dsb_sy();
-        mmio_w32(A6XX_CP_RB_WPTR, self.wptr);
+        self.emit_fence_and_kick(seqno);
 
         let rptr = mmio_r32(A6XX_CP_RB_RPTR) & RB_MASK;
         let fsr = self.smmu_fsr();
@@ -506,11 +512,6 @@ impl Gpu {
         loop {
             let done = dram_r32(FENCE_TS_PA);
             if done >= seqno {
-                let st = mmio_r32(A6XX_RBBM_INT_0_STATUS);
-                if st != 0 {
-                    mmio_w32(A6XX_RBBM_INT_CLEAR_CMD, st);
-                    unsafe { irq_ack(GPU_SLOT_IRQ) };
-                }
                 let fsr = self.smmu_fsr();
                 return (true, done, mmio_r32(A6XX_RBBM_STATUS), fsr);
             }
@@ -541,14 +542,25 @@ impl Gpu {
     }
 
     /// Blit rows `[y0, y0 + h)` from Open compositor surface `0` or `1` -> MDSS scanout FB (`0x5c00_0000`).
-    pub fn blit_surface_to_scanout(&mut self, surf_idx: u32, y0: u32, h: u32) -> Result<u32, u32> {
+    pub fn blit_surface_to_scanout(&mut self, surf_idx: u32, fb_idx: u32, y0: u32, h: u32) -> Result<u32, u32> {
         if !self.ready {
             return Err(OFFLINE);
         }
-        if surf_idx > 1 || y0 >= SCREEN_H || h == 0 || y0.saturating_add(h) > SCREEN_H {
+        if surf_idx > 1 || fb_idx > 1 || y0 >= SCREEN_H || h == 0 || y0.saturating_add(h) > SCREEN_H {
             return Err(INVALID);
         }
-        self.blit_a2d(OPEN_SURF_PA[surf_idx as usize], SCANOUT_FB_PA, y0, h)
+        self.blit_a2d(OPEN_SURF_PA[surf_idx as usize], SCANOUT_FB_PA[fb_idx as usize], y0, h)
+    }
+
+    pub fn blit_scanout_to_scanout(&mut self, src_fb: u32, y0: u32, h: u32) -> Result<u32, u32> {
+        if !self.ready {
+            return Err(OFFLINE);
+        }
+        if src_fb > 1 || y0 >= SCREEN_H || h == 0 || y0.saturating_add(h) > SCREEN_H {
+            return Err(INVALID);
+        }
+        let dst_fb = 1 - src_fb;
+        self.blit_a2d(SCANOUT_FB_PA[src_fb as usize], SCANOUT_FB_PA[dst_fb as usize], y0, h)
     }
 
     /// Hardware A2D linear BGRA8888 copy of `720 x h` starting at row `y0` (every row is 64-byte aligned).
@@ -619,20 +631,7 @@ impl Gpu {
         self.rb_emit(pm4_pkt7(CP_BLIT, 1));
         self.rb_emit(3); // BLIT_OP_SCALE
 
-        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 4));
-        self.rb_emit(0x1d); // PC_CCU_FLUSH_COLOR_TS
-        self.rb_emit(CCU_TS_PA);
-        self.rb_emit(0);
-        self.rb_emit(seqno);
-        self.rb_emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
-        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 4));
-        self.rb_emit(0x8000_0004); // CACHE_FLUSH_TS | IRQ
-        self.rb_emit(FENCE_TS_PA);
-        self.rb_emit(0);
-        self.rb_emit(seqno);
-
-        dsb_sy();
-        mmio_w32(A6XX_CP_RB_WPTR, self.wptr);
+        self.emit_fence_and_kick(seqno);
 
         let (ok, ..) = self.wait_fence(seqno, 500);
         if ok { Ok(seqno) } else { Err(BUSY) }

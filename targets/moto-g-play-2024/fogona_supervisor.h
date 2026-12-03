@@ -1,6 +1,7 @@
 #pragma once
 #include "reset_trace.h"
 #include "gpu_handoff.h"
+#include "usb_schedule.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
 #endif
@@ -37,11 +38,12 @@ enum {
   FG_PA_DWC3_C000   = 0x04e0c000u,
   FG_PA_DWC3_D000   = 0x04e0d000u,
   FG_PA_QSCRATCH    = 0x04ef8000u,
-  FG_PA_MDSS_INTF   = 0x05e6b000u, /* MDSS INTF_0/INTF_1 page: INTF_1 (DSI0) at +0x800 */
   FG_PA_IMEM        = 0x0c125000u,
+  FG_PA_MDSS_SMMU_CB3 = 0x0c643000u,
   FG_PA_OSM_LITTLE  = 0x0f521000u,
   FG_PA_OSM_BIG     = 0x0f523000u,
   FG_PA_FB          = 0x5c000000u,
+  FG_PA_FB1         = 0x5c600000u,
   FG_PA_LOG         = 0xaf000000u,
   FG_PA_NET         = 0xc4000000u,
   FG_PA_TOUCH_MBOX  = 0xc5006000u,
@@ -75,9 +77,21 @@ enum {
   FG_VA_TSENS_SROT  = 0x0e072000u,
   FG_VA_TSENS_TM    = 0x0e073000u,
   FG_VA_INSTALL     = 0x0e100000u, /* 17 pages: install control + 64 KiB data */
-  FG_VA_GPU_HANDOFF = 0x0e074000u,
-  FG_VA_MDSS_INTF   = 0x0e075000u,
-  FG_VA_FB_TOP      = 0x0e800000u,
+  FG_VA_GPU_HANDOFF  = 0x0e074000u,
+  FG_VA_MDSS_MDP_TOP = 0x0e075000u,
+  FG_VA_MDSS_CTL0    = 0x0e076000u,
+  FG_VA_MDSS_VIG0    = 0x0e077000u,
+  FG_VA_MDSS_HW_RO   = 0x0e078000u,
+  FG_VA_MDSS_INTF1_RO = 0x0e079000u,
+  FG_VA_MDSS_SMMU_CB3_RO = 0x0e07a000u,
+  FG_VA_DISPLAY_STATUS = 0x0e07b000u,
+  FG_VA_TOUCH_RING   = 0x0e07c000u,
+  FG_VA_TLMM_GPIO80  = 0x0e07d000u,
+  FG_VA_MDSS_DMA0_RO = 0x0e07e000u,
+  FG_VA_FB1_TOP      = 0x0e200000u,
+  FG_VA_FB_TOP       = 0x0e800000u,
+  FG_DISPLAY_MDSS_VA = 0x09830000u,
+  FG_OPEN_INTF_VA    = 0x09804000u,
 };
 
 #ifndef FOGONA_WLAN_LOADER
@@ -270,12 +284,16 @@ struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
 
 static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
 static volatile unsigned fg_osm_mapped, fg_tsens_mapped, fg_gpu_mapped;
-#ifdef FOGONA_BEAM
-/* The DSI timing engine's page (fogona_intf_counters) and what was found there. */
-static seL4_CPtr fg_intf_frame;
-static volatile unsigned fg_intf_mapped, fg_intf_state;
-enum { FG_INTF_MAPPED = 1u, FG_INTF_TIMING = 2u, FG_INTF_ENABLED = 4u, FG_INTF_COUNTING = 8u };
-#endif
+static volatile unsigned fg_fb1_top_mapped, fg_mdss_root_mapped, fg_mdss_ro_mapped, fg_mdss_cb3_mapped, fg_disp_status_mapped;
+static volatile unsigned fg_touch_gpio80_mapped, fg_touch_ring_mapped;
+static volatile seL4_CPtr fg_touch_inject_note;
+static volatile const unsigned *fg_disp_status;
+static seL4_CPtr fg_mdss_caps[8], fg_mdss_cb3_cap;
+static unsigned fg_mdss_boot_layer0;
+static const unsigned fg_mdss_pas[8] = {
+    0x05e00000u, 0x05e01000u, 0x05e02000u, 0x05e05000u,
+    0x05e25000u, 0x05e45000u, 0x05e6b000u, 0x05e94000u,
+};
 static volatile unsigned fg_therm_little, fg_therm_big;
 static unsigned fg_osm_lut_little, fg_osm_lut_big;
 static unsigned long long fg_therm_last_tick;
@@ -752,15 +770,6 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     }
   }
 #endif
-#ifdef FOGONA_BEAM
-  if (fg_intf_mapped) {
-    /* The beam's engine (fogona_intf_counters): what was found at boot, and the counters now. */
-    p = fg_append_kv(dst, p, cap, "intf_state   ", fg_intf_state);
-    p = fg_append_kv(dst, p, cap, "intf_count_en ", fg_rd32(FG_VA_MDSS_INTF + 0x8a8u));
-    p = fg_append_kv(dst, p, cap, "intf_frame   ", fg_rd32(FG_VA_MDSS_INTF + 0x8acu));
-    p = fg_append_kv(dst, p, cap, "intf_line    ", fg_rd32(FG_VA_MDSS_INTF + 0x8b0u));
-  }
-#endif
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
@@ -851,6 +860,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "touch_xy     ", ((unsigned long)tm[5] << 16) | (tm[6] & 0xffffu));
     p = fg_append_kv(dst, p, cap, "touch_down   ", tm[7]);
   }
+  if (fg_touch_ring_mapped) {
+    volatile const unsigned *tr = (volatile const unsigned *)FG_VA_TOUCH_RING;
+    p = fg_append_kv(dst, p, cap, "touch_ring   ", ((unsigned long)tr[3] << 32) | (unsigned long)tr[2]);
+    p = fg_append_kv(dst, p, cap, "touch_ring_st ",
+                     ((unsigned long)(tr[1] == 0x4556494cu) << 32) | (unsigned long)tr[261]);
+  }
   if (fg_fp_status && fg_fp_status[0] == 0x31305046u) {
     p = fg_append_kv(dst, p, cap, "fp_state     ", fg_fp_status[1]);
     p = fg_append_kv(dst, p, cap, "fp_hwid      ", fg_fp_status[2]);
@@ -882,6 +897,26 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
        HS series, one 4 KiB and one 64 KiB read (10 us units). */
     p = fg_append_kv(dst, p, cap, "ufs_link     ", storage_ready[5]);
     p = fg_append_kv(dst, p, cap, "ufs_mode_lat ", storage_ready[6]);
+  }
+  if (fg_mdss_root_mapped) {
+    unsigned vig0 = *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x014u);
+    p = fg_append_kv(dst, p, cap, "mdss_vig0    ", vig0);
+  }
+  if (fg_mdss_ro_mapped) {
+    unsigned hw_st = *(volatile unsigned *)(FG_VA_MDSS_HW_RO + 0x010u);
+    unsigned fc = *(volatile unsigned *)(FG_VA_MDSS_INTF1_RO + 0x8acu);
+    p = fg_append_kv(dst, p, cap, "mdss_hw_fc   ", ((unsigned long)hw_st << 32) | fc);
+  }
+  if (fg_mdss_cb3_mapped) {
+    unsigned sctlr = *(volatile unsigned *)(FG_VA_MDSS_SMMU_CB3_RO + 0x00u);
+    unsigned fsr = *(volatile unsigned *)(FG_VA_MDSS_SMMU_CB3_RO + 0x58u);
+    p = fg_append_kv(dst, p, cap, "mdss_cb3     ", ((unsigned long)sctlr << 32) | fsr);
+  }
+  if (fg_disp_status_mapped && fg_disp_status) {
+    p = fg_append_kv(dst, p, cap, "disp_flips   ", fg_disp_status[13]);
+    p = fg_append_kv(dst, p, cap, "disp_irqs    ", fg_disp_status[14]);
+    p = fg_append_kv(dst, p, cap, "mdss_zc      ",
+                     ((unsigned long)fg_disp_status[441] << 32) | fg_disp_status[442]);
   }
   if (fg_open_log_mapped) {
     volatile unsigned *ring = (volatile unsigned *)FG_VA_OPEN_LOG;
@@ -1031,6 +1066,8 @@ static void fg_handle_setup(void) {
         unsigned sample = (1u << 31) | ((wVal >> 15) << 30) |
                           ((wIdx & 0x7fffu) << 15) | (wVal & 0x7fffu);
         __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, sample, __ATOMIC_RELEASE);
+        seL4_CPtr note = fg_touch_inject_note;
+        if (note) seL4_Signal(note);
       }
       fg_ep0_state = 2; return;
     }
@@ -1038,7 +1075,30 @@ static void fg_handle_setup(void) {
       /* Live framebuffer row read (360x800 half-res RGB): wVal = row y (0..1599). */
       unsigned len = 0;
       if (fg_fb_top_mapped && wVal < 1600u) {
-        volatile unsigned *row = (volatile unsigned *)FG_VA_FB_TOP + (unsigned)wVal * 720u;
+        unsigned long row_va = 0;
+        if (fg_mdss_root_mapped) {
+          unsigned vig0_addr = *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x14u);
+          unsigned vig0_out_y = (*(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x10u) >> 16) & 0xffffu;
+          unsigned pipe_act = *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0xfcu);
+          if ((vig0_addr & 0xff000000u) == 0xd6000000u && wVal >= vig0_out_y) {
+            unsigned idx = (vig0_addr >= 0xd6800000u) ? 1u : 0u;
+            if (fg_open_surf_mapped & (1u << idx)) {
+              row_va = (unsigned long)(FG_VA_OPEN_SURF_BASE + idx * SURFACE_STEP) +
+                       (unsigned long)wVal * 720ul * 4ul;
+            }
+          } else if ((vig0_addr & 0xff000000u) == 0xd6000000u && wVal < vig0_out_y &&
+                     (pipe_act & 1u) && fg_mdss_ro_mapped) {
+            unsigned dma0_addr = *(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x14u);
+            unsigned fb_va = (fg_fb1_top_mapped && dma0_addr == FG_PA_FB1) ? FG_VA_FB1_TOP : FG_VA_FB_TOP;
+            row_va = (unsigned long)fb_va + (unsigned long)wVal * 720ul * 4ul;
+          } else if (fg_fb1_top_mapped && vig0_addr == FG_PA_FB1) {
+            row_va = (unsigned long)FG_VA_FB1_TOP + (unsigned long)wVal * 720ul * 4ul;
+          }
+        }
+        if (!row_va) {
+          row_va = (unsigned long)FG_VA_FB_TOP + (unsigned long)wVal * 720ul * 4ul;
+        }
+        volatile unsigned *row = (volatile unsigned *)row_va;
         len = 360u * 3u;
         if (len > wLen) len = wLen;
         for (unsigned i = 0; i < len / 3u; i++) {
@@ -1279,8 +1339,11 @@ static void fg_dwc3_poll(void) {
     cnt -= 4u;
     if (ev & 1u) {
       unsigned type = (ev >> 8) & 0xfu;
-      if ((type == 0u || type == 1u) && fg_touch_mbox_mapped)
+      if ((type == 0u || type == 1u) && fg_touch_mbox_mapped) {
         __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, 0, __ATOMIC_RELEASE);
+        seL4_CPtr note = fg_touch_inject_note;
+        if (note) seL4_Signal(note);
+      }
       if (type == 0u || type == 1u) {
         /* Disconnect or bus reset: the bulk endpoint waits for the next
          * SET_CONFIGURATION, and a held commit is dropped with its block. */
@@ -1577,36 +1640,6 @@ static void fg_fp_carve(unsigned pa, unsigned va, unsigned bytes,
 }
 #endif
 
-#ifdef FOGONA_BEAM
-/* The display engine's DSI timing engine, MDSS INTF_1 (0x05e00000 + 0x6b800, the stock
- * khaje device tree's qcom,sde-intf-off and dsi_ctrl0's mdp_intf_base), which the
- * bootloader left sending the panel: Display and the Open Runtime read its line counter
- * read-only for the beam (intf_beam.rs). Its frame and line counters count only once
- * FRAME_LINE_COUNT_EN (+0xa8) is 0x3, which Linux writes when it sets the timing up; if
- * the bootloader left them off, they are turned on here, and only when the timing
- * registers describe this panel's running engine (the checks of intf_beam.rs `timing`):
- * one write, nothing else of the display. fg_intf_state says what was found (the USB
- * status report's intf_state: 1 mapped, 2 timing as expected, 4 counters turned on
- * here, 8 counting). */
-static unsigned fg_intf(unsigned off) { return fg_rd32(FG_VA_MDSS_INTF + 0x800u + off); }
-static void fogona_intf_counters(void) {
-  unsigned en = fg_intf(0x000u), hsync = fg_intf(0x008u), period = fg_intf(0x00cu);
-  unsigned vstart = fg_intf(0x01cu), vend = fg_intf(0x024u), skew = fg_intf(0x04cu);
-  unsigned h = hsync >> 16;
-  fg_intf_state = FG_INTF_MAPPED;
-  if (!(en & 1u) || h <= 720u || h > 8192u || (hsync & 0xffffu) >= h || period % h ||
-      period / h <= 1600u || period / h > 6400u || skew >= h || vstart < skew || vend + 1u < skew)
-    return;
-  unsigned first = (vstart - skew) / h, last = (vend + 1u - skew + h - 1u) / h;
-  if (last - first != 1600u || last > period / h) return;
-  fg_intf_state |= FG_INTF_TIMING;
-  if ((fg_intf(0x0a8u) & 3u) != 3u) {
-    fg_wr32(FG_VA_MDSS_INTF + 0x8a8u, 3u);
-    fg_intf_state |= FG_INTF_ENABLED;
-  }
-  if ((fg_intf(0x0a8u) & 3u) == 3u) fg_intf_state |= FG_INTF_COUNTING;
-}
-#endif
 
 static void fogona_fp_attach(seL4_CPtr state_frame, seL4_CPtr cmd_frame) {
   map_shared(state_frame, &bootstrap, FG_VA_FP_STATUS, seL4_CanRead);
@@ -1623,15 +1656,21 @@ static void fogona_wire_devices(void) {
   fg_open_log_mapped = 0;
   fg_touch_mbox_mapped = 0;
   fg_fb_top_mapped = 0;
+  fg_fb1_top_mapped = 0;
+  fg_mdss_root_mapped = 0;
+  fg_mdss_ro_mapped = 0;
+  fg_mdss_cb3_mapped = 0;
+  fg_open_surf_mapped = 0;
+  fg_disp_status_mapped = 0;
+  fg_disp_status = 0;
+  fg_touch_gpio80_mapped = 0;
+  fg_touch_ring_mapped = 0;
+  fg_touch_inject_note = 0;
   fg_osm_mapped = 0;
   fg_tsens_mapped = 0;
   fg_fp_status = 0;
   fg_fp_cmd = 0;
   fg_gpu_mapped = 0;
-#ifdef FOGONA_BEAM
-  fg_intf_mapped = 0;
-  fg_intf_frame = 0;
-#endif
   fg_wire_stage = 1;
 
   /* OSM CPUFREQ domains in Mid UT [0x0f400000, 0x0f800000), ascending, RW uncached Device. */
@@ -1708,19 +1747,27 @@ static void fogona_wire_devices(void) {
     fg_low_devices[i].pieces = WINDOW_COUNT;
     fg_low_devices[i].piece_bits = window_bits;
   }
-#ifdef FOGONA_BEAM
-  /* The DSI timing engine's page (INTF_1 at +0x800), in physical order after the camera's
-   * PPI0 (0x05cb3000) and before the audio windows (0x0a600000) and IMEM: the supervisor's
-   * view, shared read-only with Display and the Open Runtime in fogona_map_devices. */
-  device(0, FG_PA_MDSS_INTF, FG_VA_MDSS_INTF, 12);
-  fg_intf_frame = WINDOW_FIRST;
-  fg_intf_mapped = 1;
-  fogona_intf_counters();
-  /* Boot bar 10 (the stage bars' row): green, the engine as expected and counting;
-     yellow, not (the beam is then refused by its readers). Missing with bar 1: the
-     read itself never returned (build with VIOLET_FOGONA_BEAM=0). */
-  fg_bar(10, (fg_intf_state & FG_INTF_COUNTING) ? 0xff38df82u : 0xffffd030u);
-#endif
+  /* Minimal MDSS/DSI0 pages (0x05e00000..0x05e94000), strictly ascending after
+   * CAMERA (0x05cb3000) and before ADSP/AUDIO/IMEM (>= 0x0a600000).
+   * MDP_TOP, CTL_0, and SSPP_VIG0 stay mapped in bootstrap for dismantle(). */
+  for (unsigned k = 0; k < 8u; k++) {
+    unsigned va = (k >= 1u && k <= 3u)
+                      ? (FG_VA_MDSS_MDP_TOP + (k - 1u) * PAGE)
+                      : (0x0c0d0000u + k * PAGE);
+    device(0, fg_mdss_pas[k], va, 12);
+    fg_mdss_caps[k] = WINDOW_FIRST;
+  }
+  if (!fg_mdss_boot_layer0)
+    fg_mdss_boot_layer0 = *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x000u);
+  fg_mdss_root_mapped = 1;
+  /* INTF_1's frame and line counters on (FRAME_LINE_COUNT_EN, bits 0 and 1), before Display
+   * and the Open Runtime start: Display's flips wait on the frame count, and the beam is read
+   * from the line (intf_beam.rs; Faceplate round four's fogona_intf_counters). */
+  {
+    volatile unsigned *intf = (volatile unsigned *)(0x0c0d0000u + 6u * PAGE);
+    if ((intf[0x8a8u / 4u] & 3u) != 3u) intf[0x8a8u / 4u] = 3u;
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
 #ifdef FOGONA_DAILY_AUDIO
   fg_radio_window(0x0a600000u, PAGE, seL4_AllRights);
   fg_radio_window(0x0a620000u, PAGE, seL4_AllRights);
@@ -1729,6 +1776,12 @@ static void fogona_wire_devices(void) {
   fg_radio_window(0x0a7c5000u, PAGE, seL4_CanRead);
 #endif
   device(0, FG_PA_IMEM,      FG_VA_IMEM,      12);
+  /* Read-only apps-smmu CB3 (0x0c643000): strictly ascending between IMEM
+   * (0x0c125000) and WLAN CE (0x0ca40000), for EL0 confinement verification. */
+  mapping = &bootstrap;
+  map_device_rights(FG_PA_MDSS_SMMU_CB3, FG_VA_MDSS_SMMU_CB3_RO, 12, seL4_CanRead);
+  fg_mdss_cb3_cap = WINDOW_FIRST;
+  fg_mdss_cb3_mapped = 1;
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
 #endif
@@ -1809,6 +1862,25 @@ static void fogona_wire_devices(void) {
   fg_bar(2, 0xff38df82u);
 }
 
+static void fg_mdss_quiesce_irqs(void) {
+  if (!fg_mdss_root_mapped) return;
+  volatile unsigned *mdp  = (volatile unsigned *)FG_VA_MDSS_MDP_TOP;
+  volatile unsigned *intf = (volatile unsigned *)(0x0c0d0000u + 6u * PAGE);
+  volatile unsigned *dsi  = (volatile unsigned *)(0x0c0d0000u + 7u * PAGE);
+  mdp[0x010u / 4u] = 0u;
+  mdp[0x018u / 4u] = 0xffffffffu;
+  mdp[0x008u / 4u] = 0u;
+  mdp[0x02cu / 4u] = 0xffffffffu;
+  mdp[0x01cu / 4u] = 0u;
+  mdp[0x024u / 4u] = 0xffffffffu;
+  intf[0x9c0u / 4u] = 0u;
+  intf[0x9c8u / 4u] = 0xffffffffu;
+  dsi[0x10cu / 4u]  = 0xffffffffu;
+  unsigned dsi_ic = dsi[0x110u / 4u];
+  dsi[0x110u / 4u] = (dsi_ic & ~0xa22aaa02u) | (dsi_ic & 0x57115501u);
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static void fogona_map_devices(void) {
   /* seL4 checks a nonzero SMC badge against the requested function ID. */
   check(seL4_CNode_Mint(procs[POWER].task.caps, 14, CAP_BITS, seL4_CapInitThreadCNode,
@@ -1873,23 +1945,20 @@ static void fogona_map_devices(void) {
       check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),
                               seL4_AllRights, seL4_ARM_ExecuteNever));
     }
-  }
-#ifdef FOGONA_BEAM
-  /* INTF_1's page, read-only (Device memory), for the beam: Display at 0x09824000
-   * (services/display/process.rs INTF) and the Open Runtime at 0x09804000, where the
-   * Moto G Pure's has DISP_RDMA0 (runtime/open/scanout.rs INTF). */
-  if (fg_intf_mapped) {
-    static const struct { unsigned id, va; } intf_to[] = {{DISPLAY, 0x09824000u}, {OPEN_RT, 0x09804000u}};
-    for (unsigned i = 0; i < sizeof(intf_to) / sizeof(*intf_to); i++) {
-      struct task *t = &procs[intf_to[i].id].task;
-      if (!t->pd) continue;
+    if (d.pa == FG_PA_TLMM_GPIO80) {
       seL4_CPtr copy = next_slot++;
+      ensure_table(&bootstrap, FG_VA_TLMM_GPIO80);
       check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
-                            seL4_CapInitThreadCNode, fg_intf_frame, SEL4_DEPTH, seL4_CanRead));
-      check(seL4_ARM_Page_Map(copy, t->pd, intf_to[i].va, seL4_CanRead, seL4_ARM_ExecuteNever));
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_TLMM_GPIO80,
+                              seL4_AllRights, seL4_ARM_ExecuteNever));
+      /* Quiesce GPIO80 before INTID 259 is wired; Touch arms falling-edge when ready. */
+      *(volatile unsigned *)(FG_VA_TLMM_GPIO80 + 0x08u) = 0xe0u;
+      *(volatile unsigned *)(FG_VA_TLMM_GPIO80 + 0x0cu) = 0u;
+      __asm__ volatile("dsb sy" ::: "memory");
+      fg_touch_gpio80_mapped = 1;
     }
   }
-#endif
 #ifdef FOGONA_GPU
   if (procs[GPU].task.pd) {
     for (unsigned g = 0; g < sizeof(fg_gpu_low_devices) / sizeof(*fg_gpu_low_devices); g++) {
@@ -1902,6 +1971,42 @@ static void fogona_map_devices(void) {
     }
   }
 #endif
+  fg_mdss_quiesce_irqs();
+  for (unsigned k = 0; k < 8u; k++) {
+    if (k == 0u || k >= 4u)
+      check(seL4_ARM_Page_Unmap(fg_mdss_caps[k]));
+    if (k == 0u || k == 4u || k == 6u) {
+      unsigned ro_va = k == 0u ? FG_VA_MDSS_HW_RO : k == 4u ? FG_VA_MDSS_DMA0_RO : FG_VA_MDSS_INTF1_RO;
+      seL4_CPtr ro_copy = next_slot++;
+      ensure_table(&bootstrap, ro_va);
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, ro_copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, fg_mdss_caps[k], SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(ro_copy, bootstrap.pd, ro_va, seL4_CanRead, seL4_ARM_ExecuteNever));
+    }
+    if (procs[DISPLAY].task.pd) {
+      seL4_CPtr copy = next_slot++;
+      seL4_CapRights_t rights = (k == 0u) ? seL4_CanRead : seL4_AllRights;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, fg_mdss_caps[k], SEL4_DEPTH, rights));
+      check(seL4_ARM_Page_Map(copy, procs[DISPLAY].task.pd,
+                              FG_DISPLAY_MDSS_VA + k * PAGE, rights, seL4_ARM_ExecuteNever));
+    }
+    if (k == 6u && procs[OPEN_RT].task.pd) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, fg_mdss_caps[k], SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(copy, procs[OPEN_RT].task.pd,
+                              FG_OPEN_INTF_VA, seL4_CanRead, seL4_ARM_ExecuteNever));
+    }
+  }
+  if (fg_mdss_cb3_mapped && procs[DISPLAY].task.pd) {
+    seL4_CPtr cb3_copy = next_slot++;
+    check(seL4_CNode_Copy(seL4_CapInitThreadCNode, cb3_copy, SEL4_DEPTH,
+                          seL4_CapInitThreadCNode, fg_mdss_cb3_cap, SEL4_DEPTH, seL4_CanRead));
+    check(seL4_ARM_Page_Map(cb3_copy, procs[DISPLAY].task.pd,
+                            FG_DISPLAY_MDSS_VA + 8u * PAGE, seL4_CanRead, seL4_ARM_ExecuteNever));
+  }
+  fg_mdss_ro_mapped = 1;
   /* RAM-backed virtual devices (Normal Cacheable, non-exec so atomics work on Kryo silicon). */
   seL4_ARM_VMAttributes ram_attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
   for (unsigned i = 0; i < sizeof(fg_ram_devices) / sizeof(*fg_ram_devices); i++) {
@@ -2075,21 +2180,19 @@ static void fogona_camera_frame(unsigned off, seL4_Word frame_va, unsigned frame
 
 static void fogona_display_map(void) {
   fg_wire_stage = 8;
-  /* Display's view of scanout. FOGONA_CACHED_SCANOUT: Normal write-back, as on the Moto G
-   * Pure (supervisor.c device_attrs): Display composes through its cache and cleans and
-   * invalidates each row it wrote to memory itself (services/display/process.rs `clean`,
-   * built with fogona_cached_scanout), and after each GPU copy into scanout drops the lines
-   * it may still hold of those rows (targets/moto-g-play-2024/scanout_cache.rs). Without
-   * it, Device memory: every store waits for the bus (about 230 MB/s measured, against
-   * about 1.8 GB/s for the GPU's copy). The supervisor's own view (FG_VA_FB_TOP: the stage
-   * bars, the stop record, USB screenshots) stays Device memory. */
-#ifdef FOGONA_CACHED_SCANOUT
-  const seL4_ARM_VMAttributes fb_attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
-#else
+  /* Display's view of scanout: Device memory, both page-flipped buffers (the MDSS flips
+   * between them on its VSync; services/display/process.rs). The cached view the single
+   * buffer had for a while (Faceplate round four) is not used with the flips. */
   const seL4_ARM_VMAttributes fb_attrs = seL4_ARM_ExecuteNever;
-#endif
   /* Share first 64 KiB of framebuffer already mapped at FG_VA_FB_TOP into Display. */
   struct task *disp = &procs[DISPLAY].task;
+  if (disp->pd) {
+    seL4_CPtr disp_status = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(disp_status, disp, 0x09811000u, seL4_AllRights);
+    map_shared(disp_status, &bootstrap, FG_VA_DISPLAY_STATUS, seL4_CanRead);
+    fg_disp_status = (volatile const unsigned *)FG_VA_DISPLAY_STATUS;
+    fg_disp_status_mapped = 1;
+  }
   for (unsigned k = 0; k < fg_fb_count; k++) {
     seL4_CPtr copy = next_slot++;
     check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
@@ -2109,6 +2212,18 @@ static void fogona_display_map(void) {
                               seL4_AllRights, fb_attrs));
     }
   }
+  /* Second scanout buffer at 0x5c600000..0x5ca6ffff (4.5 MiB, double-buffered MDSS flip). */
+  for (unsigned off = 0u; off < 720u * 1600u * 4u; off += 65536u) {
+    device(0, FG_PA_FB1 + off, FG_VA_FB1_TOP + off, 16);
+    for (unsigned k = 0; k < WINDOW_COUNT; k++) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, WINDOW_FIRST + k, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, disp->pd, 0x08800000u + off + k * WINDOW_STEP,
+                              seL4_AllRights, seL4_ARM_ExecuteNever));
+    }
+  }
+  fg_fb1_top_mapped = 1;
   /* Map 64 KiB pstore/seL4 console log AFTER 0x5c000000 (strictly ascending PA). */
   device(0, FG_PA_LOG, FG_VA_LOG, 16);
   if (fg_trace->magic == FG_TRACE_MAGIC &&
@@ -2216,7 +2331,9 @@ static void fogona_usb_start(void) {
   if (!fg_usb_thread || !fg_usb_notify) stop();
   check(seL4_TCB_Configure(fg_usb_thread, 0, seL4_CapInitThreadCNode, 0,
                            seL4_CapInitThreadVSpace, 0, 0, 0));
-  check(seL4_TCB_SetPriority(fg_usb_thread, seL4_CapInitThreadTCB, 160));
+  /* Timekeeper setup has finished; teardown suspends USB before stopping it. */
+  check(seL4_TCB_SetPriority(fg_usb_thread, seL4_CapInitThreadTCB,
+                            fg_usb_priority(tk_ready, TK_GUARD_PRIORITY)));
   seL4_UserContext regs = {.pc = (seL4_Word)fg_usb_main,
                            .sp = (seL4_Word)(fg_usb_stack + sizeof(fg_usb_stack))};
   fg_boot_start = vm_counter();

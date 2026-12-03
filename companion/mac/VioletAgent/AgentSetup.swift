@@ -149,6 +149,13 @@ struct AdvancedAgentOptions: View {
             if let installError {
                 Text(installError).font(.callout).foregroundStyle(.secondary)
             }
+
+            Divider()
+
+            Toggle("Phone apps may ask this model", isOn: $model.appModelEnabled)
+            Text("Apps with the llm permission send questions and photos here, such as a meal to fill in. " + model.appModelState + ".")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .onAppear { model.recheckCodexInstallation() }
     }

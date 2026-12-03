@@ -449,6 +449,10 @@ pub const SCREEN_SHOW: u32 = 0x5c02;
 pub const SCREEN_TOUCH: u32 = 0x5c03;
 pub const TOUCH_SAMPLE: u32 = 1;
 pub const TOUCH_REPORTS: usize = 6;
+/// A SCREEN_TOUCH report's sixth byte: REPORT_CANCELLED on a lift Display owes for a contact
+/// it cancelled under the app (not the finger's release: nothing is decided by it); 0x80 | slot,
+/// the primary contact's multi-touch slot; 0 from older Displays.
+pub const REPORT_CANCELLED: u8 = 0x40;
 /// Settings asked to set (value 1) or turn off (0) the passcode: data[0..16]
 /// a salt for it, data[16..32] the key block's wrapping salt (random bytes:
 /// Display has no generator). Reply arg: the PBKDF2 iterations a new one gets.
@@ -490,10 +494,16 @@ pub const SCREEN_BRIGHTNESS: u32 = 0x5c08;
 /// frame handed over), or closing from where it stands (data[0] 1: the
 /// surface holds the app under it already, else the closing waits for its
 /// frame). DENIED: Display draws no liquid here.
-pub const SCREEN_LIP: u32 = 0x5c09;
+pub const SCREEN_LIP: u32 = 0x5c0a;
 pub const LIP_HOLD: u32 = 1;
 pub const LIP_BACK: u32 = 2;
 pub const LIP_CLOSE: u32 = 3;
+/// Active multi-touch client contacts cached from the last SCREEN_TOUCH sample.
+/// Reply arg: count (0..=TOUCH_SLOTS) | (primary_id << 8); data+tail: count * 6 bytes
+/// each: x (u16 LE), y (u16 LE), slot_id (u8), flags (bit 0: down, bit 1: primary,
+/// bits 2..4: controller event 0..=4). Only Open Runtime contacts are included.
+pub const SCREEN_TOUCH_SLOTS: u32 = 0x5c09;
+pub const TOUCH_SLOTS: usize = 6;
 pub const SYNC_FOCUSED: u32 = 1;
 pub const SYNC_APP: u32 = 2;
 pub const SYNC_INSTALLED: u32 = 4;
@@ -515,6 +525,8 @@ pub const ST_EVENTS: u32 = 1 << 14;
 pub const ST_STARTED: u32 = 1 << 15;
 /// A passcode is being checked or derived: SYNC again soon, each call does a slice.
 pub const ST_CHECKING: u32 = 1 << 16;
+/// Multi-touch contacts active or transitioning (call SCREEN_TOUCH_SLOTS).
+pub const ST_MULTI: u32 = 1 << 17;
 /// The passcode was set, changed or removed (ST_PIN_SET says which).
 pub const EV_CHANGED: u32 = 1;
 /// The passcode opened the volume just now: load /data.

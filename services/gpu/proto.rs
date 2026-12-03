@@ -18,6 +18,8 @@ pub const OP_BLIT_2D: u32 = 0x10;
 pub const BLIT_OPEN_SURF0: u32 = 0;
 pub const BLIT_OPEN_SURF1: u32 = 1;
 pub const BLIT_SCANOUT: u32 = 2;
+pub const BLIT_SCANOUT_1: u32 = 3;
+pub const BLIT_SCANOUT_COPY: u32 = 4;
 
 /// Maximum IB1 command buffers in a single SUBMIT call.
 pub const MAX_SUBMIT_CMDS: usize = 16;

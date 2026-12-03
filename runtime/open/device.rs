@@ -438,6 +438,8 @@ pub struct Shell {
     /// Where the finger was last reported, so a contact that has not moved
     /// does not wake the app again.
     last_xy: (i32, i32),
+    /// Per-slot active multi-touch coordinates delivered to an opted-in front app.
+    mt_slots: [Option<(i32, i32)>; 16],
     pub message: String,
 }
 
@@ -1451,8 +1453,13 @@ impl Runtime {
         // from its first frame: the beam's frame_ns is when the loop noticed the scan line wrap,
         // which after an idle can sit anywhere in the frame, and anchored there the first
         // frames of a movement lost a refresh.
+        // With page-flipped scanout (Display's two buffers and the layer's surfaces, flipped on
+        // the panel's VSync) a frame shows from the VSync after its present, and the surface it
+        // was drawn in is free again only at the VSync after that: the grid is the panel's, so
+        // each frame is drawn half a refresh before its VSync and never waits for its surface.
+        let vsync = if super::scanout::double_buffered() { self.beam.vsync_at(now) } else { None };
         let budget = period / 2;
-        let at = motion.frame_at(now, period, period / 8, None);
+        let at = motion.frame_at(now, period, period / 8, vsync);
         let drawn = |pid: u32| self.apps.iter().flatten().find(|a| a.pid == pid).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let home_surface = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
@@ -1627,21 +1634,117 @@ impl Runtime {
     }
 
 
+    /// Release any held multi-touch slots when leaving the foreground or covered by system UI.
+    fn release_mt_slots(&mut self, now: u64) {
+        let mt_app = self.foreground.filter(|&i| self.apps[i].as_ref().is_some_and(|a| a.multitouch));
+        for id in 0..16usize {
+            if let Some((x, y)) = self.shell.mt_slots[id].take() {
+                if let Some(i) = mt_app {
+                    self.event(i, InputEvent {
+                        timestamp_us: now / 1000,
+                        kind: EVENT_TOUCH_SLOT_UP,
+                        code: id as u16,
+                        x,
+                        y,
+                        value: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Apply one poll/ring batch of primary reports plus optional multi-touch slot snapshots.
+    pub fn apply_touch_batch(&mut self, reports: &[(i32, i32, bool, Option<u8>)], slots: Option<&[super::touch::MultiSlot]>, now: u64) {
+        for &(x, y, down, slot_id) in reports {
+            self.touch_with_slot(x, y, down, slot_id, slots.is_none(), now);
+        }
+        if let Some(mt) = slots {
+            self.touch_slots(mt, now);
+        }
+    }
+
+    /// Deliver multi-touch slot changes (`EVENT_TOUCH_SLOT_*`) to an opted-in foreground app.
+    pub fn touch_slots(&mut self, slots: &[super::touch::MultiSlot], now: u64) {
+        let active_count = slots.iter().filter(|s| s.down).count() as i32;
+        if active_count > 0 {
+            self.last_touch_ns = now;
+        }
+        if !self.shell.armed {
+            return;
+        }
+        if !self.focused || super::trusted_ui::covers() {
+            self.release_mt_slots(now);
+            return;
+        }
+        let Some(i) = self.foreground else {
+            self.shell.mt_slots = [None; 16];
+            return;
+        };
+        // (with the band over the app, a press that reaches here from the band was handed over)
+        if self.shell.in_band && !cfg!(band_over_app) {
+            return;
+        }
+        if !self.apps[i].as_ref().is_some_and(|a| a.multitouch) {
+            self.shell.mt_slots = [None; 16];
+            return;
+        }
+        let t = now / 1000;
+        let mut seen = [false; 16];
+        for s in slots {
+            let idx = s.id as usize;
+            if idx >= 16 {
+                continue;
+            }
+            seen[idx] = true;
+            let value = active_count | ((s.p as i32) << 8);
+            if s.down {
+                match self.shell.mt_slots[idx] {
+                    None => {
+                        self.shell.mt_slots[idx] = Some((s.x, s.y));
+                        self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_DOWN, code: s.id as u16, x: s.x, y: s.y, value });
+                    }
+                    Some(prev) if prev != (s.x, s.y) => {
+                        self.shell.mt_slots[idx] = Some((s.x, s.y));
+                        self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_MOVE, code: s.id as u16, x: s.x, y: s.y, value });
+                    }
+                    Some(_) => {}
+                }
+            } else if let Some((px, py)) = self.shell.mt_slots[idx].take() {
+                let (ux, uy) = if s.x == 0 && s.y == 0 { (px, py) } else { (s.x, s.y) };
+                self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_UP, code: s.id as u16, x: ux, y: uy, value });
+            }
+        }
+        for id in 0..16usize {
+            if !seen[id] {
+                if let Some((px, py)) = self.shell.mt_slots[id].take() {
+                    self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_UP, code: id as u16, x: px, y: py, value: active_count });
+                }
+            }
+        }
+    }
+
     /// A touch change from Runtime or the interrupt ring, in screen pixels.
     pub fn touch(&mut self, x: i32, y: i32, down: bool) {
-        self.touch_at(x, y, down, sys::now_ns());
+        self.touch_with_slot(x, y, down, None, false, sys::now_ns());
     }
 
     /// A touch change, and when it was most likely made (`at`: a batch of reports read together
     /// is spread back at the controller's pace, app_motion `report_time`): the Home gesture
     /// reads the finger's speed from these times.
     pub fn touch_at(&mut self, x: i32, y: i32, down: bool, at: u64) {
+        self.touch_with_slot(x, y, down, None, false, at);
+    }
+
+    /// The same with the primary contact's multi-touch slot (`slot_id`, where Display names it)
+    /// and, with no slot snapshots this batch (`emit_mt`), its slot event for an app that asked
+    /// for several fingers (violet::enable_multitouch).
+    pub(super) fn touch_with_slot(&mut self, x: i32, y: i32, down: bool, slot_id: Option<u8>, emit_mt: bool, now: u64) {
         // Display keeps every touch of a prompt, the passcode pad, the lock
         // screen and the band (system/compositor/server.rs): this is one of
         // the app's or the app list's.
         // A finger on the glass (the idle samples between touches do not count).
         if down {
-            self.last_touch_ns = sys::now_ns();
+            self.last_touch_ns = now;
         }
         if !self.shell.armed {
             self.shell.armed = !down;
@@ -1660,9 +1763,8 @@ impl Runtime {
             self.shell.held = down;
             return;
         };
-        if self.home_contact(i, x, y, down, at) { return; }
+        if self.home_contact(i, x, y, down, now) { return; }
         // Holding the top edge for a second returns to the app list.
-        let now = sys::now_ns();
         if down && !self.shell.held {
             self.shell.down_at = Some((x, y, now));
             self.shell.in_band = (y as u32) < super::sysui::BAND_H;
@@ -1677,9 +1779,9 @@ impl Runtime {
             (false, true) => EVENT_TOUCH_UP,
             (false, false) => return,
         };
-        // A lift is where the finger last was: the controller's release
-        // sample need not carry a position (QEMU's is 0, 0).
-        let (x, y) = if kind == EVENT_TOUCH_UP { self.shell.last_xy } else { (x, y) };
+        // A lift keeps real lift coordinates when provided; fall back to `last_xy` only for
+        // controllers (QEMU/Goodix) that emit (0, 0) on release.
+        let (x, y) = if kind == EVENT_TOUCH_UP && x == 0 && y == 0 { self.shell.last_xy } else { (x, y) };
         self.shell.last_xy = (x, y);
         // (with the band over the app, Display keeps a press held on the band and says so with
         // EV_HOME; one that reaches here was handed over as the app's, a pull from the top edge)
@@ -1692,9 +1794,6 @@ impl Runtime {
                     return;
                 }
                 // Through set_foreground, so the app's grace counts from now (lifecycle.rs).
-                if self.foreground != Some(i) {
-                    self.lifecycle(i, LIFECYCLE_FOCUS_LOST);
-                }
                 self.set_foreground(None);
                 self.show_home();
                 return;
@@ -1707,6 +1806,17 @@ impl Runtime {
             return;
         }
         self.event(i, InputEvent { timestamp_us: now / 1000, kind, code: 0, x, y, value: 0 });
+        if emit_mt && self.apps[i].as_ref().is_some_and(|a| a.multitouch) {
+            if let Some(sid) = slot_id.filter(|&id| (id as usize) < 16) {
+                let mt_kind = match kind {
+                    EVENT_TOUCH_DOWN => EVENT_TOUCH_SLOT_DOWN,
+                    EVENT_TOUCH_MOVE => EVENT_TOUCH_SLOT_MOVE,
+                    _ => EVENT_TOUCH_SLOT_UP,
+                };
+                self.shell.mt_slots[sid as usize] = if down { Some((x, y)) } else { None };
+                self.event(i, InputEvent { timestamp_us: now / 1000, kind: mt_kind, code: sid as u16, x, y, value: i32::from(down) });
+            }
+        }
     }
 
     pub fn event(&mut self, i: usize, e: InputEvent) {
@@ -1768,6 +1878,7 @@ impl Runtime {
         }
         self.shell.lip_back = None;
         self.location.cancel();
+        self.shell.mt_slots = [None; 16];
         self.foreground = next;
     }
     /// App memory in KiB: the pool left, and per running app its pages plus its
@@ -1796,7 +1907,11 @@ impl Runtime {
     }
 
     pub fn lifecycle(&mut self, i: usize, value: i32) {
-        let now = sys::now_ns() / 1000;
+        let now_ns = sys::now_ns();
+        let now = now_ns / 1000;
+        if value == LIFECYCLE_FOCUS_LOST && self.foreground == Some(i) {
+            self.release_mt_slots(now_ns);
+        }
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
             // An app that leaves the front stops recording, as with any app,
             // unless the agent is listening from the background (Home shows it).
@@ -1909,7 +2024,7 @@ impl Runtime {
         let rows = super::sysui::app_rows(wy0, wy1, super::trusted_ui::covers());
         let start = sys::now_ns();
         if let Some((ry0, ry1)) = rows {
-            if !super::scanout::layered() && !self.beam.clear_of(ry0, ry1) && start - since < super::scanout::MAX_WAIT_NS {
+            if !super::scanout::layered() && !super::scanout::double_buffered() && !self.beam.clear_of(ry0, ry1) && start - since < super::scanout::MAX_WAIT_NS {
                 return false;
             }
         }
@@ -2404,6 +2519,20 @@ impl Runtime {
                     self.shell.dirty = true;
                 }
                 request(EXECUTE, OPEN, LAUNCHER);
+                String::from("ok\n")
+            }
+            Some("multitouch") => {
+                let enable = match words.next() {
+                    Some("1" | "on") if words.next().is_none() => true,
+                    Some("0" | "off") if words.next().is_none() => false,
+                    _ => return String::from("error usage: multitouch 0|1\n"),
+                };
+                if let Some(app) = self.apps[i].as_mut() {
+                    app.multitouch = enable;
+                }
+                if !enable && self.foreground == Some(i) {
+                    self.shell.mt_slots = [None; 16];
+                }
                 String::from("ok\n")
             }
             // The list of every program in /apps.

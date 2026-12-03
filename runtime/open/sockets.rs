@@ -78,7 +78,7 @@ fn live_addresses(apps: &[Option<super::App>]) -> names::Live {
     }
     // Only the resolver's own addresses matter to it.
     live.addresses.retain(|&ip| names::is_stand_in(ip));
-    live.addresses.sort_unstable();
+    super::sort::small(&mut live.addresses);
     live.addresses.dedup();
     live
 }
@@ -440,7 +440,9 @@ impl Runtime {
         if ip != 0 && !loopback::is_loopback(ip) {
             return Done(EADDRNOTAVAIL);
         }
-        if let Err(e) = loopback::may_bind(port, false) {
+        // The Agent's model port (loopback::AGENT_PORT): only the Agent binds it.
+        let agent = port == loopback::AGENT_PORT && self.apps[i].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER && !a.new_hash);
+        if let Err(e) = loopback::may_bind(port, agent) {
             return Done(e);
         }
         let port = if port != 0 {
@@ -664,6 +666,35 @@ impl Runtime {
             *lo = Some(Lo::Conn(mine));
         }
         Some(0)
+    }
+
+    /// open("/dev/violet/agent") by app `i` (the capability `llm` was
+    /// checked): a loopback connection to the Agent's listener on
+    /// loopback::AGENT_PORT, which reads the caller's name first
+    /// (loopback::agent_hello). The app gets a connected socket. ECONNREFUSED
+    /// when the Agent is not running or not listening.
+    pub fn agent_channel(&mut self, i: usize) -> Result<Kind, i32> {
+        let mut listener = None;
+        self.scan(&mut |j, g, k| match k {
+            Some(Kind::Tcp { lo: Some(Lo::Listen(_)), local, .. }) if local.1 == loopback::AGENT_PORT => {
+                listener = Some((j, g.clone()));
+                true
+            }
+            _ => false,
+        });
+        let Some((j, g)) = listener else { return Err(ECONNREFUSED) };
+        // Only the Agent from the boot image can hold the port (bind), but say it again here.
+        if !self.apps[j].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER && !a.new_hash) {
+            return Err(ECONNREFUSED);
+        }
+        let me = self.ephemeral(false).ok_or(EADDRNOTAVAIL)?;
+        let (mine, theirs) = self.open_pipe(i)?;
+        let hello = loopback::agent_hello(self.owner_of(i));
+        mine.write(&hello, super::sys::now_ns())?;
+        if let Kind::Tcp { lo: Some(Lo::Listen(l)), .. } = &mut g.borrow_mut().kind {
+            l.offer(theirs, (LOOPBACK, me), super::sys::now_ns())?;
+        }
+        Ok(tcp((LOOPBACK, me), false, None, (LOOPBACK, loopback::AGENT_PORT), Some(Lo::Conn(mine))))
     }
 
     fn connect(&mut self, i: usize, fd: i32, addr: Va, len: u32) -> Outcome {

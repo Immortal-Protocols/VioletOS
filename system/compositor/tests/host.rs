@@ -810,3 +810,892 @@ fn a_print_starts_only_when_the_beam_will_not_catch_it_up() {
     // nothing to write: at once
     assert_eq!(beam_fit(60, lines, line_ns, 128, 128, 0), None);
 }
+
+#[test]
+fn damage_subtract_preserves_band_and_partial_regions() {
+    let mut d = Damage::new();
+    d.add(SCREEN);
+    d.subtract(Rect::new(0, 72, W, 1600));
+    assert_eq!(d.rects(), &[Rect::new(0, 0, W, 72)]);
+    d.add(Rect::new(0, 200, W, 600));
+    d.subtract(Rect::new(0, 0, W, 72));
+    assert_eq!(d.rects(), &[Rect::new(0, 200, W, 600)]);
+    d.subtract(Rect::new(0, 300, W, 500));
+    assert_eq!(d.rects(), &[Rect::new(0, 200, W, 300), Rect::new(0, 500, W, 600)]);
+}
+
+// (the opaque band's case: with the band over the app, Display prints it over the app's frame,
+// so a sync with no frame yet draws nothing)
+#[cfg(not(band_over_app))]
+#[test]
+fn double_buffered_scanout_stays_pixel_exact_across_partial_band_and_pending_flips() {
+    struct DbBoard {
+        fb: [Vec<u32>; 2],
+        front: usize,
+        back: usize,
+        pending: Option<(usize, u32)>,
+        dirty: bool,
+        stale: [Damage; 2],
+        open: [Vec<u32>; 2],
+        clock: u32,
+        now: u64,
+        key_win: [u8; 4096],
+    }
+    impl DbBoard {
+        fn new() -> Self {
+            let mut s1 = Damage::new();
+            s1.add(SCREEN);
+            Self {
+                fb: [vec![0; PIXELS + TAIL_WORDS], vec![0xdead_beef; PIXELS + TAIL_WORDS]],
+                front: 0,
+                back: 1,
+                pending: None,
+                dirty: false,
+                stale: [Damage::new(), s1],
+                open: [vec![0; PIXELS], vec![0; PIXELS]],
+                clock: 0,
+                now: 0,
+                key_win: [0; 4096],
+            }
+        }
+        fn vsync(&mut self, d: &mut server::Display) -> bool {
+            let Some((buf, _)) = self.pending.take() else { return false };
+            self.front = buf;
+            self.back = 1 - buf;
+            d.comp.flips = d.comp.flips.wrapping_add(1);
+            d.tick(self);
+            true
+        }
+        fn fill_open(&mut self, buf: usize, r: Rect, px: u32) {
+            for y in r.y0..r.y1 {
+                let row = (y * W) as usize;
+                self.open[buf][row + r.x0 as usize..row + r.x1 as usize].fill(px);
+            }
+        }
+        fn shown(&self) -> &[u32] {
+            &self.fb[self.front][..PIXELS]
+        }
+    }
+    impl Hardware for DbBoard {
+        fn classic_row(&mut self, _: u32, _: usize, out: &mut [u32; CLASSIC_W]) {
+            out.fill(0);
+        }
+        fn scanout(&mut self) -> &mut [u32] {
+            &mut self.fb[self.back]
+        }
+        fn ticks(&mut self) -> u32 {
+            self.clock
+        }
+        fn ticks_per_ms(&mut self) -> u32 {
+            1000
+        }
+        fn open_rows(&mut self, buf: usize, r: Rect) {
+            for y in r.y0..r.y1 {
+                let a = (y * W + r.x0) as usize;
+                let b = (y * W + r.x1) as usize;
+                self.fb[self.back][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
+            }
+        }
+        fn scanout_double_buffered(&self) -> bool {
+            true
+        }
+        fn scanout_ready(&self) -> bool {
+            self.pending.is_none()
+        }
+        fn wait_scanout_ready(&mut self) {
+            if let Some((buf, _)) = self.pending.take() {
+                self.front = buf;
+                self.back = 1 - buf;
+            }
+        }
+        fn scanout_poll_late(&mut self) -> bool {
+            let Some((buf, since)) = self.pending else { return false };
+            if self.clock.wrapping_sub(since) < display::FLIP_LATE_MS * 1000 {
+                return false;
+            }
+            self.pending = None;
+            self.front = buf;
+            self.back = 1 - buf;
+            true
+        }
+        fn scanout_wrote(&mut self, r: Rect) {
+            let r = r.intersect(&SCREEN);
+            if r.is_empty() {
+                return;
+            }
+            self.stale[self.back].subtract(r);
+            self.stale[self.front].add(r);
+            self.dirty = true;
+        }
+        fn scanout_commit(&mut self) {
+            if !self.dirty || self.pending.is_some() {
+                return;
+            }
+            let sync = self.stale[self.back].take();
+            for p in sync.rects() {
+                for y in p.y0..p.y1 {
+                    let a = (y * W + p.x0) as usize;
+                    let b = (y * W + p.x1) as usize;
+                    let slice = self.fb[self.front][a..b].to_vec();
+                    self.fb[self.back][a..b].copy_from_slice(&slice);
+                }
+            }
+            self.dirty = false;
+            self.pending = Some((self.back, self.clock));
+        }
+    }
+    impl server::Board for DbBoard {
+        fn now_ns(&mut self) -> u64 {
+            self.now
+        }
+        fn ring_live(&mut self) -> bool {
+            false
+        }
+        fn ring_next(&mut self) -> Option<(i32, i32, bool)> {
+            None
+        }
+        fn sample(&mut self) -> Option<(i32, i32, bool)> {
+            None
+        }
+        fn key_window(&mut self) -> &mut [u8] {
+            &mut self.key_win
+        }
+        fn key_send(&mut self, len: usize) -> u32 {
+            self.key_win[..len].fill(0);
+            let info = server::vfsproto::KeyInfo {
+                state: server::vfsproto::OPEN,
+                pin_set: false,
+                alnum: false,
+                formatted: false,
+                seal: 0,
+                failures: 0,
+                iterations: 0,
+                wait: 0,
+                salt: [0; 16],
+            };
+            info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
+            server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
+            protocol::OK
+        }
+        fn kdf_iterations(&mut self) -> u32 {
+            1
+        }
+    }
+
+    let mut b = DbBoard::new();
+    let mut d = server::Display::new();
+    let open = server::OPEN;
+    let mut sync = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    sync.put_text(b"AppA");
+    sync.data[24..28].copy_from_slice(&(0x8000_0000u32 | (10 * 60)).to_le_bytes());
+
+    assert_eq!(d.call(&mut b, open, sync).op, protocol::OK);
+    assert!(b.pending.is_some());
+    assert!(b.vsync(&mut d));
+    assert_eq!(b.front, 1);
+    let band_a = b.shown()[..(trusted::BAND_H * W) as usize].to_vec();
+    assert!(band_a.iter().any(|&p| p != 0), "status band drawn");
+
+    // Frame 0: full app frame covering rows 0..1600 (band preserves 0..72 on commit).
+    b.fill_open(0, SCREEN, 0xff11_2233);
+    let mut show = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show.arg = (H << 16) | W;
+    show.data[0] = 0;
+    let r = d.call(&mut b, open, show);
+    assert_eq!(r.op, protocol::OK);
+    assert_eq!(r.data[4], 1, "double_buffered flag advertised in SCREEN_SHOW");
+    assert_eq!(r.data[1], 1, "back surface is free for pipelined draw once copied to scanout");
+    assert!(b.pending.is_some());
+    assert!(b.vsync(&mut d));
+    assert_eq!(b.front, 0);
+    assert_eq!(&b.shown()[..(trusted::BAND_H * W) as usize], band_a.as_slice(), "trusted band carried front to back");
+    assert!(b.shown()[(72 * W) as usize..PIXELS].iter().all(|&p| p == 0xff11_2233));
+
+    // Partial update (rows 200..600): back gets 0xff44_5566, rest carried from front; front still clean until VSync.
+    b.fill_open(1, Rect::new(0, 200, W, 600), 0xff44_5566);
+    let mut show1 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 200 << 16);
+    show1.arg = (600 << 16) | W;
+    show1.data[0] = 1;
+    let r1 = d.call(&mut b, open, show1);
+    assert_eq!(r1.op, protocol::OK);
+    assert_eq!(r1.data[1], 1, "copied partial frame leaves opposite Open surface free");
+    assert!(b.pending.is_some());
+    assert_eq!(b.shown()[200 * W as usize], 0xff11_2233, "front untouched while flip pending");
+
+    // Second partial update (rows 800..1000) arriving mid-frame BEFORE VSync: deferred and throttles back surface until VSync drains it.
+    b.fill_open(0, Rect::new(0, 800, W, 1000), 0xff77_8899);
+    let mut show2 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 800 << 16);
+    show2.arg = (1000 << 16) | W;
+    show2.data[0] = 0;
+    let r2 = d.call(&mut b, open, show2);
+    assert_eq!(r2.op, protocol::OK);
+    assert_eq!(r2.data[1], 0, "queued uncopied Open frame throttles until VSync");
+    assert!(b.vsync(&mut d), "first flip completes and chains deferred 800..1000 update");
+    assert_eq!(b.shown()[200 * W as usize], 0xff44_5566);
+    assert_eq!(b.shown()[800 * W as usize], 0xff11_2233, "deferred rows wait for their own VSync");
+    assert_eq!(b.shown()[1500 * W as usize], 0xff11_2233);
+    assert!(b.pending.is_some(), "deferred damage immediately armed for next VSync");
+    let back_after = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_BACK, 0));
+    assert_eq!(back_after.data[1], 1, "VSync drained queued Open frame so back surface is immediately ready again");
+    assert!(b.vsync(&mut d));
+    assert_eq!(b.shown()[800 * W as usize], 0xff77_8899);
+    assert_eq!(b.shown()[200 * W as usize], 0xff44_5566, "previously drawn rows carried front -> back");
+    assert_eq!(b.shown()[1500 * W as usize], 0xff11_2233, "undamaged bottom rows carried front -> back");
+
+    // Partial status band update (0..72) alone carries all app rows front -> back without tearing or starving Open's back surface.
+    let mut sync2 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    sync2.put_text(b"Home");
+    sync2.data[24..28].copy_from_slice(&(0x8000_0000u32 | (11 * 65)).to_le_bytes());
+    assert_eq!(d.call(&mut b, open, sync2).op, protocol::OK);
+    assert!(b.pending.is_some());
+    let back_during_band = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_BACK, 0));
+    assert_eq!(back_during_band.data[1], 1, "band-only VSync flip must never starve Open's back surface");
+    assert!(b.vsync(&mut d));
+    assert!(b.shown()[..(trusted::BAND_H * W) as usize] != band_a, "Home status band updated");
+    assert_eq!(b.shown()[200 * W as usize], 0xff44_5566, "band flip preserved 200..600");
+    assert_eq!(b.shown()[800 * W as usize], 0xff77_8899, "band flip preserved 800..1000");
+    assert_eq!(b.shown()[1500 * W as usize], 0xff11_2233, "band flip preserved bottom rows");
+}
+
+#[test]
+fn multi_touch_routing_gating_and_security_isolation() {
+    struct MtBoard {
+        fb: Vec<u32>,
+        now: u64,
+        key_win: [u8; 4096],
+        next: server::TouchSample,
+    }
+    impl MtBoard {
+        fn new() -> Self {
+            Self {
+                fb: vec![0; PIXELS + TAIL_WORDS],
+                now: 1_000_000_000,
+                key_win: [0; 4096],
+                next: server::TouchSample::default(),
+            }
+        }
+        fn unpack_slots(r: &protocol::Message) -> Vec<(u8, i32, i32, bool, u8, u8)> {
+            let n = (r.arg as usize & 0xff).min(protocol::TOUCH_SLOTS);
+            let text = r.text();
+            (0..n).map(|k| {
+                let b = &text[k * 6..k * 6 + 6];
+                (b[4], u16::from_le_bytes([b[0], b[1]]) as i32, u16::from_le_bytes([b[2], b[3]]) as i32, b[5] & 1 != 0, (b[5] >> 1) & 7, b[5] & 0xf0)
+            }).collect()
+        }
+    }
+    impl Hardware for MtBoard {
+        fn classic_row(&mut self, _: u32, _: usize, _: &mut [u32; CLASSIC_W]) {}
+        fn scanout(&mut self) -> &mut [u32] { &mut self.fb }
+        fn ticks(&mut self) -> u32 { (self.now / 1000) as u32 }
+        fn ticks_per_ms(&mut self) -> u32 { 1000 }
+        fn open_rows(&mut self, _: usize, _: Rect) {}
+        fn glyph(&self, _: u8) -> Option<[u8; 5]> { None }
+    }
+    impl server::Board for MtBoard {
+        fn now_ns(&mut self) -> u64 { self.now }
+        fn ring_live(&mut self) -> bool { false }
+        fn ring_next(&mut self) -> Option<(i32, i32, bool)> { None }
+        fn sample(&mut self) -> Option<(i32, i32, bool)> { Some((self.next.x, self.next.y, self.next.down)) }
+        fn sample_multi(&mut self) -> Option<server::TouchSample> { Some(self.next) }
+        fn key_window(&mut self) -> &mut [u8] { &mut self.key_win }
+        fn key_send(&mut self, len: usize) -> u32 {
+            self.key_win[..len].fill(0);
+            let info = server::vfsproto::KeyInfo {
+                state: server::vfsproto::OPEN,
+                pin_set: false,
+                alnum: false,
+                formatted: false,
+                seal: 0,
+                failures: 0,
+                iterations: 0,
+                wait: 0,
+                salt: [0; 16],
+            };
+            info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
+            server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
+            protocol::OK
+        }
+        fn kdf_iterations(&mut self) -> u32 { 1 }
+    }
+
+    let mut hw = MtBoard::new();
+    let mut d = server::Display::new();
+    let open = server::OPEN;
+    let sync = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    assert_eq!(d.call(&mut hw, open, sync).op, protocol::OK);
+
+    let touch_req = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_TOUCH, protocol::TOUCH_SAMPLE);
+    let slots_req = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_TOUCH_SLOTS, 0);
+
+    // 1. Single-finger touch: ST_MULTI stays 0 (zero extra IPCs), primary slot packed in byte 5.
+    let mut slots = [server::TouchSlot::default(); protocol::TOUCH_SLOTS];
+    slots[0] = server::TouchSlot { id: 3, x: 200, y: 600, ev: 1, p: 0x40, down: true };
+    hw.next = server::TouchSample { x: 200, y: 600, down: true, any_down: true, primary_id: 3, count: 1, slots };
+    let r1 = d.call(&mut hw, open, touch_req);
+    assert_eq!(r1.arg, 1);
+    assert_ne!(r1.value & protocol::ST_DOWN, 0);
+    assert_eq!(r1.value & protocol::ST_MULTI, 0);
+    assert_eq!(r1.data[5], 0x80 | 3);
+
+    // 2. Second finger lands inside client region (and a band touch on id=4 is Dead, never leaked).
+    slots[1] = server::TouchSlot { id: 5, x: 500, y: 900, ev: 1, p: 0x80, down: true };
+    slots[2] = server::TouchSlot { id: 4, x: 300, y: 20, ev: 1, p: 0x20, down: true };
+    hw.next = server::TouchSample { x: 200, y: 600, down: true, any_down: true, primary_id: 3, count: 3, slots };
+    let r2 = d.call(&mut hw, open, touch_req);
+    assert_ne!(r2.value & protocol::ST_MULTI, 0);
+    let s2 = d.call(&mut hw, open, slots_req);
+    assert_eq!(s2.value & protocol::ST_MULTI, 0, "SCREEN_TOUCH_SLOTS clears dirty bit");
+    let got2 = MtBoard::unpack_slots(&s2);
+    assert_eq!(got2, vec![(3, 200, 600, true, 1, 0x40), (5, 500, 900, true, 1, 0x80)]);
+
+    // 3. Primary finger lifts while secondary survives (`2 -> 1`): ST_DOWN & ST_MULTI stay live for surviving slot 5.
+    slots = [server::TouchSlot::default(); protocol::TOUCH_SLOTS];
+    slots[0] = server::TouchSlot { id: 5, x: 540, y: 940, ev: 2, p: 0x80, down: true };
+    slots[1] = server::TouchSlot { id: 3, x: 200, y: 600, ev: 4, p: 0, down: false };
+    hw.next = server::TouchSample { x: 200, y: 600, down: false, any_down: true, primary_id: 0, count: 2, slots };
+    let r3 = d.call(&mut hw, open, touch_req);
+    assert_ne!(r3.value & protocol::ST_DOWN, 0, "any_down keeps ST_DOWN live");
+    assert_ne!(r3.value & protocol::ST_MULTI, 0);
+    assert_eq!(
+        MtBoard::unpack_slots(&d.call(&mut hw, open, slots_req)),
+        vec![(5, 540, 940, true, 2, 0x80), (3, 200, 600, false, 4, 0)]
+    );
+
+    // 4. Surviving finger moves, then lifts (`1 -> 0`): delivers clean release and resets latch.
+    slots = [server::TouchSlot::default(); protocol::TOUCH_SLOTS];
+    slots[0] = server::TouchSlot { id: 5, x: 580, y: 980, ev: 2, p: 0x80, down: true };
+    hw.next = server::TouchSample { x: 200, y: 600, down: false, any_down: true, primary_id: 0, count: 1, slots };
+    let r4 = d.call(&mut hw, open, touch_req);
+    assert_ne!(r4.value & protocol::ST_MULTI, 0);
+    assert_eq!(MtBoard::unpack_slots(&d.call(&mut hw, open, slots_req)), vec![(5, 580, 980, true, 2, 0x80)]);
+
+    slots[0] = server::TouchSlot { id: 5, x: 580, y: 980, ev: 4, p: 0, down: false };
+    hw.next = server::TouchSample { x: 200, y: 600, down: false, any_down: false, primary_id: 0, count: 1, slots };
+    let r5 = d.call(&mut hw, open, touch_req);
+    assert_eq!(r5.value & protocol::ST_DOWN, 0);
+    assert_ne!(r5.value & protocol::ST_MULTI, 0);
+    assert_eq!(MtBoard::unpack_slots(&d.call(&mut hw, open, slots_req)), vec![(5, 580, 980, false, 4, 0)]);
+
+    // 5. Security: while covered by a prompt, zero contacts or flags leak to Open Runtime.
+    let mut prompt = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PROMPT, 1);
+    prompt.arg = 42;
+    prompt.put_text(b"Maps");
+    assert_eq!(d.call(&mut hw, open, prompt).op, protocol::OK);
+    slots[0] = server::TouchSlot { id: 0, x: 200, y: 700, ev: 1, p: 0x50, down: true };
+    slots[1] = server::TouchSlot { id: 1, x: 400, y: 700, ev: 1, p: 0x50, down: true };
+    hw.next = server::TouchSample { x: 200, y: 700, down: true, any_down: true, primary_id: 0, count: 2, slots };
+    let rc = d.call(&mut hw, open, touch_req);
+    assert_eq!(rc.arg, 0);
+    assert_eq!(rc.value & (protocol::ST_DOWN | protocol::ST_MULTI), 0);
+    assert_eq!(MtBoard::unpack_slots(&d.call(&mut hw, open, slots_req)), vec![]);
+}
+
+#[test]
+fn fogona_irq_ring_primary_and_mt_delivery_without_polling_or_dup_down() {
+    use std::collections::VecDeque;
+
+    struct RingBoard {
+        now: u64,
+        screen: Vec<u32>,
+        key_win: [u8; 4096],
+        primary_q: VecDeque<(i32, i32, bool, u8)>,
+        mt_q: VecDeque<server::TouchSample>,
+        sample_calls: usize,
+        liveness_sample: server::TouchSample,
+    }
+    impl RingBoard {
+        fn new() -> Self {
+            Self {
+                now: 1_000_000_000,
+                screen: vec![0; PIXELS + TAIL_WORDS],
+                key_win: [0; 4096],
+                primary_q: VecDeque::new(),
+                mt_q: VecDeque::new(),
+                sample_calls: 0,
+                liveness_sample: server::TouchSample::default(),
+            }
+        }
+        fn unpack_slots(m: &protocol::Message) -> Vec<(u8, i32, i32, bool)> {
+            let n = (m.arg as usize & 0xff).min(protocol::TOUCH_SLOTS);
+            let t = m.text();
+            (0..n).map(|k| {
+                let b = &t[k * 6..k * 6 + 6];
+                (b[4], u16::from_le_bytes([b[0], b[1]]) as i32, u16::from_le_bytes([b[2], b[3]]) as i32, b[5] & 1 != 0)
+            }).collect()
+        }
+    }
+    impl Hardware for RingBoard {
+        fn classic_row(&mut self, _: u32, _: usize, _: &mut [u32; CLASSIC_W]) {}
+        fn scanout(&mut self) -> &mut [u32] { &mut self.screen }
+        fn ticks(&mut self) -> u32 { 0 }
+        fn ticks_per_ms(&mut self) -> u32 { 1000 }
+        fn open_rows(&mut self, _: usize, _: Rect) {}
+        fn glyph(&self, _: u8) -> Option<[u8; 5]> { None }
+    }
+    impl server::Board for RingBoard {
+        fn now_ns(&mut self) -> u64 { self.now }
+        fn ring_live(&mut self) -> bool { true }
+        fn ring_next(&mut self) -> Option<(i32, i32, bool)> {
+            self.primary_q.pop_front().map(|(x, y, d, _)| (x, y, d))
+        }
+        fn ring_next_meta(&mut self) -> Option<(i32, i32, bool, u8)> {
+            self.primary_q.pop_front()
+        }
+        fn ring_mt_next(&mut self) -> Option<server::TouchSample> {
+            self.mt_q.pop_front()
+        }
+        fn sample(&mut self) -> Option<(i32, i32, bool)> {
+            self.sample_calls += 1;
+            Some((self.liveness_sample.x, self.liveness_sample.y, self.liveness_sample.down))
+        }
+        fn sample_multi(&mut self) -> Option<server::TouchSample> {
+            self.sample_calls += 1;
+            Some(self.liveness_sample)
+        }
+        fn key_window(&mut self) -> &mut [u8] { &mut self.key_win }
+        fn key_send(&mut self, len: usize) -> u32 {
+            self.key_win[..len].fill(0);
+            let info = server::vfsproto::KeyInfo {
+                state: server::vfsproto::OPEN,
+                pin_set: false, alnum: false, formatted: false, seal: 0,
+                failures: 0, iterations: 0, wait: 0, salt: [0; 16],
+            };
+            info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
+            server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
+            protocol::OK
+        }
+        fn kdf_iterations(&mut self) -> u32 { 1 }
+    }
+
+    let mut hw = RingBoard::new();
+    let mut d = server::Display::new();
+    let open = server::OPEN;
+    let sync = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    let rs = d.call(&mut hw, open, sync);
+    assert_eq!(rs.op, protocol::OK);
+    assert_ne!(rs.value & protocol::ST_RING, 0);
+
+    // 1. Primary quick tap + 2-finger MT snapshot arrive via IRQ ring; TOUCH_SAMPLE does NOT call sample_multi().
+    let mut slots = [server::TouchSlot::default(); protocol::TOUCH_SLOTS];
+    slots[0] = server::TouchSlot { id: 1, x: 240, y: 800, ev: 1, p: 0x30, down: true };
+    slots[1] = server::TouchSlot { id: 2, x: 520, y: 1100, ev: 1, p: 0x40, down: true };
+    let ms = server::TouchSample { x: 240, y: 800, down: true, any_down: true, primary_id: 1, count: 2, slots };
+    hw.primary_q.push_back((240, 800, true, 0x80 | 1));
+    hw.mt_q.push_back(ms);
+    hw.liveness_sample = ms;
+
+    let touch_poll = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_TOUCH, protocol::TOUCH_SAMPLE);
+    let slots_req = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_TOUCH_SLOTS, 0);
+    let r1 = d.call(&mut hw, open, touch_poll);
+    assert_eq!(r1.arg, 1, "primary report delivered from ring");
+    assert_eq!(r1.data[5], 0x80 | 1, "primary slot metadata preserved through ring");
+    assert_ne!(r1.value & protocol::ST_MULTI, 0, "MT ring sets ST_MULTI");
+    assert_eq!(hw.sample_calls, 0, "ring activity suppresses redundant sample_multi()");
+    assert_eq!(RingBoard::unpack_slots(&d.call(&mut hw, open, slots_req)), vec![(1, 240, 800, true), (2, 520, 1100, true)]);
+
+    // 2. Subsequent 500 ms liveness TOUCH_SAMPLE with same held contact must NOT duplicate DOWN.
+    let r2 = d.call(&mut hw, open, touch_poll);
+    assert_eq!(hw.sample_calls, 1);
+    assert_eq!(r2.arg, 0, "self.sampled was synced from ring so liveness poll emits no dup DOWN");
+
+    // 3. While covered by a prompt, system_touches() drains and discards MT ring entries.
+    let mut prompt = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PROMPT, 1);
+    prompt.arg = 9;
+    prompt.put_text(b"Music");
+    assert_eq!(d.call(&mut hw, open, prompt).op, protocol::OK);
+    hw.primary_q.push_back((300, 900, true, 0x80));
+    hw.mt_q.push_back(ms);
+    assert!(!d.touch_arrived(&mut hw), "covered touch stays in Display");
+    assert!(hw.primary_q.is_empty() && hw.mt_q.is_empty(), "covered tick drains both rings");
+}
+
+#[test]
+fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
+    use scene::Damage;
+
+    struct ZcBoard {
+        fb: [Vec<u32>; 2],
+        open: [Vec<u32>; 2],
+        fb_front: usize,
+        fb_back: usize,
+        fb_pending: Option<(usize, u32)>,
+        fb_dirty: bool,
+        fb_stale: [Damage; 2],
+        zc_hw_active: bool,
+        zc_vig0_buf: usize,
+        zc_target: Option<(Rect, usize)>,
+        zc_dirty: bool,
+        zc_pending: Option<(usize, u32)>,
+        zc_flips: u32,
+        open_rows_calls: usize,
+        blit_open_calls: usize,
+        fb_copy_calls: usize,
+        cleaned_open: Vec<(usize, Rect)>,
+        clock: u32,
+        now: u64,
+        key_win: [u8; 4096],
+        next_tap: Option<(i32, i32, bool)>,
+    }
+    impl ZcBoard {
+        fn new() -> Self {
+            let mut s1 = Damage::new();
+            s1.add(SCREEN);
+            Self {
+                fb: [vec![0; PIXELS + TAIL_WORDS], vec![0; PIXELS + TAIL_WORDS]],
+                open: [vec![0; PIXELS], vec![0; PIXELS]],
+                fb_front: 0,
+                fb_back: 1,
+                fb_pending: None,
+                fb_dirty: false,
+                fb_stale: [Damage::new(), s1],
+                zc_hw_active: false,
+                zc_vig0_buf: 0,
+                zc_target: None,
+                zc_dirty: false,
+                zc_pending: None,
+                zc_flips: 0,
+                open_rows_calls: 0,
+                blit_open_calls: 0,
+                fb_copy_calls: 0,
+                cleaned_open: Vec::new(),
+                clock: 0,
+                now: 1_000_000_000,
+                key_win: [0; 4096],
+                next_tap: None,
+            }
+        }
+        fn fill_open(&mut self, buf: usize, r: Rect, px: u32) {
+            for y in r.y0..r.y1 {
+                let a = (y * W + r.x0) as usize;
+                let b = (y * W + r.x1) as usize;
+                self.open[buf & 1][a..b].fill(px);
+            }
+        }
+        fn shown_pixel(&self, x: u32, y: u32) -> u32 {
+            if self.zc_hw_active && y >= 72 {
+                self.open[self.zc_vig0_buf & 1][(y * W + x) as usize]
+            } else {
+                self.fb[self.fb_front & 1][(y * W + x) as usize]
+            }
+        }
+        fn vsync(&mut self, d: &mut server::Display) -> bool {
+            let fb_done = self.fb_pending.take();
+            let zc_done = self.zc_pending.take();
+            if fb_done.is_none() && zc_done.is_none() {
+                return false;
+            }
+            if let Some((buf, _)) = fb_done {
+                self.fb_front = buf;
+                self.fb_back = 1 - buf;
+            }
+            let mut comp_done = false;
+            if let Some((open_buf, _)) = zc_done {
+                if open_buf != 0xff {
+                    self.zc_vig0_buf = open_buf & 1;
+                    comp_done = d.comp.frame_done(self, false);
+                }
+                self.zc_flips += 1;
+            }
+            if !comp_done {
+                d.comp.flips = d.comp.flips.wrapping_add(1);
+            }
+            d.tick(self);
+            true
+        }
+    }
+    impl Hardware for ZcBoard {
+        fn classic_row(&mut self, _: u32, _: usize, _: &mut [u32; CLASSIC_W]) {}
+        fn scanout(&mut self) -> &mut [u32] {
+            &mut self.fb[self.fb_back & 1]
+        }
+        fn ticks(&mut self) -> u32 {
+            self.clock
+        }
+        fn ticks_per_ms(&mut self) -> u32 {
+            1000
+        }
+        fn open_rows(&mut self, buf: usize, r: Rect) {
+            self.open_rows_calls += 1;
+            let dst = self.fb_back & 1;
+            for y in r.y0..r.y1 {
+                let a = (y * W + r.x0) as usize;
+                let b = (y * W + r.x1) as usize;
+                self.fb[dst][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
+            }
+        }
+        fn blit_open(&mut self, buf: usize, r: Rect) -> bool {
+            self.blit_open_calls += 1;
+            let dst = self.fb_back & 1;
+            for y in r.y0..r.y1 {
+                let a = (y * W + r.x0) as usize;
+                let b = (y * W + r.x1) as usize;
+                self.fb[dst][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
+            }
+            true
+        }
+        fn glyph(&self, c: u8) -> Option<[u8; 5]> {
+            (c != b' ').then_some([0x7f; 5])
+        }
+        fn has_open_layer(&mut self) -> bool {
+            true
+        }
+        fn open_layer_shadow_latched(&self) -> bool {
+            true
+        }
+        fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
+            match rows {
+                Some(r) => {
+                    let want = Some((r, buf & 1));
+                    if !self.zc_hw_active || self.zc_target != want {
+                        self.zc_target = want;
+                        self.zc_dirty = true;
+                    }
+                    true
+                }
+                None => {
+                    self.wait_scanout_ready();
+                    if self.zc_hw_active || self.zc_target.is_some() {
+                        self.zc_target = None;
+                        self.zc_dirty = true;
+                    }
+                    true
+                }
+            }
+        }
+        fn clean_open(&mut self, buf: usize, r: Rect) {
+            self.cleaned_open.push((buf & 1, r));
+        }
+        fn scanout_double_buffered(&self) -> bool {
+            true
+        }
+        fn scanout_ready(&self) -> bool {
+            self.fb_pending.is_none() && self.zc_pending.is_none()
+        }
+        fn wait_scanout_ready(&mut self) {
+            if let Some((buf, _)) = self.fb_pending.take() {
+                self.fb_front = buf;
+                self.fb_back = 1 - buf;
+            }
+            if let Some((open_buf, _)) = self.zc_pending.take() {
+                if open_buf != 0xff {
+                    self.zc_vig0_buf = open_buf & 1;
+                }
+            }
+        }
+        fn scanout_wrote(&mut self, r: Rect) {
+            let r = r.intersect(&SCREEN);
+            if r.is_empty() {
+                return;
+            }
+            self.fb_stale[self.fb_back & 1].subtract(r);
+            self.fb_stale[self.fb_front & 1].add(r);
+            self.fb_dirty = true;
+        }
+        fn scanout_commit(&mut self) {
+            if self.fb_pending.is_some() || self.zc_pending.is_some() || (!self.fb_dirty && !self.zc_dirty) {
+                return;
+            }
+            let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+            if let Some((rows, open_buf)) = self.zc_target {
+                let fb_update = self.fb_dirty;
+                if fb_update {
+                    let band_rect = Rect::new(0, 0, W, rows.y0);
+                    let mut band_sync = Damage::new();
+                    for piece in self.fb_stale[back].rects() {
+                        let hit = piece.intersect(&band_rect);
+                        if !hit.is_empty() {
+                            band_sync.add(hit);
+                        }
+                    }
+                    self.fb_stale[back].subtract(band_rect);
+                    for p in band_sync.rects() {
+                        self.fb_copy_calls += 1;
+                        for y in p.y0..p.y1 {
+                            let a = (y * W + p.x0) as usize;
+                            let b = (y * W + p.x1) as usize;
+                            let slice = self.fb[front][a..b].to_vec();
+                            self.fb[back][a..b].copy_from_slice(&slice);
+                        }
+                    }
+                    self.fb_dirty = false;
+                }
+                let zc_update = self.zc_dirty;
+                self.zc_dirty = false;
+                if !self.zc_hw_active {
+                    self.zc_hw_active = true;
+                    self.zc_pending = Some((open_buf & 1, self.clock));
+                    if fb_update {
+                        self.fb_pending = Some((back, self.clock));
+                    }
+                } else {
+                    if zc_update {
+                        self.zc_pending = Some((open_buf & 1, self.clock));
+                    }
+                    if fb_update {
+                        self.fb_pending = Some((back, self.clock));
+                    }
+                }
+                return;
+            }
+            let fb_update = self.fb_dirty;
+            if fb_update {
+                let sync = self.fb_stale[back].take();
+                for p in sync.rects() {
+                    self.fb_copy_calls += 1;
+                    for y in p.y0..p.y1 {
+                        let a = (y * W + p.x0) as usize;
+                        let b = (y * W + p.x1) as usize;
+                        let slice = self.fb[front][a..b].to_vec();
+                        self.fb[back][a..b].copy_from_slice(&slice);
+                    }
+                }
+                self.fb_dirty = false;
+            }
+            self.zc_dirty = false;
+            if self.zc_hw_active {
+                self.zc_hw_active = false;
+                if fb_update {
+                    self.fb_pending = Some((back, self.clock));
+                } else {
+                    self.zc_pending = Some((0xff, self.clock));
+                }
+            } else if fb_update {
+                self.fb_pending = Some((back, self.clock));
+            }
+        }
+    }
+    impl server::Board for ZcBoard {
+        fn now_ns(&mut self) -> u64 { self.now }
+        fn ring_live(&mut self) -> bool { false }
+        fn ring_next(&mut self) -> Option<(i32, i32, bool)> { None }
+        fn sample(&mut self) -> Option<(i32, i32, bool)> { self.next_tap }
+        fn key_window(&mut self) -> &mut [u8] { &mut self.key_win }
+        fn key_send(&mut self, len: usize) -> u32 {
+            self.key_win[..len].fill(0);
+            let info = server::vfsproto::KeyInfo {
+                state: server::vfsproto::OPEN,
+                pin_set: false, alnum: false, formatted: false, seal: 0,
+                failures: 0, iterations: 0, wait: 0, salt: [0; 16],
+            };
+            info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
+            server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
+            protocol::OK
+        }
+        fn kdf_iterations(&mut self) -> u32 { 1 }
+    }
+
+    let mut b = ZcBoard::new();
+    let mut d = server::Display::new();
+    let open = server::OPEN;
+    let mut sync = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    sync.put_text(b"Scroll");
+    sync.data[24..28].copy_from_slice(&(0x8000_0000u32 | (10 * 60)).to_le_bytes());
+    assert_eq!(d.call(&mut b, open, sync).op, protocol::OK);
+    assert!(b.vsync(&mut d));
+    let band_pixel = b.shown_pixel(5, 40);
+
+    // 1. Frame 0 enters zero-copy dual-pipe mode with ZERO GPU blits / row copies.
+    b.fill_open(0, SCREEN, 0xff11_2233);
+    let mut show0 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show0.arg = (H << 16) | W;
+    show0.data[0] = 0;
+    let r0 = d.call(&mut b, open, show0);
+    assert_eq!(r0.op, protocol::OK);
+    assert_eq!(r0.data[2], 1, "hardware layer advertised");
+    assert_eq!(r0.data[4], 1, "double_buffered advertised");
+    assert!(b.vsync(&mut d));
+    assert!(b.zc_hw_active, "dual-pipe VIG0+DMA0 active");
+    assert_eq!(b.open_rows_calls, 0);
+    assert_eq!(b.blit_open_calls, 0);
+    assert_eq!(b.shown_pixel(360, 800), 0xff11_2233);
+    assert_eq!(b.shown_pixel(5, 40), band_pixel, "DMA0 keeps the trusted band intact");
+
+    // 2. Partial scroll (rows 200..1500) on buf 1: cleans ONLY dirty rows, 0 GPU blits, 0 DMA0 flips!
+    b.cleaned_open.clear();
+    let fb_copies_before = b.fb_copy_calls;
+    let flips_before = d.comp.flips;
+    b.fill_open(1, SCREEN, 0xff11_2233);
+    b.fill_open(1, Rect::new(0, 200, W, 1500), 0xff44_5566);
+    let mut show1 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 200 << 16);
+    show1.arg = (1500 << 16) | W;
+    show1.data[0] = 1;
+    let r1 = d.call(&mut b, open, show1);
+    assert_eq!(r1.op, protocol::OK);
+    assert_eq!(r1.data[1], 0, "buf 0 still scanned by VIG0 until VSync");
+    assert!(b.zc_pending.is_some(), "VIG0 flip armed");
+    assert!(b.fb_pending.is_none(), "DMA0 untouched when band 0..72 unchanged");
+    assert_eq!(b.cleaned_open, vec![(1, Rect::new(0, 200, W, 1500))]);
+    assert_eq!(b.open_rows_calls, 0);
+    assert_eq!(b.blit_open_calls, 0);
+    assert_eq!(b.fb_copy_calls, fb_copies_before);
+    assert_eq!(b.shown_pixel(360, 800), 0xff11_2233, "old front intact before VSync");
+    assert!(b.vsync(&mut d));
+    assert_eq!(d.comp.flips, flips_before + 1, "single flip counted");
+    assert_eq!(b.shown_pixel(360, 800), 0xff44_5566, "VIG0 flipped to buf 1 on VSync");
+    let back1 = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_BACK, 0));
+    assert_eq!((back1.data[0], back1.data[1]), (0, 1), "buf 0 immediately free after VSync");
+
+    // 3. Full-screen scroll (0..1600) on buf 0: atomic VIG0 + DMA0 flip on ONE VSync, 0 GPU blits!
+    b.cleaned_open.clear();
+    let flips_before2 = d.comp.flips;
+    b.fill_open(0, SCREEN, 0xff77_8899);
+    let mut show2 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show2.arg = (H << 16) | W;
+    show2.data[0] = 0;
+    assert_eq!(d.call(&mut b, open, show2).op, protocol::OK);
+    assert_eq!(b.cleaned_open, vec![(0, Rect::new(0, 72, W, H))]);
+    assert_eq!(b.open_rows_calls, 0);
+    assert_eq!(b.blit_open_calls, 0);
+    assert_eq!(b.fb_copy_calls, fb_copies_before);
+    assert!(b.vsync(&mut d));
+    assert_eq!(d.comp.flips, flips_before2 + 1, "dual VIG0+DMA0 flip counted once");
+    assert_eq!(b.shown_pixel(360, 800), 0xff77_8899);
+    assert_eq!(b.shown_pixel(5, 40), band_pixel, "DMA0 keeps the trusted band intact");
+
+    // 4. Band-only update on DMA0 never starves OpenRT's back surface, and concurrent SHOW chains cleanly.
+    let mut sync2 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    sync2.put_text(b"Scroll2");
+    sync2.data[24..28].copy_from_slice(&(0x8000_0000u32 | (11 * 65)).to_le_bytes());
+    assert_eq!(d.call(&mut b, open, sync2).op, protocol::OK);
+    assert!(b.fb_pending.is_some() && b.zc_pending.is_none());
+    let back_during_band = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_BACK, 0));
+    assert_eq!(back_during_band.data[1], 1, "DMA0-only band flip must not starve OpenRT");
+    // Concurrent SHOW arrives before band VSync finishes: defers to next VSync cleanly.
+    b.fill_open(1, SCREEN, 0xffaa_bbcc);
+    let mut show3 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show3.arg = (H << 16) | W;
+    show3.data[0] = 1;
+    let r3 = d.call(&mut b, open, show3);
+    assert_eq!(r3.op, protocol::OK);
+    assert_eq!(r3.data[1], 0);
+    assert!(b.vsync(&mut d), "VSync 1 completes DMA0 band flip and arms deferred buf 1");
+    assert_eq!(b.shown_pixel(360, 800), 0xff77_8899, "deferred buf 1 waits for its own VSync");
+    assert!(b.zc_pending.is_some(), "deferred buf 1 immediately armed for VSync 2");
+    assert!(b.vsync(&mut d), "VSync 2 latches buf 1");
+    assert_eq!(b.shown_pixel(360, 800), 0xffaa_bbcc);
+    assert_eq!(b.blit_open_calls, 0, "entire steady-state scroll used 0 GPU blits");
+
+    // 5. App -> Prompt (Covered) -> App cleanly exits and re-enters dual-pipe mode.
+    let mut prompt = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PROMPT, 1);
+    prompt.arg = 77;
+    prompt.put_text(b"Camera");
+    assert_eq!(d.call(&mut b, open, prompt).op, protocol::OK);
+    assert!(!b.zc_hw_active, "Covered prompt transitions back to single-pipe SCANOUT");
+    assert_eq!(b.blit_open_calls, 1, "one background copy on layer->covered prompt transition");
+    assert!(b.vsync(&mut d));
+    assert_eq!(b.shown_pixel(10, 100), 0xffaa_bbcc, "copied app background surrounds prompt");
+    assert_ne!(b.shown_pixel(360, trusted::PROMPT_Y + 40), 0xffaa_bbcc, "trusted prompt visible over app");
+    // Dismiss prompt by tapping Deny (center of trusted::prompt_rect(DENY)) after QUIET_NS.
+    let [bx, by, bw, bh] = trusted::prompt_rect(trusted::DENY);
+    let (tx, ty) = ((bx + bw / 2) as i32, (by + bh / 2) as i32);
+    b.now += 1_000_000_000;
+    b.next_tap = Some((tx, ty, true));
+    d.tick(&mut b);
+    let _ = b.vsync(&mut d);
+    b.now += 50_000_000;
+    b.next_tap = Some((tx, ty, false));
+    d.tick(&mut b);
+    let _ = b.vsync(&mut d);
+    assert!(b.zc_hw_active, "returning to Mode::App re-enables zero-copy dual-pipe mode");
+    assert_eq!(b.shown_pixel(360, 800), 0xffaa_bbcc);
+}

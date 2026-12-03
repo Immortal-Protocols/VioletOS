@@ -40,7 +40,23 @@ An app gets only its own `/data`, the screen and touch unless it says what else 
 caps: net audio-out
 ```
 
-The words: `net` (the internet: sockets, HTTP, name lookups), `audio-out` (`/dev/violet/audio`, sounds), `mic` (`/dev/violet/mic`), `camera` (`/dev/violet/camera`), `bluetooth` (`/dev/violet/bluetooth`, Bluetooth LE: below). Raw HCI (`hci`) is only for the phone's own apps: an app you build cannot have it. List only what the app uses; an unknown word fails the build. The phone asks the user the first time the app uses `net`, `mic`, `camera` or `bluetooth`; until the user allows it the call fails at once (a permission error, it does not wait), so ask first and wait for the answer (Python: `violet.ask("net")`, True if allowed; Rust: write `consent net` to `/dev/violet/sys` and read `allow`, `deny` or `pending` until it is not `pending`), and handle a no on screen instead of crashing. A new install of the same name is asked again. `./build` adds the manifest to the end of the program it writes.
+The words: `net` (the internet: sockets, HTTP, name lookups), `audio-out` (`/dev/violet/audio`, sounds), `mic` (`/dev/violet/mic`), `camera` (`/dev/violet/camera`), `bluetooth` (`/dev/violet/bluetooth`, Bluetooth LE: below), `llm` (`/dev/violet/agent`: ask the paired Mac's model, below). Raw HCI (`hci`) is only for the phone's own apps: an app you build cannot have it. List only what the app uses; an unknown word fails the build. The phone asks the user the first time the app uses `net`, `mic`, `camera`, `bluetooth` or `llm`; until the user allows it the call fails at once (a permission error, it does not wait), so ask first and wait for the answer (Python: `violet.ask("net")`, True if allowed; Rust: write `consent net` to `/dev/violet/sys` and read `allow`, `deny` or `pending` until it is not `pending`), and handle a no on screen instead of crashing. A new install of the same name is asked again. `./build` adds the manifest to the end of the program it writes.
+
+### The paired Mac's model (`caps: llm`)
+
+An app can ask the model on the paired Mac (the one that builds apps) a question, to read photos or to fill in structured data, such as macronutrients from a meal's description. Ask `violet.ask("llm")` (Rust: `consent llm`) first, show a waiting state (answers take seconds, longer with photos), and handle failure on screen: the phone may be away from the Mac.
+
+```python
+MACROS = {"type": "object", "required": ["kcal", "protein_g", "carbs_g", "fat_g"],
+          "properties": {k: {"type": "number"} for k in ("kcal", "protein_g", "carbs_g", "fat_g")}}
+try:
+    meal = violet.llm("2 eggs and toast with butter", schema=MACROS)   # a dict matching MACROS
+    what = violet.llm("What food is this?", images=[jpeg_bytes])       # text; or (w, h, rgb_bytes)
+except violet.AgentError as e:                                         # e.code: offline, unavailable, denied, busy, ...
+    show(e.message)
+```
+
+Rust: `violet::agent::Ask::new("2 eggs").schema(MACROS_JSON).send()` gives an `Answer` with `text` and `json` (`violet::agent::Json`: `get`, `as_f64`, `as_str`); `.image(violet::agent::Image::Rgb { width, height, data })` adds a camera frame. Keep images small (a few hundred KB at most).
 
 ### Bluetooth LE (`caps: bluetooth`)
 

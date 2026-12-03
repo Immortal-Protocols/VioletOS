@@ -197,6 +197,7 @@ pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
         "hci" => Ok(Some(Cap::Hci)),
         "bluetooth" => Ok(Some(Cap::Bluetooth)),
         "bio" => Ok(Some(Cap::Biometrics)),
+        "agent" => Ok(Some(Cap::Llm)),
         _ => Err(()),
     }
 }
@@ -264,6 +265,9 @@ pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Res
         // Music and Agent exchange /tmp/.locomo.*).
         let name = rest.split('/').next().unwrap_or("");
         return if !name.starts_with('.') || image && profile.tmp.iter().any(|t| covers(t, name)) { Ok(()) } else { Err(ENOENT) };
+    }
+    if path == "/data/.publish-code" {
+        return if image && owner == "agent" && !write { Ok(()) } else { Err(ENOENT) };
     }
     if let Some(rest) = path.strip_prefix("/data/") {
         let name = rest.split('/').next().unwrap_or("");

@@ -366,8 +366,12 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # handset's panel firmware is outside its catalog) it is built
                 # for speed (opt-level=s; tools/loop_bench.py measures it).
                 "-Copt-level=s" if name == "open" and arch == "aarch64" and target in ("qemu", "moto") else
+                # On fogona the drivers that wait on a bus are too (the fingerprint sensor, the
+                # power chip, the touch controller): with the screen's timing and multi-touch the
+                # catalog passed its window (December 3, 2026). Display and audio stay at s.
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
-                or (arch == "aarch64" and target == "moto") else "-Copt-level=s",
+                or (arch == "aarch64" and target == "moto")
+                or (target == "fogona" and name in ("fingerprint", "power", "touch")) else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
@@ -405,16 +409,16 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
                 *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage", "display") else []),
-                # The Moto G Play 2024's beam (targets/moto-g-play-2024/intf_beam.rs): the Open
-                # Runtime holds presents for it and Display reads it (`scan_line`), from the DSI
-                # timing engine's page, which the supervisor maps under the same switch
-                # (FOGONA_BEAM, targets/moto-g-play-2024/build.py). VIOLET_FOGONA_BEAM=0: neither.
+                # The Moto G Play 2024's screen timing. By default the panel's beam (Faceplate round
+                # four, targets/moto-g-play-2024/intf_beam.rs): one scanout buffer, the Open Runtime
+                # holding presents for the scan line and Display writing behind it, from MDSS
+                # INTF_1's line counter (the supervisor turns it on and maps its page). With
+                # VIOLET_FOGONA_FLIP=1 the page flips of PR 148 instead: two scanout buffers and the
+                # zero-copy layer flipped on the panel's VSync (services/display/process.rs). On the
+                # phone (December 3, 2026) the beam ran the opens and closes at 16.5 ms a frame, none
+                # over 17.3 ms; the flips at 17-18 ms with frames of 30 ms, to be tuned.
                 *(["--cfg", "fogona_beam"] if target == "fogona" and name in ("open", "display")
-                  and os.environ.get("VIOLET_FOGONA_BEAM") != "0" else []),
-                # Display's scanout mapped cached, Display cleaning what it writes (the supervisor's
-                # FOGONA_CACHED_SCANOUT, the same switch). VIOLET_FOGONA_CACHED_SCANOUT=0: Device memory.
-                *(["--cfg", "fogona_cached_scanout"] if target == "fogona" and name == "display"
-                  and os.environ.get("VIOLET_FOGONA_CACHED_SCANOUT") != "0" else []),
+                  and os.environ.get("VIOLET_FOGONA_FLIP") != "1" else []),
                 # The app's own pixels reach the top of the glass and Display prints the band over
                 # them (system/compositor/server.rs `over_app`): the handset, and the emulator when
                 # it is to look like the handset (tools/sim.py sets VIOLET_PHONE_BAND=1).

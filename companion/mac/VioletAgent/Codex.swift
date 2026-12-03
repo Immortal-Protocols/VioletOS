@@ -56,6 +56,8 @@ final class Codex {
     private let instructions: String
     private let tools: [[String: Any]]
     var onStop: () -> Void = {}
+    /// A question asked with `ask`: its last message, and who hears the answer.
+    private var asking: (reply: String?, done: (String?, String?) -> Void)?
     var trialRepo: URL?
     private let sandbox: String
     private let effort: String
@@ -123,6 +125,9 @@ final class Codex {
                 let pending = self.pending
                 self.pending.removeAll()
                 for reply in pending.values { reply(nil, "Codex stopped") }
+                let asked = self.asking
+                self.asking = nil
+                asked?.done(nil, "Codex stopped")
             }
         }
         do { try p.run() } catch { return ready("Could not start Codex: \(error.localizedDescription)") }
@@ -182,6 +187,35 @@ final class Codex {
             self.thread = (r?["thread"] as? [String: Any])?["id"] as? String
             self.onLog("Codex \(self.label): \(self.model), \(self.tier), \(self.sandbox)")
             ready(self.thread == nil ? "Codex did not start a thread" : nil)
+        }
+    }
+
+    /// One question on a fresh ephemeral thread (phone apps' requests,
+    /// AppModel.swift): the final message, or an error. `schema` constrains
+    /// the final message (the turn's outputSchema). One at a time.
+    func ask(_ input: [[String: Any]], schema: [String: Any]?, done: @escaping (String?, String?) -> Void) {
+        var params: [String: Any] = [
+            "cwd": workspace.path, "approvalPolicy": "never", "sandbox": sandbox, "ephemeral": true,
+            "model": model, "serviceTier": tier, "developerInstructions": instructions,
+        ]
+        if model == LocalCodexProvider.model { params["modelProvider"] = "violet_local" }
+        call("thread/start", params) { [weak self] r, err in
+            guard let self else { return }
+            guard err == nil, let id = (r?["thread"] as? [String: Any])?["id"] as? String else { return done(nil, err ?? "Codex did not start a thread") }
+            self.thread = id
+            self.asking = (nil, done)
+            var turn: [String: Any] = ["threadId": id, "input": input, "effort": self.effort, "serviceTierForTurn": self.tier]
+            if let schema { turn["outputSchema"] = schema }
+            self.call("turn/start", turn) { [weak self] r, err in
+                guard let self else { return }
+                if let err {
+                    let asked = self.asking
+                    self.asking = nil
+                    asked?.done(nil, err)
+                } else if let t = (r?["turn"] as? [String: Any])?["id"] as? String {
+                    self.activeTurn = t
+                }
+            }
         }
     }
 
@@ -280,6 +314,7 @@ final class Codex {
             if let item = p["item"] as? [String: Any], item["type"] as? String == "agentMessage",
                let id = item["id"] as? String, let text = item["text"] as? String {
                 onMessage(id, text)
+                if asking != nil { asking?.reply = text }
             }
         case "turn/started":
             if let t = (p["turn"] as? [String: Any])?["id"] as? String { activeTurn = t }
@@ -287,6 +322,11 @@ final class Codex {
             activeTurn = nil
             onActivity("idle")
             let status = (p["turn"] as? [String: Any])?["status"] as? String ?? "completed"
+            if let asked = asking {
+                asking = nil
+                asked.done(status == "completed" ? asked.reply : nil, status == "completed" ? nil : "The turn \(status).")
+                return
+            }
             onTurnEnd(status == "completed")
         default:
             break

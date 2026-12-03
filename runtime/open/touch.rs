@@ -14,8 +14,19 @@ use crate::protocol::*;
 /// A report as Display hands it over: x, y, down, and `cancel`: a lift Display owes this process
 /// for a contact it took away under it (the agent's liquid covering its rows: server.rs
 /// `lift_owed`). That is not the finger's release, and nothing is decided by it (device.rs
-/// `touch_lost`): a window held from the bottom edge goes back, never home.
-pub type Report = (i32, i32, bool, bool);
+/// `touch_lost`): a window held from the bottom edge goes back, never home. Last, the primary
+/// contact's multi-touch slot, where Display names it.
+pub type Report = (i32, i32, bool, bool, Option<u8>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MultiSlot {
+    pub id: u8,
+    pub x: i32,
+    pub y: i32,
+    pub down: bool,
+    pub ev: u8,
+    pub p: u8,
+}
 
 #[derive(Default)]
 pub struct Ring {
@@ -23,6 +34,8 @@ pub struct Ring {
     live: bool,
     /// A finger is on the glass (as Display last said).
     pub down: bool,
+    /// Display says multi-touch slots are active or transitioning.
+    pub multi: bool,
     /// When the last report arrived.
     pub last_ns: u64,
     /// When Touch was last asked to sample (the watchdog's liveness poll).
@@ -36,15 +49,20 @@ impl Ring {
         self.live
     }
 
+    fn note_status(&mut self, value: u32) {
+        super::trusted_ui::note_word(value);
+        self.live = value & ST_RING != 0;
+        self.down = value & ST_DOWN != 0;
+        self.multi = value & ST_MULTI != 0;
+    }
+
     /// The reports Display has for this process (`sample`: and the
-    /// controller's state now), in order: x, y, down, cancel (`Report`).
+    /// controller's state now), in order: x, y, down, cancel, primary slot (`Report`).
     pub fn take(&mut self, sample: bool) -> ([Report; TOUCH_REPORTS], usize) {
-        let mut out = [(0, 0, false, false); TOUCH_REPORTS];
+        let mut out = [(0, 0, false, false, None); TOUCH_REPORTS];
         let r = Message::new(EXECUTE, SCREEN_TOUCH, sample as u32 * TOUCH_SAMPLE).call(sys::SLOT_DISPLAY);
-        super::trusted_ui::note_word(r.value);
         self.signalled = false;
-        self.live = r.value & ST_RING != 0;
-        self.down = r.value & ST_DOWN != 0;
+        self.note_status(r.value);
         if sample {
             self.polled_ns = sys::now_ns();
         }
@@ -55,8 +73,37 @@ impl Ring {
         let n = (r.arg as usize).min(TOUCH_REPORTS);
         for (k, o) in out.iter_mut().enumerate().take(n) {
             let b = &text[k * 6..k * 6 + 6];
-            // (b[5]: 1 on a lift Display owes for a contact it cancelled; 0 from older Displays)
-            *o = (u16::from_le_bytes([b[0], b[1]]) as i32, u16::from_le_bytes([b[2], b[3]]) as i32, b[4] != 0, b[4] == 0 && b[5] != 0);
+            // (b[5]: protocol.rs REPORT_CANCELLED; 0x80 | slot, the primary contact's slot)
+            let slot_id = (b[5] & 0x80 != 0).then_some(b[5] & 0x0f);
+            *o = (u16::from_le_bytes([b[0], b[1]]) as i32, u16::from_le_bytes([b[2], b[3]]) as i32, b[4] != 0, b[4] == 0 && b[5] & REPORT_CANCELLED != 0, slot_id);
+        }
+        if n > 0 {
+            self.last_ns = sys::now_ns();
+        }
+        (out, n)
+    }
+
+    /// Fetch cached Open-owned multi-touch slots from Display (only called when `self.multi` is true;
+    /// zero extra controller SPI reads).
+    pub fn take_slots(&mut self) -> ([MultiSlot; TOUCH_SLOTS], usize) {
+        let mut out = [MultiSlot::default(); TOUCH_SLOTS];
+        let r = Message::new(EXECUTE, SCREEN_TOUCH_SLOTS, 0).call(sys::SLOT_DISPLAY);
+        self.note_status(r.value);
+        if r.op != OK {
+            return (out, 0);
+        }
+        let text = r.text();
+        let n = (r.arg as usize & 0xff).min(TOUCH_SLOTS);
+        for (k, o) in out.iter_mut().enumerate().take(n) {
+            let b = &text[k * 6..k * 6 + 6];
+            *o = MultiSlot {
+                x: u16::from_le_bytes([b[0], b[1]]) as i32,
+                y: u16::from_le_bytes([b[2], b[3]]) as i32,
+                id: b[4],
+                down: b[5] & 1 != 0,
+                ev: (b[5] >> 1) & 7,
+                p: b[5] & 0xf0,
+            };
         }
         if n > 0 {
             self.last_ns = sys::now_ns();

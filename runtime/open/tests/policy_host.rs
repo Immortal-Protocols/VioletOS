@@ -62,6 +62,15 @@ fn manifests_parse_and_never_widen() {
 }
 
 #[test]
+fn only_the_shipped_agent_reads_the_publisher_code() {
+    let code = "/data/.publish-code";
+    assert!(reach("agent", &image("caps: system"), "/", code, false).is_ok());
+    assert!(reach("agent", &image("caps: system"), "/", code, true).is_err());
+    assert!(reach("agent", &installed("caps: system"), "/", code, false).is_err());
+    assert!(reach("notes", &image("data: .publish-code"), "/", code, false).is_err());
+}
+
+#[test]
 fn cap_bits_match_the_trusted_ui() {
     assert_eq!(Cap::InstallApps.bit(), 1 << 9);
     // sysui.rs Cap: NET 1<<0, MIC 1<<2, BLUETOOTH 1<<3, CAMERA 1<<4, HCI 1<<5.

@@ -1,6 +1,7 @@
 //! A small library for VioletOS open apps written in Rust: the /dev/violet
 //! devices as ordinary Linux files (runtime/open/abi.rs), drawing on a
 //! 720x1600 canvas, text in the Go fonts, and HTTPS with rustls.
+pub mod agent;
 pub mod camera;
 pub mod canvas;
 pub mod compositor;
@@ -21,7 +22,7 @@ pub mod wifi;
 
 pub use canvas::{mix, rgb, Canvas, Color, Rect};
 pub use compositor::Compositor;
-pub use device::{events, fields, home, log, sys, Event, Events, Screen, H, W};
+pub use device::{events, enable_multitouch, fields, home, log, sys, Event, Events, Pinch, PinchEvent, Screen, H, MT_DOWN, MT_MOVE, MT_UP, W};
 pub use haptic::haptic;
 pub use text::{Face, Fonts};
 

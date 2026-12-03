@@ -403,19 +403,33 @@ impl Space {
         Ok(())
     }
 
+    /// Delete a page's mapping capability and return whether its frame holds a ledger claim.
+    fn release_page_cap(k: &mut Kernel, pool: &mut Pool, page: &Page) -> bool {
+        sys::delete(page.cap);
+        k.release(page.cap);
+        if page.shared {
+            give_shared(pool, page.pool);
+            return false;
+        }
+        true
+    }
+
+    /// Return an owned frame to the pool after releasing its ledger claim.
+    fn return_owned_page(&mut self, pool: &mut Pool, page: &Page) {
+        if page.owned {
+            self.owned -= 1;
+            self.family.set(self.family.get() - 1);
+            give(pool, page.pool);
+        }
+    }
+
     fn unmap_page(&mut self, k: &mut Kernel, pool: &mut Pool, p: u64) {
         if let Some(page) = self.pages.remove(&p) {
-            sys::delete(page.cap);
-            k.release(page.cap);
+            let claimed = Self::release_page_cap(k, pool, &page);
             self.retire_table(p << PAGE_BITS);
-            if page.shared {
-                return give_shared(pool, page.pool);
-            }
-            ledger().release(self.pd, page.pool);
-            if page.owned {
-                self.owned -= 1;
-                self.family.set(self.family.get() - 1);
-                give(pool, page.pool);
+            if claimed {
+                ledger().release(self.pd, page.pool);
+                self.return_owned_page(pool, &page);
             }
         }
     }
@@ -872,12 +886,16 @@ impl Space {
         vma::merge(&mut self.vmas);
     }
 
-    /// Release every page. Kernel objects go when the caller revokes `untyped`.
+    /// Release every page linearly without rebalancing `self.pages` per entry.
+    /// Kernel objects go when the caller revokes `untyped`.
     /// Nothing is allocated: an app's end must not need the heap (a list of
     /// its pages, tens of thousands for a browser, did).
     pub fn destroy(&mut self, k: &mut Kernel, pool: &mut Pool) {
-        while let Some(&p) = self.pages.keys().next() {
-            self.unmap_page(k, pool, p);
+        for (_, page) in core::mem::take(&mut self.pages) {
+            if Self::release_page_cap(k, pool, &page) {
+                ledger().release(self.pd, page.pool);
+                self.return_owned_page(pool, &page);
+            }
         }
         self.vmas.clear();
     }

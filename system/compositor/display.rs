@@ -81,6 +81,12 @@ pub trait Hardware {
     fn open_layer(&mut self, _rows: Option<Rect>, _buf: usize) -> bool {
         false
     }
+    /// Whether `open_layer` stages shadow registers latched atomically on the
+    /// next VSync by `scanout_commit` (Fogona MDSS DPU) rather than taking
+    /// effect immediately after `frame_done` (Moto DISP_OVL0).
+    fn open_layer_shadow_latched(&self) -> bool {
+        false
+    }
     /// Rectangle `r` of the Open Runtime's surface `buf` (mapped cached) back
     /// to memory, where the layer reads it.
     fn clean_open(&mut self, _buf: usize, _r: Rect) {}
@@ -105,6 +111,28 @@ pub trait Hardware {
             blit::copy(d, px);
         }
     }
+    /// Whether hardware scanout uses page-flipped double buffering (`true` = Fogona MDSS).
+    fn scanout_double_buffered(&self) -> bool {
+        false
+    }
+    /// Whether the back scanout buffer is free to accept new pixels right now.
+    fn scanout_ready(&self) -> bool {
+        true
+    }
+    /// Block briefly until any pending scanout flip completes (only for synchronous clear/classic).
+    fn wait_scanout_ready(&mut self) {}
+    /// Complete an overdue double-buffered scanout flip if VSync IRQ was delayed.
+    fn scanout_poll_late(&mut self) -> bool {
+        false
+    }
+    /// Record rectangle `r` as freshly overwritten in the current back scanout buffer.
+    fn scanout_wrote(&mut self, _r: Rect) {}
+    /// Sync any remaining stale regions from front -> back and arm MDSS VSync flip.
+    fn scanout_commit(&mut self) {}
+    /// Bring the back buffer up to the front one wherever it is stale, before what is drawn
+    /// over it reads it back (the band's ink, the liquid pouring over what is shown): what the
+    /// commit would copy anyway, copied before rather than after.
+    fn scanout_sync_back(&mut self) {}
 }
 
 /// The panel's scan line, as a board reads it (server.rs `Board::scan_line`): the line now and
@@ -311,12 +339,14 @@ impl Compositor {
             // the front surface until then.
             Some(_) if self.front != Some(buf) => {
                 self.pending = Some((buf, hw.ticks()));
-                hw.want_frame_done(true);
+                if !hw.open_layer_shadow_latched() {
+                    hw.want_frame_done(true);
+                }
             }
             // Copied (or a client that drew into the surface on the layer).
             _ => {
                 self.front = Some(buf);
-                if self.pending.take().is_some() {
+                if self.pending.take().is_some() && !hw.open_layer_shadow_latched() {
                     hw.want_frame_done(false);
                 }
             }
@@ -328,15 +358,23 @@ impl Compositor {
     /// over goes on the layer now and the old front is the runtime's again.
     /// True if one did.
     pub fn frame_done(&mut self, hw: &mut impl Hardware, late: bool) -> bool {
+        if late && hw.scanout_poll_late() {
+            self.flips = self.flips.wrapping_add(1);
+            self.late_flips = self.late_flips.wrapping_add(1);
+        }
         let Some((buf, since)) = self.pending else { return false };
         if late && hw.ticks().wrapping_sub(since) < FLIP_LATE_MS * hw.ticks_per_ms() {
             return false;
         }
         self.pending = None;
         if let Some(r) = self.layer {
-            hw.open_layer(Some(r), buf);
+            if !hw.open_layer_shadow_latched() {
+                hw.open_layer(Some(r), buf);
+            }
         }
-        hw.want_frame_done(false);
+        if !hw.open_layer_shadow_latched() {
+            hw.want_frame_done(false);
+        }
         self.front = Some(buf);
         self.flips = self.flips.wrapping_add(1);
         if late {
@@ -353,7 +391,17 @@ impl Compositor {
     /// once what the panel will read of the surface is in memory.
     pub fn sync_layer(&mut self, hw: &mut impl Hardware, open: u32) {
         let shown = self.front.is_some() || self.pending.is_some();
-        let want = if hw.has_open_layer() && shown { planes::open_layer_rows(&self.scene, open) } else { None };
+        // With the band over the client's pixels its rows are composed in scanout (the client's
+        // top with the band printed over it) and the layer shows the rest; while the agent's
+        // liquid lies over the client's rows there is no layer (the liquid is printed in scanout
+        // over the client's pixels: a layer over scanout would hide it).
+        let want = if hw.has_open_layer() && shown && self.overlay.is_empty() {
+            planes::open_layer_rows(&self.scene, open)
+                .map(|r| if self.scene.under() { Rect::new(r.x0, r.y0.max(self.scene.band_rows()), r.x1, r.y1) } else { r })
+                .filter(|r| !r.is_empty())
+        } else {
+            None
+        };
         if want == self.layer {
             return;
         }
@@ -362,7 +410,9 @@ impl Compositor {
             // A surface waiting for the end of the frame is the latest: it is
             // what is copied now, and the runtime may draw into the other.
             if let Some((buf, _)) = self.pending.take() {
-                hw.want_frame_done(false);
+                if !hw.open_layer_shadow_latched() {
+                    hw.want_frame_done(false);
+                }
                 self.front = Some(buf);
             }
             // Scanout under the layer was not kept up: it holds whatever was
@@ -375,8 +425,10 @@ impl Compositor {
             let rows = old.intersect(&self.scene.client_rows());
             let still = want.is_none() && self.scene.front() == self.layer_client && self.scene.is_on() && !rows.is_empty();
             if let (true, Some(buf)) = (still, self.front) {
+                hw.wait_scanout_ready();
                 let t0 = hw.ticks();
                 copy_open(hw, buf, rows);
+                hw.scanout_wrote(rows);
                 self.record(hw, t0, rows.area(), rows.y0, rows.y1, false);
             }
         }
@@ -385,9 +437,6 @@ impl Compositor {
             if hw.open_layer(Some(r), buf) {
                 self.layer = Some(r);
                 self.layer_client = open;
-                // What was damaged in the client's rows is now read from the
-                // surface itself; nothing else in `damage` is the client's to
-                // compose.
                 self.scene.damage.clear();
             }
         }
@@ -409,11 +458,14 @@ impl Compositor {
         if self.layer.take().is_some() {
             hw.open_layer(None, 0);
             if let Some((buf, _)) = self.pending.take() {
-                hw.want_frame_done(false);
+                if !hw.open_layer_shadow_latched() {
+                    hw.want_frame_done(false);
+                }
                 self.front = Some(buf);
             }
         }
         let shown = self.scene.submit(client, Rect::new(0, first, CLASSIC_W as u32, end))?;
+        hw.wait_scanout_ready();
         let t0 = hw.ticks();
         let sy = CLASSIC_SY;
         let allowed = self.scene.client_region();
@@ -435,6 +487,7 @@ impl Compositor {
                 left -= 1;
                 draw(hw, y, r.x0, r.x1, &line);
             }
+            hw.scanout_wrote(r);
             pixels += r.area();
         }
         self.scene.damage.clear();
@@ -486,6 +539,9 @@ impl Compositor {
             self.scene.damage.clear();
             return;
         };
+        if !hw.scanout_ready() {
+            return;
+        }
         let t0 = hw.ticks();
         let allowed = self.scene.client_region();
         let (mut pixels, mut lo, mut hi) = (0, H, 0);
@@ -525,17 +581,22 @@ impl Compositor {
                 for part in parts {
                     if !part.is_empty() {
                         copy_beamed(hw, beam, buf, part);
+                        hw.scanout_wrote(part);
                     }
                 }
             } else {
                 copy_beamed(hw, beam, buf, r);
+                hw.scanout_wrote(r);
             }
             pixels += r.area();
             lo = lo.min(r.y0);
             hi = hi.max(r.y1);
         }
         self.scene.damage.clear();
-        if layer.is_some() {
+        if let Some(l) = layer {
+            if hw.open_layer_shadow_latched() {
+                hw.open_layer(Some(l), buf);
+            }
             self.layer_frames = self.layer_frames.wrapping_add(1);
         }
         // Cleaned band by band above.
@@ -551,6 +612,7 @@ impl Compositor {
         // by the processor, never the GPU's copy: the band is printed over these rows by the
         // processor right after, reading what is under it
         copy_rows(hw, buf, r);
+        hw.scanout_wrote(r);
         self.top_wanted = false;
         self.finish(hw, t0, r.area(), 0, r.y1);
         true
@@ -580,6 +642,7 @@ impl Compositor {
             return false;
         }
         copy_rows(hw, buf, r);
+        hw.scanout_wrote(r);
         true
     }
 
@@ -588,12 +651,14 @@ impl Compositor {
     pub fn system_fill(&mut self, hw: &mut impl Hardware, r: Rect, color: u32) -> Rect {
         let r = self.scene.system_rect(r);
         if !r.is_empty() {
+            hw.wait_scanout_ready();
             let t0 = hw.ticks();
             for y in r.y0..r.y1 {
                 if let Some(d) = hw.scanout().get_mut((y * W + r.x0) as usize..(y * W + r.x1) as usize) {
                     blit::fill(d, color);
                 }
             }
+            hw.scanout_wrote(r);
             self.finish(hw, t0, r.area(), r.y0, r.y1);
         }
         r
@@ -605,14 +670,18 @@ impl Compositor {
         if self.layer.take().is_some() {
             hw.open_layer(None, 0);
             if let Some((buf, _)) = self.pending.take() {
-                hw.want_frame_done(false);
+                if !hw.open_layer_shadow_latched() {
+                    hw.want_frame_done(false);
+                }
                 self.front = Some(buf);
             }
         }
+        hw.wait_scanout_ready();
         let t0 = hw.ticks();
         if let Some(d) = hw.scanout().get_mut(..PIXELS) {
             blit::fill(d, 0);
         }
+        hw.scanout_wrote(SCREEN);
         self.scene.damage.clear();
         self.finish(hw, t0, SCREEN.area(), 0, H);
     }
@@ -623,7 +692,7 @@ impl Compositor {
         self.record(hw, t0, pixels, y0, y1, true);
     }
 
-    fn record(&mut self, hw: &mut impl Hardware, t0: u32, pixels: u64, y0: u32, y1: u32, clean: bool) {
+    pub fn record(&mut self, hw: &mut impl Hardware, t0: u32, pixels: u64, y0: u32, y1: u32, clean: bool) {
         if y0 < y1 {
             if clean {
                 hw.clean(y0, y1.min(H));

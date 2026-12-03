@@ -11,6 +11,7 @@ mod dust;
 mod faceplate;
 mod direct;
 mod link;
+mod llm;
 mod locomo;
 mod motion;
 mod scan;
@@ -61,6 +62,9 @@ enum Msg {
     Local(Result<secure::Invitation, String>),
     /// The answer to one of the Mac's phone commands (control.rs), for its id.
     Phone(u64, Value),
+    /// An app's request for the Mac's model (llm.rs), and an app that gave up on one.
+    Llm(llm::Request),
+    LlmCancel(u32),
 }
 
 /// What the phone remembers: its identity and the Mac it trusts.
@@ -191,6 +195,7 @@ struct Agent {
     install: Option<Install>,
     python_requested: Option<Instant>,
     locomo: locomo::Locomo,
+    llm: llm::Broker,
     /// The newest installed app: (name, title).
     built: Option<(String, String)>,
     listening: Arc<AtomicBool>,
@@ -559,7 +564,7 @@ impl Agent {
         self.status = self.connected();
         let listening = !self.muted;
         let device = if self.emulator { "VioletOS emulator" } else { "Moto G Pure" };
-        self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on}));
+        self.send_json(json!({"t": "hello", "publisher_v1": true, "name": device, "version": 1, "listening": listening, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on}));
         if self.pending_mic_wake || (self.home_session && !self.muted) {
             self.pending_mic_wake = false;
             println!("agent: waking Mac voice session after handshake");
@@ -653,6 +658,10 @@ impl Agent {
         let t = v["t"].as_str().unwrap_or("");
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         match t {
+            "publisher_link_request" => {
+                let code = std::fs::read_to_string("/data/.publish-code").ok();
+                self.send_json(json!({"t":"publisher_link_code", "code":code}));
+            }
             "locomo_available" => {
                 self.locomo.set_available(v["enabled"].as_bool().unwrap_or(true));
                 self.locomo.set_endpoint(&v);
@@ -662,7 +671,10 @@ impl Agent {
                 if let Some(message) = v["message"].as_str() { self.locomo.status(message); }
             }
             "locomo_status" | "locomo_track" | "locomo_end" => self.locomo.record(&v),
+            "llm_delta" | "llm_status" | "llm_result" => self.llm.answer(&v),
+            "llm_available" => self.llm.available = v["enabled"] == true,
             "hello" => {
+                self.llm.available = v["llm"] == true;
                 self.locomo.set_available(v["locomo"] == true);
                 self.locomo.set_endpoint(&v);
                 if let Some(request) = self.locomo.resume() {
@@ -802,6 +814,22 @@ impl Agent {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// An app's request for the Mac's model (llm.rs): to the Mac, or an error back.
+    fn llm_request(&mut self, r: llm::Request) {
+        match self.llm.start(&r, self.session.is_some()) {
+            Ok((id, msg, parts)) => {
+                println!("agent: model request {id} from {} ({} image bytes)", r.app, r.images.iter().map(|i| i.data.len()).sum::<usize>());
+                self.send_json(msg);
+                for part in parts {
+                    self.send(0x40, &part);
+                }
+            }
+            Err(e) => {
+                let _ = r.reply.send(e);
+            }
         }
     }
 
@@ -1328,6 +1356,7 @@ fn main() {
         install: None,
         python_requested: None,
         locomo: locomo::Locomo::default(),
+        llm: llm::Broker::default(),
         built: None,
         listening,
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
@@ -1352,6 +1381,10 @@ fn main() {
     a.composer.receive();
     let mut touch_start=None;
     a.connect();
+    {
+        let (submit, cancel) = (a.tx.clone(), a.tx.clone());
+        llm::serve(move |r| submit.send(Msg::Llm(r)).is_ok(), move |id| { let _ = cancel.send(Msg::LlmCancel(id)); });
+    }
     // For the pictures of the agent's screens on the Mac: a conversation to show
     // (`VIOLET_AGENT_TALK`, lines split by `|`, yours starting with `>`), a listening agent
     // (`VIOLET_AGENT_PHASE=listening|thinking|speaking`) and a camera that is not there.
@@ -1437,6 +1470,12 @@ fn main() {
                 Msg::Direct(..) => {}
                 Msg::Scan(s) => a.on_scan(s),
                 Msg::Phone(id, result) => a.send_json(json!({"t": "phone_result", "id": id, "result": result})),
+                Msg::Llm(r) => a.llm_request(r),
+                Msg::LlmCancel(id) => {
+                    if a.llm.cancel(id) {
+                        a.send_json(json!({"t": "llm_cancel", "id": id}));
+                    }
+                }
                 Msg::Local(result) => {
                     a.local_pending = false;
                     if !a.paired() {
@@ -1522,6 +1561,9 @@ fn main() {
         }
         if a.composer.dictation.as_ref().is_some_and(|d|d.began.elapsed()>Duration::from_secs(95)){a.cancel_dictation();a.composer.message="Dictation timed out".into();a.dirty=true;}
         a.poll_shield();
+        if a.session.is_none() && a.llm.busy() {
+            a.llm.fail_all("offline", "The phone lost its connection to the Mac.");
+        }
         // Home & top-band Pixel V10 voice IPC via /dev/violet/sys shared settings (agent.cmd / agent.ui / agent.line).
         // Poll every 100 ms so top-ear & bottom-mic controls stay snappy without starving single-core audio.
         if last_home_ipc.elapsed() >= Duration::from_millis(100) {

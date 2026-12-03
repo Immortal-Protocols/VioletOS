@@ -135,7 +135,16 @@ fn cut(k: &mut Kernel) -> Result<Pool, i32> {
     let first = k.slot_run(POOL_PAGES as u32);
     // Page tables for the runtime's view (heap, image, surfaces), apart
     // from the apps' slices: 1 MiB covers the whole pool on either ABI.
-    let views = k.object(sys::SLOT_KERNEL, Object::Untyped, 20)?;
+    // Prefer dedicated SLOT_TABLES when provided so SLOT_KERNEL remains aligned
+    // and unfragmented for app slices.
+    let mut table_ut = sys::SLOT_TABLES;
+    let views = match k.object(table_ut, Object::Untyped, 20) {
+        Ok(u) => u,
+        Err(_) => {
+            table_ut = sys::SLOT_KERNEL;
+            k.object(table_ut, Object::Untyped, 20)?
+        }
+    };
     sys::set_view_tables(views);
     let kept = sys::KEPT_PAGES;
     let files = HEAP_PAGES + sys::MANAGER_HEAP_PAGES..kept;
@@ -166,7 +175,13 @@ fn cut(k: &mut Kernel) -> Result<Pool, i32> {
                 // address there. Without a bridge to map it in, the pages
                 // stay here, unused.
             } else {
-                sys::map_making_tables(k, sys::SLOT_KERNEL, cap, sys::SLOT_PD, va)?;
+                if let Err(e) = sys::map_making_tables(k, table_ut, cap, sys::SLOT_PD, va) {
+                    if table_ut == sys::SLOT_KERNEL {
+                        return Err(e);
+                    }
+                    table_ut = sys::SLOT_KERNEL;
+                    sys::map_making_tables(k, table_ut, cap, sys::SLOT_PD, va)?;
+                }
             }
             index += 1;
         }
@@ -189,11 +204,11 @@ pub fn run() -> ! {
         let reply = match (m.op, server.as_mut()) {
             (BOOT, None) => match cut(&mut k) {
                 Ok(pool) => {
-                    // The apps' kernel memory, as many slices (APP_KERNEL_BITS) as it holds.
+                    // The apps' kernel memory, as many slices (APP_KERNEL_BITS) as the
+                    // primary and optional extra untypeds hold (retyping an empty slot
+                    // fails like an exhausted one).
                     let mut slices = alloc::vec::Vec::new();
-                    // (From the second untyped too, where there is one: a
-                    // retype of an empty slot fails like one that is used up.)
-                    for from in [sys::SLOT_KERNEL, sys::SLOT_KERNEL_MORE] {
+                    for from in [sys::SLOT_KERNEL, sys::SLOT_KERNEL2, sys::SLOT_KERNEL3, sys::SLOT_KERNEL4] {
                         while slices.len() < SLOTS {
                             match k.object(from, Object::Untyped, APP_KERNEL_BITS) {
                                 Ok(u) => slices.push(u),

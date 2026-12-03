@@ -173,3 +173,104 @@ fn the_idle_lock_runs_on_displays_own_timer() {
     assert!(w.locked());
     assert_eq!(w.logged("trusted ui: idle"), 1, "{}", w.log());
 }
+
+#[test]
+fn multi_touch_slots_respect_prompt_and_lock_screen_boundaries() {
+    let mut w = phone();
+    w.install("recorder", "caps: mic\n");
+    let app = w.open_app("recorder");
+
+    let slot = |id: u8, x: i32, y: i32, ev: u8, down: bool| display::server::TouchSlot {
+        id,
+        x,
+        y,
+        ev,
+        p: if down { 32 } else { 0 },
+        down,
+    };
+    let sample = |x: i32, y: i32, down: bool, any_down: bool, primary_id: u8, s: &[display::server::TouchSlot]| {
+        let mut slots = [display::server::TouchSlot::default(); TOUCH_SLOTS];
+        for (dst, src) in slots.iter_mut().zip(s.iter()) {
+            *dst = *src;
+        }
+        display::with(|_, b| {
+            b.mt_sample = Some(display::server::TouchSample { x, y, down, any_down, primary_id, count: s.len(), slots });
+        });
+        crate::open::trusted_ui::call(Message::new(EXECUTE, SCREEN_TOUCH, TOUCH_SAMPLE))
+    };
+    let read_slots = || -> Vec<(u8, i32, i32, bool, u8)> {
+        let r = crate::open::trusted_ui::call(Message::new(EXECUTE, SCREEN_TOUCH_SLOTS, 0));
+        assert_eq!(r.op, OK);
+        let n = (r.arg as usize & 0xff).min(TOUCH_SLOTS);
+        let t = r.text();
+        (0..n)
+            .map(|k| {
+                let b = &t[k * 6..k * 6 + 6];
+                (
+                    b[4],
+                    u16::from_le_bytes([b[0], b[1]]) as i32,
+                    u16::from_le_bytes([b[2], b[3]]) as i32,
+                    b[5] & 1 != 0,
+                    (b[5] >> 1) & 7,
+                )
+            })
+            .collect()
+    };
+
+    // Single finger keeps ST_MULTI off.
+    let r = sample(200, 700, true, true, 0, &[slot(0, 200, 700, 1, true)]);
+    assert_ne!(r.value & ST_DOWN, 0);
+    assert_eq!(r.value & ST_MULTI, 0);
+
+    // Two fingers light ST_MULTI and deliver both slots over SCREEN_TOUCH_SLOTS.
+    let r = sample(205, 705, true, true, 0, &[slot(0, 205, 705, 2, true), slot(1, 520, 920, 1, true)]);
+    assert_ne!(r.value & (ST_DOWN | ST_MULTI), 0);
+    assert_eq!(read_slots(), vec![(0, 205, 705, true, 2), (1, 520, 920, true, 1)]);
+
+    // Primary lifts (suppressed single-touch down=false while any_down=true): Display keeps ST_DOWN & ST_MULTI latched across 2 -> 1.
+    let r = sample(205, 705, false, true, 0, &[slot(0, 205, 705, 3, false), slot(1, 530, 930, 2, true)]);
+    assert_ne!(r.value & ST_DOWN, 0);
+    assert_ne!(r.value & ST_MULTI, 0);
+    assert_eq!(read_slots(), vec![(0, 205, 705, false, 3), (1, 530, 930, true, 2)]);
+
+    // Remaining finger lifts (1 -> 0): UP drain preserves ST_MULTI, next empty poll clears both.
+    let r = sample(530, 930, false, false, 1, &[slot(1, 530, 930, 3, false)]);
+    assert_eq!(r.value & ST_DOWN, 0);
+    assert_ne!(r.value & ST_MULTI, 0);
+    assert_eq!(read_slots(), vec![(1, 530, 930, false, 3)]);
+    let r = sample(0, 0, false, false, 0, &[]);
+    assert_eq!(r.value & (ST_DOWN | ST_MULTI), 0);
+
+    // System band grab (slot 0 at y=8) blocks all client multi-touch slots.
+    let r = sample(360, 8, true, true, 0, &[slot(0, 360, 8, 1, true), slot(1, 400, 820, 1, true)]);
+    assert!(read_slots().is_empty());
+    assert_eq!(r.value & ST_MULTI, 0);
+    let _ = sample(0, 0, false, false, 0, &[]);
+
+    // Conversely, an active client touch eats any secondary finger on the band (Grab::Dead).
+    let r = sample(400, 820, true, true, 0, &[slot(0, 400, 820, 1, true), slot(1, 360, 8, 1, true)]);
+    assert_eq!(read_slots(), vec![(0, 400, 820, true, 1)]);
+    assert_eq!(r.value & ST_MULTI, 0);
+    let _ = sample(0, 0, false, false, 0, &[]);
+
+    // Trusted UI consent prompt takes the screen and withholds multi-touch slots.
+    assert_eq!(w.app(app).sys("consent mic"), "pending");
+    w.settle();
+    let r = sample(220, 740, true, true, 0, &[slot(0, 220, 740, 1, true), slot(1, 500, 900, 1, true)]);
+    assert_eq!(r.value & (ST_DOWN | ST_MULTI), 0);
+    assert!(read_slots().is_empty());
+    let _ = sample(0, 0, false, false, 0, &[]);
+    display::with(|_, b| b.mt_sample = None);
+    w.answer_prompt(false);
+
+    // Lock screen also withholds multi-touch slots from the Open Runtime.
+    set_passcode(&mut w, "1357");
+    w.front(Some(app));
+    assert_eq!(w.app(app).sys("lock"), "ok");
+    w.settle();
+    assert!(w.locked());
+    let r = sample(220, 740, true, true, 0, &[slot(0, 220, 740, 1, true), slot(1, 500, 900, 1, true)]);
+    assert_eq!(r.value & (ST_DOWN | ST_MULTI), 0);
+    assert!(read_slots().is_empty());
+    display::with(|_, b| b.mt_sample = None);
+}

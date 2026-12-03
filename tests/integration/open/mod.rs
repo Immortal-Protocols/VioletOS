@@ -40,6 +40,8 @@ shipped! {
     meter = "../../../runtime/open/meter.rs";
     // Which waiting threads a pass looks at.
     waitset = "../../../runtime/open/waitset.rs";
+    // Sorting the short lists.
+    sort = "../../../runtime/open/sort.rs";
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
     fs = "../../../runtime/open/fs.rs";

@@ -53,13 +53,18 @@ fn dispatch_display(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
             None => Message::error(INVALID),
         },
         proto::OP_BLIT_2D => {
-            // Display may ONLY blit Open surfaces (0/1) -> MDSS scanout (2).
+            // Display may ONLY blit Open surfaces (0/1) -> scanout (0/1) or scanout[src] -> scanout[1-src].
             let y0 = req.arg >> 16;
             let h = req.arg & 0xffff;
-            if req.value != proto::BLIT_SCANOUT {
-                return Message::error(DENIED);
-            }
-            match gpu.blit_surface_to_scanout(req.key, y0, h) {
+            let res = match req.value {
+                proto::BLIT_SCANOUT | proto::BLIT_SCANOUT_1 => {
+                    let fb_idx = req.value - proto::BLIT_SCANOUT;
+                    gpu.blit_surface_to_scanout(req.key, fb_idx, y0, h)
+                }
+                proto::BLIT_SCANOUT_COPY => gpu.blit_scanout_to_scanout(req.key, y0, h),
+                _ => return Message::error(DENIED),
+            };
+            match res {
                 Ok(seqno) => Message::new(OK, seqno, 0),
                 Err(code) => Message::error(code),
             }

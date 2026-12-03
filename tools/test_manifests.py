@@ -114,7 +114,7 @@ class Manifests(unittest.TestCase):
 
     def test_reserved_tmp_names_are_declared_by_both_ends(self):
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])
-        self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth\ndata: networks relay certificates\ntmp: .ota-chunk\n", text)
+        self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth\ndata: networks relay certificates\ntmp: .ota-chunk .faceplate-ask .faceplate-open\n", text)
         def tmp_names(app):
             section = text.split(f"@{app}\n", 1)[1].split("@", 1)[0]
             return {name for line in section.splitlines() if line.startswith("tmp:") for name in line[4:].split()}
