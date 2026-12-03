@@ -207,6 +207,9 @@ pub struct App {
     scroll: i32,
     touch: Option<Touch>,
     pressed: Option<Hit>,
+    /// How far each key that was touched has gone down: on the spring `press`, not in one
+    /// frame.
+    presses: violet::faceplate::parts::Presses,
     keyboard: Keyboard,
     /// When the backspace key went down, for repeating while held.
     held_back: Option<Instant>,
@@ -227,6 +230,7 @@ impl App {
             scroll: 0,
             touch: None,
             pressed: None,
+            presses: violet::faceplate::parts::Presses::default(),
             keyboard: Keyboard::default(),
             held_back: None,
         };
@@ -239,6 +243,8 @@ impl App {
         self.exit = false;
         self.page = Page::List;
         self.pressed = None;
+        // (the page is seen anew: a key held as it went is at rest)
+        self.presses.clear();
         self.keyboard.pressed = None;
         self.refresh();
         self.message = None;
@@ -246,7 +252,16 @@ impl App {
     }
 
     pub fn draw(&self, c: &mut Canvas, f: &Fonts) {
+        if self.pressed.is_none() {
+            // a key let go on a page that has gone (Back, Connect) comes back there too
+            self.presses.let_go();
+        }
         ui::draw(c, f, &self.view());
+    }
+
+    /// A key on its way down or back: it needs every frame until it rests.
+    pub fn moving(&self) -> bool {
+        self.presses.moving()
     }
 
     /// Wants frequent redraws: a spinner turns or backspace repeats.
@@ -299,6 +314,7 @@ impl App {
             message: self.message.as_deref(),
             scroll: self.scroll,
             pressed: self.pressed,
+            presses: &self.presses,
             keyboard: &self.keyboard,
         }
     }
@@ -820,11 +836,12 @@ mod preview {
             net(13, "Old router", 6, Security::Other),
         ];
         let kb = Keyboard::default();
+        let presses = violet::faceplate::parts::Presses::default();
         let joined = wifi::State { connected: 7, ssid: b"LouieDog".to_vec(), ..Default::default() };
         let idle = wifi::State::default();
         let base = |page: &'static Page| ui::View {
             page, nets: &nets, state: &joined, connected_name: "LouieDog".into(), hosting: false, busy: None,
-            joining: None, saved: vec![b"LouieDog".as_slice()], message: None, scroll: 0, pressed: None, keyboard: &kb,
+            joining: None, saved: vec![b"LouieDog".as_slice()], message: None, scroll: 0, pressed: None, presses: &presses, keyboard: &kb,
         };
         let list: &'static Page = Box::leak(Box::new(Page::List));
         let pw: &'static Page = Box::leak(Box::new(Page::Password {

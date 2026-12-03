@@ -739,3 +739,34 @@ fn the_layer_for_the_open_runtime_is_the_highest_free_one_and_never_layer_0() {
         }
     }
 }
+
+#[test]
+fn an_overlay_that_gives_its_own_pixels_back_is_left_to_its_print() {
+    // display-agent-5: the agent's screen as the liquid's outline stands on most of the screen;
+    // the app's pixels under it are given back by the outline's own print, strip by strip with
+    // the outline over them, never copied there bare a moment before (a flash of the app)
+    let mut seed = 11u32;
+    let mut hw = Fake::new();
+    let mut c = Compositor::new();
+    c.scene.set_band(32);
+    c.scene.set_front(9, 1, 1).unwrap();
+    c.scene.damage.take();
+    let ov = Rect::new(200, 300, W, 1300);
+    c.overlay = ov;
+    for own in [false, true] {
+        hw.screen[..PIXELS].fill(0xdead_0000);
+        c.overlay_own = own;
+        c.overlay_wanted = false;
+        let surface = full_surface(&mut seed);
+        present(&mut c, &mut hw, 9, &surface, Rect::new(0, 32, W, H)).unwrap();
+        assert!(c.overlay_wanted, "its print is asked for at once");
+        for (x, y) in [(100u32, 800u32), (199, 300), (300, 1400), (300, 299), (400, 800), (719, 300), (200, 1299)] {
+            let at = (y * W + x) as usize;
+            if own && ov.contains(x as i32, y as i32) {
+                assert_eq!(hw.screen[at], 0xdead_0000, "left to the print at {x},{y}");
+            } else {
+                assert_eq!(hw.screen[at], surface[at], "copied at {x},{y} (own: {own})");
+            }
+        }
+    }
+}

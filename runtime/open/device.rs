@@ -394,9 +394,38 @@ const HOME_TILES: &str = "/tmp/.home-tiles";
 /// (app_motion.rs `nudge`). Home answers it by drawing that tile giving way and coming back.
 const LIFECYCLE_LANDED: i32 = 6;
 
+/// The agent's screen held from the bottom edge (os/agent.js `lip`): the agent stays in front
+/// while the finger drags, and Display draws the screen as the liquid's outline at its p.
+#[derive(Clone, Copy)]
+struct LipHold {
+    owner: u32,
+    lip: super::app_motion::Lip,
+    /// p less the finger's way: where its way counts from (1, or where Display caught a screen
+    /// still going back to 1).
+    base: f32,
+    /// The surface holds Home's frame (the outline covers the agent's page), not the agent's.
+    home_shown: bool,
+}
+
+/// Below this p the app under the agent's screen is soon seen round the outline: the surface
+/// holds Home's frame from here down. From LIP_PAGE_FROM (Display's SEEN_FROM, 0.88) up the
+/// agent's page is seen through the outline: the surface holds the page from there. Between
+/// them the outline covers all of the screen (beside the key, from 0.853 up) and the surface
+/// keeps what it held, so a finger resting at the line does not copy a frame at each move.
+const LIP_HOME_BELOW: f32 = 0.865;
+const LIP_PAGE_FROM: f32 = 0.88;
+/// The outline over all of the screen in the tone, the page not seen through it: where it
+/// stands while what the surface holds changes.
+const LIP_COVER: f32 = 0.872;
+
 #[derive(Default)]
 pub struct Shell {
     motion: Option<super::app_motion::Motion>,
+    /// A finger holding the agent's screen from the bottom edge.
+    lip: Option<LipHold>,
+    /// Let go short, the agent's screen goes back to 1 over Home's frame: whose, and when its
+    /// outline covers the screen again (the agent's page goes into the surface then).
+    lip_back: Option<(u32, u64)>,
     /// An app still closing into its tile when another was opened (os/shell.js: the old one's
     /// glide goes on while the new one opens): drawn under `motion` until it lands.
     closing: Option<super::app_motion::Motion>,
@@ -432,6 +461,18 @@ pub const INK: u32 = 0xffeeeaf8;
 pub const ACCENT: u32 = 0xffd1b0fe;
 pub const ALERT: u32 = 0xffff5a5f;
 pub const OK_GREEN: u32 = 0xff6ee7a8;
+
+/// What the finger holding the agent's screen did, to Display (protocol.rs SCREEN_LIP): the p
+/// it draws the screen's outline at (None: refused, it draws no liquid here).
+fn lip_call(value: u32, x: f32, under: bool, now: bool) -> Option<f32> {
+    let mut m = Message::new(EXECUTE, SCREEN_LIP, value);
+    m.arg = x.to_bits();
+    m.data[0] = under as u8;
+    m.data[1] = now as u8;
+    let r = m.call(sys::SLOT_DISPLAY);
+    super::trusted_ui::note_word(r.value);
+    (r.op == OK).then(|| f32::from_bits(r.arg))
+}
 
 pub(super) fn fill(x: usize, y: usize, w: usize, h: usize, color: u32) {
     // Into the back surface (scanout.rs), cached ordinary memory: a row is
@@ -938,6 +979,17 @@ impl Runtime {
         let Some(app) = self.apps[i].as_ref() else { return false };
         let owner = app.pid;
         let agent = cfg!(band_over_app) && self.started_from(i, "/apps/agent");
+        // the agent's screen held from the bottom edge: the finger draws its outline in until
+        // it lets go
+        if let Some(hold) = self.shell.lip.filter(|h| h.owner == owner) {
+            if !(down && !self.shell.held) {
+                self.lip_contact(i, hold, x, y, down, now);
+                return true;
+            }
+            // a finger come down while the hold thought one was still on the glass (its lift
+            // never reached the shell): the old hold is over, and this is a contact of its own
+            self.lip_cancel();
+        }
         if down && !self.shell.held && y >= H - EDGE {
             if !self.shell.motion.is_some_and(|m| m.owner == owner) {
                 let tile = self.home_tile(i, owner);
@@ -950,13 +1002,21 @@ impl Runtime {
             let tap = (!down).then(|| m.pending_origin()).flatten();
             if down { m.moved(x, y, now); } else { m.release(now); }
             // The agent's own screen is left from the bottom edge as any application is, but it
-            // runs back into the liquid (Faceplate rounds 34 and 35): once the drag is the Home
-            // gesture it goes to Home at once and Display's closing is the one movement (the
-            // app shrinking under it as well would be two).
+            // runs back into the liquid (Faceplate rounds 34 and 35), and it follows the finger
+            // there (os/agent.js `lip`): once the drag is the Home gesture the screen IS the
+            // liquid's outline at the finger's p, drawn by Display, while the agent stays in
+            // front; let go, it closes from there or goes back (`lip_contact`). One movement:
+            // no app shrinks under it. Where Display draws no liquid it goes to Home at once
+            // and Display's closing is that movement.
             if down && m.dragging() && agent {
+                let lip = m.lip();
                 self.shell.motion = None;
-                self.shell.held = false;
                 self.shell.last_xy = (x, y);
+                if lip.is_some_and(|lip| self.lip_begin(i, owner, lip)) {
+                    self.shell.held = true;
+                    return true;
+                }
+                self.shell.held = false;
                 self.hand_to_home();
                 return true;
             }
@@ -1017,6 +1077,164 @@ impl Runtime {
         self.lifecycle(h, LIFECYCLE_FOCUS_GAINED);
     }
 
+    /// The drag up from the bottom edge on the agent's screen is recognised: Display takes the
+    /// screen as the liquid's outline at the finger's p (protocol.rs SCREEN_LIP). False: it
+    /// draws no liquid here (the caller goes to Home at once).
+    fn lip_begin(&mut self, i: usize, owner: u32, lip: super::app_motion::Lip) -> bool {
+        // (caught on its way back before the page was in the surface: Home's frame is there)
+        let back = self.shell.lip_back.take().filter(|&(o, _)| o == owner);
+        let way = lip.way();
+        let Some(p) = lip_call(LIP_HOLD, way, false, true) else {
+            self.shell.lip_back = back;
+            return false;
+        };
+        let mut hold = LipHold { owner, lip, base: p - way, home_shown: back.is_some() };
+        hold.lip.p = p;
+        match self.lip_switch(i, &mut hold, p) {
+            Some(true) => hold.lip.p = lip_call(LIP_HOLD, way, false, true).unwrap_or(p),
+            Some(false) => {}
+            None => return false,
+        }
+        self.shell.lip = Some(hold);
+        true
+    }
+
+    /// Before the outline at `next` is drawn, the surface holds what is seen with it: the
+    /// agent's page from LIP_PAGE_FROM up (seen through the outline), Home's frame below
+    /// LIP_HOME_BELOW (seen round it). While it changes, the outline stands over all of the
+    /// screen in the tone (LIP_COVER), so neither is ever seen where the other belongs. Some(true):
+    /// it changed (the outline at `next` is to be printed at once); None: Display let go of it.
+    fn lip_switch(&mut self, i: usize, hold: &mut LipHold, next: f32) -> Option<bool> {
+        let to_page = hold.home_shown && next >= LIP_PAGE_FROM;
+        let to_home = !hold.home_shown && next < LIP_HOME_BELOW && self.home_surface().is_some();
+        if !(to_page || to_home) {
+            return Some(false);
+        }
+        lip_call(LIP_HOLD, LIP_COVER - hold.base, false, true)?;
+        if self.lip_show(if to_page { Some(i) } else { self.home }) {
+            hold.home_shown = to_home;
+        }
+        Some(true)
+    }
+
+    /// The finger holding the agent's screen (app `i`) moved or let go. While it drags, the
+    /// screen follows it (agent.js `p.set(clamp(1 + dy / span(), 0.02, 1.02))`), Display
+    /// printing the outline once a panel frame (at once where what is under it changes). Let
+    /// go, where the throw would carry it short of 0.72 it closes from where it stands at the
+    /// hand's speed and only then does Home come in front; otherwise it goes back to 1 with
+    /// the hand's speed and the agent stays.
+    fn lip_contact(&mut self, i: usize, mut hold: LipHold, x: i32, y: i32, down: bool, now: u64) {
+        self.shell.last_xy = (x, y);
+        self.shell.held = down;
+        if down {
+            if !hold.lip.moved(x, y, now) {
+                // (a move along the edge only: its sample is kept, the hand's speed reads it)
+                self.shell.lip = Some(hold);
+                return;
+            }
+            let way = hold.lip.way();
+            let next = (hold.base + way).clamp(0.02, 1.02);
+            let held = match self.lip_switch(i, &mut hold, next) {
+                Some(changed) => lip_call(LIP_HOLD, way, false, changed),
+                None => None,
+            };
+            let Some(p) = held else {
+                // Display let go of it (the screen covered, turned off): the page whole again
+                self.shell.lip = None;
+                self.lip_show(Some(i));
+                return;
+            };
+            hold.lip.p = p;
+            self.shell.lip = Some(hold);
+            return;
+        }
+        self.shell.lip = None;
+        let (shuts, v) = hold.lip.release(now);
+        let closes = shuts && self.home.is_some_and(|h| h != i) && self.home_surface().is_some();
+        crate::log!("agent screen let go at p {} at {} p/s (thousandths): {}", (hold.lip.p * 1000.0) as i32, (v * 1000.0) as i32, if closes { "closes" } else { "back" });
+        if closes {
+            // the closing from where it stands; Home's frame under it, if the surface does not
+            // hold it yet (Display holds the closing whole until it comes)
+            lip_call(LIP_CLOSE, v, hold.home_shown, true);
+            if !hold.home_shown {
+                self.lip_show(self.home);
+            }
+            self.hand_to_home();
+        } else if hold.home_shown && hold.lip.p < LIP_HOME_BELOW {
+            // back over Home, seen round the outline until it covers the screen again: the page
+            // goes into the surface then (`lip_tick`), and is seen through the outline from then
+            lip_call(LIP_BACK, v, false, true);
+            let t = super::app_motion::Lip::back_after(hold.lip.p, v, LIP_HOME_BELOW).unwrap_or(0.0);
+            self.shell.lip_back = Some((hold.owner, sys::now_ns() + (t * 1e9) as u64));
+        } else {
+            // the agent's latest page in the surface before the outline lets it be seen again
+            self.lip_show(Some(i));
+            lip_call(LIP_BACK, v, true, true);
+        }
+    }
+
+    /// The agent's screen going back to 1 over Home: once its outline covers the screen, the
+    /// agent's page goes into the surface (Display sees it through the outline from then).
+    fn lip_tick(&mut self, now: u64) {
+        let Some((owner, due)) = self.shell.lip_back else { return };
+        let page = (0..MAX_APPS).find(|&n| self.apps[n].as_ref().is_some_and(|a| a.pid == owner));
+        if page.is_none() || self.foreground != page || !self.focused || super::trusted_ui::covers() {
+            self.shell.lip_back = None;
+            return;
+        }
+        if now >= due {
+            self.shell.lip_back = None;
+            self.lip_show(page);
+        }
+    }
+
+    /// The finger holding the agent's screen is forgotten (system UI covers the screen): the
+    /// screen goes back to 1 and its page is in the surface again.
+    pub(super) fn lip_cancel(&mut self) {
+        let back = self.shell.lip_back.take();
+        let Some(hold) = self.shell.lip.take() else {
+            if let Some((owner, _)) = back {
+                let page = (0..MAX_APPS).find(|&n| self.apps[n].as_ref().is_some_and(|a| a.pid == owner));
+                self.lip_show(page);
+            }
+            return;
+        };
+        let page = (0..MAX_APPS).find(|&n| self.apps[n].as_ref().is_some_and(|a| a.pid == hold.owner));
+        if hold.home_shown {
+            self.lip_show(page);
+        }
+        lip_call(LIP_BACK, 0.0, true, true);
+    }
+
+    /// The screen went off (focus lost) while a finger held the agent's screen or it went back:
+    /// Display, off, lets it go back to 1 itself, and the page is put in the surface again when
+    /// the screen comes back (mod.rs: `refresh` of the app in front). Nothing held stays to
+    /// keep the agent's frames from the screen, or to take the next finger for this one.
+    pub(super) fn lip_forget(&mut self) {
+        if self.shell.lip.take().is_some() {
+            self.shell.held = false;
+        }
+        self.shell.lip_back = None;
+    }
+
+    /// App `from`'s last frame, all of it, into the surface Display shows under the agent's
+    /// outline (held from the bottom edge), and handed over. False: it has no frame.
+    fn lip_show(&self, from: Option<usize>) -> bool {
+        let Some(s) = from.and_then(|n| self.apps[n].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame) else { return false };
+        // Display may still show the back surface for the rest of the panel's frame (at most a
+        // few milliseconds): this frame decides what the outline is drawn over, so it waits
+        let dst = loop {
+            if let Some(fb) = super::scanout::target(0, 0, WIDTH as u32, HEIGHT as u32) {
+                break fb;
+            }
+            sys::pause();
+        };
+        s.copy_span(s.shown as usize * BUFFER_BYTES, dst, STRIDE * HEIGHT);
+        super::scanout::wrote(0, 0, WIDTH as u32, HEIGHT as u32);
+        super::scanout::show();
+        true
+    }
+
     /// The tile an app goes home into: the one Home shows for it now (its list, written whenever
     /// something came in front of it: after a scroll, a resize in edit mode, for an app opened
     /// from search, the agent or another app); else the tile it was opened from; None: the
@@ -1066,7 +1284,13 @@ impl Runtime {
     }
 
     pub(super) fn motion_deadline(&self, now: u64) -> Option<u64> {
-        self.shell.motion.as_ref().and_then(|motion| motion.draw_deadline(now))
+        let motion = self.shell.motion.as_ref().and_then(|motion| motion.draw_deadline(now));
+        // (the agent's page into the surface as its screen goes back over Home)
+        let lip = self.shell.lip_back.map(|(_, due)| due);
+        match (motion, lip) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Render Home under the foreground surface through the existing double-buffered display path.
@@ -1077,7 +1301,7 @@ impl Runtime {
 
     /// The app in front is shown as it is: no opening or closing moves it.
     pub fn app_shown(&self) -> bool {
-        self.shell.motion.is_none_or(|m| m.shows_app())
+        self.shell.motion.is_none_or(|m| m.shows_app()) && self.shell.lip.is_none() && self.shell.lip_back.is_none()
     }
 
     // Never inlined: its movements (a KiB each, the finger's samples) stay out of the event
@@ -1085,6 +1309,7 @@ impl Runtime {
     #[inline(never)]
     pub fn motion_tick(&mut self, now: u64) {
         use super::app_motion::{W, H};
+        self.lip_tick(now);
         let Some(mut motion) = self.shell.motion else {
             self.shell.closing = None;
             return;
@@ -1392,6 +1617,13 @@ impl Runtime {
             self.shell.motion = None;
             self.shell.closing = None;
         }
+        // a finger holding the agent's screen holds it no longer (Display closes it from where
+        // it stood when it hears the agent is not in front); still on the glass, it is the next
+        // app's from its next move, as a finger let go to Home is (`hand_to_home`)
+        if self.shell.lip.take().is_some() {
+            self.shell.held = false;
+        }
+        self.shell.lip_back = None;
         self.location.cancel();
         self.foreground = next;
     }
@@ -1454,7 +1686,7 @@ impl Runtime {
     }
 
     pub fn present(&mut self, i: usize, r: PresentRect) {
-        let on_screen = self.focused && self.foreground == Some(i) && self.shell.motion.is_none_or(|m| m.shows_app());
+        let on_screen = self.focused && self.foreground == Some(i) && self.app_shown();
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return };
         if r.buffer_index > 1 {
             return;
@@ -1491,7 +1723,7 @@ impl Runtime {
     /// hardware layer Display changes surfaces between the panel's frames and
     /// the beam does not matter. True when nothing is left pending.
     pub fn flush_present(&mut self, i: usize) -> bool {
-        let on_screen = self.focused && self.foreground == Some(i) && self.shell.motion.is_none_or(|m| m.shows_app());
+        let on_screen = self.focused && self.foreground == Some(i) && self.app_shown();
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return true };
         if s.pending.is_none() {
             return true;

@@ -382,6 +382,9 @@ struct Game {
     /// (It opens and closes on the one movement of round 27, `spring::Glide`.)
     sheet: Glide,
     pressed: bool,
+    /// How far New game has gone down: on the spring `press`, down under the finger and back
+    /// after it (fp-button, gesture.js `pressable`), not in one frame.
+    presses: parts::Presses,
 }
 
 impl Game {
@@ -410,6 +413,7 @@ impl Game {
             sheet_shown: false,
             sheet: Glide::at(0.0),
             pressed: false,
+            presses: parts::Presses::default(),
         };
         game.lit = [Fade::at(game.lit_now(-1)), Fade::at(game.lit_now(1))];
         game
@@ -663,7 +667,9 @@ impl Game {
             let farthest = self.targets().map(|m| motion::far(from, m.to)).max();
             farthest.is_some_and(|far| ms(self.picked_at) < motion::pop_ms(far))
         });
-        self.seat.moving() || self.sheet.moving() || !self.flights.is_empty() || self.back.is_some() || self.taken.is_some() || self.lit.iter().any(Fade::moving) || opening
+        // (New game on its way down or back, drawn where its spring has it)
+        let pressing = self.presses.moving();
+        pressing || self.seat.moving() || self.sheet.moving() || !self.flights.is_empty() || self.back.is_some() || self.taken.is_some() || self.lit.iter().any(Fade::moving) || opening
     }
 }
 
@@ -842,7 +848,7 @@ fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
     draw_board(g, cv, &t);
     draw_bar(g, cv, f, 1, &t, t.white);
     parts::segmented(cv, f, layout::MARGIN, t.seats, FULL, &["A friend", "The phone"], g.seat.value, g.phone as usize, false);
-    parts::key(cv, f, layout::MARGIN, t.new_game, FULL, t.bar, "New game", None, Tone::Strong, g.pressed);
+    parts::key_moving(cv, f, layout::MARGIN, t.new_game, FULL, t.bar, "New game", None, Tone::Strong, g.pressed, g.presses.travel(0, g.pressed));
     fp::home_indicator(cv);
     if g.sheet_shown {
         draw_sheet(g, cv, &t);
@@ -879,6 +885,10 @@ fn main() {
             drawn = Some(game.face());
             dirty = false;
         }
+        // New game is turned on its spring as it is drawn (let go, or the finger slid off it
+        // while it stood all the way down): it moves from this frame on, so the next frame is
+        // asked for now, not on the next touch
+        let moving = moving || game.presses.moving();
         // one frame at a time while something moves; else until the running clock shows its
         // next second, or the phone's part (its pause, its answer, its lamp) needs a look
         let wait = if moving {
@@ -912,6 +922,8 @@ fn main() {
             }
             game.carry = None;
             game.pressed = false;
+            // (New game, held as the game went behind, is at rest when it is seen again)
+            game.presses.clear();
             down = None;
             continue;
         }
@@ -997,6 +1009,34 @@ mod tests {
             g.pos.board[at(square)] = *piece;
         }
         g.legal = g.pos.moves();
+    }
+
+    /// New game goes down on the spring `press` (not 2 px in one frame) and comes back on it:
+    /// frames run while it moves, none once it rests.
+    #[test]
+    fn new_game_goes_down_and_back_on_the_press_spring_and_then_rests() {
+        let mut g = game();
+        let f = Typography::load();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        draw(&g, &mut cv, &f);
+        assert!(!g.advance(), "nothing moves before the touch");
+        g.pressed = true;
+        draw(&g, &mut cv, &f);
+        assert!(g.advance(), "frames while it goes down");
+        std::thread::sleep(Duration::from_millis(30));
+        let part = g.presses.travel(0, true);
+        assert!(part > 0.0 && part < tokens::press::TRAVEL, "part of the way down: {part}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!g.advance(), "held down, at rest");
+        g.pressed = false;
+        // (the loop looks at what moves before it draws: let go from all the way down the key
+        // is turned only as it is drawn, so the loop asks again after drawing, `main`)
+        assert!(!g.advance(), "not turned before it is drawn");
+        draw(&g, &mut cv, &f);
+        assert!(g.presses.moving(), "turned as it is drawn: the loop asks for the next frame");
+        assert!(g.advance(), "frames while it comes back");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!g.advance() && g.presses.travel(0, false) == 0.0, "at rest it asks for no frames");
     }
 
     /// A carried piece let go off a point goes back on the spring `move` from where it was

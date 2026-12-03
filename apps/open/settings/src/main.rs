@@ -502,8 +502,15 @@ fn main() {
                 }
             }
         }
-        if (app.section == Section::Menu && app.menu.animating()) || (app.section == Section::Bluetooth && app.bt.moving()) {
-            // a thumb is on its way: one frame at a time until it rests
+        let moving = match app.section {
+            Section::Menu => app.menu.animating(),
+            Section::Bluetooth => app.bt.moving(),
+            // a key on its way down or back
+            Section::Wifi => app.wifi.moving(),
+            Section::Updates => app.updates.moving(),
+        };
+        if moving {
+            // a thumb or a key is on its way: one frame at a time until it rests
             dirty = true;
         }
         let animating = (app.section == Section::Wifi && app.wifi.animating())

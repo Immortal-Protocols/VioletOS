@@ -671,6 +671,87 @@ impl Motion {
     }
 }
 
+/// The agent's screen is left from the bottom edge as any application is (Faceplate round 35),
+/// but it is no app shrinking into a tile: it IS the liquid's outline at p, which follows the
+/// finger (os/agent.js `lip`: `p.set(clamp(1 + dy / span(), 0.02, 1.02))`, span the screen less
+/// 30 logical px; here in device px). Display draws the outline (status_band.rs `track`).
+pub const LIP_SPAN: f32 = (H - 60) as f32;
+/// Let go where the throw would carry it short of this, it closes; else it goes back to 1
+/// (agent.js: `p + project(vy, G['deceleration-fast']) / span() < 0.72`).
+pub const LIP_SHUT: f32 = 0.72;
+
+/// How far a throw at `v` (px a second) is carried when it keeps `rate` of its speed each ms
+/// (spring.js `project`).
+pub fn project(v: f32, rate: f32) -> f32 {
+    v / 1000.0 * rate / (1.0 - rate)
+}
+
+/// A finger holding the agent's screen from the bottom edge.
+#[derive(Clone, Copy)]
+pub struct Lip {
+    contact: Contact,
+    /// The row its way counts from: where it came down, and the slop taken off, so the screen
+    /// does not jump as the drag is recognised (gesture.js `oy`).
+    from: i32,
+    /// The p the screen stands at (Display's answer to the finger's last move: it counts from
+    /// where a screen still going back to 1 was caught).
+    pub p: f32,
+}
+
+impl Motion {
+    /// The Home gesture recognised on the agent's own screen: its finger, as the agent's lip
+    /// (None while the contact is not a drag up).
+    pub fn lip(&self) -> Option<Lip> {
+        let contact = self.contact?;
+        let Drag::Vertical { slop, .. } = contact.drag else { return None };
+        Some(Lip { contact, from: contact.origin.1 + slop, p: 1.0 })
+    }
+}
+
+impl Lip {
+    /// The finger's way since the drag began, a share of the span (up is negative).
+    pub fn way(&self) -> f32 {
+        (self.contact.last.1 - self.from) as f32 / LIP_SPAN
+    }
+
+    /// The finger moved: true if its way changed.
+    pub fn moved(&mut self, x: i32, y: i32, now: u64) -> bool {
+        if self.contact.last == (x, y) {
+            return false;
+        }
+        let was = self.contact.last.1;
+        self.contact.last = (x, y);
+        self.contact.add(y, now);
+        y != was
+    }
+
+    /// The finger let go at `now`: whether the screen closes, and the hand's speed in p a
+    /// second (the closing and the return keep it). Its speed is read over its last 50 ms, as
+    /// the Home gesture's is; a finger held still before it lifts throws nothing.
+    pub fn release(&mut self, now: u64) -> (bool, f32) {
+        self.contact.add(self.contact.last.1, now);
+        let vy = self.contact.velocity();
+        (Self::shuts(self.p, vy), vy / LIP_SPAN)
+    }
+
+    /// Whether a screen let go at `p` by a hand going `vy` (device px a second, down positive)
+    /// closes: where the throw would carry it with a paging deceleration is short of LIP_SHUT.
+    pub fn shuts(p: f32, vy: f32) -> bool {
+        p + project(vy, gesture::DECELERATION_FAST) / LIP_SPAN < LIP_SHUT
+    }
+
+    /// How long (s) a screen let go at `p` with `v` (p a second) takes on its way back to 1 to
+    /// reach `to`: agent.js `p.to(1, { velocity })` on p's own spring, 'sheet' (Display's
+    /// `track_back` runs the same). 0 if it is there already; None if it never gets there.
+    pub fn back_after(p: f32, v: f32, to: f32) -> Option<f32> {
+        if p >= to {
+            return Some(0.0);
+        }
+        let v = v.clamp(-40.0, 40.0);
+        (1..=2000).map(|ms| ms as f32 / 1000.0).find(|&t| 1.0 + spring_at(&spring::SHEET, p - 1.0, v, t).0 >= to)
+    }
+}
+
 /// When the `k`th of `n` touch reports taken together at `now` was most likely made: the ring
 /// carries no time, and a batch waits while a frame is drawn, so its reports are spread back
 /// from `now` at the controller's pace, never before the batch before it (`prev`). Read with
@@ -1374,5 +1455,106 @@ mod tests {
         let mut m = Motion::opening(1, tile, 0);
         frames(&mut m, 0);
         assert!(m.p == 1.0 && !m.went_back() && !m.landed());
+    }
+
+    // ---- display-agent-5: the agent's screen left from the bottom edge (os/agent.js `lip`)
+
+    #[test]
+    fn the_agents_lip_follows_the_finger_from_where_the_drag_began() {
+        let mut m = opened();
+        m.grab(360, 1580, 0);
+        assert!(m.lip().is_none(), "not a drag yet");
+        // up past the slop (8): the Home gesture, and the lip's way counts from the slop on
+        m.moved(361, 1570, 8_000_000);
+        let mut lip = m.lip().expect("a drag up");
+        assert!((lip.way() - (-2.0 / LIP_SPAN)).abs() < 1e-6, "no jump at the slop: {}", lip.way());
+        // one to one: a tenth of the span up is p 0.9 (agent.js 1 + dy / span)
+        assert!(lip.moved(361, 1572 - 154, 16_000_000));
+        assert!((lip.way() + 0.1).abs() < 1e-6, "{}", lip.way());
+        assert!(!lip.moved(361, 1572 - 154, 20_000_000), "the same place is no move");
+        // (span: the screen less 30 logical px, in device px)
+        assert_eq!(LIP_SPAN, 1540.0);
+        // a contact that went sideways is not the lip
+        let mut m = opened();
+        m.grab(360, 1580, 0);
+        m.moved(380, 1578, 8_000_000);
+        assert!(m.lip().is_none());
+    }
+
+    #[test]
+    fn the_agents_lip_closes_where_the_throw_would_carry_it_short_of_072() {
+        // spring.js project(v, 0.99): v / 1000 · 0.99 / 0.01
+        assert!((project(1000.0, 0.99) - 99.0).abs() < 1e-3);
+        // at rest: by where it stands
+        assert!(Lip::shuts(0.6, 0.0));
+        assert!(!Lip::shuts(0.8, 0.0));
+        // thrown up from 0.8: 2000 px/s carries it 198 px, 0.13 of the span, past the line
+        assert!(Lip::shuts(0.8, -2000.0));
+        // thrown back down from 0.65: it goes back
+        assert!(!Lip::shuts(0.65, 1500.0));
+        // through the finger's own samples: up 20 px every 8 ms (2500 px/s) and let go
+        let flick = |hold: u64| {
+            let mut m = opened();
+            m.grab(360, 1590, 0);
+            let mut y = 1590;
+            let mut t = 0;
+            m.moved(360, y - 10, 4_000_000);
+            let mut lip = m.lip().unwrap();
+            for _ in 0..12 {
+                y -= 20;
+                t += 8_000_000;
+                lip.moved(360, y, t);
+            }
+            lip.p = 0.85;
+            lip.release(t + hold)
+        };
+        let (closes, v) = flick(0);
+        assert!(closes, "flicked up from 0.85: it closes");
+        assert!((v - (-2500.0 / LIP_SPAN)).abs() < 0.15, "the hand's speed in p a second: {v}");
+        // the same, held still a tenth of a second before it lifts: no throw, it goes back
+        let (closes, v) = flick(100_000_000);
+        assert!(!closes && v.abs() < 1e-3, "{closes} {v}");
+        // a drag reversed: drawn up, then pushed back down and let go moving down at 0.68: the
+        // throw carries it back past the line, it goes back with the hand's (downward) speed
+        let mut m = opened();
+        m.grab(360, 1590, 0);
+        m.moved(360, 1580, 4_000_000);
+        let mut lip = m.lip().unwrap();
+        let (mut y, mut t) = (1580, 4_000_000u64);
+        for _ in 0..20 {
+            y -= 30;
+            t += 8_000_000;
+            lip.moved(360, y, t);
+        }
+        for _ in 0..6 {
+            y += 25;
+            t += 8_000_000;
+            lip.moved(360, y, t);
+        }
+        lip.p = 0.68;
+        let (closes, v) = lip.release(t);
+        assert!(!closes && v > 1.5, "pushed back down from 0.68: it goes back ({closes} {v})");
+        // a move along the edge only is no change of its way (device.rs keeps its sample)
+        let mut m = opened();
+        m.grab(360, 1590, 0);
+        m.moved(360, 1580, 4_000_000);
+        let mut lip = m.lip().unwrap();
+        assert!(!lip.moved(370, 1580, 8_000_000));
+        assert!(lip.moved(370, 1560, 12_000_000));
+    }
+
+    #[test]
+    fn the_agents_screen_let_go_short_is_known_on_its_way_back() {
+        // on 'sheet' (0.42 s, critically damped) from 0.75 at rest: 1 − 0.25 e^(−wt)(1 + wt)
+        let t = Lip::back_after(0.75, 0.0, 0.865).unwrap();
+        let w = core::f32::consts::TAU / 0.42;
+        let at = |t: f32| 1.0 - 0.25 * (-w * t).exp() * (1.0 + w * t);
+        assert!(at(t) >= 0.865 && at(t - 0.001) < 0.865, "{t}");
+        assert!((0.09..0.12).contains(&t), "about a tenth of a second: {t}");
+        // thrown up it gets there sooner; already there: at once
+        assert!(Lip::back_after(0.75, 2.0, 0.865).unwrap() < t);
+        assert_eq!(Lip::back_after(0.9, 0.0, 0.865), Some(0.0));
+        // thrown down hard it still comes back (critically damped, from below 0.02 it does)
+        assert!(Lip::back_after(0.75, -5.0, 0.865).is_some());
     }
 }

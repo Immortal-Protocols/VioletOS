@@ -150,12 +150,15 @@ pub struct App {
     trial: bool,
     pressed: bool,
     back: bool,
+    /// How far its two keys have gone down: on the spring `press`, not in one frame. 0 the
+    /// back key, 1 Download and install.
+    presses: parts::Presses,
     fonts: Typography,
 }
 
 impl App {
     pub fn new() -> App {
-        App { exit: false, phase: Arc::new(Mutex::new(Phase::Idle)), system: None, slot: String::new(), trial: false, pressed: false, back: false, fonts: Typography::load() }
+        App { exit: false, phase: Arc::new(Mutex::new(Phase::Idle)), system: None, slot: String::new(), trial: false, pressed: false, back: false, presses: parts::Presses::default(), fonts: Typography::load() }
     }
     /// An update is staged: the next start runs it.
     pub fn ready(&self) -> bool {
@@ -170,6 +173,8 @@ impl App {
     pub fn enter(&mut self) {
         self.exit = false;
         self.pressed = false;
+        // (the page is seen anew: a key held as it went is at rest)
+        self.presses.clear();
         let info = violet::sys("update info");
         let fields = violet::fields(&info);
         self.slot = match (fields.get("slot").map(String::as_str), fields.get("running")) {
@@ -184,6 +189,10 @@ impl App {
     }
     pub fn animating(&self) -> bool {
         self.busy()
+    }
+    /// A key on its way down or back: it needs every frame until it rests.
+    pub fn moving(&self) -> bool {
+        self.presses.moving()
     }
     fn start(&mut self) {
         let Some(url) = URL else { return };
@@ -279,7 +288,7 @@ impl App {
         let f = &self.fonts;
         let phase = self.phase();
         parts::ground(c);
-        parts::back(c, self.back);
+        parts::back_moving(c, self.back, self.presses.travel(0, self.back));
         parts::title(c, f, "Updates", true);
         let x = layout::MARGIN;
         let (list, bar, line, note, key) = self.plan(&phase);
@@ -312,11 +321,11 @@ impl App {
             let h = fp::look().key;
             if self.busy() {
                 // loading: the key keeps its tone and shows only the spinner
-                parts::key(c, f, x, y, FULL, h, "", None, Tone::Strong, false);
+                parts::key_moving(c, f, x, y, FULL, h, "", None, Tone::Strong, false, self.presses.travel(1, false));
                 let b = fp::b();
                 super::faceplate::spinner(c, x + FULL / 2.0, y + h / 2.0, fp::tokens::size::ICON_MD, b.on_strong, b.strong);
             } else {
-                parts::large_key(c, f, (x, y, FULL, h), "Download and install", "download", Tone::Strong, self.pressed);
+                parts::large_key_moving(c, f, (x, y, FULL, h), "Download and install", "download", Tone::Strong, self.pressed, self.presses.travel(1, self.pressed));
             }
         }
         fp::home_indicator(c);

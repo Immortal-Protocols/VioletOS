@@ -109,7 +109,7 @@ pub enum Page {
 }
 
 /// Something under the finger, drawn pressed.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Hit {
     Home,
     Scan,
@@ -137,12 +137,23 @@ pub struct View<'a> {
     pub message: Option<&'a str>,
     pub scroll: i32,
     pub pressed: Option<Hit>,
+    /// How far each key that was touched has gone down (the spring `press`).
+    pub presses: &'a parts::Presses,
     pub keyboard: &'a Keyboard,
 }
 
 impl View<'_> {
     fn is_saved(&self, ssid: &[u8]) -> bool {
         self.saved.contains(&ssid)
+    }
+
+    /// How far a key stands down now, held or not: down under the finger and back after it
+    /// on the spring `press`, not in one frame.
+    fn travel(&self, key: Hit) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        self.presses.travel(h.finish(), self.pressed == Some(key))
     }
 }
 
@@ -197,7 +208,7 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
 }
 
 fn head(c: &mut Canvas, f: &Typography, v: &View, title: &str) {
-    super::faceplate::back_key(c, v.pressed == Some(Hit::Home));
+    parts::back_moving(c, v.pressed == Some(Hit::Home), v.travel(Hit::Home));
     parts::title(c, f, &f.fit(fp::t().readout_md, title, FULL - layout::INSET), true);
 }
 
@@ -329,9 +340,10 @@ fn hs_note(c: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, text: &str, f
     h
 }
 
-fn key_at(c: &mut Canvas, f: &Typography, r: Rect, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
+#[allow(clippy::too_many_arguments)]
+fn key_at(c: &mut Canvas, f: &Typography, r: Rect, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool, travel: f32) {
     let (x, y, w, h) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
-    parts::key(c, f, x, y, w, h, word, glyph, tone, pressed);
+    parts::key_moving(c, f, x, y, w, h, word, glyph, tone, pressed, travel);
 }
 
 /// A key that cannot be pressed yet: the key's tone, the print faint (fp-button disabled).
@@ -346,7 +358,7 @@ fn key_off(c: &mut Canvas, f: &Typography, r: Rect, word: &str) {
 /// The Connect key: strong, turning while it joins, faint until the page is complete.
 fn connect(c: &mut Canvas, f: &Typography, r: Rect, v: &View, ready: bool) {
     if v.joining.is_some() {
-        key_at(c, f, r, "", None, Tone::Strong, false);
+        key_at(c, f, r, "", None, Tone::Strong, false, v.travel(Hit::Connect));
         let b = fp::b();
         let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0 / fp::SCALE, (r.y0 + r.y1) as f32 / 2.0 / fp::SCALE);
         fpage::spinner(c, cx, cy, size::ICON_MD, b.on_strong, b.strong);
@@ -355,7 +367,8 @@ fn connect(c: &mut Canvas, f: &Typography, r: Rect, v: &View, ready: bool) {
     } else {
         let (x, y, w, h) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
         let (fill, ink) = parts::key_tones(Tone::Strong, v.pressed == Some(Hit::Connect));
-        let travel = if v.pressed == Some(Hit::Connect) { fp::tokens::press::TRAVEL } else { 0.0 };
+        // down and back on the spring `press`, the tone at once
+        let travel = v.travel(Hit::Connect);
         if let Some(fill) = fill {
             fp::plate(c, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
         }
@@ -385,7 +398,7 @@ fn password(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &Network
         None => ("8 to 63 characters".to_string(), false),
     };
     hs_note(c, f, x, FIELD.y1 as f32 / fp::SCALE + layout::SEAM_TIGHT, FULL, &hint, fault);
-    key_at(c, f, SHOW, if show { "Hide" } else { "Show" }, None, Tone::Key, v.pressed == Some(Hit::Show));
+    key_at(c, f, SHOW, if show { "Hide" } else { "Show" }, None, Tone::Key, v.pressed == Some(Hit::Show), v.travel(Hit::Show));
     let ready = if net.security == Security::Wpa3 { violet::wifi::valid_sae_password(text) } else { violet::wifi::valid_passphrase(text) };
     connect(c, f, connect_rect(), v, ready);
     if keyboard::TOP > connect_rect().y1 {

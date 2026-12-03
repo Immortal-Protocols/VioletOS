@@ -141,6 +141,9 @@ pub struct Compositor {
     /// pixels there are copied by the processor and the droplet drawn over them at once.
     pub overlay: Rect,
     pub overlay_wanted: bool,
+    /// The overlay's own print gives its pixels back (the agent's screen as the liquid's
+    /// outline): the composition leaves them to it rather than copying them bare first.
+    pub overlay_own: bool,
 }
 
 impl Compositor {
@@ -159,6 +162,7 @@ impl Compositor {
             top_rows: 0,
             overlay: Rect::new(0, 0, 0, 0),
             overlay_wanted: false,
+            overlay_own: false,
         }
     }
 
@@ -368,7 +372,16 @@ impl Compositor {
                         copy_open(hw, buf, part);
                     }
                 }
-                copy_rows(hw, buf, mid);
+                if self.overlay_own {
+                    // only beside it: under it the overlay's print gives the pixels back
+                    for side in [Rect::new(mid.x0, mid.y0, mid.x1.min(ov.x0), mid.y1), Rect::new(mid.x0.max(ov.x1), mid.y0, mid.x1, mid.y1)] {
+                        if side.x0 < side.x1 {
+                            copy_rows(hw, buf, side);
+                        }
+                    }
+                } else {
+                    copy_rows(hw, buf, mid);
+                }
                 pixels += r.area();
                 lo = lo.min(r.y0);
                 hi = hi.max(r.y1);

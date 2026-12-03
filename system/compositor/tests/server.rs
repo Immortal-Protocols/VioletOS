@@ -1871,3 +1871,404 @@ fn film_of_the_droplet_and_the_edge() {
         }
     }
 }
+
+// ---- display-agent-5: the agent's screen left from the bottom edge is a tracked gesture
+// (os/agent.js `lip`): while the finger drags the screen IS the liquid's outline at
+// p = clamp(1 + dy / span, 0.02, 1.02); let go, it closes from there at the hand's speed or goes
+// back to 1 on the sheet spring with it
+
+/// How far the outline beside the key stands poured out (0: the liquid at rest, 15 in; 1: past
+/// the far side, 420).
+fn poured(d: &ui::Droplet) -> f32 {
+    (d.reach_at(297.5) - 15.0) / 405.0
+}
+
+#[test]
+fn held_from_the_bottom_edge_the_agents_screen_is_the_outline_at_the_fingers_p() {
+    use ui::{droplet, Droplet};
+    // the agent's page in front: no liquid
+    let mut d = Droplet::new();
+    d.tone = 0xff20_4060;
+    // taken: p is 1, the page seen whole (nothing of the outline over it)
+    assert_eq!(d.track(0.0, false), 1.0);
+    assert_eq!(d.phase, droplet::TRACK);
+    assert_eq!(d.alpha(), 0.0, "the page whole under the finger");
+    // it follows the finger one to one: p = 1 + the way (a share of the span)
+    for way in [-0.03f32, -0.1, -0.25, -0.5, -0.8, -0.4, -0.05] {
+        let p = d.track(way, false);
+        assert!((p - (1.0 + way)).abs() < 1e-6, "{way}: {p}");
+        // the same outline the screen pours out on and runs back into (breathing by 1.6 at most)
+        assert!((poured(&d) - p).abs() < 1.7 / 405.0 + 1e-4, "{way}: the outline at {p}: {}", poured(&d));
+        // the page seen from 0.88 (agent.js `app.style.opacity`), whole at 0.995
+        let seen = ((p - 0.88) / 0.115).clamp(0.0, 1.0);
+        assert!((d.alpha() - (1.0 - seen)).abs() < 1e-5, "{p}: {}", d.alpha());
+        // its colour is the screen's tone once it is a quarter poured
+        if p > 0.25 {
+            assert_eq!(d.colour(), 0xff20_4060);
+        }
+    }
+    // never past 0.02 nor 1.02
+    assert_eq!(d.track(-3.0, false), 0.02);
+    assert_eq!(d.track(0.5, false), 1.02);
+    // held still it does not move on its own: frames change nothing
+    let p = d.track(-0.3, false);
+    let before = d.reach_at(500.0);
+    assert!(!d.step(0.016), "nothing to print while the finger holds it still");
+    assert_eq!(d.tracked().map(|t| t.0), Some(p));
+    // (only the breath of the liquid it runs back into, a third of 1.6 at 0.7)
+    assert!((d.reach_at(500.0) - before).abs() < 0.3 * 1.6 * 2.0 + 0.01);
+    // and it is no droplet a finger can take, nor anything that holds the app's frames back
+    assert!(d.hit().is_none() && !d.covers() && d.visible());
+}
+
+#[test]
+fn let_go_it_closes_from_where_it_stands_at_the_hands_speed() {
+    use ui::{droplet, Droplet};
+    // slow (the hand slower than the curve begins): the closing's own tau 0.075 from p, no jump
+    let mut d = Droplet::new();
+    d.track(-0.4, false);
+    let p0 = poured(&d);
+    d.track_close(-1.0);
+    assert_eq!(d.phase, droplet::CLOSING);
+    assert!((poured(&d) - p0).abs() < 1.7 / 405.0 + 1e-4, "from where it stood: {p0} {}", poured(&d));
+    assert_eq!(d.alpha(), 1.0);
+    steps(&mut d, 76);
+    assert!((poured(&d) / 0.6 - (-76.0f32 / 75.0).exp()).abs() < 0.03, "e^-1 of 0.6 after 75 ms: {}", poured(&d));
+    steps(&mut d, 500);
+    assert_eq!(d.phase, droplet::SHOWN, "into the liquid at rest, which stays (the agent is there)");
+    // thrown: a hand faster than the curve begins shortens tau to the hand's (0.6 / 10 p/s =
+    // 0.06), so the curve begins at the hand's speed
+    let mut d = Droplet::new();
+    d.track(-0.4, false);
+    d.track_close(-10.0);
+    let a = poured(&d);
+    d.step(0.002);
+    let v = (a - poured(&d)) / 0.002;
+    assert!((v - 10.0).abs() < 0.6, "it goes on at the hand's speed: {v} p/s");
+    // faster still: never shorter than the least tau, 0.04
+    let mut d = Droplet::new();
+    d.track(-0.4, false);
+    d.track_close(-60.0);
+    steps(&mut d, 40);
+    assert!((poured(&d) / 0.6 - (-1.0f32).exp()).abs() < 0.03, "tau 0.04: {}", poured(&d));
+    // thrown down while it closes (a mind changed in the last ms, still past the line): no
+    // shortening by a speed the other way
+    let mut d = Droplet::new();
+    d.track(-0.6, false);
+    d.track_close(3.0);
+    steps(&mut d, 76);
+    assert!((poured(&d) / 0.4 - (-76.0f32 / 75.0).exp()).abs() < 0.03, "{}", poured(&d));
+    // the agent gone: the liquid runs into the edge with it
+    let mut d = Droplet::new();
+    d.track(-0.4, true);
+    d.track_close(-2.0);
+    steps(&mut d, 600);
+    assert_eq!(d.phase, droplet::HIDDEN);
+    assert!(!d.visible());
+}
+
+#[test]
+fn let_go_short_it_goes_back_to_one_on_the_sheet_spring_with_the_hands_speed() {
+    use ui::{droplet, Droplet};
+    let mut d = Droplet::new();
+    d.track(-0.2, false);
+    d.track_back(1.5, true);
+    assert_eq!(d.phase, droplet::BACK);
+    let a = d.tracked().unwrap().0;
+    d.step(0.002);
+    let v = (d.tracked().unwrap().0 - a) / 0.002;
+    assert!((v - 1.5).abs() < 0.1, "it goes on at the hand's speed: {v}");
+    // on the sheet spring (0.42 s, critically damped): never past the whole screen; the page
+    // seen again from 0.88 on the way, the outline gone at 1
+    let (mut most, mut last_alpha, mut ms) = (0.0f32, 1.0f32, 0);
+    while d.phase == droplet::BACK {
+        d.step(0.004);
+        ms += 4;
+        if let Some((p, _)) = d.tracked() {
+            most = most.max(p);
+            assert!(d.alpha() <= last_alpha + 1e-6, "the page only comes in");
+            last_alpha = d.alpha();
+        }
+        assert!(ms < 2000);
+    }
+    assert!(most <= 1.0 + 1e-4, "no overshoot: {most}");
+    assert!((300..=900).contains(&ms), "settled on the sheet spring: {ms} ms");
+    assert_eq!(d.phase, droplet::HIDDEN);
+    assert!(!d.visible(), "the page alone again");
+    // caught on its way back, it is taken where it stands: no jump
+    let mut d = Droplet::new();
+    d.track(-0.3, false);
+    d.track_back(0.0, true);
+    steps(&mut d, 60);
+    let at = d.tracked().unwrap().0;
+    assert!(at > 0.7 && at < 0.95, "{at}");
+    assert!((d.track(0.0, false) - at).abs() < 1e-6, "taken where it stood");
+    assert!((d.track(-0.1, false) - (at - 0.1)).abs() < 1e-6, "and it follows from there");
+    // from 1.02 (pulled down past the whole screen) it comes back to 1
+    let mut d = Droplet::new();
+    d.track(0.4, false);
+    d.track_back(0.0, true);
+    steps(&mut d, 1000);
+    assert_eq!(d.phase, droplet::HIDDEN);
+    // let go over the app under it (the surface holds Home's frame, not the page): the page is
+    // not seen through the outline until it is in the surface; in before 0.88 (as the runtime
+    // times it), it is seen on the way's own progress
+    let mut d = Droplet::new();
+    d.track(-0.3, false);
+    d.track_back(0.0, false);
+    steps(&mut d, 60);
+    let p = d.tracked().unwrap().0;
+    assert!(p < 0.88, "{p}");
+    assert_eq!(d.alpha(), 1.0, "the page is not in the surface: not seen");
+    d.page_in();
+    while d.tracked().is_some_and(|t| t.0 < 0.95) {
+        d.step(0.004);
+    }
+    let p = d.tracked().unwrap().0;
+    assert!((d.alpha() - (1.0 - ((p - 0.88) / 0.115).clamp(0.0, 1.0))).abs() < 1e-5, "seen on the way's own progress: {}", d.alpha());
+    // in late (the way past 0.88): it comes in on the opening's own short ease (QUICK, 140 ms),
+    // from not seen, never cut in at the way's place
+    let mut d = Droplet::new();
+    d.track(-0.3, false);
+    d.track_back(0.0, false);
+    steps(&mut d, 200);
+    let p = d.tracked().unwrap().0;
+    assert!(p > 0.9, "past where the page is seen: {p}");
+    assert_eq!(d.alpha(), 1.0, "the page is not in the surface: not seen");
+    d.page_in();
+    d.step(0.004);
+    let a = d.alpha();
+    assert!(a > 0.9 && a < 1.0, "it begins to come in, no jump: {a}");
+    let mut last = a;
+    let mut ms = 4;
+    while d.phase == droplet::BACK {
+        d.step(0.004);
+        ms += 4;
+        if d.phase == droplet::BACK {
+            assert!(d.alpha() <= last + 1e-6, "the page only comes in");
+            last = d.alpha();
+        }
+        assert!(ms < 2000);
+    }
+    assert!(ms >= 140, "whole only after its ease: {ms} ms");
+    assert_eq!(d.phase, droplet::HIDDEN);
+    // back at 1 before the page is in: the tone over all of it, held still (never the app under
+    // it bare), until the page comes
+    let mut d = Droplet::new();
+    d.track(-0.3, false);
+    d.track_back(0.0, false);
+    steps(&mut d, 1500);
+    assert_eq!(d.phase, droplet::BACK);
+    assert_eq!((d.tracked().unwrap().0, d.alpha()), (1.0, 1.0));
+    assert!(!d.step(0.016), "nothing to print while it waits");
+    d.page_in();
+    steps(&mut d, 200);
+    assert_eq!(d.phase, droplet::HIDDEN, "the page whole once it came");
+    // caught again on its way back before the page was in: the hold keeps the page unseen
+    // (the surface holds the app under it still) until it comes
+    let mut d = Droplet::new();
+    d.track(-0.3, false);
+    d.track_back(0.0, false);
+    steps(&mut d, 200);
+    let at = d.tracked().unwrap().0;
+    assert!(at > 0.9);
+    assert!((d.track(0.0, false) - at).abs() < 1e-6, "taken where it stood");
+    assert_eq!(d.alpha(), 1.0, "the app under it is not seen through the outline");
+    d.page_in();
+    let p = d.track(0.01, false);
+    assert!((d.alpha() - (1.0 - ((p - 0.88) / 0.115).clamp(0.0, 1.0))).abs() < 1e-5);
+}
+
+fn lip(d: &mut Display, p: &mut Phone, value: u32, x: f32, under: bool) -> Message {
+    let mut m = Message::new(EXECUTE, SCREEN_LIP, value);
+    m.arg = x.to_bits();
+    m.data[0] = under as u8;
+    // (printed at once: the checks read the screen right after)
+    m.data[1] = 1;
+    d.call(p, OPEN, m)
+}
+
+/// A phone with Home's frame, then the agent's page in front (its liquid gone).
+fn agent_in_front(isle: [u8; 4]) -> (Display, Phone) {
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for title in ["Home"; 40].iter().chain(["AGENT"; 1].iter()) {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, title, isle);
+    }
+    p.surface.fill(0xff20_2020);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..30 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", isle);
+    }
+    (d, p)
+}
+
+#[test]
+fn the_lip_is_refused_where_there_is_no_agents_screen_to_hold() {
+    let (mut d, mut p) = phone(None);
+    // no band over the app (or not the agent's page in front): no liquid to draw it with
+    assert_eq!(lip(&mut d, &mut p, LIP_HOLD, 0.0, false).op, DENIED);
+    assert_eq!(lip(&mut d, &mut p, LIP_CLOSE, -1.0, true).op, DENIED);
+    assert_eq!(lip(&mut d, &mut p, LIP_HOLD, f32::NAN, false).op, INVALID);
+    assert_eq!(lip(&mut d, &mut p, 9, 0.0, false).op, INVALID);
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let (mut d, mut p) = agent_in_front(isle);
+    // let go without a hold: nothing to let go of
+    assert_eq!(lip(&mut d, &mut p, LIP_BACK, 0.0, false).op, DENIED);
+    assert_eq!(lip(&mut d, &mut p, LIP_HOLD, 0.0, false).op, OK);
+}
+
+#[test]
+fn on_the_handset_the_agents_screen_follows_a_finger_from_the_bottom_edge_and_closes_from_there() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let tone = 0xffd8_d7d0;
+    let (mut d, mut p) = agent_in_front(isle);
+    assert_eq!(p.pixel(100, 1200), 0xff20_2020, "the agent's page");
+    // taken from the bottom edge: p is 1 and the page is whole
+    let r = lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    assert_eq!((r.op, f32::from_bits(r.arg)), (OK, 1.0));
+    assert_eq!(p.pixel(100, 1200), 0xff20_2020, "the page whole under the finger");
+    // drawn up a little: the outline (all of the screen) with the page seen through it
+    let r = lip(&mut d, &mut p, LIP_HOLD, -0.06, false);
+    assert!((f32::from_bits(r.arg) - 0.94).abs() < 1e-6);
+    let c = p.pixel(100, 1200);
+    assert!(c != 0xff20_2020 && c != tone, "the page seen through the tone: {c:08x}");
+    // on past 0.88: the tone alone; the runtime then puts Home's frame in the surface, which is
+    // seen only where the outline has drawn in
+    let r = lip(&mut d, &mut p, LIP_HOLD, -0.3, false);
+    assert!((f32::from_bits(r.arg) - 0.7).abs() < 1e-6);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(600, 1200), tone, "inside the outline at 0.7");
+    assert_eq!(p.pixel(100, 1200), 0xfff3_f2ed, "Home beside it (123 px in from the left at 0.7)");
+    // held still: nothing moves while the band and the frames go on
+    for _ in 0..5 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", isle);
+    }
+    assert_eq!((p.pixel(600, 1200), p.pixel(100, 1200)), (tone, 0xfff3_f2ed));
+    // (0.7 of the way from 15 to 420 in: 298.5 from the key's edge, 61.5 from the left)
+    assert_eq!(p.pixel(110, 1200), 0xfff3_f2ed);
+    assert_eq!(p.pixel(136, 1200), tone);
+    // let go, thrown up: it closes from 0.7 at once (the surface holds Home already)
+    assert_eq!(lip(&mut d, &mut p, LIP_CLOSE, -3.0, true).op, OK);
+    for _ in 0..6 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", isle);
+    }
+    // 100 ms: 0.7 e^(-100/75) = 0.18, in to 88 from the key's edge
+    assert_eq!(p.pixel(300, 1200), 0xfff3_f2ed, "run back from where the finger left it");
+    // only now does the runtime hand over to Home: the closing goes on, not begun again
+    p.now += 16_700_000;
+    sync_titled(&mut d, &mut p, "Home", isle);
+    assert_eq!(p.pixel(300, 1200), 0xfff3_f2ed, "not begun again from the whole screen");
+    assert_eq!(p.pixel(600, 1200), 0xfff3_f2ed);
+    for _ in 0..30 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "Home", isle);
+    }
+    // the liquid at rest beside the key again (the agent is there)
+    assert_eq!(p.pixel(715, 595), 0xff00_0000, "the liquid at rest");
+    assert_eq!(p.pixel(600, 1200), 0xfff3_f2ed);
+}
+
+#[test]
+fn on_the_handset_a_screen_let_go_short_goes_back_and_the_agent_stays() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let tone = 0xffd8_d7d0;
+    let (mut d, mut p) = agent_in_front(isle);
+    lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    lip(&mut d, &mut p, LIP_HOLD, -0.2, false);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(100, 1200), tone, "inside the outline at 0.8 (it covers all)");
+    // let go short: the runtime puts the agent's page back in the surface first, then lets go
+    p.surface.fill(0xff20_2020);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(100, 1200), tone, "the tone over all still: no page shows bare");
+    assert_eq!(lip(&mut d, &mut p, LIP_BACK, 0.5, true).op, OK);
+    let mut events = 0;
+    for _ in 0..50 {
+        p.now += 16_700_000;
+        events |= sync_titled(&mut d, &mut p, "AGENT", isle).arg;
+    }
+    assert_eq!(p.pixel(100, 1200), 0xff20_2020, "the page whole again");
+    assert_eq!(p.pixel(715, 595), 0xff20_2020, "and no liquid at the key: the page is in front");
+    assert_eq!(events & (EV_AGENT_OPEN | EV_AGENT_AWAY | EV_HOME), 0, "nothing for the runtime to do");
+}
+
+#[test]
+fn on_the_handset_the_agent_leaving_while_held_closes_from_where_it_stands() {
+    // the power key pressed twice (or the agent going) while a finger holds the screen: it runs
+    // back from the finger's p, not from the whole screen
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let tone = 0xffd8_d7d0;
+    let (mut d, mut p) = agent_in_front(isle);
+    lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    lip(&mut d, &mut p, LIP_HOLD, -0.4, false);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    p.now += 16_700_000;
+    sync_titled(&mut d, &mut p, "Home", isle);
+    assert_eq!(p.pixel(100, 1200), 0xfff3_f2ed, "from 0.6, not from the whole screen");
+    assert_eq!(p.pixel(700, 1200), tone);
+    // a hold that comes after it has gone is refused
+    assert_eq!(lip(&mut d, &mut p, LIP_HOLD, -0.4, false).op, DENIED);
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "Home", isle);
+    }
+    assert_eq!(p.pixel(600, 1200), 0xfff3_f2ed);
+    assert_eq!(p.pixel(715, 595), 0xff00_0000, "the liquid at rest");
+}
+
+#[test]
+fn on_the_handset_a_fingers_every_move_on_the_agents_screen_is_printed_once_a_panel_frame() {
+    // the touch controller reports about 250 moves a second: the outline (most of the screen)
+    // is printed once a panel frame, the latest p, unless the runtime asks for it at once
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let tone = 0xffd8_d7d0;
+    let (mut d, mut p) = agent_in_front(isle);
+    lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    lip(&mut d, &mut p, LIP_HOLD, -0.4, false);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(300, 1200), tone);
+    // two moves 4 ms apart, not asked at once: the first frame's print waits
+    let hold = |d: &mut Display, p: &mut Phone, x: f32| {
+        let mut m = Message::new(EXECUTE, SCREEN_LIP, LIP_HOLD);
+        m.arg = x.to_bits();
+        d.call(p, OPEN, m)
+    };
+    p.now += 4_000_000;
+    assert_eq!(f32::from_bits(hold(&mut d, &mut p, -0.7).arg), 0.3);
+    p.now += 4_000_000;
+    assert_eq!(f32::from_bits(hold(&mut d, &mut p, -0.75).arg), 0.25);
+    assert_eq!((p.pixel(300, 1200), p.pixel(300, 700)), (tone, tone), "not printed at each move");
+    // Display's own pass when the frame is up prints the latest
+    let wait = d.next_tick_ms(p.now, false).unwrap();
+    assert!(wait <= 8, "{wait}");
+    p.now += wait as u64 * 1_000_000;
+    d.tick(&mut p);
+    // (at 0.25 its plateau, 116 in, runs about the key's height)
+    assert_eq!(p.pixel(300, 700), 0xfff3_f2ed, "the outline at 0.25");
+    assert_eq!(p.pixel(700, 700), tone);
+}

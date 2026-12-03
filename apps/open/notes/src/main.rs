@@ -268,7 +268,7 @@ fn key_feel(press: Option<Press>) -> Option<&'static str> {
 }
 
 /// What is under the finger and shows it.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Press {
     Bar(usize),
     New,
@@ -374,6 +374,9 @@ struct Notes {
     swiped: Option<Rect>,
     notice: Option<Notice>,
     pressed: Option<Press>,
+    /// How far each key that was touched has gone down: on the spring `press`, down under the
+    /// finger and back after it (fp-button, gesture.js `pressable`), not in one frame.
+    presses: parts::Presses,
     down: Option<Down>,
     pane: Option<Pane>,
     /// How high the large key is now: it moves to a control's height on the spring `move`
@@ -413,6 +416,7 @@ impl Notes {
             swiped: None,
             notice: None,
             pressed: None,
+            presses: parts::Presses::default(),
             down: None,
             pane: None,
             kb_on: false,
@@ -423,6 +427,14 @@ impl Notes {
             spare: None,
             spare_ready: false,
         }
+    }
+
+    /// How far a key stands down now, held or not (on the spring `press`).
+    fn travel(&self, key: Press) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        self.presses.travel(h.finish(), self.pressed == Some(key))
     }
 
     /// How far the keyboard is up, 0 to 1, as it is drawn now.
@@ -625,7 +637,7 @@ impl Notes {
             parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
         }
         cv.set_clip(clip);
-        parts::large_key(cv, &self.fonts, at.key, "New note", "plus", Tone::Strong, self.pressed == Some(Press::New));
+        parts::large_key_moving(cv, &self.fonts, at.key, "New note", "plus", Tone::Strong, self.pressed == Some(Press::New), self.travel(Press::New));
     }
 
     // ------------------------------------------------------------ one note
@@ -645,9 +657,9 @@ impl Notes {
     fn draw_note(&self, cv: &mut Canvas, i: usize, typing: bool) {
         let f = &self.fonts;
         parts::ground(cv);
-        parts::back(cv, self.pressed == Some(Press::Back));
+        parts::back_moving(cv, self.pressed == Some(Press::Back), self.travel(Press::Back));
         let (x, y, _) = trash_key();
-        parts::square_key(cv, x, y, "trash", self.pressed == Some(Press::Trash));
+        parts::square_key_moving(cv, x, y, "trash", self.pressed == Some(Press::Trash), self.travel(Press::Trash));
         let (made, _, text) = &self.book.notes[i];
         let (day, top, foot) = page(if typing || self.keys.moving() { self.up() } else { 0.0 });
         f.label(cv, fp::t().fine, &format!("made {}", when(*made)), layout::INSET, day, fp::g().ink_2);
@@ -741,7 +753,7 @@ impl Notes {
             Page::Edit(_) => page(self.up()).2,
         };
         let was = self.drawn_foot.replace(foot);
-        let alone = self.keys.moving() && !self.offer.playing() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating() && !self.flow.moving() && self.down.is_none();
+        let alone = self.keys.moving() && !self.offer.playing() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating() && !self.flow.moving() && self.down.is_none() && !self.presses.moving();
         let was = was.filter(|_| alone)?;
         // (from a little above, for the caret and the last line's descenders)
         let top = fp::px(was.min(foot) - fp::t().heading.line).max(0);
@@ -751,6 +763,11 @@ impl Notes {
     fn draw(&mut self, cv: &mut Canvas) {
         self.sync_keyboard();
         self.aim_key();
+        if self.pressed.is_none() {
+            // a key let go on a screen that has gone (New note, Back, Trash) comes back there
+            // too, so it is not still down when that screen is seen again
+            self.presses.let_go();
+        }
         if let Some(pane) = self.pane.take() {
             // the list, and over it the note as far as it has come in from the right
             self.draw_list(cv, false);
@@ -920,6 +937,8 @@ impl Notes {
                 self.input(key);
             }
         }
+        // a key on its way down or back (drawn where its spring has it)
+        dirty |= self.presses.moving();
         dirty
     }
 
@@ -931,7 +950,8 @@ impl Notes {
             || self.flow.moving()
             || self.typing != self.kb_on
             || self.pane.as_ref().is_some_and(|p| !p.held)
-            || self.notice.as_ref().is_some_and(|n| n.drop.moving());
+            || self.notice.as_ref().is_some_and(|n| n.drop.moving())
+            || self.presses.moving();
         if moving {
             return Some(violet::frame::due());
         }
@@ -1224,6 +1244,8 @@ impl Notes {
     fn let_go(&mut self) {
         self.down = None;
         self.pressed = None;
+        // (a key held as it went is at rest when the screen is seen again, not springing up)
+        self.presses.clear();
         self.on_keys = false;
         if let Some(i) = self.swipe.committed() {
             self.erase(i);
@@ -1408,6 +1430,69 @@ mod tests {
         assert_eq!(key_feel(Some(Press::Bar(0))), None);
         assert_eq!(key_feel(Some(Press::Trash)), Some("press"));
         fp::feel::record(false);
+    }
+
+    /// A key goes down on the spring `press` (not 2 px in one frame), frames run while it moves,
+    /// and once it is back at rest the screen asks for none.
+    #[test]
+    fn a_key_goes_down_and_back_on_its_spring_and_then_the_screen_rests() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("press");
+        let mut cv = Canvas::new(violet::W, violet::H);
+        notes.draw(&mut cv);
+        notes.step();
+        assert_eq!(notes.wait(), None, "nothing moves before the touch");
+        let (kx, ky, kw, kh) = frame(0.0, key_height(0.0)).key;
+        let (x, y) = (fp::px(kx + kw / 2.0), fp::px(ky + kh / 2.0));
+        notes.touch(device::TOUCH_DOWN, x, y);
+        notes.draw(&mut cv);
+        assert!(notes.presses.moving() && notes.wait().is_some(), "frames run while it goes down");
+        std::thread::sleep(Duration::from_millis(30));
+        let part = notes.travel(Press::New);
+        assert!(part > 0.0 && part < tokens::press::TRAVEL, "part of the way down: {part}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!((notes.travel(Press::New) - tokens::press::TRAVEL).abs() < 0.05);
+        // the finger slides off: no tap, and the key comes back on its spring
+        let off = y - fp::px(gesture::SLOP * 3.0);
+        notes.touch(device::TOUCH_MOVE, x, off);
+        assert_eq!(notes.pressed, None);
+        notes.draw(&mut cv);
+        assert!(notes.step() && notes.wait().is_some(), "frames run while it comes back");
+        std::thread::sleep(Duration::from_millis(400));
+        notes.touch(device::TOUCH_UP, x, off);
+        assert!(!notes.step() && notes.wait().is_none(), "at rest it asks for no frames");
+        assert_eq!(notes.travel(Press::New), 0.0);
+    }
+
+    /// New note held all the way down and let go opens a note: the list it stood on is no
+    /// longer drawn, and it comes back all the same (it is not found still down, springing up,
+    /// when the list is seen again). A key held as the application goes behind is at rest.
+    #[test]
+    fn a_key_let_go_as_its_screen_goes_is_not_found_down_on_the_way_back() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("press-gone");
+        let mut cv = Canvas::new(violet::W, violet::H);
+        notes.draw(&mut cv);
+        let (kx, ky, kw, kh) = frame(0.0, key_height(0.0)).key;
+        let (x, y) = (fp::px(kx + kw / 2.0), fp::px(ky + kh / 2.0));
+        notes.touch(device::TOUCH_DOWN, x, y);
+        notes.draw(&mut cv);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!notes.presses.moving(), "held all the way down");
+        notes.touch(device::TOUCH_UP, x, y);
+        assert!(matches!(notes.page, Page::Edit(_)), "a new note");
+        notes.draw(&mut cv);
+        assert!(notes.presses.moving() && notes.wait().is_some(), "New note comes back, unseen");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!notes.presses.moving());
+        assert_eq!(notes.travel(Press::New), 0.0, "at rest, not down");
+        // the application goes behind with a finger on a key: at rest when it is seen again
+        notes.touch(device::TOUCH_DOWN, fp::px(parts::BACK.0 + 8.0), fp::px(parts::BACK.1 + 8.0));
+        assert_eq!(notes.pressed, Some(Press::Back));
+        notes.draw(&mut cv);
+        std::thread::sleep(Duration::from_millis(300));
+        notes.let_go();
+        assert!(!notes.presses.moving() && notes.travel(Press::Back) == 0.0);
     }
 
     #[test]

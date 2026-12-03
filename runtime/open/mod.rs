@@ -1824,6 +1824,9 @@ impl Runtime {
         }
         if focused && !self.focused {
             self.shell.dirty = true;
+            // (a hold of the agent's screen the screen went off under: over, device.rs; power.rs
+            // turns it off without passing the loss of focus below)
+            self.lip_forget();
             // Display passes on changes only, never idle samples that would
             // arm the shell: a finger already lifted counts as lifted.
             self.shell.arm_with(trusted_ui::word() & ST_DOWN != 0);
@@ -1843,6 +1846,8 @@ impl Runtime {
             if let Some(i) = self.foreground.filter(|_| !trusted_ui::shown_over()) {
                 self.lifecycle(i, abi::LIFECYCLE_FOCUS_LOST);
             }
+            // a finger holding the agent's screen from the bottom edge: no longer (device.rs)
+            self.lip_forget();
         }
         self.focused = focused;
         if !focused {

@@ -86,6 +86,8 @@ pub struct Carry {
     sprite: Canvas,
     /// the sprite at `LIFT`, made once the tile has grown
     lifted: Option<Canvas>,
+    /// a canvas of the lifted sprite's size to make it in (`lifted_size`), given at the pick
+    room: Option<Canvas>,
     /// its top left while the finger holds it (device px)
     at: (f32, f32),
     /// where the finger holds it, from its top left
@@ -106,7 +108,13 @@ impl Carry {
     pub fn pick(name: String, sprite: Canvas, at: (i32, i32), grab: (i32, i32), now: Instant) -> Carry {
         let mut scale = Tween::at(1.0);
         scale.aim(LIFT, now, 0.0, duration::QUICK / 1000.0, Curve::Standard);
-        Carry { name, sprite, lifted: None, at: (at.0 as f32, at.1 as f32), grab, scale, back: None, scrolling: Motion::at(0.0), drawn: None }
+        Carry { name, sprite, lifted: None, room: None, at: (at.0 as f32, at.1 as f32), grab, scale, back: None, scrolling: Motion::at(0.0), drawn: None }
+    }
+
+    /// A canvas of `lifted_size` to make the grown tile in (one kept from before: a new one is
+    /// fresh memory, found page by page as the tile is first drawn grown).
+    pub fn give_room(&mut self, room: Canvas) {
+        self.room = Some(room);
     }
 
     /// The finger moved: the tile's top left follows it.
@@ -165,6 +173,11 @@ impl Carry {
         self.sprite
     }
 
+    /// The tile at its own size, and the canvas it was drawn grown in (to be kept for the next).
+    pub fn into_canvases(self) -> (Canvas, Option<Canvas>) {
+        (self.sprite, self.lifted.or(self.room))
+    }
+
     /// The box it stands in now (device px), at its size of the moment about its middle.
     pub fn rect(&self, cell: Rect, now: Instant) -> Rect {
         let (x, y) = self.top_left(cell);
@@ -186,7 +199,8 @@ impl Carry {
             put(out, &self.sprite, x.round() as i32, y.round() as i32, area, ground);
         } else if k == LIFT && !self.scale.moving(now) {
             // grown, it stays that size while it is carried: scaled once
-            let lifted = self.lifted.get_or_insert_with(|| scale_sprite(&self.sprite, LIFT, ground));
+            let (sprite, room) = (&self.sprite, &mut self.room);
+            let lifted = self.lifted.get_or_insert_with(|| scale_sprite(room.take(), sprite, LIFT, ground));
             let (lw, lh) = (lifted.w as f32, lifted.h as f32);
             put(out, lifted, (cx - lw / 2.0).round() as i32, (cy - lh / 2.0).round() as i32, area, ground);
         } else {
@@ -249,10 +263,17 @@ fn put(out: &mut Canvas, sprite: &Canvas, x: i32, y: i32, area: Rect, ground: u3
     }
 }
 
-/// `sprite` drawn `k` times its size into a canvas of its own (its ground round it).
-fn scale_sprite(sprite: &Canvas, k: f32, ground: u32) -> Canvas {
+/// The size of a `w` × `h` tile drawn at `LIFT` in a canvas of its own.
+pub fn lifted_size(w: usize, h: usize) -> (usize, usize) {
+    ((w as f32 * LIFT).ceil() as usize, (h as f32 * LIFT).ceil() as usize)
+}
+
+/// `sprite` drawn `k` times its size into a canvas of its own (its ground round it): `room`
+/// if it is that size.
+fn scale_sprite(room: Option<Canvas>, sprite: &Canvas, k: f32, ground: u32) -> Canvas {
     let (w, h) = ((sprite.w as f32 * k).ceil() as usize, (sprite.h as f32 * k).ceil() as usize);
-    let mut out = Canvas::new(w, h);
+    let mut out = room.filter(|c| (c.w, c.h) == (w, h)).unwrap_or_else(|| Canvas::new(w, h));
+    out.reset_clip();
     out.fill(out.bounds(), ground);
     let area = out.bounds();
     scaled_over(&mut out, sprite, (w as f32 / 2.0, h as f32 / 2.0), k, area, ground);
@@ -260,7 +281,10 @@ fn scale_sprite(sprite: &Canvas, k: f32, ground: u32) -> Canvas {
 }
 
 /// `sprite`, `k` times its size about the point (`cx`, `cy`) of `out`, sampled between pixels,
-/// within `area`; where all four samples are its ground, what is under it stays.
+/// within `area`; where all four samples are its ground, what is under it stays. (Where the
+/// four pixels a sample falls between are one colour, so is the sample: along a row a run of
+/// such pixels, most of a tile being its plate, is laid at once, as far as the two rows of the
+/// sprite under it stay that colour; the pixels laid are the ones a sample each would give.)
 fn scaled_over(out: &mut Canvas, sprite: &Canvas, (cx, cy): (f32, f32), k: f32, area: Rect, ground: u32) {
     let (w, h) = (sprite.w as f32, sprite.h as f32);
     let (x0, y0) = (cx - w * k / 2.0, cy - h * k / 2.0);
@@ -275,20 +299,42 @@ fn scaled_over(out: &mut Canvas, sprite: &Canvas, (cx, cy): (f32, f32), k: f32, 
     // where a pixel's middle falls in the sprite, in 1/256 of a pixel
     let at = |d: f32, o: f32| -> i32 { (((d + 0.5 - o) / k - 0.5) * 256.0).round() as i32 };
     let cols: Vec<i32> = (dst.x0..dst.x1).map(|x| at(x as f32, x0)).collect();
+    let len = cols.len();
+    let row_of = |sy: i32| (sy >= 0 && sy < sh).then(|| &sprite.px[(sy * sw) as usize..((sy + 1) * sw) as usize]);
     for y in dst.y0..dst.y1 {
         let fy = at(y as f32, y0);
         let (sy, wy) = (fy >> 8, (fy & 255) as u32);
-        let row = y as usize * out.w;
-        for (n, x) in (dst.x0..dst.x1).enumerate() {
+        let row = y as usize * out.w + dst.x0 as usize;
+        let rows = row_of(sy).zip(row_of(sy + 1));
+        let mut n = 0;
+        while n < len {
             let fx = cols[n];
             let (sx, wx) = (fx >> 8, (fx & 255) as u32);
-            let (p00, p10, p01, p11) = (px(sx, sy), px(sx + 1, sy), px(sx, sy + 1), px(sx + 1, sy + 1));
-            if p00 == ground && p10 == ground && p01 == ground && p11 == ground {
-                continue;
+            if let Some((top, bottom)) = rows.filter(|_| sx >= 0 && sx + 1 < sw) {
+                let (sx, c) = (sx as usize, top[sx as usize]);
+                if top[sx + 1] == c && bottom[sx] == c && bottom[sx + 1] == c {
+                    // the columns on from it that are this colour in both rows, and the pixels
+                    // whose samples fall within them (their columns only go on, a step or none
+                    // a pixel)
+                    let last = sx + 1 + crate::tremble::same_run(&top[sx + 2..], &bottom[sx + 2..], c);
+                    let mut m = n + 1;
+                    while m < len && (cols[m] >> 8) as usize + 1 <= last {
+                        m += 1;
+                    }
+                    if c != ground {
+                        out.px[row + n..row + m].fill(0xff00_0000 | c);
+                    }
+                    n = m;
+                    continue;
+                }
             }
-            let top = violet::canvas::mix_w(p00, p10, wx);
-            let bottom = violet::canvas::mix_w(p01, p11, wx);
-            out.px[row + x as usize] = violet::canvas::mix_w(top, bottom, wy);
+            let (p00, p10, p01, p11) = (px(sx, sy), px(sx + 1, sy), px(sx, sy + 1), px(sx + 1, sy + 1));
+            if !(p00 == ground && p10 == ground && p01 == ground && p11 == ground) {
+                let top = violet::canvas::mix_w(p00, p10, wx);
+                let bottom = violet::canvas::mix_w(p01, p11, wx);
+                out.px[row + n] = violet::canvas::mix_w(top, bottom, wy);
+            }
+            n += 1;
         }
     }
 }
@@ -411,6 +457,71 @@ mod tests {
         assert!(r.width() >= 52 && r.width() <= 53, "{r:?}");
         // its white reached column 68 at its size; grown, 69 is (all but) white too
         assert!((out.get(69, 45) >> 16) & 0xff > 0xe0, "grown past its box: {:x}", out.get(69, 45));
+    }
+
+    /// The tile scaled as it was before runs of one colour were laid at once (a sample a
+    /// pixel): what it draws now has to be this, pixel for pixel.
+    fn scaled_a_sample_a_pixel(out: &mut Canvas, sprite: &Canvas, (cx, cy): (f32, f32), k: f32, area: Rect, ground: u32) {
+        let (w, h) = (sprite.w as f32, sprite.h as f32);
+        let (x0, y0) = (cx - w * k / 2.0, cy - h * k / 2.0);
+        let dst = Rect::new(x0.floor() as i32, y0.floor() as i32, (x0 + w * k).ceil() as i32, (y0 + h * k).ceil() as i32).intersect(area).intersect(out.bounds());
+        if dst.is_empty() {
+            return;
+        }
+        let (sw, sh) = (sprite.w as i32, sprite.h as i32);
+        let px = |sx: i32, sy: i32| -> u32 { if sx < 0 || sy < 0 || sx >= sw || sy >= sh { ground } else { sprite.px[(sy * sw + sx) as usize] } };
+        let at = |d: f32, o: f32| -> i32 { (((d + 0.5 - o) / k - 0.5) * 256.0).round() as i32 };
+        for y in dst.y0..dst.y1 {
+            let fy = at(y as f32, y0);
+            let (sy, wy) = (fy >> 8, (fy & 255) as u32);
+            for x in dst.x0..dst.x1 {
+                let fx = at(x as f32, x0);
+                let (sx, wx) = (fx >> 8, (fx & 255) as u32);
+                let (p00, p10, p01, p11) = (px(sx, sy), px(sx + 1, sy), px(sx, sy + 1), px(sx + 1, sy + 1));
+                if p00 == ground && p10 == ground && p01 == ground && p11 == ground {
+                    continue;
+                }
+                let top = violet::canvas::mix_w(p00, p10, wx);
+                let bottom = violet::canvas::mix_w(p01, p11, wx);
+                out.px[y as usize * out.w + x as usize] = violet::canvas::mix_w(top, bottom, wy);
+            }
+        }
+    }
+
+    /// Runs of one colour laid at once give the very pixels a sample a pixel gave, at every
+    /// size it is drawn at on its way up and down, its ground (in its corners and inside it)
+    /// leaving what is under it, cut off by the area's edges.
+    #[test]
+    fn a_grown_tile_is_the_samples_it_stands_for() {
+        let ground = 0xff10_1010;
+        let mut s = Canvas::new(333, 170);
+        s.fill(s.bounds(), ground);
+        s.round_rect(Rect::new(0, 0, 333, 170), 24.0, 0xffe8_e4dc);
+        s.fill(Rect::new(30, 30, 90, 34), 0xff20_2020);
+        s.fill(Rect::new(200, 20, 240, 60), ground);
+        for i in 0..400u32 {
+            let (x, y) = ((i * 37 % 333) as i32, (i * 91 % 170) as i32);
+            s.px[(y * 333 + x) as usize] = 0xff00_0000 | i.wrapping_mul(2_654_435_761);
+        }
+        let mut under = Canvas::new(720, 600);
+        for (i, p) in under.px.iter_mut().enumerate() {
+            *p = 0xff00_0000 | (i as u32).wrapping_mul(40503);
+        }
+        for (k, (cx, cy), area) in [
+            (1.0f32, (360.0f32, 300.0f32), under.bounds()),
+            (1.013, (360.3, 300.7), under.bounds()),
+            (1.027, (200.5, 120.25), under.bounds()),
+            (LIFT, (360.0, 300.0), under.bounds()),
+            (LIFT, (150.0, 90.0), Rect::new(0, 100, 720, 400)),
+            (1.035, (600.0, 500.0), Rect::new(20, 0, 700, 560)),
+        ] {
+            let (mut a, mut b) = (Canvas::new(720, 600), Canvas::new(720, 600));
+            a.px.copy_from_slice(&under.px);
+            b.px.copy_from_slice(&under.px);
+            scaled_over(&mut a, &s, (cx, cy), k, area, ground);
+            scaled_a_sample_a_pixel(&mut b, &s, (cx, cy), k, area, ground);
+            assert!(a.px[..] == b.px[..], "at {k}, about ({cx}, {cy})");
+        }
     }
 
     /// Held at the top or the foot Home scrolls at a speed that grows with how far into the

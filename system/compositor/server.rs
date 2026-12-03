@@ -588,6 +588,7 @@ impl Display {
                 r.arg = self.ui.pass.lock() as u32;
                 r
             }
+            SCREEN_LIP => self.lip(&m, now),
             SCREEN_BRIGHTNESS => {
                 if m.value <= 100 {
                     self.brightness = m.value as u8;
@@ -891,6 +892,8 @@ impl Display {
                     self.droplet.go();
                     self.droplet_ns = hw.now_ns();
                 }
+                // going back to 1 over the app under it: the agent's page is in the surface now
+                self.droplet.page_in();
                 // its top rows and the band over them, in the same step
                 if self.over_app {
                     self.print_band(hw, Mode::App);
@@ -1203,8 +1206,14 @@ impl Display {
         // the agent's page has left (its key, or the power key pressed twice): it runs back into
         // the liquid in one movement, and the liquid with it into the edge if the agent has gone
         // too (rounds 33 and 34)
-        if self.agent_was_front && !agent_front && self.over_app && self.focused && !self.off && mode == Mode::App {
-            self.droplet.close(!self.voice.active);
+        // Left from the bottom edge, its closing began at the finger's release (SCREEN_LIP) and
+        // goes on as it is; left otherwise while a finger held it, it closes from where it stood
+        let lip_closing = self.droplet.phase == ui::droplet::CLOSING;
+        if self.agent_was_front && !agent_front && !lip_closing && self.over_app && self.focused && !self.off && mode == Mode::App {
+            match self.droplet.tracked() {
+                Some((p, v)) => self.droplet.close_from(!self.voice.active, p, v),
+                None => self.droplet.close(!self.voice.active),
+            }
             // held whole until the app now in front has handed over a frame (what is given back
             // around the liquid comes from its surface, which until then holds the agent's last
             // frame), two panel frames at most; then it runs from its first instant (`go`)
@@ -1213,6 +1222,11 @@ impl Display {
             self.droplet_ns = now;
             self.droplet_dirty = true;
             self.droplet_force = true;
+        }
+        if self.droplet.phase == ui::droplet::TRACK && !(self.over_app && self.focused && !self.off && mode == Mode::App) {
+            // held from the bottom edge when system UI came over it or the screen went off: no
+            // finger holds it now, it goes back to 1
+            self.droplet.track_back(0.0, true);
         }
         if self.droplet.waiting() && now >= self.close_wait {
             self.droplet.go();
@@ -1249,6 +1263,55 @@ impl Display {
         self.comp.scene.set_claim(claim);
         let (x0, y0, x1, y1) = self.droplet.bounds();
         self.comp.overlay = if self.droplet.visible() && !cover { Rect::new(x0, y0, x1, y1).bound(&self.droplet_drawn) } else { Rect::new(0, 0, 0, 0) };
+        // the screen's outline (held, going back, closing) stands on most of the screen: the
+        // app's pixels under it are given back only by its own print, strip by strip with the
+        // outline over them, never copied bare a moment before (the owner, 3 December: "the
+        // whole screen glitches and flashes")
+        self.comp.overlay_own = self.droplet.lip_p().is_some();
+    }
+
+    /// The agent's screen held from the bottom edge (SCREEN_LIP; os/agent.js `lip`): the Open
+    /// Runtime follows the finger and keeps the agent in front while it drags; the screen is the
+    /// liquid's outline at the finger's p, drawn here over what its surface holds (the agent's
+    /// page from SEEN_FROM up, the app under it below). Let go, it goes back to 1 on the sheet
+    /// spring or closes from where it stands at the hand's speed, and only then does the
+    /// runtime hand over to the app under it.
+    fn lip(&mut self, m: &Message, now: u64) -> Message {
+        let agent_front = &self.band.title[..self.band.len] == b"AGENT";
+        let able = self.over_app && self.focused && !self.off && self.ui.mode() == Mode::App;
+        let x = f32::from_bits(m.arg);
+        if !x.is_finite() {
+            return Message::error(INVALID);
+        }
+        let held = self.droplet.tracked().is_some();
+        // printed at once when the runtime asks (the first hold, a change of what the surface
+        // holds, a release); a finger's every move is printed once a panel frame
+        let mut now_print = m.data[1] != 0 || m.value != LIP_HOLD;
+        match m.value {
+            LIP_HOLD if able && (agent_front || held) => {
+                now_print |= self.droplet.phase != ui::droplet::TRACK;
+                let _ = self.droplet.track(x.clamp(-2.0, 2.0), !self.voice.active);
+            }
+            LIP_BACK if held => self.droplet.track_back(x, m.data[0] != 0),
+            LIP_CLOSE if held => {
+                self.droplet.track_close(x);
+                if m.data[0] == 0 {
+                    // the surface still holds the agent's page: held whole until the app under it
+                    // hands over a frame (two panel frames at most), as any closing is
+                    self.droplet.hold();
+                    self.close_wait = now + CLOSE_WAIT_NS;
+                }
+            }
+            LIP_HOLD | LIP_BACK | LIP_CLOSE => return Message::error(DENIED),
+            _ => return Message::error(INVALID),
+        }
+        // what it does next begins now
+        self.droplet_ns = now;
+        self.droplet_dirty = true;
+        self.droplet_force |= now_print;
+        let mut r = Message::result(0);
+        r.arg = self.droplet.tracked().map_or(0.0f32, |(p, _)| p).to_bits();
+        r
     }
 
     /// A finger on the droplet: taken, pulled in, let go (true if it was the droplet's).
@@ -1302,7 +1365,11 @@ impl Display {
         self.droplet_force = false;
         let (x0, y0, x1, y1) = self.droplet.bounds();
         let now_rect = Rect::new(x0, y0, x1, y1);
-        let area = if self.droplet.visible() { now_rect.bound(&self.droplet_drawn) } else { self.droplet_drawn };
+        let mut area = if self.droplet.visible() { now_rect.bound(&self.droplet_drawn) } else { self.droplet_drawn };
+        if self.comp.overlay_wanted && self.comp.overlay_own {
+            // what the composition left to this print (compose_open): all of it given back here
+            area = area.bound(&self.comp.overlay);
+        }
         if area.is_empty() {
             self.droplet_dirty = false;
             self.comp.overlay_wanted = false;

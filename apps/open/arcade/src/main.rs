@@ -188,6 +188,9 @@ struct Arcade {
     /// when edit mode began (the tremble's own time)
     edit_began: Instant,
     pressed: Option<Hit>,
+    /// How far the key at the foot has gone down: on the spring `press`, down under the
+    /// finger and back after it (fp-button, gesture.js `pressable`), not in one frame.
+    presses: parts::Presses,
     down: Option<Down>,
     notice: Option<Notice>,
     /// when the Arcade came to the front: the pictures' films play once from then
@@ -211,6 +214,7 @@ impl Arcade {
             editing: false,
             edit_began: Instant::now(),
             pressed: None,
+            presses: parts::Presses::default(),
             down: None,
             notice: None,
             shown: Instant::now(),
@@ -407,13 +411,19 @@ impl Arcade {
     }
 
     fn moving(&self) -> bool {
-        self.editing || self.scroll.moving() || self.notice.is_some() || self.shown.elapsed() < Duration::from_secs(4)
+        self.presses.moving() || self.editing || self.scroll.moving() || self.notice.is_some() || self.shown.elapsed() < Duration::from_secs(4)
     }
 
     /// One frame of what moves by itself. True when the screen changed.
     fn advance(&mut self, drawn: &[usize]) -> bool {
         let now = Instant::now();
         let mut changed = self.editing;
+        if self.presses.moving() {
+            // the key at the foot on its way down or back (in edit mode the still screen it
+            // stands on is drawn again)
+            self.stale = true;
+            changed = true;
+        }
         if self.scroll.moving() {
             self.scroll.step(now);
             self.stale = true;
@@ -505,15 +515,20 @@ impl Arcade {
     fn draw_over(&self, cv: &mut Canvas) {
         let (y, h) = deck();
         let pressed = self.pressed == Some(Hit::Foot);
+        // down and back on the spring `press` (one key at the foot, whichever word it has)
+        let travel = self.presses.travel(0, pressed);
         if self.editing {
-            // Done: the strong key, its word set as a large key sets it
-            parts::key(cv, &self.f, layout::MARGIN, y, FULL, h, "", None, Tone::Strong, pressed);
-            let style = fp::Style { tracking_em: fp::t().title.tracking_em, ..look().key_text() };
+            // Done: the strong key, its word set as a large key sets it; pressed, the word
+            // shrinks with the plate round its middle (parts::key)
+            parts::key_moving(cv, &self.f, layout::MARGIN, y, FULL, h, "", None, Tone::Strong, pressed, travel);
+            let k = (h - 2.0 * travel) / h;
+            let base = look().key_text();
+            let style = fp::Style { tracking_em: fp::t().title.tracking_em, size: base.size * k, line: base.line * k, ..base };
             let ink = parts::key_tones(Tone::Strong, pressed).1;
             self.f.label_mid(cv, style, "Done", layout::MARGIN, layout::MARGIN + FULL, y + (h - style.line) / 2.0, ink);
         } else {
             // Make a game: the accent, as everything that leads to the agent
-            parts::large_key(cv, &self.f, (layout::MARGIN, y, FULL, h), "Make a game", "plus", Tone::Accent, pressed);
+            parts::large_key_moving(cv, &self.f, (layout::MARGIN, y, FULL, h), "Make a game", "plus", Tone::Accent, pressed, travel);
         }
         if let Some(n) = &self.notice {
             parts::notice(cv, &self.f, &n.heading, n.message, None, false, n.top());
@@ -612,6 +627,9 @@ fn main() {
                 app.edit(false);
                 app.down = None;
                 app.pressed = None;
+                // (the key at the foot, held as the Arcade went behind, is at rest when it is
+                // seen again)
+                app.presses.clear();
             } else if e.focus_gained() {
                 active = true;
                 fp::refresh();
@@ -690,6 +708,40 @@ mod tests {
         assert_eq!(arcade.hit(302.0, 110.0), Some(Hit::Key(0)));
         assert_eq!(arcade.hit(154.0, 300.0), Some(Hit::Key(1)));
         assert_eq!(arcade.hit(60.0, 200.0), Some(Hit::Game(0)));
+    }
+
+    /// The key at the foot goes down on the spring `press` (not 2 px in one frame) and comes
+    /// back on it: frames run while it moves (in edit mode the still screen under the tiles is
+    /// drawn again for it), none once it rests (the films of the tiles played out).
+    #[test]
+    fn the_key_at_the_foot_goes_down_and_back_on_the_press_spring_and_then_rests() {
+        wear(settings_from(&[]));
+        let mut arcade = Arcade::new();
+        arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
+        arcade.shown -= Duration::from_secs(5);
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let drawn = arcade.draw(&mut cv);
+        assert!(!arcade.moving() && !arcade.advance(&drawn), "nothing moves before the touch");
+        arcade.edit(true);
+        let drawn = arcade.draw(&mut cv);
+        let (y, h) = deck();
+        let (x, y) = (fp::px(180.0), fp::px(y + h / 2.0));
+        arcade.touch(device::TOUCH_DOWN, x, y);
+        assert_eq!(arcade.pressed, Some(Hit::Foot));
+        arcade.draw(&mut cv);
+        assert!(!arcade.stale);
+        assert!(arcade.advance(&drawn) && arcade.stale, "Done goes down: the still screen is drawn again");
+        std::thread::sleep(Duration::from_millis(30));
+        let part = arcade.presses.travel(0, true);
+        assert!(part > 0.0 && part < fp::tokens::press::TRAVEL, "part of the way down: {part}");
+        // Done: edit mode ends, and the key comes back on its spring as Make a game
+        arcade.touch(device::TOUCH_UP, x, y);
+        assert!(!arcade.editing && arcade.pressed.is_none());
+        let drawn = arcade.draw(&mut cv);
+        assert!(arcade.moving() && arcade.advance(&drawn), "frames while it comes back");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!arcade.moving() && !arcade.advance(&drawn), "at rest it asks for no frames");
+        assert_eq!(arcade.presses.travel(0, false), 0.0);
     }
 
     #[test]

@@ -20,18 +20,12 @@ use violet::{
         parts::{self, Row, Tone, Trail, FULL, H},
         spring::{rubberband, Glide, Motion},
         themes::{RAMP, THEMES},
-        tokens::{device::HANDSET, layout, press, size, space, spring},
+        tokens::{device::HANDSET, layout, size, space, spring},
         Typography,
     },
     keyboard::{Key, Keyboard},
     Canvas, Fonts, CITIES,
 };
-
-/// The square key that goes back, for the pages VioletOS draws itself (Wi-Fi, Bluetooth …):
-/// pressed, it takes the pressed tone of a key.
-pub fn back_key(cv: &mut Canvas, pressed: bool) {
-    parts::back(cv, pressed);
-}
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Action {
@@ -851,6 +845,8 @@ pub struct Dialog {
     pub tone: Tone,
     /// The key under the finger: 0 the answer, 1 Cancel.
     pub pressed: Option<usize>,
+    /// How far each of its keys has gone down (the spring `press`).
+    presses: parts::Presses,
     rise: RefCell<Glide>,
 }
 
@@ -858,11 +854,12 @@ impl Dialog {
     pub fn new(heading: impl Into<String>, message: impl Into<String>, yes: &'static str, tone: Tone) -> Self {
         let mut rise = Glide::at(0.0);
         rise.to(1.0, true, 0.0, Instant::now());
-        Self { heading: heading.into(), message: message.into(), yes, tone, pressed: None, rise: RefCell::new(rise) }
+        Self { heading: heading.into(), message: message.into(), yes, tone, pressed: None, presses: parts::Presses::default(), rise: RefCell::new(rise) }
     }
 
+    /// It rises or falls, or one of its keys goes down or comes back.
     pub fn moving(&self) -> bool {
-        self.rise.borrow().moving()
+        self.rise.borrow().moving() | self.presses.moving()
     }
 
     /// Answered or cancelled: it falls back under the foot (the closing tau).
@@ -918,7 +915,8 @@ impl Dialog {
         for (i, (word, tone)) in [(self.yes, self.tone), ("Cancel", Tone::Key)].into_iter().enumerate() {
             let pressed = self.pressed == Some(i);
             let (fill, ink) = parts::key_tones(tone, pressed);
-            let travel = if pressed { press::TRAVEL } else { 0.0 };
+            // down and back on the spring `press`, the tone at once
+            let travel = self.presses.travel(i as u64, pressed);
             let ky = keys[i] + drop;
             let h = size::CONTROL_LG;
             if let Some(fill) = fill {
@@ -969,6 +967,16 @@ impl Dialog {
     }
 }
 
+/// A key of the menu, for its spring (`parts::Presses`): the back key of a page, a key among a
+/// page's parts, the key at the foot. Each by its page, so a key of the page left does not
+/// lend its travel to the one in its place on the next (the back key of the page under it).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum PressKey {
+    Back(Page),
+    Part(Page, usize),
+    Add,
+}
+
 pub struct Menu {
     /// The touch being handled was sampled at this time (`Event::t_us`): for the list's speed.
     pub stamp: u64,
@@ -1008,6 +1016,9 @@ pub struct Menu {
     blink_drawn: Cell<bool>,
     /// The finger is on the back key.
     back_pressed: bool,
+    /// How far each key that was touched has gone down: on the spring `press`, down under the
+    /// finger and back after it (fp-button, gesture.js `pressable`), not in one frame.
+    presses: parts::Presses,
     /// The application of the page Settings › Applications › one (its name).
     app: Option<String>,
     /// The steps of the bar under the finger, felt (slider.js).
@@ -1053,6 +1064,7 @@ impl Menu {
             blinking: Cell::new(false),
             blink_drawn: Cell::new(false),
             back_pressed: false,
+            presses: parts::Presses::default(),
             app: None,
             notches: fp::feel::Notches::default(),
         }
@@ -1105,6 +1117,9 @@ impl Menu {
         self.down = None;
         self.back_pressed = false;
         self.adding_pressed = false;
+        // the page the finger now carries was drawn with its keys at rest (`draw_unpressed`):
+        // they are at rest, not springing up again when the page is drawn anew
+        self.presses.clear();
     }
 
     /// Draw the page in view as it will look once a drag from the edge takes the press away
@@ -1157,6 +1172,8 @@ impl Menu {
         self.pressed = None;
         self.down = None;
         self.adding_pressed = false;
+        // (the menu is seen anew: a key held as it went is at rest)
+        self.presses.clear();
         self.dialog = None;
         // a dialog still falling away: what it was answered with is done all the same
         if let Some((_, then)) = self.closing.take() {
@@ -1172,8 +1189,17 @@ impl Menu {
         }
     }
 
+    /// How far a key of the menu stands down now, held or not (on the spring `press`).
+    fn travel(&self, key: PressKey, held: bool) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        self.presses.travel(h.finish(), held)
+    }
+
     pub fn animating(&self) -> bool {
-        self.moving.borrow().values().any(Motion::moving)
+        self.presses.moving()
+            || self.moving.borrow().values().any(Motion::moving)
             || self.keys.moving()
             || self.list.moving()
             || self.offer.borrow().playing()
@@ -1335,10 +1361,15 @@ impl Menu {
         let f = &self.fonts;
         let look = fp::look();
         let s = &look.settings;
+        if self.pressed.is_none() && !self.back_pressed && !self.adding_pressed {
+            // a key let go on a page that has gone (its back key, a large key) comes back there
+            // too, so it is not still down when that page is seen again
+            self.presses.let_go();
+        }
         parts::ground(cv);
         let root = self.page() == Page::Root;
         if !root {
-            parts::back(cv, self.back_pressed);
+            parts::back_moving(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed));
         }
         let mut blinking = false;
         parts::title(cv, f, &heading(self.page(), st), !root);
@@ -1432,7 +1463,8 @@ impl Menu {
                     f.label(cv, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1);
                 }
                 Part::Key { word, glyph, tone, .. } => {
-                    parts::large_key(cv, f, (x, y, FULL, fp::look().key), word, glyph, *tone, self.pressed == Some((n, 0)));
+                    let held = self.pressed == Some((n, 0));
+                    parts::large_key_moving(cv, f, (x, y, FULL, fp::look().key), word, glyph, *tone, held, self.travel(PressKey::Part(self.page(), n), held));
                 }
                 Part::Seg { key, label, options, caption } => {
                     let chosen = options.iter().position(|o| *o == s.get(key)).unwrap_or(0);
@@ -1547,7 +1579,7 @@ impl Menu {
         if self.adding(st) {
             // the key at the foot says it too, over the keyboard while it is up
             let (ky, kh) = self.add_key();
-            parts::large_key(cv, f, (layout::MARGIN, ky, FULL, kh), "Add a setting", "plus", Tone::Accent, self.adding_pressed);
+            parts::large_key_moving(cv, f, (layout::MARGIN, ky, FULL, kh), "Add a setting", "plus", Tone::Accent, self.adding_pressed, self.travel(PressKey::Add, self.adding_pressed));
         }
         if self.typing || self.keys.moving() {
             self.keys.draw(cv, old)
@@ -2390,6 +2422,92 @@ mod tests {
         assert_eq!(ask.touch(&f, TOUCH_DOWN, 180.0, 100.0), None);
         assert_eq!(feel::take(), ["warning"]);
         feel::record(false);
+    }
+
+    /// The back key of a page and the keys of a dialog go down on the spring `press` (not 2 px
+    /// in one frame) and come back on it: frames are asked for while they move, none once
+    /// they rest.
+    #[test]
+    fn keys_go_down_and_back_on_the_press_spring_and_then_rest() {
+        use std::time::Duration;
+        use violet::device::{TOUCH_DOWN, TOUCH_MOVE};
+        use violet::faceplate::tokens::press::TRAVEL;
+        look::wear(Settings::default());
+        let st = Status::default();
+        let old = Fonts::faceplate();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let mut menu = Menu::new();
+        menu.open("Look");
+        menu.draw(&mut cv, &st, &old);
+        assert!(!menu.animating(), "nothing moves before the touch");
+        touch_at(&mut menu, &st, TOUCH_DOWN, 30.0, 60.0);
+        assert!(menu.back_pressed);
+        menu.draw(&mut cv, &st, &old);
+        assert!(menu.animating(), "frames while the back key goes down");
+        std::thread::sleep(Duration::from_millis(30));
+        let part = menu.travel(PressKey::Back(menu.page()), true);
+        assert!(part > 0.0 && part < TRAVEL, "part of the way down: {part}");
+        // the finger slides off: the key comes back on its spring, then the menu rests
+        touch_at(&mut menu, &st, TOUCH_MOVE, 200.0, 60.0);
+        assert!(!menu.back_pressed);
+        menu.draw(&mut cv, &st, &old);
+        assert!(menu.animating(), "frames while it comes back");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!menu.animating() && menu.travel(PressKey::Back(menu.page()), false) == 0.0);
+        menu.cancel_touch();
+        // a dialog's answer: down and back the same way, once it has risen
+        let f = Typography::load();
+        let mut ask = Dialog::new("Delete Chess?", "It cannot be brought back.", "Delete", Tone::Fault);
+        ask.draw(&mut cv, &f);
+        std::thread::sleep(Duration::from_millis(900));
+        ask.draw(&mut cv, &f);
+        assert!(!ask.moving(), "risen and still");
+        let yes = ask.frames(&f).1[0] + 10.0;
+        assert_eq!(ask.touch(&f, TOUCH_DOWN, 180.0, yes), None);
+        ask.draw(&mut cv, &f);
+        assert!(ask.moving(), "its key goes down");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!ask.moving() && (ask.presses.travel(0, true) - TRAVEL).abs() < 0.05, "held down, at rest");
+        ask.touch(&f, TOUCH_MOVE, 180.0, yes - 200.0);
+        ask.draw(&mut cv, &f);
+        assert!(ask.moving(), "it comes back");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!ask.moving());
+    }
+
+    /// A back key held all the way down and tapped takes its page away: it comes back all the
+    /// same, unseen, so the page opened again shows it at rest (not springing up as the page
+    /// comes in). A press a drag from the edge takes away is at rest at once: the page the
+    /// finger carries was drawn with it at rest.
+    #[test]
+    fn a_back_key_let_go_as_its_page_goes_is_at_rest_when_the_page_comes_again() {
+        use std::time::Duration;
+        use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        look::wear(Settings::default());
+        let st = Status::default();
+        let old = Fonts::faceplate();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let mut menu = Menu::new();
+        menu.open("Look");
+        menu.draw(&mut cv, &st, &old);
+        touch_at(&mut menu, &st, TOUCH_DOWN, 30.0, 60.0);
+        menu.draw(&mut cv, &st, &old);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!menu.animating(), "held all the way down");
+        touch_at(&mut menu, &st, TOUCH_UP, 30.0, 60.0);
+        assert_eq!(menu.page(), Page::Root, "back to the first page");
+        menu.draw(&mut cv, &st, &old);
+        assert!(menu.animating(), "the back key of Look comes back, unseen");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!menu.animating());
+        menu.open("Look");
+        assert_eq!(menu.travel(PressKey::Back(menu.page()), false), 0.0, "at rest, not down");
+        // a drag from the edge takes the press away
+        touch_at(&mut menu, &st, TOUCH_DOWN, 30.0, 60.0);
+        menu.draw(&mut cv, &st, &old);
+        std::thread::sleep(Duration::from_millis(60));
+        menu.cancel_touch();
+        assert!(!menu.animating() && menu.travel(PressKey::Back(menu.page()), false) == 0.0);
     }
 
     /// Round 27: the search keyboard rises and falls on the glide; a page found by search

@@ -133,6 +133,31 @@ impl Presses {
         keys.iter().any(|(_, m)| m.moving())
     }
 
+    /// No finger holds a key: every key still down, drawn or not, comes back from where it is
+    /// with the speed it has there. (`travel` turns a key back only when it is drawn; a key
+    /// whose screen went while it was held would stay down and spring up when that screen is
+    /// seen again. A screen calls this as it draws with nothing held.)
+    pub fn let_go(&self) {
+        use super::tokens::spring;
+        let now = std::time::Instant::now();
+        let mut keys = self.keys.borrow_mut();
+        for (_, m) in keys.iter_mut() {
+            m.advance(now, &spring::PRESS, 0.001);
+            if m.target != 0.0 {
+                let v = m.velocity;
+                m.to(0.0, v);
+            }
+        }
+        keys.retain(|(_, m)| m.moving() || m.value != 0.0);
+    }
+
+    /// Every key at rest at once: for keys no one will see come back (the application went
+    /// behind another, a screen entered anew), or a press a gesture took away whose picture
+    /// already shows the key at rest.
+    pub fn clear(&self) {
+        self.keys.borrow_mut().clear();
+    }
+
     /// Each key still on its way down or back, by its id (for a screen that draws only what
     /// changed); call after `moving`.
     pub fn each_moving(&self, mut f: impl FnMut(u64)) {
@@ -1066,12 +1091,19 @@ pub fn key_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f3
 /// whatever size the look gives it, as in the reference. Centred, or with `keys: split` the
 /// word at the left and the picture, a little smaller, at the right.
 #[allow(clippy::too_many_arguments)]
-pub fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: bool) {
-    key(cv, f, x, y, w, h, "", None, tone, pressed);
+pub fn large_key(cv: &mut Canvas, f: &Typography, frame: (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: bool) {
+    large_key_moving(cv, f, frame, word, glyph, tone, pressed, if pressed { super::tokens::press::TRAVEL } else { 0.0 })
+}
+
+/// The same large key gone down `travel` (from `Presses::travel`: on the spring `press`), its
+/// picture and its word shrinking with it; the tone is the pressed one at once.
+#[allow(clippy::too_many_arguments)]
+pub fn large_key_moving(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: bool, travel: f32) {
+    key_moving(cv, f, x, y, w, h, "", None, tone, pressed, travel);
     let ink = key_tones(tone, pressed).1;
     let look = look();
     // pressed, the picture and the word go with the plate (as in `key`)
-    let k = if pressed { (h - 2.0 * super::tokens::press::TRAVEL) / h } else { 1.0 };
+    let k = (h - 2.0 * travel) / h;
     let (x, y, w, h) = (x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k);
     let base = look.key_text();
     let style = Style { tracking_em: t().title.tracking_em, size: base.size * k, line: base.line * k, ..base };
@@ -1298,6 +1330,39 @@ mod tests {
         assert!(first == 0.0 && p.moving());
         std::thread::sleep(std::time::Duration::from_millis(400));
         assert!(!p.moving(), "it settled without being drawn");
+    }
+
+    /// A key held as its screen went is not drawn again, so `travel` never turns it back:
+    /// `let_go` does, from where it is and with its speed (no jump), and `clear` sets every key
+    /// at rest at once.
+    #[test]
+    fn a_key_held_as_its_screen_went_comes_back_when_let_go_or_is_set_at_rest() {
+        use super::Presses;
+        use crate::faceplate::tokens::press::TRAVEL;
+        use std::time::Duration;
+        let p = Presses::default();
+        p.travel(3, true);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!p.moving(), "held down, at rest");
+        // its screen is gone: nothing draws it with the finger off
+        p.let_go();
+        assert!(p.moving(), "it comes back without being drawn");
+        let first = p.travel(3, false);
+        assert!(first > TRAVEL * 0.9, "from where it was: {first}");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!p.moving() && p.travel(3, false) == 0.0);
+        // part of the way down and let go: it turns where it is
+        p.travel(4, true);
+        std::thread::sleep(Duration::from_millis(40));
+        let part = p.travel(4, true);
+        p.let_go();
+        let then = p.travel(4, false);
+        assert!(then > 0.0 && (then - part).abs() < TRAVEL * 0.5, "{part} {then}");
+        // let go twice changes nothing; clear sets it at rest at once
+        p.let_go();
+        assert!(p.moving());
+        p.clear();
+        assert!(!p.moving() && p.travel(4, false) == 0.0);
     }
 
     /// A notice drops in on the opening glide from above the screen, stands for its time
@@ -1651,6 +1716,34 @@ mod tests {
         assert!(!grain_live() && grain_step() == 0 && grain_wait().is_none());
         wear(settings_from(&[]));
         assert!(grain_wait().is_none());
+        wear(settings_from(&[]));
+    }
+
+    /// The large key on the spring: at rest and all the way down it is the large key, between
+    /// the two its plate stands part of the way in.
+    #[test]
+    fn a_large_key_on_its_way_down_is_the_large_key_at_either_end() {
+        let _look = hold_look();
+        wear(settings_from(&[]));
+        let f = Typography::load();
+        let frame = (layout::MARGIN, 10.0, FULL, 64.0);
+        let draw = |pressed: bool, travel: Option<f32>| {
+            let mut cv = Canvas::new(720, 200);
+            match travel {
+                Some(t) => large_key_moving(&mut cv, &f, frame, "New note", "plus", Tone::Strong, pressed, t),
+                None => large_key(&mut cv, &f, frame, "New note", "plus", Tone::Strong, pressed),
+            }
+            cv
+        };
+        use super::super::tokens::press::TRAVEL;
+        assert!(draw(false, None).px[..] == draw(false, Some(0.0)).px[..]);
+        assert!(draw(true, None).px[..] == draw(true, Some(TRAVEL)).px[..]);
+        // half way: the pressed tone at once, the plate's edge one pixel in (two device pixels)
+        let half = draw(true, Some(TRAVEL / 2.0));
+        let mid = px(10.0 + 32.0);
+        assert_eq!(half.get(px(layout::MARGIN), mid), Canvas::new(720, 200).get(0, 0), "the edge has come in");
+        assert_eq!(half.get(px(layout::MARGIN + TRAVEL / 2.0) + 1, mid), b().strong_pressed | 0xff00_0000);
+        assert!(half.px[..] != draw(true, None).px[..]);
         wear(settings_from(&[]));
     }
 

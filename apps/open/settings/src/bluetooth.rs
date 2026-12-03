@@ -181,6 +181,8 @@ pub struct App {
     pub model: Model,
     dev: Option<File>,
     pub pressed: Option<Hit>,
+    /// How far the back key has gone down: on the spring `press`, not in one frame.
+    presses: parts::Presses,
     pub exit: bool,
     scan_until: Option<std::time::Instant>,
     fonts: Typography,
@@ -206,7 +208,7 @@ fn window_top() -> f32 {
 
 impl App {
     pub fn new() -> App {
-        App { model: Model::default(), dev: None, pressed: None, exit: false, scan_until: None, fonts: Typography::load(), dialog: None, closing: None, notice: None }
+        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, fonts: Typography::load(), dialog: None, closing: None, notice: None }
     }
     fn say(&mut self, line: &str) {
         println!("settings: bluetooth {line}");
@@ -221,6 +223,8 @@ impl App {
         self.dialog = None;
         self.closing = None;
         self.notice = None;
+        // (the page is seen anew: the back key, held as it went, is at rest)
+        self.presses.clear();
         self.model = Model::default();
         self.dev = std::fs::OpenOptions::new().read(true).write(true).custom_flags(0o4000).open(DEVICE).ok();
         if self.dev.is_none() {
@@ -242,9 +246,10 @@ impl App {
     pub fn scanning(&self) -> bool {
         self.scan_until.is_some()
     }
-    /// A dialog rising or falling away, a notice coming or going: it needs every frame.
+    /// A dialog rising or falling away, a notice coming or going, the back key going down or
+    /// coming back: it needs every frame.
     pub fn moving(&self) -> bool {
-        self.dialog.as_ref().is_some_and(Dialog::moving) || self.closing.is_some() || self.notice.as_ref().is_some_and(Notice::moving)
+        self.presses.moving() | self.dialog.as_ref().is_some_and(Dialog::moving) || self.closing.is_some() || self.notice.as_ref().is_some_and(Notice::moving)
     }
     /// Reads what the host said. True when something changed.
     pub fn tick(&mut self) -> bool {
@@ -460,7 +465,8 @@ impl App {
         let f = &self.fonts;
         let m = &self.model;
         parts::ground(c);
-        parts::back(c, self.pressed == Some(Hit::Back));
+        let back = self.pressed == Some(Hit::Back);
+        parts::back_moving(c, back, self.presses.travel(0, back));
         let title = m.open.and_then(|i| m.bonds.get(i)).map_or("Bluetooth".to_string(), |b| f.fit(fp::t().readout_md, &b.name, FULL - layout::INSET));
         parts::title(c, f, &title, true);
         let x = layout::MARGIN;

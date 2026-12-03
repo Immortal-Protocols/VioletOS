@@ -202,12 +202,12 @@ impl Page {
 /// A key a module high as the reference's `fp-button size="key"` draws it: the word in the
 /// large key's print, the icon at 32, before the word or after it. `parts::key` sets a
 /// smaller icon and cannot put it after the word, and the Store's key keeps its print when
-/// it is only a control high; so it is drawn here.
+/// it is only a control high; so it is drawn here. `travel`: how far it has gone down
+/// (`Store::travel`, on the spring `press`); the pressed tone is at once.
 #[allow(clippy::too_many_arguments)]
-fn block_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, glyph_last: bool, tone: Tone, pressed: bool) {
+fn block_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, glyph_last: bool, tone: Tone, pressed: bool, travel: f32) {
     let look = fp::look();
     let ink = parts::key_tones(tone, pressed).1;
-    let travel = if pressed { tokens::press::TRAVEL } else { 0.0 };
     // the system's plate: the accent key lit from its corner and grained (round 25, `accentKey`)
     parts::key_plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
     // what the key is (split or not) is decided at rest; pressed, its word and icon are drawn
@@ -306,7 +306,7 @@ fn key_feel(target: Target) -> Option<&'static str> {
 }
 
 /// What a finger came down on.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Target {
     Nothing,
     Search,
@@ -378,6 +378,9 @@ struct Store {
     message: String,
     down: Option<Down>,
     pressed: Option<Target>,
+    /// How far each key that was touched has gone down: on the spring `press`, down under the
+    /// finger and back after it (fp-button, gesture.js `pressable`), not in one frame.
+    presses: parts::Presses,
     /// The height of the key that adds an application, on its way between a module and a control.
     /// The keyboard was asked up (it rises and falls by itself; the key rides on it).
     kb_on: bool,
@@ -423,6 +426,7 @@ impl Store {
             message: String::new(),
             down: None,
             pressed: None,
+            presses: parts::Presses::default(),
             kb_on: false,
             sheet_open: false,
             sheet_shown: false,
@@ -493,6 +497,9 @@ impl Store {
         self.fetching.clear();
         self.down = None;
         self.pressed = None;
+        // (a key held as the Store went behind, Ask the agent among them, is at rest when the
+        // Store is seen again)
+        self.presses.clear();
         self.on_keys = false;
     }
 
@@ -1167,7 +1174,17 @@ impl Store {
         // (and the frame it has gone in, drawn without it)
         let noticing = gone || self.notice.as_ref().is_some_and(|(_, n)| n.moving());
         let clocks = held_ms().is_none() && (!self.fetching.is_empty() || !self.landed.is_empty() || self.building.is_some());
-        thrown || paging || noticing || self.thumb.moving() || self.keyboard.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
+        // (a key on its way down or back, drawn where its spring has it)
+        let pressing = self.presses.moving();
+        pressing || thrown || paging || noticing || self.thumb.moving() || self.keyboard.moving() || self.sheet.moving() || (clocks && self.suggestion.is_none())
+    }
+
+    /// How far a key stands down now, held or not (on the spring `press`).
+    fn travel(&self, key: Target) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        self.presses.travel(h.finish(), self.pressed == Some(key))
     }
 
     /// The keyboard's own time: delete repeats while it is held, the letter above the finger goes.
@@ -1311,8 +1328,8 @@ impl Store {
         y -= layout::STACK_LG + space::S96;
         picture(cv, &entry.picture, 0, layout::INSET, y, HERO, g.ink_1);
         let h = Self::key_h();
-        block_key(cv, f, ask_x, keys, ask_w, h, "Ask the agent", Some("mic"), false, Tone::Strong, self.pressed == Some(Target::Ask));
-        block_key(cv, f, drop_x, keys, layout::MARGIN + FULL - drop_x, h, "", Some("trash"), false, Tone::Accent, self.pressed == Some(Target::Dismiss));
+        block_key(cv, f, ask_x, keys, ask_w, h, "Ask the agent", Some("mic"), false, Tone::Strong, self.pressed == Some(Target::Ask), self.travel(Target::Ask));
+        block_key(cv, f, drop_x, keys, layout::MARGIN + FULL - drop_x, h, "", Some("trash"), false, Tone::Accent, self.pressed == Some(Target::Dismiss), self.travel(Target::Dismiss));
         fp::home_indicator(cv);
     }
 
@@ -1353,7 +1370,7 @@ impl Store {
             // the field's own note, as the system's input says what is wrong
             f.label(cv, fp::t().caption, &self.message, x + layout::PAD, field + size::CONTROL_LG + space::S4, g.fault);
         }
-        block_key(cv, f, x, key, FULL, Self::key_h(), "Hand to the agent", Some("arrow-right"), true, Tone::Accent, self.pressed == Some(Target::SheetKey));
+        block_key(cv, f, x, key, FULL, Self::key_h(), "Hand to the agent", Some("arrow-right"), true, Tone::Accent, self.pressed == Some(Target::SheetKey), self.travel(Target::SheetKey));
         cv.set_clip(clip);
     }
 
@@ -1418,20 +1435,20 @@ impl Store {
         let reach = y + scroll - top;
         cv.set_clip(outer);
         parts::round_window(cv, x, top, FULL, foot - top);
-        parts::back(cv, self.pressed == Some(Target::PageBack));
+        parts::back_moving(cv, self.pressed == Some(Target::PageBack), self.travel(Target::PageBack));
         // the deck: Get (strong; the spinner while it is fetched, then Open) and the agent's key
         let (deck, get_w, ask_x) = self.page_deck();
         let h = Self::key_h();
         let state = self.state(entry);
         if state == KeyState::Busy {
-            block_key(cv, f, x, deck, get_w, h, "", None, false, Tone::Strong, false);
+            block_key(cv, f, x, deck, get_w, h, "", None, false, Tone::Strong, false, self.travel(Target::PageGet));
             let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
             spinner(cv, x + get_w / 2.0, deck + h / 2.0, size::ICON_MD, motion::spin(spun), bx.on_strong, bx.strong);
         } else {
             let (word, glyph) = if entry.installed { ("Open", "arrow-up-right") } else { ("Get", "download") };
-            block_key(cv, f, x, deck, get_w, h, word, Some(glyph), false, Tone::Strong, self.pressed == Some(Target::PageGet));
+            block_key(cv, f, x, deck, get_w, h, word, Some(glyph), false, Tone::Strong, self.pressed == Some(Target::PageGet), self.travel(Target::PageGet));
         }
-        block_key(cv, f, ask_x, deck, h, h, "", Some("mic"), false, Tone::Accent, self.pressed == Some(Target::PageAsk));
+        block_key(cv, f, ask_x, deck, h, h, "", Some("mic"), false, Tone::Accent, self.pressed == Some(Target::PageAsk), self.travel(Target::PageAsk));
         if !self.message.is_empty() {
             self.draw_message(cv, f, foot);
         }
@@ -1450,6 +1467,11 @@ impl Store {
     /// The screen: the Store, and over it the page of an application as far as it has come
     /// in from the right; what lies under gives way by 0.3 of the page's travel (`push`).
     fn draw(&mut self, cv: &mut Canvas, f: &Typography, old: &Fonts) {
+        if self.pressed.is_none() {
+            // a key let go on a screen that has gone (a page's Back, Get, the sheet's key)
+            // comes back there too, so it is not still down when that screen is seen again
+            self.presses.let_go();
+        }
         self.draw_screen(cv, f, old);
         if let Some((name, n)) = &self.notice {
             parts::notice(cv, f, name, "is in the Arcade", None, false, n.top());
@@ -1515,7 +1537,7 @@ impl Store {
         // the sheet starts to leave
         if !self.sheet_open {
             let (top, h) = self.add_key();
-            block_key(cv, f, layout::MARGIN, top, FULL, h, "Add an app", Some("plus"), false, Tone::Accent, self.pressed == Some(Target::Add));
+            block_key(cv, f, layout::MARGIN, top, FULL, h, "Add an app", Some("plus"), false, Tone::Accent, self.pressed == Some(Target::Add), self.travel(Target::Add));
         }
         if !self.message.is_empty() && !self.sheet_shown {
             // something could not be done: said on the strong surface, over the foot of the list
@@ -1559,6 +1581,10 @@ fn main() {
             scr.show_all(&cv);
             dirty = false;
         }
+        // a key is turned on its spring as it is drawn (let go, or the finger slid off it while
+        // it stood all the way down): it moves from this frame on, so the next frame is asked
+        // for now, not when the grain next steps
+        let moving = moving || app.presses.moving();
         // one frame at a time while something moves; else until the keyboard needs its time
         let timeout = if active && moving { Some(violet::frame::due()) } else { app.wait().filter(|_| active) };
         // while in front, the live grain steps on the clock, eight times a second
@@ -1704,6 +1730,51 @@ mod tests {
         assert_eq!(s.results().iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Camera", "Calendar"]);
         s.tap(Target::Clear);
         assert_eq!(s.results().len(), 7, "the kind is kept under a search");
+    }
+
+    /// A key goes down on the spring `press` (not 2 px in one frame) and comes back on it:
+    /// frames run while it moves, none once it rests.
+    #[test]
+    fn a_key_goes_down_and_back_on_the_press_spring_and_then_the_store_rests() {
+        let mut s = store();
+        let (f, old) = (Typography::load(), Fonts::load());
+        let mut cv = Canvas::new(violet::W, violet::H);
+        s.draw(&mut cv, &f, &old);
+        assert!(!s.advance(), "nothing moves before the touch");
+        let (y, h) = s.add_key();
+        let (x, y) = (fp::px(180.0), fp::px(y + h / 2.0));
+        s.touch(device::TOUCH_DOWN, x, y);
+        s.draw(&mut cv, &f, &old);
+        assert!(s.advance(), "frames while it goes down");
+        std::thread::sleep(Duration::from_millis(30));
+        let part = s.travel(Target::Add);
+        assert!(part > 0.0 && part < tokens::press::TRAVEL, "part of the way down: {part}");
+        // the finger slides off: no tap, and the key comes back on its spring
+        s.touch(device::TOUCH_MOVE, x, y - fp::px(80.0));
+        assert_eq!(s.pressed, None);
+        s.draw(&mut cv, &f, &old);
+        assert!(s.advance(), "frames while it comes back");
+        std::thread::sleep(Duration::from_millis(400));
+        s.touch(device::TOUCH_UP, x, y - fp::px(80.0));
+        assert!(!s.advance() && s.travel(Target::Add) == 0.0, "at rest it asks for no frames");
+        // held all the way down, then the finger slides off: the loop looks at what moves
+        // before it draws, and the key is turned only as it is drawn, so the loop asks again
+        // after drawing (`main`), not when the grain next steps
+        s.touch(device::TOUCH_DOWN, x, y);
+        s.draw(&mut cv, &f, &old);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!s.advance(), "held down, at rest");
+        s.touch(device::TOUCH_MOVE, x, y - fp::px(80.0));
+        assert!(!s.advance(), "not turned before it is drawn");
+        s.draw(&mut cv, &f, &old);
+        assert!(s.presses.moving(), "turned as it is drawn: the loop asks for the next frame");
+        s.touch(device::TOUCH_UP, x, y - fp::px(80.0));
+        // the Store goes behind with a finger on a key: at rest when it is seen again
+        s.touch(device::TOUCH_DOWN, x, y);
+        s.draw(&mut cv, &f, &old);
+        std::thread::sleep(Duration::from_millis(300));
+        s.leave();
+        assert!(!s.presses.moving() && s.travel(Target::Add) == 0.0);
     }
 
     /// store.js: Add an app (accent) is felt as it goes down; a kind chosen ticks, once.

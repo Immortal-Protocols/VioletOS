@@ -687,6 +687,8 @@ impl Runtime {
             // in progress, and no synthetic touch follows.
             self.frames.bench = None;
             self.shell.forget_finger();
+            // a finger holding the agent's screen from the bottom edge: it goes back to 1
+            self.lip_cancel();
             if let Some(f) = self.foreground.filter(|_| self.focused) {
                 self.lifecycle(f, super::abi::LIFECYCLE_FOCUS_LOST);
             }

@@ -479,6 +479,21 @@ pub const SCREEN_BACK: u32 = 0x5c07;
 /// Set or query panel backlight brightness (value 0..=100, or u32::MAX to query).
 /// Reply arg is the active brightness percent (0..=100).
 pub const SCREEN_BRIGHTNESS: u32 = 0x5c08;
+/// The agent's screen held from the bottom edge (os/agent.js `lip`): while
+/// the finger drags, the screen is the liquid's outline at p, which Display
+/// draws over what the surface holds. value LIP_HOLD: arg the finger's way up
+/// since the drag began, a share of the span (f32 bits; up is negative),
+/// data[1] 1 to print it at once (else once a panel frame); reply arg the p
+/// drawn (f32 bits). LIP_BACK and LIP_CLOSE: let go, arg the hand's speed in
+/// p a second (f32 bits); back to 1 (data[0] 1: the surface holds the agent's
+/// page already, else it is not seen through the outline until the next
+/// frame handed over), or closing from where it stands (data[0] 1: the
+/// surface holds the app under it already, else the closing waits for its
+/// frame). DENIED: Display draws no liquid here.
+pub const SCREEN_LIP: u32 = 0x5c09;
+pub const LIP_HOLD: u32 = 1;
+pub const LIP_BACK: u32 = 2;
+pub const LIP_CLOSE: u32 = 3;
 pub const SYNC_FOCUSED: u32 = 1;
 pub const SYNC_APP: u32 = 2;
 pub const SYNC_INSTALLED: u32 = 4;

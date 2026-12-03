@@ -737,8 +737,16 @@ pub mod droplet {
     const LEAST_TAU: f32 = 0.04;
     /// interactions::agent_open seen_from and whole_at: the agent's page is seen from 0.88 of
     /// the pour and whole at 0.995 (agent.js `app.style.opacity`).
-    const SEEN_FROM: f32 = 0.88;
+    pub const SEEN_FROM: f32 = 0.88;
     const WHOLE_AT: f32 = 0.995;
+    /// tokens::springs::SHEET: agent.js's `p` is a spring on 'sheet' (0.42 s, damping ratio 1),
+    /// and the screen let go short of closing goes back to 1 on it with the hand's velocity
+    /// (`p.to(1, { velocity })`).
+    const SHEET: (f32, f32) = (0.42, 1.0);
+    /// Held from the bottom edge, the outline follows the finger between these (agent.js `lip`:
+    /// `clamp(1 + dy / span(), 0.02, 1.02)`).
+    const LIP_LEAST: f32 = 0.02;
+    const LIP_MOST: f32 = 1.02;
     /// tokens::duration::QUICK (140 ms): the page arrived after the pour had passed SEEN_FROM,
     /// it comes in over this on the design's ease-out.
     const QUICK: f32 = 0.14;
@@ -830,6 +838,11 @@ pub mod droplet {
     pub const FADE: u8 = 4;
     /// The agent's screen running back into it (rounds 33 and 34).
     pub const CLOSING: u8 = 5;
+    /// The agent's screen held by a finger from the bottom edge (os/agent.js `lip`, round 35:
+    /// it is left as any application is): it IS the liquid's outline at the finger's p.
+    pub const TRACK: u8 = 6;
+    /// Let go short of closing: back to the whole screen on the sheet spring.
+    pub const BACK: u8 = 7;
 
     /// What a release did.
     pub const NOTHING: u8 = 0;
@@ -896,6 +909,16 @@ pub mod droplet {
         close_t: f32,
         going: bool,
         waiting: bool,
+        /// Where the closing runs from (1: the whole screen; less: let go by a finger that had
+        /// drawn it in) and its tau (CLOSE_TAU, shorter for a hand faster than the curve).
+        close_p: f32,
+        close_tau: f32,
+        /// Held from the bottom edge: the p the finger's way counts from (1, or where a screen
+        /// going back to 1 was caught). The p itself is `pour.x` (TRACK, BACK).
+        lip_base: f32,
+        /// Going back to 1 while the surface still holds the app under it: the page is not
+        /// seen through the outline until it is in the surface (`page_in`).
+        page_wait: bool,
         /// Leaving into the edge (the agent went with its page closed): on the closing curve,
         /// from (out, plateau) as they stood, on `leave_tau` (shorter if pushed away faster).
         leaving: bool,
@@ -945,12 +968,18 @@ pub mod droplet {
         cubic((lo + hi) * 0.5).0
     }
 
+    /// How much of the agent's page is seen through the outline at `p` (agent.js
+    /// `app.style.opacity`: from SEEN_FROM, whole at WHOLE_AT).
+    fn seen(p: f32) -> f32 {
+        ((p - SEEN_FROM) / (WHOLE_AT - SEEN_FROM)).clamp(0.0, 1.0)
+    }
+
     impl Droplet {
         pub fn new() -> Self {
             Droplet {
                 phase: HIDDEN, top: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
                 pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, arrived: false, fade_t: 0.0, late: false,
-                close_t: 0.0, going: false, waiting: false, leaving: false, leave_t: 0.0, leave_tau: CLOSE_TAU, leave_from: (0.0, 0.0),
+                close_t: 0.0, going: false, waiting: false, close_p: 1.0, close_tau: CLOSE_TAU, lip_base: 1.0, page_wait: false, leaving: false, leave_t: 0.0, leave_tau: CLOSE_TAU, leave_from: (0.0, 0.0),
                 hint: Spr::at(0.0), answered: false, start: (0.0, 0.0), held_cy: KEY_Y,
                 pull: 0.0, moved: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, beckon_in: BECKON_EVERY, tone: 0xff00_0000,
             }
@@ -982,7 +1011,7 @@ pub mod droplet {
         /// At the top edge or beside the power key (`agentDrop`): taken at once, unless it is
         /// pouring, closing, leaving or held (then when it is next at rest).
         pub fn set_top(&mut self, top: bool) {
-            if top == self.top || self.leaving || matches!(self.phase, HELD | LAUNCH | FADE | CLOSING) {
+            if top == self.top || self.leaving || matches!(self.phase, HELD | LAUNCH | FADE | CLOSING | TRACK | BACK) {
                 return;
             }
             let phase = self.phase;
@@ -1062,15 +1091,99 @@ pub mod droplet {
         /// has gone too) and the liquid runs back into the edge on the same curve from the same
         /// moment, so everything goes into the edge without a stop on the way.
         pub fn close(&mut self, going: bool) {
+            self.close_from(going, 1.0, 0.0);
+        }
+
+        /// The closing from `p` of the way (the outline a finger had drawn in, or 1), let go at
+        /// `v` (p a second, toward 0 negative): agent.js `shrink(v)`, glideTo's close. A hand
+        /// faster than the curve begins shortens its tau until the curve begins at the hand's
+        /// speed, never below LEAST_TAU (spring.js `glideTo`): it never jumps or overshoots.
+        pub fn close_from(&mut self, going: bool, p: f32, v: f32) {
             *self = self.fresh();
             let g = self.g();
+            let p = p.clamp(0.0, LIP_MOST);
             self.phase = CLOSING;
             self.going = going;
             self.close_t = 0.0;
+            self.close_p = p;
+            self.close_tau = if p > 0.0 && -v > 0.0 { (p / -v).clamp(LEAST_TAU, CLOSE_TAU) } else { CLOSE_TAU };
             self.out = Spr::at(g.out);
             self.plateau = Spr::at(g.plateau);
             self.cy = Spr::at(g.mid);
             self.held_cy = g.mid;
+        }
+
+        /// The agent's screen held by a finger from the bottom edge (os/agent.js `lip`, round
+        /// 35): while it drags, the screen IS the liquid's outline at p = 1 + `way` (the
+        /// finger's way since the drag began, a share of the span; up is negative), between
+        /// LIP_LEAST and LIP_MOST. Caught while it goes back to 1, the way counts from where it
+        /// stands, so nothing jumps. `going`: the agent has gone (the liquid at rest is itself
+        /// in the edge). The p drawn.
+        pub fn track(&mut self, way: f32, going: bool) -> f32 {
+            if self.phase != TRACK {
+                let base = if self.phase == BACK { self.pour.x } else { 1.0 };
+                let was_going = self.phase == BACK && self.going;
+                // (caught on its way back before the page was in the surface: the app under it is
+                // there still, never seen through the outline)
+                let page_wait = self.phase == BACK && self.page_wait;
+                *self = self.fresh();
+                let g = self.g();
+                self.phase = TRACK;
+                self.going = going || was_going;
+                self.lip_base = base;
+                self.page_wait = page_wait;
+                self.out = Spr::at(g.out);
+                self.plateau = Spr::at(g.plateau);
+                self.cy = Spr::at(g.mid);
+                self.held_cy = g.mid;
+            }
+            let p = (self.lip_base + way).clamp(LIP_LEAST, LIP_MOST);
+            self.pour = Spr::at(p);
+            self.alpha = if self.page_wait { 1.0 } else { 1.0 - seen(p) };
+            p
+        }
+
+        /// Held from the bottom edge or going back to 1: the p it stands at and its speed.
+        pub fn tracked(&self) -> Option<(f32, f32)> {
+            matches!(self.phase, TRACK | BACK).then_some((self.pour.x, self.pour.v))
+        }
+
+        /// Let go short of closing (agent.js: `p.to(1, { velocity })`): back to the whole
+        /// screen on the sheet spring at the hand's speed `v` (p a second), the agent's page
+        /// seen again from SEEN_FROM on the way. `page`: the surface holds the page already;
+        /// else (the app under it is seen round the outline) the page is not seen through the
+        /// outline until it is (`page_in`).
+        pub fn track_back(&mut self, v: f32, page: bool) {
+            if self.phase == TRACK {
+                self.phase = BACK;
+                self.pour.v = v.clamp(-40.0, 40.0);
+                self.pour.to = 1.0;
+                self.page_wait = !page;
+            }
+        }
+
+        /// The surface holds the agent's page again (a frame was handed over while it goes back).
+        /// Come after the way had passed where the page is first seen, it comes in on its own
+        /// short ease (QUICK), as a page late for the opening does, never cut in at the way's
+        /// place.
+        pub fn page_in(&mut self) {
+            if !self.page_wait {
+                return;
+            }
+            self.page_wait = false;
+            if self.phase == BACK && self.pour.x >= SEEN_FROM {
+                self.late = true;
+                self.fade_t = 0.0;
+            }
+        }
+
+        /// Let go to close (agent.js `shrink(v)`): the closing from where the outline stands, at
+        /// the hand's speed `v` (p a second).
+        pub fn track_close(&mut self, v: f32) {
+            if let Some((p, _)) = self.tracked() {
+                let going = self.going;
+                self.close_from(going, p, v);
+            }
         }
 
         /// Held whole, the closing not begun, until `go`: Display waits for the app under it to
@@ -1108,7 +1221,17 @@ pub mod droplet {
 
         /// How much of the screen the closing still fills (1 to 0).
         fn closing(&self) -> f32 {
-            expf(-self.close_t / CLOSE_TAU)
+            self.close_p * expf(-self.close_t / self.close_tau)
+        }
+
+        /// How far the screen stands poured out of the liquid now, while it runs back into it or
+        /// a finger holds it (None: neither).
+        pub fn lip_p(&self) -> Option<f32> {
+            match self.phase {
+                CLOSING => Some(self.closing()),
+                TRACK | BACK => Some(self.pour.x),
+                _ => None,
+            }
         }
 
         /// The shape now in the edge's terms: out, the plateau's half, its middle along the
@@ -1128,12 +1251,12 @@ pub mod droplet {
             }
             let g = self.g();
             let breath = BREATH * sinf(self.t * BREATH_RATE);
-            if self.phase == CLOSING {
+            if let Some(p) = self.lip_p() {
                 // the outline of opening, run back from the whole screen to the liquid at rest,
                 // breathing as it will at rest (agent.js keeps `idle` while it closes: the liquid
                 // it ends in is the one that goes on, no step); going, from a liquid that is
-                // itself running back into the edge
-                let p = self.closing();
+                // itself running back into the edge. Held from the bottom edge, the same outline
+                // at the finger's p (agent.js: one `p` for both)
                 let o = if self.going { g.out * p } else { g.out + breath };
                 return pour((o, g.plateau / 2.0, g.mid, g.shoulder + g.grows * o), p);
             }
@@ -1161,7 +1284,7 @@ pub mod droplet {
         pub fn colour(&self) -> u32 {
             let p = match self.phase {
                 LAUNCH | FADE => self.pour.x,
-                CLOSING => self.closing(),
+                CLOSING | TRACK | BACK => self.lip_p().unwrap_or(0.0),
                 _ => return 0xff00_0000,
             };
             let k = (p / MELTS).clamp(0.0, 1.0);
@@ -1311,6 +1434,31 @@ pub mod droplet {
                 }
                 return true;
             }
+            if self.phase == TRACK {
+                // the finger holds it: it moves only as the finger does (printed at each move)
+                return false;
+            }
+            if self.phase == BACK {
+                if self.page_wait && !self.pour.moving() {
+                    // back at 1 before the page is in the surface: the tone over all of it (never
+                    // the app under it bare) until the page comes (`page_in`), nothing to print
+                    return false;
+                }
+                self.pour.step(dt, SHEET, UNIT);
+                self.alpha = if self.page_wait {
+                    1.0
+                } else if self.late {
+                    self.fade_t += dt;
+                    1.0 - super::ease_out(self.fade_t / QUICK)
+                } else {
+                    1.0 - seen(self.pour.x)
+                };
+                if !self.pour.moving() && self.alpha <= 0.0 {
+                    // whole again: the agent's page alone, nothing over it
+                    *self = self.fresh();
+                }
+                return true;
+            }
             if self.leaving {
                 // x = x0 · e^(−t / tau): the closing's own curve, at full speed from the first frame
                 self.leave_t += dt;
@@ -1439,8 +1587,8 @@ pub mod droplet {
                     (0.0, (o, cy), 1.0)
                 }
                 LAUNCH | FADE => (self.pour.x, (self.from.0, self.from.2), 1.0),
-                CLOSING => {
-                    let p = self.closing();
+                CLOSING | TRACK | BACK => {
+                    let p = self.lip_p().unwrap_or(0.0);
                     if self.going { (p, (g.out * p, g.mid), p) } else { (p, (g.out + BREATH * sinf(self.t * BREATH_RATE), g.mid), 1.0) }
                 }
                 _ => return,
@@ -1469,6 +1617,11 @@ pub fn paint_droplet(p: &mut Pen<impl Hardware>, d: &droplet::Droplet) {
     let (x0, y0, x1, y1) = d.bounds();
     let colour = d.colour() & 0x00ff_ffff;
     let alpha = d.alpha();
+    if alpha <= 0.0 {
+        // (the agent's page whole under a finger at the bottom edge: nothing of it over the page,
+        // and no dots, which are gone past a twelfth of the pour)
+        return;
+    }
     let clip = p.clip;
     let (ys, ye) = (y0.max(clip.y0), y1.min(super::H).min(clip.y1));
     let (xs, xe) = (x0.max(clip.x0), x1.min(W).min(clip.x1));

@@ -521,7 +521,7 @@ fn key_feel(hit: Hit, mirror: bool) -> Option<&'static str> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Hit {
     Row(usize),
     Create,
@@ -573,6 +573,9 @@ struct Icons {
     /// right). It moves on the one glide of round 27; let go fast, at the finger's speed.
     slide: Glide,
     pressed: Option<Hit>,
+    /// How far each key that was touched has gone down: on the spring `press`, down under the
+    /// finger and back after it (fp-button, gesture.js `pressable`), not in one frame.
+    presses: parts::Presses,
     /// A finger on the list, at the builder's left edge or on the sheet: where it began, the
     /// value then, and whether it drags.
     down: Option<(f32, f32, f32, bool, Instant)>,
@@ -616,6 +619,7 @@ impl Icons {
             editor: None,
             slide: Glide::at(W),
             pressed: None,
+            presses: parts::Presses::default(),
             down: None,
             pulling: false,
             trail: Tracker::default(),
@@ -1145,7 +1149,9 @@ impl Icons {
     }
 
     fn moving(&self) -> bool {
-        self.scroll.moving()
+        // (a key on its way down or back, drawn where its spring has it)
+        self.presses.moving()
+            || self.scroll.moving()
             || self.slide.moving()
             || self.editor.as_ref().is_some_and(|e| e.moving())
             || self.notice.as_ref().is_some_and(|n| n.drop.moving())
@@ -1224,9 +1230,22 @@ impl Icons {
         [keys, notice].into_iter().flatten().min()
     }
 
+    /// How far a key stands down now, held or not (on the spring `press`).
+    fn travel(&self, key: Hit) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        self.presses.travel(h.finish(), self.pressed == Some(key))
+    }
+
     // ------------------------------------------------------------ drawing
 
     fn draw(&self, cv: &mut Canvas) {
+        if self.pressed.is_none() {
+            // a key let go on a screen that has gone (Create, Back, Use) comes back there too,
+            // so it is not still down when that screen is seen again
+            self.presses.let_go();
+        }
         let off = (self.slide.value.clamp(0.0, W) * fp::SCALE).round() as i32;
         match &self.editor {
             Some(e) if off <= 0 => self.draw_editor(cv, e),
@@ -1277,8 +1296,9 @@ impl Icons {
         parts::search(cv, &self.f, fx, fy, fw, placeholder, words, self.typing == Some(field));
         let pressed = self.pressed == Some(Hit::Go);
         // the accent key: lit from its corner and grained (round 25, `parts::key_plate`); a
-        // grained key keeps its surface when pressed, so it shows the press by its travel
-        let travel = if pressed { fp::tokens::press::TRAVEL } else { 0.0 };
+        // grained key keeps its surface when pressed, so it shows the press by its travel (on
+        // the spring `press`)
+        let travel = self.travel(Hit::Go);
         parts::key_plate(cv, fp::bounds(kx + travel, ky + travel, kw - 2.0 * travel, kh - 2.0 * travel), Tone::Accent, pressed);
         // pressed, its icon shrinks with it round the same middle (parts::key)
         let glyph = size::ICON_SM * (kh - 2.0 * travel) / kh;
@@ -1328,7 +1348,7 @@ impl Icons {
         parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
         // at the foot the key that opens an empty board, in the accent
         let (x, y, w, h) = self.create_key();
-        parts::large_key(cv, f, (x, y, w, h), "Create your own icon", "plus", Tone::Accent, self.pressed == Some(Hit::Create));
+        parts::large_key_moving(cv, f, (x, y, w, h), "Create your own icon", "plus", Tone::Accent, self.pressed == Some(Hit::Create), self.travel(Hit::Create));
     }
 
     fn draw_editor(&self, cv: &mut Canvas, e: &Editor) {
@@ -1337,7 +1357,7 @@ impl Icons {
         let at = self.builder();
         parts::ground(cv);
         // top: the back key, the name, "System" for an application's picture
-        parts::back(cv, self.pressed == Some(Hit::Back));
+        parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
         let heading = fp::t().heading;
         let name_x = parts::BACK.0 + parts::BACK.2 + space::S12;
         let end = if app.is_some() { self.system_key().0 - space::S12 } else { W - layout::MARGIN - space::S12 };
@@ -1345,7 +1365,7 @@ impl Icons {
         f.label(cv, heading, &name, name_x, parts::BACK.1 + (size::CONTROL_SM - heading.line) / 2.0, fp::g().ink_1);
         if app.is_some() {
             let (sx, sy, sw, sh) = self.system_key();
-            parts::key(cv, f, sx, sy, sw, sh, "System", None, Tone::Key, self.pressed == Some(Hit::System));
+            parts::key_moving(cv, f, sx, sy, sw, sh, "System", None, Tone::Key, self.pressed == Some(Hit::System), self.travel(Hit::System));
         }
         // the words for the agent
         self.draw_ask(cv, Field::Builder, "Describe it, the agent draws", e.loading());
@@ -1366,13 +1386,13 @@ impl Icons {
                 off_key(cv, f, x, y, w, h, word, Some(glyph), false);
             } else {
                 let tone = if hit == Hit::Mirror && e.mirror { Tone::Strong } else { Tone::Key };
-                parts::key(cv, f, x, y, w, h, word, Some(glyph), tone, self.pressed == Some(hit));
+                parts::key_moving(cv, f, x, y, w, h, word, Some(glyph), tone, self.pressed == Some(hit), self.travel(hit));
             }
         }
         // at the foot "Use for …", where it always is (the keyboard lies over it while typing)
         let label = app.map_or("Use for an application".to_string(), |a| format!("Use for {}", a.name));
         if self.enabled(Hit::Use) {
-            parts::large_key(cv, f, (layout::MARGIN, at.use_y, FULL, at.use_h), &label, "check", Tone::Strong, self.pressed == Some(Hit::Use));
+            parts::large_key_moving(cv, f, (layout::MARGIN, at.use_y, FULL, at.use_h), &label, "check", Tone::Strong, self.pressed == Some(Hit::Use), self.travel(Hit::Use));
         } else {
             off_key(cv, f, layout::MARGIN, at.use_y, FULL, at.use_h, &label, Some("check"), true);
         }
@@ -1553,6 +1573,9 @@ fn main() {
             if e.kind == device::LIFECYCLE && e.value == device::FOCUS_LOST {
                 active = false;
                 app.typing = None;
+                // (a key held as the application went behind is at rest when it is seen again)
+                app.pressed = None;
+                app.presses.clear();
             } else if e.focus_gained() {
                 active = true;
                 fp::refresh();
@@ -1721,6 +1744,50 @@ mod tests {
         assert_eq!(icons.hit(180.0, 747.0), Some(Hit::Create));
         // the list ends 24 under its last row
         assert_eq!(icons.content(), 16.0 + 8.0 + 7.0 * 64.0 + 6.0 * 4.0 + 24.0);
+    }
+
+    /// A key goes down on the spring `press` (not 2 px in one frame) and comes back on it:
+    /// frames run while it moves, none once it rests.
+    #[test]
+    fn a_key_goes_down_and_back_on_the_press_spring_and_then_the_screen_rests() {
+        let _look = wearing();
+        wear(settings_from(&[]));
+        let mut icons = Icons::new();
+        icons.apps = applications_with(catalog(), &[]);
+        let mut cv = Canvas::new(violet::W, violet::H);
+        icons.draw(&mut cv);
+        icons.advance();
+        assert!(!icons.moving(), "nothing moves before the touch");
+        let (x, y) = (fp::px(180.0), fp::px(747.0));
+        icons.touch(device::TOUCH_DOWN, x, y);
+        assert_eq!(icons.pressed, Some(Hit::Create));
+        icons.draw(&mut cv);
+        assert!(icons.moving() && icons.advance(), "frames while it goes down");
+        std::thread::sleep(Duration::from_millis(30));
+        let part = icons.travel(Hit::Create);
+        assert!(part > 0.0 && part < fp::tokens::press::TRAVEL, "part of the way down: {part}");
+        // the finger slides off the key: no tap, and it comes back on its spring
+        icons.touch(device::TOUCH_MOVE, fp::px(4.0), y);
+        assert_eq!(icons.pressed, None);
+        icons.draw(&mut cv);
+        assert!(icons.moving(), "frames while it comes back");
+        std::thread::sleep(Duration::from_millis(400));
+        icons.touch(device::TOUCH_UP, fp::px(4.0), y);
+        icons.advance();
+        assert!(!icons.moving() && icons.travel(Hit::Create) == 0.0, "at rest it asks for no frames");
+        assert!(icons.editor.is_none());
+        // held all the way down and tapped: the builder comes in over the list, Create is no
+        // longer drawn, and it comes back all the same (not found down when the list returns)
+        icons.touch(device::TOUCH_DOWN, x, y);
+        icons.draw(&mut cv);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!icons.presses.moving(), "held all the way down");
+        icons.touch(device::TOUCH_UP, x, y);
+        assert!(icons.editor.is_some(), "the builder");
+        icons.draw(&mut cv);
+        assert!(icons.presses.moving(), "Create comes back, unseen");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!icons.presses.moving() && icons.travel(Hit::Create) == 0.0);
     }
 
     /// pixels.js: a dot drawn ticks, Clear commits, Undo ticks; Create (accent) presses as it

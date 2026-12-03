@@ -1,6 +1,8 @@
 //! Home: installed applications, search, and the voice agent on the Faceplate tile grid.
 mod bento;
 mod carry;
+#[cfg(test)]
+mod carrysim;
 mod clock;
 mod edit;
 mod foot;
@@ -50,7 +52,7 @@ fn stamp(e: &violet::Event) -> u64 {
 /// every other tile glides to where it now stands on edit mode's curve (os/shell.js › carry:
 /// `state.order = ids; save(); glide(relayout)`); the carried one is drawn apart over them.
 #[allow(clippy::too_many_arguments)]
-fn exchange(home: &mut bento::Home, s: &mut ui::State, d: &mut Drag, grab: (i32, i32), fonts: &Fonts, stage: &mut glide::Stage, gliding: &mut Option<glide::Glide>, flat: &mut Option<glide::Still>, was_flat: &mut Option<glide::Still>) {
+fn exchange(home: &mut bento::Home, s: &mut ui::State, d: &mut Drag, grab: (i32, i32), fonts: &Fonts, stage: &mut glide::Stage, gliding: &mut Option<glide::Glide>, flat: &mut Option<glide::Still>, was_flat: &mut Option<glide::Still>, now: Instant) {
     let Some(i) = d.tile.filter(|&i| i < s.apps.len()) else { return };
     let Some(tile) = home.tile_rect(i) else { return };
     let cx = d.at.0 - grab.0 + tile.width() / 2;
@@ -60,10 +62,9 @@ fn exchange(home: &mut bento::Home, s: &mut ui::State, d: &mut Drag, grab: (i32,
         cx >= r.x0 + r.width() / 5 && cx <= r.x1 - r.width() / 5 && cy >= r.y0 + r.height() / 5 && cy <= r.y1 - r.height() / 5
     });
     let Some(to) = target.filter(|&n| d.exchanged.is_none_or(|(at, undo, x, y)| {
-        at.elapsed() >= Duration::from_millis(280) && (n != undo || ((cx - x) as f32).hypot((cy - y) as f32) >= violet::faceplate::SCALE * 28.)
+        now.saturating_duration_since(at) >= Duration::from_millis(280) && (n != undo || ((cx - x) as f32).hypot((cy - y) as f32) >= violet::faceplate::SCALE * 28.)
     })) else { return };
-    d.exchanged = Some((Instant::now(), i, cx, cy));
-    let now = Instant::now();
+    d.exchanged = Some((now, i, cx, cy));
     let from = gliding.as_ref().map_or_else(|| home.rects(&s.apps), |g| g.rects(home, s, now));
     let item = s.apps.remove(i);
     s.apps.insert(to, item);
@@ -72,7 +73,7 @@ fn exchange(home: &mut bento::Home, s: &mut ui::State, d: &mut Drag, grab: (i32,
     home.arrange(&s.apps);
     let tiles = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
     let still = flat.take().or_else(|| was_flat.take());
-    *gliding = Some(glide::Glide::start(home, s, fonts, stage, tiles, from, None, still, gliding.take()));
+    *gliding = Some(glide::Glide::start(home, s, fonts, stage, tiles, from, None, still, gliding.take(), now));
     // the others make room
     violet::haptic("tick");
 }
@@ -103,14 +104,19 @@ fn shift_still(st: &mut glide::Still, shift: i32, home: &mut bento::Home, s: &ui
 
 /// The tile drawn apart has come down where it belongs (or has to be put there now): it goes
 /// back into edit mode's still picture, or into the glide under way.
-fn fold_carry(cr: carry::Carry, home: &mut bento::Home, s: &ui::State, gliding: &mut Option<glide::Glide>, flat: &mut Option<glide::Still>, tiles: Rect) {
+#[allow(clippy::too_many_arguments)]
+fn fold_carry(cr: carry::Carry, home: &mut bento::Home, s: &ui::State, gliding: &mut Option<glide::Glide>, flat: &mut Option<glide::Still>, stage: &mut glide::Stage, tiles: Rect) {
     home.apart.retain(|n| *n != cr.name);
     let name = cr.name.clone();
     let Some(i) = s.apps.iter().position(|a| a.name == name) else { return };
     let Some(cell) = home.tile_rect(i) else { return };
-    let mut sprite = cr.into_sprite();
+    let (mut sprite, grown) = cr.into_canvases();
+    if let Some(c) = grown {
+        stage.keep(c);
+    }
     if (sprite.w as i32, sprite.h as i32) != (cell.width(), cell.height()) {
-        match glide::draw_alone(home, s, i, cell.width(), cell.height()) {
+        stage.keep(sprite);
+        match glide::draw_alone_in(home, s, i, stage.canvas(cell.width().max(1) as usize, cell.height().max(1) as usize)) {
             Some(sp) => sprite = sp,
             None => {
                 *flat = None;
@@ -123,7 +129,29 @@ fn fold_carry(cr: carry::Carry, home: &mut bento::Home, s: &ui::State, gliding: 
     } else if let Some(st) = flat.as_mut() {
         glide::blit(&mut st.canvas, &sprite, cell.x0, cell.y0, tiles);
         st.rects.insert(name, cell);
+        stage.keep(sprite);
     }
+}
+
+/// Tile `i`, standing at `cell`, is picked up: its pixels, taken from edit mode's still
+/// picture where it stands in it (a tile cut off by the glass's edge is drawn on its own), and
+/// its place in the still picture left as ground: the others tremble on under it. Only a still
+/// picture that does not have it where it stands is given up (drawn anew on the next frame).
+fn lift(home: &bento::Home, s: &ui::State, flat: &mut Option<glide::Still>, stage: &mut glide::Stage, i: usize, cell: Rect, tiles: Rect) -> Option<Canvas> {
+    let name = &s.apps.get(i)?.name;
+    let alone = |stage: &mut glide::Stage| glide::draw_alone_in(home, s, i, stage.canvas(cell.width().max(1) as usize, cell.height().max(1) as usize));
+    let Some(st) = flat.as_mut().filter(|st| st.rects.get(name) == Some(&cell)) else {
+        *flat = None;
+        return alone(stage);
+    };
+    let sprite = if tiles.intersect(cell) == cell { Some(glide::cut(stage, &st.canvas, cell)) } else { alone(stage) };
+    match sprite {
+        // (taken out of the still picture only when it is carried: a tile that could not be
+        // drawn apart is not, and must not go missing from the picture)
+        Some(_) => st.canvas.fill(cell.intersect(tiles), violet::faceplate::g().chassis),
+        None => *flat = None,
+    }
+    sprite
 }
 
 /// The tile carried (or coming down) is not drawn apart any more, nor put anywhere: what it
@@ -193,6 +221,13 @@ fn unblur(c: &mut Canvas) {
 
 /// Present `r`, with the glass over the top as Home has it now.
 fn show(c: &mut Canvas, screen: &mut Screen, r: Rect, home: &bento::Home, s: &ui::State) {
+    let r = glaze(c, r, home, s);
+    screen.show(c, r);
+}
+
+/// The glass over the top as Home has it now, laid over `c` where what is under it changed
+/// with `r`: what is to be presented.
+fn glaze(c: &mut Canvas, r: Rect, home: &bento::Home, s: &ui::State) -> Rect {
     use violet::faceplate::soft;
     let scroll = edge_scroll(home, s);
     let w = c.w;
@@ -201,15 +236,13 @@ fn show(c: &mut Canvas, screen: &mut Screen, r: Rect, home: &bento::Home, s: &ui
         let need = scroll.map_or(0, soft::rows_at);
         let band = need.max(e.rows);
         if band == 0 {
-            screen.show(c, r);
-            return;
+            return r;
         }
         let tint = scroll.and_then(|_| edge_tint());
         let key = (scroll.unwrap_or(-1.0), tint);
         let fresh = r.intersect(Rect::new(0, 0, w as i32, band as i32));
         if fresh.is_empty() && need == e.rows && key == e.drawn {
-            screen.show(c, r);
-            return;
+            return r;
         }
         // the sharp strip: what was drawn since is sharp on the surface, and so is every row
         // the glass did not cover; the others are the kept ones
@@ -231,8 +264,8 @@ fn show(c: &mut Canvas, screen: &mut Screen, r: Rect, home: &bento::Home, s: &ui
         }
         e.rows = need;
         e.drawn = key;
-        screen.show(c, r.union(Rect::new(0, 0, w as i32, band as i32)));
-    });
+        r.union(Rect::new(0, 0, w as i32, band as i32))
+    })
 }
 
 /// Keys from the keyboard while Home searches: letters narrow what is found; the black key
@@ -939,35 +972,10 @@ fn main() {
                                             if old.landing() {
                                                 settling.push(old);
                                             } else {
-                                                fold_carry(old, &mut home, &s, &mut gliding, &mut flat, tiles);
+                                                fold_carry(old, &mut home, &s, &mut gliding, &mut flat, &mut stage, tiles);
                                             }
                                         }
-                                        // its pixels from edit mode's still picture, where it stood
-                                        // in it, and taken out of it: the others tremble on under it
-                                        let from_still = flat.as_ref().filter(|st| st.rects.get(&name) == Some(&cell) && tiles.intersect(cell) == cell).map(|st| {
-                                            let mut sp = Canvas::new(cell.width() as usize, cell.height() as usize);
-                                            let w = cell.width() as usize;
-                                            for y in 0..cell.height() as usize {
-                                                let at = (cell.y0 as usize + y) * st.canvas.w + cell.x0 as usize;
-                                                sp.px[y * w..(y + 1) * w].copy_from_slice(&st.canvas.px[at..at + w]);
-                                            }
-                                            sp
-                                        });
-                                        let sprite = match from_still {
-                                            Some(sp) => {
-                                                if let Some(st) = flat.as_mut() {
-                                                    st.canvas.fill(cell, violet::faceplate::g().chassis);
-                                                }
-                                                Some(sp)
-                                            }
-                                            None => {
-                                                // (not in the still picture as it stands: drawn anew
-                                                // without it on the next frame)
-                                                flat = None;
-                                                glide::draw_alone(&home, &s, i, cell.width(), cell.height())
-                                            }
-                                        };
-                                        let Some(sprite) = sprite else { continue };
+                                        let Some(sprite) = lift(&home, &s, &mut flat, &mut stage, i, cell, tiles) else { continue };
                                         // (taken while it still glides to its place: where it is
                                         // drawn now, not where it is going)
                                         let drawn = gliding
@@ -977,7 +985,11 @@ fn main() {
                                             .unwrap_or(cell);
                                         // (held where the finger is as it takes it, past the slop: the
                                         // tile does not jump to the finger, os/shell.js onStart)
-                                        carry = Some(carry::Carry::pick(name.clone(), sprite, (drawn.x0, drawn.y0), (e.x - drawn.x0, e.y - drawn.y0), now));
+                                        let (lw, lh) = carry::lifted_size(sprite.w, sprite.h);
+                                        let mut cr = carry::Carry::pick(name.clone(), sprite, (drawn.x0, drawn.y0), (e.x - drawn.x0, e.y - drawn.y0), now);
+                                        // (the canvas it is drawn grown in, from those kept)
+                                        cr.give_room(stage.canvas(lw, lh));
+                                        carry = Some(cr);
                                     }
                                     if !home.is_apart(&name) {
                                         home.apart.push(name);
@@ -999,7 +1011,7 @@ fn main() {
                                 // over the key at the foot the bin comes in, its lid open
                                 home.foot.hover(home.over_remove && !edit::protected(&id), Instant::now());
                                 if !home.over_remove {
-                                    exchange(&mut home, &mut s, d, grab, &fonts, &mut stage, &mut gliding, &mut flat, &mut was_flat);
+                                    exchange(&mut home, &mut s, d, grab, &fonts, &mut stage, &mut gliding, &mut flat, &mut was_flat, Instant::now());
                                 }
                                 // (edit mode's frames draw it where the finger is: nothing of Home
                                 // is drawn here)
@@ -1169,7 +1181,7 @@ fn main() {
                                 }
                             }
                             let still=flat.take().or_else(|| was_flat.take());
-                            gliding=Some(glide::Glide::start(&home,&s,&fonts,&mut stage,tiles,from,Some(name),still,gliding.take()));
+                            gliding=Some(glide::Glide::start(&home,&s,&fonts,&mut stage,tiles,from,Some(name),still,gliding.take(),Instant::now()));
                             s.pressed=None;
                             continue;
                         }
@@ -1516,7 +1528,7 @@ fn main() {
                         home.still = false;
                         shown = shown.union(band);
                         let grab = cr.grab;
-                        exchange(&mut home, &mut s, d, grab, &fonts, &mut stage, &mut gliding, &mut flat, &mut was_flat);
+                        exchange(&mut home, &mut s, d, grab, &fonts, &mut stage, &mut gliding, &mut flat, &mut was_flat, Instant::now());
                     }
                 }
             }
@@ -1545,7 +1557,7 @@ fn main() {
                     home.gone = None;
                     home.arrange(&s.apps);
                     let still = flat.take().or_else(|| was_flat.take());
-                    gliding = Some(glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, None, still, gliding.take()));
+                    gliding = Some(glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, None, still, gliding.take(), Instant::now()));
                 }
                 if t >= edit_foot::bin::STAYS {
                     home.foot.rest(now);
@@ -1560,7 +1572,7 @@ fn main() {
                     Some(_) if settling[k].landing() && !settling[k].step(now) => k += 1,
                     Some(_) => {
                         let cr = settling.remove(k);
-                        fold_carry(cr, &mut home, &s, &mut gliding, &mut flat, tiles);
+                        fold_carry(cr, &mut home, &s, &mut gliding, &mut flat, &mut stage, tiles);
                     }
                     None => {
                         let cr = settling.remove(k);
@@ -1575,7 +1587,7 @@ fn main() {
                     Some(cell) => {
                         if carry.as_mut().is_some_and(|cr| cr.step(now)) {
                             if let Some(cr) = carry.take() {
-                                fold_carry(cr, &mut home, &s, &mut gliding, &mut flat, tiles);
+                                fold_carry(cr, &mut home, &s, &mut gliding, &mut flat, &mut stage, tiles);
                             }
                         } else {
                             carried = Some(cell);
@@ -2072,7 +2084,7 @@ mod preview {
             s.apps.sort_by_key(|a| order.iter().position(|n| *n == a.name).unwrap_or(usize::MAX));
             home.arrange(&s.apps);
             let began = Instant::now();
-            let mut g = super::glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, Some("compass".into()), still.take(), None);
+            let mut g = super::glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, Some("compass".into()), still.take(), None, Instant::now());
             let start = began.elapsed();
             let phases = home.phases_of(&s.apps);
             let t0 = Instant::now();
@@ -2110,7 +2122,7 @@ mod preview {
         println!("the key at the foot: {:.3} ms", began.elapsed().as_secs_f64() * 1000.0 / 60.0);
     }
 
-    fn state(extra: usize) -> ui::State {
+    pub(crate) fn state(extra: usize) -> ui::State {
         let t = super::clock::parse_http_date("Thu, 26 Nov 2026 02:47:33 GMT");
         let g = super::Glance { utc: t, offset: -8 * 3600, at: std::time::Instant::now(), city: "Oakland".into() };
         let mut listing: String = ui::BUILT_IN.iter().map(|(n, t)| format!("{n}\t{t}\n")).collect();

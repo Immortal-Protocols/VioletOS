@@ -24,11 +24,38 @@ pub struct Still {
 }
 
 /// The canvases a glide draws into, kept from one glide to the next (two of the screen's
-/// size: allocating them at the start of a glide would cost its first frame).
+/// size: allocating them at the start of a glide would cost its first frame); and the tiles'
+/// canvases of glides that are over, for the next one's tiles (a tile's canvas new at every
+/// exchange, the whole screen's worth of them, cost the frame of the exchange on the phone:
+/// fresh memory is found page by page as it is first written).
 #[derive(Default)]
 pub struct Stage {
     base: Option<Canvas>,
     flat: Option<Canvas>,
+    spare: Vec<Canvas>,
+    /// the base is the ground alone over this area, in this tone (laid again only if not)
+    plain: Option<(Rect, u32)>,
+}
+
+/// The most kept for the next glide: tiles' canvases worth two screens.
+const SPARE: usize = 2 * violet::W * violet::H;
+
+impl Stage {
+    /// A canvas of `w` × `h` for a tile: one kept, or a new one (what it holds is not cleared).
+    pub fn canvas(&mut self, w: usize, h: usize) -> Canvas {
+        match self.spare.iter().rposition(|c| (c.w, c.h) == (w, h)) {
+            Some(k) => self.spare.swap_remove(k),
+            None => Canvas::new(w, h),
+        }
+    }
+
+    /// A tile's canvas no longer needed: kept for the next.
+    pub fn keep(&mut self, mut c: Canvas) {
+        if self.spare.iter().map(|c| c.w * c.h).sum::<usize>() + c.w * c.h <= SPARE {
+            c.reset_clip();
+            self.spare.push(c);
+        }
+    }
 }
 
 pub struct Glide {
@@ -70,20 +97,37 @@ pub fn blit(out: &mut Canvas, sprite: &Canvas, x: i32, y: i32, area: Rect) {
 
 /// A tile drawn on its own, its box filling a canvas of its size.
 pub fn draw_alone(home: &Home, s: &State, i: usize, w: i32, h: i32) -> Option<Canvas> {
+    draw_alone_in(home, s, i, Canvas::new(w.max(1) as usize, h.max(1) as usize))
+}
+
+/// A tile drawn on its own into `sprite` (a canvas of its size, whatever it held).
+pub fn draw_alone_in(home: &Home, s: &State, i: usize, mut sprite: Canvas) -> Option<Canvas> {
     let cell = home.cell(i)?;
-    let mut sprite = Canvas::new(w.max(1) as usize, h.max(1) as usize);
+    sprite.reset_clip();
     let all = sprite.bounds();
     sprite.fill(all, violet::faceplate::g().chassis);
     home.draw_tile(&mut sprite, s, i, all, cell, all, 1.0);
     Some(sprite)
 }
 
+/// The pixels of `r` in `from` (wholly inside it) into a canvas of `stage`'s.
+pub fn cut(stage: &mut Stage, from: &Canvas, r: Rect) -> Canvas {
+    let (w, h) = (r.width() as usize, r.height() as usize);
+    let mut c = stage.canvas(w, h);
+    for y in 0..h {
+        let at = (r.y0 as usize + y) * from.w + r.x0 as usize;
+        c.px[y * w..(y + 1) * w].copy_from_slice(&from.px[at..at + w]);
+    }
+    c
+}
+
 impl Glide {
     /// The tiles have just taken their new places (`home.cells`); `from` is where each stood
     /// on the glass a moment ago. `still`: edit mode's still picture of that moment, if there
-    /// is one; `before`: a glide that is still under way (its tiles are taken over).
+    /// is one; `before`: a glide that is still under way (its tiles are taken over); `now`:
+    /// when it begins.
     #[allow(clippy::too_many_arguments)]
-    pub fn start(home: &Home, s: &State, fonts: &violet::Fonts, stage: &mut Stage, area: Rect, from: HashMap<String, Rect>, pulse: Option<String>, still: Option<Still>, before: Option<Glide>) -> Glide {
+    pub fn start(home: &Home, s: &State, fonts: &violet::Fonts, stage: &mut Stage, area: Rect, from: HashMap<String, Rect>, pulse: Option<String>, still: Option<Still>, before: Option<Glide>, now: Instant) -> Glide {
         let mut before = before.map(|g| g.sprites).unwrap_or_default();
         let mut sprites = HashMap::new();
         let mut sized = Vec::new();
@@ -107,20 +151,20 @@ impl Glide {
             let sprite = match before.remove(&app.name).filter(|c| (c.w as i32, c.h as i32) == (w, h)) {
                 Some(c) => Some(c),
                 None => match still.as_ref().filter(|st| st.rects.get(&app.name) == Some(&was) && area.intersect(was) == was) {
-                    Some(st) => {
-                        let mut c = Canvas::new(w as usize, h as usize);
-                        for y in 0..h as usize {
-                            let at = (was.y0 as usize + y) * st.canvas.w + was.x0 as usize;
-                            c.px[y * w as usize..(y + 1) * w as usize].copy_from_slice(&st.canvas.px[at..at + w as usize]);
-                        }
-                        Some(c)
+                    Some(st) => Some(cut(stage, &st.canvas, was)),
+                    None => {
+                        let c = stage.canvas(w.max(1) as usize, h.max(1) as usize);
+                        draw_alone_in(home, s, i, c)
                     }
-                    None => draw_alone(home, s, i, w, h),
                 },
             };
             if let Some(c) = sprite {
                 sprites.insert(app.name.clone(), c);
             }
+        }
+        // (the last glide's tiles not taken over: their canvases for the next)
+        for (_, c) in before.drain() {
+            stage.keep(c);
         }
         // the one the finger changed lies over every other
         if let Some(p) = pulse.as_ref() {
@@ -132,20 +176,24 @@ impl Glide {
         // the ground the tiles move over, and the field when it is always there
         let (w, h) = (violet::W, violet::H);
         let base = stage.base.get_or_insert_with(|| Canvas::new(w, h));
-        base.set_clip(area);
-        base.fill(area, violet::faceplate::g().chassis);
-        if crate::bento::bar_always() && !home.searching {
-            let field = crate::bento::field().union(crate::bento::mic()).offset(0, -violet::faceplate::px(home.scroll)).intersect(area);
-            if !field.is_empty() {
+        let ground = violet::faceplate::g().chassis;
+        let field = crate::bento::field().union(crate::bento::mic()).offset(0, -violet::faceplate::px(home.scroll)).intersect(area);
+        let plain = !(crate::bento::bar_always() && !home.searching && !field.is_empty());
+        // (the ground alone, as it was laid for the last glide: as it stands)
+        if !(plain && stage.plain == Some((area, ground))) {
+            base.set_clip(area);
+            base.fill(area, ground);
+            if !plain {
                 home.draw(base, fonts, s, field);
             }
+            base.reset_clip();
+            stage.plain = plain.then_some((area, ground));
         }
-        base.reset_clip();
         // (the still picture's canvas is drawn into from here on: it is not allocated anew)
         if stage.flat.is_none() {
             stage.flat = Some(still.map(|st| st.canvas).filter(|c| (c.w, c.h) == (w, h)).unwrap_or_else(|| Canvas::new(w, h)));
         }
-        Glide { began: Instant::now(), from, sized, sprites, pulse, frames: 0, drawing: Default::default(), longest: Default::default() }
+        Glide { began: now, from, sized, sprites, pulse, frames: 0, drawing: Default::default(), longest: Default::default() }
     }
 
     /// A tile drawn apart until now (carry.rs) has come down in its place: from here on it is
@@ -184,11 +232,13 @@ impl Glide {
             if !r.touches(area) && !to.touches(area) {
                 continue;
             }
-            if let Some(c) = draw_alone(home, s, i, to.width(), to.height()) {
+            let c = stage.canvas(to.width().max(1) as usize, to.height().max(1) as usize);
+            if let Some(c) = draw_alone_in(home, s, i, c) {
                 self.sprites.insert(app.name.clone(), c);
             }
         }
         if crate::bento::bar_always() && !home.searching {
+            stage.plain = None;
             if let Some(base) = stage.base.as_mut() {
                 base.set_clip(area);
                 base.fill(area, violet::faceplate::g().chassis);
@@ -232,10 +282,18 @@ impl Glide {
         let k = self.progress(now);
         let last = self.done(now);
         let (Some(base), Some(flat)) = (stage.base.as_ref(), stage.flat.as_mut()) else { return None };
-        for y in area.y0..area.y1 {
-            let row = y as usize * flat.w;
-            flat.px[row + area.x0 as usize..row + area.x1 as usize].copy_from_slice(&base.px[row + area.x0 as usize..row + area.x1 as usize]);
+        // the ground, but where a tile's pixels are set below (the whole of each)
+        let mut covered = Vec::with_capacity(self.sprites.len());
+        for (i, app) in s.apps.iter().enumerate() {
+            if home.gone.as_deref() == Some(app.name.as_str()) || home.is_apart(&app.name) || self.sized.contains(&app.name) {
+                continue;
+            }
+            if let (Some(sprite), Some(to)) = (self.sprites.get(&app.name), home.tile_rect(i)) {
+                let r = self.from.get(&app.name).map_or(to, |was| between(*was, to, k));
+                covered.push(Rect::new(r.x0, r.y0, r.x0 + sprite.w as i32, r.y0 + sprite.h as i32).intersect(area));
+            }
         }
+        crate::tremble::copy_around(flat, base, area, &covered);
         let mut turned = vec![Rect::new(0, 0, 0, 0); phases.iter().map(|p| p + 1).max().unwrap_or(0)];
         let mut over = Vec::new();
         let mut rects = HashMap::new();
@@ -245,7 +303,10 @@ impl Glide {
             }
             let Some(to) = home.tile_rect(i) else { continue };
             let r = self.from.get(&app.name).map_or(to, |was| between(*was, to, k));
-            rects.insert(app.name.clone(), r);
+            // (where each stands, for the still picture the last frame hands back)
+            if last {
+                rects.insert(app.name.clone(), r);
+            }
             if let Some(at) = self.sized.iter().position(|n| *n == app.name) {
                 over.push((at, i, r));
             } else if let Some(sprite) = self.sprites.get(&app.name) {
@@ -285,6 +346,9 @@ impl Glide {
         self.drawing += took;
         self.longest = self.longest.max(took);
         if last {
+            for (_, c) in self.sprites.drain() {
+                stage.keep(c);
+            }
             let canvas = stage.flat.take()?;
             return Some(Still { canvas, rects });
         }
@@ -362,6 +426,40 @@ mod tests {
         assert_eq!(between(a, b, 1.0), b);
     }
 
+    /// The tiles' canvases of a glide that is over are the next glide's: an exchange takes no
+    /// fresh memory for its tiles (found page by page on the phone as it is first written).
+    #[test]
+    fn a_glide_takes_its_tiles_canvases_from_the_last_one() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+        let s = crate::pull::tests::state();
+        let mut home = Home::new();
+        home.editing = true;
+        home.arrange(&s.apps);
+        let fonts = violet::Fonts::faceplate();
+        let area = Rect::new(0, violet::faceplate::px(crate::bento::FIELD_Y), violet::W as i32, violet::H as i32);
+        let mut stage = Stage::default();
+        let t0 = Instant::now();
+        let mut out = Canvas::new(violet::W, violet::H);
+        let mut g = Glide::start(&home, &s, &fonts, &mut stage, area, home.rects(&s.apps), None, None, None, t0);
+        let n = g.sprites.len();
+        assert!(n > 2, "{n}");
+        let theirs: Vec<*const u32> = g.sprites.values().map(|c| c.px[..].as_ptr()).collect();
+        let still = g.frame(&mut out, &mut stage, &home, &s, area, &[], 0.0, t0 + std::time::Duration::from_secs(2)).expect("over");
+        assert_eq!(stage.spare.len(), n, "its tiles' canvases are kept");
+        // the next glide, from the still picture: every tile's canvas is one of those
+        let g = Glide::start(&home, &s, &fonts, &mut stage, area, still.rects.clone(), None, Some(still), None, t0);
+        assert!(g.sprites.values().all(|c| theirs.contains(&c.px[..].as_ptr())), "a tile's canvas was new");
+        assert!(stage.spare.is_empty());
+        // a size kept is given again; another is new
+        let c = Canvas::new(30, 20);
+        let p = c.px[..].as_ptr();
+        stage.keep(c);
+        assert_eq!(stage.canvas(30, 20).px[..].as_ptr(), p);
+        stage.keep(Canvas::new(30, 20));
+        assert_eq!((stage.canvas(31, 20).w, stage.spare.len()), (31, 1));
+    }
+
     /// Home scrolls under a carried tile while the others glide (home-20 with home-3): a tile
     /// that was below the glass when the glide began, and so had no pixels taken, is drawn
     /// when it comes into view, and it is in the still picture the glide hands back.
@@ -383,7 +481,7 @@ mod tests {
         };
         let name = s.apps[hidden].name.clone();
         let mut stage = Stage::default();
-        let mut g = Glide::start(&home, &s, &fonts, &mut stage, area, home.rects(&s.apps), None, None, None);
+        let mut g = Glide::start(&home, &s, &fonts, &mut stage, area, home.rects(&s.apps), None, None, None, Instant::now());
         assert!(!g.sprites.contains_key(&name));
         let was = violet::faceplate::px(home.scroll);
         home.scroll = home.max_scroll();
