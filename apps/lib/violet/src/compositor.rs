@@ -367,11 +367,11 @@ fn step(s: &mut Shared, c: &mut Canvas, dt: f32) -> (Rect, Vec<Event>) {
         }
         if v.near_band_edge() && v.band_asked.map_or(true, |a| (a - y).abs() > v.height() / 2) {
             v.band_asked = Some(y);
-            out.push(Event { kind: BAND, code: id as u16, x: 0, y: 0, value: y });
+            out.push(Event { t_us: 0, kind: BAND, code: id as u16, x: 0, y: 0, value: y });
         }
         if v.settling() {
             v.settled = true;
-            out.push(Event { kind: SCROLL, code: id as u16, x: 0, y: 0, value: y });
+            out.push(Event { t_us: 0, kind: SCROLL, code: id as u16, x: 0, y: 0, value: y });
         }
     }
     (damage, out)
@@ -420,7 +420,7 @@ mod tests {
         Shared { views: vec![v], damage: Rect::new(0, 0, 0, 0), out: Vec::new(), quit: false }
     }
     fn touch(kind: u16, y: i32) -> Event {
-        Event { kind, code: 0, x: 100, y, value: 0 }
+        Event { t_us: 0, kind, code: 0, x: 100, y, value: 0 }
     }
 
     #[test]

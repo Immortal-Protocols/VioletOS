@@ -349,6 +349,8 @@ struct Pane {
 }
 
 struct Notes {
+    /// The touch being handled was sampled at this time (`Event::t_us`): for the list's speed.
+    stamp: u64,
     fonts: Typography,
     legacy: Fonts,
     base: String,
@@ -407,6 +409,7 @@ impl Notes {
             pane: None,
             kb_on: false,
             drawn_foot: None,
+            stamp: 0,
             flow: fp::scroll::Scroller::new(1.0, 0.0),
         }
     }
@@ -1037,7 +1040,7 @@ impl Notes {
                 if !self.flow.moving() {
                     self.flow.set(scroll);
                 }
-                let caught = self.flow.down(y, Instant::now());
+                let caught = self.flow.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
                 self.down = Some(Down { x, y, scroll, moved: caught, scrolling: false, edge });
                 if caught {
                     self.pressed = None;
@@ -1090,7 +1093,7 @@ impl Notes {
                         }
                         self.swiped = None;
                         let _ = (from, dy);
-                        self.flow.moved(y, Instant::now());
+                        self.flow.moved(y, fp::scroll::stamp(self.stamp, Instant::now()));
                         self.take_flow();
                     }
                 }
@@ -1101,7 +1104,7 @@ impl Notes {
                 let held = self.pressed.take();
                 if down.scrolling {
                     // let go: the list goes on, or springs back from past an end
-                    self.flow.up(Instant::now());
+                    self.flow.up(fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
                     self.take_flow();
                 }
                 if let Some(pane) = self.pane.as_mut() {
@@ -1194,6 +1197,7 @@ fn main() {
                     dirty = true;
                 }
             } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
+                notes.stamp = e.t_us;
                 dirty |= notes.touch(e.kind, e.x, e.y);
             } else if let Some(k) = keyboard::from_event(&e) {
                 if notes.typing {

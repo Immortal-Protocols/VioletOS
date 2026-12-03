@@ -138,6 +138,10 @@ pub const APPS_CHANGED: i32 = 5;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
+    /// When the touch was sampled (the runtime's monotonic clock, microseconds): for a finger's
+    /// speed, which needs the times the samples were taken, not the times they were handled.
+    /// 0 for events made in the application.
+    pub t_us: u64,
     pub kind: u16,
     pub code: u16,
     pub x: i32,
@@ -166,6 +170,7 @@ pub fn events() -> std::io::Result<Events> {
         while f.read_exact(&mut raw).is_ok() {
             let word = |at: usize| i32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
             let e = Event {
+                t_us: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
                 kind: u16::from_le_bytes([raw[8], raw[9]]),
                 code: u16::from_le_bytes([raw[10], raw[11]]),
                 x: word(12),

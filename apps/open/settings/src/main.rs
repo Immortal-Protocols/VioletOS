@@ -425,6 +425,7 @@ fn main() {
                 app.go(section);
                 dirty = true;
             } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
+                app.menu.stamp = e.t_us;
                 dirty |= app.touch(e.kind, e.x, e.y);
             } else if app.section==Section::Menu && app.menu.typing && violet::keyboard::from_event(&e).is_some(){app.menu.key(violet::keyboard::from_event(&e).unwrap()); dirty=true;
             } else if let (Section::Wifi, Some(k)) = (app.section, violet::keyboard::from_event(&e)) {

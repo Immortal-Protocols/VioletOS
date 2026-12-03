@@ -327,6 +327,8 @@ fn chip_size() -> (f32, f32) {
 }
 
 pub struct Menu {
+    /// The touch being handled was sampled at this time (`Event::t_us`): for the list's speed.
+    pub stamp: u64,
     fonts: Typography,
     keys: Keyboard,
     pub search: String,
@@ -359,6 +361,7 @@ struct Down {
 impl Menu {
     pub fn new() -> Self {
         Self {
+            stamp: 0,
             fonts: Typography::load(),
             keys: Keyboard::with_action("search"),
             search: String::new(),
@@ -747,7 +750,7 @@ impl Menu {
             if !self.list.moving() {
                 self.list.set(self.scroll());
             }
-            let caught = !slider && y >= top && self.list.down(y, Instant::now());
+            let caught = !slider && y >= top && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
             self.down = Some(Down { x, y, scroll: self.scroll(), dragged: false, slider, caught });
             if caught {
                 self.pressed = None;
@@ -776,7 +779,7 @@ impl Menu {
             let (dragged, began) = (down.dragged, down.y);
             let _ = bottom;
             if dragged && began >= top {
-                self.list.moved(y, Instant::now());
+                self.list.moved(y, fp::scroll::stamp(self.stamp, Instant::now()));
                 let at = self.list.offset();
                 if let Some(page) = self.stack.last_mut() {
                     page.1 = at;
@@ -791,7 +794,7 @@ impl Menu {
         self.pressed = None;
         if down.dragged && down.y >= top {
             // let go: the list goes on, or springs back from past an end
-            self.list.up(Instant::now());
+            self.list.up(fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
             return None;
         }
         if down.caught || down.dragged || (x - down.x).abs() > fp::tokens::gesture::SLOP {

@@ -901,7 +901,7 @@ mod hardware {
     use super::*;
     #[test]
     fn a_bluetooth_keyboard_types_into_the_same_field() {
-        let ev = |kind, code, value| crate::Event { kind, code, x: 0, y: 0, value };
+        let ev = |kind, code, value| crate::Event { t_us: 0, kind, code, x: 0, y: 0, value };
         let mut k = Keyboard::default();
         let mut text = String::new();
         for e in [ev(8, 0, 'H' as i32), ev(8, 0, 'i' as i32), ev(4, 0x12a, 0), ev(8, 0, '!' as i32), ev(8, 0, 9)] {
