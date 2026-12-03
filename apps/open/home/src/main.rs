@@ -468,11 +468,10 @@ fn main() {
                 if let Some(d) = &mut drag {
                     let dx = (e.x - d.start_x) as f32 / violet::faceplate::SCALE;
                     let dy = (e.y - d.start_y) as f32 / violet::faceplate::SCALE;
-                    let mut just_pressed = false;
+                    let mut unpressed: Option<usize> = None;
                     if !d.moved && dx.abs().max(dy.abs()) >= violet::faceplate::tokens::gesture::SLOP {
                         d.moved = true;
-                        just_pressed = s.pressed.is_some();
-                        s.pressed = None;
+                        unpressed = s.pressed.take();
                     }
                     if home.editing {
                         if d.moved && !home.index {
@@ -536,7 +535,15 @@ fn main() {
                         // one to one with the finger; past the foot it gives
                         grid.moved(e.y as f32 / violet::faceplate::SCALE, violet::faceplate::scroll::stamp(e.t_us, Instant::now()));
                         home.scroll = grid.offset().max(0.0);
-                        scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, just_pressed);
+                        // the tile the finger came down on lets go of its press where it stood, then
+                        // everything moves together (was: the whole of Home drawn, 53 ms)
+                        if let Some(r) = unpressed.and_then(|i| { let now = home.scroll; home.scroll = was; let r = home.tile_rect(i); home.scroll = now; r }) {
+                            let now = home.scroll;
+                            home.scroll = was;
+                            home.draw(&mut c, &fonts, &s, r);
+                            home.scroll = now;
+                        }
+                        scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
                     } else {
                         grid.sample(e.y as f32 / violet::faceplate::SCALE, violet::faceplate::scroll::stamp(e.t_us, Instant::now()));
                     }
@@ -778,7 +785,8 @@ fn main() {
                 typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
             }
         }
-        if drag.is_some() || on_keys { continue; }
+        // while a finger or a throw moves the tiles, nothing else is drawn or asked for
+        if drag.is_some() || on_keys || grid.moving() { continue; }
         if !polling {
             let full = last_status.elapsed() >= Duration::from_secs(2);
             if full || last_agent.elapsed() >= Duration::from_millis(if s.agent.active() { 120 } else { 500 }) {
