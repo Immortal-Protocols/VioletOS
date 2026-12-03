@@ -48,6 +48,41 @@ use violet::CITIES;
 
 /// Keys from the keyboard while Home searches: letters narrow what is found; the black key
 /// opens the first result, or asks the agent when nothing matches.
+/// The tiles moved from `was` to `home.scroll`: what is on screen is moved with them and only
+/// the strip that comes into view (and the mark at the foot, which stays) is drawn anew.
+/// Drawing every tile for every frame took most of a frame on the phone.
+fn scroll_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, screen: &mut Screen, was: f32, whole: bool) {
+    let r = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
+    let shift = violet::faceplate::px(home.scroll) - violet::faceplate::px(was);
+    if whole || shift.abs() >= r.height() / 2 || home.editing {
+        home.draw(c, fonts, s, r);
+    } else if shift != 0 {
+        let w = c.w;
+        let (y0, y1) = (r.y0 as usize, r.y1 as usize);
+        let n = shift.unsigned_abs() as usize;
+        if shift > 0 {
+            c.px.copy_within((y0 + n) * w..y1 * w, y0 * w);
+        } else {
+            c.px.copy_within(y0 * w..(y1 - n) * w, (y0 + n) * w);
+        }
+        let strip = if shift > 0 { Rect::new(0, r.y1 - n as i32, r.x1, r.y1) } else { Rect::new(0, r.y0, r.x1, r.y0 + n as i32) };
+        let foot = Rect::new(0, r.y1 - violet::faceplate::px(violet::faceplate::tokens::gesture::EDGE_WIDTH + 4.), r.x1, r.y1);
+        for part in [strip, foot] {
+            c.set_clip(part);
+            home.draw(c, fonts, s, part);
+        }
+        c.set_clip(c.bounds());
+    } else {
+        return;
+    }
+    screen.show(c, r);
+}
+
+/// The window the tiles scroll in (logical).
+fn grid_view() -> f32 {
+    violet::H as f32 / violet::faceplate::SCALE - bento::FIELD_Y
+}
+
 fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>, c: &mut Canvas, fonts: &Fonts, screen: &mut Screen) {
     let mut changed = false;
     for key in keys {
@@ -238,9 +273,14 @@ fn main() {
     // already closed the search (os/shell.js: the edge goes back to Home's tiles).
     let mut edge: Option<(i32, i32, bool)> = None;
     let mut last_sound = Instant::now();
+    // the tiles' physics: thrown, and past the foot it gives and comes back (the top is the
+    // way to search, so the tiles stop there)
+    let mut grid = violet::faceplate::scroll::Scroller::new(grid_view(), 0.0);
     loop {
         let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some())) {
             next_pull_draw.saturating_duration_since(Instant::now())
+        } else if focused && grid.moving() {
+            violet::frame::due()
         } else if focused && s.agent.animating() {
             Duration::from_millis(125)
         } else if focused && (s.agent.active() || s.wifi == ui::WifiStatus::Loading) {
@@ -394,10 +434,21 @@ fn main() {
                     typed(&mut home, &s, keys, &mut c, &fonts, &mut screen);
                     continue;
                 }
+                // tiles still moving are caught where they are: that touch presses nothing
+                let now = Instant::now();
+                grid.resize(grid_view(), home.max_scroll());
+                if !grid.moving() {
+                    grid.set(home.scroll);
+                }
+                let caught = !home.searching && !home.editing
+                    && grid.down(e.y as f32 / violet::faceplate::SCALE, violet::faceplate::scroll::stamp(e.t_us, now), now);
+                if caught {
+                    home.scroll = grid.offset().max(0.0);
+                }
                 drag = Some(Drag { began:Instant::now(), grab_offset:None, exchanged:None, tile:home.hit(&s.apps,e.x,e.y).filter(|&i|i<s.apps.len()), start_x: e.x, start_y: e.y, start_scroll: home.scroll, search_pull: None,
-                    search_pull_blocked: home.searching || home.scroll > 0.,
-                    samples: [(Instant::now(),e.y)].into_iter().collect(), moved: false });
-                if home.editing {s.pressed=None;continue;}
+                    search_pull_blocked: home.searching || home.scroll > 0. || caught,
+                    samples: [(Instant::now(),e.y)].into_iter().collect(), moved: caught });
+                if home.editing || caught {s.pressed=None;continue;}
                 s.pressed = home.hit(&s.apps, e.x, e.y);
                 if let Some(r) = s.pressed.and_then(|i| home.tile_rect(i)).filter(|_| !home.searching) {
                     home.draw(&mut c, &fonts, &s, r);
@@ -469,6 +520,9 @@ fn main() {
                     }
                     if let Some(slop) = d.search_pull {
                         s.pressed = None;
+                        if grid.offset() != home.scroll {
+                            grid.set(home.scroll);
+                        }
                         let p = pull.get_or_insert_with(|| {
                             if let Some(tile) = home.hit(&s.apps, d.start_x, d.start_y).and_then(|i| home.tile_rect(i)).filter(|_| !home.searching) {
                                 home.draw(&mut c, &fonts, &s, tile);
@@ -479,36 +533,17 @@ fn main() {
                         pull_needs_draw = true;
                     } else if !home.searching && dy.abs() >= dx.abs() && dy != 0. {
                         let was = home.scroll;
-                        home.scroll = (d.start_scroll - dy).clamp(0.0, home.max_scroll());
-                        let r = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
-                        // What is on screen moves with the finger; only the strip that comes
-                        // into view (and the mark at the foot, which stays) is drawn anew.
-                        // Drawing every tile for every move took most of a frame on the phone.
-                        let shift = violet::faceplate::px(home.scroll) - violet::faceplate::px(was);
-                        if just_pressed || shift.abs() >= r.height() / 2 || home.editing {
-                            home.draw(&mut c, &fonts, &s, r);
-                        } else if shift != 0 {
-                            let w = c.w;
-                            let (y0, y1) = (r.y0 as usize, r.y1 as usize);
-                            let n = shift.unsigned_abs() as usize;
-                            if shift > 0 {
-                                c.px.copy_within((y0 + n) * w..y1 * w, y0 * w);
-                            } else {
-                                c.px.copy_within(y0 * w..(y1 - n) * w, (y0 + n) * w);
-                            }
-                            let strip = if shift > 0 { Rect::new(0, r.y1 - n as i32, r.x1, r.y1) } else { Rect::new(0, r.y0, r.x1, r.y0 + n as i32) };
-                            let foot = Rect::new(0, r.y1 - violet::faceplate::px(violet::faceplate::tokens::gesture::EDGE_WIDTH + 4.), r.x1, r.y1);
-                            for part in [strip, foot] {
-                                c.set_clip(part);
-                                home.draw(&mut c, &fonts, &s, part);
-                            }
-                            c.set_clip(c.bounds());
-                        }
-                        screen.show(&c, r);
+                        // one to one with the finger; past the foot it gives
+                        grid.moved(e.y as f32 / violet::faceplate::SCALE, violet::faceplate::scroll::stamp(e.t_us, Instant::now()));
+                        home.scroll = grid.offset().max(0.0);
+                        scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, just_pressed);
+                    } else {
+                        grid.sample(e.y as f32 / violet::faceplate::SCALE, violet::faceplate::scroll::stamp(e.t_us, Instant::now()));
                     }
                 }
             }
             Ok(e) if e.kind==TOUCH_UP && home.editing =>{
+                grid.set(home.scroll);
                 let lifted=home.lifted.take();
                 let d=drag.take();
                 if let Some((id,_,_))=lifted {
@@ -528,6 +563,15 @@ fn main() {
                 continue;
             }
             Ok(e) if e.kind == TOUCH_UP => {
+                if let Some(d) = drag.as_ref() {
+                    // let go: the tiles go on with the finger's speed (not when it pulled search)
+                    let now = Instant::now();
+                    if d.moved && d.search_pull.is_none() && !home.searching {
+                        grid.up(violet::faceplate::scroll::stamp(e.t_us, now), now);
+                    } else {
+                        grid.set(home.scroll);
+                    }
+                }
                 if let Some(mut d) = drag.take() {
                     if let Some(p) = pull.as_mut().filter(|p| p.target.is_none()) {
                         if d.search_pull.is_some() {
@@ -694,6 +738,12 @@ fn main() {
             }
         }
         pull_needs_draw = false;
+        if focused && grid.moving() && drag.is_none() {
+            let was = home.scroll;
+            grid.step(Instant::now());
+            home.scroll = grid.offset().max(0.0);
+            scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
+        }
         while let Ok(result) = glances.try_recv() {
             match result {
                 Ok(g) => {
