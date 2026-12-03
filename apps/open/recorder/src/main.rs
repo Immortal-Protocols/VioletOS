@@ -16,7 +16,7 @@ use violet::{
     faceplate::{
         self as fp,
         parts::{self, Row, Tone, Trail, FULL},
-        spring::{project, Motion},
+        spring::Motion,
         tokens::{gesture, layout, press, size, space, spring},
     },
     keyboard::{Key, Keyboard},
@@ -87,11 +87,8 @@ enum Drag {
 struct Down {
     x: f32,
     y: f32,
-    scroll: f32,
     drag: Drag,
     moved: bool,
-    last: (f32, Instant),
-    speed: f32,
 }
 
 /// A stand-in for the microphone where there is none (the Mac host), as the reference has
@@ -146,7 +143,10 @@ struct Recorder {
     keyboard: Keyboard,
     on_keys: bool,
     notice: Option<Notice>,
-    scroll: Motion,
+    /// The list's physics (thrown, past its ends and back).
+    scroll: fp::scroll::Scroller,
+    /// The touch being handled was sampled at this time (`Event::t_us`).
+    stamp: u64,
     active: bool,
     swipe: fp::swipe::SwipeRow,
     /// The frame of the bar that may be swiped aside, as it stood when the finger came down.
@@ -293,7 +293,8 @@ impl Recorder {
             keyboard: Keyboard::with_action("done"),
             on_keys: false,
             notice: None,
-            scroll: Motion::at(0.),
+            scroll: fp::scroll::Scroller::new(1.0, 0.0),
+            stamp: 0,
             active: true,
             swipe: Default::default(),
             swiped: None,
@@ -531,7 +532,7 @@ impl Recorder {
             changed = true;
         }
         if self.scroll.moving() {
-            self.scroll.advance(Instant::now(), &spring::SETTLE, 0.05);
+            self.scroll.step(Instant::now());
             changed = true;
         }
         if self.keyboard.moving() {
@@ -615,7 +616,7 @@ impl Recorder {
     fn bar_frame(&self, k: &Kit, row: usize) -> Option<(f32, f32, f32, f32)> {
         let (top, _) = self.window();
         let at = *self.place(k).0.get(row)?;
-        Some((layout::MARGIN, top + at - self.scroll.value, FULL, bar_height()))
+        Some((layout::MARGIN, top + at - self.scroll.offset(), FULL, bar_height()))
     }
 
     fn deck_rows(&self) -> usize {
@@ -742,7 +743,7 @@ impl Recorder {
         cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
         let list = self.shown();
         let (tops, deleted, _) = self.place(k);
-        let origin = top - self.scroll.value;
+        let origin = top - self.scroll.offset();
         if list.is_empty() {
             let said = if self.searching() { "Nothing found" } else { "No recordings" };
             f.label(cv, fp::t().readout_sm, said, layout::MARGIN + layout::PAD, origin, fp::g().ink_1);
@@ -778,7 +779,7 @@ impl Recorder {
         if rows.is_empty() {
             kit::empty(cv, f, "trash", "Nothing here", "Deleted recordings appear here", layout::MARGIN + layout::PAD, top + layout::STACK_XL);
         } else {
-            let tops = parts::list(cv, f, layout::MARGIN, top - self.scroll.value, FULL, &rows, None);
+            let tops = parts::list(cv, f, layout::MARGIN, top - self.scroll.offset(), FULL, &rows, None);
             // each row ends in a small key that brings its recording back
             let (w, bx) = (Size::Sm.width(f, "Recover"), fp::b());
             for (n, (&i, row)) in self.list(true).iter().zip(&tops).enumerate() {
@@ -923,7 +924,7 @@ impl Recorder {
                 if y < top || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
                     return None;
                 }
-                let at = y - top + self.scroll.value;
+                let at = y - top + self.scroll.offset();
                 let (tops, deleted, _) = self.place(k);
                 if let Some(row) = tops.iter().position(|t| at >= *t && at < t + bar_height()) {
                     return self.shown().get(row).map(|&i| Hit::Bar(i));
@@ -942,7 +943,7 @@ impl Recorder {
                     return None;
                 }
                 let rows = self.deleted_rows();
-                let mut edge = top - self.scroll.value;
+                let mut edge = top - self.scroll.offset();
                 for (row, &i) in rows.iter().zip(&list) {
                     let h = row.height(&k.f, FULL);
                     if y >= edge && y < edge + h {
@@ -1039,8 +1040,22 @@ impl Recorder {
         }
         self.swiped = target.map(|(_, frame)| frame);
         self.swipe.begin(target, device.0, device.1);
-        self.scroll.set(self.scroll.value);
-        self.down = Some(Down { x, y, scroll: self.scroll.value, drag, moved: false, last: (y, now), speed: 0. });
+        // a list still moving is caught where it is: that touch presses nothing
+        let mut caught = false;
+        if drag == Drag::Scroll {
+            let (top, bottom) = self.window();
+            self.scroll.resize(bottom - top, self.most_scroll(k));
+            caught = self.scroll.down(y, fp::scroll::stamp(self.stamp, now), now);
+        } else if self.scroll.moving() {
+            let at = self.scroll.offset();
+            self.scroll.set(at);
+        }
+        if caught {
+            self.pressed = None;
+            self.swipe.clear();
+            self.swiped = None;
+        }
+        self.down = Some(Down { x, y, drag, moved: caught });
         match drag {
             Drag::Speed => self.speed_at(x),
             Drag::Overview => self.seek(self.overview_at(x)),
@@ -1048,7 +1063,7 @@ impl Recorder {
         }
     }
 
-    fn touch_move(&mut self, k: &Kit, x: f32, y: f32, device: (i32, i32)) -> bool {
+    fn touch_move(&mut self, _k: &Kit, x: f32, y: f32, device: (i32, i32)) -> bool {
         if self.swipe.follow(device.0, device.1) {
             self.pressed = None;
             if let Some(down) = &mut self.down {
@@ -1056,7 +1071,7 @@ impl Recorder {
             }
             return true;
         }
-        let most = self.most_scroll(k);
+        let t_us = fp::scroll::stamp(self.stamp, Instant::now());
         let Some(down) = &mut self.down else { return false };
         let (dx, dy) = (x - down.x, y - down.y);
         let mut changed = false;
@@ -1071,14 +1086,11 @@ impl Recorder {
                     self.swipe.clear();
                 }
                 if down.moved {
-                    let now = Instant::now();
-                    let dt = now.duration_since(down.last.1).as_secs_f32();
-                    if dt > 0.004 {
-                        down.speed = (down.last.0 - y) / dt;
-                        down.last = (y, now);
-                    }
-                    self.scroll.set((down.scroll - dy).clamp(0., most));
+                    // one to one with the finger, and it gives past its ends
+                    self.scroll.moved(y, t_us);
                     changed = true;
+                } else {
+                    self.scroll.sample(y, t_us);
                 }
             }
             Drag::Wave { from, .. } if dx.abs() >= size::STROKE_MARK || down.moved => {
@@ -1120,16 +1132,17 @@ impl Recorder {
     fn touch_up(&mut self, k: &Kit, x: f32, y: f32, device: (i32, i32)) {
         let pressed = self.pressed.take();
         let Some(down) = self.down.take() else { return };
+        if down.drag == Drag::Scroll && !down.moved {
+            self.scroll.cancel(Instant::now());
+        }
         if self.swipe.release(device.0, device.1) {
             return;
         }
         match down.drag {
             Drag::Scroll if down.moved => {
-                // let go, the list runs on by its momentum and settles
-                let fresh = down.last.1.elapsed() < Duration::from_millis(gesture::VELOCITY_WINDOW as u64);
-                let v = if fresh { down.speed } else { 0. };
-                let rest = (self.scroll.value + project(v, gesture::DECELERATION)).clamp(0., self.most_scroll(k));
-                self.scroll.to(rest, v);
+                // let go, the list runs on by its momentum, or comes back from past an end
+                let now = Instant::now();
+                self.scroll.up(fp::scroll::stamp(self.stamp, now), now);
                 return;
             }
             Drag::Wave { playing, .. } if down.moved => {
@@ -1478,6 +1491,7 @@ fn main() {
                 continue;
             }
         }
+        app.stamp = event.t_us;
         let (x, y) = (event.x as f32 / fp::SCALE, event.y as f32 / fp::SCALE);
         match event.kind {
             device::TOUCH_DOWN => {
