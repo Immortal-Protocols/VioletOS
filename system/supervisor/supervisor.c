@@ -96,6 +96,8 @@ enum { SENTINEL_ROOT_KEY = 0x09320000 };
 enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
        PM_SLOT_CNODE = 3, PM_SLOT_PD = 4, PM_SLOT_ASID = 5, PM_SLOT_KERNEL = 6, PM_SLOT_AUTHORITY = 7,
        PM_SLOT_FAULT_EP = 8, PM_SLOT_RT_CNODE = 9, PM_SLOT_RT_PD = 10, PM_SLOT_FILES_PD = 11,
+       // More kernel memory for app slices, where a board has it (Fogona).
+       PM_SLOT_KERNEL_MORE = 12,
        // The pool's untypeds, one slot each (procmgr sys.rs SLOT_POOL): the
        // 64-bit handset's 21 (moto_pool.h) from 32, clear of its reply slot 31.
 #if defined(VIOLET_MOTO) && VM_AARCH64
@@ -249,9 +251,9 @@ enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 1
 // (an app's page tables for up to about 2 GiB, system/procmgr/process.rs
 // APP_KERNEL_BITS) after the process manager's own tables for the 2 GiB pool
 // (about 4 MiB). Fogona's process manager cuts every slice the 64 MiB
-// holds, 14 (proto.rs SLOTS): a browser alone runs eleven processes. More
-// needs a second untyped: seL4's boot objects sit at the top of the 128 MiB
-// at 0xf8000000, so no untyped there is larger than 64 MiB. 64-bit QEMU the same, from the 64 MiB its kernel has at
+// holds, 14, and 8 more from a second untyped of 32 MiB
+// (PM_SLOT_KERNEL_MORE; proto.rs SLOTS): a browser alone runs eleven to
+// fifteen processes. 64-bit QEMU the same, from the 64 MiB its kernel has at
 // 0x70000000 (qemu64-memory.dts).
 #if VM_AARCH64
 enum { OPEN_KERNEL_BITS = 26 };
@@ -1663,6 +1665,15 @@ static void open_runtime(void) {
   // The apps' kernel memory is the process manager's; the Open Runtime keeps
   // a little for its own objects.
   if (kernel_memory) give_pm(PM_SLOT_KERNEL, kernel_memory);
+#ifdef VIOLET_FOGONA
+  // Eight more 4 MiB app slices (22 in all; proto.rs SLOTS): 32 MiB, from
+  // a spare untyped or this supervisor's own 64 MiB one, of which it uses
+  // under 4 MiB. No untyped here is larger than 64 MiB (seL4's boot objects
+  // sit at the top of the 128 MiB at 0xf8000000), so the apps' kernel
+  // memory comes in two pieces.
+  seL4_CPtr more_kernel = spare_ram(seL4_UntypedObject, 25);
+  if (more_kernel) give_pm(PM_SLOT_KERNEL_MORE, more_kernel);
+#endif
   seL4_CPtr own_kernel = spare_ram(seL4_UntypedObject, OPEN_OWN_KERNEL_BITS);
   if (own_kernel) give_open(OPEN_SLOT_KERNEL, own_kernel);
 #ifdef VIOLET_QEMU

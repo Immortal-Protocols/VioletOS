@@ -8,6 +8,7 @@ extern "C" {
     fn open_page_unmap(frame: u32) -> i32;
     fn open_page_unify(frame: u32, bytes: u32) -> i32;
     fn open_pt_map(pt: u32, pd: u32, va: usize) -> i32;
+    fn open_pt_unmap(pt: u32) -> i32;
     fn open_asid_assign(pool: u32, pd: u32) -> i32;
     fn open_cnode_copy(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32) -> i32;
     fn open_cnode_mint(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32, rights: u32, badge: u32) -> i32;
@@ -261,6 +262,9 @@ pub fn page_unify(frame: u32) {
 }
 pub fn pt_map(pt: u32, pd: u32, va: u64) -> Result<(), i32> {
     check(unsafe { open_pt_map(pt, pd, word(va)?) })
+}
+pub fn pt_unmap(pt: u32) -> Result<(), i32> {
+    check(unsafe { open_pt_unmap(pt) })
 }
 pub fn asid_assign(pd: u32) -> Result<(), i32> {
     check(unsafe { open_asid_assign(SLOT_ASID, pd) })

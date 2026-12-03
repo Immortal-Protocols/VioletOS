@@ -797,3 +797,89 @@ fn a_request_without_a_time_does_not_date_folders_1970() {
     assert_eq!(mtime(&mut c, "d"), 5000);
     assert_eq!(mtime(&mut c, "d/b"), 5000);
 }
+
+/// A file or folder whose metadata is damaged (and sealed so, by a bug: the
+/// integrity check refuses the whole volume for damage on the disk) used to
+/// fail every request
+/// that touched it, after every mount and every boot, with nothing saying
+/// what was damaged. The EIO now names it (vfs.rs `fault`, which the client
+/// logs), and a request that only reads it moves its name into /.vfs (the
+/// folder above, when the folder's own blocks are what is damaged), so that
+/// the rest of /data goes on. A system name is never moved.
+#[test]
+fn a_damaged_file_or_folder_is_named_and_set_aside() {
+    let db = "ladybird/profile/Ladybird.db";
+    let big: Vec<u8> = (0..80_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let fresh = || {
+        let dev = disk(1024);
+        let mut c = Client::open(&dev).unwrap();
+        c.mkdir("ladybird").unwrap();
+        c.mkdir("ladybird/profile").unwrap();
+        c.put(db, &big).unwrap();
+        c.put("ladybird/profile/cookies", b"c=1").unwrap();
+        c.put("ladybird.cfg", b"home=violet").unwrap();
+        c.put("networks", b"home\n").unwrap();
+        c.commit().unwrap();
+        dev
+    };
+    let ino = |c: &mut Client, path: &str| le32(&c.call(STAT, 0, 0, 0, path, "", "", &[]).unwrap().1, 24);
+    for (what, level) in [("the file's pointer block", 0), ("its folder's block", 1)] {
+        let dev = fresh();
+        let mut c = Client::open(&dev).unwrap();
+        let blk = if level == 0 {
+            let i = ino(&mut c, db);
+            c.v.fs().pointers(i).unwrap()[12]
+        } else {
+            let i = ino(&mut c, "ladybird/profile");
+            c.v.fs().pointers(i).unwrap()[0]
+        };
+        assert_ne!(blk, 0, "{what}");
+        // A pointer to block 1 (the superblock's copy), or a folder record
+        // 2 bytes long: sealed and checksummed, as a bug would commit them.
+        if level == 0 {
+            c.v.fs().poke(blk, 0, 1).unwrap();
+        } else {
+            c.v.fs().poke(blk, 4, 2).unwrap();
+        }
+        let mut c = Client::open(&dev).unwrap();
+        assert_eq!(c.read(db), Err(EIO), "{what}");
+        let fault = String::from_utf8_lossy(c.v.fault()).into_owned();
+        assert!(fault.starts_with("violetfs Corrupt line "), "{what}: {fault}");
+        assert!(fault.contains(" /ladybird/profile/Ladybird.db -> /.vfs/lost-"), "{what}: {fault}");
+        // The volume was mounted again to set it aside: the client is told.
+        assert_eq!(c.read("ladybird.cfg"), Err(ESTALE), "{what}");
+        c.hello();
+        assert_eq!(c.read(db), Err(ENOENT), "{what}");
+        assert_eq!(c.read("ladybird.cfg"), Ok(b"home=violet".to_vec()), "{what}");
+        assert_eq!(c.read("networks"), Ok(b"home\n".to_vec()), "{what}");
+        let cookies = c.read("ladybird/profile/cookies");
+        if level == 0 {
+            assert_eq!(cookies, Ok(b"c=1".to_vec()), "{what}: the rest of the folder stays");
+        } else {
+            assert_eq!(cookies, Err(ENOENT), "{what}: the folder went");
+        }
+        // Ladybird makes its database again, and it is there after a restart.
+        c.mkdir("ladybird/profile").ok();
+        c.put(db, b"new").unwrap();
+        c.commit().unwrap();
+        let mut c = Client::open(&dev).unwrap();
+        assert_eq!(c.read(db), Ok(b"new".to_vec()), "{what}");
+        assert!(c.list_as("", 0, "").unwrap().iter().all(|(n, _, _)| n != ".vfs"), "{what}");
+    }
+    // A system name is reported, never moved: a missing passcode record or
+    // saved network list would read as none.
+    let dev = fresh();
+    let mut c = Client::open(&dev).unwrap();
+    c.put(".record", &big).unwrap();
+    c.commit().unwrap();
+    let i = ino(&mut c, ".record");
+    let blk = c.v.fs().pointers(i).unwrap()[12];
+    c.v.fs().poke(blk, 0, 1).unwrap();
+    let mut c = Client::open(&dev).unwrap();
+    assert_eq!(c.read(".record"), Err(EIO));
+    let fault = String::from_utf8_lossy(c.v.fault()).into_owned();
+    assert!(fault.contains("/.record") && !fault.contains("lost-"), "{fault}");
+    assert_eq!(c.read("networks"), Err(ESTALE));
+    c.hello();
+    assert_eq!(c.read(".record"), Err(EIO), "still there, still damaged");
+}

@@ -64,6 +64,34 @@ const LEGACY_SLOTS: u32 = 32;
 
 type R<T> = Result<T, i32>;
 
+/// Room for `Vfs::fault`.
+const FAULT: usize = 120;
+/// A line of text in a fixed buffer (no heap, no formatting machinery).
+struct Text {
+    b: [u8; FAULT],
+    n: usize,
+}
+impl Text {
+    fn put(&mut self, s: &[u8]) {
+        let k = s.len().min(FAULT - self.n);
+        self.b[self.n..self.n + k].copy_from_slice(&s[..k]);
+        self.n += k;
+    }
+    fn num(&mut self, mut v: u32) {
+        let mut d = [0u8; 10];
+        let mut i = d.len();
+        loop {
+            i -= 1;
+            d[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        self.put(&d[i..]);
+    }
+}
+
 fn errno(e: Error) -> i32 {
     match e {
         Error::Io | Error::Corrupt | Error::Full | Error::Failed | Error::Integrity => EIO,
@@ -132,6 +160,12 @@ pub struct Vfs<D: BlockDev> {
     /// server starts as zeros.
     why: [u8; 24],
     why_len: u8,
+    /// What stopped the filesystem last (`fault`), sent with the EIO and
+    /// ESTALE answers that follow it so that the client can log it.
+    fault: [u8; FAULT],
+    fault_len: u8,
+    /// The error that set `broken`, until the request that met it ends.
+    met: Option<Error>,
     sys: u32,
     owners_ino: u32,
     owners: [[u8; KEY]; OWNERS],
@@ -166,6 +200,9 @@ impl<D: BlockDev + Clone> Vfs<D> {
             epoch: 0,
             why: [0; 24],
             why_len: 0,
+            fault: [0; FAULT],
+            fault_len: 0,
+            met: None,
             sys: 0,
             owners_ino: 0,
             owners: [[0; KEY]; OWNERS],
@@ -229,9 +266,96 @@ impl<D: BlockDev + Clone> Vfs<D> {
         r.map_err(|e| {
             if matches!(e, Error::Io | Error::Corrupt | Error::Full | Error::Failed) {
                 self.broken = true;
+                if self.met.is_none() || e != Error::Failed {
+                    self.met = Some(e);
+                }
             }
             errno(e)
         })
+    }
+    /// What stopped the filesystem last: the error, VioletFS's source line
+    /// for `Corrupt`, the request and its path (empty: nothing yet).
+    pub fn fault(&self) -> &[u8] {
+        &self.fault[..self.fault_len as usize]
+    }
+    /// Say in `fault` what request `op` on `path` met (`met`).
+    fn note_fault(&mut self, e: Error, op: u32, path: &[u8]) {
+        let mut t = Text { b: [0; FAULT], n: 0 };
+        t.put(b"violetfs ");
+        t.put(match e {
+            Error::Io => b"Io",
+            Error::Corrupt => b"Corrupt",
+            Error::Full => b"Full",
+            _ => b"Failed",
+        });
+        if e == Error::Corrupt {
+            t.put(b" line ");
+            t.num(self.fs.why);
+        }
+        t.put(b" op ");
+        t.num(op);
+        t.put(b" /");
+        // The end of a long path says the most.
+        let p = rel(path);
+        t.put(&p[p.len().saturating_sub(FAULT.saturating_sub(t.n + 24))..]);
+        (self.fault, self.fault_len) = (t.b, t.n as u8);
+    }
+    /// Mount again after a failure: the last committed state.
+    fn remount(&mut self) -> bool {
+        let again = self.fs.mount().is_ok() && self.setup(None, false).is_ok();
+        self.broken = !again;
+        again
+    }
+    /// A file or folder whose metadata is damaged (`Corrupt` on a request
+    /// that only reads it, and again after a mount) would stop the
+    /// filesystem at every access, every boot. Its name is moved into
+    /// /.vfs (`lost-INODE`): a rename touches only the folders, not the
+    /// damaged blocks. If that folder's own blocks are what is damaged, the
+    /// folder above is moved instead, up to the owner's top-level name.
+    /// Everything else in /data stays. The quarantined blocks stay allocated
+    /// (and charged to their owner): nothing reads them again.
+    ///
+    /// Only an app's names: a system name (a dot name, saved networks) is
+    /// never moved, since a missing passcode record reads as none.
+    fn quarantine(&mut self, path: &[u8]) -> Option<u32> {
+        if owner_key(path).is_none() || top(path).first() == Some(&b'.') {
+            return None;
+        }
+        // The folders and names on the way that can still be read.
+        let mut steps = [(0u32, 0usize, 0usize); 32];
+        let mut n = 0;
+        let (mut dir, mut at) = (ROOT, 0);
+        let p = rel(path);
+        if !self.remount() {
+            return None;
+        }
+        for part in p.split(|&c| c == b'/') {
+            if n == steps.len() {
+                break;
+            }
+            steps[n] = (dir, at, at + part.len());
+            n += 1;
+            match self.fs.lookup(dir, part) {
+                Ok(ino) => dir = ino,
+                Err(_) => break,
+            }
+            at += part.len() + 1;
+        }
+        for &(dir, a, b) in steps[..n].iter().rev() {
+            if !self.remount() {
+                return None;
+            }
+            let name = &p[a..b];
+            let Ok(ino) = self.fs.lookup(dir, name) else { continue };
+            let mut t = Text { b: [0; FAULT], n: 0 };
+            t.put(b"lost-");
+            t.num(ino);
+            if self.fs.rename(dir, name, self.sys, &t.b[..t.n]).is_ok() && self.fs.commit().is_ok() {
+                return Some(ino);
+            }
+        }
+        self.remount();
+        None
     }
     /// The inode of `name` in `dir`, made if it is not there.
     fn own(&mut self, dir: u32, name: &[u8], mode: u16) -> R<u32> {
@@ -491,10 +615,11 @@ impl<D: BlockDev + Clone> Vfs<D> {
         }
         if self.broken {
             // Back to the last transaction that was made durable.
-            let again = self.fs.mount().is_ok() && self.setup(None, false).is_ok();
-            self.broken = !again;
-            if !again {
-                return reply(win, EIO, self.epoch, 0, 0, false);
+            if !self.remount() {
+                return self.reply_fault(win, EIO);
+            }
+            if r.op != HELLO {
+                return self.reply_fault(win, ESTALE);
             }
         }
         if r.op != HELLO && r.epoch != self.epoch {
@@ -509,10 +634,38 @@ impl<D: BlockDev + Clone> Vfs<D> {
         if out.is_err() && r.op == PUT {
             self.drop_put();
         }
+        if let Some(e) = self.met.take() {
+            self.note_fault(e, r.op, path);
+            // Damaged metadata met by a request that only reads: met again
+            // after a mount, the name is quarantined (`quarantine`).
+            if e == Error::Corrupt && matches!(r.op, READ | STAT | LIST) && self.remount() {
+                let _ = self.run(&r, path, path2, who, win, parts[3]);
+                if self.met.take() != Some(Error::Corrupt) {
+                    // Not met again: mounted afresh, which the client is told.
+                    return self.reply_fault(win, ESTALE);
+                }
+                if let Some(ino) = self.quarantine(path) {
+                    let mut t = Text { b: self.fault, n: self.fault_len as usize };
+                    t.put(b" -> /.vfs/lost-");
+                    t.num(ino);
+                    (self.fault, self.fault_len) = (t.b, t.n as u8);
+                }
+            }
+            return self.reply_fault(win, match out {
+                Err(e) => e,
+                Ok(_) => EIO,
+            });
+        }
         match out {
             Ok((value, len, more)) => reply(win, 0, self.epoch, value, len, more),
             Err(e) => reply(win, e, self.epoch, 0, 0, false),
         }
+    }
+    /// An error answer that carries `fault` as its data.
+    fn reply_fault(&self, win: &mut [u8], e: i32) {
+        let n = self.fault_len as usize;
+        win[REPLY..REPLY + n].copy_from_slice(&self.fault[..n]);
+        reply(win, e, self.epoch, 0, n, false);
     }
 
     fn drop_put(&mut self) {

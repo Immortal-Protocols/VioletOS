@@ -9,6 +9,7 @@ extern "C" {
     fn pm_page_unmap(frame: u32) -> i32;
     fn pm_page_unify(frame: u32, bytes: u32) -> i32;
     fn pm_pt_map(pt: u32, pd: u32, va: usize) -> i32;
+    fn pm_pt_unmap(pt: u32) -> i32;
     fn pm_asid_assign(pool: u32, pd: u32) -> i32;
     fn pm_cnode_copy(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32) -> i32;
     fn pm_cnode_mint(root: u32, dest: u32, bits: u32, src_root: u32, src: u32, src_bits: u32, rights: u32, badge: u32) -> i32;
@@ -27,6 +28,9 @@ pub const SLOT_PD: u32 = 4;
 pub const SLOT_ASID: u32 = 5;
 pub const SLOT_KERNEL: u32 = 6;
 pub const SLOT_AUTHORITY: u32 = 7;
+/// More kernel memory for app slices, on a board whose supervisor has it
+/// (supervisor.c PM_SLOT_KERNEL_MORE); empty elsewhere.
+pub const SLOT_KERNEL_MORE: u32 = 12;
 /// The Open Runtime's fault endpoint: each app thread's fault endpoint is
 /// a badged copy of it, in the app's CNode.
 pub const SLOT_FAULT_EP: u32 = 8;
@@ -107,6 +111,10 @@ pub fn page_unify(frame: u32) {
 }
 pub fn pt_map(pt: u32, pd: u32, va: u64) -> Result<(), i32> {
     check(unsafe { pm_pt_map(pt, pd, word(va)?) })
+}
+/// Unmap a page table (no page is mapped through it), to map it elsewhere.
+pub fn pt_unmap(pt: u32) -> Result<(), i32> {
+    check(unsafe { pm_pt_unmap(pt) })
 }
 pub fn asid_assign(pd: u32) -> Result<(), i32> {
     check(unsafe { pm_asid_assign(SLOT_ASID, pd) })

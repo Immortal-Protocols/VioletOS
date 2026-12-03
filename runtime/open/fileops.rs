@@ -25,8 +25,16 @@ impl Fs {
         Some(c[start..end].to_vec())
     }
     /// open(): the file is there afterwards (made if `create`, emptied if
-    /// `truncate`); false if it is not and cannot be.
+    /// `truncate`); false if it is not and cannot be. Opening a file that is
+    /// there without `truncate` changes nothing (as on Linux): its bytes are
+    /// not sent to Storage again, and a large /data file whose bytes are on
+    /// the volume only (fs.rs `remote_size`) is not taken for an empty one.
     pub fn create(&mut self, path: &str, create: bool, truncate: bool, now: u32) -> bool {
+        if !truncate {
+            if let Some(s) = self.stat(path) {
+                return s.mode & super::fs::S_IFMT == super::fs::S_IFREG;
+            }
+        }
         self.writable(path, create, truncate, now).is_some()
     }
     /// write(): `data` at `at` (or at the end, `append`); the offset after it.

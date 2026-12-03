@@ -91,6 +91,11 @@ mod edge {
     fn reply_of(p: &Message, len: &mut usize) -> Reply {
         let mut a = unsafe { answer_raw(WINDOW) };
         match p.op {
+            // Storage says what stopped /data's filesystem (vfs.rs `fault`).
+            OK if a.status != 0 && a.len > 0 => {
+                let text = unsafe { core::slice::from_raw_parts(WINDOW.add(REPLY), a.len.min(160)) };
+                crate::log!("storage: /data error {}: {}", a.status, core::str::from_utf8(text).unwrap_or("?"));
+            }
             OK => *len = a.len,
             // Storage has no disk at all (a disk with no room for a data
             // volume, or whose volume is not where it was made, is ENODEV).
@@ -401,8 +406,15 @@ pub fn materialize(fs: &mut Fs, path: &str) -> Result<(), i32> {
         return Err(writeback::ENOMEM);
     }
     while (buf.len() as u64) < size {
-        let chunk = saver().read_chunk(fs, &mut Storage(0), path, buf.len() as u64, writeback::proto::DATA_MAX)?;
+        let chunk = match saver().read_chunk(fs, &mut Storage(0), path, buf.len() as u64, writeback::proto::DATA_MAX) {
+            Ok(c) => c,
+            Err(e) => {
+                log!("/data: {} ({} bytes) could not be read from Storage at {}: error {}", path, size, buf.len(), e);
+                return Err(e);
+            }
+        };
         if chunk.is_empty() {
+            log!("/data: {} is {} bytes here but Storage has only {}", path, size, buf.len());
             return Err(super::syscall::EIO);
         }
         buf.extend_from_slice(&chunk);

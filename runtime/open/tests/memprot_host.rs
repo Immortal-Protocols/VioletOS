@@ -68,6 +68,9 @@ mod sys {
     pub fn pt_map(_pt: u32, _pd: u32, _va: u64) -> Result<(), i32> {
         Ok(())
     }
+    pub fn pt_unmap(_pt: u32) -> Result<(), i32> {
+        Ok(())
+    }
     pub fn copy(dest: u32, src: u32) -> Result<(), i32> {
         HW.with(|h| h.borrow_mut().frames.insert(dest, src));
         Ok(())

@@ -52,6 +52,7 @@ int open_page_unify(unsigned frame, unsigned bytes) {
 int open_pt_map(unsigned pt, unsigned pd, unsigned long va) {
   return seL4_ARM_PageTable_Map(pt, pd, va, seL4_ARM_Default_VMAttributes);
 }
+int open_pt_unmap(unsigned pt) { return seL4_ARM_PageTable_Unmap(pt); }
 int open_asid_assign(unsigned pool, unsigned pd) { return seL4_ARM_ASIDPool_Assign(pool, pd); }
 int open_cnode_copy(unsigned root, unsigned dest, unsigned bits, unsigned src_root,
                     unsigned src, unsigned src_bits) {
