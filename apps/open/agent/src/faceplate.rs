@@ -23,12 +23,20 @@ pub struct Dictation {
     pub heard: String,
     pub began: std::time::Instant,
 }
-const ATTACHMENTS: [(&str, &str, &str); 4] = [
+const ATTACHMENTS: [(&str, &str, &str); 5] = [
     ("A photo", "Photo", "image"),
     ("Take a picture", "Picture", "camera"),
     ("A file", "File", "file"),
     ("What is on screen", "This screen", "copy"),
+    // round 35: the key for a new conversation at the top is gone; it is the plus key's last
+    // entry (not something attached)
+    ("A new conversation", "New", "plus"),
 ];
+/// The entry of the plus menu that begins a new conversation.
+const NEW_CONVERSATION: usize = 4;
+/// The plus menu: its rows' height in all, and how far above the composer's keys it begins.
+const ATTACH_MENU_H: f32 = 44. * ATTACHMENTS.len() as f32;
+const ATTACH_MENU_ABOVE: f32 = ATTACH_MENU_H + 4.;
 /// The agent on its own screen (round 25): the ring of fine dust, when it was last moved on,
 /// and whether it stood on the screen then (a ring that comes again starts afresh, as
 /// agent.js makes a new one each time).
@@ -375,9 +383,11 @@ fn lines(f: &Typography, t: &str, width: f32) -> Vec<String> {
 /// The two square keys at the top of the agent's screen, (x, y, side): the one that closes
 /// and the one for a new conversation (`.ag-top`: 4 under the band's 36, the margin at the sides).
 const HEAD_KEY: (f32, f32, f32) = (tokens::layout::MARGIN, 40., tokens::size::CONTROL_MD);
-const NEW_KEY: (f32, f32, f32) = (tokens::device::HANDSET.width - tokens::layout::MARGIN - tokens::size::CONTROL_MD, 40., tokens::size::CONTROL_MD);
 /// Where what scrolls begins: under the two keys and the 8 below them (`.ag-top`).
-const WINDOW_TOP: f32 = 40. + tokens::size::CONTROL_MD + tokens::space::S8;
+/// Round 35: no keys at the top of the agent's screen ("these two top buttons on the agent
+/// top can be removed"), and no row for them: the conversation's window begins at the top,
+/// between the two corners of dots (agent-app-typing at 71cbb77: the ring at 64, 32 under it).
+const WINDOW_TOP: f32 = tokens::space::S32;
 const FULL: f32 = tokens::device::HANDSET.width - 2. * tokens::layout::MARGIN;
 /// How wide the field's text may run: the plate less 16 at each side.
 const FIELD_W: f32 = FULL - 2. * tokens::space::S16;
@@ -978,8 +988,7 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     let field_y = edit.field_y(rows.len());
     let dress = &fp::look().opposite;
     let tone = |p: Press| if edit.press == Some(p) { dress.key_pressed } else { dress.key };
-    square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-up", tone(Press::Close), dress.ink_1, edit.press == Some(Press::Close));
-    square(cv, NEW_KEY.0, NEW_KEY.1, NEW_KEY.2, "plus", tone(Press::New), dress.ink_1, edit.press == Some(Press::New));
+    let _ = tone;
     if a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none() {
         // the first screen: the agent's figure at rest, the heading, four suggestions
         let first = edit.first(f);
@@ -1150,10 +1159,10 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     let mut pop = edit.attach_pop.get();
     if edit.attachment_menu { pop.show(now) } else { pop.hide(now) }
     if let Some((scale, alpha)) = pop.frame(now) {
-        let start = tools_y - 180.;
-        let frame = fp::bounds(20., start, attach_menu_w(f), 176.);
+        let start = tools_y - ATTACH_MENU_ABOVE;
+        let frame = fp::bounds(20., start, attach_menu_w(f), ATTACH_MENU_H);
         let dress = &fp::look().opposite;
-        popped(edit, cv, &[(frame, fp::look().corner.key, dress.strong)], (20., start + 176.), scale, alpha, |cv| draw_attach_menu(cv, f, start));
+        popped(edit, cv, &[(frame, fp::look().corner.key, dress.strong)], (20., start + ATTACH_MENU_H), scale, alpha, |cv| draw_attach_menu(cv, f, start));
     }
     edit.attach_pop.set(pop);
     // the conversation's menu opens under the key at the top right, from its corner
@@ -1182,7 +1191,7 @@ fn draw_attach_menu(cv: &mut Canvas, f: &Typography, start: f32) {
     let dress = &fp::look().opposite;
     let (row, label, icon_side) = (tokens::size::ROW_SM, fp::t().label, tokens::size::ICON_SM);
     let menu_w = attach_menu_w(f);
-    fp::plate(cv, fp::bounds(20., start, menu_w, 176.), dress.strong);
+    fp::plate(cv, fp::bounds(20., start, menu_w, ATTACH_MENU_H), dress.strong);
     for (i, (name, _, icon)) in ATTACHMENTS.iter().enumerate() {
         let y = start + i as f32 * row;
         let lead = 20. + tokens::layout::PAD_LG;
@@ -1314,7 +1323,8 @@ impl Agent {
         let talk = has_talk(self);
         let paired = self.paired();
         let press = if paired {
-            if in_key(HEAD_KEY, lx, ly) { Some(Press::Close) } else if in_key(NEW_KEY, lx, ly) { Some(Press::New) } else { None }
+            // (round 35: no keys at the top of the conversation)
+            None
         } else {
             pair_hit(self, f, lx, ly)
         };
@@ -1523,17 +1533,33 @@ impl Agent {
         self.composer.attachments.clear();
         self.composer.message.clear();
     }
+    /// A new conversation (the reference draws the log anew).
+    fn new_conversation(&mut self) {
+        let edit = &mut self.composer;
+        edit.log.borrow_mut().at_end = true;
+        edit.draft.clear();
+        edit.attachments.clear();
+        edit.message.clear();
+        edit.typing = false;
+        self.cancel_dictation();
+        self.lines.clear();
+        self.partial = None
+    }
+
     pub fn compose_tap(&mut self, x: i32, y: i32, f: &Typography) {
         let edit = &mut self.composer;
         let (lx, ly) = (x as f32 / 2., y as f32 / 2.);
         if edit.attachment_menu {
             edit.attachment_menu = false;
-            let start = edit.tool_y() - 180.;
-            if (20. ..20. + attach_menu_w(f)).contains(&lx) && (start..start + 176.).contains(&ly) {
+            let start = edit.tool_y() - ATTACH_MENU_ABOVE;
+            if (20. ..20. + attach_menu_w(f)).contains(&lx) && (start..start + ATTACH_MENU_H).contains(&ly) {
                 // a choice in a menu (menu.js)
                 fp::feel::haptic("tick");
-                let i = ((ly - start) / 44.) as usize;
-                if !edit.attachments.contains(&i) {
+                let i = (((ly - start) / 44.) as usize).min(ATTACHMENTS.len() - 1);
+                if i == NEW_CONVERSATION {
+                    // round 35 (agent.js): what was said, asked and attached goes; it listens
+                    self.new_conversation();
+                } else if !edit.attachments.contains(&i) {
                     edit.attachments.push(i);
                 }
             }
@@ -1549,15 +1575,7 @@ impl Agent {
             }
             if lx >= 92. && ly >= 97. {
                 if n == 0 {
-                    // a new conversation (the reference draws the log anew)
-                    edit.log.borrow_mut().at_end = true;
-                    edit.draft.clear();
-                    edit.attachments.clear();
-                    edit.message.clear();
-                    edit.typing = false;
-                    self.cancel_dictation();
-                    self.lines.clear();
-                    self.partial = None
+                    self.new_conversation()
                 } else if n == 1 && self.built.is_some() {
                     let name = self.built.as_ref().unwrap().0.clone();
                     self.open_app(&name)
@@ -1573,12 +1591,6 @@ impl Agent {
         if edit.typing && y >= violet::keyboard::TOP {
             if let Some(k) = edit.keys.key_for_text(x, y, &edit.draft) {
                 self.typed_key(k)
-            }
-        } else if ly >= 40. && ly <= 88. {
-            if lx < 62. {
-                violet::home()
-            } else if lx >= 300. {
-                edit.menu = true
             }
         } else if ly >= top && ly < tools_y + 40. {
             if !edit.attachments.is_empty() && ly < top + 32. {
@@ -1696,9 +1708,11 @@ mod tests {
         c.keyboard_at(now + std::time::Duration::from_secs(2));
         assert_eq!(c.tool_y(), 516.);
         let up = c.first(&f);
-        // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing)
+        // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing;
+        // round 35, no row of keys over it: the ring at 64)
         assert_eq!(up.ring, WINDOW_TOP + 32.);
-        assert_eq!(up.tips, 368.);
+        assert_eq!(up.ring, 64.);
+        assert_eq!(up.tips, 304.);
         assert_eq!(up.heading - up.ring, first.heading - first.ring);
         assert_eq!(up.tips - up.ring, first.tips - first.ring);
     }

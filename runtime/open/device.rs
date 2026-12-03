@@ -905,6 +905,7 @@ impl Runtime {
         if self.home == Some(i) || !self.focused || super::trusted_ui::covers() { return false; }
         let Some(app) = self.apps[i].as_ref() else { return false };
         let owner = app.pid;
+        let agent = cfg!(band_over_app) && self.started_from(i, "/apps/agent");
         if down && !self.shell.held && y >= H - EDGE {
             if !self.shell.motion.is_some_and(|m| m.owner == owner) {
                 // Into the tile Home shows for it now (its list, written whenever something came
@@ -922,6 +923,17 @@ impl Runtime {
         } else if let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == owner && m.has_contact()) {
             let tap = (!down).then(|| m.pending_origin()).flatten();
             if down { m.moved(x, y, now); } else { m.release(now); }
+            // The agent's own screen is left from the bottom edge as any application is, but it
+            // runs back into the liquid (Faceplate rounds 34 and 35): once the drag is the Home
+            // gesture it goes to Home at once and Display's closing is the one movement (the
+            // app shrinking under it as well would be two).
+            if down && m.dragging() && agent {
+                self.shell.motion = None;
+                self.shell.held = false;
+                self.shell.last_xy = (x, y);
+                self.hand_to_home();
+                return true;
+            }
             // A contact in the edge strip that did not become the Home gesture is the app's: a
             // tap there (space, 123, the action key in the keyboard's bottom padding) or a drag
             // that went sideways or down. It reaches the app as it happened, from its start.
