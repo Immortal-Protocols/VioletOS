@@ -36,8 +36,8 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("home", &["bento", "index"]),
     ("status", &["on", "off"]),
     ("agentLook", &["bars", "wave", "gauge", "lamp"]),
-    // (voices is the default; Settings lists them in the reference's order, motes first)
-    ("agentForm", &["voices", "motes", "edge", "line", "orb", "ring", "grain"]),
+    // round 20: edge is the agent's form and the default; motes are gone; the others stay
+    ("agentForm", &["edge", "voices", "line", "orb", "ring", "grain"]),
     ("agentShade", &["grey", "warm"]),
     ("switchStyle", &["ink", "tight", "slim", "soft"]),
     ("recKeys", &["words", "icons"]),
@@ -367,6 +367,13 @@ pub fn read() -> Settings {
     for (key, _) in OPTIONS {
         take(key);
     }
+    // settings version 12 (round 20): everyone is moved to the edge once (shell.js); a stored
+    // choice of motes no longer names a form and reads as the default, edge
+    if stored("v").parse::<u32>().unwrap_or(0) < 12 {
+        settings.put("agentForm", "edge");
+        store("agentForm", "edge");
+        store("v", "12");
+    }
     for slot in 1..=OWN_PRESETS {
         let value = stored(&format!("preset{slot}"));
         let mut parts = value.split('.');
@@ -536,6 +543,15 @@ pub fn settings_from(pairs: &[(&str, &str)]) -> Settings {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_edge_is_the_agents_form_and_motes_are_gone() {
+        let mut s = Settings::default();
+        assert_eq!(s.get("agentForm"), "edge");
+        assert!(!s.put("agentForm", "motes"), "motes name no form any more");
+        assert!(s.put("agentForm", "voices") && s.get("agentForm") == "voices");
+    }
+
     use super::*;
 
     fn hex(c: Color) -> u32 {

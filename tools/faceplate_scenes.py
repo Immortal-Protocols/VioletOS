@@ -104,7 +104,9 @@ def agent(settings=None, then=None):
     """The agent's own screen. A made-up pairing (test keys, a relay that is not there) puts
     the application past its pairing screen without reaching anything outside this Mac."""
     saved = "seed " + "11" * 32 + "\npeer " + "22" * 32 + "\npeer_name Mac\n"
-    return app("agent", settings={"relay": "http://127.0.0.1:9", "stun": "-", **{f"fp.{k}": v for k, v in (settings or {}).items()}},
+    # fp.v 12: the settings are already moved to round 20's (or the forms chosen here would be
+    # moved to the edge when the application reads them)
+    return app("agent", settings={"relay": "http://127.0.0.1:9", "stun": "-", "fp.v": "12", **{f"fp.{k}": v for k, v in (settings or {}).items()}},
                then=then, files={"agent": saved})
 
 

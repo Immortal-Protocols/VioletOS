@@ -33,8 +33,22 @@ pub struct Figure {
     voice: fp::voice::Voice,
     drawn: std::time::Instant,
 }
+/// A grille (round 20) and when it was last moved on.
+pub struct Grille {
+    pub tape: fp::tape::Tape,
+    stepped: std::time::Instant,
+}
+impl Grille {
+    pub fn new(w: f32, h: f32) -> Self {
+        Grille { tape: fp::tape::Tape::new(w, h), stepped: std::time::Instant::now() }
+    }
+}
 pub struct Composer {
     pub figure: std::cell::RefCell<Figure>,
+    /// The agent's screen with the edge or voices chosen: the grille, large over an empty
+    /// conversation, small between the two keys at the top once there is one.
+    pub grille: std::cell::RefCell<Grille>,
+    pub strip: std::cell::RefCell<Grille>,
     pub attachment_menu: bool,
     pub attachments: Vec<usize>,
     pub dictation: Option<Dictation>,
@@ -53,6 +67,8 @@ impl Composer {
                 voice: fp::voice::Voice::default(),
                 drawn: std::time::Instant::now(),
             }),
+            grille: std::cell::RefCell::new(Grille::new(336., 88.)),
+            strip: std::cell::RefCell::new(Grille::new(224., 48.)),
             attachment_menu: false,
             attachments: Vec::new(),
             dictation: None,
@@ -96,7 +112,7 @@ impl Composer {
     /// Is the figure moving: the screen is then drawn again without waiting for news.
     pub fn lively(&self) -> bool {
         let figure = self.figure.borrow();
-        figure.orb.lively() || figure.voice.lively()
+        figure.orb.lively() || figure.voice.lively() || self.grille.borrow().tape.lively() || self.strip.borrow().tape.lively()
     }
     fn tool_y(&self) -> f32 {
         if self.typing {
@@ -285,12 +301,23 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     let field_y = edit.field_y(rows.len());
     square(cv, 12., 40., 48., "chevron-up", fp::look().opposite.key, fp::look().opposite.ink_1);
     square(cv, 300., 40., 48., "plus", fp::look().opposite.key, fp::look().opposite.ink_1);
+    if taped() && !(a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none()) {
+        // the grille, small, between the key that closes and the key for a new conversation
+        draw_tape(a, cv, &edit.strip, 68., 40., true);
+    }
     if a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none() {
         // the first screen: the agent's figure at rest, the heading, four suggestions
         let first = edit.first(f);
         let style = fp::t().readout_md;
         let room = fp::parts::TOP + tokens::size::CONTROL_MD + tokens::space::S8;
-        if first.figure >= room {
+        if taped() {
+            // the grille, large over the empty conversation; the small one runs unseen, so it
+            // is there, in step, when the first words come
+            if first.figure >= room {
+                draw_tape(a, cv, &edit.grille, tokens::layout::MARGIN, first.figure, true);
+            }
+            draw_tape(a, cv, &edit.strip, 68., 40., false);
+        } else if first.figure >= room {
             draw_figure(a, cv, tokens::layout::MARGIN, first.figure, FIGURE);
         }
         if first.heading >= room {
@@ -433,15 +460,20 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         308.,
         tools_y,
         32.,
-        if edit.draft.trim().is_empty() && edit.attachments.is_empty() {
-            "wave"
-        } else {
+        if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
             "arrow-up"
+        } else if taped() && a.home_session && !a.muted {
+            // talking with it: the key stops (the grille is where the voice shows)
+            "stop"
+        } else {
+            "wave"
         },
         fp::look().opposite.accent,
         fp::look().opposite.on_accent,
     );
-    if a.home_session || a.speaking || a.activity == Activity::Thinking {
+    // with the edge or voices, your voice shows in the grille: no figure over the text box
+    let over_box = if taped() { a.speaking || a.activity == Activity::Speaking || a.activity == Activity::Thinking } else { a.home_session || a.speaking || a.activity == Activity::Thinking };
+    if over_box {
         // the agent's voice where its words will be: the chosen form, orange while it
         // thinks and speaks, ink while it listens
         let has_talk = !(a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none());
@@ -475,6 +507,45 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         }
     }
 }
+/// The edge or voices chosen: the agent's own screen shows its voice and yours in the grille
+/// (`taped` in os/agent.js).
+fn taped() -> bool {
+    let look = fp::look();
+    look.is("agentForm", "edge") || look.is("agentForm", "voices")
+}
+
+/// What the agent is doing, as the grille shows it.
+fn phase(a: &Agent) -> fp::edge::Phase {
+    if a.activity == Activity::Thinking {
+        fp::edge::Phase::Thinking
+    } else if a.speaking || a.activity == Activity::Speaking {
+        fp::edge::Phase::Speaking
+    } else if a.home_session && !a.muted {
+        fp::edge::Phase::Listening
+    } else {
+        fp::edge::Phase::Idle
+    }
+}
+
+/// Move a grille on with the two voices and, if `visible`, draw it at `x`, `y`.
+fn draw_tape(a: &Agent, cv: &mut Canvas, grille: &std::cell::RefCell<Grille>, x: f32, y: f32, visible: bool) {
+    let phase = phase(a);
+    let agent = if phase == fp::edge::Phase::Speaking { a.out_level } else { 0. };
+    let you = if phase == fp::edge::Phase::Listening && a.composer.dictation.is_none() { a.level } else { 0. };
+    let mut g = grille.borrow_mut();
+    let now = std::time::Instant::now();
+    let dt = now.duration_since(g.stepped).as_secs_f32().min(0.05);
+    g.stepped = now;
+    g.tape.phase = phase;
+    g.tape.reduced = fp::look().is("reduce", "on");
+    g.tape.push(agent, you);
+    g.tape.step(dt);
+    if visible {
+        let look = fp::look();
+        g.tape.draw(cv, x, y, look.opposite.ink_1, look.opposite.accent);
+    }
+}
+
 /// The agent in its chosen form (`agentForm`): two voices and the line are drawn as a voice,
 /// the three figures as a figure of fine points. One colour: ink while it listens, accent
 /// while it thinks and speaks.
@@ -666,6 +737,8 @@ impl Agent {
             let n = ((ly - 97.) / 52.).floor() as i32;
             if lx >= 92. && ly >= 97. {
                 if n == 0 {
+                    // a new conversation: a new grille (the reference draws the log anew)
+                    *edit.grille.borrow_mut() = Grille::new(336., 88.);
                     edit.draft.clear();
                     edit.attachments.clear();
                     edit.message.clear();

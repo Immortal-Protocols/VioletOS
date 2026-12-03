@@ -1,7 +1,7 @@
 //! Edge (round 19 as corrected the same evening; os/edge.js in the Faceplate reference,
 //! ported as written): the agent's two sides as the system's own dots, set along the edge of
 //! the screen in each top corner. The agent at the left in accent, you at the right in the
-//! softer ink (`ink-2`). Laid out like the motes, in the same field.
+//! softer ink (`ink-2`), in a field the height of `HEIGHT` that follows the screen's corners.
 //!
 //! Three rows of dots follow the edge: down the side a little way, round the corner, along
 //! the top toward the middle. In every row the dots are six apart along the row's own line,
@@ -9,10 +9,112 @@
 //! row is lit faintly near the corner. A voice runs along the rows from the corner outward:
 //! a dot is lit as far as the level, as it was when it left the corner, reaches it. While
 //! the agent thinks, beads of light run outward along its rows. It does not answer a touch.
-use super::motes::Side;
-pub use super::motes::{Phase, HEIGHT, RADIUS};
 use super::SCALE;
 use crate::{Canvas, Color};
+
+const HIST: usize = 128;
+/// The height of the field.
+pub const HEIGHT: f32 = 128.0;
+/// The radius of the screen's corners the field follows.
+pub const RADIUS: f32 = 24.0;
+
+/// What the agent is doing: what the edge, the grille and the island show.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Phase {
+    Idle,
+    Listening,
+    Thinking,
+    Speaking,
+}
+
+/// One side's voice: its level, the level followed (up at `rise` a second, down at `fall`),
+/// and what that was over the last frames.
+#[derive(Clone)]
+pub(super) struct Side {
+    pub level: f32,
+    pub eased: f32,
+    hist: [f32; HIST],
+    at: usize,
+}
+
+impl Side {
+    pub fn new() -> Self {
+        Side { level: 0.0, eased: 0.0, hist: [0.0; HIST], at: 0 }
+    }
+    pub fn follow(&mut self, dt: f32, rise: f32, fall: f32) {
+        self.eased += (self.level - self.eased) * (1.0 - (-dt * if self.level > self.eased { rise } else { fall }).exp());
+        self.at = (self.at + 1) % HIST;
+        self.hist[self.at] = self.eased;
+    }
+    /// The level as it was when it left the corner: it runs along the edge at about 300 px a second.
+    pub fn heard(&self, along: f32) -> f32 {
+        self.hist[(self.at + HIST - ((along * 0.2) as usize).min(HIST - 1)) % HIST]
+    }
+}
+
+/// How many of a voice's past levels are kept, and how many a second (`memory` in os/edge.js).
+const MEMORY: usize = 256;
+const RATE: f32 = 120.0;
+
+/// A voice remembered: its level followed (up at `up` a second, down at `down`) and what that
+/// was, 120 times a second, so that a dot can read the level as it was some time ago.
+#[derive(Clone, Copy, Debug)]
+pub struct Memory {
+    pub level: f32,
+    e: f32,
+    hist: [f32; MEMORY],
+    at: usize,
+    acc: f32,
+    up: f32,
+    down: f32,
+}
+
+impl Memory {
+    pub fn new(up: f32, down: f32) -> Self {
+        Memory { level: 0.0, e: 0.0, hist: [0.0; MEMORY], at: 0, acc: 0.0, up, down }
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        let rate = if self.level > self.e { self.up } else { self.down };
+        self.e += (self.level - self.e) * (1.0 - (-dt * rate).exp());
+        self.acc += dt * RATE;
+        while self.acc >= 1.0 {
+            self.acc -= 1.0;
+            self.at = (self.at + 1) % MEMORY;
+            self.hist[self.at] = self.e;
+        }
+    }
+
+    /// The level as it was `s` seconds ago.
+    pub fn ago(&self, s: f32) -> f32 {
+        let f = (s * RATE).clamp(0.0, (MEMORY - 2) as f32);
+        let i = f.floor() as usize;
+        let a = self.hist[(self.at + MEMORY - i) % MEMORY];
+        let b = self.hist[(self.at + MEMORY - i - 1) % MEMORY];
+        a + (b - a) * (f - i as f32)
+    }
+
+    pub fn now(&self) -> f32 {
+        self.e
+    }
+
+    pub fn clear(&mut self) {
+        self.hist = [0.0; MEMORY];
+        self.e = 0.0;
+        self.level = 0.0;
+    }
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Memory::new(30.0, 7.0)
+    }
+}
+
+/// `x²(3 − 2x)` on 0 … 1 (`smooth` in os/edge.js).
+pub fn smooth(x: f32) -> f32 {
+    super::spring::smoothstep(0.0, 1.0, x)
+}
 
 /// From dot to dot along a row, and from row to row.
 const PITCH: f64 = 6.0;
@@ -155,7 +257,7 @@ impl Edge {
 }
 
 /// A filled circle with soft coverage at its rim, drawn over what is there at `alpha`.
-fn disc(cv: &mut Canvas, cx: f32, cy: f32, r: f32, color: Color, alpha: f32) {
+pub(super) fn disc(cv: &mut Canvas, cx: f32, cy: f32, r: f32, color: Color, alpha: f32) {
     let (x0, x1) = ((cx - r - 1.0).floor() as i32, (cx + r + 1.0).ceil() as i32);
     let (y0, y1) = ((cy - r - 1.0).floor() as i32, (cy + r + 1.0).ceil() as i32);
     for y in y0..=y1 {

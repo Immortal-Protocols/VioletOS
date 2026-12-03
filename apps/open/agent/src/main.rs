@@ -176,6 +176,8 @@ struct Agent {
     status: String,
     activity: Activity,
     level: f32,
+    /// The agent's own voice now, 0 to 1 (what is being played).
+    out_level: f32,
     lines: Vec<(bool, String)>,
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
@@ -1162,6 +1164,7 @@ fn main() {
         status: String::new(),
         activity: Activity::Listening,
         level: 0.0,
+        out_level: 0.0,
         lines: Vec::new(),
         partial: None,
         install: None,
@@ -1212,6 +1215,8 @@ fn main() {
                     violet::faceplate::refresh();
                     a.dirty = true;
                     a.focused = true;
+                    a.composer.grille.borrow_mut().tape.start();
+                    a.composer.strip.borrow_mut().tape.start();
                     if a.home_session && !a.muted {
                         a.home_session = false;
                         a.pending_mic_wake = false;
@@ -1483,6 +1488,7 @@ fn main() {
         if a.focused && a.paired() && a.composer.lively() && last_draw.elapsed() > Duration::from_millis(33) {
             a.dirty = true;
         }
+        a.out_level = (playing.load(Ordering::Relaxed).min(32767) as f32 / 7500.0).clamp(0.0, 1.0);
         if a.dirty && a.focused && last_draw.elapsed() > Duration::from_millis(if a.composer.lively() { 30 } else { 60 }) {
             a.dirty = false;
             last_draw = Instant::now();

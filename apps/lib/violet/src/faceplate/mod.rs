@@ -6,7 +6,6 @@ pub mod colours;
 pub mod edge;
 pub mod look;
 pub mod looks;
-pub mod motes;
 pub mod orb;
 pub mod parts;
 pub mod scroll;
@@ -16,6 +15,7 @@ pub mod tokens;
 pub mod voice;
 
 pub mod swipe;
+pub mod tape;
 pub const OPEN_REQUEST: &str = "/tmp/.faceplate-open";
 
 /// An application that makes or hears sound tells the system its level (0 to 1), about
