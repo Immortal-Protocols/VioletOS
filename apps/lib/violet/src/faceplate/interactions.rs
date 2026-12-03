@@ -57,6 +57,64 @@ pub mod soft_edge {
     pub struct Layer { pub blur: f32, pub solid_to: f32, pub gone_at: f32, }
     pub const LAYERS: [Layer; 6] = [Layer { blur: 0.5, solid_to: 0.85, gone_at: 1.0 }, Layer { blur: 1.0, solid_to: 0.7, gone_at: 0.92 }, Layer { blur: 2.0, solid_to: 0.55, gone_at: 0.8 }, Layer { blur: 4.0, solid_to: 0.4, gone_at: 0.66 }, Layer { blur: 7.0, solid_to: 0.26, gone_at: 0.52 }, Layer { blur: 10.0, solid_to: 0.12, gone_at: 0.38 }];
 }
+pub mod meld {
+    #[allow(unused_imports)]
+    use super::*;
+    pub mod vessel {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WIDTH: f32 = 314.0;
+        pub const HEIGHT: f32 = 526.0;
+        pub const LINE: f32 = 41.0;
+        pub const HOLD: f32 = 25.0;
+    }
+    pub const TIERS: [(&str, f32, f32); 11] = [("Seed", 12.0, 2.0), ("Berry", 16.0, 6.0), ("Apricot", 20.5, 12.0), ("Citron", 25.5, 20.0), ("Matcha", 31.0, 30.0), ("Lagoon", 37.0, 45.0), ("Cobalt", 43.5, 65.0), ("Iris", 51.0, 90.0), ("Rose", 59.0, 120.0), ("Moonstone", 68.0, 160.0), ("Solaris", 78.0, 250.0)];
+    pub const HANDS: [(f32, &[f32]); 3] = [(0.0, &[39.0, 36.0, 25.0]), (3.0, &[33.0, 30.0, 23.0, 14.0]), (5.0, &[28.0, 27.0, 22.0, 15.0, 8.0])];
+    pub const GRAVITY: f32 = 890.0;
+    pub const RESTITUTION: f32 = 0.2;
+    pub const DAMP: f32 = 0.9975;
+    pub const SUBSTEPS: f32 = 4.0;
+    pub const ITERATIONS: f32 = 6.0;
+    pub const COOLDOWN: f32 = 0.36;
+    pub mod chain {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const TIME: f32 = 1.15;
+        pub const MOST: f32 = 6.0;
+    }
+    pub const SUPERNOVA: f32 = 1000.0;
+    pub mod line {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const SETTLE: f32 = 0.9;
+        pub const ENDS: f32 = 2.2;
+        pub const FORGIVES: f32 = 2.5;
+    }
+    pub mod feel {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const DROP: &str = "press";
+        pub const LAND: &str = "tick";
+        pub const MELD: &str = "commit";
+        pub const CHAIN: &str = "success";
+        pub const FRESH: &str = "success";
+        pub const LINE: &str = "warning";
+        pub const END: &str = "error";
+    }
+}
+pub mod agent_open {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const TAU: f32 = 0.085;
+}
+pub mod chess {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const DEPTH: f32 = 3.0;
+    pub const PAUSE: f32 = 0.26;
+    pub const LEAST: f32 = 0.52;
+    pub const GRID: f32 = 13.0;
+}
 pub mod resize {
     #[allow(unused_imports)]
     use super::*;

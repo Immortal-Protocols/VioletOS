@@ -131,11 +131,17 @@ def to_bootloader():
 
 
 def wait_home(limit=120):
+    # the status page carries only the last ~500 bytes of the open log, and the display's
+    # stats line (every 30 s) is ~450 of them: Home's "shown" is there for a moment only, so
+    # look often and take any line of Home's as its sign of life
     end = time.time() + limit
     while time.time() < end:
-        time.sleep(3)
-        s = status()
-        if any(l.startswith("home: shown") or l.startswith("home: ready") for l in log_lines(s)):
+        time.sleep(0.5)
+        try:
+            s = status()
+        except Exception:
+            continue
+        if any(l.startswith("home: ") for l in log_lines(s)):
             return s
     return None
 

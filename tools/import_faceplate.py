@@ -213,6 +213,32 @@ def interactions(repo):
     def num(v):
         return f"{float(v)!r}_f32".replace("_f32", "") if False else repr(float(v))
 
+    def rtype(v):
+        """The Rust type of a value in a table: a number f32, a word &str, a list of numbers a
+        slice (its length may differ from row to row), any other list a tuple."""
+        if isinstance(v, bool):
+            return "bool"
+        if isinstance(v, (int, float)):
+            return "f32"
+        if isinstance(v, str):
+            return "&str"
+        if isinstance(v, list) and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v):
+            return "&[f32]"
+        if isinstance(v, list):
+            return "(" + ", ".join(rtype(x) for x in v) + ("," if len(v) == 1 else "") + ")"
+        raise SystemExit(f"interactions.json: a value of a shape the importer does not know: {v!r}")
+
+    def rval(v):
+        if isinstance(v, bool):
+            return str(v).lower()
+        if isinstance(v, (int, float)):
+            return num(v)
+        if isinstance(v, str):
+            return json.dumps(v, ensure_ascii=False)
+        if rtype(v) == "&[f32]":
+            return "&[" + ", ".join(num(x) for x in v) + "]"
+        return "(" + ", ".join(rval(x) for x in v) + ("," if len(v) == 1 else "") + ")"
+
     def emit(obj, indent):
         pad = "    " * indent
         out = []
@@ -236,6 +262,15 @@ def interactions(repo):
                 n = len(value[0])
                 rows = ", ".join("[" + ", ".join(json.dumps(x, ensure_ascii=False) for x in row) + "]" for row in value)
                 out.append(f"{pad}pub const {const}: [[&str; {n}]; {len(value)}] = [{rows}];")
+            elif isinstance(value, list) and value and all(isinstance(v, list) for v in value) and not all(
+                    len(v) == len(value[0]) and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v) for v in value):
+                # rows that mix names and numbers (Meld's tiers: name, radius, points) or
+                # rows of different lengths (Meld's hands: from a tier, the shares): tuples
+                # and slices, one Rust type for every row
+                types = {rtype(v) for v in value}
+                if len(types) != 1:
+                    raise SystemExit(f"interactions.json: the rows of {key} differ in shape")
+                out.append(f"{pad}pub const {const}: [{types.pop()}; {len(value)}] = [{', '.join(rval(v) for v in value)}];")
             elif isinstance(value, list) and value and all(isinstance(v, list) for v in value):
                 n = len(value[0])
                 rows = ", ".join("[" + ", ".join(num(x) for x in row) + "]" for row in value)
