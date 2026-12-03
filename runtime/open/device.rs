@@ -2005,6 +2005,9 @@ impl Runtime {
                         }
                         String::from("ok\n")
                     } else {
+                        if key == "fp.edgeRows" {
+                            super::trusted_ui::edge_rows_set(value == "three");
+                        }
                         let mut lines: Vec<String> = self.settings_text().lines()
                             .filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();
                         lines.push(alloc::format!("{}={}", key, value));

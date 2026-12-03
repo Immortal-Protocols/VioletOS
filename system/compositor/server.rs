@@ -147,6 +147,8 @@ struct IslandState {
     shown: bool,
     /// The agent's form is the edge (bit 6): its sides are dots along the corners.
     edged: bool,
+    /// The edge in three rows of smaller dots (bit 7; `edgeRows`, round 27), else two.
+    three: bool,
     e: Sprung,
     nod: Sprung,
     nod_back: bool,
@@ -163,6 +165,7 @@ impl IslandState {
         let answered = flags & 4 != 0;
         let tone = 0xff00_0000 | (word[0] as u32) << 16 | (word[1] as u32) << 8 | word[2] as u32;
         self.edged = active && flags & 0x40 != 0;
+        self.three = flags & 0x80 != 0;
         let shown = style != 0;
         if shown && !self.shown {
             self.e = Sprung::default();
@@ -1070,6 +1073,7 @@ impl Display {
         // the edge: on while the agent is there with it as its form, on a board whose band is
         // printed over the app
         let edge_on = self.over_app && self.island.edged && self.focused && !self.off;
+        self.edge.set_rows(self.island.three);
         if edge_on && !self.edge_on {
             self.edge.start();
             self.edge_ns = now;

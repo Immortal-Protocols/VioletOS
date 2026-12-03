@@ -344,26 +344,39 @@ pub mod edge {
     const SCALE: f32 = 2.0;
     const WIDTH: f32 = 360.0;
     const RADIUS: f32 = 24.0;
-    const PITCH: f32 = 5.0;
-    const FIRST: f32 = 4.0;
-    const GAP: f32 = 4.5;
     const TOP: f32 = 104.0;
     const SIDE: f32 = 50.0;
-    const REST: f32 = 0.6;
-    const LIT: f32 = 1.15;
     const SPEED: f32 = 320.0;
-    // interactions::edge_listening (round 24: brighter, and over 0.8 of each row)
+    /// interactions::edge_rows (round 27): two rows, or three of slightly smaller dots to try
+    /// (`edgeRows`): pitch, the first row in from the edge, the gap to the next, the dot's
+    /// radius at rest and lit.
+    #[derive(Clone, Copy)]
+    struct Rows {
+        n: u8,
+        pitch: f32,
+        first: f32,
+        gap: f32,
+        rest: f32,
+        lit: f32,
+    }
+    const TWO: Rows = Rows { n: 2, pitch: 5.0, first: 4.0, gap: 4.5, rest: 0.6, lit: 1.15 };
+    const THREE: Rows = Rows { n: 3, pitch: 4.2, first: 3.2, gap: 3.5, rest: 0.5, lit: 0.95 };
+    // interactions::edge_listening (round 27): while it only listens the outer row alone is
+    // lit (BRIGHT over REACH of its length, breathing); the rows further in are only marked,
+    // and every row's dots are INNER the size of the row outside it; your side the same way in
+    // the print of what lies under (ink-1), its outer row lit at YOU_BRIGHT
     const BRIGHT: f32 = 0.94;
     const REACH: f32 = 0.8;
-    /// The agent's side at rest is marked more strongly than yours (round 24).
-    const MARKED: [f32; 2] = [0.56, 0.34];
+    const INNER: f32 = 0.8;
+    const MARKED: [f32; 3] = [0.56, 0.22, 0.14];
+    const YOU_BRIGHT: f32 = 0.72;
+    const YOU_MARKED: [f32; 3] = [0.5, 0.2, 0.12];
     const SOFT: f32 = 0.3;
     const BREATH: f32 = 0.045;
     const PERIOD: f32 = 5.03;
-    const INNER_ROW_LESS: f32 = 0.1;
     const MEMORY: usize = 256;
     const RATE: f32 = 120.0;
-    const MAX: usize = 96;
+    const MAX: usize = 128;
 
     pub const IDLE: u8 = 0;
     pub const LISTENING: u8 = 1;
@@ -444,22 +457,46 @@ pub mod edge {
         t: f32,
         born: f32,
         pub phase: u8,
+        rows: Rows,
     }
 
     impl Edge {
         pub fn new() -> Self {
-            let mut e = Edge { n: 0, t: 0.0, born: 0.0, phase: IDLE };
+            let mut e = Edge { n: 0, t: 0.0, born: 0.0, phase: IDLE, rows: TWO };
+            e.lay();
+            e
+        }
+
+        /// Two rows or three (`edgeRows`): the dots are laid out again when it changes.
+        pub fn set_rows(&mut self, three: bool) {
+            let rows = if three { THREE } else { TWO };
+            if rows.n != self.rows.n {
+                self.rows = rows;
+                self.lay();
+                let data = data();
+                data.lit = [[0.0; MAX]; 2];
+            }
+        }
+
+        pub fn rows(&self) -> u8 {
+            self.rows.n
+        }
+
+        fn lay(&mut self) {
+            let e = self;
+            e.n = 0;
+            let Rows { n: rows, pitch, first, gap, .. } = e.rows;
             let data = data();
-            let r_screen = RADIUS.max(FIRST + GAP * 2.0 + 2.0);
+            let r_screen = RADIUS.max(first + gap * 2.0 + 2.0);
             let arc = r_screen * core::f32::consts::FRAC_PI_4;
-            for row in 0..2u8 {
-                let d = FIRST + row as f32 * GAP;
+            for row in 0..rows {
+                let d = first + row as f32 * gap;
                 let r = r_screen - d;
                 let half = r * core::f32::consts::FRAC_PI_4;
                 let mut u = -(SIDE - arc + half);
                 while u <= TOP - arc + half && e.n < MAX {
-                    let k = u / PITCH;
-                    let n = (if k < 0.0 { (k - 0.5) as i32 } else { (k + 0.5) as i32 }) as f32 * PITCH;
+                    let k = u / pitch;
+                    let n = (if k < 0.0 { (k - 0.5) as i32 } else { (k + 0.5) as i32 }) as f32 * pitch;
                     let (x, y, s) = if n > half {
                         (r_screen + (n - half), d, arc + (n - half))
                     } else if n < -half {
@@ -472,10 +509,9 @@ pub mod edge {
                     let far = a / if s > 0.0 { TOP } else { SIDE };
                     data.dots[e.n] = Dot { a, far, row, x, y, end: ((1.0 - far) / 0.2).min(1.0) };
                     e.n += 1;
-                    u += PITCH;
+                    u += pitch;
                 }
             }
-            e
         }
 
         /// The edge has come into view.
@@ -518,8 +554,8 @@ pub mod edge {
                         let lv = data.side[sd].ago(a / SPEED + row_f * 0.02);
                         (smooth((lv * 1.3 - far - row_f * 0.12) / 0.2), 0.62 + 0.38 * (lv * 1.4).min(1.0))
                     };
-                    if sd == 0 {
-                        let here = BRIGHT * smooth((breath - far - INNER_ROW_LESS * row_f) / SOFT);
+                    if row == 0 {
+                        let here = if sd == 0 { BRIGHT } else { YOU_BRIGHT } * smooth((breath - far) / SOFT);
                         if here > want * glow {
                             want = here;
                             glow = 1.0;
@@ -547,18 +583,21 @@ pub mod edge {
                     // rest marks (no powf here): yours (1 − far)^1.2 and ^1.6 as ^1.25 and ^1.5;
                     // the agent's MARKED · (1 − far)^0.9 and ^1.2 as ^0.875 and ^1.25
                     let f1 = (1.0 - dot.far).max(0.0);
-                    let rest = match (sd, dot.row) {
-                        (0, 0) => MARKED[0] * if f1 > 0.0 { f1 / sqrtf(sqrtf(sqrtf(f1))) } else { 0.0 },
-                        (0, _) => MARKED[1] * f1 * sqrtf(sqrtf(f1)),
-                        (_, 0) => 0.36 * f1 * sqrtf(sqrtf(f1)),
-                        _ => 0.18 * f1 * sqrtf(f1),
+                    let marked = if sd == 0 { MARKED } else { YOU_MARKED }[(dot.row as usize).min(2)];
+                    let rest = marked * if dot.row == 0 {
+                        if f1 > 0.0 { f1 / sqrtf(sqrtf(sqrtf(f1))) } else { 0.0 }
+                    } else {
+                        f1 * sqrtf(sqrtf(f1))
                     };
                     let alpha = (rest + on * data.glow[sd][i]).min(1.0) * show * dot.end;
                     if alpha < 0.02 {
                         continue;
                     }
                     let x = if sd == 1 { WIDTH - dot.x } else { dot.x };
-                    f(x * SCALE, dot.y * SCALE, (REST + (LIT - REST) * on) * SCALE, alpha, sd == 0);
+                    // every row's dots INNER the size of the row outside it, lit or not
+                    let size = match dot.row { 0 => 1.0, 1 => INNER, _ => INNER * INNER };
+                    let Rows { rest: r0, lit: r1, .. } = self.rows;
+                    f(x * SCALE, dot.y * SCALE, (r0 + (r1 - r0) * on) * size * SCALE, alpha, sd == 0);
                 }
             }
         }
@@ -608,6 +647,8 @@ pub mod droplet {
 
     const SCALE: f32 = 2.0;
     const W: f32 = 360.0;
+    /// tokens::glide::OPEN: what opens moves on 1 - e^(-t / 0.085) (round 27).
+    const GLIDE_OPEN: f32 = 0.085;
     const H: f32 = 800.0;
     /// The power key on the Moto G Play 2024: logical rows 261 to 334 at the right edge
     /// (measured from Motorola's renders, ±5).
@@ -764,10 +805,8 @@ pub mod droplet {
             }
             if self.pull >= COMMIT || (self.speed >= FLICK && self.pull >= 20.0) {
                 self.launch();
-                // thrown open it keeps the finger's speed (Faceplate round 25, the agent: "Thrown
-                // open it keeps the finger's speed"); a touch alone never opens it here, so
-                // interactions::agent_open's 1 - e^(-t / 0.085) has no case on the phone
-                self.out.v = self.speed.clamp(0.0, 3000.0);
+                // thrown open faster than the glide begins, it keeps the finger's speed
+                self.out.v = self.out.v.max(self.speed.clamp(0.0, 3000.0));
                 return true;
             }
             self.phase = SHOWN;
@@ -787,6 +826,11 @@ pub mod droplet {
             self.corner.to = SCREEN_CORNER;
             self.fillet.to = 0.0;
             self.swell.to = 1.0;
+            // each at the speed the glide begins with (the way to go / tau): with exactly that
+            // speed the critically damped spring is the exponential (Faceplate round 27)
+            for s in [&mut self.out, &mut self.depth, &mut self.len, &mut self.cy] {
+                s.v = (s.to - s.x) / GLIDE_OPEN;
+            }
         }
 
         /// The agent's page is in front: the black that filled the screen goes.
@@ -806,7 +850,9 @@ pub mod droplet {
                     self.swell.to = 1.0;
                 }
             }
-            let (pos, ratio) = if matches!(self.phase, LAUNCH | FADE) { (0.424, 1.1) } else { (0.3, 0.7) };
+            // the agent's screen opens on round 27's one movement: the glide 1 - e^(-t / 0.085)
+            // as a spring (response 2π·tau, damping 1, started at way / tau: launch())
+            let (pos, ratio) = if matches!(self.phase, LAUNCH | FADE) { (core::f32::consts::TAU * GLIDE_OPEN, 1.0) } else { (0.3, 0.7) };
             let mut moving = false;
             moving |= self.out.step(dt, pos, ratio);
             moving |= self.depth.step(dt, pos, ratio);

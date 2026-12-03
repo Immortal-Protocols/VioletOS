@@ -1033,6 +1033,43 @@ fn on_the_handset_the_agents_edge_lights_the_top_corners_over_any_app() {
 }
 
 #[test]
+fn the_edge_listening_lights_only_its_outer_row_and_three_rows_are_smaller() {
+    // round 27: while it only listens the outer row alone is lit; the rows further in are
+    // marked, their dots 0.8 the size of the row outside; three rows of smaller dots to try
+    let mut e = ui::edge::Edge::new();
+    e.start();
+    e.phase = ui::edge::LISTENING;
+    for _ in 0..90 {
+        e.push(0.0, 0.0);
+        e.step(1.0 / 60.0);
+    }
+    let (mut outer, mut inner) = (0.0f32, 0.0f32);
+    let mut biggest_inner = 0.0f32;
+    e.each(|x, y, r, a, left| {
+        // the outer row stands 4 logical in from the top (8 device): the agent's side near
+        // the top-left corner, along the top
+        if left && x > 80.0 && x < 200.0 {
+            if (y - 8.0).abs() < 1.0 { outer = outer.max(a); } else { inner = inner.max(a); biggest_inner = biggest_inner.max(r); }
+        }
+    });
+    assert!(outer > 0.8, "the outer row is lit: {outer}");
+    assert!(inner < 0.4, "the inner row is only marked: {inner}");
+    assert!(biggest_inner <= 0.6 * 0.8 * 2.0 + 0.01, "inner dots 0.8 the size: {biggest_inner}");
+    let count = |e: &ui::edge::Edge| { let mut n = 0; e.each(|_, _, _, _, _| n += 1); n };
+    let two = count(&e);
+    e.set_rows(true);
+    assert_eq!(e.rows(), 3);
+    for _ in 0..90 {
+        e.push(0.0, 0.0);
+        e.step(1.0 / 60.0);
+    }
+    let mut largest = 0.0f32;
+    e.each(|_, _, r, _, _| largest = largest.max(r));
+    assert!(count(&e) > two, "three rows have more dots");
+    assert!(largest <= 0.95 * 2.0 + 0.01, "three rows' dots are smaller: {largest}");
+}
+
+#[test]
 fn on_the_handset_the_power_keys_droplet_comes_out_and_is_pulled_to_open_the_agent() {
     if !cfg!(band_over_app) {
         return;

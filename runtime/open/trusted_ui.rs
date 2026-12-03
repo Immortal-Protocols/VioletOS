@@ -73,6 +73,8 @@ struct State {
     answered: bool,
     spoke: bool,
     hush_at: u64,
+    /// `fp.edgeRows` is three (None: not read yet).
+    pub(super) edge_rows: Option<bool>,
     battery_checked: Option<u64>,
     battery_present: bool,
     synced_ns: u64,
@@ -100,6 +102,7 @@ fn st() -> &'static mut State {
             answered: false,
             spoke: false,
             hush_at: 0,
+            edge_rows: None,
             battery_checked: None,
             battery_present: false,
             synced_ns: 0,
@@ -180,6 +183,11 @@ pub fn set_voice(active: bool, muted: bool, out_level: u8, in_level: u8, now: u6
 }
 
 /// Mirror `agent.cmd` writes from Home's bottom mic button into the top voice glow immediately.
+/// `fp.edgeRows` was set: the agent's edge in three rows, or two.
+pub fn edge_rows_set(three: bool) {
+    st().edge_rows = Some(three);
+}
+
 pub fn on_voice_cmd(cmd: &str, now: u64) {
     let verb = cmd.split_once(':').map_or(cmd, |(_, v)| v);
     let s = st();
@@ -593,7 +601,13 @@ impl Runtime {
             s.hush_at = 0;
         }
         let phase: u32 = if speaking { 2 } else if thinking { 1 } else { 0 };
-        tone << 8 | (edged as u32) << 6 | style << 3 | (s.answered as u32) << 2 | phase
+        // the edge in three rows (round 27's `edgeRows`, a look setting kept in /data/settings):
+        // read once, and again whenever it is set (device.rs "set")
+        if s.edge_rows.is_none() {
+            s.edge_rows = Some(self.setting("fp.edgeRows").is_some_and(|v| v.trim() == "three"));
+        }
+        let three = s.edge_rows == Some(true);
+        tone << 8 | (three as u32) << 7 | (edged as u32) << 6 | style << 3 | (s.answered as u32) << 2 | phase
     }
 
     fn dispatch_voice_action(&mut self, now: u64, action: VoiceAction, source: &str) -> &'static str {
