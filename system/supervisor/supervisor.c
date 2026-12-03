@@ -229,7 +229,10 @@ enum { PROCMGR_BITS = 20 };
 enum { PROCMGR_BITS = 20 };
 #endif
 enum { OPEN_BITS = 14 };
-enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 16,
+// The Open Runtime's stack: 32 pages (128 KiB) under OPEN_STACK_TOP. With 16 it overflowed by
+// 880 bytes while unpacking an app (open::process::inflate) once main's sockets and data
+// changes met the open/close motion's frames (3 December); nothing else of it is mapped below.
+enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 32,
        OPEN_SLOT_RUNTIME = 2, OPEN_SLOT_CNODE = 3, OPEN_SLOT_PD = 4, OPEN_SLOT_ASID = 5,
        OPEN_SLOT_KERNEL = 6, OPEN_SLOT_AUTHORITY = 7, OPEN_SLOT_TIMER = 10, OPEN_SLOT_WAKE = 11,
        OPEN_SLOT_SCHED_CONTROL = 13, OPEN_SLOT_SCHED_CORES = 20,

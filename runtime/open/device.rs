@@ -153,7 +153,7 @@ impl Surface {
 
 // Never inlined: its scratch rows are 19 KiB. Inlined, they became part of the
 // event loop's own frame (Runtime::run), which with `run`'s 36 KiB left 7 KiB
-// of the 64 KiB stack (supervisor.c OPEN_STACK_PAGES) for every system call:
+// of the then 64 KiB stack (supervisor.c OPEN_STACK_PAGES, now 128 KiB) for every system call:
 // on the 64-bit handset "open /apps/NAME" from Home ran off its end.
 // `home` is what is drawn round the movement (Home, or the app that opened this one) and where
 // its face comes from; `over`: the rows round it are drawn already (an app still closing under
