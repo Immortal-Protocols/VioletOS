@@ -281,6 +281,8 @@ fn main() {
     // the tiles' physics: thrown, and past the foot it gives and comes back (the top is the
     // way to search, so the tiles stop there)
     let mut grid = violet::faceplate::scroll::Scroller::new(grid_view(), 0.0);
+    // frames of a coast, its first and last, the longest gap
+    let mut coast = (0u32, Instant::now(), Instant::now(), Duration::ZERO);
     loop {
         let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some())) {
             next_pull_draw.saturating_duration_since(Instant::now())
@@ -760,6 +762,19 @@ fn main() {
             grid.step(Instant::now());
             home.scroll = grid.offset().max(0.0);
             scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
+            // the coast after the finger has gone, for the log: frames and how even
+            let now = Instant::now();
+            if coast.0 == 0 {
+                coast.1 = now;
+            } else {
+                coast.3 = coast.3.max(now.duration_since(coast.2));
+            }
+            coast = (coast.0 + 1, coast.1, now, coast.3);
+            if !grid.moving() {
+                let (n, first, last, max) = coast;
+                println!("home: coast {} frames, a frame every {:.1} ms, max {:.1} ms", n, last.duration_since(first).as_secs_f64() * 1000.0 / (n.max(2) - 1) as f64, max.as_secs_f64() * 1000.0);
+                coast = (0, now, now, Duration::ZERO);
+            }
         }
         while let Ok(result) = glances.try_recv() {
             match result {
@@ -792,7 +807,9 @@ fn main() {
             println!("home: tremble {} frames, drawn avg {:.1} ms, a frame every {:.1} ms", n, drew.as_secs_f64() * 1000.0 / n as f64, last.duration_since(first).as_secs_f64() * 1000.0 / (n.max(2) - 1) as f64);
             tremble_meter = (0, Duration::ZERO, Instant::now(), Instant::now());
         }
-        if home.editing && home.lifted.is_none() && tremble.elapsed() >= DISPLAY_PERIOD{
+        // (the frame clock wakes Home on the panel's grid: a frame is due when most of a period has
+        // passed; a whole one, measured to the nanosecond, was missed by a hair every other frame)
+        if home.editing && home.lifted.is_none() && tremble.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
             tremble=Instant::now();home.motion_ms=boot_at.elapsed().as_secs_f64()*1000.;
             let tiles=Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32);
             // the reference's tremble: Home drawn once still, every tile turned on its middle

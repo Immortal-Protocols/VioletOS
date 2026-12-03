@@ -351,7 +351,8 @@ def _home_at_top():
         from PIL import Image
         im = Image.open(out).convert("RGB")
         # edit mode's "Done" key, black at the foot's middle
-        if sum(im.getpixel((360, 1512))) < 200:
+        W, H = im.size
+        if sum(im.getpixel((W // 2, int(H * 0.945)))) < 200:
             raise SystemExit("Home is in edit mode (someone left it so): not touching it; `tools/moto.py try` first")
         if "home: shown" not in "\n".join(log_lines(status())[-40:]) and state().get("tried", {}).get("at", "") < time.strftime("%Y-%m-%d"):
             raise SystemExit("run the tour on a Home just started: `tools/moto.py try` first")
@@ -364,7 +365,8 @@ def _home_at_top():
         from PIL import Image
         im = Image.open(out).convert("RGB")
         # the keyboard's tray at the foot: search is open; the edge closes it
-        if sum(im.getpixel((360, 1560))) < sum(im.getpixel((360, 900))) - 20:
+        W, H = im.size
+        if sum(im.getpixel((W // 2, int(H * 0.975)))) < sum(im.getpixel((W // 2, int(H * 0.56)))) - 20:
             cmd_swipe(180, 796, 180, 400, 30)
             time.sleep(2)
     except Exception:
@@ -387,7 +389,9 @@ def cmd_smooth():
         if name == "Settings":
             results += _measure("throw Settings", lambda: cmd_swipe(180, 650, 180, 250, 6))
         results += _measure(f"close {name}", lambda: cmd_swipe(180, 796, 180, 300, 30), kinds=("close: movement",))
-    results += _measure("throw Home", lambda: (cmd_swipe(180, 650, 180, 350, 5), time.sleep(2), cmd_swipe(180, 300, 180, 600, 5)), settle=2, kinds=("home: movement",))
+    # a throw: the coast after the finger has gone (while the cable's finger is down, its moves
+    # come as the cable sends them, 50 to 85 ms apart, which no finger does)
+    results += _measure("coast of Home", lambda: cmd_swipe(180, 650, 180, 350, 5), settle=2.5, kinds=("home: coast",))
     def tremble():
         host("touch", 530, 840, 1, timeout=10)
         time.sleep(1.2)
@@ -398,7 +402,7 @@ def cmd_smooth():
     failed = 0
     print(f"{'':16} {'frames':>6} {'gap avg':>8} {'max':>6} {'over 20':>8} {'waited':>7}  verdict")
     for name, line in results:
-        frames = _number(line, "movement") or _number(line, "tremble")
+        frames = _number(line, "movement") or _number(line, "tremble") or _number(line, "coast")
         avg = _number(line, "gap avg") or _number(line, "every")
         mx = _number(line, "max")
         over = _number(line, "over 20 ms") or 0
