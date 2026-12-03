@@ -20,6 +20,7 @@ Frames on stdin/stdout (frames.py). Commands, Swift to Rose:
   {"cmd":"rename","name":"..."}        the owner renamed the agent in the Mac window
   {"cmd":"answer","id":N,"result":{}}  Violet Agent's answer to a call
   {"cmd":"build_progress","task":N,"detail":"..."}
+  {"cmd":"slow_build","task":N,"text":"..."}
   {"cmd":"build_done","task":N,"status":"done|failed|cancelled","result":"..."}
 Events, Rose to Swift: {"ev":"bus","msg":{...}} for every event on Rose's bus
 (status, partial, user_turn, rose_turn, task, assistant_name, voice, ready,
@@ -289,6 +290,8 @@ def main() -> int:
                 bridge.answer(c.get("id"), c.get("result") or {})
             elif cmd == "build_progress" and conductor is not None:
                 conductor.build_progress(c.get("task"), c.get("detail", ""))
+            elif cmd == "slow_build" and conductor is not None:
+                conductor.announce_slow_build(c.get("task"), c.get("text", ""))
             elif cmd == "build_done" and conductor is not None:
                 conductor.build_done(c.get("task"), c.get("status", "failed"), c.get("result", ""))
         # Violet Agent closed the link: stop Rose.

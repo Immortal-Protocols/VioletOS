@@ -127,11 +127,14 @@ struct NameField: View {
 struct ContentView: View {
     @EnvironmentObject var model: AgentModel
     @ObservedObject private var accounts = CompanionAccounts.shared
-    @State private var setupVisible = true
+    @State private var scrolledDown = false
     @State private var typed = ""
     @State private var advancedOptions = false
     @State private var workspaceError = false
     @FocusState private var composerFocused: Bool
+
+    private var githubConnected: Bool { accounts.github.username != nil }
+    private var showGitHubSuggestion: Bool { !githubConnected && !model.githubSharingDismissed }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -157,23 +160,20 @@ struct ContentView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 15) {
-                        Group {
-                            if model.hasMadeFirstApp {
+                        if model.hasMadeFirstApp {
+                            if githubConnected {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("Do more with your apps")
                                         .font(.headline)
                                         .accessibilityAddTraits(.isHeader)
                                     GitHubSharingCard()
                                 }
-                            } else {
-                                AgentSetupView { idea in
-                                    typed = idea
-                                    composerFocused = true
-                                }
                             }
-                        }
-                        .onScrollVisibilityChange(threshold: 0.001) { visible in
-                            setupVisible = visible
+                        } else {
+                            AgentSetupView { idea in
+                                typed = idea
+                                composerFocused = true
+                            }
                         }
                         ForEach(model.lines) { l in
                             Text(l.text)
@@ -187,9 +187,14 @@ struct ContentView: View {
                         }
                     }
                 }
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentOffset.y + geometry.contentInsets.top > 1
+                } action: { _, isScrolledDown in
+                    scrolledDown = isScrolledDown
+                }
                 .overlay(alignment: .top) {
-                    if !setupVisible, accounts.github.username == nil {
-                        GitHubSharingCard(pinned: true)
+                    if scrolledDown && (model.showingCodexBuildOffer || showGitHubSuggestion) {
+                        setupCards
                             .background(AgentGraphite.background)
                     }
                 }
@@ -221,6 +226,11 @@ struct ContentView: View {
             HStack {
                 AgentModelStatusView()
                 Spacer()
+                if model.codexSignIn == .signedIn, let message = model.codexConnectionMessage {
+                    Label(message, systemImage: "checkmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if model.workspaceFailed {
                     Button {
                         workspaceError.toggle()
@@ -257,6 +267,28 @@ struct ContentView: View {
         }
         .sheet(isPresented: $model.scanning) {
             PairSheet().environmentObject(model)
+        }
+    }
+
+    private var setupCards: some View {
+        VStack(spacing: 8) {
+            if model.showingCodexBuildOffer {
+                AgentSetupCard(title: "Build faster with ChatGPT",
+                               detail: model.codexConnectionMessage ?? "Violet will use ChatGPT for the apps you build next.",
+                               pinned: true) {
+                    Button(model.codexSignIn == .inTerminal ? "Restart sign-in…" : "Sign in with ChatGPT…",
+                           action: model.signInToCodex)
+                        .buttonStyle(.bordered)
+                        .disabled(model.codexSignIn == .checking && model.codexInstalled)
+                    Button(action: model.dismissCodexBuildOffer) {
+                        Label("Dismiss ChatGPT suggestion", systemImage: "xmark").labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            if showGitHubSuggestion {
+                GitHubSharingCard(pinned: true, dismiss: model.dismissGitHubSharing)
+            }
         }
     }
 

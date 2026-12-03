@@ -25,7 +25,7 @@ final class AgentModel: ObservableObject {
         var totalBytes: Int? = nil
     }
 
-    @Published private(set) var codexInstalled = Codex.binary() != nil
+    @Published private(set) var codexInstalled = Codex.cloudBinary() != nil
     @Published private(set) var voiceModelsDownloaded = false
     @Published private(set) var downloadingVoiceModels = false
     @Published private(set) var modelSetupMessage: String?
@@ -53,6 +53,18 @@ final class AgentModel: ObservableObject {
     @Published var heard = ""
     @Published var codexState = "Starting the builder…"
     @Published private(set) var codexSignIn: CodexSignIn = .checking
+    @Published private(set) var codexConnectionMessage: String?
+    @Published private(set) var showingCodexBuildOffer = false
+    @Published private(set) var githubSharingDismissed = UserDefaults.standard.bool(forKey: AgentModel.githubSharingDismissedKey)
+    private static let codexBuildOffersKey = "codexBuildOffers"
+    private static let githubSharingDismissedKey = "githubSharingDismissed"
+    private lazy var codexBuildOffers: CodexBuildOffers = {
+        guard let data = UserDefaults.standard.data(forKey: Self.codexBuildOffersKey),
+              let history = try? JSONDecoder().decode(CodexBuildOffers.self, from: data) else {
+            return CodexBuildOffers()
+        }
+        return history
+    }()
     @Published var speechState = "Starting Rose…"
     /// Rose's tasks (builds among them), newest last, as her bus reports them.
     @Published var tasks: [Int: [String: Any]] = [:]
@@ -151,13 +163,14 @@ final class AgentModel: ObservableObject {
     }
     @Published private(set) var appModelState = "Waiting for the builder's model…"
     private let codexHome: URL
-    private var login: CodexLogin?
     private var activeLogin: CodexLogin?
     private var terminalLogin: (command: CodexLogin.TerminalCommand, deadline: Date, restart: Bool)?
+    private var refreshBuilderAfterBuild = false
     /// Apps: Codex writes, builds and installs them in the workspace, for a task Rose started.
     private var builder: Codex!
     /// The build Rose asked for: her task id, when it started, whether she stopped it.
     private struct Build {
+        let id = UUID()
         let task: Int
         let started = Date()
         var cancelled = false
@@ -225,7 +238,9 @@ final class AgentModel: ObservableObject {
         let profile = ProcessInfo.processInfo.environment["VIOLET_AGENT_PROFILE"] ?? ""
         let applicationSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         support = applicationSupport.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
-        codexHome = applicationSupport.appendingPathComponent("Violet Agent/Codex")
+        codexHome = ProcessInfo.processInfo.environment["VIOLET_AGENT_CODEX_HOME"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? applicationSupport.appendingPathComponent("Violet Agent/Codex")
         try? fm.createDirectory(at: support, withIntermediateDirectories: true)
         let path = Bundle.main.object(forInfoDictionaryKey: "VioletRepoPath") as? String ?? ""
         // The checkout it was built from, else ~/VioletOS (a worktree may be gone).
@@ -278,6 +293,11 @@ final class AgentModel: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.checkTerminalLogin()
+            self?.refreshModelProgress()
+            self?.writeStatus()
+        }
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--unpair"), i >= 0 { saved.phones = []; Store.save(saved); phone = nil }
         for (i, a) in args.enumerated() where a == "--say" && i + 1 < args.count { pendingSays.append(args[i + 1]) }
@@ -330,11 +350,6 @@ final class AgentModel: ObservableObject {
         if backendKind == .rose && !voiceModelsDownloaded { downloadVoiceModels() }
         if trial == nil && trialError == nil { startBuilder() }
         else { startVoiceModels() }
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            self?.checkTerminalLogin()
-            self?.refreshModelProgress()
-            self?.writeStatus()
-        }
     }
 
     func setupLog(_ name: String) -> URL { support.appendingPathComponent(name) }
@@ -385,9 +400,13 @@ final class AgentModel: ObservableObject {
     }
 
     func recheckCodexInstallation() {
-        let found = Codex.binary() != nil
+        let found = Codex.cloudBinary() != nil
         guard found != codexInstalled else { return }
         codexInstalled = found
+        if found && building != nil {
+            refreshBuilderAfterBuild = true
+            return
+        }
         if !found {
             activeLogin = nil
             builder?.stop()
@@ -697,18 +716,25 @@ final class AgentModel: ObservableObject {
             do {
                 try terminalLogin.command.cancel()
                 self.terminalLogin?.restart = true
-                codexState = "Restarting ChatGPT sign-in…"
+                reportCodexConnection("Restarting ChatGPT sign-in…")
             } catch {
-                codexState = "Could not restart sign-in: \(error.localizedDescription)"
+                reportCodexConnection("Could not restart sign-in: \(error.localizedDescription)")
             }
             return
         }
-        guard codexSignIn == .required, let login else { return }
+        guard codexSignIn == .required || !codexInstalled else { return }
+        guard let binary = Codex.cloudBinary() else {
+            reportCodexConnection("Codex is missing. Reinstall Violet Agent or install Codex CLI and try again.")
+            return
+        }
+        codexInstalled = true
         do {
+            let login = CodexLogin(home: codexHome, binary: binary)
+            try login.prepare()
             let command = try login.terminalCommand()
             terminalLogin = (command, Date().addingTimeInterval(15 * 60), false)
             codexSignIn = .inTerminal
-            codexState = "Complete ChatGPT sign-in in Terminal."
+            reportCodexConnection("Complete ChatGPT sign-in in the browser. Terminal shows sign-in progress.")
             let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
             NSWorkspace.shared.open([command.script], withApplicationAt: terminal, configuration: .init()) { [weak self] _, error in
                 guard let error else { return }
@@ -718,8 +744,14 @@ final class AgentModel: ObservableObject {
                 }
             }
         } catch {
-            codexState = "Could not start sign-in: \(error.localizedDescription)"
+            codexSignIn = .required
+            reportCodexConnection("Could not start sign-in: \(error.localizedDescription)")
         }
+    }
+
+    private func reportCodexConnection(_ message: String) {
+        codexConnectionMessage = message
+        codexState = message
     }
 
     private func checkTerminalLogin() {
@@ -730,7 +762,7 @@ final class AgentModel: ObservableObject {
         } else if Date() >= terminalLogin.deadline {
             try? terminalLogin.command.cancel()
             self.terminalLogin?.deadline = .distantFuture
-            codexState = "Closing the expired Terminal sign-in…"
+            reportCodexConnection("Closing the expired ChatGPT sign-in…")
         }
     }
 
@@ -739,8 +771,13 @@ final class AgentModel: ObservableObject {
         terminalLogin = nil
         if let error {
             codexSignIn = .required
-            codexState = error
+            reportCodexConnection(error)
+        } else if building != nil {
+            refreshBuilderAfterBuild = true
+            codexSignIn = .checking
+            reportCodexConnection("You’re signed in. ChatGPT will be used for your next build.")
         } else {
+            reportCodexConnection("Connecting ChatGPT…")
             startBuilder()
         }
     }
@@ -791,9 +828,9 @@ final class AgentModel: ObservableObject {
         if provider == nil {
             codexSignIn = .checking
             codexState = "Checking ChatGPT sign-in…"
-            codexInstalled = Codex.binary() != nil
+            codexInstalled = Codex.cloudBinary() != nil
         }
-        let executable = provider == nil ? Codex.binary() : Codex.harnessBinary()
+        let executable = provider == nil ? Codex.cloudBinary() : Codex.harnessBinary()
         guard let binary = executable else {
             codexState = "Install Codex CLI 0.167.1 or later."
             startVoiceModels()
@@ -808,7 +845,6 @@ final class AgentModel: ObservableObject {
             trial?.stopBroker()
             return
         }
-        if provider == nil { self.login = login }
         let tools = Self.builderTools.filter { trial == nil || $0["name"] as? String != "deploy_backend" }
         let builder = Codex("builder", workspace: workspace, instructions: instructions, tools: tools)
         if trial != nil { builder.trialRepo = repo }
@@ -872,7 +908,15 @@ final class AgentModel: ObservableObject {
         builder.start(login: login, provider: provider, account: { [weak self] signedIn in
             guard let self else { return }
             self.codexSignIn = signedIn ? .signedIn : .required
-            if signedIn { self.activeLogin = login }
+            if signedIn {
+                self.activeLogin = login
+                if self.codexConnectionMessage != nil {
+                    self.reportCodexConnection("ChatGPT connected.")
+                }
+                self.dismissCodexBuildOffer()
+            } else if self.codexConnectionMessage != nil {
+                self.reportCodexConnection("Could not confirm ChatGPT sign-in. Try again.")
+            }
             guard self.speechEnabled, self.backendKind == .rose else { return }
             if signedIn {
                 self.startRose(login: login)
@@ -972,7 +1016,7 @@ final class AgentModel: ObservableObject {
             guard let lb = localBuilder, lb.ready else {
                 return agent.buildDone(task, status: "failed", result: "The local Inkling builder isn't ready yet.")
             }
-            building = Build(task: task)
+            beginBuild(task)
             builderReply = ""
             log("local build \(task): \(request)")
             lb.build(request)
@@ -985,10 +1029,48 @@ final class AgentModel: ObservableObject {
             builder.say(request)
             return
         }
-        building = Build(task: task)
+        beginBuild(task)
         builderReply = ""
         log("build \(task): \(request)")
         builder.say(request)
+    }
+
+    private func beginBuild(_ task: Int) {
+        let build = Build(task: task)
+        building = build
+        // Check the specific build again after the deadline. A cancelled or
+        // completed build must never spend an offer meant for a slow build.
+        DispatchQueue.main.asyncAfter(deadline: .now() + CodexBuildOffers.buildDelay) { [weak self] in
+            self?.offerCodex(for: build.id)
+        }
+    }
+
+    private func offerCodex(for buildID: UUID) {
+        guard let build = building, build.id == buildID, !build.cancelled,
+              builder?.thread != nil,
+              trial == nil, !localInkling, activeLogin == nil,
+              codexSignIn == .required || (!codexInstalled && codexSignIn == .checking),
+              codexBuildOffers.recordOffer(at: Date()) else { return }
+        if let data = try? JSONEncoder().encode(codexBuildOffers) {
+            UserDefaults.standard.set(data, forKey: Self.codexBuildOffersKey)
+        }
+        showingCodexBuildOffer = true
+        let text = "This build is taking a while. Sign in with ChatGPT for faster builds next time."
+        if online, roseReady, let rose = agent as? RoseAgent {
+            rose.announceSlowBuild(build.task, text: text)
+        } else {
+            lines.append(Line(user: false, text: text))
+            sendPhoneVoiceNotice(text)
+        }
+    }
+
+    func dismissCodexBuildOffer() {
+        showingCodexBuildOffer = false
+    }
+
+    func dismissGitHubSharing() {
+        githubSharingDismissed = true
+        UserDefaults.standard.set(true, forKey: Self.githubSharingDismissedKey)
     }
 
     private func buildEnded(_ ok: Bool) {
@@ -1014,6 +1096,11 @@ final class AgentModel: ObservableObject {
         let result = outcomes.joined(separator: " ")
         log("build \(b.task) \(status) in \(Int(Date().timeIntervalSince(b.started))) s: \(result)")
         agent.buildDone(b.task, status: status, result: result)
+        if refreshBuilderAfterBuild {
+            refreshBuilderAfterBuild = false
+            if codexConnectionMessage != nil { reportCodexConnection("Connecting ChatGPT…") }
+            startBuilder()
+        }
     }
 
     /// Process queued installs once online; with --wait-direct, once the direct

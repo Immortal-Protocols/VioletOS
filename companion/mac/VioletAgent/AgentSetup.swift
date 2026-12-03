@@ -380,17 +380,39 @@ private enum FirstAppExample: CaseIterable {
 
 struct GitHubSharingCard: View {
     var pinned = false
+    var dismiss: (() -> Void)?
+
+    var body: some View {
+        AgentSetupCard(title: "Share your app",
+                       detail: "Publish your app’s code so others can find it and build on it.",
+                       pinned: pinned) {
+            GitHubSetupButton()
+            if let dismiss {
+                Button(action: dismiss) {
+                    Label("Dismiss GitHub suggestion", systemImage: "xmark").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+    }
+}
+
+struct AgentSetupCard<Actions: View>: View {
+    let title: String
+    let detail: String
+    let pinned: Bool
+    @ViewBuilder let actions: Actions
 
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Share your app").font(.callout.weight(.semibold))
-                Text("Publish your app’s code so others can find it and build on it.")
+                Text(title).font(.callout.weight(.semibold))
+                Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
-            GitHubSetupButton()
+            actions
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
