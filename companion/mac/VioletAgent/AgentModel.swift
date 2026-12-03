@@ -3,6 +3,7 @@
 // the builder that makes the apps she is asked for, and their installs.
 // Everything runs on the main queue.
 import CryptoKit
+import Security
 import Foundation
 import SwiftUI
 import CoreImage
@@ -64,7 +65,8 @@ final class AgentModel: ObservableObject {
     /// Where the direct path to the phone goes, when it is open.
     @Published var directPath: String?
     @Published var localReady = false
-    let pairingKeysAvailable: Bool
+    @Published private(set) var pairingKeysAvailable: Bool
+    @Published var pairingError: String?
     /// The relay this Mac names in its own code: --relay, VIOLET_AGENT_RELAY or the Chariot relay.
     nonisolated static let productionRelay = "https://relay.chariots.sh"
     let relayURL: String = {
@@ -159,7 +161,12 @@ final class AgentModel: ObservableObject {
         var backend: (ok: Bool, text: String)?
         var install: (ok: Bool, text: String)?
     }
-    private var building: Build?
+    private var voiceActivity = "listening"
+    private var building: Build? {
+        didSet {
+            if oldValue?.task != building?.task { publishActivity() }
+        }
+    }
     private var builderReply = ""
     /// Whether the phone has Python (its hello says); nil until it says.
     private var phonePython: Bool?
@@ -1033,6 +1040,22 @@ final class AgentModel: ObservableObject {
 
     // MARK: pairing
 
+    func beginPhonePairing() {
+        if !pairingKeysAvailable {
+            var replacement = saved
+            replacement.seed = identity.rawRepresentation.hex
+            let status = Store.createReplacement(replacement)
+            guard status == errSecSuccess else {
+                pairingError = "Couldn’t save the new pairing key. " +
+                    (SecCopyErrorMessageString(status, nil) as String? ?? "Keychain error (\(status)).")
+                return
+            }
+            saved = replacement
+            pairingKeysAvailable = true
+        }
+        scanning = true
+    }
+
     func pair(_ inv: Invitation) {
         guard pairingKeysAvailable else { return }
         localInvite = nil
@@ -1138,6 +1161,7 @@ final class AgentModel: ObservableObject {
                     hello["locomo_token"] = LocomoServer.shared.token
                 }
                 link.send(hello)
+                publishActivity()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     self?.refreshPhoneApps()
                 }
@@ -1582,10 +1606,14 @@ final class AgentModel: ObservableObject {
 
     /// Rose's state, shown on the phone: listening, thinking, speaking, or building while she listens.
     private func setActivity(_ a: String) {
-        var state = a == "idle" ? "listening" : a
-        if state == "listening" && building != nil { state = "building" }
-        activity = state
-        link.send(["t": "state", "state": state])
+        voiceActivity = a == "idle" ? "listening" : a
+        publishActivity()
+    }
+
+    private func publishActivity() {
+        let isBuilding = building != nil
+        activity = isBuilding ? "building" : voiceActivity
+        link.send(["t": "state", "state": activity, "voice": voiceActivity, "building": isBuilding])
         macRunner.updateAgentState(ui: hostAgentUIString(), line: hostAgentLineString())
     }
 
@@ -2117,12 +2145,12 @@ final class AgentModel: ObservableObject {
 
     func hostAgentUIString() -> String {
         let phase: String
-        switch activity {
+        switch voiceActivity {
         case "speaking": phase = "speaking"
         case "thinking", "building": phase = "connecting"
         default: phase = speechState.lowercased().contains("muted") ? "muted" : (speechState.lowercased().contains("standby") ? "idle" : "listening")
         }
-        return "1|\(phase)|0"
+        return "1|\(phase)|0|\(building == nil ? 0 : 1)"
     }
 
     func hostAgentLineString() -> String {

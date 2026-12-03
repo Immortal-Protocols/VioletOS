@@ -173,6 +173,7 @@ struct Agent {
     relay_up: bool,
     status: String,
     activity: Activity,
+    build_active: bool,
     level: f32,
     lines: Vec<(bool, String)>,
     /// The agent's words so far this turn, shown as they arrive.
@@ -608,7 +609,8 @@ impl Agent {
                 }
             }
             "state" => {
-                self.activity = match v["state"].as_str() {
+                self.build_active = v["building"].as_bool().unwrap_or(v["state"] == "building");
+                self.activity = match v["voice"].as_str().or(v["state"].as_str()) {
                     Some("thinking") => Activity::Thinking,
                     Some("speaking") => Activity::Speaking,
                     Some("building") => Activity::Building,
@@ -795,6 +797,7 @@ impl Agent {
     }
 
     fn unpair(&mut self, tell: bool) {
+        self.build_active = false;
         self.locomo = locomo::Locomo::default();
         self.locomo.status("Pair Violet Agent with the Mac to make songs.");
         if tell {
@@ -1036,7 +1039,8 @@ fn draw_preview(c: &mut Canvas, frame: Option<&(usize, usize, Vec<u8>)>, r: Rect
 fn draw_talk(c: &mut Canvas, fonts: &Fonts, a: &Agent) {
     c.fill(TALK, BACKGROUND);
     let online = a.session.is_some();
-    let (color, label) = match (online, a.muted, a.activity) {
+    let display = if a.build_active { Activity::Building } else { a.activity };
+    let (color, label) = match (online, a.muted, display) {
         (false, _, _) => (PANEL, "Offline"),
         (true, _, Activity::Speaking) => (ACCENT, "Speaking · tap to stop"),
         (true, _, Activity::Thinking) => (rgb(0x9d, 0x8c, 0xf0), "Thinking…"),
@@ -1156,6 +1160,7 @@ fn main() {
         relay_up: false,
         status: String::new(),
         activity: Activity::Listening,
+        build_active: false,
         level: 0.0,
         lines: Vec::new(),
         partial: None,
@@ -1392,7 +1397,8 @@ fn main() {
                 0.0
             };
             let lvl = (((active_lvl * 100.0).clamp(0.0, 100.0)) as u32 / 10) * 10;
-            let ui_pub = format!("{}|{}|{}", if a.paired() { 1 } else { 0 }, phase, lvl);
+            let building = a.build_active && a.session.is_some();
+            let ui_pub = format!("{}|{}|{}|{}", if a.paired() { 1 } else { 0 }, phase, lvl, u8::from(building));
             if ui_pub != last_ui_pub {
                 last_ui_pub = ui_pub.clone();
                 let _ = violet::sys(&format!("set agent.ui {ui_pub}"));

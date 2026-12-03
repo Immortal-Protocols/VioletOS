@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import Callable
 
@@ -26,6 +27,14 @@ _TOOL_INTENT_RE = re.compile(
     r"stopwatch|settings|music|timer|calculator|counter|weather|tracker"
     r")\b",
     re.IGNORECASE,
+)
+
+
+# Direct commands have enough information to submit the original request unchanged.
+# Keep questions about building, quoted instructions, and conditional requests conversational.
+_BUILD_COMMAND = re.compile(
+    r"^(?:(?:can|could|would) you )?(?:please )?(?:build|make|create) "
+    r"(?:me )?(?:a|an) [^?.!]*?\b(?:app|game)\b(?: for me)?[.!?]*$", re.I,
 )
 
 
@@ -286,6 +295,17 @@ class LocalInklingChat:
         if not self.ready.is_set():
             return None
         with self._lock:
+            if self.local_only and self.tool_executor and _BUILD_COMMAND.fullmatch(text.strip()):
+                result = self.tool_executor("build_app", {"request": text.strip()})
+                if result.get("ok") and result.get("task_id") is not None:
+                    reply = f"Your build request is with the builder. Task {result['task_id']}."
+                else:
+                    reply = "I couldn't submit the build request."
+                self.history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": reply}])
+                self._trim()
+                if not cancelled():
+                    on_piece(reply)
+                return reply
             sys_prompt = self.system()
             messages = [{"role": "system", "content": sys_prompt}, *self.history, {"role": "user", "content": text.strip()}]
             use_tools = (self.local_only or self.tool_executor is not None) and needs_tools(text, self.history)
@@ -323,11 +343,24 @@ class LocalInklingChat:
                             }
                             content, tool_calls = _chat_stream(self.port, fast_payload, on_piece, cancelled, timeout=45.0)
                             msg = {"role": "assistant", "content": content}
+                        elif not tool_calls and re.search(r'\{\s*"name"\s*:', content):
+                            content = "I couldn’t send that action to the tool."
+                            if not cancelled():
+                                on_piece(content)
                         elif not tool_calls and content and not cancelled():
                             for piece in _chunk_speech(content):
                                 if cancelled():
                                     break
                                 on_piece(piece)
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 429 and self.local_only:
+                        if cancelled():
+                            return ""
+                        reply = "The local model is busy. Try speaking again in a moment."
+                        on_piece(reply)
+                        return reply
+                    self.log(f"[violet] Inkling turn error: {exc}")
+                    return None
                 except Exception as exc:
                     self.log(f"[violet] Inkling turn error: {exc}")
                     return None

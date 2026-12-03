@@ -100,7 +100,9 @@ def lint_and_fix_python(code: str, caps: list[str]) -> tuple[str, list[str], str
 
     # 3. Fast AST syntax validation
     try:
-        ast.parse(fixed, "main.py")
+        module = ast.parse(fixed, "main.py")
+        if not any(not isinstance(node, (ast.Import, ast.ImportFrom, ast.Pass)) for node in module.body):
+            return fixed, caps_out, "Missing app implementation: output a complete runnable app"
     except SyntaxError as exc:
         return fixed, caps_out, f"SyntaxError at line {exc.lineno}: {exc.msg}"
 

@@ -241,11 +241,10 @@ struct AgentSetupView: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     } else {
-                        Button("Pair my phone") { model.scanning = true }
+                        Button("Pair my phone", action: model.beginPhonePairing)
                             .buttonStyle(.borderedProminent)
                             .controlSize(.large)
                             .tint(AgentGraphite.accent)
-                            .disabled(!model.pairingKeysAvailable)
                         if !model.pairingKeysAvailable {
                             Text("Violet couldn’t access its pairing keys.")
                                 .font(.caption).foregroundStyle(.secondary)
