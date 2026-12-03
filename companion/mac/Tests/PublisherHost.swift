@@ -1,18 +1,21 @@
-// swiftc Publisher.swift PublisherHost.swift -o publisher-test
 import Foundation
+import CryptoKit
 
 private let workspace = String(repeating: "1", count: 32)
 private let label = "a" + String(repeating: "2", count: 40)
+private let ticket = "1234567890123." + String(repeating: "a", count: 32) + "." + String(repeating: "b", count: 64)
+private let signature = String(repeating: "c", count: 64)
 
 private final class Transport: URLProtocol {
-    static var linkBodies: [[String: AnyHashable]] = []
+    static var paths: [String] = []
+    static var hash = ""
     static var revisions: [Int] = []
-    static var revisionReads = 0
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
     override func startLoading() {
-        let url = request.url!
+        precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
+        precondition(request.value(forHTTPHeaderField: "X-Chariot-Companion") == nil)
         var bytes = request.httpBody ?? Data()
         if let stream = request.httpBodyStream {
             stream.open()
@@ -24,36 +27,24 @@ private final class Transport: URLProtocol {
                 bytes.append(contentsOf: buffer.prefix(n))
             }
         }
-        let body = try! JSONSerialization.jsonObject(with: bytes) as! [String: AnyHashable]
-        let auth = request.value(forHTTPHeaderField: "Authorization")
-        let grant = request.value(forHTTPHeaderField: "X-Chariot-Companion")
-        let token = "head." + Data(#"{"sub":"owner"}"#.utf8).base64EncodedString() + ".sig"
-        var result: [String: Any] = [:]
-        if url.path == "/v1/publishing/token" {
-            precondition(url.host == "app.chariots.sh" && auth == "Bearer login" && grant == nil)
-            result = ["access_token": token]
-        } else {
-            precondition(url.host == "publish.apps.chariots.sh" && auth == "Bearer " + token)
-            switch url.path {
-            case "/companion/revision":
-                Self.revisionReads += 1
-                result = ["revision": 8]
-            case "/companion/link":
-                Self.linkBodies.append(body)
-                if Self.linkBodies.count == 1 {
-                    client!.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
-                    return
-                }
-                precondition((body["revision"] as? Int) == 8 && Self.linkBodies.first == body)
-                result = ["workspace": workspace, "publishing_token": "grant", "revision": 9]
-            case "/workspace/publish":
-                precondition(grant == "grant" && body["workspace"] == AnyHashable(workspace))
-                if Self.revisions.count == 2 { precondition(body["source"]?.base is NSNull) }
-                let revision = body["revision"] as! Int
-                Self.revisions.append(revision)
-                result = ["app": label, "url": "https://" + label + ".apps.chariots.sh", "revision": revision + 1]
-            default: fatalError("Unexpected route")
-            }
+        let body = try! JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+        let url = request.url!
+        precondition(url.host == "publish.apps.chariots.sh" && body["workspace"] as? String == workspace)
+        Self.paths.append(url.path)
+        let result: [String: Any]
+        switch url.path {
+        case "/phone/challenge":
+            Self.hash = body["hash"] as! String
+            result = ["challenge": ticket]
+        case "/phone/publish":
+            precondition(body["challenge"] as? String == ticket && body["proof"] as? String == signature)
+            let payload = Data((body["payload"] as! String).utf8)
+            precondition(SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined() == Self.hash)
+            let fields = try! JSONSerialization.jsonObject(with: payload) as! [String: Any]
+            let revision = fields["revision"] as! Int
+            Self.revisions.append(revision)
+            result = ["app": label, "url": "https://" + label + ".apps.chariots.sh", "revision": revision + 1]
+        default: fatalError("unexpected publisher endpoint")
         }
         client!.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client!.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: result))
@@ -62,30 +53,37 @@ private final class Transport: URLProtocol {
 }
 
 @main struct PublisherTest {
-    static func main() async throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: file) }
-        try Data(#"{"token":"login"}"#.utf8).write(to: file)
+    @MainActor static func main() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Transport.self]
-        var state = PublisherState()
-        let client = Publisher(session: URLSession(configuration: config), loginFile: file,
-                               load: { owner in precondition(owner == "owner"); return state },
-                               save: { value, _ in state = value })
-        let code = workspace + "." + String(repeating: "a", count: 32)
-        do { try await client.link(code: code); fatalError("lost response must fail") }
-        catch is URLError {}
-        let pending = try JSONEncoder().encode(state)
-        precondition(!String(decoding: pending, as: UTF8.self).contains(code))
-        try await client.link(code: code)
-        for _ in 0..<2 { _ = try await client.publish(key: "notes", source: "export default {}") }
-        _ = try await client.publish(key: "notes", source: nil)
-        do {
-            try await client.link(code: code, firstPairing: true)
-            fatalError("Pairing must not replace an existing link without an explicit relink.")
-        } catch is PublisherFailure {}
-        precondition(Transport.linkBodies.count == 2 && Transport.revisionReads == 2)
-        precondition(Transport.revisions == [0, 1, 2])
-        print("Companion link replay, account exchange, and publish revisions passed.")
+        let suite = UUID().uuidString
+        let cache = UserDefaults(suiteName: suite)!
+        defer { cache.removePersistentDomain(forName: suite) }
+        let client = Publisher(defaults: cache, session: URLSession(configuration: config))
+        do { _ = try await client.usage(); fatalError("offline usage") } catch is PublisherFailure {}
+        precondition(Transport.paths.isEmpty)
+        client.connect(peer: "a", workspace: workspace)
+        client.send = { message in
+            let id = message["id"] as! String
+            precondition(message["workspace"] as? String == workspace && message["operation"] as? String == "publish")
+            precondition(message["hash"] as? String == Transport.hash && message["challenge"] as? String == ticket)
+            client.receive(peer: "b", id: id, proof: nil)
+            client.receive(peer: "a", id: "old", proof: nil)
+            client.receive(peer: "a", id: id, proof: signature)
+        }
+        for _ in 0..<2 { _ = try await client.publish(key: "counter", source: "export default {}") }
+        precondition(Transport.revisions == [0,1])
+        client.send = { message in
+            client.disconnect()
+            client.connect(peer: "a", workspace: workspace)
+            client.receive(peer: "a", id: message["id"] as! String, proof: signature)
+        }
+        do { _ = try await client.publish(key: "counter", source: nil); fatalError("stale session proof") } catch is PublisherFailure {}
+        client.send = { message in client.receive(peer: "a", id: message["id"] as! String, proof: nil) }
+        do { _ = try await client.usage(); fatalError("absent phone entitlement") } catch is PublisherFailure {}
+        client.connect(peer: "b", workspace: nil)
+        do { _ = try await client.publish(key: "counter", source: nil); fatalError("missing entitlement") } catch is PublisherFailure {}
+        precondition(Transport.paths == ["/phone/challenge", "/phone/publish", "/phone/challenge", "/phone/publish", "/phone/challenge", "/phone/challenge"])
+        print("phone publisher passed disconnected, session replacement, scoped revision and proof checks")
     }
 }

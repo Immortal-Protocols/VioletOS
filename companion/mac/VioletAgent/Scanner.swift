@@ -5,7 +5,6 @@ import Vision
 
 final class ScannerController: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
-    var accepts: (String) -> Bool = { $0.hasPrefix("violet-agent:") }
     var onCode: (String) -> Void = { _ in }
     var onError: (String) -> Void = { _ in }
     private let queue = DispatchQueue(label: "scanner")
@@ -50,7 +49,7 @@ final class ScannerController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         req.symbologies = [.qr]
         try? VNImageRequestHandler(cvPixelBuffer: pixels, options: [:]).perform([req])
         for r in req.results ?? [] {
-            if let s = r.payloadStringValue, accepts(s) {
+            if let s = r.payloadStringValue, s.hasPrefix("violet-agent:") {
                 found = true
                 DispatchQueue.main.async { self.onCode(s) }
                 return
@@ -73,7 +72,6 @@ struct CameraPreview: NSViewRepresentable {
 }
 
 struct ScannerView: View {
-    var recovery = false
     let onCode: (String) -> Void
     let onCancel: () -> Void
     @State private var controller = ScannerController()
@@ -81,8 +79,8 @@ struct ScannerView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Text(recovery ? "Show the recovery card to the camera" : "Show the phone's code to the camera").font(.title2.bold())
-            if !recovery { Text("Open Agent on the phone. Its code works once.").foregroundStyle(.secondary) }
+            Text("Show the phone's code to the camera").font(.title2.bold())
+            Text("Open Agent on the phone. Its code works once.").foregroundStyle(.secondary)
             ZStack {
                 CameraPreview(session: controller.session)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -94,7 +92,6 @@ struct ScannerView: View {
         }
         .padding(24)
         .onAppear {
-            if recovery { controller.accepts = Publisher.validCode }
             controller.onCode = { s in controller.stop(); onCode(s) }
             controller.onError = { e in error = e }
             controller.start()

@@ -129,3 +129,9 @@ Datagram, every one tagged with the session's direct key:
 Records stay sealed with the session's keys; the tag only keeps others from injecting, acknowledging or probing on the path. STUN replies arrive on the same socket and are told apart by their first byte (0 or 1).
 
 **Turning it off.** `@sys set stun off` on the phone (or `@sys set stun HOST:PORT` for another STUN server), `--no-direct` or `VIOLET_AGENT_STUN=off` on the Mac. In QEMU `VIOLET_NET_UDP=0` makes the host relay refuse UDP, as a network that blocks it would; `make test-agent` checks both: an install over the direct path, then a boot on which only the relay works.
+
+## Chariot publishing over the paired link
+
+The authenticated handset hello includes a public `publisher_workspace` when the signed Agent can read its station-provisioned `/data/.publish-key`. A missing key disables publishing. Provision a new phone-only entitlement through the station's handset adapter. Existing paper and account-linked entitlements require a separate provisioning decision.
+
+For each `publish` (including retirement) or `usage` operation, the companion hashes the exact UTF-8 JSON payload with SHA-256 and requests a 30-second gateway challenge. It sends `publisher_proof_request` with `id`, `workspace`, `operation`, `hash` and `challenge` over the encrypted link. The handset checks the workspace and returns `publisher_proof` with the same ID and a one-use HMAC. The gateway binds the proof to that one payload. Disconnecting invalidates pending requests. A request already submitted can finish. The companion stores app revision numbers by workspace and app key.
