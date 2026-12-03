@@ -5,7 +5,9 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "roseos", "prototypes", "voice-phone-demo"))
@@ -14,8 +16,9 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 from rose.bus import Bus  # noqa: E402
 from rose.tests.test_codex import FakeCodex, FakeSpeaker  # noqa: E402
 from rose.transcripts import Transcripts  # noqa: E402
-from violet_rose.conductor import VioletConductor, github_search  # noqa: E402
+from violet_rose.conductor import LocalVioletConductor, VioletConductor, github_search  # noqa: E402
 from violet_rose.local_chat import route_of  # noqa: E402
+from violet_rose.local_harness import prompt_messages, tool_arguments, tools_for_template  # noqa: E402
 
 
 def wait(cond, timeout=3.0):
@@ -32,10 +35,16 @@ class FakeLocal:
 
     def __init__(self, replies):
         self.replies, self.recorded = replies, []
+        self.forced = []
         self.ready = threading.Event()
         self.ready.set()
 
-    def turn(self, text, on_piece, cancelled):
+    def start(self, *, wait=False):
+        self.ready.set()
+
+    def turn(self, text, on_piece, cancelled, *, force_local=False):
+        if force_local:
+            self.forced.append(text)
         reply = self.replies.get(text)
         if reply is None:
             return None
@@ -100,6 +109,78 @@ class LocalChatTest(unittest.TestCase):
     def test_routes(self):
         self.assertEqual(route_of(" codex"), "codex")
         self.assertEqual(route_of(" chat\nHi"), "chat")
+
+
+class HistoryRestoreTest(unittest.TestCase):
+    def test_restore_only_visible_messages_in_order(self):
+        from violet_rose.host import recent_conversation
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            self.assertEqual(recent_conversation(path), [])
+            store = Transcripts(directory)
+            try:
+                conversation = store.new("test")
+                for session, kind, text in [
+                    ("conversation", "user_message", "First question"),
+                    ("worker", "user_message", "Internal request"),
+                    ("conversation", "assistant_message", "Unspoken draft"),
+                    ("conversation", "assistant_heard", "Spoken reply"),
+                ]:
+                    store.append(conversation, session, kind, {"text": text})
+            finally:
+                store.close()
+            self.assertEqual(recent_conversation(path), [
+                {"user": True, "text": "First question"},
+                {"user": False, "text": "Spoken reply"},
+            ])
+
+
+class LocalOnlyTest(unittest.TestCase):
+    def test_conversation_starts_without_codex_and_never_delegates(self):
+        question = "Build a stopwatch app."
+        reply = "I can outline the implementation."
+        with tempfile.TemporaryDirectory() as directory:
+            store = Transcripts(directory)
+            self.addCleanup(store.close)
+            events, speaker, bus = [], FakeSpeaker(), Bus()
+            bus.subscribe(events.append)
+            with patch("rose.codex_client.subprocess.Popen", side_effect=AssertionError("Started Codex")):
+                engine = LocalVioletConductor(None, bus, speaker, store)
+                engine.local = FakeLocal({question: reply})
+                engine.start()
+                try:
+                    engine.inject_text_turn(question)
+                    self.assertTrue(wait(lambda: any(e["kind"] == "rose_turn" for e in events)))
+                    self.assertEqual(engine.local.forced, [question])
+                    self.assertEqual(speaker.utterances[-1].text.strip(), reply)
+                finally:
+                    engine.stop()
+
+
+class LocalHarnessProtocolTest(unittest.TestCase):
+    def test_functions_keep_schema_namespace_and_typed_arguments(self):
+        schema = {"type": "object", "properties": {"count": {"type": "integer"}, "path": {"type": "string"}}}
+        definitions = tools_for_template([{"type": "namespace", "name": "workspace", "tools": [
+            {"type": "function", "name": "read", "parameters": schema},
+            {"type": "custom", "name": "patch"},
+        ]}])
+        name, namespace, kind, function = definitions["workspace__read"]
+        self.assertEqual((name, namespace, kind), ("read", "workspace", "function"))
+        self.assertEqual(tool_arguments({"count": "2", "path": "12"}, function), {"count": 2, "path": "12"})
+        self.assertEqual(definitions["workspace__patch"][3]["parameters"]["required"], ["input"])
+
+    def test_full_history_round_trips_tool_input_and_output(self):
+        messages, images = prompt_messages({"instructions": "Instructions", "input": [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Policy"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Apply the patch"}]},
+            {"type": "custom_tool_call", "call_id": "call_1", "name": "apply_patch", "input": "exact patch"},
+            {"type": "custom_tool_call_output", "call_id": "call_1", "output": "success"},
+        ]})
+        self.assertEqual(messages[0], {"role": "system", "content": "Instructions\n\nPolicy"})
+        self.assertEqual(messages[2]["tool_calls"][0]["function"]["arguments"], {"input": "exact patch"})
+        self.assertEqual(messages[3], {"role": "tool", "tool_call_id": "call_1", "content": "success"})
+        self.assertEqual(images, [])
 
 
 class GitHubAppsTest(unittest.TestCase):

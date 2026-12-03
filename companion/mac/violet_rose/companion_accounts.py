@@ -15,6 +15,7 @@ import tempfile
 import time
 import urllib.request
 import uuid
+import zipfile
 from pathlib import Path
 
 from publishing_account import publishing_account
@@ -22,6 +23,20 @@ from publishing_account import publishing_account
 VERSION = "0.1.22"
 PIN = {"arm64": "081abbc009503271ce97ac8b062803b4d5263f324a696cfa4e7714e0611ba2b0",
        "amd64": "962f059085fcc783a030861b3e9450ff9d32e8520d68b281dbc41d29c1bbfa2e"}
+GH_VERSION = "2.106.0"
+GH_PIN = {
+    "arm64": "22b2b723dfbc69b6022b1b08604ff51c0db5aa8b6774b4ced1a47b8413a995d6",
+    "amd64": "f43a04a5ffe0717e2e39d7591cbc50db24c6c38d09d0ea4998be27cd197758e3",
+}
+CODEX_VERSION = "0.167.1"
+CODEX_PIN = {
+    "aarch64": "4c97fbdafba21e172254107939489691195f34712cf0cb31293e5e21be8f5bfa",
+    "x86_64": "1639c947f200d0ca8094534c910688512b2effc3c4a4ff32b8c8522605cfe064",
+}
+CODEX_NOTICES = {
+    "LICENSE": "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
+    "NOTICE": "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
+}
 UPSTREAM = "https://github.com/chariots-sh/Chariot-CLI"
 RELEASE = "https://api.github.com/repos/chariots-sh/Chariot-CLI/releases/latest"
 LIMIT = 64 << 20
@@ -55,6 +70,8 @@ def bundle(resources, archs):
     resources.mkdir(parents=True, exist_ok=True)
     for architecture in archs:
         arch = {"x86_64": "amd64", "arm64": "arm64"}[architecture]
+        bundle_github(resources, arch)
+        bundle_codex(resources, {"arm64": "aarch64", "x86_64": "x86_64"}[architecture])
         name = filename(VERSION, arch)
         dest = resources / name
         # Reuse a verified archive on a developer Mac or in a repeat Xcode build.
@@ -71,10 +88,65 @@ def bundle(resources, archs):
             atomic(dest, data)
 
 
-def atomic(path, data):
+def bundle_codex(resources, arch):
+    tag = f"rust-v{CODEX_VERSION}"
+    stem = f"codex-{arch}-apple-darwin"
+    name = stem + ".tar.gz"
+    cache = Path(os.environ["VIOLET_CLI_ARCHIVES"]) / name
+    cache.parent.mkdir(parents=True, exist_ok=True)
+
+    def digest(path):
+        result = hashlib.sha256()
+        with path.open("rb") as data:
+            for chunk in iter(lambda: data.read(1 << 20), b""):
+                result.update(chunk)
+        return result.hexdigest()
+
+    if not cache.is_file() or digest(cache) != CODEX_PIN[arch]:
+        url = f"https://github.com/openai/codex/releases/download/{tag}/{name}"
+        atomic(cache, checked(download(url, 128 << 20), CODEX_PIN[arch]))
+    with tarfile.open(cache) as archive:
+        member = archive.getmember(stem)
+        if not member.isfile() or member.size > 512 << 20:
+            raise ValueError("Invalid Codex CLI binary")
+        with archive.extractfile(member) as source, tempfile.TemporaryDirectory(dir=resources) as temporary:
+            staged = Path(temporary) / stem
+            with staged.open("wb") as output:
+                shutil.copyfileobj(source, output)
+            staged.chmod(0o755)
+            os.replace(staged, resources / ("codex-" + arch))
+    for filename, expected in CODEX_NOTICES.items():
+        cached = cache.parent / ("codex-" + tag + "-" + filename)
+        if not cached.is_file() or digest(cached) != expected:
+            url = f"https://raw.githubusercontent.com/openai/codex/{tag}/{filename}"
+            atomic(cached, checked(download(url, 1 << 20), expected))
+        atomic(resources / ("Codex-" + filename), cached.read_bytes())
+
+
+def bundle_github(resources, arch):
+    stem = f"gh_{GH_VERSION}_macOS_{arch}"
+    name = stem + ".zip"
+    dest = resources / name
+    if dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == GH_PIN[arch]:
+        data = dest.read_bytes()
+    else:
+        url = f"https://github.com/cli/cli/releases/download/v{GH_VERSION}/{name}"
+        data = checked(download(url), GH_PIN[arch])
+        atomic(dest, data)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        binary = archive.getinfo(f"{stem}/bin/gh")
+        if binary.is_dir() or binary.file_size > LIMIT:
+            raise ValueError("Invalid GitHub CLI binary")
+        atomic(resources / ("gh-" + arch), archive.read(binary), mode=0o755)
+        atomic(resources / "GitHub-CLI-LICENSE", archive.read(f"{stem}/LICENSE"))
+
+
+def atomic(path, data, mode=None):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         try:
             f.write(data)
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
             f.flush()
             os.fsync(f.fileno())
         except BaseException:
@@ -194,7 +266,10 @@ def main(args):
         bundle(Path(args[1]), args[2:])
         return {}
     if cmd == "github":
-        return publishing_account()
+        arch = {"arm64": "arm64", "x86_64": "amd64"}[platform.machine()]
+        bundled = BUNDLE / ("gh-" + arch)
+        return publishing_account(gh=os.environ.get("VIOLET_GH_BIN") or
+                                  (str(bundled) if os.access(bundled, os.X_OK) else None))
     cli = managed(ROOT, BUNDLE, cmd == "update")
     if cmd in ("binary", "update"):
         return cli

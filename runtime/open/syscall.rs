@@ -1439,6 +1439,12 @@ impl Runtime {
             }
             "/dev/violet/events" => Kind::Events,
             "/dev/violet/sys" => Kind::Sys { pending: Vec::new() },
+            "/dev/violet/bio" => {
+                if !super::device::fp::present(self.fp) {
+                    return Done(ENODEV);
+                }
+                Kind::Bio { pending: Vec::new() }
+            }
             "/dev/violet/audio" => {
                 if !super::device::audio_present(self.audio) {
                     return Done(ENODEV);
@@ -1636,7 +1642,7 @@ impl Runtime {
             }
             // Commands are lines: a batch longer than RW_SLICE is refused
             // whole, never cut inside a line and run as two commands.
-            Kind::Sys { .. } if len > super::device::RW_SLICE => return EINVAL,
+            Kind::Sys { .. } | Kind::Bio { .. } if len > super::device::RW_SLICE => return EINVAL,
             // One call moves at most RW_SLICE: the count comes back short and
             // the app calls again, behind whatever other apps have asked for.
             _ => len.min(super::device::RW_SLICE),
@@ -1708,6 +1714,20 @@ impl Runtime {
                 }
                 if let Some(f) = self.file(i, fd) {
                     if let Kind::Sys { pending } = &mut f.borrow_mut().kind {
+                        pending.extend_from_slice(answer.as_bytes());
+                    }
+                }
+                len as i32
+            }
+            Kind::Bio { .. } => {
+                let text = String::from_utf8_lossy(&data).into_owned();
+                drop(f);
+                let mut answer = String::new();
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    answer.push_str(&super::device::fp::command(line));
+                }
+                if let Some(f) = self.file(i, fd) {
+                    if let Kind::Bio { pending } = &mut f.borrow_mut().kind {
                         pending.extend_from_slice(answer.as_bytes());
                     }
                 }

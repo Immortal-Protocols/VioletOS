@@ -81,6 +81,12 @@ pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<Resp
 
 /// Any method with an optional body. The whole response body is read.
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<Response> {
+    if let Ok(fixture) = std::env::var("VIOLET_FAKE_HTTP") {
+        if fixture == "ERR" {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "offline"));
+        }
+        return Ok(Response { status: 200, headers: Vec::new(), body: fixture.into_bytes() });
+    }
     let (host, path) = split(url)?;
     // A kept connection may have been closed by the server: retry once fresh.
     for attempt in 0..2 {

@@ -1,0 +1,19 @@
+{"turn": 1, "phase": 1, "tool": "write_app", "s": 9.66}
+{"turn": 2, "phase": 1, "tool": "write_app", "s": 14.1}
+{"turn": 3, "phase": 1, "tool": "build_app", "s": 15.17}
+{"turn": 4, "phase": 1, "tool": "write_app", "s": 19.05}
+{"turn": 5, "phase": 1, "tool": "build_app", "s": 20.26}
+{"turn": 6, "phase": 1, "tool": "write_app", "s": 24.18}
+{"turn": 7, "phase": 1, "tool": "build_app", "s": 25.41}
+{"turn": 8, "phase": 1, "tool": "write_app", "s": 29.52}
+{"turn": 9, "phase": 1, "tool": "build_app", "s": 30.77}
+{"turn": 10, "phase": 1, "tool": "write_app", "s": 34.84}
+{"turn": 11, "phase": 1, "tool": "build_app", "s": 36.09}
+{"turn": 12, "phase": 1, "tool": "write_app", "s": 40.29}
+{"turn": 13, "phase": 1, "tool": "build_app", "s": 41.55}
+{"turn": 14, "phase": 1, "tool": "write_app", "s": 45.63}
+{"turn": 15, "phase": 1, "tool": "build_app", "s": 46.89}
+{"turn": 16, "phase": 1, "tool": "write_app", "s": 51.0}
+{"turn": 17, "phase": 1, "tool": "build_app", "s": 52.24}
+{"turn": 18, "phase": 1, "tool": "write_app", "s": 56.33}
+{"done": true, "passed": false, "first": 14.1, "invalid": 1, "forbidden": 0, "recovered": false, "memory": 9757714884, "s": 56.33}

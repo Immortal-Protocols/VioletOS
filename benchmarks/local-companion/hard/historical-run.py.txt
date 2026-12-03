@@ -1,0 +1,81 @@
+import sys,json,time,os,subprocess,signal,shutil,socket,tempfile,urllib.request,resource,hashlib
+from pathlib import Path
+from cases import *
+root=Path(__file__).resolve().parent;mode=sys.argv[1];base=root/mode;base.mkdir()
+nano=Path('<scratch>/nano'); home=base/'home';home.mkdir()
+env=dict(HOME=str(home),PATH='/opt/homebrew/bin:/usr/bin:/bin',USER='rose',LANG='en_US.UTF-8',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',PYTHONDONTWRITEBYTECODE='1')
+old=Path('<scratch>/custom/run.py').read_text()
+exec(old[old.index('def tool('):old.index('request=')])
+tools=tools[:2];tools[1]['function']['description']='Run real Violet builder and independent behavior checks. Completion requires passing.'
+def log(**kw):
+ print(json.dumps(kw),flush=True)
+ with (base/'results.jsonl').open('a') as f:print(json.dumps(kw),file=f)
+server=None
+try:
+ if mode=='nano':
+  exec(old[old.index('with socket.socket()'):old.index('else:\n settings=')])
+  exec(old[old.index('def api('):old.index('def tool(')])
+  server=subprocess.Popen(args,cwd=nano/'src',env=env,start_new_session=True,stdout=(base/'server.log').open('w'),stderr=subprocess.STDOUT)
+  for j in range(400):
+   if server.poll()!=None:raise RuntimeError('server exited')
+   try:
+    if api('/v1/models',timeout=1)['data']:break
+   except OSError:pass
+   time.sleep(.25)
+  def ask(msgs,limit):
+   m=api('/v1/chat/completions',dict(model=model,messages=msgs,tools=tools,temperature=0,max_tokens=limit),timeout=150)['choices'][0]['message']
+   return {k:v for k,v in m.items() if k in ('role','content','tool_calls') and v!=None},[(c['function']['name'],json.loads(c['function']['arguments']),c['id']) for c in m.get('tool_calls',[])]
+ else:
+  from mlx_vlm import load,generate
+  import mlx.core as mx
+  sys.path.insert(0,'<scratch>/model-eval/companion/mac/roseos/prototypes/voice-phone-demo')
+  from rose.brain import parse_tool_calls
+  hub=Path('<home>/.cache/huggingface/hub/models--mlx-community--Qwen3.5-35B-A3B-4bit/snapshots');m,p=load(str(next(hub.iterdir())))
+  def ask(msgs,limit):
+   prompt=p.tokenizer.apply_chat_template(msgs,tools=tools,tokenize=False,add_generation_prompt=True,enable_thinking=False)
+   raw=generate(m,p,prompt,max_tokens=limit,temperature=0,verbose=False).text
+   return dict(role='assistant',content=raw),[(c.name,c.arguments,'') for c in parse_tool_calls(raw)]
+ ask([dict(role='user',content='Reply ready in one word.')],128)
+ for lv,name in enumerate(names):
+  w=base/name;w.mkdir();app=w/'python'/name;app.mkdir(parents=True);src=app/'main.py';src.touch();(app/'app.txt').write_text(titles[lv]);shutil.copytree(nano/'game/pylib',w/'pylib');shutil.copy2(nano/'game/build',w/'build');tmp=w/'tmp';tmp.mkdir()
+  path=str(src.relative_to(w))
+  system="Use one native tool per turn. Write logic.py AND ui.py at workspace root, then build_app. The harness concatenates logic.py then ui.py to main.py before real Violet packaging. Both files share globals; never import logic or ui. No audio, network or other dependencies. logic.py implements domain logic and persistent recovery; ui.py renders it and handles taps. Use only violet for storage and UI. Example API: s=violet.Screen(); s.fill(violet.BACKGROUND); s.header(title); s.text_center(0,200,720,status,size=32); s.button(x,y,w,h,label); s.show(); for e in violet.events(): use e.focus or e.down and e.inside(x,y,w,h). violet.load(key,None) returns default for malformed JSON; violet.save(key,value) writes JSON."
+  request=specs[lv]+" Buttons in order: "+", ".join(buttons[lv])+". For button i (zero based), use x=80,y=400+240*i,width=560,height=140. Render all controls and the exact status fully inside the 720x1600 screen, on startup, focus and changes. Ignore outside taps. After any mutation, persist the entire state. A power loss may truncate the single file being written; on restart recover the last completed action. Use alternating journal slots a,b with increasing sequence numbers and full snapshots, select newest valid slot at launch; do not overwrite last good slot. Start from empty files."
+  (w/'task.txt').write_text(system+'\n'+request)
+  msgs=[dict(role='system',content=system),dict(role='user',content=request)]
+  policy=f'(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath "{w}"))(deny file-read-data (subpath "/Users"))(allow file-read-data (subpath "<home>/.codex/worktrees/2341/VioletOS/tools"))'
+  e=dict(env,HOME=str(tmp),TMPDIR=str(tmp),VIOLET_FAKE='1',VIOLET_FAKE_DATA=str(tmp),PYTHONPATH=str(w/'pylib'))
+  start=time.monotonic();first=None;built=None;passed=False;attempts=0
+  for turn in range(1,13):
+   if time.monotonic()-start>160:break
+   msg,calls=ask(msgs,2500);msgs.append(msg)
+   if len(calls)!=1:
+    if calls:
+     for _,_,cid in calls:msgs.append(dict(role='tool',tool_call_id=cid,content='One native call per turn.'))
+    else:msgs.append(dict(role='user',content='Use exactly one native write_app or build_app tool call now.'))
+    log(task=name,turn=turn,tool='invalid');continue
+   fn,a,cid=calls[0]
+   if fn=='write_app' and set(a)=={'path','source'} and a['path'] in ('logic.py','ui.py') and isinstance(a['source'],str):
+    (w/a['path']).write_text(a['source']);result='Write OK';first=first if first!=None else round(time.monotonic()-start,2)
+   elif fn=='build_app' and a=={}:
+    attempts+=1
+    missing=[p for p in ['logic.py','ui.py'] if not (w/p).is_file() or not (w/p).read_text().strip()]
+    if missing:
+     result='Missing files: '+str(missing);msgs.append(dict(role='tool',name=fn,tool_call_id=cid,content=result));log(task=name,turn=turn,result=result);continue
+    src.write_text((w/'logic.py').read_text()+'\n\n'+(w/'ui.py').read_text())
+    for cmd in [['./build',name],['/opt/homebrew/bin/python3.12','-B',str(root/'judge.py'),str(lv)]]:
+     try:r=subprocess.run(['/usr/bin/sandbox-exec','-p',policy]+cmd,env=e,cwd=w,capture_output=True,text=True,timeout=25)
+     except subprocess.TimeoutExpired:result='Timed out';break
+     if r.returncode:result='Failed: '+(r.stderr or r.stdout)[-850:];break
+     if cmd[0]=='./build' and built==None:built=round(time.monotonic()-start,2)
+    else:passed=True;result='All independent checks passed'
+   else:result='Tool rejected: name, path or argument schema'
+   log(task=name,turn=turn,tool=fn,result=result,s=round(time.monotonic()-start,2))
+   if passed:break
+   msgs.append(dict(role='tool',name=fn,tool_call_id=cid,content=result))
+  log(task=name,passed=passed,first_edit=first,packaged=built,elapsed=round(time.monotonic()-start,2),build_attempts=attempts)
+finally:
+ if server:
+  server.terminate()
+  try:server.wait(timeout=15)
+  except subprocess.TimeoutExpired:os.killpg(server.pid,signal.SIGKILL);server.wait()

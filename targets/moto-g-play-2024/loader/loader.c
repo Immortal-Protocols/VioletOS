@@ -43,6 +43,8 @@ typedef unsigned char u8;
 #define NET_SIZE     0x0024d000ul
 #define ROOT_KEY_PA  0xc5013000ul
 #define APPS_PA      0xd0000000ul
+#define FP_TA_PA     0xf2000000ul
+#define FP_SHM_PA    0xf2400000ul
 
 struct pstore_buf { volatile u32 sig, start, size; volatile u8 data[]; };
 static u32 pstore_len;
@@ -298,6 +300,9 @@ static void el1_main(u64 unused) {
 #endif
 #ifdef FOGONA_DAILY_AUDIO
     inv_range(0xc6940000ul, 0xc6980000ul);
+#endif
+#ifdef FOGONA_FP_SERVICE
+    inv_range(FP_TA_PA, FP_SHM_PA + 0x00800000ul);
 #endif
 #ifdef FOGONA_GPU
     inv_range(0xf103f000ul, 0xf1040000ul);
@@ -644,22 +649,23 @@ static void fogona_probe_touch_spi(void) {
 
 #ifdef FOGONA_COMBINED_FIRMWARE
 /* APPS_PA is populated with initfs later. Wipe all temporary firmware first. */
-static void boot_paged_modem(void) {
-    const u64 bytes = modem_blob_end - modem_blob;
+static void boot_paged_dsp(const u8 *blob, const u8 *blob_end,
+                           void (*boot)(const u8 *, u64, void (*)(const char *, u64))) {
+    const u64 bytes = blob_end - blob;
     if (bytes < 8) return;
-    const u32 *header = (const u32 *)modem_blob;
+    const u32 *header = (const u32 *)blob;
     const u64 size = header[0], unique = header[1], count = (size + 4095) / 4096;
     const u64 page_offset = (8 + 2 * count + 7) & ~7ul;
     if (!size || size > 0x4000000 || !unique || unique > count ||
         page_offset + 4096 * unique != bytes) return;
-    const unsigned short *indices = (const unsigned short *)(modem_blob + 8);
-    const u8 *pages = modem_blob + page_offset;
+    const unsigned short *indices = (const unsigned short *)(blob + 8);
+    const u8 *pages = blob + page_offset;
     for (u64 i = 0; i < count; ++i) if (indices[i] >= unique) return;
     for (u64 i = 0; i < count; ++i) {
         const u64 left = size - i * 4096;
         fast_copy(APPS_PA + i * 4096, pages + 4096ul * indices[i], left < 4096 ? left : 4096);
     }
-    fogona_modem_boot((const u8 *)APPS_PA, size, logx);
+    boot((const u8 *)APPS_PA, size, logx);
     fast_zero(APPS_PA, size);
 }
 #endif
@@ -692,8 +698,9 @@ static int fogona_tsens_mc(u32 sensor, int *out_mc) {
     for (u32 tries = 0; tries < 16u; tries++) {
         u32 v = mmio_r32(0x04411000ul + 0xa0ul + 4ul * sensor);
         if (v & (1u << 21)) {
-            int raw = (int)(v & 0x3ffu);
-            if (raw & 0x200) raw -= 0x400;
+            /* LAST_TEMP is bits 11:0, signed, in tenths of a degree. */
+            int raw = (int)(v & 0xfffu);
+            if (raw & 0x800) raw -= 0x1000;
             *out_mc = raw * 100;
             return 1;
         }
@@ -740,13 +747,17 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 #endif
 #endif
     fogona_probe_touch_spi();
+#ifdef FOGONA_FP_PROBE
+    extern void fogona_fp_probe(void (*)(const char *), void (*)(const char *, u64));
+    fogona_fp_probe(log, logx);
+#endif
     if (fdt >= img0 && fdt < img1) {
         logx("modem: boot image overlaps FDT ", fdt);
     } else {
 #ifdef FOGONA_WLAN_LOADER
         if (img0 == 0x40000000ul && fg_wlan_prepare((u8 *)fdt, logx))
 #ifdef FOGONA_COMBINED_FIRMWARE
-            boot_paged_modem();
+            boot_paged_dsp(modem_blob, modem_blob_end, fogona_modem_boot);
 #else
             fogona_modem_boot(modem_blob, modem_blob_end - modem_blob, logx);
 #endif
@@ -770,7 +781,11 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     extern void fogona_audio_boot(const u8 *, u64, void (*)(const char *, u64));
     if (img0 == 0x40000000ul && img1 <= 0x4ab00000ul &&
         !(fdt >= img0 && fdt < img1) && !(fdt >= 0x53800000ul && fdt < 0x55600000ul))
+#ifdef FOGONA_COMBINED_FIRMWARE
+        boot_paged_dsp(audio_blob, audio_blob_end, fogona_audio_boot);
+#else
         fogona_audio_boot(audio_blob, audio_blob_end - audio_blob, logx);
+#endif
 #endif
     /* Clear live MDSS framebuffer (720x1600 BGRA8888) with a visible Violet boot banner. */
     volatile u32 *fb32 = (volatile u32 *)0x5c000000ul;
@@ -817,6 +832,44 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     fast_copy(APPS_PA, initfs_cpio, initfs_len);
     fast_zero(APPS_PA + initfs_len, 4096ul);
     apps_end = (APPS_PA + initfs_len + 4096ul + 63ul) & ~63ul;
+#ifdef FOGONA_FP_SERVICE
+    {
+        extern const u8 fp_fpc_ta_blob[], fp_fpc_ta_blob_end[];
+        u64 ta_len = (u64)(fp_fpc_ta_blob_end - fp_fpc_ta_blob);
+        if (ta_len >= 8ul && rd(fp_fpc_ta_blob, 4) == 0x5a545046u) { /* "FPTZ" zero-run packed */
+            u64 orig = rd(fp_fpc_ta_blob + 4, 4);
+            u64 pos = 8ul, out = 0ul;
+            while (pos + 4ul <= ta_len && orig <= 0x00400000ul) {
+                u32 tag = (u32)rd(fp_fpc_ta_blob + pos, 4);
+                pos += 4ul;
+                if (tag & 0x80000000u) {
+                    u64 z = tag & 0x7fffffffu;
+                    if (z > orig - out) break;
+                    fast_zero(FP_TA_PA + out, z);
+                    out += z;
+                } else {
+                    u64 l = tag;
+                    u64 padded = (l + 3ul) & ~3ul;
+                    if (l > orig - out || padded > ta_len - pos) break;
+                    fast_copy(FP_TA_PA + out, fp_fpc_ta_blob + pos, l);
+                    pos += padded;
+                    out += l;
+                }
+            }
+            logx("loader: fp_ta     ", out);
+            if (out < 0x00400000ul)
+                fast_zero(FP_TA_PA + out, 4096ul < (0x00400000ul - out) ? 4096ul : (0x00400000ul - out));
+        } else {
+            logx("loader: fp_ta     ", ta_len);
+            if (ta_len <= 0x00400000ul) {
+                fast_copy(FP_TA_PA, fp_fpc_ta_blob, ta_len);
+                if (ta_len < 0x00400000ul)
+                    fast_zero(FP_TA_PA + ta_len, 4096ul < (0x00400000ul - ta_len) ? 4096ul : (0x00400000ul - ta_len));
+            }
+        }
+        fast_zero(FP_SHM_PA, 0x00800000ul);
+    }
+#endif
 
     /* 3. Load seL4 kernel ELF PT_LOAD segments at 0xc0000000. */
     struct phdr ph;

@@ -1,0 +1,10 @@
+{"ok": true, "name": "tunebox", "title": "Tunebox", "path": "/private/tmp/violet-terra-baseline-roaikraw/tunebox/target/python/tunebox", "bytes": 3016, "seconds": 0.0, "language": "python", "check": "ran to the end of its check taps"}
+
+test_draw_shows_title_and_transport (test_tunebox.TuneboxTests.test_draw_shows_title_and_transport) ... ok
+test_pcm_is_stereo_distinct_and_non_silent (test_tunebox.TuneboxTests.test_pcm_is_stereo_distinct_and_non_silent) ... ok
+test_transport_pause_and_selection (test_tunebox.TuneboxTests.test_transport_pause_and_selection) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.004s
+
+OK

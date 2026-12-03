@@ -8,6 +8,9 @@ GH_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
 
 
 def find_gh(path=None):
+    bundled = os.environ.get("VIOLET_GH_BIN")
+    if bundled and os.path.isabs(bundled) and os.path.isfile(bundled) and os.access(bundled, os.X_OK):
+        return bundled
     return shutil.which("gh", path=os.pathsep.join([path or os.environ.get("PATH", ""), *GH_DIRS]))
 
 

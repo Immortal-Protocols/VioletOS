@@ -43,6 +43,8 @@ pub enum Kind {
     Bluetooth { client: u8 },
     Events,
     Sys { pending: Vec<u8> },
+    /// Biometrics control & status (/dev/violet/bio; Sentinel `biometrics` cap).
+    Bio { pending: Vec<u8> },
     Log,
     Null,
     Random,
@@ -372,6 +374,138 @@ pub mod camera {
             ));
         }
         (h, frame)
+    }
+}
+
+/// Shared state/command pages for the isolated Fingerprint service (ID 30).
+pub mod fp {
+    use alloc::string::String;
+    use core::sync::atomic::{fence, AtomicU32, Ordering};
+
+    const STATE_PAGE: *const u32 = 0x0912_1000 as *const u32;
+    const CMD_PAGE: *mut u32 = 0x091c_0000 as *mut u32;
+    const MAGIC: u32 = 0x3130_5046; // "FP01"
+    static CMD_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    #[inline(always)]
+    fn get(i: usize) -> u32 {
+        unsafe { STATE_PAGE.add(i).read_volatile() }
+    }
+
+    pub fn present(mapped: bool) -> bool {
+        mapped && get(0) == MAGIC
+    }
+
+    pub fn touch_seq() -> u32 {
+        let s = get(5);
+        fence(Ordering::Acquire);
+        s
+    }
+
+    pub fn touch_down() -> bool {
+        get(4) != 0
+    }
+
+    pub fn gesture() -> (u32, u32) {
+        (get(6), get(7))
+    }
+
+    pub fn send_cmd(op: u32, arg: u32) {
+        unsafe {
+            CMD_PAGE.add(1).write_volatile(op);
+            CMD_PAGE.add(2).write_volatile(arg);
+            fence(Ordering::Release);
+            let next = CMD_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            CMD_PAGE.add(0).write_volatile(next);
+            fence(Ordering::Release);
+        }
+    }
+
+    fn state_name(s: u32) -> &'static str {
+        match s {
+            0 => "off",
+            1 => "init",
+            2 => "wakeup",
+            3 => "touched",
+            4 => "enrolling",
+            5 => "identifying",
+            6 => "sleep",
+            7 => "error",
+            _ => "unknown",
+        }
+    }
+
+    fn op_status_name(s: u32) -> &'static str {
+        match s {
+            0 => "idle",
+            1 => "wait_finger",
+            2 => "progress",
+            3 => "done",
+            4 => "match",
+            5 => "nomatch",
+            6 => "bad_quality",
+            7 => "canceled",
+            8 => "error",
+            _ => "unknown",
+        }
+    }
+
+    pub fn status_line() -> String {
+        fence(Ordering::Acquire);
+        let state = state_name(get(1));
+        let hwid = get(2);
+        let gpio83 = get(3);
+        let touch = get(4);
+        let touch_seq = get(5);
+        let gesture = get(6);
+        let hold_ms = get(7);
+        let cnt = (get(8) as usize).min(5);
+        let mut ids = String::new();
+        for i in 0..cnt {
+            if i > 0 {
+                ids.push(',');
+            }
+            let _ = core::fmt::write(&mut ids, format_args!("{}", get(9 + i)));
+        }
+        if ids.is_empty() {
+            ids.push('-');
+        }
+        let op_kind = get(15);
+        let op_st = op_status_name(get(16));
+        let rem = get(17);
+        let steps = get(18);
+        let last_id = get(19);
+        let score = get(20);
+        let db_bytes = get(21);
+        let saved = get(22);
+        let err = get(23);
+        let km = get(25);
+        let hat = get(26);
+        let event_seq = get(27);
+        alloc::format!(
+            "ready=1 hwid=0x{:x} state={} gpio83={} touch={} touch_seq={} gesture={} hold_ms={} enrolled={} ids={} op={} op_status={} rem={} steps={} last_id={} score={} db_bytes={} saved={} km={} hat={} event_seq={} err=0x{:x}\n",
+            hwid, state, gpio83, touch, touch_seq, gesture, hold_ms, cnt, ids,
+            op_kind, op_st, rem, steps, last_id, score, db_bytes, saved, km, hat, event_seq, err
+        )
+    }
+
+    pub fn command(line: &str) -> String {
+        let mut w = line.split_whitespace();
+        match (w.next(), w.next()) {
+            (Some("status"), None) => status_line(),
+            (Some("wakeup"), None) => { send_cmd(1, 0); String::from("ok\n") }
+            (Some("enrol"), Some("start")) => { send_cmd(2, 0); String::from("ok\n") }
+            (Some("enrol"), Some("cancel")) => { send_cmd(3, 0); String::from("ok\n") }
+            (Some("identify"), Some("start")) => { send_cmd(4, 0); String::from("ok\n") }
+            (Some("identify"), Some("stop")) => { send_cmd(5, 0); String::from("ok\n") }
+            (Some("delete"), Some("all")) => { send_cmd(7, 0); String::from("ok\n") }
+            (Some("delete"), Some(id_s)) => match id_s.parse::<u32>() {
+                Ok(id) if id != 0 => { send_cmd(6, id); String::from("ok\n") }
+                _ => String::from("error invalid id\n"),
+            },
+            (Some("sleep"), None) => { send_cmd(8, 0); String::from("ok\n") }
+            _ => String::from("error unknown bio command\n"),
+        }
     }
 }
 
@@ -1219,7 +1353,7 @@ impl Runtime {
                 }
             }
             Kind::Epoll { .. } => 0,
-            Kind::Sys { pending } => 4 | (!pending.is_empty()) as u32,
+            Kind::Sys { pending } | Kind::Bio { pending } => 4 | (!pending.is_empty()) as u32,
             _ => 5,
         }
     }
@@ -1340,7 +1474,7 @@ impl Runtime {
                 }
                 v
             }
-            Kind::Sys { pending } => {
+            Kind::Sys { pending } | Kind::Bio { pending } => {
                 if pending.is_empty() {
                     return 0;
                 }

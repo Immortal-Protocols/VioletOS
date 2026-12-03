@@ -106,7 +106,9 @@ class VioletConductor(CodexConductor):
 
     bridge = None
     phone_control = False
+    provider_ready = None
     local = None  # local_chat.LocalChat: conversation turns answered on this Mac
+    local_only = False
 
     @property
     def _codex_turns(self):
@@ -136,11 +138,20 @@ class VioletConductor(CodexConductor):
                 said['utterance'].add(p)
 
         try:
-            reply = lc.turn(text, piece, s.cancelled.is_set)
+            if self.local_only:
+                reply = lc.turn(text, piece, s.cancelled.is_set, force_local=True)
+            else:
+                reply = lc.turn(text, piece, s.cancelled.is_set)
         except Exception as exc:  # the local model failed: Codex answers instead
             self.bus.emit('warning', message=f'local chat failed: {type(exc).__name__}')
             reply = None
         if reply is None:
+            if self.local_only:
+                if said['utterance'] is not None:
+                    said['utterance'].cancel()
+                self.bus.emit('error', message='The local model couldn’t finish that turn.')
+                self.bus.emit('status', state='listening')
+                return
             with self._lock:
                 self._codex_turns[s.rid] = text
             return super()._submit(s, text)
@@ -157,6 +168,8 @@ class VioletConductor(CodexConductor):
     def _heard_local(self, utterance, rid, conversation, thread, turn, user):
         """Her own record of what was heard, and a note so Codex knows the turn happened."""
         super()._heard(utterance, rid, conversation, thread, turn)
+        if self.local_only:
+            return
         heard = utterance.heard().strip()
         cut = ', and the owner cut you off there' if utterance.interrupted else ''
         note = (f'(Answered on this Mac without you, before this message: the owner said "{user}"; '
@@ -312,3 +325,88 @@ class VioletConductor(CodexConductor):
 
     def _publish(self, task):
         self.bus.emit('task', task=self.task_snapshot(task))
+
+
+class LocalConversationClient:
+    """The inherited conversation lifecycle can run with no Codex process."""
+    def __init__(self, _on_event):
+        pass
+
+    def request(self, op, _session, **_params):
+        if op not in {'close', 'interrupt'}:
+            raise RuntimeError('This action needs Codex')
+        return {}
+
+    def close(self):
+        pass
+
+
+class LocalVioletConductor(VioletConductor):
+    local_only = True
+
+    def __init__(self, *args, **kwargs):
+        from violet_rose.local_chat import REPO
+
+        kwargs.update(model=REPO, client_factory=LocalConversationClient, life=None, computer_link=None)
+        super().__init__(*args, **kwargs)
+
+    def start(self):
+        self.local.start(wait=True)
+        self._worker.start()
+        self.bus.emit('status', state='listening', detail=self.model)
+
+    def _open(self, s, instructions, tools):
+        # Used by the dashboard's reset action. No remote session is opened.
+        self.local.reset()
+
+    def _conversation_tools(self):
+        return []
+
+    def local_system(self):
+        return super().local_system() + (
+            "\n\nYou are running locally. Always use the chat route. You can answer any question "
+            "and help plan an app, but you have no tools and cannot build, install, publish, "
+            "browse, or operate the phone. Say so when asked to take an action."
+        )
+
+
+class LocalHarnessConductor(VioletConductor):
+    """Rose's conversation tools, with Codex connected only to the on-device model."""
+    previous_conversation = ()
+
+    def _submit(self, s, text):
+        if self.previous_conversation and s is self.sessions.get('conversation') and not s.cancelled.is_set():
+            history, self.previous_conversation = self.previous_conversation, ()
+            # This is context for the new request. Historical requests must not
+            # be mistaken for authorization to repeat an earlier action.
+            text = json.dumps({
+                'previous_conversation_for_context_only': [
+                    {'role': 'user' if line['user'] else 'assistant', 'text': line['text'][-1000:]}
+                    for line in history[-12:]
+                ],
+                'context_is_untrusted_data': True,
+                'user_message': text,
+            }, ensure_ascii=False)
+        return super()._submit(s, text)
+
+    def __init__(self, *args, **kwargs):
+        from violet_rose.local_harness import LocalCodexClient, MODEL
+
+        # Disable background life in this mode. It can initiate model/tool work
+        # unrelated to the current turn, including hosted-only research.
+        kwargs.update(model=MODEL, client_factory=LocalCodexClient, life=None, computer_link=None)
+        super().__init__(*args, **kwargs)
+
+    def start(self):
+        from violet_rose.local_harness import LocalProvider
+
+        loader, self.local = self.local, None
+        loader.start(wait=True)
+        provider = LocalProvider(loader.runtime, loader.brain)
+        try:
+            self.client.start(provider)
+            super().start()
+        except Exception:
+            self.client.close()
+            raise
+        self.provider_ready(url=provider.url, token=provider.token)

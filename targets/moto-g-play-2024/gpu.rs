@@ -3,7 +3,7 @@
 //!
 //! Takes over the active SQE + RB0 + kgsl-smmu CB0 initialized by the boot
 //! loader (`targets/moto-g-play-2024/loader/gpu.c`) via `FgGpuHandoff` at
-//! `0xf103_f000`, manages a 32 MiB 1:1 IOVA GEM BO pool (`0xf200_0000..0xf400_0000`),
+//! `0xf103_f000`, manages a 20 MiB 1:1 IOVA GEM BO pool (`0xf2c0_0000..0xf400_0000`),
 //! validates IB1 bounds against allocated BOs, submits PM4 indirect buffers
 //! through RB0, and synchronizes fences via `CACHE_FLUSH_TS` + GIC SPI 209.
 
@@ -22,7 +22,7 @@ const GPU_SLOT_IRQ: u32 = 2;
 
 /// Physical address layout shared 1:1 with kgsl-smmu CB0.
 const DRAM_PA_BASE: u32 = 0xf100_0000;
-const DRAM_SIZE: u32 = 0x0300_0000; // 48 MiB (0xf100_0000..0xf400_0000)
+const DRAM_SIZE: u32 = 0x0300_0000; // 48 MiB (0xf100_0000..0xf400_0000), less Fingerprint's 0xf200_0000..0xf2c0_0000
 const RB_PA: u32 = 0xf102_0000;
 const RB_DWORDS: u32 = 8192;
 const RB_MASK: u32 = RB_DWORDS - 1;
@@ -31,8 +31,10 @@ const CCU_TS_PA: u32 = 0xf102_8048;
 const HANDOFF_PA: u32 = 0xf103_f000;
 const HANDOFF_MAGIC: u32 = 0x4750_5531; // "GPU1"
 
-/// 32 MiB GEM BO pool mapped 1:1 in CB0 (`0xf200_0000..0xf3ff_ffff`).
-const GEM_POOL_PA: u32 = 0xf200_0000;
+/// 20 MiB GEM BO pool mapped 1:1 in CB0 (`0xf2c0_0000..0xf3ff_ffff`). The
+/// 12 MiB below it (`0xf200_0000..0xf2bf_ffff`) is the Fingerprint service's
+/// TA and SHMBridge (fogona_supervisor.h): neither this service nor CB0 maps it.
+const GEM_POOL_PA: u32 = 0xf2c0_0000;
 const GEM_POOL_END: u32 = 0xf400_0000;
 const PAGE_SIZE: u32 = 4096;
 const MAX_BOS: usize = 64;

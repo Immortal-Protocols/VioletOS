@@ -386,6 +386,9 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
         l3_gpu0[p] = pa | attr;
     }
     for (uint32_t b = 1u; b < 24u; ++b) {
+        /* 0xf2000000..0xf2bfffff is the Fingerprint service's TA and SHMBridge
+         * (fogona_supervisor.h FG_PA_FP_TA, FG_PA_FP_SHM): the GPU has no mapping of it. */
+        if (b >= 8u && b < 14u) continue;
         uint64_t pa = 0xf1000000ull + ((uint64_t)b << 21);
         l2_gpu[gpu_l2_idx + b] = pa | blk_rw;
     }

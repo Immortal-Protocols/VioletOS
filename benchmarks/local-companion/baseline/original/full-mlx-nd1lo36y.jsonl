@@ -1,0 +1,12 @@
+{"turn": 1, "phase": 1, "tool": "write_app", "s": 12.78}
+{"turn": 2, "phase": 1, "tool": "build_app", "s": 14.13}
+{"turn": 3, "phase": 1, "tool": "write_app", "s": 17.69}
+{"turn": 4, "phase": 1, "tool": "build_app", "s": 19.28}
+{"turn": 5, "phase": 1, "tool": "write_app", "s": 23.79}
+{"turn": 6, "phase": 1, "tool": "build_app", "s": 25.74}
+{"turn": 7, "phase": 1, "tool": "write_app", "s": 30.62}
+{"turn": 8, "phase": 1, "tool": "build_app", "s": 32.95}
+{"turn": 9, "phase": 1, "tool": "write_app", "s": 38.23}
+{"turn": 10, "phase": 1, "tool": "build_app", "s": 41.04}
+{"turn": 11, "phase": 1, "tool": "write_app", "s": 46.78}
+{"turn": 12, "phase": 1, "tool": "build_app", "s": 50.03}

@@ -16,6 +16,7 @@ struct Saved: Codable {
     var name: String?    // what the user calls the agent; "Violet" when unset
     var voice: String?   // the RoseOS (Phonon) voice
     var backend: String? // "rose" (default) or "bro" (pixel-voice)
+    var phonesWithFirstApp: Set<String>?
 }
 
 enum Store {
@@ -26,43 +27,65 @@ enum Store {
         return p.isEmpty ? "identity" : "identity-\(p)"
     }
 
-    static func load() -> Saved {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                kSecAttrService as String: service,
-                                kSecAttrAccount as String: account,
-                                kSecReturnData as String: true]
-        var out: AnyObject?
-        let result = SecItemCopyMatching(q as CFDictionary, &out)
-        if result == errSecSuccess, let d = out as? Data,
-           var s = try? JSONDecoder().decode(Saved.self, from: d) {
-            let legacy = "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh"
-            let migrated = s.phones.indices.filter { s.phones[$0].relay == legacy }
-            for index in migrated {
-                s.phones[index].relay = AgentModel.productionRelay
-            }
-            if !migrated.isEmpty { save(s) }
-            return s
-        }
-        let fresh = Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
-        // A different build may need Keychain approval to read an existing
-        // pairing. Preserve it if the lookup fails or its data cannot decode.
-        if result == errSecItemNotFound { save(fresh) }
-        return fresh
+    // The login keychain uses legacy access controls. Disable their prompts
+    // before any companion keychain access, including the Shield signer.
+    private static let noninteractive = SecKeychainSetUserInteractionAllowed(false) == errSecSuccess
+    static let initial = load()
+
+    private static var item: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: account]
     }
 
-    static func save(_ s: Saved) {
-        guard let d = try? JSONEncoder().encode(s) else { return }
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                kSecAttrService as String: service,
-                                kSecAttrAccount as String: account]
-        let update: [String: Any] = [kSecValueData as String: d]
-        if SecItemUpdate(q as CFDictionary, update as CFDictionary) == errSecItemNotFound {
-            var add = q
-            add[kSecValueData as String] = d
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            add[kSecAttrLabel as String] = "Violet Agent pairing keys"
-            SecItemAdd(add as CFDictionary, nil)
+    private static func load() -> Saved? {
+        guard noninteractive else { return nil }
+        var query = item
+        query[kSecReturnData as String] = true
+        var out: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        if status == errSecItemNotFound {
+            let fresh = Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
+            // Add only. A concurrent launch may already have created the item.
+            let added = add(fresh)
+            if added == errSecSuccess { return fresh }
+            guard added == errSecDuplicateItem,
+                  SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess else { return nil }
+        } else if status != errSecSuccess {
+            return nil
         }
+        guard let data = out as? Data, var saved = try? JSONDecoder().decode(Saved.self, from: data) else {
+            return nil
+        }
+        let legacy = "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh"
+        let migrated = saved.phones.indices.filter { saved.phones[$0].relay == legacy }
+        for index in migrated {
+            saved.phones[index].relay = AgentModel.productionRelay
+        }
+        if !migrated.isEmpty { update(saved) }
+        return saved
+    }
+
+    static func save(_ saved: Saved) {
+        guard initial != nil else { return }
+        if update(saved) == errSecItemNotFound { add(saved) }
+    }
+
+    @discardableResult
+    private static func update(_ saved: Saved) -> OSStatus {
+        guard let data = try? JSONEncoder().encode(saved) else { return errSecParam }
+        let values = [kSecValueData as String: data]
+        return SecItemUpdate(item as CFDictionary, values as CFDictionary)
+    }
+
+    @discardableResult
+    private static func add(_ saved: Saved) -> OSStatus {
+        guard let data = try? JSONEncoder().encode(saved) else { return errSecParam }
+        var attributes = item
+        attributes[kSecValueData as String] = data
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        attributes[kSecAttrLabel as String] = "Violet Agent pairing keys"
+        return SecItemAdd(attributes as CFDictionary, nil)
     }
 
     static func identity(_ s: Saved) -> Curve25519.Signing.PrivateKey {

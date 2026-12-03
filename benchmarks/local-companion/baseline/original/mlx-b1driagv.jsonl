@@ -1,0 +1,9 @@
+{"turn": 1, "phase": 1, "tool": "write", "sec": 15.54}
+{"turn": 2, "phase": 1, "tool": "build", "sec": 16.09}
+{"turn": 3, "phase": 1, "tool": "write", "sec": 17.4}
+{"turn": 4, "phase": 1, "tool": "build", "sec": 18.02}
+{"turn": 5, "phase": 1, "tool": "install", "sec": 18.71}
+{"turn": 6, "phase": 2, "tool": "write", "sec": 20.23}
+{"turn": 7, "phase": 2, "tool": "build", "sec": 21.05}
+{"turn": 8, "phase": 2, "tool": "install", "sec": 21.97}
+{"done": true, "passed": true, "first": 15.54, "valid_calls": 8, "recovered": true, "memory": {"mlx_peak_bytes": 21336717252, "maxrss_bytes": 7309836288}, "sec": 21.97}

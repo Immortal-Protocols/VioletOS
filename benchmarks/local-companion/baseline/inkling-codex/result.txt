@@ -1,0 +1,1 @@
+Inkling IQ4_NL, local llama.cpp b12929, Codex CLI custom Responses provider, 32768 context, low effort, test profile without credentials. CLI stream interrupted at approximately 14m25s. No final model-authored tests. Independently rebuilt final app and verified real Violet fake-screen score progression and persistent best score. No live install.

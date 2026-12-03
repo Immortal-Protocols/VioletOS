@@ -126,69 +126,55 @@ struct NameField: View {
 
 struct ContentView: View {
     @EnvironmentObject var model: AgentModel
+    @ObservedObject private var accounts = CompanionAccounts.shared
+    @State private var setupVisible = true
     @State private var typed = ""
+    @State private var advancedOptions = false
+    @State private var workspaceError = false
+    @FocusState private var composerFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(model.agentName).font(.largeTitle.bold())
+                VioletTitleMark()
+                Text(model.agentName).font(.title3.weight(.semibold))
                 Spacer()
                 NameField()
+                Button("Advanced Options…", systemImage: "slider.horizontal.3") {
+                    advancedOptions.toggle()
+                }
+                .sheet(isPresented: $advancedOptions) {
+                    AgentModalPanel(title: "Advanced Options") {
+                        AdvancedAgentOptions().environmentObject(model)
+                    }
+                }
                 if model.phone != nil {
-                    Button("Unpair") { model.unpair() }
-                } else {
-                    Button("Pair a phone…") { model.scanning = true }.buttonStyle(.borderedProminent)
+                    Button("Unpair", action: model.unpair)
                 }
             }
-            VStack(alignment: .leading, spacing: 6) {
-                if let p = model.phone {
-                    Pill(ok: model.online, text: model.online ? "\(p.name) is connected" : "Waiting for \(p.name)…")
-                } else {
-                    Pill(ok: false, text: "No phone paired")
-                    if model.localReady {
-                        Text("In the emulator, open Violet Agent and click Connect to this Mac.")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Pill(ok: model.relayUp, text: model.relayUp ? "Relay connected" : "Relay not connected")
-                if model.online {
-                    if model.phone?.relay == LocalCompanion.relay {
-                        Pill(ok: true, text: "Local emulator connection")
-                    } else {
-                        Pill(ok: model.directPath != nil, text: model.directPath.map { "Direct path to the phone (\($0))" } ?? "Through the relay (no direct path)")
-                    }
-                }
-                HStack {
-                    Text("Voice Backend").font(.callout).foregroundStyle(.secondary)
-                    Picker("Voice Backend", selection: Binding(
-                        get: { model.backendKind },
-                        set: { model.setBackend($0) }
-                    )) {
-                        ForEach(AgentBackendKind.allCases) { kind in
-                            Text(kind.label).tag(kind)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                }
-                Pill(ok: model.speechState.contains("is listening"), text: model.speechState)
-                if let url = model.dashboard.flatMap(URL.init(string:)) {
-                    Link("Rose's dashboard: her life, journal, tasks and transcripts", destination: url).font(.callout)
-                }
-                Pill(ok: model.codexState.hasPrefix("Builder ready"), text: model.codexState)
-                if model.codexSignIn == .required || model.codexSignIn == .inTerminal {
-                    Button(model.codexSignIn == .inTerminal ? "Restart sign-in…" : "Sign in with ChatGPT…",
-                           action: model.signInToCodex)
-                }
-                Pill(ok: model.workspaceState.hasPrefix("App workspace ready"), text: model.workspaceState)
-                if let t = model.lastTiming { Pill(ok: true, text: t) }
-            }
-            .padding(14)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+            Divider()
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 15) {
+                        Group {
+                            if model.hasMadeFirstApp {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("Do more with your apps")
+                                        .font(.headline)
+                                        .accessibilityAddTraits(.isHeader)
+                                    GitHubSharingCard()
+                                }
+                            } else {
+                                AgentSetupView { idea in
+                                    typed = idea
+                                    composerFocused = true
+                                }
+                            }
+                        }
+                        .onScrollVisibilityChange(threshold: 0.001) { visible in
+                            setupVisible = visible
+                        }
                         ForEach(model.lines) { l in
                             Text(l.text)
                                 .padding(10)
@@ -201,18 +187,74 @@ struct ContentView: View {
                         }
                     }
                 }
+                .overlay(alignment: .top) {
+                    if !setupVisible, accounts.github.username == nil {
+                        GitHubSharingCard(pinned: true)
+                            .background(AgentGraphite.background)
+                    }
+                }
                 .onChange(of: model.lines.count) { _, _ in
                     if let last = model.lines.last { proxy.scrollTo(last.id, anchor: .bottom) }
                 }
             }
-            HStack {
-                TextField("Type to the agent", text: $typed).textFieldStyle(.roundedBorder)
+            HStack(spacing: 9) {
+                Image(systemName: "waveform")
+                    .foregroundStyle(Color.purple)
+                    .padding(7)
+                    .background(Color.purple.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                TextField(model.canCompose ? "Type to \(model.agentName)" : "Available when the models are running", text: $typed)
+                    .textFieldStyle(.plain)
+                    .disabled(!model.canCompose)
+                    .focused($composerFocused)
                     .onSubmit(send)
-                Button("Send", action: send).disabled(typed.isEmpty)
+                Button(action: send) {
+                    Label("Send", systemImage: "paperplane.fill").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AgentGraphite.accent)
+                .disabled(typed.isEmpty || !model.canCompose)
             }
-            Text("Activity: \(model.activity)").font(.caption).foregroundStyle(.secondary)
+            .padding(7)
+            .background(AgentGraphite.panel, in: RoundedRectangle(cornerRadius: 11))
+            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(AgentGraphite.rule))
+            HStack {
+                AgentModelStatusView()
+                Spacer()
+                if model.workspaceFailed {
+                    Button {
+                        workspaceError.toggle()
+                    } label: {
+                        Label("Workspace error", systemImage: "exclamationmark.circle.fill")
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.borderless)
+                    .sheet(isPresented: $workspaceError) {
+                        AgentModalPanel(title: "App workspace") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(model.workspaceState).foregroundStyle(.secondary)
+                                if model.workspaceCanRetry {
+                                    HStack {
+                                        Button("View log") { NSWorkspace.shared.open(model.setupLog("workspace-setup.log")) }
+                                        Button("Retry setup") { workspaceError = false; model.retryWorkspace() }
+                                            .buttonStyle(.borderedProminent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        .padding(22)
+        .padding(20)
+        .background(AgentGraphite.background)
+        .foregroundStyle(AgentGraphite.ink)
+        .tint(AgentGraphite.accent)
+        .environment(\.colorScheme, .dark)
+        .task { await accounts.refreshGitHub() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await accounts.refreshGitHub() }
+        }
         .sheet(isPresented: $model.scanning) {
             PairSheet().environmentObject(model)
         }
@@ -220,7 +262,7 @@ struct ContentView: View {
 
     private func send() {
         let t = typed.trimmingCharacters(in: .whitespaces)
-        guard !t.isEmpty else { return }
+        guard !t.isEmpty, model.canCompose else { return }
         typed = ""
         model.userTurn(t)
     }

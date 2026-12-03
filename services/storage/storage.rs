@@ -178,6 +178,11 @@ const MARK_SLOT: u32 = 0x4f54_414b;
 const APP_WINDOW: *mut u8 = 0x0d30_0000 as *mut u8;
 /// The page shared with Display for the passcode's requests (supervisor.c).
 const KEY_WINDOW: *mut u8 = 0x0d32_0000 as *mut u8;
+/// The 64 KiB window shared with Fingerprint alone for `.fp.db` & W-LUN 0xC4 RPMB courier (supervisor.c).
+const FP_WINDOW: *mut u8 = 0x0d35_0000 as *mut u8;
+const FINGERPRINT_COMPONENT: u32 = 30;
+#[cfg(fogona_fp_rpmb)]
+const FP_RPMB_OP: u32 = 0x5250_4d42; // "RPMB"
 const APP_WINDOW_SECTORS: usize = 128;
 /// The page Storage shares with the supervisor alone (supervisor.c
 /// STORAGE_READY; the supervisor maps it read-only): SERVING in its first
@@ -413,6 +418,71 @@ pub extern "C" fn storage_task() {
                 // Only the key block's requests (mount.rs `may`, judged as served).
                 Some(d) => {
                     if data().serve(d, window, m.arg as usize, seconds(), mount::Caller::Display) { Message::result(0) } else { Message::error(DENIED) }
+                }
+                None if had_disk => Message::error(INVALID),
+                None => Message::error(OFFLINE),
+            };
+            response.reply();
+            continue;
+        }
+        // Isolated UFS W-LUN 0xC4 RPMB courier for Fingerprint alone (KEY_PROG hard-blocked).
+        #[cfg(fogona_fp_rpmb)]
+        if badge == FINGERPRINT_COMPONENT && m.op == FP_RPMB_OP {
+            let window = unsafe { core::slice::from_raw_parts_mut(FP_WINDOW, vfsproto::WINDOW) };
+            let (rsp_half, req_half) = window.split_at_mut(32768);
+            let response = match disk.as_mut() {
+                Some(d) => match m.value {
+                    1 => match d.rpmb_init() {
+                        Ok((num_sectors, rel_wr)) => {
+                            rsp_half[0..4].copy_from_slice(&num_sectors.to_le_bytes());
+                            rsp_half[4..8].copy_from_slice(&rel_wr.to_le_bytes());
+                            rsp_half[8..12].copy_from_slice(&9u32.to_le_bytes()); // UFS_RPMB
+                            Message::result(0)
+                        }
+                        Err(()) => Message::error(INVALID),
+                    },
+                    2 => {
+                        let blk_cnt = (m.arg >> 16) as usize;
+                        let req_len = (m.arg & 0xffff) as usize;
+                        if req_len > req_half.len() {
+                            Message::error(DENIED)
+                        } else {
+                            match d.rpmb_read(blk_cnt, &req_half[..req_len], rsp_half) {
+                                Ok(n) => Message::result(n as u32),
+                                Err(()) => Message::error(DENIED),
+                            }
+                        }
+                    }
+                    3 => {
+                        let blk_cnt = (m.arg >> 16) as usize;
+                        let frames_per_op = (m.arg & 0xffff) as usize;
+                        let req_len = blk_cnt.saturating_mul(512);
+                        if req_len > req_half.len() {
+                            Message::error(DENIED)
+                        } else {
+                            let rsp_frame: &mut [u8; 512] = (&mut rsp_half[..512]).try_into().unwrap();
+                            match d.rpmb_write(blk_cnt, frames_per_op, &req_half[..req_len], rsp_frame) {
+                                Ok(n) => Message::result(n as u32),
+                                Err(()) => Message::error(DENIED),
+                            }
+                        }
+                    }
+                    _ => Message::error(DENIED),
+                },
+                None if had_disk => Message::error(INVALID),
+                None => Message::error(OFFLINE),
+            };
+            response.reply();
+            continue;
+        }
+        // Private encrypted template DB blob (`.fp.db`), from the isolated
+        // Fingerprint service alone, on its own 64 KiB window.
+        if badge == FINGERPRINT_COMPONENT && (STORAGE_APPS..STORAGE_APPS + 2).contains(&m.op) {
+            let window = unsafe { core::slice::from_raw_parts_mut(FP_WINDOW, vfsproto::WINDOW) };
+            let response = match disk.as_mut() {
+                _ if m.op != STORAGE_APPS + 1 || m.value != vfsproto::VFS => Message::error(DENIED),
+                Some(d) => {
+                    if data().serve(d, window, m.arg as usize, seconds(), mount::Caller::Fingerprint) { Message::result(0) } else { Message::error(DENIED) }
                 }
                 None if had_disk => Message::error(INVALID),
                 None => Message::error(OFFLINE),

@@ -7,12 +7,15 @@ pub mod compositor;
 pub mod device;
 pub mod faceplate;
 pub mod frame;
+#[cfg(feature = "net")]
 pub mod http;
 pub mod keyboard;
 pub mod location;
 pub mod paper;
+pub mod store;
 pub mod text;
 pub mod time;
+pub mod ui;
 pub mod wifi;
 
 pub use canvas::{mix, rgb, Canvas, Color, Rect};

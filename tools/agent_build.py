@@ -188,10 +188,6 @@ def build_python(work, name):
 
     if not Path(HOST_PYTHON).exists():
         return fail(f"Python 3.12 is not installed on this Mac ({HOST_PYTHON})\n")
-    r = subprocess.run([HOST_PYTHON, "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])", str(check_script)],
-                       capture_output=True, text=True)
-    if r.returncode:
-        return fail(r.stderr)
     data = out_dir / f"check-data-{name}"
     shutil.rmtree(data, ignore_errors=True)
     data.mkdir()
@@ -199,8 +195,15 @@ def build_python(work, name):
                VIOLET_FAKE_SCREEN=str(out_dir / f"{name}.ppm"), PYTHONPATH=str(work / "pylib"),
                PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(work / "target/tmp"))
     (work / "target/tmp").mkdir(parents=True, exist_ok=True)
+    # Single-process AST check + fake-screen smoke run (avoids double interpreter startup).
+    runner = (
+        "import ast, runpy, sys\n"
+        "p = sys.argv[1]\n"
+        "ast.parse(open(p).read(), p)\n"
+        "runpy.run_path(p, run_name='__main__')\n"
+    )
     try:
-        r = subprocess.run([HOST_PYTHON, str(check_script)], cwd=data, env=env, capture_output=True, text=True,
+        r = subprocess.run([HOST_PYTHON, "-c", runner, str(check_script)], cwd=data, env=env, capture_output=True, text=True,
                            timeout=CHECK_SECONDS)
         if r.returncode:
             return fail("The app failed its check run (a fake screen, taps across it):\n" + r.stderr)

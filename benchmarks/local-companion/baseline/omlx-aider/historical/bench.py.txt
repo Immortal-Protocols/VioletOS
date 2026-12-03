@@ -1,0 +1,42 @@
+import os,time,json,subprocess,socket,urllib.request,resource
+from pathlib import Path
+base=Path(__file__).resolve().parent; game=base/'game';model='Inkling-2-Mini-oQ4e-mtp'
+snap=next(Path('<home>/.cache/huggingface/hub/models--mlx-community--Inkling-2-Mini-oQ4e-mtp/snapshots').iterdir())
+link=base/'models'/model
+if not link.exists():link.symlink_to(snap,target_is_directory=True)
+settings=base/'settings';settings.mkdir(exist_ok=True)
+(settings/'model_settings.json').write_text(json.dumps({'version':3,'models':{model:{'mtp_enabled':True,'max_context_window':32768,'chat_template_kwargs':{'reasoning_effort':'low'}}}}))
+env=dict(HOME=str(base/'home'),PATH='/opt/homebrew/bin:/usr/bin:/bin',USER='rose',LANG='en_US.UTF-8',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',LITELLM_LOCAL_MODEL_COST_MAP='True',AIDER_ANALYTICS='false',PYTHONDONTWRITEBYTECODE='1')
+with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+url=f'http://127.0.0.1:{port}'
+server=subprocess.Popen([str(base/'runtime/oMLX.app/Contents/MacOS/omlx-cli'),'serve','--host','127.0.0.1','--port',str(port),'--base-path',str(settings),'--model-dir',str(base/'models'),'--headless','--max-concurrent-requests','1'],env=env,stdout=(base/'server.log').open('w'),stderr=subprocess.STDOUT)
+client=None
+try:
+ for i in range(500):
+  if server.poll() is not None:raise RuntimeError((base/'server.log').read_text()[-1200:])
+  try:
+   listing=json.load(urllib.request.urlopen(url+'/v1/models',timeout=1))
+   if any(x['id']==model for x in listing['data']):break
+  except OSError:pass
+  time.sleep(.25)
+ else:raise RuntimeError('Model discovery failed')
+ print('Model discovered. Starting timed Aider run.',flush=True)
+ args=[str(base/'aider-env/bin/aider'),'--model','openai/'+model,'--openai-api-base',url+'/v1','--openai-api-key','local-benchmark','--no-git','--no-analytics','--no-check-update','--no-show-model-warnings','--no-auto-lint','--no-suggest-shell-commands','--no-pretty','--yes-always','--edit-format','whole','--auto-test','--test-cmd','./check','--read','pylib/violet.py','--read','python/tally/main.py','--message-file','TASK.txt','python/tapgame/main.py','python/tapgame/app.txt','tests/test_tapgame.py']
+ env.update(VIOLET_FAKE='1',PYTHONPATH=str(game/'pylib'),NO_COLOR='1')
+ t=time.monotonic(); first=None
+ client=subprocess.Popen(args,cwd=game,env=env,stdout=(base/'aider.log').open('w'),stderr=subprocess.STDOUT)
+ while client.poll() is None:
+  if first is None and (game/'python/tapgame/main.py').stat().st_size:first=round(time.monotonic()-t,2)
+  time.sleep(.15)
+ result={'exit':client.returncode,'first_source_s':first,'total_s':round(time.monotonic()-t,2)}
+ for route in ['/admin/api/stats','/v1/models']:
+  try:
+   (base/('stats.json' if 'stats' in route else 'models.json')).write_text(json.dumps(json.load(urllib.request.urlopen(url+route,timeout=5))))
+  except OSError as e:print(route,e)
+ print(result,flush=True);(base/'timing.json').write_text(json.dumps(result))
+finally:
+ if client and client.poll() is None:client.terminate();client.wait()
+ server.terminate()
+ try:server.wait(timeout=20)
+ except subprocess.TimeoutExpired:server.kill();server.wait()
+ print('max_child_rss_bytes',resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)

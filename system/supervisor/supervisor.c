@@ -65,7 +65,7 @@ struct process {
 // Camera (25) serves the image sensors to the Open Runtime.
 enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = COUNT + 9,
        CAMERA = COUNT + 10,
-       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 6, LANE_BASE = 0x07400000,
+       USB_TRANSFER_BADGE = 14, TOTAL = CAMERA + 7, LANE_BASE = 0x07400000,
        RUNTIME_AUDIO_SLOT = 2, AUDIO_POWER_SLOT = 6, CAMERA_POWER_SLOT = 6,
        // Badges 16 and up mean faults, so Audio's and Camera's supervisor
        // requests use app identities that never hold the lifecycle endpoint.
@@ -174,13 +174,21 @@ enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_SLOT_TCB = 12,
 enum { FILES = NET + 1, OPEN_SLOT_FILES = 27, FILES_SLOT_RUNTIME = 2, FILES_SLOT_TCB = 12, FILES_RUNTIME_BADGE = 3,
        FILES_WINDOW = 0x09300000, FILES_STORAGE_WINDOW = 0x09310000, OPEN_FILES_WINDOW = 0x091b0000,
        FILES_WINDOW_PAGES = 16 };
-// Optional EL0 GPU service (30, services/gpu/), AArch64 only when built with
+// Isolated Fingerprint service (30, services/fingerprint/), AArch64 Fogona only:
+// owns FPC1520 TLMM GPIOs + uncached SHMBridge + badged QSEECOM SMC caps, persists
+// its TZ-encrypted template DB privately to Storage (/.fp.db) on a dedicated 64 KiB
+// window, and publishes status/events to Open Runtime & Supervisor USB diagnostics.
+enum { FINGERPRINT = FILES + 1, FP_SLOT_STORAGE = 5,
+       FP_CMD_VA = 0x09300000, FP_STORAGE_VA = 0x09310000, FP_STATE_VA = 0x09320000,
+       STORAGE_FP_WINDOW = 0x0d350000,
+       OPEN_FP_STATE_VA = 0x09121000, OPEN_FP_CMD_VA = 0x091c0000 };
+// Optional EL0 GPU service (31, services/gpu/), AArch64 only when built with
 // a GPU backend (Fogona --gpu-firmware). Owns GPU MMIO, SMMU CB0, and the
 // 48 MiB GPU DRAM window; Open Runtime talks to it over OPEN_SLOT_GPU + a
 // 64 KiB shared window for /dev/dri/renderD128 (drm/msm).
-enum { GPU = FILES + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
+enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
        GPU_IRQ_GIC = 209, GPU_IRQ_BADGE = 1u << 24,
-       GPU_OPEN_WINDOW = 0x09300000, OPEN_GPU_WINDOW = 0x091c0000,
+       GPU_OPEN_WINDOW = 0x09300000, OPEN_GPU_WINDOW = 0x091d0000,
        GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
@@ -386,7 +394,7 @@ static unsigned package_version(const struct package *p) {
 // below the stack at 0x13e000 (Runtime: 0x38000, under its larger stack).
 static bool own_stack(unsigned id) {
   return id == TOUCH || id == DISPLAY || id == STORAGE || id == RADIO || id == POWER ||
-         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES || id == GPU;
+         id == USB_DIAG || id == AUDIO || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES || id == FINGERPRINT || id == GPU;
 }
 static unsigned package_window(unsigned id) {
   return id == RUNTIME ? 0x38000 : id == OPEN_RT ? OPEN_WINDOW : own_stack(id) ? SERVICE_WINDOW : 0x3e000;
@@ -425,7 +433,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
   if (p->id == RADIO && p->abi == (5 | ABI_ARCH)) abi_ok = true;
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
-  allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT || p->id == FILES || p->id == GPU));
+  allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT || p->id == FILES || p->id == FINGERPRINT || p->id == GPU));
 #ifdef VIOLET_MOTO
   allowed_id |= p->id == USB_DIAG;
 #endif
@@ -534,6 +542,7 @@ static bool parse(const struct archive *a, unsigned limit) {
   procs[NET].package = found[NET];
   procs[BT].package = found[BT];
   procs[FILES].package = found[FILES];
+  procs[FINGERPRINT].package = found[FINGERPRINT];
   procs[GPU].package = found[GPU];
   return true;
 }
@@ -691,6 +700,9 @@ static void prepare_process(unsigned id) {
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
   } else if (id == BT) {
     // Its stack is the heap section's last 64 KiB (above).
+  } else if (id == FINGERPRINT) {
+    for (unsigned i = 1; i <= 4; i++)
+      private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
   } else {
     private_page(p, stack_top(id) - 2 * PAGE, 0, 0, false);
     private_page(p, stack_top(id) - PAGE, 0, 0, false);
@@ -1183,6 +1195,7 @@ static const char *title(const struct package *p) {
   if (p->id == NET) return "NETWORK BRIDGE\0";
   if (p->id == BT) return "BLUETOOTH\0\0\0\0\0\0";
   if (p->id == FILES) return "FILE BRIDGE\0\0\0\0";
+  if (p->id == FINGERPRINT) return "FINGERPRINT\0\0\0\0";
   if (p->id == GPU) return "GPU\0\0\0\0\0\0\0\0\0\0\0\0";
   if (p->id == AUDIO) return audio_name;
   if (p->id == OPEN_RT) return open_name;
@@ -1202,7 +1215,7 @@ static bool update_catalog(unsigned id, bool remove) {
   if (remove && id >= STORAGE && id <= POWER) return false;
 #endif
   bool known = (id > 0 && id < COUNT && id != PACKAGES) || id == AUDIO || id == OPEN_RT || id == CAMERA;
-  known |= id == SENTINEL || id == PROCMGR || (VM_AARCH64 && (id == NET || id == BT || id == FILES || id == GPU));
+  known |= id == SENTINEL || id == PROCMGR || (VM_AARCH64 && (id == NET || id == BT || id == FILES || id == FINGERPRINT || id == GPU));
   // The Open Runtime does not run without the Sentinel, the process manager
   // and (AArch64) the network bridge, the Bluetooth service and the file bridge (parse): they stay.
   if (remove && (id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES) && procs[OPEN_RT].package) return false;
@@ -1223,7 +1236,7 @@ static bool update_catalog(unsigned id, bool remove) {
     return false;
   unsigned count = 0, length = 0;
   for (unsigned i = 1; i < TOTAL; i++) {
-    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR && i != NET && i != BT && i != FILES && i != GPU) continue;
+    if (i >= COUNT && i != USB_DIAG && i != AUDIO && i != OPEN_RT && i != CAMERA && i != SENTINEL && i != PROCMGR && i != NET && i != BT && i != FILES && i != FINGERPRINT && i != GPU) continue;
     const struct package *p = i == id ? (remove ? 0 : inbox) : procs[i].package;
     if (!p || i == PACKAGES)
       continue;
@@ -2209,6 +2222,28 @@ static void wire(void) {
     map_shared(state_frame, &procs[CAMERA].task, 0x09320000, seL4_AllRights);
     if (procs[OPEN_RT].task.pd)
       map_shared(state_frame, &procs[OPEN_RT].task, 0x09120000, seL4_AllRights);
+  }
+  if (procs[FINGERPRINT].package) {
+    prepare_process(FINGERPRINT);
+    unsigned cmd_frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(cmd_frame, &procs[FINGERPRINT].task, FP_CMD_VA, seL4_AllRights);
+    if (procs[OPEN_RT].task.pd)
+      map_shared(cmd_frame, &procs[OPEN_RT].task, OPEN_FP_CMD_VA, seL4_AllRights);
+    unsigned state_frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(state_frame, &procs[FINGERPRINT].task, FP_STATE_VA, seL4_AllRights);
+    if (procs[OPEN_RT].task.pd)
+      map_shared(state_frame, &procs[OPEN_RT].task, OPEN_FP_STATE_VA, seL4_CanRead);
+#ifdef VIOLET_FOGONA
+    fogona_fp_attach(state_frame, cmd_frame);
+#endif
+    if (procs[STORAGE].task.pd) {
+      grant(&procs[FINGERPRINT].task, FP_SLOT_STORAGE, procs[STORAGE].ep, FINGERPRINT, false);
+      for (unsigned i = 0; i < 16; i++) {
+        unsigned win = create(ram, seL4_ARM_SmallPageObject);
+        map_shared(win, &procs[STORAGE].task, STORAGE_FP_WINDOW + i * PAGE, seL4_AllRights);
+        map_shared(win, &procs[FINGERPRINT].task, FP_STORAGE_VA + i * PAGE, seL4_AllRights);
+      }
+    }
   }
   // Display is the compositor and the trusted UI (system/compositor): it
   // samples Touch itself (it routes every touch before the Open Runtime sees
@@ -3825,6 +3860,8 @@ void root_main(seL4_BootInfo *bi) {
         // Runtime serves Storage's lane to the bridge, not the Open Runtime, when it runs.
         if (files_run())
           result |= 1u << FILES;
+        if (procs[FINGERPRINT].package)
+          result |= 1u << FINGERPRINT;
       } else if (badge == PACKAGES && op == GET && key == 9 && val < COUNT) {
         error = 0;
         if (procs[val].package && val != PACKAGES) {

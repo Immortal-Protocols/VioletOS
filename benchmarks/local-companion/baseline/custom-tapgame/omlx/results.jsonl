@@ -1,0 +1,20 @@
+{"turn": 1, "phase": 1, "tool": "build_app", "valid": true, "result": "{\"ok\": true, \"name\": \"tapgame\", \"title\": \"\", \"path\": \"<run>/omlx/game/target/python/tapgame\", \"bytes\": 15, \"seconds\": 0.0, \"language\": \"python\", \"check\": \"ran to the end of its check taps\"}\n\n----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n", "s": 20.19}
+{"turn": 2, "phase": 1, "tool": "write_app", "valid": true, "result": "Write OK", "s": 32.54}
+{"turn": 3, "phase": 1, "tool": "write_app", "valid": true, "result": "Write OK", "s": 38.3}
+{"turn": 4, "phase": 1, "tool": "write_app", "valid": true, "result": "Write OK", "s": 51.94}
+{"turn": 5, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 54.59}
+{"turn": 6, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 56.03}
+{"turn": 7, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 57.46}
+{"turn": 8, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 58.98}
+{"turn": 9, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 60.9}
+{"turn": 10, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 62.88}
+{"turn": 11, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 64.76}
+{"turn": 12, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 66.63}
+{"turn": 13, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 68.49}
+{"turn": 14, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 70.37}
+{"turn": 15, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 72.24}
+{"turn": 16, "phase": 1, "tool": "build_app", "valid": true, "result": "Passed builder, unit tests and independent gameplay. Artifact <run>/omlx/game/target/python/tapgame", "s": 74.12}
+{"turn": 17, "phase": 1, "tool": "install_app", "valid": true, "result": "Transient mock installer busy. Retry this install.", "s": 76.69}
+{"turn": 18, "phase": 1, "tool": "install_app", "valid": true, "result": "Mock install succeeded", "s": 78.03}
+{"passed": false, "first_source_s": 32.54, "first_install_s": 78.03, "total_s": 78.03}
+{"max_child_rss": 18310316032}

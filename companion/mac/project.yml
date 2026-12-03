@@ -23,9 +23,10 @@ targets:
       - path: violet_rose/publishing_account.py
         buildPhase: resources
     postBuildScripts:
-      - name: Bundle pinned Chariot CLI
+      - name: Bundle pinned Chariot, GitHub, and Codex CLIs
         basedOnDependencyAnalysis: false
         script: |
+          export VIOLET_CLI_ARCHIVES="$SRCROOT/../../build/cli-archives"
           /usr/bin/python3 "$SRCROOT/violet_rose/companion_accounts.py" bundle "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH" $ARCHS
     dependencies:
       - package: swift-transformers
